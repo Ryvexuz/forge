@@ -10,6 +10,7 @@ pub mod mat;
 pub mod octree;
 pub mod quat;
 pub mod rng;
+pub mod serial;
 pub mod slotmap;
 pub mod spatial_hash;
 pub mod transform;
