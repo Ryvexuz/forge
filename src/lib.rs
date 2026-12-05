@@ -14,4 +14,5 @@ pub mod serial;
 pub mod slotmap;
 pub mod spatial_hash;
 pub mod transform;
+pub mod undo;
 pub mod vec;
