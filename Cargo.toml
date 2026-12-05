@@ -6,6 +6,7 @@ members = [
     "core/reflect",
     "core/mesh-kernel",
     "core/scene",
+    "core/numerics",
     "groups/shell/nodegraph",
     "groups/shell/timeline",
     "groups/cad/constraint-sketch",
