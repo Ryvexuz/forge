@@ -5,7 +5,7 @@ use foundation::spatial_hash::SpatialHash;
 use foundation::vec::Vec3;
 
 fn main() {
-    let mut rng = Rng::from_seed(0xBEEF_01);
+    let mut rng = Rng::from_seed(0x00BE_EF01);
     let mut grid = SpatialHash::new(2.0);
     let mut boxes = Vec::with_capacity(10_000);
     for i in 0..10_000 {

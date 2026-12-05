@@ -5,7 +5,7 @@ use foundation::rng::Rng;
 use foundation::vec::Vec3;
 
 fn main() {
-    let mut rng = Rng::from_seed(0xBEEF_03);
+    let mut rng = Rng::from_seed(0x00BE_EF03);
     let mut tris = Vec::with_capacity(10_000);
     for _ in 0..10_000 {
         let c = Vec3::new(rng.range_f32(-100.0, 100.0), rng.range_f32(-100.0, 100.0), rng.range_f32(-100.0, 100.0));

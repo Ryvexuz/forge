@@ -89,7 +89,7 @@ impl Command<Doc> for FailingCmd {
 
 #[test]
 fn ten_thousand_random_edits_full_undo_and_redo() {
-    let mut rng = Rng::from_seed(0x0600_10_000);
+    let mut rng = Rng::from_seed(0x0000_6001_0000);
     let mut doc = Doc {
         slots: [1, -2, 3, -4, 5, -6, 7, -8],
         text: b"start".to_vec(),
@@ -145,9 +145,9 @@ fn ten_thousand_random_edits_full_undo_and_redo() {
     assert_eq!(doc.snapshot(), start_bytes);
     assert_eq!(hist.undo(&mut doc), Err(UndoError::NothingToUndo));
 
-    for step in 1..=total_entries {
+    for snap in boundary_snapshots.iter().skip(1).take(total_entries) {
         hist.redo(&mut doc).unwrap();
-        assert_eq!(doc.snapshot(), boundary_snapshots[step]);
+        assert_eq!(&doc.snapshot(), snap);
     }
     assert_eq!(doc.snapshot(), end_bytes);
     assert_eq!(hist.redo(&mut doc), Err(UndoError::NothingToRedo));

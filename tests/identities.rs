@@ -6,7 +6,7 @@ use foundation::vec::{DVec3, Vec3};
 
 #[test]
 fn fuzz_identities_100k_f32() {
-    let mut rng = Rng::from_seed(0x0002_0001_f32);
+    let mut rng = Rng::from_seed(0x0000_2000_1f32);
     for _ in 0..100_000 {
         let axis = Vec3::new(
             rng.range_f32(-1.0, 1.0),
@@ -47,7 +47,7 @@ fn fuzz_identities_100k_f32() {
 
 #[test]
 fn fuzz_identities_100k_f64() {
-    let mut rng = Rng::from_seed(0x0002_0002_f64);
+    let mut rng = Rng::from_seed(0x0000_2000_2f64);
     for _ in 0..100_000 {
         let axis = DVec3::new(
             rng.range_f64(-1.0, 1.0),

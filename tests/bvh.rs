@@ -28,7 +28,7 @@ fn bvh_closest_and_any_hit_match_brute_force() {
         let mut brute_best: Option<(usize, f32)> = None;
         for (idx, tri) in tris.iter().enumerate() {
             if let Some((t, _, _)) = ray_triangle(ray, *tri) {
-                if t <= t_max && brute_best.map_or(true, |(_, bt)| t < bt) {
+                if t <= t_max && brute_best.is_none_or(|(_, bt)| t < bt) {
                     brute_best = Some((idx, t));
                 }
             }

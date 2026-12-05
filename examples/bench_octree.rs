@@ -5,7 +5,7 @@ use foundation::rng::Rng;
 use foundation::vec::Vec3;
 
 fn main() {
-    let mut rng = Rng::from_seed(0xBEEF_02);
+    let mut rng = Rng::from_seed(0x00BE_EF02);
     let mut tree = Octree::new(Aabb3::new(Vec3::splat(-100.0), Vec3::splat(100.0)));
     let mut boxes = Vec::with_capacity(10_000);
     for i in 0..10_000 {
