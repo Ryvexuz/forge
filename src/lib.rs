@@ -8,6 +8,7 @@ pub mod intersect;
 pub mod jobs;
 pub mod mat;
 pub mod octree;
+pub mod plugin;
 pub mod quat;
 pub mod rng;
 pub mod serial;
