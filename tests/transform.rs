@@ -1,0 +1,47 @@
+use foundation::mat::{DMat4, Mat4};
+use foundation::quat::{DQuat, Quat};
+use foundation::transform::{DTransform, Transform, TransformError};
+use foundation::vec::{DVec3, Vec3};
+
+#[test]
+fn transform_refuses_shear_and_zero_scale() {
+    let mut shear = Mat4::IDENTITY;
+    shear.cols[1].x = 0.25;
+    assert_eq!(Transform::from_mat4(shear), Err(TransformError::ShearDetected));
+
+    let zero = Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(1.0, 0.0, 1.0));
+    assert_eq!(zero.try_inverse(), Err(TransformError::ZeroScale));
+
+    let mut bad_bottom = DMat4::IDENTITY;
+    bad_bottom.cols[2].w = 0.5;
+    assert_eq!(DTransform::from_mat4(bad_bottom), Err(TransformError::BottomRowInvalid));
+}
+
+#[test]
+fn transform_compose_and_inverse_reference() {
+    let a = Transform::new(
+        Vec3::new(1.0, 2.0, 3.0),
+        Quat::from_axis_angle(Vec3::Y, 0.7),
+        Vec3::splat(2.0),
+    );
+    let b = Transform::new(
+        Vec3::new(-2.0, 0.5, 4.0),
+        Quat::from_axis_angle(Vec3::X, -0.4),
+        Vec3::splat(0.5),
+    );
+    let c = a.try_compose(b).unwrap();
+    let p = Vec3::new(3.0, -1.0, 2.0);
+    assert!(c.transform_point(p).approx_eq(a.transform_point(b.transform_point(p)), 1e-5));
+
+    let inv_a = a.try_inverse().unwrap();
+    assert!(inv_a.transform_point(a.transform_point(p)).approx_eq(p, 1e-5));
+
+    let da = DTransform::new(
+        DVec3::new(4.0, -1.0, 2.5),
+        DQuat::from_euler_xyz(0.2, 0.5, -0.8),
+        DVec3::splat(3.0),
+    );
+    let dinv = da.try_inverse().unwrap();
+    let ident = da.try_compose(dinv).unwrap();
+    assert!(ident.approx_eq(DTransform::IDENTITY, 1e-11));
+}
