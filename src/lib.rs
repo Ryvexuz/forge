@@ -1,9 +1,15 @@
 //! Broadsword Tier 0 std-only foundation crate.
 
 pub mod aabb;
+pub mod arena;
+pub mod bench;
+pub mod bvh;
 pub mod intersect;
 pub mod mat;
+pub mod octree;
 pub mod quat;
 pub mod rng;
+pub mod slotmap;
+pub mod spatial_hash;
 pub mod transform;
 pub mod vec;
