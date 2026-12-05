@@ -5,6 +5,7 @@ pub mod arena;
 pub mod bench;
 pub mod bvh;
 pub mod intersect;
+pub mod jobs;
 pub mod mat;
 pub mod octree;
 pub mod quat;
