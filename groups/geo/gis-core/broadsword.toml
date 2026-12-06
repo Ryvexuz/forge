@@ -1,0 +1,4 @@
+[crate]
+name = "gis-core"
+group = "geo"
+node = "3.24"

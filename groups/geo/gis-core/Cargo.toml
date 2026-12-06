@@ -1,0 +1,10 @@
+[package]
+name = "gis-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Projections (WGS84, WebMercator, UTM), Vincenty geodesics, ASCII DEM sampling, OSM parsing, slippy tiles, and 2D quadtree (Node 3.24)."
+
+[dependencies]
+
+[dev-dependencies]

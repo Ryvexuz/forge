@@ -1,0 +1,15 @@
+//! Broadsword GIS core (`groups/geo/gis-core`, Node 3.24).
+
+pub mod osm;
+pub mod proj;
+pub mod raster;
+pub mod spatial;
+
+pub use osm::{OsmDataset, OsmNode, OsmWay};
+pub use proj::{
+    Crs, LonLat, MercatorPoint, TileCoord, UtmCoord, haversine_distance_m, lonlat_to_tile,
+    reproject_point, tile_bounds_wgs84, utm_to_wgs84, utm_zone_for_lon, vincenty_distance_m,
+    web_mercator_to_wgs84, wgs84_to_utm, wgs84_to_utm_in_zone, wgs84_to_web_mercator,
+};
+pub use raster::DemGrid;
+pub use spatial::{Aabb, Quadtree, SpatialPoint, brute_force_nearest, brute_force_rect};
