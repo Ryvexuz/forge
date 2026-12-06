@@ -1,0 +1,20 @@
+schema=1
+active=model
+perspective model
+  split h 17321 48215
+    panel 1 model.viewport 01020304
+    split v 43691 21845
+      tabs 1
+        panel 2 model.inspector aabbccdd
+        panel 3 model.outliner -
+      panel 4 dormant.unknown.panel deadbeef
+perspective render
+  split v 49152 16384
+    panel 10 render.viewport 1122
+    tabs 0
+      panel 11 render.shadergraph -
+      panel 12 render.log ff00
+perspective engine
+  split h 32768 32768
+    panel 20 engine.scene -
+    panel 21 engine.timeline 00ff7f

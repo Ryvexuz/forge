@@ -1,0 +1,66 @@
+[package]
+name = "editor-shell"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[[bin]]
+name = "plugin_host"
+path = "src/bin/plugin_host.rs"
+
+[[example]]
+name = "layout_roundtrip"
+path = "examples/layout_roundtrip.rs"
+
+[[example]]
+name = "shell_bench"
+path = "examples/shell_bench.rs"
+
+[[example]]
+name = "shell_live"
+path = "examples/shell_live.rs"
+
+[[example]]
+name = "plugin_check"
+path = "examples/plugin_check.rs"
+
+[[example]]
+name = "good"
+path = "examples/plugins/good.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bad_version"
+path = "examples/plugins/bad_version.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bad_panic"
+path = "examples/plugins/bad_panic.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bad_crash"
+path = "examples/plugins/bad_crash.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bad_hang"
+path = "examples/plugins/bad_hang.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bad_bytes"
+path = "examples/plugins/bad_bytes.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bad_edit"
+path = "examples/plugins/bad_edit.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "bad_hijack"
+path = "examples/plugins/bad_hijack.rs"
+crate-type = ["cdylib"]

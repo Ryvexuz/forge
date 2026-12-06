@@ -13,6 +13,7 @@ members = [
     "groups/shell/gpu",
     "groups/shell/vector2d",
     "groups/shell/text",
+    "groups/shell/editor-shell",
     "groups/cad/constraint-sketch",
     "groups/model/animation-core",
     "groups/image/raster",

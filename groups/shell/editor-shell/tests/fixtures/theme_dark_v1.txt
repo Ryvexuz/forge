@@ -1,0 +1,17 @@
+schema=1
+name=dark_v1
+bg=#181a1fff
+panel_bg=#20232aff
+header_bg=#282c34ff
+header_active_bg=#353b45ff
+border=#3e4451ff
+text=#dcdfe4ff
+text_muted=#8b929eff
+accent=#528bffff
+error_bg=#6b2226ff
+dormant_bg=#2b2938ff
+header_height=22
+border_width=1
+tab_padding=6
+font_cell_w=8
+font_cell_h=16
