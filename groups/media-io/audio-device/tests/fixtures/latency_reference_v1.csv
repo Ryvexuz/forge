@@ -1,0 +1,8 @@
+case,sample_rate,delay_samples,align_unc_samples,clock_unc_ns,limit_ns,expected_pass
+well_below_limit,48000,288,1,5000,10000000,true
+one_sample_below_zero_unc,48000,479,0,0,10000000,true
+straddling_uncertainty,48000,479,1,5000,10000000,false
+exact_limit_fails_strict_lt,48000,480,0,0,10000000,false
+above_limit,48000,481,0,0,10000000,false
+high_rate_below_limit,96000,959,0,0,10000000,true
+high_rate_exact_fails,96000,960,0,0,10000000,false

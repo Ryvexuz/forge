@@ -1,0 +1,26 @@
+# Audio device layer profile & acceptance thresholds (Node 1.10)
+audio_device_round_trip_limit_ns = 10000000
+audio_device_soak_seconds = 3600
+audio_device_allowed_dropouts = 0
+audio_device_warmup_seconds = 5
+audio_device_test_timeout_seconds = 120
+audio_device_latency_timeout_seconds = 120
+audio_device_soak_timeout_seconds = 3720
+audio_device_shutdown_grace_ms = 250
+audio_device_sample_rate = 48000
+audio_device_channels = 2
+audio_device_sample_format = "f32"
+audio_device_buffer_frames = 64
+audio_device_ring_capacity_frames = 4096
+audio_device_probe_seed = 20261121
+audio_device_probe_level = 0.25
+audio_device_min_probes = 16
+audio_device_drift_ppm_max = 150
+audio_device_corr_min_ratio = 0.85
+audio_device_telemetry_capacity = 4096
+audio_device_capture_max_bytes = 67108864
+audio_device_cpu_ceiling_pct = 80
+audio_device_fixture_dir = "tests/fixtures"
+audio_device_backend = "wasapi-exclusive"
+audio_device_input_endpoint = "unassigned-loopback-in"
+audio_device_output_endpoint = "unassigned-loopback-out"

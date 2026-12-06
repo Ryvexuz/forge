@@ -1,0 +1,9 @@
+case,expected_frames,observed_frames,driver_xruns,ring_underflows,ring_overflows,probe_missing,probe_dup,ts_regression,telemetry_ok,expected_fault
+clean_stream,48000,48000,0,0,0,0,0,false,true,none
+deleted_one_frame,48000,47999,0,0,0,0,0,false,true,frame_count_mismatch
+duplicated_one_frame,48000,48001,0,0,0,0,0,false,true,frame_count_mismatch
+driver_xrun,48000,48000,1,0,0,0,0,false,true,driver_xrun
+ring_overflow,48000,48000,0,0,2,0,0,false,true,ring_overflow
+missing_probe,48000,48000,0,0,0,1,0,false,true,missing_probe
+ts_regression,48000,48000,0,0,0,0,0,true,true,timestamp_regression
+lost_telemetry,48000,48000,0,0,0,0,0,false,false,unsupported_telemetry
