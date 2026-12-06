@@ -9,6 +9,7 @@ members = [
     "core/numerics",
     "groups/shell/nodegraph",
     "groups/shell/timeline",
+    "groups/shell/window-input",
     "groups/cad/constraint-sketch",
     "groups/model/animation-core",
     "groups/image/raster",
