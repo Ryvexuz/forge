@@ -1,0 +1,10 @@
+[package]
+name = "compositor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Node compositor, chroma keyer, color wheels grading, planar tracker, and PNG output (Node 3.15)."
+
+[dependencies]
+
+[dev-dependencies]

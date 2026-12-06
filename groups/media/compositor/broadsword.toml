@@ -1,0 +1,8 @@
+comp315_max_config_bytes = 65536
+comp315_max_dim = 4096
+comp315_max_nodes = 256
+comp315_grade_tol = "1e-5"
+comp315_track_tol_px = "0.25"
+comp315_key_matte_tol = "0.02"
+comp315_run_id = "n315-comp-v1"
+comp315_artifact_subdir = "node315-compositor"

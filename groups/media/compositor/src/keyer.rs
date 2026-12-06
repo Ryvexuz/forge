@@ -1,0 +1,57 @@
+//! Chroma keyer (screen-matte extraction + linear spill suppression).
+
+use crate::image::ImageRgba;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChromaKeyParams {
+    pub screen_rgb: [f32; 3],
+    pub tolerance_low: f32,
+    pub tolerance_high: f32,
+    pub spill_suppress: f32,
+}
+
+impl Default for ChromaKeyParams {
+    fn default() -> Self {
+        Self {
+            screen_rgb: [0.05, 0.85, 0.12],
+            tolerance_low: 0.18,
+            tolerance_high: 0.42,
+            spill_suppress: 0.85,
+        }
+    }
+}
+
+#[must_use]
+pub fn apply_chroma_key(img: &ImageRgba, params: &ChromaKeyParams) -> ImageRgba {
+    let denom = (params.tolerance_high - params.tolerance_low).max(1e-5);
+    let mut pixels = Vec::with_capacity(img.pixels.len());
+    for &p in &img.pixels {
+        // Greenness metric vs max(R, B) + euclidean screen chroma proximity
+        let dr = p[0] - params.screen_rgb[0];
+        let dg = p[1] - params.screen_rgb[1];
+        let db = p[2] - params.screen_rgb[2];
+        let dist = (dr * dr + dg * dg + db * db).sqrt();
+        let raw_alpha = ((dist - params.tolerance_low) / denom).clamp(0.0, 1.0);
+        let alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
+
+        // Spill suppression caps excess screen green to avg(R, B) proportional to spill_suppress
+        let rb_limit = 0.5 * (p[0] + p[2]);
+        let g = if p[1] > rb_limit {
+            let excess = p[1] - rb_limit;
+            p[1] - excess * params.spill_suppress.clamp(0.0, 1.0)
+        } else {
+            p[1]
+        };
+        pixels.push([
+            p[0].clamp(0.0, 1.0),
+            g.clamp(0.0, 1.0),
+            p[2].clamp(0.0, 1.0),
+            (p[3] * alpha).clamp(0.0, 1.0),
+        ]);
+    }
+    ImageRgba {
+        width: img.width,
+        height: img.height,
+        pixels,
+    }
+}
