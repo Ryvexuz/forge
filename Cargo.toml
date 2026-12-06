@@ -3,19 +3,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "core/reflect",
-    "core/mesh-kernel",
-    "core/scene",
-    "core/numerics",
-    "groups/shell/nodegraph",
-    "groups/shell/timeline",
-    "groups/shell/window-input",
-    "groups/shell/gpu",
-    "groups/shell/vector2d",
-    "groups/shell/text",
-    "groups/shell/editor-shell",
-    "groups/cad/constraint-sketch",
-    "groups/model/animation-core",
-    "groups/image/raster",
-    "groups/image/brush-engine",
+    "core/*",
+    "groups/*/*",
 ]
+
+[profile.dev]
+# Line-tables debuginfo keeps panic backtraces useful while shrinking PDBs and link time.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Optimize third-party deps once (wgpu, naga, rustybuzz, ttf-parser) so dev tests run fast
+# while workspace crates stay at opt-level = 0 for quick incremental builds.
+opt-level = 2
+debug = false
