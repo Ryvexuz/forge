@@ -1,0 +1,10 @@
+//! Broadsword Node 3.7 Sculpting (`sculpt`).
+//!
+//! Strict Rust `std`-only manifold sculpt mesh, dynamic topology split/collapse, multiresolution
+//! subdivision detail preservation, `dab_stream_v1` brush replay, and canonical undo history.
+
+pub mod brush;
+pub mod config;
+pub mod dyntopo;
+pub mod mesh;
+pub mod multires;
