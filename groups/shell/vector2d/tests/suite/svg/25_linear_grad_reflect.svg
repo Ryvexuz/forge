@@ -1,0 +1,1 @@
+<svg width="128" height="128"><defs><linearGradient id="g" x1="0.2" y1="0" x2="0.5" y2="0" spreadMethod="reflect"><stop offset="0" stop-color="#000000"/><stop offset="1" stop-color="#00ff00"/></linearGradient></defs><rect x="0" y="0" width="128" height="128" fill="white"/><rect x="12" y="24" width="104" height="80" fill="url(#g)"/></svg>

@@ -1,0 +1,1 @@
+<svg width="128" height="128"><defs><radialGradient id="rg" cx="0.5" cy="0.5" r="0.22" spreadMethod="reflect"><stop offset="0" stop-color="#4cc9f0"/><stop offset="1" stop-color="#4361ee"/></radialGradient></defs><rect x="0" y="0" width="128" height="128" fill="white"/><rect x="16" y="16" width="96" height="96" fill="url(#rg)"/></svg>
