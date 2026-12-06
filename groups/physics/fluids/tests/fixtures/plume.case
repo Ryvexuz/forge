@@ -1,0 +1,21 @@
+# Buoyant 3D smoke plume fixture
+schema = 1
+case_name = "buoyant_smoke_plume"
+units = "spacing:m,dt:s,T:K,rho:kg/m^3"
+boundaries = "closed_bottom_and_sides_open_top_dirichlet_p0"
+nx = 16
+ny = 24
+nz = 16
+spacing = "0.05"
+dt = "0.02"
+steps = 30
+source_cx = "0.40"
+source_cy = "0.10"
+source_cz = "0.40"
+source_radius = "0.15"
+emission_rate = "1.5"
+source_temperature = "350.0"
+ambient_temperature = "300.0"
+buoyancy_alpha = "0.5"
+buoyancy_beta = "0.05"
+open_top = true

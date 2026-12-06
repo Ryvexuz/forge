@@ -1,0 +1,42 @@
+# Broadsword Node 3.3 Fluids & Smoke Configuration
+# Strict LF-only narrow TOML: all 32 keys are required; no silent defaults.
+
+# Resources
+max_cells = 262144
+max_particles = 65536
+max_frames = 512
+max_output_bytes = 134217728
+max_iterations = 2000
+max_workers = 4
+max_substeps = 64
+max_config_bytes = 65536
+max_frame_bytes = 16777216
+max_root_search_levels = 12
+
+# Paths and Cases
+fixture_dir = "tests/fixtures"
+artifact_subdir = "node33-acceptance"
+coarse_resolution = 20
+fine_resolution = 22
+sample_times = "0.48,0.51,0.54,0.57"
+seed = 20261121
+
+# Acceptance Budgets
+front_rel_tol = "0.10"
+height_l1_tol = "0.10"
+mass_rel_tol = "1e-6"
+divergence_tol = "1e-5"
+residual_tol = "1e-6"
+advection_tol = "0.02"
+image_tol = "0.02"
+
+# Physical Bands
+spacing_min = "1e-4"
+spacing_max = "10.0"
+dt_min = "1e-6"
+dt_max = "0.1"
+density_min = "1e-3"
+density_max = "1e5"
+velocity_abs_max = "1e3"
+temperature_max = "1e4"
+fuel_max = "1e3"
