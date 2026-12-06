@@ -1,0 +1,10 @@
+[package]
+name = "texture-author"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Mesh-space PBR texture painting, layered wear authoring, and high-to-low tangent/auxiliary baking (Node 3.8)."
+
+[dependencies]
+
+[dev-dependencies]
