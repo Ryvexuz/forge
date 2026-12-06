@@ -1,0 +1,20 @@
+# Broadsword Node 3.13 2.5D CAM & G-code Verifier Configuration
+# Strict LF-only narrow TOML: all 12 keys are required; no silent defaults.
+
+# Resources and limits
+max_config_bytes = 65536
+max_input_bytes = 4194304
+max_output_bytes = 16777216
+max_root_search_levels = 12
+max_toolpath_moves = 262144
+max_grid_cells = 1048576
+
+# Paths and protocol
+artifact_subdir = "node313-cam"
+canonical_unit = "mm"
+seed = 20261206
+
+# Backplot and verification tolerances (canonical mm)
+backplot_cell_mm = "0.25"
+gouge_tol_mm = "0.05"
+length_tol_mm = "0.35"

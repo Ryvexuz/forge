@@ -1,0 +1,17 @@
+[package]
+name = "cam"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "cam"
+path = "src/lib.rs"
+
+[[example]]
+name = "cam_gcode_check"
+path = "examples/cam_gcode_check.rs"
+
+[dependencies]
+
+[dev-dependencies]
