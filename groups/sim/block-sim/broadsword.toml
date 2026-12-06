@@ -1,0 +1,7 @@
+bsim322_max_config_bytes = 65536
+bsim322_max_blocks = 512
+bsim322_rk4_tol = "1e-6"
+bsim322_pid_ss_err_tol = "0.005"
+bsim322_max_overshoot = "0.10"
+bsim322_run_id = "n322-bsim-v1"
+bsim322_artifact_subdir = "node322-block-sim"

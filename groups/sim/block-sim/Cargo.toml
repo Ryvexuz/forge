@@ -1,0 +1,10 @@
+[package]
+name = "block-sim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Block-diagram RK4 signal-flow simulator, PID motor controller scope, FSM, and algebraic-loop detector (Node 3.22)."
+
+[dependencies]
+
+[dev-dependencies]
