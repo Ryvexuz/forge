@@ -1,0 +1,10 @@
+[package]
+name = "multiphysics"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Weak-form PDE framework and coupled thermo-elastic / Timoshenko bimetallic solver (Node 3.21)."
+
+[dependencies]
+
+[dev-dependencies]

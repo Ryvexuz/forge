@@ -1,0 +1,7 @@
+mphys321_max_config_bytes = 65536
+mphys321_max_elems = 8192
+mphys321_poisson_tol = "1e-6"
+mphys321_thermal_tol = "1e-6"
+mphys321_bimetallic_tol_rel = "0.01"
+mphys321_run_id = "n321-mphys-v1"
+mphys321_artifact_subdir = "node321-multiphysics"
