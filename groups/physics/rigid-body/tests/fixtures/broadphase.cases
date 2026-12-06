@@ -1,0 +1,47 @@
+# Node 3.1 broadphase reference scenarios (r5)
+schema = 1
+declared_cases = 6
+provenance_id = "n31-broadphase-cases-v1"
+units = "m"
+
+[case:disjoint_axes]
+# 3 boxes separated along X, Y, Z
+bodies = dyn:0,0,0:0.5,0.5,0.5;dyn:2,0,0:0.5,0.5,0.5;dyn:0,2,0:0.5,0.5,0.5
+remove = none
+reinsert = none
+expected_pairs = none
+
+[case:touching_faces]
+# Two boxes touching at x=1.0 and a third touching at y=-2.0
+bodies = dyn:0.5,0,0:0.5,1,0.5;dyn:1.5,0,0:0.5,1,0.5;dyn:0.5,-2.0,0:0.5,1,0.5
+remove = none
+reinsert = none
+expected_pairs = 0-1;0-2;1-2
+
+[case:negative_coords]
+# Boxes in negative coordinate quadrant [-500, -100]
+bodies = dyn:-200,-300,-150:2,2,2;dyn:-197,-298,-150:2,2,2;dyn:-400,-300,-150:1,1,1
+remove = none
+reinsert = none
+expected_pairs = 0-1
+
+[case:dense_cluster]
+# 6 overlapping dynamic boxes in a tight cluster
+bodies = dyn:0,0,0:1,1,1;dyn:0.5,0,0:1,1,1;dyn:0,0.5,0:1,1,1;dyn:0.5,0.5,0:1,1,1;dyn:0,0,0.5:1,1,1;dyn:0.5,0.5,0.5:1,1,1
+remove = none
+reinsert = none
+expected_pairs = 0-1;0-2;0-3;0-4;0-5;1-2;1-3;1-4;1-5;2-3;2-4;2-5;3-4;3-5;4-5
+
+[case:removal_reinsertion]
+# Initial 4 boxes; remove index 1 and 2; reinsert 2 new boxes at new positions
+bodies = dyn:0,0,0:1,1,1;dyn:0.5,0,0:1,1,1;dyn:10,0,0:1,1,1;dyn:10.5,0,0:1,1,1
+remove = 1,2
+reinsert = dyn:11,0,0:1,1,1;dyn:50,0,0:1,1,1
+expected_pairs = 3-4
+
+[case:static_static_skip]
+# Two overlapping static bodies (must be skipped) and one overlapping dynamic body
+bodies = static:0,0,0:1,1,1;static:0.5,0,0:1,1,1;dyn:0.25,0,0:1,1,1
+remove = none
+reinsert = none
+expected_pairs = 0-2;1-2

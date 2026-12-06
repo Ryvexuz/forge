@@ -1,0 +1,187 @@
+# Node 3.1 exact rational-derived GJK & EPA reference cases (r6, r7)
+schema = 1
+declared_cases = 14
+provenance_id = "n31-convex-ref-v1"
+units = "m"
+
+[case:sep_aa_boxes]
+shape_a = box:0.5,0.5,0.5
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:0.5,0.5,0.5
+pos_b = 3,0,0
+quat_b = 1,0,0,0
+expected_class = separated
+expected_distance = 2.0
+expected_depth = 0.0
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:sep_pythagorean_boxes]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:1,1,1
+pos_b = 5,6,0
+quat_b = 1,0,0,0
+expected_class = separated
+expected_distance = 5.0
+expected_depth = 0.0
+expected_normal = 0.6,0.8,0.0
+symmetric = false
+
+[case:sep_rotated_boxes]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:1,1,1
+pos_b = 4,0,0
+quat_b = 0.8,0,0,0.6
+expected_class = separated
+expected_distance = 1.76
+expected_depth = 0.0
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:sep_tetrahedra]
+shape_a = tetra:0,0,0;1,0,0;0,1,0;0,0,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = tetra:0,0,0;1,0,0;0,1,0;0,0,1
+pos_b = 3,0,0
+quat_b = 1,0,0,0
+expected_class = separated
+expected_distance = 2.0
+expected_depth = 0.0
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:touch_exact_aa]
+shape_a = box:0.5,0.5,0.5
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:0.5,0.5,0.5
+pos_b = 1.0,0,0
+quat_b = 1,0,0,0
+expected_class = touching
+expected_distance = 0.0
+expected_depth = 0.0
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:touch_within_band]
+shape_a = box:0.5,0.5,0.5
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:0.5,0.5,0.5
+pos_b = 1.0000000000005,0,0
+quat_b = 1,0,0,0
+expected_class = touching
+expected_distance = 5e-13
+expected_depth = 0.0
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:sep_outside_band]
+shape_a = box:0.5,0.5,0.5
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:0.5,0.5,0.5
+pos_b = 1.00000000002,0,0
+quat_b = 1,0,0,0
+expected_class = separated
+expected_distance = 2e-11
+expected_depth = 0.0
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:overlap_unique_aa]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:1,1,1
+pos_b = 1.75,0.25,0.5
+quat_b = 1,0,0,0
+expected_class = overlapping
+expected_distance = 0.0
+expected_depth = 0.25
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:overlap_unique_rotated_a_face]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:1,1,1
+pos_b = 2.115,0,0
+quat_b = 0.8,0,0,0.6
+expected_class = overlapping
+expected_distance = 0.0
+expected_depth = 0.125
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:overlap_unique_rotated_b_face]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 0.8,0,0,0.6
+shape_b = box:1,1,1
+pos_b = 0.588,2.016,0
+quat_b = 1,0,0,0
+expected_class = overlapping
+expected_distance = 0.0
+expected_depth = 0.14
+expected_normal = 0.28,0.96,0.0
+symmetric = false
+
+[case:overlap_tetra_box]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = tetra:0,0,0;2,0,0;0,2,0;0,0,2
+pos_b = 0.75,-0.5,-0.5
+quat_b = 1,0,0,0
+expected_class = overlapping
+expected_distance = 0.0
+expected_depth = 0.25
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:overlap_symmetric_cube]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:1,1,1
+pos_b = 1.5,1.5,0
+quat_b = 1,0,0,0
+expected_class = overlapping
+expected_distance = 0.0
+expected_depth = 0.5
+expected_normal = 1.0,0.0,0.0;0.0,1.0,0.0
+symmetric = true
+
+[case:coplanar_support_boxes]
+shape_a = box:1,1,1
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:1,1,1
+pos_b = 1.5,0,0
+quat_b = 1,0,0,0
+expected_class = overlapping
+expected_distance = 0.0
+expected_depth = 0.5
+expected_normal = 1.0,0.0,0.0
+symmetric = false
+
+[case:degenerate_coplanar_tetra]
+shape_a = tetra:0,0,0;1,0,0;0,1,0;1,1,0
+pos_a = 0,0,0
+quat_a = 1,0,0,0
+shape_b = box:1,1,1
+pos_b = 0.5,0.5,0
+quat_b = 1,0,0,0
+expected_class = degenerate_epa
+expected_distance = 0.0
+expected_depth = 0.0
+expected_normal = 0.0,0.0,0.0
+symmetric = false

@@ -1,0 +1,16 @@
+[package]
+name = "rigid-body"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "rigid_body"
+path = "src/lib.rs"
+
+[[bin]]
+name = "replay_probe"
+path = "src/bin/replay_probe.rs"
+
+[dependencies]
+
+[dev-dependencies]

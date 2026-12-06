@@ -1,0 +1,47 @@
+# Node 3.1 analytic resting trace for stability judge verification (r3)
+schema = 1
+declared_cases = 4
+provenance_id = "n31-rest-trace-v1"
+units = "m,kg,s,rad"
+
+[trace]
+box_count = 1000
+settle_steps = 2400
+observe_steps = 4800
+half_extent = 0.5
+plane_normal = 0.0,1.0,0.0
+plane_offset = 0.0
+base_center = 0.0,0.5,0.0
+step_y = 1.0
+
+[checkpoint:step_0_base]
+step = 0
+body_index = 0
+pos = 0.0,0.5,0.0
+quat = 1.0,0.0,0.0,0.0
+lin_vel = 0.0,0.0,0.0
+ang_vel = 0.0,0.0,0.0
+
+[checkpoint:step_2400_mid]
+step = 2400
+body_index = 500
+pos = 0.0,500.5,0.0
+quat = 1.0,0.0,0.0,0.0
+lin_vel = 0.0,0.0,0.0
+ang_vel = 0.0,0.0,0.0
+
+[checkpoint:step_4800_top]
+step = 4800
+body_index = 999
+pos = 0.0,999.5,0.0
+quat = 1.0,0.0,0.0,0.0
+lin_vel = 0.0,0.0,0.0
+ang_vel = 0.0,0.0,0.0
+
+[checkpoint:step_7199_end]
+step = 7199
+body_index = 999
+pos = 0.0,999.5,0.0
+quat = 1.0,0.0,0.0,0.0
+lin_vel = 0.0,0.0,0.0
+ang_vel = 0.0,0.0,0.0

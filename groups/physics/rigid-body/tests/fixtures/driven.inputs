@@ -1,0 +1,29 @@
+# Node 3.1 tick-ordered external impulses for driven.scene (r2, r4, r9)
+schema = 1
+declared_cases = 4
+provenance_id = "n31-driven-inputs-v1"
+units = "N*s,m"
+
+[impulse:free_kick_x]
+tick = 5
+body_id = 1
+impulse = 1.5,0.0,0.0
+offset = 0.0,0.0,0.0
+
+[impulse:hinge_swing_x]
+tick = 10
+body_id = 5
+impulse = 2.0,0.0,0.0
+offset = 0.0,-0.25,0.0
+
+[impulse:free_spin_z]
+tick = 20
+body_id = 1
+impulse = 0.0,0.0,0.5
+offset = 0.0,0.25,0.0
+
+[impulse:dist_swing_x]
+tick = 40
+body_id = 3
+impulse = -1.0,0.5,0.0
+offset = 0.0,0.0,0.0

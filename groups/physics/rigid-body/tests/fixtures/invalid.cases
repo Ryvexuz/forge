@@ -1,0 +1,70 @@
+# Node 3.1 hostile/invalid test inputs inventory (r10, r11)
+schema = 1
+declared_cases = 13
+provenance_id = "n31-invalid-cases-v1"
+units = "none"
+
+[case:bad_schema]
+target = fixture_schema
+payload = "schema = 99"
+expected_error = UnknownVersion
+
+[case:duplicate_key]
+target = toml_parser
+payload = "rigid31_box_count = 1000\nrigid31_box_count = 1000\n"
+expected_error = DuplicateKey
+
+[case:cr_line_break]
+target = toml_parser
+payload = "rigid31_box_count = 1000\r\n"
+expected_error = MalformedSyntax
+
+[case:unicode_line_break]
+target = toml_parser
+payload = "rigid31_box_count = 1000\u2028"
+expected_error = MalformedSyntax
+
+[case:nan_value]
+target = float_parser
+payload = "NaN"
+expected_error = NonFinite
+
+[case:inf_value]
+target = float_parser
+payload = "inf"
+expected_error = NonFinite
+
+[case:subnormal_value]
+target = float_parser
+payload = "1e-320"
+expected_error = OutOfBand
+
+[case:zero_dynamic_mass]
+target = body_mass
+payload = "0.0"
+expected_error = OutOfBand
+
+[case:bad_quat]
+target = body_quat
+payload = "0.0,0.0,0.0,0.0"
+expected_error = InvalidBody
+
+[case:huge_declared_count]
+target = resource_cap
+payload = "1000000000"
+expected_error = ResourceLimit
+
+[case:invalid_sign]
+target = toml_parser
+payload = "rigid31_box_count = ++1\n"
+expected_error = MalformedSyntax
+
+[case:path_traversal]
+target = relative_path
+payload = "../escape"
+expected_error = UnsafePath
+
+[case:backslash_path]
+target = relative_path
+payload = "sub\\file"
+expected_error = UnsafePath

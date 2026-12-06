@@ -1,0 +1,17 @@
+# Node 3.1 stack1000 procedural column scene
+schema = 1
+declared_cases = 1
+provenance_id = "n31-stack1000-v1"
+units = "m,kg,s,rad"
+
+[case:stack1000]
+box_count = 1000
+half_extent = 0.5
+mass = 1.0
+restitution = 0.0
+friction = 0.5
+gravity = 0.0,-9.81,0.0
+plane_normal = 0.0,1.0,0.0
+plane_offset = 0.0
+base_center = 0.0,0.5,0.0
+step_y = 1.0
