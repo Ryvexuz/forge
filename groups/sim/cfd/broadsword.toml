@@ -1,0 +1,9 @@
+cfd320_max_config_bytes = 65536
+cfd320_max_grid = 256
+cfd320_pressure_iters = 80
+cfd320_sor_omega = "1.75"
+cfd320_div_tol = "1e-5"
+cfd320_ghia_rms_tol = "0.03"
+cfd320_poiseuille_tol = "1e-4"
+cfd320_run_id = "n320-cfd-v1"
+cfd320_artifact_subdir = "node320-cfd"

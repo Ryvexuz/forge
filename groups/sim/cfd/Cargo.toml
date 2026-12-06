@@ -1,0 +1,10 @@
+[package]
+name = "cfd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "2D staggered MAC-grid incompressible Navier-Stokes projection solver, Ghia cavity benchmark, and k-epsilon turbulence (Node 3.20)."
+
+[dependencies]
+
+[dev-dependencies]
