@@ -1,0 +1,13 @@
+nle316_max_config_bytes = 65536
+nle316_ticks_per_sec = 60000
+nle316_fps = 30
+nle316_4k_width = 3840
+nle316_4k_height = 2160
+nle316_proxy_width = 1280
+nle316_proxy_height = 720
+nle316_duration_sec = 600
+nle316_max_tracks = 64
+nle316_max_clips = 4096
+nle316_frame_budget_us = 10000
+nle316_run_id = "n316-nle-v1"
+nle316_artifact_subdir = "node316-nle"

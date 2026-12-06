@@ -1,0 +1,10 @@
+[package]
+name = "nle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Integer-tick multitrack nonlinear video editor, proxy mapping, undoable trim/roll/razor, and 4K render queue (Node 3.16)."
+
+[dependencies]
+
+[dev-dependencies]
