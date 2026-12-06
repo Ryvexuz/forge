@@ -1,0 +1,12 @@
+[package]
+name = "game-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta snapshot replication, and standalone portable build bundler (Node 4.1)."
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+live-link = { path = "../../../core/live-link" }
+
+[dev-dependencies]

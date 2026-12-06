@@ -1,0 +1,4 @@
+[crate]
+name = "game-runtime"
+group = "game"
+node = "4.1"
