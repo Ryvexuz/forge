@@ -1,0 +1,16 @@
+[package]
+name = "brep-kernel"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "brep_kernel"
+path = "src/lib.rs"
+
+[[example]]
+name = "cad_acceptance"
+path = "examples/cad_acceptance.rs"
+
+[dependencies]
+
+[dev-dependencies]

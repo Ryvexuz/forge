@@ -1,0 +1,44 @@
+# Broadsword Node 3.10 STEP Fixture Provenance (LF-only)
+schema = 1
+
+case.box-mm.file = "box-mm.step"
+case.box-mm.source = "independent-ap214-authoring"
+case.box-mm.licence = "Apache-2.0 OR MIT"
+case.box-mm.tool_version = "broadsword-t1-2026.12"
+case.box-mm.bytes = 4942
+case.box-mm.fnv1a_64 = "0xc385bcd82df7b482"
+
+case.box-m.file = "box-m.step"
+case.box-m.source = "independent-ap214-authoring"
+case.box-m.licence = "Apache-2.0 OR MIT"
+case.box-m.tool_version = "broadsword-t1-2026.12"
+case.box-m.bytes = 4949
+case.box-m.fnv1a_64 = "0x7ad72d056db6dde5"
+
+case.quarter-cylinder.file = "quarter-cylinder.step"
+case.quarter-cylinder.source = "independent-ap214-authoring"
+case.quarter-cylinder.licence = "Apache-2.0 OR MIT"
+case.quarter-cylinder.tool_version = "broadsword-t1-2026.12"
+case.quarter-cylinder.bytes = 2101
+case.quarter-cylinder.fnv1a_64 = "0xff80bdab7fa2edef"
+
+case.curved-solid.file = "curved-solid.step"
+case.curved-solid.source = "independent-ap214-authoring"
+case.curved-solid.licence = "Apache-2.0 OR MIT"
+case.curved-solid.tool_version = "broadsword-t1-2026.12"
+case.curved-solid.bytes = 5421
+case.curved-solid.fnv1a_64 = "0xa4c9b7d4cb19ec67"
+
+case.open-shell.file = "open-shell.step"
+case.open-shell.source = "independent-ap214-authoring"
+case.open-shell.licence = "Apache-2.0 OR MIT"
+case.open-shell.tool_version = "broadsword-t1-2026.12"
+case.open-shell.bytes = 4592
+case.open-shell.fnv1a_64 = "0x4c85e1bc3bb962c7"
+
+case.malformed.file = "malformed.step"
+case.malformed.source = "independent-ap214-authoring"
+case.malformed.licence = "Apache-2.0 OR MIT"
+case.malformed.tool_version = "broadsword-t1-2026.12"
+case.malformed.bytes = 419
+case.malformed.fnv1a_64 = "0x6f19601a585df983"
