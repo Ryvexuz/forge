@@ -1,0 +1,13 @@
+[package]
+name = "game-editor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Undoable game level editor, isolated PIE session, visual scripting graph, prefab overrides, VFX emitter, and spatial level streaming (Node 4.2)."
+
+[dependencies]
+asset-db = { path = "../../../core/asset-db" }
+live-link = { path = "../../../core/live-link" }
+game-runtime = { path = "../game-runtime" }
+
+[dev-dependencies]

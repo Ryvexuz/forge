@@ -1,0 +1,4 @@
+[crate]
+name = "game-editor"
+group = "game"
+node = "4.2"

@@ -1,0 +1,404 @@
+//! Game level editor: undo/redo hierarchy, isolated PIE, visual scripting, prefabs, VFX, streaming (Node 4.2).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use asset_db::{AssetId, fnv1a_64};
+use game_runtime::{GameRuntime, NavGrid};
+use live_link::LiveDocument;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneNode {
+    pub id: u64,
+    pub name: String,
+    pub parent: Option<u64>,
+    pub pos: [f64; 3],
+    pub rot_euler: [f64; 3],
+    pub scale: [f64; 3],
+    pub mass_kg: f64,
+    pub restitution: f64,
+    pub asset_id: Option<AssetId>,
+    pub prefab_id: Option<String>,
+    pub props: BTreeMap<String, String>,
+    pub overridden_keys: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrefabTemplate {
+    pub id: String,
+    pub default_mass_kg: f64,
+    pub props: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+pub struct SceneEditor {
+    pub nodes: BTreeMap<u64, SceneNode>,
+    pub prefabs: BTreeMap<String, PrefabTemplate>,
+    next_id: u64,
+    undo_stack: Vec<BTreeMap<u64, SceneNode>>,
+    redo_stack: Vec<BTreeMap<u64, SceneNode>>,
+}
+
+impl SceneEditor {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            ..Self::default()
+        }
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_stack.push(self.nodes.clone());
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.nodes.clone());
+        self.nodes = prev;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.nodes.clone());
+        self.nodes = next;
+        true
+    }
+
+    pub fn create_node(
+        &mut self,
+        name: impl Into<String>,
+        parent: Option<u64>,
+        pos: [f64; 3],
+        mass_kg: f64,
+    ) -> u64 {
+        self.push_undo();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.nodes.insert(
+            id,
+            SceneNode {
+                id,
+                name: name.into(),
+                parent,
+                pos,
+                rot_euler: [0.0; 3],
+                scale: [1.0; 3],
+                mass_kg: mass_kg.max(0.01),
+                restitution: 0.25,
+                asset_id: None,
+                prefab_id: None,
+                props: BTreeMap::new(),
+                overridden_keys: BTreeSet::new(),
+            },
+        );
+        id
+    }
+
+    pub fn move_node(&mut self, id: u64, new_pos: [f64; 3]) -> Result<(), String> {
+        if !self.nodes.contains_key(&id) {
+            return Err(format!("node {id} not found"));
+        }
+        self.push_undo();
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.pos = new_pos;
+        }
+        Ok(())
+    }
+
+    pub fn reparent_node(&mut self, id: u64, new_parent: Option<u64>) -> Result<(), String> {
+        if !self.nodes.contains_key(&id) {
+            return Err(format!("node {id} not found"));
+        }
+        if new_parent == Some(id) {
+            return Err("cannot parent node to itself".into());
+        }
+        self.push_undo();
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.parent = new_parent;
+        }
+        Ok(())
+    }
+
+    pub fn delete_node(&mut self, id: u64) -> bool {
+        if !self.nodes.contains_key(&id) {
+            return false;
+        }
+        self.push_undo();
+        self.nodes.remove(&id);
+        true
+    }
+
+    pub fn register_prefab(&mut self, prefab: PrefabTemplate) {
+        self.prefabs.insert(prefab.id.clone(), prefab);
+    }
+
+    pub fn instantiate_prefab(
+        &mut self,
+        prefab_id: &str,
+        instance_name: impl Into<String>,
+        pos: [f64; 3],
+    ) -> Result<u64, String> {
+        let tpl = self
+            .prefabs
+            .get(prefab_id)
+            .ok_or_else(|| format!("unknown prefab '{prefab_id}'"))?
+            .clone();
+        self.push_undo();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.nodes.insert(
+            id,
+            SceneNode {
+                id,
+                name: instance_name.into(),
+                parent: None,
+                pos,
+                rot_euler: [0.0; 3],
+                scale: [1.0; 3],
+                mass_kg: tpl.default_mass_kg,
+                restitution: 0.25,
+                asset_id: None,
+                prefab_id: Some(tpl.id),
+                props: tpl.props,
+                overridden_keys: BTreeSet::new(),
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn set_instance_override(&mut self, id: u64, key: &str, val: &str) -> Result<(), String> {
+        if !self.nodes.contains_key(&id) {
+            return Err(format!("node {id} not found"));
+        }
+        self.push_undo();
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.props.insert(key.to_string(), val.to_string());
+            n.overridden_keys.insert(key.to_string());
+        }
+        Ok(())
+    }
+
+    pub fn update_prefab_prop(&mut self, prefab_id: &str, key: &str, val: &str) -> Result<usize, String> {
+        let tpl = self
+            .prefabs
+            .get_mut(prefab_id)
+            .ok_or_else(|| format!("unknown prefab '{prefab_id}'"))?;
+        tpl.props.insert(key.to_string(), val.to_string());
+        let mut propagated = 0;
+        for node in self.nodes.values_mut() {
+            if node.prefab_id.as_deref() == Some(prefab_id) && !node.overridden_keys.contains(key) {
+                node.props.insert(key.to_string(), val.to_string());
+                propagated += 1;
+            }
+        }
+        Ok(propagated)
+    }
+
+    pub fn spawn_live_part_node(
+        &mut self,
+        doc: &LiveDocument,
+        part_id: &str,
+        pos: [f64; 3],
+    ) -> Result<u64, String> {
+        let body = doc.spawn_game_body(part_id).map_err(|e| e.to_string())?;
+        self.push_undo();
+        let id = self.next_id;
+        self.next_id += 1;
+        self.nodes.insert(
+            id,
+            SceneNode {
+                id,
+                name: part_id.to_string(),
+                parent: None,
+                pos,
+                rot_euler: [0.0; 3],
+                scale: [1.0; 3],
+                mass_kg: body.mass_kg,
+                restitution: body.restitution_coeff,
+                asset_id: Some(body.source_asset),
+                prefab_id: None,
+                props: BTreeMap::new(),
+                overridden_keys: BTreeSet::new(),
+            },
+        );
+        Ok(id)
+    }
+
+    pub fn start_pie(&self, nav: NavGrid) -> PieSession {
+        let mut runtime = GameRuntime::new(nav);
+        for node in self.nodes.values() {
+            runtime.spawn_entity(
+                node.name.clone(),
+                node.pos,
+                [0.0; 3],
+                node.mass_kg,
+                node.restitution,
+                node.asset_id,
+            );
+        }
+        PieSession { runtime }
+    }
+
+    pub fn authored_digest(&self) -> u64 {
+        let mut s = String::new();
+        for n in self.nodes.values() {
+            s.push_str(&format!(
+                "{}:{}:{:.6},{:.6},{:.6}:{:.6};",
+                n.id, n.name, n.pos[0], n.pos[1], n.pos[2], n.mass_kg
+            ));
+        }
+        fnv1a_64(s.as_bytes())
+    }
+}
+
+pub struct PieSession {
+    pub runtime: GameRuntime,
+}
+
+impl PieSession {
+    pub fn step_frames(&mut self, frames: usize, dt: f64) {
+        for _ in 0..frames {
+            self.runtime.step_fixed(dt);
+        }
+    }
+}
+
+/// Visual scripting DAG nodes for gameplay triggers/behaviors.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScriptOp {
+    Const(f64),
+    Param(String),
+    Add(usize, usize),
+    Mul(usize, usize),
+    Clamp { src: usize, min: f64, max: f64 },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScriptGraph {
+    pub ops: Vec<ScriptOp>,
+}
+
+impl ScriptGraph {
+    pub fn add_node(&mut self, op: ScriptOp) -> usize {
+        let idx = self.ops.len();
+        self.ops.push(op);
+        idx
+    }
+
+    pub fn eval(&self, node_idx: usize, params: &BTreeMap<String, f64>) -> Result<f64, String> {
+        let op = self
+            .ops
+            .get(node_idx)
+            .ok_or_else(|| format!("invalid script node index {node_idx}"))?;
+        match op {
+            ScriptOp::Const(v) => Ok(*v),
+            ScriptOp::Param(k) => params
+                .get(k)
+                .copied()
+                .ok_or_else(|| format!("missing script param '{k}'")),
+            ScriptOp::Add(a, b) => Ok(self.eval(*a, params)? + self.eval(*b, params)?),
+            ScriptOp::Mul(a, b) => Ok(self.eval(*a, params)? * self.eval(*b, params)?),
+            ScriptOp::Clamp { src, min, max } => Ok(self.eval(*src, params)?.clamp(*min, *max)),
+        }
+    }
+}
+
+/// Deterministic VFX particle emitter.
+#[derive(Debug, Clone)]
+pub struct Particle {
+    pub pos: [f64; 3],
+    pub vel: [f64; 3],
+    pub age_s: f64,
+    pub life_s: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct VfxEmitter {
+    pub origin: [f64; 3],
+    pub emit_rate_hz: f64,
+    pub particle_life_s: f64,
+    pub initial_vel: [f64; 3],
+    accum: f64,
+    pub particles: Vec<Particle>,
+}
+
+impl VfxEmitter {
+    pub fn new(origin: [f64; 3], emit_rate_hz: f64, particle_life_s: f64, initial_vel: [f64; 3]) -> Self {
+        Self {
+            origin,
+            emit_rate_hz,
+            particle_life_s,
+            initial_vel,
+            accum: 0.0,
+            particles: Vec::new(),
+        }
+    }
+
+    pub fn step(&mut self, dt: f64) {
+        self.accum += dt * self.emit_rate_hz;
+        while self.accum >= 1.0 {
+            self.accum -= 1.0;
+            self.particles.push(Particle {
+                pos: self.origin,
+                vel: self.initial_vel,
+                age_s: 0.0,
+                life_s: self.particle_life_s,
+            });
+        }
+        for p in &mut self.particles {
+            p.age_s += dt;
+            p.vel[1] -= 9.81 * dt;
+            for axis in 0..3 {
+                p.pos[axis] += p.vel[axis] * dt;
+            }
+        }
+        self.particles.retain(|p| p.age_s < p.life_s);
+    }
+}
+
+pub type ChunkCoord = (i32, i32);
+
+/// Grid chunk level streaming manager.
+#[derive(Debug, Clone)]
+pub struct StreamingWorld {
+    pub chunk_size_m: f64,
+    pub loaded: BTreeSet<ChunkCoord>,
+}
+
+impl StreamingWorld {
+    pub fn new(chunk_size_m: f64) -> Self {
+        Self {
+            chunk_size_m: chunk_size_m.max(1.0),
+            loaded: BTreeSet::new(),
+        }
+    }
+
+    pub fn update_viewer(&mut self, pos: [f64; 3], radius_m: f64) -> (Vec<ChunkCoord>, Vec<ChunkCoord>) {
+        let min_cx = ((pos[0] - radius_m) / self.chunk_size_m).floor() as i32;
+        let max_cx = ((pos[0] + radius_m) / self.chunk_size_m).floor() as i32;
+        let min_cz = ((pos[2] - radius_m) / self.chunk_size_m).floor() as i32;
+        let max_cz = ((pos[2] + radius_m) / self.chunk_size_m).floor() as i32;
+
+        let mut target = BTreeSet::new();
+        for cx in min_cx..=max_cx {
+            for cz in min_cz..=max_cz {
+                let center_x = (f64::from(cx) + 0.5) * self.chunk_size_m;
+                let center_z = (f64::from(cz) + 0.5) * self.chunk_size_m;
+                let d2 = (center_x - pos[0]).powi(2) + (center_z - pos[2]).powi(2);
+                if d2 <= (radius_m + 0.75 * self.chunk_size_m).powi(2) {
+                    target.insert((cx, cz));
+                }
+            }
+        }
+
+        let loaded_now: Vec<_> = target.difference(&self.loaded).copied().collect();
+        let unloaded_now: Vec<_> = self.loaded.difference(&target).copied().collect();
+        self.loaded = target;
+        (loaded_now, unloaded_now)
+    }
+}
