@@ -1,0 +1,10 @@
+[package]
+name = "daw"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Multitrack DAW recording punch-in, MIDI piano-roll editor, sample-accurate automation, bus routing, and PCM WAV mixdown (Node 3.18)."
+
+[dependencies]
+
+[dev-dependencies]

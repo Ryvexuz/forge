@@ -1,0 +1,9 @@
+daw318_max_config_bytes = 65536
+daw318_sample_rate = 48000
+daw318_ticks_per_beat = 960
+daw318_max_tracks = 128
+daw318_max_buses = 64
+daw318_automation_tol = "1e-6"
+daw318_limiter_ceiling = "0.98"
+daw318_run_id = "n318-daw-v1"
+daw318_artifact_subdir = "node318-daw"
