@@ -1,0 +1,8 @@
+fem319_max_config_bytes = 65536
+fem319_max_dofs = 65536
+fem319_cg_max_iters = 5000
+fem319_cg_tol = "1e-10"
+fem319_deflection_tol_rel = "0.01"
+fem319_modal_tol_rel = "0.02"
+fem319_run_id = "n319-fem-v1"
+fem319_artifact_subdir = "node319-fem"

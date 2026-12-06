@@ -1,0 +1,10 @@
+[package]
+name = "fem"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Sparse CSR finite-element solver for 3D tet elasticity, Euler-Bernoulli beams, thermal conduction, and modal analysis (Node 3.19)."
+
+[dependencies]
+
+[dev-dependencies]
