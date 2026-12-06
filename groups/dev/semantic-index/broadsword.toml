@@ -1,0 +1,4 @@
+[crate]
+name = "semantic-index"
+group = "dev"
+node = "3.26"
