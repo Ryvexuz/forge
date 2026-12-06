@@ -1,0 +1,26 @@
+# Broadsword Node 3.11 Parametric CAD Fixture Provenance (LF-only)
+schema = 1
+
+case.prism.file = "prism.case"
+case.prism.author = "Broadsword QA (T1)"
+case.prism.licence = "Apache-2.0 OR MIT"
+case.prism.formula_source = "Closed-form rectangular prism volume, surface area, centroid, and face normals"
+case.prism.tool_version = "broadsword-t1-2026.12"
+case.prism.bytes = 904
+case.prism.fnv1a_64 = "0x7927bf770d371714"
+
+case.cylinder.file = "cylinder.case"
+case.cylinder.author = "Broadsword QA (T1)"
+case.cylinder.licence = "Apache-2.0 OR MIT"
+case.cylinder.formula_source = "Closed-form right circular cylinder volume, surface area, centroid, and radial normal"
+case.cylinder.tool_version = "broadsword-t1-2026.12"
+case.cylinder.bytes = 900
+case.cylinder.fnv1a_64 = "0x01ff290be7167ee4"
+
+case.mixed.file = "mixed.case"
+case.mixed.author = "Broadsword QA (T1)"
+case.mixed.licence = "Apache-2.0 OR MIT"
+case.mixed.formula_source = "Closed-form stepped cylinder + rectangular boss + fillet + chamfer analytic moments"
+case.mixed.tool_version = "broadsword-t1-2026.12"
+case.mixed.bytes = 2303
+case.mixed.fnv1a_64 = "0x9c45fa523e045174"

@@ -1,0 +1,38 @@
+# Resources and limits
+max_config_bytes = 65536
+max_input_bytes = 2097152
+max_output_bytes = 16777216
+max_features = 256
+max_history_entries = 128
+max_sketch_entities = 256
+max_sketch_iterations = 64
+max_root_search_levels = 12
+
+# Paths and protocol
+fixture_dir = "tests/fixtures"
+artifact_subdir = "node311-parametric"
+doc_format_version = 1
+canonical_unit = "mm"
+
+# Numeric bands
+coord_abs_max_mm = "1e6"
+dim_min_mm = "0.1"
+dim_max_mm = "1e4"
+radius_min_mm = "0.05"
+radius_max_mm = "1e3"
+chamfer_min_mm = "0.05"
+chamfer_max_mm = "1e3"
+angle_min_deg = "1.0"
+angle_max_deg = "360.0"
+
+# Sketch solver tolerances
+sketch_residual_tol = "1e-10"
+sketch_rank_tol = "1e-8"
+
+# Acceptance budgets
+length_tol_mm = "1e-5"
+area_tol_mm2 = "1e-4"
+volume_abs_tol_mm3 = "1e-4"
+volume_rel_tol = "1e-8"
+normal_tol = "1e-6"
+seed = 20261206

@@ -1,0 +1,13 @@
+[package]
+name = "parametric-cad"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "parametric_cad"
+path = "src/lib.rs"
+
+[dependencies]
+brep-kernel = { path = "../brep-kernel" }
+
+[dev-dependencies]
