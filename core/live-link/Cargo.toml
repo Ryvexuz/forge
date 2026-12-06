@@ -1,0 +1,11 @@
+[package]
+name = "live-link"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Shared cross-mode LiveDocument preserving CAD, FEM, and Game Engine physical properties with atomic rollback (Node 5.2)."
+
+[dependencies]
+asset-db = { path = "../asset-db" }
+
+[dev-dependencies]

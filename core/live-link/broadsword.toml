@@ -1,0 +1,4 @@
+[crate]
+name = "live-link"
+group = "core"
+node = "5.2"
