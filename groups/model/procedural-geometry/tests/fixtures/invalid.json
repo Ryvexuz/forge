@@ -1,0 +1,13 @@
+{
+  "schema": "pg_invalid_v1",
+  "cases": [
+    "cycle_graph",
+    "duplicate_json_key",
+    "unknown_asset_version",
+    "missing_port",
+    "nan_dimension",
+    "out_of_range_floors",
+    "script_fuel_exceeded",
+    "script_io_escape"
+  ]
+}

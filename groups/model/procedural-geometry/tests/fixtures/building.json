@@ -1,0 +1,29 @@
+{
+  "schema": "pg_fixture_v1",
+  "cases": [
+    {
+      "id": "default_building",
+      "width_num": 4,
+      "width_den": 1,
+      "floor_height_num": 3,
+      "floor_height_den": 1,
+      "floors": 3,
+      "material_tag": "concrete",
+      "expected_boxes": 3,
+      "expected_vertices": 24,
+      "expected_faces": 18
+    },
+    {
+      "id": "wide_tower",
+      "width_num": 15,
+      "width_den": 2,
+      "floor_height_num": 7,
+      "floor_height_den": 2,
+      "floors": 5,
+      "material_tag": "glass_steel",
+      "expected_boxes": 5,
+      "expected_vertices": 40,
+      "expected_faces": 30
+    }
+  ]
+}
