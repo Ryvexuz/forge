@@ -1,0 +1,10 @@
+[package]
+name = "asset-db"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Unified content-addressed asset database with live cross-mode pub/sub invalidation, cycle-checked dependency DAG, and v1->v2 schema migration (Node 5.1)."
+
+[dependencies]
+
+[dev-dependencies]

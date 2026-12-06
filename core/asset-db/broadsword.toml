@@ -1,0 +1,4 @@
+[crate]
+name = "asset-db"
+group = "core"
+node = "5.1"
