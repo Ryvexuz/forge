@@ -1,0 +1,353 @@
+//! Public sandboxed agent automation API & text-brief level builder (`core/agent-api`, Node 5.3).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use asset_db::{AssetId, AssetKind};
+use live_link::{LiveDocument, MaterialSpec};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandKind {
+    SpawnBox,
+    PlaceSpawn,
+    PlaceGoal,
+    AssignMaterial,
+    RemoveEntity,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentCommand {
+    pub kind: CommandKind,
+    pub entity_id: String,
+    pub pos: [f64; 3],
+    pub scale: [f64; 3],
+    pub material: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyBudget {
+    pub max_commands: usize,
+    pub max_entities: usize,
+    pub allow_destructive: bool,
+    pub denied_commands: BTreeSet<String>,
+}
+
+impl Default for PolicyBudget {
+    fn default() -> Self {
+        Self {
+            max_commands: 128,
+            max_entities: 64,
+            allow_destructive: false,
+            denied_commands: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LevelEntity {
+    pub id: String,
+    pub role: String,
+    pub pos: [f64; 3],
+    pub scale: [f64; 3],
+    pub asset_id: AssetId,
+    pub material: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltLevel {
+    pub title: String,
+    pub entities: Vec<LevelEntity>,
+    pub spawn_pos: [f64; 3],
+    pub goal_pos: [f64; 3],
+    pub asset_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    BudgetExceeded(String),
+    PolicyDenied(String),
+    UnknownEntity(String),
+    ValidationFailed(String),
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BudgetExceeded(m) => write!(f, "agent budget exceeded: {m}"),
+            Self::PolicyDenied(m) => write!(f, "agent policy denied: {m}"),
+            Self::UnknownEntity(e) => write!(f, "unknown entity: {e}"),
+            Self::ValidationFailed(m) => write!(f, "level validation failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    cmd: AgentCommand,
+    entities: BTreeMap<String, LevelEntity>,
+    spawn_pos: Option<[f64; 3]>,
+    goal_pos: Option<[f64; 3]>,
+}
+
+pub struct AgentSession {
+    pub doc: LiveDocument,
+    pub budget: PolicyBudget,
+    entities: BTreeMap<String, LevelEntity>,
+    spawn_pos: Option<[f64; 3]>,
+    goal_pos: Option<[f64; 3]>,
+    history: Vec<HistoryEntry>,
+    commands_used: usize,
+}
+
+impl AgentSession {
+    pub fn new(budget: PolicyBudget) -> Self {
+        Self {
+            doc: LiveDocument::new(),
+            budget,
+            entities: BTreeMap::new(),
+            spawn_pos: None,
+            goal_pos: None,
+            history: Vec::new(),
+            commands_used: 0,
+        }
+    }
+
+    pub fn command_log(&self) -> Vec<AgentCommand> {
+        self.history.iter().map(|h| h.cmd.clone()).collect()
+    }
+
+    pub fn entity_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    pub fn apply(&mut self, cmd: AgentCommand) -> Result<(), AgentError> {
+        if self.commands_used >= self.budget.max_commands {
+            return Err(AgentError::BudgetExceeded(format!(
+                "max_commands ({}) reached",
+                self.budget.max_commands
+            )));
+        }
+        let kind_name = format!("{:?}", cmd.kind);
+        if self.budget.denied_commands.contains(&kind_name) {
+            return Err(AgentError::PolicyDenied(format!("{kind_name} blocked by policy")));
+        }
+        if cmd.kind == CommandKind::RemoveEntity && !self.budget.allow_destructive {
+            return Err(AgentError::PolicyDenied(
+                "destructive RemoveEntity denied by policy".into(),
+            ));
+        }
+
+        let prev_entities = self.entities.clone();
+        let prev_spawn = self.spawn_pos;
+        let prev_goal = self.goal_pos;
+
+        match cmd.kind {
+            CommandKind::SpawnBox => {
+                if !self.entities.contains_key(&cmd.entity_id)
+                    && self.entities.len() >= self.budget.max_entities
+                {
+                    return Err(AgentError::BudgetExceeded(format!(
+                        "max_entities ({}) reached",
+                        self.budget.max_entities
+                    )));
+                }
+                let mat_name = cmd
+                    .material
+                    .clone()
+                    .unwrap_or_else(|| "ASTM-A36-Steel".to_string());
+                let mat = if mat_name.contains("Al") {
+                    MaterialSpec::aluminum_6061()
+                } else {
+                    MaterialSpec::structural_steel()
+                };
+                let dims = [
+                    cmd.scale[0].abs().max(0.1),
+                    cmd.scale[1].abs().max(0.1),
+                    cmd.scale[2].abs().max(0.1),
+                ];
+                let rec = self
+                    .doc
+                    .publish_cad_part(&cmd.entity_id, dims, mat, 24, 12)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                self.entities.insert(
+                    cmd.entity_id.clone(),
+                    LevelEntity {
+                        id: cmd.entity_id.clone(),
+                        role: "geometry".to_string(),
+                        pos: cmd.pos,
+                        scale: cmd.scale,
+                        asset_id: rec.asset_id,
+                        material: mat_name,
+                    },
+                );
+            }
+            CommandKind::PlaceSpawn => {
+                let asset_id = self.doc.db.upsert(
+                    format!("level://markers/{}", cmd.entity_id),
+                    AssetKind::Scene,
+                    b"spawn_marker".to_vec(),
+                    BTreeMap::new(),
+                );
+                self.spawn_pos = Some(cmd.pos);
+                self.entities.insert(
+                    cmd.entity_id.clone(),
+                    LevelEntity {
+                        id: cmd.entity_id.clone(),
+                        role: "spawn".to_string(),
+                        pos: cmd.pos,
+                        scale: [1.0, 2.0, 1.0],
+                        asset_id,
+                        material: "marker".to_string(),
+                    },
+                );
+            }
+            CommandKind::PlaceGoal => {
+                let asset_id = self.doc.db.upsert(
+                    format!("level://markers/{}", cmd.entity_id),
+                    AssetKind::Scene,
+                    b"goal_marker".to_vec(),
+                    BTreeMap::new(),
+                );
+                self.goal_pos = Some(cmd.pos);
+                self.entities.insert(
+                    cmd.entity_id.clone(),
+                    LevelEntity {
+                        id: cmd.entity_id.clone(),
+                        role: "goal".to_string(),
+                        pos: cmd.pos,
+                        scale: [1.5, 1.5, 1.5],
+                        asset_id,
+                        material: "marker".to_string(),
+                    },
+                );
+            }
+            CommandKind::AssignMaterial => {
+                let ent = self
+                    .entities
+                    .get_mut(&cmd.entity_id)
+                    .ok_or_else(|| AgentError::UnknownEntity(cmd.entity_id.clone()))?;
+                let mat = cmd
+                    .material
+                    .clone()
+                    .unwrap_or_else(|| "Al-6061-T6".to_string());
+                ent.material = mat;
+            }
+            CommandKind::RemoveEntity => {
+                if self.entities.remove(&cmd.entity_id).is_none() {
+                    return Err(AgentError::UnknownEntity(cmd.entity_id));
+                }
+            }
+        }
+
+        self.commands_used += 1;
+        self.history.push(HistoryEntry {
+            cmd,
+            entities: prev_entities,
+            spawn_pos: prev_spawn,
+            goal_pos: prev_goal,
+        });
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.history.pop() else {
+            return false;
+        };
+        self.entities = prev.entities;
+        self.spawn_pos = prev.spawn_pos;
+        self.goal_pos = prev.goal_pos;
+        true
+    }
+
+    pub fn replay(&mut self, commands: &[AgentCommand]) -> Result<(), AgentError> {
+        for cmd in commands {
+            self.apply(cmd.clone())?;
+        }
+        Ok(())
+    }
+
+    pub fn snapshot_level(&self, title: impl Into<String>) -> Result<BuiltLevel, AgentError> {
+        let spawn = self
+            .spawn_pos
+            .ok_or_else(|| AgentError::ValidationFailed("missing player spawn".into()))?;
+        let goal = self
+            .goal_pos
+            .ok_or_else(|| AgentError::ValidationFailed("missing level goal".into()))?;
+        let dist_sq = (goal[0] - spawn[0]).powi(2)
+            + (goal[1] - spawn[1]).powi(2)
+            + (goal[2] - spawn[2]).powi(2);
+        if dist_sq < 1.0 {
+            return Err(AgentError::ValidationFailed(
+                "goal must be separated from spawn".into(),
+            ));
+        }
+        Ok(BuiltLevel {
+            title: title.into(),
+            entities: self.entities.values().cloned().collect(),
+            spawn_pos: spawn,
+            goal_pos: goal,
+            asset_count: self.doc.db.asset_count(),
+        })
+    }
+
+    /// Generates and executes a level plan from a text brief using ONLY public `apply(...)` API calls.
+    pub fn build_level_from_brief(&mut self, brief: &str) -> Result<BuiltLevel, AgentError> {
+        let lower = brief.to_ascii_lowercase();
+        let platform_count = brief
+            .split_whitespace()
+            .find_map(|w| w.parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(1, 16);
+        let use_aluminum = lower.contains("aluminum") || lower.contains("light");
+        let mat_name = if use_aluminum {
+            "Al-6061-T6".to_string()
+        } else {
+            "ASTM-A36-Steel".to_string()
+        };
+
+        // Ground floor
+        self.apply(AgentCommand {
+            kind: CommandKind::SpawnBox,
+            entity_id: "floor_main".to_string(),
+            pos: [0.0, -0.5, 0.0],
+            scale: [30.0, 1.0, 12.0],
+            material: Some(mat_name.clone()),
+        })?;
+
+        // Stepping platforms parsed from brief
+        for i in 0..platform_count {
+            let x = -8.0 + (i as f64) * 5.0;
+            let y = 1.2 + (i as f64) * 0.9;
+            self.apply(AgentCommand {
+                kind: CommandKind::SpawnBox,
+                entity_id: format!("platform_{i}"),
+                pos: [x, y, 0.0],
+                scale: [3.5, 0.5, 4.0],
+                material: Some(mat_name.clone()),
+            })?;
+        }
+
+        // Player spawn & final goal
+        self.apply(AgentCommand {
+            kind: CommandKind::PlaceSpawn,
+            entity_id: "player_spawn".to_string(),
+            pos: [-12.0, 0.5, 0.0],
+            scale: [1.0, 2.0, 1.0],
+            material: None,
+        })?;
+
+        let last_x = -8.0 + ((platform_count - 1) as f64) * 5.0;
+        let last_y = 1.2 + ((platform_count - 1) as f64) * 0.9 + 1.0;
+        self.apply(AgentCommand {
+            kind: CommandKind::PlaceGoal,
+            entity_id: "level_goal".to_string(),
+            pos: [last_x, last_y, 0.0],
+            scale: [1.5, 1.5, 1.5],
+            material: None,
+        })?;
+
+        self.snapshot_level(brief.trim())
+    }
+}

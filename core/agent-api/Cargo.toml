@@ -1,0 +1,12 @@
+[package]
+name = "agent-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Public sandboxed agent automation session, deterministic replay/undo log, and text-brief level builder (Node 5.3)."
+
+[dependencies]
+asset-db = { path = "../asset-db" }
+live-link = { path = "../live-link" }
+
+[dev-dependencies]

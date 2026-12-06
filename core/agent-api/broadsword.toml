@@ -1,0 +1,4 @@
+[crate]
+name = "agent-api"
+group = "core"
+node = "5.3"
