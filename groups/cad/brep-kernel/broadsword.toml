@@ -1,0 +1,44 @@
+# Broadsword Node 3.10 B-rep Kernel Configuration
+# Strict LF-only narrow TOML: all 27 keys are required; no silent defaults.
+
+# Resources and limits
+max_config_bytes = 65536
+max_input_bytes = 4194304
+max_output_bytes = 16777216
+max_entities = 65536
+max_faces = 4096
+max_edges = 16384
+max_vertices = 16384
+max_nurbs_degree = 12
+max_nurbs_poles = 256
+max_root_search_levels = 12
+
+# Paths and protocol
+fixture_dir = "tests/fixtures"
+artifact_subdir = "node310-cad"
+approved_schema = "AUTOMOTIVE_DESIGN"
+canonical_unit = "mm"
+
+# Primary case parameters
+primary_box_a_mm = "20.0"
+primary_box_b_mm = "30.0"
+primary_box_l_mm = "40.0"
+primary_fillet_radius_mm = "2.0"
+seed = 20261206
+
+# Numeric bands (canonical mm)
+coord_abs_max_mm = "1e6"
+length_min_mm = "1e-4"
+length_max_mm = "1e5"
+radius_min_mm = "1e-3"
+radius_max_mm = "1e4"
+weight_min = "1e-6"
+weight_max = "1e6"
+
+# Acceptance budgets
+length_tol_mm = "1e-5"
+normal_tol = "1e-6"
+volume_abs_tol_mm3 = "1e-4"
+volume_rel_tol = "1e-8"
+area_abs_tol_mm2 = "1e-4"
+area_rel_tol = "1e-8"

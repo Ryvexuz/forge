@@ -1,0 +1,8 @@
+case_id	kind	units	solid_count	closed_manifold	bbox_min_x	bbox_min_y	bbox_min_z	bbox_max_x	bbox_max_y	bbox_max_z	volume_mm3	volume_uncertainty_mm3	surface_area_mm2	area_uncertainty_mm2	fillet_radius_mm	expected_normal_tol	notes
+box-mm	solid	mm	1	true	0.0	0.0	0.0	20.0	30.0	40.0	24000.0	0.0	5200.0	0.0	0.0	1e-6	analytic 20x30x40 mm box
+box-m	solid	m	1	true	0.0	0.0	0.0	20.0	30.0	40.0	24000.0	0.0	5200.0	0.0	0.0	1e-6	analytic 0.02x0.03x0.04 m box scaled to mm
+box-mm-fillet	fillet_solid	mm	1	true	0.0	0.0	0.0	20.0	30.0	40.0	23965.66370614359	0.0	5163.946891450771	0.0	2.0	1e-6	analytic box filleted at (20,30,z) r=2mm
+quarter-cylinder	open_surface	mm	0	false	0.0	0.0	0.0	10.0	10.0	20.0	0.0	0.0	314.1592653589793	1e-9	0.0	1e-6	rational NURBS quarter cylinder patch R=10 H=20
+curved-solid	nurbs_solid	mm	1	true	0.0	0.0	0.0	10.0	10.0	20.0	1570.7963267948965	1e-9	871.238898038469	1e-9	0.0	1e-6	closed quarter-cylinder sector solid R=10 H=20
+open-shell	reject_open_shell	mm	0	false	0.0	0.0	0.0	20.0	30.0	40.0	0.0	0.0	0.0	0.0	0.0	1e-6	open 5-face shell must be rejected as solid
+malformed	reject_malformed	mm	0	false	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	0.0	1e-6	truncated STEP input must be rejected
