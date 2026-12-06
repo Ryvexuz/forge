@@ -1,0 +1,8 @@
+# Hand-computed coverage cases for deterministic rasterizer (scale 0..255)
+# Format: case=<name> width=<w> height=<h> cmds=<semicolon_separated_cmds> check=<x,y:expected;...>
+# 1) Axis-aligned 4x4 square [1,5]x[1,5] on 6x6 canvas: exact 255 inside, 0 outside.
+case=square_aligned width=6 height=6 cmds=M 1 1;L 5 1;L 5 5;L 1 5;Z check=0,0:0;1,1:255;2,2:255;4,4:255;5,5:0
+# 2) Half-pixel shifted square [1.5,4.5]x[1.5,4.5] on 6x6 canvas: 64 corners, 128 edges, 255 interior.
+case=square_half_pixel width=6 height=6 cmds=M 1.5 1.5;L 4.5 1.5;L 4.5 4.5;L 1.5 4.5;Z check=0,0:0;1,1:64;2,1:128;4,1:64;1,2:128;2,2:255;3,3:255;4,4:64
+# 3) Right triangle (1,1)-(5,1)-(1,5) on 6x6 canvas: 128 on diagonal, 255 inside, 0 outside.
+case=triangle_right width=6 height=6 cmds=M 1 1;L 5 1;L 1 5;Z check=1,1:255;2,1:255;4,1:128;3,2:128;2,3:128;1,4:128;4,4:0

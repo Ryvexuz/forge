@@ -1,0 +1,256 @@
+use std::collections::HashMap;
+
+use crate::font::{FontFace, OutlineCmd};
+use crate::image::{CoverageBuffer, RgbaImage};
+use crate::layout::TextLayout;
+use crate::raster::{RasterCmd, rasterize_coverage};
+
+#[derive(Debug, Clone)]
+struct CachedGlyphBitmap {
+    x_offset: isize,
+    y_offset: isize,
+    width: usize,
+    height: usize,
+    cov: Vec<u8>,
+}
+
+/// Bounded cache of rasterized glyph coverage bitmaps keyed by `(font_id, glyph_id, size_tenths_px)`.
+#[derive(Debug)]
+pub struct GlyphCache {
+    entries: HashMap<(usize, u16, u32), CachedGlyphBitmap>,
+    capacity: usize,
+}
+
+impl GlyphCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(capacity.min(4096)),
+            capacity: capacity.max(64),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get_or_rasterize(
+        &mut self,
+        font_id: usize,
+        glyph_id: u16,
+        font_size_px: f32,
+        font: &FontFace,
+    ) -> Option<&CachedGlyphBitmap> {
+        let size_key = (font_size_px * 10.0).round().max(1.0) as u32;
+        let key = (font_id, glyph_id, size_key);
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= self.capacity {
+                self.entries.clear();
+            }
+            let bmp = rasterize_font_glyph(font, glyph_id, font_size_px);
+            self.entries.insert(key, bmp);
+        }
+        self.entries.get(&key)
+    }
+}
+
+fn rasterize_font_glyph(font: &FontFace, glyph_id: u16, font_size_px: f32) -> CachedGlyphBitmap {
+    let Some(cmds) = font.outline_glyph(glyph_id) else {
+        return CachedGlyphBitmap {
+            x_offset: 0,
+            y_offset: 0,
+            width: 0,
+            height: 0,
+            cov: Vec::new(),
+        };
+    };
+    if cmds.is_empty() {
+        return CachedGlyphBitmap {
+            x_offset: 0,
+            y_offset: 0,
+            width: 0,
+            height: 0,
+            cov: Vec::new(),
+        };
+    }
+
+    let scale = font_size_px / (font.units_per_em() as f32);
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    let mut update_bounds = |x: f32, y: f32| {
+        let px = x * scale;
+        let py = -y * scale;
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    };
+
+    for &cmd in &cmds {
+        match cmd {
+            OutlineCmd::MoveTo(x, y) | OutlineCmd::LineTo(x, y) => update_bounds(x, y),
+            OutlineCmd::QuadTo(x1, y1, x, y) => {
+                update_bounds(x1, y1);
+                update_bounds(x, y);
+            }
+            OutlineCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                update_bounds(x1, y1);
+                update_bounds(x2, y2);
+                update_bounds(x, y);
+            }
+            OutlineCmd::Close => {}
+        }
+    }
+
+    if !min_x.is_finite() || max_x <= min_x || max_y <= min_y {
+        return CachedGlyphBitmap {
+            x_offset: 0,
+            y_offset: 0,
+            width: 0,
+            height: 0,
+            cov: Vec::new(),
+        };
+    }
+
+    let x0 = (min_x.floor() as isize) - 1;
+    let y0 = (min_y.floor() as isize) - 1;
+    let x1 = (max_x.ceil() as isize) + 1;
+    let y1 = (max_y.ceil() as isize) + 1;
+    let width = (x1 - x0).max(1) as usize;
+    let height = (y1 - y0).max(1) as usize;
+    let ox = x0 as f32;
+    let oy = y0 as f32;
+
+    let raster_cmds: Vec<RasterCmd> = cmds
+        .into_iter()
+        .map(|cmd| match cmd {
+            OutlineCmd::MoveTo(x, y) => RasterCmd::MoveTo(x * scale - ox, -y * scale - oy),
+            OutlineCmd::LineTo(x, y) => RasterCmd::LineTo(x * scale - ox, -y * scale - oy),
+            OutlineCmd::QuadTo(x1, y1, x, y) => RasterCmd::QuadTo(
+                x1 * scale - ox,
+                -y1 * scale - oy,
+                x * scale - ox,
+                -y * scale - oy,
+            ),
+            OutlineCmd::CubicTo(x1, y1, x2, y2, x, y) => RasterCmd::CubicTo(
+                x1 * scale - ox,
+                -y1 * scale - oy,
+                x2 * scale - ox,
+                -y2 * scale - oy,
+                x * scale - ox,
+                -y * scale - oy,
+            ),
+            OutlineCmd::Close => RasterCmd::Close,
+        })
+        .collect();
+
+    let cov = rasterize_coverage(&raster_cmds, width, height);
+    CachedGlyphBitmap {
+        x_offset: x0,
+        y_offset: y0,
+        width,
+        height,
+        cov,
+    }
+}
+
+/// Renders a `TextLayout` onto an `RgbaImage` with padding and background color.
+pub fn render_layout_to_rgba(
+    layout: &TextLayout,
+    fonts: &[FontFace],
+    padding: usize,
+    bg_rgba: [u8; 4],
+) -> RgbaImage {
+    let w = (layout.width.ceil() as usize).max(1) + padding * 2;
+    let h = (layout.height.ceil() as usize).max(1) + padding * 2;
+    let mut img = RgbaImage::filled(w, h, bg_rgba);
+    let mut cache = GlyphCache::new(1024);
+
+    for line in &layout.lines {
+        let base_y = (padding as f32) + line.baseline_y;
+        for run in &line.runs {
+            let Some(font) = fonts.get(run.font_id) else {
+                continue;
+            };
+            for glyph in &run.glyphs {
+                let gx = ((padding as f32) + glyph.x).round() as isize;
+                let gy = (base_y + glyph.y).round() as isize;
+                if let Some(bmp) =
+                    cache.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
+                {
+                    if bmp.width > 0 && bmp.height > 0 {
+                        img.blend_coverage(
+                            gx + bmp.x_offset,
+                            gy + bmp.y_offset,
+                            bmp.width,
+                            bmp.height,
+                            &bmp.cov,
+                            run.color,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    img
+}
+
+/// Rasterizes a laid-out line directly into a `CoverageBuffer` using `GlyphCache`.
+pub fn draw_layout_into_coverage(
+    layout: &TextLayout,
+    fonts: &[FontFace],
+    origin_x: f32,
+    origin_y: f32,
+    buf: &mut CoverageBuffer,
+    cache: &mut GlyphCache,
+) {
+    let bw = buf.width;
+    let bh = buf.height;
+    for line in &layout.lines {
+        let base_y = origin_y + line.baseline_y;
+        for run in &line.runs {
+            let Some(font) = fonts.get(run.font_id) else {
+                continue;
+            };
+            for glyph in &run.glyphs {
+                let gx = (origin_x + glyph.x).round() as isize;
+                let gy = (base_y + glyph.y).round() as isize;
+                if gx >= bw as isize || gy >= bh as isize {
+                    continue;
+                }
+                if let Some(bmp) =
+                    cache.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
+                {
+                    let dx = gx + bmp.x_offset;
+                    let dy = gy + bmp.y_offset;
+                    for sy in 0..bmp.height {
+                        let py = dy + sy as isize;
+                        if py < 0 || py >= bh as isize {
+                            continue;
+                        }
+                        let row_off = (py as usize) * bw;
+                        let src_off = sy * bmp.width;
+                        for sx in 0..bmp.width {
+                            let px = dx + sx as isize;
+                            if px < 0 || px >= bw as isize {
+                                continue;
+                            }
+                            let c = bmp.cov[src_off + sx];
+                            if c > 0 {
+                                let dst = &mut buf.data[row_off + (px as usize)];
+                                *dst = (*dst).saturating_add(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

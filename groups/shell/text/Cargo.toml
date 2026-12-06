@@ -1,0 +1,12 @@
+[package]
+name = "text"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+rustybuzz = "=0.20.1"
+ttf-parser = "=0.25.1"
+unicode-bidi = "=0.3.18"

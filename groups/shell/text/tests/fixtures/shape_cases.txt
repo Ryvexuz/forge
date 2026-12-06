@@ -1,0 +1,21 @@
+# Shaping test vectors for Node 1.4 (`text`)
+# Format: case=<name> font=<file> script=<name> dir=<ltr|rtl> features=<csv_or_none> text=<escaped_utf8> expected=<csv_glyph_ids> source=<provenance>
+# Expected glyph IDs are derived directly from tests/common/sfnt_builder.rs (cmap + GSUB lookup tables).
+case=lig_fi font=latin_regular.ttf script=Latin dir=ltr features=liga text=fi expected=96 source=spec_sfnt_builder
+case=lig_ffi font=latin_regular.ttf script=Latin dir=ltr features=liga text=ffi expected=97 source=spec_sfnt_builder
+case=lig_fl font=latin_regular.ttf script=Latin dir=ltr features=liga text=fl expected=98 source=spec_sfnt_builder
+case=lig_office font=latin_regular.ttf script=Latin dir=ltr features=liga text=office expected=80,97,68,70 source=spec_sfnt_builder
+case=lig_waffle font=latin_regular.ttf script=Latin dir=ltr features=liga text=waffle expected=88,66,71,98,70 source=spec_sfnt_builder
+case=lig_fish font=latin_regular.ttf script=Latin dir=ltr features=liga text=fish expected=96,84,73 source=spec_sfnt_builder
+case=noliga_fi font=latin_regular.ttf script=Latin dir=ltr features=-liga text=fi expected=71,74 source=spec_sfnt_builder
+case=noliga_ffi font=latin_regular.ttf script=Latin dir=ltr features=-liga text=ffi expected=71,71,74 source=spec_sfnt_builder
+case=noliga_fl font=latin_regular.ttf script=Latin dir=ltr features=-liga text=fl expected=71,77 source=spec_sfnt_builder
+case=noliga_office font=latin_regular.ttf script=Latin dir=ltr features=-liga text=office expected=80,71,71,74,68,70 source=spec_sfnt_builder
+case=arab_beh_isolated font=arabic.ttf script=Arabic dir=rtl features=none text=\u{0628} expected=13 source=spec_sfnt_builder
+case=arab_joining_beh font=arabic.ttf script=Arabic dir=rtl features=none text=\u{0628}\u{0628}\u{0628} expected=31,30,29 source=spec_sfnt_builder
+case=arab_joining_seen font=arabic.ttf script=Arabic dir=rtl features=none text=\u{0633}\u{0633}\u{0633} expected=45,44,43 source=spec_sfnt_builder
+case=arab_lam_alef font=arabic.ttf script=Arabic dir=rtl features=none text=\u{0644}\u{0627} expected=68 source=spec_sfnt_builder
+case=arab_salam font=arabic.ttf script=Arabic dir=rtl features=none text=\u{0633}\u{0644}\u{0627}\u{0645} expected=23,69,43 source=spec_sfnt_builder
+case=deva_kssa font=devanagari.ttf script=Devanagari dir=ltr features=none text=\u{0915}\u{094D}\u{0937} expected=35 source=spec_sfnt_builder
+case=deva_tra font=devanagari.ttf script=Devanagari dir=ltr features=none text=\u{0924}\u{094D}\u{0930} expected=36 source=spec_sfnt_builder
+case=deva_sta font=devanagari.ttf script=Devanagari dir=ltr features=none text=\u{0938}\u{094D}\u{0924} expected=37 source=spec_sfnt_builder

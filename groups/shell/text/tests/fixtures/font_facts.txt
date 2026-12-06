@@ -1,0 +1,6 @@
+# Deterministic SFNT font facts (source=spec_sfnt_builder)
+file=latin_regular.ttf family=ForgeLatin units_per_em=1000 glyphs=99 cmap=U+0041=34,U+0066=71,U+0069=74,U+006C=77,U+007A=91
+file=latin_bold.ttf family=ForgeLatinBold units_per_em=1000 glyphs=99 cmap=U+0041=34,U+0066=71,U+0069=74,U+006C=77,U+007A=91
+file=arabic.ttf family=ForgeArabic units_per_em=1000 glyphs=70 cmap=U+0627=12,U+0628=13,U+0633=19,U+0644=22,U+0645=23
+file=hebrew.ttf family=ForgeHebrew units_per_em=1000 glyphs=29 cmap=U+05D0=2,U+05D1=3,U+05DC=14,U+05DE=16,U+05EA=28
+file=devanagari.ttf family=ForgeDevanagari units_per_em=1000 glyphs=38 cmap=U+0915=8,U+0924=13,U+0930=21,U+0938=26,U+094D=34

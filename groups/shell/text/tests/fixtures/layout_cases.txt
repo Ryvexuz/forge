@@ -1,0 +1,5 @@
+# Hand-checked wrapping and rich-text span cases
+# Wrapping at width=150px with font_size=20px (each Latin char ~10-14px):
+wrap_case text=hello world foo bar max_width=130 expected_lines=2
+wrap_case text=alpha-beta gamma delta max_width=135 expected_lines=2
+wrap_case text=one\ntwo\nthree max_width=500 expected_lines=3

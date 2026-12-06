@@ -1,0 +1,17 @@
+//! Node `1.4` (`text`): font loading, OpenType shaping, UAX #9 bidi, deterministic
+//! glyph outline coverage rasterization, rich-text layout, 1M-line virtualized viewport,
+//! versioned `bwtext 1` wire format, and opaque-handle C ABI.
+
+pub mod bidi;
+pub mod doc;
+pub mod draw;
+pub mod error;
+pub mod fallback;
+pub mod ffi;
+pub mod font;
+pub mod image;
+pub mod layout;
+pub mod raster;
+pub mod shape;
+pub mod viewport;
+pub mod wire;
