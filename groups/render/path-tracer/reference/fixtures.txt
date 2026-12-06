@@ -1,0 +1,5 @@
+schema=fixtures_v1
+suite=node35_path_tracer
+cases=cornell-diffuse,cornell-glossy,furnace-white,brdf-quadrature,bvh-adversarial,denoise-edge,swatch-parity
+license=MIT OR Apache-2.0
+provenance=local-analytic-and-independent-brute-oracle
