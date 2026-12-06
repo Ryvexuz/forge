@@ -1,0 +1,90 @@
+# Node 3.1 analytic dynamics & joint reference cases (r8, r9)
+schema = 1
+declared_cases = 6
+provenance_id = "n31-dynamics-ref-v1"
+units = "m,kg,s,rad,N*s"
+
+[case:free_fall]
+kind = free_fall
+mass = 1.0
+pos0 = 0.0,10.0,0.0
+vel0 = 0.0,0.0,0.0
+gravity = 0.0,-9.81,0.0
+dt = 0.008333333333333333
+steps = 120
+expected_vel_y = -9.81
+expected_pos_y = 5.054125
+
+[case:zero_g_momentum]
+kind = zero_g_elastic_collision
+mass_a = 2.0
+pos_a = -2.0,0.0,0.0
+vel_a = 3.0,0.0,0.0
+mass_b = 1.0
+pos_b = 2.0,0.0,0.0
+vel_b = -1.5,0.0,0.0
+half_extent = 0.5
+restitution = 1.0
+friction = 0.0
+dt = 0.008333333333333333
+steps = 120
+expected_momentum_x = 4.5
+expected_post_vel_a_x = 0.0
+expected_post_vel_b_x = 4.5
+
+[case:restitution_1d_bounce]
+kind = plane_bounce
+mass = 1.0
+half_extent = 0.5
+pos0 = 0.0,0.5,0.0
+vel0 = 0.0,-4.0,0.0
+gravity = 0.0,0.0,0.0
+restitution = 0.5
+friction = 0.0
+dt = 0.008333333333333333
+expected_post_vel_y = 2.0
+expected_normal_impulse = 6.0
+
+[case:coulomb_friction_slide]
+kind = plane_friction_slide
+mass = 1.0
+half_extent = 0.5
+pos0 = 0.0,0.5,0.0
+vel0 = 5.0,0.0,0.0
+gravity = 0.0,-10.0,0.0
+restitution = 0.0
+friction = 0.5
+dt = 0.008333333333333333
+steps = 60
+expected_decel_x = -5.0
+expected_vel_x_after_60 = 2.5
+
+[case:static_distance_joint]
+kind = static_distance
+mass = 1.0
+anchor_pos = 0.0,5.0,0.0
+body_pos = 0.0,3.0,0.0
+target_distance = 2.0
+gravity = 0.0,-9.81,0.0
+dt = 0.008333333333333333
+steps = 240
+max_anchor_error = 1e-10
+
+[case:hinge_static_and_driven]
+kind = hinge_driven
+mass = 1.0
+anchor_pos = 0.0,5.0,0.0
+body_pos = 0.0,4.0,0.0
+local_anchor_a = 0.0,-0.5,0.0
+local_anchor_b = 0.0,0.5,0.0
+hinge_axis = 0.0,0.0,1.0
+gravity = 0.0,-9.81,0.0
+dt = 0.008333333333333333
+static_steps = 120
+driven_steps = 120
+impulse_tick = 5
+impulse = 2.0,0.0,0.0
+impulse_offset = 0.0,-0.25,0.0
+max_anchor_error = 1e-9
+max_axis_error = 1e-9
+min_driven_angle = 0.05

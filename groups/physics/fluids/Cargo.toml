@@ -1,0 +1,16 @@
+[package]
+name = "fluids"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "fluids"
+path = "src/lib.rs"
+
+[[example]]
+name = "acceptance"
+path = "examples/acceptance.rs"
+
+[dependencies]
+
+[dev-dependencies]
