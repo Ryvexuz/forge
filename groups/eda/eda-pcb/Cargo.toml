@@ -1,0 +1,17 @@
+[package]
+name = "eda-pcb"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "eda_pcb"
+path = "src/lib.rs"
+
+[[example]]
+name = "eda_gerber_check"
+path = "examples/eda_gerber_check.rs"
+
+[dependencies]
+
+[dev-dependencies]
