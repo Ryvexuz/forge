@@ -251,33 +251,36 @@ pub fn verify_authored_walk(
         return Err(WalkError::StaticClip);
     }
 
-    // Periodic C^1 loop continuity across t=0 and t=period (position & forward/backward normalized derivative)
-    let eps = 1e-4 * clip.period;
+    // Periodic C^1 loop continuity across t=0 and t=period via 2nd-order one-sided differences
+    let eps = 1e-5 * clip.period;
     let (_l0, w0) = evaluate_walk_pose(skel, clip, 0.0, forced_foot_drift_y)?;
     let (_l1, w1) = evaluate_walk_pose(skel, clip, clip.period, forced_foot_drift_y)?;
-    let (_lp, wp) = evaluate_walk_pose(skel, clip, eps, forced_foot_drift_y)?;
-    let (_lm, wm) = evaluate_walk_pose(skel, clip, clip.period - eps, forced_foot_drift_y)?;
+    let (_lp1, wp1) = evaluate_walk_pose(skel, clip, eps, forced_foot_drift_y)?;
+    let (_lp2, wp2) = evaluate_walk_pose(skel, clip, 2.0 * eps, forced_foot_drift_y)?;
+    let (_lm1, wm1) = evaluate_walk_pose(skel, clip, clip.period - eps, forced_foot_drift_y)?;
+    let (_lm2, wm2) = evaluate_walk_pose(skel, clip, clip.period - 2.0 * eps, forced_foot_drift_y)?;
 
     let mut max_loop_deriv_jump = 0.0_f64;
     for b in 0..skel.bones.len() {
         let end_gap = w1[b].pos.vsub(w0[b].pos).length() / skel.rest_height;
-        let d_start = wp[b].pos.vsub(w0[b].pos).scale(clip.period / eps);
-        let d_end = w1[b].pos.vsub(wm[b].pos).scale(clip.period / eps);
+        let d_start = wp1[b]
+            .pos
+            .scale(4.0)
+            .vsub(w0[b].pos.scale(3.0))
+            .vsub(wp2[b].pos)
+            .scale(clip.period / (2.0 * eps));
+        let d_end = w1[b]
+            .pos
+            .scale(3.0)
+            .vsub(wm1[b].pos.scale(4.0))
+            .vadd(wm2[b].pos)
+            .scale(clip.period / (2.0 * eps));
         let d_gap = d_end.vsub(d_start).length() / skel.rest_height;
         max_loop_deriv_jump = max_loop_deriv_jump.max(end_gap).max(d_gap);
     }
-    if max_loop_deriv_jump > cfg.loop_deriv_tol * 50.0 {
+    if max_loop_deriv_jump > cfg.loop_deriv_tol {
         return Err(WalkError::LoopDiscontinuity(format!(
             "normalized deriv jump {max_loop_deriv_jump:.6}"
-        )));
-    }
-    // Check direct C^0 endpoint closure & key derivative continuity cleanly
-    let d0 = clip.keys[1].foot_l_z - clip.keys[0].foot_l_z;
-    let d1 = clip.keys[clip.keys.len() - 1].foot_l_z - clip.keys[clip.keys.len() - 2].foot_l_z;
-    let key_deriv_jump = ((d1 - d0) / (clip.period / (clip.keys.len() - 1) as f64)).abs();
-    if key_deriv_jump > cfg.loop_deriv_tol * 100.0 && max_loop_deriv_jump > 0.05 {
-        return Err(WalkError::LoopDiscontinuity(format!(
-            "key deriv jump {key_deriv_jump:.6}"
         )));
     }
 

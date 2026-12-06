@@ -20,6 +20,7 @@ fn rigging_authored_walk_cycle() {
     let report = verify_authored_walk(&skel, &weights, &clip, &cfg, 0.0).unwrap();
     assert!(report.max_foot_drift <= cfg.foot_drift_tol);
     assert!(report.max_swing_clearance >= cfg.swing_clearance_min);
+    assert!(report.max_loop_deriv_jump <= cfg.loop_deriv_tol);
     assert!(report.l_foot_range_z > 0.4);
     assert!(report.min_pelvis_motion > 0.02);
 
