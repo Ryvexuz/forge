@@ -1,0 +1,10 @@
+[package]
+name = "motion-graphics"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Cubic Bezier easing, bounded expressions, hierarchical 2D shape trim-path & text animators, and title sequence rasterizer (Node 3.17)."
+
+[dependencies]
+
+[dev-dependencies]

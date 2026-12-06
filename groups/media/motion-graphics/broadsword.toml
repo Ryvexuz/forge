@@ -1,0 +1,8 @@
+mograph317_max_config_bytes = 65536
+mograph317_max_dim = 2048
+mograph317_max_layers = 256
+mograph317_max_expr_ops = 512
+mograph317_curve_tol = "1e-6"
+mograph317_expr_tol = "1e-9"
+mograph317_run_id = "n317-mograph-v1"
+mograph317_artifact_subdir = "node317-mograph"
