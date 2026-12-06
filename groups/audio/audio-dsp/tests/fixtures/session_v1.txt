@@ -1,0 +1,17 @@
+format=1
+track 1 drums gain=0.800000 pan=0.000000
+track 2 bass gain=0.750000 pan=-0.250000
+track 3 synth gain=0.600000 pan=0.350000
+bus 1 master_bus
+effect 1 gain gain=0.500000
+effect 2 delay samples=128
+effect 3 biquad cutoff=1000.000000 q=0.707107
+auto 1 gain 0 1.000000
+auto 1 gain 137 0.500000
+auto 2 gain 0 0.750000
+auto 2 gain 512 0.250000
+auto 3 gain 1024 0.800000
+note 1 0 480 36 100
+note 1 480 480 38 110
+note 2 0 960 40 96
+note 3 240 720 60 88

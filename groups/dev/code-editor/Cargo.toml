@@ -1,0 +1,10 @@
+[package]
+name = "code-editor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[[example]]
+name = "editorcheck"
+path = "examples/editorcheck/main.rs"

@@ -1,0 +1,59 @@
+--- SOURCE ---
+#[inline]
+// quote "inside" comment
+pub fn demo<'a>(x: &'a str) -> usize {
+    let s = r#"raw "str""#;
+    let c = '\'';
+    /* a /* b */ c */
+    println!("ok\"");
+    if true { 42 } else { x.len() }
+}
+--- SPANS ---
+0..9 Attribute
+10..35 Comment
+36..39 Keyword
+40..42 Keyword
+43..47 Function
+47..48 Operator
+48..50 Lifetime
+50..51 Operator
+51..52 Punctuation
+52..53 Identifier
+53..54 Punctuation
+55..56 Operator
+56..58 Lifetime
+59..62 Type
+62..63 Punctuation
+64..66 Operator
+67..72 Type
+73..74 Punctuation
+79..82 Keyword
+83..84 Identifier
+85..86 Operator
+87..101 String
+101..102 Punctuation
+107..110 Keyword
+111..112 Identifier
+113..114 Operator
+115..119 String
+119..120 Punctuation
+125..142 Comment
+147..155 Macro
+155..156 Punctuation
+156..162 String
+162..163 Punctuation
+163..164 Punctuation
+169..171 Keyword
+172..176 Boolean
+177..178 Punctuation
+179..181 Number
+182..183 Punctuation
+184..188 Keyword
+189..190 Punctuation
+191..192 Identifier
+192..193 Punctuation
+193..196 Function
+196..197 Punctuation
+197..198 Punctuation
+199..200 Punctuation
+201..202 Punctuation
