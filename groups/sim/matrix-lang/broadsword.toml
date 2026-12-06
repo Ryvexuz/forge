@@ -1,0 +1,7 @@
+mat323_max_config_bytes = 65536
+mat323_max_elements = 131072
+mat323_solve_tol = "1e-9"
+mat323_passband_db_tol = "1.5"
+mat323_stopband_min_atten_db = "20.0"
+mat323_run_id = "n323-mat-v1"
+mat323_artifact_subdir = "node323-matrix-lang"

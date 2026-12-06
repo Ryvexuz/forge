@@ -1,0 +1,10 @@
+[package]
+name = "matrix-lang"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "MATLAB-style matrix language, radix-2 FFT & FIR DSP, stateful notebook REPL, and SVG plotting (Node 3.23)."
+
+[dependencies]
+
+[dev-dependencies]
