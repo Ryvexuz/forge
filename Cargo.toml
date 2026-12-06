@@ -10,6 +10,7 @@ members = [
     "groups/shell/nodegraph",
     "groups/shell/timeline",
     "groups/shell/window-input",
+    "groups/shell/gpu",
     "groups/cad/constraint-sketch",
     "groups/model/animation-core",
     "groups/image/raster",
