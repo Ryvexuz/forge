@@ -1,0 +1,15 @@
+//! Node 3.9: Biped rigging, skinning weights, constraints, project persistence, and walk evaluation.
+
+pub mod config;
+pub mod constraints;
+pub mod project;
+pub mod skeleton;
+pub mod walk;
+pub mod weights;
+
+pub use config::{ConfigError, RiggingConfig};
+pub use constraints::{apply_constraints, quat_from_to, solve_two_bone_ik, ConstraintError, RigConstraint};
+pub use project::{ProjectError, RigProject};
+pub use skeleton::{default_biped_skeleton, Bone, LocalPose, Quat, RigError, Skeleton, Vec3, WorldPose};
+pub use walk::{evaluate_walk_pose, swing_height, verify_authored_walk, ClipKey, WalkClip, WalkError, WalkReport};
+pub use weights::{default_biped_mesh_vertices, BoneInfluence, SkinWeightTable, WeightError};

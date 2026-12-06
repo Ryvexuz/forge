@@ -1,0 +1,10 @@
+[package]
+name = "rigging-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Interactive biped rigging, weight normalization, constraints, project persistence, and walk-cycle evaluation (Node 3.9)."
+
+[dependencies]
+
+[dev-dependencies]

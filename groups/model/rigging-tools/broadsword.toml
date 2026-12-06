@@ -1,0 +1,13 @@
+rig39_max_config_bytes = 65536
+rig39_max_bones = 256
+rig39_max_vertices = 65536
+rig39_max_keys = 4096
+rig39_weight_sum_tol = "1e-6"
+rig39_foot_drift_tol = "1e-4"
+rig39_quat_angle_tol = "1e-4"
+rig39_loop_deriv_tol = "1e-4"
+rig39_swing_clearance_min = "0.01"
+rig39_walk_period_sec = "1.0"
+rig39_walk_steps = 64
+rig39_run_id = "n39-biped-v1"
+rig39_artifact_subdir = "node39-rigging"
