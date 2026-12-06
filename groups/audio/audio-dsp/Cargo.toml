@@ -1,0 +1,19 @@
+[package]
+name = "audio-dsp"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[[example]]
+name = "test_gain"
+path = "examples/test_gain.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "tracks64"
+path = "examples/tracks64.rs"
+
+[[example]]
+name = "load_plugin"
+path = "examples/load_plugin.rs"
