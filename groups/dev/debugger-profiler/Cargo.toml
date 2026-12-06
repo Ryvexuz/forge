@@ -1,0 +1,10 @@
+[package]
+name = "debugger-profiler"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Content-Length DAP router, dual Rust-source and LL-bytecode debug targets, stack profiler, and SVG flame graph generator (Node 3.25)."
+
+[dependencies]
+
+[dev-dependencies]
