@@ -1,0 +1,24 @@
+# Broadsword Node 3.14 EDA PCB Configuration
+# Strict LF-only narrow TOML: all 16 keys are required; no silent defaults.
+
+# Resources and limits
+max_config_bytes = 65536
+max_input_bytes = 4194304
+max_output_bytes = 16777216
+max_root_search_levels = 12
+max_components = 1024
+max_nets = 4096
+max_grid_nodes = 1048576
+max_ripup_passes = 8
+
+# Paths and protocol
+artifact_subdir = "node314-eda"
+canonical_unit = "mm"
+seed = 20261206
+
+# Design rules and tolerances (canonical mm)
+min_trace_width_mm = "0.25"
+min_clearance_mm = "0.20"
+min_drill_mm = "0.30"
+min_annular_ring_mm = "0.15"
+coord_tol_mm = "1e-3"

@@ -1,0 +1,542 @@
+use std::f64::consts::TAU;
+
+use crate::error::CamError;
+use crate::gcode::parse_gcode_rs274;
+use crate::toolpath::{ContourSide, Operation, StockSpec, ToolMove, ToolSpec};
+
+const MAX_GRID_CELLS: usize = 1_048_576;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackplotConfig {
+    pub cell_mm: f64,
+    pub gouge_tol_mm: f64,
+}
+
+impl Default for BackplotConfig {
+    fn default() -> Self {
+        Self {
+            cell_mm: 0.25,
+            gouge_tol_mm: 0.05,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackplotReport {
+    pub cut_min: [f64; 3],
+    pub cut_max: [f64; 3],
+    pub removed_volume_mm3: f64,
+    pub max_cut_depth_mm: f64,
+    pub rapid_move_count: usize,
+    pub cut_move_count: usize,
+    pub gouge_count: usize,
+    pub rapid_crash_count: usize,
+}
+
+pub fn simulate_and_verify_gcode(
+    gcode_text: &str,
+    stock: &StockSpec,
+    tool: &ToolSpec,
+    operations: &[Operation],
+    cfg: &BackplotConfig,
+) -> Result<BackplotReport, CamError> {
+    if !cfg.cell_mm.is_finite() || !cfg.gouge_tol_mm.is_finite() {
+        return Err(CamError::non_finite("BackplotConfig"));
+    }
+    if cfg.cell_mm <= 0.0 || cfg.gouge_tol_mm <= 0.0 {
+        return Err(CamError::invalid_input(
+            "BackplotConfig",
+            "cell_mm and gouge_tol_mm must be > 0",
+        ));
+    }
+    if !stock.min_x.is_finite()
+        || !stock.max_x.is_finite()
+        || !stock.min_y.is_finite()
+        || !stock.max_y.is_finite()
+        || !stock.top_z.is_finite()
+        || !stock.bottom_z.is_finite()
+        || stock.max_x <= stock.min_x
+        || stock.max_y <= stock.min_y
+        || stock.top_z <= stock.bottom_z
+    {
+        return Err(CamError::invalid_input(
+            "StockSpec",
+            "invalid stock bounds",
+        ));
+    }
+    if !tool.diameter_mm.is_finite() || tool.diameter_mm <= 0.0 || tool.tool_number == 0 {
+        return Err(CamError::invalid_input(
+            "ToolSpec",
+            "invalid tool specification",
+        ));
+    }
+    if operations.is_empty() {
+        return Err(CamError::invalid_input(
+            "operations",
+            "at least one operation required for backplot verification",
+        ));
+    }
+    for op in operations {
+        let (zt, zb) = match op {
+            Operation::Contour2D {
+                z_top, z_bottom, ..
+            }
+            | Operation::Pocket2D {
+                z_top, z_bottom, ..
+            } => (*z_top, *z_bottom),
+        };
+        if !zt.is_finite() || !zb.is_finite() {
+            return Err(CamError::non_finite("operation Z"));
+        }
+        if zb >= zt || zb < stock.bottom_z || zt > stock.top_z {
+            return Err(CamError::invalid_input(
+                "operation Z",
+                format!("invalid operation Z span [{zb}, {zt}]"),
+            ));
+        }
+    }
+
+    let width = stock.max_x - stock.min_x;
+    let height = stock.max_y - stock.min_y;
+    let nx = (width / cfg.cell_mm).ceil().max(1.0) as usize;
+    let ny = (height / cfg.cell_mm).ceil().max(1.0) as usize;
+    let total_cells = nx
+        .checked_mul(ny)
+        .ok_or_else(|| CamError::resource_limit("backplot grid size overflow"))?;
+    if total_cells > MAX_GRID_CELLS {
+        return Err(CamError::resource_limit(format!(
+            "backplot grid {nx}x{ny} = {total_cells} cells exceeds {MAX_GRID_CELLS}"
+        )));
+    }
+
+    let dx_cell = width / nx as f64;
+    let dy_cell = height / ny as f64;
+    let cell_area = dx_cell * dy_cell;
+
+    let mut heightmap = vec![stock.top_z; total_cells];
+    let mut keepout_z = vec![stock.top_z; total_cells];
+
+    for iy in 0..ny {
+        let cy = stock.min_y + (iy as f64 + 0.5) * dy_cell;
+        for ix in 0..nx {
+            let cx = stock.min_x + (ix as f64 + 0.5) * dx_cell;
+            let p = [cx, cy];
+            let mut kz = stock.top_z;
+            for op in operations {
+                match op {
+                    Operation::Contour2D {
+                        profile,
+                        side,
+                        z_bottom,
+                        ..
+                    } => match side {
+                        ContourSide::Outer => {
+                            if !profile.contains_point(p) {
+                                kz = kz.min(*z_bottom);
+                            }
+                        }
+                        ContourSide::Inner => {
+                            if profile.contains_point(p) {
+                                kz = kz.min(*z_bottom);
+                            }
+                        }
+                    },
+                    Operation::Pocket2D {
+                        boundary,
+                        islands,
+                        z_bottom,
+                        ..
+                    } => {
+                        if boundary.contains_point(p)
+                            && !islands.iter().any(|isl| isl.contains_point(p))
+                        {
+                            kz = kz.min(*z_bottom);
+                        }
+                    }
+                }
+            }
+            keepout_z[iy * nx + ix] = kz;
+        }
+    }
+
+    let program = parse_gcode_rs274(gcode_text)?;
+    let r = tool.radius_mm();
+    let xy_tol = cfg.gouge_tol_mm.min(1e-3);
+    let eff_r = (r - xy_tol).max(0.0);
+    let step_max = (cfg.cell_mm * 0.4).max(1e-3);
+
+    let grid = GridMeta {
+        stock,
+        nx,
+        ny,
+        dx_cell,
+        dy_cell,
+        r,
+        eff_r,
+        gouge_tol: cfg.gouge_tol_mm,
+    };
+
+    let mut cur = [0.0_f64, 0.0_f64, stock.top_z];
+    let mut rapid_move_count = 0usize;
+    let mut cut_move_count = 0usize;
+
+    for mv in &program.moves {
+        match *mv {
+            ToolMove::SpindleOn { .. } | ToolMove::SpindleOff | ToolMove::ProgramEnd => {}
+            ToolMove::Rapid { x, y, z } => {
+                rapid_move_count += 1;
+                let dx = x - cur[0];
+                let dy = y - cur[1];
+                let dz = z - cur[2];
+
+                if dx.abs() <= 1e-9 && dy.abs() <= 1e-9 {
+                    if dz > 0.0 {
+                        // Vertical upward retract: allowed if starting at or above local material.
+                        if let Some(lmin) = local_min_heightmap(&grid, &heightmap, cur[0], cur[1])
+                            && cur[2] < lmin - 1e-6
+                        {
+                            return Err(CamError::RapidCrashDetected {
+                                x: cur[0],
+                                y: cur[1],
+                                z: cur[2],
+                                detail: format!(
+                                    "vertical rapid retract started inside material (z={:.4} < {lmin:.4})",
+                                    cur[2]
+                                ),
+                            });
+                        }
+                    } else if dz < -1e-9
+                        && let Some(lmin) = local_min_heightmap(&grid, &heightmap, x, y)
+                        && z < lmin - 1e-6
+                    {
+                        return Err(CamError::RapidCrashDetected {
+                            x,
+                            y,
+                            z,
+                            detail: format!(
+                                "descending rapid plunge crashed into material (z={z:.4} < {lmin:.4})"
+                            ),
+                        });
+                    }
+                } else {
+                    // Lateral rapid move.
+                    let dist = dx.hypot(dy).hypot(dz);
+                    let steps = ((dist / step_max).ceil() as usize).max(1);
+                    for s in 0..=steps {
+                        let t = s as f64 / steps as f64;
+                        let sx = cur[0] + t * dx;
+                        let sy = cur[1] + t * dy;
+                        let sz = cur[2] + t * dz;
+
+                        if let Some(lmin) = local_min_heightmap(&grid, &heightmap, sx, sy)
+                            && sz < lmin - 1e-6
+                        {
+                            return Err(CamError::RapidCrashDetected {
+                                x: sx,
+                                y: sy,
+                                z: sz,
+                                detail: format!(
+                                    "lateral rapid crashed into material (z={sz:.4} < {lmin:.4})"
+                                ),
+                            });
+                        }
+                        if sx >= stock.min_x - r - 1e-9
+                            && sx <= stock.max_x + r + 1e-9
+                            && sy >= stock.min_y - r - 1e-9
+                            && sy <= stock.max_y + r + 1e-9
+                            && sz <= stock.top_z + 1e-6
+                        {
+                            return Err(CamError::RapidCrashDetected {
+                                x: sx,
+                                y: sy,
+                                z: sz,
+                                detail: format!(
+                                    "lateral rapid over stock at z={sz:.4} <= stock.top_z={:.4}",
+                                    stock.top_z
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                cur = [x, y, z];
+            }
+            ToolMove::Linear { x, y, z, .. } => {
+                cut_move_count += 1;
+                let dx = x - cur[0];
+                let dy = y - cur[1];
+                let dz = z - cur[2];
+                let dist = dx.hypot(dy).hypot(dz);
+                let steps = ((dist / step_max).ceil() as usize).max(1);
+                for s in 0..=steps {
+                    let t = s as f64 / steps as f64;
+                    let sx = cur[0] + t * dx;
+                    let sy = cur[1] + t * dy;
+                    let sz = cur[2] + t * dz;
+                    apply_cut_sample(&grid, &keepout_z, &mut heightmap, sx, sy, sz)?;
+                }
+                cur = [x, y, z];
+            }
+            ToolMove::ArcCw {
+                x, y, z, i, j, ..
+            } => {
+                cut_move_count += 1;
+                sweep_arc(&grid, &keepout_z, &mut heightmap, cur, [x, y, z], i, j, false, step_max)?;
+                cur = [x, y, z];
+            }
+            ToolMove::ArcCcw {
+                x, y, z, i, j, ..
+            } => {
+                cut_move_count += 1;
+                sweep_arc(&grid, &keepout_z, &mut heightmap, cur, [x, y, z], i, j, true, step_max)?;
+                cur = [x, y, z];
+            }
+        }
+    }
+
+    let mut cut_min = [f64::INFINITY; 3];
+    let mut cut_max = [f64::NEG_INFINITY; 3];
+    let mut removed_volume_mm3 = 0.0_f64;
+    let mut any_cut = false;
+
+    for iy in 0..ny {
+        let cy = stock.min_y + (iy as f64 + 0.5) * dy_cell;
+        for ix in 0..nx {
+            let cx = stock.min_x + (ix as f64 + 0.5) * dx_cell;
+            let z = heightmap[iy * nx + ix];
+            if z < stock.top_z - 1e-9 {
+                any_cut = true;
+                removed_volume_mm3 += (stock.top_z - z) * cell_area;
+                cut_min[0] = cut_min[0].min(cx);
+                cut_max[0] = cut_max[0].max(cx);
+                cut_min[1] = cut_min[1].min(cy);
+                cut_max[1] = cut_max[1].max(cy);
+                cut_min[2] = cut_min[2].min(z);
+                cut_max[2] = cut_max[2].max(z);
+            }
+        }
+    }
+
+    if !any_cut || cut_move_count == 0 {
+        return Err(CamError::VerificationFailed {
+            detail: "no material was cut during backplot simulation".to_string(),
+        });
+    }
+
+    let max_cut_depth_mm = stock.top_z - cut_min[2];
+
+    // Verify machined bounds against union of operations.
+    let mut exp_min_x = f64::INFINITY;
+    let mut exp_min_y = f64::INFINITY;
+    let mut exp_max_x = f64::NEG_INFINITY;
+    let mut exp_max_y = f64::NEG_INFINITY;
+    let mut exp_min_z = f64::INFINITY;
+
+    for op in operations {
+        match op {
+            Operation::Contour2D {
+                profile,
+                side,
+                z_bottom,
+                ..
+            } => {
+                let (bmin, bmax) = profile.bounds();
+                let expand = match side {
+                    ContourSide::Outer => tool.diameter_mm,
+                    ContourSide::Inner => 0.0,
+                };
+                exp_min_x = exp_min_x.min(bmin[0] - expand);
+                exp_min_y = exp_min_y.min(bmin[1] - expand);
+                exp_max_x = exp_max_x.max(bmax[0] + expand);
+                exp_max_y = exp_max_y.max(bmax[1] + expand);
+                exp_min_z = exp_min_z.min(*z_bottom);
+            }
+            Operation::Pocket2D {
+                boundary,
+                z_bottom,
+                ..
+            } => {
+                let (bmin, bmax) = boundary.bounds();
+                exp_min_x = exp_min_x.min(bmin[0]);
+                exp_min_y = exp_min_y.min(bmin[1]);
+                exp_max_x = exp_max_x.max(bmax[0]);
+                exp_max_y = exp_max_y.max(bmax[1]);
+                exp_min_z = exp_min_z.min(*z_bottom);
+            }
+        }
+    }
+
+    let xy_bound_tol = cfg.cell_mm + cfg.gouge_tol_mm;
+    if (cut_min[0] - exp_min_x).abs() > xy_bound_tol
+        || (cut_max[0] - exp_max_x).abs() > xy_bound_tol
+        || (cut_min[1] - exp_min_y).abs() > xy_bound_tol
+        || (cut_max[1] - exp_max_y).abs() > xy_bound_tol
+    {
+        return Err(CamError::VerificationFailed {
+            detail: format!(
+                "machined XY bounds [{:.3}..{:.3}, {:.3}..{:.3}] do not match expected [{exp_min_x:.3}..{exp_max_x:.3}, {exp_min_y:.3}..{exp_max_y:.3}] within tol {xy_bound_tol:.3}",
+                cut_min[0], cut_max[0], cut_min[1], cut_max[1]
+            ),
+        });
+    }
+    if (cut_min[2] - exp_min_z).abs() > cfg.gouge_tol_mm {
+        return Err(CamError::VerificationFailed {
+            detail: format!(
+                "machined min_z {:.4} != expected {exp_min_z:.4} within tol {:.4}",
+                cut_min[2], cfg.gouge_tol_mm
+            ),
+        });
+    }
+
+    Ok(BackplotReport {
+        cut_min,
+        cut_max,
+        removed_volume_mm3,
+        max_cut_depth_mm,
+        rapid_move_count,
+        cut_move_count,
+        gouge_count: 0,
+        rapid_crash_count: 0,
+    })
+}
+
+struct GridMeta<'a> {
+    stock: &'a StockSpec,
+    nx: usize,
+    ny: usize,
+    dx_cell: f64,
+    dy_cell: f64,
+    r: f64,
+    eff_r: f64,
+    gouge_tol: f64,
+}
+
+fn cell_window(grid: &GridMeta<'_>, x: f64, y: f64) -> Option<(usize, usize, usize, usize)> {
+    let min_x = x - grid.r;
+    let max_x = x + grid.r;
+    let min_y = y - grid.r;
+    let max_y = y + grid.r;
+    if max_x < grid.stock.min_x
+        || min_x > grid.stock.max_x
+        || max_y < grid.stock.min_y
+        || min_y > grid.stock.max_y
+    {
+        return None;
+    }
+    let ix0 = (((min_x - grid.stock.min_x) / grid.dx_cell).floor() as isize).max(0) as usize;
+    let ix1 = (((max_x - grid.stock.min_x) / grid.dx_cell).ceil() as usize).min(grid.nx);
+    let iy0 = (((min_y - grid.stock.min_y) / grid.dy_cell).floor() as isize).max(0) as usize;
+    let iy1 = (((max_y - grid.stock.min_y) / grid.dy_cell).ceil() as usize).min(grid.ny);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        None
+    } else {
+        Some((ix0, ix1, iy0, iy1))
+    }
+}
+
+fn local_min_heightmap(grid: &GridMeta<'_>, heightmap: &[f64], x: f64, y: f64) -> Option<f64> {
+    let (ix0, ix1, iy0, iy1) = cell_window(grid, x, y)?;
+    let r_sq = grid.eff_r * grid.eff_r;
+    let mut best = f64::INFINITY;
+    let mut found = false;
+    for iy in iy0..iy1 {
+        let cy = grid.stock.min_y + (iy as f64 + 0.5) * grid.dy_cell;
+        let dy = cy - y;
+        for ix in ix0..ix1 {
+            let cx = grid.stock.min_x + (ix as f64 + 0.5) * grid.dx_cell;
+            let dx = cx - x;
+            if dx * dx + dy * dy <= r_sq {
+                found = true;
+                best = best.min(heightmap[iy * grid.nx + ix]);
+            }
+        }
+    }
+    if found { Some(best) } else { None }
+}
+
+fn apply_cut_sample(
+    grid: &GridMeta<'_>,
+    keepout_z: &[f64],
+    heightmap: &mut [f64],
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Result<(), CamError> {
+    let Some((ix0, ix1, iy0, iy1)) = cell_window(grid, x, y) else {
+        return Ok(());
+    };
+    let r_sq = grid.eff_r * grid.eff_r;
+    for iy in iy0..iy1 {
+        let cy = grid.stock.min_y + (iy as f64 + 0.5) * grid.dy_cell;
+        let dy = cy - y;
+        for ix in ix0..ix1 {
+            let cx = grid.stock.min_x + (ix as f64 + 0.5) * grid.dx_cell;
+            let dx = cx - x;
+            if dx * dx + dy * dy <= r_sq {
+                let idx = iy * grid.nx + ix;
+                let kz = keepout_z[idx];
+                if z < kz - grid.gouge_tol {
+                    return Err(CamError::GougeDetected {
+                        x: cx,
+                        y: cy,
+                        z,
+                        excess_mm: kz - z,
+                        detail: format!(
+                            "tool at z={z:.4} gouged keepout floor {kz:.4} at ({cx:.3}, {cy:.3})"
+                        ),
+                    });
+                }
+                if z < heightmap[idx] {
+                    heightmap[idx] = z;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sweep_arc(
+    grid: &GridMeta<'_>,
+    keepout_z: &[f64],
+    heightmap: &mut [f64],
+    start: [f64; 3],
+    end: [f64; 3],
+    i: f64,
+    j: f64,
+    ccw: bool,
+    step_max: f64,
+) -> Result<(), CamError> {
+    let cx = start[0] + i;
+    let cy = start[1] + j;
+    let radius = i.hypot(j);
+    let a0 = (start[1] - cy).atan2(start[0] - cx);
+    let a1 = (end[1] - cy).atan2(end[0] - cx);
+    let mut da = a1 - a0;
+    if ccw {
+        while da <= 1e-9 {
+            da += TAU;
+        }
+        while da > TAU + 1e-9 {
+            da -= TAU;
+        }
+    } else {
+        while da >= -1e-9 {
+            da -= TAU;
+        }
+        while da < -TAU - 1e-9 {
+            da += TAU;
+        }
+    }
+    let arc_len = (radius * da.abs()).hypot(end[2] - start[2]);
+    let steps = ((arc_len / step_max).ceil() as usize).max(4);
+    for s in 0..=steps {
+        let t = s as f64 / steps as f64;
+        let ang = a0 + t * da;
+        let sx = cx + radius * ang.cos();
+        let sy = cy + radius * ang.sin();
+        let sz = start[2] + t * (end[2] - start[2]);
+        apply_cut_sample(grid, keepout_z, heightmap, sx, sy, sz)?;
+    }
+    Ok(())
+}

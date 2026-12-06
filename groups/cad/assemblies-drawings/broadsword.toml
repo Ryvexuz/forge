@@ -1,0 +1,23 @@
+# Broadsword Node 3.12 Assemblies & Drawings Configuration
+# Strict LF-only narrow TOML: all 15 keys are required; no silent defaults.
+
+# Resources and limits
+max_config_bytes = 65536
+max_input_bytes = 4194304
+max_output_bytes = 16777216
+max_root_search_levels = 12
+max_parts = 256
+max_mates = 1024
+max_solver_iterations = 128
+max_dxf_entities = 65536
+
+# Paths and protocol
+artifact_subdir = "node312-assemblies"
+canonical_unit = "mm"
+seed = 20261206
+
+# Solver and DXF tolerances (canonical mm / rad)
+residual_tol = "1e-6"
+rank_tol = "1e-9"
+length_tol_mm = "1e-5"
+angle_tol_rad = "1e-6"

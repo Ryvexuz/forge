@@ -1,0 +1,17 @@
+[package]
+name = "assemblies-drawings"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "assemblies_drawings"
+path = "src/lib.rs"
+
+[[example]]
+name = "asm_dxf_check"
+path = "examples/asm_dxf_check.rs"
+
+[dependencies]
+
+[dev-dependencies]
