@@ -1,0 +1,14 @@
+[package]
+name = "mediaio"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+exr = "=1.74.3"
+jpeg-encoder = "=0.6.1"
+png = "=0.17.16"
+zune-jpeg = "=0.4.21"

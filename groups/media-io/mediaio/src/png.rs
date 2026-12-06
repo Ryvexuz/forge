@@ -1,0 +1,365 @@
+//! Lossless PNG codec backed by the pinned `png` crate.
+//!
+//! Enforces `DecodeLimits` from the parsed `IHDR` before allocating any pixel buffers,
+//! preserves color types (`Greyscale`, `GreyAlpha`, `Rgb`, `Rgba`, and `Indexed` with `PLTE` + `tRNS`),
+//! and validates bit depths (`1, 2, 4, 8, 16`).
+
+use std::fmt;
+use std::io::Cursor;
+
+use png::{BitDepth, ColorType, Decoder, Encoder, Limits};
+
+use crate::image::{ColorTag, Image, SampleFormat};
+use crate::limits::DecodeLimits;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PngColorType {
+    Grey,
+    GreyAlpha,
+    Rgb,
+    Rgba,
+    Indexed {
+        palette_rgb: Vec<u8>,
+        trns_alpha: Option<Vec<u8>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPng {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: PngColorType,
+    /// Raw native scanline pixel payload (unpacked row-by-row for packed 1/2/4-bit indexed? Tight `line_size * height` as output by `png::Reader`).
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PngError {
+    Decode(String),
+    Encode(String),
+    LimitsExceeded(String),
+    InvalidParameter(String),
+}
+
+impl fmt::Display for PngError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decode(msg) => write!(f, "PNG decode error: {msg}"),
+            Self::Encode(msg) => write!(f, "PNG encode error: {msg}"),
+            Self::LimitsExceeded(msg) => write!(f, "PNG DecodeLimits exceeded: {msg}"),
+            Self::InvalidParameter(msg) => write!(f, "PNG invalid parameter: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PngError {}
+
+fn to_bit_depth(bits: u8) -> Result<BitDepth, PngError> {
+    match bits {
+        1 => Ok(BitDepth::One),
+        2 => Ok(BitDepth::Two),
+        4 => Ok(BitDepth::Four),
+        8 => Ok(BitDepth::Eight),
+        16 => Ok(BitDepth::Sixteen),
+        other => Err(PngError::InvalidParameter(format!("unsupported PNG bit depth {other}"))),
+    }
+}
+
+fn from_bit_depth(d: BitDepth) -> u8 {
+    match d {
+        BitDepth::One => 1,
+        BitDepth::Two => 2,
+        BitDepth::Four => 4,
+        BitDepth::Eight => 8,
+        BitDepth::Sixteen => 16,
+    }
+}
+
+/// Encodes raw native PNG scanline pixels (exact bit depth and color type, e.g. `1,2,4,8,16`).
+pub fn encode_png_raw(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: &PngColorType,
+    data: &[u8],
+) -> Result<Vec<u8>, PngError> {
+    if width == 0 || height == 0 {
+        return Err(PngError::InvalidParameter(format!(
+            "width={width} and height={height} must be > 0"
+        )));
+    }
+    let bd = to_bit_depth(bit_depth)?;
+    let ct = match color_type {
+        PngColorType::Grey => ColorType::Grayscale,
+        PngColorType::GreyAlpha => ColorType::GrayscaleAlpha,
+        PngColorType::Rgb => ColorType::Rgb,
+        PngColorType::Rgba => ColorType::Rgba,
+        PngColorType::Indexed { .. } => ColorType::Indexed,
+    };
+
+    let mut out = Vec::new();
+    {
+        let mut enc = Encoder::new(&mut out, width, height);
+        enc.set_color(ct);
+        enc.set_depth(bd);
+        if let PngColorType::Indexed {
+            palette_rgb,
+            trns_alpha,
+        } = color_type
+        {
+            if palette_rgb.is_empty() || !palette_rgb.len().is_multiple_of(3) {
+                return Err(PngError::InvalidParameter("palette_rgb length must be a non-empty multiple of 3".into()));
+            }
+            enc.set_palette(palette_rgb);
+            if let Some(trns) = trns_alpha {
+                enc.set_trns(trns);
+            }
+        }
+        let mut writer = enc.write_header().map_err(|e| PngError::Encode(e.to_string()))?;
+        writer
+            .write_image_data(data)
+            .map_err(|e| PngError::Encode(e.to_string()))?;
+    }
+    Ok(out)
+}
+
+/// Encodes a plain `Image` (supports `U8` and `U16`, channels 1..=4).
+pub fn encode_png(image: &Image) -> Result<Vec<u8>, PngError> {
+    let bit_depth = match image.sample {
+        SampleFormat::U8 => 8,
+        SampleFormat::U16 => 16,
+        other => {
+            return Err(PngError::InvalidParameter(format!(
+                "PNG cannot encode sample format {other:?}"
+            )));
+        }
+    };
+    let ct = match image.channels {
+        1 => PngColorType::Grey,
+        2 => PngColorType::GreyAlpha,
+        3 => PngColorType::Rgb,
+        4 => PngColorType::Rgba,
+        other => {
+            return Err(PngError::InvalidParameter(format!(
+                "PNG unsupported channel count {other}"
+            )));
+        }
+    };
+    // PNG 16-bit samples are big-endian on the wire; Image stores native little-endian u16 bytes.
+    if image.sample == SampleFormat::U16 {
+        let mut be = Vec::with_capacity(image.data.len());
+        for ch in image.data.as_chunks::<2>().0 {
+            be.push(ch[1]);
+            be.push(ch[0]);
+        }
+        return encode_png_raw(image.width, image.height, bit_depth, &ct, &be);
+    }
+    encode_png_raw(image.width, image.height, bit_depth, &ct, &image.data)
+}
+
+/// Decodes PNG retaining its native color type, palette, and bit depth (enforcing `limits` first).
+pub fn decode_png_raw(bytes: &[u8], limits: &DecodeLimits) -> Result<DecodedPng, PngError> {
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err(PngError::Decode("missing PNG signature".into()));
+    }
+    let decoder = Decoder::new_with_limits(
+        Cursor::new(bytes),
+        Limits {
+            bytes: limits.max_bytes,
+        },
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| PngError::Decode(e.to_string()))?;
+
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    let samples = info.color_type.samples();
+    let bpp = samples * if info.bit_depth == BitDepth::Sixteen { 2 } else { 1 };
+    limits
+        .check_dimensions(width, height, bpp)
+        .map_err(PngError::LimitsExceeded)?;
+
+    let out_size = reader.output_buffer_size();
+    if out_size > limits.max_bytes {
+        return Err(PngError::LimitsExceeded(format!(
+            "output buffer {out_size} exceeds max_bytes {}",
+            limits.max_bytes
+        )));
+    }
+    let mut buf = vec![0_u8; out_size];
+    let out_info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| PngError::Decode(e.to_string()))?;
+    buf.truncate(out_info.buffer_size());
+
+    let bit_depth = from_bit_depth(out_info.bit_depth);
+    let color_type = match out_info.color_type {
+        ColorType::Grayscale => PngColorType::Grey,
+        ColorType::GrayscaleAlpha => PngColorType::GreyAlpha,
+        ColorType::Rgb => PngColorType::Rgb,
+        ColorType::Rgba => PngColorType::Rgba,
+        ColorType::Indexed => {
+            let info = reader.info();
+            PngColorType::Indexed {
+                palette_rgb: info.palette.as_deref().unwrap_or(&[]).to_vec(),
+                trns_alpha: info.trns.as_deref().map(<[u8]>::to_vec),
+            }
+        }
+    };
+
+    Ok(DecodedPng {
+        width: out_info.width,
+        height: out_info.height,
+        bit_depth,
+        color_type,
+        data: buf,
+    })
+}
+
+/// Decodes PNG into a uniform plain `Image` (`U8` for `<= 8`-bit, native LE `U16` for 16-bit).
+pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError> {
+    let raw = decode_png_raw(bytes, limits)?;
+    if raw.bit_depth == 16 {
+        let channels = match raw.color_type {
+            PngColorType::Grey => 1,
+            PngColorType::GreyAlpha => 2,
+            PngColorType::Rgb => 3,
+            PngColorType::Rgba => 4,
+            PngColorType::Indexed { .. } => {
+                return Err(PngError::Decode("invalid 16-bit indexed PNG".into()));
+            }
+        };
+        let mut le = Vec::with_capacity(raw.data.len());
+        for ch in raw.data.as_chunks::<2>().0 {
+            le.push(ch[1]);
+            le.push(ch[0]);
+        }
+        return Ok(Image {
+            width: raw.width,
+            height: raw.height,
+            channels,
+            sample: SampleFormat::U16,
+            color: ColorTag::Srgb,
+            data: le,
+        });
+    }
+
+    if let PngColorType::Indexed { .. } = &raw.color_type {
+        let rgba16 = raw.to_rgba16()?;
+        let mut rgba8 = Vec::with_capacity(rgba16.len());
+        for v in rgba16 {
+            rgba8.push((v >> 8) as u8);
+        }
+        return Ok(Image {
+            width: raw.width,
+            height: raw.height,
+            channels: 4,
+            sample: SampleFormat::U8,
+            color: ColorTag::Srgb,
+            data: rgba8,
+        });
+    }
+
+    let channels = match raw.color_type {
+        PngColorType::Grey => 1,
+        PngColorType::GreyAlpha => 2,
+        PngColorType::Rgb => 3,
+        PngColorType::Rgba => 4,
+        PngColorType::Indexed { .. } => 4,
+    };
+    Ok(Image {
+        width: raw.width,
+        height: raw.height,
+        channels,
+        sample: SampleFormat::U8,
+        color: ColorTag::Srgb,
+        data: raw.data,
+    })
+}
+
+impl DecodedPng {
+    /// Expands any PNG (1/2/4/8/16-bit, grey/RGB/indexed+tRNS) to native 16-bit RGBA tuples (`width * height * 4` `u16`s)
+    /// matching `v * 257` for 8-bit values.
+    pub fn to_rgba16(&self) -> Result<Vec<u16>, PngError> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut out = Vec::with_capacity(w * h * 4);
+        match &self.color_type {
+            PngColorType::Rgba if self.bit_depth == 16 => {
+                for ch in self.data.as_chunks::<2>().0 {
+                    out.push(u16::from_be_bytes([ch[0], ch[1]]));
+                }
+            }
+            PngColorType::Rgba if self.bit_depth == 8 => {
+                for &v in &self.data {
+                    out.push(u16::from(v) * 257);
+                }
+            }
+            PngColorType::Rgb if self.bit_depth == 8 => {
+                for px in self.data.as_chunks::<3>().0 {
+                    out.push(u16::from(px[0]) * 257);
+                    out.push(u16::from(px[1]) * 257);
+                    out.push(u16::from(px[2]) * 257);
+                    out.push(0xFFFF);
+                }
+            }
+            PngColorType::Rgb if self.bit_depth == 16 => {
+                for px in self.data.as_chunks::<6>().0 {
+                    out.push(u16::from_be_bytes([px[0], px[1]]));
+                    out.push(u16::from_be_bytes([px[2], px[3]]));
+                    out.push(u16::from_be_bytes([px[4], px[5]]));
+                    out.push(0xFFFF);
+                }
+            }
+            PngColorType::Grey if self.bit_depth == 8 => {
+                for &g in &self.data {
+                    let v = u16::from(g) * 257;
+                    out.extend_from_slice(&[v, v, v, 0xFFFF]);
+                }
+            }
+            PngColorType::GreyAlpha if self.bit_depth == 8 => {
+                for px in self.data.as_chunks::<2>().0 {
+                    let g = u16::from(px[0]) * 257;
+                    let a = u16::from(px[1]) * 257;
+                    out.extend_from_slice(&[g, g, g, a]);
+                }
+            }
+            PngColorType::Indexed {
+                palette_rgb,
+                trns_alpha,
+            } => {
+                let bpp = usize::from(self.bit_depth);
+                let row_bytes = (w * bpp).div_ceil(8);
+                let mask = ((1_u16 << self.bit_depth) - 1) as u8;
+                for y in 0..h {
+                    let row = &self.data[y * row_bytes..(y + 1) * row_bytes];
+                    for x in 0..w {
+                        let bit_idx = x * bpp;
+                        let byte = row[bit_idx / 8];
+                        let shift = 8 - bpp - (bit_idx % 8);
+                        let idx = usize::from((byte >> shift) & mask);
+                        let base = idx * 3;
+                        if base + 2 >= palette_rgb.len() {
+                            return Err(PngError::Decode("palette index out of range".into()));
+                        }
+                        let a = trns_alpha.as_ref().and_then(|t| t.get(idx).copied()).unwrap_or(255);
+                        out.push(u16::from(palette_rgb[base]) * 257);
+                        out.push(u16::from(palette_rgb[base + 1]) * 257);
+                        out.push(u16::from(palette_rgb[base + 2]) * 257);
+                        out.push(u16::from(a) * 257);
+                    }
+                }
+            }
+            _ => {
+                return Err(PngError::InvalidParameter(format!(
+                    "to_rgba16 unsupported combination: {:?} @ {} bit",
+                    self.color_type, self.bit_depth
+                )));
+            }
+        }
+        Ok(out)
+    }
+}

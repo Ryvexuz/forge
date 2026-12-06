@@ -1,0 +1,344 @@
+//! Release verification runner for `mediaio` (Node 1.9 m18, m19a, m19).
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use mediaio::h264::{H264Decoder, decode_h264_stream, encode_h264_annexb, library_info};
+use mediaio::limits::DecodeLimits;
+use mediaio::pattern::{generate_yuv420_frame, read_index};
+use mediaio::play::evaluate_playback;
+use mediaio::video::VideoFrame;
+use mediaio::yuv::{YuvConverter, YuvSpec, yuv420_to_rgba8_into};
+
+struct CommonArgs {
+    cmd: String,
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    buffer_frames: u64,
+    p99_max_ms: f64,
+    index: u32,
+    out: Option<PathBuf>,
+    source_out: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<CommonArgs, String> {
+    let mut it = std::env::args().skip(1);
+    let cmd = it
+        .next()
+        .ok_or_else(|| "usage: mediacheck <play|frame> [flags]".to_string())?;
+    let mut cfg = CommonArgs {
+        cmd,
+        width: 3840,
+        height: 2160,
+        frames: 600,
+        fps: 30,
+        bitrate_kbps: 40_000,
+        buffer_frames: 8,
+        p99_max_ms: 33.3,
+        index: 30,
+        out: None,
+        source_out: None,
+    };
+
+    while let Some(flag) = it.next() {
+        let next = |name: &str, iter: &mut dyn Iterator<Item = String>| {
+            iter.next().ok_or_else(|| format!("{name} requires a value"))
+        };
+        match flag.as_str() {
+            "--gen-width" => cfg.width = next("--gen-width", &mut it)?.parse().map_err(|_| "bad width")?,
+            "--gen-height" => cfg.height = next("--gen-height", &mut it)?.parse().map_err(|_| "bad height")?,
+            "--frames" => cfg.frames = next("--frames", &mut it)?.parse().map_err(|_| "bad frames")?,
+            "--fps" => cfg.fps = next("--fps", &mut it)?.parse().map_err(|_| "bad fps")?,
+            "--bitrate-kbps" => cfg.bitrate_kbps = next("--bitrate-kbps", &mut it)?.parse().map_err(|_| "bad bitrate")?,
+            "--buffer-frames" => cfg.buffer_frames = next("--buffer-frames", &mut it)?.parse().map_err(|_| "bad buffer-frames")?,
+            "--p99-max-ms" => cfg.p99_max_ms = next("--p99-max-ms", &mut it)?.parse().map_err(|_| "bad p99-max-ms")?,
+            "--index" => cfg.index = next("--index", &mut it)?.parse().map_err(|_| "bad index")?,
+            "--out" => cfg.out = Some(PathBuf::from(next("--out", &mut it)?)),
+            "--source-out" => cfg.source_out = Some(PathBuf::from(next("--source-out", &mut it)?)),
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    Ok(cfg)
+}
+
+fn write_ppm_rgba(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("ppm.tmp");
+    {
+        let file = File::create(&tmp).map_err(|e| e.to_string())?;
+        let mut w = BufWriter::new(file);
+        writeln!(w, "P6\n{width} {height}\n255").map_err(|e| e.to_string())?;
+        for px in rgba.as_chunks::<4>().0 {
+            w.write_all(&px[0..3]).map_err(|e| e.to_string())?;
+        }
+        w.flush().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("mediacheck: {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (lib_name, lib_ver) = match library_info() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("mediacheck: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    // Generate frames into H.264 Annex B stream once before timed playback/dump.
+    let mut source_frames = Vec::with_capacity(cfg.frames as usize);
+    for i in 0..cfg.frames {
+        source_frames.push(generate_yuv420_frame(cfg.width, cfg.height, i));
+    }
+    let annexb = match encode_h264_annexb(&source_frames, cfg.bitrate_kbps, cfg.fps) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("mediacheck: encode failed: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let limits = DecodeLimits {
+        max_width: cfg.width.max(3840),
+        max_height: cfg.height.max(2160),
+        max_pixels: u64::from(cfg.width) * u64::from(cfg.height),
+        max_bytes: annexb.len().max(256 * 1024 * 1024),
+        max_frames: u64::from(cfg.frames) + 16,
+        ..DecodeLimits::standard_4k()
+    };
+
+    let w = cfg.width as usize;
+    let h = cfg.height as usize;
+    let cw = cfg.width.div_ceil(2) as usize;
+    let mut rgba_scratch = vec![0_u8; w * h * 4];
+
+    match cfg.cmd.as_str() {
+        "play" => {
+            let mut per_frame_ns = Vec::with_capacity(cfg.frames as usize);
+            let arc: Arc<[u8]> = Arc::from(annexb);
+            let converter = YuvConverter::new();
+            let (cw_u, ch_u) = VideoFrame::chroma_dimensions(cfg.width, cfg.height);
+            let y_len = w * h;
+            let c_len = (cw_u as usize) * (ch_u as usize);
+
+            // Double-buffer VideoFrame allocations so ffmpeg pipe readback runs concurrently with YUV->RGBA conversion.
+            let mut frame_a = VideoFrame {
+                width: cfg.width,
+                height: cfg.height,
+                y: vec![0_u8; y_len],
+                u: vec![0_u8; c_len],
+                v: vec![0_u8; c_len],
+                pts: 0,
+            };
+            let mut frame_b = frame_a.clone();
+            frame_a.y.fill(0);
+            frame_b.y.fill(0);
+            rgba_scratch.fill(0);
+
+            let dec = match H264Decoder::open(arc, &limits) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("play: FAIL {e}");
+                    return ExitCode::from(1);
+                }
+            };
+
+            let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<Result<VideoFrame, String>>(2);
+            let (tx_free, rx_free) = std::sync::mpsc::sync_channel::<VideoFrame>(2);
+            let _ = tx_free.send(frame_a);
+            let _ = tx_free.send(frame_b);
+
+            let reader_handle = std::thread::spawn(move || {
+                let mut dec = dec;
+                while let Ok(mut buf) = rx_free.recv() {
+                    match dec.next_frame_into(&mut buf) {
+                        Ok(true) => {
+                            if tx_full.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(false) => break,
+                        Err(e) => {
+                            let _ = tx_full.send(Err(e.to_string()));
+                            return Err(e.to_string());
+                        }
+                    }
+                }
+                dec.finish().map_err(|e| e.to_string())
+            });
+
+            let mut prev = Instant::now();
+            while let Ok(item) = rx_full.recv() {
+                let fr = match item {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("play: FAIL {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if let Err(e) = converter.convert_into(
+                    &fr,
+                    YuvSpec::BT709_LIMITED,
+                    &mut rgba_scratch,
+                ) {
+                    eprintln!("play: FAIL {e}");
+                    return ExitCode::from(1);
+                }
+                let now = Instant::now();
+                per_frame_ns.push(now.duration_since(prev).as_nanos() as u64);
+                prev = now;
+                let _ = tx_free.send(fr);
+            }
+            drop(tx_free);
+            match reader_handle.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    eprintln!("play: FAIL {e}");
+                    return ExitCode::from(1);
+                }
+                Err(_) => {
+                    eprintln!("play: FAIL reader panicked");
+                    return ExitCode::from(1);
+                }
+            }
+
+            let p99_limit_ns = (cfg.p99_max_ms * 1_000_000.0).round() as u64;
+            let report = match evaluate_playback(
+                &per_frame_ns,
+                u64::from(cfg.fps),
+                cfg.buffer_frames,
+                p99_limit_ns,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("play: FAIL {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let tag = if report.passed && report.frames == (cfg.frames as usize) {
+                "ok"
+            } else {
+                "FAIL"
+            };
+            println!(
+                "play: {tag} width={} height={} frames={} dropped={} fps={} p50_ms={:.2} p99_ms={:.2} max_ms={:.2} library={} {} threads={}",
+                cfg.width,
+                cfg.height,
+                report.frames,
+                report.dropped,
+                cfg.fps,
+                (report.p50_ns as f64) / 1e6,
+                (report.p99_ns as f64) / 1e6,
+                (report.max_ns as f64) / 1e6,
+                lib_name,
+                lib_ver,
+                threads
+            );
+            if tag == "ok" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        "frame" => {
+            if cfg.index >= cfg.frames {
+                eprintln!("frame: FAIL index {} >= frames {}", cfg.index, cfg.frames);
+                return ExitCode::from(1);
+            }
+            let mut source_rgba = vec![0_u8; w * h * 4];
+            if let Err(e) = yuv420_to_rgba8_into(
+                &source_frames[cfg.index as usize],
+                YuvSpec::BT709_LIMITED,
+                &mut source_rgba,
+                w,
+                h,
+                cw,
+            ) {
+                eprintln!("frame: FAIL source convert {e}");
+                return ExitCode::from(1);
+            }
+
+            let mut captured = false;
+            if let Err(e) = decode_h264_stream(&annexb, &limits, |frame| {
+                if (frame.pts as u32) == cfg.index {
+                    yuv420_to_rgba8_into(
+                        &frame,
+                        YuvSpec::BT709_LIMITED,
+                        &mut rgba_scratch,
+                        w,
+                        h,
+                        cw,
+                    )
+                    .map_err(|err| mediaio::h264::H264Error::ProcessFailed(err.to_string()))?;
+                    captured = true;
+                }
+                Ok(())
+            }) {
+                eprintln!("frame: FAIL decode {e}");
+                return ExitCode::from(1);
+            }
+            if !captured {
+                eprintln!("frame: FAIL index {} missing from decoded stream", cfg.index);
+                return ExitCode::from(1);
+            }
+
+            if let Some(out) = &cfg.out
+                && let Err(e) = write_ppm_rgba(out, cfg.width, cfg.height, &rgba_scratch)
+            {
+                eprintln!("frame: FAIL write out: {e}");
+                return ExitCode::from(1);
+            }
+            if let Some(src_out) = &cfg.source_out
+                && let Err(e) = write_ppm_rgba(src_out, cfg.width, cfg.height, &source_rgba)
+            {
+                eprintln!("frame: FAIL write source-out: {e}");
+                return ExitCode::from(1);
+            }
+
+            let read_idx = match read_index(&rgba_scratch, cfg.width, cfg.height) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!(
+                        "frame: FAIL index={} read_index=err({e}) width={} height={}",
+                        cfg.index, cfg.width, cfg.height
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            let ok = read_idx == cfg.index;
+            let tag = if ok { "ok" } else { "FAIL" };
+            println!(
+                "frame: {tag} index={} read_index={read_idx} width={} height={}",
+                cfg.index, cfg.width, cfg.height
+            );
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        other => {
+            eprintln!("mediacheck: unknown subcommand '{other}'");
+            ExitCode::from(2)
+        }
+    }
+}
