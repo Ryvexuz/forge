@@ -226,7 +226,13 @@ pub extern "C" fn text_ctx_add_span(
         let Some(inner) = guard.map.get_mut(&id) else {
             return TEXT_ERR_INVALID_HANDLE;
         };
-        if start > end || (end as usize) > inner.text.len() {
+        let start_u = start as usize;
+        let end_u = end as usize;
+        if start_u > end_u
+            || end_u > inner.text.len()
+            || !inner.text.is_char_boundary(start_u)
+            || !inner.text.is_char_boundary(end_u)
+        {
             return TEXT_ERR_INVALID_ARG;
         }
         let color = [

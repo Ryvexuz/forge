@@ -134,7 +134,7 @@ pub fn layout_text(
         ));
     }
 
-    let normalized_spans = normalize_spans(text.len(), spans, options)?;
+    let normalized_spans = normalize_spans(text, spans, options)?;
     let hard_lines = split_hard_lines(text);
 
     let mut out_lines = Vec::new();
@@ -206,10 +206,11 @@ fn split_hard_lines(text: &str) -> Vec<(usize, usize)> {
 }
 
 fn normalize_spans(
-    text_len: usize,
+    text: &str,
     spans: &[StyleSpan],
     options: &LayoutOptions,
 ) -> Result<Vec<StyleSpan>, TextError> {
+    let text_len = text.len();
     if spans.is_empty() {
         return Ok(vec![StyleSpan {
             byte_start: 0,
@@ -222,9 +223,13 @@ fn normalize_spans(
         }]);
     }
     for sp in spans {
-        if sp.byte_start > sp.byte_end || sp.byte_end > text_len {
+        if sp.byte_start > sp.byte_end
+            || sp.byte_end > text_len
+            || !text.is_char_boundary(sp.byte_start)
+            || !text.is_char_boundary(sp.byte_end)
+        {
             return Err(TextError::InvalidArg(format!(
-                "span range {}..{} out of bounds for text len {text_len}",
+                "span range {}..{} out of bounds or not on UTF-8 char boundaries for text len {text_len}",
                 sp.byte_start, sp.byte_end
             )));
         }

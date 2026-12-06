@@ -122,7 +122,7 @@ pub fn decode_layout(wire: &str) -> Result<TextLayout, TextError> {
         .parse()
         .map_err(|_| TextError::WireFormat("invalid line_count".to_string()))?;
 
-    let mut lines = Vec::with_capacity(line_count);
+    let mut lines = Vec::with_capacity(line_count.min(1024));
     for _ in 0..line_count {
         let ln_rec = lines_iter
             .next()
@@ -146,7 +146,7 @@ pub fn decode_layout(wire: &str) -> Result<TextLayout, TextError> {
             .parse()
             .map_err(|_| TextError::WireFormat("invalid run_count".to_string()))?;
 
-        let mut runs = Vec::with_capacity(run_count);
+        let mut runs = Vec::with_capacity(run_count.min(1024));
         for _ in 0..run_count {
             let r_rec = lines_iter
                 .next()
@@ -179,7 +179,7 @@ pub fn decode_layout(wire: &str) -> Result<TextLayout, TextError> {
                 .parse()
                 .map_err(|_| TextError::WireFormat("invalid glyph_count".to_string()))?;
 
-            let mut glyphs = Vec::with_capacity(glyph_count);
+            let mut glyphs = Vec::with_capacity(glyph_count.min(1024));
             for _ in 0..glyph_count {
                 let g_rec = lines_iter.next().ok_or_else(|| {
                     TextError::WireFormat("unexpected EOF reading glyph".to_string())
