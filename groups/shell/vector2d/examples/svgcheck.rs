@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use vector2d::gpu_render::GpuVectorRenderer;
 use vector2d::image::{Rgba8Image, diff};
 use vector2d::png::decode_png;
 use vector2d::render::render;
@@ -169,17 +170,20 @@ fn main() -> ExitCode {
         }
     };
 
-    match args.backend.as_str() {
-        "cpu" => {}
-        "gpu" => {
-            eprintln!("gpu backend not available");
-            return ExitCode::from(2);
-        }
+    let gpu = match args.backend.as_str() {
+        "cpu" => None,
+        "gpu" => match GpuVectorRenderer::new() {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("svgcheck: {e}");
+                return ExitCode::from(2);
+            }
+        },
         other => {
             eprintln!("svgcheck: unknown backend '{other}'");
             return ExitCode::from(2);
         }
-    }
+    };
 
     let suite_dir = resolve_suite_path(&args.suite);
     let manifest_path = suite_dir.join("MANIFEST.txt");
@@ -236,7 +240,11 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        let mut rendered = match render(&scene, ref_img.width, ref_img.height) {
+        let rendered_res = match &gpu {
+            Some(g) => g.render(&scene, ref_img.width, ref_img.height),
+            None => render(&scene, ref_img.width, ref_img.height),
+        };
+        let mut rendered = match rendered_res {
             Ok(img) => img,
             Err(e) => {
                 eprintln!("case {} render failed: {e}", case.name);

@@ -43,6 +43,7 @@ pub enum RenderError {
     Stroke(StrokeError),
     UnknownGradient(String),
     UnknownClip(String),
+    Gpu(String),
 }
 
 impl fmt::Display for RenderError {
@@ -53,6 +54,7 @@ impl fmt::Display for RenderError {
             Self::Stroke(e) => write!(f, "stroke error: {e}"),
             Self::UnknownGradient(id) => write!(f, "unknown gradient id '{id}'"),
             Self::UnknownClip(id) => write!(f, "unknown clip id '{id}'"),
+            Self::Gpu(msg) => write!(f, "GPU backend error: {msg}"),
         }
     }
 }

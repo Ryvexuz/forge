@@ -4,6 +4,7 @@ pub mod clip;
 pub mod ffi;
 pub mod flatten;
 pub mod geom;
+pub mod gpu_render;
 pub mod image;
 pub mod paint;
 pub mod path;

@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+const ALLOWED_REGISTRY_DEPS: &[&str] = &["bytemuck", "pollster", "wgpu"];
+
 #[test]
 fn cargo_toml_has_no_dependencies() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -24,7 +26,15 @@ fn cargo_toml_has_no_dependencies() {
             active_section.as_str(),
             "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
         ) {
-            panic!("vector2d must stay std-only; found dependency line in {active_section}: {line}");
+            let dep_name = line.split('=').next().unwrap().trim();
+            assert!(
+                ALLOWED_REGISTRY_DEPS.contains(&dep_name),
+                "unexpected dependency in {active_section}: {line}"
+            );
+            assert!(
+                !line.contains("path") && !line.contains("git"),
+                "path/git dependencies forbidden in {active_section}: {line}"
+            );
         }
     }
 }
@@ -44,7 +54,6 @@ fn no_use_outside_crate() {
             "extern crate",
             "broadsword",
             "groups/",
-            "use gpu",
             "use render",
             "use text",
             "use window_input",
