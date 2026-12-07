@@ -220,20 +220,41 @@ pub struct AudioPortSummary {
     pub is_main: bool,
 }
 
-/// Resolves `<name>.dll` inside `$CARGO_TARGET_DIR/<profile>/examples/`.
+fn resolve_target_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            if let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) {
+                if name == "debug" || name == "release" {
+                    if let Some(target_dir) = ancestor.parent() {
+                        return Some(target_dir.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    std::env::current_dir()
+        .ok()
+        .map(|cwd| cwd.join("target"))
+        .filter(|p| p.is_dir())
+}
+
+/// Resolves `<name>.dll` inside `<target_dir>/<profile>/examples/`.
 ///
-/// In release builds, falls back to `$CARGO_TARGET_DIR/debug/examples/<name>.dll`
-/// because `cargo test` builds cdylib examples under `debug/examples/`.
+/// Uses `$CARGO_TARGET_DIR` when set, otherwise infers the active Cargo target
+/// directory from the running executable path. In release builds, falls back to
+/// `<target_dir>/debug/examples/<name>.dll` because `cargo test` builds cdylib
+/// examples under `debug/examples/`.
 pub fn resolve_plugin_by_name(name: &str) -> Result<PathBuf, DspError> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err(DspError::PluginError(format!(
             "invalid plugin name: '{name}'"
         )));
     }
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
+    let base = resolve_target_dir()
         .ok_or_else(|| DspError::PluginError("missing CARGO_TARGET_DIR".into()))?;
-    let base = PathBuf::from(target_dir);
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {

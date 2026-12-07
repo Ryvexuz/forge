@@ -35,8 +35,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path ..\scratch | Out-Null
           Set-Content -Path ..\broadsword.toml -Encoding Ascii -Value "projects_dir = `"projects`"`r`nscratch_dir = `"scratch`""
           $scratch = (Resolve-Path ..\scratch).Path
+          $targetDir = Join-Path $env:GITHUB_WORKSPACE "target"
           "BROADSWORD_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Build
-        run: cargo build --locked --workspace
+        run: cargo build --locked --workspace --all-targets
       - name: Test
         run: cargo test --locked --workspace
