@@ -465,3 +465,394 @@ NODATA_value -9999
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn sculpt_brush_controls_coalesced_undo_redo_and_gpu_two_pass_refit() {
+    use desktop_studio::viewport::VIEWPORT_RECT;
+    use desktop_studio::{
+        BRUSH_RADIUS_DEFAULT, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, BRUSH_STRENGTH_DEFAULT,
+        BRUSH_STRENGTH_MAX, BRUSH_STRENGTH_MIN,
+    };
+    use live_link::level::LevelEntityKind;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.65;
+    assert!(app.use_gpu_two_pass);
+    assert!((app.brush.radius - BRUSH_RADIUS_DEFAULT).abs() < 1e-5);
+    assert!((app.brush.strength - BRUSH_STRENGTH_DEFAULT).abs() < 1e-5);
+
+    // Brush size/strength controls via HostEvent clamp cleanly.
+    for _ in 0..40 {
+        app.handle_event(HostEvent::AdjustBrushRadius(1.0)).unwrap();
+        app.handle_event(HostEvent::AdjustBrushStrength(0.5)).unwrap();
+    }
+    assert!((app.brush.radius - BRUSH_RADIUS_MAX).abs() < 1e-5);
+    assert!((app.brush.strength - BRUSH_STRENGTH_MAX).abs() < 1e-5);
+    for _ in 0..40 {
+        app.handle_event(HostEvent::AdjustBrushRadius(-1.0)).unwrap();
+        app.handle_event(HostEvent::AdjustBrushStrength(-0.5)).unwrap();
+    }
+    assert!((app.brush.radius - BRUSH_RADIUS_MIN).abs() < 1e-5);
+    assert!((app.brush.strength - BRUSH_STRENGTH_MIN).abs() < 1e-5);
+
+    let extract_3d_vp = |app: &DesktopStudioApp| -> Vec<u32> {
+        let fb = app.framebuffer();
+        let w = fb.width();
+        let px = fb.pixels();
+        let (vx, vy, vw, vh) = (
+            VIEWPORT_RECT.0 as usize,
+            VIEWPORT_RECT.1 as usize,
+            VIEWPORT_RECT.2 as usize,
+            (VIEWPORT_RECT.3 - 36).max(1) as usize,
+        );
+        (vy..vy + vh)
+            .flat_map(|row| px[row * w + vx..row * w + vx + vw].iter().copied())
+            .collect()
+    };
+
+    app.set_brush(7.5, 2.2);
+    app.handle_event(HostEvent::ToggleSculptMode).unwrap();
+    assert!(app.sculpt_mode);
+
+    let baseline_hash = app.step_and_render().expect("baseline two-pass render");
+    let baseline_vp = extract_3d_vp(&app);
+    assert!(
+        app.last_gpu_cut_stats.is_some(),
+        "expected AG-7/8 GpuDagCutStats in two-pass mode"
+    );
+
+    // Coalesced drag stroke inside 3D viewport pushes exactly ONE undo step.
+    let cx = VIEWPORT_RECT.0 + VIEWPORT_RECT.2 / 2;
+    let cy = VIEWPORT_RECT.1 + VIEWPORT_RECT.3 / 2;
+    app.handle_event(HostEvent::ViewportPointerDown {
+        x: cx,
+        y: cy,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerDrag {
+        x: cx + 18,
+        y: cy + 8,
+        dx: 18,
+        dy: 8,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerDrag {
+        x: cx + 32,
+        y: cy + 14,
+        dx: 14,
+        dy: 6,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+
+    assert_eq!(
+        app.sculpt_undo_len(),
+        1,
+        "drag stroke must coalesce into a single undo entry"
+    );
+    assert_eq!(app.sculpt_stamps.len(), 3);
+    let sculpted_hash = app.step_and_render().expect("sculpted two-pass render");
+    let sculpted_vp = extract_3d_vp(&app);
+    assert_ne!(sculpted_hash, baseline_hash);
+    assert_ne!(sculpted_vp, baseline_vp);
+
+    // Interleave an entity placement, then undo entity -> undo sculpt -> redo sculpt -> redo entity.
+    let _ent_id = app
+        .place_entity_at_norm(0.45, 0.50, LevelEntityKind::Crystal)
+        .expect("place crystal after sculpt");
+    assert_eq!(app.placed_entities.len(), 1);
+
+    app.handle_event(HostEvent::Undo).unwrap();
+    assert_eq!(app.placed_entities.len(), 0);
+    assert_eq!(app.sculpt_stamps.len(), 3);
+
+    app.handle_event(HostEvent::Undo).unwrap();
+    assert_eq!(app.sculpt_stamps.len(), 0);
+    let _ = app.step_and_render().expect("undone sculpt two-pass render");
+    let undone_vp = extract_3d_vp(&app);
+    assert_eq!(
+        undone_vp, baseline_vp,
+        "sculpt undo must restore exact pre-stroke terrain & GPU VisBuffer pixels"
+    );
+
+    app.handle_event(HostEvent::Redo).unwrap();
+    assert_eq!(app.sculpt_stamps.len(), 3);
+    let _ = app.step_and_render().expect("redone sculpt two-pass render");
+    let redone_vp = extract_3d_vp(&app);
+    assert_eq!(redone_vp, sculpted_vp);
+
+    app.handle_event(HostEvent::Redo).unwrap();
+    assert_eq!(app.placed_entities.len(), 1);
+    assert_eq!(app.workspace.context.core_copies, 0);
+}
+
+#[test]
+fn obj_and_parametric_cad_visbuffer_render_and_sculpt_safety_guard() {
+    use adaptive_geom::{BiomePropKind, DagScene, SourceMesh};
+    use desktop_studio::VisBufferSceneSource;
+    use desktop_studio::viewport::VIEWPORT_RECT;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+
+    let out_dir = std::env::temp_dir().join(format!("bs-studio-obj-{}", std::process::id()));
+    std::fs::create_dir_all(&out_dir).expect("create temp obj dir");
+    let obj_path = out_dir.join("unit_prism.obj");
+    let obj_text = "\
+v -1.0 -1.0 -1.0
+v  1.0 -1.0 -1.0
+v  1.0  1.0 -1.0
+v -1.0  1.0 -1.0
+v -1.0 -1.0  1.0
+v  1.0 -1.0  1.0
+v  1.0  1.0  1.0
+v -1.0  1.0  1.0
+f 1 2 3 4
+f 5 6 7 8
+f 1 2 6 5
+f 2 3 7 6
+f 3 4 8 7
+f 4 1 5 8
+";
+    std::fs::write(&obj_path, obj_text).expect("write temp obj");
+
+    app.load_obj_from_path(&obj_path).expect("load OBJ into GPU VisBuffer");
+    assert_eq!(app.vis_scene_source, VisBufferSceneSource::ImportedMesh);
+    assert!(!app.sculpt_mode);
+    // Sculpt safety guard: must refuse to mutate or upload dirty terrain chunks over OBJ buffer.
+    assert!(
+        !app.apply_sculpt_brush(0.5, 0.5, true),
+        "apply_sculpt_brush must return false when ImportedMesh is active"
+    );
+
+    let obj_hash = app.step_and_render().expect("render OBJ two-pass");
+    assert_ne!(obj_hash, 0);
+    let stats = app
+        .last_gpu_cut_stats
+        .expect("expected AG-7 stats after OBJ two-pass render");
+    assert!(stats.total_on_cut > 0, "expected OBJ clusters on GPU cut");
+
+    // Parametric CAD solid -> GPU VisBuffer.
+    app.load_parametric_cad_to_visbuffer()
+        .expect("load CAD solid into GPU VisBuffer");
+    assert_eq!(app.vis_scene_source, VisBufferSceneSource::ImportedMesh);
+    assert!(!app.apply_sculpt_brush(0.5, 0.5, true));
+    let cad_hash = app.step_and_render().expect("render CAD solid two-pass");
+    assert_ne!(cad_hash, 0);
+    assert_ne!(cad_hash, obj_hash);
+
+    // Instanced DagScene -> GPU VisBuffer (AG-8).
+    let prop_mesh = SourceMesh::biome_prop(BiomePropKind::AlpinePine, 7);
+    let prop_dag = adaptive_geom::ClusterDag::build(&prop_mesh);
+    let mut scene = DagScene::new();
+    let mesh_id = scene.add_mesh("alpine_pine", prop_dag);
+    for i in 0..4 {
+        scene
+            .add_instance_trs(
+                (i + 1) as u64,
+                mesh_id,
+                [(i as f32 - 1.5) * 4.0, 0.0, 0.0],
+                i as f32 * 0.4,
+                1.0,
+                [1.0, 1.0, 1.0],
+            )
+            .expect("add prop instance");
+    }
+    app.load_instanced_scene_to_visbuffer(scene);
+    let inst_hash = app.step_and_render().expect("render instanced DagScene");
+    assert_ne!(inst_hash, 0);
+    assert!(app.last_gpu_cut_stats.is_some());
+
+    // Returning to sculpt mode re-uploads terrain DAG and allows sculpting without panic.
+    app.handle_event(HostEvent::ToggleSculptMode).unwrap();
+    assert_eq!(app.vis_scene_source, VisBufferSceneSource::Terrain);
+    assert!(app.sculpt_mode);
+    app.camera_zoom = 0.65;
+    assert!(app.apply_sculpt_brush(0.5, 0.5, true));
+    let terrain_hash = app.step_and_render().expect("render terrain after return");
+    assert_ne!(terrain_hash, cad_hash);
+    assert!(VIEWPORT_RECT.2 > 0);
+    assert_eq!(app.workspace.context.core_copies, 0);
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
+    use asset_db::AssetKind;
+    use desktop_studio::VisBufferSceneSource;
+    use desktop_studio::modes_ui::{
+        AUDIO_GRID_X0, AUDIO_GRID_Y0, AUDIO_PLAY_BTN, AUDIO_WAV_BTN, CAD_CYCLE_BTN,
+        CAD_EXPORT_STEP_BTN, CAD_FILLET_INC_BTN, CAD_IMPORT_VIS_BTN, DEV_CRATE_NEXT_BTN,
+        DEV_FILE_NEXT_BTN, GEO_APPLY_TERRAIN_BTN, GEO_CYCLE_BTN, GEO_ELEV_INC_BTN,
+        IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_UNDO_BTN, IMG_REDO_BTN, UiRect,
+    };
+    use live_link::LevelBiome;
+    use studio_shell::StudioId;
+
+    let click_rect = |app: &mut DesktopStudioApp, r: UiRect| {
+        let x = r.x + r.w / 2;
+        let y = r.y + r.h / 2;
+        app.handle_event(HostEvent::ViewportPointerDown {
+            x,
+            y,
+            right_button: false,
+            shift: false,
+        })
+        .unwrap();
+        app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    };
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+
+    // 1. CAD interactive UI: cycle solid, adjust fillet, export STEP AP214, import to GPU VisBuffer.
+    app.select_studio(StudioId::Cad);
+    let initial_solid = app.workspace.interactive.cad.solid_name();
+    click_rect(&mut app, CAD_CYCLE_BTN);
+    assert_ne!(app.workspace.interactive.cad.solid_name(), initial_solid);
+    let fillet_before = app.workspace.interactive.cad.fillet_r_m;
+    click_rect(&mut app, CAD_FILLET_INC_BTN);
+    assert!(app.workspace.interactive.cad.fillet_r_m > fillet_before);
+
+    click_rect(&mut app, CAD_EXPORT_STEP_BTN);
+    let step_path = app
+        .last_step_export_path
+        .clone()
+        .expect("STEP export path recorded");
+    let step_contents = std::fs::read_to_string(&step_path).expect("read exported STEP file");
+    assert!(step_contents.contains("ISO-10303-21;"));
+    assert!(step_contents.contains("MANIFOLD_SOLID_BREP"));
+    let _ = std::fs::remove_file(&step_path);
+
+    click_rect(&mut app, CAD_IMPORT_VIS_BTN);
+    assert_eq!(app.vis_scene_source, VisBufferSceneSource::ImportedMesh);
+    assert_ne!(app.step_and_render().unwrap(), 0);
+    app.restore_terrain_to_visbuffer();
+
+    // 2. Geo interactive UI: cycle DEM preset, adjust elevation, apply DEM -> terrain + BSLEVEL.
+    app.select_studio(StudioId::Geo);
+    click_rect(&mut app, GEO_CYCLE_BTN);
+    assert_eq!(app.workspace.interactive.geo.biome(), LevelBiome::Volcanic);
+    let elev_before = app.workspace.interactive.geo.elevation_scale;
+    click_rect(&mut app, GEO_ELEV_INC_BTN);
+    assert!(app.workspace.interactive.geo.elevation_scale > elev_before);
+    click_rect(&mut app, GEO_APPLY_TERRAIN_BTN);
+    assert!(app.loaded_heightfield.is_some());
+    assert_eq!(app.active_biome, LevelBiome::Volcanic);
+    assert_ne!(app.step_and_render().unwrap(), 0);
+
+    // 3. Image interactive UI: pointer paint + color cycle + Undo/Redo + live AssetDb subscriber.
+    let sub_id = app
+        .workspace
+        .context
+        .doc
+        .subscribe("studio_tex_watcher", Some(AssetKind::Texture));
+    app.select_studio(StudioId::ImageTexture);
+    let px_x = IMG_CANVAS_RECT.x + IMG_CANVAS_RECT.w / 2;
+    let px_y = IMG_CANVAS_RECT.y + IMG_CANVAS_RECT.h / 2;
+    app.handle_event(HostEvent::ViewportPointerDown {
+        x: px_x,
+        y: px_y,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerDrag {
+        x: px_x + 12,
+        y: px_y + 8,
+        dx: 12,
+        dy: 8,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+
+    click_rect(&mut app, IMG_COLOR_BTN);
+    click_rect(&mut app, IMG_CANVAS_RECT);
+    let after_paint = app.workspace.interactive.paint.pixels.clone();
+    click_rect(&mut app, IMG_UNDO_BTN);
+    assert_ne!(app.workspace.interactive.paint.pixels, after_paint);
+    click_rect(&mut app, IMG_REDO_BTN);
+    assert_eq!(app.workspace.interactive.paint.pixels, after_paint);
+
+    let notifications = app.workspace.context.doc.db.drain_events(sub_id);
+    assert!(
+        notifications
+            .iter()
+            .any(|n| n.uri == "textures://hero/painted_albedo.png"),
+        "expected AssetDb subscriber invalidation for painted_albedo.png"
+    );
+    assert_ne!(app.step_and_render().unwrap(), 0);
+
+    // 4. Dev interactive UI: workspace scan + crate/file browse + preview (no nested cargo subprocess!).
+    app.select_studio(StudioId::DevSelfHost);
+    assert!(
+        !app.workspace.interactive.dev.crates.is_empty(),
+        "expected DevSelfHost auto-scan to discover forge crates"
+    );
+    let first_crate_idx = app.workspace.interactive.dev.selected_crate_idx;
+    click_rect(&mut app, DEV_CRATE_NEXT_BTN);
+    assert_ne!(
+        app.workspace.interactive.dev.selected_crate_idx,
+        first_crate_idx
+    );
+    if app.workspace.interactive.dev.files.len() > 1 {
+        let first_file_idx = app.workspace.interactive.dev.selected_file_idx;
+        click_rect(&mut app, DEV_FILE_NEXT_BTN);
+        assert_ne!(
+            app.workspace.interactive.dev.selected_file_idx,
+            first_file_idx
+        );
+    }
+    assert!(!app.workspace.interactive.dev.preview_lines.is_empty());
+    assert_ne!(app.step_and_render().unwrap(), 0);
+
+    // 5. Audio interactive UI: pad toggle, Play transport advance, spectrum update, WAV -> AssetDb.
+    app.select_studio(StudioId::Audio);
+    let before_pad = app.workspace.interactive.audio.steps[0][1];
+    app.handle_event(HostEvent::ViewportPointerDown {
+        x: AUDIO_GRID_X0 + 16 + 4,
+        y: AUDIO_GRID_Y0 + 4,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    assert_ne!(app.workspace.interactive.audio.steps[0][1], before_pad);
+
+    click_rect(&mut app, AUDIO_PLAY_BTN);
+    assert!(app.workspace.interactive.audio.playing);
+    let step_start = app.workspace.interactive.audio.playhead_step;
+    for _ in 0..15 {
+        let _ = app.step_and_render().unwrap();
+    }
+    assert_ne!(app.workspace.interactive.audio.playhead_step, step_start);
+    assert!(
+        app.workspace
+            .interactive
+            .audio
+            .spectrum_bands
+            .iter()
+            .any(|&b| b > 0.0)
+    );
+
+    click_rect(&mut app, AUDIO_WAV_BTN);
+    let wav_rec = app
+        .workspace
+        .context
+        .doc
+        .db
+        .get_by_uri("audio://masters/track_01_master.wav")
+        .expect("WAV asset published to AssetDb");
+    assert_eq!(&wav_rec.payload[0..4], b"RIFF");
+    assert_eq!(&wav_rec.payload[8..12], b"WAVE");
+    assert_eq!(app.workspace.context.core_copies, 0);
+}

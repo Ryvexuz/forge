@@ -2,12 +2,12 @@
 
 use std::path::PathBuf;
 
-use desktop_studio::{run_interactive_with_level, run_smoke_session};
+use desktop_studio::{run_interactive_with_args, run_smoke_session};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        if let Err(err) = run_interactive_with_level(None) {
+        if let Err(err) = run_interactive_with_args(None, None) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }
@@ -16,6 +16,7 @@ fn main() {
 
     let mut smoke_frames: Option<usize> = None;
     let mut level_path: Option<PathBuf> = None;
+    let mut obj_path: Option<PathBuf> = None;
     let mut corrupt = false;
     let mut i = 0;
     while i < args.len() {
@@ -27,6 +28,14 @@ fn main() {
                     std::process::exit(1);
                 };
                 level_path = Some(PathBuf::from(raw));
+            }
+            "--obj" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --obj requires a .obj path");
+                    std::process::exit(1);
+                };
+                obj_path = Some(PathBuf::from(raw));
             }
             "--smoke-frames" => {
                 i += 1;
@@ -47,7 +56,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -60,7 +69,7 @@ fn main() {
     }
 
     if smoke_frames.is_none() && !corrupt {
-        if let Err(err) = run_interactive_with_level(level_path.as_deref()) {
+        if let Err(err) = run_interactive_with_args(level_path.as_deref(), obj_path.as_deref()) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }

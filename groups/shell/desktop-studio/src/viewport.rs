@@ -2,8 +2,12 @@
 //! with live `adaptive-geom` depth-buffered Cluster DAG + Voxel GI rasterization.
 
 use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
+use gpu::visbuffer::GpuDagCutStats;
 use live_link::level::{LevelEntity, LevelEntityKind};
-use studio_shell::{StudioId, StudioMode, StudioPreset, WorkflowOutcome};
+use studio_shell::{StudioId, StudioInteractiveState, StudioMode, StudioPreset, WorkflowOutcome};
+
+use crate::modes_ui::{ModePanelView, has_interactive_panel, render_mode_panel};
+use crate::sculpt::SculptBrush;
 
 pub const VIEWPORT_WIDTH: usize = 1280;
 pub const VIEWPORT_HEIGHT: usize = 720;
@@ -502,6 +506,13 @@ pub struct ViewportRenderState<'a> {
     pub gpu_backend_label: &'a str,
     pub gpu_rgba: Option<&'a [u8]>,
     pub sculpt_mode: bool,
+    pub brush: SculptBrush,
+    pub is_imported_mesh: bool,
+    pub use_gpu_two_pass: bool,
+    pub last_gpu_cut_stats: Option<GpuDagCutStats>,
+    pub interactive: &'a StudioInteractiveState,
+    pub sculpt_stamp_count: usize,
+    pub mode_status: &'a str,
     pub placement_tool_label: &'a str,
     pub placed_entity_count: usize,
     pub placed_entities: &'a [LevelEntity],
@@ -572,121 +583,173 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     );
     fb.draw_text(px + 22, py + 36, 1, &sub, rgb(164, 178, 204));
 
-    // Panels list
+    // Panels or Interactive Mode UI
     let mut cy = py + 60;
-    fb.draw_text(px + 14, cy, 1, "ACTIVE STUDIO PANELS", accent);
-    cy += 14;
-    for panel in state.preset.panels {
-        fb.fill_rounded_rect(px + 12, cy, pw - 24, 20, 4, rgb(29, 35, 48));
-        fb.fill_rect(px + 18, cy + 6, 6, 8, accent);
-        fb.draw_text(px + 32, cy + 6, 1, panel, rgb(224, 232, 245));
-        cy += 23;
-    }
+    if has_interactive_panel(state.active_studio) {
+        let mode_view = ModePanelView {
+            active_studio: state.active_studio,
+            interactive: state.interactive,
+            is_imported_mesh: state.is_imported_mesh,
+            sculpt_stamp_count: state.sculpt_stamp_count,
+            mode_status: state.mode_status,
+        };
+        render_mode_panel(fb, &mode_view, accent);
 
-    // Core workspace card
-    cy += 6;
-    fb.draw_text(px + 14, cy, 1, "SHARED CORE CONTEXT", accent);
-    cy += 13;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(28, 33, 45));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(45, 54, 72));
-
-    let copies_col = if state.core_copies == 0 {
-        rgb(96, 224, 138)
-    } else {
-        rgb(245, 88, 88)
-    };
-    fb.draw_text(
-        px + 22,
-        cy + 7,
-        1,
-        &format!("core_copies = {}", state.core_copies),
-        copies_col,
-    );
-    fb.draw_text(
-        px + 22,
-        cy + 21,
-        1,
-        &format!(
-            "assets = {} | panels = {}",
-            state.asset_count,
-            state.mounted_modes.len()
-        ),
-        rgb(218, 226, 240),
-    );
-    fb.draw_text(
-        px + 22,
-        cy + 35,
-        1,
-        &format!(
-            "orbit yaw={:.2} pitch={:.2}",
-            state.orbit_yaw, state.orbit_pitch
-        ),
-        rgb(174, 186, 210),
-    );
-    fb.draw_text(
-        px + 22,
-        cy + 49,
-        1,
-        if state.paused {
-            "motion = PAUSED"
+        // Compact shared core context card below the interactive panel
+        cy = 352;
+        fb.draw_text(px + 14, cy, 1, "SHARED CORE CONTEXT", accent);
+        cy += 12;
+        fb.fill_rounded_rect(px + 12, cy, pw - 24, 56, 6, rgb(28, 33, 45));
+        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 56, 6, rgb(45, 54, 72));
+        let copies_col = if state.core_copies == 0 {
+            rgb(96, 224, 138)
         } else {
-            "motion = ORBITING"
-        },
-        if state.paused {
-            rgb(245, 192, 74)
+            rgb(245, 88, 88)
+        };
+        fb.draw_text(
+            px + 22,
+            cy + 6,
+            1,
+            &format!(
+                "core_copies={} | assets={} | modes={}",
+                state.core_copies,
+                state.asset_count,
+                state.mounted_modes.len()
+            ),
+            copies_col,
+        );
+        fb.draw_text(
+            px + 22,
+            cy + 22,
+            1,
+            &format!(
+                "yaw={:.2} pitch={:.2} zoom={:.2}x",
+                state.orbit_yaw, state.orbit_pitch, state.camera_zoom
+            ),
+            rgb(174, 186, 210),
+        );
+        let art_line = if let Some(out) = state.last_outcome {
+            truncate_str(&format!("art: {} (v{})", out.artifact_uri, out.asset_version), 42)
         } else {
-            rgb(112, 212, 245)
-        },
-    );
-    fb.draw_text(
-        px + 22,
-        cy + 63,
-        1,
-        &format!("zoom = {:.2}x | dist = {:.1}", state.camera_zoom, state.camera_dist),
-        rgb(174, 186, 210),
-    );
-
-    // Last workflow outcome card
-    cy += 85;
-    fb.draw_text(px + 14, cy, 1, "LAST WORKFLOW ARTIFACT", accent);
-    cy += 13;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(28, 33, 45));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(45, 54, 72));
-    if let Some(out) = state.last_outcome {
-        let uri_line = truncate_str(&out.artifact_uri, 42);
-        fb.draw_text(px + 22, cy + 8, 1, &uri_line, rgb(236, 242, 252));
-        fb.draw_text(
-            px + 22,
-            cy + 23,
-            1,
-            &format!("studio = {:?} (Node {})", out.studio, out.node),
-            rgb(176, 188, 214),
-        );
-        fb.draw_text(
-            px + 22,
-            cy + 38,
-            1,
-            &format!("asset_version = v{}", out.asset_version),
-            rgb(176, 188, 214),
-        );
-        fb.draw_text(
-            px + 22,
-            cy + 53,
-            1,
-            &format!("hash = 0x{:016x}", out.content_hash),
-            accent,
-        );
+            "Press [R] to run preset".to_string()
+        };
+        fb.draw_text(px + 22, cy + 38, 1, &art_line, rgb(196, 210, 232));
+        cy = 426;
     } else {
-        fb.draw_text(px + 22, cy + 14, 1, "No preset run yet.", rgb(160, 170, 190));
-        fb.draw_text(px + 22, cy + 34, 1, "Press [R] to execute.", rgb(200, 210, 230));
+        fb.draw_text(px + 14, cy, 1, "ACTIVE STUDIO PANELS", accent);
+        cy += 14;
+        for panel in state.preset.panels {
+            fb.fill_rounded_rect(px + 12, cy, pw - 24, 20, 4, rgb(29, 35, 48));
+            fb.fill_rect(px + 18, cy + 6, 6, 8, accent);
+            fb.draw_text(px + 32, cy + 6, 1, panel, rgb(224, 232, 245));
+            cy += 23;
+        }
+
+        // Core workspace card
+        cy += 6;
+        fb.draw_text(px + 14, cy, 1, "SHARED CORE CONTEXT", accent);
+        cy += 13;
+        fb.fill_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(28, 33, 45));
+        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(45, 54, 72));
+
+        let copies_col = if state.core_copies == 0 {
+            rgb(96, 224, 138)
+        } else {
+            rgb(245, 88, 88)
+        };
+        fb.draw_text(
+            px + 22,
+            cy + 7,
+            1,
+            &format!("core_copies = {}", state.core_copies),
+            copies_col,
+        );
+        fb.draw_text(
+            px + 22,
+            cy + 21,
+            1,
+            &format!(
+                "assets = {} | panels = {}",
+                state.asset_count,
+                state.mounted_modes.len()
+            ),
+            rgb(218, 226, 240),
+        );
+        fb.draw_text(
+            px + 22,
+            cy + 35,
+            1,
+            &format!(
+                "orbit yaw={:.2} pitch={:.2}",
+                state.orbit_yaw, state.orbit_pitch
+            ),
+            rgb(174, 186, 210),
+        );
+        fb.draw_text(
+            px + 22,
+            cy + 49,
+            1,
+            if state.paused {
+                "motion = PAUSED"
+            } else {
+                "motion = ORBITING"
+            },
+            if state.paused {
+                rgb(245, 192, 74)
+            } else {
+                rgb(112, 212, 245)
+            },
+        );
+        fb.draw_text(
+            px + 22,
+            cy + 63,
+            1,
+            &format!("zoom = {:.2}x | dist = {:.1}", state.camera_zoom, state.camera_dist),
+            rgb(174, 186, 210),
+        );
+
+        // Last workflow outcome card
+        cy += 85;
+        fb.draw_text(px + 14, cy, 1, "LAST WORKFLOW ARTIFACT", accent);
+        cy += 13;
+        fb.fill_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(28, 33, 45));
+        fb.stroke_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(45, 54, 72));
+        if let Some(out) = state.last_outcome {
+            let uri_line = truncate_str(&out.artifact_uri, 42);
+            fb.draw_text(px + 22, cy + 8, 1, &uri_line, rgb(236, 242, 252));
+            fb.draw_text(
+                px + 22,
+                cy + 23,
+                1,
+                &format!("studio = {:?} (Node {})", out.studio, out.node),
+                rgb(176, 188, 214),
+            );
+            fb.draw_text(
+                px + 22,
+                cy + 38,
+                1,
+                &format!("asset_version = v{}", out.asset_version),
+                rgb(176, 188, 214),
+            );
+            fb.draw_text(
+                px + 22,
+                cy + 53,
+                1,
+                &format!("hash = 0x{:016x}", out.content_hash),
+                accent,
+            );
+        } else {
+            fb.draw_text(px + 22, cy + 14, 1, "No preset run yet.", rgb(160, 170, 190));
+            fb.draw_text(px + 22, cy + 34, 1, "Press [R] to execute.", rgb(200, 210, 230));
+        }
+        cy += 78;
     }
 
     // Adaptive Geometry & GPU VisBuffer telemetry card
-    cy += 78;
     fb.draw_text(px + 14, cy, 1, "ADAPTIVE GEOMETRY + GPU VISBUFFER", accent);
     cy += 13;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 162, 6, rgb(26, 32, 44));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 162, 6, rgb(45, 54, 72));
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 192, 6, rgb(26, 32, 44));
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 192, 6, rgb(45, 54, 72));
 
     let render_label = if state.use_gpu_visbuffer {
         format!("RENDER: GPU {}", state.gpu_backend_label)
@@ -791,6 +854,33 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         ),
         rgb(142, 198, 168),
     );
+    fb.draw_text(
+        px + 22,
+        cy + 158,
+        1,
+        &format!(
+            "BRUSH R:{:.1} S:{:.2} | SRC:{}",
+            state.brush.radius,
+            state.brush.strength,
+            if state.is_imported_mesh {
+                "IMPORT"
+            } else {
+                "TERRAIN"
+            }
+        ),
+        rgb(220, 204, 152),
+    );
+    let cut_line = if let Some(stats) = state.last_gpu_cut_stats {
+        format!(
+            "AG7/8 HW:{} SW:{} VX:{} HZ:{}",
+            stats.hw_clusters, stats.sw_clusters, stats.voxel_bricks, stats.hiz_culled
+        )
+    } else if state.use_gpu_two_pass {
+        "AG7/8 2-PASS: READY".to_string()
+    } else {
+        "AG7/8 2-PASS: OFF".to_string()
+    };
+    fb.draw_text(px + 22, cy + 173, 1, &cut_line, rgb(124, 218, 245));
 
     // Done-when footer note
     let done_line1 = truncate_str(state.preset.done_when, 44);
@@ -808,7 +898,7 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         lx + 14,
         ly + 14,
         1,
-        "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  B:TOOL  P:PIE  DEL:REM  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  F5:Play  [Esc] Exit",
+        "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  [/]:BrushR  Shift+[/]:BrushS  B:TOOL  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  [Esc] Exit",
         rgb(192, 204, 224),
     );
     let badge = format!("FRAME {:04}", state.frame_index);

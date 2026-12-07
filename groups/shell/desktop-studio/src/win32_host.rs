@@ -30,6 +30,9 @@ pub enum HostEvent {
     PlaytestMove { forward: f32, right: f32 },
     ExportAndPlayLevel,
     ToggleGpuVisBuffer,
+    AdjustBrushRadius(f32),
+    AdjustBrushStrength(f32),
+    ViewportPointerUp,
     RunPreset,
     TogglePause,
     Click { x: i32, y: i32 },
@@ -224,6 +227,8 @@ mod imp {
     const VK_SUBTRACT: usize = 0x6D;
     const VK_OEM_PLUS: usize = 0xBB;
     const VK_OEM_MINUS: usize = 0xBD;
+    const VK_OEM_4: usize = 0xDB; // '['
+    const VK_OEM_6: usize = 0xDD; // ']'
 
     struct WindowState {
         close_requested: AtomicBool,
@@ -272,6 +277,7 @@ mod imp {
                 }
                 WM_KEYDOWN => {
                     let ctrl_down = unsafe { GetKeyState(0x11) } < 0;
+                    let shift_down = unsafe { GetKeyState(0x10) } < 0;
                     match wparam {
                         VK_ESCAPE => {
                             state.close_requested.store(true, Ordering::SeqCst);
@@ -388,6 +394,22 @@ mod imp {
                             state.push_event(HostEvent::ZoomFactor(1.22));
                             return 0;
                         }
+                        VK_OEM_4 => {
+                            if shift_down {
+                                state.push_event(HostEvent::AdjustBrushStrength(-0.25));
+                            } else {
+                                state.push_event(HostEvent::AdjustBrushRadius(-0.75));
+                            }
+                            return 0;
+                        }
+                        VK_OEM_6 => {
+                            if shift_down {
+                                state.push_event(HostEvent::AdjustBrushStrength(0.25));
+                            } else {
+                                state.push_event(HostEvent::AdjustBrushRadius(0.75));
+                            }
+                            return 0;
+                        }
                         VK_SPACE => {
                             state.push_event(HostEvent::TogglePause);
                             return 0;
@@ -439,6 +461,7 @@ mod imp {
                 }
                 WM_LBUTTONUP => {
                     *state.left_dragging.borrow_mut() = false;
+                    state.push_event(HostEvent::ViewportPointerUp);
                     return 0;
                 }
                 WM_RBUTTONDOWN => {
