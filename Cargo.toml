@@ -16,3 +16,7 @@ debug = "line-tables-only"
 # while workspace crates stay at opt-level = 0 for quick incremental builds.
 opt-level = 2
 debug = false
+
+[profile.dev.package.rigid-body]
+# Real 7,200-step 1,000-box stack replay tests exceed the 60s probe budget under opt-level = 0.
+opt-level = 2
