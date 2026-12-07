@@ -31,12 +31,14 @@ pub enum ModeUiAction {
     CadCycleSolid,
     CadAdjustFillet(f32),
     CadExportStep,
+    CadExportStl,
     CadImportVisBuffer,
     ReturnToTerrain,
     // Geo
     GeoCyclePreset,
     GeoAdjustElevation(f32),
     GeoApplyDemToTerrain,
+    GeoExportSvg,
     // Image
     ImagePaintStart { u: f32, v: f32 },
     ImagePaintDrag { u: f32, v: f32 },
@@ -53,6 +55,7 @@ pub enum ModeUiAction {
     DevRunCheck,
     DevRunTest,
     DevToggleEdit,
+    DevToggleLog,
     DevCursorUp,
     DevCursorDown,
     DevSaveFile,
@@ -69,6 +72,7 @@ pub enum ModeUiAction {
     MediaAdjustGain(f32),
     MediaScrub(f32),
     MediaExportEdl,
+    MediaExportMp4,
     // Eda
     EdaToggleLayer,
     EdaToggleCell { gx: usize, gy: usize },
@@ -97,7 +101,8 @@ pub const MODE_PANEL_RECT: UiRect = UiRect::new(24, 136, 294, 208);
 pub const CAD_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
 pub const CAD_FILLET_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
 pub const CAD_FILLET_INC_BTN: UiRect = UiRect::new(274, 172, 36, 22);
-pub const CAD_EXPORT_STEP_BTN: UiRect = UiRect::new(32, 202, 278, 26);
+pub const CAD_EXPORT_STEP_BTN: UiRect = UiRect::new(32, 202, 136, 26);
+pub const CAD_EXPORT_STL_BTN: UiRect = UiRect::new(174, 202, 136, 26);
 pub const CAD_IMPORT_VIS_BTN: UiRect = UiRect::new(32, 234, 278, 26);
 pub const CAD_RETURN_TERRAIN_BTN: UiRect = UiRect::new(32, 266, 278, 24);
 
@@ -105,7 +110,8 @@ pub const CAD_RETURN_TERRAIN_BTN: UiRect = UiRect::new(32, 266, 278, 24);
 pub const GEO_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
 pub const GEO_ELEV_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
 pub const GEO_ELEV_INC_BTN: UiRect = UiRect::new(274, 172, 36, 22);
-pub const GEO_APPLY_TERRAIN_BTN: UiRect = UiRect::new(32, 204, 278, 28);
+pub const GEO_APPLY_TERRAIN_BTN: UiRect = UiRect::new(32, 202, 278, 24);
+pub const GEO_EXPORT_SVG_BTN: UiRect = UiRect::new(32, 230, 278, 22);
 
 // Image rects
 pub const IMG_CANVAS_RECT: UiRect = UiRect::new(32, 144, 128, 128);
@@ -120,12 +126,13 @@ pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
 pub const DEV_FILE_PREV_BTN: UiRect = UiRect::new(254, 166, 26, 20);
 pub const DEV_FILE_NEXT_BTN: UiRect = UiRect::new(284, 166, 26, 20);
-pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 44, 20);
-pub const DEV_RUN_TEST_BTN: UiRect = UiRect::new(80, 190, 48, 20);
-pub const DEV_EDIT_BTN: UiRect = UiRect::new(132, 190, 52, 20);
-pub const DEV_SAVE_BTN: UiRect = UiRect::new(188, 190, 46, 20);
-pub const DEV_LINE_UP_BTN: UiRect = UiRect::new(238, 190, 34, 20);
-pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(276, 190, 34, 20);
+pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 38, 20);
+pub const DEV_RUN_TEST_BTN: UiRect = UiRect::new(74, 190, 42, 20);
+pub const DEV_EDIT_BTN: UiRect = UiRect::new(120, 190, 44, 20);
+pub const DEV_SAVE_BTN: UiRect = UiRect::new(168, 190, 44, 20);
+pub const DEV_LOG_BTN: UiRect = UiRect::new(216, 190, 38, 20);
+pub const DEV_LINE_UP_BTN: UiRect = UiRect::new(258, 190, 24, 20);
+pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(286, 190, 24, 20);
 
 // Audio rects
 pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
@@ -140,10 +147,11 @@ pub const AUDIO_PAD_PITCH_X: i32 = 16;
 pub const AUDIO_PAD_PITCH_Y: i32 = 18;
 
 // Media rects
-pub const MEDIA_PLAY_BTN: UiRect = UiRect::new(32, 142, 58, 22);
-pub const MEDIA_CLIP_BTN: UiRect = UiRect::new(96, 142, 54, 22);
-pub const MEDIA_SPLIT_BTN: UiRect = UiRect::new(156, 142, 56, 22);
-pub const MEDIA_EDL_BTN: UiRect = UiRect::new(218, 142, 92, 22);
+pub const MEDIA_PLAY_BTN: UiRect = UiRect::new(32, 142, 50, 22);
+pub const MEDIA_CLIP_BTN: UiRect = UiRect::new(86, 142, 50, 22);
+pub const MEDIA_SPLIT_BTN: UiRect = UiRect::new(140, 142, 48, 22);
+pub const MEDIA_EDL_BTN: UiRect = UiRect::new(192, 142, 56, 22);
+pub const MEDIA_MP4_BTN: UiRect = UiRect::new(252, 142, 58, 22);
 pub const MEDIA_TRIM_DEC_BTN: UiRect = UiRect::new(138, 170, 26, 20);
 pub const MEDIA_TRIM_INC_BTN: UiRect = UiRect::new(168, 170, 26, 20);
 pub const MEDIA_GAIN_DEC_BTN: UiRect = UiRect::new(254, 170, 26, 20);
@@ -195,6 +203,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::CadAdjustFillet(0.004))
             } else if CAD_EXPORT_STEP_BTN.contains(x, y) {
                 Some(ModeUiAction::CadExportStep)
+            } else if CAD_EXPORT_STL_BTN.contains(x, y) {
+                Some(ModeUiAction::CadExportStl)
             } else if CAD_IMPORT_VIS_BTN.contains(x, y) {
                 Some(ModeUiAction::CadImportVisBuffer)
             } else if CAD_RETURN_TERRAIN_BTN.contains(x, y) {
@@ -212,6 +222,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::GeoAdjustElevation(2.0))
             } else if GEO_APPLY_TERRAIN_BTN.contains(x, y) {
                 Some(ModeUiAction::GeoApplyDemToTerrain)
+            } else if GEO_EXPORT_SVG_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoExportSvg)
             } else {
                 None
             }
@@ -264,6 +276,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::DevToggleEdit)
             } else if DEV_SAVE_BTN.contains(x, y) {
                 Some(ModeUiAction::DevSaveFile)
+            } else if DEV_LOG_BTN.contains(x, y) {
+                Some(ModeUiAction::DevToggleLog)
             } else if DEV_LINE_UP_BTN.contains(x, y) {
                 Some(ModeUiAction::DevCursorUp)
             } else if DEV_LINE_DOWN_BTN.contains(x, y) {
@@ -286,6 +300,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::MediaSplitClip)
             } else if MEDIA_EDL_BTN.contains(x, y) {
                 Some(ModeUiAction::MediaExportEdl)
+            } else if MEDIA_MP4_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaExportMp4)
             } else if MEDIA_TRIM_DEC_BTN.contains(x, y) {
                 Some(ModeUiAction::MediaTrimSelected(-0.5))
             } else if MEDIA_TRIM_INC_BTN.contains(x, y) {
@@ -430,7 +446,8 @@ fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     draw_button(fb, CAD_FILLET_DEC_BTN, "-", accent, false);
     draw_button(fb, CAD_FILLET_INC_BTN, "+", accent, false);
 
-    draw_button(fb, CAD_EXPORT_STEP_BTN, "EXPORT STEP AP214", accent, true);
+    draw_button(fb, CAD_EXPORT_STEP_BTN, "EXPORT STEP", accent, true);
+    draw_button(fb, CAD_EXPORT_STL_BTN, "EXPORT STL", accent, true);
     draw_button(
         fb,
         CAD_IMPORT_VIS_BTN,
@@ -455,8 +472,8 @@ fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         298,
         1,
         &format!(
-            "STEP: {} B | TRIS: {}",
-            cad.last_step_bytes, cad.last_tri_count
+            "STEP:{}B | STL:{}B | T:{}",
+            cad.last_step_bytes, cad.last_stl_bytes, cad.last_tri_count
         ),
         rgb(174, 192, 220),
     );
@@ -497,34 +514,41 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         accent,
         true,
     );
+    draw_button(
+        fb,
+        GEO_EXPORT_SVG_BTN,
+        "EXPORT CONTOUR MAP (.SVG)",
+        rgb(112, 212, 162),
+        true,
+    );
 
     fb.draw_text(
         32,
-        244,
+        260,
         1,
         &format!("BIOME: {}", geo.biome().as_str().to_ascii_uppercase()),
         rgb(154, 228, 148),
     );
     fb.draw_text(
         32,
-        262,
+        278,
         1,
         &format!(
-            "DEM GRID: {}x{} | SEED: {}",
-            geo.last_dem_dims.0, geo.last_dem_dims.1, geo.seed
+            "GRID: {}x{} | SVG: {} B",
+            geo.last_dem_dims.0, geo.last_dem_dims.1, geo.last_svg_bytes
         ),
         rgb(186, 200, 222),
     );
     fb.draw_text(
         32,
-        280,
+        296,
         1,
-        &format!("SCULPT STAMPS: {}", view.sculpt_stamp_count),
+        &format!("SCULPT STAMPS: {} | SEED: {}", view.sculpt_stamp_count, geo.seed),
         rgb(186, 200, 222),
     );
     fb.draw_text(
         32,
-        304,
+        316,
         1,
         &truncate(view.mode_status, 44),
         rgb(142, 222, 168),
@@ -655,18 +679,49 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         rgb(96, 224, 152),
         dev.dirty,
     );
-    draw_button(fb, DEV_LINE_UP_BTN, "UP", accent, false);
-    draw_button(fb, DEV_LINE_DOWN_BTN, "DN", accent, false);
+    draw_button(
+        fb,
+        DEV_LOG_BTN,
+        if dev.show_output { "SRC" } else { "LOG" },
+        rgb(112, 198, 245),
+        dev.show_output,
+    );
+    draw_button(fb, DEV_LINE_UP_BTN, "^", accent, false);
+    draw_button(fb, DEV_LINE_DOWN_BTN, "v", accent, false);
 
-    // Source line editor / preview box
-    let box_border = if dev.editing {
+    // Source editor or scrollable cargo log box
+    let box_border = if dev.show_output {
+        rgb(112, 198, 245)
+    } else if dev.editing {
         rgb(245, 190, 82)
     } else {
         rgb(44, 54, 72)
     };
     fb.fill_rounded_rect(32, 214, 278, 104, 4, rgb(18, 22, 30));
     fb.stroke_rounded_rect(32, 214, 278, 104, 4, box_border);
-    if dev.preview_lines.is_empty() {
+    if dev.show_output {
+        if dev.last_output_lines.is_empty() {
+            fb.draw_text(40, 224, 1, "Run [CHK] or [TEST] to view output", rgb(156, 170, 194));
+        } else {
+            fb.draw_text(
+                36,
+                218,
+                1,
+                &truncate(&dev.last_command, 44),
+                rgb(138, 206, 248),
+            );
+            for (i, line) in dev
+                .last_output_lines
+                .iter()
+                .skip(dev.output_scroll)
+                .take(8)
+                .enumerate()
+            {
+                let ly = 230 + i as i32 * 11;
+                fb.draw_text(36, ly, 1, &truncate(line, 44), rgb(206, 224, 214));
+            }
+        }
+    } else if dev.preview_lines.is_empty() {
         fb.draw_text(40, 224, 1, "Press [SCAN] to browse forge", rgb(156, 170, 194));
     } else {
         let win_start = dev.cursor_line.saturating_sub(6);
@@ -795,7 +850,8 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     );
     draw_button(fb, MEDIA_CLIP_BTN, "CLIP>", accent, false);
     draw_button(fb, MEDIA_SPLIT_BTN, "SPLIT", accent, false);
-    draw_button(fb, MEDIA_EDL_BTN, "EDL -> DB", accent, true);
+    draw_button(fb, MEDIA_EDL_BTN, "EDL", accent, false);
+    draw_button(fb, MEDIA_MP4_BTN, "MP4", rgb(245, 168, 72), true);
 
     let sel = media.clips.get(media.selected_clip_idx);
     let len_lbl = sel.map_or_else(|| "LEN:--".to_string(), |c| format!("LEN:{:.1}S", c.duration_sec));
@@ -875,7 +931,10 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         32,
         304,
         1,
-        &format!("POS: {:.2}S / {:.1}S | EDL: {} B", media.playhead_sec, media.timeline_len_sec, media.last_edl_bytes),
+        &format!(
+            "EDL:{}B | MP4:{}B | {:.1}S",
+            media.last_edl_bytes, media.last_mp4_bytes, media.playhead_sec
+        ),
         rgb(174, 212, 232),
     );
     fb.draw_text(

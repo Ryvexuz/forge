@@ -341,3 +341,46 @@ fn edl_and_pcb_gerber_excellon_exports_produce_valid_formats_and_reject_invalid(
     assert!(export_pcb_gerber_rs274x("BAD", 0, 10, 2.54, &pads, &traces, 0).is_err());
     assert!(export_pcb_excellon_drl(&pads, 0.0).is_err());
 }
+
+#[test]
+fn binary_stl_and_contour_svg_exports_validate_and_reject_bad_inputs() {
+    use live_link::{export_binary_stl_bytes, export_dem_contour_svg};
+
+    let positions = [
+        [0.0_f32, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let indices = [[0, 1, 2], [0, 1, 3]];
+    let stl = export_binary_stl_bytes("bracket", &positions, &indices).expect("valid STL export");
+    assert_eq!(stl.len(), 84 + indices.len() * 50);
+    assert_eq!(u32::from_le_bytes(stl[80..84].try_into().unwrap()), 2);
+    // Triangle 0 normal in XY plane -> [0, 0, 1]
+    let nz = f32::from_le_bytes(stl[92..96].try_into().unwrap());
+    assert!((nz - 1.0).abs() < 1e-5, "nz={nz}");
+
+    assert!(export_binary_stl_bytes("empty", &positions, &[]).is_err());
+    assert!(export_binary_stl_bytes("oob", &positions, &[[0, 1, 9]]).is_err());
+    assert!(
+        export_binary_stl_bytes("nan", &[[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], &[[0, 1, 2]])
+            .is_err()
+    );
+
+    let heights = vec![
+        0.0, 2.0, 4.0, 6.0,
+        2.0, 5.0, 8.0, 9.0,
+        4.0, 7.0, 10.0, 11.0,
+        6.0, 8.0, 11.0, 14.0,
+    ];
+    let svg = export_dem_contour_svg("alpine_ridge", 4, 4, &heights, "alpine")
+        .expect("valid contour SVG");
+    assert!(svg.starts_with("<svg "));
+    assert!(svg.contains("<line "));
+    assert!(svg.contains("alpine_ridge [alpine]"));
+    assert!(svg.trim_end().ends_with("</svg>"));
+
+    assert!(export_dem_contour_svg("", 4, 4, &heights, "alpine").is_err());
+    assert!(export_dem_contour_svg("small", 1, 4, &heights[..4], "alpine").is_err());
+    assert!(export_dem_contour_svg("mismatch", 4, 4, &heights[..8], "alpine").is_err());
+}

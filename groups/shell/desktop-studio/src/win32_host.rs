@@ -228,6 +228,8 @@ mod imp {
     const VK_RETURN: usize = 0x0D;
     const VK_ESCAPE: usize = 0x1B;
     const VK_SPACE: usize = 0x20;
+    const VK_PRIOR: usize = 0x21;
+    const VK_NEXT: usize = 0x22;
     const VK_LEFT: usize = 0x25;
     const VK_UP: usize = 0x26;
     const VK_RIGHT: usize = 0x27;
@@ -296,6 +298,8 @@ mod imp {
                             VK_RETURN => state.push_event(HostEvent::TextEnter),
                             VK_UP => state.push_event(HostEvent::TextCursorMove(-1)),
                             VK_DOWN => state.push_event(HostEvent::TextCursorMove(1)),
+                            VK_PRIOR => state.push_event(HostEvent::TextCursorMove(-10)),
+                            VK_NEXT => state.push_event(HostEvent::TextCursorMove(10)),
                             0x53 if ctrl_down => state.push_event(HostEvent::DevSaveFile),
                             _ => {}
                         }
@@ -463,6 +467,14 @@ mod imp {
                                 dyaw: 0.0,
                                 dpitch: 0.08,
                             });
+                            return 0;
+                        }
+                        VK_PRIOR => {
+                            state.push_event(HostEvent::TextCursorMove(-10));
+                            return 0;
+                        }
+                        VK_NEXT => {
+                            state.push_event(HostEvent::TextCursorMove(10));
                             return 0;
                         }
                         _ => {}

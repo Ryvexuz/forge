@@ -279,6 +279,7 @@ pub enum StudioAction {
     CadExportStep,
     GeoCyclePreset,
     GeoBuildLevel,
+    GeoExportContourSvg,
     PaintDabAndCommit { u: f32, v: f32 },
     AudioToggleStep { track: usize, step: usize },
     AudioSynthesizeWav,
@@ -309,6 +310,15 @@ pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Re
             ws.switch_mode(StudioMode::Geo);
             let level = ws.interactive.geo.build_playable_level(&mut ws.context.doc)?;
             let uri = format!("geo://levels/{}.bslevel", level.name);
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::GeoExportContourSvg => {
+            ws.switch_mode(StudioMode::Geo);
+            let (uri, _) = ws
+                .interactive
+                .geo
+                .export_contour_svg_and_publish(&mut ws.context.doc)?;
             ws.context.selected_uri = Some(uri.clone());
             Ok(uri)
         }

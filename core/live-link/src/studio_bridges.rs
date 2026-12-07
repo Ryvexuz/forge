@@ -491,3 +491,206 @@ pub fn export_pcb_excellon_drl(pads: &[(usize, usize)], grid_mm: f32) -> Result<
     out.push_str("M30\n");
     Ok(out)
 }
+
+/// Exports a watertight triangle mesh as a standard little-endian binary `.stl` buffer (`84 + 50 * tris` bytes).
+pub fn export_binary_stl_bytes(
+    header: &str,
+    positions: &[[f32; 3]],
+    indices: &[[u32; 3]],
+) -> Result<Vec<u8>, String> {
+    if indices.is_empty() {
+        return Err("STL export requires at least one triangle".to_string());
+    }
+    if positions.is_empty() {
+        return Err("STL export requires non-empty vertex positions".to_string());
+    }
+    for (vi, p) in positions.iter().enumerate() {
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(format!("STL vertex {vi} has non-finite coordinate"));
+        }
+    }
+
+    let tri_count = u32::try_from(indices.len())
+        .map_err(|_| "STL triangle count exceeds u32".to_string())?;
+    let mut buf = Vec::with_capacity(84 + indices.len() * 50);
+
+    let mut hdr = [b' '; 80];
+    let prefix = format!("Broadsword CAD STL: {}", header.trim());
+    let copy_n = prefix.len().min(80);
+    hdr[..copy_n].copy_from_slice(&prefix.as_bytes()[..copy_n]);
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(&tri_count.to_le_bytes());
+
+    let n_verts = positions.len();
+    for (ti, &[ia, ib, ic]) in indices.iter().enumerate() {
+        let (a, b, c) = (ia as usize, ib as usize, ic as usize);
+        if a >= n_verts || b >= n_verts || c >= n_verts {
+            return Err(format!("STL triangle {ti} has out-of-bounds index"));
+        }
+        let p0 = positions[a];
+        let p1 = positions[b];
+        let p2 = positions[c];
+        let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let nx = u[1] * v[2] - u[2] * v[1];
+        let ny = u[2] * v[0] - u[0] * v[2];
+        let nz = u[0] * v[1] - u[1] * v[0];
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        let n = if len > 1e-12 {
+            [nx / len, ny / len, nz / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+
+        for coord in n.into_iter().chain(p0).chain(p1).chain(p2) {
+            buf.extend_from_slice(&coord.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+    Ok(buf)
+}
+
+/// Exports a print-ready topographic contour map SVG (`800x600`) with hypsometric fill,
+/// 8 marching-squares iso-contour levels, north arrow, scale bar, and legend.
+pub fn export_dem_contour_svg(
+    title: &str,
+    ncols: usize,
+    nrows: usize,
+    heights: &[f32],
+    biome_label: &str,
+) -> Result<String, String> {
+    if title.trim().is_empty() {
+        return Err("SVG map title must not be empty".to_string());
+    }
+    if ncols < 2 || nrows < 2 {
+        return Err(format!("DEM contour grid {ncols}x{nrows} must be at least 2x2"));
+    }
+    let expected = ncols
+        .checked_mul(nrows)
+        .ok_or_else(|| "DEM grid dimensions overflow".to_string())?;
+    if heights.len() != expected {
+        return Err(format!(
+            "DEM heights len {} != expected {}",
+            heights.len(),
+            expected
+        ));
+    }
+    let mut min_h = f32::INFINITY;
+    let mut max_h = f32::NEG_INFINITY;
+    for (i, &h) in heights.iter().enumerate() {
+        if !h.is_finite() {
+            return Err(format!("DEM cell {i} height is non-finite"));
+        }
+        min_h = min_h.min(h);
+        max_h = max_h.max(h);
+    }
+    let span = (max_h - min_h).max(1e-4);
+
+    let (mx, my, mw, mh) = (40.0_f32, 68.0_f32, 590.0_f32, 470.0_f32);
+    let cell_w = mw / (ncols - 1) as f32;
+    let cell_h = mh / (nrows - 1) as f32;
+
+    let mut out = String::with_capacity(heights.len() * 48 + 2048);
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"800\" height=\"600\" viewBox=\"0 0 800 600\">\n");
+    out.push_str("<rect width=\"800\" height=\"600\" fill=\"#0f141e\"/>\n");
+    out.push_str("<rect x=\"16\" y=\"16\" width=\"768\" height=\"568\" rx=\"8\" fill=\"#151c2a\" stroke=\"#3a4b68\" stroke-width=\"2\"/>\n");
+    let _ = writeln!(
+        out,
+        "<text x=\"40\" y=\"46\" fill=\"#e8f1ff\" font-family=\"monospace\" font-size=\"18\" font-weight=\"bold\">BROADSWORD TOPO SHEET: {} [{}]</text>",
+        title.trim(),
+        biome_label.trim()
+    );
+
+    // Hypsometric cell background
+    for r in 0..(nrows - 1) {
+        for c in 0..(ncols - 1) {
+            let h_avg = 0.25
+                * (heights[r * ncols + c]
+                    + heights[r * ncols + c + 1]
+                    + heights[(r + 1) * ncols + c]
+                    + heights[(r + 1) * ncols + c + 1]);
+            let t = ((h_avg - min_h) / span).clamp(0.0, 1.0);
+            let cr = (28.0 + t * 145.0).round() as u8;
+            let cg = (62.0 + t * 130.0).round() as u8;
+            let cb = (56.0 + t * 90.0).round() as u8;
+            let x = mx + c as f32 * cell_w;
+            let y = my + r as f32 * cell_h;
+            let _ = writeln!(
+                out,
+                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"rgb({cr},{cg},{cb})\"/>",
+                cell_w + 0.6,
+                cell_h + 0.6
+            );
+        }
+    }
+
+    // Marching-squares iso-contour levels
+    const CONTOUR_LEVELS: usize = 8;
+    for lvl in 1..CONTOUR_LEVELS {
+        let iso = min_h + span * (lvl as f32 / CONTOUR_LEVELS as f32);
+        let major = lvl % 2 == 0;
+        let stroke = if major { "#f4e8b8" } else { "#22303c" };
+        let sw = if major { "1.4" } else { "0.8" };
+
+        for r in 0..(nrows - 1) {
+            for c in 0..(ncols - 1) {
+                let h0 = heights[r * ncols + c];
+                let h1 = heights[r * ncols + c + 1];
+                let h2 = heights[(r + 1) * ncols + c + 1];
+                let h3 = heights[(r + 1) * ncols + c];
+                let x0 = mx + c as f32 * cell_w;
+                let y0 = my + r as f32 * cell_h;
+
+                let mut pts = Vec::with_capacity(4);
+                let edges = [
+                    (h0, h1, (x0, y0), (x0 + cell_w, y0)),
+                    (h1, h2, (x0 + cell_w, y0), (x0 + cell_w, y0 + cell_h)),
+                    (h2, h3, (x0 + cell_w, y0 + cell_h), (x0, y0 + cell_h)),
+                    (h3, h0, (x0, y0 + cell_h), (x0, y0)),
+                ];
+                for (va, vb, pa, pb) in edges {
+                    if (va < iso && vb >= iso) || (vb < iso && va >= iso) {
+                        let denom = (vb - va).abs().max(1e-6);
+                        let frac = ((iso - va).abs() / denom).clamp(0.0, 1.0);
+                        pts.push((pa.0 + (pb.0 - pa.0) * frac, pa.1 + (pb.1 - pa.1) * frac));
+                    }
+                }
+                if pts.len() >= 2 {
+                    let _ = writeln!(
+                        out,
+                        "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>",
+                        pts[0].0, pts[0].1, pts[1].0, pts[1].1
+                    );
+                }
+            }
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "<rect x=\"{mx:.1}\" y=\"{my:.1}\" width=\"{mw:.1}\" height=\"{mh:.1}\" fill=\"none\" stroke=\"#94b2d8\" stroke-width=\"1.5\"/>"
+    );
+    // North arrow & metadata sidebar
+    out.push_str("<polygon points=\"705,95 693,132 705,122 717,132\" fill=\"#8ce8ff\"/>\n");
+    out.push_str("<text x=\"700\" y=\"88\" fill=\"#e8f1ff\" font-family=\"monospace\" font-size=\"14\">N</text>\n");
+    let _ = writeln!(
+        out,
+        "<text x=\"650\" y=\"175\" fill=\"#c8daf2\" font-family=\"monospace\" font-size=\"12\">GRID: {ncols}x{nrows}</text>"
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"650\" y=\"196\" fill=\"#c8daf2\" font-family=\"monospace\" font-size=\"12\">MIN: {min_h:.1} m</text>"
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"650\" y=\"217\" fill=\"#c8daf2\" font-family=\"monospace\" font-size=\"12\">MAX: {max_h:.1} m</text>"
+    );
+    let _ = writeln!(
+        out,
+        "<text x=\"650\" y=\"238\" fill=\"#c8daf2\" font-family=\"monospace\" font-size=\"12\">CONTOURS: 7</text>"
+    );
+    out.push_str("<line x1=\"40\" y1=\"560\" x2=\"160\" y2=\"560\" stroke=\"#e8f1ff\" stroke-width=\"3\"/>\n");
+    out.push_str("<text x=\"170\" y=\"564\" fill=\"#b8cce8\" font-family=\"monospace\" font-size=\"12\">SCALE 0 — 20 m (PRINT 300 DPI VECTOR)</text>\n");
+    out.push_str("</svg>\n");
+    Ok(out)
+}

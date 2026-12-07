@@ -362,3 +362,41 @@ fn sim_studio_fem_solve_responds_to_load_and_stiffness() {
     assert!(ws.context.doc.db.get_by_uri(&uri).is_some());
     assert_eq!(ws.context.core_copies, 0);
 }
+
+#[test]
+fn geo_studio_exports_contour_svg_to_asset_db() {
+    let mut ws = StudioWorkspace::default();
+    let uri = apply_studio_action(&mut ws, StudioAction::GeoExportContourSvg).unwrap();
+    assert_eq!(uri, "geo://maps/alpine_ridge.svg");
+    let rec = ws
+        .context
+        .doc
+        .db
+        .get_by_uri(&uri)
+        .expect("SVG map stored in AssetDb");
+    let svg = String::from_utf8_lossy(&rec.payload);
+    assert!(svg.contains("<svg "));
+    assert!(svg.contains("<line "));
+    assert!(ws.interactive.geo.last_svg_bytes > 500);
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn dev_workspace_paging_and_output_log_toggle() {
+    let mut ws = StudioWorkspace::default();
+    ws.interactive.dev.edit_lines = (1..=40).map(|i| format!("line {i}")).collect();
+    ws.interactive.dev.move_cursor(0);
+    assert_eq!(ws.interactive.dev.cursor_line, 0);
+    ws.interactive.dev.page_cursor(2);
+    assert_eq!(ws.interactive.dev.cursor_line, 20);
+    ws.interactive.dev.page_cursor(-1);
+    assert_eq!(ws.interactive.dev.cursor_line, 10);
+
+    ws.interactive.dev.last_output_lines = (1..=25).map(|i| format!("log {i}")).collect();
+    assert!(!ws.interactive.dev.show_output);
+    ws.interactive.dev.toggle_output_view();
+    assert!(ws.interactive.dev.show_output);
+    ws.interactive.dev.page_cursor(1);
+    assert_eq!(ws.interactive.dev.output_scroll, 10);
+    assert_eq!(ws.interactive.dev.cursor_line, 10);
+}

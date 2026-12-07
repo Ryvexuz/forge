@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use desktop_studio::{run_interactive_with_args, run_smoke_session};
+use desktop_studio::{export_deliverables_bundle, run_interactive_with_args, run_smoke_session};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -17,6 +17,7 @@ fn main() {
     let mut smoke_frames: Option<usize> = None;
     let mut level_path: Option<PathBuf> = None;
     let mut obj_path: Option<PathBuf> = None;
+    let mut deliverables_dir: Option<PathBuf> = None;
     let mut corrupt = false;
     let mut i = 0;
     while i < args.len() {
@@ -37,6 +38,14 @@ fn main() {
                 };
                 obj_path = Some(PathBuf::from(raw));
             }
+            "--export-deliverables" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --export-deliverables requires an output directory");
+                    std::process::exit(1);
+                };
+                deliverables_dir = Some(PathBuf::from(raw));
+            }
             "--smoke-frames" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -56,7 +65,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -66,6 +75,19 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if let Some(dir) = deliverables_dir {
+        match export_deliverables_bundle(&dir) {
+            Ok(summary) => {
+                println!("broadsword_studio: {summary}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("broadsword_studio: export-deliverables failed: {err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if smoke_frames.is_none() && !corrupt {

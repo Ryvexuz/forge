@@ -9,8 +9,8 @@ use std::process::Command;
 use asset_db::{AssetDb, AssetKind};
 use live_link::{
     EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, encode_pcm16_wav_bytes,
-    export_edl_text, export_parametric_step_ap214, export_pcb_excellon_drl,
-    export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
+    export_dem_contour_svg, export_edl_text, export_parametric_step_ap214,
+    export_pcb_excellon_drl, export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
 };
 
 const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
@@ -34,6 +34,7 @@ pub struct CadStudioState {
     pub dims_m: [f32; 3],
     pub fillet_r_m: f32,
     pub last_step_bytes: usize,
+    pub last_stl_bytes: usize,
     pub last_tri_count: usize,
 }
 
@@ -44,6 +45,7 @@ impl Default for CadStudioState {
             dims_m: [0.24, 0.14, 0.08],
             fillet_r_m: 0.012,
             last_step_bytes: 0,
+            last_stl_bytes: 0,
             last_tri_count: 0,
         }
     }
@@ -134,6 +136,7 @@ pub struct GeoStudioState {
     pub seed: u64,
     pub loaded_dem_name: String,
     pub last_dem_dims: (usize, usize),
+    pub last_svg_bytes: usize,
 }
 
 impl Default for GeoStudioState {
@@ -144,6 +147,7 @@ impl Default for GeoStudioState {
             seed: 42,
             loaded_dem_name: GEO_PRESETS[0].0.to_string(),
             last_dem_dims: (0, 0),
+            last_svg_bytes: 0,
         }
     }
 }
@@ -189,6 +193,33 @@ impl GeoStudioState {
         self.loaded_dem_name = preset.to_string();
         self.last_dem_dims = (grid_size, grid_size);
         Ok(level)
+    }
+
+    pub fn export_contour_svg_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
+        let level = self.build_playable_level(doc)?;
+        let hf = level
+            .heightfield
+            .as_ref()
+            .ok_or_else(|| "DEM build produced no heightfield".to_string())?;
+        let svg = export_dem_contour_svg(
+            &level.name,
+            hf.ncols,
+            hf.nrows,
+            &hf.heights,
+            level.biome.as_str(),
+        )?;
+        self.last_svg_bytes = svg.len();
+        let uri = format!("geo://maps/{}.svg", level.name);
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "svg_topo_contours".into());
+        meta.insert("biome".into(), level.biome.as_str().into());
+        meta.insert("grid".into(), format!("{}x{}", hf.ncols, hf.nrows));
+        doc.db
+            .upsert(&uri, AssetKind::Generic, svg.as_bytes().to_vec(), meta);
+        Ok((uri, svg))
     }
 }
 
@@ -337,6 +368,8 @@ pub struct DevWorkspaceState {
     pub cursor_line: usize,
     pub editing: bool,
     pub dirty: bool,
+    pub show_output: bool,
+    pub output_scroll: usize,
     pub last_command: String,
     pub last_exit_code: Option<i32>,
     pub last_output_lines: Vec<String>,
@@ -438,7 +471,7 @@ impl DevWorkspaceState {
         let full_path = forge_root.join(rel_crate).join(rel_file);
         match fs::read_to_string(&full_path) {
             Ok(content) => {
-                self.edit_lines = content.lines().take(4096).map(str::to_string).collect();
+                self.edit_lines = content.lines().take(32_768).map(str::to_string).collect();
                 if self.edit_lines.is_empty() {
                     self.edit_lines.push(String::new());
                 }
@@ -471,7 +504,27 @@ impl DevWorkspaceState {
         self.refresh_preview();
     }
 
+    pub fn toggle_output_view(&mut self) {
+        self.show_output = !self.show_output;
+        if self.show_output {
+            self.output_scroll = self.output_scroll.min(self.last_output_lines.len().saturating_sub(1));
+        }
+    }
+
+    pub fn scroll_output(&mut self, delta: isize) {
+        if self.last_output_lines.is_empty() {
+            self.output_scroll = 0;
+            return;
+        }
+        let max_scroll = self.last_output_lines.len().saturating_sub(1) as isize;
+        self.output_scroll = (self.output_scroll as isize + delta).clamp(0, max_scroll) as usize;
+    }
+
     pub fn move_cursor(&mut self, delta: isize) {
+        if self.show_output {
+            self.scroll_output(delta);
+            return;
+        }
         if self.edit_lines.is_empty() {
             self.cursor_line = 0;
             return;
@@ -479,6 +532,10 @@ impl DevWorkspaceState {
         let max_idx = self.edit_lines.len() as isize - 1;
         self.cursor_line = (self.cursor_line as isize + delta).clamp(0, max_idx) as usize;
         self.refresh_preview();
+    }
+
+    pub fn page_cursor(&mut self, pages: isize) {
+        self.move_cursor(pages * 10);
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -660,6 +717,7 @@ impl DevWorkspaceState {
         self.last_command = cmd_desc;
         self.last_exit_code = Some(code);
         self.last_output_lines = lines;
+        self.output_scroll = self.last_output_lines.len().saturating_sub(8);
         Ok(code)
     }
 }
@@ -929,6 +987,7 @@ pub struct MediaStudioState {
     pub playing: bool,
     pub timeline_len_sec: f32,
     pub last_edl_bytes: usize,
+    pub last_mp4_bytes: usize,
     next_clip_id: u32,
 }
 
@@ -974,6 +1033,7 @@ impl Default for MediaStudioState {
             playing: false,
             timeline_len_sec: 16.0,
             last_edl_bytes: 0,
+            last_mp4_bytes: 0,
             next_clip_id: 5,
         }
     }

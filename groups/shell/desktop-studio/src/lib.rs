@@ -16,7 +16,7 @@ use adaptive_geom::{
 };
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use live_link::WinmmAudioOut;
-use live_link::export_parametric_step_ap214;
+use live_link::{export_binary_stl_bytes, export_parametric_step_ap214};
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
 };
@@ -978,6 +978,140 @@ impl DesktopStudioApp {
         Ok((out_path, step_text))
     }
 
+    /// Exports the active CAD parametric solid to a binary `.stl` file inside scratch and `AssetDb`.
+    pub fn export_cad_stl_to_scratch(&mut self) -> Result<(PathBuf, usize), String> {
+        let cad = &mut self.workspace.interactive.cad;
+        let kind = match cad.solid_kind_idx % 3 {
+            0 => ParametricSolidKind::FilletedBracket,
+            1 => ParametricSolidKind::FlangedPlate,
+            _ => ParametricSolidKind::ChamferedBlock,
+        };
+        let mesh = SourceMesh::parametric_solid(kind, cad.dims_m, cad.fillet_r_m, 6)?;
+        let tri_count = mesh.indices.len();
+        let solid_name = cad.solid_name();
+        let stl = export_binary_stl_bytes(solid_name, &mesh.positions, &mesh.indices)?;
+        let byte_len = stl.len();
+        cad.last_stl_bytes = byte_len;
+        cad.last_tri_count = tri_count;
+
+        let uri = format!("cad://mfg/{solid_name}.stl");
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("format".into(), "binary_stl".into());
+        meta.insert("tris".into(), tri_count.to_string());
+        self.workspace.context.doc.db.upsert(
+            &uri,
+            asset_db::AssetKind::Generic,
+            stl.clone(),
+            meta,
+        );
+        self.workspace.context.selected_uri = Some(uri.clone());
+        let out_path = write_scratch_bytes(&format!("{solid_name}.stl"), &stl)?;
+        self.mode_status = format!("STL {} ({byte_len}B)", uri);
+        Ok((out_path, byte_len))
+    }
+
+    /// Exports the active Geo DEM preset as a print-ready contour `.svg` sheet into scratch and `AssetDb`.
+    pub fn export_geo_svg_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
+        let uri = apply_studio_action(&mut self.workspace, StudioAction::GeoExportContourSvg)?;
+        let preset = self.workspace.interactive.geo.preset_name();
+        let rec = self
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(&uri)
+            .ok_or_else(|| format!("missing contour SVG asset {uri}"))?;
+        let svg_text = String::from_utf8_lossy(&rec.payload).to_string();
+        let out_path = write_scratch_text(&format!("{preset}_map.svg"), &svg_text)?;
+        self.mode_status = format!("SVG {} ({}B)", uri, svg_text.len());
+        Ok((out_path, svg_text))
+    }
+
+    /// Renders `frames` Studio frames paired with synthesized sequential audio and muxes them via `ffmpeg`
+    /// into an H.264/AAC `.mp4` deliverable (`Node 4.6`).
+    pub fn export_media_mp4(&mut self, out_path: &Path, frames: usize) -> Result<usize, String> {
+        use std::io::Write;
+
+        if frames == 0 {
+            return Err("MP4 export requires frames >= 1".to_string());
+        }
+        let parent = out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create MP4 output dir '{}': {e}", parent.display()))?;
+
+        let pid = std::process::id();
+        let raw_path = parent.join(format!("_bs_tmp_{pid}.bgra"));
+        let wav_path = parent.join(format!("_bs_tmp_{pid}.wav"));
+
+        let res = (|| -> Result<usize, String> {
+            let wav = self.workspace.interactive.audio.synthesize_wav();
+            std::fs::write(&wav_path, &wav)
+                .map_err(|e| format!("failed to write temp wav {}: {e}", wav_path.display()))?;
+
+            let prev_paused = self.paused;
+            let prev_playing = self.workspace.interactive.media.playing;
+            self.paused = false;
+            self.workspace.interactive.media.playing = true;
+
+            let file = std::fs::File::create(&raw_path)
+                .map_err(|e| format!("failed to create raw video {}: {e}", raw_path.display()))?;
+            let mut writer = std::io::BufWriter::new(file);
+            for _ in 0..frames {
+                let _ = self.step_and_render()?;
+                for &px in self.framebuffer().pixels() {
+                    writer
+                        .write_all(&px.to_le_bytes())
+                        .map_err(|e| format!("rawvideo write failed: {e}"))?;
+                }
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("rawvideo flush failed: {e}"))?;
+            drop(writer);
+
+            self.paused = prev_paused;
+            self.workspace.interactive.media.playing = prev_playing;
+
+            let dim = format!("{VIEWPORT_WIDTH}x{VIEWPORT_HEIGHT}");
+            let output = Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &dim, "-r", "15", "-i"])
+                .arg(&raw_path)
+                .arg("-i")
+                .arg(&wav_path)
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
+                .arg(out_path)
+                .output()
+                .map_err(|e| format!("failed to invoke ffmpeg: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("ffmpeg mux failed ({}): {stderr}", output.status));
+            }
+            let mp4_bytes = std::fs::read(out_path)
+                .map_err(|e| format!("failed to read muxed mp4 {}: {e}", out_path.display()))?;
+            let len = mp4_bytes.len();
+            self.workspace.interactive.media.last_mp4_bytes = len;
+
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("format".into(), "mp4_h264_aac".into());
+            meta.insert("frames".into(), frames.to_string());
+            meta.insert("bytes".into(), len.to_string());
+            self.workspace.context.doc.db.upsert(
+                "media://deliverables/reel_master.mp4",
+                asset_db::AssetKind::Generic,
+                mp4_bytes,
+                meta,
+            );
+            Ok(len)
+        })();
+
+        let _ = std::fs::remove_file(&raw_path);
+        let _ = std::fs::remove_file(&wav_path);
+        res
+    }
+
     pub fn is_dev_text_editing(&self) -> bool {
         self.active_studio == StudioId::DevSelfHost && self.workspace.interactive.dev.editing
     }
@@ -1007,6 +1141,9 @@ impl DesktopStudioApp {
             ModeUiAction::CadExportStep => {
                 let _ = self.export_cad_step_to_scratch()?;
             }
+            ModeUiAction::CadExportStl => {
+                let _ = self.export_cad_stl_to_scratch()?;
+            }
             ModeUiAction::CadImportVisBuffer => {
                 self.load_parametric_cad_to_visbuffer()?;
             }
@@ -1026,6 +1163,9 @@ impl DesktopStudioApp {
             }
             ModeUiAction::GeoApplyDemToTerrain => {
                 let _ = self.apply_geo_dem_to_terrain()?;
+            }
+            ModeUiAction::GeoExportSvg => {
+                let _ = self.export_geo_svg_to_scratch()?;
             }
             ModeUiAction::ImagePaintStart { u, v } => {
                 self.workspace.switch_mode(StudioMode::Paint);
@@ -1167,6 +1307,14 @@ impl DesktopStudioApp {
                     "dev: read-only".to_string()
                 };
             }
+            ModeUiAction::DevToggleLog => {
+                self.workspace.interactive.dev.toggle_output_view();
+                self.mode_status = if self.workspace.interactive.dev.show_output {
+                    "dev: build/test log".to_string()
+                } else {
+                    "dev: source editor".to_string()
+                };
+            }
             ModeUiAction::DevCursorUp => {
                 self.workspace.interactive.dev.move_cursor(-1);
             }
@@ -1283,6 +1431,11 @@ impl DesktopStudioApp {
                 self.workspace.context.selected_uri = Some(uri.clone());
                 let _ = write_scratch_text("media-master.edl", &edl)?;
                 self.mode_status = format!("EDL {} ({}B)", uri, edl.len());
+            }
+            ModeUiAction::MediaExportMp4 => {
+                let mp4_path = resolve_scratch_file("reel_master.mp4");
+                let bytes = self.export_media_mp4(&mp4_path, 30)?;
+                self.mode_status = format!("MP4 exported ({bytes}B)");
             }
             ModeUiAction::EdaToggleLayer => {
                 self.workspace.interactive.eda.toggle_layer();
@@ -2260,13 +2413,114 @@ pub fn run_interactive_with_args(
     Ok(())
 }
 
-fn write_scratch_text(filename: &str, contents: &str) -> Result<PathBuf, String> {
+fn write_scratch_bytes(filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let out_path = resolve_scratch_file(filename);
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create scratch output dir: {e}"))?;
     }
-    std::fs::write(&out_path, contents.as_bytes())
+    std::fs::write(&out_path, bytes)
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
     Ok(out_path)
+}
+
+fn write_scratch_text(filename: &str, contents: &str) -> Result<PathBuf, String> {
+    write_scratch_bytes(filename, contents.as_bytes())
+}
+
+/// Exports end-user studio deliverables across `4.5-cad`, `4.6-media`, `4.7-audio`, `4.10-eda`, and `4.11-geo`.
+pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
+    let mut app = DesktopStudioApp::new();
+
+    let cad_dir = out_dir.join("4.5-cad");
+    let media_dir = out_dir.join("4.6-media");
+    let audio_dir = out_dir.join("4.7-audio");
+    let eda_dir = out_dir.join("4.10-eda");
+    let geo_dir = out_dir.join("4.11-geo");
+    for d in [&cad_dir, &media_dir, &audio_dir, &eda_dir, &geo_dir] {
+        std::fs::create_dir_all(d)
+            .map_err(|e| format!("failed to create deliverables dir {}: {e}", d.display()))?;
+    }
+
+    // 4.5 CAD: STEP AP214 + binary STL
+    app.select_studio(StudioId::Cad);
+    let solid = &app.workspace.interactive.cad;
+    let step_txt = export_parametric_step_ap214(solid.solid_name(), solid.dims_m, solid.fillet_r_m)?;
+    let mesh = SourceMesh::parametric_solid(
+        ParametricSolidKind::FilletedBracket,
+        solid.dims_m,
+        solid.fillet_r_m,
+        6,
+    )?;
+    let stl_bytes = export_binary_stl_bytes(solid.solid_name(), &mesh.positions, &mesh.indices)?;
+    let step_path = cad_dir.join(format!("{}.step", solid.solid_name()));
+    let stl_path = cad_dir.join(format!("{}.stl", solid.solid_name()));
+    std::fs::write(&step_path, step_txt.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::write(&stl_path, &stl_bytes).map_err(|e| e.to_string())?;
+
+    // 4.7 Audio: synthesized WAV soundtrack
+    app.select_studio(StudioId::Audio);
+    let wav_bytes = app
+        .workspace
+        .interactive
+        .audio
+        .synthesize_wav_and_publish(&mut app.workspace.context.doc.db);
+    let wav_path = audio_dir.join("track_01_master.wav");
+    std::fs::write(&wav_path, &wav_bytes).map_err(|e| e.to_string())?;
+
+    // 4.6 Media: EDL + real muxed H.264/AAC MP4
+    app.select_studio(StudioId::Media);
+    let (_, edl_txt) = app
+        .workspace
+        .interactive
+        .media
+        .export_edl_and_publish(&mut app.workspace.context.doc)?;
+    std::fs::write(media_dir.join("master.edl"), edl_txt.as_bytes()).map_err(|e| e.to_string())?;
+    let mp4_path = media_dir.join("reel_master.mp4");
+    let mp4_len = app.export_media_mp4(&mp4_path, 30)?;
+
+    // 4.10 EDA: RS-274X Gerber + Excellon drill
+    app.select_studio(StudioId::Eda);
+    let (_, gbr_txt, drl_txt) = app
+        .workspace
+        .interactive
+        .eda
+        .export_gerber_and_publish(&mut app.workspace.context.doc)?;
+    std::fs::write(eda_dir.join("ctrl_board.gbr"), gbr_txt.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::write(eda_dir.join("ctrl_board.drl"), drl_txt.as_bytes()).map_err(|e| e.to_string())?;
+
+    // 4.11 Geo: print-ready contour SVG map + BSLEVEL heightfield
+    app.select_studio(StudioId::Geo);
+    let level = app
+        .workspace
+        .interactive
+        .geo
+        .build_playable_level(&mut app.workspace.context.doc)?;
+    let (_, svg_txt) = app
+        .workspace
+        .interactive
+        .geo
+        .export_contour_svg_and_publish(&mut app.workspace.context.doc)?;
+    std::fs::write(
+        geo_dir.join(format!("{}_map.svg", level.name)),
+        svg_txt.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    level
+        .save_to_path(&geo_dir.join("geo_terrain.bslevel"))
+        .map_err(|e| e.to_string())?;
+
+    app.verify_invariants()?;
+    Ok(format!(
+        "deliverables: step={}B stl={}B wav={}B edl={}B mp4={}B gbr={}B drl={}B svg={}B core_copies={}",
+        step_txt.len(),
+        stl_bytes.len(),
+        wav_bytes.len(),
+        edl_txt.len(),
+        mp4_len,
+        gbr_txt.len(),
+        drl_txt.len(),
+        svg_txt.len(),
+        app.workspace.context.core_copies
+    ))
 }

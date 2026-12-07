@@ -690,11 +690,12 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     use desktop_studio::VisBufferSceneSource;
     use desktop_studio::modes_ui::{
         AUDIO_GRID_X0, AUDIO_GRID_Y0, AUDIO_PLAY_BTN, AUDIO_WAV_BTN, CAD_CYCLE_BTN,
-        CAD_EXPORT_STEP_BTN, CAD_FILLET_INC_BTN, CAD_IMPORT_VIS_BTN, DEV_CRATE_NEXT_BTN,
-        DEV_EDIT_BTN, DEV_FILE_NEXT_BTN, DEV_LINE_DOWN_BTN, EDA_CLEAR_BTN, EDA_DRC_BTN,
-        EDA_GERBER_BTN, EDA_GRID_RECT, EDA_LAYER_BTN, GEO_APPLY_TERRAIN_BTN, GEO_CYCLE_BTN,
-        GEO_ELEV_INC_BTN, IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_REDO_BTN, IMG_UNDO_BTN,
-        MEDIA_EDL_BTN, MEDIA_GAIN_INC_BTN, MEDIA_PLAY_BTN, MEDIA_SPLIT_BTN, MEDIA_TIMELINE_RECT,
+        CAD_EXPORT_STEP_BTN, CAD_EXPORT_STL_BTN, CAD_FILLET_INC_BTN, CAD_IMPORT_VIS_BTN,
+        DEV_CRATE_NEXT_BTN, DEV_EDIT_BTN, DEV_FILE_NEXT_BTN, DEV_LINE_DOWN_BTN, DEV_LOG_BTN,
+        EDA_CLEAR_BTN, EDA_DRC_BTN, EDA_GERBER_BTN, EDA_GRID_RECT, EDA_LAYER_BTN,
+        GEO_APPLY_TERRAIN_BTN, GEO_CYCLE_BTN, GEO_ELEV_INC_BTN, GEO_EXPORT_SVG_BTN,
+        IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_REDO_BTN, IMG_UNDO_BTN, MEDIA_EDL_BTN,
+        MEDIA_GAIN_INC_BTN, MEDIA_PLAY_BTN, MEDIA_SPLIT_BTN, MEDIA_TIMELINE_RECT,
         MEDIA_TRIM_INC_BTN, SIM_LOAD_INC_BTN, SIM_PRESET_BTN, SIM_SOLVE_BTN, SIM_STIFF_INC_BTN,
         UiRect, has_interactive_panel, resolve_scratch_file,
     };
@@ -736,6 +737,12 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     assert!(step_contents.contains("MANIFOLD_SOLID_BREP"));
     let _ = std::fs::remove_file(&step_path);
 
+    click_rect(&mut app, CAD_EXPORT_STL_BTN);
+    assert!(app.workspace.interactive.cad.last_stl_bytes > 84);
+    let stl_path = resolve_scratch_file(&format!("{}.stl", app.workspace.interactive.cad.solid_name()));
+    assert!(stl_path.is_file(), "expected binary STL at {}", stl_path.display());
+    let _ = std::fs::remove_file(&stl_path);
+
     click_rect(&mut app, CAD_IMPORT_VIS_BTN);
     assert_eq!(app.vis_scene_source, VisBufferSceneSource::ImportedMesh);
     assert_ne!(app.step_and_render().unwrap(), 0);
@@ -751,6 +758,11 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     click_rect(&mut app, GEO_APPLY_TERRAIN_BTN);
     assert!(app.loaded_heightfield.is_some());
     assert_eq!(app.active_biome, LevelBiome::Volcanic);
+    click_rect(&mut app, GEO_EXPORT_SVG_BTN);
+    assert!(app.workspace.interactive.geo.last_svg_bytes > 500);
+    let svg_path = resolve_scratch_file("volcanic_caldera_map.svg");
+    assert!(svg_path.is_file(), "expected Geo SVG map at {}", svg_path.display());
+    let _ = std::fs::remove_file(&svg_path);
     assert_ne!(app.step_and_render().unwrap(), 0);
 
     // 3. Image interactive UI: pointer paint + color cycle + Undo/Redo + live AssetDb subscriber.
@@ -948,6 +960,11 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     app.select_studio(StudioId::DevSelfHost);
     assert!(!app.is_dev_text_editing());
     click_rect(&mut app, DEV_LINE_DOWN_BTN);
+    click_rect(&mut app, DEV_LOG_BTN);
+    assert!(app.workspace.interactive.dev.show_output);
+    click_rect(&mut app, DEV_LOG_BTN);
+    assert!(!app.workspace.interactive.dev.show_output);
+    app.handle_event(HostEvent::TextCursorMove(10)).unwrap();
     click_rect(&mut app, DEV_EDIT_BTN);
     assert!(app.is_dev_text_editing());
     app.handle_event(HostEvent::TextChar('X')).unwrap();
@@ -957,4 +974,25 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     assert!(!app.is_dev_text_editing());
     assert_ne!(app.step_and_render().unwrap(), 0);
     assert_eq!(app.workspace.context.core_copies, 0);
+}
+
+#[test]
+fn media_mp4_exporter_muxes_video_and_audio_with_ftyp_header() {
+    let mut app = DesktopStudioApp::new();
+    let out_dir = std::env::temp_dir().join(format!("bs-mp4-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&out_dir);
+    let mp4_path = out_dir.join("test_reel.mp4");
+
+    let byte_len = app
+        .export_media_mp4(&mp4_path, 15)
+        .expect("ffmpeg muxes Studio frames + WAV into valid MP4");
+    assert!(byte_len > 2_000, "unexpectedly small MP4: {byte_len}");
+    assert_eq!(app.workspace.interactive.media.last_mp4_bytes, byte_len);
+
+    let data = std::fs::read(&mp4_path).unwrap();
+    assert!(data.len() > 12);
+    assert_eq!(&data[4..8], b"ftyp", "expected ISO BMFF ftyp header");
+    assert_eq!(app.workspace.context.core_copies, 0);
+
+    let _ = std::fs::remove_dir_all(&out_dir);
 }
