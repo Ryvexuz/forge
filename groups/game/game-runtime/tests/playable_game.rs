@@ -478,3 +478,38 @@ fn mute_toggle_and_live_pcm16_mix_respond_to_player_events() {
     game.step(&mute_input, FIXED_DT);
     assert!(!game.audio_muted, "expected second M toggle to unmute audio");
 }
+
+#[test]
+fn campaign_mode_advances_across_three_distinct_biomes() {
+    use game_runtime::play::builtin_campaign_levels;
+
+    let levels = builtin_campaign_levels();
+    assert_eq!(levels.len(), 3);
+    assert_eq!(levels[0].biome, LevelBiome::Alpine);
+    assert_eq!(levels[1].biome, LevelBiome::Forest);
+    assert_eq!(levels[2].biome, LevelBiome::Volcanic);
+
+    let mut game = PlayableGame::from_campaign(levels, false);
+    assert_eq!(game.campaign_index, 0);
+    assert_eq!(game.biome_theme.biome, LevelBiome::Alpine);
+    assert!(game.crystals.len() == 4);
+
+    let next_btn = InputState {
+        next_level_pressed: true,
+        ..InputState::default()
+    };
+    game.step(&next_btn, FIXED_DT);
+    assert_eq!(game.campaign_index, 1);
+    assert_eq!(game.biome_theme.biome, LevelBiome::Forest);
+    assert_eq!(game.crystals.len(), 5);
+    assert!(game.hot_reload_toast.as_deref().unwrap_or("").contains("STAGE 2/3"));
+
+    game.step(&next_btn, FIXED_DT);
+    assert_eq!(game.campaign_index, 2);
+    assert_eq!(game.biome_theme.biome, LevelBiome::Volcanic);
+    assert_eq!(game.crystals.len(), 6);
+    assert!(game.hot_reload_toast.as_deref().unwrap_or("").contains("STAGE 3/3"));
+
+    let mut frame = vec![0_u8; 1280 * 720 * 4];
+    game.render_frame(&mut frame, 1280, 720);
+}

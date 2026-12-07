@@ -12,7 +12,8 @@ use adaptive_geom::{
 use asset_db::{AssetId, AssetKind, fnv1a_64};
 use live_link::LiveDocument;
 use live_link::audio_out::WinmmAudioOut;
-use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel};
+use live_link::generate_synthetic_dem_ascii;
+use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
 
 use crate::audio_fx::{GameAudioEngine, GameAudioKind};
 use crate::GameRuntime;
@@ -259,6 +260,8 @@ pub struct PlayableGame {
     pub vfx_bursts: Vec<VfxBurst>,
     pub hot_reload_toast: Option<String>,
     pub authored_level: Option<PlayableLevel>,
+    pub campaign_levels: Vec<PlayableLevel>,
+    pub campaign_index: usize,
     pub corrupt_mode: bool,
 
     combo_timer: f32,
@@ -349,6 +352,8 @@ impl PlayableGame {
             vfx_bursts: Vec::new(),
             hot_reload_toast: None,
             authored_level: level.cloned(),
+            campaign_levels: Vec::new(),
+            campaign_index: 0,
             corrupt_mode,
             combo_timer: 0.0,
             footstep_phase_accum: 0.0,
@@ -360,6 +365,40 @@ impl PlayableGame {
         };
         game.reset();
         game
+    }
+
+    /// Constructs a multi-stage campaign game seeded from `levels`.
+    pub fn from_campaign(levels: Vec<PlayableLevel>, corrupt_mode: bool) -> Self {
+        let mut game = Self::from_level(levels.first(), corrupt_mode);
+        game.campaign_levels = levels;
+        game.campaign_index = 0;
+        if let Some(first) = game.campaign_levels.first() {
+            game.hot_reload_toast = Some(format!(
+                "STAGE 1/{}: {}",
+                game.campaign_levels.len(),
+                first.name.to_ascii_uppercase()
+            ));
+            game.hot_reload_toast_timer = 3.0;
+        }
+        game
+    }
+
+    /// Advances to the next campaign stage when multiple stages are loaded.
+    pub fn advance_campaign_level(&mut self) -> bool {
+        if self.campaign_levels.len() <= 1 {
+            return false;
+        }
+        self.campaign_index = (self.campaign_index + 1) % self.campaign_levels.len();
+        let next_lvl = self.campaign_levels[self.campaign_index].clone();
+        self.reload_level(&next_lvl);
+        self.hot_reload_toast = Some(format!(
+            "STAGE {}/{}: {}",
+            self.campaign_index + 1,
+            self.campaign_levels.len(),
+            next_lvl.name.to_ascii_uppercase()
+        ));
+        self.hot_reload_toast_timer = 3.5;
+        true
     }
 
     /// Hot-reloads a `PlayableLevel` into the active game session, rebuilding terrain/DAG/GI
@@ -726,6 +765,9 @@ impl PlayableGame {
     pub fn step(&mut self, input: &InputState, dt: f32) {
         if input.mute_toggled {
             self.audio_muted = !self.audio_muted;
+        }
+        if input.next_level_pressed && self.advance_campaign_level() {
+            return;
         }
         if input.reset_pressed {
             self.reset();
@@ -1568,7 +1610,16 @@ impl PlayableGame {
         // Top-left status card
         blend_rect(buf, w, h, 16, 14, 314, 146, panel_bg);
         stroke_rect(buf, w, h, 16, 14, 314, 146, border);
-        let hdr_txt = format!("BROADSWORD // {}", self.biome_theme.label);
+        let hdr_txt = if self.campaign_levels.len() > 1 {
+            format!(
+                "STAGE {}/{} // {}",
+                self.campaign_index + 1,
+                self.campaign_levels.len(),
+                self.biome_theme.label
+            )
+        } else {
+            format!("BROADSWORD // {}", self.biome_theme.label)
+        };
         draw_text(buf, w, h, 28, 24, 2, &hdr_txt, cyan);
 
         let score = self.score();
@@ -1677,32 +1728,32 @@ impl PlayableGame {
         draw_text(buf, w, h, pill_x + 12, 26, 1, &geo_txt, white);
 
         // Bottom controls legend
-        let ctrl_txt = "WASD:MOVE  SPACE:JUMP  SHIFT:SPRINT  M:MUTE  R:RESET  ESC:QUIT";
+        let ctrl_txt = if self.campaign_levels.len() > 1 {
+            "WASD:MOVE  SPACE:JUMP  SHIFT:SPRINT  M:MUTE  N:NEXT STAGE  R:RESET  ESC:QUIT"
+        } else {
+            "WASD:MOVE  SPACE:JUMP  SHIFT:SPRINT  M:MUTE  R:RESET  ESC:QUIT"
+        };
         let bar_y = h as i32 - 38;
         let bar_w = w as i32 - 32;
         blend_rect(buf, w, h, 16, bar_y, bar_w, 26, panel_bg);
         stroke_rect(buf, w, h, 16, bar_y, bar_w, 26, [64, 82, 110, 255]);
         draw_text(buf, w, h, 28, bar_y + 9, 1, ctrl_txt, [206, 220, 240, 255]);
 
-        // Mission Complete banner when all 8/8 crystals are collected
+        // Mission Complete banner when all crystals are collected
         if score == self.crystals.len() && !self.crystals.is_empty() {
-            let bw = 420;
+            let bw = 440;
             let bh = 74;
             let bx = (w as i32 - bw) / 2;
             let by = 72;
             blend_rect(buf, w, h, bx, by, bw, bh, [16, 42, 34, 235]);
             stroke_rect(buf, w, h, bx, by, bw, bh, [92, 242, 162, 255]);
-            draw_text(buf, w, h, bx + 68, by + 16, 3, "MISSION COMPLETE", [112, 252, 174, 255]);
-            draw_text(
-                buf,
-                w,
-                h,
-                bx + 92,
-                by + 48,
-                1,
-                "ALL 8 CRYSTALS RECOVERED - PRESS R TO RESET",
-                white,
-            );
+            draw_text(buf, w, h, bx + 78, by + 16, 3, "MISSION COMPLETE", [112, 252, 174, 255]);
+            let sub_txt = if self.campaign_levels.len() > 1 {
+                "ALL CRYSTALS RECOVERED - N:NEXT STAGE | R:RESET"
+            } else {
+                "ALL CRYSTALS RECOVERED - PRESS R TO RESET"
+            };
+            draw_text(buf, w, h, bx + 68, by + 48, 1, sub_txt, white);
         } else if self.health <= 0 {
             let bw = 380;
             let bh = 68;
@@ -1716,28 +1767,138 @@ impl PlayableGame {
     }
 }
 
+/// Builds the built-in 3-stage campaign (`Alpine`, `Forest`, `Volcanic`) with DEM heightfields,
+/// sculpted launch ramps, biome props, patrol drones, and crystals.
+pub fn builtin_campaign_levels() -> Vec<PlayableLevel> {
+    let specs: [(&str, &str, LevelBiome, f32, u64, usize); 3] = [
+        ("alpine_arena", "alpine_ridge", LevelBiome::Alpine, 9.0, 42, 4),
+        ("redwood_canopy", "river_canyon", LevelBiome::Forest, 10.5, 108, 5),
+        ("volcanic_caldera", "volcanic_caldera", LevelBiome::Volcanic, 12.0, 303, 6),
+    ];
+
+    let mut stages = Vec::with_capacity(specs.len());
+    for (stage_idx, (name, dem_preset, biome, elev_scale, seed, crystal_count)) in
+        specs.into_iter().enumerate()
+    {
+        let mut lvl = generate_synthetic_dem_ascii(dem_preset, 33, seed)
+            .ok()
+            .and_then(|asc| PlayableLevel::from_esri_ascii_dem(name, &asc, 96.0, elev_scale).ok())
+            .unwrap_or_else(|| PlayableLevel::new(name));
+        lvl.biome = biome;
+        lvl.terrain_world_size = TERRAIN_WORLD_SIZE;
+        lvl.terrain_height_scale = elev_scale;
+        lvl.player_spawn = [0.0, 0.0, 0.0];
+        lvl.sculpt_stamps = vec![
+            SculptStamp {
+                center: [6.0, 0.0, 5.0],
+                radius: 6.5,
+                delta_y: 1.6,
+            },
+            SculptStamp {
+                center: [-11.0, 0.0, -9.0],
+                radius: 7.5,
+                delta_y: 2.2,
+            },
+        ];
+
+        let mut next_id = 1_u64;
+        lvl.entities.push(LevelEntity {
+            id: next_id,
+            name: "spawn".to_string(),
+            kind: LevelEntityKind::PlayerSpawn,
+            pos: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            speed: 0.0,
+        });
+        next_id += 1;
+
+        let crystal_coords: [[f32; 2]; 6] = [
+            [5.0, 4.0],
+            [14.5, 10.0],
+            [-13.0, 12.5],
+            [18.0, -10.5],
+            [-17.5, -12.0],
+            [4.5, -20.0],
+        ];
+        for (i, [cx, cz]) in crystal_coords.into_iter().take(crystal_count).enumerate() {
+            lvl.entities.push(LevelEntity {
+                id: next_id,
+                name: format!("crystal_{}", i + 1),
+                kind: LevelEntityKind::Crystal,
+                pos: [cx, 0.0, cz],
+                yaw: 0.0,
+                speed: 0.0,
+            });
+            next_id += 1;
+        }
+
+        let drone_coords: [([f32; 2], f32); 3] = [
+            ([-16.0, 14.0], 5.6),
+            ([18.0, -14.0], 6.1),
+            ([12.0, 19.0], 6.4),
+        ];
+        let drone_n = if stage_idx == 0 { 2 } else { 3 };
+        for (i, ([dx, dz], spd)) in drone_coords.into_iter().take(drone_n).enumerate() {
+            lvl.entities.push(LevelEntity {
+                id: next_id,
+                name: format!("drone_{}", i + 1),
+                kind: LevelEntityKind::PatrolDrone,
+                pos: [dx, 0.0, dz],
+                yaw: 0.0,
+                speed: spd,
+            });
+            next_id += 1;
+        }
+
+        let prop_coords: [([f32; 2], f32); 6] = [
+            ([-8.5, 9.5], 0.3),
+            ([11.5, -6.5], 1.1),
+            ([-15.0, -4.5], 2.0),
+            ([8.5, 15.0], 0.8),
+            ([-4.0, -16.0], 1.7),
+            ([21.0, 6.0], 2.6),
+        ];
+        let prop_n = if stage_idx == 0 { 4 } else { 6 };
+        for (i, ([px, pz], yaw)) in prop_coords.into_iter().take(prop_n).enumerate() {
+            lvl.entities.push(LevelEntity {
+                id: next_id,
+                name: format!("prop_{}", i + 1),
+                kind: LevelEntityKind::Prop,
+                pos: [px, 0.0, pz],
+                yaw,
+                speed: 0.0,
+            });
+            next_id += 1;
+        }
+        stages.push(lvl);
+    }
+    stages
+}
+
 /// Launches the live visible `1280 x 720` `"Broadsword Game"` interactive desktop window.
 pub fn run_interactive() -> Result<(), String> {
-    run_interactive_with_level(None)
+    run_interactive_campaign()
+}
+
+/// Launches the live interactive 3-stage campaign desktop window (`Alpine` -> `Forest` -> `Volcanic`).
+pub fn run_interactive_campaign() -> Result<(), String> {
+    let levels = builtin_campaign_levels();
+    run_interactive_game(PlayableGame::from_campaign(levels, false), None)
 }
 
 /// Launches the live visible `1280 x 720` interactive game window loaded from an optional `.bslevel`.
 pub fn run_interactive_with_level(level: Option<&PlayableLevel>) -> Result<(), String> {
-    run_interactive_loop(level, None)
+    run_interactive_game(PlayableGame::from_level(level, false), None)
 }
 
 /// Launches the live visible `1280 x 720` interactive game window watching a `.bslevel` path for live hot-reload.
 pub fn run_interactive_with_level_path(level_path: &Path) -> Result<(), String> {
     let loaded = PlayableLevel::load_from_path(level_path).map_err(|e| e.to_string())?;
-    run_interactive_loop(Some(&loaded), Some(level_path))
+    run_interactive_game(PlayableGame::from_level(Some(&loaded), false), Some(level_path))
 }
 
-fn run_interactive_loop(
-    level: Option<&PlayableLevel>,
-    watch_path: Option<&Path>,
-) -> Result<(), String> {
+fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Result<(), String> {
     let mut win = Win32GameWindow::open("Broadsword Game", GAME_WIDTH, GAME_HEIGHT, Placement::Normal)?;
-    let mut game = PlayableGame::from_level(level, false);
     let mut audio_out = WinmmAudioOut::try_open(44_100, 2).ok();
     let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
     let mut prev = Instant::now();
@@ -1781,6 +1942,7 @@ fn run_interactive_loop(
                 let _ = ao.write_pcm16(&pcm);
             }
             input.reset_pressed = false;
+            input.next_level_pressed = false;
             input.mute_toggled = false;
             input.mouse_dx = 0.0;
             input.mouse_dy = 0.0;
@@ -1799,6 +1961,15 @@ pub fn run_game_smoke_session(frames: usize, corrupt: bool) -> Result<GameSmokeR
     run_game_smoke_session_with_level(frames, corrupt, None)
 }
 
+/// Runs an off-screen Win32 autoplay smoke session over the built-in 3-stage campaign.
+pub fn run_game_smoke_campaign(frames: usize, corrupt: bool) -> Result<GameSmokeReport, String> {
+    if frames == 0 {
+        return Err("smoke session requires frames >= 1".to_string());
+    }
+    let levels = builtin_campaign_levels();
+    run_smoke_on_game(PlayableGame::from_campaign(levels, corrupt), frames)
+}
+
 /// Runs an off-screen Win32 autoplay smoke session over an optional `.bslevel` scene.
 pub fn run_game_smoke_session_with_level(
     frames: usize,
@@ -1808,8 +1979,10 @@ pub fn run_game_smoke_session_with_level(
     if frames == 0 {
         return Err("smoke session requires frames >= 1".to_string());
     }
+    run_smoke_on_game(PlayableGame::from_level(level, corrupt), frames)
+}
 
-    let mut game = PlayableGame::from_level(level, corrupt);
+fn run_smoke_on_game(mut game: PlayableGame, frames: usize) -> Result<GameSmokeReport, String> {
     if game.corrupt_mode {
         // Tamper portable state bundle checksum to verify fail-closed integrity gate.
         let mut bundle = game.world.pack_portable_bundle();

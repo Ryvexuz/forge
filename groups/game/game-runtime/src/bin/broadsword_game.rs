@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use game_runtime::play::{
-    run_game_smoke_session_with_level, run_interactive_with_level,
+    run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
     run_interactive_with_level_path,
 };
 use live_link::level::PlayableLevel;
@@ -12,7 +12,7 @@ use live_link::level::PlayableLevel;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        if let Err(err) = run_interactive_with_level(None) {
+        if let Err(err) = run_interactive_campaign() {
             eprintln!("broadsword_game: error: {err}");
             return ExitCode::from(1);
         }
@@ -21,6 +21,7 @@ fn main() -> ExitCode {
 
     let mut smoke_frames: Option<usize> = None;
     let mut level_path: Option<PathBuf> = None;
+    let mut campaign = false;
     let mut corrupt_sim = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -47,12 +48,15 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--campaign" => {
+                campaign = true;
+            }
             "--corrupt-sim" => {
                 corrupt_sim = true;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--level <path.bslevel>] [--smoke-frames <n>] [--corrupt-sim]\n  Default (no args): opens interactive 1280x720 desktop game window."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--smoke-frames <n>] [--corrupt-sim]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -77,7 +81,12 @@ fn main() -> ExitCode {
 
     if corrupt_sim {
         let frames = smoke_frames.unwrap_or(30);
-        match run_game_smoke_session_with_level(frames, true, loaded_level.as_ref()) {
+        let res = if campaign {
+            run_game_smoke_campaign(frames, true)
+        } else {
+            run_game_smoke_session_with_level(frames, true, loaded_level.as_ref())
+        };
+        match res {
             Ok(_) => {
                 eprintln!("broadsword_game: error: corrupt simulation did not fail closed");
                 return ExitCode::from(1);
@@ -90,7 +99,12 @@ fn main() -> ExitCode {
     }
 
     if let Some(frames) = smoke_frames {
-        match run_game_smoke_session_with_level(frames, false, loaded_level.as_ref()) {
+        let res = if campaign && loaded_level.is_none() {
+            run_game_smoke_campaign(frames, false)
+        } else {
+            run_game_smoke_session_with_level(frames, false, loaded_level.as_ref())
+        };
+        match res {
             Ok(rep) => {
                 println!(
                     "broadsword_game: ok frames={} score={}/{} dist_moved={:.2} adaptive_tris={} drones_moved={} window={}",
@@ -113,7 +127,7 @@ fn main() -> ExitCode {
 
     let launch_res = match level_path.as_deref() {
         Some(p) => run_interactive_with_level_path(p),
-        None => run_interactive_with_level(None),
+        None => run_interactive_campaign(),
     };
     if let Err(err) = launch_res {
         eprintln!("broadsword_game: error: {err}");
