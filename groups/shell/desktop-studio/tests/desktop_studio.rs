@@ -694,7 +694,8 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
         DEV_CRATE_NEXT_BTN, DEV_EDIT_BTN, DEV_FILE_NEXT_BTN, DEV_LINE_DOWN_BTN, DEV_LOG_BTN,
         EDA_CLEAR_BTN, EDA_DRC_BTN, EDA_GERBER_BTN, EDA_GRID_RECT, EDA_LAYER_BTN,
         GEO_APPLY_TERRAIN_BTN, GEO_CYCLE_BTN, GEO_ELEV_INC_BTN, GEO_EXPORT_SVG_BTN,
-        IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_REDO_BTN, IMG_UNDO_BTN, MEDIA_EDL_BTN,
+        IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_ERASER_BTN, IMG_EXPORT_PNG_BTN, IMG_RAD_INC_BTN,
+        IMG_REDO_BTN, IMG_UNDO_BTN, MEDIA_EDL_BTN,
         MEDIA_GAIN_INC_BTN, MEDIA_PLAY_BTN, MEDIA_SPLIT_BTN, MEDIA_TIMELINE_RECT,
         MEDIA_TRIM_INC_BTN, SIM_LOAD_INC_BTN, SIM_PRESET_BTN, SIM_SOLVE_BTN, SIM_STIFF_INC_BTN,
         UiRect, has_interactive_panel, resolve_scratch_file,
@@ -793,12 +794,21 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     app.handle_event(HostEvent::ViewportPointerUp).unwrap();
 
     click_rect(&mut app, IMG_COLOR_BTN);
+    click_rect(&mut app, IMG_RAD_INC_BTN);
+    assert!((app.workspace.interactive.paint.brush_radius - 5.0).abs() < 1e-4);
     click_rect(&mut app, IMG_CANVAS_RECT);
     let after_paint = app.workspace.interactive.paint.pixels.clone();
     click_rect(&mut app, IMG_UNDO_BTN);
     assert_ne!(app.workspace.interactive.paint.pixels, after_paint);
     click_rect(&mut app, IMG_REDO_BTN);
     assert_eq!(app.workspace.interactive.paint.pixels, after_paint);
+    click_rect(&mut app, IMG_ERASER_BTN);
+    assert!(app.workspace.interactive.paint.eraser);
+    click_rect(&mut app, IMG_EXPORT_PNG_BTN);
+    assert!(app.workspace.interactive.paint.last_png_bytes > 100);
+    let png_path = resolve_scratch_file("hero_albedo.png");
+    assert!(png_path.is_file());
+    let _ = std::fs::remove_file(&png_path);
 
     let notifications = app.workspace.context.doc.db.drain_events(sub_id);
     assert!(
@@ -967,13 +977,44 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     app.handle_event(HostEvent::TextCursorMove(10)).unwrap();
     click_rect(&mut app, DEV_EDIT_BTN);
     assert!(app.is_dev_text_editing());
+    app.handle_event(HostEvent::TextEnd).unwrap();
+    app.handle_event(HostEvent::TextColMove(-1)).unwrap();
+    app.handle_event(HostEvent::TextHome).unwrap();
     app.handle_event(HostEvent::TextChar('X')).unwrap();
     assert!(app.workspace.interactive.dev.dirty);
     app.handle_event(HostEvent::TextBackspace).unwrap();
+    app.handle_event(HostEvent::DevFindNext).unwrap();
     app.handle_event(HostEvent::TextEscape).unwrap();
     assert!(!app.is_dev_text_editing());
     assert_ne!(app.step_and_render().unwrap(), 0);
     assert_eq!(app.workspace.context.core_copies, 0);
+}
+
+#[test]
+fn dcc_glb_export_and_pie_audio_trigger_work_cleanly() {
+    use desktop_studio::synthesize_pie_chime_pcm16;
+    use live_link::level::LevelEntityKind;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.65;
+
+    let out_dir = std::env::temp_dir().join(format!("bs-glb-test-{}", std::process::id()));
+    let glb_path = out_dir.join("hero_character.glb");
+    let glb_len = app.export_dcc_hero_glb(&glb_path).expect("export GLB");
+    assert!(glb_len > 200);
+    let glb_bytes = std::fs::read(&glb_path).unwrap();
+    assert_eq!(&glb_bytes[0..4], b"glTF");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    assert!(app.place_entity_at_norm(0.50, 0.50, LevelEntityKind::PlayerSpawn).is_some());
+    assert!(app.place_entity_at_norm(0.50, 0.50, LevelEntityKind::Crystal).is_some());
+    assert!(app.toggle_playtest());
+    assert!(app.step_playtest(0.0, 0.0, 0.02));
+    assert_eq!(app.pie_audio_trigger, Some(2));
+    let pcm = synthesize_pie_chime_pcm16(2, 22_050);
+    assert!(!pcm.is_empty());
+    assert!(pcm.iter().any(|&s| s != 0));
 }
 
 #[test]

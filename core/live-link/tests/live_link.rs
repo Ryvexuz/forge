@@ -384,3 +384,47 @@ fn binary_stl_and_contour_svg_exports_validate_and_reject_bad_inputs() {
     assert!(export_dem_contour_svg("small", 1, 4, &heights[..4], "alpine").is_err());
     assert!(export_dem_contour_svg("mismatch", 4, 4, &heights[..8], "alpine").is_err());
 }
+
+#[test]
+fn png_and_glb_exporters_emit_valid_headers_and_reject_bad_inputs() {
+    use live_link::{export_glb_bytes, export_rgba_png_bytes};
+
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let png = export_rgba_png_bytes(2, 2, &rgba).expect("valid 2x2 PNG");
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+    assert!(png.windows(4).any(|w| w == b"IDAT"));
+    assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+
+    assert!(export_rgba_png_bytes(0, 2, &rgba).is_err());
+    assert!(export_rgba_png_bytes(2, 2, &rgba[..4]).is_err());
+
+    let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let normals = [[0.0, 0.0, 1.0]; 3];
+    let colors = [[1.0, 0.5, 0.25]; 3];
+    let indices = [[0, 1, 2]];
+    let glb = export_glb_bytes("hero_rig", &positions, &normals, &colors, &indices)
+        .expect("valid glTF 2.0 GLB");
+    assert_eq!(&glb[0..4], b"glTF");
+    assert_eq!(u32::from_le_bytes(glb[4..8].try_into().unwrap()), 2);
+    assert_eq!(
+        u32::from_le_bytes(glb[8..12].try_into().unwrap()) as usize,
+        glb.len()
+    );
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    assert_eq!(&glb[16..20], b"JSON");
+    let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+    assert!(json_str.contains("\"version\":\"2.0\""));
+    assert!(json_str.contains("\"POSITION\""));
+    assert!(json_str.contains("\"NORMAL\""));
+    assert!(json_str.contains("\"COLOR_0\""));
+
+    assert!(export_glb_bytes("", &positions, &normals, &colors, &indices).is_err());
+    assert!(export_glb_bytes("bad", &positions, &normals[..2], &colors, &indices).is_err());
+    assert!(export_glb_bytes("bad", &positions, &normals, &colors, &[[0, 1, 8]]).is_err());
+}

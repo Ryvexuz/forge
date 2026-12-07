@@ -10,7 +10,8 @@ use asset_db::{AssetDb, AssetKind};
 use live_link::{
     EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, encode_pcm16_wav_bytes,
     export_dem_contour_svg, export_edl_text, export_parametric_step_ap214,
-    export_pcb_excellon_drl, export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
+    export_pcb_excellon_drl, export_pcb_gerber_rs274x, export_rgba_png_bytes,
+    generate_synthetic_dem_ascii,
 };
 
 const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
@@ -230,10 +231,20 @@ pub struct TexturePaintCanvas {
     pub pixels: Vec<[u8; 4]>,
     pub brush_color: [u8; 4],
     pub brush_radius: f32,
+    pub eraser: bool,
+    pub last_png_bytes: usize,
     pub undo_stack: Vec<Vec<[u8; 4]>>,
     pub redo_stack: Vec<Vec<[u8; 4]>>,
     pub stroke_count: u64,
     palette_idx: usize,
+}
+
+fn checker_pixel(x: usize, y: usize) -> [u8; 4] {
+    if ((x / 8) + (y / 8)).is_multiple_of(2) {
+        [44, 50, 62, 255]
+    } else {
+        [56, 63, 78, 255]
+    }
 }
 
 impl Default for TexturePaintCanvas {
@@ -243,13 +254,7 @@ impl Default for TexturePaintCanvas {
         let mut pixels = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                let checker = ((x / 8) + (y / 8)) % 2 == 0;
-                let c = if checker {
-                    [44, 50, 62, 255]
-                } else {
-                    [56, 63, 78, 255]
-                };
-                pixels.push(c);
+                pixels.push(checker_pixel(x, y));
             }
         }
         Self {
@@ -258,6 +263,8 @@ impl Default for TexturePaintCanvas {
             pixels,
             brush_color: PAINT_PALETTE[0],
             brush_radius: 4.0,
+            eraser: false,
+            last_png_bytes: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             stroke_count: 0,
@@ -300,10 +307,15 @@ impl TexturePaintCanvas {
                     let falloff = (1.0 - (d2.sqrt() / r).powi(2)).clamp(0.2, 1.0);
                     let idx = y * self.width + x;
                     let dst = self.pixels[idx];
+                    let target = if self.eraser {
+                        checker_pixel(x, y)
+                    } else {
+                        self.brush_color
+                    };
                     self.pixels[idx] = [
-                        blend_channel(dst[0], self.brush_color[0], falloff),
-                        blend_channel(dst[1], self.brush_color[1], falloff),
-                        blend_channel(dst[2], self.brush_color[2], falloff),
+                        blend_channel(dst[0], target[0], falloff),
+                        blend_channel(dst[1], target[1], falloff),
+                        blend_channel(dst[2], target[2], falloff),
                         255,
                     ];
                 }
@@ -330,8 +342,40 @@ impl TexturePaintCanvas {
     }
 
     pub fn cycle_color(&mut self) {
+        self.eraser = false;
         self.palette_idx = (self.palette_idx + 1) % PAINT_PALETTE.len();
         self.brush_color = PAINT_PALETTE[self.palette_idx];
+    }
+
+    pub fn adjust_radius(&mut self, delta: f32) {
+        if delta.is_finite() {
+            self.brush_radius = (self.brush_radius + delta).clamp(1.0, 16.0);
+        }
+    }
+
+    pub fn toggle_eraser(&mut self) {
+        self.eraser = !self.eraser;
+    }
+
+    pub fn export_png_and_publish(&mut self, db: &mut AssetDb) -> Result<Vec<u8>, String> {
+        let mut raw = Vec::with_capacity(self.pixels.len() * 4);
+        for px in &self.pixels {
+            raw.extend_from_slice(px);
+        }
+        let png = export_rgba_png_bytes(self.width as u32, self.height as u32, &raw)?;
+        self.last_png_bytes = png.len();
+        let mut meta = BTreeMap::new();
+        meta.insert("width".into(), self.width.to_string());
+        meta.insert("height".into(), self.height.to_string());
+        meta.insert("format".into(), "png".into());
+        meta.insert("strokes".into(), self.stroke_count.to_string());
+        db.upsert(
+            "textures://hero/painted_albedo.png",
+            AssetKind::Texture,
+            png.clone(),
+            meta,
+        );
+        Ok(png)
     }
 
     pub fn commit_to_asset_db(&mut self, db: &mut AssetDb) -> u64 {
@@ -366,6 +410,9 @@ pub struct DevWorkspaceState {
     pub preview_lines: Vec<String>,
     pub edit_lines: Vec<String>,
     pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub search_query: String,
+    pub last_match_line: Option<usize>,
     pub editing: bool,
     pub dirty: bool,
     pub show_output: bool,
@@ -468,6 +515,8 @@ impl DevWorkspaceState {
         self.editing = false;
         self.dirty = false;
         self.cursor_line = 0;
+        self.cursor_col = 0;
+        self.last_match_line = None;
         let full_path = forge_root.join(rel_crate).join(rel_file);
         match fs::read_to_string(&full_path) {
             Ok(content) => {
@@ -520,6 +569,16 @@ impl DevWorkspaceState {
         self.output_scroll = (self.output_scroll as isize + delta).clamp(0, max_scroll) as usize;
     }
 
+    fn clamp_cursor(&mut self) {
+        if self.edit_lines.is_empty() {
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+            return;
+        }
+        self.cursor_line = self.cursor_line.min(self.edit_lines.len() - 1);
+        self.cursor_col = clamp_char_boundary(&self.edit_lines[self.cursor_line], self.cursor_col);
+    }
+
     pub fn move_cursor(&mut self, delta: isize) {
         if self.show_output {
             self.scroll_output(delta);
@@ -527,15 +586,63 @@ impl DevWorkspaceState {
         }
         if self.edit_lines.is_empty() {
             self.cursor_line = 0;
+            self.cursor_col = 0;
             return;
         }
         let max_idx = self.edit_lines.len() as isize - 1;
         self.cursor_line = (self.cursor_line as isize + delta).clamp(0, max_idx) as usize;
+        self.clamp_cursor();
         self.refresh_preview();
     }
 
     pub fn page_cursor(&mut self, pages: isize) {
         self.move_cursor(pages * 10);
+    }
+
+    pub fn move_col(&mut self, delta: isize) {
+        self.clamp_cursor();
+        let Some(line) = self.edit_lines.get(self.cursor_line) else {
+            return;
+        };
+        if delta < 0 {
+            let steps = (-delta) as usize;
+            let mut col = self.cursor_col;
+            for _ in 0..steps {
+                if col == 0 {
+                    break;
+                }
+                col -= 1;
+                while col > 0 && !line.is_char_boundary(col) {
+                    col -= 1;
+                }
+            }
+            self.cursor_col = col;
+        } else if delta > 0 {
+            let steps = delta as usize;
+            let mut col = self.cursor_col;
+            let len = line.len();
+            for _ in 0..steps {
+                if col >= len {
+                    break;
+                }
+                col += 1;
+                while col < len && !line.is_char_boundary(col) {
+                    col += 1;
+                }
+            }
+            self.cursor_col = col;
+        }
+    }
+
+    pub fn cursor_home(&mut self) {
+        self.cursor_col = 0;
+    }
+
+    pub fn cursor_end(&mut self) {
+        self.clamp_cursor();
+        if let Some(line) = self.edit_lines.get(self.cursor_line) {
+            self.cursor_col = line.len();
+        }
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -545,9 +652,12 @@ impl DevWorkspaceState {
         if self.edit_lines.is_empty() {
             self.edit_lines.push(String::new());
             self.cursor_line = 0;
+            self.cursor_col = 0;
         }
-        let idx = self.cursor_line.min(self.edit_lines.len() - 1);
-        self.edit_lines[idx].push(ch);
+        self.clamp_cursor();
+        let line = &mut self.edit_lines[self.cursor_line];
+        line.insert(self.cursor_col, ch);
+        self.cursor_col += ch.len_utf8();
         self.dirty = true;
         self.refresh_preview();
     }
@@ -556,13 +666,22 @@ impl DevWorkspaceState {
         if self.edit_lines.is_empty() {
             return;
         }
-        let idx = self.cursor_line.min(self.edit_lines.len() - 1);
-        if self.edit_lines[idx].pop().is_some() {
+        self.clamp_cursor();
+        if self.cursor_col > 0 {
+            let line = &mut self.edit_lines[self.cursor_line];
+            let mut prev = self.cursor_col - 1;
+            while prev > 0 && !line.is_char_boundary(prev) {
+                prev -= 1;
+            }
+            line.remove(prev);
+            self.cursor_col = prev;
             self.dirty = true;
-        } else if idx > 0 {
-            let tail = self.edit_lines.remove(idx);
-            self.cursor_line = idx - 1;
+        } else if self.cursor_line > 0 {
+            let tail = self.edit_lines.remove(self.cursor_line);
+            self.cursor_line -= 1;
+            let join_col = self.edit_lines[self.cursor_line].len();
             self.edit_lines[self.cursor_line].push_str(&tail);
+            self.cursor_col = join_col;
             self.dirty = true;
         }
         self.refresh_preview();
@@ -572,13 +691,47 @@ impl DevWorkspaceState {
         if self.edit_lines.is_empty() {
             self.edit_lines.push(String::new());
             self.cursor_line = 0;
+            self.cursor_col = 0;
         } else {
-            let idx = (self.cursor_line + 1).min(self.edit_lines.len());
-            self.edit_lines.insert(idx, String::new());
-            self.cursor_line = idx;
+            self.clamp_cursor();
+            let tail = self.edit_lines[self.cursor_line].split_off(self.cursor_col);
+            self.cursor_line += 1;
+            self.cursor_col = 0;
+            self.edit_lines.insert(self.cursor_line, tail);
         }
         self.dirty = true;
         self.refresh_preview();
+    }
+
+    pub fn find_next(&mut self, query: &str) -> Option<usize> {
+        let q = query.trim();
+        if q.is_empty() || self.edit_lines.is_empty() {
+            return None;
+        }
+        let q_lower = q.to_ascii_lowercase();
+        let changed = self.search_query != q;
+        self.search_query = q.to_string();
+        self.clamp_cursor();
+        let n = self.edit_lines.len();
+        let start = if changed {
+            self.cursor_line
+        } else {
+            (self.cursor_line + 1) % n
+        };
+        for offset in 0..n {
+            let li = (start + offset) % n;
+            let lower = self.edit_lines[li].to_ascii_lowercase();
+            if let Some(pos) = lower.find(&q_lower) {
+                self.cursor_line = li;
+                self.cursor_col = clamp_char_boundary(&self.edit_lines[li], pos);
+                self.last_match_line = Some(li);
+                self.show_output = false;
+                self.refresh_preview();
+                return Some(li);
+            }
+        }
+        self.last_match_line = None;
+        None
     }
 
     pub fn save_current_file(&mut self, forge_root: &Path) -> Result<PathBuf, String> {
@@ -766,6 +919,14 @@ fn read_cargo_package_name(crate_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut c = idx.min(s.len());
+    while c > 0 && !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
 }
 
 #[derive(Debug, Clone)]

@@ -16,7 +16,7 @@ use adaptive_geom::{
 };
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use live_link::WinmmAudioOut;
-use live_link::{export_binary_stl_bytes, export_parametric_step_ap214};
+use live_link::{export_binary_stl_bytes, export_glb_bytes, export_parametric_step_ap214};
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
 };
@@ -135,6 +135,7 @@ pub struct DesktopStudioApp {
     sculpt_drag_active: bool,
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
+    pub pie_audio_trigger: Option<u8>,
     next_entity_id: u64,
     pub last_level_status: String,
     pub last_step_export_path: Option<PathBuf>,
@@ -240,6 +241,7 @@ impl DesktopStudioApp {
             sculpt_drag_active: false,
             drag_sculpt_undo_pushed: false,
             playtest: None,
+            pie_audio_trigger: None,
             next_entity_id: 1,
             last_level_status: String::new(),
             last_step_export_path: None,
@@ -1112,6 +1114,109 @@ impl DesktopStudioApp {
         res
     }
 
+    /// Exports the active ImageTexture paint canvas as a standalone PNG inside scratch and `AssetDb`.
+    pub fn export_image_png_to_scratch(&mut self) -> Result<(PathBuf, usize), String> {
+        self.workspace.switch_mode(StudioMode::Paint);
+        let png = self
+            .workspace
+            .interactive
+            .paint
+            .export_png_and_publish(&mut self.workspace.context.doc.db)?;
+        let byte_len = png.len();
+        self.workspace.context.selected_uri =
+            Some("textures://hero/painted_albedo.png".to_string());
+        let out_path = write_scratch_bytes("hero_albedo.png", &png)?;
+        self.mode_status = format!("PNG exported ({byte_len}B)");
+        Ok((out_path, byte_len))
+    }
+
+    /// Exports a procedural stylized hero character rig assembly as binary glTF 2.0 (`.glb`).
+    pub fn export_dcc_hero_glb(&mut self, out_path: &Path) -> Result<usize, String> {
+        let mut combined_pos = Vec::new();
+        let mut combined_norm = Vec::new();
+        let mut combined_col = Vec::new();
+        let mut combined_idx = Vec::new();
+
+        let mut push_part = |mesh: SourceMesh, offset: [f32; 3], scale: [f32; 3], tint: [f32; 3]| {
+            let base = combined_pos.len() as u32;
+            for p in mesh.positions {
+                combined_pos.push([
+                    p[0] * scale[0] + offset[0],
+                    p[1] * scale[1] + offset[1],
+                    p[2] * scale[2] + offset[2],
+                ]);
+            }
+            combined_norm.extend_from_slice(&mesh.normals);
+            for _ in 0..mesh.normals.len() {
+                combined_col.push(tint);
+            }
+            for &[a, b, c] in &mesh.indices {
+                combined_idx.push([base + a, base + b, base + c]);
+            }
+        };
+
+        // Torso
+        push_part(
+            SourceMesh::icosphere(2, 0.35),
+            [0.0, 0.95, 0.0],
+            [1.0, 1.35, 0.72],
+            [0.24, 0.56, 0.92],
+        );
+        // Helmet / head
+        push_part(
+            SourceMesh::icosphere(2, 0.22),
+            [0.0, 1.62, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.88, 0.92, 0.96],
+        );
+        // Shoulders armor bracket
+        if let Ok(bracket) = SourceMesh::parametric_solid(
+            ParametricSolidKind::FilletedBracket,
+            [0.78, 0.16, 0.26],
+            0.03,
+            4,
+        ) {
+            push_part(bracket, [0.0, 1.24, 0.0], [1.0, 1.0, 1.0], [0.92, 0.52, 0.18]);
+        }
+        // Left/Right legs
+        if let Ok(leg_r) = SourceMesh::parametric_solid(
+            ParametricSolidKind::ChamferedBlock,
+            [0.20, 0.72, 0.22],
+            0.02,
+            2,
+        ) {
+            push_part(leg_r.clone(), [0.16, 0.36, 0.0], [1.0, 1.0, 1.0], [0.16, 0.20, 0.28]);
+            push_part(leg_r, [-0.16, 0.36, 0.0], [1.0, 1.0, 1.0], [0.16, 0.20, 0.28]);
+        }
+
+        let glb = export_glb_bytes(
+            "hero_character",
+            &combined_pos,
+            &combined_norm,
+            &combined_col,
+            &combined_idx,
+        )?;
+        let len = glb.len();
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create GLB output dir: {e}"))?;
+        }
+        std::fs::write(out_path, &glb)
+            .map_err(|e| format!("failed to write GLB {}: {e}", out_path.display()))?;
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("format".into(), "glb_2_0".into());
+        meta.insert("tris".into(), combined_idx.len().to_string());
+        self.workspace.context.doc.db.upsert(
+            "dcc://hero/character_rig.glb",
+            asset_db::AssetKind::Mesh,
+            glb,
+            meta,
+        );
+        Ok(len)
+    }
+
     pub fn is_dev_text_editing(&self) -> bool {
         self.active_studio == StudioId::DevSelfHost && self.workspace.interactive.dev.editing
     }
@@ -1214,6 +1319,21 @@ impl DesktopStudioApp {
                     self.mode_status = format!("paint redo -> v{ver}");
                 }
             }
+            ModeUiAction::ImageAdjustRadius(delta) => {
+                self.workspace.interactive.paint.adjust_radius(delta);
+                self.mode_status = format!(
+                    "brush radius {:.0}px",
+                    self.workspace.interactive.paint.brush_radius
+                );
+            }
+            ModeUiAction::ImageToggleEraser => {
+                self.workspace.interactive.paint.toggle_eraser();
+                self.mode_status = if self.workspace.interactive.paint.eraser {
+                    "eraser active".to_string()
+                } else {
+                    "brush active".to_string()
+                };
+            }
             ModeUiAction::ImageCommitAssetDb => {
                 let ver = self
                     .workspace
@@ -1223,6 +1343,9 @@ impl DesktopStudioApp {
                 self.workspace.context.selected_uri =
                     Some("textures://hero/painted_albedo.png".to_string());
                 self.mode_status = format!("committed AssetDb v{ver}");
+            }
+            ModeUiAction::ImageExportPng => {
+                let _ = self.export_image_png_to_scratch()?;
             }
             ModeUiAction::DevScanWorkspace => {
                 let _ = self.scan_dev_workspace()?;
@@ -1585,7 +1708,11 @@ impl DesktopStudioApp {
             }
             true
         });
-        pie.collected_ids.extend(newly_collected);
+        if !newly_collected.is_empty() {
+            pie.collected_ids.extend(newly_collected);
+            let all_done = pie.collected_ids.len() >= pie.total_crystals && pie.total_crystals > 0;
+            self.pie_audio_trigger = Some(if all_done { 2 } else { 1 });
+        }
         self.playtest = Some(pie);
         true
     }
@@ -1918,6 +2045,35 @@ impl DesktopStudioApp {
             HostEvent::TextCursorMove(delta) => {
                 if self.active_studio == StudioId::DevSelfHost {
                     self.workspace.interactive.dev.move_cursor(delta);
+                }
+            }
+            HostEvent::TextColMove(delta) => {
+                if self.is_dev_text_editing() {
+                    self.workspace.interactive.dev.move_col(delta);
+                }
+            }
+            HostEvent::TextHome => {
+                if self.is_dev_text_editing() {
+                    self.workspace.interactive.dev.cursor_home();
+                }
+            }
+            HostEvent::TextEnd => {
+                if self.is_dev_text_editing() {
+                    self.workspace.interactive.dev.cursor_end();
+                }
+            }
+            HostEvent::DevFindNext => {
+                if self.active_studio == StudioId::DevSelfHost {
+                    let q = if self.workspace.interactive.dev.search_query.is_empty() {
+                        "fn ".to_string()
+                    } else {
+                        self.workspace.interactive.dev.search_query.clone()
+                    };
+                    if let Some(ln) = self.workspace.interactive.dev.find_next(&q) {
+                        self.mode_status = format!("match '{q}' line {}", ln + 1);
+                    } else {
+                        self.mode_status = format!("no match for '{q}'");
+                    }
                 }
             }
             HostEvent::DevSaveFile => {
@@ -2365,6 +2521,15 @@ pub fn run_interactive_with_args(
     level_path: Option<&Path>,
     obj_path: Option<&Path>,
 ) -> Result<(), String> {
+    run_interactive_with_options(level_path, obj_path, false)
+}
+
+/// Opens the interactive `1280 x 720` Broadsword Studio window with optional `.bslevel`, `.obj`, and auto-PIE `--play`.
+pub fn run_interactive_with_options(
+    level_path: Option<&Path>,
+    obj_path: Option<&Path>,
+    start_playtest: bool,
+) -> Result<(), String> {
     let mut window = Win32Window::open(
         "Broadsword Studio",
         VIEWPORT_WIDTH,
@@ -2377,6 +2542,9 @@ pub fn run_interactive_with_args(
     }
     if let Some(p) = obj_path {
         app.load_obj_from_path(p)?;
+    }
+    if start_playtest {
+        let _ = app.toggle_playtest();
     }
     let _ = app.run_active_preset()?;
     let mut audio_out = WinmmAudioOut::try_open(22_050, 1).ok();
@@ -2391,6 +2559,12 @@ pub fn run_interactive_with_args(
         }
         window.set_text_capture(app.is_dev_text_editing());
         let _ = app.step_and_render()?;
+        if let Some(kind) = app.pie_audio_trigger.take()
+            && let Some(ref mut ao) = audio_out
+        {
+            let pcm = synthesize_pie_chime_pcm16(kind, 22_050);
+            let _ = ao.write_pcm16(&pcm);
+        }
         if app.workspace.interactive.audio.playing {
             let cur = app.workspace.interactive.audio.playhead_step;
             if last_audio_step != Some(cur) {
@@ -2413,6 +2587,35 @@ pub fn run_interactive_with_args(
     Ok(())
 }
 
+/// Synthesizes a crystal pickup chime (`kind == 1`) or victory triad (`kind == 2`) for Studio PIE.
+pub fn synthesize_pie_chime_pcm16(kind: u8, sample_rate: u32) -> Vec<i16> {
+    if sample_rate == 0 {
+        return Vec::new();
+    }
+    let dur = if kind >= 2 { 0.36_f32 } else { 0.22_f32 };
+    let count = (dur * sample_rate as f32).round() as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f32 / sample_rate as f32;
+        let progress = t / dur;
+        let env = (1.0 - progress).powi(2);
+        let freq = if kind >= 2 {
+            if progress < 0.33 {
+                523.25
+            } else if progress < 0.66 {
+                659.25
+            } else {
+                783.99
+            }
+        } else {
+            880.0 * (1.0 + 0.35 * progress)
+        };
+        let s = (std::f32::consts::TAU * freq * t).sin() * env * 0.45;
+        out.push((s * i16::MAX as f32).round() as i16);
+    }
+    out
+}
+
 fn write_scratch_bytes(filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let out_path = resolve_scratch_file(filename);
     if let Some(parent) = out_path.parent() {
@@ -2432,15 +2635,43 @@ fn write_scratch_text(filename: &str, contents: &str) -> Result<PathBuf, String>
 pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     let mut app = DesktopStudioApp::new();
 
+    let dcc_dir = out_dir.join("4.3-dcc");
+    let img_dir = out_dir.join("4.4-image");
     let cad_dir = out_dir.join("4.5-cad");
     let media_dir = out_dir.join("4.6-media");
     let audio_dir = out_dir.join("4.7-audio");
     let eda_dir = out_dir.join("4.10-eda");
     let geo_dir = out_dir.join("4.11-geo");
-    for d in [&cad_dir, &media_dir, &audio_dir, &eda_dir, &geo_dir] {
+    for d in [
+        &dcc_dir,
+        &img_dir,
+        &cad_dir,
+        &media_dir,
+        &audio_dir,
+        &eda_dir,
+        &geo_dir,
+    ] {
         std::fs::create_dir_all(d)
             .map_err(|e| format!("failed to create deliverables dir {}: {e}", d.display()))?;
     }
+
+    // 4.3 DCC: stylized hero character rig binary glTF 2.0
+    app.select_studio(StudioId::Dcc);
+    let glb_len = app.export_dcc_hero_glb(&dcc_dir.join("hero_character.glb"))?;
+
+    // 4.4 Image/Texture: painted hero albedo PNG
+    app.select_studio(StudioId::ImageTexture);
+    app.workspace.interactive.paint.begin_stroke();
+    app.workspace.interactive.paint.paint_dab(0.42, 0.48);
+    app.workspace.interactive.paint.cycle_color();
+    app.workspace.interactive.paint.begin_stroke();
+    app.workspace.interactive.paint.paint_dab(0.58, 0.52);
+    let png_bytes = app
+        .workspace
+        .interactive
+        .paint
+        .export_png_and_publish(&mut app.workspace.context.doc.db)?;
+    std::fs::write(img_dir.join("hero_albedo.png"), &png_bytes).map_err(|e| e.to_string())?;
 
     // 4.5 CAD: STEP AP214 + binary STL
     app.select_studio(StudioId::Cad);
@@ -2512,7 +2743,9 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
 
     app.verify_invariants()?;
     Ok(format!(
-        "deliverables: step={}B stl={}B wav={}B edl={}B mp4={}B gbr={}B drl={}B svg={}B core_copies={}",
+        "deliverables: glb={}B png={}B step={}B stl={}B wav={}B edl={}B mp4={}B gbr={}B drl={}B svg={}B core_copies={}",
+        glb_len,
+        png_bytes.len(),
         step_txt.len(),
         stl_bytes.len(),
         wav_bytes.len(),

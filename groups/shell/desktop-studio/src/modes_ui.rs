@@ -45,7 +45,10 @@ pub enum ModeUiAction {
     ImageCycleColor,
     ImageUndo,
     ImageRedo,
+    ImageAdjustRadius(f32),
+    ImageToggleEraser,
     ImageCommitAssetDb,
+    ImageExportPng,
     // Dev
     DevScanWorkspace,
     DevPrevCrate,
@@ -116,9 +119,13 @@ pub const GEO_EXPORT_SVG_BTN: UiRect = UiRect::new(32, 230, 278, 22);
 // Image rects
 pub const IMG_CANVAS_RECT: UiRect = UiRect::new(32, 144, 128, 128);
 pub const IMG_COLOR_BTN: UiRect = UiRect::new(204, 144, 106, 22);
-pub const IMG_UNDO_BTN: UiRect = UiRect::new(170, 174, 66, 24);
-pub const IMG_REDO_BTN: UiRect = UiRect::new(244, 174, 66, 24);
-pub const IMG_COMMIT_BTN: UiRect = UiRect::new(170, 206, 140, 26);
+pub const IMG_UNDO_BTN: UiRect = UiRect::new(170, 172, 44, 22);
+pub const IMG_REDO_BTN: UiRect = UiRect::new(218, 172, 44, 22);
+pub const IMG_ERASER_BTN: UiRect = UiRect::new(266, 172, 44, 22);
+pub const IMG_RAD_DEC_BTN: UiRect = UiRect::new(170, 198, 32, 20);
+pub const IMG_RAD_INC_BTN: UiRect = UiRect::new(206, 198, 32, 20);
+pub const IMG_COMMIT_BTN: UiRect = UiRect::new(170, 224, 66, 22);
+pub const IMG_EXPORT_PNG_BTN: UiRect = UiRect::new(242, 224, 68, 22);
 
 // Dev rects
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
@@ -251,8 +258,16 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::ImageUndo)
             } else if IMG_REDO_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageRedo)
+            } else if IMG_ERASER_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageToggleEraser)
+            } else if IMG_RAD_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageAdjustRadius(-1.0))
+            } else if IMG_RAD_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageAdjustRadius(1.0))
             } else if IMG_COMMIT_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageCommitAssetDb)
+            } else if IMG_EXPORT_PNG_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageExportPng)
             } else {
                 None
             }
@@ -584,27 +599,34 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     let [sr, sg, sb, _] = paint.brush_color;
     fb.fill_rounded_rect(170, 144, 28, 22, 4, rgb(sr, sg, sb));
     fb.stroke_rounded_rect(170, 144, 28, 22, 4, rgb(235, 240, 248));
-    draw_button(fb, IMG_COLOR_BTN, "COLOR", accent, true);
-    draw_button(fb, IMG_UNDO_BTN, "UNDO", accent, !paint.undo_stack.is_empty());
-    draw_button(fb, IMG_REDO_BTN, "REDO", accent, !paint.redo_stack.is_empty());
-    draw_button(fb, IMG_COMMIT_BTN, "COMMIT ASSETDB", accent, true);
+    draw_button(fb, IMG_COLOR_BTN, "COLOR", accent, !paint.eraser);
+    draw_button(fb, IMG_UNDO_BTN, "UND", accent, !paint.undo_stack.is_empty());
+    draw_button(fb, IMG_REDO_BTN, "RED", accent, !paint.redo_stack.is_empty());
+    draw_button(fb, IMG_ERASER_BTN, "ERS", rgb(245, 168, 86), paint.eraser);
+    draw_button(fb, IMG_RAD_DEC_BTN, "-", accent, false);
+    draw_button(fb, IMG_RAD_INC_BTN, "+", accent, false);
+    fb.draw_text(
+        244,
+        204,
+        1,
+        &format!("R:{:.0}", paint.brush_radius),
+        rgb(208, 222, 244),
+    );
+    draw_button(fb, IMG_COMMIT_BTN, "DB", accent, false);
+    draw_button(fb, IMG_EXPORT_PNG_BTN, "PNG", rgb(98, 218, 164), true);
 
     fb.draw_text(
         170,
-        244,
+        252,
         1,
         &format!("STROKES: {}", paint.stroke_count),
         rgb(220, 228, 244),
     );
     fb.draw_text(
         170,
-        260,
+        266,
         1,
-        &format!(
-            "U/R: {}/{}",
-            paint.undo_stack.len(),
-            paint.redo_stack.len()
-        ),
+        &format!("PNG: {} B", paint.last_png_bytes),
         rgb(174, 186, 210),
     );
     fb.draw_text(
@@ -733,7 +755,15 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
                 fb.fill_rect(34, ly - 1, 274, 10, rgb(36, 46, 62));
             }
             let prefix = if is_cur { ">" } else { " " };
-            let formatted = format!("{prefix}{:>2} {line}", abs_line + 1);
+            let rendered_line = if is_cur && dev.editing {
+                let mut split = dev.cursor_col.min(line.len());
+                while split > 0 && !line.is_char_boundary(split) {
+                    split -= 1;
+                }
+                format!("{prefix}{:>2} {}|{}", abs_line + 1, &line[..split], &line[split..])
+            } else {
+                format!("{prefix}{:>2} {line}", abs_line + 1)
+            };
             let col = if is_cur && dev.editing {
                 rgb(252, 222, 138)
             } else if is_cur {
@@ -741,17 +771,18 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
             } else {
                 rgb(186, 212, 196)
             };
-            fb.draw_text(36, ly, 1, &truncate(&formatted, 44), col);
+            fb.draw_text(36, ly, 1, &truncate(&rendered_line, 44), col);
         }
     }
 
     let check_lbl = match dev.last_exit_code {
-        Some(0) => format!("EXIT 0 | LN {}", dev.cursor_line + 1),
-        Some(c) => format!("EXIT {c} | LN {}", dev.cursor_line + 1),
+        Some(0) => format!("EXIT 0 | {}:{}", dev.cursor_line + 1, dev.cursor_col + 1),
+        Some(c) => format!("EXIT {c} | {}:{}", dev.cursor_line + 1, dev.cursor_col + 1),
         None => format!(
-            "{} | LN {}",
-            if dev.editing { "EDITING (CTRL+S)" } else { "IDLE" },
-            dev.cursor_line + 1
+            "{} | {}:{}",
+            if dev.editing { "EDIT (CTRL+S/F)" } else { "IDLE" },
+            dev.cursor_line + 1,
+            dev.cursor_col + 1
         ),
     };
     let check_col = match dev.last_exit_code {

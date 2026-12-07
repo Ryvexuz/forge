@@ -12,8 +12,8 @@ pub use level::{
 };
 pub use studio_bridges::{
     EdlClipSpec, encode_pcm16_wav_bytes, export_binary_stl_bytes, export_dem_contour_svg,
-    export_edl_text, export_parametric_step_ap214, export_pcb_excellon_drl,
-    export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
+    export_edl_text, export_glb_bytes, export_parametric_step_ap214, export_pcb_excellon_drl,
+    export_pcb_gerber_rs274x, export_rgba_png_bytes, generate_synthetic_dem_ascii,
 };
 
 use std::collections::BTreeMap;

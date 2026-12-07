@@ -40,6 +40,10 @@ pub enum HostEvent {
     TextEnter,
     TextEscape,
     TextCursorMove(isize),
+    TextColMove(isize),
+    TextHome,
+    TextEnd,
+    DevFindNext,
     DevSaveFile,
     Click { x: i32, y: i32 },
     ViewportPointerDown {
@@ -230,6 +234,8 @@ mod imp {
     const VK_SPACE: usize = 0x20;
     const VK_PRIOR: usize = 0x21;
     const VK_NEXT: usize = 0x22;
+    const VK_END: usize = 0x23;
+    const VK_HOME: usize = 0x24;
     const VK_LEFT: usize = 0x25;
     const VK_UP: usize = 0x26;
     const VK_RIGHT: usize = 0x27;
@@ -298,8 +304,13 @@ mod imp {
                             VK_RETURN => state.push_event(HostEvent::TextEnter),
                             VK_UP => state.push_event(HostEvent::TextCursorMove(-1)),
                             VK_DOWN => state.push_event(HostEvent::TextCursorMove(1)),
+                            VK_LEFT => state.push_event(HostEvent::TextColMove(-1)),
+                            VK_RIGHT => state.push_event(HostEvent::TextColMove(1)),
+                            VK_HOME => state.push_event(HostEvent::TextHome),
+                            VK_END => state.push_event(HostEvent::TextEnd),
                             VK_PRIOR => state.push_event(HostEvent::TextCursorMove(-10)),
                             VK_NEXT => state.push_event(HostEvent::TextCursorMove(10)),
+                            0x46 if ctrl_down => state.push_event(HostEvent::DevFindNext),
                             0x53 if ctrl_down => state.push_event(HostEvent::DevSaveFile),
                             _ => {}
                         }
@@ -336,6 +347,10 @@ mod imp {
                                 forward: 0.0,
                                 right: 1.0,
                             });
+                            return 0;
+                        }
+                        0x46 if ctrl_down => {
+                            state.push_event(HostEvent::DevFindNext);
                             return 0;
                         }
                         0x47 => {

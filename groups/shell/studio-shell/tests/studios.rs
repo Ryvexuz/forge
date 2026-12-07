@@ -400,3 +400,67 @@ fn dev_workspace_paging_and_output_log_toggle() {
     assert_eq!(ws.interactive.dev.output_scroll, 10);
     assert_eq!(ws.interactive.dev.cursor_line, 10);
 }
+
+#[test]
+fn texture_paint_eraser_radius_and_png_export() {
+    let mut ws = StudioWorkspace::default();
+    let paint = &mut ws.interactive.paint;
+    let baseline = paint.pixels.clone();
+    paint.adjust_radius(2.0);
+    assert!((paint.brush_radius - 6.0).abs() < 1e-4);
+    paint.begin_stroke();
+    paint.paint_dab(0.5, 0.5);
+    assert_ne!(paint.pixels, baseline);
+
+    paint.toggle_eraser();
+    assert!(paint.eraser);
+    paint.begin_stroke();
+    for _ in 0..8 {
+        paint.paint_dab(0.5, 0.5);
+    }
+
+    let png = paint
+        .export_png_and_publish(&mut ws.context.doc.db)
+        .expect("PNG export");
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert!(paint.last_png_bytes > 100);
+    let rec = ws
+        .context
+        .doc
+        .db
+        .get_by_uri("textures://hero/painted_albedo.png")
+        .expect("PNG published");
+    assert_eq!(rec.metadata.get("format").map(String::as_str), Some("png"));
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn dev_workspace_2d_cursor_midline_edit_and_search() {
+    let mut ws = StudioWorkspace::default();
+    let dev = &mut ws.interactive.dev;
+    dev.edit_lines = vec![
+        "pub fn alpha() -> i32 { 1 }".to_string(),
+        "pub fn beta() -> i32 { 2 }".to_string(),
+        "pub fn gamma() -> i32 { 3 }".to_string(),
+    ];
+    dev.toggle_editing();
+    dev.cursor_end();
+    dev.move_col(-2); // right after '1' in "{ 1 }"
+    dev.backspace();
+    dev.insert_char('9');
+    assert_eq!(dev.edit_lines[0], "pub fn alpha() -> i32 { 9 }");
+
+    dev.cursor_home();
+    dev.move_col(4);
+    dev.insert_newline();
+    assert_eq!(dev.edit_lines.len(), 4);
+    assert_eq!(dev.edit_lines[0], "pub ");
+    assert_eq!(dev.edit_lines[1], "fn alpha() -> i32 { 9 }");
+    dev.backspace();
+    assert_eq!(dev.edit_lines.len(), 3);
+    assert_eq!(dev.edit_lines[0], "pub fn alpha() -> i32 { 9 }");
+
+    let hit = dev.find_next("gamma");
+    assert_eq!(hit, Some(2));
+    assert_eq!(dev.cursor_line, 2);
+}

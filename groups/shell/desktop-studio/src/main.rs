@@ -2,12 +2,14 @@
 
 use std::path::PathBuf;
 
-use desktop_studio::{export_deliverables_bundle, run_interactive_with_args, run_smoke_session};
+use desktop_studio::{
+    export_deliverables_bundle, run_interactive_with_options, run_smoke_session,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        if let Err(err) = run_interactive_with_args(None, None) {
+        if let Err(err) = run_interactive_with_options(None, None, false) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }
@@ -18,6 +20,7 @@ fn main() {
     let mut level_path: Option<PathBuf> = None;
     let mut obj_path: Option<PathBuf> = None;
     let mut deliverables_dir: Option<PathBuf> = None;
+    let mut start_playtest = false;
     let mut corrupt = false;
     let mut i = 0;
     while i < args.len() {
@@ -60,12 +63,15 @@ fn main() {
                     }
                 }
             }
+            "--play" => {
+                start_playtest = true;
+            }
             "--corrupt-studio" => {
                 corrupt = true;
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--play] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -91,7 +97,9 @@ fn main() {
     }
 
     if smoke_frames.is_none() && !corrupt {
-        if let Err(err) = run_interactive_with_args(level_path.as_deref(), obj_path.as_deref()) {
+        if let Err(err) =
+            run_interactive_with_options(level_path.as_deref(), obj_path.as_deref(), start_playtest)
+        {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }
