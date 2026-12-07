@@ -16,7 +16,10 @@ use adaptive_geom::{
 };
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use live_link::WinmmAudioOut;
-use live_link::{export_binary_stl_bytes, export_glb_bytes, export_parametric_step_ap214};
+use live_link::{
+    export_binary_stl_bytes, export_glb_textured_bytes, export_parametric_step_ap214,
+    export_rgba_png_bytes, import_glb_mesh_bytes,
+};
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
 };
@@ -136,6 +139,9 @@ pub struct DesktopStudioApp {
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
     pub pie_audio_trigger: Option<u8>,
+    pub hero_anim_playing: bool,
+    pub hero_anim_phase: f32,
+    pub hero_mesh_active: bool,
     next_entity_id: u64,
     pub last_level_status: String,
     pub last_step_export_path: Option<PathBuf>,
@@ -242,6 +248,9 @@ impl DesktopStudioApp {
             drag_sculpt_undo_pushed: false,
             playtest: None,
             pie_audio_trigger: None,
+            hero_anim_playing: false,
+            hero_anim_phase: 0.0,
+            hero_mesh_active: false,
             next_entity_id: 1,
             last_level_status: String::new(),
             last_step_export_path: None,
@@ -817,6 +826,7 @@ impl DesktopStudioApp {
         self.active_instanced_scene = None;
         self.imported_dag = None;
         self.imported_focus = None;
+        self.hero_mesh_active = false;
         self.vis_scene_source = VisBufferSceneSource::Terrain;
         self.last_gpu_cut_stats = None;
         if let Some(ref mut vis) = self.gpu_vis {
@@ -858,16 +868,12 @@ impl DesktopStudioApp {
         Ok(level)
     }
 
-    /// Loads a Wavefront `.obj` mesh from disk directly into the Studio GPU VisBuffer (`AG-7`/`AG-8`).
-    pub fn load_obj_from_path(&mut self, path: &Path) -> Result<(), String> {
-        let mesh = SourceMesh::from_obj_path(path)?;
-        let tri_count = mesh.indices.len();
-        let dag = ClusterDag::build(&mesh);
+    fn activate_imported_dag(&mut self, dag: ClusterDag, hero_active: bool, status: String) {
         let focus = compute_dag_focus(&dag);
-
         self.active_instanced_scene = None;
         self.imported_focus = Some(focus);
         self.vis_scene_source = VisBufferSceneSource::ImportedMesh;
+        self.hero_mesh_active = hero_active;
         self.sculpt_mode = false;
         if self.placement_tool == PlacementTool::Sculpt {
             self.placement_tool = PlacementTool::Orbit;
@@ -879,12 +885,56 @@ impl DesktopStudioApp {
         self.imported_dag = Some(dag);
         let view = self.compute_camera_view();
         self.last_cut = self.dag().select_cut(&view, &self.cut_config);
+        self.mode_status = status;
+    }
+
+    /// Loads a Wavefront `.obj` mesh from disk directly into the Studio GPU VisBuffer (`AG-7`/`AG-8`).
+    pub fn load_obj_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let mesh = SourceMesh::from_obj_path(path)?;
+        let tri_count = mesh.indices.len();
+        let dag = ClusterDag::build(&mesh);
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("mesh.obj");
-        self.mode_status = format!("obj {fname} ({tri_count} tris)");
+        self.activate_imported_dag(dag, false, format!("obj {fname} ({tri_count} tris)"));
         Ok(())
+    }
+
+    /// Imports a binary glTF 2.0 (`.glb`) mesh directly into the Studio GPU VisBuffer (`4.3`).
+    pub fn load_glb_from_path(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read GLB {}: {e}", path.display()))?;
+        let decoded = import_glb_mesh_bytes(&bytes)?;
+        let tri_count = decoded.indices.len();
+        let mesh = SourceMesh {
+            positions: decoded.positions,
+            normals: decoded.normals,
+            colors: decoded.colors,
+            indices: decoded.indices,
+            is_foliage: false,
+        };
+        let dag = ClusterDag::build(&mesh);
+        self.activate_imported_dag(
+            dag,
+            false,
+            format!("glb {} ({tri_count} tris)", decoded.name),
+        );
+        Ok(tri_count)
+    }
+
+    /// Uploads the stylized hero rig colored by `TexturePaintCanvas` into the Studio VisBuffer.
+    pub fn load_hero_mesh_to_visbuffer(&mut self) -> Result<usize, String> {
+        let (mesh, _) =
+            build_dcc_hero_mesh(&self.workspace.interactive.paint, self.hero_anim_phase);
+        let tri_count = mesh.indices.len();
+        let dag = ClusterDag::build(&mesh);
+        self.activate_imported_dag(
+            dag,
+            true,
+            format!("hero -> 3D ({tri_count} tris)"),
+        );
+        Ok(tri_count)
     }
 
     /// Tessellates the active CAD parametric solid and uploads its `ClusterDag` into the GPU VisBuffer.
@@ -898,26 +948,14 @@ impl DesktopStudioApp {
         let mesh = SourceMesh::parametric_solid(kind, cad.dims_m, cad.fillet_r_m, 6)?;
         let tri_count = mesh.indices.len();
         cad.last_tri_count = tri_count;
-        let solid_name = cad.solid_name();
+        let solid_name = cad.solid_name().to_string();
 
         let dag = ClusterDag::build(&mesh);
-        let focus = compute_dag_focus(&dag);
-
-        self.active_instanced_scene = None;
-        self.imported_focus = Some(focus);
-        self.vis_scene_source = VisBufferSceneSource::ImportedMesh;
-        self.sculpt_mode = false;
-        if self.placement_tool == PlacementTool::Sculpt {
-            self.placement_tool = PlacementTool::Orbit;
-        }
-        self.last_gpu_cut_stats = None;
-        if let Some(ref mut vis) = self.gpu_vis {
-            vis.upload_scene(&dag, Some(&self.gi_grid));
-        }
-        self.imported_dag = Some(dag);
-        let view = self.compute_camera_view();
-        self.last_cut = self.dag().select_cut(&view, &self.cut_config);
-        self.mode_status = format!("cad {solid_name} -> GPU ({tri_count} tris)");
+        self.activate_imported_dag(
+            dag,
+            false,
+            format!("cad {solid_name} -> GPU ({tri_count} tris)"),
+        );
         Ok(())
     }
 
@@ -931,6 +969,7 @@ impl DesktopStudioApp {
         self.imported_dag = None;
         self.imported_focus = Some(focus);
         self.vis_scene_source = VisBufferSceneSource::ImportedMesh;
+        self.hero_mesh_active = false;
         self.sculpt_mode = false;
         if self.placement_tool == PlacementTool::Sculpt {
             self.placement_tool = PlacementTool::Orbit;
@@ -944,6 +983,7 @@ impl DesktopStudioApp {
         self.active_instanced_scene = None;
         self.imported_dag = None;
         self.imported_focus = None;
+        self.hero_mesh_active = false;
         self.last_gpu_cut_stats = None;
         if let Some(ref mut vis) = self.gpu_vis {
             vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
@@ -1130,71 +1170,25 @@ impl DesktopStudioApp {
         Ok((out_path, byte_len))
     }
 
-    /// Exports a procedural stylized hero character rig assembly as binary glTF 2.0 (`.glb`).
+    /// Exports a procedural stylized hero character rig assembly as binary glTF 2.0 (`.glb`),
+    /// embedding the live painted `TexturePaintCanvas` albedo PNG texture.
     pub fn export_dcc_hero_glb(&mut self, out_path: &Path) -> Result<usize, String> {
-        let mut combined_pos = Vec::new();
-        let mut combined_norm = Vec::new();
-        let mut combined_col = Vec::new();
-        let mut combined_idx = Vec::new();
-
-        let mut push_part = |mesh: SourceMesh, offset: [f32; 3], scale: [f32; 3], tint: [f32; 3]| {
-            let base = combined_pos.len() as u32;
-            for p in mesh.positions {
-                combined_pos.push([
-                    p[0] * scale[0] + offset[0],
-                    p[1] * scale[1] + offset[1],
-                    p[2] * scale[2] + offset[2],
-                ]);
-            }
-            combined_norm.extend_from_slice(&mesh.normals);
-            for _ in 0..mesh.normals.len() {
-                combined_col.push(tint);
-            }
-            for &[a, b, c] in &mesh.indices {
-                combined_idx.push([base + a, base + b, base + c]);
-            }
-        };
-
-        // Torso
-        push_part(
-            SourceMesh::icosphere(2, 0.35),
-            [0.0, 0.95, 0.0],
-            [1.0, 1.35, 0.72],
-            [0.24, 0.56, 0.92],
-        );
-        // Helmet / head
-        push_part(
-            SourceMesh::icosphere(2, 0.22),
-            [0.0, 1.62, 0.0],
-            [1.0, 1.0, 1.0],
-            [0.88, 0.92, 0.96],
-        );
-        // Shoulders armor bracket
-        if let Ok(bracket) = SourceMesh::parametric_solid(
-            ParametricSolidKind::FilletedBracket,
-            [0.78, 0.16, 0.26],
-            0.03,
-            4,
-        ) {
-            push_part(bracket, [0.0, 1.24, 0.0], [1.0, 1.0, 1.0], [0.92, 0.52, 0.18]);
+        let paint = &self.workspace.interactive.paint;
+        let (mesh, uvs) = build_dcc_hero_mesh(paint, self.hero_anim_phase);
+        let mut raw_rgba = Vec::with_capacity(paint.pixels.len() * 4);
+        for px in &paint.pixels {
+            raw_rgba.extend_from_slice(px);
         }
-        // Left/Right legs
-        if let Ok(leg_r) = SourceMesh::parametric_solid(
-            ParametricSolidKind::ChamferedBlock,
-            [0.20, 0.72, 0.22],
-            0.02,
-            2,
-        ) {
-            push_part(leg_r.clone(), [0.16, 0.36, 0.0], [1.0, 1.0, 1.0], [0.16, 0.20, 0.28]);
-            push_part(leg_r, [-0.16, 0.36, 0.0], [1.0, 1.0, 1.0], [0.16, 0.20, 0.28]);
-        }
-
-        let glb = export_glb_bytes(
+        let png = export_rgba_png_bytes(paint.width as u32, paint.height as u32, &raw_rgba)?;
+        let tri_count = mesh.indices.len();
+        let glb = export_glb_textured_bytes(
             "hero_character",
-            &combined_pos,
-            &combined_norm,
-            &combined_col,
-            &combined_idx,
+            &mesh.positions,
+            &mesh.normals,
+            &mesh.colors,
+            &uvs,
+            &mesh.indices,
+            Some(&png),
         )?;
         let len = glb.len();
         if let Some(parent) = out_path.parent()
@@ -1206,8 +1200,8 @@ impl DesktopStudioApp {
         std::fs::write(out_path, &glb)
             .map_err(|e| format!("failed to write GLB {}: {e}", out_path.display()))?;
         let mut meta = std::collections::BTreeMap::new();
-        meta.insert("format".into(), "glb_2_0".into());
-        meta.insert("tris".into(), combined_idx.len().to_string());
+        meta.insert("format".into(), "glb_2_0_textured".into());
+        meta.insert("tris".into(), tri_count.to_string());
         self.workspace.context.doc.db.upsert(
             "dcc://hero/character_rig.glb",
             asset_db::AssetKind::Mesh,
@@ -1283,6 +1277,9 @@ impl DesktopStudioApp {
                     .commit_to_asset_db(&mut self.workspace.context.doc.db);
                 self.workspace.context.selected_uri =
                     Some("textures://hero/painted_albedo.png".to_string());
+                if self.hero_mesh_active {
+                    let _ = self.load_hero_mesh_to_visbuffer();
+                }
                 self.mode_status = format!("paint stroke -> v{ver}");
             }
             ModeUiAction::ImagePaintDrag { u, v } => {
@@ -1293,6 +1290,9 @@ impl DesktopStudioApp {
                     .interactive
                     .paint
                     .commit_to_asset_db(&mut self.workspace.context.doc.db);
+                if self.hero_mesh_active {
+                    let _ = self.load_hero_mesh_to_visbuffer();
+                }
                 self.mode_status = format!("paint dab -> v{ver}");
             }
             ModeUiAction::ImageCycleColor => {
@@ -1306,6 +1306,9 @@ impl DesktopStudioApp {
                         .interactive
                         .paint
                         .commit_to_asset_db(&mut self.workspace.context.doc.db);
+                    if self.hero_mesh_active {
+                        let _ = self.load_hero_mesh_to_visbuffer();
+                    }
                     self.mode_status = format!("paint undo -> v{ver}");
                 }
             }
@@ -1316,6 +1319,9 @@ impl DesktopStudioApp {
                         .interactive
                         .paint
                         .commit_to_asset_db(&mut self.workspace.context.doc.db);
+                    if self.hero_mesh_active {
+                        let _ = self.load_hero_mesh_to_visbuffer();
+                    }
                     self.mode_status = format!("paint redo -> v{ver}");
                 }
             }
@@ -1346,6 +1352,9 @@ impl DesktopStudioApp {
             }
             ModeUiAction::ImageExportPng => {
                 let _ = self.export_image_png_to_scratch()?;
+            }
+            ModeUiAction::ImageApplyToHero3d => {
+                let _ = self.load_hero_mesh_to_visbuffer()?;
             }
             ModeUiAction::DevScanWorkspace => {
                 let _ = self.scan_dev_workspace()?;
@@ -1391,6 +1400,19 @@ impl DesktopStudioApp {
                     if !dev.files.is_empty() {
                         let next = (dev.selected_file_idx + 1) % dev.files.len();
                         dev.select_file(next, &forge_root);
+                    }
+                }
+            }
+            ModeUiAction::DevJumpError => {
+                let Some((forge_root, _)) = resolve_forge_and_repo_roots() else {
+                    return Err("could not locate projects/forge root for error jump".to_string());
+                };
+                match self.workspace.interactive.dev.jump_to_first_error(&forge_root) {
+                    Ok((path, line, col)) => {
+                        self.mode_status = format!("jump {path}:{line}:{col}");
+                    }
+                    Err(msg) => {
+                        self.mode_status = msg;
                     }
                 }
             }
@@ -1885,7 +1907,14 @@ impl DesktopStudioApp {
                         .interactive
                         .paint
                         .commit_to_asset_db(&mut self.workspace.context.doc.db);
+                    if self.hero_mesh_active {
+                        let _ = self.load_hero_mesh_to_visbuffer();
+                    }
                     self.mode_status = format!("paint undo -> v{ver}");
+                } else if self.active_studio == StudioId::DevSelfHost
+                    && self.workspace.interactive.dev.undo_edit()
+                {
+                    self.mode_status = "dev edit undo".to_string();
                 } else {
                     let _ = self.undo();
                 }
@@ -1899,7 +1928,14 @@ impl DesktopStudioApp {
                         .interactive
                         .paint
                         .commit_to_asset_db(&mut self.workspace.context.doc.db);
+                    if self.hero_mesh_active {
+                        let _ = self.load_hero_mesh_to_visbuffer();
+                    }
                     self.mode_status = format!("paint redo -> v{ver}");
+                } else if self.active_studio == StudioId::DevSelfHost
+                    && self.workspace.interactive.dev.redo_edit()
+                {
+                    self.mode_status = "dev edit redo".to_string();
                 } else {
                     let _ = self.redo();
                 }
@@ -2081,6 +2117,22 @@ impl DesktopStudioApp {
                     self.execute_mode_ui_action(ModeUiAction::DevSaveFile)?;
                 }
             }
+            HostEvent::DevJumpError => {
+                if self.active_studio == StudioId::DevSelfHost {
+                    self.execute_mode_ui_action(ModeUiAction::DevJumpError)?;
+                }
+            }
+            HostEvent::ToggleHeroAnim => {
+                self.hero_anim_playing = !self.hero_anim_playing;
+                if self.hero_anim_playing && !self.hero_mesh_active {
+                    let _ = self.load_hero_mesh_to_visbuffer()?;
+                }
+                self.mode_status = if self.hero_anim_playing {
+                    "hero anim playing".to_string()
+                } else {
+                    "hero anim paused".to_string()
+                };
+            }
         }
         Ok(true)
     }
@@ -2118,6 +2170,16 @@ impl DesktopStudioApp {
         }
         if self.workspace.interactive.media.playing {
             self.workspace.interactive.media.advance(1.0 / 60.0);
+        }
+        if self.hero_anim_playing && self.hero_mesh_active && !self.paused {
+            self.hero_anim_phase += 0.14;
+            let (mesh, _) =
+                build_dcc_hero_mesh(&self.workspace.interactive.paint, self.hero_anim_phase);
+            let dag = ClusterDag::build(&mesh);
+            if let Some(ref mut vis) = self.gpu_vis {
+                vis.upload_scene(&dag, Some(&self.gi_grid));
+            }
+            self.imported_dag = Some(dag);
         }
         self.frame_index += 1;
 
@@ -2521,13 +2583,14 @@ pub fn run_interactive_with_args(
     level_path: Option<&Path>,
     obj_path: Option<&Path>,
 ) -> Result<(), String> {
-    run_interactive_with_options(level_path, obj_path, false)
+    run_interactive_with_options(level_path, obj_path, None, false)
 }
 
-/// Opens the interactive `1280 x 720` Broadsword Studio window with optional `.bslevel`, `.obj`, and auto-PIE `--play`.
+/// Opens the interactive `1280 x 720` Broadsword Studio window with optional `.bslevel`, `.obj`, `.glb`, and auto-PIE `--play`.
 pub fn run_interactive_with_options(
     level_path: Option<&Path>,
     obj_path: Option<&Path>,
+    glb_path: Option<&Path>,
     start_playtest: bool,
 ) -> Result<(), String> {
     let mut window = Win32Window::open(
@@ -2542,6 +2605,9 @@ pub fn run_interactive_with_options(
     }
     if let Some(p) = obj_path {
         app.load_obj_from_path(p)?;
+    }
+    if let Some(p) = glb_path {
+        let _ = app.load_glb_from_path(p)?;
     }
     if start_playtest {
         let _ = app.toggle_playtest();
@@ -2616,6 +2682,140 @@ pub fn synthesize_pie_chime_pcm16(kind: u8, sample_rate: u32) -> Vec<i16> {
     out
 }
 
+/// Builds the articulated procedural hero mesh + UVs, sampling painted strokes onto torso & armor.
+fn build_dcc_hero_mesh(
+    paint: &studio_shell::interactive::TexturePaintCanvas,
+    anim_phase: f32,
+) -> (SourceMesh, Vec<[f32; 2]>) {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    let bob = (anim_phase * 2.0).sin().abs() * 0.04;
+    let stride = anim_phase.sin() * 0.22;
+    let arm_swing = anim_phase.sin() * 0.18;
+    let use_paint = paint.stroke_count > 0;
+
+    let mut push_part =
+        |mesh: SourceMesh, offset: [f32; 3], scale: [f32; 3], tint: [f32; 3], textured: bool| {
+            let base = positions.len() as u32;
+            for p in mesh.positions {
+                let wp = [
+                    p[0] * scale[0] + offset[0],
+                    p[1] * scale[1] + offset[1],
+                    p[2] * scale[2] + offset[2],
+                ];
+                let u = ((wp[0] + 0.55) / 1.10).clamp(0.0, 1.0);
+                let v = (1.0 - (wp[1] / 1.85)).clamp(0.0, 1.0);
+                let col = if textured && use_paint {
+                    let s = paint.sample_rgb_f32(u, v);
+                    [
+                        tint[0] * 0.25 + s[0] * 0.75,
+                        tint[1] * 0.25 + s[1] * 0.75,
+                        tint[2] * 0.25 + s[2] * 0.75,
+                    ]
+                } else {
+                    tint
+                };
+                positions.push(wp);
+                uvs.push([u, v]);
+                colors.push(col);
+            }
+            normals.extend_from_slice(&mesh.normals);
+            for &[a, b, c] in &mesh.indices {
+                indices.push([base + a, base + b, base + c]);
+            }
+        };
+
+    // Torso & helmet
+    push_part(
+        SourceMesh::icosphere(2, 0.35),
+        [0.0, 0.95 + bob, 0.0],
+        [1.0, 1.35, 0.72],
+        [0.24, 0.56, 0.92],
+        true,
+    );
+    push_part(
+        SourceMesh::icosphere(2, 0.22),
+        [0.0, 1.62 + bob, 0.0],
+        [1.0, 1.0, 1.0],
+        [0.88, 0.92, 0.96],
+        false,
+    );
+    // Shoulder armor bracket
+    if let Ok(bracket) = SourceMesh::parametric_solid(
+        ParametricSolidKind::FilletedBracket,
+        [0.78, 0.16, 0.26],
+        0.03,
+        4,
+    ) {
+        push_part(
+            bracket,
+            [0.0, 1.24 + bob, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.92, 0.52, 0.18],
+            true,
+        );
+    }
+    // Articulated arms (swing opposite legs)
+    if let Ok(arm) = SourceMesh::parametric_solid(
+        ParametricSolidKind::ChamferedBlock,
+        [0.16, 0.54, 0.16],
+        0.02,
+        2,
+    ) {
+        push_part(
+            arm.clone(),
+            [0.44, 0.94 + bob, -arm_swing],
+            [1.0, 1.0, 1.0],
+            [0.72, 0.78, 0.86],
+            true,
+        );
+        push_part(
+            arm,
+            [-0.44, 0.94 + bob, arm_swing],
+            [1.0, 1.0, 1.0],
+            [0.72, 0.78, 0.86],
+            true,
+        );
+    }
+    // Articulated legs
+    if let Ok(leg) = SourceMesh::parametric_solid(
+        ParametricSolidKind::ChamferedBlock,
+        [0.20, 0.72, 0.22],
+        0.02,
+        2,
+    ) {
+        push_part(
+            leg.clone(),
+            [0.16, 0.36 + bob * 0.5, stride],
+            [1.0, 1.0, 1.0],
+            [0.16, 0.20, 0.28],
+            false,
+        );
+        push_part(
+            leg,
+            [-0.16, 0.36 + bob * 0.5, -stride],
+            [1.0, 1.0, 1.0],
+            [0.16, 0.20, 0.28],
+            false,
+        );
+    }
+
+    (
+        SourceMesh {
+            positions,
+            normals,
+            colors,
+            indices,
+            is_foliage: false,
+        },
+        uvs,
+    )
+}
+
 fn write_scratch_bytes(filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     let out_path = resolve_scratch_file(filename);
     if let Some(parent) = out_path.parent() {
@@ -2655,11 +2855,7 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
             .map_err(|e| format!("failed to create deliverables dir {}: {e}", d.display()))?;
     }
 
-    // 4.3 DCC: stylized hero character rig binary glTF 2.0
-    app.select_studio(StudioId::Dcc);
-    let glb_len = app.export_dcc_hero_glb(&dcc_dir.join("hero_character.glb"))?;
-
-    // 4.4 Image/Texture: painted hero albedo PNG
+    // 4.4 Image/Texture: painted hero albedo PNG (authored first so 4.3 GLB embeds it)
     app.select_studio(StudioId::ImageTexture);
     app.workspace.interactive.paint.begin_stroke();
     app.workspace.interactive.paint.paint_dab(0.42, 0.48);
@@ -2672,6 +2868,10 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
         .paint
         .export_png_and_publish(&mut app.workspace.context.doc.db)?;
     std::fs::write(img_dir.join("hero_albedo.png"), &png_bytes).map_err(|e| e.to_string())?;
+
+    // 4.3 DCC: stylized hero character rig binary glTF 2.0 with embedded painted albedo
+    app.select_studio(StudioId::Dcc);
+    let glb_len = app.export_dcc_hero_glb(&dcc_dir.join("hero_character.glb"))?;
 
     // 4.5 CAD: STEP AP214 + binary STL
     app.select_studio(StudioId::Cad);

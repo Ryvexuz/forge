@@ -464,3 +464,50 @@ fn dev_workspace_2d_cursor_midline_edit_and_search() {
     assert_eq!(hit, Some(2));
     assert_eq!(dev.cursor_line, 2);
 }
+
+#[test]
+fn dev_workspace_undo_redo_and_rustc_error_jump() {
+    use studio_shell::interactive::DevWorkspaceState;
+
+    let mut ws = StudioWorkspace::default();
+    let dev = &mut ws.interactive.dev;
+    dev.edit_lines = vec!["fn ok() {}".to_string()];
+    dev.toggle_editing();
+    dev.cursor_end();
+    dev.insert_char('!');
+    dev.insert_char('?');
+    assert_eq!(dev.edit_lines[0], "fn ok() {}!?");
+    assert!(dev.undo_edit());
+    assert_eq!(dev.edit_lines[0], "fn ok() {}!");
+    assert!(dev.undo_edit());
+    assert_eq!(dev.edit_lines[0], "fn ok() {}");
+    assert!(dev.redo_edit());
+    assert_eq!(dev.edit_lines[0], "fn ok() {}!");
+
+    let parsed_win = DevWorkspaceState::parse_rustc_error_location(&[
+        "error[E0425]: cannot find value".to_string(),
+        r"   --> C:\Users\demo\projects\forge\core\live-link\src\lib.rs:5:3".to_string(),
+    ]);
+    assert_eq!(
+        parsed_win,
+        Some((
+            "C:/Users/demo/projects/forge/core/live-link/src/lib.rs".to_string(),
+            5,
+            3
+        ))
+    );
+
+    let forge_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("..");
+    dev.scan_workspace(&forge_root).expect("scan forge");
+    dev.last_output_lines = vec!["  --> core/live-link/src/lib.rs:5:3".to_string()];
+    let (jumped_file, line, col) = dev
+        .jump_to_first_error(&forge_root)
+        .expect("jump to diagnostic");
+    assert_eq!(jumped_file, "core/live-link/src/lib.rs");
+    assert_eq!((line, col), (5, 3));
+    assert_eq!(dev.cursor_line, 4);
+    assert_eq!(dev.cursor_col, 2);
+}

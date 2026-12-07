@@ -49,12 +49,14 @@ pub enum ModeUiAction {
     ImageToggleEraser,
     ImageCommitAssetDb,
     ImageExportPng,
+    ImageApplyToHero3d,
     // Dev
     DevScanWorkspace,
     DevPrevCrate,
     DevNextCrate,
     DevPrevFile,
     DevNextFile,
+    DevJumpError,
     DevRunCheck,
     DevRunTest,
     DevToggleEdit,
@@ -126,11 +128,13 @@ pub const IMG_RAD_DEC_BTN: UiRect = UiRect::new(170, 198, 32, 20);
 pub const IMG_RAD_INC_BTN: UiRect = UiRect::new(206, 198, 32, 20);
 pub const IMG_COMMIT_BTN: UiRect = UiRect::new(170, 224, 66, 22);
 pub const IMG_EXPORT_PNG_BTN: UiRect = UiRect::new(242, 224, 68, 22);
+pub const IMG_VIEW_HERO_BTN: UiRect = UiRect::new(170, 250, 140, 22);
 
 // Dev rects
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
 pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
+pub const DEV_JMP_ERR_BTN: UiRect = UiRect::new(210, 166, 40, 20);
 pub const DEV_FILE_PREV_BTN: UiRect = UiRect::new(254, 166, 26, 20);
 pub const DEV_FILE_NEXT_BTN: UiRect = UiRect::new(284, 166, 26, 20);
 pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 38, 20);
@@ -268,6 +272,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::ImageCommitAssetDb)
             } else if IMG_EXPORT_PNG_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageExportPng)
+            } else if IMG_VIEW_HERO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageApplyToHero3d)
             } else {
                 None
             }
@@ -279,6 +285,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::DevNextCrate)
             } else if DEV_SCAN_BTN.contains(x, y) {
                 Some(ModeUiAction::DevScanWorkspace)
+            } else if DEV_JMP_ERR_BTN.contains(x, y) {
+                Some(ModeUiAction::DevJumpError)
             } else if DEV_FILE_PREV_BTN.contains(x, y) {
                 Some(ModeUiAction::DevPrevFile)
             } else if DEV_FILE_NEXT_BTN.contains(x, y) {
@@ -614,38 +622,32 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     );
     draw_button(fb, IMG_COMMIT_BTN, "DB", accent, false);
     draw_button(fb, IMG_EXPORT_PNG_BTN, "PNG", rgb(98, 218, 164), true);
+    draw_button(fb, IMG_VIEW_HERO_BTN, "APPLY -> 3D", accent, true);
 
     fb.draw_text(
-        170,
-        252,
+        32,
+        280,
         1,
-        &format!("STROKES: {}", paint.stroke_count),
+        &format!("STROKES: {} | PNG: {} B", paint.stroke_count, paint.last_png_bytes),
         rgb(220, 228, 244),
     );
     fb.draw_text(
-        170,
-        266,
-        1,
-        &format!("PNG: {} B", paint.last_png_bytes),
-        rgb(174, 186, 210),
-    );
-    fb.draw_text(
         32,
-        286,
+        296,
         1,
         "URI: textures://hero/painted_albedo.png",
         rgb(194, 206, 228),
     );
     fb.draw_text(
         32,
-        304,
+        312,
         1,
-        "LMB DRAG IN CANVAS TO PAINT",
+        "LMB DRAG TO PAINT | N:ANIM HERO",
         rgb(154, 170, 198),
     );
     fb.draw_text(
         32,
-        322,
+        328,
         1,
         &truncate(view.mode_status, 44),
         rgb(142, 222, 168),
@@ -679,9 +681,10 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         172,
         1,
-        &format!("FILE: {}", truncate(file_name, 28)),
+        &format!("FILE: {}", truncate(file_name, 22)),
         rgb(200, 216, 238),
     );
+    draw_button(fb, DEV_JMP_ERR_BTN, "JMP", rgb(242, 140, 108), !dev.last_output_lines.is_empty());
     draw_button(fb, DEV_FILE_PREV_BTN, "<", accent, false);
     draw_button(fb, DEV_FILE_NEXT_BTN, ">", accent, false);
 

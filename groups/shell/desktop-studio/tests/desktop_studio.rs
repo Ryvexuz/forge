@@ -1037,3 +1037,95 @@ fn media_mp4_exporter_muxes_video_and_audio_with_ftyp_header() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn hero_glb_textured_roundtrip_live_paint_3d_anim_and_dev_error_jump() {
+    use desktop_studio::modes_ui::{
+        DEV_JMP_ERR_BTN, IMG_CANVAS_RECT, IMG_VIEW_HERO_BTN, hit_test_mode_ui,
+    };
+    use live_link::import_glb_mesh_bytes;
+    use studio_shell::StudioId;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.7;
+
+    // 1. Activate hero mesh via Image APPLY -> 3D and verify live paint stroke updates 3D viewport pixels
+    app.select_studio(StudioId::ImageTexture);
+    let act_apply = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_VIEW_HERO_BTN.x + 10,
+        IMG_VIEW_HERO_BTN.y + 8,
+        false,
+    )
+    .expect("hit IMG_VIEW_HERO_BTN");
+    app.execute_mode_ui_action(act_apply).unwrap();
+    assert!(app.hero_mesh_active);
+
+    let h_pre_paint = app.step_and_render().unwrap();
+    let act_paint = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_CANVAS_RECT.x + IMG_CANVAS_RECT.w / 2,
+        IMG_CANVAS_RECT.y + IMG_CANVAS_RECT.h / 2,
+        false,
+    )
+    .expect("hit IMG_CANVAS_RECT");
+    app.execute_mode_ui_action(act_paint).unwrap();
+    let h_post_paint = app.step_and_render().unwrap();
+    assert_ne!(h_pre_paint, h_post_paint, "live paint stroke must update 3D hero");
+
+    // 2. Export textured hero GLB, decode via pure-std importer, and reload via --glb path
+    let out_dir = std::env::temp_dir().join(format!("bs-glb-rt-{}", std::process::id()));
+    let glb_path = out_dir.join("hero_painted.glb");
+    let _ = app.export_dcc_hero_glb(&glb_path).expect("export textured hero GLB");
+    let glb_bytes = std::fs::read(&glb_path).unwrap();
+    let glb_str = String::from_utf8_lossy(&glb_bytes);
+    assert!(glb_str.contains("\"baseColorTexture\""));
+    assert!(glb_str.contains("\"image/png\""));
+
+    let decoded = import_glb_mesh_bytes(&glb_bytes).expect("import exported hero GLB");
+    assert!(!decoded.positions.is_empty());
+    assert_eq!(decoded.positions.len(), decoded.colors.len());
+
+    // 3. Toggle articulated hero animation and verify phase advance + distinct hashes
+    app.paused = false;
+    app.handle_event(HostEvent::ToggleHeroAnim).unwrap();
+    assert!(app.hero_anim_playing);
+    let h_anim0 = app.step_and_render().unwrap();
+    let h_anim1 = app.step_and_render().unwrap();
+    assert!(app.hero_anim_phase > 0.2);
+    assert_ne!(h_anim0, h_anim1);
+
+    let tris = app.load_glb_from_path(&glb_path).expect("load_glb_from_path");
+    assert_eq!(tris, decoded.indices.len());
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    // 4. Verify DevSelfHost HostEvent::Undo/Redo and ModeUiAction::DevJumpError
+    app.select_studio(StudioId::DevSelfHost);
+    app.handle_event(HostEvent::SelectStudio(StudioId::DevSelfHost))
+        .unwrap();
+    let initial_line0 = app.workspace.interactive.dev.edit_lines[0].clone();
+    app.workspace.interactive.dev.toggle_editing();
+    app.handle_event(HostEvent::TextChar('Z')).unwrap();
+    assert_ne!(app.workspace.interactive.dev.edit_lines[0], initial_line0);
+    app.handle_event(HostEvent::Undo).unwrap();
+    assert_eq!(app.workspace.interactive.dev.edit_lines[0], initial_line0);
+    app.handle_event(HostEvent::Redo).unwrap();
+    assert_ne!(app.workspace.interactive.dev.edit_lines[0], initial_line0);
+
+    app.workspace.interactive.dev.last_output_lines =
+        vec!["  --> core/live-link/src/lib.rs:5:3".to_string()];
+    let act_jmp = hit_test_mode_ui(
+        StudioId::DevSelfHost,
+        DEV_JMP_ERR_BTN.x + 8,
+        DEV_JMP_ERR_BTN.y + 8,
+        false,
+    )
+    .expect("hit DEV_JMP_ERR_BTN");
+    app.execute_mode_ui_action(act_jmp).unwrap();
+    let dev = &app.workspace.interactive.dev;
+    assert_eq!(dev.crates[dev.selected_crate_idx], "core/live-link");
+    assert_eq!(dev.files[dev.selected_file_idx], "src/lib.rs");
+    assert_eq!((dev.cursor_line, dev.cursor_col), (4, 2));
+    assert_eq!(app.workspace.context.core_copies, 0);
+}

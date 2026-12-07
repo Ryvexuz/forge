@@ -357,6 +357,18 @@ impl TexturePaintCanvas {
         self.eraser = !self.eraser;
     }
 
+    pub fn sample_rgb_f32(&self, u: f32, v: f32) -> [f32; 3] {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return [0.75, 0.78, 0.82];
+        }
+        let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.5 };
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 };
+        let px = ((u * (self.width - 1) as f32).round() as usize).min(self.width - 1);
+        let py = ((v * (self.height - 1) as f32).round() as usize).min(self.height - 1);
+        let [r, g, b, _] = self.pixels[py * self.width + px];
+        [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0]
+    }
+
     pub fn export_png_and_publish(&mut self, db: &mut AssetDb) -> Result<Vec<u8>, String> {
         let mut raw = Vec::with_capacity(self.pixels.len() * 4);
         for px in &self.pixels {
@@ -420,6 +432,8 @@ pub struct DevWorkspaceState {
     pub last_command: String,
     pub last_exit_code: Option<i32>,
     pub last_output_lines: Vec<String>,
+    pub edit_undo_stack: Vec<(Vec<String>, usize, usize)>,
+    pub edit_redo_stack: Vec<(Vec<String>, usize, usize)>,
 }
 
 impl DevWorkspaceState {
@@ -517,6 +531,8 @@ impl DevWorkspaceState {
         self.cursor_line = 0;
         self.cursor_col = 0;
         self.last_match_line = None;
+        self.edit_undo_stack.clear();
+        self.edit_redo_stack.clear();
         let full_path = forge_root.join(rel_crate).join(rel_file);
         match fs::read_to_string(&full_path) {
             Ok(content) => {
@@ -645,6 +661,48 @@ impl DevWorkspaceState {
         }
     }
 
+    fn push_edit_undo(&mut self) {
+        const MAX_UNDO: usize = 64;
+        if self.edit_undo_stack.len() >= MAX_UNDO {
+            self.edit_undo_stack.remove(0);
+        }
+        self.edit_undo_stack
+            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
+        self.edit_redo_stack.clear();
+    }
+
+    pub fn undo_edit(&mut self) -> bool {
+        let Some((lines, cl, cc)) = self.edit_undo_stack.pop() else {
+            return false;
+        };
+        self.edit_redo_stack
+            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
+        self.edit_lines = lines;
+        self.cursor_line = cl;
+        self.cursor_col = cc;
+        self.clamp_cursor();
+        self.dirty = true;
+        self.show_output = false;
+        self.refresh_preview();
+        true
+    }
+
+    pub fn redo_edit(&mut self) -> bool {
+        let Some((lines, cl, cc)) = self.edit_redo_stack.pop() else {
+            return false;
+        };
+        self.edit_undo_stack
+            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
+        self.edit_lines = lines;
+        self.cursor_line = cl;
+        self.cursor_col = cc;
+        self.clamp_cursor();
+        self.dirty = true;
+        self.show_output = false;
+        self.refresh_preview();
+        true
+    }
+
     pub fn insert_char(&mut self, ch: char) {
         if !ch.is_ascii() || ch.is_ascii_control() {
             return;
@@ -655,6 +713,7 @@ impl DevWorkspaceState {
             self.cursor_col = 0;
         }
         self.clamp_cursor();
+        self.push_edit_undo();
         let line = &mut self.edit_lines[self.cursor_line];
         line.insert(self.cursor_col, ch);
         self.cursor_col += ch.len_utf8();
@@ -667,6 +726,10 @@ impl DevWorkspaceState {
             return;
         }
         self.clamp_cursor();
+        if self.cursor_col == 0 && self.cursor_line == 0 {
+            return;
+        }
+        self.push_edit_undo();
         if self.cursor_col > 0 {
             let line = &mut self.edit_lines[self.cursor_line];
             let mut prev = self.cursor_col - 1;
@@ -688,6 +751,7 @@ impl DevWorkspaceState {
     }
 
     pub fn insert_newline(&mut self) {
+        self.push_edit_undo();
         if self.edit_lines.is_empty() {
             self.edit_lines.push(String::new());
             self.cursor_line = 0;
@@ -701,6 +765,75 @@ impl DevWorkspaceState {
         }
         self.dirty = true;
         self.refresh_preview();
+    }
+
+    /// Parses the first `--> <path>:<line>:<col>` location emitted by `cargo`/`rustc`.
+    pub fn parse_rustc_error_location(lines: &[String]) -> Option<(String, usize, usize)> {
+        for raw in lines {
+            let trimmed = raw.trim();
+            let Some(rest) = trimmed.strip_prefix("-->") else {
+                continue;
+            };
+            let rest = rest.trim();
+            let mut parts = rest.rsplitn(3, ':');
+            let (Some(col_s), Some(line_s), Some(path_s)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(line) = line_s.trim().parse::<usize>() else {
+                continue;
+            };
+            let Ok(col) = col_s.trim().parse::<usize>() else {
+                continue;
+            };
+            if line == 0 || col == 0 {
+                continue;
+            }
+            let norm = path_s.trim().replace('\\', "/");
+            if norm.is_empty() {
+                continue;
+            }
+            return Some((norm, line, col));
+        }
+        None
+    }
+
+    /// Opens the source file & 1-based `(line, col)` referenced by the first rustc diagnostic.
+    pub fn jump_to_first_error(&mut self, forge_root: &Path) -> Result<(String, usize, usize), String> {
+        let (raw_path, line, col) = Self::parse_rustc_error_location(&self.last_output_lines)
+            .ok_or_else(|| "no rustc '--> file:line:col' location in Dev output".to_string())?;
+        if self.crates.is_empty() {
+            let _ = self.scan_workspace(forge_root)?;
+        }
+        let norm = raw_path
+            .split_once("projects/forge/")
+            .map_or(raw_path.as_str(), |(_, tail)| tail)
+            .trim_start_matches("./");
+
+        let mut matched: Option<(usize, String)> = None;
+        for (ci, cpath) in self.crates.iter().enumerate() {
+            let prefix = format!("{cpath}/");
+            if let Some(rel) = norm.strip_prefix(&prefix) {
+                matched = Some((ci, rel.to_string()));
+                break;
+            }
+        }
+        let (ci, target_rel) = matched
+            .ok_or_else(|| format!("diagnostic path '{norm}' did not match any forge crate"))?;
+        self.select_crate(ci, forge_root);
+        let fi = self
+            .files
+            .iter()
+            .position(|f| f == &target_rel)
+            .ok_or_else(|| format!("diagnostic file '{target_rel}' not listed in crate"))?;
+        self.select_file(fi, forge_root);
+        self.cursor_line = line.saturating_sub(1);
+        self.cursor_col = col.saturating_sub(1);
+        self.clamp_cursor();
+        self.show_output = false;
+        self.refresh_preview();
+        Ok((format!("{}/{target_rel}", self.crates[ci]), line, col))
     }
 
     pub fn find_next(&mut self, query: &str) -> Option<usize> {

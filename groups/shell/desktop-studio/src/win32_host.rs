@@ -44,7 +44,9 @@ pub enum HostEvent {
     TextHome,
     TextEnd,
     DevFindNext,
+    DevJumpError,
     DevSaveFile,
+    ToggleHeroAnim,
     Click { x: i32, y: i32 },
     ViewportPointerDown {
         x: i32,
@@ -311,7 +313,10 @@ mod imp {
                             VK_PRIOR => state.push_event(HostEvent::TextCursorMove(-10)),
                             VK_NEXT => state.push_event(HostEvent::TextCursorMove(10)),
                             0x46 if ctrl_down => state.push_event(HostEvent::DevFindNext),
+                            0x4A if ctrl_down => state.push_event(HostEvent::DevJumpError),
                             0x53 if ctrl_down => state.push_event(HostEvent::DevSaveFile),
+                            0x59 if ctrl_down => state.push_event(HostEvent::Redo),
+                            0x5A if ctrl_down => state.push_event(HostEvent::Undo),
                             _ => {}
                         }
                         return 0;
@@ -356,6 +361,14 @@ mod imp {
                         0x47 => {
                             // 'G'
                             state.push_event(HostEvent::ToggleAdaptive);
+                            return 0;
+                        }
+                        0x4A if ctrl_down => {
+                            state.push_event(HostEvent::DevJumpError);
+                            return 0;
+                        }
+                        0x4E if !ctrl_down => {
+                            state.push_event(HostEvent::ToggleHeroAnim);
                             return 0;
                         }
                         0x4F if ctrl_down => {

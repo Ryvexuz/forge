@@ -428,3 +428,60 @@ fn png_and_glb_exporters_emit_valid_headers_and_reject_bad_inputs() {
     assert!(export_glb_bytes("bad", &positions, &normals[..2], &colors, &indices).is_err());
     assert!(export_glb_bytes("bad", &positions, &normals, &colors, &[[0, 1, 8]]).is_err());
 }
+
+#[test]
+fn glb_textured_export_and_import_round_trip_and_hostile_rejections() {
+    use live_link::{export_glb_textured_bytes, export_rgba_png_bytes, import_glb_mesh_bytes};
+
+    let rgba = vec![
+        255, 40, 20, 255, 20, 220, 40, 255, 30, 80, 240, 255, 240, 240, 240, 255,
+    ];
+    let png = export_rgba_png_bytes(2, 2, &rgba).expect("valid PNG");
+    let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.25]];
+    let normals = [[0.0, 0.2425356, 0.9701425]; 3];
+    let colors = [[0.9, 0.2, 0.1], [0.1, 0.8, 0.3], [0.2, 0.4, 0.95]];
+    let uvs = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+    let indices = [[0, 1, 2]];
+
+    let glb = export_glb_textured_bytes(
+        "hero_tex_mesh",
+        &positions,
+        &normals,
+        &colors,
+        &uvs,
+        &indices,
+        Some(&png),
+    )
+    .expect("valid textured GLB");
+
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let json_str = std::str::from_utf8(&glb[20..20 + json_len]).unwrap();
+    assert!(json_str.contains("\"baseColorTexture\":{\"index\":0}"));
+    assert!(json_str.contains("\"mimeType\":\"image/png\""));
+    assert!(json_str.contains("\"TEXCOORD_0\":3"));
+
+    let decoded = import_glb_mesh_bytes(&glb).expect("GLB import round-trip");
+    assert_eq!(decoded.name, "hero_tex_mesh");
+    assert_eq!(decoded.positions, positions);
+    assert_eq!(decoded.normals, normals);
+    assert_eq!(decoded.colors, colors);
+    assert_eq!(decoded.indices, indices);
+
+    assert!(
+        export_glb_textured_bytes(
+            "bad_png",
+            &positions,
+            &normals,
+            &colors,
+            &uvs,
+            &indices,
+            Some(b"NOT_A_PNG")
+        )
+        .is_err()
+    );
+    assert!(import_glb_mesh_bytes(b"short").is_err());
+    let mut bad_magic = glb.clone();
+    bad_magic[0..4].copy_from_slice(b"NOPE");
+    assert!(import_glb_mesh_bytes(&bad_magic).is_err());
+    assert!(import_glb_mesh_bytes(&glb[..glb.len() - 4]).is_err());
+}

@@ -9,7 +9,7 @@ use desktop_studio::{
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        if let Err(err) = run_interactive_with_options(None, None, false) {
+        if let Err(err) = run_interactive_with_options(None, None, None, false) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }
@@ -19,6 +19,7 @@ fn main() {
     let mut smoke_frames: Option<usize> = None;
     let mut level_path: Option<PathBuf> = None;
     let mut obj_path: Option<PathBuf> = None;
+    let mut glb_path: Option<PathBuf> = None;
     let mut deliverables_dir: Option<PathBuf> = None;
     let mut start_playtest = false;
     let mut corrupt = false;
@@ -40,6 +41,14 @@ fn main() {
                     std::process::exit(1);
                 };
                 obj_path = Some(PathBuf::from(raw));
+            }
+            "--glb" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --glb requires a .glb path");
+                    std::process::exit(1);
+                };
+                glb_path = Some(PathBuf::from(raw));
             }
             "--export-deliverables" => {
                 i += 1;
@@ -71,7 +80,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--play] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--play] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -97,9 +106,12 @@ fn main() {
     }
 
     if smoke_frames.is_none() && !corrupt {
-        if let Err(err) =
-            run_interactive_with_options(level_path.as_deref(), obj_path.as_deref(), start_playtest)
-        {
+        if let Err(err) = run_interactive_with_options(
+            level_path.as_deref(),
+            obj_path.as_deref(),
+            glb_path.as_deref(),
+            start_playtest,
+        ) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }
