@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use asset_db::{AssetId, fnv1a_64};
 use game_runtime::{GameRuntime, NavGrid};
 use live_link::LiveDocument;
-use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
+use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
@@ -30,21 +30,81 @@ pub struct PrefabTemplate {
     pub props: BTreeMap<String, String>,
 }
 
-#[derive(Default)]
 pub struct SceneEditor {
     pub nodes: BTreeMap<u64, SceneNode>,
     pub prefabs: BTreeMap<String, PrefabTemplate>,
+    pub brush_radius: f32,
+    pub brush_strength: f32,
+    pub sculpt_stamps: Vec<SculptStamp>,
+    pub biome: LevelBiome,
     next_id: u64,
     undo_stack: Vec<BTreeMap<u64, SceneNode>>,
     redo_stack: Vec<BTreeMap<u64, SceneNode>>,
+    sculpt_undo_stack: Vec<Vec<SculptStamp>>,
+    sculpt_redo_stack: Vec<Vec<SculptStamp>>,
+}
+
+impl Default for SceneEditor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SceneEditor {
     pub fn new() -> Self {
         Self {
+            nodes: BTreeMap::new(),
+            prefabs: BTreeMap::new(),
+            brush_radius: 6.0,
+            brush_strength: 1.8,
+            sculpt_stamps: Vec::new(),
+            biome: LevelBiome::Alpine,
             next_id: 1,
-            ..Self::default()
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            sculpt_undo_stack: Vec::new(),
+            sculpt_redo_stack: Vec::new(),
         }
+    }
+
+    pub fn set_brush(&mut self, radius: f32, strength: f32) {
+        if radius.is_finite() {
+            self.brush_radius = radius.clamp(1.5, 20.0);
+        }
+        if strength.is_finite() {
+            self.brush_strength = strength.clamp(0.25, 6.0);
+        }
+    }
+
+    pub fn add_sculpt_stamp(&mut self, stamp: SculptStamp) {
+        if !stamp.center.iter().all(|v| v.is_finite())
+            || !stamp.radius.is_finite()
+            || stamp.radius <= 0.0
+            || !stamp.delta_y.is_finite()
+        {
+            return;
+        }
+        self.sculpt_undo_stack.push(self.sculpt_stamps.clone());
+        self.sculpt_redo_stack.clear();
+        self.sculpt_stamps.push(stamp);
+    }
+
+    pub fn undo_sculpt(&mut self) -> bool {
+        let Some(prev) = self.sculpt_undo_stack.pop() else {
+            return false;
+        };
+        self.sculpt_redo_stack.push(self.sculpt_stamps.clone());
+        self.sculpt_stamps = prev;
+        true
+    }
+
+    pub fn redo_sculpt(&mut self) -> bool {
+        let Some(next) = self.sculpt_redo_stack.pop() else {
+            return false;
+        };
+        self.sculpt_undo_stack.push(self.sculpt_stamps.clone());
+        self.sculpt_stamps = next;
+        true
     }
 
     fn push_undo(&mut self) {
@@ -258,6 +318,8 @@ impl SceneEditor {
 
     pub fn export_playable_level(&self, name: impl Into<String>) -> PlayableLevel {
         let mut lvl = PlayableLevel::new(name);
+        lvl.biome = self.biome;
+        lvl.sculpt_stamps = self.sculpt_stamps.clone();
         for n in self.nodes.values() {
             let kind = match n.props.get("kind").map(String::as_str) {
                 Some("spawn") => LevelEntityKind::PlayerSpawn,
@@ -301,6 +363,10 @@ impl SceneEditor {
 
     pub fn import_playable_level(&mut self, level: &PlayableLevel) {
         self.push_undo();
+        self.sculpt_undo_stack.push(self.sculpt_stamps.clone());
+        self.sculpt_redo_stack.clear();
+        self.biome = level.biome;
+        self.sculpt_stamps = level.sculpt_stamps.clone();
         self.nodes.clear();
         let mut max_id = 0_u64;
         for e in &level.entities {

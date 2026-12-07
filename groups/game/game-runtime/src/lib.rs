@@ -1,7 +1,10 @@
 //! Fixed-timestep game runtime, A* navgrid, delta replication, and portable bundle packager (Node 4.1).
 
+pub mod audio_fx;
 pub mod play;
 pub mod win32_game;
+
+pub use audio_fx::{GameAudioEngine, GameAudioKind, SpatialAudioEvent};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};

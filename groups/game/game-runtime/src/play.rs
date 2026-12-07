@@ -6,12 +6,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use adaptive_geom::{
-    CameraView, ClusterDag, CutConfig, CutSelection, SourceMesh, VoxelBrickLod, VoxelGiGrid,
+    BiomePropKind, CameraView, ClusterDag, CutConfig, CutSelection, SourceMesh, VoxelBrickLod,
+    VoxelGiGrid,
 };
 use asset_db::{AssetId, AssetKind, fnv1a_64};
 use live_link::LiveDocument;
-use live_link::level::{LevelEntityKind, PlayableLevel};
+use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel};
 
+use crate::audio_fx::{GameAudioEngine, GameAudioKind};
 use crate::GameRuntime;
 use crate::NavGrid;
 use crate::win32_game::{InputState, Placement, Win32GameWindow};
@@ -31,6 +33,151 @@ const PLAYER_GRAVITY: f32 = -22.0;
 const PLAYER_WALK_SPEED: f32 = 12.0;
 const PLAYER_SPRINT_SPEED: f32 = 19.0;
 const PLAYER_JUMP_VEL: f32 = 9.8;
+const PLAYER_RADIUS: f32 = 0.55;
+const PLAYER_HEIGHT: f32 = 1.8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BiomeTheme {
+    pub biome: LevelBiome,
+    pub label: &'static str,
+    pub prop_kind: BiomePropKind,
+    pub sky_top: [f32; 3],
+    pub sky_horizon: [f32; 3],
+    pub fog_color: [f32; 3],
+    pub sun_color: [f32; 3],
+    pub terrain_low_tint: [f32; 3],
+    pub terrain_mid_tint: [f32; 3],
+    pub terrain_high_tint: [f32; 3],
+    pub canopy_trees: usize,
+    pub canopy_seed: u64,
+    pub canopy_tint: [f32; 3],
+}
+
+impl Default for BiomeTheme {
+    fn default() -> Self {
+        Self::from_biome(LevelBiome::Alpine)
+    }
+}
+
+impl BiomeTheme {
+    pub fn from_biome(biome: LevelBiome) -> Self {
+        match biome {
+            LevelBiome::Alpine => Self {
+                biome,
+                label: "ALPINE",
+                prop_kind: BiomePropKind::AlpinePine,
+                sky_top: [26.0, 58.0, 114.0],
+                sky_horizon: [124.0, 170.0, 208.0],
+                fog_color: [0.48, 0.64, 0.80],
+                sun_color: [1.15, 1.08, 0.96],
+                terrain_low_tint: [0.16, 0.42, 0.16],
+                terrain_mid_tint: [0.42, 0.41, 0.44],
+                terrain_high_tint: [0.88, 0.91, 0.95],
+                canopy_trees: 20,
+                canopy_seed: 77,
+                canopy_tint: [1.0, 1.0, 1.0],
+            },
+            LevelBiome::Forest => Self {
+                biome,
+                label: "FOREST",
+                prop_kind: BiomePropKind::RedwoodTrunkCanopy,
+                sky_top: [20.0, 66.0, 86.0],
+                sky_horizon: [126.0, 190.0, 162.0],
+                fog_color: [0.42, 0.66, 0.56],
+                sun_color: [1.10, 1.12, 0.92],
+                terrain_low_tint: [0.11, 0.34, 0.12],
+                terrain_mid_tint: [0.22, 0.37, 0.16],
+                terrain_high_tint: [0.44, 0.40, 0.28],
+                canopy_trees: 32,
+                canopy_seed: 1337,
+                canopy_tint: [0.88, 1.12, 0.78],
+            },
+            LevelBiome::Volcanic => Self {
+                biome,
+                label: "VOLCANIC",
+                prop_kind: BiomePropKind::BasaltPillar,
+                sky_top: [44.0, 20.0, 24.0],
+                sky_horizon: [198.0, 96.0, 54.0],
+                fog_color: [0.64, 0.34, 0.24],
+                sun_color: [1.28, 0.86, 0.62],
+                terrain_low_tint: [0.62, 0.20, 0.08],
+                terrain_mid_tint: [0.18, 0.16, 0.18],
+                terrain_high_tint: [0.34, 0.28, 0.26],
+                canopy_trees: 6,
+                canopy_seed: 9001,
+                canopy_tint: [0.55, 0.38, 0.32],
+            },
+        }
+    }
+
+    pub fn from_level(level: &PlayableLevel) -> Self {
+        if level.biome != LevelBiome::Alpine {
+            return Self::from_biome(level.biome);
+        }
+        let lower = level.name.to_ascii_lowercase();
+        if lower.contains("forest") || lower.contains("redwood") {
+            Self::from_biome(LevelBiome::Forest)
+        } else if lower.contains("volcanic") || lower.contains("basalt") {
+            Self::from_biome(LevelBiome::Volcanic)
+        } else {
+            Self::from_biome(LevelBiome::Alpine)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PropObstacle {
+    pub id: usize,
+    pub entity_id: u64,
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub height: f32,
+    pub yaw: f32,
+    pub kind: BiomePropKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct VfxParticle {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub color: [f32; 3],
+    pub age: f32,
+    pub life: f32,
+    pub size: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct VfxBurst {
+    pub origin: [f32; 3],
+    pub particles: Vec<VfxParticle>,
+}
+
+impl VfxBurst {
+    pub fn spawn(origin: [f32; 3], color: [f32; 3], count: usize, speed: f32, seed: u64) -> Self {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next_f = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s & 0x00FF_FFFF) as f32 / 16_777_216.0
+        };
+        let mut particles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let theta = next_f() * std::f32::consts::TAU;
+            let spd = speed * (0.45 + 0.75 * next_f());
+            let up = speed * (0.55 + 0.65 * next_f());
+            particles.push(VfxParticle {
+                pos: [origin[0], origin[1] + 0.25, origin[2]],
+                vel: [theta.cos() * spd, up, theta.sin() * spd],
+                color,
+                age: 0.0,
+                life: 0.45 + 0.30 * next_f(),
+                size: 0.12 + 0.08 * next_f(),
+            });
+        }
+        Self { origin, particles }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CrystalNode {
@@ -102,9 +249,22 @@ pub struct PlayableGame {
 
     pub crystals: Vec<CrystalNode>,
     pub drones: Vec<PatrolDrone>,
+    pub props: Vec<PropObstacle>,
+    pub biome_theme: BiomeTheme,
+    pub audio: GameAudioEngine,
+    pub combo: u32,
+    pub stamina: f32,
+    pub vfx_bursts: Vec<VfxBurst>,
+    pub hot_reload_toast: Option<String>,
     pub authored_level: Option<PlayableLevel>,
     pub corrupt_mode: bool,
 
+    combo_timer: f32,
+    footstep_phase_accum: f32,
+    drone_alert_cooldowns: Vec<f32>,
+    mission_complete_emitted: bool,
+    hot_reload_toast_timer: f32,
+    sim_tick: u64,
     depth_buf: Vec<f32>,
 }
 
@@ -124,7 +284,8 @@ impl PlayableGame {
     }
 
     pub fn from_level(level: Option<&PlayableLevel>, corrupt_mode: bool) -> Self {
-        let (dag, gi_grid, terrain_heights) = build_level_scene(level);
+        let biome_theme = level.map_or_else(BiomeTheme::default, BiomeTheme::from_level);
+        let (dag, gi_grid, terrain_heights) = build_level_scene(level, &biome_theme);
 
         let cut_config = CutConfig {
             target_err_px: 1.5,
@@ -177,8 +338,21 @@ impl PlayableGame {
             run_phase: 0.0,
             crystals: Vec::new(),
             drones: Vec::new(),
+            props: Vec::new(),
+            biome_theme,
+            audio: GameAudioEngine::new(),
+            combo: 0,
+            stamina: 100.0,
+            vfx_bursts: Vec::new(),
+            hot_reload_toast: None,
             authored_level: level.cloned(),
             corrupt_mode,
+            combo_timer: 0.0,
+            footstep_phase_accum: 0.0,
+            drone_alert_cooldowns: Vec::new(),
+            mission_complete_emitted: false,
+            hot_reload_toast_timer: 0.0,
+            sim_tick: 0,
             depth_buf: vec![0.0; GAME_WIDTH * GAME_HEIGHT],
         };
         game.reset();
@@ -188,12 +362,15 @@ impl PlayableGame {
     /// Hot-reloads a `PlayableLevel` into the active game session, rebuilding terrain/DAG/GI
     /// and resetting entities while preserving the host window.
     pub fn reload_level(&mut self, level: &PlayableLevel) {
-        let (dag, gi_grid, terrain_heights) = build_level_scene(Some(level));
+        self.biome_theme = BiomeTheme::from_level(level);
+        let (dag, gi_grid, terrain_heights) = build_level_scene(Some(level), &self.biome_theme);
         self.dag = dag;
         self.gi_grid = gi_grid;
         self.terrain_heights = terrain_heights;
         self.authored_level = Some(level.clone());
         self.reset();
+        self.hot_reload_toast = Some(format!("RELOADED: {}", level.name.to_ascii_uppercase()));
+        self.hot_reload_toast_timer = 3.5;
     }
 
     pub fn reset(&mut self) {
@@ -227,7 +404,7 @@ impl PlayableGame {
             (vec![(21, 20), (26, 22), (24, 26), (19, 24)], 6.5),
         ];
 
-        let (spawn_xz, crystal_xz, drone_specs) = if let Some(ref lvl) = self.authored_level {
+        let (spawn_xz, crystal_xz, drone_specs, prop_specs) = if let Some(ref lvl) = self.authored_level {
             let sx = lvl.player_spawn[0].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
             let sz = lvl.player_spawn[2].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
             let mut crystals: Vec<[f32; 2]> = lvl
@@ -256,10 +433,18 @@ impl PlayableGame {
             if drones.is_empty() {
                 drones = default_loops.clone();
             }
-            ([sx, sz], crystals, drones)
+            let props: Vec<(u64, String, [f32; 3], f32)> = lvl
+                .entities
+                .iter()
+                .filter(|e| e.kind == LevelEntityKind::Prop)
+                .map(|e| (e.id, e.name.clone(), e.pos, e.yaw))
+                .collect();
+            ([sx, sz], crystals, drones, props)
         } else {
-            ([0.0, 0.0], default_crystals, default_loops)
+            ([0.0, 0.0], default_crystals, default_loops, Vec::new())
         };
+
+        let (prop_radius_default, prop_height_default) = prop_dimensions(self.biome_theme.prop_kind);
 
         // Keep spawn, crystal cells, and drone patrol vertices passable.
         let spawn_cell = world_to_cell(spawn_xz[0], spawn_xz[1]);
@@ -272,6 +457,30 @@ impl PlayableGame {
                 unblock_pad(&mut nav, wp);
             }
         }
+
+        // Block NavGrid cells occupied by solid LevelEntityKind::Prop obstacles.
+        for &(_, _, pos, _) in &prop_specs {
+            let (pc, pr) = world_to_cell(pos[0], pos[2]);
+            nav.set_blocked(pc, pr, true);
+            let cell_span = ((prop_radius_default + NAV_CELL_M as f32 * 0.45) / NAV_CELL_M as f32)
+                .ceil() as isize;
+            for dr in -cell_span..=cell_span {
+                for dc in -cell_span..=cell_span {
+                    let nc = pc as isize + dc;
+                    let nr = pr as isize + dr;
+                    if nc >= 0 && nr >= 0 && (nc as usize) < NAV_SIZE && (nr as usize) < NAV_SIZE {
+                        let [wx, wz] = cell_to_world(nc as usize, nr as usize);
+                        let dx = wx - pos[0];
+                        let dz = wz - pos[2];
+                        let block_r = prop_radius_default + NAV_CELL_M as f32 * 0.35;
+                        if dx * dx + dz * dz <= block_r * block_r {
+                            nav.set_blocked(nc as usize, nr as usize, true);
+                        }
+                    }
+                }
+            }
+        }
+
         // Guarantee every drone patrol loop leg has a valid A* path (carving only if a ridge blocks it).
         for (loop_wps, _) in &drone_specs {
             for i in 0..loop_wps.len() {
@@ -306,6 +515,16 @@ impl PlayableGame {
         self.dist_moved = 0.0;
         self.elapsed_secs = 0.0;
         self.run_phase = 0.0;
+        self.audio.clear();
+        self.combo = 0;
+        self.combo_timer = 0.0;
+        self.stamina = 100.0;
+        self.vfx_bursts.clear();
+        self.footstep_phase_accum = 0.0;
+        self.mission_complete_emitted = false;
+        self.hot_reload_toast = None;
+        self.hot_reload_toast_timer = 0.0;
+        self.sim_tick = 0;
 
         self.player_entity_id = self.world.spawn_entity(
             "runner_player",
@@ -367,7 +586,32 @@ impl PlayableGame {
             });
         }
 
+        self.props.clear();
+        for (idx, (_, name, pos, yaw)) in prop_specs.into_iter().enumerate() {
+            let py = self.terrain_height_at(pos[0], pos[2]);
+            let eid = self.world.spawn_entity(
+                name,
+                [pos[0] as f64, py as f64, pos[2] as f64],
+                [0.0; 3],
+                1_000_000.0,
+                0.1,
+                None,
+            );
+            self.props.push(PropObstacle {
+                id: idx,
+                entity_id: eid,
+                pos: [pos[0], py, pos[2]],
+                radius: prop_radius_default,
+                height: prop_height_default,
+                yaw,
+                kind: self.biome_theme.prop_kind,
+            });
+        }
+        self.drone_alert_cooldowns = vec![0.0; self.drones.len()];
+
         self.world.sync_live_assets(&mut self.live_doc);
+        let (sy_cam, cy_cam) = self.cam_yaw.sin_cos();
+        self.audio.set_listener(self.player_pos, [cy_cam, 0.0, sy_cam]);
         let (eye, _) = self.desired_camera();
         self.cam_eye = eye;
         let view = self.camera_view(GAME_WIDTH, GAME_HEIGHT);
@@ -481,10 +725,24 @@ impl PlayableGame {
             self.reset();
             return;
         }
+        self.sim_tick += 1;
         self.elapsed_secs += dt;
         if self.invuln_timer > 0.0 {
             self.invuln_timer = (self.invuln_timer - dt).max(0.0);
         }
+        if self.combo_timer > 0.0 {
+            self.combo_timer = (self.combo_timer - dt).max(0.0);
+            if self.combo_timer == 0.0 {
+                self.combo = 0;
+            }
+        }
+        if self.hot_reload_toast_timer > 0.0 {
+            self.hot_reload_toast_timer = (self.hot_reload_toast_timer - dt).max(0.0);
+            if self.hot_reload_toast_timer == 0.0 {
+                self.hot_reload_toast = None;
+            }
+        }
+        self.audio.advance_tick(self.sim_tick);
 
         // Camera controls
         if input.cam_left {
@@ -500,6 +758,7 @@ impl PlayableGame {
         let (sy, cy) = self.cam_yaw.sin_cos();
         let cam_fwd = [sy, -cy];
         let cam_right = [cy, sy];
+        self.audio.set_listener(self.player_pos, [cam_right[0], 0.0, cam_right[1]]);
 
         let mut move_x = 0.0_f32;
         let mut move_z = 0.0_f32;
@@ -520,8 +779,18 @@ impl PlayableGame {
             move_z -= cam_right[1];
         }
 
+        let was_grounded = self.grounded;
+        let jumped = input.jump && self.grounded && self.health > 0;
+        let cur_ground_n = self.terrain_normal_at(self.player_pos[0], self.player_pos[2]);
+
         let move_len = (move_x * move_x + move_z * move_z).sqrt();
-        let max_speed = if input.sprint {
+        let sprinting = input.sprint && move_len > 1e-4 && self.stamina > 0.0 && self.health > 0;
+        if sprinting {
+            self.stamina = (self.stamina - 22.0 * dt).max(0.0);
+        } else {
+            self.stamina = (self.stamina + 18.0 * dt).min(100.0);
+        }
+        let max_speed = if sprinting {
             PLAYER_SPRINT_SPEED
         } else {
             PLAYER_WALK_SPEED
@@ -534,15 +803,37 @@ impl PlayableGame {
             self.player_vel[2] += (nz * max_speed - self.player_vel[2]) * blend;
             let target_yaw = nx.atan2(-nz);
             self.player_yaw = lerp_angle(self.player_yaw, target_yaw, (12.0 * dt).min(1.0));
-        } else {
+        } else if !was_grounded || cur_ground_n[1] >= 0.65 {
             let damp = (-12.0 * dt).exp();
             self.player_vel[0] *= damp;
             self.player_vel[2] *= damp;
         }
 
-        if input.jump && self.grounded && self.health > 0 {
+        if jumped {
             self.player_vel[1] = PLAYER_JUMP_VEL;
             self.grounded = false;
+            self.audio.emit(self.sim_tick, GameAudioKind::PlayerJump, self.player_pos, 0.85);
+            self.spawn_vfx_burst(self.player_pos, [0.86, 0.92, 1.0], 8, 4.2);
+        }
+
+        // Steep slope (ny < 0.65) downhill slide resistance unless jumping.
+        if self.grounded && !jumped && cur_ground_n[1] < 0.65 {
+            let slope_len =
+                (cur_ground_n[0] * cur_ground_n[0] + cur_ground_n[2] * cur_ground_n[2])
+                    .sqrt()
+                    .max(1e-5);
+            let dh_x = cur_ground_n[0] / slope_len;
+            let dh_z = cur_ground_n[2] / slope_len;
+            let steep = ((0.65 - cur_ground_n[1]) / 0.65).clamp(0.20, 1.0);
+            let v_dot_dh = self.player_vel[0] * dh_x + self.player_vel[2] * dh_z;
+            if v_dot_dh < 0.0 {
+                let cancel = -v_dot_dh * (0.85 + 0.15 * steep);
+                self.player_vel[0] += dh_x * cancel;
+                self.player_vel[2] += dh_z * cancel;
+            }
+            let slide_accel = 26.0 * steep;
+            self.player_vel[0] += dh_x * slide_accel * dt;
+            self.player_vel[2] += dh_z * slide_accel * dt;
         }
 
         // Advance `GameRuntime` ECS fixed timestep and apply player terrain grounding.
@@ -565,8 +856,45 @@ impl PlayableGame {
                 self.player_vel[1] = 0.0;
             }
             self.grounded = true;
+        } else if was_grounded && !jumped && self.player_pos[1] - ground_y <= 0.45 {
+            self.player_pos[1] = ground_y;
+            self.player_vel[1] = 0.0;
+            self.grounded = true;
         } else if self.player_pos[1] - ground_y > 0.18 {
             self.grounded = false;
+        }
+
+        // Circle-vs-cylinder horizontal collision resolution against solid PropObstacles.
+        for prop in &self.props {
+            if self.player_pos[1] + PLAYER_HEIGHT > prop.pos[1]
+                && self.player_pos[1] < prop.pos[1] + prop.height
+            {
+                let dx = self.player_pos[0] - prop.pos[0];
+                let dz = self.player_pos[2] - prop.pos[2];
+                let min_dist = PLAYER_RADIUS + prop.radius;
+                let d2 = dx * dx + dz * dz;
+                if d2 < min_dist * min_dist {
+                    let dist = d2.sqrt();
+                    let (nx, nz) = if dist > 1e-5 {
+                        (dx / dist, dz / dist)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    self.player_pos[0] = (prop.pos[0] + nx * min_dist)
+                        .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+                    self.player_pos[2] = (prop.pos[2] + nz * min_dist)
+                        .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+                    let v_dot = self.player_vel[0] * nx + self.player_vel[2] * nz;
+                    if v_dot < 0.0 {
+                        self.player_vel[0] -= v_dot * nx;
+                        self.player_vel[2] -= v_dot * nz;
+                    }
+                    if self.grounded {
+                        self.player_pos[1] =
+                            self.terrain_height_at(self.player_pos[0], self.player_pos[2]);
+                    }
+                }
+            }
         }
 
         let step_dx = self.player_pos[0] - prev_x;
@@ -576,6 +904,11 @@ impl PlayableGame {
         let horiz_speed = (self.player_vel[0].powi(2) + self.player_vel[2].powi(2)).sqrt();
         if self.grounded && horiz_speed > 0.5 {
             self.run_phase += horiz_speed * dt * 1.15;
+            self.footstep_phase_accum += horiz_speed * dt * 1.15;
+            if self.footstep_phase_accum >= std::f32::consts::PI {
+                self.footstep_phase_accum -= std::f32::consts::PI;
+                self.audio.emit(self.sim_tick, GameAudioKind::Footstep, self.player_pos, 0.45);
+            }
         }
 
         if let Some(ent) = self.world.entities.get_mut(&self.player_entity_id) {
@@ -592,17 +925,36 @@ impl PlayableGame {
         }
 
         // Collect crystals
+        let mut collected_positions = Vec::new();
         for crystal in &mut self.crystals {
             if !crystal.collected {
                 let d2 = dist3_sq(self.player_pos, crystal.pos);
                 if d2 <= CRYSTAL_COLLECT_RADIUS * CRYSTAL_COLLECT_RADIUS {
                     crystal.collected = true;
+                    collected_positions.push(crystal.pos);
                 }
             }
+        }
+        for c_pos in collected_positions {
+            self.combo = self.combo.saturating_add(1);
+            self.combo_timer = 5.0;
+            self.audio.emit(self.sim_tick, GameAudioKind::CrystalPickup, c_pos, 1.0);
+            self.spawn_vfx_burst(c_pos, [0.30, 0.96, 1.0], 14, 6.5);
+        }
+        if !self.mission_complete_emitted
+            && !self.crystals.is_empty()
+            && self.crystals.iter().all(|c| c.collected)
+        {
+            self.mission_complete_emitted = true;
+            self.audio
+                .emit(self.sim_tick, GameAudioKind::MissionComplete, self.player_pos, 1.0);
         }
 
         // Update A* patrol drones
         self.step_drones(dt);
+
+        // Step active VFX particle bursts
+        self.step_vfx_bursts(dt);
 
         // Smooth chase camera eye
         let (desired_eye, _) = self.desired_camera();
@@ -616,13 +968,49 @@ impl PlayableGame {
         }
     }
 
+    fn spawn_vfx_burst(&mut self, origin: [f32; 3], color: [f32; 3], count: usize, speed: f32) {
+        if self.vfx_bursts.len() >= 32 {
+            self.vfx_bursts.remove(0);
+        }
+        let seed = self.sim_tick.wrapping_mul(6364136223846793005).wrapping_add(1);
+        self.vfx_bursts
+            .push(VfxBurst::spawn(origin, color, count, speed, seed));
+    }
+
+    fn step_vfx_bursts(&mut self, dt: f32) {
+        for burst in &mut self.vfx_bursts {
+            for p in &mut burst.particles {
+                p.age += dt;
+                p.vel[1] += -14.0 * dt;
+                p.pos[0] += p.vel[0] * dt;
+                p.pos[1] += p.vel[1] * dt;
+                p.pos[2] += p.vel[2] * dt;
+            }
+            burst.particles.retain(|p| p.age < p.life);
+        }
+        self.vfx_bursts.retain(|b| !b.particles.is_empty());
+    }
+
     fn step_drones(&mut self, dt: f32) {
         let player_pos = self.player_pos;
         let player_cell = world_to_cell(player_pos[0], player_pos[2]);
 
         for i in 0..self.drones.len() {
+            if i < self.drone_alert_cooldowns.len() && self.drone_alert_cooldowns[i] > 0.0 {
+                self.drone_alert_cooldowns[i] = (self.drone_alert_cooldowns[i] - dt).max(0.0);
+            }
             let drone_pos = self.drones[i].pos;
             let dist_to_player = dist_xz_sq(drone_pos, player_pos).sqrt();
+
+            if dist_to_player < 13.0
+                && self.health > 0
+                && i < self.drone_alert_cooldowns.len()
+                && self.drone_alert_cooldowns[i] <= 0.0
+            {
+                self.audio
+                    .emit(self.sim_tick, GameAudioKind::DroneAlert, drone_pos, 0.8);
+                self.drone_alert_cooldowns[i] = 2.5;
+            }
 
             // Recompute A* path when exhausted or when chasing nearby player
             let need_new_path = self.drones[i].path.is_empty()
@@ -691,6 +1079,11 @@ impl PlayableGame {
                 if pdist2 < 1.55 * 1.55 {
                     self.health = (self.health - 15).max(0);
                     self.invuln_timer = 1.2;
+                    self.combo = 0;
+                    self.combo_timer = 0.0;
+                    self.audio
+                        .emit(self.sim_tick, GameAudioKind::DamageHit, self.drones[i].pos, 1.0);
+                    self.spawn_vfx_burst(self.player_pos, [1.0, 0.30, 0.22], 12, 5.8);
                 }
             }
         }
@@ -755,7 +1148,7 @@ impl PlayableGame {
         let sun_dir = norm3([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]);
 
         // 1. Sky gradient + sun glow
-        render_sky(buf, w, h, &cam, sun_dir);
+        render_sky(buf, w, h, &cam, sun_dir, &self.biome_theme);
 
         // 2. Adaptive ClusterDag triangles (HW + SW cuts) lit with sun + VoxelGiGrid indirect irradiance
         let mut proj_verts: Vec<[f32; 3]> = Vec::with_capacity(128);
@@ -773,7 +1166,16 @@ impl PlayableGame {
                 let pos = c.decode_vertex_pos(vi);
                 let norm = c.decode_vertex_normal(vi);
                 let albedo = c.colors.get(vi).copied().unwrap_or([0.5, 0.5, 0.5]);
-                let lit = shade_world_vertex(pos, norm, albedo, c.is_foliage, &self.gi_grid, sun_dir, cam.eye);
+                let lit = shade_world_vertex(
+                    pos,
+                    norm,
+                    albedo,
+                    c.is_foliage,
+                    &self.gi_grid,
+                    sun_dir,
+                    cam.eye,
+                    &self.biome_theme,
+                );
                 proj_verts.push(pos);
                 vert_cols.push(lit);
             }
@@ -982,6 +1384,33 @@ impl PlayableGame {
         // 7. Stylized runner avatar
         self.render_runner_avatar(buf, w, h, &cam, sun_dir);
 
+        // 7b. Active VFX particle bursts
+        for burst in &self.vfx_bursts {
+            for p in &burst.particles {
+                let fade = (1.0 - p.age / p.life.max(1e-3)).clamp(0.0, 1.0);
+                let sz = p.size * (0.4 + 0.6 * fade);
+                let col = [
+                    (p.color[0] * (0.5 + 0.5 * fade)).clamp(0.0, 1.0),
+                    (p.color[1] * (0.5 + 0.5 * fade)).clamp(0.0, 1.0),
+                    (p.color[2] * (0.5 + 0.5 * fade)).clamp(0.0, 1.0),
+                ];
+                draw_octahedron(
+                    buf,
+                    &mut self.depth_buf,
+                    w,
+                    h,
+                    &cam,
+                    p.pos,
+                    sz,
+                    sz * 1.4,
+                    self.elapsed_secs * 6.0,
+                    col,
+                    [1.0, 1.0, 0.95],
+                    sun_dir,
+                );
+            }
+        }
+
         // 8. Crisp 5x7 bitmap HUD
         self.render_hud(buf, w, h);
     }
@@ -1131,12 +1560,17 @@ impl PlayableGame {
         let gold = [250_u8, 206, 72, 255];
 
         // Top-left status card
-        blend_rect(buf, w, h, 16, 14, 304, 108, panel_bg);
-        stroke_rect(buf, w, h, 16, 14, 304, 108, border);
-        draw_text(buf, w, h, 28, 24, 2, "BROADSWORD // RUNNER", cyan);
+        blend_rect(buf, w, h, 16, 14, 314, 146, panel_bg);
+        stroke_rect(buf, w, h, 16, 14, 314, 146, border);
+        let hdr_txt = format!("BROADSWORD // {}", self.biome_theme.label);
+        draw_text(buf, w, h, 28, 24, 2, &hdr_txt, cyan);
 
         let score = self.score();
-        let crystal_txt = format!("CRYSTALS: {}/{}", score, self.crystals.len());
+        let crystal_txt = if self.combo > 1 {
+            format!("CRYSTALS: {}/{} X{}", score, self.crystals.len(), self.combo)
+        } else {
+            format!("CRYSTALS: {}/{}", score, self.crystals.len())
+        };
         draw_text(buf, w, h, 28, 48, 2, &crystal_txt, gold);
 
         let hp_txt = format!("HP: {:>3}", self.health);
@@ -1149,16 +1583,72 @@ impl PlayableGame {
         };
         draw_text(buf, w, h, 28, 72, 2, &hp_txt, hp_col);
         // Health bar
-        fill_rect(buf, w, h, 128, 74, 174, 12, [28, 34, 48, 255]);
-        let fill_w = (self.health.clamp(0, 100) * 170) / 100;
+        fill_rect(buf, w, h, 128, 74, 184, 12, [28, 34, 48, 255]);
+        let fill_w = (self.health.clamp(0, 100) * 180) / 100;
         if fill_w > 0 {
             fill_rect(buf, w, h, 130, 76, fill_w, 8, hp_col);
+        }
+
+        // Stamina bar
+        let stm_col = [92_u8, 196, 255, 255];
+        draw_text(buf, w, h, 28, 96, 2, "STM", stm_col);
+        fill_rect(buf, w, h, 128, 98, 184, 12, [28, 34, 48, 255]);
+        let stm_w = ((self.stamina.clamp(0.0, 100.0) / 100.0) * 180.0) as i32;
+        if stm_w > 0 {
+            fill_rect(buf, w, h, 130, 100, stm_w, 8, stm_col);
         }
 
         let mins = (self.elapsed_secs / 60.0).floor() as u32;
         let secs = self.elapsed_secs % 60.0;
         let time_txt = format!("TIME: {:02}:{:04.1}", mins, secs);
-        draw_text(buf, w, h, 28, 96, 2, &time_txt, white);
+        draw_text(buf, w, h, 28, 120, 2, &time_txt, white);
+
+        // Crystal directional compass indicator (top-center)
+        if let Some(nearest) = self
+            .crystals
+            .iter()
+            .filter(|c| !c.collected)
+            .min_by(|a, b| {
+                dist_xz_sq(self.player_pos, a.pos).total_cmp(&dist_xz_sq(self.player_pos, b.pos))
+            })
+        {
+            let dx = nearest.pos[0] - self.player_pos[0];
+            let dz = nearest.pos[2] - self.player_pos[2];
+            let dist = (dx * dx + dz * dz).sqrt();
+            let (sy, cy) = self.cam_yaw.sin_cos();
+            let fwd = [sy, -cy];
+            let right = [cy, sy];
+            let inv_d = if dist > 1e-4 { 1.0 / dist } else { 0.0 };
+            let f_dot = (dx * inv_d) * fwd[0] + (dz * inv_d) * fwd[1];
+            let r_dot = (dx * inv_d) * right[0] + (dz * inv_d) * right[1];
+            let cw = 220;
+            let cx_bar = (w as i32 - cw) / 2;
+            blend_rect(buf, w, h, cx_bar, 14, cw, 32, panel_bg);
+            stroke_rect(buf, w, h, cx_bar, 14, cw, 32, border);
+            let pip_x = cx_bar + cw / 2 + (r_dot * (cw as f32 * 0.40)) as i32;
+            let pip_col = if f_dot >= 0.0 { cyan } else { gold };
+            fill_rect(buf, w, h, pip_x - 4, 18, 8, 8, pip_col);
+            let dir_lbl = if f_dot > 0.7 {
+                "FWD"
+            } else if f_dot < -0.5 {
+                "BACK"
+            } else if r_dot >= 0.0 {
+                "RIGHT"
+            } else {
+                "LEFT"
+            };
+            let comp_txt = format!("CRYSTAL {:>2.0}M {}", dist, dir_lbl);
+            draw_text(buf, w, h, cx_bar + 20, 32, 1, &comp_txt, white);
+        }
+
+        // Hot-reload status toast
+        if let Some(ref toast) = self.hot_reload_toast {
+            let tw = (toast.len() as i32 * 6 + 28).max(200);
+            let tx = (w as i32 - tw) / 2;
+            blend_rect(buf, w, h, tx, 52, tw, 24, [18, 44, 34, 232]);
+            stroke_rect(buf, w, h, tx, 52, tw, 24, [96, 240, 164, 255]);
+            draw_text(buf, w, h, tx + 14, 60, 1, toast, [160, 255, 198, 255]);
+        }
 
         // Top-right adaptive geometry + AssetDb telemetry pill
         let geo_txt = format!(
@@ -1375,7 +1865,42 @@ pub fn run_game_smoke_session_with_level(
     })
 }
 
-fn build_level_scene(level: Option<&PlayableLevel>) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
+fn prop_dimensions(kind: BiomePropKind) -> (f32, f32) {
+    match kind {
+        BiomePropKind::AlpinePine => (1.05, 6.5),
+        BiomePropKind::RedwoodTrunkCanopy => (1.20, 12.5),
+        BiomePropKind::BasaltPillar => (1.35, 4.2),
+    }
+}
+
+fn sample_heights_at(heights: &[f32], x: f32, z: f32) -> f32 {
+    let vx = TERRAIN_GRID_N + 1;
+    let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
+    let fx = ((x + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
+    let fz = ((z + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
+    let ix = (fx.floor() as usize).min(TERRAIN_GRID_N - 1);
+    let iz = (fz.floor() as usize).min(TERRAIN_GRID_N - 1);
+    let tx = fx - ix as f32;
+    let tz = fz - iz as f32;
+    let i00 = iz * vx + ix;
+    let i10 = i00 + 1;
+    let i01 = (iz + 1) * vx + ix;
+    let i11 = i01 + 1;
+    let h00 = heights[i00];
+    let h10 = heights[i10];
+    let h01 = heights[i01];
+    let h11 = heights[i11];
+    if tx + tz <= 1.0 {
+        h00 + tx * (h10 - h00) + tz * (h01 - h00)
+    } else {
+        h11 + (1.0 - tx) * (h01 - h11) + (1.0 - tz) * (h10 - h11)
+    }
+}
+
+fn build_level_scene(
+    level: Option<&PlayableLevel>,
+    theme: &BiomeTheme,
+) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
     let mut terrain = if let Some(lvl) = level
         && let Some(ref hf) = lvl.heightfield
     {
@@ -1408,10 +1933,82 @@ fn build_level_scene(level: Option<&PlayableLevel>) -> (ClusterDag, VoxelGiGrid,
     if let Some(lvl) = level {
         apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps);
     }
-    let canopy = SourceMesh::canopy_forest(20, 77);
+
     let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
 
-    let dag = ClusterDag::build_multi(&[&terrain, &canopy]);
+    if theme.biome != LevelBiome::Alpine && !terrain.positions.is_empty() {
+        let min_h = terrain_heights.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
+        let max_h = terrain_heights
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let span_h = (max_h - min_h).max(TERRAIN_HEIGHT_SCALE).max(1e-4);
+        for i in 0..terrain.positions.len() {
+            let elev = ((terrain.positions[i][1] - min_h) / span_h).clamp(0.0, 1.0);
+            let slope = 1.0 - terrain.normals[i][1].clamp(0.0, 1.0);
+            terrain.colors[i] = if elev > 0.72 && slope < 0.35 {
+                theme.terrain_high_tint
+            } else if slope > 0.25 || elev > 0.55 {
+                theme.terrain_mid_tint
+            } else {
+                [
+                    (theme.terrain_low_tint[0] + 0.10 * elev).clamp(0.0, 1.0),
+                    (theme.terrain_low_tint[1] + 0.08 * elev).clamp(0.0, 1.0),
+                    (theme.terrain_low_tint[2] + 0.06 * elev).clamp(0.0, 1.0),
+                ]
+            };
+        }
+    }
+
+    let mut canopy = SourceMesh::canopy_forest(theme.canopy_trees, theme.canopy_seed);
+    if theme.biome != LevelBiome::Alpine {
+        for c in &mut canopy.colors {
+            c[0] = (c[0] * theme.canopy_tint[0]).clamp(0.0, 1.0);
+            c[1] = (c[1] * theme.canopy_tint[1]).clamp(0.0, 1.0);
+            c[2] = (c[2] * theme.canopy_tint[2]).clamp(0.0, 1.0);
+        }
+    }
+
+    let mut props_mesh = SourceMesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+        is_foliage: false,
+    };
+    if let Some(lvl) = level {
+        for e in lvl.entities.iter().filter(|e| e.kind == LevelEntityKind::Prop) {
+            let prop_src = SourceMesh::biome_prop(theme.prop_kind, e.id.max(1));
+            let base_v = props_mesh.positions.len() as u32;
+            let ground_y = sample_heights_at(&terrain_heights, e.pos[0], e.pos[2]);
+            let (sy, cy) = e.yaw.sin_cos();
+            for p in &prop_src.positions {
+                let rx = p[0] * cy - p[2] * sy;
+                let rz = p[0] * sy + p[2] * cy;
+                props_mesh
+                    .positions
+                    .push([e.pos[0] + rx, ground_y + p[1], e.pos[2] + rz]);
+            }
+            for n in &prop_src.normals {
+                let rx = n[0] * cy - n[2] * sy;
+                let rz = n[0] * sy + n[2] * cy;
+                props_mesh.normals.push([rx, n[1], rz]);
+            }
+            props_mesh.colors.extend_from_slice(&prop_src.colors);
+            for &[a, b, c] in &prop_src.indices {
+                props_mesh
+                    .indices
+                    .push([base_v + a, base_v + b, base_v + c]);
+            }
+        }
+    }
+
+    let dag = if props_mesh.indices.is_empty() {
+        ClusterDag::build_multi(&[&terrain, &canopy])
+    } else {
+        ClusterDag::build_multi(&[&terrain, &canopy, &props_mesh])
+    };
+
     let mut gi_grid = VoxelGiGrid::new(26, 10, 26, [-52.0, -2.0, -52.0], 4.0);
     if let Some(level0) = dag.levels.first() {
         let leaf_bricks: Vec<VoxelBrickLod> = level0
@@ -1640,6 +2237,7 @@ impl CamBasis {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shade_world_vertex(
     pos: [f32; 3],
     norm: [f32; 3],
@@ -1648,6 +2246,7 @@ fn shade_world_vertex(
     gi_grid: &VoxelGiGrid,
     sun_dir: [f32; 3],
     cam_eye: [f32; 3],
+    theme: &BiomeTheme,
 ) -> [f32; 3] {
     let raw_ndotl = dot3(norm, sun_dir);
     let ndotl = if is_foliage {
@@ -1656,9 +2255,9 @@ fn shade_world_vertex(
         raw_ndotl.max(0.0)
     };
     let irr = gi_grid.sample_irradiance(pos, norm);
-    let sun_rad = [1.15_f32, 1.08, 0.96];
+    let sun_rad = theme.sun_color;
     let sky_base = [0.09_f32, 0.12, 0.17];
-    let fog_col = [0.48_f32, 0.64, 0.80];
+    let fog_col = theme.fog_color;
 
     let dx = pos[0] - cam_eye[0];
     let dy = pos[1] - cam_eye[1];
@@ -1676,7 +2275,14 @@ fn shade_world_vertex(
     out
 }
 
-fn render_sky(buf: &mut [u8], w: usize, h: usize, cam: &CamBasis, sun_dir: [f32; 3]) {
+fn render_sky(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cam: &CamBasis,
+    sun_dir: [f32; 3],
+    theme: &BiomeTheme,
+) {
     let sun_cam = [
         dot3(sun_dir, cam.right),
         dot3(sun_dir, cam.up),
@@ -1692,9 +2298,9 @@ fn render_sky(buf: &mut [u8], w: usize, h: usize, cam: &CamBasis, sun_dir: [f32;
     for py in 0..h {
         let t = (py as f32 * inv_h).clamp(0.0, 1.0);
         let horizon = (t * 1.15).min(1.0);
-        let base_r = (26.0 + horizon * 98.0) as u8;
-        let base_g = (58.0 + horizon * 112.0) as u8;
-        let base_b = (114.0 + horizon * 94.0) as u8;
+        let base_r = (theme.sky_top[0] + horizon * (theme.sky_horizon[0] - theme.sky_top[0])) as u8;
+        let base_g = (theme.sky_top[1] + horizon * (theme.sky_horizon[1] - theme.sky_top[1])) as u8;
+        let base_b = (theme.sky_top[2] + horizon * (theme.sky_horizon[2] - theme.sky_top[2])) as u8;
         let row = py * w * 4;
         for px in 0..w {
             let mut r = base_r;

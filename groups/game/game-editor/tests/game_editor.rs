@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use game_editor::{PrefabTemplate, SceneEditor, ScriptGraph, ScriptOp, StreamingWorld, VfxEmitter};
 use game_runtime::NavGrid;
+use live_link::level::{LevelBiome, SculptStamp};
 use live_link::{LiveDocument, MaterialSpec};
 
 #[test]
@@ -123,4 +124,74 @@ fn playable_level_export_and_import_round_trip() {
     let reexported = reimported.export_playable_level("habit_test");
     assert_eq!(reexported.entities.len(), 3);
     assert_eq!(reexported.player_spawn, [2.0, 5.0, 18.0]);
+}
+
+#[test]
+fn scene_editor_brush_clamping_sculpt_undo_redo_and_bslevel_roundtrip() {
+    let mut ed = SceneEditor::new();
+    assert!((ed.brush_radius - 6.0).abs() < 1e-6);
+    assert!((ed.brush_strength - 1.8).abs() < 1e-6);
+    assert_eq!(ed.biome, LevelBiome::Alpine);
+    assert!(ed.sculpt_stamps.is_empty());
+
+    // Brush size and strength clamping + non-finite guard
+    ed.set_brush(0.1, 99.0);
+    assert!((ed.brush_radius - 1.5).abs() < 1e-6);
+    assert!((ed.brush_strength - 6.0).abs() < 1e-6);
+
+    ed.set_brush(50.0, 0.01);
+    assert!((ed.brush_radius - 20.0).abs() < 1e-6);
+    assert!((ed.brush_strength - 0.25).abs() < 1e-6);
+
+    ed.set_brush(f32::NAN, 3.25);
+    assert!((ed.brush_radius - 20.0).abs() < 1e-6);
+    assert!((ed.brush_strength - 3.25).abs() < 1e-6);
+
+    // Sculpt stamp Undo/Redo stack
+    let s1 = SculptStamp {
+        center: [4.0, 2.0, -6.0],
+        radius: 6.0,
+        delta_y: 2.5,
+    };
+    let s2 = SculptStamp {
+        center: [-8.0, 3.0, 10.0],
+        radius: 10.0,
+        delta_y: -1.5,
+    };
+    ed.add_sculpt_stamp(s1);
+    ed.add_sculpt_stamp(s2);
+    assert_eq!(ed.sculpt_stamps.len(), 2);
+
+    assert!(ed.undo_sculpt());
+    assert_eq!(ed.sculpt_stamps, vec![s1]);
+    assert!(ed.undo_sculpt());
+    assert!(ed.sculpt_stamps.is_empty());
+    assert!(!ed.undo_sculpt());
+
+    assert!(ed.redo_sculpt());
+    assert_eq!(ed.sculpt_stamps, vec![s1]);
+    assert!(ed.redo_sculpt());
+    assert_eq!(ed.sculpt_stamps, vec![s1, s2]);
+    assert!(!ed.redo_sculpt());
+
+    // BSLEVEL export -> text -> parse -> import preserves sculpt_stamps + biome
+    ed.biome = LevelBiome::Volcanic;
+    let spawn = ed.create_node("player_spawn", None, [0.0, 4.0, 12.0], 75.0);
+    ed.set_instance_override(spawn, "kind", "spawn").unwrap();
+
+    let exported = ed.export_playable_level("volcanic_arena");
+    assert_eq!(exported.biome, LevelBiome::Volcanic);
+    assert_eq!(exported.sculpt_stamps, vec![s1, s2]);
+
+    let text = exported.to_text().expect("serialize volcanic level");
+    assert!(text.contains("biome,volcanic\n"));
+    let parsed = live_link::level::PlayableLevel::from_text(&text).expect("parse volcanic level");
+
+    let mut reimported = SceneEditor::new();
+    reimported.import_playable_level(&parsed);
+    assert_eq!(reimported.biome, LevelBiome::Volcanic);
+    assert_eq!(reimported.sculpt_stamps, vec![s1, s2]);
+    let reexported = reimported.export_playable_level("volcanic_arena");
+    assert_eq!(reexported.biome, LevelBiome::Volcanic);
+    assert_eq!(reexported.sculpt_stamps, vec![s1, s2]);
 }
