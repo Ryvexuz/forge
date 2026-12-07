@@ -288,3 +288,218 @@ fn acceptance_judge_detects_corruption_and_missing_apps() {
         Err(AcceptanceError::MalformedCapture(_))
     ));
 }
+
+fn indep_ref_srgb_oetf(y: f64) -> f64 {
+    let t = y.clamp(0.0, 1.0);
+    if t <= 0.0031308 {
+        t * 12.92
+    } else {
+        1.055 * t.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn indep_ref_inv3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
+    let c01 = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]);
+    let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
+    let inv = 1.0 / (m[0][0] * c00 + m[0][1] * c01 + m[0][2] * c02);
+    [
+        [
+            c00 * inv,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv,
+        ],
+        [
+            c01 * inv,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv,
+        ],
+        [
+            c02 * inv,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv,
+        ],
+    ]
+}
+
+fn indep_ref_khronos_pbr_neutral(rgb: [f64; 3]) -> [f64; 3] {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let mut c = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+    let x = c[0].min(c[1]).min(c[2]);
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 };
+    for ch in &mut c {
+        *ch -= offset;
+    }
+    let peak = c[0].max(c[1]).max(c[2]);
+    if peak < start_compression {
+        return c;
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - (d * d) / (peak + d - start_compression);
+    for ch in &mut c {
+        *ch *= new_peak / peak;
+    }
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    for ch in &mut c {
+        *ch = *ch * (1.0 - g) + new_peak * g;
+    }
+    c
+}
+
+fn indep_ref_icc_matrix(icc_bytes: &[u8]) -> [[f64; 3]; 3] {
+    let tag_count = u32::from_be_bytes(icc_bytes[128..132].try_into().unwrap()) as usize;
+    let mut cols = [[0.0_f64; 3]; 3];
+    for i in 0..tag_count {
+        let e = 132 + i * 12;
+        let sig = &icc_bytes[e..e + 4];
+        let off = u32::from_be_bytes(icc_bytes[e + 4..e + 8].try_into().unwrap()) as usize;
+        let col = match sig {
+            b"rXYZ" => 0,
+            b"gXYZ" => 1,
+            b"bXYZ" => 2,
+            _ => continue,
+        };
+        for (row, dst_row) in cols.iter_mut().enumerate() {
+            let p = off + 8 + row * 4;
+            let fixed = i32::from_be_bytes(icc_bytes[p..p + 4].try_into().unwrap());
+            dst_row[col] = f64::from(fixed) / 65536.0;
+        }
+    }
+    cols
+}
+
+#[test]
+fn independent_f64_reference_agrees_across_1024_pixels() {
+    const W: u32 = 64;
+    const H: u32 = 16;
+
+    let mut pixels = Vec::with_capacity((W * H) as usize);
+    for y in 0..H {
+        for x in 0..W {
+            let u = f64::from(x) / f64::from(W - 1);
+            let px = match y {
+                0 => {
+                    // Breakpoints & fine low-end sweep around 0.04045 and 0.76
+                    let v = if x < 16 {
+                        [
+                            0.0, 0.001, 0.0031308, 0.01, 0.039, 0.04044, 0.04045, 0.04046,
+                            0.05, 0.1, 0.214041, 0.5, 0.735357, 0.76, 0.9, 1.0,
+                        ][x as usize]
+                    } else {
+                        u
+                    };
+                    [v as f32, (v * 0.9) as f32, (v * 0.8) as f32, 1.0]
+                }
+                1 => [u as f32, u as f32, u as f32, 1.0],
+                2 => [u as f32, 0.0, 0.0, 1.0],
+                3 => [0.0, u as f32, 0.0, 1.0],
+                4 => [0.0, 0.0, u as f32, 1.0],
+                5 => [(0.76 + 0.24 * u) as f32, (0.25 + 0.7 * (1.0 - u)) as f32, (0.2 + 0.6 * u) as f32, 1.0],
+                _ => {
+                    let r = f64::from(y - 6) / 9.0;
+                    let g = f64::from(x % 8) / 7.0;
+                    let b = f64::from(x / 8) / 7.0;
+                    let a = [1.0_f32, 0.75, 0.5, 0.25][((x + y) as usize) % 4];
+                    [r as f32, g as f32, b as f32, a]
+                }
+            };
+            pixels.push(px);
+        }
+    }
+    assert_eq!(pixels.len(), 1024);
+
+    let srgb_icc = encode_icc_profile(&builtin_srgb_icc());
+    let p3_icc = encode_icc_profile(&builtin_display_p3_icc());
+    let view_cfg = OcioViewConfig {
+        config_id: "broadsword-sdr-v1".into(),
+        working_space: WorkingSpace::LinearSrgb,
+        view: ViewTransform::KhronosPbrNeutral,
+        exposure_stops: 0.0,
+        look_lut: None,
+    };
+
+    let resp = process_color_request(
+        W,
+        H,
+        &pixels,
+        &srgb_icc,
+        &p3_icc,
+        "relative_colorimetric",
+        view_cfg.clone(),
+    )
+    .unwrap();
+
+    let m_srgb = indep_ref_icc_matrix(&srgb_icc);
+    let m_p3_inv = indep_ref_inv3x3(indep_ref_icc_matrix(&p3_icc));
+
+    let mut ref_float = Vec::with_capacity(1024);
+    let mut ref_code = Vec::with_capacity(1024);
+    for &px in &pixels {
+        let lin_srgb = [
+            ref_srgb_to_linear(f64::from(px[0])),
+            ref_srgb_to_linear(f64::from(px[1])),
+            ref_srgb_to_linear(f64::from(px[2])),
+        ];
+        let xyz = [
+            m_srgb[0][0] * lin_srgb[0] + m_srgb[0][1] * lin_srgb[1] + m_srgb[0][2] * lin_srgb[2],
+            m_srgb[1][0] * lin_srgb[0] + m_srgb[1][1] * lin_srgb[1] + m_srgb[1][2] * lin_srgb[2],
+            m_srgb[2][0] * lin_srgb[0] + m_srgb[2][1] * lin_srgb[1] + m_srgb[2][2] * lin_srgb[2],
+        ];
+        let lin_p3 = [
+            (m_p3_inv[0][0] * xyz[0] + m_p3_inv[0][1] * xyz[1] + m_p3_inv[0][2] * xyz[2]).clamp(0.0, 1.0),
+            (m_p3_inv[1][0] * xyz[0] + m_p3_inv[1][1] * xyz[1] + m_p3_inv[1][2] * xyz[2]).clamp(0.0, 1.0),
+            (m_p3_inv[2][0] * xyz[0] + m_p3_inv[2][1] * xyz[1] + m_p3_inv[2][2] * xyz[2]).clamp(0.0, 1.0),
+        ];
+        let toned = indep_ref_khronos_pbr_neutral(lin_p3);
+        let disp = [
+            indep_ref_srgb_oetf(toned[0]),
+            indep_ref_srgb_oetf(toned[1]),
+            indep_ref_srgb_oetf(toned[2]),
+        ];
+        ref_float.push([disp[0] as f32, disp[1] as f32, disp[2] as f32]);
+        ref_code.push([
+            (disp[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (disp[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (disp[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]);
+    }
+
+    let ref_case = ReferenceCase {
+        case_id: "sdr_neutral_p3_1024".into(),
+        width: W,
+        height: H,
+        config_hash: view_cfg.config_hash(),
+        view_id: "KhronosPbrNeutral".into(),
+        float_rgb: ref_float,
+        code_rgb: ref_code,
+    };
+
+    let mut roster = BTreeMap::new();
+    roster.insert("raster".into(), "test-exe-hash".into());
+    let cap = AppCapture {
+        app_id: "raster".into(),
+        case_id: "sdr_neutral_p3_1024".into(),
+        executable_hash: "test-exe-hash".into(),
+        config_hash: view_cfg.config_hash(),
+        view_id: "KhronosPbrNeutral".into(),
+        width: W,
+        height: H,
+        float_rgb: resp.float_rgb,
+        code_rgb: resp.code_rgb,
+    };
+
+    let judged = judge_all_apps(
+        &roster,
+        &[ref_case],
+        &[cap],
+        REFERENCE_ABS_TOL,
+        DISPLAY_CODE_TOL,
+    )
+    .unwrap();
+    assert_eq!(judged.len(), 1);
+    assert_eq!(judged[0].samples, 1024 * 3);
+    assert_eq!(judged[0].over_limit, 0);
+    assert!(judged[0].max_abs <= REFERENCE_ABS_TOL);
+    assert!(judged[0].max_code <= DISPLAY_CODE_TOL);
+}
