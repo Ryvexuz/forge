@@ -286,3 +286,119 @@ fn studio_sculpt_and_entity_placement_exports_valid_bslevel() {
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn studio_entity_undo_redo_delete_and_level_reload_round_trip() {
+    use desktop_studio::PlacementTool;
+    use live_link::level::LevelEntityKind;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.65;
+
+    assert!(app.apply_sculpt_brush(0.50, 0.50, true));
+    let id1 = app
+        .place_entity_at_norm(0.45, 0.52, LevelEntityKind::Crystal)
+        .expect("place first crystal");
+    let id2 = app
+        .place_entity_at_norm(0.55, 0.50, LevelEntityKind::PatrolDrone)
+        .expect("place drone");
+    assert_eq!(app.placed_entities.len(), 2);
+    assert_eq!(app.selected_entity_id, Some(id2));
+
+    // Undo removes the second entity; redo brings it back.
+    assert!(app.undo_entity_edit());
+    assert_eq!(app.placed_entities.len(), 1);
+    assert!(app.redo_entity_edit());
+    assert_eq!(app.placed_entities.len(), 2);
+
+    // Switch back to Orbit mode and click near the first crystal to select & delete it.
+    app.placement_tool = PlacementTool::Orbit;
+    let picked = app.select_entity_at_norm(0.45, 0.52);
+    assert_eq!(picked, Some(id1), "expected screen-space pick on crystal #1");
+    assert!(app.handle_event(HostEvent::DeleteSelected).unwrap());
+    assert_eq!(app.placed_entities.len(), 1);
+    assert_eq!(app.placed_entities[0].id, id2);
+
+    // Export, spin up a clean Studio instance, and reload from disk: terrain sculpt + entity restored.
+    let out_dir = std::env::temp_dir().join(format!("bs-studio-reload-{}", std::process::id()));
+    let out_path = out_dir.join("authored_world.bslevel");
+    let expected_stamp_pos = app.sculpt_stamps[0].center;
+    app.export_level_to_path(&out_path).expect("export .bslevel");
+
+    let mut reloaded_app = DesktopStudioApp::new();
+    reloaded_app.paused = true;
+    reloaded_app.camera_zoom = 0.65;
+    let loaded = reloaded_app
+        .load_level_from_path(&out_path)
+        .expect("reload authored level into clean studio");
+    assert_eq!(loaded.entities.len(), 1);
+    assert_eq!(reloaded_app.placed_entities.len(), 1);
+    assert_eq!(reloaded_app.placed_entities[0].id, id2);
+    assert_eq!(reloaded_app.sculpt_stamps.len(), 1);
+    assert!((reloaded_app.sculpt_stamps[0].center[0] - expected_stamp_pos[0]).abs() < 1e-4);
+    let reloaded_hash = reloaded_app.step_and_render().expect("render reloaded studio");
+    assert_ne!(reloaded_hash, 0);
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn studio_pie_playtest_collects_crystals_without_mutating_authored_scene() {
+    use live_link::level::LevelEntityKind;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.65;
+
+    assert!(app.apply_sculpt_brush(0.50, 0.50, true));
+    // Place crystal slightly in front of spawn [0, y, 0] along camera forward (-sin(0.45), -cos(0.45)),
+    // i.e., aim slightly above viewport center, and a patrol drone nearby.
+    let crystal_id = app
+        .place_entity_at_norm(0.50, 0.45, LevelEntityKind::Crystal)
+        .expect("place forward crystal");
+    let drone_id = app
+        .place_entity_at_norm(0.58, 0.50, LevelEntityKind::PatrolDrone)
+        .expect("place drone");
+    let authored_snapshot = app.placed_entities.clone();
+    let authored_stamps = app.sculpt_stamps.clone();
+
+    // Enter PIE via 'P' -> HostEvent::TogglePlaytest
+    assert!(app.handle_event(HostEvent::TogglePlaytest).unwrap());
+    assert!(app.playtest.is_some());
+
+    // Move forward repeatedly with W toward the crystal until collected (or timeout).
+    for _ in 0..24 {
+        assert!(
+            app.handle_event(HostEvent::PlaytestMove {
+                forward: 1.0,
+                right: 0.0,
+            })
+            .unwrap()
+        );
+        let _ = app.step_and_render().expect("render PIE frame");
+        if app
+            .playtest
+            .as_ref()
+            .is_some_and(|p| p.collected_ids.contains(&crystal_id))
+        {
+            break;
+        }
+    }
+
+    let pie = app.playtest.as_ref().expect("still in PIE");
+    assert!(
+        pie.collected_ids.contains(&crystal_id),
+        "expected player movement in PIE to collect crystal #{crystal_id} (player_pos={:?}, active_entities={:?})",
+        pie.player_pos,
+        pie.active_entities
+    );
+    assert!(pie.distance_moved > 0.5);
+    assert!(pie.active_entities.iter().any(|e| e.id == drone_id));
+
+    // Exit PIE and confirm authored entities and sculpt stamps remained untouched.
+    assert!(app.handle_event(HostEvent::TogglePlaytest).unwrap());
+    assert!(app.playtest.is_none());
+    assert_eq!(app.placed_entities, authored_snapshot);
+    assert_eq!(app.sculpt_stamps, authored_stamps);
+}

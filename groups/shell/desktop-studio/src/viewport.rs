@@ -2,6 +2,7 @@
 //! with live `adaptive-geom` depth-buffered Cluster DAG + Voxel GI rasterization.
 
 use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
+use live_link::level::{LevelEntity, LevelEntityKind};
 use studio_shell::{StudioId, StudioMode, StudioPreset, WorkflowOutcome};
 
 pub const VIEWPORT_WIDTH: usize = 1280;
@@ -476,6 +477,13 @@ fn edge_fn(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
     (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
 }
 
+pub struct PlaytestOverlay<'a> {
+    pub player_pos: [f32; 3],
+    pub collected: usize,
+    pub total_crystals: usize,
+    pub active_entities: &'a [LevelEntity],
+}
+
 pub struct ViewportRenderState<'a> {
     pub active_studio: StudioId,
     pub active_mode: StudioMode,
@@ -496,6 +504,9 @@ pub struct ViewportRenderState<'a> {
     pub sculpt_mode: bool,
     pub placement_tool_label: &'a str,
     pub placed_entity_count: usize,
+    pub placed_entities: &'a [LevelEntity],
+    pub selected_entity_id: Option<u64>,
+    pub playtest_overlay: Option<PlaytestOverlay<'a>>,
     pub sculpt_refit_count: u64,
     pub last_refit_us: f64,
     pub camera_zoom: f32,
@@ -797,7 +808,7 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         lx + 14,
         ly + 14,
         1,
-        "[1-9] Studio  [Drag/Arrows] Orbit  [R] Preset  S:SCULPT  U:GPU/CPU  G:ADAPTIVE  V:VIZ  +/-:ZOOM  [Space] Pause  [Esc] Exit",
+        "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  B:TOOL  P:PIE  DEL:REM  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  F5:Play  [Esc] Exit",
         rgb(192, 204, 224),
     );
     let badge = format!("FRAME {:04}", state.frame_index);
@@ -1224,28 +1235,113 @@ fn render_adaptive_viewport(
         render_adaptive_cpu_fallback(fb, state, accent, clip);
     }
 
+    render_entity_overlays(fb, state, clip);
+
     // Compact live Adaptive Cut HUD pill inside bottom-left of 3D viewport
     let hud_x = clip.x0 + 10;
     let hud_y = clip.y1 - 28;
-    let hud_text = format!(
-        "{} | TOOL:{} | ENTITIES:{} | CUT: HW {} | SW {} | VOX {} | TRIS {}/{}",
-        if state.use_gpu_visbuffer && state.gpu_rgba.is_some() {
-            "GPU"
-        } else {
-            "CPU"
-        },
-        state.placement_tool_label,
-        state.placed_entity_count,
-        state.cut.hw_clusters.len(),
-        state.cut.sw_clusters.len(),
-        state.cut.voxel_bricks.len(),
-        state.cut.active_tris,
-        state.dag.source_tri_count
-    );
+    let hud_text = if let Some(ref pie) = state.playtest_overlay {
+        format!(
+            "PIE PLAYTEST {}/{} | MOVE:WASD/X | P:EXIT | {} | TRIS {}/{}",
+            pie.collected,
+            pie.total_crystals,
+            if state.use_gpu_visbuffer && state.gpu_rgba.is_some() {
+                "GPU"
+            } else {
+                "CPU"
+            },
+            state.cut.active_tris,
+            state.dag.source_tri_count
+        )
+    } else {
+        format!(
+            "{} | TOOL:{} | ENTITIES:{} | CUT: HW {} | SW {} | VOX {} | TRIS {}/{}",
+            if state.use_gpu_visbuffer && state.gpu_rgba.is_some() {
+                "GPU"
+            } else {
+                "CPU"
+            },
+            state.placement_tool_label,
+            state.placed_entity_count,
+            state.cut.hw_clusters.len(),
+            state.cut.sw_clusters.len(),
+            state.cut.voxel_bricks.len(),
+            state.cut.active_tris,
+            state.dag.source_tri_count
+        )
+    };
     let hud_w = (hud_text.len() as i32 * 6 + 18).min(clip.x1 - clip.x0 - 20);
     fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, rgb(18, 22, 32));
     fb.stroke_rounded_rect(hud_x, hud_y, hud_w, 20, 4, accent);
     fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, rgb(228, 236, 248));
+}
+
+fn render_entity_overlays(
+    fb: &mut StudioFramebuffer,
+    state: &ViewportRenderState<'_>,
+    clip: ClipRect,
+) {
+    let cam = CamBasis::from_camera(state.camera_view, clip);
+    let entities = state
+        .playtest_overlay
+        .as_ref()
+        .map_or(state.placed_entities, |pie| pie.active_entities);
+
+    for ent in entities {
+        let base = ent.pos;
+        let top = [base[0], base[1] + 2.4, base[2]];
+        let (Some(p_base), Some(p_top)) = (cam.project(base), cam.project(top)) else {
+            continue;
+        };
+        let cx = p_top.0 as i32;
+        let cy = p_top.1 as i32;
+        if cx < clip.x0 || cx >= clip.x1 || cy < clip.y0 || cy >= clip.y1 {
+            continue;
+        }
+        let col = match ent.kind {
+            LevelEntityKind::Crystal => rgb(255, 224, 72),
+            LevelEntityKind::PatrolDrone => rgb(255, 108, 64),
+            LevelEntityKind::PlayerSpawn => rgb(92, 235, 160),
+            LevelEntityKind::Prop => rgb(88, 206, 228),
+        };
+        fb.draw_line_clipped(p_base.0 as i32, p_base.1 as i32, cx, cy, col, clip);
+        let r = 6_i32;
+        fb.draw_line_clipped(cx, cy - r, cx + r, cy, col, clip);
+        fb.draw_line_clipped(cx + r, cy, cx, cy + r, col, clip);
+        fb.draw_line_clipped(cx, cy + r, cx - r, cy, col, clip);
+        fb.draw_line_clipped(cx - r, cy, cx, cy - r, col, clip);
+
+        if state.playtest_overlay.is_none() && state.selected_entity_id == Some(ent.id) {
+            let sr = 10_i32;
+            let sel_col = rgb(255, 255, 255);
+            fb.draw_line_clipped(cx - sr, cy - sr, cx + sr, cy - sr, sel_col, clip);
+            fb.draw_line_clipped(cx + sr, cy - sr, cx + sr, cy + sr, sel_col, clip);
+            fb.draw_line_clipped(cx + sr, cy + sr, cx - sr, cy + sr, sel_col, clip);
+            fb.draw_line_clipped(cx - sr, cy + sr, cx - sr, cy - sr, sel_col, clip);
+            let label = format!("#{}", ent.id);
+            let lx = (cx + 12).min(clip.x1 - 32);
+            let ly = (cy - 4).clamp(clip.y0 + 4, clip.y1 - 14);
+            fb.draw_text(lx, ly, 1, &label, sel_col);
+        }
+    }
+
+    if let Some(ref pie) = state.playtest_overlay {
+        let base = pie.player_pos;
+        let head = [base[0], base[1] + 2.6, base[2]];
+        if let (Some(pb), Some(ph)) = (cam.project(base), cam.project(head)) {
+            let px = ph.0 as i32;
+            let py = ph.1 as i32;
+            let p_col = rgb(92, 235, 160);
+            fb.draw_line_clipped(pb.0 as i32, pb.1 as i32, px, py, p_col, clip);
+            if px >= clip.x0 + 6 && px < clip.x1 - 6 && py >= clip.y0 + 6 && py < clip.y1 - 6 {
+                fb.fill_rect(px - 4, py - 4, 9, 9, p_col);
+                fb.draw_line_clipped(px - 6, py - 6, px + 6, py - 6, rgb(255, 255, 255), clip);
+                fb.draw_line_clipped(px + 6, py - 6, px + 6, py + 6, rgb(255, 255, 255), clip);
+                fb.draw_line_clipped(px + 6, py + 6, px - 6, py + 6, rgb(255, 255, 255), clip);
+                fb.draw_line_clipped(px - 6, py + 6, px - 6, py - 6, rgb(255, 255, 255), clip);
+            }
+        }
+    }
 }
 
 fn render_adaptive_cpu_fallback(

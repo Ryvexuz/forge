@@ -20,8 +20,9 @@ use studio_shell::{
 };
 pub use viewport::AdaptiveVizMode;
 use viewport::{
-    STUDIO_ORDER, StudioFramebuffer, VIEWPORT_3D_H, VIEWPORT_3D_W, VIEWPORT_HEIGHT, VIEWPORT_RECT,
-    VIEWPORT_WIDTH, ViewportRenderState, hit_test_tab, point_in_viewport, render_studio_frame,
+    PlaytestOverlay, STUDIO_ORDER, StudioFramebuffer, VIEWPORT_3D_H, VIEWPORT_3D_W,
+    VIEWPORT_HEIGHT, VIEWPORT_RECT, VIEWPORT_WIDTH, ViewportRenderState, hit_test_tab,
+    point_in_viewport, render_studio_frame,
 };
 use win32_host::{HostEvent, Placement, Win32Window};
 
@@ -64,6 +65,17 @@ impl PlacementTool {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct PlaytestState {
+    pub player_pos: [f32; 3],
+    pub player_yaw: f32,
+    pub collected_ids: Vec<u64>,
+    pub active_entities: Vec<LevelEntity>,
+    pub drone_phase: f32,
+    pub total_crystals: usize,
+    pub distance_moved: f32,
+}
+
 pub struct DesktopStudioApp {
     pub workspace: StudioWorkspace,
     pub active_studio: StudioId,
@@ -80,6 +92,10 @@ pub struct DesktopStudioApp {
     pub placement_tool: PlacementTool,
     pub sculpt_stamps: Vec<SculptStamp>,
     pub placed_entities: Vec<LevelEntity>,
+    pub selected_entity_id: Option<u64>,
+    entity_undo_stack: Vec<Vec<LevelEntity>>,
+    entity_redo_stack: Vec<Vec<LevelEntity>>,
+    pub playtest: Option<PlaytestState>,
     next_entity_id: u64,
     pub last_level_status: String,
     pub sculpt_refit_count: u64,
@@ -180,6 +196,10 @@ impl DesktopStudioApp {
             placement_tool: PlacementTool::Orbit,
             sculpt_stamps: Vec::new(),
             placed_entities: Vec::new(),
+            selected_entity_id: None,
+            entity_undo_stack: Vec::new(),
+            entity_redo_stack: Vec::new(),
+            playtest: None,
             next_entity_id: 1,
             last_level_status: String::new(),
             sculpt_refit_count: 0,
@@ -405,6 +425,14 @@ impl DesktopStudioApp {
         true
     }
 
+    fn push_entity_undo(&mut self) {
+        if self.entity_undo_stack.len() >= 64 {
+            self.entity_undo_stack.remove(0);
+        }
+        self.entity_undo_stack.push(self.placed_entities.clone());
+        self.entity_redo_stack.clear();
+    }
+
     pub fn place_entity_at_norm(
         &mut self,
         norm_x: f32,
@@ -418,6 +446,7 @@ impl DesktopStudioApp {
         let ray_dir = viewport_ray_dir(&view, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
         let (hx, hz) = self.intersect_terrain_ray(view.eye, ray_dir)?;
         let hy = self.sample_terrain_height(hx, hz);
+        self.push_entity_undo();
         let id = self.next_entity_id;
         self.next_entity_id += 1;
         let name = format!("{}_{}", kind.as_str(), id);
@@ -433,7 +462,291 @@ impl DesktopStudioApp {
             yaw: 0.0,
             speed,
         });
+        self.selected_entity_id = Some(id);
         Some(id)
+    }
+
+    pub fn select_entity_at_norm(&mut self, norm_x: f32, norm_y: f32) -> Option<u64> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return None;
+        }
+        let view = self.compute_camera_view();
+        let f = normalize3(view.forward);
+        let world_up = if f[1].abs() > 0.99 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let right = normalize3(cross3(f, world_up));
+        let up = cross3(right, f);
+        let tan_half_v = (view.fov_y_rad.clamp(0.05, 3.0) * 0.5).tan().max(1e-4);
+        let aspect = (VIEWPORT_3D_W.max(1) as f32) / (VIEWPORT_3D_H.max(1) as f32);
+        let tan_half_h = tan_half_v * aspect;
+
+        let mut best: Option<(u64, f32)> = None;
+        let max_d2 = 0.08_f32 * 0.08_f32;
+        for ent in &self.placed_entities {
+            let rel = [
+                ent.pos[0] - view.eye[0],
+                (ent.pos[1] + 1.0) - view.eye[1],
+                ent.pos[2] - view.eye[2],
+            ];
+            let z_cam = dot3(rel, f);
+            if z_cam <= 0.2 {
+                continue;
+            }
+            let x_ndc = dot3(rel, right) / (z_cam * tan_half_h);
+            let y_ndc = dot3(rel, up) / (z_cam * tan_half_v);
+            let px_norm = 0.5 + 0.5 * x_ndc;
+            let py_norm = 0.5 - 0.5 * y_ndc;
+            let dx = px_norm - norm_x;
+            let dy = py_norm - norm_y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= max_d2 && best.is_none_or(|(_, bd2)| d2 < bd2) {
+                best = Some((ent.id, d2));
+            }
+        }
+        self.selected_entity_id = best.map(|(id, _)| id);
+        self.selected_entity_id
+    }
+
+    pub fn delete_selected_entity(&mut self) -> bool {
+        let Some(sel_id) = self.selected_entity_id else {
+            return false;
+        };
+        let Some(pos) = self.placed_entities.iter().position(|e| e.id == sel_id) else {
+            self.selected_entity_id = None;
+            return false;
+        };
+        self.push_entity_undo();
+        self.placed_entities.remove(pos);
+        self.selected_entity_id = None;
+        true
+    }
+
+    pub fn undo_entity_edit(&mut self) -> bool {
+        let Some(prev) = self.entity_undo_stack.pop() else {
+            return false;
+        };
+        self.entity_redo_stack.push(self.placed_entities.clone());
+        self.placed_entities = prev;
+        if let Some(sel) = self.selected_entity_id
+            && !self.placed_entities.iter().any(|e| e.id == sel)
+        {
+            self.selected_entity_id = None;
+        }
+        true
+    }
+
+    pub fn redo_entity_edit(&mut self) -> bool {
+        let Some(next) = self.entity_redo_stack.pop() else {
+            return false;
+        };
+        self.entity_undo_stack.push(self.placed_entities.clone());
+        self.placed_entities = next;
+        if let Some(sel) = self.selected_entity_id
+            && !self.placed_entities.iter().any(|e| e.id == sel)
+        {
+            self.selected_entity_id = None;
+        }
+        true
+    }
+
+    pub fn load_level_from_path(&mut self, path: &Path) -> Result<PlayableLevel, String> {
+        let level = PlayableLevel::load_from_path(path).map_err(|e| e.to_string())?;
+        let mut base = SourceMesh::terrain_grid(
+            TERRAIN_NX,
+            TERRAIN_NZ,
+            TERRAIN_WORLD_SIZE,
+            TERRAIN_HEIGHT_SCALE,
+        );
+        let half = TERRAIN_WORLD_SIZE * 0.5;
+        let cell_x = TERRAIN_WORLD_SIZE / TERRAIN_NX as f32;
+        let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
+        let vx = TERRAIN_NX + 1;
+
+        for stamp in &level.sculpt_stamps {
+            if stamp.radius <= 1e-4 {
+                continue;
+            }
+            let r2_max = stamp.radius * stamp.radius;
+            let ix_min = (((stamp.center[0] - stamp.radius + half) / cell_x).floor() as isize)
+                .clamp(0, TERRAIN_NX as isize) as usize;
+            let ix_max = (((stamp.center[0] + stamp.radius + half) / cell_x).ceil() as isize)
+                .clamp(0, TERRAIN_NX as isize) as usize;
+            let iz_min = (((stamp.center[2] - stamp.radius + half) / cell_z).floor() as isize)
+                .clamp(0, TERRAIN_NZ as isize) as usize;
+            let iz_max = (((stamp.center[2] + stamp.radius + half) / cell_z).ceil() as isize)
+                .clamp(0, TERRAIN_NZ as isize) as usize;
+            for iz in iz_min..=iz_max {
+                for ix in ix_min..=ix_max {
+                    let idx = iz * vx + ix;
+                    let dx = base.positions[idx][0] - stamp.center[0];
+                    let dz = base.positions[idx][2] - stamp.center[2];
+                    let d2 = dx * dx + dz * dz;
+                    if d2 < r2_max {
+                        let u = 1.0 - d2 / r2_max;
+                        let w = u * u;
+                        base.positions[idx][1] =
+                            (base.positions[idx][1] + stamp.delta_y * w).clamp(-8.0, 36.0);
+                    }
+                }
+            }
+        }
+
+        for iz in 0..=TERRAIN_NZ {
+            let iz_d = iz.saturating_sub(1);
+            let iz_u = (iz + 1).min(TERRAIN_NZ);
+            let dz_span = ((iz_u - iz_d) as f32 * cell_z).max(1e-4);
+            for ix in 0..=TERRAIN_NX {
+                let ix_l = ix.saturating_sub(1);
+                let ix_r = (ix + 1).min(TERRAIN_NX);
+                let dx_span = ((ix_r - ix_l) as f32 * cell_x).max(1e-4);
+                let hl = base.positions[iz * vx + ix_l][1];
+                let hr = base.positions[iz * vx + ix_r][1];
+                let hd = base.positions[iz_d * vx + ix][1];
+                let hu = base.positions[iz_u * vx + ix][1];
+                base.normals[iz * vx + ix] = normalize3([-(hr - hl) / dx_span, 1.0, -(hu - hd) / dz_span]);
+            }
+        }
+
+        self.sculpt_positions = base.positions.clone();
+        self.sculpt_normals = base.normals.clone();
+        self.mutable_grid = MutableClusterGrid::with_chunks(base, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
+
+        let mut gi_grid = VoxelGiGrid::new(24, 12, 24, [-52.0, -2.0, -52.0], 4.5);
+        if let Some(level0) = self.mutable_grid.dag.levels.first() {
+            let leaf_bricks: Vec<VoxelBrickLod> = level0
+                .cluster_ids
+                .iter()
+                .filter_map(|&cid| {
+                    self.mutable_grid.dag.clusters[cid]
+                        .voxel_brick_idx
+                        .map(|bi| self.mutable_grid.dag.voxels[bi].clone())
+                })
+                .collect();
+            gi_grid.inject_bricks(&leaf_bricks);
+            gi_grid.propagate_sun_sky_bounce(
+                [0.45, 0.85, 0.30],
+                [2.4, 2.25, 1.95],
+                [0.45, 0.65, 0.95],
+                2,
+            );
+        }
+        self.gi_grid = gi_grid;
+        if let Some(ref mut vis) = self.gpu_vis {
+            vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
+        }
+
+        self.sculpt_stamps = level.sculpt_stamps.clone();
+        self.placed_entities = level.entities.clone();
+        self.next_entity_id = self
+            .placed_entities
+            .iter()
+            .map(|e| e.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.entity_undo_stack.clear();
+        self.entity_redo_stack.clear();
+        self.selected_entity_id = None;
+        self.playtest = None;
+
+        let view = self.compute_camera_view();
+        self.last_cut = self.mutable_grid.dag.select_cut(&view, &self.cut_config);
+        self.last_level_status = format!("loaded {}", path.display());
+        Ok(level)
+    }
+
+    pub fn toggle_playtest(&mut self) -> bool {
+        if self.playtest.is_some() {
+            self.playtest = None;
+            return false;
+        }
+        let spawn = self
+            .placed_entities
+            .iter()
+            .find(|e| e.kind == LevelEntityKind::PlayerSpawn)
+            .map(|e| e.pos)
+            .unwrap_or([0.0, self.sample_terrain_height(0.0, 0.0), 0.0]);
+        let total_crystals = self
+            .placed_entities
+            .iter()
+            .filter(|e| e.kind == LevelEntityKind::Crystal)
+            .count();
+        self.sculpt_mode = false;
+        self.placement_tool = PlacementTool::Orbit;
+        self.playtest = Some(PlaytestState {
+            player_pos: spawn,
+            player_yaw: 0.0,
+            collected_ids: Vec::new(),
+            active_entities: self.placed_entities.clone(),
+            drone_phase: 0.0,
+            total_crystals,
+            distance_moved: 0.0,
+        });
+        true
+    }
+
+    pub fn step_playtest(&mut self, forward_input: f32, right_input: f32, dt: f32) -> bool {
+        let Some(mut pie) = self.playtest.take() else {
+            return false;
+        };
+        let dt = dt.clamp(0.0, 0.25);
+        let cam = self.compute_camera_view();
+        let fx = cam.forward[0];
+        let fz = cam.forward[2];
+        let flen = (fx * fx + fz * fz).sqrt().max(1e-4);
+        let fwd_xz = [fx / flen, fz / flen];
+        let right_xz = [-fwd_xz[1], fwd_xz[0]];
+
+        let move_x = fwd_xz[0] * forward_input + right_xz[0] * right_input;
+        let move_z = fwd_xz[1] * forward_input + right_xz[1] * right_input;
+        let move_len = (move_x * move_x + move_z * move_z).sqrt();
+        if move_len > 1e-4 && dt > 0.0 {
+            let speed = 18.0_f32;
+            let step = speed * dt;
+            let half = TERRAIN_WORLD_SIZE * 0.5 - 1.0;
+            let old_x = pie.player_pos[0];
+            let old_z = pie.player_pos[2];
+            pie.player_pos[0] = (old_x + (move_x / move_len) * step).clamp(-half, half);
+            pie.player_pos[2] = (old_z + (move_z / move_len) * step).clamp(-half, half);
+            pie.player_yaw = (move_x / move_len).atan2(move_z / move_len);
+            let dx = pie.player_pos[0] - old_x;
+            let dz = pie.player_pos[2] - old_z;
+            pie.distance_moved += (dx * dx + dz * dz).sqrt();
+        }
+        pie.player_pos[1] = self.sample_terrain_height(pie.player_pos[0], pie.player_pos[2]);
+
+        pie.drone_phase += dt;
+        let drone_delta = 1.8 * dt;
+        for ent in &mut pie.active_entities {
+            if ent.kind == LevelEntityKind::PatrolDrone {
+                let ang = pie.drone_phase * 2.2 + ent.id as f32;
+                let half = TERRAIN_WORLD_SIZE * 0.5 - 1.0;
+                ent.pos[0] = (ent.pos[0] + ang.cos() * drone_delta).clamp(-half, half);
+                ent.pos[2] = (ent.pos[2] + ang.sin() * drone_delta).clamp(-half, half);
+                ent.pos[1] = self.sample_terrain_height(ent.pos[0], ent.pos[2]);
+            }
+        }
+
+        let px = pie.player_pos[0];
+        let pz = pie.player_pos[2];
+        let mut newly_collected = Vec::new();
+        pie.active_entities.retain(|ent| {
+            if ent.kind == LevelEntityKind::Crystal {
+                let dx = ent.pos[0] - px;
+                let dz = ent.pos[2] - pz;
+                if dx * dx + dz * dz <= 9.0 {
+                    newly_collected.push(ent.id);
+                    return false;
+                }
+            }
+            true
+        });
+        pie.collected_ids.extend(newly_collected);
+        self.playtest = Some(pie);
+        true
     }
 
     pub fn export_playable_level(&self, name: &str) -> PlayableLevel {
@@ -639,6 +952,9 @@ impl DesktopStudioApp {
                             let raise = !right_button && !shift;
                             let _ = self.apply_sculpt_brush(norm_x, norm_y, raise);
                         }
+                        PlacementTool::Orbit if !self.sculpt_mode && !right_button && self.playtest.is_none() => {
+                            let _ = self.select_entity_at_norm(norm_x, norm_y);
+                        }
                         _ if self.sculpt_mode => {
                             let raise = !right_button && !shift;
                             let _ = self.apply_sculpt_brush(norm_x, norm_y, raise);
@@ -646,6 +962,32 @@ impl DesktopStudioApp {
                         _ => {}
                     }
                 }
+            }
+            HostEvent::Undo => {
+                let _ = self.undo_entity_edit();
+            }
+            HostEvent::Redo => {
+                let _ = self.redo_entity_edit();
+            }
+            HostEvent::DeleteSelected => {
+                let _ = self.delete_selected_entity();
+            }
+            HostEvent::SaveLevel => {
+                let out_path = resolve_studio_level_path();
+                let _ = self.export_level_to_path(&out_path)?;
+                self.last_level_status = format!("saved {}", out_path.display());
+            }
+            HostEvent::LoadLevel => {
+                let out_path = resolve_studio_level_path();
+                if out_path.is_file() {
+                    let _ = self.load_level_from_path(&out_path)?;
+                }
+            }
+            HostEvent::TogglePlaytest => {
+                let _ = self.toggle_playtest();
+            }
+            HostEvent::PlaytestMove { forward, right } => {
+                let _ = self.step_playtest(forward, right, 0.16);
             }
             HostEvent::ViewportPointerDrag {
                 x,
@@ -737,8 +1079,11 @@ impl DesktopStudioApp {
             self.workspace.context.core_copies += 1;
         }
         self.verify_invariants()?;
-        if !self.paused {
+        if !self.paused && self.playtest.is_none() {
             self.orbit_yaw += 0.04;
+        }
+        if self.playtest.is_some() {
+            let _ = self.step_playtest(0.0, 0.0, 1.0 / 60.0);
         }
         self.frame_index += 1;
 
@@ -802,6 +1147,14 @@ impl DesktopStudioApp {
             sculpt_mode: self.sculpt_mode,
             placement_tool_label: self.placement_tool.label(),
             placed_entity_count: self.placed_entities.len(),
+            placed_entities: &self.placed_entities,
+            selected_entity_id: self.selected_entity_id,
+            playtest_overlay: self.playtest.as_ref().map(|pie| PlaytestOverlay {
+                player_pos: pie.player_pos,
+                collected: pie.collected_ids.len(),
+                total_crystals: pie.total_crystals,
+                active_entities: &pie.active_entities,
+            }),
             sculpt_refit_count: self.sculpt_refit_count,
             last_refit_us: self.last_refit_us,
             camera_zoom: self.camera_zoom,
@@ -859,6 +1212,10 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn viewport_ray_dir(view: &CameraView, norm_x: f32, norm_y: f32) -> [f32; 3] {

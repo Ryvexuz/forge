@@ -21,6 +21,13 @@ pub enum HostEvent {
     CycleAdaptiveViz,
     ToggleSculptMode,
     CyclePlacementTool,
+    Undo,
+    Redo,
+    DeleteSelected,
+    SaveLevel,
+    LoadLevel,
+    TogglePlaytest,
+    PlaytestMove { forward: f32, right: f32 },
     ExportAndPlayLevel,
     ToggleGpuVisBuffer,
     RunPreset,
@@ -149,6 +156,7 @@ mod imp {
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn LoadCursorW(instance: isize, cursor_name: usize) -> isize;
         fn IsIconic(hwnd: Hwnd) -> i32;
+        fn GetKeyState(n_virt_key: i32) -> i16;
     }
 
     #[link(name = "gdi32")]
@@ -262,95 +270,159 @@ mod imp {
                     state.push_event(HostEvent::Close);
                     return 0;
                 }
-                WM_KEYDOWN => match wparam {
-                    VK_ESCAPE => {
-                        state.close_requested.store(true, Ordering::SeqCst);
-                        state.push_event(HostEvent::Close);
-                        return 0;
-                    }
-                    0x31..=0x39 => {
-                        if let Some(studio) = studio_by_index(wparam - 0x31) {
-                            state.push_event(HostEvent::SelectStudio(studio));
+                WM_KEYDOWN => {
+                    let ctrl_down = unsafe { GetKeyState(0x11) } < 0;
+                    match wparam {
+                        VK_ESCAPE => {
+                            state.close_requested.store(true, Ordering::SeqCst);
+                            state.push_event(HostEvent::Close);
+                            return 0;
                         }
-                        return 0;
+                        0x31..=0x39 => {
+                            if let Some(studio) = studio_by_index(wparam - 0x31) {
+                                state.push_event(HostEvent::SelectStudio(studio));
+                            }
+                            return 0;
+                        }
+                        0x41 => {
+                            // 'A'
+                            state.push_event(HostEvent::PlaytestMove {
+                                forward: 0.0,
+                                right: -1.0,
+                            });
+                            return 0;
+                        }
+                        0x42 => {
+                            // 'B'
+                            state.push_event(HostEvent::CyclePlacementTool);
+                            return 0;
+                        }
+                        0x44 => {
+                            // 'D'
+                            state.push_event(HostEvent::PlaytestMove {
+                                forward: 0.0,
+                                right: 1.0,
+                            });
+                            return 0;
+                        }
+                        0x47 => {
+                            // 'G'
+                            state.push_event(HostEvent::ToggleAdaptive);
+                            return 0;
+                        }
+                        0x4F if ctrl_down => {
+                            // Ctrl+O
+                            state.push_event(HostEvent::LoadLevel);
+                            return 0;
+                        }
+                        0x50 => {
+                            // 'P'
+                            state.push_event(HostEvent::TogglePlaytest);
+                            return 0;
+                        }
+                        0x52 => {
+                            // 'R'
+                            state.push_event(HostEvent::RunPreset);
+                            return 0;
+                        }
+                        0x53 => {
+                            // Ctrl+S saves level; plain 'S' toggles sculpt mode.
+                            if ctrl_down {
+                                state.push_event(HostEvent::SaveLevel);
+                            } else {
+                                state.push_event(HostEvent::ToggleSculptMode);
+                            }
+                            return 0;
+                        }
+                        0x55 => {
+                            // 'U'
+                            state.push_event(HostEvent::ToggleGpuVisBuffer);
+                            return 0;
+                        }
+                        0x56 => {
+                            // 'V'
+                            state.push_event(HostEvent::CycleAdaptiveViz);
+                            return 0;
+                        }
+                        0x57 => {
+                            // 'W'
+                            state.push_event(HostEvent::PlaytestMove {
+                                forward: 1.0,
+                                right: 0.0,
+                            });
+                            return 0;
+                        }
+                        0x58 => {
+                            // 'X'
+                            state.push_event(HostEvent::PlaytestMove {
+                                forward: -1.0,
+                                right: 0.0,
+                            });
+                            return 0;
+                        }
+                        0x59 if ctrl_down => {
+                            // Ctrl+Y
+                            state.push_event(HostEvent::Redo);
+                            return 0;
+                        }
+                        0x5A if ctrl_down => {
+                            // Ctrl+Z
+                            state.push_event(HostEvent::Undo);
+                            return 0;
+                        }
+                        0x2E | 0x08 => {
+                            // Delete / Backspace
+                            state.push_event(HostEvent::DeleteSelected);
+                            return 0;
+                        }
+                        0x74 => {
+                            // VK_F5
+                            state.push_event(HostEvent::ExportAndPlayLevel);
+                            return 0;
+                        }
+                        VK_ADD | VK_OEM_PLUS => {
+                            state.push_event(HostEvent::ZoomFactor(0.82));
+                            return 0;
+                        }
+                        VK_SUBTRACT | VK_OEM_MINUS => {
+                            state.push_event(HostEvent::ZoomFactor(1.22));
+                            return 0;
+                        }
+                        VK_SPACE => {
+                            state.push_event(HostEvent::TogglePause);
+                            return 0;
+                        }
+                        VK_LEFT => {
+                            state.push_event(HostEvent::OrbitDelta {
+                                dyaw: -0.10,
+                                dpitch: 0.0,
+                            });
+                            return 0;
+                        }
+                        VK_RIGHT => {
+                            state.push_event(HostEvent::OrbitDelta {
+                                dyaw: 0.10,
+                                dpitch: 0.0,
+                            });
+                            return 0;
+                        }
+                        VK_UP => {
+                            state.push_event(HostEvent::OrbitDelta {
+                                dyaw: 0.0,
+                                dpitch: -0.08,
+                            });
+                            return 0;
+                        }
+                        VK_DOWN => {
+                            state.push_event(HostEvent::OrbitDelta {
+                                dyaw: 0.0,
+                                dpitch: 0.08,
+                            });
+                            return 0;
+                        }
+                        _ => {}
                     }
-                    0x42 => {
-                        // 'B'
-                        state.push_event(HostEvent::CyclePlacementTool);
-                        return 0;
-                    }
-                    0x47 => {
-                        // 'G'
-                        state.push_event(HostEvent::ToggleAdaptive);
-                        return 0;
-                    }
-                    0x52 => {
-                        // 'R'
-                        state.push_event(HostEvent::RunPreset);
-                        return 0;
-                    }
-                    0x53 => {
-                        // 'S'
-                        state.push_event(HostEvent::ToggleSculptMode);
-                        return 0;
-                    }
-                    0x55 => {
-                        // 'U'
-                        state.push_event(HostEvent::ToggleGpuVisBuffer);
-                        return 0;
-                    }
-                    0x56 => {
-                        // 'V'
-                        state.push_event(HostEvent::CycleAdaptiveViz);
-                        return 0;
-                    }
-                    0x74 => {
-                        // VK_F5
-                        state.push_event(HostEvent::ExportAndPlayLevel);
-                        return 0;
-                    }
-                    VK_ADD | VK_OEM_PLUS => {
-                        state.push_event(HostEvent::ZoomFactor(0.82));
-                        return 0;
-                    }
-                    VK_SUBTRACT | VK_OEM_MINUS => {
-                        state.push_event(HostEvent::ZoomFactor(1.22));
-                        return 0;
-                    }
-                    VK_SPACE => {
-                        state.push_event(HostEvent::TogglePause);
-                        return 0;
-                    }
-                    VK_LEFT => {
-                        state.push_event(HostEvent::OrbitDelta {
-                            dyaw: -0.10,
-                            dpitch: 0.0,
-                        });
-                        return 0;
-                    }
-                    VK_RIGHT => {
-                        state.push_event(HostEvent::OrbitDelta {
-                            dyaw: 0.10,
-                            dpitch: 0.0,
-                        });
-                        return 0;
-                    }
-                    VK_UP => {
-                        state.push_event(HostEvent::OrbitDelta {
-                            dyaw: 0.0,
-                            dpitch: -0.08,
-                        });
-                        return 0;
-                    }
-                    VK_DOWN => {
-                        state.push_event(HostEvent::OrbitDelta {
-                            dyaw: 0.0,
-                            dpitch: 0.08,
-                        });
-                        return 0;
-                    }
-                    _ => {}
-                },
+                }
                 WM_LBUTTONDOWN => {
                     let (x, y) = decode_lparam_xy(lparam);
                     let shift = (wparam & MK_SHIFT) != 0;
