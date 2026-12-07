@@ -10,6 +10,33 @@ pub const MAX_LEVEL_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_LEVEL_ENTITIES: usize = 10_000;
 pub const MAX_LEVEL_STAMPS: usize = 10_000;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LevelBiome {
+    #[default]
+    Alpine,
+    Forest,
+    Volcanic,
+}
+
+impl LevelBiome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Alpine => "alpine",
+            Self::Forest => "forest",
+            Self::Volcanic => "volcanic",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, LevelError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "alpine" => Ok(Self::Alpine),
+            "forest" => Ok(Self::Forest),
+            "volcanic" => Ok(Self::Volcanic),
+            _ => Err(LevelError::Malformed(format!("unknown biome '{raw}'"))),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LevelEntityKind {
     PlayerSpawn,
@@ -91,6 +118,7 @@ impl TerrainHeightfield {
 pub struct PlayableLevel {
     pub version: u32,
     pub name: String,
+    pub biome: LevelBiome,
     pub terrain_world_size: f32,
     pub terrain_height_scale: f32,
     pub player_spawn: [f32; 3],
@@ -139,6 +167,7 @@ impl PlayableLevel {
         Self {
             version: 1,
             name: name.into(),
+            biome: LevelBiome::Alpine,
             terrain_world_size: 96.0,
             terrain_height_scale: 10.0,
             player_spawn: [0.0, 4.0, 28.0],
@@ -237,6 +266,9 @@ impl PlayableLevel {
             self.player_spawn[1],
             self.player_spawn[2],
         ));
+        if self.biome != LevelBiome::Alpine {
+            out.push_str(&format!("biome,{}\n", self.biome.as_str()));
+        }
         if let Some(ref hf) = self.heightfield {
             out.push_str(&format!("heightfield,{},{}\n", hf.ncols, hf.nrows));
             for r in 0..hf.nrows {
@@ -292,6 +324,7 @@ impl PlayableLevel {
         }
 
         let mut seen_world = false;
+        let mut seen_biome = false;
         let mut level = PlayableLevel::new("untitled");
         level.version = version;
         struct PendingHeightfield {
@@ -324,6 +357,13 @@ impl PlayableLevel {
                         parse_f32(cols[5], "spawn.y", line_no)?,
                         parse_f32(cols[6], "spawn.z", line_no)?,
                     ];
+                }
+                Some("biome") => {
+                    if cols.len() != 2 || seen_biome {
+                        return Err(LevelError::Malformed(format!("line {line_no}: invalid biome")));
+                    }
+                    seen_biome = true;
+                    level.biome = LevelBiome::parse(cols[1])?;
                 }
                 Some("heightfield") => {
                     if cols.len() != 3 || pending_hf.is_some() {

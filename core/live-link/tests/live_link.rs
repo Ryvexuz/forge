@@ -162,3 +162,118 @@ NODATA_value -9999
         Err(LevelError::NonFinite(_))
     ));
 }
+
+#[test]
+fn level_biome_roundtrip_backward_compat_and_malformed_rejection() {
+    use live_link::level::{LevelBiome, LevelError, PlayableLevel};
+
+    let alpine = PlayableLevel::new("alpine_default");
+    assert_eq!(alpine.biome, LevelBiome::Alpine);
+    let alpine_text = alpine.to_text().expect("serialize alpine");
+    assert!(
+        !alpine_text.contains("biome,"),
+        "Alpine biome must preserve byte-for-byte legacy serialization"
+    );
+    assert_eq!(
+        PlayableLevel::from_text(&alpine_text).unwrap().biome,
+        LevelBiome::Alpine
+    );
+
+    for (biome, expected_line) in [
+        (LevelBiome::Forest, "biome,forest\n"),
+        (LevelBiome::Volcanic, "biome,volcanic\n"),
+    ] {
+        let mut lvl = PlayableLevel::new("biome_test");
+        lvl.biome = biome;
+        let encoded = lvl.to_text().expect("serialize non-alpine");
+        assert!(encoded.contains(expected_line));
+        let decoded = PlayableLevel::from_text(&encoded).expect("roundtrip biome");
+        assert_eq!(decoded.biome, biome);
+        assert_eq!(decoded.to_text().unwrap(), encoded);
+    }
+
+    assert!(matches!(
+        PlayableLevel::from_text("BSLEVEL 1\nworld,x,96,10,0,0,0\nbiome,swamp\n"),
+        Err(LevelError::Malformed(_))
+    ));
+    assert!(matches!(
+        PlayableLevel::from_text("BSLEVEL 1\nworld,x,96,10,0,0,0\nbiome,forest\nbiome,volcanic\n"),
+        Err(LevelError::Malformed(_))
+    ));
+}
+
+#[test]
+fn step_ap214_export_produces_valid_structure_and_rejects_bad_inputs() {
+    use live_link::export_parametric_step_ap214;
+
+    let step = export_parametric_step_ap214("motor_mount_v1", [0.24, 0.14, 0.08], 0.012)
+        .expect("valid STEP AP214 export");
+    assert!(step.starts_with("ISO-10303-21;\nHEADER;\n"));
+    assert!(step.contains("AUTOMOTIVE_DESIGN"));
+    assert!(step.contains("DATA;\n"));
+    assert!(step.contains("MANIFOLD_SOLID_BREP('motor_mount_v1'"));
+    assert!(step.contains("CLOSED_SHELL("));
+    assert!(step.contains("ADVANCED_FACE("));
+    assert!(step.trim_end().ends_with("ENDSEC;\nEND-ISO-10303-21;"));
+
+    assert!(export_parametric_step_ap214("", [0.2, 0.2, 0.2], 0.01).is_err());
+    assert!(export_parametric_step_ap214("bad", [0.0, 0.2, 0.2], 0.01).is_err());
+    assert!(export_parametric_step_ap214("bad", [f32::NAN, 0.2, 0.2], 0.01).is_err());
+    assert!(export_parametric_step_ap214("bad", [0.2, 0.1, 0.08], 0.04).is_err());
+    assert!(export_parametric_step_ap214("bad", [0.2, 0.1, 0.08], -0.01).is_err());
+}
+
+#[test]
+fn synthetic_dem_presets_parse_via_from_esri_ascii_dem_and_reject_invalid() {
+    use live_link::{PlayableLevel, generate_synthetic_dem_ascii};
+
+    for preset in ["alpine_ridge", "volcanic_caldera", "river_canyon"] {
+        let asc = generate_synthetic_dem_ascii(preset, 17, 42).expect("generate DEM");
+        assert!(asc.starts_with("ncols 17\nnrows 17\n"));
+        let lvl = PlayableLevel::from_esri_ascii_dem(preset, &asc, 96.0, 16.0)
+            .expect("parse generated DEM");
+        let hf = lvl.heightfield.as_ref().expect("heightfield present");
+        assert_eq!((hf.ncols, hf.nrows), (17, 17));
+        let min_h = hf.heights.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_h = hf.heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(min_h >= -1e-4 && max_h <= 16.0 + 1e-4);
+        assert!(max_h - min_h > 10.0, "preset {preset} must have real relief");
+    }
+
+    assert!(generate_synthetic_dem_ascii("unknown_dem", 16, 1).is_err());
+    assert!(generate_synthetic_dem_ascii("alpine_ridge", 1, 1).is_err());
+}
+
+#[test]
+fn pcm16_wav_encoder_writes_valid_riff_header_and_samples() {
+    use live_link::encode_pcm16_wav_bytes;
+
+    let samples: Vec<i16> = vec![0, 1234, -2468, 32767, -32768];
+    let wav = encode_pcm16_wav_bytes(22_050, &samples);
+    assert_eq!(wav.len(), 44 + samples.len() * 2);
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(
+        u32::from_le_bytes(wav[4..8].try_into().unwrap()),
+        36 + (samples.len() * 2) as u32
+    );
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(&wav[12..16], b"fmt ");
+    assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
+    assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
+    assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1); // mono
+    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 22_050);
+    assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 44_100);
+    assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
+    assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+    assert_eq!(&wav[36..40], b"data");
+    assert_eq!(
+        u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+        (samples.len() * 2) as u32
+    );
+
+    for (idx, &expected) in samples.iter().enumerate() {
+        let off = 44 + idx * 2;
+        let decoded = i16::from_le_bytes([wav[off], wav[off + 1]]);
+        assert_eq!(decoded, expected);
+    }
+}

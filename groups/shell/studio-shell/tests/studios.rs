@@ -1,4 +1,11 @@
-use studio_shell::{StudioId, StudioWorkspace, all_studio_presets, execute_studio_preset};
+use std::path::PathBuf;
+
+use asset_db::AssetKind;
+use live_link::LevelBiome;
+use studio_shell::{
+    StudioAction, StudioId, StudioWorkspace, all_studio_presets, apply_studio_action,
+    execute_studio_preset,
+};
 
 #[test]
 fn all_nine_studio_presets_defined_and_executable() {
@@ -31,4 +38,204 @@ fn cad_and_geo_presets_populate_live_link_bodies() {
     execute_studio_preset(&mut ws, StudioId::Geo).unwrap();
     let terrain_body = ws.context.doc.spawn_game_body("geo_terrain_patch").unwrap();
     assert!(terrain_body.mass_kg > 0.0);
+}
+
+#[test]
+fn cad_interactive_parametric_and_step_publish() {
+    let mut ws = StudioWorkspace::default();
+    ws.interactive.cad.cycle_solid();
+    ws.interactive.cad.adjust_fillet(0.004);
+    ws.interactive.cad.adjust_scale(0.25);
+
+    let (uri, step_text) = ws
+        .interactive
+        .cad
+        .export_step_and_publish(&mut ws.context.doc)
+        .expect("export STEP and publish");
+    assert_eq!(uri, "cad://exports/flanged_plate.step");
+    assert!(step_text.contains("ISO-10303-21;"));
+    assert!(step_text.contains("MANIFOLD_SOLID_BREP('flanged_plate'"));
+    assert_eq!(ws.interactive.cad.last_step_bytes, step_text.len());
+    assert!(ws.interactive.cad.last_tri_count > 0);
+
+    let body = ws.context.doc.spawn_game_body("flanged_plate").unwrap();
+    assert!(body.mass_kg > 0.0);
+    assert!(ws.context.doc.db.get_by_uri(&uri).is_some());
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn geo_interactive_dem_builds_playable_level_and_biomes() {
+    let mut ws = StudioWorkspace::default();
+    ws.interactive.geo.cycle_preset(); // volcanic_caldera -> Volcanic
+    ws.interactive.geo.adjust_elevation(6.0);
+
+    let level = ws
+        .interactive
+        .geo
+        .build_playable_level(&mut ws.context.doc)
+        .expect("build playable level");
+    assert_eq!(level.name, "volcanic_caldera");
+    assert_eq!(level.biome, LevelBiome::Volcanic);
+    assert_eq!(ws.interactive.geo.last_dem_dims, (33, 33));
+
+    let hf = level.heightfield.as_ref().expect("heightfield");
+    assert_eq!((hf.ncols, hf.nrows), (33, 33));
+    assert!(
+        ws.context
+            .doc
+            .db
+            .get_by_uri("geo://levels/volcanic_caldera.bslevel")
+            .is_some()
+    );
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn texture_paint_canvas_undo_redo_and_subscriber_invalidation() {
+    let mut ws = StudioWorkspace::default();
+    let sub = ws
+        .context
+        .doc
+        .subscribe("viewport_texture_cache", Some(AssetKind::Texture));
+
+    let before = ws.interactive.paint.pixels.clone();
+    ws.interactive.paint.begin_stroke();
+    ws.interactive.paint.paint_dab(0.5, 0.5);
+    assert_ne!(ws.interactive.paint.pixels, before);
+    assert_eq!(ws.interactive.paint.stroke_count, 1);
+
+    let v1 = ws
+        .interactive
+        .paint
+        .commit_to_asset_db(&mut ws.context.doc.db);
+    assert_eq!(v1, 1);
+    let ev1 = ws.context.doc.db.drain_events(sub);
+    assert_eq!(ev1.len(), 1);
+    assert_eq!(ev1[0].uri, "textures://hero/painted_albedo.png");
+
+    assert!(ws.interactive.paint.undo());
+    assert_eq!(ws.interactive.paint.pixels, before);
+    assert!(ws.interactive.paint.redo());
+    assert_ne!(ws.interactive.paint.pixels, before);
+
+    ws.interactive.paint.cycle_color();
+    ws.interactive.paint.begin_stroke();
+    ws.interactive.paint.paint_dab(0.25, 0.75);
+    let v2 = ws
+        .interactive
+        .paint
+        .commit_to_asset_db(&mut ws.context.doc.db);
+    assert_eq!(v2, 2);
+    let ev2 = ws.context.doc.db.drain_events(sub);
+    assert_eq!(ev2.len(), 1);
+    assert_eq!(ev2[0].version, 2);
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn dev_workspace_scans_forge_previews_files_and_validates_errors() {
+    let mut ws = StudioWorkspace::default();
+
+    // Missing forge_root fails cleanly
+    let missing_err = ws
+        .interactive
+        .dev
+        .scan_workspace(&PathBuf::from("nonexistent_forge_root_dir"))
+        .unwrap_err();
+    assert!(!missing_err.is_empty());
+
+    // Error handling on run_check_selected when no crate is selected or repo_root missing
+    assert!(
+        ws.interactive
+            .dev
+            .run_check_selected(&PathBuf::from("."))
+            .is_err()
+    );
+
+    // Real forge workspace scan using CARGO_MANIFEST_DIR -> projects/forge
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let forge_root = manifest_dir
+        .ancestors()
+        .nth(3)
+        .expect("projects/forge root")
+        .to_path_buf();
+
+    let count = ws
+        .interactive
+        .dev
+        .scan_workspace(&forge_root)
+        .expect("scan forge workspace");
+    assert!(count >= 10, "expected >= 10 crates in forge, found {count}");
+    assert!(ws.interactive.dev.crates.contains(&"core/live-link".to_string()));
+    assert!(
+        ws.interactive
+            .dev
+            .crates
+            .contains(&"groups/shell/studio-shell".to_string())
+    );
+
+    let live_idx = ws
+        .interactive
+        .dev
+        .crates
+        .iter()
+        .position(|c| c == "core/live-link")
+        .unwrap();
+    ws.interactive.dev.select_crate(live_idx, &forge_root);
+    assert!(!ws.interactive.dev.files.is_empty());
+    let lib_idx = ws
+        .interactive
+        .dev
+        .files
+        .iter()
+        .position(|f| f == "src/lib.rs")
+        .expect("src/lib.rs in live-link");
+    ws.interactive.dev.select_file(lib_idx, &forge_root);
+    assert!(!ws.interactive.dev.preview_lines.is_empty());
+
+    // Missing repo_root still fails cleanly without spawning nested cargo
+    let bad_repo_err = ws
+        .interactive
+        .dev
+        .run_check_selected(&PathBuf::from("missing_repo_root_dir"))
+        .unwrap_err();
+    assert!(!bad_repo_err.is_empty());
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn audio_pattern_sequencer_advances_and_synthesizes_valid_wav() {
+    let mut ws = StudioWorkspace::default();
+    let before_step = ws.interactive.audio.steps[0][1];
+    ws.interactive.audio.toggle_step(0, 1);
+    assert_ne!(ws.interactive.audio.steps[0][1], before_step);
+
+    ws.interactive.audio.toggle_play();
+    assert!(ws.interactive.audio.playing);
+    ws.interactive.audio.advance(0.25);
+    assert!(ws.interactive.audio.playhead_step > 0);
+    assert!(ws.interactive.audio.spectrum_bands.iter().any(|&b| b > 0.0));
+
+    let wav = ws
+        .interactive
+        .audio
+        .synthesize_wav_and_publish(&mut ws.context.doc.db);
+    assert!(wav.len() > 44);
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(ws.interactive.audio.last_wav_bytes, wav.len());
+    assert!(ws.interactive.audio.last_peak > 0.05);
+
+    let rec = ws
+        .context
+        .doc
+        .db
+        .get_by_uri("audio://masters/track_01_master.wav")
+        .expect("audio asset stored");
+    assert_eq!(rec.payload.as_slice(), wav.as_slice());
+
+    let out = apply_studio_action(&mut ws, StudioAction::CadCycleSolid).unwrap();
+    assert_eq!(out, "flanged_plate");
+    assert_eq!(ws.context.core_copies, 0);
 }

@@ -151,17 +151,31 @@ pub fn execute_studio_preset(
                 b"rgba:1024x1024:turntable".to_vec(),
             )
         }
-        StudioId::ImageTexture => (
-            "textures://hero/painted_albedo.png".to_string(),
-            AssetKind::Texture,
-            b"pbr:albedo=255,180,90,255;roughness=0.32;metallic=0.85".to_vec(),
-        ),
+        StudioId::ImageTexture => {
+            if ws.interactive.paint.stroke_count == 0 {
+                ws.interactive.paint.begin_stroke();
+                ws.interactive.paint.paint_dab(0.5, 0.5);
+            }
+            let payload: Vec<u8> = ws
+                .interactive
+                .paint
+                .pixels
+                .iter()
+                .flat_map(|px| px.iter().copied())
+                .collect();
+            (
+                "textures://hero/painted_albedo.png".to_string(),
+                AssetKind::Texture,
+                payload,
+            )
+        }
         StudioId::Cad => {
             let rec = ws
                 .context
                 .doc
                 .publish_cad_part("motor_mount_v1", [0.12, 0.08, 0.03], MaterialSpec::aluminum_6061(), 128, 240)
                 .map_err(|e| e.to_string())?;
+            let _ = ws.interactive.cad.export_step_and_publish(&mut ws.context.doc)?;
             let gcode_id = ws.context.doc.db.upsert(
                 "cad://mfg/motor_mount_v1.nc",
                 AssetKind::Generic,
@@ -182,11 +196,14 @@ pub fn execute_studio_preset(
             AssetKind::Generic,
             b"video=1920x1080@60fps;grade=aces;audio=stereo_48khz_-14lufs".to_vec(),
         ),
-        StudioId::Audio => (
-            "audio://masters/track_01_master.wav".to_string(),
-            AssetKind::Audio,
-            b"wav:48000hz;24bit;lufs=-14.0;peak=-0.3dbfs".to_vec(),
-        ),
+        StudioId::Audio => {
+            let wav = ws.interactive.audio.synthesize_wav();
+            (
+                "audio://masters/track_01_master.wav".to_string(),
+                AssetKind::Audio,
+                wav,
+            )
+        }
         StudioId::SimAnalysis => {
             let _ = ws
                 .context
@@ -229,6 +246,7 @@ pub fn execute_studio_preset(
                 .doc
                 .publish_cad_part("geo_terrain_patch", [256.0, 42.0, 256.0], MaterialSpec::structural_steel(), 1024, 1800)
                 .map_err(|e| e.to_string())?;
+            let _ = ws.interactive.geo.build_playable_level(&mut ws.context.doc)?;
             (
                 "geo://exports/terrain_utm18n_map.svg".to_string(),
                 AssetKind::Generic,
@@ -253,4 +271,67 @@ pub fn execute_studio_preset(
         asset_version: rec.version,
         content_hash: rec.content_hash,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StudioAction {
+    CadCycleSolid,
+    CadExportStep,
+    GeoCyclePreset,
+    GeoBuildLevel,
+    PaintDabAndCommit { u: f32, v: f32 },
+    AudioToggleStep { track: usize, step: usize },
+    AudioSynthesizeWav,
+}
+
+pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Result<String, String> {
+    match action {
+        StudioAction::CadCycleSolid => {
+            ws.switch_mode(StudioMode::Cad);
+            ws.interactive.cad.cycle_solid();
+            Ok(ws.interactive.cad.solid_name().to_string())
+        }
+        StudioAction::CadExportStep => {
+            ws.switch_mode(StudioMode::Cad);
+            let (uri, _) = ws.interactive.cad.export_step_and_publish(&mut ws.context.doc)?;
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::GeoCyclePreset => {
+            ws.switch_mode(StudioMode::Geo);
+            ws.interactive.geo.cycle_preset();
+            Ok(ws.interactive.geo.loaded_dem_name.clone())
+        }
+        StudioAction::GeoBuildLevel => {
+            ws.switch_mode(StudioMode::Geo);
+            let level = ws.interactive.geo.build_playable_level(&mut ws.context.doc)?;
+            let uri = format!("geo://levels/{}.bslevel", level.name);
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::PaintDabAndCommit { u, v } => {
+            ws.switch_mode(StudioMode::Paint);
+            ws.interactive.paint.begin_stroke();
+            ws.interactive.paint.paint_dab(u, v);
+            let ver = ws.interactive.paint.commit_to_asset_db(&mut ws.context.doc.db);
+            let uri = "textures://hero/painted_albedo.png".to_string();
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(format!("{uri}@v{ver}"))
+        }
+        StudioAction::AudioToggleStep { track, step } => {
+            ws.switch_mode(StudioMode::Audio);
+            ws.interactive.audio.toggle_step(track, step);
+            Ok(format!("track={track};step={step}"))
+        }
+        StudioAction::AudioSynthesizeWav => {
+            ws.switch_mode(StudioMode::Audio);
+            let _ = ws
+                .interactive
+                .audio
+                .synthesize_wav_and_publish(&mut ws.context.doc.db);
+            let uri = "audio://masters/track_01_master.wav".to_string();
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+    }
 }

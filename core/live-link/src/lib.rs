@@ -1,6 +1,15 @@
 //! Cross-mode Live Link document preserving physical properties CAD -> FEM -> Game (Node 5.2).
 
 pub mod level;
+pub mod studio_bridges;
+
+pub use level::{
+    LEVEL_HEADER, LevelBiome, LevelEntity, LevelEntityKind, LevelError, PlayableLevel,
+    SculptStamp, TerrainHeightfield,
+};
+pub use studio_bridges::{
+    encode_pcm16_wav_bytes, export_parametric_step_ap214, generate_synthetic_dem_ascii,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use agent_api::{AgentSession, BuiltLevel, PolicyBudget};
 use live_link::LiveDocument;
 
+use crate::interactive::StudioInteractiveState;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StudioMode {
     Model,
@@ -77,6 +79,7 @@ pub struct StudioWorkspace {
     pub context: SharedCoreContext,
     pub panels: BTreeMap<StudioMode, PanelLifecycle>,
     pub switch_history: Vec<StudioMode>,
+    pub interactive: StudioInteractiveState,
 }
 
 impl Default for StudioWorkspace {
@@ -103,6 +106,7 @@ impl StudioWorkspace {
             context: SharedCoreContext::default(),
             panels,
             switch_history: vec![initial],
+            interactive: StudioInteractiveState::default(),
         }
     }
 
