@@ -5,6 +5,9 @@ pub mod reference;
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Mutex;
+
+static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu::util::DeviceExt;
@@ -120,6 +123,7 @@ fn backend_from_wgpu(b: wgpu::Backend) -> Option<BackendKind> {
 /// Enumerates all available `wgpu` adapters across Vulkan, DX12, and GL.
 #[must_use]
 pub fn list_backends() -> Vec<AdapterSummary> {
+    let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
         ..Default::default()
@@ -161,6 +165,7 @@ pub struct GpuDevice {
 impl GpuDevice {
     /// Opens the preferred hardware (or best available) adapter for `backend`.
     pub fn new(backend: BackendKind) -> Result<Self, GpuError> {
+        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: backend.to_wgpu(),
             ..Default::default()
@@ -175,6 +180,13 @@ impl GpuDevice {
                 wgpu::DeviceType::VirtualGpu => 2_u8,
                 wgpu::DeviceType::Other => 1_u8,
                 wgpu::DeviceType::Cpu => 0_u8,
+            })
+            .or_else(|| {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: true,
+                }))
             })
             .ok_or(GpuError::NoAdapter(backend))?;
 
