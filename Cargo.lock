@@ -296,6 +296,7 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "asset-db",
+ "gpu",
  "live-link",
  "studio-shell",
 ]
@@ -441,6 +442,7 @@ dependencies = [
 name = "game-runtime"
 version = "0.1.0"
 dependencies = [
+ "adaptive-geom",
  "asset-db",
  "live-link",
 ]
@@ -485,6 +487,7 @@ dependencies = [
 name = "gpu"
 version = "0.1.0"
 dependencies = [
+ "adaptive-geom",
  "bytemuck",
  "pollster",
  "wgpu",

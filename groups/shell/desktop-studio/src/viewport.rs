@@ -8,12 +8,23 @@ pub const VIEWPORT_WIDTH: usize = 1280;
 pub const VIEWPORT_HEIGHT: usize = 720;
 pub const VIEWPORT_3D_W: u32 = 922;
 pub const VIEWPORT_3D_H: u32 = 568;
+/// Central 3D viewport client rectangle `(x0, y0, width, height)`.
+pub const VIEWPORT_RECT: (i32, i32, i32, i32) = (344, 96, VIEWPORT_3D_W as i32, VIEWPORT_3D_H as i32);
+
+#[must_use]
+pub const fn point_in_viewport(x: i32, y: i32) -> bool {
+    x >= VIEWPORT_RECT.0
+        && x < VIEWPORT_RECT.0 + VIEWPORT_RECT.2
+        && y >= VIEWPORT_RECT.1
+        && y < VIEWPORT_RECT.1 + VIEWPORT_RECT.3
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdaptiveVizMode {
     LitGi,
     ClusterIds,
     VoxelFarField,
+    GiRadiance,
 }
 
 impl AdaptiveVizMode {
@@ -21,7 +32,8 @@ impl AdaptiveVizMode {
         match self {
             Self::LitGi => Self::ClusterIds,
             Self::ClusterIds => Self::VoxelFarField,
-            Self::VoxelFarField => Self::LitGi,
+            Self::VoxelFarField => Self::GiRadiance,
+            Self::GiRadiance => Self::LitGi,
         }
     }
 
@@ -30,6 +42,7 @@ impl AdaptiveVizMode {
             Self::LitGi => "LIT+GI",
             Self::ClusterIds => "CLUSTERS",
             Self::VoxelFarField => "VOXELS",
+            Self::GiRadiance => "GI RAD",
         }
     }
 }
@@ -477,6 +490,12 @@ pub struct ViewportRenderState<'a> {
     pub frame_index: u64,
     pub adaptive_enabled: bool,
     pub adaptive_viz: AdaptiveVizMode,
+    pub use_gpu_visbuffer: bool,
+    pub gpu_backend_label: &'a str,
+    pub gpu_rgba: Option<&'a [u8]>,
+    pub sculpt_mode: bool,
+    pub sculpt_refit_count: u64,
+    pub last_refit_us: f64,
     pub camera_zoom: f32,
     pub camera_dist: f32,
     pub dag: &'a ClusterDag,
@@ -552,11 +571,11 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     }
 
     // Core workspace card
-    cy += 8;
+    cy += 6;
     fb.draw_text(px + 14, cy, 1, "SHARED CORE CONTEXT", accent);
-    cy += 14;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 84, 6, rgb(28, 33, 45));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 84, 6, rgb(45, 54, 72));
+    cy += 13;
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(28, 33, 45));
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(45, 54, 72));
 
     let copies_col = if state.core_copies == 0 {
         rgb(96, 224, 138)
@@ -565,14 +584,14 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     };
     fb.draw_text(
         px + 22,
-        cy + 8,
+        cy + 7,
         1,
         &format!("core_copies = {}", state.core_copies),
         copies_col,
     );
     fb.draw_text(
         px + 22,
-        cy + 23,
+        cy + 21,
         1,
         &format!(
             "assets = {} | panels = {}",
@@ -583,7 +602,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     );
     fb.draw_text(
         px + 22,
-        cy + 38,
+        cy + 35,
         1,
         &format!(
             "orbit yaw={:.2} pitch={:.2}",
@@ -593,7 +612,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     );
     fb.draw_text(
         px + 22,
-        cy + 53,
+        cy + 49,
         1,
         if state.paused {
             "motion = PAUSED"
@@ -608,94 +627,117 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     );
     fb.draw_text(
         px + 22,
-        cy + 68,
+        cy + 63,
         1,
         &format!("zoom = {:.2}x | dist = {:.1}", state.camera_zoom, state.camera_dist),
         rgb(174, 186, 210),
     );
 
     // Last workflow outcome card
-    cy += 94;
+    cy += 85;
     fb.draw_text(px + 14, cy, 1, "LAST WORKFLOW ARTIFACT", accent);
-    cy += 14;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(28, 33, 45));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(45, 54, 72));
+    cy += 13;
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(28, 33, 45));
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 70, 6, rgb(45, 54, 72));
     if let Some(out) = state.last_outcome {
         let uri_line = truncate_str(&out.artifact_uri, 42);
-        fb.draw_text(px + 22, cy + 10, 1, &uri_line, rgb(236, 242, 252));
+        fb.draw_text(px + 22, cy + 8, 1, &uri_line, rgb(236, 242, 252));
         fb.draw_text(
             px + 22,
-            cy + 26,
+            cy + 23,
             1,
             &format!("studio = {:?} (Node {})", out.studio, out.node),
             rgb(176, 188, 214),
         );
         fb.draw_text(
             px + 22,
-            cy + 42,
+            cy + 38,
             1,
             &format!("asset_version = v{}", out.asset_version),
             rgb(176, 188, 214),
         );
         fb.draw_text(
             px + 22,
-            cy + 58,
+            cy + 53,
             1,
             &format!("hash = 0x{:016x}", out.content_hash),
             accent,
         );
     } else {
-        fb.draw_text(px + 22, cy + 16, 1, "No preset run yet.", rgb(160, 170, 190));
-        fb.draw_text(px + 22, cy + 36, 1, "Press [R] to execute.", rgb(200, 210, 230));
+        fb.draw_text(px + 22, cy + 14, 1, "No preset run yet.", rgb(160, 170, 190));
+        fb.draw_text(px + 22, cy + 34, 1, "Press [R] to execute.", rgb(200, 210, 230));
     }
 
-    // Adaptive Geometry telemetry card
-    cy += 88;
-    fb.draw_text(px + 14, cy, 1, "ADAPTIVE GEOMETRY", accent);
-    cy += 14;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 152, 6, rgb(26, 32, 44));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 152, 6, rgb(45, 54, 72));
+    // Adaptive Geometry & GPU VisBuffer telemetry card
+    cy += 78;
+    fb.draw_text(px + 14, cy, 1, "ADAPTIVE GEOMETRY + GPU VISBUFFER", accent);
+    cy += 13;
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 162, 6, rgb(26, 32, 44));
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 162, 6, rgb(45, 54, 72));
 
-    let adap_col = if state.adaptive_enabled {
+    let render_label = if state.use_gpu_visbuffer {
+        format!("RENDER: GPU {}", state.gpu_backend_label)
+    } else {
+        "RENDER: CPU".to_string()
+    };
+    let render_col = if state.use_gpu_visbuffer {
         rgb(96, 224, 138)
     } else {
         rgb(245, 192, 74)
     };
+    fb.draw_text(px + 22, cy + 8, 1, &render_label, render_col);
+
+    let sculpt_label = if state.sculpt_mode {
+        "SCULPT: ON (LMB+/SHFT-)"
+    } else {
+        "SCULPT: OFF ([S])"
+    };
+    let sculpt_col = if state.sculpt_mode {
+        rgb(248, 166, 72)
+    } else {
+        rgb(174, 186, 210)
+    };
+    fb.draw_text(px + 22, cy + 23, 1, sculpt_label, sculpt_col);
     fb.draw_text(
         px + 22,
-        cy + 10,
+        cy + 38,
         1,
-        if state.adaptive_enabled {
-            "ADAPTIVE: ON"
-        } else {
-            "ADAPTIVE: OFF"
-        },
-        adap_col,
+        &format!(
+            "DIRTY REFITS: {} | REFIT US: {:.0}",
+            state.sculpt_refit_count, state.last_refit_us
+        ),
+        rgb(220, 228, 242),
     );
+
+    let adap_label = if state.adaptive_enabled { "ON" } else { "OFF" };
     fb.draw_text(
         px + 22,
-        cy + 26,
+        cy + 53,
         1,
-        &format!("VIZ: {}", state.adaptive_viz.label()),
+        &format!("ADAPTIVE: {} | VIZ: {}", adap_label, state.adaptive_viz.label()),
         rgb(112, 212, 245),
     );
     fb.draw_text(
         px + 22,
-        cy + 42,
+        cy + 68,
         1,
-        &format!("SRC TRIS: {}", state.dag.source_tri_count),
+        &format!(
+            "SRC TRIS: {} | LVLS: {}",
+            state.dag.source_tri_count,
+            state.dag.levels.len()
+        ),
         rgb(220, 228, 242),
     );
     fb.draw_text(
         px + 22,
-        cy + 58,
+        cy + 83,
         1,
         &format!("ACTIVE CUT TRIS: {}", state.cut.active_tris),
         rgb(238, 244, 255),
     );
     fb.draw_text(
         px + 22,
-        cy + 74,
+        cy + 98,
         1,
         &format!(
             "CLUSTERS (HW/SW): {}/{}",
@@ -711,14 +753,14 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     };
     fb.draw_text(
         px + 22,
-        cy + 90,
+        cy + 113,
         1,
         &format!("VOXEL BRICKS: {}", state.cut.voxel_bricks.len()),
         vox_col,
     );
     fb.draw_text(
         px + 22,
-        cy + 106,
+        cy + 128,
         1,
         &format!(
             "CULLED (F/B/S): {}/{}/{}",
@@ -728,18 +770,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     );
     fb.draw_text(
         px + 22,
-        cy + 122,
-        1,
-        &format!(
-            "ZOOM: {:.2}x | DAG LVLS: {}",
-            state.camera_zoom,
-            state.dag.levels.len()
-        ),
-        rgb(174, 186, 210),
-    );
-    fb.draw_text(
-        px + 22,
-        cy + 136,
+        cy + 143,
         1,
         &format!(
             "GI GRID: {}x{}x{} BOUNCE: 2",
@@ -764,7 +795,7 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         lx + 14,
         ly + 14,
         1,
-        "[1-9] Studio  [Drag/Arrows] Orbit  [R] Preset  G:ADAPTIVE  V:VIZ  +/-:ZOOM  [Wheel] Zoom  [Space] Pause  [Esc] Exit",
+        "[1-9] Studio  [Drag/Arrows] Orbit  [R] Preset  S:SCULPT  U:GPU/CPU  G:ADAPTIVE  V:VIZ  +/-:ZOOM  [Space] Pause  [Esc] Exit",
         rgb(192, 204, 224),
     );
     let badge = format!("FRAME {:04}", state.frame_index);
@@ -850,10 +881,10 @@ fn render_3d_viewport(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_
     fb.stroke_rounded_rect(vx, vy, vw, vh, 8, rgb(44, 52, 70));
 
     let clip = ClipRect {
-        x0: vx + 2,
-        y0: vy + 32,
-        x1: vx + vw - 2,
-        y1: vy + vh - 2,
+        x0: VIEWPORT_RECT.0,
+        y0: VIEWPORT_RECT.1,
+        x1: VIEWPORT_RECT.0 + VIEWPORT_RECT.2,
+        y1: VIEWPORT_RECT.1 + VIEWPORT_RECT.3,
     };
 
     // Header bar inside viewport
@@ -868,7 +899,13 @@ fn render_3d_viewport(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_
     );
     let hdr_right = if state.adaptive_enabled {
         format!(
-            "ADAPTIVE: ON | VIZ: {} | ZOOM {:.2}x",
+            "{} | SCULPT:{} | VIZ:{} | ZOOM {:.2}x",
+            if state.use_gpu_visbuffer {
+                "GPU VISBUFFER"
+            } else {
+                "CPU FALLBACK"
+            },
+            if state.sculpt_mode { "ON" } else { "OFF" },
             state.adaptive_viz.label(),
             state.camera_zoom
         )
@@ -1142,10 +1179,73 @@ fn shade_adaptive_vertex(
                 ((albedo[2] * 0.55 + tint[2] * 0.45) * shade).clamp(0.0, 1.0),
             ]
         }
+        AdaptiveVizMode::GiRadiance => {
+            let gi = ctx.gi_grid.sample_irradiance(pos, norm);
+            let boost = 0.75 + 0.25 * norm[1].max(0.0);
+            [
+                (gi[0] * boost / (1.0 + gi[0] * boost)).clamp(0.0, 1.0),
+                (gi[1] * boost / (1.0 + gi[1] * boost)).clamp(0.0, 1.0),
+                (gi[2] * boost / (1.0 + gi[2] * boost)).clamp(0.0, 1.0),
+            ]
+        }
     }
 }
 
 fn render_adaptive_viewport(
+    fb: &mut StudioFramebuffer,
+    state: &ViewportRenderState<'_>,
+    accent: u32,
+    clip: ClipRect,
+) {
+    let expected_bytes = (VIEWPORT_3D_W as usize) * (VIEWPORT_3D_H as usize) * 4;
+    if let Some(rgba_bytes) = state.gpu_rgba.filter(|b| b.len() == expected_bytes) {
+        let fb_w = fb.width();
+        let fb_pixels = fb.pixels_mut();
+        let vw = VIEWPORT_3D_W as usize;
+        let vh = VIEWPORT_3D_H as usize;
+        let vx0 = VIEWPORT_RECT.0 as usize;
+        let vy0 = VIEWPORT_RECT.1 as usize;
+        for py in 0..vh {
+            let dst_row = (vy0 + py) * fb_w + vx0;
+            let src_row = py * vw * 4;
+            for px in 0..vw {
+                let si = src_row + px * 4;
+                fb_pixels[dst_row + px] = rgba(
+                    rgba_bytes[si],
+                    rgba_bytes[si + 1],
+                    rgba_bytes[si + 2],
+                    rgba_bytes[si + 3],
+                );
+            }
+        }
+    } else {
+        render_adaptive_cpu_fallback(fb, state, accent, clip);
+    }
+
+    // Compact live Adaptive Cut HUD pill inside bottom-left of 3D viewport
+    let hud_x = clip.x0 + 10;
+    let hud_y = clip.y1 - 28;
+    let hud_text = format!(
+        "{} | SCULPT:{} | CUT: HW {} | SW {} | VOX {} | TRIS {}/{}",
+        if state.use_gpu_visbuffer && state.gpu_rgba.is_some() {
+            "GPU"
+        } else {
+            "CPU"
+        },
+        if state.sculpt_mode { "ON" } else { "OFF" },
+        state.cut.hw_clusters.len(),
+        state.cut.sw_clusters.len(),
+        state.cut.voxel_bricks.len(),
+        state.cut.active_tris,
+        state.dag.source_tri_count
+    );
+    let hud_w = (hud_text.len() as i32 * 6 + 18).min(clip.x1 - clip.x0 - 20);
+    fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, rgb(18, 22, 32));
+    fb.stroke_rounded_rect(hud_x, hud_y, hud_w, 20, 4, accent);
+    fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, rgb(228, 236, 248));
+}
+
+fn render_adaptive_cpu_fallback(
     fb: &mut StudioFramebuffer,
     state: &ViewportRenderState<'_>,
     accent: u32,
@@ -1263,22 +1363,6 @@ fn render_adaptive_viewport(
             }
         }
     }
-
-    // Compact live Adaptive Cut HUD pill inside bottom-left of 3D viewport
-    let hud_x = clip.x0 + 10;
-    let hud_y = clip.y1 - 28;
-    let hud_text = format!(
-        "CUT: HW {} | SW {} | VOX {} | TRIS {}/{}",
-        state.cut.hw_clusters.len(),
-        state.cut.sw_clusters.len(),
-        state.cut.voxel_bricks.len(),
-        state.cut.active_tris,
-        state.dag.source_tri_count
-    );
-    let hud_w = (hud_text.len() as i32 * 6 + 18).min(clip.x1 - clip.x0 - 20);
-    fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, rgb(18, 22, 32));
-    fb.stroke_rounded_rect(hud_x, hud_y, hud_w, 20, 4, accent);
-    fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, rgb(228, 236, 248));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1448,6 +1532,15 @@ fn voxel_face_color(
                 (base[0] * s).clamp(0.0, 1.0),
                 (base[1] * s).clamp(0.0, 1.0),
                 (base[2] * s).clamp(0.0, 1.0),
+            ]
+        }
+        AdaptiveVizMode::GiRadiance => {
+            let gi = gi_grid.sample_irradiance(brick.center, face_n);
+            let boost = 0.75 + 0.25 * face_n[1].max(0.0);
+            [
+                (gi[0] * boost / (1.0 + gi[0] * boost)).clamp(0.0, 1.0),
+                (gi[1] * boost / (1.0 + gi[1] * boost)).clamp(0.0, 1.0),
+                (gi[2] * boost / (1.0 + gi[2] * boost)).clamp(0.0, 1.0),
             ]
         }
     }

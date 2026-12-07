@@ -4,24 +4,34 @@ pub mod viewport;
 pub mod win32_host;
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adaptive_geom::{
-    CameraView, ClusterDag, CutConfig, CutSelection, SourceMesh, VoxelBrickLod, VoxelGiGrid,
+    CameraView, ClusterDag, CutConfig, CutSelection, MutableClusterGrid, SourceMesh,
+    VoxelBrickLod, VoxelGiGrid,
 };
+use gpu::visbuffer::{GpuVisBufferRenderer, VisDebugMode};
 use studio_shell::{
     StudioId, StudioMode, StudioPreset, StudioWorkspace, WorkflowOutcome, all_studio_presets,
     execute_studio_preset,
 };
 pub use viewport::AdaptiveVizMode;
 use viewport::{
-    STUDIO_ORDER, StudioFramebuffer, VIEWPORT_3D_H, VIEWPORT_3D_W, VIEWPORT_HEIGHT, VIEWPORT_WIDTH,
-    ViewportRenderState, hit_test_tab, render_studio_frame,
+    STUDIO_ORDER, StudioFramebuffer, VIEWPORT_3D_H, VIEWPORT_3D_W, VIEWPORT_HEIGHT, VIEWPORT_RECT,
+    VIEWPORT_WIDTH, ViewportRenderState, hit_test_tab, point_in_viewport, render_studio_frame,
 };
 use win32_host::{HostEvent, Placement, Win32Window};
 
 pub const ZOOM_MIN: f32 = 0.25;
 pub const ZOOM_MAX: f32 = 18.0;
+
+const TERRAIN_NX: usize = 128;
+const TERRAIN_NZ: usize = 128;
+const TERRAIN_WORLD_SIZE: f32 = 96.0;
+const TERRAIN_HEIGHT_SCALE: f32 = 14.0;
+const TERRAIN_CHUNKS: u32 = 32;
+const SCULPT_BRUSH_RADIUS: f32 = 6.0;
+const SCULPT_BRUSH_STRENGTH: f32 = 1.8;
 
 pub struct DesktopStudioApp {
     pub workspace: StudioWorkspace,
@@ -34,11 +44,20 @@ pub struct DesktopStudioApp {
     pub frame_index: u64,
     pub adaptive_enabled: bool,
     pub adaptive_viz: AdaptiveVizMode,
+    pub use_gpu_visbuffer: bool,
+    pub sculpt_mode: bool,
+    pub sculpt_refit_count: u64,
+    pub last_refit_us: f64,
     pub camera_zoom: f32,
-    pub dag: ClusterDag,
+    pub mutable_grid: MutableClusterGrid,
     pub gi_grid: VoxelGiGrid,
     pub cut_config: CutConfig,
     pub last_cut: CutSelection,
+    pub gpu_vis: Option<GpuVisBufferRenderer>,
+    gpu_backend_label: String,
+    sculpt_positions: Vec<[f32; 3]>,
+    sculpt_normals: Vec<[f32; 3]>,
+    gpu_rgba_scratch: Vec<u8>,
     framebuffer: StudioFramebuffer,
     corrupt_mode: bool,
 }
@@ -62,18 +81,26 @@ impl DesktopStudioApp {
             .find(|p| p.id == initial)
             .map(|p| p.default_mode)
             .unwrap_or(StudioMode::Model);
-        let terrain = SourceMesh::terrain_grid(48, 48, 96.0, 14.0);
-        let canopy = SourceMesh::canopy_forest(28, 42);
-        let dag = ClusterDag::build_multi(&[&terrain, &canopy]);
+
+        let terrain = SourceMesh::terrain_grid(
+            TERRAIN_NX,
+            TERRAIN_NZ,
+            TERRAIN_WORLD_SIZE,
+            TERRAIN_HEIGHT_SCALE,
+        );
+        let mutable_grid = MutableClusterGrid::with_chunks(terrain, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
+        let sculpt_positions = mutable_grid.mesh.positions.clone();
+        let sculpt_normals = mutable_grid.mesh.normals.clone();
+
         let mut gi_grid = VoxelGiGrid::new(24, 12, 24, [-52.0, -2.0, -52.0], 4.5);
-        if let Some(level0) = dag.levels.first() {
+        if let Some(level0) = mutable_grid.dag.levels.first() {
             let leaf_bricks: Vec<VoxelBrickLod> = level0
                 .cluster_ids
                 .iter()
                 .filter_map(|&cid| {
-                    dag.clusters[cid]
+                    mutable_grid.dag.clusters[cid]
                         .voxel_brick_idx
-                        .map(|bi| dag.voxels[bi].clone())
+                        .map(|bi| mutable_grid.dag.voxels[bi].clone())
                 })
                 .collect();
             gi_grid.inject_bricks(&leaf_bricks);
@@ -84,6 +111,16 @@ impl DesktopStudioApp {
                 2,
             );
         }
+
+        let mut gpu_vis = GpuVisBufferRenderer::new().ok();
+        let gpu_backend_label = if let Some(ref mut vis) = gpu_vis {
+            vis.upload_scene(&mutable_grid.dag, Some(&gi_grid));
+            vis.adapter_backend().as_str().to_ascii_uppercase()
+        } else {
+            "NONE".to_string()
+        };
+        let use_gpu_visbuffer = gpu_vis.is_some();
+
         let cut_config = CutConfig {
             target_err_px: 1.0,
             sw_threshold_px: 8.0,
@@ -102,17 +139,37 @@ impl DesktopStudioApp {
             frame_index: 0,
             adaptive_enabled: true,
             adaptive_viz: AdaptiveVizMode::LitGi,
+            use_gpu_visbuffer,
+            sculpt_mode: false,
+            sculpt_refit_count: 0,
+            last_refit_us: 0.0,
             camera_zoom: 1.0,
-            dag,
+            mutable_grid,
             gi_grid,
             cut_config,
             last_cut: CutSelection::default(),
+            gpu_vis,
+            gpu_backend_label,
+            sculpt_positions,
+            sculpt_normals,
+            gpu_rgba_scratch: Vec::new(),
             framebuffer: StudioFramebuffer::new(VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
             corrupt_mode,
         };
         let view = app.compute_camera_view();
-        app.last_cut = app.dag.select_cut(&view, &app.cut_config);
+        app.last_cut = app.mutable_grid.dag.select_cut(&view, &app.cut_config);
         app
+    }
+
+    pub fn dag(&self) -> &ClusterDag {
+        &self.mutable_grid.dag
+    }
+
+    pub fn gpu_adapter_name(&self) -> &str {
+        self.gpu_vis
+            .as_ref()
+            .map(|v| v.adapter_name())
+            .unwrap_or("CPU Software Fallback")
     }
 
     pub fn camera_distance(&self) -> f32 {
@@ -142,6 +199,257 @@ impl DesktopStudioApp {
             enable_frustum: true,
             enable_backface: true,
         }
+    }
+
+    /// Maps normalized viewport coordinates `(norm_x, norm_y)` in `[0, 1]^2` onto the
+    /// `128x128` terrain heightfield, applies a smooth quartic brush displacement,
+    /// refits only affected `MutableClusterGrid` chunks, and performs targeted GPU
+    /// `update_dirty_clusters` buffer uploads.
+    pub fn apply_sculpt_brush(&mut self, norm_x: f32, norm_y: f32, raise: bool) -> bool {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return false;
+        }
+        let view = self.compute_camera_view();
+        let ray_dir = viewport_ray_dir(&view, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
+        let Some((hx, hz)) = self.intersect_terrain_ray(view.eye, ray_dir) else {
+            return false;
+        };
+
+        let t_start = Instant::now();
+        let half = TERRAIN_WORLD_SIZE * 0.5;
+        let cell_x = TERRAIN_WORLD_SIZE / TERRAIN_NX as f32;
+        let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
+        let vx = TERRAIN_NX + 1;
+
+        let ix_min = (((hx - SCULPT_BRUSH_RADIUS + half) / cell_x).floor() as isize)
+            .clamp(0, TERRAIN_NX as isize) as usize;
+        let ix_max = (((hx + SCULPT_BRUSH_RADIUS + half) / cell_x).ceil() as isize)
+            .clamp(0, TERRAIN_NX as isize) as usize;
+        let iz_min = (((hz - SCULPT_BRUSH_RADIUS + half) / cell_z).floor() as isize)
+            .clamp(0, TERRAIN_NZ as isize) as usize;
+        let iz_max = (((hz + SCULPT_BRUSH_RADIUS + half) / cell_z).ceil() as isize)
+            .clamp(0, TERRAIN_NZ as isize) as usize;
+
+        let r2_max = SCULPT_BRUSH_RADIUS * SCULPT_BRUSH_RADIUS;
+        let delta = if raise {
+            SCULPT_BRUSH_STRENGTH
+        } else {
+            -SCULPT_BRUSH_STRENGTH
+        };
+        let mut modified = false;
+
+        for iz in iz_min..=iz_max {
+            for ix in ix_min..=ix_max {
+                let idx = iz * vx + ix;
+                let p = self.sculpt_positions[idx];
+                let dx = p[0] - hx;
+                let dz = p[2] - hz;
+                let d2 = dx * dx + dz * dz;
+                if d2 < r2_max {
+                    let u = 1.0 - d2 / r2_max;
+                    let w = u * u;
+                    self.sculpt_positions[idx][1] = (p[1] + delta * w).clamp(-8.0, 36.0);
+                    modified = true;
+                }
+            }
+        }
+
+        if !modified {
+            return false;
+        }
+
+        // Recompute smooth central-difference normals over the displaced stencil + 1-ring border.
+        let nx_min = ix_min.saturating_sub(1);
+        let nx_max = (ix_max + 1).min(TERRAIN_NX);
+        let nz_min = iz_min.saturating_sub(1);
+        let nz_max = (iz_max + 1).min(TERRAIN_NZ);
+        for iz in nz_min..=nz_max {
+            let iz_d = iz.saturating_sub(1);
+            let iz_u = (iz + 1).min(TERRAIN_NZ);
+            let dz_span = ((iz_u - iz_d) as f32 * cell_z).max(1e-4);
+            for ix in nx_min..=nx_max {
+                let ix_l = ix.saturating_sub(1);
+                let ix_r = (ix + 1).min(TERRAIN_NX);
+                let dx_span = ((ix_r - ix_l) as f32 * cell_x).max(1e-4);
+
+                let hl = self.sculpt_positions[iz * vx + ix_l][1];
+                let hr = self.sculpt_positions[iz * vx + ix_r][1];
+                let hd = self.sculpt_positions[iz_d * vx + ix][1];
+                let hu = self.sculpt_positions[iz_u * vx + ix][1];
+                let dh_dx = (hr - hl) / dx_span;
+                let dh_dz = (hu - hd) / dz_span;
+                self.sculpt_normals[iz * vx + ix] = normalize3([-dh_dx, 1.0, -dh_dz]);
+            }
+        }
+
+        // Collect only chunks touched by the brush (+1 cell border for shared boundary triangles).
+        let chunks_x = self.mutable_grid.chunks_x;
+        let chunks_z = self.mutable_grid.chunks_z;
+        let cx_min = ((((hx - SCULPT_BRUSH_RADIUS - cell_x + half) / TERRAIN_WORLD_SIZE)
+            .clamp(0.0, 0.999_999)
+            * chunks_x as f32) as u32)
+            .min(chunks_x - 1);
+        let cx_max = ((((hx + SCULPT_BRUSH_RADIUS + cell_x + half) / TERRAIN_WORLD_SIZE)
+            .clamp(0.0, 0.999_999)
+            * chunks_x as f32) as u32)
+            .min(chunks_x - 1);
+        let cz_min = ((((hz - SCULPT_BRUSH_RADIUS - cell_z + half) / TERRAIN_WORLD_SIZE)
+            .clamp(0.0, 0.999_999)
+            * chunks_z as f32) as u32)
+            .min(chunks_z - 1);
+        let cz_max = ((((hz + SCULPT_BRUSH_RADIUS + cell_z + half) / TERRAIN_WORLD_SIZE)
+            .clamp(0.0, 0.999_999)
+            * chunks_z as f32) as u32)
+            .min(chunks_z - 1);
+
+        let mut dirty_chunks = Vec::new();
+        for cz in cz_min..=cz_max {
+            for cx in cx_min..=cx_max {
+                dirty_chunks.push([cx, cz]);
+            }
+        }
+
+        let stats = self.mutable_grid.refit_dirty_chunks(
+            &dirty_chunks,
+            &self.sculpt_positions,
+            &self.sculpt_normals,
+        );
+        if stats.clusters_updated == 0 {
+            return false;
+        }
+
+        let mut dirty_cluster_ids = Vec::with_capacity(dirty_chunks.len() * 2);
+        let mut ancestor_groups = Vec::new();
+        for &[cx, cz] in &dirty_chunks {
+            for &cid in self.mutable_grid.clusters_in_chunk(cx, cz) {
+                dirty_cluster_ids.push(cid);
+                if let Some(gid) = self.mutable_grid.dag.clusters[cid].parent_group {
+                    ancestor_groups.push(gid);
+                }
+            }
+        }
+        // Propagate sculpted error upward so `select_cut` refines sculpted chunks down to refitted leaves.
+        ancestor_groups.sort_unstable();
+        ancestor_groups.dedup();
+        let mut next_groups = Vec::new();
+        while !ancestor_groups.is_empty() {
+            next_groups.clear();
+            for &gid in &ancestor_groups {
+                if let Some(group) = self.mutable_grid.dag.groups.get_mut(gid) {
+                    group.parent_error += SCULPT_BRUSH_STRENGTH;
+                    for &pid in &group.parent_clusters {
+                        if let Some(pgid) = self.mutable_grid.dag.clusters[pid].parent_group {
+                            next_groups.push(pgid);
+                        }
+                    }
+                }
+            }
+            next_groups.sort_unstable();
+            next_groups.dedup();
+            std::mem::swap(&mut ancestor_groups, &mut next_groups);
+        }
+
+        if let Some(ref mut vis) = self.gpu_vis {
+            vis.update_dirty_clusters(&self.mutable_grid.dag, &dirty_cluster_ids);
+        }
+
+        self.sculpt_refit_count += 1;
+        self.last_refit_us = t_start.elapsed().as_secs_f64() * 1_000_000.0;
+        true
+    }
+
+    fn sample_terrain_height(&self, x: f32, z: f32) -> f32 {
+        let half = TERRAIN_WORLD_SIZE * 0.5;
+        let gx = ((x + half) / TERRAIN_WORLD_SIZE * TERRAIN_NX as f32)
+            .clamp(0.0, (TERRAIN_NX - 1) as f32 + 0.999);
+        let gz = ((z + half) / TERRAIN_WORLD_SIZE * TERRAIN_NZ as f32)
+            .clamp(0.0, (TERRAIN_NZ - 1) as f32 + 0.999);
+        let ix = (gx.floor() as usize).min(TERRAIN_NX - 1);
+        let iz = (gz.floor() as usize).min(TERRAIN_NZ - 1);
+        let fx = gx - ix as f32;
+        let fz = gz - iz as f32;
+        let vx = TERRAIN_NX + 1;
+
+        let h00 = self.sculpt_positions[iz * vx + ix][1];
+        let h10 = self.sculpt_positions[iz * vx + ix + 1][1];
+        let h01 = self.sculpt_positions[(iz + 1) * vx + ix][1];
+        let h11 = self.sculpt_positions[(iz + 1) * vx + ix + 1][1];
+        let hx0 = h00 + (h10 - h00) * fx;
+        let hx1 = h01 + (h11 - h01) * fx;
+        hx0 + (hx1 - hx0) * fz
+    }
+
+    fn intersect_terrain_ray(&self, eye: [f32; 3], dir: [f32; 3]) -> Option<(f32, f32)> {
+        let half = TERRAIN_WORLD_SIZE * 0.5;
+        let mut t_enter = 0.2_f32;
+        let mut t_exit = (self.camera_distance() * 2.5).max(500.0);
+
+        for (o, d) in [(eye[0], dir[0]), (eye[2], dir[2])] {
+            if d.abs() < 1e-6 {
+                if o < -half || o > half {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / d;
+                let mut t0 = (-half - o) * inv;
+                let mut t1 = (half - o) * inv;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                t_enter = t_enter.max(t0);
+                t_exit = t_exit.min(t1);
+                if t_exit < t_enter {
+                    return None;
+                }
+            }
+        }
+
+        let steps = 128_usize;
+        let dt = (t_exit - t_enter) / steps as f32;
+        let mut prev_t = t_enter;
+        let px0 = eye[0] + dir[0] * prev_t;
+        let pz0 = eye[2] + dir[2] * prev_t;
+        if eye[1] + dir[1] * prev_t <= self.sample_terrain_height(px0, pz0) {
+            return Some((px0, pz0));
+        }
+
+        for s in 1..=steps {
+            let cur_t = t_enter + dt * s as f32;
+            let px = eye[0] + dir[0] * cur_t;
+            let py = eye[1] + dir[1] * cur_t;
+            let pz = eye[2] + dir[2] * cur_t;
+            if py <= self.sample_terrain_height(px, pz) {
+                let mut lo = prev_t;
+                let mut hi = cur_t;
+                for _ in 0..8 {
+                    let mid = 0.5 * (lo + hi);
+                    let mx = eye[0] + dir[0] * mid;
+                    let my = eye[1] + dir[1] * mid;
+                    let mz = eye[2] + dir[2] * mid;
+                    if my <= self.sample_terrain_height(mx, mz) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let t_hit = 0.5 * (lo + hi);
+                return Some((eye[0] + dir[0] * t_hit, eye[2] + dir[2] * t_hit));
+            }
+            prev_t = cur_t;
+        }
+
+        // Grazing fallback: intersect mid-elevation plane y = 7.0 if inside terrain XZ bounds.
+        if dir[1].abs() > 1e-5 {
+            let t_plane = (TERRAIN_HEIGHT_SCALE * 0.5 - eye[1]) / dir[1];
+            if t_plane >= t_enter && t_plane <= t_exit {
+                let hx = eye[0] + dir[0] * t_plane;
+                let hz = eye[2] + dir[2] * t_plane;
+                if hx.abs() <= half && hz.abs() <= half {
+                    return Some((hx, hz));
+                }
+            }
+        }
+        None
     }
 
     pub fn active_preset(&self) -> &StudioPreset {
@@ -189,6 +497,36 @@ impl DesktopStudioApp {
             HostEvent::Click { x, y } => {
                 let _ = self.handle_click(x, y);
             }
+            HostEvent::ViewportPointerDown {
+                x,
+                y,
+                right_button,
+                shift,
+            } => {
+                if self.sculpt_mode && self.adaptive_enabled && point_in_viewport(x, y) {
+                    let (norm_x, norm_y) = viewport_norm_coords(x, y);
+                    let raise = !right_button && !shift;
+                    let _ = self.apply_sculpt_brush(norm_x, norm_y, raise);
+                }
+            }
+            HostEvent::ViewportPointerDrag {
+                x,
+                y,
+                dx,
+                dy,
+                right_button,
+                shift,
+            } => {
+                if self.sculpt_mode && !right_button && self.adaptive_enabled {
+                    if point_in_viewport(x, y) {
+                        let (norm_x, norm_y) = viewport_norm_coords(x, y);
+                        let _ = self.apply_sculpt_brush(norm_x, norm_y, !shift);
+                    }
+                } else if dx != 0 || dy != 0 {
+                    self.orbit_yaw += dx as f32 * 0.008;
+                    self.orbit_pitch = (self.orbit_pitch + dy as f32 * 0.008).clamp(-1.25, 1.25);
+                }
+            }
             HostEvent::OrbitDelta { dyaw, dpitch } => {
                 self.orbit_yaw += dyaw;
                 self.orbit_pitch = (self.orbit_pitch + dpitch).clamp(-1.25, 1.25);
@@ -203,6 +541,16 @@ impl DesktopStudioApp {
             }
             HostEvent::CycleAdaptiveViz => {
                 self.adaptive_viz = self.adaptive_viz.next();
+            }
+            HostEvent::ToggleSculptMode => {
+                self.sculpt_mode = !self.sculpt_mode;
+            }
+            HostEvent::ToggleGpuVisBuffer => {
+                if self.gpu_vis.is_some() {
+                    self.use_gpu_visbuffer = !self.use_gpu_visbuffer;
+                } else {
+                    self.use_gpu_visbuffer = false;
+                }
             }
             HostEvent::RunPreset => {
                 let _ = self.run_active_preset()?;
@@ -242,7 +590,32 @@ impl DesktopStudioApp {
         self.frame_index += 1;
 
         let camera_view = self.compute_camera_view();
-        self.last_cut = self.dag.select_cut(&camera_view, &self.cut_config);
+        self.last_cut = self
+            .mutable_grid
+            .dag
+            .select_cut(&camera_view, &self.cut_config);
+
+        self.gpu_rgba_scratch.clear();
+        if self.adaptive_enabled
+            && self.use_gpu_visbuffer
+            && let Some(ref vis) = self.gpu_vis
+        {
+            let vis_mode = match self.adaptive_viz {
+                AdaptiveVizMode::LitGi => VisDebugMode::Shaded,
+                AdaptiveVizMode::ClusterIds => VisDebugMode::ClusterIds,
+                AdaptiveVizMode::VoxelFarField => VisDebugMode::VoxelBricks,
+                AdaptiveVizMode::GiRadiance => VisDebugMode::GiRadiance,
+            };
+            if let Ok(pixels) = vis.render(
+                &camera_view,
+                &self.last_cut,
+                vis_mode,
+                VIEWPORT_3D_W,
+                VIEWPORT_3D_H,
+            ) {
+                self.gpu_rgba_scratch = pixels;
+            }
+        }
 
         let preset = self
             .presets
@@ -251,6 +624,11 @@ impl DesktopStudioApp {
             .expect("preset exists")
             .clone();
         let mounted = self.workspace.mounted_modes();
+        let gpu_rgba = if !self.gpu_rgba_scratch.is_empty() {
+            Some(self.gpu_rgba_scratch.as_slice())
+        } else {
+            None
+        };
         let state = ViewportRenderState {
             active_studio: self.active_studio,
             active_mode: self.workspace.active_mode,
@@ -265,9 +643,15 @@ impl DesktopStudioApp {
             frame_index: self.frame_index,
             adaptive_enabled: self.adaptive_enabled,
             adaptive_viz: self.adaptive_viz,
+            use_gpu_visbuffer: self.use_gpu_visbuffer,
+            gpu_backend_label: &self.gpu_backend_label,
+            gpu_rgba,
+            sculpt_mode: self.sculpt_mode,
+            sculpt_refit_count: self.sculpt_refit_count,
+            last_refit_us: self.last_refit_us,
             camera_zoom: self.camera_zoom,
             camera_dist: self.camera_distance(),
-            dag: &self.dag,
+            dag: &self.mutable_grid.dag,
             gi_grid: &self.gi_grid,
             cut: &self.last_cut,
             camera_view: &camera_view,
@@ -275,6 +659,51 @@ impl DesktopStudioApp {
         render_studio_frame(&mut self.framebuffer, &state);
         Ok(self.framebuffer.fnv1a_hash())
     }
+}
+
+fn viewport_norm_coords(x: i32, y: i32) -> (f32, f32) {
+    let nx = ((x - VIEWPORT_RECT.0) as f32 + 0.5) / VIEWPORT_RECT.2 as f32;
+    let ny = ((y - VIEWPORT_RECT.1) as f32 + 0.5) / VIEWPORT_RECT.3 as f32;
+    (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0))
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if l2 > 1e-12 && l2.is_finite() {
+        let inv = 1.0 / l2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn viewport_ray_dir(view: &CameraView, norm_x: f32, norm_y: f32) -> [f32; 3] {
+    let f = normalize3(view.forward);
+    let world_up = if f[1].abs() > 0.99 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let right = normalize3(cross3(f, world_up));
+    let up = cross3(right, f);
+    let tan_half_v = (view.fov_y_rad.clamp(0.05, 3.0) * 0.5).tan().max(1e-4);
+    let aspect = (VIEWPORT_3D_W.max(1) as f32) / (VIEWPORT_3D_H.max(1) as f32);
+    let tan_half_h = tan_half_v * aspect;
+    let ndc_x = norm_x * 2.0 - 1.0;
+    let ndc_y = 1.0 - norm_y * 2.0;
+    normalize3([
+        f[0] + right[0] * (ndc_x * tan_half_h) + up[0] * (ndc_y * tan_half_v),
+        f[1] + right[1] * (ndc_x * tan_half_h) + up[1] * (ndc_y * tan_half_v),
+        f[2] + right[2] * (ndc_x * tan_half_h) + up[2] * (ndc_y * tan_half_v),
+    ])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,11 +714,14 @@ pub struct SmokeReport {
     pub core_copies: usize,
     pub adaptive_source_tris: usize,
     pub max_far_voxels: usize,
+    pub sculpt_refits: u64,
+    pub gpu_active: bool,
     pub last_uri: String,
 }
 
 /// Runs an off-screen Win32 window smoke session cycling through all 9 studios
-/// while sweeping `camera_zoom` (near -> mid -> far) and `adaptive_viz` modes.
+/// while exercising GPU VisBuffer rendering, `U` CPU/GPU toggling, live terrain
+/// sculpting (`apply_sculpt_brush`), and `camera_zoom` (near -> mid -> far).
 pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, String> {
     if frames == 0 {
         return Err("smoke session requires frames >= 1".to_string());
@@ -310,12 +742,73 @@ pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, St
         AdaptiveVizMode::VoxelFarField,
     ];
 
+    // Exercise live interactive sculpt + partial dirty-cluster GPU upload with pixel-change check.
+    if !corrupt {
+        app.paused = true;
+        app.camera_zoom = 0.65;
+        let _ = app.run_active_preset()?;
+        let _ = app.step_and_render()?;
+        let pre_vp: Vec<u32> = {
+            let fb = app.framebuffer();
+            let w = fb.width();
+            let px = fb.pixels();
+            let (vx, vy, vw, vh) = (
+                VIEWPORT_RECT.0 as usize,
+                VIEWPORT_RECT.1 as usize,
+                VIEWPORT_RECT.2 as usize,
+                (VIEWPORT_RECT.3 - 36).max(1) as usize,
+            );
+            (vy..vy + vh)
+                .flat_map(|row| px[row * w + vx..row * w + vx + vw].iter().copied())
+                .collect()
+        };
+        assert!(app.handle_event(HostEvent::ToggleSculptMode)?);
+        if !app.sculpt_mode {
+            return Err("S key toggle did not enable sculpt_mode".to_string());
+        }
+        if !app.apply_sculpt_brush(0.5, 0.5, true) {
+            return Err("sculpt brush failed to intersect terrain center".to_string());
+        }
+        let _ = app.step_and_render()?;
+        let changed_vp = {
+            let fb = app.framebuffer();
+            let w = fb.width();
+            let px = fb.pixels();
+            let (vx, vy, vw, vh) = (
+                VIEWPORT_RECT.0 as usize,
+                VIEWPORT_RECT.1 as usize,
+                VIEWPORT_RECT.2 as usize,
+                (VIEWPORT_RECT.3 - 36).max(1) as usize,
+            );
+            (vy..vy + vh)
+                .flat_map(|row| px[row * w + vx..row * w + vx + vw].iter().copied())
+                .zip(pre_vp.iter().copied())
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        if changed_vp < 50 {
+            return Err(format!(
+                "sculpt brush refit did not visibly change 3D viewport pixels (changed={changed_vp})"
+            ));
+        }
+        assert!(app.handle_event(HostEvent::ToggleSculptMode)?);
+        app.paused = false;
+    }
+
     for i in 0..frames {
         for ev in window.pump() {
             if !app.handle_event(ev)? {
                 return Err("smoke window closed prematurely".to_string());
             }
         }
+        if i == 1 && app.gpu_vis.is_some() {
+            // Toggle U -> CPU fallback for one frame.
+            let _ = app.handle_event(HostEvent::ToggleGpuVisBuffer)?;
+        } else if i == 2 && app.gpu_vis.is_some() {
+            // Toggle U -> back to GPU VisBuffer.
+            let _ = app.handle_event(HostEvent::ToggleGpuVisBuffer)?;
+        }
+
         let studio = STUDIO_ORDER[i % STUDIO_ORDER.len()];
         app.select_studio(studio);
         let t = if frames > 1 {
@@ -340,6 +833,9 @@ pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, St
         max_far_voxels = max_far_voxels.max(app.last_cut.voxel_bricks.len());
     }
 
+    if app.sculpt_refit_count == 0 {
+        return Err("expected sculpt_refit_count > 0 after smoke session".to_string());
+    }
     app.verify_invariants()?;
     let last_uri = app
         .last_outcome
@@ -351,8 +847,10 @@ pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, St
         studios_visited: studios.len(),
         distinct_hashes: hashes.len(),
         core_copies: app.workspace.context.core_copies,
-        adaptive_source_tris: app.dag.source_tri_count,
+        adaptive_source_tris: app.mutable_grid.dag.source_tri_count,
         max_far_voxels,
+        sculpt_refits: app.sculpt_refit_count,
+        gpu_active: app.use_gpu_visbuffer,
         last_uri,
     })
 }

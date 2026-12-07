@@ -2,12 +2,13 @@
 //! paired with deterministic CPU references for cross-backend parity checks.
 
 pub mod reference;
+pub mod visbuffer;
 
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Mutex;
 
-static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu::util::DeviceExt;
@@ -100,18 +101,20 @@ impl std::error::Error for GpuError {}
 pub const PREFIX_SUM_WGSL: &str = include_str!("../shaders/prefix_sum.wgsl");
 pub const MATMUL_WGSL: &str = include_str!("../shaders/matmul.wgsl");
 pub const TRIANGLES_WGSL: &str = include_str!("../shaders/triangles.wgsl");
+pub const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
 
 /// Returns deterministic 64-bit FNV-1a hashes of the embedded WGSL shader sources.
 #[must_use]
-pub fn shader_hashes() -> [(&'static str, u64); 3] {
+pub fn shader_hashes() -> [(&'static str, u64); 4] {
     [
         ("prefix_sum.wgsl", fnv1a64(PREFIX_SUM_WGSL.as_bytes())),
         ("matmul.wgsl", fnv1a64(MATMUL_WGSL.as_bytes())),
         ("triangles.wgsl", fnv1a64(TRIANGLES_WGSL.as_bytes())),
+        ("visbuffer.wgsl", fnv1a64(VISBUFFER_WGSL.as_bytes())),
     ]
 }
 
-fn backend_from_wgpu(b: wgpu::Backend) -> Option<BackendKind> {
+pub(crate) fn backend_from_wgpu(b: wgpu::Backend) -> Option<BackendKind> {
     match b {
         wgpu::Backend::Vulkan => Some(BackendKind::Vulkan),
         wgpu::Backend::Dx12 => Some(BackendKind::Dx12),
@@ -235,6 +238,7 @@ impl GpuDevice {
             ("prefix_sum.wgsl", PREFIX_SUM_WGSL),
             ("matmul.wgsl", MATMUL_WGSL),
             ("triangles.wgsl", TRIANGLES_WGSL),
+            ("visbuffer.wgsl", VISBUFFER_WGSL),
         ] {
             let _module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),

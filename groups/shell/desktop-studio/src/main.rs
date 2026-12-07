@@ -52,13 +52,15 @@ fn main() {
     match run_smoke_session(frames, corrupt) {
         Ok(report) => {
             println!(
-                "broadsword_studio: ok frames={} studios={} distinct_hashes={} core_copies={} adaptive_tris={} far_voxels={} window=win32",
+                "broadsword_studio: ok frames={} studios={} distinct_hashes={} core_copies={} adaptive_tris={} far_voxels={} sculpt_refits={} gpu={} window=win32",
                 report.frames,
                 report.studios_visited,
                 report.distinct_hashes,
                 report.core_copies,
                 report.adaptive_source_tris,
-                report.max_far_voxels
+                report.max_far_voxels,
+                report.sculpt_refits,
+                report.gpu_active
             );
         }
         Err(err) => {

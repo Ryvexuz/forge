@@ -19,9 +19,25 @@ pub enum HostEvent {
     ZoomFactor(f32),
     ToggleAdaptive,
     CycleAdaptiveViz,
+    ToggleSculptMode,
+    ToggleGpuVisBuffer,
     RunPreset,
     TogglePause,
     Click { x: i32, y: i32 },
+    ViewportPointerDown {
+        x: i32,
+        y: i32,
+        right_button: bool,
+        shift: bool,
+    },
+    ViewportPointerDrag {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        right_button: bool,
+        shift: bool,
+    },
     Close,
 }
 
@@ -162,9 +178,13 @@ mod imp {
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
     const WM_MOUSEWHEEL: u32 = 0x020A;
 
     const MK_LBUTTON: usize = 0x0001;
+    const MK_RBUTTON: usize = 0x0002;
+    const MK_SHIFT: usize = 0x0004;
     const PM_REMOVE: u32 = 1;
     const GWLP_USERDATA: i32 = -21;
     const SW_SHOWNORMAL: i32 = 1;
@@ -197,7 +217,8 @@ mod imp {
 
     struct WindowState {
         close_requested: AtomicBool,
-        dragging: RefCell<bool>,
+        left_dragging: RefCell<bool>,
+        right_dragging: RefCell<bool>,
         last_mouse: RefCell<(i32, i32)>,
         events: RefCell<Vec<HostEvent>>,
     }
@@ -206,7 +227,8 @@ mod imp {
         fn new() -> Self {
             Self {
                 close_requested: AtomicBool::new(false),
-                dragging: RefCell::new(false),
+                left_dragging: RefCell::new(false),
+                right_dragging: RefCell::new(false),
                 last_mouse: RefCell::new((0, 0)),
                 events: RefCell::new(Vec::new()),
             }
@@ -260,6 +282,16 @@ mod imp {
                         state.push_event(HostEvent::RunPreset);
                         return 0;
                     }
+                    0x53 => {
+                        // 'S'
+                        state.push_event(HostEvent::ToggleSculptMode);
+                        return 0;
+                    }
+                    0x55 => {
+                        // 'U'
+                        state.push_event(HostEvent::ToggleGpuVisBuffer);
+                        return 0;
+                    }
                     0x56 => {
                         // 'V'
                         state.push_event(HostEvent::CycleAdaptiveViz);
@@ -309,13 +341,37 @@ mod imp {
                 },
                 WM_LBUTTONDOWN => {
                     let (x, y) = decode_lparam_xy(lparam);
-                    *state.dragging.borrow_mut() = true;
+                    let shift = (wparam & MK_SHIFT) != 0;
+                    *state.left_dragging.borrow_mut() = true;
                     *state.last_mouse.borrow_mut() = (x, y);
                     state.push_event(HostEvent::Click { x, y });
+                    state.push_event(HostEvent::ViewportPointerDown {
+                        x,
+                        y,
+                        right_button: false,
+                        shift,
+                    });
                     return 0;
                 }
                 WM_LBUTTONUP => {
-                    *state.dragging.borrow_mut() = false;
+                    *state.left_dragging.borrow_mut() = false;
+                    return 0;
+                }
+                WM_RBUTTONDOWN => {
+                    let (x, y) = decode_lparam_xy(lparam);
+                    let shift = (wparam & MK_SHIFT) != 0;
+                    *state.right_dragging.borrow_mut() = true;
+                    *state.last_mouse.borrow_mut() = (x, y);
+                    state.push_event(HostEvent::ViewportPointerDown {
+                        x,
+                        y,
+                        right_button: true,
+                        shift,
+                    });
+                    return 0;
+                }
+                WM_RBUTTONUP => {
+                    *state.right_dragging.borrow_mut() = false;
                     return 0;
                 }
                 WM_MOUSEWHEEL => {
@@ -327,20 +383,39 @@ mod imp {
                     return 0;
                 }
                 WM_MOUSEMOVE => {
-                    if *state.dragging.borrow() && (wparam & MK_LBUTTON) != 0 {
-                        let (x, y) = decode_lparam_xy(lparam);
+                    let (x, y) = decode_lparam_xy(lparam);
+                    let shift = (wparam & MK_SHIFT) != 0;
+                    if (wparam & MK_LBUTTON) != 0 && *state.left_dragging.borrow() {
                         let (lx, ly) = *state.last_mouse.borrow();
                         let dx = x - lx;
                         let dy = y - ly;
                         *state.last_mouse.borrow_mut() = (x, y);
-                        if dx != 0 || dy != 0 {
-                            state.push_event(HostEvent::OrbitDelta {
-                                dyaw: dx as f32 * 0.008,
-                                dpitch: dy as f32 * 0.008,
-                            });
-                        }
+                        state.push_event(HostEvent::ViewportPointerDrag {
+                            x,
+                            y,
+                            dx,
+                            dy,
+                            right_button: false,
+                            shift,
+                        });
                     } else if (wparam & MK_LBUTTON) == 0 {
-                        *state.dragging.borrow_mut() = false;
+                        *state.left_dragging.borrow_mut() = false;
+                    }
+                    if (wparam & MK_RBUTTON) != 0 && *state.right_dragging.borrow() {
+                        let (lx, ly) = *state.last_mouse.borrow();
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        *state.last_mouse.borrow_mut() = (x, y);
+                        state.push_event(HostEvent::ViewportPointerDrag {
+                            x,
+                            y,
+                            dx,
+                            dy,
+                            right_button: true,
+                            shift,
+                        });
+                    } else if (wparam & MK_RBUTTON) == 0 {
+                        *state.right_dragging.borrow_mut() = false;
                     }
                     return 0;
                 }

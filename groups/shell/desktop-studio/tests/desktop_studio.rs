@@ -14,11 +14,16 @@ fn smoke_session_covers_all_9_studios_zero_copy_win32() {
         report.distinct_hashes
     );
     assert_eq!(report.core_copies, 0);
-    assert!(report.adaptive_source_tris > 0);
+    assert!(report.adaptive_source_tris >= 32_768);
     assert!(
         report.max_far_voxels > 0,
         "expected far zoom in smoke session to exercise voxel_bricks > 0"
     );
+    assert!(
+        report.sculpt_refits > 0,
+        "expected live sculpt_refits > 0 in smoke session"
+    );
+    assert!(report.gpu_active, "expected GPU VisBuffer active");
     assert!(!report.last_uri.is_empty());
 }
 
@@ -169,5 +174,77 @@ fn adaptive_zoom_transitions_dag_cut_and_viz_modes_produce_distinct_hashes() {
     assert_ne!(classic_hash, far_voxels_hash);
     assert!(app.handle_event(HostEvent::ToggleAdaptive).unwrap());
     assert!(app.adaptive_enabled);
+    assert_eq!(app.workspace.context.core_copies, 0);
+}
+
+#[test]
+fn gpu_visbuffer_toggle_and_live_sculpt_refit_updates_pixels() {
+    use desktop_studio::viewport::VIEWPORT_RECT;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.65;
+    assert!(app.gpu_vis.is_some(), "expected GPU VisBuffer adapter");
+    assert!(app.use_gpu_visbuffer);
+    assert!(!app.sculpt_mode);
+
+    let gpu_before = app.step_and_render().expect("GPU render succeeds");
+    let before_vp: Vec<u32> = {
+        let fb = app.framebuffer();
+        let w = fb.width();
+        let px = fb.pixels();
+        let (vx, vy, vw, vh) = (
+            VIEWPORT_RECT.0 as usize,
+            VIEWPORT_RECT.1 as usize,
+            VIEWPORT_RECT.2 as usize,
+            (VIEWPORT_RECT.3 - 36).max(1) as usize,
+        );
+        (vy..vy + vh)
+            .flat_map(|row| px[row * w + vx..row * w + vx + vw].iter().copied())
+            .collect()
+    };
+
+    // Toggle U -> CPU fallback -> distinct framebuffer hash, then U back to GPU.
+    assert!(app.handle_event(HostEvent::ToggleGpuVisBuffer).unwrap());
+    assert!(!app.use_gpu_visbuffer);
+    let cpu_frame = app.step_and_render().expect("CPU fallback render succeeds");
+    assert_ne!(gpu_before, cpu_frame);
+
+    assert!(app.handle_event(HostEvent::ToggleGpuVisBuffer).unwrap());
+    assert!(app.use_gpu_visbuffer);
+
+    // Toggle S -> Sculpt mode on, apply brush raise + lower, verify partial GPU upload & 3D viewport pixel change.
+    assert!(app.handle_event(HostEvent::ToggleSculptMode).unwrap());
+    assert!(app.sculpt_mode);
+    assert!(app.apply_sculpt_brush(0.5, 0.5, true));
+    assert!(app.apply_sculpt_brush(0.45, 0.52, false));
+    assert_eq!(app.sculpt_refit_count, 2);
+    assert!(app.last_refit_us > 0.0);
+
+    let gpu_after = app.step_and_render().expect("GPU render after sculpt succeeds");
+    assert_ne!(gpu_before, gpu_after);
+    let after_vp: Vec<u32> = {
+        let fb = app.framebuffer();
+        let w = fb.width();
+        let px = fb.pixels();
+        let (vx, vy, vw, vh) = (
+            VIEWPORT_RECT.0 as usize,
+            VIEWPORT_RECT.1 as usize,
+            VIEWPORT_RECT.2 as usize,
+            (VIEWPORT_RECT.3 - 36).max(1) as usize,
+        );
+        (vy..vy + vh)
+            .flat_map(|row| px[row * w + vx..row * w + vx + vw].iter().copied())
+            .collect()
+    };
+    let vp_changed = before_vp
+        .iter()
+        .zip(after_vp.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        vp_changed > 50,
+        "expected 3D viewport pixels to change after sculpt refit, got {vp_changed}"
+    );
     assert_eq!(app.workspace.context.core_copies, 0);
 }
