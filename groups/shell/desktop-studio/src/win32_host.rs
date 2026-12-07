@@ -1,0 +1,551 @@
+//! Raw Win32 FFI desktop window host (`user32` + `gdi32` + `kernel32`) with zero external crates.
+
+use studio_shell::StudioId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Visible interactive window (default when launched by user).
+    Normal,
+    /// Off-screen without activation (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) for CI/smoke tests.
+    OffScreen,
+    /// Minimized without activation.
+    Minimised,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HostEvent {
+    SelectStudio(StudioId),
+    OrbitDelta { dyaw: f32, dpitch: f32 },
+    RunPreset,
+    TogglePause,
+    Click { x: i32, y: i32 },
+    Close,
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::{HostEvent, Placement};
+    use crate::viewport::{StudioFramebuffer, studio_by_index};
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::marker::PhantomData;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type Hwnd = isize;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        wnd_proc: Option<unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize>,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: isize,
+        icon: isize,
+        cursor: isize,
+        background: isize,
+        menu_name: *const u16,
+        class_name: *const u16,
+        icon_sm: isize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
+        private: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_pels: i32,
+        y_pels: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        header: BitmapInfoHeader,
+        colors: [u32; 1],
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassExW(class: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: Hwnd,
+            menu: isize,
+            instance: isize,
+            param: *mut c_void,
+        ) -> Hwnd;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn DestroyWindow(hwnd: Hwnd) -> i32;
+        fn GetDC(hwnd: Hwnd) -> isize;
+        fn ReleaseDC(hwnd: Hwnd, hdc: isize) -> i32;
+        fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+        fn LoadCursorW(instance: isize, cursor_name: usize) -> isize;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn StretchDIBits(
+            hdc: isize,
+            x_dest: i32,
+            y_dest: i32,
+            w_dest: i32,
+            h_dest: i32,
+            x_src: i32,
+            y_src: i32,
+            w_src: i32,
+            h_src: i32,
+            bits: *const c_void,
+            info: *const BitmapInfo,
+            usage: u32,
+            rop: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+
+    const MK_LBUTTON: usize = 0x0001;
+    const PM_REMOVE: u32 = 1;
+    const GWLP_USERDATA: i32 = -21;
+    const SW_SHOWNORMAL: i32 = 1;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const SW_SHOWMINNOACTIVE: i32 = 7;
+
+    const WS_OVERLAPPED: u32 = 0;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+    const IDC_ARROW: usize = 32512;
+    const ERROR_CLASS_ALREADY_EXISTS: i32 = 1410;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const OFFSCREEN_POSITION: i32 = -32000;
+    const CW_USEDEFAULT: i32 = i32::MIN;
+
+    const VK_ESCAPE: usize = 0x1B;
+    const VK_SPACE: usize = 0x20;
+    const VK_LEFT: usize = 0x25;
+    const VK_UP: usize = 0x26;
+    const VK_RIGHT: usize = 0x27;
+    const VK_DOWN: usize = 0x28;
+
+    struct WindowState {
+        close_requested: AtomicBool,
+        dragging: RefCell<bool>,
+        last_mouse: RefCell<(i32, i32)>,
+        events: RefCell<Vec<HostEvent>>,
+    }
+
+    impl WindowState {
+        fn new() -> Self {
+            Self {
+                close_requested: AtomicBool::new(false),
+                dragging: RefCell::new(false),
+                last_mouse: RefCell::new((0, 0)),
+                events: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn push_event(&self, ev: HostEvent) {
+            self.events.borrow_mut().push(ev);
+        }
+    }
+
+    fn decode_lparam_xy(lparam: isize) -> (i32, i32) {
+        let x = (lparam as u16) as i16 as i32;
+        let y = ((lparam >> 16) as u16) as i16 as i32;
+        (x, y)
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState };
+        if !ptr.is_null() {
+            let state = unsafe { &*ptr };
+            match msg {
+                WM_CLOSE => {
+                    state.close_requested.store(true, Ordering::SeqCst);
+                    state.push_event(HostEvent::Close);
+                    return 0;
+                }
+                WM_KEYDOWN => match wparam {
+                    VK_ESCAPE => {
+                        state.close_requested.store(true, Ordering::SeqCst);
+                        state.push_event(HostEvent::Close);
+                        return 0;
+                    }
+                    0x31..=0x39 => {
+                        if let Some(studio) = studio_by_index(wparam - 0x31) {
+                            state.push_event(HostEvent::SelectStudio(studio));
+                        }
+                        return 0;
+                    }
+                    0x52 => {
+                        // 'R'
+                        state.push_event(HostEvent::RunPreset);
+                        return 0;
+                    }
+                    VK_SPACE => {
+                        state.push_event(HostEvent::TogglePause);
+                        return 0;
+                    }
+                    VK_LEFT => {
+                        state.push_event(HostEvent::OrbitDelta {
+                            dyaw: -0.10,
+                            dpitch: 0.0,
+                        });
+                        return 0;
+                    }
+                    VK_RIGHT => {
+                        state.push_event(HostEvent::OrbitDelta {
+                            dyaw: 0.10,
+                            dpitch: 0.0,
+                        });
+                        return 0;
+                    }
+                    VK_UP => {
+                        state.push_event(HostEvent::OrbitDelta {
+                            dyaw: 0.0,
+                            dpitch: -0.08,
+                        });
+                        return 0;
+                    }
+                    VK_DOWN => {
+                        state.push_event(HostEvent::OrbitDelta {
+                            dyaw: 0.0,
+                            dpitch: 0.08,
+                        });
+                        return 0;
+                    }
+                    _ => {}
+                },
+                WM_LBUTTONDOWN => {
+                    let (x, y) = decode_lparam_xy(lparam);
+                    *state.dragging.borrow_mut() = true;
+                    *state.last_mouse.borrow_mut() = (x, y);
+                    state.push_event(HostEvent::Click { x, y });
+                    return 0;
+                }
+                WM_LBUTTONUP => {
+                    *state.dragging.borrow_mut() = false;
+                    return 0;
+                }
+                WM_MOUSEMOVE => {
+                    if *state.dragging.borrow() && (wparam & MK_LBUTTON) != 0 {
+                        let (x, y) = decode_lparam_xy(lparam);
+                        let (lx, ly) = *state.last_mouse.borrow();
+                        let dx = x - lx;
+                        let dy = y - ly;
+                        *state.last_mouse.borrow_mut() = (x, y);
+                        if dx != 0 || dy != 0 {
+                            state.push_event(HostEvent::OrbitDelta {
+                                dyaw: dx as f32 * 0.008,
+                                dpitch: dy as f32 * 0.008,
+                            });
+                        }
+                    } else if (wparam & MK_LBUTTON) == 0 {
+                        *state.dragging.borrow_mut() = false;
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub struct Win32Window {
+        hwnd: Hwnd,
+        width: usize,
+        height: usize,
+        state: Box<WindowState>,
+        _not_send: PhantomData<*const ()>,
+    }
+
+    impl Win32Window {
+        pub fn open(
+            title: &str,
+            width: usize,
+            height: usize,
+            placement: Placement,
+        ) -> Result<Self, String> {
+            if width == 0 || height == 0 || width > i32::MAX as usize || height > i32::MAX as usize
+            {
+                return Err(format!("window size {width}x{height} is invalid"));
+            }
+            unsafe {
+                let instance = GetModuleHandleW(std::ptr::null());
+                let class_name = wide("BroadswordDesktopStudioWindow");
+                let class = WndClassExW {
+                    cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                    style: 0,
+                    wnd_proc: Some(wnd_proc),
+                    cls_extra: 0,
+                    wnd_extra: 0,
+                    instance,
+                    icon: 0,
+                    cursor: LoadCursorW(0, IDC_ARROW),
+                    background: 0,
+                    menu_name: std::ptr::null(),
+                    class_name: class_name.as_ptr(),
+                    icon_sm: 0,
+                };
+                if RegisterClassExW(&class) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS) {
+                        return Err(format!("RegisterClassExW failed: {err}"));
+                    }
+                }
+
+                let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+                let ex_style = match placement {
+                    Placement::OffScreen => WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    Placement::Normal | Placement::Minimised => 0,
+                };
+                let mut rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                };
+                AdjustWindowRectEx(&mut rect, style, 0, ex_style);
+
+                let (x, y) = match placement {
+                    Placement::OffScreen => (OFFSCREEN_POSITION, OFFSCREEN_POSITION),
+                    Placement::Normal | Placement::Minimised => (CW_USEDEFAULT, CW_USEDEFAULT),
+                };
+                let title_w = wide(title);
+                let hwnd = CreateWindowExW(
+                    ex_style,
+                    class_name.as_ptr(),
+                    title_w.as_ptr(),
+                    style,
+                    x,
+                    y,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    0,
+                    0,
+                    instance,
+                    std::ptr::null_mut(),
+                );
+                if hwnd == 0 {
+                    return Err(format!(
+                        "CreateWindowExW failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+
+                let state = Box::new(WindowState::new());
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_USERDATA,
+                    (&*state as *const WindowState) as isize,
+                );
+                ShowWindow(
+                    hwnd,
+                    match placement {
+                        Placement::Normal => SW_SHOWNORMAL,
+                        Placement::OffScreen => SW_SHOWNOACTIVATE,
+                        Placement::Minimised => SW_SHOWMINNOACTIVE,
+                    },
+                );
+
+                Ok(Self {
+                    hwnd,
+                    width,
+                    height,
+                    state,
+                    _not_send: PhantomData,
+                })
+            }
+        }
+
+        pub fn hwnd(&self) -> isize {
+            self.hwnd
+        }
+
+        pub fn pump(&mut self) -> Vec<HostEvent> {
+            unsafe {
+                let mut msg = Msg::default();
+                while PeekMessageW(&mut msg, self.hwnd, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let mut out: Vec<HostEvent> = self.state.events.borrow_mut().drain(..).collect();
+            if self.state.close_requested.load(Ordering::SeqCst)
+                && !out.iter().any(|e| matches!(e, HostEvent::Close))
+            {
+                out.push(HostEvent::Close);
+            }
+            out
+        }
+
+        pub fn is_open(&self) -> bool {
+            !self.state.close_requested.load(Ordering::SeqCst)
+        }
+
+        pub fn present(&mut self, fb: &StudioFramebuffer) -> Result<(), String> {
+            if fb.width() != self.width || fb.height() != self.height {
+                return Err(format!(
+                    "framebuffer is {}x{} but window is {}x{}",
+                    fb.width(),
+                    fb.height(),
+                    self.width,
+                    self.height
+                ));
+            }
+            if unsafe { IsIconic(self.hwnd) } != 0 {
+                return Ok(());
+            }
+            let info = BitmapInfo {
+                header: BitmapInfoHeader {
+                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    width: self.width as i32,
+                    height: -(self.height as i32), // top-down DIB
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0, // BI_RGB
+                    size_image: 0,
+                    x_pels: 0,
+                    y_pels: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                },
+                colors: [0],
+            };
+            unsafe {
+                let hdc = GetDC(self.hwnd);
+                if hdc == 0 {
+                    return Err("GetDC failed".to_string());
+                }
+                let lines = StretchDIBits(
+                    hdc,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    fb.pixels().as_ptr() as *const c_void,
+                    &info,
+                    0, // DIB_RGB_COLORS
+                    SRCCOPY,
+                );
+                ReleaseDC(self.hwnd, hdc);
+                if lines == 0 {
+                    return Err("StretchDIBits copied no scan lines".to_string());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Win32Window {
+        fn drop(&mut self) {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use imp::Win32Window;
+
+#[cfg(not(windows))]
+pub struct Win32Window;
+
+#[cfg(not(windows))]
+impl Win32Window {
+    pub fn open(
+        _title: &str,
+        _width: usize,
+        _height: usize,
+        _placement: Placement,
+    ) -> Result<Self, String> {
+        Err("Win32Window requires Windows".to_string())
+    }
+
+    pub fn pump(&mut self) -> Vec<HostEvent> {
+        vec![HostEvent::Close]
+    }
+
+    pub fn is_open(&self) -> bool {
+        false
+    }
+
+    pub fn present(&mut self, _fb: &crate::viewport::StudioFramebuffer) -> Result<(), String> {
+        Err("Win32Window requires Windows".to_string())
+    }
+}

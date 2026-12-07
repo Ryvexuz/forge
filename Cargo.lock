@@ -277,6 +277,15 @@ name = "debugger-profiler"
 version = "0.1.0"
 
 [[package]]
+name = "desktop-studio"
+version = "0.1.0"
+dependencies = [
+ "asset-db",
+ "live-link",
+ "studio-shell",
+]
+
+[[package]]
 name = "destruction"
 version = "0.1.0"
 
