@@ -603,7 +603,12 @@ fn render_gpu_driven_hiz_end_to_end() {
         "frame 2 must still render wall + side object (stats={stats2:?})"
     );
     assert!(
-        frame2.pixels.chunks_exact(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+        frame2
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
         "rendered GPU-driven frame must contain non-empty shaded geometry"
     );
     assert_eq!(frame1.pixels.len(), frame2.pixels.len());
