@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "adaptive-geom"
+version = "0.1.0"
+
+[[package]]
+name = "adaptive-render"
+version = "0.1.0"
+dependencies = [
+ "adaptive-geom",
+ "bytemuck",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -280,6 +294,7 @@ version = "0.1.0"
 name = "desktop-studio"
 version = "0.1.0"
 dependencies = [
+ "adaptive-geom",
  "asset-db",
  "live-link",
  "studio-shell",
