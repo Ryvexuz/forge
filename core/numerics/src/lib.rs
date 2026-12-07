@@ -1,10 +1,12 @@
 //! Broadsword node 2.8: std-only numerics core.
 
+pub mod ad;
 pub mod dense;
 pub mod fft;
 pub mod ode;
 pub mod optimize;
 pub mod sparse;
+pub mod tol;
 
 use core::fmt;
 

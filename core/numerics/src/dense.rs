@@ -1,4 +1,4 @@
-//! Dense linear algebra: `DVector`, `DMatrix`, LU, Cholesky, QR, and symmetric Jacobi eigensolver.
+//! Dense linear algebra: `DVector`, `DMatrix`, LU, Cholesky, QR, SVD, least squares, and symmetric Jacobi eigensolver.
 
 use crate::NumericsError;
 
@@ -77,6 +77,16 @@ impl DMatrix {
         m
     }
 
+    /// Construct a square diagonal matrix from a vector.
+    pub fn from_diag(diag: &DVector) -> Self {
+        let n = diag.len();
+        let mut m = Self::zeros(n, n);
+        for i in 0..n {
+            m[(i, i)] = diag.data[i];
+        }
+        m
+    }
+
     pub fn from_row_major(rows: usize, cols: usize, data: Vec<f64>) -> Result<Self, NumericsError> {
         if rows * cols != data.len() {
             return Err(NumericsError::DimensionMismatch {
@@ -143,6 +153,14 @@ impl DMatrix {
             return Err(NumericsError::NotSquare);
         }
         let n = self.rows;
+        let max_abs = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+        if !max_abs.is_finite() {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
+        if n > 0 && max_abs == 0.0 {
+            return Err(NumericsError::SingularMatrix);
+        }
+        let pivot_tol = 1e-14 * max_abs;
         let mut lu = self.clone();
         let mut perm: Vec<usize> = (0..n).collect();
         let mut sign = 1.0_f64;
@@ -157,7 +175,7 @@ impl DMatrix {
                     pivot_row = i;
                 }
             }
-            if pivot_val <= 1e-14 || !pivot_val.is_finite() {
+            if pivot_val <= pivot_tol || !pivot_val.is_finite() {
                 return Err(NumericsError::SingularMatrix);
             }
             if pivot_row != k {
@@ -183,6 +201,15 @@ impl DMatrix {
 
     pub fn solve_lu(&self, b: &DVector) -> Result<DVector, NumericsError> {
         self.lu()?.solve(b)
+    }
+
+    /// Determinant via partial-pivoted LU (`0.0` if singular).
+    pub fn det(&self) -> Result<f64, NumericsError> {
+        match self.lu() {
+            Ok(lu) => Ok(lu.determinant()),
+            Err(NumericsError::SingularMatrix) => Ok(0.0),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn inverse(&self) -> Result<Self, NumericsError> {
@@ -405,6 +432,214 @@ impl DMatrix {
             iterations: max_sweeps,
         })
     }
+
+    /// Thin Singular Value Decomposition via one-sided Jacobi rotations:
+    /// returns `(U, sigma, Vt)` where `A = U * DMatrix::from_diag(&sigma) * Vt`,
+    /// `U` is `m x k`, `sigma` has length `k = min(m, n)` (non-negative, descending),
+    /// and `Vt` is `k x n`, with `U^T U = I_k` and `Vt Vt^T = I_k`.
+    pub fn svd(&self) -> Result<(Self, DVector, Self), NumericsError> {
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
+        let m = self.rows;
+        let n = self.cols;
+        if m == 0 || n == 0 {
+            return Ok((Self::zeros(m, 0), DVector::zeros(0), Self::zeros(0, n)));
+        }
+        if m < n {
+            let (u_t, sigma, vt_t) = self.transpose().svd()?;
+            return Ok((vt_t.transpose(), sigma, u_t.transpose()));
+        }
+
+        let scale = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+        if scale == 0.0 {
+            let mut u = Self::zeros(m, n);
+            for i in 0..n {
+                u[(i, i)] = 1.0;
+            }
+            return Ok((u, DVector::zeros(n), Self::identity(n)));
+        }
+
+        let mut w = Self::from_row_major(
+            m,
+            n,
+            self.data.iter().map(|&x| x / scale).collect(),
+        )?;
+        let mut v = Self::identity(n);
+        let max_sweeps = 60_usize;
+        let tol = (n.max(4) as f64) * f64::EPSILON;
+        let mut converged = n <= 1;
+
+        for _sweep in 0..max_sweeps {
+            let mut rotated = false;
+            for p in 0..n {
+                for q in (p + 1)..n {
+                    let mut alpha = 0.0_f64;
+                    let mut beta = 0.0_f64;
+                    let mut gamma = 0.0_f64;
+                    for i in 0..m {
+                        let wp = w[(i, p)];
+                        let wq = w[(i, q)];
+                        alpha += wp * wp;
+                        beta += wq * wq;
+                        gamma += wp * wq;
+                    }
+                    let anorm = alpha.sqrt();
+                    let bnorm = beta.sqrt();
+                    if anorm == 0.0 || bnorm == 0.0 {
+                        continue;
+                    }
+                    if (gamma.abs() / anorm) / bnorm <= tol {
+                        continue;
+                    }
+                    rotated = true;
+                    let zeta = (beta - alpha) / (2.0 * gamma);
+                    let t = if zeta >= 0.0 {
+                        1.0 / (zeta + (1.0 + zeta * zeta).sqrt())
+                    } else {
+                        -1.0 / (-zeta + (1.0 + zeta * zeta).sqrt())
+                    };
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    for i in 0..m {
+                        let wp = w[(i, p)];
+                        let wq = w[(i, q)];
+                        w[(i, p)] = c * wp - s * wq;
+                        w[(i, q)] = s * wp + c * wq;
+                    }
+                    for i in 0..n {
+                        let vp = v[(i, p)];
+                        let vq = v[(i, q)];
+                        v[(i, p)] = c * vp - s * vq;
+                        v[(i, q)] = s * vp + c * vq;
+                    }
+                }
+            }
+            if !rotated {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return Err(NumericsError::DidNotConverge {
+                iterations: max_sweeps,
+            });
+        }
+
+        let mut pairs: Vec<(f64, usize)> = (0..n)
+            .map(|j| {
+                let mut sq = 0.0_f64;
+                for i in 0..m {
+                    let val = w[(i, j)];
+                    sq += val * val;
+                }
+                (sq.sqrt(), j)
+            })
+            .collect();
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let sigma_max = pairs[0].0;
+        let mut sigma = Vec::with_capacity(n);
+        let mut u = Self::zeros(m, n);
+        let mut vt = Self::zeros(n, n);
+
+        for (new_j, &(s_val, old_j)) in pairs.iter().enumerate() {
+            sigma.push(s_val * scale);
+            for i in 0..n {
+                vt[(new_j, i)] = v[(i, old_j)];
+            }
+            let mut placed = false;
+            if s_val > 1e-10 * sigma_max && s_val > 0.0 {
+                for i in 0..m {
+                    u[(i, new_j)] = w[(i, old_j)] / s_val;
+                }
+                placed = true;
+            } else if s_val > 0.0 {
+                let mut cand: Vec<f64> = (0..m).map(|i| w[(i, old_j)] / s_val).collect();
+                let norm = orthogonalize_against(&mut cand, &u, new_j);
+                if norm > 0.5 {
+                    for i in 0..m {
+                        u[(i, new_j)] = cand[i] / norm;
+                    }
+                    placed = true;
+                }
+            }
+            if !placed {
+                let mut best_cand = vec![0.0; m];
+                let mut best_norm = -1.0_f64;
+                for e in 0..m {
+                    let mut cand = vec![0.0; m];
+                    cand[e] = 1.0;
+                    let norm = orthogonalize_against(&mut cand, &u, new_j);
+                    if norm > best_norm {
+                        best_norm = norm;
+                        best_cand = cand;
+                        if norm > 0.9 {
+                            break;
+                        }
+                    }
+                }
+                for i in 0..m {
+                    u[(i, new_j)] = best_cand[i] / best_norm;
+                }
+            }
+        }
+
+        Ok((u, DVector::from_vec(sigma), vt))
+    }
+
+    /// Minimum-norm least-squares solution `min ||A x - b||_2` via thin SVD.
+    ///
+    /// Singular values `<= cutoff` are treated as zero, where `cutoff = rcond * sigma_max`
+    /// for `rcond >= 0.0`, or `max(m, n) * f64::EPSILON * sigma_max` when `rcond < 0.0`.
+    pub fn lstsq(&self, b: &DVector, rcond: f64) -> Result<DVector, NumericsError> {
+        if self.rows != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.rows),
+                got: format!("{}", b.len()),
+            });
+        }
+        if !rcond.is_finite() {
+            return Err(NumericsError::InvalidInput("rcond must be finite"));
+        }
+        let (u, sigma, vt) = self.svd()?;
+        let k = sigma.len();
+        if k == 0 {
+            return Ok(DVector::zeros(self.cols));
+        }
+        let sigma_max = sigma.data[0];
+        let cutoff = if rcond < 0.0 {
+            (self.rows.max(self.cols) as f64) * f64::EPSILON * sigma_max
+        } else {
+            rcond * sigma_max
+        };
+
+        let ut_b = u.transpose().mul_vec(b)?;
+        let mut y = DVector::zeros(k);
+        for i in 0..k {
+            if sigma.data[i] > cutoff {
+                y.data[i] = ut_b.data[i] / sigma.data[i];
+            }
+        }
+        vt.transpose().mul_vec(&y)
+    }
+}
+
+/// Two-pass Modified Gram-Schmidt orthogonalization of `cand` against `u[:, 0..ncols]`.
+fn orthogonalize_against(cand: &mut [f64], u: &DMatrix, ncols: usize) -> f64 {
+    let m = cand.len();
+    for _pass in 0..2 {
+        for col in 0..ncols {
+            let mut dot = 0.0_f64;
+            for i in 0..m {
+                dot += cand[i] * u[(i, col)];
+            }
+            for i in 0..m {
+                cand[i] -= dot * u[(i, col)];
+            }
+        }
+    }
+    cand.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
 
 impl core::ops::Index<(usize, usize)> for DMatrix {

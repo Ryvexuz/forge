@@ -1,0 +1,45 @@
+format=1
+area=optim
+generator=reference/gen_reference.py
+python=3.13.15
+numpy=2.5.4
+mpmath=1.3.0
+cases=6
+
+[case brent_cos_minus_x]
+kind=brent
+a=0.0
+b=1.0
+x_ref=0.7390851332151607
+
+[case brent_poly_exp]
+kind=brent
+a=2.0
+b=3.0
+x_ref=2.0945514815423265
+
+[case newton_2d_circle_line]
+kind=newton
+x0=3.0 0.5
+x_ref=2.0 1.0
+
+[case newton_3d_trig]
+kind=newton
+x0=0.1 1.2 1.8
+x_ref=-0.15183276998857398 1.6463504143077987 1.5054823556807753
+
+[case lm_exp_decay_fit]
+kind=lm
+ts=0.0 0.5 1.0 1.5 2.0 3.0
+ys=2.5 1.6758001150890982 1.123322410293054 0.7529855297805053 0.5047412949866386 0.22679488322353125
+x0=1.0 0.2
+x_ref=2.5 0.8
+cost_ref=0.0
+
+[case lm_nonzero_residual_fit]
+kind=lm
+ts=0.0 0.5 1.0 1.5 2.0 3.0
+ys=3.1 2.2 1.65 1.35 1.12 0.95
+x0=2.0 0.5 0.5
+x_ref=2.260720964732764 1.0161233273032846 0.83914215725834
+cost_ref=0.00032409558063413246

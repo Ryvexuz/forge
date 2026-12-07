@@ -1,0 +1,39 @@
+format=1
+area=ad
+generator=reference/gen_reference.py
+python=3.13.15
+numpy=2.5.4
+mpmath=1.3.0
+cases=5
+
+[case poly_trig_1d]
+kind=grad
+x=1.3
+val=2.3110063953545157
+grad=5.188324350507974
+
+[case rosenbrock_2d]
+kind=grad
+x=-1.2 1.0
+val=24.2
+grad=-215.6 -88.0
+
+[case log_sum_exp_3d]
+kind=grad
+x=0.5 -1.2 2.1
+val=4.783944577413273
+grad=0.3654242479242834 -0.4560920071451151 1.6575111903460729
+
+[case pow_transcendental_2d]
+kind=grad
+x=2.0 0.75
+val=3.4237474226927995
+grad=5.09551933650623 -4.113060854870005
+
+[case jacobian_3to2]
+kind=jac
+rows=2
+cols=3
+x=1.1 -0.4 0.8
+val=1.454708141538726 0.26076458191755914
+jac=0.6703200460356393 0.7373520506392033 0.6967067093471654 2.2 -0.2516532484928942 0.1258266242464471
