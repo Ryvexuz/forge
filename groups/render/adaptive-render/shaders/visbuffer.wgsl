@@ -228,7 +228,7 @@ fn rasterize_screen_tri_inline(
         return;
     }
 
-    let sign_flip = select(1.0, -1.0, area_px < 0.0);
+    let sign_flip = select(-1.0, 1.0, area_px < 0.0);
     let abs_area = abs(area_px);
     let inv_area = 1.0 / abs_area;
     let eps = -1e-5 * abs_area;
@@ -442,7 +442,7 @@ fn raster_tris_large_stage(wg_id: vec3<u32>, lid: u32, stage: u32) {
     let bh = max_y - min_y + 1u;
     let total = bw * bh;
 
-    let sign_flip = select(1.0, -1.0, area_px < 0.0);
+    let sign_flip = select(-1.0, 1.0, area_px < 0.0);
     let abs_area = abs(area_px);
     let inv_area = 1.0 / abs_area;
     let eps = -1e-5 * abs_area;

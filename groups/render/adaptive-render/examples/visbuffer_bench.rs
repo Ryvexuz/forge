@@ -182,8 +182,47 @@ fn main() {
         std::process::exit(1);
     }
 
-    println!(
-        "visbuffer_bench: ok source_tris={} active_tris={} voxel_bricks={} frames={} p95_ms={:.3} backend={}",
-        dag.source_tri_count, avg_active_tris, avg_voxel_bricks, FRAMES, p95_ms, backend_label
-    );
+    let all_cut_clusters: Vec<u32> = {
+        let eye0 = [140.0, 52.0, 0.0];
+        let v0 = CameraView {
+            eye: eye0,
+            forward: normalize3([-eye0[0], 14.0 - eye0[1], -eye0[2]]),
+            fov_y_rad: 60.0_f32.to_radians(),
+            viewport_w: width,
+            viewport_h: height,
+            enable_frustum: true,
+            enable_backface: true,
+        };
+        let c0 = dag.select_cut(&v0, &cfg);
+        let _ = renderer
+            .render(&v0, &c0, VisDebugMode::Shaded, width, height)
+            .expect("hiz seed render");
+        let t_hiz = Instant::now();
+        renderer.build_hiz_pyramid().expect("build Hi-Z pyramid");
+        let hiz_build_ms = t_hiz.elapsed().as_secs_f64() * 1000.0;
+        let ids: Vec<u32> = c0
+            .hw_clusters
+            .iter()
+            .chain(c0.sw_clusters.iter())
+            .map(|&id| id as u32)
+            .collect();
+        let (_mask, cull_stats) = renderer
+            .gpu_cull_clusters(&v0, &ids, true)
+            .expect("gpu Hi-Z cull");
+        println!(
+            "visbuffer_bench: ok source_tris={} active_tris={} voxel_bricks={} frames={} p95_ms={:.3} hiz_build_ms={:.3} hiz_cull=vis:{}/frustum:{}/occ:{} backend={}",
+            dag.source_tri_count,
+            avg_active_tris,
+            avg_voxel_bricks,
+            FRAMES,
+            p95_ms,
+            hiz_build_ms,
+            cull_stats.visible_clusters,
+            cull_stats.frustum_culled,
+            cull_stats.hiz_culled,
+            backend_label
+        );
+        ids
+    };
+    let _ = all_cut_clusters;
 }

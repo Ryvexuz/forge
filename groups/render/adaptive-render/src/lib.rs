@@ -15,12 +15,15 @@ use bytemuck::{Pod, Zeroable};
 pub static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
+const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
 
 const MAX_ACTIVE_TRIS: usize = 262_143;
 const MAX_ACTIVE_VOXELS: usize = 262_144;
 const MAX_LARGE_TRIS: u32 = 16_384;
 const MAX_LARGE_VOXELS: u32 = 8_192;
 const LARGE_QUEUE_U32S: usize = (MAX_LARGE_TRIS as usize) * 16 + (MAX_LARGE_VOXELS as usize) * 5;
+const CULL_UNIFORM_STRIDE: u64 = 512;
+const MAX_HIZ_MIPS: usize = 16;
 
 /// Visualization / shading mode for the Visibility Buffer shade pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -129,6 +132,43 @@ struct GpuVoxelBrick {
     aniso_4_5: u32,
 }
 
+/// Summary counters produced by GPU Compute Frustum + Hi-Z Occlusion culling (`AG-5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuCullStats {
+    pub total_clusters: u32,
+    pub visible_clusters: u32,
+    pub frustum_culled: u32,
+    pub hiz_culled: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CullUniforms {
+    view_proj: [[f32; 4]; 4],
+    frustum_planes: [[f32; 4]; 6],
+    depth_params: [f32; 4],
+    screen_and_counts: [u32; 4],
+    mip_dims: [u32; 4],
+    mip_offsets: [u32; 4],
+    mip_table: [[u32; 4]; MAX_HIZ_MIPS],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HizMipInfo {
+    width: u32,
+    height: u32,
+    offset: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LastVisState {
+    width: u32,
+    height: u32,
+    near_z: f32,
+    far_z: f32,
+    two_pass: bool,
+}
+
 #[derive(Clone, Copy)]
 struct ClusterMeta {
     sphere_center: [f32; 3],
@@ -164,6 +204,7 @@ pub struct AdaptiveVisRenderer {
     bgl_frame: wgpu::BindGroupLayout,
     bgl_scene: wgpu::BindGroupLayout,
     bgl_output: wgpu::BindGroupLayout,
+    bgl_cull: wgpu::BindGroupLayout,
 
     clear_pipeline: wgpu::ComputePipeline,
     finalize_indirect_pipeline: wgpu::ComputePipeline,
@@ -181,6 +222,10 @@ pub struct AdaptiveVisRenderer {
     raster_voxels_large_id_pipeline: wgpu::ComputePipeline,
     shade_pipeline: wgpu::ComputePipeline,
 
+    hiz_mip0_pipeline: wgpu::ComputePipeline,
+    hiz_downsample_pipeline: wgpu::ComputePipeline,
+    cull_clusters_pipeline: wgpu::ComputePipeline,
+
     uniforms_buf: wgpu::Buffer,
     indirect_buf: wgpu::Buffer,
 
@@ -192,11 +237,27 @@ pub struct AdaptiveVisRenderer {
     active_items_buf: wgpu::Buffer,
     active_items_capacity: usize,
 
+    cull_uniforms_buf: wgpu::Buffer,
+    cull_uniform_upload_buf: wgpu::Buffer,
+    hiz_buf: wgpu::Buffer,
+    hiz_capacity: usize,
+    hiz_mips: Vec<HizMipInfo>,
+    hiz_valid: bool,
+    last_vis_state: Option<LastVisState>,
+
+    cull_ids_buf: wgpu::Buffer,
+    cull_vis_buf: wgpu::Buffer,
+    cull_readback_buf: wgpu::Buffer,
+    cull_cluster_capacity: usize,
+    cull_stats_buf: wgpu::Buffer,
+    cull_stats_readback_buf: wgpu::Buffer,
+
     bg_frame: wgpu::BindGroup,
     bg_empty: wgpu::BindGroup,
     bg_large: wgpu::BindGroup,
     bg_output: wgpu::BindGroup,
     bg_scene: Option<wgpu::BindGroup>,
+    bg_cull: Option<wgpu::BindGroup>,
 
     scene: Option<UploadedScene>,
     scratch_active_items: Vec<u32>,
@@ -274,6 +335,10 @@ impl AdaptiveVisRenderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("visbuffer-wgsl"),
             source: wgpu::ShaderSource::Wgsl(VISBUFFER_WGSL.into()),
+        });
+        let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cull-hiz-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(CULL_HIZ_WGSL.into()),
         });
 
         let bgl_frame = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -445,6 +510,55 @@ impl AdaptiveVisRenderer {
             &shader,
             "raster_voxels_large_id",
         );
+        let bgl_cull = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vis-bgl-cull"),
+            entries: &[
+                bgl_entry(
+                    0,
+                    wgpu::BufferBindingType::Uniform,
+                    std::mem::size_of::<CullUniforms>() as u64,
+                ),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }, 4),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(
+                    3,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    std::mem::size_of::<GpuCluster>() as u64,
+                ),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: true }, 4),
+                bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }, 16),
+            ],
+        });
+
+        let pl_cull = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vis-pl-cull"),
+            bind_group_layouts: &[&bgl_cull],
+            push_constant_ranges: &[],
+        });
+
+        let hiz_mip0_pipeline = create_compute_pipeline(
+            &device,
+            "vis-hiz-mip0",
+            &pl_cull,
+            &cull_shader,
+            "hiz_build_mip0",
+        );
+        let hiz_downsample_pipeline = create_compute_pipeline(
+            &device,
+            "vis-hiz-downsample",
+            &pl_cull,
+            &cull_shader,
+            "hiz_downsample",
+        );
+        let cull_clusters_pipeline = create_compute_pipeline(
+            &device,
+            "vis-cull-clusters",
+            &pl_cull,
+            &cull_shader,
+            "cull_clusters",
+        );
+
         let shade_pipeline =
             create_compute_pipeline(&device, "vis-shade", &pl_shade, &shader, "shade_visbuffer");
 
@@ -482,6 +596,44 @@ impl AdaptiveVisRenderer {
             mapped_at_creation: false,
         });
 
+        let cull_uniforms_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-cull-uniforms"),
+            size: std::mem::size_of::<CullUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cull_uniform_upload_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-cull-uniform-upload"),
+            size: CULL_UNIFORM_STRIDE * ((1 + MAX_HIZ_MIPS) as u64),
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let initial_hiz_cap = (initial_pixels * 3) / 2;
+        let hiz_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-hiz-pyramid"),
+            size: (initial_hiz_cap * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+
+        let initial_cull_clusters = 8_192;
+        let cull_ids_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-cull-cluster-ids"),
+            size: (initial_cull_clusters * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cull_vis_buf = create_pixel_storage_buf(&device, "vis-cull-out-vis", initial_cull_clusters);
+        let cull_readback_buf = create_readback_buf(&device, initial_cull_clusters);
+        let cull_stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-cull-stats"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let cull_stats_readback_buf = create_readback_buf(&device, 4);
+
         let bg_frame = make_frame_bg(&device, &bgl_frame, &uniforms_buf, &vis_buf, &indirect_buf);
         let bg_empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vis-bg-empty"),
@@ -506,6 +658,7 @@ impl AdaptiveVisRenderer {
             bgl_frame,
             bgl_scene,
             bgl_output,
+            bgl_cull,
             clear_pipeline,
             finalize_indirect_pipeline,
             raster_tris_small_pipeline,
@@ -521,6 +674,9 @@ impl AdaptiveVisRenderer {
             raster_voxels_large_depth_pipeline,
             raster_voxels_large_id_pipeline,
             shade_pipeline,
+            hiz_mip0_pipeline,
+            hiz_downsample_pipeline,
+            cull_clusters_pipeline,
             uniforms_buf,
             indirect_buf,
             vis_buf,
@@ -529,11 +685,25 @@ impl AdaptiveVisRenderer {
             pixel_capacity: initial_pixels,
             active_items_buf,
             active_items_capacity: initial_active_items,
+            cull_uniforms_buf,
+            cull_uniform_upload_buf,
+            hiz_buf,
+            hiz_capacity: initial_hiz_cap,
+            hiz_mips: Vec::new(),
+            hiz_valid: false,
+            last_vis_state: None,
+            cull_ids_buf,
+            cull_vis_buf,
+            cull_readback_buf,
+            cull_cluster_capacity: initial_cull_clusters,
+            cull_stats_buf,
+            cull_stats_readback_buf,
             bg_frame,
             bg_empty,
             bg_large,
             bg_output,
             bg_scene: None,
+            bg_cull: None,
             scene: None,
             scratch_active_items: Vec::with_capacity(65_536),
         })
@@ -679,9 +849,328 @@ impl AdaptiveVisRenderer {
             &scene,
             &self.active_items_buf,
         );
+        let bg_cull = make_cull_bg(
+            &self.device,
+            &self.bgl_cull,
+            &self.cull_uniforms_buf,
+            &self.vis_buf,
+            &self.hiz_buf,
+            &scene.clusters_buf,
+            &self.cull_ids_buf,
+            &self.cull_vis_buf,
+            &self.cull_stats_buf,
+        );
         self.bg_scene = Some(bg_scene);
+        self.bg_cull = Some(bg_cull);
         self.scene = Some(scene);
+        self.hiz_valid = false;
+        self.last_vis_state = None;
         Ok(())
+    }
+
+    /// Returns true when a valid Hi-Z depth pyramid is cached for the last rendered frame.
+    pub fn has_valid_hiz(&self) -> bool {
+        self.hiz_valid && self.last_vis_state.is_some()
+    }
+
+    /// Builds a conservative min-depth Hierarchical-Z (Hi-Z) pyramid directly on the GPU
+    /// from the visibility buffer produced by the most recent `render(...)` call.
+    pub fn build_hiz_pyramid(&mut self) -> Result<(), VisError> {
+        let vis_state = self.last_vis_state.ok_or(VisError::NoSceneUploaded)?;
+        let (mips, total_u32s) = compute_hiz_layout(vis_state.width, vis_state.height);
+        if total_u32s > self.hiz_capacity {
+            let new_cap = total_u32s.next_power_of_two();
+            self.hiz_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vis-hiz-pyramid"),
+                size: (new_cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            self.hiz_capacity = new_cap;
+            if let Some(ref scene) = self.scene {
+                self.bg_cull = Some(make_cull_bg(
+                    &self.device,
+                    &self.bgl_cull,
+                    &self.cull_uniforms_buf,
+                    &self.vis_buf,
+                    &self.hiz_buf,
+                    &scene.clusters_buf,
+                    &self.cull_ids_buf,
+                    &self.cull_vis_buf,
+                    &self.cull_stats_buf,
+                ));
+            }
+        }
+        let bg_cull = self.bg_cull.as_ref().ok_or(VisError::NoSceneUploaded)?;
+        let mip_table = pack_mip_table(&mips);
+        let flags = if vis_state.two_pass { 2u32 } else { 0u32 };
+        let mip_count = mips.len() as u32;
+
+        let stride = CULL_UNIFORM_STRIDE as usize;
+        let u_size = std::mem::size_of::<CullUniforms>();
+        let mut staging = vec![0_u8; mips.len() * stride];
+
+        // Step 0: unpack mip0 from vis_buf -> hiz_pyramid[0..]
+        let u0 = CullUniforms {
+            view_proj: [[0.0; 4]; 4],
+            frustum_planes: [[0.0; 4]; 6],
+            depth_params: [vis_state.near_z, vis_state.far_z, 0.0, 0.0],
+            screen_and_counts: [vis_state.width, vis_state.height, 0, flags],
+            mip_dims: [vis_state.width, vis_state.height, vis_state.width, vis_state.height],
+            mip_offsets: [0, mips[0].offset, mip_count, 0],
+            mip_table,
+        };
+        staging[0..u_size].copy_from_slice(bytemuck::bytes_of(&u0));
+
+        // Steps 1..N: downsample mip (m-1) -> mip m
+        for m in 1..mips.len() {
+            let src = mips[m - 1];
+            let dst = mips[m];
+            let um = CullUniforms {
+                view_proj: [[0.0; 4]; 4],
+                frustum_planes: [[0.0; 4]; 6],
+                depth_params: [vis_state.near_z, vis_state.far_z, 0.0, 0.0],
+                screen_and_counts: [vis_state.width, vis_state.height, 0, flags],
+                mip_dims: [src.width, src.height, dst.width, dst.height],
+                mip_offsets: [src.offset, dst.offset, mip_count, 0],
+                mip_table,
+            };
+            let off = m * stride;
+            staging[off..off + u_size].copy_from_slice(bytemuck::bytes_of(&um));
+        }
+
+        self.queue
+            .write_buffer(&self.cull_uniform_upload_buf, 0, &staging);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vis-hiz-encoder"),
+            });
+
+        encoder.copy_buffer_to_buffer(
+            &self.cull_uniform_upload_buf,
+            0,
+            &self.cull_uniforms_buf,
+            0,
+            u_size as u64,
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-hiz-mip0-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.hiz_mip0_pipeline);
+            pass.set_bind_group(0, bg_cull, &[]);
+            pass.dispatch_workgroups(vis_state.width.div_ceil(16), vis_state.height.div_ceil(16), 1);
+        }
+
+        for (m, dst) in mips.iter().enumerate().skip(1) {
+            encoder.copy_buffer_to_buffer(
+                &self.cull_uniform_upload_buf,
+                (m as u64) * CULL_UNIFORM_STRIDE,
+                &self.cull_uniforms_buf,
+                0,
+                u_size as u64,
+            );
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-hiz-downsample-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.hiz_downsample_pipeline);
+            pass.set_bind_group(0, bg_cull, &[]);
+            pass.dispatch_workgroups(dst.width.div_ceil(16), dst.height.div_ceil(16), 1);
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+        self.device.poll(wgpu::Maintain::Wait);
+        self.hiz_mips = mips;
+        self.hiz_valid = true;
+        Ok(())
+    }
+
+    /// Runs GPU compute Frustum + optional Hi-Z Occlusion culling over `cluster_ids`.
+    /// Returns a `0`/`1` visibility mask (1 = visible) aligned with `cluster_ids` and `GpuCullStats`.
+    pub fn gpu_cull_clusters(
+        &mut self,
+        view: &CameraView,
+        cluster_ids: &[u32],
+        use_hiz: bool,
+    ) -> Result<(Vec<u32>, GpuCullStats), VisError> {
+        if self.scene.is_none() {
+            return Err(VisError::NoSceneUploaded);
+        }
+        if cluster_ids.is_empty() {
+            return Ok((Vec::new(), GpuCullStats::default()));
+        }
+
+        if cluster_ids.len() > self.cull_cluster_capacity {
+            let new_cap = cluster_ids.len().next_power_of_two();
+            self.cull_ids_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vis-cull-cluster-ids"),
+                size: (new_cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.cull_vis_buf =
+                create_pixel_storage_buf(&self.device, "vis-cull-out-vis", new_cap);
+            self.cull_readback_buf = create_readback_buf(&self.device, new_cap);
+            self.cull_cluster_capacity = new_cap;
+            let scene = self.scene.as_ref().expect("scene checked");
+            self.bg_cull = Some(make_cull_bg(
+                &self.device,
+                &self.bgl_cull,
+                &self.cull_uniforms_buf,
+                &self.vis_buf,
+                &self.hiz_buf,
+                &scene.clusters_buf,
+                &self.cull_ids_buf,
+                &self.cull_vis_buf,
+                &self.cull_stats_buf,
+            ));
+        }
+
+        let scene = self.scene.as_ref().expect("scene checked");
+        let bg_cull = self.bg_cull.as_ref().expect("bg_cull initialized");
+
+        let w = view.viewport_w.max(1);
+        let h = view.viewport_h.max(1);
+        let hiz_ready = use_hiz
+            && self.hiz_valid
+            && self
+                .last_vis_state
+                .is_some_and(|st| st.width == w && st.height == h);
+
+        let (near_z, far_z, two_pass) = if hiz_ready {
+            let st = self.last_vis_state.unwrap();
+            (st.near_z, st.far_z, st.two_pass)
+        } else {
+            let mut max_d = 0.0_f32;
+            for &cid in cluster_ids {
+                if let Some(m) = scene.cluster_meta.get(cid as usize) {
+                    max_d = max_d.max(dist3(view.eye, m.sphere_center) + m.sphere_radius);
+                }
+            }
+            (0.05_f32, (max_d * 1.15).max(5000.0), false)
+        };
+
+        let (forward, right, up, tan_half_v, tan_half_h, view_proj) =
+            build_camera_matrices(view, w, h);
+        let frustum_planes =
+            build_frustum_planes(view.eye, forward, right, up, tan_half_v, tan_half_h, near_z, far_z);
+
+        let flags = u32::from(hiz_ready) | (u32::from(two_pass) << 1);
+        let mip_count = if hiz_ready {
+            self.hiz_mips.len() as u32
+        } else {
+            0
+        };
+        let cu = CullUniforms {
+            view_proj,
+            frustum_planes,
+            depth_params: [near_z, far_z, 0.0, 0.0],
+            screen_and_counts: [w, h, cluster_ids.len() as u32, flags],
+            mip_dims: [0; 4],
+            mip_offsets: [0, 0, mip_count, 0],
+            mip_table: pack_mip_table(&self.hiz_mips),
+        };
+
+        self.queue
+            .write_buffer(&self.cull_uniforms_buf, 0, bytemuck::bytes_of(&cu));
+        self.queue
+            .write_buffer(&self.cull_ids_buf, 0, bytemuck::cast_slice(cluster_ids));
+        let zero_stats = [0_u32; 4];
+        self.queue
+            .write_buffer(&self.cull_stats_buf, 0, bytemuck::cast_slice(&zero_stats));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vis-cull-encoder"),
+            });
+        {
+            let (wx, wy) = dispatch_1d_grid((cluster_ids.len() as u32).div_ceil(64));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-cull-clusters-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.cull_clusters_pipeline);
+            pass.set_bind_group(0, bg_cull, &[]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        let vis_bytes = (cluster_ids.len() * 4) as u64;
+        encoder.copy_buffer_to_buffer(&self.cull_vis_buf, 0, &self.cull_readback_buf, 0, vis_bytes);
+        encoder.copy_buffer_to_buffer(&self.cull_stats_buf, 0, &self.cull_stats_readback_buf, 0, 16);
+        self.queue.submit(Some(encoder.finish()));
+
+        let vis_mask = readback_u32_vec(&self.device, &self.cull_readback_buf, cluster_ids.len())?;
+        let stats_raw = readback_u32_vec(&self.device, &self.cull_stats_readback_buf, 4)?;
+
+        let stats = GpuCullStats {
+            total_clusters: cluster_ids.len() as u32,
+            visible_clusters: stats_raw[0],
+            frustum_culled: stats_raw[1],
+            hiz_culled: stats_raw[2],
+        };
+        Ok((vis_mask, stats))
+    }
+
+    /// Two-step AG-5 render: culls `cut`'s clusters against frustum + previous frame's Hi-Z
+    /// pyramid (when available at matching dimensions), renders surviving clusters, and updates Hi-Z.
+    pub fn render_hiz_occluded(
+        &mut self,
+        view: &CameraView,
+        cut: &CutSelection,
+        mode: VisDebugMode,
+        width: u32,
+        height: u32,
+    ) -> Result<(RenderedFrame, GpuCullStats), VisError> {
+        let mut all_clusters: Vec<u32> = Vec::with_capacity(cut.hw_clusters.len() + cut.sw_clusters.len());
+        all_clusters.extend(cut.hw_clusters.iter().map(|&id| id as u32));
+        let hw_len = all_clusters.len();
+        all_clusters.extend(cut.sw_clusters.iter().map(|&id| id as u32));
+
+        let use_hiz = self.hiz_valid
+            && self
+                .last_vis_state
+                .is_some_and(|st| st.width == width && st.height == height);
+
+        let mut cull_view = view.clone();
+        cull_view.viewport_w = width;
+        cull_view.viewport_h = height;
+
+        let (mask, stats) = self.gpu_cull_clusters(&cull_view, &all_clusters, use_hiz)?;
+        let scene = self.scene.as_ref().ok_or(VisError::NoSceneUploaded)?;
+
+        let mut filtered = CutSelection {
+            hw_clusters: Vec::with_capacity(cut.hw_clusters.len()),
+            sw_clusters: Vec::with_capacity(cut.sw_clusters.len()),
+            voxel_bricks: cut.voxel_bricks.clone(),
+            culled_frustum: cut.culled_frustum + (stats.frustum_culled + stats.hiz_culled) as usize,
+            culled_backface: cut.culled_backface,
+            culled_subpixel: cut.culled_subpixel,
+            active_tris: 0,
+        };
+        for (i, &cid_u32) in all_clusters.iter().enumerate() {
+            if mask[i] != 0 {
+                let cid = cid_u32 as usize;
+                let tris = scene
+                    .cluster_meta
+                    .get(cid)
+                    .map_or(0, |m| m.tri_count as usize);
+                filtered.active_tris += tris;
+                if i < hw_len {
+                    filtered.hw_clusters.push(cid);
+                } else {
+                    filtered.sw_clusters.push(cid);
+                }
+            }
+        }
+
+        let frame = self.render(view, &filtered, mode, width, height)?;
+        self.build_hiz_pyramid()?;
+        Ok((frame, stats))
     }
 
     /// Renders a `CutSelection` at `width x height` using the GPU compute Visibility Buffer pipeline.
@@ -761,7 +1250,19 @@ impl AdaptiveVisRenderer {
                 &self.indirect_buf,
             );
             self.bg_output = make_output_bg(&self.device, &self.bgl_output, &self.out_pixels_buf);
+            self.bg_cull = Some(make_cull_bg(
+                &self.device,
+                &self.bgl_cull,
+                &self.cull_uniforms_buf,
+                &self.vis_buf,
+                &self.hiz_buf,
+                &scene.clusters_buf,
+                &self.cull_ids_buf,
+                &self.cull_vis_buf,
+                &self.cull_stats_buf,
+            ));
         }
+        self.hiz_valid = false;
 
         let needed_items = self.scratch_active_items.len().max(1);
         if needed_items > self.active_items_capacity {
@@ -988,12 +1489,128 @@ impl AdaptiveVisRenderer {
         drop(view_bytes);
         self.readback_buf.unmap();
 
+        self.last_vis_state = Some(LastVisState {
+            width,
+            height,
+            near_z,
+            far_z,
+            two_pass,
+        });
+        self.hiz_valid = false;
+
         Ok(RenderedFrame {
             width,
             height,
             pixels,
         })
     }
+}
+
+fn readback_u32_vec(
+    device: &wgpu::Device,
+    readback_buf: &wgpu::Buffer,
+    count: usize,
+) -> Result<Vec<u32>, VisError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let byte_len = (count * 4) as u64;
+    let slice = readback_buf.slice(0..byte_len);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| VisError::BufferReadback(format!("channel recv failed: {e}")))?
+        .map_err(|e| VisError::BufferReadback(format!("map_async failed: {e:?}")))?;
+    let bytes = slice.get_mapped_range();
+    let out: Vec<u32> = bytemuck::cast_slice(&bytes).to_vec();
+    drop(bytes);
+    readback_buf.unmap();
+    Ok(out)
+}
+
+fn compute_hiz_layout(width: u32, height: u32) -> (Vec<HizMipInfo>, usize) {
+    let mut mips = Vec::with_capacity(MAX_HIZ_MIPS);
+    let mut w = width.max(1);
+    let mut h = height.max(1);
+    let mut offset = 0_u32;
+    for _ in 0..MAX_HIZ_MIPS {
+        mips.push(HizMipInfo { width: w, height: h, offset });
+        offset = offset.saturating_add(w.saturating_mul(h));
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = w.div_ceil(2);
+        h = h.div_ceil(2);
+    }
+    (mips, offset as usize)
+}
+
+fn pack_mip_table(mips: &[HizMipInfo]) -> [[u32; 4]; MAX_HIZ_MIPS] {
+    let mut table = [[0_u32; 4]; MAX_HIZ_MIPS];
+    for (i, m) in mips.iter().take(MAX_HIZ_MIPS).enumerate() {
+        table[i] = [m.width, m.height, m.offset, 0];
+    }
+    table
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frustum_planes(
+    eye: [f32; 3],
+    forward: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    tan_half_v: f32,
+    tan_half_h: f32,
+    near_z: f32,
+    far_z: f32,
+) -> [[f32; 4]; 6] {
+    let make_plane = |n_unnorm: [f32; 3], pt: [f32; 3]| -> [f32; 4] {
+        let n = normalize3_or(n_unnorm, forward);
+        [n[0], n[1], n[2], -dot3(n, pt)]
+    };
+
+    let left_n = [
+        right[0] + forward[0] * tan_half_h,
+        right[1] + forward[1] * tan_half_h,
+        right[2] + forward[2] * tan_half_h,
+    ];
+    let right_n = [
+        -right[0] + forward[0] * tan_half_h,
+        -right[1] + forward[1] * tan_half_h,
+        -right[2] + forward[2] * tan_half_h,
+    ];
+    let bottom_n = [
+        up[0] + forward[0] * tan_half_v,
+        up[1] + forward[1] * tan_half_v,
+        up[2] + forward[2] * tan_half_v,
+    ];
+    let top_n = [
+        -up[0] + forward[0] * tan_half_v,
+        -up[1] + forward[1] * tan_half_v,
+        -up[2] + forward[2] * tan_half_v,
+    ];
+    let near_pt = [
+        eye[0] + forward[0] * near_z,
+        eye[1] + forward[1] * near_z,
+        eye[2] + forward[2] * near_z,
+    ];
+    let far_pt = [
+        eye[0] + forward[0] * far_z,
+        eye[1] + forward[1] * far_z,
+        eye[2] + forward[2] * far_z,
+    ];
+
+    [
+        make_plane(left_n, eye),
+        make_plane(right_n, eye),
+        make_plane(bottom_n, eye),
+        make_plane(top_n, eye),
+        make_plane(forward, near_pt),
+        make_plane([-forward[0], -forward[1], -forward[2]], far_pt),
+    ]
 }
 
 fn dispatch_1d_grid(workgroups: u32) -> (u32, u32) {
@@ -1089,6 +1706,54 @@ fn make_scene_bg(
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: scene.gi_irradiance_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cull_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    cull_uniforms: &wgpu::Buffer,
+    vis_buf: &wgpu::Buffer,
+    hiz_buf: &wgpu::Buffer,
+    clusters_buf: &wgpu::Buffer,
+    cull_ids_buf: &wgpu::Buffer,
+    cull_vis_buf: &wgpu::Buffer,
+    cull_stats_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vis-bg-cull"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cull_uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: vis_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: hiz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: clusters_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: cull_ids_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: cull_vis_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: cull_stats_buf.as_entire_binding(),
             },
         ],
     })

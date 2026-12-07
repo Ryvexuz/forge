@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use adaptive_geom::{CameraView, ClusterDag, CutConfig, SourceMesh, VoxelBrickLod, VoxelGiGrid};
+use adaptive_geom::{CameraView, ClusterDag, CutConfig, CutSelection, SourceMesh, VoxelBrickLod, VoxelGiGrid};
 use adaptive_render::{AdaptiveVisRenderer, VisDebugMode};
 
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
@@ -270,5 +270,193 @@ fn visbuffer_near_to_far_engages_voxels() {
     assert!(
         far_colored_voxels > 0,
         "far view must render highlighted VoxelBrickLod pixels on GPU"
+    );
+}
+
+fn make_xy_wall(x0: f32, x1: f32, y0: f32, y1: f32, z: f32, nx: usize, ny: usize) -> SourceMesh {
+    let mut positions = Vec::with_capacity((nx + 1) * (ny + 1));
+    let mut normals = Vec::with_capacity((nx + 1) * (ny + 1));
+    let mut colors = Vec::with_capacity((nx + 1) * (ny + 1));
+    for iy in 0..=ny {
+        let v = iy as f32 / ny as f32;
+        let y = y0 + (y1 - y0) * v;
+        for ix in 0..=nx {
+            let u = ix as f32 / nx as f32;
+            let x = x0 + (x1 - x0) * u;
+            positions.push([x, y, z]);
+            normals.push([0.0, 0.0, 1.0]);
+            colors.push([0.75, 0.72, 0.68]);
+        }
+    }
+    let mut indices = Vec::with_capacity(nx * ny * 2);
+    let stride = nx + 1;
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let i00 = (iy * stride + ix) as u32;
+            let i10 = (iy * stride + ix + 1) as u32;
+            let i01 = ((iy + 1) * stride + ix) as u32;
+            let i11 = ((iy + 1) * stride + ix + 1) as u32;
+            indices.push([i00, i10, i11]);
+            indices.push([i00, i11, i01]);
+        }
+    }
+    SourceMesh {
+        positions,
+        normals,
+        colors,
+        indices,
+        is_foliage: false,
+    }
+}
+
+fn translate_mesh(mut mesh: SourceMesh, dx: f32, dy: f32, dz: f32) -> SourceMesh {
+    for p in &mut mesh.positions {
+        p[0] += dx;
+        p[1] += dy;
+        p[2] += dz;
+    }
+    mesh
+}
+
+#[test]
+fn gpu_frustum_culling_rejects_behind_camera_clusters() {
+    let front = translate_mesh(SourceMesh::icosphere(3, 6.0), 0.0, 0.0, 10.0);
+    let behind = translate_mesh(SourceMesh::icosphere(3, 6.0), 0.0, 0.0, 120.0);
+    let far_left = translate_mesh(SourceMesh::icosphere(3, 6.0), -180.0, 0.0, 10.0);
+    let dag = ClusterDag::build_multi(&[&front, &behind, &far_left]);
+
+    let mut renderer = AdaptiveVisRenderer::new().expect("init wgpu renderer");
+    renderer.upload_scene(&dag, None).expect("upload scene");
+
+    let view = CameraView {
+        eye: [0.0, 0.0, 50.0],
+        forward: [0.0, 0.0, -1.0],
+        fov_y_rad: 60.0_f32.to_radians(),
+        viewport_w: 320,
+        viewport_h: 240,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+
+    let all_ids: Vec<u32> = (0..dag.clusters.len() as u32).collect();
+    let (mask, stats) = renderer
+        .gpu_cull_clusters(&view, &all_ids, false)
+        .expect("gpu frustum cull");
+
+    assert_eq!(stats.total_clusters, all_ids.len() as u32);
+    assert!(stats.visible_clusters > 0, "front clusters must remain visible");
+    assert!(
+        stats.frustum_culled > 0,
+        "behind/off-frustum clusters must be culled on GPU"
+    );
+    assert_eq!(stats.hiz_culled, 0);
+
+    for (&cid, &vis) in all_ids.iter().zip(mask.iter()) {
+        let c = &dag.clusters[cid as usize];
+        if c.sphere_center[2] > 90.0 {
+            assert_eq!(vis, 0, "cluster behind camera at z={} must be culled", c.sphere_center[2]);
+        }
+        if c.sphere_center[0].abs() < 20.0 && c.sphere_center[2] < 30.0 {
+            assert_eq!(vis, 1, "cluster in center frustum must remain visible");
+        }
+    }
+}
+
+#[test]
+fn gpu_hiz_occlusion_culls_wall_hidden_clusters_and_preserves_image() {
+    let wall = make_xy_wall(-16.0, 16.0, -16.0, 16.0, 10.0, 16, 16);
+    let hidden_back = translate_mesh(SourceMesh::icosphere(3, 5.0), 0.0, 0.0, -25.0);
+    let visible_side = translate_mesh(SourceMesh::icosphere(2, 3.5), 22.0, 0.0, 10.0);
+    let dag = ClusterDag::build_multi(&[&wall, &hidden_back, &visible_side]);
+
+    let mut renderer = AdaptiveVisRenderer::new().expect("init wgpu renderer");
+    renderer.upload_scene(&dag, None).expect("upload occluder scene");
+
+    let width = 320;
+    let height = 240;
+    let view = CameraView {
+        eye: [0.0, 0.0, 50.0],
+        forward: [0.0, 0.0, -1.0],
+        fov_y_rad: 60.0_f32.to_radians(),
+        viewport_w: width,
+        viewport_h: height,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+
+    // Pass 1: render occluder wall + visible side object only -> build Hi-Z depth pyramid.
+    let occluder_clusters: Vec<usize> = dag.levels[0]
+        .cluster_ids
+        .iter()
+        .copied()
+        .filter(|&cid| dag.clusters[cid].sphere_center[2] >= 0.0)
+        .collect();
+    assert!(!occluder_clusters.is_empty());
+    let wall_cut = CutSelection {
+        hw_clusters: occluder_clusters.clone(),
+        sw_clusters: Vec::new(),
+        voxel_bricks: Vec::new(),
+        culled_frustum: 0,
+        culled_backface: 0,
+        culled_subpixel: 0,
+        active_tris: occluder_clusters.iter().map(|&c| dag.clusters[c].tris.len()).sum(),
+    };
+
+    let ref_frame = renderer
+        .render(&view, &wall_cut, VisDebugMode::Shaded, width, height)
+        .expect("render occluder wall");
+    renderer.build_hiz_pyramid().expect("build Hi-Z pyramid");
+    assert!(renderer.has_valid_hiz());
+
+    // Now test Hi-Z occlusion culling across ALL leaf clusters (wall + hidden_back + visible_side).
+    let leaf_ids_u32: Vec<u32> = dag.levels[0].cluster_ids.iter().map(|&id| id as u32).collect();
+    let (mask, stats) = renderer
+        .gpu_cull_clusters(&view, &leaf_ids_u32, true)
+        .expect("gpu Hi-Z cull");
+
+    assert!(
+        stats.hiz_culled > 0,
+        "hidden sphere behind solid wall must be Hi-Z occluded (stats={stats:?})"
+    );
+    assert!(
+        stats.visible_clusters > 0,
+        "wall + side sphere must survive Hi-Z cull (stats={stats:?})"
+    );
+
+    let mut seen_side_visible = false;
+    for (&cid_u32, &vis) in leaf_ids_u32.iter().zip(mask.iter()) {
+        let c = &dag.clusters[cid_u32 as usize];
+        if c.sphere_center[2] < -10.0 {
+            assert_eq!(vis, 0, "cluster behind solid wall at z={} should be Hi-Z culled", c.sphere_center[2]);
+        }
+        if c.sphere_center[0] > 17.5 {
+            assert_eq!(vis, 1, "side cluster outside wall must remain visible");
+            seen_side_visible = true;
+        }
+    }
+    assert!(seen_side_visible, "expected at least one side cluster outside wall");
+
+    // Re-render full leaf cut with render_hiz_occluded (using cached Hi-Z): output must match
+    // the reference frame because every Hi-Z culled cluster was genuinely hidden behind the wall.
+    let full_leaf_cut = CutSelection {
+        hw_clusters: dag.levels[0].cluster_ids.clone(),
+        sw_clusters: Vec::new(),
+        voxel_bricks: Vec::new(),
+        culled_frustum: 0,
+        culled_backface: 0,
+        culled_subpixel: 0,
+        active_tris: dag.levels[0]
+            .cluster_ids
+            .iter()
+            .map(|&c| dag.clusters[c].tris.len())
+            .sum(),
+    };
+    let (hiz_frame, render_stats) = renderer
+        .render_hiz_occluded(&view, &full_leaf_cut, VisDebugMode::Shaded, width, height)
+        .expect("render_hiz_occluded");
+    assert!(render_stats.hiz_culled > 0);
+    assert_eq!(
+        hiz_frame.pixels, ref_frame.pixels,
+        "Hi-Z occluded render must match unoccluded reference frame pixel-for-pixel"
     );
 }
