@@ -57,6 +57,37 @@ pub struct SculptStamp {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct TerrainHeightfield {
+    pub ncols: usize,
+    pub nrows: usize,
+    pub heights: Vec<f32>,
+}
+
+impl TerrainHeightfield {
+    pub fn sample_bilinear(&self, norm_x: f32, norm_z: f32) -> f32 {
+        if self.ncols < 2 || self.nrows < 2 || self.heights.len() != self.ncols * self.nrows {
+            return 0.0;
+        }
+        let fx = norm_x.clamp(0.0, 1.0) * (self.ncols - 1) as f32;
+        let fz = norm_z.clamp(0.0, 1.0) * (self.nrows - 1) as f32;
+        let ix0 = (fx.floor() as usize).min(self.ncols - 1);
+        let iz0 = (fz.floor() as usize).min(self.nrows - 1);
+        let ix1 = (ix0 + 1).min(self.ncols - 1);
+        let iz1 = (iz0 + 1).min(self.nrows - 1);
+        let tx = fx - ix0 as f32;
+        let tz = fz - iz0 as f32;
+
+        let h00 = self.heights[iz0 * self.ncols + ix0];
+        let h10 = self.heights[iz0 * self.ncols + ix1];
+        let h01 = self.heights[iz1 * self.ncols + ix0];
+        let h11 = self.heights[iz1 * self.ncols + ix1];
+        let top = h00 + (h10 - h00) * tx;
+        let bot = h01 + (h11 - h01) * tx;
+        top + (bot - top) * tz
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlayableLevel {
     pub version: u32,
     pub name: String,
@@ -65,6 +96,7 @@ pub struct PlayableLevel {
     pub player_spawn: [f32; 3],
     pub entities: Vec<LevelEntity>,
     pub sculpt_stamps: Vec<SculptStamp>,
+    pub heightfield: Option<TerrainHeightfield>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +144,7 @@ impl PlayableLevel {
             player_spawn: [0.0, 4.0, 28.0],
             entities: Vec::new(),
             sculpt_stamps: Vec::new(),
+            heightfield: None,
         }
     }
 
@@ -166,6 +199,27 @@ impl PlayableLevel {
                 )));
             }
         }
+        if let Some(ref hf) = self.heightfield {
+            if hf.ncols < 2 || hf.nrows < 2 || hf.ncols > 257 || hf.nrows > 257 {
+                return Err(LevelError::OutOfRange(format!(
+                    "heightfield dimensions {}x{} must be within 2..=257",
+                    hf.ncols, hf.nrows
+                )));
+            }
+            if hf.heights.len() != hf.ncols * hf.nrows {
+                return Err(LevelError::Malformed(format!(
+                    "heightfield length {} != {}x{}",
+                    hf.heights.len(),
+                    hf.ncols,
+                    hf.nrows
+                )));
+            }
+            for (i, &h) in hf.heights.iter().enumerate() {
+                if !h.is_finite() {
+                    return Err(LevelError::NonFinite(format!("heightfield[{i}]")));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -183,6 +237,16 @@ impl PlayableLevel {
             self.player_spawn[1],
             self.player_spawn[2],
         ));
+        if let Some(ref hf) = self.heightfield {
+            out.push_str(&format!("heightfield,{},{}\n", hf.ncols, hf.nrows));
+            for r in 0..hf.nrows {
+                out.push_str(&format!("hf_row,{r}"));
+                for c in 0..hf.ncols {
+                    out.push_str(&format!(",{:.6}", hf.heights[r * hf.ncols + c]));
+                }
+                out.push('\n');
+            }
+        }
         for st in &self.sculpt_stamps {
             out.push_str(&format!(
                 "stamp,{:.6},{:.6},{:.6},{:.6},{:.6}\n",
@@ -230,6 +294,7 @@ impl PlayableLevel {
         let mut seen_world = false;
         let mut level = PlayableLevel::new("untitled");
         level.version = version;
+        let mut pending_hf: Option<(usize, usize, Vec<Option<Vec<f32>>>)> = None;
 
         for (line_idx, raw_line) in lines.enumerate() {
             let line_no = line_idx + 2;
@@ -254,6 +319,52 @@ impl PlayableLevel {
                         parse_f32(cols[5], "spawn.y", line_no)?,
                         parse_f32(cols[6], "spawn.z", line_no)?,
                     ];
+                }
+                Some("heightfield") => {
+                    if cols.len() != 3 || pending_hf.is_some() {
+                        return Err(LevelError::Malformed(format!(
+                            "line {line_no}: invalid heightfield"
+                        )));
+                    }
+                    let ncols: usize = cols[1].parse().map_err(|_| {
+                        LevelError::Malformed(format!("line {line_no}: invalid heightfield ncols"))
+                    })?;
+                    let nrows: usize = cols[2].parse().map_err(|_| {
+                        LevelError::Malformed(format!("line {line_no}: invalid heightfield nrows"))
+                    })?;
+                    if !(2..=257).contains(&ncols) || !(2..=257).contains(&nrows) {
+                        return Err(LevelError::OutOfRange(format!(
+                            "line {line_no}: heightfield {ncols}x{nrows} outside 2..=257"
+                        )));
+                    }
+                    pending_hf = Some((ncols, nrows, vec![None; nrows]));
+                }
+                Some("hf_row") => {
+                    let Some((ncols, nrows, ref mut rows)) = pending_hf else {
+                        return Err(LevelError::Malformed(format!(
+                            "line {line_no}: hf_row before heightfield header"
+                        )));
+                    };
+                    if cols.len() != ncols + 2 {
+                        return Err(LevelError::Malformed(format!(
+                            "line {line_no}: hf_row expected {} values, got {}",
+                            ncols,
+                            cols.len().saturating_sub(2)
+                        )));
+                    }
+                    let row_idx: usize = cols[1].parse().map_err(|_| {
+                        LevelError::Malformed(format!("line {line_no}: invalid hf_row index"))
+                    })?;
+                    if row_idx >= nrows || rows[row_idx].is_some() {
+                        return Err(LevelError::Malformed(format!(
+                            "line {line_no}: duplicate or out-of-range hf_row {row_idx}"
+                        )));
+                    }
+                    let mut row_vals = Vec::with_capacity(ncols);
+                    for (c, tok) in cols[2..].iter().enumerate() {
+                        row_vals.push(parse_f32(tok, &format!("hf_row[{row_idx}][{c}]"), line_no)?);
+                    }
+                    rows[row_idx] = Some(row_vals);
                 }
                 Some("stamp") => {
                     if cols.len() != 6 {
@@ -310,6 +421,188 @@ impl PlayableLevel {
         if !seen_world {
             return Err(LevelError::Malformed("missing `world` record".into()));
         }
+        if let Some((ncols, nrows, rows)) = pending_hf {
+            let mut heights = Vec::with_capacity(ncols * nrows);
+            for (r, row_opt) in rows.into_iter().enumerate() {
+                let row = row_opt.ok_or_else(|| {
+                    LevelError::Malformed(format!("missing heightfield hf_row {r}"))
+                })?;
+                heights.extend(row);
+            }
+            level.heightfield = Some(TerrainHeightfield {
+                ncols,
+                nrows,
+                heights,
+            });
+        }
+        level.validate()?;
+        Ok(level)
+    }
+
+    /// Parses an ESRI ASCII Grid (`.asc`) DEM directly into a normalized `PlayableLevel`
+    /// with an embedded `TerrainHeightfield` and player spawn placed on the terrain center.
+    pub fn from_esri_ascii_dem(
+        name: impl Into<String>,
+        ascii_grid: &str,
+        world_size: f32,
+        target_max_height: f32,
+    ) -> Result<Self, LevelError> {
+        let name = name.into();
+        validate_safe_name(&name)?;
+        if !world_size.is_finite() || world_size <= 0.0 {
+            return Err(LevelError::OutOfRange(
+                "world_size must be finite and > 0".into(),
+            ));
+        }
+        if !target_max_height.is_finite() || target_max_height <= 0.0 {
+            return Err(LevelError::OutOfRange(
+                "target_max_height must be finite and > 0".into(),
+            ));
+        }
+
+        let mut ncols: Option<usize> = None;
+        let mut nrows: Option<usize> = None;
+        let mut nodata: f64 = -9999.0;
+        let mut raw_values = Vec::new();
+
+        for (line_idx, raw_line) in ascii_grid.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let key = first.to_ascii_lowercase();
+            match key.as_str() {
+                "ncols" => {
+                    let v = parts.next().ok_or_else(|| {
+                        LevelError::Malformed(format!("DEM line {}: missing ncols", line_idx + 1))
+                    })?;
+                    ncols = Some(v.parse().map_err(|_| {
+                        LevelError::Malformed(format!("DEM line {}: bad ncols '{v}'", line_idx + 1))
+                    })?);
+                }
+                "nrows" => {
+                    let v = parts.next().ok_or_else(|| {
+                        LevelError::Malformed(format!("DEM line {}: missing nrows", line_idx + 1))
+                    })?;
+                    nrows = Some(v.parse().map_err(|_| {
+                        LevelError::Malformed(format!("DEM line {}: bad nrows '{v}'", line_idx + 1))
+                    })?);
+                }
+                "xllcorner" | "xllcenter" | "yllcorner" | "yllcenter" | "cellsize" => {
+                    let v = parts.next().ok_or_else(|| {
+                        LevelError::Malformed(format!("DEM line {}: missing {key}", line_idx + 1))
+                    })?;
+                    let _: f64 = v.parse().map_err(|_| {
+                        LevelError::Malformed(format!("DEM line {}: bad {key} '{v}'", line_idx + 1))
+                    })?;
+                }
+                "nodata_value" => {
+                    let v = parts.next().ok_or_else(|| {
+                        LevelError::Malformed(format!("DEM line {}: missing nodata", line_idx + 1))
+                    })?;
+                    nodata = v.parse().map_err(|_| {
+                        LevelError::Malformed(format!("DEM line {}: bad nodata '{v}'", line_idx + 1))
+                    })?;
+                }
+                _ => {
+                    let v0: f64 = first.parse().map_err(|_| {
+                        LevelError::Malformed(format!("DEM line {}: bad token '{first}'", line_idx + 1))
+                    })?;
+                    raw_values.push(v0);
+                    for tok in parts {
+                        let v: f64 = tok.parse().map_err(|_| {
+                            LevelError::Malformed(format!("DEM line {}: bad cell '{tok}'", line_idx + 1))
+                        })?;
+                        raw_values.push(v);
+                    }
+                }
+            }
+        }
+
+        let src_c = ncols.ok_or_else(|| LevelError::Malformed("DEM missing ncols".into()))?;
+        let src_r = nrows.ok_or_else(|| LevelError::Malformed("DEM missing nrows".into()))?;
+        if src_c < 2 || src_r < 2 || src_c > 2048 || src_r > 2048 {
+            return Err(LevelError::OutOfRange(format!(
+                "DEM dimensions {src_c}x{src_r} must be within 2..=2048"
+            )));
+        }
+        if raw_values.len() != src_c * src_r {
+            return Err(LevelError::Malformed(format!(
+                "DEM expected {} cells ({src_c}x{src_r}), found {}",
+                src_c * src_r,
+                raw_values.len()
+            )));
+        }
+
+        let mut valid_sum = 0.0_f64;
+        let mut valid_cnt = 0usize;
+        for &v in &raw_values {
+            if v.is_finite() && (v - nodata).abs() >= 1e-9 {
+                valid_sum += v;
+                valid_cnt += 1;
+            }
+        }
+        if valid_cnt == 0 {
+            return Err(LevelError::Malformed("DEM contains no valid elevation cells".into()));
+        }
+        let mean_v = valid_sum / valid_cnt as f64;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let clean: Vec<f64> = raw_values
+            .into_iter()
+            .map(|v| {
+                let c = if v.is_finite() && (v - nodata).abs() >= 1e-9 {
+                    v
+                } else {
+                    mean_v
+                };
+                min_v = min_v.min(c);
+                max_v = max_v.max(c);
+                c
+            })
+            .collect();
+
+        let span = (max_v - min_v).max(1e-6);
+        let dst_c = src_c.min(129);
+        let dst_r = src_r.min(129);
+        let mut heights = Vec::with_capacity(dst_c * dst_r);
+        for dz in 0..dst_r {
+            let fz = (dz as f64 / (dst_r - 1) as f64) * (src_r - 1) as f64;
+            let r0 = (fz.floor() as usize).min(src_r - 1);
+            let r1 = (r0 + 1).min(src_r - 1);
+            let tz = fz - r0 as f64;
+            for dx in 0..dst_c {
+                let fx = (dx as f64 / (dst_c - 1) as f64) * (src_c - 1) as f64;
+                let c0 = (fx.floor() as usize).min(src_c - 1);
+                let c1 = (c0 + 1).min(src_c - 1);
+                let tx = fx - c0 as f64;
+                let z00 = clean[r0 * src_c + c0];
+                let z10 = clean[r0 * src_c + c1];
+                let z01 = clean[r1 * src_c + c0];
+                let z11 = clean[r1 * src_c + c1];
+                let top = z00 + (z10 - z00) * tx;
+                let bot = z01 + (z11 - z01) * tx;
+                let interp = top + (bot - top) * tz;
+                let norm = ((interp - min_v) / span) as f32;
+                heights.push(norm * target_max_height);
+            }
+        }
+
+        let hf = TerrainHeightfield {
+            ncols: dst_c,
+            nrows: dst_r,
+            heights,
+        };
+        let spawn_y = hf.sample_bilinear(0.5, 0.5);
+        let mut level = PlayableLevel::new(name);
+        level.terrain_world_size = world_size;
+        level.terrain_height_scale = target_max_height;
+        level.player_spawn = [0.0, spawn_y, 0.0];
+        level.heightfield = Some(hf);
         level.validate()?;
         Ok(level)
     }

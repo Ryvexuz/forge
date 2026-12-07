@@ -25,6 +25,109 @@ pub struct SourceMesh {
 }
 
 impl SourceMesh {
+    /// Builds a triangle-mesh heightfield grid (`(ncols-1)*(nrows-1)*2` triangles) from row-major
+    /// heights (`iz * ncols + ix`), computing smooth area-weighted normals and alpine elevation colors.
+    pub fn from_heightfield(
+        ncols: usize,
+        nrows: usize,
+        heights: &[f32],
+        world_size: f32,
+        elevation_scale: f32,
+    ) -> Result<Self, String> {
+        if ncols < 2 || nrows < 2 || ncols > 1024 || nrows > 1024 {
+            return Err(format!(
+                "heightfield dimensions {ncols}x{nrows} must be within 2..=1024"
+            ));
+        }
+        let expected = ncols * nrows;
+        if heights.len() != expected {
+            return Err(format!(
+                "heightfield length {} does not match {ncols}x{nrows} ({expected})",
+                heights.len()
+            ));
+        }
+        if !world_size.is_finite() || world_size <= 0.0 {
+            return Err(format!("world_size {world_size} must be finite and > 0"));
+        }
+        if !elevation_scale.is_finite() || elevation_scale <= 0.0 {
+            return Err(format!(
+                "elevation_scale {elevation_scale} must be finite and > 0"
+            ));
+        }
+
+        let mut positions = Vec::with_capacity(expected);
+        let mut normals = vec![[0.0_f32; 3]; expected];
+        let mut colors = Vec::with_capacity(expected);
+        let half = world_size * 0.5;
+        let inv_nx = 1.0 / (ncols - 1) as f32;
+        let inv_nz = 1.0 / (nrows - 1) as f32;
+
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        for iz in 0..nrows {
+            let z = -half + (iz as f32 * inv_nz) * world_size;
+            for ix in 0..ncols {
+                let x = -half + (ix as f32 * inv_nx) * world_size;
+                let y = heights[iz * ncols + ix];
+                if !y.is_finite() {
+                    return Err(format!("non-finite height at ({ix}, {iz})"));
+                }
+                min_h = min_h.min(y);
+                max_h = max_h.max(y);
+                positions.push([x, y, z]);
+                colors.push([0.2, 0.45, 0.2]);
+            }
+        }
+
+        let mut indices = Vec::with_capacity((ncols - 1) * (nrows - 1) * 2);
+        for iz in 0..(nrows - 1) {
+            for ix in 0..(ncols - 1) {
+                let i00 = (iz * ncols + ix) as u32;
+                let i10 = i00 + 1;
+                let i01 = ((iz + 1) * ncols + ix) as u32;
+                let i11 = i01 + 1;
+                indices.push([i00, i01, i10]);
+                indices.push([i10, i01, i11]);
+            }
+        }
+
+        for &[a, b, c] in &indices {
+            let pa = positions[a as usize];
+            let pb = positions[b as usize];
+            let pc = positions[c as usize];
+            let fn_raw = cross3(sub3(pb, pa), sub3(pc, pa));
+            for &vi in &[a as usize, b as usize, c as usize] {
+                normals[vi][0] += fn_raw[0];
+                normals[vi][1] += fn_raw[1];
+                normals[vi][2] += fn_raw[2];
+            }
+        }
+
+        let base_h = min_h.min(0.0);
+        let span_h = (max_h - base_h).max(elevation_scale).max(1e-4);
+        for i in 0..expected {
+            let n = normalize3_or(normals[i], [0.0, 1.0, 0.0]);
+            normals[i] = n;
+            let elev = ((positions[i][1] - base_h) / span_h).clamp(0.0, 1.0);
+            let slope = 1.0 - n[1].clamp(0.0, 1.0);
+            colors[i] = if elev > 0.72 && slope < 0.35 {
+                [0.88, 0.91, 0.95]
+            } else if slope > 0.25 || elev > 0.55 {
+                [0.42, 0.41, 0.44]
+            } else {
+                [0.16 + 0.14 * elev, 0.38 + 0.12 * elev, 0.14]
+            };
+        }
+
+        Ok(Self {
+            positions,
+            normals,
+            colors,
+            indices,
+            is_foliage: false,
+        })
+    }
+
     /// Generates a smooth undulating alpine terrain grid with `nx * nz * 2` triangles.
     pub fn terrain_grid(nx: usize, nz: usize, world_size: f32, height_scale: f32) -> Self {
         if nx == 0 || nz == 0 {
@@ -39,50 +142,99 @@ impl SourceMesh {
 
         let vx = nx + 1;
         let vz = nz + 1;
-        let vcount = vx * vz;
-        let mut positions = Vec::with_capacity(vcount);
-        let mut normals = vec![[0.0_f32; 3]; vcount];
-        let mut colors = Vec::with_capacity(vcount);
-
-        let half = world_size * 0.5;
+        let mut heights = Vec::with_capacity(vx * vz);
         let inv_nx = 1.0 / nx as f32;
         let inv_nz = 1.0 / nz as f32;
 
         for iz in 0..vz {
             let tz = iz as f32 * inv_nz;
-            let z = -half + tz * world_size;
             for ix in 0..vx {
                 let tx = ix as f32 * inv_nx;
-                let x = -half + tx * world_size;
-
-                // Smooth multi-octave alpine heightfield.
                 let u = tx * std::f32::consts::TAU;
                 let v = tz * std::f32::consts::TAU;
                 let h = 0.50 * (u * 1.3 + 0.4).sin() * (v * 1.1 - 0.2).cos()
                     + 0.30 * ((u * 2.7 + v * 1.9).sin() + 0.5 * (v * 3.1).cos())
                     + 0.20 * (u * 5.3 - 0.7).cos() * (v * 4.7 + 0.9).sin();
-                let y = (h * 0.5 + 0.5) * height_scale;
-                positions.push([x, y, z]);
-
-                // Elevation-based alpine palette placeholder (refined with slope below).
-                colors.push([0.2, 0.45, 0.2]);
+                heights.push((h * 0.5 + 0.5) * height_scale);
             }
         }
 
-        let mut indices = Vec::with_capacity(nx * nz * 2);
-        for iz in 0..nz {
-            for ix in 0..nx {
-                let i00 = (iz * vx + ix) as u32;
-                let i10 = i00 + 1;
-                let i01 = ((iz + 1) * vx + ix) as u32;
-                let i11 = i01 + 1;
-                // Outward (+Y) CCW winding in right-handed (X right, Y up, Z forward/south).
-                indices.push([i00, i01, i10]);
-                indices.push([i10, i01, i11]);
+        Self::from_heightfield(vx, vz, &heights, world_size, height_scale.max(1e-4))
+            .expect("valid procedural terrain_grid parameters")
+    }
+
+    /// Parses a Wavefront `.obj` mesh (`v` + `f` polygons with positive or negative indices),
+    /// fan-triangulates quads/ngons, and computes area-weighted vertex normals.
+    pub fn from_obj_str(obj_text: &str) -> Result<Self, String> {
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut indices: Vec<[u32; 3]> = Vec::new();
+
+        for (line_idx, raw_line) in obj_text.lines().enumerate() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("v") => {
+                    let coords: Vec<&str> = parts.collect();
+                    if coords.len() < 3 {
+                        return Err(format!("OBJ line {}: `v` requires 3 coordinates", line_idx + 1));
+                    }
+                    let mut v = [0.0_f32; 3];
+                    for (k, tok) in coords[..3].iter().enumerate() {
+                        let val: f32 = tok.parse().map_err(|_| {
+                            format!("OBJ line {}: invalid coordinate '{tok}'", line_idx + 1)
+                        })?;
+                        if !val.is_finite() {
+                            return Err(format!("OBJ line {}: non-finite vertex coordinate", line_idx + 1));
+                        }
+                        v[k] = val;
+                    }
+                    positions.push(v);
+                }
+                Some("f") => {
+                    let mut poly = Vec::new();
+                    for tok in parts {
+                        let v_tok = tok.split('/').next().unwrap_or("");
+                        let raw_idx: isize = v_tok.parse().map_err(|_| {
+                            format!("OBJ line {}: invalid face vertex index '{tok}'", line_idx + 1)
+                        })?;
+                        let resolved = if raw_idx > 0 {
+                            (raw_idx - 1) as usize
+                        } else if raw_idx < 0 {
+                            let back = (-raw_idx) as usize;
+                            positions.len().checked_sub(back).ok_or_else(|| {
+                                format!("OBJ line {}: negative index {raw_idx} out of bounds", line_idx + 1)
+                            })?
+                        } else {
+                            return Err(format!("OBJ line {}: zero vertex index is invalid", line_idx + 1));
+                        };
+                        if resolved >= positions.len() {
+                            return Err(format!(
+                                "OBJ line {}: vertex index {resolved} >= vertex count {}",
+                                line_idx + 1,
+                                positions.len()
+                            ));
+                        }
+                        poly.push(resolved as u32);
+                    }
+                    if poly.len() < 3 {
+                        return Err(format!("OBJ line {}: face must have >= 3 vertices", line_idx + 1));
+                    }
+                    for k in 1..(poly.len() - 1) {
+                        indices.push([poly[0], poly[k], poly[k + 1]]);
+                    }
+                }
+                _ => {}
             }
         }
 
-        // Accumulate smooth area-weighted vertex normals.
+        if positions.is_empty() || indices.is_empty() {
+            return Err("OBJ contains no vertices or faces".to_string());
+        }
+
+        let mut normals = vec![[0.0_f32; 3]; positions.len()];
         for &[a, b, c] in &indices {
             let pa = positions[a as usize];
             let pb = positions[b as usize];
@@ -94,32 +246,35 @@ impl SourceMesh {
                 normals[vi][2] += fn_raw[2];
             }
         }
-
-        let hs = height_scale.max(1e-4);
-        for i in 0..vcount {
-            let n = normalize3_or(normals[i], [0.0, 1.0, 0.0]);
-            normals[i] = n;
-            let elev = (positions[i][1] / hs).clamp(0.0, 1.0);
-            let slope = 1.0 - n[1].clamp(0.0, 1.0);
-            colors[i] = if elev > 0.72 && slope < 0.35 {
-                // Alpine snow cap
-                [0.88, 0.91, 0.95]
-            } else if slope > 0.25 || elev > 0.55 {
-                // Granite / slate ridge
-                [0.42, 0.41, 0.44]
-            } else {
-                // Sub-alpine meadow / pine floor
-                [0.16 + 0.14 * elev, 0.38 + 0.12 * elev, 0.14]
-            };
+        for n in &mut normals {
+            *n = normalize3_or(*n, [0.0, 1.0, 0.0]);
         }
+        let colors = vec![[0.68, 0.70, 0.74]; positions.len()];
 
-        Self {
+        Ok(Self {
             positions,
             normals,
             colors,
             indices,
             is_foliage: false,
+        })
+    }
+
+    /// Reads and parses a Wavefront `.obj` file (bounded to 64 MiB).
+    pub fn from_obj_path(path: &std::path::Path) -> Result<Self, String> {
+        const MAX_OBJ_BYTES: u64 = 64 * 1024 * 1024;
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("failed to stat OBJ {}: {e}", path.display()))?;
+        if meta.len() > MAX_OBJ_BYTES {
+            return Err(format!(
+                "OBJ file {} ({} bytes) exceeds 64 MiB limit",
+                path.display(),
+                meta.len()
+            ));
         }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read OBJ {}: {e}", path.display()))?;
+        Self::from_obj_str(&text)
     }
 
     /// Generates a recursively subdivided icosphere with `20 * 4^subdiv` triangles.

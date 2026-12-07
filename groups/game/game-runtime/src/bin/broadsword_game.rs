@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use game_runtime::play::{run_game_smoke_session_with_level, run_interactive_with_level};
+use game_runtime::play::{
+    run_game_smoke_session_with_level, run_interactive_with_level,
+    run_interactive_with_level_path,
+};
 use live_link::level::PlayableLevel;
 
 fn main() -> ExitCode {
@@ -108,7 +111,11 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Err(err) = run_interactive_with_level(loaded_level.as_ref()) {
+    let launch_res = match level_path.as_deref() {
+        Some(p) => run_interactive_with_level_path(p),
+        None => run_interactive_with_level(None),
+    };
+    if let Err(err) = launch_res {
         eprintln!("broadsword_game: error: {err}");
         return ExitCode::from(1);
     }

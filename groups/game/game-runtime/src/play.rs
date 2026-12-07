@@ -2,6 +2,7 @@
 //! `AssetDb` / `LiveDocument` asset tracking, and `adaptive-geom` Cluster DAG + Voxel GI rendering.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use adaptive_geom::{
@@ -123,38 +124,7 @@ impl PlayableGame {
     }
 
     pub fn from_level(level: Option<&PlayableLevel>, corrupt_mode: bool) -> Self {
-        let mut terrain = SourceMesh::terrain_grid(
-            TERRAIN_GRID_N,
-            TERRAIN_GRID_N,
-            TERRAIN_WORLD_SIZE,
-            TERRAIN_HEIGHT_SCALE,
-        );
-        if let Some(lvl) = level {
-            apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps);
-        }
-        let canopy = SourceMesh::canopy_forest(20, 77);
-        let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
-
-        let dag = ClusterDag::build_multi(&[&terrain, &canopy]);
-        let mut gi_grid = VoxelGiGrid::new(26, 10, 26, [-52.0, -2.0, -52.0], 4.0);
-        if let Some(level0) = dag.levels.first() {
-            let leaf_bricks: Vec<VoxelBrickLod> = level0
-                .cluster_ids
-                .iter()
-                .filter_map(|&cid| {
-                    dag.clusters[cid]
-                        .voxel_brick_idx
-                        .map(|bi| dag.voxels[bi].clone())
-                })
-                .collect();
-            gi_grid.inject_bricks(&leaf_bricks);
-            gi_grid.propagate_sun_sky_bounce(
-                [0.45, 0.85, 0.30],
-                [2.4, 2.25, 1.95],
-                [0.45, 0.65, 0.95],
-                2,
-            );
-        }
+        let (dag, gi_grid, terrain_heights) = build_level_scene(level);
 
         let cut_config = CutConfig {
             target_err_px: 1.5,
@@ -213,6 +183,17 @@ impl PlayableGame {
         };
         game.reset();
         game
+    }
+
+    /// Hot-reloads a `PlayableLevel` into the active game session, rebuilding terrain/DAG/GI
+    /// and resetting entities while preserving the host window.
+    pub fn reload_level(&mut self, level: &PlayableLevel) {
+        let (dag, gi_grid, terrain_heights) = build_level_scene(Some(level));
+        self.dag = dag;
+        self.gi_grid = gi_grid;
+        self.terrain_heights = terrain_heights;
+        self.authored_level = Some(level.clone());
+        self.reset();
     }
 
     pub fn reset(&mut self) {
@@ -1240,16 +1221,47 @@ pub fn run_interactive() -> Result<(), String> {
 
 /// Launches the live visible `1280 x 720` interactive game window loaded from an optional `.bslevel`.
 pub fn run_interactive_with_level(level: Option<&PlayableLevel>) -> Result<(), String> {
+    run_interactive_loop(level, None)
+}
+
+/// Launches the live visible `1280 x 720` interactive game window watching a `.bslevel` path for live hot-reload.
+pub fn run_interactive_with_level_path(level_path: &Path) -> Result<(), String> {
+    let loaded = PlayableLevel::load_from_path(level_path).map_err(|e| e.to_string())?;
+    run_interactive_loop(Some(&loaded), Some(level_path))
+}
+
+fn run_interactive_loop(
+    level: Option<&PlayableLevel>,
+    watch_path: Option<&Path>,
+) -> Result<(), String> {
     let mut win = Win32GameWindow::open("Broadsword Game", GAME_WIDTH, GAME_HEIGHT, Placement::Normal)?;
     let mut game = PlayableGame::from_level(level, false);
     let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
     let mut prev = Instant::now();
     let mut accum = 0.0_f32;
+    let mut last_poll = Instant::now();
+    let mut last_mtime = watch_path
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
 
     while win.is_open() {
         let mut input = win.pump();
         if input.close_requested {
             break;
+        }
+
+        if let Some(p) = watch_path
+            && last_poll.elapsed() >= Duration::from_millis(500)
+        {
+            last_poll = Instant::now();
+            if let Ok(meta) = std::fs::metadata(p)
+                && let Ok(mtime) = meta.modified()
+                && last_mtime.is_none_or(|prev_t| mtime > prev_t)
+                && let Ok(updated) = PlayableLevel::load_from_path(p)
+            {
+                last_mtime = Some(mtime);
+                game.reload_level(&updated);
+            }
         }
 
         let now = Instant::now();
@@ -1361,6 +1373,65 @@ pub fn run_game_smoke_session_with_level(
         core_copies: game.core_copies,
         window_backend: "win32",
     })
+}
+
+fn build_level_scene(level: Option<&PlayableLevel>) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
+    let mut terrain = if let Some(lvl) = level
+        && let Some(ref hf) = lvl.heightfield
+    {
+        let vx = TERRAIN_GRID_N + 1;
+        let vz = TERRAIN_GRID_N + 1;
+        let mut sampled = Vec::with_capacity(vx * vz);
+        for iz in 0..vz {
+            let nz = iz as f32 / TERRAIN_GRID_N as f32;
+            for ix in 0..vx {
+                let nx = ix as f32 / TERRAIN_GRID_N as f32;
+                sampled.push(hf.sample_bilinear(nx, nz));
+            }
+        }
+        SourceMesh::from_heightfield(
+            vx,
+            vz,
+            &sampled,
+            TERRAIN_WORLD_SIZE,
+            lvl.terrain_height_scale.max(TERRAIN_HEIGHT_SCALE),
+        )
+        .expect("valid resampled level heightfield")
+    } else {
+        SourceMesh::terrain_grid(
+            TERRAIN_GRID_N,
+            TERRAIN_GRID_N,
+            TERRAIN_WORLD_SIZE,
+            TERRAIN_HEIGHT_SCALE,
+        )
+    };
+    if let Some(lvl) = level {
+        apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps);
+    }
+    let canopy = SourceMesh::canopy_forest(20, 77);
+    let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
+
+    let dag = ClusterDag::build_multi(&[&terrain, &canopy]);
+    let mut gi_grid = VoxelGiGrid::new(26, 10, 26, [-52.0, -2.0, -52.0], 4.0);
+    if let Some(level0) = dag.levels.first() {
+        let leaf_bricks: Vec<VoxelBrickLod> = level0
+            .cluster_ids
+            .iter()
+            .filter_map(|&cid| {
+                dag.clusters[cid]
+                    .voxel_brick_idx
+                    .map(|bi| dag.voxels[bi].clone())
+            })
+            .collect();
+        gi_grid.inject_bricks(&leaf_bricks);
+        gi_grid.propagate_sun_sky_bounce(
+            [0.45, 0.85, 0.30],
+            [2.4, 2.25, 1.95],
+            [0.45, 0.65, 0.95],
+            2,
+        );
+    }
+    (dag, gi_grid, terrain_heights)
 }
 
 fn apply_sculpt_stamps(

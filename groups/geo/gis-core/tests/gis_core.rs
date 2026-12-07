@@ -182,3 +182,23 @@ fn quadtree_matches_bruteforce_rect_and_nearest() {
         assert!((nn_qt.1 - nn_bf.1).abs() < 1e-9);
     }
 }
+
+#[test]
+fn dem_ascii_grid_round_trip_preserves_elevations() {
+    let dem = DemGrid {
+        ncols: 3,
+        nrows: 2,
+        xllcorner: 100.0,
+        yllcorner: 200.0,
+        cellsize: 10.0,
+        nodata: -9999.0,
+        data: vec![10.5, 20.0, 30.25, 15.0, 25.5, 40.0],
+    };
+    let text = dem.to_ascii_grid();
+    let parsed = DemGrid::from_ascii_grid(&text).expect("re-parse ASCII DEM");
+    assert_eq!(parsed.ncols, dem.ncols);
+    assert_eq!(parsed.nrows, dem.nrows);
+    for (a, b) in parsed.data.iter().zip(dem.data.iter()) {
+        assert!((a - b).abs() < 1e-3);
+    }
+}

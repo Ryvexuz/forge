@@ -121,3 +121,44 @@ fn playable_level_round_trip_and_hostile_rejections() {
         Err(LevelError::Malformed(_))
     ));
 }
+
+#[test]
+fn esri_ascii_dem_converts_to_bslevel_round_trip_and_rejects_bad_rows() {
+    use live_link::level::{LevelError, PlayableLevel};
+    let dem_asc = "\
+ncols 4
+nrows 4
+xllcorner 0.0
+yllcorner 0.0
+cellsize 25.0
+NODATA_value -9999
+100.0 110.0 120.0 100.0
+110.0 180.0 200.0 115.0
+105.0 160.0 175.0 110.0
+100.0 110.0 120.0 105.0
+";
+    let lvl = PlayableLevel::from_esri_ascii_dem("alpine_dem", dem_asc, 96.0, 14.0)
+        .expect("parse ESRI ASCII DEM");
+    let hf = lvl.heightfield.as_ref().expect("heightfield populated");
+    assert_eq!((hf.ncols, hf.nrows), (4, 4));
+    assert!((hf.heights[0] - 0.0).abs() < 1e-4);
+    assert!((hf.heights[6] - 14.0).abs() < 1e-4);
+
+    let encoded = lvl.to_text().expect("serialize DEM BSLEVEL");
+    let decoded = PlayableLevel::from_text(&encoded).expect("reload DEM BSLEVEL");
+    let decoded_hf = decoded.heightfield.as_ref().expect("reloaded heightfield");
+    assert_eq!(decoded_hf.ncols, 4);
+    assert_eq!(decoded_hf.nrows, 4);
+    for (a, b) in hf.heights.iter().zip(decoded_hf.heights.iter()) {
+        assert!((a - b).abs() < 1e-5);
+    }
+
+    assert!(matches!(
+        PlayableLevel::from_text("BSLEVEL 1\nworld,x,96,10,0,0,0\nheightfield,2,2\nhf_row,0,1.0,2.0\n"),
+        Err(LevelError::Malformed(_))
+    ));
+    assert!(matches!(
+        PlayableLevel::from_text("BSLEVEL 1\nworld,x,96,10,0,0,0\nheightfield,2,2\nhf_row,0,1.0,NaN\nhf_row,1,1.0,2.0\n"),
+        Err(LevelError::NonFinite(_))
+    ));
+}

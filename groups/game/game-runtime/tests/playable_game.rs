@@ -142,3 +142,52 @@ fn authored_level_applies_sculpt_stamps_and_runs_custom_entities() {
     assert!(report.score >= 1);
     assert!(report.drones_moved > 0);
 }
+
+#[test]
+fn dem_bslevel_terrain_and_hot_reload_preserves_elevations() {
+    let dem_asc = "\
+ncols 5
+nrows 5
+xllcorner 0.0
+yllcorner 0.0
+cellsize 24.0
+NODATA_value -9999
+10.0 10.0 10.0 10.0 10.0
+10.0 10.0 20.0 10.0 10.0
+10.0 20.0 90.0 20.0 10.0
+10.0 10.0 20.0 10.0 10.0
+10.0 10.0 10.0 10.0 10.0
+";
+    let mut lvl = PlayableLevel::from_esri_ascii_dem("dem_peak", dem_asc, 96.0, 14.0)
+        .expect("parse DEM .asc");
+    lvl.entities.push(LevelEntity {
+        id: 1,
+        name: "peak_crystal".to_string(),
+        kind: LevelEntityKind::Crystal,
+        pos: [0.0, 14.0, 0.0],
+        yaw: 0.0,
+        speed: 0.0,
+    });
+
+    let mut game = PlayableGame::from_level(Some(&lvl), false);
+    let center_h = game.terrain_height_at(0.0, 0.0);
+    let corner_h = game.terrain_height_at(-46.0, -46.0);
+    assert!(
+        center_h > corner_h + 10.0,
+        "DEM peak at center ({center_h:.2}) must stand well above corner ({corner_h:.2})"
+    );
+    assert_eq!(game.crystals.len(), 1);
+
+    // Hot-reload an edited version adding a stamp + second crystal cleanly in-place.
+    let mut updated = lvl;
+    updated.entities.push(LevelEntity {
+        id: 2,
+        name: "rim_crystal".to_string(),
+        kind: LevelEntityKind::Crystal,
+        pos: [12.0, 4.0, 12.0],
+        yaw: 0.0,
+        speed: 0.0,
+    });
+    game.reload_level(&updated);
+    assert_eq!(game.crystals.len(), 2);
+}

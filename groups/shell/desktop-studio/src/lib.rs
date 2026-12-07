@@ -13,7 +13,9 @@ use adaptive_geom::{
     VoxelBrickLod, VoxelGiGrid,
 };
 use gpu::visbuffer::{GpuVisBufferRenderer, VisDebugMode};
-use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
+use live_link::level::{
+    LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
+};
 use studio_shell::{
     StudioId, StudioMode, StudioPreset, StudioWorkspace, WorkflowOutcome, all_studio_presets,
     execute_studio_preset,
@@ -43,6 +45,8 @@ pub enum PlacementTool {
     Sculpt,
     PlaceCrystal,
     PlaceDrone,
+    PlaceSpawn,
+    PlaceProp,
 }
 
 impl PlacementTool {
@@ -51,7 +55,9 @@ impl PlacementTool {
             Self::Orbit => Self::Sculpt,
             Self::Sculpt => Self::PlaceCrystal,
             Self::PlaceCrystal => Self::PlaceDrone,
-            Self::PlaceDrone => Self::Orbit,
+            Self::PlaceDrone => Self::PlaceSpawn,
+            Self::PlaceSpawn => Self::PlaceProp,
+            Self::PlaceProp => Self::Orbit,
         }
     }
 
@@ -61,6 +67,8 @@ impl PlacementTool {
             Self::Sculpt => "SCULPT",
             Self::PlaceCrystal => "CRYSTAL",
             Self::PlaceDrone => "DRONE",
+            Self::PlaceSpawn => "SPAWN",
+            Self::PlaceProp => "PROP",
         }
     }
 }
@@ -92,9 +100,11 @@ pub struct DesktopStudioApp {
     pub placement_tool: PlacementTool,
     pub sculpt_stamps: Vec<SculptStamp>,
     pub placed_entities: Vec<LevelEntity>,
+    pub loaded_heightfield: Option<TerrainHeightfield>,
     pub selected_entity_id: Option<u64>,
     entity_undo_stack: Vec<Vec<LevelEntity>>,
     entity_redo_stack: Vec<Vec<LevelEntity>>,
+    drag_entity_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
     next_entity_id: u64,
     pub last_level_status: String,
@@ -196,9 +206,11 @@ impl DesktopStudioApp {
             placement_tool: PlacementTool::Orbit,
             sculpt_stamps: Vec::new(),
             placed_entities: Vec::new(),
+            loaded_heightfield: None,
             selected_entity_id: None,
             entity_undo_stack: Vec::new(),
             entity_redo_stack: Vec::new(),
+            drag_entity_undo_pushed: false,
             playtest: None,
             next_entity_id: 1,
             last_level_status: String::new(),
@@ -552,14 +564,63 @@ impl DesktopStudioApp {
         true
     }
 
+    pub fn move_selected_entity_to_norm(
+        &mut self,
+        norm_x: f32,
+        norm_y: f32,
+        push_undo: bool,
+    ) -> bool {
+        let Some(sel_id) = self.selected_entity_id else {
+            return false;
+        };
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return false;
+        }
+        let view = self.compute_camera_view();
+        let ray_dir = viewport_ray_dir(&view, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
+        let Some((hx, hz)) = self.intersect_terrain_ray(view.eye, ray_dir) else {
+            return false;
+        };
+        let hy = self.sample_terrain_height(hx, hz);
+        if push_undo {
+            self.push_entity_undo();
+        }
+        if let Some(ent) = self.placed_entities.iter_mut().find(|e| e.id == sel_id) {
+            ent.pos = [hx, hy, hz];
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn load_level_from_path(&mut self, path: &Path) -> Result<PlayableLevel, String> {
         let level = PlayableLevel::load_from_path(path).map_err(|e| e.to_string())?;
-        let mut base = SourceMesh::terrain_grid(
-            TERRAIN_NX,
-            TERRAIN_NZ,
-            TERRAIN_WORLD_SIZE,
-            TERRAIN_HEIGHT_SCALE,
-        );
+        let mut base = if let Some(ref hf) = level.heightfield {
+            let vx = TERRAIN_NX + 1;
+            let vz = TERRAIN_NZ + 1;
+            let mut sampled = Vec::with_capacity(vx * vz);
+            for iz in 0..vz {
+                let nz = iz as f32 / TERRAIN_NZ as f32;
+                for ix in 0..vx {
+                    let nx = ix as f32 / TERRAIN_NX as f32;
+                    sampled.push(hf.sample_bilinear(nx, nz));
+                }
+            }
+            SourceMesh::from_heightfield(
+                vx,
+                vz,
+                &sampled,
+                TERRAIN_WORLD_SIZE,
+                level.terrain_height_scale.max(TERRAIN_HEIGHT_SCALE),
+            )?
+        } else {
+            SourceMesh::terrain_grid(
+                TERRAIN_NX,
+                TERRAIN_NZ,
+                TERRAIN_WORLD_SIZE,
+                TERRAIN_HEIGHT_SCALE,
+            )
+        };
         let half = TERRAIN_WORLD_SIZE * 0.5;
         let cell_x = TERRAIN_WORLD_SIZE / TERRAIN_NX as f32;
         let cell_z = TERRAIN_WORLD_SIZE / TERRAIN_NZ as f32;
@@ -640,6 +701,7 @@ impl DesktopStudioApp {
 
         self.sculpt_stamps = level.sculpt_stamps.clone();
         self.placed_entities = level.entities.clone();
+        self.loaded_heightfield = level.heightfield.clone();
         self.next_entity_id = self
             .placed_entities
             .iter()
@@ -649,6 +711,7 @@ impl DesktopStudioApp {
             + 1;
         self.entity_undo_stack.clear();
         self.entity_redo_stack.clear();
+        self.drag_entity_undo_pushed = false;
         self.selected_entity_id = None;
         self.playtest = None;
 
@@ -753,9 +816,15 @@ impl DesktopStudioApp {
         let mut lvl = PlayableLevel::new(name);
         lvl.terrain_world_size = TERRAIN_WORLD_SIZE;
         lvl.terrain_height_scale = TERRAIN_HEIGHT_SCALE;
-        lvl.player_spawn = [0.0, self.sample_terrain_height(0.0, 0.0), 0.0];
+        lvl.player_spawn = self
+            .placed_entities
+            .iter()
+            .find(|e| e.kind == LevelEntityKind::PlayerSpawn)
+            .map(|e| e.pos)
+            .unwrap_or([0.0, self.sample_terrain_height(0.0, 0.0), 0.0]);
         lvl.sculpt_stamps = self.sculpt_stamps.clone();
         lvl.entities = self.placed_entities.clone();
+        lvl.heightfield = self.loaded_heightfield.clone();
         lvl
     }
 
@@ -939,6 +1008,7 @@ impl DesktopStudioApp {
                 right_button,
                 shift,
             } => {
+                self.drag_entity_undo_pushed = false;
                 if self.adaptive_enabled && point_in_viewport(x, y) {
                     let (norm_x, norm_y) = viewport_norm_coords(x, y);
                     match self.placement_tool {
@@ -947,6 +1017,12 @@ impl DesktopStudioApp {
                         }
                         PlacementTool::PlaceDrone if !right_button => {
                             let _ = self.place_entity_at_norm(norm_x, norm_y, LevelEntityKind::PatrolDrone);
+                        }
+                        PlacementTool::PlaceSpawn if !right_button => {
+                            let _ = self.place_entity_at_norm(norm_x, norm_y, LevelEntityKind::PlayerSpawn);
+                        }
+                        PlacementTool::PlaceProp if !right_button => {
+                            let _ = self.place_entity_at_norm(norm_x, norm_y, LevelEntityKind::Prop);
                         }
                         PlacementTool::Sculpt => {
                             let raise = !right_button && !shift;
@@ -1004,6 +1080,21 @@ impl DesktopStudioApp {
                     if point_in_viewport(x, y) {
                         let (norm_x, norm_y) = viewport_norm_coords(x, y);
                         let _ = self.apply_sculpt_brush(norm_x, norm_y, !shift);
+                    }
+                } else if shift
+                    && !right_button
+                    && self.placement_tool == PlacementTool::Orbit
+                    && !self.sculpt_mode
+                    && self.playtest.is_none()
+                    && self.selected_entity_id.is_some()
+                    && self.adaptive_enabled
+                {
+                    if point_in_viewport(x, y) {
+                        let (norm_x, norm_y) = viewport_norm_coords(x, y);
+                        let push_undo = !self.drag_entity_undo_pushed;
+                        if self.move_selected_entity_to_norm(norm_x, norm_y, push_undo) {
+                            self.drag_entity_undo_pushed = true;
+                        }
                     }
                 } else if dx != 0 || dy != 0 {
                     self.orbit_yaw += dx as f32 * 0.008;
@@ -1390,6 +1481,11 @@ pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, St
 
 /// Opens the interactive visible `1280 x 720` Broadsword Studio desktop window.
 pub fn run_interactive() -> Result<(), String> {
+    run_interactive_with_level(None)
+}
+
+/// Opens the interactive `1280 x 720` Broadsword Studio window, optionally preloading a `.bslevel`.
+pub fn run_interactive_with_level(level_path: Option<&Path>) -> Result<(), String> {
     let mut window = Win32Window::open(
         "Broadsword Studio",
         VIEWPORT_WIDTH,
@@ -1397,6 +1493,9 @@ pub fn run_interactive() -> Result<(), String> {
         Placement::Normal,
     )?;
     let mut app = DesktopStudioApp::new();
+    if let Some(p) = level_path {
+        let _ = app.load_level_from_path(p)?;
+    }
     let _ = app.run_active_preset()?;
 
     while window.is_open() {

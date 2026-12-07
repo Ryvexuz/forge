@@ -467,3 +467,46 @@ fn mutable_cluster_grid_refit_matches_fresh_build() {
         }
     }
 }
+
+#[test]
+fn obj_and_heightfield_ingest_into_cluster_dag_and_reject_invalid() {
+    let heights = vec![
+        0.0, 2.0, 4.0, 2.0, // row 0
+        1.0, 6.0, 8.0, 3.0, // row 1
+        0.5, 4.0, 5.0, 1.5, // row 2
+        0.0, 1.0, 2.0, 0.5, // row 3
+    ];
+    let hf_mesh = SourceMesh::from_heightfield(4, 4, &heights, 64.0, 10.0)
+        .expect("build heightfield SourceMesh");
+    assert_eq!(hf_mesh.positions.len(), 16);
+    assert_eq!(hf_mesh.indices.len(), 18);
+    let hf_dag = ClusterDag::build(&hf_mesh);
+    assert_eq!(hf_dag.source_tri_count, 18);
+
+    assert!(SourceMesh::from_heightfield(1, 4, &heights[..4], 64.0, 10.0).is_err());
+    assert!(SourceMesh::from_heightfield(4, 4, &[f32::NAN; 16], 64.0, 10.0).is_err());
+
+    let obj = "\
+# Simple textured/quad cube snippet
+v 0.0 0.0 0.0
+v 2.0 0.0 0.0
+v 2.0 2.0 0.0
+v 0.0 2.0 0.0
+v 0.0 0.0 -2.0
+v 2.0 0.0 -2.0
+v 2.0 2.0 -2.0
+v 0.0 2.0 -2.0
+f 1/1/1 2/2/1 3/3/1 4/4/1
+f 6 5 8 7
+f -4 -3 -2 -1
+";
+    let obj_mesh = SourceMesh::from_obj_str(obj).expect("parse quad + negative index OBJ");
+    assert_eq!(obj_mesh.positions.len(), 8);
+    assert_eq!(obj_mesh.indices.len(), 6);
+    let obj_dag = ClusterDag::build(&obj_mesh);
+    assert_eq!(obj_dag.source_tri_count, 6);
+
+    assert!(SourceMesh::from_obj_str("v 0 0 0\nf 1 2 99\n").is_err());
+    assert!(SourceMesh::from_obj_str("v NaN 0 0\n").is_err());
+    assert!(SourceMesh::from_obj_str("# empty\n").is_err());
+}

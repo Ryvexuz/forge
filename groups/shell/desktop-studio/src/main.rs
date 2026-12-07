@@ -1,11 +1,13 @@
 //! CLI entrypoint for `broadsword-studio` interactive desktop application.
 
-use desktop_studio::{run_interactive, run_smoke_session};
+use std::path::PathBuf;
+
+use desktop_studio::{run_interactive_with_level, run_smoke_session};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        if let Err(err) = run_interactive() {
+        if let Err(err) = run_interactive_with_level(None) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }
@@ -13,10 +15,19 @@ fn main() {
     }
 
     let mut smoke_frames: Option<usize> = None;
+    let mut level_path: Option<PathBuf> = None;
     let mut corrupt = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--level" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --level requires a .bslevel path");
+                    std::process::exit(1);
+                };
+                level_path = Some(PathBuf::from(raw));
+            }
             "--smoke-frames" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -36,7 +47,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -46,6 +57,14 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if smoke_frames.is_none() && !corrupt {
+        if let Err(err) = run_interactive_with_level(level_path.as_deref()) {
+            eprintln!("broadsword_studio: error: {err}");
+            std::process::exit(1);
+        }
+        return;
     }
 
     let frames = smoke_frames.unwrap_or(9);

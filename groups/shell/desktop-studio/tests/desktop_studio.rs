@@ -402,3 +402,66 @@ fn studio_pie_playtest_collects_crystals_without_mutating_authored_scene() {
     assert_eq!(app.placed_entities, authored_snapshot);
     assert_eq!(app.sculpt_stamps, authored_stamps);
 }
+
+#[test]
+fn studio_dem_level_load_entity_drag_move_undo_and_reexport() {
+    use desktop_studio::PlacementTool;
+    use live_link::level::{LevelEntityKind, PlayableLevel};
+
+    let dem_asc = "\
+ncols 4
+nrows 4
+xllcorner 0.0
+yllcorner 0.0
+cellsize 24.0
+NODATA_value -9999
+0.0 2.0 2.0 0.0
+1.0 14.0 14.0 1.0
+1.0 12.0 12.0 1.0
+0.0 1.0 1.0 0.0
+";
+    let dem_lvl = PlayableLevel::from_esri_ascii_dem("studio_dem", dem_asc, 96.0, 14.0)
+        .expect("parse DEM level");
+
+    let out_dir = std::env::temp_dir().join(format!("bs-studio-dem-{}", std::process::id()));
+    let dem_path = out_dir.join("ridge.bslevel");
+    let reexport_path = out_dir.join("ridge_edited.bslevel");
+    dem_lvl.save_to_path(&dem_path).expect("save DEM bslevel");
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.65;
+    app.load_level_from_path(&dem_path)
+        .expect("load DEM level into studio");
+    assert!(app.loaded_heightfield.is_some());
+
+    // Place a Prop, select it in Orbit mode, and move it via Shift+Drag-style norm move.
+    let prop_id = app
+        .place_entity_at_norm(0.45, 0.50, LevelEntityKind::Prop)
+        .expect("place prop on DEM");
+    assert_eq!(app.placed_entities.len(), 1);
+    let orig_pos = app.placed_entities[0].pos;
+
+    app.placement_tool = PlacementTool::Orbit;
+    app.selected_entity_id = Some(prop_id);
+    assert!(app.move_selected_entity_to_norm(0.58, 0.48, true));
+    let moved_pos = app.placed_entities[0].pos;
+    assert!(
+        (moved_pos[0] - orig_pos[0]).abs() > 1.0 || (moved_pos[2] - orig_pos[2]).abs() > 1.0,
+        "expected entity move to displace XZ position"
+    );
+
+    // Undo restores original placement; redo reapplies the move.
+    assert!(app.undo_entity_edit());
+    assert!((app.placed_entities[0].pos[0] - orig_pos[0]).abs() < 1e-4);
+    assert!(app.redo_entity_edit());
+    assert!((app.placed_entities[0].pos[0] - moved_pos[0]).abs() < 1e-4);
+
+    // Re-export and verify both the DEM heightfield and moved entity persist.
+    let reexported = app.export_level_to_path(&reexport_path).expect("re-export level");
+    assert!(reexported.heightfield.is_some());
+    assert_eq!(reexported.entities.len(), 1);
+    assert!((reexported.entities[0].pos[0] - moved_pos[0]).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

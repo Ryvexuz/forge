@@ -179,4 +179,24 @@ impl DemGrid {
         let aspect = (-dz_dx).atan2(-dz_dy).rem_euclid(std::f64::consts::TAU);
         Some((slope, aspect))
     }
+
+    /// Exports the DEM grid in ESRI ASCII Grid (`.asc`) text format.
+    pub fn to_ascii_grid(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "ncols {}\nnrows {}\nxllcorner {}\nyllcorner {}\ncellsize {}\nNODATA_value {}\n",
+            self.ncols, self.nrows, self.xllcorner, self.yllcorner, self.cellsize, self.nodata
+        ));
+        for row in 0..self.nrows {
+            for col in 0..self.ncols {
+                if col > 0 {
+                    out.push(' ');
+                }
+                let val = self.data[row * self.ncols + col];
+                out.push_str(&format!("{val:.4}"));
+            }
+            out.push('\n');
+        }
+        out
+    }
 }
