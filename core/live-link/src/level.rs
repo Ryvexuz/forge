@@ -294,7 +294,12 @@ impl PlayableLevel {
         let mut seen_world = false;
         let mut level = PlayableLevel::new("untitled");
         level.version = version;
-        let mut pending_hf: Option<(usize, usize, Vec<Option<Vec<f32>>>)> = None;
+        struct PendingHeightfield {
+            ncols: usize,
+            nrows: usize,
+            rows: Vec<Option<Vec<f32>>>,
+        }
+        let mut pending_hf: Option<PendingHeightfield> = None;
 
         for (line_idx, raw_line) in lines.enumerate() {
             let line_no = line_idx + 2;
@@ -337,34 +342,38 @@ impl PlayableLevel {
                             "line {line_no}: heightfield {ncols}x{nrows} outside 2..=257"
                         )));
                     }
-                    pending_hf = Some((ncols, nrows, vec![None; nrows]));
+                    pending_hf = Some(PendingHeightfield {
+                        ncols,
+                        nrows,
+                        rows: vec![None; nrows],
+                    });
                 }
                 Some("hf_row") => {
-                    let Some((ncols, nrows, ref mut rows)) = pending_hf else {
+                    let Some(ref mut hf_state) = pending_hf else {
                         return Err(LevelError::Malformed(format!(
                             "line {line_no}: hf_row before heightfield header"
                         )));
                     };
-                    if cols.len() != ncols + 2 {
+                    if cols.len() != hf_state.ncols + 2 {
                         return Err(LevelError::Malformed(format!(
                             "line {line_no}: hf_row expected {} values, got {}",
-                            ncols,
+                            hf_state.ncols,
                             cols.len().saturating_sub(2)
                         )));
                     }
                     let row_idx: usize = cols[1].parse().map_err(|_| {
                         LevelError::Malformed(format!("line {line_no}: invalid hf_row index"))
                     })?;
-                    if row_idx >= nrows || rows[row_idx].is_some() {
+                    if row_idx >= hf_state.nrows || hf_state.rows[row_idx].is_some() {
                         return Err(LevelError::Malformed(format!(
                             "line {line_no}: duplicate or out-of-range hf_row {row_idx}"
                         )));
                     }
-                    let mut row_vals = Vec::with_capacity(ncols);
+                    let mut row_vals = Vec::with_capacity(hf_state.ncols);
                     for (c, tok) in cols[2..].iter().enumerate() {
                         row_vals.push(parse_f32(tok, &format!("hf_row[{row_idx}][{c}]"), line_no)?);
                     }
-                    rows[row_idx] = Some(row_vals);
+                    hf_state.rows[row_idx] = Some(row_vals);
                 }
                 Some("stamp") => {
                     if cols.len() != 6 {
@@ -421,17 +430,17 @@ impl PlayableLevel {
         if !seen_world {
             return Err(LevelError::Malformed("missing `world` record".into()));
         }
-        if let Some((ncols, nrows, rows)) = pending_hf {
-            let mut heights = Vec::with_capacity(ncols * nrows);
-            for (r, row_opt) in rows.into_iter().enumerate() {
+        if let Some(hf_state) = pending_hf {
+            let mut heights = Vec::with_capacity(hf_state.ncols * hf_state.nrows);
+            for (r, row_opt) in hf_state.rows.into_iter().enumerate() {
                 let row = row_opt.ok_or_else(|| {
                     LevelError::Malformed(format!("missing heightfield hf_row {r}"))
                 })?;
                 heights.extend(row);
             }
             level.heightfield = Some(TerrainHeightfield {
-                ncols,
-                nrows,
+                ncols: hf_state.ncols,
+                nrows: hf_state.nrows,
                 heights,
             });
         }
