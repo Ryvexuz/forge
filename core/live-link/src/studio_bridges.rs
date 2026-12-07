@@ -314,3 +314,180 @@ pub fn encode_pcm16_wav_bytes(sample_rate: u32, mono_samples: &[i16]) -> Vec<u8>
     }
     buf
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct EdlClipSpec<'a> {
+    pub name: &'a str,
+    pub track: &'a str,
+    pub start_sec: f32,
+    pub duration_sec: f32,
+    pub gain_db: f32,
+}
+
+fn format_smpte_30fps(sec: f32) -> String {
+    let total_frames = (sec.max(0.0) * 30.0).round() as u32;
+    let frames = total_frames % 30;
+    let total_secs = total_frames / 30;
+    let s = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let m = total_mins % 60;
+    let h = total_mins / 60;
+    format!("{h:02}:{m:02}:{s:02}:{frames:02}")
+}
+
+/// Exports a CMX3600-style Edit Decision List (`.edl`) from NLE timeline clips.
+pub fn export_edl_text(title: &str, clips: &[EdlClipSpec<'_>]) -> Result<String, String> {
+    let clean_title: String = title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-' || *c == ' ')
+        .collect();
+    if clean_title.trim().is_empty() {
+        return Err("EDL title must not be empty".to_string());
+    }
+    if clips.is_empty() {
+        return Err("EDL export requires at least one clip".to_string());
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "TITLE: {}", clean_title.trim());
+    out.push_str("FCM: NON-DROP FRAME\n\n");
+
+    for (idx, clip) in clips.iter().enumerate() {
+        if clip.name.trim().is_empty() {
+            return Err(format!("clip {idx} name must not be empty"));
+        }
+        if !clip.start_sec.is_finite()
+            || clip.start_sec < 0.0
+            || !clip.duration_sec.is_finite()
+            || clip.duration_sec <= 0.0
+            || !clip.gain_db.is_finite()
+        {
+            return Err(format!("clip '{}' has invalid timing or gain", clip.name));
+        }
+        let rec_in = format_smpte_30fps(clip.start_sec);
+        let rec_out = format_smpte_30fps(clip.start_sec + clip.duration_sec);
+        let src_in = format_smpte_30fps(0.0);
+        let src_out = format_smpte_30fps(clip.duration_sec);
+        let track = if clip.track.eq_ignore_ascii_case("A") || clip.track.eq_ignore_ascii_case("AUDIO") {
+            "A"
+        } else {
+            "V"
+        };
+        let _ = writeln!(
+            out,
+            "{:03}  REEL{:03}  {:<5} C        {} {} {} {}",
+            idx + 1,
+            idx + 1,
+            track,
+            src_in,
+            src_out,
+            rec_in,
+            rec_out
+        );
+        let _ = writeln!(out, "* FROM CLIP NAME: {}", clip.name.trim());
+        let _ = writeln!(out, "* GAIN DB: {:.2}\n", clip.gain_db);
+    }
+
+    Ok(out)
+}
+
+fn gerber_coord_34(mm: f32) -> i64 {
+    (f64::from(mm) * 10_000.0).round() as i64
+}
+
+/// Exports a 2-layer PCB Gerber file (`RS-274X`, millimeter units, `FSLAX34Y34`).
+pub fn export_pcb_gerber_rs274x(
+    board_name: &str,
+    width: usize,
+    height: usize,
+    grid_mm: f32,
+    pads: &[(usize, usize)],
+    traces: &[(usize, usize, u8)],
+    layer: u8,
+) -> Result<String, String> {
+    if board_name.trim().is_empty() {
+        return Err("PCB board name must not be empty".to_string());
+    }
+    if width == 0 || height == 0 || !grid_mm.is_finite() || grid_mm <= 0.0 {
+        return Err("PCB dimensions and grid pitch must be positive finite values".to_string());
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "G04 Broadsword EDA RS-274X Layer {} ({})*",
+        layer,
+        board_name.trim()
+    );
+    out.push_str("%FSLAX34Y34*%\n");
+    out.push_str("%MOMM*%\n");
+    out.push_str("%ADD10C,0.8000*%\n");
+    out.push_str("%ADD11C,0.3500*%\n");
+
+    // Board outline rectangle
+    let bw = gerber_coord_34(width as f32 * grid_mm);
+    let bh = gerber_coord_34(height as f32 * grid_mm);
+    out.push_str("D11*\n");
+    let _ = writeln!(out, "X0Y0D02*");
+    let _ = writeln!(out, "X{bw}Y0D01*");
+    let _ = writeln!(out, "X{bw}Y{bh}D01*");
+    let _ = writeln!(out, "X0Y{bh}D01*");
+    let _ = writeln!(out, "X0Y0D01*");
+
+    // Through-hole pads appear on copper layers
+    out.push_str("D10*\n");
+    for &(px, py) in pads {
+        if px < width && py < height {
+            let cx = gerber_coord_34((px as f32 + 0.5) * grid_mm);
+            let cy = gerber_coord_34((py as f32 + 0.5) * grid_mm);
+            let _ = writeln!(out, "X{cx}Y{cy}D03*");
+        }
+    }
+
+    // Copper traces filtered to the requested layer
+    out.push_str("D11*\n");
+    let layer_cells: Vec<(usize, usize)> = traces
+        .iter()
+        .filter(|&&(x, y, l)| l == layer && x < width && y < height)
+        .map(|&(x, y, _)| (x, y))
+        .collect();
+    for &(tx, ty) in &layer_cells {
+        let cx = gerber_coord_34((tx as f32 + 0.5) * grid_mm);
+        let cy = gerber_coord_34((ty as f32 + 0.5) * grid_mm);
+        let _ = writeln!(out, "X{cx}Y{cy}D03*");
+        // Connect right and down neighbors with linear draw strokes
+        if layer_cells.contains(&(tx + 1, ty)) {
+            let nx = gerber_coord_34((tx as f32 + 1.5) * grid_mm);
+            let _ = writeln!(out, "X{cx}Y{cy}D02*");
+            let _ = writeln!(out, "X{nx}Y{cy}D01*");
+        }
+        if layer_cells.contains(&(tx, ty + 1)) {
+            let ny = gerber_coord_34((ty as f32 + 1.5) * grid_mm);
+            let _ = writeln!(out, "X{cx}Y{cy}D02*");
+            let _ = writeln!(out, "X{cx}Y{ny}D01*");
+        }
+    }
+
+    out.push_str("M02*\n");
+    Ok(out)
+}
+
+/// Exports an Excellon NC drill file (`.drl`, metric) for PCB pads.
+pub fn export_pcb_excellon_drl(pads: &[(usize, usize)], grid_mm: f32) -> Result<String, String> {
+    if !grid_mm.is_finite() || grid_mm <= 0.0 {
+        return Err("PCB drill grid pitch must be positive finite".to_string());
+    }
+    let mut out = String::new();
+    out.push_str("M48\n");
+    out.push_str("METRIC,TZ\n");
+    out.push_str("T1C0.400\n");
+    out.push_str("%\n");
+    out.push_str("T1\n");
+    for &(px, py) in pads {
+        let cx = (px as f32 + 0.5) * grid_mm;
+        let cy = (py as f32 + 0.5) * grid_mm;
+        let _ = writeln!(out, "X{cx:.3}Y{cy:.3}");
+    }
+    out.push_str("M30\n");
+    Ok(out)
+}

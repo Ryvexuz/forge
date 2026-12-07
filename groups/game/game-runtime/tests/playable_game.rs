@@ -453,3 +453,28 @@ fn multi_biome_scenes_differ_and_emit_combo_stamina_vfx_audio_and_toast() {
     let mut hud_buf = vec![0_u8; 1280 * 720 * 4];
     game.render_frame(&mut hud_buf, 1280, 720);
 }
+
+#[test]
+fn mute_toggle_and_live_pcm16_mix_respond_to_player_events() {
+    let mut game = PlayableGame::new();
+    assert!(!game.audio_muted);
+
+    // M key toggles mute without interfering with simulation or reset.
+    let mute_input = InputState {
+        mute_toggled: true,
+        jump: true,
+        ..InputState::default()
+    };
+    game.step(&mute_input, FIXED_DT);
+    assert!(game.audio_muted, "expected M toggle to mute audio");
+
+    let pcm = game.audio.mix_pcm16_block(44_100, 735);
+    assert_eq!(pcm.len(), 735 * 2);
+    assert!(
+        pcm.iter().any(|&s| s != 0),
+        "expected PlayerJump event to synthesize non-silent stereo PCM16 block"
+    );
+
+    game.step(&mute_input, FIXED_DT);
+    assert!(!game.audio_muted, "expected second M toggle to unmute audio");
+}

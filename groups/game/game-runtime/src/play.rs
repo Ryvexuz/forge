@@ -11,6 +11,7 @@ use adaptive_geom::{
 };
 use asset_db::{AssetId, AssetKind, fnv1a_64};
 use live_link::LiveDocument;
+use live_link::audio_out::WinmmAudioOut;
 use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel};
 
 use crate::audio_fx::{GameAudioEngine, GameAudioKind};
@@ -252,6 +253,7 @@ pub struct PlayableGame {
     pub props: Vec<PropObstacle>,
     pub biome_theme: BiomeTheme,
     pub audio: GameAudioEngine,
+    pub audio_muted: bool,
     pub combo: u32,
     pub stamina: f32,
     pub vfx_bursts: Vec<VfxBurst>,
@@ -341,6 +343,7 @@ impl PlayableGame {
             props: Vec::new(),
             biome_theme,
             audio: GameAudioEngine::new(),
+            audio_muted: false,
             combo: 0,
             stamina: 100.0,
             vfx_bursts: Vec::new(),
@@ -721,6 +724,9 @@ impl PlayableGame {
     }
 
     pub fn step(&mut self, input: &InputState, dt: f32) {
+        if input.mute_toggled {
+            self.audio_muted = !self.audio_muted;
+        }
         if input.reset_pressed {
             self.reset();
             return;
@@ -1602,6 +1608,12 @@ impl PlayableGame {
         let secs = self.elapsed_secs % 60.0;
         let time_txt = format!("TIME: {:02}:{:04.1}", mins, secs);
         draw_text(buf, w, h, 28, 120, 2, &time_txt, white);
+        let (sfx_txt, sfx_col) = if self.audio_muted {
+            ("SFX:MUTE", [248_u8, 132, 132, 255])
+        } else {
+            ("SFX:ON", [102_u8, 232, 168, 255])
+        };
+        draw_text(buf, w, h, 200, 120, 2, sfx_txt, sfx_col);
 
         // Crystal directional compass indicator (top-center)
         if let Some(nearest) = self
@@ -1665,7 +1677,7 @@ impl PlayableGame {
         draw_text(buf, w, h, pill_x + 12, 26, 1, &geo_txt, white);
 
         // Bottom controls legend
-        let ctrl_txt = "WASD:MOVE  SPACE:JUMP  SHIFT:SPRINT  R:RESET  ESC:QUIT";
+        let ctrl_txt = "WASD:MOVE  SPACE:JUMP  SHIFT:SPRINT  M:MUTE  R:RESET  ESC:QUIT";
         let bar_y = h as i32 - 38;
         let bar_w = w as i32 - 32;
         blend_rect(buf, w, h, 16, bar_y, bar_w, 26, panel_bg);
@@ -1726,6 +1738,7 @@ fn run_interactive_loop(
 ) -> Result<(), String> {
     let mut win = Win32GameWindow::open("Broadsword Game", GAME_WIDTH, GAME_HEIGHT, Placement::Normal)?;
     let mut game = PlayableGame::from_level(level, false);
+    let mut audio_out = WinmmAudioOut::try_open(44_100, 2).ok();
     let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
     let mut prev = Instant::now();
     let mut accum = 0.0_f32;
@@ -1761,7 +1774,14 @@ fn run_interactive_loop(
 
         while accum >= FIXED_DT {
             game.step(&input, FIXED_DT);
+            if !game.audio_muted
+                && let Some(ref mut ao) = audio_out
+            {
+                let pcm = game.audio.mix_pcm16_block(44_100, 735);
+                let _ = ao.write_pcm16(&pcm);
+            }
             input.reset_pressed = false;
+            input.mute_toggled = false;
             input.mouse_dx = 0.0;
             input.mouse_dy = 0.0;
             accum -= FIXED_DT;

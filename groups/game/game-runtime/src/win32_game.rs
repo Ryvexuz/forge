@@ -21,6 +21,7 @@ pub struct InputState {
     pub cam_left: bool,
     pub cam_right: bool,
     pub reset_pressed: bool,
+    pub mute_toggled: bool,
     pub close_requested: bool,
     pub mouse_dx: f32,
     pub mouse_dy: f32,
@@ -210,6 +211,7 @@ mod imp {
         shift: bool,
         space: bool,
         reset_edge: bool,
+        mute_edge: bool,
         dragging: bool,
         last_mouse: (i32, i32),
         mouse_dx: f32,
@@ -251,6 +253,7 @@ mod imp {
             VK_SHIFT => keys.shift = down,
             VK_SPACE => keys.space = down,
             0x52 if down && !is_repeat => keys.reset_edge = true,
+            0x4D if down && !is_repeat => keys.mute_edge = true,
             _ => return false,
         }
         true
@@ -461,11 +464,13 @@ mod imp {
                 cam_left: keys.q,
                 cam_right: keys.e,
                 reset_pressed: keys.reset_edge,
+                mute_toggled: keys.mute_edge,
                 close_requested: self.state.close_requested.load(Ordering::SeqCst),
                 mouse_dx: keys.mouse_dx,
                 mouse_dy: keys.mouse_dy,
             };
             keys.reset_edge = false;
+            keys.mute_edge = false;
             keys.mouse_dx = 0.0;
             keys.mouse_dy = 0.0;
             input

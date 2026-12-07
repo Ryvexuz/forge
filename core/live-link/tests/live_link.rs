@@ -277,3 +277,67 @@ fn pcm16_wav_encoder_writes_valid_riff_header_and_samples() {
         assert_eq!(decoded, expected);
     }
 }
+
+#[test]
+fn edl_and_pcb_gerber_excellon_exports_produce_valid_formats_and_reject_invalid() {
+    use live_link::{
+        EdlClipSpec, export_edl_text, export_pcb_excellon_drl, export_pcb_gerber_rs274x,
+    };
+
+    let clips = [
+        EdlClipSpec {
+            name: "INTRO_SHOT",
+            track: "V",
+            start_sec: 0.0,
+            duration_sec: 3.5,
+            gain_db: 0.0,
+        },
+        EdlClipSpec {
+            name: "AMBIENT_BED",
+            track: "A",
+            start_sec: 1.0,
+            duration_sec: 5.0,
+            gain_db: -3.5,
+        },
+    ];
+    let edl = export_edl_text("BROADSWORD_REEL", &clips).expect("valid EDL export");
+    assert!(edl.starts_with("TITLE: BROADSWORD_REEL\n"));
+    assert!(edl.contains("001  REEL001"));
+    assert!(edl.contains("* FROM CLIP NAME: INTRO_SHOT"));
+    assert!(edl.contains("* GAIN DB: -3.50"));
+
+    assert!(export_edl_text("", &clips).is_err());
+    assert!(export_edl_text("EMPTY", &[]).is_err());
+    assert!(
+        export_edl_text(
+            "BAD",
+            &[EdlClipSpec {
+                name: "ZERO",
+                track: "V",
+                start_sec: 0.0,
+                duration_sec: 0.0,
+                gain_db: 0.0,
+            }],
+        )
+        .is_err()
+    );
+
+    let pads = [(2, 2), (13, 2)];
+    let traces = [(3, 2, 0), (4, 2, 0), (5, 7, 1)];
+    let gbr = export_pcb_gerber_rs274x("MAIN_CTRL", 16, 10, 2.54, &pads, &traces, 0)
+        .expect("valid RS-274X export");
+    assert!(gbr.contains("%FSLAX34Y34*%"));
+    assert!(gbr.contains("%MOMM*%"));
+    assert!(gbr.contains("%ADD10C,0.8000*%"));
+    assert!(gbr.contains("D03*"));
+    assert!(gbr.contains("D01*"));
+    assert!(gbr.ends_with("M02*\n"));
+
+    let drl = export_pcb_excellon_drl(&pads, 2.54).expect("valid Excellon drill export");
+    assert!(drl.starts_with("M48\nMETRIC,TZ\nT1C0.400\n%\n"));
+    assert!(drl.ends_with("M30\n"));
+
+    assert!(export_pcb_gerber_rs274x("", 16, 10, 2.54, &pads, &traces, 0).is_err());
+    assert!(export_pcb_gerber_rs274x("BAD", 0, 10, 2.54, &pads, &traces, 0).is_err());
+    assert!(export_pcb_excellon_drl(&pads, 0.0).is_err());
+}
