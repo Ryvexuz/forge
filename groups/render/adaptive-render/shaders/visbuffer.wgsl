@@ -318,12 +318,7 @@ fn finalize_indirect() {
     atomicStore(&indirect_args[6], 1u);
 }
 
-fn raster_tris_small_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
-    let tri_slot = gid.y * (nwg.x * 64u) + gid.x;
-    if (tri_slot >= uniforms.counts.x) {
-        return;
-    }
-
+fn raster_tri_slot(tri_slot: u32, stage: u32) {
     let packed_ref = active_items[tri_slot];
     let cluster_id = packed_ref >> 8u;
     let local_tri = packed_ref & 0xFFu;
@@ -389,6 +384,64 @@ fn raster_tris_small_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
     if (out_cnt == 4u) {
         project_clip_and_rasterize(poly_out[0], poly_out[2], poly_out[3], tri_slot, is_foliage, stage);
     }
+}
+
+fn raster_tris_small_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
+    let tri_slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (tri_slot >= uniforms.counts.x) {
+        return;
+    }
+    raster_tri_slot(tri_slot, stage);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass1_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[11])) {
+        return;
+    }
+    raster_tri_slot(slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass1_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[11])) {
+        return;
+    }
+    raster_tri_slot(slot, 2u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass2_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[23])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[28]);
+    raster_tri_slot(base + slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass2_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[23])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[28]);
+    raster_tri_slot(base + slot, 2u);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -608,12 +661,7 @@ fn rasterize_voxel_pixel(brick: GpuVoxelBrick, voxel_slot: u32, px: u32, py: u32
     }
 }
 
-fn raster_voxels_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
-    let voxel_slot = gid.y * (nwg.x * 64u) + gid.x;
-    if (voxel_slot >= uniforms.counts.y) {
-        return;
-    }
-
+fn raster_voxel_slot(voxel_slot: u32, stage: u32) {
     let brick_idx = active_items[uniforms.counts.x + voxel_slot];
     let brick = voxel_bricks[brick_idx];
     if (brick.occ_lo == 0u && brick.occ_hi == 0u) {
@@ -719,6 +767,64 @@ fn raster_voxels_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
             rasterize_voxel_pixel(brick, voxel_slot, px, py, is_tiny, stage);
         }
     }
+}
+
+fn raster_voxels_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
+    let voxel_slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (voxel_slot >= uniforms.counts.y) {
+        return;
+    }
+    raster_voxel_slot(voxel_slot, stage);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass1_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[15])) {
+        return;
+    }
+    raster_voxel_slot(slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass1_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[15])) {
+        return;
+    }
+    raster_voxel_slot(slot, 2u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass2_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[27])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[29]);
+    raster_voxel_slot(base + slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass2_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[27])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[29]);
+    raster_voxel_slot(base + slot, 2u);
 }
 
 @compute @workgroup_size(64, 1, 1)

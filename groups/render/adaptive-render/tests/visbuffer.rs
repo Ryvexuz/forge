@@ -613,3 +613,86 @@ fn render_gpu_driven_hiz_end_to_end() {
     );
     assert_eq!(frame1.pixels.len(), frame2.pixels.len());
 }
+
+#[test]
+fn gpu_driven_two_pass_recovers_disoccluded_geometry_same_frame() {
+    let wall = make_xy_wall(-16.0, 16.0, -16.0, 16.0, 10.0, 16, 16);
+    let hidden_back = translate_mesh(SourceMesh::icosphere(3, 5.0), 0.0, 0.0, -25.0);
+    let visible_side = translate_mesh(SourceMesh::icosphere(2, 3.5), 22.0, 0.0, 10.0);
+    let dag = ClusterDag::build_multi(&[&wall, &hidden_back, &visible_side]);
+
+    let mut renderer = AdaptiveVisRenderer::new().expect("init wgpu renderer");
+    renderer
+        .upload_scene(&dag, None)
+        .expect("upload wall/sphere scene");
+
+    let width = 320;
+    let height = 240;
+    let view1 = CameraView {
+        eye: [0.0, 0.0, 50.0],
+        forward: [0.0, 0.0, -1.0],
+        fov_y_rad: 60.0_f32.to_radians(),
+        viewport_w: width,
+        viewport_h: height,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let leaf_cfg = CutConfig {
+        target_err_px: 0.05,
+        ..CutConfig::default()
+    };
+
+    // Frame 1 seeds Hi-Z from wall + visible_side; Frame 2 confirms previous-frame Hi-Z culls hidden_back.
+    let (_f1, stats1) = renderer
+        .render_gpu_driven_two_pass(&view1, &leaf_cfg, VisDebugMode::Shaded, width, height)
+        .expect("two-pass frame 1");
+    assert!(stats1.hw_clusters + stats1.sw_clusters > 0);
+    let (_f2, stats2) = renderer
+        .render_gpu_driven_two_pass(&view1, &leaf_cfg, VisDebugMode::Shaded, width, height)
+        .expect("two-pass frame 2");
+    assert!(
+        stats2.hiz_culled > 0,
+        "frame 2 Pass-1 Hi-Z must cull hidden sphere behind wall (stats={stats2:?})"
+    );
+    assert_eq!(
+        stats2.disoccluded_clusters, 0,
+        "hidden sphere remains genuinely occluded behind wall in view1"
+    );
+
+    // Frame 3 jumps to `view2` (`[70, 0, -25]` looking `-X`): `hidden_back` is at screen center
+    // where Frame 2's closer wall (`z_view=40`) still sits in stale prev Hi-Z, while in reality
+    // `hidden_back` (`z_view=65..75`) is completely unoccluded! Pass 1 culls it; Pass 2 recovers it.
+    let view2 = CameraView {
+        eye: [70.0, 0.0, -25.0],
+        forward: [-1.0, 0.0, 0.0],
+        fov_y_rad: 60.0_f32.to_radians(),
+        viewport_w: width,
+        viewport_h: height,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let (frame3, stats3) = renderer
+        .render_gpu_driven_two_pass(&view2, &leaf_cfg, VisDebugMode::Shaded, width, height)
+        .expect("two-pass frame 3");
+    assert!(
+        stats3.hiz_culled > 0,
+        "frame 3 Pass-1 stale Hi-Z must tentatively cull hidden sphere (stats={stats3:?})"
+    );
+    assert!(
+        stats3.disoccluded_clusters > 0,
+        "frame 3 Pass-2 mid-frame Hi-Z must disocclude hidden sphere in the SAME frame (stats={stats3:?})"
+    );
+
+    // Compare Frame 3 pixel-for-pixel against a cold reference renderer with no stale Hi-Z at view2.
+    let mut fresh = AdaptiveVisRenderer::new().expect("init fresh renderer");
+    fresh.upload_scene(&dag, None).expect("upload scene");
+    let (ref_frame, ref_stats) = fresh
+        .render_gpu_driven_two_pass(&view2, &leaf_cfg, VisDebugMode::Shaded, width, height)
+        .expect("fresh reference frame");
+    assert_eq!(ref_stats.hiz_culled, 0);
+    assert_eq!(ref_stats.disoccluded_clusters, 0);
+    assert_eq!(
+        frame3.pixels, ref_frame.pixels,
+        "two-pass disoccluded frame must match unoccluded reference frame pixel-for-pixel"
+    );
+}

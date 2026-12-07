@@ -17,6 +17,7 @@ pub static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
 const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
 const DAG_CUT_WGSL: &str = include_str!("../shaders/dag_cut.wgsl");
+const DAG_COMPACT_WGSL: &str = include_str!("../shaders/dag_compact.wgsl");
 
 const MAX_ACTIVE_TRIS: usize = 262_143;
 const MAX_ACTIVE_VOXELS: usize = 262_144;
@@ -142,7 +143,7 @@ pub struct GpuCullStats {
     pub hiz_culled: u32,
 }
 
-/// Summary counters produced by parallel lock-free GPU DAG Cut selection (`AG-6`).
+/// Summary counters produced by parallel lock-free GPU DAG Cut selection (`AG-6`/`AG-7`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuDagCutStats {
     pub hw_clusters: u32,
@@ -153,6 +154,7 @@ pub struct GpuDagCutStats {
     pub subpixel_culled: u32,
     pub hiz_culled: u32,
     pub total_on_cut: u32,
+    pub disoccluded_clusters: u32,
 }
 
 #[repr(C)]
@@ -234,6 +236,10 @@ struct UploadedScene {
     gi_origin: [f32; 3],
     gi_inv_cell: f32,
     gi_dims: [u32; 4],
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    gpu_tri_cap: usize,
+    gpu_voxel_cap: usize,
     cluster_meta: Vec<ClusterMeta>,
     voxel_meta: Vec<VoxelMeta>,
 }
@@ -250,18 +256,27 @@ pub struct AdaptiveVisRenderer {
     bgl_output: wgpu::BindGroupLayout,
     bgl_cull: wgpu::BindGroupLayout,
     bgl_dag_cut: wgpu::BindGroupLayout,
+    bgl_dag_compact: wgpu::BindGroupLayout,
 
     clear_pipeline: wgpu::ComputePipeline,
     finalize_indirect_pipeline: wgpu::ComputePipeline,
     raster_tris_small_pipeline: wgpu::ComputePipeline,
     raster_tris_small_depth_pipeline: wgpu::ComputePipeline,
     raster_tris_small_id_pipeline: wgpu::ComputePipeline,
+    raster_tris_small_gpu_pass1_depth_pipeline: wgpu::ComputePipeline,
+    raster_tris_small_gpu_pass1_id_pipeline: wgpu::ComputePipeline,
+    raster_tris_small_gpu_pass2_depth_pipeline: wgpu::ComputePipeline,
+    raster_tris_small_gpu_pass2_id_pipeline: wgpu::ComputePipeline,
     raster_tris_large_pipeline: wgpu::ComputePipeline,
     raster_tris_large_depth_pipeline: wgpu::ComputePipeline,
     raster_tris_large_id_pipeline: wgpu::ComputePipeline,
     raster_voxels_pipeline: wgpu::ComputePipeline,
     raster_voxels_depth_pipeline: wgpu::ComputePipeline,
     raster_voxels_id_pipeline: wgpu::ComputePipeline,
+    raster_voxels_gpu_pass1_depth_pipeline: wgpu::ComputePipeline,
+    raster_voxels_gpu_pass1_id_pipeline: wgpu::ComputePipeline,
+    raster_voxels_gpu_pass2_depth_pipeline: wgpu::ComputePipeline,
+    raster_voxels_gpu_pass2_id_pipeline: wgpu::ComputePipeline,
     raster_voxels_large_pipeline: wgpu::ComputePipeline,
     raster_voxels_large_depth_pipeline: wgpu::ComputePipeline,
     raster_voxels_large_id_pipeline: wgpu::ComputePipeline,
@@ -271,6 +286,10 @@ pub struct AdaptiveVisRenderer {
     hiz_downsample_pipeline: wgpu::ComputePipeline,
     cull_clusters_pipeline: wgpu::ComputePipeline,
     dag_cut_pipeline: wgpu::ComputePipeline,
+    dag_compact_pass1_pipeline: wgpu::ComputePipeline,
+    build_indirect_pass1_pipeline: wgpu::ComputePipeline,
+    dag_compact_pass2_pipeline: wgpu::ComputePipeline,
+    build_indirect_pass2_pipeline: wgpu::ComputePipeline,
 
     uniforms_buf: wgpu::Buffer,
     indirect_buf: wgpu::Buffer,
@@ -302,6 +321,8 @@ pub struct AdaptiveVisRenderer {
     dag_route_buf: wgpu::Buffer,
     dag_route_readback_buf: wgpu::Buffer,
     dag_route_capacity: usize,
+    occluded_clusters_buf: wgpu::Buffer,
+    occluded_cluster_capacity: usize,
     dag_stats_buf: wgpu::Buffer,
     dag_stats_readback_buf: wgpu::Buffer,
 
@@ -312,6 +333,7 @@ pub struct AdaptiveVisRenderer {
     bg_scene: Option<wgpu::BindGroup>,
     bg_cull: Option<wgpu::BindGroup>,
     bg_dag_cut: Option<wgpu::BindGroup>,
+    bg_dag_compact: Option<wgpu::BindGroup>,
 
     scene: Option<UploadedScene>,
     scratch_active_items: Vec<u32>,
@@ -398,6 +420,10 @@ impl AdaptiveVisRenderer {
             label: Some("dag-cut-wgsl"),
             source: wgpu::ShaderSource::Wgsl(DAG_CUT_WGSL.into()),
         });
+        let dag_compact_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dag-compact-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(DAG_COMPACT_WGSL.into()),
+        });
 
         let bgl_frame = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vis-bgl-frame"),
@@ -408,7 +434,7 @@ impl AdaptiveVisRenderer {
                     std::mem::size_of::<Uniforms>() as u64,
                 ),
                 bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 4),
-                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }, 32),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }, 128),
             ],
         });
 
@@ -505,6 +531,34 @@ impl AdaptiveVisRenderer {
             &shader,
             "raster_tris_small_id",
         );
+        let raster_tris_small_gpu_pass1_depth_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-tris-small-gpu-p1-depth",
+            &pl_raster,
+            &shader,
+            "raster_tris_small_gpu_pass1_depth",
+        );
+        let raster_tris_small_gpu_pass1_id_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-tris-small-gpu-p1-id",
+            &pl_raster,
+            &shader,
+            "raster_tris_small_gpu_pass1_id",
+        );
+        let raster_tris_small_gpu_pass2_depth_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-tris-small-gpu-p2-depth",
+            &pl_raster,
+            &shader,
+            "raster_tris_small_gpu_pass2_depth",
+        );
+        let raster_tris_small_gpu_pass2_id_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-tris-small-gpu-p2-id",
+            &pl_raster,
+            &shader,
+            "raster_tris_small_gpu_pass2_id",
+        );
         let raster_tris_large_pipeline = create_compute_pipeline(
             &device,
             "vis-raster-tris-large",
@@ -546,6 +600,34 @@ impl AdaptiveVisRenderer {
             &pl_raster,
             &shader,
             "raster_voxels_id",
+        );
+        let raster_voxels_gpu_pass1_depth_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-voxels-gpu-p1-depth",
+            &pl_raster,
+            &shader,
+            "raster_voxels_gpu_pass1_depth",
+        );
+        let raster_voxels_gpu_pass1_id_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-voxels-gpu-p1-id",
+            &pl_raster,
+            &shader,
+            "raster_voxels_gpu_pass1_id",
+        );
+        let raster_voxels_gpu_pass2_depth_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-voxels-gpu-p2-depth",
+            &pl_raster,
+            &shader,
+            "raster_voxels_gpu_pass2_depth",
+        );
+        let raster_voxels_gpu_pass2_id_pipeline = create_compute_pipeline(
+            &device,
+            "vis-raster-voxels-gpu-p2-id",
+            &pl_raster,
+            &shader,
+            "raster_voxels_gpu_pass2_id",
         );
         let raster_voxels_large_pipeline = create_compute_pipeline(
             &device,
@@ -653,6 +735,65 @@ impl AdaptiveVisRenderer {
             "select_dag_cut",
         );
 
+        let bgl_dag_compact = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vis-bgl-dag-compact"),
+            entries: &[
+                bgl_entry(
+                    0,
+                    wgpu::BufferBindingType::Uniform,
+                    std::mem::size_of::<DagCutUniforms>() as u64,
+                ),
+                bgl_entry(
+                    1,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    std::mem::size_of::<GpuCluster>() as u64,
+                ),
+                bgl_entry(
+                    2,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    std::mem::size_of::<GpuDagClusterMeta>() as u64,
+                ),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 4),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }, 128),
+                bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: false }, 36),
+            ],
+        });
+        let pl_dag_compact = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vis-pl-dag-compact"),
+            bind_group_layouts: &[&bgl_dag_compact],
+            push_constant_ranges: &[],
+        });
+        let dag_compact_pass1_pipeline = create_compute_pipeline(
+            &device,
+            "vis-dag-compact-pass1",
+            &pl_dag_compact,
+            &dag_compact_shader,
+            "dag_cut_compact_pass1",
+        );
+        let build_indirect_pass1_pipeline = create_compute_pipeline(
+            &device,
+            "vis-build-indirect-pass1",
+            &pl_dag_compact,
+            &dag_compact_shader,
+            "build_indirect_pass1",
+        );
+        let dag_compact_pass2_pipeline = create_compute_pipeline(
+            &device,
+            "vis-dag-compact-pass2",
+            &pl_dag_compact,
+            &dag_compact_shader,
+            "dag_cut_compact_pass2",
+        );
+        let build_indirect_pass2_pipeline = create_compute_pipeline(
+            &device,
+            "vis-build-indirect-pass2",
+            &pl_dag_compact,
+            &dag_compact_shader,
+            "build_indirect_pass2",
+        );
+
         let shade_pipeline =
             create_compute_pipeline(&device, "vis-shade", &pl_shade, &shader, "shade_visbuffer");
 
@@ -665,8 +806,10 @@ impl AdaptiveVisRenderer {
 
         let indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vis-indirect"),
-            size: 32,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+            size: 128,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -738,13 +881,20 @@ impl AdaptiveVisRenderer {
         let dag_route_buf =
             create_pixel_storage_buf(&device, "vis-dag-route", dag_route_capacity);
         let dag_route_readback_buf = create_readback_buf(&device, dag_route_capacity);
+        let occluded_cluster_capacity = 16_384;
+        let occluded_clusters_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-occluded-clusters"),
+            size: (occluded_cluster_capacity * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let dag_stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vis-dag-stats"),
-            size: 32,
+            size: 36,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let dag_stats_readback_buf = create_readback_buf(&device, 8);
+        let dag_stats_readback_buf = create_readback_buf(&device, 9);
 
         let bg_frame = make_frame_bg(&device, &bgl_frame, &uniforms_buf, &vis_buf, &indirect_buf);
         let bg_empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -772,17 +922,26 @@ impl AdaptiveVisRenderer {
             bgl_output,
             bgl_cull,
             bgl_dag_cut,
+            bgl_dag_compact,
             clear_pipeline,
             finalize_indirect_pipeline,
             raster_tris_small_pipeline,
             raster_tris_small_depth_pipeline,
             raster_tris_small_id_pipeline,
+            raster_tris_small_gpu_pass1_depth_pipeline,
+            raster_tris_small_gpu_pass1_id_pipeline,
+            raster_tris_small_gpu_pass2_depth_pipeline,
+            raster_tris_small_gpu_pass2_id_pipeline,
             raster_tris_large_pipeline,
             raster_tris_large_depth_pipeline,
             raster_tris_large_id_pipeline,
             raster_voxels_pipeline,
             raster_voxels_depth_pipeline,
             raster_voxels_id_pipeline,
+            raster_voxels_gpu_pass1_depth_pipeline,
+            raster_voxels_gpu_pass1_id_pipeline,
+            raster_voxels_gpu_pass2_depth_pipeline,
+            raster_voxels_gpu_pass2_id_pipeline,
             raster_voxels_large_pipeline,
             raster_voxels_large_depth_pipeline,
             raster_voxels_large_id_pipeline,
@@ -791,6 +950,10 @@ impl AdaptiveVisRenderer {
             hiz_downsample_pipeline,
             cull_clusters_pipeline,
             dag_cut_pipeline,
+            dag_compact_pass1_pipeline,
+            build_indirect_pass1_pipeline,
+            dag_compact_pass2_pipeline,
+            build_indirect_pass2_pipeline,
             uniforms_buf,
             indirect_buf,
             vis_buf,
@@ -816,6 +979,8 @@ impl AdaptiveVisRenderer {
             dag_route_buf,
             dag_route_readback_buf,
             dag_route_capacity,
+            occluded_clusters_buf,
+            occluded_cluster_capacity,
             dag_stats_buf,
             dag_stats_readback_buf,
             bg_frame,
@@ -825,6 +990,7 @@ impl AdaptiveVisRenderer {
             bg_scene: None,
             bg_cull: None,
             bg_dag_cut: None,
+            bg_dag_compact: None,
             scene: None,
             scratch_active_items: Vec::with_capacity(65_536),
         })
@@ -851,8 +1017,18 @@ impl AdaptiveVisRenderer {
         let mut gpu_dag_meta = Vec::with_capacity(dag.clusters.len().max(1));
         let mut geom_data: Vec<u32> = Vec::with_capacity(dag.clusters.len() * 192);
         let mut cluster_meta = Vec::with_capacity(dag.clusters.len());
+        let mut bounds_min = [f32::INFINITY; 3];
+        let mut bounds_max = [f32::NEG_INFINITY; 3];
+        let mut leaf_tri_count = 0usize;
 
         for c in &dag.clusters {
+            if c.level == 0 {
+                leaf_tri_count += c.tris.len();
+            }
+            for k in 0..3 {
+                bounds_min[k] = bounds_min[k].min(c.sphere_center[k] - c.sphere_radius);
+                bounds_max[k] = bounds_max[k].max(c.sphere_center[k] + c.sphere_radius);
+            }
             let vert_offset = geom_data.len() as u32;
             for vi in 0..c.verts_q.len() {
                 let q = c.verts_q[vi];
@@ -989,12 +1165,40 @@ impl AdaptiveVisRenderer {
         let voxel_bricks_buf = create_storage_init(&self.device, "vis-voxel-bricks", &gpu_bricks);
         let gi_irradiance_buf = create_storage_init(&self.device, "vis-gi-irradiance", &gi_data);
 
+        if !bounds_min[0].is_finite() {
+            bounds_min = [0.0; 3];
+            bounds_max = [0.0; 3];
+        }
+        let gpu_tri_cap = leaf_tri_count.saturating_mul(2).max(65_536);
+        let gpu_voxel_cap = voxel_meta.len().max(4_096);
+        let needed_items = gpu_tri_cap + gpu_voxel_cap;
+        if needed_items > self.active_items_capacity {
+            let new_cap = needed_items.next_power_of_two();
+            self.active_items_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vis-active-items"),
+                size: (new_cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.active_items_capacity = new_cap;
+        }
+
         if cluster_meta.len() > self.dag_route_capacity {
             let new_cap = cluster_meta.len().next_power_of_two();
             self.dag_route_buf =
                 create_pixel_storage_buf(&self.device, "vis-dag-route", new_cap);
             self.dag_route_readback_buf = create_readback_buf(&self.device, new_cap);
             self.dag_route_capacity = new_cap;
+        }
+        if cluster_meta.len() > self.occluded_cluster_capacity {
+            let new_cap = cluster_meta.len().next_power_of_two();
+            self.occluded_clusters_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vis-occluded-clusters"),
+                size: (new_cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            self.occluded_cluster_capacity = new_cap;
         }
 
         let scene = UploadedScene {
@@ -1006,16 +1210,31 @@ impl AdaptiveVisRenderer {
             gi_origin,
             gi_inv_cell,
             gi_dims,
+            bounds_min,
+            bounds_max,
+            gpu_tri_cap,
+            gpu_voxel_cap,
             cluster_meta,
             voxel_meta,
         };
-        let bg_scene = make_scene_bg(
+        self.scene = Some(scene);
+        self.rebuild_scene_bind_groups();
+        self.hiz_valid = false;
+        self.last_vis_state = None;
+        Ok(())
+    }
+
+    fn rebuild_scene_bind_groups(&mut self) {
+        let Some(ref scene) = self.scene else {
+            return;
+        };
+        self.bg_scene = Some(make_scene_bg(
             &self.device,
             &self.bgl_scene,
-            &scene,
+            scene,
             &self.active_items_buf,
-        );
-        let bg_cull = make_cull_bg(
+        ));
+        self.bg_cull = Some(make_cull_bg(
             &self.device,
             &self.bgl_cull,
             &self.cull_uniforms_buf,
@@ -1025,8 +1244,8 @@ impl AdaptiveVisRenderer {
             &self.cull_ids_buf,
             &self.cull_vis_buf,
             &self.cull_stats_buf,
-        );
-        let bg_dag_cut = make_dag_cut_bg(
+        ));
+        self.bg_dag_cut = Some(make_dag_cut_bg(
             &self.device,
             &self.bgl_dag_cut,
             &self.dag_cut_uniforms_buf,
@@ -1035,14 +1254,19 @@ impl AdaptiveVisRenderer {
             &self.hiz_buf,
             &self.dag_route_buf,
             &self.dag_stats_buf,
-        );
-        self.bg_scene = Some(bg_scene);
-        self.bg_cull = Some(bg_cull);
-        self.bg_dag_cut = Some(bg_dag_cut);
-        self.scene = Some(scene);
-        self.hiz_valid = false;
-        self.last_vis_state = None;
-        Ok(())
+        ));
+        self.bg_dag_compact = Some(make_dag_compact_bg(
+            &self.device,
+            &self.bgl_dag_compact,
+            &self.dag_cut_uniforms_buf,
+            &scene.clusters_buf,
+            &scene.dag_meta_buf,
+            &self.hiz_buf,
+            &self.active_items_buf,
+            &self.occluded_clusters_buf,
+            &self.indirect_buf,
+            &self.dag_stats_buf,
+        ));
     }
 
     /// Returns true when a valid Hi-Z depth pyramid is cached for the last rendered frame.
@@ -1064,29 +1288,7 @@ impl AdaptiveVisRenderer {
                 mapped_at_creation: false,
             });
             self.hiz_capacity = new_cap;
-            if let Some(ref scene) = self.scene {
-                self.bg_cull = Some(make_cull_bg(
-                    &self.device,
-                    &self.bgl_cull,
-                    &self.cull_uniforms_buf,
-                    &self.vis_buf,
-                    &self.hiz_buf,
-                    &scene.clusters_buf,
-                    &self.cull_ids_buf,
-                    &self.cull_vis_buf,
-                    &self.cull_stats_buf,
-                ));
-                self.bg_dag_cut = Some(make_dag_cut_bg(
-                    &self.device,
-                    &self.bgl_dag_cut,
-                    &self.dag_cut_uniforms_buf,
-                    &scene.clusters_buf,
-                    &scene.dag_meta_buf,
-                    &self.hiz_buf,
-                    &self.dag_route_buf,
-                    &self.dag_stats_buf,
-                ));
-            }
+            self.rebuild_scene_bind_groups();
         }
         let bg_cull = self.bg_cull.as_ref().ok_or(VisError::NoSceneUploaded)?;
         let mip_table = pack_mip_table(&mips);
@@ -1135,39 +1337,17 @@ impl AdaptiveVisRenderer {
                 label: Some("vis-hiz-encoder"),
             });
 
-        encoder.copy_buffer_to_buffer(
+        encode_hiz_build(
+            &mut encoder,
             &self.cull_uniform_upload_buf,
-            0,
             &self.cull_uniforms_buf,
-            0,
-            u_size as u64,
+            &self.hiz_mip0_pipeline,
+            &self.hiz_downsample_pipeline,
+            bg_cull,
+            vis_state.width,
+            vis_state.height,
+            &mips,
         );
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("vis-hiz-mip0-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.hiz_mip0_pipeline);
-            pass.set_bind_group(0, bg_cull, &[]);
-            pass.dispatch_workgroups(vis_state.width.div_ceil(16), vis_state.height.div_ceil(16), 1);
-        }
-
-        for (m, dst) in mips.iter().enumerate().skip(1) {
-            encoder.copy_buffer_to_buffer(
-                &self.cull_uniform_upload_buf,
-                (m as u64) * CULL_UNIFORM_STRIDE,
-                &self.cull_uniforms_buf,
-                0,
-                u_size as u64,
-            );
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("vis-hiz-downsample-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.hiz_downsample_pipeline);
-            pass.set_bind_group(0, bg_cull, &[]);
-            pass.dispatch_workgroups(dst.width.div_ceil(16), dst.height.div_ceil(16), 1);
-        }
 
         self.queue.submit(Some(encoder.finish()));
         self.device.poll(wgpu::Maintain::Wait);
@@ -1425,7 +1605,7 @@ impl AdaptiveVisRenderer {
         let bg_dag_cut = self.bg_dag_cut.as_ref().ok_or(VisError::NoSceneUploaded)?;
         self.queue
             .write_buffer(&self.dag_cut_uniforms_buf, 0, bytemuck::bytes_of(&dcu));
-        let zero_stats = [0_u32; 8];
+        let zero_stats = [0_u32; 9];
         self.queue
             .write_buffer(&self.dag_stats_buf, 0, bytemuck::cast_slice(&zero_stats));
 
@@ -1474,6 +1654,7 @@ impl AdaptiveVisRenderer {
             subpixel_culled: raw_stats[5],
             hiz_culled: raw_stats[6],
             total_on_cut: raw_stats[7],
+            disoccluded_clusters: 0,
         };
 
         let mut cut = CutSelection {
@@ -1527,6 +1708,511 @@ impl AdaptiveVisRenderer {
         let frame = self.render(view, &cut, mode, width, height)?;
         self.build_hiz_pyramid()?;
         Ok((frame, cut, stats))
+    }
+
+    /// Zero-readback GPU-driven `AG-7` two-pass frame:
+    /// 1. `dag_cut_compact_pass1` selects the Cluster DAG cut & atomically compacts visible vs
+    ///    prev-frame-Hi-Z-occluded items cleanly on GPU without CPU readback.
+    /// 2. Pass 1 indirect Visibility Buffer Depth+ID rasterizes Pass-1 surviving items and builds
+    ///    the mid-frame Hi-Z depth pyramid.
+    /// 3. `dag_cut_compact_pass2` tests Pass-1 occluded clusters against the fresh mid-frame Hi-Z,
+    ///    compacts any newly disoccluded items, and rasterizes Pass 2 in the same frame before shading.
+    pub fn render_gpu_driven_two_pass(
+        &mut self,
+        view: &CameraView,
+        cfg: &CutConfig,
+        mode: VisDebugMode,
+        width: u32,
+        height: u32,
+    ) -> Result<(RenderedFrame, GpuDagCutStats), VisError> {
+        if width == 0 || height == 0 {
+            return Err(VisError::InvalidDimensions { width, height });
+        }
+        let Some((cluster_count, gpu_tri_cap, gpu_voxel_cap, bounds_min, bounds_max, gi_origin, gi_inv_cell, gi_dims)) =
+            self.scene.as_ref().map(|s| {
+                (
+                    s.cluster_meta.len(),
+                    s.gpu_tri_cap,
+                    s.gpu_voxel_cap,
+                    s.bounds_min,
+                    s.bounds_max,
+                    s.gi_origin,
+                    s.gi_inv_cell,
+                    s.gi_dims,
+                )
+            })
+        else {
+            return Err(VisError::NoSceneUploaded);
+        };
+
+        let mut prev_hiz_usable = self.hiz_valid
+            && self
+                .last_vis_state
+                .is_some_and(|st| st.width == width && st.height == height && st.two_pass);
+
+        let pixel_count = (width as usize) * (height as usize);
+        if pixel_count > self.pixel_capacity {
+            let new_cap = pixel_count.next_power_of_two();
+            self.vis_buf = create_pixel_storage_buf(&self.device, "vis-depth-id", new_cap * 2);
+            self.out_pixels_buf = create_pixel_storage_buf(&self.device, "vis-out-pixels", new_cap);
+            self.readback_buf = create_readback_buf(&self.device, new_cap);
+            self.pixel_capacity = new_cap;
+            self.bg_frame = make_frame_bg(
+                &self.device,
+                &self.bgl_frame,
+                &self.uniforms_buf,
+                &self.vis_buf,
+                &self.indirect_buf,
+            );
+            self.bg_output = make_output_bg(&self.device, &self.bgl_output, &self.out_pixels_buf);
+            self.rebuild_scene_bind_groups();
+            prev_hiz_usable = false;
+        }
+
+        let (mips, total_hiz_u32s) = compute_hiz_layout(width, height);
+        if total_hiz_u32s > self.hiz_capacity {
+            let new_cap = total_hiz_u32s.next_power_of_two();
+            self.hiz_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vis-hiz-pyramid"),
+                size: (new_cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            self.hiz_capacity = new_cap;
+            self.rebuild_scene_bind_groups();
+            prev_hiz_usable = false;
+        }
+
+        let mut d2_min = 0.0_f32;
+        let mut d2_max = 0.0_f32;
+        for k in 0..3 {
+            let e = view.eye[k];
+            let lo = bounds_min[k];
+            let hi = bounds_max[k];
+            if e < lo {
+                d2_min += (lo - e) * (lo - e);
+            } else if e > hi {
+                d2_min += (e - hi) * (e - hi);
+            }
+            let f = (e - lo).abs().max((e - hi).abs());
+            d2_max += f * f;
+        }
+        let near_z = (d2_min.sqrt() * 0.5).clamp(0.1, 4.0);
+        let far_z = (d2_max.sqrt() * 1.15).max(near_z + 100.0);
+        let prev_near_z = if prev_hiz_usable {
+            self.last_vis_state.unwrap().near_z
+        } else {
+            near_z
+        };
+
+        let (forward, right, up, tan_half_v, tan_half_h, view_proj) =
+            build_camera_matrices(view, width, height);
+        let frustum_planes =
+            build_cpu_compatible_frustum_planes(view.eye, view.fov_y_rad, width, height, forward, right, up);
+        let proj_scale = (height as f32) / (2.0 * tan_half_v.max(1e-4));
+
+        let flags = u32::from(view.enable_frustum)
+            | (u32::from(view.enable_backface) << 1)
+            | (u32::from(prev_hiz_usable) << 2)
+            | 8u32; // always two-pass float depth
+        let prev_mip_count = if prev_hiz_usable {
+            self.hiz_mips.len() as u32
+        } else {
+            0
+        };
+        let mip_count = mips.len() as u32;
+        let mip_table = pack_mip_table(&mips);
+
+        let dcu = DagCutUniforms {
+            view_proj,
+            frustum_planes,
+            cam_eye_proj_scale: [view.eye[0], view.eye[1], view.eye[2], proj_scale],
+            cut_params: [
+                cfg.target_err_px,
+                cfg.sw_threshold_px,
+                cfg.voxel_crossover_px,
+                cfg.subpixel_cull_px,
+            ],
+            depth_params: [near_z, far_z, prev_near_z, 0.0],
+            screen_and_flags: [width, height, cluster_count as u32, flags],
+            mip_info_hdr: [
+                prev_mip_count,
+                mip_count,
+                self.occluded_cluster_capacity as u32,
+                0,
+            ],
+            mip_table,
+        };
+        self.queue
+            .write_buffer(&self.dag_cut_uniforms_buf, 0, bytemuck::bytes_of(&dcu));
+
+        let sun_dir = normalize3_or([0.55, 0.78, 0.30], [0.0, 1.0, 0.0]);
+        let uniforms = Uniforms {
+            view_proj,
+            cam_eye: [view.eye[0], view.eye[1], view.eye[2], near_z],
+            cam_right: [right[0], right[1], right[2], far_z],
+            cam_up: [up[0], up[1], up[2], tan_half_v],
+            cam_forward: [forward[0], forward[1], forward[2], tan_half_h],
+            gi_origin_cell: [gi_origin[0], gi_origin[1], gi_origin[2], gi_inv_cell],
+            gi_dims,
+            screen_params: [
+                width,
+                height,
+                mode.as_u32(),
+                u32::from(view.enable_backface),
+            ],
+            counts: [
+                gpu_tri_cap as u32,
+                gpu_voxel_cap as u32,
+                MAX_LARGE_TRIS,
+                MAX_LARGE_VOXELS,
+            ],
+            sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 1.0],
+        };
+        self.queue
+            .write_buffer(&self.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let mut init_indirect = [0_u32; 32];
+        init_indirect[1] = 1;
+        init_indirect[2] = 1;
+        init_indirect[5] = 1;
+        init_indirect[6] = 1;
+        init_indirect[30] = gpu_tri_cap as u32;
+        init_indirect[31] = gpu_voxel_cap as u32;
+        self.queue
+            .write_buffer(&self.indirect_buf, 0, bytemuck::cast_slice(&init_indirect));
+
+        let zero_stats = [0_u32; 9];
+        self.queue
+            .write_buffer(&self.dag_stats_buf, 0, bytemuck::cast_slice(&zero_stats));
+
+        // Upload Hi-Z uniform slabs once (used by both Mid-Frame Hi-Z and Final Hi-Z passes).
+        let stride = CULL_UNIFORM_STRIDE as usize;
+        let u_size = std::mem::size_of::<CullUniforms>();
+        let mut hiz_staging = vec![0_u8; mips.len() * stride];
+        let u0 = CullUniforms {
+            view_proj: [[0.0; 4]; 4],
+            frustum_planes: [[0.0; 4]; 6],
+            depth_params: [near_z, far_z, 0.0, 0.0],
+            screen_and_counts: [width, height, 0, 2],
+            mip_dims: [width, height, width, height],
+            mip_offsets: [0, mips[0].offset, mip_count, 0],
+            mip_table,
+        };
+        hiz_staging[0..u_size].copy_from_slice(bytemuck::bytes_of(&u0));
+        for m in 1..mips.len() {
+            let src = mips[m - 1];
+            let dst = mips[m];
+            let um = CullUniforms {
+                view_proj: [[0.0; 4]; 4],
+                frustum_planes: [[0.0; 4]; 6],
+                depth_params: [near_z, far_z, 0.0, 0.0],
+                screen_and_counts: [width, height, 0, 2],
+                mip_dims: [src.width, src.height, dst.width, dst.height],
+                mip_offsets: [src.offset, dst.offset, mip_count, 0],
+                mip_table,
+            };
+            let off = m * stride;
+            hiz_staging[off..off + u_size].copy_from_slice(bytemuck::bytes_of(&um));
+        }
+        self.queue
+            .write_buffer(&self.cull_uniform_upload_buf, 0, &hiz_staging);
+
+        let bg_scene = self.bg_scene.as_ref().ok_or(VisError::NoSceneUploaded)?;
+        let bg_cull = self.bg_cull.as_ref().ok_or(VisError::NoSceneUploaded)?;
+        let bg_dag_compact = self
+            .bg_dag_compact
+            .as_ref()
+            .ok_or(VisError::NoSceneUploaded)?;
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vis-two-pass-gpu-encoder"),
+            });
+
+        let wg_screen_x = width.div_ceil(16);
+        let wg_screen_y = height.div_ceil(16);
+
+        // 1. Clear vis_buffer (both depth + id slices).
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-two-pass-clear"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.clear_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.dispatch_workgroups(wg_screen_x, wg_screen_y, 1);
+        }
+
+        // 2. Pass-1 Parallel DAG cut + atomic compaction.
+        {
+            let (wx, wy) = dispatch_1d_grid((cluster_count as u32).div_ceil(64));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-dag-compact-pass1"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dag_compact_pass1_pipeline);
+            pass.set_bind_group(0, bg_dag_compact, &[]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-build-indirect-pass1"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.build_indirect_pass1_pipeline);
+            pass.set_bind_group(0, bg_dag_compact, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+
+        // 3. Pass-1 Depth + Large Queue -> Finalize -> Large Depth -> Pass-1 ID.
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p1-depth-small"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.raster_tris_small_gpu_pass1_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 32);
+
+            pass.set_pipeline(&self.raster_voxels_gpu_pass1_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 48);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p1-finalize-large"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.finalize_indirect_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p1-depth-large"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.raster_tris_large_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+
+            pass.set_pipeline(&self.raster_voxels_large_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p1-id"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.raster_tris_small_gpu_pass1_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 32);
+
+            pass.set_pipeline(&self.raster_tris_large_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+
+            pass.set_pipeline(&self.raster_voxels_gpu_pass1_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 48);
+
+            pass.set_pipeline(&self.raster_voxels_large_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+        }
+
+        // 4. Mid-frame Hi-Z rebuild (covers Pass-1 rendered geometry).
+        encode_hiz_build(
+            &mut encoder,
+            &self.cull_uniform_upload_buf,
+            &self.cull_uniforms_buf,
+            &self.hiz_mip0_pipeline,
+            &self.hiz_downsample_pipeline,
+            bg_cull,
+            width,
+            height,
+            &mips,
+        );
+
+        // 5. Pass-2 Disocclusion test & compaction (indirect over occluded_clusters).
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-dag-compact-pass2"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dag_compact_pass2_pipeline);
+            pass.set_bind_group(0, bg_dag_compact, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 64);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-build-indirect-pass2"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.build_indirect_pass2_pipeline);
+            pass.set_bind_group(0, bg_dag_compact, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+
+        // 6. Pass-2 Depth + Large -> Finalize -> Large Depth -> Pass-2 ID.
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p2-depth-small"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.raster_tris_small_gpu_pass2_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 80);
+
+            pass.set_pipeline(&self.raster_voxels_gpu_pass2_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 96);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p2-finalize-large"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.finalize_indirect_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p2-depth-large"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.raster_tris_large_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+
+            pass.set_pipeline(&self.raster_voxels_large_depth_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-p2-id"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.raster_tris_small_gpu_pass2_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 80);
+
+            pass.set_pipeline(&self.raster_tris_large_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 0);
+
+            pass.set_pipeline(&self.raster_voxels_gpu_pass2_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 96);
+
+            pass.set_pipeline(&self.raster_voxels_large_id_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
+            pass.dispatch_workgroups_indirect(&self.indirect_buf, 16);
+        }
+
+        // 7. Final Hi-Z rebuild (includes newly disoccluded Pass-2 geometry for next frame).
+        encode_hiz_build(
+            &mut encoder,
+            &self.cull_uniform_upload_buf,
+            &self.cull_uniforms_buf,
+            &self.hiz_mip0_pipeline,
+            &self.hiz_downsample_pipeline,
+            bg_cull,
+            width,
+            height,
+            &mips,
+        );
+
+        // 8. Shade Visibility Buffer -> out_pixels_buf.
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-two-pass-shade"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.shade_pipeline);
+            pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, bg_scene, &[]);
+            pass.set_bind_group(2, &self.bg_empty, &[]);
+            pass.set_bind_group(3, &self.bg_output, &[]);
+            pass.dispatch_workgroups(wg_screen_x, wg_screen_y, 1);
+        }
+
+        let byte_len = (pixel_count * 4) as u64;
+        encoder.copy_buffer_to_buffer(&self.out_pixels_buf, 0, &self.readback_buf, 0, byte_len);
+        encoder.copy_buffer_to_buffer(&self.dag_stats_buf, 0, &self.dag_stats_readback_buf, 0, 36);
+
+        self.queue.submit(Some(encoder.finish()));
+
+        let pixels = readback_bytes(&self.device, &self.readback_buf, pixel_count * 4)?;
+        let raw_stats = readback_u32_vec(&self.device, &self.dag_stats_readback_buf, 9)?;
+
+        self.hiz_mips = mips;
+        self.hiz_valid = true;
+        self.last_vis_state = Some(LastVisState {
+            width,
+            height,
+            near_z,
+            far_z,
+            two_pass: true,
+        });
+
+        let stats = GpuDagCutStats {
+            hw_clusters: raw_stats[0],
+            sw_clusters: raw_stats[1],
+            voxel_bricks: raw_stats[2],
+            frustum_culled: raw_stats[3],
+            backface_culled: raw_stats[4],
+            subpixel_culled: raw_stats[5],
+            hiz_culled: raw_stats[6],
+            total_on_cut: raw_stats[7],
+            disoccluded_clusters: raw_stats[8],
+        };
+
+        Ok((
+            RenderedFrame {
+                width,
+                height,
+                pixels,
+            },
+            stats,
+        ))
     }
 
     /// Renders a `CutSelection` at `width x height` using the GPU compute Visibility Buffer pipeline.
@@ -2221,6 +2907,125 @@ fn make_output_bg(
             binding: 0,
             resource: out_pixels_buf.as_entire_binding(),
         }],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_hiz_build(
+    encoder: &mut wgpu::CommandEncoder,
+    cull_uniform_upload_buf: &wgpu::Buffer,
+    cull_uniforms_buf: &wgpu::Buffer,
+    hiz_mip0_pipeline: &wgpu::ComputePipeline,
+    hiz_downsample_pipeline: &wgpu::ComputePipeline,
+    bg_cull: &wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    mips: &[HizMipInfo],
+) {
+    let u_size = std::mem::size_of::<CullUniforms>() as u64;
+    encoder.copy_buffer_to_buffer(cull_uniform_upload_buf, 0, cull_uniforms_buf, 0, u_size);
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("vis-hiz-mip0-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(hiz_mip0_pipeline);
+        pass.set_bind_group(0, bg_cull, &[]);
+        pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
+    }
+
+    for (m, dst) in mips.iter().enumerate().skip(1) {
+        encoder.copy_buffer_to_buffer(
+            cull_uniform_upload_buf,
+            (m as u64) * CULL_UNIFORM_STRIDE,
+            cull_uniforms_buf,
+            0,
+            u_size,
+        );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("vis-hiz-downsample-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(hiz_downsample_pipeline);
+        pass.set_bind_group(0, bg_cull, &[]);
+        pass.dispatch_workgroups(dst.width.div_ceil(16), dst.height.div_ceil(16), 1);
+    }
+}
+
+fn readback_bytes(
+    device: &wgpu::Device,
+    readback_buf: &wgpu::Buffer,
+    byte_len: usize,
+) -> Result<Vec<u8>, VisError> {
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    let slice = readback_buf.slice(0..byte_len as u64);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device.poll(wgpu::Maintain::Wait);
+    rx.recv()
+        .map_err(|e| VisError::BufferReadback(format!("channel recv failed: {e}")))?
+        .map_err(|e| VisError::BufferReadback(format!("map_async failed: {e:?}")))?;
+    let view = slice.get_mapped_range();
+    let out = view.to_vec();
+    drop(view);
+    readback_buf.unmap();
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_dag_compact_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    dag_cut_uniforms: &wgpu::Buffer,
+    clusters_buf: &wgpu::Buffer,
+    dag_meta_buf: &wgpu::Buffer,
+    hiz_buf: &wgpu::Buffer,
+    active_items_buf: &wgpu::Buffer,
+    occluded_clusters_buf: &wgpu::Buffer,
+    indirect_buf: &wgpu::Buffer,
+    dag_stats_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vis-bg-dag-compact"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: dag_cut_uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: clusters_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: dag_meta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: hiz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: active_items_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: occluded_clusters_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: indirect_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: dag_stats_buf.as_entire_binding(),
+            },
+        ],
     })
 }
 

@@ -218,8 +218,21 @@ fn main() {
             gpu_cut.hw_clusters.len() + gpu_cut.sw_clusters.len() > 0,
             "gpu_select_cut returned empty triangle cut (stats={gpu_cut_stats:?})"
         );
+        // Seed + measure warm zero-readback AG-7 two-pass GPU-driven frame.
+        let _ = renderer
+            .render_gpu_driven_two_pass(&v0, &cfg, VisDebugMode::Shaded, width, height)
+            .expect("gpu two-pass seed");
+        let t_gpu_driven = Instant::now();
+        let (_gpu_frame, gpu_driven_stats) = renderer
+            .render_gpu_driven_two_pass(&v0, &cfg, VisDebugMode::Shaded, width, height)
+            .expect("gpu two-pass warm");
+        let gpu_driven_ms = t_gpu_driven.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            gpu_driven_stats.hw_clusters + gpu_driven_stats.sw_clusters > 0,
+            "render_gpu_driven_two_pass produced empty cut (stats={gpu_driven_stats:?})"
+        );
         println!(
-            "visbuffer_bench: ok source_tris={} active_tris={} voxel_bricks={} frames={} p95_ms={:.3} hiz_build_ms={:.3} gpu_cut_ms={:.3} hiz_cull=vis:{}/frustum:{}/occ:{} backend={}",
+            "visbuffer_bench: ok source_tris={} active_tris={} voxel_bricks={} frames={} p95_ms={:.3} hiz_build_ms={:.3} gpu_cut_ms={:.3} gpu_driven_ms={:.3} hiz_cull=vis:{}/frustum:{}/occ:{} backend={}",
             dag.source_tri_count,
             avg_active_tris,
             avg_voxel_bricks,
@@ -227,6 +240,7 @@ fn main() {
             p95_ms,
             hiz_build_ms,
             gpu_cut_ms,
+            gpu_driven_ms,
             cull_stats.visible_clusters,
             cull_stats.frustum_culled,
             cull_stats.hiz_culled,
