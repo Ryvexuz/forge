@@ -85,6 +85,13 @@ impl GpuTileCompositor {
             compatible_surface: None,
             force_fallback_adapter: false,
         }))
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+            }))
+        })
         .ok_or_else(|| "no wgpu adapter available".to_owned())?;
 
         let info = adapter.get_info();
