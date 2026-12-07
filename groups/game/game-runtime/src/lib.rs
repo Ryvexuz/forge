@@ -1,5 +1,8 @@
 //! Fixed-timestep game runtime, A* navgrid, delta replication, and portable bundle packager (Node 4.1).
 
+pub mod play;
+pub mod win32_game;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 

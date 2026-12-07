@@ -1,0 +1,1978 @@
+//! Playable 3D third-person runner integrated with `GameRuntime` ECS, `NavGrid` A* patrol drones,
+//! `AssetDb` / `LiveDocument` asset tracking, and `adaptive-geom` Cluster DAG + Voxel GI rendering.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use adaptive_geom::{
+    CameraView, ClusterDag, CutConfig, CutSelection, SourceMesh, VoxelBrickLod, VoxelGiGrid,
+};
+use asset_db::{AssetId, AssetKind, fnv1a_64};
+use live_link::LiveDocument;
+
+use crate::GameRuntime;
+use crate::NavGrid;
+use crate::win32_game::{InputState, Placement, Win32GameWindow};
+
+pub const GAME_WIDTH: usize = 1280;
+pub const GAME_HEIGHT: usize = 720;
+pub const FIXED_DT: f32 = 1.0 / 60.0;
+
+const TERRAIN_GRID_N: usize = 64;
+const TERRAIN_WORLD_SIZE: f32 = 96.0;
+const TERRAIN_HEIGHT_SCALE: f32 = 10.0;
+const WORLD_HALF: f32 = TERRAIN_WORLD_SIZE * 0.5;
+const NAV_SIZE: usize = 32;
+const NAV_CELL_M: f64 = (TERRAIN_WORLD_SIZE as f64) / (NAV_SIZE as f64);
+const CRYSTAL_COLLECT_RADIUS: f32 = 2.4;
+const PLAYER_GRAVITY: f32 = -22.0;
+const PLAYER_WALK_SPEED: f32 = 12.0;
+const PLAYER_SPRINT_SPEED: f32 = 19.0;
+const PLAYER_JUMP_VEL: f32 = 9.8;
+
+#[derive(Clone, Debug)]
+pub struct CrystalNode {
+    pub id: usize,
+    pub entity_id: u64,
+    pub pos: [f32; 3],
+    pub collected: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PatrolDrone {
+    pub id: usize,
+    pub entity_id: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub yaw: f32,
+    pub speed: f32,
+    pub waypoints: Vec<(usize, usize)>,
+    pub wp_idx: usize,
+    pub path: Vec<(usize, usize)>,
+    pub path_cursor: usize,
+    pub steps_taken: u64,
+    pub dist_moved: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct GameSmokeReport {
+    pub frames: usize,
+    pub score: usize,
+    pub total_crystals: usize,
+    pub health: i32,
+    pub dist_moved: f32,
+    pub distinct_hashes: usize,
+    pub adaptive_tris: usize,
+    pub voxel_bricks: usize,
+    pub drone_steps: u64,
+    pub drones_moved: usize,
+    pub asset_count: usize,
+    pub core_copies: usize,
+    pub window_backend: &'static str,
+}
+
+pub struct PlayableGame {
+    pub world: GameRuntime,
+    pub live_doc: LiveDocument,
+    pub asset_ids: BTreeMap<String, AssetId>,
+    pub asset_count: usize,
+    pub core_copies: usize,
+
+    pub dag: ClusterDag,
+    pub gi_grid: VoxelGiGrid,
+    pub cut_config: CutConfig,
+    pub last_cut: CutSelection,
+    terrain_heights: Vec<f32>,
+
+    pub player_entity_id: u64,
+    pub player_pos: [f32; 3],
+    pub player_vel: [f32; 3],
+    pub player_yaw: f32,
+    pub cam_yaw: f32,
+    pub cam_pitch: f32,
+    pub cam_eye: [f32; 3],
+    pub grounded: bool,
+    pub health: i32,
+    pub invuln_timer: f32,
+    pub dist_moved: f32,
+    pub elapsed_secs: f32,
+    pub run_phase: f32,
+
+    pub crystals: Vec<CrystalNode>,
+    pub drones: Vec<PatrolDrone>,
+    pub corrupt_mode: bool,
+
+    depth_buf: Vec<f32>,
+}
+
+impl Default for PlayableGame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayableGame {
+    pub fn new() -> Self {
+        Self::with_corrupt(false)
+    }
+
+    pub fn with_corrupt(corrupt_mode: bool) -> Self {
+        let terrain = SourceMesh::terrain_grid(
+            TERRAIN_GRID_N,
+            TERRAIN_GRID_N,
+            TERRAIN_WORLD_SIZE,
+            TERRAIN_HEIGHT_SCALE,
+        );
+        let canopy = SourceMesh::canopy_forest(20, 77);
+        let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
+
+        let dag = ClusterDag::build_multi(&[&terrain, &canopy]);
+        let mut gi_grid = VoxelGiGrid::new(26, 10, 26, [-52.0, -2.0, -52.0], 4.0);
+        if let Some(level0) = dag.levels.first() {
+            let leaf_bricks: Vec<VoxelBrickLod> = level0
+                .cluster_ids
+                .iter()
+                .filter_map(|&cid| {
+                    dag.clusters[cid]
+                        .voxel_brick_idx
+                        .map(|bi| dag.voxels[bi].clone())
+                })
+                .collect();
+            gi_grid.inject_bricks(&leaf_bricks);
+            gi_grid.propagate_sun_sky_bounce(
+                [0.45, 0.85, 0.30],
+                [2.4, 2.25, 1.95],
+                [0.45, 0.65, 0.95],
+                2,
+            );
+        }
+
+        let cut_config = CutConfig {
+            target_err_px: 1.5,
+            sw_threshold_px: 8.0,
+            voxel_crossover_px: 1.8,
+            subpixel_cull_px: 0.45,
+        };
+
+        let mut live_doc = LiveDocument::new();
+        let mut asset_ids = BTreeMap::new();
+        let asset_specs = [
+            ("terrain/alpine_64x64.mesh", AssetKind::Mesh, b"terrain_64x64".as_slice()),
+            ("foliage/canopy_forest.mesh", AssetKind::Mesh, b"canopy_20_77".as_slice()),
+            ("actors/runner.mesh", AssetKind::Mesh, b"runner_rig_v1".as_slice()),
+            ("actors/crystal.mesh", AssetKind::Mesh, b"crystal_oct_v1".as_slice()),
+            ("actors/patrol_drone.mesh", AssetKind::Mesh, b"drone_mk2_v1".as_slice()),
+            ("materials/runner_armor.mat", AssetKind::Material, b"cobalt_pbr".as_slice()),
+        ];
+        for (uri, kind, payload) in asset_specs {
+            let aid = live_doc
+                .db
+                .upsert(uri, kind, payload.to_vec(), BTreeMap::new());
+            asset_ids.insert(uri.to_string(), aid);
+        }
+        let asset_count = asset_ids.len();
+
+        let mut game = Self {
+            world: GameRuntime::new(NavGrid::new(NAV_SIZE, NAV_SIZE, NAV_CELL_M)),
+            live_doc,
+            asset_ids,
+            asset_count,
+            core_copies: 0,
+            dag,
+            gi_grid,
+            cut_config,
+            last_cut: CutSelection::default(),
+            terrain_heights,
+            player_entity_id: 0,
+            player_pos: [0.0; 3],
+            player_vel: [0.0; 3],
+            player_yaw: 0.0,
+            cam_yaw: 0.0,
+            cam_pitch: 0.24,
+            cam_eye: [0.0, 10.0, 10.0],
+            grounded: true,
+            health: 100,
+            invuln_timer: 0.0,
+            dist_moved: 0.0,
+            elapsed_secs: 0.0,
+            run_phase: 0.0,
+            crystals: Vec::new(),
+            drones: Vec::new(),
+            corrupt_mode,
+            depth_buf: vec![0.0; GAME_WIDTH * GAME_HEIGHT],
+        };
+        game.reset();
+        game
+    }
+
+    pub fn reset(&mut self) {
+        let mut nav = NavGrid::new(NAV_SIZE, NAV_SIZE, NAV_CELL_M);
+        for r in 0..NAV_SIZE {
+            for c in 0..NAV_SIZE {
+                let [wx, wz] = cell_to_world(c, r);
+                let h = self.terrain_height_at(wx, wz);
+                let n = self.terrain_normal_at(wx, wz);
+                if h > 8.0 || n[1] < 0.85 {
+                    nav.set_blocked(c, r, true);
+                }
+            }
+        }
+
+        let crystal_xz: [[f32; 2]; 8] = [
+            [5.2, 3.6],
+            [16.0, 11.5],
+            [-14.5, 15.0],
+            [24.0, -9.5],
+            [-21.5, -13.5],
+            [6.5, -26.5],
+            [-30.0, 3.5],
+            [31.5, 22.0],
+        ];
+
+        let drone_loops: [[(usize, usize); 4]; 4] = [
+            [(11, 19), (14, 24), (9, 25), (8, 20)],
+            [(21, 11), (25, 14), (24, 9), (20, 10)],
+            [(10, 9), (14, 10), (13, 6), (8, 7)],
+            [(21, 20), (26, 22), (24, 26), (19, 24)],
+        ];
+
+        // Keep spawn, crystal cells, and drone patrol vertices passable.
+        let spawn_cell = world_to_cell(0.0, 0.0);
+        unblock_pad(&mut nav, spawn_cell);
+        for &[cx, cz] in &crystal_xz {
+            unblock_pad(&mut nav, world_to_cell(cx, cz));
+        }
+        for loop_wps in &drone_loops {
+            for &wp in loop_wps {
+                unblock_pad(&mut nav, wp);
+            }
+        }
+        // Guarantee every drone patrol loop leg has a valid A* path (carving only if a ridge blocks it).
+        for loop_wps in &drone_loops {
+            for i in 0..loop_wps.len() {
+                let a = loop_wps[i];
+                let b = loop_wps[(i + 1) % loop_wps.len()];
+                if nav.astar_path(a, b).is_none() {
+                    carve_corridor(&mut nav, a, b);
+                }
+            }
+        }
+
+        self.world = GameRuntime::new(nav);
+        self.world
+            .bind_live_document(&mut self.live_doc, "broadsword-game");
+
+        let runner_aid = self.asset_ids.get("actors/runner.mesh").copied();
+        let crystal_aid = self.asset_ids.get("actors/crystal.mesh").copied();
+        let drone_aid = self.asset_ids.get("actors/patrol_drone.mesh").copied();
+
+        let start_y = self.terrain_height_at(0.0, 0.0);
+        self.player_pos = [0.0, start_y, 0.0];
+        self.player_vel = [0.0, 0.0, 0.0];
+        let first_dx = crystal_xz[0][0];
+        let first_dz = crystal_xz[0][1];
+        let initial_yaw = first_dx.atan2(-first_dz);
+        self.player_yaw = initial_yaw;
+        self.cam_yaw = initial_yaw;
+        self.cam_pitch = 0.24;
+        self.grounded = true;
+        self.health = 100;
+        self.invuln_timer = 0.0;
+        self.dist_moved = 0.0;
+        self.elapsed_secs = 0.0;
+        self.run_phase = 0.0;
+
+        self.player_entity_id = self.world.spawn_entity(
+            "runner_player",
+            [0.0, start_y as f64, 0.0],
+            [0.0; 3],
+            75.0,
+            0.1,
+            runner_aid,
+        );
+
+        self.crystals.clear();
+        for (idx, &[cx, cz]) in crystal_xz.iter().enumerate() {
+            let cy = self.terrain_height_at(cx, cz) + 1.05;
+            let eid = self.world.spawn_entity(
+                format!("crystal_{idx}"),
+                [cx as f64, cy as f64, cz as f64],
+                [0.0; 3],
+                1_000_000.0,
+                0.0,
+                crystal_aid,
+            );
+            self.crystals.push(CrystalNode {
+                id: idx,
+                entity_id: eid,
+                pos: [cx, cy, cz],
+                collected: false,
+            });
+        }
+
+        self.drones.clear();
+        let speeds = [5.6_f32, 6.2, 5.9, 6.5];
+        for (idx, loop_wps) in drone_loops.iter().enumerate() {
+            let start_cell = loop_wps[0];
+            let [dx, dz] = cell_to_world(start_cell.0, start_cell.1);
+            let dy = self.terrain_height_at(dx, dz) + 1.35;
+            let eid = self.world.spawn_entity(
+                format!("patrol_drone_{idx}"),
+                [dx as f64, dy as f64, dz as f64],
+                [0.0; 3],
+                1_000_000.0,
+                0.2,
+                drone_aid,
+            );
+            let goal = loop_wps[1];
+            let path = self.world.nav.astar_path(start_cell, goal).unwrap_or_default();
+            let path_cursor = usize::from(path.len() > 1);
+            self.drones.push(PatrolDrone {
+                id: idx,
+                entity_id: eid,
+                pos: [dx, dy, dz],
+                vel: [0.0; 3],
+                yaw: 0.0,
+                speed: speeds[idx],
+                waypoints: loop_wps.to_vec(),
+                wp_idx: 1,
+                path,
+                path_cursor,
+                steps_taken: 0,
+                dist_moved: 0.0,
+            });
+        }
+
+        self.world.sync_live_assets(&mut self.live_doc);
+        let (eye, _) = self.desired_camera();
+        self.cam_eye = eye;
+        let view = self.camera_view(GAME_WIDTH, GAME_HEIGHT);
+        self.last_cut = self.dag.select_cut(&view, &self.cut_config);
+    }
+
+    pub fn score(&self) -> usize {
+        self.crystals.iter().filter(|c| c.collected).count()
+    }
+
+    pub fn total_drone_steps(&self) -> u64 {
+        self.drones.iter().map(|d| d.steps_taken).sum()
+    }
+
+    pub fn drones_moved_count(&self) -> usize {
+        self.drones.iter().filter(|d| d.dist_moved > 0.25).count()
+    }
+
+    /// Exact barycentric heightfield lookup matching `SourceMesh::terrain_grid(64, 64, 96.0, 10.0)`.
+    pub fn terrain_height_at(&self, x: f32, z: f32) -> f32 {
+        let vx = TERRAIN_GRID_N + 1;
+        let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
+        let fx = ((x + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
+        let fz = ((z + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
+        let ix = (fx.floor() as usize).min(TERRAIN_GRID_N - 1);
+        let iz = (fz.floor() as usize).min(TERRAIN_GRID_N - 1);
+        let tx = fx - ix as f32;
+        let tz = fz - iz as f32;
+
+        let i00 = iz * vx + ix;
+        let i10 = i00 + 1;
+        let i01 = (iz + 1) * vx + ix;
+        let i11 = i01 + 1;
+
+        let h00 = self.terrain_heights[i00];
+        let h10 = self.terrain_heights[i10];
+        let h01 = self.terrain_heights[i01];
+        let h11 = self.terrain_heights[i11];
+
+        // `terrain_grid` splits quad into [i00, i01, i10] (tx + tz <= 1) and [i10, i01, i11].
+        if tx + tz <= 1.0 {
+            h00 + tx * (h10 - h00) + tz * (h01 - h00)
+        } else {
+            h11 + (1.0 - tx) * (h01 - h11) + (1.0 - tz) * (h10 - h11)
+        }
+    }
+
+    pub fn terrain_normal_at(&self, x: f32, z: f32) -> [f32; 3] {
+        let eps = 0.6;
+        let hl = self.terrain_height_at(x - eps, z);
+        let hr = self.terrain_height_at(x + eps, z);
+        let hd = self.terrain_height_at(x, z - eps);
+        let hu = self.terrain_height_at(x, z + eps);
+        norm3([hl - hr, 2.0 * eps, hd - hu], [0.0, 1.0, 0.0])
+    }
+
+    /// Generates real player movement input steering toward the nearest uncollected crystal.
+    pub fn autoplay_input(&self) -> InputState {
+        let mut input = InputState {
+            sprint: true,
+            ..InputState::default()
+        };
+        let target = self
+            .crystals
+            .iter()
+            .filter(|c| !c.collected)
+            .min_by(|a, b| {
+                let da = dist_xz_sq(self.player_pos, a.pos);
+                let db = dist_xz_sq(self.player_pos, b.pos);
+                da.total_cmp(&db)
+            });
+        let Some(crystal) = target else {
+            return input;
+        };
+        let dx = crystal.pos[0] - self.player_pos[0];
+        let dz = crystal.pos[2] - self.player_pos[2];
+        let len = (dx * dx + dz * dz).sqrt();
+        if len < 0.05 {
+            return input;
+        }
+        let dir_x = dx / len;
+        let dir_z = dz / len;
+
+        // Project world desired direction onto camera forward / right axes.
+        let (sy, cy) = self.cam_yaw.sin_cos();
+        let fwd = [sy, -cy];
+        let right = [cy, sy];
+        let f_dot = dir_x * fwd[0] + dir_z * fwd[1];
+        let r_dot = dir_x * right[0] + dir_z * right[1];
+
+        input.forward = f_dot > 0.25;
+        input.backward = f_dot < -0.25;
+        input.right = r_dot > 0.25;
+        input.left = r_dot < -0.25;
+
+        // Jump when climbing steep uphill terrain.
+        if self.grounded {
+            let ahead_y = self.terrain_height_at(
+                self.player_pos[0] + dir_x * 1.4,
+                self.player_pos[2] + dir_z * 1.4,
+            );
+            if ahead_y - self.player_pos[1] > 0.45 {
+                input.jump = true;
+            }
+        }
+        input
+    }
+
+    pub fn step(&mut self, input: &InputState, dt: f32) {
+        if input.reset_pressed {
+            self.reset();
+            return;
+        }
+        self.elapsed_secs += dt;
+        if self.invuln_timer > 0.0 {
+            self.invuln_timer = (self.invuln_timer - dt).max(0.0);
+        }
+
+        // Camera controls
+        if input.cam_left {
+            self.cam_yaw -= 1.8 * dt;
+        }
+        if input.cam_right {
+            self.cam_yaw += 1.8 * dt;
+        }
+        self.cam_yaw += input.mouse_dx;
+        self.cam_pitch = (self.cam_pitch + input.mouse_dy).clamp(-0.10, 0.72);
+
+        // Player movement relative to camera yaw
+        let (sy, cy) = self.cam_yaw.sin_cos();
+        let cam_fwd = [sy, -cy];
+        let cam_right = [cy, sy];
+
+        let mut move_x = 0.0_f32;
+        let mut move_z = 0.0_f32;
+        if input.forward {
+            move_x += cam_fwd[0];
+            move_z += cam_fwd[1];
+        }
+        if input.backward {
+            move_x -= cam_fwd[0];
+            move_z -= cam_fwd[1];
+        }
+        if input.right {
+            move_x += cam_right[0];
+            move_z += cam_right[1];
+        }
+        if input.left {
+            move_x -= cam_right[0];
+            move_z -= cam_right[1];
+        }
+
+        let move_len = (move_x * move_x + move_z * move_z).sqrt();
+        let max_speed = if input.sprint {
+            PLAYER_SPRINT_SPEED
+        } else {
+            PLAYER_WALK_SPEED
+        };
+        if move_len > 1e-4 && self.health > 0 {
+            let nx = move_x / move_len;
+            let nz = move_z / move_len;
+            let blend = (14.0 * dt).min(1.0);
+            self.player_vel[0] += (nx * max_speed - self.player_vel[0]) * blend;
+            self.player_vel[2] += (nz * max_speed - self.player_vel[2]) * blend;
+            let target_yaw = nx.atan2(-nz);
+            self.player_yaw = lerp_angle(self.player_yaw, target_yaw, (12.0 * dt).min(1.0));
+        } else {
+            let damp = (-12.0 * dt).exp();
+            self.player_vel[0] *= damp;
+            self.player_vel[2] *= damp;
+        }
+
+        if input.jump && self.grounded && self.health > 0 {
+            self.player_vel[1] = PLAYER_JUMP_VEL;
+            self.grounded = false;
+        }
+
+        // Advance `GameRuntime` ECS fixed timestep and apply player terrain grounding.
+        self.world.step_fixed(f64::from(dt));
+
+        let prev_x = self.player_pos[0];
+        let prev_z = self.player_pos[2];
+
+        self.player_vel[1] += PLAYER_GRAVITY * dt;
+        self.player_pos[0] = (self.player_pos[0] + self.player_vel[0] * dt)
+            .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+        self.player_pos[1] += self.player_vel[1] * dt;
+        self.player_pos[2] = (self.player_pos[2] + self.player_vel[2] * dt)
+            .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+
+        let ground_y = self.terrain_height_at(self.player_pos[0], self.player_pos[2]);
+        if self.player_pos[1] <= ground_y {
+            self.player_pos[1] = ground_y;
+            if self.player_vel[1] < 0.0 {
+                self.player_vel[1] = 0.0;
+            }
+            self.grounded = true;
+        } else if self.player_pos[1] - ground_y > 0.18 {
+            self.grounded = false;
+        }
+
+        let step_dx = self.player_pos[0] - prev_x;
+        let step_dz = self.player_pos[2] - prev_z;
+        let step_horiz = (step_dx * step_dx + step_dz * step_dz).sqrt();
+        self.dist_moved += step_horiz;
+        let horiz_speed = (self.player_vel[0].powi(2) + self.player_vel[2].powi(2)).sqrt();
+        if self.grounded && horiz_speed > 0.5 {
+            self.run_phase += horiz_speed * dt * 1.15;
+        }
+
+        if let Some(ent) = self.world.entities.get_mut(&self.player_entity_id) {
+            ent.pos = [
+                self.player_pos[0] as f64,
+                self.player_pos[1] as f64,
+                self.player_pos[2] as f64,
+            ];
+            ent.vel = [
+                self.player_vel[0] as f64,
+                self.player_vel[1] as f64,
+                self.player_vel[2] as f64,
+            ];
+        }
+
+        // Collect crystals
+        for crystal in &mut self.crystals {
+            if !crystal.collected {
+                let d2 = dist3_sq(self.player_pos, crystal.pos);
+                if d2 <= CRYSTAL_COLLECT_RADIUS * CRYSTAL_COLLECT_RADIUS {
+                    crystal.collected = true;
+                }
+            }
+        }
+
+        // Update A* patrol drones
+        self.step_drones(dt);
+
+        // Smooth chase camera eye
+        let (desired_eye, _) = self.desired_camera();
+        let cam_blend = (10.0 * dt).min(1.0);
+        for k in 0..3 {
+            self.cam_eye[k] += (desired_eye[k] - self.cam_eye[k]) * cam_blend;
+        }
+        let cam_ground = self.terrain_height_at(self.cam_eye[0], self.cam_eye[2]) + 1.2;
+        if self.cam_eye[1] < cam_ground {
+            self.cam_eye[1] = cam_ground;
+        }
+    }
+
+    fn step_drones(&mut self, dt: f32) {
+        let player_pos = self.player_pos;
+        let player_cell = world_to_cell(player_pos[0], player_pos[2]);
+
+        for i in 0..self.drones.len() {
+            let drone_pos = self.drones[i].pos;
+            let dist_to_player = dist_xz_sq(drone_pos, player_pos).sqrt();
+
+            // Recompute A* path when exhausted or when chasing nearby player
+            let need_new_path = self.drones[i].path.is_empty()
+                || self.drones[i].path_cursor >= self.drones[i].path.len();
+            if need_new_path {
+                let cur_cell = world_to_cell(drone_pos[0], drone_pos[2]);
+                let wp_idx = self.drones[i].wp_idx;
+                let goal = if dist_to_player < 13.0 && self.health > 0 {
+                    player_cell
+                } else {
+                    self.drones[i].waypoints[wp_idx]
+                };
+                if let Some(new_path) = self.world.nav.astar_path(cur_cell, goal) {
+                    let cursor = usize::from(new_path.len() > 1);
+                    self.drones[i].path = new_path;
+                    self.drones[i].path_cursor = cursor;
+                } else {
+                    // Advance patrol waypoint if player cell happened to be temporarily unreachable
+                    self.drones[i].wp_idx = (wp_idx + 1) % self.drones[i].waypoints.len();
+                }
+            }
+
+            let target_cell = if self.drones[i].path_cursor < self.drones[i].path.len() {
+                self.drones[i].path[self.drones[i].path_cursor]
+            } else {
+                self.drones[i].waypoints[self.drones[i].wp_idx]
+            };
+            let [tx, tz] = cell_to_world(target_cell.0, target_cell.1);
+            let dx = tx - self.drones[i].pos[0];
+            let dz = tz - self.drones[i].pos[2];
+            let d = (dx * dx + dz * dz).sqrt();
+            let speed = self.drones[i].speed;
+
+            if d < 0.75 {
+                self.drones[i].path_cursor += 1;
+                self.drones[i].steps_taken += 1;
+                if self.drones[i].path_cursor >= self.drones[i].path.len() {
+                    self.drones[i].wp_idx =
+                        (self.drones[i].wp_idx + 1) % self.drones[i].waypoints.len();
+                }
+            } else {
+                let vx = (dx / d) * speed;
+                let vz = (dz / d) * speed;
+                let step = (speed * dt).min(d);
+                let nx = self.drones[i].pos[0] + (dx / d) * step;
+                let nz = self.drones[i].pos[2] + (dz / d) * step;
+                let ny = self.terrain_height_at(nx, nz) + 1.35;
+                self.drones[i].pos = [nx, ny, nz];
+                self.drones[i].vel = [vx, 0.0, vz];
+                self.drones[i].yaw = (dx / d).atan2(-(dz / d));
+                self.drones[i].dist_moved += step;
+                self.drones[i].steps_taken += 1;
+            }
+
+            let eid = self.drones[i].entity_id;
+            let p = self.drones[i].pos;
+            let v = self.drones[i].vel;
+            if let Some(ent) = self.world.entities.get_mut(&eid) {
+                ent.pos = [p[0] as f64, p[1] as f64, p[2] as f64];
+                ent.vel = [v[0] as f64, v[1] as f64, v[2] as f64];
+            }
+
+            // Player collision check
+            if self.invuln_timer <= 0.0 && self.health > 0 {
+                let pdist2 = dist3_sq(self.player_pos, self.drones[i].pos);
+                if pdist2 < 1.55 * 1.55 {
+                    self.health = (self.health - 15).max(0);
+                    self.invuln_timer = 1.2;
+                }
+            }
+        }
+    }
+
+    fn desired_camera(&self) -> ([f32; 3], [f32; 3]) {
+        let target = [
+            self.player_pos[0],
+            self.player_pos[1] + 1.55,
+            self.player_pos[2],
+        ];
+        let cam_dist = 9.2_f32;
+        let (sy, cy) = self.cam_yaw.sin_cos();
+        let (sp, cp) = self.cam_pitch.sin_cos();
+        let eye = [
+            target[0] - sy * cp * cam_dist,
+            target[1] + sp * cam_dist + 1.8,
+            target[2] + cy * cp * cam_dist,
+        ];
+        (eye, target)
+    }
+
+    pub fn camera_view(&self, w: usize, h: usize) -> CameraView {
+        let target = [
+            self.player_pos[0],
+            self.player_pos[1] + 1.55,
+            self.player_pos[2],
+        ];
+        let forward = norm3(
+            [
+                target[0] - self.cam_eye[0],
+                target[1] - self.cam_eye[1],
+                target[2] - self.cam_eye[2],
+            ],
+            [0.0, -0.2, -1.0],
+        );
+        CameraView {
+            eye: self.cam_eye,
+            forward,
+            fov_y_rad: 60.0_f32.to_radians(),
+            viewport_w: w.max(1) as u32,
+            viewport_h: h.max(1) as u32,
+            enable_frustum: true,
+            enable_backface: false,
+        }
+    }
+
+    /// Z-buffered BGRA8 software renderer drawing sky, adaptive ClusterDag + VoxelGiGrid terrain/canopy,
+    /// far-field VoxelBrickLod cubes, crystals, A* patrol drones, runner avatar, shadows, and 5x7 HUD.
+    pub fn render_frame(&mut self, buf: &mut [u8], w: usize, h: usize) {
+        if w == 0 || h == 0 || buf.len() < w * h * 4 {
+            return;
+        }
+        if self.depth_buf.len() != w * h {
+            self.depth_buf.resize(w * h, 0.0);
+        }
+        self.depth_buf.fill(0.0);
+
+        let view = self.camera_view(w, h);
+        self.last_cut = self.dag.select_cut(&view, &self.cut_config);
+        let cam = CamBasis::from_camera(&view, w, h);
+        let sun_dir = norm3([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]);
+
+        // 1. Sky gradient + sun glow
+        render_sky(buf, w, h, &cam, sun_dir);
+
+        // 2. Adaptive ClusterDag triangles (HW + SW cuts) lit with sun + VoxelGiGrid indirect irradiance
+        let mut proj_verts: Vec<[f32; 3]> = Vec::with_capacity(128);
+        let mut vert_cols: Vec<[f32; 3]> = Vec::with_capacity(128);
+        for &cid in self
+            .last_cut
+            .hw_clusters
+            .iter()
+            .chain(self.last_cut.sw_clusters.iter())
+        {
+            let c = &self.dag.clusters[cid];
+            proj_verts.clear();
+            vert_cols.clear();
+            for vi in 0..c.verts_q.len() {
+                let pos = c.decode_vertex_pos(vi);
+                let norm = c.decode_vertex_normal(vi);
+                let albedo = c.colors.get(vi).copied().unwrap_or([0.5, 0.5, 0.5]);
+                let lit = shade_world_vertex(pos, norm, albedo, c.is_foliage, &self.gi_grid, sun_dir, cam.eye);
+                proj_verts.push(pos);
+                vert_cols.push(lit);
+            }
+            for &[ia, ib, ic] in &c.tris {
+                let (a, b, d) = (ia as usize, ib as usize, ic as usize);
+                draw_world_triangle(
+                    buf,
+                    &mut self.depth_buf,
+                    w,
+                    h,
+                    &cam,
+                    [proj_verts[a], proj_verts[b], proj_verts[d]],
+                    [vert_cols[a], vert_cols[b], vert_cols[d]],
+                );
+            }
+        }
+
+        // 3. Far-field VoxelBrickLod cubes
+        for &bi in &self.last_cut.voxel_bricks {
+            if let Some(brick) = self.dag.voxels.get(bi) {
+                let r = brick.half_extent * 0.96;
+                if r > 1e-3 {
+                    let irr = self.gi_grid.sample_irradiance(brick.center, brick.mean_normal);
+                    let col = [
+                        (brick.mean_albedo[0] * (0.65 + irr[0] * 0.35)).clamp(0.0, 1.0),
+                        (brick.mean_albedo[1] * (0.65 + irr[1] * 0.35)).clamp(0.0, 1.0),
+                        (brick.mean_albedo[2] * (0.65 + irr[2] * 0.35)).clamp(0.0, 1.0),
+                    ];
+                    draw_box(
+                        buf,
+                        &mut self.depth_buf,
+                        w,
+                        h,
+                        &cam,
+                        brick.center,
+                        [r, r, r],
+                        0.0,
+                        col,
+                        sun_dir,
+                    );
+                }
+            }
+        }
+
+        // 4. Shadow discs under player, crystals, and drones
+        let player_ground = self.terrain_height_at(self.player_pos[0], self.player_pos[2]);
+        let player_height_above = (self.player_pos[1] - player_ground).max(0.0);
+        let p_shadow_r = (0.72 - player_height_above * 0.08).clamp(0.28, 0.72);
+        draw_shadow_disc(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            &cam,
+            [self.player_pos[0], player_ground + 0.06, self.player_pos[2]],
+            p_shadow_r,
+        );
+
+        for crystal in &self.crystals {
+            if !crystal.collected {
+                let gy = self.terrain_height_at(crystal.pos[0], crystal.pos[2]);
+                draw_shadow_disc(
+                    buf,
+                    &mut self.depth_buf,
+                    w,
+                    h,
+                    &cam,
+                    [crystal.pos[0], gy + 0.06, crystal.pos[2]],
+                    0.58,
+                );
+            }
+        }
+        for drone in &self.drones {
+            let gy = self.terrain_height_at(drone.pos[0], drone.pos[2]);
+            draw_shadow_disc(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                &cam,
+                [drone.pos[0], gy + 0.06, drone.pos[2]],
+                0.78,
+            );
+        }
+
+        // 5. Glowing spinning octahedron crystals
+        for crystal in &self.crystals {
+            if !crystal.collected {
+                let bob = (self.elapsed_secs * 3.1 + crystal.id as f32 * 0.9).sin() * 0.22;
+                let spin = self.elapsed_secs * 2.4 + crystal.id as f32 * 0.7;
+                let center = [crystal.pos[0], crystal.pos[1] + bob, crystal.pos[2]];
+                draw_octahedron(
+                    buf,
+                    &mut self.depth_buf,
+                    w,
+                    h,
+                    &cam,
+                    center,
+                    0.62,
+                    1.05,
+                    spin,
+                    [0.24, 0.92, 1.0],
+                    [0.95, 0.98, 0.55],
+                    sun_dir,
+                );
+                // Vertical beacon spire
+                draw_octahedron(
+                    buf,
+                    &mut self.depth_buf,
+                    w,
+                    h,
+                    &cam,
+                    [center[0], center[1] + 1.8, center[2]],
+                    0.16,
+                    0.75,
+                    -spin * 1.5,
+                    [0.40, 0.96, 1.0],
+                    [0.95, 1.0, 0.85],
+                    sun_dir,
+                );
+            }
+        }
+
+        // 6. Armored A* patrol drones + A* target glow
+        for drone in &self.drones {
+            let hover = (self.elapsed_secs * 4.2 + drone.id as f32 * 1.4).sin() * 0.12;
+            let dc = [drone.pos[0], drone.pos[1] + hover, drone.pos[2]];
+            // Armored main hull
+            draw_box(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                &cam,
+                dc,
+                [0.65, 0.30, 0.72],
+                drone.yaw,
+                [0.22, 0.25, 0.30],
+                sun_dir,
+            );
+            // Side wing fins
+            let (sy, cy) = drone.yaw.sin_cos();
+            let wing_off = [cy * 0.82, 0.0, sy * 0.82];
+            draw_box(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                &cam,
+                [dc[0] + wing_off[0], dc[1] + 0.05, dc[2] + wing_off[2]],
+                [0.28, 0.08, 0.42],
+                drone.yaw,
+                [0.68, 0.20, 0.22],
+                sun_dir,
+            );
+            draw_box(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                &cam,
+                [dc[0] - wing_off[0], dc[1] + 0.05, dc[2] - wing_off[2]],
+                [0.28, 0.08, 0.42],
+                drone.yaw,
+                [0.68, 0.20, 0.22],
+                sun_dir,
+            );
+            // Glowing sensor eye
+            let eye_c = [dc[0] + sy * 0.62, dc[1] + 0.04, dc[2] - cy * 0.62];
+            draw_octahedron(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                &cam,
+                eye_c,
+                0.24,
+                0.22,
+                self.elapsed_secs * 3.0,
+                [1.0, 0.28, 0.18],
+                [1.0, 0.72, 0.35],
+                sun_dir,
+            );
+
+            // A* target waypoint glow marker
+            if let Some(&(tc, tr)) = drone.path.get(drone.path_cursor) {
+                let [wx, wz] = cell_to_world(tc, tr);
+                let wy = self.terrain_height_at(wx, wz) + 0.45;
+                draw_octahedron(
+                    buf,
+                    &mut self.depth_buf,
+                    w,
+                    h,
+                    &cam,
+                    [wx, wy, wz],
+                    0.24,
+                    0.35,
+                    self.elapsed_secs * 4.5,
+                    [1.0, 0.42, 0.16],
+                    [1.0, 0.85, 0.35],
+                    sun_dir,
+                );
+            }
+        }
+
+        // 7. Stylized runner avatar
+        self.render_runner_avatar(buf, w, h, &cam, sun_dir);
+
+        // 8. Crisp 5x7 bitmap HUD
+        self.render_hud(buf, w, h);
+    }
+
+    fn render_runner_avatar(
+        &mut self,
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        cam: &CamBasis,
+        sun_dir: [f32; 3],
+    ) {
+        let flash = self.invuln_timer > 0.0 && ((self.elapsed_secs * 18.0) as i32 % 2 == 0);
+        let armor_col = if flash {
+            [1.0, 0.85, 0.35]
+        } else {
+            [0.18, 0.52, 0.94]
+        };
+        let dark_col = [0.16, 0.19, 0.26];
+        let visor_col = [0.28, 0.96, 1.0];
+
+        let p = self.player_pos;
+        let yaw = self.player_yaw;
+        let (sy, cy) = yaw.sin_cos();
+        let stride = if self.grounded {
+            self.run_phase.sin() * 0.28
+        } else {
+            0.22
+        };
+
+        // Legs
+        let leg_r_off = [cy * 0.18 + sy * stride, 0.38, sy * 0.18 - cy * stride];
+        let leg_l_off = [-cy * 0.18 - sy * stride, 0.38, -sy * 0.18 + cy * stride];
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0] + leg_r_off[0], p[1] + leg_r_off[1], p[2] + leg_r_off[2]],
+            [0.13, 0.38, 0.14],
+            yaw,
+            dark_col,
+            sun_dir,
+        );
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0] + leg_l_off[0], p[1] + leg_l_off[1], p[2] + leg_l_off[2]],
+            [0.13, 0.38, 0.14],
+            yaw,
+            dark_col,
+            sun_dir,
+        );
+
+        // Torso
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0], p[1] + 1.02, p[2]],
+            [0.32, 0.36, 0.20],
+            yaw,
+            armor_col,
+            sun_dir,
+        );
+
+        // Backpack thruster
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0] - sy * 0.26, p[1] + 1.05, p[2] + cy * 0.26],
+            [0.20, 0.26, 0.11],
+            yaw,
+            [0.95, 0.52, 0.18],
+            sun_dir,
+        );
+
+        // Arms
+        let arm_r_off = [cy * 0.42 - sy * stride * 0.8, 1.00, sy * 0.42 + cy * stride * 0.8];
+        let arm_l_off = [-cy * 0.42 + sy * stride * 0.8, 1.00, -sy * 0.42 - cy * stride * 0.8];
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0] + arm_r_off[0], p[1] + arm_r_off[1], p[2] + arm_r_off[2]],
+            [0.10, 0.28, 0.11],
+            yaw,
+            armor_col,
+            sun_dir,
+        );
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0] + arm_l_off[0], p[1] + arm_l_off[1], p[2] + arm_l_off[2]],
+            [0.10, 0.28, 0.11],
+            yaw,
+            armor_col,
+            sun_dir,
+        );
+
+        // Helmet & visor
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0], p[1] + 1.58, p[2]],
+            [0.22, 0.22, 0.22],
+            yaw,
+            [0.88, 0.92, 0.98],
+            sun_dir,
+        );
+        draw_box(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [p[0] + sy * 0.16, p[1] + 1.60, p[2] - cy * 0.16],
+            [0.18, 0.08, 0.10],
+            yaw,
+            visor_col,
+            sun_dir,
+        );
+    }
+
+    fn render_hud(&self, buf: &mut [u8], w: usize, h: usize) {
+        let panel_bg = [14_u8, 18, 28, 220];
+        let border = [56_u8, 196, 240, 255];
+        let white = [240_u8, 246, 255, 255];
+        let cyan = [88_u8, 224, 255, 255];
+        let gold = [250_u8, 206, 72, 255];
+
+        // Top-left status card
+        blend_rect(buf, w, h, 16, 14, 304, 108, panel_bg);
+        stroke_rect(buf, w, h, 16, 14, 304, 108, border);
+        draw_text(buf, w, h, 28, 24, 2, "BROADSWORD // RUNNER", cyan);
+
+        let score = self.score();
+        let crystal_txt = format!("CRYSTALS: {}/{}", score, self.crystals.len());
+        draw_text(buf, w, h, 28, 48, 2, &crystal_txt, gold);
+
+        let hp_txt = format!("HP: {:>3}", self.health);
+        let hp_col = if self.health > 50 {
+            [86, 226, 132, 255]
+        } else if self.health > 25 {
+            [248, 192, 64, 255]
+        } else {
+            [245, 76, 76, 255]
+        };
+        draw_text(buf, w, h, 28, 72, 2, &hp_txt, hp_col);
+        // Health bar
+        fill_rect(buf, w, h, 128, 74, 174, 12, [28, 34, 48, 255]);
+        let fill_w = (self.health.clamp(0, 100) * 170) / 100;
+        if fill_w > 0 {
+            fill_rect(buf, w, h, 130, 76, fill_w, 8, hp_col);
+        }
+
+        let mins = (self.elapsed_secs / 60.0).floor() as u32;
+        let secs = self.elapsed_secs % 60.0;
+        let time_txt = format!("TIME: {:02}:{:04.1}", mins, secs);
+        draw_text(buf, w, h, 28, 96, 2, &time_txt, white);
+
+        // Top-right adaptive geometry + AssetDb telemetry pill
+        let geo_txt = format!(
+            "ADAPTIVE CUT TRIS: {}/{} | VOXELS: {} | ASSETS: {} (0 CORE COPIES)",
+            self.last_cut.active_tris,
+            self.dag.source_tri_count,
+            self.last_cut.voxel_bricks.len(),
+            self.asset_count
+        );
+        let pill_w = (geo_txt.len() as i32 * 6 + 24).min(w as i32 - 348);
+        let pill_x = w as i32 - pill_w - 16;
+        blend_rect(buf, w, h, pill_x, 14, pill_w, 32, panel_bg);
+        stroke_rect(buf, w, h, pill_x, 14, pill_w, 32, border);
+        draw_text(buf, w, h, pill_x + 12, 26, 1, &geo_txt, white);
+
+        // Bottom controls legend
+        let ctrl_txt = "WASD:MOVE  SPACE:JUMP  SHIFT:SPRINT  R:RESET  ESC:QUIT";
+        let bar_y = h as i32 - 38;
+        let bar_w = w as i32 - 32;
+        blend_rect(buf, w, h, 16, bar_y, bar_w, 26, panel_bg);
+        stroke_rect(buf, w, h, 16, bar_y, bar_w, 26, [64, 82, 110, 255]);
+        draw_text(buf, w, h, 28, bar_y + 9, 1, ctrl_txt, [206, 220, 240, 255]);
+
+        // Mission Complete banner when all 8/8 crystals are collected
+        if score == self.crystals.len() && !self.crystals.is_empty() {
+            let bw = 420;
+            let bh = 74;
+            let bx = (w as i32 - bw) / 2;
+            let by = 72;
+            blend_rect(buf, w, h, bx, by, bw, bh, [16, 42, 34, 235]);
+            stroke_rect(buf, w, h, bx, by, bw, bh, [92, 242, 162, 255]);
+            draw_text(buf, w, h, bx + 68, by + 16, 3, "MISSION COMPLETE", [112, 252, 174, 255]);
+            draw_text(
+                buf,
+                w,
+                h,
+                bx + 92,
+                by + 48,
+                1,
+                "ALL 8 CRYSTALS RECOVERED - PRESS R TO RESET",
+                white,
+            );
+        } else if self.health <= 0 {
+            let bw = 380;
+            let bh = 68;
+            let bx = (w as i32 - bw) / 2;
+            let by = 72;
+            blend_rect(buf, w, h, bx, by, bw, bh, [48, 16, 20, 235]);
+            stroke_rect(buf, w, h, bx, by, bw, bh, [248, 86, 86, 255]);
+            draw_text(buf, w, h, bx + 84, by + 16, 3, "SIGNAL LOST", [255, 118, 118, 255]);
+            draw_text(buf, w, h, bx + 114, by + 48, 1, "PRESS R TO RESPAWN", white);
+        }
+    }
+}
+
+/// Launches the live visible `1280 x 720` `"Broadsword Game"` interactive desktop window.
+pub fn run_interactive() -> Result<(), String> {
+    let mut win = Win32GameWindow::open("Broadsword Game", GAME_WIDTH, GAME_HEIGHT, Placement::Normal)?;
+    let mut game = PlayableGame::new();
+    let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
+    let mut prev = Instant::now();
+    let mut accum = 0.0_f32;
+
+    while win.is_open() {
+        let mut input = win.pump();
+        if input.close_requested {
+            break;
+        }
+
+        let now = Instant::now();
+        let frame_dt = (now - prev).as_secs_f32().min(0.1);
+        prev = now;
+        accum += frame_dt;
+
+        while accum >= FIXED_DT {
+            game.step(&input, FIXED_DT);
+            input.reset_pressed = false;
+            input.mouse_dx = 0.0;
+            input.mouse_dy = 0.0;
+            accum -= FIXED_DT;
+        }
+
+        game.render_frame(&mut buf, GAME_WIDTH, GAME_HEIGHT);
+        win.present_bgra(&buf, GAME_WIDTH, GAME_HEIGHT)?;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+/// Runs an off-screen Win32 autoplay smoke session for `frames` ticks and verifies gameplay & rendering invariants.
+pub fn run_game_smoke_session(frames: usize, corrupt: bool) -> Result<GameSmokeReport, String> {
+    if frames == 0 {
+        return Err("smoke session requires frames >= 1".to_string());
+    }
+
+    let mut game = PlayableGame::with_corrupt(corrupt);
+    if game.corrupt_mode {
+        // Tamper portable state bundle checksum to verify fail-closed integrity gate.
+        let mut bundle = game.world.pack_portable_bundle();
+        if let Some(first) = bundle.first_mut() {
+            *first ^= 0xFF;
+        }
+        GameRuntime::unpack_portable_bundle(&bundle)
+            .map_err(|e| format!("corrupt simulation rejected cleanly: {e}"))?;
+        return Err("corrupt simulation unexpectedly passed integrity check".to_string());
+    }
+
+    let mut win = Win32GameWindow::open(
+        "Broadsword Game Smoke",
+        GAME_WIDTH,
+        GAME_HEIGHT,
+        Placement::OffScreen,
+    )?;
+    let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
+    let mut hashes = BTreeSet::new();
+
+    for _ in 0..frames {
+        let _ = win.pump();
+        let ai_input = game.autoplay_input();
+        game.step(&ai_input, FIXED_DT);
+        game.render_frame(&mut buf, GAME_WIDTH, GAME_HEIGHT);
+        win.present_bgra(&buf, GAME_WIDTH, GAME_HEIGHT)?;
+        hashes.insert(fnv1a_64(&buf));
+    }
+
+    let score = game.score();
+    let dist_moved = game.dist_moved;
+    let distinct_hashes = hashes.len();
+    let adaptive_tris = game.last_cut.active_tris;
+    let voxel_bricks = game.last_cut.voxel_bricks.len();
+    let drone_steps = game.total_drone_steps();
+    let drones_moved = game.drones_moved_count();
+
+    if dist_moved <= 3.0 {
+        return Err(format!("player dist_moved {dist_moved:.2} <= 3.0"));
+    }
+    if score < 1 {
+        return Err(format!("crystal score {score} < 1"));
+    }
+    if distinct_hashes < 10 {
+        return Err(format!("distinct_hashes {distinct_hashes} < 10"));
+    }
+    if adaptive_tris == 0 {
+        return Err("adaptive_tris == 0".to_string());
+    }
+    if drone_steps == 0 || drones_moved == 0 {
+        return Err(format!(
+            "drones did not move (drone_steps={drone_steps}, drones_moved={drones_moved})"
+        ));
+    }
+    if game.core_copies != 0 {
+        return Err(format!("core_copies {} != 0", game.core_copies));
+    }
+
+    Ok(GameSmokeReport {
+        frames,
+        score,
+        total_crystals: game.crystals.len(),
+        health: game.health,
+        dist_moved,
+        distinct_hashes,
+        adaptive_tris,
+        voxel_bricks,
+        drone_steps,
+        drones_moved,
+        asset_count: game.asset_count,
+        core_copies: game.core_copies,
+        window_backend: "win32",
+    })
+}
+
+fn world_to_cell(x: f32, z: f32) -> (usize, usize) {
+    let c = (((x + WORLD_HALF) / NAV_CELL_M as f32).floor() as isize).clamp(0, NAV_SIZE as isize - 1);
+    let r = (((z + WORLD_HALF) / NAV_CELL_M as f32).floor() as isize).clamp(0, NAV_SIZE as isize - 1);
+    (c as usize, r as usize)
+}
+
+fn cell_to_world(c: usize, r: usize) -> [f32; 2] {
+    let x = -WORLD_HALF + (c as f32 + 0.5) * NAV_CELL_M as f32;
+    let z = -WORLD_HALF + (r as f32 + 0.5) * NAV_CELL_M as f32;
+    [x, z]
+}
+
+fn unblock_pad(nav: &mut NavGrid, center: (usize, usize)) {
+    for dr in -1_isize..=1 {
+        for dc in -1_isize..=1 {
+            let nc = center.0 as isize + dc;
+            let nr = center.1 as isize + dr;
+            if nc >= 0 && nr >= 0 {
+                nav.set_blocked(nc as usize, nr as usize, false);
+            }
+        }
+    }
+}
+
+fn carve_corridor(nav: &mut NavGrid, mut a: (usize, usize), b: (usize, usize)) {
+    nav.set_blocked(a.0, a.1, false);
+    while a != b {
+        if a.0 < b.0 {
+            a.0 += 1;
+        } else if a.0 > b.0 {
+            a.0 -= 1;
+        } else if a.1 < b.1 {
+            a.1 += 1;
+        } else if a.1 > b.1 {
+            a.1 -= 1;
+        }
+        nav.set_blocked(a.0, a.1, false);
+    }
+}
+
+#[inline]
+fn dist_xz_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dz = a[2] - b[2];
+    dx * dx + dz * dz
+}
+
+#[inline]
+fn dist3_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn lerp_angle(from: f32, to: f32, t: f32) -> f32 {
+    let mut diff = (to - from) % std::f32::consts::TAU;
+    if diff > std::f32::consts::PI {
+        diff -= std::f32::consts::TAU;
+    } else if diff < -std::f32::consts::PI {
+        diff += std::f32::consts::TAU;
+    }
+    from + diff * t
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = dot3(v, v);
+    if l2 > 1e-12 {
+        let inv = 1.0 / l2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+struct CamBasis {
+    eye: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+    cx: f32,
+    cy: f32,
+    proj_scale: f32,
+}
+
+impl CamBasis {
+    fn from_camera(view: &CameraView, w: usize, h: usize) -> Self {
+        let f = norm3(view.forward, [0.0, 0.0, -1.0]);
+        let world_up = if f[1].abs() > 0.99 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let right = norm3(cross3(f, world_up), [1.0, 0.0, 0.0]);
+        let up = cross3(right, f);
+        let half_v = (view.fov_y_rad.clamp(0.05, 3.0) * 0.5).tan().max(1e-4);
+        Self {
+            eye: view.eye,
+            right,
+            up,
+            forward: f,
+            cx: w as f32 * 0.5,
+            cy: h as f32 * 0.5,
+            proj_scale: h as f32 / (2.0 * half_v),
+        }
+    }
+
+    #[inline]
+    fn to_cam(&self, p: [f32; 3]) -> [f32; 3] {
+        let rel = [p[0] - self.eye[0], p[1] - self.eye[1], p[2] - self.eye[2]];
+        [
+            dot3(rel, self.right),
+            dot3(rel, self.up),
+            dot3(rel, self.forward),
+        ]
+    }
+
+    #[inline]
+    fn project_cam(&self, c: [f32; 3]) -> (f32, f32, f32) {
+        let inv_z = 1.0 / c[2];
+        (
+            self.cx + c[0] * inv_z * self.proj_scale,
+            self.cy - c[1] * inv_z * self.proj_scale,
+            inv_z,
+        )
+    }
+}
+
+fn shade_world_vertex(
+    pos: [f32; 3],
+    norm: [f32; 3],
+    albedo: [f32; 3],
+    is_foliage: bool,
+    gi_grid: &VoxelGiGrid,
+    sun_dir: [f32; 3],
+    cam_eye: [f32; 3],
+) -> [f32; 3] {
+    let raw_ndotl = dot3(norm, sun_dir);
+    let ndotl = if is_foliage {
+        raw_ndotl.abs().max(0.28)
+    } else {
+        raw_ndotl.max(0.0)
+    };
+    let irr = gi_grid.sample_irradiance(pos, norm);
+    let sun_rad = [1.15_f32, 1.08, 0.96];
+    let sky_base = [0.09_f32, 0.12, 0.17];
+    let fog_col = [0.48_f32, 0.64, 0.80];
+
+    let dx = pos[0] - cam_eye[0];
+    let dy = pos[1] - cam_eye[1];
+    let dz = pos[2] - cam_eye[2];
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    let fog = ((dist - 36.0) / 74.0).clamp(0.0, 0.72);
+
+    let mut out = [0.0_f32; 3];
+    for k in 0..3 {
+        let light = sun_rad[k] * ndotl + irr[k] * 0.40 + sky_base[k];
+        let lit = albedo[k] * light;
+        let mapped = (lit / (1.0 + 0.32 * lit)).clamp(0.0, 1.0);
+        out[k] = mapped * (1.0 - fog) + fog_col[k] * fog;
+    }
+    out
+}
+
+fn render_sky(buf: &mut [u8], w: usize, h: usize, cam: &CamBasis, sun_dir: [f32; 3]) {
+    let sun_cam = [
+        dot3(sun_dir, cam.right),
+        dot3(sun_dir, cam.up),
+        dot3(sun_dir, cam.forward),
+    ];
+    let sun_screen = if sun_cam[2] > 0.05 {
+        Some(cam.project_cam(sun_cam))
+    } else {
+        None
+    };
+
+    let inv_h = 1.0 / (h.max(1) as f32);
+    for py in 0..h {
+        let t = (py as f32 * inv_h).clamp(0.0, 1.0);
+        let horizon = (t * 1.15).min(1.0);
+        let base_r = (26.0 + horizon * 98.0) as u8;
+        let base_g = (58.0 + horizon * 112.0) as u8;
+        let base_b = (114.0 + horizon * 94.0) as u8;
+        let row = py * w * 4;
+        for px in 0..w {
+            let mut r = base_r;
+            let mut g = base_g;
+            let mut b = base_b;
+            if let Some((sx, sy, _)) = sun_screen {
+                let ddx = px as f32 - sx;
+                let ddy = py as f32 - sy;
+                let d2 = ddx * ddx + ddy * ddy;
+                if d2 < 3600.0 {
+                    let glow = (1.0 - (d2.sqrt() / 60.0)).powi(2);
+                    r = (f32::from(r) + glow * 130.0).min(255.0) as u8;
+                    g = (f32::from(g) + glow * 118.0).min(255.0) as u8;
+                    b = (f32::from(b) + glow * 72.0).min(255.0) as u8;
+                }
+            }
+            let off = row + px * 4;
+            buf[off] = b;
+            buf[off + 1] = g;
+            buf[off + 2] = r;
+            buf[off + 3] = 255;
+        }
+    }
+}
+
+fn draw_world_triangle(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    cam: &CamBasis,
+    verts: [[f32; 3]; 3],
+    cols: [[f32; 3]; 3],
+) {
+    const Z_NEAR: f32 = 0.25;
+    let cv = [
+        cam.to_cam(verts[0]),
+        cam.to_cam(verts[1]),
+        cam.to_cam(verts[2]),
+    ];
+
+    let mut inside_idx = [0usize; 3];
+    let mut outside_idx = [0usize; 3];
+    let mut in_n = 0usize;
+    let mut out_n = 0usize;
+    for (i, c) in cv.iter().enumerate() {
+        if c[2] >= Z_NEAR {
+            inside_idx[in_n] = i;
+            in_n += 1;
+        } else {
+            outside_idx[out_n] = i;
+            out_n += 1;
+        }
+    }
+
+    match in_n {
+        0 => {}
+        3 => {
+            let p0 = cam.project_cam(cv[0]);
+            let p1 = cam.project_cam(cv[1]);
+            let p2 = cam.project_cam(cv[2]);
+            raster_tri_z(buf, depth, w, h, p0, p1, p2, cols[0], cols[1], cols[2]);
+        }
+        1 => {
+            let i0 = inside_idx[0];
+            let o1 = outside_idx[0];
+            let o2 = outside_idx[1];
+            let (p1, c1) = clip_edge_near(cv[i0], cols[i0], cv[o1], cols[o1], Z_NEAR);
+            let (p2, c2) = clip_edge_near(cv[i0], cols[i0], cv[o2], cols[o2], Z_NEAR);
+            raster_tri_z(
+                buf,
+                depth,
+                w,
+                h,
+                cam.project_cam(cv[i0]),
+                cam.project_cam(p1),
+                cam.project_cam(p2),
+                cols[i0],
+                c1,
+                c2,
+            );
+        }
+        2 => {
+            let i0 = inside_idx[0];
+            let i1 = inside_idx[1];
+            let o = outside_idx[0];
+            let (a, ca) = clip_edge_near(cv[i0], cols[i0], cv[o], cols[o], Z_NEAR);
+            let (b, cb) = clip_edge_near(cv[i1], cols[i1], cv[o], cols[o], Z_NEAR);
+            let pi0 = cam.project_cam(cv[i0]);
+            let pi1 = cam.project_cam(cv[i1]);
+            let pa = cam.project_cam(a);
+            let pb = cam.project_cam(b);
+            raster_tri_z(buf, depth, w, h, pi0, pi1, pa, cols[i0], cols[i1], ca);
+            raster_tri_z(buf, depth, w, h, pi1, pb, pa, cols[i1], cb, ca);
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn clip_edge_near(
+    a: [f32; 3],
+    ca: [f32; 3],
+    b: [f32; 3],
+    cb: [f32; 3],
+    z_near: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let denom = (b[2] - a[2]).abs().max(1e-6);
+    let t = ((z_near - a[2]).abs() / denom).clamp(0.0, 1.0);
+    (
+        [
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            z_near,
+        ],
+        [
+            ca[0] + (cb[0] - ca[0]) * t,
+            ca[1] + (cb[1] - ca[1]) * t,
+            ca[2] + (cb[2] - ca[2]) * t,
+        ],
+    )
+}
+
+#[inline]
+fn edge2(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_tri_z(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    p0: (f32, f32, f32),
+    p1: (f32, f32, f32),
+    p2: (f32, f32, f32),
+    c0: [f32; 3],
+    c1: [f32; 3],
+    c2: [f32; 3],
+) {
+    let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(0);
+    let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(w as i32 - 1);
+    let min_y = (p0.1.min(p1.1).min(p2.1).floor() as i32).max(0);
+    let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(h as i32 - 1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let area = edge2((p0.0, p0.1), (p1.0, p1.1), (p2.0, p2.1));
+    if area.abs() < 0.15 {
+        return;
+    }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 };
+    let inv_area = 1.0 / area.abs();
+
+    let fx0 = min_x as f32 + 0.5;
+    let fy0 = min_y as f32 + 0.5;
+
+    let step_x0 = (p2.1 - p1.1) * sign;
+    let step_y0 = -(p2.0 - p1.0) * sign;
+    let step_x1 = (p0.1 - p2.1) * sign;
+    let step_y1 = -(p0.0 - p2.0) * sign;
+    let step_x2 = (p1.1 - p0.1) * sign;
+    let step_y2 = -(p1.0 - p0.0) * sign;
+
+    let mut w0_row = edge2((p1.0, p1.1), (p2.0, p2.1), (fx0, fy0)) * sign;
+    let mut w1_row = edge2((p2.0, p2.1), (p0.0, p0.1), (fx0, fy0)) * sign;
+    let mut w2_row = edge2((p0.0, p0.1), (p1.0, p1.1), (fx0, fy0)) * sign;
+
+    for py in min_y..=max_y {
+        let mut w0 = w0_row;
+        let mut w1 = w1_row;
+        let mut w2 = w2_row;
+        let row_idx = py as usize * w;
+        for px in min_x..=max_x {
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let b0 = w0 * inv_area;
+                let b1 = w1 * inv_area;
+                let b2 = w2 * inv_area;
+                let inv_z = b0 * p0.2 + b1 * p1.2 + b2 * p2.2;
+                let idx = row_idx + px as usize;
+                if inv_z > depth[idx] {
+                    depth[idx] = inv_z;
+                    let r = ((b0 * c0[0] + b1 * c1[0] + b2 * c2[0]).clamp(0.0, 1.0) * 255.0) as u8;
+                    let g = ((b0 * c0[1] + b1 * c1[1] + b2 * c2[1]).clamp(0.0, 1.0) * 255.0) as u8;
+                    let b = ((b0 * c0[2] + b1 * c1[2] + b2 * c2[2]).clamp(0.0, 1.0) * 255.0) as u8;
+                    let off = idx * 4;
+                    buf[off] = b;
+                    buf[off + 1] = g;
+                    buf[off + 2] = r;
+                    buf[off + 3] = 255;
+                }
+            }
+            w0 += step_x0;
+            w1 += step_x1;
+            w2 += step_x2;
+        }
+        w0_row += step_y0;
+        w1_row += step_y1;
+        w2_row += step_y2;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_box(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    cam: &CamBasis,
+    center: [f32; 3],
+    half: [f32; 3],
+    yaw: f32,
+    base_col: [f32; 3],
+    sun_dir: [f32; 3],
+) {
+    let (sy, cy) = yaw.sin_cos();
+    let local = [
+        [-half[0], -half[1], -half[2]],
+        [half[0], -half[1], -half[2]],
+        [half[0], half[1], -half[2]],
+        [-half[0], half[1], -half[2]],
+        [-half[0], -half[1], half[2]],
+        [half[0], -half[1], half[2]],
+        [half[0], half[1], half[2]],
+        [-half[0], half[1], half[2]],
+    ];
+    let mut corners = [[0.0_f32; 3]; 8];
+    for (i, lp) in local.iter().enumerate() {
+        corners[i] = [
+            center[0] + lp[0] * cy - lp[2] * sy,
+            center[1] + lp[1],
+            center[2] + lp[0] * sy + lp[2] * cy,
+        ];
+    }
+    let faces: [([usize; 4], [f32; 3]); 6] = [
+        ([4, 5, 6, 7], [sy, 0.0, cy]),
+        ([1, 0, 3, 2], [-sy, 0.0, -cy]),
+        ([5, 1, 2, 6], [cy, 0.0, -sy]),
+        ([0, 4, 7, 3], [-cy, 0.0, sy]),
+        ([3, 7, 6, 2], [0.0, 1.0, 0.0]),
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+    ];
+    for (f, n) in faces {
+        let shade = 0.34 + 0.66 * dot3(n, sun_dir).max(0.0);
+        let c = [
+            (base_col[0] * shade).clamp(0.0, 1.0),
+            (base_col[1] * shade).clamp(0.0, 1.0),
+            (base_col[2] * shade).clamp(0.0, 1.0),
+        ];
+        draw_world_triangle(
+            buf,
+            depth,
+            w,
+            h,
+            cam,
+            [corners[f[0]], corners[f[1]], corners[f[2]]],
+            [c, c, c],
+        );
+        draw_world_triangle(
+            buf,
+            depth,
+            w,
+            h,
+            cam,
+            [corners[f[0]], corners[f[2]], corners[f[3]]],
+            [c, c, c],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_octahedron(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    cam: &CamBasis,
+    center: [f32; 3],
+    radius: f32,
+    height: f32,
+    yaw: f32,
+    col_outer: [f32; 3],
+    col_tip: [f32; 3],
+    sun_dir: [f32; 3],
+) {
+    let (sy, cy) = yaw.sin_cos();
+    let top = [center[0], center[1] + height, center[2]];
+    let bot = [center[0], center[1] - height, center[2]];
+    let ring_local = [
+        [radius, 0.0, 0.0],
+        [0.0, 0.0, radius],
+        [-radius, 0.0, 0.0],
+        [0.0, 0.0, -radius],
+    ];
+    let mut ring = [[0.0_f32; 3]; 4];
+    for (i, lp) in ring_local.iter().enumerate() {
+        ring[i] = [
+            center[0] + lp[0] * cy - lp[2] * sy,
+            center[1],
+            center[2] + lp[0] * sy + lp[2] * cy,
+        ];
+    }
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let n_top = norm3(
+            cross3(
+                [ring[i][0] - top[0], ring[i][1] - top[1], ring[i][2] - top[2]],
+                [ring[j][0] - top[0], ring[j][1] - top[1], ring[j][2] - top[2]],
+            ),
+            [0.0, 1.0, 0.0],
+        );
+        let shade_t = 0.58 + 0.42 * dot3(n_top, sun_dir).abs();
+        let co_t = [
+            (col_outer[0] * shade_t).clamp(0.0, 1.0),
+            (col_outer[1] * shade_t).clamp(0.0, 1.0),
+            (col_outer[2] * shade_t).clamp(0.0, 1.0),
+        ];
+        draw_world_triangle(buf, depth, w, h, cam, [top, ring[i], ring[j]], [col_tip, co_t, co_t]);
+        draw_world_triangle(buf, depth, w, h, cam, [bot, ring[j], ring[i]], [col_tip, co_t, co_t]);
+    }
+}
+
+fn draw_shadow_disc(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    cam: &CamBasis,
+    center: [f32; 3],
+    radius: f32,
+) {
+    const SEGS: usize = 10;
+    let dark = [0.05, 0.07, 0.10];
+    let mut prev = [center[0] + radius, center[1], center[2]];
+    for s in 1..=SEGS {
+        let ang = (s as f32 / SEGS as f32) * std::f32::consts::TAU;
+        let next = [
+            center[0] + ang.cos() * radius,
+            center[1],
+            center[2] + ang.sin() * radius,
+        ];
+        draw_world_triangle(buf, depth, w, h, cam, [center, prev, next], [dark, dark, dark]);
+        prev = next;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, rw: i32, rh: i32, col: [u8; 4]) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + rw).min(w as i32);
+    let y1 = (y + rh).min(h as i32);
+    for py in y0..y1 {
+        let row = py as usize * w * 4;
+        for px in x0..x1 {
+            let off = row + px as usize * 4;
+            buf[off] = col[2];
+            buf[off + 1] = col[1];
+            buf[off + 2] = col[0];
+            buf[off + 3] = col[3];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_rect(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, rw: i32, rh: i32, col: [u8; 4]) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + rw).min(w as i32);
+    let y1 = (y + rh).min(h as i32);
+    let a = u16::from(col[3]);
+    let inv = 255 - a;
+    for py in y0..y1 {
+        let row = py as usize * w * 4;
+        for px in x0..x1 {
+            let off = row + px as usize * 4;
+            let b = (u16::from(col[2]) * a + u16::from(buf[off]) * inv) / 255;
+            let g = (u16::from(col[1]) * a + u16::from(buf[off + 1]) * inv) / 255;
+            let r = (u16::from(col[0]) * a + u16::from(buf[off + 2]) * inv) / 255;
+            buf[off] = b as u8;
+            buf[off + 1] = g as u8;
+            buf[off + 2] = r as u8;
+            buf[off + 3] = 255;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rect(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, rw: i32, rh: i32, col: [u8; 4]) {
+    fill_rect(buf, w, h, x, y, rw, 1, col);
+    fill_rect(buf, w, h, x, y + rh - 1, rw, 1, col);
+    fill_rect(buf, w, h, x, y, 1, rh, col);
+    fill_rect(buf, w, h, x + rw - 1, y, 1, rh, col);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x: i32,
+    y: i32,
+    scale: i32,
+    text: &str,
+    col: [u8; 4],
+) {
+    let s = scale.max(1);
+    let advance = 6 * s;
+    let mut cx = x;
+    for ch in text.chars() {
+        let glyph = glyph_5x7(ch);
+        for (row, &bits) in glyph.iter().enumerate() {
+            for col_i in 0..5 {
+                if (bits >> (4 - col_i)) & 1 != 0 {
+                    fill_rect(buf, w, h, cx + col_i * s, y + row as i32 * s, s, s, col);
+                }
+            }
+        }
+        cx += advance;
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        ' ' => [0b00000; 7],
+        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
+    }
+}
