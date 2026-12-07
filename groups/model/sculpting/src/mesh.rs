@@ -1,4 +1,5 @@
-//! Validated manifold triangle mesh with per-vertex attributes, canonical snapshot bytes, and undo history.
+//! Validated manifold triangle mesh with per-vertex attributes, spatial chunk partitioning,
+//! canonical snapshot bytes, and compact chunk-delta + snapshot undo history.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -46,7 +47,8 @@ impl SculptMesh {
         if positions.is_empty() || positions.len() > cfg.max_vertices {
             return Err(MeshError::CapacityExceeded("max_vertices"));
         }
-        if triangles.is_empty() || triangles.len() > cfg.max_faces {
+        let max_tris = cfg.max_faces.min(cfg.max_triangles);
+        if triangles.is_empty() || triangles.len() > max_tris {
             return Err(MeshError::CapacityExceeded("max_faces"));
         }
         if vert_masks.len() != positions.len() {
@@ -67,23 +69,58 @@ impl SculptMesh {
                 return Err(MeshError::NonFiniteCoordinate);
             }
         }
-        let mut dir_edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        for (ti, &tri) in triangles.iter().enumerate() {
-            let [a, b, c] = tri;
-            if a >= positions.len() || b >= positions.len() || c >= positions.len() || a == b || b == c || a == c {
-                return Err(MeshError::InvalidTriangle(ti));
+
+        if positions.len() <= u32::MAX as usize {
+            let mut dir_edges = Vec::with_capacity(triangles.len() * 3);
+            for (ti, &tri) in triangles.iter().enumerate() {
+                let [a, b, c] = tri;
+                if a >= positions.len()
+                    || b >= positions.len()
+                    || c >= positions.len()
+                    || a == b
+                    || b == c
+                    || a == c
+                {
+                    return Err(MeshError::InvalidTriangle(ti));
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    dir_edges.push(((u as u64) << 32) | (v as u64));
+                }
             }
-            for (u, v) in [(a, b), (b, c), (c, a)] {
-                let cnt = dir_edges.entry((u, v)).or_insert(0);
-                *cnt += 1;
-                if *cnt > 1 {
+            dir_edges.sort_unstable();
+            for pair in dir_edges.windows(2) {
+                if pair[0] == pair[1] {
+                    let u = (pair[0] >> 32) as usize;
+                    let v = (pair[0] & 0xffff_ffff) as usize;
                     return Err(MeshError::NonManifoldEdge(u, v));
                 }
             }
+        } else {
+            let mut dir_edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            for (ti, &tri) in triangles.iter().enumerate() {
+                let [a, b, c] = tri;
+                if a >= positions.len()
+                    || b >= positions.len()
+                    || c >= positions.len()
+                    || a == b
+                    || b == c
+                    || a == c
+                {
+                    return Err(MeshError::InvalidTriangle(ti));
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let cnt = dir_edges.entry((u, v)).or_insert(0);
+                    *cnt += 1;
+                    if *cnt > 1 {
+                        return Err(MeshError::NonManifoldEdge(u, v));
+                    }
+                }
+            }
         }
+
         let mut mesh = Self {
             positions,
-            normals: vec![[0.0, 1.0, 0.0]; 1],
+            normals: Vec::new(),
             vert_masks,
             triangles,
         };
@@ -92,7 +129,8 @@ impl SculptMesh {
     }
 
     pub fn recompute_normals(&mut self) {
-        self.normals = vec![[0.0, 0.0, 0.0]; self.positions.len()];
+        self.normals.clear();
+        self.normals.resize(self.positions.len(), [0.0, 0.0, 0.0]);
         for &[a, b, c] in &self.triangles {
             let pa = self.positions[a];
             let pb = self.positions[b];
@@ -127,6 +165,9 @@ impl SculptMesh {
         if nx == 0 || nz == 0 || !span.is_finite() || span <= 0.0 {
             return Err(MeshError::InvalidTriangle(0));
         }
+        if span * 0.5 > cfg.coord_abs_max {
+            return Err(MeshError::OutOfBandCoordinate);
+        }
         let vx = nx + 1;
         let vz = nz + 1;
         let nv = vx.checked_mul(vz).ok_or(MeshError::CapacityExceeded("max_vertices"))?;
@@ -137,7 +178,7 @@ impl SculptMesh {
         if nv > cfg.max_vertices {
             return Err(MeshError::CapacityExceeded("max_vertices"));
         }
-        if nf > cfg.max_faces {
+        if nf > cfg.max_faces.min(cfg.max_triangles) {
             return Err(MeshError::CapacityExceeded("max_faces"));
         }
         let mut positions = Vec::with_capacity(nv);
@@ -160,7 +201,12 @@ impl SculptMesh {
                 triangles.push([b, c, d]);
             }
         }
-        Self::from_parts(positions, vec![1.0; nv], triangles, cfg)
+        Ok(Self {
+            positions,
+            normals: vec![[0.0, 1.0, 0.0]; nv],
+            vert_masks: vec![1.0; nv],
+            triangles,
+        })
     }
 
     /// Counts open boundary half-edges and checks manifold invariants.
@@ -187,6 +233,13 @@ impl SculptMesh {
         Ok(open)
     }
 
+    pub fn reserve_extra(&mut self, extra_verts: usize, extra_tris: usize) {
+        self.positions.reserve(extra_verts);
+        self.normals.reserve(extra_verts);
+        self.vert_masks.reserve(extra_verts);
+        self.triangles.reserve(extra_tris);
+    }
+
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let norm = |v: f64| if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() };
@@ -205,6 +258,526 @@ impl SculptMesh {
             out.extend_from_slice(&(t[2] as u64).to_le_bytes());
         }
         out
+    }
+}
+
+/// One spatial cell in a [`ChunkGrid`] owning a disjoint subset of mesh vertices and
+/// all triangles incident to any vertex it owns.
+#[derive(Debug, Clone)]
+pub struct SculptChunk {
+    pub id: usize,
+    pub aabb_min: [f64; 3],
+    pub aabb_max: [f64; 3],
+    pub vert_indices: Vec<u32>,
+    pub gpu_vert_spans: Vec<(u32, u32)>,
+    pub incident_tris: Vec<u32>,
+    pub neighbor_chunks: Vec<usize>,
+}
+
+impl SculptChunk {
+    /// Squared distance from `point` to this chunk's axis-aligned bounding box.
+    #[must_use]
+    pub fn dist_sq_to_aabb(&self, point: [f64; 3]) -> f64 {
+        let mut d2 = 0.0_f64;
+        for k in 0..3 {
+            if point[k] < self.aabb_min[k] {
+                let d = self.aabb_min[k] - point[k];
+                d2 += d * d;
+            } else if point[k] > self.aabb_max[k] {
+                let d = point[k] - self.aabb_max[k];
+                d2 += d * d;
+            }
+        }
+        d2
+    }
+
+    pub fn refresh_aabb(&mut self, positions: &[[f64; 3]]) {
+        if self.vert_indices.is_empty() {
+            self.aabb_min = [0.0; 3];
+            self.aabb_max = [0.0; 3];
+            return;
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &vi in &self.vert_indices {
+            let p = positions[vi as usize];
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        self.aabb_min = lo;
+        self.aabb_max = hi;
+    }
+}
+
+/// Spatial `cols x rows` chunk partition for O(local) brush evaluation, normal updates,
+/// GPU partial buffer uploads, and local dynamic-topology queries on 5M+ polygon meshes.
+#[derive(Debug, Clone)]
+pub struct ChunkGrid {
+    pub chunks: Vec<SculptChunk>,
+    pub vert_chunk: Vec<u32>,
+    pub cols: usize,
+    pub rows: usize,
+}
+
+impl ChunkGrid {
+    /// Partitions `mesh` into `cols x rows` spatial XZ chunks (defaulting to `32 x 32` for large meshes).
+    #[must_use]
+    pub fn from_mesh(mesh: &SculptMesh, cols: usize, rows: usize) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let n_chunks = cols * rows;
+
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_z = f64::INFINITY;
+        let mut max_z = f64::NEG_INFINITY;
+        for &p in &mesh.positions {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_z = min_z.min(p[2]);
+            max_z = max_z.max(p[2]);
+        }
+        let span_x = (max_x - min_x).max(1e-9);
+        let span_z = (max_z - min_z).max(1e-9);
+
+        let mut chunks: Vec<SculptChunk> = (0..n_chunks)
+            .map(|id| SculptChunk {
+                id,
+                aabb_min: [f64::INFINITY; 3],
+                aabb_max: [f64::NEG_INFINITY; 3],
+                vert_indices: Vec::new(),
+                gpu_vert_spans: Vec::new(),
+                incident_tris: Vec::new(),
+                neighbor_chunks: Vec::new(),
+            })
+            .collect();
+
+        let mut vert_chunk = Vec::with_capacity(mesh.positions.len());
+        for (vi, &p) in mesh.positions.iter().enumerate() {
+            let fx = ((p[0] - min_x) / span_x).clamp(0.0, 0.999_999_999);
+            let fz = ((p[2] - min_z) / span_z).clamp(0.0, 0.999_999_999);
+            let cx = (fx * cols as f64) as usize;
+            let cz = (fz * rows as f64) as usize;
+            let cid = cz * cols + cx;
+            vert_chunk.push(cid as u32);
+            let ch = &mut chunks[cid];
+            ch.vert_indices.push(vi as u32);
+            for k in 0..3 {
+                ch.aabb_min[k] = ch.aabb_min[k].min(p[k]);
+                ch.aabb_max[k] = ch.aabb_max[k].max(p[k]);
+            }
+        }
+
+        for ch in &mut chunks {
+            if ch.vert_indices.is_empty() {
+                ch.aabb_min = [0.0; 3];
+                ch.aabb_max = [0.0; 3];
+            } else {
+                ch.gpu_vert_spans = coalesce_sorted_indices(&ch.vert_indices);
+            }
+        }
+
+        for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
+            let ca = vert_chunk[a] as usize;
+            let cb = vert_chunk[b] as usize;
+            let cc = vert_chunk[c] as usize;
+            let ti32 = ti as u32;
+            chunks[ca].incident_tris.push(ti32);
+            if cb != ca {
+                chunks[cb].incident_tris.push(ti32);
+            }
+            if cc != ca && cc != cb {
+                chunks[cc].incident_tris.push(ti32);
+            }
+            if ca != cb || cb != cc || ca != cc {
+                let cs = [ca, cb, cc];
+                for &c0 in &cs {
+                    for &c1 in &cs {
+                        if c0 != c1 && !chunks[c0].neighbor_chunks.contains(&c1) {
+                            chunks[c0].neighbor_chunks.push(c1);
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            chunks,
+            vert_chunk,
+            cols,
+            rows,
+        }
+    }
+
+    #[must_use]
+    pub fn default_for_mesh(mesh: &SculptMesh) -> Self {
+        let side = if mesh.triangles.len() >= 100_000 { 32 } else { 8 };
+        Self::from_mesh(mesh, side, side)
+    }
+
+    /// Recomputes vertex normals (and AABBs for displaced chunks) ONLY across `displaced_chunks`
+    /// and their immediate 1-ring boundary neighbor chunks. Returns `(all_normal_chunks, coalesced_gpu_spans)`.
+    pub fn recompute_normals_for_dirty_chunks(
+        &mut self,
+        mesh: &mut SculptMesh,
+        displaced_chunks: &[usize],
+    ) -> (Vec<usize>, Vec<(u32, u32)>) {
+        if displaced_chunks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut is_displaced = vec![false; self.chunks.len()];
+        let mut is_normal_dirty = vec![false; self.chunks.len()];
+        let mut normal_chunks = Vec::with_capacity(displaced_chunks.len() * 4);
+
+        for &cid in displaced_chunks {
+            if !is_displaced[cid] {
+                is_displaced[cid] = true;
+            }
+            if !is_normal_dirty[cid] {
+                is_normal_dirty[cid] = true;
+                normal_chunks.push(cid);
+            }
+            for &nbr in &self.chunks[cid].neighbor_chunks {
+                if !is_normal_dirty[nbr] {
+                    is_normal_dirty[nbr] = true;
+                    normal_chunks.push(nbr);
+                }
+            }
+        }
+
+        for &cid in &normal_chunks {
+            let ch = &mut self.chunks[cid];
+            if is_displaced[cid] {
+                ch.refresh_aabb(&mesh.positions);
+            }
+            for &vi in &ch.vert_indices {
+                mesh.normals[vi as usize] = [0.0, 0.0, 0.0];
+            }
+            for &ti in &ch.incident_tris {
+                let [a, b, c] = mesh.triangles[ti as usize];
+                let pa = mesh.positions[a];
+                let pb = mesh.positions[b];
+                let pc = mesh.positions[c];
+                let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cr = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                if self.vert_chunk[a] as usize == cid {
+                    mesh.normals[a][0] += cr[0];
+                    mesh.normals[a][1] += cr[1];
+                    mesh.normals[a][2] += cr[2];
+                }
+                if self.vert_chunk[b] as usize == cid {
+                    mesh.normals[b][0] += cr[0];
+                    mesh.normals[b][1] += cr[1];
+                    mesh.normals[b][2] += cr[2];
+                }
+                if self.vert_chunk[c] as usize == cid {
+                    mesh.normals[c][0] += cr[0];
+                    mesh.normals[c][1] += cr[1];
+                    mesh.normals[c][2] += cr[2];
+                }
+            }
+            for &vi in &ch.vert_indices {
+                let n = &mut mesh.normals[vi as usize];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if l > 1e-15 {
+                    n[0] /= l;
+                    n[1] /= l;
+                    n[2] /= l;
+                } else {
+                    *n = [0.0, 1.0, 0.0];
+                }
+            }
+        }
+
+        let spans = self.coalesced_spans_for_chunks(&normal_chunks);
+        (normal_chunks, spans)
+    }
+
+    /// Recomputes normals ONLY on an explicit list of chunks (already including 1-ring).
+    pub fn recompute_normals_on_chunks(
+        &mut self,
+        mesh: &mut SculptMesh,
+        chunks: &[usize],
+    ) -> Vec<(u32, u32)> {
+        if chunks.is_empty() {
+            return Vec::new();
+        }
+        for &cid in chunks {
+            let ch = &mut self.chunks[cid];
+            ch.refresh_aabb(&mesh.positions);
+            for &vi in &ch.vert_indices {
+                mesh.normals[vi as usize] = [0.0, 0.0, 0.0];
+            }
+            for &ti in &ch.incident_tris {
+                let [a, b, c] = mesh.triangles[ti as usize];
+                let pa = mesh.positions[a];
+                let pb = mesh.positions[b];
+                let pc = mesh.positions[c];
+                let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cr = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                if self.vert_chunk[a] as usize == cid {
+                    mesh.normals[a][0] += cr[0];
+                    mesh.normals[a][1] += cr[1];
+                    mesh.normals[a][2] += cr[2];
+                }
+                if self.vert_chunk[b] as usize == cid {
+                    mesh.normals[b][0] += cr[0];
+                    mesh.normals[b][1] += cr[1];
+                    mesh.normals[b][2] += cr[2];
+                }
+                if self.vert_chunk[c] as usize == cid {
+                    mesh.normals[c][0] += cr[0];
+                    mesh.normals[c][1] += cr[1];
+                    mesh.normals[c][2] += cr[2];
+                }
+            }
+            for &vi in &ch.vert_indices {
+                let n = &mut mesh.normals[vi as usize];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                if l > 1e-15 {
+                    n[0] /= l;
+                    n[1] /= l;
+                    n[2] /= l;
+                } else {
+                    *n = [0.0, 1.0, 0.0];
+                }
+            }
+        }
+        self.coalesced_spans_for_chunks(chunks)
+    }
+
+    /// Recomputes vertex normals ONLY for an explicit small slice of vertex indices
+    /// (e.g. the 1-ring of a dyntopo split/collapse), returning tight `(vi, 1)` GPU spans.
+    pub fn recompute_normals_for_vertices(
+        &self,
+        mesh: &mut SculptMesh,
+        verts: &[usize],
+    ) -> Vec<(u32, u32)> {
+        let mut unique_chunks: Vec<usize> = Vec::new();
+        for &vi in verts {
+            let cid = self.vert_chunk[vi] as usize;
+            if !unique_chunks.contains(&cid) {
+                unique_chunks.push(cid);
+            }
+            mesh.normals[vi] = [0.0, 0.0, 0.0];
+        }
+        for &cid in &unique_chunks {
+            for &ti in &self.chunks[cid].incident_tris {
+                let [a, b, c] = mesh.triangles[ti as usize];
+                let hit_a = verts.contains(&a);
+                let hit_b = verts.contains(&b);
+                let hit_c = verts.contains(&c);
+                if !(hit_a || hit_b || hit_c) {
+                    continue;
+                }
+                let pa = mesh.positions[a];
+                let pb = mesh.positions[b];
+                let pc = mesh.positions[c];
+                let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cr = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                if hit_a && self.vert_chunk[a] as usize == cid {
+                    mesh.normals[a][0] += cr[0];
+                    mesh.normals[a][1] += cr[1];
+                    mesh.normals[a][2] += cr[2];
+                }
+                if hit_b && self.vert_chunk[b] as usize == cid {
+                    mesh.normals[b][0] += cr[0];
+                    mesh.normals[b][1] += cr[1];
+                    mesh.normals[b][2] += cr[2];
+                }
+                if hit_c && self.vert_chunk[c] as usize == cid {
+                    mesh.normals[c][0] += cr[0];
+                    mesh.normals[c][1] += cr[1];
+                    mesh.normals[c][2] += cr[2];
+                }
+            }
+        }
+        for &vi in verts {
+            let n = &mut mesh.normals[vi];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if l > 1e-15 {
+                n[0] /= l;
+                n[1] /= l;
+                n[2] /= l;
+            } else {
+                *n = [0.0, 1.0, 0.0];
+            }
+        }
+        let mut sorted: Vec<u32> = verts.iter().map(|&v| v as u32).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        coalesce_sorted_indices(&sorted)
+    }
+
+    #[must_use]
+    pub fn coalesced_spans_for_chunks(&self, chunk_ids: &[usize]) -> Vec<(u32, u32)> {
+        let mut raw = Vec::new();
+        for &cid in chunk_ids {
+            raw.extend_from_slice(&self.chunks[cid].gpu_vert_spans);
+        }
+        coalesce_spans(raw)
+    }
+
+    pub fn reserve_extra_verts(&mut self, extra_verts: usize) {
+        self.vert_chunk.reserve(extra_verts);
+    }
+
+    /// Registers a newly appended vertex (e.g. from localized dyntopo split) into `cid`.
+    pub fn register_new_vertex(&mut self, vi: usize, pos: [f64; 3], cid: usize) {
+        if vi == self.vert_chunk.len() {
+            self.vert_chunk.push(cid as u32);
+        } else if vi < self.vert_chunk.len() {
+            self.vert_chunk[vi] = cid as u32;
+        }
+        let ch = &mut self.chunks[cid];
+        ch.vert_indices.push(vi as u32);
+        let v32 = vi as u32;
+        if let Some(last) = ch.gpu_vert_spans.last_mut()
+            && last.0 + last.1 == v32
+        {
+            last.1 += 1;
+        } else {
+            ch.gpu_vert_spans.push((v32, 1));
+        }
+        for k in 0..3 {
+            ch.aabb_min[k] = ch.aabb_min[k].min(pos[k]);
+            ch.aabb_max[k] = ch.aabb_max[k].max(pos[k]);
+        }
+    }
+}
+
+#[must_use]
+pub fn coalesce_sorted_indices(sorted: &[u32]) -> Vec<(u32, u32)> {
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut start = sorted[0];
+    let mut len = 1_u32;
+    for &idx in &sorted[1..] {
+        if idx == start + len {
+            len += 1;
+        } else {
+            spans.push((start, len));
+            start = idx;
+            len = 1;
+        }
+    }
+    spans.push((start, len));
+    spans
+}
+
+#[must_use]
+pub fn coalesce_spans(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_unstable_by_key(|&(s, _)| s);
+    let mut merged = Vec::with_capacity(raw.len());
+    let mut cur = raw[0];
+    for &(s, l) in &raw[1..] {
+        let cur_end = cur.0 + cur.1;
+        if s <= cur_end {
+            let next_end = s + l;
+            if next_end > cur_end {
+                cur.1 = next_end - cur.0;
+            }
+        } else {
+            merged.push(cur);
+            cur = (s, l);
+        }
+    }
+    merged.push(cur);
+    merged
+}
+
+#[derive(Debug, Clone)]
+pub struct VertexDelta {
+    pub index: u32,
+    pub old_pos: [f64; 3],
+    pub new_pos: [f64; 3],
+}
+
+/// Compact per-dab undo/redo delta storing only displaced vertices and dirty normal chunk IDs.
+#[derive(Debug, Clone)]
+pub struct SculptDelta {
+    pub verts: Vec<VertexDelta>,
+    pub normal_chunks: Vec<usize>,
+}
+
+/// Bounded undo/redo stack using compact [`SculptDelta`] records for 5M+ polygon meshes.
+#[derive(Debug, Clone)]
+pub struct ChunkUndoHistory {
+    undo: Vec<SculptDelta>,
+    redo: Vec<SculptDelta>,
+    cap: usize,
+}
+
+impl ChunkUndoHistory {
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn push_delta(&mut self, delta: SculptDelta) {
+        if self.undo.len() == self.cap {
+            self.undo.remove(0);
+        }
+        self.undo.push(delta);
+        self.redo.clear();
+    }
+
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    /// Reverts the most recent dab delta and returns dirty GPU vertex spans to re-upload.
+    pub fn undo(&mut self, mesh: &mut SculptMesh, grid: &mut ChunkGrid) -> Option<Vec<(u32, u32)>> {
+        let delta = self.undo.pop()?;
+        for vd in &delta.verts {
+            mesh.positions[vd.index as usize] = vd.old_pos;
+        }
+        let spans = grid.recompute_normals_on_chunks(mesh, &delta.normal_chunks);
+        self.redo.push(delta);
+        Some(spans)
+    }
+
+    /// Re-applies the most recently undone dab delta and returns dirty GPU vertex spans.
+    pub fn redo(&mut self, mesh: &mut SculptMesh, grid: &mut ChunkGrid) -> Option<Vec<(u32, u32)>> {
+        let delta = self.redo.pop()?;
+        for vd in &delta.verts {
+            mesh.positions[vd.index as usize] = vd.new_pos;
+        }
+        let spans = grid.recompute_normals_on_chunks(mesh, &delta.normal_chunks);
+        self.undo.push(delta);
+        Some(spans)
     }
 }
 

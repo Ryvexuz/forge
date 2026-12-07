@@ -1,6 +1,8 @@
 max_config_bytes = 65536
 max_vertices = 6000000
 max_faces = 12000000
+max_triangles = 12000000
+max_subdiv_levels = 8
 max_dabs = 65536
 max_undo_steps = 512
 coord_abs_max = "10000.0"
@@ -8,6 +10,6 @@ radius_min = "0.001"
 radius_max = "100.0"
 strength_max = "10.0"
 displacement_atol = "1e-6"
-bench_faces = 120000
+bench_faces = 5005448
 artifact_subdir = "node37-sculpt"
 suite_manifest = "reference/SUITE.md"

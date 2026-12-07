@@ -1,9 +1,13 @@
 use std::path::PathBuf;
 
-use sculpt::brush::{BrushError, SculptDab, apply_dab, parse_dab_stream};
+use sculpt::brush::{BrushError, SculptDab, apply_dab, apply_dab_dirty_chunks, parse_dab_stream};
 use sculpt::config::{ConfigError, SculptConfig};
-use sculpt::dyntopo::{collapse_interior_edge, split_interior_edge};
-use sculpt::mesh::{MeshError, SculptHistory, SculptMesh};
+use sculpt::dyntopo::{
+    collapse_interior_edge, collapse_interior_edge_chunked, split_interior_edge,
+    split_interior_edge_chunked,
+};
+use sculpt::gpu_sculpt::{CameraUniforms, GpuSculptRenderer};
+use sculpt::mesh::{ChunkGrid, ChunkUndoHistory, MeshError, SculptHistory, SculptMesh};
 use sculpt::multires::MultiresStack;
 
 fn crate_dir() -> PathBuf {
@@ -153,4 +157,161 @@ fn topology_and_multires_reference() {
     assert_eq!(mres.active_level, 0);
     mres.switch_level(1).unwrap();
     assert!((mres.active_mesh().positions[detail_idx][1] - peak_y).abs() <= cfg.displacement_atol);
+}
+
+#[test]
+fn dirty_chunk_dab_matches_full_dab_and_chunked_dyntopo() {
+    let cfg = SculptConfig::load_from_crate_dir(&crate_dir()).unwrap();
+    let mut full_mesh = SculptMesh::planar_grid(32, 32, 8.0, &cfg).unwrap();
+    let mut chunked_mesh = full_mesh.clone();
+    let mut grid = ChunkGrid::from_mesh(&chunked_mesh, 8, 8);
+
+    let dabs = [
+        SculptDab {
+            x: -0.4,
+            y: 0.0,
+            z: 0.3,
+            radius: 1.4,
+            strength: 0.25,
+            pressure: 0.9,
+            spacing: 0.1,
+            stabilizer: 0.5,
+            timestamp_us: 100,
+        },
+        SculptDab {
+            x: 0.5,
+            y: 0.0,
+            z: -0.2,
+            radius: 1.1,
+            strength: 0.18,
+            pressure: 0.75,
+            spacing: 0.1,
+            stabilizer: 0.5,
+            timestamp_us: 200,
+        },
+    ];
+
+    for dab in &dabs {
+        let t_full = apply_dab(&mut full_mesh, dab, &cfg).unwrap();
+        let res = apply_dab_dirty_chunks(&mut chunked_mesh, &mut grid, dab, &cfg).unwrap();
+        assert_eq!(res.touched_verts, t_full);
+    }
+
+    assert_eq!(chunked_mesh.canonical_bytes(), full_mesh.canonical_bytes());
+    for (nc, nf) in chunked_mesh.normals.iter().zip(&full_mesh.normals) {
+        for k in 0..3 {
+            assert!((nc[k] - nf[k]).abs() <= 1e-12);
+        }
+    }
+
+    // Chunked dyntopo split & collapse preserve boundary count and manifoldness
+    let before_open = chunked_mesh.boundary_edge_count().unwrap();
+    let u = 16 * 33 + 16;
+    let v = u + 1;
+    let split = split_interior_edge_chunked(&mut chunked_mesh, &mut grid, u, v, &cfg).unwrap();
+    let mid = split.new_vertex.unwrap();
+    assert_eq!(chunked_mesh.triangles.len(), 32 * 32 * 2 + 2);
+    assert_eq!(chunked_mesh.boundary_edge_count().unwrap(), before_open);
+
+    collapse_interior_edge_chunked(&mut chunked_mesh, &mut grid, u, mid, &cfg).unwrap();
+    assert_eq!(chunked_mesh.triangles.len(), 32 * 32 * 2);
+    assert_eq!(chunked_mesh.boundary_edge_count().unwrap(), before_open);
+}
+
+#[test]
+fn gpu_stroke_render_and_exact_undo_rollback() {
+    let cfg = SculptConfig::load_from_crate_dir(&crate_dir()).unwrap();
+    let mut mesh = SculptMesh::planar_grid(64, 64, 8.0, &cfg).unwrap();
+    let mut grid = ChunkGrid::from_mesh(&mesh, 8, 8);
+    let mut undo = ChunkUndoHistory::new(cfg.max_undo_steps);
+    let snap0 = mesh.canonical_bytes();
+
+    let mut gpu = GpuSculptRenderer::new(&mesh, 64, 64).expect("hardware wgpu renderer");
+    let cam = CameraUniforms::default_sculpt([0.0, 0.0, 0.0, 0.0]);
+    let pixels_before = gpu.render_and_readback(&cam).expect("render before stroke");
+    assert_eq!(pixels_before.len(), 512 * 512 * 4);
+
+    // Non-empty lit shaded mesh: must have many non-background pixels
+    let bg = [pixels_before[0], pixels_before[1], pixels_before[2], pixels_before[3]];
+    let lit_pixels = pixels_before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| **px != bg)
+        .count();
+    assert!(lit_pixels > 50_000, "expected lit mesh pixels, got {lit_pixels}");
+
+    // Apply multi-dab stroke using localized chunk upload
+    let stroke = [
+        SculptDab {
+            x: -0.6,
+            y: 0.0,
+            z: 0.0,
+            radius: 1.5,
+            strength: 0.65,
+            pressure: 1.0,
+            spacing: 0.1,
+            stabilizer: 0.5,
+            timestamp_us: 1000,
+        },
+        SculptDab {
+            x: 0.0,
+            y: 0.0,
+            z: 0.2,
+            radius: 1.5,
+            strength: 0.75,
+            pressure: 1.0,
+            spacing: 0.1,
+            stabilizer: 0.5,
+            timestamp_us: 2000,
+        },
+        SculptDab {
+            x: 0.6,
+            y: 0.0,
+            z: -0.2,
+            radius: 1.5,
+            strength: 0.65,
+            pressure: 1.0,
+            spacing: 0.1,
+            stabilizer: 0.5,
+            timestamp_us: 3000,
+        },
+    ];
+
+    for dab in &stroke {
+        let res = apply_dab_dirty_chunks(&mut mesh, &mut grid, dab, &cfg).unwrap();
+        assert!(res.touched_verts > 100);
+        assert!(!res.dirty_vert_spans.is_empty());
+        undo.push_delta(res.delta);
+        let uploaded = gpu.upload_dirty_spans(&mesh, &res.dirty_vert_spans).unwrap();
+        assert!(uploaded > 0);
+    }
+
+    let pixels_after = gpu.render_and_readback(&cam).expect("render after stroke");
+    let changed_pixels = pixels_before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pixels_after.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed_pixels > 500,
+        "expected visible shaded pixel changes after sculpt stroke, got {changed_pixels}"
+    );
+
+    // Exact undo rollback restores both canonical mesh bytes AND rendered GPU pixels
+    while let Some(spans) = undo.undo(&mut mesh, &mut grid) {
+        gpu.upload_dirty_spans(&mesh, &spans).unwrap();
+    }
+    assert_eq!(mesh.canonical_bytes(), snap0);
+    let pixels_undone = gpu.render_and_readback(&cam).expect("render after undo");
+    assert_eq!(pixels_undone, pixels_before);
+
+    // Redo restores sculpted pixels cleanly
+    while let Some(spans) = undo.redo(&mut mesh, &mut grid) {
+        gpu.upload_dirty_spans(&mesh, &spans).unwrap();
+    }
+    let pixels_redone = gpu.render_and_readback(&cam).expect("render after redo");
+    assert_eq!(pixels_redone, pixels_after);
 }

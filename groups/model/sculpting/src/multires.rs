@@ -1,6 +1,6 @@
 //! Multiresolution midpoint subdivision levels with hierarchical detail preservation across level switches.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::config::SculptConfig;
 use crate::mesh::{MeshError, SculptMesh};
@@ -24,10 +24,24 @@ impl MultiresStack {
 
     /// Subdivides current top level cleanly (each triangle splits into 4 midpoint triangles), preserving masks.
     pub fn subdivide(&mut self, cfg: &SculptConfig) -> Result<usize, MeshError> {
+        if self.levels.len() >= cfg.max_subdiv_levels {
+            return Err(MeshError::CapacityExceeded("max_subdiv_levels"));
+        }
         let cur = self.levels.last().unwrap();
+        let max_tris = cfg.max_faces.min(cfg.max_triangles);
+        let next_tri_count = cur
+            .triangles
+            .len()
+            .checked_mul(4)
+            .ok_or(MeshError::CapacityExceeded("max_faces"))?;
+        if next_tri_count > max_tris {
+            return Err(MeshError::CapacityExceeded("max_faces"));
+        }
+
         let mut new_pos = cur.positions.clone();
         let mut new_masks = cur.vert_masks.clone();
-        let mut edge_mid: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let est_edges = (cur.triangles.len() * 3) / 2 + cur.positions.len();
+        let mut edge_mid: HashMap<(usize, usize), usize> = HashMap::with_capacity(est_edges);
         let mut parent_pairs = Vec::new();
 
         let mut get_mid = |u: usize, v: usize| -> Result<usize, MeshError> {
@@ -52,7 +66,7 @@ impl MultiresStack {
             Ok(idx)
         };
 
-        let mut new_tris = Vec::with_capacity(cur.triangles.len() * 4);
+        let mut new_tris = Vec::with_capacity(next_tri_count);
         for &[a, b, c] in &cur.triangles {
             let ab = get_mid(a, b)?;
             let bc = get_mid(b, c)?;
@@ -88,19 +102,23 @@ impl MultiresStack {
             let hi = self.active_level;
             let lo = hi - 1;
             let n_lo = self.levels[lo].positions.len();
-            let deltas: Vec<[f64; 3]> = (0..n_lo)
-                .map(|i| [
-                    self.levels[hi].positions[i][0] - self.levels[lo].positions[i][0],
-                    self.levels[hi].positions[i][1] - self.levels[lo].positions[i][1],
-                    self.levels[hi].positions[i][2] - self.levels[lo].positions[i][2],
-                ])
-                .collect();
-            for i in 0..n_lo {
-                self.levels[lo].positions[i][0] += deltas[i][0];
-                self.levels[lo].positions[i][1] += deltas[i][1];
-                self.levels[lo].positions[i][2] += deltas[i][2];
+            let mut any_changed = false;
+            {
+                let (lo_slice, hi_slice) = self.levels.split_at_mut(hi);
+                let lo_mesh = &mut lo_slice[lo];
+                let hi_mesh = &hi_slice[0];
+                for i in 0..n_lo {
+                    let hp = hi_mesh.positions[i];
+                    let lp = &mut lo_mesh.positions[i];
+                    if hp[0] != lp[0] || hp[1] != lp[1] || hp[2] != lp[2] {
+                        *lp = hp;
+                        any_changed = true;
+                    }
+                }
             }
-            self.levels[lo].recompute_normals();
+            if any_changed {
+                self.levels[lo].recompute_normals();
+            }
             self.active_level = lo;
         }
         while self.active_level < target {

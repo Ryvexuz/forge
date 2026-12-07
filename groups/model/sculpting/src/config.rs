@@ -11,6 +11,8 @@ pub struct SculptConfig {
     pub max_config_bytes: usize,
     pub max_vertices: usize,
     pub max_faces: usize,
+    pub max_triangles: usize,
+    pub max_subdiv_levels: usize,
     pub max_dabs: usize,
     pub max_undo_steps: usize,
     pub coord_abs_max: f64,
@@ -156,6 +158,8 @@ impl SculptConfig {
             "max_config_bytes",
             "max_vertices",
             "max_faces",
+            "max_triangles",
+            "max_subdiv_levels",
             "max_dabs",
             "max_undo_steps",
             "coord_abs_max",
@@ -180,6 +184,16 @@ impl SculptConfig {
         }
         let max_vertices = req_usize(&map, "max_vertices", 16, 20_000_000)?;
         let max_faces = req_usize(&map, "max_faces", 8, 40_000_000)?;
+        let max_triangles = if map.contains_key("max_triangles") {
+            req_usize(&map, "max_triangles", 8, 40_000_000)?
+        } else {
+            max_faces
+        };
+        let max_subdiv_levels = if map.contains_key("max_subdiv_levels") {
+            req_usize(&map, "max_subdiv_levels", 1, 16)?
+        } else {
+            8
+        };
         let max_dabs = req_usize(&map, "max_dabs", 1, 1_000_000)?;
         let max_undo_steps = req_usize(&map, "max_undo_steps", 1, 8192)?;
         let coord_abs_max = req_f64(&map, "coord_abs_max", 1.0, 1e8)?;
@@ -187,13 +201,15 @@ impl SculptConfig {
         let radius_max = req_f64(&map, "radius_max", radius_min, coord_abs_max)?;
         let strength_max = req_f64(&map, "strength_max", 0.01, 1000.0)?;
         let displacement_atol = req_f64(&map, "displacement_atol", 1e-12, 1e-2)?;
-        let bench_faces = req_usize(&map, "bench_faces", 100, max_faces)?;
+        let bench_faces = req_usize(&map, "bench_faces", 100, max_faces.max(max_triangles))?;
         let artifact_subdir = validate_rel_path(map.get("artifact_subdir").ok_or(ConfigError::MissingKey("artifact_subdir"))?)?;
         let suite_manifest = validate_rel_path(map.get("suite_manifest").ok_or(ConfigError::MissingKey("suite_manifest"))?)?;
         Ok(Self {
             max_config_bytes,
             max_vertices,
             max_faces,
+            max_triangles,
+            max_subdiv_levels,
             max_dabs,
             max_undo_steps,
             coord_abs_max,

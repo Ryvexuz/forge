@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::config::SculptConfig;
-use crate::mesh::SculptMesh;
+use crate::mesh::{ChunkGrid, SculptDelta, SculptMesh, VertexDelta};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SculptDab {
@@ -140,4 +140,92 @@ pub fn apply_dab(mesh: &mut SculptMesh, dab: &SculptDab, cfg: &SculptConfig) -> 
     }
     mesh.recompute_normals();
     Ok(touched)
+}
+
+#[derive(Debug, Clone)]
+pub struct DabDirtyResult {
+    pub touched_verts: usize,
+    pub displaced_chunks: Vec<usize>,
+    pub normal_chunks: Vec<usize>,
+    pub dirty_vert_spans: Vec<(u32, u32)>,
+    pub delta: SculptDelta,
+}
+
+/// Applies one validated sculpt dab using [`ChunkGrid`] spatial culling, recomputes normals ONLY
+/// on displaced chunks and their 1-ring boundary neighbors, and returns a compact [`SculptDelta`]
+/// plus coalesced GPU vertex buffer upload spans.
+pub fn apply_dab_dirty_chunks(
+    mesh: &mut SculptMesh,
+    grid: &mut ChunkGrid,
+    dab: &SculptDab,
+    cfg: &SculptConfig,
+) -> Result<DabDirtyResult, BrushError> {
+    if !dab.x.is_finite() || !dab.y.is_finite() || !dab.z.is_finite() {
+        return Err(BrushError::OutOfBandDab("coord_abs_max"));
+    }
+    if !dab.radius.is_finite() || dab.radius < cfg.radius_min || dab.radius > cfg.radius_max {
+        return Err(BrushError::OutOfBandDab("radius"));
+    }
+    if !dab.pressure.is_finite() || !(0.0..=1.0).contains(&dab.pressure) || !dab.strength.is_finite() {
+        return Err(BrushError::OutOfBandDab("strength"));
+    }
+    let r2 = dab.radius * dab.radius;
+    let inv_r2 = 1.0 / r2;
+    let dab_pt = [dab.x, dab.y, dab.z];
+
+    let mut pending: Vec<VertexDelta> = Vec::new();
+    let mut displaced_chunks: Vec<usize> = Vec::new();
+
+    for (cid, ch) in grid.chunks.iter().enumerate() {
+        if ch.vert_indices.is_empty() || ch.dist_sq_to_aabb(dab_pt) >= r2 {
+            continue;
+        }
+        let mut chunk_touched = false;
+        for &vi_u32 in &ch.vert_indices {
+            let vi = vi_u32 as usize;
+            let p = mesh.positions[vi];
+            let dx = p[0] - dab.x;
+            let dy = p[1] - dab.y;
+            let dz = p[2] - dab.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < r2 {
+                let t = 1.0 - d2 * inv_r2;
+                let falloff = t * t;
+                let disp = dab.strength * dab.pressure * mesh.vert_masks[vi] * falloff;
+                let n = mesh.normals[vi];
+                let np = [p[0] + n[0] * disp, p[1] + n[1] * disp, p[2] + n[2] * disp];
+                if np.iter().any(|c| !c.is_finite() || c.abs() > cfg.coord_abs_max) {
+                    return Err(BrushError::OutOfBandDab("coord_abs_max"));
+                }
+                pending.push(VertexDelta {
+                    index: vi_u32,
+                    old_pos: p,
+                    new_pos: np,
+                });
+                chunk_touched = true;
+            }
+        }
+        if chunk_touched {
+            displaced_chunks.push(cid);
+        }
+    }
+
+    for vd in &pending {
+        mesh.positions[vd.index as usize] = vd.new_pos;
+    }
+    let (normal_chunks, dirty_vert_spans) =
+        grid.recompute_normals_for_dirty_chunks(mesh, &displaced_chunks);
+    let touched_verts = pending.len();
+    let delta = SculptDelta {
+        verts: pending,
+        normal_chunks: normal_chunks.clone(),
+    };
+
+    Ok(DabDirtyResult {
+        touched_verts,
+        displaced_chunks,
+        normal_chunks,
+        dirty_vert_spans,
+        delta,
+    })
 }
