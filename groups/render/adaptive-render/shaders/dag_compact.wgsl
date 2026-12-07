@@ -20,7 +20,7 @@ struct DagCutUniforms {
     cut_params: vec4<f32>,         // x = target_err_px, y = sw_threshold_px, z = voxel_crossover_px, w = subpixel_cull_px
     depth_params: vec4<f32>,       // x = current_near_z, y = current_far_z, z = prev_near_z, w = occ_cap_bits
     screen_and_flags: vec4<u32>,   // x = width, y = height, z = cluster_count, w = flags (bit0=frustum, bit1=backface, bit2=prev_hiz, bit3=two_pass)
-    mip_info_hdr: vec4<u32>,       // x = prev_mip_count, y = curr_mip_count, z = occluded_cap, w = 0
+    mip_info_hdr: vec4<u32>,       // x = prev_mip_count, y = curr_mip_count, z = occluded_cap, w = instance_count
     mip_table: array<vec4<u32>, 16>,
 };
 
@@ -50,14 +50,23 @@ struct GpuDagClusterMeta {
     dag_flags: u32, // bit0 = has_child, bit1 = has_parent, bit2 = is_foliage, bit3 = has_voxel
 };
 
+struct GpuInstance {
+    model: mat4x4<f32>,
+    inv_model: mat4x4<f32>,
+    sphere_center_scale: vec4<f32>,
+    mesh_range: vec4<u32>,
+    tint_and_radius: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> dcu: DagCutUniforms;
 @group(0) @binding(1) var<storage, read> clusters: array<GpuCluster>;
 @group(0) @binding(2) var<storage, read> dag_meta: array<GpuDagClusterMeta>;
 @group(0) @binding(3) var<storage, read> hiz_pyramid: array<u32>;
-@group(0) @binding(4) var<storage, read_write> active_items: array<u32>;
-@group(0) @binding(5) var<storage, read_write> occluded_clusters: array<u32>;
+@group(0) @binding(4) var<storage, read_write> active_items: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read_write> occluded_clusters: array<vec2<u32>>;
 @group(0) @binding(6) var<storage, read_write> indirect_args: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> out_stats: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read> instances: array<GpuInstance>;
 
 fn project_error_px(err_world: f32, sphere_center: vec3<f32>, sphere_radius: f32) -> f32 {
     let dist_surf = max(length(sphere_center - dcu.cam_eye_proj_scale.xyz) - sphere_radius, 0.1);
@@ -91,7 +100,15 @@ fn is_cone_backfacing(
     return dot(cone_axis, dir_to_eye) < -sin_sum;
 }
 
-fn test_cluster_hiz_occluded(cl: GpuCluster, near_z_encode: f32, mip_count: u32) -> bool {
+fn normalize_or_up(v: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    if (l2 > 1e-24) {
+        return v * inverseSqrt(l2);
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+fn test_cluster_hiz_occluded(cl: GpuCluster, inst: GpuInstance, near_z_encode: f32, mip_count: u32) -> bool {
     if (mip_count == 0u) {
         return false;
     }
@@ -111,7 +128,8 @@ fn test_cluster_hiz_occluded(cl: GpuCluster, near_z_encode: f32, mip_count: u32)
         let fx = select(0.0, 1.0, (ci & 1u) != 0u);
         let fy = select(0.0, 1.0, (ci & 2u) != 0u);
         let fz = select(0.0, 1.0, (ci & 4u) != 0u);
-        let wp = cl.origin + vec3<f32>(fx, fy, fz) * cl.extent;
+        let local_p = cl.origin + vec3<f32>(fx, fy, fz) * cl.extent;
+        let wp = (inst.model * vec4<f32>(local_p, 1.0)).xyz;
         let clip = dcu.view_proj * vec4<f32>(wp, 1.0);
         if (clip.w <= max(near_proj * 1.01, 0.05)) {
             return false;
@@ -169,16 +187,21 @@ fn test_cluster_hiz_occluded(cl: GpuCluster, near_z_encode: f32, mip_count: u32)
 }
 
 fn emit_cluster_items(
+    inst_id: u32,
     cid: u32,
     cl: GpuCluster,
     dm: GpuDagClusterMeta,
+    inst: GpuInstance,
     is_pass2: bool,
 ) {
-    let dist_center = max(length(cl.sphere_center - dcu.cam_eye_proj_scale.xyz), 0.1);
+    let s = inst.sphere_center_scale.w;
+    let cl_center_w = (inst.model * vec4<f32>(cl.sphere_center, 1.0)).xyz;
+    let cl_radius_w = cl.sphere_radius * s;
+    let dist_center = max(length(cl_center_w - dcu.cam_eye_proj_scale.xyz), 0.1);
     let proj_scale = dcu.cam_eye_proj_scale.w;
-    let cluster_px = (2.0 * cl.sphere_radius * proj_scale) / dist_center;
+    let cluster_px = (2.0 * cl_radius_w * proj_scale) / dist_center;
     let tri_count = max(f32(cl.tri_count), 1.0);
-    let avg_tri_px = (2.0 * cl.sphere_radius / sqrt(tri_count)) * proj_scale / dist_center;
+    let avg_tri_px = (2.0 * cl_radius_w / sqrt(tri_count)) * proj_scale / dist_center;
 
     let is_foliage = (dm.dag_flags & 4u) != 0u;
     let has_voxel = (dm.dag_flags & 8u) != 0u;
@@ -196,12 +219,12 @@ fn emit_cluster_items(
             let base = atomicLoad(&indirect_args[29]);
             let rel = atomicAdd(&indirect_args[27], 1u);
             if (base + rel < vox_cap) {
-                active_items[tri_cap + base + rel] = dm.voxel_brick_idx;
+                active_items[tri_cap + base + rel] = vec2<u32>(inst_id, dm.voxel_brick_idx);
             }
         } else {
             let slot = atomicAdd(&indirect_args[15], 1u);
             if (slot < vox_cap) {
-                active_items[tri_cap + slot] = dm.voxel_brick_idx;
+                active_items[tri_cap + slot] = vec2<u32>(inst_id, dm.voxel_brick_idx);
             }
         }
         atomicAdd(&out_stats[2], 1u);
@@ -212,13 +235,13 @@ fn emit_cluster_items(
             let abs_base = base + rel;
             let write_cnt = select(0u, min(cl.tri_count, tri_cap - abs_base), abs_base < tri_cap);
             for (var ti = 0u; ti < write_cnt; ti = ti + 1u) {
-                active_items[abs_base + ti] = (cid << 8u) | ti;
+                active_items[abs_base + ti] = vec2<u32>(inst_id, (cid << 8u) | ti);
             }
         } else {
             let tbase = atomicAdd(&indirect_args[11], cl.tri_count);
             let write_cnt = select(0u, min(cl.tri_count, tri_cap - tbase), tbase < tri_cap);
             for (var ti = 0u; ti < write_cnt; ti = ti + 1u) {
-                active_items[tbase + ti] = (cid << 8u) | ti;
+                active_items[tbase + ti] = vec2<u32>(inst_id, (cid << 8u) | ti);
             }
         }
         if (avg_tri_px <= dcu.cut_params.y) {
@@ -254,20 +277,45 @@ fn dag_cut_compact_pass1(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let cid = gid.y * (nwg.x * 64u) + gid.x;
-    if (cid >= dcu.screen_and_flags.z) {
+    let instance_count = dcu.mip_info_hdr.w;
+    var inst_id = 0u;
+    var cid = 0u;
+    if (instance_count == 0u) {
         return;
+    } else if (instance_count == 1u) {
+        let local_cid = gid.y * (nwg.x * 64u) + gid.x;
+        let inst0 = instances[0u];
+        if (local_cid >= inst0.mesh_range.y) {
+            return;
+        }
+        inst_id = 0u;
+        cid = inst0.mesh_range.x + local_cid;
+    } else {
+        inst_id = gid.y;
+        let local_cid = gid.x;
+        if (inst_id >= instance_count) {
+            return;
+        }
+        let inst_range = instances[inst_id].mesh_range;
+        if (local_cid >= inst_range.y) {
+            return;
+        }
+        cid = inst_range.x + local_cid;
     }
 
+    let inst = instances[inst_id];
+    let s = inst.sphere_center_scale.w;
     let dm = dag_meta[cid];
     let target_err = dcu.cut_params.x;
     let has_child = (dm.dag_flags & 1u) != 0u;
     let has_parent = (dm.dag_flags & 2u) != 0u;
 
+    let child_center_w = (inst.model * vec4<f32>(dm.child_sphere_center, 1.0)).xyz;
+    let parent_center_w = (inst.model * vec4<f32>(dm.parent_sphere_center, 1.0)).xyz;
     let child_ok = !has_child
-        || project_error_px(dm.child_error, dm.child_sphere_center, dm.child_sphere_radius) <= target_err;
+        || project_error_px(dm.child_error * s, child_center_w, dm.child_sphere_radius * s) <= target_err;
     let parent_split = !has_parent
-        || project_error_px(dm.parent_error, dm.parent_sphere_center, dm.parent_sphere_radius) > target_err;
+        || project_error_px(dm.parent_error * s, parent_center_w, dm.parent_sphere_radius * s) > target_err;
 
     if (!(child_ok && parent_split)) {
         return;
@@ -275,12 +323,14 @@ fn dag_cut_compact_pass1(
 
     atomicAdd(&out_stats[7], 1u);
     let cl = clusters[cid];
+    let cl_center_w = (inst.model * vec4<f32>(cl.sphere_center, 1.0)).xyz;
+    let cl_radius_w = cl.sphere_radius * s;
 
     let enable_frustum = (dcu.screen_and_flags.w & 1u) != 0u;
     if (enable_frustum) {
         for (var p = 0u; p < 6u; p = p + 1u) {
             let pl = dcu.frustum_planes[p];
-            if (dot(pl.xyz, cl.sphere_center) + pl.w < -cl.sphere_radius) {
+            if (dot(pl.xyz, cl_center_w) + pl.w < -cl_radius_w) {
                 atomicAdd(&out_stats[3], 1u);
                 return;
             }
@@ -288,12 +338,13 @@ fn dag_cut_compact_pass1(
     }
 
     let enable_backface = (dcu.screen_and_flags.w & 2u) != 0u;
+    let cone_axis_w = normalize_or_up((inst.model * vec4<f32>(dm.cone_axis, 0.0)).xyz);
     if (enable_backface
         && is_cone_backfacing(
             dcu.cam_eye_proj_scale.xyz,
-            cl.sphere_center,
-            cl.sphere_radius,
-            dm.cone_axis,
+            cl_center_w,
+            cl_radius_w,
+            cone_axis_w,
             dm.cone_cos_half_angle,
         )
     ) {
@@ -301,25 +352,25 @@ fn dag_cut_compact_pass1(
         return;
     }
 
-    let dist_center = max(length(cl.sphere_center - dcu.cam_eye_proj_scale.xyz), 0.1);
-    let cluster_px = (2.0 * cl.sphere_radius * dcu.cam_eye_proj_scale.w) / dist_center;
+    let dist_center = max(length(cl_center_w - dcu.cam_eye_proj_scale.xyz), 0.1);
+    let cluster_px = (2.0 * cl_radius_w * dcu.cam_eye_proj_scale.w) / dist_center;
     if (cluster_px < dcu.cut_params.w) {
         atomicAdd(&out_stats[5], 1u);
         return;
     }
 
     let enable_prev_hiz = (dcu.screen_and_flags.w & 4u) != 0u;
-    if (enable_prev_hiz && test_cluster_hiz_occluded(cl, dcu.depth_params.z, dcu.mip_info_hdr.x)) {
+    if (enable_prev_hiz && test_cluster_hiz_occluded(cl, inst, dcu.depth_params.z, dcu.mip_info_hdr.x)) {
         let occ_cap = dcu.mip_info_hdr.z;
         let slot = atomicAdd(&indirect_args[19], 1u);
         if (slot < occ_cap) {
-            occluded_clusters[slot] = cid;
+            occluded_clusters[slot] = vec2<u32>(inst_id, cid);
         }
         atomicAdd(&out_stats[6], 1u);
         return;
     }
 
-    emit_cluster_items(cid, cl, dm, false);
+    emit_cluster_items(inst_id, cid, cl, dm, inst, false);
 }
 
 @compute @workgroup_size(1, 1, 1)
@@ -349,15 +400,18 @@ fn dag_cut_compact_pass2(
         return;
     }
 
-    let cid = occluded_clusters[idx];
+    let occ_entry = occluded_clusters[idx];
+    let inst_id = occ_entry.x;
+    let cid = occ_entry.y;
+    let inst = instances[inst_id];
     let cl = clusters[cid];
-    if (test_cluster_hiz_occluded(cl, dcu.depth_params.x, dcu.mip_info_hdr.y)) {
+    if (test_cluster_hiz_occluded(cl, inst, dcu.depth_params.x, dcu.mip_info_hdr.y)) {
         return;
     }
 
     let dm = dag_meta[cid];
     atomicAdd(&out_stats[8], 1u);
-    emit_cluster_items(cid, cl, dm, true);
+    emit_cluster_items(inst_id, cid, cl, dm, inst, true);
 }
 
 @compute @workgroup_size(1, 1, 1)

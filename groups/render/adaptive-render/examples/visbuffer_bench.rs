@@ -1,6 +1,9 @@
 use std::time::Instant;
 
-use adaptive_geom::{CameraView, ClusterDag, CutConfig, SourceMesh, VoxelBrickLod, VoxelGiGrid};
+use adaptive_geom::{
+    BiomePropKind, CameraView, ClusterDag, CutConfig, DagScene, SourceMesh, VoxelBrickLod,
+    VoxelGiGrid,
+};
 use adaptive_render::{AdaptiveVisRenderer, VisDebugMode};
 
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
@@ -12,7 +15,14 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn parse_budget_arg() -> f64 {
+struct BenchArgs {
+    budget_p95_ms: f64,
+    instanced_10m: bool,
+}
+
+fn parse_args() -> BenchArgs {
+    let mut budget_p95_ms = 16.7;
+    let mut instanced_10m = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--budget-p95-ms" {
@@ -21,15 +31,19 @@ fn parse_budget_arg() -> f64 {
                 .expect("missing value after --budget-p95-ms")
                 .parse::<f64>()
                 .expect("invalid float for --budget-p95-ms");
-            return val;
-        }
-        if let Some(rest) = arg.strip_prefix("--budget-p95-ms=") {
-            return rest
+            budget_p95_ms = val;
+        } else if let Some(rest) = arg.strip_prefix("--budget-p95-ms=") {
+            budget_p95_ms = rest
                 .parse::<f64>()
                 .expect("invalid float for --budget-p95-ms");
+        } else if arg == "--instanced-10m" {
+            instanced_10m = true;
         }
     }
-    16.7
+    BenchArgs {
+        budget_p95_ms,
+        instanced_10m,
+    }
 }
 
 fn build_2m_scene() -> (ClusterDag, VoxelGiGrid) {
@@ -73,8 +87,213 @@ fn build_2m_scene() -> (ClusterDag, VoxelGiGrid) {
     (dag, gi)
 }
 
+fn build_10m_instanced_scene() -> (DagScene, VoxelGiGrid) {
+    let tile_size = 50.0_f32;
+    let tile_mesh = SourceMesh::terrain_grid(250, 250, tile_size, 14.0);
+    let canopy_mesh = SourceMesh::canopy_forest(16, 42);
+    let prop_mesh = SourceMesh::biome_prop(BiomePropKind::AlpinePine, 7);
+
+    let tile_dag = ClusterDag::build(&tile_mesh);
+    let canopy_dag = ClusterDag::build(&canopy_mesh);
+    let prop_dag = ClusterDag::build(&prop_mesh);
+
+    let bricks: Vec<VoxelBrickLod> = tile_dag.levels[0]
+        .cluster_ids
+        .iter()
+        .filter_map(|&cid| {
+            tile_dag.clusters[cid]
+                .voxel_brick_idx
+                .map(|bi| tile_dag.voxels[bi].clone())
+        })
+        .collect();
+    let mut gi = VoxelGiGrid::new(32, 12, 32, [-240.0, -5.0, -240.0], 15.0);
+    gi.inject_bricks(&bricks);
+    gi.propagate_sun_sky_bounce([0.55, 0.78, 0.30], [3.5, 3.2, 2.7], [0.45, 0.65, 0.95], 2);
+
+    let mut scene = DagScene::new();
+    let tile_id = scene.add_mesh("terrain_tile", tile_dag);
+    let canopy_id = scene.add_mesh("canopy_cluster", canopy_dag);
+    let prop_id = scene.add_mesh("alpine_pine", prop_dag);
+
+    let mut inst_id = 1u64;
+    // 9x9 = 81 terrain tiles * 125,000 tris = 10,125,000 instanced tris.
+    for gz in 0..9 {
+        for gx in 0..9 {
+            let tx = (gx as f32 - 4.0) * tile_size;
+            let tz = (gz as f32 - 4.0) * tile_size;
+            let tint = [
+                0.88 + 0.12 * ((gx % 3) as f32 * 0.5),
+                0.92 + 0.08 * ((gz % 2) as f32),
+                0.88,
+            ];
+            scene
+                .add_instance_trs(inst_id, tile_id, [tx, 0.0, tz], 0.0, 1.0, tint)
+                .expect("add terrain instance");
+            inst_id += 1;
+        }
+    }
+    // 512 instanced canopy clusters.
+    for i in 0..512 {
+        let gx = (i % 32) as f32 - 15.5;
+        let gz = (i / 32) as f32 - 7.5;
+        let tx = gx * 13.0;
+        let tz = gz * 26.0;
+        let yaw = (i as f32) * 0.41;
+        let scale = 0.8 + ((i % 5) as f32) * 0.12;
+        scene
+            .add_instance_trs(inst_id, canopy_id, [tx, 5.0, tz], yaw, scale, [0.9, 1.0, 0.85])
+            .expect("add canopy instance");
+        inst_id += 1;
+    }
+    // 256 instanced alpine pine props.
+    for i in 0..256 {
+        let gx = (i % 16) as f32 - 7.5;
+        let gz = (i / 16) as f32 - 7.5;
+        let tx = gx * 25.0 + 4.0;
+        let tz = gz * 25.0 + 4.0;
+        let yaw = (i as f32) * 0.73;
+        let scale = 1.0 + ((i % 4) as f32) * 0.2;
+        scene
+            .add_instance_trs(inst_id, prop_id, [tx, 3.0, tz], yaw, scale, [0.92, 0.98, 0.90])
+            .expect("add prop instance");
+        inst_id += 1;
+    }
+
+    assert!(
+        scene.total_instanced_tri_count() >= 10_000_000,
+        "expected >= 10,000,000 instanced tris, got {}",
+        scene.total_instanced_tri_count()
+    );
+    (scene, gi)
+}
+
+fn run_instanced_10m_bench(budget_p95_ms: f64) {
+    let (scene, gi) = build_10m_instanced_scene();
+    let mut renderer = AdaptiveVisRenderer::new().expect("failed to init wgpu renderer");
+    renderer
+        .upload_instanced_scene(&scene, Some(&gi))
+        .expect("failed to upload 10M-tri instanced scene");
+
+    let width = 1280u32;
+    let height = 720u32;
+    let cfg = CutConfig {
+        target_err_px: 1.0,
+        sw_threshold_px: 8.0,
+        voxel_crossover_px: 1.5,
+        subpixel_cull_px: 0.5,
+    };
+
+    for w in 0..3 {
+        let ang = w as f32 * 0.2;
+        let eye = [ang.cos() * 210.0, 68.0, ang.sin() * 210.0];
+        let view = CameraView {
+            eye,
+            forward: normalize3([-eye[0], 12.0 - eye[1], -eye[2]]),
+            fov_y_rad: 60.0_f32.to_radians(),
+            viewport_w: width,
+            viewport_h: height,
+            enable_frustum: true,
+            enable_backface: true,
+        };
+        let _ = renderer
+            .render_instanced_two_pass(&scene, &view, &cfg, VisDebugMode::Shaded, width, height)
+            .expect("warmup instanced render failed");
+    }
+
+    const FRAMES: usize = 60;
+    let mut frame_times_ms = Vec::with_capacity(FRAMES);
+    let mut total_active_tris = 0usize;
+
+    for i in 0..FRAMES {
+        let t = i as f32 / FRAMES as f32;
+        let angle = t * std::f32::consts::TAU;
+        let dist = 160.0 + 260.0 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+        let height_eye = 45.0 + 110.0 * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+        let eye = [angle.cos() * dist, height_eye, angle.sin() * dist];
+
+        let view = CameraView {
+            eye,
+            forward: normalize3([-eye[0], 14.0 - eye[1], -eye[2]]),
+            fov_y_rad: 60.0_f32.to_radians(),
+            viewport_w: width,
+            viewport_h: height,
+            enable_frustum: true,
+            enable_backface: true,
+        };
+
+        let t0 = Instant::now();
+        let (frame, stats) = renderer
+            .render_instanced_two_pass(&scene, &view, &cfg, VisDebugMode::Shaded, width, height)
+            .expect("instanced benchmark render failed");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        frame_times_ms.push(elapsed_ms);
+
+        assert!(
+            stats.hw_clusters + stats.sw_clusters + stats.voxel_bricks > 0,
+            "instanced frame {i} produced empty cut: {stats:?}"
+        );
+
+        let cut = scene.select_cut(&view, &cfg);
+        total_active_tris += cut.active_tris;
+
+        let first: [u8; 4] = frame.pixels[0..4].try_into().unwrap();
+        let varied = frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .step_by(16)
+            .filter(|&&px| px != first)
+            .count();
+        if varied == 0 {
+            eprintln!("visbuffer_bench_instanced: frame {i} produced uniform/empty pixels");
+            std::process::exit(1);
+        }
+    }
+
+    frame_times_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95_idx = ((FRAMES as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(FRAMES - 1);
+    let p95_ms = frame_times_ms[p95_idx];
+
+    let unique_tris = scene.unique_source_tri_count();
+    let instanced_tris = scene.total_instanced_tri_count();
+    let avg_active_tris = total_active_tris / FRAMES;
+    let backend_label = format!(
+        "{:?}:{}",
+        renderer.adapter_backend(),
+        renderer.adapter_name()
+    )
+    .replace(' ', "_");
+
+    if p95_ms > budget_p95_ms {
+        eprintln!(
+            "visbuffer_bench_instanced: FAIL p95_ms={p95_ms:.3} exceeded budget={budget_p95_ms:.3} \
+             (unique_tris={unique_tris} instanced_tris={instanced_tris} instances={} active_tris={avg_active_tris} backend={backend_label})",
+            scene.instances.len()
+        );
+        std::process::exit(1);
+    }
+
+    println!(
+        "visbuffer_bench_instanced: ok unique_tris={} instanced_tris={} instances={} active_tris={} p95_ms={:.3} backend={}",
+        unique_tris,
+        instanced_tris,
+        scene.instances.len(),
+        avg_active_tris,
+        p95_ms,
+        backend_label
+    );
+}
+
 fn main() {
-    let budget_p95_ms = parse_budget_arg();
+    let args = parse_args();
+    if args.instanced_10m {
+        run_instanced_10m_bench(args.budget_p95_ms);
+        return;
+    }
+    let budget_p95_ms = args.budget_p95_ms;
     let (dag, gi) = build_2m_scene();
 
     let mut renderer = AdaptiveVisRenderer::new().expect("failed to init wgpu renderer");

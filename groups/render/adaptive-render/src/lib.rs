@@ -8,7 +8,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Mutex;
 
-use adaptive_geom::{CameraView, ClusterDag, CutConfig, CutSelection, VoxelGiGrid};
+use adaptive_geom::{CameraView, ClusterDag, CutConfig, CutSelection, DagScene, VoxelGiGrid};
 use bytemuck::{Pod, Zeroable};
 
 /// Serializes `wgpu` instance/adapter/device initialization across parallel test threads.
@@ -172,6 +172,16 @@ struct DagCutUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuInstance {
+    model: [[f32; 4]; 4],          // 64B
+    inv_model: [[f32; 4]; 4],      // 64B
+    sphere_center_scale: [f32; 4], // 16B: xyz = world sphere center, w = uniform_scale
+    mesh_range: [u32; 4],          // 16B: [cluster_offset, cluster_count, voxel_offset, instance_flags]
+    tint_and_radius: [f32; 4],     // 16B: xyz = color_tint, w = world_bounds_radius
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuDagClusterMeta {
     child_sphere_center: [f32; 3],
     child_sphere_radius: f32,
@@ -233,6 +243,13 @@ struct UploadedScene {
     geom_data_buf: wgpu::Buffer,
     voxel_bricks_buf: wgpu::Buffer,
     gi_irradiance_buf: wgpu::Buffer,
+    instances_buf: wgpu::Buffer,
+    instances_cap: usize,
+    instance_count: usize,
+    max_clusters_per_mesh: usize,
+    first_inst_cluster_count: usize,
+    mesh_sig: u64,
+    inst_sig: u64,
     gi_origin: [f32; 3],
     gi_inv_cell: f32,
     gi_dims: [u32; 4],
@@ -336,7 +353,7 @@ pub struct AdaptiveVisRenderer {
     bg_dag_compact: Option<wgpu::BindGroup>,
 
     scene: Option<UploadedScene>,
-    scratch_active_items: Vec<u32>,
+    scratch_active_items: Vec<[u32; 2]>,
 }
 
 fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType, min_size: u64) -> wgpu::BindGroupLayoutEntry {
@@ -375,16 +392,41 @@ impl AdaptiveVisRenderer {
     pub fn new() -> Result<Self, VisError> {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
+        let backends = wgpu::Backends::from_env()
+            .unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
+            backends,
             ..Default::default()
         });
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
+        let desired_name = std::env::var("WGPU_ADAPTER_NAME")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let adapter = if let Some(ref needle) = desired_name {
+            instance
+                .enumerate_adapters(backends)
+                .into_iter()
+                .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
+                .or_else(|| {
+                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: true,
+                    }))
+                    .filter(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
+                })
+        } else {
+            None
+        }
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            }))
+        })
         .or_else(|| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -434,7 +476,6 @@ impl AdaptiveVisRenderer {
                     std::mem::size_of::<Uniforms>() as u64,
                 ),
                 bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 4),
-                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: false }, 128),
             ],
         });
 
@@ -447,32 +488,34 @@ impl AdaptiveVisRenderer {
                     std::mem::size_of::<GpuCluster>() as u64,
                 ),
                 bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }, 4),
-                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }, 4),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }, 8),
                 bgl_entry(
                     3,
                     wgpu::BufferBindingType::Storage { read_only: true },
                     std::mem::size_of::<GpuVoxelBrick>() as u64,
                 ),
-                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+                bgl_entry(
+                    4,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    std::mem::size_of::<GpuInstance>() as u64,
+                ),
             ],
         });
 
         let bgl_large = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vis-bgl-large"),
-            entries: &[bgl_entry(
-                0,
-                wgpu::BufferBindingType::Storage { read_only: false },
-                4,
-            )],
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 128),
+            ],
         });
 
         let bgl_output = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vis-bgl-output"),
-            entries: &[bgl_entry(
-                0,
-                wgpu::BufferBindingType::Storage { read_only: false },
-                4,
-            )],
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+            ],
         });
 
         let bgl_empty = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -480,9 +523,9 @@ impl AdaptiveVisRenderer {
             entries: &[],
         });
 
-        let pl_frame_only = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("vis-pl-frame"),
-            bind_group_layouts: &[&bgl_frame],
+        let pl_clear = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vis-pl-clear"),
+            bind_group_layouts: &[&bgl_frame, &bgl_empty, &bgl_large],
             push_constant_ranges: &[],
         });
         let pl_raster = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -499,14 +542,14 @@ impl AdaptiveVisRenderer {
         let clear_pipeline = create_compute_pipeline(
             &device,
             "vis-clear",
-            &pl_frame_only,
+            &pl_clear,
             &shader,
             "clear_visbuffer",
         );
         let finalize_indirect_pipeline = create_compute_pipeline(
             &device,
             "vis-finalize-indirect",
-            &pl_frame_only,
+            &pl_clear,
             &shader,
             "finalize_indirect",
         );
@@ -754,10 +797,15 @@ impl AdaptiveVisRenderer {
                     std::mem::size_of::<GpuDagClusterMeta>() as u64,
                 ),
                 bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 4),
-                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }, 4),
-                bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }, 8),
+                bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }, 8),
                 bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: false }, 128),
                 bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: false }, 36),
+                bgl_entry(
+                    8,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    std::mem::size_of::<GpuInstance>() as u64,
+                ),
             ],
         });
         let pl_dag_compact = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -828,7 +876,7 @@ impl AdaptiveVisRenderer {
         let initial_active_items = 65_536;
         let active_items_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vis-active-items"),
-            size: (initial_active_items * 4) as u64,
+            size: (initial_active_items * 8) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -884,7 +932,7 @@ impl AdaptiveVisRenderer {
         let occluded_cluster_capacity = 16_384;
         let occluded_clusters_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vis-occluded-clusters"),
-            size: (occluded_cluster_capacity * 4) as u64,
+            size: (occluded_cluster_capacity * 8) as u64,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -895,22 +943,16 @@ impl AdaptiveVisRenderer {
             mapped_at_creation: false,
         });
         let dag_stats_readback_buf = create_readback_buf(&device, 9);
+        let dummy_gi_buf = create_storage_init(&device, "vis-dummy-gi", &[[0.0_f32; 4]]);
 
-        let bg_frame = make_frame_bg(&device, &bgl_frame, &uniforms_buf, &vis_buf, &indirect_buf);
+        let bg_frame = make_frame_bg(&device, &bgl_frame, &uniforms_buf, &vis_buf);
         let bg_empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vis-bg-empty"),
             layout: &bgl_empty,
             entries: &[],
         });
-        let bg_large = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vis-bg-large"),
-            layout: &bgl_large,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: large_queue_buf.as_entire_binding(),
-            }],
-        });
-        let bg_output = make_output_bg(&device, &bgl_output, &out_pixels_buf);
+        let bg_large = make_large_bg(&device, &bgl_large, &large_queue_buf, &indirect_buf);
+        let bg_output = make_output_bg(&device, &bgl_output, &out_pixels_buf, &dummy_gi_buf);
 
         Ok(Self {
             device,
@@ -1159,16 +1201,38 @@ impl AdaptiveVisRenderer {
             _ => (vec![[0.0_f32; 4]], [0.0; 3], 1.0, [1u32, 1u32, 1u32, 0u32]),
         };
 
+        if !bounds_min[0].is_finite() {
+            bounds_min = [0.0; 3];
+            bounds_max = [0.0; 3];
+        }
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let center = [
+            0.5 * (bounds_min[0] + bounds_max[0]),
+            0.5 * (bounds_min[1] + bounds_max[1]),
+            0.5 * (bounds_min[2] + bounds_max[2]),
+        ];
+        let radius = 0.5 * dist3(bounds_min, bounds_max);
+        let gpu_instances = [GpuInstance {
+            model: identity,
+            inv_model: identity,
+            sphere_center_scale: [center[0], center[1], center[2], 1.0],
+            mesh_range: [0, cluster_meta.len() as u32, 0, 0],
+            tint_and_radius: [1.0, 1.0, 1.0, radius],
+        }];
+
         let clusters_buf = create_storage_init(&self.device, "vis-clusters", &gpu_clusters);
         let dag_meta_buf = create_storage_init(&self.device, "vis-dag-meta", &gpu_dag_meta);
         let geom_data_buf = create_storage_init(&self.device, "vis-geom-data", &geom_data);
         let voxel_bricks_buf = create_storage_init(&self.device, "vis-voxel-bricks", &gpu_bricks);
         let gi_irradiance_buf = create_storage_init(&self.device, "vis-gi-irradiance", &gi_data);
+        let instances_buf =
+            create_storage_init_copy(&self.device, "vis-instances", &gpu_instances);
 
-        if !bounds_min[0].is_finite() {
-            bounds_min = [0.0; 3];
-            bounds_max = [0.0; 3];
-        }
         let gpu_tri_cap = leaf_tri_count.saturating_mul(2).max(65_536);
         let gpu_voxel_cap = voxel_meta.len().max(4_096);
         let needed_items = gpu_tri_cap + gpu_voxel_cap;
@@ -1176,7 +1240,7 @@ impl AdaptiveVisRenderer {
             let new_cap = needed_items.next_power_of_two();
             self.active_items_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vis-active-items"),
-                size: (new_cap * 4) as u64,
+                size: (new_cap * 8) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1194,19 +1258,27 @@ impl AdaptiveVisRenderer {
             let new_cap = cluster_meta.len().next_power_of_two();
             self.occluded_clusters_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vis-occluded-clusters"),
-                size: (new_cap * 4) as u64,
+                size: (new_cap * 8) as u64,
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             });
             self.occluded_cluster_capacity = new_cap;
         }
 
+        let cluster_count = cluster_meta.len();
         let scene = UploadedScene {
             clusters_buf,
             dag_meta_buf,
             geom_data_buf,
             voxel_bricks_buf,
             gi_irradiance_buf,
+            instances_buf,
+            instances_cap: 1,
+            instance_count: 1,
+            max_clusters_per_mesh: cluster_count,
+            first_inst_cluster_count: cluster_count,
+            mesh_sig: 0,
+            inst_sig: 0,
             gi_origin,
             gi_inv_cell,
             gi_dims,
@@ -1224,10 +1296,306 @@ impl AdaptiveVisRenderer {
         Ok(())
     }
 
+    /// Uploads an instanced multi-mesh `DagScene` (packing each unique `DagMeshSlot` once
+    /// with zero vertex/cluster duplication) and an optional 3D `VoxelGiGrid`.
+    pub fn upload_instanced_scene(
+        &mut self,
+        scene: &DagScene,
+        gi: Option<&VoxelGiGrid>,
+    ) -> Result<(), VisError> {
+        if scene.instances.len() > 65_535 {
+            return Err(VisError::CapacityExceeded(format!(
+                "instance count {} exceeds max 65535",
+                scene.instances.len()
+            )));
+        }
+
+        let total_unique_clusters: usize =
+            scene.meshes.iter().map(|m| m.dag.clusters.len()).sum();
+        let total_unique_voxels: usize =
+            scene.meshes.iter().map(|m| m.dag.voxels.len()).sum();
+
+        let mut gpu_clusters = Vec::with_capacity(total_unique_clusters.max(1));
+        let mut gpu_dag_meta = Vec::with_capacity(total_unique_clusters.max(1));
+        let mut geom_data: Vec<u32> = Vec::with_capacity(total_unique_clusters * 192 + 1);
+        let mut cluster_meta = Vec::with_capacity(total_unique_clusters);
+        let mut gpu_bricks = Vec::with_capacity(total_unique_voxels.max(1));
+        let mut voxel_meta = Vec::with_capacity(total_unique_voxels);
+        let mut mesh_ranges: Vec<(u32, u32, u32)> = Vec::with_capacity(scene.meshes.len());
+        let mut max_clusters_per_mesh = 0usize;
+
+        for slot in &scene.meshes {
+            let dag = &slot.dag;
+            let cluster_offset = gpu_clusters.len() as u32;
+            let cluster_count = dag.clusters.len() as u32;
+            let voxel_offset = gpu_bricks.len() as u32;
+            max_clusters_per_mesh = max_clusters_per_mesh.max(dag.clusters.len());
+            mesh_ranges.push((cluster_offset, cluster_count, voxel_offset));
+
+            for c in &dag.clusters {
+                let vert_offset = geom_data.len() as u32;
+                for vi in 0..c.verts_q.len() {
+                    let q = c.verts_q[vi];
+                    let oct = c.normals_oct[vi];
+                    let col = c.colors[vi];
+                    let r = (col[0].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let g = (col[1].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let b = (col[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+                    geom_data.push((q[0] as u32) | ((q[1] as u32) << 16));
+                    geom_data.push(q[2] as u32);
+                    geom_data.push((oct[0] as u32) | ((oct[1] as u32) << 16));
+                    geom_data.push(r | (g << 8) | (b << 16) | (255u32 << 24));
+                }
+                let tri_offset = geom_data.len() as u32;
+                for &[a, b, d] in &c.tris {
+                    geom_data.push((a as u32) | ((b as u32) << 8) | ((d as u32) << 16));
+                }
+
+                gpu_clusters.push(GpuCluster {
+                    origin: c.origin,
+                    vert_offset,
+                    extent: c.extent,
+                    tri_offset,
+                    sphere_center: c.sphere_center,
+                    sphere_radius: c.sphere_radius,
+                    tri_count: c.tris.len() as u32,
+                    vert_count: c.verts_q.len() as u32,
+                    level: c.level as u32,
+                    flags: u32::from(c.is_foliage),
+                });
+
+                let (has_child, child_sphere_center, child_sphere_radius, child_error) =
+                    match c.child_group.and_then(|gid| dag.groups.get(gid)) {
+                        Some(g) => (true, g.sphere_center, g.sphere_radius, g.parent_error),
+                        None => (false, [0.0; 3], 0.0, 0.0),
+                    };
+                let (has_parent, parent_sphere_center, parent_sphere_radius, parent_error) =
+                    match c.parent_group.and_then(|gid| dag.groups.get(gid)) {
+                        Some(g) => (true, g.sphere_center, g.sphere_radius, g.parent_error),
+                        None => (false, [0.0; 3], 0.0, 0.0),
+                    };
+                let (has_voxel, voxel_brick_idx) = match c.voxel_brick_idx {
+                    Some(vi) => (true, voxel_offset + vi as u32),
+                    None => (false, 0),
+                };
+                let dag_flags = u32::from(has_child)
+                    | (u32::from(has_parent) << 1)
+                    | (u32::from(c.is_foliage) << 2)
+                    | (u32::from(has_voxel) << 3);
+
+                gpu_dag_meta.push(GpuDagClusterMeta {
+                    child_sphere_center,
+                    child_sphere_radius,
+                    parent_sphere_center,
+                    parent_sphere_radius,
+                    cone_axis: c.cone_axis,
+                    cone_cos_half_angle: c.cone_cos_half_angle,
+                    child_error,
+                    parent_error,
+                    voxel_brick_idx,
+                    dag_flags,
+                });
+                cluster_meta.push(ClusterMeta {
+                    sphere_center: c.sphere_center,
+                    sphere_radius: c.sphere_radius,
+                    tri_count: c.tris.len() as u32,
+                    voxel_brick_idx: c.voxel_brick_idx.map(|vi| voxel_offset as usize + vi),
+                });
+            }
+
+            for b in &dag.voxels {
+                let occ_lo = (b.occupancy & 0xFFFF_FFFF) as u32;
+                let occ_hi = (b.occupancy >> 32) as u32;
+                let occ_cnt = b.occupied_count().min(64);
+                let flags = u32::from(b.is_foliage) | (occ_cnt << 8);
+                let aniso_0_3 = (b.aniso_opacity[0] as u32)
+                    | ((b.aniso_opacity[1] as u32) << 8)
+                    | ((b.aniso_opacity[2] as u32) << 16)
+                    | ((b.aniso_opacity[3] as u32) << 24);
+                let aniso_4_5 = (b.aniso_opacity[4] as u32) | ((b.aniso_opacity[5] as u32) << 8);
+                gpu_bricks.push(GpuVoxelBrick {
+                    center: b.center,
+                    half_extent: b.half_extent,
+                    mean_albedo: b.mean_albedo,
+                    roughness: b.roughness,
+                    mean_normal: b.mean_normal,
+                    flags,
+                    occ_lo,
+                    occ_hi,
+                    aniso_0_3,
+                    aniso_4_5,
+                });
+                voxel_meta.push(VoxelMeta {
+                    center: b.center,
+                    half_extent: b.half_extent,
+                });
+            }
+        }
+
+        if gpu_clusters.is_empty() {
+            gpu_clusters.push(GpuCluster::zeroed());
+            gpu_dag_meta.push(GpuDagClusterMeta::zeroed());
+        }
+        if geom_data.is_empty() {
+            geom_data.push(0);
+        }
+        if gpu_bricks.is_empty() {
+            gpu_bricks.push(GpuVoxelBrick::zeroed());
+        }
+
+        let mut bounds_min = [f32::INFINITY; 3];
+        let mut bounds_max = [f32::NEG_INFINITY; 3];
+        let mut gpu_instances = Vec::with_capacity(scene.instances.len().max(1));
+        let mut total_instanced_clusters = 0usize;
+
+        for inst in &scene.instances {
+            let &(cluster_offset, cluster_count, voxel_offset) =
+                mesh_ranges.get(inst.mesh_id).ok_or_else(|| {
+                    VisError::DeviceRequest(format!(
+                        "DagInstance {} references invalid mesh_id {}",
+                        inst.id, inst.mesh_id
+                    ))
+                })?;
+            total_instanced_clusters += cluster_count as usize;
+            for k in 0..3 {
+                bounds_min[k] =
+                    bounds_min[k].min(inst.world_bounds_center[k] - inst.world_bounds_radius);
+                bounds_max[k] =
+                    bounds_max[k].max(inst.world_bounds_center[k] + inst.world_bounds_radius);
+            }
+            gpu_instances.push(GpuInstance {
+                model: inst.model_matrix,
+                inv_model: inst.inv_model_matrix,
+                sphere_center_scale: [
+                    inst.world_bounds_center[0],
+                    inst.world_bounds_center[1],
+                    inst.world_bounds_center[2],
+                    inst.uniform_scale,
+                ],
+                mesh_range: [cluster_offset, cluster_count, voxel_offset, inst.flags],
+                tint_and_radius: [
+                    inst.color_tint[0],
+                    inst.color_tint[1],
+                    inst.color_tint[2],
+                    inst.world_bounds_radius,
+                ],
+            });
+        }
+        let instance_count = scene.instances.len();
+        let first_inst_cluster_count = gpu_instances
+            .first()
+            .map_or(0, |gi| gi.mesh_range[1] as usize);
+        if gpu_instances.is_empty() {
+            gpu_instances.push(GpuInstance::zeroed());
+        }
+        if !bounds_min[0].is_finite() {
+            bounds_min = [0.0; 3];
+            bounds_max = [0.0; 3];
+        }
+
+        let (gi_data, gi_origin, gi_inv_cell, gi_dims) = match gi {
+            Some(grid) if grid.nx > 0 && grid.ny > 0 && grid.nz > 0 => {
+                let len = grid.nx * grid.ny * grid.nz;
+                let mut data = Vec::with_capacity(len);
+                for i in 0..len {
+                    let irr = grid.irradiance[i];
+                    let op = grid.opacity[i];
+                    data.push([irr[0], irr[1], irr[2], op]);
+                }
+                (
+                    data,
+                    grid.origin,
+                    1.0 / grid.cell_size.max(1e-3),
+                    [grid.nx as u32, grid.ny as u32, grid.nz as u32, 1u32],
+                )
+            }
+            _ => (vec![[0.0_f32; 4]], [0.0; 3], 1.0, [1u32, 1u32, 1u32, 0u32]),
+        };
+
+        let clusters_buf = create_storage_init(&self.device, "vis-clusters", &gpu_clusters);
+        let dag_meta_buf = create_storage_init(&self.device, "vis-dag-meta", &gpu_dag_meta);
+        let geom_data_buf = create_storage_init(&self.device, "vis-geom-data", &geom_data);
+        let voxel_bricks_buf = create_storage_init(&self.device, "vis-voxel-bricks", &gpu_bricks);
+        let gi_irradiance_buf = create_storage_init(&self.device, "vis-gi-irradiance", &gi_data);
+        let instances_cap = gpu_instances.len();
+        let instances_buf =
+            create_storage_init_copy(&self.device, "vis-instances", &gpu_instances);
+
+        let total_instanced_tris = scene.total_instanced_tri_count();
+        let gpu_tri_cap = total_instanced_tris.clamp(65_536, 4_194_304);
+        let gpu_voxel_cap = total_instanced_clusters.clamp(4_096, 524_288);
+        let needed_items = gpu_tri_cap + gpu_voxel_cap;
+        if needed_items > self.active_items_capacity {
+            let new_cap = needed_items.next_power_of_two();
+            self.active_items_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vis-active-items"),
+                size: (new_cap * 8) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.active_items_capacity = new_cap;
+        }
+
+        if cluster_meta.len() > self.dag_route_capacity {
+            let new_cap = cluster_meta.len().next_power_of_two();
+            self.dag_route_buf =
+                create_pixel_storage_buf(&self.device, "vis-dag-route", new_cap);
+            self.dag_route_readback_buf = create_readback_buf(&self.device, new_cap);
+            self.dag_route_capacity = new_cap;
+        }
+
+        let needed_occ = total_instanced_clusters.clamp(16_384, 524_288);
+        if needed_occ > self.occluded_cluster_capacity {
+            let new_cap = needed_occ.next_power_of_two();
+            self.occluded_clusters_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vis-occluded-clusters"),
+                size: (new_cap * 8) as u64,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            self.occluded_cluster_capacity = new_cap;
+        }
+
+        let uploaded = UploadedScene {
+            clusters_buf,
+            dag_meta_buf,
+            geom_data_buf,
+            voxel_bricks_buf,
+            gi_irradiance_buf,
+            instances_buf,
+            instances_cap,
+            instance_count,
+            max_clusters_per_mesh,
+            first_inst_cluster_count,
+            mesh_sig: hash_dag_scene_meshes(scene),
+            inst_sig: hash_dag_scene_instances(scene),
+            gi_origin,
+            gi_inv_cell,
+            gi_dims,
+            bounds_min,
+            bounds_max,
+            gpu_tri_cap,
+            gpu_voxel_cap,
+            cluster_meta,
+            voxel_meta,
+        };
+        self.scene = Some(uploaded);
+        self.rebuild_scene_bind_groups();
+        self.hiz_valid = false;
+        self.last_vis_state = None;
+        Ok(())
+    }
+
     fn rebuild_scene_bind_groups(&mut self) {
         let Some(ref scene) = self.scene else {
             return;
         };
+        self.bg_output = make_output_bg(
+            &self.device,
+            &self.bgl_output,
+            &self.out_pixels_buf,
+            &scene.gi_irradiance_buf,
+        );
         self.bg_scene = Some(make_scene_bg(
             &self.device,
             &self.bgl_scene,
@@ -1266,6 +1634,7 @@ impl AdaptiveVisRenderer {
             &self.occluded_clusters_buf,
             &self.indirect_buf,
             &self.dag_stats_buf,
+            &scene.instances_buf,
         ));
     }
 
@@ -1725,25 +2094,184 @@ impl AdaptiveVisRenderer {
         width: u32,
         height: u32,
     ) -> Result<(RenderedFrame, GpuDagCutStats), VisError> {
+        self.render_two_pass_internal(view, cfg, mode, width, height)
+    }
+
+    /// Zero-readback GPU-driven `AG-8` instanced two-pass frame over a `DagScene`.
+    /// Synchronizes `scene` if not yet uploaded (or if instances changed) without duplicating
+    /// vertex or cluster buffers, then executes the two-pass Hi-Z + Visibility Buffer pipeline.
+    pub fn render_instanced_two_pass(
+        &mut self,
+        scene: &DagScene,
+        view: &CameraView,
+        cfg: &CutConfig,
+        mode: VisDebugMode,
+        width: u32,
+        height: u32,
+    ) -> Result<(RenderedFrame, GpuDagCutStats), VisError> {
+        self.sync_instanced_scene(scene)?;
+        self.render_two_pass_internal(view, cfg, mode, width, height)
+    }
+
+    fn sync_instanced_scene(&mut self, scene: &DagScene) -> Result<(), VisError> {
+        let mesh_sig = hash_dag_scene_meshes(scene);
+        let inst_sig = hash_dag_scene_instances(scene);
+
+        let needs_full_upload = match self.scene.as_ref() {
+            None => true,
+            Some(uploaded) => uploaded.mesh_sig != mesh_sig,
+        };
+        if needs_full_upload {
+            return self.upload_instanced_scene(scene, None);
+        }
+
+        let uploaded = self.scene.as_ref().expect("scene checked");
+        if uploaded.inst_sig == inst_sig {
+            return Ok(());
+        }
+
+        let instance_count = scene.instances.len();
+        if instance_count > 65_535 {
+            return Err(VisError::CapacityExceeded(format!(
+                "instance count {instance_count} exceeds max 65535"
+            )));
+        }
+
+        let mut total_instanced_clusters = 0usize;
+        for inst in &scene.instances {
+            let slot = scene.meshes.get(inst.mesh_id).ok_or_else(|| {
+                VisError::DeviceRequest(format!(
+                    "DagInstance {} references invalid mesh_id {}",
+                    inst.id, inst.mesh_id
+                ))
+            })?;
+            total_instanced_clusters += slot.dag.clusters.len();
+        }
+        let total_instanced_tris = scene.total_instanced_tri_count();
+        let gpu_tri_cap = total_instanced_tris.clamp(65_536, 4_194_304);
+        let gpu_voxel_cap = total_instanced_clusters.clamp(4_096, 524_288);
+        let needed_occ = total_instanced_clusters.clamp(16_384, 524_288);
+
+        if instance_count > uploaded.instances_cap
+            || (gpu_tri_cap + gpu_voxel_cap) > self.active_items_capacity
+            || needed_occ > self.occluded_cluster_capacity
+        {
+            return self.upload_instanced_scene(scene, None);
+        }
+
+        let mut mesh_ranges: Vec<(u32, u32, u32)> = Vec::with_capacity(scene.meshes.len());
+        let mut cluster_off = 0u32;
+        let mut voxel_off = 0u32;
+        for slot in &scene.meshes {
+            let cc = slot.dag.clusters.len() as u32;
+            mesh_ranges.push((cluster_off, cc, voxel_off));
+            cluster_off += cc;
+            voxel_off += slot.dag.voxels.len() as u32;
+        }
+
+        let mut bounds_min = [f32::INFINITY; 3];
+        let mut bounds_max = [f32::NEG_INFINITY; 3];
+        let mut gpu_instances = Vec::with_capacity(instance_count.max(1));
+        for inst in &scene.instances {
+            let &(cluster_offset, cluster_count, voxel_offset) = &mesh_ranges[inst.mesh_id];
+            for k in 0..3 {
+                bounds_min[k] =
+                    bounds_min[k].min(inst.world_bounds_center[k] - inst.world_bounds_radius);
+                bounds_max[k] =
+                    bounds_max[k].max(inst.world_bounds_center[k] + inst.world_bounds_radius);
+            }
+            gpu_instances.push(GpuInstance {
+                model: inst.model_matrix,
+                inv_model: inst.inv_model_matrix,
+                sphere_center_scale: [
+                    inst.world_bounds_center[0],
+                    inst.world_bounds_center[1],
+                    inst.world_bounds_center[2],
+                    inst.uniform_scale,
+                ],
+                mesh_range: [cluster_offset, cluster_count, voxel_offset, inst.flags],
+                tint_and_radius: [
+                    inst.color_tint[0],
+                    inst.color_tint[1],
+                    inst.color_tint[2],
+                    inst.world_bounds_radius,
+                ],
+            });
+        }
+        let first_inst_cluster_count = gpu_instances
+            .first()
+            .map_or(0, |gi| gi.mesh_range[1] as usize);
+        if gpu_instances.is_empty() {
+            gpu_instances.push(GpuInstance::zeroed());
+        }
+        if !bounds_min[0].is_finite() {
+            bounds_min = [0.0; 3];
+            bounds_max = [0.0; 3];
+        }
+
+        let uploaded_mut = self.scene.as_mut().expect("scene checked");
+        self.queue.write_buffer(
+            &uploaded_mut.instances_buf,
+            0,
+            bytemuck::cast_slice(&gpu_instances),
+        );
+        uploaded_mut.instance_count = instance_count;
+        uploaded_mut.first_inst_cluster_count = first_inst_cluster_count;
+        uploaded_mut.bounds_min = bounds_min;
+        uploaded_mut.bounds_max = bounds_max;
+        uploaded_mut.gpu_tri_cap = gpu_tri_cap;
+        uploaded_mut.gpu_voxel_cap = gpu_voxel_cap;
+        uploaded_mut.inst_sig = inst_sig;
+        self.hiz_valid = false;
+        Ok(())
+    }
+
+    fn render_two_pass_internal(
+        &mut self,
+        view: &CameraView,
+        cfg: &CutConfig,
+        mode: VisDebugMode,
+        width: u32,
+        height: u32,
+    ) -> Result<(RenderedFrame, GpuDagCutStats), VisError> {
         if width == 0 || height == 0 {
             return Err(VisError::InvalidDimensions { width, height });
         }
-        let Some((cluster_count, gpu_tri_cap, gpu_voxel_cap, bounds_min, bounds_max, gi_origin, gi_inv_cell, gi_dims)) =
-            self.scene.as_ref().map(|s| {
-                (
-                    s.cluster_meta.len(),
-                    s.gpu_tri_cap,
-                    s.gpu_voxel_cap,
-                    s.bounds_min,
-                    s.bounds_max,
-                    s.gi_origin,
-                    s.gi_inv_cell,
-                    s.gi_dims,
-                )
-            })
+        let Some((
+            cluster_count,
+            instance_count,
+            max_clusters_per_mesh,
+            first_inst_cluster_count,
+            gpu_tri_cap,
+            gpu_voxel_cap,
+            bounds_min,
+            bounds_max,
+            gi_origin,
+            gi_inv_cell,
+            gi_dims,
+        )) = self.scene.as_ref().map(|s| {
+            (
+                s.cluster_meta.len(),
+                s.instance_count,
+                s.max_clusters_per_mesh,
+                s.first_inst_cluster_count,
+                s.gpu_tri_cap,
+                s.gpu_voxel_cap,
+                s.bounds_min,
+                s.bounds_max,
+                s.gi_origin,
+                s.gi_inv_cell,
+                s.gi_dims,
+            )
+        })
         else {
             return Err(VisError::NoSceneUploaded);
         };
+        if instance_count > 65_535 {
+            return Err(VisError::CapacityExceeded(format!(
+                "instance count {instance_count} exceeds max 65535"
+            )));
+        }
 
         let mut prev_hiz_usable = self.hiz_valid
             && self
@@ -1762,9 +2290,7 @@ impl AdaptiveVisRenderer {
                 &self.bgl_frame,
                 &self.uniforms_buf,
                 &self.vis_buf,
-                &self.indirect_buf,
             );
-            self.bg_output = make_output_bg(&self.device, &self.bgl_output, &self.out_pixels_buf);
             self.rebuild_scene_bind_groups();
             prev_hiz_usable = false;
         }
@@ -1839,7 +2365,7 @@ impl AdaptiveVisRenderer {
                 prev_mip_count,
                 mip_count,
                 self.occluded_cluster_capacity as u32,
-                0,
+                instance_count as u32,
             ],
             mip_table,
         };
@@ -1942,12 +2468,24 @@ impl AdaptiveVisRenderer {
             });
             pass.set_pipeline(&self.clear_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, &self.bg_empty, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
             pass.dispatch_workgroups(wg_screen_x, wg_screen_y, 1);
         }
 
         // 2. Pass-1 Parallel DAG cut + atomic compaction.
-        {
-            let (wx, wy) = dispatch_1d_grid((cluster_count as u32).div_ceil(64));
+        if instance_count == 1 && first_inst_cluster_count > 0 {
+            let (wx, wy) = dispatch_1d_grid((first_inst_cluster_count as u32).div_ceil(64));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-dag-compact-pass1"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dag_compact_pass1_pipeline);
+            pass.set_bind_group(0, bg_dag_compact, &[]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        } else if instance_count > 1 && max_clusters_per_mesh > 0 {
+            let wx = (max_clusters_per_mesh as u32).div_ceil(64);
+            let wy = instance_count as u32;
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("vis-dag-compact-pass1"),
                 timestamp_writes: None,
@@ -1991,6 +2529,8 @@ impl AdaptiveVisRenderer {
             });
             pass.set_pipeline(&self.finalize_indirect_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, &self.bg_empty, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         {
@@ -2098,6 +2638,8 @@ impl AdaptiveVisRenderer {
             });
             pass.set_pipeline(&self.finalize_indirect_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, &self.bg_empty, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
         {
@@ -2243,7 +2785,7 @@ impl AdaptiveVisRenderer {
 
             let base = (cid as u32) << 8;
             for ti in 0..meta.tri_count {
-                self.scratch_active_items.push(base | ti);
+                self.scratch_active_items.push([0, base | ti]);
             }
         }
         let active_tri_count = self.scratch_active_items.len();
@@ -2256,7 +2798,7 @@ impl AdaptiveVisRenderer {
             let r = vm.half_extent * 1.732_050_8;
             min_dist = min_dist.min((d - r).max(0.05));
             max_dist = max_dist.max(d + r);
-            self.scratch_active_items.push(vi as u32);
+            self.scratch_active_items.push([0, vi as u32]);
         }
         let active_voxel_count = self.scratch_active_items.len() - active_tri_count;
         let two_pass = active_tri_count > MAX_ACTIVE_TRIS || active_voxel_count > MAX_ACTIVE_VOXELS;
@@ -2289,9 +2831,13 @@ impl AdaptiveVisRenderer {
                 &self.bgl_frame,
                 &self.uniforms_buf,
                 &self.vis_buf,
-                &self.indirect_buf,
             );
-            self.bg_output = make_output_bg(&self.device, &self.bgl_output, &self.out_pixels_buf);
+            self.bg_output = make_output_bg(
+                &self.device,
+                &self.bgl_output,
+                &self.out_pixels_buf,
+                &scene.gi_irradiance_buf,
+            );
             self.bg_cull = Some(make_cull_bg(
                 &self.device,
                 &self.bgl_cull,
@@ -2311,7 +2857,7 @@ impl AdaptiveVisRenderer {
             let new_cap = needed_items.next_power_of_two();
             self.active_items_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("vis-active-items"),
-                size: (new_cap * 4) as u64,
+                size: (new_cap * 8) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -2384,6 +2930,8 @@ impl AdaptiveVisRenderer {
             });
             pass.set_pipeline(&self.clear_pipeline);
             pass.set_bind_group(0, &self.bg_frame, &[]);
+            pass.set_bind_group(1, &self.bg_empty, &[]);
+            pass.set_bind_group(2, &self.bg_large, &[]);
             pass.dispatch_workgroups(wg_screen_x, wg_screen_y, 1);
         }
 
@@ -2428,6 +2976,8 @@ impl AdaptiveVisRenderer {
                 });
                 pass.set_pipeline(&self.finalize_indirect_pipeline);
                 pass.set_bind_group(0, &self.bg_frame, &[]);
+                pass.set_bind_group(1, &self.bg_empty, &[]);
+                pass.set_bind_group(2, &self.bg_large, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
 
@@ -2692,12 +3242,24 @@ fn create_storage_init<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -
     })
 }
 
+fn create_storage_init_copy<T: Pod>(
+    device: &wgpu::Device,
+    label: &str,
+    data: &[T],
+) -> wgpu::Buffer {
+    use wgpu::util::DeviceExt;
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(data),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    })
+}
+
 fn make_frame_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniforms: &wgpu::Buffer,
     vis_buf: &wgpu::Buffer,
-    indirect_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vis-bg-frame"),
@@ -2711,8 +3273,26 @@ fn make_frame_bg(
                 binding: 1,
                 resource: vis_buf.as_entire_binding(),
             },
+        ],
+    })
+}
+
+fn make_large_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    large_queue_buf: &wgpu::Buffer,
+    indirect_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vis-bg-large"),
+        layout,
+        entries: &[
             wgpu::BindGroupEntry {
-                binding: 2,
+                binding: 0,
+                resource: large_queue_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
                 resource: indirect_buf.as_entire_binding(),
             },
         ],
@@ -2747,7 +3327,7 @@ fn make_scene_bg(
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: scene.gi_irradiance_buf.as_entire_binding(),
+                resource: scene.instances_buf.as_entire_binding(),
             },
         ],
     })
@@ -2899,14 +3479,21 @@ fn make_output_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     out_pixels_buf: &wgpu::Buffer,
+    gi_irradiance_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vis-bg-output"),
         layout,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: out_pixels_buf.as_entire_binding(),
-        }],
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: out_pixels_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: gi_irradiance_buf.as_entire_binding(),
+            },
+        ],
     })
 }
 
@@ -2988,6 +3575,7 @@ fn make_dag_compact_bg(
     occluded_clusters_buf: &wgpu::Buffer,
     indirect_buf: &wgpu::Buffer,
     dag_stats_buf: &wgpu::Buffer,
+    instances_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vis-bg-dag-compact"),
@@ -3025,8 +3613,54 @@ fn make_dag_compact_bg(
                 binding: 7,
                 resource: dag_stats_buf.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: instances_buf.as_entire_binding(),
+            },
         ],
     })
+}
+
+#[inline]
+fn fnv1a_mix(mut h: u64, val: u64) -> u64 {
+    h ^= val;
+    h.wrapping_mul(0x100000001b3)
+}
+
+fn hash_dag_scene_meshes(scene: &DagScene) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    h = fnv1a_mix(h, scene.meshes.len() as u64);
+    for m in &scene.meshes {
+        h = fnv1a_mix(h, m.mesh_id as u64);
+        h = fnv1a_mix(h, m.dag.source_tri_count as u64);
+        h = fnv1a_mix(h, m.dag.clusters.len() as u64);
+        h = fnv1a_mix(h, m.dag.groups.len() as u64);
+        h = fnv1a_mix(h, m.dag.voxels.len() as u64);
+        for b in m.name.as_bytes() {
+            h = fnv1a_mix(h, *b as u64);
+        }
+    }
+    h | 1
+}
+
+fn hash_dag_scene_instances(scene: &DagScene) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    h = fnv1a_mix(h, scene.instances.len() as u64);
+    for inst in &scene.instances {
+        h = fnv1a_mix(h, inst.id);
+        h = fnv1a_mix(h, inst.mesh_id as u64);
+        h = fnv1a_mix(h, inst.flags as u64);
+        h = fnv1a_mix(h, inst.uniform_scale.to_bits() as u64);
+        for col in &inst.model_matrix {
+            for v in col {
+                h = fnv1a_mix(h, v.to_bits() as u64);
+            }
+        }
+        for c in &inst.color_tint {
+            h = fnv1a_mix(h, c.to_bits() as u64);
+        }
+    }
+    h | 1
 }
 
 #[inline]
