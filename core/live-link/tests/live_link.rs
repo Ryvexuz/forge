@@ -66,3 +66,58 @@ fn rejects_invalid_physical_parameters() {
     assert!(matches!(err, LiveLinkError::InvalidPhysics(_)));
     assert_eq!(doc.part_count(), 0);
 }
+
+#[test]
+fn playable_level_round_trip_and_hostile_rejections() {
+    use live_link::level::{LevelEntity, LevelEntityKind, LevelError, PlayableLevel, SculptStamp};
+
+    let mut lvl = PlayableLevel::new("habit_ridge");
+    lvl.terrain_world_size = 96.0;
+    lvl.terrain_height_scale = 12.0;
+    lvl.player_spawn = [1.5, 6.0, 22.0];
+    lvl.sculpt_stamps.push(SculptStamp {
+        center: [4.0, 8.0, -3.0],
+        radius: 6.5,
+        delta_y: 2.25,
+    });
+    lvl.entities.push(LevelEntity {
+        id: 1,
+        name: "crystal_alpha".to_string(),
+        kind: LevelEntityKind::Crystal,
+        pos: [10.0, 5.0, -4.0],
+        yaw: 0.25,
+        speed: 0.0,
+    });
+    lvl.entities.push(LevelEntity {
+        id: 2,
+        name: "drone_sentry".to_string(),
+        kind: LevelEntityKind::PatrolDrone,
+        pos: [-8.0, 5.0, 6.0],
+        yaw: 1.5,
+        speed: 4.5,
+    });
+
+    let encoded = lvl.to_text().expect("serialize level");
+    let decoded = PlayableLevel::from_text(&encoded).expect("parse level");
+    let reencoded = decoded.to_text().expect("re-serialize level");
+    assert_eq!(encoded, reencoded, "BSLEVEL serialization must be byte-deterministic");
+    assert_eq!(decoded.sculpt_stamps.len(), 1);
+    assert_eq!(decoded.entities.len(), 2);
+
+    assert!(matches!(
+        PlayableLevel::from_text("BADHDR 1\n"),
+        Err(LevelError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        PlayableLevel::from_text("BSLEVEL 99\nworld,x,96,10,0,0,0\n"),
+        Err(LevelError::UnsupportedVersion(99))
+    ));
+    assert!(matches!(
+        PlayableLevel::from_text("BSLEVEL 1\nworld,x,NaN,10,0,0,0\n"),
+        Err(LevelError::NonFinite(_))
+    ));
+    assert!(matches!(
+        PlayableLevel::from_text("BSLEVEL 1\nentity,1,crystal,a,0,0,0,0,0\n"),
+        Err(LevelError::Malformed(_))
+    ));
+}

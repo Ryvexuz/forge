@@ -9,6 +9,7 @@ use adaptive_geom::{
 };
 use asset_db::{AssetId, AssetKind, fnv1a_64};
 use live_link::LiveDocument;
+use live_link::level::{LevelEntityKind, PlayableLevel};
 
 use crate::GameRuntime;
 use crate::NavGrid;
@@ -100,6 +101,7 @@ pub struct PlayableGame {
 
     pub crystals: Vec<CrystalNode>,
     pub drones: Vec<PatrolDrone>,
+    pub authored_level: Option<PlayableLevel>,
     pub corrupt_mode: bool,
 
     depth_buf: Vec<f32>,
@@ -117,12 +119,19 @@ impl PlayableGame {
     }
 
     pub fn with_corrupt(corrupt_mode: bool) -> Self {
-        let terrain = SourceMesh::terrain_grid(
+        Self::from_level(None, corrupt_mode)
+    }
+
+    pub fn from_level(level: Option<&PlayableLevel>, corrupt_mode: bool) -> Self {
+        let mut terrain = SourceMesh::terrain_grid(
             TERRAIN_GRID_N,
             TERRAIN_GRID_N,
             TERRAIN_WORLD_SIZE,
             TERRAIN_HEIGHT_SCALE,
         );
+        if let Some(lvl) = level {
+            apply_sculpt_stamps(&mut terrain, &lvl.sculpt_stamps);
+        }
         let canopy = SourceMesh::canopy_forest(20, 77);
         let terrain_heights: Vec<f32> = terrain.positions.iter().map(|p| p[1]).collect();
 
@@ -198,6 +207,7 @@ impl PlayableGame {
             run_phase: 0.0,
             crystals: Vec::new(),
             drones: Vec::new(),
+            authored_level: level.cloned(),
             corrupt_mode,
             depth_buf: vec![0.0; GAME_WIDTH * GAME_HEIGHT],
         };
@@ -218,7 +228,7 @@ impl PlayableGame {
             }
         }
 
-        let crystal_xz: [[f32; 2]; 8] = [
+        let default_crystals: Vec<[f32; 2]> = vec![
             [5.2, 3.6],
             [16.0, 11.5],
             [-14.5, 15.0],
@@ -229,26 +239,60 @@ impl PlayableGame {
             [31.5, 22.0],
         ];
 
-        let drone_loops: [[(usize, usize); 4]; 4] = [
-            [(11, 19), (14, 24), (9, 25), (8, 20)],
-            [(21, 11), (25, 14), (24, 9), (20, 10)],
-            [(10, 9), (14, 10), (13, 6), (8, 7)],
-            [(21, 20), (26, 22), (24, 26), (19, 24)],
+        let default_loops: Vec<(Vec<(usize, usize)>, f32)> = vec![
+            (vec![(11, 19), (14, 24), (9, 25), (8, 20)], 5.6),
+            (vec![(21, 11), (25, 14), (24, 9), (20, 10)], 6.2),
+            (vec![(10, 9), (14, 10), (13, 6), (8, 7)], 5.9),
+            (vec![(21, 20), (26, 22), (24, 26), (19, 24)], 6.5),
         ];
 
+        let (spawn_xz, crystal_xz, drone_specs) = if let Some(ref lvl) = self.authored_level {
+            let sx = lvl.player_spawn[0].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+            let sz = lvl.player_spawn[2].clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
+            let mut crystals: Vec<[f32; 2]> = lvl
+                .entities
+                .iter()
+                .filter(|e| e.kind == LevelEntityKind::Crystal)
+                .map(|e| [e.pos[0], e.pos[2]])
+                .collect();
+            if crystals.is_empty() {
+                crystals = default_crystals.clone();
+            }
+            let mut drones: Vec<(Vec<(usize, usize)>, f32)> = lvl
+                .entities
+                .iter()
+                .filter(|e| e.kind == LevelEntityKind::PatrolDrone)
+                .map(|e| {
+                    let (cx, cz) = world_to_cell(e.pos[0], e.pos[2]);
+                    let lo_x = cx.saturating_sub(2).max(1);
+                    let hi_x = (cx + 2).min(NAV_SIZE - 2);
+                    let lo_z = cz.saturating_sub(2).max(1);
+                    let hi_z = (cz + 2).min(NAV_SIZE - 2);
+                    let wps = vec![(cx, cz), (hi_x, lo_z), (hi_x, hi_z), (lo_x, hi_z)];
+                    (wps, e.speed.max(3.5))
+                })
+                .collect();
+            if drones.is_empty() {
+                drones = default_loops.clone();
+            }
+            ([sx, sz], crystals, drones)
+        } else {
+            ([0.0, 0.0], default_crystals, default_loops)
+        };
+
         // Keep spawn, crystal cells, and drone patrol vertices passable.
-        let spawn_cell = world_to_cell(0.0, 0.0);
+        let spawn_cell = world_to_cell(spawn_xz[0], spawn_xz[1]);
         unblock_pad(&mut nav, spawn_cell);
         for &[cx, cz] in &crystal_xz {
             unblock_pad(&mut nav, world_to_cell(cx, cz));
         }
-        for loop_wps in &drone_loops {
+        for (loop_wps, _) in &drone_specs {
             for &wp in loop_wps {
                 unblock_pad(&mut nav, wp);
             }
         }
         // Guarantee every drone patrol loop leg has a valid A* path (carving only if a ridge blocks it).
-        for loop_wps in &drone_loops {
+        for (loop_wps, _) in &drone_specs {
             for i in 0..loop_wps.len() {
                 let a = loop_wps[i];
                 let b = loop_wps[(i + 1) % loop_wps.len()];
@@ -266,11 +310,11 @@ impl PlayableGame {
         let crystal_aid = self.asset_ids.get("actors/crystal.mesh").copied();
         let drone_aid = self.asset_ids.get("actors/patrol_drone.mesh").copied();
 
-        let start_y = self.terrain_height_at(0.0, 0.0);
-        self.player_pos = [0.0, start_y, 0.0];
+        let start_y = self.terrain_height_at(spawn_xz[0], spawn_xz[1]);
+        self.player_pos = [spawn_xz[0], start_y, spawn_xz[1]];
         self.player_vel = [0.0, 0.0, 0.0];
-        let first_dx = crystal_xz[0][0];
-        let first_dz = crystal_xz[0][1];
+        let first_dx = crystal_xz[0][0] - spawn_xz[0];
+        let first_dz = crystal_xz[0][1] - spawn_xz[1];
         let initial_yaw = first_dx.atan2(-first_dz);
         self.player_yaw = initial_yaw;
         self.cam_yaw = initial_yaw;
@@ -284,7 +328,7 @@ impl PlayableGame {
 
         self.player_entity_id = self.world.spawn_entity(
             "runner_player",
-            [0.0, start_y as f64, 0.0],
+            [spawn_xz[0] as f64, start_y as f64, spawn_xz[1] as f64],
             [0.0; 3],
             75.0,
             0.1,
@@ -311,8 +355,7 @@ impl PlayableGame {
         }
 
         self.drones.clear();
-        let speeds = [5.6_f32, 6.2, 5.9, 6.5];
-        for (idx, loop_wps) in drone_loops.iter().enumerate() {
+        for (idx, (loop_wps, speed)) in drone_specs.iter().enumerate() {
             let start_cell = loop_wps[0];
             let [dx, dz] = cell_to_world(start_cell.0, start_cell.1);
             let dy = self.terrain_height_at(dx, dz) + 1.35;
@@ -333,8 +376,8 @@ impl PlayableGame {
                 pos: [dx, dy, dz],
                 vel: [0.0; 3],
                 yaw: 0.0,
-                speed: speeds[idx],
-                waypoints: loop_wps.to_vec(),
+                speed: *speed,
+                waypoints: loop_wps.clone(),
                 wp_idx: 1,
                 path,
                 path_cursor,
@@ -1192,8 +1235,13 @@ impl PlayableGame {
 
 /// Launches the live visible `1280 x 720` `"Broadsword Game"` interactive desktop window.
 pub fn run_interactive() -> Result<(), String> {
+    run_interactive_with_level(None)
+}
+
+/// Launches the live visible `1280 x 720` interactive game window loaded from an optional `.bslevel`.
+pub fn run_interactive_with_level(level: Option<&PlayableLevel>) -> Result<(), String> {
     let mut win = Win32GameWindow::open("Broadsword Game", GAME_WIDTH, GAME_HEIGHT, Placement::Normal)?;
-    let mut game = PlayableGame::new();
+    let mut game = PlayableGame::from_level(level, false);
     let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
     let mut prev = Instant::now();
     let mut accum = 0.0_f32;
@@ -1226,11 +1274,20 @@ pub fn run_interactive() -> Result<(), String> {
 
 /// Runs an off-screen Win32 autoplay smoke session for `frames` ticks and verifies gameplay & rendering invariants.
 pub fn run_game_smoke_session(frames: usize, corrupt: bool) -> Result<GameSmokeReport, String> {
+    run_game_smoke_session_with_level(frames, corrupt, None)
+}
+
+/// Runs an off-screen Win32 autoplay smoke session over an optional `.bslevel` scene.
+pub fn run_game_smoke_session_with_level(
+    frames: usize,
+    corrupt: bool,
+    level: Option<&PlayableLevel>,
+) -> Result<GameSmokeReport, String> {
     if frames == 0 {
         return Err("smoke session requires frames >= 1".to_string());
     }
 
-    let mut game = PlayableGame::with_corrupt(corrupt);
+    let mut game = PlayableGame::from_level(level, corrupt);
     if game.corrupt_mode {
         // Tamper portable state bundle checksum to verify fail-closed integrity gate.
         let mut bundle = game.world.pack_portable_bundle();
@@ -1304,6 +1361,69 @@ pub fn run_game_smoke_session(frames: usize, corrupt: bool) -> Result<GameSmokeR
         core_copies: game.core_copies,
         window_backend: "win32",
     })
+}
+
+fn apply_sculpt_stamps(
+    terrain: &mut adaptive_geom::SourceMesh,
+    stamps: &[live_link::level::SculptStamp],
+) {
+    if stamps.is_empty() || terrain.positions.is_empty() {
+        return;
+    }
+    let vx = TERRAIN_GRID_N + 1;
+    let vz = TERRAIN_GRID_N + 1;
+    let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
+    let half = WORLD_HALF;
+
+    for st in stamps {
+        let r2_max = st.radius * st.radius;
+        if r2_max <= 1e-8 {
+            continue;
+        }
+        let ix_min = (((st.center[0] - st.radius + half) / cell).floor() as isize)
+            .clamp(0, TERRAIN_GRID_N as isize) as usize;
+        let ix_max = (((st.center[0] + st.radius + half) / cell).ceil() as isize)
+            .clamp(0, TERRAIN_GRID_N as isize) as usize;
+        let iz_min = (((st.center[2] - st.radius + half) / cell).floor() as isize)
+            .clamp(0, TERRAIN_GRID_N as isize) as usize;
+        let iz_max = (((st.center[2] + st.radius + half) / cell).ceil() as isize)
+            .clamp(0, TERRAIN_GRID_N as isize) as usize;
+
+        for iz in iz_min..=iz_max {
+            for ix in ix_min..=ix_max {
+                let idx = iz * vx + ix;
+                let p = terrain.positions[idx];
+                let dx = p[0] - st.center[0];
+                let dz = p[2] - st.center[2];
+                let d2 = dx * dx + dz * dz;
+                if d2 < r2_max {
+                    let u = 1.0 - d2 / r2_max;
+                    let w = u * u;
+                    terrain.positions[idx][1] = (p[1] + st.delta_y * w).clamp(-8.0, 36.0);
+                }
+            }
+        }
+    }
+
+    // Recompute central-difference normals over the deformed heightfield.
+    for iz in 0..vz {
+        let iz_d = iz.saturating_sub(1);
+        let iz_u = (iz + 1).min(TERRAIN_GRID_N);
+        let dz_span = ((iz_u - iz_d) as f32 * cell).max(1e-4);
+        for ix in 0..vx {
+            let ix_l = ix.saturating_sub(1);
+            let ix_r = (ix + 1).min(TERRAIN_GRID_N);
+            let dx_span = ((ix_r - ix_l) as f32 * cell).max(1e-4);
+            let hl = terrain.positions[iz * vx + ix_l][1];
+            let hr = terrain.positions[iz * vx + ix_r][1];
+            let hd = terrain.positions[iz_d * vx + ix][1];
+            let hu = terrain.positions[iz_u * vx + ix][1];
+            let nx = (hl - hr) / dx_span;
+            let nz = (hd - hu) / dz_span;
+            let len = (nx * nx + 1.0 + nz * nz).sqrt().max(1e-6);
+            terrain.normals[iz * vx + ix] = [nx / len, 1.0 / len, nz / len];
+        }
+    }
 }
 
 fn world_to_cell(x: f32, z: f32) -> (usize, usize) {

@@ -494,6 +494,8 @@ pub struct ViewportRenderState<'a> {
     pub gpu_backend_label: &'a str,
     pub gpu_rgba: Option<&'a [u8]>,
     pub sculpt_mode: bool,
+    pub placement_tool_label: &'a str,
+    pub placed_entity_count: usize,
     pub sculpt_refit_count: u64,
     pub last_refit_us: f64,
     pub camera_zoom: f32,
@@ -1226,13 +1228,14 @@ fn render_adaptive_viewport(
     let hud_x = clip.x0 + 10;
     let hud_y = clip.y1 - 28;
     let hud_text = format!(
-        "{} | SCULPT:{} | CUT: HW {} | SW {} | VOX {} | TRIS {}/{}",
+        "{} | TOOL:{} | ENTITIES:{} | CUT: HW {} | SW {} | VOX {} | TRIS {}/{}",
         if state.use_gpu_visbuffer && state.gpu_rgba.is_some() {
             "GPU"
         } else {
             "CPU"
         },
-        if state.sculpt_mode { "ON" } else { "OFF" },
+        state.placement_tool_label,
+        state.placed_entity_count,
         state.cut.hw_clusters.len(),
         state.cut.sw_clusters.len(),
         state.cut.voxel_bricks.len(),

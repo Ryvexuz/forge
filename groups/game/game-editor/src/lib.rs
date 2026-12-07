@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use asset_db::{AssetId, fnv1a_64};
 use game_runtime::{GameRuntime, NavGrid};
 use live_link::LiveDocument;
+use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
@@ -253,6 +254,82 @@ impl SceneEditor {
             ));
         }
         fnv1a_64(s.as_bytes())
+    }
+
+    pub fn export_playable_level(&self, name: impl Into<String>) -> PlayableLevel {
+        let mut lvl = PlayableLevel::new(name);
+        for n in self.nodes.values() {
+            let kind = match n.props.get("kind").map(String::as_str) {
+                Some("spawn") => LevelEntityKind::PlayerSpawn,
+                Some("crystal") => LevelEntityKind::Crystal,
+                Some("drone") => LevelEntityKind::PatrolDrone,
+                Some("prop") => LevelEntityKind::Prop,
+                _ => {
+                    let lower = n.name.to_ascii_lowercase();
+                    if lower.contains("spawn") || lower.contains("player") {
+                        LevelEntityKind::PlayerSpawn
+                    } else if lower.contains("crystal") {
+                        LevelEntityKind::Crystal
+                    } else if lower.contains("drone") || lower.contains("enemy") {
+                        LevelEntityKind::PatrolDrone
+                    } else {
+                        LevelEntityKind::Prop
+                    }
+                }
+            };
+            let pos = [n.pos[0] as f32, n.pos[1] as f32, n.pos[2] as f32];
+            if kind == LevelEntityKind::PlayerSpawn {
+                lvl.player_spawn = pos;
+            }
+            let speed = n
+                .props
+                .get("speed")
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(if kind == LevelEntityKind::PatrolDrone { 4.2 } else { 0.0 });
+            lvl.entities.push(LevelEntity {
+                id: n.id,
+                name: n.name.clone(),
+                kind,
+                pos,
+                yaw: n.rot_euler[1] as f32,
+                speed,
+            });
+        }
+        lvl
+    }
+
+    pub fn import_playable_level(&mut self, level: &PlayableLevel) {
+        self.push_undo();
+        self.nodes.clear();
+        let mut max_id = 0_u64;
+        for e in &level.entities {
+            let id = e.id.max(1);
+            max_id = max_id.max(id);
+            let mut props = BTreeMap::new();
+            props.insert("kind".to_string(), e.kind.as_str().to_string());
+            if e.speed > 0.0 {
+                props.insert("speed".to_string(), format!("{:.3}", e.speed));
+            }
+            self.nodes.insert(
+                id,
+                SceneNode {
+                    id,
+                    name: e.name.clone(),
+                    parent: None,
+                    pos: [e.pos[0] as f64, e.pos[1] as f64, e.pos[2] as f64],
+                    rot_euler: [0.0, e.yaw as f64, 0.0],
+                    scale: [1.0; 3],
+                    mass_kg: 10.0,
+                    restitution: 0.25,
+                    asset_id: None,
+                    prefab_id: None,
+                    props,
+                    overridden_keys: BTreeSet::new(),
+                },
+            );
+        }
+        self.next_id = max_id + 1;
     }
 }
 

@@ -4,6 +4,8 @@ pub mod viewport;
 pub mod win32_host;
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use adaptive_geom::{
@@ -11,6 +13,7 @@ use adaptive_geom::{
     VoxelBrickLod, VoxelGiGrid,
 };
 use gpu::visbuffer::{GpuVisBufferRenderer, VisDebugMode};
+use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
 use studio_shell::{
     StudioId, StudioMode, StudioPreset, StudioWorkspace, WorkflowOutcome, all_studio_presets,
     execute_studio_preset,
@@ -33,6 +36,34 @@ const TERRAIN_CHUNKS: u32 = 32;
 const SCULPT_BRUSH_RADIUS: f32 = 6.0;
 const SCULPT_BRUSH_STRENGTH: f32 = 1.8;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementTool {
+    Orbit,
+    Sculpt,
+    PlaceCrystal,
+    PlaceDrone,
+}
+
+impl PlacementTool {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Orbit => Self::Sculpt,
+            Self::Sculpt => Self::PlaceCrystal,
+            Self::PlaceCrystal => Self::PlaceDrone,
+            Self::PlaceDrone => Self::Orbit,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Orbit => "ORBIT",
+            Self::Sculpt => "SCULPT",
+            Self::PlaceCrystal => "CRYSTAL",
+            Self::PlaceDrone => "DRONE",
+        }
+    }
+}
+
 pub struct DesktopStudioApp {
     pub workspace: StudioWorkspace,
     pub active_studio: StudioId,
@@ -46,6 +77,11 @@ pub struct DesktopStudioApp {
     pub adaptive_viz: AdaptiveVizMode,
     pub use_gpu_visbuffer: bool,
     pub sculpt_mode: bool,
+    pub placement_tool: PlacementTool,
+    pub sculpt_stamps: Vec<SculptStamp>,
+    pub placed_entities: Vec<LevelEntity>,
+    next_entity_id: u64,
+    pub last_level_status: String,
     pub sculpt_refit_count: u64,
     pub last_refit_us: f64,
     pub camera_zoom: f32,
@@ -141,6 +177,11 @@ impl DesktopStudioApp {
             adaptive_viz: AdaptiveVizMode::LitGi,
             use_gpu_visbuffer,
             sculpt_mode: false,
+            placement_tool: PlacementTool::Orbit,
+            sculpt_stamps: Vec::new(),
+            placed_entities: Vec::new(),
+            next_entity_id: 1,
+            last_level_status: String::new(),
             sculpt_refit_count: 0,
             last_refit_us: 0.0,
             camera_zoom: 1.0,
@@ -353,9 +394,91 @@ impl DesktopStudioApp {
             vis.update_dirty_clusters(&self.mutable_grid.dag, &dirty_cluster_ids);
         }
 
+        let center_y = self.sample_terrain_height(hx, hz);
+        self.sculpt_stamps.push(SculptStamp {
+            center: [hx, center_y, hz],
+            radius: SCULPT_BRUSH_RADIUS,
+            delta_y: delta,
+        });
         self.sculpt_refit_count += 1;
         self.last_refit_us = t_start.elapsed().as_secs_f64() * 1_000_000.0;
         true
+    }
+
+    pub fn place_entity_at_norm(
+        &mut self,
+        norm_x: f32,
+        norm_y: f32,
+        kind: LevelEntityKind,
+    ) -> Option<u64> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return None;
+        }
+        let view = self.compute_camera_view();
+        let ray_dir = viewport_ray_dir(&view, norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0));
+        let (hx, hz) = self.intersect_terrain_ray(view.eye, ray_dir)?;
+        let hy = self.sample_terrain_height(hx, hz);
+        let id = self.next_entity_id;
+        self.next_entity_id += 1;
+        let name = format!("{}_{}", kind.as_str(), id);
+        let speed = match kind {
+            LevelEntityKind::PatrolDrone => 5.5,
+            _ => 0.0,
+        };
+        self.placed_entities.push(LevelEntity {
+            id,
+            name,
+            kind,
+            pos: [hx, hy, hz],
+            yaw: 0.0,
+            speed,
+        });
+        Some(id)
+    }
+
+    pub fn export_playable_level(&self, name: &str) -> PlayableLevel {
+        let mut lvl = PlayableLevel::new(name);
+        lvl.terrain_world_size = TERRAIN_WORLD_SIZE;
+        lvl.terrain_height_scale = TERRAIN_HEIGHT_SCALE;
+        lvl.player_spawn = [0.0, self.sample_terrain_height(0.0, 0.0), 0.0];
+        lvl.sculpt_stamps = self.sculpt_stamps.clone();
+        lvl.entities = self.placed_entities.clone();
+        lvl
+    }
+
+    pub fn export_level_to_path(&self, path: &Path) -> Result<PlayableLevel, String> {
+        let level = self.export_playable_level("studio_authored");
+        level.save_to_path(path).map_err(|e| e.to_string())?;
+        Ok(level)
+    }
+
+    pub fn export_and_launch_level(&mut self) -> Result<PathBuf, String> {
+        let out_path = resolve_studio_level_path();
+        let _ = self.export_level_to_path(&out_path)?;
+        if let Ok(cur_exe) = std::env::current_exe()
+            && let Some(dir) = cur_exe.parent()
+        {
+            let game_name = if cfg!(windows) {
+                "broadsword-game.exe"
+            } else {
+                "broadsword-game"
+            };
+            let game_exe = dir.join(game_name);
+            if game_exe.is_file() {
+                match Command::new(&game_exe).arg("--level").arg(&out_path).spawn() {
+                    Ok(_) => {
+                        self.last_level_status = format!("launched {}", game_exe.display());
+                        return Ok(out_path);
+                    }
+                    Err(e) => {
+                        self.last_level_status = format!("saved {}, spawn err: {e}", out_path.display());
+                        return Ok(out_path);
+                    }
+                }
+            }
+        }
+        self.last_level_status = format!("exported {}", out_path.display());
+        Ok(out_path)
     }
 
     fn sample_terrain_height(&self, x: f32, z: f32) -> f32 {
@@ -503,10 +626,25 @@ impl DesktopStudioApp {
                 right_button,
                 shift,
             } => {
-                if self.sculpt_mode && self.adaptive_enabled && point_in_viewport(x, y) {
+                if self.adaptive_enabled && point_in_viewport(x, y) {
                     let (norm_x, norm_y) = viewport_norm_coords(x, y);
-                    let raise = !right_button && !shift;
-                    let _ = self.apply_sculpt_brush(norm_x, norm_y, raise);
+                    match self.placement_tool {
+                        PlacementTool::PlaceCrystal if !right_button => {
+                            let _ = self.place_entity_at_norm(norm_x, norm_y, LevelEntityKind::Crystal);
+                        }
+                        PlacementTool::PlaceDrone if !right_button => {
+                            let _ = self.place_entity_at_norm(norm_x, norm_y, LevelEntityKind::PatrolDrone);
+                        }
+                        PlacementTool::Sculpt => {
+                            let raise = !right_button && !shift;
+                            let _ = self.apply_sculpt_brush(norm_x, norm_y, raise);
+                        }
+                        _ if self.sculpt_mode => {
+                            let raise = !right_button && !shift;
+                            let _ = self.apply_sculpt_brush(norm_x, norm_y, raise);
+                        }
+                        _ => {}
+                    }
                 }
             }
             HostEvent::ViewportPointerDrag {
@@ -517,7 +655,10 @@ impl DesktopStudioApp {
                 right_button,
                 shift,
             } => {
-                if self.sculpt_mode && !right_button && self.adaptive_enabled {
+                if (self.sculpt_mode || self.placement_tool == PlacementTool::Sculpt)
+                    && !right_button
+                    && self.adaptive_enabled
+                {
                     if point_in_viewport(x, y) {
                         let (norm_x, norm_y) = viewport_norm_coords(x, y);
                         let _ = self.apply_sculpt_brush(norm_x, norm_y, !shift);
@@ -544,6 +685,18 @@ impl DesktopStudioApp {
             }
             HostEvent::ToggleSculptMode => {
                 self.sculpt_mode = !self.sculpt_mode;
+                self.placement_tool = if self.sculpt_mode {
+                    PlacementTool::Sculpt
+                } else {
+                    PlacementTool::Orbit
+                };
+            }
+            HostEvent::CyclePlacementTool => {
+                self.placement_tool = self.placement_tool.next();
+                self.sculpt_mode = self.placement_tool == PlacementTool::Sculpt;
+            }
+            HostEvent::ExportAndPlayLevel => {
+                let _ = self.export_and_launch_level()?;
             }
             HostEvent::ToggleGpuVisBuffer => {
                 if self.gpu_vis.is_some() {
@@ -647,6 +800,8 @@ impl DesktopStudioApp {
             gpu_backend_label: &self.gpu_backend_label,
             gpu_rgba,
             sculpt_mode: self.sculpt_mode,
+            placement_tool_label: self.placement_tool.label(),
+            placed_entity_count: self.placed_entities.len(),
             sculpt_refit_count: self.sculpt_refit_count,
             last_refit_us: self.last_refit_us,
             camera_zoom: self.camera_zoom,
@@ -659,6 +814,27 @@ impl DesktopStudioApp {
         render_studio_frame(&mut self.framebuffer, &state);
         Ok(self.framebuffer.fnv1a_hash())
     }
+}
+
+fn resolve_studio_level_path() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BROADSWORD_SCRATCH_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return p.join("studio-level.bslevel");
+        }
+    }
+    if let Ok(mut cur) = std::env::current_dir() {
+        for _ in 0..8 {
+            let scratch = cur.join("scratch");
+            if scratch.is_dir() {
+                return scratch.join("studio-level.bslevel");
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    std::env::temp_dir().join("studio-level.bslevel")
 }
 
 fn viewport_norm_coords(x: i32, y: i32) -> (f32, f32) {

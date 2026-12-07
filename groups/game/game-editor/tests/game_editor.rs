@@ -99,3 +99,28 @@ fn live_link_cad_part_spawns_into_editor_and_pie() {
     let pie = ed.start_pie(NavGrid::new(4, 4, 1.0));
     assert_eq!(pie.runtime.entities.len(), 1);
 }
+
+#[test]
+fn playable_level_export_and_import_round_trip() {
+    let mut ed = SceneEditor::new();
+    let spawn = ed.create_node("player_spawn", None, [2.0, 5.0, 18.0], 75.0);
+    let _ = ed.set_instance_override(spawn, "kind", "spawn");
+    let c1 = ed.create_node("crystal_north", None, [6.0, 6.0, -10.0], 1.0);
+    let _ = ed.set_instance_override(c1, "kind", "crystal");
+    let d1 = ed.create_node("drone_guard", None, [-12.0, 6.0, 4.0], 20.0);
+    let _ = ed.set_instance_override(d1, "kind", "drone");
+
+    let exported = ed.export_playable_level("habit_test");
+    assert_eq!(exported.player_spawn, [2.0, 5.0, 18.0]);
+    assert_eq!(exported.entities.len(), 3);
+
+    let text = exported.to_text().expect("serialize");
+    let parsed = live_link::level::PlayableLevel::from_text(&text).expect("parse");
+
+    let mut reimported = SceneEditor::new();
+    reimported.import_playable_level(&parsed);
+    assert_eq!(reimported.nodes.len(), 3);
+    let reexported = reimported.export_playable_level("habit_test");
+    assert_eq!(reexported.entities.len(), 3);
+    assert_eq!(reexported.player_spawn, [2.0, 5.0, 18.0]);
+}

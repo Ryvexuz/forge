@@ -248,3 +248,41 @@ fn gpu_visbuffer_toggle_and_live_sculpt_refit_updates_pixels() {
     );
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn studio_sculpt_and_entity_placement_exports_valid_bslevel() {
+    use desktop_studio::PlacementTool;
+    use live_link::level::{LevelEntityKind, PlayableLevel};
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.65;
+
+    assert!(app.handle_event(HostEvent::CyclePlacementTool).unwrap());
+    assert_eq!(app.placement_tool, PlacementTool::Sculpt);
+    assert!(app.sculpt_mode);
+    assert!(app.apply_sculpt_brush(0.5, 0.5, true));
+
+    assert!(app.handle_event(HostEvent::CyclePlacementTool).unwrap());
+    assert_eq!(app.placement_tool, PlacementTool::PlaceCrystal);
+    assert!(!app.sculpt_mode);
+    assert!(app.place_entity_at_norm(0.45, 0.52, LevelEntityKind::Crystal).is_some());
+
+    assert!(app.handle_event(HostEvent::CyclePlacementTool).unwrap());
+    assert_eq!(app.placement_tool, PlacementTool::PlaceDrone);
+    assert!(app.place_entity_at_norm(0.56, 0.50, LevelEntityKind::PatrolDrone).is_some());
+
+    let out_dir = std::env::temp_dir().join(format!("bs-studio-lvl-{}", std::process::id()));
+    let out_path = out_dir.join("test_scene.bslevel");
+    let exported = app.export_level_to_path(&out_path).expect("export .bslevel");
+    assert_eq!(exported.sculpt_stamps.len(), 1);
+    assert_eq!(exported.entities.len(), 2);
+
+    let reloaded = PlayableLevel::load_from_path(&out_path).expect("reload .bslevel");
+    assert_eq!(reloaded.sculpt_stamps.len(), 1);
+    assert_eq!(reloaded.entities.len(), 2);
+    assert_eq!(reloaded.entities[0].kind, LevelEntityKind::Crystal);
+    assert_eq!(reloaded.entities[1].kind, LevelEntityKind::PatrolDrone);
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

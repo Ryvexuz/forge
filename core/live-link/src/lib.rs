@@ -1,5 +1,7 @@
 //! Cross-mode Live Link document preserving physical properties CAD -> FEM -> Game (Node 5.2).
 
+pub mod level;
+
 use std::collections::BTreeMap;
 use std::fmt;
 

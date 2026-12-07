@@ -20,6 +20,8 @@ pub enum HostEvent {
     ToggleAdaptive,
     CycleAdaptiveViz,
     ToggleSculptMode,
+    CyclePlacementTool,
+    ExportAndPlayLevel,
     ToggleGpuVisBuffer,
     RunPreset,
     TogglePause,
@@ -272,6 +274,11 @@ mod imp {
                         }
                         return 0;
                     }
+                    0x42 => {
+                        // 'B'
+                        state.push_event(HostEvent::CyclePlacementTool);
+                        return 0;
+                    }
                     0x47 => {
                         // 'G'
                         state.push_event(HostEvent::ToggleAdaptive);
@@ -295,6 +302,11 @@ mod imp {
                     0x56 => {
                         // 'V'
                         state.push_event(HostEvent::CycleAdaptiveViz);
+                        return 0;
+                    }
+                    0x74 => {
+                        // VK_F5
+                        state.push_event(HostEvent::ExportAndPlayLevel);
                         return 0;
                     }
                     VK_ADD | VK_OEM_PLUS => {
