@@ -448,6 +448,765 @@ impl SourceMesh {
             is_foliage: true,
         }
     }
+
+    /// Generates a watertight manifold triangle mesh from parametric CAD dimensions (meters)
+    /// and fillet/chamfer parameters (`fillet_r >= 0.0`, `segments >= 2`).
+    pub fn parametric_solid(
+        kind: ParametricSolidKind,
+        dims: [f32; 3],
+        fillet_r: f32,
+        segments: usize,
+    ) -> Result<Self, String> {
+        for (axis, &d) in dims.iter().enumerate() {
+            if !d.is_finite() || d <= 1e-4 {
+                return Err(format!(
+                    "parametric_solid dims[{axis}] ({d}) must be finite and > 1e-4"
+                ));
+            }
+        }
+        if !fillet_r.is_finite() || fillet_r < 0.0 {
+            return Err(format!(
+                "parametric_solid fillet_r ({fillet_r}) must be finite and >= 0.0"
+            ));
+        }
+        if segments < 2 {
+            return Err(format!(
+                "parametric_solid segments ({segments}) must be >= 2"
+            ));
+        }
+        let min_dim = dims[0].min(dims[1]).min(dims[2]);
+        if fillet_r * 2.0 >= min_dim {
+            return Err(format!(
+                "parametric_solid fillet_r ({fillet_r}) * 2 must be < min dimension ({min_dim})"
+            ));
+        }
+
+        let (positions, indices, base_color) = match kind {
+            ParametricSolidKind::ChamferedBlock => {
+                let (p, i) = build_chamfered_block(dims, fillet_r, segments);
+                (p, i, [0.58, 0.64, 0.72])
+            }
+            ParametricSolidKind::FilletedBracket => {
+                let (p, i) = build_filleted_bracket(dims, fillet_r, segments);
+                (p, i, [0.62, 0.66, 0.70])
+            }
+            ParametricSolidKind::FlangedPlate => {
+                let (p, i) = build_flanged_plate(dims, fillet_r, segments);
+                (p, i, [0.54, 0.60, 0.68])
+            }
+        };
+
+        let normals = compute_smooth_vertex_normals(&positions, &indices);
+        let colors = vec![base_color; positions.len()];
+
+        Ok(Self {
+            positions,
+            normals,
+            colors,
+            indices,
+            is_foliage: false,
+        })
+    }
+
+    /// Generates a biome-styled 3D prop mesh (pine/redwood/basalt) suitable for instanced `DagScene` placement.
+    pub fn biome_prop(kind: BiomePropKind, seed: u64) -> Self {
+        let mut rng = SplitMix64::new(seed ^ 0x517C_C1B7_2722_0A95);
+        let mut positions = Vec::new();
+        let mut colors = Vec::new();
+        let mut indices = Vec::new();
+
+        match kind {
+            BiomePropKind::AlpinePine => {
+                let total_h = 6.2 + rng.next_f32() * 2.4;
+                let trunk_h = total_h * 0.62;
+                let trunk_r0 = 0.24 + rng.next_f32() * 0.08;
+                let trunk_r1 = trunk_r0 * 0.35;
+                let bark = [0.28, 0.19, 0.12];
+                append_closed_frustum(
+                    &mut positions,
+                    &mut colors,
+                    &mut indices,
+                    [0.0, 0.0, 0.0],
+                    trunk_r0,
+                    trunk_r1,
+                    trunk_h,
+                    10,
+                    bark,
+                );
+
+                let tiers = 4;
+                for t in 0..tiers {
+                    let frac = t as f32 / (tiers - 1) as f32;
+                    let base_y = total_h * (0.24 + frac * 0.46);
+                    let tier_h = total_h * (0.34 - frac * 0.08);
+                    let r_bot = (1.85 - frac * 0.95) * (0.9 + 0.2 * rng.next_f32());
+                    let r_top = if t + 1 == tiers { 0.02 } else { r_bot * 0.12 };
+                    let green = [
+                        0.09 + 0.03 * frac,
+                        0.28 + 0.10 * frac,
+                        0.12 + 0.03 * frac,
+                    ];
+                    append_closed_frustum(
+                        &mut positions,
+                        &mut colors,
+                        &mut indices,
+                        [0.0, base_y, 0.0],
+                        r_bot,
+                        r_top,
+                        tier_h,
+                        12,
+                        green,
+                    );
+                }
+            }
+            BiomePropKind::RedwoodTrunkCanopy => {
+                let total_h = 12.0 + rng.next_f32() * 3.5;
+                let trunk_h = total_h * 0.84;
+                let trunk_r0 = 0.85 + rng.next_f32() * 0.25;
+                let trunk_r1 = trunk_r0 * 0.42;
+                let bark = [0.38, 0.18, 0.11];
+                append_closed_frustum(
+                    &mut positions,
+                    &mut colors,
+                    &mut indices,
+                    [0.0, 0.0, 0.0],
+                    trunk_r0,
+                    trunk_r1,
+                    trunk_h * 0.45,
+                    12,
+                    bark,
+                );
+                append_closed_frustum(
+                    &mut positions,
+                    &mut colors,
+                    &mut indices,
+                    [0.0, trunk_h * 0.42, 0.0],
+                    trunk_r0 * 0.72,
+                    trunk_r1,
+                    trunk_h * 0.58,
+                    12,
+                    bark,
+                );
+
+                for t in 0..3 {
+                    let frac = t as f32 / 2.0;
+                    let base_y = total_h * (0.58 + frac * 0.17);
+                    let tier_h = total_h * (0.24 - frac * 0.04);
+                    let r_bot = (2.8 - frac * 0.85) * (0.92 + 0.16 * rng.next_f32());
+                    let ox = (rng.next_f32() - 0.5) * 0.35;
+                    let oz = (rng.next_f32() - 0.5) * 0.35;
+                    let canopy_col = [0.11 + 0.03 * frac, 0.33 + 0.07 * frac, 0.13];
+                    append_closed_frustum(
+                        &mut positions,
+                        &mut colors,
+                        &mut indices,
+                        [ox, base_y, oz],
+                        r_bot,
+                        r_bot * 0.25,
+                        tier_h,
+                        14,
+                        canopy_col,
+                    );
+                }
+            }
+            BiomePropKind::BasaltPillar => {
+                let center_h = 3.8 + rng.next_f32() * 1.6;
+                let cols: [(f32, f32, f32, f32); 7] = [
+                    (0.0, 0.0, 0.62, center_h),
+                    (0.85, 0.22, 0.48, center_h * (0.58 + 0.18 * rng.next_f32())),
+                    (-0.78, 0.40, 0.46, center_h * (0.50 + 0.22 * rng.next_f32())),
+                    (-0.22, -0.82, 0.50, center_h * (0.65 + 0.15 * rng.next_f32())),
+                    (0.55, -0.68, 0.42, center_h * (0.42 + 0.20 * rng.next_f32())),
+                    (0.18, 0.92, 0.44, center_h * (0.48 + 0.18 * rng.next_f32())),
+                    (-0.92, -0.35, 0.38, center_h * (0.36 + 0.16 * rng.next_f32())),
+                ];
+                for (idx, &(ox, oz, rad, h)) in cols.iter().enumerate() {
+                    let shade = 0.20 + 0.02 * idx as f32;
+                    let col = [shade, shade + 0.01, shade + 0.035];
+                    let shaft_h = h * 0.88;
+                    append_closed_frustum(
+                        &mut positions,
+                        &mut colors,
+                        &mut indices,
+                        [ox, 0.0, oz],
+                        rad,
+                        rad * 0.96,
+                        shaft_h,
+                        6,
+                        col,
+                    );
+                    append_closed_frustum(
+                        &mut positions,
+                        &mut colors,
+                        &mut indices,
+                        [ox, shaft_h * 0.98, oz],
+                        rad * 0.95,
+                        rad * 0.72,
+                        h * 0.14,
+                        6,
+                        [shade + 0.03, shade + 0.04, shade + 0.06],
+                    );
+                }
+            }
+        }
+
+        let normals = compute_smooth_vertex_normals(&positions, &indices);
+        Self {
+            positions,
+            normals,
+            colors,
+            indices,
+            is_foliage: false,
+        }
+    }
+}
+
+/// Parametric CAD solid shape categories supported by `SourceMesh::parametric_solid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParametricSolidKind {
+    FilletedBracket,
+    FlangedPlate,
+    ChamferedBlock,
+}
+
+/// Biome-styled 3D prop categories supported by `SourceMesh::biome_prop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiomePropKind {
+    AlpinePine,
+    RedwoodTrunkCanopy,
+    BasaltPillar,
+}
+
+fn compute_smooth_vertex_normals(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> Vec<[f32; 3]> {
+    let mut normals = vec![[0.0_f32; 3]; positions.len()];
+    for &[a, b, c] in indices {
+        let pa = positions[a as usize];
+        let pb = positions[b as usize];
+        let pc = positions[c as usize];
+        let fn_raw = cross3(sub3(pb, pa), sub3(pc, pa));
+        for &vi in &[a as usize, b as usize, c as usize] {
+            normals[vi][0] += fn_raw[0];
+            normals[vi][1] += fn_raw[1];
+            normals[vi][2] += fn_raw[2];
+        }
+    }
+    for n in &mut normals {
+        *n = normalize3_or(*n, [0.0, 1.0, 0.0]);
+    }
+    normals
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_closed_frustum(
+    positions: &mut Vec<[f32; 3]>,
+    colors: &mut Vec<[f32; 3]>,
+    indices: &mut Vec<[u32; 3]>,
+    base_center: [f32; 3],
+    r_bot: f32,
+    r_top: f32,
+    height: f32,
+    sides: usize,
+    color: [f32; 3],
+) {
+    let sides = sides.max(3);
+    let r_bot = r_bot.max(1e-3);
+    let r_top = r_top.max(1e-3);
+    let height = height.max(1e-3);
+
+    let bot_center_idx = positions.len() as u32;
+    positions.push(base_center);
+    colors.push(color);
+
+    let top_center_idx = positions.len() as u32;
+    positions.push([base_center[0], base_center[1] + height, base_center[2]]);
+    colors.push(color);
+
+    let bot_ring_start = positions.len() as u32;
+    for i in 0..sides {
+        // CCW around +Y when viewed from +Y: angle decreases or uses (cos, -sin)
+        let theta = (i as f32 / sides as f32) * std::f32::consts::TAU;
+        let (st, ct) = theta.sin_cos();
+        positions.push([
+            base_center[0] + r_bot * ct,
+            base_center[1],
+            base_center[2] - r_bot * st,
+        ]);
+        colors.push(color);
+    }
+
+    let top_ring_start = positions.len() as u32;
+    for i in 0..sides {
+        let theta = (i as f32 / sides as f32) * std::f32::consts::TAU;
+        let (st, ct) = theta.sin_cos();
+        positions.push([
+            base_center[0] + r_top * ct,
+            base_center[1] + height,
+            base_center[2] - r_top * st,
+        ]);
+        colors.push(color);
+    }
+
+    for i in 0..sides {
+        let next = (i + 1) % sides;
+        let b0 = bot_ring_start + i as u32;
+        let b1 = bot_ring_start + next as u32;
+        let t0 = top_ring_start + i as u32;
+        let t1 = top_ring_start + next as u32;
+
+        // Side wall (outward CCW)
+        indices.push([b0, b1, t1]);
+        indices.push([b0, t1, t0]);
+        // Top cap (+Y)
+        indices.push([top_center_idx, t0, t1]);
+        // Bottom cap (-Y)
+        indices.push([bot_center_idx, b1, b0]);
+    }
+}
+
+fn build_chamfered_block(
+    dims: [f32; 3],
+    fillet_r: f32,
+    segments: usize,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let min_dim = dims[0].min(dims[1]).min(dims[2]);
+    let eps_len = min_dim * 1e-5;
+    let half = [dims[0] * 0.5, dims[1] * 0.5, dims[2] * 0.5];
+    if fillet_r <= eps_len {
+        let [hx, hy, hz] = half;
+        let positions = vec![
+            [-hx, -hy, -hz],
+            [hx, -hy, -hz],
+            [hx, hy, -hz],
+            [-hx, hy, -hz],
+            [-hx, -hy, hz],
+            [hx, -hy, hz],
+            [hx, hy, hz],
+            [-hx, hy, hz],
+        ];
+        let indices = vec![
+            [4, 5, 6],
+            [4, 6, 7], // +Z
+            [1, 0, 3],
+            [1, 3, 2], // -Z
+            [5, 1, 2],
+            [5, 2, 6], // +X
+            [0, 4, 7],
+            [0, 7, 3], // -X
+            [7, 6, 2],
+            [7, 2, 3], // +Y
+            [0, 1, 5],
+            [0, 5, 4], // -Y
+        ];
+        return (positions, indices);
+    }
+
+    let inner = [
+        (half[0] - fillet_r).max(half[0] * 1e-4),
+        (half[1] - fillet_r).max(half[1] * 1e-4),
+        (half[2] - fillet_r).max(half[2] * 1e-4),
+    ];
+    let m = 2 * segments + 1;
+
+    let axis_param = |idx: usize, inner_h: f32| -> (f32, f32) {
+        if idx <= segments {
+            let u = -((segments - idx) as f32 / segments as f32);
+            (-inner_h, u)
+        } else {
+            let u = (idx - segments - 1) as f32 / segments as f32;
+            (inner_h, u)
+        }
+    };
+
+    let mut positions = Vec::new();
+    let mut vert_map: HashMap<(usize, usize, usize), u32> = HashMap::new();
+    let mut get_vert = |ix: usize, iy: usize, iz: usize| -> u32 {
+        if let Some(&vi) = vert_map.get(&(ix, iy, iz)) {
+            return vi;
+        }
+        let (px, ux) = axis_param(ix, inner[0]);
+        let (py, uy) = axis_param(iy, inner[1]);
+        let (pz, uz) = axis_param(iz, inner[2]);
+        let d = normalize3_or([ux, uy, uz], [0.0, 1.0, 0.0]);
+        let p = [
+            px + d[0] * fillet_r,
+            py + d[1] * fillet_r,
+            pz + d[2] * fillet_r,
+        ];
+        let vi = positions.len() as u32;
+        positions.push(p);
+        vert_map.insert((ix, iy, iz), vi);
+        vi
+    };
+
+    let mut indices = Vec::with_capacity(6 * m * m * 2);
+
+    // +Z and -Z faces
+    for iy in 0..m {
+        for ix in 0..m {
+            let p00 = get_vert(ix, iy, m);
+            let p10 = get_vert(ix + 1, iy, m);
+            let p11 = get_vert(ix + 1, iy + 1, m);
+            let p01 = get_vert(ix, iy + 1, m);
+            indices.push([p00, p10, p11]);
+            indices.push([p00, p11, p01]);
+
+            let q00 = get_vert(ix, iy, 0);
+            let q10 = get_vert(ix + 1, iy, 0);
+            let q11 = get_vert(ix + 1, iy + 1, 0);
+            let q01 = get_vert(ix, iy + 1, 0);
+            indices.push([q00, q11, q10]);
+            indices.push([q00, q01, q11]);
+        }
+    }
+
+    // +X and -X faces
+    for iy in 0..m {
+        for iz in 0..m {
+            let p00 = get_vert(m, iy, iz);
+            let p10 = get_vert(m, iy, iz + 1);
+            let p11 = get_vert(m, iy + 1, iz + 1);
+            let p01 = get_vert(m, iy + 1, iz);
+            indices.push([p00, p01, p11]);
+            indices.push([p00, p11, p10]);
+
+            let q00 = get_vert(0, iy, iz);
+            let q10 = get_vert(0, iy, iz + 1);
+            let q11 = get_vert(0, iy + 1, iz + 1);
+            let q01 = get_vert(0, iy + 1, iz);
+            indices.push([q00, q10, q11]);
+            indices.push([q00, q11, q01]);
+        }
+    }
+
+    // +Y and -Y faces
+    for iz in 0..m {
+        for ix in 0..m {
+            let p00 = get_vert(ix, m, iz);
+            let p10 = get_vert(ix + 1, m, iz);
+            let p11 = get_vert(ix + 1, m, iz + 1);
+            let p01 = get_vert(ix, m, iz + 1);
+            indices.push([p00, p01, p11]);
+            indices.push([p00, p11, p10]);
+
+            let q00 = get_vert(ix, 0, iz);
+            let q10 = get_vert(ix + 1, 0, iz);
+            let q11 = get_vert(ix + 1, 0, iz + 1);
+            let q01 = get_vert(ix, 0, iz + 1);
+            indices.push([q00, q10, q11]);
+            indices.push([q00, q11, q01]);
+        }
+    }
+
+    (positions, indices)
+}
+
+fn build_filleted_bracket(
+    dims: [f32; 3],
+    fillet_r: f32,
+    segments: usize,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let [sx, sy, sz] = dims;
+    let hx = sx * 0.5;
+    let hy = sy * 0.5;
+    let hz = sz * 0.5;
+    let tx = sx * 0.36;
+    let ty = sy * 0.36;
+
+    let corners: [[f32; 2]; 6] = [
+        [-hx, -hy],
+        [hx, -hy],
+        [hx, -hy + ty],
+        [-hx + tx, -hy + ty],
+        [-hx + tx, hy],
+        [-hx, hy],
+    ];
+
+    let min_dim = sx.min(sy).min(sz);
+    let eps_len = min_dim * 1e-5;
+    let r_xy = fillet_r.min(tx * 0.42).min(ty * 0.42);
+    let mut ring: Vec<[f32; 2]> = Vec::new();
+    if r_xy <= eps_len {
+        ring.extend_from_slice(&corners);
+    } else {
+        let dedup_dist_sq = (r_xy * 1e-4).powi(2);
+        for i in 0..6 {
+            let prev = corners[(i + 5) % 6];
+            let cur = corners[i];
+            let next = corners[(i + 1) % 6];
+            let din = normalize2([cur[0] - prev[0], cur[1] - prev[1]]);
+            let dout = normalize2([next[0] - cur[0], next[1] - cur[1]]);
+            let center = [
+                cur[0] - din[0] * r_xy + dout[0] * r_xy,
+                cur[1] - din[1] * r_xy + dout[1] * r_xy,
+            ];
+            for s in 0..=segments {
+                let ang = (s as f32 / segments as f32) * std::f32::consts::FRAC_PI_2;
+                let (sa, ca) = ang.sin_cos();
+                let pt = [
+                    center[0] - dout[0] * (r_xy * ca) + din[0] * (r_xy * sa),
+                    center[1] - dout[1] * (r_xy * ca) + din[1] * (r_xy * sa),
+                ];
+                if let Some(&last) = ring.last() {
+                    let dx = pt[0] - last[0];
+                    let dy = pt[1] - last[1];
+                    if dx * dx + dy * dy < dedup_dist_sq {
+                        continue;
+                    }
+                }
+                ring.push(pt);
+            }
+        }
+        if ring.len() > 2 {
+            let first = ring[0];
+            let last = *ring.last().expect("non-empty ring");
+            if (first[0] - last[0]).powi(2) + (first[1] - last[1]).powi(2) < dedup_dist_sq {
+                ring.pop();
+            }
+        }
+    }
+
+    let cap_tris = ear_clip_ccw(&ring);
+    let n = ring.len();
+    let z_slices = if r_xy > eps_len { segments.max(2) } else { 1 };
+    let mut positions = Vec::with_capacity(n * (z_slices + 1));
+    for sz_i in 0..=z_slices {
+        let tz = sz_i as f32 / z_slices as f32;
+        let z = -hz + tz * sz;
+        for &[x, y] in &ring {
+            positions.push([x, y, z]);
+        }
+    }
+
+    let mut indices = Vec::with_capacity(n * z_slices * 2 + cap_tris.len() * 2);
+    for sz_i in 0..z_slices {
+        let base0 = (sz_i * n) as u32;
+        let base1 = ((sz_i + 1) * n) as u32;
+        for i in 0..n {
+            let next = (i + 1) % n;
+            let p00 = base0 + i as u32;
+            let p10 = base0 + next as u32;
+            let p11 = base1 + next as u32;
+            let p01 = base1 + i as u32;
+            indices.push([p00, p10, p11]);
+            indices.push([p00, p11, p01]);
+        }
+    }
+
+    // Back cap (-Z)
+    for &[a, b, c] in &cap_tris {
+        indices.push([a as u32, c as u32, b as u32]);
+    }
+    // Front cap (+Z)
+    let front_base = (z_slices * n) as u32;
+    for &[a, b, c] in &cap_tris {
+        indices.push([front_base + a as u32, front_base + b as u32, front_base + c as u32]);
+    }
+
+    (positions, indices)
+}
+
+fn normalize2(v: [f32; 2]) -> [f32; 2] {
+    let l = (v[0] * v[0] + v[1] * v[1]).sqrt();
+    if l > 1e-20 {
+        [v[0] / l, v[1] / l]
+    } else {
+        [1.0, 0.0]
+    }
+}
+
+fn ear_clip_ccw(ring: &[[f32; 2]]) -> Vec<[usize; 3]> {
+    let n = ring.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &[x, y] in ring {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let span = (max_x - min_x).max(max_y - min_y).max(1e-12);
+    let area_scale = span * span;
+    let eps_ear = area_scale * 1e-9;
+    let eps_in = -area_scale * 1e-7;
+
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n - 2);
+
+    let cross2 = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> f32 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let in_tri = |p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]| -> bool {
+        let c1 = cross2(a, b, p);
+        let c2 = cross2(b, c, p);
+        let c3 = cross2(c, a, p);
+        c1 >= eps_in && c2 >= eps_in && c3 >= eps_in
+    };
+
+    let mut guard = 0usize;
+    let max_iters = n * n + 8;
+    while rem.len() > 3 && guard < max_iters {
+        guard += 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let ip = rem[(i + m - 1) % m];
+            let ic = rem[i];
+            let inxt = rem[(i + 1) % m];
+            let a = ring[ip];
+            let b = ring[ic];
+            let c = ring[inxt];
+            if cross2(a, b, c) <= eps_ear {
+                continue;
+            }
+            let any_inside = rem
+                .iter()
+                .copied()
+                .any(|k| k != ip && k != ic && k != inxt && in_tri(ring[k], a, b, c));
+            if !any_inside {
+                tris.push([ip, ic, inxt]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    }
+    tris
+}
+
+fn build_flanged_plate(
+    dims: [f32; 3],
+    fillet_r: f32,
+    segments: usize,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let [sx, sy, sz] = dims;
+    let base_hx = sx * 0.5;
+    let base_hz = sz * 0.5;
+    let boss_hx = sx * 0.27;
+    let boss_hz = sz * 0.27;
+
+    let y_bot = -sy * 0.5;
+    let y_flange = y_bot + sy * 0.36;
+    let y_top = sy * 0.5;
+
+    let min_dim = sx.min(sy).min(sz);
+    let eps_len = min_dim * 1e-5;
+
+    let make_ring_xz = |hx: f32, hz: f32, y: f32, r_c: f32| -> Vec<[f32; 3]> {
+        if r_c <= eps_len {
+            vec![
+                [hx, y, hz],
+                [hx, y, -hz],
+                [-hx, y, -hz],
+                [-hx, y, hz],
+            ]
+        } else {
+            let ix = (hx - r_c).max(hx * 1e-4);
+            let iz = (hz - r_c).max(hz * 1e-4);
+            let mut pts = Vec::with_capacity(4 * (segments + 1));
+            // 4 corners in CCW order when viewed from +Y: (+X,+Z), (+X,-Z), (-X,-Z), (-X,+Z)
+            let corner_defs: [(f32, f32, f32); 4] = [
+                (ix, iz, 0.0),
+                (ix, -iz, std::f32::consts::FRAC_PI_2),
+                (-ix, -iz, std::f32::consts::PI),
+                (-ix, iz, 3.0 * std::f32::consts::FRAC_PI_2),
+            ];
+            for (cx, cz, start_ang) in corner_defs {
+                for s in 0..=segments {
+                    let ang = start_ang + (s as f32 / segments as f32) * std::f32::consts::FRAC_PI_2;
+                    let (sa, ca) = ang.sin_cos();
+                    pts.push([cx + r_c * sa, y, cz + r_c * ca]);
+                }
+            }
+            pts
+        }
+    };
+
+    let use_fillet = fillet_r > eps_len;
+    let r_base_c = if use_fillet {
+        fillet_r.min(0.42 * sx).min(0.42 * sz)
+    } else {
+        0.0
+    };
+    let r_boss_c = if use_fillet {
+        fillet_r.min(0.42 * (boss_hx * 2.0)).min(0.42 * (boss_hz * 2.0))
+    } else {
+        0.0
+    };
+
+    let mut rings: Vec<Vec<[f32; 3]>> = Vec::new();
+    rings.push(make_ring_xz(base_hx, base_hz, y_bot, r_base_c));
+    rings.push(make_ring_xz(base_hx, base_hz, y_flange, r_base_c));
+
+    if use_fillet {
+        let r_step = fillet_r.min(0.24 * sy).min(0.18 * sx).min(0.18 * sz);
+        for k in 1..=segments {
+            let t = k as f32 / segments as f32;
+            let ang = t * std::f32::consts::FRAC_PI_2;
+            let (sa, ca) = ang.sin_cos();
+            let w_x = 1.0 - sa;
+            let w_y = 1.0 - ca;
+            let hx = boss_hx + (base_hx - boss_hx) * w_x;
+            let hz = boss_hz + (base_hz - boss_hz) * w_x;
+            let rc = r_boss_c + (r_base_c - r_boss_c) * w_x;
+            let y = y_flange + r_step * w_y;
+            rings.push(make_ring_xz(hx, hz, y, rc));
+        }
+    } else {
+        rings.push(make_ring_xz(boss_hx, boss_hz, y_flange, 0.0));
+    }
+    rings.push(make_ring_xz(boss_hx, boss_hz, y_top, r_boss_c));
+
+    let n_ring = rings[0].len();
+    let mut positions = Vec::with_capacity(2 + rings.len() * n_ring);
+    let bot_center_idx = 0u32;
+    positions.push([0.0, y_bot, 0.0]);
+    let top_center_idx = 1u32;
+    positions.push([0.0, y_top, 0.0]);
+
+    let ring_starts: Vec<u32> = rings
+        .iter()
+        .map(|ring| {
+            let start = positions.len() as u32;
+            positions.extend_from_slice(ring);
+            start
+        })
+        .collect();
+
+    let mut indices = Vec::with_capacity(rings.len() * n_ring * 2 + 2 * n_ring);
+    for r in 0..(rings.len() - 1) {
+        let s0 = ring_starts[r];
+        let s1 = ring_starts[r + 1];
+        for i in 0..n_ring {
+            let next = (i + 1) % n_ring;
+            let p00 = s0 + i as u32;
+            let p10 = s0 + next as u32;
+            let p11 = s1 + next as u32;
+            let p01 = s1 + i as u32;
+            indices.push([p00, p10, p11]);
+            indices.push([p00, p11, p01]);
+        }
+    }
+
+    let bot_s = ring_starts[0];
+    let top_s = *ring_starts.last().expect("rings non-empty");
+    for i in 0..n_ring {
+        let next = (i + 1) % n_ring;
+        indices.push([bot_center_idx, bot_s + next as u32, bot_s + i as u32]);
+        indices.push([top_center_idx, top_s + i as u32, top_s + next as u32]);
+    }
+
+    (positions, indices)
 }
 
 /// Deterministic 64-bit SplitMix PRNG.

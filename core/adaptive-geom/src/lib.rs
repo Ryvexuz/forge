@@ -7,11 +7,12 @@ pub mod cluster;
 pub mod dag;
 pub mod mutable;
 pub mod quant;
+pub mod scene;
 pub mod voxel;
 
 pub use cluster::{
-    Cluster, ClusterGroup, MAX_CLUSTER_TRIS, MAX_CLUSTER_VERTS, SourceMesh, clusterize_mesh,
-    clusterize_mesh_chunked, morton_code_3d,
+    BiomePropKind, Cluster, ClusterGroup, MAX_CLUSTER_TRIS, MAX_CLUSTER_VERTS,
+    ParametricSolidKind, SourceMesh, clusterize_mesh, clusterize_mesh_chunked, morton_code_3d,
 };
 pub use dag::{CameraView, ClusterDag, CutConfig, CutSelection, DagLevel};
 pub use mutable::{DEFAULT_CHUNKS_X, DEFAULT_CHUNKS_Z, MutableClusterGrid, RefitStats};
@@ -20,4 +21,5 @@ pub use quant::{
     decode_oct_normal, dequantize_pos, encode_oct_normal, is_cone_backfacing,
     merge_bounding_spheres, quantize_pos,
 };
+pub use scene::{DagInstance, DagMeshSlot, DagScene, InstancedCutSelection};
 pub use voxel::{VoxelBrickLod, VoxelGiGrid};
