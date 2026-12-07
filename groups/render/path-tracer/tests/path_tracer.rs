@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use path_tracer::bvh::{Bvh, BvhError, Triangle, intersect_bruteforce};
 use path_tracer::config::{
-    ConfigError, PathTracerConfig, parse_narrow_toml, validate_fixture_manifest,
+    ConfigError, PathTracerConfig, find_broadsword_scratch_dir, parse_narrow_toml,
+    validate_fixture_manifest,
 };
 use path_tracer::denoise::denoise_atrous;
 use path_tracer::integrator::{
@@ -11,7 +12,10 @@ use path_tracer::integrator::{
 };
 use path_tracer::material::{PbrMaterial, eval_bsdf_local};
 use path_tracer::math::{Ray, Rng, Vec3, encode_linear_as_srgb_ppm, local_to_world};
-use path_tracer::parity::{MaterialCapture, ParityError, judge_material_parity, validate_manifest_metadata};
+use path_tracer::parity::{
+    MaterialCapture, ParityError, judge_material_parity, load_material_capture,
+    validate_manifest_metadata,
+};
 use path_tracer::sampling::{pdf_bsdf_local, sample_bsdf};
 use path_tracer::scene::{build_cornell_box, build_swatch_scene, build_white_furnace_plane};
 
@@ -629,4 +633,61 @@ fn realtime_material_parity() {
     let _ = encode_linear_as_srgb_ppm(cfg.swatch_width, cfg.swatch_height, &black_cap_pt.linear_rgb).unwrap();
     let _ = local_to_world;
     let _ = parse_narrow_toml;
+
+    // On-disk capture_v1 + .f64rgb loader round-trip & integrity rejections
+    let scratch_root = find_broadsword_scratch_dir(&crate_dir()).unwrap();
+    let tmp_dir = scratch_root.join(format!("path_tracer_cap_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    assert_eq!(
+        load_material_capture(&tmp_dir, "swatch-mid"),
+        Err(ParityError::MissingCapture("realtime_2.5"))
+    );
+
+    let mut payload = Vec::with_capacity(pt_cap.linear_rgb.len() * 24);
+    for px in &pt_cap.linear_rgb {
+        payload.extend_from_slice(&px.x.to_bits().to_le_bytes());
+        payload.extend_from_slice(&px.y.to_bits().to_le_bytes());
+        payload.extend_from_slice(&px.z.to_bits().to_le_bytes());
+    }
+    std::fs::write(tmp_dir.join("swatch-mid.meta.txt"), pt_cap.to_manifest_text()).unwrap();
+    std::fs::write(tmp_dir.join("swatch-mid.f64rgb"), &payload).unwrap();
+
+    let loaded = load_material_capture(&tmp_dir, "swatch-mid").unwrap();
+    assert_eq!(loaded, pt_cap);
+
+    // Tampered payload breaks pixel_sha256
+    let mut bad_payload = payload.clone();
+    bad_payload[0] ^= 0xFF;
+    std::fs::write(tmp_dir.join("swatch-mid.f64rgb"), &bad_payload).unwrap();
+    assert_eq!(
+        load_material_capture(&tmp_dir, "swatch-mid"),
+        Err(ParityError::PixelShaMismatch)
+    );
+
+    // Truncated payload rejected as DimensionMismatch
+    std::fs::write(tmp_dir.join("swatch-mid.f64rgb"), &payload[..payload.len() - 8]).unwrap();
+    assert_eq!(
+        load_material_capture(&tmp_dir, "swatch-mid"),
+        Err(ParityError::DimensionMismatch)
+    );
+
+    // Non-finite pixel rejected even when SHA-256 matches
+    let mut nan_cap = pt_cap.clone();
+    nan_cap.linear_rgb[0].x = f64::NAN;
+    let mut nan_payload = Vec::with_capacity(nan_cap.linear_rgb.len() * 24);
+    for px in &nan_cap.linear_rgb {
+        nan_payload.extend_from_slice(&px.x.to_bits().to_le_bytes());
+        nan_payload.extend_from_slice(&px.y.to_bits().to_le_bytes());
+        nan_payload.extend_from_slice(&px.z.to_bits().to_le_bytes());
+    }
+    std::fs::write(tmp_dir.join("swatch-mid.meta.txt"), nan_cap.to_manifest_text()).unwrap();
+    std::fs::write(tmp_dir.join("swatch-mid.f64rgb"), &nan_payload).unwrap();
+    assert_eq!(
+        load_material_capture(&tmp_dir, "swatch-mid"),
+        Err(ParityError::NonFinitePixels)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

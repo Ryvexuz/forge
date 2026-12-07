@@ -155,8 +155,30 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
             }
         }
 
+        // Next Event Estimation on optional directional sun light
+        if let Some(sun) = scene.sun
+            && let Some(wi) = sun.to_light.normalize_checked()
+        {
+            let cos_surf = hit.shading_normal.dot(wi);
+            if cos_surf > 0.0 {
+                let shadow_ray = Ray {
+                    origin: hit.pos + hit.geom_normal * 1e-5,
+                    dir: wi,
+                    t_min: 1e-5,
+                    t_max: 1e9,
+                };
+                if scene.bvh.intersect(&shadow_ray).is_none() {
+                    let f = eval_bsdf_world(mat, hit.shading_normal, wo, wi);
+                    let contrib = throughput.hadamard(f).hadamard(sun.radiance) * cos_surf;
+                    if contrib.is_finite() {
+                        accum += contrib;
+                    }
+                }
+            }
+        }
+
         // Indirect / sky continuation
-        if !allow_indirect && !scene.lights.is_empty() {
+        if !allow_indirect && (!scene.lights.is_empty() || scene.sun.is_some()) {
             break;
         }
         let Some(sample) = sample_bsdf(mat, hit.shading_normal, wo, rng.next_f64(), rng.next_f64(), rng.next_f64()) else {
@@ -287,6 +309,23 @@ pub fn render_independent_bruteforce_reference(scene: &Scene, params: RenderPara
                         let w_bal = pdf_light / (pdf_light + pdf_bsdf).max(1e-30);
                         rad += f.hadamard(light.emission) * (cos_s * w_bal / pdf_light);
                     }
+                }
+            }
+        }
+        if let Some(sun) = scene.sun
+            && let Some(wi) = sun.to_light.normalize_checked()
+        {
+            let cos_s = hit.shading_normal.dot(wi);
+            if cos_s > 0.0 {
+                let sray = Ray {
+                    origin: hit.pos + hit.geom_normal * 1e-5,
+                    dir: wi,
+                    t_min: 1e-5,
+                    t_max: 1e9,
+                };
+                if intersect_bruteforce(tris, &sray).is_none() {
+                    let f = eval_bsdf_world(mat, hit.shading_normal, wo, wi);
+                    rad += f.hadamard(sun.radiance) * cos_s;
                 }
             }
         }

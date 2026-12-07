@@ -144,7 +144,7 @@ pub fn eval_bsdf_local(mat: &PbrMaterial, wo: Vec3, wi: Vec3) -> Vec3 {
     let f_spec = f * (d * v);
 
     let k_diff = mat.base_color * (1.0 - mat.metallic);
-    // Symmetric (1 - max_ch(F(VdotH))) maintains exact Helmholtz reciprocity (wo.h == wi.h).
-    let f_diff = k_diff * ((1.0 - f.max_component()).max(0.0) / PI);
+    // Per-channel (1 - F(VdotH)) matches glTF 2.0 Appendix B and maintains exact Helmholtz reciprocity (wo.h == wi.h).
+    let f_diff = (Vec3::ONE - f).max(Vec3::ZERO).hadamard(k_diff) / PI;
     f_diff + f_spec
 }

@@ -19,12 +19,19 @@ pub struct AreaLight {
     pub emission: Vec3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectionalLight {
+    pub to_light: Vec3,
+    pub radiance: Vec3,
+}
+
 #[derive(Debug, Clone)]
 pub struct Scene {
     pub camera: Camera,
     pub materials: Vec<PbrMaterial>,
     pub bvh: Bvh,
     pub lights: Vec<AreaLight>,
+    pub sun: Option<DirectionalLight>,
     pub env_radiance: Vec3,
 }
 
@@ -202,6 +209,7 @@ pub fn build_cornell_box(glossy: bool, max_triangles: usize, coord_abs_max: f64)
             total_area: light_area,
             emission: Vec3::new(15.0, 14.0, 12.0),
         }],
+        sun: None,
         env_radiance: Vec3::ZERO,
     })
 }
@@ -231,14 +239,13 @@ pub fn build_white_furnace_plane(max_triangles: usize, coord_abs_max: f64) -> Re
         materials: vec![white],
         bvh,
         lights: Vec::new(),
+        sun: None,
         env_radiance: Vec3::ONE,
     })
 }
 
-/// Builds a single lit flat material swatch under matched directional/point illumination.
+/// Builds a single lit flat material swatch under matched directional sun + uniform sky illumination.
 pub fn build_swatch_scene(material: PbrMaterial, max_triangles: usize, coord_abs_max: f64) -> Result<Scene, BvhError> {
-    let light_mat = PbrMaterial::new(Vec3::ZERO, 0.0, 1.0, 0.0, Vec3::new(18.0, 18.0, 18.0))
-        .map_err(|_| BvhError::NonFiniteVertex)?;
     let mut tris = Vec::new();
     // Swatch card in z = 0 plane, facing +Z
     push_quad(
@@ -250,18 +257,6 @@ pub fn build_swatch_scene(material: PbrMaterial, max_triangles: usize, coord_abs
         0,
         coord_abs_max,
     )?;
-    let l_idx = tris.len();
-    // Small overhead-front rectangular emitter matching direct lighting setup
-    push_quad(
-        &mut tris,
-        Vec3::new(0.55, 1.35, 2.0),
-        Vec3::new(1.05, 1.35, 2.0),
-        Vec3::new(1.05, 1.85, 2.0),
-        Vec3::new(0.55, 1.85, 2.0),
-        1,
-        coord_abs_max,
-    )?;
-    let light_area = tris[l_idx].area() + tris[l_idx + 1].area();
     let bvh = Bvh::build(tris, max_triangles, coord_abs_max)?;
     Ok(Scene {
         camera: Camera {
@@ -270,13 +265,13 @@ pub fn build_swatch_scene(material: PbrMaterial, max_triangles: usize, coord_abs
             up: Vec3::new(0.0, 1.0, 0.0),
             fov_y_deg: 36.0,
         },
-        materials: vec![material, light_mat],
+        materials: vec![material],
         bvh,
-        lights: vec![AreaLight {
-            tri_indices: [l_idx, l_idx + 1],
-            total_area: light_area,
-            emission: Vec3::new(18.0, 18.0, 18.0),
-        }],
+        lights: Vec::new(),
+        sun: Some(DirectionalLight {
+            to_light: Vec3::new(0.35, 0.65, 1.0),
+            radiance: Vec3::splat(3.0),
+        }),
         env_radiance: Vec3::splat(0.18),
     })
 }
