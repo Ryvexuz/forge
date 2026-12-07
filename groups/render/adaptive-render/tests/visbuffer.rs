@@ -460,3 +460,151 @@ fn gpu_hiz_occlusion_culls_wall_hidden_clusters_and_preserves_image() {
         "Hi-Z occluded render must match unoccluded reference frame pixel-for-pixel"
     );
 }
+
+#[test]
+fn gpu_dag_cut_matches_cpu_select_cut_near_and_far() {
+    let terrain = SourceMesh::terrain_grid(64, 64, 160.0, 22.0);
+    let canopy = SourceMesh::canopy_forest(48, 7);
+    let dag = ClusterDag::build_multi(&[&terrain, &canopy]);
+    let leaf_bricks: Vec<VoxelBrickLod> = dag.levels[0]
+        .cluster_ids
+        .iter()
+        .filter_map(|&cid| dag.clusters[cid].voxel_brick_idx.map(|bi| dag.voxels[bi].clone()))
+        .collect();
+    let mut gi = VoxelGiGrid::new(24, 12, 24, [-90.0, -5.0, -90.0], 7.5);
+    gi.inject_bricks(&leaf_bricks);
+    gi.propagate_sun_sky_bounce([0.55, 0.78, 0.30], [3.5, 3.2, 2.7], [0.45, 0.65, 0.95], 2);
+
+    let mut renderer = AdaptiveVisRenderer::new().expect("init wgpu renderer");
+    renderer
+        .upload_scene(&dag, Some(&gi))
+        .expect("upload terrain+canopy scene");
+
+    let cfg = CutConfig::default();
+
+    // 1. Exact structural parity between CPU select_cut and GPU select_dag_cut
+    //    when frustum culling is disabled (no top-down vs bottom-up parent frustum divergence).
+    let near_no_frustum = CameraView {
+        eye: [0.0, 38.0, 72.0],
+        forward: normalize3([0.0, -0.35, -1.0]),
+        fov_y_rad: 60.0_f32.to_radians(),
+        viewport_w: 640,
+        viewport_h: 480,
+        enable_frustum: false,
+        enable_backface: true,
+    };
+    let mut cpu_cut = dag.select_cut(&near_no_frustum, &cfg);
+    let (mut gpu_cut, gpu_stats) = renderer
+        .gpu_select_cut(&near_no_frustum, &cfg, false)
+        .expect("gpu_select_cut near");
+
+    cpu_cut.hw_clusters.sort_unstable();
+    cpu_cut.sw_clusters.sort_unstable();
+    cpu_cut.voxel_bricks.sort_unstable();
+    gpu_cut.hw_clusters.sort_unstable();
+    gpu_cut.sw_clusters.sort_unstable();
+    gpu_cut.voxel_bricks.sort_unstable();
+
+    assert!(gpu_stats.total_on_cut > 0, "GPU cut must select clusters");
+    assert_eq!(
+        gpu_cut.hw_clusters, cpu_cut.hw_clusters,
+        "GPU HW cluster selection must match CPU CutSelection::hw_clusters"
+    );
+    assert_eq!(
+        gpu_cut.sw_clusters, cpu_cut.sw_clusters,
+        "GPU SW cluster selection must match CPU CutSelection::sw_clusters"
+    );
+    assert_eq!(
+        gpu_cut.voxel_bricks, cpu_cut.voxel_bricks,
+        "GPU voxel brick selection must match CPU CutSelection::voxel_bricks"
+    );
+
+    // 2. Near frustum-enabled view selects non-empty triangle clusters,
+    //    and far view transitions onto voxel bricks.
+    let near_frustum = CameraView {
+        enable_frustum: true,
+        ..near_no_frustum
+    };
+    let (near_cut, near_stats) = renderer
+        .gpu_select_cut(&near_frustum, &cfg, false)
+        .expect("gpu_select_cut near frustum");
+    assert!(
+        near_cut.active_tris > 0 && near_stats.hw_clusters + near_stats.sw_clusters > 0,
+        "near view must select active triangle clusters (stats={near_stats:?})"
+    );
+
+    let far_view = CameraView {
+        eye: [0.0, 320.0, 620.0],
+        forward: normalize3([0.0, -300.0, -620.0]),
+        fov_y_rad: 60.0_f32.to_radians(),
+        viewport_w: 640,
+        viewport_h: 480,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let (far_cut, far_stats) = renderer
+        .gpu_select_cut(&far_view, &cfg, false)
+        .expect("gpu_select_cut far");
+    assert!(
+        !far_cut.voxel_bricks.is_empty() && far_stats.voxel_bricks > 0,
+        "far view must promote distant coarse DAG clusters to voxel bricks (stats={far_stats:?})"
+    );
+}
+
+#[test]
+fn render_gpu_driven_hiz_end_to_end() {
+    let wall = make_xy_wall(-16.0, 16.0, -16.0, 16.0, 10.0, 16, 16);
+    let hidden_back = translate_mesh(SourceMesh::icosphere(3, 5.0), 0.0, 0.0, -25.0);
+    let visible_side = translate_mesh(SourceMesh::icosphere(2, 3.5), 22.0, 0.0, 10.0);
+    let dag = ClusterDag::build_multi(&[&wall, &hidden_back, &visible_side]);
+
+    let mut renderer = AdaptiveVisRenderer::new().expect("init wgpu renderer");
+    renderer
+        .upload_scene(&dag, None)
+        .expect("upload wall/sphere scene");
+
+    let width = 320;
+    let height = 240;
+    let view = CameraView {
+        eye: [0.0, 0.0, 50.0],
+        forward: [0.0, 0.0, -1.0],
+        fov_y_rad: 60.0_f32.to_radians(),
+        viewport_w: width,
+        viewport_h: height,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    // Low target error forces leaf clusters so individual hidden clusters behind the wall stay separated.
+    let leaf_cfg = CutConfig {
+        target_err_px: 0.05,
+        ..CutConfig::default()
+    };
+
+    // Frame 1: GPU-driven cut + render populates the Hi-Z pyramid for subsequent frames.
+    let (frame1, cut1, stats1) = renderer
+        .render_gpu_driven(&view, &leaf_cfg, VisDebugMode::Shaded, width, height)
+        .expect("render_gpu_driven frame 1");
+    assert!(
+        cut1.active_tris > 0 && stats1.hw_clusters + stats1.sw_clusters > 0,
+        "frame 1 must render active triangles (stats={stats1:?})"
+    );
+    assert!(renderer.has_valid_hiz(), "render_gpu_driven must refresh Hi-Z pyramid");
+
+    // Frame 2: same view uses previous frame's Hi-Z pyramid directly inside select_dag_cut.
+    let (frame2, cut2, stats2) = renderer
+        .render_gpu_driven(&view, &leaf_cfg, VisDebugMode::Shaded, width, height)
+        .expect("render_gpu_driven frame 2");
+    assert!(
+        stats2.hiz_culled > 0,
+        "frame 2 GPU DAG cut must Hi-Z cull hidden clusters behind the wall (stats={stats2:?})"
+    );
+    assert!(
+        cut2.active_tris > 0 && stats2.hw_clusters + stats2.sw_clusters > 0,
+        "frame 2 must still render wall + side object (stats={stats2:?})"
+    );
+    assert!(
+        frame2.pixels.chunks_exact(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+        "rendered GPU-driven frame must contain non-empty shaded geometry"
+    );
+    assert_eq!(frame1.pixels.len(), frame2.pixels.len());
+}

@@ -8,7 +8,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Mutex;
 
-use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelGiGrid};
+use adaptive_geom::{CameraView, ClusterDag, CutConfig, CutSelection, VoxelGiGrid};
 use bytemuck::{Pod, Zeroable};
 
 /// Serializes `wgpu` instance/adapter/device initialization across parallel test threads.
@@ -16,6 +16,7 @@ pub static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
 const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
+const DAG_CUT_WGSL: &str = include_str!("../shaders/dag_cut.wgsl");
 
 const MAX_ACTIVE_TRIS: usize = 262_143;
 const MAX_ACTIVE_VOXELS: usize = 262_144;
@@ -141,6 +142,47 @@ pub struct GpuCullStats {
     pub hiz_culled: u32,
 }
 
+/// Summary counters produced by parallel lock-free GPU DAG Cut selection (`AG-6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDagCutStats {
+    pub hw_clusters: u32,
+    pub sw_clusters: u32,
+    pub voxel_bricks: u32,
+    pub frustum_culled: u32,
+    pub backface_culled: u32,
+    pub subpixel_culled: u32,
+    pub hiz_culled: u32,
+    pub total_on_cut: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct DagCutUniforms {
+    view_proj: [[f32; 4]; 4],
+    frustum_planes: [[f32; 4]; 6],
+    cam_eye_proj_scale: [f32; 4],
+    cut_params: [f32; 4],
+    depth_params: [f32; 4],
+    screen_and_flags: [u32; 4],
+    mip_info_hdr: [u32; 4],
+    mip_table: [[u32; 4]; MAX_HIZ_MIPS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuDagClusterMeta {
+    child_sphere_center: [f32; 3],
+    child_sphere_radius: f32,
+    parent_sphere_center: [f32; 3],
+    parent_sphere_radius: f32,
+    cone_axis: [f32; 3],
+    cone_cos_half_angle: f32,
+    child_error: f32,
+    parent_error: f32,
+    voxel_brick_idx: u32,
+    dag_flags: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CullUniforms {
@@ -174,6 +216,7 @@ struct ClusterMeta {
     sphere_center: [f32; 3],
     sphere_radius: f32,
     tri_count: u32,
+    voxel_brick_idx: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +227,7 @@ struct VoxelMeta {
 
 struct UploadedScene {
     clusters_buf: wgpu::Buffer,
+    dag_meta_buf: wgpu::Buffer,
     geom_data_buf: wgpu::Buffer,
     voxel_bricks_buf: wgpu::Buffer,
     gi_irradiance_buf: wgpu::Buffer,
@@ -205,6 +249,7 @@ pub struct AdaptiveVisRenderer {
     bgl_scene: wgpu::BindGroupLayout,
     bgl_output: wgpu::BindGroupLayout,
     bgl_cull: wgpu::BindGroupLayout,
+    bgl_dag_cut: wgpu::BindGroupLayout,
 
     clear_pipeline: wgpu::ComputePipeline,
     finalize_indirect_pipeline: wgpu::ComputePipeline,
@@ -225,6 +270,7 @@ pub struct AdaptiveVisRenderer {
     hiz_mip0_pipeline: wgpu::ComputePipeline,
     hiz_downsample_pipeline: wgpu::ComputePipeline,
     cull_clusters_pipeline: wgpu::ComputePipeline,
+    dag_cut_pipeline: wgpu::ComputePipeline,
 
     uniforms_buf: wgpu::Buffer,
     indirect_buf: wgpu::Buffer,
@@ -252,12 +298,20 @@ pub struct AdaptiveVisRenderer {
     cull_stats_buf: wgpu::Buffer,
     cull_stats_readback_buf: wgpu::Buffer,
 
+    dag_cut_uniforms_buf: wgpu::Buffer,
+    dag_route_buf: wgpu::Buffer,
+    dag_route_readback_buf: wgpu::Buffer,
+    dag_route_capacity: usize,
+    dag_stats_buf: wgpu::Buffer,
+    dag_stats_readback_buf: wgpu::Buffer,
+
     bg_frame: wgpu::BindGroup,
     bg_empty: wgpu::BindGroup,
     bg_large: wgpu::BindGroup,
     bg_output: wgpu::BindGroup,
     bg_scene: Option<wgpu::BindGroup>,
     bg_cull: Option<wgpu::BindGroup>,
+    bg_dag_cut: Option<wgpu::BindGroup>,
 
     scene: Option<UploadedScene>,
     scratch_active_items: Vec<u32>,
@@ -339,6 +393,10 @@ impl AdaptiveVisRenderer {
         let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cull-hiz-wgsl"),
             source: wgpu::ShaderSource::Wgsl(CULL_HIZ_WGSL.into()),
+        });
+        let dag_cut_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dag-cut-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(DAG_CUT_WGSL.into()),
         });
 
         let bgl_frame = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -559,6 +617,42 @@ impl AdaptiveVisRenderer {
             "cull_clusters",
         );
 
+        let bgl_dag_cut = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vis-bgl-dag-cut"),
+            entries: &[
+                bgl_entry(
+                    0,
+                    wgpu::BufferBindingType::Uniform,
+                    std::mem::size_of::<DagCutUniforms>() as u64,
+                ),
+                bgl_entry(
+                    1,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    std::mem::size_of::<GpuCluster>() as u64,
+                ),
+                bgl_entry(
+                    2,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    std::mem::size_of::<GpuDagClusterMeta>() as u64,
+                ),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 4),
+                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: false }, 4),
+                bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: false }, 32),
+            ],
+        });
+        let pl_dag_cut = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vis-pl-dag-cut"),
+            bind_group_layouts: &[&bgl_dag_cut],
+            push_constant_ranges: &[],
+        });
+        let dag_cut_pipeline = create_compute_pipeline(
+            &device,
+            "vis-select-dag-cut",
+            &pl_dag_cut,
+            &dag_cut_shader,
+            "select_dag_cut",
+        );
+
         let shade_pipeline =
             create_compute_pipeline(&device, "vis-shade", &pl_shade, &shader, "shade_visbuffer");
 
@@ -634,6 +728,24 @@ impl AdaptiveVisRenderer {
         });
         let cull_stats_readback_buf = create_readback_buf(&device, 4);
 
+        let dag_cut_uniforms_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-dag-cut-uniforms"),
+            size: std::mem::size_of::<DagCutUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dag_route_capacity = 16_384;
+        let dag_route_buf =
+            create_pixel_storage_buf(&device, "vis-dag-route", dag_route_capacity);
+        let dag_route_readback_buf = create_readback_buf(&device, dag_route_capacity);
+        let dag_stats_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vis-dag-stats"),
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let dag_stats_readback_buf = create_readback_buf(&device, 8);
+
         let bg_frame = make_frame_bg(&device, &bgl_frame, &uniforms_buf, &vis_buf, &indirect_buf);
         let bg_empty = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vis-bg-empty"),
@@ -659,6 +771,7 @@ impl AdaptiveVisRenderer {
             bgl_scene,
             bgl_output,
             bgl_cull,
+            bgl_dag_cut,
             clear_pipeline,
             finalize_indirect_pipeline,
             raster_tris_small_pipeline,
@@ -677,6 +790,7 @@ impl AdaptiveVisRenderer {
             hiz_mip0_pipeline,
             hiz_downsample_pipeline,
             cull_clusters_pipeline,
+            dag_cut_pipeline,
             uniforms_buf,
             indirect_buf,
             vis_buf,
@@ -698,12 +812,19 @@ impl AdaptiveVisRenderer {
             cull_cluster_capacity: initial_cull_clusters,
             cull_stats_buf,
             cull_stats_readback_buf,
+            dag_cut_uniforms_buf,
+            dag_route_buf,
+            dag_route_readback_buf,
+            dag_route_capacity,
+            dag_stats_buf,
+            dag_stats_readback_buf,
             bg_frame,
             bg_empty,
             bg_large,
             bg_output,
             bg_scene: None,
             bg_cull: None,
+            bg_dag_cut: None,
             scene: None,
             scratch_active_items: Vec::with_capacity(65_536),
         })
@@ -727,6 +848,7 @@ impl AdaptiveVisRenderer {
         gi: Option<&VoxelGiGrid>,
     ) -> Result<(), VisError> {
         let mut gpu_clusters = Vec::with_capacity(dag.clusters.len().max(1));
+        let mut gpu_dag_meta = Vec::with_capacity(dag.clusters.len().max(1));
         let mut geom_data: Vec<u32> = Vec::with_capacity(dag.clusters.len() * 192);
         let mut cluster_meta = Vec::with_capacity(dag.clusters.len());
 
@@ -761,15 +883,49 @@ impl AdaptiveVisRenderer {
                 level: c.level as u32,
                 flags: u32::from(c.is_foliage),
             });
+
+            let (has_child, child_sphere_center, child_sphere_radius, child_error) =
+                match c.child_group.and_then(|gid| dag.groups.get(gid)) {
+                    Some(g) => (true, g.sphere_center, g.sphere_radius, g.parent_error),
+                    None => (false, [0.0; 3], 0.0, 0.0),
+                };
+            let (has_parent, parent_sphere_center, parent_sphere_radius, parent_error) =
+                match c.parent_group.and_then(|gid| dag.groups.get(gid)) {
+                    Some(g) => (true, g.sphere_center, g.sphere_radius, g.parent_error),
+                    None => (false, [0.0; 3], 0.0, 0.0),
+                };
+            let (has_voxel, voxel_brick_idx) = match c.voxel_brick_idx {
+                Some(vi) => (true, vi as u32),
+                None => (false, 0),
+            };
+            let dag_flags = u32::from(has_child)
+                | (u32::from(has_parent) << 1)
+                | (u32::from(c.is_foliage) << 2)
+                | (u32::from(has_voxel) << 3);
+
+            gpu_dag_meta.push(GpuDagClusterMeta {
+                child_sphere_center,
+                child_sphere_radius,
+                parent_sphere_center,
+                parent_sphere_radius,
+                cone_axis: c.cone_axis,
+                cone_cos_half_angle: c.cone_cos_half_angle,
+                child_error,
+                parent_error,
+                voxel_brick_idx,
+                dag_flags,
+            });
             cluster_meta.push(ClusterMeta {
                 sphere_center: c.sphere_center,
                 sphere_radius: c.sphere_radius,
                 tri_count: c.tris.len() as u32,
+                voxel_brick_idx: c.voxel_brick_idx,
             });
         }
 
         if gpu_clusters.is_empty() {
             gpu_clusters.push(GpuCluster::zeroed());
+            gpu_dag_meta.push(GpuDagClusterMeta::zeroed());
         }
         if geom_data.is_empty() {
             geom_data.push(0);
@@ -828,12 +984,22 @@ impl AdaptiveVisRenderer {
         };
 
         let clusters_buf = create_storage_init(&self.device, "vis-clusters", &gpu_clusters);
+        let dag_meta_buf = create_storage_init(&self.device, "vis-dag-meta", &gpu_dag_meta);
         let geom_data_buf = create_storage_init(&self.device, "vis-geom-data", &geom_data);
         let voxel_bricks_buf = create_storage_init(&self.device, "vis-voxel-bricks", &gpu_bricks);
         let gi_irradiance_buf = create_storage_init(&self.device, "vis-gi-irradiance", &gi_data);
 
+        if cluster_meta.len() > self.dag_route_capacity {
+            let new_cap = cluster_meta.len().next_power_of_two();
+            self.dag_route_buf =
+                create_pixel_storage_buf(&self.device, "vis-dag-route", new_cap);
+            self.dag_route_readback_buf = create_readback_buf(&self.device, new_cap);
+            self.dag_route_capacity = new_cap;
+        }
+
         let scene = UploadedScene {
             clusters_buf,
+            dag_meta_buf,
             geom_data_buf,
             voxel_bricks_buf,
             gi_irradiance_buf,
@@ -860,8 +1026,19 @@ impl AdaptiveVisRenderer {
             &self.cull_vis_buf,
             &self.cull_stats_buf,
         );
+        let bg_dag_cut = make_dag_cut_bg(
+            &self.device,
+            &self.bgl_dag_cut,
+            &self.dag_cut_uniforms_buf,
+            &scene.clusters_buf,
+            &scene.dag_meta_buf,
+            &self.hiz_buf,
+            &self.dag_route_buf,
+            &self.dag_stats_buf,
+        );
         self.bg_scene = Some(bg_scene);
         self.bg_cull = Some(bg_cull);
+        self.bg_dag_cut = Some(bg_dag_cut);
         self.scene = Some(scene);
         self.hiz_valid = false;
         self.last_vis_state = None;
@@ -898,6 +1075,16 @@ impl AdaptiveVisRenderer {
                     &self.cull_ids_buf,
                     &self.cull_vis_buf,
                     &self.cull_stats_buf,
+                ));
+                self.bg_dag_cut = Some(make_dag_cut_bg(
+                    &self.device,
+                    &self.bgl_dag_cut,
+                    &self.dag_cut_uniforms_buf,
+                    &scene.clusters_buf,
+                    &scene.dag_meta_buf,
+                    &self.hiz_buf,
+                    &self.dag_route_buf,
+                    &self.dag_stats_buf,
                 ));
             }
         }
@@ -1171,6 +1358,175 @@ impl AdaptiveVisRenderer {
         let frame = self.render(view, &filtered, mode, width, height)?;
         self.build_hiz_pyramid()?;
         Ok((frame, stats))
+    }
+
+    /// Lock-free parallel GPU Cluster DAG Cut selection (`AG-6`).
+    /// Evaluates every cluster in parallel via `select_dag_cut`, producing a `CutSelection`
+    /// partitioned across HW clusters, SW clusters, and `VoxelBrickLod` far-field bricks.
+    pub fn gpu_select_cut(
+        &mut self,
+        view: &CameraView,
+        cfg: &CutConfig,
+        use_hiz: bool,
+    ) -> Result<(CutSelection, GpuDagCutStats), VisError> {
+        let scene = self.scene.as_ref().ok_or(VisError::NoSceneUploaded)?;
+        let cluster_count = scene.cluster_meta.len();
+        if cluster_count == 0 {
+            return Ok((CutSelection::default(), GpuDagCutStats::default()));
+        }
+
+        let w = view.viewport_w.max(1);
+        let h = view.viewport_h.max(1);
+        let hiz_ready = use_hiz
+            && self.hiz_valid
+            && self
+                .last_vis_state
+                .is_some_and(|st| st.width == w && st.height == h);
+        let (near_z, far_z, two_pass) = if hiz_ready {
+            let st = self.last_vis_state.unwrap();
+            (st.near_z, st.far_z, st.two_pass)
+        } else {
+            (0.05_f32, 5000.0_f32, false)
+        };
+
+        let (forward, right, up, _tan_half_v, _tan_half_h, view_proj) =
+            build_camera_matrices(view, w, h);
+        let frustum_planes =
+            build_cpu_compatible_frustum_planes(view.eye, view.fov_y_rad, w, h, forward, right, up);
+        let half_fov = (view.fov_y_rad.clamp(0.05, 3.0) * 0.5).tan().max(1e-4);
+        let proj_scale = (h as f32) / (2.0 * half_fov);
+
+        let flags = u32::from(view.enable_frustum)
+            | (u32::from(view.enable_backface) << 1)
+            | (u32::from(hiz_ready) << 2)
+            | (u32::from(two_pass) << 3);
+        let mip_count = if hiz_ready {
+            self.hiz_mips.len() as u32
+        } else {
+            0
+        };
+
+        let dcu = DagCutUniforms {
+            view_proj,
+            frustum_planes,
+            cam_eye_proj_scale: [view.eye[0], view.eye[1], view.eye[2], proj_scale],
+            cut_params: [
+                cfg.target_err_px,
+                cfg.sw_threshold_px,
+                cfg.voxel_crossover_px,
+                cfg.subpixel_cull_px,
+            ],
+            depth_params: [near_z, far_z, 0.0, 0.0],
+            screen_and_flags: [w, h, cluster_count as u32, flags],
+            mip_info_hdr: [mip_count, 0, 0, 0],
+            mip_table: pack_mip_table(&self.hiz_mips),
+        };
+
+        let bg_dag_cut = self.bg_dag_cut.as_ref().ok_or(VisError::NoSceneUploaded)?;
+        self.queue
+            .write_buffer(&self.dag_cut_uniforms_buf, 0, bytemuck::bytes_of(&dcu));
+        let zero_stats = [0_u32; 8];
+        self.queue
+            .write_buffer(&self.dag_stats_buf, 0, bytemuck::cast_slice(&zero_stats));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vis-dag-cut-encoder"),
+            });
+        {
+            let (wx, wy) = dispatch_1d_grid((cluster_count as u32).div_ceil(64));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("vis-dag-cut-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dag_cut_pipeline);
+            pass.set_bind_group(0, bg_dag_cut, &[]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+
+        let route_bytes = (cluster_count * 4) as u64;
+        encoder.copy_buffer_to_buffer(
+            &self.dag_route_buf,
+            0,
+            &self.dag_route_readback_buf,
+            0,
+            route_bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.dag_stats_buf,
+            0,
+            &self.dag_stats_readback_buf,
+            0,
+            32,
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let routes = readback_u32_vec(&self.device, &self.dag_route_readback_buf, cluster_count)?;
+        let raw_stats = readback_u32_vec(&self.device, &self.dag_stats_readback_buf, 8)?;
+
+        let stats = GpuDagCutStats {
+            hw_clusters: raw_stats[0],
+            sw_clusters: raw_stats[1],
+            voxel_bricks: raw_stats[2],
+            frustum_culled: raw_stats[3],
+            backface_culled: raw_stats[4],
+            subpixel_culled: raw_stats[5],
+            hiz_culled: raw_stats[6],
+            total_on_cut: raw_stats[7],
+        };
+
+        let mut cut = CutSelection {
+            hw_clusters: Vec::with_capacity(stats.hw_clusters as usize),
+            sw_clusters: Vec::with_capacity(stats.sw_clusters as usize),
+            voxel_bricks: Vec::with_capacity(stats.voxel_bricks as usize),
+            culled_frustum: stats.frustum_culled as usize,
+            culled_backface: stats.backface_culled as usize,
+            culled_subpixel: stats.subpixel_culled as usize,
+            active_tris: 0,
+        };
+
+        for (cid, &route) in routes.iter().enumerate() {
+            let meta = &scene.cluster_meta[cid];
+            match route {
+                1 => {
+                    cut.hw_clusters.push(cid);
+                    cut.active_tris += meta.tri_count as usize;
+                }
+                2 => {
+                    cut.sw_clusters.push(cid);
+                    cut.active_tris += meta.tri_count as usize;
+                }
+                3 => {
+                    if let Some(vi) = meta.voxel_brick_idx {
+                        cut.voxel_bricks.push(vi);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok((cut, stats))
+    }
+
+    /// End-to-end GPU-driven `AG-6` frame: runs parallel GPU DAG cut selection (with Hi-Z
+    /// occlusion when cached from prior frame), renders the surviving cut, and rebuilds Hi-Z.
+    pub fn render_gpu_driven(
+        &mut self,
+        view: &CameraView,
+        cfg: &CutConfig,
+        mode: VisDebugMode,
+        width: u32,
+        height: u32,
+    ) -> Result<(RenderedFrame, CutSelection, GpuDagCutStats), VisError> {
+        let mut cut_view = view.clone();
+        cut_view.viewport_w = width;
+        cut_view.viewport_h = height;
+
+        let (cut, stats) = self.gpu_select_cut(&cut_view, cfg, true)?;
+        let frame = self.render(view, &cut, mode, width, height)?;
+        self.build_hiz_pyramid()?;
+        Ok((frame, cut, stats))
     }
 
     /// Renders a `CutSelection` at `width x height` using the GPU compute Visibility Buffer pipeline.
@@ -1709,6 +2065,100 @@ fn make_scene_bg(
             },
         ],
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_dag_cut_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    dag_cut_uniforms: &wgpu::Buffer,
+    clusters_buf: &wgpu::Buffer,
+    dag_meta_buf: &wgpu::Buffer,
+    hiz_buf: &wgpu::Buffer,
+    dag_route_buf: &wgpu::Buffer,
+    dag_stats_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vis-bg-dag-cut"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: dag_cut_uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: clusters_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: dag_meta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: hiz_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: dag_route_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: dag_stats_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn build_cpu_compatible_frustum_planes(
+    eye: [f32; 3],
+    fov_y_rad: f32,
+    width: u32,
+    height: u32,
+    f: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+) -> [[f32; 4]; 6] {
+    let half_v = fov_y_rad.clamp(0.05, 3.0) * 0.5;
+    let aspect = (width.max(1) as f32) / (height.max(1) as f32);
+    let half_h = (half_v.tan() * aspect).atan();
+
+    let (sv, cv) = half_v.sin_cos();
+    let (sh, ch) = half_h.sin_cos();
+
+    let top_n = normalize3_or(
+        [-up[0] * cv + f[0] * sv, -up[1] * cv + f[1] * sv, -up[2] * cv + f[2] * sv],
+        f,
+    );
+    let bot_n = normalize3_or(
+        [up[0] * cv + f[0] * sv, up[1] * cv + f[1] * sv, up[2] * cv + f[2] * sv],
+        f,
+    );
+    let right_n = normalize3_or(
+        [
+            -right[0] * ch + f[0] * sh,
+            -right[1] * ch + f[1] * sh,
+            -right[2] * ch + f[2] * sh,
+        ],
+        f,
+    );
+    let left_n = normalize3_or(
+        [
+            right[0] * ch + f[0] * sh,
+            right[1] * ch + f[1] * sh,
+            right[2] * ch + f[2] * sh,
+        ],
+        f,
+    );
+
+    [
+        [f[0], f[1], f[2], -dot3(f, eye) - 0.02],
+        [left_n[0], left_n[1], left_n[2], -dot3(left_n, eye)],
+        [right_n[0], right_n[1], right_n[2], -dot3(right_n, eye)],
+        [bot_n[0], bot_n[1], bot_n[2], -dot3(bot_n, eye)],
+        [top_n[0], top_n[1], top_n[2], -dot3(top_n, eye)],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]

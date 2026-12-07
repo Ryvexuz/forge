@@ -209,14 +209,24 @@ fn main() {
         let (_mask, cull_stats) = renderer
             .gpu_cull_clusters(&v0, &ids, true)
             .expect("gpu Hi-Z cull");
+        let t_dag_cut = Instant::now();
+        let (gpu_cut, gpu_cut_stats) = renderer
+            .gpu_select_cut(&v0, &cfg, true)
+            .expect("gpu DAG cut");
+        let gpu_cut_ms = t_dag_cut.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            gpu_cut.hw_clusters.len() + gpu_cut.sw_clusters.len() > 0,
+            "gpu_select_cut returned empty triangle cut (stats={gpu_cut_stats:?})"
+        );
         println!(
-            "visbuffer_bench: ok source_tris={} active_tris={} voxel_bricks={} frames={} p95_ms={:.3} hiz_build_ms={:.3} hiz_cull=vis:{}/frustum:{}/occ:{} backend={}",
+            "visbuffer_bench: ok source_tris={} active_tris={} voxel_bricks={} frames={} p95_ms={:.3} hiz_build_ms={:.3} gpu_cut_ms={:.3} hiz_cull=vis:{}/frustum:{}/occ:{} backend={}",
             dag.source_tri_count,
             avg_active_tris,
             avg_voxel_bricks,
             FRAMES,
             p95_ms,
             hiz_build_ms,
+            gpu_cut_ms,
             cull_stats.visible_clusters,
             cull_stats.frustum_culled,
             cull_stats.hiz_culled,
