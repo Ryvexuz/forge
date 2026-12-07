@@ -282,6 +282,9 @@ pub enum StudioAction {
     PaintDabAndCommit { u: f32, v: f32 },
     AudioToggleStep { track: usize, step: usize },
     AudioSynthesizeWav,
+    MediaExportEdl,
+    EdaExportGerber,
+    SimRunSolve,
 }
 
 pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Result<String, String> {
@@ -330,6 +333,33 @@ pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Re
                 .audio
                 .synthesize_wav_and_publish(&mut ws.context.doc.db);
             let uri = "audio://masters/track_01_master.wav".to_string();
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::MediaExportEdl => {
+            ws.switch_mode(StudioMode::Media);
+            let (uri, _) = ws
+                .interactive
+                .media
+                .export_edl_and_publish(&mut ws.context.doc)?;
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::EdaExportGerber => {
+            ws.switch_mode(StudioMode::Eda);
+            let (uri, _, _) = ws
+                .interactive
+                .eda
+                .export_gerber_and_publish(&mut ws.context.doc)?;
+            ws.context.selected_uri = Some(uri.clone());
+            Ok(uri)
+        }
+        StudioAction::SimRunSolve => {
+            ws.switch_mode(StudioMode::Sim);
+            let uri = ws
+                .interactive
+                .sim
+                .publish_fem_to_live_doc(&mut ws.context.doc);
             ws.context.selected_uri = Some(uri.clone());
             Ok(uri)
         }

@@ -35,6 +35,12 @@ pub enum HostEvent {
     ViewportPointerUp,
     RunPreset,
     TogglePause,
+    TextChar(char),
+    TextBackspace,
+    TextEnter,
+    TextEscape,
+    TextCursorMove(isize),
+    DevSaveFile,
     Click { x: i32, y: i32 },
     ViewportPointerDown {
         x: i32,
@@ -188,6 +194,7 @@ mod imp {
 
     const WM_CLOSE: u32 = 0x0010;
     const WM_KEYDOWN: u32 = 0x0100;
+    const WM_CHAR: u32 = 0x0102;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
@@ -217,6 +224,8 @@ mod imp {
     const OFFSCREEN_POSITION: i32 = -32000;
     const CW_USEDEFAULT: i32 = i32::MIN;
 
+    const VK_BACK: usize = 0x08;
+    const VK_RETURN: usize = 0x0D;
     const VK_ESCAPE: usize = 0x1B;
     const VK_SPACE: usize = 0x20;
     const VK_LEFT: usize = 0x25;
@@ -232,6 +241,7 @@ mod imp {
 
     struct WindowState {
         close_requested: AtomicBool,
+        text_capture: AtomicBool,
         left_dragging: RefCell<bool>,
         right_dragging: RefCell<bool>,
         last_mouse: RefCell<(i32, i32)>,
@@ -242,6 +252,7 @@ mod imp {
         fn new() -> Self {
             Self {
                 close_requested: AtomicBool::new(false),
+                text_capture: AtomicBool::new(false),
                 left_dragging: RefCell::new(false),
                 right_dragging: RefCell::new(false),
                 last_mouse: RefCell::new((0, 0)),
@@ -278,6 +289,18 @@ mod imp {
                 WM_KEYDOWN => {
                     let ctrl_down = unsafe { GetKeyState(0x11) } < 0;
                     let shift_down = unsafe { GetKeyState(0x10) } < 0;
+                    if state.text_capture.load(Ordering::Relaxed) {
+                        match wparam {
+                            VK_ESCAPE => state.push_event(HostEvent::TextEscape),
+                            VK_BACK => state.push_event(HostEvent::TextBackspace),
+                            VK_RETURN => state.push_event(HostEvent::TextEnter),
+                            VK_UP => state.push_event(HostEvent::TextCursorMove(-1)),
+                            VK_DOWN => state.push_event(HostEvent::TextCursorMove(1)),
+                            0x53 if ctrl_down => state.push_event(HostEvent::DevSaveFile),
+                            _ => {}
+                        }
+                        return 0;
+                    }
                     match wparam {
                         VK_ESCAPE => {
                             state.close_requested.store(true, Ordering::SeqCst);
@@ -443,6 +466,14 @@ mod imp {
                             return 0;
                         }
                         _ => {}
+                    }
+                }
+                WM_CHAR => {
+                    if state.text_capture.load(Ordering::Relaxed)
+                        && (0x20..=0x7E).contains(&wparam)
+                    {
+                        state.push_event(HostEvent::TextChar(wparam as u8 as char));
+                        return 0;
                     }
                 }
                 WM_LBUTTONDOWN => {
@@ -647,6 +678,10 @@ mod imp {
             self.hwnd
         }
 
+        pub fn set_text_capture(&self, enabled: bool) {
+            self.state.text_capture.store(enabled, Ordering::Relaxed);
+        }
+
         pub fn pump(&mut self) -> Vec<HostEvent> {
             unsafe {
                 let mut msg = Msg::default();
@@ -764,4 +799,6 @@ impl Win32Window {
     pub fn present(&mut self, _fb: &crate::viewport::StudioFramebuffer) -> Result<(), String> {
         Err("Win32Window requires Windows".to_string())
     }
+
+    pub fn set_text_capture(&self, _enabled: bool) {}
 }

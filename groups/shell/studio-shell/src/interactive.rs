@@ -3,13 +3,14 @@
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use asset_db::{AssetDb, AssetKind};
 use live_link::{
-    LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, encode_pcm16_wav_bytes,
-    export_parametric_step_ap214, generate_synthetic_dem_ascii,
+    EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, encode_pcm16_wav_bytes,
+    export_edl_text, export_parametric_step_ap214, export_pcb_excellon_drl,
+    export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
 };
 
 const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
@@ -332,6 +333,10 @@ pub struct DevWorkspaceState {
     pub files: Vec<String>,
     pub selected_file_idx: usize,
     pub preview_lines: Vec<String>,
+    pub edit_lines: Vec<String>,
+    pub cursor_line: usize,
+    pub editing: bool,
+    pub dirty: bool,
     pub last_command: String,
     pub last_exit_code: Option<i32>,
     pub last_output_lines: Vec<String>,
@@ -427,18 +432,156 @@ impl DevWorkspaceState {
             return;
         };
         self.selected_file_idx = idx;
+        self.editing = false;
+        self.dirty = false;
+        self.cursor_line = 0;
         let full_path = forge_root.join(rel_crate).join(rel_file);
         match fs::read_to_string(&full_path) {
             Ok(content) => {
-                self.preview_lines = content.lines().take(80).map(str::to_string).collect();
+                self.edit_lines = content.lines().take(4096).map(str::to_string).collect();
+                if self.edit_lines.is_empty() {
+                    self.edit_lines.push(String::new());
+                }
+                self.refresh_preview();
             }
             Err(e) => {
+                self.edit_lines.clear();
                 self.preview_lines = vec![format!("error reading {}: {e}", full_path.display())];
             }
         }
     }
 
+    fn refresh_preview(&mut self) {
+        if self.edit_lines.is_empty() {
+            self.preview_lines.clear();
+            self.cursor_line = 0;
+            return;
+        }
+        self.cursor_line = self.cursor_line.min(self.edit_lines.len() - 1);
+        let start = self.cursor_line.saturating_sub(6);
+        let end = (start + 24).min(self.edit_lines.len());
+        self.preview_lines = self.edit_lines[start..end].to_vec();
+    }
+
+    pub fn toggle_editing(&mut self) {
+        if self.edit_lines.is_empty() && !self.preview_lines.is_empty() {
+            self.edit_lines = self.preview_lines.clone();
+        }
+        self.editing = !self.editing;
+        self.refresh_preview();
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        if self.edit_lines.is_empty() {
+            self.cursor_line = 0;
+            return;
+        }
+        let max_idx = self.edit_lines.len() as isize - 1;
+        self.cursor_line = (self.cursor_line as isize + delta).clamp(0, max_idx) as usize;
+        self.refresh_preview();
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if !ch.is_ascii() || ch.is_ascii_control() {
+            return;
+        }
+        if self.edit_lines.is_empty() {
+            self.edit_lines.push(String::new());
+            self.cursor_line = 0;
+        }
+        let idx = self.cursor_line.min(self.edit_lines.len() - 1);
+        self.edit_lines[idx].push(ch);
+        self.dirty = true;
+        self.refresh_preview();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.edit_lines.is_empty() {
+            return;
+        }
+        let idx = self.cursor_line.min(self.edit_lines.len() - 1);
+        if self.edit_lines[idx].pop().is_some() {
+            self.dirty = true;
+        } else if idx > 0 {
+            let tail = self.edit_lines.remove(idx);
+            self.cursor_line = idx - 1;
+            self.edit_lines[self.cursor_line].push_str(&tail);
+            self.dirty = true;
+        }
+        self.refresh_preview();
+    }
+
+    pub fn insert_newline(&mut self) {
+        if self.edit_lines.is_empty() {
+            self.edit_lines.push(String::new());
+            self.cursor_line = 0;
+        } else {
+            let idx = (self.cursor_line + 1).min(self.edit_lines.len());
+            self.edit_lines.insert(idx, String::new());
+            self.cursor_line = idx;
+        }
+        self.dirty = true;
+        self.refresh_preview();
+    }
+
+    pub fn save_current_file(&mut self, forge_root: &Path) -> Result<PathBuf, String> {
+        let rel_crate = self
+            .crates
+            .get(self.selected_crate_idx)
+            .ok_or_else(|| "no crate selected to save".to_string())?
+            .clone();
+        let rel_file = self
+            .files
+            .get(self.selected_file_idx)
+            .ok_or_else(|| "no file selected to save".to_string())?
+            .clone();
+
+        for rel in [&rel_crate, &rel_file] {
+            let p = Path::new(rel);
+            if p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return Err(format!("unsafe path traversal rejected: '{rel}'"));
+            }
+        }
+
+        let canon_root = fs::canonicalize(forge_root)
+            .map_err(|e| format!("invalid forge_root '{}': {e}", forge_root.display()))?;
+        let target = forge_root.join(&rel_crate).join(&rel_file);
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("invalid target path '{}'", target.display()))?;
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|e| format!("target parent missing '{}': {e}", parent.display()))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(format!(
+                "refusing write outside forge workspace: '{}'",
+                canon_parent.display()
+            ));
+        }
+
+        let mut body = self.edit_lines.join("\n");
+        body.push('\n');
+        fs::write(&target, body.as_bytes())
+            .map_err(|e| format!("failed to write '{}': {e}", target.display()))?;
+        self.dirty = false;
+        self.last_command = format!("save {rel_crate}/{rel_file}");
+        self.last_output_lines = vec![format!("saved {} bytes", body.len())];
+        Ok(target)
+    }
+
     pub fn run_check_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
+        self.run_cargo_subcommand(repo_root, "check")
+    }
+
+    pub fn run_test_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
+        self.run_cargo_subcommand(repo_root, "test")
+    }
+
+    fn run_cargo_subcommand(&mut self, repo_root: &Path, subcommand: &str) -> Result<i32, String> {
         let rel_crate = self
             .crates
             .get(self.selected_crate_idx)
@@ -473,22 +616,31 @@ impl DevWorkspaceState {
         let broadsword_exe = repo_root.join("build").join("bin").join("broadsword.exe");
         let (output, cmd_desc) = if broadsword_exe.is_file() {
             let cmd = format!(
-                "{} run forge -- cargo check --offline -p {pkg_name}",
+                "{} run forge -- cargo {subcommand} --offline -p {pkg_name}",
                 broadsword_exe.display()
             );
             let out = Command::new(&broadsword_exe)
-                .args(["run", "forge", "--", "cargo", "check", "--offline", "-p", &pkg_name])
+                .args([
+                    "run",
+                    "forge",
+                    "--",
+                    "cargo",
+                    subcommand,
+                    "--offline",
+                    "-p",
+                    &pkg_name,
+                ])
                 .current_dir(repo_root)
                 .output()
                 .map_err(|e| format!("failed to launch broadsword.exe: {e}"))?;
             (out, cmd)
         } else {
-            let cmd = format!("cargo check --offline -p {pkg_name}");
+            let cmd = format!("cargo {subcommand} --offline -p {pkg_name}");
             let out = Command::new("cargo")
-                .args(["check", "--offline", "-p", &pkg_name])
+                .args([subcommand, "--offline", "-p", &pkg_name])
                 .current_dir(&forge_dir)
                 .output()
-                .map_err(|e| format!("failed to launch cargo check: {e}"))?;
+                .map_err(|e| format!("failed to launch cargo {subcommand}: {e}"))?;
             (out, cmd)
         };
 
@@ -646,6 +798,63 @@ impl AudioPatternState {
         }
     }
 
+    fn synthesize_step_into(&self, step: usize, sample_rate: u32, out: &mut [f32]) {
+        if sample_rate == 0 || out.is_empty() {
+            return;
+        }
+        let step = step % 16;
+        let bass_freqs = [55.0_f32, 65.41, 73.42, 82.41];
+        let lead_freqs = [440.0_f32, 523.25, 587.33, 659.25];
+        let kick_on = self.steps[0][step];
+        let snare_on = self.steps[1][step];
+        let bass_on = self.steps[2][step];
+        let lead_on = self.steps[3][step];
+        let bass_f = bass_freqs[(step / 4) % bass_freqs.len()];
+        let lead_f = lead_freqs[step % lead_freqs.len()];
+
+        for (i, slot) in out.iter_mut().enumerate() {
+            let t = i as f32 / sample_rate as f32;
+            let mut s = 0.0_f32;
+            if kick_on {
+                let env = (-t * 22.0).exp();
+                let freq = 48.0 + 120.0 * (-t * 36.0).exp();
+                s += (TAU * freq * t).sin() * env * 0.55;
+            }
+            if snare_on {
+                let env = (-t * 28.0).exp();
+                let noise = ((i as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32
+                    / 32768.0
+                    - 1.0;
+                let body = (TAU * 190.0 * t).sin();
+                s += (noise * 0.65 + body * 0.35) * env * 0.40;
+            }
+            if bass_on {
+                let env = (-t * 9.0).exp();
+                s += (TAU * bass_f * t).sin() * env * 0.35;
+            }
+            if lead_on {
+                let env = (-t * 11.0).exp();
+                let tri = (TAU * lead_f * t).sin() + 0.25 * (TAU * lead_f * 2.0 * t).sin();
+                s += tri * env * 0.28;
+            }
+            *slot = s.clamp(-0.98, 0.98);
+        }
+    }
+
+    pub fn synthesize_step_pcm16(&self, step: usize, sample_rate: u32) -> Vec<i16> {
+        if sample_rate == 0 {
+            return Vec::new();
+        }
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let step_secs = 60.0 / (bpm * 4.0);
+        let samples_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
+        let mut mix = vec![0.0_f32; samples_per_step];
+        self.synthesize_step_into(step, sample_rate, &mut mix);
+        mix.into_iter()
+            .map(|v| (v * i16::MAX as f32).round() as i16)
+            .collect()
+    }
+
     pub fn synthesize_wav(&mut self) -> Vec<u8> {
         let sample_rate: u32 = 22_050;
         let bpm = self.bpm.clamp(40.0, 240.0);
@@ -654,45 +863,9 @@ impl AudioPatternState {
         let total_samples = samples_per_step * 16;
         let mut mix = vec![0.0_f32; total_samples];
 
-        let bass_freqs = [55.0_f32, 65.41, 73.42, 82.41];
-        let lead_freqs = [440.0_f32, 523.25, 587.33, 659.25];
-
         for step in 0..16 {
             let base = step * samples_per_step;
-            let kick_on = self.steps[0][step];
-            let snare_on = self.steps[1][step];
-            let bass_on = self.steps[2][step];
-            let lead_on = self.steps[3][step];
-            let bass_f = bass_freqs[(step / 4) % bass_freqs.len()];
-            let lead_f = lead_freqs[step % lead_freqs.len()];
-
-            for i in 0..samples_per_step {
-                let t = i as f32 / sample_rate as f32;
-                let mut s = 0.0_f32;
-                if kick_on {
-                    let env = (-t * 22.0).exp();
-                    let freq = 48.0 + 120.0 * (-t * 36.0).exp();
-                    s += (TAU * freq * t).sin() * env * 0.55;
-                }
-                if snare_on {
-                    let env = (-t * 28.0).exp();
-                    let noise = ((i as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32
-                        / 32768.0
-                        - 1.0;
-                    let body = (TAU * 190.0 * t).sin();
-                    s += (noise * 0.65 + body * 0.35) * env * 0.40;
-                }
-                if bass_on {
-                    let env = (-t * 9.0).exp();
-                    s += (TAU * bass_f * t).sin() * env * 0.35;
-                }
-                if lead_on {
-                    let env = (-t * 11.0).exp();
-                    let tri = (TAU * lead_f * t).sin() + 0.25 * (TAU * lead_f * 2.0 * t).sin();
-                    s += tri * env * 0.28;
-                }
-                mix[base + i] = s.clamp(-0.98, 0.98);
-            }
+            self.synthesize_step_into(step, sample_rate, &mut mix[base..base + samples_per_step]);
         }
 
         let mut peak = 0.0_f32;
@@ -738,6 +911,474 @@ impl AudioPatternState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct MediaClip {
+    pub id: u32,
+    pub name: String,
+    pub track: u8,
+    pub start_sec: f32,
+    pub duration_sec: f32,
+    pub gain_db: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaStudioState {
+    pub clips: Vec<MediaClip>,
+    pub selected_clip_idx: usize,
+    pub playhead_sec: f32,
+    pub playing: bool,
+    pub timeline_len_sec: f32,
+    pub last_edl_bytes: usize,
+    next_clip_id: u32,
+}
+
+impl Default for MediaStudioState {
+    fn default() -> Self {
+        Self {
+            clips: vec![
+                MediaClip {
+                    id: 1,
+                    name: "INTRO_SHOT".to_string(),
+                    track: 0,
+                    start_sec: 0.0,
+                    duration_sec: 4.5,
+                    gain_db: 0.0,
+                },
+                MediaClip {
+                    id: 2,
+                    name: "TERRAIN_FLY".to_string(),
+                    track: 0,
+                    start_sec: 4.5,
+                    duration_sec: 6.5,
+                    gain_db: 0.0,
+                },
+                MediaClip {
+                    id: 3,
+                    name: "AMBIENT_BED".to_string(),
+                    track: 1,
+                    start_sec: 0.0,
+                    duration_sec: 11.0,
+                    gain_db: -4.0,
+                },
+                MediaClip {
+                    id: 4,
+                    name: "SFX_STING".to_string(),
+                    track: 1,
+                    start_sec: 11.0,
+                    duration_sec: 3.0,
+                    gain_db: -1.5,
+                },
+            ],
+            selected_clip_idx: 0,
+            playhead_sec: 2.0,
+            playing: false,
+            timeline_len_sec: 16.0,
+            last_edl_bytes: 0,
+            next_clip_id: 5,
+        }
+    }
+}
+
+impl MediaStudioState {
+    pub fn toggle_play(&mut self) {
+        self.playing = !self.playing;
+    }
+
+    pub fn advance(&mut self, dt_secs: f32) {
+        if !self.playing || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        self.playhead_sec = (self.playhead_sec + dt_secs) % self.timeline_len_sec.max(1.0);
+    }
+
+    pub fn scrub_to(&mut self, sec: f32) {
+        if sec.is_finite() {
+            self.playhead_sec = sec.clamp(0.0, self.timeline_len_sec);
+        }
+    }
+
+    pub fn select_next_clip(&mut self) {
+        if !self.clips.is_empty() {
+            self.selected_clip_idx = (self.selected_clip_idx + 1) % self.clips.len();
+        }
+    }
+
+    pub fn trim_selected(&mut self, delta_sec: f32) {
+        if let Some(c) = self.clips.get_mut(self.selected_clip_idx)
+            && delta_sec.is_finite()
+        {
+            c.duration_sec = (c.duration_sec + delta_sec).clamp(0.5, 12.0);
+        }
+    }
+
+    pub fn adjust_gain(&mut self, delta_db: f32) {
+        if let Some(c) = self.clips.get_mut(self.selected_clip_idx)
+            && delta_db.is_finite()
+        {
+            c.gain_db = (c.gain_db + delta_db).clamp(-24.0, 12.0);
+        }
+    }
+
+    pub fn split_selected_at_playhead(&mut self) -> bool {
+        if self.clips.len() >= 16 || self.selected_clip_idx >= self.clips.len() {
+            return false;
+        }
+        let orig = self.clips[self.selected_clip_idx].clone();
+        if orig.duration_sec < 1.0 {
+            return false;
+        }
+        let split_at = if self.playhead_sec > orig.start_sec + 0.25
+            && self.playhead_sec < orig.start_sec + orig.duration_sec - 0.25
+        {
+            self.playhead_sec
+        } else {
+            orig.start_sec + orig.duration_sec * 0.5
+        };
+        let d1 = (split_at - orig.start_sec).max(0.25);
+        let d2 = (orig.duration_sec - d1).max(0.25);
+        self.clips[self.selected_clip_idx].duration_sec = d1;
+        let id = self.next_clip_id;
+        self.next_clip_id += 1;
+        let right = MediaClip {
+            id,
+            name: format!("{}_B", orig.name),
+            track: orig.track,
+            start_sec: split_at,
+            duration_sec: d2,
+            gain_db: orig.gain_db,
+        };
+        self.clips.insert(self.selected_clip_idx + 1, right);
+        true
+    }
+
+    pub fn export_edl_and_publish(&mut self, doc: &mut LiveDocument) -> Result<(String, String), String> {
+        let specs: Vec<EdlClipSpec<'_>> = self
+            .clips
+            .iter()
+            .map(|c| EdlClipSpec {
+                name: &c.name,
+                track: if c.track == 0 { "V" } else { "A" },
+                start_sec: c.start_sec,
+                duration_sec: c.duration_sec,
+                gain_db: c.gain_db,
+            })
+            .collect();
+        let edl = export_edl_text("BROADSWORD_MEDIA_TIMELINE", &specs)?;
+        self.last_edl_bytes = edl.len();
+
+        let uri = "media://timelines/master.edl".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "cmx3600_edl".into());
+        meta.insert("clips".into(), self.clips.len().to_string());
+        doc.db
+            .upsert(&uri, AssetKind::Generic, edl.as_bytes().to_vec(), meta);
+        Ok((uri, edl))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EdaPad {
+    pub x: usize,
+    pub y: usize,
+    pub net: u8,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdaStudioState {
+    pub width: usize,
+    pub height: usize,
+    pub active_layer: u8,
+    pub pads: Vec<EdaPad>,
+    pub top_copper: Vec<bool>,
+    pub bottom_copper: Vec<bool>,
+    pub drc_violations: usize,
+    pub drc_summary: String,
+    pub last_gerber_bytes: usize,
+}
+
+impl Default for EdaStudioState {
+    fn default() -> Self {
+        let width = 16;
+        let height = 10;
+        let mut state = Self {
+            width,
+            height,
+            active_layer: 0,
+            pads: vec![
+                EdaPad {
+                    x: 2,
+                    y: 2,
+                    net: 1,
+                    label: "U1.VCC".to_string(),
+                },
+                EdaPad {
+                    x: 13,
+                    y: 2,
+                    net: 1,
+                    label: "J1.VCC".to_string(),
+                },
+                EdaPad {
+                    x: 2,
+                    y: 7,
+                    net: 2,
+                    label: "U1.GND".to_string(),
+                },
+                EdaPad {
+                    x: 13,
+                    y: 7,
+                    net: 2,
+                    label: "J1.GND".to_string(),
+                },
+            ],
+            top_copper: vec![false; width * height],
+            bottom_copper: vec![false; width * height],
+            drc_violations: 0,
+            drc_summary: "DRC OK".to_string(),
+            last_gerber_bytes: 0,
+        };
+        for gx in 3..=12 {
+            state.top_copper[2 * width + gx] = true;
+            state.bottom_copper[7 * width + gx] = true;
+        }
+        let _ = state.run_drc();
+        state
+    }
+}
+
+impl EdaStudioState {
+    pub fn toggle_layer(&mut self) {
+        self.active_layer = u8::from(self.active_layer == 0);
+    }
+
+    pub fn toggle_trace(&mut self, gx: usize, gy: usize) -> bool {
+        if gx >= self.width || gy >= self.height {
+            return false;
+        }
+        if self.pads.iter().any(|p| p.x == gx && p.y == gy) {
+            return false;
+        }
+        let idx = gy * self.width + gx;
+        if self.active_layer == 0 {
+            self.top_copper[idx] = !self.top_copper[idx];
+        } else {
+            self.bottom_copper[idx] = !self.bottom_copper[idx];
+        }
+        let _ = self.run_drc();
+        true
+    }
+
+    pub fn clear_traces(&mut self) {
+        self.top_copper.fill(false);
+        self.bottom_copper.fill(false);
+        let _ = self.run_drc();
+    }
+
+    pub fn run_drc(&mut self) -> usize {
+        let mut violations = 0usize;
+        for gy in 0..self.height {
+            for gx in 0..self.width {
+                let idx = gy * self.width + gx;
+                for grid in [&self.top_copper, &self.bottom_copper] {
+                    if !grid[idx] {
+                        continue;
+                    }
+                    // Board-edge clearance keepout
+                    if gx == 0 || gx + 1 == self.width || gy == 0 || gy + 1 == self.height {
+                        violations += 1;
+                        continue;
+                    }
+                    // Copper trace touching two different nets at once => short
+                    let mut touched_nets = 0u8;
+                    for p in &self.pads {
+                        let manh = p.x.abs_diff(gx) + p.y.abs_diff(gy);
+                        if manh <= 1 {
+                            touched_nets |= p.net;
+                        }
+                    }
+                    if touched_nets.count_ones() > 1 {
+                        violations += 1;
+                    }
+                }
+            }
+        }
+        self.drc_violations = violations;
+        self.drc_summary = if violations == 0 {
+            "DRC PASS: 0 ERRORS".to_string()
+        } else {
+            format!("DRC FAIL: {violations} CLEARANCE")
+        };
+        violations
+    }
+
+    pub fn export_gerber_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String, String), String> {
+        let _ = self.run_drc();
+        let pads: Vec<(usize, usize)> = self.pads.iter().map(|p| (p.x, p.y)).collect();
+        let mut traces = Vec::new();
+        for gy in 0..self.height {
+            for gx in 0..self.width {
+                let idx = gy * self.width + gx;
+                if self.top_copper[idx] {
+                    traces.push((gx, gy, 0));
+                }
+                if self.bottom_copper[idx] {
+                    traces.push((gx, gy, 1));
+                }
+            }
+        }
+        let gbr = export_pcb_gerber_rs274x(
+            "BROADSWORD_CTRL",
+            self.width,
+            self.height,
+            2.54,
+            &pads,
+            &traces,
+            self.active_layer,
+        )?;
+        let drl = export_pcb_excellon_drl(&pads, 2.54)?;
+        self.last_gerber_bytes = gbr.len() + drl.len();
+
+        let uri = "eda://boards/main_top.gbr".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "rs274x".into());
+        meta.insert("layer".into(), self.active_layer.to_string());
+        meta.insert("drc_violations".into(), self.drc_violations.to_string());
+        doc.db
+            .upsert(&uri, AssetKind::Generic, gbr.as_bytes().to_vec(), meta);
+
+        let mut dmeta = BTreeMap::new();
+        dmeta.insert("format".into(), "excellon".into());
+        doc.db.upsert(
+            "eda://boards/main.drl",
+            AssetKind::Generic,
+            drl.as_bytes().to_vec(),
+            dmeta,
+        );
+        Ok((uri, gbr, drl))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SimStudioState {
+    pub preset_idx: usize,
+    pub load_kn: f32,
+    pub stiffness_gpa: f32,
+    pub length_m: f32,
+    pub max_deflection_mm: f32,
+    pub max_stress_mpa: f32,
+    pub safety_factor: f32,
+    pub profile_y: [f32; 16],
+    pub solve_count: u64,
+}
+
+impl Default for SimStudioState {
+    fn default() -> Self {
+        let mut s = Self {
+            preset_idx: 0,
+            load_kn: 12.0,
+            stiffness_gpa: 200.0,
+            length_m: 2.0,
+            max_deflection_mm: 0.0,
+            max_stress_mpa: 0.0,
+            safety_factor: 1.0,
+            profile_y: [0.0; 16],
+            solve_count: 0,
+        };
+        s.solve_fem();
+        s
+    }
+}
+
+impl SimStudioState {
+    pub fn preset_name(&self) -> &'static str {
+        match self.preset_idx % 3 {
+            0 => "CANTILEVER_BEAM",
+            1 => "SIMPLY_SUPPORTED",
+            _ => "WARREN_TRUSS",
+        }
+    }
+
+    pub fn cycle_preset(&mut self) {
+        self.preset_idx = (self.preset_idx + 1) % 3;
+        self.solve_fem();
+    }
+
+    pub fn adjust_load(&mut self, delta_kn: f32) {
+        if delta_kn.is_finite() {
+            self.load_kn = (self.load_kn + delta_kn).clamp(1.0, 100.0);
+            self.solve_fem();
+        }
+    }
+
+    pub fn adjust_stiffness(&mut self, delta_gpa: f32) {
+        if delta_gpa.is_finite() {
+            self.stiffness_gpa = (self.stiffness_gpa + delta_gpa).clamp(20.0, 400.0);
+            self.solve_fem();
+        }
+    }
+
+    pub fn solve_fem(&mut self) {
+        let p_n = f64::from(self.load_kn) * 1000.0;
+        let e_pa = f64::from(self.stiffness_gpa) * 1.0e9;
+        let l = f64::from(self.length_m);
+        // 100mm x 140mm rectangular steel/alloy section inertia I = b*h^3 / 12
+        let b = 0.10_f64;
+        let h = 0.14_f64;
+        let inertia = (b * h * h * h) / 12.0;
+        let section_z = inertia / (h * 0.5);
+
+        let (k_def, k_mom) = match self.preset_idx % 3 {
+            0 => (1.0 / 3.0, 1.0),     // End-loaded cantilever: P L^3 / 3EI, M = P L
+            1 => (1.0 / 48.0, 0.25),   // Mid-span simply supported: P L^3 / 48EI, M = P L / 4
+            _ => (1.0 / 16.0, 0.35),   // Pin-jointed Warren truss equiv stiffness
+        };
+
+        let delta_m = k_def * p_n * l * l * l / (e_pa * inertia);
+        let max_moment = k_mom * p_n * l;
+        let stress_pa = max_moment / section_z;
+
+        self.max_deflection_mm = (delta_m * 1000.0) as f32;
+        self.max_stress_mpa = (stress_pa / 1.0e6) as f32;
+        self.safety_factor = (250.0 / self.max_stress_mpa.max(0.1)).clamp(0.1, 99.9);
+
+        for i in 0..16 {
+            let u = i as f32 / 15.0;
+            let shape = match self.preset_idx % 3 {
+                0 => 0.5 * u * u * (3.0 - u), // cantilever curve 0..1
+                1 => (std::f32::consts::PI * u).sin(),
+                _ => {
+                    let tri = 1.0 - (2.0 * u - 1.0).abs();
+                    0.85 * tri + 0.15 * (std::f32::consts::PI * u).sin()
+                }
+            };
+            self.profile_y[i] = shape;
+        }
+        self.solve_count += 1;
+    }
+
+    pub fn publish_fem_to_live_doc(&mut self, doc: &mut LiveDocument) -> String {
+        self.solve_fem();
+        let payload = format!(
+            "{{\"preset\":\"{}\",\"load_kn\":{:.2},\"E_gpa\":{:.1},\"deflection_mm\":{:.4},\"stress_mpa\":{:.2},\"sf\":{:.2}}}",
+            self.preset_name(),
+            self.load_kn,
+            self.stiffness_gpa,
+            self.max_deflection_mm,
+            self.max_stress_mpa,
+            self.safety_factor,
+        );
+        let uri = "sim://fem/beam_solution.json".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "fem_json".into());
+        meta.insert("preset".into(), self.preset_name().to_string());
+        doc.db.upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
+        uri
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StudioInteractiveState {
     pub cad: CadStudioState,
@@ -745,4 +1386,7 @@ pub struct StudioInteractiveState {
     pub paint: TexturePaintCanvas,
     pub dev: DevWorkspaceState,
     pub audio: AudioPatternState,
+    pub media: MediaStudioState,
+    pub eda: EdaStudioState,
+    pub sim: SimStudioState,
 }

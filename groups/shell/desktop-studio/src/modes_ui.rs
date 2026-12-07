@@ -1,5 +1,5 @@
 //! Interactive Studio mode UI panels, hit-testing, and workspace/scratch resolvers
-//! for `Cad`, `Geo`, `ImageTexture`, `DevSelfHost`, and `Audio`.
+//! for `Cad`, `Geo`, `ImageTexture`, `DevSelfHost`, `Audio`, `Media`, `Eda`, and `SimAnalysis`.
 
 use std::path::{Path, PathBuf};
 
@@ -51,11 +51,35 @@ pub enum ModeUiAction {
     DevPrevFile,
     DevNextFile,
     DevRunCheck,
+    DevRunTest,
+    DevToggleEdit,
+    DevCursorUp,
+    DevCursorDown,
+    DevSaveFile,
     // Audio
     AudioTogglePlay,
     AudioAdjustBpm(f32),
     AudioToggleStep { track: usize, step: usize },
     AudioPublishWav,
+    // Media
+    MediaTogglePlay,
+    MediaNextClip,
+    MediaTrimSelected(f32),
+    MediaSplitClip,
+    MediaAdjustGain(f32),
+    MediaScrub(f32),
+    MediaExportEdl,
+    // Eda
+    EdaToggleLayer,
+    EdaToggleCell { gx: usize, gy: usize },
+    EdaRunDrc,
+    EdaClearTraces,
+    EdaExportGerber,
+    // Sim
+    SimCyclePreset,
+    SimAdjustLoad(f32),
+    SimAdjustStiffness(f32),
+    SimSolveAndPublish,
 }
 
 pub struct ModePanelView<'a> {
@@ -96,7 +120,12 @@ pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
 pub const DEV_FILE_PREV_BTN: UiRect = UiRect::new(254, 166, 26, 20);
 pub const DEV_FILE_NEXT_BTN: UiRect = UiRect::new(284, 166, 26, 20);
-pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 94, 22);
+pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 44, 20);
+pub const DEV_RUN_TEST_BTN: UiRect = UiRect::new(80, 190, 48, 20);
+pub const DEV_EDIT_BTN: UiRect = UiRect::new(132, 190, 52, 20);
+pub const DEV_SAVE_BTN: UiRect = UiRect::new(188, 190, 46, 20);
+pub const DEV_LINE_UP_BTN: UiRect = UiRect::new(238, 190, 34, 20);
+pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(276, 190, 34, 20);
 
 // Audio rects
 pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
@@ -110,6 +139,32 @@ pub const AUDIO_PAD_H: i32 = 15;
 pub const AUDIO_PAD_PITCH_X: i32 = 16;
 pub const AUDIO_PAD_PITCH_Y: i32 = 18;
 
+// Media rects
+pub const MEDIA_PLAY_BTN: UiRect = UiRect::new(32, 142, 58, 22);
+pub const MEDIA_CLIP_BTN: UiRect = UiRect::new(96, 142, 54, 22);
+pub const MEDIA_SPLIT_BTN: UiRect = UiRect::new(156, 142, 56, 22);
+pub const MEDIA_EDL_BTN: UiRect = UiRect::new(218, 142, 92, 22);
+pub const MEDIA_TRIM_DEC_BTN: UiRect = UiRect::new(138, 170, 26, 20);
+pub const MEDIA_TRIM_INC_BTN: UiRect = UiRect::new(168, 170, 26, 20);
+pub const MEDIA_GAIN_DEC_BTN: UiRect = UiRect::new(254, 170, 26, 20);
+pub const MEDIA_GAIN_INC_BTN: UiRect = UiRect::new(284, 170, 26, 20);
+pub const MEDIA_TIMELINE_RECT: UiRect = UiRect::new(32, 198, 278, 78);
+
+// Eda rects
+pub const EDA_LAYER_BTN: UiRect = UiRect::new(32, 142, 74, 20);
+pub const EDA_DRC_BTN: UiRect = UiRect::new(112, 142, 52, 20);
+pub const EDA_CLEAR_BTN: UiRect = UiRect::new(170, 142, 46, 20);
+pub const EDA_GERBER_BTN: UiRect = UiRect::new(222, 142, 88, 20);
+pub const EDA_GRID_RECT: UiRect = UiRect::new(32, 170, 272, 130);
+
+// SimAnalysis rects
+pub const SIM_PRESET_BTN: UiRect = UiRect::new(232, 142, 78, 22);
+pub const SIM_LOAD_DEC_BTN: UiRect = UiRect::new(232, 170, 36, 20);
+pub const SIM_LOAD_INC_BTN: UiRect = UiRect::new(274, 170, 36, 20);
+pub const SIM_STIFF_DEC_BTN: UiRect = UiRect::new(232, 196, 36, 20);
+pub const SIM_STIFF_INC_BTN: UiRect = UiRect::new(274, 196, 36, 20);
+pub const SIM_SOLVE_BTN: UiRect = UiRect::new(32, 224, 278, 22);
+
 pub const fn has_interactive_panel(studio: StudioId) -> bool {
     matches!(
         studio,
@@ -118,6 +173,9 @@ pub const fn has_interactive_panel(studio: StudioId) -> bool {
             | StudioId::ImageTexture
             | StudioId::DevSelfHost
             | StudioId::Audio
+            | StudioId::Media
+            | StudioId::Eda
+            | StudioId::SimAnalysis
     )
 }
 
@@ -200,6 +258,76 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::DevNextFile)
             } else if DEV_RUN_CHECK_BTN.contains(x, y) {
                 Some(ModeUiAction::DevRunCheck)
+            } else if DEV_RUN_TEST_BTN.contains(x, y) {
+                Some(ModeUiAction::DevRunTest)
+            } else if DEV_EDIT_BTN.contains(x, y) {
+                Some(ModeUiAction::DevToggleEdit)
+            } else if DEV_SAVE_BTN.contains(x, y) {
+                Some(ModeUiAction::DevSaveFile)
+            } else if DEV_LINE_UP_BTN.contains(x, y) {
+                Some(ModeUiAction::DevCursorUp)
+            } else if DEV_LINE_DOWN_BTN.contains(x, y) {
+                Some(ModeUiAction::DevCursorDown)
+            } else {
+                None
+            }
+        }
+        StudioId::Media => {
+            if MEDIA_TIMELINE_RECT.contains(x, y) {
+                let norm = ((x - MEDIA_TIMELINE_RECT.x) as f32 + 0.5) / MEDIA_TIMELINE_RECT.w as f32;
+                Some(ModeUiAction::MediaScrub(norm.clamp(0.0, 1.0)))
+            } else if is_drag {
+                None
+            } else if MEDIA_PLAY_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaTogglePlay)
+            } else if MEDIA_CLIP_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaNextClip)
+            } else if MEDIA_SPLIT_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaSplitClip)
+            } else if MEDIA_EDL_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaExportEdl)
+            } else if MEDIA_TRIM_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaTrimSelected(-0.5))
+            } else if MEDIA_TRIM_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaTrimSelected(0.5))
+            } else if MEDIA_GAIN_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaAdjustGain(-2.0))
+            } else if MEDIA_GAIN_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaAdjustGain(2.0))
+            } else {
+                None
+            }
+        }
+        StudioId::Eda if !is_drag => {
+            if EDA_LAYER_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaToggleLayer)
+            } else if EDA_DRC_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaRunDrc)
+            } else if EDA_CLEAR_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaClearTraces)
+            } else if EDA_GERBER_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaExportGerber)
+            } else if EDA_GRID_RECT.contains(x, y) {
+                let gx = (((x - EDA_GRID_RECT.x) * 16) / EDA_GRID_RECT.w).clamp(0, 15) as usize;
+                let gy = (((y - EDA_GRID_RECT.y) * 10) / EDA_GRID_RECT.h).clamp(0, 9) as usize;
+                Some(ModeUiAction::EdaToggleCell { gx, gy })
+            } else {
+                None
+            }
+        }
+        StudioId::SimAnalysis if !is_drag => {
+            if SIM_PRESET_BTN.contains(x, y) {
+                Some(ModeUiAction::SimCyclePreset)
+            } else if SIM_LOAD_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustLoad(-4.0))
+            } else if SIM_LOAD_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustLoad(4.0))
+            } else if SIM_STIFF_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustStiffness(-25.0))
+            } else if SIM_STIFF_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustStiffness(25.0))
+            } else if SIM_SOLVE_BTN.contains(x, y) {
+                Some(ModeUiAction::SimSolveAndPublish)
             } else {
                 None
             }
@@ -243,8 +371,11 @@ pub fn render_mode_panel(
         StudioId::Cad => "CAD PARAMETRIC + STEP AP214",
         StudioId::Geo => "GEO DEM + BSLEVEL BRIDGE",
         StudioId::ImageTexture => "IMAGE 64x64 PAINT CANVAS",
-        StudioId::DevSelfHost => "DEV SELF-HOST WORKSPACE",
+        StudioId::DevSelfHost => "DEV SELF-HOST IDE (IN-PLACE EDIT)",
         StudioId::Audio => "AUDIO 16x4 STEP SEQUENCER",
+        StudioId::Media => "MEDIA NLE TIMELINE + EDL",
+        StudioId::Eda => "EDA 2-LAYER PCB + DRC + GERBER",
+        StudioId::SimAnalysis => "SIM FEM BEAM & TRUSS SOLVER",
         _ => return,
     };
     fb.draw_text(px + 14, cy, 1, title, accent);
@@ -271,6 +402,9 @@ pub fn render_mode_panel(
         StudioId::ImageTexture => render_image_panel(fb, view, accent),
         StudioId::DevSelfHost => render_dev_panel(fb, view, accent),
         StudioId::Audio => render_audio_panel(fb, view, accent),
+        StudioId::Media => render_media_panel(fb, view, accent),
+        StudioId::Eda => render_eda_panel(fb, view, accent),
+        StudioId::SimAnalysis => render_sim_panel(fb, view, accent),
         _ => {}
     }
 }
@@ -505,36 +639,73 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     draw_button(fb, DEV_FILE_PREV_BTN, "<", accent, false);
     draw_button(fb, DEV_FILE_NEXT_BTN, ">", accent, false);
 
-    draw_button(fb, DEV_RUN_CHECK_BTN, "RUN CHECK", accent, true);
+    draw_button(fb, DEV_RUN_CHECK_BTN, "CHK", accent, false);
+    draw_button(fb, DEV_RUN_TEST_BTN, "TEST", accent, false);
+    draw_button(
+        fb,
+        DEV_EDIT_BTN,
+        if dev.editing { "DONE" } else { "EDIT" },
+        rgb(245, 190, 82),
+        dev.editing,
+    );
+    draw_button(
+        fb,
+        DEV_SAVE_BTN,
+        if dev.dirty { "SAVE*" } else { "SAVE" },
+        rgb(96, 224, 152),
+        dev.dirty,
+    );
+    draw_button(fb, DEV_LINE_UP_BTN, "UP", accent, false);
+    draw_button(fb, DEV_LINE_DOWN_BTN, "DN", accent, false);
+
+    // Source line editor / preview box
+    let box_border = if dev.editing {
+        rgb(245, 190, 82)
+    } else {
+        rgb(44, 54, 72)
+    };
+    fb.fill_rounded_rect(32, 214, 278, 104, 4, rgb(18, 22, 30));
+    fb.stroke_rounded_rect(32, 214, 278, 104, 4, box_border);
+    if dev.preview_lines.is_empty() {
+        fb.draw_text(40, 224, 1, "Press [SCAN] to browse forge", rgb(156, 170, 194));
+    } else {
+        let win_start = dev.cursor_line.saturating_sub(6);
+        for (i, line) in dev.preview_lines.iter().take(9).enumerate() {
+            let abs_line = win_start + i;
+            let is_cur = abs_line == dev.cursor_line;
+            let ly = 219 + i as i32 * 11;
+            if is_cur {
+                fb.fill_rect(34, ly - 1, 274, 10, rgb(36, 46, 62));
+            }
+            let prefix = if is_cur { ">" } else { " " };
+            let formatted = format!("{prefix}{:>2} {line}", abs_line + 1);
+            let col = if is_cur && dev.editing {
+                rgb(252, 222, 138)
+            } else if is_cur {
+                rgb(232, 244, 255)
+            } else {
+                rgb(186, 212, 196)
+            };
+            fb.draw_text(36, ly, 1, &truncate(&formatted, 44), col);
+        }
+    }
+
     let check_lbl = match dev.last_exit_code {
-        Some(0) => "CHECK: OK (exit 0)".to_string(),
-        Some(c) => format!("CHECK: EXIT {c}"),
-        None => "CHECK: IDLE".to_string(),
+        Some(0) => format!("EXIT 0 | LN {}", dev.cursor_line + 1),
+        Some(c) => format!("EXIT {c} | LN {}", dev.cursor_line + 1),
+        None => format!(
+            "{} | LN {}",
+            if dev.editing { "EDITING (CTRL+S)" } else { "IDLE" },
+            dev.cursor_line + 1
+        ),
     };
     let check_col = match dev.last_exit_code {
         Some(0) => rgb(104, 224, 138),
         Some(_) => rgb(245, 112, 102),
+        None if dev.dirty => rgb(245, 196, 92),
         None => rgb(174, 186, 210),
     };
-    fb.draw_text(134, 196, 1, &check_lbl, check_col);
-
-    // Source line preview box
-    fb.fill_rounded_rect(32, 218, 278, 118, 4, rgb(18, 22, 30));
-    fb.stroke_rounded_rect(32, 218, 278, 118, 4, rgb(44, 54, 72));
-    if dev.preview_lines.is_empty() {
-        fb.draw_text(40, 228, 1, "Press [SCAN] to browse forge", rgb(156, 170, 194));
-    } else {
-        for (i, line) in dev.preview_lines.iter().take(10).enumerate() {
-            let formatted = format!("{:>2}: {}", i + 1, line);
-            fb.draw_text(
-                38,
-                224 + i as i32 * 11,
-                1,
-                &truncate(&formatted, 43),
-                rgb(198, 222, 206),
-            );
-        }
-    }
+    fb.draw_text(32, 326, 1, &truncate(&check_lbl, 44), check_col);
 }
 
 fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
@@ -610,6 +781,252 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
             audio.last_wav_bytes, audio.last_peak, audio.playhead_step
         ),
         rgb(168, 218, 198),
+    );
+}
+
+fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let media = &view.interactive.media;
+    draw_button(
+        fb,
+        MEDIA_PLAY_BTN,
+        if media.playing { "PAUSE" } else { "PLAY" },
+        accent,
+        media.playing,
+    );
+    draw_button(fb, MEDIA_CLIP_BTN, "CLIP>", accent, false);
+    draw_button(fb, MEDIA_SPLIT_BTN, "SPLIT", accent, false);
+    draw_button(fb, MEDIA_EDL_BTN, "EDL -> DB", accent, true);
+
+    let sel = media.clips.get(media.selected_clip_idx);
+    let len_lbl = sel.map_or_else(|| "LEN:--".to_string(), |c| format!("LEN:{:.1}S", c.duration_sec));
+    let db_lbl = sel.map_or_else(|| "DB:--".to_string(), |c| format!("DB:{:+.0}", c.gain_db));
+    fb.draw_text(32, 176, 1, &len_lbl, rgb(228, 236, 248));
+    draw_button(fb, MEDIA_TRIM_DEC_BTN, "-", accent, false);
+    draw_button(fb, MEDIA_TRIM_INC_BTN, "+", accent, false);
+    fb.draw_text(204, 176, 1, &db_lbl, rgb(228, 236, 248));
+    draw_button(fb, MEDIA_GAIN_DEC_BTN, "-", accent, false);
+    draw_button(fb, MEDIA_GAIN_INC_BTN, "+", accent, false);
+
+    // Multi-track timeline preview
+    fb.fill_rounded_rect(
+        MEDIA_TIMELINE_RECT.x,
+        MEDIA_TIMELINE_RECT.y,
+        MEDIA_TIMELINE_RECT.w,
+        MEDIA_TIMELINE_RECT.h,
+        4,
+        rgb(18, 22, 30),
+    );
+    fb.stroke_rounded_rect(
+        MEDIA_TIMELINE_RECT.x,
+        MEDIA_TIMELINE_RECT.y,
+        MEDIA_TIMELINE_RECT.w,
+        MEDIA_TIMELINE_RECT.h,
+        4,
+        rgb(50, 62, 82),
+    );
+    let total_t = media.timeline_len_sec.max(1.0);
+    for (idx, clip) in media.clips.iter().enumerate() {
+        let track_y = if clip.track == 0 {
+            MEDIA_TIMELINE_RECT.y + 8
+        } else {
+            MEDIA_TIMELINE_RECT.y + 42
+        };
+        let cx = MEDIA_TIMELINE_RECT.x
+            + ((clip.start_sec / total_t) * MEDIA_TIMELINE_RECT.w as f32).round() as i32;
+        let cw = (((clip.duration_sec / total_t) * MEDIA_TIMELINE_RECT.w as f32).round() as i32)
+            .clamp(8, MEDIA_TIMELINE_RECT.x + MEDIA_TIMELINE_RECT.w - cx);
+        let is_sel = idx == media.selected_clip_idx;
+        let fill = if clip.track == 0 {
+            if is_sel { rgb(98, 176, 242) } else { rgb(56, 108, 162) }
+        } else if is_sel {
+            rgb(108, 212, 162)
+        } else {
+            rgb(56, 134, 102)
+        };
+        fb.fill_rounded_rect(cx, track_y, cw.saturating_sub(2).max(6), 28, 3, fill);
+        if is_sel {
+            fb.stroke_rounded_rect(
+                cx,
+                track_y,
+                cw.saturating_sub(2).max(6),
+                28,
+                3,
+                rgb(248, 232, 148),
+            );
+        }
+        fb.draw_text(cx + 4, track_y + 10, 1, &truncate(&clip.name, 7), rgb(16, 20, 28));
+    }
+
+    let ph_x = MEDIA_TIMELINE_RECT.x
+        + ((media.playhead_sec / total_t) * MEDIA_TIMELINE_RECT.w as f32)
+            .round()
+            .clamp(0.0, (MEDIA_TIMELINE_RECT.w - 2) as f32) as i32;
+    fb.fill_rect(ph_x, MEDIA_TIMELINE_RECT.y + 2, 2, MEDIA_TIMELINE_RECT.h - 4, rgb(252, 244, 164));
+
+    let sel_name = sel.map_or("<none>", |c| c.name.as_str());
+    fb.draw_text(
+        32,
+        286,
+        1,
+        &format!("CLIP: {} ({} CLIPS)", truncate(sel_name, 16), media.clips.len()),
+        rgb(220, 232, 248),
+    );
+    fb.draw_text(
+        32,
+        304,
+        1,
+        &format!("POS: {:.2}S / {:.1}S | EDL: {} B", media.playhead_sec, media.timeline_len_sec, media.last_edl_bytes),
+        rgb(174, 212, 232),
+    );
+    fb.draw_text(
+        32,
+        322,
+        1,
+        &truncate(view.mode_status, 44),
+        rgb(142, 222, 168),
+    );
+}
+
+fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let eda = &view.interactive.eda;
+    draw_button(
+        fb,
+        EDA_LAYER_BTN,
+        if eda.active_layer == 0 { "LYR:TOP" } else { "LYR:BOT" },
+        accent,
+        eda.active_layer == 0,
+    );
+    draw_button(fb, EDA_DRC_BTN, "DRC", accent, false);
+    draw_button(fb, EDA_CLEAR_BTN, "CLR", accent, false);
+    draw_button(fb, EDA_GERBER_BTN, "GERBER", accent, true);
+
+    fb.fill_rect(
+        EDA_GRID_RECT.x,
+        EDA_GRID_RECT.y,
+        EDA_GRID_RECT.w,
+        EDA_GRID_RECT.h,
+        rgb(16, 26, 22),
+    );
+    let cell_w = EDA_GRID_RECT.w / eda.width.max(1) as i32;
+    let cell_h = EDA_GRID_RECT.h / eda.height.max(1) as i32;
+
+    for gy in 0..eda.height {
+        for gx in 0..eda.width {
+            let idx = gy * eda.width + gx;
+            let cx = EDA_GRID_RECT.x + gx as i32 * cell_w;
+            let cy = EDA_GRID_RECT.y + gy as i32 * cell_h;
+            let has_top = eda.top_copper[idx];
+            let has_bot = eda.bottom_copper[idx];
+            let pad = eda.pads.iter().find(|p| p.x == gx && p.y == gy);
+            let fill = if pad.is_some() {
+                rgb(245, 206, 92)
+            } else if has_top && has_bot {
+                rgb(198, 128, 224)
+            } else if has_top {
+                rgb(236, 108, 72)
+            } else if has_bot {
+                rgb(72, 188, 236)
+            } else if gx == 0 || gy == 0 || gx + 1 == eda.width || gy + 1 == eda.height {
+                rgb(28, 32, 42)
+            } else {
+                rgb(22, 34, 28)
+            };
+            fb.fill_rect(cx + 1, cy + 1, cell_w - 2, cell_h - 2, fill);
+        }
+    }
+    fb.stroke_rounded_rect(
+        EDA_GRID_RECT.x,
+        EDA_GRID_RECT.y,
+        EDA_GRID_RECT.w,
+        EDA_GRID_RECT.h,
+        2,
+        rgb(64, 96, 80),
+    );
+
+    let drc_col = if eda.drc_violations == 0 {
+        rgb(104, 224, 148)
+    } else {
+        rgb(248, 104, 98)
+    };
+    fb.draw_text(32, 308, 1, &eda.drc_summary, drc_col);
+    fb.draw_text(
+        32,
+        324,
+        1,
+        &format!("GBR+DRL: {} B | {}", eda.last_gerber_bytes, truncate(view.mode_status, 22)),
+        rgb(186, 212, 232),
+    );
+}
+
+fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let sim = &view.interactive.sim;
+    fb.draw_text(
+        32,
+        149,
+        1,
+        &format!("CASE: {}", truncate(sim.preset_name(), 22)),
+        rgb(236, 242, 252),
+    );
+    draw_button(fb, SIM_PRESET_BTN, "CYCLE", accent, true);
+
+    fb.draw_text(
+        32,
+        176,
+        1,
+        &format!("LOAD: {:.0} kN", sim.load_kn),
+        rgb(208, 220, 240),
+    );
+    draw_button(fb, SIM_LOAD_DEC_BTN, "-", accent, false);
+    draw_button(fb, SIM_LOAD_INC_BTN, "+", accent, false);
+
+    fb.draw_text(
+        32,
+        202,
+        1,
+        &format!("MODULUS: {:.0} GPa", sim.stiffness_gpa),
+        rgb(208, 220, 240),
+    );
+    draw_button(fb, SIM_STIFF_DEC_BTN, "-", accent, false);
+    draw_button(fb, SIM_STIFF_INC_BTN, "+", accent, false);
+
+    draw_button(fb, SIM_SOLVE_BTN, "SOLVE FEM + PUBLISH DB", accent, true);
+
+    // Beam deflection curve canvas
+    fb.fill_rounded_rect(32, 252, 278, 52, 4, rgb(18, 22, 30));
+    fb.stroke_rounded_rect(32, 252, 278, 52, 4, rgb(48, 60, 80));
+    fb.fill_rect(40, 262, 262, 1, rgb(64, 76, 98));
+    for (i, &u) in sim.profile_y.iter().enumerate() {
+        let px = 42 + (i as i32 * 256) / 15;
+        let disp = (u.clamp(0.0, 1.0) * 34.0).round() as i32;
+        let py = 262 + disp;
+        let heat = (u * (sim.max_stress_mpa / 120.0)).clamp(0.0, 1.0);
+        let col = if heat > 0.7 {
+            rgb(248, 108, 92)
+        } else if heat > 0.35 {
+            rgb(245, 206, 86)
+        } else {
+            rgb(96, 224, 168)
+        };
+        fb.fill_rect(px - 2, 262, 6, disp.max(3), col);
+        fb.fill_rect(px - 3, py - 2, 8, 5, rgb(242, 248, 255));
+    }
+
+    fb.draw_text(
+        32,
+        312,
+        1,
+        &format!(
+            "D:{:.2}mm | S:{:.1}MPa | SF:{:.2}",
+            sim.max_deflection_mm, sim.max_stress_mpa, sim.safety_factor
+        ),
+        rgb(168, 226, 198),
+    );
+    fb.draw_text(
+        32,
+        326,
+        1,
+        &truncate(view.mode_status, 44),
+        rgb(174, 196, 224),
     );
 }
 

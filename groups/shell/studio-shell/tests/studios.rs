@@ -235,7 +235,130 @@ fn audio_pattern_sequencer_advances_and_synthesizes_valid_wav() {
         .expect("audio asset stored");
     assert_eq!(rec.payload.as_slice(), wav.as_slice());
 
+    let step0_pcm = ws.interactive.audio.synthesize_step_pcm16(0, 22_050);
+    assert!(!step0_pcm.is_empty());
+    assert!(
+        step0_pcm.iter().any(|&s| s != 0),
+        "default step 0 (kick+bass) should synthesize non-zero PCM16"
+    );
+    ws.interactive.audio.steps[0][1] = false;
+    ws.interactive.audio.steps[1][1] = false;
+    ws.interactive.audio.steps[2][1] = false;
+    ws.interactive.audio.steps[3][1] = false;
+    let silent_pcm = ws.interactive.audio.synthesize_step_pcm16(1, 22_050);
+    assert!(silent_pcm.iter().all(|&s| s == 0));
+
     let out = apply_studio_action(&mut ws, StudioAction::CadCycleSolid).unwrap();
     assert_eq!(out, "flanged_plate");
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn dev_workspace_edit_save_and_path_traversal_guard() {
+    let mut ws = StudioWorkspace::default();
+    let root = std::env::temp_dir().join(format!("bs-dev-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let crate_src = root.join("core").join("sample-crate").join("src");
+    std::fs::create_dir_all(&crate_src).unwrap();
+    std::fs::write(
+        root.join("core").join("sample-crate").join("Cargo.toml"),
+        "[package]\nname = \"sample-crate\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(crate_src.join("lib.rs"), "pub fn hello() -> i32 { 1 }\n").unwrap();
+
+    assert_eq!(ws.interactive.dev.scan_workspace(&root).unwrap(), 1);
+    ws.interactive.dev.toggle_editing();
+    assert!(ws.interactive.dev.editing);
+    ws.interactive.dev.insert_newline();
+    for ch in "// self-edited".chars() {
+        ws.interactive.dev.insert_char(ch);
+    }
+    assert!(ws.interactive.dev.dirty);
+    let saved_path = ws
+        .interactive
+        .dev
+        .save_current_file(&root)
+        .expect("save inside temp forge root");
+    assert!(!ws.interactive.dev.dirty);
+    let disk = std::fs::read_to_string(&saved_path).unwrap();
+    assert!(disk.contains("// self-edited"), "disk={disk}");
+
+    // Path traversal attempt must fail closed.
+    ws.interactive.dev.files[0] = "../../escape.rs".to_string();
+    let err = ws
+        .interactive
+        .dev
+        .save_current_file(&root)
+        .expect_err("path traversal must fail");
+    assert!(err.contains("traversal"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn media_studio_trim_split_and_edl_publish() {
+    let mut ws = StudioWorkspace::default();
+    let initial_clips = ws.interactive.media.clips.len();
+    let dur_before = ws.interactive.media.clips[0].duration_sec;
+    ws.interactive.media.trim_selected(1.0);
+    assert!((ws.interactive.media.clips[0].duration_sec - (dur_before + 1.0)).abs() < 1e-4);
+    ws.interactive.media.adjust_gain(-2.0);
+    assert!(ws.interactive.media.split_selected_at_playhead());
+    assert_eq!(ws.interactive.media.clips.len(), initial_clips + 1);
+
+    let uri = apply_studio_action(&mut ws, StudioAction::MediaExportEdl).unwrap();
+    assert_eq!(uri, "media://timelines/master.edl");
+    let rec = ws
+        .context
+        .doc
+        .db
+        .get_by_uri(&uri)
+        .expect("EDL published to AssetDb");
+    let text = String::from_utf8_lossy(&rec.payload);
+    assert!(text.contains("TITLE: BROADSWORD_MEDIA_TIMELINE"));
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn eda_studio_trace_drc_and_gerber_publish() {
+    let mut ws = StudioWorkspace::default();
+    assert_eq!(ws.interactive.eda.run_drc(), 0);
+    // Toggle copper on board edge (x = 0) -> triggers DRC edge clearance violation.
+    assert!(ws.interactive.eda.toggle_trace(0, 2));
+    assert!(ws.interactive.eda.drc_violations > 0);
+    // Undo that edge copper -> DRC returns clean.
+    assert!(ws.interactive.eda.toggle_trace(0, 2));
+    assert_eq!(ws.interactive.eda.drc_violations, 0);
+
+    let uri = apply_studio_action(&mut ws, StudioAction::EdaExportGerber).unwrap();
+    assert_eq!(uri, "eda://boards/main_top.gbr");
+    let gbr = ws
+        .context
+        .doc
+        .db
+        .get_by_uri(&uri)
+        .expect("Gerber in AssetDb");
+    assert!(String::from_utf8_lossy(&gbr.payload).contains("%FSLAX34Y34*%"));
+    assert!(ws.context.doc.db.get_by_uri("eda://boards/main.drl").is_some());
+    assert_eq!(ws.context.core_copies, 0);
+}
+
+#[test]
+fn sim_studio_fem_solve_responds_to_load_and_stiffness() {
+    let mut ws = StudioWorkspace::default();
+    let d0 = ws.interactive.sim.max_deflection_mm;
+    let s0 = ws.interactive.sim.max_stress_mpa;
+    ws.interactive.sim.adjust_load(12.0);
+    assert!(ws.interactive.sim.max_deflection_mm > d0 * 1.9);
+    assert!(ws.interactive.sim.max_stress_mpa > s0 * 1.9);
+
+    let d1 = ws.interactive.sim.max_deflection_mm;
+    ws.interactive.sim.adjust_stiffness(100.0);
+    assert!(ws.interactive.sim.max_deflection_mm < d1);
+
+    let uri = apply_studio_action(&mut ws, StudioAction::SimRunSolve).unwrap();
+    assert_eq!(uri, "sim://fem/beam_solution.json");
+    assert!(ws.context.doc.db.get_by_uri(&uri).is_some());
     assert_eq!(ws.context.core_copies, 0);
 }

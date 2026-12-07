@@ -691,8 +691,12 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     use desktop_studio::modes_ui::{
         AUDIO_GRID_X0, AUDIO_GRID_Y0, AUDIO_PLAY_BTN, AUDIO_WAV_BTN, CAD_CYCLE_BTN,
         CAD_EXPORT_STEP_BTN, CAD_FILLET_INC_BTN, CAD_IMPORT_VIS_BTN, DEV_CRATE_NEXT_BTN,
-        DEV_FILE_NEXT_BTN, GEO_APPLY_TERRAIN_BTN, GEO_CYCLE_BTN, GEO_ELEV_INC_BTN,
-        IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_UNDO_BTN, IMG_REDO_BTN, UiRect,
+        DEV_EDIT_BTN, DEV_FILE_NEXT_BTN, DEV_LINE_DOWN_BTN, EDA_CLEAR_BTN, EDA_DRC_BTN,
+        EDA_GERBER_BTN, EDA_GRID_RECT, EDA_LAYER_BTN, GEO_APPLY_TERRAIN_BTN, GEO_CYCLE_BTN,
+        GEO_ELEV_INC_BTN, IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_REDO_BTN, IMG_UNDO_BTN,
+        MEDIA_EDL_BTN, MEDIA_GAIN_INC_BTN, MEDIA_PLAY_BTN, MEDIA_SPLIT_BTN, MEDIA_TIMELINE_RECT,
+        MEDIA_TRIM_INC_BTN, SIM_LOAD_INC_BTN, SIM_PRESET_BTN, SIM_SOLVE_BTN, SIM_STIFF_INC_BTN,
+        UiRect, has_interactive_panel, resolve_scratch_file,
     };
     use live_link::LevelBiome;
     use studio_shell::StudioId;
@@ -854,5 +858,103 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
         .expect("WAV asset published to AssetDb");
     assert_eq!(&wav_rec.payload[0..4], b"RIFF");
     assert_eq!(&wav_rec.payload[8..12], b"WAVE");
+    assert_eq!(app.workspace.context.core_copies, 0);
+
+    // 6. Media interactive UI: trim, split, scrub, playhead advance, and EDL export -> AssetDb + scratch.
+    app.select_studio(StudioId::Media);
+    assert!(has_interactive_panel(StudioId::Media));
+    let clip0_len = app.workspace.interactive.media.clips[0].duration_sec;
+    click_rect(&mut app, MEDIA_TRIM_INC_BTN);
+    assert!(app.workspace.interactive.media.clips[0].duration_sec > clip0_len);
+    click_rect(&mut app, MEDIA_GAIN_INC_BTN);
+    let clips_before = app.workspace.interactive.media.clips.len();
+    click_rect(&mut app, MEDIA_SPLIT_BTN);
+    assert_eq!(app.workspace.interactive.media.clips.len(), clips_before + 1);
+    click_rect(&mut app, MEDIA_TIMELINE_RECT);
+    let playhead_before = app.workspace.interactive.media.playhead_sec;
+    click_rect(&mut app, MEDIA_PLAY_BTN);
+    let _ = app.step_and_render().unwrap();
+    assert_ne!(app.workspace.interactive.media.playhead_sec, playhead_before);
+    click_rect(&mut app, MEDIA_EDL_BTN);
+    assert!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("media://timelines/master.edl")
+            .is_some()
+    );
+    let edl_path = resolve_scratch_file("media-master.edl");
+    assert!(edl_path.is_file(), "expected scratch EDL at {}", edl_path.display());
+    let _ = std::fs::remove_file(&edl_path);
+
+    // 7. EDA interactive UI: layer toggle, trace route, DRC edge check, and Gerber/Excellon export.
+    app.select_studio(StudioId::Eda);
+    assert!(has_interactive_panel(StudioId::Eda));
+    click_rect(&mut app, EDA_LAYER_BTN);
+    assert_eq!(app.workspace.interactive.eda.active_layer, 1);
+    let edge_cell_x = EDA_GRID_RECT.x + 4;
+    let edge_cell_y = EDA_GRID_RECT.y + 4;
+    app.handle_event(HostEvent::ViewportPointerDown {
+        x: edge_cell_x,
+        y: edge_cell_y,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    click_rect(&mut app, EDA_DRC_BTN);
+    assert!(app.workspace.interactive.eda.drc_violations > 0);
+    click_rect(&mut app, EDA_CLEAR_BTN);
+    assert_eq!(app.workspace.interactive.eda.drc_violations, 0);
+    click_rect(&mut app, EDA_GERBER_BTN);
+    assert!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("eda://boards/main_top.gbr")
+            .is_some()
+    );
+    let gbr_path = resolve_scratch_file("eda-board.gbr");
+    let drl_path = resolve_scratch_file("eda-board.drl");
+    assert!(gbr_path.is_file());
+    assert!(drl_path.is_file());
+    let _ = std::fs::remove_file(&gbr_path);
+    let _ = std::fs::remove_file(&drl_path);
+
+    // 8. SimAnalysis interactive UI: preset cycle, load/stiffness tuning, FEM solve -> AssetDb.
+    app.select_studio(StudioId::SimAnalysis);
+    assert!(has_interactive_panel(StudioId::SimAnalysis));
+    let def0 = app.workspace.interactive.sim.max_deflection_mm;
+    click_rect(&mut app, SIM_LOAD_INC_BTN);
+    assert!(app.workspace.interactive.sim.max_deflection_mm > def0);
+    let def1 = app.workspace.interactive.sim.max_deflection_mm;
+    click_rect(&mut app, SIM_STIFF_INC_BTN);
+    assert!(app.workspace.interactive.sim.max_deflection_mm < def1);
+    click_rect(&mut app, SIM_PRESET_BTN);
+    assert_eq!(app.workspace.interactive.sim.preset_name(), "SIMPLY_SUPPORTED");
+    click_rect(&mut app, SIM_SOLVE_BTN);
+    assert!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("sim://fem/beam_solution.json")
+            .is_some()
+    );
+
+    // 9. Dev text edit buffer & cursor navigation without mutating real repo files.
+    app.select_studio(StudioId::DevSelfHost);
+    assert!(!app.is_dev_text_editing());
+    click_rect(&mut app, DEV_LINE_DOWN_BTN);
+    click_rect(&mut app, DEV_EDIT_BTN);
+    assert!(app.is_dev_text_editing());
+    app.handle_event(HostEvent::TextChar('X')).unwrap();
+    assert!(app.workspace.interactive.dev.dirty);
+    app.handle_event(HostEvent::TextBackspace).unwrap();
+    app.handle_event(HostEvent::TextEscape).unwrap();
+    assert!(!app.is_dev_text_editing());
+    assert_ne!(app.step_and_render().unwrap(), 0);
     assert_eq!(app.workspace.context.core_copies, 0);
 }

@@ -15,6 +15,7 @@ use adaptive_geom::{
     ParametricSolidKind, SourceMesh, VoxelBrickLod, VoxelGiGrid,
 };
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
+use live_link::WinmmAudioOut;
 use live_link::export_parametric_step_ap214;
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
@@ -971,16 +972,14 @@ impl DesktopStudioApp {
         let cad = &self.workspace.interactive.cad;
         let step_text =
             export_parametric_step_ap214(cad.solid_name(), cad.dims_m, cad.fillet_r_m)?;
-        let out_path = resolve_scratch_file(&format!("{}.step", cad.solid_name()));
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create STEP output dir: {e}"))?;
-        }
-        std::fs::write(&out_path, step_text.as_bytes())
-            .map_err(|e| format!("failed to write STEP {}: {e}", out_path.display()))?;
+        let out_path = write_scratch_text(&format!("{}.step", cad.solid_name()), &step_text)?;
         self.last_step_export_path = Some(out_path.clone());
         self.mode_status = format!("STEP {} ({}B)", uri, step_text.len());
         Ok((out_path, step_text))
+    }
+
+    pub fn is_dev_text_editing(&self) -> bool {
+        self.active_studio == StudioId::DevSelfHost && self.workspace.interactive.dev.editing
     }
 
     /// Scans the `projects/forge` workspace crates & files for the Dev Self-Host panel.
@@ -1146,6 +1145,46 @@ impl DesktopStudioApp {
                     .run_check_selected(&repo_root)?;
                 self.mode_status = format!("check exit {code}");
             }
+            ModeUiAction::DevRunTest => {
+                let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
+                    return Err("could not locate repository root for test".to_string());
+                };
+                if self.workspace.interactive.dev.crates.is_empty() {
+                    let _ = self.scan_dev_workspace()?;
+                }
+                let code = self
+                    .workspace
+                    .interactive
+                    .dev
+                    .run_test_selected(&repo_root)?;
+                self.mode_status = format!("test exit {code}");
+            }
+            ModeUiAction::DevToggleEdit => {
+                self.workspace.interactive.dev.toggle_editing();
+                self.mode_status = if self.workspace.interactive.dev.editing {
+                    "dev: editing (Ctrl+S save)".to_string()
+                } else {
+                    "dev: read-only".to_string()
+                };
+            }
+            ModeUiAction::DevCursorUp => {
+                self.workspace.interactive.dev.move_cursor(-1);
+            }
+            ModeUiAction::DevCursorDown => {
+                self.workspace.interactive.dev.move_cursor(1);
+            }
+            ModeUiAction::DevSaveFile => {
+                let Some((forge_root, _)) = resolve_forge_and_repo_roots() else {
+                    return Err("could not locate projects/forge root for save".to_string());
+                };
+                let saved = self
+                    .workspace
+                    .interactive
+                    .dev
+                    .save_current_file(&forge_root)?;
+                let name = saved.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                self.mode_status = format!("saved {name}");
+            }
             ModeUiAction::AudioTogglePlay => {
                 self.workspace.interactive.audio.toggle_play();
                 self.mode_status = if self.workspace.interactive.audio.playing {
@@ -1172,6 +1211,126 @@ impl DesktopStudioApp {
                     "wav {} ({}B)",
                     uri, self.workspace.interactive.audio.last_wav_bytes
                 );
+            }
+            ModeUiAction::MediaTogglePlay => {
+                self.workspace.interactive.media.toggle_play();
+                self.mode_status = if self.workspace.interactive.media.playing {
+                    "media playing".to_string()
+                } else {
+                    "media paused".to_string()
+                };
+            }
+            ModeUiAction::MediaNextClip => {
+                self.workspace.interactive.media.select_next_clip();
+                if let Some(c) = self
+                    .workspace
+                    .interactive
+                    .media
+                    .clips
+                    .get(self.workspace.interactive.media.selected_clip_idx)
+                {
+                    self.mode_status = format!("clip: {}", c.name);
+                }
+            }
+            ModeUiAction::MediaTrimSelected(delta) => {
+                self.workspace.interactive.media.trim_selected(delta);
+                if let Some(c) = self
+                    .workspace
+                    .interactive
+                    .media
+                    .clips
+                    .get(self.workspace.interactive.media.selected_clip_idx)
+                {
+                    self.mode_status = format!("trim {} -> {:.1}s", c.name, c.duration_sec);
+                }
+            }
+            ModeUiAction::MediaSplitClip => {
+                if self.workspace.interactive.media.split_selected_at_playhead() {
+                    self.mode_status = format!(
+                        "split -> {} clips",
+                        self.workspace.interactive.media.clips.len()
+                    );
+                } else {
+                    self.mode_status = "clip too short to split".to_string();
+                }
+            }
+            ModeUiAction::MediaAdjustGain(delta) => {
+                self.workspace.interactive.media.adjust_gain(delta);
+                if let Some(c) = self
+                    .workspace
+                    .interactive
+                    .media
+                    .clips
+                    .get(self.workspace.interactive.media.selected_clip_idx)
+                {
+                    self.mode_status = format!("gain {:+.1} dB", c.gain_db);
+                }
+            }
+            ModeUiAction::MediaScrub(norm) => {
+                let len = self.workspace.interactive.media.timeline_len_sec;
+                self.workspace.interactive.media.scrub_to(norm * len);
+                self.mode_status = format!(
+                    "playhead {:.2}s",
+                    self.workspace.interactive.media.playhead_sec
+                );
+            }
+            ModeUiAction::MediaExportEdl => {
+                let (uri, edl) = self
+                    .workspace
+                    .interactive
+                    .media
+                    .export_edl_and_publish(&mut self.workspace.context.doc)?;
+                self.workspace.context.selected_uri = Some(uri.clone());
+                let _ = write_scratch_text("media-master.edl", &edl)?;
+                self.mode_status = format!("EDL {} ({}B)", uri, edl.len());
+            }
+            ModeUiAction::EdaToggleLayer => {
+                self.workspace.interactive.eda.toggle_layer();
+                self.mode_status = if self.workspace.interactive.eda.active_layer == 0 {
+                    "EDA layer: TOP".to_string()
+                } else {
+                    "EDA layer: BOT".to_string()
+                };
+            }
+            ModeUiAction::EdaToggleCell { gx, gy } => {
+                if self.workspace.interactive.eda.toggle_trace(gx, gy) {
+                    self.mode_status = format!("trace ({gx},{gy})");
+                }
+            }
+            ModeUiAction::EdaRunDrc => {
+                let v = self.workspace.interactive.eda.run_drc();
+                self.mode_status = format!("DRC: {v} violations");
+            }
+            ModeUiAction::EdaClearTraces => {
+                self.workspace.interactive.eda.clear_traces();
+                self.mode_status = "EDA traces cleared".to_string();
+            }
+            ModeUiAction::EdaExportGerber => {
+                let (uri, gbr, drl) = self
+                    .workspace
+                    .interactive
+                    .eda
+                    .export_gerber_and_publish(&mut self.workspace.context.doc)?;
+                self.workspace.context.selected_uri = Some(uri.clone());
+                let _ = write_scratch_text("eda-board.gbr", &gbr)?;
+                let _ = write_scratch_text("eda-board.drl", &drl)?;
+                self.mode_status = format!("Gerber {} ({}B)", uri, gbr.len() + drl.len());
+            }
+            ModeUiAction::SimCyclePreset => {
+                self.workspace.interactive.sim.cycle_preset();
+                self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
+            }
+            ModeUiAction::SimAdjustLoad(delta) => {
+                self.workspace.interactive.sim.adjust_load(delta);
+                self.mode_status = format!("load: {:.0} kN", self.workspace.interactive.sim.load_kn);
+            }
+            ModeUiAction::SimAdjustStiffness(delta) => {
+                self.workspace.interactive.sim.adjust_stiffness(delta);
+                self.mode_status = format!("E: {:.0} GPa", self.workspace.interactive.sim.stiffness_gpa);
+            }
+            ModeUiAction::SimSolveAndPublish => {
+                let uri = apply_studio_action(&mut self.workspace, StudioAction::SimRunSolve)?;
+                self.mode_status = format!("FEM {} (d={:.2}mm)", uri, self.workspace.interactive.sim.max_deflection_mm);
             }
         }
         Ok(())
@@ -1582,6 +1741,37 @@ impl DesktopStudioApp {
             HostEvent::TogglePause => {
                 self.paused = !self.paused;
             }
+            HostEvent::TextChar(ch) => {
+                if self.is_dev_text_editing() {
+                    self.workspace.interactive.dev.insert_char(ch);
+                }
+            }
+            HostEvent::TextBackspace => {
+                if self.is_dev_text_editing() {
+                    self.workspace.interactive.dev.backspace();
+                }
+            }
+            HostEvent::TextEnter => {
+                if self.is_dev_text_editing() {
+                    self.workspace.interactive.dev.insert_newline();
+                }
+            }
+            HostEvent::TextEscape => {
+                if self.is_dev_text_editing() {
+                    self.workspace.interactive.dev.toggle_editing();
+                    self.mode_status = "dev: read-only".to_string();
+                }
+            }
+            HostEvent::TextCursorMove(delta) => {
+                if self.active_studio == StudioId::DevSelfHost {
+                    self.workspace.interactive.dev.move_cursor(delta);
+                }
+            }
+            HostEvent::DevSaveFile => {
+                if self.active_studio == StudioId::DevSelfHost {
+                    self.execute_mode_ui_action(ModeUiAction::DevSaveFile)?;
+                }
+            }
         }
         Ok(true)
     }
@@ -1616,6 +1806,9 @@ impl DesktopStudioApp {
         }
         if self.workspace.interactive.audio.playing {
             self.workspace.interactive.audio.advance(1.0 / 60.0);
+        }
+        if self.workspace.interactive.media.playing {
+            self.workspace.interactive.media.advance(1.0 / 60.0);
         }
         self.frame_index += 1;
 
@@ -2033,16 +2226,47 @@ pub fn run_interactive_with_args(
         app.load_obj_from_path(p)?;
     }
     let _ = app.run_active_preset()?;
+    let mut audio_out = WinmmAudioOut::try_open(22_050, 1).ok();
+    let mut last_audio_step: Option<usize> = None;
 
     while window.is_open() {
+        window.set_text_capture(app.is_dev_text_editing());
         for ev in window.pump() {
             if !app.handle_event(ev)? {
                 return Ok(());
             }
         }
+        window.set_text_capture(app.is_dev_text_editing());
         let _ = app.step_and_render()?;
+        if app.workspace.interactive.audio.playing {
+            let cur = app.workspace.interactive.audio.playhead_step;
+            if last_audio_step != Some(cur) {
+                last_audio_step = Some(cur);
+                if let Some(ref mut ao) = audio_out {
+                    let pcm = app
+                        .workspace
+                        .interactive
+                        .audio
+                        .synthesize_step_pcm16(cur, 22_050);
+                    let _ = ao.write_pcm16(&pcm);
+                }
+            }
+        } else {
+            last_audio_step = None;
+        }
         window.present(app.framebuffer())?;
         std::thread::sleep(Duration::from_millis(16));
     }
     Ok(())
+}
+
+fn write_scratch_text(filename: &str, contents: &str) -> Result<PathBuf, String> {
+    let out_path = resolve_scratch_file(filename);
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create scratch output dir: {e}"))?;
+    }
+    std::fs::write(&out_path, contents.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    Ok(out_path)
 }
