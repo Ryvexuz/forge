@@ -29,6 +29,13 @@ jobs:
         run: |
           choco install ffmpeg -y --no-progress
           echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Stage CI Broadsword scratch root
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ..\scratch | Out-Null
+          Set-Content -Path ..\broadsword.toml -Encoding Ascii -Value "projects_dir = `"projects`"`r`nscratch_dir = `"scratch`""
+          $scratch = (Resolve-Path ..\scratch).Path
+          "BROADSWORD_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Build
         run: cargo build --locked --workspace
       - name: Test
