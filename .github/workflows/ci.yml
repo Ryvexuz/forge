@@ -16,6 +16,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: projects/forge
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -32,13 +34,24 @@ jobs:
       - name: Stage CI Broadsword scratch root
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path ..\scratch | Out-Null
-          Set-Content -Path ..\broadsword.toml -Encoding Ascii -Value "projects_dir = `"projects`"`r`nscratch_dir = `"scratch`""
-          $scratch = (Resolve-Path ..\scratch).Path
-          $targetDir = Join-Path $env:GITHUB_WORKSPACE "target"
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\scratch", "$env:GITHUB_WORKSPACE\worktrees", "$env:GITHUB_WORKSPACE\build" | Out-Null
+          $toml = @(
+            'root = "."'
+            'scratch_dir = "scratch"'
+            'projects_dir = "projects"'
+            'worktrees_dir = "worktrees"'
+            'build_dir = "build"'
+            'disk_floor_gb = 20'
+          ) -join "`n"
+          $toml += "`n"
+          [System.IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE "broadsword.toml"), $toml, [System.Text.UTF8Encoding]::new($false))
+          $scratch = (Resolve-Path "$env:GITHUB_WORKSPACE\scratch").Path
+          $targetDir = (Resolve-Path "$env:GITHUB_WORKSPACE\build").Path
           "BROADSWORD_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Build
+        working-directory: projects/forge
         run: cargo build --locked --workspace --all-targets
       - name: Test
+        working-directory: projects/forge
         run: cargo test --locked --workspace
