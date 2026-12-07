@@ -1,9 +1,38 @@
-//! Software UI & lit 3D wireframe+shaded studio viewport renderer (`1280 x 720`).
+//! Software UI & lit 3D wireframe+shaded studio viewport renderer (`1280 x 720`)
+//! with live `adaptive-geom` depth-buffered Cluster DAG + Voxel GI rasterization.
 
+use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
 use studio_shell::{StudioId, StudioMode, StudioPreset, WorkflowOutcome};
 
 pub const VIEWPORT_WIDTH: usize = 1280;
 pub const VIEWPORT_HEIGHT: usize = 720;
+pub const VIEWPORT_3D_W: u32 = 922;
+pub const VIEWPORT_3D_H: u32 = 568;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaptiveVizMode {
+    LitGi,
+    ClusterIds,
+    VoxelFarField,
+}
+
+impl AdaptiveVizMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::LitGi => Self::ClusterIds,
+            Self::ClusterIds => Self::VoxelFarField,
+            Self::VoxelFarField => Self::LitGi,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LitGi => "LIT+GI",
+            Self::ClusterIds => "CLUSTERS",
+            Self::VoxelFarField => "VOXELS",
+        }
+    }
+}
 
 pub const TOP_BAR_HEIGHT: i32 = 52;
 const BRAND_LEFT: i32 = 12;
@@ -97,6 +126,7 @@ pub struct StudioFramebuffer {
     width: usize,
     height: usize,
     pixels: Vec<u32>,
+    depth: Vec<f32>,
 }
 
 impl StudioFramebuffer {
@@ -105,6 +135,7 @@ impl StudioFramebuffer {
             width,
             height,
             pixels: vec![rgb(17, 20, 27); width * height],
+            depth: vec![0.0; width * height],
         }
     }
 
@@ -126,6 +157,89 @@ impl StudioFramebuffer {
 
     pub fn clear(&mut self, color: u32) {
         self.pixels.fill(color);
+        self.depth.fill(0.0);
+    }
+
+    pub fn clear_depth_rect(&mut self, clip: ClipRect) {
+        let x0 = clip.x0.max(0) as usize;
+        let y0 = clip.y0.max(0) as usize;
+        let x1 = (clip.x1.max(0) as usize).min(self.width);
+        let y1 = (clip.y1.max(0) as usize).min(self.height);
+        for py in y0..y1 {
+            let row = py * self.width;
+            self.depth[row + x0..row + x1].fill(0.0);
+        }
+    }
+
+    #[inline]
+    pub fn test_and_set_pixel_z(
+        &mut self,
+        x: i32,
+        y: i32,
+        inv_z: f32,
+        color: u32,
+        clip: ClipRect,
+    ) {
+        if x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1 {
+            let idx = y as usize * self.width + x as usize;
+            if inv_z > self.depth[idx] {
+                self.depth[idx] = inv_z;
+                self.pixels[idx] = color;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_triangle_z_clipped(
+        &mut self,
+        p0: (f32, f32, f32),
+        p1: (f32, f32, f32),
+        p2: (f32, f32, f32),
+        c0: [f32; 3],
+        c1: [f32; 3],
+        c2: [f32; 3],
+        clip: ClipRect,
+    ) {
+        let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(clip.x0);
+        let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(clip.x1 - 1);
+        let min_y = (p0.1.min(p1.1).min(p2.1).floor() as i32).max(clip.y0);
+        let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(clip.y1 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let area = edge_fn((p0.0, p0.1), (p1.0, p1.1), (p2.0, p2.1));
+        if area.abs() < 1e-4 {
+            return;
+        }
+        let inv_area = 1.0 / area.abs();
+        let sign = if area > 0.0 { 1.0 } else { -1.0 };
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            let row = py as usize * self.width;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let w0 = edge_fn((p1.0, p1.1), (p2.0, p2.1), (fx, fy)) * sign;
+                let w1 = edge_fn((p2.0, p2.1), (p0.0, p0.1), (fx, fy)) * sign;
+                let w2 = edge_fn((p0.0, p0.1), (p1.0, p1.1), (fx, fy)) * sign;
+                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                    let b0 = w0 * inv_area;
+                    let b1 = w1 * inv_area;
+                    let b2 = w2 * inv_area;
+                    let inv_z = b0 * p0.2 + b1 * p1.2 + b2 * p2.2;
+                    let idx = row + px as usize;
+                    if inv_z > self.depth[idx] {
+                        self.depth[idx] = inv_z;
+                        let r = ((b0 * c0[0] + b1 * c1[0] + b2 * c2[0]).clamp(0.0, 1.0) * 255.0)
+                            as u8;
+                        let g = ((b0 * c0[1] + b1 * c1[1] + b2 * c2[1]).clamp(0.0, 1.0) * 255.0)
+                            as u8;
+                        let b = ((b0 * c0[2] + b1 * c1[2] + b2 * c2[2]).clamp(0.0, 1.0) * 255.0)
+                            as u8;
+                        self.pixels[idx] = rgb(r, g, b);
+                    }
+                }
+            }
+        }
     }
 
     pub fn fnv1a_hash(&self) -> u64 {
@@ -361,6 +475,14 @@ pub struct ViewportRenderState<'a> {
     pub orbit_pitch: f32,
     pub paused: bool,
     pub frame_index: u64,
+    pub adaptive_enabled: bool,
+    pub adaptive_viz: AdaptiveVizMode,
+    pub camera_zoom: f32,
+    pub camera_dist: f32,
+    pub dag: &'a ClusterDag,
+    pub gi_grid: &'a VoxelGiGrid,
+    pub cut: &'a CutSelection,
+    pub camera_view: &'a CameraView,
 }
 
 pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>) {
@@ -409,32 +531,32 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     fb.stroke_rounded_rect(px, py, pw, ph, 8, rgb(44, 52, 70));
 
     // Header strip
-    fb.fill_rounded_rect(px + 10, py + 10, pw - 20, 48, 6, rgb(30, 36, 50));
-    fb.fill_rect(px + 10, py + 10, 4, 48, accent);
-    fb.draw_text(px + 22, py + 18, 2, state.preset.title, rgb(245, 248, 255));
+    fb.fill_rounded_rect(px + 10, py + 8, pw - 20, 44, 6, rgb(30, 36, 50));
+    fb.fill_rect(px + 10, py + 8, 4, 44, accent);
+    fb.draw_text(px + 22, py + 14, 2, state.preset.title, rgb(245, 248, 255));
     let sub = format!(
         "Node {} | Mode {:?}",
         state.preset.roadmap_node, state.active_mode
     );
-    fb.draw_text(px + 22, py + 40, 1, &sub, rgb(164, 178, 204));
+    fb.draw_text(px + 22, py + 36, 1, &sub, rgb(164, 178, 204));
 
     // Panels list
-    let mut cy = py + 72;
+    let mut cy = py + 60;
     fb.draw_text(px + 14, cy, 1, "ACTIVE STUDIO PANELS", accent);
-    cy += 16;
+    cy += 14;
     for panel in state.preset.panels {
-        fb.fill_rounded_rect(px + 12, cy, pw - 24, 24, 4, rgb(29, 35, 48));
-        fb.fill_rect(px + 18, cy + 8, 6, 8, accent);
-        fb.draw_text(px + 32, cy + 8, 1, panel, rgb(224, 232, 245));
-        cy += 28;
+        fb.fill_rounded_rect(px + 12, cy, pw - 24, 20, 4, rgb(29, 35, 48));
+        fb.fill_rect(px + 18, cy + 6, 6, 8, accent);
+        fb.draw_text(px + 32, cy + 6, 1, panel, rgb(224, 232, 245));
+        cy += 23;
     }
 
     // Core workspace card
-    cy += 10;
+    cy += 8;
     fb.draw_text(px + 14, cy, 1, "SHARED CORE CONTEXT", accent);
-    cy += 16;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 114, 6, rgb(28, 33, 45));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 114, 6, rgb(45, 54, 72));
+    cy += 14;
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 84, 6, rgb(28, 33, 45));
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 84, 6, rgb(45, 54, 72));
 
     let copies_col = if state.core_copies == 0 {
         rgb(96, 224, 138)
@@ -443,28 +565,25 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     };
     fb.draw_text(
         px + 22,
-        cy + 14,
+        cy + 8,
         1,
         &format!("core_copies = {}", state.core_copies),
         copies_col,
     );
     fb.draw_text(
         px + 22,
-        cy + 32,
+        cy + 23,
         1,
-        &format!("assets in db = {}", state.asset_count),
+        &format!(
+            "assets = {} | panels = {}",
+            state.asset_count,
+            state.mounted_modes.len()
+        ),
         rgb(218, 226, 240),
     );
     fb.draw_text(
         px + 22,
-        cy + 50,
-        1,
-        &format!("mounted panels = {}", state.mounted_modes.len()),
-        rgb(218, 226, 240),
-    );
-    fb.draw_text(
-        px + 22,
-        cy + 68,
+        cy + 38,
         1,
         &format!(
             "orbit yaw={:.2} pitch={:.2}",
@@ -474,7 +593,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     );
     fb.draw_text(
         px + 22,
-        cy + 86,
+        cy + 53,
         1,
         if state.paused {
             "motion = PAUSED"
@@ -487,45 +606,151 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             rgb(112, 212, 245)
         },
     );
+    fb.draw_text(
+        px + 22,
+        cy + 68,
+        1,
+        &format!("zoom = {:.2}x | dist = {:.1}", state.camera_zoom, state.camera_dist),
+        rgb(174, 186, 210),
+    );
 
     // Last workflow outcome card
-    cy += 132;
+    cy += 94;
     fb.draw_text(px + 14, cy, 1, "LAST WORKFLOW ARTIFACT", accent);
-    cy += 16;
-    fb.fill_rounded_rect(px + 12, cy, pw - 24, 112, 6, rgb(28, 33, 45));
-    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 112, 6, rgb(45, 54, 72));
+    cy += 14;
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(28, 33, 45));
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 78, 6, rgb(45, 54, 72));
     if let Some(out) = state.last_outcome {
         let uri_line = truncate_str(&out.artifact_uri, 42);
-        fb.draw_text(px + 22, cy + 16, 1, &uri_line, rgb(236, 242, 252));
+        fb.draw_text(px + 22, cy + 10, 1, &uri_line, rgb(236, 242, 252));
         fb.draw_text(
             px + 22,
-            cy + 36,
+            cy + 26,
             1,
             &format!("studio = {:?} (Node {})", out.studio, out.node),
             rgb(176, 188, 214),
         );
         fb.draw_text(
             px + 22,
-            cy + 54,
+            cy + 42,
             1,
             &format!("asset_version = v{}", out.asset_version),
             rgb(176, 188, 214),
         );
         fb.draw_text(
             px + 22,
-            cy + 72,
+            cy + 58,
             1,
             &format!("hash = 0x{:016x}", out.content_hash),
             accent,
         );
     } else {
-        fb.draw_text(px + 22, cy + 20, 1, "No preset run yet.", rgb(160, 170, 190));
-        fb.draw_text(px + 22, cy + 40, 1, "Press [R] to execute.", rgb(200, 210, 230));
+        fb.draw_text(px + 22, cy + 16, 1, "No preset run yet.", rgb(160, 170, 190));
+        fb.draw_text(px + 22, cy + 36, 1, "Press [R] to execute.", rgb(200, 210, 230));
     }
+
+    // Adaptive Geometry telemetry card
+    cy += 88;
+    fb.draw_text(px + 14, cy, 1, "ADAPTIVE GEOMETRY", accent);
+    cy += 14;
+    fb.fill_rounded_rect(px + 12, cy, pw - 24, 152, 6, rgb(26, 32, 44));
+    fb.stroke_rounded_rect(px + 12, cy, pw - 24, 152, 6, rgb(45, 54, 72));
+
+    let adap_col = if state.adaptive_enabled {
+        rgb(96, 224, 138)
+    } else {
+        rgb(245, 192, 74)
+    };
+    fb.draw_text(
+        px + 22,
+        cy + 10,
+        1,
+        if state.adaptive_enabled {
+            "ADAPTIVE: ON"
+        } else {
+            "ADAPTIVE: OFF"
+        },
+        adap_col,
+    );
+    fb.draw_text(
+        px + 22,
+        cy + 26,
+        1,
+        &format!("VIZ: {}", state.adaptive_viz.label()),
+        rgb(112, 212, 245),
+    );
+    fb.draw_text(
+        px + 22,
+        cy + 42,
+        1,
+        &format!("SRC TRIS: {}", state.dag.source_tri_count),
+        rgb(220, 228, 242),
+    );
+    fb.draw_text(
+        px + 22,
+        cy + 58,
+        1,
+        &format!("ACTIVE CUT TRIS: {}", state.cut.active_tris),
+        rgb(238, 244, 255),
+    );
+    fb.draw_text(
+        px + 22,
+        cy + 74,
+        1,
+        &format!(
+            "CLUSTERS (HW/SW): {}/{}",
+            state.cut.hw_clusters.len(),
+            state.cut.sw_clusters.len()
+        ),
+        rgb(210, 220, 236),
+    );
+    let vox_col = if !state.cut.voxel_bricks.is_empty() {
+        rgb(122, 232, 132)
+    } else {
+        rgb(174, 186, 210)
+    };
+    fb.draw_text(
+        px + 22,
+        cy + 90,
+        1,
+        &format!("VOXEL BRICKS: {}", state.cut.voxel_bricks.len()),
+        vox_col,
+    );
+    fb.draw_text(
+        px + 22,
+        cy + 106,
+        1,
+        &format!(
+            "CULLED (F/B/S): {}/{}/{}",
+            state.cut.culled_frustum, state.cut.culled_backface, state.cut.culled_subpixel
+        ),
+        rgb(174, 186, 210),
+    );
+    fb.draw_text(
+        px + 22,
+        cy + 122,
+        1,
+        &format!(
+            "ZOOM: {:.2}x | DAG LVLS: {}",
+            state.camera_zoom,
+            state.dag.levels.len()
+        ),
+        rgb(174, 186, 210),
+    );
+    fb.draw_text(
+        px + 22,
+        cy + 136,
+        1,
+        &format!(
+            "GI GRID: {}x{}x{} BOUNCE: 2",
+            state.gi_grid.nx, state.gi_grid.ny, state.gi_grid.nz
+        ),
+        rgb(142, 198, 168),
+    );
 
     // Done-when footer note
     let done_line1 = truncate_str(state.preset.done_when, 44);
-    fb.draw_text(px + 16, py + ph - 26, 1, &done_line1, rgb(138, 152, 178));
+    fb.draw_text(px + 16, py + ph - 18, 1, &done_line1, rgb(138, 152, 178));
 }
 
 fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>, accent: u32) {
@@ -536,10 +761,10 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
     fb.fill_rounded_rect(lx, ly, lw, lh, 6, rgb(22, 26, 36));
     fb.stroke_rounded_rect(lx, ly, lw, lh, 6, rgb(42, 50, 68));
     fb.draw_text(
-        lx + 16,
+        lx + 14,
         ly + 14,
         1,
-        "[1-9] Switch Studio   [Click Tab] Select   [Drag / Arrows] Orbit Camera   [R] Execute Preset   [Space] Pause/Resume   [Esc] Exit",
+        "[1-9] Studio  [Drag/Arrows] Orbit  [R] Preset  G:ADAPTIVE  V:VIZ  +/-:ZOOM  [Wheel] Zoom  [Space] Pause  [Esc] Exit",
         rgb(192, 204, 224),
     );
     let badge = format!("FRAME {:04}", state.frame_index);
@@ -641,13 +866,27 @@ fn render_3d_viewport(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_
         &format!("3D VIEWPORT // {}", state.preset.title.to_ascii_uppercase()),
         accent,
     );
+    let hdr_right = if state.adaptive_enabled {
+        format!(
+            "ADAPTIVE: ON | VIZ: {} | ZOOM {:.2}x",
+            state.adaptive_viz.label(),
+            state.camera_zoom
+        )
+    } else {
+        format!("MODE: {:?} | YAW {:.2}", state.active_mode, state.orbit_yaw)
+    };
     fb.draw_text(
-        vx + vw - 200,
+        vx + vw - (hdr_right.len() as i32 * 6 + 14),
         vy + 12,
         1,
-        &format!("MODE: {:?} | YAW {:.2}", state.active_mode, state.orbit_yaw),
+        &hdr_right,
         rgb(174, 186, 210),
     );
+
+    if state.adaptive_enabled {
+        render_adaptive_viewport(fb, state, accent, clip);
+        return;
+    }
 
     let cx = vx as f32 + vw as f32 * 0.5;
     let cy = vy as f32 + vh as f32 * 0.52;
@@ -750,6 +989,467 @@ fn render_3d_viewport(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_
             item.edge_col,
             clip,
         );
+    }
+}
+
+struct CamBasis {
+    eye: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+    cx: f32,
+    cy: f32,
+    proj_scale: f32,
+}
+
+impl CamBasis {
+    fn from_camera(view: &CameraView, clip: ClipRect) -> Self {
+        let f = norm3(view.forward, [0.0, 0.0, -1.0]);
+        let world_up = if f[1].abs() > 0.99 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let right = norm3(cross_arr(f, world_up), [1.0, 0.0, 0.0]);
+        let up = cross_arr(right, f);
+        let half_v = (view.fov_y_rad.clamp(0.05, 3.0) * 0.5).tan().max(1e-4);
+        let clip_w = (clip.x1 - clip.x0).max(1) as f32;
+        let clip_h = (clip.y1 - clip.y0).max(1) as f32;
+        Self {
+            eye: view.eye,
+            right,
+            up,
+            forward: f,
+            cx: clip.x0 as f32 + clip_w * 0.5,
+            cy: clip.y0 as f32 + clip_h * 0.5,
+            proj_scale: clip_h / (2.0 * half_v),
+        }
+    }
+
+    #[inline]
+    fn project(&self, p: [f32; 3]) -> Option<(f32, f32, f32)> {
+        let rel = [p[0] - self.eye[0], p[1] - self.eye[1], p[2] - self.eye[2]];
+        let z_cam = dot_arr(rel, self.forward);
+        if z_cam <= 0.15 {
+            return None;
+        }
+        let x_cam = dot_arr(rel, self.right);
+        let y_cam = dot_arr(rel, self.up);
+        let inv_z = 1.0 / z_cam;
+        Some((
+            self.cx + x_cam * inv_z * self.proj_scale,
+            self.cy - y_cam * inv_z * self.proj_scale,
+            inv_z,
+        ))
+    }
+}
+
+#[inline]
+fn dot_arr(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross_arr(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let l2 = dot_arr(v, v);
+    if l2 > 1e-12 {
+        let inv = 1.0 / l2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+fn cluster_palette_color(id: usize, is_sw: bool, is_foliage: bool) -> [f32; 3] {
+    let mut x = (id as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let mut r = 0.25 + ((x & 0xFF) as f32 / 255.0) * 0.72;
+    let mut g = 0.25 + (((x >> 8) & 0xFF) as f32 / 255.0) * 0.72;
+    let mut b = 0.25 + (((x >> 16) & 0xFF) as f32 / 255.0) * 0.72;
+    if is_foliage {
+        g = (g * 0.75 + 0.25).min(0.98);
+    }
+    if is_sw {
+        r = (r * 0.85 + 0.12).min(0.98);
+        b = (b * 0.85 + 0.12).min(0.98);
+    }
+    [r, g, b]
+}
+
+struct ShadeCtx<'a> {
+    cluster_id: usize,
+    is_sw: bool,
+    is_foliage: bool,
+    viz: AdaptiveVizMode,
+    gi_grid: &'a VoxelGiGrid,
+    sun_dir: [f32; 3],
+}
+
+fn shade_adaptive_vertex(
+    pos: [f32; 3],
+    norm: [f32; 3],
+    albedo: [f32; 3],
+    ctx: &ShadeCtx<'_>,
+) -> [f32; 3] {
+    let raw_ndotl = dot_arr(norm, ctx.sun_dir);
+    let ndotl = if ctx.is_foliage {
+        raw_ndotl.abs().max(0.22)
+    } else {
+        raw_ndotl.max(0.0)
+    };
+    match ctx.viz {
+        AdaptiveVizMode::LitGi => {
+            let sun_rad = [1.15_f32, 1.08, 0.96];
+            let gi = ctx.gi_grid.sample_irradiance(pos, norm);
+            let mut out = [0.0_f32; 3];
+            for k in 0..3 {
+                let sky_base = [0.06, 0.08, 0.12][k];
+                let irr = sun_rad[k] * ndotl + gi[k] * 0.42 + sky_base;
+                let lit = albedo[k] * irr;
+                out[k] = (lit / (1.0 + 0.35 * lit)).clamp(0.0, 1.0);
+            }
+            out
+        }
+        AdaptiveVizMode::ClusterIds => {
+            let pal = cluster_palette_color(ctx.cluster_id, ctx.is_sw, ctx.is_foliage);
+            let shade = 0.52 + 0.48 * ndotl;
+            [
+                (pal[0] * shade).clamp(0.0, 1.0),
+                (pal[1] * shade).clamp(0.0, 1.0),
+                (pal[2] * shade).clamp(0.0, 1.0),
+            ]
+        }
+        AdaptiveVizMode::VoxelFarField => {
+            let shade = 0.42 + 0.48 * ndotl;
+            let tint = if ctx.is_foliage {
+                [0.14, 0.46, 0.20]
+            } else {
+                [0.24, 0.30, 0.38]
+            };
+            [
+                ((albedo[0] * 0.55 + tint[0] * 0.45) * shade).clamp(0.0, 1.0),
+                ((albedo[1] * 0.55 + tint[1] * 0.45) * shade).clamp(0.0, 1.0),
+                ((albedo[2] * 0.55 + tint[2] * 0.45) * shade).clamp(0.0, 1.0),
+            ]
+        }
+    }
+}
+
+fn render_adaptive_viewport(
+    fb: &mut StudioFramebuffer,
+    state: &ViewportRenderState<'_>,
+    accent: u32,
+    clip: ClipRect,
+) {
+    let cam = CamBasis::from_camera(state.camera_view, clip);
+    fb.clear_depth_rect(clip);
+
+    // Subtle atmospheric horizon / reference floor grid at y = -0.5.
+    let grid_col = rgb(24, 30, 42);
+    let axis_col = scale_color(accent, 0.45);
+    for i in -4..=4 {
+        let f = i as f32 * 12.0;
+        let col = if i == 0 { axis_col } else { grid_col };
+        if let (Some(pa), Some(pb)) = (cam.project([f, -0.5, -48.0]), cam.project([f, -0.5, 48.0])) {
+            fb.draw_line_clipped(pa.0 as i32, pa.1 as i32, pb.0 as i32, pb.1 as i32, col, clip);
+        }
+        if let (Some(pc), Some(pd)) = (cam.project([-48.0, -0.5, f]), cam.project([48.0, -0.5, f])) {
+            fb.draw_line_clipped(pc.0 as i32, pc.1 as i32, pd.0 as i32, pd.1 as i32, col, clip);
+        }
+    }
+
+    let sun_dir = norm3([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]);
+    let mut proj_verts: Vec<Option<(f32, f32, f32)>> = Vec::with_capacity(128);
+    let mut vert_cols: Vec<[f32; 3]> = Vec::with_capacity(128);
+
+    let rasterize_cluster_list = |fb: &mut StudioFramebuffer,
+                                  cids: &[usize],
+                                  is_sw: bool,
+                                  proj_verts: &mut Vec<Option<(f32, f32, f32)>>,
+                                  vert_cols: &mut Vec<[f32; 3]>| {
+        for &cid in cids {
+            let c = &state.dag.clusters[cid];
+            let ctx = ShadeCtx {
+                cluster_id: cid,
+                is_sw,
+                is_foliage: c.is_foliage,
+                viz: state.adaptive_viz,
+                gi_grid: state.gi_grid,
+                sun_dir,
+            };
+            proj_verts.clear();
+            vert_cols.clear();
+            for vi in 0..c.verts_q.len() {
+                let pos = c.decode_vertex_pos(vi);
+                let norm = c.decode_vertex_normal(vi);
+                let albedo = c.colors.get(vi).copied().unwrap_or([0.6, 0.6, 0.6]);
+                proj_verts.push(cam.project(pos));
+                vert_cols.push(shade_adaptive_vertex(pos, norm, albedo, &ctx));
+            }
+            for &[ia, ib, ic] in &c.tris {
+                let (a, b, d) = (ia as usize, ib as usize, ic as usize);
+                let (Some(p0), Some(p1), Some(p2)) = (proj_verts[a], proj_verts[b], proj_verts[d]) else {
+                    continue;
+                };
+                fb.fill_triangle_z_clipped(p0, p1, p2, vert_cols[a], vert_cols[b], vert_cols[d], clip);
+            }
+        }
+    };
+
+    rasterize_cluster_list(
+        fb,
+        &state.cut.hw_clusters,
+        false,
+        &mut proj_verts,
+        &mut vert_cols,
+    );
+    rasterize_cluster_list(
+        fb,
+        &state.cut.sw_clusters,
+        true,
+        &mut proj_verts,
+        &mut vert_cols,
+    );
+
+    // Render far-field VoxelBrickLod cubes when present in the active cut;
+    // in VoxelFarField mode when no far bricks are active yet, also preview paired cluster bricks.
+    if !state.cut.voxel_bricks.is_empty() {
+        for &bi in &state.cut.voxel_bricks {
+            if let Some(brick) = state.dag.voxels.get(bi) {
+                rasterize_voxel_brick(
+                    fb,
+                    &cam,
+                    brick,
+                    bi,
+                    state.adaptive_viz,
+                    state.gi_grid,
+                    sun_dir,
+                    clip,
+                    false,
+                );
+            }
+        }
+    } else if state.adaptive_viz == AdaptiveVizMode::VoxelFarField {
+        for &cid in state
+            .cut
+            .hw_clusters
+            .iter()
+            .chain(state.cut.sw_clusters.iter())
+        {
+            if let Some(bi) = state.dag.clusters[cid].voxel_brick_idx
+                && let Some(brick) = state.dag.voxels.get(bi)
+            {
+                rasterize_voxel_brick(
+                    fb,
+                    &cam,
+                    brick,
+                    bi,
+                    state.adaptive_viz,
+                    state.gi_grid,
+                    sun_dir,
+                    clip,
+                    true,
+                );
+            }
+        }
+    }
+
+    // Compact live Adaptive Cut HUD pill inside bottom-left of 3D viewport
+    let hud_x = clip.x0 + 10;
+    let hud_y = clip.y1 - 28;
+    let hud_text = format!(
+        "CUT: HW {} | SW {} | VOX {} | TRIS {}/{}",
+        state.cut.hw_clusters.len(),
+        state.cut.sw_clusters.len(),
+        state.cut.voxel_bricks.len(),
+        state.cut.active_tris,
+        state.dag.source_tri_count
+    );
+    let hud_w = (hud_text.len() as i32 * 6 + 18).min(clip.x1 - clip.x0 - 20);
+    fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, rgb(18, 22, 32));
+    fb.stroke_rounded_rect(hud_x, hud_y, hud_w, 20, 4, accent);
+    fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, rgb(228, 236, 248));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_voxel_brick(
+    fb: &mut StudioFramebuffer,
+    cam: &CamBasis,
+    brick: &VoxelBrickLod,
+    brick_idx: usize,
+    viz: AdaptiveVizMode,
+    gi_grid: &VoxelGiGrid,
+    sun_dir: [f32; 3],
+    clip: ClipRect,
+    wire_only: bool,
+) {
+    let r = brick.half_extent * if viz == AdaptiveVizMode::VoxelFarField { 0.92 } else { 0.98 };
+    if r <= 1e-4 {
+        return;
+    }
+    let c = brick.center;
+    let corners = [
+        [c[0] - r, c[1] - r, c[2] - r], // 0: ---
+        [c[0] + r, c[1] - r, c[2] - r], // 1: +--
+        [c[0] + r, c[1] + r, c[2] - r], // 2: ++-
+        [c[0] - r, c[1] + r, c[2] - r], // 3: -+-
+        [c[0] - r, c[1] - r, c[2] + r], // 4: --+
+        [c[0] + r, c[1] - r, c[2] + r], // 5: +-+
+        [c[0] + r, c[1] + r, c[2] + r], // 6: +++
+        [c[0] - r, c[1] + r, c[2] + r], // 7: -++
+    ];
+    let mut proj = [None; 8];
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for i in 0..8 {
+        proj[i] = cam.project(corners[i]);
+        if let Some((sx, sy, _)) = proj[i] {
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+            min_y = min_y.min(sy);
+            max_y = max_y.max(sy);
+        }
+    }
+
+    // Sub-2px distant brick fallback: plot depth-tested center pixel so far bricks stay visible.
+    if !wire_only
+        && min_x.is_finite()
+        && (max_x - min_x) < 1.8
+        && (max_y - min_y) < 1.8
+        && let Some((cx, cy, inv_z)) = cam.project(c)
+    {
+        let col_f = voxel_face_color(brick, brick_idx, 2, [0.0, 1.0, 0.0], viz, gi_grid, sun_dir);
+        let col = rgb(
+            (col_f[0] * 255.0) as u8,
+            (col_f[1] * 255.0) as u8,
+            (col_f[2] * 255.0) as u8,
+        );
+        fb.test_and_set_pixel_z(cx.round() as i32, cy.round() as i32, inv_z, col, clip);
+        return;
+    }
+
+    const FACES: [([usize; 4], [f32; 3], usize); 6] = [
+        ([1, 5, 6, 2], [1.0, 0.0, 0.0], 0),  // +X
+        ([4, 0, 3, 7], [-1.0, 0.0, 0.0], 1), // -X
+        ([3, 2, 6, 7], [0.0, 1.0, 0.0], 2),  // +Y
+        ([4, 5, 1, 0], [0.0, -1.0, 0.0], 3), // -Y
+        ([4, 7, 6, 5], [0.0, 0.0, 1.0], 4),  // +Z
+        ([0, 1, 2, 3], [0.0, 0.0, -1.0], 5), // -Z
+    ];
+
+    let to_eye = [cam.eye[0] - c[0], cam.eye[1] - c[1], cam.eye[2] - c[2]];
+    let draw_wire = viz == AdaptiveVizMode::VoxelFarField && (max_x - min_x) >= 4.0;
+    let wire_col = if brick.is_foliage {
+        rgb(112, 236, 134)
+    } else {
+        rgb(118, 204, 248)
+    };
+
+    for &(verts, face_n, face_idx) in &FACES {
+        if dot_arr(face_n, to_eye) <= r * 0.5 {
+            continue;
+        }
+        let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+            proj[verts[0]],
+            proj[verts[1]],
+            proj[verts[2]],
+            proj[verts[3]],
+        ) else {
+            continue;
+        };
+
+        if !wire_only {
+            let fcol = voxel_face_color(brick, brick_idx, face_idx, face_n, viz, gi_grid, sun_dir);
+            fb.fill_triangle_z_clipped(p0, p1, p2, fcol, fcol, fcol, clip);
+            fb.fill_triangle_z_clipped(p0, p2, p3, fcol, fcol, fcol, clip);
+        }
+
+        if draw_wire {
+            let pts = [p0, p1, p2, p3];
+            for e in 0..4 {
+                let a = pts[e];
+                let b = pts[(e + 1) % 4];
+                fb.draw_line_clipped(a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32, wire_col, clip);
+            }
+        }
+    }
+}
+
+fn voxel_face_color(
+    brick: &VoxelBrickLod,
+    brick_idx: usize,
+    face_idx: usize,
+    face_n: [f32; 3],
+    viz: AdaptiveVizMode,
+    gi_grid: &VoxelGiGrid,
+    sun_dir: [f32; 3],
+) -> [f32; 3] {
+    let ndotl = dot_arr(face_n, sun_dir).max(0.14);
+    let op_factor = 0.65 + 0.35 * (brick.aniso_opacity[face_idx] as f32 / 255.0);
+    match viz {
+        AdaptiveVizMode::LitGi => {
+            let gi = gi_grid.sample_irradiance(brick.center, face_n);
+            let base = if brick.is_foliage {
+                [
+                    brick.mean_albedo[0] * 0.75 + 0.04,
+                    brick.mean_albedo[1] * 0.75 + 0.14,
+                    brick.mean_albedo[2] * 0.75 + 0.04,
+                ]
+            } else {
+                brick.mean_albedo
+            };
+            let sun_rad = [1.15_f32, 1.08, 0.96];
+            let mut out = [0.0_f32; 3];
+            for k in 0..3 {
+                let irr = sun_rad[k] * ndotl + gi[k] * 0.42 + 0.08;
+                let lit = base[k] * irr * op_factor;
+                out[k] = (lit / (1.0 + 0.35 * lit)).clamp(0.0, 1.0);
+            }
+            out
+        }
+        AdaptiveVizMode::ClusterIds => {
+            let pal = cluster_palette_color(brick_idx, false, brick.is_foliage);
+            let s = (0.52 + 0.48 * ndotl) * op_factor;
+            [
+                (pal[0] * s).clamp(0.0, 1.0),
+                (pal[1] * s).clamp(0.0, 1.0),
+                (pal[2] * s).clamp(0.0, 1.0),
+            ]
+        }
+        AdaptiveVizMode::VoxelFarField => {
+            let base = if brick.is_foliage {
+                // Chlorophyll foliage far-field tint
+                [
+                    brick.mean_albedo[0] * 0.45 + 0.09,
+                    brick.mean_albedo[1] * 0.55 + 0.34,
+                    brick.mean_albedo[2] * 0.45 + 0.12,
+                ]
+            } else {
+                [
+                    brick.mean_albedo[0] * 0.85 + 0.08,
+                    brick.mean_albedo[1] * 0.85 + 0.10,
+                    brick.mean_albedo[2] * 0.85 + 0.14,
+                ]
+            };
+            let s = (0.48 + 0.52 * ndotl) * op_factor;
+            [
+                (base[0] * s).clamp(0.0, 1.0),
+                (base[1] * s).clamp(0.0, 1.0),
+                (base[2] * s).clamp(0.0, 1.0),
+            ]
+        }
     }
 }
 

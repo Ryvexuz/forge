@@ -16,6 +16,9 @@ pub enum Placement {
 pub enum HostEvent {
     SelectStudio(StudioId),
     OrbitDelta { dyaw: f32, dpitch: f32 },
+    ZoomFactor(f32),
+    ToggleAdaptive,
+    CycleAdaptiveViz,
     RunPreset,
     TogglePause,
     Click { x: i32, y: i32 },
@@ -159,6 +162,7 @@ mod imp {
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
 
     const MK_LBUTTON: usize = 0x0001;
     const PM_REMOVE: u32 = 1;
@@ -186,6 +190,10 @@ mod imp {
     const VK_UP: usize = 0x26;
     const VK_RIGHT: usize = 0x27;
     const VK_DOWN: usize = 0x28;
+    const VK_ADD: usize = 0x6B;
+    const VK_SUBTRACT: usize = 0x6D;
+    const VK_OEM_PLUS: usize = 0xBB;
+    const VK_OEM_MINUS: usize = 0xBD;
 
     struct WindowState {
         close_requested: AtomicBool,
@@ -242,9 +250,27 @@ mod imp {
                         }
                         return 0;
                     }
+                    0x47 => {
+                        // 'G'
+                        state.push_event(HostEvent::ToggleAdaptive);
+                        return 0;
+                    }
                     0x52 => {
                         // 'R'
                         state.push_event(HostEvent::RunPreset);
+                        return 0;
+                    }
+                    0x56 => {
+                        // 'V'
+                        state.push_event(HostEvent::CycleAdaptiveViz);
+                        return 0;
+                    }
+                    VK_ADD | VK_OEM_PLUS => {
+                        state.push_event(HostEvent::ZoomFactor(0.82));
+                        return 0;
+                    }
+                    VK_SUBTRACT | VK_OEM_MINUS => {
+                        state.push_event(HostEvent::ZoomFactor(1.22));
                         return 0;
                     }
                     VK_SPACE => {
@@ -290,6 +316,14 @@ mod imp {
                 }
                 WM_LBUTTONUP => {
                     *state.dragging.borrow_mut() = false;
+                    return 0;
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((wparam >> 16) as u16) as i16;
+                    if delta != 0 {
+                        let notches = delta as f32 / 120.0;
+                        state.push_event(HostEvent::ZoomFactor(0.85_f32.powf(notches)));
+                    }
                     return 0;
                 }
                 WM_MOUSEMOVE => {

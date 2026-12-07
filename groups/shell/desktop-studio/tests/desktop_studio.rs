@@ -1,5 +1,6 @@
 use desktop_studio::viewport::{STUDIO_ORDER, tab_rect};
-use desktop_studio::{DesktopStudioApp, run_smoke_session};
+use desktop_studio::win32_host::HostEvent;
+use desktop_studio::{AdaptiveVizMode, DesktopStudioApp, run_smoke_session};
 use studio_shell::{StudioMode, all_studio_presets};
 
 #[test]
@@ -13,6 +14,11 @@ fn smoke_session_covers_all_9_studios_zero_copy_win32() {
         report.distinct_hashes
     );
     assert_eq!(report.core_copies, 0);
+    assert!(report.adaptive_source_tris > 0);
+    assert!(
+        report.max_far_voxels > 0,
+        "expected far zoom in smoke session to exercise voxel_bricks > 0"
+    );
     assert!(!report.last_uri.is_empty());
 }
 
@@ -103,4 +109,65 @@ fn corrupt_studio_negative_control_fails_invariant() {
         .verify_invariants()
         .expect_err("mode mismatch must fail invariant check");
     assert!(mode_err.contains("studio mode mismatch"));
+}
+
+#[test]
+fn adaptive_zoom_transitions_dag_cut_and_viz_modes_produce_distinct_hashes() {
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    assert!(app.adaptive_enabled);
+    assert_eq!(app.adaptive_viz, AdaptiveVizMode::LitGi);
+
+    // Near zoom: high-detail triangle clusters active, no far-field voxel bricks yet.
+    app.camera_zoom = 0.65;
+    let near_hash = app.step_and_render().expect("near render succeeds");
+    assert_ne!(near_hash, 0);
+    let near_tris = app.last_cut.active_tris;
+    let near_clusters = app.last_cut.hw_clusters.len() + app.last_cut.sw_clusters.len();
+    assert!(near_tris > 0, "expected active triangles at near zoom");
+    assert!(near_clusters > 0, "expected active clusters at near zoom");
+
+    // Mid zoom: SW micro-clusters engaged, fewer active triangles or coarser cut.
+    app.camera_zoom = 4.5;
+    let _mid_hash = app.step_and_render().expect("mid render succeeds");
+    assert!(
+        !app.last_cut.sw_clusters.is_empty() || !app.last_cut.voxel_bricks.is_empty(),
+        "expected SW micro-clusters or voxel bricks at mid zoom"
+    );
+
+    // Far zoom: engages VoxelBrickLod far-field bricks and reduces triangle count vs near.
+    app.camera_zoom = 16.0;
+    let far_lit_hash = app.step_and_render().expect("far LitGi render succeeds");
+    let far_tris = app.last_cut.active_tris;
+    let far_voxels = app.last_cut.voxel_bricks.len();
+    assert!(
+        far_voxels > 0,
+        "expected voxel_bricks > 0 at far zoom, got {far_voxels}"
+    );
+    assert!(
+        near_tris > far_tris,
+        "expected near active_tris ({near_tris}) > far active_tris ({far_tris})"
+    );
+
+    // Cycle visualization modes at far zoom via HostEvent and verify distinct hashes.
+    assert!(app.handle_event(HostEvent::CycleAdaptiveViz).unwrap());
+    assert_eq!(app.adaptive_viz, AdaptiveVizMode::ClusterIds);
+    let far_clusters_hash = app.step_and_render().expect("far ClusterIds render succeeds");
+
+    assert!(app.handle_event(HostEvent::CycleAdaptiveViz).unwrap());
+    assert_eq!(app.adaptive_viz, AdaptiveVizMode::VoxelFarField);
+    let far_voxels_hash = app.step_and_render().expect("far VoxelFarField render succeeds");
+
+    assert_ne!(far_lit_hash, far_clusters_hash);
+    assert_ne!(far_lit_hash, far_voxels_hash);
+    assert_ne!(far_clusters_hash, far_voxels_hash);
+
+    // Toggle adaptive off and back on via G event.
+    assert!(app.handle_event(HostEvent::ToggleAdaptive).unwrap());
+    assert!(!app.adaptive_enabled);
+    let classic_hash = app.step_and_render().expect("classic diorama render succeeds");
+    assert_ne!(classic_hash, far_voxels_hash);
+    assert!(app.handle_event(HostEvent::ToggleAdaptive).unwrap());
+    assert!(app.adaptive_enabled);
+    assert_eq!(app.workspace.context.core_copies, 0);
 }
