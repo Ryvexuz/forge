@@ -102,8 +102,11 @@ pub const PREFIX_SUM_WGSL: &str = include_str!("../shaders/prefix_sum.wgsl");
 pub const MATMUL_WGSL: &str = include_str!("../shaders/matmul.wgsl");
 pub const TRIANGLES_WGSL: &str = include_str!("../shaders/triangles.wgsl");
 pub const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
+pub const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
+pub const DAG_CUT_WGSL: &str = include_str!("../shaders/dag_cut.wgsl");
+pub const DAG_COMPACT_WGSL: &str = include_str!("../shaders/dag_compact.wgsl");
 
-/// Returns deterministic 64-bit FNV-1a hashes of the embedded WGSL shader sources.
+/// Returns deterministic 64-bit FNV-1a hashes of the core 4 embedded WGSL shader sources.
 #[must_use]
 pub fn shader_hashes() -> [(&'static str, u64); 4] {
     [
@@ -111,6 +114,20 @@ pub fn shader_hashes() -> [(&'static str, u64); 4] {
         ("matmul.wgsl", fnv1a64(MATMUL_WGSL.as_bytes())),
         ("triangles.wgsl", fnv1a64(TRIANGLES_WGSL.as_bytes())),
         ("visbuffer.wgsl", fnv1a64(VISBUFFER_WGSL.as_bytes())),
+    ]
+}
+
+/// Returns deterministic 64-bit FNV-1a hashes of all 7 embedded WGSL shader sources.
+#[must_use]
+pub fn all_shader_hashes() -> [(&'static str, u64); 7] {
+    [
+        ("prefix_sum.wgsl", fnv1a64(PREFIX_SUM_WGSL.as_bytes())),
+        ("matmul.wgsl", fnv1a64(MATMUL_WGSL.as_bytes())),
+        ("triangles.wgsl", fnv1a64(TRIANGLES_WGSL.as_bytes())),
+        ("visbuffer.wgsl", fnv1a64(VISBUFFER_WGSL.as_bytes())),
+        ("cull_hiz.wgsl", fnv1a64(CULL_HIZ_WGSL.as_bytes())),
+        ("dag_cut.wgsl", fnv1a64(DAG_CUT_WGSL.as_bytes())),
+        ("dag_compact.wgsl", fnv1a64(DAG_COMPACT_WGSL.as_bytes())),
     ]
 }
 
@@ -174,15 +191,30 @@ impl GpuDevice {
             ..Default::default()
         });
         let adapters = instance.enumerate_adapters(backend.to_wgpu());
-        // Prefer discrete/integrated GPU before software/CPU fallback when multiple adapters exist.
-        let adapter = adapters
-            .into_iter()
-            .max_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 4_u8,
-                wgpu::DeviceType::IntegratedGpu => 3_u8,
-                wgpu::DeviceType::VirtualGpu => 2_u8,
-                wgpu::DeviceType::Other => 1_u8,
-                wgpu::DeviceType::Cpu => 0_u8,
+        let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        // Honor WGPU_ADAPTER_NAME substring if it matches an adapter on this backend;
+        // otherwise prefer discrete/integrated GPU before software/CPU fallback.
+        let adapter = env_adapter_name
+            .as_ref()
+            .and_then(|needle| {
+                adapters
+                    .iter()
+                    .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
+                    .cloned()
+            })
+            .or_else(|| {
+                adapters
+                    .into_iter()
+                    .max_by_key(|a| match a.get_info().device_type {
+                        wgpu::DeviceType::DiscreteGpu => 4_u8,
+                        wgpu::DeviceType::IntegratedGpu => 3_u8,
+                        wgpu::DeviceType::VirtualGpu => 2_u8,
+                        wgpu::DeviceType::Other => 1_u8,
+                        wgpu::DeviceType::Cpu => 0_u8,
+                    })
             })
             .or_else(|| {
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -232,18 +264,27 @@ impl GpuDevice {
         &self.adapter_info
     }
 
-    /// Compiles all embedded WGSL shaders on this device to verify grammar, types, and bindings.
+    /// Compiles all 7 embedded WGSL shaders on this device to verify grammar, types, and bindings.
     pub fn validate_wgsl_sources(&self) -> Result<(), GpuError> {
         for (name, src) in [
             ("prefix_sum.wgsl", PREFIX_SUM_WGSL),
             ("matmul.wgsl", MATMUL_WGSL),
             ("triangles.wgsl", TRIANGLES_WGSL),
             ("visbuffer.wgsl", VISBUFFER_WGSL),
+            ("cull_hiz.wgsl", CULL_HIZ_WGSL),
+            ("dag_cut.wgsl", DAG_CUT_WGSL),
+            ("dag_compact.wgsl", DAG_COMPACT_WGSL),
         ] {
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let _module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
+            if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+                return Err(GpuError::InvalidInput(format!(
+                    "WGSL validation failed for {name}: {err}"
+                )));
+            }
         }
         Ok(())
     }

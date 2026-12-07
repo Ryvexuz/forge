@@ -5,6 +5,10 @@
 //   [18]     0 = triangle, 1 = voxel brick
 //   [17..0]  if triangle: (tri_slot + 1) in 1..=262143
 //            if voxel:    voxel_slot in 0..=262143
+//
+// Two-pass mode (sun_dir.w > 0.5):
+//   vis_buffer[0..pixel_count]:              IEEE-754 reverse-Z `near_z / max(z_view, near_z)` bits
+//   vis_buffer[pixel_count..2*pixel_count]:  (tri_slot + 1) or (0x80000000 | voxel_slot)
 
 const PAYLOAD_BITS: u32 = 19u;
 const PAYLOAD_MASK: u32 = 0x7FFFFu;
@@ -59,29 +63,38 @@ struct GpuVoxelBrick {
     aniso_4_5: u32,
 };
 
+struct GpuInstance {
+    model: mat4x4<f32>,
+    inv_model: mat4x4<f32>,
+    sphere_center_scale: vec4<f32>, // xyz = world sphere center, w = uniform_scale
+    mesh_range: vec4<u32>,          // [cluster_offset, cluster_count, voxel_offset, instance_flags]
+    tint_and_radius: vec4<f32>,     // xyz = color_tint, w = world_bounds_radius
+};
+
 struct DecodedVert {
     pos: vec3<f32>,
     norm: vec3<f32>,
     col: vec3<f32>,
 };
 
-// Group 0: Frame buffers
+// Group 0: Frame buffers (1 storage buffer)
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var<storage, read_write> vis_buffer: array<atomic<u32>>;
-@group(0) @binding(2) var<storage, read_write> indirect_args: array<atomic<u32>>;
 
-// Group 1: Scene & active cut buffers
+// Group 1: Scene & active cut buffers (5 storage buffers)
 @group(1) @binding(0) var<storage, read> clusters: array<GpuCluster>;
 @group(1) @binding(1) var<storage, read> geom_data: array<u32>;
-@group(1) @binding(2) var<storage, read> active_items: array<u32>;
+@group(1) @binding(2) var<storage, read> active_items: array<vec2<u32>>;
 @group(1) @binding(3) var<storage, read> voxel_bricks: array<GpuVoxelBrick>;
-@group(1) @binding(4) var<storage, read> gi_irradiance: array<vec4<f32>>;
+@group(1) @binding(4) var<storage, read> instances: array<GpuInstance>;
 
-// Group 2: Large primitive queue
+// Group 2: Large primitive queue & indirect dispatch args (2 storage buffers)
 @group(2) @binding(0) var<storage, read_write> large_queue: array<u32>;
+@group(2) @binding(1) var<storage, read_write> indirect_args: array<atomic<u32>>;
 
-// Group 3: Output RGBA8 pixels
+// Group 3: Output RGBA8 pixels & GI irradiance (2 storage buffers)
 @group(3) @binding(0) var<storage, read_write> out_pixels: array<u32>;
+@group(3) @binding(1) var<storage, read> gi_irradiance: array<vec4<f32>>;
 
 fn sign_not_zero(v: f32) -> f32 {
     return select(-1.0, 1.0, v >= 0.0);
@@ -316,13 +329,11 @@ fn finalize_indirect() {
     atomicStore(&indirect_args[6], 1u);
 }
 
-fn raster_tris_small_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
-    let tri_slot = gid.y * (nwg.x * 64u) + gid.x;
-    if (tri_slot >= uniforms.counts.x) {
-        return;
-    }
-
-    let packed_ref = active_items[tri_slot];
+fn raster_tri_slot(tri_slot: u32, stage: u32) {
+    let item = active_items[tri_slot];
+    let inst_id = item.x;
+    let packed_ref = item.y;
+    let inst = instances[inst_id];
     let cluster_id = packed_ref >> 8u;
     let local_tri = packed_ref & 0xFFu;
     let cluster = clusters[cluster_id];
@@ -335,9 +346,13 @@ fn raster_tris_small_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
     let v1 = decode_cluster_vert(cluster, i1);
     let v2 = decode_cluster_vert(cluster, i2);
 
-    let c0 = uniforms.view_proj * vec4<f32>(v0.pos, 1.0);
-    let c1 = uniforms.view_proj * vec4<f32>(v1.pos, 1.0);
-    let c2 = uniforms.view_proj * vec4<f32>(v2.pos, 1.0);
+    let w0 = (inst.model * vec4<f32>(v0.pos, 1.0)).xyz;
+    let w1 = (inst.model * vec4<f32>(v1.pos, 1.0)).xyz;
+    let w2 = (inst.model * vec4<f32>(v2.pos, 1.0)).xyz;
+
+    let c0 = uniforms.view_proj * vec4<f32>(w0, 1.0);
+    let c1 = uniforms.view_proj * vec4<f32>(w1, 1.0);
+    let c2 = uniforms.view_proj * vec4<f32>(w2, 1.0);
 
     let near_z = uniforms.cam_eye.w;
     let in0 = c0.w >= near_z;
@@ -387,6 +402,64 @@ fn raster_tris_small_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
     if (out_cnt == 4u) {
         project_clip_and_rasterize(poly_out[0], poly_out[2], poly_out[3], tri_slot, is_foliage, stage);
     }
+}
+
+fn raster_tris_small_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
+    let tri_slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (tri_slot >= uniforms.counts.x) {
+        return;
+    }
+    raster_tri_slot(tri_slot, stage);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass1_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[11])) {
+        return;
+    }
+    raster_tri_slot(slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass1_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[11])) {
+        return;
+    }
+    raster_tri_slot(slot, 2u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass2_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[23])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[28]);
+    raster_tri_slot(base + slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_tris_small_gpu_pass2_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[23])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[28]);
+    raster_tri_slot(base + slot, 2u);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -497,7 +570,12 @@ fn brick_cell_occupied(brick: GpuVoxelBrick, ix: i32, iy: i32, iz: i32) -> bool 
     return (brick.occ_hi & (1u << (bit - 32u))) != 0u;
 }
 
-fn ray_brick_dda(brick: GpuVoxelBrick, ray_origin: vec3<f32>, ray_dir: vec3<f32>) -> f32 {
+fn ray_brick_dda(
+    brick: GpuVoxelBrick,
+    ray_origin: vec3<f32>,
+    ray_dir: vec3<f32>,
+    near_t: f32,
+) -> f32 {
     let he = max(brick.half_extent, 1e-4);
     let bmin = brick.center - vec3<f32>(he);
     let bmax = brick.center + vec3<f32>(he);
@@ -512,7 +590,7 @@ fn ray_brick_dda(brick: GpuVoxelBrick, ray_origin: vec3<f32>, ray_dir: vec3<f32>
     let t1 = (bmax - ray_origin) * inv_dir;
     let tmin_v = min(t0, t1);
     let tmax_v = max(t0, t1);
-    let t_enter = max(max(tmin_v.x, max(tmin_v.y, tmin_v.z)), uniforms.cam_eye.w);
+    let t_enter = max(max(tmin_v.x, max(tmin_v.y, tmin_v.z)), near_t);
     let t_exit = min(tmax_v.x, min(tmax_v.y, tmax_v.z));
     if (t_exit < t_enter) {
         return -1.0;
@@ -580,38 +658,56 @@ fn pixel_ray_dir(px: u32, py: u32) -> vec3<f32> {
     );
 }
 
-fn rasterize_voxel_pixel(brick: GpuVoxelBrick, voxel_slot: u32, px: u32, py: u32, is_tiny: bool, stage: u32) {
+fn rasterize_voxel_pixel(
+    inst: GpuInstance,
+    brick: GpuVoxelBrick,
+    voxel_slot: u32,
+    px: u32,
+    py: u32,
+    is_tiny: bool,
+    stage: u32,
+) {
     let width = uniforms.screen_params.x;
     let ray_origin = uniforms.cam_eye.xyz;
     let ray_dir = pixel_ray_dir(px, py);
-    var t_hit = ray_brick_dda(brick, ray_origin, ray_dir);
-    if (t_hit < 0.0 && is_tiny) {
-        let c_clip = uniforms.view_proj * vec4<f32>(brick.center, 1.0);
+
+    let local_origin = (inst.inv_model * vec4<f32>(ray_origin, 1.0)).xyz;
+    let local_dir_raw = (inst.inv_model * vec4<f32>(ray_dir, 0.0)).xyz;
+    let dir_len = length(local_dir_raw);
+    let local_dir = local_dir_raw / max(dir_len, 1e-7);
+
+    let t_local = ray_brick_dda(brick, local_origin, local_dir, uniforms.cam_eye.w * dir_len);
+    var has_hit = t_local > 0.0;
+    var hit_pos = vec3<f32>(0.0);
+    if (has_hit) {
+        let local_hit = local_origin + local_dir * t_local;
+        hit_pos = (inst.model * vec4<f32>(local_hit, 1.0)).xyz;
+    } else if (is_tiny) {
+        let world_center = (inst.model * vec4<f32>(brick.center, 1.0)).xyz;
+        let c_clip = uniforms.view_proj * vec4<f32>(world_center, 1.0);
         if (c_clip.w >= uniforms.cam_eye.w) {
             let wf = f32(width);
             let hf = f32(uniforms.screen_params.y);
             let cx = u32(clamp(((c_clip.x / c_clip.w) * 0.5 + 0.5) * wf, 0.0, wf - 1.0));
             let cy = u32(clamp((0.5 - (c_clip.y / c_clip.w) * 0.5) * hf, 0.0, hf - 1.0));
             if (cx == px && cy == py) {
-                t_hit = length(brick.center - ray_origin);
+                hit_pos = world_center;
+                has_hit = true;
             }
         }
     }
-    if (t_hit > 0.0) {
-        let hit_pos = ray_origin + ray_dir * t_hit;
+    if (has_hit) {
         let z_view = max(dot(hit_pos - ray_origin, uniforms.cam_forward.xyz), uniforms.cam_eye.w);
         let payload = VOXEL_FLAG | (voxel_slot & INDEX_MASK);
         write_vis_hit(py * width + px, z_view, payload, true, voxel_slot, stage);
     }
 }
 
-fn raster_voxels_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
-    let voxel_slot = gid.y * (nwg.x * 64u) + gid.x;
-    if (voxel_slot >= uniforms.counts.y) {
-        return;
-    }
-
-    let brick_idx = active_items[uniforms.counts.x + voxel_slot];
+fn raster_voxel_slot(voxel_slot: u32, stage: u32) {
+    let item = active_items[uniforms.counts.x + voxel_slot];
+    let inst_id = item.x;
+    let brick_idx = item.y;
+    let inst = instances[inst_id];
     let brick = voxel_bricks[brick_idx];
     if (brick.occ_lo == 0u && brick.occ_hi == 0u) {
         return;
@@ -625,7 +721,9 @@ fn raster_voxels_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
         let sx = select(-he, he, (k & 1u) != 0u);
         let sy = select(-he, he, (k & 2u) != 0u);
         let sz = select(-he, he, (k & 4u) != 0u);
-        let cp = uniforms.view_proj * vec4<f32>(brick.center + vec3<f32>(sx, sy, sz), 1.0);
+        let local_c = brick.center + vec3<f32>(sx, sy, sz);
+        let wp = (inst.model * vec4<f32>(local_c, 1.0)).xyz;
+        let cp = uniforms.view_proj * vec4<f32>(wp, 1.0);
         corners[k] = cp;
         if (cp.w >= near_z) {
             any_in = true;
@@ -713,9 +811,67 @@ fn raster_voxels_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
     let is_tiny = (bw <= 2u && bh <= 2u);
     for (var py = min_y; py <= max_y; py = py + 1u) {
         for (var px = min_x; px <= max_x; px = px + 1u) {
-            rasterize_voxel_pixel(brick, voxel_slot, px, py, is_tiny, stage);
+            rasterize_voxel_pixel(inst, brick, voxel_slot, px, py, is_tiny, stage);
         }
     }
+}
+
+fn raster_voxels_stage(gid: vec3<u32>, nwg: vec3<u32>, stage: u32) {
+    let voxel_slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (voxel_slot >= uniforms.counts.y) {
+        return;
+    }
+    raster_voxel_slot(voxel_slot, stage);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass1_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[15])) {
+        return;
+    }
+    raster_voxel_slot(slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass1_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[15])) {
+        return;
+    }
+    raster_voxel_slot(slot, 2u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass2_depth(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[27])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[29]);
+    raster_voxel_slot(base + slot, 1u);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn raster_voxels_gpu_pass2_id(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let slot = gid.y * (nwg.x * 64u) + gid.x;
+    if (slot >= atomicLoad(&indirect_args[27])) {
+        return;
+    }
+    let base = atomicLoad(&indirect_args[29]);
+    raster_voxel_slot(base + slot, 2u);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -754,7 +910,10 @@ fn raster_voxels_large_stage(wg_id: vec3<u32>, lid: u32, stage: u32) {
     let max_x = large_queue[base + 3u];
     let max_y = large_queue[base + 4u];
 
-    let brick_idx = active_items[uniforms.counts.x + voxel_slot];
+    let item = active_items[uniforms.counts.x + voxel_slot];
+    let inst_id = item.x;
+    let brick_idx = item.y;
+    let inst = instances[inst_id];
     let brick = voxel_bricks[brick_idx];
 
     let bw = max_x - min_x + 1u;
@@ -764,7 +923,7 @@ fn raster_voxels_large_stage(wg_id: vec3<u32>, lid: u32, stage: u32) {
     for (var idx = lid; idx < total; idx = idx + 64u) {
         let px = min_x + (idx % bw);
         let py = min_y + (idx / bw);
-        rasterize_voxel_pixel(brick, voxel_slot, px, py, false, stage);
+        rasterize_voxel_pixel(inst, brick, voxel_slot, px, py, false, stage);
     }
 }
 
@@ -918,25 +1077,43 @@ fn shade_visbuffer(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (is_voxel) {
         let voxel_slot = item_slot;
-        let brick_idx = active_items[uniforms.counts.x + voxel_slot];
+        let item = active_items[uniforms.counts.x + voxel_slot];
+        let inst_id = item.x;
+        let brick_idx = item.y;
+        let inst = instances[inst_id];
         let brick = voxel_bricks[brick_idx];
-        prim_id = brick_idx | 0x80000000u;
-        normal = normalize(brick.mean_normal);
-        albedo = brick.mean_albedo;
-        let t_hit = ray_brick_dda(brick, uniforms.cam_eye.xyz, ray_dir);
-        if (t_hit > 0.0) {
-            world_pos = uniforms.cam_eye.xyz + ray_dir * t_hit;
+        prim_id = (brick_idx ^ (inst_id * 0x9E3779B9u)) | 0x80000000u;
+
+        let local_n_len2 = dot(brick.mean_normal, brick.mean_normal);
+        let local_n = select(vec3<f32>(0.0, 1.0, 0.0), brick.mean_normal * inverseSqrt(local_n_len2), local_n_len2 > 1e-24);
+        let wn_raw = (inst.model * vec4<f32>(local_n, 0.0)).xyz;
+        let wn_len2 = dot(wn_raw, wn_raw);
+        normal = select(vec3<f32>(0.0, 1.0, 0.0), wn_raw * inverseSqrt(wn_len2), wn_len2 > 1e-24);
+
+        albedo = brick.mean_albedo * inst.tint_and_radius.xyz;
+
+        let local_origin = (inst.inv_model * vec4<f32>(uniforms.cam_eye.xyz, 1.0)).xyz;
+        let local_dir_raw = (inst.inv_model * vec4<f32>(ray_dir, 0.0)).xyz;
+        let dir_len = length(local_dir_raw);
+        let local_dir = local_dir_raw / max(dir_len, 1e-7);
+        let t_local = ray_brick_dda(brick, local_origin, local_dir, uniforms.cam_eye.w * dir_len);
+        if (t_local > 0.0) {
+            let local_hit = local_origin + local_dir * t_local;
+            world_pos = (inst.model * vec4<f32>(local_hit, 1.0)).xyz;
         } else {
-            world_pos = brick.center;
+            world_pos = (inst.model * vec4<f32>(brick.center, 1.0)).xyz;
         }
         let occ_cnt = (brick.flags >> 8u) & 0xFFu;
         brick_occ_frac = clamp(f32(occ_cnt) / 64.0, 0.1, 1.0);
     } else {
         let tri_slot = item_slot;
-        let packed_ref = active_items[tri_slot];
+        let item = active_items[tri_slot];
+        let inst_id = item.x;
+        let packed_ref = item.y;
+        let inst = instances[inst_id];
         let cluster_id = packed_ref >> 8u;
         let local_tri = packed_ref & 0xFFu;
-        prim_id = cluster_id;
+        prim_id = cluster_id ^ (inst_id * 0x9E3779B9u);
 
         let cluster = clusters[cluster_id];
         let tri_pack = geom_data[cluster.tri_offset + local_tri];
@@ -944,8 +1121,12 @@ fn shade_visbuffer(@builtin(global_invocation_id) gid: vec3<u32>) {
         let v1 = decode_cluster_vert(cluster, (tri_pack >> 8u) & 0xFFu);
         let v2 = decode_cluster_vert(cluster, (tri_pack >> 16u) & 0xFFu);
 
-        let e1 = v1.pos - v0.pos;
-        let e2 = v2.pos - v0.pos;
+        let wp0 = (inst.model * vec4<f32>(v0.pos, 1.0)).xyz;
+        let wp1 = (inst.model * vec4<f32>(v1.pos, 1.0)).xyz;
+        let wp2 = (inst.model * vec4<f32>(v2.pos, 1.0)).xyz;
+
+        let e1 = wp1 - wp0;
+        let e2 = wp2 - wp0;
         let pvec = cross(ray_dir, e2);
         let det = dot(e1, pvec);
         var b0 = 1.0 / 3.0;
@@ -953,7 +1134,7 @@ fn shade_visbuffer(@builtin(global_invocation_id) gid: vec3<u32>) {
         var b2 = 1.0 / 3.0;
         if (abs(det) > 1e-10) {
             let inv_det = 1.0 / det;
-            let tvec = uniforms.cam_eye.xyz - v0.pos;
+            let tvec = uniforms.cam_eye.xyz - wp0;
             let u = dot(tvec, pvec) * inv_det;
             let qvec = cross(tvec, e1);
             let v = dot(ray_dir, qvec) * inv_det;
@@ -969,12 +1150,15 @@ fn shade_visbuffer(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        world_pos = b0 * v0.pos + b1 * v1.pos + b2 * v2.pos;
-        normal = normalize(b0 * v0.norm + b1 * v1.norm + b2 * v2.norm);
+        world_pos = b0 * wp0 + b1 * wp1 + b2 * wp2;
+        let local_norm = b0 * v0.norm + b1 * v1.norm + b2 * v2.norm;
+        let wn_raw = (inst.model * vec4<f32>(local_norm, 0.0)).xyz;
+        let wn_len2 = dot(wn_raw, wn_raw);
+        normal = select(vec3<f32>(0.0, 1.0, 0.0), wn_raw * inverseSqrt(wn_len2), wn_len2 > 1e-24);
         if (dot(normal, ray_dir) > 0.0 && (cluster.flags & 1u) != 0u) {
             normal = -normal;
         }
-        albedo = b0 * v0.col + b1 * v1.col + b2 * v2.col;
+        albedo = (b0 * v0.col + b1 * v1.col + b2 * v2.col) * inst.tint_and_radius.xyz;
     }
 
     let gi_rad = sample_gi_irradiance(world_pos, normal);

@@ -4,7 +4,7 @@ use gpu::reference::{
     cpu_matmul_256, cpu_prefix_sum_histogram, cpu_raster_triangles, fixed_12_triangles,
     generate_mat_pair, generate_u32_input, max_ulp_diff,
 };
-use gpu::{BackendKind, GpuDevice, shader_hashes};
+use gpu::{BackendKind, GpuDevice, all_shader_hashes, shader_hashes};
 
 fn hardware_backends() -> Vec<BackendKind> {
     let mut found = Vec::new();
@@ -86,6 +86,11 @@ fn cpu_reference_raster_known_pixels() {
 
 #[test]
 fn every_wgsl_file_validates() {
+    let all_hashes = all_shader_hashes();
+    assert_eq!(all_hashes.len(), 7);
+    for (name, h) in all_hashes {
+        assert_ne!(h, 0, "shader {name} had zero hash");
+    }
     for backend in hardware_backends() {
         let dev = GpuDevice::new(backend).unwrap();
         dev.validate_wgsl_sources().unwrap();
@@ -285,4 +290,318 @@ fn visbuffer_renders_and_partial_dirty_cluster_update_changes_pixels() {
         changed_pixels > 50,
         "expected partial dirty cluster update to visibly change rendered pixels (changed={changed_pixels})"
     );
+}
+
+#[test]
+fn visbuffer_two_pass_gpu_cut_and_dirty_refit_work() {
+    use adaptive_geom::{
+        CameraView, CutConfig, MutableClusterGrid, SourceMesh, VoxelBrickLod, VoxelGiGrid,
+    };
+    use gpu::visbuffer::{GpuVisBufferRenderer, VisDebugMode};
+
+    let terrain = SourceMesh::terrain_grid(64, 64, 96.0, 14.0);
+    let mut grid = MutableClusterGrid::with_chunks(terrain, 16, 16);
+
+    let leaf_bricks: Vec<VoxelBrickLod> = grid.dag.levels[0]
+        .cluster_ids
+        .iter()
+        .filter_map(|&cid| {
+            grid.dag.clusters[cid]
+                .voxel_brick_idx
+                .map(|bi| grid.dag.voxels[bi].clone())
+        })
+        .collect();
+    let mut gi = VoxelGiGrid::new(16, 8, 16, [-52.0, -2.0, -52.0], 6.8);
+    gi.inject_bricks(&leaf_bricks);
+    gi.propagate_sun_sky_bounce([0.45, 0.85, 0.30], [2.4, 2.25, 1.95], [0.45, 0.65, 0.95], 2);
+
+    let mut renderer = GpuVisBufferRenderer::new().expect("init GpuVisBufferRenderer");
+    assert!(renderer.last_dag_cut_stats().is_none());
+    renderer.upload_scene(&grid.dag, Some(&gi));
+
+    let width = 320;
+    let height = 240;
+    let eye = [0.0_f32, 22.0, 28.0];
+    let target = [0.0_f32, 7.0, 0.0];
+    let dx = target[0] - eye[0];
+    let dy = target[1] - eye[1];
+    let dz = target[2] - eye[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    let view = CameraView {
+        eye,
+        forward: [dx / len, dy / len, dz / len],
+        fov_y_rad: 55.0_f32.to_radians(),
+        viewport_w: width,
+        viewport_h: height,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let cfg = CutConfig {
+        target_err_px: 0.5,
+        sw_threshold_px: 8.0,
+        voxel_crossover_px: 2.0,
+        subpixel_cull_px: 0.4,
+    };
+
+    let (px_frame1, stats1) = renderer
+        .render_gpu_driven_two_pass(&view, &cfg, VisDebugMode::Shaded, width, height)
+        .expect("render_gpu_driven_two_pass frame 1");
+    assert_eq!(px_frame1.len(), (width * height * 4) as usize);
+    assert_eq!(renderer.last_dag_cut_stats(), Some(stats1));
+    assert!(
+        stats1.total_on_cut > 0,
+        "expected non-zero GPU DAG cut clusters, got {stats1:?}"
+    );
+    assert!(
+        stats1.hw_clusters + stats1.sw_clusters + stats1.voxel_bricks > 0,
+        "expected surviving routed primitives on GPU cut, got {stats1:?}"
+    );
+
+    let first_px: [u8; 4] = px_frame1[0..4].try_into().unwrap();
+    let varied1 = px_frame1
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&px| px != first_px)
+        .count();
+    assert!(
+        varied1 > (width * height / 8) as usize,
+        "expected two-pass render to draw non-empty pixels, got {varied1}"
+    );
+
+    // Second frame reuses cached Hi-Z pyramid from frame 1.
+    let (px_frame2, stats2) = renderer
+        .render_gpu_driven_two_pass(&view, &cfg, VisDebugMode::ClusterIds, width, height)
+        .expect("render_gpu_driven_two_pass frame 2");
+    assert_eq!(renderer.last_dag_cut_stats(), Some(stats2));
+    assert_ne!(px_frame1, px_frame2);
+
+    // Sculpt a pronounced peak at the center and verify two-pass reflects it immediately.
+    let mut new_positions = grid.mesh.positions.clone();
+    let mut new_normals = grid.mesh.normals.clone();
+    for (p, n) in new_positions.iter_mut().zip(new_normals.iter_mut()) {
+        let r2 = p[0] * p[0] + p[2] * p[2];
+        if r2 < 64.0 {
+            let w = (1.0 - r2 / 64.0).powi(2);
+            p[1] += 12.0 * w;
+            *n = [0.25, 0.92, 0.25];
+        }
+    }
+    let dirty_chunks = [[7, 7], [8, 7], [7, 8], [8, 8]];
+    let refit = grid.refit_dirty_chunks(&dirty_chunks, &new_positions, &new_normals);
+    assert!(refit.clusters_updated > 0);
+    let mut dirty_cluster_ids = Vec::new();
+    for &[cx, cz] in &dirty_chunks {
+        dirty_cluster_ids.extend_from_slice(grid.clusters_in_chunk(cx, cz));
+    }
+    renderer.update_dirty_clusters(&grid.dag, &dirty_cluster_ids);
+    assert!(renderer.last_partial_upload_bytes() > 0);
+
+    let (px_after, stats_after) = renderer
+        .render_gpu_driven_two_pass(&view, &cfg, VisDebugMode::Shaded, width, height)
+        .expect("render_gpu_driven_two_pass after dirty refit");
+    assert!(stats_after.total_on_cut > 0);
+    let changed_pixels = px_frame1
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(px_after.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed_pixels > 50,
+        "expected dirty cluster sync to update two-pass pixels immediately (changed={changed_pixels})"
+    );
+}
+
+#[test]
+fn visbuffer_instanced_scene_renders_multiple_instances() {
+    use adaptive_geom::{
+        BiomePropKind, CameraView, ClusterDag, CutConfig, DagScene, ParametricSolidKind,
+        SourceMesh,
+    };
+    use gpu::visbuffer::{GpuVisBufferRenderer, VisDebugMode};
+
+    let solid = SourceMesh::parametric_solid(
+        ParametricSolidKind::FilletedBracket,
+        [2.4, 2.0, 2.4],
+        0.25,
+        4,
+    )
+    .expect("parametric solid");
+    let prop = SourceMesh::biome_prop(BiomePropKind::AlpinePine, 42);
+
+    let solid_dag = ClusterDag::build(&solid);
+    let prop_dag = ClusterDag::build(&prop);
+
+    let mut scene = DagScene::new();
+    let solid_id = scene.add_mesh("bracket", solid_dag);
+    let prop_id = scene.add_mesh("pine", prop_dag);
+
+    // Place 6 rotated, scaled, and color-tinted instances sharing 2 unique DAGs.
+    scene
+        .add_instance_trs(1, solid_id, [-5.0, 0.0, 0.0], 0.25, 1.4, [0.95, 0.30, 0.25])
+        .unwrap();
+    scene
+        .add_instance_trs(2, solid_id, [0.0, 0.0, -2.0], 1.1, 1.2, [0.25, 0.85, 0.35])
+        .unwrap();
+    scene
+        .add_instance_trs(3, solid_id, [5.0, 0.0, 0.5], 2.0, 1.5, [0.25, 0.45, 0.95])
+        .unwrap();
+    scene
+        .add_instance_trs(4, prop_id, [-3.0, 0.0, 4.0], 0.5, 1.1, [0.90, 0.90, 0.40])
+        .unwrap();
+    scene
+        .add_instance_trs(5, prop_id, [3.0, 0.0, 4.0], 1.7, 1.3, [0.85, 0.55, 0.95])
+        .unwrap();
+    scene
+        .add_instance_trs(6, prop_id, [0.0, 0.0, 5.5], 2.5, 1.0, [0.95, 0.95, 0.95])
+        .unwrap();
+
+    assert!(scene.total_instanced_tri_count() > scene.unique_source_tri_count());
+
+    let mut renderer = GpuVisBufferRenderer::new().expect("init GpuVisBufferRenderer");
+    renderer.upload_instanced_scene(&scene, None);
+
+    let width = 320;
+    let height = 240;
+    let eye = [0.0_f32, 9.0, 18.0];
+    let target = [0.0_f32, 1.0, 1.0];
+    let dx = target[0] - eye[0];
+    let dy = target[1] - eye[1];
+    let dz = target[2] - eye[2];
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    let view = CameraView {
+        eye,
+        forward: [dx / len, dy / len, dz / len],
+        fov_y_rad: 55.0_f32.to_radians(),
+        viewport_w: width,
+        viewport_h: height,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let cfg = CutConfig {
+        target_err_px: 0.8,
+        sw_threshold_px: 8.0,
+        voxel_crossover_px: 1.5,
+        subpixel_cull_px: 0.4,
+    };
+
+    let (px_shaded, stats1) = renderer
+        .render_instanced_two_pass(&scene, &view, &cfg, VisDebugMode::Shaded, width, height)
+        .expect("render_instanced_two_pass Shaded");
+    assert_eq!(px_shaded.len(), (width * height * 4) as usize);
+    assert_eq!(renderer.last_dag_cut_stats(), Some(stats1));
+    assert!(
+        stats1.total_on_cut >= 6,
+        "expected cut clusters across all 6 visible instances, got {stats1:?}"
+    );
+    assert!(
+        stats1.hw_clusters + stats1.sw_clusters + stats1.voxel_bricks > 0,
+        "expected routed primitives across instanced scene, got {stats1:?}"
+    );
+
+    let first_px: [u8; 4] = px_shaded[0..4].try_into().unwrap();
+    let varied_shaded = px_shaded
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|&&px| px != first_px)
+        .count();
+    assert!(
+        varied_shaded > (width * height / 16) as usize,
+        "expected instanced scene to cover significant screen pixels, got {varied_shaded}"
+    );
+
+    // Second pass with Hi-Z active and ClusterIds debug mode.
+    let (px_ids, stats2) = renderer
+        .render_instanced_two_pass(&scene, &view, &cfg, VisDebugMode::ClusterIds, width, height)
+        .expect("render_instanced_two_pass ClusterIds");
+    assert_eq!(renderer.last_dag_cut_stats(), Some(stats2));
+    assert_ne!(px_shaded, px_ids);
+
+    // Verify voxel-brick mode also renders cleanly when zoomed far out.
+    let far_view = CameraView {
+        eye: [0.0, 90.0, 180.0],
+        forward: [0.0, -90.0 / (90.0_f32.hypot(180.0)), -180.0 / (90.0_f32.hypot(180.0))],
+        fov_y_rad: 55.0_f32.to_radians(),
+        viewport_w: width,
+        viewport_h: height,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let (px_far, stats_far) = renderer
+        .render_instanced_two_pass(&scene, &far_view, &cfg, VisDebugMode::VoxelBricks, width, height)
+        .expect("render_instanced_two_pass far VoxelBricks");
+    assert_eq!(px_far.len(), (width * height * 4) as usize);
+    assert!(stats_far.total_on_cut > 0);
+}
+
+#[test]
+fn visbuffer_single_instance_multi_mesh_does_not_render_unreferenced_mesh0() {
+    use adaptive_geom::{
+        CameraView, ClusterDag, CutConfig, DagScene, ParametricSolidKind, SourceMesh,
+    };
+    use gpu::visbuffer::{GpuVisBufferRenderer, VisDebugMode};
+
+    let mesh0 = SourceMesh::parametric_solid(
+        ParametricSolidKind::ChamferedBlock,
+        [8.0, 8.0, 8.0],
+        0.5,
+        3,
+    )
+    .expect("mesh0");
+    let mesh1 = SourceMesh::icosphere(2, 2.0);
+    let dag0 = ClusterDag::build(&mesh0);
+    let dag1 = ClusterDag::build(&mesh1);
+    let mesh1_clusters = dag1.clusters.len() as u32;
+
+    // Scene A: mesh 0 + mesh 1 registered, 1 instance referencing mesh 1 only.
+    let mut scene_multi = DagScene::new();
+    let _id0 = scene_multi.add_mesh("block0", dag0);
+    let id1 = scene_multi.add_mesh("sphere1", dag1.clone());
+    scene_multi
+        .add_instance_trs(1, id1, [0.0, 0.0, 0.0], 0.0, 1.0, [0.2, 0.6, 1.0])
+        .expect("add mesh1 instance");
+
+    // Reference Scene B: only mesh 1 registered, 1 identical instance.
+    let mut scene_ref = DagScene::new();
+    let ref_id = scene_ref.add_mesh("sphere1", dag1);
+    scene_ref
+        .add_instance_trs(1, ref_id, [0.0, 0.0, 0.0], 0.0, 1.0, [0.2, 0.6, 1.0])
+        .expect("add ref instance");
+
+    let view = CameraView {
+        eye: [0.0, 0.0, 12.0],
+        forward: [0.0, 0.0, -1.0],
+        fov_y_rad: 55.0_f32.to_radians(),
+        viewport_w: 160,
+        viewport_h: 120,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let cfg = CutConfig {
+        target_err_px: 0.05,
+        ..CutConfig::default()
+    };
+
+    let mut r_multi = GpuVisBufferRenderer::new().expect("init multi renderer");
+    r_multi.upload_instanced_scene(&scene_multi, None);
+    let (px_multi, stats_multi) = r_multi
+        .render_instanced_two_pass(&scene_multi, &view, &cfg, VisDebugMode::Shaded, 160, 120)
+        .expect("render multi");
+
+    let mut r_ref = GpuVisBufferRenderer::new().expect("init ref renderer");
+    r_ref.upload_instanced_scene(&scene_ref, None);
+    let (px_ref, stats_ref) = r_ref
+        .render_instanced_two_pass(&scene_ref, &view, &cfg, VisDebugMode::Shaded, 160, 120)
+        .expect("render ref");
+
+    assert!(
+        stats_multi.total_on_cut <= mesh1_clusters,
+        "unreferenced mesh 0 clusters evaluated spuriously: total_on_cut={} > mesh1_clusters={mesh1_clusters} (multi={stats_multi:?}, ref={stats_ref:?})",
+        stats_multi.total_on_cut
+    );
+    assert_eq!(stats_multi, stats_ref);
+    assert_eq!(px_multi, px_ref);
 }
