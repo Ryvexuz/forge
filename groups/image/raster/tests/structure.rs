@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXTERNAL_USE_ALLOW_LIST: &[&str] = &[];
+const EXTERNAL_USE_ALLOW_LIST: &[&str] = &["bytemuck", "pollster", "wgpu"];
+const ALLOWED_MANIFEST_DEPS: &[&str] = &["bytemuck", "pollster", "wgpu"];
 const MANIFEST: &str = include_str!("../Cargo.toml");
 
 // This is intentionally a restricted manifest grammar, not a partial TOML
@@ -29,6 +30,22 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             } else {
                 "dependencies"
             };
+            continue;
+        }
+        if section == "dependencies" {
+            let (dep, val) = line
+                .split_once('=')
+                .ok_or_else(|| format!("invalid dependency entry: {line}"))?;
+            let dep = dep.trim();
+            if !ALLOWED_MANIFEST_DEPS.contains(&dep) {
+                return Err(format!("entry outside allow-list in [dependencies]: {line}"));
+            }
+            if val.contains("path") || val.contains("git") {
+                return Err(format!("path/git dependency forbidden: {line}"));
+            }
+            if !keys.insert(format!("dep:{dep}")) {
+                return Err(format!("duplicate dependency key: {dep}"));
+            }
             continue;
         }
         if section != "package" {

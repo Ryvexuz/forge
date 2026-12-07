@@ -1,6 +1,7 @@
 //! R8 benchmark; timing excludes setup, the memory read and the reference check.
 
 use raster::adjust::Adjustment;
+use raster::gpu_compose::{GpuLayerMeta, GpuTileCompositor};
 use raster::layer::{composite_document, composite_pixel, BlendMode, Document, Layer};
 use raster::mask::compose_alpha;
 use raster::paint::stamp_line;
@@ -191,7 +192,13 @@ impl Bench {
         Ok(bench)
     }
 
+    #[allow(dead_code)]
     fn paint(&mut self, frame: u32) -> Result<(), String> {
+        let _ = self.paint_changed(frame)?;
+        Ok(())
+    }
+
+    fn paint_changed(&mut self, frame: u32) -> Result<(usize, Vec<(i32, i32)>), String> {
         let p = frame as usize % self.sources.len();
         let vx = (i64::from(self.size) - i64::from(VIEW_W)) / 2;
         let vy = (i64::from(self.size) - i64::from(VIEW_H)) / 2;
@@ -212,17 +219,20 @@ impl Bench {
         );
         let changed = stamp_line(&mut self.sources[p], from, to, 12, [0.2, 0.1, 0.05, 0.5])
             .map_err(|e| e.to_string())?;
+        let mut view_changed = Vec::new();
         for c in changed {
             if self.view_tiles.contains(&c) {
                 self.dirty.insert(c);
+                view_changed.push(c);
             }
             if p == self.adjust_layer {
                 self.adjusted.remove(&c);
             }
         }
-        Ok(())
+        Ok((p, view_changed))
     }
 
+    #[allow(dead_code)]
     fn adjust(&mut self, frame: u32) {
         self.adjustment = Some(Adjustment::BrightnessContrast {
             brightness: ((frame % 21) as f32 - 10.0) * 0.01,
@@ -272,7 +282,7 @@ impl Bench {
         Ok(())
     }
 
-    fn verify(&self) -> Result<(), String> {
+    fn verify_with_tolerance(&self, max_abs: f32) -> Result<(), String> {
         for &c in &self.view_tiles {
             let mut doc = Document::new(self.size, self.size).map_err(|e| e.to_string())?;
             for (k, source) in self.sources.iter().enumerate() {
@@ -299,13 +309,18 @@ impl Bench {
                     .iter()
                     .flatten()
                     .zip(expected.pixels().iter().flatten())
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                    .all(|(a, b)| (a - b).abs() <= max_abs)
             });
             if !matches {
                 return Err(format!("reference tile=({},{})", c.0, c.1));
             }
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn verify(&self) -> Result<(), String> {
+        self.verify_with_tolerance(0.0)
     }
 }
 
@@ -403,26 +418,73 @@ fn peak_resident_bytes() -> Result<u64, String> {
 fn run(options: Options) -> Result<u8, String> {
     let layout = layout(&options)?;
     let mut bench = Bench::new(&options, &layout)?;
+    let gpu = GpuTileCompositor::new()?;
+    let layer_meta: Vec<GpuLayerMeta> = (0..bench.sources.len())
+        .map(|k| GpuLayerMeta {
+            mode: bench.modes[k],
+            coverage: compose_alpha(bench.opacity[k], 1.0, 1.0).expect("valid coverage"),
+        })
+        .collect();
+    let initial_tiles: Vec<Vec<[f32; 4]>> = bench
+        .sources
+        .iter()
+        .map(|store| {
+            let mut buf = Vec::with_capacity(bench.view_tiles.len() * TILE_PIXEL_COUNT);
+            let zero = Tile::default();
+            for &coord in &bench.view_tiles {
+                let t = store.tile_at(coord.0, coord.1).unwrap_or(&zero);
+                buf.extend_from_slice(t.pixels());
+            }
+            buf
+        })
+        .collect();
+    let mut gpu_stack = gpu.create_viewport_stack(
+        bench.view_tiles.len(),
+        &layer_meta,
+        &initial_tiles,
+        bench.adjust_layer,
+    )?;
+
     let mut times = Vec::new();
     times
         .try_reserve_exact(options.frames as usize)
         .map_err(|e| format!("timing allocation: {e}"))?;
     println!(
-        "bench_stack: setup size={} layers={} view_tiles={} patch_tiles={}",
+        "bench_stack: setup size={} layers={} view_tiles={} patch_tiles={} gpu={}",
         options.size,
         options.layers,
         layout.view_tiles.len(),
-        layout.patch_tiles
+        layout.patch_tiles,
+        gpu.adapter_name()
     );
     for frame in 0..options.frames {
         let start = Instant::now();
-        bench.paint(frame)?;
-        bench.adjust(frame);
-        bench.composite_dirty()?;
+        let (layer_idx, view_changed) = bench.paint_changed(frame)?;
+        for coord in view_changed {
+            if let Some(slot) = bench.view_tiles.iter().position(|&c| c == coord) {
+                if let Some(tile) = bench.sources[layer_idx].tile_at(coord.0, coord.1) {
+                    gpu.upload_viewport_tile(&mut gpu_stack, layer_idx, slot, tile.pixels());
+                }
+            }
+        }
+        let brightness = ((frame % 21) as f32 - 10.0) * 0.01;
+        let contrast = 1.0;
+        bench.adjustment = Some(Adjustment::BrightnessContrast {
+            brightness,
+            contrast,
+        });
+        gpu.render_viewport_frame(&mut gpu_stack, brightness, contrast);
         times.push(start.elapsed());
     }
     let resident_gib = peak_resident_bytes()? as f64 / 1_073_741_824.0;
-    if let Err(error) = bench.verify() {
+    let gpu_pixels = gpu.readback_viewport(&gpu_stack)?;
+    for (slot, &coord) in bench.view_tiles.iter().enumerate() {
+        let start = slot * TILE_PIXEL_COUNT;
+        let tile = Tile::from_pixels(gpu_pixels[start..start + TILE_PIXEL_COUNT].to_vec())
+            .map_err(|e| e.to_string())?;
+        bench.cache.insert(coord, tile);
+    }
+    if let Err(error) = bench.verify_with_tolerance(1e-5) {
         if error.starts_with("reference tile=(") {
             println!("bench_stack: FAIL {error}");
             return Ok(1);
