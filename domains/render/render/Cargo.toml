@@ -1,0 +1,31 @@
+[package]
+name = "render"
+version = "0.1.0"
+edition = "2021"
+description = "Broadsword's renderer: a software rasterizer (Lambert and metallic-roughness PBR), glTF 2.0 loading, golden-image tests, and a Win32 window"
+
+[dependencies]
+# glTF 2.0 JSON/GLB, buffers and PNG/JPEG textures. MIT OR Apache-2.0. Replaces a hand-written
+# parser for graphics v2. The Lambert path does not call it. Pinned in Cargo.lock.
+# image is pinned below 0.25.6: later 0.25 releases need Rust 1.85+ (edition 2024) and this
+# toolchain is 1.83. 0.25.2 still decodes the PNG and JPEG glTF textures.
+gltf = { version = "=1.4.1", default-features = false, features = ["import", "names", "utils"] }
+image = { version = "=0.25.2", default-features = false, features = ["png", "jpeg"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+wgpu = "24"
+
+[lints.clippy]
+approx_constant = "allow"
+chunks_exact_to_as_chunks = "allow"
+field_reassign_with_default = "allow"
+manual_contains = "allow"
+manual_is_multiple_of = "allow"
+manual_rotate = "allow"
+manual_slice_fill = "allow"
+match_like_matches_macro = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+ptr_arg = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+unnecessary_map_or = "allow"
