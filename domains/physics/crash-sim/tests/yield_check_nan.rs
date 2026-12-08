@@ -218,7 +218,7 @@ fn compressive_boundary_sweep_matches_reference() {
         sim.yield_strain = vec![Some(y); sim.beams.len()];
         let f = 0.3 + 0.8 * unit(next());
         for p in sim.pos.iter_mut() {
-            *p = *p * f;
+            *p *= f;
         }
         let limit = y + YIELD_EPS;
         for i in 0..sim.beams.len() {

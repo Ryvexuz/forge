@@ -97,7 +97,7 @@ fn camera(position: Vec3, yaw: f32, pitch: f32, aspect: f32) -> Camera {
 
 /// A camera at `position` looking at `target`.
 fn look_toward(position: Vec3, target: Vec3, aspect: f32) -> Camera {
-    let f = (target - position).normalized();
+    let f = (target - position).normalize_recip();
     camera(position, f.x.atan2(-f.z), f.y.asin(), aspect)
 }
 

@@ -264,7 +264,7 @@ impl LightSpace {
         let forward = -to_light;
         // Any axis that is not nearly parallel to the light direction: so a light pointing straight down works.
         let helper = if forward.y.abs() < 0.99 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
-        let right = forward.cross(helper).normalized();
+        let right = forward.cross(helper).normalize_recip();
         let up = right.cross(forward);
         LightSpace { centre: s.focus_center, right, up, forward, inv_radius: 1.0 / s.focus_radius, size: s.map_size as f32 }
     }
@@ -442,7 +442,7 @@ fn transform_object(obj: &Object, world: &mut Vec<Vec3>, normals: &mut Vec<Vec3>
     world.clear();
     world.extend(obj.mesh.positions.iter().map(|&p| obj.model.transform_point3(p)));
     normals.clear();
-    normals.extend(obj.mesh.normals.iter().map(|&n| obj.model.transform_dir(n).normalized()));
+    normals.extend(obj.mesh.normals.iter().map(|&n| obj.model.transform_dir(n).normalize_recip()));
 }
 
 impl Renderer {
@@ -460,7 +460,7 @@ impl Renderer {
     pub fn render(&mut self, fb: &mut Framebuffer, cam: &Camera, scene: &Scene) -> Result<FrameStats, RenderError> {
         validate(scene)?;
         let (w, h) = (fb.width(), fb.height());
-        let to_light = scene.light.to_light.normalized();
+        let to_light = scene.light.to_light.normalize_recip();
         let Renderer { depth, shadow_map, world, world_normals, vertices, stats } = self;
         *stats = FrameStats::default();
         stats.triangles_submitted = scene.objects.iter().map(|o| o.mesh.triangles.len()).sum();

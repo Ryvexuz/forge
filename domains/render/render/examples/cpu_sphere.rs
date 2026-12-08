@@ -31,7 +31,7 @@ fn main() {
     let material = PbrMaterial::dielectric([200, 120, 80], 0.35);
 
     let ref_light = PbrLight {
-        to_light: Vec3::new(0.45, 0.70, 0.80).normalized(),
+        to_light: Vec3::new(0.45, 0.70, 0.80).normalize_recip(),
         color: [3.2, 3.0, 2.8],
     };
     let render_light = if corrupt_light {
@@ -79,7 +79,7 @@ fn main() {
         .expect("render_pbr");
 
     let fwd = cam.forward();
-    let right = fwd.cross(Vec3::new(0.0, 1.0, 0.0)).normalized();
+    let right = fwd.cross(Vec3::new(0.0, 1.0, 0.0)).normalize_recip();
     let up = right.cross(fwd);
     let tan_half = (cam.fov_y * 0.5).tan();
 
@@ -90,7 +90,7 @@ fn main() {
         for x in 0..width {
             let nx = (x as f32 / width as f32) * 2.0 - 1.0;
             let ny = 1.0 - (y as f32 / height as f32) * 2.0;
-            let dir = (right * (nx * cam.aspect * tan_half) + up * (ny * tan_half) + fwd).normalized();
+            let dir = (right * (nx * cam.aspect * tan_half) + up * (ny * tan_half) + fwd).normalize_recip();
             let b = cam.position.dot(dir);
             let c = cam.position.dot(cam.position) - 1.0;
             let disc = b * b - c;
@@ -102,8 +102,8 @@ fn main() {
                 continue;
             }
             let hit = cam.position + dir * t;
-            let n = hit.normalized();
-            let v = (cam.position - hit).normalized();
+            let n = hit.normalize_recip();
+            let v = (cam.position - hit).normalize_recip();
             let expected = encode_srgb(
                 shade(n, v, [0.0, 0.0], &material, &ref_light, 1.0, &image),
                 scene.exposure,

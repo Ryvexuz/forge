@@ -173,7 +173,7 @@ fn load_primitive(
     }
     let mut mesh = Mesh::default();
     mesh.positions = positions.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
-    mesh.normals = normals.into_iter().map(|v| Vec3::new(v[0], v[1], v[2]).normalized()).collect();
+    mesh.normals = normals.into_iter().map(|v| Vec3::new(v[0], v[1], v[2]).normalize_recip()).collect();
     mesh.uvs = uvs;
     mesh.triangles = indices.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
     let material = load_material(&prim.material(), images)?;

@@ -334,7 +334,7 @@ fn golden_shaded_sphere_brightness_follows_n_dot_l() {
     sphere.validate().unwrap();
     let centre = [0.0, 0.0, -2.6];
     let model = Mat4::translation(Vec3::new(0.0, 0.0, -2.6));
-    let to_light = Vec3::new(0.5, 0.6, 0.62).normalized();
+    let to_light = Vec3::new(0.5, 0.6, 0.62).normalize_recip();
     let light = Light { to_light, ambient: 0.2, diffuse: 0.8 };
     let obj = Object { mesh: &sphere, model, color: 0x00C8_C8C8, casts_shadow: false };
     let (fb, _) = render_scene(w, h, &cam, &[obj], light, None, 0x0010_1018);
@@ -390,7 +390,7 @@ fn a_mesh_without_normals_is_shaded_flat_per_face() {
     // The fixture cube, with its normals thrown away: every face must still be lit by its own normal.
     let mut cube = Mesh::from_obj(include_str!("fixtures/cube.obj")).unwrap();
     cube.normals.clear();
-    let to_light = Vec3::new(0.3, 0.8, 0.5).normalized();
+    let to_light = Vec3::new(0.3, 0.8, 0.5).normalize_recip();
     let light = Light { to_light, ambient: 0.25, diffuse: 0.75 };
     let (fb, _) = render_scene(w, h, &cam, &[object(&cube, 0x00C0_C0C0)], light, None, 0x0010_1018);
     let rc = RefCamera::new(&cam, w, h);

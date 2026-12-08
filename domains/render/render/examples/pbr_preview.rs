@@ -57,7 +57,7 @@ fn write(dir: &PathBuf, name: &str, fb: &Framebuffer) {
 
 fn car_camera(width: usize, height: usize) -> Camera {
     let position = Vec3::new(-4.6, 2.6, 5.4);
-    let f = (Vec3::new(0.0, 0.5, 0.0) - position).normalized();
+    let f = (Vec3::new(0.0, 0.5, 0.0) - position).normalize_recip();
     Camera {
         position,
         yaw: f.x.atan2(-f.z),
@@ -179,7 +179,7 @@ fn sphere_grid() -> Framebuffer {
     };
     let mut fb = Framebuffer::new(520, 320).unwrap();
     let eye = Vec3::new(0.0, 0.2, 7.2);
-    let f = (Vec3::new(0.0, 0.0, 0.0) - eye).normalized();
+    let f = (Vec3::new(0.0, 0.0, 0.0) - eye).normalize_recip();
     let cam = Camera {
         position: eye,
         yaw: f.x.atan2(-f.z),
@@ -208,7 +208,7 @@ fn shadows() -> (Framebuffer, Framebuffer) {
     push_quad(&mut box_mesh, Vec3::new(0.0, 0.5, 0.5), z, y, x);
     push_quad(&mut box_mesh, Vec3::new(0.0, 0.5, -0.5), -z, x, y);
     let eye = Vec3::new(2.6, 2.0, 3.4);
-    let f = (Vec3::new(0.0, 0.3, 0.0) - eye).normalized();
+    let f = (Vec3::new(0.0, 0.3, 0.0) - eye).normalize_recip();
     let cam = Camera {
         position: eye,
         yaw: f.x.atan2(-f.z),

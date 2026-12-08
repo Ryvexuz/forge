@@ -124,7 +124,7 @@ fn inflate_follows_the_outward_corner_normal_and_undo_restores_the_bytes() {
         &stroke(corner, 0.5, Brush::Inflate { distance: 0.1 }, false),
     )
     .unwrap();
-    let normal = Vec3::new(1.0, 1.0, 1.0).normalized().unwrap();
+    let normal = Vec3::new(1.0, 1.0, 1.0).try_normalize_scaled().unwrap();
     let expected = corner + normal * 0.1;
     assert_eq!(ed.mesh().pos[7], expected);
     for (i, &r) in rest.iter().enumerate().take(7) {

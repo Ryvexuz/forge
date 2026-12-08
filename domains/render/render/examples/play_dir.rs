@@ -66,7 +66,7 @@ fn parse_args() -> Result<Args, String> {
 fn camera(width: usize, height: usize) -> Camera {
     let position = Vec3::new(4.0, 2.0, 6.0);
     let target = Vec3::new(0.0, 0.0, 0.0);
-    let f = (target - position).normalized();
+    let f = (target - position).normalize_recip();
     Camera {
         position,
         yaw: f.x.atan2(-f.z),

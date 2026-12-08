@@ -73,7 +73,7 @@ fn sim_fragments_sum_to_the_group_mass_and_match_across_runs() {
         assert!(cell.inertia.iter().all(|v| v.is_finite()));
         com += cell.center * cell.mass;
     }
-    com = com * (1.0 / mass);
+    com *= 1.0 / mass;
     let mut lo = a.pos[0];
     let mut hi = a.pos[0];
     for p in &a.pos {

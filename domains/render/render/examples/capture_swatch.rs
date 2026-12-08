@@ -78,7 +78,7 @@ fn main() {
         turn_speed: 0.0,
     };
     let light = PbrLight {
-        to_light: Vec3::new(0.35, 0.65, 1.0).normalized(),
+        to_light: Vec3::new(0.35, 0.65, 1.0).normalize_recip(),
         color: [3.0, 3.0, 3.0],
     };
     let image = ImageLight::constant([0.18, 0.18, 0.18]);

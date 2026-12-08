@@ -70,7 +70,7 @@ pub(super) fn seams_from_body(
 ) -> Result<Vec<Seam>, String> {
     let mut out = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
-        let Some(normal) = line.normal.normalized() else {
+        let Some(normal) = line.normal.try_normalize_scaled() else {
             return Err(format!("seam {i} has a normal that is not a direction"));
         };
         let mut side = vec![0u8; pos.len()];
@@ -242,8 +242,8 @@ fn roll_angle(sim: &Sim, s0: Vec3, side: &[u8]) -> Option<f64> {
     let (_, com_a, _) = side_velocity(sim, side, 0)?;
     let (_, com_b, _) = side_velocity(sim, side, 1)?;
     let live = com_a - com_b;
-    let a = s0.normalized()?;
-    let b = live.normalized()?;
+    let a = s0.try_normalize_scaled()?;
+    let b = live.try_normalize_scaled()?;
     let sin = a.cross(b).length();
     let cos = a.dot(b).clamp(-1.0, 1.0);
     let angle = sin.atan2(cos);

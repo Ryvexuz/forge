@@ -271,7 +271,7 @@ fn apply_beam_forces(pos: &[Vec3], vel: &mut [Vec3], beams: &[Beam], mass: &[f64
         let ma = mass.get(bm.a).copied().unwrap_or(1.0).max(1.0e-6);
         let mb = mass.get(bm.b).copied().unwrap_or(1.0).max(1.0e-6);
         vel[bm.a] += dir * (mag * h / ma);
-        vel[bm.b] = vel[bm.b] - dir * (mag * h / mb);
+        vel[bm.b] -= dir * (mag * h / mb);
     }
 }
 

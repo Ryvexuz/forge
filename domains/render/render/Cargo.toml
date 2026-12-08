@@ -5,6 +5,7 @@ edition = "2021"
 description = "Broadsword's renderer: a software rasterizer (Lambert and metallic-roughness PBR), glTF 2.0 loading, golden-image tests, and a Win32 window"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 # glTF 2.0 JSON/GLB, buffers and PNG/JPEG textures. MIT OR Apache-2.0. Replaces a hand-written
 # parser for graphics v2. The Lambert path does not call it. Pinned in Cargo.lock.
 # image is pinned below 0.25.6: later 0.25 releases need Rust 1.85+ (edition 2024) and this

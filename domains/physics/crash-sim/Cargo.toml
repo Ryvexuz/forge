@@ -6,6 +6,7 @@ description = "Starter crash sim: a node-beam cube that falls and bounces, headl
 default-run = "crash-sim"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 # Rapier (Apache-2.0) is the deformable solver: soft-body edges, plasticity, and
 # Coulomb contact through Parry. The legacy symplectic Euler path stays the default.
 rapier3d = "0.36.1"

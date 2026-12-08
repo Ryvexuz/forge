@@ -61,7 +61,7 @@ pub fn camera(position: render::Vec3, yaw: f32, pitch: f32, w: usize, h: usize) 
 
 /// A camera at `position` looking at `target`.
 pub fn look_at(position: render::Vec3, target: render::Vec3, w: usize, h: usize) -> Camera {
-    let f = (target - position).normalized();
+    let f = (target - position).normalize_recip();
     camera(position, f.x.atan2(-f.z), f.y.asin(), w, h)
 }
 

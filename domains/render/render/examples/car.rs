@@ -64,7 +64,7 @@ fn fail(msg: &str, code: i32) -> ! {
 /// Looks at the car from the front-left and above.
 fn start_camera(aspect: f32) -> Camera {
     let position = Vec3::new(-4.6, 2.6, 5.4);
-    let f = (Vec3::new(0.0, 0.5, 0.0) - position).normalized();
+    let f = (Vec3::new(0.0, 0.5, 0.0) - position).normalize_recip();
     Camera {
         position,
         yaw: f.x.atan2(-f.z),

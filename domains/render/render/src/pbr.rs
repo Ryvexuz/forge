@@ -128,7 +128,7 @@ pub struct Hemisphere {
 impl Hemisphere {
     /// Radiance arriving as diffuse irradiance / π for a surface with normal `n`.
     pub fn radiance(&self, n: Vec3) -> [f32; 3] {
-        let up = self.up.normalized();
+        let up = self.up.normalize_recip();
         let w = (n.dot(up) * 0.5 + 0.5).clamp(0.0, 1.0);
         [
             self.ground[0] + (self.sky[0] - self.ground[0]) * w,
@@ -213,8 +213,8 @@ pub struct PbrScene<'a> {
 /// Outgoing linear radiance at one point. `visibility` is 0 in shadow and 1 in light.
 pub fn shade(n: Vec3, v: Vec3, uv: [f32; 2], material: &PbrMaterial, light: &PbrLight, visibility: f32, image: &ImageLight) -> [f32; 3] {
     let (base, _alpha, metallic, roughness) = material.sample(uv);
-    let mut n = n.normalized();
-    let v = v.normalized();
+    let mut n = n.normalize_recip();
+    let v = v.normalize_recip();
     if n.dot(n) == 0.0 || v.dot(v) == 0.0 {
         return material.emissive;
     }
@@ -225,7 +225,7 @@ pub fn shade(n: Vec3, v: Vec3, uv: [f32; 2], material: &PbrMaterial, light: &Pbr
     let f0 = f0_of(base, metallic);
     let c_diff = c_diff_of(base, metallic);
     let mut color = material.emissive;
-    let l = light.to_light.normalized();
+    let l = light.to_light.normalize_recip();
     let n_dot_l = n.dot(l);
     if n_dot_l > 0.0 && l.dot(l) > 0.0 {
         let f = brdf::eval(n, v, l, base, metallic, roughness);
@@ -258,7 +258,7 @@ impl Renderer {
             AntiAlias::Ssaa2 => 2,
         };
         let (rw, rh) = (w * scale, h * scale);
-        let to_light = scene.light.to_light.normalized();
+        let to_light = scene.light.to_light.normalize_recip();
         self.stats = FrameStats::default();
         self.stats.triangles_submitted = scene.objects.iter().map(|o| o.mesh.triangles.len()).sum();
 
@@ -352,7 +352,7 @@ impl Renderer {
         if width == 0 || height == 0 || width.checked_mul(height).is_none() {
             return Err(RenderError::Unsupported(format!("image size {width}x{height} is invalid")));
         }
-        let to_light = scene.light.to_light.normalized();
+        let to_light = scene.light.to_light.normalize_recip();
         self.stats = FrameStats::default();
         self.stats.triangles_submitted = scene.objects.iter().map(|o| o.mesh.triangles.len()).sum();
         let started = std::time::Instant::now();
@@ -444,7 +444,7 @@ fn draw_object(
     jitter: [f32; 2],
 ) {
     let world: Vec<Vec3> = obj.mesh.positions.iter().map(|&p| obj.model.transform_point3(p)).collect();
-    let normals: Vec<Vec3> = obj.mesh.normals.iter().map(|&n| obj.model.transform_dir(n).normalized()).collect();
+    let normals: Vec<Vec3> = obj.mesh.normals.iter().map(|&n| obj.model.transform_dir(n).normalize_recip()).collect();
     let smooth = !normals.is_empty();
     let has_uv = obj.mesh.uvs.len() == world.len();
     let sides = if obj.material.double_sided { Sides::Both } else { Sides::FrontOnly };

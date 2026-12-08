@@ -520,7 +520,7 @@ impl GpuPbrRenderer {
         nocull_pipeline: &wgpu::RenderPipeline,
     ) {
         let (env_view, lut_view) = self.ensure_ibl_views(scene);
-        let to_light = scene.light.to_light.normalized();
+        let to_light = scene.light.to_light.normalize_recip();
         let light_space = scene.shadow.as_ref().map(|s| LightSpace::new(s, to_light));
         let (z_min, z_max) = shadow_z_bounds(scene, light_space.as_ref());
 
@@ -1164,7 +1164,7 @@ fn build_frame_uniform(
     z_max: f32,
 ) -> FrameUniform {
     let vp = camera.view_proj();
-    let hemi_up = scene.image.hemisphere.up.normalized();
+    let hemi_up = scene.image.hemisphere.up.normalize_recip();
     let env_const = scene.image.env.constant_color();
     let env_is_const = if env_const.is_some() { 1.0 } else { 0.0 };
     let env_c = env_const.unwrap_or([0.0, 0.0, 0.0]);

@@ -216,7 +216,7 @@ fn face_fan(pts: &[Vec3], on: &[usize], outward: Vec3) -> Vec<[usize; 3]> {
     if on.len() < 3 {
         return Vec::new();
     }
-    let Some(normal) = outward.normalized() else {
+    let Some(normal) = outward.try_normalize_scaled() else {
         return Vec::new();
     };
     let tangent = if normal.x.abs() <= normal.y.abs() && normal.x.abs() <= normal.z.abs() {
@@ -358,7 +358,7 @@ fn the_wide_wall_partitions_at_every_halved_step_through_1024() {
             );
             com += cell.center * cell.volume;
         }
-        com = com * (1.0 / volume);
+        com *= 1.0 / volume;
         assert!(
             (com - hull_c).length() < 1e-6,
             "h = {h} com {:?} vs {:?}",

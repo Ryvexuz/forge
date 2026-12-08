@@ -168,7 +168,7 @@ fn wheel_rows(sim: &Sim, car: &Car) -> Vec<WheelRow> {
         .iter()
         .map(|w| {
             let axle = wheel_axle(car, w.p.steerable);
-            let roll = axle.cross(n).normalized().unwrap_or(car.frame.forward);
+            let roll = axle.cross(n).try_normalize_scaled().unwrap_or(car.frame.forward);
             let lat = n.cross(roll);
             let vt = in_plane(w.vel, n);
             let (vx, vy) = (vt.dot(roll), vt.dot(lat));
@@ -205,7 +205,7 @@ fn wheel_rows(sim: &Sim, car: &Car) -> Vec<WheelRow> {
 
 fn heading(car: &Car, n: Vec3) -> (f64, Vec3, Vec3) {
     let f = in_plane(car.frame.forward, n)
-        .normalized()
+        .try_normalize_scaled()
         .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
     let right = f.cross(n);
     (f.z.atan2(f.x), f, right)

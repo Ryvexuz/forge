@@ -68,7 +68,7 @@ pub fn eval(n: Vec3, v: Vec3, l: Vec3, base: [f32; 3], metallic: f32, roughness:
     if n_dot_l <= 0.0 || n_dot_v <= 0.0 {
         return [0.0; 3];
     }
-    let h = (l + v).normalized();
+    let h = (l + v).normalize_recip();
     if h.x == 0.0 && h.y == 0.0 && h.z == 0.0 {
         return [0.0; 3];
     }

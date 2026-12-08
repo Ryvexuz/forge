@@ -97,11 +97,11 @@ impl Camera {
 
     fn basis(&self) -> Result<(Vec3, Vec3, Vec3), String> {
         let forward = (self.target - self.eye)
-            .normalized()
+            .try_normalize_scaled()
             .ok_or("the camera eye and target are the same point")?;
         let right = forward
             .cross(self.up)
-            .normalized()
+            .try_normalize_scaled()
             .ok_or("the camera up axis is parallel to the view")?;
         let up = right.cross(forward);
         Ok((right, up, forward))

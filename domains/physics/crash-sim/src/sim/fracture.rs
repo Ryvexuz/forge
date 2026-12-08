@@ -401,7 +401,7 @@ pub(in crate::sim) fn cut_hit(sim: &Sim, cut: &Cut, a: usize, b: usize) -> Optio
     }
     let separation = on_beam - on_blade;
     let normal = if separation.dot(separation).sqrt() > CUT_TOUCH {
-        separation.normalized()?
+        separation.try_normalize_scaled()?
     } else {
         fallback_normal(cut.p1 - cut.p0)?
     };
@@ -415,12 +415,12 @@ pub(in crate::sim) fn cut_hit(sim: &Sim, cut: &Cut, a: usize, b: usize) -> Optio
 }
 
 fn fallback_normal(blade: Vec3) -> Option<Vec3> {
-    let axis = blade.normalized()?;
+    let axis = blade.try_normalize_scaled()?;
     let mut n = axis.cross(Vec3::new(0.0, 1.0, 0.0));
     if n.dot(n) < 1e-24 {
         n = axis.cross(Vec3::new(1.0, 0.0, 0.0));
     }
-    n.normalized()
+    n.try_normalize_scaled()
 }
 
 /// Closest points on two segments and the squared distance. None when a

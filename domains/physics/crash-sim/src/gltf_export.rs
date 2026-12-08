@@ -659,7 +659,7 @@ fn node_at(positions: &[Vec3], i: u32) -> Result<Vec3, String> {
 }
 
 fn unit_normal(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec3> {
-    (b - a).cross(c - a).normalized()
+    (b - a).cross(c - a).try_normalize_scaled()
 }
 
 fn f32_vec(p: Vec3) -> Result<[f32; 3], String> {
@@ -672,7 +672,7 @@ fn f32_vec(p: Vec3) -> Result<[f32; 3], String> {
 }
 
 fn prism(a: Vec3, b: Vec3, radius: f64) -> Result<[[Vec3; 3]; 8], String> {
-    let dir = (b - a).normalized().ok_or("has zero length")?;
+    let dir = (b - a).try_normalize_scaled().ok_or("has zero length")?;
     let axis = if dir.x.abs() <= dir.y.abs() && dir.x.abs() <= dir.z.abs() {
         Vec3::new(1.0, 0.0, 0.0)
     } else if dir.y.abs() <= dir.z.abs() {
@@ -680,7 +680,7 @@ fn prism(a: Vec3, b: Vec3, radius: f64) -> Result<[[Vec3; 3]; 8], String> {
     } else {
         Vec3::new(0.0, 0.0, 1.0)
     };
-    let u = dir.cross(axis).normalized().ok_or("has no cross section")?;
+    let u = dir.cross(axis).try_normalize_scaled().ok_or("has no cross section")?;
     let v = dir.cross(u);
     let s = 3.0_f64.sqrt() * 0.5;
     let p0 = u * radius;

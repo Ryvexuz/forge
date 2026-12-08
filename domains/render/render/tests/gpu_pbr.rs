@@ -81,7 +81,7 @@ fn gpu_sphere_matches_cpu_within_tolerance() {
     let scene = PbrScene {
         objects: &objects,
         light: PbrLight {
-            to_light: Vec3::new(0.45, 0.70, 0.80).normalized(),
+            to_light: Vec3::new(0.45, 0.70, 0.80).normalize_recip(),
             color: [3.2, 3.0, 2.8],
         },
         shadow: None,
@@ -131,7 +131,7 @@ fn gpu_sphere_matches_cpu_within_tolerance() {
 fn gpu_khronos_box_and_spheres_match_cpu_within_tolerance() {
     let gpu = GpuPbrRenderer::new().expect("GpuPbrRenderer::new");
     let light = PbrLight {
-        to_light: Vec3::new(0.35, 0.55, 0.85).normalized(),
+        to_light: Vec3::new(0.35, 0.55, 0.85).normalize_recip(),
         color: [3.2, 3.1, 3.0],
     };
     let image = ImageLight::procedural();
@@ -309,7 +309,7 @@ fn gpu_pbr_negative_control_detects_fault() {
     let scene_ok = PbrScene {
         objects: &objects_ok,
         light: PbrLight {
-            to_light: Vec3::new(0.4, 0.6, 0.8).normalized(),
+            to_light: Vec3::new(0.4, 0.6, 0.8).normalize_recip(),
             color: [3.0, 3.0, 3.0],
         },
         shadow: None,
@@ -322,7 +322,7 @@ fn gpu_pbr_negative_control_detects_fault() {
     let scene_fault = PbrScene {
         objects: &objects_fault,
         light: PbrLight {
-            to_light: Vec3::new(-0.4, -0.6, -0.8).normalized(),
+            to_light: Vec3::new(-0.4, -0.6, -0.8).normalize_recip(),
             color: [0.0, 0.0, 0.0],
         },
         shadow: None,

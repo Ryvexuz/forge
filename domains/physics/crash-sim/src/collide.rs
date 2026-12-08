@@ -50,14 +50,10 @@ impl Plane {
                 point.x, point.y, point.z, crate::solver_m5::MAX_COORD_M
             ));
         }
-        // f64::max skips a NaN, so finiteness is checked on every component first.
-        let m = normal.x.abs().max(normal.y.abs()).max(normal.z.abs());
-        if !(finite(normal) && m > 0.0) {
+        let Some(normal_unit) = normal.try_normalize_scaled() else {
             return Err(format!("plane normal ({}, {}, {}) is zero or not finite", normal.x, normal.y, normal.z));
-        }
-        let s = Vec3::new(normal.x / m, normal.y / m, normal.z / m);
-        let len = s.length();
-        Ok(Plane { point, normal: s * (1.0 / len) })
+        };
+        Ok(Plane { point, normal: normal_unit })
     }
 
     /// The collider of a `plane` line of a `.bsn` file.
