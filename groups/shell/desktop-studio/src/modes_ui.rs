@@ -63,6 +63,7 @@ pub enum ModeUiAction {
     DevJumpError,
     DevRunCheck,
     DevRunTest,
+    DevRunClippy,
     DevToggleEdit,
     DevToggleLog,
     DevCursorUp,
@@ -158,13 +159,14 @@ pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
 pub const DEV_JMP_ERR_BTN: UiRect = UiRect::new(210, 166, 40, 20);
 pub const DEV_FILE_PREV_BTN: UiRect = UiRect::new(254, 166, 26, 20);
 pub const DEV_FILE_NEXT_BTN: UiRect = UiRect::new(284, 166, 26, 20);
-pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 38, 20);
-pub const DEV_RUN_TEST_BTN: UiRect = UiRect::new(74, 190, 42, 20);
-pub const DEV_EDIT_BTN: UiRect = UiRect::new(120, 190, 44, 20);
-pub const DEV_SAVE_BTN: UiRect = UiRect::new(168, 190, 44, 20);
-pub const DEV_LOG_BTN: UiRect = UiRect::new(216, 190, 38, 20);
-pub const DEV_LINE_UP_BTN: UiRect = UiRect::new(258, 190, 24, 20);
-pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(286, 190, 24, 20);
+pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 32, 20);
+pub const DEV_RUN_TEST_BTN: UiRect = UiRect::new(67, 190, 36, 20);
+pub const DEV_RUN_CLIPPY_BTN: UiRect = UiRect::new(106, 190, 34, 20);
+pub const DEV_EDIT_BTN: UiRect = UiRect::new(143, 190, 38, 20);
+pub const DEV_SAVE_BTN: UiRect = UiRect::new(184, 190, 38, 20);
+pub const DEV_LOG_BTN: UiRect = UiRect::new(225, 190, 32, 20);
+pub const DEV_LINE_UP_BTN: UiRect = UiRect::new(261, 190, 22, 20);
+pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(287, 190, 23, 20);
 
 // Audio rects
 pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
@@ -328,6 +330,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::DevRunCheck)
             } else if DEV_RUN_TEST_BTN.contains(x, y) {
                 Some(ModeUiAction::DevRunTest)
+            } else if DEV_RUN_CLIPPY_BTN.contains(x, y) {
+                Some(ModeUiAction::DevRunClippy)
             } else if DEV_EDIT_BTN.contains(x, y) {
                 Some(ModeUiAction::DevToggleEdit)
             } else if DEV_SAVE_BTN.contains(x, y) {
@@ -735,6 +739,7 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
 
     draw_button(fb, DEV_RUN_CHECK_BTN, "CHK", accent, false);
     draw_button(fb, DEV_RUN_TEST_BTN, "TEST", accent, false);
+    draw_button(fb, DEV_RUN_CLIPPY_BTN, "CLIP", accent, false);
     draw_button(
         fb,
         DEV_EDIT_BTN,
@@ -794,6 +799,8 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     } else if dev.preview_lines.is_empty() {
         fb.draw_text(40, 224, 1, "Press [SCAN] to browse forge", rgb(156, 170, 194));
     } else {
+        // Line-number gutter divider inside code view
+        fb.fill_rect(57, 215, 1, 102, rgb(42, 52, 70));
         let win_start = dev.cursor_line.saturating_sub(6);
         for (i, line) in dev.preview_lines.iter().take(9).enumerate() {
             let abs_line = win_start + i;
@@ -812,12 +819,26 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
             } else {
                 format!("{prefix}{:>2} {line}", abs_line + 1)
             };
+            let trimmed = line.trim_start();
             let col = if is_cur && dev.editing {
                 rgb(252, 222, 138)
             } else if is_cur {
                 rgb(232, 244, 255)
+            } else if trimmed.starts_with("//") {
+                rgb(122, 168, 134)
+            } else if trimmed.starts_with('#') {
+                rgb(228, 178, 108)
+            } else if trimmed.starts_with("pub ")
+                || trimmed.starts_with("fn ")
+                || trimmed.starts_with("struct ")
+                || trimmed.starts_with("enum ")
+                || trimmed.starts_with("impl ")
+                || trimmed.starts_with("use ")
+                || trimmed.starts_with("mod ")
+            {
+                rgb(132, 210, 244)
             } else {
-                rgb(186, 212, 196)
+                rgb(192, 206, 224)
             };
             fb.draw_text(36, ly, 1, &truncate(&rendered_line, 44), col);
         }

@@ -1335,3 +1335,121 @@ fn wave_f_live_timeline_biome_switcher_and_stereo_audio_end_to_end() {
     assert_eq!(u16::from_le_bytes(wav_rec.payload[22..24].try_into().unwrap()), 2);
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn wave_g_pen_pressure_latency_stereo_audio_dev_clippy_and_biome_handoff() {
+    use desktop_studio::modes_ui::{DEV_RUN_CLIPPY_BTN, ModeUiAction, hit_test_mode_ui, resolve_scratch_file};
+    use desktop_studio::synthesize_pie_chime_stereo_pcm16;
+    use live_link::level::{LevelBiome, PlayableLevel};
+    use studio_shell::StudioId;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+
+    // 1. Stylus PenPressure event modulates paint stroke & terrain sculpt strength
+    app.handle_event(HostEvent::PenPressure {
+        pressure: 0.20,
+        tilt_x: 12,
+        tilt_y: -6,
+        is_pen: true,
+    })
+    .unwrap();
+    assert!(app.pen_active);
+    assert!((app.pen_pressure - 0.20).abs() < 1e-4);
+
+    let pre_pixels = app.workspace.interactive.paint.pixels.clone();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.5, v: 0.5 })
+        .unwrap();
+    let changed_light = app
+        .workspace
+        .interactive
+        .paint
+        .pixels
+        .iter()
+        .zip(pre_pixels.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+
+    app.workspace.interactive.paint.undo();
+    app.handle_event(HostEvent::PenPressure {
+        pressure: 1.0,
+        tilt_x: 0,
+        tilt_y: 0,
+        is_pen: false,
+    })
+    .unwrap();
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.5, v: 0.5 })
+        .unwrap();
+    let changed_heavy = app
+        .workspace
+        .interactive
+        .paint
+        .pixels
+        .iter()
+        .zip(pre_pixels.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed_heavy > changed_light);
+
+    // Sculpt brush modulation at low vs high pressure
+    app.handle_event(HostEvent::PenPressure {
+        pressure: 0.25,
+        tilt_x: 0,
+        tilt_y: 0,
+        is_pen: true,
+    })
+    .unwrap();
+    assert!(app.apply_sculpt_brush(0.5, 0.5, true));
+    let low_stamp = app.sculpt_stamps.last().unwrap().delta_y;
+    app.handle_event(HostEvent::PenPressure {
+        pressure: 1.0,
+        tilt_x: 0,
+        tilt_y: 0,
+        is_pen: false,
+    })
+    .unwrap();
+    assert!(app.apply_sculpt_brush(0.5, 0.5, true));
+    let high_stamp = app.sculpt_stamps.last().unwrap().delta_y;
+    assert!(high_stamp > low_stamp * 1.5);
+
+    // 2. Latency telemetry + stereo PIE chimes + step playback PCM
+    app.record_input_latency_ms(2.4);
+    app.record_input_latency_ms(5.1);
+    assert_eq!(app.input_latency_samples, 2);
+    assert!((app.last_input_latency_ms - 5.1).abs() < 1e-4);
+    assert!((app.max_input_latency_ms - 5.1).abs() < 1e-4);
+
+    let chime = synthesize_pie_chime_stereo_pcm16(2, 22_050);
+    assert!(chime.len() > 2000 && chime.len().is_multiple_of(2));
+    assert!(chime.iter().any(|&s| s != 0));
+
+    // 3. DevSelfHost DEV_RUN_CLIPPY_BTN hit-testing & syntax-tinted gutter frame render
+    app.select_studio(StudioId::DevSelfHost);
+    let act_clippy = hit_test_mode_ui(
+        StudioId::DevSelfHost,
+        DEV_RUN_CLIPPY_BTN.x + 8,
+        DEV_RUN_CLIPPY_BTN.y + 8,
+        false,
+    )
+    .expect("hit DEV_RUN_CLIPPY_BTN");
+    assert_eq!(act_clippy, ModeUiAction::DevRunClippy);
+    app.workspace.interactive.dev.preview_lines = vec![
+        "// comment highlight".to_string(),
+        "#[derive(Debug)]".to_string(),
+        "pub fn demo() {}".to_string(),
+        "    let x = 1;".to_string(),
+    ];
+    assert_ne!(app.step_and_render().unwrap(), 0);
+
+    // 4. All 3 biomes round-trip through export_level_to_path
+    for expected in [LevelBiome::Forest, LevelBiome::Volcanic, LevelBiome::Alpine] {
+        let got = app.cycle_biome();
+        assert_eq!(got, expected);
+        let p = resolve_scratch_file(&format!("wave_g_{}.bslevel", expected.as_str()));
+        app.export_level_to_path(&p).unwrap();
+        let loaded = PlayableLevel::load_from_path(&p).unwrap();
+        assert_eq!(loaded.biome, expected);
+        let _ = std::fs::remove_file(&p);
+    }
+    assert_eq!(app.workspace.context.core_copies, 0);
+}

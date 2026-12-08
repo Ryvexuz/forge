@@ -153,6 +153,11 @@ pub struct DesktopStudioApp {
     pub hero_anim_phase: f32,
     pub hero_mesh_active: bool,
     pub sun_angle_idx: usize,
+    pub pen_pressure: f32,
+    pub pen_active: bool,
+    pub last_input_latency_ms: f32,
+    pub max_input_latency_ms: f32,
+    pub input_latency_samples: u64,
     pub timeline_view: TimelineView,
     timeline_undo: UndoStack,
     timeline_undo_depth: usize,
@@ -267,6 +272,11 @@ impl DesktopStudioApp {
             hero_anim_phase: 0.0,
             hero_mesh_active: false,
             sun_angle_idx: 0,
+            pen_pressure: 1.0,
+            pen_active: false,
+            last_input_latency_ms: 0.0,
+            max_input_latency_ms: 0.0,
+            input_latency_samples: 0,
             timeline_view: TimelineView::new(
                 build_studio_timeline(),
                 20,
@@ -317,6 +327,14 @@ impl DesktopStudioApp {
             .as_ref()
             .map(|v| v.adapter_name())
             .unwrap_or("CPU Software Fallback")
+    }
+
+    pub fn record_input_latency_ms(&mut self, ms: f32) {
+        if ms.is_finite() && ms >= 0.0 {
+            self.last_input_latency_ms = ms;
+            self.max_input_latency_ms = self.max_input_latency_ms.max(ms);
+            self.input_latency_samples += 1;
+        }
     }
 
     pub fn camera_distance(&self) -> f32 {
@@ -417,8 +435,12 @@ impl DesktopStudioApp {
             None
         };
 
+        let mut effective_brush = self.brush;
+        let pressure_scale = (0.25 + 0.75 * self.pen_pressure.clamp(0.05, 1.0)).clamp(0.25, 1.0);
+        effective_brush.strength = self.brush.strength * pressure_scale;
+
         let Some(res) = apply_brush_at_world(
-            self.brush,
+            effective_brush,
             hx,
             hz,
             raise,
@@ -1400,7 +1422,7 @@ impl DesktopStudioApp {
         let wav_path = parent.join(format!("_bs_tmp_{pid}.wav"));
 
         let res = (|| -> Result<usize, String> {
-            let wav = self.workspace.interactive.audio.synthesize_wav();
+            let wav = self.workspace.interactive.audio.synthesize_stereo_wav();
             std::fs::write(&wav_path, &wav)
                 .map_err(|e| format!("failed to write temp wav {}: {e}", wav_path.display()))?;
 
@@ -1586,7 +1608,10 @@ impl DesktopStudioApp {
             ModeUiAction::ImagePaintStart { u, v } => {
                 self.workspace.switch_mode(StudioMode::Paint);
                 self.workspace.interactive.paint.begin_stroke();
-                self.workspace.interactive.paint.paint_dab(u, v);
+                self.workspace
+                    .interactive
+                    .paint
+                    .paint_dab_with_pressure(u, v, self.pen_pressure);
                 let ver = self
                     .workspace
                     .interactive
@@ -1601,7 +1626,10 @@ impl DesktopStudioApp {
             }
             ModeUiAction::ImagePaintDrag { u, v } => {
                 self.workspace.switch_mode(StudioMode::Paint);
-                self.workspace.interactive.paint.paint_dab(u, v);
+                self.workspace
+                    .interactive
+                    .paint
+                    .paint_dab_with_pressure(u, v, self.pen_pressure);
                 let ver = self
                     .workspace
                     .interactive
@@ -1760,6 +1788,20 @@ impl DesktopStudioApp {
                     .dev
                     .run_test_selected(&repo_root)?;
                 self.mode_status = format!("test exit {code}");
+            }
+            ModeUiAction::DevRunClippy => {
+                let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
+                    return Err("could not locate repository root for clippy".to_string());
+                };
+                if self.workspace.interactive.dev.crates.is_empty() {
+                    let _ = self.scan_dev_workspace()?;
+                }
+                let code = self
+                    .workspace
+                    .interactive
+                    .dev
+                    .run_clippy_selected(&repo_root)?;
+                self.mode_status = format!("clippy exit {code}");
             }
             ModeUiAction::DevToggleEdit => {
                 self.workspace.interactive.dev.toggle_editing();
@@ -2542,6 +2584,17 @@ impl DesktopStudioApp {
             HostEvent::CycleBiome => {
                 let _ = self.cycle_biome();
             }
+            HostEvent::PenPressure {
+                pressure,
+                tilt_x: _,
+                tilt_y: _,
+                is_pen,
+            } => {
+                if pressure.is_finite() {
+                    self.pen_pressure = pressure.clamp(0.05, 1.0);
+                }
+                self.pen_active = is_pen;
+            }
         }
         Ok(true)
     }
@@ -2705,6 +2758,9 @@ impl DesktopStudioApp {
             },
             timeline_view: &self.timeline_view,
             timeline_sample: self.timeline_sample,
+            pen_pressure: self.pen_pressure,
+            pen_active: self.pen_active,
+            last_input_latency_ms: self.last_input_latency_ms,
             placement_tool_label: self.placement_tool.label(),
             placed_entity_count: self.placed_entities.len(),
             placed_entities: &self.placed_entities,
@@ -3145,7 +3201,7 @@ pub fn run_interactive_with_options(
         let _ = app.toggle_playtest();
     }
     let _ = app.run_active_preset()?;
-    let mut audio_out = WinmmAudioOut::try_open(22_050, 1).ok();
+    let mut audio_out = WinmmAudioOut::try_open(22_050, 2).ok();
     let mut last_audio_step: Option<usize> = None;
 
     while window.is_open() {
@@ -3160,7 +3216,7 @@ pub fn run_interactive_with_options(
         if let Some(kind) = app.pie_audio_trigger.take()
             && let Some(ref mut ao) = audio_out
         {
-            let pcm = synthesize_pie_chime_pcm16(kind, 22_050);
+            let pcm = synthesize_pie_chime_stereo_pcm16(kind, 22_050);
             let _ = ao.write_pcm16(&pcm);
         }
         if app.workspace.interactive.audio.playing {
@@ -3172,7 +3228,7 @@ pub fn run_interactive_with_options(
                         .workspace
                         .interactive
                         .audio
-                        .synthesize_step_pcm16(cur, 22_050);
+                        .synthesize_step_stereo_pcm16(cur, 22_050);
                     let _ = ao.write_pcm16(&pcm);
                 }
             }
@@ -3180,9 +3236,26 @@ pub fn run_interactive_with_options(
             last_audio_step = None;
         }
         window.present(app.framebuffer())?;
+        if let Some(ms) = window.take_last_present_latency_ms() {
+            app.record_input_latency_ms(ms);
+        }
         std::thread::sleep(Duration::from_millis(16));
     }
     Ok(())
+}
+
+/// Synthesizes a stereo interleaved crystal pickup chime (`kind == 1`) or victory triad (`kind == 2`).
+pub fn synthesize_pie_chime_stereo_pcm16(kind: u8, sample_rate: u32) -> Vec<i16> {
+    let mono = synthesize_pie_chime_pcm16(kind, sample_rate);
+    let mut stereo = Vec::with_capacity(mono.len() * 2);
+    for (idx, s) in mono.into_iter().enumerate() {
+        let v = f32::from(s);
+        let l = (v * if kind >= 2 { 0.86 } else { 0.92 }).round() as i16;
+        let r = (v * if kind >= 2 || idx % 2 == 0 { 0.92 } else { 0.82 }).round() as i16;
+        stereo.push(l);
+        stereo.push(r);
+    }
+    stereo
 }
 
 /// Synthesizes a crystal pickup chime (`kind == 1`) or victory triad (`kind == 2`) for Studio PIE.

@@ -304,12 +304,23 @@ impl TexturePaintCanvas {
     }
 
     pub fn paint_dab(&mut self, u: f32, v: f32) {
+        self.paint_dab_with_pressure(u, v, 1.0);
+    }
+
+    /// Stamps a brush dab at `(u, v)` modulated by normalized pen pressure (`0.05..=1.0`).
+    pub fn paint_dab_with_pressure(&mut self, u: f32, v: f32, pressure: f32) {
         if !u.is_finite() || !v.is_finite() || self.width == 0 || self.height == 0 {
             return;
         }
+        let p = if pressure.is_finite() {
+            pressure.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
         let cx = u.clamp(0.0, 1.0) * (self.width - 1) as f32;
         let cy = v.clamp(0.0, 1.0) * (self.height - 1) as f32;
-        let r = self.brush_radius.clamp(0.5, 32.0);
+        let r = (self.brush_radius * (0.35 + 0.65 * p)).clamp(0.5, 32.0);
+        let alpha_scale = 0.25 + 0.75 * p;
         let r_sq = r * r;
 
         let min_x = (cx - r).floor().max(0.0) as usize;
@@ -323,7 +334,8 @@ impl TexturePaintCanvas {
                 let dx = x as f32 - cx;
                 let d2 = dx * dx + dy * dy;
                 if d2 <= r_sq {
-                    let falloff = (1.0 - (d2.sqrt() / r).powi(2)).clamp(0.2, 1.0);
+                    let falloff = ((1.0 - (d2.sqrt() / r).powi(2)).clamp(0.2, 1.0) * alpha_scale)
+                        .clamp(0.05, 1.0);
                     let idx = y * self.width + x;
                     let dst = self.pixels[idx];
                     let target = if self.eraser {
@@ -943,6 +955,10 @@ impl DevWorkspaceState {
         self.run_cargo_subcommand(repo_root, "test")
     }
 
+    pub fn run_clippy_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
+        self.run_cargo_subcommand(repo_root, "clippy")
+    }
+
     fn run_cargo_subcommand(&mut self, repo_root: &Path, subcommand: &str) -> Result<i32, String> {
         let rel_crate = self
             .crates
@@ -1316,6 +1332,24 @@ impl AudioPatternState {
         mix.into_iter()
             .map(|v| (v * i16::MAX as f32).round() as i16)
             .collect()
+    }
+
+    /// Synthesizes one sequencer step into interleaved stereo PCM16 (`[L0, R0, L1, R1, ...]`).
+    pub fn synthesize_step_stereo_pcm16(&self, step: usize, sample_rate: u32) -> Vec<i16> {
+        if sample_rate == 0 {
+            return Vec::new();
+        }
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let step_secs = 60.0 / (bpm * 4.0);
+        let frames_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
+        let mut mix_lr = vec![[0.0_f32; 2]; frames_per_step];
+        self.synthesize_step_stereo_into(step, sample_rate, &mut mix_lr);
+        let mut out = Vec::with_capacity(frames_per_step * 2);
+        for &[l, r] in &mix_lr {
+            out.push((l * i16::MAX as f32).round() as i16);
+            out.push((r * i16::MAX as f32).round() as i16);
+        }
+        out
     }
 
     pub fn synthesize_wav(&mut self) -> Vec<u8> {

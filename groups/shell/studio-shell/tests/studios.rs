@@ -590,3 +590,49 @@ fn audio_stereo_wav_publish_channel_separation_and_gain_controls() {
     assert_eq!(audio.last_peak, 0.0);
     assert_eq!(ws.context.core_copies, 0);
 }
+
+#[test]
+fn wave_g_pressure_painting_and_stereo_step_pcm16() {
+    use studio_shell::TexturePaintCanvas;
+
+    let mut light = TexturePaintCanvas::default();
+    let baseline = light.pixels.clone();
+    light.begin_stroke();
+    light.paint_dab_with_pressure(0.5, 0.5, 0.15);
+
+    let mut heavy = TexturePaintCanvas::default();
+    heavy.begin_stroke();
+    heavy.paint_dab_with_pressure(0.5, 0.5, 1.0);
+
+    let changed_light = light
+        .pixels
+        .iter()
+        .zip(baseline.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    let changed_heavy = heavy
+        .pixels
+        .iter()
+        .zip(baseline.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed_light > 0 && changed_heavy > changed_light);
+
+    let mut ws = StudioWorkspace::default();
+    // Step 4 has Snare (panned left), so L/R step samples must differ cleanly.
+    let pcm_lr = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert!(pcm_lr.len() >= 512 && pcm_lr.len().is_multiple_of(2));
+    let step_diff: u64 = pcm_lr
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[l, r]| (l as i64).abs_diff(r as i64))
+        .sum();
+    assert!(step_diff > 1_000, "expected stereo separation on step 4 snare");
+
+    for t in 0..4 {
+        ws.interactive.audio.toggle_track_mute(t);
+    }
+    let silent = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert!(silent.iter().all(|&s| s == 0));
+}

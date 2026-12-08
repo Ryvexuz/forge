@@ -49,6 +49,12 @@ pub enum HostEvent {
     ToggleHeroAnim,
     CycleSunAngle,
     CycleBiome,
+    PenPressure {
+        pressure: f32,
+        tilt_x: i32,
+        tilt_y: i32,
+        is_pen: bool,
+    },
     Click { x: i32, y: i32 },
     ViewportPointerDown {
         x: i32,
@@ -75,6 +81,7 @@ mod imp {
     use std::ffi::c_void;
     use std::marker::PhantomData;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
 
     type Hwnd = isize;
 
@@ -143,6 +150,41 @@ mod imp {
         colors: [u32; 1],
     }
 
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct PointerInfo {
+        pointer_type: u32,
+        pointer_id: u32,
+        frame_id: u32,
+        pointer_flags: u32,
+        source_device: isize,
+        hwnd_target: Hwnd,
+        pt_pixel: Point,
+        pt_himetric: Point,
+        pt_pixel_raw: Point,
+        pt_himetric_raw: Point,
+        dw_time: u32,
+        history_count: u32,
+        input_data: i32,
+        dw_key_states: u32,
+        performance_count: u64,
+        button_change_type: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct PointerPenInfo {
+        pointer_info: PointerInfo,
+        pen_flags: u32,
+        pen_mask: u32,
+        pressure: u32,
+        rotation: u32,
+        tilt_x: i32,
+        tilt_y: i32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterClassExW(class: *const WndClassExW) -> u16;
@@ -174,6 +216,8 @@ mod imp {
         fn LoadCursorW(instance: isize, cursor_name: usize) -> isize;
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn GetKeyState(n_virt_key: i32) -> i16;
+        fn GetPointerType(pointer_id: u32, pointer_type: *mut u32) -> i32;
+        fn GetPointerPenInfo(pointer_id: u32, pen_info: *mut PointerPenInfo) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -209,6 +253,13 @@ mod imp {
     const WM_RBUTTONDOWN: u32 = 0x0204;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_POINTERUPDATE: u32 = 0x0245;
+    const WM_POINTERDOWN: u32 = 0x0246;
+    const WM_POINTERUP: u32 = 0x0247;
+    const PT_PEN: u32 = 3;
+    const PEN_MASK_PRESSURE: u32 = 0x0001;
+    const PEN_MASK_TILT_X: u32 = 0x0004;
+    const PEN_MASK_TILT_Y: u32 = 0x0008;
 
     const MK_LBUTTON: usize = 0x0001;
     const MK_RBUTTON: usize = 0x0002;
@@ -257,6 +308,7 @@ mod imp {
         left_dragging: RefCell<bool>,
         right_dragging: RefCell<bool>,
         last_mouse: RefCell<(i32, i32)>,
+        last_input_at: RefCell<Option<Instant>>,
         events: RefCell<Vec<HostEvent>>,
     }
 
@@ -268,7 +320,15 @@ mod imp {
                 left_dragging: RefCell::new(false),
                 right_dragging: RefCell::new(false),
                 last_mouse: RefCell::new((0, 0)),
+                last_input_at: RefCell::new(None),
                 events: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn mark_input_now(&self) {
+            let mut slot = self.last_input_at.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Instant::now());
             }
         }
 
@@ -299,6 +359,7 @@ mod imp {
                     return 0;
                 }
                 WM_KEYDOWN => {
+                    state.mark_input_now();
                     let ctrl_down = unsafe { GetKeyState(0x11) } < 0;
                     let shift_down = unsafe { GetKeyState(0x10) } < 0;
                     if state.text_capture.load(Ordering::Relaxed) {
@@ -526,7 +587,47 @@ mod imp {
                         return 0;
                     }
                 }
+                WM_POINTERDOWN | WM_POINTERUPDATE => {
+                    state.mark_input_now();
+                    let pointer_id = (wparam & 0xFFFF) as u32;
+                    let mut ptype = 0u32;
+                    if unsafe { GetPointerType(pointer_id, &mut ptype) } != 0 && ptype == PT_PEN {
+                        let mut info = PointerPenInfo::default();
+                        if unsafe { GetPointerPenInfo(pointer_id, &mut info) } != 0 {
+                            let pressure = if (info.pen_mask & PEN_MASK_PRESSURE) != 0 {
+                                (info.pressure as f32 / 1024.0).clamp(0.05, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let tilt_x = if (info.pen_mask & PEN_MASK_TILT_X) != 0 {
+                                info.tilt_x
+                            } else {
+                                0
+                            };
+                            let tilt_y = if (info.pen_mask & PEN_MASK_TILT_Y) != 0 {
+                                info.tilt_y
+                            } else {
+                                0
+                            };
+                            state.push_event(HostEvent::PenPressure {
+                                pressure,
+                                tilt_x,
+                                tilt_y,
+                                is_pen: true,
+                            });
+                        }
+                    }
+                }
+                WM_POINTERUP => {
+                    state.push_event(HostEvent::PenPressure {
+                        pressure: 1.0,
+                        tilt_x: 0,
+                        tilt_y: 0,
+                        is_pen: false,
+                    });
+                }
                 WM_LBUTTONDOWN => {
+                    state.mark_input_now();
                     let (x, y) = decode_lparam_xy(lparam);
                     let shift = (wparam & MK_SHIFT) != 0;
                     *state.left_dragging.borrow_mut() = true;
@@ -574,6 +675,7 @@ mod imp {
                     let (x, y) = decode_lparam_xy(lparam);
                     let shift = (wparam & MK_SHIFT) != 0;
                     if (wparam & MK_LBUTTON) != 0 && *state.left_dragging.borrow() {
+                        state.mark_input_now();
                         let (lx, ly) = *state.last_mouse.borrow();
                         let dx = x - lx;
                         let dy = y - ly;
@@ -622,6 +724,7 @@ mod imp {
         width: usize,
         height: usize,
         state: Box<WindowState>,
+        last_present_latency_ms: Option<f32>,
         _not_send: PhantomData<*const ()>,
     }
 
@@ -719,6 +822,7 @@ mod imp {
                     width,
                     height,
                     state,
+                    last_present_latency_ms: None,
                     _not_send: PhantomData,
                 })
             }
@@ -807,7 +911,25 @@ mod imp {
                     return Err("StretchDIBits copied no scan lines".to_string());
                 }
             }
+            if let Some(t0) = self.state.last_input_at.borrow_mut().take() {
+                self.last_present_latency_ms = Some(t0.elapsed().as_secs_f32() * 1000.0);
+            }
             Ok(())
+        }
+
+        pub fn take_last_present_latency_ms(&mut self) -> Option<f32> {
+            self.last_present_latency_ms.take()
+        }
+    }
+
+    #[cfg(all(test, target_pointer_width = "64"))]
+    mod tests {
+        use super::{PointerInfo, PointerPenInfo};
+
+        #[test]
+        fn pointer_pen_info_matches_win64_abi_size() {
+            assert_eq!(std::mem::size_of::<PointerInfo>(), 96);
+            assert_eq!(std::mem::size_of::<PointerPenInfo>(), 120);
         }
     }
 
@@ -851,4 +973,8 @@ impl Win32Window {
     }
 
     pub fn set_text_capture(&self, _enabled: bool) {}
+
+    pub fn take_last_present_latency_ms(&mut self) -> Option<f32> {
+        None
+    }
 }

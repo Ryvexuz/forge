@@ -517,6 +517,9 @@ pub struct ViewportRenderState<'a> {
     pub active_biome_label: &'a str,
     pub timeline_view: &'a TimelineView,
     pub timeline_sample: TimelineDriverSample,
+    pub pen_pressure: f32,
+    pub pen_active: bool,
+    pub last_input_latency_ms: f32,
     pub placement_tool_label: &'a str,
     pub placed_entity_count: usize,
     pub placed_entities: &'a [LevelEntity],
@@ -866,15 +869,12 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         cy + 158,
         1,
         &format!(
-            "BRUSH R:{:.1} S:{:.2} | BIOME:{} | {}",
+            "R:{:.1} P:{:.0}%{} | {} | LAT:{:.1}MS",
             state.brush.radius,
-            state.brush.strength,
+            state.pen_pressure * 100.0,
+            if state.pen_active { "P" } else { "" },
             state.active_biome_label,
-            if state.is_imported_mesh {
-                "IMPORT"
-            } else {
-                "TERRAIN"
-            }
+            state.last_input_latency_ms
         ),
         rgb(220, 204, 152),
     );
