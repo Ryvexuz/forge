@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// This skeleton intentionally permits only package metadata and empty
-/// dependency tables. Unknown tables fail closed, including dependency subtables
-/// and target-specific dependency tables.
+/// This skeleton intentionally permits only package metadata, an optional
+/// `foundation = { path = "../foundation" }` dependency under `[dependencies]`,
+/// and empty dependency tables. Unknown tables fail closed, including dependency
+/// subtables and target-specific dependency tables.
 fn check_manifest(manifest: &str) -> Result<(), String> {
     let mut section = None;
     let mut tables = Vec::new();
+    let mut has_foundation = false;
     for (index, line) in manifest.lines().enumerate() {
         // The skeleton has no multiline TOML values. Reject them rather than
         // interpreting their contents as table headers or comments.
@@ -36,6 +38,28 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             }
             tables.push(name);
             section = Some(name);
+        } else if section == Some("dependencies") {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| format!("nonempty dependency table at line {}", index + 1))?;
+            if key.trim() != "foundation" {
+                return Err(format!("nonempty dependency table at line {}", index + 1));
+            }
+            if has_foundation {
+                return Err(format!("duplicate foundation dependency at line {}", index + 1));
+            }
+            let inner = value
+                .trim()
+                .strip_prefix('{')
+                .and_then(|v| v.strip_suffix('}'))
+                .ok_or_else(|| format!("invalid foundation dependency at line {}", index + 1))?;
+            let (field, path_val) = inner
+                .split_once('=')
+                .ok_or_else(|| format!("invalid foundation dependency at line {}", index + 1))?;
+            if field.trim() != "path" || path_val.trim() != "\"../foundation\"" {
+                return Err(format!("invalid foundation dependency at line {}", index + 1));
+            }
+            has_foundation = true;
         } else if section != Some("package") {
             return Err(format!("nonempty dependency table at line {}", index + 1));
         }
@@ -195,7 +219,10 @@ fn tokens(source: &str) -> Result<Vec<Token>, String> {
 }
 
 fn allowed_root(name: &str) -> bool {
-    matches!(name, "std" | "core" | "alloc" | "crate" | "self" | "super")
+    matches!(
+        name,
+        "std" | "core" | "alloc" | "foundation" | "crate" | "self" | "super"
+    )
 }
 
 fn check_imports(source: &str) -> Result<(), String> {
@@ -262,10 +289,10 @@ fn source_files(directory: &Path, files: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn cargo_toml_has_no_dependencies() {
+fn cargo_toml_depends_only_on_foundation() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let manifest = fs::read_to_string(path).expect("read scene Cargo.toml");
-    check_manifest(&manifest).expect("scene manifest must have empty dependency tables");
+    check_manifest(&manifest).expect("scene manifest must only depend on foundation");
 }
 
 #[test]
@@ -305,9 +332,13 @@ fn dependency_guard_rejects_inserted_dependencies() {
         "[workspace]",
         "[dependencies]\nforeign = \"1\"",
         "[\"dependencies\"]\nforeign = \"1\"",
+        "[dev-dependencies]\nfoundation = { path = \"../foundation\" }",
     ] {
         assert!(check_manifest(&format!("{manifest}\n{suffix}\n")).is_err());
     }
+    assert!(check_manifest(&format!("{manifest}\nfoundation = \"1\"\n")).is_err());
+    assert!(check_manifest(&format!("{manifest}\nfoundation = {{ path = \"../other\" }}\n")).is_err());
+    assert!(check_manifest(&format!("{manifest}\nfoundation = {{ path = \"../foundation\" }}\n")).is_err());
     assert!(check_manifest("").is_err());
 }
 

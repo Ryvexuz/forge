@@ -1,6 +1,8 @@
-//! Local transforms, applied in scale, rotation, translation order.
+//! Local transforms, applied in scale, rotation, translation order,
+//! backed by `foundation::transform::Transform`.
 
 use crate::math::{Mat4, Quat, Vec3};
+use foundation::transform::Transform as FoundationTransform;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
@@ -19,9 +21,19 @@ impl Default for Transform {
     }
 }
 
+impl From<Transform> for FoundationTransform {
+    #[inline]
+    fn from(t: Transform) -> Self {
+        FoundationTransform::new(t.translation.into(), t.rotation.into(), t.scale.into())
+    }
+}
+
 impl Transform {
-    /// None means a non-finite input or an unrepresentable result.
+    /// `None` means a non-finite input or an unrepresentable result.
+    #[inline]
     pub fn to_matrix(&self) -> Option<Mat4> {
-        Mat4::from_trs(self.translation, self.rotation, self.scale)
+        FoundationTransform::from(*self)
+            .to_row_mat4()
+            .map(Mat4::from)
     }
 }

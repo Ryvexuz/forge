@@ -9,12 +9,15 @@ const PACKAGE: &str =
 const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
 // This is deliberately a fail-closed manifest-subset guard, not a TOML parser.
-// Supporting new manifest syntax requires extending the negative fixtures too.
-fn manifest_has_no_dependencies(manifest: &str) -> Result<(), String> {
-    let mut package = false;
+// Only `[package]` metadata and `foundation = { path = "../foundation" }` under
+// `[dependencies]` are permitted. Supporting new manifest syntax requires extending
+// the negative fixtures too.
+fn manifest_has_only_foundation_dependency(manifest: &str) -> Result<(), String> {
+    let mut section = None;
     let mut has_package = false;
     let mut tables = BTreeSet::new();
     let mut package_keys = BTreeSet::new();
+    let mut has_foundation = false;
     for (index, raw) in manifest.lines().enumerate() {
         let fail = |reason: &str| format!("line {}: {reason}", index + 1);
         let line = without_comment(raw)?.trim();
@@ -33,24 +36,48 @@ fn manifest_has_no_dependencies(manifest: &str) -> Result<(), String> {
             if !tables.insert(path.clone()) {
                 return Err(fail("duplicate table"));
             }
-            package = match path.as_slice() {
-                [name] if name == "package" => true,
-                [name] if DEPENDENCY_TABLES.contains(&name.as_str()) => false,
-                [target, selector] if target == "target" && !selector.is_empty() => false,
+            section = match path.as_slice() {
+                [name] if name == "package" => Some("package"),
+                [name] if name == "dependencies" => Some("dependencies"),
+                [name] if DEPENDENCY_TABLES.contains(&name.as_str()) => None,
+                [target, selector] if target == "target" && !selector.is_empty() => None,
                 [target, selector, name]
                     if target == "target"
                         && !selector.is_empty()
                         && DEPENDENCY_TABLES.contains(&name.as_str()) =>
                 {
-                    false
+                    None
                 }
                 _ => return Err(fail("unsupported table or dependency subtable")),
             };
-            has_package |= package;
+            has_package |= section == Some("package");
+        } else if section == Some("dependencies") {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| fail("malformed dependency assignment"))?;
+            let path = key_path(key)?;
+            if path.as_slice() != ["foundation"] {
+                return Err(fail("only foundation dependency is permitted"));
+            }
+            if has_foundation {
+                return Err(fail("duplicate foundation dependency"));
+            }
+            let inner = value
+                .trim()
+                .strip_prefix('{')
+                .and_then(|v| v.strip_suffix('}'))
+                .ok_or_else(|| fail("foundation dependency must be inline table"))?;
+            let (field, path_val) = inner
+                .split_once('=')
+                .ok_or_else(|| fail("foundation dependency must specify path"))?;
+            if field.trim() != "path" || path_val.trim() != "\"../foundation\"" {
+                return Err(fail("foundation dependency must use path = \"../foundation\""));
+            }
+            has_foundation = true;
         } else {
-            if !package {
+            if section != Some("package") {
                 return Err(fail(
-                    "entry outside package: dependency tables must be empty",
+                    "entry outside package: dependency tables must be empty except foundation",
                 ));
             }
             let (key, value) = line
@@ -150,21 +177,23 @@ fn key_path(text: &str) -> Result<Vec<String>, String> {
 }
 
 #[test]
-fn cargo_toml_has_no_dependencies() {
+fn cargo_toml_depends_only_on_foundation() {
     let manifest = include_str!("../Cargo.toml");
     assert!(!manifest.trim().is_empty(), "manifest must not be empty");
     eprintln!("manifest_bytes={}", manifest.len());
-    manifest_has_no_dependencies(manifest)
-        .unwrap_or_else(|reason| panic!("dependency-free manifest guard failed: {reason}"));
+    manifest_has_only_foundation_dependency(manifest)
+        .unwrap_or_else(|reason| panic!("foundation-only manifest guard failed: {reason}"));
 }
 
 #[test]
-fn dependency_guard_accepts_empty_tables_and_ignores_string_contents() {
-    assert!(manifest_has_no_dependencies(PACKAGE).is_ok());
+fn dependency_guard_accepts_foundation_and_ignores_string_contents() {
+    assert!(manifest_has_only_foundation_dependency(PACKAGE).is_ok());
+    let with_foundation = format!("{PACKAGE}\n[dependencies]\nfoundation = {{ path = \"../foundation\" }}\n");
+    assert!(manifest_has_only_foundation_dependency(&with_foundation).is_ok());
     for table in DEPENDENCY_TABLES {
         let manifest = format!("{PACKAGE}\n[ {table} ] # no entries\n");
         assert!(
-            manifest_has_no_dependencies(&manifest).is_ok(),
+            manifest_has_only_foundation_dependency(&manifest).is_ok(),
             "{manifest}"
         );
         for selector in [
@@ -174,7 +203,7 @@ fn dependency_guard_accepts_empty_tables_and_ignores_string_contents() {
         ] {
             let manifest = format!("{PACKAGE}\n[target.{selector}.{table}]\n");
             assert!(
-                manifest_has_no_dependencies(&manifest).is_ok(),
+                manifest_has_only_foundation_dependency(&manifest).is_ok(),
                 "{manifest}"
             );
         }
@@ -183,8 +212,8 @@ fn dependency_guard_accepts_empty_tables_and_ignores_string_contents() {
         "{PACKAGE}description = \"# [dependencies] escaped \\\"quote\\\"\"\n\
          [\"target\".'cfg(unix)'.\"dependencies\"]\n# injected = \"1\"\n"
     );
-    assert!(manifest_has_no_dependencies(&harmless).is_ok());
-    assert!(manifest_has_no_dependencies(&PACKAGE.replace('\n', "\r\n")).is_ok());
+    assert!(manifest_has_only_foundation_dependency(&harmless).is_ok());
+    assert!(manifest_has_only_foundation_dependency(&PACKAGE.replace('\n', "\r\n")).is_ok());
 }
 
 #[test]
@@ -198,15 +227,17 @@ fn dependency_guard_rejects_mutations() {
                 "\"injected\" = { version = \"1\" }",
                 "injected = { path = 'C:\\hostile\\crate' }",
                 "injected.version = \"1\" # comment",
+                "foundation = \"1\"",
+                "foundation = { path = \"../other\" }",
             ] {
                 let mutated = format!("{PACKAGE}\n[{prefix}{table}]\n{entry}\n");
                 assert!(
-                    manifest_has_no_dependencies(&mutated).is_err(),
+                    manifest_has_only_foundation_dependency(&mutated).is_err(),
                     "accepted dependency mutation: {mutated}"
                 );
             }
             let subtable = format!("{PACKAGE}\n[{prefix}{table}.injected]\n");
-            assert!(manifest_has_no_dependencies(&subtable).is_err());
+            assert!(manifest_has_only_foundation_dependency(&subtable).is_err());
         }
     }
     for hostile in [
@@ -218,6 +249,8 @@ fn dependency_guard_rejects_mutations() {
         "[\"\\u0064ependencies\"]\n",
         "[dependencies]\n[dependencies]\n",
         "[dependencies]\n[\"dependencies\"]\n",
+        "[dependencies]\nfoundation = { path = \"../foundation\" }\nfoundation = { path = \"../foundation\" }\n",
+        "[dev-dependencies]\nfoundation = { path = \"../foundation\" }\n",
         "[package]\nname = 'first'\nname = 'duplicate'\n",
         "[package]\ndescription = '''\n[dependencies]\ninjected = '1'\n'''\n",
         "[dependencies\r.injected]\n",
@@ -225,7 +258,7 @@ fn dependency_guard_rejects_mutations() {
         "[workspace]\n",
     ] {
         assert!(
-            manifest_has_no_dependencies(hostile).is_err(),
+            manifest_has_only_foundation_dependency(hostile).is_err(),
             "accepted unsupported or hostile manifest: {hostile}"
         );
     }
@@ -233,7 +266,7 @@ fn dependency_guard_rejects_mutations() {
         "{PACKAGE}[dependencies]\ninjected = '{}'\n",
         "x".repeat(100_000)
     );
-    assert!(manifest_has_no_dependencies(&huge).is_err());
+    assert!(manifest_has_only_foundation_dependency(&huge).is_err());
 }
 
 fn root(parents: &mut [usize], mut vertex: usize) -> usize {

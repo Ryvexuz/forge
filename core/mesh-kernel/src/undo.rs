@@ -1,6 +1,9 @@
-//! Copy of node 0.6's shape (foundation's undo module), without groups or poisoning.
+//! Undo history backed by `foundation::undo::History`, without groups or poisoning.
 //! Each entry is one command; there is no grouped rollback.
 
+use foundation::undo::{
+    Command as FoundationCommand, History as FoundationHistory, UndoError as FoundationUndoError,
+};
 use std::any::Any;
 use std::fmt;
 
@@ -60,88 +63,97 @@ pub trait Command<D> {
     fn as_any(&self) -> &dyn Any;
 }
 
+struct CommandAdapter<D: 'static>(Box<dyn Command<D>>);
+
+impl<D: 'static> FoundationCommand<D> for CommandAdapter<D> {
+    fn apply(&mut self, doc: &mut D) -> Result<(), String> {
+        self.0.apply(doc).map_err(|err| err.message)
+    }
+
+    fn undo(&mut self, doc: &mut D) -> Result<(), String> {
+        self.0.undo(doc).map_err(|err| err.message)
+    }
+
+    fn try_merge(&mut self, next: &dyn FoundationCommand<D>) -> bool {
+        let Some(next) = next.as_any().downcast_ref::<Self>() else {
+            return false;
+        };
+        self.0.merge(&*next.0)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 pub struct History<D> {
-    undo: Vec<Box<dyn Command<D>>>,
-    redo: Vec<Box<dyn Command<D>>>,
-    max_entries: usize,
-    dropped: u64,
-    barrier: bool,
+    inner: FoundationHistory<D>,
 }
 
 impl<D> History<D> {
     pub fn new(max_entries: usize) -> Result<Self, UndoError> {
-        if max_entries == 0 {
-            return Err(UndoError::InvalidCap);
-        }
-        Ok(Self {
-            undo: Vec::new(),
-            redo: Vec::new(),
-            max_entries,
-            dropped: 0,
-            barrier: true,
+        FoundationHistory::new(max_entries)
+            .map(|inner| Self { inner })
+            .map_err(|err| match err {
+                FoundationUndoError::InvalidCapacity => UndoError::InvalidCap,
+                _ => unreachable!("History::new only returns InvalidCapacity"),
+            })
+    }
+
+    /// `Ok(false)` when there is nothing to undo.
+    pub fn undo(&mut self, doc: &mut D) -> Result<bool, UndoError> {
+        self.inner.try_undo(doc).map_err(|err| match err {
+            FoundationUndoError::CommandFailed(message) => {
+                UndoError::UndoFailed(CommandError::new(message))
+            }
+            _ => unreachable!("mesh-kernel undo never uses groups"),
         })
     }
 
-    pub fn execute(&mut self, doc: &mut D, mut cmd: Box<dyn Command<D>>) -> Result<(), UndoError> {
-        cmd.apply(doc).map_err(UndoError::ApplyFailed)?;
-        self.redo.clear();
-        let merged = !self.barrier && self.undo.last_mut().is_some_and(|last| last.merge(&*cmd));
-        if !merged {
-            if self.undo.len() == self.max_entries {
-                self.undo.remove(0);
-                self.dropped += 1;
-            }
-            self.undo.push(cmd);
-        }
-        self.barrier = false;
-        Ok(())
-    }
-
-    /// Ok(false) when there is nothing to undo.
-    pub fn undo(&mut self, doc: &mut D) -> Result<bool, UndoError> {
-        let Some(cmd) = self.undo.last_mut() else {
-            self.barrier = true;
-            return Ok(false);
-        };
-        cmd.undo(doc).map_err(UndoError::UndoFailed)?;
-        self.redo.push(self.undo.pop().unwrap());
-        self.barrier = true;
-        Ok(true)
-    }
-
-    /// Ok(false) when there is nothing to redo.
+    /// `Ok(false)` when there is nothing to redo.
     pub fn redo(&mut self, doc: &mut D) -> Result<bool, UndoError> {
-        let Some(cmd) = self.redo.last_mut() else {
-            self.barrier = true;
-            return Ok(false);
-        };
-        cmd.apply(doc).map_err(UndoError::RedoFailed)?;
-        self.undo.push(self.redo.pop().unwrap());
-        self.barrier = true;
-        Ok(true)
+        self.inner.try_redo(doc).map_err(|err| match err {
+            FoundationUndoError::CommandFailed(message) => {
+                UndoError::RedoFailed(CommandError::new(message))
+            }
+            _ => unreachable!("mesh-kernel undo never uses groups"),
+        })
     }
 
     pub fn undo_len(&self) -> usize {
-        self.undo.len()
+        self.inner.undo_len()
     }
 
     pub fn redo_len(&self) -> usize {
-        self.redo.len()
+        self.inner.redo_len()
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.inner.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
+        self.inner.can_redo()
     }
 
     pub fn dropped(&self) -> u64 {
-        self.dropped
+        self.inner.dropped()
     }
 
     pub fn break_merge(&mut self) {
-        self.barrier = true;
+        self.inner.break_merge();
+    }
+}
+
+impl<D: 'static> History<D> {
+    pub fn execute(&mut self, doc: &mut D, cmd: Box<dyn Command<D>>) -> Result<(), UndoError> {
+        self.inner
+            .execute(doc, Box::new(CommandAdapter(cmd)))
+            .map_err(|err| match err {
+                FoundationUndoError::CommandFailed(message) => {
+                    UndoError::ApplyFailed(CommandError::new(message))
+                }
+                _ => unreachable!("mesh-kernel undo never uses groups"),
+            })
     }
 }
