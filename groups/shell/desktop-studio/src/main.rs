@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use desktop_studio::{
-    export_deliverables_bundle, export_portable_game_package, run_interactive_with_cli,
-    run_smoke_session_with_options, run_studio_script_file,
+    analyze_latency_csv_path, export_deliverables_bundle, export_portable_game_package,
+    run_interactive_with_cli, run_smoke_session_with_options, run_studio_script_file,
 };
 
 fn main() {
@@ -26,6 +26,7 @@ fn main() {
     let mut script_path: Option<PathBuf> = None;
     let mut deliverables_dir: Option<PathBuf> = None;
     let mut package_game_dir: Option<PathBuf> = None;
+    let mut analyze_latency_path: Option<PathBuf> = None;
     let mut start_playtest = false;
     let mut corrupt = false;
     let mut i = 0;
@@ -95,6 +96,14 @@ fn main() {
                 };
                 package_game_dir = Some(PathBuf::from(raw));
             }
+            "--analyze-latency" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --analyze-latency requires a .csv file path");
+                    std::process::exit(1);
+                };
+                analyze_latency_path = Some(PathBuf::from(raw));
+            }
             "--smoke-frames" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -117,7 +126,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -163,6 +172,26 @@ fn main() {
             }
             Err(err) => {
                 eprintln!("broadsword_studio: package-game failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(csv_path) = analyze_latency_path {
+        match analyze_latency_csv_path(&csv_path) {
+            Ok(report) => {
+                println!("broadsword_studio: {}", report.summary_line());
+                if !report.within_budget_16ms {
+                    eprintln!(
+                        "broadsword_studio: latency p99 {:.3} ms exceeded 16.670 ms budget",
+                        report.p99_ms
+                    );
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("broadsword_studio: analyze-latency failed: {err}");
                 std::process::exit(1);
             }
         }

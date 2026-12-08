@@ -43,6 +43,7 @@ pub enum ModeUiAction {
     GeoApplyDemToTerrain,
     GeoExportSvg,
     GeoCycleBiome,
+    GeoPackageGame,
     // Image
     ImagePaintStart { u: f32, v: f32 },
     ImagePaintDrag { u: f32, v: f32 },
@@ -149,7 +150,8 @@ pub const GEO_ELEV_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
 pub const GEO_ELEV_INC_BTN: UiRect = UiRect::new(274, 172, 36, 22);
 pub const GEO_APPLY_TERRAIN_BTN: UiRect = UiRect::new(32, 202, 278, 24);
 pub const GEO_EXPORT_SVG_BTN: UiRect = UiRect::new(32, 230, 278, 22);
-pub const GEO_BIOME_BTN: UiRect = UiRect::new(32, 256, 278, 22);
+pub const GEO_BIOME_BTN: UiRect = UiRect::new(32, 256, 174, 22);
+pub const GEO_PKG_GAME_BTN: UiRect = UiRect::new(210, 256, 100, 22);
 
 // Image rects
 pub const IMG_CANVAS_RECT: UiRect = UiRect::new(32, 144, 128, 128);
@@ -287,6 +289,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::GeoExportSvg)
             } else if GEO_BIOME_BTN.contains(x, y) {
                 Some(ModeUiAction::GeoCycleBiome)
+            } else if GEO_PKG_GAME_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoPackageGame)
             } else {
                 None
             }
@@ -625,8 +629,15 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     draw_button(
         fb,
         GEO_BIOME_BTN,
-        &format!("BIOME: {} ([M] CYCLE)", view.active_biome_label),
+        &format!("BIOME: {} [M]", view.active_biome_label),
         rgb(232, 186, 86),
+        true,
+    );
+    draw_button(
+        fb,
+        GEO_PKG_GAME_BTN,
+        "PKG GAME [F8]",
+        rgb(96, 224, 152),
         true,
     );
 

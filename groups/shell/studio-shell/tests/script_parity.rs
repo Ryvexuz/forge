@@ -157,10 +157,29 @@ fn script_rejects_invalid_commands_arity_and_unknown_targets() {
         ("focus_asset a b c", 1),
         ("query part_mass missing_part", 1),
         ("switch_mode paint\npublish_cad p 1.0 nan 1.0 steel", 2),
+        ("set_audio_fx invalid_fx", 1),
     ] {
         let err = exec_script(&mut ws, bad).unwrap_err();
         match err {
             ScriptError::LineError { line, .. } => assert_eq!(line, expect_line),
         }
     }
+}
+
+#[test]
+fn script_sets_and_queries_audio_fx_and_rejects_invalid() {
+    use studio_shell::AudioMasterFx;
+
+    let mut ws = StudioWorkspace::default();
+    let out = exec_script(
+        &mut ws,
+        "set_audio_fx warm\nquery audio_fx\nset_audio_fx lowpass\nquery audio_fx\n",
+    )
+    .expect("valid audio_fx script");
+    assert_eq!(out.executed_commands, 4);
+    assert_eq!(out.queries[0], ("audio_fx".into(), "warm".into()));
+    assert_eq!(out.queries[1], ("audio_fx".into(), "lowpass".into()));
+    assert_eq!(ws.interactive.audio.master_fx, AudioMasterFx::LowPass);
+    assert!(exec_script(&mut ws, "set_audio_fx bogus").is_err());
+    assert_eq!(ws.context.core_copies, 0);
 }

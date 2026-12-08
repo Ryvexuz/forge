@@ -594,3 +594,121 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
 
     Ok(verified_count)
 }
+
+pub const LATENCY_CSV_HEADER: &str = "version,sample_idx,latency_ms,pen_pressure,pen_active";
+
+/// Summary statistics from a `--log-latency` CSV capture (`Nodes 1.1`/`2.2`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LatencyCsvReport {
+    pub sample_count: usize,
+    pub pen_active_count: usize,
+    pub min_pressure: f32,
+    pub max_pressure: f32,
+    pub p50_ms: f32,
+    pub p95_ms: f32,
+    pub p99_ms: f32,
+    pub max_ms: f32,
+    pub within_budget_16ms: bool,
+}
+
+impl LatencyCsvReport {
+    pub fn summary_line(&self) -> String {
+        format!(
+            "latency_ok samples={} pen_active={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} budget_16ms={}",
+            self.sample_count,
+            self.pen_active_count,
+            self.p50_ms,
+            self.p95_ms,
+            self.p99_ms,
+            self.max_ms,
+            self.within_budget_16ms
+        )
+    }
+}
+
+pub fn analyze_latency_csv_text(text: &str) -> Result<LatencyCsvReport, String> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(header) = lines.next() else {
+        return Err("empty latency CSV".to_string());
+    };
+    if header != LATENCY_CSV_HEADER {
+        return Err(format!(
+            "invalid latency CSV header '{header}' (expected '{LATENCY_CSV_HEADER}')"
+        ));
+    }
+
+    let mut latencies: Vec<f32> = Vec::new();
+    let mut pen_active_count = 0usize;
+    let mut min_pressure = f32::INFINITY;
+    let mut max_pressure = f32::NEG_INFINITY;
+
+    for (row_idx, line) in lines.enumerate() {
+        let cols: Vec<&str> = line.split(',').collect();
+        if cols.len() != 5 {
+            return Err(format!("malformed CSV row {}: '{line}'", row_idx + 1));
+        }
+        if cols[0] != "1" {
+            return Err(format!("unsupported latency CSV version '{}'", cols[0]));
+        }
+        let _: u64 = cols[1]
+            .parse()
+            .map_err(|_| format!("invalid sample_idx '{}' at row {}", cols[1], row_idx + 1))?;
+        let lat: f32 = cols[2]
+            .parse()
+            .map_err(|_| format!("invalid latency_ms '{}' at row {}", cols[2], row_idx + 1))?;
+        if !lat.is_finite() || lat < 0.0 {
+            return Err(format!("invalid negative/non-finite latency_ms '{lat}'"));
+        }
+        let pres: f32 = cols[3]
+            .parse()
+            .map_err(|_| format!("invalid pen_pressure '{}' at row {}", cols[3], row_idx + 1))?;
+        if !pres.is_finite() || !(0.0..=1.0).contains(&pres) {
+            return Err(format!("pen_pressure '{pres}' out of 0.0..=1.0 range"));
+        }
+        let pen_active = match cols[4] {
+            "1" => true,
+            "0" => false,
+            other => return Err(format!("invalid pen_active flag '{other}'")),
+        };
+
+        if pen_active {
+            pen_active_count += 1;
+        }
+        min_pressure = min_pressure.min(pres);
+        max_pressure = max_pressure.max(pres);
+        latencies.push(lat);
+    }
+
+    if latencies.is_empty() {
+        return Err("latency CSV contains zero data samples".to_string());
+    }
+
+    latencies.sort_by(f32::total_cmp);
+    let n = latencies.len();
+    let pct = |p: f64| -> f32 {
+        let idx = ((p * (n - 1) as f64).ceil() as usize).min(n - 1);
+        latencies[idx]
+    };
+    let p50_ms = pct(0.50);
+    let p95_ms = pct(0.95);
+    let p99_ms = pct(0.99);
+    let max_ms = latencies[n - 1];
+
+    Ok(LatencyCsvReport {
+        sample_count: n,
+        pen_active_count,
+        min_pressure,
+        max_pressure,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        max_ms,
+        within_budget_16ms: p99_ms <= 16.67,
+    })
+}
+
+pub fn analyze_latency_csv_path(path: &Path) -> Result<LatencyCsvReport, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read latency CSV {}: {e}", path.display()))?;
+    analyze_latency_csv_text(&text)
+}

@@ -49,6 +49,9 @@ pub enum HostEvent {
     ToggleHeroAnim,
     CycleSunAngle,
     CycleBiome,
+    QuickSaveSession,
+    QuickLoadSession,
+    PackagePortableGame,
     PenPressure {
         pressure: f32,
         tilt_x: i32,
@@ -510,6 +513,21 @@ mod imp {
                         0x74 => {
                             // VK_F5
                             state.push_event(HostEvent::ExportAndPlayLevel);
+                            return 0;
+                        }
+                        0x75 => {
+                            // VK_F6
+                            state.push_event(HostEvent::QuickSaveSession);
+                            return 0;
+                        }
+                        0x76 => {
+                            // VK_F7
+                            state.push_event(HostEvent::QuickLoadSession);
+                            return 0;
+                        }
+                        0x77 => {
+                            // VK_F8
+                            state.push_event(HostEvent::PackagePortableGame);
                             return 0;
                         }
                         VK_ADD | VK_OEM_PLUS => {

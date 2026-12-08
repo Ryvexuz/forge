@@ -1717,3 +1717,162 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
     let _ = std::fs::remove_dir_all(&pkg_dir);
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer() {
+    use desktop_studio::modes_ui::{GEO_PKG_GAME_BTN, ModeUiAction, hit_test_mode_ui, resolve_scratch_file};
+    use desktop_studio::{
+        LatencyCsvLogger, analyze_latency_csv_path, analyze_latency_csv_text,
+        run_studio_script_file, verify_portable_game_package,
+    };
+    use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel};
+    use std::collections::BTreeMap;
+    use studio_shell::{AudioMasterFx, StudioId};
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+
+    // 1. End-to-end .bs script parity (set_audio_fx, set_biome, set_nodegraph, save_session, package_game, query)
+    let sess_path = resolve_scratch_file("wave_j_script.bssession");
+    let pkg_dir = resolve_scratch_file("wave_j_script_pkg");
+    let script_path = resolve_scratch_file("wave_j_recipe.bs");
+    let _ = std::fs::remove_file(&sess_path);
+    let _ = std::fs::remove_dir_all(&pkg_dir);
+
+    let script = format!(
+        "# Wave J end-to-end pipeline recipe\n\
+         run_studio audio\n\
+         set_audio_fx warm\n\
+         set_biome volcanic\n\
+         set_nodegraph 0.65 0.40\n\
+         save_session {}\n\
+         package_game {}\n\
+         query biome\n\
+         query audio_fx\n\
+         query nodegraph\n\
+         query core_copies\n",
+        sess_path.display(),
+        pkg_dir.display()
+    );
+    let out = app.run_script_text(&script).expect("run Wave J script");
+    assert_eq!(out.executed_commands, 10);
+    let qmap: BTreeMap<_, _> = out.queries.into_iter().collect();
+    assert_eq!(qmap["biome"], "volcanic");
+    assert_eq!(qmap["audio_fx"], "warm");
+    assert!(
+        qmap["nodegraph"].contains("blend=0.65;solid=0.40"),
+        "unexpected nodegraph query: {}",
+        qmap["nodegraph"]
+    );
+    assert_eq!(qmap["core_copies"], "0");
+
+    // Also exercise standalone CLI file runner
+    std::fs::write(
+        &script_path,
+        "run_studio geo\nset_biome forest\nset_audio_fx lowpass\nquery biome\nquery audio_fx\n",
+    )
+    .unwrap();
+    let cli_summary = run_studio_script_file(&script_path).unwrap();
+    let _ = std::fs::remove_file(&script_path);
+    assert!(cli_summary.contains("biome=forest"));
+    assert!(cli_summary.contains("audio_fx=lowpass"));
+
+    // Verify scripted BSSESSION 1 reload + packaged 8-entity authored playable course
+    let mut reloaded = DesktopStudioApp::new();
+    let loaded_sess = reloaded.load_session_from_path(&sess_path).unwrap();
+    let _ = std::fs::remove_file(&sess_path);
+    assert_eq!(loaded_sess.biome, LevelBiome::Volcanic);
+    assert_eq!(loaded_sess.audio_fx, AudioMasterFx::WarmDrive);
+    assert!((loaded_sess.nodegraph_blend - 0.65).abs() < 1e-4);
+    assert!((loaded_sess.nodegraph_solid - 0.40).abs() < 1e-4);
+
+    assert!(verify_portable_game_package(&pkg_dir).unwrap() >= 6);
+    let pkg_level = PlayableLevel::load_from_path(&pkg_dir.join("assets").join("level.bslevel")).unwrap();
+    assert_eq!(pkg_level.entities.len(), 8);
+    assert_eq!(
+        pkg_level
+            .entities
+            .iter()
+            .filter(|e| e.kind == LevelEntityKind::Crystal)
+            .count(),
+        4
+    );
+    assert_eq!(
+        pkg_level
+            .entities
+            .iter()
+            .filter(|e| e.kind == LevelEntityKind::PatrolDrone)
+            .count(),
+        2
+    );
+    let _ = std::fs::remove_dir_all(&pkg_dir);
+
+    // 2. In-window F6/F7 quicksave/reload & GEO_PKG_GAME_BTN UI button
+    let quicksave_path = resolve_scratch_file("studio_quicksave.bssession");
+    let _ = std::fs::remove_file(&quicksave_path);
+    assert!(app.handle_event(HostEvent::QuickSaveSession).unwrap());
+    assert!(quicksave_path.is_file());
+    app.cycle_biome();
+    app.workspace.interactive.audio.master_fx = AudioMasterFx::Clean;
+    assert_ne!(app.active_biome, LevelBiome::Volcanic);
+    assert!(app.handle_event(HostEvent::QuickLoadSession).unwrap());
+    assert_eq!(app.active_biome, LevelBiome::Volcanic);
+    assert_eq!(app.workspace.interactive.audio.master_fx, AudioMasterFx::WarmDrive);
+    let _ = std::fs::remove_file(&quicksave_path);
+
+    let pkg_act = hit_test_mode_ui(
+        StudioId::Geo,
+        GEO_PKG_GAME_BTN.x + 12,
+        GEO_PKG_GAME_BTN.y + 8,
+        false,
+    )
+    .expect("hit GEO_PKG_GAME_BTN");
+    assert_eq!(pkg_act, ModeUiAction::GeoPackageGame);
+    app.select_studio(StudioId::Geo);
+    app.execute_mode_ui_action(pkg_act).unwrap();
+    let studio_pkg_dir = resolve_scratch_file("studio_game_pkg");
+    assert!(verify_portable_game_package(&studio_pkg_dir).unwrap() >= 6);
+    let _ = std::fs::remove_dir_all(&studio_pkg_dir);
+
+    // 3. Hardware latency CSV analyzer + negative controls
+    let lat_csv = resolve_scratch_file("wave_j_latency_pass.csv");
+    {
+        let mut logger = LatencyCsvLogger::create(&lat_csv).unwrap();
+        for (idx, (ms, pres, active)) in [
+            (1.200_f32, 0.25_f32, false),
+            (2.500, 0.40, true),
+            (4.000, 0.65, true),
+            (6.800, 0.85, true),
+            (9.500, 1.00, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            logger.log_sample((idx + 1) as u64, ms, pres, active).unwrap();
+        }
+    }
+    let report = analyze_latency_csv_path(&lat_csv).unwrap();
+    let _ = std::fs::remove_file(&lat_csv);
+    assert_eq!(report.sample_count, 5);
+    assert_eq!(report.pen_active_count, 3);
+    assert!((report.p50_ms - 4.0).abs() < 1e-3);
+    assert!((report.p99_ms - 9.5).abs() < 1e-3);
+    assert!((report.max_ms - 9.5).abs() < 1e-3);
+    assert!(report.within_budget_16ms);
+    assert!(report.summary_line().contains("budget_16ms=true"));
+
+    // Over-budget, malformed header, and negative latency negative controls
+    let over_budget = analyze_latency_csv_text(
+        "version,sample_idx,latency_ms,pen_pressure,pen_active\n1,1,22.500,0.800,1\n",
+    )
+    .unwrap();
+    assert!(!over_budget.within_budget_16ms);
+    assert!(analyze_latency_csv_text("bad_header\n1,1,2.0,0.5,1\n").is_err());
+    assert!(
+        analyze_latency_csv_text(
+            "version,sample_idx,latency_ms,pen_pressure,pen_active\n1,1,-0.5,0.5,1\n"
+        )
+        .is_err()
+    );
+    assert_eq!(app.workspace.context.core_copies, 0);
+}

@@ -7,8 +7,8 @@ pub mod viewport;
 pub mod win32_host;
 
 pub use session::{
-    LatencyCsvLogger, ProceduralTextureGraph, StudioSessionData, fnv1a64,
-    verify_portable_game_package,
+    LatencyCsvLogger, LatencyCsvReport, ProceduralTextureGraph, StudioSessionData,
+    analyze_latency_csv_path, analyze_latency_csv_text, fnv1a64, verify_portable_game_package,
 };
 
 use std::collections::BTreeSet;
@@ -1268,9 +1268,121 @@ impl DesktopStudioApp {
         Ok(data)
     }
 
+    /// Populates a structured 8-entity playable course (1 spawn, 4 crystals, 2 drones, 1 landmark)
+    /// across the terrain when no custom entities have been placed yet.
+    pub fn populate_authored_demo_course(&mut self) {
+        if !self.placed_entities.is_empty() {
+            return;
+        }
+        let specs = [
+            (0.50_f32, 0.50_f32, LevelEntityKind::PlayerSpawn),
+            (0.36, 0.42, LevelEntityKind::Crystal),
+            (0.64, 0.40, LevelEntityKind::Crystal),
+            (0.62, 0.64, LevelEntityKind::Crystal),
+            (0.38, 0.66, LevelEntityKind::Crystal),
+            (0.50, 0.34, LevelEntityKind::PatrolDrone),
+            (0.50, 0.68, LevelEntityKind::PatrolDrone),
+            (0.74, 0.52, LevelEntityKind::Prop),
+        ];
+        for (nx, ny, kind) in specs {
+            if self.place_entity_at_norm(nx, ny, kind).is_none() {
+                let hx = (nx - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
+                let hz = (ny - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
+                let hy = sample_terrain_height(&self.sculpt_positions, hx, hz);
+                let id = self.next_entity_id;
+                self.next_entity_id += 1;
+                let speed = match kind {
+                    LevelEntityKind::PatrolDrone => 5.5,
+                    _ => 0.0,
+                };
+                self.placed_entities.push(LevelEntity {
+                    id,
+                    name: format!("{}_{}", kind.as_str(), id),
+                    kind,
+                    pos: [hx, hy, hz],
+                    yaw: 0.0,
+                    speed,
+                });
+            }
+        }
+    }
+
     pub fn run_script_text(&mut self, script: &str) -> Result<studio_shell::ScriptOutput, String> {
-        let out = studio_shell::exec_script(&mut self.workspace, script)
-            .map_err(|e| e.to_string())?;
+        let mut out = studio_shell::ScriptOutput::default();
+        for (idx, raw_line) in script.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            match tokens[0] {
+                "set_biome" => {
+                    if tokens.len() != 2 {
+                        return Err(format!("script line {line_no}: usage: set_biome <alpine|forest|volcanic>"));
+                    }
+                    let biome = LevelBiome::parse(tokens[1])
+                        .map_err(|e| format!("script line {line_no}: {e}"))?;
+                    self.active_biome = biome;
+                    self.apply_biome_palette();
+                    out.executed_commands += 1;
+                }
+                "set_nodegraph" => {
+                    if tokens.len() != 3 {
+                        return Err(format!("script line {line_no}: usage: set_nodegraph <blend> <solid>"));
+                    }
+                    let blend: f64 = tokens[1]
+                        .parse()
+                        .map_err(|_| format!("script line {line_no}: bad blend '{}'", tokens[1]))?;
+                    let solid: f64 = tokens[2]
+                        .parse()
+                        .map_err(|_| format!("script line {line_no}: bad solid '{}'", tokens[2]))?;
+                    self.proc_graph.set_blend_factor(blend)?;
+                    self.proc_graph.set_solid_luma(solid)?;
+                    self.refresh_canvas_from_proc_graph(&format!(
+                        "nodegraph B={:.2} S={:.2}",
+                        self.proc_graph.blend_factor(),
+                        self.proc_graph.solid_luma()
+                    ))?;
+                    out.executed_commands += 1;
+                }
+                "save_session" => {
+                    if tokens.len() != 2 {
+                        return Err(format!("script line {line_no}: usage: save_session <path>"));
+                    }
+                    self.save_session_to_path(Path::new(tokens[1]))?;
+                    out.executed_commands += 1;
+                }
+                "package_game" => {
+                    if tokens.len() != 2 {
+                        return Err(format!("script line {line_no}: usage: package_game <dir>"));
+                    }
+                    let _ = export_portable_game_package(Path::new(tokens[1]), None)?;
+                    out.executed_commands += 1;
+                }
+                "query" if tokens.len() == 2 && tokens[1] == "biome" => {
+                    out.queries
+                        .push(("biome".to_string(), self.active_biome.as_str().to_string()));
+                    out.executed_commands += 1;
+                }
+                "query" if tokens.len() == 2 && tokens[1] == "nodegraph" => {
+                    let summary = format!(
+                        "blend={:.2};solid={:.2};evals={}",
+                        self.proc_graph.blend_factor(),
+                        self.proc_graph.solid_luma(),
+                        self.proc_graph.eval_calls()
+                    );
+                    out.queries.push(("nodegraph".to_string(), summary));
+                    out.executed_commands += 1;
+                }
+                _ => {
+                    let sub = studio_shell::exec_script(&mut self.workspace, line)
+                        .map_err(|e| format!("script line {line_no}: {e}"))?;
+                    out.executed_commands += sub.executed_commands;
+                    out.queries.extend(sub.queries);
+                }
+            }
+        }
         if let Some(preset) = self
             .presets
             .iter()
@@ -1767,6 +1879,10 @@ impl DesktopStudioApp {
             }
             ModeUiAction::GeoCycleBiome => {
                 let _ = self.cycle_biome();
+            }
+            ModeUiAction::GeoPackageGame => {
+                let summary = export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
+                self.mode_status = summary;
             }
             ModeUiAction::ImagePaintStart { u, v } => {
                 self.workspace.switch_mode(StudioMode::Paint);
@@ -2769,6 +2885,23 @@ impl DesktopStudioApp {
             }
             HostEvent::CycleBiome => {
                 let _ = self.cycle_biome();
+            }
+            HostEvent::QuickSaveSession => {
+                self.save_session_to_path(&resolve_scratch_file("studio_quicksave.bssession"))?;
+                self.mode_status = "session saved (F6)".to_string();
+            }
+            HostEvent::QuickLoadSession => {
+                let p = resolve_scratch_file("studio_quicksave.bssession");
+                if p.is_file() {
+                    let _ = self.load_session_from_path(&p)?;
+                    self.mode_status = "session loaded (F7)".to_string();
+                } else {
+                    self.mode_status = "no quicksave session yet".to_string();
+                }
+            }
+            HostEvent::PackagePortableGame => {
+                let summary = export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
+                self.mode_status = summary;
             }
             HostEvent::PenPressure {
                 pressure,
@@ -3886,6 +4019,7 @@ pub fn export_portable_game_package(
     std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes).map_err(|e| e.to_string())?;
 
     app.select_studio(StudioId::Geo);
+    app.populate_authored_demo_course();
     let _ = app.export_level_to_path(&assets_dir.join("level.bslevel"))?;
     let level_bytes =
         std::fs::read(assets_dir.join("level.bslevel")).map_err(|e| e.to_string())?;

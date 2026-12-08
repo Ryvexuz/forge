@@ -6,6 +6,7 @@ use std::fmt;
 use asset_db::AssetKind;
 use live_link::{FemAnalysisPayload, MaterialSpec};
 
+use crate::interactive::AudioMasterFx;
 use crate::shell::{StudioMode, StudioTheme, StudioWorkspace};
 use crate::studios::{StudioId, execute_studio_preset};
 
@@ -229,6 +230,13 @@ pub fn exec_script(ws: &mut StudioWorkspace, script: &str) -> Result<ScriptOutpu
                 let studio = parse_studio(tokens[1], line_no)?;
                 execute_studio_preset(ws, studio).map_err(|e| err(line_no, e))?;
             }
+            "set_audio_fx" => {
+                if tokens.len() != 2 {
+                    return Err(err(line_no, "usage: set_audio_fx <clean|warm|lowpass>"));
+                }
+                let fx = AudioMasterFx::parse(tokens[1]).map_err(|e| err(line_no, e))?;
+                ws.interactive.audio.master_fx = fx;
+            }
             "build_level" => {
                 if tokens.len() < 2 {
                     return Err(err(line_no, "usage: build_level <brief...>"));
@@ -274,6 +282,7 @@ fn eval_query(
     let val = match args[0] {
         "mode" => mode_name(ws.active_mode).to_string(),
         "theme" => theme_name(ws.theme).to_string(),
+        "audio_fx" => ws.interactive.audio.master_fx.as_str().to_string(),
         "core_copies" => ws.context.core_copies.to_string(),
         "asset_count" => ws.context.doc.db.asset_count().to_string(),
         "camera" => {
