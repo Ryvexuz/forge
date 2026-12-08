@@ -125,6 +125,9 @@ version = "0.1.0"
 [[package]]
 name = "audio-dsp"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "autocfg"
@@ -463,6 +466,9 @@ version = "0.1.0"
 [[package]]
 name = "debugger-profiler"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "defer"
@@ -1480,6 +1486,7 @@ name = "mediaio"
 version = "0.1.0"
 dependencies = [
  "exr",
+ "foundation",
  "jpeg-encoder",
  "png",
  "zune-jpeg",
