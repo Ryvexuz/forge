@@ -636,3 +636,60 @@ fn wave_g_pressure_painting_and_stereo_step_pcm16() {
     let silent = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
     assert!(silent.iter().all(|&s| s == 0));
 }
+
+#[test]
+fn wave_i_audio_master_fx_and_dev_symbol_jump() {
+    use studio_shell::AudioMasterFx;
+
+    let mut ws = StudioWorkspace::default();
+    assert_eq!(ws.interactive.audio.master_fx, AudioMasterFx::Clean);
+    let clean = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+
+    assert_eq!(ws.interactive.audio.cycle_master_fx(), AudioMasterFx::WarmDrive);
+    let warm = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert_ne!(warm, clean);
+
+    assert_eq!(ws.interactive.audio.cycle_master_fx(), AudioMasterFx::LowPass);
+    let lpf = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert_ne!(lpf, clean);
+    assert_ne!(lpf, warm);
+
+    let hf_energy = |pcm: &[i16]| -> u64 {
+        pcm.windows(4)
+            .step_by(2)
+            .map(|w| (w[0] as i64).abs_diff(w[2] as i64))
+            .sum()
+    };
+    assert!(
+        hf_energy(&lpf) < hf_energy(&clean),
+        "LowPass FX must attenuate sample-to-sample high-frequency delta"
+    );
+    assert_eq!(ws.interactive.audio.cycle_master_fx(), AudioMasterFx::Clean);
+    assert!(AudioMasterFx::parse("reverb_fake").is_err());
+
+    ws.interactive.dev.edit_lines = vec![
+        "// header".to_string(),
+        "pub struct Widget { id: u32 }".to_string(),
+        "impl Widget {".to_string(),
+        "    pub fn compute(&self) -> u32 { self.id }".to_string(),
+        "}".to_string(),
+    ];
+    ws.interactive.dev.cursor_line = 0;
+    assert_eq!(
+        ws.interactive.dev.jump_next_symbol(),
+        Some((1, "Widget".to_string()))
+    );
+    assert_eq!(
+        ws.interactive.dev.jump_next_symbol(),
+        Some((2, "Widget".to_string()))
+    );
+    assert_eq!(
+        ws.interactive.dev.jump_next_symbol(),
+        Some((3, "compute".to_string()))
+    );
+    assert_eq!(
+        ws.interactive.dev.jump_next_symbol(),
+        Some((1, "Widget".to_string()))
+    );
+    assert_eq!(ws.context.core_copies, 0);
+}

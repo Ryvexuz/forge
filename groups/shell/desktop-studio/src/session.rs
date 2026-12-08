@@ -12,6 +12,7 @@ use nodegraph::history::{Command, History};
 use nodegraph::kind::KindRegistry;
 use nodegraph::kinds::register_all;
 use nodegraph::value::Value;
+use studio_shell::AudioMasterFx;
 
 struct SetParamCmd {
     node: NodeId,
@@ -42,6 +43,7 @@ pub struct ProceduralTextureGraph {
     graph: Graph,
     evaluator: Evaluator,
     history: History<'static, Graph, GraphError>,
+    solid_node: NodeId,
     blend_node: NodeId,
 }
 
@@ -68,7 +70,7 @@ impl ProceduralTextureGraph {
         let blur = graph
             .add_node(&registry, "image.blur", vec![], Position { x: 160.0, y: 0.0 })
             .expect("image.blur");
-        let solid = graph
+        let solid_node = graph
             .add_node(
                 &registry,
                 "image.solid",
@@ -87,13 +89,14 @@ impl ProceduralTextureGraph {
 
         graph.connect(grad, "out", blur, "a").expect("grad->blur");
         graph.connect(blur, "out", blend_node, "a").expect("blur->blend.a");
-        graph.connect(solid, "out", blend_node, "b").expect("solid->blend.b");
+        graph.connect(solid_node, "out", blend_node, "b").expect("solid->blend.b");
 
         Self {
             registry,
             graph,
             evaluator: Evaluator::new(),
             history: History::new(),
+            solid_node,
             blend_node,
         }
     }
@@ -137,6 +140,45 @@ impl ProceduralTextureGraph {
         Ok(next)
     }
 
+    pub fn solid_luma(&self) -> f64 {
+        self.graph
+            .node(self.solid_node)
+            .and_then(|n| n.params.iter().find(|(k, _)| k == "value"))
+            .and_then(|(_, v)| match v {
+                Value::F64(f) => Some(*f),
+                _ => None,
+            })
+            .unwrap_or(0.72)
+    }
+
+    pub fn set_solid_luma(&mut self, luma: f64) -> Result<(), String> {
+        if !luma.is_finite() {
+            return Err("nodegraph solid luma must be finite".to_string());
+        }
+        let clamped = luma.clamp(0.0, 1.0);
+        let cmd = Box::new(SetParamCmd {
+            node: self.solid_node,
+            name: "value".to_string(),
+            new_value: Value::F64(clamped),
+            old_value: None,
+        });
+        self.history
+            .run(&mut self.graph, cmd)
+            .map_err(|e| format!("nodegraph solid edit failed: {e}"))
+    }
+
+    pub fn cycle_solid_luma(&mut self) -> Result<f64, String> {
+        const STEPS: [f64; 4] = [0.25, 0.50, 0.72, 0.95];
+        let cur = self.solid_luma();
+        let next = STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > cur + 0.04)
+            .unwrap_or(STEPS[0]);
+        self.set_solid_luma(next)?;
+        Ok(next)
+    }
+
     pub fn undo(&mut self) -> Result<bool, String> {
         self.history
             .undo(&mut self.graph)
@@ -151,6 +193,10 @@ impl ProceduralTextureGraph {
 
     pub fn undo_len(&self) -> usize {
         self.history.undo_len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.history.redo_len()
     }
 
     pub fn node_count(&self) -> usize {
@@ -203,8 +249,10 @@ pub struct StudioSessionData {
     pub audio_steps: [[bool; 16]; 4],
     pub audio_muted: [bool; 4],
     pub audio_gain: [f32; 4],
+    pub audio_fx: AudioMasterFx,
     pub media_playhead_sec: f32,
     pub nodegraph_blend: f64,
+    pub nodegraph_solid: f64,
 }
 
 impl StudioSessionData {
@@ -232,12 +280,14 @@ impl StudioSessionData {
             "audio_gain={:.4},{:.4},{:.4},{:.4}\n",
             self.audio_gain[0], self.audio_gain[1], self.audio_gain[2], self.audio_gain[3]
         ));
+        out.push_str(&format!("audio_fx={}\n", self.audio_fx.as_str()));
         for (t, row) in self.audio_steps.iter().enumerate() {
             let bits: String = row.iter().map(|&on| if on { '1' } else { '0' }).collect();
             out.push_str(&format!("audio_step_{t}={bits}\n"));
         }
         out.push_str(&format!("media_playhead={:.6}\n", self.media_playhead_sec));
         out.push_str(&format!("nodegraph_blend={:.6}\n", self.nodegraph_blend));
+        out.push_str(&format!("nodegraph_solid={:.6}\n", self.nodegraph_solid));
         out
     }
 
@@ -263,8 +313,10 @@ impl StudioSessionData {
             audio_steps: [[false; 16]; 4],
             audio_muted: [false; 4],
             audio_gain: [1.0; 4],
+            audio_fx: AudioMasterFx::Clean,
             media_playhead_sec: 2.0,
             nodegraph_blend: 0.35,
+            nodegraph_solid: 0.72,
         };
 
         for line in lines {
@@ -341,6 +393,9 @@ impl StudioSessionData {
                         data.audio_steps[t][s] = ch == b'1';
                     }
                 }
+                "audio_fx" => {
+                    data.audio_fx = AudioMasterFx::parse(v)?;
+                }
                 "media_playhead" => {
                     data.media_playhead_sec = parse_finite_f32(v, k)?.max(0.0);
                 }
@@ -350,6 +405,13 @@ impl StudioSessionData {
                         return Err("non-finite nodegraph_blend".to_string());
                     }
                     data.nodegraph_blend = f.clamp(0.0, 1.0);
+                }
+                "nodegraph_solid" => {
+                    let f: f64 = v.parse().map_err(|_| format!("bad float '{v}'"))?;
+                    if !f.is_finite() {
+                        return Err("non-finite nodegraph_solid".to_string());
+                    }
+                    data.nodegraph_solid = f.clamp(0.0, 1.0);
                 }
                 other => return Err(format!("unknown session key '{other}'")),
             }
@@ -436,4 +498,99 @@ impl LatencyCsvLogger {
             .flush()
             .map_err(|e| format!("failed to flush latency CSV sample: {e}"))
     }
+}
+
+pub const GAME_PKG_HEADER: &str = "BSGAMEPKG 1";
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Verifies a self-contained portable game package created by `export_portable_game_package`
+/// (`PACKAGE_MANIFEST.txt` header `BSGAMEPKG 1`, exact byte lengths, `fnv1a64` hashes, relative paths,
+/// and relocatable `launch_playtest.bat` with zero hardcoded drive paths).
+pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
+    let manifest_path = pkg_dir.join("PACKAGE_MANIFEST.txt");
+    let manifest_txt = std::fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+    let mut lines = manifest_txt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let Some(header) = lines.next() else {
+        return Err("empty PACKAGE_MANIFEST.txt".to_string());
+    };
+    if header != GAME_PKG_HEADER {
+        return Err(format!(
+            "invalid package manifest header '{header}' (expected '{GAME_PKG_HEADER}')"
+        ));
+    }
+
+    let mut verified_count = 0usize;
+    for line in lines {
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() != 3 {
+            return Err(format!("malformed package manifest entry '{line}'"));
+        }
+        let rel = parts[0];
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.starts_with('\\')
+            || rel.contains('\\')
+            || rel.contains(':')
+            || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(format!("unsafe relative path in manifest: '{rel}'"));
+        }
+        let expected_size: usize = parts[1]
+            .parse()
+            .map_err(|_| format!("bad size '{}' for '{rel}'", parts[1]))?;
+        let expected_hash = parts[2];
+
+        let mut target = pkg_dir.to_path_buf();
+        for seg in rel.split('/') {
+            target.push(seg);
+        }
+        let bytes = std::fs::read(&target)
+            .map_err(|e| format!("missing package file '{}': {e}", target.display()))?;
+        if bytes.len() != expected_size {
+            return Err(format!(
+                "size mismatch for '{rel}': expected {expected_size}, got {}",
+                bytes.len()
+            ));
+        }
+        let got_hash = format!("{:016x}", fnv1a64(&bytes));
+        if got_hash != expected_hash {
+            return Err(format!(
+                "checksum mismatch for '{rel}': expected {expected_hash}, got {got_hash}"
+            ));
+        }
+        verified_count += 1;
+    }
+
+    if verified_count < 5 {
+        return Err(format!(
+            "incomplete portable game package: only {verified_count} verified files (expected >= 5)"
+        ));
+    }
+
+    let bat_path = pkg_dir.join("launch_playtest.bat");
+    let bat = std::fs::read_to_string(&bat_path)
+        .map_err(|e| format!("missing launcher script {}: {e}", bat_path.display()))?;
+    if !bat.contains("%~dp0") {
+        return Err("launch_playtest.bat must use relocatable %~dp0 paths".to_string());
+    }
+    let has_drive_path = bat.as_bytes().windows(2).any(|w| {
+        w[0].is_ascii_alphabetic() && w[1] == b':'
+    });
+    if has_drive_path {
+        return Err("launch_playtest.bat must not contain hardcoded drive letters".to_string());
+    }
+
+    Ok(verified_count)
 }

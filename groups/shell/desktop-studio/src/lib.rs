@@ -6,7 +6,10 @@ pub mod session;
 pub mod viewport;
 pub mod win32_host;
 
-pub use session::{LatencyCsvLogger, ProceduralTextureGraph, StudioSessionData};
+pub use session::{
+    LatencyCsvLogger, ProceduralTextureGraph, StudioSessionData, fnv1a64,
+    verify_portable_game_package,
+};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -1132,11 +1135,8 @@ impl DesktopStudioApp {
         self.mode_status = format!("biome: {}", self.active_biome.as_str().to_ascii_uppercase());
     }
 
-    /// Evaluates `ProceduralTextureGraph` (`groups/shell/nodegraph`), fills `TexturePaintCanvas`,
-    /// commits to `AssetDb`, and refreshes hero 3D albedo if active.
-    pub fn apply_procedural_nodegraph_to_canvas(&mut self) -> Result<f64, String> {
+    fn refresh_canvas_from_proc_graph(&mut self, action_label: &str) -> Result<(), String> {
         self.workspace.switch_mode(StudioMode::Paint);
-        let factor = self.proc_graph.cycle_blend_factor()?;
         let tint = self.workspace.interactive.paint.brush_color;
         let rgba = self.proc_graph.evaluate_rgba(tint)?;
         self.workspace.interactive.paint.begin_stroke();
@@ -1153,8 +1153,50 @@ impl DesktopStudioApp {
         if self.hero_mesh_active {
             let _ = self.load_hero_mesh_to_visbuffer();
         }
-        self.mode_status = format!("nodegraph B={factor:.2} -> v{ver}");
+        self.mode_status = format!("{action_label} -> v{ver}");
+        Ok(())
+    }
+
+    /// Evaluates `ProceduralTextureGraph` (`groups/shell/nodegraph`), fills `TexturePaintCanvas`,
+    /// commits to `AssetDb`, and refreshes hero 3D albedo if active.
+    pub fn apply_procedural_nodegraph_to_canvas(&mut self) -> Result<f64, String> {
+        let factor = self.proc_graph.cycle_blend_factor()?;
+        self.refresh_canvas_from_proc_graph(&format!("nodegraph B={factor:.2}"))?;
         Ok(factor)
+    }
+
+    pub fn cycle_procedural_nodegraph_solid(&mut self) -> Result<f64, String> {
+        let luma = self.proc_graph.cycle_solid_luma()?;
+        self.refresh_canvas_from_proc_graph(&format!("nodegraph SLD={luma:.2}"))?;
+        Ok(luma)
+    }
+
+    pub fn undo_procedural_nodegraph(&mut self) -> Result<bool, String> {
+        if !self.proc_graph.undo()? {
+            self.mode_status = "nodegraph: nothing to undo".to_string();
+            return Ok(false);
+        }
+        let label = format!(
+            "nodegraph undo B={:.2} S={:.2}",
+            self.proc_graph.blend_factor(),
+            self.proc_graph.solid_luma()
+        );
+        self.refresh_canvas_from_proc_graph(&label)?;
+        Ok(true)
+    }
+
+    pub fn redo_procedural_nodegraph(&mut self) -> Result<bool, String> {
+        if !self.proc_graph.redo()? {
+            self.mode_status = "nodegraph: nothing to redo".to_string();
+            return Ok(false);
+        }
+        let label = format!(
+            "nodegraph redo B={:.2} S={:.2}",
+            self.proc_graph.blend_factor(),
+            self.proc_graph.solid_luma()
+        );
+        self.refresh_canvas_from_proc_graph(&label)?;
+        Ok(true)
     }
 
     pub fn capture_session(&self) -> StudioSessionData {
@@ -1175,8 +1217,10 @@ impl DesktopStudioApp {
             audio_steps: self.workspace.interactive.audio.steps,
             audio_muted: self.workspace.interactive.audio.track_muted,
             audio_gain: self.workspace.interactive.audio.track_gain,
+            audio_fx: self.workspace.interactive.audio.master_fx,
             media_playhead_sec: self.workspace.interactive.media.playhead_sec,
             nodegraph_blend: self.proc_graph.blend_factor(),
+            nodegraph_solid: self.proc_graph.solid_luma(),
         }
     }
 
@@ -1199,12 +1243,14 @@ impl DesktopStudioApp {
         audio.steps = data.audio_steps;
         audio.track_muted = data.audio_muted;
         audio.track_gain = data.audio_gain;
+        audio.master_fx = data.audio_fx;
         self.workspace
             .interactive
             .media
             .scrub_to(data.media_playhead_sec);
         self.sync_timeline_playhead_from_media();
         self.proc_graph.set_blend_factor(data.nodegraph_blend)?;
+        self.proc_graph.set_solid_luma(data.nodegraph_solid)?;
         self.mode_status = format!(
             "session loaded ({})",
             self.active_biome.as_str().to_ascii_uppercase()
@@ -1821,6 +1867,15 @@ impl DesktopStudioApp {
             ModeUiAction::ImageApplyProcGraph => {
                 let _ = self.apply_procedural_nodegraph_to_canvas()?;
             }
+            ModeUiAction::ImageCycleProcSolid => {
+                let _ = self.cycle_procedural_nodegraph_solid()?;
+            }
+            ModeUiAction::ImageProcUndo => {
+                let _ = self.undo_procedural_nodegraph()?;
+            }
+            ModeUiAction::ImageProcRedo => {
+                let _ = self.redo_procedural_nodegraph()?;
+            }
             ModeUiAction::DevScanWorkspace => {
                 let _ = self.scan_dev_workspace()?;
             }
@@ -1866,6 +1921,13 @@ impl DesktopStudioApp {
                         let next = (dev.selected_file_idx + 1) % dev.files.len();
                         dev.select_file(next, &forge_root);
                     }
+                }
+            }
+            ModeUiAction::DevJumpNextSymbol => {
+                if let Some((line_idx, sym)) = self.workspace.interactive.dev.jump_next_symbol() {
+                    self.mode_status = format!("sym: {sym} L{}", line_idx + 1);
+                } else {
+                    self.mode_status = "no rust symbol in file".to_string();
                 }
             }
             ModeUiAction::DevJumpError => {
@@ -2003,6 +2065,10 @@ impl DesktopStudioApp {
                     studio_shell::AudioPatternState::track_name(t),
                     self.workspace.interactive.audio.track_gain[t] * 100.0
                 );
+            }
+            ModeUiAction::AudioCycleMasterFx => {
+                let fx = self.workspace.interactive.audio.cycle_master_fx();
+                self.mode_status = format!("audio fx: {}", fx.as_str());
             }
             ModeUiAction::AudioToggleStereo => {
                 self.workspace.interactive.audio.toggle_stereo_export();
@@ -2882,7 +2948,10 @@ impl DesktopStudioApp {
             pen_active: self.pen_active,
             last_input_latency_ms: self.last_input_latency_ms,
             proc_graph_blend: self.proc_graph.blend_factor(),
+            proc_graph_solid: self.proc_graph.solid_luma(),
             proc_graph_evals: self.proc_graph.eval_calls(),
+            proc_graph_undo_len: self.proc_graph.undo_len(),
+            proc_graph_redo_len: self.proc_graph.redo_len(),
             placement_tool_label: self.placement_tool.label(),
             placed_entity_count: self.placed_entities.len(),
             placed_entities: &self.placed_entities,
@@ -3149,9 +3218,25 @@ pub struct SmokeReport {
 /// while exercising GPU VisBuffer rendering, `U` CPU/GPU toggling, live terrain
 /// sculpting (`apply_sculpt_brush`), and `camera_zoom` (near -> mid -> far).
 pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, String> {
+    run_smoke_session_with_options(None, None, None, false, frames, corrupt)
+}
+
+/// Runs a headless or Win32 smoke session with optional packaged `.bslevel`, `.glb`, `.bssession`, and `--play`.
+pub fn run_smoke_session_with_options(
+    level_path: Option<&Path>,
+    glb_path: Option<&Path>,
+    session_path: Option<&Path>,
+    start_playtest: bool,
+    frames: usize,
+    corrupt: bool,
+) -> Result<SmokeReport, String> {
     if frames == 0 {
         return Err("smoke session requires frames >= 1".to_string());
     }
+    let custom_scene = level_path.is_some()
+        || glb_path.is_some()
+        || session_path.is_some()
+        || start_playtest;
     let mut window = Win32Window::open(
         "Broadsword Studio (Smoke)",
         VIEWPORT_WIDTH,
@@ -3168,8 +3253,23 @@ pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, St
         AdaptiveVizMode::VoxelFarField,
     ];
 
+    if !corrupt && custom_scene {
+        if let Some(p) = session_path {
+            let _ = app.load_session_from_path(p)?;
+        }
+        if let Some(p) = level_path {
+            let _ = app.load_level_from_path(p)?;
+        }
+        if let Some(p) = glb_path {
+            let _ = app.load_glb_from_path(p)?;
+        }
+        if start_playtest {
+            let _ = app.toggle_playtest();
+        }
+    }
+
     // Exercise live interactive sculpt + partial dirty-cluster GPU upload with pixel-change check.
-    if !corrupt {
+    if !corrupt && !custom_scene {
         app.paused = true;
         app.camera_zoom = 0.65;
         let _ = app.run_active_preset()?;
@@ -3227,9 +3327,21 @@ pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, St
                 return Err("smoke window closed prematurely".to_string());
             }
         }
-        if (i == 1 || i == 2) && app.gpu_vis.is_some() {
+        if (i == 1 || i == 2) && app.gpu_vis.is_some() && !custom_scene {
             // Frame 1: Toggle U -> CPU fallback; Frame 2: Toggle U -> back to GPU VisBuffer.
             let _ = app.handle_event(HostEvent::ToggleGpuVisBuffer)?;
+        }
+
+        if custom_scene {
+            if start_playtest {
+                let _ = app.step_playtest(0.35, 0.0, 1.0 / 60.0);
+            }
+            let hash = app.step_and_render()?;
+            window.present(app.framebuffer())?;
+            hashes.insert(hash);
+            studios.insert(app.active_studio);
+            max_far_voxels = max_far_voxels.max(app.last_cut.voxel_bricks.len());
+            continue;
         }
 
         let studio = STUDIO_ORDER[i % STUDIO_ORDER.len()];
@@ -3256,7 +3368,7 @@ pub fn run_smoke_session(frames: usize, corrupt: bool) -> Result<SmokeReport, St
         max_far_voxels = max_far_voxels.max(app.last_cut.voxel_bricks.len());
     }
 
-    if app.sculpt_refit_count == 0 {
+    if !custom_scene && app.sculpt_refit_count == 0 {
         return Err("expected sculpt_refit_count > 0 after smoke session".to_string());
     }
     app.verify_invariants()?;
@@ -3738,6 +3850,103 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
         gbr_txt.len(),
         drl_txt.len(),
         svg_txt.len(),
+        app.workspace.context.core_copies
+    ))
+}
+
+/// Bundles a self-contained, relocatable game package (`assets/` + optional executable + `%~dp0`
+/// launcher + `BSGAMEPKG 1` checksum manifest) and verifies every entry cleanly.
+pub fn export_portable_game_package(
+    out_dir: &Path,
+    exe_override: Option<&Path>,
+) -> Result<String, String> {
+    let assets_dir = out_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir)
+        .map_err(|e| format!("failed to create game package dir {}: {e}", assets_dir.display()))?;
+
+    let mut app = DesktopStudioApp::new();
+    let _ = app.apply_procedural_nodegraph_to_canvas()?;
+    let png_bytes = app
+        .workspace
+        .interactive
+        .paint
+        .export_png_and_publish(&mut app.workspace.context.doc.db)?;
+    std::fs::write(assets_dir.join("hero_albedo.png"), &png_bytes).map_err(|e| e.to_string())?;
+
+    let _ = app.export_dcc_hero_glb(&assets_dir.join("hero_character.glb"))?;
+    let glb_bytes =
+        std::fs::read(assets_dir.join("hero_character.glb")).map_err(|e| e.to_string())?;
+
+    app.workspace.interactive.audio.master_fx = studio_shell::AudioMasterFx::WarmDrive;
+    let wav_bytes = app
+        .workspace
+        .interactive
+        .audio
+        .synthesize_stereo_wav_and_publish(&mut app.workspace.context.doc.db);
+    std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes).map_err(|e| e.to_string())?;
+
+    app.select_studio(StudioId::Geo);
+    let _ = app.export_level_to_path(&assets_dir.join("level.bslevel"))?;
+    let level_bytes =
+        std::fs::read(assets_dir.join("level.bslevel")).map_err(|e| e.to_string())?;
+
+    app.save_session_to_path(&assets_dir.join("session.bssession"))?;
+    let sess_bytes =
+        std::fs::read(assets_dir.join("session.bssession")).map_err(|e| e.to_string())?;
+
+    let mut manifest_entries: Vec<(String, Vec<u8>)> = vec![
+        ("assets/hero_albedo.png".to_string(), png_bytes),
+        ("assets/hero_character.glb".to_string(), glb_bytes),
+        ("assets/soundtrack.wav".to_string(), wav_bytes),
+        ("assets/level.bslevel".to_string(), level_bytes),
+        ("assets/session.bssession".to_string(), sess_bytes),
+    ];
+
+    let copy_candidate = exe_override.map(PathBuf::from).or_else(|| {
+        std::env::current_exe().ok().filter(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            name == "broadsword-studio.exe" || name == "broadsword-studio"
+        })
+    });
+    if let Some(src_exe) = copy_candidate
+        && src_exe.is_file()
+    {
+        let exe_bytes = std::fs::read(&src_exe)
+            .map_err(|e| format!("failed to read exe {}: {e}", src_exe.display()))?;
+        std::fs::write(out_dir.join("broadsword-studio.exe"), &exe_bytes)
+            .map_err(|e| format!("failed to copy studio exe into package: {e}"))?;
+        manifest_entries.push(("broadsword-studio.exe".to_string(), exe_bytes));
+    }
+
+    let bat_body = "@echo off\r\n\"%~dp0broadsword-studio.exe\" --level \"%~dp0assets\\level.bslevel\" --glb \"%~dp0assets\\hero_character.glb\" --session \"%~dp0assets\\session.bssession\" --play\r\n";
+    std::fs::write(out_dir.join("launch_playtest.bat"), bat_body.as_bytes())
+        .map_err(|e| e.to_string())?;
+    manifest_entries.push((
+        "launch_playtest.bat".to_string(),
+        bat_body.as_bytes().to_vec(),
+    ));
+
+    let mut manifest = String::new();
+    manifest.push_str(session::GAME_PKG_HEADER);
+    manifest.push('\n');
+    for (rel, bytes) in &manifest_entries {
+        manifest.push_str(&format!(
+            "{rel}|{}|{:016x}\n",
+            bytes.len(),
+            fnv1a64(bytes)
+        ));
+    }
+    std::fs::write(out_dir.join("PACKAGE_MANIFEST.txt"), manifest.as_bytes())
+        .map_err(|e| e.to_string())?;
+
+    let verified = verify_portable_game_package(out_dir)?;
+    app.verify_invariants()?;
+    Ok(format!(
+        "game_pkg_ok files={verified} core_copies={}",
         app.workspace.context.core_copies
     ))
 }

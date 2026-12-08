@@ -55,12 +55,16 @@ pub enum ModeUiAction {
     ImageExportPng,
     ImageApplyToHero3d,
     ImageApplyProcGraph,
+    ImageCycleProcSolid,
+    ImageProcUndo,
+    ImageProcRedo,
     // Dev
     DevScanWorkspace,
     DevPrevCrate,
     DevNextCrate,
     DevPrevFile,
     DevNextFile,
+    DevJumpNextSymbol,
     DevJumpError,
     DevRunCheck,
     DevRunTest,
@@ -76,6 +80,7 @@ pub enum ModeUiAction {
     AudioToggleMute(usize),
     AudioSelectNextTrack,
     AudioAdjustSelectedGain(f32),
+    AudioCycleMasterFx,
     AudioToggleStereo,
     AudioToggleStep { track: usize, step: usize },
     AudioPublishWav,
@@ -119,7 +124,10 @@ pub struct ModePanelView<'a> {
     pub timeline_view: &'a TimelineView,
     pub timeline_sample: TimelineDriverSample,
     pub proc_graph_blend: f64,
+    pub proc_graph_solid: f64,
     pub proc_graph_evals: u64,
+    pub proc_graph_undo_len: usize,
+    pub proc_graph_redo_len: usize,
 }
 
 // Shared layout rectangles inside the Left Inspector (`x = 24..318, y = 122..346`).
@@ -155,11 +163,15 @@ pub const IMG_COMMIT_BTN: UiRect = UiRect::new(170, 224, 66, 22);
 pub const IMG_EXPORT_PNG_BTN: UiRect = UiRect::new(242, 224, 68, 22);
 pub const IMG_VIEW_HERO_BTN: UiRect = UiRect::new(170, 250, 76, 22);
 pub const IMG_PROC_GRAPH_BTN: UiRect = UiRect::new(250, 250, 60, 22);
+pub const IMG_NODE_SOLID_BTN: UiRect = UiRect::new(32, 294, 78, 18);
+pub const IMG_NODE_UNDO_BTN: UiRect = UiRect::new(114, 294, 46, 18);
+pub const IMG_NODE_REDO_BTN: UiRect = UiRect::new(164, 294, 46, 18);
 
 // Dev rects
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
 pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
+pub const DEV_SYM_NEXT_BTN: UiRect = UiRect::new(168, 166, 38, 20);
 pub const DEV_JMP_ERR_BTN: UiRect = UiRect::new(210, 166, 40, 20);
 pub const DEV_FILE_PREV_BTN: UiRect = UiRect::new(254, 166, 26, 20);
 pub const DEV_FILE_NEXT_BTN: UiRect = UiRect::new(284, 166, 26, 20);
@@ -177,10 +189,11 @@ pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
 pub const AUDIO_BPM_DEC_BTN: UiRect = UiRect::new(154, 142, 24, 20);
 pub const AUDIO_BPM_INC_BTN: UiRect = UiRect::new(182, 142, 24, 20);
 pub const AUDIO_WAV_BTN: UiRect = UiRect::new(214, 142, 96, 20);
-pub const AUDIO_SEL_TRACK_BTN: UiRect = UiRect::new(32, 241, 78, 18);
-pub const AUDIO_GAIN_DEC_BTN: UiRect = UiRect::new(114, 241, 24, 18);
-pub const AUDIO_GAIN_INC_BTN: UiRect = UiRect::new(142, 241, 24, 18);
-pub const AUDIO_STEREO_BTN: UiRect = UiRect::new(238, 241, 72, 18);
+pub const AUDIO_SEL_TRACK_BTN: UiRect = UiRect::new(32, 241, 66, 18);
+pub const AUDIO_GAIN_DEC_BTN: UiRect = UiRect::new(102, 241, 20, 18);
+pub const AUDIO_GAIN_INC_BTN: UiRect = UiRect::new(125, 241, 20, 18);
+pub const AUDIO_FX_BTN: UiRect = UiRect::new(190, 241, 56, 18);
+pub const AUDIO_STEREO_BTN: UiRect = UiRect::new(250, 241, 60, 18);
 pub const AUDIO_GRID_X0: i32 = 46;
 pub const AUDIO_GRID_Y0: i32 = 168;
 pub const AUDIO_PAD_W: i32 = 13;
@@ -315,6 +328,12 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::ImageApplyToHero3d)
             } else if IMG_PROC_GRAPH_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageApplyProcGraph)
+            } else if IMG_NODE_SOLID_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageCycleProcSolid)
+            } else if IMG_NODE_UNDO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageProcUndo)
+            } else if IMG_NODE_REDO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageProcRedo)
             } else {
                 None
             }
@@ -326,6 +345,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::DevNextCrate)
             } else if DEV_SCAN_BTN.contains(x, y) {
                 Some(ModeUiAction::DevScanWorkspace)
+            } else if DEV_SYM_NEXT_BTN.contains(x, y) {
+                Some(ModeUiAction::DevJumpNextSymbol)
             } else if DEV_JMP_ERR_BTN.contains(x, y) {
                 Some(ModeUiAction::DevJumpError)
             } else if DEV_FILE_PREV_BTN.contains(x, y) {
@@ -429,6 +450,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::AudioAdjustSelectedGain(-0.15))
             } else if AUDIO_GAIN_INC_BTN.contains(x, y) {
                 Some(ModeUiAction::AudioAdjustSelectedGain(0.15))
+            } else if AUDIO_FX_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioCycleMasterFx)
             } else if AUDIO_STEREO_BTN.contains(x, y) {
                 Some(ModeUiAction::AudioToggleStereo)
             } else {
@@ -682,31 +705,52 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
 
     fb.draw_text(
         32,
-        280,
+        278,
         1,
         &format!("STROKES: {} | PNG: {} B", paint.stroke_count, paint.last_png_bytes),
         rgb(220, 228, 244),
     );
+    draw_button(
+        fb,
+        IMG_NODE_SOLID_BTN,
+        &format!("SLD:{:.2}", view.proc_graph_solid),
+        rgb(118, 210, 245),
+        true,
+    );
+    draw_button(
+        fb,
+        IMG_NODE_UNDO_BTN,
+        "N-UND",
+        accent,
+        view.proc_graph_undo_len > 0,
+    );
+    draw_button(
+        fb,
+        IMG_NODE_REDO_BTN,
+        "N-RED",
+        accent,
+        view.proc_graph_redo_len > 0,
+    );
     fb.draw_text(
-        32,
-        296,
+        214,
+        299,
         1,
-        &format!(
-            "NODEGRAPH: B={:.2} | EVALS={}",
-            view.proc_graph_blend, view.proc_graph_evals
-        ),
+        &format!("B:{:.2} E:{}", view.proc_graph_blend, view.proc_graph_evals),
         rgb(142, 214, 248),
     );
     fb.draw_text(
         32,
-        312,
+        315,
         1,
-        "LMB DRAG TO PAINT | N:ANIM HERO",
+        &format!(
+            "DAG: GRD->BLR->BLD<-SLD U:{} R:{}",
+            view.proc_graph_undo_len, view.proc_graph_redo_len
+        ),
         rgb(154, 170, 198),
     );
     fb.draw_text(
         32,
-        328,
+        329,
         1,
         &truncate(view.mode_status, 44),
         rgb(142, 222, 168),
@@ -740,9 +784,10 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         172,
         1,
-        &format!("FILE: {}", truncate(file_name, 22)),
+        &format!("FILE: {}", truncate(file_name, 16)),
         rgb(200, 216, 238),
     );
+    draw_button(fb, DEV_SYM_NEXT_BTN, "SYM", rgb(156, 210, 250), true);
     draw_button(fb, DEV_JMP_ERR_BTN, "JMP", rgb(242, 140, 108), !dev.last_output_lines.is_empty());
     draw_button(fb, DEV_FILE_PREV_BTN, "<", accent, false);
     draw_button(fb, DEV_FILE_NEXT_BTN, ">", accent, false);
@@ -949,7 +994,14 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     draw_button(fb, AUDIO_GAIN_DEC_BTN, "-", accent, false);
     draw_button(fb, AUDIO_GAIN_INC_BTN, "+", accent, false);
     let gain_pct = (audio.track_gain[sel_t] * 100.0).round() as i32;
-    fb.draw_text(172, 246, 1, &format!("G:{gain_pct}%"), rgb(228, 236, 248));
+    fb.draw_text(149, 246, 1, &format!("G:{gain_pct}%"), rgb(228, 236, 248));
+    draw_button(
+        fb,
+        AUDIO_FX_BTN,
+        audio.master_fx.short_label(),
+        rgb(245, 190, 92),
+        audio.master_fx != studio_shell::AudioMasterFx::Clean,
+    );
     draw_button(
         fb,
         AUDIO_STEREO_BTN,

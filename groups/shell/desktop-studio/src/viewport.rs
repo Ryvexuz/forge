@@ -521,7 +521,10 @@ pub struct ViewportRenderState<'a> {
     pub pen_active: bool,
     pub last_input_latency_ms: f32,
     pub proc_graph_blend: f64,
+    pub proc_graph_solid: f64,
     pub proc_graph_evals: u64,
+    pub proc_graph_undo_len: usize,
+    pub proc_graph_redo_len: usize,
     pub placement_tool_label: &'a str,
     pub placed_entity_count: usize,
     pub placed_entities: &'a [LevelEntity],
@@ -605,7 +608,10 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             timeline_view: state.timeline_view,
             timeline_sample: state.timeline_sample,
             proc_graph_blend: state.proc_graph_blend,
+            proc_graph_solid: state.proc_graph_solid,
             proc_graph_evals: state.proc_graph_evals,
+            proc_graph_undo_len: state.proc_graph_undo_len,
+            proc_graph_redo_len: state.proc_graph_redo_len,
         };
         render_mode_panel(fb, &mode_view, accent);
 

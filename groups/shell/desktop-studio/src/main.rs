@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use desktop_studio::{
-    export_deliverables_bundle, run_interactive_with_cli, run_smoke_session, run_studio_script_file,
+    export_deliverables_bundle, export_portable_game_package, run_interactive_with_cli,
+    run_smoke_session_with_options, run_studio_script_file,
 };
 
 fn main() {
@@ -24,6 +25,7 @@ fn main() {
     let mut latency_csv_path: Option<PathBuf> = None;
     let mut script_path: Option<PathBuf> = None;
     let mut deliverables_dir: Option<PathBuf> = None;
+    let mut package_game_dir: Option<PathBuf> = None;
     let mut start_playtest = false;
     let mut corrupt = false;
     let mut i = 0;
@@ -85,6 +87,14 @@ fn main() {
                 };
                 deliverables_dir = Some(PathBuf::from(raw));
             }
+            "--package-game" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --package-game requires an output directory");
+                    std::process::exit(1);
+                };
+                package_game_dir = Some(PathBuf::from(raw));
+            }
             "--smoke-frames" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -107,7 +117,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -145,6 +155,19 @@ fn main() {
         }
     }
 
+    if let Some(dir) = package_game_dir {
+        match export_portable_game_package(&dir, None) {
+            Ok(summary) => {
+                println!("broadsword_studio: {summary}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("broadsword_studio: package-game failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if smoke_frames.is_none() && !corrupt {
         if let Err(err) = run_interactive_with_cli(
             level_path.as_deref(),
@@ -161,7 +184,14 @@ fn main() {
     }
 
     let frames = smoke_frames.unwrap_or(9);
-    match run_smoke_session(frames, corrupt) {
+    match run_smoke_session_with_options(
+        level_path.as_deref(),
+        glb_path.as_deref(),
+        session_path.as_deref(),
+        start_playtest,
+        frames,
+        corrupt,
+    ) {
         Ok(report) => {
             println!(
                 "broadsword_studio: ok frames={} studios={} distinct_hashes={} core_copies={} adaptive_tris={} far_voxels={} sculpt_refits={} gpu={} window=win32",

@@ -898,6 +898,27 @@ impl DevWorkspaceState {
         None
     }
 
+    /// Moves the cursor cyclically to the next Rust item (`fn`/`struct`/`enum`/`trait`/`impl`) definition.
+    pub fn jump_next_symbol(&mut self) -> Option<(usize, String)> {
+        if self.edit_lines.is_empty() {
+            return None;
+        }
+        self.clamp_cursor();
+        let n = self.edit_lines.len();
+        for offset in 0..n {
+            let li = (self.cursor_line + 1 + offset) % n;
+            let trimmed = self.edit_lines[li].trim_start();
+            if let Some(sym) = extract_rust_symbol(trimmed) {
+                self.cursor_line = li;
+                self.cursor_col = 0;
+                self.show_output = false;
+                self.refresh_preview();
+                return Some((li, sym));
+            }
+        }
+        None
+    }
+
     pub fn save_current_file(&mut self, forge_root: &Path) -> Result<PathBuf, String> {
         let rel_crate = self
             .crates
@@ -1097,6 +1118,49 @@ fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     c
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioMasterFx {
+    #[default]
+    Clean,
+    WarmDrive,
+    LowPass,
+}
+
+impl AudioMasterFx {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::WarmDrive => "warm",
+            Self::LowPass => "lowpass",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Clean => "FX:CLN",
+            Self::WarmDrive => "FX:WRM",
+            Self::LowPass => "FX:LPF",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "clean" => Ok(Self::Clean),
+            "warm" => Ok(Self::WarmDrive),
+            "lowpass" => Ok(Self::LowPass),
+            other => Err(format!("unknown audio_fx '{other}'")),
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Clean => Self::WarmDrive,
+            Self::WarmDrive => Self::LowPass,
+            Self::LowPass => Self::Clean,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AudioPatternState {
     pub bpm: f32,
@@ -1107,6 +1171,7 @@ pub struct AudioPatternState {
     pub track_gain: [f32; 4],
     pub selected_track: usize,
     pub stereo_export: bool,
+    pub master_fx: AudioMasterFx,
     pub last_wav_bytes: usize,
     pub last_peak: f32,
     pub spectrum_bands: [f32; 8],
@@ -1141,6 +1206,7 @@ impl Default for AudioPatternState {
             track_gain: [1.0; 4],
             selected_track: 0,
             stereo_export: true,
+            master_fx: AudioMasterFx::Clean,
             last_wav_bytes: 0,
             last_peak: 0.0,
             spectrum_bands: [0.0; 8],
@@ -1174,6 +1240,65 @@ impl AudioPatternState {
 
     pub fn toggle_stereo_export(&mut self) {
         self.stereo_export = !self.stereo_export;
+    }
+
+    pub fn cycle_master_fx(&mut self) -> AudioMasterFx {
+        self.master_fx = self.master_fx.next();
+        self.master_fx
+    }
+
+    pub fn apply_master_fx_mono(&self, mix: &mut [f32], sample_rate: u32) {
+        if sample_rate == 0 || mix.is_empty() {
+            return;
+        }
+        match self.master_fx {
+            AudioMasterFx::Clean => {}
+            AudioMasterFx::WarmDrive => {
+                let norm = 2.2_f32.tanh();
+                for s in mix.iter_mut() {
+                    *s = ((*s * 2.2).tanh() / norm).clamp(-1.0, 1.0);
+                }
+            }
+            AudioMasterFx::LowPass => {
+                let dt = 1.0 / sample_rate as f32;
+                let rc = 1.0 / (2.0 * std::f32::consts::PI * 900.0);
+                let alpha = dt / (rc + dt);
+                let mut state = 0.0_f32;
+                for s in mix.iter_mut() {
+                    state += alpha * (*s - state);
+                    *s = state.clamp(-1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    pub fn apply_master_fx_stereo(&self, mix_lr: &mut [[f32; 2]], sample_rate: u32) {
+        if sample_rate == 0 || mix_lr.is_empty() {
+            return;
+        }
+        match self.master_fx {
+            AudioMasterFx::Clean => {}
+            AudioMasterFx::WarmDrive => {
+                let norm = 2.2_f32.tanh();
+                for [l, r] in mix_lr.iter_mut() {
+                    *l = ((*l * 2.2).tanh() / norm).clamp(-1.0, 1.0);
+                    *r = ((*r * 2.2).tanh() / norm).clamp(-1.0, 1.0);
+                }
+            }
+            AudioMasterFx::LowPass => {
+                let dt = 1.0 / sample_rate as f32;
+                let rc = 1.0 / (2.0 * std::f32::consts::PI * 900.0);
+                let alpha = dt / (rc + dt);
+                let mut state_l = 0.0_f32;
+                let mut state_r = 0.0_f32;
+                for [l, r] in mix_lr.iter_mut() {
+                    state_l += alpha * (*l - state_l);
+                    state_r += alpha * (*r - state_r);
+                    *l = state_l.clamp(-1.0, 1.0);
+                    *r = state_r.clamp(-1.0, 1.0);
+                }
+            }
+        }
     }
 
     pub const fn track_name(track: usize) -> &'static str {
@@ -1329,6 +1454,7 @@ impl AudioPatternState {
         let samples_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
         let mut mix = vec![0.0_f32; samples_per_step];
         self.synthesize_step_into(step, sample_rate, &mut mix);
+        self.apply_master_fx_mono(&mut mix, sample_rate);
         mix.into_iter()
             .map(|v| (v * i16::MAX as f32).round() as i16)
             .collect()
@@ -1344,6 +1470,7 @@ impl AudioPatternState {
         let frames_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
         let mut mix_lr = vec![[0.0_f32; 2]; frames_per_step];
         self.synthesize_step_stereo_into(step, sample_rate, &mut mix_lr);
+        self.apply_master_fx_stereo(&mut mix_lr, sample_rate);
         let mut out = Vec::with_capacity(frames_per_step * 2);
         for &[l, r] in &mix_lr {
             out.push((l * i16::MAX as f32).round() as i16);
@@ -1364,6 +1491,7 @@ impl AudioPatternState {
             let base = step * samples_per_step;
             self.synthesize_step_into(step, sample_rate, &mut mix[base..base + samples_per_step]);
         }
+        self.apply_master_fx_mono(&mut mix, sample_rate);
 
         let (peak, bands) = analyze_peak_and_bands(&mix);
         let pcm: Vec<i16> = mix
@@ -1394,6 +1522,7 @@ impl AudioPatternState {
                 &mut mix_lr[base..base + samples_per_step],
             );
         }
+        self.apply_master_fx_stereo(&mut mix_lr, sample_rate);
 
         let mono_env: Vec<f32> = mix_lr
             .iter()
@@ -1938,4 +2067,43 @@ pub struct StudioInteractiveState {
     pub media: MediaStudioState,
     pub eda: EdaStudioState,
     pub sim: SimStudioState,
+}
+
+fn extract_rust_symbol(trimmed: &str) -> Option<String> {
+    const PREFIXES: [&str; 16] = [
+        "pub async fn ",
+        "pub const fn ",
+        "pub unsafe fn ",
+        "pub fn ",
+        "async fn ",
+        "const fn ",
+        "unsafe fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+        "impl ",
+        "impl<",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let tail = if prefix == "impl<" {
+                rest.find('>').map_or(rest, |idx| &rest[idx + 1..]).trim_start()
+            } else {
+                rest.trim_start()
+            };
+            let ident: String = tail
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+            return Some(prefix.trim().to_string());
+        }
+    }
+    None
 }

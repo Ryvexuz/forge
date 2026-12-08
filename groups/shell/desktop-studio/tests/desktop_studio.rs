@@ -1545,3 +1545,175 @@ fn wave_h_live_nodegraph_session_roundtrip_script_and_latency_csv() {
     assert!(csv.contains("1,2,4.100,0.900,0"));
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package() {
+    use desktop_studio::modes_ui::{
+        AUDIO_FX_BTN, DEV_SYM_NEXT_BTN, IMG_NODE_REDO_BTN, IMG_NODE_SOLID_BTN,
+        IMG_NODE_UNDO_BTN, IMG_PROC_GRAPH_BTN, hit_test_mode_ui, resolve_scratch_file,
+    };
+    use desktop_studio::{
+        StudioSessionData, export_portable_game_package, run_smoke_session_with_options,
+        verify_portable_game_package,
+    };
+    use studio_shell::{AudioMasterFx, StudioId};
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+
+    // 1. Live nodegraph solid cycle + lazy cache + Undo/Redo UI buttons
+    app.select_studio(StudioId::ImageTexture);
+    let act_blend = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_PROC_GRAPH_BTN.x + 8,
+        IMG_PROC_GRAPH_BTN.y + 8,
+        false,
+    )
+    .expect("hit IMG_PROC_GRAPH_BTN");
+    app.execute_mode_ui_action(act_blend).unwrap();
+    assert_eq!(app.proc_graph.eval_calls(), 4);
+    let after_blend_pixels = app.workspace.interactive.paint.pixels.clone();
+
+    let act_solid = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_NODE_SOLID_BTN.x + 8,
+        IMG_NODE_SOLID_BTN.y + 6,
+        false,
+    )
+    .expect("hit IMG_NODE_SOLID_BTN");
+    app.execute_mode_ui_action(act_solid).unwrap();
+    // Only solid + downstream blend re-evaluate (lazy DAG skips gradient & blur -> +2 calls).
+    assert_eq!(app.proc_graph.eval_calls(), 6);
+    let s1 = app.proc_graph.solid_luma();
+    assert!((s1 - 0.72).abs() > 1e-4);
+    assert_ne!(app.workspace.interactive.paint.pixels, after_blend_pixels);
+    let after_solid_pixels = app.workspace.interactive.paint.pixels.clone();
+
+    let act_undo = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_NODE_UNDO_BTN.x + 8,
+        IMG_NODE_UNDO_BTN.y + 6,
+        false,
+    )
+    .expect("hit IMG_NODE_UNDO_BTN");
+    app.execute_mode_ui_action(act_undo).unwrap();
+    assert!((app.proc_graph.solid_luma() - 0.72).abs() < 1e-6);
+    assert_eq!(app.proc_graph.undo_len(), 1);
+    assert_eq!(app.proc_graph.redo_len(), 1);
+    assert_eq!(app.workspace.interactive.paint.pixels, after_blend_pixels);
+
+    let act_redo = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_NODE_REDO_BTN.x + 8,
+        IMG_NODE_REDO_BTN.y + 6,
+        false,
+    )
+    .expect("hit IMG_NODE_REDO_BTN");
+    app.execute_mode_ui_action(act_redo).unwrap();
+    assert!((app.proc_graph.solid_luma() - s1).abs() < 1e-6);
+    assert_eq!(app.proc_graph.undo_len(), 2);
+    assert_eq!(app.proc_graph.redo_len(), 0);
+    assert_eq!(app.workspace.interactive.paint.pixels, after_solid_pixels);
+
+    // 2. DevSelfHost symbol jump button navigates real Rust definitions
+    app.select_studio(StudioId::DevSelfHost);
+    app.workspace.interactive.dev.edit_lines = vec![
+        "// comment".to_string(),
+        "pub struct DemoActor { hp: i32 }".to_string(),
+        "impl DemoActor {".to_string(),
+        "    pub fn step(&mut self) { self.hp += 1; }".to_string(),
+        "}".to_string(),
+    ];
+    app.workspace.interactive.dev.cursor_line = 0;
+    let act_sym = hit_test_mode_ui(
+        StudioId::DevSelfHost,
+        DEV_SYM_NEXT_BTN.x + 8,
+        DEV_SYM_NEXT_BTN.y + 6,
+        false,
+    )
+    .expect("hit DEV_SYM_NEXT_BTN");
+    app.execute_mode_ui_action(act_sym).unwrap();
+    let l1 = app.workspace.interactive.dev.cursor_line;
+    assert!(app.workspace.interactive.dev.edit_lines[l1].trim_start().starts_with("pub struct"));
+    app.execute_mode_ui_action(act_sym).unwrap();
+    let l2 = app.workspace.interactive.dev.cursor_line;
+    assert_ne!(l2, l1);
+    assert!(app.workspace.interactive.dev.edit_lines[l2].trim_start().starts_with("impl "));
+
+    // 3. Audio master FX cycling (Clean -> WarmDrive -> LowPass) + BSSESSION 1 round-trip & backwards compatibility
+    app.select_studio(StudioId::Audio);
+    let pcm_clean = app.workspace.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    let act_fx = hit_test_mode_ui(
+        StudioId::Audio,
+        AUDIO_FX_BTN.x + 8,
+        AUDIO_FX_BTN.y + 6,
+        false,
+    )
+    .expect("hit AUDIO_FX_BTN");
+    app.execute_mode_ui_action(act_fx).unwrap();
+    assert_eq!(app.workspace.interactive.audio.master_fx, AudioMasterFx::WarmDrive);
+    let pcm_warm = app.workspace.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert_ne!(pcm_warm, pcm_clean);
+
+    app.execute_mode_ui_action(act_fx).unwrap();
+    assert_eq!(app.workspace.interactive.audio.master_fx, AudioMasterFx::LowPass);
+    let pcm_lpf = app.workspace.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert_ne!(pcm_lpf, pcm_clean);
+    assert_ne!(pcm_lpf, pcm_warm);
+
+    let sess_txt = app.capture_session().to_text();
+    let parsed_sess = StudioSessionData::from_text(&sess_txt).unwrap();
+    assert_eq!(parsed_sess.audio_fx, AudioMasterFx::LowPass);
+    assert!((parsed_sess.nodegraph_solid - s1).abs() < 1e-4);
+
+    let mut restored = DesktopStudioApp::new();
+    restored.apply_session(&parsed_sess).unwrap();
+    assert_eq!(restored.workspace.interactive.audio.master_fx, AudioMasterFx::LowPass);
+    assert!((restored.proc_graph.solid_luma() - s1).abs() < 1e-4);
+
+    // Backwards-compatibility: Wave H session without audio_fx / nodegraph_solid parses with defaults.
+    let legacy_sess = StudioSessionData::from_text("BSSESSION 1\nstudio=0\nbiome=forest\n").unwrap();
+    assert_eq!(legacy_sess.audio_fx, AudioMasterFx::Clean);
+    assert!((legacy_sess.nodegraph_solid - 0.72).abs() < 1e-6);
+
+    // 4. Portable game package export, checksum verification, negative controls, & isolated smoke boot
+    let pkg_dir = resolve_scratch_file("wave_i_game_pkg");
+    let _ = std::fs::remove_dir_all(&pkg_dir);
+    let pkg_summary = export_portable_game_package(&pkg_dir, None).unwrap();
+    assert!(pkg_summary.contains("game_pkg_ok"));
+    let file_count = verify_portable_game_package(&pkg_dir).unwrap();
+    assert!(file_count >= 6, "expected >= 6 packaged files, got {file_count}");
+
+    let level_path = pkg_dir.join("assets").join("level.bslevel");
+    let manifest_path = pkg_dir.join("PACKAGE_MANIFEST.txt");
+    let orig_level = std::fs::read(&level_path).unwrap();
+    let orig_manifest = std::fs::read(&manifest_path).unwrap();
+
+    // Tamper 1 byte in packaged level -> checksum verification must fail closed.
+    let mut bad_level = orig_level.clone();
+    bad_level[0] ^= 0xFF;
+    std::fs::write(&level_path, &bad_level).unwrap();
+    assert!(verify_portable_game_package(&pkg_dir).is_err());
+    std::fs::write(&level_path, &orig_level).unwrap();
+
+    // Path traversal inside manifest -> verification must fail closed.
+    std::fs::write(&manifest_path, b"BSGAMEPKG 1\n../escape.txt|1|0000000000000000\n").unwrap();
+    assert!(verify_portable_game_package(&pkg_dir).is_err());
+    std::fs::write(&manifest_path, &orig_manifest).unwrap();
+
+    let report = run_smoke_session_with_options(
+        Some(&pkg_dir.join("assets").join("level.bslevel")),
+        Some(&pkg_dir.join("assets").join("hero_character.glb")),
+        Some(&pkg_dir.join("assets").join("session.bssession")),
+        true,
+        4,
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.frames, 4);
+    assert_eq!(report.core_copies, 0);
+    assert_ne!(app.step_and_render().unwrap(), 0);
+
+    let _ = std::fs::remove_dir_all(&pkg_dir);
+    assert_eq!(app.workspace.context.core_copies, 0);
+}

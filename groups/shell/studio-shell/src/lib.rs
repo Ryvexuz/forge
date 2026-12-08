@@ -6,8 +6,9 @@ pub mod shell;
 pub mod studios;
 
 pub use interactive::{
-    AudioPatternState, CadStudioState, DevWorkspaceState, EdaPad, EdaStudioState, GeoStudioState,
-    MediaClip, MediaStudioState, SimStudioState, StudioInteractiveState, TexturePaintCanvas,
+    AudioMasterFx, AudioPatternState, CadStudioState, DevWorkspaceState, EdaPad, EdaStudioState,
+    GeoStudioState, MediaClip, MediaStudioState, SimStudioState, StudioInteractiveState,
+    TexturePaintCanvas,
 };
 pub use script::{ScriptError, ScriptOutput, exec_script};
 pub use shell::{
