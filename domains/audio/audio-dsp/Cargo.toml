@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 
 [[example]]
 name = "test_gain"

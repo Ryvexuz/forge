@@ -1,9 +1,17 @@
-//! Hand-declared CLAP C-ABI types and `#[cfg(windows)]` dynamic plugin host.
+//! CLAP 1.2.x C-ABI types, NativeLocator SDK resolution, and `#[cfg(windows)]` dynamic plugin host.
 
 use crate::block::Block;
 use crate::processor::DspError;
 use core::ffi::{c_char, c_void};
+use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
 use std::path::{Path, PathBuf};
+
+/// Pinned CLAP ABI major version (`version.h`).
+pub const CLAP_VERSION_MAJOR: u32 = 1;
+/// Pinned CLAP ABI minor version (`version.h`).
+pub const CLAP_VERSION_MINOR: u32 = 2;
+/// Pinned CLAP ABI revision (`version.h`).
+pub const CLAP_VERSION_REVISION: u32 = 11;
 
 /// CLAP semantic version struct (`clap_version_t`).
 #[repr(C)]
@@ -14,20 +22,83 @@ pub struct ClapVersion {
     pub patch: u32,
 }
 
-/// Current CLAP ABI target version (`1.2.2`).
+/// Current CLAP ABI target version (`1.2.11`).
 pub const CLAP_VERSION_INIT: ClapVersion = ClapVersion {
-    major: 1,
-    minor: 2,
-    patch: 2,
+    major: CLAP_VERSION_MAJOR,
+    minor: CLAP_VERSION_MINOR,
+    patch: CLAP_VERSION_REVISION,
 };
 
+/// Returns `true` if the reported CLAP version is ABI-compatible (`major >= 1`).
+#[inline]
+pub const fn clap_version_is_compatible(version: ClapVersion) -> bool {
+    version.major >= 1
+}
+
+// `process.h` status codes (`clap_process_status`)
 pub const CLAP_PROCESS_ERROR: i32 = 0;
 pub const CLAP_PROCESS_CONTINUE: i32 = 1;
-pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;
+pub const CLAP_PROCESS_CONTINUE_IF_NOT_QUIET: i32 = 2;
+pub const CLAP_PROCESS_TAIL: i32 = 3;
+pub const CLAP_PROCESS_SLEEP: i32 = 4;
+
+// `string-sizes.h`
+pub const CLAP_NAME_SIZE: usize = 256;
+pub const CLAP_PATH_SIZE: usize = 1024;
+
+// `id.h`
 pub const CLAP_INVALID_ID: u32 = u32::MAX;
 
+// `ext/audio-ports.h`
+pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;
+pub const CLAP_AUDIO_PORT_SUPPORTS_64BITS: u32 = 1 << 1;
+pub const CLAP_AUDIO_PORT_PREFERS_64BITS: u32 = 1 << 2;
+pub const CLAP_AUDIO_PORT_REQUIRES_COMMON_SAMPLE_SIZE: u32 = 1 << 3;
+
+// `ext/params.h`
+pub const CLAP_PARAM_IS_STEPPED: u32 = 1 << 0;
+pub const CLAP_PARAM_IS_PERIODIC: u32 = 1 << 1;
+pub const CLAP_PARAM_IS_HIDDEN: u32 = 1 << 2;
+pub const CLAP_PARAM_IS_READONLY: u32 = 1 << 3;
+pub const CLAP_PARAM_IS_BYPASS: u32 = 1 << 4;
+pub const CLAP_PARAM_IS_AUTOMATABLE: u32 = 1 << 5;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_NOTE_ID: u32 = 1 << 6;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_KEY: u32 = 1 << 7;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_CHANNEL: u32 = 1 << 8;
+pub const CLAP_PARAM_IS_AUTOMATABLE_PER_PORT: u32 = 1 << 9;
+pub const CLAP_PARAM_IS_MODULATABLE: u32 = 1 << 10;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_NOTE_ID: u32 = 1 << 11;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_KEY: u32 = 1 << 12;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_CHANNEL: u32 = 1 << 13;
+pub const CLAP_PARAM_IS_MODULATABLE_PER_PORT: u32 = 1 << 14;
+pub const CLAP_PARAM_REQUIRES_PROCESS: u32 = 1 << 15;
+pub const CLAP_PARAM_IS_ENUM: u32 = 1 << 16;
+
+// `events.h`
+pub const CLAP_CORE_EVENT_SPACE_ID: u16 = 0;
+pub const CLAP_EVENT_IS_LIVE: u32 = 1 << 0;
+pub const CLAP_EVENT_DONT_RECORD: u32 = 1 << 1;
+
+pub const CLAP_EVENT_NOTE_ON: u16 = 0;
+pub const CLAP_EVENT_NOTE_OFF: u16 = 1;
+pub const CLAP_EVENT_NOTE_CHOKE: u16 = 2;
+pub const CLAP_EVENT_NOTE_END: u16 = 3;
+pub const CLAP_EVENT_NOTE_EXPRESSION: u16 = 4;
+pub const CLAP_EVENT_PARAM_VALUE: u16 = 5;
+pub const CLAP_EVENT_PARAM_MOD: u16 = 6;
+pub const CLAP_EVENT_PARAM_GESTURE_BEGIN: u16 = 7;
+pub const CLAP_EVENT_PARAM_GESTURE_END: u16 = 8;
+pub const CLAP_EVENT_TRANSPORT: u16 = 9;
+pub const CLAP_EVENT_MIDI: u16 = 10;
+pub const CLAP_EVENT_MIDI_SYSEX: u16 = 11;
+pub const CLAP_EVENT_MIDI2: u16 = 12;
+
+// NUL-terminated CLAP factory & extension identifiers.
 pub const CLAP_PLUGIN_FACTORY_ID: &[u8] = b"clap.plugin-factory\0";
 pub const CLAP_EXT_AUDIO_PORTS: &[u8] = b"clap.audio-ports\0";
+pub const CLAP_EXT_PARAMS: &[u8] = b"clap.params\0";
+pub const CLAP_EXT_STATE: &[u8] = b"clap.state\0";
+pub const CLAP_PORT_MONO: &[u8] = b"mono\0";
 pub const CLAP_PORT_STEREO: &[u8] = b"stereo\0";
 
 #[repr(C)]
@@ -127,7 +198,7 @@ unsafe impl Sync for ClapPluginFactory {}
 #[repr(C)]
 pub struct ClapAudioPortInfo {
     pub id: u32,
-    pub name: [u8; 256],
+    pub name: [u8; CLAP_NAME_SIZE],
     pub flags: u32,
     pub channel_count: u32,
     pub port_type: *const c_char,
@@ -151,6 +222,121 @@ pub struct ClapPluginAudioPorts {
 unsafe impl Sync for ClapPluginAudioPorts {}
 
 #[repr(C)]
+pub struct ClapHostAudioPorts {
+    pub is_rescan_flag_supported:
+        Option<unsafe extern "C" fn(host: *const ClapHost, flag: u32) -> bool>,
+    pub rescan: Option<unsafe extern "C" fn(host: *const ClapHost, flags: u32)>,
+}
+
+// SAFETY: Host extension vtables contain only stateless C ABI function pointers.
+unsafe impl Sync for ClapHostAudioPorts {}
+
+#[repr(C)]
+pub struct ClapParamInfo {
+    pub id: u32,
+    pub flags: u32,
+    pub cookie: *mut c_void,
+    pub name: [u8; CLAP_NAME_SIZE],
+    pub module: [u8; CLAP_PATH_SIZE],
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+}
+
+#[repr(C)]
+pub struct ClapPluginParams {
+    pub count: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> u32>,
+    pub get_info: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_index: u32,
+            param_info: *mut ClapParamInfo,
+        ) -> bool,
+    >,
+    pub get_value: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_id: u32,
+            out_value: *mut f64,
+        ) -> bool,
+    >,
+    pub value_to_text: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_id: u32,
+            value: f64,
+            out_buffer: *mut c_char,
+            out_buffer_capacity: u32,
+        ) -> bool,
+    >,
+    pub text_to_value: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            param_id: u32,
+            param_value_text: *const c_char,
+            out_value: *mut f64,
+        ) -> bool,
+    >,
+    pub flush: Option<
+        unsafe extern "C" fn(
+            plugin: *const ClapPlugin,
+            in_events: *const ClapInputEvents,
+            out_events: *const ClapOutputEvents,
+        ),
+    >,
+}
+
+// SAFETY: Extension vtables contain only stateless C ABI function pointers.
+unsafe impl Sync for ClapPluginParams {}
+
+#[repr(C)]
+pub struct ClapHostParams {
+    pub rescan: Option<unsafe extern "C" fn(host: *const ClapHost, flags: u32)>,
+    pub clear: Option<unsafe extern "C" fn(host: *const ClapHost, param_id: u32, flags: u32)>,
+    pub request_flush: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}
+
+// SAFETY: Host extension vtables contain only stateless C ABI function pointers.
+unsafe impl Sync for ClapHostParams {}
+
+#[repr(C)]
+pub struct ClapIStream {
+    pub ctx: *mut c_void,
+    pub read: Option<
+        unsafe extern "C" fn(stream: *const ClapIStream, buffer: *mut c_void, size: u64) -> i64,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapOStream {
+    pub ctx: *mut c_void,
+    pub write: Option<
+        unsafe extern "C" fn(stream: *const ClapOStream, buffer: *const c_void, size: u64) -> i64,
+    >,
+}
+
+#[repr(C)]
+pub struct ClapPluginState {
+    pub save: Option<
+        unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapOStream) -> bool,
+    >,
+    pub load: Option<
+        unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapIStream) -> bool,
+    >,
+}
+
+// SAFETY: Extension vtables contain only stateless C ABI function pointers.
+unsafe impl Sync for ClapPluginState {}
+
+#[repr(C)]
+pub struct ClapHostState {
+    pub mark_dirty: Option<unsafe extern "C" fn(host: *const ClapHost)>,
+}
+
+// SAFETY: Host extension vtables contain only stateless C ABI function pointers.
+unsafe impl Sync for ClapHostState {}
+
+#[repr(C)]
 pub struct ClapAudioBuffer {
     pub data32: *mut *mut f32,
     pub data64: *mut *mut f64,
@@ -160,12 +346,65 @@ pub struct ClapAudioBuffer {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct ClapEventHeader {
     pub size: u32,
     pub time: u32,
     pub space_id: u16,
     pub type_: u16,
     pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClapEventNote {
+    pub header: ClapEventHeader,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    pub velocity: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClapEventParamValue {
+    pub header: ClapEventHeader,
+    pub param_id: u32,
+    pub cookie: *mut c_void,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    pub value: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClapEventParamMod {
+    pub header: ClapEventHeader,
+    pub param_id: u32,
+    pub cookie: *mut c_void,
+    pub note_id: i32,
+    pub port_index: i16,
+    pub channel: i16,
+    pub key: i16,
+    pub amount: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClapEventParamGesture {
+    pub header: ClapEventHeader,
+    pub param_id: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClapEventMidi {
+    pub header: ClapEventHeader,
+    pub port_index: u16,
+    pub data: [u8; 3],
 }
 
 #[repr(C)]
@@ -194,7 +433,7 @@ pub struct ClapProcess {
     pub frames_count: u32,
     pub transport: *const c_void,
     pub audio_inputs: *const ClapAudioBuffer,
-    pub audio_outputs: *const ClapAudioBuffer,
+    pub audio_outputs: *mut ClapAudioBuffer,
     pub audio_inputs_count: u32,
     pub audio_outputs_count: u32,
     pub in_events: *const ClapInputEvents,
@@ -218,6 +457,115 @@ pub struct AudioPortSummary {
     pub name: String,
     pub channel_count: u32,
     pub is_main: bool,
+    pub flags: u32,
+    pub port_type: String,
+    pub in_place_pair: u32,
+}
+
+/// Safe summary of a parameter reported via `clap.params`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamInfo {
+    pub id: u32,
+    pub flags: u32,
+    pub name: String,
+    pub module: String,
+    pub min_value: f64,
+    pub max_value: f64,
+    pub default_value: f64,
+}
+
+/// Safe CLAP event representation for host input/output event lists.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClapEvent {
+    ParamValue {
+        time: u32,
+        param_id: u32,
+        value: f64,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        flags: u32,
+    },
+    ParamMod {
+        time: u32,
+        param_id: u32,
+        amount: f64,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        flags: u32,
+    },
+    ParamGestureBegin {
+        time: u32,
+        param_id: u32,
+        flags: u32,
+    },
+    ParamGestureEnd {
+        time: u32,
+        param_id: u32,
+        flags: u32,
+    },
+    NoteOn {
+        time: u32,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        velocity: f64,
+        flags: u32,
+    },
+    NoteOff {
+        time: u32,
+        note_id: i32,
+        port_index: i16,
+        channel: i16,
+        key: i16,
+        velocity: f64,
+        flags: u32,
+    },
+    Midi {
+        time: u32,
+        port_index: u16,
+        data: [u8; 3],
+        flags: u32,
+    },
+}
+
+impl ClapEvent {
+    /// Sample offset within the audio block (`clap_event_header_t.time`).
+    #[inline]
+    pub const fn time(&self) -> u32 {
+        match *self {
+            Self::ParamValue { time, .. }
+            | Self::ParamMod { time, .. }
+            | Self::ParamGestureBegin { time, .. }
+            | Self::ParamGestureEnd { time, .. }
+            | Self::NoteOn { time, .. }
+            | Self::NoteOff { time, .. }
+            | Self::Midi { time, .. } => time,
+        }
+    }
+}
+
+/// Locates the pinned CLAP native SDK root directory via `foundation::native::NativeLocator`.
+pub fn resolve_clap_sdk_dir() -> Result<PathBuf, DspError> {
+    resolve_from_manifest_or_cwd(NativeLib::Clap, option_env!("CARGO_MANIFEST_DIR"))
+        .map_err(|e| DspError::PluginError(format!("failed to locate CLAP SDK: {e}")))
+}
+
+/// Locates the pinned CLAP C include directory (`<clap_sdk>/include`) and verifies `clap/clap.h` exists.
+pub fn resolve_clap_include_dir() -> Result<PathBuf, DspError> {
+    let sdk_dir = resolve_clap_sdk_dir()?;
+    let include_dir = sdk_dir.join("include");
+    if !include_dir.join("clap").join("clap.h").is_file() {
+        return Err(DspError::PluginError(format!(
+            "missing clap/clap.h under {}",
+            include_dir.display()
+        )));
+    }
+    Ok(include_dir)
 }
 
 fn resolve_target_dir() -> Option<PathBuf> {
@@ -260,12 +608,18 @@ pub fn resolve_plugin_by_name(name: &str) -> Result<PathBuf, DspError> {
     } else {
         "release"
     };
-    let primary = base.join(profile).join("examples").join(format!("{name}.dll"));
+    let primary = base
+        .join(profile)
+        .join("examples")
+        .join(format!("{name}.dll"));
     if primary.is_file() {
         return Ok(primary);
     }
     if !cfg!(debug_assertions) {
-        let debug_fallback = base.join("debug").join("examples").join(format!("{name}.dll"));
+        let debug_fallback = base
+            .join("debug")
+            .join("examples")
+            .join(format!("{name}.dll"));
         if debug_fallback.is_file() {
             return Ok(debug_fallback);
         }
@@ -280,6 +634,7 @@ pub fn resolve_plugin_by_name(name: &str) -> Result<PathBuf, DspError> {
 mod imp {
     use super::*;
     use core::ffi::CStr;
+    use core::mem::size_of;
     use std::collections::HashMap;
     use std::ffi::CString;
     use std::os::windows::ffi::OsStrExt;
@@ -369,7 +724,7 @@ mod imp {
         let entry_ptr = sym.cast::<ClapPluginEntry>();
         // SAFETY: `clap_entry` is an exported `ClapPluginEntry` static in the loaded DLL.
         let entry_ref = unsafe { &*entry_ptr };
-        if entry_ref.clap_version.major < 1 {
+        if !clap_version_is_compatible(entry_ref.clap_version) {
             // SAFETY: `hmodule` is valid and `entry.init` was not called.
             unsafe {
                 FreeLibrary(hmodule);
@@ -446,31 +801,523 @@ mod imp {
             .into_owned()
     }
 
+    fn read_fixed_cstr(buf: &[u8]) -> String {
+        let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..nul_pos]).into_owned()
+    }
+
+    unsafe extern "C" fn host_audio_ports_is_rescan_flag_supported(
+        _host: *const ClapHost,
+        _flag: u32,
+    ) -> bool {
+        false
+    }
+
+    unsafe extern "C" fn host_audio_ports_rescan(_host: *const ClapHost, _flags: u32) {}
+
+    static HOST_AUDIO_PORTS: ClapHostAudioPorts = ClapHostAudioPorts {
+        is_rescan_flag_supported: Some(host_audio_ports_is_rescan_flag_supported),
+        rescan: Some(host_audio_ports_rescan),
+    };
+
+    unsafe extern "C" fn host_params_rescan(_host: *const ClapHost, _flags: u32) {}
+
+    unsafe extern "C" fn host_params_clear(
+        _host: *const ClapHost,
+        _param_id: u32,
+        _flags: u32,
+    ) {
+    }
+
+    unsafe extern "C" fn host_params_request_flush(_host: *const ClapHost) {}
+
+    static HOST_PARAMS: ClapHostParams = ClapHostParams {
+        rescan: Some(host_params_rescan),
+        clear: Some(host_params_clear),
+        request_flush: Some(host_params_request_flush),
+    };
+
+    unsafe extern "C" fn host_state_mark_dirty(_host: *const ClapHost) {}
+
+    static HOST_STATE: ClapHostState = ClapHostState {
+        mark_dirty: Some(host_state_mark_dirty),
+    };
+
     unsafe extern "C" fn host_get_extension(
         _host: *const ClapHost,
-        _extension_id: *const c_char,
+        extension_id: *const c_char,
     ) -> *const c_void {
-        core::ptr::null()
+        if extension_id.is_null() {
+            return core::ptr::null();
+        }
+        // SAFETY: Plugin passes a valid NUL-terminated extension identifier string.
+        let id_bytes = unsafe { CStr::from_ptr(extension_id) }.to_bytes_with_nul();
+        if id_bytes == CLAP_EXT_AUDIO_PORTS {
+            (&raw const HOST_AUDIO_PORTS).cast()
+        } else if id_bytes == CLAP_EXT_PARAMS {
+            (&raw const HOST_PARAMS).cast()
+        } else if id_bytes == CLAP_EXT_STATE {
+            (&raw const HOST_STATE).cast()
+        } else {
+            core::ptr::null()
+        }
     }
 
     unsafe extern "C" fn host_noop(_host: *const ClapHost) {}
 
-    unsafe extern "C" fn empty_in_events_size(_list: *const ClapInputEvents) -> u32 {
-        0
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union RawClapEvent {
+        header: ClapEventHeader,
+        param_value: ClapEventParamValue,
+        param_mod: ClapEventParamMod,
+        param_gesture: ClapEventParamGesture,
+        note: ClapEventNote,
+        midi: ClapEventMidi,
     }
 
-    unsafe extern "C" fn empty_in_events_get(
-        _list: *const ClapInputEvents,
-        _index: u32,
+    fn encode_raw_event(event: &ClapEvent, param_cookies: &HashMap<u32, *mut c_void>) -> RawClapEvent {
+        match *event {
+            ClapEvent::ParamValue {
+                time,
+                param_id,
+                value,
+                note_id,
+                port_index,
+                channel,
+                key,
+                flags,
+            } => RawClapEvent {
+                param_value: ClapEventParamValue {
+                    header: ClapEventHeader {
+                        size: size_of::<ClapEventParamValue>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_PARAM_VALUE,
+                        flags,
+                    },
+                    param_id,
+                    cookie: param_cookies
+                        .get(&param_id)
+                        .copied()
+                        .unwrap_or(core::ptr::null_mut()),
+                    note_id,
+                    port_index,
+                    channel,
+                    key,
+                    value,
+                },
+            },
+            ClapEvent::ParamMod {
+                time,
+                param_id,
+                amount,
+                note_id,
+                port_index,
+                channel,
+                key,
+                flags,
+            } => RawClapEvent {
+                param_mod: ClapEventParamMod {
+                    header: ClapEventHeader {
+                        size: size_of::<ClapEventParamMod>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_PARAM_MOD,
+                        flags,
+                    },
+                    param_id,
+                    cookie: param_cookies
+                        .get(&param_id)
+                        .copied()
+                        .unwrap_or(core::ptr::null_mut()),
+                    note_id,
+                    port_index,
+                    channel,
+                    key,
+                    amount,
+                },
+            },
+            ClapEvent::ParamGestureBegin {
+                time,
+                param_id,
+                flags,
+            } => RawClapEvent {
+                param_gesture: ClapEventParamGesture {
+                    header: ClapEventHeader {
+                        size: size_of::<ClapEventParamGesture>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_PARAM_GESTURE_BEGIN,
+                        flags,
+                    },
+                    param_id,
+                },
+            },
+            ClapEvent::ParamGestureEnd {
+                time,
+                param_id,
+                flags,
+            } => RawClapEvent {
+                param_gesture: ClapEventParamGesture {
+                    header: ClapEventHeader {
+                        size: size_of::<ClapEventParamGesture>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_PARAM_GESTURE_END,
+                        flags,
+                    },
+                    param_id,
+                },
+            },
+            ClapEvent::NoteOn {
+                time,
+                note_id,
+                port_index,
+                channel,
+                key,
+                velocity,
+                flags,
+            } => RawClapEvent {
+                note: ClapEventNote {
+                    header: ClapEventHeader {
+                        size: size_of::<ClapEventNote>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_ON,
+                        flags,
+                    },
+                    note_id,
+                    port_index,
+                    channel,
+                    key,
+                    velocity,
+                },
+            },
+            ClapEvent::NoteOff {
+                time,
+                note_id,
+                port_index,
+                channel,
+                key,
+                velocity,
+                flags,
+            } => RawClapEvent {
+                note: ClapEventNote {
+                    header: ClapEventHeader {
+                        size: size_of::<ClapEventNote>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_NOTE_OFF,
+                        flags,
+                    },
+                    note_id,
+                    port_index,
+                    channel,
+                    key,
+                    velocity,
+                },
+            },
+            ClapEvent::Midi {
+                time,
+                port_index,
+                data,
+                flags,
+            } => RawClapEvent {
+                midi: ClapEventMidi {
+                    header: ClapEventHeader {
+                        size: size_of::<ClapEventMidi>() as u32,
+                        time,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_MIDI,
+                        flags,
+                    },
+                    port_index,
+                    data,
+                },
+            },
+        }
+    }
+
+    unsafe fn decode_raw_event(header_ptr: *const ClapEventHeader) -> Option<ClapEvent> {
+        if header_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `header_ptr` points to a readable `ClapEventHeader` passed to `try_push`.
+        let header = unsafe { core::ptr::read_unaligned(header_ptr) };
+        if header.space_id != CLAP_CORE_EVENT_SPACE_ID {
+            return None;
+        }
+        let sz = header.size as usize;
+        match header.type_ {
+            CLAP_EVENT_PARAM_VALUE if sz >= size_of::<ClapEventParamValue>() => {
+                // SAFETY: Size verified >= `size_of::<ClapEventParamValue>()`.
+                let ev = unsafe {
+                    core::ptr::read_unaligned(header_ptr.cast::<ClapEventParamValue>())
+                };
+                Some(ClapEvent::ParamValue {
+                    time: ev.header.time,
+                    param_id: ev.param_id,
+                    value: ev.value,
+                    note_id: ev.note_id,
+                    port_index: ev.port_index,
+                    channel: ev.channel,
+                    key: ev.key,
+                    flags: ev.header.flags,
+                })
+            }
+            CLAP_EVENT_PARAM_MOD if sz >= size_of::<ClapEventParamMod>() => {
+                // SAFETY: Size verified >= `size_of::<ClapEventParamMod>()`.
+                let ev = unsafe {
+                    core::ptr::read_unaligned(header_ptr.cast::<ClapEventParamMod>())
+                };
+                Some(ClapEvent::ParamMod {
+                    time: ev.header.time,
+                    param_id: ev.param_id,
+                    amount: ev.amount,
+                    note_id: ev.note_id,
+                    port_index: ev.port_index,
+                    channel: ev.channel,
+                    key: ev.key,
+                    flags: ev.header.flags,
+                })
+            }
+            CLAP_EVENT_PARAM_GESTURE_BEGIN if sz >= size_of::<ClapEventParamGesture>() => {
+                // SAFETY: Size verified >= `size_of::<ClapEventParamGesture>()`.
+                let ev = unsafe {
+                    core::ptr::read_unaligned(header_ptr.cast::<ClapEventParamGesture>())
+                };
+                Some(ClapEvent::ParamGestureBegin {
+                    time: ev.header.time,
+                    param_id: ev.param_id,
+                    flags: ev.header.flags,
+                })
+            }
+            CLAP_EVENT_PARAM_GESTURE_END if sz >= size_of::<ClapEventParamGesture>() => {
+                // SAFETY: Size verified >= `size_of::<ClapEventParamGesture>()`.
+                let ev = unsafe {
+                    core::ptr::read_unaligned(header_ptr.cast::<ClapEventParamGesture>())
+                };
+                Some(ClapEvent::ParamGestureEnd {
+                    time: ev.header.time,
+                    param_id: ev.param_id,
+                    flags: ev.header.flags,
+                })
+            }
+            CLAP_EVENT_NOTE_ON if sz >= size_of::<ClapEventNote>() => {
+                // SAFETY: Size verified >= `size_of::<ClapEventNote>()`.
+                let ev = unsafe { core::ptr::read_unaligned(header_ptr.cast::<ClapEventNote>()) };
+                Some(ClapEvent::NoteOn {
+                    time: ev.header.time,
+                    note_id: ev.note_id,
+                    port_index: ev.port_index,
+                    channel: ev.channel,
+                    key: ev.key,
+                    velocity: ev.velocity,
+                    flags: ev.header.flags,
+                })
+            }
+            CLAP_EVENT_NOTE_OFF if sz >= size_of::<ClapEventNote>() => {
+                // SAFETY: Size verified >= `size_of::<ClapEventNote>()`.
+                let ev = unsafe { core::ptr::read_unaligned(header_ptr.cast::<ClapEventNote>()) };
+                Some(ClapEvent::NoteOff {
+                    time: ev.header.time,
+                    note_id: ev.note_id,
+                    port_index: ev.port_index,
+                    channel: ev.channel,
+                    key: ev.key,
+                    velocity: ev.velocity,
+                    flags: ev.header.flags,
+                })
+            }
+            CLAP_EVENT_MIDI if sz >= size_of::<ClapEventMidi>() => {
+                // SAFETY: Size verified >= `size_of::<ClapEventMidi>()`.
+                let ev = unsafe { core::ptr::read_unaligned(header_ptr.cast::<ClapEventMidi>()) };
+                Some(ClapEvent::Midi {
+                    time: ev.header.time,
+                    port_index: ev.port_index,
+                    data: ev.data,
+                    flags: ev.header.flags,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    struct InputEventsCtx {
+        events: Vec<RawClapEvent>,
+    }
+
+    unsafe extern "C" fn in_events_size(list: *const ClapInputEvents) -> u32 {
+        if list.is_null() {
+            return 0;
+        }
+        // SAFETY: `list` points to our `ClapInputEvents` whose `ctx` is `&InputEventsCtx`.
+        let ctx_ptr = unsafe { (*list).ctx.cast::<InputEventsCtx>() };
+        if ctx_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: Shared access for the duration of `process` / `flush`.
+        unsafe { (*ctx_ptr).events.len() as u32 }
+    }
+
+    unsafe extern "C" fn in_events_get(
+        list: *const ClapInputEvents,
+        index: u32,
     ) -> *const ClapEventHeader {
-        core::ptr::null()
+        if list.is_null() {
+            return core::ptr::null();
+        }
+        // SAFETY: `list` points to our `ClapInputEvents` whose `ctx` is `&InputEventsCtx`.
+        let ctx_ptr = unsafe { (*list).ctx.cast::<InputEventsCtx>() };
+        if ctx_ptr.is_null() {
+            return core::ptr::null();
+        }
+        // SAFETY: Shared access for the duration of `process` / `flush`.
+        let events = unsafe { &(*ctx_ptr).events };
+        match events.get(index as usize) {
+            Some(raw) => &raw const raw.header,
+            None => core::ptr::null(),
+        }
     }
 
-    unsafe extern "C" fn empty_out_events_try_push(
-        _list: *const ClapOutputEvents,
-        _event: *const ClapEventHeader,
+    struct OutputEventsCtx {
+        events: Vec<ClapEvent>,
+    }
+
+    unsafe extern "C" fn out_events_try_push(
+        list: *const ClapOutputEvents,
+        event: *const ClapEventHeader,
     ) -> bool {
-        false
+        if list.is_null() || event.is_null() {
+            return false;
+        }
+        // SAFETY: `list` points to our `ClapOutputEvents` whose `ctx` is `&mut OutputEventsCtx`.
+        let ctx_ptr = unsafe { (*list).ctx.cast::<OutputEventsCtx>() };
+        if ctx_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `event` is a valid CLAP event header for the duration of `try_push`.
+        if let Some(decoded) = unsafe { decode_raw_event(event) } {
+            // SAFETY: Exclusive access for the duration of `try_push`.
+            unsafe {
+                (*ctx_ptr).events.push(decoded);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    struct OStreamCtx {
+        data: Vec<u8>,
+    }
+
+    unsafe extern "C" fn ostream_write(
+        stream: *const ClapOStream,
+        buffer: *const c_void,
+        size: u64,
+    ) -> i64 {
+        if stream.is_null() {
+            return -1;
+        }
+        if size == 0 {
+            return 0;
+        }
+        if buffer.is_null() {
+            return -1;
+        }
+        // SAFETY: `stream` points to our `ClapOStream` whose `ctx` is `&mut OStreamCtx`.
+        let ctx_ptr = unsafe { (*stream).ctx.cast::<OStreamCtx>() };
+        if ctx_ptr.is_null() {
+            return -1;
+        }
+        let Ok(len) = usize::try_from(size) else {
+            return -1;
+        };
+        let chunk = len.min(i64::MAX as usize);
+        // SAFETY: `buffer` is valid for `chunk` readable bytes per `clap_ostream.write`.
+        let bytes = unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), chunk) };
+        // SAFETY: Exclusive access for the duration of `clap.state.save`.
+        unsafe {
+            (*ctx_ptr).data.extend_from_slice(bytes);
+        }
+        chunk as i64
+    }
+
+    struct IStreamCtx<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    unsafe extern "C" fn istream_read(
+        stream: *const ClapIStream,
+        buffer: *mut c_void,
+        size: u64,
+    ) -> i64 {
+        if stream.is_null() {
+            return -1;
+        }
+        if size == 0 {
+            return 0;
+        }
+        if buffer.is_null() {
+            return -1;
+        }
+        // SAFETY: `stream` points to our `ClapIStream` whose `ctx` is `&mut IStreamCtx`.
+        let ctx_ptr = unsafe { (*stream).ctx.cast::<IStreamCtx<'_>>() };
+        if ctx_ptr.is_null() {
+            return -1;
+        }
+        // SAFETY: Exclusive access for the duration of `clap.state.load`.
+        let ctx = unsafe { &mut *ctx_ptr };
+        let remaining = ctx.data.len().saturating_sub(ctx.pos);
+        if remaining == 0 {
+            return 0;
+        }
+        let want = usize::try_from(size)
+            .unwrap_or(usize::MAX)
+            .min(i64::MAX as usize);
+        let to_copy = remaining.min(want);
+        // SAFETY: `buffer` is valid for `to_copy` writable bytes and does not overlap `ctx.data`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                ctx.data[ctx.pos..].as_ptr(),
+                buffer.cast::<u8>(),
+                to_copy,
+            );
+        }
+        ctx.pos += to_copy;
+        to_copy as i64
+    }
+
+    struct PortBuffers {
+        channels: Vec<Vec<f32>>,
+        ptrs: Vec<*mut f32>,
+    }
+
+    impl PortBuffers {
+        fn new(channel_count: usize, max_frames: usize) -> Self {
+            let channels = (0..channel_count)
+                .map(|_| vec![0.0; max_frames])
+                .collect();
+            let ptrs = vec![core::ptr::null_mut(); channel_count];
+            Self { channels, ptrs }
+        }
+
+        fn prepare_ptrs(&mut self, frames: usize, zero_fill: bool) -> *mut *mut f32 {
+            for ch in 0..self.channels.len() {
+                if zero_fill {
+                    self.channels[ch][..frames].fill(0.0);
+                }
+                self.ptrs[ch] = self.channels[ch].as_mut_ptr();
+            }
+            if self.ptrs.is_empty() {
+                core::ptr::null_mut()
+            } else {
+                self.ptrs.as_mut_ptr()
+            }
+        }
     }
 
     /// Loaded and managed CLAP plugin instance on Windows.
@@ -479,20 +1326,23 @@ mod imp {
         plugin: *const ClapPlugin,
         _host: Box<ClapHost>,
         identity: PluginIdentity,
+        has_audio_ports_ext: bool,
         input_ports: Vec<AudioPortSummary>,
         output_ports: Vec<AudioPortSummary>,
+        params: Vec<ParamInfo>,
+        param_cookies: HashMap<u32, *mut c_void>,
+        pending_events: Vec<ClapEvent>,
+        last_output_events: Vec<ClapEvent>,
         activated: bool,
         processing: bool,
         max_frames: usize,
         steady_time: i64,
-        in_channels: Vec<Vec<f32>>,
-        out_channels: Vec<Vec<f32>>,
-        in_ptrs: Vec<*mut f32>,
-        out_ptrs: Vec<*mut f32>,
+        in_port_buffers: Vec<PortBuffers>,
+        out_port_buffers: Vec<PortBuffers>,
     }
 
     impl ClapPluginInstance {
-        /// Loads a CLAP plugin DLL/bundle from `path`, initializes it, and queries identity & ports.
+        /// Loads a CLAP plugin DLL/bundle from `path`, initializes it, and queries identity, ports, and params.
         pub fn load(path: &Path) -> Result<Self, DspError> {
             let (hmodule, entry_ptr) = acquire_library(path)?;
             let res = Self::init_from_entry(hmodule, entry_ptr, path);
@@ -605,43 +1455,64 @@ mod imp {
                 }
             }
 
-            let (input_ports, output_ports) = Self::query_audio_ports(plugin_ptr);
+            let (has_audio_ports_ext, input_ports, output_ports) =
+                Self::query_audio_ports(plugin_ptr);
+            let (params, param_cookies) = Self::query_params(plugin_ptr);
 
             Ok(Self {
                 hmodule,
                 plugin: plugin_ptr,
                 _host: host,
                 identity,
+                has_audio_ports_ext,
                 input_ports,
                 output_ports,
+                params,
+                param_cookies,
+                pending_events: Vec::new(),
+                last_output_events: Vec::new(),
                 activated: false,
                 processing: false,
                 max_frames: 0,
                 steady_time: 0,
-                in_channels: Vec::new(),
-                out_channels: Vec::new(),
-                in_ptrs: Vec::new(),
-                out_ptrs: Vec::new(),
+                in_port_buffers: Vec::new(),
+                out_port_buffers: Vec::new(),
             })
+        }
+
+        unsafe fn get_extension_ptr<T>(&self, ext_id: &[u8]) -> Option<*const T> {
+            Self::get_extension_ptr_raw(self.plugin, ext_id)
+        }
+
+        unsafe fn get_extension_ptr_raw<T>(
+            plugin_ptr: *const ClapPlugin,
+            ext_id: &[u8],
+        ) -> Option<*const T> {
+            // SAFETY: `plugin_ptr` is initialized and valid.
+            let plugin_ref = unsafe { &*plugin_ptr };
+            let get_ext = plugin_ref.get_extension?;
+            // SAFETY: `ext_id` is NUL-terminated static bytes.
+            let raw = unsafe { get_ext(plugin_ptr, ext_id.as_ptr().cast()) };
+            if raw.is_null() {
+                None
+            } else {
+                Some(raw.cast::<T>())
+            }
         }
 
         fn query_audio_ports(
             plugin_ptr: *const ClapPlugin,
-        ) -> (Vec<AudioPortSummary>, Vec<AudioPortSummary>) {
-            // SAFETY: `plugin_ptr` is initialized and valid.
-            let plugin_ref = unsafe { &*plugin_ptr };
-            let Some(get_ext) = plugin_ref.get_extension else {
-                return (Vec::new(), Vec::new());
-            };
+        ) -> (bool, Vec<AudioPortSummary>, Vec<AudioPortSummary>) {
             // SAFETY: `CLAP_EXT_AUDIO_PORTS` is NUL-terminated.
-            let ext_raw = unsafe { get_ext(plugin_ptr, CLAP_EXT_AUDIO_PORTS.as_ptr().cast()) };
-            if ext_raw.is_null() {
-                return (Vec::new(), Vec::new());
-            }
+            let Some(ext_ptr) = (unsafe {
+                Self::get_extension_ptr_raw::<ClapPluginAudioPorts>(plugin_ptr, CLAP_EXT_AUDIO_PORTS)
+            }) else {
+                return (false, Vec::new(), Vec::new());
+            };
             // SAFETY: Extension pointer for `clap.audio-ports` points to `ClapPluginAudioPorts`.
-            let ext = unsafe { &*ext_raw.cast::<ClapPluginAudioPorts>() };
+            let ext = unsafe { &*ext_ptr };
             let (Some(count_fn), Some(get_fn)) = (ext.count, ext.get) else {
-                return (Vec::new(), Vec::new());
+                return (true, Vec::new(), Vec::new());
             };
 
             let read_ports = |is_input: bool| -> Vec<AudioPortSummary> {
@@ -651,7 +1522,7 @@ mod imp {
                 for i in 0..n {
                     let mut info = ClapAudioPortInfo {
                         id: 0,
-                        name: [0; 256],
+                        name: [0; CLAP_NAME_SIZE],
                         flags: 0,
                         channel_count: 0,
                         port_type: core::ptr::null(),
@@ -660,24 +1531,70 @@ mod imp {
                     // SAFETY: `info` is valid stack storage for `ClapAudioPortInfo`.
                     let ok = unsafe { get_fn(plugin_ptr, i, is_input, &mut info) };
                     if ok {
-                        let nul_pos = info
-                            .name
-                            .iter()
-                            .position(|&b| b == 0)
-                            .unwrap_or(info.name.len());
-                        let name = String::from_utf8_lossy(&info.name[..nul_pos]).into_owned();
+                        // SAFETY: `info.port_type` is null or a valid C string literal.
+                        let port_type = unsafe { read_cstr_opt(info.port_type) };
                         ports.push(AudioPortSummary {
                             id: info.id,
-                            name,
+                            name: read_fixed_cstr(&info.name),
                             channel_count: info.channel_count,
                             is_main: (info.flags & CLAP_AUDIO_PORT_IS_MAIN) != 0,
+                            flags: info.flags,
+                            port_type,
+                            in_place_pair: info.in_place_pair,
                         });
                     }
                 }
                 ports
             };
 
-            (read_ports(true), read_ports(false))
+            (true, read_ports(true), read_ports(false))
+        }
+
+        fn query_params(
+            plugin_ptr: *const ClapPlugin,
+        ) -> (Vec<ParamInfo>, HashMap<u32, *mut c_void>) {
+            let mut params = Vec::new();
+            let mut cookies = HashMap::new();
+            // SAFETY: `CLAP_EXT_PARAMS` is NUL-terminated.
+            let Some(ext_ptr) = (unsafe {
+                Self::get_extension_ptr_raw::<ClapPluginParams>(plugin_ptr, CLAP_EXT_PARAMS)
+            }) else {
+                return (params, cookies);
+            };
+            // SAFETY: Extension pointer for `clap.params` points to `ClapPluginParams`.
+            let ext = unsafe { &*ext_ptr };
+            let (Some(count_fn), Some(get_info_fn)) = (ext.count, ext.get_info) else {
+                return (params, cookies);
+            };
+            // SAFETY: `plugin_ptr` is initialized and called on main thread.
+            let count = unsafe { count_fn(plugin_ptr) };
+            params.reserve(count as usize);
+            for idx in 0..count {
+                let mut raw = ClapParamInfo {
+                    id: CLAP_INVALID_ID,
+                    flags: 0,
+                    cookie: core::ptr::null_mut(),
+                    name: [0; CLAP_NAME_SIZE],
+                    module: [0; CLAP_PATH_SIZE],
+                    min_value: 0.0,
+                    max_value: 0.0,
+                    default_value: 0.0,
+                };
+                // SAFETY: `raw` is valid stack storage for `ClapParamInfo`.
+                if unsafe { get_info_fn(plugin_ptr, idx, &mut raw) } {
+                    cookies.insert(raw.id, raw.cookie);
+                    params.push(ParamInfo {
+                        id: raw.id,
+                        flags: raw.flags,
+                        name: read_fixed_cstr(&raw.name),
+                        module: read_fixed_cstr(&raw.module),
+                        min_value: raw.min_value,
+                        max_value: raw.max_value,
+                        default_value: raw.default_value,
+                    });
+                }
+            }
+            (params, cookies)
         }
 
         pub fn identity(&self) -> &PluginIdentity {
@@ -692,6 +1609,241 @@ mod imp {
             &self.output_ports
         }
 
+        /// Returns all parameters exposed via `clap.params`.
+        pub fn params(&self) -> &[ParamInfo] {
+            &self.params
+        }
+
+        /// Re-queries `clap.params` metadata and cookies from the plugin.
+        pub fn rescan_params(&mut self) {
+            let (params, cookies) = Self::query_params(self.plugin);
+            self.params = params;
+            self.param_cookies = cookies;
+        }
+
+        /// Reads the current plain value of `param_id` via `clap.params.get_value`.
+        pub fn get_param_value(&self, param_id: u32) -> Result<f64, DspError> {
+            // SAFETY: `self.plugin` is initialized and valid on the main thread.
+            let ext_ptr = unsafe {
+                self.get_extension_ptr::<ClapPluginParams>(CLAP_EXT_PARAMS)
+            }
+            .ok_or_else(|| DspError::PluginError("plugin does not implement clap.params".into()))?;
+            // SAFETY: `ext_ptr` points to valid `ClapPluginParams`.
+            let ext = unsafe { &*ext_ptr };
+            let get_value = ext.get_value.ok_or_else(|| {
+                DspError::PluginError("clap.params.get_value is null".into())
+            })?;
+            let mut out = 0.0f64;
+            // SAFETY: `out` is valid writable storage for a single `f64`.
+            let ok = unsafe { get_value(self.plugin, param_id, &mut out) };
+            if !ok {
+                return Err(DspError::PluginError(format!(
+                    "clap.params.get_value failed for param_id={param_id}"
+                )));
+            }
+            Ok(out)
+        }
+
+        /// Formats a parameter value to text via `clap.params.value_to_text`.
+        pub fn param_value_to_text(&self, param_id: u32, value: f64) -> Result<String, DspError> {
+            // SAFETY: `self.plugin` is initialized and valid on the main thread.
+            let ext_ptr = unsafe {
+                self.get_extension_ptr::<ClapPluginParams>(CLAP_EXT_PARAMS)
+            }
+            .ok_or_else(|| DspError::PluginError("plugin does not implement clap.params".into()))?;
+            // SAFETY: `ext_ptr` points to valid `ClapPluginParams`.
+            let ext = unsafe { &*ext_ptr };
+            let v2t = ext.value_to_text.ok_or_else(|| {
+                DspError::PluginError("clap.params.value_to_text is null".into())
+            })?;
+            let mut buf = [0u8; CLAP_NAME_SIZE];
+            // SAFETY: `buf` is valid writable memory of `CLAP_NAME_SIZE` bytes.
+            let ok = unsafe {
+                v2t(
+                    self.plugin,
+                    param_id,
+                    value,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                )
+            };
+            if !ok {
+                return Err(DspError::PluginError(format!(
+                    "clap.params.value_to_text failed for param_id={param_id}"
+                )));
+            }
+            Ok(read_fixed_cstr(&buf))
+        }
+
+        /// Parses display text into a plain parameter value via `clap.params.text_to_value`.
+        pub fn param_text_to_value(&self, param_id: u32, text: &str) -> Result<f64, DspError> {
+            // SAFETY: `self.plugin` is initialized and valid on the main thread.
+            let ext_ptr = unsafe {
+                self.get_extension_ptr::<ClapPluginParams>(CLAP_EXT_PARAMS)
+            }
+            .ok_or_else(|| DspError::PluginError("plugin does not implement clap.params".into()))?;
+            // SAFETY: `ext_ptr` points to valid `ClapPluginParams`.
+            let ext = unsafe { &*ext_ptr };
+            let t2v = ext.text_to_value.ok_or_else(|| {
+                DspError::PluginError("clap.params.text_to_value is null".into())
+            })?;
+            let c_text = CString::new(text).map_err(|_| {
+                DspError::InvalidConfig("parameter text contains interior NUL".into())
+            })?;
+            let mut out = 0.0f64;
+            // SAFETY: `c_text` is NUL-terminated and `out` is valid writable storage.
+            let ok = unsafe { t2v(self.plugin, param_id, c_text.as_ptr(), &mut out) };
+            if !ok {
+                return Err(DspError::PluginError(format!(
+                    "clap.params.text_to_value failed for param_id={param_id}"
+                )));
+            }
+            Ok(out)
+        }
+
+        /// Queues a `ClapEvent` to be delivered in the next `process_block` / `flush_params` call.
+        pub fn queue_event(&mut self, event: ClapEvent) {
+            self.pending_events.push(event);
+        }
+
+        /// Queues a global `CLAP_EVENT_PARAM_VALUE` change at sample offset 0 for `param_id`.
+        pub fn set_param_value(&mut self, param_id: u32, value: f64) -> Result<(), DspError> {
+            if !value.is_finite() {
+                return Err(DspError::InvalidConfig(
+                    "parameter value must be finite".into(),
+                ));
+            }
+            if !self.params.iter().any(|p| p.id == param_id) {
+                return Err(DspError::InvalidConfig(format!(
+                    "unknown parameter id {param_id}"
+                )));
+            }
+            self.pending_events.push(ClapEvent::ParamValue {
+                time: 0,
+                param_id,
+                value,
+                note_id: -1,
+                port_index: -1,
+                channel: -1,
+                key: -1,
+                flags: CLAP_EVENT_IS_LIVE,
+            });
+            Ok(())
+        }
+
+        /// Flushes queued parameter events when not actively processing audio (`clap.params.flush`).
+        pub fn flush_params(&mut self) -> Result<Vec<ClapEvent>, DspError> {
+            if self.processing {
+                return Err(DspError::PluginError(
+                    "cannot flush parameters while processing; call process_block".into(),
+                ));
+            }
+            // SAFETY: `self.plugin` is initialized and valid.
+            let ext_ptr = unsafe {
+                self.get_extension_ptr::<ClapPluginParams>(CLAP_EXT_PARAMS)
+            }
+            .ok_or_else(|| DspError::PluginError("plugin does not implement clap.params".into()))?;
+            // SAFETY: `ext_ptr` points to valid `ClapPluginParams`.
+            let ext = unsafe { &*ext_ptr };
+            let flush_fn = ext.flush.ok_or_else(|| {
+                DspError::PluginError("clap.params.flush is null".into())
+            })?;
+
+            let mut queued = core::mem::take(&mut self.pending_events);
+            queued.sort_by_key(ClapEvent::time);
+            let mut in_ctx = InputEventsCtx {
+                events: queued
+                    .iter()
+                    .map(|ev| encode_raw_event(ev, &self.param_cookies))
+                    .collect(),
+            };
+            let mut out_ctx = OutputEventsCtx { events: Vec::new() };
+            let in_events = ClapInputEvents {
+                ctx: (&raw mut in_ctx).cast(),
+                size: Some(in_events_size),
+                get: Some(in_events_get),
+            };
+            let out_events = ClapOutputEvents {
+                ctx: (&raw mut out_ctx).cast(),
+                try_push: Some(out_events_try_push),
+            };
+
+            // SAFETY: Plugin is not concurrently in `process`; event lists remain valid for `flush_fn`.
+            unsafe {
+                flush_fn(self.plugin, &in_events, &out_events);
+            }
+            self.last_output_events = out_ctx.events.clone();
+            Ok(out_ctx.events)
+        }
+
+        /// Returns output events captured during the most recent `process_block` or `flush_params`.
+        pub fn last_output_events(&self) -> &[ClapEvent] {
+            &self.last_output_events
+        }
+
+        /// Returns `true` if the plugin exposes the `clap.state` extension.
+        pub fn supports_state(&self) -> bool {
+            // SAFETY: `self.plugin` is initialized and valid.
+            unsafe { self.get_extension_ptr::<ClapPluginState>(CLAP_EXT_STATE) }.is_some()
+        }
+
+        /// Serializes plugin state into a byte vector via `clap.state.save`.
+        pub fn save_state(&self) -> Result<Vec<u8>, DspError> {
+            // SAFETY: `self.plugin` is initialized and valid on the main thread.
+            let ext_ptr = unsafe { self.get_extension_ptr::<ClapPluginState>(CLAP_EXT_STATE) }
+                .ok_or_else(|| {
+                    DspError::PluginError("plugin does not implement clap.state".into())
+                })?;
+            // SAFETY: `ext_ptr` points to valid `ClapPluginState`.
+            let ext = unsafe { &*ext_ptr };
+            let save_fn = ext.save.ok_or_else(|| {
+                DspError::PluginError("clap.state.save is null".into())
+            })?;
+            let mut ctx = OStreamCtx { data: Vec::new() };
+            let ostream = ClapOStream {
+                ctx: (&raw mut ctx).cast(),
+                write: Some(ostream_write),
+            };
+            // SAFETY: `ostream` and `ctx` remain valid for the duration of `save_fn`.
+            let ok = unsafe { save_fn(self.plugin, &ostream) };
+            if !ok {
+                return Err(DspError::PluginError(format!(
+                    "clap.state.save failed for '{}'",
+                    self.identity.id
+                )));
+            }
+            Ok(ctx.data)
+        }
+
+        /// Restores plugin state from `data` via `clap.state.load` and refreshes parameter metadata.
+        pub fn load_state(&mut self, data: &[u8]) -> Result<(), DspError> {
+            // SAFETY: `self.plugin` is initialized and valid on the main thread.
+            let ext_ptr = unsafe { self.get_extension_ptr::<ClapPluginState>(CLAP_EXT_STATE) }
+                .ok_or_else(|| {
+                    DspError::PluginError("plugin does not implement clap.state".into())
+                })?;
+            // SAFETY: `ext_ptr` points to valid `ClapPluginState`.
+            let ext = unsafe { &*ext_ptr };
+            let load_fn = ext.load.ok_or_else(|| {
+                DspError::PluginError("clap.state.load is null".into())
+            })?;
+            let mut ctx = IStreamCtx { data, pos: 0 };
+            let istream = ClapIStream {
+                ctx: (&raw mut ctx).cast(),
+                read: Some(istream_read),
+            };
+            // SAFETY: `istream` and `ctx` remain valid for the duration of `load_fn`.
+            let ok = unsafe { load_fn(self.plugin, &istream) };
+            if !ok {
+                return Err(DspError::PluginError(format!(
+                    "clap.state.load failed for '{}'",
+                    self.identity.id
+                )));
+            }
+            self.rescan_params();
+            Ok(())
+        }
+
         /// Activates the plugin for processing with the specified sample rate and frame bounds.
         pub fn activate(
             &mut self,
@@ -699,7 +1851,11 @@ mod imp {
             min_frames: u32,
             max_frames: u32,
         ) -> Result<(), DspError> {
-            if !sample_rate.is_finite() || sample_rate <= 0.0 || max_frames == 0 || min_frames > max_frames {
+            if !sample_rate.is_finite()
+                || sample_rate <= 0.0
+                || max_frames == 0
+                || min_frames > max_frames
+            {
                 return Err(DspError::InvalidConfig(
                     "invalid plugin activation sample_rate or frame bounds".into(),
                 ));
@@ -708,23 +1864,31 @@ mod imp {
                 self.deactivate();
             }
 
-            let in_ch = self
-                .input_ports
-                .first()
-                .map(|p| p.channel_count as usize)
-                .unwrap_or(2)
-                .max(1);
-            let out_ch = self
-                .output_ports
-                .first()
-                .map(|p| p.channel_count as usize)
-                .unwrap_or(2)
-                .max(1);
+            let in_counts: Vec<usize> = if self.has_audio_ports_ext {
+                self.input_ports
+                    .iter()
+                    .map(|p| p.channel_count as usize)
+                    .collect()
+            } else {
+                vec![2]
+            };
+            let out_counts: Vec<usize> = if self.has_audio_ports_ext {
+                self.output_ports
+                    .iter()
+                    .map(|p| p.channel_count as usize)
+                    .collect()
+            } else {
+                vec![2]
+            };
 
-            self.in_channels = (0..in_ch).map(|_| vec![0.0; max_frames as usize]).collect();
-            self.out_channels = (0..out_ch).map(|_| vec![0.0; max_frames as usize]).collect();
-            self.in_ptrs = vec![core::ptr::null_mut(); in_ch];
-            self.out_ptrs = vec![core::ptr::null_mut(); out_ch];
+            self.in_port_buffers = in_counts
+                .into_iter()
+                .map(|ch| PortBuffers::new(ch, max_frames as usize))
+                .collect();
+            self.out_port_buffers = out_counts
+                .into_iter()
+                .map(|ch| PortBuffers::new(ch, max_frames as usize))
+                .collect();
             self.max_frames = max_frames as usize;
             self.steady_time = 0;
 
@@ -803,8 +1967,17 @@ mod imp {
             self.activated = false;
         }
 
-        /// Processes an interleaved `Block` through the plugin using planar CLAP buffers.
+        /// Processes an interleaved `Block` through the plugin using planar CLAP buffers and queued events.
         pub fn process_block(&mut self, block: &mut Block) -> Result<(), DspError> {
+            self.process_block_with_events(block, &[]).map(|_| ())
+        }
+
+        /// Processes an interleaved `Block` with additional sample-accurate input events, returning output events.
+        pub fn process_block_with_events(
+            &mut self,
+            block: &mut Block,
+            events: &[ClapEvent],
+        ) -> Result<Vec<ClapEvent>, DspError> {
             if !self.activated {
                 return Err(DspError::PluginError("plugin is not activated".into()));
             }
@@ -819,56 +1992,99 @@ mod imp {
                     self.max_frames
                 )));
             }
-            if channels != self.in_channels.len() || channels != self.out_channels.len() {
+            if let Some(main_in) = self.in_port_buffers.first() {
+                if channels != main_in.channels.len() {
+                    return Err(DspError::BlockMismatch(format!(
+                        "block channels ({channels}) do not match plugin main input port ({})",
+                        main_in.channels.len()
+                    )));
+                }
+            }
+            let main_out_ch = self
+                .out_port_buffers
+                .first()
+                .map(|p| p.channels.len())
+                .ok_or_else(|| {
+                    DspError::PluginError("plugin has no audio output port".into())
+                })?;
+            if channels != main_out_ch {
                 return Err(DspError::BlockMismatch(format!(
-                    "block channels ({channels}) do not match plugin ports (in={}, out={})",
-                    self.in_channels.len(),
-                    self.out_channels.len()
+                    "block channels ({channels}) do not match plugin main output port ({main_out_ch})"
                 )));
             }
 
             let samples = block.samples();
-            for ch in 0..channels {
-                let dst = &mut self.in_channels[ch][..frames];
-                for f in 0..frames {
-                    dst[f] = samples[f * channels + ch];
+            let mut audio_inputs = Vec::with_capacity(self.in_port_buffers.len());
+            for (port_idx, port) in self.in_port_buffers.iter_mut().enumerate() {
+                let port_ch = port.channels.len();
+                if port_idx == 0 {
+                    for ch in 0..port_ch {
+                        let dst = &mut port.channels[ch][..frames];
+                        for f in 0..frames {
+                            dst[f] = samples[f * channels + ch];
+                        }
+                    }
                 }
-                self.out_channels[ch][..frames].fill(0.0);
-                self.in_ptrs[ch] = self.in_channels[ch].as_mut_ptr();
-                self.out_ptrs[ch] = self.out_channels[ch].as_mut_ptr();
+                let data32 = port.prepare_ptrs(frames, port_idx != 0);
+                audio_inputs.push(ClapAudioBuffer {
+                    data32,
+                    data64: core::ptr::null_mut(),
+                    channel_count: port_ch as u32,
+                    latency: 0,
+                    constant_mask: 0,
+                });
             }
 
-            let audio_in = ClapAudioBuffer {
-                data32: self.in_ptrs.as_mut_ptr(),
-                data64: core::ptr::null_mut(),
-                channel_count: channels as u32,
-                latency: 0,
-                constant_mask: 0,
+            let mut audio_outputs = Vec::with_capacity(self.out_port_buffers.len());
+            for port in &mut self.out_port_buffers {
+                let port_ch = port.channels.len();
+                let data32 = port.prepare_ptrs(frames, true);
+                audio_outputs.push(ClapAudioBuffer {
+                    data32,
+                    data64: core::ptr::null_mut(),
+                    channel_count: port_ch as u32,
+                    latency: 0,
+                    constant_mask: 0,
+                });
+            }
+
+            let mut all_events = core::mem::take(&mut self.pending_events);
+            all_events.extend_from_slice(events);
+            all_events.sort_by_key(ClapEvent::time);
+
+            let mut in_ctx = InputEventsCtx {
+                events: all_events
+                    .iter()
+                    .map(|ev| encode_raw_event(ev, &self.param_cookies))
+                    .collect(),
             };
-            let audio_out = ClapAudioBuffer {
-                data32: self.out_ptrs.as_mut_ptr(),
-                data64: core::ptr::null_mut(),
-                channel_count: channels as u32,
-                latency: 0,
-                constant_mask: 0,
-            };
+            let mut out_ctx = OutputEventsCtx { events: Vec::new() };
             let in_events = ClapInputEvents {
-                ctx: core::ptr::null_mut(),
-                size: Some(empty_in_events_size),
-                get: Some(empty_in_events_get),
+                ctx: (&raw mut in_ctx).cast(),
+                size: Some(in_events_size),
+                get: Some(in_events_get),
             };
             let out_events = ClapOutputEvents {
-                ctx: core::ptr::null_mut(),
-                try_push: Some(empty_out_events_try_push),
+                ctx: (&raw mut out_ctx).cast(),
+                try_push: Some(out_events_try_push),
             };
+
             let process_ctx = ClapProcess {
                 steady_time: self.steady_time,
                 frames_count: frames as u32,
                 transport: core::ptr::null(),
-                audio_inputs: &audio_in,
-                audio_outputs: &audio_out,
-                audio_inputs_count: 1,
-                audio_outputs_count: 1,
+                audio_inputs: if audio_inputs.is_empty() {
+                    core::ptr::null()
+                } else {
+                    audio_inputs.as_ptr()
+                },
+                audio_outputs: if audio_outputs.is_empty() {
+                    core::ptr::null_mut()
+                } else {
+                    audio_outputs.as_mut_ptr()
+                },
+                audio_inputs_count: audio_inputs.len() as u32,
+                audio_outputs_count: audio_outputs.len() as u32,
                 in_events: &in_events,
                 out_events: &out_events,
             };
@@ -888,13 +2104,15 @@ mod imp {
             }
 
             self.steady_time = self.steady_time.saturating_add(frames as i64);
+            let out_port = &self.out_port_buffers[0];
             let out_samples = block.samples_mut();
             for f in 0..frames {
                 for ch in 0..channels {
-                    out_samples[f * channels + ch] = self.out_channels[ch][f];
+                    out_samples[f * channels + ch] = out_port.channels[ch][f];
                 }
             }
-            Ok(())
+            self.last_output_events = out_ctx.events.clone();
+            Ok(out_ctx.events)
         }
     }
 
@@ -942,6 +2160,50 @@ mod imp {
             unreachable!()
         }
 
+        pub fn params(&self) -> &[ParamInfo] {
+            unreachable!()
+        }
+
+        pub fn rescan_params(&mut self) {}
+
+        pub fn get_param_value(&self, _param_id: u32) -> Result<f64, DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
+        pub fn param_value_to_text(&self, _param_id: u32, _value: f64) -> Result<String, DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
+        pub fn param_text_to_value(&self, _param_id: u32, _text: &str) -> Result<f64, DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
+        pub fn queue_event(&mut self, _event: ClapEvent) {}
+
+        pub fn set_param_value(&mut self, _param_id: u32, _value: f64) -> Result<(), DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
+        pub fn flush_params(&mut self) -> Result<Vec<ClapEvent>, DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
+        pub fn last_output_events(&self) -> &[ClapEvent] {
+            &[]
+        }
+
+        pub fn supports_state(&self) -> bool {
+            false
+        }
+
+        pub fn save_state(&self) -> Result<Vec<u8>, DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
+        pub fn load_state(&mut self, _data: &[u8]) -> Result<(), DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
         pub fn activate(
             &mut self,
             _sample_rate: f64,
@@ -960,6 +2222,14 @@ mod imp {
         pub fn deactivate(&mut self) {}
 
         pub fn process_block(&mut self, _block: &mut Block) -> Result<(), DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
+
+        pub fn process_block_with_events(
+            &mut self,
+            _block: &mut Block,
+            _events: &[ClapEvent],
+        ) -> Result<Vec<ClapEvent>, DspError> {
             Err(DspError::PluginError("CLAP host requires Windows".into()))
         }
     }
