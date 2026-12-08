@@ -31,3 +31,30 @@ fn dquat_euler_and_mat3_round_trip() {
     assert!(q.approx_eq_rotation(q3, 1e-12));
     assert!(q.rotate_vec(DVec3::new(1.0, -2.0, 3.0)).approx_eq(m * DVec3::new(1.0, -2.0, 3.0), 1e-12));
 }
+
+#[test]
+fn quat_xyzw_f64_norm_axis_angle_and_distance() {
+    assert_eq!(Quat::from_xyzw_f64_normalized(0.0, 0.0, 0.0, 0.0), None);
+    assert_eq!(Quat::from_xyzw_f64_normalized(f32::NAN, 0.0, 0.0, 1.0), None);
+    assert_eq!(Quat::from_xyzw_f64_normalized(0.0, f32::INFINITY, 0.0, 1.0), None);
+
+    // Subnormal f32 values would underflow if squared in f32, but succeed in f64.
+    let tiny = Quat::from_xyzw_f64_normalized(0.0, 1e-35_f32, 0.0, 1e-35_f32).unwrap();
+    let s = core::f32::consts::FRAC_1_SQRT_2;
+    assert!((tiny.norm() - 1.0).abs() < 1e-6);
+    assert!((tiny.y - s).abs() < 1e-6);
+    assert!((tiny.w - s).abs() < 1e-6);
+    assert_eq!(tiny.to_xyzw(), [tiny.x, tiny.y, tiny.z, tiny.w]);
+    assert_eq!(Quat::from_xyzw(tiny.to_xyzw()), tiny);
+
+    let tol_sq = (f64::EPSILON * 1024.0).powi(2);
+    assert_eq!(DQuat::new(0.0, 0.0, 0.0, 0.0).normalize_or_identity(tol_sq), DQuat::IDENTITY);
+    assert_eq!(DQuat::new(f64::NAN, 0.0, 0.0, 0.0).normalize_or_identity(tol_sq), DQuat::IDENTITY);
+
+    let rot = DQuat::from_axis_angle(DVec3::Y, 1.2);
+    let (axis, angle) = rot.to_axis_angle(tol_sq);
+    assert!(axis.approx_eq(DVec3::Y, 1e-12));
+    assert!((angle - 1.2).abs() < 1e-12);
+    assert!((DQuat::IDENTITY.angular_distance(rot) - 1.2).abs() < 1e-12);
+    assert!(rot.angular_distance(-rot) < 1e-12);
+}

@@ -28,12 +28,33 @@ macro_rules! impl_aabb3 {
                 Self { min, max }
             }
 
+            #[inline]
+            pub fn from_center_half_extents(center: $vec3, half_extents: $vec3) -> Self {
+                Self {
+                    min: center - half_extents,
+                    max: center + half_extents,
+                }
+            }
+
             pub fn from_points(points: &[$vec3]) -> Self {
                 let mut box3 = Self::EMPTY;
                 for &p in points {
                     box3 = box3.expand_point(p);
                 }
                 box3
+            }
+
+            #[inline]
+            pub fn is_finite(self) -> bool {
+                self.min.is_finite() && self.max.is_finite()
+            }
+
+            #[inline]
+            pub fn is_valid(self) -> bool {
+                self.is_finite()
+                    && self.min.x <= self.max.x
+                    && self.min.y <= self.max.y
+                    && self.min.z <= self.max.z
             }
 
             #[inline]
@@ -50,11 +71,36 @@ macro_rules! impl_aabb3 {
             }
 
             #[inline]
+            pub fn expand(self, margin: $scalar) -> Self {
+                let m = $vec3::splat(margin);
+                Self {
+                    min: self.min - m,
+                    max: self.max + m,
+                }
+            }
+
+            #[inline]
             pub fn union(self, rhs: Self) -> Self {
                 Self {
                     min: self.min.min(rhs.min),
                     max: self.max.max(rhs.max),
                 }
+            }
+
+            #[inline]
+            pub fn merge(self, other: Self) -> Self {
+                self.union(other)
+            }
+
+            /// Inclusive coordinate overlap check (assumes valid non-empty boxes).
+            #[inline]
+            pub fn overlaps(self, other: Self) -> bool {
+                self.min.x <= other.max.x
+                    && self.max.x >= other.min.x
+                    && self.min.y <= other.max.y
+                    && self.max.y >= other.min.y
+                    && self.min.z <= other.max.z
+                    && self.max.z >= other.min.z
             }
 
             #[inline]

@@ -236,3 +236,55 @@ fn group_abort_merge_barrier_and_cap_checks() {
     hist.abort_group(&mut doc).unwrap();
     assert_eq!(doc.slots[1], 0);
 }
+
+#[test]
+fn undo_try_helpers_dropped_count_clear_and_non_static_doc() {
+    let mut doc = Doc {
+        slots: [0; 8],
+        text: Vec::new(),
+    };
+    let mut hist = History::new(2).unwrap();
+    assert!(!hist.can_undo());
+    assert!(!hist.can_redo());
+    assert_eq!(hist.try_undo(&mut doc), Ok(false));
+    assert_eq!(hist.try_redo(&mut doc), Ok(false));
+
+    for delta in [1, 2, 3] {
+        hist.execute(&mut doc, Box::new(AddSlot { idx: 0, delta, mergeable: false }))
+            .unwrap();
+    }
+    assert_eq!(hist.undo_len(), 2);
+    assert_eq!(hist.dropped(), 1);
+    assert!(hist.can_undo());
+    assert_eq!(hist.try_undo(&mut doc), Ok(true));
+    assert!(hist.can_redo());
+    assert_eq!(hist.try_redo(&mut doc), Ok(true));
+    hist.break_merge();
+    hist.clear();
+    assert!(!hist.can_undo());
+    assert!(!hist.can_redo());
+
+    // Verify History works over a non-'static borrowed document type.
+    struct BorrowedDoc<'a>(&'a mut i64);
+    struct IncBorrowed;
+    impl<'a> Command<BorrowedDoc<'a>> for IncBorrowed {
+        fn apply(&mut self, doc: &mut BorrowedDoc<'a>) -> Result<(), String> {
+            *doc.0 += 1;
+            Ok(())
+        }
+        fn undo(&mut self, doc: &mut BorrowedDoc<'a>) -> Result<(), String> {
+            *doc.0 -= 1;
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+    }
+    let mut val = 10_i64;
+    let mut bdoc = BorrowedDoc(&mut val);
+    let mut bhist = History::new(4).unwrap();
+    bhist.execute(&mut bdoc, Box::new(IncBorrowed)).unwrap();
+    assert_eq!(*bdoc.0, 11);
+    assert_eq!(bhist.try_undo(&mut bdoc), Ok(true));
+    assert_eq!(*bdoc.0, 10);
+}

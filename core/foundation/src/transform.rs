@@ -1,6 +1,6 @@
 //! TRS rigid/scaled transforms (`Transform`, `DTransform`), refusing shear.
 
-use crate::mat::{DMat3, DMat4, Mat3, Mat4};
+use crate::mat::{DMat3, DMat4, DRowMat3, Mat3, Mat4, RowMat4};
 use crate::quat::{DQuat, Quat};
 use crate::vec::{DVec3, Vec3};
 use core::fmt;
@@ -191,3 +191,164 @@ macro_rules! impl_transform {
 
 impl_transform!(Transform, Vec3, Quat, Mat3, Mat4, f32, 1e-7_f32, 1e-4_f32, 1e-4_f32);
 impl_transform!(DTransform, DVec3, DQuat, DMat3, DMat4, f64, 1e-12_f64, 1e-9_f64, 1e-9_f64);
+
+impl Transform {
+    /// Convert TRS to row-major `RowMat4` using `f64` rotation intermediates; `None` if non-finite.
+    #[inline]
+    pub fn to_row_mat4(self) -> Option<RowMat4> {
+        RowMat4::from_trs(self.translation, self.rotation, self.scale)
+    }
+}
+
+/// Rigid SE(3) transform in `f64` (`rotation: DRowMat3`, `translation: DVec3`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DSe3 {
+    pub rotation: DRowMat3,
+    pub translation: DVec3,
+}
+
+impl Default for DSe3 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl DSe3 {
+    pub const IDENTITY: Self = Self {
+        rotation: DRowMat3::IDENTITY,
+        translation: DVec3::ZERO,
+    };
+
+    #[inline]
+    pub const fn from_translation(translation: DVec3) -> Self {
+        Self {
+            rotation: DRowMat3::IDENTITY,
+            translation,
+        }
+    }
+
+    pub fn from_axis_angle(
+        axis: DVec3,
+        angle_rad: f64,
+        translation: DVec3,
+    ) -> Result<Self, TransformError> {
+        if !angle_rad.is_finite() || !axis.is_finite() || !translation.is_finite() {
+            return Err(TransformError::NonFinite);
+        }
+        let u = axis.try_normalize(1e-12).ok_or(TransformError::ZeroScale)?;
+        let rot = DRowMat3::from_axis_angle(u, angle_rad)
+            .orthonormalize(1e-12)
+            .ok_or(TransformError::ZeroScale)?;
+        Ok(Self {
+            rotation: rot,
+            translation,
+        })
+    }
+
+    /// SE(3) exponential map from twist `[wx, wy, wz, vx, vy, vz]`.
+    pub fn exp(twist: [f64; 6]) -> Result<Self, TransformError> {
+        if !twist.iter().all(|v| v.is_finite()) {
+            return Err(TransformError::NonFinite);
+        }
+        let w = DVec3::new(twist[0], twist[1], twist[2]);
+        let v = DVec3::new(twist[3], twist[4], twist[5]);
+        let theta2 = w.dot(w);
+        let theta = theta2.sqrt();
+
+        let (a, b, c) = if theta < 1e-4 {
+            let t2 = theta2;
+            let t4 = t2 * t2;
+            (
+                1.0 - t2 / 6.0 + t4 / 120.0,
+                0.5 - t2 / 24.0 + t4 / 720.0,
+                1.0 / 6.0 - t2 / 120.0 + t4 / 5040.0,
+            )
+        } else {
+            let s = theta.sin();
+            let cs = theta.cos();
+            let a = s / theta;
+            let b = (1.0 - cs) / theta2;
+            let c = (1.0 - a) / theta2;
+            (a, b, c)
+        };
+
+        let w_hat = DRowMat3::from_rows([
+            [0.0, -w.z, w.y],
+            [w.z, 0.0, -w.x],
+            [-w.y, w.x, 0.0],
+        ]);
+        let w_hat2 = w_hat.mul(&w_hat);
+
+        let mut rot = DRowMat3::IDENTITY;
+        let mut v_mat = DRowMat3::IDENTITY;
+        for i in 0..3 {
+            for j in 0..3 {
+                rot.m[i][j] += a * w_hat.m[i][j] + b * w_hat2.m[i][j];
+                v_mat.m[i][j] += b * w_hat.m[i][j] + c * w_hat2.m[i][j];
+            }
+        }
+        let rot = rot.orthonormalize(1e-12).ok_or(TransformError::ZeroScale)?;
+        let translation = v_mat.mul_vec(v);
+        Ok(Self {
+            rotation: rot,
+            translation,
+        })
+    }
+
+    #[inline]
+    pub fn compose(&self, other: &Self) -> Self {
+        Self {
+            rotation: self.rotation.mul(&other.rotation),
+            translation: self.rotation.mul_vec(other.translation) + self.translation,
+        }
+    }
+
+    #[inline]
+    pub fn inverse(&self) -> Self {
+        let rotation = self.rotation.transpose();
+        let translation = rotation.mul_vec(self.translation) * -1.0;
+        Self {
+            rotation,
+            translation,
+        }
+    }
+
+    #[inline]
+    pub fn transform_point(&self, p: DVec3) -> DVec3 {
+        self.rotation.mul_vec(p) + self.translation
+    }
+
+    #[inline]
+    pub fn transform_dir(&self, d: DVec3) -> DVec3 {
+        self.rotation.mul_vec(d)
+    }
+
+    /// Verify finite entries, orthogonality (`||R^T R - I||_inf <= tol`), and `det(R) == +1`.
+    pub fn validate(&self, tol: f64) -> Result<(), TransformError> {
+        for row in &self.rotation.m {
+            if !row.iter().all(|v| v.is_finite()) {
+                return Err(TransformError::NonFinite);
+            }
+        }
+        if !self.translation.is_finite() {
+            return Err(TransformError::NonFinite);
+        }
+        let rt = self.rotation.transpose();
+        let rtr = rt.mul(&self.rotation);
+        let mut max_err = 0.0_f64;
+        for (i, row) in rtr.m.iter().enumerate() {
+            for (j, &val) in row.iter().enumerate() {
+                let target = if i == j { 1.0 } else { 0.0 };
+                max_err = max_err.max((val - target).abs());
+            }
+        }
+        if max_err > tol {
+            return Err(TransformError::ShearDetected);
+        }
+        let det = self.rotation.determinant();
+        if (det - 1.0).abs() > tol {
+            return Err(TransformError::ShearDetected);
+        }
+        Ok(())
+    }
+}

@@ -1,7 +1,9 @@
 //! Scoped span tracing with Chrome Trace Event JSON export.
 
 use std::cell::RefCell;
-use std::io::{self, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -71,6 +73,30 @@ pub fn span(name: &'static str) -> SpanGuard {
     }
 }
 
+/// Execute `f` inside a scoped trace span.
+#[inline]
+pub fn scope<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
+    let _guard = span(name);
+    f()
+}
+
+/// Record a pre-measured trace event (no-op when tracing is disabled).
+#[inline]
+pub fn record_event(name: &'static str, start_us: f64, dur_us: f64) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let tid = THREAD_ID.with(|id| *id);
+    THREAD_BUF.with(|buf| {
+        buf.borrow_mut().0.push(TraceEvent {
+            name,
+            tid,
+            start_us,
+            dur_us,
+        });
+    });
+}
+
 impl Drop for SpanGuard {
     #[inline]
     fn drop(&mut self) {
@@ -113,6 +139,19 @@ pub fn snapshot_events() -> Vec<TraceEvent> {
     global_events().lock().expect("trace mutex poisoned").clone()
 }
 
+/// Flush the current thread and drain all recorded events.
+pub fn take_events() -> Vec<TraceEvent> {
+    flush_thread();
+    let mut g = global_events().lock().expect("trace mutex poisoned");
+    std::mem::take(&mut *g)
+}
+
+/// Return the number of recorded events (after flushing the current thread).
+pub fn event_count() -> usize {
+    flush_thread();
+    global_events().lock().expect("trace mutex poisoned").len()
+}
+
 pub fn write_chrome_json(writer: &mut dyn Write) -> io::Result<()> {
     let events = snapshot_events();
     writeln!(writer, "{{\"traceEvents\":[")?;
@@ -133,4 +172,12 @@ pub fn write_chrome_json(writer: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     writeln!(writer, "]}}")
+}
+
+/// Write recorded trace events as Chrome Trace Event JSON to `path`.
+pub fn write_chrome_json_to_file(path: &Path) -> io::Result<()> {
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    write_chrome_json(&mut writer)?;
+    writer.flush()
 }

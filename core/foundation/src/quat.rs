@@ -34,6 +34,23 @@ macro_rules! impl_quat {
                 Self { w, x, y, z }
             }
 
+            /// Construct from `[x, y, z, w]` without normalizing.
+            #[inline]
+            pub const fn from_xyzw(xyzw: [$scalar; 4]) -> Self {
+                Self {
+                    w: xyzw[3],
+                    x: xyzw[0],
+                    y: xyzw[1],
+                    z: xyzw[2],
+                }
+            }
+
+            /// Return components in `[x, y, z, w]` order.
+            #[inline]
+            pub const fn to_xyzw(self) -> [$scalar; 4] {
+                [self.x, self.y, self.z, self.w]
+            }
+
             #[inline]
             pub fn from_axis_angle(axis: $vec3, angle_rad: $scalar) -> Self {
                 let n = axis.normalize();
@@ -129,6 +146,43 @@ macro_rules! impl_quat {
                 } else {
                     Self::IDENTITY
                 }
+            }
+
+            /// Normalize using `1.0 / norm_sq().sqrt()`, returning `IDENTITY` if non-finite or
+            /// `norm_sq <= min_norm_sq`.
+            #[inline]
+            pub fn normalize_or_identity(self, min_norm_sq: $scalar) -> Self {
+                let n2 = self.norm_sq();
+                if !n2.is_finite() || n2 <= min_norm_sq {
+                    Self::IDENTITY
+                } else {
+                    let inv = 1.0 / n2.sqrt();
+                    Self::new(self.w * inv, self.x * inv, self.y * inv, self.z * inv)
+                }
+            }
+
+            /// Shortest-arc axis-angle `(axis, angle_rad)` in `[0, pi]`.
+            #[inline]
+            pub fn to_axis_angle(self, min_norm_sq: $scalar) -> ($vec3, $scalar) {
+                let mut u = self.normalize_or_identity(min_norm_sq);
+                if u.w < 0.0 {
+                    u = -u;
+                }
+                let v = $vec3::new(u.x, u.y, u.z);
+                let v_len = v.length();
+                let angle = 2.0 * v_len.atan2(u.w);
+                if v_len > 1e-14 as $scalar {
+                    (v * (1.0 / v_len), angle)
+                } else {
+                    ($vec3::Y, 0.0)
+                }
+            }
+
+            /// Unsigned geodesic angular distance in `[0, pi]` between unit orientations.
+            #[inline]
+            pub fn angular_distance(self, rhs: Self) -> $scalar {
+                let d = self.dot(rhs).abs().clamp(0.0, 1.0);
+                2.0 * d.acos()
             }
 
             #[inline]
@@ -246,3 +300,24 @@ macro_rules! impl_quat {
 
 impl_quat!(Quat, Vec3, Mat3, Mat4, f32, 0.9995_f32, core::f32::consts::FRAC_PI_2);
 impl_quat!(DQuat, DVec3, DMat3, DMat4, f64, 0.9999995_f64, core::f64::consts::FRAC_PI_2);
+
+impl Quat {
+    /// Construct a unit `Quat` from `[x, y, z, w]` normalizing in `f64` to avoid `f32`
+    /// overflow/underflow; returns `None` for zero or non-finite inputs.
+    pub fn from_xyzw_f64_normalized(x: f32, y: f32, z: f32, w: f32) -> Option<Self> {
+        let values = [x, y, z, w];
+        if !values.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let length = values
+            .iter()
+            .map(|&v| f64::from(v).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        if length == 0.0 {
+            return None;
+        }
+        let [nx, ny, nz, nw] = values.map(|v| (f64::from(v) / length) as f32);
+        Some(Self::new(nw, nx, ny, nz))
+    }
+}

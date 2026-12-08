@@ -23,4 +23,14 @@ fn aabb_reference() {
     let shifted = db.transform(DMat4::from_translation(DVec3::new(5.0, 0.0, 0.0)));
     assert!(shifted.min.approx_eq(DVec3::new(4.0, -1.0, -1.0), 1e-12));
     assert!(shifted.max.approx_eq(DVec3::new(6.0, 1.0, 1.0), 1e-12));
+
+    let box_c = DAabb3::from_center_half_extents(DVec3::new(1.0, 2.0, 3.0), DVec3::splat(0.5));
+    assert!(box_c.is_valid());
+    assert!(box_c.is_finite());
+    let expanded = box_c.expand(0.25);
+    assert!(expanded.min.approx_eq(DVec3::new(0.25, 1.25, 2.25), 1e-12));
+    assert!(expanded.max.approx_eq(DVec3::new(1.75, 2.75, 3.75), 1e-12));
+    assert!(box_c.overlaps(expanded));
+    assert!(!DAabb3::EMPTY.is_valid());
+    assert_eq!(box_c.merge(expanded), expanded);
 }

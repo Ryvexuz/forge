@@ -84,11 +84,12 @@ pub struct History<D> {
     capacity: usize,
     undo_stack: VecDeque<Box<dyn Command<D>>>,
     redo_stack: Vec<Box<dyn Command<D>>>,
+    dropped: u64,
     merge_allowed: bool,
     active_group: Option<ActiveGroup<D>>,
 }
 
-impl<D: 'static> History<D> {
+impl<D> History<D> {
     pub fn new(capacity: usize) -> Result<Self, UndoError> {
         if capacity == 0 {
             return Err(UndoError::InvalidCapacity);
@@ -97,6 +98,7 @@ impl<D: 'static> History<D> {
             capacity,
             undo_stack: VecDeque::with_capacity(capacity.min(1024)),
             redo_stack: Vec::new(),
+            dropped: 0,
             merge_allowed: false,
             active_group: None,
         })
@@ -115,6 +117,33 @@ impl<D: 'static> History<D> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    #[inline]
+    pub fn can_undo(&self) -> bool {
+        self.active_group.is_none() && !self.undo_stack.is_empty()
+    }
+
+    #[inline]
+    pub fn can_redo(&self) -> bool {
+        self.active_group.is_none() && !self.redo_stack.is_empty()
+    }
+
+    #[inline]
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    #[inline]
+    pub fn break_merge(&mut self) {
+        self.merge_allowed = false;
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_group = None;
+        self.merge_allowed = false;
     }
 
     pub fn execute(&mut self, doc: &mut D, mut cmd: Box<dyn Command<D>>) -> Result<(), UndoError> {
@@ -136,6 +165,7 @@ impl<D: 'static> History<D> {
 
         if self.undo_stack.len() == self.capacity {
             self.undo_stack.pop_front();
+            self.dropped += 1;
         }
         self.undo_stack.push_back(cmd);
         self.merge_allowed = true;
@@ -156,6 +186,18 @@ impl<D: 'static> History<D> {
         Ok(())
     }
 
+    /// Undo the most recent command, returning `Ok(false)` when the undo stack is empty.
+    pub fn try_undo(&mut self, doc: &mut D) -> Result<bool, UndoError> {
+        if self.active_group.is_some() {
+            return Err(UndoError::GroupActive);
+        }
+        if self.undo_stack.is_empty() {
+            self.merge_allowed = false;
+            return Ok(false);
+        }
+        self.undo(doc).map(|()| true)
+    }
+
     pub fn redo(&mut self, doc: &mut D) -> Result<(), UndoError> {
         if self.active_group.is_some() {
             return Err(UndoError::GroupActive);
@@ -167,10 +209,23 @@ impl<D: 'static> History<D> {
         }
         if self.undo_stack.len() == self.capacity {
             self.undo_stack.pop_front();
+            self.dropped += 1;
         }
         self.undo_stack.push_back(cmd);
         self.merge_allowed = false;
         Ok(())
+    }
+
+    /// Redo the most recent undone command, returning `Ok(false)` when the redo stack is empty.
+    pub fn try_redo(&mut self, doc: &mut D) -> Result<bool, UndoError> {
+        if self.active_group.is_some() {
+            return Err(UndoError::GroupActive);
+        }
+        if self.redo_stack.is_empty() {
+            self.merge_allowed = false;
+            return Ok(false);
+        }
+        self.redo(doc).map(|()| true)
     }
 
     pub fn begin_group(&mut self, label: impl Into<String>) -> Result<(), UndoError> {
@@ -185,6 +240,17 @@ impl<D: 'static> History<D> {
         Ok(())
     }
 
+    pub fn abort_group(&mut self, doc: &mut D) -> Result<(), UndoError> {
+        let mut grp = self.active_group.take().ok_or(UndoError::NoActiveGroup)?;
+        for cmd in grp.cmds.iter_mut().rev() {
+            cmd.undo(doc).map_err(UndoError::CommandFailed)?;
+        }
+        self.merge_allowed = false;
+        Ok(())
+    }
+}
+
+impl<D: 'static> History<D> {
     pub fn commit_group(&mut self) -> Result<(), UndoError> {
         let grp = self.active_group.take().ok_or(UndoError::NoActiveGroup)?;
         if grp.cmds.is_empty() {
@@ -193,20 +259,12 @@ impl<D: 'static> History<D> {
         self.redo_stack.clear();
         if self.undo_stack.len() == self.capacity {
             self.undo_stack.pop_front();
+            self.dropped += 1;
         }
         self.undo_stack.push_back(Box::new(GroupCommand {
             _label: grp.label,
             cmds: grp.cmds,
         }));
-        self.merge_allowed = false;
-        Ok(())
-    }
-
-    pub fn abort_group(&mut self, doc: &mut D) -> Result<(), UndoError> {
-        let mut grp = self.active_group.take().ok_or(UndoError::NoActiveGroup)?;
-        for cmd in grp.cmds.iter_mut().rev() {
-            cmd.undo(doc).map_err(UndoError::CommandFailed)?;
-        }
         self.merge_allowed = false;
         Ok(())
     }
