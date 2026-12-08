@@ -8,10 +8,10 @@ use std::process::Command;
 
 use asset_db::{AssetDb, AssetKind};
 use live_link::{
-    EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, encode_pcm16_wav_bytes,
-    export_dem_contour_svg, export_edl_text, export_parametric_gcode,
-    export_parametric_step_ap214, export_pcb_excellon_drl, export_pcb_gerber_rs274x,
-    export_rgba_png_bytes, generate_synthetic_dem_ascii,
+    EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel,
+    encode_pcm16_stereo_wav_bytes, encode_pcm16_wav_bytes, export_dem_contour_svg, export_edl_text,
+    export_parametric_gcode, export_parametric_step_ap214, export_pcb_excellon_drl,
+    export_pcb_gerber_rs274x, export_rgba_png_bytes, generate_synthetic_dem_ascii,
 };
 
 const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
@@ -1089,6 +1089,8 @@ pub struct AudioPatternState {
     pub steps: [[bool; 16]; 4],
     pub track_muted: [bool; 4],
     pub track_gain: [f32; 4],
+    pub selected_track: usize,
+    pub stereo_export: bool,
     pub last_wav_bytes: usize,
     pub last_peak: f32,
     pub spectrum_bands: [f32; 8],
@@ -1121,6 +1123,8 @@ impl Default for AudioPatternState {
             steps,
             track_muted: [false; 4],
             track_gain: [1.0; 4],
+            selected_track: 0,
+            stereo_export: true,
             last_wav_bytes: 0,
             last_peak: 0.0,
             spectrum_bands: [0.0; 8],
@@ -1145,6 +1149,24 @@ impl AudioPatternState {
     pub fn adjust_track_gain(&mut self, track: usize, delta: f32) {
         if track < self.track_gain.len() && delta.is_finite() {
             self.track_gain[track] = (self.track_gain[track] + delta).clamp(0.0, 1.5);
+        }
+    }
+
+    pub fn select_next_track(&mut self) {
+        self.selected_track = (self.selected_track + 1) % self.steps.len();
+    }
+
+    pub fn toggle_stereo_export(&mut self) {
+        self.stereo_export = !self.stereo_export;
+    }
+
+    pub const fn track_name(track: usize) -> &'static str {
+        match track {
+            0 => "KCK",
+            1 => "SNR",
+            2 => "BAS",
+            3 => "LED",
+            _ => "TRK",
         }
     }
 
@@ -1196,51 +1218,89 @@ impl AudioPatternState {
         }
     }
 
-    fn synthesize_step_into(&self, step: usize, sample_rate: u32, out: &mut [f32]) {
-        if sample_rate == 0 || out.is_empty() {
-            return;
-        }
-        let step = step % 16;
+    fn render_step_stems(
+        &self,
+        step: usize,
+        sample_idx: usize,
+        sample_rate: u32,
+        gains: [f32; 4],
+    ) -> [f32; 4] {
         let bass_freqs = [55.0_f32, 65.41, 73.42, 82.41];
         let lead_freqs = [440.0_f32, 523.25, 587.33, 659.25];
-        let gain_for = |t: usize| -> f32 {
+        let bass_f = bass_freqs[(step / 4) % bass_freqs.len()];
+        let lead_f = lead_freqs[step % lead_freqs.len()];
+        let t = sample_idx as f32 / sample_rate as f32;
+
+        let kick = if gains[0] > 0.0 {
+            let env = (-t * 22.0).exp();
+            let freq = 48.0 + 120.0 * (-t * 36.0).exp();
+            (TAU * freq * t).sin() * env * 0.55 * gains[0]
+        } else {
+            0.0
+        };
+        let snare = if gains[1] > 0.0 {
+            let env = (-t * 28.0).exp();
+            let noise = ((sample_idx as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16)
+                as f32
+                / 32768.0
+                - 1.0;
+            let body = (TAU * 190.0 * t).sin();
+            (noise * 0.65 + body * 0.35) * env * 0.40 * gains[1]
+        } else {
+            0.0
+        };
+        let bass = if gains[2] > 0.0 {
+            let env = (-t * 9.0).exp();
+            (TAU * bass_f * t).sin() * env * 0.35 * gains[2]
+        } else {
+            0.0
+        };
+        let lead = if gains[3] > 0.0 {
+            let env = (-t * 11.0).exp();
+            let tri = (TAU * lead_f * t).sin() + 0.25 * (TAU * lead_f * 2.0 * t).sin();
+            tri * env * 0.28 * gains[3]
+        } else {
+            0.0
+        };
+        [kick, snare, bass, lead]
+    }
+
+    fn active_step_gains(&self, step: usize) -> [f32; 4] {
+        let step = step % 16;
+        let g = |t: usize| -> f32 {
             if self.steps[t][step] && !self.track_muted[t] {
                 self.track_gain[t].clamp(0.0, 1.5)
             } else {
                 0.0
             }
         };
-        let (kick_g, snare_g, bass_g, lead_g) =
-            (gain_for(0), gain_for(1), gain_for(2), gain_for(3));
-        let bass_f = bass_freqs[(step / 4) % bass_freqs.len()];
-        let lead_f = lead_freqs[step % lead_freqs.len()];
+        [g(0), g(1), g(2), g(3)]
+    }
 
+    fn synthesize_step_into(&self, step: usize, sample_rate: u32, out: &mut [f32]) {
+        if sample_rate == 0 || out.is_empty() {
+            return;
+        }
+        let step = step % 16;
+        let gains = self.active_step_gains(step);
         for (i, slot) in out.iter_mut().enumerate() {
-            let t = i as f32 / sample_rate as f32;
-            let mut s = 0.0_f32;
-            if kick_g > 0.0 {
-                let env = (-t * 22.0).exp();
-                let freq = 48.0 + 120.0 * (-t * 36.0).exp();
-                s += (TAU * freq * t).sin() * env * 0.55 * kick_g;
-            }
-            if snare_g > 0.0 {
-                let env = (-t * 28.0).exp();
-                let noise = ((i as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32
-                    / 32768.0
-                    - 1.0;
-                let body = (TAU * 190.0 * t).sin();
-                s += (noise * 0.65 + body * 0.35) * env * 0.40 * snare_g;
-            }
-            if bass_g > 0.0 {
-                let env = (-t * 9.0).exp();
-                s += (TAU * bass_f * t).sin() * env * 0.35 * bass_g;
-            }
-            if lead_g > 0.0 {
-                let env = (-t * 11.0).exp();
-                let tri = (TAU * lead_f * t).sin() + 0.25 * (TAU * lead_f * 2.0 * t).sin();
-                s += tri * env * 0.28 * lead_g;
-            }
-            *slot = s.clamp(-0.98, 0.98);
+            let [kick, snare, bass, lead] = self.render_step_stems(step, i, sample_rate, gains);
+            *slot = (kick + snare + bass + lead).clamp(-0.98, 0.98);
+        }
+    }
+
+    fn synthesize_step_stereo_into(&self, step: usize, sample_rate: u32, out_lr: &mut [[f32; 2]]) {
+        if sample_rate == 0 || out_lr.is_empty() {
+            return;
+        }
+        let step = step % 16;
+        let gains = self.active_step_gains(step);
+        // Kick & Bass centered (0.75, 0.75); Snare slightly left (0.88, 0.52); Lead slightly right (0.52, 0.88).
+        for (i, slot) in out_lr.iter_mut().enumerate() {
+            let [kick, snare, bass, lead] = self.render_step_stems(step, i, sample_rate, gains);
+            let left = (kick + bass) * 0.75 + snare * 0.88 + lead * 0.52;
+            let right = (kick + bass) * 0.75 + snare * 0.52 + lead * 0.88;
+            *slot = [left.clamp(-0.98, 0.98), right.clamp(-0.98, 0.98)];
         }
     }
 
@@ -1271,21 +1331,11 @@ impl AudioPatternState {
             self.synthesize_step_into(step, sample_rate, &mut mix[base..base + samples_per_step]);
         }
 
-        let mut peak = 0.0_f32;
-        let mut bands = [0.0_f32; 8];
-        let band_chunk = (total_samples / 8).max(1);
-        let mut pcm = Vec::with_capacity(total_samples);
-        for (idx, &v) in mix.iter().enumerate() {
-            let av = v.abs();
-            if av > peak {
-                peak = av;
-            }
-            let b = (idx / band_chunk).min(7);
-            if av > bands[b] {
-                bands[b] = av;
-            }
-            pcm.push((v * i16::MAX as f32).round() as i16);
-        }
+        let (peak, bands) = analyze_peak_and_bands(&mix);
+        let pcm: Vec<i16> = mix
+            .iter()
+            .map(|&v| (v * i16::MAX as f32).round() as i16)
+            .collect();
 
         let wav = encode_pcm16_wav_bytes(sample_rate, &pcm);
         self.last_wav_bytes = wav.len();
@@ -1294,24 +1344,84 @@ impl AudioPatternState {
         wav
     }
 
+    pub fn synthesize_stereo_wav(&mut self) -> Vec<u8> {
+        let sample_rate: u32 = 22_050;
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let step_secs = 60.0 / (bpm * 4.0);
+        let samples_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
+        let total_frames = samples_per_step * 16;
+        let mut mix_lr = vec![[0.0_f32; 2]; total_frames];
+
+        for step in 0..16 {
+            let base = step * samples_per_step;
+            self.synthesize_step_stereo_into(
+                step,
+                sample_rate,
+                &mut mix_lr[base..base + samples_per_step],
+            );
+        }
+
+        let mono_env: Vec<f32> = mix_lr
+            .iter()
+            .map(|&[l, r]| l.abs().max(r.abs()))
+            .collect();
+        let (peak, bands) = analyze_peak_and_bands(&mono_env);
+        let mut interleaved = Vec::with_capacity(total_frames * 2);
+        for &[l, r] in &mix_lr {
+            interleaved.push((l * i16::MAX as f32).round() as i16);
+            interleaved.push((r * i16::MAX as f32).round() as i16);
+        }
+
+        let wav = encode_pcm16_stereo_wav_bytes(sample_rate, &interleaved);
+        self.last_wav_bytes = wav.len();
+        self.last_peak = peak;
+        self.spectrum_bands = bands;
+        wav
+    }
+
     pub fn synthesize_wav_and_publish(&mut self, db: &mut AssetDb) -> Vec<u8> {
         let wav = self.synthesize_wav();
-        let bpm = self.bpm.clamp(40.0, 240.0);
+        self.publish_wav_asset(db, "audio://masters/track_01_master.wav", "wav_pcm16", &wav);
+        wav
+    }
 
+    pub fn synthesize_stereo_wav_and_publish(&mut self, db: &mut AssetDb) -> Vec<u8> {
+        let wav = self.synthesize_stereo_wav();
+        self.publish_wav_asset(
+            db,
+            "audio://studio/pattern_stereo.wav",
+            "wav_pcm16_stereo",
+            &wav,
+        );
+        wav
+    }
+
+    fn publish_wav_asset(&self, db: &mut AssetDb, uri: &str, format: &str, wav: &[u8]) {
+        let bpm = self.bpm.clamp(40.0, 240.0);
         let mut meta = BTreeMap::new();
-        meta.insert("format".into(), "wav_pcm16".into());
+        meta.insert("format".into(), format.into());
         meta.insert("sample_rate".into(), "22050".into());
         meta.insert("bpm".into(), format!("{bpm:.1}"));
         meta.insert("bytes".into(), wav.len().to_string());
-        db.upsert(
-            "audio://masters/track_01_master.wav",
-            AssetKind::Audio,
-            wav.clone(),
-            meta,
-        );
-
-        wav
+        db.upsert(uri, AssetKind::Audio, wav.to_vec(), meta);
     }
+}
+
+fn analyze_peak_and_bands(samples: &[f32]) -> (f32, [f32; 8]) {
+    let mut peak = 0.0_f32;
+    let mut bands = [0.0_f32; 8];
+    let band_chunk = (samples.len() / 8).max(1);
+    for (idx, &v) in samples.iter().enumerate() {
+        let av = v.abs();
+        if av > peak {
+            peak = av;
+        }
+        let b = (idx / band_chunk).min(7);
+        if av > bands[b] {
+            bands[b] = av;
+        }
+    }
+    (peak, bands)
 }
 
 #[derive(Debug, Clone)]

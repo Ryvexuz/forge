@@ -28,8 +28,18 @@ use studio_shell::{
     all_studio_presets, apply_studio_action, execute_studio_preset,
 };
 
+use timeline::anim::AnimationDriver;
+use timeline::audio::{AudioDriver, tone};
+use timeline::driver::TrackDriver;
+use timeline::edit::{Edit, UndoStack};
+use timeline::time::{Rate, TICKS_PER_SECOND, Time};
+use timeline::track::{Channel, Clip, Interp, Keyframe, Timeline, Track};
+use timeline::video::VideoDriver;
+use timeline::view::TimelineView;
+
 use modes_ui::{
-    ModeUiAction, hit_test_mode_ui, resolve_forge_and_repo_roots, resolve_scratch_file,
+    ModeUiAction, TimelineDriverSample, hit_test_mode_ui, resolve_forge_and_repo_roots,
+    resolve_scratch_file,
 };
 pub use sculpt::{
     BRUSH_RADIUS_DEFAULT, BRUSH_RADIUS_MAX, BRUSH_RADIUS_MIN, BRUSH_STRENGTH_DEFAULT,
@@ -143,6 +153,10 @@ pub struct DesktopStudioApp {
     pub hero_anim_phase: f32,
     pub hero_mesh_active: bool,
     pub sun_angle_idx: usize,
+    pub timeline_view: TimelineView,
+    timeline_undo: UndoStack,
+    timeline_undo_depth: usize,
+    pub timeline_sample: TimelineDriverSample,
     next_entity_id: u64,
     pub last_level_status: String,
     pub last_step_export_path: Option<PathBuf>,
@@ -253,6 +267,16 @@ impl DesktopStudioApp {
             hero_anim_phase: 0.0,
             hero_mesh_active: false,
             sun_angle_idx: 0,
+            timeline_view: TimelineView::new(
+                build_studio_timeline(),
+                20,
+                Time(0),
+                (modes_ui::MEDIA_TIMELINE_RECT.w, modes_ui::MEDIA_TIMELINE_RECT.h),
+            )
+            .expect("valid initial studio timeline view"),
+            timeline_undo: UndoStack::default(),
+            timeline_undo_depth: 0,
+            timeline_sample: TimelineDriverSample::default(),
             next_entity_id: 1,
             last_level_status: String::new(),
             last_step_export_path: None,
@@ -274,6 +298,7 @@ impl DesktopStudioApp {
         };
         let view = app.compute_camera_view();
         app.last_cut = app.dag().select_cut(&view, &app.cut_config);
+        app.sync_timeline_playhead_from_media();
         app
     }
 
@@ -999,6 +1024,200 @@ impl DesktopStudioApp {
         self.mode_status = format!("sun: {}", p.label);
     }
 
+    /// Cycles the active terrain biome (`Alpine -> Forest -> Volcanic -> Alpine`),
+    /// re-tints terrain & GI palette, and re-uploads to GPU VisBuffer.
+    pub fn cycle_biome(&mut self) -> LevelBiome {
+        self.active_biome = match self.active_biome {
+            LevelBiome::Alpine => LevelBiome::Forest,
+            LevelBiome::Forest => LevelBiome::Volcanic,
+            LevelBiome::Volcanic => LevelBiome::Alpine,
+        };
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in &self.sculpt_positions {
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+        let inv_span = 1.0 / (max_y - min_y).max(0.25);
+        let mut colors = Vec::with_capacity(self.sculpt_positions.len());
+        for p in &self.sculpt_positions {
+            let h = ((p[1] - min_y) * inv_span).clamp(0.0, 1.0);
+            let col = match self.active_biome {
+                LevelBiome::Alpine => {
+                    if h < 0.35 {
+                        lerp3([0.16, 0.34, 0.22], [0.38, 0.42, 0.48], h / 0.35)
+                    } else if h < 0.72 {
+                        lerp3([0.38, 0.42, 0.48], [0.58, 0.62, 0.68], (h - 0.35) / 0.37)
+                    } else {
+                        lerp3([0.58, 0.62, 0.68], [0.90, 0.93, 0.98], (h - 0.72) / 0.28)
+                    }
+                }
+                LevelBiome::Forest => {
+                    if h < 0.45 {
+                        lerp3([0.12, 0.34, 0.14], [0.22, 0.48, 0.19], h / 0.45)
+                    } else {
+                        lerp3([0.22, 0.48, 0.19], [0.42, 0.36, 0.24], (h - 0.45) / 0.55)
+                    }
+                }
+                LevelBiome::Volcanic => {
+                    if h < 0.55 {
+                        lerp3([0.14, 0.13, 0.15], [0.28, 0.22, 0.20], h / 0.55)
+                    } else {
+                        lerp3([0.28, 0.22, 0.20], [0.82, 0.30, 0.12], (h - 0.55) / 0.45)
+                    }
+                }
+            };
+            colors.push(col);
+        }
+
+        let mesh = SourceMesh {
+            positions: self.sculpt_positions.clone(),
+            normals: self.sculpt_normals.clone(),
+            colors,
+            indices: self.mutable_grid.mesh.indices.clone(),
+            is_foliage: false,
+        };
+        self.mutable_grid = MutableClusterGrid::with_chunks(mesh, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
+        let (sun_dir, sun_col, sky_col) = match self.active_biome {
+            LevelBiome::Alpine => ([0.45, 0.85, 0.30], [2.4, 2.25, 1.95], [0.45, 0.65, 0.95]),
+            LevelBiome::Forest => ([0.38, 0.82, -0.42], [2.4, 2.15, 1.55], [0.36, 0.62, 0.48]),
+            LevelBiome::Volcanic => ([-0.62, 0.52, 0.58], [2.5, 1.35, 0.75], [0.42, 0.24, 0.28]),
+        };
+        self.gi_grid =
+            build_terrain_gi_grid_with_sun(&self.mutable_grid.dag, sun_dir, sun_col, sky_col);
+        if self.vis_scene_source == VisBufferSceneSource::Terrain
+            && let Some(ref mut vis) = self.gpu_vis
+        {
+            vis.set_sun_direction(sun_dir);
+            vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
+        }
+        let view = self.compute_camera_view();
+        self.last_cut = self.dag().select_cut(&view, &self.cut_config);
+        self.mode_status = format!("biome: {}", self.active_biome.as_str().to_ascii_uppercase());
+        self.active_biome
+    }
+
+    /// Evaluates `groups/shell/timeline` `AnimationDriver`, `AudioDriver`, and `VideoDriver` at the current playhead.
+    pub fn evaluate_live_timeline(&mut self) {
+        let len_ticks =
+            (self.workspace.interactive.media.timeline_len_sec.max(1.0) as f64 * TICKS_PER_SECOND as f64)
+                .round() as i64;
+        let clamped_ticks = self
+            .timeline_view
+            .playhead
+            .0
+            .clamp(0, (len_ticks - 2).max(1));
+        let eval_range = Time(clamped_ticks)..Time(clamped_ticks + 1);
+
+        let mut anim_val = self.timeline_sample.anim_value;
+        if let Some(track0) = self.timeline_view.timeline.tracks.first()
+            && let Some(clip) = track0
+                .clips
+                .iter()
+                .find(|c| clamped_ticks >= c.start.0 && clamped_ticks < c.start.0 + c.len.0)
+                .or_else(|| track0.clips.first())
+            && !track0.channels.is_empty()
+            && let Ok(driver) = AnimationDriver::new(clip.clone(), track0.channels.clone())
+        {
+            let mut out = [0.0_f64; 1];
+            let range = if clamped_ticks >= clip.start.0 && clamped_ticks < clip.start.0 + clip.len.0
+            {
+                eval_range.clone()
+            } else {
+                clip.start..Time(clip.start.0 + 1)
+            };
+            if driver.evaluate(range, &mut out).is_ok() {
+                anim_val = out[0];
+            }
+        }
+
+        let mut audio_val = 0.0_f64;
+        if let Some(track1) = self.timeline_view.timeline.tracks.get(1)
+            && let Ok(mut adriver) = AudioDriver::new(22_050)
+        {
+            for (idx, clip) in track1.clips.iter().enumerate() {
+                let end = Time(clip.start.0.saturating_add(clip.len.0));
+                let freq = 220.0 + (idx as f64) * 110.0;
+                if let Ok(src) = tone(freq, 0.35) {
+                    let _ = adriver.add_clip(clip.start..end, src, 0, 0);
+                }
+            }
+            let sample_idx =
+                ((i128::from(clamped_ticks) * 22_050) / i128::from(TICKS_PER_SECOND)) as i64;
+            let mut abuf = [0.0_f64; 1];
+            if adriver.render(sample_idx, &mut abuf).is_ok() {
+                audio_val = abuf[0];
+            }
+        }
+
+        let mut video_frame = self.timeline_sample.video_frame;
+        if let Some(track2) = self.timeline_view.timeline.tracks.get(2)
+            && let Some(clip) = track2
+                .clips
+                .iter()
+                .find(|c| clamped_ticks >= c.start.0 && clamped_ticks < c.start.0 + c.len.0)
+                .or_else(|| track2.clips.first())
+            && let Ok(rate) = Rate::new(30, 1)
+            && let Ok(vdriver) = VideoDriver::new(rate, clip.start, clip.len, clip.source_offset)
+        {
+            let sample_t =
+                Time(clamped_ticks.clamp(clip.start.0, (clip.start.0 + clip.len.0 - 1).max(clip.start.0)));
+            if let Ok(frame) = vdriver.frame_at(sample_t) {
+                video_frame = u64::from_le_bytes(frame.pixels);
+            }
+        }
+
+        self.timeline_sample = TimelineDriverSample {
+            anim_value: anim_val,
+            audio_sample: audio_val,
+            video_frame,
+            undo_depth: self.timeline_undo_depth,
+        };
+        if self.active_studio == StudioId::Media {
+            self.hero_anim_phase = anim_val as f32;
+        }
+    }
+
+    pub fn sync_timeline_playhead_from_media(&mut self) {
+        let secs = self.workspace.interactive.media.playhead_sec.max(0.0) as f64;
+        let ticks = (secs * TICKS_PER_SECOND as f64).round() as i64;
+        self.timeline_view.scrub_to(Time(ticks));
+        self.evaluate_live_timeline();
+    }
+
+    pub fn apply_timeline_edit(&mut self, edit: Edit) -> Result<(), String> {
+        self.timeline_undo
+            .apply(&mut self.timeline_view.timeline, edit)
+            .map_err(|e| format!("timeline edit failed: {e:?}"))?;
+        self.timeline_undo_depth += 1;
+        self.evaluate_live_timeline();
+        Ok(())
+    }
+
+    pub fn media_timeline_undo(&mut self) -> Result<bool, String> {
+        let undone = self
+            .timeline_undo
+            .undo(&mut self.timeline_view.timeline)
+            .map_err(|e| format!("timeline undo failed: {e:?}"))?;
+        if undone {
+            self.timeline_undo_depth = self.timeline_undo_depth.saturating_sub(1);
+            self.evaluate_live_timeline();
+        }
+        Ok(undone)
+    }
+
+    pub fn media_timeline_redo(&mut self) -> Result<bool, String> {
+        let redone = self
+            .timeline_undo
+            .redo(&mut self.timeline_view.timeline)
+            .map_err(|e| format!("timeline redo failed: {e:?}"))?;
+        if redone {
+            self.timeline_undo_depth += 1;
+            self.evaluate_live_timeline();
+        }
+        Ok(redone)
+    }
+
     /// Uploads the stylized hero rig colored by `TexturePaintCanvas` into the Studio VisBuffer.
     pub fn load_hero_mesh_to_visbuffer(&mut self) -> Result<usize, String> {
         let (mesh, _) =
@@ -1361,6 +1580,9 @@ impl DesktopStudioApp {
             ModeUiAction::GeoExportSvg => {
                 let _ = self.export_geo_svg_to_scratch()?;
             }
+            ModeUiAction::GeoCycleBiome => {
+                let _ = self.cycle_biome();
+            }
             ModeUiAction::ImagePaintStart { u, v } => {
                 self.workspace.switch_mode(StudioMode::Paint);
                 self.workspace.interactive.paint.begin_stroke();
@@ -1602,6 +1824,32 @@ impl DesktopStudioApp {
                     format!("track T{track} active")
                 };
             }
+            ModeUiAction::AudioSelectNextTrack => {
+                self.workspace.interactive.audio.select_next_track();
+                let t = self.workspace.interactive.audio.selected_track;
+                self.mode_status = format!(
+                    "audio track: {} ({:.0}%)",
+                    studio_shell::AudioPatternState::track_name(t),
+                    self.workspace.interactive.audio.track_gain[t] * 100.0
+                );
+            }
+            ModeUiAction::AudioAdjustSelectedGain(delta) => {
+                let t = self.workspace.interactive.audio.selected_track;
+                self.workspace.interactive.audio.adjust_track_gain(t, delta);
+                self.mode_status = format!(
+                    "{} gain {:.0}%",
+                    studio_shell::AudioPatternState::track_name(t),
+                    self.workspace.interactive.audio.track_gain[t] * 100.0
+                );
+            }
+            ModeUiAction::AudioToggleStereo => {
+                self.workspace.interactive.audio.toggle_stereo_export();
+                self.mode_status = if self.workspace.interactive.audio.stereo_export {
+                    "audio: STEREO".to_string()
+                } else {
+                    "audio: MONO".to_string()
+                };
+            }
             ModeUiAction::AudioToggleStep { track, step } => {
                 let _ = apply_studio_action(
                     &mut self.workspace,
@@ -1610,11 +1858,34 @@ impl DesktopStudioApp {
                 self.mode_status = format!("pad T{track}:S{step}");
             }
             ModeUiAction::AudioPublishWav => {
-                let uri = apply_studio_action(&mut self.workspace, StudioAction::AudioSynthesizeWav)?;
-                self.mode_status = format!(
-                    "wav {} ({}B)",
-                    uri, self.workspace.interactive.audio.last_wav_bytes
-                );
+                if self.workspace.interactive.audio.stereo_export {
+                    let wav = self
+                        .workspace
+                        .interactive
+                        .audio
+                        .synthesize_stereo_wav_and_publish(&mut self.workspace.context.doc.db);
+                    // Also keep canonical master URI updated as stereo PCM16.
+                    let mut meta = std::collections::BTreeMap::new();
+                    meta.insert("format".into(), "wav_pcm16_stereo".into());
+                    meta.insert("sample_rate".into(), "22050".into());
+                    meta.insert("channels".into(), "2".into());
+                    self.workspace.context.doc.db.upsert(
+                        "audio://masters/track_01_master.wav",
+                        asset_db::AssetKind::Audio,
+                        wav.clone(),
+                        meta,
+                    );
+                    self.workspace.context.selected_uri =
+                        Some("audio://masters/track_01_master.wav".to_string());
+                    self.mode_status = format!("stereo wav ({}B)", wav.len());
+                } else {
+                    let uri =
+                        apply_studio_action(&mut self.workspace, StudioAction::AudioSynthesizeWav)?;
+                    self.mode_status = format!(
+                        "wav {} ({}B)",
+                        uri, self.workspace.interactive.audio.last_wav_bytes
+                    );
+                }
             }
             ModeUiAction::MediaTogglePlay => {
                 self.workspace.interactive.media.toggle_play();
@@ -1650,6 +1921,18 @@ impl DesktopStudioApp {
             }
             ModeUiAction::MediaSplitClip => {
                 if self.workspace.interactive.media.split_selected_at_playhead() {
+                    let at = self.timeline_view.playhead;
+                    if let Some(track2) = self.timeline_view.timeline.tracks.get(2)
+                        && let Some((c_idx, _)) = track2.clips.iter().enumerate().find(|(_, c)| {
+                            at.0 > c.start.0 && at.0 < c.start.0 + c.len.0
+                        })
+                    {
+                        let _ = self.apply_timeline_edit(Edit::SplitClip {
+                            track: 2,
+                            clip: c_idx,
+                            at,
+                        });
+                    }
                     self.mode_status = format!(
                         "split -> {} clips",
                         self.workspace.interactive.media.clips.len()
@@ -1673,6 +1956,7 @@ impl DesktopStudioApp {
             ModeUiAction::MediaScrub(norm) => {
                 let len = self.workspace.interactive.media.timeline_len_sec;
                 self.workspace.interactive.media.scrub_to(norm * len);
+                self.sync_timeline_playhead_from_media();
                 self.mode_status = format!(
                     "playhead {:.2}s",
                     self.workspace.interactive.media.playhead_sec
@@ -2026,6 +2310,10 @@ impl DesktopStudioApp {
                     && self.workspace.interactive.dev.undo_edit()
                 {
                     self.mode_status = "dev edit undo".to_string();
+                } else if self.active_studio == StudioId::Media
+                    && self.media_timeline_undo()?
+                {
+                    self.mode_status = format!("timeline undo ({})", self.timeline_undo_depth);
                 } else {
                     let _ = self.undo();
                 }
@@ -2047,6 +2335,10 @@ impl DesktopStudioApp {
                     && self.workspace.interactive.dev.redo_edit()
                 {
                     self.mode_status = "dev edit redo".to_string();
+                } else if self.active_studio == StudioId::Media
+                    && self.media_timeline_redo()?
+                {
+                    self.mode_status = format!("timeline redo ({})", self.timeline_undo_depth);
                 } else {
                     let _ = self.redo();
                 }
@@ -2247,6 +2539,9 @@ impl DesktopStudioApp {
             HostEvent::CycleSunAngle => {
                 self.cycle_sun_angle();
             }
+            HostEvent::CycleBiome => {
+                let _ = self.cycle_biome();
+            }
         }
         Ok(true)
     }
@@ -2284,6 +2579,7 @@ impl DesktopStudioApp {
         }
         if self.workspace.interactive.media.playing {
             self.workspace.interactive.media.advance(1.0 / 60.0);
+            self.sync_timeline_playhead_from_media();
         }
         if self.hero_anim_playing && self.hero_mesh_active && !self.paused {
             self.hero_anim_phase += 0.14;
@@ -2402,6 +2698,13 @@ impl DesktopStudioApp {
             interactive: &self.workspace.interactive,
             sculpt_stamp_count: self.sculpt_stamps.len(),
             mode_status: &self.mode_status,
+            active_biome_label: match self.active_biome {
+                LevelBiome::Alpine => "ALPINE",
+                LevelBiome::Forest => "FOREST",
+                LevelBiome::Volcanic => "VOLCANIC",
+            },
+            timeline_view: &self.timeline_view,
+            timeline_sample: self.timeline_sample,
             placement_tool_label: self.placement_tool.label(),
             placed_entity_count: self.placed_entities.len(),
             placed_entities: &self.placed_entities,
@@ -2456,6 +2759,112 @@ fn build_terrain_gi_grid_with_sun(
         gi_grid.propagate_sun_sky_bounce(sun_dir, sun_col, sky_col, 2);
     }
     gi_grid
+}
+
+fn build_studio_timeline() -> Timeline {
+    Timeline {
+        tracks: vec![
+            Track {
+                id: 1,
+                kind: "animation".to_string(),
+                name: "HeroAnim".to_string(),
+                clips: vec![Clip {
+                    start: Time(0),
+                    len: Time(16 * TICKS_PER_SECOND),
+                    source: "hero_walk_cycle".to_string(),
+                    source_offset: Time(0),
+                    name: "HERO_ANIM".to_string(),
+                }],
+                channels: vec![Channel {
+                    target: "hero.stride".to_string(),
+                    keys: vec![
+                        Keyframe {
+                            time: Time(0),
+                            value: 0.0,
+                            interp: Interp::Linear,
+                            handles: None,
+                        },
+                        Keyframe {
+                            time: Time(4 * TICKS_PER_SECOND),
+                            value: std::f64::consts::FRAC_PI_2,
+                            interp: Interp::Linear,
+                            handles: None,
+                        },
+                        Keyframe {
+                            time: Time(8 * TICKS_PER_SECOND),
+                            value: std::f64::consts::PI,
+                            interp: Interp::Linear,
+                            handles: None,
+                        },
+                        Keyframe {
+                            time: Time(12 * TICKS_PER_SECOND),
+                            value: 3.0 * std::f64::consts::FRAC_PI_2,
+                            interp: Interp::Linear,
+                            handles: None,
+                        },
+                        Keyframe {
+                            time: Time(16 * TICKS_PER_SECOND),
+                            value: std::f64::consts::TAU,
+                            interp: Interp::Linear,
+                            handles: None,
+                        },
+                    ],
+                }],
+            },
+            Track {
+                id: 2,
+                kind: "audio".to_string(),
+                name: "Score".to_string(),
+                clips: vec![Clip {
+                    start: Time(0),
+                    len: Time(16 * TICKS_PER_SECOND),
+                    source: "score_main".to_string(),
+                    source_offset: Time(0),
+                    name: "SCORE_BED".to_string(),
+                }],
+                channels: Vec::new(),
+            },
+            Track {
+                id: 3,
+                kind: "video".to_string(),
+                name: "CameraReel".to_string(),
+                clips: vec![
+                    Clip {
+                        start: Time(0),
+                        len: Time(5 * TICKS_PER_SECOND),
+                        source: "camera_intro".to_string(),
+                        source_offset: Time(0),
+                        name: "INTRO_CUT".to_string(),
+                    },
+                    Clip {
+                        start: Time(5 * TICKS_PER_SECOND),
+                        len: Time(5 * TICKS_PER_SECOND),
+                        source: "camera_sculpt".to_string(),
+                        source_offset: Time(5 * TICKS_PER_SECOND),
+                        name: "SCULPT_FX".to_string(),
+                    },
+                    Clip {
+                        start: Time(10 * TICKS_PER_SECOND),
+                        len: Time(6 * TICKS_PER_SECOND),
+                        source: "camera_pie".to_string(),
+                        source_offset: Time(10 * TICKS_PER_SECOND),
+                        name: "FINALE".to_string(),
+                    },
+                ],
+                channels: Vec::new(),
+            },
+        ],
+    }
+}
+
+#[inline]
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let u = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * u,
+        a[1] + (b[1] - a[1]) * u,
+        a[2] + (b[2] - a[2]) * u,
+    ]
 }
 
 fn compute_dag_focus(dag: &ClusterDag) -> ([f32; 3], f32) {
@@ -3015,13 +3424,13 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     std::fs::write(&stl_path, &stl_bytes).map_err(|e| e.to_string())?;
     std::fs::write(&nc_path, nc_txt.as_bytes()).map_err(|e| e.to_string())?;
 
-    // 4.7 Audio: synthesized WAV soundtrack
+    // 4.7 Audio: synthesized stereo WAV soundtrack
     app.select_studio(StudioId::Audio);
     let wav_bytes = app
         .workspace
         .interactive
         .audio
-        .synthesize_wav_and_publish(&mut app.workspace.context.doc.db);
+        .synthesize_stereo_wav_and_publish(&mut app.workspace.context.doc.db);
     let wav_path = audio_dir.join("track_01_master.wav");
     std::fs::write(&wav_path, &wav_bytes).map_err(|e| e.to_string())?;
 

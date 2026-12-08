@@ -297,32 +297,48 @@ pub fn generate_synthetic_dem_ascii(
     Ok(out)
 }
 
-/// Encodes mono 16-bit signed PCM samples into a standard 44-byte header RIFF/WAVE payload.
-pub fn encode_pcm16_wav_bytes(sample_rate: u32, mono_samples: &[i16]) -> Vec<u8> {
-    let data_bytes = (mono_samples.len().saturating_mul(2)) as u32;
+fn encode_pcm16_wav_with_channels(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let aligned_len = if channels > 1 {
+        samples.len() - (samples.len() % channels as usize)
+    } else {
+        samples.len()
+    };
+    let slice = &samples[..aligned_len];
+    let data_bytes = (slice.len().saturating_mul(2)) as u32;
     let riff_size = 36u32.saturating_add(data_bytes);
-    let byte_rate = sample_rate.saturating_mul(2);
-    let block_align: u16 = 2;
+    let block_align: u16 = 2u16.saturating_mul(channels);
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
     let bits_per_sample: u16 = 16;
 
-    let mut buf = Vec::with_capacity(44 + mono_samples.len() * 2);
+    let mut buf = Vec::with_capacity(44 + slice.len() * 2);
     buf.extend_from_slice(b"RIFF");
     buf.extend_from_slice(&riff_size.to_le_bytes());
     buf.extend_from_slice(b"WAVE");
     buf.extend_from_slice(b"fmt ");
     buf.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
     buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format = 1
-    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&channels.to_le_bytes());
     buf.extend_from_slice(&sample_rate.to_le_bytes());
     buf.extend_from_slice(&byte_rate.to_le_bytes());
     buf.extend_from_slice(&block_align.to_le_bytes());
     buf.extend_from_slice(&bits_per_sample.to_le_bytes());
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_bytes.to_le_bytes());
-    for &s in mono_samples {
+    for &s in slice {
         buf.extend_from_slice(&s.to_le_bytes());
     }
     buf
+}
+
+/// Encodes mono 16-bit signed PCM samples into a standard 44-byte header RIFF/WAVE payload.
+pub fn encode_pcm16_wav_bytes(sample_rate: u32, mono_samples: &[i16]) -> Vec<u8> {
+    encode_pcm16_wav_with_channels(sample_rate, 1, mono_samples)
+}
+
+/// Encodes stereo interleaved 16-bit signed PCM samples (`[L0, R0, L1, R1, ...]`)
+/// into a standard 44-byte header RIFF/WAVE payload, truncating an odd trailing sample if needed.
+pub fn encode_pcm16_stereo_wav_bytes(sample_rate: u32, stereo_interleaved: &[i16]) -> Vec<u8> {
+    encode_pcm16_wav_with_channels(sample_rate, 2, stereo_interleaved)
 }
 
 #[derive(Clone, Copy, Debug)]

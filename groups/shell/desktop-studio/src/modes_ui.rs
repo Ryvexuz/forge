@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use studio_shell::{StudioId, StudioInteractiveState};
+use studio_shell::{AudioPatternState, StudioId, StudioInteractiveState};
+use timeline::time::TICKS_PER_SECOND;
+use timeline::view::TimelineView;
 
 use crate::viewport::{StudioFramebuffer, rgb};
 
@@ -40,6 +42,7 @@ pub enum ModeUiAction {
     GeoAdjustElevation(f32),
     GeoApplyDemToTerrain,
     GeoExportSvg,
+    GeoCycleBiome,
     // Image
     ImagePaintStart { u: f32, v: f32 },
     ImagePaintDrag { u: f32, v: f32 },
@@ -69,6 +72,9 @@ pub enum ModeUiAction {
     AudioTogglePlay,
     AudioAdjustBpm(f32),
     AudioToggleMute(usize),
+    AudioSelectNextTrack,
+    AudioAdjustSelectedGain(f32),
+    AudioToggleStereo,
     AudioToggleStep { track: usize, step: usize },
     AudioPublishWav,
     // Media
@@ -93,12 +99,23 @@ pub enum ModeUiAction {
     SimSolveAndPublish,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimelineDriverSample {
+    pub anim_value: f64,
+    pub audio_sample: f64,
+    pub video_frame: u64,
+    pub undo_depth: usize,
+}
+
 pub struct ModePanelView<'a> {
     pub active_studio: StudioId,
     pub interactive: &'a StudioInteractiveState,
     pub is_imported_mesh: bool,
     pub sculpt_stamp_count: usize,
     pub mode_status: &'a str,
+    pub active_biome_label: &'a str,
+    pub timeline_view: &'a TimelineView,
+    pub timeline_sample: TimelineDriverSample,
 }
 
 // Shared layout rectangles inside the Left Inspector (`x = 24..318, y = 122..346`).
@@ -120,6 +137,7 @@ pub const GEO_ELEV_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
 pub const GEO_ELEV_INC_BTN: UiRect = UiRect::new(274, 172, 36, 22);
 pub const GEO_APPLY_TERRAIN_BTN: UiRect = UiRect::new(32, 202, 278, 24);
 pub const GEO_EXPORT_SVG_BTN: UiRect = UiRect::new(32, 230, 278, 22);
+pub const GEO_BIOME_BTN: UiRect = UiRect::new(32, 256, 278, 22);
 
 // Image rects
 pub const IMG_CANVAS_RECT: UiRect = UiRect::new(32, 144, 128, 128);
@@ -153,6 +171,10 @@ pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
 pub const AUDIO_BPM_DEC_BTN: UiRect = UiRect::new(154, 142, 24, 20);
 pub const AUDIO_BPM_INC_BTN: UiRect = UiRect::new(182, 142, 24, 20);
 pub const AUDIO_WAV_BTN: UiRect = UiRect::new(214, 142, 96, 20);
+pub const AUDIO_SEL_TRACK_BTN: UiRect = UiRect::new(32, 241, 78, 18);
+pub const AUDIO_GAIN_DEC_BTN: UiRect = UiRect::new(114, 241, 24, 18);
+pub const AUDIO_GAIN_INC_BTN: UiRect = UiRect::new(142, 241, 24, 18);
+pub const AUDIO_STEREO_BTN: UiRect = UiRect::new(238, 241, 72, 18);
 pub const AUDIO_GRID_X0: i32 = 46;
 pub const AUDIO_GRID_Y0: i32 = 168;
 pub const AUDIO_PAD_W: i32 = 13;
@@ -244,6 +266,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::GeoApplyDemToTerrain)
             } else if GEO_EXPORT_SVG_BTN.contains(x, y) {
                 Some(ModeUiAction::GeoExportSvg)
+            } else if GEO_BIOME_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoCycleBiome)
             } else {
                 None
             }
@@ -389,6 +413,14 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::AudioAdjustBpm(5.0))
             } else if AUDIO_WAV_BTN.contains(x, y) {
                 Some(ModeUiAction::AudioPublishWav)
+            } else if AUDIO_SEL_TRACK_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioSelectNextTrack)
+            } else if AUDIO_GAIN_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioAdjustSelectedGain(-0.15))
+            } else if AUDIO_GAIN_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioAdjustSelectedGain(0.15))
+            } else if AUDIO_STEREO_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioToggleStereo)
             } else {
                 for track in 0..4 {
                     if audio_track_mute_rect(track).contains(x, y) {
@@ -557,17 +589,17 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         rgb(112, 212, 162),
         true,
     );
+    draw_button(
+        fb,
+        GEO_BIOME_BTN,
+        &format!("BIOME: {} ([M] CYCLE)", view.active_biome_label),
+        rgb(232, 186, 86),
+        true,
+    );
 
     fb.draw_text(
         32,
-        260,
-        1,
-        &format!("BIOME: {}", geo.biome().as_str().to_ascii_uppercase()),
-        rgb(154, 228, 148),
-    );
-    fb.draw_text(
-        32,
-        278,
+        284,
         1,
         &format!(
             "GRID: {}x{} | SVG: {} B",
@@ -577,14 +609,14 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     );
     fb.draw_text(
         32,
-        296,
+        300,
         1,
         &format!("SCULPT STAMPS: {} | SEED: {}", view.sculpt_stamp_count, geo.seed),
         rgb(186, 200, 222),
     );
     fb.draw_text(
         32,
-        316,
+        318,
         1,
         &truncate(view.mode_status, 44),
         rgb(142, 222, 168),
@@ -874,10 +906,31 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         }
     }
 
+    // Selected track, gain & stereo toggle row
+    let sel_t = audio.selected_track.min(3);
+    draw_button(
+        fb,
+        AUDIO_SEL_TRACK_BTN,
+        &format!("TRK:{}", AudioPatternState::track_name(sel_t)),
+        accent,
+        true,
+    );
+    draw_button(fb, AUDIO_GAIN_DEC_BTN, "-", accent, false);
+    draw_button(fb, AUDIO_GAIN_INC_BTN, "+", accent, false);
+    let gain_pct = (audio.track_gain[sel_t] * 100.0).round() as i32;
+    fb.draw_text(172, 246, 1, &format!("G:{gain_pct}%"), rgb(228, 236, 248));
+    draw_button(
+        fb,
+        AUDIO_STEREO_BTN,
+        if audio.stereo_export { "STEREO" } else { "MONO" },
+        rgb(96, 224, 168),
+        audio.stereo_export,
+    );
+
     // 8-band spectrum bars
-    let spec_y_bottom = 304;
-    let spec_max_h = 50;
-    fb.fill_rounded_rect(32, 248, 278, 60, 4, rgb(18, 22, 30));
+    let spec_y_bottom = 306;
+    let spec_max_h = 38;
+    fb.fill_rounded_rect(32, 264, 278, 46, 4, rgb(18, 22, 30));
     for (b, &val) in audio.spectrum_bands.iter().enumerate() {
         let bar_h = ((val.clamp(0.0, 1.0) * spec_max_h as f32).round() as i32).max(2);
         let bx = 42 + b as i32 * 33;
@@ -928,7 +981,7 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     draw_button(fb, MEDIA_GAIN_DEC_BTN, "-", accent, false);
     draw_button(fb, MEDIA_GAIN_INC_BTN, "+", accent, false);
 
-    // Multi-track timeline preview
+    // Multi-track live timeline (`groups/shell/timeline`: Anim + Audio + Video)
     fb.fill_rounded_rect(
         MEDIA_TIMELINE_RECT.x,
         MEDIA_TIMELINE_RECT.y,
@@ -946,65 +999,100 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         rgb(50, 62, 82),
     );
     let total_t = media.timeline_len_sec.max(1.0);
-    for (idx, clip) in media.clips.iter().enumerate() {
-        let track_y = if clip.track == 0 {
-            MEDIA_TIMELINE_RECT.y + 8
-        } else {
-            MEDIA_TIMELINE_RECT.y + 42
-        };
-        let cx = MEDIA_TIMELINE_RECT.x
-            + ((clip.start_sec / total_t) * MEDIA_TIMELINE_RECT.w as f32).round() as i32;
-        let cw = (((clip.duration_sec / total_t) * MEDIA_TIMELINE_RECT.w as f32).round() as i32)
-            .clamp(8, MEDIA_TIMELINE_RECT.x + MEDIA_TIMELINE_RECT.w - cx);
-        let is_sel = idx == media.selected_clip_idx;
-        let fill = if clip.track == 0 {
-            if is_sel { rgb(98, 176, 242) } else { rgb(56, 108, 162) }
-        } else if is_sel {
-            rgb(108, 212, 162)
-        } else {
-            rgb(56, 134, 102)
-        };
-        fb.fill_rounded_rect(cx, track_y, cw.saturating_sub(2).max(6), 28, 3, fill);
-        if is_sel {
-            fb.stroke_rounded_rect(
-                cx,
-                track_y,
-                cw.saturating_sub(2).max(6),
-                28,
-                3,
-                rgb(248, 232, 148),
-            );
+    let tv = view.timeline_view;
+    let track_colors = [rgb(245, 168, 72), rgb(96, 212, 162), rgb(98, 176, 242)];
+    let track_tags = ["ANM", "AUD", "VID"];
+    for (t_idx, track) in tv.timeline.tracks.iter().take(3).enumerate() {
+        let track_y = MEDIA_TIMELINE_RECT.y + 4 + (t_idx as i32) * 24;
+        let base_col = track_colors[t_idx];
+        fb.draw_text(
+            MEDIA_TIMELINE_RECT.x + 3,
+            track_y + 6,
+            1,
+            track_tags[t_idx],
+            rgb(156, 172, 198),
+        );
+        let clip_x0 = MEDIA_TIMELINE_RECT.x + 28;
+        let clip_w_total = MEDIA_TIMELINE_RECT.w - 32;
+        for (c_idx, clip) in track.clips.iter().enumerate() {
+            let start_s = clip.start.0 as f32 / TICKS_PER_SECOND as f32;
+            let dur_s = clip.len.0 as f32 / TICKS_PER_SECOND as f32;
+            let cx = clip_x0 + ((start_s / total_t) * clip_w_total as f32).round() as i32;
+            let cw = (((dur_s / total_t) * clip_w_total as f32).round() as i32)
+                .clamp(8, (clip_x0 + clip_w_total - cx).max(8));
+            let is_sel = t_idx == 2 && c_idx == (media.selected_clip_idx % track.clips.len().max(1));
+            fb.fill_rounded_rect(cx, track_y, cw.saturating_sub(2).max(6), 20, 3, base_col);
+            if is_sel {
+                fb.stroke_rounded_rect(
+                    cx,
+                    track_y,
+                    cw.saturating_sub(2).max(6),
+                    20,
+                    3,
+                    rgb(248, 240, 168),
+                );
+            }
+            fb.draw_text(cx + 4, track_y + 6, 1, &truncate(&clip.name, 7), rgb(16, 20, 28));
         }
-        fb.draw_text(cx + 4, track_y + 10, 1, &truncate(&clip.name, 7), rgb(16, 20, 28));
+        for chan in &track.channels {
+            for key in &chan.keys {
+                let kt = key.time.0 as f32 / TICKS_PER_SECOND as f32;
+                let kx = clip_x0
+                    + ((kt / total_t) * clip_w_total as f32)
+                        .round()
+                        .clamp(0.0, (clip_w_total - 2) as f32) as i32;
+                fb.fill_rect(kx - 1, track_y + 13, 3, 5, rgb(252, 244, 176));
+            }
+        }
     }
 
-    let ph_x = MEDIA_TIMELINE_RECT.x
-        + ((media.playhead_sec / total_t) * MEDIA_TIMELINE_RECT.w as f32)
+    let clip_x0 = MEDIA_TIMELINE_RECT.x + 28;
+    let clip_w_total = MEDIA_TIMELINE_RECT.w - 32;
+    let ph_secs = tv.playhead.0 as f32 / TICKS_PER_SECOND as f32;
+    let ph_x = clip_x0
+        + ((ph_secs / total_t) * clip_w_total as f32)
             .round()
-            .clamp(0.0, (MEDIA_TIMELINE_RECT.w - 2) as f32) as i32;
+            .clamp(0.0, (clip_w_total - 2) as f32) as i32;
     fb.fill_rect(ph_x, MEDIA_TIMELINE_RECT.y + 2, 2, MEDIA_TIMELINE_RECT.h - 4, rgb(252, 244, 164));
 
     let sel_name = sel.map_or("<none>", |c| c.name.as_str());
     fb.draw_text(
         32,
-        286,
+        282,
         1,
-        &format!("CLIP: {} ({} CLIPS)", truncate(sel_name, 16), media.clips.len()),
+        &format!(
+            "CLIP: {} ({}C) | UNDO:{}",
+            truncate(sel_name, 12),
+            media.clips.len(),
+            view.timeline_sample.undo_depth
+        ),
         rgb(220, 232, 248),
     );
     fb.draw_text(
         32,
-        304,
+        298,
+        1,
+        &format!(
+            "ANM:{:.2} AUD:{:+.2} VID:F{}",
+            view.timeline_sample.anim_value,
+            view.timeline_sample.audio_sample,
+            view.timeline_sample.video_frame
+        ),
+        rgb(245, 212, 132),
+    );
+    fb.draw_text(
+        32,
+        314,
         1,
         &format!(
             "EDL:{}B | MP4:{}B | {:.1}S",
-            media.last_edl_bytes, media.last_mp4_bytes, media.playhead_sec
+            media.last_edl_bytes, media.last_mp4_bytes, ph_secs
         ),
         rgb(174, 212, 232),
     );
     fb.draw_text(
         32,
-        322,
+        328,
         1,
         &truncate(view.mode_status, 44),
         rgb(142, 222, 168),

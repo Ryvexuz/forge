@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 studio-shell = { path = "../studio-shell" }
+timeline = { path = "../timeline" }
 gpu = { path = "../gpu" }
 asset-db = { path = "../../../core/asset-db" }
 live-link = { path = "../../../core/live-link" }

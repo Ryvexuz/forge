@@ -1198,3 +1198,140 @@ fn gpu_albedo_texture_sun_gi_cad_gcode_and_audio_mute_work_cleanly() {
     assert_eq!(app.workspace.interactive.audio.last_peak, 0.0);
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn wave_f_live_timeline_biome_switcher_and_stereo_audio_end_to_end() {
+    use desktop_studio::modes_ui::{
+        AUDIO_GAIN_DEC_BTN, AUDIO_SEL_TRACK_BTN, AUDIO_WAV_BTN, GEO_BIOME_BTN,
+        MEDIA_TIMELINE_RECT, ModeUiAction, hit_test_mode_ui, resolve_scratch_file,
+    };
+    use live_link::level::{LevelBiome, PlayableLevel};
+    use studio_shell::StudioId;
+    use timeline::edit::Edit;
+    use timeline::time::{TICKS_PER_SECOND, Time};
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.72;
+
+    // 1. Live hosted 3-track timeline inside bws DesktopStudioApp
+    assert_eq!(app.timeline_view.timeline.tracks.len(), 3);
+    app.select_studio(StudioId::Media);
+    app.handle_event(HostEvent::SelectStudio(StudioId::Media))
+        .unwrap();
+
+    // Scrub playhead across the timeline and verify AnimationDriver + AudioDriver + VideoDriver evaluate live
+    app.execute_mode_ui_action(ModeUiAction::MediaScrub(0.65))
+        .unwrap();
+    let sample = app.timeline_sample;
+    assert!(sample.anim_value > 1.0, "expected anim curve > 1.0, got {}", sample.anim_value);
+    assert!(sample.video_frame > 100, "expected 30fps video frame > 100, got {}", sample.video_frame);
+    assert!(
+        (app.hero_anim_phase - sample.anim_value as f32).abs() < 1e-4,
+        "Media studio playhead must drive hero_anim_phase"
+    );
+    let _ = app.step_and_render().unwrap();
+
+    // Verify timeline::edit::UndoStack + Ctrl+Z / Ctrl+Y in Media studio
+    let video_clips_before = app.timeline_view.timeline.tracks[2].clips.len();
+    app.apply_timeline_edit(Edit::SplitClip {
+        track: 2,
+        clip: 0,
+        at: Time(2 * TICKS_PER_SECOND),
+    })
+    .expect("split track 2 clip at 2s");
+    assert_eq!(
+        app.timeline_view.timeline.tracks[2].clips.len(),
+        video_clips_before + 1
+    );
+    app.handle_event(HostEvent::Undo).unwrap();
+    assert_eq!(
+        app.timeline_view.timeline.tracks[2].clips.len(),
+        video_clips_before
+    );
+    app.handle_event(HostEvent::Redo).unwrap();
+    assert_eq!(
+        app.timeline_view.timeline.tracks[2].clips.len(),
+        video_clips_before + 1
+    );
+
+    // Hit-test MEDIA_TIMELINE_RECT scrub
+    let act_scrub = hit_test_mode_ui(
+        StudioId::Media,
+        MEDIA_TIMELINE_RECT.x + MEDIA_TIMELINE_RECT.w / 4,
+        MEDIA_TIMELINE_RECT.y + 10,
+        false,
+    )
+    .expect("hit MEDIA_TIMELINE_RECT");
+    app.execute_mode_ui_action(act_scrub).unwrap();
+
+    // 2. Interactive Biome switcher (`HostEvent::CycleBiome` + `GEO_BIOME_BTN`) + BSLEVEL round-trip
+    app.select_studio(StudioId::Geo);
+    assert_eq!(app.active_biome, LevelBiome::Alpine);
+    let h_alpine = app.step_and_render().unwrap();
+
+    app.handle_event(HostEvent::CycleBiome).unwrap();
+    assert_eq!(app.active_biome, LevelBiome::Forest);
+    let h_forest = app.step_and_render().unwrap();
+    assert_ne!(h_alpine, h_forest, "biome switch must visibly update viewport");
+
+    let act_biome = hit_test_mode_ui(
+        StudioId::Geo,
+        GEO_BIOME_BTN.x + 12,
+        GEO_BIOME_BTN.y + 8,
+        false,
+    )
+    .expect("hit GEO_BIOME_BTN");
+    app.execute_mode_ui_action(act_biome).unwrap();
+    assert_eq!(app.active_biome, LevelBiome::Volcanic);
+    let h_volcanic = app.step_and_render().unwrap();
+    assert_ne!(h_forest, h_volcanic);
+
+    let lvl_path = resolve_scratch_file("wave_f_volcanic.bslevel");
+    app.export_level_to_path(&lvl_path).unwrap();
+    let loaded = PlayableLevel::load_from_path(&lvl_path).unwrap();
+    assert_eq!(loaded.biome, LevelBiome::Volcanic);
+    let _ = std::fs::remove_file(&lvl_path);
+
+    // 3. Audio track select, per-track gain, and stereo WAV export (`channels == 2`)
+    app.select_studio(StudioId::Audio);
+    assert_eq!(app.workspace.interactive.audio.selected_track, 0);
+    let act_sel = hit_test_mode_ui(
+        StudioId::Audio,
+        AUDIO_SEL_TRACK_BTN.x + 8,
+        AUDIO_SEL_TRACK_BTN.y + 6,
+        false,
+    )
+    .expect("hit AUDIO_SEL_TRACK_BTN");
+    app.execute_mode_ui_action(act_sel).unwrap();
+    assert_eq!(app.workspace.interactive.audio.selected_track, 1);
+
+    let gain_before = app.workspace.interactive.audio.track_gain[1];
+    let act_gain = hit_test_mode_ui(
+        StudioId::Audio,
+        AUDIO_GAIN_DEC_BTN.x + 6,
+        AUDIO_GAIN_DEC_BTN.y + 6,
+        false,
+    )
+    .expect("hit AUDIO_GAIN_DEC_BTN");
+    app.execute_mode_ui_action(act_gain).unwrap();
+    assert!(app.workspace.interactive.audio.track_gain[1] < gain_before);
+
+    let act_wav = hit_test_mode_ui(
+        StudioId::Audio,
+        AUDIO_WAV_BTN.x + 8,
+        AUDIO_WAV_BTN.y + 6,
+        false,
+    )
+    .expect("hit AUDIO_WAV_BTN");
+    app.execute_mode_ui_action(act_wav).unwrap();
+    let wav_rec = app
+        .workspace
+        .context
+        .doc
+        .db
+        .get_by_uri("audio://masters/track_01_master.wav")
+        .expect("WAV asset in AssetDb");
+    assert_eq!(u16::from_le_bytes(wav_rec.payload[22..24].try_into().unwrap()), 2);
+    assert_eq!(app.workspace.context.core_copies, 0);
+}

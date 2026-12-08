@@ -6,8 +6,9 @@ use gpu::visbuffer::GpuDagCutStats;
 use live_link::level::{LevelEntity, LevelEntityKind};
 use studio_shell::{StudioId, StudioInteractiveState, StudioMode, StudioPreset, WorkflowOutcome};
 
-use crate::modes_ui::{ModePanelView, has_interactive_panel, render_mode_panel};
+use crate::modes_ui::{ModePanelView, TimelineDriverSample, has_interactive_panel, render_mode_panel};
 use crate::sculpt::SculptBrush;
+use timeline::view::TimelineView;
 
 pub const VIEWPORT_WIDTH: usize = 1280;
 pub const VIEWPORT_HEIGHT: usize = 720;
@@ -513,6 +514,9 @@ pub struct ViewportRenderState<'a> {
     pub interactive: &'a StudioInteractiveState,
     pub sculpt_stamp_count: usize,
     pub mode_status: &'a str,
+    pub active_biome_label: &'a str,
+    pub timeline_view: &'a TimelineView,
+    pub timeline_sample: TimelineDriverSample,
     pub placement_tool_label: &'a str,
     pub placed_entity_count: usize,
     pub placed_entities: &'a [LevelEntity],
@@ -592,6 +596,9 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             is_imported_mesh: state.is_imported_mesh,
             sculpt_stamp_count: state.sculpt_stamp_count,
             mode_status: state.mode_status,
+            active_biome_label: state.active_biome_label,
+            timeline_view: state.timeline_view,
+            timeline_sample: state.timeline_sample,
         };
         render_mode_panel(fb, &mode_view, accent);
 
@@ -859,9 +866,10 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         cy + 158,
         1,
         &format!(
-            "BRUSH R:{:.1} S:{:.2} | SRC:{}",
+            "BRUSH R:{:.1} S:{:.2} | BIOME:{} | {}",
             state.brush.radius,
             state.brush.strength,
+            state.active_biome_label,
             if state.is_imported_mesh {
                 "IMPORT"
             } else {
@@ -898,7 +906,7 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         lx + 14,
         ly + 14,
         1,
-        "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  [/]:BrushR  Shift+[/]:BrushS  B:TOOL  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  [Esc] Exit",
+        "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  M:BIOME  L:SUN  N:ANIM  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  [Esc] Exit",
         rgb(192, 204, 224),
     );
     let badge = format!("FRAME {:04}", state.frame_index);

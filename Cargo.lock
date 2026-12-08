@@ -299,6 +299,7 @@ dependencies = [
  "gpu",
  "live-link",
  "studio-shell",
+ "timeline",
 ]
 
 [[package]]

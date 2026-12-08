@@ -48,6 +48,7 @@ pub enum HostEvent {
     DevSaveFile,
     ToggleHeroAnim,
     CycleSunAngle,
+    CycleBiome,
     Click { x: i32, y: i32 },
     ViewportPointerDown {
         x: i32,
@@ -370,6 +371,10 @@ mod imp {
                         }
                         0x4C if !ctrl_down => {
                             state.push_event(HostEvent::CycleSunAngle);
+                            return 0;
+                        }
+                        0x4D if !ctrl_down => {
+                            state.push_event(HostEvent::CycleBiome);
                             return 0;
                         }
                         0x4E if !ctrl_down => {

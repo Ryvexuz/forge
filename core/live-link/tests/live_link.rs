@@ -505,3 +505,27 @@ fn parametric_gcode_exporter_emits_valid_rs274_and_rejects_bad_inputs() {
     assert!(export_parametric_gcode("zero", [0.0, 0.14, 0.08], 0.01).is_err());
     assert!(export_parametric_gcode("big_r", [0.24, 0.14, 0.08], 0.05).is_err());
 }
+
+#[test]
+fn stereo_pcm16_wav_header_and_interleaved_channels_round_trip() {
+    use live_link::encode_pcm16_stereo_wav_bytes;
+
+    let samples = [1000_i16, -2000_i16, 3500_i16, -4500_i16, 12345_i16];
+    // Odd trailing sample (12345) should be truncated so frame count is integer.
+    let wav = encode_pcm16_stereo_wav_bytes(44_100, &samples);
+    assert_eq!(wav.len(), 44 + 4 * 2);
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(&wav[12..16], b"fmt ");
+    assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 44_100);
+    assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 44_100 * 4);
+    assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 4);
+    assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+    assert_eq!(&wav[36..40], b"data");
+    assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 8);
+    assert_eq!(i16::from_le_bytes(wav[44..46].try_into().unwrap()), 1000);
+    assert_eq!(i16::from_le_bytes(wav[46..48].try_into().unwrap()), -2000);
+    assert_eq!(i16::from_le_bytes(wav[48..50].try_into().unwrap()), 3500);
+    assert_eq!(i16::from_le_bytes(wav[50..52].try_into().unwrap()), -4500);
+}

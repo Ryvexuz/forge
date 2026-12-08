@@ -538,3 +538,55 @@ fn audio_mixer_mute_gain_and_cad_gcode_publish() {
     assert!(ws.context.doc.db.get_by_uri(&uri).is_some());
     assert_eq!(ws.context.core_copies, 0);
 }
+
+#[test]
+fn audio_stereo_wav_publish_channel_separation_and_gain_controls() {
+    let mut ws = StudioWorkspace::default();
+    let audio = &mut ws.interactive.audio;
+    assert_eq!(audio.selected_track, 0);
+    assert!(audio.stereo_export);
+    audio.select_next_track();
+    assert_eq!(audio.selected_track, 1);
+
+    let wav = audio.synthesize_stereo_wav_and_publish(&mut ws.context.doc.db);
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
+    let data_bytes = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+    assert!(data_bytes > 0);
+    assert_eq!(wav.len(), 44 + data_bytes);
+
+    let rec = ws
+        .context
+        .doc
+        .db
+        .get_by_uri("audio://studio/pattern_stereo.wav")
+        .expect("stereo WAV published to AssetDb");
+    assert_eq!(
+        rec.metadata.get("format").map(String::as_str),
+        Some("wav_pcm16_stereo")
+    );
+
+    // Measure L vs R energy difference (snare & lead are stereo-panned).
+    let mut diff_energy = 0_u64;
+    for &[l0, l1, r0, r1] in wav[44..].as_chunks::<4>().0 {
+        let l = i16::from_le_bytes([l0, l1]) as i64;
+        let r = i16::from_le_bytes([r0, r1]) as i64;
+        diff_energy += l.abs_diff(r);
+    }
+    assert!(diff_energy > 10_000, "expected stereo L/R separation");
+
+    // Verify gain/mute response in stereo synthesis.
+    let peak_default = audio.last_peak;
+    for t in 0..4 {
+        audio.adjust_track_gain(t, -0.7);
+    }
+    let _ = audio.synthesize_stereo_wav();
+    assert!(audio.last_peak < peak_default * 0.6);
+
+    for t in 0..4 {
+        audio.toggle_track_mute(t);
+    }
+    let _ = audio.synthesize_stereo_wav();
+    assert_eq!(audio.last_peak, 0.0);
+    assert_eq!(ws.context.core_copies, 0);
+}
