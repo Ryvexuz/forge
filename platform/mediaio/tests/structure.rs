@@ -1,6 +1,7 @@
 use std::path::Path;
 
-const ALLOWED_DEPS: [&str; 4] = ["exr", "jpeg-encoder", "png", "zune-jpeg"];
+const ALLOWED_DEPS: [&str; 5] = ["exr", "foundation", "jpeg-encoder", "png", "zune-jpeg"];
+const WORKSPACE_PATH_DEPS: [(&str, &str); 1] = [("foundation", "{ path = \"../../core/foundation\" }")];
 
 #[test]
 fn structure_dependencies_pinned_and_allowed() {
@@ -27,18 +28,25 @@ fn structure_dependencies_pinned_and_allowed() {
             ALLOWED_DEPS.contains(&name),
             "dependency '{name}' not in APPROVED allow-list"
         );
-        assert!(
-            !val.contains("path") && !val.contains("git"),
-            "path/git dependency forbidden in mediaio: {line}"
-        );
-        assert!(
-            val.starts_with("\"=") && val.ends_with('"'),
-            "dependency '{name}' must use exact `=x.y.z` pin, got {val}"
-        );
+        if let Some((_, expected_path)) = WORKSPACE_PATH_DEPS.iter().find(|(dep, _)| *dep == name) {
+            assert_eq!(
+                val, *expected_path,
+                "workspace dependency '{name}' must match '{expected_path}', got {val}"
+            );
+        } else {
+            assert!(
+                !val.contains("path") && !val.contains("git"),
+                "path/git dependency forbidden in mediaio: {line}"
+            );
+            assert!(
+                val.starts_with("\"=") && val.ends_with('"'),
+                "dependency '{name}' must use exact `=x.y.z` pin, got {val}"
+            );
+        }
         found.push(name.to_string());
     }
     found.sort();
-    assert_eq!(found, ["exr", "jpeg-encoder", "png", "zune-jpeg"]);
+    assert_eq!(found, ["exr", "foundation", "jpeg-encoder", "png", "zune-jpeg"]);
 }
 
 #[test]

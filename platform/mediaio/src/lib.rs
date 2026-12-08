@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod capi;
 pub mod exr;
+pub mod ffmpeg_native;
 pub mod h264;
 pub mod image;
 pub mod jpeg;
