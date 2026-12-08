@@ -6,6 +6,7 @@
 pub mod bvh;
 pub mod config;
 pub mod denoise;
+pub mod hair;
 pub mod hash;
 pub mod integrator;
 pub mod material;
@@ -13,3 +14,7 @@ pub mod math;
 pub mod parity;
 pub mod sampling;
 pub mod scene;
+pub mod sss;
+pub mod studio;
+pub mod studio_bvh;
+pub mod texture;

@@ -1,0 +1,1281 @@
+//! Anatomical female head, face, softly parted cupid's-bow lips + inner mouth recess,
+//! ears, seamless neck collar, eyeballs (sclera + concave iris + convex refractive cornea dome),
+//! upper/lower eyelashes, arched eyebrow hair cards, and sculpted blonde hair scalp/braid base cap.
+
+use std::f64::consts::PI;
+
+use scene::character::{AtlasLayout, AtlasRegionId, PhysicsRole, SubMesh};
+use sculpt::brush::SculptDab;
+
+use crate::mesh_ops::{finalize_submesh, CageBuilder, SculptRefinement, SubMeshSpec};
+use crate::skeleton_rig::{AnatomicalRig, SkinRegionHint};
+
+const EYE_L_CENTER: [f64; 3] = [0.0325, 1.605, 0.080];
+const EYE_R_CENTER: [f64; 3] = [-0.0325, 1.605, 0.080];
+const EYE_RADIUS: f64 = 0.012;
+
+fn to_f64_uv(uv: [f32; 2]) -> [f64; 2] {
+    [f64::from(uv[0]), f64::from(uv[1])]
+}
+
+fn head_face_uv(p: [f64; 3]) -> [f64; 2] {
+    if p[2] > -0.015 && p[0].abs() < 0.070 && p[1] >= 1.480 {
+        // Landmark-calibrated linear projection:
+        // mouth (0, 1.534) -> [0.35, 0.22]
+        // eyes (±0.0325, 1.605) -> [0.24, 0.48] and [0.46, 0.48]
+        // brows (±0.0325, 1.628) -> [0.24, 0.56] and [0.46, 0.56]
+        let u = 0.35 + p[0] * (0.11 / 0.0325);
+        let v = 0.22 + (p[1] - 1.534) * (0.26 / 0.071);
+        [
+            u.clamp(
+                f64::from(AtlasLayout::HEAD_FACE_FRONT.u_min) + 0.002,
+                f64::from(AtlasLayout::HEAD_FACE_FRONT.u_max) - 0.002,
+            ),
+            v.clamp(
+                f64::from(AtlasLayout::HEAD_FACE_FRONT.v_min) + 0.002,
+                f64::from(AtlasLayout::HEAD_FACE_FRONT.v_max) - 0.002,
+            ),
+        ]
+    } else {
+        let ang = p[0].atan2(p[2]);
+        let u_loc = ((ang / (2.0 * PI)) + 0.5).clamp(0.02, 0.98) as f32;
+        let v_loc = ((p[1] - 1.465) / (1.720 - 1.465)).clamp(0.02, 0.98) as f32;
+        to_f64_uv(AtlasLayout::HEAD_FACE_NECK.map_uv(u_loc, v_loc))
+    }
+}
+
+/// Builds `head_face_neck`, `lips`, `eye_sclera`, `eye_iris`, `eye_cornea`, `eyelashes`,
+/// `eyebrows`, `hair_scalp_cap`, and `hair_braid_and_locks`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_head_and_eyes(
+    rig: &AnatomicalRig,
+    subdiv_levels: usize,
+    mat_head: u32,
+    mat_lips: u32,
+    mat_cornea: u32,
+    mat_iris: u32,
+    mat_sclera: u32,
+    mat_eyelash: u32,
+    mat_eyebrow: u32,
+    mat_hair_cap: u32,
+) -> Vec<SubMesh> {
+    let (head_sub, lip_ring_verts, lip_ring_pts) = build_head_cage(rig, subdiv_levels, mat_head);
+    let lips_sub = build_lips_submesh(rig, subdiv_levels, mat_lips, &lip_ring_verts, &lip_ring_pts);
+    let (sclera_sub, iris_sub, cornea_sub) =
+        build_eye_meshes(rig, subdiv_levels, mat_sclera, mat_iris, mat_cornea);
+    let lash_sub = build_eyelashes_submesh(rig, mat_eyelash);
+    let brow_sub = build_eyebrows_submesh(rig, mat_eyebrow);
+    let hair_cap = build_hair_scalp_cap(rig, subdiv_levels.min(2), mat_hair_cap);
+    let hair_cards = build_hair_braid_and_locks(rig, subdiv_levels.min(1), mat_hair_cap);
+
+    vec![
+        head_sub,
+        lips_sub,
+        sclera_sub,
+        iris_sub,
+        cornea_sub,
+        lash_sub,
+        brow_sub,
+        hair_cap,
+        hair_cards,
+    ]
+}
+
+fn build_head_cage(
+    rig: &AnatomicalRig,
+    subdiv_levels: usize,
+    material_id: u32,
+) -> (SubMesh, Vec<usize>, Vec<[f64; 3]>) {
+    let mut cage = CageBuilder::new();
+    let n_col = 32_usize;
+
+    // Softer oval face proportions (chin at 1.496, crown at 1.712, cheekbones wider at 0.072).
+    let ring_levels: [f64; 15] = [
+        1.470, // 0: neck collar (exact match to body_skin top ring)
+        1.488, // 1: upper neck
+        1.505, // 2: under-chin / neck-jaw transition
+        1.498, // 3: chin tip / soft jawline
+        1.522, // 4: lower lip / labiomental
+        1.536, // 5: mouth level (lips hole)
+        1.554, // 6: upper lip / philtrum / cheek
+        1.573, // 7: nose tip / zygomatic cheek
+        1.594, // 8: lower orbital rim / nose bridge
+        1.608, // 9: eye mid level (eye holes)
+        1.624, // 10: upper eyelid / brow ridge
+        1.646, // 11: lower forehead
+        1.674, // 12: upper forehead / hairline
+        1.698, // 13: parietal dome
+        1.712, // 14: crown perimeter
+    ];
+
+    let mut rings: Vec<Vec<usize>> = Vec::with_capacity(ring_levels.len());
+    let mut uvs: Vec<Vec<usize>> = Vec::with_capacity(ring_levels.len());
+    let mut pts_grid: Vec<Vec<[f64; 3]>> = Vec::with_capacity(ring_levels.len());
+
+    for (ri, &base_y) in ring_levels.iter().enumerate() {
+        let mut r_v = Vec::with_capacity(n_col);
+        let mut r_uv = Vec::with_capacity(n_col);
+        let mut r_p = Vec::with_capacity(n_col);
+        for c in 0..n_col {
+            let theta = 2.0 * PI * (c as f64) / (n_col as f64);
+            let p = eval_head_surface(ri, base_y, theta);
+            r_v.push(cage.add_vertex(p));
+            r_uv.push(cage.add_uv(head_face_uv(p)));
+            r_p.push(p);
+        }
+        rings.push(r_v);
+        uvs.push(r_uv);
+        pts_grid.push(r_p);
+    }
+
+    let is_mouth_hole = |r: usize, c: usize| -> bool {
+        r == 4 && (c == 30 || c == 31 || c == 0 || c == 1)
+    };
+    let is_eye_hole = |r: usize, c: usize| -> bool {
+        (r == 8 || r == 9) && ((c == 2 || c == 3) || (c == 28 || c == 29))
+    };
+    let is_ear_patch = |r: usize, c: usize| -> bool {
+        (5..=8).contains(&r) && ((8..=9).contains(&c) || (22..=23).contains(&c))
+    };
+
+    for r in 0..ring_levels.len() - 1 {
+        for c in 0..n_col {
+            if is_mouth_hole(r, c) || is_eye_hole(r, c) || is_ear_patch(r, c) {
+                continue;
+            }
+            let cn = (c + 1) % n_col;
+            cage.add_quad(
+                [rings[r][c], rings[r][cn], rings[r + 1][cn], rings[r + 1][c]],
+                [uvs[r][c], uvs[r][cn], uvs[r + 1][cn], uvs[r + 1][c]],
+            );
+        }
+    }
+
+    cap_crown(&mut cage, &rings[14], &pts_grid[14]);
+
+    build_eyelid_socket(
+        &mut cage,
+        &[
+            rings[8][2], rings[8][3], rings[8][4],
+            rings[9][4], rings[10][4],
+            rings[10][3], rings[10][2],
+            rings[9][2],
+        ],
+        EYE_L_CENTER,
+    );
+    build_eyelid_socket(
+        &mut cage,
+        &[
+            rings[8][28], rings[8][29], rings[8][30],
+            rings[9][30], rings[10][30],
+            rings[10][29], rings[10][28],
+            rings[9][28],
+        ],
+        EYE_R_CENTER,
+    );
+
+    build_ear(
+        &mut cage,
+        &[
+            rings[5][8], rings[5][9], rings[5][10],
+            rings[6][10], rings[7][10], rings[8][10], rings[9][10],
+            rings[9][9], rings[9][8],
+            rings[8][8], rings[7][8], rings[6][8],
+        ],
+        true,
+    );
+    build_ear(
+        &mut cage,
+        &[
+            rings[5][22], rings[5][23], rings[5][24],
+            rings[6][24], rings[7][24], rings[8][24], rings[9][24],
+            rings[9][23], rings[9][22],
+            rings[8][22], rings[7][22], rings[6][22],
+        ],
+        false,
+    );
+
+    let lip_ring_verts = vec![
+        rings[4][30], rings[4][31], rings[4][0], rings[4][1], rings[4][2],
+        rings[5][2], rings[5][1], rings[5][0], rings[5][31], rings[5][30],
+    ];
+    let lip_ring_pts = vec![
+        pts_grid[4][30], pts_grid[4][31], pts_grid[4][0], pts_grid[4][1], pts_grid[4][2],
+        pts_grid[5][2], pts_grid[5][1], pts_grid[5][0], pts_grid[5][31], pts_grid[5][30],
+    ];
+
+    let spec = SubMeshSpec {
+        name: "head_face_neck",
+        material_id,
+        atlas_region: AtlasRegionId::HeadFace,
+        physics_role: PhysicsRole::SoftTissue,
+        layer_id: 0,
+        sss_group_id: 1,
+        skin_hint: SkinRegionHint::HeadNeckCollar,
+        subdiv_levels,
+        sculpt: SculptRefinement {
+            laplacian_passes: 1,
+            laplacian_lambda: 0.16,
+            dabs: vec![
+                SculptDab {
+                    x: 0.044,
+                    y: 1.580,
+                    z: 0.070,
+                    radius: 0.032,
+                    strength: 0.0038,
+                    pressure: 1.0,
+                    spacing: 0.1,
+                    stabilizer: 0.0,
+                    timestamp_us: 10,
+                },
+                SculptDab {
+                    x: -0.044,
+                    y: 1.580,
+                    z: 0.070,
+                    radius: 0.032,
+                    strength: 0.0038,
+                    pressure: 1.0,
+                    spacing: 0.1,
+                    stabilizer: 0.0,
+                    timestamp_us: 11,
+                },
+                SculptDab {
+                    x: 0.0,
+                    y: 1.546,
+                    z: 0.094,
+                    radius: 0.008,
+                    strength: -0.0018,
+                    pressure: 1.0,
+                    spacing: 0.1,
+                    stabilizer: 0.0,
+                    timestamp_us: 12,
+                },
+                SculptDab {
+                    x: 0.0068,
+                    y: 1.558,
+                    z: 0.095,
+                    radius: 0.0045,
+                    strength: -0.0022,
+                    pressure: 1.0,
+                    spacing: 0.1,
+                    stabilizer: 0.0,
+                    timestamp_us: 13,
+                },
+                SculptDab {
+                    x: -0.0068,
+                    y: 1.558,
+                    z: 0.095,
+                    radius: 0.0045,
+                    strength: -0.0022,
+                    pressure: 1.0,
+                    spacing: 0.1,
+                    stabilizer: 0.0,
+                    timestamp_us: 14,
+                },
+            ],
+        },
+    };
+
+    let sub = finalize_submesh(
+        cage.into_attributed(),
+        &spec,
+        rig,
+        |_, _| 1.0,
+        |_, _| false,
+    );
+    (sub, lip_ring_verts, lip_ring_pts)
+}
+
+fn eval_head_surface(ri: usize, base_y: f64, theta: f64) -> [f64; 3] {
+    let sx = theta.sin();
+    let cz = theta.cos();
+
+    // Soft oval female facial widths matching crop_front_face.png
+    // Ring 0 matches body_skin top collar (0.045, 0.044, 0.048) identically!
+    let (rx, rz_f, rz_b, y_adj) = match ri {
+        0 => (0.045, 0.044, 0.048, 0.0),
+        1 => (0.043, 0.043, 0.046, 0.0),
+        2 => (0.044, 0.045, 0.049, 0.0),
+        3 => {
+            let chin_dip = if cz > 0.0 { -0.005 * cz.powi(2) } else { 0.026 * (-cz) };
+            (0.052, 0.079, 0.058, chin_dip)
+        }
+        4 => (0.058, 0.086, 0.070, if cz < 0.0 { 0.014 * (-cz) } else { 0.0 }),
+        5 => (0.064, 0.090, 0.078, if cz < 0.0 { 0.010 * (-cz) } else { 0.0 }),
+        6 => (0.068, 0.092, 0.084, 0.0),
+        7 => (0.072, 0.091, 0.089, 0.0),
+        8 => (0.073, 0.088, 0.092, 0.0),
+        9 => (0.073, 0.085, 0.093, 0.0),
+        10 => (0.073, 0.087, 0.092, 0.0),
+        11 => (0.071, 0.086, 0.088, 0.0),
+        12 => (0.063, 0.078, 0.080, 0.0),
+        13 => (0.046, 0.058, 0.060, 0.0),
+        _ => (0.022, 0.028, 0.030, 0.0),
+    };
+
+    let mut x = sx * rx;
+    let mut y = base_y + y_adj;
+    let mut z = if cz >= 0.0 { cz * rz_f } else { cz * rz_b };
+
+    // Sculpted delicate nose bridge, dorsum, tip, and alar wings matching crop_front_face.png
+    if cz > 0.72 && (5..=10).contains(&ri) {
+        let ang_w = ((cz - 0.72) / 0.28).clamp(0.0, 1.0);
+        let center_w = (-(x / 0.0095).powi(2)).exp();
+        let nose_proj = match ri {
+            6 => 0.0035,
+            7 => 0.0185,
+            8 => 0.010,
+            9 => 0.0045,
+            10 => 0.0018,
+            _ => 0.0,
+        };
+        z += nose_proj * center_w * ang_w;
+        if ri == 7 {
+            let ala_w = (-((x.abs() - 0.010) / 0.0048).powi(2)).exp();
+            z += 0.0045 * ala_w;
+            y -= 0.0035 * center_w;
+        }
+    }
+
+    if cz > 0.2 && (3..=5).contains(&ri) {
+        x *= 0.94;
+    }
+
+    if cz > 0.45 && ri == 10 {
+        let eye_x = (x.abs() - 0.0325).abs();
+        let brow_w = (-(eye_x / 0.018).powi(2)).exp();
+        z += 0.0045 * brow_w;
+    }
+
+    [x, y, z]
+}
+
+fn cap_crown(cage: &mut CageBuilder, rim: &[usize], rim_pts: &[[f64; 3]]) {
+    let mut uv_rim = Vec::with_capacity(rim.len());
+    for &p in rim_pts {
+        uv_rim.push(cage.add_uv(head_face_uv(p)));
+    }
+    for j in 0..15 {
+        let a = j;
+        let b = j + 1;
+        let c = 31 - (j + 1);
+        let d = 31 - j;
+        cage.add_quad(
+            [rim[a], rim[b], rim[c], rim[d]],
+            [uv_rim[a], uv_rim[b], uv_rim[c], uv_rim[d]],
+        );
+    }
+}
+
+fn build_eyelid_socket(cage: &mut CageBuilder, rim: &[usize], eye_center: [f64; 3]) {
+    let mut prev = rim.to_vec();
+    let mut prev_uv: Vec<usize> = rim
+        .iter()
+        .map(|&vi| {
+            let p = cage.vertices[vi];
+            cage.add_uv(head_face_uv([p.x, p.y, p.z]))
+        })
+        .collect();
+
+    // Balanced almond palpebral fissure cleanly framing r_iris = 0.0062 m
+    let scales = [(0.90, 0.64, 0.0028), (0.84, 0.50, -0.0010)];
+    for &(sx, sy, dz) in &scales {
+        let mut cur = Vec::with_capacity(8);
+        let mut cur_uv = Vec::with_capacity(8);
+        for k in 0..8 {
+            let ang = (k as f64) * 2.0 * PI / 8.0 + PI * 1.125;
+            let dx = ang.cos() * 0.0155 * sx;
+            let dy = ang.sin() * 0.0095 * sy;
+            let px = eye_center[0] + dx;
+            let py = eye_center[1] + dy;
+            let r2 = dx * dx + dy * dy;
+            let z_ball = eye_center[2]
+                + (EYE_RADIUS * EYE_RADIUS - r2.min(EYE_RADIUS * EYE_RADIUS * 0.9))
+                    .max(0.0)
+                    .sqrt();
+            let pz = z_ball + dz;
+            let pt = [px, py, pz];
+            cur.push(cage.add_vertex(pt));
+            cur_uv.push(cage.add_uv(head_face_uv(pt)));
+        }
+        for k in 0..8 {
+            let kn = (k + 1) % 8;
+            cage.add_quad(
+                [prev[k], prev[kn], cur[kn], cur[k]],
+                [prev_uv[k], prev_uv[kn], cur_uv[kn], cur_uv[k]],
+            );
+        }
+        prev = cur;
+        prev_uv = cur_uv;
+    }
+}
+
+fn build_ear(cage: &mut CageBuilder, rim: &[usize], is_left: bool) {
+    let sign = if is_left { 1.0 } else { -1.0 };
+    let mut prev = rim.to_vec();
+    let mut prev_uv: Vec<usize> = (0..12)
+        .map(|k| {
+            let u = if is_left { 0.10 } else { 0.55 } + 0.35 * (k as f32 / 12.0);
+            cage.add_uv(to_f64_uv(AtlasLayout::HEAD_FACE_EARS.map_uv(u, 0.15)))
+        })
+        .collect();
+
+    let steps = [(0.009, -0.007, 0.85), (0.014, -0.012, 0.55)];
+    for (si, &(dx, dz, scale)) in steps.iter().enumerate() {
+        let mut cur = Vec::with_capacity(12);
+        let mut cur_uv = Vec::with_capacity(12);
+        let mut cx = 0.0;
+        let mut cy = 0.0;
+        let mut cz = 0.0;
+        for &vi in rim {
+            let p = cage.vertices[vi];
+            cx += p.x / 12.0;
+            cy += p.y / 12.0;
+            cz += p.z / 12.0;
+        }
+        for k in 0..12 {
+            let p = cage.vertices[rim[k]];
+            let pt = [
+                cx + (p.x - cx) * scale + sign * dx,
+                cy + (p.y - cy) * scale,
+                cz + (p.z - cz) * scale + dz,
+            ];
+            cur.push(cage.add_vertex(pt));
+            let u = if is_left { 0.10 } else { 0.55 } + 0.35 * (k as f32 / 12.0);
+            let v = 0.35 + (si as f32) * 0.25;
+            cur_uv.push(cage.add_uv(to_f64_uv(AtlasLayout::HEAD_FACE_EARS.map_uv(u, v))));
+        }
+        for k in 0..12 {
+            let kn = (k + 1) % 12;
+            cage.add_quad(
+                [prev[k], prev[kn], cur[kn], cur[k]],
+                [prev_uv[k], prev_uv[kn], cur_uv[kn], cur_uv[k]],
+            );
+        }
+        prev = cur;
+        prev_uv = cur_uv;
+    }
+
+    for j in 0..5 {
+        let a = j;
+        let b = j + 1;
+        let c = 11 - (j + 1);
+        let d = 11 - j;
+        cage.add_quad(
+            [prev[a], prev[b], prev[c], prev[d]],
+            [prev_uv[a], prev_uv[b], prev_uv[c], prev_uv[d]],
+        );
+    }
+}
+
+fn build_lips_submesh(
+    rig: &AnatomicalRig,
+    subdiv_levels: usize,
+    material_id: u32,
+    _lip_ring_verts: &[usize],
+    lip_ring_pts: &[[f64; 3]],
+) -> SubMesh {
+    // Fuller natural pillowy lips matching crop_front_face.png (razor-thin ~0.35 mm parting slit).
+    let mut cage = CageBuilder::new();
+    let mut prev = Vec::with_capacity(10);
+    let mut prev_uv = Vec::with_capacity(10);
+    for &p in lip_ring_pts {
+        prev.push(cage.add_vertex(p));
+        prev_uv.push(cage.add_uv(head_face_uv(p)));
+    }
+
+    let mouth_center = [0.0, 1.533, 0.095];
+    let ring_specs: [(f64, f64, f64, f64); 4] = [
+        (0.70, 0.0058, 0.0032, 0.0046), // outer vermilion crest (compact & pillowy)
+        (0.54, 0.0020, 0.0006, 0.00035), // gently touching inner lip line
+        (0.38, -0.0045, 0.0, 0.0002),   // tight parting shadow
+        (0.26, -0.0100, 0.0, 0.0001),   // closed inner seam
+    ];
+
+    for (si, &(scale_x, dz, bow_amp, gap_y)) in ring_specs.iter().enumerate() {
+        let mut cur = Vec::with_capacity(10);
+        let mut cur_uv = Vec::with_capacity(10);
+        for (k, &bp) in lip_ring_pts.iter().enumerate().take(10) {
+            let x = mouth_center[0] + (bp[0] - mouth_center[0]) * scale_x;
+            let is_upper = k >= 5;
+            let cupids_bow = if is_upper && si == 0 {
+                let ax = x.abs();
+                if ax < 0.009 {
+                    bow_amp
+                        * (0.45
+                            + 0.55
+                                * (ax / 0.006).min(1.0)
+                                * (1.0 - (ax - 0.0052).abs() * 60.0).max(0.0))
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let corner_t = (1.0 - (x.abs() / 0.015).clamp(0.0, 1.0)).powf(1.25);
+            let y = if si == 0 {
+                if is_upper {
+                    mouth_center[1] + gap_y * corner_t + cupids_bow
+                } else {
+                    mouth_center[1] - gap_y * 1.18 * corner_t
+                }
+            } else if is_upper {
+                mouth_center[1] + gap_y * corner_t
+            } else {
+                mouth_center[1] - gap_y * corner_t
+            };
+            let z = mouth_center[2] + dz + if si == 0 { 0.0045 * corner_t } else { 0.0 };
+            let pt = [x, y, z];
+            cur.push(cage.add_vertex(pt));
+            cur_uv.push(cage.add_uv(head_face_uv(pt)));
+        }
+        for k in 0..10 {
+            let kn = (k + 1) % 10;
+            cage.add_quad(
+                [prev[kn], prev[k], cur[k], cur[kn]],
+                [prev_uv[kn], prev_uv[k], cur_uv[k], cur_uv[kn]],
+            );
+        }
+        prev = cur;
+        prev_uv = cur_uv;
+    }
+
+    for j in 0..4 {
+        let a = j;
+        let b = j + 1;
+        let c = 9 - (j + 1);
+        let d = 9 - j;
+        cage.add_quad(
+            [prev[d], prev[c], prev[b], prev[a]],
+            [prev_uv[d], prev_uv[c], prev_uv[b], prev_uv[a]],
+        );
+    }
+
+    let spec = SubMeshSpec {
+        name: "lips",
+        material_id,
+        atlas_region: AtlasRegionId::HeadFace,
+        physics_role: PhysicsRole::SoftTissue,
+        layer_id: 0,
+        sss_group_id: 1,
+        skin_hint: SkinRegionHint::HeadNeckCollar,
+        subdiv_levels,
+        sculpt: SculptRefinement::default(),
+    };
+
+    finalize_submesh(cage.into_attributed(), &spec, rig, |_, _| 1.0, |_, _| false)
+}
+
+fn build_eye_meshes(
+    rig: &AnatomicalRig,
+    subdiv_levels: usize,
+    mat_sclera: u32,
+    mat_iris: u32,
+    mat_cornea: u32,
+) -> (SubMesh, SubMesh, SubMesh) {
+    let mut sclera_cage = CageBuilder::new();
+    let mut iris_cage = CageBuilder::new();
+    let mut cornea_cage = CageBuilder::new();
+
+    for &center in &[EYE_L_CENTER, EYE_R_CENTER] {
+        build_single_eye(&mut sclera_cage, &mut iris_cage, &mut cornea_cage, center);
+    }
+
+    let sub_div = subdiv_levels.min(2);
+    let mut sclera = finalize_submesh(
+        sclera_cage.into_attributed(),
+        &SubMeshSpec {
+            name: "eye_sclera",
+            material_id: mat_sclera,
+            atlas_region: AtlasRegionId::Eyes,
+            physics_role: PhysicsRole::StaticEyeOrLash,
+            layer_id: 0,
+            sss_group_id: 2,
+            skin_hint: SkinRegionHint::LeftEye,
+            subdiv_levels: sub_div,
+            sculpt: SculptRefinement::default(),
+        },
+        rig,
+        |_, _| 1.0,
+        |_, _| false,
+    );
+    assign_eye_lr_weights(&mut sclera, rig);
+
+    let mut iris = finalize_submesh(
+        iris_cage.into_attributed(),
+        &SubMeshSpec {
+            name: "eye_iris",
+            material_id: mat_iris,
+            atlas_region: AtlasRegionId::Eyes,
+            physics_role: PhysicsRole::StaticEyeOrLash,
+            layer_id: 0,
+            sss_group_id: 3,
+            skin_hint: SkinRegionHint::LeftEye,
+            subdiv_levels: sub_div,
+            sculpt: SculptRefinement::default(),
+        },
+        rig,
+        |_, _| 1.0,
+        |_, _| false,
+    );
+    assign_eye_lr_weights(&mut iris, rig);
+
+    let mut cornea = finalize_submesh(
+        cornea_cage.into_attributed(),
+        &SubMeshSpec {
+            name: "eye_cornea",
+            material_id: mat_cornea,
+            atlas_region: AtlasRegionId::Eyes,
+            physics_role: PhysicsRole::StaticEyeOrLash,
+            layer_id: 0,
+            sss_group_id: 4,
+            skin_hint: SkinRegionHint::LeftEye,
+            subdiv_levels: sub_div,
+            sculpt: SculptRefinement::default(),
+        },
+        rig,
+        |_, _| 1.0,
+        |_, _| false,
+    );
+    assign_eye_lr_weights(&mut cornea, rig);
+
+    (sclera, iris, cornea)
+}
+
+fn assign_eye_lr_weights(sub: &mut SubMesh, rig: &AnatomicalRig) {
+    let b = rig.ids;
+    for (vi, p) in sub.positions.iter().enumerate() {
+        let bone = if p[0] >= 0.0 { b.eye_l } else { b.eye_r };
+        sub.skin_indices[vi] = [bone as u16, 0, 0, 0];
+        sub.skin_weights[vi] = [1.0, 0.0, 0.0, 0.0];
+    }
+}
+
+fn build_single_eye(
+    sclera: &mut CageBuilder,
+    iris: &mut CageBuilder,
+    cornea: &mut CageBuilder,
+    center: [f64; 3],
+) {
+    let n_seg = 16_usize;
+    // r_iris = 0.012 * sin(31.11 deg) = 0.00620 m
+    let limbus_theta = 31.11_f64.to_radians();
+
+    let sclera_thetas = [160.0_f64, 130.0, 95.0, 60.0, 31.11];
+    let mut s_rings = Vec::new();
+    let mut s_uvs = Vec::new();
+    for (ri, &deg) in sclera_thetas.iter().enumerate() {
+        let th = deg.to_radians();
+        let r_ring = EYE_RADIUS * th.sin();
+        let z_off = EYE_RADIUS * th.cos();
+        let v_loc = (ri as f32) / (sclera_thetas.len() as f32);
+        let mut ring = Vec::with_capacity(n_seg);
+        let mut uvs = Vec::with_capacity(n_seg);
+        for k in 0..n_seg {
+            let a = (k as f64) * 2.0 * PI / (n_seg as f64);
+            ring.push(sclera.add_vertex([
+                center[0] + r_ring * a.cos(),
+                center[1] + r_ring * a.sin(),
+                center[2] + z_off,
+            ]));
+            let u_loc = 0.05 + 0.90 * (k as f32 / n_seg as f32);
+            uvs.push(sclera.add_uv(to_f64_uv(AtlasLayout::EYES_SCLERA_RECT.map_uv(u_loc, v_loc))));
+        }
+        s_rings.push(ring);
+        s_uvs.push(uvs);
+    }
+    for r in 0..s_rings.len() - 1 {
+        for k in 0..n_seg {
+            let kn = (k + 1) % n_seg;
+            sclera.add_quad(
+                [s_rings[r][k], s_rings[r][kn], s_rings[r + 1][kn], s_rings[r + 1][k]],
+                [s_uvs[r][k], s_uvs[r][kn], s_uvs[r + 1][kn], s_uvs[r + 1][k]],
+            );
+        }
+    }
+    for j in 0..7 {
+        let a = j;
+        let b = j + 1;
+        let c = 15 - (j + 1);
+        let d = 15 - j;
+        sclera.add_quad(
+            [s_rings[0][d], s_rings[0][c], s_rings[0][b], s_rings[0][a]],
+            [s_uvs[0][d], s_uvs[0][c], s_uvs[0][b], s_uvs[0][a]],
+        );
+    }
+
+    let r_limbus = EYE_RADIUS * limbus_theta.sin();
+    let z_limbus = EYE_RADIUS * limbus_theta.cos();
+    let iris_rings_spec: [(f64, f64, f32); 4] = [
+        (1.00, 0.0000, AtlasLayout::EYES_IRIS_RADIUS),
+        (0.75, -0.0005, AtlasLayout::EYES_IRIS_RADIUS * 0.75),
+        (0.42, -0.0011, AtlasLayout::EYES_IRIS_RADIUS * 0.42),
+        (0.28, -0.0014, AtlasLayout::EYES_PUPIL_RADIUS * 0.85),
+    ];
+    let mut i_rings = Vec::new();
+    let mut i_uvs = Vec::new();
+    for &(r_sc, dz, r_uv) in &iris_rings_spec {
+        let mut ring = Vec::with_capacity(n_seg);
+        let mut uvs = Vec::with_capacity(n_seg);
+        let rr = r_limbus * r_sc;
+        for k in 0..n_seg {
+            let a = (k as f64) * 2.0 * PI / (n_seg as f64);
+            ring.push(iris.add_vertex([
+                center[0] + rr * a.cos(),
+                center[1] + rr * a.sin(),
+                center[2] + z_limbus + dz,
+            ]));
+            let uv_x = f64::from(AtlasLayout::EYES_IRIS_CENTER[0]) + f64::from(r_uv) * a.cos();
+            let uv_y = f64::from(AtlasLayout::EYES_IRIS_CENTER[1]) + f64::from(r_uv) * a.sin();
+            uvs.push(iris.add_uv([uv_x, uv_y]));
+        }
+        i_rings.push(ring);
+        i_uvs.push(uvs);
+    }
+    for r in 0..i_rings.len() - 1 {
+        for k in 0..n_seg {
+            let kn = (k + 1) % n_seg;
+            iris.add_quad(
+                [i_rings[r][k], i_rings[r][kn], i_rings[r + 1][kn], i_rings[r + 1][k]],
+                [i_uvs[r][k], i_uvs[r][kn], i_uvs[r + 1][kn], i_uvs[r + 1][k]],
+            );
+        }
+    }
+    let last_i = i_rings.len() - 1;
+    for j in 0..7 {
+        let a = j;
+        let b = j + 1;
+        let c = 15 - (j + 1);
+        let d = 15 - j;
+        iris.add_quad(
+            [i_rings[last_i][a], i_rings[last_i][b], i_rings[last_i][c], i_rings[last_i][d]],
+            [i_uvs[last_i][a], i_uvs[last_i][b], i_uvs[last_i][c], i_uvs[last_i][d]],
+        );
+    }
+
+    let cornea_rings_spec: [(f64, f64); 4] = [
+        (1.01, 0.0001),
+        (0.76, 0.0015),
+        (0.46, 0.0024),
+        (0.18, 0.0028),
+    ];
+    let mut c_rings = Vec::new();
+    let mut c_uvs = Vec::new();
+    for &(r_sc, dz) in &cornea_rings_spec {
+        let mut ring = Vec::with_capacity(n_seg);
+        let mut uvs = Vec::with_capacity(n_seg);
+        let rr = r_limbus * r_sc;
+        for k in 0..n_seg {
+            let a = (k as f64) * 2.0 * PI / (n_seg as f64);
+            ring.push(cornea.add_vertex([
+                center[0] + rr * a.cos(),
+                center[1] + rr * a.sin(),
+                center[2] + z_limbus + dz,
+            ]));
+            let uv_x = f64::from(AtlasLayout::EYES_IRIS_CENTER[0])
+                + f64::from(AtlasLayout::EYES_IRIS_RADIUS) * r_sc * a.cos();
+            let uv_y = f64::from(AtlasLayout::EYES_IRIS_CENTER[1])
+                + f64::from(AtlasLayout::EYES_IRIS_RADIUS) * r_sc * a.sin();
+            uvs.push(cornea.add_uv([uv_x, uv_y]));
+        }
+        c_rings.push(ring);
+        c_uvs.push(uvs);
+    }
+    for r in 0..c_rings.len() - 1 {
+        for k in 0..n_seg {
+            let kn = (k + 1) % n_seg;
+            cornea.add_quad(
+                [c_rings[r][k], c_rings[r][kn], c_rings[r + 1][kn], c_rings[r + 1][k]],
+                [c_uvs[r][k], c_uvs[r][kn], c_uvs[r + 1][kn], c_uvs[r + 1][k]],
+            );
+        }
+    }
+    let last_c = c_rings.len() - 1;
+    for j in 0..7 {
+        let a = j;
+        let b = j + 1;
+        let c = 15 - (j + 1);
+        let d = 15 - j;
+        cornea.add_quad(
+            [c_rings[last_c][a], c_rings[last_c][b], c_rings[last_c][c], c_rings[last_c][d]],
+            [c_uvs[last_c][a], c_uvs[last_c][b], c_uvs[last_c][c], c_uvs[last_c][d]],
+        );
+    }
+}
+
+fn build_eyelashes_submesh(rig: &AnatomicalRig, material_id: u32) -> SubMesh {
+    let mut cage = CageBuilder::new();
+    for &(center, sign) in &[(EYE_L_CENTER, 1.0_f64), (EYE_R_CENTER, -1.0_f64)] {
+        for i in 0..36 {
+            let t = (i as f64 + 0.5) / 36.0;
+            let angle = PI * (0.12 + 0.76 * t);
+            let x_local = -sign * angle.cos() * 0.0135;
+            let y_local = angle.sin() * 0.0052;
+            let base = [
+                center[0] + x_local,
+                center[1] + y_local + 0.0005,
+                center[2] + 0.0110 - 0.0022 * (t - 0.5).powi(2),
+            ];
+            let len = 0.0038 + 0.0035 * t.powf(0.8);
+            let tip_dir = [
+                sign * (0.15 + 0.55 * t),
+                0.75 + 0.25 * t,
+                0.65 - 0.20 * t,
+            ];
+            add_lash_tuft(&mut cage, base, tip_dir, len, 0.00038);
+        }
+        for i in 0..22 {
+            let t = (i as f64 + 0.5) / 22.0;
+            let angle = PI * (0.15 + 0.70 * t);
+            let x_local = -sign * angle.cos() * 0.0130;
+            let y_local = -angle.sin() * 0.0044;
+            let base = [
+                center[0] + x_local,
+                center[1] + y_local,
+                center[2] + 0.0108 - 0.0020 * (t - 0.5).powi(2),
+            ];
+            let len = 0.0022 + 0.0014 * (t * (1.0 - t) * 4.0);
+            let tip_dir = [sign * 0.20 * t, -0.65, 0.72];
+            add_lash_tuft(&mut cage, base, tip_dir, len, 0.00030);
+        }
+    }
+
+    finalize_submesh(
+        cage.into_attributed(),
+        &SubMeshSpec {
+            name: "eyelashes",
+            material_id,
+            atlas_region: AtlasRegionId::HeadFace,
+            physics_role: PhysicsRole::StaticEyeOrLash,
+            layer_id: 0,
+            sss_group_id: 5,
+            skin_hint: SkinRegionHint::HeadNeckCollar,
+            subdiv_levels: 0,
+            sculpt: SculptRefinement::default(),
+        },
+        rig,
+        |_, _| 1.0,
+        |_, _| false,
+    )
+}
+
+fn build_eyebrows_submesh(rig: &AnatomicalRig, material_id: u32) -> SubMesh {
+    let mut cage = CageBuilder::new();
+    for &sign in &[1.0_f64, -1.0_f64] {
+        for i in 0..48 {
+            let t = (i as f64) / 47.0;
+            let bx = sign * (0.014 + 0.036 * t);
+            let arch = (t * PI * 0.85).sin() * 0.0052 - 0.003 * t * t;
+            let by = 1.622 + arch;
+            let bz = 0.087 - 0.016 * t * t;
+            let row_off = ((i % 3) as f64 - 1.0) * 0.0012;
+            let base = [bx, by + row_off, bz];
+            let dir = [sign * (0.55 + 0.35 * t), 0.35 - 0.55 * t, -0.15];
+            add_lash_tuft(&mut cage, base, dir, 0.0062, 0.00055);
+        }
+    }
+
+    finalize_submesh(
+        cage.into_attributed(),
+        &SubMeshSpec {
+            name: "eyebrows",
+            material_id,
+            atlas_region: AtlasRegionId::HeadFace,
+            physics_role: PhysicsRole::StaticEyeOrLash,
+            layer_id: 0,
+            sss_group_id: 6,
+            skin_hint: SkinRegionHint::HeadNeckCollar,
+            subdiv_levels: 0,
+            sculpt: SculptRefinement::default(),
+        },
+        rig,
+        |_, _| 1.0,
+        |_, _| false,
+    )
+}
+
+fn head_skull_radii_at_y(y: f64) -> (f64, f64, f64) {
+    const KNOTS: [(f64, f64, f64, f64); 10] = [
+        (1.536, 0.064, 0.090, 0.078),
+        (1.554, 0.068, 0.092, 0.084),
+        (1.573, 0.072, 0.091, 0.089),
+        (1.594, 0.073, 0.088, 0.092),
+        (1.608, 0.073, 0.085, 0.093),
+        (1.624, 0.073, 0.087, 0.092),
+        (1.646, 0.071, 0.086, 0.088),
+        (1.674, 0.063, 0.078, 0.080),
+        (1.698, 0.046, 0.058, 0.060),
+        (1.712, 0.022, 0.028, 0.030),
+    ];
+    if y <= KNOTS[0].0 {
+        return (KNOTS[0].1, KNOTS[0].2, KNOTS[0].3);
+    }
+    for w in KNOTS.windows(2) {
+        if y <= w[1].0 {
+            let t = (y - w[0].0) / (w[1].0 - w[0].0);
+            return (
+                w[0].1 + (w[1].1 - w[0].1) * t,
+                w[0].2 + (w[1].2 - w[0].2) * t,
+                w[0].3 + (w[1].3 - w[0].3) * t,
+            );
+        }
+    }
+    let last = KNOTS[KNOTS.len() - 1];
+    (last.1, last.2, last.3)
+}
+
+fn hair_chart_uv(u_loc: f64, v_loc: f64) -> [f64; 2] {
+    // Dedicated unused hair chart region [0.05..0.65, 0.78..0.97] inside HeadFace
+    [
+        0.06 + 0.58 * u_loc.clamp(0.0, 1.0),
+        0.79 + 0.17 * v_loc.clamp(0.0, 1.0),
+    ]
+}
+
+/// Sculpted blonde hair scalp cap cleanly offsetting +3.5 mm outside `head_face_neck`
+/// along the exact interpolated skull profile (zero bald scalp showing anywhere).
+fn build_hair_scalp_cap(
+    rig: &AnatomicalRig,
+    subdiv_levels: usize,
+    material_id: u32,
+) -> SubMesh {
+    let mut cage = CageBuilder::new();
+    let n_col = 28_usize;
+    let n_row = 8_usize;
+
+    let mut grid = vec![vec![0_usize; n_col]; n_row];
+    let mut uvs = vec![vec![0_usize; n_col]; n_row];
+
+    for r in 0..n_row {
+        let v_t = (r as f64) / ((n_row - 1) as f64);
+        for c in 0..n_col {
+            let theta = 2.0 * PI * (c as f64) / (n_col as f64);
+            let cz = theta.cos();
+            let sx = theta.sin();
+
+            // Forehead hairline (y=1.674 at front), looping cleanly above ears (1.610), down to occiput nape (1.538)
+            let y_edge = if cz >= 0.0 {
+                1.610 + (1.674 - 1.610) * cz.powf(0.70)
+            } else {
+                1.610 + (1.538 - 1.610) * (-cz).powf(0.85)
+            };
+            let y_crown = 1.7145;
+            let y = y_edge + (y_crown - y_edge) * v_t;
+
+            let (skull_rx, skull_rz_f, skull_rz_b) = head_skull_radii_at_y(y);
+            let part_groove = if v_t > 0.65 && cz > -0.35 && sx.abs() < 0.25 {
+                -0.0012 * (1.0 - sx.abs() / 0.25)
+            } else {
+                0.0
+            };
+            let loft = 0.0038 + part_groove;
+            let rx = skull_rx + loft;
+            let rz = (if cz >= 0.0 { skull_rz_f } else { skull_rz_b }) + loft;
+
+            let p = [sx * rx, y, cz * rz];
+            grid[r][c] = cage.add_vertex(p);
+            let u_loc = (c as f64) / (n_col as f64);
+            uvs[r][c] = cage.add_uv(hair_chart_uv(u_loc, v_t));
+        }
+    }
+
+    for r in 0..n_row - 1 {
+        for c in 0..n_col {
+            let cn = (c + 1) % n_col;
+            cage.add_quad(
+                [grid[r][c], grid[r][cn], grid[r + 1][cn], grid[r + 1][c]],
+                [uvs[r][c], uvs[r][cn], uvs[r + 1][cn], uvs[r + 1][c]],
+            );
+        }
+    }
+
+    // Cap crown perimeter (28 verts -> 13 quads)
+    let top = &grid[n_row - 1];
+    let top_uv = &uvs[n_row - 1];
+    for j in 0..13 {
+        let a = j;
+        let b = j + 1;
+        let c = (n_col - 1) - (j + 1);
+        let d = (n_col - 1) - j;
+        cage.add_quad(
+            [top[a], top[b], top[c], top[d]],
+            [top_uv[a], top_uv[b], top_uv[c], top_uv[d]],
+        );
+    }
+
+    finalize_submesh(
+        cage.into_attributed(),
+        &SubMeshSpec {
+            name: "hair_scalp_cap",
+            material_id,
+            atlas_region: AtlasRegionId::HeadFace,
+            physics_role: PhysicsRole::HairCardOrBraid,
+            layer_id: 0,
+            sss_group_id: 7,
+            skin_hint: SkinRegionHint::HeadNeckCollar,
+            subdiv_levels,
+            sculpt: SculptRefinement::default(),
+        },
+        rig,
+        |_, _| 1.0,
+        |_, _| false,
+    )
+}
+
+/// Sculpted layered wavy hair-lock ribbons, face-framing temple swoop locks (|x| >= 0.060 below y=1.64),
+/// and 3-strand occipital half-up crown braid mapped to `[0.05..0.65, 0.78..0.97]` of `HeadFace`.
+fn build_hair_braid_and_locks(
+    rig: &AnatomicalRig,
+    subdiv_levels: usize,
+    material_id: u32,
+) -> SubMesh {
+    let mut cage = CageBuilder::new();
+
+    // 1. Crown-to-temple swoop locks framing sides of face (outside eyes/nose/lips!)
+    for &sign in &[1.0_f64, -1.0_f64] {
+        for layer in 0..2 {
+            let l_f = layer as f64;
+            let n_seg = 12_usize;
+            let mut centers = Vec::with_capacity(n_seg);
+            for k in 0..n_seg {
+                let t = (k as f64) / ((n_seg - 1) as f64);
+                let px = sign * (0.010 + 0.064 * t.powf(0.42) + l_f * 0.005);
+                let py = 1.708 - 0.255 * t.powf(1.06) - l_f * 0.004;
+                let pz = (0.058 - l_f * 0.022) * (1.0 - t) - 0.036 * t + (t * PI).sin() * 0.022;
+                let px_safe = if py < 1.645 && px.abs() < 0.062 {
+                    sign * 0.062
+                } else {
+                    px
+                };
+                centers.push([px_safe, py, pz]);
+            }
+            add_ribbon_tube(
+                &mut cage,
+                &centers,
+                0.014 - l_f * 0.002,
+                0.0032,
+                [sign * 0.70, 0.15, 0.70],
+                0.10 + l_f * 0.12,
+            );
+        }
+    }
+
+    // 2. Sculpted 3-strand half-up occipital crown braid
+    for side_idx in 0..2 {
+        let side = if side_idx == 0 { 1.0_f64 } else { -1.0_f64 };
+        for plait in 0..3 {
+            let phase0 = (plait as f64) * 2.0 * PI / 3.0;
+            let n_seg = 18_usize;
+            let mut centers = Vec::with_capacity(n_seg);
+            for k in 0..n_seg {
+                let t = (k as f64) / ((n_seg - 1) as f64);
+                let theta = side * (1.42 + (PI - 1.42 + 0.08) * t);
+                let cy = 1.622 - 0.010 * t + 0.004 * (t * PI).sin();
+                let (rx_k, rz_f, rz_b) = head_skull_radii_at_y(cy);
+                let cz = theta.cos();
+                let sx = theta.sin();
+                let rz_k = if cz >= 0.0 { rz_f } else { rz_b };
+
+                let weave_freq = 4.0 * 2.0 * PI;
+                let w_rad = (weave_freq * t + phase0).cos() * 0.0035;
+                let w_vert = (weave_freq * t + phase0).sin() * 0.0045;
+                centers.push([
+                    sx * (rx_k + 0.0075 + w_rad),
+                    cy + w_vert,
+                    cz * (rz_k + 0.0075 + w_rad),
+                ]);
+            }
+            add_ribbon_tube(
+                &mut cage,
+                &centers,
+                0.0048,
+                0.0038,
+                [0.0, 1.0, 0.0],
+                0.35 + (plait as f64) * 0.12,
+            );
+        }
+    }
+
+    // 3. Layered back/side S-wave cascade lock ribbons (theta = 1.92 .. 2*PI - 1.92, y = 1.63 -> 1.29)
+    let n_locks = 18_usize;
+    for li in 0..n_locks {
+        let frac = (li as f64) / ((n_locks - 1) as f64);
+        let theta0 = 1.96 + frac * (2.0 * PI - 3.92);
+        let layer = (li % 2) as f64;
+        let phase = (li as f64) * 1.15;
+        let len = 0.28 + 0.04 * (frac * PI).sin() - layer * 0.02;
+        let y0 = 1.622 - layer * 0.012;
+        let (rx_k, _, rz_b) = head_skull_radii_at_y(y0);
+        let rx = rx_k + 0.008 + layer * 0.004;
+        let rz = rz_b + 0.008 + layer * 0.004;
+
+        let n_seg = 12_usize;
+        let mut centers = Vec::with_capacity(n_seg);
+        for k in 0..n_seg {
+            let t = (k as f64) / ((n_seg - 1) as f64);
+            let sw = (t * 2.6 * PI + phase).sin() * 0.009 * t;
+            let flare = 1.0 + 0.18 * t + layer * 0.04 * t;
+            let px = theta0.sin() * rx * flare + sw;
+            let py = y0 - len * t;
+            let mut pz = theta0.cos() * rz * (1.0 + 0.15 * t) + (t * 2.6 * PI + phase).cos() * 0.004 * t;
+            if py < 1.46 && pz > -0.105 {
+                pz = -0.105 - 0.005 * layer;
+            }
+            centers.push([px, py, pz]);
+        }
+        add_ribbon_tube(
+            &mut cage,
+            &centers,
+            0.016,
+            0.0032,
+            [theta0.sin(), 0.0, theta0.cos()],
+            0.08 + frac * 0.84,
+        );
+    }
+
+    finalize_submesh(
+        cage.into_attributed(),
+        &SubMeshSpec {
+            name: "hair_braid_and_locks",
+            material_id,
+            atlas_region: AtlasRegionId::HeadFace,
+            physics_role: PhysicsRole::HairCardOrBraid,
+            layer_id: 0,
+            sss_group_id: 7,
+            skin_hint: SkinRegionHint::HeadNeckCollar,
+            subdiv_levels,
+            sculpt: SculptRefinement::default(),
+        },
+        rig,
+        |p, _| if p[1] > 1.56 { 1.0 } else { 0.45 },
+        |_, _| false,
+    )
+}
+
+/// Adds a closed 4-sided volumetric ribbon tube along `centers` mapped inside `[0.05..0.65, 0.78..0.97]`.
+fn add_ribbon_tube(
+    cage: &mut CageBuilder,
+    centers: &[[f64; 3]],
+    half_width: f64,
+    half_thick: f64,
+    out_hint: [f64; 3],
+    u_loc: f64,
+) {
+    let n = centers.len();
+    if n < 2 {
+        return;
+    }
+    let mut rings: Vec<[usize; 4]> = Vec::with_capacity(n);
+    let mut uvs: Vec<[usize; 4]> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let p_prev = centers[i.saturating_sub(1)];
+        let p_next = centers[(i + 1).min(n - 1)];
+        let tang = [
+            p_next[0] - p_prev[0],
+            p_next[1] - p_prev[1],
+            p_next[2] - p_prev[2],
+        ];
+        let side = cross3_norm(out_hint, tang);
+        let norm = cross3_norm(tang, side);
+        let t_frac = (i as f64) / ((n - 1) as f64);
+        let taper = if t_frac > 0.85 {
+            1.0 - 0.60 * ((t_frac - 0.85) / 0.15)
+        } else {
+            1.0
+        };
+        let w = half_width * taper;
+        let th = half_thick * taper;
+
+        let c = centers[i];
+        let offsets = [
+            [side[0] * w, side[1] * w, side[2] * w],
+            [norm[0] * th, norm[1] * th, norm[2] * th],
+            [-side[0] * w, -side[1] * w, -side[2] * w],
+            [-norm[0] * th, -norm[1] * th, -norm[2] * th],
+        ];
+        let mut r_arr = [0_usize; 4];
+        let mut u_arr = [0_usize; 4];
+        for k in 0..4 {
+            r_arr[k] = cage.add_vertex([
+                c[0] + offsets[k][0],
+                c[1] + offsets[k][1],
+                c[2] + offsets[k][2],
+            ]);
+            let u_k = (u_loc + (k as f64 - 1.5) * 0.015).clamp(0.02, 0.98);
+            u_arr[k] = cage.add_uv(hair_chart_uv(u_k, 1.0 - t_frac));
+        }
+        rings.push(r_arr);
+        uvs.push(u_arr);
+    }
+
+    for s in 0..n - 1 {
+        for k in 0..4 {
+            let kn = (k + 1) % 4;
+            cage.add_quad(
+                [rings[s][k], rings[s][kn], rings[s + 1][kn], rings[s + 1][k]],
+                [uvs[s][k], uvs[s][kn], uvs[s + 1][kn], uvs[s + 1][k]],
+            );
+        }
+    }
+    cage.add_quad(
+        [rings[0][0], rings[0][3], rings[0][2], rings[0][1]],
+        [uvs[0][0], uvs[0][3], uvs[0][2], uvs[0][1]],
+    );
+    let l = n - 1;
+    cage.add_quad(
+        [rings[l][0], rings[l][1], rings[l][2], rings[l][3]],
+        [uvs[l][0], uvs[l][1], uvs[l][2], uvs[l][3]],
+    );
+}
+
+fn cross3_norm(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let c = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+    if len > 1e-8 {
+        [c[0] / len, c[1] / len, c[2] / len]
+    } else {
+        [1.0, 0.0, 0.0]
+    }
+}
+
+fn add_lash_tuft(
+    cage: &mut CageBuilder,
+    base: [f64; 3],
+    dir: [f64; 3],
+    len: f64,
+    half_width: f64,
+) {
+    let dl = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+        .sqrt()
+        .max(1e-9);
+    let d = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
+    let mid = [
+        base[0] + d[0] * len * 0.55,
+        base[1] + d[1] * len * 0.55,
+        base[2] + d[2] * len * 0.55,
+    ];
+    let tip = [
+        base[0] + d[0] * len,
+        base[1] + d[1] * len + len * 0.18,
+        base[2] + d[2] * len,
+    ];
+    let v0 = cage.add_vertex([base[0] - half_width, base[1], base[2]]);
+    let v1 = cage.add_vertex([base[0] + half_width, base[1], base[2]]);
+    let v2 = cage.add_vertex([mid[0] + half_width * 0.55, mid[1], mid[2]]);
+    let v3 = cage.add_vertex([mid[0] - half_width * 0.55, mid[1], mid[2]]);
+    let v4 = cage.add_vertex(tip);
+
+    let u0 = cage.add_uv([0.24, 0.56]);
+    let u1 = cage.add_uv([0.245, 0.56]);
+    let u2 = cage.add_uv([0.245, 0.565]);
+    let u3 = cage.add_uv([0.24, 0.565]);
+    let u4 = cage.add_uv([0.242, 0.57]);
+
+    cage.add_quad([v0, v1, v2, v3], [u0, u1, u2, u3]);
+    cage.add_tri([v3, v2, v4], [u3, u2, u4]);
+}

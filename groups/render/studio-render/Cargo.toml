@@ -1,0 +1,14 @@
+[package]
+name = "studio-render"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Memory-bounded tiled 32K turnaround studio renderer."
+
+[dependencies]
+mesh-kernel = { path = "../../../core/mesh-kernel" }
+path-tracer = { path = "../path-tracer" }
+png = "=0.17.16"
+scene = { path = "../../../core/scene" }
+
+[dev-dependencies]

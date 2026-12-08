@@ -12,5 +12,6 @@ pub mod predicates;
 pub mod remesh;
 pub mod split;
 pub mod subdiv;
+pub mod tangent;
 pub mod undo;
 pub mod vec3;

@@ -1,0 +1,14 @@
+[package]
+name = "soft-body"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Dynamic articulated character, soft-tissue, cloth, and hair physics solver (Node 3.2)."
+
+[dependencies]
+mesh-kernel = { path = "../../../core/mesh-kernel" }
+numerics = { path = "../../../core/numerics" }
+rigid-body = { path = "../rigid-body" }
+scene = { path = "../../../core/scene" }
+
+[dev-dependencies]

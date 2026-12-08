@@ -2,6 +2,7 @@
 //!
 //! The public modules are documentation-only placeholders for later work.
 
+pub mod character;
 pub mod format;
 pub mod gltf;
 pub mod gltf_write;

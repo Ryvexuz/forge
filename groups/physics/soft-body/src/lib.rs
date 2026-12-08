@@ -1,0 +1,16 @@
+#![forbid(unsafe_code)]
+
+//! Node 3.2: Dynamic articulated character, soft-tissue, cloth, and hair physics solver.
+
+pub mod cloth;
+pub mod collision;
+pub mod config;
+pub mod hair;
+pub mod math;
+pub mod multibody;
+pub mod solver;
+pub mod spatial_hash;
+pub mod tissue;
+
+pub use config::{PanelPhysicsStats, PhysicsReport, SoftBodyConfig, SoftBodyError};
+pub use solver::{compute_settled_hash, simulate_bundle, simulate_panel};

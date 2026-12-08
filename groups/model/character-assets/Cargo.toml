@@ -1,0 +1,15 @@
+[package]
+name = "character-assets"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Anatomical character, tailored garment, and braided/wavy hair asset generator."
+
+[dependencies]
+mesh-kernel = { path = "../../../core/mesh-kernel" }
+numerics = { path = "../../../core/numerics" }
+rigging-tools = { path = "../rigging-tools" }
+scene = { path = "../../../core/scene" }
+sculpt = { path = "../sculpting" }
+
+[dev-dependencies]

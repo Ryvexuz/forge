@@ -1,0 +1,1288 @@
+//! Memory-bounded tiled 32K turnaround studio renderer (`studio-render`).
+//!
+//! Adapts `scene::character::CharacterBundle` (`BSCHAR01`) into per-panel
+//! `path_tracer::studio::StudioScene` instances (building and freeing one `StudioBvh`
+//! at a time), renders `256x256` interior tiles with 16 px halo overlap and joint
+//! à-trous denoising into resumable `<tile_dir>/panel_<i>.rgb8` caches, and streams
+//! horizontal scanlines into `png::Encoder::stream_writer` with `< 64 MB` assembly RAM.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mesh_kernel::tangent::compute_corner_tangents;
+use mesh_kernel::vec3::Vec3 as MkVec3;
+use path_tracer::hair::{CompactHairSegment, HairBsdfParams};
+use path_tracer::material::PbrMaterial;
+use path_tracer::math::{Aabb, Vec3};
+use path_tracer::scene::Camera;
+use path_tracer::studio::{
+    AreaLightQuad, RichMaterial, StudioBackdrop, StudioScene, TileRenderParams, ToneMapOp,
+    render_tile_mt, tonemap_to_srgb_u8,
+};
+use path_tracer::studio_bvh::{CompactTriangle, StudioBvh, StudioBvhError};
+use path_tracer::texture::{Texture2D, TextureError, srgb_to_linear_f64};
+use scene::character::{
+    AreaLightSpec, CharacterBundle, CharacterError, MaterialKind, MaterialSpec, PanelSpec,
+    SettledPanelSnapshot, StudioLightingSpec, SubMesh,
+};
+
+pub const DEFAULT_TILE_SIZE: u32 = 256;
+pub const DEFAULT_HALO_PX: u32 = 16;
+const DONE_MAGIC: &[u8; 8] = b"BSTILE01";
+const DONE_HEADER_BYTES: usize = 56;
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub enum RenderError {
+    Character(CharacterError),
+    Texture(TextureError),
+    Bvh(StudioBvhError),
+    Io(std::io::Error),
+    Png(String),
+    InvalidConfig(String),
+    InvalidBundle(String),
+    ResumeCacheMismatch(String),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Character(e) => write!(f, "character bundle error: {e}"),
+            Self::Texture(e) => write!(f, "texture conversion error: {e}"),
+            Self::Bvh(e) => write!(f, "studio BVH error: {e}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Png(msg) => write!(f, "PNG encoding error: {msg}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid render configuration: {msg}"),
+            Self::InvalidBundle(msg) => write!(f, "invalid character bundle: {msg}"),
+            Self::ResumeCacheMismatch(msg) => write!(f, "resume cache mismatch: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+impl From<CharacterError> for RenderError {
+    fn from(err: CharacterError) -> Self {
+        Self::Character(err)
+    }
+}
+
+impl From<TextureError> for RenderError {
+    fn from(err: TextureError) -> Self {
+        Self::Texture(err)
+    }
+}
+
+impl From<StudioBvhError> for RenderError {
+    fn from(err: StudioBvhError) -> Self {
+        Self::Bvh(err)
+    }
+}
+
+impl From<std::io::Error> for RenderError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Optional 1:1 sub-rectangle crop in full-canvas `[0..width) x [0..height)` coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Scaled pixel rectangle occupied by a single turnaround panel inside the full output canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelLayout {
+    pub panel_index: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Full configuration for tiled turnaround rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StudioRenderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub spp: u32,
+    pub min_spp: u32,
+    pub variance_threshold: f64,
+    pub max_depth: u32,
+    pub sss_max_steps: u32,
+    pub tile_size: u32,
+    pub halo_px: u32,
+    pub denoise: bool,
+    pub tonemap: ToneMapOp,
+    pub seed: u64,
+    pub num_threads: usize,
+    /// Panel indices to render; empty means all panels in `bundle.turnaround.panels`.
+    pub panels: Vec<u32>,
+    /// Optional persistent directory for resumable `<tile_dir>/panel_<i>.{rgb8,done}` caches.
+    pub tile_dir: Option<PathBuf>,
+    pub resume: bool,
+    /// Optional 1:1 close-up crop in full-canvas `[0..width) x [0..height)` pixel coordinates.
+    pub crop: Option<CropRect>,
+}
+
+impl Default for StudioRenderConfig {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            spp: 32,
+            min_spp: 8,
+            variance_threshold: 0.0,
+            max_depth: 6,
+            sss_max_steps: 64,
+            tile_size: DEFAULT_TILE_SIZE,
+            halo_px: DEFAULT_HALO_PX,
+            denoise: true,
+            tonemap: ToneMapOp::KhronosPbrNeutral,
+            seed: 1,
+            num_threads: 0,
+            panels: Vec::new(),
+            tile_dir: None,
+            resume: false,
+            crop: None,
+        }
+    }
+}
+
+/// Summary statistics from a completed render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderStats {
+    pub out_width: u32,
+    pub out_height: u32,
+    pub panels_rendered: usize,
+    pub tiles_rendered: usize,
+    pub tiles_skipped_resume: usize,
+    pub peak_panel_bvh_bytes: usize,
+}
+
+/// Pre-decoded textures shared across all turnaround panels without duplication.
+#[derive(Debug, Clone)]
+pub struct SharedBundleAssets {
+    pub textures: Vec<Texture2D>,
+    pub texture_index_by_id: HashMap<String, usize>,
+}
+
+impl SharedBundleAssets {
+    /// Converts every `TextureAsset` in `bundle` to a `path_tracer::texture::Texture2D` once.
+    pub fn from_bundle(bundle: &CharacterBundle) -> Result<Self, RenderError> {
+        let mut textures = Vec::with_capacity(bundle.textures.len());
+        let mut texture_index_by_id = HashMap::with_capacity(bundle.textures.len());
+        for (idx, asset) in bundle.textures.iter().enumerate() {
+            let tex = Texture2D::from_raw(
+                asset.width,
+                asset.height,
+                asset.channels,
+                asset.is_srgb,
+                asset.data.clone(),
+            )?;
+            texture_index_by_id.insert(asset.id.clone(), idx);
+            textures.push(tex);
+        }
+        Ok(Self {
+            textures,
+            texture_index_by_id,
+        })
+    }
+}
+
+#[inline]
+fn tonemap_to_tag(op: ToneMapOp) -> u8 {
+    match op {
+        ToneMapOp::Linear => 0,
+        ToneMapOp::KhronosPbrNeutral => 1,
+        ToneMapOp::AcesFitted => 2,
+        ToneMapOp::AgxPunchy => 3,
+    }
+}
+
+#[inline]
+fn resolve_tex(map: &HashMap<String, usize>, id: &Option<String>) -> Option<usize> {
+    id.as_ref().and_then(|name| map.get(name).copied())
+}
+
+#[inline]
+fn clamp_unit_rgb(rgb: [f32; 3]) -> Vec3 {
+    Vec3::new(
+        f64::from(rgb[0]).clamp(0.0, 1.0),
+        f64::from(rgb[1]).clamp(0.0, 1.0),
+        f64::from(rgb[2]).clamp(0.0, 1.0),
+    )
+}
+
+#[inline]
+fn f0_specular_weight(ior: f64) -> f64 {
+    if !ior.is_finite() || ior <= 1.0 {
+        return 0.0;
+    }
+    let f0 = ((ior - 1.0) / (ior + 1.0)).powi(2);
+    (f0 / 0.04).clamp(0.0, 1.0)
+}
+
+/// Converts a `scene::character::MaterialSpec` into a `path_tracer::studio::RichMaterial`.
+#[must_use]
+pub fn convert_material(
+    spec: &MaterialSpec,
+    tex_map: &HashMap<String, usize>,
+    hair_override: Option<HairBsdfParams>,
+) -> RichMaterial {
+    let base_color = clamp_unit_rgb(spec.base_color_linear);
+    let metallic = f64::from(spec.metallic).clamp(0.0, 1.0);
+    let roughness = f64::from(spec.roughness).clamp(0.02, 1.0);
+    let ior = f64::from(spec.ior).max(1.0);
+
+    let albedo_tex = resolve_tex(tex_map, &spec.albedo_tex);
+    let normal_tex = resolve_tex(tex_map, &spec.normal_tex);
+    let roughness_tex = resolve_tex(tex_map, &spec.roughness_tex);
+    let sss_tex = resolve_tex(tex_map, &spec.sss_tex);
+    let alpha_tex = resolve_tex(tex_map, &spec.alpha_tex);
+
+    let mut mat = RichMaterial::from_pbr(PbrMaterial {
+        base_color,
+        metallic,
+        roughness,
+        specular_weight: 1.0,
+        emission: Vec3::ZERO,
+    });
+    mat.albedo_tex = albedo_tex;
+    mat.normal_tex = normal_tex;
+    mat.normal_strength = 1.0;
+    mat.roughness_tex = roughness_tex;
+    mat.sss_tex = sss_tex;
+    mat.alpha_tex = alpha_tex;
+    mat.ior = ior;
+
+    match spec.kind {
+        MaterialKind::SkinSss | MaterialKind::Lip => {
+            mat.sss_weight = f64::from(spec.sss_weight).clamp(0.0, 1.0);
+            mat.sss_radius_m = Vec3::new(
+                f64::from(spec.sss_radius_m[0]).max(0.0),
+                f64::from(spec.sss_radius_m[1]).max(0.0),
+                f64::from(spec.sss_radius_m[2]).max(0.0),
+            );
+            mat.sss_group_id = 1;
+            mat.coat_weight = f64::from(spec.coat_weight).clamp(0.0, 1.0);
+            mat.coat_roughness = f64::from(spec.coat_roughness).clamp(0.02, 1.0);
+            mat.coat_ior = ior.max(1.3);
+            mat.base.specular_weight = if ior > 1.0 { 1.0 } else { 0.0 };
+        }
+        MaterialKind::EyeCornea => {
+            mat.ior = if ior > 1.01 { ior } else { 1.376 };
+            mat.transmission = if spec.transmission > 0.0 {
+                f64::from(spec.transmission).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            mat.base.base_color = if base_color.max_component() < 1e-4 {
+                Vec3::ONE
+            } else {
+                base_color
+            };
+            mat.base.roughness = roughness.min(0.15);
+            mat.base.specular_weight = 1.0;
+            mat.coat_weight = f64::from(spec.coat_weight).clamp(0.0, 1.0);
+            mat.coat_roughness = f64::from(spec.coat_roughness).clamp(0.02, 1.0);
+            mat.coat_ior = mat.ior;
+        }
+        MaterialKind::EyeIris => {
+            mat.base.specular_weight = 0.5;
+        }
+        MaterialKind::Hair => {
+            let default_hp = HairBsdfParams {
+                longitudinal_roughness: roughness.clamp(0.05, 1.0),
+                azimuthal_roughness: (roughness * 1.15).clamp(0.05, 1.0),
+                ior: if ior > 1.01 { ior } else { 1.55 },
+                ..HairBsdfParams::default()
+            };
+            mat.hair_params = Some(hair_override.unwrap_or(default_hp));
+            mat.base.specular_weight = 0.6;
+        }
+        MaterialKind::Cloth => {
+            mat.sheen = f64::from(spec.sheen).clamp(0.0, 2.0);
+            mat.sheen_roughness = f64::from(spec.sheen_roughness).clamp(0.05, 1.0);
+            mat.sheen_color = base_color.lerp(Vec3::ONE, 0.65);
+            mat.base.specular_weight = if metallic > 0.5 {
+                1.0
+            } else {
+                f0_specular_weight(ior).clamp(0.25, 0.85)
+            };
+            mat.coat_weight = f64::from(spec.coat_weight).clamp(0.0, 1.0);
+            mat.coat_roughness = f64::from(spec.coat_roughness).clamp(0.02, 1.0);
+            mat.coat_ior = ior;
+        }
+        MaterialKind::Eyelash => {
+            mat.alpha_cutoff = 0.45;
+            mat.base.specular_weight = 0.35;
+            mat.base.roughness = roughness.clamp(0.15, 1.0);
+        }
+    }
+
+    mat
+}
+
+/// Converts `StudioLightingSpec` + per-panel `light_scale` into `AreaLightQuad`s and `StudioBackdrop`.
+#[must_use]
+pub fn convert_lighting(
+    lighting: &StudioLightingSpec,
+    light_scale: [f32; 3],
+) -> (Vec<AreaLightQuad>, StudioBackdrop) {
+    let scale = Vec3::new(
+        f64::from(light_scale[0]).max(0.0),
+        f64::from(light_scale[1]).max(0.0),
+        f64::from(light_scale[2]).max(0.0),
+    );
+    let lights = lighting
+        .area_lights
+        .iter()
+        .filter_map(|spec| convert_area_light(spec, scale))
+        .collect();
+
+    let dec = |c: [u8; 3]| -> Vec3 {
+        Vec3::new(
+            srgb_to_linear_f64(f64::from(c[0]) / 255.0),
+            srgb_to_linear_f64(f64::from(c[1]) / 255.0),
+            srgb_to_linear_f64(f64::from(c[2]) / 255.0),
+        )
+    };
+
+    let backdrop = StudioBackdrop {
+        top_color: dec(lighting.backdrop_top_srgb),
+        mid_color: dec(lighting.backdrop_mid_srgb),
+        bot_color: dec(lighting.backdrop_bot_srgb),
+        mid_y_frac: 0.5,
+        floor_bounce_color: Vec3::new(
+            f64::from(lighting.floor_bounce_linear[0]).max(0.0),
+            f64::from(lighting.floor_bounce_linear[1]).max(0.0),
+            f64::from(lighting.floor_bounce_linear[2]).max(0.0),
+        ),
+    };
+
+    (lights, backdrop)
+}
+
+fn convert_area_light(spec: &AreaLightSpec, scale: Vec3) -> Option<AreaLightQuad> {
+    let center = Vec3::new(
+        f64::from(spec.center[0]),
+        f64::from(spec.center[1]),
+        f64::from(spec.center[2]),
+    );
+    let u_dir = Vec3::new(
+        f64::from(spec.u_axis[0]),
+        f64::from(spec.u_axis[1]),
+        f64::from(spec.u_axis[2]),
+    )
+    .normalize_checked()?;
+    let v_dir = Vec3::new(
+        f64::from(spec.v_axis[0]),
+        f64::from(spec.v_axis[1]),
+        f64::from(spec.v_axis[2]),
+    )
+    .normalize_checked()?;
+    let hu = f64::from(spec.half_extents[0]).abs();
+    let hv = f64::from(spec.half_extents[1]).abs();
+    if hu <= 1e-6 || hv <= 1e-6 {
+        return None;
+    }
+    let edge_u = u_dir * (2.0 * hu);
+    let edge_v = v_dir * (2.0 * hv);
+    let corner = center - edge_u * 0.5 - edge_v * 0.5;
+    let emission = Vec3::new(
+        f64::from(spec.color_linear[0]).max(0.0) * f64::from(spec.intensity).max(0.0) * scale.x,
+        f64::from(spec.color_linear[1]).max(0.0) * f64::from(spec.intensity).max(0.0) * scale.y,
+        f64::from(spec.color_linear[2]).max(0.0) * f64::from(spec.intensity).max(0.0) * scale.z,
+    );
+    Some(AreaLightQuad::new(corner, edge_u, edge_v, emission, true))
+}
+
+fn validate_or_repair_submesh_tangents(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    tangents: &[[f32; 4]],
+    indices: &[[u32; 3]],
+) -> Option<Vec<[f32; 4]>> {
+    let needs_repair = tangents.len() != positions.len()
+        || tangents.iter().any(|t| {
+            let len2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+            !len2.is_finite() || len2 < 1e-8 || !t[3].is_finite() || (t[3].abs() - 1.0).abs() > 0.25
+        });
+    if !needs_repair {
+        return None;
+    }
+
+    let mk_pos: Vec<MkVec3> = positions
+        .iter()
+        .map(|p| MkVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])))
+        .collect();
+    let mk_nrm: Vec<MkVec3> = normals
+        .iter()
+        .map(|n| {
+            let v = MkVec3::new(f64::from(n[0]), f64::from(n[1]), f64::from(n[2]));
+            if v.length() > 1e-8 {
+                v.normalized()
+            } else {
+                MkVec3::new(0.0, 1.0, 0.0)
+            }
+        })
+        .collect();
+    let mk_uv: Vec<[f64; 2]> = uvs
+        .iter()
+        .map(|uv| [f64::from(uv[0]), f64::from(uv[1])])
+        .collect();
+    let mk_idx: Vec<[usize; 3]> = indices
+        .iter()
+        .map(|&[a, b, c]| [a as usize, b as usize, c as usize])
+        .collect();
+
+    if let Ok(corners) = compute_corner_tangents(&mk_pos, &mk_nrm, &mk_uv, &mk_idx) {
+        return Some(
+            corners
+                .into_iter()
+                .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32])
+                .collect(),
+        );
+    }
+    None
+}
+
+#[inline]
+fn normalize_or_fallback(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len2 = f64::from(v[0]).powi(2) + f64::from(v[1]).powi(2) + f64::from(v[2]).powi(2);
+    if len2.is_finite() && len2 >= 1e-16 {
+        let inv = (1.0 / len2.sqrt()) as f32;
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+fn append_submesh_triangles(
+    sub: &SubMesh,
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    tangents: &[[f32; 4]],
+    out: &mut Vec<CompactTriangle>,
+) {
+    let corner_tangents =
+        validate_or_repair_submesh_tangents(positions, normals, &sub.uvs, tangents, &sub.indices);
+    out.reserve(sub.indices.len());
+
+    for (tri_i, &[ia, ib, ic]) in sub.indices.iter().enumerate() {
+        let i0 = ia as usize;
+        let i1 = ib as usize;
+        let i2 = ic as usize;
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+
+        let e1 = Vec3::new(
+            f64::from(p1[0]) - f64::from(p0[0]),
+            f64::from(p1[1]) - f64::from(p0[1]),
+            f64::from(p1[2]) - f64::from(p0[2]),
+        );
+        let e2 = Vec3::new(
+            f64::from(p2[0]) - f64::from(p0[0]),
+            f64::from(p2[1]) - f64::from(p0[1]),
+            f64::from(p2[2]) - f64::from(p0[2]),
+        );
+        let Some(face_n) = e1.cross(e2).normalize_checked() else {
+            continue;
+        };
+        let area = 0.5 * e1.cross(e2).length();
+        if !area.is_finite() || area <= 1e-17 {
+            continue;
+        }
+        let fn32 = [face_n.x as f32, face_n.y as f32, face_n.z as f32];
+
+        let n0 = normalize_or_fallback(normals[i0], fn32);
+        let n1 = normalize_or_fallback(normals[i1], fn32);
+        let n2 = normalize_or_fallback(normals[i2], fn32);
+
+        let tri_t = if let Some(ref ct) = corner_tangents {
+            [ct[tri_i * 3], ct[tri_i * 3 + 1], ct[tri_i * 3 + 2]]
+        } else {
+            [tangents[i0], tangents[i1], tangents[i2]]
+        };
+
+        out.push(CompactTriangle {
+            v: [p0, p1, p2],
+            n: [n0, n1, n2],
+            uv: [sub.uvs[i0], sub.uvs[i1], sub.uvs[i2]],
+            tangent: tri_t,
+            material_id: sub.material_id,
+            sss_group_id: sub.sss_group_id,
+        });
+    }
+}
+
+#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+struct HairVariantKey {
+    base_mat_id: u32,
+    melanin_q: u16,
+    pheomelanin_q: u16,
+    roughness_q: u16,
+}
+
+fn build_panel_materials_and_hair(
+    bundle: &CharacterBundle,
+    shared: &SharedBundleAssets,
+    snapshot: Option<&SettledPanelSnapshot>,
+) -> (Vec<RichMaterial>, Vec<CompactHairSegment>) {
+    let mut materials: Vec<RichMaterial> = bundle
+        .materials
+        .iter()
+        .map(|spec| convert_material(spec, &shared.texture_index_by_id, None))
+        .collect();
+
+    // Update base hair material hair_params from the first matching strand if available.
+    for (mat_idx, spec) in bundle.materials.iter().enumerate() {
+        if spec.kind == MaterialKind::Hair
+            && let Some(first_strand) = bundle
+                .hair
+                .strands
+                .iter()
+                .find(|s| s.material_id == mat_idx as u32)
+        {
+            let r = f64::from(first_strand.roughness).clamp(0.05, 1.0);
+            let hp = HairBsdfParams {
+                melanin: f64::from(first_strand.melanin).clamp(0.0, 2.0),
+                pheomelanin: f64::from(first_strand.pheomelanin).clamp(0.0, 2.0),
+                longitudinal_roughness: r,
+                azimuthal_roughness: (r * 1.15).clamp(0.05, 1.0),
+                ior: if spec.ior > 1.01 {
+                    f64::from(spec.ior)
+                } else {
+                    1.55
+                },
+                ..HairBsdfParams::default()
+            };
+            materials[mat_idx].hair_params = Some(hp);
+        }
+    }
+
+    let mut variant_map: HashMap<HairVariantKey, u32> = HashMap::new();
+    let total_segs: usize = bundle
+        .hair
+        .strands
+        .iter()
+        .map(|s| s.points.len().saturating_sub(1))
+        .sum();
+    let mut hair_segments = Vec::with_capacity(total_segs);
+
+    for (strand_idx, strand) in bundle.hair.strands.iter().enumerate() {
+        let pts = match snapshot {
+            Some(snap) => &snap.strand_points[strand_idx],
+            None => &strand.points,
+        };
+        if pts.len() < 2 {
+            continue;
+        }
+
+        let base_mat_id = strand.material_id;
+        let base_spec = &bundle.materials[base_mat_id as usize];
+        let key = HairVariantKey {
+            base_mat_id,
+            melanin_q: (strand.melanin.clamp(0.0, 2.0) * 200.0).round() as u16,
+            pheomelanin_q: (strand.pheomelanin.clamp(0.0, 2.0) * 200.0).round() as u16,
+            roughness_q: (strand.roughness.clamp(0.04, 1.0) * 200.0).round() as u16,
+        };
+        let resolved_mat_id = *variant_map.entry(key).or_insert_with(|| {
+            let hp = HairBsdfParams {
+                melanin: f64::from(strand.melanin).clamp(0.0, 2.0),
+                pheomelanin: f64::from(strand.pheomelanin).clamp(0.0, 2.0),
+                longitudinal_roughness: f64::from(strand.roughness).clamp(0.05, 1.0),
+                azimuthal_roughness: (f64::from(strand.roughness) * 1.15).clamp(0.05, 1.0),
+                ior: if base_spec.ior > 1.01 {
+                    f64::from(base_spec.ior)
+                } else {
+                    1.55
+                },
+                ..HairBsdfParams::default()
+            };
+            if materials[base_mat_id as usize].hair_params == Some(hp) {
+                base_mat_id
+            } else {
+                let mut cloned = materials[base_mat_id as usize];
+                cloned.hair_params = Some(hp);
+                let new_id = materials.len() as u32;
+                materials.push(cloned);
+                new_id
+            }
+        });
+
+        for k in 0..(pts.len() - 1) {
+            let p0 = pts[k];
+            let p1 = pts[k + 1];
+            let r0 = strand.radii[k];
+            let r1 = strand.radii[k + 1];
+            if !p0.iter().all(|v| v.is_finite())
+                || !p1.iter().all(|v| v.is_finite())
+                || !r0.is_finite()
+                || !r1.is_finite()
+                || r0 < 0.0
+                || r1 < 0.0
+                || (r0 == 0.0 && r1 == 0.0)
+            {
+                continue;
+            }
+            hair_segments.push(CompactHairSegment {
+                p0,
+                r0,
+                p1,
+                r1,
+                u0: strand.uvs[k][0],
+                u1: strand.uvs[k + 1][0],
+                strand_id: strand_idx as u32,
+                material_id: resolved_mat_id,
+            });
+        }
+    }
+
+    (materials, hair_segments)
+}
+
+/// Builds a self-contained `StudioScene` (and per-panel `StudioBvh`) for one turnaround panel.
+///
+/// Extracts geometry from `bundle.settled_panels` matching `panel.panel_index`, or falls back
+/// to `bundle.submeshes`/`bundle.hair` when `bundle.settled_panels` is empty.
+pub fn build_panel_scene(
+    bundle: &CharacterBundle,
+    shared: &SharedBundleAssets,
+    panel: &PanelSpec,
+) -> Result<StudioScene, RenderError> {
+    let snapshot = if bundle.settled_panels.is_empty() {
+        None
+    } else {
+        let snap = bundle
+            .settled_panels
+            .iter()
+            .find(|s| s.panel_index == panel.panel_index)
+            .ok_or_else(|| {
+                RenderError::InvalidBundle(format!(
+                    "settled_panels is non-empty but missing snapshot for panel_index {}",
+                    panel.panel_index
+                ))
+            })?;
+        Some(snap)
+    };
+
+    let total_tris: usize = bundle.submeshes.iter().map(|s| s.indices.len()).sum();
+    let mut triangles = Vec::with_capacity(total_tris);
+    for (si, sub) in bundle.submeshes.iter().enumerate() {
+        let (pos, nrm, tang) = match snapshot {
+            Some(snap) => (
+                snap.submesh_positions[si].as_slice(),
+                snap.submesh_normals[si].as_slice(),
+                snap.submesh_tangents[si].as_slice(),
+            ),
+            None => (
+                sub.positions.as_slice(),
+                sub.normals.as_slice(),
+                sub.tangents.as_slice(),
+            ),
+        };
+        append_submesh_triangles(sub, pos, nrm, tang, &mut triangles);
+    }
+
+    let (materials, hair_segments) = build_panel_materials_and_hair(bundle, shared, snapshot);
+    let bvh = StudioBvh::build(triangles, hair_segments, 1e4)?;
+    let character_aabb: Aabb = bvh.bounds();
+
+    let camera = Camera {
+        eye: Vec3::new(panel.camera.eye[0], panel.camera.eye[1], panel.camera.eye[2]),
+        look_at: Vec3::new(
+            panel.camera.target[0],
+            panel.camera.target[1],
+            panel.camera.target[2],
+        ),
+        up: Vec3::new(panel.camera.up[0], panel.camera.up[1], panel.camera.up[2]),
+        fov_y_deg: panel.camera.fov_y_deg,
+    };
+
+    let (lights, backdrop) = convert_lighting(&bundle.turnaround.lighting, panel.light_scale);
+
+    Ok(StudioScene {
+        camera,
+        bvh,
+        materials,
+        textures: shared.textures.clone(),
+        lights,
+        backdrop,
+        character_aabb: Some(character_aabb),
+        lights_visible_to_camera: false,
+    })
+}
+
+/// Computes scaled panel rectangles across `[0..width) x [0..height)` from `TurnaroundRig`.
+pub fn compute_panel_layouts(
+    bundle: &CharacterBundle,
+    width: u32,
+    height: u32,
+) -> Result<Vec<PanelLayout>, RenderError> {
+    if width == 0 || height == 0 {
+        return Err(RenderError::InvalidConfig(
+            "output width and height must be > 0".into(),
+        ));
+    }
+    let panels = &bundle.turnaround.panels;
+    if panels.is_empty() {
+        return Err(RenderError::InvalidBundle(
+            "TurnaroundRig contains zero panels".into(),
+        ));
+    }
+
+    let mut max_rx = 0_u32;
+    let mut max_ry = 0_u32;
+    let all_nonzero = panels.iter().all(|p| p.viewport_px[2] > 0 && p.viewport_px[3] > 0);
+    if all_nonzero {
+        for p in panels {
+            max_rx = max_rx.max(p.viewport_px[0].saturating_add(p.viewport_px[2]));
+            max_ry = max_ry.max(p.viewport_px[1].saturating_add(p.viewport_px[3]));
+        }
+    }
+
+    let mut layouts = Vec::with_capacity(panels.len());
+    if all_nonzero && max_rx > 0 && max_ry > 0 {
+        for p in panels {
+            let [vx, vy, vw, vh] = p.viewport_px;
+            let x0 = ((u64::from(vx) * u64::from(width)) / u64::from(max_rx)) as u32;
+            let x1 = ((u64::from(vx + vw) * u64::from(width)) / u64::from(max_rx)) as u32;
+            let y0 = ((u64::from(vy) * u64::from(height)) / u64::from(max_ry)) as u32;
+            let y1 = ((u64::from(vy + vh) * u64::from(height)) / u64::from(max_ry)) as u32;
+            layouts.push(PanelLayout {
+                panel_index: p.panel_index,
+                x: x0,
+                y: y0,
+                width: x1.saturating_sub(x0),
+                height: y1.saturating_sub(y0),
+            });
+        }
+    } else {
+        let n = panels.len() as u64;
+        for (i, p) in panels.iter().enumerate() {
+            let idx = i as u64;
+            let x0 = ((idx * u64::from(width)) / n) as u32;
+            let x1 = (((idx + 1) * u64::from(width)) / n) as u32;
+            layouts.push(PanelLayout {
+                panel_index: p.panel_index,
+                x: x0,
+                y: 0,
+                width: x1.saturating_sub(x0),
+                height,
+            });
+        }
+    }
+
+    Ok(layouts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DoneHeader {
+    panel_w: u32,
+    panel_h: u32,
+    local_x0: u32,
+    local_y0: u32,
+    local_w: u32,
+    local_h: u32,
+    tile_size: u32,
+    spp: u32,
+    denoise: u8,
+    tonemap: u8,
+    seed: u64,
+    num_tiles: u32,
+}
+
+impl DoneHeader {
+    fn encode(&self) -> [u8; DONE_HEADER_BYTES] {
+        let mut buf = [0_u8; DONE_HEADER_BYTES];
+        buf[0..8].copy_from_slice(DONE_MAGIC);
+        buf[8..12].copy_from_slice(&self.panel_w.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.panel_h.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.local_x0.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.local_y0.to_le_bytes());
+        buf[24..28].copy_from_slice(&self.local_w.to_le_bytes());
+        buf[28..32].copy_from_slice(&self.local_h.to_le_bytes());
+        buf[32..36].copy_from_slice(&self.tile_size.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.spp.to_le_bytes());
+        buf[40] = self.denoise;
+        buf[41] = self.tonemap;
+        buf[44..52].copy_from_slice(&self.seed.to_le_bytes());
+        buf[52..56].copy_from_slice(&self.num_tiles.to_le_bytes());
+        buf
+    }
+
+    fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < DONE_HEADER_BYTES || &buf[0..8] != DONE_MAGIC {
+            return None;
+        }
+        Some(Self {
+            panel_w: u32::from_le_bytes(buf[8..12].try_into().ok()?),
+            panel_h: u32::from_le_bytes(buf[12..16].try_into().ok()?),
+            local_x0: u32::from_le_bytes(buf[16..20].try_into().ok()?),
+            local_y0: u32::from_le_bytes(buf[20..24].try_into().ok()?),
+            local_w: u32::from_le_bytes(buf[24..28].try_into().ok()?),
+            local_h: u32::from_le_bytes(buf[28..32].try_into().ok()?),
+            tile_size: u32::from_le_bytes(buf[32..36].try_into().ok()?),
+            spp: u32::from_le_bytes(buf[36..40].try_into().ok()?),
+            denoise: buf[40],
+            tonemap: buf[41],
+            seed: u64::from_le_bytes(buf[44..52].try_into().ok()?),
+            num_tiles: u32::from_le_bytes(buf[52..56].try_into().ok()?),
+        })
+    }
+}
+
+struct DoneBitmask {
+    header: DoneHeader,
+    bits: Vec<u8>,
+}
+
+impl DoneBitmask {
+    fn new(header: DoneHeader) -> Self {
+        let len = (header.num_tiles as usize).div_ceil(8);
+        Self {
+            header,
+            bits: vec![0_u8; len],
+        }
+    }
+
+    fn load_matching(path: &Path, expected: DoneHeader) -> Result<Option<Self>, RenderError> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path)?;
+        let Some(found) = DoneHeader::decode(&bytes) else {
+            return Err(RenderError::ResumeCacheMismatch(format!(
+                "corrupt or unrecognized checkpoint header in {}",
+                path.display()
+            )));
+        };
+        if found != expected {
+            return Err(RenderError::ResumeCacheMismatch(format!(
+                "checkpoint parameters in {} do not match current render config",
+                path.display()
+            )));
+        }
+        let expected_bits = (expected.num_tiles as usize).div_ceil(8);
+        if bytes.len() != DONE_HEADER_BYTES + expected_bits {
+            return Err(RenderError::ResumeCacheMismatch(format!(
+                "checkpoint bitmask length mismatch in {}",
+                path.display()
+            )));
+        }
+        Ok(Some(Self {
+            header: found,
+            bits: bytes[DONE_HEADER_BYTES..].to_vec(),
+        }))
+    }
+
+    #[inline]
+    fn is_done(&self, tile_idx: usize) -> bool {
+        (self.bits[tile_idx / 8] & (1 << (tile_idx % 8))) != 0
+    }
+
+    #[inline]
+    fn mark_done(&mut self, tile_idx: usize) {
+        self.bits[tile_idx / 8] |= 1 << (tile_idx % 8);
+    }
+
+    fn save(&self, path: &Path) -> Result<(), RenderError> {
+        let mut payload = Vec::with_capacity(DONE_HEADER_BYTES + self.bits.len());
+        payload.extend_from_slice(&self.header.encode());
+        payload.extend_from_slice(&self.bits);
+        fs::write(path, payload)?;
+        Ok(())
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl TempDirGuard {
+    fn create_temp() -> Result<Self, RenderError> {
+        let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("broadsword_studio_render_{pid}_{id}"));
+        fs::create_dir_all(&path)?;
+        Ok(Self {
+            path,
+            cleanup: true,
+        })
+    }
+
+    fn persistent(path: &Path) -> Result<Self, RenderError> {
+        fs::create_dir_all(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            cleanup: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+struct PanelIntersection {
+    panel_index: u32,
+    panel_w: u32,
+    panel_h: u32,
+    local_x0: u32,
+    local_y0: u32,
+    local_w: u32,
+    local_h: u32,
+    out_x0: u32,
+    out_y0: u32,
+}
+
+/// Renders the requested turnaround panels (or crop) from `bundle` to an RGB8 PNG at `out_path`
+/// using panel-by-panel BVH construction, `256x256` halo-overlapped tiled rendering, resumable
+/// `.rgb8` + `.done` caches, and streaming scanline PNG encoding (`< 64 MB` assembly RAM).
+pub fn render_turnaround_to_png(
+    bundle: &CharacterBundle,
+    out_path: &Path,
+    config: &StudioRenderConfig,
+) -> Result<RenderStats, RenderError> {
+    bundle.validate()?;
+    if config.spp == 0 {
+        return Err(RenderError::InvalidConfig("spp must be > 0".into()));
+    }
+    if config.tile_size == 0 {
+        return Err(RenderError::InvalidConfig("tile_size must be > 0".into()));
+    }
+
+    let layouts = compute_panel_layouts(bundle, config.width, config.height)?;
+    let target = match config.crop {
+        Some(c) => {
+            if c.width == 0 || c.height == 0 {
+                return Err(RenderError::InvalidConfig(
+                    "crop width and height must be > 0".into(),
+                ));
+            }
+            if c.x.saturating_add(c.width) > config.width
+                || c.y.saturating_add(c.height) > config.height
+            {
+                return Err(RenderError::InvalidConfig(format!(
+                    "crop {}x{}+{}+{} exceeds canvas {}x{}",
+                    c.width, c.height, c.x, c.y, config.width, config.height
+                )));
+            }
+            c
+        }
+        None => CropRect {
+            x: 0,
+            y: 0,
+            width: config.width,
+            height: config.height,
+        },
+    };
+
+    let selected_set: Vec<u32> = if config.panels.is_empty() {
+        bundle.turnaround.panels.iter().map(|p| p.panel_index).collect()
+    } else {
+        for &pi in &config.panels {
+            if !bundle.turnaround.panels.iter().any(|p| p.panel_index == pi) {
+                return Err(RenderError::InvalidConfig(format!(
+                    "requested panel index {pi} not found in TurnaroundRig"
+                )));
+            }
+        }
+        config.panels.clone()
+    };
+
+    let tile_dir_guard = match &config.tile_dir {
+        Some(dir) => TempDirGuard::persistent(dir)?,
+        None => TempDirGuard::create_temp()?,
+    };
+    let tile_dir = tile_dir_guard.path();
+
+    let shared = SharedBundleAssets::from_bundle(bundle)?;
+    let exposure = 2.0_f64.powf(f64::from(bundle.turnaround.lighting.exposure_ev));
+    let mut intersections = Vec::new();
+    let mut panels_rendered = 0_usize;
+    let mut tiles_rendered = 0_usize;
+    let mut tiles_skipped_resume = 0_usize;
+    let mut peak_panel_bvh_bytes = 0_usize;
+
+    for layout in &layouts {
+        let ix0 = layout.x.max(target.x);
+        let iy0 = layout.y.max(target.y);
+        let ix1 = layout
+            .x
+            .saturating_add(layout.width)
+            .min(target.x.saturating_add(target.width));
+        let iy1 = layout
+            .y
+            .saturating_add(layout.height)
+            .min(target.y.saturating_add(target.height));
+        if ix0 >= ix1 || iy0 >= iy1 {
+            continue;
+        }
+
+        let inter = PanelIntersection {
+            panel_index: layout.panel_index,
+            panel_w: layout.width,
+            panel_h: layout.height,
+            local_x0: ix0 - layout.x,
+            local_y0: iy0 - layout.y,
+            local_w: ix1 - ix0,
+            local_h: iy1 - iy0,
+            out_x0: ix0 - target.x,
+            out_y0: iy0 - target.y,
+        };
+
+        let rgb8_path = tile_dir.join(format!("panel_{}.rgb8", inter.panel_index));
+        let done_path = tile_dir.join(format!("panel_{}.done", inter.panel_index));
+
+        if selected_set.contains(&inter.panel_index) {
+            let panel_spec = bundle
+                .turnaround
+                .panels
+                .iter()
+                .find(|p| p.panel_index == inter.panel_index)
+                .ok_or_else(|| {
+                    RenderError::InvalidBundle(format!("missing PanelSpec {}", inter.panel_index))
+                })?;
+
+            let tiles_x = inter.local_w.div_ceil(config.tile_size);
+            let tiles_y = inter.local_h.div_ceil(config.tile_size);
+            let num_tiles = tiles_x * tiles_y;
+            let panel_seed = config
+                .seed
+                .wrapping_add(u64::from(inter.panel_index).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
+            let expected_header = DoneHeader {
+                panel_w: inter.panel_w,
+                panel_h: inter.panel_h,
+                local_x0: inter.local_x0,
+                local_y0: inter.local_y0,
+                local_w: inter.local_w,
+                local_h: inter.local_h,
+                tile_size: config.tile_size,
+                spp: config.spp,
+                denoise: u8::from(config.denoise),
+                tonemap: tonemap_to_tag(config.tonemap),
+                seed: panel_seed,
+                num_tiles,
+            };
+
+            let mut bitmask = if config.resume && done_path.exists() && rgb8_path.exists() {
+                DoneBitmask::load_matching(&done_path, expected_header)?
+                    .unwrap_or_else(|| DoneBitmask::new(expected_header))
+            } else {
+                DoneBitmask::new(expected_header)
+            };
+
+            let all_cached = (0..num_tiles as usize).all(|ti| bitmask.is_done(ti));
+            let expected_rgb_bytes =
+                u64::from(inter.local_w) * u64::from(inter.local_h) * 3_u64;
+
+            if !all_cached {
+                let mut rgb_file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&rgb8_path)?;
+                if rgb_file.metadata()?.len() != expected_rgb_bytes {
+                    rgb_file.set_len(expected_rgb_bytes)?;
+                }
+
+                // Scoped per-panel scene + BVH: previous panel's BVH is freed before building next.
+                let scene = build_panel_scene(bundle, &shared, panel_spec)?;
+                peak_panel_bvh_bytes = peak_panel_bvh_bytes.max(scene.bvh.memory_bytes());
+                panels_rendered += 1;
+
+                let mut tile_rgb_row = vec![0_u8; (config.tile_size as usize) * 3];
+
+                for ty_i in 0..tiles_y {
+                    for tx_i in 0..tiles_x {
+                        let tile_idx = (ty_i * tiles_x + tx_i) as usize;
+                        if config.resume && bitmask.is_done(tile_idx) {
+                            tiles_skipped_resume += 1;
+                            continue;
+                        }
+
+                        let rel_x = tx_i * config.tile_size;
+                        let rel_y = ty_i * config.tile_size;
+                        let tw = config.tile_size.min(inter.local_w - rel_x);
+                        let th = config.tile_size.min(inter.local_h - rel_y);
+
+                        let tile_params = TileRenderParams {
+                            full_width: inter.panel_w,
+                            full_height: inter.panel_h,
+                            tile_x: inter.local_x0 + rel_x,
+                            tile_y: inter.local_y0 + rel_y,
+                            tile_w: tw,
+                            tile_h: th,
+                            halo_px: if config.denoise { config.halo_px } else { 0 },
+                            spp: config.spp,
+                            min_spp: config.min_spp.clamp(1, config.spp),
+                            variance_threshold: config.variance_threshold,
+                            max_depth: config.max_depth,
+                            sss_max_steps: config.sss_max_steps,
+                            seed: panel_seed,
+                            num_threads: config.num_threads,
+                            denoise: config.denoise,
+                            ..TileRenderParams::default()
+                        };
+
+                        let tile_out = render_tile_mt(&scene, tile_params);
+                        let tw_u = tw as usize;
+                        let th_u = th as usize;
+                        let row_bytes = tw_u * 3;
+
+                        for row in 0..th_u {
+                            let src_off = row * tw_u;
+                            for col in 0..tw_u {
+                                let rad = tile_out.radiance[src_off + col];
+                                let px = tonemap_to_srgb_u8(
+                                    Vec3::new(
+                                        f64::from(rad[0]),
+                                        f64::from(rad[1]),
+                                        f64::from(rad[2]),
+                                    ),
+                                    exposure,
+                                    config.tonemap,
+                                );
+                                let dst = col * 3;
+                                tile_rgb_row[dst] = px[0];
+                                tile_rgb_row[dst + 1] = px[1];
+                                tile_rgb_row[dst + 2] = px[2];
+                            }
+                            let file_off = (u64::from(rel_y + row as u32) * u64::from(inter.local_w)
+                                + u64::from(rel_x))
+                                * 3;
+                            rgb_file.seek(SeekFrom::Start(file_off))?;
+                            rgb_file.write_all(&tile_rgb_row[..row_bytes])?;
+                        }
+                        rgb_file.flush()?;
+                        bitmask.mark_done(tile_idx);
+                        bitmask.save(&done_path)?;
+                        tiles_rendered += 1;
+                    }
+                }
+            } else {
+                tiles_skipped_resume += num_tiles as usize;
+            }
+        }
+
+        intersections.push(inter);
+    }
+
+    stream_assemble_png(
+        out_path,
+        target.width,
+        target.height,
+        tile_dir,
+        &intersections,
+    )?;
+
+    Ok(RenderStats {
+        out_width: target.width,
+        out_height: target.height,
+        panels_rendered,
+        tiles_rendered,
+        tiles_skipped_resume,
+        peak_panel_bvh_bytes,
+    })
+}
+
+/// Streams horizontal scanlines across panel `.rgb8` strip caches directly into `png::Encoder`.
+/// Memory footprint stays well under 64 MB even at 32768x18432.
+fn stream_assemble_png(
+    out_path: &Path,
+    out_width: u32,
+    out_height: u32,
+    tile_dir: &Path,
+    intersections: &[PanelIntersection],
+) -> Result<(), RenderError> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    struct StripReader {
+        inter_idx: usize,
+        file: File,
+        row_buf: Vec<u8>,
+    }
+
+    let mut readers: Vec<StripReader> = Vec::with_capacity(intersections.len());
+    for (idx, inter) in intersections.iter().enumerate() {
+        let rgb8_path = tile_dir.join(format!("panel_{}.rgb8", inter.panel_index));
+        if rgb8_path.exists() {
+            let expected_bytes = u64::from(inter.local_w) * u64::from(inter.local_h) * 3_u64;
+            let file = File::open(&rgb8_path)?;
+            if file.metadata()?.len() >= expected_bytes {
+                readers.push(StripReader {
+                    inter_idx: idx,
+                    file,
+                    row_buf: vec![0_u8; (inter.local_w as usize) * 3],
+                });
+            }
+        }
+    }
+
+    let out_file = File::create(out_path)?;
+    let buf_writer = BufWriter::with_capacity(1024 * 1024, out_file);
+    let mut encoder = png::Encoder::new(buf_writer, out_width, out_height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| RenderError::Png(e.to_string()))?;
+    {
+        let mut stream_writer = writer
+            .stream_writer_with_size(1024 * 1024)
+            .map_err(|e| RenderError::Png(e.to_string()))?;
+
+        let mut scanline = vec![0_u8; (out_width as usize) * 3];
+        for y in 0..out_height {
+            scanline.fill(0);
+            for sr in &mut readers {
+                let inter = &intersections[sr.inter_idx];
+                if y >= inter.out_y0 && y < inter.out_y0 + inter.local_h {
+                    let local_y = y - inter.out_y0;
+                    let file_off = u64::from(local_y) * u64::from(inter.local_w) * 3_u64;
+                    sr.file.seek(SeekFrom::Start(file_off))?;
+                    sr.file.read_exact(&mut sr.row_buf)?;
+                    let dst_off = (inter.out_x0 as usize) * 3;
+                    scanline[dst_off..dst_off + sr.row_buf.len()].copy_from_slice(&sr.row_buf);
+                }
+            }
+            stream_writer.write_all(&scanline)?;
+        }
+        stream_writer
+            .finish()
+            .map_err(|e| RenderError::Png(e.to_string()))?;
+    }
+    writer
+        .finish()
+        .map_err(|e| RenderError::Png(e.to_string()))?;
+
+    Ok(())
+}

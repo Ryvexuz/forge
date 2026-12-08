@@ -6,5 +6,6 @@ publish = false
 description = "Mesh-space PBR texture painting, layered wear authoring, and high-to-low tangent/auxiliary baking (Node 3.8)."
 
 [dependencies]
+scene = { path = "../../../core/scene" }
 
 [dev-dependencies]
