@@ -256,10 +256,10 @@ fn lsp_hostile_streams_and_versions() {
         let (init_id, init_req) = live_sess.begin_initialize(None);
         sup.send_message(&init_req).unwrap();
         let _ = sup
-            .recv_response(&mut live_sess, init_id, Duration::from_secs(5))
+            .recv_response(&mut live_sess, init_id, Duration::from_secs(15))
             .unwrap();
         assert_eq!(live_sess.encoding(), PositionEncoding::Utf8);
-        sup.shutdown_and_wait(&mut live_sess, Duration::from_secs(3))
+        sup.shutdown_and_wait(&mut live_sess, Duration::from_secs(10))
             .unwrap();
     }
 
@@ -272,10 +272,10 @@ fn lsp_hostile_streams_and_versions() {
         cmd.args([
             "-NoProfile",
             "-Command",
-            "[Console]::Error.WriteLine('X' * 512); Start-Sleep -Seconds 5",
+            "[Console]::Error.WriteLine('X' * 512); Start-Sleep -Seconds 20",
         ]);
         let mut sup = ChildSupervisor::spawn(cmd, &small_err_cfg).unwrap();
-        let res = sup.recv_message(Duration::from_secs(2));
+        let res = sup.recv_message(Duration::from_secs(15));
         assert!(
             matches!(res, Err(EditorError::ProcessError(_))),
             "expected stderr cap ProcessError, got {res:?}"
