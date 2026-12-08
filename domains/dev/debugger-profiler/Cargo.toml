@@ -6,5 +6,6 @@ publish = false
 description = "Content-Length DAP router, dual Rust-source and LL-bytecode debug targets, stack profiler, and SVG flame graph generator (Node 3.25)."
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]

@@ -1,12 +1,19 @@
 //! Broadsword Debugger & Profiler (`groups/dev/debugger-profiler`, Node 3.25).
 
 pub mod dap;
+pub mod lldb_dap;
 pub mod profiler;
 pub mod targets;
 
 pub use dap::{
-    DapEvent, DapRequest, DapResponse, decode_dap_frame, encode_dap_frame, format_dap_event,
-    format_dap_response, parse_dap_request_json,
+    DapEvent, DapRequest, DapResponse, JsonValue, decode_dap_frame, encode_dap_frame,
+    format_dap_event, format_dap_response, parse_dap_request_json, parse_json, read_dap_frame,
+};
+pub use lldb_dap::{
+    DapBreakpoint, DapExitedBody, DapInitializeCapabilities, DapScope, DapSource, DapStackFrame,
+    DapStoppedBody, DapThread, DapVariable, LldbDapClient, LldbDapError, LldbDapEvent,
+    clang_executable, lldb_dap_executable, query_lldb_dap_version, resolve_lldb_dap_dir,
+    resolve_lldb_dap_dir_from,
 };
 pub use profiler::{FrameStats, StackProfiler};
 pub use targets::{
