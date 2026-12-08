@@ -3,8 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// Exports a parametric box/bracket solid with fillet metadata as ISO-10303-21 STEP AP214 ASCII text.
-pub fn export_parametric_step_ap214(
+fn validate_parametric_part(
     part_name: &str,
     dims_m: [f32; 3],
     fillet_r_m: f32,
@@ -30,6 +29,16 @@ pub fn export_parametric_step_ap214(
             "fillet_r_m ({fillet_r_m}) too large for minimum dimension ({min_dim})"
         ));
     }
+    Ok(trimmed.to_string())
+}
+
+/// Exports a parametric box/bracket solid with fillet metadata as ISO-10303-21 STEP AP214 ASCII text.
+pub fn export_parametric_step_ap214(
+    part_name: &str,
+    dims_m: [f32; 3],
+    fillet_r_m: f32,
+) -> Result<String, String> {
+    let trimmed = validate_parametric_part(part_name, dims_m, fillet_r_m)?;
 
     let safe_name = trimmed.replace('\'', "''");
     let [hx, hy, hz] = [dims_m[0] * 0.5, dims_m[1] * 0.5, dims_m[2] * 0.5];
@@ -1717,4 +1726,61 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         colors,
         indices,
     })
+}
+
+/// Exports 2.5D perimeter + pocket CNC milling toolpaths (RS-274 G-code, metric mm) from parametric CAD dimensions.
+pub fn export_parametric_gcode(
+    part_name: &str,
+    dims_m: [f32; 3],
+    fillet_r_m: f32,
+) -> Result<String, String> {
+    let clean_name = validate_parametric_part(part_name, dims_m, fillet_r_m)?
+        .replace(['(', ')'], "_");
+    let wx = dims_m[0] * 1000.0;
+    let wy = dims_m[1] * 1000.0;
+    let total_depth = (dims_m[2] * 1000.0).min(20.0);
+    let r = (fillet_r_m * 1000.0).min(wx * 0.25).min(wy * 0.25);
+
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "(BROADSWORD CAM 2.5D: {clean_name})");
+    out.push_str("G21\nG90\nG17\nM3 S12000\nG0 Z5.000\n");
+
+    let passes = 4u32;
+    for pass in 1..=passes {
+        let z = -(total_depth * (pass as f32 / passes as f32));
+        if r > 0.25 {
+            let _ = writeln!(out, "G0 X{r:.3} Y0.000");
+            let _ = writeln!(out, "G1 Z{z:.3} F220");
+            let _ = writeln!(out, "G1 X{:.3} Y0.000 F650", wx - r);
+            let _ = writeln!(out, "G3 X{wx:.3} Y{r:.3} I0.000 J{r:.3}");
+            let _ = writeln!(out, "G1 X{wx:.3} Y{:.3}", wy - r);
+            let _ = writeln!(out, "G3 X{:.3} Y{wy:.3} I{:.3} J0.000", wx - r, -r);
+            let _ = writeln!(out, "G1 X{r:.3} Y{wy:.3}");
+            let _ = writeln!(out, "G3 X0.000 Y{:.3} I0.000 J{:.3}", wy - r, -r);
+            let _ = writeln!(out, "G1 X0.000 Y{r:.3}");
+            let _ = writeln!(out, "G3 X{r:.3} Y0.000 I{r:.3} J0.000");
+        } else {
+            out.push_str("G0 X0.000 Y0.000\n");
+            let _ = writeln!(out, "G1 Z{z:.3} F220");
+            let _ = writeln!(out, "G1 X{wx:.3} Y0.000 F650");
+            let _ = writeln!(out, "G1 X{wx:.3} Y{wy:.3}");
+            let _ = writeln!(out, "G1 X0.000 Y{wy:.3}");
+            out.push_str("G1 X0.000 Y0.000\n");
+        }
+
+        // Inner pocket clearing pass
+        let px0 = wx * 0.25;
+        let py0 = wy * 0.25;
+        let px1 = wx * 0.75;
+        let py1 = wy * 0.75;
+        let _ = writeln!(out, "G0 Z2.000\nG0 X{px0:.3} Y{py0:.3}");
+        let _ = writeln!(out, "G1 Z{:.3} F200", z * 0.5);
+        let _ = writeln!(out, "G1 X{px1:.3} Y{py0:.3} F520");
+        let _ = writeln!(out, "G1 X{px1:.3} Y{py1:.3}");
+        let _ = writeln!(out, "G1 X{px0:.3} Y{py1:.3}");
+        let _ = writeln!(out, "G1 X{px0:.3} Y{py0:.3}\nG0 Z5.000");
+    }
+
+    out.push_str("G0 Z15.000\nM5\nM30\n");
+    Ok(out)
 }

@@ -32,6 +32,7 @@ pub enum ModeUiAction {
     CadAdjustFillet(f32),
     CadExportStep,
     CadExportStl,
+    CadExportGcode,
     CadImportVisBuffer,
     ReturnToTerrain,
     // Geo
@@ -67,6 +68,7 @@ pub enum ModeUiAction {
     // Audio
     AudioTogglePlay,
     AudioAdjustBpm(f32),
+    AudioToggleMute(usize),
     AudioToggleStep { track: usize, step: usize },
     AudioPublishWav,
     // Media
@@ -106,8 +108,9 @@ pub const MODE_PANEL_RECT: UiRect = UiRect::new(24, 136, 294, 208);
 pub const CAD_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
 pub const CAD_FILLET_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
 pub const CAD_FILLET_INC_BTN: UiRect = UiRect::new(274, 172, 36, 22);
-pub const CAD_EXPORT_STEP_BTN: UiRect = UiRect::new(32, 202, 136, 26);
-pub const CAD_EXPORT_STL_BTN: UiRect = UiRect::new(174, 202, 136, 26);
+pub const CAD_EXPORT_STEP_BTN: UiRect = UiRect::new(32, 202, 88, 26);
+pub const CAD_EXPORT_STL_BTN: UiRect = UiRect::new(126, 202, 88, 26);
+pub const CAD_EXPORT_GCODE_BTN: UiRect = UiRect::new(220, 202, 90, 26);
 pub const CAD_IMPORT_VIS_BTN: UiRect = UiRect::new(32, 234, 278, 26);
 pub const CAD_RETURN_TERRAIN_BTN: UiRect = UiRect::new(32, 266, 278, 24);
 
@@ -156,6 +159,10 @@ pub const AUDIO_PAD_W: i32 = 13;
 pub const AUDIO_PAD_H: i32 = 15;
 pub const AUDIO_PAD_PITCH_X: i32 = 16;
 pub const AUDIO_PAD_PITCH_Y: i32 = 18;
+
+pub const fn audio_track_mute_rect(track: usize) -> UiRect {
+    UiRect::new(28, AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y, 15, AUDIO_PAD_H)
+}
 
 // Media rects
 pub const MEDIA_PLAY_BTN: UiRect = UiRect::new(32, 142, 50, 22);
@@ -216,6 +223,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::CadExportStep)
             } else if CAD_EXPORT_STL_BTN.contains(x, y) {
                 Some(ModeUiAction::CadExportStl)
+            } else if CAD_EXPORT_GCODE_BTN.contains(x, y) {
+                Some(ModeUiAction::CadExportGcode)
             } else if CAD_IMPORT_VIS_BTN.contains(x, y) {
                 Some(ModeUiAction::CadImportVisBuffer)
             } else if CAD_RETURN_TERRAIN_BTN.contains(x, y) {
@@ -382,6 +391,9 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::AudioPublishWav)
             } else {
                 for track in 0..4 {
+                    if audio_track_mute_rect(track).contains(x, y) {
+                        return Some(ModeUiAction::AudioToggleMute(track));
+                    }
                     for step in 0..16 {
                         let px = AUDIO_GRID_X0 + step as i32 * AUDIO_PAD_PITCH_X;
                         let py = AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y;
@@ -469,8 +481,9 @@ fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     draw_button(fb, CAD_FILLET_DEC_BTN, "-", accent, false);
     draw_button(fb, CAD_FILLET_INC_BTN, "+", accent, false);
 
-    draw_button(fb, CAD_EXPORT_STEP_BTN, "EXPORT STEP", accent, true);
-    draw_button(fb, CAD_EXPORT_STL_BTN, "EXPORT STL", accent, true);
+    draw_button(fb, CAD_EXPORT_STEP_BTN, "STEP", accent, true);
+    draw_button(fb, CAD_EXPORT_STL_BTN, "STL", accent, true);
+    draw_button(fb, CAD_EXPORT_GCODE_BTN, "GCODE", accent, true);
     draw_button(
         fb,
         CAD_IMPORT_VIS_BTN,
@@ -495,8 +508,8 @@ fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         298,
         1,
         &format!(
-            "STEP:{}B | STL:{}B | T:{}",
-            cad.last_step_bytes, cad.last_stl_bytes, cad.last_tri_count
+            "STP:{} STL:{} NC:{} T:{}",
+            cad.last_step_bytes, cad.last_stl_bytes, cad.last_gcode_bytes, cad.last_tri_count
         ),
         rgb(174, 192, 220),
     );
@@ -820,13 +833,31 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     const TRACK_LABELS: [&str; 4] = ["K", "S", "B", "L"];
     for (track, &lbl) in TRACK_LABELS.iter().enumerate() {
         let py = AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y;
-        fb.draw_text(32, py + 4, 1, lbl, rgb(184, 198, 222));
+        let muted = audio.track_muted[track];
+        let mute_rect = audio_track_mute_rect(track);
+        fb.fill_rounded_rect(
+            mute_rect.x,
+            mute_rect.y,
+            mute_rect.w,
+            mute_rect.h,
+            2,
+            if muted { rgb(172, 56, 56) } else { rgb(42, 52, 70) },
+        );
+        fb.draw_text(
+            32,
+            py + 4,
+            1,
+            if muted { "M" } else { lbl },
+            if muted { rgb(252, 180, 180) } else { rgb(184, 198, 222) },
+        );
         for step in 0..16 {
             let px = AUDIO_GRID_X0 + step as i32 * AUDIO_PAD_PITCH_X;
             let active = audio.steps[track][step];
             let is_playhead = audio.playhead_step == step;
             let fill = if active && is_playhead {
                 rgb(245, 248, 255)
+            } else if active && muted {
+                rgb(86, 62, 72)
             } else if active {
                 accent
             } else if is_playhead {

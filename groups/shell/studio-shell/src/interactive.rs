@@ -9,9 +9,9 @@ use std::process::Command;
 use asset_db::{AssetDb, AssetKind};
 use live_link::{
     EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, encode_pcm16_wav_bytes,
-    export_dem_contour_svg, export_edl_text, export_parametric_step_ap214,
-    export_pcb_excellon_drl, export_pcb_gerber_rs274x, export_rgba_png_bytes,
-    generate_synthetic_dem_ascii,
+    export_dem_contour_svg, export_edl_text, export_parametric_gcode,
+    export_parametric_step_ap214, export_pcb_excellon_drl, export_pcb_gerber_rs274x,
+    export_rgba_png_bytes, generate_synthetic_dem_ascii,
 };
 
 const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
@@ -36,6 +36,7 @@ pub struct CadStudioState {
     pub fillet_r_m: f32,
     pub last_step_bytes: usize,
     pub last_stl_bytes: usize,
+    pub last_gcode_bytes: usize,
     pub last_tri_count: usize,
 }
 
@@ -47,6 +48,7 @@ impl Default for CadStudioState {
             fillet_r_m: 0.012,
             last_step_bytes: 0,
             last_stl_bytes: 0,
+            last_gcode_bytes: 0,
             last_tri_count: 0,
         }
     }
@@ -127,6 +129,23 @@ impl CadStudioState {
         let _ = doc.db.add_dependency(step_id, rec.asset_id);
 
         Ok((uri, step_text))
+    }
+
+    pub fn export_gcode_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
+        let part_name = self.solid_name();
+        let gcode = export_parametric_gcode(part_name, self.dims_m, self.fillet_r_m)?;
+        let bytes = gcode.as_bytes().to_vec();
+        self.last_gcode_bytes = bytes.len();
+        let uri = format!("cad://cam/{part_name}.nc");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "RS274-GCODE".into());
+        meta.insert("part".into(), part_name.into());
+        meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        doc.db.upsert(&uri, AssetKind::Generic, bytes, meta);
+        Ok((uri, gcode))
     }
 }
 
@@ -1068,6 +1087,8 @@ pub struct AudioPatternState {
     pub playing: bool,
     pub playhead_step: usize,
     pub steps: [[bool; 16]; 4],
+    pub track_muted: [bool; 4],
+    pub track_gain: [f32; 4],
     pub last_wav_bytes: usize,
     pub last_peak: f32,
     pub spectrum_bands: [f32; 8],
@@ -1098,6 +1119,8 @@ impl Default for AudioPatternState {
             playing: false,
             playhead_step: 0,
             steps,
+            track_muted: [false; 4],
+            track_gain: [1.0; 4],
             last_wav_bytes: 0,
             last_peak: 0.0,
             spectrum_bands: [0.0; 8],
@@ -1110,6 +1133,18 @@ impl AudioPatternState {
     pub fn toggle_step(&mut self, track: usize, step: usize) {
         if track < self.steps.len() && step < 16 {
             self.steps[track][step] = !self.steps[track][step];
+        }
+    }
+
+    pub fn toggle_track_mute(&mut self, track: usize) {
+        if track < self.track_muted.len() {
+            self.track_muted[track] = !self.track_muted[track];
+        }
+    }
+
+    pub fn adjust_track_gain(&mut self, track: usize, delta: f32) {
+        if track < self.track_gain.len() && delta.is_finite() {
+            self.track_gain[track] = (self.track_gain[track] + delta).clamp(0.0, 1.5);
         }
     }
 
@@ -1130,22 +1165,33 @@ impl AudioPatternState {
                 *band *= 0.65;
             }
             let st = self.playhead_step;
-            if self.steps[0][st] {
-                self.spectrum_bands[0] = 0.95;
-                self.spectrum_bands[1] = 0.72;
+            let active_gain = |t: usize| -> f32 {
+                if self.steps[t][st] && !self.track_muted[t] {
+                    self.track_gain[t].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            let gk = active_gain(0);
+            if gk > 0.0 {
+                self.spectrum_bands[0] = (0.95 * gk).max(self.spectrum_bands[0]);
+                self.spectrum_bands[1] = (0.72 * gk).max(self.spectrum_bands[1]);
             }
-            if self.steps[1][st] {
-                self.spectrum_bands[3] = 0.85;
-                self.spectrum_bands[5] = 0.65;
+            let gs = active_gain(1);
+            if gs > 0.0 {
+                self.spectrum_bands[3] = (0.85 * gs).max(self.spectrum_bands[3]);
+                self.spectrum_bands[5] = (0.65 * gs).max(self.spectrum_bands[5]);
             }
-            if self.steps[2][st] {
-                self.spectrum_bands[1] = self.spectrum_bands[1].max(0.82);
-                self.spectrum_bands[2] = 0.78;
+            let gb = active_gain(2);
+            if gb > 0.0 {
+                self.spectrum_bands[1] = self.spectrum_bands[1].max(0.82 * gb);
+                self.spectrum_bands[2] = (0.78 * gb).max(self.spectrum_bands[2]);
             }
-            if self.steps[3][st] {
-                self.spectrum_bands[4] = 0.76;
-                self.spectrum_bands[6] = 0.88;
-                self.spectrum_bands[7] = 0.62;
+            let gl = active_gain(3);
+            if gl > 0.0 {
+                self.spectrum_bands[4] = (0.76 * gl).max(self.spectrum_bands[4]);
+                self.spectrum_bands[6] = (0.88 * gl).max(self.spectrum_bands[6]);
+                self.spectrum_bands[7] = (0.62 * gl).max(self.spectrum_bands[7]);
             }
         }
     }
@@ -1157,37 +1203,42 @@ impl AudioPatternState {
         let step = step % 16;
         let bass_freqs = [55.0_f32, 65.41, 73.42, 82.41];
         let lead_freqs = [440.0_f32, 523.25, 587.33, 659.25];
-        let kick_on = self.steps[0][step];
-        let snare_on = self.steps[1][step];
-        let bass_on = self.steps[2][step];
-        let lead_on = self.steps[3][step];
+        let gain_for = |t: usize| -> f32 {
+            if self.steps[t][step] && !self.track_muted[t] {
+                self.track_gain[t].clamp(0.0, 1.5)
+            } else {
+                0.0
+            }
+        };
+        let (kick_g, snare_g, bass_g, lead_g) =
+            (gain_for(0), gain_for(1), gain_for(2), gain_for(3));
         let bass_f = bass_freqs[(step / 4) % bass_freqs.len()];
         let lead_f = lead_freqs[step % lead_freqs.len()];
 
         for (i, slot) in out.iter_mut().enumerate() {
             let t = i as f32 / sample_rate as f32;
             let mut s = 0.0_f32;
-            if kick_on {
+            if kick_g > 0.0 {
                 let env = (-t * 22.0).exp();
                 let freq = 48.0 + 120.0 * (-t * 36.0).exp();
-                s += (TAU * freq * t).sin() * env * 0.55;
+                s += (TAU * freq * t).sin() * env * 0.55 * kick_g;
             }
-            if snare_on {
+            if snare_g > 0.0 {
                 let env = (-t * 28.0).exp();
                 let noise = ((i as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) as f32
                     / 32768.0
                     - 1.0;
                 let body = (TAU * 190.0 * t).sin();
-                s += (noise * 0.65 + body * 0.35) * env * 0.40;
+                s += (noise * 0.65 + body * 0.35) * env * 0.40 * snare_g;
             }
-            if bass_on {
+            if bass_g > 0.0 {
                 let env = (-t * 9.0).exp();
-                s += (TAU * bass_f * t).sin() * env * 0.35;
+                s += (TAU * bass_f * t).sin() * env * 0.35 * bass_g;
             }
-            if lead_on {
+            if lead_g > 0.0 {
                 let env = (-t * 11.0).exp();
                 let tri = (TAU * lead_f * t).sin() + 0.25 * (TAU * lead_f * 2.0 * t).sin();
-                s += tri * env * 0.28;
+                s += tri * env * 0.28 * lead_g;
             }
             *slot = s.clamp(-0.98, 0.98);
         }

@@ -75,6 +75,7 @@ struct Uniforms {
     screen_params: [u32; 4],
     counts: [u32; 4],
     sun_dir: [f32; 4],
+    albedo_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -290,6 +291,13 @@ struct VisState {
 
     bg_empty: wgpu::BindGroup,
     bg_large: wgpu::BindGroup,
+
+    albedo_tex: wgpu::Texture,
+    albedo_tex_view: wgpu::TextureView,
+    albedo_tex_size: (u32, u32),
+    albedo_blend: f32,
+    albedo_uv_scale: f32,
+    sun_dir: [f32; 3],
 
     frame_state: Mutex<DynamicFrameState>,
     scene: Option<UploadedScene>,
@@ -522,6 +530,16 @@ impl GpuVisBufferRenderer {
             entries: &[
                 bgl_entry(0, wgpu::BufferBindingType::Storage { read_only: false }, 4),
                 bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -918,7 +936,14 @@ impl GpuVisBufferRenderer {
                 },
             ],
         });
-        let bg_output = make_output_bg(&device, &bgl_output, &out_pixels_buf, &dummy_gi_buf);
+        let (albedo_tex, albedo_tex_view) = create_rgba8_albedo_texture(&device, &queue, 1, 1, &[255, 255, 255, 255]);
+        let bg_output = make_output_bg(
+            &device,
+            &bgl_output,
+            &out_pixels_buf,
+            &dummy_gi_buf,
+            &albedo_tex_view,
+        );
 
         let frame_state = DynamicFrameState {
             vis_buf,
@@ -994,6 +1019,12 @@ impl GpuVisBufferRenderer {
                 dag_stats_readback_buf,
                 bg_empty,
                 bg_large,
+                albedo_tex,
+                albedo_tex_view,
+                albedo_tex_size: (1, 1),
+                albedo_blend: 0.0,
+                albedo_uv_scale: 0.85,
+                sun_dir: normalize3_or([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]),
                 frame_state: Mutex::new(frame_state),
                 scene: None,
             }),
@@ -1025,6 +1056,109 @@ impl GpuVisBufferRenderer {
     #[must_use]
     pub const fn last_partial_upload_bytes(&self) -> usize {
         self.last_partial_upload_bytes
+    }
+
+    /// Uploads a live RGBA8 texture into the GPU VisBuffer shade pass (`albedo_tex`).
+    pub fn set_albedo_texture_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        blend: f32,
+        uv_scale: f32,
+    ) -> Result<(), GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidInput(
+                "albedo texture dimensions must be non-zero".to_string(),
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| GpuError::InvalidInput("albedo texture dimensions overflow".into()))?;
+        if rgba.len() != expected {
+            return Err(GpuError::InvalidInput(format!(
+                "albedo RGBA slice len {} != expected {}",
+                rgba.len(),
+                expected
+            )));
+        }
+        let st = self
+            .state
+            .as_mut()
+            .ok_or_else(|| GpuError::InvalidInput("visbuffer renderer dropped".into()))?;
+        if (width, height) != st.albedo_tex_size {
+            let (tex, view) = create_rgba8_albedo_texture(&st.device, &st.queue, width, height, rgba);
+            st.albedo_tex = tex;
+            st.albedo_tex_view = view;
+            st.albedo_tex_size = (width, height);
+            let mut fs = st.frame_state.lock().unwrap_or_else(|e| e.into_inner());
+            let gi_buf = st.scene.as_ref().map(|s| &s.gi_irradiance_buf);
+            if let Some(gi) = gi_buf {
+                fs.bg_output = make_output_bg(
+                    &st.device,
+                    &st.bgl_output,
+                    &fs.out_pixels_buf,
+                    gi,
+                    &st.albedo_tex_view,
+                );
+            }
+        } else {
+            write_rgba8_texture(&st.queue, &st.albedo_tex, width, height, rgba);
+        }
+        st.albedo_blend = if blend.is_finite() {
+            blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if uv_scale.is_finite() && uv_scale > 1e-4 {
+            st.albedo_uv_scale = uv_scale;
+        }
+        Ok(())
+    }
+
+    /// Disables live albedo texture overlay without deallocating GPU resources.
+    pub fn clear_albedo_texture(&mut self) {
+        if let Some(ref mut st) = self.state {
+            st.albedo_blend = 0.0;
+        }
+    }
+
+    /// Sets the directional sun vector used in VisBuffer shade evaluation.
+    pub fn set_sun_direction(&mut self, dir: [f32; 3]) {
+        if let Some(ref mut st) = self.state {
+            st.sun_dir = normalize3_or(dir, [0.45, 0.85, 0.30]);
+        }
+    }
+
+    /// Updates the GPU `VoxelGiGrid` buffer in place (or reallocates if dimensions changed).
+    pub fn update_gi_grid(&mut self, gi: &VoxelGiGrid) {
+        let Some(ref mut st) = self.state else {
+            return;
+        };
+        let Some(ref mut scene) = st.scene else {
+            return;
+        };
+        let (gi_data, gi_origin, gi_inv_cell, gi_dims) = pack_gi_data(Some(gi));
+        scene.gi_origin = gi_origin;
+        scene.gi_inv_cell = gi_inv_cell;
+        scene.gi_dims = gi_dims;
+        let needed_bytes = (gi_data.len() * std::mem::size_of::<[f32; 4]>()) as u64;
+        if scene.gi_irradiance_buf.size() != needed_bytes {
+            scene.gi_irradiance_buf =
+                create_storage_init(&st.device, "vis-gi-irradiance", &gi_data);
+            let mut fs = st.frame_state.lock().unwrap_or_else(|e| e.into_inner());
+            fs.bg_output = make_output_bg(
+                &st.device,
+                &st.bgl_output,
+                &fs.out_pixels_buf,
+                &scene.gi_irradiance_buf,
+                &st.albedo_tex_view,
+            );
+        } else {
+            st.queue
+                .write_buffer(&scene.gi_irradiance_buf, 0, bytemuck::cast_slice(&gi_data));
+        }
     }
 
     /// Returns the `GpuDagCutStats` produced by the most recent two-pass GPU render.
@@ -1566,6 +1700,7 @@ impl GpuVisBufferRenderer {
                 &st.bgl_output,
                 &fs.out_pixels_buf,
                 &scene.gi_irradiance_buf,
+                &st.albedo_tex_view,
             );
             need_rebind_frame_deps = true;
             prev_hiz_usable = false;
@@ -1652,7 +1787,7 @@ impl GpuVisBufferRenderer {
         st.queue
             .write_buffer(&st.dag_cut_uniforms_buf, 0, bytemuck::bytes_of(&dcu));
 
-        let sun_dir = normalize3_or([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]);
+        let sun_dir = st.sun_dir;
         let uniforms = Uniforms {
             view_proj,
             cam_eye: [view.eye[0], view.eye[1], view.eye[2], near_z],
@@ -1679,6 +1814,12 @@ impl GpuVisBufferRenderer {
                 MAX_LARGE_VOXELS,
             ],
             sun_dir: [sun_dir[0], sun_dir[1], sun_dir[2], 1.0],
+            albedo_params: [
+                st.albedo_blend,
+                st.albedo_tex_size.0 as f32,
+                st.albedo_tex_size.1 as f32,
+                st.albedo_uv_scale,
+            ],
         };
         st.queue
             .write_buffer(&st.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -2111,6 +2252,7 @@ impl GpuVisBufferRenderer {
                 &st.bgl_output,
                 &fs.out_pixels_buf,
                 &scene.gi_irradiance_buf,
+                &st.albedo_tex_view,
             );
             need_rebind_deps = true;
         }
@@ -2150,7 +2292,7 @@ impl GpuVisBufferRenderer {
         let (forward, right, up, tan_half_v, tan_half_h, view_proj) =
             build_camera_matrices(view, width, height);
 
-        let sun_dir = normalize3_or([0.45, 0.85, 0.30], [0.0, 1.0, 0.0]);
+        let sun_dir = st.sun_dir;
         let uniforms = Uniforms {
             view_proj,
             cam_eye: [view.eye[0], view.eye[1], view.eye[2], near_z],
@@ -2181,6 +2323,12 @@ impl GpuVisBufferRenderer {
                 sun_dir[1],
                 sun_dir[2],
                 if two_pass { 1.0 } else { 0.0 },
+            ],
+            albedo_params: [
+                st.albedo_blend,
+                st.albedo_tex_size.0 as f32,
+                st.albedo_tex_size.1 as f32,
+                st.albedo_uv_scale,
             ],
         };
         st.queue
@@ -2378,6 +2526,7 @@ fn install_uploaded_scene(st: &mut VisState, scene: UploadedScene, occluded_cap:
         &st.bgl_output,
         &fs.out_pixels_buf,
         &scene.gi_irradiance_buf,
+        &st.albedo_tex_view,
     );
     rebuild_cull_and_compact_bgs(st, &scene, &mut fs);
     fs.hiz_valid = false;
@@ -2728,11 +2877,82 @@ fn make_scene_bg(
     })
 }
 
+fn create_rgba8_albedo_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vis-albedo-tex"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    write_rgba8_texture(queue, &tex, width, height, rgba);
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn write_rgba8_texture(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    let unpadded = (width as usize) * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let padded = unpadded.div_ceil(align) * align;
+    let owned_padded;
+    let data: &[u8] = if padded == unpadded {
+        rgba
+    } else {
+        let mut buf = vec![0_u8; padded * height as usize];
+        for row in 0..height as usize {
+            let src = &rgba[row * unpadded..(row + 1) * unpadded];
+            let dst = &mut buf[row * padded..row * padded + unpadded];
+            dst.copy_from_slice(src);
+        }
+        owned_padded = buf;
+        &owned_padded
+    };
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded as u32),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 fn make_output_bg(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     out_pixels_buf: &wgpu::Buffer,
     gi_irradiance_buf: &wgpu::Buffer,
+    albedo_tex_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vis-bg-output"),
@@ -2745,6 +2965,10 @@ fn make_output_bg(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: gi_irradiance_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(albedo_tex_view),
             },
         ],
     })

@@ -17,8 +17,8 @@ use adaptive_geom::{
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use live_link::WinmmAudioOut;
 use live_link::{
-    export_binary_stl_bytes, export_glb_textured_bytes, export_parametric_step_ap214,
-    export_rgba_png_bytes, import_glb_mesh_bytes,
+    export_binary_stl_bytes, export_glb_textured_bytes, export_parametric_gcode,
+    export_parametric_step_ap214, export_rgba_png_bytes, import_glb_mesh_bytes,
 };
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
@@ -142,6 +142,7 @@ pub struct DesktopStudioApp {
     pub hero_anim_playing: bool,
     pub hero_anim_phase: f32,
     pub hero_mesh_active: bool,
+    pub sun_angle_idx: usize,
     next_entity_id: u64,
     pub last_level_status: String,
     pub last_step_export_path: Option<PathBuf>,
@@ -251,6 +252,7 @@ impl DesktopStudioApp {
             hero_anim_playing: false,
             hero_anim_phase: 0.0,
             hero_mesh_active: false,
+            sun_angle_idx: 0,
             next_entity_id: 1,
             last_level_status: String::new(),
             last_step_export_path: None,
@@ -874,6 +876,11 @@ impl DesktopStudioApp {
         self.imported_focus = Some(focus);
         self.vis_scene_source = VisBufferSceneSource::ImportedMesh;
         self.hero_mesh_active = hero_active;
+        if !hero_active
+            && let Some(ref mut vis) = self.gpu_vis
+        {
+            vis.clear_albedo_texture();
+        }
         self.sculpt_mode = false;
         if self.placement_tool == PlacementTool::Sculpt {
             self.placement_tool = PlacementTool::Orbit;
@@ -923,6 +930,75 @@ impl DesktopStudioApp {
         Ok(tri_count)
     }
 
+    /// Syncs `TexturePaintCanvas` pixels into GPU VisBuffer albedo texture when hero 3D view is active.
+    pub fn sync_paint_albedo_to_gpu(&mut self) {
+        let paint = &self.workspace.interactive.paint;
+        let Some(ref mut vis) = self.gpu_vis else {
+            return;
+        };
+        if !self.hero_mesh_active || paint.stroke_count == 0 || paint.width == 0 || paint.height == 0
+        {
+            vis.clear_albedo_texture();
+            return;
+        }
+        let mut rgba = Vec::with_capacity(paint.pixels.len() * 4);
+        for px in &paint.pixels {
+            rgba.extend_from_slice(px);
+        }
+        let _ = vis.set_albedo_texture_rgba8(
+            paint.width as u32,
+            paint.height as u32,
+            &rgba,
+            0.72,
+            0.90,
+        );
+    }
+
+    /// Cycles the directional sun preset and re-propagates `VoxelGiGrid` bounce irradiance to GPU.
+    pub fn cycle_sun_angle(&mut self) {
+        struct SunPreset {
+            label: &'static str,
+            dir: [f32; 3],
+            sun_col: [f32; 3],
+            sky_col: [f32; 3],
+        }
+        const SUN_PRESETS: [SunPreset; 4] = [
+            SunPreset {
+                label: "MORNING",
+                dir: [0.45, 0.85, 0.30],
+                sun_col: [2.4, 2.25, 1.95],
+                sky_col: [0.45, 0.65, 0.95],
+            },
+            SunPreset {
+                label: "NOON",
+                dir: [0.10, 0.98, 0.15],
+                sun_col: [2.8, 2.75, 2.65],
+                sky_col: [0.55, 0.72, 1.00],
+            },
+            SunPreset {
+                label: "GOLDEN",
+                dir: [-0.78, 0.42, -0.46],
+                sun_col: [2.5, 1.65, 0.95],
+                sky_col: [0.40, 0.48, 0.78],
+            },
+            SunPreset {
+                label: "SUNSET",
+                dir: [0.85, 0.24, -0.47],
+                sun_col: [2.2, 1.15, 0.65],
+                sky_col: [0.28, 0.35, 0.68],
+            },
+        ];
+        self.sun_angle_idx = (self.sun_angle_idx + 1) % SUN_PRESETS.len();
+        let p = &SUN_PRESETS[self.sun_angle_idx];
+        let gi = build_terrain_gi_grid_with_sun(self.dag(), p.dir, p.sun_col, p.sky_col);
+        if let Some(ref mut vis) = self.gpu_vis {
+            vis.set_sun_direction(p.dir);
+            vis.update_gi_grid(&gi);
+        }
+        self.gi_grid = gi;
+        self.mode_status = format!("sun: {}", p.label);
+    }
+
     /// Uploads the stylized hero rig colored by `TexturePaintCanvas` into the Studio VisBuffer.
     pub fn load_hero_mesh_to_visbuffer(&mut self) -> Result<usize, String> {
         let (mesh, _) =
@@ -934,6 +1010,7 @@ impl DesktopStudioApp {
             true,
             format!("hero -> 3D ({tri_count} tris)"),
         );
+        self.sync_paint_albedo_to_gpu();
         Ok(tri_count)
     }
 
@@ -986,6 +1063,7 @@ impl DesktopStudioApp {
         self.hero_mesh_active = false;
         self.last_gpu_cut_stats = None;
         if let Some(ref mut vis) = self.gpu_vis {
+            vis.clear_albedo_texture();
             vis.upload_scene(&self.mutable_grid.dag, Some(&self.gi_grid));
         }
         let view = self.compute_camera_view();
@@ -1050,6 +1128,20 @@ impl DesktopStudioApp {
         let out_path = write_scratch_bytes(&format!("{solid_name}.stl"), &stl)?;
         self.mode_status = format!("STL {} ({byte_len}B)", uri);
         Ok((out_path, byte_len))
+    }
+
+    /// Exports the active CAD parametric solid as 2.5D RS-274 CNC G-code into scratch and `AssetDb`.
+    pub fn export_cad_gcode_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
+        let (uri, gcode) = self
+            .workspace
+            .interactive
+            .cad
+            .export_gcode_and_publish(&mut self.workspace.context.doc)?;
+        let part_name = self.workspace.interactive.cad.solid_name();
+        let out_path = write_scratch_text(&format!("{part_name}.nc"), &gcode)?;
+        self.workspace.context.selected_uri = Some(uri.clone());
+        self.mode_status = format!("GCODE {} ({}B)", uri, gcode.len());
+        Ok((out_path, gcode))
     }
 
     /// Exports the active Geo DEM preset as a print-ready contour `.svg` sheet into scratch and `AssetDb`.
@@ -1242,6 +1334,9 @@ impl DesktopStudioApp {
             }
             ModeUiAction::CadExportStl => {
                 let _ = self.export_cad_stl_to_scratch()?;
+            }
+            ModeUiAction::CadExportGcode => {
+                let _ = self.export_cad_gcode_to_scratch()?;
             }
             ModeUiAction::CadImportVisBuffer => {
                 self.load_parametric_cad_to_visbuffer()?;
@@ -1490,6 +1585,22 @@ impl DesktopStudioApp {
                 let audio = &mut self.workspace.interactive.audio;
                 audio.bpm = (audio.bpm + delta).clamp(40.0, 240.0);
                 self.mode_status = format!("bpm {:.0}", audio.bpm);
+            }
+            ModeUiAction::AudioToggleMute(track) => {
+                self.workspace.interactive.audio.toggle_track_mute(track);
+                let muted = self
+                    .workspace
+                    .interactive
+                    .audio
+                    .track_muted
+                    .get(track)
+                    .copied()
+                    .unwrap_or(false);
+                self.mode_status = if muted {
+                    format!("track T{track} muted")
+                } else {
+                    format!("track T{track} active")
+                };
             }
             ModeUiAction::AudioToggleStep { track, step } => {
                 let _ = apply_studio_action(
@@ -2133,6 +2244,9 @@ impl DesktopStudioApp {
                     "hero anim paused".to_string()
                 };
             }
+            HostEvent::CycleSunAngle => {
+                self.cycle_sun_angle();
+            }
         }
         Ok(true)
     }
@@ -2313,6 +2427,20 @@ impl DesktopStudioApp {
 }
 
 fn build_terrain_gi_grid(dag: &ClusterDag) -> VoxelGiGrid {
+    build_terrain_gi_grid_with_sun(
+        dag,
+        [0.45, 0.85, 0.30],
+        [2.4, 2.25, 1.95],
+        [0.45, 0.65, 0.95],
+    )
+}
+
+fn build_terrain_gi_grid_with_sun(
+    dag: &ClusterDag,
+    sun_dir: [f32; 3],
+    sun_col: [f32; 3],
+    sky_col: [f32; 3],
+) -> VoxelGiGrid {
     let mut gi_grid = VoxelGiGrid::new(24, 12, 24, [-52.0, -2.0, -52.0], 4.5);
     if let Some(level0) = dag.levels.first() {
         let leaf_bricks: Vec<VoxelBrickLod> = level0
@@ -2325,12 +2453,7 @@ fn build_terrain_gi_grid(dag: &ClusterDag) -> VoxelGiGrid {
             })
             .collect();
         gi_grid.inject_bricks(&leaf_bricks);
-        gi_grid.propagate_sun_sky_bounce(
-            [0.45, 0.85, 0.30],
-            [2.4, 2.25, 1.95],
-            [0.45, 0.65, 0.95],
-            2,
-        );
+        gi_grid.propagate_sun_sky_bounce(sun_dir, sun_col, sky_col, 2);
     }
     gi_grid
 }
@@ -2873,10 +2996,11 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     app.select_studio(StudioId::Dcc);
     let glb_len = app.export_dcc_hero_glb(&dcc_dir.join("hero_character.glb"))?;
 
-    // 4.5 CAD: STEP AP214 + binary STL
+    // 4.5 CAD: STEP AP214 + binary STL + RS-274 G-code
     app.select_studio(StudioId::Cad);
     let solid = &app.workspace.interactive.cad;
     let step_txt = export_parametric_step_ap214(solid.solid_name(), solid.dims_m, solid.fillet_r_m)?;
+    let nc_txt = export_parametric_gcode(solid.solid_name(), solid.dims_m, solid.fillet_r_m)?;
     let mesh = SourceMesh::parametric_solid(
         ParametricSolidKind::FilletedBracket,
         solid.dims_m,
@@ -2886,8 +3010,10 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     let stl_bytes = export_binary_stl_bytes(solid.solid_name(), &mesh.positions, &mesh.indices)?;
     let step_path = cad_dir.join(format!("{}.step", solid.solid_name()));
     let stl_path = cad_dir.join(format!("{}.stl", solid.solid_name()));
+    let nc_path = cad_dir.join(format!("{}.nc", solid.solid_name()));
     std::fs::write(&step_path, step_txt.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::write(&stl_path, &stl_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&nc_path, nc_txt.as_bytes()).map_err(|e| e.to_string())?;
 
     // 4.7 Audio: synthesized WAV soundtrack
     app.select_studio(StudioId::Audio);
@@ -2943,11 +3069,12 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
 
     app.verify_invariants()?;
     Ok(format!(
-        "deliverables: glb={}B png={}B step={}B stl={}B wav={}B edl={}B mp4={}B gbr={}B drl={}B svg={}B core_copies={}",
+        "deliverables: glb={}B png={}B step={}B stl={}B nc={}B wav={}B edl={}B mp4={}B gbr={}B drl={}B svg={}B core_copies={}",
         glb_len,
         png_bytes.len(),
         step_txt.len(),
         stl_bytes.len(),
+        nc_txt.len(),
         wav_bytes.len(),
         edl_txt.len(),
         mp4_len,

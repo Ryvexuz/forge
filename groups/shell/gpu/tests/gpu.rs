@@ -605,3 +605,63 @@ fn visbuffer_single_instance_multi_mesh_does_not_render_unreferenced_mesh0() {
     assert_eq!(stats_multi, stats_ref);
     assert_eq!(px_multi, px_ref);
 }
+
+#[test]
+fn visbuffer_live_albedo_texture_and_sun_direction_change_pixels() {
+    use adaptive_geom::{CameraView, ClusterDag, CutConfig, SourceMesh, VoxelGiGrid};
+    use gpu::visbuffer::{GpuVisBufferRenderer, VisDebugMode};
+
+    let sphere = SourceMesh::icosphere(2, 2.5);
+    let dag = ClusterDag::build(&sphere);
+    let mut gi = VoxelGiGrid::new(8, 8, 8, [-4.0, -4.0, -4.0], 1.2);
+    gi.propagate_sun_sky_bounce([0.45, 0.85, 0.30], [2.4, 2.25, 1.95], [0.45, 0.65, 0.95], 2);
+
+    let mut renderer = GpuVisBufferRenderer::new().expect("init renderer");
+    renderer.upload_scene(&dag, Some(&gi));
+
+    let view = CameraView {
+        eye: [0.0, 0.0, 7.5],
+        forward: [0.0, 0.0, -1.0],
+        fov_y_rad: 55.0_f32.to_radians(),
+        viewport_w: 160,
+        viewport_h: 120,
+        enable_frustum: true,
+        enable_backface: true,
+    };
+    let cfg = CutConfig {
+        target_err_px: 0.2,
+        ..CutConfig::default()
+    };
+
+    let (px_base, _) = renderer
+        .render_gpu_driven_two_pass(&view, &cfg, VisDebugMode::Shaded, 160, 120)
+        .expect("render baseline");
+
+    // Non-256-aligned 64x64 RGBA8 texture upload
+    let mut tex = vec![0_u8; 64 * 64 * 4];
+    for y in 0..64 {
+        for x in 0..64 {
+            let idx = (y * 64 + x) * 4;
+            let checker = ((x / 8) + (y / 8)) % 2 == 0;
+            tex[idx] = if checker { 240 } else { 30 };
+            tex[idx + 1] = if checker { 60 } else { 220 };
+            tex[idx + 2] = 40;
+            tex[idx + 3] = 255;
+        }
+    }
+    renderer
+        .set_albedo_texture_rgba8(64, 64, &tex, 0.85, 0.35)
+        .expect("upload 64x64 RGBA8 texture");
+    let (px_tex, _) = renderer
+        .render_gpu_driven_two_pass(&view, &cfg, VisDebugMode::Shaded, 160, 120)
+        .expect("render with live albedo texture");
+    assert_ne!(px_base, px_tex, "albedo texture upload must visibly alter pixels");
+
+    renderer.set_sun_direction([-0.8, 0.2, -0.5]);
+    gi.propagate_sun_sky_bounce([-0.8, 0.2, -0.5], [2.4, 1.4, 0.9], [0.35, 0.45, 0.75], 2);
+    renderer.update_gi_grid(&gi);
+    let (px_sun, _) = renderer
+        .render_gpu_driven_two_pass(&view, &cfg, VisDebugMode::Shaded, 160, 120)
+        .expect("render with updated sun & GI");
+    assert_ne!(px_tex, px_sun, "sun direction & GI update must visibly alter pixels");
+}

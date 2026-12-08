@@ -511,3 +511,30 @@ fn dev_workspace_undo_redo_and_rustc_error_jump() {
     assert_eq!(dev.cursor_line, 4);
     assert_eq!(dev.cursor_col, 2);
 }
+
+#[test]
+fn audio_mixer_mute_gain_and_cad_gcode_publish() {
+    let mut ws = StudioWorkspace::default();
+    for t in 0..4 {
+        ws.interactive.audio.toggle_track_mute(t);
+    }
+    let _ = ws.interactive.audio.synthesize_wav();
+    assert_eq!(ws.interactive.audio.last_peak, 0.0);
+
+    ws.interactive.audio.toggle_track_mute(0);
+    ws.interactive.audio.adjust_track_gain(0, 0.4);
+    let _ = ws.interactive.audio.synthesize_wav();
+    assert!(ws.interactive.audio.last_peak > 0.2);
+
+    let (uri, gcode) = ws
+        .interactive
+        .cad
+        .export_gcode_and_publish(&mut ws.context.doc)
+        .expect("CAD G-code publish");
+    assert_eq!(uri, "cad://cam/filleted_bracket.nc");
+    assert!(gcode.contains("G21"));
+    assert!(gcode.contains("M30"));
+    assert!(ws.interactive.cad.last_gcode_bytes > 100);
+    assert!(ws.context.doc.db.get_by_uri(&uri).is_some());
+    assert_eq!(ws.context.core_copies, 0);
+}

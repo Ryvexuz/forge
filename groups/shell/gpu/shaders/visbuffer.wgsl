@@ -35,6 +35,7 @@ struct Uniforms {
     screen_params: vec4<u32>,  // width, height, debug_mode, enable_backface
     counts: vec4<u32>,         // active_tri_count, active_voxel_count, max_large_tris, max_large_voxels
     sun_dir: vec4<f32>,        // xyz = normalized sun direction, w = mode_flag (0.0 = single-pass, 1.0 = two-pass)
+    albedo_params: vec4<f32>,  // x = blend [0..1], y = tex_w, z = tex_h, w = uv_scale
 };
 
 struct GpuCluster {
@@ -92,9 +93,28 @@ struct DecodedVert {
 @group(2) @binding(0) var<storage, read_write> large_queue: array<u32>;
 @group(2) @binding(1) var<storage, read_write> indirect_args: array<atomic<u32>>;
 
-// Group 3: Output RGBA8 pixels & GI irradiance (2 storage buffers)
+// Group 3: Output RGBA8 pixels, GI irradiance & live RGBA8 albedo texture
 @group(3) @binding(0) var<storage, read_write> out_pixels: array<u32>;
 @group(3) @binding(1) var<storage, read> gi_irradiance: array<vec4<f32>>;
+@group(3) @binding(2) var albedo_tex: texture_2d<f32>;
+
+fn sample_albedo_tex(uv: vec2<f32>) -> vec3<f32> {
+    let tw = max(uniforms.albedo_params.y, 1.0);
+    let th = max(uniforms.albedo_params.z, 1.0);
+    let fx = clamp(uv.x, 0.0, 1.0) * (tw - 1.0);
+    let fy = clamp(uv.y, 0.0, 1.0) * (th - 1.0);
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let x1 = min(x0 + 1, i32(tw) - 1);
+    let y1 = min(y0 + 1, i32(th) - 1);
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let c00 = textureLoad(albedo_tex, vec2<i32>(x0, y0), 0).xyz;
+    let c10 = textureLoad(albedo_tex, vec2<i32>(x1, y0), 0).xyz;
+    let c01 = textureLoad(albedo_tex, vec2<i32>(x0, y1), 0).xyz;
+    let c11 = textureLoad(albedo_tex, vec2<i32>(x1, y1), 0).xyz;
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
 
 fn sign_not_zero(v: f32) -> f32 {
     return select(-1.0, 1.0, v >= 0.0);
@@ -1159,6 +1179,16 @@ fn shade_visbuffer(@builtin(global_invocation_id) gid: vec3<u32>) {
             normal = -normal;
         }
         albedo = (b0 * v0.col + b1 * v1.col + b2 * v2.col) * inst.tint_and_radius.xyz;
+        if (uniforms.albedo_params.x > 0.001) {
+            let uv_base = select(
+                vec2<f32>(world_pos.x, -world_pos.y),
+                world_pos.xz,
+                abs(normal.y) > 0.65,
+            );
+            let tex_uv = fract(uv_base * uniforms.albedo_params.w + vec2<f32>(0.5, 0.5));
+            let tex_col = sample_albedo_tex(tex_uv);
+            albedo = mix(albedo, tex_col, clamp(uniforms.albedo_params.x, 0.0, 1.0));
+        }
     }
 
     let gi_rad = sample_gi_irradiance(world_pos, normal);

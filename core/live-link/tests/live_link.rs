@@ -485,3 +485,23 @@ fn glb_textured_export_and_import_round_trip_and_hostile_rejections() {
     assert!(import_glb_mesh_bytes(&bad_magic).is_err());
     assert!(import_glb_mesh_bytes(&glb[..glb.len() - 4]).is_err());
 }
+
+#[test]
+fn parametric_gcode_exporter_emits_valid_rs274_and_rejects_bad_inputs() {
+    use live_link::export_parametric_gcode;
+
+    let nc = export_parametric_gcode("filleted_bracket", [0.24, 0.14, 0.08], 0.012)
+        .expect("valid RS-274 G-code");
+    assert!(nc.contains("(BROADSWORD CAM 2.5D: filleted_bracket)"));
+    assert!(nc.contains("G21"));
+    assert!(nc.contains("G90"));
+    assert!(nc.contains("M3 S12000"));
+    assert!(nc.contains("G1 "));
+    assert!(nc.contains("G3 "));
+    assert!(nc.contains("M5"));
+    assert!(nc.trim_end().ends_with("M30"));
+
+    assert!(export_parametric_gcode("", [0.24, 0.14, 0.08], 0.01).is_err());
+    assert!(export_parametric_gcode("zero", [0.0, 0.14, 0.08], 0.01).is_err());
+    assert!(export_parametric_gcode("big_r", [0.24, 0.14, 0.08], 0.05).is_err());
+}

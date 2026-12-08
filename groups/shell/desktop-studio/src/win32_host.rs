@@ -47,6 +47,7 @@ pub enum HostEvent {
     DevJumpError,
     DevSaveFile,
     ToggleHeroAnim,
+    CycleSunAngle,
     Click { x: i32, y: i32 },
     ViewportPointerDown {
         x: i32,
@@ -365,6 +366,10 @@ mod imp {
                         }
                         0x4A if ctrl_down => {
                             state.push_event(HostEvent::DevJumpError);
+                            return 0;
+                        }
+                        0x4C if !ctrl_down => {
+                            state.push_event(HostEvent::CycleSunAngle);
                             return 0;
                         }
                         0x4E if !ctrl_down => {

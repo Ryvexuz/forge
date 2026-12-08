@@ -1129,3 +1129,72 @@ fn hero_glb_textured_roundtrip_live_paint_3d_anim_and_dev_error_jump() {
     assert_eq!((dev.cursor_line, dev.cursor_col), (4, 2));
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn gpu_albedo_texture_sun_gi_cad_gcode_and_audio_mute_work_cleanly() {
+    use desktop_studio::modes_ui::{
+        CAD_EXPORT_GCODE_BTN, IMG_CANVAS_RECT, IMG_VIEW_HERO_BTN, audio_track_mute_rect,
+        hit_test_mode_ui, resolve_scratch_file,
+    };
+    use studio_shell::StudioId;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.camera_zoom = 0.7;
+
+    // 1. Live GPU albedo texture overlay from Image Studio -> 3D hero viewport
+    app.select_studio(StudioId::ImageTexture);
+    let act_paint = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_CANVAS_RECT.x + IMG_CANVAS_RECT.w / 2,
+        IMG_CANVAS_RECT.y + IMG_CANVAS_RECT.h / 2,
+        false,
+    )
+    .expect("hit IMG_CANVAS_RECT");
+    app.execute_mode_ui_action(act_paint).unwrap();
+    let act_apply = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_VIEW_HERO_BTN.x + 8,
+        IMG_VIEW_HERO_BTN.y + 8,
+        false,
+    )
+    .expect("hit IMG_VIEW_HERO_BTN");
+    app.execute_mode_ui_action(act_apply).unwrap();
+    let h_albedo = app.step_and_render().unwrap();
+
+    // 2. Dynamic sun angle & GI re-propagation via CycleSunAngle ('L')
+    app.handle_event(HostEvent::CycleSunAngle).unwrap();
+    assert_eq!(app.sun_angle_idx, 1);
+    let h_sun = app.step_and_render().unwrap();
+    assert_ne!(h_albedo, h_sun, "sun angle + GI update must change rendered frame");
+
+    // 3. CAD G-code export button writes RS-274 .nc to scratch + AssetDb
+    app.select_studio(StudioId::Cad);
+    let act_gcode = hit_test_mode_ui(
+        StudioId::Cad,
+        CAD_EXPORT_GCODE_BTN.x + 8,
+        CAD_EXPORT_GCODE_BTN.y + 8,
+        false,
+    )
+    .expect("hit CAD_EXPORT_GCODE_BTN");
+    app.execute_mode_ui_action(act_gcode).unwrap();
+    assert!(app.workspace.interactive.cad.last_gcode_bytes > 100);
+    let nc_path = resolve_scratch_file("filleted_bracket.nc");
+    let nc_text = std::fs::read_to_string(&nc_path).expect("saved .nc file");
+    assert!(nc_text.contains("G21"));
+    assert!(nc_text.contains("M30"));
+    let _ = std::fs::remove_file(&nc_path);
+
+    // 4. Audio per-track mute UI hit-testing + silent WAV verification
+    app.select_studio(StudioId::Audio);
+    for track in 0..4 {
+        let r = audio_track_mute_rect(track);
+        let act = hit_test_mode_ui(StudioId::Audio, r.x + 4, r.y + 4, false)
+            .expect("hit mute track");
+        app.execute_mode_ui_action(act).unwrap();
+    }
+    assert_eq!(app.workspace.interactive.audio.track_muted, [true; 4]);
+    let _ = app.workspace.interactive.audio.synthesize_wav();
+    assert_eq!(app.workspace.interactive.audio.last_peak, 0.0);
+    assert_eq!(app.workspace.context.core_copies, 0);
+}
