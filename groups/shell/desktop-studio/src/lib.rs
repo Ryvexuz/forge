@@ -2,8 +2,11 @@
 
 pub mod modes_ui;
 pub mod sculpt;
+pub mod session;
 pub mod viewport;
 pub mod win32_host;
+
+pub use session::{LatencyCsvLogger, ProceduralTextureGraph, StudioSessionData};
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -158,6 +161,7 @@ pub struct DesktopStudioApp {
     pub last_input_latency_ms: f32,
     pub max_input_latency_ms: f32,
     pub input_latency_samples: u64,
+    pub proc_graph: ProceduralTextureGraph,
     pub timeline_view: TimelineView,
     timeline_undo: UndoStack,
     timeline_undo_depth: usize,
@@ -277,6 +281,7 @@ impl DesktopStudioApp {
             last_input_latency_ms: 0.0,
             max_input_latency_ms: 0.0,
             input_latency_samples: 0,
+            proc_graph: ProceduralTextureGraph::new(),
             timeline_view: TimelineView::new(
                 build_studio_timeline(),
                 20,
@@ -1003,6 +1008,10 @@ impl DesktopStudioApp {
 
     /// Cycles the directional sun preset and re-propagates `VoxelGiGrid` bounce irradiance to GPU.
     pub fn cycle_sun_angle(&mut self) {
+        self.apply_sun_preset(self.sun_angle_idx + 1);
+    }
+
+    fn apply_sun_preset(&mut self, idx: usize) {
         struct SunPreset {
             label: &'static str,
             dir: [f32; 3],
@@ -1035,7 +1044,7 @@ impl DesktopStudioApp {
                 sky_col: [0.28, 0.35, 0.68],
             },
         ];
-        self.sun_angle_idx = (self.sun_angle_idx + 1) % SUN_PRESETS.len();
+        self.sun_angle_idx = idx % SUN_PRESETS.len();
         let p = &SUN_PRESETS[self.sun_angle_idx];
         let gi = build_terrain_gi_grid_with_sun(self.dag(), p.dir, p.sun_col, p.sky_col);
         if let Some(ref mut vis) = self.gpu_vis {
@@ -1054,6 +1063,11 @@ impl DesktopStudioApp {
             LevelBiome::Forest => LevelBiome::Volcanic,
             LevelBiome::Volcanic => LevelBiome::Alpine,
         };
+        self.apply_biome_palette();
+        self.active_biome
+    }
+
+    fn apply_biome_palette(&mut self) {
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for p in &self.sculpt_positions {
@@ -1116,7 +1130,110 @@ impl DesktopStudioApp {
         let view = self.compute_camera_view();
         self.last_cut = self.dag().select_cut(&view, &self.cut_config);
         self.mode_status = format!("biome: {}", self.active_biome.as_str().to_ascii_uppercase());
-        self.active_biome
+    }
+
+    /// Evaluates `ProceduralTextureGraph` (`groups/shell/nodegraph`), fills `TexturePaintCanvas`,
+    /// commits to `AssetDb`, and refreshes hero 3D albedo if active.
+    pub fn apply_procedural_nodegraph_to_canvas(&mut self) -> Result<f64, String> {
+        self.workspace.switch_mode(StudioMode::Paint);
+        let factor = self.proc_graph.cycle_blend_factor()?;
+        let tint = self.workspace.interactive.paint.brush_color;
+        let rgba = self.proc_graph.evaluate_rgba(tint)?;
+        self.workspace.interactive.paint.begin_stroke();
+        if rgba.len() == self.workspace.interactive.paint.pixels.len() {
+            self.workspace.interactive.paint.pixels = rgba;
+        }
+        let ver = self
+            .workspace
+            .interactive
+            .paint
+            .commit_to_asset_db(&mut self.workspace.context.doc.db);
+        self.workspace.context.selected_uri =
+            Some("textures://hero/painted_albedo.png".to_string());
+        if self.hero_mesh_active {
+            let _ = self.load_hero_mesh_to_visbuffer();
+        }
+        self.mode_status = format!("nodegraph B={factor:.2} -> v{ver}");
+        Ok(factor)
+    }
+
+    pub fn capture_session(&self) -> StudioSessionData {
+        let active_studio_idx = STUDIO_ORDER
+            .iter()
+            .position(|&s| s == self.active_studio)
+            .unwrap_or(0);
+        StudioSessionData {
+            active_studio_idx,
+            biome: self.active_biome,
+            sun_angle_idx: self.sun_angle_idx,
+            cad_solid_idx: self.workspace.interactive.cad.solid_kind_idx,
+            cad_fillet_r_m: self.workspace.interactive.cad.fillet_r_m,
+            geo_preset_idx: self.workspace.interactive.geo.preset_idx,
+            geo_elev_scale: self.workspace.interactive.geo.elevation_scale,
+            audio_bpm: self.workspace.interactive.audio.bpm,
+            audio_stereo: self.workspace.interactive.audio.stereo_export,
+            audio_steps: self.workspace.interactive.audio.steps,
+            audio_muted: self.workspace.interactive.audio.track_muted,
+            audio_gain: self.workspace.interactive.audio.track_gain,
+            media_playhead_sec: self.workspace.interactive.media.playhead_sec,
+            nodegraph_blend: self.proc_graph.blend_factor(),
+        }
+    }
+
+    pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
+        if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
+            self.select_studio(studio);
+        }
+        self.active_biome = data.biome;
+        self.apply_biome_palette();
+        self.apply_sun_preset(data.sun_angle_idx);
+        self.workspace.interactive.cad.solid_kind_idx = data.cad_solid_idx;
+        self.workspace.interactive.cad.fillet_r_m = data.cad_fillet_r_m.clamp(0.0, 0.03);
+        self.workspace.interactive.geo.preset_idx = data.geo_preset_idx % 3;
+        self.workspace.interactive.geo.elevation_scale = data.geo_elev_scale.clamp(1.0, 80.0);
+        self.workspace.interactive.geo.loaded_dem_name =
+            self.workspace.interactive.geo.preset_name().to_string();
+        let audio = &mut self.workspace.interactive.audio;
+        audio.bpm = data.audio_bpm.clamp(40.0, 240.0);
+        audio.stereo_export = data.audio_stereo;
+        audio.steps = data.audio_steps;
+        audio.track_muted = data.audio_muted;
+        audio.track_gain = data.audio_gain;
+        self.workspace
+            .interactive
+            .media
+            .scrub_to(data.media_playhead_sec);
+        self.sync_timeline_playhead_from_media();
+        self.proc_graph.set_blend_factor(data.nodegraph_blend)?;
+        self.mode_status = format!(
+            "session loaded ({})",
+            self.active_biome.as_str().to_ascii_uppercase()
+        );
+        Ok(())
+    }
+
+    pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
+        self.capture_session().save_to_path(path)
+    }
+
+    pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
+        let data = StudioSessionData::load_from_path(path)?;
+        self.apply_session(&data)?;
+        Ok(data)
+    }
+
+    pub fn run_script_text(&mut self, script: &str) -> Result<studio_shell::ScriptOutput, String> {
+        let out = studio_shell::exec_script(&mut self.workspace, script)
+            .map_err(|e| e.to_string())?;
+        if let Some(preset) = self
+            .presets
+            .iter()
+            .find(|p| p.default_mode == self.workspace.active_mode)
+        {
+            self.active_studio = preset.id;
+        }
+        self.verify_invariants()?;
+        Ok(out)
     }
 
     /// Evaluates `groups/shell/timeline` `AnimationDriver`, `AudioDriver`, and `VideoDriver` at the current playhead.
@@ -1700,6 +1817,9 @@ impl DesktopStudioApp {
             }
             ModeUiAction::ImageApplyToHero3d => {
                 let _ = self.load_hero_mesh_to_visbuffer()?;
+            }
+            ModeUiAction::ImageApplyProcGraph => {
+                let _ = self.apply_procedural_nodegraph_to_canvas()?;
             }
             ModeUiAction::DevScanWorkspace => {
                 let _ = self.scan_dev_workspace()?;
@@ -2761,6 +2881,8 @@ impl DesktopStudioApp {
             pen_pressure: self.pen_pressure,
             pen_active: self.pen_active,
             last_input_latency_ms: self.last_input_latency_ms,
+            proc_graph_blend: self.proc_graph.blend_factor(),
+            proc_graph_evals: self.proc_graph.eval_calls(),
             placement_tool_label: self.placement_tool.label(),
             placed_entity_count: self.placed_entities.len(),
             placed_entities: &self.placed_entities,
@@ -3174,11 +3296,42 @@ pub fn run_interactive_with_args(
     run_interactive_with_options(level_path, obj_path, None, false)
 }
 
+/// Executes a headless `.bs` studio automation script against a fresh `DesktopStudioApp`.
+pub fn run_studio_script_file(path: &Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read script {}: {e}", path.display()))?;
+    let mut app = DesktopStudioApp::new();
+    let out = app.run_script_text(&text)?;
+    let queries: Vec<String> = out
+        .queries
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    Ok(format!(
+        "script_ok cmds={} core_copies={} queries=[{}]",
+        out.executed_commands,
+        app.workspace.context.core_copies,
+        queries.join(",")
+    ))
+}
+
 /// Opens the interactive `1280 x 720` Broadsword Studio window with optional `.bslevel`, `.obj`, `.glb`, and auto-PIE `--play`.
 pub fn run_interactive_with_options(
     level_path: Option<&Path>,
     obj_path: Option<&Path>,
     glb_path: Option<&Path>,
+    start_playtest: bool,
+) -> Result<(), String> {
+    run_interactive_with_cli(level_path, obj_path, glb_path, None, None, start_playtest)
+}
+
+/// Opens the interactive `1280 x 720` Broadsword Studio window with full CLI asset, session, and latency CSV options.
+pub fn run_interactive_with_cli(
+    level_path: Option<&Path>,
+    obj_path: Option<&Path>,
+    glb_path: Option<&Path>,
+    session_path: Option<&Path>,
+    latency_csv_path: Option<&Path>,
     start_playtest: bool,
 ) -> Result<(), String> {
     let mut window = Win32Window::open(
@@ -3188,6 +3341,11 @@ pub fn run_interactive_with_options(
         Placement::Normal,
     )?;
     let mut app = DesktopStudioApp::new();
+    if let Some(p) = session_path
+        && p.is_file()
+    {
+        let _ = app.load_session_from_path(p)?;
+    }
     if let Some(p) = level_path {
         let _ = app.load_level_from_path(p)?;
     }
@@ -3201,6 +3359,9 @@ pub fn run_interactive_with_options(
         let _ = app.toggle_playtest();
     }
     let _ = app.run_active_preset()?;
+    let mut latency_logger = latency_csv_path
+        .map(LatencyCsvLogger::create)
+        .transpose()?;
     let mut audio_out = WinmmAudioOut::try_open(22_050, 2).ok();
     let mut last_audio_step: Option<usize> = None;
 
@@ -3208,6 +3369,9 @@ pub fn run_interactive_with_options(
         window.set_text_capture(app.is_dev_text_editing());
         for ev in window.pump() {
             if !app.handle_event(ev)? {
+                if let Some(p) = session_path {
+                    app.save_session_to_path(p)?;
+                }
                 return Ok(());
             }
         }
@@ -3238,8 +3402,19 @@ pub fn run_interactive_with_options(
         window.present(app.framebuffer())?;
         if let Some(ms) = window.take_last_present_latency_ms() {
             app.record_input_latency_ms(ms);
+            if let Some(ref mut logger) = latency_logger {
+                let _ = logger.log_sample(
+                    app.input_latency_samples,
+                    ms,
+                    app.pen_pressure,
+                    app.pen_active,
+                );
+            }
         }
         std::thread::sleep(Duration::from_millis(16));
+    }
+    if let Some(p) = session_path {
+        app.save_session_to_path(p)?;
     }
     Ok(())
 }

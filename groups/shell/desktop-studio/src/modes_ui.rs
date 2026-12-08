@@ -54,6 +54,7 @@ pub enum ModeUiAction {
     ImageCommitAssetDb,
     ImageExportPng,
     ImageApplyToHero3d,
+    ImageApplyProcGraph,
     // Dev
     DevScanWorkspace,
     DevPrevCrate,
@@ -117,6 +118,8 @@ pub struct ModePanelView<'a> {
     pub active_biome_label: &'a str,
     pub timeline_view: &'a TimelineView,
     pub timeline_sample: TimelineDriverSample,
+    pub proc_graph_blend: f64,
+    pub proc_graph_evals: u64,
 }
 
 // Shared layout rectangles inside the Left Inspector (`x = 24..318, y = 122..346`).
@@ -150,7 +153,8 @@ pub const IMG_RAD_DEC_BTN: UiRect = UiRect::new(170, 198, 32, 20);
 pub const IMG_RAD_INC_BTN: UiRect = UiRect::new(206, 198, 32, 20);
 pub const IMG_COMMIT_BTN: UiRect = UiRect::new(170, 224, 66, 22);
 pub const IMG_EXPORT_PNG_BTN: UiRect = UiRect::new(242, 224, 68, 22);
-pub const IMG_VIEW_HERO_BTN: UiRect = UiRect::new(170, 250, 140, 22);
+pub const IMG_VIEW_HERO_BTN: UiRect = UiRect::new(170, 250, 76, 22);
+pub const IMG_PROC_GRAPH_BTN: UiRect = UiRect::new(250, 250, 60, 22);
 
 // Dev rects
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
@@ -309,6 +313,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::ImageExportPng)
             } else if IMG_VIEW_HERO_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageApplyToHero3d)
+            } else if IMG_PROC_GRAPH_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageApplyProcGraph)
             } else {
                 None
             }
@@ -671,7 +677,8 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     );
     draw_button(fb, IMG_COMMIT_BTN, "DB", accent, false);
     draw_button(fb, IMG_EXPORT_PNG_BTN, "PNG", rgb(98, 218, 164), true);
-    draw_button(fb, IMG_VIEW_HERO_BTN, "APPLY -> 3D", accent, true);
+    draw_button(fb, IMG_VIEW_HERO_BTN, "3D HERO", accent, true);
+    draw_button(fb, IMG_PROC_GRAPH_BTN, "NODE+", rgb(118, 210, 245), true);
 
     fb.draw_text(
         32,
@@ -684,8 +691,11 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         32,
         296,
         1,
-        "URI: textures://hero/painted_albedo.png",
-        rgb(194, 206, 228),
+        &format!(
+            "NODEGRAPH: B={:.2} | EVALS={}",
+            view.proc_graph_blend, view.proc_graph_evals
+        ),
+        rgb(142, 214, 248),
     );
     fb.draw_text(
         32,

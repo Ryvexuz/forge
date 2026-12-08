@@ -520,6 +520,8 @@ pub struct ViewportRenderState<'a> {
     pub pen_pressure: f32,
     pub pen_active: bool,
     pub last_input_latency_ms: f32,
+    pub proc_graph_blend: f64,
+    pub proc_graph_evals: u64,
     pub placement_tool_label: &'a str,
     pub placed_entity_count: usize,
     pub placed_entities: &'a [LevelEntity],
@@ -602,6 +604,8 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             active_biome_label: state.active_biome_label,
             timeline_view: state.timeline_view,
             timeline_sample: state.timeline_sample,
+            proc_graph_blend: state.proc_graph_blend,
+            proc_graph_evals: state.proc_graph_evals,
         };
         render_mode_panel(fb, &mode_view, accent);
 

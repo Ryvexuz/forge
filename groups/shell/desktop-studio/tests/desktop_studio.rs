@@ -1453,3 +1453,95 @@ fn wave_g_pen_pressure_latency_stereo_audio_dev_clippy_and_biome_handoff() {
     }
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn wave_h_live_nodegraph_session_roundtrip_script_and_latency_csv() {
+    use desktop_studio::modes_ui::{
+        IMG_PROC_GRAPH_BTN, hit_test_mode_ui, resolve_scratch_file,
+    };
+    use desktop_studio::{LatencyCsvLogger, StudioSessionData, run_studio_script_file};
+    use live_link::level::LevelBiome;
+    use studio_shell::StudioId;
+
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+
+    // 1. Live hosted 4-node `nodegraph` procedural texture evaluation + lazy caching + Undo/Redo
+    assert_eq!(app.proc_graph.node_count(), 4);
+    assert_eq!(app.proc_graph.eval_calls(), 0);
+    app.select_studio(StudioId::ImageTexture);
+    let baseline = app.workspace.interactive.paint.pixels.clone();
+
+    let act_node = hit_test_mode_ui(
+        StudioId::ImageTexture,
+        IMG_PROC_GRAPH_BTN.x + 8,
+        IMG_PROC_GRAPH_BTN.y + 8,
+        false,
+    )
+    .expect("hit IMG_PROC_GRAPH_BTN");
+    app.execute_mode_ui_action(act_node).unwrap();
+    // First demand evaluates all 4 nodes; subsequent blend parameter edits re-evaluate ONLY the downstream blend node.
+    assert_eq!(app.proc_graph.eval_calls(), 4);
+    assert_ne!(app.workspace.interactive.paint.pixels, baseline);
+    let b1 = app.proc_graph.blend_factor();
+
+    app.execute_mode_ui_action(act_node).unwrap();
+    assert_eq!(app.proc_graph.eval_calls(), 5);
+    assert_ne!(app.proc_graph.blend_factor(), b1);
+
+    assert!(app.proc_graph.undo().unwrap());
+    assert!((app.proc_graph.blend_factor() - b1).abs() < 1e-6);
+    assert!(app.proc_graph.redo().unwrap());
+
+    // 2. Unified `BSSESSION 1` save/load round-trip + hostile malformed rejection
+    app.select_studio(StudioId::Audio);
+    app.cycle_biome(); // Alpine -> Forest
+    app.cycle_sun_angle();
+    app.workspace.interactive.cad.cycle_solid();
+    app.workspace.interactive.audio.bpm = 138.0;
+    app.workspace.interactive.audio.toggle_track_mute(2);
+    app.workspace.interactive.audio.adjust_track_gain(1, -0.45);
+    app.workspace.interactive.media.scrub_to(7.25);
+
+    let sess_path = resolve_scratch_file("wave_h_test.bssession");
+    app.save_session_to_path(&sess_path).unwrap();
+
+    let mut restored = DesktopStudioApp::new();
+    let loaded_data = restored.load_session_from_path(&sess_path).unwrap();
+    let _ = std::fs::remove_file(&sess_path);
+    assert_eq!(loaded_data.biome, LevelBiome::Forest);
+    assert_eq!(restored.active_studio, StudioId::Audio);
+    assert_eq!(restored.active_biome, LevelBiome::Forest);
+    assert!((restored.workspace.interactive.audio.bpm - 138.0).abs() < 1e-2);
+    assert!(restored.workspace.interactive.audio.track_muted[2]);
+    assert!((restored.workspace.interactive.media.playhead_sec - 7.25).abs() < 1e-2);
+    assert!(
+        (restored.proc_graph.blend_factor() - app.proc_graph.blend_factor()).abs() < 1e-4
+    );
+    assert!(StudioSessionData::from_text("BAD HEADER\nstudio=0").is_err());
+
+    // 3. Studio CLI batch script execution
+    let script_path = resolve_scratch_file("wave_h_recipe.bs");
+    std::fs::write(
+        &script_path,
+        "# Wave H smoke recipe\nrun_studio cad\nquery core_copies\nquery asset_count\n",
+    )
+    .unwrap();
+    let summary = run_studio_script_file(&script_path).unwrap();
+    let _ = std::fs::remove_file(&script_path);
+    assert!(summary.contains("script_ok cmds=3 core_copies=0"));
+
+    // 4. Versioned tablet latency CSV logging
+    let csv_path = resolve_scratch_file("wave_h_latency.csv");
+    {
+        let mut logger = LatencyCsvLogger::create(&csv_path).unwrap();
+        logger.log_sample(1, 2.345, 0.45, true).unwrap();
+        logger.log_sample(2, 4.100, 0.90, false).unwrap();
+    }
+    let csv = std::fs::read_to_string(&csv_path).unwrap();
+    let _ = std::fs::remove_file(&csv_path);
+    assert!(csv.starts_with("version,sample_idx,latency_ms,pen_pressure,pen_active"));
+    assert!(csv.contains("1,1,2.345,0.450,1"));
+    assert!(csv.contains("1,2,4.100,0.900,0"));
+    assert_eq!(app.workspace.context.core_copies, 0);
+}

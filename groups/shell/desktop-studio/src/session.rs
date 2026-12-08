@@ -1,0 +1,439 @@
+//! Hosted `nodegraph` procedural texture pipeline (`Node 1.7`), unified `BSSESSION 1`
+//! workspace persistence (`Nodes 4.2`-`4.7`), and tablet latency CSV logging (`Nodes 1.1`/`2.2`).
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use live_link::level::LevelBiome;
+use nodegraph::eval::Evaluator;
+use nodegraph::graph::{Graph, GraphError, NodeId, Position};
+use nodegraph::history::{Command, History};
+use nodegraph::kind::KindRegistry;
+use nodegraph::kinds::register_all;
+use nodegraph::value::Value;
+
+struct SetParamCmd {
+    node: NodeId,
+    name: String,
+    new_value: Value,
+    old_value: Option<Value>,
+}
+
+impl Command<Graph, GraphError> for SetParamCmd {
+    fn apply(&mut self, target: &mut Graph) -> Result<(), GraphError> {
+        let prev = target.set_param(self.node, &self.name, self.new_value.clone())?;
+        self.old_value = Some(prev);
+        Ok(())
+    }
+
+    fn undo(&mut self, target: &mut Graph) -> Result<(), GraphError> {
+        let Some(ref prev) = self.old_value else {
+            return Err(GraphError::UnknownNode(self.node));
+        };
+        let _ = target.set_param(self.node, &self.name, prev.clone())?;
+        Ok(())
+    }
+}
+
+/// Live 4-node procedural image graph (`gradient -> blur -> blend <- solid`) backed by `groups/shell/nodegraph`.
+pub struct ProceduralTextureGraph {
+    registry: KindRegistry,
+    graph: Graph,
+    evaluator: Evaluator,
+    history: History<'static, Graph, GraphError>,
+    blend_node: NodeId,
+}
+
+impl Default for ProceduralTextureGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProceduralTextureGraph {
+    pub fn new() -> Self {
+        let mut registry = KindRegistry::new();
+        register_all(&mut registry).expect("nodegraph built-in kinds register cleanly");
+
+        let mut graph = Graph::new();
+        let grad = graph
+            .add_node(
+                &registry,
+                "image.gradient",
+                vec![Value::Int(64), Value::Int(64)],
+                Position { x: 0.0, y: 0.0 },
+            )
+            .expect("image.gradient");
+        let blur = graph
+            .add_node(&registry, "image.blur", vec![], Position { x: 160.0, y: 0.0 })
+            .expect("image.blur");
+        let solid = graph
+            .add_node(
+                &registry,
+                "image.solid",
+                vec![Value::Int(64), Value::Int(64), Value::F64(0.72)],
+                Position { x: 160.0, y: 90.0 },
+            )
+            .expect("image.solid");
+        let blend_node = graph
+            .add_node(
+                &registry,
+                "image.blend",
+                vec![Value::F64(0.35)],
+                Position { x: 320.0, y: 40.0 },
+            )
+            .expect("image.blend");
+
+        graph.connect(grad, "out", blur, "a").expect("grad->blur");
+        graph.connect(blur, "out", blend_node, "a").expect("blur->blend.a");
+        graph.connect(solid, "out", blend_node, "b").expect("solid->blend.b");
+
+        Self {
+            registry,
+            graph,
+            evaluator: Evaluator::new(),
+            history: History::new(),
+            blend_node,
+        }
+    }
+
+    pub fn blend_factor(&self) -> f64 {
+        self.graph
+            .node(self.blend_node)
+            .and_then(|n| n.params.iter().find(|(k, _)| k == "factor"))
+            .and_then(|(_, v)| match v {
+                Value::F64(f) => Some(*f),
+                _ => None,
+            })
+            .unwrap_or(0.35)
+    }
+
+    pub fn set_blend_factor(&mut self, factor: f64) -> Result<(), String> {
+        if !factor.is_finite() {
+            return Err("nodegraph blend factor must be finite".to_string());
+        }
+        let clamped = factor.clamp(0.0, 1.0);
+        let cmd = Box::new(SetParamCmd {
+            node: self.blend_node,
+            name: "factor".to_string(),
+            new_value: Value::F64(clamped),
+            old_value: None,
+        });
+        self.history
+            .run(&mut self.graph, cmd)
+            .map_err(|e| format!("nodegraph edit failed: {e}"))
+    }
+
+    pub fn cycle_blend_factor(&mut self) -> Result<f64, String> {
+        const STEPS: [f64; 4] = [0.20, 0.45, 0.70, 0.90];
+        let cur = self.blend_factor();
+        let next = STEPS
+            .iter()
+            .copied()
+            .find(|&s| s > cur + 0.04)
+            .unwrap_or(STEPS[0]);
+        self.set_blend_factor(next)?;
+        Ok(next)
+    }
+
+    pub fn undo(&mut self) -> Result<bool, String> {
+        self.history
+            .undo(&mut self.graph)
+            .map_err(|e| format!("nodegraph undo failed: {e}"))
+    }
+
+    pub fn redo(&mut self) -> Result<bool, String> {
+        self.history
+            .redo(&mut self.graph)
+            .map_err(|e| format!("nodegraph redo failed: {e}"))
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.history.undo_len()
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.graph.nodes().count()
+    }
+
+    pub fn eval_calls(&self) -> u64 {
+        self.evaluator.stats().calls
+    }
+
+    pub fn evaluate_rgba(&mut self, tint: [u8; 4]) -> Result<Vec<[u8; 4]>, String> {
+        let out = self
+            .evaluator
+            .evaluate(&self.graph, &self.registry, (self.blend_node, "out"))
+            .map_err(|e| format!("nodegraph evaluation failed: {e}"))?;
+        let Value::Image(img) = out else {
+            return Err("nodegraph blend node did not produce an image".to_string());
+        };
+        let tr = f32::from(tint[0]);
+        let tg = f32::from(tint[1]);
+        let tb = f32::from(tint[2]);
+        Ok(img
+            .pixels
+            .into_iter()
+            .map(|luma| {
+                let s = luma.clamp(0.0, 1.0);
+                let r = (24.0 + s * tr * 0.92).round().clamp(0.0, 255.0) as u8;
+                let g = (28.0 + s * tg * 0.92).round().clamp(0.0, 255.0) as u8;
+                let b = (36.0 + s * tb * 0.92).round().clamp(0.0, 255.0) as u8;
+                [r, g, b, 255]
+            })
+            .collect())
+    }
+}
+
+pub const SESSION_HEADER: &str = "BSSESSION 1";
+
+/// Unified cross-studio workspace snapshot (`BSSESSION 1`) persisted cleanly with zero external deps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudioSessionData {
+    pub active_studio_idx: usize,
+    pub biome: LevelBiome,
+    pub sun_angle_idx: usize,
+    pub cad_solid_idx: usize,
+    pub cad_fillet_r_m: f32,
+    pub geo_preset_idx: usize,
+    pub geo_elev_scale: f32,
+    pub audio_bpm: f32,
+    pub audio_stereo: bool,
+    pub audio_steps: [[bool; 16]; 4],
+    pub audio_muted: [bool; 4],
+    pub audio_gain: [f32; 4],
+    pub media_playhead_sec: f32,
+    pub nodegraph_blend: f64,
+}
+
+impl StudioSessionData {
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(SESSION_HEADER);
+        out.push('\n');
+        out.push_str(&format!("studio={}\n", self.active_studio_idx));
+        out.push_str(&format!("biome={}\n", self.biome.as_str()));
+        out.push_str(&format!("sun={}\n", self.sun_angle_idx));
+        out.push_str(&format!("cad_solid={}\n", self.cad_solid_idx));
+        out.push_str(&format!("cad_fillet={:.6}\n", self.cad_fillet_r_m));
+        out.push_str(&format!("geo_preset={}\n", self.geo_preset_idx));
+        out.push_str(&format!("geo_elev={:.6}\n", self.geo_elev_scale));
+        out.push_str(&format!("audio_bpm={:.4}\n", self.audio_bpm));
+        out.push_str(&format!("audio_stereo={}\n", if self.audio_stereo { 1 } else { 0 }));
+        out.push_str(&format!(
+            "audio_muted={},{},{},{}\n",
+            u8::from(self.audio_muted[0]),
+            u8::from(self.audio_muted[1]),
+            u8::from(self.audio_muted[2]),
+            u8::from(self.audio_muted[3])
+        ));
+        out.push_str(&format!(
+            "audio_gain={:.4},{:.4},{:.4},{:.4}\n",
+            self.audio_gain[0], self.audio_gain[1], self.audio_gain[2], self.audio_gain[3]
+        ));
+        for (t, row) in self.audio_steps.iter().enumerate() {
+            let bits: String = row.iter().map(|&on| if on { '1' } else { '0' }).collect();
+            out.push_str(&format!("audio_step_{t}={bits}\n"));
+        }
+        out.push_str(&format!("media_playhead={:.6}\n", self.media_playhead_sec));
+        out.push_str(&format!("nodegraph_blend={:.6}\n", self.nodegraph_blend));
+        out
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let Some(first) = lines.next() else {
+            return Err("empty session file".to_string());
+        };
+        if first != SESSION_HEADER {
+            return Err(format!("invalid session header '{first}' (expected '{SESSION_HEADER}')"));
+        }
+
+        let mut data = Self {
+            active_studio_idx: 0,
+            biome: LevelBiome::Alpine,
+            sun_angle_idx: 0,
+            cad_solid_idx: 0,
+            cad_fillet_r_m: 0.012,
+            geo_preset_idx: 0,
+            geo_elev_scale: 18.0,
+            audio_bpm: 120.0,
+            audio_stereo: true,
+            audio_steps: [[false; 16]; 4],
+            audio_muted: [false; 4],
+            audio_gain: [1.0; 4],
+            media_playhead_sec: 2.0,
+            nodegraph_blend: 0.35,
+        };
+
+        for line in lines {
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(format!("malformed session line '{line}'"));
+            };
+            match k {
+                "studio" => {
+                    let idx: usize = v.parse().map_err(|_| format!("bad studio '{v}'"))?;
+                    if idx >= 9 {
+                        return Err(format!("studio index {idx} out of range"));
+                    }
+                    data.active_studio_idx = idx;
+                }
+                "biome" => {
+                    data.biome = LevelBiome::parse(v)
+                        .map_err(|e| format!("unknown session biome '{v}': {e}"))?;
+                }
+                "sun" => {
+                    data.sun_angle_idx = v.parse().map_err(|_| format!("bad sun '{v}'"))?;
+                }
+                "cad_solid" => {
+                    data.cad_solid_idx = v.parse().map_err(|_| format!("bad cad_solid '{v}'"))?;
+                }
+                "cad_fillet" => {
+                    data.cad_fillet_r_m = parse_finite_f32(v, k)?;
+                }
+                "geo_preset" => {
+                    data.geo_preset_idx = v.parse().map_err(|_| format!("bad geo_preset '{v}'"))?;
+                }
+                "geo_elev" => {
+                    data.geo_elev_scale = parse_finite_f32(v, k)?;
+                }
+                "audio_bpm" => {
+                    data.audio_bpm = parse_finite_f32(v, k)?.clamp(40.0, 240.0);
+                }
+                "audio_stereo" => {
+                    data.audio_stereo = match v {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err(format!("invalid audio_stereo '{v}'")),
+                    };
+                }
+                "audio_muted" => {
+                    let parts: Vec<&str> = v.split(',').collect();
+                    if parts.len() != 4 {
+                        return Err("audio_muted must have 4 entries".to_string());
+                    }
+                    for (i, p) in parts.iter().enumerate() {
+                        data.audio_muted[i] = match *p {
+                            "1" => true,
+                            "0" => false,
+                            _ => return Err(format!("invalid mute flag '{p}'")),
+                        };
+                    }
+                }
+                "audio_gain" => {
+                    let parts: Vec<&str> = v.split(',').collect();
+                    if parts.len() != 4 {
+                        return Err("audio_gain must have 4 entries".to_string());
+                    }
+                    for (i, p) in parts.iter().enumerate() {
+                        data.audio_gain[i] = parse_finite_f32(p, "audio_gain")?.clamp(0.0, 1.5);
+                    }
+                }
+                "audio_step_0" | "audio_step_1" | "audio_step_2" | "audio_step_3" => {
+                    let t: usize = k["audio_step_".len()..]
+                        .parse()
+                        .map_err(|_| format!("bad step key '{k}'"))?;
+                    if v.len() != 16 || !v.bytes().all(|b| b == b'0' || b == b'1') {
+                        return Err(format!("invalid 16-step bitstring '{v}'"));
+                    }
+                    for (s, ch) in v.bytes().enumerate() {
+                        data.audio_steps[t][s] = ch == b'1';
+                    }
+                }
+                "media_playhead" => {
+                    data.media_playhead_sec = parse_finite_f32(v, k)?.max(0.0);
+                }
+                "nodegraph_blend" => {
+                    let f: f64 = v.parse().map_err(|_| format!("bad float '{v}'"))?;
+                    if !f.is_finite() {
+                        return Err("non-finite nodegraph_blend".to_string());
+                    }
+                    data.nodegraph_blend = f.clamp(0.0, 1.0);
+                }
+                other => return Err(format!("unknown session key '{other}'")),
+            }
+        }
+        Ok(data)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create session dir: {e}"))?;
+        }
+        std::fs::write(path, self.to_text().as_bytes())
+            .map_err(|e| format!("failed to save session {}: {e}", path.display()))
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read session {}: {e}", path.display()))?;
+        Self::from_text(&text)
+    }
+}
+
+fn parse_finite_f32(raw: &str, name: &str) -> Result<f32, String> {
+    let v: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid float for {name}: '{raw}'"))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite float for {name}: '{raw}'"));
+    }
+    Ok(v)
+}
+
+/// Versioned CSV logger for Win32 input-to-present latency and stylus pressure (`Nodes 1.1`/`2.2`).
+pub struct LatencyCsvLogger {
+    writer: BufWriter<File>,
+}
+
+impl LatencyCsvLogger {
+    pub fn create(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create latency log dir: {e}"))?;
+        }
+        let file = File::create(path)
+            .map_err(|e| format!("failed to create latency log {}: {e}", path.display()))?;
+        let mut writer = BufWriter::new(file);
+        writeln!(writer, "version,sample_idx,latency_ms,pen_pressure,pen_active")
+            .map_err(|e| format!("failed to write CSV header: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("failed to flush CSV header: {e}"))?;
+        Ok(Self { writer })
+    }
+
+    pub fn log_sample(
+        &mut self,
+        sample_idx: u64,
+        latency_ms: f32,
+        pen_pressure: f32,
+        pen_active: bool,
+    ) -> Result<(), String> {
+        let lat = if latency_ms.is_finite() {
+            latency_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let pres = if pen_pressure.is_finite() {
+            pen_pressure.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        writeln!(
+            self.writer,
+            "1,{sample_idx},{lat:.3},{pres:.3},{}",
+            u8::from(pen_active)
+        )
+        .map_err(|e| format!("failed to write latency CSV sample: {e}"))?;
+        self.writer
+            .flush()
+            .map_err(|e| format!("failed to flush latency CSV sample: {e}"))
+    }
+}

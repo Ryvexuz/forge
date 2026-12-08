@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 
 use desktop_studio::{
-    export_deliverables_bundle, run_interactive_with_options, run_smoke_session,
+    export_deliverables_bundle, run_interactive_with_cli, run_smoke_session, run_studio_script_file,
 };
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        if let Err(err) = run_interactive_with_options(None, None, None, false) {
+        if let Err(err) = run_interactive_with_cli(None, None, None, None, None, false) {
             eprintln!("broadsword_studio: error: {err}");
             std::process::exit(1);
         }
@@ -20,6 +20,9 @@ fn main() {
     let mut level_path: Option<PathBuf> = None;
     let mut obj_path: Option<PathBuf> = None;
     let mut glb_path: Option<PathBuf> = None;
+    let mut session_path: Option<PathBuf> = None;
+    let mut latency_csv_path: Option<PathBuf> = None;
+    let mut script_path: Option<PathBuf> = None;
     let mut deliverables_dir: Option<PathBuf> = None;
     let mut start_playtest = false;
     let mut corrupt = false;
@@ -49,6 +52,30 @@ fn main() {
                     std::process::exit(1);
                 };
                 glb_path = Some(PathBuf::from(raw));
+            }
+            "--session" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --session requires a .bssession path");
+                    std::process::exit(1);
+                };
+                session_path = Some(PathBuf::from(raw));
+            }
+            "--log-latency" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --log-latency requires a .csv path");
+                    std::process::exit(1);
+                };
+                latency_csv_path = Some(PathBuf::from(raw));
+            }
+            "--script" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("broadsword_studio: --script requires a script file path");
+                    std::process::exit(1);
+                };
+                script_path = Some(PathBuf::from(raw));
             }
             "--export-deliverables" => {
                 i += 1;
@@ -80,7 +107,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--play] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--smoke-frames <n>] [--corrupt-studio]"
                 );
                 return;
             }
@@ -90,6 +117,19 @@ fn main() {
             }
         }
         i += 1;
+    }
+
+    if let Some(script) = script_path {
+        match run_studio_script_file(&script) {
+            Ok(summary) => {
+                println!("broadsword_studio: {summary}");
+                return;
+            }
+            Err(err) => {
+                eprintln!("broadsword_studio: script failed: {err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if let Some(dir) = deliverables_dir {
@@ -106,10 +146,12 @@ fn main() {
     }
 
     if smoke_frames.is_none() && !corrupt {
-        if let Err(err) = run_interactive_with_options(
+        if let Err(err) = run_interactive_with_cli(
             level_path.as_deref(),
             obj_path.as_deref(),
             glb_path.as_deref(),
+            session_path.as_deref(),
+            latency_csv_path.as_deref(),
             start_playtest,
         ) {
             eprintln!("broadsword_studio: error: {err}");
