@@ -114,16 +114,16 @@ impl Json {
     }
 
     fn f32(&self) -> f32 {
-        let v: f32 = self.num().parse().expect(self.num());
+        let v: f32 = self.num().parse().unwrap_or_else(|_| panic!("{}", self.num()));
         v
     }
 
     fn f64(&self) -> f64 {
-        self.num().parse().expect(self.num())
+        self.num().parse().unwrap_or_else(|_| panic!("{}", self.num()))
     }
 
     fn u64(&self) -> u64 {
-        self.num().parse().expect(self.num())
+        self.num().parse().unwrap_or_else(|_| panic!("{}", self.num()))
     }
 
     fn bool(&self) -> bool {
@@ -819,8 +819,10 @@ fn decoder_reads_the_broadsword_triangle_fixture() {
 
 #[test]
 fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
-    let mut cfg = Config::default();
-    cfg.duration = 0.04;
+    let cfg = Config {
+        duration: 0.04,
+        ..Default::default()
+    };
     let (samples, _, result) = run_checked_with_contact(&cfg);
     assert!(result.is_ok(), "{result:?}");
     let mut sim = Sim::new(cfg.clone());
@@ -839,7 +841,7 @@ fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
     assert_eq!(exported.frames.len(), samples.len());
     assert_eq!(
         exported.manifest,
-        format!("gltf-replay 1\ndt 0.01\nframes 5\nnodes 8\nstructure cube\n")
+        "gltf-replay 1\ndt 0.01\nframes 5\nnodes 8\nstructure cube\n"
     );
     assert!(recorded[0][0].y > recorded[4][0].y, "the cube did not fall");
     for (i, frame) in exported.frames.iter().enumerate() {
@@ -873,10 +875,9 @@ fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
         assert!(outward(&decoded, center), "frame {i} winds inward");
     }
     let again = export_sim(
-        Sim::new({
-            let mut c = Config::default();
-            c.duration = 0.04;
-            c
+        Sim::new(Config {
+            duration: 0.04,
+            ..Default::default()
         }),
         false,
         DEFAULT_BEAM_RADIUS,
@@ -887,9 +888,11 @@ fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
 
 #[test]
 fn an_untilted_cube_is_the_lattice_skin() {
-    let mut cfg = Config::default();
-    cfg.duration = 0.0;
-    cfg.tilt = false;
+    let cfg = Config {
+        duration: 0.0,
+        tilt: false,
+        ..Default::default()
+    };
     let exported = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(exported.structure, "skin");
     assert_eq!(exported.frames.len(), 1);
@@ -1051,17 +1054,21 @@ fn wide_index_buffers_use_unsigned_int() {
 
 #[test]
 fn a_huge_duration_is_refused_and_one_frame_past_the_cap_is_too() {
-    let mut huge = Config::default();
-    huge.duration = 1e20;
+    let huge = Config {
+        duration: 1e20,
+        ..Default::default()
+    };
     let err = export_sim(Sim::new(huge), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(err.contains("too many frames"), "{err}");
     assert!(err.contains(&MAX_FRAMES.to_string()), "{err}");
     assert!(!err.contains("overflow"), "{err}");
 
     // dt 0.01 and duration 20 s is 2000 steps plus the pose at t = 0: 2001 frames.
-    let mut over = Config::default();
-    over.duration = 20.0;
-    over.dt = 0.01;
+    let over = Config {
+        duration: 20.0,
+        dt: 0.01,
+        ..Default::default()
+    };
     let err = export_sim(Sim::new(over), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(
         err.contains(&format!("too many frames: {} ", MAX_FRAMES + 1)),
@@ -1131,8 +1138,10 @@ fn refusals_name_the_problem() {
     let err = structure_from_mesh(&mesh).unwrap_err();
     assert!(err.contains("too many triangles"), "{err}");
 
-    let mut cfg = Config::default();
-    cfg.duration = 30.0;
+    let cfg = Config {
+        duration: 30.0,
+        ..Default::default()
+    };
     let err = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(err.contains("too many frames"), "{err}");
     assert!(err.contains(&MAX_FRAMES.to_string()));
@@ -1384,8 +1393,10 @@ fn exported_directories_round_trip_through_the_player_grammar() {
         "a single-material frame at the triangle cap stays within the player's 32 MiB file cap"
     );
 
-    let mut cfg = Config::default();
-    cfg.duration = 0.04;
+    let cfg = Config {
+        duration: 0.04,
+        ..Default::default()
+    };
     let sim = Sim::new(cfg.clone());
     let start = sim.pos.clone();
     let exported = export_sim(Sim::new(cfg.clone()), false, DEFAULT_BEAM_RADIUS).unwrap();
@@ -1413,8 +1424,10 @@ fn exported_directories_round_trip_through_the_player_grammar() {
     };
     assert!(min_y(&last) < min_y(&first), "the cube did not fall");
 
-    let mut held = Config::default();
-    held.duration = 0.0;
+    let held = Config {
+        duration: 0.0,
+        ..Default::default()
+    };
     let short = export_sim(Sim::new(held), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(short.frames.len(), 1);
     let stale = std::fs::read(dir.join("frame_000004.gltf")).unwrap();

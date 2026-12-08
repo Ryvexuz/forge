@@ -142,7 +142,7 @@ fn edit_one_car(path: &str) {
     let mut ed = Editor::new(skin);
     let front = front_faces(ed.mesh());
     assert!(
-        front.len() >= 1,
+        !front.is_empty(),
         "the nose has no front faces: {}",
         ed.mesh().faces.len()
     );
@@ -206,10 +206,10 @@ fn extruded_nose_follows_the_accent_into_the_wall() {
     }
     let posed = ed.pose(&world.sim.pos).unwrap();
     let mut moved = 0.0_f64;
-    for i in 0..posed.pos.len() {
+    for (i, &p) in posed.pos.iter().enumerate() {
         let (node, offset) = ed.follow(i).unwrap();
         let expect = world.sim.pos[node as usize] + offset;
-        let gap = (posed.pos[i] - expect).length();
+        let gap = (p - expect).length();
         assert!(gap < 1e-12, "vertex {i} is {gap} m off its node");
         moved = moved.max((world.sim.pos[node as usize] - rest_nodes[node as usize]).length());
     }

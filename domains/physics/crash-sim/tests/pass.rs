@@ -59,7 +59,7 @@ fn summary_line(text: &str) -> String {
         .to_string()
 }
 
-fn car_line<'a>(text: &'a str, i: usize) -> &'a str {
+fn car_line(text: &str, i: usize) -> &str {
     text.lines()
         .find(|l| l.starts_with(&format!("car {i} ")))
         .unwrap_or_else(|| panic!("no car {i}\n{text}"))

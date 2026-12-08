@@ -127,8 +127,8 @@ fn inflate_follows_the_outward_corner_normal_and_undo_restores_the_bytes() {
     let normal = Vec3::new(1.0, 1.0, 1.0).normalized().unwrap();
     let expected = corner + normal * 0.1;
     assert_eq!(ed.mesh().pos[7], expected);
-    for i in 0..7 {
-        assert_eq!(ed.mesh().pos[i], rest[i]);
+    for (i, &r) in rest.iter().enumerate().take(7) {
+        assert_eq!(ed.mesh().pos[i], r);
     }
     assert_eq!(ed.mesh().faces, faces);
     assert_eq!(ed.selected(), &std::collections::BTreeSet::from([0]));
@@ -412,7 +412,7 @@ fn a_sculpted_skin_still_compiles_to_beams_of_positive_length() {
     )
     .unwrap();
     assert_eq!(coupled.body.nodes.len(), ed.mesh().pos.len());
-    assert!(coupled.body.beams.len() > 0);
+    assert!(!coupled.body.beams.is_empty());
     assert!(coupled.body.beams.iter().all(|b| b.rest > 0.0));
     assert!(coupled.body.nodes.iter().all(|n| n.mass > 0.0));
 }

@@ -1,0 +1,2111 @@
+//! Interactive state engines for CAD, Geo, Image/Texture Paint, Dev Self-Host, and Audio/DAW Studios.
+
+use std::collections::BTreeMap;
+use std::f32::consts::TAU;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use asset_db::{AssetDb, AssetKind};
+use live_link::{
+    EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel,
+    encode_pcm16_stereo_wav_bytes, encode_pcm16_wav_bytes, export_dem_contour_svg, export_edl_text,
+    export_parametric_gcode, export_parametric_step_ap214, export_pcb_excellon_drl,
+    export_pcb_gerber_rs274x, export_rgba_png_bytes, generate_synthetic_dem_ascii,
+};
+
+const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
+const GEO_PRESETS: [(&str, LevelBiome); 3] = [
+    ("alpine_ridge", LevelBiome::Alpine),
+    ("volcanic_caldera", LevelBiome::Volcanic),
+    ("river_canyon", LevelBiome::Forest),
+];
+const PAINT_PALETTE: [[u8; 4]; 6] = [
+    [235, 140, 52, 255],  // Forge Amber
+    [68, 178, 224, 255],  // Glacier Cyan
+    [88, 186, 98, 255],   // Alpine Moss
+    [214, 72, 64, 255],   // Volcanic Ember
+    [232, 232, 238, 255], // Chalk White
+    [34, 38, 46, 255],    // Slate Charcoal
+];
+
+#[derive(Debug, Clone)]
+pub struct CadStudioState {
+    pub solid_kind_idx: usize,
+    pub dims_m: [f32; 3],
+    pub fillet_r_m: f32,
+    pub last_step_bytes: usize,
+    pub last_stl_bytes: usize,
+    pub last_gcode_bytes: usize,
+    pub last_tri_count: usize,
+}
+
+impl Default for CadStudioState {
+    fn default() -> Self {
+        Self {
+            solid_kind_idx: 0,
+            dims_m: [0.24, 0.14, 0.08],
+            fillet_r_m: 0.012,
+            last_step_bytes: 0,
+            last_stl_bytes: 0,
+            last_gcode_bytes: 0,
+            last_tri_count: 0,
+        }
+    }
+}
+
+impl CadStudioState {
+    pub fn solid_name(&self) -> &'static str {
+        CAD_SOLID_NAMES[self.solid_kind_idx % CAD_SOLID_NAMES.len()]
+    }
+
+    pub fn cycle_solid(&mut self) {
+        self.solid_kind_idx = (self.solid_kind_idx + 1) % CAD_SOLID_NAMES.len();
+    }
+
+    pub fn adjust_fillet(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        let min_dim = self.dims_m[0].min(self.dims_m[1]).min(self.dims_m[2]);
+        let max_fillet = (min_dim * 0.45).max(0.0);
+        self.fillet_r_m = (self.fillet_r_m + delta).clamp(0.0, max_fillet);
+    }
+
+    pub fn adjust_scale(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        let factor = (1.0 + delta).clamp(0.25, 4.0);
+        for d in &mut self.dims_m {
+            *d = (*d * factor).clamp(0.02, 10.0);
+        }
+        let min_dim = self.dims_m[0].min(self.dims_m[1]).min(self.dims_m[2]);
+        let max_fillet = (min_dim * 0.45).max(0.0);
+        self.fillet_r_m = self.fillet_r_m.clamp(0.0, max_fillet);
+    }
+
+    pub fn export_step_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
+        let part_name = self.solid_name();
+        let step_text = export_parametric_step_ap214(part_name, self.dims_m, self.fillet_r_m)?;
+
+        let segs = if self.fillet_r_m > 1e-4 { 6 } else { 2 };
+        let tri_count = match self.solid_kind_idx % 3 {
+            0 => 192 + segs * 48,
+            1 => 240 + segs * 48,
+            _ => 96 + segs * 24,
+        };
+        let vert_count = tri_count / 2 + 12;
+
+        let rec = doc
+            .publish_cad_part(
+                part_name,
+                [
+                    f64::from(self.dims_m[0]),
+                    f64::from(self.dims_m[1]),
+                    f64::from(self.dims_m[2]),
+                ],
+                MaterialSpec::aluminum_6061(),
+                vert_count,
+                tri_count,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let uri = format!("cad://exports/{part_name}.step");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "STEP-AP214".into());
+        meta.insert("part".into(), part_name.into());
+        meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        meta.insert("tris".into(), tri_count.to_string());
+
+        let step_bytes = step_text.as_bytes().to_vec();
+        self.last_step_bytes = step_bytes.len();
+        self.last_tri_count = tri_count;
+
+        let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
+        let _ = doc.db.add_dependency(step_id, rec.asset_id);
+
+        Ok((uri, step_text))
+    }
+
+    pub fn export_gcode_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
+        let part_name = self.solid_name();
+        let gcode = export_parametric_gcode(part_name, self.dims_m, self.fillet_r_m)?;
+        let bytes = gcode.as_bytes().to_vec();
+        self.last_gcode_bytes = bytes.len();
+        let uri = format!("cad://cam/{part_name}.nc");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "RS274-GCODE".into());
+        meta.insert("part".into(), part_name.into());
+        meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        doc.db.upsert(&uri, AssetKind::Generic, bytes, meta);
+        Ok((uri, gcode))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GeoStudioState {
+    pub preset_idx: usize,
+    pub elevation_scale: f32,
+    pub seed: u64,
+    pub loaded_dem_name: String,
+    pub last_dem_dims: (usize, usize),
+    pub last_svg_bytes: usize,
+}
+
+impl Default for GeoStudioState {
+    fn default() -> Self {
+        Self {
+            preset_idx: 0,
+            elevation_scale: 14.0,
+            seed: 42,
+            loaded_dem_name: GEO_PRESETS[0].0.to_string(),
+            last_dem_dims: (0, 0),
+            last_svg_bytes: 0,
+        }
+    }
+}
+
+impl GeoStudioState {
+    pub fn preset_name(&self) -> &'static str {
+        GEO_PRESETS[self.preset_idx % GEO_PRESETS.len()].0
+    }
+
+    pub fn biome(&self) -> LevelBiome {
+        GEO_PRESETS[self.preset_idx % GEO_PRESETS.len()].1
+    }
+
+    pub fn cycle_preset(&mut self) {
+        self.preset_idx = (self.preset_idx + 1) % GEO_PRESETS.len();
+        self.loaded_dem_name = self.preset_name().to_string();
+    }
+
+    pub fn adjust_elevation(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        self.elevation_scale = (self.elevation_scale + delta).clamp(1.0, 80.0);
+    }
+
+    pub fn build_playable_level(&mut self, doc: &mut LiveDocument) -> Result<PlayableLevel, String> {
+        let preset = self.preset_name();
+        let grid_size = 33usize;
+        let asc = generate_synthetic_dem_ascii(preset, grid_size, self.seed)?;
+        let mut level = PlayableLevel::from_esri_ascii_dem(preset, &asc, 96.0, self.elevation_scale)
+            .map_err(|e| e.to_string())?;
+        level.biome = self.biome();
+
+        let level_text = level.to_text().map_err(|e| e.to_string())?;
+        let uri = format!("geo://levels/{preset}.bslevel");
+        let mut meta = BTreeMap::new();
+        meta.insert("preset".into(), preset.into());
+        meta.insert("biome".into(), level.biome.as_str().into());
+        meta.insert("dims".into(), format!("{grid_size}x{grid_size}"));
+        doc.db
+            .upsert(uri, AssetKind::Scene, level_text.into_bytes(), meta);
+
+        self.loaded_dem_name = preset.to_string();
+        self.last_dem_dims = (grid_size, grid_size);
+        Ok(level)
+    }
+
+    pub fn export_contour_svg_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
+        let level = self.build_playable_level(doc)?;
+        let hf = level
+            .heightfield
+            .as_ref()
+            .ok_or_else(|| "DEM build produced no heightfield".to_string())?;
+        let svg = export_dem_contour_svg(
+            &level.name,
+            hf.ncols,
+            hf.nrows,
+            &hf.heights,
+            level.biome.as_str(),
+        )?;
+        self.last_svg_bytes = svg.len();
+        let uri = format!("geo://maps/{}.svg", level.name);
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "svg_topo_contours".into());
+        meta.insert("biome".into(), level.biome.as_str().into());
+        meta.insert("grid".into(), format!("{}x{}", hf.ncols, hf.nrows));
+        doc.db
+            .upsert(&uri, AssetKind::Generic, svg.as_bytes().to_vec(), meta);
+        Ok((uri, svg))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TexturePaintCanvas {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<[u8; 4]>,
+    pub brush_color: [u8; 4],
+    pub brush_radius: f32,
+    pub eraser: bool,
+    pub last_png_bytes: usize,
+    pub undo_stack: Vec<Vec<[u8; 4]>>,
+    pub redo_stack: Vec<Vec<[u8; 4]>>,
+    pub stroke_count: u64,
+    palette_idx: usize,
+}
+
+fn checker_pixel(x: usize, y: usize) -> [u8; 4] {
+    if ((x / 8) + (y / 8)).is_multiple_of(2) {
+        [44, 50, 62, 255]
+    } else {
+        [56, 63, 78, 255]
+    }
+}
+
+impl Default for TexturePaintCanvas {
+    fn default() -> Self {
+        let width = 64usize;
+        let height = 64usize;
+        let mut pixels = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(checker_pixel(x, y));
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+            brush_color: PAINT_PALETTE[0],
+            brush_radius: 4.0,
+            eraser: false,
+            last_png_bytes: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            stroke_count: 0,
+            palette_idx: 0,
+        }
+    }
+}
+
+impl TexturePaintCanvas {
+    pub fn begin_stroke(&mut self) {
+        const MAX_UNDO: usize = 64;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.pixels.clone());
+        self.redo_stack.clear();
+        self.stroke_count += 1;
+    }
+
+    pub fn paint_dab(&mut self, u: f32, v: f32) {
+        self.paint_dab_with_pressure(u, v, 1.0);
+    }
+
+    /// Stamps a brush dab at `(u, v)` modulated by normalized pen pressure (`0.05..=1.0`).
+    pub fn paint_dab_with_pressure(&mut self, u: f32, v: f32, pressure: f32) {
+        if !u.is_finite() || !v.is_finite() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let p = if pressure.is_finite() {
+            pressure.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        let cx = u.clamp(0.0, 1.0) * (self.width - 1) as f32;
+        let cy = v.clamp(0.0, 1.0) * (self.height - 1) as f32;
+        let r = (self.brush_radius * (0.35 + 0.65 * p)).clamp(0.5, 32.0);
+        let alpha_scale = 0.25 + 0.75 * p;
+        let r_sq = r * r;
+
+        let min_x = (cx - r).floor().max(0.0) as usize;
+        let max_x = ((cx + r).ceil().min((self.width - 1) as f32)) as usize;
+        let min_y = (cy - r).floor().max(0.0) as usize;
+        let max_y = ((cy + r).ceil().min((self.height - 1) as f32)) as usize;
+
+        for y in min_y..=max_y {
+            let dy = y as f32 - cy;
+            for x in min_x..=max_x {
+                let dx = x as f32 - cx;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r_sq {
+                    let falloff = ((1.0 - (d2.sqrt() / r).powi(2)).clamp(0.2, 1.0) * alpha_scale)
+                        .clamp(0.05, 1.0);
+                    let idx = y * self.width + x;
+                    let dst = self.pixels[idx];
+                    let target = if self.eraser {
+                        checker_pixel(x, y)
+                    } else {
+                        self.brush_color
+                    };
+                    self.pixels[idx] = [
+                        blend_channel(dst[0], target[0], falloff),
+                        blend_channel(dst[1], target[1], falloff),
+                        blend_channel(dst[2], target[2], falloff),
+                        255,
+                    ];
+                }
+            }
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.pixels.clone());
+        self.pixels = prev;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.pixels.clone());
+        self.pixels = next;
+        true
+    }
+
+    pub fn cycle_color(&mut self) {
+        self.eraser = false;
+        self.palette_idx = (self.palette_idx + 1) % PAINT_PALETTE.len();
+        self.brush_color = PAINT_PALETTE[self.palette_idx];
+    }
+
+    pub fn adjust_radius(&mut self, delta: f32) {
+        if delta.is_finite() {
+            self.brush_radius = (self.brush_radius + delta).clamp(1.0, 16.0);
+        }
+    }
+
+    pub fn toggle_eraser(&mut self) {
+        self.eraser = !self.eraser;
+    }
+
+    pub fn sample_rgb_f32(&self, u: f32, v: f32) -> [f32; 3] {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return [0.75, 0.78, 0.82];
+        }
+        let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.5 };
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 };
+        let px = ((u * (self.width - 1) as f32).round() as usize).min(self.width - 1);
+        let py = ((v * (self.height - 1) as f32).round() as usize).min(self.height - 1);
+        let [r, g, b, _] = self.pixels[py * self.width + px];
+        [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0]
+    }
+
+    pub fn export_png_and_publish(&mut self, db: &mut AssetDb) -> Result<Vec<u8>, String> {
+        let mut raw = Vec::with_capacity(self.pixels.len() * 4);
+        for px in &self.pixels {
+            raw.extend_from_slice(px);
+        }
+        let png = export_rgba_png_bytes(self.width as u32, self.height as u32, &raw)?;
+        self.last_png_bytes = png.len();
+        let mut meta = BTreeMap::new();
+        meta.insert("width".into(), self.width.to_string());
+        meta.insert("height".into(), self.height.to_string());
+        meta.insert("format".into(), "png".into());
+        meta.insert("strokes".into(), self.stroke_count.to_string());
+        db.upsert(
+            "textures://hero/painted_albedo.png",
+            AssetKind::Texture,
+            png.clone(),
+            meta,
+        );
+        Ok(png)
+    }
+
+    pub fn commit_to_asset_db(&mut self, db: &mut AssetDb) -> u64 {
+        let mut payload = Vec::with_capacity(self.pixels.len() * 4);
+        for px in &self.pixels {
+            payload.extend_from_slice(px);
+        }
+        let mut meta = BTreeMap::new();
+        meta.insert("width".into(), self.width.to_string());
+        meta.insert("height".into(), self.height.to_string());
+        meta.insert("format".into(), "rgba8".into());
+        meta.insert("strokes".into(), self.stroke_count.to_string());
+
+        let uri = "textures://hero/painted_albedo.png";
+        let id = db.upsert(uri, AssetKind::Texture, payload, meta);
+        db.get(id).map_or(1, |r| r.version)
+    }
+}
+
+fn blend_channel(dst: u8, src: u8, alpha: f32) -> u8 {
+    let d = f32::from(dst);
+    let s = f32::from(src);
+    (d + (s - d) * alpha).round().clamp(0.0, 255.0) as u8
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DevWorkspaceState {
+    pub crates: Vec<String>,
+    pub selected_crate_idx: usize,
+    pub files: Vec<String>,
+    pub selected_file_idx: usize,
+    pub preview_lines: Vec<String>,
+    pub edit_lines: Vec<String>,
+    pub cursor_line: usize,
+    pub cursor_col: usize,
+    pub search_query: String,
+    pub last_match_line: Option<usize>,
+    pub editing: bool,
+    pub dirty: bool,
+    pub show_output: bool,
+    pub output_scroll: usize,
+    pub last_command: String,
+    pub last_exit_code: Option<i32>,
+    pub last_output_lines: Vec<String>,
+    pub edit_undo_stack: Vec<(Vec<String>, usize, usize)>,
+    pub edit_redo_stack: Vec<(Vec<String>, usize, usize)>,
+}
+
+impl DevWorkspaceState {
+    pub fn scan_workspace(&mut self, forge_root: &Path) -> Result<usize, String> {
+        if !forge_root.is_dir() {
+            return Err(format!(
+                "forge_root '{}' does not exist or is not a directory",
+                forge_root.display()
+            ));
+        }
+
+        let mut found = Vec::new();
+        for layer in ["core", "platform", "host"] {
+            let layer_dir = forge_root.join(layer);
+            if layer_dir.is_dir()
+                && let Ok(entries) = fs::read_dir(&layer_dir)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir()
+                        && p.join("Cargo.toml").is_file()
+                        && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                    {
+                        found.push(format!("{layer}/{name}"));
+                    }
+                }
+            }
+        }
+
+        let domains_dir = forge_root.join("domains");
+        if domains_dir.is_dir()
+            && let Ok(domains) = fs::read_dir(&domains_dir)
+        {
+            for dom in domains.flatten() {
+                let dp = dom.path();
+                if !dp.is_dir() {
+                    continue;
+                }
+                let Some(dname) = dp.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Ok(crates) = fs::read_dir(&dp) {
+                    for entry in crates.flatten() {
+                        let p = entry.path();
+                        if p.is_dir()
+                            && p.join("Cargo.toml").is_file()
+                            && let Some(cname) = p.file_name().and_then(|s| s.to_str())
+                        {
+                            found.push(format!("domains/{dname}/{cname}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        found.sort();
+        if found.is_empty() {
+            return Err(format!(
+                "no Cargo crates discovered under '{}'",
+                forge_root.display()
+            ));
+        }
+
+        self.crates = found;
+        self.selected_crate_idx = 0;
+        self.select_crate(0, forge_root);
+        Ok(self.crates.len())
+    }
+
+    pub fn select_crate(&mut self, idx: usize, forge_root: &Path) {
+        let Some(rel_crate) = self.crates.get(idx).cloned() else {
+            return;
+        };
+        self.selected_crate_idx = idx;
+        let crate_dir = forge_root.join(&rel_crate);
+        let mut files = Vec::new();
+        collect_crate_files(&crate_dir, &crate_dir, &mut files);
+        files.sort();
+        self.files = files;
+        self.selected_file_idx = 0;
+        self.preview_lines.clear();
+        if !self.files.is_empty() {
+            self.select_file(0, forge_root);
+        }
+    }
+
+    pub fn select_file(&mut self, idx: usize, forge_root: &Path) {
+        let Some(rel_crate) = self.crates.get(self.selected_crate_idx) else {
+            return;
+        };
+        let Some(rel_file) = self.files.get(idx) else {
+            return;
+        };
+        self.selected_file_idx = idx;
+        self.editing = false;
+        self.dirty = false;
+        self.cursor_line = 0;
+        self.cursor_col = 0;
+        self.last_match_line = None;
+        self.edit_undo_stack.clear();
+        self.edit_redo_stack.clear();
+        let full_path = forge_root.join(rel_crate).join(rel_file);
+        match fs::read_to_string(&full_path) {
+            Ok(content) => {
+                self.edit_lines = content.lines().take(32_768).map(str::to_string).collect();
+                if self.edit_lines.is_empty() {
+                    self.edit_lines.push(String::new());
+                }
+                self.refresh_preview();
+            }
+            Err(e) => {
+                self.edit_lines.clear();
+                self.preview_lines = vec![format!("error reading {}: {e}", full_path.display())];
+            }
+        }
+    }
+
+    fn refresh_preview(&mut self) {
+        if self.edit_lines.is_empty() {
+            self.preview_lines.clear();
+            self.cursor_line = 0;
+            return;
+        }
+        self.cursor_line = self.cursor_line.min(self.edit_lines.len() - 1);
+        let start = self.cursor_line.saturating_sub(6);
+        let end = (start + 24).min(self.edit_lines.len());
+        self.preview_lines = self.edit_lines[start..end].to_vec();
+    }
+
+    pub fn toggle_editing(&mut self) {
+        if self.edit_lines.is_empty() && !self.preview_lines.is_empty() {
+            self.edit_lines = self.preview_lines.clone();
+        }
+        self.editing = !self.editing;
+        self.refresh_preview();
+    }
+
+    pub fn toggle_output_view(&mut self) {
+        self.show_output = !self.show_output;
+        if self.show_output {
+            self.output_scroll = self.output_scroll.min(self.last_output_lines.len().saturating_sub(1));
+        }
+    }
+
+    pub fn scroll_output(&mut self, delta: isize) {
+        if self.last_output_lines.is_empty() {
+            self.output_scroll = 0;
+            return;
+        }
+        let max_scroll = self.last_output_lines.len().saturating_sub(1) as isize;
+        self.output_scroll = (self.output_scroll as isize + delta).clamp(0, max_scroll) as usize;
+    }
+
+    fn clamp_cursor(&mut self) {
+        if self.edit_lines.is_empty() {
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+            return;
+        }
+        self.cursor_line = self.cursor_line.min(self.edit_lines.len() - 1);
+        self.cursor_col = clamp_char_boundary(&self.edit_lines[self.cursor_line], self.cursor_col);
+    }
+
+    pub fn move_cursor(&mut self, delta: isize) {
+        if self.show_output {
+            self.scroll_output(delta);
+            return;
+        }
+        if self.edit_lines.is_empty() {
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+            return;
+        }
+        let max_idx = self.edit_lines.len() as isize - 1;
+        self.cursor_line = (self.cursor_line as isize + delta).clamp(0, max_idx) as usize;
+        self.clamp_cursor();
+        self.refresh_preview();
+    }
+
+    pub fn page_cursor(&mut self, pages: isize) {
+        self.move_cursor(pages * 10);
+    }
+
+    pub fn move_col(&mut self, delta: isize) {
+        self.clamp_cursor();
+        let Some(line) = self.edit_lines.get(self.cursor_line) else {
+            return;
+        };
+        if delta < 0 {
+            let steps = (-delta) as usize;
+            let mut col = self.cursor_col;
+            for _ in 0..steps {
+                if col == 0 {
+                    break;
+                }
+                col -= 1;
+                while col > 0 && !line.is_char_boundary(col) {
+                    col -= 1;
+                }
+            }
+            self.cursor_col = col;
+        } else if delta > 0 {
+            let steps = delta as usize;
+            let mut col = self.cursor_col;
+            let len = line.len();
+            for _ in 0..steps {
+                if col >= len {
+                    break;
+                }
+                col += 1;
+                while col < len && !line.is_char_boundary(col) {
+                    col += 1;
+                }
+            }
+            self.cursor_col = col;
+        }
+    }
+
+    pub fn cursor_home(&mut self) {
+        self.cursor_col = 0;
+    }
+
+    pub fn cursor_end(&mut self) {
+        self.clamp_cursor();
+        if let Some(line) = self.edit_lines.get(self.cursor_line) {
+            self.cursor_col = line.len();
+        }
+    }
+
+    fn push_edit_undo(&mut self) {
+        const MAX_UNDO: usize = 64;
+        if self.edit_undo_stack.len() >= MAX_UNDO {
+            self.edit_undo_stack.remove(0);
+        }
+        self.edit_undo_stack
+            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
+        self.edit_redo_stack.clear();
+    }
+
+    pub fn undo_edit(&mut self) -> bool {
+        let Some((lines, cl, cc)) = self.edit_undo_stack.pop() else {
+            return false;
+        };
+        self.edit_redo_stack
+            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
+        self.edit_lines = lines;
+        self.cursor_line = cl;
+        self.cursor_col = cc;
+        self.clamp_cursor();
+        self.dirty = true;
+        self.show_output = false;
+        self.refresh_preview();
+        true
+    }
+
+    pub fn redo_edit(&mut self) -> bool {
+        let Some((lines, cl, cc)) = self.edit_redo_stack.pop() else {
+            return false;
+        };
+        self.edit_undo_stack
+            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
+        self.edit_lines = lines;
+        self.cursor_line = cl;
+        self.cursor_col = cc;
+        self.clamp_cursor();
+        self.dirty = true;
+        self.show_output = false;
+        self.refresh_preview();
+        true
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        if !ch.is_ascii() || ch.is_ascii_control() {
+            return;
+        }
+        if self.edit_lines.is_empty() {
+            self.edit_lines.push(String::new());
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+        }
+        self.clamp_cursor();
+        self.push_edit_undo();
+        let line = &mut self.edit_lines[self.cursor_line];
+        line.insert(self.cursor_col, ch);
+        self.cursor_col += ch.len_utf8();
+        self.dirty = true;
+        self.refresh_preview();
+    }
+
+    pub fn backspace(&mut self) {
+        if self.edit_lines.is_empty() {
+            return;
+        }
+        self.clamp_cursor();
+        if self.cursor_col == 0 && self.cursor_line == 0 {
+            return;
+        }
+        self.push_edit_undo();
+        if self.cursor_col > 0 {
+            let line = &mut self.edit_lines[self.cursor_line];
+            let mut prev = self.cursor_col - 1;
+            while prev > 0 && !line.is_char_boundary(prev) {
+                prev -= 1;
+            }
+            line.remove(prev);
+            self.cursor_col = prev;
+            self.dirty = true;
+        } else if self.cursor_line > 0 {
+            let tail = self.edit_lines.remove(self.cursor_line);
+            self.cursor_line -= 1;
+            let join_col = self.edit_lines[self.cursor_line].len();
+            self.edit_lines[self.cursor_line].push_str(&tail);
+            self.cursor_col = join_col;
+            self.dirty = true;
+        }
+        self.refresh_preview();
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.push_edit_undo();
+        if self.edit_lines.is_empty() {
+            self.edit_lines.push(String::new());
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+        } else {
+            self.clamp_cursor();
+            let tail = self.edit_lines[self.cursor_line].split_off(self.cursor_col);
+            self.cursor_line += 1;
+            self.cursor_col = 0;
+            self.edit_lines.insert(self.cursor_line, tail);
+        }
+        self.dirty = true;
+        self.refresh_preview();
+    }
+
+    /// Parses the first `--> <path>:<line>:<col>` location emitted by `cargo`/`rustc`.
+    pub fn parse_rustc_error_location(lines: &[String]) -> Option<(String, usize, usize)> {
+        for raw in lines {
+            let trimmed = raw.trim();
+            let Some(rest) = trimmed.strip_prefix("-->") else {
+                continue;
+            };
+            let rest = rest.trim();
+            let mut parts = rest.rsplitn(3, ':');
+            let (Some(col_s), Some(line_s), Some(path_s)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(line) = line_s.trim().parse::<usize>() else {
+                continue;
+            };
+            let Ok(col) = col_s.trim().parse::<usize>() else {
+                continue;
+            };
+            if line == 0 || col == 0 {
+                continue;
+            }
+            let norm = path_s.trim().replace('\\', "/");
+            if norm.is_empty() {
+                continue;
+            }
+            return Some((norm, line, col));
+        }
+        None
+    }
+
+    /// Opens the source file & 1-based `(line, col)` referenced by the first rustc diagnostic.
+    pub fn jump_to_first_error(&mut self, forge_root: &Path) -> Result<(String, usize, usize), String> {
+        let (raw_path, line, col) = Self::parse_rustc_error_location(&self.last_output_lines)
+            .ok_or_else(|| "no rustc '--> file:line:col' location in Dev output".to_string())?;
+        if self.crates.is_empty() {
+            let _ = self.scan_workspace(forge_root)?;
+        }
+        let norm = raw_path
+            .split_once("projects/forge/")
+            .map_or(raw_path.as_str(), |(_, tail)| tail)
+            .trim_start_matches("./");
+
+        let mut matched: Option<(usize, String)> = None;
+        for (ci, cpath) in self.crates.iter().enumerate() {
+            let prefix = format!("{cpath}/");
+            if let Some(rel) = norm.strip_prefix(&prefix) {
+                matched = Some((ci, rel.to_string()));
+                break;
+            }
+        }
+        let (ci, target_rel) = matched
+            .ok_or_else(|| format!("diagnostic path '{norm}' did not match any forge crate"))?;
+        self.select_crate(ci, forge_root);
+        let fi = self
+            .files
+            .iter()
+            .position(|f| f == &target_rel)
+            .ok_or_else(|| format!("diagnostic file '{target_rel}' not listed in crate"))?;
+        self.select_file(fi, forge_root);
+        self.cursor_line = line.saturating_sub(1);
+        self.cursor_col = col.saturating_sub(1);
+        self.clamp_cursor();
+        self.show_output = false;
+        self.refresh_preview();
+        Ok((format!("{}/{target_rel}", self.crates[ci]), line, col))
+    }
+
+    pub fn find_next(&mut self, query: &str) -> Option<usize> {
+        let q = query.trim();
+        if q.is_empty() || self.edit_lines.is_empty() {
+            return None;
+        }
+        let q_lower = q.to_ascii_lowercase();
+        let changed = self.search_query != q;
+        self.search_query = q.to_string();
+        self.clamp_cursor();
+        let n = self.edit_lines.len();
+        let start = if changed {
+            self.cursor_line
+        } else {
+            (self.cursor_line + 1) % n
+        };
+        for offset in 0..n {
+            let li = (start + offset) % n;
+            let lower = self.edit_lines[li].to_ascii_lowercase();
+            if let Some(pos) = lower.find(&q_lower) {
+                self.cursor_line = li;
+                self.cursor_col = clamp_char_boundary(&self.edit_lines[li], pos);
+                self.last_match_line = Some(li);
+                self.show_output = false;
+                self.refresh_preview();
+                return Some(li);
+            }
+        }
+        self.last_match_line = None;
+        None
+    }
+
+    /// Moves the cursor cyclically to the next Rust item (`fn`/`struct`/`enum`/`trait`/`impl`) definition.
+    pub fn jump_next_symbol(&mut self) -> Option<(usize, String)> {
+        if self.edit_lines.is_empty() {
+            return None;
+        }
+        self.clamp_cursor();
+        let n = self.edit_lines.len();
+        for offset in 0..n {
+            let li = (self.cursor_line + 1 + offset) % n;
+            let trimmed = self.edit_lines[li].trim_start();
+            if let Some(sym) = extract_rust_symbol(trimmed) {
+                self.cursor_line = li;
+                self.cursor_col = 0;
+                self.show_output = false;
+                self.refresh_preview();
+                return Some((li, sym));
+            }
+        }
+        None
+    }
+
+    pub fn save_current_file(&mut self, forge_root: &Path) -> Result<PathBuf, String> {
+        let rel_crate = self
+            .crates
+            .get(self.selected_crate_idx)
+            .ok_or_else(|| "no crate selected to save".to_string())?
+            .clone();
+        let rel_file = self
+            .files
+            .get(self.selected_file_idx)
+            .ok_or_else(|| "no file selected to save".to_string())?
+            .clone();
+
+        for rel in [&rel_crate, &rel_file] {
+            let p = Path::new(rel);
+            if p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            }) {
+                return Err(format!("unsafe path traversal rejected: '{rel}'"));
+            }
+        }
+
+        let canon_root = fs::canonicalize(forge_root)
+            .map_err(|e| format!("invalid forge_root '{}': {e}", forge_root.display()))?;
+        let target = forge_root.join(&rel_crate).join(&rel_file);
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("invalid target path '{}'", target.display()))?;
+        let canon_parent = fs::canonicalize(parent)
+            .map_err(|e| format!("target parent missing '{}': {e}", parent.display()))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(format!(
+                "refusing write outside forge workspace: '{}'",
+                canon_parent.display()
+            ));
+        }
+
+        let mut body = self.edit_lines.join("\n");
+        body.push('\n');
+        fs::write(&target, body.as_bytes())
+            .map_err(|e| format!("failed to write '{}': {e}", target.display()))?;
+        self.dirty = false;
+        self.last_command = format!("save {rel_crate}/{rel_file}");
+        self.last_output_lines = vec![format!("saved {} bytes", body.len())];
+        Ok(target)
+    }
+
+    pub fn run_check_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
+        self.run_cargo_subcommand(repo_root, "check")
+    }
+
+    pub fn run_test_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
+        self.run_cargo_subcommand(repo_root, "test")
+    }
+
+    pub fn run_clippy_selected(&mut self, repo_root: &Path) -> Result<i32, String> {
+        self.run_cargo_subcommand(repo_root, "clippy")
+    }
+
+    fn run_cargo_subcommand(&mut self, repo_root: &Path, subcommand: &str) -> Result<i32, String> {
+        let rel_crate = self
+            .crates
+            .get(self.selected_crate_idx)
+            .ok_or_else(|| "no crate selected in DevWorkspaceState".to_string())?
+            .clone();
+        if !repo_root.is_dir() {
+            return Err(format!(
+                "invalid repo_root '{}': directory does not exist",
+                repo_root.display()
+            ));
+        }
+
+        let forge_dir = if repo_root.join("projects").join("forge").join("Cargo.toml").is_file() {
+            repo_root.join("projects").join("forge")
+        } else if repo_root.join("Cargo.toml").is_file() {
+            repo_root.to_path_buf()
+        } else {
+            return Err(format!(
+                "invalid repo_root '{}': could not locate forge workspace",
+                repo_root.display()
+            ));
+        };
+
+        let crate_dir = forge_dir.join(&rel_crate);
+        let pkg_name = read_cargo_package_name(&crate_dir).ok_or_else(|| {
+            format!(
+                "selected crate '{rel_crate}' missing readable Cargo.toml under '{}'",
+                forge_dir.display()
+            )
+        })?;
+
+        let broadsword_exe = repo_root.join("build").join("bin").join("broadsword.exe");
+        let (output, cmd_desc) = if broadsword_exe.is_file() {
+            let cmd = format!(
+                "{} run forge -- cargo {subcommand} --offline -p {pkg_name}",
+                broadsword_exe.display()
+            );
+            let out = Command::new(&broadsword_exe)
+                .args([
+                    "run",
+                    "forge",
+                    "--",
+                    "cargo",
+                    subcommand,
+                    "--offline",
+                    "-p",
+                    &pkg_name,
+                ])
+                .current_dir(repo_root)
+                .output()
+                .map_err(|e| format!("failed to launch broadsword.exe: {e}"))?;
+            (out, cmd)
+        } else {
+            let cmd = format!("cargo {subcommand} --offline -p {pkg_name}");
+            let out = Command::new("cargo")
+                .args([subcommand, "--offline", "-p", &pkg_name])
+                .current_dir(&forge_dir)
+                .output()
+                .map_err(|e| format!("failed to launch cargo {subcommand}: {e}"))?;
+            (out, cmd)
+        };
+
+        let code = output.status.code().unwrap_or(-1);
+        let mut lines = Vec::new();
+        for l in String::from_utf8_lossy(&output.stdout).lines() {
+            lines.push(l.to_string());
+        }
+        for l in String::from_utf8_lossy(&output.stderr).lines() {
+            lines.push(l.to_string());
+        }
+        if lines.len() > 120 {
+            let start = lines.len() - 120;
+            lines.drain(0..start);
+        }
+
+        self.last_command = cmd_desc;
+        self.last_exit_code = Some(code);
+        self.last_output_lines = lines;
+        self.output_scroll = self.last_output_lines.len().saturating_sub(8);
+        Ok(code)
+    }
+}
+
+fn collect_crate_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p: PathBuf = entry.path();
+        if p.is_dir() {
+            if let Some(name) = p.file_name().and_then(|s| s.to_str())
+                && matches!(name, "src" | "tests" | "examples")
+            {
+                collect_crate_files(root, &p, out);
+            }
+        } else if p.is_file() {
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let is_cargo = p.file_name().and_then(|s| s.to_str()) == Some("Cargo.toml");
+            if (is_cargo || ext == "rs")
+                && let Ok(rel) = p.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
+fn read_cargo_package_name(crate_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    let mut in_pkg = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_pkg = line == "[package]";
+            continue;
+        }
+        if in_pkg && let Some(rest) = line.strip_prefix("name") {
+            let rest = rest.trim();
+            if let Some(val) = rest.strip_prefix('=') {
+                let name = val.trim().trim_matches('"').trim_matches('\'');
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut c = idx.min(s.len());
+    while c > 0 && !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioMasterFx {
+    #[default]
+    Clean,
+    WarmDrive,
+    LowPass,
+}
+
+impl AudioMasterFx {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::WarmDrive => "warm",
+            Self::LowPass => "lowpass",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Clean => "FX:CLN",
+            Self::WarmDrive => "FX:WRM",
+            Self::LowPass => "FX:LPF",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "clean" => Ok(Self::Clean),
+            "warm" => Ok(Self::WarmDrive),
+            "lowpass" => Ok(Self::LowPass),
+            other => Err(format!("unknown audio_fx '{other}'")),
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Clean => Self::WarmDrive,
+            Self::WarmDrive => Self::LowPass,
+            Self::LowPass => Self::Clean,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioPatternState {
+    pub bpm: f32,
+    pub playing: bool,
+    pub playhead_step: usize,
+    pub steps: [[bool; 16]; 4],
+    pub track_muted: [bool; 4],
+    pub track_gain: [f32; 4],
+    pub selected_track: usize,
+    pub stereo_export: bool,
+    pub master_fx: AudioMasterFx,
+    pub last_wav_bytes: usize,
+    pub last_peak: f32,
+    pub spectrum_bands: [f32; 8],
+    step_accum_secs: f32,
+}
+
+impl Default for AudioPatternState {
+    fn default() -> Self {
+        let mut steps = [[false; 16]; 4];
+        // Kick
+        for s in [0, 4, 8, 12] {
+            steps[0][s] = true;
+        }
+        // Snare
+        for s in [4, 12] {
+            steps[1][s] = true;
+        }
+        // Bass
+        for s in [0, 3, 6, 8, 10, 14] {
+            steps[2][s] = true;
+        }
+        // Lead
+        for s in [2, 7, 11, 15] {
+            steps[3][s] = true;
+        }
+        Self {
+            bpm: 120.0,
+            playing: false,
+            playhead_step: 0,
+            steps,
+            track_muted: [false; 4],
+            track_gain: [1.0; 4],
+            selected_track: 0,
+            stereo_export: true,
+            master_fx: AudioMasterFx::Clean,
+            last_wav_bytes: 0,
+            last_peak: 0.0,
+            spectrum_bands: [0.0; 8],
+            step_accum_secs: 0.0,
+        }
+    }
+}
+
+impl AudioPatternState {
+    pub fn toggle_step(&mut self, track: usize, step: usize) {
+        if track < self.steps.len() && step < 16 {
+            self.steps[track][step] = !self.steps[track][step];
+        }
+    }
+
+    pub fn toggle_track_mute(&mut self, track: usize) {
+        if track < self.track_muted.len() {
+            self.track_muted[track] = !self.track_muted[track];
+        }
+    }
+
+    pub fn adjust_track_gain(&mut self, track: usize, delta: f32) {
+        if track < self.track_gain.len() && delta.is_finite() {
+            self.track_gain[track] = (self.track_gain[track] + delta).clamp(0.0, 1.5);
+        }
+    }
+
+    pub fn select_next_track(&mut self) {
+        self.selected_track = (self.selected_track + 1) % self.steps.len();
+    }
+
+    pub fn toggle_stereo_export(&mut self) {
+        self.stereo_export = !self.stereo_export;
+    }
+
+    pub fn cycle_master_fx(&mut self) -> AudioMasterFx {
+        self.master_fx = self.master_fx.next();
+        self.master_fx
+    }
+
+    pub fn apply_master_fx_mono(&self, mix: &mut [f32], sample_rate: u32) {
+        if sample_rate == 0 || mix.is_empty() {
+            return;
+        }
+        match self.master_fx {
+            AudioMasterFx::Clean => {}
+            AudioMasterFx::WarmDrive => {
+                let norm = 2.2_f32.tanh();
+                for s in mix.iter_mut() {
+                    *s = ((*s * 2.2).tanh() / norm).clamp(-1.0, 1.0);
+                }
+            }
+            AudioMasterFx::LowPass => {
+                let dt = 1.0 / sample_rate as f32;
+                let rc = 1.0 / (2.0 * std::f32::consts::PI * 900.0);
+                let alpha = dt / (rc + dt);
+                let mut state = 0.0_f32;
+                for s in mix.iter_mut() {
+                    state += alpha * (*s - state);
+                    *s = state.clamp(-1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    pub fn apply_master_fx_stereo(&self, mix_lr: &mut [[f32; 2]], sample_rate: u32) {
+        if sample_rate == 0 || mix_lr.is_empty() {
+            return;
+        }
+        match self.master_fx {
+            AudioMasterFx::Clean => {}
+            AudioMasterFx::WarmDrive => {
+                let norm = 2.2_f32.tanh();
+                for [l, r] in mix_lr.iter_mut() {
+                    *l = ((*l * 2.2).tanh() / norm).clamp(-1.0, 1.0);
+                    *r = ((*r * 2.2).tanh() / norm).clamp(-1.0, 1.0);
+                }
+            }
+            AudioMasterFx::LowPass => {
+                let dt = 1.0 / sample_rate as f32;
+                let rc = 1.0 / (2.0 * std::f32::consts::PI * 900.0);
+                let alpha = dt / (rc + dt);
+                let mut state_l = 0.0_f32;
+                let mut state_r = 0.0_f32;
+                for [l, r] in mix_lr.iter_mut() {
+                    state_l += alpha * (*l - state_l);
+                    state_r += alpha * (*r - state_r);
+                    *l = state_l.clamp(-1.0, 1.0);
+                    *r = state_r.clamp(-1.0, 1.0);
+                }
+            }
+        }
+    }
+
+    pub const fn track_name(track: usize) -> &'static str {
+        match track {
+            0 => "KCK",
+            1 => "SNR",
+            2 => "BAS",
+            3 => "LED",
+            _ => "TRK",
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        self.playing = !self.playing;
+    }
+
+    pub fn advance(&mut self, dt_secs: f32) {
+        if !self.playing || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        let step_dur = 60.0 / (self.bpm.clamp(40.0, 240.0) * 4.0);
+        self.step_accum_secs += dt_secs;
+        while self.step_accum_secs >= step_dur {
+            self.step_accum_secs -= step_dur;
+            self.playhead_step = (self.playhead_step + 1) % 16;
+            for band in &mut self.spectrum_bands {
+                *band *= 0.65;
+            }
+            let st = self.playhead_step;
+            let active_gain = |t: usize| -> f32 {
+                if self.steps[t][st] && !self.track_muted[t] {
+                    self.track_gain[t].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            let gk = active_gain(0);
+            if gk > 0.0 {
+                self.spectrum_bands[0] = (0.95 * gk).max(self.spectrum_bands[0]);
+                self.spectrum_bands[1] = (0.72 * gk).max(self.spectrum_bands[1]);
+            }
+            let gs = active_gain(1);
+            if gs > 0.0 {
+                self.spectrum_bands[3] = (0.85 * gs).max(self.spectrum_bands[3]);
+                self.spectrum_bands[5] = (0.65 * gs).max(self.spectrum_bands[5]);
+            }
+            let gb = active_gain(2);
+            if gb > 0.0 {
+                self.spectrum_bands[1] = self.spectrum_bands[1].max(0.82 * gb);
+                self.spectrum_bands[2] = (0.78 * gb).max(self.spectrum_bands[2]);
+            }
+            let gl = active_gain(3);
+            if gl > 0.0 {
+                self.spectrum_bands[4] = (0.76 * gl).max(self.spectrum_bands[4]);
+                self.spectrum_bands[6] = (0.88 * gl).max(self.spectrum_bands[6]);
+                self.spectrum_bands[7] = (0.62 * gl).max(self.spectrum_bands[7]);
+            }
+        }
+    }
+
+    fn render_step_stems(
+        &self,
+        step: usize,
+        sample_idx: usize,
+        sample_rate: u32,
+        gains: [f32; 4],
+    ) -> [f32; 4] {
+        let bass_freqs = [55.0_f32, 65.41, 73.42, 82.41];
+        let lead_freqs = [440.0_f32, 523.25, 587.33, 659.25];
+        let bass_f = bass_freqs[(step / 4) % bass_freqs.len()];
+        let lead_f = lead_freqs[step % lead_freqs.len()];
+        let t = sample_idx as f32 / sample_rate as f32;
+
+        let kick = if gains[0] > 0.0 {
+            let env = (-t * 22.0).exp();
+            let freq = 48.0 + 120.0 * (-t * 36.0).exp();
+            (TAU * freq * t).sin() * env * 0.55 * gains[0]
+        } else {
+            0.0
+        };
+        let snare = if gains[1] > 0.0 {
+            let env = (-t * 28.0).exp();
+            let noise = ((sample_idx as u32).wrapping_mul(1664525).wrapping_add(1013904223) >> 16)
+                as f32
+                / 32768.0
+                - 1.0;
+            let body = (TAU * 190.0 * t).sin();
+            (noise * 0.65 + body * 0.35) * env * 0.40 * gains[1]
+        } else {
+            0.0
+        };
+        let bass = if gains[2] > 0.0 {
+            let env = (-t * 9.0).exp();
+            (TAU * bass_f * t).sin() * env * 0.35 * gains[2]
+        } else {
+            0.0
+        };
+        let lead = if gains[3] > 0.0 {
+            let env = (-t * 11.0).exp();
+            let tri = (TAU * lead_f * t).sin() + 0.25 * (TAU * lead_f * 2.0 * t).sin();
+            tri * env * 0.28 * gains[3]
+        } else {
+            0.0
+        };
+        [kick, snare, bass, lead]
+    }
+
+    fn active_step_gains(&self, step: usize) -> [f32; 4] {
+        let step = step % 16;
+        let g = |t: usize| -> f32 {
+            if self.steps[t][step] && !self.track_muted[t] {
+                self.track_gain[t].clamp(0.0, 1.5)
+            } else {
+                0.0
+            }
+        };
+        [g(0), g(1), g(2), g(3)]
+    }
+
+    fn synthesize_step_into(&self, step: usize, sample_rate: u32, out: &mut [f32]) {
+        if sample_rate == 0 || out.is_empty() {
+            return;
+        }
+        let step = step % 16;
+        let gains = self.active_step_gains(step);
+        for (i, slot) in out.iter_mut().enumerate() {
+            let [kick, snare, bass, lead] = self.render_step_stems(step, i, sample_rate, gains);
+            *slot = (kick + snare + bass + lead).clamp(-0.98, 0.98);
+        }
+    }
+
+    fn synthesize_step_stereo_into(&self, step: usize, sample_rate: u32, out_lr: &mut [[f32; 2]]) {
+        if sample_rate == 0 || out_lr.is_empty() {
+            return;
+        }
+        let step = step % 16;
+        let gains = self.active_step_gains(step);
+        // Kick & Bass centered (0.75, 0.75); Snare slightly left (0.88, 0.52); Lead slightly right (0.52, 0.88).
+        for (i, slot) in out_lr.iter_mut().enumerate() {
+            let [kick, snare, bass, lead] = self.render_step_stems(step, i, sample_rate, gains);
+            let left = (kick + bass) * 0.75 + snare * 0.88 + lead * 0.52;
+            let right = (kick + bass) * 0.75 + snare * 0.52 + lead * 0.88;
+            *slot = [left.clamp(-0.98, 0.98), right.clamp(-0.98, 0.98)];
+        }
+    }
+
+    pub fn synthesize_step_pcm16(&self, step: usize, sample_rate: u32) -> Vec<i16> {
+        if sample_rate == 0 {
+            return Vec::new();
+        }
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let step_secs = 60.0 / (bpm * 4.0);
+        let samples_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
+        let mut mix = vec![0.0_f32; samples_per_step];
+        self.synthesize_step_into(step, sample_rate, &mut mix);
+        self.apply_master_fx_mono(&mut mix, sample_rate);
+        mix.into_iter()
+            .map(|v| (v * i16::MAX as f32).round() as i16)
+            .collect()
+    }
+
+    /// Synthesizes one sequencer step into interleaved stereo PCM16 (`[L0, R0, L1, R1, ...]`).
+    pub fn synthesize_step_stereo_pcm16(&self, step: usize, sample_rate: u32) -> Vec<i16> {
+        if sample_rate == 0 {
+            return Vec::new();
+        }
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let step_secs = 60.0 / (bpm * 4.0);
+        let frames_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
+        let mut mix_lr = vec![[0.0_f32; 2]; frames_per_step];
+        self.synthesize_step_stereo_into(step, sample_rate, &mut mix_lr);
+        self.apply_master_fx_stereo(&mut mix_lr, sample_rate);
+        let mut out = Vec::with_capacity(frames_per_step * 2);
+        for &[l, r] in &mix_lr {
+            out.push((l * i16::MAX as f32).round() as i16);
+            out.push((r * i16::MAX as f32).round() as i16);
+        }
+        out
+    }
+
+    pub fn synthesize_wav(&mut self) -> Vec<u8> {
+        let sample_rate: u32 = 22_050;
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let step_secs = 60.0 / (bpm * 4.0);
+        let samples_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
+        let total_samples = samples_per_step * 16;
+        let mut mix = vec![0.0_f32; total_samples];
+
+        for step in 0..16 {
+            let base = step * samples_per_step;
+            self.synthesize_step_into(step, sample_rate, &mut mix[base..base + samples_per_step]);
+        }
+        self.apply_master_fx_mono(&mut mix, sample_rate);
+
+        let (peak, bands) = analyze_peak_and_bands(&mix);
+        let pcm: Vec<i16> = mix
+            .iter()
+            .map(|&v| (v * i16::MAX as f32).round() as i16)
+            .collect();
+
+        let wav = encode_pcm16_wav_bytes(sample_rate, &pcm);
+        self.last_wav_bytes = wav.len();
+        self.last_peak = peak;
+        self.spectrum_bands = bands;
+        wav
+    }
+
+    pub fn synthesize_stereo_wav(&mut self) -> Vec<u8> {
+        let sample_rate: u32 = 22_050;
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let step_secs = 60.0 / (bpm * 4.0);
+        let samples_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
+        let total_frames = samples_per_step * 16;
+        let mut mix_lr = vec![[0.0_f32; 2]; total_frames];
+
+        for step in 0..16 {
+            let base = step * samples_per_step;
+            self.synthesize_step_stereo_into(
+                step,
+                sample_rate,
+                &mut mix_lr[base..base + samples_per_step],
+            );
+        }
+        self.apply_master_fx_stereo(&mut mix_lr, sample_rate);
+
+        let mono_env: Vec<f32> = mix_lr
+            .iter()
+            .map(|&[l, r]| l.abs().max(r.abs()))
+            .collect();
+        let (peak, bands) = analyze_peak_and_bands(&mono_env);
+        let mut interleaved = Vec::with_capacity(total_frames * 2);
+        for &[l, r] in &mix_lr {
+            interleaved.push((l * i16::MAX as f32).round() as i16);
+            interleaved.push((r * i16::MAX as f32).round() as i16);
+        }
+
+        let wav = encode_pcm16_stereo_wav_bytes(sample_rate, &interleaved);
+        self.last_wav_bytes = wav.len();
+        self.last_peak = peak;
+        self.spectrum_bands = bands;
+        wav
+    }
+
+    pub fn synthesize_wav_and_publish(&mut self, db: &mut AssetDb) -> Vec<u8> {
+        let wav = self.synthesize_wav();
+        self.publish_wav_asset(db, "audio://masters/track_01_master.wav", "wav_pcm16", &wav);
+        wav
+    }
+
+    pub fn synthesize_stereo_wav_and_publish(&mut self, db: &mut AssetDb) -> Vec<u8> {
+        let wav = self.synthesize_stereo_wav();
+        self.publish_wav_asset(
+            db,
+            "audio://studio/pattern_stereo.wav",
+            "wav_pcm16_stereo",
+            &wav,
+        );
+        wav
+    }
+
+    fn publish_wav_asset(&self, db: &mut AssetDb, uri: &str, format: &str, wav: &[u8]) {
+        let bpm = self.bpm.clamp(40.0, 240.0);
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), format.into());
+        meta.insert("sample_rate".into(), "22050".into());
+        meta.insert("bpm".into(), format!("{bpm:.1}"));
+        meta.insert("bytes".into(), wav.len().to_string());
+        db.upsert(uri, AssetKind::Audio, wav.to_vec(), meta);
+    }
+}
+
+fn analyze_peak_and_bands(samples: &[f32]) -> (f32, [f32; 8]) {
+    let mut peak = 0.0_f32;
+    let mut bands = [0.0_f32; 8];
+    let band_chunk = (samples.len() / 8).max(1);
+    for (idx, &v) in samples.iter().enumerate() {
+        let av = v.abs();
+        if av > peak {
+            peak = av;
+        }
+        let b = (idx / band_chunk).min(7);
+        if av > bands[b] {
+            bands[b] = av;
+        }
+    }
+    (peak, bands)
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaClip {
+    pub id: u32,
+    pub name: String,
+    pub track: u8,
+    pub start_sec: f32,
+    pub duration_sec: f32,
+    pub gain_db: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaStudioState {
+    pub clips: Vec<MediaClip>,
+    pub selected_clip_idx: usize,
+    pub playhead_sec: f32,
+    pub playing: bool,
+    pub timeline_len_sec: f32,
+    pub last_edl_bytes: usize,
+    pub last_mp4_bytes: usize,
+    next_clip_id: u32,
+}
+
+impl Default for MediaStudioState {
+    fn default() -> Self {
+        Self {
+            clips: vec![
+                MediaClip {
+                    id: 1,
+                    name: "INTRO_SHOT".to_string(),
+                    track: 0,
+                    start_sec: 0.0,
+                    duration_sec: 4.5,
+                    gain_db: 0.0,
+                },
+                MediaClip {
+                    id: 2,
+                    name: "TERRAIN_FLY".to_string(),
+                    track: 0,
+                    start_sec: 4.5,
+                    duration_sec: 6.5,
+                    gain_db: 0.0,
+                },
+                MediaClip {
+                    id: 3,
+                    name: "AMBIENT_BED".to_string(),
+                    track: 1,
+                    start_sec: 0.0,
+                    duration_sec: 11.0,
+                    gain_db: -4.0,
+                },
+                MediaClip {
+                    id: 4,
+                    name: "SFX_STING".to_string(),
+                    track: 1,
+                    start_sec: 11.0,
+                    duration_sec: 3.0,
+                    gain_db: -1.5,
+                },
+            ],
+            selected_clip_idx: 0,
+            playhead_sec: 2.0,
+            playing: false,
+            timeline_len_sec: 16.0,
+            last_edl_bytes: 0,
+            last_mp4_bytes: 0,
+            next_clip_id: 5,
+        }
+    }
+}
+
+impl MediaStudioState {
+    pub fn toggle_play(&mut self) {
+        self.playing = !self.playing;
+    }
+
+    pub fn advance(&mut self, dt_secs: f32) {
+        if !self.playing || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return;
+        }
+        self.playhead_sec = (self.playhead_sec + dt_secs) % self.timeline_len_sec.max(1.0);
+    }
+
+    pub fn scrub_to(&mut self, sec: f32) {
+        if sec.is_finite() {
+            self.playhead_sec = sec.clamp(0.0, self.timeline_len_sec);
+        }
+    }
+
+    pub fn select_next_clip(&mut self) {
+        if !self.clips.is_empty() {
+            self.selected_clip_idx = (self.selected_clip_idx + 1) % self.clips.len();
+        }
+    }
+
+    pub fn trim_selected(&mut self, delta_sec: f32) {
+        if let Some(c) = self.clips.get_mut(self.selected_clip_idx)
+            && delta_sec.is_finite()
+        {
+            c.duration_sec = (c.duration_sec + delta_sec).clamp(0.5, 12.0);
+        }
+    }
+
+    pub fn adjust_gain(&mut self, delta_db: f32) {
+        if let Some(c) = self.clips.get_mut(self.selected_clip_idx)
+            && delta_db.is_finite()
+        {
+            c.gain_db = (c.gain_db + delta_db).clamp(-24.0, 12.0);
+        }
+    }
+
+    pub fn split_selected_at_playhead(&mut self) -> bool {
+        if self.clips.len() >= 16 || self.selected_clip_idx >= self.clips.len() {
+            return false;
+        }
+        let orig = self.clips[self.selected_clip_idx].clone();
+        if orig.duration_sec < 1.0 {
+            return false;
+        }
+        let split_at = if self.playhead_sec > orig.start_sec + 0.25
+            && self.playhead_sec < orig.start_sec + orig.duration_sec - 0.25
+        {
+            self.playhead_sec
+        } else {
+            orig.start_sec + orig.duration_sec * 0.5
+        };
+        let d1 = (split_at - orig.start_sec).max(0.25);
+        let d2 = (orig.duration_sec - d1).max(0.25);
+        self.clips[self.selected_clip_idx].duration_sec = d1;
+        let id = self.next_clip_id;
+        self.next_clip_id += 1;
+        let right = MediaClip {
+            id,
+            name: format!("{}_B", orig.name),
+            track: orig.track,
+            start_sec: split_at,
+            duration_sec: d2,
+            gain_db: orig.gain_db,
+        };
+        self.clips.insert(self.selected_clip_idx + 1, right);
+        true
+    }
+
+    pub fn export_edl_and_publish(&mut self, doc: &mut LiveDocument) -> Result<(String, String), String> {
+        let specs: Vec<EdlClipSpec<'_>> = self
+            .clips
+            .iter()
+            .map(|c| EdlClipSpec {
+                name: &c.name,
+                track: if c.track == 0 { "V" } else { "A" },
+                start_sec: c.start_sec,
+                duration_sec: c.duration_sec,
+                gain_db: c.gain_db,
+            })
+            .collect();
+        let edl = export_edl_text("BROADSWORD_MEDIA_TIMELINE", &specs)?;
+        self.last_edl_bytes = edl.len();
+
+        let uri = "media://timelines/master.edl".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "cmx3600_edl".into());
+        meta.insert("clips".into(), self.clips.len().to_string());
+        doc.db
+            .upsert(&uri, AssetKind::Generic, edl.as_bytes().to_vec(), meta);
+        Ok((uri, edl))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EdaPad {
+    pub x: usize,
+    pub y: usize,
+    pub net: u8,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EdaStudioState {
+    pub width: usize,
+    pub height: usize,
+    pub active_layer: u8,
+    pub pads: Vec<EdaPad>,
+    pub top_copper: Vec<bool>,
+    pub bottom_copper: Vec<bool>,
+    pub drc_violations: usize,
+    pub drc_summary: String,
+    pub last_gerber_bytes: usize,
+}
+
+impl Default for EdaStudioState {
+    fn default() -> Self {
+        let width = 16;
+        let height = 10;
+        let mut state = Self {
+            width,
+            height,
+            active_layer: 0,
+            pads: vec![
+                EdaPad {
+                    x: 2,
+                    y: 2,
+                    net: 1,
+                    label: "U1.VCC".to_string(),
+                },
+                EdaPad {
+                    x: 13,
+                    y: 2,
+                    net: 1,
+                    label: "J1.VCC".to_string(),
+                },
+                EdaPad {
+                    x: 2,
+                    y: 7,
+                    net: 2,
+                    label: "U1.GND".to_string(),
+                },
+                EdaPad {
+                    x: 13,
+                    y: 7,
+                    net: 2,
+                    label: "J1.GND".to_string(),
+                },
+            ],
+            top_copper: vec![false; width * height],
+            bottom_copper: vec![false; width * height],
+            drc_violations: 0,
+            drc_summary: "DRC OK".to_string(),
+            last_gerber_bytes: 0,
+        };
+        for gx in 3..=12 {
+            state.top_copper[2 * width + gx] = true;
+            state.bottom_copper[7 * width + gx] = true;
+        }
+        let _ = state.run_drc();
+        state
+    }
+}
+
+impl EdaStudioState {
+    pub fn toggle_layer(&mut self) {
+        self.active_layer = u8::from(self.active_layer == 0);
+    }
+
+    pub fn toggle_trace(&mut self, gx: usize, gy: usize) -> bool {
+        if gx >= self.width || gy >= self.height {
+            return false;
+        }
+        if self.pads.iter().any(|p| p.x == gx && p.y == gy) {
+            return false;
+        }
+        let idx = gy * self.width + gx;
+        if self.active_layer == 0 {
+            self.top_copper[idx] = !self.top_copper[idx];
+        } else {
+            self.bottom_copper[idx] = !self.bottom_copper[idx];
+        }
+        let _ = self.run_drc();
+        true
+    }
+
+    pub fn clear_traces(&mut self) {
+        self.top_copper.fill(false);
+        self.bottom_copper.fill(false);
+        let _ = self.run_drc();
+    }
+
+    pub fn run_drc(&mut self) -> usize {
+        let mut violations = 0usize;
+        for gy in 0..self.height {
+            for gx in 0..self.width {
+                let idx = gy * self.width + gx;
+                for grid in [&self.top_copper, &self.bottom_copper] {
+                    if !grid[idx] {
+                        continue;
+                    }
+                    // Board-edge clearance keepout
+                    if gx == 0 || gx + 1 == self.width || gy == 0 || gy + 1 == self.height {
+                        violations += 1;
+                        continue;
+                    }
+                    // Copper trace touching two different nets at once => short
+                    let mut touched_nets = 0u8;
+                    for p in &self.pads {
+                        let manh = p.x.abs_diff(gx) + p.y.abs_diff(gy);
+                        if manh <= 1 {
+                            touched_nets |= p.net;
+                        }
+                    }
+                    if touched_nets.count_ones() > 1 {
+                        violations += 1;
+                    }
+                }
+            }
+        }
+        self.drc_violations = violations;
+        self.drc_summary = if violations == 0 {
+            "DRC PASS: 0 ERRORS".to_string()
+        } else {
+            format!("DRC FAIL: {violations} CLEARANCE")
+        };
+        violations
+    }
+
+    pub fn export_gerber_and_publish(
+        &mut self,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String, String), String> {
+        let _ = self.run_drc();
+        let pads: Vec<(usize, usize)> = self.pads.iter().map(|p| (p.x, p.y)).collect();
+        let mut traces = Vec::new();
+        for gy in 0..self.height {
+            for gx in 0..self.width {
+                let idx = gy * self.width + gx;
+                if self.top_copper[idx] {
+                    traces.push((gx, gy, 0));
+                }
+                if self.bottom_copper[idx] {
+                    traces.push((gx, gy, 1));
+                }
+            }
+        }
+        let gbr = export_pcb_gerber_rs274x(
+            "BROADSWORD_CTRL",
+            self.width,
+            self.height,
+            2.54,
+            &pads,
+            &traces,
+            self.active_layer,
+        )?;
+        let drl = export_pcb_excellon_drl(&pads, 2.54)?;
+        self.last_gerber_bytes = gbr.len() + drl.len();
+
+        let uri = "eda://boards/main_top.gbr".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "rs274x".into());
+        meta.insert("layer".into(), self.active_layer.to_string());
+        meta.insert("drc_violations".into(), self.drc_violations.to_string());
+        doc.db
+            .upsert(&uri, AssetKind::Generic, gbr.as_bytes().to_vec(), meta);
+
+        let mut dmeta = BTreeMap::new();
+        dmeta.insert("format".into(), "excellon".into());
+        doc.db.upsert(
+            "eda://boards/main.drl",
+            AssetKind::Generic,
+            drl.as_bytes().to_vec(),
+            dmeta,
+        );
+        Ok((uri, gbr, drl))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SimStudioState {
+    pub preset_idx: usize,
+    pub load_kn: f32,
+    pub stiffness_gpa: f32,
+    pub length_m: f32,
+    pub max_deflection_mm: f32,
+    pub max_stress_mpa: f32,
+    pub safety_factor: f32,
+    pub profile_y: [f32; 16],
+    pub solve_count: u64,
+}
+
+impl Default for SimStudioState {
+    fn default() -> Self {
+        let mut s = Self {
+            preset_idx: 0,
+            load_kn: 12.0,
+            stiffness_gpa: 200.0,
+            length_m: 2.0,
+            max_deflection_mm: 0.0,
+            max_stress_mpa: 0.0,
+            safety_factor: 1.0,
+            profile_y: [0.0; 16],
+            solve_count: 0,
+        };
+        s.solve_fem();
+        s
+    }
+}
+
+impl SimStudioState {
+    pub fn preset_name(&self) -> &'static str {
+        match self.preset_idx % 3 {
+            0 => "CANTILEVER_BEAM",
+            1 => "SIMPLY_SUPPORTED",
+            _ => "WARREN_TRUSS",
+        }
+    }
+
+    pub fn cycle_preset(&mut self) {
+        self.preset_idx = (self.preset_idx + 1) % 3;
+        self.solve_fem();
+    }
+
+    pub fn adjust_load(&mut self, delta_kn: f32) {
+        if delta_kn.is_finite() {
+            self.load_kn = (self.load_kn + delta_kn).clamp(1.0, 100.0);
+            self.solve_fem();
+        }
+    }
+
+    pub fn adjust_stiffness(&mut self, delta_gpa: f32) {
+        if delta_gpa.is_finite() {
+            self.stiffness_gpa = (self.stiffness_gpa + delta_gpa).clamp(20.0, 400.0);
+            self.solve_fem();
+        }
+    }
+
+    pub fn solve_fem(&mut self) {
+        let p_n = f64::from(self.load_kn) * 1000.0;
+        let e_pa = f64::from(self.stiffness_gpa) * 1.0e9;
+        let l = f64::from(self.length_m);
+        // 100mm x 140mm rectangular steel/alloy section inertia I = b*h^3 / 12
+        let b = 0.10_f64;
+        let h = 0.14_f64;
+        let inertia = (b * h * h * h) / 12.0;
+        let section_z = inertia / (h * 0.5);
+
+        let (k_def, k_mom) = match self.preset_idx % 3 {
+            0 => (1.0 / 3.0, 1.0),     // End-loaded cantilever: P L^3 / 3EI, M = P L
+            1 => (1.0 / 48.0, 0.25),   // Mid-span simply supported: P L^3 / 48EI, M = P L / 4
+            _ => (1.0 / 16.0, 0.35),   // Pin-jointed Warren truss equiv stiffness
+        };
+
+        let delta_m = k_def * p_n * l * l * l / (e_pa * inertia);
+        let max_moment = k_mom * p_n * l;
+        let stress_pa = max_moment / section_z;
+
+        self.max_deflection_mm = (delta_m * 1000.0) as f32;
+        self.max_stress_mpa = (stress_pa / 1.0e6) as f32;
+        self.safety_factor = (250.0 / self.max_stress_mpa.max(0.1)).clamp(0.1, 99.9);
+
+        for i in 0..16 {
+            let u = i as f32 / 15.0;
+            let shape = match self.preset_idx % 3 {
+                0 => 0.5 * u * u * (3.0 - u), // cantilever curve 0..1
+                1 => (std::f32::consts::PI * u).sin(),
+                _ => {
+                    let tri = 1.0 - (2.0 * u - 1.0).abs();
+                    0.85 * tri + 0.15 * (std::f32::consts::PI * u).sin()
+                }
+            };
+            self.profile_y[i] = shape;
+        }
+        self.solve_count += 1;
+    }
+
+    pub fn publish_fem_to_live_doc(&mut self, doc: &mut LiveDocument) -> String {
+        self.solve_fem();
+        let payload = format!(
+            "{{\"preset\":\"{}\",\"load_kn\":{:.2},\"E_gpa\":{:.1},\"deflection_mm\":{:.4},\"stress_mpa\":{:.2},\"sf\":{:.2}}}",
+            self.preset_name(),
+            self.load_kn,
+            self.stiffness_gpa,
+            self.max_deflection_mm,
+            self.max_stress_mpa,
+            self.safety_factor,
+        );
+        let uri = "sim://fem/beam_solution.json".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "fem_json".into());
+        meta.insert("preset".into(), self.preset_name().to_string());
+        doc.db.upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
+        uri
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StudioInteractiveState {
+    pub cad: CadStudioState,
+    pub geo: GeoStudioState,
+    pub paint: TexturePaintCanvas,
+    pub dev: DevWorkspaceState,
+    pub audio: AudioPatternState,
+    pub media: MediaStudioState,
+    pub eda: EdaStudioState,
+    pub sim: SimStudioState,
+}
+
+fn extract_rust_symbol(trimmed: &str) -> Option<String> {
+    const PREFIXES: [&str; 16] = [
+        "pub async fn ",
+        "pub const fn ",
+        "pub unsafe fn ",
+        "pub fn ",
+        "async fn ",
+        "const fn ",
+        "unsafe fn ",
+        "fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "pub trait ",
+        "trait ",
+        "impl ",
+        "impl<",
+    ];
+    for prefix in PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let tail = if prefix == "impl<" {
+                rest.find('>').map_or(rest, |idx| &rest[idx + 1..]).trim_start()
+            } else {
+                rest.trim_start()
+            };
+            let ident: String = tail
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                .collect();
+            if !ident.is_empty() {
+                return Some(ident);
+            }
+            return Some(prefix.trim().to_string());
+        }
+    }
+    None
+}

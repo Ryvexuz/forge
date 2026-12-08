@@ -1,0 +1,19 @@
+[package]
+name = "desktop-studio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Interactive Broadsword Studio desktop host with Win32 framebuffer presenter and 9-studio viewport."
+
+[[bin]]
+name = "broadsword-studio"
+path = "src/main.rs"
+
+[dependencies]
+studio-shell = { path = "../studio-shell" }
+timeline = { path = "../../platform/timeline" }
+nodegraph = { path = "../../platform/nodegraph" }
+gpu = { path = "../../platform/gpu" }
+asset-db = { path = "../../core/asset-db" }
+live-link = { path = "../../core/live-link" }
+adaptive-geom = { path = "../../core/adaptive-geom" }

@@ -457,6 +457,26 @@ pub(super) fn apply(sim: &mut Sim, substep: u32, h: f64) -> usize {
     n
 }
 
+pub fn split_events_text(events: &[SplitEvent]) -> String {
+    events
+        .iter()
+        .map(|e| {
+            format!(
+                "split t={:.4} mode={} mass_a={:.6} mass_b={:.6} members={} amount={:.6} residual={:.6} {:.6} {:.6}\n",
+                e.t,
+                e.mode.as_str(),
+                e.mass_a,
+                e.mass_b,
+                e.members,
+                e.amount,
+                e.residual.x,
+                e.residual.y,
+                e.residual.z
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod payment {
     use super::*;
@@ -514,24 +534,4 @@ seam pole 0.5 0 0 0.5 4 0 radius 0.1 energy 3 through 0.5 2 0 normal 0 0 1\n";
         assert_eq!(event.residual.x.to_bits(), 0.0f64.to_bits());
         assert_eq!(event.residual.y.to_bits(), 0.0f64.to_bits());
     }
-}
-
-pub fn split_events_text(events: &[SplitEvent]) -> String {
-    events
-        .iter()
-        .map(|e| {
-            format!(
-                "split t={:.4} mode={} mass_a={:.6} mass_b={:.6} members={} amount={:.6} residual={:.6} {:.6} {:.6}\n",
-                e.t,
-                e.mode.as_str(),
-                e.mass_a,
-                e.mass_b,
-                e.members,
-                e.amount,
-                e.residual.x,
-                e.residual.y,
-                e.residual.z
-            )
-        })
-        .collect()
 }

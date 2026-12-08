@@ -1,12 +1,35 @@
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::BufWriter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use foundation::jobs::ThreadPool;
 use foundation::log::{Level, Logger, MemorySink};
 use foundation::trace;
+
+fn find_broadsword_root() -> Option<PathBuf> {
+    let mut seeds = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        seeds.push(cwd);
+    }
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        seeds.push(PathBuf::from(manifest));
+    }
+    for seed in seeds {
+        let mut cur: &Path = &seed;
+        loop {
+            if cur.join("broadsword.toml").is_file() && cur.join("projects").is_dir() {
+                return Some(cur.to_path_buf());
+            }
+            match cur.parent() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+    }
+    None
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sink = Arc::new(MemorySink::new());
@@ -53,11 +76,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(pool);
     trace::set_enabled(false);
 
-    let out_path = PathBuf::from("..")
-        .join("..")
-        .join("scratch")
-        .join("traces")
-        .join("frame_0001.json");
+    let out_path = find_broadsword_root()
+        .map(|r| r.join("scratch").join("traces").join("frame_0001.json"))
+        .unwrap_or_else(|| PathBuf::from("scratch").join("traces").join("frame_0001.json"));
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }

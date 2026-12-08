@@ -34,7 +34,7 @@ pub struct DebrisFragment {
 #[derive(Clone)]
 pub(super) enum State {
     Waiting { nodes: Vec<usize>, seeds: u32 },
-    Live(Debris),
+    Live(Box<Debris>),
     Failed(String),
 }
 
@@ -151,7 +151,7 @@ pub(super) fn after_passes(sim: &mut Sim, substep: u32, h: f64) {
     match shatter(sim, &nodes, seeds, t, h) {
         Ok(debris) => {
             freeze(sim, &debris.nodes, &debris.frozen);
-            sim.voronoi = Some(State::Live(debris));
+            sim.voronoi = Some(State::Live(Box::new(debris)));
         }
         Err(msg) => sim.voronoi = Some(State::Failed(msg)),
     }

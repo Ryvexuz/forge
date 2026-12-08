@@ -397,9 +397,7 @@ fn placed_car(witness: bool) -> Sim {
     let mut sim = Sim::from_car(cfg(0.01), &parse(&wide_car(witness)).unwrap()).unwrap();
     stretch(&mut sim);
     let speed = Vec3::new(50.0, 0.0, 0.0);
-    for v in &mut sim.vel {
-        *v = speed;
-    }
+    sim.vel.fill(speed);
     for wheel in &mut sim.car.as_mut().unwrap().wheels {
         wheel.vel = speed;
     }

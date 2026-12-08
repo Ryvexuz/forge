@@ -144,7 +144,7 @@ fn a_bad_fold_is_refused() {
         err.contains("7.5") || err.contains("does not apply"),
         "{err}"
     );
-    assert!(THIN_WALL_MIN_SIDE_RATIO == 7.5);
+    const { assert!(THIN_WALL_MIN_SIDE_RATIO == 7.5); }
 }
 
 #[test]

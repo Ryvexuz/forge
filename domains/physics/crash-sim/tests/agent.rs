@@ -149,8 +149,10 @@ fn describe_car_reports_wheels_and_run_refuses_them() {
 
 #[test]
 fn sim_run_cube_matches_the_library_csv() {
-    let mut cfg = Config::default();
-    cfg.duration = 0.05;
+    let cfg = Config {
+        duration: 0.05,
+        ..Default::default()
+    };
     let (samples, result) = run_checked(&cfg);
     result.unwrap();
     let expected = to_csv(&samples);
@@ -239,8 +241,10 @@ fn long_csv_is_hashed_and_not_inlined() {
 
 #[test]
 fn compare_runs_exact_and_with_tolerance() {
-    let mut cfg = Config::default();
-    cfg.duration = 0.05;
+    let cfg = Config {
+        duration: 0.05,
+        ..Default::default()
+    };
     let (samples, result) = run_checked(&cfg);
     result.unwrap();
     let left = to_csv(&samples);
@@ -352,26 +356,37 @@ fn identical_synthetic_pulse_passes_a_caller_margin() {
     );
     assert!(message.contains("resample_dt"), "{message}");
 
-    let dir = root().join("target/agent-pulse-test");
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("crash-sim-agent-pulse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let guard = TempDirGuard(dir);
+
     let mut accel = String::from("t_s,accel_mps2\n");
     for (i, sample) in ramp(0.0).iter().enumerate() {
         accel.push_str(&format!("{:.4},{sample}\n", i as f64 * 0.01));
     }
-    let pulse_path = dir.join("ramp.pulse.csv");
+    let rel = "ramp.pulse.csv";
+    let pulse_path = guard.0.join(rel);
     std::fs::write(&pulse_path, &accel).unwrap();
-    let rel = "target/agent-pulse-test/ramp.pulse.csv";
-    let scored = ok(
+    let scored = agent::call(
         "compare_reference",
-        json!({
+        &json!({
             "sim": {"path": rel},
             "reference": rel,
             "margins": {"dv": 0.01, "peak": 0.01}
         }),
-    );
+        &guard.0,
+    )
+    .unwrap_or_else(|err| panic!("compare_reference failed: {err}"));
     assert_eq!(scored["verdict"].as_str(), Some("pass"), "{scored}");
     assert_eq!(scored["metrics"][0]["error"].as_f64(), Some(0.0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -603,9 +618,9 @@ fn cli_skips_a_blank_line_and_rejects_an_overlong_line() {
     let text = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
-    let first: Value = serde_json::from_str(&lines[0]).unwrap();
+    let first: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(first["error"]["code"], -32700);
-    let second: Value = serde_json::from_str(&lines[1]).unwrap();
+    let second: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(second["id"], 9);
     assert_eq!(second["result"]["nodes"], 8);
 }

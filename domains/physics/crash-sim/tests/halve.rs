@@ -236,10 +236,10 @@ fn a_side_impact_spends_its_energy_and_leaves_the_tangential_speed() {
             &format!("seam side through 0 2 0 normal 0 0 1 energy {energy}"),
         );
         let mut sim = load(&text);
-        for id in 0..8 {
-            sim.vel[id].z = if id < 4 { 2.0 } else { -2.0 };
+        for (id, v) in sim.vel.iter_mut().enumerate().take(8) {
+            v.z = if id < 4 { 2.0 } else { -2.0 };
             if id < 4 {
-                sim.vel[id].x = 4.0;
+                v.x = 4.0;
             }
         }
         sim
@@ -256,13 +256,13 @@ fn a_side_impact_spends_its_energy_and_leaves_the_tangential_speed() {
     assert_books(&sim, &event);
     assert_eq!(bits(event.residual), bits(Vec3::ZERO));
     assert_eq!(sim.total_energy().to_bits(), 36.0f64.to_bits());
-    for id in 0..4 {
-        assert_eq!(sim.vel[id].z.to_bits(), 1.0f64.to_bits());
-        assert_eq!(sim.vel[id].x.to_bits(), 4.0f64.to_bits());
+    for v in sim.vel.iter().take(4) {
+        assert_eq!(v.z.to_bits(), 1.0f64.to_bits());
+        assert_eq!(v.x.to_bits(), 4.0f64.to_bits());
     }
-    for id in 4..8 {
-        assert_eq!(sim.vel[id].z.to_bits(), (-1.0f64).to_bits());
-        assert_eq!(sim.vel[id].x.to_bits(), 0.0f64.to_bits());
+    for v in sim.vel.iter().take(8).skip(4) {
+        assert_eq!(v.z.to_bits(), (-1.0f64).to_bits());
+        assert_eq!(v.x.to_bits(), 0.0f64.to_bits());
     }
     assert!(sim.broken[4..8].iter().all(|b| *b));
     assert!(sim.broken[..4].iter().all(|b| !*b));
@@ -271,8 +271,8 @@ fn a_side_impact_spends_its_energy_and_leaves_the_tangential_speed() {
     let mut stopped = open(16.0);
     assert_eq!(stopped.apply_halves(1, 0.001), 1);
     assert_eq!(stopped.total_energy().to_bits(), 32.0f64.to_bits());
-    for id in 0..8 {
-        assert_eq!(stopped.vel[id].z.to_bits(), 0.0f64.to_bits());
+    for v in stopped.vel.iter().take(8) {
+        assert_eq!(v.z.to_bits(), 0.0f64.to_bits());
     }
     assert_eq!(bits(stopped.splits[0].residual), bits(Vec3::ZERO));
 
@@ -384,7 +384,7 @@ beam 0 1 m\nbeam 0 2 m\nbeam 1 2 m\nbeam 2 3 m\n\
 beam 4 5 m\nbeam 4 6 m\nbeam 5 6 m\nbeam 6 7 m\n\
 weld 2 6 strength 1000000 stiffness 100\n\
 seam pole 0.5 0 0 0.5 4 0 radius 0.1 energy 3 through 0.5 2 0 normal 0 0 1\n";
-    let mut sim = load(&text);
+    let mut sim = load(text);
     for id in [2, 3, 6, 7] {
         sim.vel[id].z = 2.0;
     }

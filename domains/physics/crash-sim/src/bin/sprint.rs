@@ -151,9 +151,9 @@ fn run() -> Result<ExitCode, String> {
     let mut drivers: Vec<Driver> = (0..args.ai).map(|_| Driver::new(params.driver)).collect();
     let mut progress = vec![0.0; n];
     let mut contacts = 0usize;
-    for i in 0..n {
+    for (i, slot) in progress.iter_mut().enumerate().take(n) {
         let p = race::car_position(world.sim(i));
-        progress[i] = course.along(course.station(p.x, p.z));
+        *slot = course.along(course.station(p.x, p.z));
     }
 
     println!("sprint cars={n}");
@@ -192,9 +192,9 @@ fn run() -> Result<ExitCode, String> {
                     return Ok(ExitCode::from(1));
                 }
             }
-            for i in 0..n {
+            for (i, slot) in progress.iter_mut().enumerate().take(n) {
                 let p = race::car_position(world.sim(i));
-                progress[i] = course.along(course.station(p.x, p.z));
+                *slot = course.along(course.station(p.x, p.z));
             }
         }
     }
@@ -205,9 +205,9 @@ fn run() -> Result<ExitCode, String> {
             winner = i;
         }
     }
-    for i in 0..n {
+    for (i, &prog) in progress.iter().enumerate().take(n) {
         let speed = geometry.state(world.sim(i)).speed;
-        println!("car {i} progress_m={:.6} speed={speed:.4}", progress[i]);
+        println!("car {i} progress_m={prog:.6} speed={speed:.4}");
     }
     println!(
         "sprint: ok winner={winner} progress_m={:.6} contacts={contacts}",

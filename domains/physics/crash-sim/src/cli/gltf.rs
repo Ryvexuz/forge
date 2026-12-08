@@ -177,8 +177,10 @@ fn execute(opts: &Args) -> Result<String, String> {
         let recorded = parse_replay(&text)?;
         gltf_export::export_replay(&recorded, &body, opts.beams, radius)?
     } else {
-        let mut cfg = Config::default();
-        cfg.duration = opts.duration.unwrap();
+        let mut cfg = Config {
+            duration: opts.duration.unwrap(),
+            ..Default::default()
+        };
         if let Some(dt) = opts.dt {
             cfg.dt = dt;
         }

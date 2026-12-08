@@ -98,7 +98,7 @@ fn a_stopped_car_is_out_and_the_round_finishes() {
         }
     }
     assert_eq!(cars.len(), 4, "expected 4 car lines\n{text}");
-    let summary = summary.expect(&format!("no derby: ok line\n{text}"));
+    let summary = summary.unwrap_or_else(|| panic!("no derby: ok line\n{text}"));
 
     // First contact in this script is at 2.438 s, and the stop rule needs 5 s
     // under 0.5 m/s after that, so the player cannot be out before 7.438 s.

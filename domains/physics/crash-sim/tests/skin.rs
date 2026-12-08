@@ -238,9 +238,7 @@ fn extruded_nose_contacts_the_wall_and_pushes_the_chassis() {
         assert!(gap < 1e-12, "vertex {v} is {gap} m off its solver node");
     }
     let mut chassis_now = pts.clone();
-    for i in 0..pts.len() {
-        chassis_now[i] = sim.pos[i];
-    }
+    chassis_now[..pts.len()].copy_from_slice(&sim.pos[..pts.len()]);
     let follow = editor.pose(&chassis_now).unwrap();
     let nose = pts.len();
     let gap = (posed.pos[nose] - follow.pos[nose]).length();

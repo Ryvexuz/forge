@@ -93,7 +93,7 @@ fn rel(a: f64, b: f64) -> Result<f64, String> {
 
 fn window_count(window_s: f64, dt: f64) -> Result<usize, String> {
     let steps = (window_s / dt * (1.0 + 1.0e-9)).floor();
-    if !(steps.is_finite() && steps >= 1.0 && steps <= 10_000_000.0) {
+    if !(steps.is_finite() && (1.0..=10_000_000.0).contains(&steps)) {
         return Err(format!(
             "window {window_s} s at dt {dt} is not a usable sample count"
         ));

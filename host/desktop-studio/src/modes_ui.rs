@@ -1,0 +1,1436 @@
+//! Interactive Studio mode UI panels, hit-testing, and workspace/scratch resolvers
+//! for `Cad`, `Geo`, `ImageTexture`, `DevSelfHost`, `Audio`, `Media`, `Eda`, and `SimAnalysis`.
+
+use std::path::{Path, PathBuf};
+
+use studio_shell::{AudioPatternState, StudioId, StudioInteractiveState};
+use timeline::time::TICKS_PER_SECOND;
+use timeline::view::TimelineView;
+
+use crate::viewport::{StudioFramebuffer, rgb};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UiRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl UiRect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub const fn contains(self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ModeUiAction {
+    // CAD
+    CadCycleSolid,
+    CadAdjustFillet(f32),
+    CadExportStep,
+    CadExportStl,
+    CadExportGcode,
+    CadImportVisBuffer,
+    ReturnToTerrain,
+    // Geo
+    GeoCyclePreset,
+    GeoAdjustElevation(f32),
+    GeoApplyDemToTerrain,
+    GeoExportSvg,
+    GeoCycleBiome,
+    GeoPackageGame,
+    // Image
+    ImagePaintStart { u: f32, v: f32 },
+    ImagePaintDrag { u: f32, v: f32 },
+    ImageCycleColor,
+    ImageUndo,
+    ImageRedo,
+    ImageAdjustRadius(f32),
+    ImageToggleEraser,
+    ImageCommitAssetDb,
+    ImageExportPng,
+    ImageApplyToHero3d,
+    ImageApplyProcGraph,
+    ImageCycleProcSolid,
+    ImageProcUndo,
+    ImageProcRedo,
+    // Dev
+    DevScanWorkspace,
+    DevPrevCrate,
+    DevNextCrate,
+    DevPrevFile,
+    DevNextFile,
+    DevJumpNextSymbol,
+    DevJumpError,
+    DevRunCheck,
+    DevRunTest,
+    DevRunClippy,
+    DevToggleEdit,
+    DevToggleLog,
+    DevCursorUp,
+    DevCursorDown,
+    DevSaveFile,
+    // Audio
+    AudioTogglePlay,
+    AudioAdjustBpm(f32),
+    AudioToggleMute(usize),
+    AudioSelectNextTrack,
+    AudioAdjustSelectedGain(f32),
+    AudioCycleMasterFx,
+    AudioToggleStereo,
+    AudioToggleStep { track: usize, step: usize },
+    AudioPublishWav,
+    // Media
+    MediaTogglePlay,
+    MediaNextClip,
+    MediaTrimSelected(f32),
+    MediaSplitClip,
+    MediaAdjustGain(f32),
+    MediaScrub(f32),
+    MediaExportEdl,
+    MediaExportMp4,
+    // Eda
+    EdaToggleLayer,
+    EdaToggleCell { gx: usize, gy: usize },
+    EdaRunDrc,
+    EdaClearTraces,
+    EdaExportGerber,
+    // Sim
+    SimCyclePreset,
+    SimAdjustLoad(f32),
+    SimAdjustStiffness(f32),
+    SimSolveAndPublish,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TimelineDriverSample {
+    pub anim_value: f64,
+    pub audio_sample: f64,
+    pub video_frame: u64,
+    pub undo_depth: usize,
+}
+
+pub struct ModePanelView<'a> {
+    pub active_studio: StudioId,
+    pub interactive: &'a StudioInteractiveState,
+    pub is_imported_mesh: bool,
+    pub sculpt_stamp_count: usize,
+    pub mode_status: &'a str,
+    pub active_biome_label: &'a str,
+    pub timeline_view: &'a TimelineView,
+    pub timeline_sample: TimelineDriverSample,
+    pub proc_graph_blend: f64,
+    pub proc_graph_solid: f64,
+    pub proc_graph_evals: u64,
+    pub proc_graph_undo_len: usize,
+    pub proc_graph_redo_len: usize,
+}
+
+// Shared layout rectangles inside the Left Inspector (`x = 24..318, y = 122..346`).
+pub const MODE_PANEL_RECT: UiRect = UiRect::new(24, 136, 294, 208);
+
+// CAD rects
+pub const CAD_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
+pub const CAD_FILLET_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
+pub const CAD_FILLET_INC_BTN: UiRect = UiRect::new(274, 172, 36, 22);
+pub const CAD_EXPORT_STEP_BTN: UiRect = UiRect::new(32, 202, 88, 26);
+pub const CAD_EXPORT_STL_BTN: UiRect = UiRect::new(126, 202, 88, 26);
+pub const CAD_EXPORT_GCODE_BTN: UiRect = UiRect::new(220, 202, 90, 26);
+pub const CAD_IMPORT_VIS_BTN: UiRect = UiRect::new(32, 234, 278, 26);
+pub const CAD_RETURN_TERRAIN_BTN: UiRect = UiRect::new(32, 266, 278, 24);
+
+// Geo rects
+pub const GEO_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
+pub const GEO_ELEV_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
+pub const GEO_ELEV_INC_BTN: UiRect = UiRect::new(274, 172, 36, 22);
+pub const GEO_APPLY_TERRAIN_BTN: UiRect = UiRect::new(32, 202, 278, 24);
+pub const GEO_EXPORT_SVG_BTN: UiRect = UiRect::new(32, 230, 278, 22);
+pub const GEO_BIOME_BTN: UiRect = UiRect::new(32, 256, 174, 22);
+pub const GEO_PKG_GAME_BTN: UiRect = UiRect::new(210, 256, 100, 22);
+
+// Image rects
+pub const IMG_CANVAS_RECT: UiRect = UiRect::new(32, 144, 128, 128);
+pub const IMG_COLOR_BTN: UiRect = UiRect::new(204, 144, 106, 22);
+pub const IMG_UNDO_BTN: UiRect = UiRect::new(170, 172, 44, 22);
+pub const IMG_REDO_BTN: UiRect = UiRect::new(218, 172, 44, 22);
+pub const IMG_ERASER_BTN: UiRect = UiRect::new(266, 172, 44, 22);
+pub const IMG_RAD_DEC_BTN: UiRect = UiRect::new(170, 198, 32, 20);
+pub const IMG_RAD_INC_BTN: UiRect = UiRect::new(206, 198, 32, 20);
+pub const IMG_COMMIT_BTN: UiRect = UiRect::new(170, 224, 66, 22);
+pub const IMG_EXPORT_PNG_BTN: UiRect = UiRect::new(242, 224, 68, 22);
+pub const IMG_VIEW_HERO_BTN: UiRect = UiRect::new(170, 250, 76, 22);
+pub const IMG_PROC_GRAPH_BTN: UiRect = UiRect::new(250, 250, 60, 22);
+pub const IMG_NODE_SOLID_BTN: UiRect = UiRect::new(32, 294, 78, 18);
+pub const IMG_NODE_UNDO_BTN: UiRect = UiRect::new(114, 294, 46, 18);
+pub const IMG_NODE_REDO_BTN: UiRect = UiRect::new(164, 294, 46, 18);
+
+// Dev rects
+pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
+pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
+pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
+pub const DEV_SYM_NEXT_BTN: UiRect = UiRect::new(168, 166, 38, 20);
+pub const DEV_JMP_ERR_BTN: UiRect = UiRect::new(210, 166, 40, 20);
+pub const DEV_FILE_PREV_BTN: UiRect = UiRect::new(254, 166, 26, 20);
+pub const DEV_FILE_NEXT_BTN: UiRect = UiRect::new(284, 166, 26, 20);
+pub const DEV_RUN_CHECK_BTN: UiRect = UiRect::new(32, 190, 32, 20);
+pub const DEV_RUN_TEST_BTN: UiRect = UiRect::new(67, 190, 36, 20);
+pub const DEV_RUN_CLIPPY_BTN: UiRect = UiRect::new(106, 190, 34, 20);
+pub const DEV_EDIT_BTN: UiRect = UiRect::new(143, 190, 38, 20);
+pub const DEV_SAVE_BTN: UiRect = UiRect::new(184, 190, 38, 20);
+pub const DEV_LOG_BTN: UiRect = UiRect::new(225, 190, 32, 20);
+pub const DEV_LINE_UP_BTN: UiRect = UiRect::new(261, 190, 22, 20);
+pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(287, 190, 23, 20);
+
+// Audio rects
+pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
+pub const AUDIO_BPM_DEC_BTN: UiRect = UiRect::new(154, 142, 24, 20);
+pub const AUDIO_BPM_INC_BTN: UiRect = UiRect::new(182, 142, 24, 20);
+pub const AUDIO_WAV_BTN: UiRect = UiRect::new(214, 142, 96, 20);
+pub const AUDIO_SEL_TRACK_BTN: UiRect = UiRect::new(32, 241, 66, 18);
+pub const AUDIO_GAIN_DEC_BTN: UiRect = UiRect::new(102, 241, 20, 18);
+pub const AUDIO_GAIN_INC_BTN: UiRect = UiRect::new(125, 241, 20, 18);
+pub const AUDIO_FX_BTN: UiRect = UiRect::new(190, 241, 56, 18);
+pub const AUDIO_STEREO_BTN: UiRect = UiRect::new(250, 241, 60, 18);
+pub const AUDIO_GRID_X0: i32 = 46;
+pub const AUDIO_GRID_Y0: i32 = 168;
+pub const AUDIO_PAD_W: i32 = 13;
+pub const AUDIO_PAD_H: i32 = 15;
+pub const AUDIO_PAD_PITCH_X: i32 = 16;
+pub const AUDIO_PAD_PITCH_Y: i32 = 18;
+
+pub const fn audio_track_mute_rect(track: usize) -> UiRect {
+    UiRect::new(28, AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y, 15, AUDIO_PAD_H)
+}
+
+// Media rects
+pub const MEDIA_PLAY_BTN: UiRect = UiRect::new(32, 142, 50, 22);
+pub const MEDIA_CLIP_BTN: UiRect = UiRect::new(86, 142, 50, 22);
+pub const MEDIA_SPLIT_BTN: UiRect = UiRect::new(140, 142, 48, 22);
+pub const MEDIA_EDL_BTN: UiRect = UiRect::new(192, 142, 56, 22);
+pub const MEDIA_MP4_BTN: UiRect = UiRect::new(252, 142, 58, 22);
+pub const MEDIA_TRIM_DEC_BTN: UiRect = UiRect::new(138, 170, 26, 20);
+pub const MEDIA_TRIM_INC_BTN: UiRect = UiRect::new(168, 170, 26, 20);
+pub const MEDIA_GAIN_DEC_BTN: UiRect = UiRect::new(254, 170, 26, 20);
+pub const MEDIA_GAIN_INC_BTN: UiRect = UiRect::new(284, 170, 26, 20);
+pub const MEDIA_TIMELINE_RECT: UiRect = UiRect::new(32, 198, 278, 78);
+
+// Eda rects
+pub const EDA_LAYER_BTN: UiRect = UiRect::new(32, 142, 74, 20);
+pub const EDA_DRC_BTN: UiRect = UiRect::new(112, 142, 52, 20);
+pub const EDA_CLEAR_BTN: UiRect = UiRect::new(170, 142, 46, 20);
+pub const EDA_GERBER_BTN: UiRect = UiRect::new(222, 142, 88, 20);
+pub const EDA_GRID_RECT: UiRect = UiRect::new(32, 170, 272, 130);
+
+// SimAnalysis rects
+pub const SIM_PRESET_BTN: UiRect = UiRect::new(232, 142, 78, 22);
+pub const SIM_LOAD_DEC_BTN: UiRect = UiRect::new(232, 170, 36, 20);
+pub const SIM_LOAD_INC_BTN: UiRect = UiRect::new(274, 170, 36, 20);
+pub const SIM_STIFF_DEC_BTN: UiRect = UiRect::new(232, 196, 36, 20);
+pub const SIM_STIFF_INC_BTN: UiRect = UiRect::new(274, 196, 36, 20);
+pub const SIM_SOLVE_BTN: UiRect = UiRect::new(32, 224, 278, 22);
+
+pub const fn has_interactive_panel(studio: StudioId) -> bool {
+    matches!(
+        studio,
+        StudioId::Cad
+            | StudioId::Geo
+            | StudioId::ImageTexture
+            | StudioId::DevSelfHost
+            | StudioId::Audio
+            | StudioId::Media
+            | StudioId::Eda
+            | StudioId::SimAnalysis
+    )
+}
+
+pub fn hit_test_mode_ui(
+    studio: StudioId,
+    x: i32,
+    y: i32,
+    is_drag: bool,
+) -> Option<ModeUiAction> {
+    match studio {
+        StudioId::Cad if !is_drag => {
+            if CAD_CYCLE_BTN.contains(x, y) {
+                Some(ModeUiAction::CadCycleSolid)
+            } else if CAD_FILLET_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::CadAdjustFillet(-0.004))
+            } else if CAD_FILLET_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::CadAdjustFillet(0.004))
+            } else if CAD_EXPORT_STEP_BTN.contains(x, y) {
+                Some(ModeUiAction::CadExportStep)
+            } else if CAD_EXPORT_STL_BTN.contains(x, y) {
+                Some(ModeUiAction::CadExportStl)
+            } else if CAD_EXPORT_GCODE_BTN.contains(x, y) {
+                Some(ModeUiAction::CadExportGcode)
+            } else if CAD_IMPORT_VIS_BTN.contains(x, y) {
+                Some(ModeUiAction::CadImportVisBuffer)
+            } else if CAD_RETURN_TERRAIN_BTN.contains(x, y) {
+                Some(ModeUiAction::ReturnToTerrain)
+            } else {
+                None
+            }
+        }
+        StudioId::Geo if !is_drag => {
+            if GEO_CYCLE_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoCyclePreset)
+            } else if GEO_ELEV_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoAdjustElevation(-2.0))
+            } else if GEO_ELEV_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoAdjustElevation(2.0))
+            } else if GEO_APPLY_TERRAIN_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoApplyDemToTerrain)
+            } else if GEO_EXPORT_SVG_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoExportSvg)
+            } else if GEO_BIOME_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoCycleBiome)
+            } else if GEO_PKG_GAME_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoPackageGame)
+            } else {
+                None
+            }
+        }
+        StudioId::ImageTexture => {
+            if IMG_CANVAS_RECT.contains(x, y) {
+                let u = ((x - IMG_CANVAS_RECT.x) as f32 + 0.5) / IMG_CANVAS_RECT.w as f32;
+                let v = ((y - IMG_CANVAS_RECT.y) as f32 + 0.5) / IMG_CANVAS_RECT.h as f32;
+                if is_drag {
+                    Some(ModeUiAction::ImagePaintDrag {
+                        u: u.clamp(0.0, 1.0),
+                        v: v.clamp(0.0, 1.0),
+                    })
+                } else {
+                    Some(ModeUiAction::ImagePaintStart {
+                        u: u.clamp(0.0, 1.0),
+                        v: v.clamp(0.0, 1.0),
+                    })
+                }
+            } else if is_drag {
+                None
+            } else if IMG_COLOR_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageCycleColor)
+            } else if IMG_UNDO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageUndo)
+            } else if IMG_REDO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageRedo)
+            } else if IMG_ERASER_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageToggleEraser)
+            } else if IMG_RAD_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageAdjustRadius(-1.0))
+            } else if IMG_RAD_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageAdjustRadius(1.0))
+            } else if IMG_COMMIT_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageCommitAssetDb)
+            } else if IMG_EXPORT_PNG_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageExportPng)
+            } else if IMG_VIEW_HERO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageApplyToHero3d)
+            } else if IMG_PROC_GRAPH_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageApplyProcGraph)
+            } else if IMG_NODE_SOLID_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageCycleProcSolid)
+            } else if IMG_NODE_UNDO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageProcUndo)
+            } else if IMG_NODE_REDO_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageProcRedo)
+            } else {
+                None
+            }
+        }
+        StudioId::DevSelfHost if !is_drag => {
+            if DEV_CRATE_PREV_BTN.contains(x, y) {
+                Some(ModeUiAction::DevPrevCrate)
+            } else if DEV_CRATE_NEXT_BTN.contains(x, y) {
+                Some(ModeUiAction::DevNextCrate)
+            } else if DEV_SCAN_BTN.contains(x, y) {
+                Some(ModeUiAction::DevScanWorkspace)
+            } else if DEV_SYM_NEXT_BTN.contains(x, y) {
+                Some(ModeUiAction::DevJumpNextSymbol)
+            } else if DEV_JMP_ERR_BTN.contains(x, y) {
+                Some(ModeUiAction::DevJumpError)
+            } else if DEV_FILE_PREV_BTN.contains(x, y) {
+                Some(ModeUiAction::DevPrevFile)
+            } else if DEV_FILE_NEXT_BTN.contains(x, y) {
+                Some(ModeUiAction::DevNextFile)
+            } else if DEV_RUN_CHECK_BTN.contains(x, y) {
+                Some(ModeUiAction::DevRunCheck)
+            } else if DEV_RUN_TEST_BTN.contains(x, y) {
+                Some(ModeUiAction::DevRunTest)
+            } else if DEV_RUN_CLIPPY_BTN.contains(x, y) {
+                Some(ModeUiAction::DevRunClippy)
+            } else if DEV_EDIT_BTN.contains(x, y) {
+                Some(ModeUiAction::DevToggleEdit)
+            } else if DEV_SAVE_BTN.contains(x, y) {
+                Some(ModeUiAction::DevSaveFile)
+            } else if DEV_LOG_BTN.contains(x, y) {
+                Some(ModeUiAction::DevToggleLog)
+            } else if DEV_LINE_UP_BTN.contains(x, y) {
+                Some(ModeUiAction::DevCursorUp)
+            } else if DEV_LINE_DOWN_BTN.contains(x, y) {
+                Some(ModeUiAction::DevCursorDown)
+            } else {
+                None
+            }
+        }
+        StudioId::Media => {
+            if MEDIA_TIMELINE_RECT.contains(x, y) {
+                let norm = ((x - MEDIA_TIMELINE_RECT.x) as f32 + 0.5) / MEDIA_TIMELINE_RECT.w as f32;
+                Some(ModeUiAction::MediaScrub(norm.clamp(0.0, 1.0)))
+            } else if is_drag {
+                None
+            } else if MEDIA_PLAY_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaTogglePlay)
+            } else if MEDIA_CLIP_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaNextClip)
+            } else if MEDIA_SPLIT_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaSplitClip)
+            } else if MEDIA_EDL_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaExportEdl)
+            } else if MEDIA_MP4_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaExportMp4)
+            } else if MEDIA_TRIM_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaTrimSelected(-0.5))
+            } else if MEDIA_TRIM_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaTrimSelected(0.5))
+            } else if MEDIA_GAIN_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaAdjustGain(-2.0))
+            } else if MEDIA_GAIN_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaAdjustGain(2.0))
+            } else {
+                None
+            }
+        }
+        StudioId::Eda if !is_drag => {
+            if EDA_LAYER_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaToggleLayer)
+            } else if EDA_DRC_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaRunDrc)
+            } else if EDA_CLEAR_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaClearTraces)
+            } else if EDA_GERBER_BTN.contains(x, y) {
+                Some(ModeUiAction::EdaExportGerber)
+            } else if EDA_GRID_RECT.contains(x, y) {
+                let gx = (((x - EDA_GRID_RECT.x) * 16) / EDA_GRID_RECT.w).clamp(0, 15) as usize;
+                let gy = (((y - EDA_GRID_RECT.y) * 10) / EDA_GRID_RECT.h).clamp(0, 9) as usize;
+                Some(ModeUiAction::EdaToggleCell { gx, gy })
+            } else {
+                None
+            }
+        }
+        StudioId::SimAnalysis if !is_drag => {
+            if SIM_PRESET_BTN.contains(x, y) {
+                Some(ModeUiAction::SimCyclePreset)
+            } else if SIM_LOAD_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustLoad(-4.0))
+            } else if SIM_LOAD_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustLoad(4.0))
+            } else if SIM_STIFF_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustStiffness(-25.0))
+            } else if SIM_STIFF_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::SimAdjustStiffness(25.0))
+            } else if SIM_SOLVE_BTN.contains(x, y) {
+                Some(ModeUiAction::SimSolveAndPublish)
+            } else {
+                None
+            }
+        }
+        StudioId::Audio if !is_drag => {
+            if AUDIO_PLAY_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioTogglePlay)
+            } else if AUDIO_BPM_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioAdjustBpm(-5.0))
+            } else if AUDIO_BPM_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioAdjustBpm(5.0))
+            } else if AUDIO_WAV_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioPublishWav)
+            } else if AUDIO_SEL_TRACK_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioSelectNextTrack)
+            } else if AUDIO_GAIN_DEC_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioAdjustSelectedGain(-0.15))
+            } else if AUDIO_GAIN_INC_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioAdjustSelectedGain(0.15))
+            } else if AUDIO_FX_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioCycleMasterFx)
+            } else if AUDIO_STEREO_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioToggleStereo)
+            } else {
+                for track in 0..4 {
+                    if audio_track_mute_rect(track).contains(x, y) {
+                        return Some(ModeUiAction::AudioToggleMute(track));
+                    }
+                    for step in 0..16 {
+                        let px = AUDIO_GRID_X0 + step as i32 * AUDIO_PAD_PITCH_X;
+                        let py = AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y;
+                        let pad = UiRect::new(px, py, AUDIO_PAD_W, AUDIO_PAD_H);
+                        if pad.contains(x, y) {
+                            return Some(ModeUiAction::AudioToggleStep { track, step });
+                        }
+                    }
+                }
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn render_mode_panel(
+    fb: &mut StudioFramebuffer,
+    view: &ModePanelView<'_>,
+    accent: u32,
+) {
+    let px = 12;
+    let cy = 124;
+
+    let title = match view.active_studio {
+        StudioId::Cad => "CAD PARAMETRIC + STEP AP214",
+        StudioId::Geo => "GEO DEM + BSLEVEL BRIDGE",
+        StudioId::ImageTexture => "IMAGE 64x64 PAINT CANVAS",
+        StudioId::DevSelfHost => "DEV SELF-HOST IDE (IN-PLACE EDIT)",
+        StudioId::Audio => "AUDIO 16x4 STEP SEQUENCER",
+        StudioId::Media => "MEDIA NLE TIMELINE + EDL",
+        StudioId::Eda => "EDA 2-LAYER PCB + DRC + GERBER",
+        StudioId::SimAnalysis => "SIM FEM BEAM & TRUSS SOLVER",
+        _ => return,
+    };
+    fb.draw_text(px + 14, cy, 1, title, accent);
+    fb.fill_rounded_rect(
+        MODE_PANEL_RECT.x,
+        MODE_PANEL_RECT.y,
+        MODE_PANEL_RECT.w,
+        MODE_PANEL_RECT.h,
+        6,
+        rgb(27, 33, 46),
+    );
+    fb.stroke_rounded_rect(
+        MODE_PANEL_RECT.x,
+        MODE_PANEL_RECT.y,
+        MODE_PANEL_RECT.w,
+        MODE_PANEL_RECT.h,
+        6,
+        rgb(48, 58, 78),
+    );
+
+    match view.active_studio {
+        StudioId::Cad => render_cad_panel(fb, view, accent),
+        StudioId::Geo => render_geo_panel(fb, view, accent),
+        StudioId::ImageTexture => render_image_panel(fb, view, accent),
+        StudioId::DevSelfHost => render_dev_panel(fb, view, accent),
+        StudioId::Audio => render_audio_panel(fb, view, accent),
+        StudioId::Media => render_media_panel(fb, view, accent),
+        StudioId::Eda => render_eda_panel(fb, view, accent),
+        StudioId::SimAnalysis => render_sim_panel(fb, view, accent),
+        _ => {}
+    }
+}
+
+fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let cad = &view.interactive.cad;
+    fb.draw_text(
+        32,
+        151,
+        1,
+        &format!("SOLID: {}", truncate(cad.solid_name(), 22)),
+        rgb(236, 242, 252),
+    );
+    draw_button(fb, CAD_CYCLE_BTN, "CYCLE", accent, true);
+
+    fb.draw_text(
+        32,
+        179,
+        1,
+        &format!("FILLET: {:.1}mm", cad.fillet_r_m * 1000.0),
+        rgb(208, 220, 240),
+    );
+    draw_button(fb, CAD_FILLET_DEC_BTN, "-", accent, false);
+    draw_button(fb, CAD_FILLET_INC_BTN, "+", accent, false);
+
+    draw_button(fb, CAD_EXPORT_STEP_BTN, "STEP", accent, true);
+    draw_button(fb, CAD_EXPORT_STL_BTN, "STL", accent, true);
+    draw_button(fb, CAD_EXPORT_GCODE_BTN, "GCODE", accent, true);
+    draw_button(
+        fb,
+        CAD_IMPORT_VIS_BTN,
+        "IMPORT CAD -> VISBUFFER",
+        accent,
+        true,
+    );
+    draw_button(
+        fb,
+        CAD_RETURN_TERRAIN_BTN,
+        if view.is_imported_mesh {
+            "RETURN TO TERRAIN [ACTIVE]"
+        } else {
+            "SCENE: TERRAIN"
+        },
+        rgb(120, 198, 152),
+        view.is_imported_mesh,
+    );
+
+    fb.draw_text(
+        32,
+        298,
+        1,
+        &format!(
+            "STP:{} STL:{} NC:{} T:{}",
+            cad.last_step_bytes, cad.last_stl_bytes, cad.last_gcode_bytes, cad.last_tri_count
+        ),
+        rgb(174, 192, 220),
+    );
+    fb.draw_text(
+        32,
+        314,
+        1,
+        &truncate(view.mode_status, 44),
+        rgb(142, 222, 168),
+    );
+}
+
+fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let geo = &view.interactive.geo;
+    fb.draw_text(
+        32,
+        151,
+        1,
+        &format!("DEM: {}", truncate(geo.preset_name(), 22)),
+        rgb(236, 242, 252),
+    );
+    draw_button(fb, GEO_CYCLE_BTN, "PRESET", accent, true);
+
+    fb.draw_text(
+        32,
+        179,
+        1,
+        &format!("ELEV SCALE: {:.1}m", geo.elevation_scale),
+        rgb(208, 220, 240),
+    );
+    draw_button(fb, GEO_ELEV_DEC_BTN, "-", accent, false);
+    draw_button(fb, GEO_ELEV_INC_BTN, "+", accent, false);
+
+    draw_button(
+        fb,
+        GEO_APPLY_TERRAIN_BTN,
+        "APPLY DEM -> TERRAIN + BSLEVEL",
+        accent,
+        true,
+    );
+    draw_button(
+        fb,
+        GEO_EXPORT_SVG_BTN,
+        "EXPORT CONTOUR MAP (.SVG)",
+        rgb(112, 212, 162),
+        true,
+    );
+    draw_button(
+        fb,
+        GEO_BIOME_BTN,
+        &format!("BIOME: {} [M]", view.active_biome_label),
+        rgb(232, 186, 86),
+        true,
+    );
+    draw_button(
+        fb,
+        GEO_PKG_GAME_BTN,
+        "PKG GAME [F8]",
+        rgb(96, 224, 152),
+        true,
+    );
+
+    fb.draw_text(
+        32,
+        284,
+        1,
+        &format!(
+            "GRID: {}x{} | SVG: {} B",
+            geo.last_dem_dims.0, geo.last_dem_dims.1, geo.last_svg_bytes
+        ),
+        rgb(186, 200, 222),
+    );
+    fb.draw_text(
+        32,
+        300,
+        1,
+        &format!("SCULPT STAMPS: {} | SEED: {}", view.sculpt_stamp_count, geo.seed),
+        rgb(186, 200, 222),
+    );
+    fb.draw_text(
+        32,
+        318,
+        1,
+        &truncate(view.mode_status, 44),
+        rgb(142, 222, 168),
+    );
+}
+
+fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let paint = &view.interactive.paint;
+    // Draw 64x64 texture at 2x2 scale inside IMG_CANVAS_RECT (128x128).
+    let w = paint.width.min(64);
+    let h = paint.height.min(64);
+    for py in 0..h {
+        for px in 0..w {
+            let [r, g, b, _] = paint.pixels[py * paint.width + px];
+            fb.fill_rect(
+                IMG_CANVAS_RECT.x + (px as i32) * 2,
+                IMG_CANVAS_RECT.y + (py as i32) * 2,
+                2,
+                2,
+                rgb(r, g, b),
+            );
+        }
+    }
+    fb.stroke_rounded_rect(
+        IMG_CANVAS_RECT.x - 1,
+        IMG_CANVAS_RECT.y - 1,
+        IMG_CANVAS_RECT.w + 2,
+        IMG_CANVAS_RECT.h + 2,
+        2,
+        accent,
+    );
+
+    let [sr, sg, sb, _] = paint.brush_color;
+    fb.fill_rounded_rect(170, 144, 28, 22, 4, rgb(sr, sg, sb));
+    fb.stroke_rounded_rect(170, 144, 28, 22, 4, rgb(235, 240, 248));
+    draw_button(fb, IMG_COLOR_BTN, "COLOR", accent, !paint.eraser);
+    draw_button(fb, IMG_UNDO_BTN, "UND", accent, !paint.undo_stack.is_empty());
+    draw_button(fb, IMG_REDO_BTN, "RED", accent, !paint.redo_stack.is_empty());
+    draw_button(fb, IMG_ERASER_BTN, "ERS", rgb(245, 168, 86), paint.eraser);
+    draw_button(fb, IMG_RAD_DEC_BTN, "-", accent, false);
+    draw_button(fb, IMG_RAD_INC_BTN, "+", accent, false);
+    fb.draw_text(
+        244,
+        204,
+        1,
+        &format!("R:{:.0}", paint.brush_radius),
+        rgb(208, 222, 244),
+    );
+    draw_button(fb, IMG_COMMIT_BTN, "DB", accent, false);
+    draw_button(fb, IMG_EXPORT_PNG_BTN, "PNG", rgb(98, 218, 164), true);
+    draw_button(fb, IMG_VIEW_HERO_BTN, "3D HERO", accent, true);
+    draw_button(fb, IMG_PROC_GRAPH_BTN, "NODE+", rgb(118, 210, 245), true);
+
+    fb.draw_text(
+        32,
+        278,
+        1,
+        &format!("STROKES: {} | PNG: {} B", paint.stroke_count, paint.last_png_bytes),
+        rgb(220, 228, 244),
+    );
+    draw_button(
+        fb,
+        IMG_NODE_SOLID_BTN,
+        &format!("SLD:{:.2}", view.proc_graph_solid),
+        rgb(118, 210, 245),
+        true,
+    );
+    draw_button(
+        fb,
+        IMG_NODE_UNDO_BTN,
+        "N-UND",
+        accent,
+        view.proc_graph_undo_len > 0,
+    );
+    draw_button(
+        fb,
+        IMG_NODE_REDO_BTN,
+        "N-RED",
+        accent,
+        view.proc_graph_redo_len > 0,
+    );
+    fb.draw_text(
+        214,
+        299,
+        1,
+        &format!("B:{:.2} E:{}", view.proc_graph_blend, view.proc_graph_evals),
+        rgb(142, 214, 248),
+    );
+    fb.draw_text(
+        32,
+        315,
+        1,
+        &format!(
+            "DAG: GRD->BLR->BLD<-SLD U:{} R:{}",
+            view.proc_graph_undo_len, view.proc_graph_redo_len
+        ),
+        rgb(154, 170, 198),
+    );
+    fb.draw_text(
+        32,
+        329,
+        1,
+        &truncate(view.mode_status, 44),
+        rgb(142, 222, 168),
+    );
+}
+
+fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let dev = &view.interactive.dev;
+    let crate_name = dev
+        .crates
+        .get(dev.selected_crate_idx)
+        .map(String::as_str)
+        .unwrap_or("<not scanned>");
+    fb.draw_text(
+        32,
+        148,
+        1,
+        &format!("CRATE: {}", truncate(crate_name, 20)),
+        rgb(236, 242, 252),
+    );
+    draw_button(fb, DEV_CRATE_PREV_BTN, "<", accent, false);
+    draw_button(fb, DEV_CRATE_NEXT_BTN, ">", accent, false);
+    draw_button(fb, DEV_SCAN_BTN, "SCAN", accent, true);
+
+    let file_name = dev
+        .files
+        .get(dev.selected_file_idx)
+        .map(String::as_str)
+        .unwrap_or("<none>");
+    fb.draw_text(
+        32,
+        172,
+        1,
+        &format!("FILE: {}", truncate(file_name, 16)),
+        rgb(200, 216, 238),
+    );
+    draw_button(fb, DEV_SYM_NEXT_BTN, "SYM", rgb(156, 210, 250), true);
+    draw_button(fb, DEV_JMP_ERR_BTN, "JMP", rgb(242, 140, 108), !dev.last_output_lines.is_empty());
+    draw_button(fb, DEV_FILE_PREV_BTN, "<", accent, false);
+    draw_button(fb, DEV_FILE_NEXT_BTN, ">", accent, false);
+
+    draw_button(fb, DEV_RUN_CHECK_BTN, "CHK", accent, false);
+    draw_button(fb, DEV_RUN_TEST_BTN, "TEST", accent, false);
+    draw_button(fb, DEV_RUN_CLIPPY_BTN, "CLIP", accent, false);
+    draw_button(
+        fb,
+        DEV_EDIT_BTN,
+        if dev.editing { "DONE" } else { "EDIT" },
+        rgb(245, 190, 82),
+        dev.editing,
+    );
+    draw_button(
+        fb,
+        DEV_SAVE_BTN,
+        if dev.dirty { "SAVE*" } else { "SAVE" },
+        rgb(96, 224, 152),
+        dev.dirty,
+    );
+    draw_button(
+        fb,
+        DEV_LOG_BTN,
+        if dev.show_output { "SRC" } else { "LOG" },
+        rgb(112, 198, 245),
+        dev.show_output,
+    );
+    draw_button(fb, DEV_LINE_UP_BTN, "^", accent, false);
+    draw_button(fb, DEV_LINE_DOWN_BTN, "v", accent, false);
+
+    // Source editor or scrollable cargo log box
+    let box_border = if dev.show_output {
+        rgb(112, 198, 245)
+    } else if dev.editing {
+        rgb(245, 190, 82)
+    } else {
+        rgb(44, 54, 72)
+    };
+    fb.fill_rounded_rect(32, 214, 278, 104, 4, rgb(18, 22, 30));
+    fb.stroke_rounded_rect(32, 214, 278, 104, 4, box_border);
+    if dev.show_output {
+        if dev.last_output_lines.is_empty() {
+            fb.draw_text(40, 224, 1, "Run [CHK] or [TEST] to view output", rgb(156, 170, 194));
+        } else {
+            fb.draw_text(
+                36,
+                218,
+                1,
+                &truncate(&dev.last_command, 44),
+                rgb(138, 206, 248),
+            );
+            for (i, line) in dev
+                .last_output_lines
+                .iter()
+                .skip(dev.output_scroll)
+                .take(8)
+                .enumerate()
+            {
+                let ly = 230 + i as i32 * 11;
+                fb.draw_text(36, ly, 1, &truncate(line, 44), rgb(206, 224, 214));
+            }
+        }
+    } else if dev.preview_lines.is_empty() {
+        fb.draw_text(40, 224, 1, "Press [SCAN] to browse forge", rgb(156, 170, 194));
+    } else {
+        // Line-number gutter divider inside code view
+        fb.fill_rect(57, 215, 1, 102, rgb(42, 52, 70));
+        let win_start = dev.cursor_line.saturating_sub(6);
+        for (i, line) in dev.preview_lines.iter().take(9).enumerate() {
+            let abs_line = win_start + i;
+            let is_cur = abs_line == dev.cursor_line;
+            let ly = 219 + i as i32 * 11;
+            if is_cur {
+                fb.fill_rect(34, ly - 1, 274, 10, rgb(36, 46, 62));
+            }
+            let prefix = if is_cur { ">" } else { " " };
+            let rendered_line = if is_cur && dev.editing {
+                let mut split = dev.cursor_col.min(line.len());
+                while split > 0 && !line.is_char_boundary(split) {
+                    split -= 1;
+                }
+                format!("{prefix}{:>2} {}|{}", abs_line + 1, &line[..split], &line[split..])
+            } else {
+                format!("{prefix}{:>2} {line}", abs_line + 1)
+            };
+            let trimmed = line.trim_start();
+            let col = if is_cur && dev.editing {
+                rgb(252, 222, 138)
+            } else if is_cur {
+                rgb(232, 244, 255)
+            } else if trimmed.starts_with("//") {
+                rgb(122, 168, 134)
+            } else if trimmed.starts_with('#') {
+                rgb(228, 178, 108)
+            } else if trimmed.starts_with("pub ")
+                || trimmed.starts_with("fn ")
+                || trimmed.starts_with("struct ")
+                || trimmed.starts_with("enum ")
+                || trimmed.starts_with("impl ")
+                || trimmed.starts_with("use ")
+                || trimmed.starts_with("mod ")
+            {
+                rgb(132, 210, 244)
+            } else {
+                rgb(192, 206, 224)
+            };
+            fb.draw_text(36, ly, 1, &truncate(&rendered_line, 44), col);
+        }
+    }
+
+    let check_lbl = match dev.last_exit_code {
+        Some(0) => format!("EXIT 0 | {}:{}", dev.cursor_line + 1, dev.cursor_col + 1),
+        Some(c) => format!("EXIT {c} | {}:{}", dev.cursor_line + 1, dev.cursor_col + 1),
+        None => format!(
+            "{} | {}:{}",
+            if dev.editing { "EDIT (CTRL+S/F)" } else { "IDLE" },
+            dev.cursor_line + 1,
+            dev.cursor_col + 1
+        ),
+    };
+    let check_col = match dev.last_exit_code {
+        Some(0) => rgb(104, 224, 138),
+        Some(_) => rgb(245, 112, 102),
+        None if dev.dirty => rgb(245, 196, 92),
+        None => rgb(174, 186, 210),
+    };
+    fb.draw_text(32, 326, 1, &truncate(&check_lbl, 44), check_col);
+}
+
+fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let audio = &view.interactive.audio;
+    draw_button(
+        fb,
+        AUDIO_PLAY_BTN,
+        if audio.playing { "STOP" } else { "PLAY" },
+        accent,
+        audio.playing,
+    );
+    fb.draw_text(
+        100,
+        148,
+        1,
+        &format!("BPM:{:.0}", audio.bpm),
+        rgb(236, 242, 252),
+    );
+    draw_button(fb, AUDIO_BPM_DEC_BTN, "-", accent, false);
+    draw_button(fb, AUDIO_BPM_INC_BTN, "+", accent, false);
+    draw_button(fb, AUDIO_WAV_BTN, "WAV -> DB", accent, true);
+
+    const TRACK_LABELS: [&str; 4] = ["K", "S", "B", "L"];
+    for (track, &lbl) in TRACK_LABELS.iter().enumerate() {
+        let py = AUDIO_GRID_Y0 + track as i32 * AUDIO_PAD_PITCH_Y;
+        let muted = audio.track_muted[track];
+        let mute_rect = audio_track_mute_rect(track);
+        fb.fill_rounded_rect(
+            mute_rect.x,
+            mute_rect.y,
+            mute_rect.w,
+            mute_rect.h,
+            2,
+            if muted { rgb(172, 56, 56) } else { rgb(42, 52, 70) },
+        );
+        fb.draw_text(
+            32,
+            py + 4,
+            1,
+            if muted { "M" } else { lbl },
+            if muted { rgb(252, 180, 180) } else { rgb(184, 198, 222) },
+        );
+        for step in 0..16 {
+            let px = AUDIO_GRID_X0 + step as i32 * AUDIO_PAD_PITCH_X;
+            let active = audio.steps[track][step];
+            let is_playhead = audio.playhead_step == step;
+            let fill = if active && is_playhead {
+                rgb(245, 248, 255)
+            } else if active && muted {
+                rgb(86, 62, 72)
+            } else if active {
+                accent
+            } else if is_playhead {
+                rgb(64, 78, 102)
+            } else if step % 4 == 0 {
+                rgb(40, 48, 64)
+            } else {
+                rgb(30, 36, 48)
+            };
+            fb.fill_rect(px, py, AUDIO_PAD_W, AUDIO_PAD_H, fill);
+            if is_playhead {
+                fb.stroke_rounded_rect(px, py, AUDIO_PAD_W, AUDIO_PAD_H, 1, rgb(245, 248, 255));
+            }
+        }
+    }
+
+    // Selected track, gain & stereo toggle row
+    let sel_t = audio.selected_track.min(3);
+    draw_button(
+        fb,
+        AUDIO_SEL_TRACK_BTN,
+        &format!("TRK:{}", AudioPatternState::track_name(sel_t)),
+        accent,
+        true,
+    );
+    draw_button(fb, AUDIO_GAIN_DEC_BTN, "-", accent, false);
+    draw_button(fb, AUDIO_GAIN_INC_BTN, "+", accent, false);
+    let gain_pct = (audio.track_gain[sel_t] * 100.0).round() as i32;
+    fb.draw_text(149, 246, 1, &format!("G:{gain_pct}%"), rgb(228, 236, 248));
+    draw_button(
+        fb,
+        AUDIO_FX_BTN,
+        audio.master_fx.short_label(),
+        rgb(245, 190, 92),
+        audio.master_fx != studio_shell::AudioMasterFx::Clean,
+    );
+    draw_button(
+        fb,
+        AUDIO_STEREO_BTN,
+        if audio.stereo_export { "STEREO" } else { "MONO" },
+        rgb(96, 224, 168),
+        audio.stereo_export,
+    );
+
+    // 8-band spectrum bars
+    let spec_y_bottom = 306;
+    let spec_max_h = 38;
+    fb.fill_rounded_rect(32, 264, 278, 46, 4, rgb(18, 22, 30));
+    for (b, &val) in audio.spectrum_bands.iter().enumerate() {
+        let bar_h = ((val.clamp(0.0, 1.0) * spec_max_h as f32).round() as i32).max(2);
+        let bx = 42 + b as i32 * 33;
+        let by = spec_y_bottom - bar_h;
+        let bar_col = if b < 2 {
+            accent
+        } else if b < 5 {
+            rgb(96, 224, 168)
+        } else {
+            rgb(112, 198, 245)
+        };
+        fb.fill_rect(bx, by, 24, bar_h, bar_col);
+    }
+
+    fb.draw_text(
+        32,
+        318,
+        1,
+        &format!(
+            "WAV: {} B | PK: {:.2} | STEP: {:02}",
+            audio.last_wav_bytes, audio.last_peak, audio.playhead_step
+        ),
+        rgb(168, 218, 198),
+    );
+}
+
+fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let media = &view.interactive.media;
+    draw_button(
+        fb,
+        MEDIA_PLAY_BTN,
+        if media.playing { "PAUSE" } else { "PLAY" },
+        accent,
+        media.playing,
+    );
+    draw_button(fb, MEDIA_CLIP_BTN, "CLIP>", accent, false);
+    draw_button(fb, MEDIA_SPLIT_BTN, "SPLIT", accent, false);
+    draw_button(fb, MEDIA_EDL_BTN, "EDL", accent, false);
+    draw_button(fb, MEDIA_MP4_BTN, "MP4", rgb(245, 168, 72), true);
+
+    let sel = media.clips.get(media.selected_clip_idx);
+    let len_lbl = sel.map_or_else(|| "LEN:--".to_string(), |c| format!("LEN:{:.1}S", c.duration_sec));
+    let db_lbl = sel.map_or_else(|| "DB:--".to_string(), |c| format!("DB:{:+.0}", c.gain_db));
+    fb.draw_text(32, 176, 1, &len_lbl, rgb(228, 236, 248));
+    draw_button(fb, MEDIA_TRIM_DEC_BTN, "-", accent, false);
+    draw_button(fb, MEDIA_TRIM_INC_BTN, "+", accent, false);
+    fb.draw_text(204, 176, 1, &db_lbl, rgb(228, 236, 248));
+    draw_button(fb, MEDIA_GAIN_DEC_BTN, "-", accent, false);
+    draw_button(fb, MEDIA_GAIN_INC_BTN, "+", accent, false);
+
+    // Multi-track live timeline (`groups/shell/timeline`: Anim + Audio + Video)
+    fb.fill_rounded_rect(
+        MEDIA_TIMELINE_RECT.x,
+        MEDIA_TIMELINE_RECT.y,
+        MEDIA_TIMELINE_RECT.w,
+        MEDIA_TIMELINE_RECT.h,
+        4,
+        rgb(18, 22, 30),
+    );
+    fb.stroke_rounded_rect(
+        MEDIA_TIMELINE_RECT.x,
+        MEDIA_TIMELINE_RECT.y,
+        MEDIA_TIMELINE_RECT.w,
+        MEDIA_TIMELINE_RECT.h,
+        4,
+        rgb(50, 62, 82),
+    );
+    let total_t = media.timeline_len_sec.max(1.0);
+    let tv = view.timeline_view;
+    let track_colors = [rgb(245, 168, 72), rgb(96, 212, 162), rgb(98, 176, 242)];
+    let track_tags = ["ANM", "AUD", "VID"];
+    for (t_idx, track) in tv.timeline.tracks.iter().take(3).enumerate() {
+        let track_y = MEDIA_TIMELINE_RECT.y + 4 + (t_idx as i32) * 24;
+        let base_col = track_colors[t_idx];
+        fb.draw_text(
+            MEDIA_TIMELINE_RECT.x + 3,
+            track_y + 6,
+            1,
+            track_tags[t_idx],
+            rgb(156, 172, 198),
+        );
+        let clip_x0 = MEDIA_TIMELINE_RECT.x + 28;
+        let clip_w_total = MEDIA_TIMELINE_RECT.w - 32;
+        for (c_idx, clip) in track.clips.iter().enumerate() {
+            let start_s = clip.start.0 as f32 / TICKS_PER_SECOND as f32;
+            let dur_s = clip.len.0 as f32 / TICKS_PER_SECOND as f32;
+            let cx = clip_x0 + ((start_s / total_t) * clip_w_total as f32).round() as i32;
+            let cw = (((dur_s / total_t) * clip_w_total as f32).round() as i32)
+                .clamp(8, (clip_x0 + clip_w_total - cx).max(8));
+            let is_sel = t_idx == 2 && c_idx == (media.selected_clip_idx % track.clips.len().max(1));
+            fb.fill_rounded_rect(cx, track_y, cw.saturating_sub(2).max(6), 20, 3, base_col);
+            if is_sel {
+                fb.stroke_rounded_rect(
+                    cx,
+                    track_y,
+                    cw.saturating_sub(2).max(6),
+                    20,
+                    3,
+                    rgb(248, 240, 168),
+                );
+            }
+            fb.draw_text(cx + 4, track_y + 6, 1, &truncate(&clip.name, 7), rgb(16, 20, 28));
+        }
+        for chan in &track.channels {
+            for key in &chan.keys {
+                let kt = key.time.0 as f32 / TICKS_PER_SECOND as f32;
+                let kx = clip_x0
+                    + ((kt / total_t) * clip_w_total as f32)
+                        .round()
+                        .clamp(0.0, (clip_w_total - 2) as f32) as i32;
+                fb.fill_rect(kx - 1, track_y + 13, 3, 5, rgb(252, 244, 176));
+            }
+        }
+    }
+
+    let clip_x0 = MEDIA_TIMELINE_RECT.x + 28;
+    let clip_w_total = MEDIA_TIMELINE_RECT.w - 32;
+    let ph_secs = tv.playhead.0 as f32 / TICKS_PER_SECOND as f32;
+    let ph_x = clip_x0
+        + ((ph_secs / total_t) * clip_w_total as f32)
+            .round()
+            .clamp(0.0, (clip_w_total - 2) as f32) as i32;
+    fb.fill_rect(ph_x, MEDIA_TIMELINE_RECT.y + 2, 2, MEDIA_TIMELINE_RECT.h - 4, rgb(252, 244, 164));
+
+    let sel_name = sel.map_or("<none>", |c| c.name.as_str());
+    fb.draw_text(
+        32,
+        282,
+        1,
+        &format!(
+            "CLIP: {} ({}C) | UNDO:{}",
+            truncate(sel_name, 12),
+            media.clips.len(),
+            view.timeline_sample.undo_depth
+        ),
+        rgb(220, 232, 248),
+    );
+    fb.draw_text(
+        32,
+        298,
+        1,
+        &format!(
+            "ANM:{:.2} AUD:{:+.2} VID:F{}",
+            view.timeline_sample.anim_value,
+            view.timeline_sample.audio_sample,
+            view.timeline_sample.video_frame
+        ),
+        rgb(245, 212, 132),
+    );
+    fb.draw_text(
+        32,
+        314,
+        1,
+        &format!(
+            "EDL:{}B | MP4:{}B | {:.1}S",
+            media.last_edl_bytes, media.last_mp4_bytes, ph_secs
+        ),
+        rgb(174, 212, 232),
+    );
+    fb.draw_text(
+        32,
+        328,
+        1,
+        &truncate(view.mode_status, 44),
+        rgb(142, 222, 168),
+    );
+}
+
+fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let eda = &view.interactive.eda;
+    draw_button(
+        fb,
+        EDA_LAYER_BTN,
+        if eda.active_layer == 0 { "LYR:TOP" } else { "LYR:BOT" },
+        accent,
+        eda.active_layer == 0,
+    );
+    draw_button(fb, EDA_DRC_BTN, "DRC", accent, false);
+    draw_button(fb, EDA_CLEAR_BTN, "CLR", accent, false);
+    draw_button(fb, EDA_GERBER_BTN, "GERBER", accent, true);
+
+    fb.fill_rect(
+        EDA_GRID_RECT.x,
+        EDA_GRID_RECT.y,
+        EDA_GRID_RECT.w,
+        EDA_GRID_RECT.h,
+        rgb(16, 26, 22),
+    );
+    let cell_w = EDA_GRID_RECT.w / eda.width.max(1) as i32;
+    let cell_h = EDA_GRID_RECT.h / eda.height.max(1) as i32;
+
+    for gy in 0..eda.height {
+        for gx in 0..eda.width {
+            let idx = gy * eda.width + gx;
+            let cx = EDA_GRID_RECT.x + gx as i32 * cell_w;
+            let cy = EDA_GRID_RECT.y + gy as i32 * cell_h;
+            let has_top = eda.top_copper[idx];
+            let has_bot = eda.bottom_copper[idx];
+            let pad = eda.pads.iter().find(|p| p.x == gx && p.y == gy);
+            let fill = if pad.is_some() {
+                rgb(245, 206, 92)
+            } else if has_top && has_bot {
+                rgb(198, 128, 224)
+            } else if has_top {
+                rgb(236, 108, 72)
+            } else if has_bot {
+                rgb(72, 188, 236)
+            } else if gx == 0 || gy == 0 || gx + 1 == eda.width || gy + 1 == eda.height {
+                rgb(28, 32, 42)
+            } else {
+                rgb(22, 34, 28)
+            };
+            fb.fill_rect(cx + 1, cy + 1, cell_w - 2, cell_h - 2, fill);
+        }
+    }
+    fb.stroke_rounded_rect(
+        EDA_GRID_RECT.x,
+        EDA_GRID_RECT.y,
+        EDA_GRID_RECT.w,
+        EDA_GRID_RECT.h,
+        2,
+        rgb(64, 96, 80),
+    );
+
+    let drc_col = if eda.drc_violations == 0 {
+        rgb(104, 224, 148)
+    } else {
+        rgb(248, 104, 98)
+    };
+    fb.draw_text(32, 308, 1, &eda.drc_summary, drc_col);
+    fb.draw_text(
+        32,
+        324,
+        1,
+        &format!("GBR+DRL: {} B | {}", eda.last_gerber_bytes, truncate(view.mode_status, 22)),
+        rgb(186, 212, 232),
+    );
+}
+
+fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    let sim = &view.interactive.sim;
+    fb.draw_text(
+        32,
+        149,
+        1,
+        &format!("CASE: {}", truncate(sim.preset_name(), 22)),
+        rgb(236, 242, 252),
+    );
+    draw_button(fb, SIM_PRESET_BTN, "CYCLE", accent, true);
+
+    fb.draw_text(
+        32,
+        176,
+        1,
+        &format!("LOAD: {:.0} kN", sim.load_kn),
+        rgb(208, 220, 240),
+    );
+    draw_button(fb, SIM_LOAD_DEC_BTN, "-", accent, false);
+    draw_button(fb, SIM_LOAD_INC_BTN, "+", accent, false);
+
+    fb.draw_text(
+        32,
+        202,
+        1,
+        &format!("MODULUS: {:.0} GPa", sim.stiffness_gpa),
+        rgb(208, 220, 240),
+    );
+    draw_button(fb, SIM_STIFF_DEC_BTN, "-", accent, false);
+    draw_button(fb, SIM_STIFF_INC_BTN, "+", accent, false);
+
+    draw_button(fb, SIM_SOLVE_BTN, "SOLVE FEM + PUBLISH DB", accent, true);
+
+    // Beam deflection curve canvas
+    fb.fill_rounded_rect(32, 252, 278, 52, 4, rgb(18, 22, 30));
+    fb.stroke_rounded_rect(32, 252, 278, 52, 4, rgb(48, 60, 80));
+    fb.fill_rect(40, 262, 262, 1, rgb(64, 76, 98));
+    for (i, &u) in sim.profile_y.iter().enumerate() {
+        let px = 42 + (i as i32 * 256) / 15;
+        let disp = (u.clamp(0.0, 1.0) * 34.0).round() as i32;
+        let py = 262 + disp;
+        let heat = (u * (sim.max_stress_mpa / 120.0)).clamp(0.0, 1.0);
+        let col = if heat > 0.7 {
+            rgb(248, 108, 92)
+        } else if heat > 0.35 {
+            rgb(245, 206, 86)
+        } else {
+            rgb(96, 224, 168)
+        };
+        fb.fill_rect(px - 2, 262, 6, disp.max(3), col);
+        fb.fill_rect(px - 3, py - 2, 8, 5, rgb(242, 248, 255));
+    }
+
+    fb.draw_text(
+        32,
+        312,
+        1,
+        &format!(
+            "D:{:.2}mm | S:{:.1}MPa | SF:{:.2}",
+            sim.max_deflection_mm, sim.max_stress_mpa, sim.safety_factor
+        ),
+        rgb(168, 226, 198),
+    );
+    fb.draw_text(
+        32,
+        326,
+        1,
+        &truncate(view.mode_status, 44),
+        rgb(174, 196, 224),
+    );
+}
+
+fn draw_button(
+    fb: &mut StudioFramebuffer,
+    rect: UiRect,
+    label: &str,
+    accent: u32,
+    highlighted: bool,
+) {
+    let bg = if highlighted {
+        rgb(42, 52, 72)
+    } else {
+        rgb(32, 39, 54)
+    };
+    let border = if highlighted {
+        accent
+    } else {
+        rgb(64, 76, 98)
+    };
+    fb.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, bg);
+    fb.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, border);
+    let text_w = label.len() as i32 * 6;
+    let tx = rect.x + ((rect.w - text_w) / 2).max(4);
+    let ty = rect.y + ((rect.h - 7) / 2).max(2);
+    fb.draw_text(tx, ty, 1, label, rgb(240, 245, 255));
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Resolves a scratch output path via `BROADSWORD_SCRATCH_DIR` -> ancestor `scratch/` -> `temp_dir()`.
+pub fn resolve_scratch_file(filename: &str) -> PathBuf {
+    if let Some(dir) = std::env::var_os("BROADSWORD_SCRATCH_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return p.join(filename);
+        }
+    }
+    if let Ok(mut cur) = std::env::current_dir() {
+        for _ in 0..8 {
+            let scratch = cur.join("scratch");
+            if scratch.is_dir() {
+                return scratch.join(filename);
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    std::env::temp_dir().join(filename)
+}
+
+/// Locates `(forge_root, repo_root)` by walking ancestors from CWD or the running executable.
+pub fn resolve_forge_and_repo_roots() -> Option<(PathBuf, PathBuf)> {
+    let mut seeds = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        seeds.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        seeds.push(dir.to_path_buf());
+    }
+
+    for seed in seeds {
+        let mut cur: &Path = &seed;
+        for _ in 0..10 {
+            let proj_forge = cur.join("projects").join("forge");
+            if proj_forge.join("Cargo.toml").is_file() && proj_forge.join("core").is_dir() {
+                return Some((proj_forge, cur.to_path_buf()));
+            }
+            if cur.join("Cargo.toml").is_file()
+                && cur.join("core").is_dir()
+                && cur.join("platform").is_dir()
+                && cur.join("domains").is_dir()
+                && cur.join("host").is_dir()
+            {
+                let repo_root = cur
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .filter(|p| p.join("projects").join("forge").join("Cargo.toml").is_file())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| cur.to_path_buf());
+                return Some((cur.to_path_buf(), repo_root));
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
+    None
+}

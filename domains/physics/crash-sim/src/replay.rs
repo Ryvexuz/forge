@@ -77,7 +77,7 @@ impl Camera {
         height: u32,
         fov_y_deg: f64,
     ) -> Result<Self, String> {
-        if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err("frame size must be even and at least 2".into());
         }
         if !(fov_y_deg > 1.0 && fov_y_deg < 179.0) {
@@ -113,7 +113,7 @@ impl Camera {
         let (right, up, forward) = self.basis()?;
         let d = p - self.eye;
         let z = d.dot(forward);
-        if !(z > 1.0e-9) {
+        if z.is_nan() || z <= 1.0e-9 {
             return Ok(None);
         }
         let x = d.dot(right);

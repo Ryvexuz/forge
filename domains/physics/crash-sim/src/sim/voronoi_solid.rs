@@ -395,6 +395,7 @@ fn clip_halfspace(solid: &Solid, n: Vec3, offset: f64) -> Result<Solid, SolidErr
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clip_triangle(
     solid: &Solid,
     face: &[usize; 3],
@@ -432,6 +433,7 @@ fn clip_triangle(
     Ok(poly)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cut_vertex(
     solid: &Solid,
     a: usize,
@@ -826,11 +828,10 @@ mod tests {
                 expect[k]
             );
         }
-        for k in 3..6 {
+        for (k, &inertia) in cell.inertia.iter().enumerate().skip(3) {
             assert!(
-                cell.inertia[k].abs() < 1e-9,
-                "product {k} {}",
-                cell.inertia[k]
+                inertia.abs() < 1e-9,
+                "product {k} {inertia}"
             );
         }
     }
