@@ -1,0 +1,35 @@
+[package]
+name = "crash-sim"
+version = "0.1.0"
+edition = "2021"
+description = "Starter crash sim: a node-beam cube that falls and bounces, headless, CSV output"
+default-run = "crash-sim"
+
+[dependencies]
+# Rapier (Apache-2.0) is the deformable solver: soft-body edges, plasticity, and
+# Coulomb contact through Parry. The legacy symplectic Euler path stays the default.
+rapier3d = "0.36.1"
+# truck (Apache-2.0) is the CAD kernel: a box, a cylinder, STEP and STL.
+# OpenCascade is the kernel named in the stage plan; it is LGPL, so this uses truck.
+truck-meshalgo = { version = "0.4.0", default-features = false, features = ["analyzers", "tessellation"] }
+truck-modeling = "0.6.0"
+truck-polymesh = "0.6.0"
+truck-stepio = "0.3.0"
+# ezpz (MIT) is the 2D sketch solver used by Zoo Design Studio. SolveSpace is GPL and
+# OpenCascade is LGPL, so neither is linked. The crate is edition 2024 (Rust 1.85+).
+ezpz = "0.2.29"
+# Agent protocol (docs/AGENT.md). Both crates are MIT OR Apache-2.0.
+# The MCP Rust SDK `rmcp` 3.12 is Apache-2.0 (some earlier files remain MIT;
+# its documentation is CC-BY-4.0). It is not linked: it needs Rust 1.88 and tokio.
+# `crash-sim agent --mcp` speaks MCP with these two crates instead, so the
+# existing `cargo test --locked` job covers it. No GPL or LGPL crate is added.
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+ruststep = "0.4.0"
+
+# Release profile left at defaults: lto = "fat" + codegen-units = 1 was measured 2026-11-21 (task t-20261121-193206-2,
+# scratch/perfab/): box/cube/settle within noise, car +1.8% and +5.5% slower, build 3.34 s -> 7.84 s. Reverted.
+[lints.clippy]
+perf = { level = "deny", priority = -1 }

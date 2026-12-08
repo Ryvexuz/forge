@@ -1,0 +1,367 @@
+bsn 2
+material chassis stiffness 300000 damping 200 yield_strain 0.02
+material cabin stiffness 1000000 damping 8030 yield_strain 0.02
+material crush_front stiffness 36795994.99432042 damping 864.353063 yield_strain 0.0024
+material crush_rear stiffness 147183979.97523147 damping 2412.03143 yield_strain 0.0024
+node 0 -2.28 0.55 -0.8545 mass 19.25
+node 1 -2.28 1.95 -0.8545 mass 14.75
+node 2 -2.28 0.55 -0.76135 mass 19.25
+node 3 -2.28 1.95 -0.76135 mass 14.75
+node 4 -2.28 0.55 0.76135 mass 19.25
+node 5 -2.28 1.95 0.76135 mass 14.75
+node 6 -2.28 0.55 0.8545 mass 19.25
+node 7 -2.28 1.95 0.8545 mass 14.75
+node 8 -1.285 0.55 -0.8545 mass 47.25
+node 9 -1.285 1.95 -0.8545 mass 14.75
+node 10 -1.285 0.55 -0.76135 mass 47.25
+node 11 -1.285 1.95 -0.76135 mass 14.75
+node 12 -1.285 0.55 0.76135 mass 47.25
+node 13 -1.285 1.95 0.76135 mass 14.75
+node 14 -1.285 0.55 0.8545 mass 47.25
+node 15 -1.285 1.95 0.8545 mass 14.75
+node 16 0 0.55 -0.8545 mass 67.75
+node 17 0 1.95 -0.8545 mass 14.75
+node 18 0 0.55 -0.76135 mass 67.75
+node 19 0 1.95 -0.76135 mass 14.75
+node 20 0 0.55 0.76135 mass 67.75
+node 21 0 1.95 0.76135 mass 14.75
+node 22 0 0.55 0.8545 mass 67.75
+node 23 0 1.95 0.8545 mass 14.75
+node 24 1.285 0.55 -0.8545 mass 59.25
+node 25 1.285 1.95 -0.8545 mass 14.75
+node 26 1.285 0.55 -0.76135 mass 59.25
+node 27 1.285 1.95 -0.76135 mass 14.75
+node 28 1.285 0.55 0.76135 mass 59.25
+node 29 1.285 1.95 0.76135 mass 14.75
+node 30 1.285 0.55 0.8545 mass 59.25
+node 31 1.285 1.95 0.8545 mass 14.75
+node 32 1.6845 0.55 -0.8545 mass 17.5
+node 33 1.6845 1.95 -0.8545 mass 14.75
+node 34 1.6845 0.55 -0.76135 mass 17.5
+node 35 1.6845 1.95 -0.76135 mass 14.75
+node 36 1.6845 0.55 0.76135 mass 17.5
+node 37 1.6845 1.95 0.76135 mass 14.75
+node 38 1.6845 0.55 0.8545 mass 17.5
+node 39 1.6845 1.95 0.8545 mass 14.75
+node 40 2.084 0.55 -0.8545 mass 14.75
+node 41 2.084 1.95 -0.8545 mass 14.75
+node 42 2.084 0.55 -0.76135 mass 14.75
+node 43 2.084 1.95 -0.76135 mass 14.75
+node 44 2.084 0.55 0.76135 mass 14.75
+node 45 2.084 1.95 0.76135 mass 14.75
+node 46 2.084 0.55 0.8545 mass 14.75
+node 47 2.084 1.95 0.8545 mass 14.75
+beam 0 1 cabin
+beam 0 2 cabin
+beam 0 3 cabin
+beam 0 8 cabin
+beam 0 9 cabin
+beam 0 10 cabin
+beam 0 11 cabin
+beam 1 2 cabin
+beam 1 3 cabin
+beam 1 8 cabin
+beam 1 9 cabin
+beam 1 10 cabin
+beam 1 11 cabin
+beam 2 3 cabin
+beam 2 4 cabin
+beam 2 5 cabin
+beam 2 8 cabin
+beam 2 9 cabin
+beam 2 10 cabin
+beam 2 11 cabin
+beam 2 12 cabin
+beam 2 13 cabin
+beam 3 4 cabin
+beam 3 5 cabin
+beam 3 8 cabin
+beam 3 9 cabin
+beam 3 10 cabin
+beam 3 11 cabin
+beam 3 12 cabin
+beam 3 13 cabin
+beam 4 5 cabin
+beam 4 6 cabin
+beam 4 7 cabin
+beam 4 10 cabin
+beam 4 11 cabin
+beam 4 12 cabin
+beam 4 13 cabin
+beam 4 14 cabin
+beam 4 15 cabin
+beam 5 6 cabin
+beam 5 7 cabin
+beam 5 10 cabin
+beam 5 11 cabin
+beam 5 12 cabin
+beam 5 13 cabin
+beam 5 14 cabin
+beam 5 15 cabin
+beam 6 7 cabin
+beam 6 12 cabin
+beam 6 13 cabin
+beam 6 14 cabin
+beam 6 15 cabin
+beam 7 12 cabin
+beam 7 13 cabin
+beam 7 14 cabin
+beam 7 15 cabin
+beam 8 9 cabin
+beam 8 10 cabin
+beam 8 11 cabin
+beam 8 16 cabin
+beam 8 17 cabin
+beam 8 18 cabin
+beam 8 19 cabin
+beam 9 10 cabin
+beam 9 11 cabin
+beam 9 16 cabin
+beam 9 17 cabin
+beam 9 18 cabin
+beam 9 19 cabin
+beam 10 11 cabin
+beam 10 12 cabin
+beam 10 13 cabin
+beam 10 16 cabin
+beam 10 17 cabin
+beam 10 18 cabin
+beam 10 19 cabin
+beam 10 20 cabin
+beam 10 21 cabin
+beam 11 12 cabin
+beam 11 13 cabin
+beam 11 16 cabin
+beam 11 17 cabin
+beam 11 18 cabin
+beam 11 19 cabin
+beam 11 20 cabin
+beam 11 21 cabin
+beam 12 13 cabin
+beam 12 14 cabin
+beam 12 15 cabin
+beam 12 18 cabin
+beam 12 19 cabin
+beam 12 20 cabin
+beam 12 21 cabin
+beam 12 22 cabin
+beam 12 23 cabin
+beam 13 14 cabin
+beam 13 15 cabin
+beam 13 18 cabin
+beam 13 19 cabin
+beam 13 20 cabin
+beam 13 21 cabin
+beam 13 22 cabin
+beam 13 23 cabin
+beam 14 15 cabin
+beam 14 20 cabin
+beam 14 21 cabin
+beam 14 22 cabin
+beam 14 23 cabin
+beam 15 20 cabin
+beam 15 21 cabin
+beam 15 22 cabin
+beam 15 23 cabin
+beam 16 17 cabin
+beam 16 18 cabin
+beam 16 19 cabin
+beam 16 24 cabin
+beam 16 25 cabin
+beam 16 26 cabin
+beam 16 27 cabin
+beam 17 18 cabin
+beam 17 19 cabin
+beam 17 24 cabin
+beam 17 25 cabin
+beam 17 26 cabin
+beam 17 27 cabin
+beam 18 19 cabin
+beam 18 20 cabin
+beam 18 21 cabin
+beam 18 24 cabin
+beam 18 25 cabin
+beam 18 26 cabin
+beam 18 27 cabin
+beam 18 28 cabin
+beam 18 29 cabin
+beam 19 20 cabin
+beam 19 21 cabin
+beam 19 24 cabin
+beam 19 25 cabin
+beam 19 26 cabin
+beam 19 27 cabin
+beam 19 28 cabin
+beam 19 29 cabin
+beam 20 21 cabin
+beam 20 22 cabin
+beam 20 23 cabin
+beam 20 26 cabin
+beam 20 27 cabin
+beam 20 28 cabin
+beam 20 29 cabin
+beam 20 30 cabin
+beam 20 31 cabin
+beam 21 22 cabin
+beam 21 23 cabin
+beam 21 26 cabin
+beam 21 27 cabin
+beam 21 28 cabin
+beam 21 29 cabin
+beam 21 30 cabin
+beam 21 31 cabin
+beam 22 23 cabin
+beam 22 28 cabin
+beam 22 29 cabin
+beam 22 30 cabin
+beam 22 31 cabin
+beam 23 28 cabin
+beam 23 29 cabin
+beam 23 30 cabin
+beam 23 31 cabin
+beam 24 25 cabin
+beam 24 26 cabin
+beam 24 27 cabin
+beam 24 32 crush_rear
+beam 24 33 chassis
+beam 24 34 chassis
+beam 24 35 chassis
+beam 25 26 cabin
+beam 25 27 cabin
+beam 25 32 chassis
+beam 25 33 crush_rear
+beam 25 34 chassis
+beam 25 35 chassis
+beam 26 27 cabin
+beam 26 28 cabin
+beam 26 29 cabin
+beam 26 32 chassis
+beam 26 33 chassis
+beam 26 34 crush_rear
+beam 26 35 chassis
+beam 26 36 chassis
+beam 26 37 chassis
+beam 27 28 cabin
+beam 27 29 cabin
+beam 27 32 chassis
+beam 27 33 chassis
+beam 27 34 chassis
+beam 27 35 chassis
+beam 27 36 chassis
+beam 27 37 chassis
+beam 28 29 cabin
+beam 28 30 cabin
+beam 28 31 cabin
+beam 28 34 chassis
+beam 28 35 chassis
+beam 28 36 crush_rear
+beam 28 37 chassis
+beam 28 38 chassis
+beam 28 39 chassis
+beam 29 30 cabin
+beam 29 31 cabin
+beam 29 34 chassis
+beam 29 35 chassis
+beam 29 36 chassis
+beam 29 37 chassis
+beam 29 38 chassis
+beam 29 39 chassis
+beam 30 31 cabin
+beam 30 36 chassis
+beam 30 37 chassis
+beam 30 38 crush_rear
+beam 30 39 chassis
+beam 31 36 chassis
+beam 31 37 chassis
+beam 31 38 chassis
+beam 31 39 crush_rear
+beam 32 33 chassis
+beam 32 34 chassis
+beam 32 35 chassis
+beam 32 40 crush_front
+beam 32 41 chassis
+beam 32 42 chassis
+beam 32 43 chassis
+beam 33 34 chassis
+beam 33 35 chassis
+beam 33 40 chassis
+beam 33 41 crush_front
+beam 33 42 chassis
+beam 33 43 chassis
+beam 34 35 chassis
+beam 34 36 chassis
+beam 34 37 chassis
+beam 34 40 chassis
+beam 34 41 chassis
+beam 34 42 crush_front
+beam 34 43 chassis
+beam 34 44 chassis
+beam 34 45 chassis
+beam 35 36 chassis
+beam 35 37 chassis
+beam 35 40 chassis
+beam 35 41 chassis
+beam 35 42 chassis
+beam 35 43 chassis
+beam 35 44 chassis
+beam 35 45 chassis
+beam 36 37 chassis
+beam 36 38 chassis
+beam 36 39 chassis
+beam 36 42 chassis
+beam 36 43 chassis
+beam 36 44 crush_front
+beam 36 45 chassis
+beam 36 46 chassis
+beam 36 47 chassis
+beam 37 38 chassis
+beam 37 39 chassis
+beam 37 42 chassis
+beam 37 43 chassis
+beam 37 44 chassis
+beam 37 45 chassis
+beam 37 46 chassis
+beam 37 47 chassis
+beam 38 39 chassis
+beam 38 44 chassis
+beam 38 45 chassis
+beam 38 46 crush_front
+beam 38 47 chassis
+beam 39 44 chassis
+beam 39 45 chassis
+beam 39 46 chassis
+beam 39 47 crush_front
+beam 40 41 chassis
+beam 40 42 chassis
+beam 40 43 chassis
+beam 41 42 chassis
+beam 41 43 chassis
+beam 42 43 chassis
+beam 42 44 chassis
+beam 42 45 chassis
+beam 43 44 chassis
+beam 43 45 chassis
+beam 44 45 chassis
+beam 44 46 chassis
+beam 44 47 chassis
+beam 45 46 chassis
+beam 45 47 chassis
+beam 46 47 chassis
+group all 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+group sensor 12 14
+group front 40 41 42 43 44 45 46 47
+group rear 0 1 2 3 4 5 6 7
+velocity all 15.583333333333334 0 0
+wheel fl mount 27 radius 0.3175 width 0.195 mass 30 inertia 1.512 steerable yes driven no braked yes
+wheel fr mount 29 radius 0.3175 width 0.195 mass 30 inertia 1.512 steerable yes driven no braked yes
+wheel rl mount 11 radius 0.3175 width 0.195 mass 30 inertia 1.512 steerable no driven yes braked yes
+wheel rr mount 13 radius 0.3175 width 0.195 mass 30 inertia 1.512 steerable no driven yes braked yes
+suspension fl spring 16655 damper 1272 rest 1.4325 travel 1.1825 1.5325
+suspension fr spring 16655 damper 1272 rest 1.4325 travel 1.1825 1.5325
+suspension rl spring 16655 damper 1272 rest 1.4325 travel 1.1825 1.5325
+suspension rr spring 16655 damper 1272 rest 1.4325 travel 1.1825 1.5325
+tyre fl mu 0.88 radial_stiffness 200000 radial_damping 500 long_stiffness 15 lat_stiffness 10
+tyre fr mu 0.88 radial_stiffness 200000 radial_damping 500 long_stiffness 15 lat_stiffness 10
+tyre rl mu 0.88 radial_stiffness 200000 radial_damping 500 long_stiffness 15 lat_stiffness 10
+tyre rr mu 0.88 radial_stiffness 200000 radial_damping 500 long_stiffness 15 lat_stiffness 10
+controls max_steer_deg 30 max_drive_torque 2000 max_brake_torque 5000 rolling_resistance 0.012 drag_area 0.65
