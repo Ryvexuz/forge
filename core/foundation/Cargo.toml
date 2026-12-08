@@ -1,0 +1,10 @@
+[package]
+name = "foundation"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Tier 0 std-only foundation crate for Broadsword: math, data structures, jobs, serialization, undo, plugin host, tracing and logging."
+
+[dependencies]
+
+[dev-dependencies]
