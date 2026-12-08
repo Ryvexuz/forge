@@ -1,0 +1,81 @@
+# Verified Wave B2-a native wrap-first dependency manifest (ADR 0003 Option B2 / ADR 0005).
+#
+# Rules:
+# - Zero GPL linking. Permissive (MIT, BSD-3-Clause, Apache-2.0, Apache-2.0-with-LLVM-exception) preferred.
+# - LGPL is permitted ONLY dynamically and unmodified (`linkage = "dynamic-lgpl"`) with license files shipped.
+# - All paths are relative to repository root (no `..`, no drive prefixes, no leading `/`).
+# - No hardcoded absolute paths anywhere.
+#
+# OpenColorIO (`native_ocio_dir = ""` in broadsword.toml) status:
+# - Verified AcademySoftwareFoundation/OpenColorIO GitHub releases (v2.4.2 .. v2.6.0) ship source tarballs
+#   ONLY (`OpenColorIO-2.6.0.tar.gz`) with no prebuilt Windows x64 C/C++ library/header archive.
+# - Official PyPI wheel (`opencolorio-2.6.0-cp313-cp313-win_amd64.whl`) contains `OpenColorIO_2_6.dll` and
+#   CLI tools only, with zero C/C++ headers (`include/OpenColorIO/*.h`) and zero MSVC `.lib` import libs.
+# - OpenColorIO exposes a C++17 API (no plain C ABI) and requires a multi-dependency CMake/MSVC source build
+#   (expat, yaml-cpp, pystring, Imath, minizip-ng, zlib, lcms2) plus a custom `extern "C"` wrapper shim.
+# - Per ADR 0003/Task 1, OpenColorIO is NOT stubbed or faked here; it remains unstaged until a verified
+#   Windows x64 SDK/wrapper distribution is built or published.
+
+schema_version = 1
+
+[[packages]]
+id = "ffmpeg-lgpl"
+version = "9.1-15-gf808c539ae"
+license = "LGPL-3.0-or-later"
+linkage = "dynamic-lgpl"
+broadsword_key = "native_ffmpeg_dir"
+url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-08-12-40/ffmpeg-n9.1-15-gf808c539ae-win64-lgpl-shared-9.1.zip"
+sha256 = "72de42f51f1010389e26b61e3691c322a8c04350065fabe1e8a26496e114c95d"
+rel_dir = "shared/native/ffmpeg-lgpl-9.1"
+strip_prefix = "ffmpeg-n9.1-15-gf808c539ae-win64-lgpl-shared-9.1"
+license_files = ["LICENSE.txt"]
+required_paths = [
+    "bin/avcodec-63.dll",
+    "bin/avformat-63.dll",
+    "bin/avutil-61.dll",
+    "bin/swscale-10.dll",
+    "bin/swresample-7.dll",
+    "lib/avcodec.lib",
+    "lib/avformat.lib",
+    "lib/avutil.lib",
+    "lib/swscale.lib",
+    "include/libavcodec/avcodec.h",
+    "include/libavformat/avformat.h",
+    "include/libavutil/avutil.h",
+    "include/libswscale/swscale.h",
+]
+
+[[packages]]
+id = "clap"
+version = "1.2.11"
+license = "MIT"
+linkage = "header-only"
+broadsword_key = "native_clap_dir"
+url = "https://github.com/free-audio/clap/archive/refs/tags/1.2.11.zip"
+sha256 = "3dd17eb9f85b6746a848ffb1876ca69d1895a7cdf7a701ab3bf9a516acd8aa65"
+rel_dir = "shared/native/clap-1.2.11"
+strip_prefix = "clap-1.2.11"
+license_files = ["LICENSE"]
+required_paths = [
+    "include/clap/clap.h",
+    "include/clap/all.h",
+    "include/clap/plugin.h",
+    "include/clap/host.h",
+]
+
+[[packages]]
+id = "lldb-dap"
+version = "23.1.7-llvm-mingw-20261202"
+license = "Apache-2.0-with-LLVM-exception"
+linkage = "tool-process"
+broadsword_key = "native_lldb_dap_dir"
+url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-x86_64.zip"
+sha256 = "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158"
+rel_dir = "shared/native/lldb-dap-23.1.7"
+strip_prefix = "llvm-mingw-20261202-ucrt-x86_64"
+license_files = ["LICENSE.TXT"]
+required_paths = [
+    "bin/lldb-dap.exe",
+    "bin/liblldb.dll",
+    "bin/lldb.exe",
+]

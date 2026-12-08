@@ -1,4 +1,4 @@
-# CI for the forge workspace. No secrets, no deploy steps; the only third-party action is actions/checkout, pinned to a full commit SHA.
+# CI for the forge workspace. No secrets, no deploy steps; third-party actions are pinned to full commit SHAs.
 # Same cargo steps as `broadsword check forge` (cargo build, cargo test), with Cargo.lock tracked for deterministic `--locked` builds.
 name: ci
 
@@ -36,7 +36,7 @@ jobs:
       - name: Stage CI Broadsword scratch root
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\scratch", "$env:GITHUB_WORKSPACE\worktrees", "$env:GITHUB_WORKSPACE\build" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\scratch", "$env:GITHUB_WORKSPACE\worktrees", "$env:GITHUB_WORKSPACE\build", "$env:GITHUB_WORKSPACE\shared\native" | Out-Null
           $toml = @(
             'root = "."'
             'scratch_dir = "scratch"'
@@ -44,6 +44,12 @@ jobs:
             'worktrees_dir = "worktrees"'
             'build_dir = "build"'
             'disk_floor_gb = 20'
+            'native_dir = "shared/native"'
+            'native_manifest = "projects/forge/native/manifest.toml"'
+            'native_ffmpeg_dir = "shared/native/ffmpeg-lgpl-9.1"'
+            'native_ocio_dir = ""'
+            'native_clap_dir = "shared/native/clap-1.2.11"'
+            'native_lldb_dap_dir = "shared/native/lldb-dap-23.1.7"'
           ) -join "`n"
           $toml += "`n"
           [System.IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE "broadsword.toml"), $toml, [System.Text.UTF8Encoding]::new($false))
@@ -51,9 +57,50 @@ jobs:
           $targetDir = (Resolve-Path "$env:GITHUB_WORKSPACE\build").Path
           "BROADSWORD_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Cache native dependencies
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ github.workspace }}/shared/native
+          key: native-${{ runner.os }}-${{ hashFiles('projects/forge/native/manifest.toml') }}
+          restore-keys: |
+            native-${{ runner.os }}-
+      - name: Provision native dependencies (SHA-256 + License Gate)
+        shell: pwsh
+        run: |
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml verify-manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build
         working-directory: projects/forge
         run: cargo build --locked --workspace --all-targets
       - name: Test
         working-directory: projects/forge
         run: cargo test --locked --workspace
+      - name: Verify native integration tests executed (zero skips)
+        working-directory: projects/forge
+        shell: pwsh
+        run: |
+          $suites = @(
+            @{ pkg = 'mediaio'; test = 'ffmpeg_native'; min = 5 },
+            @{ pkg = 'audio-dsp'; test = 'plugin'; min = 5 },
+            @{ pkg = 'debugger-profiler'; test = 'lldb_dap_e2e'; min = 6 }
+          )
+          foreach ($s in $suites) {
+            $lines = cargo test --locked -p $s.pkg --test $s.test -- --nocapture 2>&1
+            $rc = $LASTEXITCODE
+            $lines | ForEach-Object { Write-Output $_ }
+            if ($rc -ne 0) { throw "$($s.pkg)::$($s.test) failed with exit $rc" }
+            $joined = ($lines | Out-String)
+            if ($joined -match 'test result:\s+ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+(\d+)\s+ignored') {
+              $passed = [int]$Matches[1]
+              $ignored = [int]$Matches[2]
+              if ($passed -lt $s.min -or $ignored -ne 0) {
+                throw "$($s.pkg)::$($s.test) unexpected counts: passed=$passed (min $($s.min)), ignored=$ignored"
+              }
+            } else {
+              throw "$($s.pkg)::$($s.test) did not emit passing test summary"
+            }
+          }
