@@ -9,6 +9,7 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 exr = "=1.74.3"
+foundation = { path = "../../core/foundation" }
 jpeg-encoder = "=0.6.1"
 png = "=0.17.16"
 zune-jpeg = "=0.4.21"
