@@ -46,7 +46,7 @@ fn main() {
         casts_shadow: false,
     }];
     let light_cpu = PbrLight {
-        to_light: Vec3::new(0.45, 0.70, 0.80).normalized(),
+        to_light: Vec3::new(0.45, 0.70, 0.80).normalize_recip(),
         color: [3.2, 3.0, 2.8],
     };
     let light_gpu = if corrupt_light {

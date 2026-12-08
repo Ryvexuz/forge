@@ -191,7 +191,7 @@ fn grid_slot_three_matches_the_race_library() {
     for p in &sim.pos {
         centroid += *p;
     }
-    centroid = centroid * (1.0 / sim.pos.len() as f64);
+    centroid *= 1.0 / sim.pos.len() as f64;
     let mean = |name: &str| {
         let group = body.groups.iter().find(|g| g.name == name).unwrap();
         let mut sum = Vec3::ZERO;

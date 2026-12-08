@@ -488,10 +488,10 @@ impl Car {
             ax += *p * self.wx[i];
             az += *p * self.wz[i];
         }
-        let up = az.cross(ax).normalized().ok_or_else(|| {
+        let up = az.cross(ax).try_normalize_scaled().ok_or_else(|| {
             "the chassis frame collapsed (its up axis has no direction)".to_string()
         })?;
-        let forward = (ax - up * ax.dot(up)).normalized().ok_or_else(|| {
+        let forward = (ax - up * ax.dot(up)).try_normalize_scaled().ok_or_else(|| {
             "the chassis frame collapsed (its forward axis has no direction)".to_string()
         })?;
         Ok(Frame {
@@ -863,7 +863,7 @@ impl Car {
                 let mag = (fx * fx + fy * fy).sqrt();
                 let cap = w.p.mu * fz;
                 if mag > cap {
-                    d = d * (cap / mag);
+                    d *= cap / mag;
                 }
                 w.deflection[k] = d;
             }
@@ -1048,14 +1048,14 @@ fn centroid(ix: &[usize], pos: &[Vec3], vel: &[Vec3]) -> (Vec3, Vec3) {
 /// (forward when the plane is the ground under an upright car), lateral = n x rolling. When the
 /// axle is along the normal (the tyre's side face on a wall) any direction in the plane is used.
 fn patch_axes(n: Vec3, axle: Vec3) -> (Vec3, Vec3) {
-    let ft = axle.cross(n).normalized().unwrap_or_else(|| {
+    let ft = axle.cross(n).try_normalize_scaled().unwrap_or_else(|| {
         let t = if n.x.abs() < 0.9 {
             Vec3::new(1.0, 0.0, 0.0)
         } else {
             Vec3::new(0.0, 1.0, 0.0)
         };
         (t - n * t.dot(n))
-            .normalized()
+            .try_normalize_scaled()
             .expect("a unit normal has a perpendicular")
     });
     (ft, n.cross(ft))
@@ -1092,7 +1092,7 @@ fn tyre_force(w: &Wheel, k: usize, pl: &Plane, axle: Vec3, reference_load: f64) 
     let mag = f.length();
     let cap = p.mu * fz;
     if mag > cap {
-        f = f * (cap / mag);
+        f *= cap / mag;
     }
     (fz, f)
 }

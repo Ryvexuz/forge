@@ -526,7 +526,7 @@ fn numeric_scale_and_near_cancellation_match_exact_rationals() {
             let mut cars = pair();
             for c in &mut cars {
                 for p in &mut c.pos {
-                    *p = *p * scale;
+                    *p *= scale;
                 }
                 c.old.clone_from(&c.pos);
                 for b in &mut c.beams {

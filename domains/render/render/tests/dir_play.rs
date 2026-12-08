@@ -71,7 +71,7 @@ fn play_of() -> GltfPlay<'static> {
     let camera = CAM.get_or_init(|| {
         let position = Vec3::new(1.5, 2.5, 4.0);
         let target = Vec3::new(1.5, 2.5, 0.0);
-        let f = (target - position).normalized();
+        let f = (target - position).normalize_recip();
         Camera {
             position,
             yaw: f.x.atan2(-f.z),

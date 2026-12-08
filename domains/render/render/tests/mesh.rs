@@ -20,7 +20,7 @@ fn the_fixture_cube_is_read_and_its_quads_are_split() {
     // Every triangle's geometric normal agrees with its vertex normals, so the winding is outward.
     for t in &m.triangles {
         let p = t.map(|i| m.positions[i as usize]);
-        let g = (p[1] - p[0]).cross(p[2] - p[0]).normalized();
+        let g = (p[1] - p[0]).cross(p[2] - p[0]).normalize_recip();
         for &i in t {
             assert!(g.dot(m.normals[i as usize]) > 0.999, "triangle {t:?} faces the wrong way");
         }
@@ -118,7 +118,7 @@ fn the_car_body_is_two_closed_outward_boxes_of_the_stated_size() {
     }
     for t in &m.triangles {
         let p = t.map(|i| m.positions[i as usize]);
-        let g = (p[1] - p[0]).cross(p[2] - p[0]).normalized();
+        let g = (p[1] - p[0]).cross(p[2] - p[0]).normalize_recip();
         assert!(t.iter().all(|&i| g.dot(m.normals[i as usize]) > 0.999));
     }
 }
@@ -139,7 +139,7 @@ fn a_wheel_is_a_closed_outward_cylinder_for_any_segment_count() {
         let worst = (std::f32::consts::PI / n as f32).cos() - 1e-3;
         for t in &m.triangles {
             let p = t.map(|i| m.positions[i as usize]);
-            let g = (p[1] - p[0]).cross(p[2] - p[0]).normalized();
+            let g = (p[1] - p[0]).cross(p[2] - p[0]).normalize_recip();
             for &i in t {
                 assert!(g.dot(m.normals[i as usize]) >= worst, "{n}: triangle {t:?}");
             }
@@ -172,7 +172,7 @@ fn the_ground_plane_faces_up() {
     assert_eq!(g.triangles.len(), 2);
     for t in &g.triangles {
         let p = t.map(|i| g.positions[i as usize]);
-        let n = (p[1] - p[0]).cross(p[2] - p[0]).normalized();
+        let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_recip();
         assert!((n.y - 1.0).abs() < 1e-6, "{n:?}");
     }
     let (lo, hi) = aabb(&g);

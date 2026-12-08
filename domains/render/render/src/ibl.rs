@@ -200,7 +200,7 @@ fn average_about_up(env: &EnvMap, upper: bool) -> [f32; 3] {
 /// Analytic sky used to fill the default environment: blue zenith, warm horizon, dark ground. No sun
 /// disc, so a directional light can be the sun without being counted twice.
 pub fn sky_color(dir: Vec3) -> [f32; 3] {
-    let y = dir.normalized().y.clamp(-1.0, 1.0);
+    let y = dir.normalize_recip().y.clamp(-1.0, 1.0);
     let zenith = [0.18, 0.32, 0.62];
     let horizon = [0.72, 0.62, 0.50];
     let ground = [0.10, 0.09, 0.08];
@@ -283,7 +283,7 @@ fn sample_mip(tex: &[[f32; 3]], width: usize, height: usize, dir: Vec3) -> [f32;
 }
 
 fn dir_to_uv(dir: Vec3) -> (f32, f32) {
-    let d = dir.normalized();
+    let d = dir.normalize_recip();
     let u = d.z.atan2(d.x) * (1.0 / std::f32::consts::TAU) + 0.5;
     let v = 0.5 - d.y.clamp(-1.0, 1.0).asin() * (1.0 / std::f32::consts::PI);
     (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
@@ -301,7 +301,7 @@ fn texel_dir(x: f32, y: f32, width: usize, height: usize) -> Vec3 {
 
 fn basis(n: Vec3) -> (Vec3, Vec3, Vec3) {
     let helper = if n.y.abs() < 0.999 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(1.0, 0.0, 0.0) };
-    let t = n.cross(helper).normalized();
+    let t = n.cross(helper).normalize_recip();
     let b = n.cross(t);
     (t, b, n)
 }

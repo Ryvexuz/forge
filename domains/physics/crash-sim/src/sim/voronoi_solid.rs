@@ -79,7 +79,7 @@ fn cells_of(hull: &Solid, seeds: &[Vec3]) -> Result<Vec<Cell>, String> {
             if i == j {
                 continue;
             }
-            let Some(n) = (*other - *seed).normalized() else {
+            let Some(n) = (*other - *seed).try_normalize_scaled() else {
                 return Err("duplicate Voronoi seeds".into());
             };
             let offset = n.dot((*seed + *other) * 0.5);
@@ -255,7 +255,7 @@ fn face_triangles(
     outward: Vec3,
     scale: f64,
 ) -> Result<Vec<[usize; 3]>, SolidError> {
-    let Some(normal) = outward.normalized() else {
+    let Some(normal) = outward.try_normalize_scaled() else {
         return Err(SolidError::Degenerate);
     };
     let (u, v) = plane_axes(normal);
@@ -299,9 +299,9 @@ fn plane_axes(normal: Vec3) -> (Vec3, Vec3) {
     } else {
         Vec3::new(-normal.y, normal.x, 0.0)
     };
-    let u = tangent.normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let u = tangent.try_normalize_scaled().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
     let v = normal.cross(u);
-    let v = v.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+    let v = v.try_normalize_scaled().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
     (u, v)
 }
 
@@ -341,7 +341,7 @@ fn hull_2d(pts: &[(f64, f64, usize)]) -> Vec<usize> {
 }
 
 fn clip_halfspace(solid: &Solid, n: Vec3, offset: f64) -> Result<Solid, SolidError> {
-    let Some(normal) = n.normalized() else {
+    let Some(normal) = n.try_normalize_scaled() else {
         return Err(SolidError::Degenerate);
     };
     let tol = plane_tol(solid.scale);
@@ -926,7 +926,7 @@ mod tests {
             for cell in &cells {
                 com += cell.center * cell.volume;
             }
-            com = com * (1.0 / vol);
+            com *= 1.0 / vol;
             assert!(
                 (com - whole.center).length() < 1e-6,
                 "n={n} com {:?} vs {:?}",
@@ -968,7 +968,7 @@ mod tests {
             assert!(cell.volume > 0.0);
             assert!(cell.inertia[0] > 0.0 && cell.inertia[1] > 0.0 && cell.inertia[2] > 0.0);
         }
-        com = com * (1.0 / vol);
+        com *= 1.0 / vol;
         assert!((com - whole.center).length() < 1e-6);
     }
 

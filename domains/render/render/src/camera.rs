@@ -79,7 +79,7 @@ impl Camera {
         let mv = self.forward() * axis(input.forward, input.back)
             + self.right() * axis(input.right, input.left)
             + Vec3::new(0.0, 1.0, 0.0) * axis(input.up, input.down);
-        self.position = self.position + mv * step;
+        self.position += mv * step;
     }
 
     /// Screen position (pixels, y down) of a world point in an image `width` x `height`, or `None` if the

@@ -136,7 +136,7 @@ impl Mesh {
         if f.len() < 3 {
             return None;
         }
-        self.face_newell(face)?.normalized()
+        self.face_newell(face)?.try_normalize_scaled()
     }
 
     fn face_newell(&self, face: usize) -> Option<Vec3> {
@@ -492,7 +492,7 @@ impl Editor {
         let mut delta: BTreeMap<u32, Vec3> = BTreeMap::new();
         for (&v, sum) in &vertex_normal {
             let n = sum
-                .normalized()
+                .try_normalize_scaled()
                 .ok_or_else(|| format!("vertex {v} has no extrude direction"))?;
             delta.insert(v, n * distance);
         }

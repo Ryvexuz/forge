@@ -181,7 +181,7 @@ fn brush_delta(
             for &j in nb {
                 avg += mesh.pos[j as usize];
             }
-            avg = avg * (1.0 / nb.len() as f64);
+            avg *= 1.0 / nb.len() as f64;
             Ok((avg - mesh.pos[vertex]) * (amount * weight))
         }
     }
@@ -236,7 +236,7 @@ fn vertex_normals(mesh: &crate::mesh::Mesh) -> Result<Vec<Option<Vec3>>, String>
     Ok(sum
         .into_iter()
         .zip(seen)
-        .map(|(s, was)| if was { s.normalized() } else { None })
+        .map(|(s, was)| if was { s.try_normalize_scaled() } else { None })
         .collect())
 }
 

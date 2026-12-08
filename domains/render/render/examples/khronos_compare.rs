@@ -95,7 +95,7 @@ fn compare_model(
         .collect();
 
     let ref_light = PbrLight {
-        to_light: Vec3::new(0.35, 0.55, 0.85).normalized(),
+        to_light: Vec3::new(0.35, 0.55, 0.85).normalize_recip(),
         color: [3.2, 3.1, 3.0],
     };
     let gpu_light = if inject_fault {

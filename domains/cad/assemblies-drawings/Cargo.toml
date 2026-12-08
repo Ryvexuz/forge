@@ -13,5 +13,6 @@ name = "asm_dxf_check"
 path = "examples/asm_dxf_check.rs"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]

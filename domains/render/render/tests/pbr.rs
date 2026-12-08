@@ -73,7 +73,7 @@ fn brdf_matches_the_f64_transcription() {
         let n = n_axis();
         let v = Vec3::new((1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v);
         let l = Vec3::new((1.0 - n_dot_l * n_dot_l).sqrt(), 0.0, n_dot_l);
-        let h = (l + v).normalized();
+        let h = (l + v).normalize_recip();
         let got = brdf::eval(n, v, l, [0.7, 0.2, 0.1], metallic, roughness);
         let expect = eval_f64(
             n.dot(l) as f64,
@@ -508,7 +508,7 @@ fn lum(p: u32) -> u32 {
 }
 
 fn look_at(eye: Vec3, w: usize, h: usize) -> Camera {
-    let f = (Vec3::new(0.0, 0.0, 0.0) - eye).normalized();
+    let f = (Vec3::new(0.0, 0.0, 0.0) - eye).normalize_recip();
     Camera {
         position: eye,
         yaw: f.x.atan2(-f.z),

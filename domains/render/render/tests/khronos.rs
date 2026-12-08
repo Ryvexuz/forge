@@ -309,7 +309,7 @@ fn khronos_metal_rough_spheres_texture_runs_smooth_to_rough_and_dielectric_to_me
         sum(smooth_metal) > sum(rough_metal) * 5.0,
         "at the mirror direction a smooth metal from this texture is much brighter than a rough one"
     );
-    let view = Vec3::new(0.7, 0.0, 0.7).normalized();
+    let view = Vec3::new(0.7, 0.0, 0.7).normalize_recip();
     let metal_off = shade(n, view, uv(192.0, 32.0), mat, &light, 1.0, &black);
     let diel_off = shade(n, view, uv(192.0, 960.0), mat, &light, 1.0, &black);
     println!("45 degree view smooth metal {metal_off:?} smooth dielectric {diel_off:?}");

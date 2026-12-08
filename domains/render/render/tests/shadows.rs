@@ -19,7 +19,7 @@ fn light(to_light: Vec3) -> Light {
 }
 
 fn colours(l: Vec3) -> ([i32; 3], [i32; 3]) {
-    let n = l.normalized();
+    let n = l.normalize_recip();
     (shade(GROUND, AMBIENT + DIFFUSE * n.y as f64), shade(GROUND, AMBIENT))
 }
 
@@ -41,7 +41,7 @@ fn ray_hits_box(o: [f64; 3], d: [f64; 3], lo: [f64; 3], hi: [f64; 3], t_max: f64
 }
 
 fn bias_in_metres(s: &ShadowSettings, to_light: Vec3, normal: Vec3) -> f32 {
-    let cos = normal.normalized().dot(to_light.normalized()).abs();
+    let cos = normal.normalize_recip().dot(to_light.normalize_recip()).abs();
     let slope = ((1.0 - cos * cos).sqrt() / cos).min(s.max_slope);
     2.0 * s.focus_radius / s.map_size as f32 * (s.bias_const_texels + s.bias_slope * slope)
 }

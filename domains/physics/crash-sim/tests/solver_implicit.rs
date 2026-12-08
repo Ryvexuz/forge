@@ -40,7 +40,7 @@ fn tetra(k: f64, damping: f64) -> Body {
         }
     }
     let mut pos = rest_pos.to_vec();
-    pos[3] = pos[3] * 1.02;
+    pos[3] *= 1.02;
     let vel = pos
         .iter()
         .map(|p| Vec3::new(p.z * 0.5, 0.1, -p.x * 0.5))

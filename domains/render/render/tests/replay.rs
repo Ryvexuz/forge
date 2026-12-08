@@ -380,7 +380,7 @@ fn verify_against_probe(fb: &Framebuffer, cam: &Camera, frame: &[Vec3; NODES]) -
 
 fn golden_camera() -> Camera {
     let position = Vec3::new(3.5, 2.2, 5.5);
-    let f = (Vec3::new(0.0, 1.2, 0.0) - position).normalized();
+    let f = (Vec3::new(0.0, 1.2, 0.0) - position).normalize_recip();
     Camera {
         position,
         yaw: f.x.atan2(-f.z),
@@ -520,7 +520,7 @@ fn camera_below_the_ground_draws_without_panic_and_matches_the_independent_model
     let frame = &t.frames()[t.len() - 1].1;
     // Under the ground looking up at the cube; every point is still in front of the camera.
     let position = Vec3::new(0.0, -2.0, 7.0);
-    let f = (Vec3::new(0.0, 1.0, 0.0) - position).normalized();
+    let f = (Vec3::new(0.0, 1.0, 0.0) - position).normalize_recip();
     let cam = Camera { position, yaw: f.x.atan2(-f.z), pitch: f.y.asin(), ..golden_camera() };
     let mut fb = Framebuffer::new(WIDTH, HEIGHT).unwrap();
     draw_frame(&mut fb, &cam, frame);

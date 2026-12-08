@@ -1,16 +1,41 @@
+use foundation::intersect::{dclosest_point_triangle_with_feature, dclosest_points_segment_segment};
+use foundation::quat::DQuat;
+use foundation::vec::DVec3;
 use rigid_body::{Quat, Vec3};
 use scene::character::{BonePoseTarget, BoneSpec, PoseSpec, SkeletonAsset};
 
+pub use foundation::intersect::TriFeature;
+
 pub const MIN_TOL: f64 = numerics::tol::EPS * 1024.0;
+
+#[inline(always)]
+fn to_dvec3(v: Vec3) -> DVec3 {
+    DVec3::new(v.x, v.y, v.z)
+}
+
+#[inline(always)]
+fn from_dvec3(v: DVec3) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+#[inline(always)]
+fn to_dquat(q: Quat) -> DQuat {
+    DQuat::new(q.w, q.x, q.y, q.z)
+}
+
+#[inline(always)]
+fn from_dquat(q: DQuat) -> Quat {
+    Quat::new(q.w, q.x, q.y, q.z)
+}
 
 #[inline]
 pub fn v3_from_f32(p: [f32; 3]) -> Vec3 {
-    Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+    from_dvec3(DVec3::from_f32_array(p))
 }
 
 #[inline]
 pub fn v3_to_f32(v: Vec3) -> [f32; 3] {
-    [v.x as f32, v.y as f32, v.z as f32]
+    to_dvec3(v).to_f32_array()
 }
 
 #[inline]
@@ -26,31 +51,25 @@ pub fn v3_to_f64(v: Vec3) -> [f64; 3] {
 /// Convert `[x, y, z, w]` (used by `scene::character`) to `rigid_body::Quat` (`w, x, y, z`).
 #[inline]
 pub fn quat_from_xyzw(q: [f64; 4]) -> Quat {
-    let raw = Quat::new(q[3], q[0], q[1], q[2]);
-    normalize_quat_or_identity(raw)
+    from_dquat(DQuat::from_xyzw(q).normalize_or_identity(MIN_TOL * MIN_TOL))
 }
 
 /// Convert `rigid_body::Quat` (`w, x, y, z`) to `[x, y, z, w]` (used by `scene::character`).
 #[inline]
 pub fn quat_to_xyzw(q: Quat) -> [f64; 4] {
-    let u = normalize_quat_or_identity(q);
-    [u.x, u.y, u.z, u.w]
+    to_dquat(q)
+        .normalize_or_identity(MIN_TOL * MIN_TOL)
+        .to_xyzw()
 }
 
 #[inline]
 pub fn normalize_quat_or_identity(q: Quat) -> Quat {
-    let n2 = q.norm_sq();
-    if !n2.is_finite() || n2 <= MIN_TOL * MIN_TOL {
-        Quat::IDENTITY
-    } else {
-        let inv = 1.0 / n2.sqrt();
-        Quat::new(q.w * inv, q.x * inv, q.y * inv, q.z * inv)
-    }
+    from_dquat(to_dquat(q).normalize_or_identity(MIN_TOL * MIN_TOL))
 }
 
 #[inline]
 pub fn quat_dot(a: Quat, b: Quat) -> f64 {
-    a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
+    to_dquat(a).dot(to_dquat(b))
 }
 
 #[inline]
@@ -62,29 +81,18 @@ pub fn quat_from_axis_angle(axis: Vec3, angle_rad: f64) -> Quat {
         return Quat::IDENTITY;
     };
     let (s, c) = (0.5 * angle_rad).sin_cos();
-    normalize_quat_or_identity(Quat::new(c, u.x * s, u.y * s, u.z * s))
+    from_dquat(DQuat::new(c, u.x * s, u.y * s, u.z * s).normalize_or_identity(MIN_TOL * MIN_TOL))
 }
 
 #[inline]
 pub fn quat_to_axis_angle(q: Quat) -> (Vec3, f64) {
-    let mut u = normalize_quat_or_identity(q);
-    if u.w < 0.0 {
-        u = Quat::new(-u.w, -u.x, -u.y, -u.z);
-    }
-    let v = Vec3::new(u.x, u.y, u.z);
-    let v_len = v.norm();
-    let angle = 2.0 * v_len.atan2(u.w);
-    if v_len > 1e-14 {
-        (v * (1.0 / v_len), angle)
-    } else {
-        (Vec3::Y, 0.0)
-    }
+    let (axis, angle) = to_dquat(q).to_axis_angle(MIN_TOL * MIN_TOL);
+    (from_dvec3(axis), angle)
 }
 
 #[inline]
 pub fn quat_angular_distance(a: Quat, b: Quat) -> f64 {
-    let d = quat_dot(a, b).abs().clamp(0.0, 1.0);
-    2.0 * d.acos()
+    to_dquat(a).angular_distance(to_dquat(b))
 }
 
 /// Returns a topological ordering (parent before child) of `skeleton.bones`.
@@ -190,10 +198,8 @@ pub struct SwingTwistClampResult {
 
 #[inline]
 fn orthonormal_perp_pair(axis: Vec3) -> (Vec3, Vec3) {
-    let cand = if axis.x.abs() < 0.7 { Vec3::X } else { Vec3::Y };
-    let u = axis.cross(cand).normalized_or_zero();
-    let v = axis.cross(u).normalized_or_zero();
-    (u, v)
+    let (u, v) = to_dvec3(axis).orthonormal_perp_pair(0.7);
+    (from_dvec3(u), from_dvec3(v))
 }
 
 /// Clamps `q_local` (child orientation in parent local frame) to `bone`'s swing cone and
@@ -438,120 +444,31 @@ pub fn dqs_skin_positions_into(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriFeature {
-    Vertex(usize),
-    Edge(usize),
-    Face,
-}
-
 /// Closest point on triangle `(a, b, c)` to point `p` (Ericson Voronoi regions).
+#[inline]
 pub fn closest_point_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f64; 3], TriFeature) {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-
-    let d1 = ab.dot(ap);
-    let d2 = ac.dot(ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return (a, [1.0, 0.0, 0.0], TriFeature::Vertex(0));
-    }
-
-    let bp = p - b;
-    let d3 = ab.dot(bp);
-    let d4 = ac.dot(bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return (b, [0.0, 1.0, 0.0], TriFeature::Vertex(1));
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let v = if denom.abs() > 1e-18 { d1 / denom } else { 0.0 };
-        return (a + ab * v, [1.0 - v, v, 0.0], TriFeature::Edge(0));
-    }
-
-    let cp = p - c;
-    let d5 = ab.dot(cp);
-    let d6 = ac.dot(cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return (c, [0.0, 0.0, 1.0], TriFeature::Vertex(2));
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let w = if denom.abs() > 1e-18 { d2 / denom } else { 0.0 };
-        return (a + ac * w, [1.0 - w, 0.0, w], TriFeature::Edge(2));
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom.abs() > 1e-18 {
-            (d4 - d3) / denom
-        } else {
-            0.0
-        };
-        return (
-            b + (c - b) * w,
-            [0.0, 1.0 - w, w],
-            TriFeature::Edge(1),
-        );
-    }
-
-    let denom = va + vb + vc;
-    if denom.abs() <= 1e-24 {
-        return (a, [1.0, 0.0, 0.0], TriFeature::Vertex(0));
-    }
-    let inv = 1.0 / denom;
-    let v = vb * inv;
-    let w = vc * inv;
-    let u = 1.0 - v - w;
-    (a + ab * v + ac * w, [u, v, w], TriFeature::Face)
+    let (cp, bary, feat) = dclosest_point_triangle_with_feature(
+        to_dvec3(p),
+        to_dvec3(a),
+        to_dvec3(b),
+        to_dvec3(c),
+    );
+    (from_dvec3(cp), bary, feat)
 }
 
 /// Closest points between segment `p1..q1` and `p2..q2`. Returns `(s, t, c1, c2)`.
+#[inline]
 pub fn closest_points_segment_segment(
     p1: Vec3,
     q1: Vec3,
     p2: Vec3,
     q2: Vec3,
 ) -> (f64, f64, Vec3, Vec3) {
-    let d1 = q1 - p1;
-    let d2 = q2 - p2;
-    let r = p1 - p2;
-    let a = d1.dot(d1);
-    let e = d2.dot(d2);
-    let f = d2.dot(r);
-
-    let (s, t) = if a <= 1e-18 && e <= 1e-18 {
-        (0.0, 0.0)
-    } else if a <= 1e-18 {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = d1.dot(r);
-        if e <= 1e-18 {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = d1.dot(d2);
-            let denom = a * e - b * b;
-            let mut s_val = if denom.abs() > 1e-18 {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mut t_val = (b * s_val + f) / e;
-            if t_val < 0.0 {
-                t_val = 0.0;
-                s_val = (-c / a).clamp(0.0, 1.0);
-            } else if t_val > 1.0 {
-                t_val = 1.0;
-                s_val = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s_val, t_val)
-        }
-    };
-
-    (s, t, p1 + d1 * s, p2 + d2 * t)
+    let (s, t, c1, c2) = dclosest_points_segment_segment(
+        to_dvec3(p1),
+        to_dvec3(q1),
+        to_dvec3(p2),
+        to_dvec3(q2),
+    );
+    (s, t, from_dvec3(c1), from_dvec3(c2))
 }
