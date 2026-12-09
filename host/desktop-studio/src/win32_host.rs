@@ -34,7 +34,15 @@ pub enum Placement {
 pub enum HostEvent {
     SelectStudio(StudioId),
     OrbitDelta { dyaw: f32, dpitch: f32 },
+    PanDelta { dx: f32, dy: f32 },
     ZoomFactor(f32),
+    ResetViewportCamera,
+    TogglePathTraced,
+    CycleViewportAov,
+    CycleGizmoMode,
+    AdjustExposureEv(f32),
+    AdjustLightingIntensity(f32),
+    TransformSelected { dpos: [f32; 3], drot: [f32; 3], dscale: [f32; 3] },
     ToggleAdaptive,
     CycleAdaptiveViz,
     ToggleSculptMode,
@@ -276,6 +284,8 @@ mod imp {
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_RBUTTONDOWN: u32 = 0x0204;
     const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
     const WM_MOUSEWHEEL: u32 = 0x020A;
     const WM_POINTERUPDATE: u32 = 0x0245;
     const WM_POINTERDOWN: u32 = 0x0246;
@@ -288,6 +298,7 @@ mod imp {
     const MK_LBUTTON: usize = 0x0001;
     const MK_RBUTTON: usize = 0x0002;
     const MK_SHIFT: usize = 0x0004;
+    const MK_MBUTTON: usize = 0x0010;
     const PM_REMOVE: u32 = 1;
     const GWLP_USERDATA: i32 = -21;
     const SW_SHOWNORMAL: i32 = 1;
@@ -331,6 +342,7 @@ mod imp {
         text_capture: AtomicBool,
         left_dragging: RefCell<bool>,
         right_dragging: RefCell<bool>,
+        middle_dragging: RefCell<bool>,
         last_mouse: RefCell<(i32, i32)>,
         clock: QpcClock,
         last_input_us: RefCell<Option<u64>>,
@@ -345,6 +357,7 @@ mod imp {
                 text_capture: AtomicBool::new(false),
                 left_dragging: RefCell::new(false),
                 right_dragging: RefCell::new(false),
+                middle_dragging: RefCell::new(false),
                 last_mouse: RefCell::new((0, 0)),
                 clock: QpcClock::new(),
                 last_input_us: RefCell::new(None),
@@ -462,6 +475,11 @@ mod imp {
                             state.push_event(HostEvent::CyclePlacementTool);
                             return 0;
                         }
+                        0x43 if !ctrl_down => {
+                            // 'C'
+                            state.push_event(HostEvent::CycleViewportAov);
+                            return 0;
+                        }
                         0x44 => {
                             // 'D'
                             state.push_event(HostEvent::PlaytestMove {
@@ -470,8 +488,18 @@ mod imp {
                             });
                             return 0;
                         }
+                        0x45 if !ctrl_down => {
+                            // 'E'
+                            let delta = if shift_down { -0.25 } else { 0.25 };
+                            state.push_event(HostEvent::AdjustExposureEv(delta));
+                            return 0;
+                        }
                         0x46 if ctrl_down => {
                             state.push_event(HostEvent::DevFindNext);
+                            return 0;
+                        }
+                        0x46 if !ctrl_down => {
+                            state.push_event(HostEvent::ResetViewportCamera);
                             return 0;
                         }
                         0x47 => {
@@ -505,6 +533,11 @@ mod imp {
                             state.push_event(HostEvent::TogglePlaytest);
                             return 0;
                         }
+                        0x51 if !ctrl_down => {
+                            // 'Q'
+                            state.push_event(HostEvent::CycleGizmoMode);
+                            return 0;
+                        }
                         0x52 => {
                             // 'R'
                             state.push_event(HostEvent::RunPreset);
@@ -517,6 +550,11 @@ mod imp {
                             } else {
                                 state.push_event(HostEvent::ToggleSculptMode);
                             }
+                            return 0;
+                        }
+                        0x54 if !ctrl_down => {
+                            // 'T'
+                            state.push_event(HostEvent::TogglePathTraced);
                             return 0;
                         }
                         0x55 => {
@@ -787,6 +825,16 @@ mod imp {
                     );
                     return 0;
                 }
+                WM_MBUTTONDOWN => {
+                    let (x, y) = decode_lparam_xy(lparam);
+                    *state.middle_dragging.borrow_mut() = true;
+                    *state.last_mouse.borrow_mut() = (x, y);
+                    return 0;
+                }
+                WM_MBUTTONUP => {
+                    *state.middle_dragging.borrow_mut() = false;
+                    return 0;
+                }
                 WM_MOUSEWHEEL => {
                     let delta = ((wparam >> 16) as u16) as i16;
                     if delta != 0 {
@@ -831,6 +879,17 @@ mod imp {
                         });
                     } else if (wparam & MK_RBUTTON) == 0 {
                         *state.right_dragging.borrow_mut() = false;
+                    }
+                    if (wparam & MK_MBUTTON) != 0 && *state.middle_dragging.borrow() {
+                        let (lx, ly) = *state.last_mouse.borrow();
+                        let dx = (x - lx) as f32;
+                        let dy = (y - ly) as f32;
+                        *state.last_mouse.borrow_mut() = (x, y);
+                        if dx != 0.0 || dy != 0.0 {
+                            state.push_event(HostEvent::PanDelta { dx, dy });
+                        }
+                    } else if (wparam & MK_MBUTTON) == 0 {
+                        *state.middle_dragging.borrow_mut() = false;
                     }
                     return 0;
                 }

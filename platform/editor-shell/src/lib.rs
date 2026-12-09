@@ -15,4 +15,5 @@ pub mod plugin_dll;
 pub mod protocol;
 pub mod services;
 pub mod theme;
+pub mod viewport_state;
 pub mod win32;

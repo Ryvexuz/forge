@@ -19,6 +19,7 @@ studio-shell = { path = "../studio-shell" }
 timeline = { path = "../../platform/timeline" }
 nodegraph = { path = "../../platform/nodegraph" }
 gpu = { path = "../../platform/gpu" }
+color = { path = "../../platform/color" }
 asset-db = { path = "../../core/asset-db" }
 live-link = { path = "../../core/live-link" }
 adaptive-geom = { path = "../../core/adaptive-geom" }
