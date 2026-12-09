@@ -126,7 +126,14 @@ def _discover_msvc_env() -> dict[str, str]:
         "-format",
         "json",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
     installs = json.loads(res.stdout or "[]")
     if not installs:
         raise RuntimeError("vswhere.exe found no Visual Studio installation with VC x64 tools")
@@ -158,13 +165,27 @@ def _discover_msvc_env() -> dict[str, str]:
             ["cmd.exe", "/d", "/c", str(wrapper)],
             capture_output=True,
             text=True,
-            check=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
         )
+        if probe.returncode != 0:
+            raise RuntimeError(
+                f"vcvarsall.bat failed (exit {probe.returncode}): {probe.stderr.strip() or probe.stdout.strip()}"
+            )
     env = os.environ.copy()
+    existing_upper = {ek.upper(): ek for ek in env}
     for line in probe.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
-            env[k] = v
+            if not k:
+                continue
+            upper_k = k.upper()
+            old_k = existing_upper.pop(upper_k, None)
+            if old_k and old_k != upper_k:
+                env.pop(old_k, None)
+            env[upper_k] = v
+            existing_upper[upper_k] = upper_k
     return env
 
 

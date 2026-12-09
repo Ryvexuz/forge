@@ -28,10 +28,14 @@ jobs:
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
-      - name: FFmpeg
+      - name: FFmpeg & zstd fallback
         shell: pwsh
         run: |
           choco install ffmpeg -y --no-progress
+          $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
+          if ($tarVer -notmatch 'zstd') {
+            choco install zstd -y --no-progress
+          }
           echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Stage CI Broadsword scratch root
         shell: pwsh
@@ -76,8 +80,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build OCIO C-ABI bridge
+        shell: pwsh
+        run: |
           python -I projects/forge/platform/color/native/build_bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build OCCT C-ABI bridge
+        shell: pwsh
+        run: |
           python -I projects/forge/domains/cad/brep-kernel/native/build_bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build

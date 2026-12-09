@@ -23,7 +23,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import tomllib
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import zipfile
@@ -515,6 +517,35 @@ def _find_tar_bin() -> str:
     return tar_bin
 
 
+def _tar_supports_zstd(tar_bin: str) -> bool:
+    res = subprocess.run(
+        [tar_bin, "--version"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    ver = (res.stdout or "") + "\n" + (res.stderr or "")
+    ver_lower = ver.lower()
+    return "libzstd" in ver_lower or "zstd" in ver_lower or "gnu tar" in ver_lower
+
+
+def _find_zstd_bin() -> str | None:
+    found = shutil.which("zstd")
+    if found:
+        return found
+    if os.name == "nt":
+        for cand in (
+            Path(r"C:\ProgramData\chocolatey\bin\zstd.exe"),
+            Path(r"C:\Program Files\Git\usr\bin\zstd.exe"),
+            Path(r"C:\Program Files\zstd\zstd.exe"),
+        ):
+            if cand.is_file():
+                return str(cand)
+    return None
+
+
 def _extract_zip(
     archive: Path,
     dest_dir: Path,
@@ -592,12 +623,44 @@ def _inspect_and_extract_cli_tar(
     fmt_label: str = "tar",
 ) -> None:
     tar_bin = _find_tar_bin()
+    if zstd and not _tar_supports_zstd(tar_bin):
+        zstd_bin = _find_zstd_bin()
+        if not zstd_bin:
+            raise NativeDepsError(
+                f"{tar_bin} does not support zstd and no `zstd` executable was found on PATH"
+            )
+        with tempfile.TemporaryDirectory(prefix=".zstd-dec-", dir=str(dest_dir.parent)) as tmp_str:
+            dec_tar = Path(tmp_str) / "payload.tar"
+            dec = subprocess.run(
+                [zstd_bin, "-d", "-f", "-q", "-o", str(dec_tar), str(archive)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if dec.returncode != 0 or not dec_tar.is_file():
+                raise NativeDepsError(
+                    f"failed to decompress {fmt_label} archive {archive.name}: {dec.stderr.strip()}"
+                )
+            _inspect_and_extract_cli_tar(
+                dec_tar,
+                dest_dir,
+                strip_prefix,
+                include_paths,
+                zstd=False,
+                fmt_label=fmt_label,
+            )
+        return
+
     zstd_flags = ["--zstd"] if zstd else []
 
     verbose = subprocess.run(
         [tar_bin, *zstd_flags, "-tvf", str(archive)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if verbose.returncode != 0:
@@ -618,6 +681,8 @@ def _inspect_and_extract_cli_tar(
         [tar_bin, *zstd_flags, "-tf", str(archive)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if listing.returncode != 0:
@@ -647,6 +712,8 @@ def _inspect_and_extract_cli_tar(
             [tar_bin, *zstd_flags, "-xf", str(archive), "-C", str(dest_dir)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if res.returncode != 0:
@@ -658,7 +725,14 @@ def _inspect_and_extract_cli_tar(
     with tempfile.TemporaryDirectory(prefix=".tar-ext-", dir=str(dest_dir.parent)) as tmp_str:
         tmp_ext = Path(tmp_str)
         cmd = [tar_bin, *zstd_flags, "-xf", str(archive), "-C", str(tmp_ext)]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         if res.returncode != 0:
             raise NativeDepsError(
                 f"failed to extract {fmt_label} archive {archive.name}: {res.stderr.strip()}"
@@ -820,22 +894,36 @@ def _download_and_verify(url: str, expected_sha256: str, scratch_dir: Path) -> P
     fd, tmp_name = tempfile.mkstemp(prefix="native-dl-", suffix=suffix, dir=str(scratch_dir))
     os.close(fd)
     tmp_path = Path(tmp_name)
-    hasher = hashlib.sha256()
+    max_attempts = 3
     try:
-        req = Request(url, headers={"User-Agent": "Broadsword-native-deps/1.0"})
-        with urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
-            while True:
-                chunk = resp.read(1024 * 1024)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                out.write(chunk)
-        actual = hasher.hexdigest().lower()
-        if actual != expected_sha256.lower():
-            raise NativeDepsError(
-                f"SHA-256 mismatch for {url}: expected {expected_sha256.lower()}, got {actual}"
-            )
-        return tmp_path
+        for attempt in range(1, max_attempts + 1):
+            hasher = hashlib.sha256()
+            try:
+                req = Request(url, headers={"User-Agent": "Broadsword-native-deps/1.0"})
+                with urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        out.write(chunk)
+                actual = hasher.hexdigest().lower()
+                if actual != expected_sha256.lower():
+                    raise NativeDepsError(
+                        f"SHA-256 mismatch for {url}: expected {expected_sha256.lower()}, got {actual}"
+                    )
+                return tmp_path
+            except HTTPError as err:
+                if err.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                    time.sleep(attempt)
+                    continue
+                raise NativeDepsError(f"failed to download {url}: HTTP {err.code} {err.reason}") from err
+            except (URLError, TimeoutError, OSError) as err:
+                if attempt < max_attempts:
+                    time.sleep(attempt)
+                    continue
+                raise NativeDepsError(f"failed to download {url}: {err}") from err
+        raise NativeDepsError(f"failed to download {url} after {max_attempts} attempts")
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
