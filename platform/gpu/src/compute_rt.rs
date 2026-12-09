@@ -1,818 +1,38 @@
-//! Shared GPU Compute Path-Tracer & OCIO 3D-LUT Display Pipeline (`wgpu` WGSL),
-//! paired with a deterministic CPU reference path-tracer for Vulkan & DX12 WARP parity.
+//! Shared GPU Compute & Hardware Ray-Query Path-Tracer, Texture Atlas,
+//! Skin/Eye/Hair/Cloth Materials, HDRI 2D-CDF Importance Sampling, AOVs, & OCIO 3D-LUT Pipeline.
 
 use std::num::NonZeroU64;
 use std::time::Instant;
 
-use bytemuck::{Pod, Zeroable, cast_slice};
+use bytemuck::{Zeroable, cast_slice};
 use wgpu::util::DeviceExt;
 
+pub use crate::ray_query::{
+    RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayBatchOutput, RayQueryHit, RayQueryInput,
+    RayQueryInstance, RayQueryService,
+};
+pub use crate::rt_types::{
+    AccelBuildStats, GpuAddressMode, GpuBvhNode, GpuHdriEnvMap, GpuLut3D, GpuRtAreaLight,
+    GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas, GpuTextureDesc, GpuTextureFilter,
+    GpuTextureFormat, INVALID_ID, MAT_CLOTH, MAT_DIELECTRIC, MAT_DIFFUSE, MAT_EMISSIVE, MAT_EYE,
+    MAT_FLAG_ALPHA_STOCHASTIC, MAT_FLAG_DOUBLE_SIDED, MAT_FLAG_OPACITY_FROM_ALPHA,
+    MAT_FLAG_ORM_PACKED, MAT_FLAG_THIN_WALLED, MAT_HAIR, MAT_METALLIC_ROUGHNESS, MAT_SKIN,
+    RayTracingBackend, RtCamera, RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderOutput,
+    RtRenderParams, RtScene, RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, white_balance_rgb,
+};
+
+use crate::ray_query::{HW_RT_FEATURES, map_read, select_rt_adapter};
+use crate::rt_types::{
+    EPS_HIT, INV_PI, PI, RtUniforms, T_MAX_INF, add3, cross3, dot3, len3, lerp3, mul3_c, mul3_s,
+    normalize3, reflect3, refract3, sub3,
+};
 use crate::{BackendKind, GpuError, WGPU_INIT_LOCK, backend_from_wgpu};
 
-/// Embedded WGSL compute path-tracing shader source.
+/// Embedded WGSL compute BVH2 path-tracing shader source.
 pub const COMPUTE_RT_WGSL: &str = include_str!("../shaders/compute_rt.wgsl");
 
-const INVALID_ID: u32 = 0xFFFF_FFFF;
-const EPS_HIT: f32 = 1e-4;
-const T_MAX_INF: f32 = 1e20;
-const INV_PI: f32 = std::f32::consts::FRAC_1_PI;
-const PI: f32 = std::f32::consts::PI;
-
-pub const MAT_DIFFUSE: u32 = 0;
-pub const MAT_METALLIC_ROUGHNESS: u32 = 1;
-pub const MAT_DIELECTRIC: u32 = 2;
-pub const MAT_EMISSIVE: u32 = 3;
-
-/// Flat depth-first preorder BVH2 node (32 bytes, 16-byte aligned).
-///
-/// When `tri_count > 0`, this is a leaf node (`first_tri = right_or_first`, `tri_count`).
-/// When `tri_count == 0`, this is an internal node (`left = node_idx + 1`, `right = right_or_first`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
-pub struct GpuBvhNode {
-    pub aabb_min: [f32; 3],
-    pub right_or_first: u32,
-    pub aabb_max: [f32; 3],
-    pub tri_count: u32,
-}
-
-/// Compact GPU path-tracing triangle (96 bytes, precomputed edges + vertex normals).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
-pub struct GpuRtTriangle {
-    pub p0: [f32; 3],
-    pub material_id: u32,
-    pub e1: [f32; 3],
-    pub light_id: u32,
-    pub e2: [f32; 3],
-    pub _pad0: u32,
-    pub n0: [f32; 3],
-    pub _pad1: u32,
-    pub n1: [f32; 3],
-    pub _pad2: u32,
-    pub n2: [f32; 3],
-    pub _pad3: u32,
-}
-
-/// Physically-based material descriptor (48 bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
-pub struct GpuRtMaterial {
-    pub base_color: [f32; 3],
-    pub material_type: u32,
-    pub emission: [f32; 3],
-    pub roughness: f32,
-    pub metallic: f32,
-    pub ior: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
-}
-
-impl GpuRtMaterial {
-    #[must_use]
-    pub const fn diffuse(base_color: [f32; 3]) -> Self {
-        Self {
-            base_color,
-            material_type: MAT_DIFFUSE,
-            emission: [0.0; 3],
-            roughness: 1.0,
-            metallic: 0.0,
-            ior: 1.5,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        }
-    }
-
-    #[must_use]
-    pub const fn metallic_roughness(base_color: [f32; 3], metallic: f32, roughness: f32) -> Self {
-        Self {
-            base_color,
-            material_type: MAT_METALLIC_ROUGHNESS,
-            emission: [0.0; 3],
-            roughness,
-            metallic,
-            ior: 1.5,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        }
-    }
-
-    #[must_use]
-    pub const fn dielectric(tint: [f32; 3], ior: f32) -> Self {
-        Self {
-            base_color: tint,
-            material_type: MAT_DIELECTRIC,
-            emission: [0.0; 3],
-            roughness: 0.02,
-            metallic: 0.0,
-            ior,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        }
-    }
-
-    #[must_use]
-    pub const fn emissive(emission: [f32; 3]) -> Self {
-        Self {
-            base_color: [0.0; 3],
-            material_type: MAT_EMISSIVE,
-            emission,
-            roughness: 1.0,
-            metallic: 0.0,
-            ior: 1.5,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        }
-    }
-}
-
-/// Triangular area light descriptor for Next Event Estimation + MIS (64 bytes).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
-pub struct GpuRtAreaLight {
-    pub p0: [f32; 3],
-    pub area: f32,
-    pub e1: [f32; 3],
-    pub tri_index: u32,
-    pub e2: [f32; 3],
-    pub _pad0: u32,
-    pub emission: [f32; 3],
-    pub _pad1: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct RtUniforms {
-    cam_origin: [f32; 4],
-    cam_forward: [f32; 4],
-    cam_right: [f32; 4],
-    cam_up: [f32; 4],
-    env_zenith: [f32; 4],
-    env_horizon: [f32; 4],
-    env_sun_dir: [f32; 4],
-    env_sun_radiance: [f32; 4],
-    img_params: [u32; 4],
-    rng_params: [u32; 4],
-    scene_counts: [u32; 4],
-    lut_params: [u32; 4],
-    lut_shaper: [f32; 4],
-    lut_domain_min: [f32; 4],
-    lut_domain_max: [f32; 4],
-}
-
-/// Domain mapping for [`GpuLut3D`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RtLutDomain {
-    Linear { min: [f32; 3], max: [f32; 3] },
-    Log2Shaper { epsilon: f32, max_linear: f32 },
-}
-
-/// Optional 3D LUT buffer (`RGBA32F`, `size^3`) uploaded for GPU display transform output.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GpuLut3D {
-    pub size: u32,
-    pub domain: RtLutDomain,
-    pub is_display_srgb: bool,
-    pub entries: Vec<[f32; 4]>,
-}
-
-impl GpuLut3D {
-    pub fn new(
-        size: u32,
-        domain: RtLutDomain,
-        is_display_srgb: bool,
-        entries: Vec<[f32; 4]>,
-    ) -> Result<Self, GpuError> {
-        if !(2..=129).contains(&size) {
-            return Err(GpuError::InvalidInput(format!(
-                "GpuLut3D size {size} outside 2..=129"
-            )));
-        }
-        let expected = (size as usize) * (size as usize) * (size as usize);
-        if entries.len() != expected {
-            return Err(GpuError::InvalidInput(format!(
-                "GpuLut3D expected {expected} entries for size {size}, got {}",
-                entries.len()
-            )));
-        }
-        match domain {
-            RtLutDomain::Linear { min, max } => {
-                for c in 0..3 {
-                    if !min[c].is_finite() || !max[c].is_finite() || max[c] <= min[c] {
-                        return Err(GpuError::InvalidInput(
-                            "GpuLut3D Linear domain min/max invalid".to_owned(),
-                        ));
-                    }
-                }
-            }
-            RtLutDomain::Log2Shaper {
-                epsilon,
-                max_linear,
-            } => {
-                if !epsilon.is_finite()
-                    || !max_linear.is_finite()
-                    || epsilon <= 0.0
-                    || max_linear <= 0.0
-                {
-                    return Err(GpuError::InvalidInput(
-                        "GpuLut3D Log2Shaper domain invalid".to_owned(),
-                    ));
-                }
-            }
-        }
-        Ok(Self {
-            size,
-            domain,
-            is_display_srgb,
-            entries,
-        })
-    }
-
-    #[must_use]
-    pub fn sample_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let u = match self.domain {
-            RtLutDomain::Linear { min, max } => [
-                ((rgb[0] - min[0]) / (max[0] - min[0]).max(1e-6)).clamp(0.0, 1.0),
-                ((rgb[1] - min[1]) / (max[1] - min[1]).max(1e-6)).clamp(0.0, 1.0),
-                ((rgb[2] - min[2]) / (max[2] - min[2]).max(1e-6)).clamp(0.0, 1.0),
-            ],
-            RtLutDomain::Log2Shaper {
-                epsilon,
-                max_linear,
-            } => {
-                let eps = epsilon.max(1e-6);
-                let max_lin = max_linear.max(1e-3);
-                let log_eps = eps.log2();
-                let inv_span = 1.0 / ((max_lin + eps).log2() - log_eps).max(1e-6);
-                [
-                    (((rgb[0].max(0.0) + eps).log2() - log_eps) * inv_span).clamp(0.0, 1.0),
-                    (((rgb[1].max(0.0) + eps).log2() - log_eps) * inv_span).clamp(0.0, 1.0),
-                    (((rgb[2].max(0.0) + eps).log2() - log_eps) * inv_span).clamp(0.0, 1.0),
-                ]
-            }
-        };
-        let n = self.size as usize;
-        let scale = (n - 1) as f32;
-        let cx = u[0] * scale;
-        let cy = u[1] * scale;
-        let cz = u[2] * scale;
-        let x0 = (cx.floor() as usize).min(n - 2);
-        let y0 = (cy.floor() as usize).min(n - 2);
-        let z0 = (cz.floor() as usize).min(n - 2);
-        let fx = cx - (x0 as f32);
-        let fy = cy - (y0 as f32);
-        let fz = cz - (z0 as f32);
-        let at = |x: usize, y: usize, z: usize| self.entries[(z * n + y) * n + x];
-        let mut out = [0.0_f32; 3];
-        for (ch, out_ch) in out.iter_mut().enumerate() {
-            let c00 = at(x0, y0, z0)[ch] + (at(x0 + 1, y0, z0)[ch] - at(x0, y0, z0)[ch]) * fx;
-            let c10 =
-                at(x0, y0 + 1, z0)[ch] + (at(x0 + 1, y0 + 1, z0)[ch] - at(x0, y0 + 1, z0)[ch]) * fx;
-            let c01 =
-                at(x0, y0, z0 + 1)[ch] + (at(x0 + 1, y0, z0 + 1)[ch] - at(x0, y0, z0 + 1)[ch]) * fx;
-            let c11 = at(x0, y0 + 1, z0 + 1)[ch]
-                + (at(x0 + 1, y0 + 1, z0 + 1)[ch] - at(x0, y0 + 1, z0 + 1)[ch]) * fx;
-            let c0 = c00 + (c10 - c00) * fy;
-            let c1 = c01 + (c11 - c01) * fy;
-            *out_ch = c0 + (c1 - c0) * fz;
-        }
-        out
-    }
-}
-
-/// Display tone-mapping / color transform mode for path-tracer `RGBA8` output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RtToneMapMode {
-    RawSrgb = 0,
-    #[default]
-    AcesFilmic = 1,
-    Lut3D = 2,
-}
-
-/// Thin-lens perspective camera descriptor.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RtCamera {
-    pub origin: [f32; 3],
-    pub forward: [f32; 3],
-    pub right: [f32; 3],
-    pub up: [f32; 3],
-    pub fov_y_rad: f32,
-    pub aperture_radius: f32,
-    pub focus_distance: f32,
-}
-
-impl RtCamera {
-    #[must_use]
-    pub fn look_at(
-        origin: [f32; 3],
-        target: [f32; 3],
-        world_up: [f32; 3],
-        fov_y_rad: f32,
-        aperture_radius: f32,
-        focus_distance: f32,
-    ) -> Self {
-        let forward = normalize3(sub3(target, origin));
-        let right = normalize3(cross3(forward, world_up));
-        let up = normalize3(cross3(right, forward));
-        Self {
-            origin,
-            forward,
-            right,
-            up,
-            fov_y_rad,
-            aperture_radius: aperture_radius.max(0.0),
-            focus_distance: focus_distance.max(0.01),
-        }
-    }
-}
-
-/// Analytic gradient sky dome & optional directional sun cone.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RtEnvironment {
-    pub enabled: bool,
-    pub zenith: [f32; 3],
-    pub horizon: [f32; 3],
-    pub sun_enabled: bool,
-    pub sun_dir: [f32; 3],
-    pub sun_half_angle_rad: f32,
-    pub sun_radiance: [f32; 3],
-}
-
-impl Default for RtEnvironment {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            zenith: [0.25, 0.45, 0.85],
-            horizon: [0.65, 0.72, 0.82],
-            sun_enabled: false,
-            sun_dir: normalize3([0.4, 0.85, 0.35]),
-            sun_half_angle_rad: 2.5_f32.to_radians(),
-            sun_radiance: [12.0, 11.2, 9.8],
-        }
-    }
-}
-
-/// Parameters controlling a path-tracing dispatch (single-shot or progressive).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RtRenderParams {
-    pub width: u32,
-    pub height: u32,
-    pub samples_per_dispatch: u32,
-    pub sample_offset: u32,
-    pub max_bounces: u32,
-    pub base_seed: u32,
-    pub reset_accum: bool,
-    pub exposure_scale: f32,
-    pub tone_map: RtToneMapMode,
-    pub readback_hdr: bool,
-}
-
-impl Default for RtRenderParams {
-    fn default() -> Self {
-        Self {
-            width: 256,
-            height: 256,
-            samples_per_dispatch: 8,
-            sample_offset: 0,
-            max_bounces: 5,
-            base_seed: 1337,
-            reset_accum: true,
-            exposure_scale: 1.0,
-            tone_map: RtToneMapMode::AcesFilmic,
-            readback_hdr: true,
-        }
-    }
-}
-
-/// Output framebuffer(s) and exact ray-throughput metrics from a path-trace pass.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RtRenderOutput {
-    pub width: u32,
-    pub height: u32,
-    pub total_samples: u32,
-    pub total_rays: u64,
-    pub wall_ms: f64,
-    pub mrays_per_sec: f64,
-    pub display_rgba8: Vec<u8>,
-    pub hdr_rgba32f: Option<Vec<[f32; 4]>>,
-}
-
-/// Triangle-mesh + material + BVH2 path-tracing scene builder.
-#[derive(Debug, Clone)]
-pub struct RtScene {
-    pub materials: Vec<GpuRtMaterial>,
-    pub triangles: Vec<GpuRtTriangle>,
-    pub bvh_nodes: Vec<GpuBvhNode>,
-    pub lights: Vec<GpuRtAreaLight>,
-    bvh_dirty: bool,
-}
-
-impl Default for RtScene {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RtScene {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            materials: Vec::new(),
-            triangles: Vec::new(),
-            bvh_nodes: Vec::new(),
-            lights: Vec::new(),
-            bvh_dirty: true,
-        }
-    }
-
-    pub fn add_material(&mut self, mat: GpuRtMaterial) -> u32 {
-        let id = self.materials.len() as u32;
-        self.materials.push(mat);
-        self.bvh_dirty = true;
-        id
-    }
-
-    pub fn add_triangle(
-        &mut self,
-        p0: [f32; 3],
-        p1: [f32; 3],
-        p2: [f32; 3],
-        material_id: u32,
-    ) -> u32 {
-        let e1 = sub3(p1, p0);
-        let e2 = sub3(p2, p0);
-        let n = normalize3(cross3(e1, e2));
-        self.add_triangle_with_normals(p0, p1, p2, n, n, n, material_id)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_triangle_with_normals(
-        &mut self,
-        p0: [f32; 3],
-        p1: [f32; 3],
-        p2: [f32; 3],
-        n0: [f32; 3],
-        n1: [f32; 3],
-        n2: [f32; 3],
-        material_id: u32,
-    ) -> u32 {
-        let idx = self.triangles.len() as u32;
-        self.triangles.push(GpuRtTriangle {
-            p0,
-            material_id,
-            e1: sub3(p1, p0),
-            light_id: INVALID_ID,
-            e2: sub3(p2, p0),
-            _pad0: 0,
-            n0: normalize3(n0),
-            _pad1: 0,
-            n1: normalize3(n1),
-            _pad2: 0,
-            n2: normalize3(n2),
-            _pad3: 0,
-        });
-        self.bvh_dirty = true;
-        idx
-    }
-
-    /// Adds a quad `(p0, p1, p2, p3)` in counter-clockwise winding as 2 triangles.
-    pub fn add_quad(
-        &mut self,
-        p0: [f32; 3],
-        p1: [f32; 3],
-        p2: [f32; 3],
-        p3: [f32; 3],
-        material_id: u32,
-    ) {
-        self.add_triangle(p0, p1, p2, material_id);
-        self.add_triangle(p0, p2, p3, material_id);
-    }
-
-    /// Adds an axis-aligned box `[min, max]` (12 outward-facing triangles).
-    pub fn add_box(&mut self, min: [f32; 3], max: [f32; 3], material_id: u32) {
-        let [x0, y0, z0] = min;
-        let [x1, y1, z1] = max;
-        // +Z front
-        self.add_quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], material_id);
-        // -Z back
-        self.add_quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], material_id);
-        // +X right
-        self.add_quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], material_id);
-        // -X left
-        self.add_quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], material_id);
-        // +Y top
-        self.add_quad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], material_id);
-        // -Y bottom
-        self.add_quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], material_id);
-    }
-
-    /// Adds a smooth UV sphere with analytic vertex normals.
-    pub fn add_uv_sphere(
-        &mut self,
-        center: [f32; 3],
-        radius: f32,
-        stacks: u32,
-        slices: u32,
-        material_id: u32,
-    ) {
-        let stacks = stacks.max(4);
-        let slices = slices.max(6);
-        let vert = |i: u32, j: u32| -> ([f32; 3], [f32; 3]) {
-            let v = (i as f32) / (stacks as f32);
-            let u = (j as f32) / (slices as f32);
-            let phi = v * PI;
-            let theta = u * 2.0 * PI;
-            let n = [
-                phi.sin() * theta.cos(),
-                phi.cos(),
-                phi.sin() * theta.sin(),
-            ];
-            let p = [
-                center[0] + n[0] * radius,
-                center[1] + n[1] * radius,
-                center[2] + n[2] * radius,
-            ];
-            (p, n)
-        };
-
-        for i in 0..stacks {
-            for j in 0..slices {
-                let (p00, n00) = vert(i, j);
-                let (p10, n10) = vert(i + 1, j);
-                let (p11, n11) = vert(i + 1, j + 1);
-                let (p01, n01) = vert(i, j + 1);
-                if i > 0 {
-                    self.add_triangle_with_normals(p00, p10, p01, n00, n10, n01, material_id);
-                }
-                if i + 1 < stacks {
-                    self.add_triangle_with_normals(p10, p11, p01, n10, n11, n01, material_id);
-                }
-            }
-        }
-    }
-
-    /// Builds a flat depth-first binned-SAH BVH2 and extracts area lights for emissive triangles.
-    pub fn build_bvh(&mut self) -> Result<(), GpuError> {
-        if self.materials.is_empty() || self.triangles.is_empty() {
-            return Err(GpuError::InvalidInput(
-                "RtScene requires at least 1 material and 1 triangle".to_owned(),
-            ));
-        }
-        for (idx, tri) in self.triangles.iter().enumerate() {
-            if (tri.material_id as usize) >= self.materials.len() {
-                return Err(GpuError::InvalidInput(format!(
-                    "triangle {idx} references out-of-bounds material_id {}",
-                    tri.material_id
-                )));
-            }
-        }
-
-        let n_tris = self.triangles.len();
-        let mut tri_info: Vec<BvhBuildTri> = self
-            .triangles
-            .iter()
-            .copied()
-            .map(|tri| {
-                let p1 = add3(tri.p0, tri.e1);
-                let p2 = add3(tri.p0, tri.e2);
-                let bmin = min3(tri.p0, min3(p1, p2));
-                let bmax = max3(tri.p0, max3(p1, p2));
-                let centroid = mul3_s(add3(bmin, bmax), 0.5);
-                BvhBuildTri {
-                    tri,
-                    bmin,
-                    bmax,
-                    centroid,
-                }
-            })
-            .collect();
-
-        let mut nodes = Vec::with_capacity(n_tris * 2);
-        build_bvh_recursive(&mut tri_info, 0, n_tris, &mut nodes);
-
-        self.triangles.clear();
-        self.lights.clear();
-        for (i, item) in tri_info.into_iter().enumerate() {
-            let mut tri = item.tri;
-            let mat = self.materials[tri.material_id as usize];
-            if mat.material_type == MAT_EMISSIVE {
-                let area = 0.5 * len3(cross3(tri.e1, tri.e2));
-                if area > 1e-8 {
-                    let lid = self.lights.len() as u32;
-                    tri.light_id = lid;
-                    self.lights.push(GpuRtAreaLight {
-                        p0: tri.p0,
-                        area,
-                        e1: tri.e1,
-                        tri_index: i as u32,
-                        e2: tri.e2,
-                        _pad0: 0,
-                        emission: mat.emission,
-                        _pad1: 0,
-                    });
-                } else {
-                    tri.light_id = INVALID_ID;
-                }
-            } else {
-                tri.light_id = INVALID_ID;
-            }
-            self.triangles.push(tri);
-        }
-
-        self.bvh_nodes = nodes;
-        self.bvh_dirty = false;
-        Ok(())
-    }
-
-    pub fn ensure_bvh_built(&mut self) -> Result<(), GpuError> {
-        if self.bvh_dirty || self.bvh_nodes.is_empty() {
-            self.build_bvh()?;
-        }
-        Ok(())
-    }
-}
-
-struct BvhBuildTri {
-    tri: GpuRtTriangle,
-    bmin: [f32; 3],
-    bmax: [f32; 3],
-    centroid: [f32; 3],
-}
-
-fn build_bvh_recursive(
-    items: &mut [BvhBuildTri],
-    global_offset: usize,
-    count: usize,
-    nodes: &mut Vec<GpuBvhNode>,
-) {
-    let mut bmin = [f32::INFINITY; 3];
-    let mut bmax = [f32::NEG_INFINITY; 3];
-    let mut cmin = [f32::INFINITY; 3];
-    let mut cmax = [f32::NEG_INFINITY; 3];
-    for item in &items[..count] {
-        bmin = min3(bmin, item.bmin);
-        bmax = max3(bmax, item.bmax);
-        cmin = min3(cmin, item.centroid);
-        cmax = max3(cmax, item.centroid);
-    }
-
-    // Pad slightly to avoid zero-thickness AABBs on axis-aligned quads.
-    let pad = [1e-4_f32; 3];
-    bmin = sub3(bmin, pad);
-    bmax = add3(bmax, pad);
-
-    let node_idx = nodes.len();
-    if count <= 4 {
-        nodes.push(GpuBvhNode {
-            aabb_min: bmin,
-            right_or_first: global_offset as u32,
-            aabb_max: bmax,
-            tri_count: count as u32,
-        });
-        return;
-    }
-
-    let extent = sub3(cmax, cmin);
-    let mut axis = 0_usize;
-    if extent[1] > extent[axis] {
-        axis = 1;
-    }
-    if extent[2] > extent[axis] {
-        axis = 2;
-    }
-
-    let mut split_idx = count / 2;
-    if extent[axis] > 1e-6 {
-        const BINS: usize = 8;
-        let mut bin_counts = [0_usize; BINS];
-        let mut bin_min = [[f32::INFINITY; 3]; BINS];
-        let mut bin_max = [[f32::NEG_INFINITY; 3]; BINS];
-        let scale = (BINS as f32) / extent[axis];
-        for item in &items[..count] {
-            let b = (((item.centroid[axis] - cmin[axis]) * scale) as usize).min(BINS - 1);
-            bin_counts[b] += 1;
-            bin_min[b] = min3(bin_min[b], item.bmin);
-            bin_max[b] = max3(bin_max[b], item.bmax);
-        }
-
-        let mut left_area = [0.0_f32; BINS - 1];
-        let mut left_cnt = [0_usize; BINS - 1];
-        let mut lmin = [f32::INFINITY; 3];
-        let mut lmax = [f32::NEG_INFINITY; 3];
-        let mut lsum = 0_usize;
-        for i in 0..(BINS - 1) {
-            lsum += bin_counts[i];
-            lmin = min3(lmin, bin_min[i]);
-            lmax = max3(lmax, bin_max[i]);
-            left_cnt[i] = lsum;
-            left_area[i] = if lsum > 0 { aabb_area(lmin, lmax) } else { 0.0 };
-        }
-
-        let mut rmin = [f32::INFINITY; 3];
-        let mut rmax = [f32::NEG_INFINITY; 3];
-        let mut rsum = 0_usize;
-        let mut best_cost = f32::INFINITY;
-        let mut best_bin = None;
-        for i in (0..(BINS - 1)).rev() {
-            rsum += bin_counts[i + 1];
-            rmin = min3(rmin, bin_min[i + 1]);
-            rmax = max3(rmax, bin_max[i + 1]);
-            let rarea = if rsum > 0 { aabb_area(rmin, rmax) } else { 0.0 };
-            if left_cnt[i] > 0 && rsum > 0 {
-                let cost = (left_cnt[i] as f32) * left_area[i] + (rsum as f32) * rarea;
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_bin = Some(i);
-                }
-            }
-        }
-
-        if let Some(split_bin) = best_bin {
-            let mut i = 0_usize;
-            let mut j = count;
-            while i < j {
-                let b = (((items[i].centroid[axis] - cmin[axis]) * scale) as usize).min(BINS - 1);
-                if b <= split_bin {
-                    i += 1;
-                } else {
-                    j -= 1;
-                    items.swap(i, j);
-                }
-            }
-            if i > 0 && i < count {
-                split_idx = i;
-            }
-        } else {
-            items[..count].select_nth_unstable_by(split_idx, |a, b| {
-                a.centroid[axis].total_cmp(&b.centroid[axis])
-            });
-        }
-    }
-
-    nodes.push(GpuBvhNode {
-        aabb_min: bmin,
-        right_or_first: 0,
-        aabb_max: bmax,
-        tri_count: 0,
-    });
-    build_bvh_recursive(&mut items[..split_idx], global_offset, split_idx, nodes);
-    let right_idx = nodes.len();
-    build_bvh_recursive(
-        &mut items[split_idx..count],
-        global_offset + split_idx,
-        count - split_idx,
-        nodes,
-    );
-    nodes[node_idx].right_or_first = right_idx as u32;
-}
-
-fn aabb_area(bmin: [f32; 3], bmax: [f32; 3]) -> f32 {
-    let d = sub3(bmax, bmin);
-    2.0 * (d[0] * d[1] + d[1] * d[2] + d[2] * d[0]).max(0.0)
-}
-
-/// Builds a canonical Cornell-box + PBR test scene with diffuse walls, emissive ceiling light,
-/// brushed metal sphere, and glass dielectric sphere.
-#[must_use]
-pub fn cornell_pbr_test_scene() -> (RtScene, RtCamera, RtEnvironment) {
-    let mut scene = RtScene::new();
-    let white = scene.add_material(GpuRtMaterial::diffuse([0.73, 0.73, 0.73]));
-    let red = scene.add_material(GpuRtMaterial::diffuse([0.65, 0.08, 0.08]));
-    let green = scene.add_material(GpuRtMaterial::diffuse([0.12, 0.55, 0.14]));
-    let gold_metal = scene.add_material(GpuRtMaterial::metallic_roughness([0.95, 0.76, 0.34], 1.0, 0.16));
-    let glass = scene.add_material(GpuRtMaterial::dielectric([0.97, 0.99, 1.0], 1.5));
-    let light = scene.add_material(GpuRtMaterial::emissive([16.0, 14.5, 12.0]));
-
-    // Box bounds x in [-1, 1], y in [0, 2], z in [-1, 1]
-    // Floor (y = 0)
-    scene.add_quad([-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0], white);
-    // Ceiling (y = 2)
-    scene.add_quad([-1.0, 2.0, -1.0], [1.0, 2.0, -1.0], [1.0, 2.0, 1.0], [-1.0, 2.0, 1.0], white);
-    // Back wall (z = -1)
-    scene.add_quad([-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 2.0, -1.0], [-1.0, 2.0, -1.0], white);
-    // Left wall (x = -1, red)
-    scene.add_quad([-1.0, 0.0, 1.0], [-1.0, 0.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, 2.0, 1.0], red);
-    // Right wall (x = 1, green)
-    scene.add_quad([1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [1.0, 2.0, 1.0], [1.0, 2.0, -1.0], green);
-    // Area light on ceiling (y = 1.99)
-    scene.add_quad([-0.35, 1.99, -0.35], [0.35, 1.99, -0.35], [0.35, 1.99, 0.35], [-0.35, 1.99, 0.35], light);
-
-    // Tall diffuse pedestal + gold metallic sphere + glass dielectric sphere
-    scene.add_box([-0.68, 0.0, -0.58], [-0.12, 0.55, -0.02], white);
-    scene.add_uv_sphere([-0.40, 0.90, -0.30], 0.35, 16, 24, gold_metal);
-    scene.add_uv_sphere([0.42, 0.36, 0.12], 0.36, 16, 24, glass);
-
-    let cam = RtCamera::look_at(
-        [0.0, 1.0, 2.85],
-        [0.0, 0.95, 0.0],
-        [0.0, 1.0, 0.0],
-        42.0_f32.to_radians(),
-        0.0,
-        2.85,
-    );
-    let env = RtEnvironment::default();
-    (scene, cam, env)
-}
+/// Embedded WGSL hardware ray-query path-tracing shader source (`VK_KHR_ray_query`).
+pub const HW_RAY_QUERY_WGSL: &str = include_str!("../shaders/hw_ray_query.wgsl");
 
 struct UploadedRtScene {
     bvh_buf: wgpu::Buffer,
@@ -823,10 +43,16 @@ struct UploadedRtScene {
     tri_count: u32,
     mat_count: u32,
     light_count: u32,
+    atlas: GpuTextureAtlas,
+    _blas: Option<wgpu::Blas>,
+    _blas_vbuf: Option<wgpu::Buffer>,
+    _blas_ibuf: Option<wgpu::Buffer>,
+    tlas_pkg: Option<wgpu::TlasPackage>,
+    accel_stats: AccelBuildStats,
 }
 
-struct UploadedLut3D {
-    buf: wgpu::Buffer,
+struct LutMeta {
+    entries: Vec<[f32; 4]>,
     size: u32,
     mode: u32,
     is_display_srgb: u32,
@@ -836,9 +62,24 @@ struct UploadedLut3D {
     domain_max: [f32; 4],
 }
 
+struct PackedTables {
+    buf: wgpu::Buffer,
+    tex_count: u32,
+    tex_meta_vec4_off: u32,
+    texel_vec4_off: u32,
+    lut_vec4_off: u32,
+    hdri_tex_id: u32,
+    hdri_w: u32,
+    hdri_h: u32,
+    hdri_marginal_vec4_off: u32,
+    hdri_cond_vec4_off: u32,
+    hdri_total_weight: f32,
+}
+
 struct FrameTargets {
     width: u32,
     height: u32,
+    aov_enabled: bool,
     accum_buf: wgpu::Buffer,
     rgba8_buf: wgpu::Buffer,
     rgba8_readback: wgpu::Buffer,
@@ -848,20 +89,29 @@ struct FrameTargets {
 struct RtState {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
+    bvh_bgl: wgpu::BindGroupLayout,
+    bvh_pipeline: wgpu::ComputePipeline,
+    hw_bgl: Option<wgpu::BindGroupLayout>,
+    hw_pipeline: Option<wgpu::ComputePipeline>,
     uniforms_buf: wgpu::Buffer,
     stats_buf: wgpu::Buffer,
     stats_readback: wgpu::Buffer,
     uploaded_scene: Option<UploadedRtScene>,
-    lut: UploadedLut3D,
+    lut: LutMeta,
+    hdri: Option<GpuHdriEnvMap>,
+    packed_tables: PackedTables,
+    tables_dirty: bool,
     targets: Option<FrameTargets>,
 }
 
-/// Persistent GPU compute path-tracer backed by `wgpu` (`Vulkan` or `DX12`).
+/// Persistent GPU path-tracer supporting both `HardwareRayQuery` (`VK_KHR_ray_query`)
+/// and portable `ComputeBvh` fallback across Vulkan & DX12.
 pub struct GpuPathTracer {
     adapter_name: String,
     backend: BackendKind,
+    device_type: wgpu::DeviceType,
+    supports_hw_rt: bool,
+    active_rt_backend: RayTracingBackend,
     state: Option<RtState>,
 }
 
@@ -885,100 +135,65 @@ fn bgl_storage(binding: u32, read_only: bool, min_size: u64) -> wgpu::BindGroupL
     }
 }
 
-fn pick_rt_adapter(
-    instance: &wgpu::Instance,
-    env_backends: Option<wgpu::Backends>,
-    backends: wgpu::Backends,
-) -> Option<wgpu::Adapter> {
-    let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    if let Some(ref needle) = env_adapter_name {
-        if let Some(matched) = instance
-            .enumerate_adapters(backends)
-            .into_iter()
-            .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-        {
-            return Some(matched);
-        }
-        if let Some(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        })) {
-            if a.get_info().name.to_ascii_lowercase().contains(needle) {
-                return Some(a);
-            }
-        }
-    }
-
-    if env_backends.is_some() {
-        let best = instance
-            .enumerate_adapters(backends)
-            .into_iter()
-            .max_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 4_u8,
-                wgpu::DeviceType::IntegratedGpu => 3_u8,
-                wgpu::DeviceType::VirtualGpu => 2_u8,
-                wgpu::DeviceType::Other => 1_u8,
-                wgpu::DeviceType::Cpu => 0_u8,
-            });
-        if best.is_some() {
-            return best;
-        }
-    } else if let Some(vk_hw) = instance
-        .enumerate_adapters(wgpu::Backends::VULKAN)
-        .into_iter()
-        .filter(|a| {
-            matches!(
-                a.get_info().device_type,
-                wgpu::DeviceType::DiscreteGpu
-                    | wgpu::DeviceType::IntegratedGpu
-                    | wgpu::DeviceType::VirtualGpu
-            )
-        })
-        .max_by_key(|a| match a.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 3_u8,
-            wgpu::DeviceType::IntegratedGpu => 2_u8,
-            _ => 1_u8,
-        })
-    {
-        return Some(vk_hw);
-    }
-
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .or_else(|| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        }))
-    })
+fn common_bgl_entries(binding1: wgpu::BindGroupLayoutEntry) -> [wgpu::BindGroupLayoutEntry; 9] {
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: NonZeroU64::new(std::mem::size_of::<RtUniforms>() as u64),
+            },
+            count: None,
+        },
+        binding1,
+        bgl_storage(2, true, std::mem::size_of::<GpuRtTriangle>() as u64),
+        bgl_storage(3, true, std::mem::size_of::<GpuRtMaterial>() as u64),
+        bgl_storage(4, true, std::mem::size_of::<GpuRtAreaLight>() as u64),
+        bgl_storage(5, true, 16),
+        bgl_storage(6, false, 16),
+        bgl_storage(7, false, 4),
+        bgl_storage(8, false, 4),
+    ]
 }
 
 impl GpuPathTracer {
-    /// Initializes a `GpuPathTracer` honoring `WGPU_BACKEND` / `WGPU_ADAPTER_NAME`.
+    /// Initializes a `GpuPathTracer` with `RayTracingBackend::Auto` (prefers HW Ray Query on
+    /// RTX Vulkan, automatically falls back to `ComputeBvh` on DX12 WARP / non-HW-RT adapters).
     pub fn new() -> Result<Self, GpuError> {
-        let env_backends = wgpu::Backends::from_env();
-        let backends =
-            env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        Self::init_with_backends(env_backends, backends)
+        Self::with_rt_backend(RayTracingBackend::Auto)
     }
 
     /// Initializes a `GpuPathTracer` pinned to a specific [`BackendKind`].
     pub fn with_backend(backend: BackendKind) -> Result<Self, GpuError> {
-        Self::init_with_backends(Some(backend.to_wgpu()), backend.to_wgpu())
+        Self::init_with_backends(
+            Some(backend.to_wgpu()),
+            backend.to_wgpu(),
+            RayTracingBackend::Auto,
+        )
+    }
+
+    /// Initializes a `GpuPathTracer` requesting a specific [`RayTracingBackend`].
+    pub fn with_rt_backend(rt_backend: RayTracingBackend) -> Result<Self, GpuError> {
+        let env_backends = wgpu::Backends::from_env();
+        let backends =
+            env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
+        Self::init_with_backends(env_backends, backends, rt_backend)
+    }
+
+    /// Initializes a `GpuPathTracer` pinned to both [`BackendKind`] and [`RayTracingBackend`].
+    pub fn with_backend_and_rt(
+        backend: BackendKind,
+        rt_backend: RayTracingBackend,
+    ) -> Result<Self, GpuError> {
+        Self::init_with_backends(Some(backend.to_wgpu()), backend.to_wgpu(), rt_backend)
     }
 
     fn init_with_backends(
         env_backends: Option<wgpu::Backends>,
         backends: wgpu::Backends,
+        rt_backend: RayTracingBackend,
     ) -> Result<Self, GpuError> {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -991,14 +206,43 @@ impl GpuPathTracer {
             BackendKind::Vulkan
         };
         let adapter =
-            pick_rt_adapter(&instance, env_backends, backends).ok_or(GpuError::NoAdapter(fallback_err))?;
+            select_rt_adapter(&instance, env_backends, backends).ok_or(GpuError::NoAdapter(fallback_err))?;
         let info = adapter.get_info();
         let backend = backend_from_wgpu(info.backend).unwrap_or(fallback_err);
+        let adapter_features = adapter.features();
+        let supports_hw_rt = adapter_features.contains(HW_RT_FEATURES);
+
+        let active_rt_backend = match rt_backend {
+            RayTracingBackend::Auto => {
+                if supports_hw_rt {
+                    RayTracingBackend::HardwareRayQuery
+                } else {
+                    RayTracingBackend::ComputeBvh
+                }
+            }
+            RayTracingBackend::HardwareRayQuery => {
+                if !supports_hw_rt {
+                    return Err(GpuError::InvalidInput(format!(
+                        "adapter '{}' ({backend}) lacks EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE | EXPERIMENTAL_RAY_QUERY",
+                        info.name
+                    )));
+                }
+                RayTracingBackend::HardwareRayQuery
+            }
+            RayTracingBackend::ComputeBvh => RayTracingBackend::ComputeBvh,
+        };
+
+        let request_hw = supports_hw_rt && rt_backend != RayTracingBackend::ComputeBvh;
+        let required_features = if request_hw {
+            HW_RT_FEATURES
+        } else {
+            wgpu::Features::empty()
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("broadsword-gpu-compute-rt"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
@@ -1007,49 +251,59 @@ impl GpuPathTracer {
         .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
 
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let bvh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compute_rt.wgsl"),
             source: wgpu::ShaderSource::Wgsl(COMPUTE_RT_WGSL.into()),
         });
-
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(std::mem::size_of::<RtUniforms>() as u64),
-                    },
-                    count: None,
-                },
-                bgl_storage(1, true, std::mem::size_of::<GpuBvhNode>() as u64),
-                bgl_storage(2, true, std::mem::size_of::<GpuRtTriangle>() as u64),
-                bgl_storage(3, true, std::mem::size_of::<GpuRtMaterial>() as u64),
-                bgl_storage(4, true, std::mem::size_of::<GpuRtAreaLight>() as u64),
-                bgl_storage(5, true, 16),
-                bgl_storage(6, false, 16),
-                bgl_storage(7, false, 4),
-                bgl_storage(8, false, 4),
-            ],
+        let bvh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rt-bvh-bgl"),
+            entries: &common_bgl_entries(bgl_storage(1, true, std::mem::size_of::<GpuBvhNode>() as u64)),
         });
-
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rt-pl"),
-            bind_group_layouts: &[&bgl],
+        let bvh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rt-bvh-pl"),
+            bind_group_layouts: &[&bvh_bgl],
             push_constant_ranges: &[],
         });
-
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rt-pipeline"),
-            layout: Some(&pl),
-            module: &shader,
+        let bvh_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rt-bvh-pipeline"),
+            layout: Some(&bvh_pl),
+            module: &bvh_shader,
             entry_point: Some("main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
+
+        let (hw_bgl, hw_pipeline) = if request_hw {
+            let hw_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("hw_ray_query.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(HW_RAY_QUERY_WGSL.into()),
+            });
+            let hbgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rt-hw-bgl"),
+                entries: &common_bgl_entries(wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::AccelerationStructure,
+                    count: None,
+                }),
+            });
+            let hpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rt-hw-pl"),
+                bind_group_layouts: &[&hbgl],
+                push_constant_ranges: &[],
+            });
+            let hpipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("rt-hw-pipeline"),
+                layout: Some(&hpl),
+                module: &hw_shader,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+            (Some(hbgl), Some(hpipe))
+        } else {
+            (None, None)
+        };
 
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             return Err(GpuError::InvalidInput(format!(
@@ -1075,21 +329,30 @@ impl GpuPathTracer {
             mapped_at_creation: false,
         });
 
-        let dummy_lut = create_disabled_lut(&device);
+        let lut = disabled_lut_meta();
+        let packed_tables = pack_tables(&device, None, &lut, None);
 
         Ok(Self {
             adapter_name: info.name,
             backend,
+            device_type: info.device_type,
+            supports_hw_rt: request_hw,
+            active_rt_backend,
             state: Some(RtState {
                 device,
                 queue,
-                bgl,
-                pipeline,
+                bvh_bgl,
+                bvh_pipeline,
+                hw_bgl,
+                hw_pipeline,
                 uniforms_buf,
                 stats_buf,
                 stats_readback,
                 uploaded_scene: None,
-                lut: dummy_lut,
+                lut,
+                hdri: None,
+                packed_tables,
+                tables_dirty: false,
                 targets: None,
             }),
         })
@@ -1105,35 +368,75 @@ impl GpuPathTracer {
         self.backend
     }
 
-    /// Builds BVH2 if needed and uploads BVH nodes, triangles, materials, and area lights to GPU.
+    #[must_use]
+    pub const fn active_rt_backend(&self) -> RayTracingBackend {
+        self.active_rt_backend
+    }
+
+    #[must_use]
+    pub const fn supports_hardware_ray_query(&self) -> bool {
+        self.supports_hw_rt
+    }
+
+    /// Switches active ray-tracing backend between `HardwareRayQuery` and `ComputeBvh`
+    /// when the device was initialized with hardware ray-query support.
+    pub fn set_rt_backend(&mut self, rt_backend: RayTracingBackend) -> Result<(), GpuError> {
+        let resolved = match rt_backend {
+            RayTracingBackend::Auto => {
+                if self.supports_hw_rt {
+                    RayTracingBackend::HardwareRayQuery
+                } else {
+                    RayTracingBackend::ComputeBvh
+                }
+            }
+            RayTracingBackend::HardwareRayQuery => {
+                if !self.supports_hw_rt {
+                    return Err(GpuError::InvalidInput(
+                        "HardwareRayQuery not enabled on this GpuPathTracer instance".to_owned(),
+                    ));
+                }
+                RayTracingBackend::HardwareRayQuery
+            }
+            RayTracingBackend::ComputeBvh => RayTracingBackend::ComputeBvh,
+        };
+        self.active_rt_backend = resolved;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn last_accel_build_stats(&self) -> Option<AccelBuildStats> {
+        self.state
+            .as_ref()
+            .and_then(|s| s.uploaded_scene.as_ref())
+            .map(|u| u.accel_stats)
+    }
+
+    /// Builds BVH2 + optional BLAS/TLAS and uploads triangles, materials, lights, and textures.
     pub fn upload_scene(&mut self, scene: &mut RtScene) -> Result<(), GpuError> {
+        let t_bvh0 = Instant::now();
         scene.ensure_bvh_built()?;
+        let bvh_build_ms = t_bvh0.elapsed().as_secs_f64() * 1e3;
+
         let state = self
             .state
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
 
-        let bvh_buf = state
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rt-bvh-nodes"),
-                contents: cast_slice(&scene.bvh_nodes),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let tris_buf = state
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rt-triangles"),
-                contents: cast_slice(&scene.triangles),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let mats_buf = state
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rt-materials"),
-                contents: cast_slice(&scene.materials),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let bvh_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt-bvh-nodes"),
+            contents: cast_slice(&scene.bvh_nodes),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let tris_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt-triangles"),
+            contents: cast_slice(&scene.triangles),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mats_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt-materials"),
+            contents: cast_slice(&scene.materials),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
 
         let dummy_light = [GpuRtAreaLight::zeroed()];
         let light_slice: &[GpuRtAreaLight] = if scene.lights.is_empty() {
@@ -1141,13 +444,130 @@ impl GpuPathTracer {
         } else {
             &scene.lights
         };
-        let lights_buf = state
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rt-lights"),
-                contents: cast_slice(light_slice),
-                usage: wgpu::BufferUsages::STORAGE,
+        let lights_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt-lights"),
+            contents: cast_slice(light_slice),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let mut blas = None;
+        let mut blas_vbuf = None;
+        let mut blas_ibuf = None;
+        let mut tlas_pkg = None;
+        let mut blas_build_ms = 0.0;
+        let mut tlas_build_ms = 0.0;
+
+        if self.supports_hw_rt {
+            let mut verts: Vec<[f32; 3]> = Vec::with_capacity(scene.triangles.len() * 3);
+            let mut indices: Vec<u32> = Vec::with_capacity(scene.triangles.len() * 3);
+            for (ti, tri) in scene.triangles.iter().enumerate() {
+                let base = (ti as u32) * 3;
+                verts.push(tri.p0);
+                verts.push(add3(tri.p0, tri.e1));
+                verts.push(add3(tri.p0, tri.e2));
+                indices.extend_from_slice(&[base, base + 1, base + 2]);
+            }
+            let vbuf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rt-hw-blas-verts"),
+                contents: cast_slice(&verts),
+                usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE,
             });
+            let ibuf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rt-hw-blas-indices"),
+                contents: cast_slice(&indices),
+                usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::INDEX,
+            });
+            // Note: wgpu-hal 24.0.4 Vulkan passes `vertex_count` instead of `vertex_count / 3` as
+            // `primitive_count` when `index_buffer` is `None`. Supplying an explicit Uint32 index
+            // buffer avoids that driver overrun (`indices.count / 3` is passed accurately).
+            let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
+                vertex_format: wgpu::VertexFormat::Float32x3,
+                vertex_count: verts.len() as u32,
+                index_format: Some(wgpu::IndexFormat::Uint32),
+                index_count: Some(indices.len() as u32),
+                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+            };
+            let b = state.device.create_blas(
+                &wgpu::CreateBlasDescriptor {
+                    label: Some("rt-hw-blas"),
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                },
+                wgpu::BlasGeometrySizeDescriptors::Triangles {
+                    descriptors: vec![size_desc.clone()],
+                },
+            );
+
+            let t_b0 = Instant::now();
+            let mut enc_b = state
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rt-hw-blas-enc"),
+                });
+            let entry = wgpu::BlasBuildEntry {
+                blas: &b,
+                geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                    wgpu::BlasTriangleGeometry {
+                        size: &size_desc,
+                        vertex_buffer: &vbuf,
+                        first_vertex: 0,
+                        vertex_stride: 12,
+                        index_buffer: Some(&ibuf),
+                        first_index: Some(0),
+                        transform_buffer: None,
+                        transform_buffer_offset: None,
+                    },
+                ]),
+            };
+            enc_b.build_acceleration_structures(std::iter::once(&entry), std::iter::empty());
+            state.queue.submit(Some(enc_b.finish()));
+            state.device.poll(wgpu::Maintain::Wait);
+            blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
+
+            let t_t0 = Instant::now();
+            let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
+                label: Some("rt-hw-tlas"),
+                max_instances: 1,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                    | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            });
+            let mut pkg = wgpu::TlasPackage::new(tlas);
+            pkg[0] = Some(wgpu::TlasInstance::new(
+                &b,
+                [
+                    1.0, 0.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0,
+                ],
+                0,
+                0xFF,
+            ));
+            let mut enc_t = state
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rt-hw-tlas-enc"),
+                });
+            enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&pkg));
+            state.queue.submit(Some(enc_t.finish()));
+            state.device.poll(wgpu::Maintain::Wait);
+            tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
+
+            blas = Some(b);
+            blas_vbuf = Some(vbuf);
+            blas_ibuf = Some(ibuf);
+            tlas_pkg = Some(pkg);
+        }
+
+        let accel_stats = AccelBuildStats {
+            backend: self.active_rt_backend,
+            blas_build_ms,
+            tlas_build_ms,
+            bvh_build_ms,
+            tri_count: scene.triangles.len() as u32,
+            blas_count: u32::from(blas.is_some()),
+            instance_count: u32::from(tlas_pkg.is_some()),
+        };
 
         state.uploaded_scene = Some(UploadedRtScene {
             bvh_buf,
@@ -1158,7 +578,14 @@ impl GpuPathTracer {
             tri_count: scene.triangles.len() as u32,
             mat_count: scene.materials.len() as u32,
             light_count: scene.lights.len() as u32,
+            atlas: scene.texture_atlas.clone(),
+            _blas: blas,
+            _blas_vbuf: blas_vbuf,
+            _blas_ibuf: blas_ibuf,
+            tlas_pkg,
+            accel_stats,
         });
+        state.tables_dirty = true;
         Ok(())
     }
 
@@ -1168,19 +595,9 @@ impl GpuPathTracer {
             .state
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
-
-        match lut {
-            None => {
-                state.lut = create_disabled_lut(&state.device);
-            }
+        state.lut = match lut {
+            None => disabled_lut_meta(),
             Some(l) => {
-                let buf = state
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("rt-lut3d"),
-                        contents: cast_slice(&l.entries),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    });
                 let (mode, epsilon, max_linear, dmin, dmax) = match l.domain {
                     RtLutDomain::Linear { min, max } => (
                         1_u32,
@@ -1194,8 +611,8 @@ impl GpuPathTracer {
                         max_linear,
                     } => (2_u32, epsilon, max_linear, [0.0; 4], [1.0; 4]),
                 };
-                state.lut = UploadedLut3D {
-                    buf,
+                LutMeta {
+                    entries: l.entries.clone(),
                     size: l.size,
                     mode,
                     is_display_srgb: u32::from(l.is_display_srgb),
@@ -1203,9 +620,21 @@ impl GpuPathTracer {
                     max_linear,
                     domain_min: dmin,
                     domain_max: dmax,
-                };
+                }
             }
-        }
+        };
+        state.tables_dirty = true;
+        Ok(())
+    }
+
+    /// Uploads (or clears with `None`) an equirectangular HDRI environment map + 2D CDFs.
+    pub fn set_hdri_env(&mut self, hdri: Option<&GpuHdriEnvMap>) -> Result<(), GpuError> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
+        state.hdri = hdri.cloned();
+        state.tables_dirty = true;
         Ok(())
     }
 
@@ -1216,6 +645,17 @@ impl GpuPathTracer {
         env: &RtEnvironment,
         params: &RtRenderParams,
     ) -> Result<RtRenderOutput, GpuError> {
+        self.render_with_options(camera, env, &RtRenderOptions::from(*params))
+    }
+
+    /// Dispatches one path-tracing pass with extended exposure EV, white balance, and AOV options.
+    pub fn render_with_options(
+        &mut self,
+        camera: &RtCamera,
+        env: &RtEnvironment,
+        options: &RtRenderOptions,
+    ) -> Result<RtRenderOutput, GpuError> {
+        let params = &options.params;
         if params.width == 0
             || params.height == 0
             || params.samples_per_dispatch == 0
@@ -1226,10 +666,66 @@ impl GpuPathTracer {
             ));
         }
 
+        // On CPU/software adapters (e.g. DX12 WARP), split multi-sample dispatches into
+        // 1-sample command-buffer submissions so Windows WDDM 2s TDR never preempts the pass.
+        if self.device_type == wgpu::DeviceType::Cpu && params.samples_per_dispatch > 1 {
+            let total_spp = params.samples_per_dispatch;
+            let mut total_rays = 0_u64;
+            let t_all = Instant::now();
+            let mut last_out: Option<RtRenderOutput> = None;
+            for s in 0..total_spp {
+                let is_last = s + 1 == total_spp;
+                let sub_opt = RtRenderOptions {
+                    params: RtRenderParams {
+                        samples_per_dispatch: 1,
+                        sample_offset: params.sample_offset + s,
+                        reset_accum: params.reset_accum && s == 0,
+                        readback_hdr: params.readback_hdr && is_last,
+                        ..*params
+                    },
+                    output_aovs: options.output_aovs,
+                    ..*options
+                };
+                let sub = self.render_single_dispatch(camera, env, &sub_opt, is_last)?;
+                total_rays += sub.total_rays;
+                last_out = Some(sub);
+            }
+            let mut out = last_out.expect("total_spp > 1");
+            let elapsed_s = t_all.elapsed().as_secs_f64();
+            out.total_rays = total_rays;
+            out.wall_ms = elapsed_s * 1e3;
+            out.mrays_per_sec = (total_rays as f64 / 1e6) / elapsed_s.max(1e-9);
+            return Ok(out);
+        }
+
+        self.render_single_dispatch(camera, env, options, true)
+    }
+
+    fn render_single_dispatch(
+        &mut self,
+        camera: &RtCamera,
+        env: &RtEnvironment,
+        options: &RtRenderOptions,
+        readback_aovs: bool,
+    ) -> Result<RtRenderOutput, GpuError> {
+        let params = &options.params;
+
         let state = self
             .state
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
+
+        if state.tables_dirty {
+            let atlas_ref = state.uploaded_scene.as_ref().map(|s| &s.atlas);
+            state.packed_tables = pack_tables(
+                &state.device,
+                atlas_ref,
+                &state.lut,
+                state.hdri.as_ref(),
+            );
+            state.tables_dirty = false;
+        }
+
         let scene = state
             .uploaded_scene
             .as_ref()
@@ -1238,17 +734,21 @@ impl GpuPathTracer {
         let px_count = (params.width as usize)
             .checked_mul(params.height as usize)
             .ok_or_else(|| GpuError::InvalidInput("framebuffer size overflow".to_owned()))?;
-        let hdr_bytes = (px_count * 16) as u64;
+        let accum_slots = if options.output_aovs { 3 } else { 1 };
+        let accum_bytes = (px_count * accum_slots * 16) as u64;
         let rgba8_bytes = (px_count * 4) as u64;
 
-        let need_alloc = state
-            .targets
-            .as_ref()
-            .is_none_or(|t| t.width != params.width || t.height != params.height);
+        let need_alloc = state.targets.as_ref().is_none_or(|t| {
+            t.width != params.width
+                || t.height != params.height
+                || (options.output_aovs && !t.aov_enabled)
+        });
         if need_alloc {
+            let alloc_slots = if options.output_aovs { 3 } else { 1 };
+            let alloc_bytes = (px_count * alloc_slots * 16) as u64;
             let accum_buf = state.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rt-accum-hdr"),
-                size: hdr_bytes,
+                label: Some("rt-accum-buffers"),
+                size: alloc_bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
@@ -1266,13 +766,14 @@ impl GpuPathTracer {
             });
             let hdr_readback = state.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rt-hdr-readback"),
-                size: hdr_bytes,
+                size: alloc_bytes,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             state.targets = Some(FrameTargets {
                 width: params.width,
                 height: params.height,
+                aov_enabled: options.output_aovs,
                 accum_buf,
                 rgba8_buf,
                 rgba8_readback,
@@ -1281,57 +782,113 @@ impl GpuPathTracer {
         }
         let targets = state.targets.as_ref().expect("targets initialized");
 
-        let uniforms = build_uniforms(camera, env, params, scene, &state.lut);
+        let uniforms = build_uniforms(camera, env, options, scene, &state.lut, &state.packed_tables);
         state
             .queue
             .write_buffer(&state.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
         state.queue.write_buffer(&state.stats_buf, 0, &[0_u8; 4]);
 
-        let bg = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt-bg"),
-            layout: &state.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: state.uniforms_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: scene.bvh_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: scene.tris_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: scene.mats_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: scene.lights_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: state.lut.buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: targets.accum_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: targets.rgba8_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: state.stats_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let use_hw = self.active_rt_backend == RayTracingBackend::HardwareRayQuery
+            && state.hw_pipeline.is_some()
+            && scene.tlas_pkg.is_some();
+
+        let (pipeline, bg) = if use_hw {
+            let hbgl = state.hw_bgl.as_ref().unwrap();
+            let hpipe = state.hw_pipeline.as_ref().unwrap();
+            let tlas_pkg = scene.tlas_pkg.as_ref().unwrap();
+            let bg = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rt-hw-bg"),
+                layout: hbgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: state.uniforms_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: tlas_pkg.as_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: scene.tris_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: scene.mats_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: scene.lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: state.packed_tables.buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: targets.accum_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: targets.rgba8_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: state.stats_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            (hpipe, bg)
+        } else {
+            let bg = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rt-bvh-bg"),
+                layout: &state.bvh_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: state.uniforms_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: scene.bvh_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: scene.tris_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: scene.mats_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: scene.lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: state.packed_tables.buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: targets.accum_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: targets.rgba8_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: state.stats_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            (&state.bvh_pipeline, bg)
+        };
 
         let wg_x = params.width.div_ceil(8);
         let wg_y = params.height.div_ceil(8);
+        let want_aovs_now = options.output_aovs && readback_aovs;
+        let need_accum_readback = params.readback_hdr || want_aovs_now;
 
         let t0 = Instant::now();
         let mut encoder = state
@@ -1344,14 +901,14 @@ impl GpuPathTracer {
                 label: Some("rt-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&state.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
         encoder.copy_buffer_to_buffer(&targets.rgba8_buf, 0, &targets.rgba8_readback, 0, rgba8_bytes);
         encoder.copy_buffer_to_buffer(&state.stats_buf, 0, &state.stats_readback, 0, 4);
-        if params.readback_hdr {
-            encoder.copy_buffer_to_buffer(&targets.accum_buf, 0, &targets.hdr_readback, 0, hdr_bytes);
+        if need_accum_readback {
+            encoder.copy_buffer_to_buffer(&targets.accum_buf, 0, &targets.hdr_readback, 0, accum_bytes);
         }
         state.queue.submit(Some(encoder.finish()));
 
@@ -1362,35 +919,79 @@ impl GpuPathTracer {
         let wall_ms = elapsed_s * 1e3;
         let mrays_per_sec = (total_rays as f64 / 1e6) / elapsed_s.max(1e-9);
 
-        let (total_samples, hdr_rgba32f) = if params.readback_hdr {
-            let hdr_raw = map_read(&state.device, &targets.hdr_readback, hdr_bytes as usize)?;
-            let accum_slice: &[[f32; 4]] = cast_slice(&hdr_raw);
-            let total_s = accum_slice
-                .first()
-                .map_or(params.samples_per_dispatch, |v| v[3].round() as u32);
-            let hdr: Vec<[f32; 4]> = accum_slice
-                .iter()
-                .map(|v| {
-                    let inv = 1.0 / v[3].max(1.0);
-                    [
-                        v[0] * inv * params.exposure_scale,
-                        v[1] * inv * params.exposure_scale,
-                        v[2] * inv * params.exposure_scale,
-                        1.0,
-                    ]
-                })
-                .collect();
-            (total_s, Some(hdr))
-        } else {
-            (
-                if params.reset_accum {
-                    params.samples_per_dispatch
+        let eff_exposure = params.exposure_scale * options.exposure_ev.exp2();
+        let wb = white_balance_rgb(options.white_balance_temp_k, options.white_balance_tint);
+
+        let (total_samples, hdr_rgba32f, albedo_aov, normal_aov, depth_aov) =
+            if need_accum_readback {
+                let raw = map_read(&state.device, &targets.hdr_readback, accum_bytes as usize)?;
+                let slice: &[[f32; 4]] = cast_slice(&raw);
+                let total_s = slice[..px_count]
+                    .first()
+                    .map_or(params.samples_per_dispatch, |v| v[3].round() as u32);
+                let hdr = if params.readback_hdr {
+                    Some(
+                        slice[..px_count]
+                            .iter()
+                            .map(|v| {
+                                let inv = 1.0 / v[3].max(1.0);
+                                [
+                                    v[0] * inv * eff_exposure * wb[0],
+                                    v[1] * inv * eff_exposure * wb[1],
+                                    v[2] * inv * eff_exposure * wb[2],
+                                    1.0,
+                                ]
+                            })
+                            .collect(),
+                    )
                 } else {
-                    params.sample_offset + params.samples_per_dispatch
-                },
-                None,
-            )
-        };
+                    None
+                };
+
+                let (alb, norm, depth) = if want_aovs_now {
+                    let alb_slice = &slice[px_count..2 * px_count];
+                    let nd_slice = &slice[2 * px_count..3 * px_count];
+                    let mut a_out = Vec::with_capacity(px_count);
+                    let mut n_out = Vec::with_capacity(px_count);
+                    let mut d_out = Vec::with_capacity(px_count);
+                    for i in 0..px_count {
+                        let ts = slice[i][3].max(1.0);
+                        let inv_s = 1.0 / ts;
+                        a_out.push([
+                            alb_slice[i][0] * inv_s,
+                            alb_slice[i][1] * inv_s,
+                            alb_slice[i][2] * inv_s,
+                            1.0,
+                        ]);
+                        let hits = alb_slice[i][3];
+                        if hits > 0.5 {
+                            let n = normalize3([nd_slice[i][0], nd_slice[i][1], nd_slice[i][2]]);
+                            n_out.push([n[0], n[1], n[2], (hits * inv_s).clamp(0.0, 1.0)]);
+                            d_out.push(nd_slice[i][3] / hits);
+                        } else {
+                            n_out.push([0.0, 0.0, 0.0, 0.0]);
+                            d_out.push(0.0);
+                        }
+                    }
+                    (Some(a_out), Some(n_out), Some(d_out))
+                } else {
+                    (None, None, None)
+                };
+
+                (total_s, hdr, alb, norm, depth)
+            } else {
+                (
+                    if params.reset_accum {
+                        params.samples_per_dispatch
+                    } else {
+                        params.sample_offset + params.samples_per_dispatch
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
 
         Ok(RtRenderOutput {
             width: params.width,
@@ -1401,19 +1002,21 @@ impl GpuPathTracer {
             mrays_per_sec,
             display_rgba8,
             hdr_rgba32f,
+            albedo_aov,
+            normal_aov,
+            depth_aov,
+            active_backend: if use_hw {
+                RayTracingBackend::HardwareRayQuery
+            } else {
+                RayTracingBackend::ComputeBvh
+            },
         })
     }
 }
 
-fn create_disabled_lut(device: &wgpu::Device) -> UploadedLut3D {
-    let dummy: [[f32; 4]; 1] = [[0.0, 0.0, 0.0, 1.0]];
-    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("rt-lut3d-disabled"),
-        contents: cast_slice(&dummy),
-        usage: wgpu::BufferUsages::STORAGE,
-    });
-    UploadedLut3D {
-        buf,
+fn disabled_lut_meta() -> LutMeta {
+    LutMeta {
+        entries: vec![[0.0, 0.0, 0.0, 1.0]],
         size: 1,
         mode: 0,
         is_display_srgb: 0,
@@ -1424,16 +1027,112 @@ fn create_disabled_lut(device: &wgpu::Device) -> UploadedLut3D {
     }
 }
 
+fn pack_tables(
+    device: &wgpu::Device,
+    atlas: Option<&GpuTextureAtlas>,
+    lut: &LutMeta,
+    hdri: Option<&GpuHdriEnvMap>,
+) -> PackedTables {
+    let mut table: Vec<[f32; 4]> = Vec::new();
+    let lut_vec4_off = table.len() as u32;
+    table.extend_from_slice(&lut.entries);
+
+    let mut metas = atlas.map_or_else(Vec::new, |a| a.metas.clone());
+    let mut texels = atlas.map_or_else(Vec::new, |a| a.texels.clone());
+    let mut hdri_tex_id = INVALID_ID;
+    let mut hdri_w = 1_u32;
+    let mut hdri_h = 1_u32;
+    let mut hdri_total_weight = 0.0_f32;
+
+    if let Some(h) = hdri {
+        hdri_tex_id = metas.len() as u32;
+        hdri_w = h.width;
+        hdri_h = h.height;
+        hdri_total_weight = h.total_weight;
+        let mut mip_offsets = [0_u32; 16];
+        mip_offsets[0] = texels.len() as u32;
+        texels.extend_from_slice(&h.pixels);
+        metas.push(crate::rt_types::GpuTextureMeta {
+            width: h.width,
+            height: h.height,
+            mip_count: 1,
+            filter: GpuTextureFilter::Bilinear as u32,
+            address_u: GpuAddressMode::Repeat as u32,
+            address_v: GpuAddressMode::Clamp as u32,
+            flags: 0,
+            _pad: 0,
+            mip_offsets,
+        });
+    }
+
+    let tex_count = metas.len() as u32;
+    let tex_meta_vec4_off = table.len() as u32;
+    for m in &metas {
+        table.extend_from_slice(&m.to_vec4s());
+    }
+
+    let texel_vec4_off = table.len() as u32;
+    table.extend_from_slice(&texels);
+
+    let hdri_marginal_vec4_off = table.len() as u32;
+    if let Some(h) = hdri {
+        push_f32_packed_vec4(&mut table, &h.marginal_cdf);
+    }
+    let hdri_cond_vec4_off = table.len() as u32;
+    if let Some(h) = hdri {
+        push_f32_packed_vec4(&mut table, &h.conditional_cdf);
+    }
+    if table.is_empty() {
+        table.push([0.0; 4]);
+    }
+
+    let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("rt-atlas-and-tables"),
+        contents: cast_slice(&table),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+
+    PackedTables {
+        buf,
+        tex_count,
+        tex_meta_vec4_off,
+        texel_vec4_off,
+        lut_vec4_off,
+        hdri_tex_id,
+        hdri_w,
+        hdri_h,
+        hdri_marginal_vec4_off,
+        hdri_cond_vec4_off,
+        hdri_total_weight,
+    }
+}
+
+fn push_f32_packed_vec4(dst: &mut Vec<[f32; 4]>, src: &[f32]) {
+    for chunk in src.chunks(4) {
+        let mut v = [0.0_f32; 4];
+        for (i, &val) in chunk.iter().enumerate() {
+            v[i] = val;
+        }
+        dst.push(v);
+    }
+}
+
 fn build_uniforms(
     cam: &RtCamera,
     env: &RtEnvironment,
-    params: &RtRenderParams,
+    options: &RtRenderOptions,
     scene: &UploadedRtScene,
-    lut: &UploadedLut3D,
+    lut: &LutMeta,
+    tables: &PackedTables,
 ) -> RtUniforms {
+    let params = &options.params;
     let aspect = (params.width as f32) / (params.height as f32);
     let sun_dir = normalize3(env.sun_dir);
     let sun_cos = env.sun_half_angle_rad.clamp(1e-4, 0.5).cos();
+    let eff_exposure = params.exposure_scale * options.exposure_ev.exp2();
+    let wb = white_balance_rgb(options.white_balance_temp_k, options.white_balance_tint);
+    let hdri_active = env.hdri_enabled && tables.hdri_tex_id != INVALID_ID && env.hdri_intensity > 0.0;
+
     RtUniforms {
         cam_origin: [cam.origin[0], cam.origin[1], cam.origin[2], cam.fov_y_rad],
         cam_forward: [
@@ -1461,7 +1160,14 @@ fn build_uniforms(
             env.sun_radiance[0],
             env.sun_radiance[1],
             env.sun_radiance[2],
-            params.exposure_scale,
+            eff_exposure,
+        ],
+        wb_params: [wb[0], wb[1], wb[2], env.hdri_rotation_rad],
+        hdri_fparams: [
+            if hdri_active { env.hdri_intensity } else { 0.0 },
+            tables.hdri_total_weight,
+            0.0,
+            0.0,
         ],
         img_params: [
             params.width,
@@ -1481,33 +1187,69 @@ fn build_uniforms(
             scene.mat_count,
             scene.light_count,
         ],
-        lut_params: [lut.size, lut.mode, lut.is_display_srgb, 0],
+        lut_params: [
+            lut.size,
+            lut.mode,
+            lut.is_display_srgb,
+            u32::from(options.output_aovs),
+        ],
         lut_shaper: [lut.epsilon, lut.max_linear, 0.0, 0.0],
         lut_domain_min: lut.domain_min,
         lut_domain_max: lut.domain_max,
+        atlas_offsets: [
+            tables.tex_count,
+            tables.tex_meta_vec4_off,
+            tables.texel_vec4_off,
+            tables.lut_vec4_off,
+        ],
+        hdri_params: [
+            if hdri_active { tables.hdri_tex_id } else { INVALID_ID },
+            tables.hdri_w,
+            tables.hdri_h,
+            tables.hdri_marginal_vec4_off,
+        ],
+        hdri_params2: [tables.hdri_cond_vec4_off, 0, 0, 0],
     }
 }
 
-fn map_read(device: &wgpu::Device, buf: &wgpu::Buffer, len: usize) -> Result<Vec<u8>, GpuError> {
-    let slice = buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    device.poll(wgpu::Maintain::Wait);
-    let map_res = rx
-        .recv()
-        .map_err(|e| GpuError::BufferMap(format!("channel recv failed: {e}")))?;
-    map_res.map_err(|e| GpuError::BufferMap(e.to_string()))?;
-    let data = slice.get_mapped_range();
-    let out = data[..len].to_vec();
-    drop(data);
-    buf.unmap();
-    Ok(out)
+/// Builds a canonical Cornell-box + PBR test scene with diffuse walls, emissive ceiling light,
+/// brushed metal sphere, and glass dielectric sphere.
+#[must_use]
+pub fn cornell_pbr_test_scene() -> (RtScene, RtCamera, RtEnvironment) {
+    let mut scene = RtScene::new();
+    let white = scene.add_material(GpuRtMaterial::diffuse([0.73, 0.73, 0.73]));
+    let red = scene.add_material(GpuRtMaterial::diffuse([0.65, 0.08, 0.08]));
+    let green = scene.add_material(GpuRtMaterial::diffuse([0.12, 0.55, 0.14]));
+    let gold_metal =
+        scene.add_material(GpuRtMaterial::metallic_roughness([0.95, 0.76, 0.34], 1.0, 0.16));
+    let glass = scene.add_material(GpuRtMaterial::dielectric([0.97, 0.99, 1.0], 1.5));
+    let light = scene.add_material(GpuRtMaterial::emissive([16.0, 14.5, 12.0]));
+
+    scene.add_quad([-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0], white);
+    scene.add_quad([-1.0, 2.0, -1.0], [1.0, 2.0, -1.0], [1.0, 2.0, 1.0], [-1.0, 2.0, 1.0], white);
+    scene.add_quad([-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 2.0, -1.0], [-1.0, 2.0, -1.0], white);
+    scene.add_quad([-1.0, 0.0, 1.0], [-1.0, 0.0, -1.0], [-1.0, 2.0, -1.0], [-1.0, 2.0, 1.0], red);
+    scene.add_quad([1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [1.0, 2.0, 1.0], [1.0, 2.0, -1.0], green);
+    scene.add_quad([-0.35, 1.99, -0.35], [0.35, 1.99, -0.35], [0.35, 1.99, 0.35], [-0.35, 1.99, 0.35], light);
+
+    scene.add_box([-0.68, 0.0, -0.58], [-0.12, 0.55, -0.02], white);
+    scene.add_uv_sphere([-0.40, 0.90, -0.30], 0.35, 16, 24, gold_metal);
+    scene.add_uv_sphere([0.42, 0.36, 0.12], 0.36, 16, 24, glass);
+
+    let cam = RtCamera::look_at(
+        [0.0, 1.0, 2.85],
+        [0.0, 0.95, 0.0],
+        [0.0, 1.0, 0.0],
+        42.0_f32.to_radians(),
+        0.0,
+        2.85,
+    );
+    let env = RtEnvironment::default();
+    (scene, cam, env)
 }
 
 // ============================================================================
-// Deterministic CPU Reference Path-Tracer (exact mirror of shaders/compute_rt.wgsl)
+// Deterministic CPU Reference Path-Tracer (exact mirror of WGSL shaders)
 // ============================================================================
 
 #[inline]
@@ -1599,7 +1341,50 @@ fn intersect_tri_cpu(
     }
 }
 
-fn trace_closest_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], rays: &mut u64) -> CpuHit {
+fn tex_lod_cpu(atlas: &GpuTextureAtlas, tex_id: u32, cone_radius: f32, n_dot_v: f32) -> f32 {
+    if let Some(desc) = atlas.desc(tex_id) {
+        let dim = desc.width.max(desc.height) as f32;
+        (cone_radius * dim / n_dot_v.abs().max(0.15)).max(1.0).log2().max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn hit_is_opaque_cpu(
+    scene: &RtScene,
+    tri_idx: usize,
+    u: f32,
+    v: f32,
+    cone_radius: f32,
+    rng: &mut u32,
+) -> bool {
+    let tri = &scene.triangles[tri_idx];
+    let mat = &scene.materials[tri.material_id as usize];
+    if mat.opacity_tex == INVALID_ID && mat.opacity >= 0.999 {
+        return true;
+    }
+    let w = 1.0 - u - v;
+    let uv = [
+        (tri.uv0[0] * w + tri.uv1[0] * u + tri.uv2[0] * v) * mat.uv_scale[0] + mat.uv_offset[0],
+        (tri.uv0[1] * w + tri.uv1[1] * u + tri.uv2[1] * v) * mat.uv_scale[1] + mat.uv_offset[1],
+    ];
+    let mut alpha = mat.opacity;
+    if mat.opacity_tex != INVALID_ID {
+        let lod = tex_lod_cpu(&scene.texture_atlas, mat.opacity_tex, cone_radius, 1.0);
+        let s = scene.texture_atlas.sample_rgba(mat.opacity_tex, uv, lod);
+        let use_w = (mat.flags & MAT_FLAG_OPACITY_FROM_ALPHA) != 0 || mat.opacity_tex == mat.albedo_tex;
+        alpha *= if use_w { s[3] } else { s[0] };
+    }
+    if (mat.flags & MAT_FLAG_ALPHA_STOCHASTIC) != 0 {
+        return rand_f32_cpu(rng) <= alpha;
+    }
+    if mat.alpha_cutoff > 0.0 {
+        return alpha >= mat.alpha_cutoff;
+    }
+    alpha >= 0.999 || rand_f32_cpu(rng) <= alpha
+}
+
+fn trace_closest_raw_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], rays: &mut u64) -> CpuHit {
     *rays += 1;
     let mut best = CpuHit {
         hit: false,
@@ -1650,18 +1435,48 @@ fn trace_closest_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], rays: &mut 
     best
 }
 
-fn trace_occluded_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], t_max: f32, rays: &mut u64) -> bool {
+fn trace_closest_cpu(
+    scene: &RtScene,
+    orig: [f32; 3],
+    dir: [f32; 3],
+    cone_radius: f32,
+    rng: &mut u32,
+    rays: &mut u64,
+) -> CpuHit {
+    let mut cur_orig = orig;
+    for _ in 0..16 {
+        let mut h = trace_closest_raw_cpu(scene, cur_orig, dir, rays);
+        if !h.hit {
+            return h;
+        }
+        if hit_is_opaque_cpu(scene, h.tri_idx, h.u, h.v, cone_radius, rng) {
+            let world_hit = add3(cur_orig, mul3_s(dir, h.t));
+            h.t = len3(sub3(world_hit, orig));
+            return h;
+        }
+        cur_orig = add3(cur_orig, mul3_s(dir, h.t + EPS_HIT));
+    }
+    CpuHit {
+        hit: false,
+        t: T_MAX_INF,
+        u: 0.0,
+        v: 0.0,
+        tri_idx: 0,
+    }
+}
+
+fn trace_occluded_raw_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], t_max: f32, rays: &mut u64) -> CpuHit {
     *rays += 1;
+    let mut best = CpuHit { hit: false, t: t_max, u: 0.0, v: 0.0, tri_idx: 0 };
     if scene.bvh_nodes.is_empty() {
-        return false;
+        return best;
     }
     let inv_dir = safe_inv_dir_cpu(dir);
     if intersect_aabb_cpu(orig, inv_dir, scene.bvh_nodes[0].aabb_min, scene.bvh_nodes[0].aabb_max, t_max) < 0.0 {
-        return false;
+        return best;
     }
     let mut stack = [0_usize; 64];
     let mut sp = 1_usize;
-    let mut tmp = CpuHit { hit: false, t: t_max, u: 0.0, v: 0.0, tri_idx: 0 };
     while sp > 0 {
         sp -= 1;
         let idx = stack[sp];
@@ -1669,23 +1484,54 @@ fn trace_occluded_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], t_max: f32
         if node.tri_count > 0 {
             let first = node.right_or_first as usize;
             for i in 0..(node.tri_count as usize) {
-                intersect_tri_cpu(&scene.triangles, orig, dir, t_max, first + i, &mut tmp);
-                if tmp.hit {
-                    return true;
+                intersect_tri_cpu(&scene.triangles, orig, dir, best.t, first + i, &mut best);
+                if best.hit {
+                    let mat = &scene.materials[scene.triangles[best.tri_idx].material_id as usize];
+                    if mat.opacity_tex == INVALID_ID && mat.opacity >= 0.999 {
+                        return best;
+                    }
                 }
             }
         } else {
             let l = idx + 1;
             let r = node.right_or_first as usize;
-            if intersect_aabb_cpu(orig, inv_dir, scene.bvh_nodes[l].aabb_min, scene.bvh_nodes[l].aabb_max, t_max) >= 0.0 && sp < 64 {
+            if intersect_aabb_cpu(orig, inv_dir, scene.bvh_nodes[l].aabb_min, scene.bvh_nodes[l].aabb_max, best.t) >= 0.0 && sp < 64 {
                 stack[sp] = l;
                 sp += 1;
             }
-            if intersect_aabb_cpu(orig, inv_dir, scene.bvh_nodes[r].aabb_min, scene.bvh_nodes[r].aabb_max, t_max) >= 0.0 && sp < 64 {
+            if intersect_aabb_cpu(orig, inv_dir, scene.bvh_nodes[r].aabb_min, scene.bvh_nodes[r].aabb_max, best.t) >= 0.0 && sp < 64 {
                 stack[sp] = r;
                 sp += 1;
             }
         }
+    }
+    best
+}
+
+fn trace_occluded_cpu(
+    scene: &RtScene,
+    orig: [f32; 3],
+    dir: [f32; 3],
+    t_max: f32,
+    rng: &mut u32,
+    rays: &mut u64,
+) -> bool {
+    let mut cur_orig = orig;
+    let mut rem_t = t_max;
+    for _ in 0..16 {
+        if rem_t <= EPS_HIT {
+            return false;
+        }
+        let h = trace_occluded_raw_cpu(scene, cur_orig, dir, rem_t, rays);
+        if !h.hit {
+            return false;
+        }
+        if hit_is_opaque_cpu(scene, h.tri_idx, h.u, h.v, 0.02, rng) {
+            return true;
+        }
+        let adv = h.t + EPS_HIT;
+        cur_orig = add3(cur_orig, mul3_s(dir, adv));
+        rem_t -= adv;
     }
     false
 }
@@ -1725,6 +1571,14 @@ fn sample_cosine_hemisphere_cpu(n: [f32; 3], u1: f32, u2: f32) -> [f32; 3] {
     mul_onb_cpu(build_onb_cpu(n), [d[0], d[1], z])
 }
 
+fn sample_ggx_half_cpu(n: [f32; 3], alpha: f32, u1: f32, u2: f32) -> [f32; 3] {
+    let phi = 2.0 * PI * u1;
+    let a2 = alpha * alpha;
+    let cos_t = ((1.0 - u2) / (1.0 + (a2 - 1.0) * u2).max(1e-8)).max(0.0).sqrt();
+    let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+    mul_onb_cpu(build_onb_cpu(n), [phi.cos() * sin_t, phi.sin() * sin_t, cos_t])
+}
+
 fn power_heuristic_cpu(a: f32, b: f32) -> f32 {
     let a2 = a * a;
     let d = a2 + b * b;
@@ -1753,42 +1607,395 @@ fn ggx_g1_cpu(n_dot_x: f32, alpha: f32) -> f32 {
     (2.0 * n_dot_x) / denom.max(1e-8)
 }
 
-fn eval_brdf_pdf_cpu(mat: &GpuRtMaterial, n: [f32; 3], wo: [f32; 3], wi: [f32; 3]) -> ([f32; 3], f32) {
+struct CpuSurfaceMat {
+    base_color: [f32; 3],
+    emission: [f32; 3],
+    roughness: f32,
+    metallic: f32,
+    ior: f32,
+    ao: f32,
+    material_type: u32,
+    subsurface_color: [f32; 3],
+    subsurface_weight: f32,
+    subsurface_radius: [f32; 3],
+    anisotropy: f32,
+    sheen_color: [f32; 3],
+    sheen_roughness: f32,
+    coat_weight: f32,
+    coat_roughness: f32,
+    specular_lobe_mix: f32,
+    transmission: f32,
+    hair_shift: f32,
+    hair_azimuthal_roughness: f32,
+    tangent: [f32; 3],
+    bitangent: [f32; 3],
+    is_iris: bool,
+}
+
+fn build_surface_mat_cpu(
+    scene: &RtScene,
+    tri: &GpuRtTriangle,
+    mat: &GpuRtMaterial,
+    u: f32,
+    v: f32,
+    cone_radius: f32,
+    ray_dir: [f32; 3],
+) -> (CpuSurfaceMat, [f32; 3]) {
+    let w = 1.0 - u - v;
+    let interp_n = normalize3(add3(
+        mul3_s(tri.n0, w),
+        add3(mul3_s(tri.n1, u), mul3_s(tri.n2, v)),
+    ));
+    let n_base = if dot3(interp_n, ray_dir) < 0.0 {
+        interp_n
+    } else {
+        mul3_s(interp_n, -1.0)
+    };
+    let interp_t = add3(mul3_s(tri.t0, w), add3(mul3_s(tri.t1, u), mul3_s(tri.t2, v)));
+    let mut t = sub3(interp_t, mul3_s(n_base, dot3(n_base, interp_t)));
+    if dot3(t, t) < 1e-8 {
+        let up = if n_base[2].abs() < 0.999 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        t = normalize3(cross3(up, n_base));
+    } else {
+        t = normalize3(t);
+    }
+    let b = mul3_s(normalize3(cross3(n_base, t)), tri.tangent_sign);
+    let uv = [
+        (tri.uv0[0] * w + tri.uv1[0] * u + tri.uv2[0] * v) * mat.uv_scale[0] + mat.uv_offset[0],
+        (tri.uv0[1] * w + tri.uv1[1] * u + tri.uv2[1] * v) * mat.uv_scale[1] + mat.uv_offset[1],
+    ];
+    let n_dot_v = dot3(n_base, ray_dir).abs();
+    let atlas = &scene.texture_atlas;
+
+    let mut n = n_base;
+    if mat.normal_tex != INVALID_ID {
+        let lod = tex_lod_cpu(atlas, mat.normal_tex, cone_radius, n_dot_v);
+        let nm = atlas.sample_rgba(mat.normal_tex, uv, lod);
+        let ts = normalize3([
+            (nm[0] * 2.0 - 1.0) * mat.normal_strength,
+            (nm[1] * 2.0 - 1.0) * mat.normal_strength,
+            (nm[2] * 2.0 - 1.0).max(0.02),
+        ]);
+        n = normalize3(add3(
+            mul3_s(t, ts[0]),
+            add3(mul3_s(b, ts[1]), mul3_s(n_base, ts[2])),
+        ));
+    }
+    if mat.height_tex != INVALID_ID && mat.bump_scale.abs() > 1e-6 {
+        let desc = atlas.desc(mat.height_tex).copied().unwrap_or_default();
+        let hw = desc.width.max(1) as f32;
+        let hh = desc.height.max(1) as f32;
+        let lod = tex_lod_cpu(atlas, mat.height_tex, cone_radius, n_dot_v);
+        let h0 = atlas.sample_rgba(mat.height_tex, uv, lod)[0];
+        let hu = atlas.sample_rgba(mat.height_tex, [uv[0] + 1.0 / hw, uv[1]], lod)[0];
+        let hv = atlas.sample_rgba(mat.height_tex, [uv[0], uv[1] + 1.0 / hh], lod)[0];
+        let du = (hu - h0) * mat.bump_scale * 8.0;
+        let dv = (hv - h0) * mat.bump_scale * 8.0;
+        n = normalize3(sub3(sub3(n, mul3_s(t, du)), mul3_s(b, dv)));
+    }
+
+    let mut t_o = sub3(t, mul3_s(n, dot3(n, t)));
+    if dot3(t_o, t_o) < 1e-8 {
+        let up = if n[2].abs() < 0.999 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        t_o = normalize3(cross3(up, n));
+    } else {
+        t_o = normalize3(t_o);
+    }
+    let b_o = mul3_s(normalize3(cross3(n, t_o)), tri.tangent_sign);
+
+    let mut base_color = mat.base_color;
+    let mut is_iris = false;
+    if mat.material_type == MAT_EYE {
+        let dx = uv[0] - 0.5;
+        let dy = uv[1] - 0.5;
+        let r_outer = (dx * dx + dy * dy).sqrt();
+        if r_outer < mat.eye_iris_radius {
+            is_iris = true;
+            let eta = 1.0 / mat.ior.max(1.01);
+            let refr = refract3(ray_dir, n, eta);
+            let uv_s = [
+                uv[0] + dot3(refr, t_o) * mat.transmission,
+                uv[1] + dot3(refr, b_o) * mat.transmission,
+            ];
+            let r_in = ((uv_s[0] - 0.5).powi(2) + (uv_s[1] - 0.5).powi(2)).sqrt();
+            if r_in < mat.eye_pupil_radius {
+                base_color = [0.015, 0.015, 0.018];
+            } else if mat.albedo_tex != INVALID_ID {
+                let lod = tex_lod_cpu(atlas, mat.albedo_tex, cone_radius, n_dot_v);
+                let s = atlas.sample_rgba(mat.albedo_tex, uv_s, lod);
+                base_color = mul3_c(base_color, [s[0], s[1], s[2]]);
+            }
+            let edge0 = mat.eye_iris_radius * 0.85;
+            let edge1 = mat.eye_iris_radius;
+            let t_lim = ((r_outer - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+            let smooth = t_lim * t_lim * (3.0 - 2.0 * t_lim);
+            base_color = mul3_s(base_color, 1.0 - 0.55 * smooth);
+        } else if mat.albedo_tex != INVALID_ID {
+            let lod = tex_lod_cpu(atlas, mat.albedo_tex, cone_radius, n_dot_v);
+            let s = atlas.sample_rgba(mat.albedo_tex, uv, lod);
+            base_color = mul3_c(base_color, [s[0], s[1], s[2]]);
+        }
+    } else if mat.albedo_tex != INVALID_ID {
+        let lod = tex_lod_cpu(atlas, mat.albedo_tex, cone_radius, n_dot_v);
+        let s = atlas.sample_rgba(mat.albedo_tex, uv, lod);
+        base_color = mul3_c(base_color, [s[0], s[1], s[2]]);
+    }
+
+    let mut rough = mat.roughness;
+    if mat.roughness_tex != INVALID_ID {
+        let lod = tex_lod_cpu(atlas, mat.roughness_tex, cone_radius, n_dot_v);
+        let s = atlas.sample_rgba(mat.roughness_tex, uv, lod);
+        rough *= if (mat.flags & MAT_FLAG_ORM_PACKED) != 0 { s[1] } else { s[0] };
+    }
+    let mut metallic = mat.metallic;
+    if mat.metallic_tex != INVALID_ID {
+        let lod = tex_lod_cpu(atlas, mat.metallic_tex, cone_radius, n_dot_v);
+        let s = atlas.sample_rgba(mat.metallic_tex, uv, lod);
+        metallic *= if (mat.flags & MAT_FLAG_ORM_PACKED) != 0 { s[2] } else { s[0] };
+    }
+    let mut ao = 1.0;
+    if mat.ao_tex != INVALID_ID {
+        let lod = tex_lod_cpu(atlas, mat.ao_tex, cone_radius, n_dot_v);
+        let s = atlas.sample_rgba(mat.ao_tex, uv, lod)[0];
+        ao = 1.0 + (s - 1.0) * mat.ao_strength.clamp(0.0, 1.0);
+    }
+    let mut emission = mat.emission;
+    if mat.emissive_tex != INVALID_ID {
+        let lod = tex_lod_cpu(atlas, mat.emissive_tex, cone_radius, n_dot_v);
+        let s = atlas.sample_rgba(mat.emissive_tex, uv, lod);
+        emission = mul3_c(emission, [s[0], s[1], s[2]]);
+    }
+
+    (
+        CpuSurfaceMat {
+            base_color,
+            emission,
+            roughness: rough,
+            metallic,
+            ior: mat.ior,
+            ao,
+            material_type: mat.material_type,
+            subsurface_color: mat.subsurface_color,
+            subsurface_weight: mat.subsurface_weight,
+            subsurface_radius: mat.subsurface_radius,
+            anisotropy: mat.anisotropy,
+            sheen_color: mat.sheen_color,
+            sheen_roughness: mat.sheen_roughness,
+            coat_weight: mat.coat_weight,
+            coat_roughness: mat.coat_roughness,
+            specular_lobe_mix: mat.specular_lobe_mix,
+            transmission: mat.transmission,
+            hair_shift: mat.hair_shift,
+            hair_azimuthal_roughness: mat.hair_azimuthal_roughness,
+            tangent: t_o,
+            bitangent: b_o,
+            is_iris,
+        },
+        n,
+    )
+}
+
+fn eval_brdf_pdf_cpu(sm: &CpuSurfaceMat, n: [f32; 3], wo: [f32; 3], wi: [f32; 3]) -> ([f32; 3], f32) {
     let n_dot_l = dot3(n, wi);
     let n_dot_v = dot3(n, wo);
+
+    if sm.material_type == MAT_HAIR {
+        let t_strand = sm.tangent;
+        let sin_ti = dot3(wi, t_strand).clamp(-0.999, 0.999);
+        let sin_to = dot3(wo, t_strand).clamp(-0.999, 0.999);
+        let theta_i = sin_ti.asin();
+        let theta_o = sin_to.asin();
+        let theta_h = 0.5 * (theta_i + theta_o);
+        let theta_d = 0.5 * (theta_o - theta_i);
+        let cos_td = theta_d.cos().max(0.08);
+        let wi_p = sub3(wi, mul3_s(t_strand, sin_ti));
+        let wo_p = sub3(wo, mul3_s(t_strand, sin_to));
+        let lwi = len3(wi_p);
+        let lwo = len3(wo_p);
+        let cos_phi = if lwi > 1e-5 && lwo > 1e-5 {
+            dot3(mul3_s(wi_p, 1.0 / lwi), mul3_s(wo_p, 1.0 / lwo)).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let beta_r = sm.roughness.clamp(0.04, 0.65);
+        let gauss = |x: f32, b: f32| {
+            let bb = b.max(0.03);
+            (-(x * x) / (2.0 * bb * bb)).exp() / ((2.0 * PI).sqrt() * bb)
+        };
+        let m_r = gauss(theta_h - sm.hair_shift, beta_r);
+        let m_trt = gauss(theta_h + 1.5 * sm.hair_shift, beta_r * 2.0);
+        let m_tt = gauss(theta_h + 0.5 * sm.hair_shift, beta_r * 0.55);
+        let f_r = fresnel_schlick_cpu(cos_td, [0.046; 3])[0];
+        let n_r = 0.25 * (0.5 + 0.5 * cos_phi).max(0.0).sqrt();
+        let az_var = (2.0 * sm.hair_azimuthal_roughness * sm.hair_azimuthal_roughness).max(0.03);
+        let n_trt = (-((cos_phi - 1.0).powi(2)) / az_var).exp() * 0.45 + 0.12;
+        let n_tt = (-((cos_phi + 1.0).powi(2)) / az_var).exp() * 0.55;
+        let r_lobe = [m_r * f_r * n_r; 3];
+        let trt_lobe = mul3_s(mul3_c(sm.base_color, sm.base_color), m_trt * n_trt * (1.0 - f_r));
+        let tt_lobe = mul3_s(sm.base_color, m_tt * n_tt * (1.0 - f_r));
+        let multi = mul3_s(sm.base_color, 0.14 * INV_PI);
+        let f_total = add3(mul3_s(add3(r_lobe, add3(trt_lobe, tt_lobe)), 1.0 / (cos_td * cos_td).max(0.12)), multi);
+        let pdf = n_dot_l.abs().max(0.15) * (0.5 * INV_PI);
+        return (mul3_s(f_total, sm.ao), pdf);
+    }
+
+    if sm.material_type == MAT_CLOTH && n_dot_l < 0.0 && sm.transmission > 0.0 && n_dot_v > 0.0 {
+        let back_cos = -n_dot_l;
+        return (
+            mul3_s(sm.base_color, sm.transmission * sm.ao * INV_PI),
+            sm.transmission * back_cos * INV_PI,
+        );
+    }
+
     if n_dot_l <= 0.0 || n_dot_v <= 0.0 {
         return ([0.0; 3], 0.0);
     }
-    if mat.material_type == MAT_DIFFUSE {
-        return (mul3_s(mat.base_color, INV_PI), n_dot_l * INV_PI);
+    if sm.material_type == MAT_DIFFUSE {
+        return (mul3_s(sm.base_color, sm.ao * INV_PI), n_dot_l * INV_PI);
     }
-    if mat.material_type == MAT_METALLIC_ROUGHNESS {
-        let rough = mat.roughness.clamp(0.02, 1.0);
+
+    let h = normalize3(add3(wo, wi));
+    let n_dot_h = dot3(n, h).max(0.0);
+    let v_dot_h = dot3(wo, h).max(0.0);
+
+    if sm.material_type == MAT_METALLIC_ROUGHNESS {
+        let rough = sm.roughness.clamp(0.02, 1.0);
         let alpha = rough * rough;
-        let metallic = mat.metallic.clamp(0.0, 1.0);
-        let h = normalize3(add3(wo, wi));
-        let n_dot_h = dot3(n, h).max(0.0);
-        let v_dot_h = dot3(wo, h).max(0.0);
-        let f0 = lerp3([0.04; 3], mat.base_color, metallic);
+        let metallic = sm.metallic.clamp(0.0, 1.0);
+        let f0 = lerp3([0.04; 3], sm.base_color, metallic);
         let f_term = fresnel_schlick_cpu(v_dot_h, f0);
         let d_term = ggx_d_cpu(n_dot_h, alpha);
         let g_term = ggx_g1_cpu(n_dot_v, alpha) * ggx_g1_cpu(n_dot_l, alpha);
-        let denom = (4.0 * n_dot_v * n_dot_l).max(1e-6);
-        let spec = mul3_s(f_term, d_term * g_term / denom);
+        let spec = mul3_s(f_term, d_term * g_term / (4.0 * n_dot_v * n_dot_l).max(1e-6));
         let kd = mul3_s(sub3([1.0; 3], f_term), 1.0 - metallic);
-        let diff = mul3_s(mul3_c(kd, mat.base_color), INV_PI);
+        let diff = mul3_s(mul3_c(kd, sm.base_color), sm.ao * INV_PI);
         let p_spec = (0.25 + 0.75 * metallic).clamp(0.25, 1.0);
         let pdf_spec = (d_term * n_dot_h) / (4.0 * v_dot_h).max(1e-6);
         let pdf_diff = n_dot_l * INV_PI;
         return (add3(diff, spec), p_spec * pdf_spec + (1.0 - p_spec) * pdf_diff);
     }
+
+    if sm.material_type == MAT_SKIN {
+        let a1 = sm.roughness.clamp(0.04, 1.0);
+        let alpha1 = a1 * a1;
+        let a2 = sm.coat_roughness.clamp(0.15, 0.95);
+        let alpha2 = a2 * a2;
+        let d1 = ggx_d_cpu(n_dot_h, alpha1);
+        let g1 = ggx_g1_cpu(n_dot_v, alpha1) * ggx_g1_cpu(n_dot_l, alpha1);
+        let d2 = ggx_d_cpu(n_dot_h, alpha2);
+        let g2 = ggx_g1_cpu(n_dot_v, alpha2) * ggx_g1_cpu(n_dot_l, alpha2);
+        let f_spec = fresnel_schlick_cpu(v_dot_h, [0.028; 3]);
+        let dg_mix = d1 * g1 + (d2 * g2 - d1 * g1) * sm.specular_lobe_mix;
+        let spec = mul3_s(f_spec, dg_mix * (0.65 + sm.coat_weight) / (4.0 * n_dot_v * n_dot_l).max(1e-6));
+
+        let wrap = ((n_dot_l + 0.35 * sm.subsurface_weight) / (1.0 + 0.35 * sm.subsurface_weight)).clamp(0.0, 1.0);
+        let mut sss_col = [0.0_f32; 3];
+        for c in 0..3 {
+            let bd = sm.subsurface_radius[c].max(0.05);
+            let prof = ((-3.0 * (1.0 - n_dot_l) / bd).exp() + (-(1.0 - n_dot_l) / bd).exp()) * 0.5;
+            let blended = sm.base_color[c] * (0.5 + 0.5 * prof) + sm.subsurface_color[c] * (0.14 * wrap);
+            sss_col[c] = sm.base_color[c] + (blended - sm.base_color[c]) * sm.subsurface_weight;
+        }
+        let diff = mul3_s(mul3_c(sub3([1.0; 3], f_spec), sss_col), sm.ao * INV_PI);
+        let d_mix = d1 + (d2 - d1) * sm.specular_lobe_mix;
+        let pdf_spec = (d_mix * n_dot_h) / (4.0 * v_dot_h).max(1e-6);
+        let pdf_diff = n_dot_l * INV_PI;
+        return (add3(diff, spec), 0.28 * pdf_spec + 0.72 * pdf_diff);
+    }
+
+    if sm.material_type == MAT_EYE {
+        let eta = (sm.ior - 1.0) / (sm.ior + 1.0);
+        let f_coat = mul3_s(fresnel_schlick_cpu(v_dot_h, [eta * eta; 3]), sm.coat_weight);
+        let ac = sm.coat_roughness.clamp(0.01, 0.25);
+        let alpha_c = ac * ac;
+        let dc = ggx_d_cpu(n_dot_h, alpha_c);
+        let gc = ggx_g1_cpu(n_dot_v, alpha_c) * ggx_g1_cpu(n_dot_l, alpha_c);
+        let spec = mul3_s(f_coat, (dc * gc) / (4.0 * n_dot_v * n_dot_l).max(1e-6));
+        let mut body = sm.base_color;
+        if !sm.is_iris {
+            let wrap = ((n_dot_l + 0.25 * sm.subsurface_weight) / (1.0 + 0.25 * sm.subsurface_weight)).clamp(0.0, 1.0);
+            body = lerp3(body, add3(body, mul3_s(sm.subsurface_color, 0.08 * wrap)), sm.subsurface_weight);
+        }
+        let diff = mul3_s(mul3_c(sub3([1.0; 3], f_coat), body), sm.ao * INV_PI);
+        let pdf_spec = (dc * n_dot_h) / (4.0 * v_dot_h).max(1e-6);
+        return (add3(diff, spec), 0.45 * pdf_spec + 0.55 * n_dot_l * INV_PI);
+    }
+
+    if sm.material_type == MAT_CLOTH {
+        let rough = sm.roughness.clamp(0.04, 1.0);
+        let alpha = rough * rough;
+        let aniso = sm.anisotropy.clamp(-0.9, 0.9);
+        let ax = (alpha * (1.0 + aniso)).max(0.01);
+        let ay = (alpha * (1.0 - aniso)).max(0.01);
+        let ht = dot3(h, sm.tangent) / ax;
+        let hb = dot3(h, sm.bitangent) / ay;
+        let da_denom = ht * ht + hb * hb + n_dot_h * n_dot_h;
+        let d_aniso = 1.0 / (PI * ax * ay * da_denom * da_denom).max(1e-6);
+        let g_aniso = ggx_g1_cpu(n_dot_v, alpha) * ggx_g1_cpu(n_dot_l, alpha);
+        let f_spec = fresnel_schlick_cpu(v_dot_h, [0.04; 3]);
+        let spec = mul3_s(f_spec, (d_aniso * g_aniso) / (4.0 * n_dot_v * n_dot_l).max(1e-6));
+        let inv_r = 1.0 / sm.sheen_roughness.clamp(0.05, 1.0);
+        let sin_th = (1.0 - n_dot_h * n_dot_h).max(0.0).sqrt();
+        let charlie_d = (2.0 + inv_r) * sin_th.max(1e-4).powf(inv_r) / (2.0 * PI);
+        let charlie_v = 1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v)).max(1e-4);
+        let sheen = mul3_s(sm.sheen_color, charlie_d * charlie_v);
+        let diff = mul3_s(
+            mul3_c(sub3([1.0; 3], f_spec), sm.base_color),
+            (1.0 - sm.transmission.clamp(0.0, 0.95)) * sm.ao * INV_PI,
+        );
+        let pdf_spec = (ggx_d_cpu(n_dot_h, alpha) * n_dot_h) / (4.0 * v_dot_h).max(1e-6);
+        let pdf_diff = (1.0 - sm.transmission) * n_dot_l * INV_PI;
+        return (add3(add3(diff, spec), sheen), 0.25 * pdf_spec + 0.75 * pdf_diff);
+    }
+
     ([0.0; 3], 0.0)
 }
 
-fn eval_env_cpu(env: &RtEnvironment, dir: [f32; 3], include_sun: bool) -> [f32; 3] {
-    let mut rad = if env.enabled {
+fn eval_hdri_cpu(hdri: &GpuHdriEnvMap, dir: [f32; 3], env: &RtEnvironment) -> [f32; 3] {
+    let d = normalize3(dir);
+    let theta = d[1].clamp(-1.0, 1.0).acos();
+    let phi = d[2].atan2(d[0]) + env.hdri_rotation_rad;
+    let u = (phi / (2.0 * PI)).rem_euclid(1.0);
+    let v = (theta / PI).clamp(0.0, 1.0);
+    let fx = u * (hdri.width as f32) - 0.5;
+    let fy = v * (hdri.height as f32) - 0.5;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - (x0 as f32);
+    let ty = fy - (y0 as f32);
+    let fetch = |x: i32, y: i32| -> [f32; 4] {
+        let ix = x.rem_euclid(hdri.width as i32) as usize;
+        let iy = y.clamp(0, hdri.height as i32 - 1) as usize;
+        hdri.pixels[iy * (hdri.width as usize) + ix]
+    };
+    let c00 = fetch(x0, y0);
+    let c10 = fetch(x0 + 1, y0);
+    let c01 = fetch(x0, y0 + 1);
+    let c11 = fetch(x0 + 1, y0 + 1);
+    let mut rgb = [0.0_f32; 3];
+    for ch in 0..3 {
+        let a = c00[ch] + (c10[ch] - c00[ch]) * tx;
+        let b = c01[ch] + (c11[ch] - c01[ch]) * tx;
+        rgb[ch] = (a + (b - a) * ty) * env.hdri_intensity;
+    }
+    rgb
+}
+
+fn eval_env_cpu(
+    env: &RtEnvironment,
+    hdri: Option<&GpuHdriEnvMap>,
+    dir: [f32; 3],
+    include_sun: bool,
+) -> [f32; 3] {
+    let mut rad = if env.hdri_enabled && env.hdri_intensity > 0.0 {
+        if let Some(h) = hdri {
+            eval_hdri_cpu(h, dir, env)
+        } else {
+            [0.0; 3]
+        }
+    } else if env.enabled {
         if dir[1] >= 0.0 {
-            lerp3(env.horizon, env.zenith, dir[1].clamp(0.0, 1.0).powf(0.6))
+            lerp3(env.horizon, env.zenith, dir[1].clamp(0.0, 1.0).max(1e-6).powf(0.6))
         } else {
             mul3_s(env.horizon, 0.25)
         }
@@ -1808,15 +2015,19 @@ fn eval_env_cpu(env: &RtEnvironment, dir: [f32; 3], include_sun: bool) -> [f32; 
 fn sample_direct_cpu(
     scene: &RtScene,
     env: &RtEnvironment,
+    hdri: Option<&GpuHdriEnvMap>,
     hit_pos: [f32; 3],
     n: [f32; 3],
     wo: [f32; 3],
-    mat: &GpuRtMaterial,
+    sm: &CpuSurfaceMat,
     rng: &mut u32,
     rays: &mut u64,
 ) -> [f32; 3] {
     let mut direct = [0.0_f32; 3];
+    let allow_back =
+        sm.material_type == MAT_HAIR || (sm.material_type == MAT_CLOTH && sm.transmission > 0.0);
     let num_lights = scene.lights.len();
+
     if num_lights > 0 {
         let pick = ((rand_f32_cpu(rng) * (num_lights as f32)) as usize).min(num_lights - 1);
         let light = &scene.lights[pick];
@@ -1830,16 +2041,18 @@ fn sample_direct_cpu(
         let dist2 = dot3(to_light, to_light);
         let dist = dist2.max(1e-12).sqrt();
         let wi = mul3_s(to_light, 1.0 / dist);
-        let cos_surf = dot3(n, wi);
+        let cos_raw = dot3(n, wi);
+        let cos_surf = if allow_back { cos_raw.abs().max(0.15) } else { cos_raw };
         if cos_surf > 0.0 && dist > 1e-4 {
             let light_n = normalize3(cross3(light.e1, light.e2));
             let cos_light = dot3(light_n, mul3_s(wi, -1.0)).abs();
             if cos_light > 1e-6 && light.area > 1e-8 {
                 let pdf_light = dist2 / (cos_light * light.area * (num_lights as f32));
-                let (brdf, pdf_bsdf) = eval_brdf_pdf_cpu(mat, n, wo, wi);
+                let (brdf, pdf_bsdf) = eval_brdf_pdf_cpu(sm, n, wo, wi);
                 if pdf_light > 1e-8 && pdf_bsdf > 1e-8 {
-                    let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT));
-                    if !trace_occluded_cpu(scene, shadow_orig, wi, dist - 2.0 * EPS_HIT, rays) {
+                    let s_sign = if cos_raw >= 0.0 { 1.0 } else { -1.0 };
+                    let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT * s_sign));
+                    if !trace_occluded_cpu(scene, shadow_orig, wi, dist - 2.0 * EPS_HIT, rng, rays) {
                         let w_mis = power_heuristic_cpu(pdf_light, pdf_bsdf);
                         let contrib = mul3_s(mul3_c(brdf, light.emission), cos_surf * w_mis / pdf_light);
                         direct = add3(direct, contrib);
@@ -1856,14 +2069,16 @@ fn sample_direct_cpu(
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
         let phi = 2.0 * PI * rand_f32_cpu(rng);
         let wi = mul_onb_cpu(build_onb_cpu(sun_dir), [phi.cos() * sin_t, phi.sin() * sin_t, cos_t]);
-        let cos_surf = dot3(n, wi);
+        let cos_raw = dot3(n, wi);
+        let cos_surf = if allow_back { cos_raw.abs().max(0.15) } else { cos_raw };
         if cos_surf > 0.0 {
             let omega = (2.0 * PI * (1.0 - cos_max)).max(1e-7);
             let pdf_sun = 1.0 / omega;
-            let (brdf, pdf_bsdf) = eval_brdf_pdf_cpu(mat, n, wo, wi);
+            let (brdf, pdf_bsdf) = eval_brdf_pdf_cpu(sm, n, wo, wi);
             if pdf_bsdf > 1e-8 {
-                let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT));
-                if !trace_occluded_cpu(scene, shadow_orig, wi, T_MAX_INF, rays) {
+                let s_sign = if cos_raw >= 0.0 { 1.0 } else { -1.0 };
+                let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT * s_sign));
+                if !trace_occluded_cpu(scene, shadow_orig, wi, T_MAX_INF, rng, rays) {
                     let w_mis = power_heuristic_cpu(pdf_sun, pdf_bsdf);
                     let contrib = mul3_s(mul3_c(brdf, env.sun_radiance), cos_surf * w_mis / pdf_sun);
                     direct = add3(direct, contrib);
@@ -1871,10 +2086,32 @@ fn sample_direct_cpu(
             }
         }
     }
+
+    if env.hdri_enabled && env.hdri_intensity > 0.0 {
+        if let Some(h) = hdri {
+            let (wi, pdf_env) = h.sample(rand_f32_cpu(rng), rand_f32_cpu(rng), env.hdri_rotation_rad);
+            let cos_raw = dot3(n, wi);
+            let cos_surf = if allow_back { cos_raw.abs().max(0.15) } else { cos_raw };
+            if cos_surf > 0.0 && pdf_env > 1e-8 {
+                let (brdf, pdf_bsdf) = eval_brdf_pdf_cpu(sm, n, wo, wi);
+                if pdf_bsdf > 1e-8 {
+                    let s_sign = if cos_raw >= 0.0 { 1.0 } else { -1.0 };
+                    let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT * s_sign));
+                    if !trace_occluded_cpu(scene, shadow_orig, wi, T_MAX_INF, rng, rays) {
+                        let env_rad = eval_env_cpu(env, Some(h), wi, false);
+                        let w_mis = power_heuristic_cpu(pdf_env, pdf_bsdf);
+                        let contrib = mul3_s(mul3_c(brdf, env_rad), cos_surf * w_mis / pdf_env);
+                        direct = add3(direct, contrib);
+                    }
+                }
+            }
+        }
+    }
+
     direct
 }
 
-/// Deterministic CPU reference path-tracer mirroring `shaders/compute_rt.wgsl` 1:1.
+/// Deterministic CPU reference path-tracer mirroring both WGSL shaders 1:1.
 pub fn cpu_trace_scene(
     scene: &mut RtScene,
     cam: &RtCamera,
@@ -1882,6 +2119,32 @@ pub fn cpu_trace_scene(
     lut: Option<&GpuLut3D>,
     params: &RtRenderParams,
 ) -> Result<RtRenderOutput, GpuError> {
+    cpu_trace_scene_with_options(scene, cam, env, None, lut, &RtRenderOptions::from(*params))
+}
+
+/// Deterministic CPU reference path-tracer with optional [`GpuHdriEnvMap`].
+pub fn cpu_trace_scene_ex(
+    scene: &mut RtScene,
+    cam: &RtCamera,
+    env: &RtEnvironment,
+    hdri: Option<&GpuHdriEnvMap>,
+    lut: Option<&GpuLut3D>,
+    params: &RtRenderParams,
+) -> Result<RtRenderOutput, GpuError> {
+    cpu_trace_scene_with_options(scene, cam, env, hdri, lut, &RtRenderOptions::from(*params))
+}
+
+/// Deterministic CPU reference path-tracer with optional [`GpuHdriEnvMap`], exposure EV,
+/// white balance, and AOV outputs.
+pub fn cpu_trace_scene_with_options(
+    scene: &mut RtScene,
+    cam: &RtCamera,
+    env: &RtEnvironment,
+    hdri: Option<&GpuHdriEnvMap>,
+    lut: Option<&GpuLut3D>,
+    options: &RtRenderOptions,
+) -> Result<RtRenderOutput, GpuError> {
+    let params = &options.params;
     if params.width == 0
         || params.height == 0
         || params.samples_per_dispatch == 0
@@ -1902,14 +2165,24 @@ pub fn cpu_trace_scene(
     let half_w = half_h * aspect;
     let sun_dir_norm = normalize3(env.sun_dir);
     let sun_cos_max = env.sun_half_angle_rad.clamp(1e-4, 0.5).cos();
+    let eff_exposure = params.exposure_scale * options.exposure_ev.exp2();
+    let wb = white_balance_rgb(options.white_balance_temp_k, options.white_balance_tint);
 
     let mut hdr = vec![[0.0_f32; 4]; n_px];
+    let mut alb_aov = if options.output_aovs { Some(vec![[0.0_f32; 4]; n_px]) } else { None };
+    let mut norm_aov = if options.output_aovs { Some(vec![[0.0_f32; 4]; n_px]) } else { None };
+    let mut depth_aov = if options.output_aovs { Some(vec![0.0_f32; n_px]) } else { None };
     let mut display_rgba8 = Vec::with_capacity(n_px * 4);
     let mut total_rays = 0_u64;
 
     for py in 0..h {
         for px in 0..w {
             let mut sum = [0.0_f32; 3];
+            let mut sum_alb = [0.0_f32; 3];
+            let mut sum_norm = [0.0_f32; 3];
+            let mut sum_depth = 0.0_f32;
+            let mut sum_hits = 0.0_f32;
+
             for s in 0..params.samples_per_dispatch {
                 let mut rng = init_rng_cpu(px, py, params.sample_offset + s, params.base_seed);
                 let jx = rand_f32_cpu(&mut rng);
@@ -1943,26 +2216,39 @@ pub fn cpu_trace_scene(
                 let mut throughput = [1.0_f32; 3];
                 let mut prev_was_delta = true;
                 let mut prev_bsdf_pdf = 1.0_f32;
+                let mut cone_angle = (2.0 * half_h) / (h as f32).max(1.0);
+                let mut cone_dist = 0.0_f32;
 
                 for bounce in 0..params.max_bounces {
-                    let hit = trace_closest_cpu(scene, ray_orig, ray_dir, &mut total_rays);
+                    let est_r = ((cone_dist + 1.0) * cone_angle).max(1e-4);
+                    let hit = trace_closest_cpu(scene, ray_orig, ray_dir, est_r, &mut rng, &mut total_rays);
                     if !hit.hit {
-                        if prev_was_delta || !env.sun_enabled {
-                            rad = add3(rad, mul3_c(throughput, eval_env_cpu(env, ray_dir, true)));
+                        let has_hdri = env.hdri_enabled && env.hdri_intensity > 0.0 && hdri.is_some();
+                        if prev_was_delta || (!env.sun_enabled && !has_hdri) {
+                            rad = add3(rad, mul3_c(throughput, eval_env_cpu(env, hdri, ray_dir, true)));
                         } else {
-                            let sky = eval_env_cpu(env, ray_dir, false);
-                            let sun = if dot3(ray_dir, sun_dir_norm) >= sun_cos_max {
+                            let sky = if let (true, Some(hd)) = (has_hdri, hdri) {
+                                let p_h = hd.pdf(ray_dir, env.hdri_rotation_rad);
+                                mul3_s(eval_env_cpu(env, Some(hd), ray_dir, false), power_heuristic_cpu(prev_bsdf_pdf, p_h))
+                            } else {
+                                eval_env_cpu(env, hdri, ray_dir, false)
+                            };
+                            let sun = if env.sun_enabled && dot3(ray_dir, sun_dir_norm) >= sun_cos_max {
                                 let omega = (2.0 * PI * (1.0 - sun_cos_max)).max(1e-7);
-                                let pdf_sun = 1.0 / omega;
-                                mul3_s(env.sun_radiance, power_heuristic_cpu(prev_bsdf_pdf, pdf_sun))
+                                mul3_s(env.sun_radiance, power_heuristic_cpu(prev_bsdf_pdf, 1.0 / omega))
                             } else {
                                 [0.0; 3]
                             };
                             rad = add3(rad, mul3_c(throughput, add3(sky, sun)));
                         }
+                        if bounce == 0 && options.output_aovs {
+                            let env_c = eval_env_cpu(env, hdri, ray_dir, true);
+                            sum_alb = add3(sum_alb, [env_c[0].clamp(0.0, 1.0), env_c[1].clamp(0.0, 1.0), env_c[2].clamp(0.0, 1.0)]);
+                        }
                         break;
                     }
 
+                    cone_dist += hit.t;
                     let tri = &scene.triangles[hit.tri_idx];
                     let mat = &scene.materials[tri.material_id as usize];
                     let hit_pos = add3(ray_orig, mul3_s(ray_dir, hit.t));
@@ -1973,15 +2259,33 @@ pub fn cpu_trace_scene(
                     ));
                     let geom_n = normalize3(cross3(tri.e1, tri.e2));
                     let front_face = dot3(ray_dir, geom_n) < 0.0;
-                    let n = if dot3(interp_n, ray_dir) < 0.0 {
-                        interp_n
-                    } else {
-                        mul3_s(interp_n, -1.0)
-                    };
+
+                    let (sm, n) = build_surface_mat_cpu(
+                        scene,
+                        tri,
+                        mat,
+                        hit.u,
+                        hit.v,
+                        cone_dist * cone_angle,
+                        ray_dir,
+                    );
+                    cone_angle = cone_angle.max(sm.roughness * 0.25);
+
+                    if bounce == 0 && options.output_aovs {
+                        let a = if mat.material_type == MAT_EMISSIVE {
+                            [sm.emission[0].clamp(0.0, 1.0), sm.emission[1].clamp(0.0, 1.0), sm.emission[2].clamp(0.0, 1.0)]
+                        } else {
+                            sm.base_color
+                        };
+                        sum_alb = add3(sum_alb, a);
+                        sum_norm = add3(sum_norm, n);
+                        sum_depth += hit.t;
+                        sum_hits += 1.0;
+                    }
 
                     if mat.material_type == MAT_EMISSIVE {
                         if prev_was_delta || tri.light_id == INVALID_ID || scene.lights.is_empty() {
-                            rad = add3(rad, mul3_c(throughput, mat.emission));
+                            rad = add3(rad, mul3_c(throughput, sm.emission));
                         } else {
                             let light = &scene.lights[tri.light_id as usize];
                             let cos_light = dot3(geom_n, mul3_s(ray_dir, -1.0)).abs();
@@ -1989,62 +2293,40 @@ pub fn cpu_trace_scene(
                                 let pdf_light =
                                     (hit.t * hit.t) / (cos_light * light.area * (scene.lights.len() as f32));
                                 let w_bsdf = power_heuristic_cpu(prev_bsdf_pdf, pdf_light);
-                                rad = add3(rad, mul3_s(mul3_c(throughput, mat.emission), w_bsdf));
+                                rad = add3(rad, mul3_s(mul3_c(throughput, sm.emission), w_bsdf));
                             }
                         }
                         break;
                     }
 
+                    if mat.emissive_tex != INVALID_ID || dot3(sm.emission, sm.emission) > 1e-8 {
+                        rad = add3(rad, mul3_c(throughput, sm.emission));
+                    }
+
                     let wo = mul3_s(ray_dir, -1.0);
                     if mat.material_type == MAT_DIFFUSE {
-                        let d = sample_direct_cpu(
-                            scene,
-                            env,
-                            hit_pos,
-                            n,
-                            wo,
-                            mat,
-                            &mut rng,
-                            &mut total_rays,
-                        );
+                        let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
                         rad = add3(rad, mul3_c(throughput, d));
                         let wi = sample_cosine_hemisphere_cpu(n, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
                         let pdf = dot3(n, wi).max(0.0) * INV_PI;
                         if pdf <= 1e-7 {
                             break;
                         }
-                        throughput = mul3_c(throughput, mat.base_color);
+                        throughput = mul3_c(throughput, mul3_s(sm.base_color, sm.ao));
                         ray_orig = add3(hit_pos, mul3_s(n, EPS_HIT));
                         ray_dir = wi;
                         prev_was_delta = false;
                         prev_bsdf_pdf = pdf;
                     } else if mat.material_type == MAT_METALLIC_ROUGHNESS {
-                        let d = sample_direct_cpu(
-                            scene,
-                            env,
-                            hit_pos,
-                            n,
-                            wo,
-                            mat,
-                            &mut rng,
-                            &mut total_rays,
-                        );
+                        let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
                         rad = add3(rad, mul3_c(throughput, d));
-                        let rough = mat.roughness.clamp(0.02, 1.0);
+                        let rough = sm.roughness.clamp(0.02, 1.0);
                         let alpha = rough * rough;
-                        let metallic = mat.metallic.clamp(0.0, 1.0);
+                        let metallic = sm.metallic.clamp(0.0, 1.0);
                         let p_spec = (0.25 + 0.75 * metallic).clamp(0.25, 1.0);
                         let wi = if rand_f32_cpu(&mut rng) < p_spec {
-                            let u1 = rand_f32_cpu(&mut rng);
-                            let u2 = rand_f32_cpu(&mut rng);
-                            let phi = 2.0 * PI * u1;
-                            let a2 = alpha * alpha;
-                            let cos_t = ((1.0 - u2) / (1.0 + (a2 - 1.0) * u2).max(1e-8))
-                                .max(0.0)
-                                .sqrt();
-                            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                            let h = mul_onb_cpu(build_onb_cpu(n), [phi.cos() * sin_t, phi.sin() * sin_t, cos_t]);
-                            reflect3(mul3_s(wo, -1.0), h)
+                            let hv = sample_ggx_half_cpu(n, alpha, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
+                            reflect3(mul3_s(wo, -1.0), hv)
                         } else {
                             sample_cosine_hemisphere_cpu(n, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng))
                         };
@@ -2052,7 +2334,7 @@ pub fn cpu_trace_scene(
                         if n_dot_l <= 0.0 {
                             break;
                         }
-                        let (brdf, pdf) = eval_brdf_pdf_cpu(mat, n, wo, wi);
+                        let (brdf, pdf) = eval_brdf_pdf_cpu(&sm, n, wo, wi);
                         if pdf <= 1e-7 {
                             break;
                         }
@@ -2063,13 +2345,13 @@ pub fn cpu_trace_scene(
                         prev_bsdf_pdf = pdf;
                     } else if mat.material_type == MAT_DIELECTRIC {
                         let n_eff = if front_face { interp_n } else { mul3_s(interp_n, -1.0) };
-                        let ior = mat.ior.max(1.01);
+                        let ior = sm.ior.max(1.01);
                         let eta = if front_face { 1.0 / ior } else { ior };
                         let cos_t = dot3(wo, n_eff).min(1.0);
                         let sin2_t = eta * eta * (1.0 - cos_t * cos_t).max(0.0);
                         let r0_s = (1.0 - eta) / (1.0 + eta);
                         let r0 = r0_s * r0_s;
-                        let fresnel = r0 + (1.0 - r0) * (1.0 - cos_t).powi(5);
+                        let fresnel = r0 + (1.0 - r0) * (1.0 - cos_t).max(0.0).powi(5);
                         if sin2_t > 1.0 || rand_f32_cpu(&mut rng) < fresnel {
                             ray_dir = normalize3(reflect3(ray_dir, n_eff));
                             ray_orig = add3(hit_pos, mul3_s(n_eff, EPS_HIT));
@@ -2077,29 +2359,125 @@ pub fn cpu_trace_scene(
                             ray_dir = normalize3(refract3(ray_dir, n_eff, eta));
                             ray_orig = add3(hit_pos, mul3_s(n_eff, -EPS_HIT));
                         }
-                        throughput = mul3_c(throughput, mat.base_color);
+                        throughput = mul3_c(throughput, sm.base_color);
                         prev_was_delta = true;
                         prev_bsdf_pdf = 1.0;
+                    } else if mat.material_type == MAT_SKIN {
+                        let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
+                        rad = add3(rad, mul3_c(throughput, d));
+                        let a1 = sm.roughness.clamp(0.04, 1.0);
+                        let a2 = sm.coat_roughness.clamp(0.15, 0.95);
+                        let wi = if rand_f32_cpu(&mut rng) < 0.28 {
+                            let alpha = if rand_f32_cpu(&mut rng) < sm.specular_lobe_mix { a2 * a2 } else { a1 * a1 };
+                            let hv = sample_ggx_half_cpu(n, alpha, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
+                            reflect3(mul3_s(wo, -1.0), hv)
+                        } else {
+                            sample_cosine_hemisphere_cpu(n, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng))
+                        };
+                        let n_dot_l = dot3(n, wi);
+                        if n_dot_l <= 0.0 { break; }
+                        let (brdf, pdf) = eval_brdf_pdf_cpu(&sm, n, wo, wi);
+                        if pdf <= 1e-7 { break; }
+                        throughput = mul3_c(throughput, mul3_s(brdf, n_dot_l / pdf));
+                        ray_orig = add3(hit_pos, mul3_s(n, EPS_HIT));
+                        ray_dir = wi;
+                        prev_was_delta = false;
+                        prev_bsdf_pdf = pdf;
+                    } else if mat.material_type == MAT_EYE {
+                        let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
+                        rad = add3(rad, mul3_c(throughput, d));
+                        let ac = sm.coat_roughness.clamp(0.01, 0.25);
+                        let wi = if rand_f32_cpu(&mut rng) < 0.45 {
+                            let hv = sample_ggx_half_cpu(n, ac * ac, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
+                            reflect3(mul3_s(wo, -1.0), hv)
+                        } else {
+                            sample_cosine_hemisphere_cpu(n, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng))
+                        };
+                        let n_dot_l = dot3(n, wi);
+                        if n_dot_l <= 0.0 { break; }
+                        let (brdf, pdf) = eval_brdf_pdf_cpu(&sm, n, wo, wi);
+                        if pdf <= 1e-7 { break; }
+                        throughput = mul3_c(throughput, mul3_s(brdf, n_dot_l / pdf));
+                        ray_orig = add3(hit_pos, mul3_s(n, EPS_HIT));
+                        ray_dir = wi;
+                        prev_was_delta = false;
+                        prev_bsdf_pdf = pdf;
+                    } else if mat.material_type == MAT_HAIR {
+                        let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
+                        rad = add3(rad, mul3_c(throughput, d));
+                        let hemi_n = if rand_f32_cpu(&mut rng) < 0.65 { n } else { mul3_s(n, -1.0) };
+                        let wi = sample_cosine_hemisphere_cpu(hemi_n, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
+                        let (brdf, pdf) = eval_brdf_pdf_cpu(&sm, n, wo, wi);
+                        let cos_w = dot3(n, wi).abs().max(0.15);
+                        if pdf <= 1e-7 { break; }
+                        throughput = mul3_c(throughput, mul3_s(brdf, cos_w / pdf));
+                        let sgn = if dot3(n, wi) >= 0.0 { 1.0 } else { -1.0 };
+                        ray_orig = add3(hit_pos, mul3_s(n, EPS_HIT * sgn));
+                        ray_dir = wi;
+                        prev_was_delta = false;
+                        prev_bsdf_pdf = pdf;
+                    } else if mat.material_type == MAT_CLOTH {
+                        let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
+                        rad = add3(rad, mul3_c(throughput, d));
+                        let rough = sm.roughness.clamp(0.04, 1.0);
+                        let alpha = rough * rough;
+                        let r_pick = rand_f32_cpu(&mut rng);
+                        if sm.transmission > 0.0 && r_pick < sm.transmission {
+                            let wi = sample_cosine_hemisphere_cpu(mul3_s(n, -1.0), rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
+                            let (brdf, pdf) = eval_brdf_pdf_cpu(&sm, n, wo, wi);
+                            let back_cos = (-dot3(n, wi)).max(0.0);
+                            if pdf <= 1e-7 || back_cos <= 0.0 { break; }
+                            throughput = mul3_c(throughput, mul3_s(brdf, back_cos / pdf));
+                            ray_orig = add3(hit_pos, mul3_s(n, -EPS_HIT));
+                            ray_dir = wi;
+                            prev_was_delta = false;
+                            prev_bsdf_pdf = pdf;
+                        } else {
+                            let wi = if rand_f32_cpu(&mut rng) < 0.25 {
+                                let hv = sample_ggx_half_cpu(n, alpha, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
+                                reflect3(mul3_s(wo, -1.0), hv)
+                            } else {
+                                sample_cosine_hemisphere_cpu(n, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng))
+                            };
+                            let n_dot_l = dot3(n, wi);
+                            if n_dot_l <= 0.0 { break; }
+                            let (brdf, pdf) = eval_brdf_pdf_cpu(&sm, n, wo, wi);
+                            if pdf <= 1e-7 { break; }
+                            throughput = mul3_c(throughput, mul3_s(brdf, n_dot_l / pdf));
+                            ray_orig = add3(hit_pos, mul3_s(n, EPS_HIT));
+                            ray_dir = wi;
+                            prev_was_delta = false;
+                            prev_bsdf_pdf = pdf;
+                        }
                     }
 
                     if bounce >= 2 {
-                        let p_surv = throughput[0]
+                        let p_survive = throughput[0]
                             .max(throughput[1])
                             .max(throughput[2])
                             .clamp(0.05, 0.95);
-                        if rand_f32_cpu(&mut rng) > p_surv {
+                        if rand_f32_cpu(&mut rng) > p_survive {
                             break;
                         }
-                        throughput = mul3_s(throughput, 1.0 / p_surv);
+                        throughput = mul3_s(throughput, 1.0 / p_survive);
                     }
                 }
                 sum = add3(sum, [rad[0].max(0.0), rad[1].max(0.0), rad[2].max(0.0)]);
             }
 
-            let inv_s = params.exposure_scale / (params.samples_per_dispatch as f32);
-            let mean = mul3_s(sum, inv_s);
+            let inv_s = 1.0 / (params.samples_per_dispatch as f32);
+            let mean = mul3_c(mul3_s(sum, eff_exposure * inv_s), wb);
             let px_idx = (py * w + px) as usize;
             hdr[px_idx] = [mean[0], mean[1], mean[2], 1.0];
+
+            if let (Some(a_v), Some(n_v), Some(d_v)) = (&mut alb_aov, &mut norm_aov, &mut depth_aov) {
+                a_v[px_idx] = [sum_alb[0] * inv_s, sum_alb[1] * inv_s, sum_alb[2] * inv_s, 1.0];
+                if sum_hits > 0.5 {
+                    let nn = normalize3(sum_norm);
+                    n_v[px_idx] = [nn[0], nn[1], nn[2], (sum_hits * inv_s).clamp(0.0, 1.0)];
+                    d_v[px_idx] = sum_depth / sum_hits;
+                }
+            }
 
             let disp = match (params.tone_map, lut) {
                 (RtToneMapMode::Lut3D, Some(l)) => {
@@ -2129,6 +2507,10 @@ pub fn cpu_trace_scene(
         mrays_per_sec,
         display_rgba8,
         hdr_rgba32f: if params.readback_hdr { Some(hdr) } else { None },
+        albedo_aov: alb_aov,
+        normal_aov: norm_aov,
+        depth_aov,
+        active_backend: RayTracingBackend::ComputeBvh,
     })
 }
 
@@ -2174,7 +2556,7 @@ fn linear_to_srgb_ch_cpu(c: f32) -> f32 {
     if x <= 0.003_130_8 {
         x * 12.92
     } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
+        1.055 * x.max(1e-6).powf(1.0 / 2.4) - 0.055
     }
 }
 
@@ -2191,81 +2573,4 @@ fn aces_filmic_cpu(rgb: [f32; 3]) -> [f32; 3] {
         ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
     };
     [map(rgb[0]), map(rgb[1]), map(rgb[2])]
-}
-
-#[inline]
-fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn mul3_s(a: [f32; 3], s: f32) -> [f32; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn mul3_c(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
-}
-
-#[inline]
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
-}
-
-#[inline]
-fn min3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])]
-}
-
-#[inline]
-fn max3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])]
-}
-
-#[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn len3(a: [f32; 3]) -> f32 {
-    dot3(a, a).sqrt()
-}
-
-#[inline]
-fn normalize3(a: [f32; 3]) -> [f32; 3] {
-    let l = len3(a);
-    if l > 1e-12 { mul3_s(a, 1.0 / l) } else { [0.0, 1.0, 0.0] }
-}
-
-#[inline]
-fn reflect3(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
-    sub3(v, mul3_s(n, 2.0 * dot3(v, n)))
-}
-
-#[inline]
-fn refract3(uv: [f32; 3], n: [f32; 3], eta: f32) -> [f32; 3] {
-    let cos_t = (-dot3(uv, n)).clamp(-1.0, 1.0);
-    let r_perp = mul3_s(add3(uv, mul3_s(n, cos_t)), eta);
-    let k = (1.0 - dot3(r_perp, r_perp)).max(0.0);
-    add3(r_perp, mul3_s(n, -k.sqrt()))
 }

@@ -3,11 +3,18 @@
 
 pub mod compute_rt;
 pub mod presenter;
+pub mod ray_query;
 pub mod reference;
+pub mod rt_types;
 pub mod visbuffer;
 
-pub use compute_rt::{COMPUTE_RT_WGSL, GpuPathTracer};
+pub use compute_rt::{COMPUTE_RT_WGSL, GpuPathTracer, HW_RAY_QUERY_WGSL};
 pub use presenter::SurfacePresenter;
+pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
+pub use rt_types::{
+    AccelBuildStats, GpuAddressMode, GpuTextureAtlas, GpuTextureDesc, GpuTextureFilter,
+    GpuTextureFormat, RayTracingBackend,
+};
 
 use std::fmt;
 use std::str::FromStr;
@@ -287,6 +294,7 @@ impl GpuDevice {
             ("dag_cut.wgsl", DAG_CUT_WGSL),
             ("dag_compact.wgsl", DAG_COMPACT_WGSL),
             ("compute_rt.wgsl", COMPUTE_RT_WGSL),
+            ("ray_query_bvh.wgsl", RAY_QUERY_BVH_WGSL),
         ] {
             self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let _module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
