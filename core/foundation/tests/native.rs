@@ -45,6 +45,7 @@ fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(NativeLib::Occt.env_var(), "BROADSWORD_OCCT_DIR");
     assert_eq!(NativeLib::ProjGdal.env_var(), "BROADSWORD_PROJ_GDAL_DIR");
     assert_eq!(NativeLib::UsdFixtures.env_var(), "BROADSWORD_USD_FIXTURES_DIR");
+    assert_eq!(NativeLib::OpenUsd.env_var(), "BROADSWORD_OPENUSD_DIR");
 
     assert_eq!(NativeLib::Base.config_key(), "native_dir");
     assert_eq!(NativeLib::Ffmpeg.config_key(), "native_ffmpeg_dir");
@@ -54,7 +55,8 @@ fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(NativeLib::Occt.config_key(), "native_occt_dir");
     assert_eq!(NativeLib::ProjGdal.config_key(), "native_proj_gdal_dir");
     assert_eq!(NativeLib::UsdFixtures.config_key(), "native_usd_fixtures_dir");
-    assert_eq!(NativeLib::ALL.len(), 8);
+    assert_eq!(NativeLib::OpenUsd.config_key(), "native_openusd_dir");
+    assert_eq!(NativeLib::ALL.len(), 9);
 
     let tmp = TempDir::new("walkup");
     let toml_path = tmp.path().join("broadsword.toml");
@@ -70,6 +72,7 @@ native_lldb_dap_dir = "shared/native/lldb-dap-19"
 native_occt_dir = "shared/native/occt-8.0.2"
 native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"
 native_usd_fixtures_dir = "shared/native/openusd-fixtures"
+native_openusd_dir = "shared/native/openusd-26.08"
 "#,
     )
     .unwrap();
@@ -114,6 +117,10 @@ native_usd_fixtures_dir = "shared/native/openusd-fixtures"
     assert_eq!(
         locator.resolve_with_env(NativeLib::UsdFixtures, |_| None).unwrap(),
         tmp.path().join("shared").join("native").join("openusd-fixtures")
+    );
+    assert_eq!(
+        locator.resolve_with_env(NativeLib::OpenUsd, |_| None).unwrap(),
+        tmp.path().join("shared").join("native").join("openusd-26.08")
     );
     assert_eq!(
         locator

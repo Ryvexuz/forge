@@ -17,7 +17,8 @@ use crate::transform::Transform;
 use openusd::usd::{self, InitialLoadSet, PrimPredicate, SchemaBase, Stage, TimeCode};
 use openusd::{gf, sdf, usd_utils, vt};
 use openusd_schemas::geom::{
-    self, GprimSchema, ImageableExt, MeshSchema, PointBasedSchema, PrimvarsAPI, XformableExt,
+    self, GprimSchema, ImageableExt, ImageableSchema, MeshSchema, PointBasedSchema, PrimvarsAPI,
+    XformQuery, XformableExt,
 };
 use openusd_schemas::lux::{
     self, BoundableLightBaseSchema, DistantLightSchema, DomeLightSchema, DomeLight_1Schema,
@@ -25,6 +26,7 @@ use openusd_schemas::lux::{
 };
 use openusd_schemas::shade::{self, Connectable, ConnectableContext, MaterialBindingAPI, NodeDefAPI};
 use openusd_schemas::skel;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
@@ -651,7 +653,6 @@ fn extract_bundle(
         PrimPredicate::DEFAULT
     };
 
-    let mut xform_cache = geom::XformCache::new(time);
     let mut binding_cache = shade::BindingCache::default();
 
     let mut prim_paths = Vec::new();
@@ -666,29 +667,68 @@ fn extract_bundle(
     let mut seen_materials = HashSet::new();
     let mut skel_roots = Vec::new();
     let mut standalone_skels = Vec::new();
+    let mut tri_scratch = TriangulateScratch::default();
+    // DFS pre-order ancestor stack: (prim_path, world_transform, subtree_has_invisible_imageable).
+    let mut ancestors: Vec<(String, gf::Mat4d, bool)> = Vec::with_capacity(16);
+    let mut fallback_xform_cache: Option<geom::XformCache> = None;
 
     for path in prim_paths {
         let prim = stage.prim(path.clone())?;
-        let (local_raw, _resets) = xform_cache.local_transform(&prim)?;
-        let world_raw = xform_cache.local_to_world_transform(&prim)?;
-        let visible = geom::Imageable::from_prim(prim.clone())?
-            .map(|img| img.compute_visibility(time))
-            .transpose()?
-            .is_none_or(|v| v != geom::Visibility::Invisible);
-        let type_name = prim
-            .type_name()?
-            .map(|t| t.as_str().to_owned())
-            .unwrap_or_default();
-        let parent_path = prim.parent().and_then(|p| {
-            let s = p.path().as_str();
-            (s != "/").then(|| s.to_owned())
-        });
+        let xq = XformQuery::for_prim(&prim)?;
+        let local_raw = xq.local_transform(time)?;
+        let resets = xq.resets_xform_stack();
+        let path_str = path.as_str();
+        let parent_cow = parent_prim_str(&path, path_str);
+        let parent_str = parent_cow.as_deref();
+        while ancestors
+            .last()
+            .is_some_and(|(anc_path, _, _)| Some(anc_path.as_str()) != parent_str)
+        {
+            ancestors.pop();
+        }
+        let (world_raw, parent_invisible) = match parent_str {
+            None => (local_raw, false),
+            Some(_) => {
+                if let Some((_, parent_world, parent_inv)) = ancestors.last() {
+                    let w = if resets {
+                        local_raw
+                    } else {
+                        local_raw * *parent_world
+                    };
+                    (w, *parent_inv)
+                } else {
+                    // Fallback when a population mask skips ancestor prims.
+                    let xc = fallback_xform_cache.get_or_insert_with(|| geom::XformCache::new(time));
+                    let w = xc.local_to_world_transform(&prim)?;
+                    let anc_inv = prim
+                        .parent()
+                        .and_then(|p| geom::Imageable::from_prim(p).ok().flatten())
+                        .is_some_and(|img| {
+                            img.compute_visibility(time)
+                                .is_ok_and(|v| v == geom::Visibility::Invisible)
+                        });
+                    (w, anc_inv)
+                }
+            }
+        };
+
+        let type_tok = prim.type_name()?;
+        let type_str = type_tok.as_ref().map(|t| t.as_str()).unwrap_or("");
+        let (visible, subtree_invisible) = compute_prim_visibility(
+            &prim,
+            type_str,
+            time,
+            parent_invisible,
+        )?;
+
+        let path_owned = path_str.to_owned();
+        let parent_path = parent_str.map(str::to_owned);
 
         prims.push(UsdPrimInfo {
-            path: path.as_str().to_owned(),
+            path: path_owned.clone(),
             name: path.name().unwrap_or_default().to_owned(),
             parent_path,
-            type_name,
+            type_name: type_str.to_owned(),
             is_instance: prim.is_instance()?,
             is_instance_proxy: prim.is_instance_proxy()?,
             visible,
@@ -696,66 +736,149 @@ fn extract_bundle(
             world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
             world_transform: mat4d_to_scene_mat4(world_raw),
         });
+        ancestors.push((path_owned.clone(), world_raw, subtree_invisible));
 
-        if let Some(usd_mesh) = geom::Mesh::get(stage, path.clone())? {
-            let mat_path = MaterialBindingAPI::from_prim_unchecked(prim.clone())
-                .resolve_binding(shade::tokens::ALL_PURPOSE, true, &mut binding_cache)?
-                .map(|resolved| resolved.material_path().as_str().to_owned());
-            if let Some(mp) = &mat_path {
-                if seen_materials.insert(mp.clone()) {
-                    if let Ok(mat_sdf) = sdf::path(mp.as_str()) {
-                        if let Some(mat) = extract_material(stage, &mat_sdf)? {
-                            if extract_render_extras {
-                                if let Some(mtlx) = extract_materialx_metadata(stage, &mat_sdf, time)? {
-                                    materialx_by_path.insert(mp.clone(), mtlx);
+        match type_str {
+            "" | "Xform" | "Scope" | "Shader" | "NodeGraph" | "SkelAnimation" | "BlendShape"
+            | "GeomSubset" => {}
+            "Mesh" => {
+                let usd_mesh = geom::Mesh::from_prim_unchecked(prim.clone());
+                let mat_path = MaterialBindingAPI::from_prim_unchecked(prim)
+                    .resolve_binding(shade::tokens::ALL_PURPOSE, true, &mut binding_cache)?
+                    .map(|resolved| resolved.material_path().as_str().to_owned());
+                if let Some(mp) = &mat_path {
+                    if seen_materials.insert(mp.clone()) {
+                        if let Ok(mat_sdf) = sdf::path(mp.as_str()) {
+                            if let Some(mat) = extract_material(stage, &mat_sdf)? {
+                                if extract_render_extras {
+                                    if let Some(mtlx) = extract_materialx_metadata(stage, &mat_sdf, time)? {
+                                        materialx_by_path.insert(mp.clone(), mtlx);
+                                    }
+                                }
+                                materials.push(mat);
+                            }
+                        }
+                    }
+                }
+                meshes.push(extract_mesh(
+                    &usd_mesh,
+                    time,
+                    world_raw,
+                    visible,
+                    mat_path,
+                    &mut tri_scratch,
+                )?);
+            }
+            "Material" => {
+                if seen_materials.insert(path_owned.clone()) {
+                    if let Some(mat_data) = extract_material(stage, &path)? {
+                        if extract_render_extras {
+                            if let Some(mtlx) = extract_materialx_metadata(stage, &path, time)? {
+                                materialx_by_path.insert(path_owned, mtlx);
+                            }
+                        }
+                        materials.push(mat_data);
+                    }
+                }
+            }
+            "Camera" => {
+                if extract_render_extras {
+                    let cam = geom::Camera::from_prim_unchecked(prim);
+                    cameras.push(extract_camera(&cam, time, world_raw, visible)?);
+                }
+            }
+            "RectLight" | "DistantLight" | "DomeLight" | "DomeLight_1" | "SphereLight" => {
+                if extract_render_extras {
+                    if let Some(light) = extract_light(stage, &path, time, world_raw, visible)? {
+                        lights.push(light);
+                    }
+                }
+            }
+            "SkelRoot" => {
+                skel_roots.push(skel::Root::from_prim_unchecked(prim));
+            }
+            "Skeleton" => {
+                standalone_skels.push(skel::Skeleton::from_prim_unchecked(prim));
+            }
+            _ => {
+                if let Some(usd_mesh) = geom::Mesh::from_prim(prim.clone())? {
+                    let mat_path = MaterialBindingAPI::from_prim_unchecked(prim.clone())
+                        .resolve_binding(shade::tokens::ALL_PURPOSE, true, &mut binding_cache)?
+                        .map(|resolved| resolved.material_path().as_str().to_owned());
+                    if let Some(mp) = &mat_path {
+                        if seen_materials.insert(mp.clone()) {
+                            if let Ok(mat_sdf) = sdf::path(mp.as_str()) {
+                                if let Some(mat) = extract_material(stage, &mat_sdf)? {
+                                    if extract_render_extras {
+                                        if let Some(mtlx) =
+                                            extract_materialx_metadata(stage, &mat_sdf, time)?
+                                        {
+                                            materialx_by_path.insert(mp.clone(), mtlx);
+                                        }
+                                    }
+                                    materials.push(mat);
                                 }
                             }
-                            materials.push(mat);
+                        }
+                    }
+                    meshes.push(extract_mesh(
+                        &usd_mesh,
+                        time,
+                        world_raw,
+                        visible,
+                        mat_path,
+                        &mut tri_scratch,
+                    )?);
+                }
+                if let Some(mat) = shade::Material::from_prim(prim.clone())? {
+                    if seen_materials.insert(path_owned.clone()) {
+                        if let Some(mat_data) = extract_material(stage, mat.path())? {
+                            if extract_render_extras {
+                                if let Some(mtlx) =
+                                    extract_materialx_metadata(stage, mat.path(), time)?
+                                {
+                                    materialx_by_path.insert(path_owned, mtlx);
+                                }
+                            }
+                            materials.push(mat_data);
                         }
                     }
                 }
-            }
-            meshes.push(extract_mesh(&usd_mesh, time, world_raw, visible, mat_path)?);
-        }
-
-        if let Some(mat) = shade::Material::get(stage, path.clone())? {
-            if seen_materials.insert(path.as_str().to_owned()) {
-                if let Some(mat_data) = extract_material(stage, mat.path())? {
-                    if extract_render_extras {
-                        if let Some(mtlx) = extract_materialx_metadata(stage, mat.path(), time)? {
-                            materialx_by_path.insert(path.as_str().to_owned(), mtlx);
-                        }
+                if extract_render_extras {
+                    if let Some(cam) = geom::Camera::from_prim(prim.clone())? {
+                        cameras.push(extract_camera(&cam, time, world_raw, visible)?);
                     }
-                    materials.push(mat_data);
+                    if let Some(light) = extract_light(stage, &path, time, world_raw, visible)? {
+                        lights.push(light);
+                    }
+                }
+                if let Some(root) = skel::Root::from_prim(prim.clone())? {
+                    skel_roots.push(root);
+                }
+                if let Some(skeleton) = skel::Skeleton::from_prim(prim)? {
+                    standalone_skels.push(skeleton);
                 }
             }
-        }
-
-        if extract_render_extras {
-            if let Some(cam) = geom::Camera::get(stage, path.clone())? {
-                cameras.push(extract_camera(&cam, time, world_raw, visible)?);
-            }
-            if let Some(light) = extract_light(stage, &path, time, world_raw, visible)? {
-                lights.push(light);
-            }
-        }
-
-        if let Some(root) = skel::Root::get(stage, path.clone())? {
-            skel_roots.push(root);
-        }
-        if let Some(skeleton) = skel::Skeleton::get(stage, path)? {
-            standalone_skels.push(skeleton);
         }
     }
 
-    let skel_extracted = extract_skel_data(
-        stage,
-        predicate,
-        &skel_roots,
-        &standalone_skels,
-        &mut xform_cache,
-        extract_skel_time_samples,
-    )?;
+    let skel_extracted = if skel_roots.is_empty() && standalone_skels.is_empty() {
+        ExtractedSkelData {
+            skeletons: Vec::new(),
+            skinned_bindings: Vec::new(),
+            skel_tracks: Vec::new(),
+        }
+    } else {
+        let mut xform_cache = fallback_xform_cache.unwrap_or_else(|| geom::XformCache::new(time));
+        extract_skel_data(
+            stage,
+            predicate,
+            &skel_roots,
+            &standalone_skels,
+            &mut xform_cache,
+            extract_skel_time_samples,
+        )?
+    };
 
     let up_axis = geom::stage_up_axis(stage)
         .ok()
@@ -798,6 +921,91 @@ fn extract_bundle(
         materialx_by_path,
         skel_tracks: skel_extracted.skel_tracks,
     })
+}
+
+#[inline]
+fn parent_prim_str<'a>(path: &sdf::Path, path_str: &'a str) -> Option<Cow<'a, str>> {
+    if !path_str.contains(['{', '[']) {
+        let slash = path_str.rfind('/')?;
+        return (slash > 0).then(|| Cow::Borrowed(&path_str[..slash]));
+    }
+    path.parent().and_then(|p| {
+        let s = p.as_str();
+        (s != "/").then(|| Cow::Owned(s.to_owned()))
+    })
+}
+
+#[inline]
+fn is_known_imageable_type(type_str: &str) -> bool {
+    matches!(
+        type_str,
+        "Xform"
+            | "Mesh"
+            | "Scope"
+            | "Camera"
+            | "RectLight"
+            | "DistantLight"
+            | "DomeLight"
+            | "DomeLight_1"
+            | "SphereLight"
+            | "SkelRoot"
+            | "Skeleton"
+            | "BasisCurves"
+            | "NurbsCurves"
+            | "NurbsPatch"
+            | "Points"
+            | "Cube"
+            | "Sphere"
+            | "Cone"
+            | "Cylinder"
+            | "Capsule"
+            | "Plane"
+            | "PointInstancer"
+    )
+}
+
+#[inline]
+fn is_known_non_imageable_type(type_str: &str) -> bool {
+    matches!(
+        type_str,
+        "" | "Material" | "Shader" | "NodeGraph" | "SkelAnimation" | "BlendShape" | "GeomSubset"
+    )
+}
+
+/// Compute `(prim_visible, subtree_has_invisible_imageable)` without ancestor walks.
+fn compute_prim_visibility(
+    prim: &openusd::usd::Prim,
+    type_str: &str,
+    time: Option<TimeCode>,
+    parent_invisible: bool,
+) -> Result<(bool, bool), OpenUsdError> {
+    if is_known_non_imageable_type(type_str) {
+        return Ok((true, parent_invisible));
+    }
+    if is_known_imageable_type(type_str) {
+        if parent_invisible {
+            return Ok((false, true));
+        }
+        let own_inv = geom::Imageable::from_prim_unchecked(prim.clone())
+            .visibility_attr()
+            .get_at::<openusd::tf::Token>(time)?
+            .as_deref()
+            == Some(geom::tokens::INVISIBLE);
+        return Ok((!own_inv, own_inv));
+    }
+    if let Some(img) = geom::Imageable::from_prim(prim.clone())? {
+        if parent_invisible {
+            return Ok((false, true));
+        }
+        let own_inv = img
+            .visibility_attr()
+            .get_at::<openusd::tf::Token>(time)?
+            .as_deref()
+            == Some(geom::tokens::INVISIBLE);
+        Ok((!own_inv, own_inv))
+    } else {
+        Ok((true, parent_invisible))
+    }
 }
 
 fn extract_camera(
@@ -1019,6 +1227,7 @@ fn extract_mesh(
     world_raw: gf::Mat4d,
     visible: bool,
     material_path: Option<String>,
+    scratch: &mut TriangulateScratch,
 ) -> Result<UsdMesh, OpenUsdError> {
     let points = decode_vec3_array(usd_mesh.points_attr().get_at::<vt::Value>(time)?)?;
     let face_vertex_counts = usd_mesh
@@ -1031,7 +1240,7 @@ fn extract_mesh(
         .unwrap_or_default();
 
     let (triangle_indices, triangle_corner_indices) =
-        triangulate_mesh(&points, &face_vertex_counts, &face_vertex_indices)?;
+        triangulate_mesh_with_scratch(&points, &face_vertex_counts, &face_vertex_indices, scratch)?;
 
     let (normals_interpolation, normals) = read_normals(usd_mesh, time)?;
     let triangle_corner_normals = expand_primvar_per_corner(
@@ -1132,14 +1341,24 @@ fn expand_primvar_per_corner<T: Copy>(
     };
     match interp {
         UsdInterpolation::Constant => vec![values[0]; triangle_indices.len()],
-        UsdInterpolation::Vertex | UsdInterpolation::Varying => triangle_indices
-            .iter()
-            .filter_map(|&vi| values.get(vi as usize).copied())
-            .collect(),
-        UsdInterpolation::FaceVarying => triangle_corner_indices
-            .iter()
-            .filter_map(|&ci| values.get(ci as usize).copied())
-            .collect(),
+        UsdInterpolation::Vertex | UsdInterpolation::Varying => {
+            let mut out = Vec::with_capacity(triangle_indices.len());
+            for &vi in triangle_indices {
+                if let Some(&val) = values.get(vi as usize) {
+                    out.push(val);
+                }
+            }
+            out
+        }
+        UsdInterpolation::FaceVarying => {
+            let mut out = Vec::with_capacity(triangle_corner_indices.len());
+            for &ci in triangle_corner_indices {
+                if let Some(&val) = values.get(ci as usize) {
+                    out.push(val);
+                }
+            }
+            out
+        }
         UsdInterpolation::Uniform => {
             let mut out = Vec::with_capacity(triangle_indices.len());
             for (face_idx, &count) in face_vertex_counts.iter().enumerate() {
@@ -1469,32 +1688,43 @@ fn extract_skinning_binding(
     })
 }
 
-/// Triangulate polygon faces using 2D projected ear-clipping with fan fallback.
-fn triangulate_mesh(
+#[derive(Default)]
+struct TriangulateScratch {
+    face_verts: Vec<(u32, u32)>,
+    poly: Vec<(u32, u32, [f64; 2])>,
+    rem: Vec<(u32, u32)>,
+}
+
+/// Triangulate polygon faces using fast quad/triangle paths and 2D projected ear-clipping.
+fn triangulate_mesh_with_scratch(
     points: &[[f32; 3]],
     face_vertex_counts: &[i32],
     face_vertex_indices: &[i32],
+    scratch: &mut TriangulateScratch,
 ) -> Result<(Vec<u32>, Vec<u32>), OpenUsdError> {
-    let expected_sum: i64 = face_vertex_counts.iter().copied().map(i64::from).sum();
+    let mut expected_sum = 0_i64;
+    let mut approx_tris = 0_usize;
+    for &c in face_vertex_counts {
+        expected_sum += i64::from(c);
+        if c >= 3 {
+            approx_tris += (c - 2) as usize;
+        }
+    }
     if expected_sum != face_vertex_indices.len() as i64 {
         return Err(OpenUsdError::InvalidTopology(format!(
             "sum of faceVertexCounts ({expected_sum}) != faceVertexIndices len ({})",
             face_vertex_indices.len()
         )));
     }
+    let num_points = points.len();
     for &idx in face_vertex_indices {
-        if idx < 0 || (idx as usize) >= points.len() {
+        if idx < 0 || (idx as usize) >= num_points {
             return Err(OpenUsdError::InvalidTopology(format!(
-                "faceVertexIndex {idx} out of bounds for {} points",
-                points.len()
+                "faceVertexIndex {idx} out of bounds for {num_points} points"
             )));
         }
     }
 
-    let approx_tris: usize = face_vertex_counts
-        .iter()
-        .map(|&c| if c >= 3 { (c - 2) as usize } else { 0 })
-        .sum();
     let mut tri_indices = Vec::with_capacity(approx_tris * 3);
     let mut tri_corners = Vec::with_capacity(approx_tris * 3);
 
@@ -1509,26 +1739,153 @@ fn triangulate_mesh(
             continue;
         }
         if n == 3 {
-            for k in 0..3 {
-                let corner = cursor + k;
-                tri_indices.push(face_vertex_indices[corner] as u32);
-                tri_corners.push(corner as u32);
-            }
+            let c0 = cursor;
+            tri_indices.extend_from_slice(&[
+                face_vertex_indices[c0] as u32,
+                face_vertex_indices[c0 + 1] as u32,
+                face_vertex_indices[c0 + 2] as u32,
+            ]);
+            tri_corners.extend_from_slice(&[c0 as u32, (c0 + 1) as u32, (c0 + 2) as u32]);
             cursor += 3;
             continue;
         }
+        if n == 4 {
+            triangulate_quad(
+                points,
+                face_vertex_indices,
+                cursor,
+                &mut tri_indices,
+                &mut tri_corners,
+            );
+            cursor += 4;
+            continue;
+        }
 
-        let face_verts: Vec<(u32, u32)> = (0..n)
-            .map(|k| {
-                let corner = cursor + k;
-                (face_vertex_indices[corner] as u32, corner as u32)
-            })
-            .collect();
-        ear_clip_face(points, &face_verts, &mut tri_indices, &mut tri_corners);
+        scratch.face_verts.clear();
+        scratch.face_verts.reserve(n);
+        for k in 0..n {
+            let corner = cursor + k;
+            scratch
+                .face_verts
+                .push((face_vertex_indices[corner] as u32, corner as u32));
+        }
+        ear_clip_face(
+            points,
+            &scratch.face_verts,
+            &mut tri_indices,
+            &mut tri_corners,
+            &mut scratch.poly,
+            &mut scratch.rem,
+        );
         cursor += n;
     }
 
     Ok((tri_indices, tri_corners))
+}
+
+#[inline]
+fn project_2d(p: [f32; 3], nx: f64, ny: f64, nz: f64, ax: f64, ay: f64, az: f64) -> [f64; 2] {
+    let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+    if ax >= ay && ax >= az {
+        if nx >= 0.0 { [y, z] } else { [z, y] }
+    } else if ay >= az {
+        if ny >= 0.0 { [z, x] } else { [x, z] }
+    } else if nz >= 0.0 {
+        [x, y]
+    } else {
+        [y, x]
+    }
+}
+
+/// Zero-allocation quad triangulation matching `ear_clip_face` parity and winding.
+#[inline]
+fn triangulate_quad(
+    points: &[[f32; 3]],
+    face_vertex_indices: &[i32],
+    cursor: usize,
+    tri_indices: &mut Vec<u32>,
+    tri_corners: &mut Vec<u32>,
+) {
+    let v = [
+        face_vertex_indices[cursor] as u32,
+        face_vertex_indices[cursor + 1] as u32,
+        face_vertex_indices[cursor + 2] as u32,
+        face_vertex_indices[cursor + 3] as u32,
+    ];
+    let c = [
+        cursor as u32,
+        (cursor + 1) as u32,
+        (cursor + 2) as u32,
+        (cursor + 3) as u32,
+    ];
+    let pts = [
+        points[v[0] as usize],
+        points[v[1] as usize],
+        points[v[2] as usize],
+        points[v[3] as usize],
+    ];
+    let mut nx = 0.0_f64;
+    let mut ny = 0.0_f64;
+    let mut nz = 0.0_f64;
+    for i in 0..4 {
+        let a = pts[i];
+        let b = pts[(i + 1) & 3];
+        nx += f64::from(a[1] - b[1]) * f64::from(a[2] + b[2]);
+        ny += f64::from(a[2] - b[2]) * f64::from(a[0] + b[0]);
+        nz += f64::from(a[0] - b[0]) * f64::from(a[1] + b[1]);
+    }
+    let ax = nx.abs();
+    let ay = ny.abs();
+    let az = nz.abs();
+    if ax < 1e-12 && ay < 1e-12 && az < 1e-12 {
+        tri_indices.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+        tri_corners.extend_from_slice(&[c[0], c[1], c[2], c[0], c[2], c[3]]);
+        return;
+    }
+
+    let mut p = [
+        project_2d(pts[0], nx, ny, nz, ax, ay, az),
+        project_2d(pts[1], nx, ny, nz, ax, ay, az),
+        project_2d(pts[2], nx, ny, nz, ax, ay, az),
+        project_2d(pts[3], nx, ny, nz, ax, ay, az),
+    ];
+    let area2 = (p[0][0] * p[1][1] - p[1][0] * p[0][1])
+        + (p[1][0] * p[2][1] - p[2][0] * p[1][1])
+        + (p[2][0] * p[3][1] - p[3][0] * p[2][1])
+        + (p[3][0] * p[0][1] - p[0][0] * p[3][1]);
+    if area2 < 0.0 {
+        p[0][0] = -p[0][0];
+        p[1][0] = -p[1][0];
+        p[2][0] = -p[2][0];
+        p[3][0] = -p[3][0];
+    }
+
+    for i in 0..4 {
+        let prev = (i + 3) & 3;
+        let next = (i + 1) & 3;
+        let opp = (i + 2) & 3;
+        if orient2d(p[prev], p[i], p[next]) <= 1e-12 {
+            continue;
+        }
+        if point_in_triangle_2d(p[opp], p[prev], p[i], p[next]) {
+            continue;
+        }
+        let rem = match i {
+            1 => [prev, next, opp],
+            2 => [opp, prev, next],
+            _ => [next, opp, prev],
+        };
+        tri_indices.extend_from_slice(&[
+            v[prev], v[i], v[next], v[rem[0]], v[rem[1]], v[rem[2]],
+        ]);
+        tri_corners.extend_from_slice(&[
+            c[prev], c[i], c[next], c[rem[0]], c[rem[1]], c[rem[2]],
+        ]);
+        return;
+    }
+
+    tri_indices.extend_from_slice(&[v[0], v[1], v[2], v[0], v[2], v[3]]);
+    tri_corners.extend_from_slice(&[c[0], c[1], c[2], c[0], c[2], c[3]]);
 }
 
 fn ear_clip_face(
@@ -1536,6 +1893,8 @@ fn ear_clip_face(
     face_verts: &[(u32, u32)],
     tri_indices: &mut Vec<u32>,
     tri_corners: &mut Vec<u32>,
+    poly: &mut Vec<(u32, u32, [f64; 2])>,
+    rem: &mut Vec<(u32, u32)>,
 ) {
     // Compute Newell polygon normal to pick the best 2D projection plane.
     let mut nx = 0.0_f64;
@@ -1557,23 +1916,11 @@ fn ear_clip_face(
         return;
     }
 
-    let project = |p: [f32; 3]| -> [f64; 2] {
-        let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
-        if ax >= ay && ax >= az {
-            if nx >= 0.0 { [y, z] } else { [z, y] }
-        } else if ay >= az {
-            if ny >= 0.0 { [z, x] } else { [x, z] }
-        } else if nz >= 0.0 {
-            [x, y]
-        } else {
-            [y, x]
-        }
-    };
-
-    let mut poly: Vec<(u32, u32, [f64; 2])> = face_verts
-        .iter()
-        .map(|&(vi, ci)| (vi, ci, project(points[vi as usize])))
-        .collect();
+    poly.clear();
+    poly.reserve(count);
+    for &(vi, ci) in face_verts {
+        poly.push((vi, ci, project_2d(points[vi as usize], nx, ny, nz, ax, ay, az)));
+    }
 
     // Ensure positive (CCW) signed area in 2D projection.
     let area2: f64 = (0..poly.len())
@@ -1585,7 +1932,7 @@ fn ear_clip_face(
         .sum();
     if area2 < 0.0 {
         // Orientation flips only the 2D ear predicate, not the emitted winding.
-        for item in &mut poly {
+        for item in poly.iter_mut() {
             item.2[0] = -item.2[0];
         }
     }
@@ -1616,8 +1963,9 @@ fn ear_clip_face(
         }
         if !clipped {
             // Degenerate or self-intersecting polygon: finish remaining vertices with a fan.
-            let rem: Vec<(u32, u32)> = poly.into_iter().map(|(v, c, _)| (v, c)).collect();
-            emit_fan(&rem, tri_indices, tri_corners);
+            rem.clear();
+            rem.extend(poly.iter().map(|&(v, c, _)| (v, c)));
+            emit_fan(rem, tri_indices, tri_corners);
             return;
         }
     }

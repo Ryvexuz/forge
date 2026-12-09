@@ -1,9 +1,10 @@
 use foundation::native::{NativeLib, NativeLocator};
 use scene::openusd_bridge::UsdLoadOptions;
 use scene::usd_backend::{
-    load_render_scene, load_render_scene_with, PixarNativeUsdBackend, PureRustUsdBackend,
-    UsdBackend, UsdBackendCapabilities, UsdBackendError, UsdBackendKind, UsdCameraSpec,
-    UsdLightKind, UsdLightSpec, UsdMaterialSpec, UsdRenderScene, UsdStageMetrics,
+    load_render_scene, load_render_scene_auto, load_render_scene_with, PixarNativeUsdBackend,
+    PureRustUsdBackend, UsdBackend, UsdBackendCapabilities, UsdBackendError, UsdBackendKind,
+    UsdBackendSelector, UsdCameraSpec, UsdLightKind, UsdLightSpec, UsdMaterialSpec, UsdRenderScene,
+    UsdSelectionPolicy, UsdStageMetrics, UsdWorkloadHints,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,16 +55,21 @@ fn pixar_native_missing_bridge_returns_clean_not_provisioned_error() {
     assert!(matches!(err, UsdBackendError::NotProvisioned(_)), "err={err:?}");
     assert!(err.to_string().contains("not yet provisioned"));
 
-    // Also verify default `load_render_scene_with(PixarNative)` fails cleanly when env var is unset
-    if std::env::var_os("BROADSWORD_USD_BRIDGE_DLL").is_none() {
-        let err2 = load_render_scene_with(
-            UsdBackendKind::PixarNative,
-            Path::new("scene.usda"),
-            &UsdLoadOptions::default(),
-        )
-        .expect_err("unset env must fail cleanly");
-        assert!(matches!(err2, UsdBackendError::NotProvisioned(_)), "err2={err2:?}");
-    }
+    // Verify `load_render_scene_with(PixarNative)` either succeeds via NativeLib::OpenUsd
+    // (failing on nonexistent stage file with NativeFailure) or fails cleanly with NotProvisioned.
+    let err2 = load_render_scene_with(
+        UsdBackendKind::PixarNative,
+        Path::new("nonexistent_stage_for_test.usda"),
+        &UsdLoadOptions::default(),
+    )
+    .expect_err("nonexistent stage must fail");
+    assert!(
+        matches!(
+            err2,
+            UsdBackendError::NotProvisioned(_) | UsdBackendError::NativeFailure(_)
+        ),
+        "err2={err2:?}"
+    );
 }
 
 #[test]
@@ -338,4 +344,168 @@ fn kitchen_set_loads_via_unified_usd_backend() {
     assert_eq!(scene.meshes.len(), 1788);
     assert_eq!(scene.total_triangle_count(), 536_949);
     assert!(scene.metrics.composition_errors.is_empty());
+}
+
+#[test]
+fn usd_backend_selector_policy_and_fallback_work_cleanly() {
+    let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .expect("discover broadsword.toml")
+        .resolve(NativeLib::UsdFixtures)
+        .expect("resolve openusd-fixtures");
+    let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
+
+    // 1. Default hints on small/standard stage -> PureRust (even if PixarNative is provisioned)
+    let selector_default = UsdBackendSelector::default();
+    let d_default = selector_default.select(Some(&kitchen_path), &UsdWorkloadHints::default());
+    assert_eq!(d_default.chosen, UsdBackendKind::PureRust);
+    assert!(!d_default.fallback_used);
+    assert!(d_default.capability_notice.is_none());
+
+    // 2. When PixarNative is NOT provisioned, requesting Hydra/MaterialX/large stage falls back cleanly to PureRust
+    let missing_dll = Path::new("C:/nonexistent_broadsword_dir/bsw_usd_bridge.dll");
+    let unprovisioned_selector = UsdBackendSelector::with_native_backend(
+        UsdSelectionPolicy::default(),
+        PixarNativeUsdBackend::from_dll_path(missing_dll, true),
+    );
+    for hints in [
+        UsdWorkloadHints {
+            requires_materialx: true,
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            requires_hydra: true,
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            requires_plugin_discovery: true,
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            estimated_prim_count: Some(50_000),
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            stage_file_bytes: Some(64 * 1024 * 1024),
+            ..Default::default()
+        },
+    ] {
+        let dec = unprovisioned_selector.select(Some(&kitchen_path), &hints);
+        assert_eq!(dec.chosen, UsdBackendKind::PureRust, "dec={dec:?}");
+        assert!(!dec.native_provisioned);
+        assert!(dec.fallback_used);
+        let notice = dec
+            .capability_notice
+            .as_deref()
+            .expect("fallback must emit capability notice");
+        assert!(notice.contains("openusd-native"), "notice={notice}");
+    }
+
+    // End-to-end load through unprovisioned selector falls back cleanly to PureRust
+    let (loaded, dec) = unprovisioned_selector
+        .load_render_scene(
+            &kitchen_path,
+            &UsdLoadOptions::default(),
+            &UsdWorkloadHints {
+                requires_materialx: true,
+                ..Default::default()
+            },
+        )
+        .expect("fallback load succeeds");
+    assert_eq!(loaded.backend, UsdBackendKind::PureRust);
+    assert!(dec.fallback_used);
+    assert_eq!(loaded.prims.len(), 2742);
+}
+
+#[test]
+fn pixar_native_live_load_and_auto_selector_match_pure_rust_parity() {
+    let native = PixarNativeUsdBackend::new(true);
+    let caps = native.capabilities();
+    if !caps.available && std::env::var_os("CI").is_some() {
+        // Optional `openusd-native` is not staged in default CI runs.
+        return;
+    }
+    assert!(
+        caps.available,
+        "PixarNativeUsdBackend must be provisioned locally (`openusd-native` + build_bridge.py); got: {:?}",
+        caps.backend_version
+    );
+    assert!(caps.supports_materialx);
+    assert!(caps.supports_hydra);
+    assert!(caps.supports_plugin_discovery);
+
+    let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .expect("discover broadsword.toml")
+        .resolve(NativeLib::UsdFixtures)
+        .expect("resolve openusd-fixtures");
+    let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
+
+    // 1. Auto-selector picks PureRust for default hints, PixarNative for MaterialX/Hydra/size thresholds
+    let selector = UsdBackendSelector::default();
+    let d_plain = selector.select(Some(&kitchen_path), &UsdWorkloadHints::default());
+    assert_eq!(d_plain.chosen, UsdBackendKind::PureRust);
+    assert!(d_plain.native_provisioned);
+
+    let (nat_kitchen, d_mtlx) = load_render_scene_auto(
+        &kitchen_path,
+        &UsdLoadOptions::default(),
+        &UsdSelectionPolicy::default(),
+        &UsdWorkloadHints {
+            requires_materialx: true,
+            ..Default::default()
+        },
+    )
+    .expect("auto-selected PixarNative load Kitchen_set");
+    assert_eq!(d_mtlx.chosen, UsdBackendKind::PixarNative);
+    assert!(!d_mtlx.fallback_used);
+    assert!(d_mtlx.capability_notice.is_none());
+    assert_eq!(nat_kitchen.backend, UsdBackendKind::PixarNative);
+
+    let d_hydra = selector.select(
+        Some(&kitchen_path),
+        &UsdWorkloadHints {
+            requires_hydra: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(d_hydra.chosen, UsdBackendKind::PixarNative);
+
+    let d_prims = selector.select(
+        Some(&kitchen_path),
+        &UsdWorkloadHints {
+            estimated_prim_count: Some(30_000),
+            ..Default::default()
+        },
+    );
+    assert_eq!(d_prims.chosen, UsdBackendKind::PixarNative);
+
+    // 2. Compare PureRust vs PixarNative parity on Kitchen_set.usd
+    let rust_kitchen = PureRustUsdBackend::new(true)
+        .load_render_scene(&kitchen_path, &UsdLoadOptions::default())
+        .expect("PureRust load Kitchen_set");
+    assert_eq!(nat_kitchen.prims.len(), rust_kitchen.prims.len());
+    assert_eq!(nat_kitchen.meshes.len(), rust_kitchen.meshes.len());
+    assert_eq!(
+        nat_kitchen.total_triangle_count(),
+        rust_kitchen.total_triangle_count()
+    );
+    assert!(
+        nat_kitchen.metrics.composition_errors.is_empty(),
+        "nat_kitchen composition_errors: {:?}",
+        nat_kitchen.metrics.composition_errors
+    );
+
+    let mut max_xform_diff = 0.0_f64;
+    for (rp, np) in rust_kitchen.prims.iter().zip(nat_kitchen.prims.iter()) {
+        assert_eq!(rp.path, np.path);
+        for r in 0..4 {
+            for c in 0..4 {
+                max_xform_diff = max_xform_diff
+                    .max((rp.world_transform_f64[r][c] - np.world_transform_f64[r][c]).abs());
+            }
+        }
+    }
+    assert!(
+        max_xform_diff <= 5.2e-13,
+        "Kitchen_set world_transform_f64 parity diff {max_xform_diff:e} > 5.2e-13"
+    );
 }

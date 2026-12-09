@@ -55,6 +55,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -689,13 +690,23 @@ void extract_light_common(const UsdLuxLightAPI& api, UsdTimeCode tc, BswUsdLight
 
 class ErrorCollector : public TfDiagnosticMgr::Delegate {
 public:
-    explicit ErrorCollector(std::vector<std::string>& out) : out_(out) {}
-    void IssueError(const TfError& err) override { out_.push_back(err.GetCommentary()); }
-    void IssueFatalError(const TfCallContext&, const std::string& msg) override { out_.push_back(msg); }
+    explicit ErrorCollector(std::vector<std::string>& out)
+        : out_(out), owner_(std::this_thread::get_id()) {}
+    void IssueError(const TfError& err) override {
+        if (std::this_thread::get_id() == owner_) {
+            out_.push_back(err.GetCommentary());
+        }
+    }
+    void IssueFatalError(const TfCallContext&, const std::string& msg) override {
+        if (std::this_thread::get_id() == owner_) {
+            out_.push_back(msg);
+        }
+    }
     void IssueStatus(const TfStatus&) override {}
     void IssueWarning(const TfWarning&) override {}
 private:
     std::vector<std::string>& out_;
+    std::thread::id owner_;
 };
 
 } // namespace

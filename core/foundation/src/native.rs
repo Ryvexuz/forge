@@ -30,10 +30,12 @@ pub enum NativeLib {
     ProjGdal,
     /// OpenUSD fixtures (`BROADSWORD_USD_FIXTURES_DIR` / `native_usd_fixtures_dir`).
     UsdFixtures,
+    /// Optional headless Pixar OpenUSD C++ SDK (`BROADSWORD_OPENUSD_DIR` / `native_openusd_dir`).
+    OpenUsd,
 }
 
 impl NativeLib {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Base,
         Self::Ffmpeg,
         Self::Ocio,
@@ -42,6 +44,7 @@ impl NativeLib {
         Self::Occt,
         Self::ProjGdal,
         Self::UsdFixtures,
+        Self::OpenUsd,
     ];
 
     #[inline]
@@ -55,6 +58,7 @@ impl NativeLib {
             Self::Occt => "BROADSWORD_OCCT_DIR",
             Self::ProjGdal => "BROADSWORD_PROJ_GDAL_DIR",
             Self::UsdFixtures => "BROADSWORD_USD_FIXTURES_DIR",
+            Self::OpenUsd => "BROADSWORD_OPENUSD_DIR",
         }
     }
 
@@ -69,6 +73,7 @@ impl NativeLib {
             Self::Occt => "native_occt_dir",
             Self::ProjGdal => "native_proj_gdal_dir",
             Self::UsdFixtures => "native_usd_fixtures_dir",
+            Self::OpenUsd => "native_openusd_dir",
         }
     }
 }

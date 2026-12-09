@@ -29,7 +29,7 @@ CONDA_PKGS = [
     {
         "name": "openusd",
         "url": "https://conda.anaconda.org/conda-forge/win-64/openusd-26.08-py313hba7eaf8_3.conda",
-        "sha256": None,
+        "sha256": "b2a367d2caf253ca62d11ced54ef3f00b5479f97b988a9a3fd7e55f44ab1f64e",
         "license": "TOST-1.0 AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND JSON AND BSL-1.0",
     },
     {
@@ -73,6 +73,71 @@ LINK_LIBS = [
     "usd_python.lib",
     "python313.lib",
 ]
+
+
+def _strip_comment(line: str) -> str:
+    in_quote = False
+    for idx, ch in enumerate(line):
+        if ch == '"':
+            in_quote = not in_quote
+        elif ch == "#" and not in_quote:
+            return line[:idx]
+    return line
+
+
+def _parse_flat_toml(path: pathlib.Path) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = _strip_comment(raw_line).strip()
+        if not line or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            entries[key] = val[1:-1]
+    return entries
+
+
+def _validate_relative(raw: str, source: str) -> pathlib.Path:
+    if not raw or not raw.strip():
+        raise RuntimeError(f"empty relative path from {source}")
+    if "\0" in raw or raw.startswith("/") or raw.startswith("\\"):
+        raise RuntimeError(f"invalid relative path {raw!r} from {source}")
+    if len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":":
+        raise RuntimeError(f"drive prefix forbidden in {raw!r} from {source}")
+    parts = [p for p in raw.replace("\\", "/").split("/") if p and p != "."]
+    if ".." in parts or not parts:
+        raise RuntimeError(f"traversal forbidden in {raw!r} from {source}")
+    return pathlib.Path(*parts)
+
+
+def discover_openusd_root(start_dir: pathlib.Path) -> pathlib.Path:
+    for ancestor in [start_dir, *start_dir.parents]:
+        candidate = ancestor / "broadsword.toml"
+        if not candidate.is_file():
+            continue
+        entries = _parse_flat_toml(candidate)
+        if "[crate]" in candidate.read_text(encoding="utf-8"):
+            continue
+        if "native_openusd_dir" in entries or "root" in entries:
+            root = candidate.parent.resolve()
+            override = os.environ.get("BROADSWORD_OPENUSD_DIR", "").strip()
+            if override:
+                rel = _validate_relative(override, "BROADSWORD_OPENUSD_DIR")
+            elif "native_openusd_dir" in entries:
+                rel = _validate_relative(
+                    entries["native_openusd_dir"], "broadsword.toml:native_openusd_dir"
+                )
+            else:
+                raise RuntimeError(f"missing `native_openusd_dir` in {candidate}")
+            sdk_root = (root / rel).resolve()
+            try:
+                sdk_root.relative_to(root)
+            except ValueError as exc:
+                raise RuntimeError(f"OpenUSD path {sdk_root} escapes root {root}") from exc
+            return sdk_root
+    raise RuntimeError(f"could not find orchestration broadsword.toml above {start_dir}")
 
 
 def find_vcvars64() -> pathlib.Path:
@@ -152,12 +217,34 @@ def build_bridge(sdk_dir: pathlib.Path, out_dir: pathlib.Path) -> pathlib.Path:
                 shutil.rmtree(usd_plug_dst)
             shutil.copytree(usd_plug_src, usd_plug_dst)
 
+    # Ensure Python 3.13 runtime DLL is adjacent to bsw_usd_bridge.dll
+    staged_py_dll = sdk_dir / "python313.dll"
+    out_py_dll = out_dir / "python313.dll"
+    if staged_py_dll.is_file():
+        if not out_py_dll.is_file() or out_py_dll.stat().st_size != staged_py_dll.stat().st_size:
+            shutil.copy2(staged_py_dll, out_py_dll)
+    elif not out_py_dll.is_file():
+        fallback_py = pathlib.Path(sys.base_prefix) / "python313.dll"
+        if not fallback_py.is_file():
+            raise FileNotFoundError(
+                f"Expected Python 3.13 runtime DLL at {staged_py_dll} or {fallback_py}"
+            )
+        shutil.copy2(fallback_py, out_py_dll)
+
     dll_out = out_dir / "bsw_usd_bridge.dll"
     vcvars = find_vcvars64()
     inc_usd = sdk_dir / "Library" / "include"
-    inc_py = pathlib.Path(sys.base_prefix) / "include"
+    inc_py = (
+        sdk_dir / "include"
+        if (sdk_dir / "include" / "Python.h").is_file()
+        else pathlib.Path(sys.base_prefix) / "include"
+    )
     lib_usd = sdk_dir / "Library" / "lib"
-    lib_py = pathlib.Path(sys.base_prefix) / "libs"
+    lib_py = (
+        sdk_dir / "libs"
+        if (sdk_dir / "libs" / "python313.lib").is_file()
+        else pathlib.Path(sys.base_prefix) / "libs"
+    )
 
     with tempfile.TemporaryDirectory() as td:
         bat = pathlib.Path(td) / "build_bsw_usd.bat"
@@ -191,8 +278,8 @@ def main() -> int:
     parser.add_argument(
         "--sdk-dir",
         type=pathlib.Path,
-        required=True,
-        help="Directory to extract/read headless conda-forge OpenUSD 26.08 SDK",
+        default=None,
+        help="Directory holding staged conda-forge OpenUSD 26.08 SDK (default: NativeLib::OpenUsd from broadsword.toml)",
     )
     parser.add_argument(
         "--out-dir",
@@ -201,11 +288,19 @@ def main() -> int:
         help="Output directory for bsw_usd_bridge.dll + runtime DLLs (default: <sdk-dir>/Library/bin)",
     )
     args = parser.parse_args()
-    sdk_dir = args.sdk_dir.resolve()
+    if args.sdk_dir is not None:
+        sdk_dir = args.sdk_dir.resolve()
+        provision_sdk(sdk_dir)
+    else:
+        sdk_dir = discover_openusd_root(pathlib.Path(__file__).resolve().parent)
+        marker = sdk_dir / "Library" / "include" / "pxr" / "usd" / "usd" / "stage.h"
+        if not marker.is_file():
+            raise RuntimeError(
+                f"OpenUSD SDK not staged at {sdk_dir}; run `python -I scripts/native_deps.py fetch openusd-native` first"
+            )
     out_dir = args.out_dir.resolve() if args.out_dir else (sdk_dir / "Library" / "bin")
-    provision_sdk(sdk_dir)
     dll = build_bridge(sdk_dir, out_dir)
-    print(f"Built {dll}")
+    print(f"Built {dll} ({dll.stat().st_size} bytes)")
     return 0
 
 

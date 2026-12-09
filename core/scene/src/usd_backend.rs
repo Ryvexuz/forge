@@ -18,10 +18,13 @@ use crate::openusd_bridge::{
 use crate::scene::{Mesh, Scene};
 use core::ffi::{c_char, c_void, CStr};
 use foundation::dynlib::{DynLib, DynLibError};
+use foundation::native::{resolve_current_dir, resolve_from_manifest_or_cwd, NativeLib};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Environment variable pointing to an opt-in compiled `bsw_usd_bridge.dll` / `.so` / `.dylib`.
 pub const ENV_USD_BRIDGE_DLL: &str = "BROADSWORD_USD_BRIDGE_DLL";
@@ -627,13 +630,34 @@ impl PixarNativeUsdBackend {
                 )));
             }
         }
+        if let Ok(openusd_dir) = resolve_from_manifest_or_cwd(
+            NativeLib::OpenUsd,
+            option_env!("CARGO_MANIFEST_DIR"),
+        )
+        .or_else(|_| resolve_current_dir(NativeLib::OpenUsd))
+        {
+            for cand in native_bridge_candidates(&openusd_dir) {
+                if cand.is_file() {
+                    return Ok(cand);
+                }
+            }
+        }
         Err(UsdBackendError::NotProvisioned(format!(
-            "PixarNative C++ OpenUSD bridge is not yet provisioned (set {ENV_USD_BRIDGE_DLL} after running core/scene/native/build_bridge.py)"
+            "PixarNative C++ OpenUSD bridge is not yet provisioned (run `python -I scripts/native_deps.py fetch openusd-native` + `core/scene/native/build_bridge.py`, or set {ENV_USD_BRIDGE_DLL})"
         )))
     }
 
-    fn open_bridge(&self) -> Result<NativeBridgeFns, UsdBackendError> {
+    fn open_bridge(&self) -> Result<&'static NativeBridgeFns, UsdBackendError> {
+        static BRIDGE_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, &'static NativeBridgeFns>>> =
+            OnceLock::new();
         let dll_path = self.resolve_dll_path()?;
+        let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&fns) = guard.get(&dll_path) {
+                return Ok(fns);
+            }
+        }
         let lib = match (dll_path.parent(), dll_path.file_name().and_then(|s| s.to_str())) {
             (Some(dir), Some(name)) if !dir.as_os_str().is_empty() => {
                 DynLib::open_in_dir(dir, name)?
@@ -663,13 +687,18 @@ impl PixarNativeUsdBackend {
         let free_string: unsafe extern "C" fn(*mut c_char) =
             unsafe { lib.symbol_str("bsw_usd_free_string") }?;
 
-        Ok(NativeBridgeFns {
-            _lib: lib,
+        // Leak the OS module handle for process lifetime so Pixar OpenUSD C++ static
+        // singletons (PlugRegistry, TfType, TBB) are never torn down and reloaded.
+        let fns: &'static NativeBridgeFns = Box::leak(Box::new(NativeBridgeFns {
+            _lib: lib.leak(),
             backend_info,
             load_render_scene,
             free_render_scene,
             free_string,
-        })
+        }));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = *guard.entry(dll_path).or_insert(fns);
+        Ok(entry)
     }
 }
 
@@ -822,6 +851,276 @@ pub fn load_render_scene_with(
     }
 }
 
+fn native_bridge_candidates(openusd_dir: &Path) -> [PathBuf; 3] {
+    #[cfg(windows)]
+    let lib_name = "bsw_usd_bridge.dll";
+    #[cfg(target_os = "macos")]
+    let lib_name = "libbsw_usd_bridge.dylib";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let lib_name = "libbsw_usd_bridge.so";
+
+    [
+        openusd_dir.join("Library").join("bin").join(lib_name),
+        openusd_dir.join("bin").join(lib_name),
+        openusd_dir.join("lib").join(lib_name),
+    ]
+}
+
+/// Default stage file size threshold (32 MiB) above which [`UsdSelectionPolicy`] prefers
+/// `PixarNative` when provisioned.
+pub const DEFAULT_NATIVE_FILE_BYTES_THRESHOLD: u64 = 32 * 1024 * 1024;
+
+/// Default prim-count threshold above which [`UsdSelectionPolicy`] prefers `PixarNative`
+/// when provisioned.
+pub const DEFAULT_NATIVE_PRIM_COUNT_THRESHOLD: usize = 25_000;
+
+/// Policy governing automatic selection between [`PureRustUsdBackend`] and
+/// [`PixarNativeUsdBackend`].
+///
+/// By default, [`UsdBackendSelector`] chooses `PureRust` whenever it is sufficient and
+/// only escalates to `PixarNative` when it is provisioned AND requested for MaterialX/Hydra,
+/// plugin discovery, or stages exceeding configured size/prim thresholds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsdSelectionPolicy {
+    /// Optional explicit override forcing `PureRust` or `PixarNative`.
+    pub forced_backend: Option<UsdBackendKind>,
+    /// Escalate to `PixarNative` when MaterialX shading/execution is requested.
+    pub prefer_native_for_materialx: bool,
+    /// Escalate to `PixarNative` when Hydra rendering/imaging is requested.
+    pub prefer_native_for_hydra: bool,
+    /// Escalate to `PixarNative` when USD plugin/ArResolver discovery is requested.
+    pub prefer_native_for_plugins: bool,
+    /// Escalate to `PixarNative` when input stage file bytes meet or exceed this threshold.
+    pub native_file_bytes_threshold: Option<u64>,
+    /// Escalate to `PixarNative` when estimated prim count meets or exceeds this threshold.
+    pub native_prim_count_threshold: Option<usize>,
+    /// Fall back to `PureRust` with a capability notice when `PixarNative` is preferred (or
+    /// forced when `allow_fallback_on_forced` is set) but `openusd-native` is not provisioned.
+    pub allow_fallback_to_pure_rust: bool,
+    /// Whether `UsdSkelAnimation` timeSamples should be sampled during scene extraction.
+    pub extract_skel_time_samples: bool,
+}
+
+impl Default for UsdSelectionPolicy {
+    fn default() -> Self {
+        Self {
+            forced_backend: None,
+            prefer_native_for_materialx: true,
+            prefer_native_for_hydra: true,
+            prefer_native_for_plugins: true,
+            native_file_bytes_threshold: Some(DEFAULT_NATIVE_FILE_BYTES_THRESHOLD),
+            native_prim_count_threshold: Some(DEFAULT_NATIVE_PRIM_COUNT_THRESHOLD),
+            allow_fallback_to_pure_rust: true,
+            extract_skel_time_samples: true,
+        }
+    }
+}
+
+/// Workload and stage hints inspected by [`UsdBackendSelector::select`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsdWorkloadHints {
+    /// Caller requires full MaterialX stdlib/nodegraph evaluation.
+    pub requires_materialx: bool,
+    /// Caller requires Hydra rendering/imaging delegation.
+    pub requires_hydra: bool,
+    /// Caller requires USD `plugInfo.json` / custom `ArResolver` plugin discovery.
+    pub requires_plugin_discovery: bool,
+    /// Optional known/estimated prim count for the target stage.
+    pub estimated_prim_count: Option<usize>,
+    /// Optional explicit stage byte size (if `None`, `select` inspects `fs::metadata(path)`).
+    pub stage_file_bytes: Option<u64>,
+}
+
+/// Outcome of [`UsdBackendSelector::select`] explaining the chosen backend and any fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsdSelectionDecision {
+    pub chosen: UsdBackendKind,
+    pub native_provisioned: bool,
+    pub fallback_used: bool,
+    pub reason: String,
+    pub capability_notice: Option<String>,
+}
+
+/// Policy-driven selector choosing between [`PureRustUsdBackend`] and [`PixarNativeUsdBackend`].
+#[derive(Debug)]
+pub struct UsdBackendSelector {
+    policy: UsdSelectionPolicy,
+    native_backend: PixarNativeUsdBackend,
+}
+
+impl Default for UsdBackendSelector {
+    fn default() -> Self {
+        Self::new(UsdSelectionPolicy::default())
+    }
+}
+
+impl UsdBackendSelector {
+    /// Create a selector using default `PixarNativeUsdBackend` discovery.
+    #[must_use]
+    pub fn new(policy: UsdSelectionPolicy) -> Self {
+        let skel = policy.extract_skel_time_samples;
+        Self {
+            policy,
+            native_backend: PixarNativeUsdBackend::new(skel),
+        }
+    }
+
+    /// Create a selector with an explicit [`PixarNativeUsdBackend`] (e.g. targeting a custom DLL path).
+    #[must_use]
+    pub fn with_native_backend(
+        policy: UsdSelectionPolicy,
+        mut native_backend: PixarNativeUsdBackend,
+    ) -> Self {
+        native_backend.extract_skel_time_samples = policy.extract_skel_time_samples;
+        Self {
+            policy,
+            native_backend,
+        }
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> &UsdSelectionPolicy {
+        &self.policy
+    }
+
+    /// Evaluate `policy` against `hints` and stage metadata, returning a [`UsdSelectionDecision`].
+    #[must_use]
+    pub fn select(&self, path: Option<&Path>, hints: &UsdWorkloadHints) -> UsdSelectionDecision {
+        let native_caps = self.native_backend.capabilities();
+        let native_provisioned = native_caps.available;
+
+        if let Some(forced) = self.policy.forced_backend {
+            return match forced {
+                UsdBackendKind::PureRust => UsdSelectionDecision {
+                    chosen: UsdBackendKind::PureRust,
+                    native_provisioned,
+                    fallback_used: false,
+                    reason: "policy forced PureRust".to_owned(),
+                    capability_notice: None,
+                },
+                UsdBackendKind::PixarNative if native_provisioned => UsdSelectionDecision {
+                    chosen: UsdBackendKind::PixarNative,
+                    native_provisioned: true,
+                    fallback_used: false,
+                    reason: "policy forced PixarNative".to_owned(),
+                    capability_notice: None,
+                },
+                UsdBackendKind::PixarNative => {
+                    let notice =
+                        "PixarNative requested by policy, but optional openusd-native is not staged/built; falling back to PureRust"
+                            .to_owned();
+                    UsdSelectionDecision {
+                        chosen: if self.policy.allow_fallback_to_pure_rust {
+                            UsdBackendKind::PureRust
+                        } else {
+                            UsdBackendKind::PixarNative
+                        },
+                        native_provisioned: false,
+                        fallback_used: self.policy.allow_fallback_to_pure_rust,
+                        reason: "policy forced PixarNative (unprovisioned)".to_owned(),
+                        capability_notice: Some(notice),
+                    }
+                }
+            };
+        }
+
+        let mut triggers: Vec<String> = Vec::new();
+        if hints.requires_hydra && self.policy.prefer_native_for_hydra {
+            triggers.push("Hydra imaging requested".to_owned());
+        }
+        if hints.requires_materialx && self.policy.prefer_native_for_materialx {
+            triggers.push("MaterialX shading requested".to_owned());
+        }
+        if hints.requires_plugin_discovery && self.policy.prefer_native_for_plugins {
+            triggers.push("USD plugin discovery requested".to_owned());
+        }
+        if let (Some(est), Some(thresh)) = (
+            hints.estimated_prim_count,
+            self.policy.native_prim_count_threshold,
+        ) {
+            if est >= thresh {
+                triggers.push(format!("estimated prim count {est} >= threshold {thresh}"));
+            }
+        }
+        if let Some(byte_thresh) = self.policy.native_file_bytes_threshold {
+            let file_bytes = hints.stage_file_bytes.or_else(|| {
+                path.and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
+            });
+            if let Some(bytes) = file_bytes {
+                if bytes >= byte_thresh {
+                    triggers.push(format!("stage size {bytes} bytes >= threshold {byte_thresh}"));
+                }
+            }
+        }
+
+        if triggers.is_empty() {
+            return UsdSelectionDecision {
+                chosen: UsdBackendKind::PureRust,
+                native_provisioned,
+                fallback_used: false,
+                reason: "PureRust sufficient for stage and workload".to_owned(),
+                capability_notice: None,
+            };
+        }
+
+        let trigger_summary = triggers.join("; ");
+        if native_provisioned {
+            return UsdSelectionDecision {
+                chosen: UsdBackendKind::PixarNative,
+                native_provisioned: true,
+                fallback_used: false,
+                reason: format!("auto-selected PixarNative ({trigger_summary})"),
+                capability_notice: None,
+            };
+        }
+
+        let notice = format!(
+            "PixarNative preferred ({trigger_summary}), but optional openusd-native is not provisioned; falling back to PureRust (run `python -I scripts/native_deps.py fetch openusd-native` + `core/scene/native/build_bridge.py` to enable)"
+        );
+        UsdSelectionDecision {
+            chosen: if self.policy.allow_fallback_to_pure_rust {
+                UsdBackendKind::PureRust
+            } else {
+                UsdBackendKind::PixarNative
+            },
+            native_provisioned: false,
+            fallback_used: self.policy.allow_fallback_to_pure_rust,
+            reason: format!("auto-select fallback to PureRust ({trigger_summary})"),
+            capability_notice: Some(notice),
+        }
+    }
+
+    /// Select a backend via [`Self::select`] and load `path` into [`UsdRenderScene`].
+    pub fn load_render_scene(
+        &self,
+        path: &Path,
+        options: &UsdLoadOptions,
+        hints: &UsdWorkloadHints,
+    ) -> Result<(UsdRenderScene, UsdSelectionDecision), UsdBackendError> {
+        let decision = self.select(Some(path), hints);
+        let scene = match decision.chosen {
+            UsdBackendKind::PureRust => {
+                PureRustUsdBackend::new(self.policy.extract_skel_time_samples)
+                    .load_render_scene(path, options)?
+            }
+            UsdBackendKind::PixarNative => {
+                self.native_backend.load_render_scene(path, options)?
+            }
+        };
+        Ok((scene, decision))
+    }
+}
+
+/// Auto-select an OpenUSD backend using `policy` and `hints`, then load `path`.
+pub fn load_render_scene_auto(
+    path: &Path,
+    options: &UsdLoadOptions,
+    policy: &UsdSelectionPolicy,
+    hints: &UsdWorkloadHints,
+) -> Result<(UsdRenderScene, UsdSelectionDecision), UsdBackendError> {
+    UsdBackendSelector::new(policy.clone()).load_render_scene(path, options, hints)
+}
+
 fn push_channel_tex<T>(
     bindings: &mut Vec<UsdMaterialTextureBinding>,
     channel: &str,
@@ -958,7 +1257,7 @@ fn decompose_trs(m: &[[f64; 4]; 4]) -> crate::transform::Transform {
 }
 
 struct NativeBridgeFns {
-    _lib: DynLib,
+    _lib: &'static DynLib,
     backend_info: unsafe extern "C" fn() -> BswUsdBackendInfoC,
     load_render_scene: unsafe extern "C" fn(
         *const c_char,

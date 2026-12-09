@@ -51,6 +51,8 @@ PERMISSIVE_LICENSES = frozenset({
     "BSL-1.0",
     "FTL",
     "FIPL-1.0",
+    "JSON",
+    "Python-2.0",
 })
 
 LGPL_LICENSES = frozenset({
@@ -68,6 +70,10 @@ VALID_LINKAGES = frozenset({
     "tool-process",
 })
 
+OPTIONAL_NATIVE_DIR_KEYS = frozenset({
+    "native_openusd_dir",
+})
+
 BROADSWORD_NATIVE_DIR_KEYS = (
     "native_ffmpeg_dir",
     "native_ocio_dir",
@@ -76,6 +82,7 @@ BROADSWORD_NATIVE_DIR_KEYS = (
     "native_occt_dir",
     "native_proj_gdal_dir",
     "native_usd_fixtures_dir",
+    "native_openusd_dir",
 )
 
 RECEIPT_NAME = ".broadsword-native.json"
@@ -116,6 +123,7 @@ class PackageSpec:
     include_paths: tuple[str, ...] = ()
     info_paths: tuple[str, ...] = ()
     components: tuple[ComponentSpec, ...] = ()
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,6 +243,9 @@ def load_broadsword_native_config(root: Path) -> tuple[str, str, dict[str, str]]
     pkg_dirs: dict[str, str] = {}
     for key in BROADSWORD_NATIVE_DIR_KEYS:
         if key not in data:
+            if key in OPTIONAL_NATIVE_DIR_KEYS:
+                pkg_dirs[key] = ""
+                continue
             raise NativeDepsError(f"broadsword.toml: missing required key `{key}`")
         val = validate_relative_path(f"broadsword.toml:{key}", data[key], allow_empty=True)
         if val and not is_strictly_under(val, native_dir):
@@ -394,6 +405,9 @@ def verify_manifest(
 
         license_files = _require_str_list(pkg_id, "license_files", entry.get("license_files"))
         required_paths = _require_str_list(pkg_id, "required_paths", entry.get("required_paths"))
+        optional = entry.get("optional", False)
+        if not isinstance(optional, bool):
+            raise NativeDepsError(f"package {pkg_id!r}: `optional` must be a boolean")
 
         raw_components = entry.get("components")
         if raw_components is not None:
@@ -452,6 +466,7 @@ def verify_manifest(
                 include_paths=include_paths,
                 info_paths=info_paths,
                 components=components,
+                optional=optional,
             )
         )
 
@@ -1091,6 +1106,7 @@ def package_status(manifest: ManifestData) -> list[dict[str, object]]:
                 "size_mb": round(dir_size_mb(pkg_dir), 2),
                 "sha256": pkg.sha256,
                 "components": len(pkg.components),
+                "optional": pkg.optional,
             }
         )
     return rows
@@ -1107,9 +1123,18 @@ def main(argv: list[str] | None = None) -> int:
     p_fetch = sub.add_parser("fetch", help="Download, verify SHA-256, and stage package(s)")
     p_fetch.add_argument("target", help="Package id or `all`")
     p_fetch.add_argument("--force", action="store_true", help="Re-download and re-stage even if cached")
+    p_fetch.add_argument(
+        "--include-optional",
+        action="store_true",
+        help="Also fetch optional (`optional = true`) packages when target is `all`",
+    )
 
     p_status = sub.add_parser("status", help="Show staging status and disk sizes")
-    p_status.add_argument("--strict", action="store_true", help="Exit non-zero unless all packages are staged")
+    p_status.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero unless all required packages (and any staged optional packages) are valid",
+    )
 
     args = parser.parse_args(argv)
     try:
@@ -1122,7 +1147,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "fetch":
             if args.target == "all":
-                selected = list(manifest.packages)
+                if args.include_optional:
+                    selected = list(manifest.packages)
+                else:
+                    selected = [p for p in manifest.packages if not p.optional]
+                    for opt in manifest.packages:
+                        if opt.optional:
+                            print(f"{opt.id}: skipped (optional; pass --include-optional or fetch {opt.id})")
             else:
                 selected = [p for p in manifest.packages if p.id == args.target]
                 if not selected:
@@ -1135,15 +1166,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "status":
             rows = package_status(manifest)
             for row in rows:
+                state_disp = f"{row['state']} (optional)" if row["optional"] else str(row["state"])
                 print(
                     f"{row['id']:18s}  {row['version']:28s}  {row['license']:28s}  "
-                    f"{row['linkage']:18s}  {row['state']:10s}  {row['size_mb']:7.2f} MB  {row['rel_dir']}"
+                    f"{row['linkage']:18s}  {state_disp:20s}  {row['size_mb']:7.2f} MB  {row['rel_dir']}"
                 )
             for key, val in manifest.config_native_dirs.items():
                 if not val:
                     print(f"{key:20s}  unstaged (empty in broadsword.toml)")
-            if args.strict and any(row["state"] != "staged" for row in rows):
-                return 1
+            if args.strict:
+                failing = [
+                    row for row in rows
+                    if row["state"] != "staged" and not (row["optional"] and row["state"] == "missing")
+                ]
+                if failing:
+                    bad_desc = ", ".join(f"{r['id']}={r['state']}" for r in failing)
+                    print(f"native_deps: ERROR: strict status failed: {bad_desc}", file=sys.stderr)
+                    return 1
             return 0
 
     except NativeDepsError as err:
