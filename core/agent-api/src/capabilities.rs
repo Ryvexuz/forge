@@ -1,0 +1,754 @@
+//! Versioned (`v1`) machine-discoverable AI-operable capability schema and registry.
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use crate::AgentError;
+use crate::json::{
+    JsonValue, obj_opt_str, obj_req, obj_req_str, obj_req_str_vec, parse_json, str_list_json,
+    to_json_canonical, to_json_pretty,
+};
+
+/// Current capability schema version exposed by `core/agent-api`.
+pub const CAPABILITY_SCHEMA_VERSION: &str = "v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CapabilityDomain {
+    Scenes,
+    Materials,
+    Lighting,
+    Rendering,
+    Denoising,
+    UpscalingEnhancement,
+    VisualEvaluation,
+    AssetDbQueries,
+}
+
+impl CapabilityDomain {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scenes => "scenes",
+            Self::Materials => "materials",
+            Self::Lighting => "lighting",
+            Self::Rendering => "rendering",
+            Self::Denoising => "denoising",
+            Self::UpscalingEnhancement => "upscaling_enhancement",
+            Self::VisualEvaluation => "visual_evaluation",
+            Self::AssetDbQueries => "asset_db_queries",
+        }
+    }
+
+    pub const fn all() -> [Self; 8] {
+        [
+            Self::Scenes,
+            Self::Materials,
+            Self::Lighting,
+            Self::Rendering,
+            Self::Denoising,
+            Self::UpscalingEnhancement,
+            Self::VisualEvaluation,
+            Self::AssetDbQueries,
+        ]
+    }
+}
+
+impl FromStr for CapabilityDomain {
+    type Err = AgentError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "scenes" => Ok(Self::Scenes),
+            "materials" => Ok(Self::Materials),
+            "lighting" => Ok(Self::Lighting),
+            "rendering" => Ok(Self::Rendering),
+            "denoising" => Ok(Self::Denoising),
+            "upscaling_enhancement" | "enhancement" | "upscaling" => Ok(Self::UpscalingEnhancement),
+            "visual_evaluation" | "visual_eval" => Ok(Self::VisualEvaluation),
+            "asset_db_queries" | "asset_db" => Ok(Self::AssetDbQueries),
+            other => Err(AgentError::ValidationFailed(format!(
+                "unknown capability domain '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PermissionScope {
+    ReadOnly,
+    SceneMutate,
+    Compute,
+    Destructive,
+}
+
+impl PermissionScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::SceneMutate => "scene_mutate",
+            Self::Compute => "compute",
+            Self::Destructive => "destructive",
+        }
+    }
+}
+
+impl FromStr for PermissionScope {
+    type Err = AgentError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read_only" => Ok(Self::ReadOnly),
+            "scene_mutate" => Ok(Self::SceneMutate),
+            "compute" => Ok(Self::Compute),
+            "destructive" => Ok(Self::Destructive),
+            other => Err(AgentError::ValidationFailed(format!(
+                "unknown permission scope '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParameterSpec {
+    pub name: String,
+    pub param_type: String,
+    pub required: bool,
+    pub description: String,
+    pub allowed_values: Vec<String>,
+    pub min_value: Option<f64>,
+    pub max_value: Option<f64>,
+}
+
+impl ParameterSpec {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert("name".into(), JsonValue::String(self.name.clone()));
+        map.insert("param_type".into(), JsonValue::String(self.param_type.clone()));
+        map.insert("required".into(), JsonValue::Bool(self.required));
+        map.insert(
+            "description".into(),
+            JsonValue::String(self.description.clone()),
+        );
+        map.insert(
+            "allowed_values".into(),
+            str_list_json(&self.allowed_values),
+        );
+        map.insert(
+            "min_value".into(),
+            self.min_value.map_or(JsonValue::Null, JsonValue::Float),
+        );
+        map.insert(
+            "max_value".into(),
+            self.max_value.map_or(JsonValue::Null, JsonValue::Float),
+        );
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
+        let map = val.as_object()?;
+        let min_value = match map.get("min_value") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(v.as_f64()?),
+        };
+        let max_value = match map.get("max_value") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => Some(v.as_f64()?),
+        };
+        Ok(Self {
+            name: obj_req_str(map, "name")?.to_string(),
+            param_type: obj_req_str(map, "param_type")?.to_string(),
+            required: obj_req(map, "required")?.as_bool()?,
+            description: obj_req_str(map, "description")?.to_string(),
+            allowed_values: obj_req_str_vec(map, "allowed_values")?,
+            min_value,
+            max_value,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityBudget {
+    pub max_resolution: [u32; 2],
+    pub max_samples_per_pixel: u32,
+    pub max_memory_mb: u32,
+    pub max_timeout_ms: u64,
+    pub max_batch_items: usize,
+}
+
+impl CapabilityBudget {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "max_resolution".into(),
+            JsonValue::Array(vec![
+                JsonValue::Int(i64::from(self.max_resolution[0])),
+                JsonValue::Int(i64::from(self.max_resolution[1])),
+            ]),
+        );
+        map.insert(
+            "max_samples_per_pixel".into(),
+            JsonValue::Int(i64::from(self.max_samples_per_pixel)),
+        );
+        map.insert(
+            "max_memory_mb".into(),
+            JsonValue::Int(i64::from(self.max_memory_mb)),
+        );
+        map.insert(
+            "max_timeout_ms".into(),
+            JsonValue::Int(self.max_timeout_ms as i64),
+        );
+        map.insert(
+            "max_batch_items".into(),
+            JsonValue::Int(self.max_batch_items as i64),
+        );
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
+        let map = val.as_object()?;
+        let res = obj_req(map, "max_resolution")?.as_array()?;
+        if res.len() != 2 {
+            return Err(AgentError::SerializationError(
+                "max_resolution must have 2 elements".to_string(),
+            ));
+        }
+        Ok(Self {
+            max_resolution: [res[0].as_u32()?, res[1].as_u32()?],
+            max_samples_per_pixel: obj_req(map, "max_samples_per_pixel")?.as_u32()?,
+            max_memory_mb: obj_req(map, "max_memory_mb")?.as_u32()?,
+            max_timeout_ms: obj_req(map, "max_timeout_ms")?.as_u64()?,
+            max_batch_items: obj_req(map, "max_batch_items")?.as_usize()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionBoundary {
+    pub scope: PermissionScope,
+    pub requires_explicit_approval: bool,
+    pub allow_generative_hallucination: bool,
+    pub allowed_modes: Vec<String>,
+    pub denied_operations: Vec<String>,
+}
+
+impl PermissionBoundary {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "scope".into(),
+            JsonValue::String(self.scope.as_str().to_string()),
+        );
+        map.insert(
+            "requires_explicit_approval".into(),
+            JsonValue::Bool(self.requires_explicit_approval),
+        );
+        map.insert(
+            "allow_generative_hallucination".into(),
+            JsonValue::Bool(self.allow_generative_hallucination),
+        );
+        map.insert("allowed_modes".into(), str_list_json(&self.allowed_modes));
+        map.insert(
+            "denied_operations".into(),
+            str_list_json(&self.denied_operations),
+        );
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
+        let map = val.as_object()?;
+        Ok(Self {
+            scope: obj_req_str(map, "scope")?.parse()?,
+            requires_explicit_approval: obj_req(map, "requires_explicit_approval")?.as_bool()?,
+            allow_generative_hallucination: obj_req(map, "allow_generative_hallucination")?
+                .as_bool()?,
+            allowed_modes: obj_req_str_vec(map, "allowed_modes")?,
+            denied_operations: obj_req_str_vec(map, "denied_operations")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilityDescriptor {
+    pub id: String,
+    pub domain: CapabilityDomain,
+    pub summary: String,
+    pub supported_formats: Vec<String>,
+    pub supported_features: Vec<String>,
+    pub parameters: Vec<ParameterSpec>,
+    pub resource_budget: CapabilityBudget,
+    pub permission: PermissionBoundary,
+}
+
+impl CapabilityDescriptor {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert("id".into(), JsonValue::String(self.id.clone()));
+        map.insert(
+            "domain".into(),
+            JsonValue::String(self.domain.as_str().to_string()),
+        );
+        map.insert("summary".into(), JsonValue::String(self.summary.clone()));
+        map.insert(
+            "supported_formats".into(),
+            str_list_json(&self.supported_formats),
+        );
+        map.insert(
+            "supported_features".into(),
+            str_list_json(&self.supported_features),
+        );
+        map.insert(
+            "parameters".into(),
+            JsonValue::Array(self.parameters.iter().map(ParameterSpec::to_json_value).collect()),
+        );
+        map.insert("resource_budget".into(), self.resource_budget.to_json_value());
+        map.insert("permission".into(), self.permission.to_json_value());
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
+        let map = val.as_object()?;
+        let param_arr = obj_req(map, "parameters")?.as_array()?;
+        let mut parameters = Vec::with_capacity(param_arr.len());
+        for p in param_arr {
+            parameters.push(ParameterSpec::from_json_value(p)?);
+        }
+        Ok(Self {
+            id: obj_req_str(map, "id")?.to_string(),
+            domain: obj_req_str(map, "domain")?.parse()?,
+            summary: obj_req_str(map, "summary")?.to_string(),
+            supported_formats: obj_req_str_vec(map, "supported_formats")?,
+            supported_features: obj_req_str_vec(map, "supported_features")?,
+            parameters,
+            resource_budget: CapabilityBudget::from_json_value(obj_req(map, "resource_budget")?)?,
+            permission: PermissionBoundary::from_json_value(obj_req(map, "permission")?)?,
+        })
+    }
+}
+
+/// Versioned (`v1`) machine-discoverable registry of Broadsword headless AI capabilities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilityRegistry {
+    pub schema_version: String,
+    pub registry_id: String,
+    pub capabilities: BTreeMap<String, CapabilityDescriptor>,
+}
+
+impl Default for CapabilityRegistry {
+    fn default() -> Self {
+        Self::v1_default()
+    }
+}
+
+impl CapabilityRegistry {
+    /// Construct the canonical `v1` capability registry across all 8 studio domains.
+    pub fn v1_default() -> Self {
+        let mut reg = Self {
+            schema_version: CAPABILITY_SCHEMA_VERSION.to_string(),
+            registry_id: "broadsword.agent_api.v1".to_string(),
+            capabilities: BTreeMap::new(),
+        };
+
+        reg.register(CapabilityDescriptor {
+            id: "scenes.configure".into(),
+            domain: CapabilityDomain::Scenes,
+            summary: "Configure scene entities, transforms, roles, and visibility headlessly.".into(),
+            supported_formats: vec_str(&["bsscene", "usda", "usdc", "glb", "gltf"]),
+            supported_features: vec_str(&[
+                "entity_upsert",
+                "transform_edit",
+                "hierarchy_query",
+                "deterministic_replay",
+            ]),
+            parameters: vec![
+                param("entity_id", "string", true, "Unique scene entity identifier", &[], None, None),
+                param("position", "vec3", true, "World-space XYZ translation in meters", &[], None, None),
+                param("scale", "vec3", true, "Positive finite XYZ scale", &[], Some(0.001), Some(10_000.0)),
+                param("rotation_deg", "vec3", false, "Euler XYZ rotation in degrees", &[], None, None),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [0, 0],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 512,
+                max_timeout_ms: 5_000,
+                max_batch_items: 256,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::SceneMutate,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["headless", "deterministic"]),
+                denied_operations: vec_str(&["delete_workspace", "modify_host_fs"]),
+            },
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "materials.configure".into(),
+            domain: CapabilityDomain::Materials,
+            summary: "Configure PBR material properties and bind albedo/normal/roughness textures.".into(),
+            supported_formats: vec_str(&["bsmat", "mtlx", "mat"]),
+            supported_features: vec_str(&[
+                "pbr_metallic_roughness",
+                "texture_binding",
+                "asset_dependency_link",
+            ]),
+            parameters: vec![
+                param("entity_id", "string", true, "Target entity identifier", &[], None, None),
+                param("material_name", "string", true, "Material preset or asset name", &[], None, None),
+                param("base_color", "vec4", true, "Linear RGBA base color [0..1]", &[], Some(0.0), Some(1.0)),
+                param("roughness", "number", true, "Microfacet roughness [0..1]", &[], Some(0.0), Some(1.0)),
+                param("metallic", "number", true, "Metallic factor [0..1]", &[], Some(0.0), Some(1.0)),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [0, 0],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 256,
+                max_timeout_ms: 5_000,
+                max_batch_items: 256,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::SceneMutate,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["headless", "pbr_validated"]),
+                denied_operations: vec_str(&["arbitrary_shader_eval"]),
+            },
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "lighting.configure".into(),
+            domain: CapabilityDomain::Lighting,
+            summary: "Configure directional, point, area, and HDRI environment lighting rigs.".into(),
+            supported_formats: vec_str(&["exr", "hdr", "bslight"]),
+            supported_features: vec_str(&[
+                "directional",
+                "point",
+                "area",
+                "hdri_environment",
+                "exposure_control",
+            ]),
+            parameters: vec![
+                param("light_id", "string", true, "Light identifier", &[], None, None),
+                param(
+                    "light_type",
+                    "string",
+                    true,
+                    "Light emitter kind",
+                    &["directional", "point", "area", "hdri_environment"],
+                    None,
+                    None,
+                ),
+                param("intensity", "number", true, "Radiant intensity >= 0", &[], Some(0.0), Some(1_000_000.0)),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [8192, 4096],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 512,
+                max_timeout_ms: 5_000,
+                max_batch_items: 64,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::SceneMutate,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["headless", "physically_based"]),
+                denied_operations: vec![],
+            },
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "rendering.invoke_headless".into(),
+            domain: CapabilityDomain::Rendering,
+            summary: "Invoke deterministic headless rendering with beauty and auxiliary AOV outputs.".into(),
+            supported_formats: vec_str(&["exr", "png", "raw_rgba32f"]),
+            supported_features: vec_str(&[
+                "headless_render",
+                "aov_export",
+                "locked_seed",
+                "deterministic_frame",
+            ]),
+            parameters: vec![
+                param("output_uri", "string", true, "Destination AssetDb URI", &[], None, None),
+                param("width", "integer", true, "Image width in pixels", &[], Some(1.0), Some(8192.0)),
+                param("height", "integer", true, "Image height in pixels", &[], Some(1.0), Some(8192.0)),
+                param("samples_per_pixel", "integer", true, "Path-tracer SPP", &[], Some(1.0), Some(4096.0)),
+                param("seed", "integer", true, "Deterministic RNG seed", &[], Some(0.0), None),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [8192, 8192],
+                max_samples_per_pixel: 4096,
+                max_memory_mb: 2048,
+                max_timeout_ms: 120_000,
+                max_batch_items: 16,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::Compute,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["deterministic", "headless"]),
+                denied_operations: vec_str(&["gui_window_spawn"]),
+            },
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "denoising.denoise_aovs".into(),
+            domain: CapabilityDomain::Denoising,
+            summary: "Denoise HDR beauty buffers using feature-guided joint a-trous, temporal variance, or OIDN AOVs.".into(),
+            supported_formats: vec_str(&["raw_rgba32f", "exr", "png"]),
+            supported_features: vec_str(&[
+                "joint_atrous",
+                "temporal_variance_guided",
+                "albedo_normal_guided",
+                "oidn_dynlib_ready",
+            ]),
+            parameters: vec![
+                param("aovs", "string[]", false, "Auxiliary AOV guides (albedo, normal, variance)", &["albedo", "normal", "variance"], None, None),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [8192, 8192],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 1024,
+                max_timeout_ms: 60_000,
+                max_batch_items: 32,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::Compute,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["faithful_reconstruction"]),
+                denied_operations: vec_str(&["unbounded_hallucination"]),
+            },
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "enhancement.upscale_or_enhance".into(),
+            domain: CapabilityDomain::UpscalingEnhancement,
+            summary: "Upscale/enhance images with explicit FidelityMode gating prohibiting silent hallucination.".into(),
+            supported_formats: vec_str(&["png", "exr", "raw_rgba8", "raw_rgba32f"]),
+            supported_features: vec_str(&[
+                "lanczos3",
+                "mitchell_netravali",
+                "edge_directed",
+                "tiled_out_of_core_32k",
+                "neural_backend_gated",
+            ]),
+            parameters: vec![
+                param("scale_factor", "integer", true, "Upscale multiplier", &[], Some(1.0), Some(8.0)),
+                param(
+                    "fidelity_mode",
+                    "string",
+                    true,
+                    "Explicit fidelity boundary",
+                    &["faithful_reconstruction", "generative_enhancement"],
+                    None,
+                    None,
+                ),
+                param(
+                    "algorithm",
+                    "string",
+                    true,
+                    "Resampling or enhancement backend",
+                    &["lanczos3", "mitchell_netravali", "edge_directed", "neural_gated"],
+                    None,
+                    None,
+                ),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [32768, 18432],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 256,
+                max_timeout_ms: 300_000,
+                max_batch_items: 8,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::Compute,
+                requires_explicit_approval: true,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["faithful_reconstruction"]),
+                denied_operations: vec_str(&["silent_generative_hallucination"]),
+            },
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "visual_eval.compare".into(),
+            domain: CapabilityDomain::VisualEvaluation,
+            summary: "Run controlled image/render comparisons with locked seed, ROI crop, and structured perceptual metrics.".into(),
+            supported_formats: vec_str(&["png", "exr", "json"]),
+            supported_features: vec_str(&[
+                "rmse",
+                "psnr_db",
+                "ssim",
+                "ciede2000",
+                "edge_similarity",
+                "silhouette_iou",
+                "comparison_sheet",
+            ]),
+            parameters: vec![
+                param("reference_uri", "string", true, "Ground-truth reference asset URI", &[], None, None),
+                param("candidate_uris", "string[]", true, "Candidate asset URIs to compare", &[], None, None),
+                param("locked_seed", "integer", true, "Locked seed enforcing controlled comparison", &[], Some(0.0), None),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [32768, 18432],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 512,
+                max_timeout_ms: 60_000,
+                max_batch_items: 32,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::ReadOnly,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["read_only", "deterministic"]),
+                denied_operations: vec![],
+            },
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "asset_db.query".into(),
+            domain: CapabilityDomain::AssetDbQueries,
+            summary: "Inspect assets, SHA-256 content hashes, dependency DAG edges, and transitive invalidations.".into(),
+            supported_formats: vec_str(&["bsdb-v1", "bsdc-v1", "json"]),
+            supported_features: vec_str(&[
+                "uri_prefix_scan",
+                "kind_filter",
+                "transitive_dependents",
+                "sha256_integrity",
+            ]),
+            parameters: vec![
+                param("uri_prefix", "string", false, "Optional URI prefix filter", &[], None, None),
+                param("kind", "string", false, "Optional AssetKind filter", &[], None, None),
+                param("include_dependents_of", "string", false, "Optional root URI for transitive dependents", &[], None, None),
+            ],
+            resource_budget: CapabilityBudget {
+                max_resolution: [0, 0],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 128,
+                max_timeout_ms: 5_000,
+                max_batch_items: 1024,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::ReadOnly,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec_str(&["read_only"]),
+                denied_operations: vec_str(&["raw_blob_delete"]),
+            },
+        });
+
+        reg
+    }
+
+    pub fn register(&mut self, desc: CapabilityDescriptor) {
+        self.capabilities.insert(desc.id.clone(), desc);
+    }
+
+    pub fn get(&self, id: &str) -> Option<&CapabilityDescriptor> {
+        self.capabilities.get(id)
+    }
+
+    pub fn by_domain(&self, domain: CapabilityDomain) -> Vec<&CapabilityDescriptor> {
+        self.capabilities
+            .values()
+            .filter(|c| c.domain == domain)
+            .collect()
+    }
+
+    pub fn filter_domain(&self, domain: Option<CapabilityDomain>) -> Self {
+        let mut filtered = Self {
+            schema_version: self.schema_version.clone(),
+            registry_id: self.registry_id.clone(),
+            capabilities: BTreeMap::new(),
+        };
+        for (k, v) in &self.capabilities {
+            if domain.is_none_or(|d| v.domain == d) {
+                filtered.capabilities.insert(k.clone(), v.clone());
+            }
+        }
+        filtered
+    }
+
+    pub fn domains(&self) -> Vec<CapabilityDomain> {
+        let mut seen = Vec::new();
+        for d in CapabilityDomain::all() {
+            if self.capabilities.values().any(|c| c.domain == d) {
+                seen.push(d);
+            }
+        }
+        seen
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "schema_version".into(),
+            JsonValue::String(self.schema_version.clone()),
+        );
+        map.insert(
+            "registry_id".into(),
+            JsonValue::String(self.registry_id.clone()),
+        );
+        let mut caps = BTreeMap::new();
+        for (id, desc) in &self.capabilities {
+            caps.insert(id.clone(), desc.to_json_value());
+        }
+        map.insert("capabilities".into(), JsonValue::Object(caps));
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
+        let map = val.as_object()?;
+        let schema_version = obj_req_str(map, "schema_version")?.to_string();
+        if schema_version != CAPABILITY_SCHEMA_VERSION {
+            return Err(AgentError::UnsupportedSchemaVersion(schema_version));
+        }
+        let registry_id = obj_opt_str(map, "registry_id")?
+            .unwrap_or_else(|| "broadsword.agent_api.v1".to_string());
+        let caps_obj = obj_req(map, "capabilities")?.as_object()?;
+        let mut capabilities = BTreeMap::new();
+        for (id, item) in caps_obj {
+            let desc = CapabilityDescriptor::from_json_value(item)?;
+            capabilities.insert(id.clone(), desc);
+        }
+        Ok(Self {
+            schema_version,
+            registry_id,
+            capabilities,
+        })
+    }
+
+    pub fn to_json(&self) -> Result<String, AgentError> {
+        to_json_canonical(&self.to_json_value())
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, AgentError> {
+        to_json_pretty(&self.to_json_value())
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, AgentError> {
+        let val = parse_json(json)?;
+        Self::from_json_value(&val)
+    }
+}
+
+fn vec_str(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn param(
+    name: &str,
+    param_type: &str,
+    required: bool,
+    description: &str,
+    allowed_values: &[&str],
+    min_value: Option<f64>,
+    max_value: Option<f64>,
+) -> ParameterSpec {
+    ParameterSpec {
+        name: name.to_string(),
+        param_type: param_type.to_string(),
+        required,
+        description: description.to_string(),
+        allowed_values: vec_str(allowed_values),
+        min_value,
+        max_value,
+    }
+}

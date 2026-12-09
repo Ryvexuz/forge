@@ -1,7 +1,10 @@
 //! Unified versioned asset database (`core/asset-db`, Node 5.1).
 
+mod cache;
+mod lock;
 mod sha256;
 mod store;
+mod watcher;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -9,7 +12,15 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
-pub use sha256::{sha256, sha256_hex};
+pub use cache::{
+    CacheHitStatus, DerivedCache, DerivedCacheStats, DerivedEntry, DerivedKey, DerivedPutOutcome,
+    GcReport, now_unix_ms,
+};
+pub use lock::{AdvisoryFileLock, LockPolicy};
+pub use sha256::{Sha256Hasher, sha256, sha256_hex, sha256_reader};
+pub use watcher::{
+    AssetWatcher, WatchChange, WatchChangeKind, WatchChangeSet, WatchedFileState, WatcherConfig,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssetId(pub u64);
@@ -92,6 +103,35 @@ pub struct AssetEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenanceRecord {
+    pub creator_tool: String,
+    pub creator_version: String,
+    pub parent_hashes: Vec<String>,
+    pub params: BTreeMap<String, String>,
+    pub transform_id: String,
+    pub timestamp_unix_ms: u128,
+}
+
+impl ProvenanceRecord {
+    pub fn new(
+        creator_tool: impl Into<String>,
+        creator_version: impl Into<String>,
+        transform_id: impl Into<String>,
+        parent_hashes: Vec<String>,
+        params: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            creator_tool: creator_tool.into(),
+            creator_version: creator_version.into(),
+            parent_hashes,
+            params,
+            transform_id: transform_id.into(),
+            timestamp_unix_ms: lock::current_unix_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssetDbError {
     NotFound(String),
     DuplicateUri(String),
@@ -104,6 +144,9 @@ pub enum AssetDbError {
         expected: String,
         actual: String,
     },
+    LockContention { path: PathBuf, holder: String },
+    JournalCorrupt(String),
+    InvalidKey(String),
 }
 
 impl fmt::Display for AssetDbError {
@@ -127,6 +170,13 @@ impl fmt::Display for AssetDbError {
                 f,
                 "content hash mismatch for '{uri}': expected {expected}, got {actual}"
             ),
+            Self::LockContention { path, holder } => write!(
+                f,
+                "advisory lock contention at {} (held by {holder})",
+                path.display()
+            ),
+            Self::JournalCorrupt(msg) => write!(f, "corrupt write-ahead journal: {msg}"),
+            Self::InvalidKey(msg) => write!(f, "invalid cache key: {msg}"),
         }
     }
 }
@@ -148,6 +198,8 @@ pub struct AssetDb {
     deps: BTreeMap<AssetId, BTreeSet<AssetId>>,
     /// Reverse edges: `dependency -> set of dependents`.
     rev_deps: BTreeMap<AssetId, BTreeSet<AssetId>>,
+    /// Optional provenance metadata per asset record.
+    provenance: BTreeMap<AssetId, ProvenanceRecord>,
     subscribers: Vec<Subscriber>,
 }
 
@@ -208,6 +260,47 @@ impl AssetDb {
 
     pub fn get_by_uri(&self, uri: &str) -> Option<&AssetRecord> {
         self.by_uri.get(uri).and_then(|id| self.records.get(id))
+    }
+
+    pub fn set_provenance(
+        &mut self,
+        id: AssetId,
+        provenance: ProvenanceRecord,
+    ) -> Result<(), AssetDbError> {
+        if !self.records.contains_key(&id) {
+            return Err(AssetDbError::NotFound(format!("{id:?}")));
+        }
+        for parent in &provenance.parent_hashes {
+            store::validate_sha256_hex(parent, "AssetDb provenance parent")?;
+        }
+        self.provenance.insert(id, provenance);
+        Ok(())
+    }
+
+    pub fn provenance(&self, id: AssetId) -> Option<&ProvenanceRecord> {
+        self.provenance.get(&id)
+    }
+
+    pub fn remove_by_uri(&mut self, uri: &str) -> Option<AssetRecord> {
+        let id = self.by_uri.remove(uri)?;
+        let rec = self.records.remove(&id)?;
+        self.emit_change(id, uri, rec.kind, rec.version, rec.content_hash);
+        if let Some(targets) = self.deps.remove(&id) {
+            for target in targets {
+                if let Some(rev) = self.rev_deps.get_mut(&target) {
+                    rev.remove(&id);
+                }
+            }
+        }
+        if let Some(dependents) = self.rev_deps.remove(&id) {
+            for dep in dependents {
+                if let Some(fwd) = self.deps.get_mut(&dep) {
+                    fwd.remove(&id);
+                }
+            }
+        }
+        self.provenance.remove(&id);
+        Some(rec)
     }
 
     pub fn subscribe(&mut self, name: impl Into<String>, kind_filter: Option<AssetKind>) -> SubscriberId {
