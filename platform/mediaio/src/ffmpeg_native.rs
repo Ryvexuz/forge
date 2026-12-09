@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
+use foundation::dynlib::DynLib;
 use foundation::native::{NativeError, NativeLib, NativeLocator};
 
 use crate::limits::DecodeLimits;
@@ -180,212 +181,36 @@ impl Default for EncodeConfig {
 }
 
 // ============================================================================
-// Platform dynamic-loader shim (Windows LoadLibraryExW / Unix dlopen)
+// Shared dynamic loader via `foundation::dynlib::DynLib`
 // ============================================================================
 
-#[cfg(windows)]
 mod dynload {
     use super::*;
 
-    type HModule = *mut c_void;
-    type FarProc = *const c_void;
-
-    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
-    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-    const ERROR_INVALID_PARAMETER: u32 = 87;
-
-    unsafe extern "system" {
-        fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut c_void, dwFlags: u32) -> HModule;
-        fn LoadLibraryW(lpLibFileName: *const u16) -> HModule;
-        fn GetProcAddress(hModule: HModule, lpProcName: *const c_char) -> FarProc;
-        fn FreeLibrary(hLibModule: HModule) -> i32;
-        fn GetLastError() -> u32;
-    }
-
     pub struct SharedLibrary {
-        handle: HModule,
+        inner: DynLib,
         pub name: &'static str,
     }
 
-    // SAFETY: Windows HMODULE handles are process-global module references safe to share across threads.
-    unsafe impl Send for SharedLibrary {}
-    // SAFETY: Windows HMODULE handles are immutable read-only code/data mappings once loaded.
-    unsafe impl Sync for SharedLibrary {}
-
     impl SharedLibrary {
         pub fn open(lib_name: &'static str, path: &Path) -> Result<Self, FfmpegError> {
-            use std::os::windows::ffi::OsStrExt;
-            let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-            if wide.is_empty() || wide.contains(&0) {
-                return Err(FfmpegError::LibraryLoad {
-                    library: lib_name.to_string(),
-                    path: path.to_path_buf(),
-                    detail: "invalid UTF-16 DLL path".to_string(),
-                });
-            }
-            wide.push(0);
-
-            let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
-            // SAFETY: `wide` is NUL-terminated UTF-16 pointing to a verified file path; `hFile` must be null.
-            let mut handle = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), flags) };
-            let mut err = if handle.is_null() {
-                // SAFETY: Reading thread-local Win32 last-error code after failed LoadLibraryExW.
-                unsafe { GetLastError() }
-            } else {
-                0
-            };
-
-            if handle.is_null() && err == ERROR_INVALID_PARAMETER {
-                // SAFETY: Fallback when path format rejects LoadLibraryExW search flags.
-                handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-                if handle.is_null() {
-                    // SAFETY: Reading thread-local Win32 last-error code.
-                    err = unsafe { GetLastError() };
-                }
-            }
-
-            if handle.is_null() {
-                return Err(FfmpegError::LibraryLoad {
-                    library: lib_name.to_string(),
-                    path: path.to_path_buf(),
-                    detail: format!("LoadLibraryExW failed with Win32 error {err}"),
-                });
-            }
-
-            Ok(Self {
-                handle,
-                name: lib_name,
-            })
-        }
-
-        pub unsafe fn symbol<T: Copy>(&self, sym_name: &'static str) -> Result<T, FfmpegError> {
-            if std::mem::size_of::<T>() != std::mem::size_of::<FarProc>() {
-                return Err(FfmpegError::MissingSymbol {
-                    library: self.name.to_string(),
-                    symbol: sym_name,
-                });
-            }
-            let c_sym = CString::new(sym_name).map_err(|_| FfmpegError::MissingSymbol {
-                library: self.name.to_string(),
-                symbol: sym_name,
-            })?;
-            // SAFETY: `self.handle` is a valid loaded HMODULE and `c_sym` is NUL-terminated ASCII.
-            let proc_addr = unsafe { GetProcAddress(self.handle, c_sym.as_ptr()) };
-            if proc_addr.is_null() {
-                return Err(FfmpegError::MissingSymbol {
-                    library: self.name.to_string(),
-                    symbol: sym_name,
-                });
-            }
-            // SAFETY: Caller guarantees `T` is an `extern "C" fn` pointer matching the FFmpeg symbol.
-            Ok(unsafe { std::mem::transmute_copy::<FarProc, T>(&proc_addr) })
-        }
-    }
-
-    impl Drop for SharedLibrary {
-        fn drop(&mut self) {
-            if !self.handle.is_null() {
-                // SAFETY: `self.handle` was returned by LoadLibraryExW/LoadLibraryW and is owned by `self`.
-                unsafe {
-                    let _ = FreeLibrary(self.handle);
-                }
-                self.handle = null_mut();
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-mod dynload {
-    use super::*;
-
-    const RTLD_NOW: c_int = 2;
-    const RTLD_LOCAL: c_int = 0;
-
-    #[cfg_attr(target_os = "linux", link(name = "dl"))]
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn dlclose(handle: *mut c_void) -> c_int;
-        fn dlerror() -> *const c_char;
-    }
-
-    pub struct SharedLibrary {
-        handle: *mut c_void,
-        pub name: &'static str,
-    }
-
-    // SAFETY: POSIX dlopen handles are process-wide module handles safe across threads.
-    unsafe impl Send for SharedLibrary {}
-    // SAFETY: Loaded shared object text/rodata segments are immutable across threads.
-    unsafe impl Sync for SharedLibrary {}
-
-    impl SharedLibrary {
-        pub fn open(lib_name: &'static str, path: &Path) -> Result<Self, FfmpegError> {
-            use std::os::unix::ffi::OsStrExt;
-            let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| FfmpegError::LibraryLoad {
+            let inner = DynLib::open_path(path).map_err(|e| FfmpegError::LibraryLoad {
                 library: lib_name.to_string(),
                 path: path.to_path_buf(),
-                detail: "path contains interior NUL".to_string(),
+                detail: e.to_string(),
             })?;
-            // SAFETY: `c_path` is a NUL-terminated filesystem path.
-            let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-            if handle.is_null() {
-                // SAFETY: `dlerror()` returns static/thread-local NUL-terminated error string or null.
-                let err_ptr = unsafe { dlerror() };
-                let detail = if err_ptr.is_null() {
-                    "dlopen returned null".to_string()
-                } else {
-                    // SAFETY: Non-null `dlerror()` pointer is valid NUL-terminated C string.
-                    unsafe { CStr::from_ptr(err_ptr) }
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                return Err(FfmpegError::LibraryLoad {
-                    library: lib_name.to_string(),
-                    path: path.to_path_buf(),
-                    detail,
-                });
-            }
             Ok(Self {
-                handle,
+                inner,
                 name: lib_name,
             })
         }
 
         pub unsafe fn symbol<T: Copy>(&self, sym_name: &'static str) -> Result<T, FfmpegError> {
-            if std::mem::size_of::<T>() != std::mem::size_of::<*mut c_void>() {
-                return Err(FfmpegError::MissingSymbol {
-                    library: self.name.to_string(),
-                    symbol: sym_name,
-                });
-            }
-            let c_sym = CString::new(sym_name).map_err(|_| FfmpegError::MissingSymbol {
+            // SAFETY: Caller guarantees `T` matches the exported C function signature.
+            unsafe { self.inner.symbol_str(sym_name) }.map_err(|_| FfmpegError::MissingSymbol {
                 library: self.name.to_string(),
                 symbol: sym_name,
-            })?;
-            // SAFETY: `self.handle` is a valid dlopen handle and `c_sym` is NUL-terminated.
-            let addr = unsafe { dlsym(self.handle, c_sym.as_ptr()) };
-            if addr.is_null() {
-                return Err(FfmpegError::MissingSymbol {
-                    library: self.name.to_string(),
-                    symbol: sym_name,
-                });
-            }
-            // SAFETY: Caller guarantees `T` is an `extern "C" fn` pointer matching the FFmpeg symbol.
-            Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&addr) })
-        }
-    }
-
-    impl Drop for SharedLibrary {
-        fn drop(&mut self) {
-            if !self.handle.is_null() {
-                // SAFETY: `self.handle` was returned by dlopen and is owned by `self`.
-                unsafe {
-                    let _ = dlclose(self.handle);
-                }
-                self.handle = null_mut();
-            }
+            })
         }
     }
 }
