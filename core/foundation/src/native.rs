@@ -24,15 +24,24 @@ pub enum NativeLib {
     Clap,
     /// LLDB DAP debugger (`BROADSWORD_LLDB_DAP_DIR` / `native_lldb_dap_dir`).
     LldbDap,
+    /// OpenCASCADE Technology (`BROADSWORD_OCCT_DIR` / `native_occt_dir`).
+    Occt,
+    /// PROJ + GDAL (`BROADSWORD_PROJ_GDAL_DIR` / `native_proj_gdal_dir`).
+    ProjGdal,
+    /// OpenUSD fixtures (`BROADSWORD_USD_FIXTURES_DIR` / `native_usd_fixtures_dir`).
+    UsdFixtures,
 }
 
 impl NativeLib {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 8] = [
         Self::Base,
         Self::Ffmpeg,
         Self::Ocio,
         Self::Clap,
         Self::LldbDap,
+        Self::Occt,
+        Self::ProjGdal,
+        Self::UsdFixtures,
     ];
 
     #[inline]
@@ -43,6 +52,9 @@ impl NativeLib {
             Self::Ocio => "BROADSWORD_OCIO_DIR",
             Self::Clap => "BROADSWORD_CLAP_DIR",
             Self::LldbDap => "BROADSWORD_LLDB_DAP_DIR",
+            Self::Occt => "BROADSWORD_OCCT_DIR",
+            Self::ProjGdal => "BROADSWORD_PROJ_GDAL_DIR",
+            Self::UsdFixtures => "BROADSWORD_USD_FIXTURES_DIR",
         }
     }
 
@@ -54,6 +66,9 @@ impl NativeLib {
             Self::Ocio => "native_ocio_dir",
             Self::Clap => "native_clap_dir",
             Self::LldbDap => "native_lldb_dap_dir",
+            Self::Occt => "native_occt_dir",
+            Self::ProjGdal => "native_proj_gdal_dir",
+            Self::UsdFixtures => "native_usd_fixtures_dir",
         }
     }
 }

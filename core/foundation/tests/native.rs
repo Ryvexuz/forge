@@ -42,12 +42,19 @@ fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(NativeLib::Ocio.env_var(), "BROADSWORD_OCIO_DIR");
     assert_eq!(NativeLib::Clap.env_var(), "BROADSWORD_CLAP_DIR");
     assert_eq!(NativeLib::LldbDap.env_var(), "BROADSWORD_LLDB_DAP_DIR");
+    assert_eq!(NativeLib::Occt.env_var(), "BROADSWORD_OCCT_DIR");
+    assert_eq!(NativeLib::ProjGdal.env_var(), "BROADSWORD_PROJ_GDAL_DIR");
+    assert_eq!(NativeLib::UsdFixtures.env_var(), "BROADSWORD_USD_FIXTURES_DIR");
 
     assert_eq!(NativeLib::Base.config_key(), "native_dir");
     assert_eq!(NativeLib::Ffmpeg.config_key(), "native_ffmpeg_dir");
     assert_eq!(NativeLib::Ocio.config_key(), "native_ocio_dir");
     assert_eq!(NativeLib::Clap.config_key(), "native_clap_dir");
     assert_eq!(NativeLib::LldbDap.config_key(), "native_lldb_dap_dir");
+    assert_eq!(NativeLib::Occt.config_key(), "native_occt_dir");
+    assert_eq!(NativeLib::ProjGdal.config_key(), "native_proj_gdal_dir");
+    assert_eq!(NativeLib::UsdFixtures.config_key(), "native_usd_fixtures_dir");
+    assert_eq!(NativeLib::ALL.len(), 8);
 
     let tmp = TempDir::new("walkup");
     let toml_path = tmp.path().join("broadsword.toml");
@@ -60,6 +67,9 @@ native_ffmpeg_dir = "shared/native/ffmpeg-lgpl-7.1" # inline comment
 native_ocio_dir = "shared/native/ocio-2.4"
 native_clap_dir = "shared/native/clap-1.2"
 native_lldb_dap_dir = "shared/native/lldb-dap-19"
+native_occt_dir = "shared/native/occt-8.0.2"
+native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"
+native_usd_fixtures_dir = "shared/native/openusd-fixtures"
 "#,
     )
     .unwrap();
@@ -92,6 +102,42 @@ native_lldb_dap_dir = "shared/native/lldb-dap-19"
             })
             .unwrap(),
         tmp.path().join("shared").join("native").join("ocio-override")
+    );
+    assert_eq!(
+        locator.resolve_with_env(NativeLib::Occt, |_| None).unwrap(),
+        tmp.path().join("shared").join("native").join("occt-8.0.2")
+    );
+    assert_eq!(
+        locator.resolve_with_env(NativeLib::ProjGdal, |_| None).unwrap(),
+        tmp.path().join("shared").join("native").join("proj-gdal-3.13.3")
+    );
+    assert_eq!(
+        locator.resolve_with_env(NativeLib::UsdFixtures, |_| None).unwrap(),
+        tmp.path().join("shared").join("native").join("openusd-fixtures")
+    );
+    assert_eq!(
+        locator
+            .resolve_with_env(NativeLib::Occt, |k| {
+                (k == "BROADSWORD_OCCT_DIR").then(|| "shared/native/occt-override".to_string())
+            })
+            .unwrap(),
+        tmp.path().join("shared").join("native").join("occt-override")
+    );
+    assert_eq!(
+        locator
+            .resolve_with_env(NativeLib::ProjGdal, |k| {
+                (k == "BROADSWORD_PROJ_GDAL_DIR").then(|| "shared/native/proj-override".to_string())
+            })
+            .unwrap(),
+        tmp.path().join("shared").join("native").join("proj-override")
+    );
+    assert_eq!(
+        locator
+            .resolve_with_env(NativeLib::UsdFixtures, |k| {
+                (k == "BROADSWORD_USD_FIXTURES_DIR").then(|| "shared/native/usd-override".to_string())
+            })
+            .unwrap(),
+        tmp.path().join("shared").join("native").join("usd-override")
     );
 
     // Non-empty env override succeeds even when the key is absent from broadsword.toml.

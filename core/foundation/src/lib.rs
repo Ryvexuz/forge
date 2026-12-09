@@ -4,6 +4,7 @@ pub mod aabb;
 pub mod arena;
 pub mod bench;
 pub mod bvh;
+pub mod dynlib;
 pub mod intersect;
 pub mod jobs;
 pub mod log;

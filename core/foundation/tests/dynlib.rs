@@ -1,0 +1,273 @@
+use foundation::dynlib::{DynLib, DynLibError};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "foundation_dynlib_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn compile_test_cdylib(dir: &Path, name: &str) -> (PathBuf, String) {
+    let src = dir.join(format!("{name}.rs"));
+    fs::write(
+        &src,
+        r#"
+#[no_mangle]
+pub extern "C" fn broadsword_dynlib_add(a: i32, b: i32) -> i32 {
+    a.wrapping_add(b)
+}
+"#,
+    )
+    .unwrap();
+
+    let filename = if cfg!(windows) {
+        format!("{name}.dll")
+    } else if cfg!(target_os = "macos") {
+        format!("lib{name}.dylib")
+    } else {
+        format!("lib{name}.so")
+    };
+    let out = dir.join(&filename);
+    let status = Command::new("rustc")
+        .args(["--edition", "2021", "--crate-type", "cdylib"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .expect("failed to invoke rustc");
+    assert!(status.success(), "rustc failed building {}", out.display());
+    (out, filename)
+}
+
+#[cfg(windows)]
+fn system_library_dir_and_name() -> (PathBuf, &'static str) {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    (root.join("System32"), "kernel32.dll")
+}
+
+#[cfg(unix)]
+fn open_system_libc() -> DynLib {
+    #[cfg(target_os = "macos")]
+    let candidates = ["libSystem.B.dylib", "/usr/lib/libSystem.B.dylib"];
+    #[cfg(not(target_os = "macos"))]
+    let candidates = ["libc.so.6", "libc.so"];
+
+    for candidate in candidates {
+        if let Ok(lib) = DynLib::open_path(Path::new(candidate)) {
+            return lib;
+        }
+    }
+    panic!("failed to open system libc from candidates: {candidates:?}");
+}
+
+#[test]
+fn dynlib_missing_invalid_and_corrupt_paths() {
+    let tmp = TempDir::new("errors");
+
+    assert!(matches!(
+        DynLib::open_path(Path::new("")),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_path(tmp.path()),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+
+    let missing = tmp.path().join("nonexistent_library.dll");
+    assert!(matches!(
+        DynLib::open_path(&missing),
+        Err(DynLibError::MissingFile { path }) if path == missing
+    ));
+    assert!(matches!(
+        DynLib::open_path(Path::new("./definitely_missing_rel_lib.dll")),
+        Err(DynLibError::MissingFile { .. })
+    ));
+
+    assert!(matches!(
+        DynLib::open_in_dir(tmp.path(), "missing.dll"),
+        Err(DynLibError::MissingFile { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_in_dir(Path::new(""), "foo.dll"),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_in_dir(tmp.path(), ""),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_in_dir(tmp.path(), "bad\0name.dll"),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    let abs_file = tmp.path().join("abs.dll");
+    assert!(matches!(
+        DynLib::open_in_dir(tmp.path(), abs_file.to_str().unwrap()),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+
+    // Existing non-library file fails inside the OS loader with LoadFailed.
+    let garbage = tmp.path().join("not_a_dll.dll");
+    fs::write(&garbage, b"this is not a valid shared library").unwrap();
+    assert!(matches!(
+        DynLib::open_in_dir(tmp.path(), "not_a_dll.dll"),
+        Err(DynLibError::LoadFailed { .. })
+    ));
+}
+
+#[test]
+fn dynlib_system_library_symbols_errors_threads_and_leak() {
+    #[cfg(windows)]
+    {
+        let (sys32, dll_name) = system_library_dir_and_name();
+
+        // 1. Open bare name via LoadLibraryW fallback.
+        let bare = DynLib::open_path(Path::new(dll_name)).unwrap();
+        assert!(unsafe { !bare.raw_handle().is_null() });
+
+        // 2. Open via open_in_dir (LoadLibraryExW with DLL_LOAD_DIR | DEFAULT_DIRS).
+        let by_dir = DynLib::open_in_dir(&sys32, dll_name).unwrap();
+        let get_pid: unsafe extern "system" fn() -> u32 =
+            unsafe { by_dir.symbol(c"GetCurrentProcessId") }.unwrap();
+        assert_eq!(unsafe { get_pid() }, std::process::id());
+
+        // 3. Canonicalized \\?\ path is normalized cleanly.
+        let canon = fs::canonicalize(sys32.join(dll_name)).unwrap();
+        let from_canon = DynLib::open_path(&canon).unwrap();
+        assert!(!from_canon.path().to_string_lossy().starts_with(r"\\?\"));
+
+        // 4. Symbol error cases (missing symbol, empty CStr, interior NUL, wrong type size).
+        assert!(matches!(
+            unsafe { by_dir.symbol::<unsafe extern "system" fn() -> u32>(c"NonExistentBroadswordSym") },
+            Err(DynLibError::SymbolNotFound { symbol, .. }) if symbol == "NonExistentBroadswordSym"
+        ));
+        assert!(matches!(
+            unsafe { by_dir.symbol::<unsafe extern "system" fn() -> u32>(c"") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+        assert!(matches!(
+            unsafe { by_dir.symbol_str::<unsafe extern "system" fn() -> u32>("") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+        assert!(matches!(
+            unsafe { by_dir.symbol_str::<unsafe extern "system" fn() -> u32>("GetCurrent\0ProcessId") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+        assert!(matches!(
+            unsafe { by_dir.symbol::<u32>(c"GetCurrentProcessId") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+
+        // 5. Concurrent symbol lookup across threads (`Send + Sync`).
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let f: unsafe extern "system" fn() -> u32 =
+                        unsafe { by_dir.symbol(c"GetCurrentProcessId") }.unwrap();
+                    assert_eq!(unsafe { f() }, std::process::id());
+                });
+            }
+        });
+
+        // 6. `leak()` keeps handle resident for `OnceLock` without double-free.
+        static LEAKED: OnceLock<&'static DynLib> = OnceLock::new();
+        let leaked = *LEAKED.get_or_init(|| bare.leak());
+        let f: unsafe extern "system" fn() -> u32 =
+            unsafe { leaked.symbol(c"GetCurrentProcessId") }.unwrap();
+        assert_eq!(unsafe { f() }, std::process::id());
+    }
+
+    #[cfg(unix)]
+    {
+        let libc = open_system_libc();
+        assert!(unsafe { !libc.raw_handle().is_null() });
+
+        let getpid: unsafe extern "C" fn() -> i32 = unsafe { libc.symbol(c"getpid") }.unwrap();
+        assert_eq!(unsafe { getpid() }, std::process::id() as i32);
+
+        assert!(matches!(
+            unsafe { libc.symbol::<unsafe extern "C" fn() -> i32>(c"NonExistentBroadswordSym") },
+            Err(DynLibError::SymbolNotFound { symbol, .. }) if symbol == "NonExistentBroadswordSym"
+        ));
+        assert!(matches!(
+            unsafe { libc.symbol::<unsafe extern "C" fn() -> i32>(c"") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+        assert!(matches!(
+            unsafe { libc.symbol_str::<unsafe extern "C" fn() -> i32>("get\0pid") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+        assert!(matches!(
+            unsafe { libc.symbol::<u32>(c"getpid") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let f: unsafe extern "C" fn() -> i32 =
+                        unsafe { libc.symbol(c"getpid") }.unwrap();
+                    assert_eq!(unsafe { f() }, std::process::id() as i32);
+                });
+            }
+        });
+
+        static LEAKED: OnceLock<&'static DynLib> = OnceLock::new();
+        let leaked = *LEAKED.get_or_init(|| libc.leak());
+        let f: unsafe extern "C" fn() -> i32 = unsafe { leaked.symbol(c"getpid") }.unwrap();
+        assert_eq!(unsafe { f() }, std::process::id() as i32);
+    }
+}
+
+#[test]
+fn dynlib_compiled_cdylib_canonical_path_and_drop_unload() {
+    let tmp = TempDir::new("cdylib");
+    let (dll_path, filename) = compile_test_cdylib(tmp.path(), "dynlib_sample");
+
+    let lib = DynLib::open_in_dir(tmp.path(), &filename).unwrap();
+    let add_fn: unsafe extern "C" fn(i32, i32) -> i32 =
+        unsafe { lib.symbol(c"broadsword_dynlib_add") }.unwrap();
+    assert_eq!(unsafe { add_fn(19, 23) }, 42);
+    drop(lib);
+
+    // Re-open via canonicalized path (covers \\?\ normalization on Windows).
+    let canon = fs::canonicalize(&dll_path).unwrap();
+    let lib2 = DynLib::open_path(&canon).unwrap();
+    assert!(!lib2.path().to_string_lossy().starts_with(r"\\?\"));
+    let add_fn2: unsafe extern "C" fn(i32, i32) -> i32 =
+        unsafe { lib2.symbol_str("broadsword_dynlib_add") }.unwrap();
+    assert_eq!(unsafe { add_fn2(-5, 12) }, 7);
+    drop(lib2);
+
+    // On Windows, `remove_file` succeeds only if `Drop` properly called `FreeLibrary`.
+    fs::remove_file(&dll_path).unwrap();
+}
