@@ -509,8 +509,8 @@ fn build_leg(cage: &mut CageBuilder, top_loop: &[usize], is_left: bool) {
         (0.285, sign * 0.080, -0.008, 0.053, 0.047, 0.061),
         (0.180, sign * 0.078, -0.004, 0.041, 0.041, 0.045),
         (0.085, sign * 0.077, 0.002, 0.034, 0.036, 0.038),
-        (0.040, sign * 0.077, 0.025, 0.038, 0.068, 0.042),
-        (0.005, sign * 0.077, 0.045, 0.042, 0.095, 0.044),
+        (0.036, sign * 0.077, 0.022, 0.038, 0.068, 0.042),
+        (0.001, sign * 0.077, 0.046, 0.042, 0.096, 0.044),
     ];
 
     let n = top_loop.len(); // 18
@@ -784,14 +784,15 @@ fn extrude_finger(
     let mut prev_uv = *base_uv;
 
     let fracs = [0.34_f64, 0.66, 0.90, 1.0];
-    let scales = [0.95_f64, 0.88, 0.78, 0.52];
+    let scales = [0.96_f64, 0.91, 0.81, 0.50];
 
     for (si, (&t, &sc)) in fracs.iter().zip(scales.iter()).enumerate() {
-        let curl = t * t * 0.009;
+        let curl = t * t * 0.014;
+        let knuckle_swell = if si == 0 || si == 1 { 1.05 } else { 1.0 };
         let cx = origin[0] + delta[0] * t - origin[0].signum() * curl;
         let cy = origin[1] + delta[1] * t;
         let cz = origin[2] + delta[2] * t;
-        let r = radius * sc;
+        let r = radius * sc * knuckle_swell;
 
         let mut ring = [0_usize; 4];
         let mut ring_uv = [0_usize; 4];

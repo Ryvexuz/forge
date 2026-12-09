@@ -32,7 +32,9 @@ use path_tracer::studio::{
 };
 use path_tracer::studio_bvh::{CompactTriangle, StudioBvh, StudioBvhError};
 use path_tracer::texture::{Texture2D, TextureError, srgb_to_linear_f64};
-use path_tracer::usd_rt::{PreparedRtScene, RenderBackend, RtJobOutput, RtJobParams};
+use path_tracer::usd_rt::{
+    DenoiserMode, PreparedRtScene, RenderBackend, RtJobOutput, RtJobParams,
+};
 use scene::character::{
     AreaLightSpec, CharacterBundle, CharacterError, MaterialKind, MaterialSpec, PanelSpec,
     SettledPanelSnapshot, StudioLightingSpec, SubMesh,
@@ -1312,6 +1314,7 @@ pub struct DccRenderConfig {
     pub rt_backend: RayTracingBackend,
     pub color_pipeline: ColorPipeline,
     pub denoise: bool,
+    pub denoiser_mode: DenoiserMode,
     pub output_aovs: bool,
     pub focal_mm: Option<f64>,
     pub sensor_width_mm: Option<f64>,
@@ -1339,6 +1342,7 @@ impl Default for DccRenderConfig {
             rt_backend: RayTracingBackend::Auto,
             color_pipeline: ColorPipeline::OcioAces2,
             denoise: false,
+            denoiser_mode: DenoiserMode::Auto,
             output_aovs: false,
             focal_mm: None,
             sensor_width_mm: None,
@@ -1353,6 +1357,11 @@ impl Default for DccRenderConfig {
 }
 
 fn dcc_to_rt_job(cfg: &DccRenderConfig, width: u32, height: u32, seed: u32) -> RtJobParams {
+    let want_denoise = match cfg.denoiser_mode {
+        DenoiserMode::None => false,
+        DenoiserMode::Auto => cfg.denoise,
+        _ => true,
+    };
     RtJobParams {
         width,
         height,
@@ -1367,7 +1376,8 @@ fn dcc_to_rt_job(cfg: &DccRenderConfig, width: u32, height: u32, seed: u32) -> R
         rt_backend: cfg.rt_backend,
         color_pipeline: cfg.color_pipeline,
         denoise: cfg.denoise,
-        output_aovs: cfg.output_aovs || cfg.denoise,
+        denoiser_mode: cfg.denoiser_mode,
+        output_aovs: cfg.output_aovs || want_denoise,
     }
 }
 
@@ -1404,10 +1414,14 @@ fn emit_dcc_outputs(
     exr_path: Option<&Path>,
     json_report_path: Option<&Path>,
 ) -> Result<(), RenderError> {
-    if let Some(png) = png_path {
+    let png_encode_ms = if let Some(png) = png_path {
+        let t_png = std::time::Instant::now();
         write_srgb_png(png, out.width, out.height, 4, &out.display_rgba8)
             .map_err(RenderError::Png)?;
-    }
+        t_png.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
     if let Some(exr) = exr_path {
         write_hdr_exr(exr, out.width, out.height, &out.hdr_rgba32f)
             .map_err(RenderError::InvalidConfig)?;
@@ -1427,6 +1441,7 @@ fn emit_dcc_outputs(
             ("focus_distance_m", format!("{:.4}", scene.camera.focus_distance_m)),
             ("authored_cameras", format!("{}", scene.authored_camera_count)),
             ("authored_lights", format!("{}", scene.authored_light_count)),
+            ("png_encode_ms", format!("{png_encode_ms:.3}")),
         ];
         fs::write(json_path, out.to_json_report(&extra))?;
     }

@@ -82,22 +82,21 @@ fn build_camisole_top(
         // Smooth curved bottom waist hem overlapping leggings waistband
         let y_bot = 0.985 - 0.015 * ang.cos() + 0.008 * (2.0 * ang).cos().max(0.0);
 
-        // Athletic curved scoop neckline matching overview_B.png:
-        // broad soft scoop across upper chest (center front 1.205 -> outer cup 1.298),
-        // dipping smoothly under arm (1.58 -> 1.216).
+        // Rounded sweetheart bust scoop neckline matching overview_B.png:
+        // curved center cleavage dip (1.202) -> cup strap apex (1.278) -> soft underarm curve (1.216).
         let a_abs = ang.abs();
-        let y_top = if a_abs <= 1.08 {
-            let t = a_abs / 1.08;
-            let s = t.powf(2.2) * (1.35 - 0.35 * t);
-            1.205 + (1.298 - 1.205) * s.clamp(0.0, 1.0)
+        let y_top = if a_abs <= 1.04 {
+            let t = a_abs / 1.04;
+            let s = (t * PI * 0.5).sin().powf(1.35);
+            1.202 + (1.278 - 1.202) * s.clamp(0.0, 1.0)
         } else if a_abs <= 1.58 {
-            let t = (a_abs - 1.08) / (1.58 - 1.08);
+            let t = (a_abs - 1.04) / (1.58 - 1.04);
             let s = t * t * (3.0 - 2.0 * t);
-            1.294 + (1.216 - 1.294) * s
+            1.278 + (1.214 - 1.278) * s
         } else if a_abs <= 2.05 {
             let t = (a_abs - 1.58) / (2.05 - 1.58);
             let s = t * t * (3.0 - 2.0 * t);
-            1.216 + (1.236 - 1.216) * s
+            1.214 + (1.236 - 1.214) * s
         } else {
             1.236
         };
@@ -113,9 +112,16 @@ fn build_camisole_top(
             let v_t = (r as f64) / ((n_row - 1) as f64);
             let y = y_bot + (y_top - y_bot) * v_t;
 
-            // Smooth analytical bust-conforming torso surface + tight safe clearance outside body & leggings
-            let base_p = sample_smooth_camisole_surface(y, theta);
-            let min_clear = if y > 1.12 { 0.0068 } else { 0.0056 };
+            // Smooth bust-conforming torso surface + subtle waist compression folds + safe clearance
+            let mut base_p = sample_smooth_camisole_surface(y, theta);
+            if (1.01..=1.13).contains(&y) {
+                let band = (-( (y - 1.07) / 0.045 ).powi(2)).exp();
+                let fold = ((y * 145.0 + (theta * 2.0).cos() * 1.4).sin() * 0.5 + 0.5) * 0.0018 * band;
+                let r_xz = base_p[0].hypot(base_p[2]).max(1e-6);
+                base_p[0] += (base_p[0] / r_xz) * fold;
+                base_p[2] += (base_p[2] / r_xz) * fold;
+            }
+            let min_clear = if y > 1.12 { 0.0066 } else { 0.0056 };
             let p_skin = push_outside_safe(body_skin, torso_tris, base_p, min_clear, y < 1.11);
             let p_final = push_outside_safe(leggings, &leggings.indices, p_skin, 0.0032, true);
             grid_v[r][c] = cage.add_vertex(p_final);
@@ -218,18 +224,44 @@ fn build_camisole_straps(
     material_id: u32,
 ) -> SubMesh {
     let mut cage = CageBuilder::new();
-    let n_tube = 6_usize;
-    let n_seg = 18_usize;
+    let n_tube = 8_usize;
+    let n_seg = 36_usize;
 
     for &sign in &[1.0_f64, -1.0_f64] {
+        let mut spine = Vec::with_capacity(n_seg);
+        for s in 0..n_seg {
+            let t = (s as f64) / ((n_seg - 1) as f64);
+            let mut p = eval_strap_curve(sign, t);
+            // Only snap the upper shoulder-clavicle arc (0.28..0.85); keep front cup/back attachment smooth
+            if (0.28..=0.85).contains(&t) {
+                let q = push_closest_outside(body_skin, torso_tris, p, 0.0020);
+                // Preserve clean sagittal X alignment so deltoid crease cannot pull the strap sideways
+                p = [p[0] * 0.75 + q[0] * 0.25, q[1], q[2]];
+            }
+            spine.push(p);
+        }
+        // Heavy Laplacian smoothing along spine ensures monotonic, kink-free curves on both sides
+        for _ in 0..10 {
+            let prev_spine = spine.clone();
+            for s in 1..(n_seg - 1) {
+                for c in 0..3 {
+                    spine[s][c] = 0.25 * prev_spine[s - 1][c]
+                        + 0.50 * prev_spine[s][c]
+                        + 0.25 * prev_spine[s + 1][c];
+                }
+            }
+        }
+        for s in 1..(n_seg - 1) {
+            spine[s] = push_outside_safe(body_skin, torso_tris, spine[s], 0.0018, false);
+        }
+
         let mut rings = Vec::with_capacity(n_seg);
         let mut uvs = Vec::with_capacity(n_seg);
         for s in 0..n_seg {
             let t = (s as f64) / ((n_seg - 1) as f64);
-            let center = eval_strap_curve(sign, t);
-            let center_on_body = push_outside_safe(body_skin, torso_tris, center, 0.0042, false);
-            let next_c = eval_strap_curve(sign, (t + 0.02).min(1.0));
-            let prev_c = eval_strap_curve(sign, (t - 0.02).max(0.0));
+            let center_on_body = spine[s];
+            let next_c = spine[(s + 1).min(n_seg - 1)];
+            let prev_c = spine[s.saturating_sub(1)];
             let tang = [
                 next_c[0] - prev_c[0],
                 next_c[1] - prev_c[1],
@@ -323,7 +355,7 @@ fn build_camisole_straps(
 
     for i in 0..sub.positions.len() {
         let p = to_f64_p(sub.positions[i]);
-        let p_out = push_outside_safe(body_skin, torso_tris, p, 0.0035, false);
+        let p_out = push_outside_safe(body_skin, torso_tris, p, 0.0012, false);
         sub.positions[i] = [p_out[0] as f32, p_out[1] as f32, p_out[2] as f32];
     }
     recompute_submesh_tangents_and_normals(&mut sub);
@@ -331,15 +363,73 @@ fn build_camisole_straps(
 }
 
 fn eval_strap_curve(sign: f64, t: f64) -> [f64; 3] {
-    let p0 = [sign * 0.130, 1.292, 0.112];
-    let p1 = [sign * 0.116, 1.540, -0.005];
-    let p2 = [sign * 0.092, 1.234, -0.100];
-    let u = 1.0 - t;
+    // Multi-segment Catmull/piecewise anatomical curve from cup apex -> clavicle -> shoulder -> back hem
+    let pts = [
+        [sign * 0.104, 1.264, 0.142], // 0: anchored directly into top rim of bust cup
+        [sign * 0.106, 1.356, 0.072], // 1: hugging front clavicle
+        [sign * 0.106, 1.412, -0.006], // 2: flush over shoulder trap ridge
+        [sign * 0.096, 1.326, -0.086], // 3: hugging upper back scapula
+        [sign * 0.090, 1.230, -0.096], // 4: anchored into back camisole hem
+    ];
+    let scaled = t.clamp(0.0, 1.0) * 4.0;
+    let idx = (scaled.floor() as usize).min(3);
+    let f = scaled - (idx as f64);
+    let a = pts[idx];
+    let b = pts[idx + 1];
     [
-        u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0],
-        u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1],
-        u * u * p0[2] + 2.0 * u * t * p1[2] + t * t * p2[2],
+        a[0] + (b[0] - a[0]) * f,
+        a[1] + (b[1] - a[1]) * f,
+        a[2] + (b[2] - a[2]) * f,
     ]
+}
+
+/// Snaps `c` toward the closest skin point on `tris` plus `clearance` outward so straps hug
+/// shoulders/clavicles flush without floating off into empty space.
+fn push_closest_outside(
+    target: &SubMesh,
+    tris: &[[u32; 3]],
+    p: [f64; 3],
+    clearance: f64,
+) -> [f64; 3] {
+    let mut best_d2 = f64::INFINITY;
+    let mut best_q = p;
+    let mut best_n = [0.0_f64, 1.0, 0.0];
+    for &[i0, i1, i2] in tris {
+        let a = to_f64_p(target.positions[i0 as usize]);
+        let b = to_f64_p(target.positions[i1 as usize]);
+        let c = to_f64_p(target.positions[i2 as usize]);
+        let max_y = a[1].max(b[1]).max(c[1]);
+        let min_y = a[1].min(b[1]).min(c[1]);
+        if p[1] > max_y + 0.06 || p[1] < min_y - 0.06 {
+            continue;
+        }
+        let q = closest_point_on_tri(p, a, b, c);
+        let dx = p[0] - q[0];
+        let dy = p[1] - q[1];
+        let dz = p[2] - q[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_q = q;
+            let n0 = target.normals[i0 as usize];
+            let n1 = target.normals[i1 as usize];
+            let n2 = target.normals[i2 as usize];
+            let nx = f64::from(n0[0] + n1[0] + n2[0]);
+            let ny = f64::from(n0[1] + n1[1] + n2[1]);
+            let nz = f64::from(n0[2] + n1[2] + n2[2]);
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-9);
+            best_n = [nx / nl, ny / nl, nz / nl];
+        }
+    }
+    if best_d2.is_finite() {
+        [
+            best_q[0] + best_n[0] * clearance,
+            best_q[1] + best_n[1] * clearance,
+            best_q[2] + best_n[2] * clearance,
+        ]
+    } else {
+        p
+    }
 }
 
 fn build_leggings(
