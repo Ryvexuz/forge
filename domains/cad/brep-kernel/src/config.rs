@@ -974,40 +974,27 @@ fn native_err_to_cad(err: NativeError) -> CadError {
 /// Discover the orchestration `NativeLocator`, skipping crate-local `broadsword.toml` files
 /// that do not declare workspace root or native library keys.
 pub fn discover_native_locator(start_dir: &Path) -> Result<NativeLocator, CadError> {
-    let anchored = if start_dir.is_relative() {
-        std::env::current_dir()
-            .map_err(|e| CadError::io(start_dir.display().to_string(), e))?
-            .join(start_dir)
-    } else {
-        start_dir.to_path_buf()
-    };
-    let search_start = if anchored.is_file() {
-        anchored.parent().unwrap_or(anchored.as_path())
-    } else {
-        anchored.as_path()
-    };
-    for ancestor in search_start.ancestors() {
-        let candidate = ancestor.join(foundation::native::CONFIG_FILE);
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) => {
-                check_no_reparse_point(&candidate, &meta)?;
-                let locator =
-                    NativeLocator::from_config_file(&candidate).map_err(native_err_to_cad)?;
-                if locator.raw_entry("root").is_some()
-                    || locator.raw_entry(NativeLib::Base.config_key()).is_some()
-                    || locator.raw_entry(NativeLib::Occt.config_key()).is_some()
-                {
-                    return Ok(locator);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(CadError::io(candidate.display().to_string(), e)),
+    let mut cur = start_dir.to_path_buf();
+    loop {
+        let locator = NativeLocator::discover(&cur).map_err(native_err_to_cad)?;
+        let candidate = locator.config_path();
+        let meta = fs::symlink_metadata(candidate)
+            .map_err(|e| CadError::io(candidate.display().to_string(), e))?;
+        check_no_reparse_point(candidate, &meta)?;
+        if locator.raw_entry("root").is_some()
+            || locator.raw_entry(NativeLib::Base.config_key()).is_some()
+            || locator.raw_entry(NativeLib::Occt.config_key()).is_some()
+        {
+            return Ok(locator);
         }
+        let Some(parent) = locator.root().parent() else {
+            return Err(CadError::invalid_settings(format!(
+                "no workspace orchestration broadsword.toml found above `{}`",
+                start_dir.display()
+            )));
+        };
+        cur = parent.to_path_buf();
     }
-    Err(CadError::invalid_settings(format!(
-        "no workspace orchestration broadsword.toml found above `{}`",
-        start_dir.display()
-    )))
 }
 
 pub fn discover_broadsword_root(

@@ -1,8 +1,42 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use asset_db::{
-    AssetDb, AssetDbError, AssetKind, migrate_manifest_v1_to_v2,
+    AssetDb, AssetDbError, AssetId, AssetKind, migrate_manifest_v1_to_v2, sha256_hex,
 };
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "asset_db_test_{prefix}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 #[test]
 fn live_texture_edit_notifies_engine_and_dcc_subscribers() {
@@ -92,4 +126,196 @@ fn missing_dependency_target_rejected() {
     let tex = db.upsert("tex/a.png", AssetKind::Texture, vec![1], BTreeMap::new());
     let err = db.add_dependency(tex, asset_db::AssetId(999)).unwrap_err();
     assert!(matches!(err, AssetDbError::NotFound(_)));
+}
+
+#[test]
+fn sha256_matches_nist_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn persistent_store_roundtrip_dedup_and_deterministic_manifest() {
+    let dir_a = TempDir::new("roundtrip_a");
+    let dir_b = TempDir::new("roundtrip_b");
+
+    let empty = AssetDb::new();
+    let empty_dir = TempDir::new("empty");
+    empty.save_to_dir(empty_dir.path()).expect("save empty db");
+    let mut loaded_empty = AssetDb::load_from_dir(empty_dir.path()).expect("load empty db");
+    assert_eq!(loaded_empty.asset_count(), 0);
+    let first_id = loaded_empty.upsert("tex/first.png", AssetKind::Texture, vec![42], BTreeMap::new());
+    assert_eq!(first_id, AssetId(1));
+
+    let mut db = AssetDb::new();
+    let mut tex_meta = BTreeMap::new();
+    tex_meta.insert("format".to_string(), "rgba8".to_string());
+    tex_meta.insert("note with spaces=and;chars\n".to_string(), "100% ok \u{00e9}".to_string());
+
+    let shared_bytes = vec![10, 20, 30, 40, 50];
+    let tex1 = db.upsert("textures/hero albedo.png", AssetKind::Texture, shared_bytes.clone(), tex_meta.clone());
+    let tex2 = db.upsert("textures/hero_albedo_alias.png", AssetKind::Texture, shared_bytes.clone(), BTreeMap::new());
+    // Bump tex1 version to 2
+    db.upsert("textures/hero albedo.png", AssetKind::Texture, vec![99, 88, 77], tex_meta.clone());
+    let mat = db.upsert("materials/hero.mat", AssetKind::Material, b"shader=pbr".to_vec(), BTreeMap::new());
+    let mesh = db.upsert("meshes/bracket.msh", AssetKind::Mesh, b"v 0 0 0".to_vec(), BTreeMap::new());
+    let brep = db.upsert("cad/bracket.step", AssetKind::BrepPart, b"ISO-10303-21;".to_vec(), BTreeMap::new());
+    let scene = db.upsert("scenes/assembly.bsscene", AssetKind::Scene, b"scene_v1".to_vec(), BTreeMap::new());
+
+    db.add_dependency(mat, tex1).unwrap();
+    db.add_dependency(mesh, mat).unwrap();
+    db.add_dependency(brep, mesh).unwrap();
+    db.add_dependency(scene, brep).unwrap();
+    db.add_dependency(scene, tex2).unwrap();
+
+    db.save_to_dir(dir_a.path()).expect("save dir_a");
+    db.save_to_dir(dir_b.path()).expect("save dir_b");
+
+    // Deterministic manifest output across independent saves.
+    let man_a = fs::read(dir_a.path().join("manifest.txt")).unwrap();
+    let man_b = fs::read(dir_b.path().join("manifest.txt")).unwrap();
+    assert_eq!(man_a, man_b);
+
+    // No temp files remain after atomic write-temp+rename.
+    for d in [dir_a.path(), &dir_a.path().join("blobs")] {
+        for entry in fs::read_dir(d).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".tmp."), "stray temp file {name}");
+        }
+    }
+
+    // Content-addressed blob filenames match SHA-256 hex, and identical payloads deduplicate.
+    let shared_sha = sha256_hex(&shared_bytes);
+    assert!(dir_a.path().join("blobs").join(&shared_sha).is_file());
+    let blob_count = fs::read_dir(dir_a.path().join("blobs")).unwrap().count();
+    assert_eq!(blob_count, 6);
+
+    // Edit tex2 to match tex1's updated payload -> saving again deduplicates on disk and in memory on load.
+    db.upsert("textures/hero_albedo_alias.png", AssetKind::Texture, vec![99, 88, 77], BTreeMap::new());
+    db.save_to_dir(dir_a.path()).expect("re-save dir_a");
+
+    let mut loaded = AssetDb::load_from_dir(dir_a.path()).expect("load dir_a");
+    assert_eq!(loaded.asset_count(), db.asset_count());
+    let r_tex1 = loaded.get(tex1).unwrap();
+    let r_tex2 = loaded.get(tex2).unwrap();
+    assert_eq!(r_tex1.version, 2);
+    assert_eq!(r_tex1.metadata, tex_meta);
+    assert_eq!(r_tex1.payload.as_slice(), &[99, 88, 77]);
+    assert!(Arc::ptr_eq(&r_tex1.payload, &r_tex2.payload), "expected deduplicated Arc on load");
+    assert_eq!(loaded.get_by_uri("cad/bracket.step").unwrap().kind, AssetKind::BrepPart);
+    assert_eq!(loaded.dependencies(scene), vec![tex2, brep]);
+
+    // Inserting a new asset after load must allocate a fresh non-colliding AssetId.
+    let new_id = loaded.upsert("scripts/init.lua", AssetKind::Script, b"print(1)".to_vec(), BTreeMap::new());
+    assert_eq!(new_id.0, scene.0 + 1);
+}
+
+#[test]
+fn persistent_store_fails_closed_on_blob_or_manifest_corruption() {
+    let dir = TempDir::new("corrupt");
+    let mut db = AssetDb::new();
+    let payload = b"important binary texture bytes".to_vec();
+    let _tex = db.upsert("textures/wall.png", AssetKind::Texture, payload.clone(), BTreeMap::new());
+    db.save_to_dir(dir.path()).expect("save store");
+
+    let blob_path = dir.path().join("blobs").join(sha256_hex(&payload));
+    let original_blob = fs::read(&blob_path).unwrap();
+
+    // 1. Single-bit / single-byte corruption of blob file (same length) fails closed.
+    let mut tampered = original_blob.clone();
+    tampered[0] ^= 0x01;
+    fs::write(&blob_path, &tampered).unwrap();
+    let err = AssetDb::load_from_dir(dir.path()).err().expect("corrupt blob must fail");
+    assert!(matches!(err, AssetDbError::HashMismatch { .. }), "unexpected err: {err:?}");
+
+    // 2. Truncated blob file fails closed.
+    fs::write(&blob_path, &original_blob[..4]).unwrap();
+    let err = AssetDb::load_from_dir(dir.path()).err().expect("truncated blob must fail");
+    assert!(matches!(err, AssetDbError::HashMismatch { .. }), "unexpected err: {err:?}");
+
+    // 3. Missing blob file fails closed.
+    fs::remove_file(&blob_path).unwrap();
+    let err = AssetDb::load_from_dir(dir.path()).err().expect("missing blob must fail");
+    assert!(matches!(err, AssetDbError::Io { .. }), "unexpected err: {err:?}");
+
+    // Restore blob, then corrupt manifest.txt.
+    fs::write(&blob_path, &original_blob).unwrap();
+    let manifest_path = dir.path().join("manifest.txt");
+    let manifest_orig = fs::read_to_string(&manifest_path).unwrap();
+
+    let tampered_manifest = manifest_orig.replace("version=1", "version=9");
+    fs::write(&manifest_path, &tampered_manifest).unwrap();
+    let err = AssetDb::load_from_dir(dir.path()).err().expect("tampered manifest must fail");
+    assert!(matches!(err, AssetDbError::HashMismatch { .. }), "unexpected err: {err:?}");
+
+    // Crafted manifest with valid manifest_sha256 containing a dependency cycle must still fail closed.
+    let mut cycle_body = manifest_orig
+        .lines()
+        .filter(|l| !l.starts_with("manifest_sha256="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    cycle_body.push_str("\ndep from=1 to=1\n");
+    let cycle_sha = sha256_hex(cycle_body.as_bytes());
+    let cycle_manifest = format!("{cycle_body}manifest_sha256={cycle_sha}\n");
+    fs::write(&manifest_path, &cycle_manifest).unwrap();
+    let err = AssetDb::load_from_dir(dir.path()).err().expect("cyclic manifest must fail");
+    assert!(matches!(err, AssetDbError::CycleDetected { .. }), "unexpected err: {err:?}");
+}
+
+#[test]
+fn persisted_dependency_graph_invalidates_transitively_across_studio_kinds() {
+    let dir = TempDir::new("dep_invalidation");
+    let mut db = AssetDb::new();
+
+    let tex = db.upsert("textures/wood_albedo.png", AssetKind::Texture, b"wood_v1".to_vec(), BTreeMap::new());
+    let mat = db.upsert("materials/oak.mat", AssetKind::Material, b"oak_pbr".to_vec(), BTreeMap::new());
+    let mesh = db.upsert("meshes/table_leg.msh", AssetKind::Mesh, b"leg_tris".to_vec(), BTreeMap::new());
+    let brep = db.upsert("cad/table_top.step", AssetKind::BrepPart, b"top_brep".to_vec(), BTreeMap::new());
+    let scene = db.upsert("scenes/dining.bsscene", AssetKind::Scene, b"dining_root".to_vec(), BTreeMap::new());
+
+    // Diamond + multi-hop dependency graph across Texture -> Material -> Mesh -> BrepPart -> Scene.
+    db.add_dependency(mat, tex).unwrap();
+    db.add_dependency(mesh, mat).unwrap();
+    db.add_dependency(brep, mat).unwrap();
+    db.add_dependency(brep, mesh).unwrap();
+    db.add_dependency(scene, brep).unwrap();
+    db.add_dependency(scene, mesh).unwrap();
+
+    db.save_to_dir(dir.path()).expect("save dependency graph");
+    let mut loaded = AssetDb::load_from_dir(dir.path()).expect("load dependency graph");
+
+    let all_sub = loaded.subscribe("studio-coordinator", None);
+    let scene_sub = loaded.subscribe("scene-viewport", Some(AssetKind::Scene));
+
+    // Edit root Texture after reload -> invalidates Texture (primary) + Material, Mesh, BrepPart, Scene (transitive).
+    loaded.upsert("textures/wood_albedo.png", AssetKind::Texture, b"wood_v2".to_vec(), BTreeMap::new());
+
+    let events = loaded.drain_events(all_sub);
+    assert_eq!(events.len(), 5, "expected 1 primary + 4 unique transitive events, got {events:?}");
+    assert_eq!(events[0].id, tex);
+    assert_eq!(events[0].version, 2);
+    assert!(!events[0].is_transitive);
+
+    let transitive_ids: Vec<AssetId> = events[1..].iter().map(|e| e.id).collect();
+    assert_eq!(transitive_ids, vec![mat, mesh, brep, scene]);
+    assert!(events[1..].iter().all(|e| e.is_transitive));
+
+    let scene_events = loaded.drain_events(scene_sub);
+    assert_eq!(scene_events.len(), 1);
+    assert_eq!(scene_events[0].id, scene);
+    assert!(scene_events[0].is_transitive);
+
+    // Cycle check remains enforced on the reloaded DAG.
+    let err = loaded.add_dependency(tex, scene).unwrap_err();
+    assert!(matches!(err, AssetDbError::CycleDetected { from, to } if from == tex && to == scene));
 }
