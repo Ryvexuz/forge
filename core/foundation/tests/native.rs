@@ -263,3 +263,26 @@ fn native_discovers_workspace_broadsword_toml_from_manifest_dir() {
     assert_eq!(locator.raw_entry("build_dir"), Some("build"));
     assert_eq!(locator.raw_entry("scratch_dir"), Some("scratch"));
 }
+
+#[test]
+fn native_skips_crate_local_metadata_broadsword_toml() {
+    let tmp = TempDir::new("skip_crate");
+    let root_toml = tmp.path().join("broadsword.toml");
+    fs::write(&root_toml, "native_dir = \"shared/native\"\nnative_occt_dir = \"shared/native/occt\"\n").unwrap();
+
+    let nested_crate = tmp.path().join("domains").join("cad").join("brep-kernel");
+    fs::create_dir_all(&nested_crate).unwrap();
+    fs::write(
+        nested_crate.join("broadsword.toml"),
+        "[crate]\nname = \"brep-kernel\"\nrole = \"example\"\n",
+    )
+    .unwrap();
+
+    let found = find_config(&nested_crate).unwrap();
+    assert_eq!(found, root_toml);
+    let locator = NativeLocator::discover(&nested_crate).unwrap();
+    assert_eq!(
+        locator.resolve_with_env(NativeLib::Occt, |_| None).unwrap(),
+        tmp.path().join("shared").join("native").join("occt")
+    );
+}

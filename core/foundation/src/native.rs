@@ -238,7 +238,16 @@ impl NativeLocator {
     }
 }
 
-/// Walk up from `start_dir` (anchoring relative paths to `current_dir`) to find `broadsword.toml`.
+fn is_crate_metadata_toml(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    text.lines()
+        .any(|raw| strip_comment(raw).trim() == "[crate]")
+}
+
+/// Walk up from `start_dir` (anchoring relative paths to `current_dir`) to find the workspace
+/// `broadsword.toml`, skipping crate-local `[crate]` metadata manifests.
 pub fn find_config(start_dir: &Path) -> Result<PathBuf, NativeError> {
     let anchored = if start_dir.is_relative() {
         std::env::current_dir()
@@ -257,7 +266,7 @@ pub fn find_config(start_dir: &Path) -> Result<PathBuf, NativeError> {
     };
     for ancestor in search_start.ancestors() {
         let candidate = ancestor.join(CONFIG_FILE);
-        if candidate.is_file() {
+        if candidate.is_file() && !is_crate_metadata_toml(&candidate) {
             return Ok(candidate);
         }
     }
