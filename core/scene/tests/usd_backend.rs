@@ -1,0 +1,341 @@
+use foundation::native::{NativeLib, NativeLocator};
+use scene::openusd_bridge::UsdLoadOptions;
+use scene::usd_backend::{
+    load_render_scene, load_render_scene_with, PixarNativeUsdBackend, PureRustUsdBackend,
+    UsdBackend, UsdBackendCapabilities, UsdBackendError, UsdBackendKind, UsdCameraSpec,
+    UsdLightKind, UsdLightSpec, UsdMaterialSpec, UsdRenderScene, UsdStageMetrics,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn assert_send_sync<T: Send + Sync>() {}
+
+fn temp_test_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "broadsword_usd_backend_{prefix}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn usd_backend_types_are_send_and_sync() {
+    assert_send_sync::<UsdBackendKind>();
+    assert_send_sync::<UsdBackendCapabilities>();
+    assert_send_sync::<UsdBackendError>();
+    assert_send_sync::<UsdStageMetrics>();
+    assert_send_sync::<UsdCameraSpec>();
+    assert_send_sync::<UsdLightSpec>();
+    assert_send_sync::<UsdMaterialSpec>();
+    assert_send_sync::<UsdRenderScene>();
+    assert_send_sync::<PureRustUsdBackend>();
+    assert_send_sync::<PixarNativeUsdBackend>();
+}
+
+#[test]
+fn pixar_native_missing_bridge_returns_clean_not_provisioned_error() {
+    let missing = Path::new("C:/nonexistent_broadsword_dir/bsw_usd_bridge.dll");
+    let backend = PixarNativeUsdBackend::from_dll_path(missing, true);
+    assert_eq!(backend.kind(), UsdBackendKind::PixarNative);
+    let caps = backend.capabilities();
+    assert!(!caps.available);
+    assert_eq!(caps.backend_version, "not yet provisioned");
+
+    let err = backend
+        .load_render_scene(Path::new("scene.usda"), &UsdLoadOptions::default())
+        .expect_err("missing bridge must fail cleanly");
+    assert!(matches!(err, UsdBackendError::NotProvisioned(_)), "err={err:?}");
+    assert!(err.to_string().contains("not yet provisioned"));
+
+    // Also verify default `load_render_scene_with(PixarNative)` fails cleanly when env var is unset
+    if std::env::var_os("BROADSWORD_USD_BRIDGE_DLL").is_none() {
+        let err2 = load_render_scene_with(
+            UsdBackendKind::PixarNative,
+            Path::new("scene.usda"),
+            &UsdLoadOptions::default(),
+        )
+        .expect_err("unset env must fail cleanly");
+        assert!(matches!(err2, UsdBackendError::NotProvisioned(_)), "err2={err2:?}");
+    }
+}
+
+#[test]
+fn pure_rust_extracts_cameras_lights_materialx_and_skel_timesamples() {
+    let dir = temp_test_dir("render_scene");
+    fs::write(dir.join("albedo.png"), b"PNG").expect("write albedo");
+    fs::write(dir.join("env.exr"), b"EXR").expect("write env");
+    fs::write(dir.join("softbox.exr"), b"EXR").expect("write softbox");
+
+    let usda = dir.join("stage.usda");
+    fs::write(
+        &usda,
+        r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    metersPerUnit = 1
+    startTimeCode = 0
+    endTimeCode = 24
+    timeCodesPerSecond = 24
+)
+
+def Xform "World"
+{
+    def Camera "MainCam"
+    {
+        float focalLength = 35.0
+        float horizontalAperture = 36.0
+        float verticalAperture = 24.0
+        float fStop = 2.8
+        float focusDistance = 4.5
+        float2 clippingRange = (0.1, 500.0)
+        double3 xformOp:translate = (0, 1.5, 5.0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def RectLight "KeyRect"
+    {
+        float inputs:width = 2.5
+        float inputs:height = 1.25
+        float inputs:intensity = 12.0
+        float inputs:exposure = 1.0
+        color3f inputs:color = (1.0, 0.9, 0.8)
+        asset inputs:texture:file = @./softbox.exr@
+        double3 xformOp:translate = (2, 3, 2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def DistantLight "Sun"
+    {
+        float inputs:angle = 0.53
+        float inputs:intensity = 3.0
+        bool inputs:enableColorTemperature = 1
+        float inputs:colorTemperature = 5500.0
+    }
+
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 1.5
+        asset inputs:texture:file = @./env.exr@
+        token inputs:texture:format = "latlong"
+    }
+
+    def SphereLight "Bulb"
+    {
+        float inputs:radius = 0.15
+        bool treatAsPoint = 1
+        float inputs:intensity = 800.0
+    }
+
+    def Material "HybridMat"
+    {
+        token outputs:surface.connect = </World/HybridMat/Preview.outputs:surface>
+        token outputs:mtlx:surface.connect = </World/HybridMat/MtlxSurface.outputs:out>
+
+        def Shader "Preview"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </World/HybridMat/DiffuseTex.outputs:rgb>
+            float inputs:metallic = 0.2
+            float inputs:roughness = 0.4
+            token outputs:surface
+        }
+
+        def Shader "DiffuseTex"
+        {
+            uniform token info:id = "UsdUVTexture"
+            asset inputs:file = @./albedo.png@
+            float3 outputs:rgb
+        }
+
+        def Shader "MtlxSurface"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 0.9
+            color3f inputs:base_color = (0.8, 0.2, 0.1)
+            float inputs:specular_roughness = 0.35
+            token outputs:out
+        }
+    }
+
+    def Mesh "Quad" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1, 0, 0), (1, 0, 0), (1, 2, 0), (-1, 2, 0)]
+        rel material:binding = </World/HybridMat>
+    }
+
+    def SkelRoot "Actor"
+    {
+        def Skeleton "Rig" (
+            prepend apiSchemas = ["SkelBindingAPI"]
+        )
+        {
+            uniform token[] joints = ["Root", "Root/Head"]
+            uniform matrix4d[] bindTransforms = [
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) ),
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1.6, 0, 1) )
+            ]
+            uniform matrix4d[] restTransforms = [
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1) ),
+                ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 1.6, 0, 1) )
+            ]
+            rel skel:animationSource = </World/Actor/Walk>
+        }
+
+        def SkelAnimation "Walk"
+        {
+            uniform token[] joints = ["Root", "Root/Head"]
+            float3[] translations.timeSamples = {
+                0: [(0, 0, 0), (0, 1.6, 0)],
+                12: [(0, 0.2, 0), (0, 1.8, 0)],
+                24: [(0, 0, 0), (0, 2.0, 0)],
+            }
+            quatf[] rotations = [(1, 0, 0, 0), (1, 0, 0, 0)]
+            half3[] scales = [(1, 1, 1), (1, 1, 1)]
+        }
+    }
+}
+"#,
+    )
+    .expect("write stage.usda");
+
+    let backend = PureRustUsdBackend::new(true);
+    let caps = backend.capabilities();
+    assert!(caps.available);
+    assert!(caps.supports_cameras);
+    assert!(caps.supports_lights);
+    assert!(caps.supports_materialx);
+    assert!(caps.supports_usd_skel);
+
+    let scene = load_render_scene(
+        &usda,
+        &UsdLoadOptions {
+            time_code: Some(12.0),
+            ..Default::default()
+        },
+    )
+    .expect("load_render_scene");
+
+    assert_eq!(scene.backend, UsdBackendKind::PureRust);
+    assert_eq!(scene.metrics.default_prim.as_deref(), Some("World"));
+    assert!(scene.metrics.composition_errors.is_empty());
+
+    // Camera
+    let cam = scene.primary_camera().expect("MainCam");
+    assert_eq!(cam.path, "/World/MainCam");
+    assert!((cam.focal_length - 35.0).abs() < 1e-4);
+    assert!((cam.horizontal_aperture - 36.0).abs() < 1e-4);
+    assert!((cam.f_stop - 2.8).abs() < 1e-4);
+    assert!((cam.focus_distance - 4.5).abs() < 1e-4);
+    assert!((cam.world_eye()[2] - 5.0).abs() < 1e-5);
+    assert!((cam.fov_y_deg() - 37.8492888).abs() < 1e-3);
+
+    // 4 lights
+    assert_eq!(scene.lights.len(), 4);
+    let rect = scene.lights.iter().find(|l| l.path == "/World/KeyRect").expect("RectLight");
+    match &rect.kind {
+        UsdLightKind::RectLight {
+            width,
+            height,
+            texture_file,
+        } => {
+            assert!((*width - 2.5).abs() < 1e-4);
+            assert!((*height - 1.25).abs() < 1e-4);
+            assert_eq!(
+                texture_file.as_ref().map(|t| t.asset_path.as_str()),
+                Some("./softbox.exr")
+            );
+        }
+        other => panic!("expected RectLight, got {other:?}"),
+    }
+    assert!((rect.effective_radiance()[0] - 24.0).abs() < 1e-3);
+
+    let sun = scene.lights.iter().find(|l| l.path == "/World/Sun").expect("DistantLight");
+    assert!(matches!(sun.kind, UsdLightKind::DistantLight { angle_deg } if (angle_deg - 0.53).abs() < 1e-4));
+    assert!(sun.enable_color_temperature);
+
+    let sky = scene.lights.iter().find(|l| l.path == "/World/Sky").expect("DomeLight");
+    match &sky.kind {
+        UsdLightKind::DomeLight {
+            texture_file,
+            texture_format,
+        } => {
+            assert_eq!(
+                texture_file.as_ref().map(|t| t.asset_path.as_str()),
+                Some("./env.exr")
+            );
+            assert_eq!(texture_format.as_deref(), Some("latlong"));
+        }
+        other => panic!("expected DomeLight, got {other:?}"),
+    }
+
+    let bulb = scene.lights.iter().find(|l| l.path == "/World/Bulb").expect("SphereLight");
+    assert!(matches!(
+        bulb.kind,
+        UsdLightKind::SphereLight {
+            radius,
+            treat_as_point: true
+        } if (radius - 0.15).abs() < 1e-4
+    ));
+
+    // Material: UsdPreviewSurface + MaterialX metadata + flattened texture bindings
+    let mat = scene
+        .materials
+        .iter()
+        .find(|m| m.path == "/World/HybridMat")
+        .expect("HybridMat");
+    assert!(mat.preview_surface.is_some());
+    assert!(
+        mat.texture_bindings
+            .iter()
+            .any(|b| b.channel == "diffuseColor" && b.texture.asset_path == "./albedo.png")
+    );
+    let mtlx = mat.materialx.as_ref().expect("MaterialX metadata");
+    assert_eq!(mtlx.render_context, "mtlx");
+    assert_eq!(
+        mtlx.node_def.as_deref(),
+        Some("ND_standard_surface_surfaceshader")
+    );
+    assert!(mtlx.inputs.iter().any(|(k, _)| k == "base_color"));
+
+    // UsdSkel time samples
+    assert_eq!(scene.skel_tracks.len(), 1);
+    let track = &scene.skel_tracks[0];
+    assert_eq!(track.skeleton_path, "/World/Actor/Rig");
+    assert_eq!(track.time_samples.len(), 3);
+    assert_eq!(track.time_samples[0].time_code, 0.0);
+    assert_eq!(track.time_samples[1].time_code, 12.0);
+    assert_eq!(track.time_samples[2].time_code, 24.0);
+    assert!((track.time_samples[2].world_joint_transforms_f64[1][1][3] - 2.0).abs() < 1e-4);
+
+    // Converts cleanly to Broadsword Scene
+    let core_scene = scene.to_scene().expect("to_scene");
+    assert_eq!(core_scene.meshes.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kitchen_set_loads_via_unified_usd_backend() {
+    let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .expect("discover broadsword.toml")
+        .resolve(NativeLib::UsdFixtures)
+        .expect("resolve openusd-fixtures");
+    let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
+    let scene = load_render_scene(&kitchen_path, &UsdLoadOptions::default()).expect("load Kitchen_set");
+    assert_eq!(scene.prims.len(), 2742);
+    assert_eq!(scene.meshes.len(), 1788);
+    assert_eq!(scene.total_triangle_count(), 536_949);
+    assert!(scene.metrics.composition_errors.is_empty());
+}
