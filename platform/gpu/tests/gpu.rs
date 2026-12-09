@@ -719,6 +719,7 @@ fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
             param: *mut c_void,
         ) -> isize;
         fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         fn DestroyWindow(hwnd: isize) -> i32;
     }
     #[link(name = "kernel32")]
@@ -763,6 +764,9 @@ fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
         )
     };
     assert_ne!(hwnd, 0);
+    unsafe {
+        ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
+    }
 
     let res = SurfacePresenter::from_win32_hwnd(hwnd, instance, 160, 120);
     match res {

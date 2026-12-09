@@ -95,7 +95,19 @@ jobs:
         run: cargo build --locked --workspace --all-targets
       - name: Test
         working-directory: projects/forge
-        run: cargo test --locked --workspace
+        shell: pwsh
+        run: |
+          $log = cargo test --locked --workspace 2>&1
+          $rc = $LASTEXITCODE
+          $log | ForEach-Object { Write-Output $_ }
+          if ($rc -ne 0) {
+            $failLines = ($log | Select-String -Pattern 'FAILED|panicked at|error\[' | Select-Object -First 8 | ForEach-Object { $_.Line }) -join ' | '
+            if (-not $failLines) {
+              $failLines = (($log | Select-Object -Last 12) -join ' | ')
+            }
+            Write-Output "::error title=cargo test failure::$failLines"
+            exit $rc
+          }
       - name: Verify native integration tests executed (zero skips)
         working-directory: projects/forge
         shell: pwsh
