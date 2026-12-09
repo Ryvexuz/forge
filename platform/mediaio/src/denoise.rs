@@ -15,7 +15,7 @@ use std::sync::Mutex;
 
 use foundation::dynlib::DynLib;
 use foundation::jobs::ThreadPool;
-use foundation::native::NativeLocator;
+use foundation::native::{NativeLib, NativeLocator};
 
 /// Verified upstream `RenderKit/oidn` release metadata (Apache-2.0, zero GPL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -867,7 +867,7 @@ fn cstr_ptr_to_string(ptr: *const c_char) -> String {
 impl OidnDenoiser {
     /// Discovers OIDN via `BROADSWORD_OIDN_DIR` environment override or `broadsword.toml` key `native_oidn_dir`.
     pub fn discover(config: OidnConfig) -> Result<Self, DenoiseError> {
-        if let Ok(env_dir) = std::env::var("BROADSWORD_OIDN_DIR")
+        if let Ok(env_dir) = std::env::var(NativeLib::Oidn.env_var())
             && !env_dir.trim().is_empty()
         {
             return Self::load_from_dir(Path::new(&env_dir), config);
@@ -880,7 +880,7 @@ impl OidnDenoiser {
             reason: e.to_string(),
         })?;
         let dir = loc
-            .resolve_config_key("native_oidn_dir")
+            .resolve(NativeLib::Oidn)
             .map_err(|e| DenoiseError::MissingDirectory {
                 path: loc.config_path().to_path_buf(),
                 reason: e.to_string(),
@@ -1220,5 +1220,252 @@ impl ImageDenoiser for OidnDenoiser {
             rgba32f,
             variance,
         })
+    }
+}
+
+/// Backend family chosen by [`DenoiserSelector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenoiserBackendKind {
+    JointATrous,
+    OidnCpu,
+    OidnCuda,
+}
+
+/// Detected runtime availability of optional native OIDN backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DenoiserCapabilities {
+    pub oidn_staged: bool,
+    pub oidn_cpu_supported: bool,
+    pub oidn_cuda_supported: bool,
+}
+
+/// Workload parameters driving denoiser backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenoiserWorkload {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub has_albedo: bool,
+    pub has_normal: bool,
+    pub has_temporal_history: bool,
+    pub prefer_quality: bool,
+}
+
+impl DenoiserWorkload {
+    #[must_use]
+    pub const fn pixel_count(&self) -> u64 {
+        (self.width as u64).saturating_mul(self.height as u64)
+    }
+}
+
+/// Decision returned by [`DenoiserSelector::select`], with amortized cost estimates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DenoiserDecision {
+    pub backend: DenoiserBackendKind,
+    pub reason: String,
+    pub estimated_cold_init_ms: f64,
+    pub estimated_per_frame_ms: f64,
+}
+
+/// Workload-aware selector choosing among `JointATrousDenoiser`, `OidnCpu`, and `OidnCuda`
+/// based on pixel count, AOV auxiliary buffers, cold-init vs per-frame amortization, and hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DenoiserSelector {
+    capabilities: DenoiserCapabilities,
+}
+
+impl DenoiserSelector {
+    #[must_use]
+    pub const fn new(capabilities: DenoiserCapabilities) -> Self {
+        Self { capabilities }
+    }
+
+    #[must_use]
+    pub const fn capabilities(&self) -> DenoiserCapabilities {
+        self.capabilities
+    }
+
+    /// Probes optional `NativeLib::Oidn` directory without failing if OIDN is not staged offline.
+    #[must_use]
+    pub fn probe_runtime() -> Self {
+        let dir = if let Ok(env_dir) = std::env::var(NativeLib::Oidn.env_var())
+            && !env_dir.trim().is_empty()
+        {
+            Some(PathBuf::from(env_dir))
+        } else {
+            let start = option_env!("CARGO_MANIFEST_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            NativeLocator::discover(&start)
+                .ok()
+                .and_then(|loc| loc.resolve(NativeLib::Oidn).ok())
+        };
+        match dir {
+            Some(d) => Self::probe_dir(&d),
+            None => Self::new(DenoiserCapabilities::default()),
+        }
+    }
+
+    /// Probes a specific OIDN root/`bin` directory for CPU and CUDA runtime support.
+    #[must_use]
+    pub fn probe_dir(dir: &Path) -> Self {
+        let bin_dir = if dir.join(OIDN_LIB_NAME).is_file() {
+            dir.to_path_buf()
+        } else if dir.join("bin").join(OIDN_LIB_NAME).is_file() {
+            dir.join("bin")
+        } else {
+            return Self::new(DenoiserCapabilities::default());
+        };
+        let Ok(lib) = DynLib::open_in_dir(&bin_dir, OIDN_LIB_NAME) else {
+            return Self::new(DenoiserCapabilities::default());
+        };
+        let Ok(cpu_fn) = load_symbol::<unsafe extern "C" fn() -> bool>(&lib, "oidnIsCPUDeviceSupported") else {
+            return Self::new(DenoiserCapabilities::default());
+        };
+        let Ok(cuda_fn) = load_symbol::<unsafe extern "C" fn(c_int) -> bool>(&lib, "oidnIsCUDADeviceSupported") else {
+            return Self::new(DenoiserCapabilities::default());
+        };
+        // SAFETY: Both query functions are thread-safe capability checks on the loaded OIDN C-ABI library.
+        let (cpu_ok, cuda_ok) = unsafe { (cpu_fn(), cuda_fn(0)) };
+        let _ = lib.leak();
+        Self::new(DenoiserCapabilities {
+            oidn_staged: true,
+            oidn_cpu_supported: cpu_ok,
+            oidn_cuda_supported: cuda_ok,
+        })
+    }
+
+    /// Selects the lowest-cost denoiser backend suited for `workload`.
+    #[must_use]
+    pub fn select(&self, workload: DenoiserWorkload) -> DenoiserDecision {
+        let pixels = workload.pixel_count();
+        let frames = f64::from(workload.frame_count.max(1));
+        let mpix = (pixels as f64) / 1_000_000.0;
+
+        // Cost model anchored to measured Wave 2 Broadsword baselines:
+        // - JointATrous: ~0 ms init, ~131 ms / MPix CPU (supports temporal variance reuse natively).
+        // - OIDN CPU: ~110 ms cold init + filter commit, ~206 ms / MPix (requires high pixel count or quality mode to amortize).
+        // - OIDN CUDA: ~180 ms CUDA device init, ~39 ms / MPix (wins decisively on large frames or multi-frame batches).
+        let atrous_frame_ms = (mpix * 131.0).max(1.0);
+        let atrous_total_ms = atrous_frame_ms * frames;
+
+        if !self.capabilities.oidn_staged
+            || (!self.capabilities.oidn_cpu_supported && !self.capabilities.oidn_cuda_supported)
+        {
+            return DenoiserDecision {
+                backend: DenoiserBackendKind::JointATrous,
+                reason: "optional OIDN 2.5.1 runtime is not staged or has no supported device; using built-in JointATrousDenoiser".into(),
+                estimated_cold_init_ms: 0.0,
+                estimated_per_frame_ms: atrous_frame_ms,
+            };
+        }
+
+        // Tiny interactive viewports and low-latency temporal previews without high-res AOV quality need stay on JointATrous.
+        let tiny_preview = pixels <= 65_536;
+        let interactive_temporal =
+            workload.has_temporal_history && !workload.prefer_quality && pixels < 262_144;
+        let has_full_aux = workload.has_albedo && workload.has_normal;
+
+        if tiny_preview || interactive_temporal {
+            return DenoiserDecision {
+                backend: DenoiserBackendKind::JointATrous,
+                reason: "small or interactive temporal workload avoids OIDN cold-init overhead".into(),
+                estimated_cold_init_ms: 0.0,
+                estimated_per_frame_ms: atrous_frame_ms,
+            };
+        }
+
+        let oidn_cuda_init_ms = 180.0;
+        let oidn_cuda_frame_ms = (mpix * 39.0).max(2.0);
+        let oidn_cuda_total_ms = oidn_cuda_init_ms + oidn_cuda_frame_ms * frames;
+
+        let oidn_cpu_init_ms = 110.0;
+        let oidn_cpu_frame_ms = (mpix * 206.0).max(8.0);
+        let oidn_cpu_total_ms = oidn_cpu_init_ms + oidn_cpu_frame_ms * frames;
+
+        if self.capabilities.oidn_cuda_supported
+            && (oidn_cuda_total_ms <= atrous_total_ms
+                || workload.prefer_quality
+                || has_full_aux
+                || workload.frame_count >= 2
+                || pixels >= 262_144)
+        {
+            return DenoiserDecision {
+                backend: DenoiserBackendKind::OidnCuda,
+                reason: format!(
+                    "OIDN CUDA selected ({pixels} px x {} frame(s), cold_init={oidn_cuda_init_ms:.0}ms amortized)",
+                    workload.frame_count.max(1)
+                ),
+                estimated_cold_init_ms: oidn_cuda_init_ms,
+                estimated_per_frame_ms: oidn_cuda_frame_ms,
+            };
+        }
+
+        if self.capabilities.oidn_cpu_supported
+            && (workload.prefer_quality
+                || (has_full_aux && pixels >= 262_144)
+                || oidn_cpu_total_ms < atrous_total_ms)
+        {
+            return DenoiserDecision {
+                backend: DenoiserBackendKind::OidnCpu,
+                reason: format!(
+                    "OIDN CPU selected ({pixels} px x {} frame(s), aux={has_full_aux}, prefer_quality={})",
+                    workload.frame_count.max(1),
+                    workload.prefer_quality
+                ),
+                estimated_cold_init_ms: oidn_cpu_init_ms,
+                estimated_per_frame_ms: oidn_cpu_frame_ms,
+            };
+        }
+
+        DenoiserDecision {
+            backend: DenoiserBackendKind::JointATrous,
+            reason: "built-in JointATrousDenoiser gives lower amortized cost for this CPU workload".into(),
+            estimated_cold_init_ms: 0.0,
+            estimated_per_frame_ms: atrous_frame_ms,
+        }
+    }
+
+    /// Selects a backend for `workload` and constructs a boxed [`ImageDenoiser`] with safe CPU fallback.
+    #[must_use]
+    pub fn select_and_build(
+        &self,
+        workload: DenoiserWorkload,
+        mut oidn_config: OidnConfig,
+    ) -> (DenoiserDecision, Box<dyn ImageDenoiser>) {
+        let decision = self.select(workload);
+        match decision.backend {
+            DenoiserBackendKind::JointATrous => (decision, Box::new(JointATrousDenoiser::default())),
+            DenoiserBackendKind::OidnCpu => {
+                oidn_config.device = OidnDevicePreference::Cpu;
+                match OidnDenoiser::discover(oidn_config) {
+                    Ok(d) => (decision, Box::new(d)),
+                    Err(err) => (
+                        DenoiserDecision {
+                            backend: DenoiserBackendKind::JointATrous,
+                            reason: format!("OIDN CPU fallback to JointATrousDenoiser: {err}"),
+                            estimated_cold_init_ms: 0.0,
+                            estimated_per_frame_ms: (workload.pixel_count() as f64 / 1_000_000.0 * 131.0).max(1.0),
+                        },
+                        Box::new(JointATrousDenoiser::default()),
+                    ),
+                }
+            }
+            DenoiserBackendKind::OidnCuda => {
+                oidn_config.device = OidnDevicePreference::Cuda;
+                match OidnDenoiser::discover(oidn_config) {
+                    Ok(d) => (decision, Box::new(d)),
+                    Err(err) => (
+                        DenoiserDecision {
+                            backend: DenoiserBackendKind::JointATrous,
+                            reason: format!("OIDN CUDA fallback to JointATrousDenoiser: {err}"),
+                            estimated_cold_init_ms: 0.0,
+                            estimated_per_frame_ms: (workload.pixel_count() as f64 / 1_000_000.0 * 131.0).max(1.0),
+                        },
+                        Box::new(JointATrousDenoiser::default()),
+                    ),
+                }
+            }
+        }
     }
 }

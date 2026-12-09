@@ -32,10 +32,12 @@ pub enum NativeLib {
     UsdFixtures,
     /// Optional headless Pixar OpenUSD C++ SDK (`BROADSWORD_OPENUSD_DIR` / `native_openusd_dir`).
     OpenUsd,
+    /// Optional Intel Open Image Denoise SDK (`BROADSWORD_OIDN_DIR` / `native_oidn_dir`).
+    Oidn,
 }
 
 impl NativeLib {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Base,
         Self::Ffmpeg,
         Self::Ocio,
@@ -45,6 +47,7 @@ impl NativeLib {
         Self::ProjGdal,
         Self::UsdFixtures,
         Self::OpenUsd,
+        Self::Oidn,
     ];
 
     #[inline]
@@ -59,6 +62,7 @@ impl NativeLib {
             Self::ProjGdal => "BROADSWORD_PROJ_GDAL_DIR",
             Self::UsdFixtures => "BROADSWORD_USD_FIXTURES_DIR",
             Self::OpenUsd => "BROADSWORD_OPENUSD_DIR",
+            Self::Oidn => "BROADSWORD_OIDN_DIR",
         }
     }
 
@@ -74,6 +78,7 @@ impl NativeLib {
             Self::ProjGdal => "native_proj_gdal_dir",
             Self::UsdFixtures => "native_usd_fixtures_dir",
             Self::OpenUsd => "native_openusd_dir",
+            Self::Oidn => "native_oidn_dir",
         }
     }
 }
