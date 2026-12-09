@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
 
-use gpu::compute_rt::RtEnvironment;
+use gpu::compute_rt::{GpuHdriEnvMap, RtEnvironment};
 use mediaio::exr::{ExrSamples, decode_exr};
 use mediaio::limits::DecodeLimits;
 use scene::usd_backend::{UsdLightKind, UsdLightSpec};
@@ -373,6 +373,57 @@ impl EnvironmentMap {
             horizon: [horizon.x as f32, horizon.y as f32, horizon.z as f32],
             ..RtEnvironment::default()
         }
+    }
+
+    /// Converts this `EnvironmentMap` into a GPU 2D-CDF [`GpuHdriEnvMap`] for hardware/compute RT.
+    pub fn to_gpu_hdri(&self) -> Result<GpuHdriEnvMap, String> {
+        let pixels: Vec<[f32; 4]> = self
+            .texels
+            .iter()
+            .map(|rgb| {
+                [
+                    (f64::from(rgb[0]).max(0.0) * self.radiance_scale.x.max(0.0)) as f32,
+                    (f64::from(rgb[1]).max(0.0) * self.radiance_scale.y.max(0.0)) as f32,
+                    (f64::from(rgb[2]).max(0.0) * self.radiance_scale.z.max(0.0)) as f32,
+                    1.0,
+                ]
+            })
+            .collect();
+        GpuHdriEnvMap::new(self.width, self.height, pixels)
+            .map_err(|e| format!("failed to build GpuHdriEnvMap: {e}"))
+    }
+
+    /// Generates a seamless neutral studio HDRI wrap dome with soft key/fill/rim lobes and uniform cyclorama horizon.
+    #[must_use]
+    pub fn studio_cyclorama_wrap(width: u32, height: u32, bg_linear: [f32; 3]) -> Self {
+        let w = width.max(8);
+        let h = height.max(4);
+        let mut texels = Vec::with_capacity((w as usize) * (h as usize));
+        let key_dir = Vec3::new(-0.46, 0.42, 0.78).normalize_checked().unwrap();
+        let fill_dir = Vec3::new(0.60, 0.14, 0.78).normalize_checked().unwrap();
+        let rim_dir = Vec3::new(0.06, 0.62, -0.78).normalize_checked().unwrap();
+        for y in 0..h {
+            let v = (f64::from(y) + 0.5) / f64::from(h);
+            let theta = v * PI;
+            let (sin_t, cos_t) = theta.sin_cos();
+            for x in 0..w {
+                let u = (f64::from(x) + 0.5) / f64::from(w);
+                let phi = u * 2.0 * PI;
+                let d = Vec3::new(sin_t * phi.cos(), cos_t, sin_t * phi.sin());
+                let key = d.dot(key_dir).max(0.0).powf(10.0) * 1.45;
+                let fill = d.dot(fill_dir).max(0.0).powf(6.0) * 0.55;
+                let rim = d.dot(rim_dir).max(0.0).powf(12.0) * 0.85;
+                // Keep camera-facing negative-Z background dome strictly smooth & seamless around bg_linear
+                let lobe_mask = (1.0 - ((-d.z).max(0.0)).powf(2.0) * 0.85).clamp(0.15, 1.0);
+                texels.push([
+                    bg_linear[0] + ((key * 1.02 + fill * 0.96 + rim * 1.03) * lobe_mask) as f32,
+                    bg_linear[1] + ((key * 1.00 + fill * 0.99 + rim * 1.01) * lobe_mask) as f32,
+                    bg_linear[2] + ((key * 0.97 + fill * 1.02 + rim * 0.98) * lobe_mask) as f32,
+                ]);
+            }
+        }
+        Self::from_equirectangular_rgb(w, h, texels, Vec3::ONE)
+            .expect("studio_cyclorama_wrap valid")
     }
 }
 

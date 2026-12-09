@@ -306,12 +306,12 @@ fn eval_torso_surface(y: f64, theta: f64) -> [f64; 3] {
 pub(crate) fn torso_profile(y: f64) -> (f64, f64, f64) {
     // Slender feminine shoulders (~0.156 m half-width) + smooth continuous hourglass hip S-curve
     const KNOTS: [(f64, f64, f64, f64); 14] = [
-        (0.855, 0.188, 0.100, 0.144),
-        (0.900, 0.194, 0.100, 0.146),
-        (0.955, 0.172, 0.090, 0.118),
-        (1.015, 0.130, 0.075, 0.090),
-        (1.070, 0.110, 0.068, 0.078),
-        (1.125, 0.124, 0.078, 0.085),
+        (0.855, 0.180, 0.100, 0.142),
+        (0.900, 0.184, 0.100, 0.144),
+        (0.955, 0.166, 0.088, 0.116),
+        (1.015, 0.136, 0.076, 0.090),
+        (1.070, 0.114, 0.068, 0.078),
+        (1.125, 0.125, 0.078, 0.085),
         (1.175, 0.140, 0.090, 0.095),
         (1.230, 0.148, 0.094, 0.100),
         (1.285, 0.154, 0.090, 0.100),
@@ -379,7 +379,7 @@ fn build_breast_dome(
 
     let sign = if is_left { 1.0 } else { -1.0 };
     // Broad, smoothly rounded natural pendulous teardrop globe (no pointed cone).
-    let dome_center = [sign * 0.088, 1.186, 0.214];
+    let dome_center = [sign * 0.082, 1.186, 0.174];
     let base_center = [sign * 0.072, 1.202, 0.086];
     let u0 = cage.uvs[front_uvs[rows[1]][cols[1]]];
     let u1 = cage.uvs[front_uvs[rows[2]][cols[2]]];
@@ -390,10 +390,10 @@ fn build_breast_dome(
 
     // Spherical-cap parameterization: wide radii near apex + cos(phi) front curvature.
     let ring_params: [(f64, f64, f64); 4] = [
-        (0.92, 0.044, -0.008),
-        (0.76, 0.084, -0.016),
-        (0.56, 0.112, -0.022),
-        (0.35, 0.124, -0.024),
+        (0.92, 0.030, -0.006),
+        (0.76, 0.056, -0.012),
+        (0.56, 0.076, -0.016),
+        (0.35, 0.086, -0.018),
     ];
 
     for (k, &(rad_scale, z_push, y_sag)) in ring_params.iter().enumerate() {
@@ -407,7 +407,7 @@ fn build_breast_dome(
             let dz = bp.z - base_center[2];
             let lower_full = if dy < 0.0 { 1.12 } else { 0.94 };
             let z_extra = if dy < 0.0 {
-                0.012 * ((k + 1) as f64 / 4.0) * (-dy / 0.08).min(1.0)
+                0.008 * ((k + 1) as f64 / 4.0) * (-dy / 0.08).min(1.0)
             } else {
                 0.0
             };

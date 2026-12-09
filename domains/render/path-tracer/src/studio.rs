@@ -4,6 +4,9 @@
 
 use std::f64::consts::PI;
 
+use mediaio::denoise::{AovBuffer, DenoiseInput, ImageDenoiser, JointATrousConfig, JointATrousDenoiser};
+use mediaio::visual_eval::{EvalImage, VisualMetrics, evaluate as eval_visual_images};
+
 use crate::camera::ThinLensCamera;
 use crate::env::EnvironmentMap;
 use crate::hair::{
@@ -1639,4 +1642,71 @@ pub fn render_tile_dcc(
     env_map: Option<&EnvironmentMap>,
 ) -> TileOutput {
     render_tile_impl(scene, params, false, lens, env_map)
+}
+
+/// Denoises a full linear HDR `RGBA32F` beauty framebuffer with optional albedo/normal AOVs
+/// using `mediaio::denoise::JointATrousDenoiser`, returning `(denoised_rgba32f, wall_ms)`.
+pub fn denoise_hdr_joint_atrous(
+    width: u32,
+    height: u32,
+    beauty_rgba32f: &[[f32; 4]],
+    albedo_rgba32f: Option<&[[f32; 4]]>,
+    normal_rgba32f: Option<&[[f32; 4]]>,
+    config: Option<JointATrousConfig>,
+) -> Result<(Vec<[f32; 4]>, f64), String> {
+    let px = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "denoiser image dimensions overflow".to_string())?;
+    if beauty_rgba32f.len() != px {
+        return Err(format!(
+            "beauty buffer length {} != expected {px} ({width}x{height})",
+            beauty_rgba32f.len()
+        ));
+    }
+    let flatten = |buf: &[[f32; 4]]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(buf.len() * 4);
+        for p in buf {
+            out.extend_from_slice(p);
+        }
+        out
+    };
+    let beauty_flat = flatten(beauty_rgba32f);
+    let albedo_flat = albedo_rgba32f.map(flatten);
+    let normal_flat = normal_rgba32f.map(flatten);
+
+    let input = DenoiseInput {
+        width,
+        height,
+        beauty_rgba32f: &beauty_flat,
+        albedo: albedo_flat.as_deref().map(AovBuffer::rgba32f),
+        normal: normal_flat.as_deref().map(AovBuffer::rgba32f),
+        temporal_variance: None,
+        prev_denoised_rgba32f: None,
+    };
+    let denoiser = JointATrousDenoiser::new(config.unwrap_or_default());
+    let t0 = std::time::Instant::now();
+    let out = denoiser
+        .denoise(&input)
+        .map_err(|e| format!("JointATrousDenoiser failed: {e}"))?;
+    let denoise_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let mut rgba = Vec::with_capacity(px);
+    for c in out.rgba32f.as_chunks::<4>().0 {
+        rgba.push(*c);
+    }
+    Ok((rgba, denoise_ms))
+}
+
+/// Evaluates two display sRGB `RGBA8` images using `mediaio::visual_eval::evaluate`.
+pub fn evaluate_rgba8_pair(
+    width: u32,
+    height: u32,
+    reference_rgba8: &[u8],
+    candidate_rgba8: &[u8],
+) -> Result<VisualMetrics, String> {
+    let ref_img = EvalImage::from_srgb_u8(width, height, 4, reference_rgba8)
+        .map_err(|e| format!("invalid reference EvalImage: {e}"))?;
+    let cand_img = EvalImage::from_srgb_u8(width, height, 4, candidate_rgba8)
+        .map_err(|e| format!("invalid candidate EvalImage: {e}"))?;
+    eval_visual_images(&ref_img, &cand_img).map_err(|e| format!("visual_eval failed: {e}"))
 }

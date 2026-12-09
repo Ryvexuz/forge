@@ -209,29 +209,30 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
     }
 
     // 4. Layered S-wave cascade locks strictly behind ears (theta >= 2.02 rad) down to mid-scapula
-    let num_clumps = 54_usize;
+    let num_clumps = 64_usize;
     let mut clump_params = Vec::with_capacity(num_clumps);
     for c in 0..num_clumps {
         let frac = (c as f64) / ((num_clumps - 1).max(1) as f64);
-        let theta = (2.02 + frac * (2.0 * PI - 4.04)) % (2.0 * PI);
+        // Stay strictly behind ear/shoulder colliders (theta >= 2.06 rad) so soft_body_sim never spikes laterally
+        let theta = (2.06 + frac * (2.0 * PI - 4.12)) % (2.0 * PI);
         let layer = (c % 3) as f64;
         let wave_phase = rng.range(0.0, 2.0 * PI);
-        let wave_amp = rng.range(0.007, 0.012);
-        let wave_freq = rng.range(2.6, 3.4) * PI;
-        let len = rng.range(0.30, 0.37) - layer * 0.015;
+        let wave_amp = rng.range(0.0110, 0.0185);
+        let wave_freq = rng.range(3.0, 4.2) * PI;
+        let len = rng.range(0.31, 0.38) - layer * 0.014;
         clump_params.push((theta, layer, wave_phase, wave_amp, wave_freq, len));
     }
 
     for i in 0..n_cascade {
         let &(theta0, layer, wave_phase, wave_amp, wave_freq, len) = &clump_params[i % num_clumps];
         let theta = theta0 + rng.range(-0.04, 0.04);
-        let y0 = 1.612 - layer * 0.014 + rng.range(-0.004, 0.004);
+        let y0 = 1.614 - layer * 0.013 + rng.range(-0.004, 0.004);
         let r_x = 0.075 + layer * 0.003;
         let r_z = 0.095 + layer * 0.003;
         let x0 = theta.sin() * r_x;
         let z0 = theta.cos() * r_z;
 
-        let n_pts = 16_usize;
+        let n_pts = 20_usize;
         let mut points = Vec::with_capacity(n_pts);
         let mut radii = Vec::with_capacity(n_pts);
         let mut uvs = Vec::with_capacity(n_pts);
@@ -241,24 +242,22 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
             let t = (k as f64) / ((n_pts - 1) as f64);
             let env = (t * 1.15).min(1.0);
             let sx = (wave_freq * t + wave_phase).sin() * wave_amp * env;
-            let sz = (wave_freq * t + wave_phase + 0.9).cos() * (wave_amp * 0.50) * env;
+            let sz = (wave_freq * t + wave_phase + 0.9).cos() * (wave_amp * 0.55) * env;
             let flare = 1.0 + 0.16 * t.powf(0.85) + layer * 0.04 * t;
 
             let px = x0 * flare + sx + rng.range(-0.0012, 0.0012) * t;
             let py = y0 - len * t;
             let pz = z0 * (1.0 + 0.14 * t + layer * 0.04 * t) + sz + rng.range(-0.0012, 0.0012) * t;
 
-            let safe = push_outside_head_neck([px, py, pz], 0.0055);
+            let safe = push_outside_head_neck([px, py, pz], 0.0062);
             points.push([safe[0] as f32, safe[1] as f32, safe[2] as f32]);
-            radii.push((0.00050 * (1.0 - 0.42 * t)) as f32);
+            radii.push((0.00055 * (1.0 - 0.42 * t)) as f32);
             uvs.push([((i % 32) as f32) / 32.0, t as f32]);
-            pins.push(match k {
-                0 => 1.0,
-                1 => 0.84,
-                2 => 0.58,
-                3 => 0.30,
-                4 => 0.10,
-                _ => 0.0,
+            pins.push(if k == 0 {
+                1.0
+            } else {
+                // Smooth root-to-mid curl retention so wavy strands keep S-waves under gravity while tips drape freely
+                ((1.0 - t).powf(2.2) * 0.85) as f32
             });
         }
 
@@ -268,9 +267,9 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
             uvs,
             pin_weights: pins,
             braid_group: None,
-            melanin: rng.range(0.040, 0.075) as f32,
-            pheomelanin: rng.range(0.140, 0.215) as f32,
-            roughness: rng.range(0.28, 0.35) as f32,
+            melanin: rng.range(0.045, 0.070) as f32,
+            pheomelanin: rng.range(0.135, 0.175) as f32,
+            roughness: rng.range(0.32, 0.40) as f32,
             material_id,
         });
     }

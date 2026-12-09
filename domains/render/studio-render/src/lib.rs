@@ -13,6 +13,12 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use gpu::compute_rt::RayTracingBackend;
+use mediaio::limits::DecodeLimits;
+use mediaio::png::decode_png;
+use mediaio::visual_eval::{
+    CropRegion, EvalImage, VisualMetrics, evaluate, generate_comparison_sheet_png,
+};
 use mesh_kernel::tangent::compute_corner_tangents;
 use mesh_kernel::vec3::Vec3 as MkVec3;
 use path_tracer::color_pipeline::{ColorPipeline, write_hdr_exr, write_srgb_png};
@@ -1299,8 +1305,14 @@ pub struct DccRenderConfig {
     pub max_bounces: u32,
     pub seed: u32,
     pub exposure_scale: f32,
+    pub exposure_ev: f32,
+    pub white_balance_temp_k: f32,
+    pub white_balance_tint: f32,
     pub backend: RenderBackend,
+    pub rt_backend: RayTracingBackend,
     pub color_pipeline: ColorPipeline,
+    pub denoise: bool,
+    pub output_aovs: bool,
     pub focal_mm: Option<f64>,
     pub sensor_width_mm: Option<f64>,
     pub f_stop: Option<f64>,
@@ -1320,8 +1332,14 @@ impl Default for DccRenderConfig {
             max_bounces: 5,
             seed: 1,
             exposure_scale: 1.0,
+            exposure_ev: 0.0,
+            white_balance_temp_k: 6500.0,
+            white_balance_tint: 0.0,
             backend: RenderBackend::Gpu,
+            rt_backend: RayTracingBackend::Auto,
             color_pipeline: ColorPipeline::OcioAces2,
+            denoise: false,
+            output_aovs: false,
             focal_mm: None,
             sensor_width_mm: None,
             f_stop: None,
@@ -1331,6 +1349,25 @@ impl Default for DccRenderConfig {
             panel_index: 0,
             include_hair: true,
         }
+    }
+}
+
+fn dcc_to_rt_job(cfg: &DccRenderConfig, width: u32, height: u32, seed: u32) -> RtJobParams {
+    RtJobParams {
+        width,
+        height,
+        spp: cfg.spp,
+        max_bounces: cfg.max_bounces,
+        seed,
+        exposure_scale: cfg.exposure_scale,
+        exposure_ev: cfg.exposure_ev,
+        white_balance_temp_k: cfg.white_balance_temp_k,
+        white_balance_tint: cfg.white_balance_tint,
+        backend: cfg.backend,
+        rt_backend: cfg.rt_backend,
+        color_pipeline: cfg.color_pipeline,
+        denoise: cfg.denoise,
+        output_aovs: cfg.output_aovs || cfg.denoise,
     }
 }
 
@@ -1408,16 +1445,7 @@ pub fn render_usd_to_outputs(
     let mut prepared = PreparedRtScene::load_usd(usd_path, &UsdLoadOptions::default())
         .map_err(RenderError::InvalidConfig)?;
     apply_camera_overrides(&mut prepared, cfg);
-    let job = RtJobParams {
-        width: cfg.width,
-        height: cfg.height,
-        spp: cfg.spp,
-        max_bounces: cfg.max_bounces,
-        seed: cfg.seed,
-        exposure_scale: cfg.exposure_scale,
-        backend: cfg.backend,
-        color_pipeline: cfg.color_pipeline,
-    };
+    let job = dcc_to_rt_job(cfg, cfg.width, cfg.height, cfg.seed);
     let out = prepared.render(&job).map_err(RenderError::InvalidConfig)?;
     emit_dcc_outputs(
         &out,
@@ -1444,16 +1472,7 @@ pub fn render_bundle_rt_to_outputs(
         PreparedRtScene::from_character_bundle(bundle, cfg.panel_index, cfg.include_hair)
             .map_err(RenderError::InvalidBundle)?;
     apply_camera_overrides(&mut prepared, cfg);
-    let job = RtJobParams {
-        width: cfg.width,
-        height: cfg.height,
-        spp: cfg.spp,
-        max_bounces: cfg.max_bounces,
-        seed: cfg.seed,
-        exposure_scale: cfg.exposure_scale,
-        backend: cfg.backend,
-        color_pipeline: cfg.color_pipeline,
-    };
+    let job = dcc_to_rt_job(cfg, cfg.width, cfg.height, cfg.seed);
     let out = prepared.render(&job).map_err(RenderError::InvalidConfig)?;
     emit_dcc_outputs(
         &out,
@@ -1464,4 +1483,274 @@ pub fn render_bundle_rt_to_outputs(
         json_report_path,
     )?;
     Ok(out)
+}
+
+/// Summary telemetry for a stitched multi-panel GPU/CPU RT character turnaround.
+#[derive(Debug, Clone)]
+pub struct TurnaroundRtSummary {
+    pub width: u32,
+    pub height: u32,
+    pub panels: usize,
+    pub total_rays: u64,
+    pub wall_ms: f64,
+    pub denoise_ms: f64,
+    pub panel_outputs: Vec<RtJobOutput>,
+}
+
+/// Renders a 4-panel `BSCHAR01` turnaround via GPU/CPU RT + optional JointATrous denoiser
+/// + OCIO ACES 2.0 / Khronos and stitches all panels side-by-side into `out_png`.
+pub fn render_bundle_turnaround_rt(
+    bundle: &CharacterBundle,
+    out_png: &Path,
+    cfg: &DccRenderConfig,
+) -> Result<TurnaroundRtSummary, RenderError> {
+    let panel_count = bundle.turnaround.panels.len().max(1);
+    let panel_w = cfg.width / (panel_count as u32);
+    let panel_h = cfg.height;
+    if panel_w == 0 || panel_h == 0 {
+        return Err(RenderError::InvalidConfig(
+            "turnaround dimensions must produce non-zero panel size".into(),
+        ));
+    }
+    let full_w = panel_w * (panel_count as u32);
+    let mut stitched_rgba8 = vec![0_u8; (full_w as usize) * (panel_h as usize) * 4];
+    let mut panel_outputs = Vec::with_capacity(panel_count);
+    let mut total_rays = 0_u64;
+    let mut wall_ms = 0.0_f64;
+    let mut denoise_ms = 0.0_f64;
+
+    for idx in 0..panel_count {
+        let mut prepared =
+            PreparedRtScene::from_character_bundle(bundle, idx as u32, cfg.include_hair)
+                .map_err(RenderError::InvalidBundle)?;
+        let mut panel_cfg = cfg.clone();
+        panel_cfg.panel_index = idx as u32;
+        if cfg.cam_eye.is_some() || cfg.cam_target.is_some() || cfg.focal_mm.is_some() {
+            apply_camera_overrides(&mut prepared, &panel_cfg);
+        }
+        let job = dcc_to_rt_job(&panel_cfg, panel_w, panel_h, cfg.seed.wrapping_add(idx as u32));
+        let out = prepared.render(&job).map_err(RenderError::InvalidConfig)?;
+
+        for y in 0..(panel_h as usize) {
+            let src_start = y * (panel_w as usize) * 4;
+            let src_end = src_start + (panel_w as usize) * 4;
+            let dst_start = (y * (full_w as usize) + idx * (panel_w as usize)) * 4;
+            stitched_rgba8[dst_start..dst_start + (panel_w as usize) * 4]
+                .copy_from_slice(&out.display_rgba8[src_start..src_end]);
+        }
+
+        total_rays = total_rays.saturating_add(out.total_rays);
+        wall_ms += out.wall_ms;
+        denoise_ms += out.denoise_ms;
+        panel_outputs.push(out);
+    }
+
+    write_srgb_png(out_png, full_w, panel_h, 4, &stitched_rgba8).map_err(RenderError::Png)?;
+    Ok(TurnaroundRtSummary {
+        width: full_w,
+        height: panel_h,
+        panels: panel_count,
+        total_rays,
+        wall_ms,
+        denoise_ms,
+        panel_outputs,
+    })
+}
+
+fn bilinear_resize_eval(img: &EvalImage, dst_w: u32, dst_h: u32) -> EvalImage {
+    if img.width == dst_w && img.height == dst_h {
+        return img.clone();
+    }
+    let sw = img.width as usize;
+    let sh = img.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![[0.0_f32; 4]; dw * dh];
+    for dy in 0..dh {
+        let fy = if dh > 1 {
+            (dy as f32) * ((sh - 1) as f32) / ((dh - 1) as f32)
+        } else {
+            0.0
+        };
+        let y0 = (fy.floor() as usize).min(sh.saturating_sub(1));
+        let y1 = (y0 + 1).min(sh.saturating_sub(1));
+        let ty = fy - (y0 as f32);
+        for dx in 0..dw {
+            let fx = if dw > 1 {
+                (dx as f32) * ((sw - 1) as f32) / ((dw - 1) as f32)
+            } else {
+                0.0
+            };
+            let x0 = (fx.floor() as usize).min(sw.saturating_sub(1));
+            let x1 = (x0 + 1).min(sw.saturating_sub(1));
+            let tx = fx - (x0 as f32);
+            let c00 = img.rgba[y0 * sw + x0];
+            let c10 = img.rgba[y0 * sw + x1];
+            let c01 = img.rgba[y1 * sw + x0];
+            let c11 = img.rgba[y1 * sw + x1];
+            let mut px = [0.0_f32; 4];
+            for ch in 0..4 {
+                let top = c00[ch] * (1.0 - tx) + c10[ch] * tx;
+                let bot = c01[ch] * (1.0 - tx) + c11[ch] * tx;
+                px[ch] = top * (1.0 - ty) + bot * ty;
+            }
+            out[dy * dw + dx] = px;
+        }
+    }
+    EvalImage {
+        width: dst_w,
+        height: dst_h,
+        rgba: out,
+        is_linear: img.is_linear,
+    }
+}
+
+/// Evaluates `cand_png` against `ref_png` via `mediaio::visual_eval::evaluate`
+/// (bilinearly resizing the candidate if dimensions differ) and optionally writes
+/// a side-by-side reference/candidate/heatmap sheet to `sheet_png`.
+pub fn evaluate_png_pair(
+    ref_png: &Path,
+    cand_png: &Path,
+    sheet_png: Option<&Path>,
+    crops: &[CropRegion],
+) -> Result<VisualMetrics, RenderError> {
+    let ref_dec = decode_png(&fs::read(ref_png)?, &DecodeLimits::standard_4k())
+        .map_err(|e| RenderError::Png(format!("decode ref PNG failed: {e}")))?;
+    let cand_dec = decode_png(&fs::read(cand_png)?, &DecodeLimits::standard_4k())
+        .map_err(|e| RenderError::Png(format!("decode cand PNG failed: {e}")))?;
+    let ref_eval = EvalImage::from_srgb_u8(
+        ref_dec.width,
+        ref_dec.height,
+        ref_dec.channels,
+        &ref_dec.data,
+    )
+    .map_err(|e| RenderError::Png(format!("ref EvalImage failed: {e}")))?;
+    let cand_raw = EvalImage::from_srgb_u8(
+        cand_dec.width,
+        cand_dec.height,
+        cand_dec.channels,
+        &cand_dec.data,
+    )
+    .map_err(|e| RenderError::Png(format!("cand EvalImage failed: {e}")))?;
+    let cand_eval = bilinear_resize_eval(&cand_raw, ref_eval.width, ref_eval.height);
+    let metrics = evaluate(&ref_eval, &cand_eval)
+        .map_err(|e| RenderError::Png(format!("visual_eval failed: {e}")))?;
+    if let Some(sheet) = sheet_png {
+        if let Some(parent) = sheet.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let png_bytes = generate_comparison_sheet_png(&ref_eval, &cand_eval, crops, 4.0)
+            .map_err(|e| RenderError::Png(format!("comparison sheet failed: {e}")))?;
+        fs::write(sheet, png_bytes)?;
+    }
+    Ok(metrics)
+}
+
+/// Exports a USD scene's prepared RT geometry (binary little-endian `.ply` per material),
+/// camera, area lights, and material parameters into `out_dir` for feature-matched
+/// Mitsuba 3 benchmarking.
+pub fn export_usd_for_mitsuba(
+    usd_path: &Path,
+    out_dir: &Path,
+    cfg: &DccRenderConfig,
+) -> Result<(), RenderError> {
+    let mut prepared = PreparedRtScene::load_usd(usd_path, &UsdLoadOptions::default())
+        .map_err(RenderError::InvalidConfig)?;
+    apply_camera_overrides(&mut prepared, cfg);
+    fs::create_dir_all(out_dir)?;
+
+    let mut by_mat: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (idx, tri) in prepared.rt_scene.triangles.iter().enumerate() {
+        if tri.light_id != u32::MAX {
+            continue;
+        }
+        by_mat.entry(tri.material_id).or_default().push(idx);
+    }
+
+    let mut mat_ids: Vec<u32> = by_mat.keys().copied().collect();
+    mat_ids.sort_unstable();
+
+    let mut mat_entries = Vec::with_capacity(mat_ids.len());
+    for mid in mat_ids {
+        let tri_indices = &by_mat[&mid];
+        let v_count = tri_indices.len() * 3;
+        let f_count = tri_indices.len();
+        let ply_name = format!("mat_{mid}.ply");
+        let ply_path = out_dir.join(&ply_name);
+        let mut buf = BufWriter::new(File::create(&ply_path)?);
+        writeln!(buf, "ply")?;
+        writeln!(buf, "format binary_little_endian 1.0")?;
+        writeln!(buf, "element vertex {v_count}")?;
+        writeln!(buf, "property float x")?;
+        writeln!(buf, "property float y")?;
+        writeln!(buf, "property float z")?;
+        writeln!(buf, "property float nx")?;
+        writeln!(buf, "property float ny")?;
+        writeln!(buf, "property float nz")?;
+        writeln!(buf, "element face {f_count}")?;
+        writeln!(buf, "property list uchar int vertex_indices")?;
+        writeln!(buf, "end_header")?;
+
+        for &ti in tri_indices {
+            let t = &prepared.rt_scene.triangles[ti];
+            let p1 = [t.p0[0] + t.e1[0], t.p0[1] + t.e1[1], t.p0[2] + t.e1[2]];
+            let p2 = [t.p0[0] + t.e2[0], t.p0[1] + t.e2[1], t.p0[2] + t.e2[2]];
+            for (p, n) in [(t.p0, t.n0), (p1, t.n1), (p2, t.n2)] {
+                for f in [p[0], p[1], p[2], n[0], n[1], n[2]] {
+                    buf.write_all(&f.to_le_bytes())?;
+                }
+            }
+        }
+        for fi in 0..f_count {
+            buf.write_all(&[3_u8])?;
+            let base = (fi * 3) as i32;
+            for vi in [base, base + 1, base + 2] {
+                buf.write_all(&vi.to_le_bytes())?;
+            }
+        }
+        buf.flush()?;
+
+        let m = &prepared.rt_scene.materials[mid as usize];
+        mat_entries.push(format!(
+            "    {{\"id\": {mid}, \"ply\": \"{ply_name}\", \"base_color\": [{:.6}, {:.6}, {:.6}], \"roughness\": {:.6}, \"metallic\": {:.6}, \"ior\": {:.6}, \"emission\": [{:.6}, {:.6}, {:.6}]}}",
+            m.base_color[0], m.base_color[1], m.base_color[2],
+            m.roughness, m.metallic, m.ior,
+            m.emission[0], m.emission[1], m.emission[2],
+        ));
+    }
+
+    let mut light_entries = Vec::with_capacity(prepared.rt_scene.lights.len());
+    for l in &prepared.rt_scene.lights {
+        let p0 = l.p0;
+        let p1 = [l.p0[0] + l.e1[0], l.p0[1] + l.e1[1], l.p0[2] + l.e1[2]];
+        let p2 = [l.p0[0] + l.e2[0], l.p0[1] + l.e2[1], l.p0[2] + l.e2[2]];
+        light_entries.push(format!(
+            "    {{\"p0\": [{:.6}, {:.6}, {:.6}], \"p1\": [{:.6}, {:.6}, {:.6}], \"p2\": [{:.6}, {:.6}, {:.6}], \"emission\": [{:.6}, {:.6}, {:.6}]}}",
+            p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2],
+            l.emission[0], l.emission[1], l.emission[2]
+        ));
+    }
+
+    let cam = &prepared.camera;
+    let fov_x_deg = 2.0
+        * (cam.sensor_width_mm / (2.0 * cam.focal_length_mm))
+            .atan()
+            .to_degrees();
+    let env = &prepared.env;
+    let json = format!(
+        "{{\n  \"camera\": {{\n    \"eye\": [{:.6}, {:.6}, {:.6}],\n    \"look_at\": [{:.6}, {:.6}, {:.6}],\n    \"up\": [{:.6}, {:.6}, {:.6}],\n    \"fov_x_deg\": {:.6}\n  }},\n  \"env\": {{\n    \"enabled\": {},\n    \"zenith\": [{:.6}, {:.6}, {:.6}],\n    \"horizon\": [{:.6}, {:.6}, {:.6}]\n  }},\n  \"materials\": [\n{}\n  ],\n  \"lights\": [\n{}\n  ]\n}}\n",
+        cam.eye.x, cam.eye.y, cam.eye.z,
+        cam.look_at.x, cam.look_at.y, cam.look_at.z,
+        cam.up.x, cam.up.y, cam.up.z,
+        fov_x_deg,
+        env.enabled,
+        env.zenith[0], env.zenith[1], env.zenith[2],
+        env.horizon[0], env.horizon[1], env.horizon[2],
+        mat_entries.join(",\n"),
+        light_entries.join(",\n"),
+    );
+    fs::write(out_dir.join("scene.json"), json)?;
+    Ok(())
 }

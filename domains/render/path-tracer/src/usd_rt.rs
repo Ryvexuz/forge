@@ -3,14 +3,21 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::fs;
 use std::path::Path;
 
 use gpu::compute_rt::{
-    GpuPathTracer, GpuRtMaterial, RtCamera, RtEnvironment, RtRenderParams, RtScene,
-    RtToneMapMode, cpu_trace_scene,
+    AccelBuildStats, GpuAddressMode, GpuHdriEnvMap, GpuPathTracer, GpuRtMaterial,
+    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID, MAT_FLAG_DOUBLE_SIDED,
+    RayQueryService, RayTracingBackend, RtCamera, RtEnvironment, RtRenderOptions, RtRenderParams,
+    RtScene, RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, cpu_trace_scene_with_options,
 };
-use scene::character::{CharacterBundle, MaterialKind, MaterialSpec};
-use scene::openusd_bridge::UsdLoadOptions;
+use mediaio::image::{Image, SampleFormat};
+use mediaio::jpeg::decode_jpeg;
+use mediaio::limits::DecodeLimits;
+use mediaio::png::decode_png;
+use scene::character::{CharacterBundle, MaterialKind, MaterialSpec, TextureAsset};
+use scene::openusd_bridge::{UsdLoadOptions, UsdTextureRef};
 use scene::usd_backend::{
     PureRustUsdBackend, UsdBackend, UsdLightKind, UsdMaterialSpec, UsdRenderScene,
 };
@@ -24,6 +31,7 @@ use crate::env::EnvironmentMap;
 use crate::hair::sigma_a_from_melanin;
 use crate::hash::sha256_hex;
 use crate::math::Vec3;
+use crate::studio::denoise_hdr_joint_atrous;
 use crate::texture::srgb_to_linear_f64;
 
 /// Execution backend selectable via CLI and library API.
@@ -58,6 +66,7 @@ pub struct PreparedRtScene {
     pub camera: ThinLensCamera,
     pub env: RtEnvironment,
     pub hdri_dome: Option<EnvironmentMap>,
+    pub gpu_hdri: Option<GpuHdriEnvMap>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     pub triangle_count: usize,
@@ -79,6 +88,12 @@ pub struct RtJobParams {
     pub exposure_scale: f32,
     pub backend: RenderBackend,
     pub color_pipeline: ColorPipeline,
+    pub rt_backend: RayTracingBackend,
+    pub denoise: bool,
+    pub output_aovs: bool,
+    pub exposure_ev: f32,
+    pub white_balance_temp_k: f32,
+    pub white_balance_tint: f32,
 }
 
 impl Default for RtJobParams {
@@ -92,6 +107,12 @@ impl Default for RtJobParams {
             exposure_scale: 1.0,
             backend: RenderBackend::Gpu,
             color_pipeline: ColorPipeline::OcioAces2,
+            rt_backend: RayTracingBackend::Auto,
+            denoise: false,
+            output_aovs: false,
+            exposure_ev: 0.0,
+            white_balance_temp_k: 6500.0,
+            white_balance_tint: 0.0,
         }
     }
 }
@@ -103,6 +124,7 @@ pub struct RtJobOutput {
     pub height: u32,
     pub spp: u32,
     pub backend: RenderBackend,
+    pub active_rt_backend: RayTracingBackend,
     pub adapter_name: String,
     pub color_pipeline: ColorPipeline,
     pub triangle_count: usize,
@@ -110,20 +132,32 @@ pub struct RtJobOutput {
     pub wall_ms: f64,
     pub mrays_per_sec: f64,
     pub peak_rss_mib: f64,
+    pub accel_stats: AccelBuildStats,
+    pub denoised: bool,
+    pub denoise_ms: f64,
     pub output_sha256: String,
     pub camera_count: usize,
     pub light_count: usize,
     pub display_rgba8: Vec<u8>,
     pub hdr_rgba32f: Vec<[f32; 4]>,
+    pub noisy_hdr_rgba32f: Option<Vec<[f32; 4]>>,
+    pub albedo_aov: Option<Vec<[f32; 4]>>,
+    pub normal_aov: Option<Vec<[f32; 4]>>,
 }
 
 impl RtJobOutput {
     /// Formats a deterministic machine-readable JSON telemetry report.
     #[must_use]
     pub fn to_json_report(&self, extra_fields: &[(&str, String)]) -> String {
-        let mut s = String::with_capacity(512);
+        let rt_str = match self.active_rt_backend {
+            RayTracingBackend::Auto => "auto",
+            RayTracingBackend::HardwareRayQuery => "hw_ray_query",
+            RayTracingBackend::ComputeBvh => "compute_bvh",
+        };
+        let mut s = String::with_capacity(768);
         let _ = writeln!(s, "{{");
         let _ = writeln!(s, "  \"backend\": \"{}\",", json_escape(self.backend.as_str()));
+        let _ = writeln!(s, "  \"rt_backend\": \"{rt_str}\",");
         let _ = writeln!(s, "  \"adapter\": \"{}\",", json_escape(&self.adapter_name));
         let _ = writeln!(
             s,
@@ -137,6 +171,11 @@ impl RtJobOutput {
         let _ = writeln!(s, "  \"rays\": {},", self.total_rays);
         let _ = writeln!(s, "  \"mrays_per_sec\": {:.6},", self.mrays_per_sec);
         let _ = writeln!(s, "  \"wall_ms\": {:.3},", self.wall_ms);
+        let _ = writeln!(s, "  \"blas_build_ms\": {:.3},", self.accel_stats.blas_build_ms);
+        let _ = writeln!(s, "  \"tlas_build_ms\": {:.3},", self.accel_stats.tlas_build_ms);
+        let _ = writeln!(s, "  \"bvh_build_ms\": {:.3},", self.accel_stats.bvh_build_ms);
+        let _ = writeln!(s, "  \"denoised\": {},", self.denoised);
+        let _ = writeln!(s, "  \"denoise_ms\": {:.3},", self.denoise_ms);
         let _ = writeln!(s, "  \"peak_rss_mib\": {:.3},", self.peak_rss_mib);
         let _ = writeln!(s, "  \"output_sha256\": \"{}\",", json_escape(&self.output_sha256));
         let _ = writeln!(s, "  \"camera_count\": {},", self.camera_count);
@@ -215,9 +254,10 @@ impl PreparedRtScene {
         };
 
         let mut rt_scene = RtScene::new();
+        let mut usd_tex_cache: HashMap<String, u32> = HashMap::new();
         let mut mat_map: HashMap<String, u32> = HashMap::with_capacity(usd.materials.len());
         for mat in &usd.materials {
-            let gpu_mat = convert_usd_material(mat);
+            let gpu_mat = convert_usd_material(mat, &mut rt_scene, &mut usd_tex_cache);
             let id = rt_scene.add_material(gpu_mat);
             mat_map.insert(mat.path.clone(), id);
         }
@@ -254,6 +294,7 @@ impl PreparedRtScene {
             let flip_winding = (det3 < 0.0) ^ mesh.orientation.eq_ignore_ascii_case("leftHanded");
             let normal_m = mat3_cofactor_transpose(m);
             let has_corner_normals = mesh.triangle_corner_normals.len() == mesh.triangle_indices.len();
+            let has_corner_uvs = mesh.triangle_corner_uvs.len() == mesh.triangle_indices.len();
 
             let mut mesh_center = [0.0_f64; 3];
             let mut mesh_vcount = 0_usize;
@@ -311,7 +352,14 @@ impl PreparedRtScene {
                     (geom_n, geom_n, geom_n)
                 };
 
-                rt_scene.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
+                if has_corner_uvs {
+                    let uv0 = mesh.triangle_corner_uvs[base];
+                    let uv1 = mesh.triangle_corner_uvs[c1];
+                    let uv2 = mesh.triangle_corner_uvs[c2];
+                    rt_scene.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
+                } else {
+                    rt_scene.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
+                }
                 for p in [p0, p1, p2] {
                     for c in 0..3 {
                         bmin[c] = bmin[c].min(p[c]);
@@ -480,6 +528,13 @@ impl PreparedRtScene {
             auto_frame_camera(&rt_scene, bmin, bmax, !ceiling_light_centers.is_empty())
         };
 
+        let mut gpu_hdri: Option<GpuHdriEnvMap> = None;
+        if let Some(ref dome) = hdri_dome
+            && let Ok(g_hdri) = dome.to_gpu_hdri()
+        {
+            gpu_hdri = Some(g_hdri);
+        }
+
         let active_light_count = rt_scene.lights.len() + usize::from(env.enabled) + usize::from(env.sun_enabled);
         Ok(Self {
             triangle_count: rt_scene.triangles.len(),
@@ -487,6 +542,7 @@ impl PreparedRtScene {
             camera,
             env,
             hdri_dome,
+            gpu_hdri,
             bounds_min: bmin,
             bounds_max: bmax,
             authored_camera_count: usd.cameras.len(),
@@ -495,6 +551,16 @@ impl PreparedRtScene {
             up_axis: up_axis_str,
             scene_scale,
         })
+    }
+
+    /// Creates a [`RayQueryService`] populated with this scene's triangles for batched closest/any-hit queries.
+    pub fn ray_query_service(&self, rt_backend: RayTracingBackend) -> Result<RayQueryService, String> {
+        let mut svc = RayQueryService::new(rt_backend)
+            .map_err(|e| format!("failed to initialize RayQueryService: {e}"))?;
+        let mut scene_copy = self.rt_scene.clone();
+        svc.upload_scene(&mut scene_copy)
+            .map_err(|e| format!("RayQueryService upload_scene failed: {e}"))?;
+        Ok(svc)
     }
 
     /// Converts one settled/rest panel of a `BSCHAR01` [`CharacterBundle`] into an [`RtScene`] + physical camera.
@@ -524,44 +590,81 @@ impl PreparedRtScene {
 
         let mut rt_scene = RtScene::new();
 
-        // Precompute average linear RGB per texture for fast flat-shader approximation on GPU RtScene
-        let mut tex_avg: HashMap<&str, [f32; 3]> = HashMap::with_capacity(bundle.textures.len());
+        // Upload character & garment textures into GPU 2D mipmapped atlas within wgpu's 128 MB storage binding budget.
+        let mut tex_ids: HashMap<String, u32> = HashMap::with_capacity(bundle.textures.len() + 1);
         for tex in &bundle.textures {
-            tex_avg.insert(tex.id.as_str(), average_texture_linear_rgb(tex));
+            if tex.id.ends_with("_sss") {
+                continue;
+            }
+            let max_dim = if tex.id.contains("roughness") || tex.id.contains("alpha") {
+                256
+            } else if tex.id == "head_face_albedo" || tex.id == "eyes_albedo" {
+                1024
+            } else {
+                512
+            };
+            if let Ok(tid) = upload_texture_asset(&mut rt_scene, tex, max_dim) {
+                tex_ids.insert(tex.id.clone(), tid);
+            }
         }
 
-        let mut mat_ids = Vec::with_capacity(bundle.materials.len());
-        for spec in &bundle.materials {
-            mat_ids.push(convert_character_material(spec, &tex_avg));
-        }
-        let gpu_mats = mat_ids
+        // Synthesize a 1x64 root-to-tip golden-blonde hair gradient texture (v=0 root -> v=1 tip).
+        let hair_grad_tex = upload_hair_gradient_texture(&mut rt_scene).ok();
+
+        let gpu_mats = bundle
+            .materials
             .iter()
-            .map(|&m| rt_scene.add_material(m))
+            .map(|spec| rt_scene.add_material(convert_character_material(spec, &tex_ids)))
             .collect::<Vec<_>>();
 
         let mut bmin = [f32::INFINITY; 3];
         let mut bmax = [f32::NEG_INFINITY; 3];
 
         for (si, sub) in bundle.submeshes.iter().enumerate() {
-            if bundle
+            let mat_kind = bundle
                 .materials
                 .get(sub.material_id as usize)
-                .is_some_and(|m| m.kind == MaterialKind::Eyelash)
-            {
-                // Skip alpha-cutout eyelash cards in flat-shader RtScene to avoid opaque eyelid bars.
+                .map(|m| m.kind);
+            // EyeCornea is handled via MAT_EYE's wet clearcoat on eye_iris/eye_sclera so shadow rays
+            // through the cornea into the iris are never occluded as opaque dielectric geometry.
+            if mat_kind == Some(MaterialKind::EyeCornea) {
                 continue;
             }
-            let (positions, normals) = match snapshot {
+            if mat_kind == Some(MaterialKind::Eyelash)
+                && bundle
+                    .materials
+                    .get(sub.material_id as usize)
+                    .is_some_and(|m| m.alpha_tex.is_none())
+            {
+                continue;
+            }
+            let (positions, normals, tangents) = match snapshot {
                 Some(snap) => (
                     snap.submesh_positions[si].as_slice(),
                     snap.submesh_normals[si].as_slice(),
+                    snap.submesh_tangents[si].as_slice(),
                 ),
-                None => (sub.positions.as_slice(), sub.normals.as_slice()),
+                None => (
+                    sub.positions.as_slice(),
+                    sub.normals.as_slice(),
+                    sub.tangents.as_slice(),
+                ),
             };
             let mat_id = gpu_mats
                 .get(sub.material_id as usize)
                 .copied()
                 .unwrap_or(0);
+            let tri_flags = if matches!(
+                mat_kind,
+                Some(MaterialKind::Cloth | MaterialKind::Hair | MaterialKind::Eyelash)
+            ) {
+                TRI_FLAG_DOUBLE_SIDED
+            } else {
+                0
+            };
+            let has_tangents = tangents.len() == positions.len();
+            let has_uvs = sub.uvs.len() == positions.len();
+
             for &[ia, ib, ic] in &sub.indices {
                 let (i0, i1, i2) = (ia as usize, ib as usize, ic as usize);
                 if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
@@ -580,7 +683,29 @@ impl PreparedRtScene {
                 let n0 = normalize_or(normals[i0], fn_);
                 let n1 = normalize_or(normals[i1], fn_);
                 let n2 = normalize_or(normals[i2], fn_);
-                rt_scene.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
+                let uv0 = if has_uvs { sub.uvs[i0] } else { [0.0, 0.0] };
+                let uv1 = if has_uvs { sub.uvs[i1] } else { [1.0, 0.0] };
+                let uv2 = if has_uvs { sub.uvs[i2] } else { [0.0, 1.0] };
+                let t0 = if has_tangents {
+                    normalize_or([tangents[i0][0], tangents[i0][1], tangents[i0][2]], [1.0, 0.0, 0.0])
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let t1 = if has_tangents {
+                    normalize_or([tangents[i1][0], tangents[i1][1], tangents[i1][2]], [1.0, 0.0, 0.0])
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let t2 = if has_tangents {
+                    normalize_or([tangents[i2][0], tangents[i2][1], tangents[i2][2]], [1.0, 0.0, 0.0])
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let t_sign = if has_tangents { tangents[i0][3] } else { 1.0 };
+
+                rt_scene.add_triangle_full(
+                    p0, p1, p2, n0, n1, n2, t0, t1, t2, t_sign, uv0, uv1, uv2, tri_flags, mat_id,
+                );
                 for p in [p0, p1, p2] {
                     for c in 0..3 {
                         bmin[c] = bmin[c].min(p[c]);
@@ -590,14 +715,14 @@ impl PreparedRtScene {
             }
         }
 
-        // Convert settled hair strands into ribbon triangles so hair silhouette + shading render on GPU
+        // Convert settled hair strands into tangent-aligned anisotropic MAT_HAIR ribbons.
         let eye_pos = [
             panel.camera.eye[0] as f32,
             panel.camera.eye[1] as f32,
             panel.camera.eye[2] as f32,
         ];
         if include_hair {
-            let mut hair_mat_cache: HashMap<(u32, u16, u16), u32> = HashMap::new();
+            let mut hair_mat_cache: HashMap<(u32, u16, u16, u16), u32> = HashMap::new();
             for (s_idx, strand) in bundle.hair.strands.iter().enumerate() {
                 let pts = match snapshot {
                     Some(snap) => snap.strand_points[s_idx].as_slice(),
@@ -609,6 +734,7 @@ impl PreparedRtScene {
                 let key = (
                     strand.material_id,
                     (strand.melanin.clamp(0.0, 2.0) * 100.0).round() as u16,
+                    (strand.pheomelanin.clamp(0.0, 2.0) * 100.0).round() as u16,
                     (strand.roughness.clamp(0.04, 1.0) * 100.0).round() as u16,
                 );
                 let hmat_id = *hair_mat_cache.entry(key).or_insert_with(|| {
@@ -617,27 +743,29 @@ impl PreparedRtScene {
                         f64::from(strand.pheomelanin),
                     );
                     let col = [
-                        ((-0.55 * sigma_a.x).exp() * 0.65).clamp(0.03, 0.92) as f32,
-                        ((-0.55 * sigma_a.y).exp() * 0.60).clamp(0.02, 0.90) as f32,
-                        ((-0.55 * sigma_a.z).exp() * 0.55).clamp(0.02, 0.88) as f32,
+                        ((-0.22 * sigma_a.x).exp() * 0.88).clamp(0.08, 0.90) as f32,
+                        ((-0.22 * sigma_a.y).exp() * 0.83).clamp(0.06, 0.85) as f32,
+                        ((-0.18 * sigma_a.z).exp() * 0.72).clamp(0.05, 0.76) as f32,
                     ];
-                    let gm = GpuRtMaterial::metallic_roughness(
-                        col,
-                        0.05,
-                        strand.roughness.clamp(0.18, 0.85),
-                    );
+                    let rough = strand.roughness.clamp(0.18, 0.60);
+                    let mut gm = GpuRtMaterial::hair(col, rough, (rough * 1.15).clamp(0.12, 0.65), -0.04);
+                    if let Some(gid) = hair_grad_tex {
+                        gm = gm.with_albedo_tex(gid);
+                    }
                     rt_scene.add_material(gm)
                 });
 
+                let seg_count = (pts.len() - 1).max(1) as f32;
                 for k in 0..(pts.len() - 1) {
                     let p0 = pts[k];
                     let p1 = pts[k + 1];
-                    let r0 = strand.radii[k].clamp(0.0005, 0.02);
-                    let r1 = strand.radii[k + 1].clamp(0.0005, 0.02);
+                    let r0 = strand.radii[k].clamp(0.00045, 0.02);
+                    let r1 = strand.radii[k + 1].clamp(0.00045, 0.02);
                     let seg = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
                     if dot_f32(seg, seg) <= 1e-12 {
                         continue;
                     }
+                    let strand_dir = normalize_f32(seg);
                     let mid = [
                         0.5 * (p0[0] + p1[0]),
                         0.5 * (p0[1] + p1[1]),
@@ -650,34 +778,22 @@ impl PreparedRtScene {
                     let b = [p0[0] + side[0] * r0, p0[1] + side[1] * r0, p0[2] + side[2] * r0];
                     let c = [p1[0] + side[0] * r1, p1[1] + side[1] * r1, p1[2] + side[2] * r1];
                     let d = [p1[0] - side[0] * r1, p1[1] - side[1] * r1, p1[2] - side[2] * r1];
-                    rt_scene.add_triangle_with_normals(a, b, c, front_n, front_n, front_n, hmat_id);
-                    rt_scene.add_triangle_with_normals(a, c, d, front_n, front_n, front_n, hmat_id);
+                    let v0 = (k as f32) / seg_count;
+                    let v1 = ((k + 1) as f32) / seg_count;
+                    rt_scene.add_triangle_full(
+                        a, b, c, front_n, front_n, front_n, strand_dir, strand_dir, strand_dir, 1.0,
+                        [0.0, v0], [1.0, v0], [1.0, v1], TRI_FLAG_DOUBLE_SIDED, hmat_id,
+                    );
+                    rt_scene.add_triangle_full(
+                        a, c, d, front_n, front_n, front_n, strand_dir, strand_dir, strand_dir, 1.0,
+                        [0.0, v0], [1.0, v1], [0.0, v1], TRI_FLAG_DOUBLE_SIDED, hmat_id,
+                    );
                 }
             }
         }
 
-        // Add subtle studio cyclorama floor plane under character feet so background reads cleanly
-        if bmin[1].is_finite() {
-            let floor_mat = rt_scene.add_material(GpuRtMaterial::metallic_roughness(
-                [0.48, 0.47, 0.46],
-                0.0,
-                0.78,
-            ));
-            let fy = bmin[1] - 0.002;
-            let cx = 0.5 * (bmin[0] + bmax[0]);
-            let cz = 0.5 * (bmin[2] + bmax[2]);
-            rt_scene.add_quad(
-                [cx - 80.0, fy, cz + 80.0],
-                [cx + 80.0, fy, cz + 80.0],
-                [cx + 80.0, fy, cz - 80.0],
-                [cx - 80.0, fy, cz - 80.0],
-                floor_mat,
-            );
-        }
-
         // Convert studio area lights (softboxes) into emissive quads in RtScene,
-        // keeping quads outside the camera's forward view frustum so they illuminate cleanly
-        // without blocking primary camera rays (matching StudioScene lights_visible_to_camera = false).
+        // keeping quads outside the camera's forward view frustum with inverse-square irradiance compensation.
         let cam_eye = [
             panel.camera.eye[0] as f32,
             panel.camera.eye[1] as f32,
@@ -695,26 +811,36 @@ impl PreparedRtScene {
         ]);
         let ls = panel.light_scale;
         for al in &bundle.turnaround.lighting.area_lights {
-            let emit = [
+            let mut emit = [
                 al.color_linear[0].max(0.0) * al.intensity.max(0.0) * ls[0].max(0.0),
                 al.color_linear[1].max(0.0) * al.intensity.max(0.0) * ls[1].max(0.0),
                 al.color_linear[2].max(0.0) * al.intensity.max(0.0) * ls[2].max(0.0),
             ];
-            let lmat = rt_scene.add_material(GpuRtMaterial::emissive(emit));
             let u = normalize_f32(al.u_axis);
             let v = normalize_f32(al.v_axis);
             let hu = al.half_extents[0].abs();
             let hv = al.half_extents[1].abs();
-            let mut c = al.center;
+            let orig_c = al.center;
+            let mut c = orig_c;
             let rel_cam = [c[0] - cam_eye[0], c[1] - cam_eye[1], c[2] - cam_eye[2]];
             let fwd_dist = dot_f32(rel_cam, cam_fwd);
             if fwd_dist > -0.35 {
-                // Shift light behind the camera plane along -cam_fwd so it never occludes primary rays
+                let d_orig2 = (orig_c[0] - cam_target[0]).powi(2)
+                    + (orig_c[1] - cam_target[1]).powi(2)
+                    + (orig_c[2] - cam_target[2]).powi(2);
                 let shift = fwd_dist + 0.65;
                 c[0] -= cam_fwd[0] * shift;
                 c[1] -= cam_fwd[1] * shift;
                 c[2] -= cam_fwd[2] * shift;
+                let d_new2 = (c[0] - cam_target[0]).powi(2)
+                    + (c[1] - cam_target[1]).powi(2)
+                    + (c[2] - cam_target[2]).powi(2);
+                let comp = (d_new2 / d_orig2.max(0.25)).clamp(1.0, 6.0);
+                emit[0] *= comp;
+                emit[1] *= comp;
+                emit[2] *= comp;
             }
+            let lmat = rt_scene.add_material(GpuRtMaterial::emissive(emit));
             let p0 = [
                 c[0] - u[0] * hu - v[0] * hv,
                 c[1] - u[1] * hu - v[1] * hv,
@@ -760,11 +886,22 @@ impl PreparedRtScene {
                 srgb_to_linear_f64(f64::from(c[2]) / 255.0) as f32,
             ]
         };
+        let mid_lin = dec(bundle.turnaround.lighting.backdrop_mid_srgb);
+        let bg_lin = [
+            (mid_lin[0] * 1.85).clamp(0.45, 1.55),
+            (mid_lin[1] * 1.85).clamp(0.45, 1.55),
+            (mid_lin[2] * 1.85).clamp(0.45, 1.55),
+        ];
+        let studio_dome = EnvironmentMap::studio_cyclorama_wrap(128, 64, bg_lin);
+        let gpu_hdri = studio_dome.to_gpu_hdri().ok();
         let env = RtEnvironment {
             enabled: true,
             zenith: dec(bundle.turnaround.lighting.backdrop_top_srgb),
-            horizon: dec(bundle.turnaround.lighting.backdrop_mid_srgb),
+            horizon: mid_lin,
             sun_enabled: false,
+            hdri_enabled: gpu_hdri.is_some(),
+            hdri_intensity: 1.0,
+            hdri_rotation_rad: 0.0,
             ..RtEnvironment::default()
         };
 
@@ -774,7 +911,8 @@ impl PreparedRtScene {
             rt_scene,
             camera,
             env,
-            hdri_dome: None,
+            hdri_dome: Some(studio_dome),
+            gpu_hdri,
             bounds_min: bmin,
             bounds_max: bmax,
             authored_camera_count: bundle.turnaround.panels.len(),
@@ -785,7 +923,7 @@ impl PreparedRtScene {
         })
     }
 
-    /// Executes the unified GPU or CPU path tracer with the selected color pipeline.
+    /// Executes the unified GPU or CPU path tracer with optional `JointATrousDenoiser` and OCIO ACES 2.0 / Khronos.
     pub fn render(&mut self, params: &RtJobParams) -> Result<RtJobOutput, String> {
         let aspect = f64::from(params.width.max(1)) / f64::from(params.height.max(1));
         let rt_cam: RtCamera = self.camera.to_rt_camera(aspect);
@@ -798,14 +936,23 @@ impl PreparedRtScene {
             (RenderBackend::Gpu, ColorPipeline::Khronos) => Some(bake_khronos_gpu_lut3d(65)?),
             _ => None,
         };
+        let need_aovs = params.output_aovs || params.denoise;
 
         match params.backend {
             RenderBackend::Gpu => {
-                let mut pt = GpuPathTracer::new()
+                let mut pt = GpuPathTracer::with_rt_backend(params.rt_backend)
                     .map_err(|e| format!("failed to initialize GpuPathTracer: {e}"))?;
                 let adapter_name = format!("{} ({})", pt.adapter_name(), pt.backend());
                 pt.upload_scene(&mut self.rt_scene)
                     .map_err(|e| format!("GPU upload_scene failed: {e}"))?;
+                let accel_stats = pt.last_accel_build_stats().unwrap_or_default();
+
+                if self.env.hdri_enabled
+                    && let Some(ref hdri) = self.gpu_hdri
+                {
+                    pt.set_hdri_env(Some(hdri))
+                        .map_err(|e| format!("GPU set_hdri_env failed: {e}"))?;
+                }
 
                 let tone_map = if let Some(ref ctx) = aces_ctx {
                     pt.set_lut3d(Some(&ctx.gpu_lut))
@@ -819,29 +966,59 @@ impl PreparedRtScene {
                     RtToneMapMode::AcesFilmic
                 };
 
-                let rt_params = RtRenderParams {
-                    width: params.width,
-                    height: params.height,
-                    samples_per_dispatch: params.spp,
-                    sample_offset: 0,
-                    max_bounces: params.max_bounces,
-                    base_seed: params.seed,
-                    reset_accum: true,
-                    exposure_scale: params.exposure_scale,
-                    tone_map,
-                    readback_hdr: true,
+                let rt_options = RtRenderOptions {
+                    params: RtRenderParams {
+                        width: params.width,
+                        height: params.height,
+                        samples_per_dispatch: params.spp,
+                        sample_offset: 0,
+                        max_bounces: params.max_bounces,
+                        base_seed: params.seed,
+                        reset_accum: true,
+                        exposure_scale: params.exposure_scale,
+                        tone_map,
+                        readback_hdr: true,
+                    },
+                    exposure_ev: params.exposure_ev,
+                    white_balance_temp_k: params.white_balance_temp_k,
+                    white_balance_tint: params.white_balance_tint,
+                    output_aovs: need_aovs,
                 };
                 let out = pt
-                    .render(&rt_cam, &self.env, &rt_params)
+                    .render_with_options(&rt_cam, &self.env, &rt_options)
                     .map_err(|e| format!("GPU render failed: {e}"))?;
-                let hdr = out.hdr_rgba32f.unwrap_or_default();
-                let output_sha256 = sha256_hex(&out.display_rgba8);
+                let raw_hdr = out.hdr_rgba32f.unwrap_or_default();
+                let albedo_aov = out.albedo_aov;
+                let normal_aov = out.normal_aov;
+
+                let (hdr, display_rgba8, noisy_hdr_rgba32f, denoise_ms) = if params.denoise {
+                    let (denoised_hdr, d_ms) = denoise_hdr_joint_atrous(
+                        out.width,
+                        out.height,
+                        &raw_hdr,
+                        albedo_aov.as_deref(),
+                        normal_aov.as_deref(),
+                        None,
+                    )?;
+                    let disp = encode_display_rgba8(
+                        out.width,
+                        out.height,
+                        &denoised_hdr,
+                        params.color_pipeline,
+                        aces_ctx.as_ref(),
+                    )?;
+                    (denoised_hdr, disp, Some(raw_hdr), d_ms)
+                } else {
+                    (raw_hdr, out.display_rgba8, None, 0.0)
+                };
+                let output_sha256 = sha256_hex(&display_rgba8);
 
                 Ok(RtJobOutput {
                     width: out.width,
                     height: out.height,
                     spp: out.total_samples,
                     backend: RenderBackend::Gpu,
+                    active_rt_backend: out.active_backend,
                     adapter_name,
                     color_pipeline: params.color_pipeline,
                     triangle_count: self.triangle_count,
@@ -849,50 +1026,80 @@ impl PreparedRtScene {
                     wall_ms: out.wall_ms,
                     mrays_per_sec: out.mrays_per_sec,
                     peak_rss_mib: peak_rss_mib(),
+                    accel_stats,
+                    denoised: params.denoise,
+                    denoise_ms,
                     output_sha256,
                     camera_count: self.authored_camera_count.max(1),
                     light_count: self.active_light_count,
-                    display_rgba8: out.display_rgba8,
+                    display_rgba8,
                     hdr_rgba32f: hdr,
+                    noisy_hdr_rgba32f,
+                    albedo_aov: if params.output_aovs { albedo_aov } else { None },
+                    normal_aov: if params.output_aovs { normal_aov } else { None },
                 })
             }
             RenderBackend::Cpu => {
-                let rt_params = RtRenderParams {
-                    width: params.width,
-                    height: params.height,
-                    samples_per_dispatch: params.spp,
-                    sample_offset: 0,
-                    max_bounces: params.max_bounces,
-                    base_seed: params.seed,
-                    reset_accum: true,
-                    exposure_scale: params.exposure_scale,
-                    tone_map: RtToneMapMode::RawSrgb,
-                    readback_hdr: true,
+                let rt_options = RtRenderOptions {
+                    params: RtRenderParams {
+                        width: params.width,
+                        height: params.height,
+                        samples_per_dispatch: params.spp,
+                        sample_offset: 0,
+                        max_bounces: params.max_bounces,
+                        base_seed: params.seed,
+                        reset_accum: true,
+                        exposure_scale: params.exposure_scale,
+                        tone_map: RtToneMapMode::RawSrgb,
+                        readback_hdr: true,
+                    },
+                    exposure_ev: params.exposure_ev,
+                    white_balance_temp_k: params.white_balance_temp_k,
+                    white_balance_tint: params.white_balance_tint,
+                    output_aovs: need_aovs,
                 };
-                let out = cpu_trace_scene(&mut self.rt_scene, &rt_cam, &self.env, None, &rt_params)
-                    .map_err(|e| format!("CPU render failed: {e}"))?;
-                let hdr = out.hdr_rgba32f.unwrap_or_default();
+                let gpu_hdri_ref = if self.env.hdri_enabled {
+                    self.gpu_hdri.as_ref()
+                } else {
+                    None
+                };
+                let out = cpu_trace_scene_with_options(
+                    &mut self.rt_scene,
+                    &rt_cam,
+                    &self.env,
+                    gpu_hdri_ref,
+                    None,
+                    &rt_options,
+                )
+                .map_err(|e| format!("CPU render failed: {e}"))?;
+                let raw_hdr = out.hdr_rgba32f.unwrap_or_default();
+                let albedo_aov = out.albedo_aov;
+                let normal_aov = out.normal_aov;
+
+                let (hdr, noisy_hdr_rgba32f, denoise_ms) = if params.denoise {
+                    let (denoised_hdr, d_ms) = denoise_hdr_joint_atrous(
+                        out.width,
+                        out.height,
+                        &raw_hdr,
+                        albedo_aov.as_deref(),
+                        normal_aov.as_deref(),
+                        None,
+                    )?;
+                    (denoised_hdr, Some(raw_hdr), d_ms)
+                } else {
+                    (raw_hdr, None, 0.0)
+                };
 
                 let t_color = std::time::Instant::now();
-                let display_rgba8 = match params.color_pipeline {
-                    ColorPipeline::OcioAces2 => {
-                        let ctx = aces_ctx.as_ref().expect("aces_ctx initialized");
-                        ctx.transform_hdr_to_rgba8_parallel(
-                            params.width,
-                            params.height,
-                            &hdr,
-                            1.0,
-                        )?
-                    }
-                    ColorPipeline::Khronos => apply_khronos_hdr_to_rgba8_parallel(
-                        params.width,
-                        params.height,
-                        &hdr,
-                        1.0,
-                    ),
-                };
+                let display_rgba8 = encode_display_rgba8(
+                    params.width,
+                    params.height,
+                    &hdr,
+                    params.color_pipeline,
+                    aces_ctx.as_ref(),
+                )?;
                 let color_ms = t_color.elapsed().as_secs_f64() * 1e3;
-                let wall_ms = out.wall_ms + color_ms;
+                let wall_ms = out.wall_ms + color_ms + denoise_ms;
                 let mrays_per_sec = (out.total_rays as f64 / 1e6) / (wall_ms * 1e-3).max(1e-9);
                 let output_sha256 = sha256_hex(&display_rgba8);
 
@@ -901,6 +1108,7 @@ impl PreparedRtScene {
                     height: out.height,
                     spp: out.total_samples,
                     backend: RenderBackend::Cpu,
+                    active_rt_backend: RayTracingBackend::ComputeBvh,
                     adapter_name: "cpu_trace_scene + OCIO2.6 parallel".to_owned(),
                     color_pipeline: params.color_pipeline,
                     triangle_count: self.triangle_count,
@@ -908,14 +1116,40 @@ impl PreparedRtScene {
                     wall_ms,
                     mrays_per_sec,
                     peak_rss_mib: peak_rss_mib(),
+                    accel_stats: AccelBuildStats {
+                        backend: RayTracingBackend::ComputeBvh,
+                        tri_count: self.triangle_count as u32,
+                        ..AccelBuildStats::default()
+                    },
+                    denoised: params.denoise,
+                    denoise_ms,
                     output_sha256,
                     camera_count: self.authored_camera_count.max(1),
                     light_count: self.active_light_count,
                     display_rgba8,
                     hdr_rgba32f: hdr,
+                    noisy_hdr_rgba32f,
+                    albedo_aov: if params.output_aovs { albedo_aov } else { None },
+                    normal_aov: if params.output_aovs { normal_aov } else { None },
                 })
             }
         }
+    }
+}
+
+fn encode_display_rgba8(
+    width: u32,
+    height: u32,
+    hdr: &[[f32; 4]],
+    color_pipeline: ColorPipeline,
+    aces_ctx: Option<&Aces2ColorContext>,
+) -> Result<Vec<u8>, String> {
+    match color_pipeline {
+        ColorPipeline::OcioAces2 => {
+            let ctx = aces_ctx.ok_or_else(|| "missing Aces2ColorContext".to_string())?;
+            ctx.transform_hdr_to_rgba8_parallel(width, height, hdr, 1.0)
+        }
+        ColorPipeline::Khronos => Ok(apply_khronos_hdr_to_rgba8_parallel(width, height, hdr, 1.0)),
     }
 }
 
@@ -970,7 +1204,11 @@ fn auto_frame_camera(
     }
 }
 
-fn convert_usd_material(spec: &UsdMaterialSpec) -> GpuRtMaterial {
+fn convert_usd_material(
+    spec: &UsdMaterialSpec,
+    rt_scene: &mut RtScene,
+    tex_cache: &mut HashMap<String, u32>,
+) -> GpuRtMaterial {
     if let Some(ref ps) = spec.preview_surface {
         let base_color = ps
             .diffuse_color
@@ -983,14 +1221,106 @@ fn convert_usd_material(spec: &UsdMaterialSpec) -> GpuRtMaterial {
         }
         let opacity = ps.opacity.value().copied().unwrap_or(1.0);
         let ior = ps.ior.value().copied().unwrap_or(1.5).clamp(1.01, 2.5);
-        if opacity < 0.5 {
+        if opacity < 0.5 && ps.opacity.texture().is_none() {
             return GpuRtMaterial::dielectric(base_color, ior);
         }
         let metallic = ps.metallic.value().copied().unwrap_or(0.0).clamp(0.0, 1.0);
         let roughness = ps.roughness.value().copied().unwrap_or(0.45).clamp(0.04, 1.0);
-        return GpuRtMaterial::metallic_roughness(base_color, metallic, roughness);
+        let mut mat = GpuRtMaterial::metallic_roughness(base_color, metallic, roughness);
+        if let Some(t) = ps.diffuse_color.texture()
+            && let Some(tid) = load_usd_texture(rt_scene, tex_cache, t, true)
+        {
+            mat = mat.with_albedo_tex(tid);
+        }
+        if let Some(t) = ps.normal.texture()
+            && let Some(tid) = load_usd_texture(rt_scene, tex_cache, t, false)
+        {
+            mat = mat.with_normal_tex(tid, 1.0);
+        }
+        if let Some(t) = ps.roughness.texture()
+            && let Some(tid) = load_usd_texture(rt_scene, tex_cache, t, false)
+        {
+            mat = mat.with_roughness_tex(tid);
+        }
+        if let Some(t) = ps.metallic.texture()
+            && let Some(tid) = load_usd_texture(rt_scene, tex_cache, t, false)
+        {
+            mat = mat.with_metallic_tex(tid);
+        }
+        if let Some(t) = ps.occlusion.texture()
+            && let Some(tid) = load_usd_texture(rt_scene, tex_cache, t, false)
+        {
+            mat = mat.with_ao_tex(tid, 1.0);
+        }
+        if let Some(t) = ps.opacity.texture()
+            && let Some(tid) = load_usd_texture(rt_scene, tex_cache, t, false)
+        {
+            let thresh = ps.opacity_threshold.value().copied().unwrap_or(0.0).max(0.25);
+            mat = mat.with_opacity_tex(tid, thresh, false);
+        }
+        if let Some(t) = ps.emissive_color.texture()
+            && let Some(tid) = load_usd_texture(rt_scene, tex_cache, t, true)
+        {
+            mat = mat.with_emissive_tex(tid);
+        }
+        return mat;
     }
     infer_material_from_prim_path(&spec.path)
+}
+
+fn load_usd_texture(
+    rt_scene: &mut RtScene,
+    tex_cache: &mut HashMap<String, u32>,
+    tex_ref: &UsdTextureRef,
+    is_srgb: bool,
+) -> Option<u32> {
+    let key = tex_ref
+        .resolved_path
+        .clone()
+        .unwrap_or_else(|| tex_ref.asset_path.clone());
+    if let Some(&id) = tex_cache.get(&key) {
+        return Some(id);
+    }
+    let path = Path::new(tex_ref.resolved_path.as_deref().unwrap_or(&tex_ref.asset_path));
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let img: Image = match ext.as_str() {
+        "png" => decode_png(&bytes, &DecodeLimits::standard_4k()).ok()?,
+        "jpg" | "jpeg" => decode_jpeg(&bytes, &DecodeLimits::standard_4k()).ok()?,
+        _ => return None,
+    };
+    if img.sample != SampleFormat::U8 || img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let rgba = expand_to_rgba8(img.width, img.height, img.channels, &img.data)?;
+    let (w, h, capped) = downsample_rgba8_to_max(img.width, img.height, &rgba, 512);
+    let tid = rt_scene
+        .add_texture_rgba8(
+            GpuTextureDesc {
+                width: w,
+                height: h,
+                format: if is_srgb {
+                    GpuTextureFormat::Rgba8Srgb
+                } else {
+                    GpuTextureFormat::Rgba8Unorm
+                },
+                filter: GpuTextureFilter::Trilinear,
+                address_u: GpuAddressMode::Repeat,
+                address_v: GpuAddressMode::Repeat,
+                generate_mipmaps: true,
+            },
+            &capped,
+        )
+        .ok()?;
+    tex_cache.insert(key, tid);
+    Some(tid)
 }
 
 fn infer_albedo_from_name(path: &str) -> [f32; 3] {
@@ -1090,86 +1420,227 @@ fn infer_material_from_prim_path(path: &str) -> GpuRtMaterial {
 
 fn convert_character_material(
     spec: &MaterialSpec,
-    tex_avg: &HashMap<&str, [f32; 3]>,
+    tex_ids: &HashMap<String, u32>,
 ) -> GpuRtMaterial {
-    let mut base = [
+    let base = [
         spec.base_color_linear[0].clamp(0.0, 1.0),
         spec.base_color_linear[1].clamp(0.0, 1.0),
         spec.base_color_linear[2].clamp(0.0, 1.0),
     ];
-    if let Some(ref tid) = spec.albedo_tex
-        && let Some(&avg) = tex_avg.get(tid.as_str())
-    {
-        base = [base[0] * avg[0], base[1] * avg[1], base[2] * avg[2]];
-    }
     let rough = spec.roughness.clamp(0.04, 1.0);
-    let met = spec.metallic.clamp(0.0, 1.0);
-    match spec.kind {
+    let albedo_id = spec
+        .albedo_tex
+        .as_ref()
+        .and_then(|id| tex_ids.get(id).copied())
+        .unwrap_or(INVALID_ID);
+    let normal_id = spec
+        .normal_tex
+        .as_ref()
+        .and_then(|id| tex_ids.get(id).copied())
+        .unwrap_or(INVALID_ID);
+    let rough_id = spec
+        .roughness_tex
+        .as_ref()
+        .and_then(|id| tex_ids.get(id).copied())
+        .unwrap_or(INVALID_ID);
+    let alpha_id = spec
+        .alpha_tex
+        .as_ref()
+        .and_then(|id| tex_ids.get(id).copied())
+        .unwrap_or(INVALID_ID);
+
+    let mut mat = match spec.kind {
         MaterialKind::EyeCornea => GpuRtMaterial::dielectric(
             if base[0].max(base[1]).max(base[2]) < 0.02 {
                 [0.98, 0.99, 1.0]
             } else {
                 base
             },
-            spec.ior.max(1.30),
+            spec.ior.max(1.376),
         ),
         MaterialKind::SkinSss | MaterialKind::Lip => {
-            GpuRtMaterial::metallic_roughness(base, 0.0, rough.clamp(0.28, 0.65))
+            let sss_r = [
+                (spec.sss_radius_m[0] / 0.012).clamp(0.05, 1.5),
+                (spec.sss_radius_m[1] / 0.012).clamp(0.05, 1.5),
+                (spec.sss_radius_m[2] / 0.012).clamp(0.05, 1.5),
+            ];
+            let mut m = GpuRtMaterial::skin(
+                base,
+                rough,
+                spec.sss_weight.clamp(0.0, 1.0),
+                sss_r,
+            );
+            m.coat_weight = spec.coat_weight.clamp(0.0, 1.0);
+            m.coat_roughness = spec.coat_roughness.clamp(0.08, 0.85);
+            m
         }
-        MaterialKind::Hair => GpuRtMaterial::metallic_roughness(
-            if base[0].max(base[1]).max(base[2]) < 0.01 {
-                [0.22, 0.14, 0.09]
+        MaterialKind::EyeIris => {
+            // iris_radius=0.0 disables procedural UV centering around (0.5,0.5) so calibrated
+            // EYES_IRIS_RECT / EYES_SCLERA_RECT textures render with wet corneal clearcoat specular.
+            GpuRtMaterial::eye(base, spec.ior.max(1.376), 0.0, 0.0, 0.0)
+        }
+        MaterialKind::Hair => {
+            let col = if base[0].max(base[1]).max(base[2]) < 0.01 {
+                [0.82, 0.69, 0.47]
             } else {
                 base
-            },
-            0.05,
-            rough,
-        ),
-        MaterialKind::Cloth | MaterialKind::EyeIris | MaterialKind::Eyelash => {
-            GpuRtMaterial::metallic_roughness(base, met, rough)
+            };
+            GpuRtMaterial::hair(col, rough, (rough * 1.15).clamp(0.12, 0.85), -0.04)
         }
+        MaterialKind::Cloth => {
+            let mut m = GpuRtMaterial::cloth(
+                base,
+                rough,
+                [0.98, 0.98, 0.99],
+                spec.sheen_roughness.clamp(0.15, 0.85),
+                spec.anisotropy.clamp(-0.9, 0.9),
+                spec.transmission.clamp(0.0, 0.4),
+            );
+            m.flags = MAT_FLAG_DOUBLE_SIDED;
+            m
+        }
+        MaterialKind::Eyelash => {
+            let mut m = GpuRtMaterial::hair(base, rough.clamp(0.20, 0.65), 0.35, -0.03);
+            m.flags |= MAT_FLAG_DOUBLE_SIDED;
+            m
+        }
+    };
+
+    if albedo_id != INVALID_ID {
+        mat = mat.with_albedo_tex(albedo_id);
     }
+    if normal_id != INVALID_ID {
+        mat = mat.with_normal_tex(normal_id, 1.0);
+    }
+    if rough_id != INVALID_ID {
+        mat = mat.with_roughness_tex(rough_id);
+    }
+    if alpha_id != INVALID_ID {
+        mat = mat.with_opacity_tex(alpha_id, 0.38, false);
+    }
+    mat
 }
 
-fn average_texture_linear_rgb(tex: &scene::character::TextureAsset) -> [f32; 3] {
-    let ch = tex.channels as usize;
-    if ch == 0 || tex.data.is_empty() {
-        return [1.0, 1.0, 1.0];
+fn upload_texture_asset(
+    rt_scene: &mut RtScene,
+    tex: &TextureAsset,
+    max_dim: u32,
+) -> Result<u32, String> {
+    let rgba = expand_to_rgba8(tex.width, tex.height, tex.channels, &tex.data)
+        .ok_or_else(|| format!("unsupported texture asset `{}` channel count {}", tex.id, tex.channels))?;
+    let (w, h, pixels) = downsample_rgba8_to_max(tex.width, tex.height, &rgba, max_dim);
+    let format = if tex.is_srgb && tex.channels >= 3 {
+        GpuTextureFormat::Rgba8Srgb
+    } else {
+        GpuTextureFormat::Rgba8Unorm
+    };
+    rt_scene
+        .add_texture_rgba8(
+            GpuTextureDesc {
+                width: w,
+                height: h,
+                format,
+                filter: GpuTextureFilter::Trilinear,
+                address_u: GpuAddressMode::Clamp,
+                address_v: GpuAddressMode::Clamp,
+                generate_mipmaps: true,
+            },
+            &pixels,
+        )
+        .map_err(|e| format!("failed to add texture `{}`: {e}", tex.id))
+}
+
+fn upload_hair_gradient_texture(rt_scene: &mut RtScene) -> Result<u32, String> {
+    let h = 64_u32;
+    let mut bytes = Vec::with_capacity((h as usize) * 4);
+    for y in 0..h {
+        let t = (y as f32) / ((h - 1) as f32);
+        // Cool ash-taupe root (t=0..0.28) blending to champagne-blonde without orange saturation
+        let root_blend = ((t / 0.28).clamp(0.0, 1.0)).powf(0.8);
+        let r = 0.44 + (0.86 - 0.44) * root_blend;
+        let g = 0.41 + (0.82 - 0.41) * root_blend;
+        let b = 0.36 + (0.72 - 0.36) * root_blend;
+        bytes.push((r * 255.0).round() as u8);
+        bytes.push((g * 255.0).round() as u8);
+        bytes.push((b * 255.0).round() as u8);
+        bytes.push(255);
     }
-    let px_count = (tex.data.len() / ch).max(1);
-    let step = (px_count / 4096).max(1);
-    let mut sum = [0.0_f64; 3];
-    let mut cnt = 0_usize;
-    let mut i = 0_usize;
-    while i < px_count {
-        let off = i * ch;
-        let dec = |v: u8| -> f64 {
-            let n = f64::from(v) / 255.0;
-            if tex.is_srgb {
-                srgb_to_linear_f64(n)
-            } else {
-                n
+    rt_scene
+        .add_texture_rgba8(
+            GpuTextureDesc {
+                width: 1,
+                height: h,
+                format: GpuTextureFormat::Rgba8Srgb,
+                filter: GpuTextureFilter::Bilinear,
+                address_u: GpuAddressMode::Clamp,
+                address_v: GpuAddressMode::Clamp,
+                generate_mipmaps: false,
+            },
+            &bytes,
+        )
+        .map_err(|e| format!("failed to add hair gradient texture: {e}"))
+}
+
+fn expand_to_rgba8(width: u32, height: u32, channels: u8, data: &[u8]) -> Option<Vec<u8>> {
+    let px = (width as usize).checked_mul(height as usize)?;
+    if data.len() != px.checked_mul(usize::from(channels))? {
+        return None;
+    }
+    let mut out = Vec::with_capacity(px * 4);
+    match channels {
+        1 => {
+            for &g in data {
+                out.extend_from_slice(&[g, g, g, g]);
             }
-        };
-        if ch == 1 {
-            let g = dec(tex.data[off]);
-            sum[0] += g;
-            sum[1] += g;
-            sum[2] += g;
-        } else {
-            sum[0] += dec(tex.data[off]);
-            sum[1] += dec(tex.data[off + 1]);
-            sum[2] += dec(tex.data[off + 2]);
         }
-        cnt += 1;
-        i += step;
+        3 => {
+            for rgb in data.as_chunks::<3>().0 {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        4 => out.extend_from_slice(data),
+        _ => return None,
     }
-    let inv = 1.0 / (cnt.max(1) as f64);
-    [
-        (sum[0] * inv) as f32,
-        (sum[1] * inv) as f32,
-        (sum[2] * inv) as f32,
-    ]
+    Some(out)
+}
+
+fn downsample_rgba8_to_max(
+    mut w: u32,
+    mut h: u32,
+    rgba: &[u8],
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
+    let mut cur = rgba.to_vec();
+    while (w > max_dim || h > max_dim) && w >= 2 && h >= 2 {
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        let mut next = vec![0_u8; (nw as usize) * (nh as usize) * 4];
+        for y in 0..nh {
+            for x in 0..nw {
+                let x0 = (x * 2).min(w - 1) as usize;
+                let x1 = (x * 2 + 1).min(w - 1) as usize;
+                let y0 = (y * 2).min(h - 1) as usize;
+                let y1 = (y * 2 + 1).min(h - 1) as usize;
+                let wu = w as usize;
+                let i00 = (y0 * wu + x0) * 4;
+                let i10 = (y0 * wu + x1) * 4;
+                let i01 = (y1 * wu + x0) * 4;
+                let i11 = (y1 * wu + x1) * 4;
+                let dst = ((y as usize) * (nw as usize) + (x as usize)) * 4;
+                for c in 0..4 {
+                    let sum = u16::from(cur[i00 + c])
+                        + u16::from(cur[i10 + c])
+                        + u16::from(cur[i01 + c])
+                        + u16::from(cur[i11 + c]);
+                    next[dst + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        cur = next;
+        w = nw;
+        h = nh;
+    }
+    (w, h, cur)
 }
 
 #[inline]

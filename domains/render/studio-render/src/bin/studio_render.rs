@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use gpu::compute_rt::RayTracingBackend;
 use path_tracer::color_pipeline::ColorPipeline;
 use path_tracer::studio::ToneMapOp;
 use path_tracer::usd_rt::RenderBackend;
 use scene::character::CharacterBundle;
 use studio_render::{
-    CropRect, DccRenderConfig, StudioRenderConfig, render_bundle_rt_to_outputs,
-    render_turnaround_to_png, render_usd_to_outputs,
+    CropRect, DccRenderConfig, StudioRenderConfig, evaluate_png_pair, export_usd_for_mitsuba,
+    render_bundle_rt_to_outputs, render_bundle_turnaround_rt, render_turnaround_to_png,
+    render_usd_to_outputs,
 };
 
 fn print_usage() {
@@ -18,6 +20,10 @@ fn print_usage() {
          Unified DCC / USD / GPU Options:\n\
          \x20 --usd <path>                     OpenUSD stage (.usd, .usda, .usdc, .usdz)\n\
          \x20 --backend gpu|cpu                Path-tracing execution backend (default: gpu for --usd)\n\
+         \x20 --rt-backend auto|hw|bvh         GPU RT backend: Auto (HW ray query w/ BVH fallback), hw, or bvh\n\
+         \x20 --turnaround-rt                  Render 4-panel BSCHAR01 turnaround via unified GPU/CPU RT\n\
+         \x20 --compare-ref <ref.png>          Score output against reference PNG via mediaio::visual_eval\n\
+         \x20 --sheet-out <sheet.png>          Write side-by-side comparison sheet PNG\n\
          \x20 --color-pipeline ocio-aces2|khronos  Display transform (default: ocio-aces2 for --usd)\n\
          \x20 --exr <path.exr>                 HDR linear RGBA32F OpenEXR output\n\
          \x20 --json-report <path.json>        Deterministic JSON telemetry report\n\
@@ -127,6 +133,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut spp: Option<u32> = None;
 
     let mut backend_flag: Option<RenderBackend> = None;
+    let mut rt_backend_flag: Option<RayTracingBackend> = None;
+    let mut turnaround_rt = false;
+    let mut compare_ref_path: Option<PathBuf> = None;
+    let mut sheet_out_path: Option<PathBuf> = None;
+    let mut export_scene_dir: Option<PathBuf> = None;
     let mut color_pipeline_flag: Option<ColorPipeline> = None;
     let mut focal_mm: Option<f64> = None;
     let mut sensor_mm: Option<f64> = None;
@@ -168,6 +179,27 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--backend" => {
                 backend_flag = Some(RenderBackend::parse(next_arg(args, &mut i, flag)?)?);
+            }
+            "--rt-backend" => {
+                let raw = next_arg(args, &mut i, flag)?;
+                rt_backend_flag = Some(match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" => RayTracingBackend::Auto,
+                    "hw" | "hw-ray-query" | "hardware" => RayTracingBackend::HardwareRayQuery,
+                    "bvh" | "compute" | "compute-bvh" => RayTracingBackend::ComputeBvh,
+                    other => return Err(format!("unknown --rt-backend `{other}` (expected auto|hw|bvh)")),
+                });
+            }
+            "--turnaround-rt" => {
+                turnaround_rt = true;
+            }
+            "--compare-ref" => {
+                compare_ref_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--sheet-out" => {
+                sheet_out_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--export-scene" => {
+                export_scene_dir = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--color-pipeline" => {
                 color_pipeline_flag = Some(ColorPipeline::parse(next_arg(args, &mut i, flag)?)?);
@@ -285,7 +317,9 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     let rt_mode = usd_path.is_some()
+        || turnaround_rt
         || backend_flag.is_some()
+        || rt_backend_flag.is_some()
         || color_pipeline_flag.is_some()
         || exr_path.is_some()
         || json_report_path.is_some()
@@ -294,7 +328,11 @@ fn run(args: &[String]) -> Result<(), String> {
         || focus_dist.is_some();
 
     if rt_mode {
-        if out_path.is_none() && exr_path.is_none() && json_report_path.is_none() {
+        if export_scene_dir.is_none()
+            && out_path.is_none()
+            && exr_path.is_none()
+            && json_report_path.is_none()
+        {
             return Err("missing output target (--out, --exr, or --json-report)".into());
         }
         let dcc_cfg = DccRenderConfig {
@@ -305,7 +343,9 @@ fn run(args: &[String]) -> Result<(), String> {
             seed: config.seed as u32,
             exposure_scale,
             backend: backend_flag.unwrap_or(RenderBackend::Gpu),
+            rt_backend: rt_backend_flag.unwrap_or(RayTracingBackend::Auto),
             color_pipeline: color_pipeline_flag.unwrap_or(ColorPipeline::OcioAces2),
+            denoise: config.denoise,
             focal_mm,
             sensor_width_mm: sensor_mm,
             f_stop: fstop,
@@ -314,7 +354,58 @@ fn run(args: &[String]) -> Result<(), String> {
             cam_target,
             panel_index: config.panels.first().copied().unwrap_or(0),
             include_hair,
+            ..DccRenderConfig::default()
         };
+
+        if let Some(ref exp_dir) = export_scene_dir {
+            let usd = usd_path.as_ref().ok_or("--export-scene requires --usd <path>")?;
+            export_usd_for_mitsuba(usd, exp_dir, &dcc_cfg)
+                .map_err(|e| format!("scene export failed: {e}"))?;
+            println!("exported scene for Mitsuba to {}", exp_dir.display());
+            if out_path.is_none() && exr_path.is_none() && json_report_path.is_none() {
+                return Ok(());
+            }
+        }
+
+        if turnaround_rt {
+            let bp = bundle_path.as_ref().ok_or("missing required --bundle <path.bschar>")?;
+            let out_png = out_path.as_ref().ok_or("missing required --out <out.png>")?;
+            let bundle = CharacterBundle::load(bp)
+                .map_err(|e| format!("failed to load {}: {e}", bp.display()))?;
+            let sum = render_bundle_turnaround_rt(&bundle, out_png, &dcc_cfg)
+                .map_err(|e| format!("turnaround RT render failed: {e}"))?;
+            let first = &sum.panel_outputs[0];
+            println!(
+                "studio-render: turnaround-rt {}x{}@{}spp panels={} backend={} ({}) rt={:?} denoised={} denoise_ms={:.2} rays={} wall_ms={:.2}",
+                sum.width,
+                sum.height,
+                dcc_cfg.spp,
+                sum.panels,
+                first.backend.as_str(),
+                first.adapter_name,
+                first.active_rt_backend,
+                first.denoised,
+                sum.denoise_ms,
+                sum.total_rays,
+                sum.wall_ms,
+            );
+            if let Some(ref ref_png) = compare_ref_path {
+                let metrics = evaluate_png_pair(ref_png, out_png, sheet_out_path.as_deref(), &[])
+                    .map_err(|e| format!("visual_eval failed: {e}"))?;
+                println!(
+                    "visual_eval: psnr={:.2}dB ssim={:.4} ms_ssim={:.4} grad={:.4} de2000_mean={:.2} sil_iou={:.4} luma_delta={:.4} wb_delta={:.2}",
+                    metrics.psnr_db,
+                    metrics.ssim,
+                    metrics.ms_ssim,
+                    metrics.gradient_similarity,
+                    metrics.ciede2000_mean,
+                    metrics.silhouette_iou,
+                    metrics.luminance_delta,
+                    metrics.white_balance_delta,
+                );
+            }
+            return Ok(());
+        }
 
         let out = if let Some(ref usd) = usd_path {
             render_usd_to_outputs(
@@ -342,13 +433,19 @@ fn run(args: &[String]) -> Result<(), String> {
         };
 
         println!(
-            "studio-render: {}x{}@{}spp backend={} ({}) color={} tris={} rays={} wall_ms={:.2} mrays/s={:.2} rss_mib={:.2} sha256={}",
+            "studio-render: {}x{}@{}spp backend={} ({}) rt={:?} color={} denoised={} denoise_ms={:.2} bvh_ms={:.2} blas_ms={:.2} tlas_ms={:.2} tris={} rays={} wall_ms={:.2} mrays/s={:.2} rss_mib={:.2} sha256={}",
             out.width,
             out.height,
             out.spp,
             out.backend.as_str(),
             out.adapter_name,
+            out.active_rt_backend,
             out.color_pipeline.as_str(),
+            out.denoised,
+            out.denoise_ms,
+            out.accel_stats.bvh_build_ms,
+            out.accel_stats.blas_build_ms,
+            out.accel_stats.tlas_build_ms,
             out.triangle_count,
             out.total_rays,
             out.wall_ms,
@@ -356,6 +453,21 @@ fn run(args: &[String]) -> Result<(), String> {
             out.peak_rss_mib,
             out.output_sha256,
         );
+        if let (Some(ref_png), Some(cand_png)) = (compare_ref_path.as_ref(), out_path.as_ref()) {
+            let metrics = evaluate_png_pair(ref_png, cand_png, sheet_out_path.as_deref(), &[])
+                .map_err(|e| format!("visual_eval failed: {e}"))?;
+            println!(
+                "visual_eval: psnr={:.2}dB ssim={:.4} ms_ssim={:.4} grad={:.4} de2000_mean={:.2} sil_iou={:.4} luma_delta={:.4} wb_delta={:.2}",
+                metrics.psnr_db,
+                metrics.ssim,
+                metrics.ms_ssim,
+                metrics.gradient_similarity,
+                metrics.ciede2000_mean,
+                metrics.silhouette_iou,
+                metrics.luminance_delta,
+                metrics.white_balance_delta,
+            );
+        }
         return Ok(());
     }
 

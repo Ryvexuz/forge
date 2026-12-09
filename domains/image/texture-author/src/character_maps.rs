@@ -535,9 +535,9 @@ fn eval_eye_socket(u: f32, v: f32, center: [f32; 2], mirror_x: f32) -> (f32, f32
 
 #[inline]
 fn eval_head_hair_patch(u: f32, v: f32, seed: u64) -> (f32, [f32; 3], f32) {
-    let root_col = srgb_rgb_to_linear([118, 92, 72]); // warm taupe root near v = 0.78
-    let mid_blonde = srgb_rgb_to_linear([206, 180, 154]); // warm honey-cream midtone
-    let lit_blonde = srgb_rgb_to_linear([224, 200, 174]); // sunlit cream-blonde highlights
+    let root_col = srgb_rgb_to_linear([116, 102, 86]); // cool taupe-ash root near v = 0.78
+    let mid_blonde = srgb_rgb_to_linear([212, 194, 160]); // champagne golden-blonde midtone
+    let lit_blonde = srgb_rgb_to_linear([232, 216, 184]); // sunlit champagne-cream highlights
 
     let t_len = ((v - 0.78) / 0.19).clamp(0.0, 1.0);
     let warp = value_noise_2d(u * 24.0, v * 14.0, seed ^ 0x711) - 0.5;
@@ -1500,6 +1500,20 @@ pub fn populate_character_textures_with_config(
     }
 
     for (mi, mat) in bundle.materials.iter_mut().enumerate() {
+        let lower = mat.name.to_ascii_lowercase();
+        if mat.kind == MaterialKind::Hair && (lower.contains("scalp") || lower.contains("cap") || lower.contains("root")) {
+            if let Some((albedo_id, normal_id, rough_id, _)) = region_refs.get(&AtlasRegionId::HeadFace) {
+                mat.albedo_tex = Some(albedo_id.clone());
+                mat.base_color_linear = [1.0, 1.0, 1.0];
+                if let Some(nid) = normal_id {
+                    mat.normal_tex = Some(nid.clone());
+                }
+                if let Some(rid) = rough_id {
+                    mat.roughness_tex = Some(rid.clone());
+                }
+            }
+            continue;
+        }
         if matches!(
             mat.kind,
             MaterialKind::EyeCornea | MaterialKind::Hair | MaterialKind::Eyelash
@@ -1528,6 +1542,82 @@ pub fn populate_character_textures_with_config(
             if let Some(sid) = sss_id {
                 mat.sss_tex = Some(sid.clone());
                 mat.sss_weight = 1.0;
+            }
+        }
+    }
+
+    // Conditionally author curved alpha-cutout masks for eyelash/eyebrow cards when present.
+    let has_lash = bundle.materials.iter().any(|m| m.kind == MaterialKind::Eyelash);
+    let has_brow = bundle
+        .materials
+        .iter()
+        .any(|m| m.name.to_ascii_lowercase().contains("eyebrow"));
+    if has_lash {
+        let (lw, lh) = (256_u32, 128_u32);
+        let mut alpha_buf = vec![0_u8; (lw * lh) as usize];
+        for y in 0..lh {
+            let v = (y as f32 + 0.5) / (lh as f32);
+            for x in 0..lw {
+                let u = (x as f32 + 0.5) / (lw as f32);
+                // Tapered curved wispy lash clusters along u in [0,1], root v=0 -> tip v=1
+                let phase = (u * 95.0).sin() * 0.5 + 0.5;
+                let fine = (u * 230.0 + v * 4.5).sin() * 0.5 + 0.5;
+                let root_band = smoothstep(0.18, 0.0, v);
+                let len_env = 0.65 + 0.35 * phase;
+                let tip_taper = smoothstep(len_env, 0.15, v);
+                let strand_mask = smoothstep(0.28, 0.78, fine * 0.72 + phase * 0.28);
+                let alpha = root_band.max(tip_taper * strand_mask * (1.0 - v * 0.25));
+                alpha_buf[(y * lw + x) as usize] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        upsert_texture(
+            &mut bundle.textures,
+            TextureAsset {
+                id: "eyelash_alpha".to_owned(),
+                atlas_region: AtlasRegionId::HeadFace,
+                width: lw,
+                height: lh,
+                channels: 1,
+                is_srgb: false,
+                data: alpha_buf,
+            },
+        );
+        for mat in &mut bundle.materials {
+            if mat.kind == MaterialKind::Eyelash {
+                mat.alpha_tex = Some("eyelash_alpha".to_owned());
+            }
+        }
+    }
+    if has_brow {
+        let (bw, bh) = (256_u32, 128_u32);
+        let mut alpha_buf = vec![0_u8; (bw * bh) as usize];
+        for y in 0..bh {
+            let v = (y as f32 + 0.5) / (bh as f32);
+            for x in 0..bw {
+                let u = (x as f32 + 0.5) / (bw as f32);
+                let edge_u = smoothstep(0.0, 0.12, u) * smoothstep(1.0, 0.85, u);
+                let edge_v = smoothstep(0.0, 0.24, v) * smoothstep(1.0, 0.74, v);
+                let fine = (u * 180.0 - v * 14.0).sin() * 0.5 + 0.5;
+                let wisps = smoothstep(0.24, 0.78, fine);
+                let alpha = edge_u * edge_v * (0.45 + 0.55 * wisps);
+                alpha_buf[(y * bw + x) as usize] = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        upsert_texture(
+            &mut bundle.textures,
+            TextureAsset {
+                id: "eyebrow_alpha".to_owned(),
+                atlas_region: AtlasRegionId::HeadFace,
+                width: bw,
+                height: bh,
+                channels: 1,
+                is_srgb: false,
+                data: alpha_buf,
+            },
+        );
+        for mat in &mut bundle.materials {
+            if mat.name.to_ascii_lowercase().contains("eyebrow") {
+                mat.alpha_tex = Some("eyebrow_alpha".to_owned());
             }
         }
     }

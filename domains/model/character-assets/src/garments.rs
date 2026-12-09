@@ -82,15 +82,14 @@ fn build_camisole_top(
         // Smooth curved bottom waist hem overlapping leggings waistband
         let y_bot = 0.985 - 0.015 * ang.cos() + 0.008 * (2.0 * ang).cos().max(0.0);
 
-        // Smooth wide rounded U-scoop neckline matching crop_front_torso.png:
-        // gentle wide bottom at center front (1.155), sweeping smoothly around outer cup up to
-        // strap attachment at outer lateral top (a_abs = 1.08 -> 1.294), dipping under arm (1.58 -> 1.216).
+        // Athletic curved scoop neckline matching overview_B.png:
+        // broad soft scoop across upper chest (center front 1.205 -> outer cup 1.298),
+        // dipping smoothly under arm (1.58 -> 1.216).
         let a_abs = ang.abs();
         let y_top = if a_abs <= 1.08 {
             let t = a_abs / 1.08;
-            // Flat-bottomed smooth U-curve (t^2.2) so center cleavage is a broad soft scoop, never a sharp V
             let s = t.powf(2.2) * (1.35 - 0.35 * t);
-            1.155 + (1.294 - 1.155) * s.clamp(0.0, 1.0)
+            1.205 + (1.298 - 1.205) * s.clamp(0.0, 1.0)
         } else if a_abs <= 1.58 {
             let t = (a_abs - 1.08) / (1.58 - 1.08);
             let s = t * t * (3.0 - 2.0 * t);
@@ -150,8 +149,8 @@ fn build_camisole_top(
         }
     }
 
-    // Simple clean single-bevel neckline piping at top edge (no inward waist fold).
-    add_neckline_binding_bevel(&mut cage, &grid_v[n_row - 1], n_col, 0.0020, 0.0020);
+    // Continuous folded neckline edge (no protruding detached double-wire lip).
+    let _ = &grid_v;
 
     let spec = SubMeshSpec {
         name: "camisole_top",
@@ -211,44 +210,6 @@ fn build_camisole_top(
     sub
 }
 
-fn add_neckline_binding_bevel(
-    cage: &mut CageBuilder,
-    edge_ring: &[usize],
-    n_col: usize,
-    out_thick: f64,
-    y_shift: f64,
-) {
-    let mut lip_out = Vec::with_capacity(n_col);
-    let mut uv_edge = Vec::with_capacity(n_col);
-    let mut uv_out = Vec::with_capacity(n_col);
-
-    for c in 0..n_col {
-        let p = cage.vertices[edge_ring[c]];
-        let r_xz = p.x.hypot(p.z).max(1e-6);
-        let nx = p.x / r_xz;
-        let nz = p.z / r_xz;
-        lip_out.push(cage.add_vertex([
-            p.x + nx * out_thick,
-            p.y + y_shift,
-            p.z + nz * out_thick,
-        ]));
-        let u_loc = (c as f32) / (n_col as f32);
-        uv_edge.push(cage.add_uv(to_f64_uv(
-            AtlasLayout::CAMISOLE_STRAPS_BINDING.map_uv(u_loc, 0.25),
-        )));
-        uv_out.push(cage.add_uv(to_f64_uv(
-            AtlasLayout::CAMISOLE_STRAPS_BINDING.map_uv(u_loc, 0.75),
-        )));
-    }
-
-    for c in 0..n_col {
-        let cn = (c + 1) % n_col;
-        cage.add_quad(
-            [edge_ring[c], edge_ring[cn], lip_out[cn], lip_out[c]],
-            [uv_edge[c], uv_edge[cn], uv_out[cn], uv_out[c]],
-        );
-    }
-}
 
 fn build_camisole_straps(
     rig: &AnatomicalRig,
@@ -470,13 +431,19 @@ fn build_leggings(
     let mut left_top: Vec<usize> = (1..=16).map(|i| bot[i]).collect();
     left_top.push(l_in2);
     left_top.push(l_in1);
+    let mut left_top_uv: Vec<usize> = (1..=16).map(|i| bot_uv[i]).collect();
+    left_top_uv.push(uv_l);
+    left_top_uv.push(uv_l);
 
     let mut right_top: Vec<usize> = (18..=33).map(|i| bot[i]).collect();
     right_top.push(r_in1);
     right_top.push(r_in2);
+    let mut right_top_uv: Vec<usize> = (18..=33).map(|i| bot_uv[i]).collect();
+    right_top_uv.push(uv_r);
+    right_top_uv.push(uv_r);
 
-    build_legging_leg(&mut cage, body_skin, torso_tris, &left_top, true);
-    build_legging_leg(&mut cage, body_skin, torso_tris, &right_top, false);
+    build_legging_leg(&mut cage, body_skin, torso_tris, &left_top, &left_top_uv, true);
+    build_legging_leg(&mut cage, body_skin, torso_tris, &right_top, &right_top_uv, false);
 
     let spec = SubMeshSpec {
         name: "leggings",
@@ -534,6 +501,7 @@ fn build_legging_leg(
     body_skin: &SubMesh,
     torso_tris: &[[u32; 3]],
     top_loop: &[usize],
+    top_uv: &[usize],
     is_left: bool,
 ) {
     let sign = if is_left { 1.0 } else { -1.0 };
@@ -558,9 +526,7 @@ fn build_legging_leg(
     };
 
     let mut prev_ring = top_loop.to_vec();
-    let mut prev_uv: Vec<usize> = (0..n)
-        .map(|k| cage.add_uv(to_f64_uv(chart.map_uv(k as f32 / n as f32, 0.94))))
-        .collect();
+    let mut prev_uv: Vec<usize> = top_uv.to_vec();
 
     for (si, &(y, cx, cz, rx, rz_f, rz_b)) in stations.iter().enumerate() {
         let v_loc = 0.90 * (1.0 - (si as f32 / (stations.len() - 1) as f32));
@@ -599,13 +565,13 @@ fn sample_smooth_camisole_surface(y: f64, theta: f64) -> [f64; 3] {
         let x0 = base[0];
         let mut z_boost = 0.0_f64;
         for sign in [1.0_f64, -1.0_f64] {
-            let dx = (x0 - sign * 0.088) / 0.092;
+            let dx = (x0 - sign * 0.080) / 0.092;
             let ry = if y >= 1.186 { 0.108 } else { 0.094 };
             let dy = (y - 1.186) / ry;
             let r2 = dx * dx + dy * dy;
             if r2 < 1.0 {
                 // Broad spherical cap matching body.rs rounded globe
-                z_boost = z_boost.max(0.136 * (1.0 - r2).powf(0.54));
+                z_boost = z_boost.max(0.096 * (1.0 - r2).powf(0.54));
             }
         }
         let z_final = base[2] + z_boost * cz.powf(0.35);

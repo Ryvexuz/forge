@@ -10,9 +10,9 @@ use sculpt::brush::SculptDab;
 use crate::mesh_ops::{finalize_submesh, CageBuilder, SculptRefinement, SubMeshSpec};
 use crate::skeleton_rig::{AnatomicalRig, SkinRegionHint};
 
-const EYE_L_CENTER: [f64; 3] = [0.0325, 1.605, 0.080];
-const EYE_R_CENTER: [f64; 3] = [-0.0325, 1.605, 0.080];
-const EYE_RADIUS: f64 = 0.012;
+const EYE_L_CENTER: [f64; 3] = [0.0325, 1.605, 0.0768];
+const EYE_R_CENTER: [f64; 3] = [-0.0325, 1.605, 0.0768];
+const EYE_RADIUS: f64 = 0.0115;
 
 fn to_f64_uv(uv: [f32; 2]) -> [f64; 2] {
     [f64::from(uv[0]), f64::from(uv[1])]
@@ -218,22 +218,22 @@ fn build_head_cage(
             laplacian_lambda: 0.16,
             dabs: vec![
                 SculptDab {
-                    x: 0.044,
-                    y: 1.580,
+                    x: 0.046,
+                    y: 1.582,
                     z: 0.070,
-                    radius: 0.032,
-                    strength: 0.0038,
+                    radius: 0.036,
+                    strength: 0.0044,
                     pressure: 1.0,
                     spacing: 0.1,
                     stabilizer: 0.0,
                     timestamp_us: 10,
                 },
                 SculptDab {
-                    x: -0.044,
-                    y: 1.580,
+                    x: -0.046,
+                    y: 1.582,
                     z: 0.070,
-                    radius: 0.032,
-                    strength: 0.0038,
+                    radius: 0.036,
+                    strength: 0.0044,
                     pressure: 1.0,
                     spacing: 0.1,
                     stabilizer: 0.0,
@@ -244,7 +244,7 @@ fn build_head_cage(
                     y: 1.546,
                     z: 0.094,
                     radius: 0.008,
-                    strength: -0.0018,
+                    strength: -0.0014,
                     pressure: 1.0,
                     spacing: 0.1,
                     stabilizer: 0.0,
@@ -254,8 +254,8 @@ fn build_head_cage(
                     x: 0.0068,
                     y: 1.558,
                     z: 0.095,
-                    radius: 0.0045,
-                    strength: -0.0022,
+                    radius: 0.0038,
+                    strength: -0.0010,
                     pressure: 1.0,
                     spacing: 0.1,
                     stabilizer: 0.0,
@@ -265,8 +265,8 @@ fn build_head_cage(
                     x: -0.0068,
                     y: 1.558,
                     z: 0.095,
-                    radius: 0.0045,
-                    strength: -0.0022,
+                    radius: 0.0038,
+                    strength: -0.0010,
                     pressure: 1.0,
                     spacing: 0.1,
                     stabilizer: 0.0,
@@ -377,23 +377,25 @@ fn build_eyelid_socket(cage: &mut CageBuilder, rim: &[usize], eye_center: [f64; 
         })
         .collect();
 
-    // Balanced almond palpebral fissure cleanly framing r_iris = 0.0062 m
-    let scales = [(0.90, 0.64, 0.0028), (0.84, 0.50, -0.0010)];
+    // Balanced almond palpebral fissure hugging eyeball cleanly (strictly outside sunken eyeball)
+    let scales = [(0.88, 0.54, 0.0052), (0.82, 0.42, 0.0042)];
     for &(sx, sy, dz) in &scales {
         let mut cur = Vec::with_capacity(8);
         let mut cur_uv = Vec::with_capacity(8);
         for k in 0..8 {
             let ang = (k as f64) * 2.0 * PI / 8.0 + PI * 1.125;
-            let dx = ang.cos() * 0.0155 * sx;
-            let dy = ang.sin() * 0.0095 * sy;
+            let dx = ang.cos() * 0.0144 * sx;
+            let s_y = ang.sin();
+            let y_mul = if s_y < 0.0 { 0.0056 } else { 0.0084 };
+            let dy = s_y * y_mul * sy;
             let px = eye_center[0] + dx;
             let py = eye_center[1] + dy;
             let r2 = dx * dx + dy * dy;
-            let z_ball = eye_center[2]
+            let z_ball = 0.080
                 + (EYE_RADIUS * EYE_RADIUS - r2.min(EYE_RADIUS * EYE_RADIUS * 0.9))
                     .max(0.0)
                     .sqrt();
-            let pz = z_ball + dz;
+            let pz = (z_ball + dz).max(0.0835);
             let pt = [px, py, pz];
             cur.push(cage.add_vertex(pt));
             cur_uv.push(cage.add_uv(head_face_uv(pt)));
@@ -486,8 +488,8 @@ fn build_lips_submesh(
 
     let mouth_center = [0.0, 1.533, 0.095];
     let ring_specs: [(f64, f64, f64, f64); 4] = [
-        (0.70, 0.0058, 0.0032, 0.0046), // outer vermilion crest (compact & pillowy)
-        (0.54, 0.0020, 0.0006, 0.00035), // gently touching inner lip line
+        (0.76, 0.0014, 0.0018, 0.0036), // flush vermilion crest blending seamlessly into face
+        (0.56, 0.0008, 0.0005, 0.00035), // gently touching inner lip line
         (0.38, -0.0045, 0.0, 0.0002),   // tight parting shadow
         (0.26, -0.0100, 0.0, 0.0001),   // closed inner seam
     ];
@@ -806,37 +808,81 @@ fn build_single_eye(
 fn build_eyelashes_submesh(rig: &AnatomicalRig, material_id: u32) -> SubMesh {
     let mut cage = CageBuilder::new();
     for &(center, sign) in &[(EYE_L_CENTER, 1.0_f64), (EYE_R_CENTER, -1.0_f64)] {
-        for i in 0..36 {
-            let t = (i as f64 + 0.5) / 36.0;
-            let angle = PI * (0.12 + 0.76 * t);
-            let x_local = -sign * angle.cos() * 0.0135;
-            let y_local = angle.sin() * 0.0052;
-            let base = [
-                center[0] + x_local,
-                center[1] + y_local + 0.0005,
-                center[2] + 0.0110 - 0.0022 * (t - 0.5).powi(2),
-            ];
-            let len = 0.0038 + 0.0035 * t.powf(0.8);
-            let tip_dir = [
-                sign * (0.15 + 0.55 * t),
-                0.75 + 0.25 * t,
-                0.65 - 0.20 * t,
-            ];
-            add_lash_tuft(&mut cage, base, tip_dir, len, 0.00038);
-        }
-        for i in 0..22 {
-            let t = (i as f64 + 0.5) / 22.0;
-            let angle = PI * (0.15 + 0.70 * t);
-            let x_local = -sign * angle.cos() * 0.0130;
-            let y_local = -angle.sin() * 0.0044;
+        // Curved alpha-cutout upper eyelash fan strip hugging upper eyelid margin
+        let n_seg = 24_usize;
+        let mut root_uvs = Vec::with_capacity(n_seg);
+        let mut tip_uvs = Vec::with_capacity(n_seg);
+        let mut root_vs = Vec::with_capacity(n_seg);
+        let mut tip_vs = Vec::with_capacity(n_seg);
+        for i in 0..n_seg {
+            let t = (i as f64) / ((n_seg - 1) as f64);
+            let angle = PI * (0.10 + 0.80 * t);
+            let x_local = -sign * angle.cos() * 0.0132;
+            let y_local = angle.sin() * 0.0046 + 0.0005;
+            let z_local = 0.0138 - 0.0020 * (t - 0.5).powi(2);
             let base = [
                 center[0] + x_local,
                 center[1] + y_local,
-                center[2] + 0.0108 - 0.0020 * (t - 0.5).powi(2),
+                center[2] + z_local,
             ];
-            let len = 0.0022 + 0.0014 * (t * (1.0 - t) * 4.0);
-            let tip_dir = [sign * 0.20 * t, -0.65, 0.72];
-            add_lash_tuft(&mut cage, base, tip_dir, len, 0.00030);
+            let lash_len = 0.0026 + 0.0030 * t.powf(0.75) * (1.0 - 0.25 * (t - 0.72).powi(2));
+            let dir = [
+                sign * (0.12 + 0.45 * t),
+                0.70 + 0.24 * t,
+                0.68 - 0.16 * t,
+            ];
+            let d_len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-6);
+            let tip = [
+                base[0] + dir[0] / d_len * lash_len,
+                base[1] + dir[1] / d_len * lash_len,
+                base[2] + dir[2] / d_len * lash_len,
+            ];
+            root_vs.push(cage.add_vertex(base));
+            tip_vs.push(cage.add_vertex(tip));
+            root_uvs.push(cage.add_uv([t, 0.02]));
+            tip_uvs.push(cage.add_uv([t, 0.98]));
+        }
+        for i in 0..(n_seg - 1) {
+            cage.add_quad(
+                [root_vs[i], root_vs[i + 1], tip_vs[i + 1], tip_vs[i]],
+                [root_uvs[i], root_uvs[i + 1], tip_uvs[i + 1], tip_uvs[i]],
+            );
+        }
+
+        // Subtle curved lower eyelash ribbon strip hugging lower lid margin
+        let mut l_root_vs = Vec::with_capacity(n_seg);
+        let mut l_tip_vs = Vec::with_capacity(n_seg);
+        let mut l_root_uvs = Vec::with_capacity(n_seg);
+        let mut l_tip_uvs = Vec::with_capacity(n_seg);
+        for i in 0..n_seg {
+            let t = (i as f64) / ((n_seg - 1) as f64);
+            let angle = PI * (0.16 + 0.68 * t);
+            let x_local = -sign * angle.cos() * 0.0124;
+            let y_local = -angle.sin() * 0.0032;
+            let z_local = 0.0136 - 0.0018 * (t - 0.5).powi(2);
+            let base = [
+                center[0] + x_local,
+                center[1] + y_local,
+                center[2] + z_local,
+            ];
+            let lash_len = 0.0014 + 0.0010 * (t * (1.0 - t) * 4.0);
+            let dir = [sign * 0.18 * t, -0.60, 0.78];
+            let d_len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-6);
+            let tip = [
+                base[0] + dir[0] / d_len * lash_len,
+                base[1] + dir[1] / d_len * lash_len,
+                base[2] + dir[2] / d_len * lash_len,
+            ];
+            l_root_vs.push(cage.add_vertex(base));
+            l_tip_vs.push(cage.add_vertex(tip));
+            l_root_uvs.push(cage.add_uv([t, 0.02]));
+            l_tip_uvs.push(cage.add_uv([t, 0.65]));
+        }
+        for i in 0..(n_seg - 1) {
+            cage.add_quad(
+                [l_root_vs[i], l_root_vs[i + 1], l_tip_vs[i + 1], l_tip_vs[i]],
+                [l_root_uvs[i], l_root_uvs[i + 1], l_tip_uvs[i + 1], l_tip_uvs[i]],
+            );
         }
     }
 
@@ -862,16 +908,29 @@ fn build_eyelashes_submesh(rig: &AnatomicalRig, material_id: u32) -> SubMesh {
 fn build_eyebrows_submesh(rig: &AnatomicalRig, material_id: u32) -> SubMesh {
     let mut cage = CageBuilder::new();
     for &sign in &[1.0_f64, -1.0_f64] {
-        for i in 0..48 {
-            let t = (i as f64) / 47.0;
-            let bx = sign * (0.014 + 0.036 * t);
-            let arch = (t * PI * 0.85).sin() * 0.0052 - 0.003 * t * t;
-            let by = 1.622 + arch;
-            let bz = 0.087 - 0.016 * t * t;
-            let row_off = ((i % 3) as f64 - 1.0) * 0.0012;
-            let base = [bx, by + row_off, bz];
-            let dir = [sign * (0.55 + 0.35 * t), 0.35 - 0.55 * t, -0.15];
-            add_lash_tuft(&mut cage, base, dir, 0.0062, 0.00055);
+        // Curved feathered eyebrow card hugging brow ridge contour
+        let n_seg = 20_usize;
+        let mut bot_vs = Vec::with_capacity(n_seg);
+        let mut top_vs = Vec::with_capacity(n_seg);
+        let mut bot_uvs = Vec::with_capacity(n_seg);
+        let mut top_uvs = Vec::with_capacity(n_seg);
+        for i in 0..n_seg {
+            let t = (i as f64) / ((n_seg - 1) as f64);
+            let bx = sign * (0.013 + 0.036 * t);
+            let arch = (t * PI * 0.85).sin() * 0.0046 - 0.0026 * t * t;
+            let by = 1.621 + arch;
+            let bz = 0.0875 - 0.016 * t * t;
+            let half_h = 0.0034 * (1.0 - 0.55 * t * t);
+            bot_vs.push(cage.add_vertex([bx, by - half_h, bz]));
+            top_vs.push(cage.add_vertex([bx, by + half_h, bz - 0.0005]));
+            bot_uvs.push(cage.add_uv([t, 0.02]));
+            top_uvs.push(cage.add_uv([t, 0.98]));
+        }
+        for i in 0..(n_seg - 1) {
+            cage.add_quad(
+                [bot_vs[i], bot_vs[i + 1], top_vs[i + 1], top_vs[i]],
+                [bot_uvs[i], bot_uvs[i + 1], top_uvs[i + 1], top_uvs[i]],
+            );
         }
     }
 
@@ -1031,7 +1090,7 @@ fn build_hair_braid_and_locks(
 ) -> SubMesh {
     let mut cage = CageBuilder::new();
 
-    // 1. Crown-to-temple swoop locks framing sides of face (outside eyes/nose/lips!)
+    // 1. Delicate temple wisps tucked flush against hairline (real strands provide volume)
     for &sign in &[1.0_f64, -1.0_f64] {
         for layer in 0..2 {
             let l_f = layer as f64;
@@ -1039,9 +1098,9 @@ fn build_hair_braid_and_locks(
             let mut centers = Vec::with_capacity(n_seg);
             for k in 0..n_seg {
                 let t = (k as f64) / ((n_seg - 1) as f64);
-                let px = sign * (0.010 + 0.064 * t.powf(0.42) + l_f * 0.005);
-                let py = 1.708 - 0.255 * t.powf(1.06) - l_f * 0.004;
-                let pz = (0.058 - l_f * 0.022) * (1.0 - t) - 0.036 * t + (t * PI).sin() * 0.022;
+                let px = sign * (0.010 + 0.062 * t.powf(0.45) + l_f * 0.003);
+                let py = 1.706 - 0.145 * t.powf(1.06) - l_f * 0.004;
+                let pz = (0.056 - l_f * 0.018) * (1.0 - t) - 0.020 * t + (t * PI).sin() * 0.014;
                 let px_safe = if py < 1.645 && px.abs() < 0.062 {
                     sign * 0.062
                 } else {
@@ -1052,8 +1111,8 @@ fn build_hair_braid_and_locks(
             add_ribbon_tube(
                 &mut cage,
                 &centers,
-                0.014 - l_f * 0.002,
-                0.0032,
+                0.0038 - l_f * 0.0008,
+                0.0016,
                 [sign * 0.70, 0.15, 0.70],
                 0.10 + l_f * 0.12,
             );
@@ -1065,7 +1124,7 @@ fn build_hair_braid_and_locks(
         let side = if side_idx == 0 { 1.0_f64 } else { -1.0_f64 };
         for plait in 0..3 {
             let phase0 = (plait as f64) * 2.0 * PI / 3.0;
-            let n_seg = 18_usize;
+            let n_seg = 28_usize;
             let mut centers = Vec::with_capacity(n_seg);
             for k in 0..n_seg {
                 let t = (k as f64) / ((n_seg - 1) as f64);
@@ -1077,60 +1136,23 @@ fn build_hair_braid_and_locks(
                 let rz_k = if cz >= 0.0 { rz_f } else { rz_b };
 
                 let weave_freq = 4.0 * 2.0 * PI;
-                let w_rad = (weave_freq * t + phase0).cos() * 0.0035;
-                let w_vert = (weave_freq * t + phase0).sin() * 0.0045;
+                let w_rad = (weave_freq * t + phase0).cos() * 0.0020;
+                let w_vert = (weave_freq * t + phase0).sin() * 0.0026;
                 centers.push([
-                    sx * (rx_k + 0.0075 + w_rad),
+                    sx * (rx_k + 0.0048 + w_rad),
                     cy + w_vert,
-                    cz * (rz_k + 0.0075 + w_rad),
+                    cz * (rz_k + 0.0048 + w_rad),
                 ]);
             }
             add_ribbon_tube(
                 &mut cage,
                 &centers,
-                0.0048,
-                0.0038,
+                0.0034,
+                0.0026,
                 [0.0, 1.0, 0.0],
                 0.35 + (plait as f64) * 0.12,
             );
         }
-    }
-
-    // 3. Layered back/side S-wave cascade lock ribbons (theta = 1.92 .. 2*PI - 1.92, y = 1.63 -> 1.29)
-    let n_locks = 18_usize;
-    for li in 0..n_locks {
-        let frac = (li as f64) / ((n_locks - 1) as f64);
-        let theta0 = 1.96 + frac * (2.0 * PI - 3.92);
-        let layer = (li % 2) as f64;
-        let phase = (li as f64) * 1.15;
-        let len = 0.28 + 0.04 * (frac * PI).sin() - layer * 0.02;
-        let y0 = 1.622 - layer * 0.012;
-        let (rx_k, _, rz_b) = head_skull_radii_at_y(y0);
-        let rx = rx_k + 0.008 + layer * 0.004;
-        let rz = rz_b + 0.008 + layer * 0.004;
-
-        let n_seg = 12_usize;
-        let mut centers = Vec::with_capacity(n_seg);
-        for k in 0..n_seg {
-            let t = (k as f64) / ((n_seg - 1) as f64);
-            let sw = (t * 2.6 * PI + phase).sin() * 0.009 * t;
-            let flare = 1.0 + 0.18 * t + layer * 0.04 * t;
-            let px = theta0.sin() * rx * flare + sw;
-            let py = y0 - len * t;
-            let mut pz = theta0.cos() * rz * (1.0 + 0.15 * t) + (t * 2.6 * PI + phase).cos() * 0.004 * t;
-            if py < 1.46 && pz > -0.105 {
-                pz = -0.105 - 0.005 * layer;
-            }
-            centers.push([px, py, pz]);
-        }
-        add_ribbon_tube(
-            &mut cage,
-            &centers,
-            0.016,
-            0.0032,
-            [theta0.sin(), 0.0, theta0.cos()],
-            0.08 + frac * 0.84,
-        );
     }
 
     finalize_submesh(
@@ -1243,39 +1265,3 @@ fn cross3_norm(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     }
 }
 
-fn add_lash_tuft(
-    cage: &mut CageBuilder,
-    base: [f64; 3],
-    dir: [f64; 3],
-    len: f64,
-    half_width: f64,
-) {
-    let dl = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
-        .sqrt()
-        .max(1e-9);
-    let d = [dir[0] / dl, dir[1] / dl, dir[2] / dl];
-    let mid = [
-        base[0] + d[0] * len * 0.55,
-        base[1] + d[1] * len * 0.55,
-        base[2] + d[2] * len * 0.55,
-    ];
-    let tip = [
-        base[0] + d[0] * len,
-        base[1] + d[1] * len + len * 0.18,
-        base[2] + d[2] * len,
-    ];
-    let v0 = cage.add_vertex([base[0] - half_width, base[1], base[2]]);
-    let v1 = cage.add_vertex([base[0] + half_width, base[1], base[2]]);
-    let v2 = cage.add_vertex([mid[0] + half_width * 0.55, mid[1], mid[2]]);
-    let v3 = cage.add_vertex([mid[0] - half_width * 0.55, mid[1], mid[2]]);
-    let v4 = cage.add_vertex(tip);
-
-    let u0 = cage.add_uv([0.24, 0.56]);
-    let u1 = cage.add_uv([0.245, 0.56]);
-    let u2 = cage.add_uv([0.245, 0.565]);
-    let u3 = cage.add_uv([0.24, 0.565]);
-    let u4 = cage.add_uv([0.242, 0.57]);
-
-    cage.add_quad([v0, v1, v2, v3], [u0, u1, u2, u3]);
-    cage.add_tri([v3, v2, v4], [u3, u2, u4]);
-}

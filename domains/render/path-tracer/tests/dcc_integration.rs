@@ -2,6 +2,8 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::PathBuf;
 
+use gpu::compute_rt::RayTracingBackend;
+use gpu::ray_query::RayQueryInput;
 use mediaio::exr::decode_exr;
 use mediaio::limits::DecodeLimits;
 use mediaio::png::decode_png;
@@ -332,6 +334,7 @@ def Xform "World"
         exposure_scale: 1.0,
         backend: RenderBackend::Gpu,
         color_pipeline: ColorPipeline::OcioAces2,
+        ..RtJobParams::default()
     };
     let gpu_a = prepared.render(&gpu_params).expect("GPU render A");
     let gpu_b = prepared.render(&gpu_params).expect("GPU render B");
@@ -379,6 +382,166 @@ def Xform "World"
     // Also verify OCIO context initializes cleanly directly
     let aces_ctx = Aces2ColorContext::new(33).expect("init Aces2ColorContext");
     assert_eq!(aces_ctx.gpu_lut.size, 33);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave2_denoiser_aovs_ray_query_and_rt_backend_parity() {
+    let dir = temp_dir("wave2_rt_denoise");
+    let usda_path = dir.join("cornell_wave2.usda");
+    let usd_text = r#"#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1.0
+    defaultPrim = "World"
+)
+
+def Xform "World" {
+    def Camera "MainCam" {
+        float focalLength = 35.0
+        float horizontalAperture = 36.0
+        double3 xformOp:translate = (0.0, 1.0, 3.6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def RectLight "CeilingKey" {
+        color3f inputs:color = (1.0, 0.96, 0.90)
+        float inputs:intensity = 10.0
+        float inputs:width = 1.2
+        float inputs:height = 1.2
+        double3 xformOp:translate = (0.0, 2.15, 0.0)
+        float3 xformOp:rotateXYZ = (90.0, 0.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Scope "Looks" {
+        def Material "MatRed" {
+            token outputs:surface.connect = </World/Looks/MatRed/Pbr.outputs:surface>
+            def Shader "Pbr" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.72, 0.14, 0.12)
+                float inputs:roughness = 0.55
+            }
+        }
+        def Material "MatWhite" {
+            token outputs:surface.connect = </World/Looks/MatWhite/Pbr.outputs:surface>
+            def Shader "Pbr" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor = (0.78, 0.78, 0.76)
+                float inputs:roughness = 0.75
+            }
+        }
+    }
+
+    def Mesh "Floor" {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-1.4, 0, -1.4), (1.4, 0, -1.4), (1.4, 0, 1.4), (-1.4, 0, 1.4)]
+        rel material:binding = </World/Looks/MatWhite>
+    }
+
+    def Mesh "Box" {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [
+            0, 1, 2, 3,
+            4, 7, 6, 5,
+            0, 4, 5, 1,
+            1, 5, 6, 2,
+            2, 6, 7, 3,
+            3, 7, 4, 0
+        ]
+        point3f[] points = [
+            (-0.5, 0.0, -0.5), (0.5, 0.0, -0.5), (0.5, 0.0, 0.5), (-0.5, 0.0, 0.5),
+            (-0.5, 1.0, -0.5), (0.5, 1.0, -0.5), (0.5, 1.0, 0.5), (-0.5, 1.0, 0.5)
+        ]
+        rel material:binding = </World/Looks/MatRed>
+    }
+}
+"#;
+    fs::write(&usda_path, usd_text).expect("write usda");
+
+    let mut prepared = PreparedRtScene::load_usd(&usda_path, &UsdLoadOptions::default())
+        .expect("load USD");
+    prepared.camera.eye = Vec3::new(0.0, 1.0, 3.6);
+    prepared.camera.look_at = Vec3::new(0.0, 0.55, 0.0);
+
+    let auto_denoised = prepared
+        .render(&RtJobParams {
+            width: 96,
+            height: 64,
+            spp: 4,
+            max_bounces: 4,
+            seed: 42,
+            exposure_scale: 1.0,
+            backend: RenderBackend::Gpu,
+            rt_backend: RayTracingBackend::Auto,
+            color_pipeline: ColorPipeline::OcioAces2,
+            denoise: true,
+            output_aovs: true,
+            ..RtJobParams::default()
+        })
+        .expect("Auto denoised render");
+    assert!(auto_denoised.denoised);
+    assert!(auto_denoised.denoise_ms >= 0.0);
+    assert!(auto_denoised.albedo_aov.is_some());
+    assert!(auto_denoised.normal_aov.is_some());
+    assert!(auto_denoised.noisy_hdr_rgba32f.is_some());
+    assert!(auto_denoised.accel_stats.bvh_build_ms >= 0.0);
+
+    let bvh_denoised = prepared
+        .render(&RtJobParams {
+            width: 96,
+            height: 64,
+            spp: 4,
+            max_bounces: 4,
+            seed: 42,
+            exposure_scale: 1.0,
+            backend: RenderBackend::Gpu,
+            rt_backend: RayTracingBackend::ComputeBvh,
+            color_pipeline: ColorPipeline::OcioAces2,
+            denoise: true,
+            output_aovs: true,
+            ..RtJobParams::default()
+        })
+        .expect("ComputeBvh denoised render");
+
+    let (psnr_db, _rmse) = compare_display_rgba8(
+        96,
+        64,
+        &auto_denoised.display_rgba8,
+        &bvh_denoised.display_rgba8,
+    )
+    .expect("Auto vs ComputeBvh PSNR");
+    assert!(
+        psnr_db > 30.0,
+        "Auto ({:?}) vs ComputeBvh PSNR too low: {psnr_db:.2} dB",
+        auto_denoised.active_rt_backend
+    );
+
+    let mut rq = prepared
+        .ray_query_service(RayTracingBackend::Auto)
+        .expect("RayQueryService");
+    let rays = [
+        RayQueryInput {
+            origin: [0.0, 0.5, 2.0],
+            t_min: 1e-4,
+            dir: [0.0, 0.0, -1.0],
+            t_max: 100.0,
+        },
+        RayQueryInput {
+            origin: [0.0, 5.0, 2.0],
+            t_min: 1e-4,
+            dir: [0.0, 1.0, 0.0],
+            t_max: 100.0,
+        },
+    ];
+    let hits = rq.batch_closest_hit(&rays).expect("batch_closest_hit");
+    assert_eq!(hits.results.len(), 2);
+    assert_eq!(hits.results[0].hit, 1, "center ray must hit box");
+    assert_eq!(hits.results[1].hit, 0, "upward sky ray must miss");
+    let any = rq.batch_any_hit(&rays).expect("batch_any_hit");
+    assert_eq!(any.results, vec![1, 0]);
 
     let _ = fs::remove_dir_all(&dir);
 }
