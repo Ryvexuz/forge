@@ -371,7 +371,7 @@ url = "https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x64
 sha256 = "f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f"
 rel_dir = "shared/native/oidn-2.5.1"
 strip_prefix = "oidn-2.5.1.x64.windows"
-license_files = ["LICENSE.txt"]
+license_files = ["doc/LICENSE.txt", "doc/third-party-programs.txt"]
 required_paths = [
     "bin/OpenImageDenoise.dll",
     "bin/OpenImageDenoise_core.dll",
