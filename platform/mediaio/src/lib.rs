@@ -3,6 +3,8 @@
 
 pub mod audio;
 pub mod capi;
+pub mod denoise;
+pub mod enhance;
 pub mod exr;
 pub mod ffmpeg_native;
 pub mod h264;
@@ -12,6 +14,9 @@ pub mod limits;
 pub mod pattern;
 pub mod play;
 pub mod png;
+pub mod tiled;
+pub mod upscale;
 pub mod video;
+pub mod visual_eval;
 pub mod wav;
 pub mod yuv;

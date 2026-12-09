@@ -1,0 +1,1224 @@
+//! Shared feature-guided HDR denoiser and dynamic Intel Open Image Denoise (OIDN) loader (Section 9).
+//!
+//! Provides:
+//! - [`ImageDenoiser`] trait operating on linear HDR `RGBA32F` beauty images with optional
+//!   albedo + normal AOVs and temporal variance / history buffers.
+//! - [`JointATrousDenoiser`]: pure-Rust multi-pass feature-guided Joint À-Trous + temporal
+//!   variance-guided denoiser preserving sharp albedo textures, normal creases, and fine strands.
+//! - [`OidnDenoiser`]: dynamic C-ABI loader over `foundation::dynlib::DynLib` for Apache-2.0
+//!   Intel Open Image Denoise (`v2.5.1` verified manifest in [`OIDN_VERIFIED_MANIFEST`]).
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use foundation::dynlib::DynLib;
+use foundation::jobs::ThreadPool;
+use foundation::native::NativeLocator;
+
+/// Verified upstream `RenderKit/oidn` release metadata (Apache-2.0, zero GPL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OidnManifestInfo {
+    pub version: &'static str,
+    pub license: &'static str,
+    pub url: &'static str,
+    pub sha256: &'static str,
+    pub compressed_bytes: u64,
+    pub extracted_bytes: u64,
+    pub notes: &'static str,
+}
+
+/// Verified metadata for `RenderKit/oidn` v2.5.1 Windows x64 binary bundle.
+///
+/// Weights for CPU and CUDA/HIP/SYCL are embedded directly inside `OpenImageDenoise_core.dll`
+/// (~50.6 MB). Compressed archive is 54.00 MB (< 150 MB), extracted tree is 79.26 MB (34 files),
+/// Apache-2.0 with permissive third-party notices (oneTBB Apache-2.0, CUTLASS BSD-3-Clause,
+/// PyTorch BSD-3-Clause, pytorch-msssim MIT, Catch2 BSL-1.0, LLVM Apache-2.0-with-LLVM-exception).
+pub const OIDN_VERIFIED_MANIFEST: OidnManifestInfo = OidnManifestInfo {
+    version: "2.5.1",
+    license: "Apache-2.0",
+    url: "https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x64.windows.zip",
+    sha256: "F11F91BC072A5E3A564515724CB72AB8FCFBC445C84A84C197FF9B16CC01396F",
+    compressed_bytes: 56_619_412,
+    extracted_bytes: 83_107_719,
+    notes: "Includes OpenImageDenoise_core.dll (embedded weights) + CPU, CUDA, HIP, SYCL devices",
+};
+
+/// Errors produced by image denoising backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenoiseError {
+    InvalidInput(String),
+    MissingDirectory { path: PathBuf, reason: String },
+    LibraryLoad { path: PathBuf, detail: String },
+    MissingSymbol { symbol: &'static str, detail: String },
+    BackendFailure { code: i32, detail: String },
+}
+
+impl fmt::Display for DenoiseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "denoise invalid input: {msg}"),
+            Self::MissingDirectory { path, reason } => {
+                write!(f, "OIDN directory missing/invalid at {}: {reason}", path.display())
+            }
+            Self::LibraryLoad { path, detail } => {
+                write!(f, "failed to load OIDN library at {}: {detail}", path.display())
+            }
+            Self::MissingSymbol { symbol, detail } => {
+                write!(f, "missing OIDN symbol `{symbol}`: {detail}")
+            }
+            Self::BackendFailure { code, detail } => {
+                write!(f, "denoiser backend error ({code}): {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DenoiseError {}
+
+/// Stride-aware view over an auxiliary AOV buffer (`RGB32F` or `RGBA32F`).
+#[derive(Debug, Clone, Copy)]
+pub struct AovBuffer<'a> {
+    pub data: &'a [f32],
+    /// Number of `f32` elements per pixel (`3` for RGB32F, `4` for RGBA32F).
+    pub channels: usize,
+}
+
+impl<'a> AovBuffer<'a> {
+    /// Wraps a tightly packed `RGB32F` AOV slice (`width * height * 3`).
+    #[must_use]
+    pub const fn rgb32f(data: &'a [f32]) -> Self {
+        Self { data, channels: 3 }
+    }
+
+    /// Wraps a tightly packed `RGBA32F` AOV slice (`width * height * 4`).
+    #[must_use]
+    pub const fn rgba32f(data: &'a [f32]) -> Self {
+        Self { data, channels: 4 }
+    }
+
+    #[inline]
+    fn read_rgb(&self, pixel_idx: usize) -> [f32; 3] {
+        let base = pixel_idx * self.channels;
+        [self.data[base], self.data[base + 1], self.data[base + 2]]
+    }
+
+    fn validate(&self, label: &str, pixels: usize) -> Result<(), DenoiseError> {
+        if self.channels != 3 && self.channels != 4 {
+            return Err(DenoiseError::InvalidInput(format!(
+                "{label} AOV must have 3 or 4 channels, got {}",
+                self.channels
+            )));
+        }
+        let expected = pixels
+            .checked_mul(self.channels)
+            .ok_or_else(|| DenoiseError::InvalidInput(format!("{label} AOV length overflow")))?;
+        if self.data.len() != expected {
+            return Err(DenoiseError::InvalidInput(format!(
+                "{label} AOV len {} != expected {expected}",
+                self.data.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Input buffers passed to an [`ImageDenoiser`].
+#[derive(Debug, Clone, Copy)]
+pub struct DenoiseInput<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Linear HDR `RGBA32F` beauty buffer (`width * height * 4` floats).
+    pub beauty_rgba32f: &'a [f32],
+    /// Optional linear albedo AOV (`RGB32F` or `RGBA32F`).
+    pub albedo: Option<AovBuffer<'a>>,
+    /// Optional unit normal AOV (`RGB32F` or `RGBA32F`).
+    pub normal: Option<AovBuffer<'a>>,
+    /// Optional per-pixel scalar variance estimate (`width * height` floats).
+    pub temporal_variance: Option<&'a [f32]>,
+    /// Optional previous-frame denoised `RGBA32F` buffer for temporal accumulation.
+    pub prev_denoised_rgba32f: Option<&'a [f32]>,
+}
+
+impl<'a> DenoiseInput<'a> {
+    /// Creates a minimal `DenoiseInput` with no auxiliary buffers.
+    #[must_use]
+    pub const fn beauty_only(width: u32, height: u32, beauty_rgba32f: &'a [f32]) -> Self {
+        Self {
+            width,
+            height,
+            beauty_rgba32f,
+            albedo: None,
+            normal: None,
+            temporal_variance: None,
+            prev_denoised_rgba32f: None,
+        }
+    }
+
+    /// Validates all buffer dimensions and lengths before processing.
+    pub fn validate(&self) -> Result<usize, DenoiseError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(DenoiseError::InvalidInput(
+                "denoiser image dimensions must be > 0".into(),
+            ));
+        }
+        let pixels = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| DenoiseError::InvalidInput("pixel count overflow".into()))?;
+        let rgba_len = pixels
+            .checked_mul(4)
+            .ok_or_else(|| DenoiseError::InvalidInput("RGBA buffer length overflow".into()))?;
+        if self.beauty_rgba32f.len() != rgba_len {
+            return Err(DenoiseError::InvalidInput(format!(
+                "beauty_rgba32f len {} != expected {rgba_len}",
+                self.beauty_rgba32f.len()
+            )));
+        }
+        if let Some(alb) = &self.albedo {
+            alb.validate("albedo", pixels)?;
+        }
+        if let Some(nrm) = &self.normal {
+            nrm.validate("normal", pixels)?;
+        }
+        if let Some(var) = self.temporal_variance
+            && var.len() != pixels
+        {
+            return Err(DenoiseError::InvalidInput(format!(
+                "temporal_variance len {} != expected {pixels}",
+                var.len()
+            )));
+        }
+        if let Some(prev) = self.prev_denoised_rgba32f
+            && prev.len() != rgba_len
+        {
+            return Err(DenoiseError::InvalidInput(format!(
+                "prev_denoised_rgba32f len {} != expected {rgba_len}",
+                prev.len()
+            )));
+        }
+        Ok(pixels)
+    }
+}
+
+/// Output produced by [`ImageDenoiser::denoise`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DenoiseOutput {
+    pub width: u32,
+    pub height: u32,
+    /// Denoised linear HDR `RGBA32F` buffer (`width * height * 4` floats).
+    pub rgba32f: Vec<f32>,
+    /// Updated per-pixel variance buffer (`width * height` floats) suitable for next frame.
+    pub variance: Vec<f32>,
+}
+
+/// Common trait implemented by all pure-Rust and native HDR denoisers.
+pub trait ImageDenoiser: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn denoise(&self, input: &DenoiseInput<'_>) -> Result<DenoiseOutput, DenoiseError>;
+}
+
+// ============================================================================
+// Pure-Rust Feature-Guided Joint À-Trous + Temporal Variance-Guided Denoiser
+// ============================================================================
+
+/// Configuration parameters for [`JointATrousDenoiser`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointATrousConfig {
+    /// Number of À-Trous wavelet passes (`1..=6`, default `5`, step sizes `1, 2, 4, 8, 16`).
+    pub iterations: usize,
+    /// Luminance / color edge-stopping sensitivity (`phi_color`, default `2.8`).
+    pub phi_color: f32,
+    /// Albedo edge-stopping sensitivity (`phi_albedo`, default `0.08`). Smaller preserves sharper textures.
+    pub phi_albedo: f32,
+    /// Normal cosine power (`phi_normal`, default `96.0`). Higher preserves sharper normal edges.
+    pub phi_normal: f32,
+    /// Temporal history minimum blend factor (`alpha_min`, default `0.15`) when history is provided.
+    pub temporal_alpha_min: f32,
+    /// Enable 3x3 feature-aware firefly spike clamping before wavelet filtering.
+    pub suppress_fireflies: bool,
+    /// Enable irradiance demodulation by albedo on diffuse energy before filtering.
+    pub demodulate_albedo: bool,
+}
+
+impl Default for JointATrousConfig {
+    fn default() -> Self {
+        Self {
+            iterations: 5,
+            phi_color: 2.8,
+            phi_albedo: 0.08,
+            phi_normal: 96.0,
+            temporal_alpha_min: 0.15,
+            suppress_fireflies: true,
+            demodulate_albedo: false,
+        }
+    }
+}
+
+/// Pure-Rust multi-threaded Feature-Guided Joint À-Trous + Temporal Variance-Guided Denoiser.
+///
+/// Combines variance-guided temporal clamping/accumulation, 3x3 feature-aware firefly
+/// suppression, and a 5-level $B_3$-spline À-Trous wavelet filter with joint luminance,
+/// albedo, and normal edge-stopping weights.
+#[derive(Debug, Clone)]
+pub struct JointATrousDenoiser {
+    pub config: JointATrousConfig,
+}
+
+impl Default for JointATrousDenoiser {
+    fn default() -> Self {
+        Self::new(JointATrousConfig::default())
+    }
+}
+
+impl JointATrousDenoiser {
+    #[must_use]
+    pub const fn new(config: JointATrousConfig) -> Self {
+        Self { config }
+    }
+}
+
+#[inline]
+fn luma_hdr(rgb: [f32; 3]) -> f32 {
+    (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0)
+}
+
+#[inline]
+fn safe_finite_rgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    [
+        if r.is_finite() { r.max(0.0) } else { 0.0 },
+        if g.is_finite() { g.max(0.0) } else { 0.0 },
+        if b.is_finite() { b.max(0.0) } else { 0.0 },
+    ]
+}
+
+fn precompute_normals(input: &DenoiseInput<'_>, pixels: usize) -> Option<Vec<[f32; 3]>> {
+    input.normal.map(|nrm| {
+        let mut out = Vec::with_capacity(pixels);
+        for i in 0..pixels {
+            let v = nrm.read_rgb(i);
+            let len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if len2 > 1e-12 && len2.is_finite() {
+                let inv = len2.sqrt().recip();
+                out.push([v[0] * inv, v[1] * inv, v[2] * inv]);
+            } else {
+                out.push([0.0, 0.0, 0.0]);
+            }
+        }
+        out
+    })
+}
+
+fn precompute_albedos(input: &DenoiseInput<'_>, pixels: usize) -> Option<Vec<[f32; 3]>> {
+    input.albedo.map(|alb| {
+        let mut out = Vec::with_capacity(pixels);
+        for i in 0..pixels {
+            let v = alb.read_rgb(i);
+            out.push([
+                if v[0].is_finite() { v[0].max(0.0) } else { 0.0 },
+                if v[1].is_finite() { v[1].max(0.0) } else { 0.0 },
+                if v[2].is_finite() { v[2].max(0.0) } else { 0.0 },
+            ]);
+        }
+        out
+    })
+}
+
+impl ImageDenoiser for JointATrousDenoiser {
+    fn name(&self) -> &'static str {
+        "JointATrousDenoiser"
+    }
+
+    fn denoise(&self, input: &DenoiseInput<'_>) -> Result<DenoiseOutput, DenoiseError> {
+        let pixels = input.validate()?;
+        let w = input.width as usize;
+        let h = input.height as usize;
+
+        let normals = precompute_normals(input, pixels);
+        let albedos = precompute_albedos(input, pixels);
+
+        let mut curr = Vec::with_capacity(pixels);
+        let mut alphas = Vec::with_capacity(pixels);
+        for i in 0..pixels {
+            let base = i * 4;
+            let rgb = safe_finite_rgb(
+                input.beauty_rgba32f[base],
+                input.beauty_rgba32f[base + 1],
+                input.beauty_rgba32f[base + 2],
+            );
+            let a = if input.beauty_rgba32f[base + 3].is_finite() {
+                input.beauty_rgba32f[base + 3]
+            } else {
+                1.0
+            };
+            curr.push(rgb);
+            alphas.push(a);
+        }
+
+        // Optional irradiance demodulation so sharp albedo textures stay crisp.
+        const DEMOD_EPS: f32 = 0.025;
+        if self.config.demodulate_albedo
+            && let Some(alb) = &albedos
+        {
+            for i in 0..pixels {
+                curr[i][0] /= alb[i][0].max(DEMOD_EPS);
+                curr[i][1] /= alb[i][1].max(DEMOD_EPS);
+                curr[i][2] /= alb[i][2].max(DEMOD_EPS);
+            }
+        }
+
+        // Step 1: Feature-aware 3x3 firefly suppression + initial local variance estimation.
+        let mut var = vec![0.0_f32; pixels];
+        let mut prefiltered = curr.clone();
+        let phi_a_sq = (self.config.phi_albedo.max(1e-4)).powi(2);
+
+        for y in 0..h {
+            for x in 0..w {
+                let idx = y * w + x;
+                let mut lumas = [0.0_f32; 9];
+                let mut count = 0_usize;
+                let mut sum_rgb = [0.0_f32; 3];
+                let mut w_sum = 0.0_f32;
+
+                for dy in -1_isize..=1 {
+                    let ny = y as isize + dy;
+                    if ny < 0 || ny >= h as isize {
+                        continue;
+                    }
+                    for dx in -1_isize..=1 {
+                        let nx = x as isize + dx;
+                        if nx < 0 || nx >= w as isize {
+                            continue;
+                        }
+                        let q = (ny as usize) * w + (nx as usize);
+                        let mut fw = 1.0_f32;
+                        if let Some(alb) = &albedos {
+                            let da0 = alb[idx][0] - alb[q][0];
+                            let da1 = alb[idx][1] - alb[q][1];
+                            let da2 = alb[idx][2] - alb[q][2];
+                            let d2 = da0 * da0 + da1 * da1 + da2 * da2;
+                            fw *= (-d2 / phi_a_sq).exp();
+                        }
+                        if let Some(nrm) = &normals {
+                            let dot = (nrm[idx][0] * nrm[q][0]
+                                + nrm[idx][1] * nrm[q][1]
+                                + nrm[idx][2] * nrm[q][2])
+                                .max(0.0);
+                            fw *= dot.powf(self.config.phi_normal * 0.5);
+                        }
+                        if fw > 0.05 || q == idx {
+                            let l = luma_hdr(curr[q]);
+                            lumas[count] = l;
+                            count += 1;
+                            if q != idx {
+                                sum_rgb[0] += fw * curr[q][0];
+                                sum_rgb[1] += fw * curr[q][1];
+                                sum_rgb[2] += fw * curr[q][2];
+                                w_sum += fw;
+                            }
+                        }
+                    }
+                }
+
+                let mut mean_l = 0.0_f32;
+                for &v in &lumas[..count] {
+                    mean_l += v;
+                }
+                mean_l /= count.max(1) as f32;
+                let mut var_l = 0.0_f32;
+                for &v in &lumas[..count] {
+                    let d = v - mean_l;
+                    var_l += d * d;
+                }
+                var_l /= count.max(1) as f32;
+
+                var[idx] = if let Some(ext_var) = input.temporal_variance {
+                    ext_var[idx].max(0.0).max(var_l * 0.25)
+                } else {
+                    var_l
+                };
+
+                if self.config.suppress_fireflies && count >= 4 && w_sum > 1e-4 {
+                    let slice = &mut lumas[..count];
+                    slice.sort_by(f32::total_cmp);
+                    let med = slice[count / 2];
+                    let my_l = luma_hdr(curr[idx]);
+                    let dev = (slice[count - 1] - slice[0]).max(0.01);
+                    // Clamp extreme isolated spikes far above feature-compatible neighborhood.
+                    let cap = med * 2.5 + dev * 0.75 + 0.15;
+                    if my_l > cap && my_l > 1e-5 {
+                        let scale = cap / my_l;
+                        prefiltered[idx] = [
+                            curr[idx][0] * scale,
+                            curr[idx][1] * scale,
+                            curr[idx][2] * scale,
+                        ];
+                    }
+                }
+            }
+        }
+        curr = prefiltered;
+
+        // Step 2: Temporal variance-guided accumulation when previous denoised history is supplied.
+        if let Some(prev) = input.prev_denoised_rgba32f {
+            let alpha_min = self.config.temporal_alpha_min.clamp(0.05, 1.0);
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = y * w + x;
+                    let mut mean = [0.0_f32; 3];
+                    let mut m2 = [0.0_f32; 3];
+                    let mut cnt = 0.0_f32;
+                    for dy in -1_isize..=1 {
+                        let ny = (y as isize + dy).clamp(0, (h - 1) as isize) as usize;
+                        for dx in -1_isize..=1 {
+                            let nx = (x as isize + dx).clamp(0, (w - 1) as isize) as usize;
+                            let q = ny * w + nx;
+                            let c = curr[q];
+                            for ch in 0..3 {
+                                mean[ch] += c[ch];
+                                m2[ch] += c[ch] * c[ch];
+                            }
+                            cnt += 1.0;
+                        }
+                    }
+                    let inv_c = 1.0 / cnt;
+                    let pbase = idx * 4;
+                    let mut prev_rgb = safe_finite_rgb(prev[pbase], prev[pbase + 1], prev[pbase + 2]);
+                    if self.config.demodulate_albedo
+                        && let Some(alb) = &albedos
+                    {
+                        prev_rgb[0] /= alb[idx][0].max(DEMOD_EPS);
+                        prev_rgb[1] /= alb[idx][1].max(DEMOD_EPS);
+                        prev_rgb[2] /= alb[idx][2].max(DEMOD_EPS);
+                    }
+
+                    // Variance-clipped history clamp prevents ghosting across lighting changes.
+                    let gamma = 2.0_f32;
+                    let mut clamp_dist = 0.0_f32;
+                    for ch in 0..3 {
+                        let mu = mean[ch] * inv_c;
+                        let sd = (m2[ch] * inv_c - mu * mu).max(0.0).sqrt();
+                        let clamped = prev_rgb[ch].clamp(mu - gamma * sd, mu + gamma * sd);
+                        clamp_dist += (prev_rgb[ch] - clamped).abs();
+                        prev_rgb[ch] = clamped;
+                    }
+
+                    // Trust history more when current variance is high and history agrees with neighborhood.
+                    let curr_var = var[idx];
+                    let prev_var = input
+                        .temporal_variance
+                        .map_or(curr_var * 0.25, |tv| tv[idx].max(0.0));
+                    let disocc = (clamp_dist * 2.0).clamp(0.0, 1.0 - alpha_min);
+                    let blend = (alpha_min + disocc).clamp(alpha_min, 1.0);
+                    for ch in 0..3 {
+                        curr[idx][ch] = prev_rgb[ch] * (1.0 - blend) + curr[idx][ch] * blend;
+                    }
+                    var[idx] = (blend * blend * curr_var + (1.0 - blend) * (1.0 - blend) * prev_var)
+                        .max(curr_var * 0.35);
+                }
+            }
+        }
+
+        // Step 3: Multi-pass Feature-Guided Joint À-Trous Wavelet filter.
+        const KERNEL_1D: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
+        let iters = self.config.iterations.clamp(1, 6);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(h.max(1));
+        let pool = ThreadPool::new(workers);
+
+        let mut next_rgb = vec![[0.0_f32; 3]; pixels];
+        let mut next_var = vec![0.0_f32; pixels];
+
+        for level in 0..iters {
+            let step = 1_isize << level;
+            let phi_c = self.config.phi_color.max(1e-4);
+            let phi_n = self.config.phi_normal.max(1.0);
+
+            // Pre-compute 3x3 smoothed variance guide for stable edge-stopping.
+            let mut gauss_var = vec![0.0_f32; pixels];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum_v = 0.0_f32;
+                    let mut sum_w = 0.0_f32;
+                    for dy in -1_isize..=1 {
+                        let ny = (y as isize + dy).clamp(0, (h - 1) as isize) as usize;
+                        for dx in -1_isize..=1 {
+                            let nx = (x as isize + dx).clamp(0, (w - 1) as isize) as usize;
+                            let gw = if dx == 0 && dy == 0 {
+                                0.25
+                            } else if dx == 0 || dy == 0 {
+                                0.125
+                            } else {
+                                0.0625
+                            };
+                            sum_v += gw * var[ny * w + nx];
+                            sum_w += gw;
+                        }
+                    }
+                    gauss_var[y * w + x] = sum_v / sum_w;
+                }
+            }
+
+            let curr_ref = &curr;
+            let var_ref = &var;
+            let gvar_ref = &gauss_var;
+            let alb_ref = albedos.as_deref();
+            let nrm_ref = normals.as_deref();
+
+            let next_rgb_ptr = next_rgb.as_mut_ptr() as usize;
+            let next_var_ptr = next_var.as_mut_ptr() as usize;
+
+            pool.parallel_for(h, move |y| {
+                let row_rgb = unsafe {
+                    std::slice::from_raw_parts_mut((next_rgb_ptr as *mut [f32; 3]).add(y * w), w)
+                };
+                let row_var = unsafe {
+                    std::slice::from_raw_parts_mut((next_var_ptr as *mut f32).add(y * w), w)
+                };
+
+                for x in 0..w {
+                    let p = y * w + x;
+                    let p_rgb = curr_ref[p];
+                    let p_luma = luma_hdr(p_rgb);
+                    let sigma_l = (gvar_ref[p].max(0.0)).sqrt();
+                    let denom_l = (phi_c * sigma_l + 1e-4).max(1e-4);
+
+                    let mut acc_rgb = [0.0_f32; 3];
+                    let mut acc_var = 0.0_f32;
+                    let mut sum_w = 0.0_f32;
+
+                    for (ky_i, &ky) in KERNEL_1D.iter().enumerate() {
+                        let oy = (ky_i as isize - 2) * step;
+                        let qy = y as isize + oy;
+                        if qy < 0 || qy >= h as isize {
+                            continue;
+                        }
+                        let qy_u = qy as usize;
+                        for (kx_i, &kx) in KERNEL_1D.iter().enumerate() {
+                            let ox = (kx_i as isize - 2) * step;
+                            let qx = x as isize + ox;
+                            if qx < 0 || qx >= w as isize {
+                                continue;
+                            }
+                            let q = qy_u * w + (qx as usize);
+                            let h_w = kx * ky;
+
+                            let mut w_edge = 1.0_f32;
+
+                            // Luminance + mild chromatic edge-stopping
+                            let q_rgb = curr_ref[q];
+                            let q_luma = luma_hdr(q_rgb);
+                            let dl = (p_luma - q_luma).abs() / denom_l;
+                            let w_luma = (-dl).exp();
+                            w_edge *= w_luma;
+
+                            if let Some(alb) = alb_ref {
+                                let da0 = alb[p][0] - alb[q][0];
+                                let da1 = alb[p][1] - alb[q][1];
+                                let da2 = alb[p][2] - alb[q][2];
+                                let d2 = da0 * da0 + da1 * da1 + da2 * da2;
+                                w_edge *= (-d2 / phi_a_sq).exp();
+                            }
+
+                            if let Some(nrm) = nrm_ref {
+                                let np = nrm[p];
+                                let nq = nrm[q];
+                                let n_len = np[0] * np[0] + np[1] * np[1] + np[2] * np[2];
+                                if n_len > 0.5 {
+                                    let dot = (np[0] * nq[0] + np[1] * nq[1] + np[2] * nq[2])
+                                        .clamp(0.0, 1.0);
+                                    w_edge *= dot.powf(phi_n);
+                                }
+                            }
+
+                            let w_tot = h_w * w_edge;
+                            acc_rgb[0] += w_tot * q_rgb[0];
+                            acc_rgb[1] += w_tot * q_rgb[1];
+                            acc_rgb[2] += w_tot * q_rgb[2];
+                            acc_var += w_tot * w_tot * var_ref[q];
+                            sum_w += w_tot;
+                        }
+                    }
+
+                    if sum_w > 1e-8 {
+                        let inv_w = 1.0 / sum_w;
+                        row_rgb[x] = [acc_rgb[0] * inv_w, acc_rgb[1] * inv_w, acc_rgb[2] * inv_w];
+                        row_var[x] = acc_var * inv_w * inv_w;
+                    } else {
+                        row_rgb[x] = p_rgb;
+                        row_var[x] = var_ref[p];
+                    }
+                }
+            }).map_err(|idx| DenoiseError::BackendFailure {
+                code: -1,
+                detail: format!("JointATrous worker panicked at row {idx}"),
+            })?;
+
+            std::mem::swap(&mut curr, &mut next_rgb);
+            std::mem::swap(&mut var, &mut next_var);
+        }
+
+        // Remodulate albedo if irradiance demodulation was enabled.
+        if self.config.demodulate_albedo
+            && let Some(alb) = &albedos
+        {
+            for i in 0..pixels {
+                curr[i][0] *= alb[i][0].max(DEMOD_EPS);
+                curr[i][1] *= alb[i][1].max(DEMOD_EPS);
+                curr[i][2] *= alb[i][2].max(DEMOD_EPS);
+            }
+        }
+
+        let mut rgba32f = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            rgba32f.push(curr[i][0]);
+            rgba32f.push(curr[i][1]);
+            rgba32f.push(curr[i][2]);
+            rgba32f.push(alphas[i]);
+        }
+
+        Ok(DenoiseOutput {
+            width: input.width,
+            height: input.height,
+            rgba32f,
+            variance: var,
+        })
+    }
+}
+
+// ============================================================================
+// Dynamic Intel Open Image Denoise (OIDN) Loader via `foundation::dynlib::DynLib`
+// ============================================================================
+
+/// Preferred execution device for [`OidnDenoiser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidnDevicePreference {
+    Auto,
+    Cpu,
+    Cuda,
+}
+
+/// Filter quality preset mapped to `OIDNQuality`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidnQuality {
+    Default,
+    Fast,
+    Balanced,
+    High,
+}
+
+/// Configuration for [`OidnDenoiser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OidnConfig {
+    pub device: OidnDevicePreference,
+    pub quality: OidnQuality,
+    /// Hint to OIDN that auxiliary albedo/normal AOVs are noise-free (`"cleanAux"`).
+    pub clean_aux: bool,
+}
+
+impl Default for OidnConfig {
+    fn default() -> Self {
+        Self {
+            device: OidnDevicePreference::Auto,
+            quality: OidnQuality::High,
+            clean_aux: true,
+        }
+    }
+}
+
+#[allow(non_camel_case_types)]
+mod oidn_ffi {
+    use super::*;
+
+    pub const OIDN_DEVICE_TYPE_DEFAULT: c_int = 0;
+    pub const OIDN_DEVICE_TYPE_CPU: c_int = 1;
+    pub const OIDN_DEVICE_TYPE_CUDA: c_int = 3;
+
+    pub const OIDN_FORMAT_FLOAT3: c_int = 3;
+    pub const OIDN_QUALITY_DEFAULT: c_int = 0;
+    pub const OIDN_QUALITY_FAST: c_int = 4;
+    pub const OIDN_QUALITY_BALANCED: c_int = 5;
+    pub const OIDN_QUALITY_HIGH: c_int = 6;
+
+    pub const OIDN_ERROR_NONE: c_int = 0;
+}
+
+struct OidnApi {
+    get_num_physical_devices: unsafe extern "C" fn() -> c_int,
+    get_physical_device_string: unsafe extern "C" fn(c_int, *const c_char) -> *const c_char,
+    is_cpu_supported: unsafe extern "C" fn() -> bool,
+    is_cuda_supported: unsafe extern "C" fn(c_int) -> bool,
+    new_device: unsafe extern "C" fn(c_int) -> *mut c_void,
+    commit_device: unsafe extern "C" fn(*mut c_void),
+    release_device: unsafe extern "C" fn(*mut c_void),
+    get_device_error: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> c_int,
+    new_buffer: unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void,
+    write_buffer: unsafe extern "C" fn(*mut c_void, usize, usize, *const c_void),
+    read_buffer: unsafe extern "C" fn(*mut c_void, usize, usize, *mut c_void),
+    release_buffer: unsafe extern "C" fn(*mut c_void),
+    new_filter: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    release_filter: unsafe extern "C" fn(*mut c_void),
+    set_filter_image: unsafe extern "C" fn(
+        *mut c_void,
+        *const c_char,
+        *mut c_void,
+        c_int,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ),
+    set_filter_bool: unsafe extern "C" fn(*mut c_void, *const c_char, bool),
+    set_filter_int: unsafe extern "C" fn(*mut c_void, *const c_char, c_int),
+    commit_filter: unsafe extern "C" fn(*mut c_void),
+    execute_filter: unsafe extern "C" fn(*mut c_void),
+}
+
+struct OidnDeviceHandle {
+    ptr: *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+// SAFETY: `OidnDenoiser` serializes access to its `OIDNDevice` via `Mutex`.
+unsafe impl Send for OidnDeviceHandle {}
+
+impl Drop for OidnDeviceHandle {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: Valid `OIDNDevice` created by `oidnNewDevice` and not yet released.
+            unsafe { (self.release)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct OidnBufferGuard {
+    ptr: *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for OidnBufferGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: Valid `OIDNBuffer` created by `oidnNewBuffer`.
+            unsafe { (self.release)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct OidnFilterGuard {
+    ptr: *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for OidnFilterGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: Valid `OIDNFilter` created by `oidnNewFilter`.
+            unsafe { (self.release)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Dynamically loaded Intel Open Image Denoise backend via `foundation::dynlib::DynLib`.
+pub struct OidnDenoiser {
+    // Keep the loaded OIDN module (and its TBB/CUDA runtimes) mapped for process lifetime so
+    // `FreeLibrary` cannot unload active worker-pool code while background threads exist.
+    _lib: &'static DynLib,
+    api: OidnApi,
+    device: Mutex<OidnDeviceHandle>,
+    config: OidnConfig,
+    bin_dir: PathBuf,
+    device_description: String,
+}
+
+// SAFETY: `OidnDenoiser` owns a `DynLib` (`Send + Sync`) and protects `OIDNDevice` calls behind a `Mutex`.
+unsafe impl Send for OidnDenoiser {}
+unsafe impl Sync for OidnDenoiser {}
+
+#[cfg(windows)]
+const OIDN_LIB_NAME: &str = "OpenImageDenoise.dll";
+#[cfg(target_os = "linux")]
+const OIDN_LIB_NAME: &str = "libOpenImageDenoise.so.2";
+#[cfg(target_os = "macos")]
+const OIDN_LIB_NAME: &str = "libOpenImageDenoise.2.dylib";
+
+fn load_symbol<T: Copy>(lib: &DynLib, name: &'static str) -> Result<T, DenoiseError> {
+    // SAFETY: Caller specifies exact C-ABI signature matching `OpenImageDenoise/oidn.h`.
+    unsafe { lib.symbol_str(name) }.map_err(|e| DenoiseError::MissingSymbol {
+        symbol: name,
+        detail: e.to_string(),
+    })
+}
+
+fn cstr_ptr_to_string(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: OIDN returns static/device-owned NUL-terminated UTF-8 strings.
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+impl OidnDenoiser {
+    /// Discovers OIDN via `BROADSWORD_OIDN_DIR` environment override or `broadsword.toml` key `native_oidn_dir`.
+    pub fn discover(config: OidnConfig) -> Result<Self, DenoiseError> {
+        if let Ok(env_dir) = std::env::var("BROADSWORD_OIDN_DIR")
+            && !env_dir.trim().is_empty()
+        {
+            return Self::load_from_dir(Path::new(&env_dir), config);
+        }
+        let start = option_env!("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let loc = NativeLocator::discover(&start).map_err(|e| DenoiseError::MissingDirectory {
+            path: start,
+            reason: e.to_string(),
+        })?;
+        let dir = loc
+            .resolve_config_key("native_oidn_dir")
+            .map_err(|e| DenoiseError::MissingDirectory {
+                path: loc.config_path().to_path_buf(),
+                reason: e.to_string(),
+            })?;
+        Self::load_from_dir(&dir, config)
+    }
+
+    /// Loads `OpenImageDenoise` dynamically from `dir` (accepting either `<root>` containing `bin/` or `<bin_dir>` directly).
+    pub fn load_from_dir(dir: &Path, config: OidnConfig) -> Result<Self, DenoiseError> {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            return Err(DenoiseError::MissingDirectory {
+                path: dir.to_path_buf(),
+                reason: "directory does not exist".into(),
+            });
+        }
+        let bin_dir = if dir.join(OIDN_LIB_NAME).is_file() {
+            dir.to_path_buf()
+        } else if dir.join("bin").join(OIDN_LIB_NAME).is_file() {
+            dir.join("bin")
+        } else {
+            return Err(DenoiseError::MissingDirectory {
+                path: dir.to_path_buf(),
+                reason: format!("missing `{OIDN_LIB_NAME}` in directory or `bin/` subdirectory"),
+            });
+        };
+
+        let lib = DynLib::open_in_dir(&bin_dir, OIDN_LIB_NAME).map_err(|e| {
+            DenoiseError::LibraryLoad {
+                path: bin_dir.join(OIDN_LIB_NAME),
+                detail: e.to_string(),
+            }
+        })?;
+
+        let api = OidnApi {
+            get_num_physical_devices: load_symbol(&lib, "oidnGetNumPhysicalDevices")?,
+            get_physical_device_string: load_symbol(&lib, "oidnGetPhysicalDeviceString")?,
+            is_cpu_supported: load_symbol(&lib, "oidnIsCPUDeviceSupported")?,
+            is_cuda_supported: load_symbol(&lib, "oidnIsCUDADeviceSupported")?,
+            new_device: load_symbol(&lib, "oidnNewDevice")?,
+            commit_device: load_symbol(&lib, "oidnCommitDevice")?,
+            release_device: load_symbol(&lib, "oidnReleaseDevice")?,
+            get_device_error: load_symbol(&lib, "oidnGetDeviceError")?,
+            new_buffer: load_symbol(&lib, "oidnNewBuffer")?,
+            write_buffer: load_symbol(&lib, "oidnWriteBuffer")?,
+            read_buffer: load_symbol(&lib, "oidnReadBuffer")?,
+            release_buffer: load_symbol(&lib, "oidnReleaseBuffer")?,
+            new_filter: load_symbol(&lib, "oidnNewFilter")?,
+            release_filter: load_symbol(&lib, "oidnReleaseFilter")?,
+            set_filter_image: load_symbol(&lib, "oidnSetFilterImage")?,
+            set_filter_bool: load_symbol(&lib, "oidnSetFilterBool")?,
+            set_filter_int: load_symbol(&lib, "oidnSetFilterInt")?,
+            commit_filter: load_symbol(&lib, "oidnCommitFilter")?,
+            execute_filter: load_symbol(&lib, "oidnExecuteFilter")?,
+        };
+
+        let dev_type = match config.device {
+            OidnDevicePreference::Auto => oidn_ffi::OIDN_DEVICE_TYPE_DEFAULT,
+            OidnDevicePreference::Cpu => oidn_ffi::OIDN_DEVICE_TYPE_CPU,
+            OidnDevicePreference::Cuda => oidn_ffi::OIDN_DEVICE_TYPE_CUDA,
+        };
+
+        // SAFETY: Query physical devices and create/commit the requested OIDNDevice.
+        let (device_ptr, device_description) = unsafe {
+            let n_phys = (api.get_num_physical_devices)();
+            let cpu_ok = (api.is_cpu_supported)();
+            let cuda_ok = (api.is_cuda_supported)(0);
+            let mut desc_parts = Vec::new();
+            let name_key = CString::new("name").unwrap();
+            for id in 0..n_phys {
+                let dname = cstr_ptr_to_string((api.get_physical_device_string)(id, name_key.as_ptr()));
+                if !dname.is_empty() {
+                    desc_parts.push(dname);
+                }
+            }
+
+            let dev = (api.new_device)(dev_type);
+            if dev.is_null() {
+                let mut msg: *const c_char = std::ptr::null();
+                let code = (api.get_device_error)(std::ptr::null_mut(), &mut msg);
+                return Err(DenoiseError::BackendFailure {
+                    code,
+                    detail: format!(
+                        "oidnNewDevice({dev_type}) failed (cpu_ok={cpu_ok}, cuda_ok={cuda_ok}): {}",
+                        cstr_ptr_to_string(msg)
+                    ),
+                });
+            }
+            (api.commit_device)(dev);
+            let mut msg: *const c_char = std::ptr::null();
+            let code = (api.get_device_error)(dev, &mut msg);
+            if code != oidn_ffi::OIDN_ERROR_NONE {
+                (api.release_device)(dev);
+                return Err(DenoiseError::BackendFailure {
+                    code,
+                    detail: cstr_ptr_to_string(msg),
+                });
+            }
+
+            let summary = format!(
+                "pref={:?} cpu={cpu_ok} cuda={cuda_ok} physical=[{}]",
+                config.device,
+                desc_parts.join(", ")
+            );
+            (dev, summary)
+        };
+
+        let release_device = api.release_device;
+        Ok(Self {
+            _lib: lib.leak(),
+            api,
+            device: Mutex::new(OidnDeviceHandle {
+                ptr: device_ptr,
+                release: release_device,
+            }),
+            config,
+            bin_dir,
+            device_description,
+        })
+    }
+
+    #[must_use]
+    pub fn bin_dir(&self) -> &Path {
+        &self.bin_dir
+    }
+
+    #[must_use]
+    pub fn device_description(&self) -> &str {
+        &self.device_description
+    }
+
+    fn check_device_error(&self, dev_ptr: *mut c_void) -> Result<(), DenoiseError> {
+        let mut msg: *const c_char = std::ptr::null();
+        // SAFETY: `dev_ptr` is a valid committed OIDNDevice.
+        let code = unsafe { (self.api.get_device_error)(dev_ptr, &mut msg) };
+        if code != oidn_ffi::OIDN_ERROR_NONE {
+            return Err(DenoiseError::BackendFailure {
+                code,
+                detail: cstr_ptr_to_string(msg),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn pack_rgb32f_from_rgba(rgba: &[f32], pixels: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(pixels * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        out.push(if px[0].is_finite() { px[0].max(0.0) } else { 0.0 });
+        out.push(if px[1].is_finite() { px[1].max(0.0) } else { 0.0 });
+        out.push(if px[2].is_finite() { px[2].max(0.0) } else { 0.0 });
+    }
+    out
+}
+
+fn pack_rgb32f_from_aov(aov: AovBuffer<'_>, pixels: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(pixels * 3);
+    for i in 0..pixels {
+        let rgb = aov.read_rgb(i);
+        out.push(if rgb[0].is_finite() { rgb[0] } else { 0.0 });
+        out.push(if rgb[1].is_finite() { rgb[1] } else { 0.0 });
+        out.push(if rgb[2].is_finite() { rgb[2] } else { 0.0 });
+    }
+    out
+}
+
+impl ImageDenoiser for OidnDenoiser {
+    fn name(&self) -> &'static str {
+        "OidnDenoiser"
+    }
+
+    fn denoise(&self, input: &DenoiseInput<'_>) -> Result<DenoiseOutput, DenoiseError> {
+        let pixels = input.validate()?;
+        let w = input.width as usize;
+        let h = input.height as usize;
+        let byte_size = pixels * 3 * std::mem::size_of::<f32>();
+
+        let color_rgb = pack_rgb32f_from_rgba(input.beauty_rgba32f, pixels);
+        let albedo_rgb = input.albedo.map(|a| pack_rgb32f_from_aov(a, pixels));
+        let normal_rgb = input.normal.map(|n| pack_rgb32f_from_aov(n, pixels));
+        let mut out_rgb = vec![0.0_f32; pixels * 3];
+
+        let dev_guard = self.device.lock().map_err(|_| DenoiseError::BackendFailure {
+            code: -1,
+            detail: "OIDN device mutex poisoned".into(),
+        })?;
+        let dev = dev_guard.ptr;
+
+        // Helper to allocate + upload an OIDN buffer managed via RAII Drop guard.
+        let alloc_buffer = |src: Option<&[f32]>| -> Result<OidnBufferGuard, DenoiseError> {
+            // SAFETY: `dev` is committed and `byte_size > 0`.
+            let buf_ptr = unsafe { (self.api.new_buffer)(dev, byte_size) };
+            if buf_ptr.is_null() {
+                self.check_device_error(dev)?;
+                return Err(DenoiseError::BackendFailure {
+                    code: -1,
+                    detail: "oidnNewBuffer returned null".into(),
+                });
+            }
+            let guard = OidnBufferGuard {
+                ptr: buf_ptr,
+                release: self.api.release_buffer,
+            };
+            if let Some(data) = src {
+                // SAFETY: `data` has `byte_size` readable bytes.
+                unsafe {
+                    (self.api.write_buffer)(
+                        guard.ptr,
+                        0,
+                        byte_size,
+                        data.as_ptr().cast::<c_void>(),
+                    );
+                }
+            }
+            Ok(guard)
+        };
+
+        let color_buf = alloc_buffer(Some(&color_rgb))?;
+        let out_buf = alloc_buffer(None)?;
+        let albedo_buf = albedo_rgb.as_deref().map(Some).map(alloc_buffer).transpose()?;
+        let normal_buf = normal_rgb.as_deref().map(Some).map(alloc_buffer).transpose()?;
+
+        let rt_name = CString::new("RT").unwrap();
+        // SAFETY: `dev` is committed and `"RT"` is a valid filter type string.
+        let filter_ptr = unsafe { (self.api.new_filter)(dev, rt_name.as_ptr()) };
+        if filter_ptr.is_null() {
+            self.check_device_error(dev)?;
+            return Err(DenoiseError::BackendFailure {
+                code: -1,
+                detail: "oidnNewFilter(\"RT\") returned null".into(),
+            });
+        }
+        let filter = OidnFilterGuard {
+            ptr: filter_ptr,
+            release: self.api.release_filter,
+        };
+
+        let c_color = CString::new("color").unwrap();
+        let c_output = CString::new("output").unwrap();
+        let c_albedo = CString::new("albedo").unwrap();
+        let c_normal = CString::new("normal").unwrap();
+        let c_hdr = CString::new("hdr").unwrap();
+        let c_clean_aux = CString::new("cleanAux").unwrap();
+        let c_quality = CString::new("quality").unwrap();
+
+        let quality_val = match self.config.quality {
+            OidnQuality::Default => oidn_ffi::OIDN_QUALITY_DEFAULT,
+            OidnQuality::Fast => oidn_ffi::OIDN_QUALITY_FAST,
+            OidnQuality::Balanced => oidn_ffi::OIDN_QUALITY_BALANCED,
+            OidnQuality::High => oidn_ffi::OIDN_QUALITY_HIGH,
+        };
+
+        // SAFETY: All buffers remain alive through `oidnExecuteFilter`, and image dimensions match `byte_size`.
+        unsafe {
+            (self.api.set_filter_image)(
+                filter.ptr,
+                c_color.as_ptr(),
+                color_buf.ptr,
+                oidn_ffi::OIDN_FORMAT_FLOAT3,
+                w,
+                h,
+                0,
+                0,
+                0,
+            );
+            (self.api.set_filter_image)(
+                filter.ptr,
+                c_output.as_ptr(),
+                out_buf.ptr,
+                oidn_ffi::OIDN_FORMAT_FLOAT3,
+                w,
+                h,
+                0,
+                0,
+                0,
+            );
+            if let Some(ref alb) = albedo_buf {
+                (self.api.set_filter_image)(
+                    filter.ptr,
+                    c_albedo.as_ptr(),
+                    alb.ptr,
+                    oidn_ffi::OIDN_FORMAT_FLOAT3,
+                    w,
+                    h,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            if let Some(ref nrm) = normal_buf {
+                (self.api.set_filter_image)(
+                    filter.ptr,
+                    c_normal.as_ptr(),
+                    nrm.ptr,
+                    oidn_ffi::OIDN_FORMAT_FLOAT3,
+                    w,
+                    h,
+                    0,
+                    0,
+                    0,
+                );
+            }
+            (self.api.set_filter_bool)(filter.ptr, c_hdr.as_ptr(), true);
+            (self.api.set_filter_bool)(filter.ptr, c_clean_aux.as_ptr(), self.config.clean_aux);
+            (self.api.set_filter_int)(filter.ptr, c_quality.as_ptr(), quality_val);
+            (self.api.commit_filter)(filter.ptr);
+            (self.api.execute_filter)(filter.ptr);
+        }
+        self.check_device_error(dev)?;
+
+        // SAFETY: `out_rgb` has `byte_size` writable bytes.
+        unsafe {
+            (self.api.read_buffer)(
+                out_buf.ptr,
+                0,
+                byte_size,
+                out_rgb.as_mut_ptr().cast::<c_void>(),
+            );
+        }
+        self.check_device_error(dev)?;
+
+        let mut rgba32f = Vec::with_capacity(pixels * 4);
+        for i in 0..pixels {
+            rgba32f.push(out_rgb[i * 3]);
+            rgba32f.push(out_rgb[i * 3 + 1]);
+            rgba32f.push(out_rgb[i * 3 + 2]);
+            rgba32f.push(input.beauty_rgba32f[i * 4 + 3]);
+        }
+
+        let variance = input
+            .temporal_variance
+            .map(<[f32]>::to_vec)
+            .unwrap_or_else(|| vec![0.0_f32; pixels]);
+
+        Ok(DenoiseOutput {
+            width: input.width,
+            height: input.height,
+            rgba32f,
+            variance,
+        })
+    }
+}
