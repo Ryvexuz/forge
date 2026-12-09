@@ -27,3 +27,18 @@ opt-level = 2
 # Long-horizon multi-car/replay/contact dev tests take ~29m at opt-level = 0; opt-level = 2
 # keeps debug-assertions and overflow-checks enabled while cutting dev test runtime sharply.
 opt-level = 2
+
+[profile.dev.package.soft-body]
+# Character cloth/hair/tissue XPBD turnaround dev tests take ~46s at opt-level = 0; opt-level = 2
+# preserves debug-assertions and overflow-checks while accelerating inner solver loops.
+opt-level = 2
+
+[profile.dev.package.fluids]
+# SPH/FLIP dam-break and 3D smoke/fire dev tests take ~68s at opt-level = 0; opt-level = 2
+# preserves debug-assertions and overflow-checks while cutting solver test runtime sharply.
+opt-level = 2
+
+[profile.dev.package.mediaio]
+# 4K-to-32K Lanczos3 tiled upscale and H.264 dev tests take ~107s at opt-level = 0; opt-level = 2
+# preserves debug-assertions and overflow-checks while speeding inner pixel loops.
+opt-level = 2

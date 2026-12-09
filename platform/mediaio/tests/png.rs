@@ -1,7 +1,8 @@
 use std::path::Path;
 
+use mediaio::image::SampleFormat;
 use mediaio::limits::DecodeLimits;
-use mediaio::png::{PngColorType, PngError, decode_png_raw, encode_png_raw};
+use mediaio::png::{DecodedPng, PngColorType, PngError, decode_png, decode_png_raw, encode_png_raw};
 
 fn synth_pattern(len: usize, seed: usize) -> Vec<u8> {
     (0..len)
@@ -140,4 +141,85 @@ fn png_rejects_bad_input() {
         decode_png_raw(&big_ihdr, &tight),
         Err(PngError::LimitsExceeded(_))
     ));
+}
+
+#[test]
+fn png_sub_byte_grey_and_grey16_expansion_and_bounds() {
+    let limits = DecodeLimits::standard_4k();
+    // 5x2 odd-width sub-byte grayscale images at 1, 2, and 4 bits.
+    // Row 0 / Row 1 packed values with trailing bit padding ignored:
+    // 1-bit: [1, 0, 1, 0, 1] -> 0b1010_1000 = 0xA8
+    let g1_raw = vec![0b1010_1000_u8, 0b0101_0000_u8];
+    let g1_png = encode_png_raw(5, 2, 1, &PngColorType::Grey, &g1_raw).unwrap();
+    let g1_img = decode_png(&g1_png, &limits).unwrap();
+    assert_eq!((g1_img.width, g1_img.height, g1_img.channels), (5, 2, 1));
+    assert_eq!(g1_img.sample, SampleFormat::U8);
+    assert_eq!(g1_img.data, vec![255, 0, 255, 0, 255, 0, 255, 0, 255, 0]);
+    let g1_rgba16 = decode_png_raw(&g1_png, &limits).unwrap().to_rgba16().unwrap();
+    assert_eq!(&g1_rgba16[0..8], &[65535, 65535, 65535, 65535, 0, 0, 0, 65535]);
+
+    // 2-bit: [0, 1, 2, 3, 1] -> [0b00_01_10_11, 0b01_00_00_00] = [0x1B, 0x40]
+    let g2_raw = vec![0x1B_u8, 0x40, 0xE4, 0x80];
+    let g2_png = encode_png_raw(5, 2, 2, &PngColorType::Grey, &g2_raw).unwrap();
+    let g2_img = decode_png(&g2_png, &limits).unwrap();
+    assert_eq!(g2_img.data, vec![0, 85, 170, 255, 85, 255, 170, 85, 0, 170]);
+    let g2_rgba16 = decode_png_raw(&g2_png, &limits).unwrap().to_rgba16().unwrap();
+    assert_eq!(
+        &g2_rgba16[0..16],
+        &[
+            0, 0, 0, 65535, 21845, 21845, 21845, 65535, 43690, 43690, 43690, 65535, 65535, 65535,
+            65535, 65535
+        ]
+    );
+
+    // 4-bit: [0, 5, 10, 15, 8] -> [0x05, 0xAF, 0x80]
+    let g4_raw = vec![0x05_u8, 0xAF, 0x80, 0xF0, 0x5A, 0x30];
+    let g4_png = encode_png_raw(5, 2, 4, &PngColorType::Grey, &g4_raw).unwrap();
+    let g4_img = decode_png(&g4_png, &limits).unwrap();
+    assert_eq!(g4_img.data, vec![0, 85, 170, 255, 136, 255, 0, 85, 170, 51]);
+    let g4_rgba16 = decode_png_raw(&g4_png, &limits).unwrap().to_rgba16().unwrap();
+    assert_eq!(
+        &g4_rgba16[4..12],
+        &[21845, 21845, 21845, 65535, 43690, 43690, 43690, 65535]
+    );
+
+    // 16-bit Grey and GreyAlpha to_rgba16
+    let g16_raw = vec![0x12, 0x34, 0xAB, 0xCD];
+    let g16_png = encode_png_raw(2, 1, 16, &PngColorType::Grey, &g16_raw).unwrap();
+    assert_eq!(
+        decode_png_raw(&g16_png, &limits).unwrap().to_rgba16().unwrap(),
+        vec![0x1234, 0x1234, 0x1234, 0xFFFF, 0xABCD, 0xABCD, 0xABCD, 0xFFFF]
+    );
+
+    let ga16_raw = vec![0x11, 0x22, 0x88, 0x99];
+    let ga16_png = encode_png_raw(1, 1, 16, &PngColorType::GreyAlpha, &ga16_raw).unwrap();
+    assert_eq!(
+        decode_png_raw(&ga16_png, &limits).unwrap().to_rgba16().unwrap(),
+        vec![0x1122, 0x1122, 0x1122, 0x8899]
+    );
+
+    // Truncated payload and invalid packed bit_depth rejected cleanly without panic/OOB.
+    let truncated = DecodedPng {
+        width: 4,
+        height: 4,
+        bit_depth: 1,
+        color_type: PngColorType::Indexed {
+            palette_rgb: vec![0, 0, 0, 255, 255, 255],
+            trns_alpha: None,
+        },
+        data: vec![0; 1],
+    };
+    assert!(matches!(truncated.to_rgba16(), Err(PngError::InvalidParameter(_))));
+
+    let bad_depth = DecodedPng {
+        width: 2,
+        height: 2,
+        bit_depth: 16,
+        color_type: PngColorType::Indexed {
+            palette_rgb: vec![0, 0, 0],
+            trns_alpha: None,
+        },
+        data: vec![0; 8],
+    };
+    assert!(matches!(bad_depth.to_rgba16(), Err(PngError::InvalidParameter(_))));
 }

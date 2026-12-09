@@ -8,6 +8,10 @@ license = "MIT OR Apache-2.0"
 name = "path_tracer"
 path = "src/lib.rs"
 
+[[example]]
+name = "path_tracer_acceptance"
+path = "examples/acceptance.rs"
+
 [dependencies]
 color = { path = "../../../platform/color" }
 foundation = { path = "../../../core/foundation" }

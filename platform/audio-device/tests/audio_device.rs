@@ -327,3 +327,65 @@ fn verdict_rejects_incomplete_or_nonfinite() {
         Err(VerdictError::FailedThreshold(_))
     ));
 }
+
+#[test]
+fn spsc_split_cross_thread_and_lifecycle_stress() {
+    use std::sync::atomic::AtomicBool;
+
+    const TOTAL_ITEMS: u64 = 100_000;
+    let (mut tx, mut rx) = SpscRing::<u64>::new(127).into_split();
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut next = 1_u64;
+            let mut batch = [0_u64; 19];
+            while next <= TOTAL_ITEMS {
+                let take = batch.len().min((TOTAL_ITEMS - next + 1) as usize);
+                for (i, slot) in batch[..take].iter_mut().enumerate() {
+                    *slot = next + i as u64;
+                }
+                let pushed = tx.push_slice(&batch[..take]);
+                next += pushed as u64;
+                if pushed == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+
+        scope.spawn(move || {
+            let mut expected = 1_u64;
+            let mut batch = [0_u64; 23];
+            while expected <= TOTAL_ITEMS {
+                let got = rx.pop_slice(&mut batch);
+                for &v in &batch[..got] {
+                    assert_eq!(v, expected, "SPSC FIFO order/data corruption");
+                    expected += 1;
+                }
+                if got == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+    });
+
+    // Stress Dekker ordering between `enter_callback` and `shutdown_and_wait`.
+    for _ in 0..500 {
+        let lifecycle = StreamLifecycle::new();
+        let active = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while let Some(_guard) = lifecycle.enter_callback() {
+                    active.store(true, Ordering::SeqCst);
+                    std::hint::spin_loop();
+                    active.store(false, Ordering::SeqCst);
+                }
+            });
+            assert!(lifecycle.shutdown_and_wait(std::time::Duration::from_secs(1)));
+            assert!(
+                !active.load(Ordering::SeqCst),
+                "callback body still active after shutdown_and_wait returned true"
+            );
+            assert!(lifecycle.enter_callback().is_none());
+        });
+    }
+}

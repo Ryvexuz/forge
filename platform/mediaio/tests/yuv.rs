@@ -1,5 +1,8 @@
 use mediaio::video::VideoFrame;
-use mediaio::yuv::{YuvError, YuvMatrix, YuvRange, YuvSpec, yuv_bt709_limited_pixel, yuv420_to_rgba8};
+use mediaio::yuv::{
+    YuvConverter, YuvError, YuvMatrix, YuvRange, YuvSpec, yuv_bt709_limited_pixel, yuv420_to_rgba8,
+    yuv420_to_rgba8_into,
+};
 
 fn ref_bt709_limited_f64(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     let c = f64::from(y) - 16.0;
@@ -76,5 +79,47 @@ fn yuv_to_rgb_matches_bt709_reference() {
             }
         ),
         Err(YuvError::UnsupportedColorimetry(_))
+    ));
+}
+
+#[test]
+fn yuv_converter_parallel_odd_dimensions_and_cw_validation() {
+    let conv = YuvConverter::new();
+    for &(w, h) in &[(5_u32, 257_u32), (321, 259), (64, 512)] {
+        let cw = w.div_ceil(2) as usize;
+        let ch = h.div_ceil(2) as usize;
+        let y: Vec<u8> = (0..(w as usize) * (h as usize))
+            .map(|i| 16 + ((i * 37) % 220) as u8)
+            .collect();
+        let u: Vec<u8> = (0..cw * ch).map(|i| 16 + ((i * 53) % 225) as u8).collect();
+        let v: Vec<u8> = (0..cw * ch).map(|i| 16 + ((i * 71) % 225) as u8).collect();
+        let frame = VideoFrame {
+            width: w,
+            height: h,
+            y,
+            u,
+            v,
+            pts: 0,
+        };
+
+        let seq = yuv420_to_rgba8(&frame, YuvSpec::BT709_LIMITED).unwrap();
+        let mut par = vec![0_u8; seq.len()];
+        conv.convert_into(&frame, YuvSpec::BT709_LIMITED, &mut par).unwrap();
+        assert_eq!(par, seq, "parallel mismatch on {w}x{h}");
+    }
+
+    // Mismatched `cw` must return Err instead of panicking or reading out-of-bounds.
+    let small = VideoFrame {
+        width: 5,
+        height: 4,
+        y: vec![16; 20],
+        u: vec![128; 6],
+        v: vec![128; 6],
+        pts: 0,
+    };
+    let mut out = vec![0_u8; 5 * 4 * 4];
+    assert!(matches!(
+        yuv420_to_rgba8_into(&small, YuvSpec::BT709_LIMITED, &mut out, 5, 4, 4),
+        Err(YuvError::InvalidFrameLayout { width: 5, height: 4 })
     ));
 }
