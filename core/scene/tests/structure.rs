@@ -1,16 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// This skeleton intentionally permits only package metadata, an optional
-/// `foundation = { path = "../foundation" }` dependency under `[dependencies]`,
-/// and empty dependency tables. Unknown tables fail closed, including dependency
-/// subtables and target-specific dependency tables.
+/// This crate permits only package metadata, `[features]`, `foundation`, and
+/// optional `openusd` / `openusd-schemas` dependencies under `[dependencies]`,
+/// and empty dev/build dependency tables. Unknown tables or dependencies fail
+/// closed, including dependency subtables and target-specific dependency tables.
 fn check_manifest(manifest: &str) -> Result<(), String> {
     let mut section = None;
     let mut tables = Vec::new();
     let mut has_foundation = false;
+    let mut has_openusd = false;
+    let mut has_openusd_schemas = false;
     for (index, line) in manifest.lines().enumerate() {
-        // The skeleton has no multiline TOML values. Reject them rather than
+        // The manifest has no multiline TOML values. Reject them rather than
         // interpreting their contents as table headers or comments.
         if line.contains("\"\"\"") || line.contains("'''") {
             return Err(format!("unsupported multiline TOML at line {}", index + 1));
@@ -29,7 +31,7 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             let name = header[1..].trim();
             if !matches!(
                 name,
-                "package" | "dependencies" | "dev-dependencies" | "build-dependencies"
+                "package" | "features" | "dependencies" | "dev-dependencies" | "build-dependencies"
             ) {
                 return Err(format!("unsupported manifest table: {name}"));
             }
@@ -42,24 +44,53 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             let (key, value) = line
                 .split_once('=')
                 .ok_or_else(|| format!("nonempty dependency table at line {}", index + 1))?;
-            if key.trim() != "foundation" {
-                return Err(format!("nonempty dependency table at line {}", index + 1));
+            match key.trim() {
+                "foundation" => {
+                    if has_foundation {
+                        return Err(format!("duplicate foundation dependency at line {}", index + 1));
+                    }
+                    let inner = value
+                        .trim()
+                        .strip_prefix('{')
+                        .and_then(|v| v.strip_suffix('}'))
+                        .ok_or_else(|| format!("invalid foundation dependency at line {}", index + 1))?;
+                    let (field, path_val) = inner
+                        .split_once('=')
+                        .ok_or_else(|| format!("invalid foundation dependency at line {}", index + 1))?;
+                    if field.trim() != "path" || path_val.trim() != "\"../foundation\"" {
+                        return Err(format!("invalid foundation dependency at line {}", index + 1));
+                    }
+                    has_foundation = true;
+                }
+                "openusd" => {
+                    if has_openusd {
+                        return Err(format!("duplicate openusd dependency at line {}", index + 1));
+                    }
+                    if value.contains("path") || value.contains("git") {
+                        return Err(format!("invalid openusd dependency at line {}", index + 1));
+                    }
+                    has_openusd = true;
+                }
+                "openusd-schemas" => {
+                    if has_openusd_schemas {
+                        return Err(format!("duplicate openusd-schemas dependency at line {}", index + 1));
+                    }
+                    if value.contains("path") || value.contains("git") {
+                        return Err(format!("invalid openusd-schemas dependency at line {}", index + 1));
+                    }
+                    has_openusd_schemas = true;
+                }
+                _ => {
+                    return Err(format!("nonempty dependency table at line {}", index + 1));
+                }
             }
-            if has_foundation {
-                return Err(format!("duplicate foundation dependency at line {}", index + 1));
-            }
-            let inner = value
-                .trim()
-                .strip_prefix('{')
-                .and_then(|v| v.strip_suffix('}'))
-                .ok_or_else(|| format!("invalid foundation dependency at line {}", index + 1))?;
-            let (field, path_val) = inner
+        } else if section == Some("features") {
+            let (key, _) = line
                 .split_once('=')
-                .ok_or_else(|| format!("invalid foundation dependency at line {}", index + 1))?;
-            if field.trim() != "path" || path_val.trim() != "\"../foundation\"" {
-                return Err(format!("invalid foundation dependency at line {}", index + 1));
+                .ok_or_else(|| format!("invalid feature entry at line {}", index + 1))?;
+            if !matches!(key.trim(), "default" | "openusd") {
+                return Err(format!("unsupported feature at line {}", index + 1));
             }
-            has_foundation = true;
         } else if section != Some("package") {
             return Err(format!("nonempty dependency table at line {}", index + 1));
         }
@@ -218,14 +249,18 @@ fn tokens(source: &str) -> Result<Vec<Token>, String> {
     Ok(result)
 }
 
-fn allowed_root(name: &str) -> bool {
+fn allowed_root(name: &str, allow_openusd: bool) -> bool {
     matches!(
         name,
         "std" | "core" | "alloc" | "foundation" | "crate" | "self" | "super"
-    )
+    ) || (allow_openusd && matches!(name, "openusd" | "openusd_schemas"))
 }
 
 fn check_imports(source: &str) -> Result<(), String> {
+    check_imports_with_policy(source, false)
+}
+
+fn check_imports_with_policy(source: &str, allow_openusd: bool) -> Result<(), String> {
     let tokens = tokens(source)?;
     for (index, token) in tokens.iter().enumerate() {
         if !matches!(token, Token::Word(word) if word == "use") {
@@ -239,7 +274,7 @@ fn check_imports(source: &str) -> Result<(), String> {
         for token in &tokens[index + 1..] {
             match token {
                 Token::Word(name) | Token::RawWord(name) if root_needed => {
-                    if !allowed_root(name) {
+                    if !allowed_root(name, allow_openusd) {
                         return Err(format!("disallowed import root: {name}"));
                     }
                     root_needed = false;
@@ -306,7 +341,10 @@ fn src_uses_only_standard_or_local_roots() {
     assert!(!files.is_empty(), "source scan must not be empty");
     for path in files {
         let source = fs::read_to_string(&path).expect("read Rust source");
-        if let Err(error) = check_imports(&source) {
+        let allow_openusd = path
+            .file_name()
+            .is_some_and(|name| name == "openusd_bridge.rs");
+        if let Err(error) = check_imports_with_policy(&source, allow_openusd) {
             panic!("{}: {error}", path.display());
         }
     }

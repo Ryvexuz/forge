@@ -11,6 +11,8 @@ pub mod instance;
 pub mod json;
 pub mod layer;
 pub mod math;
+#[cfg(feature = "openusd")]
+pub mod openusd_bridge;
 pub mod scene;
 pub mod transform;
 pub mod usd;
