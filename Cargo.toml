@@ -22,3 +22,8 @@ debug = false
 [profile.dev.package.rigid-body]
 # Real 7,200-step 1,000-box stack replay tests exceed the 60s probe budget under opt-level = 0.
 opt-level = 2
+
+[profile.dev.package.crash-sim]
+# Long-horizon multi-car/replay/contact dev tests take ~29m at opt-level = 0; opt-level = 2
+# keeps debug-assertions and overflow-checks enabled while cutting dev test runtime sharply.
+opt-level = 2
