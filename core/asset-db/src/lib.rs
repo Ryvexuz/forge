@@ -1,8 +1,15 @@
 //! Unified versioned asset database (`core/asset-db`, Node 5.1).
 
+mod sha256;
+mod store;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
+
+pub use sha256::{sha256, sha256_hex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssetId(pub u64);
@@ -20,6 +27,47 @@ pub enum AssetKind {
     Script,
     Audio,
     Generic,
+}
+
+impl AssetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Texture => "texture",
+            Self::Mesh => "mesh",
+            Self::Material => "material",
+            Self::BrepPart => "brep_part",
+            Self::Scene => "scene",
+            Self::Script => "script",
+            Self::Audio => "audio",
+            Self::Generic => "generic",
+        }
+    }
+}
+
+impl fmt::Display for AssetKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AssetKind {
+    type Err = AssetDbError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "texture" => Ok(Self::Texture),
+            "mesh" => Ok(Self::Mesh),
+            "material" => Ok(Self::Material),
+            "brep_part" | "breppart" => Ok(Self::BrepPart),
+            "scene" => Ok(Self::Scene),
+            "script" => Ok(Self::Script),
+            "audio" => Ok(Self::Audio),
+            "generic" => Ok(Self::Generic),
+            other => Err(AssetDbError::CorruptStore(format!(
+                "unknown asset kind '{other}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +97,13 @@ pub enum AssetDbError {
     DuplicateUri(String),
     CycleDetected { from: AssetId, to: AssetId },
     MigrationError(String),
+    Io { path: PathBuf, message: String },
+    CorruptStore(String),
+    HashMismatch {
+        uri: String,
+        expected: String,
+        actual: String,
+    },
 }
 
 impl fmt::Display for AssetDbError {
@@ -60,6 +115,18 @@ impl fmt::Display for AssetDbError {
                 write!(f, "dependency cycle detected adding {:?} -> {:?}", from, to)
             }
             Self::MigrationError(m) => write!(f, "schema migration failed: {m}"),
+            Self::Io { path, message } => {
+                write!(f, "asset store I/O error at {}: {message}", path.display())
+            }
+            Self::CorruptStore(msg) => write!(f, "corrupt asset store: {msg}"),
+            Self::HashMismatch {
+                uri,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "content hash mismatch for '{uri}': expected {expected}, got {actual}"
+            ),
         }
     }
 }
@@ -210,6 +277,34 @@ impl AssetDb {
 
     pub fn asset_count(&self) -> usize {
         self.records.len()
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &AssetRecord> {
+        self.records.values()
+    }
+
+    pub fn dependencies(&self, id: AssetId) -> Vec<AssetId> {
+        self.deps
+            .get(&id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn dependents(&self, id: AssetId) -> Vec<AssetId> {
+        self.rev_deps
+            .get(&id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Persist all records, metadata, dependency edges, and content-addressed blobs to `dir`.
+    pub fn save_to_dir(&self, dir: &Path) -> Result<(), AssetDbError> {
+        store::save_db_to_dir(self, dir)
+    }
+
+    /// Load an `AssetDb` from `dir`, verifying manifest integrity and FNV/SHA-256 blob hashes.
+    pub fn load_from_dir(dir: &Path) -> Result<Self, AssetDbError> {
+        store::load_db_from_dir(dir)
     }
 
     fn reaches(&self, start: AssetId, target: AssetId) -> bool {

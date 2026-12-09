@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use foundation::native::{CONFIG_FILE, NativeError, NativeLib, NativeLocator};
+use foundation::native::{NativeError, NativeLib, NativeLocator};
 
 /// Resolved layout of the staged PROJ + GDAL distribution (`shared/native/proj-gdal-3.13.3`).
 #[derive(Debug, Clone)]
@@ -53,30 +53,16 @@ pub(crate) fn discover_proj_gdal_root() -> Result<PathBuf, String> {
 
     let mut last_err: Option<String> = None;
     for start in &candidates {
-        for ancestor in start.ancestors() {
-            let cfg = ancestor.join(CONFIG_FILE);
-            if !cfg.is_file() {
-                continue;
+        match NativeLocator::discover(start).and_then(|loc| loc.resolve(NativeLib::ProjGdal)) {
+            Ok(resolved) => return Ok(resolved),
+            Err(NativeError::ConfigNotFound { .. }) | Err(NativeError::MissingKey { .. }) => {
+                last_err = Some(format!(
+                    "missing `{}` from {}",
+                    NativeLib::ProjGdal.config_key(),
+                    start.display()
+                ));
             }
-            match NativeLocator::from_config_file(&cfg) {
-                Ok(loc) => match loc.resolve(NativeLib::ProjGdal) {
-                    Ok(resolved) => return Ok(resolved),
-                    Err(NativeError::MissingKey { .. }) => {
-                        last_err = Some(format!(
-                            "missing `{}` in {}",
-                            NativeLib::ProjGdal.config_key(),
-                            cfg.display()
-                        ));
-                    }
-                    Err(other) => return Err(other.to_string()),
-                },
-                Err(NativeError::InvalidConfigSyntax { .. }) => {
-                    // Crate-level `broadsword.toml` files contain `[crate]` metadata; continue
-                    // walking up to the workspace/root `broadsword.toml`.
-                    last_err = Some(format!("skipping non-root {}", cfg.display()));
-                }
-                Err(other) => return Err(other.to_string()),
-            }
+            Err(other) => return Err(other.to_string()),
         }
     }
 

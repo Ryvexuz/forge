@@ -7,7 +7,6 @@ description = "Anatomical character, tailored garment, and braided/wavy hair ass
 
 [dependencies]
 mesh-kernel = { path = "../../../core/mesh-kernel" }
-numerics = { path = "../../../core/numerics" }
 rigging-tools = { path = "../rigging-tools" }
 scene = { path = "../../../core/scene" }
 sculpt = { path = "../sculpting" }
