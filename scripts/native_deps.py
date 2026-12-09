@@ -1,4 +1,4 @@
-"""Verify, fetch, and inspect Wave B2-a wrap-first native dependencies (ADR 0003 / ADR 0005).
+"""Verify, fetch, and inspect Wave B2 wrap-first native dependencies (ADR 0003 / ADR 0005).
 
 Python 3.13+ stdlib only. Zero hardcoded absolute paths.
 Usage:
@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 from dataclasses import dataclass
+import fnmatch
 import hashlib
 import json
 import os
@@ -29,13 +30,30 @@ import zipfile
 
 PERMISSIVE_LICENSES = frozenset({
     "MIT",
+    "BSD-2-Clause",
     "BSD-3-Clause",
     "Apache-2.0",
     "Apache-2.0-with-LLVM-exception",
+    "Zlib",
+    "zlib-acknowledgement",
+    "0BSD",
+    "ISC",
+    "HPND",
+    "blessing",
+    "curl",
+    "bzip2-1.0.6",
+    "IJG",
+    "TOST-1.0",
+    "MPL-1.1",
+    "MPL-2.0",
+    "BSL-1.0",
+    "FTL",
+    "FIPL-1.0",
 })
 
 LGPL_LICENSES = frozenset({
     "LGPL-2.1",
+    "LGPL-2.1-only",
     "LGPL-2.1-or-later",
     "LGPL-3.0",
     "LGPL-3.0-or-later",
@@ -53,6 +71,9 @@ BROADSWORD_NATIVE_DIR_KEYS = (
     "native_ocio_dir",
     "native_clap_dir",
     "native_lldb_dap_dir",
+    "native_occt_dir",
+    "native_proj_gdal_dir",
+    "native_usd_fixtures_dir",
 )
 
 RECEIPT_NAME = ".broadsword-native.json"
@@ -62,6 +83,19 @@ _PKG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 class NativeDepsError(Exception):
     """Raised when manifest validation, path containment, checksum, or staging fails."""
+
+
+@dataclass(frozen=True)
+class ComponentSpec:
+    id: str
+    version: str
+    license: str
+    linkage: str
+    url: str
+    sha256: str
+    strip_prefix: str = ""
+    include_paths: tuple[str, ...] = ()
+    info_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +111,9 @@ class PackageSpec:
     broadsword_key: str
     license_files: tuple[str, ...]
     required_paths: tuple[str, ...]
+    include_paths: tuple[str, ...] = ()
+    info_paths: tuple[str, ...] = ()
+    components: tuple[ComponentSpec, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,6 +159,17 @@ def is_strictly_under(child_rel: str, parent_rel: str) -> bool:
     return child_rel.startswith(f"{parent_rel}/")
 
 
+def _is_permissive_license_expr(lic: str) -> bool:
+    if lic in PERMISSIVE_LICENSES:
+        return True
+    tokens = [
+        tok.strip()
+        for and_part in lic.split(" AND ")
+        for tok in and_part.split(" OR ")
+    ]
+    return len(tokens) > 1 and all(tok in PERMISSIVE_LICENSES for tok in tokens)
+
+
 def validate_license_and_linkage(pkg_id: str, lic: str, linkage: str) -> None:
     """Enforce ADR 0003 / ADR 0005 license allow-list and dynamic-only LGPL rule."""
     if not isinstance(linkage, str) or linkage not in VALID_LINKAGES:
@@ -145,7 +193,7 @@ def validate_license_and_linkage(pkg_id: str, lic: str, linkage: str) -> None:
             f"package {pkg_id!r}: GPL / non-allowlisted copyleft license {lic!r} is forbidden"
         )
 
-    if lic in PERMISSIVE_LICENSES:
+    if _is_permissive_license_expr(lic):
         if linkage == "dynamic-lgpl":
             raise NativeDepsError(
                 f"package {pkg_id!r}: permissive license {lic!r} must not use linkage = 'dynamic-lgpl'"
@@ -205,6 +253,75 @@ def _require_str_list(pkg_id: str, field: str, raw: object) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _optional_path_filter(pkg_id: str, entry: dict) -> tuple[str, ...]:
+    present = [k for k in ("include_paths", "extract_paths", "include_globs") if k in entry]
+    if len(present) > 1:
+        raise NativeDepsError(
+            f"package {pkg_id!r}: specify at most one of include_paths, extract_paths, include_globs"
+        )
+    if not present:
+        return ()
+    key = present[0]
+    return _require_str_list(pkg_id, key, entry[key])
+
+
+def _optional_info_paths(pkg_id: str, entry: dict) -> tuple[str, ...]:
+    if "info_paths" not in entry:
+        return ()
+    return _require_str_list(pkg_id, "info_paths", entry["info_paths"])
+
+
+def _parse_component(
+    pkg_id: str,
+    idx: int,
+    raw_comp: object,
+    *,
+    allow_local_urls: bool,
+) -> ComponentSpec:
+    label = f"{pkg_id}.components[{idx}]"
+    if not isinstance(raw_comp, dict):
+        raise NativeDepsError(f"{label} must be a table")
+    comp_id = raw_comp.get("id")
+    if not isinstance(comp_id, str) or not _PKG_ID_RE.match(comp_id):
+        raise NativeDepsError(f"{label}.id {comp_id!r} is invalid")
+    qualified = f"{pkg_id}/{comp_id}"
+    version = raw_comp.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise NativeDepsError(f"component {qualified!r}: `version` must be a non-empty string")
+    lic = raw_comp.get("license", "")
+    linkage = raw_comp.get("linkage", "")
+    validate_license_and_linkage(qualified, lic, linkage)
+    url = raw_comp.get("url", "")
+    validate_url(qualified, url, allow_local_urls=allow_local_urls)
+    sha256 = raw_comp.get("sha256", "")
+    if not isinstance(sha256, str) or not _HEX64_RE.match(sha256):
+        raise NativeDepsError(f"component {qualified!r}: `sha256` must be 64 hex characters (got {sha256!r})")
+    strip_prefix = validate_relative_path(
+        f"component {qualified!r}:strip_prefix", raw_comp.get("strip_prefix", ""), allow_empty=True
+    )
+    include_paths = _optional_path_filter(qualified, raw_comp)
+    info_paths = _optional_info_paths(qualified, raw_comp)
+    return ComponentSpec(
+        id=comp_id,
+        version=version,
+        license=lic,
+        linkage=linkage,
+        url=url,
+        sha256=sha256.lower(),
+        strip_prefix=strip_prefix,
+        include_paths=include_paths,
+        info_paths=info_paths,
+    )
+
+
+def _bundle_sha256(components: tuple[ComponentSpec, ...]) -> str:
+    payload = json.dumps(
+        [{"id": c.id, "version": c.version, "sha256": c.sha256} for c in components],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def verify_manifest(
     root: Path | None = None,
     manifest_rel: str | None = None,
@@ -251,13 +368,6 @@ def verify_manifest(
         linkage = entry.get("linkage", "")
         validate_license_and_linkage(pkg_id, lic, linkage)
 
-        url = entry.get("url", "")
-        validate_url(pkg_id, url, allow_local_urls=allow_local_urls)
-
-        sha256 = entry.get("sha256", "")
-        if not isinstance(sha256, str) or not _HEX64_RE.match(sha256):
-            raise NativeDepsError(f"package {pkg_id!r}: `sha256` must be 64 hex characters (got {sha256!r})")
-
         rel_dir = validate_relative_path(f"package {pkg_id!r}:rel_dir", entry.get("rel_dir", ""))
         if not is_strictly_under(rel_dir, native_dir):
             raise NativeDepsError(
@@ -266,10 +376,6 @@ def verify_manifest(
         if rel_dir in seen_dirs:
             raise NativeDepsError(f"package {pkg_id!r}: duplicate rel_dir {rel_dir!r}")
         seen_dirs.add(rel_dir)
-
-        strip_prefix = validate_relative_path(
-            f"package {pkg_id!r}:strip_prefix", entry.get("strip_prefix", ""), allow_empty=True
-        )
 
         broadsword_key = entry.get("broadsword_key", "")
         if broadsword_key:
@@ -287,6 +393,47 @@ def verify_manifest(
         license_files = _require_str_list(pkg_id, "license_files", entry.get("license_files"))
         required_paths = _require_str_list(pkg_id, "required_paths", entry.get("required_paths"))
 
+        raw_components = entry.get("components")
+        if raw_components is not None:
+            if "url" in entry or "sha256" in entry:
+                raise NativeDepsError(
+                    f"package {pkg_id!r}: bundle with `components` must not set top-level `url` or `sha256`"
+                )
+            if not isinstance(raw_components, list) or not raw_components:
+                raise NativeDepsError(f"package {pkg_id!r}: `components` must be a non-empty array of tables")
+            comps: list[ComponentSpec] = []
+            comp_ids: set[str] = set()
+            for c_idx, raw_c in enumerate(raw_components):
+                comp = _parse_component(pkg_id, c_idx, raw_c, allow_local_urls=allow_local_urls)
+                if comp.id in comp_ids:
+                    raise NativeDepsError(f"package {pkg_id!r}: duplicate component id {comp.id!r}")
+                if comp.linkage == "dynamic-lgpl" and linkage != "dynamic-lgpl":
+                    raise NativeDepsError(
+                        f"package {pkg_id!r}: bundle linkage is {linkage!r} but component {comp.id!r} "
+                        f"requires 'dynamic-lgpl'"
+                    )
+                comp_ids.add(comp.id)
+                comps.append(comp)
+            components = tuple(comps)
+            url = ""
+            sha256 = _bundle_sha256(components)
+            strip_prefix = ""
+            include_paths: tuple[str, ...] = ()
+            info_paths: tuple[str, ...] = ()
+        else:
+            url = entry.get("url", "")
+            validate_url(pkg_id, url, allow_local_urls=allow_local_urls)
+            sha256 = entry.get("sha256", "")
+            if not isinstance(sha256, str) or not _HEX64_RE.match(sha256):
+                raise NativeDepsError(f"package {pkg_id!r}: `sha256` must be 64 hex characters (got {sha256!r})")
+            sha256 = sha256.lower()
+            strip_prefix = validate_relative_path(
+                f"package {pkg_id!r}:strip_prefix", entry.get("strip_prefix", ""), allow_empty=True
+            )
+            include_paths = _optional_path_filter(pkg_id, entry)
+            info_paths = _optional_info_paths(pkg_id, entry)
+            components = ()
+
         packages.append(
             PackageSpec(
                 id=pkg_id,
@@ -294,12 +441,15 @@ def verify_manifest(
                 license=lic,
                 linkage=linkage,
                 url=url,
-                sha256=sha256.lower(),
+                sha256=sha256,
                 rel_dir=rel_dir,
                 strip_prefix=strip_prefix,
                 broadsword_key=broadsword_key,
                 license_files=license_files,
                 required_paths=required_paths,
+                include_paths=include_paths,
+                info_paths=info_paths,
+                components=components,
             )
         )
 
@@ -312,7 +462,12 @@ def verify_manifest(
     )
 
 
-def _strip_archive_member(member_name: str, strip_prefix: str) -> str | None:
+def _strip_archive_member(
+    member_name: str,
+    strip_prefix: str,
+    *,
+    allow_skip_prefix: bool = False,
+) -> str | None:
     """Validate an archive member path and strip `strip_prefix` if configured."""
     norm = member_name.replace("\\", "/")
     if norm.endswith("/"):
@@ -334,6 +489,8 @@ def _strip_archive_member(member_name: str, strip_prefix: str) -> str | None:
             return None
         if clean.startswith(f"{strip_prefix}/"):
             clean = clean[len(strip_prefix) + 1 :]
+        elif allow_skip_prefix:
+            return None
         else:
             raise NativeDepsError(
                 f"archive member {member_name!r} does not start with expected strip_prefix {strip_prefix!r}"
@@ -341,92 +498,332 @@ def _strip_archive_member(member_name: str, strip_prefix: str) -> str | None:
     return validate_relative_path(f"archive member {member_name!r}", clean)
 
 
-def _extract_zip(archive: Path, dest_dir: Path, strip_prefix: str) -> None:
+def _matches_patterns(rel_path: str, patterns: tuple[str, ...]) -> bool:
+    if not patterns:
+        return True
+    return any(fnmatch.fnmatchcase(rel_path, pat) for pat in patterns)
+
+
+def _find_tar_bin() -> str:
+    if os.name == "nt":
+        win_tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
+        if win_tar.is_file():
+            return str(win_tar)
+    tar_bin = shutil.which("tar")
+    if not tar_bin:
+        raise NativeDepsError("archive extraction requires `tar` (bsdtar on Windows or tar --zstd on Unix)")
+    return tar_bin
+
+
+def _extract_zip(
+    archive: Path,
+    dest_dir: Path,
+    strip_prefix: str,
+    include_paths: tuple[str, ...] = (),
+) -> None:
+    matched_any = False
     with zipfile.ZipFile(archive, "r") as zf:
         for info in zf.infolist():
             mode = (info.external_attr >> 16) & 0o170000
             if mode == 0o120000:
                 raise NativeDepsError(f"archive symlink {info.filename!r} is forbidden")
             if info.is_dir():
-                rel = _strip_archive_member(info.filename, strip_prefix)
-                if rel:
+                rel = _strip_archive_member(info.filename, strip_prefix, allow_skip_prefix=bool(include_paths))
+                if rel and not include_paths:
                     (dest_dir / rel).mkdir(parents=True, exist_ok=True)
                 continue
-            rel = _strip_archive_member(info.filename, strip_prefix)
+            rel = _strip_archive_member(info.filename, strip_prefix, allow_skip_prefix=bool(include_paths))
             if not rel:
                 continue
+            if not _matches_patterns(rel, include_paths):
+                continue
+            matched_any = True
             target = (dest_dir / rel).resolve()
             if not target.is_relative_to(dest_dir.resolve()):
                 raise NativeDepsError(f"archive member {info.filename!r} escapes destination")
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info, "r") as src, target.open("wb") as dst:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
+    if include_paths and not matched_any:
+        raise NativeDepsError(f"archive {archive.name!r}: no members matched include_paths {list(include_paths)}")
 
 
-def _extract_tar(archive: Path, dest_dir: Path, strip_prefix: str) -> None:
+def _extract_tar(
+    archive: Path,
+    dest_dir: Path,
+    strip_prefix: str,
+    include_paths: tuple[str, ...] = (),
+) -> None:
+    matched_any = False
     with tarfile.open(archive, "r:*") as tf:
         for member in tf.getmembers():
             if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
                 raise NativeDepsError(f"archive special/link member {member.name!r} is forbidden")
-            rel = _strip_archive_member(member.name, strip_prefix)
+            rel = _strip_archive_member(member.name, strip_prefix, allow_skip_prefix=bool(include_paths))
             if not rel:
+                continue
+            if not _matches_patterns(rel, include_paths):
                 continue
             target = (dest_dir / rel).resolve()
             if not target.is_relative_to(dest_dir.resolve()):
                 raise NativeDepsError(f"archive member {member.name!r} escapes destination")
             if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
+                if not include_paths:
+                    target.mkdir(parents=True, exist_ok=True)
             elif member.isfile():
+                matched_any = True
                 target.parent.mkdir(parents=True, exist_ok=True)
                 src = tf.extractfile(member)
                 if src is None:
                     raise NativeDepsError(f"unable to read archive member {member.name!r}")
                 with src, target.open("wb") as dst:
                     shutil.copyfileobj(src, dst, length=1024 * 1024)
+    if include_paths and not matched_any:
+        raise NativeDepsError(f"archive {archive.name!r}: no members matched include_paths {list(include_paths)}")
 
 
-def _extract_7z_via_tar(archive: Path, dest_dir: Path, strip_prefix: str) -> None:
-    tar_bin = shutil.which("tar")
-    if not tar_bin:
-        raise NativeDepsError("7z extraction requires `tar` (bsdtar) on PATH")
-    listing = subprocess.run([tar_bin, "-tf", str(archive)], capture_output=True, text=True, check=False)
+def _inspect_and_extract_cli_tar(
+    archive: Path,
+    dest_dir: Path,
+    strip_prefix: str,
+    include_paths: tuple[str, ...] = (),
+    *,
+    zstd: bool = False,
+    fmt_label: str = "tar",
+) -> None:
+    tar_bin = _find_tar_bin()
+    zstd_flags = ["--zstd"] if zstd else []
+
+    verbose = subprocess.run(
+        [tar_bin, *zstd_flags, "-tvf", str(archive)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verbose.returncode != 0:
+        raise NativeDepsError(
+            f"failed to inspect {fmt_label} archive {archive.name}: {verbose.stderr.strip()}"
+        )
+    for line in verbose.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        mode_tok = stripped.split(None, 1)[0]
+        if mode_tok and mode_tok[0] in ("l", "h", "c", "b", "p"):
+            raise NativeDepsError(
+                f"{fmt_label} archive special/link member is forbidden: {stripped}"
+            )
+
+    listing = subprocess.run(
+        [tar_bin, *zstd_flags, "-tf", str(archive)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if listing.returncode != 0:
-        raise NativeDepsError(f"failed to list 7z archive {archive.name}: {listing.stderr.strip()}")
-    for line in listing.stdout.splitlines():
-        if line.strip():
-            _strip_archive_member(line.strip(), strip_prefix)
-    cmd = [tar_bin, "-xf", str(archive), "-C", str(dest_dir)]
-    if strip_prefix:
-        depth = len(strip_prefix.split("/"))
-        cmd.append(f"--strip-components={depth}")
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        raise NativeDepsError(f"failed to extract 7z archive {archive.name}: {res.stderr.strip()}")
+        raise NativeDepsError(
+            f"failed to list {fmt_label} archive {archive.name}: {listing.stderr.strip()}"
+        )
+
+    selected_raw: list[str] = []
+    for raw_line in listing.stdout.splitlines():
+        name = raw_line.strip()
+        if not name:
+            continue
+        rel = _strip_archive_member(name, strip_prefix, allow_skip_prefix=bool(include_paths))
+        if not rel or name.endswith("/"):
+            continue
+        if _matches_patterns(rel, include_paths):
+            selected_raw.append(name)
+
+    if include_paths and not selected_raw:
+        raise NativeDepsError(
+            f"{fmt_label} archive {archive.name!r}: no members matched include_paths {list(include_paths)}"
+        )
+
+    dest_resolved = dest_dir.resolve()
+    if not strip_prefix and not include_paths:
+        res = subprocess.run(
+            [tar_bin, *zstd_flags, "-xf", str(archive), "-C", str(dest_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise NativeDepsError(
+                f"failed to extract {fmt_label} archive {archive.name}: {res.stderr.strip()}"
+            )
+        return
+
+    with tempfile.TemporaryDirectory(prefix=".tar-ext-", dir=str(dest_dir.parent)) as tmp_str:
+        tmp_ext = Path(tmp_str)
+        cmd = [tar_bin, *zstd_flags, "-xf", str(archive), "-C", str(tmp_ext)]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise NativeDepsError(
+                f"failed to extract {fmt_label} archive {archive.name}: {res.stderr.strip()}"
+            )
+        matched_files = 0
+        for root_dir, _, files in os.walk(tmp_ext):
+            for fname in files:
+                src = Path(root_dir) / fname
+                if src.is_symlink():
+                    raise NativeDepsError(f"extracted symlink {src!r} is forbidden")
+                rel_raw = src.relative_to(tmp_ext).as_posix()
+                rel = _strip_archive_member(rel_raw, strip_prefix, allow_skip_prefix=bool(include_paths))
+                if not rel or not _matches_patterns(rel, include_paths):
+                    continue
+                target = (dest_dir / rel).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise NativeDepsError(f"archive member {rel_raw!r} escapes destination")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, target)
+                matched_files += 1
+        if include_paths and matched_files == 0:
+            raise NativeDepsError(
+                f"{fmt_label} archive {archive.name!r}: no files matched include_paths {list(include_paths)}"
+            )
 
 
-def extract_archive(archive: Path, dest_dir: Path, strip_prefix: str) -> None:
+def _stage_conda_info_licenses(
+    info_tar_zst: Path,
+    dest_dir: Path,
+    info_paths: tuple[str, ...],
+    comp_id: str,
+) -> None:
+    """Extract explicitly requested `info_paths` from a `.conda` `info-*.tar.zst` into `licenses/<comp_id>/`."""
+    with tempfile.TemporaryDirectory(prefix=".conda-info-", dir=str(dest_dir.parent)) as tmp_str:
+        tmp_info = Path(tmp_str)
+        _inspect_and_extract_cli_tar(
+            info_tar_zst,
+            tmp_info,
+            "",
+            include_paths=info_paths,
+            zstd=True,
+            fmt_label="conda-info",
+        )
+        lic_root = (dest_dir / "licenses" / comp_id).resolve()
+        staged_count = 0
+        for root_dir, _, files in os.walk(tmp_info):
+            for fname in files:
+                src = Path(root_dir) / fname
+                rel = src.relative_to(tmp_info).as_posix()
+                if rel.startswith("info/licenses/"):
+                    sub = rel[len("info/licenses/") :]
+                elif rel.startswith("info/"):
+                    sub = rel[len("info/") :]
+                else:
+                    sub = rel
+                sub = validate_relative_path(f"conda info license {rel!r}", sub)
+                target = (lic_root / sub).resolve()
+                if not target.is_relative_to(lic_root):
+                    raise NativeDepsError(f"conda info member {rel!r} escapes license directory")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src, target)
+                staged_count += 1
+        if staged_count == 0:
+            raise NativeDepsError(
+                f"conda info archive {info_tar_zst.name!r}: no files matched info_paths {list(info_paths)}"
+            )
+
+
+def _extract_conda(
+    archive: Path,
+    dest_dir: Path,
+    strip_prefix: str,
+    include_paths: tuple[str, ...] = (),
+    info_paths: tuple[str, ...] = (),
+    comp_id: str = "pkg",
+) -> None:
+    with zipfile.ZipFile(archive, "r") as zf:
+        pkg_members: list[str] = []
+        info_members: list[str] = []
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise NativeDepsError(f"conda archive symlink {info.filename!r} is forbidden")
+            rel = _strip_archive_member(info.filename, "")
+            if not rel:
+                continue
+            if rel.startswith("pkg-") and rel.endswith(".tar.zst"):
+                pkg_members.append(info.filename)
+            elif rel.startswith("info-") and rel.endswith(".tar.zst"):
+                info_members.append(info.filename)
+
+        if not pkg_members:
+            raise NativeDepsError(f"conda archive {archive.name!r}: missing pkg-*.tar.zst payload")
+        if info_paths and not info_members:
+            raise NativeDepsError(f"conda archive {archive.name!r}: info_paths requested but info-*.tar.zst missing")
+
+        with tempfile.TemporaryDirectory(prefix=".conda-work-", dir=str(dest_dir.parent)) as tmp_str:
+            tmp_dir = Path(tmp_str)
+            for member_name in pkg_members:
+                inner_path = tmp_dir / Path(member_name).name
+                with zf.open(member_name, "r") as src, inner_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                _inspect_and_extract_cli_tar(
+                    inner_path,
+                    dest_dir,
+                    strip_prefix,
+                    include_paths=include_paths,
+                    zstd=True,
+                    fmt_label="conda-pkg",
+                )
+            if info_paths:
+                for member_name in info_members:
+                    inner_path = tmp_dir / Path(member_name).name
+                    with zf.open(member_name, "r") as src, inner_path.open("wb") as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
+                    _stage_conda_info_licenses(inner_path, dest_dir, info_paths, comp_id)
+
+
+def extract_archive(
+    archive: Path,
+    dest_dir: Path,
+    strip_prefix: str,
+    include_paths: tuple[str, ...] = (),
+    *,
+    info_paths: tuple[str, ...] = (),
+    comp_id: str = "pkg",
+) -> None:
     name = archive.name.lower()
     if name.endswith(".zip"):
-        _extract_zip(archive, dest_dir, strip_prefix)
+        _extract_zip(archive, dest_dir, strip_prefix, include_paths)
     elif name.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar")):
-        _extract_tar(archive, dest_dir, strip_prefix)
+        _extract_tar(archive, dest_dir, strip_prefix, include_paths)
+    elif name.endswith((".tar.zst", ".tzst")):
+        _inspect_and_extract_cli_tar(
+            archive, dest_dir, strip_prefix, include_paths, zstd=True, fmt_label="tar.zst"
+        )
+    elif name.endswith(".conda"):
+        _extract_conda(archive, dest_dir, strip_prefix, include_paths, info_paths, comp_id)
     elif name.endswith(".7z"):
-        _extract_7z_via_tar(archive, dest_dir, strip_prefix)
+        _inspect_and_extract_cli_tar(
+            archive, dest_dir, strip_prefix, include_paths, zstd=False, fmt_label="7z"
+        )
     else:
         raise NativeDepsError(f"unsupported archive format for {archive.name!r}")
+
+
+def _archive_suffix(url: str) -> str:
+    path_name = Path(urlparse(url).path).name.lower()
+    for ext in (".pkg.tar.zst", ".tar.zst", ".tar.gz", ".tar.xz", ".tar.bz2", ".conda", ".zip", ".7z", ".tgz", ".txz", ".tbz2", ".tzst", ".tar"):
+        if path_name.endswith(ext):
+            return ext
+    return Path(path_name).suffix or ".bin"
 
 
 def _download_and_verify(url: str, expected_sha256: str, scratch_dir: Path) -> Path:
     """Download `url` into `scratch_dir`, verify SHA-256, and return path to temp archive."""
     scratch_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "".join(Path(urlparse(url).path).suffixes[-2:]) or ".bin"
+    suffix = _archive_suffix(url)
     fd, tmp_name = tempfile.mkstemp(prefix="native-dl-", suffix=suffix, dir=str(scratch_dir))
     os.close(fd)
     tmp_path = Path(tmp_name)
     hasher = hashlib.sha256()
     try:
         req = Request(url, headers={"User-Agent": "Broadsword-native-deps/1.0"})
-        with urlopen(req, timeout=120) as resp, tmp_path.open("wb") as out:
+        with urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
             while True:
                 chunk = resp.read(1024 * 1024)
                 if not chunk:
@@ -456,6 +853,20 @@ def verify_staged_tree(pkg_dir: Path, pkg: PackageSpec) -> list[str]:
     return missing
 
 
+def _receipt_components(pkg: PackageSpec) -> list[dict[str, str]]:
+    return [
+        {
+            "id": c.id,
+            "version": c.version,
+            "license": c.license,
+            "linkage": c.linkage,
+            "sha256": c.sha256,
+            "url": c.url,
+        }
+        for c in pkg.components
+    ]
+
+
 def _receipt_matches(pkg_dir: Path, pkg: PackageSpec) -> bool:
     receipt_path = pkg_dir / RECEIPT_NAME
     if not receipt_path.is_file():
@@ -464,13 +875,16 @@ def _receipt_matches(pkg_dir: Path, pkg: PackageSpec) -> bool:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    return (
+    if not (
         receipt.get("id") == pkg.id
         and receipt.get("version") == pkg.version
-        and receipt.get("sha256") == pkg.sha256
         and receipt.get("license") == pkg.license
         and receipt.get("linkage") == pkg.linkage
-    )
+    ):
+        return False
+    if pkg.components:
+        return receipt.get("components") == _receipt_components(pkg) and receipt.get("sha256") == pkg.sha256
+    return receipt.get("sha256") == pkg.sha256 and not receipt.get("components")
 
 
 def fetch_package(
@@ -486,40 +900,70 @@ def fetch_package(
             return f"{pkg.id}: cached ({pkg.version})"
 
     scratch_dir = manifest.root / "scratch" / "native-downloads"
-    archive_path = _download_and_verify(pkg.url, pkg.sha256, scratch_dir)
     staging_parent = target_dir.parent
     staging_parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(
         tempfile.mkdtemp(prefix=f".staging-{pkg.id}-", dir=str(staging_parent))
     )
     try:
-        extract_archive(archive_path, staging_dir, pkg.strip_prefix)
+        if pkg.components:
+            for comp in pkg.components:
+                archive_path = _download_and_verify(comp.url, comp.sha256, scratch_dir)
+                try:
+                    extract_archive(
+                        archive_path,
+                        staging_dir,
+                        comp.strip_prefix,
+                        comp.include_paths,
+                        info_paths=comp.info_paths,
+                        comp_id=comp.id,
+                    )
+                finally:
+                    archive_path.unlink(missing_ok=True)
+        else:
+            archive_path = _download_and_verify(pkg.url, pkg.sha256, scratch_dir)
+            try:
+                extract_archive(
+                    archive_path,
+                    staging_dir,
+                    pkg.strip_prefix,
+                    pkg.include_paths,
+                    info_paths=pkg.info_paths,
+                    comp_id=pkg.id,
+                )
+            finally:
+                archive_path.unlink(missing_ok=True)
+
         missing = verify_staged_tree(staging_dir, pkg)
         if missing:
             raise NativeDepsError(
                 f"package {pkg.id!r}: staged tree missing required/license files: {missing}"
             )
-        receipt = {
+        receipt: dict[str, object] = {
             "id": pkg.id,
             "version": pkg.version,
             "license": pkg.license,
             "linkage": pkg.linkage,
             "sha256": pkg.sha256,
-            "url": pkg.url,
             "rel_dir": pkg.rel_dir,
         }
+        if pkg.components:
+            receipt["components"] = _receipt_components(pkg)
+        else:
+            receipt["url"] = pkg.url
+
         (staging_dir / RECEIPT_NAME).write_text(
             json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
         )
         if target_dir.exists():
             shutil.rmtree(target_dir)
         os.replace(staging_dir, target_dir)
+        if pkg.components:
+            return f"{pkg.id}: staged ({pkg.version}, {len(pkg.components)} components)"
         return f"{pkg.id}: staged ({pkg.version})"
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
-    finally:
-        archive_path.unlink(missing_ok=True)
 
 
 def dir_size_mb(path: Path) -> float:
@@ -558,6 +1002,7 @@ def package_status(manifest: ManifestData) -> list[dict[str, object]]:
                 "state": state,
                 "size_mb": round(dir_size_mb(pkg_dir), 2),
                 "sha256": pkg.sha256,
+                "components": len(pkg.components),
             }
         )
     return rows
@@ -603,8 +1048,8 @@ def main(argv: list[str] | None = None) -> int:
             rows = package_status(manifest)
             for row in rows:
                 print(
-                    f"{row['id']:12s}  {row['version']:28s}  {row['license']:28s}  "
-                    f"{row['linkage']:14s}  {row['state']:10s}  {row['size_mb']:7.2f} MB  {row['rel_dir']}"
+                    f"{row['id']:18s}  {row['version']:28s}  {row['license']:28s}  "
+                    f"{row['linkage']:18s}  {row['state']:10s}  {row['size_mb']:7.2f} MB  {row['rel_dir']}"
                 )
             for key, val in manifest.config_native_dirs.items():
                 if not val:

@@ -1,20 +1,10 @@
-# Verified Wave B2-a native wrap-first dependency manifest (ADR 0003 Option B2 / ADR 0005).
+# Verified Wave B2-a + B2-b native wrap-first dependency manifest (ADR 0003 Option B2 / ADR 0005).
 #
 # Rules:
-# - Zero GPL linking. Permissive (MIT, BSD-3-Clause, Apache-2.0, Apache-2.0-with-LLVM-exception) preferred.
+# - Zero GPL linking. Permissive licenses preferred.
 # - LGPL is permitted ONLY dynamically and unmodified (`linkage = "dynamic-lgpl"`) with license files shipped.
 # - All paths are relative to repository root (no `..`, no drive prefixes, no leading `/`).
 # - No hardcoded absolute paths anywhere.
-#
-# OpenColorIO (`native_ocio_dir = ""` in broadsword.toml) status:
-# - Verified AcademySoftwareFoundation/OpenColorIO GitHub releases (v2.4.2 .. v2.6.0) ship source tarballs
-#   ONLY (`OpenColorIO-2.6.0.tar.gz`) with no prebuilt Windows x64 C/C++ library/header archive.
-# - Official PyPI wheel (`opencolorio-2.6.0-cp313-cp313-win_amd64.whl`) contains `OpenColorIO_2_6.dll` and
-#   CLI tools only, with zero C/C++ headers (`include/OpenColorIO/*.h`) and zero MSVC `.lib` import libs.
-# - OpenColorIO exposes a C++17 API (no plain C ABI) and requires a multi-dependency CMake/MSVC source build
-#   (expat, yaml-cpp, pystring, Imath, minizip-ng, zlib, lcms2) plus a custom `extern "C"` wrapper shim.
-# - Per ADR 0003/Task 1, OpenColorIO is NOT stubbed or faked here; it remains unstaged until a verified
-#   Windows x64 SDK/wrapper distribution is built or published.
 
 schema_version = 1
 
@@ -78,4 +68,205 @@ required_paths = [
     "bin/lldb-dap.exe",
     "bin/liblldb.dll",
     "bin/lldb.exe",
+]
+
+[[packages]]
+id = "opencolorio"
+version = "2.6.0-3-clang64"
+license = "BSD-3-Clause"
+linkage = "dynamic-permissive"
+broadsword_key = "native_ocio_dir"
+rel_dir = "shared/native/opencolorio-2.6.0"
+license_files = [
+    "clang64/share/licenses/opencolorio/LICENSE",
+    "clang64/share/licenses/expat/COPYING",
+    "clang64/share/licenses/imath/LICENSE.md",
+    "clang64/share/licenses/yaml-cpp/LICENSE",
+    "clang64/share/licenses/minizip-ng/LICENSE",
+    "clang64/share/licenses/zlib/LICENSE",
+    "clang64/share/licenses/bzip2/LICENSE",
+    "clang64/share/licenses/xz/COPYING.0BSD",
+    "clang64/share/licenses/zstd/LICENSE",
+    "clang64/share/licenses/openssl/LICENSE",
+    "clang64/share/licenses/libc++-runtime/LICENSE",
+    "clang64/share/licenses/libunwind/LICENSE",
+]
+required_paths = [
+    "clang64/bin/libOpenColorIO_2_6.dll",
+    "clang64/bin/ocioconvert.exe",
+    "clang64/bin/ociocheck.exe",
+    "clang64/bin/ociochecklut.exe",
+    "clang64/include/OpenColorIO/OpenColorIO.h",
+    "clang64/lib/libOpenColorIO.dll.a",
+    "clang64/bin/libexpat-1.dll",
+    "clang64/bin/libImath-3_2.dll",
+    "clang64/bin/libyaml-cpp.dll",
+    "clang64/bin/libminizip-ng-1.dll",
+    "clang64/bin/libz-1.dll",
+    "clang64/bin/libbz2-1.dll",
+    "clang64/bin/liblzma-5.dll",
+    "clang64/bin/libzstd.dll",
+    "clang64/bin/libcrypto-4-x64.dll",
+    "clang64/bin/libc++.dll",
+    "clang64/bin/libunwind.dll",
+]
+components = [
+    { id = "opencolorio", version = "2.6.0-3", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-opencolorio-2.6.0-3-any.pkg.tar.zst", sha256 = "8b10a5a75a55698806d79a896319b69da0c0613a7f7d2661ad95b474fe5ab03f" },
+    { id = "expat", version = "2.11.0-1", license = "MIT", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-expat-2.11.0-1-any.pkg.tar.zst", sha256 = "38c999cf1512d5b32cbb95943d2a537e7c180ec2d3a29e8e7f69e868e1fd709c" },
+    { id = "imath", version = "3.2.3-3", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-imath-3.2.3-3-any.pkg.tar.zst", sha256 = "116f6fedcbc02366d865201200890ee9f7d3a6ade1427be218bfc88a19c50b16" },
+    { id = "yaml-cpp", version = "0.9.0-1", license = "MIT", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-yaml-cpp-0.9.0-1-any.pkg.tar.zst", sha256 = "b25eab012a0eeab26d5f9406ec94cad510980ccd1e052cd4ebbf13d251ba6cff" },
+    { id = "minizip-ng", version = "4.2.2-2", license = "Zlib", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-minizip-ng-4.2.2-2-any.pkg.tar.zst", sha256 = "9fd22ee9f5ad4dc495cde74ec0c2597d7401d214a5b173c74630d7bfb714bd5d" },
+    { id = "zlib", version = "1.4-2", license = "Zlib", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-zlib-1.4-2-any.pkg.tar.zst", sha256 = "346b9f1fec4339ed3a7ca0280de060bdfe8e52294193331c40629ca741a9b109" },
+    { id = "bzip2", version = "1.0.8-4", license = "bzip2-1.0.6", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst", sha256 = "bee14f4d52c1d58b59a17eb8953f1f4361689798d15709966a3d35ef7ce52dcf" },
+    { id = "xz", version = "5.8.5-1", license = "0BSD", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-xz-5.8.5-1-any.pkg.tar.zst", sha256 = "0003479a7aae2f2fb96b552eed266a0c68fa535af4594ccc82ea2f7f380b3f83", include_paths = ["clang64/bin/liblzma-5.dll", "clang64/share/licenses/xz/COPYING.0BSD"] },
+    { id = "zstd", version = "1.6.0-1", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-zstd-1.6.0-1-any.pkg.tar.zst", sha256 = "2b277df2602e6e862800c261b0bc7fd479b00cc51e20bb2123191536ab10605e" },
+    { id = "openssl", version = "4.1.1-2", license = "Apache-2.0", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-openssl-4.1.1-2-any.pkg.tar.zst", sha256 = "fda337a4615730068922776c5cddd27d4adf2ccea36083bb631b4927b138b31b" },
+    { id = "libcxx-runtime", version = "23.1.7-1", license = "Apache-2.0-with-LLVM-exception", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-libc%2B%2B-runtime-23.1.7-1-any.pkg.tar.zst", sha256 = "2c4a7c2bba695aa553cc62956feabec69f969a662eba80ec56166c3eaf6474d0" },
+    { id = "libunwind", version = "23.1.7-1", license = "Apache-2.0-with-LLVM-exception", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-libunwind-23.1.7-1-any.pkg.tar.zst", sha256 = "cc0386bd38f93baeca66e116efc8700364db7b80c5581646025e1479a0d4ab00" },
+]
+
+[[packages]]
+id = "occt"
+version = "8.0.2-novtk"
+license = "LGPL-2.1-only"
+linkage = "dynamic-lgpl"
+broadsword_key = "native_occt_dir"
+rel_dir = "shared/native/occt-8.0.2"
+license_files = [
+    "Library/share/doc/opencascade/LICENSE_LGPL_21.txt",
+    "Library/share/doc/opencascade/OCCT_LGPL_EXCEPTION.txt",
+    "licenses/freeimage/license-fi.txt",
+    "licenses/freetype/docs/FTL.TXT",
+    "licenses/libraw/libraw/LICENSE.LGPL",
+    "licenses/liblzma/COPYING.0BSD",
+]
+required_paths = [
+    "Library/bin/TKernel.dll",
+    "Library/bin/TKMath.dll",
+    "Library/bin/TKBRep.dll",
+    "Library/bin/TKTopAlgo.dll",
+    "Library/bin/TKPrim.dll",
+    "Library/bin/TKBO.dll",
+    "Library/bin/TKFillet.dll",
+    "Library/bin/TKMesh.dll",
+    "Library/bin/TKDESTEP.dll",
+    "Library/bin/TKService.dll",
+    "Library/bin/FreeImage.dll",
+    "Library/bin/freetype.dll",
+    "Library/bin/raw.dll",
+    "Library/bin/zlib.dll",
+    "Library/include/opencascade/BRepPrimAPI_MakeBox.hxx",
+    "Library/include/opencascade/STEPControl_Reader.hxx",
+    "Library/lib/TKernel.lib",
+    "Library/lib/TKDESTEP.lib",
+    "Library/share/opencascade/resources/XSTEPResource/STEP",
+]
+components = [
+    { id = "freeimage", version = "3.18.0", license = "FIPL-1.0", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/freeimage-3.18.0-h17567e8_27.conda", sha256 = "532b2ee17e2ccff72e8f7a7c6e608ab6a4dd2b61626dbbe0dc2987687e5557bc", info_paths = ["info/licenses/license-fi.txt"] },
+    { id = "freetype", version = "2.15.0", license = "FTL", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/freetype-2.15.0-h57928b3_0.conda", sha256 = "6f07e25f826794707158bdcdd00a9aa846e37378211ed5154a3cca2607611238", info_paths = ["info/licenses/docs/FTL.TXT"] },
+    { id = "imath", version = "3.2.3", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/imath-3.2.3-h1608b31_1.conda", sha256 = "0f1adaeaa4a9e0137fc61340f2d8389b87060a877d1c18186f1410ffb9f2fa92" },
+    { id = "lcms2", version = "2.20", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/lcms2-2.20-hf2c6c5f_0.conda", sha256 = "7389c5b7fafa0ff27466df34fdadb70c726ad4377f0d97aed8edbc7d0a948155" },
+    { id = "lerc", version = "4.3.0", license = "Apache-2.0", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/lerc-4.3.0-hd936e49_0.conda", sha256 = "e96230bcb2e65df55c14c52ef2cbd5b688482fbb8760de59688879edcdfa3679" },
+    { id = "libdeflate", version = "1.27", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libdeflate-1.27-h22eda64_0.conda", sha256 = "818c63ac4d871eacfbe36db93d65e1cc6a9f2faff2f020c15965918a799aa01d" },
+    { id = "libfreetype6", version = "2.15.0", license = "FTL", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libfreetype6-2.15.0-h4182333_0.conda", sha256 = "8fd2dde1988dd33ad0ada05c0236c6f8bd6899744ce5051b57def61eb79efba2" },
+    { id = "libjpeg-turbo", version = "3.2.1", license = "IJG AND BSD-3-Clause AND Zlib", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libjpeg-turbo-3.2.1-hfd05255_0.conda", sha256 = "195be7b2ff1eeff02b31cf366437a38d84560c2f6c4facd56b2969024f50957f" },
+    { id = "liblzma", version = "5.8.5", license = "0BSD", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/liblzma-5.8.5-h6590445_0.conda", sha256 = "c8704a72b5f515d1d952fcc0b9ded8c1b525b67443dd3968c7b382aecede0345", info_paths = ["info/licenses/COPYING.0BSD"] },
+    { id = "libpng", version = "1.6.59", license = "zlib-acknowledgement", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libpng-1.6.59-hdc8cecf_0.conda", sha256 = "36050852deae6edc98d7b71489b8d07254e2753c69bd524bf5784927cd1f0b2c" },
+    { id = "libraw", version = "0.22.3", license = "LGPL-2.1-only", linkage = "dynamic-lgpl", url = "https://conda.anaconda.org/conda-forge/win-64/libraw-0.22.3-h345c428_0.conda", sha256 = "714fe0773e45283575b3d3ccee67a0d3a3e792950e78da22503a84a3e9fb76aa", info_paths = ["info/licenses/libraw/LICENSE.LGPL"] },
+    { id = "libtiff", version = "4.7.2", license = "HPND", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libtiff-4.7.2-h6a3b6d3_4.conda", sha256 = "fc42f52a57c2c246d75fe0f749bc65a90977e1cf110ff817fdd281bb0e314fbd" },
+    { id = "libwebp-base", version = "1.6.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libwebp-base-1.6.0-h4d5522a_1.conda", sha256 = "4470d98d3178b0d45492eed4808afe421d2e7808352b8d06c2dc29166b75d94d" },
+    { id = "libzlib", version = "1.3.2", license = "Zlib", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libzlib-1.3.2-h6590445_4.conda", sha256 = "49fabae8c6e54e79121eebd0e627f564c6680ae7b7c8bf8c49a604f3002a8a42" },
+    { id = "occt", version = "8.0.2", license = "LGPL-2.1-only", linkage = "dynamic-lgpl", url = "https://conda.anaconda.org/conda-forge/win-64/occt-8.0.2-novtk_hb4c1897_101.conda", sha256 = "376e3ac3503d282c097d607aee4c0c16e9513901e350104c5bdfc25c6daaaf5b" },
+    { id = "openexr", version = "3.5.5", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/openexr-3.5.5-h455ad1b_2.conda", sha256 = "f140f58a8ed15db08499da7370e590879b45774bcf0ef7d8b52b1800f893f961" },
+    { id = "openjpeg", version = "2.5.4", license = "BSD-2-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/openjpeg-2.5.4-h90fa87c_2.conda", sha256 = "d1c630ccd9ae0898b48d84e986f4c330f66a25e535f99efe8cbf03f042b33da5" },
+    { id = "openjph", version = "0.33.0", license = "BSD-2-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/openjph-0.33.0-hf13a347_0.conda", sha256 = "0df9d040a87995d644a08761306cfc28298b9e4ae78ef6c42bca982915fe5581" },
+    { id = "zstd", version = "1.6.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/zstd-1.6.0-h49982e4_0.conda", sha256 = "695ba7625e42c1daf7d8bc1182ffa323c3792c56bda054bf29a2a4536b40b039" },
+]
+
+[[packages]]
+id = "proj-gdal"
+version = "9.9.0-3.13.3"
+license = "LGPL-2.1-only"
+linkage = "dynamic-lgpl"
+broadsword_key = "native_proj_gdal_dir"
+rel_dir = "shared/native/proj-gdal-3.13.3"
+license_files = [
+    "Library/share/doc/proj/COPYING",
+    "Library/share/gdal/LICENSE.TXT",
+    "licenses/geos/COPYING",
+    "licenses/libiconv/COPYING.LIB",
+    "licenses/liblzma/COPYING.0BSD",
+]
+required_paths = [
+    "Library/bin/proj_9.dll",
+    "Library/bin/gdal.dll",
+    "Library/bin/geos_c.dll",
+    "Library/bin/iconv.dll",
+    "Library/bin/spatialite.dll",
+    "Library/bin/archive.dll",
+    "Library/bin/sqlite3.dll",
+    "Library/bin/libcurl.dll",
+    "Library/bin/libcrypto-3-x64.dll",
+    "Library/bin/libssl-3-x64.dll",
+    "Library/include/proj.h",
+    "Library/include/gdal.h",
+    "Library/include/ogr_api.h",
+    "Library/share/proj/proj.db",
+    "Library/share/gdal/cubewerx_extra.wkt",
+]
+components = [
+    { id = "blosc", version = "1.21.7", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/blosc-1.21.7-hfbd7581_3.conda", sha256 = "cf8e9411fa000f056e4e18f01fa82fd3e45fca157240b6a7da1dbceb950312b7" },
+    { id = "bzip2", version = "1.0.8", license = "bzip2-1.0.6", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/bzip2-1.0.8-h0ad9c76_10.conda", sha256 = "04767466ee9227c9c57ab2c6503e0149177d34111c7418d2f420297acb1eb229" },
+    { id = "freexl", version = "2.0.0", license = "MPL-1.1", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/freexl-2.0.0-h037be62_3.conda", sha256 = "32cb8a3f4c818bccf88bd82f1959f4a62f700234a0639009fc24b81aa5201b25" },
+    { id = "geos", version = "3.15.1", license = "LGPL-2.1-only", linkage = "dynamic-lgpl", url = "https://conda.anaconda.org/conda-forge/win-64/geos-3.15.1-he7359fe_0.conda", sha256 = "fc28a4209882a254a8892dce1b4ac2d51bcfa2a02a21d7cf8c3d4fe00d75122b", info_paths = ["info/licenses/COPYING"] },
+    { id = "icu", version = "79.1", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/icu-79.1-h5112557_0.conda", sha256 = "f5ffc5548ff51e7fb8949eca909b919ff465401f8d8a79f5fec1d11f9d27b832" },
+    { id = "lerc", version = "4.3.0", license = "Apache-2.0", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/lerc-4.3.0-hd936e49_0.conda", sha256 = "e96230bcb2e65df55c14c52ef2cbd5b688482fbb8760de59688879edcdfa3679" },
+    { id = "libarchive", version = "3.8.11", license = "BSD-2-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libarchive-3.8.11-lgpl_heeb689f_2.conda", sha256 = "f8714cc43b80056ae9085fd1d6346f66c99875ccdae06fc82f9381b78e835313" },
+    { id = "libbrotlicommon", version = "1.2.1", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libbrotlicommon-1.2.1-hf02afa3_1.conda", sha256 = "ed187235399123ab072168af25ecf8be23f6d1e513a007c35b8bd2942d12eb8d" },
+    { id = "libbrotlidec", version = "1.2.1", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libbrotlidec-1.2.1-h84f9c24_1.conda", sha256 = "55a5c6ed5b70f92abee4761462b79179ddfd8aed79594bcc7dfd1e7eb6db6be3" },
+    { id = "libbrotlienc", version = "1.2.1", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libbrotlienc-1.2.1-he2a975b_1.conda", sha256 = "09fb371c65cea8a0b81870dd08d012b5280ce85ef614293641dd0c748897bdc1" },
+    { id = "libcurl", version = "8.23.0", license = "curl", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libcurl-8.23.0-hbbc124c_1.conda", sha256 = "060150a24accc4cb13d9b8b7ae051c844eb05c6cc247616913234c27a93b8f19" },
+    { id = "libdeflate", version = "1.27", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libdeflate-1.27-h22eda64_0.conda", sha256 = "818c63ac4d871eacfbe36db93d65e1cc6a9f2faff2f020c15965918a799aa01d" },
+    { id = "libexpat", version = "2.11.0", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libexpat-2.11.0-h5461014_0.conda", sha256 = "3821f2020adeeb3f9f43d25a160f97f062b75406cc66e651af62620eaeccd53b" },
+    { id = "libgdal-core", version = "3.13.3", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libgdal-core-3.13.3-hc750d8e_17.conda", sha256 = "88fdb19c248a5b5bd1319a3274aee8fe3e70e3df49b578afb455ca729c2be51c" },
+    { id = "libhwy", version = "1.4.0", license = "Apache-2.0 OR BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libhwy-1.4.0-h2419aca_2.conda", sha256 = "1025cfd41fde07c7b99020ac0e177bf20b2b95c9268b0d27a6b016677333ec36" },
+    { id = "libiconv", version = "1.18", license = "LGPL-2.1-only", linkage = "dynamic-lgpl", url = "https://conda.anaconda.org/conda-forge/win-64/libiconv-1.18-hc1393d2_3.conda", sha256 = "35e04e3ddac7720fc7c550a1c9f998604299d6a7bd1f3ec9b2825d825061daa2", info_paths = ["info/licenses/COPYING.LIB"] },
+    { id = "libjpeg-turbo", version = "3.2.1", license = "IJG AND BSD-3-Clause AND Zlib", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libjpeg-turbo-3.2.1-hfd05255_0.conda", sha256 = "195be7b2ff1eeff02b31cf366437a38d84560c2f6c4facd56b2969024f50957f" },
+    { id = "libjxl", version = "0.13.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libjxl-0.13.0-h932607e_0.conda", sha256 = "70ab2aa13da58f8071708b8c277066f7f11cb23c7478e0a9846e140176bdfc20" },
+    { id = "liblzma", version = "5.8.5", license = "0BSD", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/liblzma-5.8.5-h6590445_0.conda", sha256 = "c8704a72b5f515d1d952fcc0b9ded8c1b525b67443dd3968c7b382aecede0345", info_paths = ["info/licenses/COPYING.0BSD"] },
+    { id = "libpng", version = "1.6.59", license = "zlib-acknowledgement", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libpng-1.6.59-hdc8cecf_0.conda", sha256 = "36050852deae6edc98d7b71489b8d07254e2753c69bd524bf5784927cd1f0b2c" },
+    { id = "libpsl", version = "0.23.1", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libpsl-0.23.1-h4dcadd6_2.conda", sha256 = "298fc481b7fb42aae5c4fec7a24074fe5784775afd02a9231ddd2e543a7d7510" },
+    { id = "libspatialite", version = "5.1.0", license = "MPL-1.1", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libspatialite-5.1.0-lgpl_h50f3b5e_24.conda", sha256 = "0f3c7b9f99f6deeaae4933ec6e6249f5b601200211c9826aca10b1fd47b25da7" },
+    { id = "libsqlite", version = "3.55.0", license = "blessing", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libsqlite-3.55.0-h6990d8e_100.conda", sha256 = "d54bb174f8366766280a1383561afb923c0053e9eb350d47ac72d670597fe66b" },
+    { id = "libssh2", version = "1.11.1", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libssh2-1.11.1-h7d29b90_3.conda", sha256 = "39fecd90ac3ba723c9ee94d39de17d67ef013c1a99cd091f921beb716167331d" },
+    { id = "libtiff", version = "4.7.2", license = "HPND", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libtiff-4.7.2-h6a3b6d3_4.conda", sha256 = "fc42f52a57c2c246d75fe0f749bc65a90977e1cf110ff817fdd281bb0e314fbd" },
+    { id = "libwebp-base", version = "1.6.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libwebp-base-1.6.0-h4d5522a_1.conda", sha256 = "4470d98d3178b0d45492eed4808afe421d2e7808352b8d06c2dc29166b75d94d" },
+    { id = "libxml2-16", version = "2.15.4", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libxml2-16-2.15.4-hff74698_2.conda", sha256 = "644c4dacc70fdeba91fb073789d9efbcdb2442d389c0489764f0dede226a8849" },
+    { id = "libzlib", version = "1.3.2", license = "Zlib", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libzlib-1.3.2-h6590445_4.conda", sha256 = "49fabae8c6e54e79121eebd0e627f564c6680ae7b7c8bf8c49a604f3002a8a42" },
+    { id = "lz4-c", version = "1.11.1", license = "BSD-2-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/lz4-c-1.11.1-h6a83c73_0.conda", sha256 = "2a24b345cf469865d5d84d6daf4cc7b02cf135af1f88041c3933ac58ca523139" },
+    { id = "minizip", version = "4.2.2", license = "Zlib", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/minizip-4.2.2-h4751c50_3.conda", sha256 = "f9d55c550c8e1afff703843db1f0b0eede0abe4f5c601f0ce4dabba3e98dff87" },
+    { id = "muparser", version = "2.3.5", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/muparser-2.3.5-h5112557_1.conda", sha256 = "65c4ae59ba5b4b557b4ce79632fb0d01cdcfe0894ed742d9f129442353de7b4a" },
+    { id = "openssl", version = "3.6.5", license = "Apache-2.0", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/openssl-3.6.5-hf411b9b_0.conda", sha256 = "bc44625e0c6d83f3e02b5f6adc01e0e3ca7001d3d94e24959591a57f5a011b9a" },
+    { id = "pcre2", version = "10.49", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/pcre2-10.49-h8466c1e_0.conda", sha256 = "78f6df5c499f668989dc8967c6ab24af3e2529d0bf53ce983c7a8d713c39239f" },
+    { id = "proj", version = "9.9.0", license = "MIT", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/proj-9.9.0-hd30e2cd_1.conda", sha256 = "c389c09ba963c2e9288b77dab3ee817dc3edd4aeabd534d945c0760c9db14108" },
+    { id = "snappy", version = "1.3.1", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/snappy-1.3.1-hc23be69_2.conda", sha256 = "1db196cb4fa3ea79c6c7d6e2435e6673ba0432dda83a18c95c59c45969d6bb58" },
+    { id = "xerces-c", version = "3.3.0", license = "Apache-2.0", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/xerces-c-3.3.0-hac47afa_3.conda", sha256 = "3fe6814b7acbd373943ef5c679ccd082c6d8cdc7982798e2dcf9b4eb57a4b339" },
+    { id = "zstd", version = "1.6.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/zstd-1.6.0-h49982e4_0.conda", sha256 = "695ba7625e42c1daf7d8bc1182ffa323c3792c56bda054bf29a2a4536b40b039" },
+]
+
+[[packages]]
+id = "openusd-fixtures"
+version = "Kitchen_set"
+license = "TOST-1.0"
+linkage = "header-only"
+broadsword_key = "native_usd_fixtures_dir"
+url = "https://openusd.org/files/Kitchen_set.zip"
+sha256 = "5ebb2de6bce973af9ab96da362ad2e7732337062acf3a4b8e782d076aec1625f"
+rel_dir = "shared/native/openusd-fixtures"
+strip_prefix = "Kitchen_set"
+license_files = ["LICENSE.txt"]
+required_paths = [
+    "Kitchen_set.usd",
+    "Kitchen_set_instanced.usd",
+    "assets/Ball/Ball.usd",
 ]
