@@ -1,0 +1,1241 @@
+//! OpenUSD bridge powered by pure-Rust `openusd` + `openusd-schemas`.
+//!
+//! Supports `.usd`, `.usda`, `.usdc` (binary crate), and `.usdz` packages via
+//! `openusd::usd::Stage`, extracting an immutable, `Send + Sync` [`UsdSceneSnapshot`]
+//! while confining `!Send`/`!Sync` `openusd::usd::Stage` handles inside loader scope.
+//!
+//! Matrix convention note: OpenUSD (`gf::Mat4d`, matching Pixar C++ `GfMatrix4d`)
+//! uses row-major row-vector matrices (`v_out = v_in * M`, translation in row 3),
+//! whereas `scene::math::Mat4` uses row-major column-vector matrices
+//! (`v_out = M * v_in`, translation in column 3). This bridge transposes every
+//! 4x4 matrix across the boundary so transforms compose identically in Broadsword.
+
+use crate::hierarchy::Node;
+use crate::math::{Mat4, Quat, Vec3};
+use crate::scene::{Mesh, Scene};
+use crate::transform::Transform;
+use openusd::usd::{self, InitialLoadSet, PrimPredicate, SchemaBase, Stage, TimeCode};
+use openusd::{gf, sdf, usd_utils, vt};
+use openusd_schemas::geom::{
+    self, GprimSchema, ImageableExt, MeshSchema, PointBasedSchema, PrimvarsAPI, XformableExt,
+};
+use openusd_schemas::shade::{self, MaterialBindingAPI};
+use openusd_schemas::skel;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::path::Path;
+
+/// Errors returned by the OpenUSD bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenUsdError {
+    Open(String),
+    Schema(String),
+    InvalidPath(String),
+    InvalidTopology(String),
+    Export(String),
+    Io(String),
+}
+
+impl fmt::Display for OpenUsdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open(msg) => write!(f, "openusd open failed: {msg}"),
+            Self::Schema(msg) => write!(f, "openusd schema error: {msg}"),
+            Self::InvalidPath(msg) => write!(f, "invalid USD path: {msg}"),
+            Self::InvalidTopology(msg) => write!(f, "invalid mesh topology: {msg}"),
+            Self::Export(msg) => write!(f, "openusd export failed: {msg}"),
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenUsdError {}
+
+impl From<openusd::Error> for OpenUsdError {
+    fn from(err: openusd::Error) -> Self {
+        Self::Open(err.to_string())
+    }
+}
+
+impl From<openusd_schemas::SchemaError> for OpenUsdError {
+    fn from(err: openusd_schemas::SchemaError) -> Self {
+        Self::Schema(err.to_string())
+    }
+}
+
+impl From<std::io::Error> for OpenUsdError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
+}
+
+impl From<sdf::PathParseError> for OpenUsdError {
+    fn from(err: sdf::PathParseError) -> Self {
+        Self::InvalidPath(err.to_string())
+    }
+}
+
+impl From<usd::StageAuthoringError> for OpenUsdError {
+    fn from(err: usd::StageAuthoringError) -> Self {
+        Self::Export(err.to_string())
+    }
+}
+
+/// Configuration for loading a USD stage into a [`UsdSceneSnapshot`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdLoadOptions {
+    /// Frame time code at which to sample attributes and transforms (`None` = default time).
+    pub time_code: Option<f64>,
+    /// Whether to load payload arcs on stage population (`true` = `LoadAll`, `false` = `LoadNone`).
+    pub load_payloads: bool,
+    /// Whether traversal descends into native instance proxies (`PrimPredicate::DEFAULT_PROXIES`).
+    pub traverse_instance_proxies: bool,
+    /// Optional stage population mask prim paths (empty = unmasked).
+    pub population_mask: Vec<String>,
+}
+
+impl Default for UsdLoadOptions {
+    fn default() -> Self {
+        Self {
+            time_code: None,
+            load_payloads: true,
+            traverse_instance_proxies: true,
+            population_mask: Vec::new(),
+        }
+    }
+}
+
+/// Composed prim summary in Broadsword's column-vector matrix convention.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdPrimInfo {
+    pub path: String,
+    pub name: String,
+    pub parent_path: Option<String>,
+    pub type_name: String,
+    pub is_instance: bool,
+    pub is_instance_proxy: bool,
+    pub visible: bool,
+    pub local_transform_f64: [[f64; 4]; 4],
+    pub world_transform_f64: [[f64; 4]; 4],
+    pub world_transform: Mat4,
+}
+
+/// Primvar interpolation mode matching `UsdGeom` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsdInterpolation {
+    Constant,
+    Uniform,
+    Varying,
+    Vertex,
+    FaceVarying,
+}
+
+impl UsdInterpolation {
+    fn from_schema(interp: geom::Interpolation) -> Self {
+        match interp {
+            geom::Interpolation::Constant => Self::Constant,
+            geom::Interpolation::Uniform => Self::Uniform,
+            geom::Interpolation::Varying => Self::Varying,
+            geom::Interpolation::Vertex => Self::Vertex,
+            geom::Interpolation::FaceVarying => Self::FaceVarying,
+        }
+    }
+}
+
+/// Triangulated mesh extracted from a `UsdGeomMesh` prim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdMesh {
+    pub path: String,
+    pub world_transform: Mat4,
+    pub world_transform_f64: [[f64; 4]; 4],
+    pub visible: bool,
+    pub double_sided: bool,
+    pub orientation: String,
+    pub points: Vec<[f32; 3]>,
+    pub face_vertex_counts: Vec<i32>,
+    pub face_vertex_indices: Vec<i32>,
+    /// Triangulated vertex indices into `points` (length is a multiple of 3).
+    pub triangle_indices: Vec<u32>,
+    /// Triangulated corner indices into `face_vertex_indices` (length matches `triangle_indices`).
+    pub triangle_corner_indices: Vec<u32>,
+    pub normals_interpolation: Option<UsdInterpolation>,
+    pub normals: Vec<[f32; 3]>,
+    /// Normals expanded per triangle corner (`triangle_indices.len()` when `normals` is present).
+    pub triangle_corner_normals: Vec<[f32; 3]>,
+    pub st_interpolation: Option<UsdInterpolation>,
+    pub st_uvs: Vec<[f32; 2]>,
+    /// UVs expanded per triangle corner (`triangle_indices.len()` when `st` is present).
+    pub triangle_corner_uvs: Vec<[f32; 2]>,
+    pub material_path: Option<String>,
+}
+
+/// Asset reference for a texture connected to a `UsdPreviewSurface` input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsdTextureRef {
+    pub asset_path: String,
+    pub resolved_path: Option<String>,
+}
+
+/// Scalar, color, or texture-driven `UsdPreviewSurface` channel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsdChannel<T> {
+    Unset,
+    Value(T),
+    Texture(UsdTextureRef),
+}
+
+impl<T> UsdChannel<T> {
+    pub fn value(&self) -> Option<&T> {
+        match self {
+            Self::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn texture(&self) -> Option<&UsdTextureRef> {
+        match self {
+            Self::Texture(tex) => Some(tex),
+            _ => None,
+        }
+    }
+}
+
+/// Decoded `UsdPreviewSurface` shading parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdPreviewSurfaceData {
+    pub shader_path: String,
+    pub diffuse_color: UsdChannel<[f32; 3]>,
+    pub emissive_color: UsdChannel<[f32; 3]>,
+    pub specular_color: UsdChannel<[f32; 3]>,
+    pub metallic: UsdChannel<f32>,
+    pub roughness: UsdChannel<f32>,
+    pub clearcoat: UsdChannel<f32>,
+    pub clearcoat_roughness: UsdChannel<f32>,
+    pub opacity: UsdChannel<f32>,
+    pub opacity_threshold: UsdChannel<f32>,
+    pub ior: UsdChannel<f32>,
+    pub normal: UsdChannel<[f32; 3]>,
+    pub occlusion: UsdChannel<f32>,
+}
+
+/// Composed `UsdShadeMaterial` prim and its optional `UsdPreviewSurface`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdMaterial {
+    pub path: String,
+    pub preview_surface: Option<UsdPreviewSurfaceData>,
+}
+
+/// Composed `UsdSkelSkeleton` hierarchy and poses at the sampled frame time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkeletonData {
+    pub path: String,
+    pub joints: Vec<String>,
+    pub parent_indices: Vec<i32>,
+    pub bind_transforms_f64: Vec<[[f64; 4]; 4]>,
+    pub rest_local_transforms_f64: Vec<[[f64; 4]; 4]>,
+    pub world_joint_transforms_f64: Vec<[[f64; 4]; 4]>,
+}
+
+/// Per-prim `UsdSkelBindingAPI` skinning weights and joint influences.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkinnedMeshBinding {
+    pub mesh_path: String,
+    pub skeleton_path: Option<String>,
+    pub is_rigidly_deformed: bool,
+    pub influences_per_component: usize,
+    pub joint_indices: Vec<i32>,
+    pub joint_weights: Vec<f32>,
+    pub geom_bind_transform_f64: [[f64; 4]; 4],
+    pub skinning_method: String,
+    pub joint_order: Option<Vec<String>>,
+    pub blend_shapes: Vec<String>,
+}
+
+/// Immutable, thread-safe snapshot of a composed USD stage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSceneSnapshot {
+    pub root_layer_id: String,
+    pub default_prim: Option<String>,
+    pub up_axis: Option<String>,
+    pub meters_per_unit: Option<f64>,
+    pub start_time_code: Option<f64>,
+    pub end_time_code: Option<f64>,
+    pub time_codes_per_second: Option<f64>,
+    pub composition_errors: Vec<String>,
+    pub prims: Vec<UsdPrimInfo>,
+    pub meshes: Vec<UsdMesh>,
+    pub materials: Vec<UsdMaterial>,
+    pub skeletons: Vec<UsdSkeletonData>,
+    pub skinned_bindings: Vec<UsdSkinnedMeshBinding>,
+}
+
+impl UsdSceneSnapshot {
+    /// Look up a prim record by exact USD path.
+    pub fn prim(&self, path: &str) -> Option<&UsdPrimInfo> {
+        self.prims.iter().find(|p| p.path == path)
+    }
+
+    /// Look up a mesh record by exact USD path.
+    pub fn mesh(&self, path: &str) -> Option<&UsdMesh> {
+        self.meshes.iter().find(|m| m.path == path)
+    }
+
+    /// Total authored `points` vertex count summed across all extracted meshes.
+    pub fn total_vertex_count(&self) -> usize {
+        self.meshes.iter().map(|m| m.points.len()).sum()
+    }
+
+    /// Total polygon face count summed across all extracted meshes.
+    pub fn total_face_count(&self) -> usize {
+        self.meshes.iter().map(|m| m.face_vertex_counts.len()).sum()
+    }
+
+    /// Total triangulated triangle count summed across all extracted meshes.
+    pub fn total_triangle_count(&self) -> usize {
+        self.meshes.iter().map(|m| m.triangle_indices.len() / 3).sum()
+    }
+
+    /// Convert extracted meshes and hierarchy into Broadsword's [`Scene`].
+    pub fn to_scene(&self) -> Result<Scene, OpenUsdError> {
+        let mut scene = Scene::default();
+        let mut path_to_node = BTreeMap::new();
+        for prim in &self.prims {
+            let parent = prim
+                .parent_path
+                .as_deref()
+                .and_then(|p| path_to_node.get(p).copied());
+            let transform = decompose_local_transform(&prim.local_transform_f64);
+            let node_idx = scene.hierarchy.nodes.len();
+            scene.hierarchy.nodes.push(Node {
+                parent,
+                mesh: None,
+                transform,
+            });
+            path_to_node.insert(prim.path.as_str(), node_idx);
+        }
+        for usd_mesh in &self.meshes {
+            let Some(&node_idx) = path_to_node.get(usd_mesh.path.as_str()) else {
+                continue;
+            };
+            let mesh_idx = scene.meshes.len();
+            scene.meshes.push(Mesh {
+                positions: usd_mesh.points.clone(),
+                indices: usd_mesh.triangle_indices.clone(),
+            });
+            scene.hierarchy.nodes[node_idx].mesh = Some(u32::try_from(mesh_idx).map_err(|_| {
+                OpenUsdError::InvalidTopology("mesh count exceeded u32::MAX".into())
+            })?);
+        }
+        Ok(scene)
+    }
+}
+
+/// Open a `.usd`, `.usda`, `.usdc`, or `.usdz` stage from disk and extract a [`UsdSceneSnapshot`].
+pub fn load_stage(path: &Path, options: &UsdLoadOptions) -> Result<UsdSceneSnapshot, OpenUsdError> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| OpenUsdError::InvalidPath(path.display().to_string()))?;
+    let stage = open_stage_with_options(path_str, options)?;
+    extract_snapshot(&stage, options)
+}
+
+/// Evaluate world transforms (in `scene::math::Mat4` column-vector convention) for
+/// `prim_paths` across multiple `times` in a single composed stage pass.
+pub fn sample_world_transforms_at(
+    path: &Path,
+    prim_paths: &[&str],
+    times: &[f64],
+    options: &UsdLoadOptions,
+) -> Result<Vec<Vec<Mat4>>, OpenUsdError> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| OpenUsdError::InvalidPath(path.display().to_string()))?;
+    let stage = open_stage_with_options(path_str, options)?;
+    let prims = prim_paths
+        .iter()
+        .map(|p| stage.prim(*p).map_err(OpenUsdError::from))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut xform_cache = geom::XformCache::default();
+    let mut frames = Vec::with_capacity(times.len());
+    for &t in times {
+        xform_cache.set_time(Some(TimeCode::new(t)));
+        let mut frame_mats = Vec::with_capacity(prims.len());
+        for prim in &prims {
+            let mat = xform_cache.local_to_world_transform(prim)?;
+            frame_mats.push(mat4d_to_scene_mat4(mat));
+        }
+        frames.push(frame_mats);
+    }
+    Ok(frames)
+}
+
+/// Export a Broadsword [`Scene`] to `.usda`, `.usdc`, or `.usdz` using `openusd`.
+pub fn export_scene(scene: &Scene, out_path: &Path) -> Result<(), OpenUsdError> {
+    let stage = build_stage_from_scene(scene)?;
+    write_stage_to_path(&stage, out_path)
+}
+
+/// Package an existing on-disk USD root layer and all of its dependencies
+/// (sublayers, references, payloads, textures) into a 64-byte-aligned `.usdz` archive.
+/// Returns any unresolved layer dependency identifiers skipped during packaging.
+pub fn package_usdz(root_layer_path: &Path, out_usdz_path: &Path) -> Result<Vec<String>, OpenUsdError> {
+    let root_str = root_layer_path
+        .to_str()
+        .ok_or_else(|| OpenUsdError::InvalidPath(root_layer_path.display().to_string()))?;
+    let stage = open_stage_with_options(root_str, &UsdLoadOptions::default())?;
+    let root_id = stage.root_layer().identifier().to_owned();
+    let skipped = usd_utils::create_usdz_package(&stage, root_id.as_str(), out_usdz_path, None)?;
+    Ok(skipped)
+}
+
+/// Build an in-memory `openusd::usd::Stage` from a Broadsword [`Scene`].
+fn build_stage_from_scene(scene: &Scene) -> Result<Stage, OpenUsdError> {
+    let stage = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .in_memory("export.usda")?;
+    geom::set_stage_up_axis(&stage, geom::UpAxis::Y)
+        .map_err(|e| OpenUsdError::Export(e.to_string()))?;
+    stage
+        .set_stage_metadata(geom::tokens::METERS_PER_UNIT, 1.0_f64)
+        .map_err(|e| OpenUsdError::Export(e.to_string()))?;
+
+    let nodes = &scene.hierarchy.nodes;
+    let mut children = vec![Vec::new(); nodes.len()];
+    let mut roots = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(parent) = node.parent {
+            let parent_bucket = children
+                .get_mut(parent)
+                .ok_or_else(|| OpenUsdError::InvalidTopology(format!("invalid parent index {parent}")))?;
+            parent_bucket.push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+
+    let mut stack: Vec<(usize, String)> = roots
+        .into_iter()
+        .rev()
+        .map(|i| (i, format!("/n{i}")))
+        .collect();
+    let mut first_root = None;
+    while let Some((idx, prim_path)) = stack.pop() {
+        if first_root.is_none() {
+            first_root = Some(format!("n{idx}"));
+        }
+        let node = &nodes[idx];
+        let xformable = if let Some(mesh_idx) = node.mesh {
+            let mesh = scene
+                .meshes
+                .get(mesh_idx as usize)
+                .ok_or_else(|| OpenUsdError::InvalidTopology(format!("invalid mesh index {mesh_idx}")))?;
+            let usd_mesh = geom::Mesh::define(&stage, prim_path.as_str())?;
+            let points: Vec<gf::Vec3f> = mesh
+                .positions
+                .iter()
+                .map(|&[x, y, z]| gf::vec3f(x, y, z))
+                .collect();
+            let tri_count = mesh.indices.len() / 3;
+            let face_vertex_counts = vec![3_i32; tri_count];
+            let face_vertex_indices: Vec<i32> = mesh
+                .indices
+                .iter()
+                .map(|&v| i32::try_from(v))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| OpenUsdError::InvalidTopology("vertex index exceeds i32::MAX".into()))?;
+            usd_mesh
+                .create_points_attr()?
+                .set(vt::Value::Vec3fVec(points))?;
+            usd_mesh
+                .create_face_vertex_counts_attr()?
+                .set(vt::Value::IntVec(face_vertex_counts))?;
+            usd_mesh
+                .create_face_vertex_indices_attr()?
+                .set(vt::Value::IntVec(face_vertex_indices))?;
+            geom::Xformable::from_prim_unchecked(usd_mesh.prim().clone())
+        } else {
+            let xform = geom::Xform::define(&stage, prim_path.as_str())?;
+            geom::Xformable::from_prim_unchecked(xform.prim().clone())
+        };
+
+        let t = node.transform.translation;
+        let [qx, qy, qz, qw] = node.transform.rotation.components();
+        let s = node.transform.scale;
+        xformable
+            .set_translate(gf::vec3d(f64::from(t.x), f64::from(t.y), f64::from(t.z)))?
+            .set_orient(gf::quatf(qw, qx, qy, qz))?
+            .set_scale(gf::vec3f(s.x, s.y, s.z))?;
+
+        for &child in children[idx].iter().rev() {
+            stack.push((child, format!("{prim_path}/n{child}")));
+        }
+    }
+
+    if let Some(default_prim) = first_root {
+        stage
+            .set_default_prim(default_prim.as_str())
+            .map_err(|e| OpenUsdError::Export(e.to_string()))?;
+    }
+    Ok(stage)
+}
+
+fn write_stage_to_path(stage: &Stage, out_path: &Path) -> Result<(), OpenUsdError> {
+    let out_str = out_path
+        .to_str()
+        .ok_or_else(|| OpenUsdError::InvalidPath(out_path.display().to_string()))?;
+    if out_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("usdz"))
+    {
+        let flattened = stage.flatten()?;
+        usd_utils::create_usdz_package(stage, &flattened, out_path, Some("root.usdc"))?;
+    } else {
+        stage
+            .root_layer()
+            .export(out_str)
+            .map_err(|e| OpenUsdError::Export(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn open_stage_with_options(path_str: &str, options: &UsdLoadOptions) -> Result<Stage, OpenUsdError> {
+    let load_set = if options.load_payloads {
+        InitialLoadSet::LoadAll
+    } else {
+        InitialLoadSet::LoadNone
+    };
+    let mut builder = Stage::builder()
+        .schema_registry(openusd_schemas::schema_registry())
+        .load(load_set);
+    if !options.population_mask.is_empty() {
+        let mask = usd::StagePopulationMask::new(options.population_mask.iter().map(String::as_str))
+            .map_err(|e| OpenUsdError::InvalidPath(e.to_string()))?;
+        builder = builder.mask(mask);
+    }
+    Ok(builder.open(path_str)?)
+}
+
+fn extract_snapshot(stage: &Stage, options: &UsdLoadOptions) -> Result<UsdSceneSnapshot, OpenUsdError> {
+    let time = options.time_code.map(TimeCode::new);
+    let predicate = if options.traverse_instance_proxies {
+        PrimPredicate::DEFAULT_PROXIES
+    } else {
+        PrimPredicate::DEFAULT
+    };
+
+    let mut xform_cache = geom::XformCache::new(time);
+    let mut binding_cache = shade::BindingCache::default();
+
+    let mut prim_paths = Vec::new();
+    stage.traverse(predicate, |p| prim_paths.push(p.clone()))?;
+
+    let mut prims = Vec::with_capacity(prim_paths.len());
+    let mut meshes = Vec::new();
+    let mut materials = Vec::new();
+    let mut seen_materials = HashSet::new();
+    let mut skel_roots = Vec::new();
+    let mut standalone_skels = Vec::new();
+
+    for path in prim_paths {
+        let prim = stage.prim(path.clone())?;
+        let (local_raw, _resets) = xform_cache.local_transform(&prim)?;
+        let world_raw = xform_cache.local_to_world_transform(&prim)?;
+        let visible = geom::Imageable::from_prim(prim.clone())?
+            .map(|img| img.compute_visibility(time))
+            .transpose()?
+            .is_none_or(|v| v != geom::Visibility::Invisible);
+        let type_name = prim
+            .type_name()?
+            .map(|t| t.as_str().to_owned())
+            .unwrap_or_default();
+        let parent_path = prim.parent().and_then(|p| {
+            let s = p.path().as_str();
+            (s != "/").then(|| s.to_owned())
+        });
+
+        prims.push(UsdPrimInfo {
+            path: path.as_str().to_owned(),
+            name: path.name().unwrap_or_default().to_owned(),
+            parent_path,
+            type_name,
+            is_instance: prim.is_instance()?,
+            is_instance_proxy: prim.is_instance_proxy()?,
+            visible,
+            local_transform_f64: mat4d_to_scene_rows_f64(local_raw),
+            world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+            world_transform: mat4d_to_scene_mat4(world_raw),
+        });
+
+        if let Some(usd_mesh) = geom::Mesh::get(stage, path.clone())? {
+            let mat_path = MaterialBindingAPI::from_prim_unchecked(prim.clone())
+                .resolve_binding(shade::tokens::ALL_PURPOSE, true, &mut binding_cache)?
+                .map(|resolved| resolved.material_path().as_str().to_owned());
+            if let Some(mp) = &mat_path {
+                if seen_materials.insert(mp.clone()) {
+                    if let Ok(mat_sdf) = sdf::path(mp.as_str()) {
+                        if let Some(mat) = extract_material(stage, &mat_sdf)? {
+                            materials.push(mat);
+                        }
+                    }
+                }
+            }
+            meshes.push(extract_mesh(&usd_mesh, time, world_raw, visible, mat_path)?);
+        }
+
+        if let Some(mat) = shade::Material::get(stage, path.clone())? {
+            if seen_materials.insert(path.as_str().to_owned()) {
+                if let Some(mat_data) = extract_material(stage, mat.path())? {
+                    materials.push(mat_data);
+                }
+            }
+        }
+
+        if let Some(root) = skel::Root::get(stage, path.clone())? {
+            skel_roots.push(root);
+        }
+        if let Some(skeleton) = skel::Skeleton::get(stage, path)? {
+            standalone_skels.push(skeleton);
+        }
+    }
+
+    let (skeletons, skinned_bindings) =
+        extract_skel_data(stage, predicate, &skel_roots, &standalone_skels, &mut xform_cache)?;
+
+    let up_axis = geom::stage_up_axis(stage)
+        .ok()
+        .map(|a| a.as_token().to_owned());
+    let meters_per_unit = geom::stage_meters_per_unit(stage).ok();
+    let (start_time_code, end_time_code, time_codes_per_second) =
+        if stage.has_authored_time_code_range() {
+            (
+                Some(stage.start_time_code()),
+                Some(stage.end_time_code()),
+                Some(stage.time_codes_per_second()),
+            )
+        } else {
+            (None, None, None)
+        };
+    let composition_errors = stage
+        .composition_errors()
+        .into_iter()
+        .map(|diag| diag.to_string())
+        .collect();
+
+    Ok(UsdSceneSnapshot {
+        root_layer_id: stage.root_layer().identifier().to_owned(),
+        default_prim: stage.default_prim().map(|t| t.as_str().to_owned()),
+        up_axis,
+        meters_per_unit,
+        start_time_code,
+        end_time_code,
+        time_codes_per_second,
+        composition_errors,
+        prims,
+        meshes,
+        materials,
+        skeletons,
+        skinned_bindings,
+    })
+}
+
+fn extract_mesh(
+    usd_mesh: &geom::Mesh,
+    time: Option<TimeCode>,
+    world_raw: gf::Mat4d,
+    visible: bool,
+    material_path: Option<String>,
+) -> Result<UsdMesh, OpenUsdError> {
+    let points = decode_vec3_array(usd_mesh.points_attr().get_at::<vt::Value>(time)?)?;
+    let face_vertex_counts = usd_mesh
+        .face_vertex_counts_attr()
+        .get_at::<Vec<i32>>(time)?
+        .unwrap_or_default();
+    let face_vertex_indices = usd_mesh
+        .face_vertex_indices_attr()
+        .get_at::<Vec<i32>>(time)?
+        .unwrap_or_default();
+
+    let (triangle_indices, triangle_corner_indices) =
+        triangulate_mesh(&points, &face_vertex_counts, &face_vertex_indices)?;
+
+    let (normals_interpolation, normals) = read_normals(usd_mesh, time)?;
+    let triangle_corner_normals = expand_primvar_per_corner(
+        &normals,
+        normals_interpolation,
+        &face_vertex_counts,
+        &triangle_indices,
+        &triangle_corner_indices,
+    );
+
+    let (st_interpolation, st_uvs) = read_st_primvar(usd_mesh.prim(), time)?;
+    let triangle_corner_uvs = expand_primvar_per_corner(
+        &st_uvs,
+        st_interpolation,
+        &face_vertex_counts,
+        &triangle_indices,
+        &triangle_corner_indices,
+    );
+
+    let double_sided = usd_mesh.double_sided_attr().get_at::<bool>(time)?.unwrap_or(false);
+    let orientation = usd_mesh
+        .orientation_attr()
+        .get_at::<openusd::tf::Token>(time)?
+        .map(|t| t.as_str().to_owned())
+        .unwrap_or_else(|| "rightHanded".to_owned());
+
+    Ok(UsdMesh {
+        path: usd_mesh.path().as_str().to_owned(),
+        world_transform: mat4d_to_scene_mat4(world_raw),
+        world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+        visible,
+        double_sided,
+        orientation,
+        points,
+        face_vertex_counts,
+        face_vertex_indices,
+        triangle_indices,
+        triangle_corner_indices,
+        normals_interpolation,
+        normals,
+        triangle_corner_normals,
+        st_interpolation,
+        st_uvs,
+        triangle_corner_uvs,
+        material_path,
+    })
+}
+
+fn read_normals(
+    usd_mesh: &geom::Mesh,
+    time: Option<TimeCode>,
+) -> Result<(Option<UsdInterpolation>, Vec<[f32; 3]>), OpenUsdError> {
+    let normals_attr = usd_mesh.normals_attr();
+    if normals_attr.has_authored_value()? {
+        let interp = normals_attr
+            .metadata::<geom::Interpolation>(geom::tokens::INTERPOLATION)?
+            .map(UsdInterpolation::from_schema)
+            .or(Some(UsdInterpolation::FaceVarying));
+        let vals = decode_vec3_array(normals_attr.get_at::<vt::Value>(time)?)?;
+        return Ok((interp, vals));
+    }
+    let primvars = PrimvarsAPI::from_prim_unchecked(usd_mesh.prim().clone());
+    if let Some(pv) = primvars.primvar_with_inheritance("normals")? {
+        let interp = Some(UsdInterpolation::from_schema(pv.interpolation()?));
+        let vals = decode_vec3_array(pv.flattened::<vt::Value>(time)?)?;
+        return Ok((interp, vals));
+    }
+    Ok((None, Vec::new()))
+}
+
+fn read_st_primvar(
+    prim: &openusd::usd::Prim,
+    time: Option<TimeCode>,
+) -> Result<(Option<UsdInterpolation>, Vec<[f32; 2]>), OpenUsdError> {
+    let primvars = PrimvarsAPI::from_prim_unchecked(prim.clone());
+    for name in ["st", "uv"] {
+        if let Some(pv) = primvars.primvar_with_inheritance(name)? {
+            let interp = Some(UsdInterpolation::from_schema(pv.interpolation()?));
+            let vals = decode_vec2_array(pv.flattened::<vt::Value>(time)?)?;
+            return Ok((interp, vals));
+        }
+    }
+    Ok((None, Vec::new()))
+}
+
+fn expand_primvar_per_corner<T: Copy>(
+    values: &[T],
+    interpolation: Option<UsdInterpolation>,
+    face_vertex_counts: &[i32],
+    triangle_indices: &[u32],
+    triangle_corner_indices: &[u32],
+) -> Vec<T> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let Some(interp) = interpolation else {
+        return Vec::new();
+    };
+    match interp {
+        UsdInterpolation::Constant => vec![values[0]; triangle_indices.len()],
+        UsdInterpolation::Vertex | UsdInterpolation::Varying => triangle_indices
+            .iter()
+            .filter_map(|&vi| values.get(vi as usize).copied())
+            .collect(),
+        UsdInterpolation::FaceVarying => triangle_corner_indices
+            .iter()
+            .filter_map(|&ci| values.get(ci as usize).copied())
+            .collect(),
+        UsdInterpolation::Uniform => {
+            let mut out = Vec::with_capacity(triangle_indices.len());
+            for (face_idx, &count) in face_vertex_counts.iter().enumerate() {
+                if count < 3 {
+                    continue;
+                }
+                let Some(&val) = values.get(face_idx) else {
+                    break;
+                };
+                let tris_in_face = (count - 2) as usize;
+                out.resize(out.len() + tris_in_face * 3, val);
+            }
+            out
+        }
+    }
+}
+
+fn extract_material(stage: &openusd::usd::Stage, path: &sdf::Path) -> Result<Option<UsdMaterial>, OpenUsdError> {
+    if shade::Material::get(stage, path.clone())?.is_none() {
+        return Ok(None);
+    }
+    let preview = shade::read_preview_surface(stage, path)?.map(|ps| UsdPreviewSurfaceData {
+        shader_path: ps.shader.as_str().to_owned(),
+        diffuse_color: convert_vec3_channel(ps.diffuse_color),
+        emissive_color: convert_vec3_channel(ps.emissive_color),
+        specular_color: convert_vec3_channel(ps.specular_color),
+        metallic: convert_f32_channel(ps.metallic),
+        roughness: convert_f32_channel(ps.roughness),
+        clearcoat: convert_f32_channel(ps.clearcoat),
+        clearcoat_roughness: convert_f32_channel(ps.clearcoat_roughness),
+        opacity: convert_f32_channel(ps.opacity),
+        opacity_threshold: convert_f32_channel(ps.opacity_threshold),
+        ior: convert_f32_channel(ps.ior),
+        normal: convert_vec3_channel(ps.normal),
+        occlusion: convert_f32_channel(ps.occlusion),
+    });
+    Ok(Some(UsdMaterial {
+        path: path.as_str().to_owned(),
+        preview_surface: preview,
+    }))
+}
+
+fn convert_vec3_channel(ch: shade::Channel<gf::Vec3f>) -> UsdChannel<[f32; 3]> {
+    match ch {
+        shade::Channel::Unset => UsdChannel::Unset,
+        shade::Channel::Value(v) => UsdChannel::Value([v.x, v.y, v.z]),
+        shade::Channel::Texture(asset) => UsdChannel::Texture(UsdTextureRef {
+            asset_path: asset.asset_path().to_owned(),
+            resolved_path: asset.resolved_path().map(str::to_owned),
+        }),
+    }
+}
+
+fn convert_f32_channel(ch: shade::Channel<f32>) -> UsdChannel<f32> {
+    match ch {
+        shade::Channel::Unset => UsdChannel::Unset,
+        shade::Channel::Value(v) => UsdChannel::Value(v),
+        shade::Channel::Texture(asset) => UsdChannel::Texture(UsdTextureRef {
+            asset_path: asset.asset_path().to_owned(),
+            resolved_path: asset.resolved_path().map(str::to_owned),
+        }),
+    }
+}
+
+fn extract_skel_data(
+    _stage: &openusd::usd::Stage,
+    predicate: PrimPredicate,
+    skel_roots: &[skel::Root],
+    standalone_skels: &[skel::Skeleton],
+    xform_cache: &mut geom::XformCache,
+) -> Result<(Vec<UsdSkeletonData>, Vec<UsdSkinnedMeshBinding>), OpenUsdError> {
+    let mut cache = skel::Cache::new();
+    let mut skeletons = Vec::new();
+    let mut seen_skels = HashSet::new();
+    let mut skinned_bindings = Vec::new();
+
+    for root in skel_roots {
+        cache.populate(root, predicate)?;
+        for binding in cache.skel_bindings(root, predicate)? {
+            let skel_prim = binding.skeleton();
+            let skel_path = skel_prim.path().as_str().to_owned();
+            if seen_skels.insert(skel_path.clone()) {
+                if let Some(data) = inspect_skeleton(&mut cache, skel_prim, xform_cache)? {
+                    skeletons.push(data);
+                }
+            }
+            for query in binding.skinning_targets() {
+                skinned_bindings.push(extract_skinning_binding(
+                    query,
+                    Some(skel_path.clone()),
+                    xform_cache.time(),
+                )?);
+            }
+        }
+    }
+
+    for skel_prim in standalone_skels {
+        let skel_path = skel_prim.path().as_str().to_owned();
+        if seen_skels.insert(skel_path) {
+            if let Some(data) = inspect_skeleton(&mut cache, skel_prim, xform_cache)? {
+                skeletons.push(data);
+            }
+        }
+    }
+
+    Ok((skeletons, skinned_bindings))
+}
+
+fn inspect_skeleton(
+    cache: &mut skel::Cache,
+    skeleton: &skel::Skeleton,
+    xform_cache: &mut geom::XformCache,
+) -> Result<Option<UsdSkeletonData>, OpenUsdError> {
+    let Some(query) = cache.skel_query(skeleton)? else {
+        return Ok(None);
+    };
+    let bind_transforms_f64 = query
+        .bind_transforms()
+        .map(|mats| mats.iter().copied().map(mat4d_to_scene_rows_f64).collect())
+        .unwrap_or_default();
+    let rest_local_transforms_f64 = query
+        .rest_local_transforms()
+        .map(|mats| mats.iter().copied().map(mat4d_to_scene_rows_f64).collect())
+        .unwrap_or_default();
+    let world_joint_transforms_f64 = query
+        .joint_world_transforms(xform_cache)?
+        .map(|mats| mats.into_iter().map(mat4d_to_scene_rows_f64).collect())
+        .unwrap_or_default();
+
+    Ok(Some(UsdSkeletonData {
+        path: skeleton.path().as_str().to_owned(),
+        joints: query.joint_order().to_vec(),
+        parent_indices: query.topology().parents().to_vec(),
+        bind_transforms_f64,
+        rest_local_transforms_f64,
+        world_joint_transforms_f64,
+    }))
+}
+
+fn extract_skinning_binding(
+    query: &skel::SkinningQuery,
+    skeleton_path: Option<String>,
+    time: Option<TimeCode>,
+) -> Result<UsdSkinnedMeshBinding, OpenUsdError> {
+    let (joint_indices, joint_weights) = query.joint_influences(time)?.unwrap_or_default();
+    let geom_bind = query.geom_bind_transform(time)?;
+    let skinning_method = query
+        .skinning_method()?
+        .map(|m| m.as_token().to_owned())
+        .unwrap_or_else(|| "classicLinear".to_owned());
+    let blend_shapes = query
+        .blend_shape_order()
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+
+    Ok(UsdSkinnedMeshBinding {
+        mesh_path: query.prim().path().as_str().to_owned(),
+        skeleton_path,
+        is_rigidly_deformed: query.is_rigidly_deformed(),
+        influences_per_component: query.influences_per_component(),
+        joint_indices,
+        joint_weights,
+        geom_bind_transform_f64: mat4d_to_scene_rows_f64(geom_bind),
+        skinning_method,
+        joint_order: query.joint_order().map(|s| s.to_vec()),
+        blend_shapes,
+    })
+}
+
+/// Triangulate polygon faces using 2D projected ear-clipping with fan fallback.
+fn triangulate_mesh(
+    points: &[[f32; 3]],
+    face_vertex_counts: &[i32],
+    face_vertex_indices: &[i32],
+) -> Result<(Vec<u32>, Vec<u32>), OpenUsdError> {
+    let expected_sum: i64 = face_vertex_counts.iter().copied().map(i64::from).sum();
+    if expected_sum != face_vertex_indices.len() as i64 {
+        return Err(OpenUsdError::InvalidTopology(format!(
+            "sum of faceVertexCounts ({expected_sum}) != faceVertexIndices len ({})",
+            face_vertex_indices.len()
+        )));
+    }
+    for &idx in face_vertex_indices {
+        if idx < 0 || (idx as usize) >= points.len() {
+            return Err(OpenUsdError::InvalidTopology(format!(
+                "faceVertexIndex {idx} out of bounds for {} points",
+                points.len()
+            )));
+        }
+    }
+
+    let approx_tris: usize = face_vertex_counts
+        .iter()
+        .map(|&c| if c >= 3 { (c - 2) as usize } else { 0 })
+        .sum();
+    let mut tri_indices = Vec::with_capacity(approx_tris * 3);
+    let mut tri_corners = Vec::with_capacity(approx_tris * 3);
+
+    let mut cursor = 0usize;
+    for &count in face_vertex_counts {
+        if count <= 0 {
+            continue;
+        }
+        let n = count as usize;
+        if n < 3 {
+            cursor += n;
+            continue;
+        }
+        if n == 3 {
+            for k in 0..3 {
+                let corner = cursor + k;
+                tri_indices.push(face_vertex_indices[corner] as u32);
+                tri_corners.push(corner as u32);
+            }
+            cursor += 3;
+            continue;
+        }
+
+        let face_verts: Vec<(u32, u32)> = (0..n)
+            .map(|k| {
+                let corner = cursor + k;
+                (face_vertex_indices[corner] as u32, corner as u32)
+            })
+            .collect();
+        ear_clip_face(points, &face_verts, &mut tri_indices, &mut tri_corners);
+        cursor += n;
+    }
+
+    Ok((tri_indices, tri_corners))
+}
+
+fn ear_clip_face(
+    points: &[[f32; 3]],
+    face_verts: &[(u32, u32)],
+    tri_indices: &mut Vec<u32>,
+    tri_corners: &mut Vec<u32>,
+) {
+    // Compute Newell polygon normal to pick the best 2D projection plane.
+    let mut nx = 0.0_f64;
+    let mut ny = 0.0_f64;
+    let mut nz = 0.0_f64;
+    let count = face_verts.len();
+    for i in 0..count {
+        let a = points[face_verts[i].0 as usize];
+        let b = points[face_verts[(i + 1) % count].0 as usize];
+        nx += f64::from(a[1] - b[1]) * f64::from(a[2] + b[2]);
+        ny += f64::from(a[2] - b[2]) * f64::from(a[0] + b[0]);
+        nz += f64::from(a[0] - b[0]) * f64::from(a[1] + b[1]);
+    }
+    let ax = nx.abs();
+    let ay = ny.abs();
+    let az = nz.abs();
+    if ax < 1e-12 && ay < 1e-12 && az < 1e-12 {
+        emit_fan(face_verts, tri_indices, tri_corners);
+        return;
+    }
+
+    let project = |p: [f32; 3]| -> [f64; 2] {
+        let (x, y, z) = (f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
+        if ax >= ay && ax >= az {
+            if nx >= 0.0 { [y, z] } else { [z, y] }
+        } else if ay >= az {
+            if ny >= 0.0 { [z, x] } else { [x, z] }
+        } else if nz >= 0.0 {
+            [x, y]
+        } else {
+            [y, x]
+        }
+    };
+
+    let mut poly: Vec<(u32, u32, [f64; 2])> = face_verts
+        .iter()
+        .map(|&(vi, ci)| (vi, ci, project(points[vi as usize])))
+        .collect();
+
+    // Ensure positive (CCW) signed area in 2D projection.
+    let area2: f64 = (0..poly.len())
+        .map(|i| {
+            let p0 = poly[i].2;
+            let p1 = poly[(i + 1) % poly.len()].2;
+            p0[0] * p1[1] - p1[0] * p0[1]
+        })
+        .sum();
+    if area2 < 0.0 {
+        // Orientation flips only the 2D ear predicate, not the emitted winding.
+        for item in &mut poly {
+            item.2[0] = -item.2[0];
+        }
+    }
+
+    while poly.len() > 3 {
+        let m = poly.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let prev = (i + m - 1) % m;
+            let next = (i + 1) % m;
+            let a = poly[prev].2;
+            let b = poly[i].2;
+            let c = poly[next].2;
+            if orient2d(a, b, c) <= 1e-12 {
+                continue;
+            }
+            let contains_other = (0..m).any(|j| {
+                j != prev && j != i && j != next && point_in_triangle_2d(poly[j].2, a, b, c)
+            });
+            if contains_other {
+                continue;
+            }
+            tri_indices.extend_from_slice(&[poly[prev].0, poly[i].0, poly[next].0]);
+            tri_corners.extend_from_slice(&[poly[prev].1, poly[i].1, poly[next].1]);
+            poly.remove(i);
+            clipped = true;
+            break;
+        }
+        if !clipped {
+            // Degenerate or self-intersecting polygon: finish remaining vertices with a fan.
+            let rem: Vec<(u32, u32)> = poly.into_iter().map(|(v, c, _)| (v, c)).collect();
+            emit_fan(&rem, tri_indices, tri_corners);
+            return;
+        }
+    }
+    if poly.len() == 3 {
+        tri_indices.extend_from_slice(&[poly[0].0, poly[1].0, poly[2].0]);
+        tri_corners.extend_from_slice(&[poly[0].1, poly[1].1, poly[2].1]);
+    }
+}
+
+fn emit_fan(face_verts: &[(u32, u32)], tri_indices: &mut Vec<u32>, tri_corners: &mut Vec<u32>) {
+    for i in 1..(face_verts.len() - 1) {
+        tri_indices.extend_from_slice(&[face_verts[0].0, face_verts[i].0, face_verts[i + 1].0]);
+        tri_corners.extend_from_slice(&[face_verts[0].1, face_verts[i].1, face_verts[i + 1].1]);
+    }
+}
+
+#[inline]
+fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+#[inline]
+fn point_in_triangle_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    orient2d(a, b, p) >= -1e-12 && orient2d(b, c, p) >= -1e-12 && orient2d(c, a, p) >= -1e-12
+}
+
+fn decode_vec3_array(val: Option<vt::Value>) -> Result<Vec<[f32; 3]>, OpenUsdError> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    match val {
+        vt::Value::Vec3fVec(v) => Ok(v.into_iter().map(|p| [p.x, p.y, p.z]).collect()),
+        vt::Value::Vec3dVec(v) => Ok(v
+            .into_iter()
+            .map(|p| [p.x as f32, p.y as f32, p.z as f32])
+            .collect()),
+        vt::Value::Vec3hVec(v) => Ok(v
+            .into_iter()
+            .map(|p| [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+            .collect()),
+        other => Err(OpenUsdError::Schema(format!(
+            "expected Vec3 array, found {:?}",
+            vt::ValueKind::from(&other)
+        ))),
+    }
+}
+
+fn decode_vec2_array(val: Option<vt::Value>) -> Result<Vec<[f32; 2]>, OpenUsdError> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    match val {
+        vt::Value::Vec2fVec(v) => Ok(v.into_iter().map(|p| [p.x, p.y]).collect()),
+        vt::Value::Vec2dVec(v) => Ok(v
+            .into_iter()
+            .map(|p| [p.x as f32, p.y as f32])
+            .collect()),
+        vt::Value::Vec2hVec(v) => Ok(v
+            .into_iter()
+            .map(|p| [p.x.to_f32(), p.y.to_f32()])
+            .collect()),
+        other => Err(OpenUsdError::Schema(format!(
+            "expected Vec2 array, found {:?}",
+            vt::ValueKind::from(&other)
+        ))),
+    }
+}
+
+/// Transpose OpenUSD's row-vector `gf::Mat4d` (`v_out = v_in * M`) into
+/// Broadsword's column-vector `[row][col]` layout (`v_out = M * v_in`).
+#[inline]
+fn mat4d_to_scene_rows_f64(m: gf::Mat4d) -> [[f64; 4]; 4] {
+    [
+        [m[(0, 0)], m[(1, 0)], m[(2, 0)], m[(3, 0)]],
+        [m[(0, 1)], m[(1, 1)], m[(2, 1)], m[(3, 1)]],
+        [m[(0, 2)], m[(1, 2)], m[(2, 2)], m[(3, 2)]],
+        [m[(0, 3)], m[(1, 3)], m[(2, 3)], m[(3, 3)]],
+    ]
+}
+
+#[inline]
+fn mat4d_to_scene_mat4(m: gf::Mat4d) -> Mat4 {
+    let r = mat4d_to_scene_rows_f64(m);
+    Mat4 {
+        m: [
+            [r[0][0] as f32, r[0][1] as f32, r[0][2] as f32, r[0][3] as f32],
+            [r[1][0] as f32, r[1][1] as f32, r[1][2] as f32, r[1][3] as f32],
+            [r[2][0] as f32, r[2][1] as f32, r[2][2] as f32, r[2][3] as f32],
+            [r[3][0] as f32, r[3][1] as f32, r[3][2] as f32, r[3][3] as f32],
+        ],
+    }
+}
+
+/// Decompose a column-vector affine matrix `[row][col]` into TRS for `scene::Transform`.
+fn decompose_local_transform(m: &[[f64; 4]; 4]) -> Transform {
+    let translation = Vec3::new(m[0][3] as f32, m[1][3] as f32, m[2][3] as f32);
+    let sx = (m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]).sqrt();
+    let sy = (m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1]).sqrt();
+    let sz = (m[0][2] * m[0][2] + m[1][2] * m[1][2] + m[2][2] * m[2][2]).sqrt();
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    let sz = if det < 0.0 { -sz } else { sz };
+    let safe_inv = |s: f64| if s.abs() > 1e-12 { 1.0 / s } else { 0.0 };
+    let (ix, iy, iz) = (safe_inv(sx), safe_inv(sy), safe_inv(sz));
+    let r = [
+        [m[0][0] * ix, m[0][1] * iy, m[0][2] * iz],
+        [m[1][0] * ix, m[1][1] * iy, m[1][2] * iz],
+        [m[2][0] * ix, m[2][1] * iy, m[2][2] * iz],
+    ];
+    let rotation = rotation_matrix_to_quat(r);
+    Transform {
+        translation,
+        rotation,
+        scale: Vec3::new(sx as f32, sy as f32, sz as f32),
+    }
+}
+
+fn rotation_matrix_to_quat(r: [[f64; 3]; 3]) -> Quat {
+    let trace = r[0][0] + r[1][1] + r[2][2];
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        (
+            (r[2][1] - r[1][2]) / s,
+            (r[0][2] - r[2][0]) / s,
+            (r[1][0] - r[0][1]) / s,
+            0.25 * s,
+        )
+    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
+        (
+            0.25 * s,
+            (r[0][1] + r[1][0]) / s,
+            (r[0][2] + r[2][0]) / s,
+            (r[2][1] - r[1][2]) / s,
+        )
+    } else if r[1][1] > r[2][2] {
+        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
+        (
+            (r[0][1] + r[1][0]) / s,
+            0.25 * s,
+            (r[1][2] + r[2][1]) / s,
+            (r[0][2] - r[2][0]) / s,
+        )
+    } else {
+        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
+        (
+            (r[0][2] + r[2][0]) / s,
+            (r[1][2] + r[2][1]) / s,
+            0.25 * s,
+            (r[1][0] - r[0][1]) / s,
+        )
+    };
+    Quat::new(x as f32, y as f32, z as f32, w as f32).unwrap_or(Quat::IDENTITY)
+}
