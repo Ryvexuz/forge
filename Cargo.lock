@@ -2077,6 +2077,13 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 [[package]]
 name = "path-tracer"
 version = "0.1.0"
+dependencies = [
+ "color",
+ "foundation",
+ "gpu",
+ "mediaio",
+ "scene",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -2816,6 +2823,10 @@ dependencies = [
 name = "studio-render"
 version = "0.1.0"
 dependencies = [
+ "color",
+ "foundation",
+ "gpu",
+ "mediaio",
  "mesh-kernel",
  "path-tracer",
  "png",
