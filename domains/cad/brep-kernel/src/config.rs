@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+
+use foundation::native::{NativeError, NativeLib, NativeLocator, parse_flat_toml};
 
 use crate::error::CadError;
 
@@ -906,46 +908,17 @@ pub fn parse_orchestration_root_toml(
         }
     }
 
-    let mut seen_keys = BTreeSet::new();
-    let mut root_val: Option<String> = None;
-    let mut scratch_val: Option<String> = None;
-    let mut projects_val: Option<String> = None;
-    let mut worktrees_val: Option<String> = None;
+    let entries = parse_flat_toml(input, Path::new("broadsword.toml")).map_err(native_err_to_cad)?;
+    orchestration_config_from_entries(|k| entries.get(k).map(String::as_str))
+}
 
-    for (idx, raw_line_cr) in input.split('\n').enumerate() {
-        let line_num = idx + 1;
-        let raw_line = raw_line_cr.strip_suffix('\r').unwrap_or(raw_line_cr);
-        let stripped = split_comment_outside_quotes(raw_line, line_num)?;
-        let trimmed = trim_ascii_ws(stripped);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
-            return Err(CadError::invalid_settings(format!(
-                "orchestration broadsword.toml line {line_num}: expected `key = value`"
-            )));
-        };
-        let key = trim_ascii_ws(raw_key);
-        validate_toml_key(key, line_num)?;
-        if !seen_keys.insert(key.to_string()) {
-            return Err(CadError::invalid_settings(format!(
-                "orchestration broadsword.toml line {line_num}: duplicate key `{key}`"
-            )));
-        }
-        let val = trim_ascii_ws(raw_val);
-        if val.is_empty() {
-            return Err(CadError::invalid_settings(format!(
-                "orchestration broadsword.toml line {line_num}: empty value for `{key}`"
-            )));
-        }
-        match key {
-            "root" => root_val = Some(parse_quoted_str(val, "root")?),
-            "scratch_dir" => scratch_val = Some(parse_quoted_str(val, "scratch_dir")?),
-            "projects_dir" => projects_val = Some(parse_quoted_str(val, "projects_dir")?),
-            "worktrees_dir" => worktrees_val = Some(parse_quoted_str(val, "worktrees_dir")?),
-            _ => {}
-        }
-    }
+fn orchestration_config_from_entries<'a>(
+    mut get: impl FnMut(&str) -> Option<&'a str>,
+) -> Result<Option<OrchestrationRootConfig>, CadError> {
+    let root_val = get("root").map(str::to_string);
+    let scratch_val = get("scratch_dir").map(str::to_string);
+    let projects_val = get("projects_dir").map(str::to_string);
+    let worktrees_val = get("worktrees_dir").map(str::to_string);
 
     let present_count = [
         root_val.is_some(),
@@ -983,6 +956,60 @@ pub fn parse_orchestration_root_toml(
     }
 }
 
+fn native_err_to_cad(err: NativeError) -> CadError {
+    match err {
+        NativeError::Io { path, message } => {
+            CadError::io(path.display().to_string(), std::io::Error::other(message))
+        }
+        NativeError::InvalidRelativePath { value, reason, .. } => {
+            CadError::unsafe_path(value, reason)
+        }
+        NativeError::PathEscapesRoot { resolved, .. } => {
+            CadError::unsafe_path(resolved.display().to_string(), "path escapes root")
+        }
+        other => CadError::invalid_settings(other.to_string()),
+    }
+}
+
+/// Discover the orchestration `NativeLocator`, skipping crate-local `broadsword.toml` files
+/// that do not declare workspace root or native library keys.
+pub fn discover_native_locator(start_dir: &Path) -> Result<NativeLocator, CadError> {
+    let anchored = if start_dir.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| CadError::io(start_dir.display().to_string(), e))?
+            .join(start_dir)
+    } else {
+        start_dir.to_path_buf()
+    };
+    let search_start = if anchored.is_file() {
+        anchored.parent().unwrap_or(anchored.as_path())
+    } else {
+        anchored.as_path()
+    };
+    for ancestor in search_start.ancestors() {
+        let candidate = ancestor.join(foundation::native::CONFIG_FILE);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                check_no_reparse_point(&candidate, &meta)?;
+                let locator =
+                    NativeLocator::from_config_file(&candidate).map_err(native_err_to_cad)?;
+                if locator.raw_entry("root").is_some()
+                    || locator.raw_entry(NativeLib::Base.config_key()).is_some()
+                    || locator.raw_entry(NativeLib::Occt.config_key()).is_some()
+                {
+                    return Ok(locator);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CadError::io(candidate.display().to_string(), e)),
+        }
+    }
+    Err(CadError::invalid_settings(format!(
+        "no workspace orchestration broadsword.toml found above `{}`",
+        start_dir.display()
+    )))
+}
+
 pub fn discover_broadsword_root(
     crate_dir: &Path,
     max_levels: usize,
@@ -1008,16 +1035,18 @@ pub fn discover_broadsword_root(
             .map_err(|err| CadError::io(cur.display().to_string(), err))?;
         check_no_reparse_point(cur, &cur_meta)?;
 
-        let candidate = cur.join("broadsword.toml");
+        let candidate = cur.join(foundation::native::CONFIG_FILE);
         match fs::symlink_metadata(&candidate) {
             Ok(meta) => {
                 check_no_reparse_point(&candidate, &meta)?;
                 let text = read_bounded_utf8(&candidate, INITIAL_MAX_CONFIG_BYTES)?;
                 if let Some(orch) = parse_orchestration_root_toml(&text)? {
+                    let locator =
+                        NativeLocator::from_config_file(&candidate).map_err(native_err_to_cad)?;
                     let root_dir = if orch.root == "." {
-                        cur.to_path_buf()
+                        locator.root().to_path_buf()
                     } else {
-                        cur.join(&orch.root)
+                        locator.resolve_config_key("root").map_err(native_err_to_cad)?
                     };
                     let root_meta = fs::symlink_metadata(&root_dir)
                         .map_err(|err| CadError::io(root_dir.display().to_string(), err))?;
@@ -1031,8 +1060,12 @@ pub fn discover_broadsword_root(
                         ));
                     }
 
-                    let projects_path = root_dir.join(&orch.projects_dir);
-                    let worktrees_path = root_dir.join(&orch.worktrees_dir);
+                    let projects_path = locator
+                        .resolve_config_key("projects_dir")
+                        .map_err(native_err_to_cad)?;
+                    let worktrees_path = locator
+                        .resolve_config_key("worktrees_dir")
+                        .map_err(native_err_to_cad)?;
                     let in_projects =
                         is_strictly_contained_dir(&canon_crate, &projects_path, &canon_root)?;
                     let in_worktrees =
@@ -1047,7 +1080,9 @@ pub fn discover_broadsword_root(
                         ));
                     }
 
-                    let scratch_path = root_dir.join(&orch.scratch_dir);
+                    let scratch_path = locator
+                        .resolve_config_key("scratch_dir")
+                        .map_err(native_err_to_cad)?;
                     if let Ok(scratch_meta) = fs::symlink_metadata(&scratch_path) {
                         check_no_reparse_point(&scratch_path, &scratch_meta)?;
                         let canon_scratch = fs::canonicalize(&scratch_path).map_err(|err| {

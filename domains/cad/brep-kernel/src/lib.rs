@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod brep;
 pub mod config;
@@ -7,4 +7,5 @@ pub mod fillet;
 pub mod fixtures;
 pub mod math;
 pub mod nurbs;
+pub mod occt_native;
 pub mod step;
