@@ -19,9 +19,13 @@ use openusd::{gf, sdf, usd_utils, vt};
 use openusd_schemas::geom::{
     self, GprimSchema, ImageableExt, MeshSchema, PointBasedSchema, PrimvarsAPI, XformableExt,
 };
-use openusd_schemas::shade::{self, MaterialBindingAPI};
+use openusd_schemas::lux::{
+    self, BoundableLightBaseSchema, DistantLightSchema, DomeLightSchema, DomeLight_1Schema,
+    NonboundableLightBaseSchema, RectLightSchema, SphereLightSchema,
+};
+use openusd_schemas::shade::{self, Connectable, ConnectableContext, MaterialBindingAPI, NodeDefAPI};
 use openusd_schemas::skel;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -330,13 +334,131 @@ impl UsdSceneSnapshot {
     }
 }
 
+/// Projection mode for an extracted `UsdGeomCamera`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsdCameraProjectionData {
+    Perspective,
+    Orthographic,
+}
+
+/// Composed `UsdGeomCamera` parameters extracted at the sampled frame time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdCameraData {
+    pub path: String,
+    pub world_transform_f64: [[f64; 4]; 4],
+    pub world_transform: Mat4,
+    pub visible: bool,
+    pub projection: UsdCameraProjectionData,
+    pub focal_length: f32,
+    pub horizontal_aperture: f32,
+    pub vertical_aperture: f32,
+    pub horizontal_aperture_offset: f32,
+    pub vertical_aperture_offset: f32,
+    pub f_stop: f32,
+    pub focus_distance: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+}
+
+/// Light shape specialization for `UsdLux` prims.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsdLightKindData {
+    Rect {
+        width: f32,
+        height: f32,
+        texture_file: Option<UsdTextureRef>,
+    },
+    Distant {
+        angle_deg: f32,
+    },
+    Dome {
+        texture_file: Option<UsdTextureRef>,
+        texture_format: Option<String>,
+    },
+    Sphere {
+        radius: f32,
+        treat_as_point: bool,
+    },
+}
+
+/// Composed `UsdLux` light parameters extracted at the sampled frame time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdLightData {
+    pub path: String,
+    pub world_transform_f64: [[f64; 4]; 4],
+    pub world_transform: Mat4,
+    pub visible: bool,
+    pub kind: UsdLightKindData,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub exposure: f32,
+    pub enable_color_temperature: bool,
+    pub color_temperature: f32,
+    pub normalize: bool,
+}
+
+/// Extracted MaterialX surface metadata when a material binds a `mtlx` context or `ND_*` shader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsdMaterialXData {
+    pub render_context: String,
+    pub shader_path: String,
+    pub shader_id: Option<String>,
+    pub node_def: Option<String>,
+    pub inputs: Vec<(String, String)>,
+    pub textures: Vec<UsdTextureRef>,
+}
+
+/// One time-sampled `UsdSkel` pose evaluated at `time_code`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkelTimeSampleData {
+    pub time_code: f64,
+    pub local_joint_transforms_f64: Vec<[[f64; 4]; 4]>,
+    pub skel_joint_transforms_f64: Vec<[[f64; 4]; 4]>,
+    pub world_joint_transforms_f64: Vec<[[f64; 4]; 4]>,
+    pub skinning_transforms_f64: Vec<[[f64; 4]; 4]>,
+    pub blend_shape_weights: Vec<f32>,
+}
+
+/// Authored time-sample animation track for a composed `UsdSkelSkeleton`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkelAnimationTrackData {
+    pub skeleton_path: String,
+    pub joint_order: Vec<String>,
+    pub blend_shape_order: Vec<String>,
+    pub time_samples: Vec<UsdSkelTimeSampleData>,
+}
+
+/// Extended render-oriented extraction bundle returned by [`load_render_bundle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdBridgeRenderBundle {
+    pub snapshot: UsdSceneSnapshot,
+    pub cameras: Vec<UsdCameraData>,
+    pub lights: Vec<UsdLightData>,
+    pub materialx_by_path: BTreeMap<String, UsdMaterialXData>,
+    pub skel_tracks: Vec<UsdSkelAnimationTrackData>,
+}
+
 /// Open a `.usd`, `.usda`, `.usdc`, or `.usdz` stage from disk and extract a [`UsdSceneSnapshot`].
 pub fn load_stage(path: &Path, options: &UsdLoadOptions) -> Result<UsdSceneSnapshot, OpenUsdError> {
     let path_str = path
         .to_str()
         .ok_or_else(|| OpenUsdError::InvalidPath(path.display().to_string()))?;
     let stage = open_stage_with_options(path_str, options)?;
-    extract_snapshot(&stage, options)
+    Ok(extract_bundle(&stage, options, false, false)?.snapshot)
+}
+
+/// Open a `.usd`, `.usda`, `.usdc`, or `.usdz` stage and extract meshes, cameras, lights,
+/// materials (including MaterialX metadata), and `UsdSkel` time-samples.
+pub fn load_render_bundle(
+    path: &Path,
+    options: &UsdLoadOptions,
+    extract_skel_time_samples: bool,
+) -> Result<UsdBridgeRenderBundle, OpenUsdError> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| OpenUsdError::InvalidPath(path.display().to_string()))?;
+    let stage = open_stage_with_options(path_str, options)?;
+    extract_bundle(&stage, options, true, extract_skel_time_samples)
 }
 
 /// Evaluate world transforms (in `scene::math::Mat4` column-vector convention) for
@@ -516,7 +638,12 @@ fn open_stage_with_options(path_str: &str, options: &UsdLoadOptions) -> Result<S
     Ok(builder.open(path_str)?)
 }
 
-fn extract_snapshot(stage: &Stage, options: &UsdLoadOptions) -> Result<UsdSceneSnapshot, OpenUsdError> {
+fn extract_bundle(
+    stage: &Stage,
+    options: &UsdLoadOptions,
+    extract_render_extras: bool,
+    extract_skel_time_samples: bool,
+) -> Result<UsdBridgeRenderBundle, OpenUsdError> {
     let time = options.time_code.map(TimeCode::new);
     let predicate = if options.traverse_instance_proxies {
         PrimPredicate::DEFAULT_PROXIES
@@ -532,7 +659,10 @@ fn extract_snapshot(stage: &Stage, options: &UsdLoadOptions) -> Result<UsdSceneS
 
     let mut prims = Vec::with_capacity(prim_paths.len());
     let mut meshes = Vec::new();
+    let mut cameras = Vec::new();
+    let mut lights = Vec::new();
     let mut materials = Vec::new();
+    let mut materialx_by_path = BTreeMap::new();
     let mut seen_materials = HashSet::new();
     let mut skel_roots = Vec::new();
     let mut standalone_skels = Vec::new();
@@ -575,6 +705,11 @@ fn extract_snapshot(stage: &Stage, options: &UsdLoadOptions) -> Result<UsdSceneS
                 if seen_materials.insert(mp.clone()) {
                     if let Ok(mat_sdf) = sdf::path(mp.as_str()) {
                         if let Some(mat) = extract_material(stage, &mat_sdf)? {
+                            if extract_render_extras {
+                                if let Some(mtlx) = extract_materialx_metadata(stage, &mat_sdf, time)? {
+                                    materialx_by_path.insert(mp.clone(), mtlx);
+                                }
+                            }
                             materials.push(mat);
                         }
                     }
@@ -586,8 +721,22 @@ fn extract_snapshot(stage: &Stage, options: &UsdLoadOptions) -> Result<UsdSceneS
         if let Some(mat) = shade::Material::get(stage, path.clone())? {
             if seen_materials.insert(path.as_str().to_owned()) {
                 if let Some(mat_data) = extract_material(stage, mat.path())? {
+                    if extract_render_extras {
+                        if let Some(mtlx) = extract_materialx_metadata(stage, mat.path(), time)? {
+                            materialx_by_path.insert(path.as_str().to_owned(), mtlx);
+                        }
+                    }
                     materials.push(mat_data);
                 }
+            }
+        }
+
+        if extract_render_extras {
+            if let Some(cam) = geom::Camera::get(stage, path.clone())? {
+                cameras.push(extract_camera(&cam, time, world_raw, visible)?);
+            }
+            if let Some(light) = extract_light(stage, &path, time, world_raw, visible)? {
+                lights.push(light);
             }
         }
 
@@ -599,8 +748,14 @@ fn extract_snapshot(stage: &Stage, options: &UsdLoadOptions) -> Result<UsdSceneS
         }
     }
 
-    let (skeletons, skinned_bindings) =
-        extract_skel_data(stage, predicate, &skel_roots, &standalone_skels, &mut xform_cache)?;
+    let skel_extracted = extract_skel_data(
+        stage,
+        predicate,
+        &skel_roots,
+        &standalone_skels,
+        &mut xform_cache,
+        extract_skel_time_samples,
+    )?;
 
     let up_axis = geom::stage_up_axis(stage)
         .ok()
@@ -622,21 +777,240 @@ fn extract_snapshot(stage: &Stage, options: &UsdLoadOptions) -> Result<UsdSceneS
         .map(|diag| diag.to_string())
         .collect();
 
-    Ok(UsdSceneSnapshot {
-        root_layer_id: stage.root_layer().identifier().to_owned(),
-        default_prim: stage.default_prim().map(|t| t.as_str().to_owned()),
-        up_axis,
-        meters_per_unit,
-        start_time_code,
-        end_time_code,
-        time_codes_per_second,
-        composition_errors,
-        prims,
-        meshes,
-        materials,
-        skeletons,
-        skinned_bindings,
+    Ok(UsdBridgeRenderBundle {
+        snapshot: UsdSceneSnapshot {
+            root_layer_id: stage.root_layer().identifier().to_owned(),
+            default_prim: stage.default_prim().map(|t| t.as_str().to_owned()),
+            up_axis,
+            meters_per_unit,
+            start_time_code,
+            end_time_code,
+            time_codes_per_second,
+            composition_errors,
+            prims,
+            meshes,
+            materials,
+            skeletons: skel_extracted.skeletons,
+            skinned_bindings: skel_extracted.skinned_bindings,
+        },
+        cameras,
+        lights,
+        materialx_by_path,
+        skel_tracks: skel_extracted.skel_tracks,
     })
+}
+
+fn extract_camera(
+    cam: &geom::Camera,
+    time: Option<TimeCode>,
+    world_raw: gf::Mat4d,
+    visible: bool,
+) -> Result<UsdCameraData, OpenUsdError> {
+    let gf_cam = cam.camera_at(time)?;
+    let projection = match gf_cam.projection {
+        gf::Projection::Perspective => UsdCameraProjectionData::Perspective,
+        gf::Projection::Orthographic => UsdCameraProjectionData::Orthographic,
+    };
+    Ok(UsdCameraData {
+        path: cam.path().as_str().to_owned(),
+        world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+        world_transform: mat4d_to_scene_mat4(world_raw),
+        visible,
+        projection,
+        focal_length: gf_cam.focal_length,
+        horizontal_aperture: gf_cam.horizontal_aperture,
+        vertical_aperture: gf_cam.vertical_aperture,
+        horizontal_aperture_offset: gf_cam.horizontal_aperture_offset,
+        vertical_aperture_offset: gf_cam.vertical_aperture_offset,
+        f_stop: gf_cam.f_stop,
+        focus_distance: gf_cam.focus_distance,
+        near_clip: gf_cam.clipping_range.min(),
+        far_clip: gf_cam.clipping_range.max(),
+    })
+}
+
+fn decode_color_attr(attr: &usd::Attribute, time: Option<TimeCode>) -> Result<[f32; 3], OpenUsdError> {
+    match attr.get_at::<vt::Value>(time)? {
+        Some(vt::Value::Vec3f(v)) => Ok([v.x, v.y, v.z]),
+        Some(vt::Value::Vec3d(v)) => Ok([v.x as f32, v.y as f32, v.z as f32]),
+        Some(vt::Value::Vec3h(v)) => Ok([v.x.to_f32(), v.y.to_f32(), v.z.to_f32()]),
+        _ => Ok([1.0, 1.0, 1.0]),
+    }
+}
+
+fn read_asset_ref(attr: &usd::Attribute, time: Option<TimeCode>) -> Result<Option<UsdTextureRef>, OpenUsdError> {
+    Ok(attr
+        .get_at::<sdf::AssetPath>(time)?
+        .filter(|a| !a.is_empty())
+        .map(|a| UsdTextureRef {
+            asset_path: a.asset_path().to_owned(),
+            resolved_path: a.resolved_path().map(str::to_owned),
+        }))
+}
+
+fn extract_light(
+    stage: &Stage,
+    path: &sdf::Path,
+    time: Option<TimeCode>,
+    world_raw: gf::Mat4d,
+    visible: bool,
+) -> Result<Option<UsdLightData>, OpenUsdError> {
+    if let Some(rect) = lux::RectLight::get(stage, path.clone())? {
+        let color = decode_color_attr(&rect.color_attr(), time)?;
+        let intensity = rect.intensity_attr().get_at::<f32>(time)?.unwrap_or(1.0);
+        let exposure = rect.exposure_attr().get_at::<f32>(time)?.unwrap_or(0.0);
+        let enable_color_temperature = rect
+            .enable_color_temperature_attr()
+            .get_at::<bool>(time)?
+            .unwrap_or(false);
+        let color_temperature = rect.color_temperature_attr().get_at::<f32>(time)?.unwrap_or(6500.0);
+        let normalize = rect.normalize_attr().get_at::<bool>(time)?.unwrap_or(false);
+        let width = rect.width_attr().get_at::<f32>(time)?.unwrap_or(1.0);
+        let height = rect.height_attr().get_at::<f32>(time)?.unwrap_or(1.0);
+        let texture_file = read_asset_ref(&rect.texture_file_attr(), time)?;
+        return Ok(Some(UsdLightData {
+            path: path.as_str().to_owned(),
+            world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+            world_transform: mat4d_to_scene_mat4(world_raw),
+            visible,
+            kind: UsdLightKindData::Rect {
+                width,
+                height,
+                texture_file,
+            },
+            color,
+            intensity,
+            exposure,
+            enable_color_temperature,
+            color_temperature,
+            normalize,
+        }));
+    }
+    if let Some(distant) = lux::DistantLight::get(stage, path.clone())? {
+        let color = decode_color_attr(&distant.color_attr(), time)?;
+        let intensity = distant.intensity_attr().get_at::<f32>(time)?.unwrap_or(50000.0);
+        let exposure = distant.exposure_attr().get_at::<f32>(time)?.unwrap_or(0.0);
+        let enable_color_temperature = distant
+            .enable_color_temperature_attr()
+            .get_at::<bool>(time)?
+            .unwrap_or(false);
+        let color_temperature = distant
+            .color_temperature_attr()
+            .get_at::<f32>(time)?
+            .unwrap_or(6500.0);
+        let normalize = distant.normalize_attr().get_at::<bool>(time)?.unwrap_or(false);
+        let angle_deg = distant.angle_attr().get_at::<f32>(time)?.unwrap_or(0.53);
+        return Ok(Some(UsdLightData {
+            path: path.as_str().to_owned(),
+            world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+            world_transform: mat4d_to_scene_mat4(world_raw),
+            visible,
+            kind: UsdLightKindData::Distant { angle_deg },
+            color,
+            intensity,
+            exposure,
+            enable_color_temperature,
+            color_temperature,
+            normalize,
+        }));
+    }
+    if let Some(dome) = lux::DomeLight::get(stage, path.clone())? {
+        let color = decode_color_attr(&dome.color_attr(), time)?;
+        let intensity = dome.intensity_attr().get_at::<f32>(time)?.unwrap_or(1.0);
+        let exposure = dome.exposure_attr().get_at::<f32>(time)?.unwrap_or(0.0);
+        let enable_color_temperature = dome
+            .enable_color_temperature_attr()
+            .get_at::<bool>(time)?
+            .unwrap_or(false);
+        let color_temperature = dome.color_temperature_attr().get_at::<f32>(time)?.unwrap_or(6500.0);
+        let normalize = dome.normalize_attr().get_at::<bool>(time)?.unwrap_or(false);
+        let texture_file = read_asset_ref(&dome.texture_file_attr(), time)?;
+        let texture_format = dome
+            .texture_format_attr()
+            .get_at::<openusd::tf::Token>(time)?
+            .map(|t| t.as_str().to_owned());
+        return Ok(Some(UsdLightData {
+            path: path.as_str().to_owned(),
+            world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+            world_transform: mat4d_to_scene_mat4(world_raw),
+            visible,
+            kind: UsdLightKindData::Dome {
+                texture_file,
+                texture_format,
+            },
+            color,
+            intensity,
+            exposure,
+            enable_color_temperature,
+            color_temperature,
+            normalize,
+        }));
+    }
+    if let Some(dome1) = lux::DomeLight_1::get(stage, path.clone())? {
+        let color = decode_color_attr(&dome1.color_attr(), time)?;
+        let intensity = dome1.intensity_attr().get_at::<f32>(time)?.unwrap_or(1.0);
+        let exposure = dome1.exposure_attr().get_at::<f32>(time)?.unwrap_or(0.0);
+        let enable_color_temperature = dome1
+            .enable_color_temperature_attr()
+            .get_at::<bool>(time)?
+            .unwrap_or(false);
+        let color_temperature = dome1.color_temperature_attr().get_at::<f32>(time)?.unwrap_or(6500.0);
+        let normalize = dome1.normalize_attr().get_at::<bool>(time)?.unwrap_or(false);
+        let texture_file = read_asset_ref(&dome1.texture_file_attr(), time)?;
+        let texture_format = dome1
+            .texture_format_attr()
+            .get_at::<openusd::tf::Token>(time)?
+            .map(|t| t.as_str().to_owned());
+        return Ok(Some(UsdLightData {
+            path: path.as_str().to_owned(),
+            world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+            world_transform: mat4d_to_scene_mat4(world_raw),
+            visible,
+            kind: UsdLightKindData::Dome {
+                texture_file,
+                texture_format,
+            },
+            color,
+            intensity,
+            exposure,
+            enable_color_temperature,
+            color_temperature,
+            normalize,
+        }));
+    }
+    if let Some(sphere) = lux::SphereLight::get(stage, path.clone())? {
+        let color = decode_color_attr(&sphere.color_attr(), time)?;
+        let intensity = sphere.intensity_attr().get_at::<f32>(time)?.unwrap_or(1.0);
+        let exposure = sphere.exposure_attr().get_at::<f32>(time)?.unwrap_or(0.0);
+        let enable_color_temperature = sphere
+            .enable_color_temperature_attr()
+            .get_at::<bool>(time)?
+            .unwrap_or(false);
+        let color_temperature = sphere
+            .color_temperature_attr()
+            .get_at::<f32>(time)?
+            .unwrap_or(6500.0);
+        let normalize = sphere.normalize_attr().get_at::<bool>(time)?.unwrap_or(false);
+        let radius = sphere.radius_attr().get_at::<f32>(time)?.unwrap_or(0.5);
+        let treat_as_point = sphere.treat_as_point_attr().get_at::<bool>(time)?.unwrap_or(false);
+        return Ok(Some(UsdLightData {
+            path: path.as_str().to_owned(),
+            world_transform_f64: mat4d_to_scene_rows_f64(world_raw),
+            world_transform: mat4d_to_scene_mat4(world_raw),
+            visible,
+            kind: UsdLightKindData::Sphere {
+                radius,
+                treat_as_point,
+            },
+            color,
+            intensity,
+            exposure,
+            enable_color_temperature,
+            color_temperature,
+            normalize,
+        }));
+    }
+    Ok(None)
 }
 
 fn extract_mesh(
@@ -808,6 +1182,86 @@ fn extract_material(stage: &openusd::usd::Stage, path: &sdf::Path) -> Result<Opt
     }))
 }
 
+fn extract_materialx_metadata(
+    stage: &openusd::usd::Stage,
+    path: &sdf::Path,
+    time: Option<TimeCode>,
+) -> Result<Option<UsdMaterialXData>, OpenUsdError> {
+    let Some(material) = shade::Material::get(stage, path.clone())? else {
+        return Ok(None);
+    };
+    let ctx = ConnectableContext::default();
+    let (render_context, terminal) =
+        if let Some(t) = ctx.terminal_source(&material, shade::TerminalKind::Surface, &["mtlx"])? {
+            ("mtlx".to_owned(), Some(t))
+        } else if let Some(t) = ctx.terminal_source(&material, shade::TerminalKind::Surface, &[])? {
+            (String::new(), Some(t))
+        } else {
+            (String::new(), None)
+        };
+    let Some(terminal) = terminal else {
+        return Ok(None);
+    };
+    let Some(source) = terminal.sources().first() else {
+        return Ok(None);
+    };
+    let Some(shader) = source.shader() else {
+        return Ok(None);
+    };
+    let shader_id = NodeDefAPI::from_prim_unchecked(shader.prim().clone())
+        .shader_id()?
+        .map(|t| t.as_str().to_owned());
+    let is_mtlx = render_context == "mtlx"
+        || shader_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("ND_"));
+    if !is_mtlx {
+        return Ok(None);
+    }
+
+    let mut inputs = Vec::new();
+    let mut textures = Vec::new();
+    for input in shader.inputs()? {
+        let name = input.base_name().to_owned();
+        let val = input.get_at::<vt::Value>(time)?;
+        if let Some(vt::Value::AssetPath(ap)) = &val {
+            if !ap.is_empty() {
+                textures.push(UsdTextureRef {
+                    asset_path: ap.asset_path().to_owned(),
+                    resolved_path: ap.resolved_path().map(str::to_owned),
+                });
+            }
+        }
+        let produced = ctx.value_producing_attributes(input.clone(), shade::ProducerFilter::ShaderOutputsOnly)?;
+        if let Some(src_attr) = produced.first() {
+            if let Some(src_shader) = shade::Shader::get(stage, src_attr.path().prim_path())? {
+                for src_in in src_shader.inputs()? {
+                    if let Some(vt::Value::AssetPath(ap)) = src_in.get_at::<vt::Value>(time)? {
+                        if !ap.is_empty() {
+                            textures.push(UsdTextureRef {
+                                asset_path: ap.asset_path().to_owned(),
+                                resolved_path: ap.resolved_path().map(str::to_owned),
+                            });
+                        }
+                    }
+                }
+            }
+            inputs.push((name, format!("connect:{}", src_attr.path())));
+        } else if let Some(v) = val {
+            inputs.push((name, format!("{v:?}")));
+        }
+    }
+
+    Ok(Some(UsdMaterialXData {
+        render_context,
+        shader_path: shader.path().as_str().to_owned(),
+        node_def: shader_id.clone(),
+        shader_id,
+        inputs,
+        textures,
+    }))
+}
+
 fn convert_vec3_channel(ch: shade::Channel<gf::Vec3f>) -> UsdChannel<[f32; 3]> {
     match ch {
         shade::Channel::Unset => UsdChannel::Unset,
@@ -830,15 +1284,23 @@ fn convert_f32_channel(ch: shade::Channel<f32>) -> UsdChannel<f32> {
     }
 }
 
+struct ExtractedSkelData {
+    skeletons: Vec<UsdSkeletonData>,
+    skinned_bindings: Vec<UsdSkinnedMeshBinding>,
+    skel_tracks: Vec<UsdSkelAnimationTrackData>,
+}
+
 fn extract_skel_data(
     _stage: &openusd::usd::Stage,
     predicate: PrimPredicate,
     skel_roots: &[skel::Root],
     standalone_skels: &[skel::Skeleton],
     xform_cache: &mut geom::XformCache,
-) -> Result<(Vec<UsdSkeletonData>, Vec<UsdSkinnedMeshBinding>), OpenUsdError> {
+    extract_time_samples: bool,
+) -> Result<ExtractedSkelData, OpenUsdError> {
     let mut cache = skel::Cache::new();
     let mut skeletons = Vec::new();
+    let mut skel_tracks = Vec::new();
     let mut seen_skels = HashSet::new();
     let mut skinned_bindings = Vec::new();
 
@@ -848,8 +1310,13 @@ fn extract_skel_data(
             let skel_prim = binding.skeleton();
             let skel_path = skel_prim.path().as_str().to_owned();
             if seen_skels.insert(skel_path.clone()) {
-                if let Some(data) = inspect_skeleton(&mut cache, skel_prim, xform_cache)? {
+                if let Some((data, track)) =
+                    inspect_skeleton(&mut cache, skel_prim, xform_cache, extract_time_samples)?
+                {
                     skeletons.push(data);
+                    if let Some(t) = track {
+                        skel_tracks.push(t);
+                    }
                 }
             }
             for query in binding.skinning_targets() {
@@ -865,20 +1332,30 @@ fn extract_skel_data(
     for skel_prim in standalone_skels {
         let skel_path = skel_prim.path().as_str().to_owned();
         if seen_skels.insert(skel_path) {
-            if let Some(data) = inspect_skeleton(&mut cache, skel_prim, xform_cache)? {
+            if let Some((data, track)) =
+                inspect_skeleton(&mut cache, skel_prim, xform_cache, extract_time_samples)?
+            {
                 skeletons.push(data);
+                if let Some(t) = track {
+                    skel_tracks.push(t);
+                }
             }
         }
     }
 
-    Ok((skeletons, skinned_bindings))
+    Ok(ExtractedSkelData {
+        skeletons,
+        skinned_bindings,
+        skel_tracks,
+    })
 }
 
 fn inspect_skeleton(
     cache: &mut skel::Cache,
     skeleton: &skel::Skeleton,
     xform_cache: &mut geom::XformCache,
-) -> Result<Option<UsdSkeletonData>, OpenUsdError> {
+    extract_time_samples: bool,
+) -> Result<Option<(UsdSkeletonData, Option<UsdSkelAnimationTrackData>)>, OpenUsdError> {
     let Some(query) = cache.skel_query(skeleton)? else {
         return Ok(None);
     };
@@ -895,14 +1372,71 @@ fn inspect_skeleton(
         .map(|mats| mats.into_iter().map(mat4d_to_scene_rows_f64).collect())
         .unwrap_or_default();
 
-    Ok(Some(UsdSkeletonData {
-        path: skeleton.path().as_str().to_owned(),
-        joints: query.joint_order().to_vec(),
-        parent_indices: query.topology().parents().to_vec(),
-        bind_transforms_f64,
-        rest_local_transforms_f64,
-        world_joint_transforms_f64,
-    }))
+    let track = if extract_time_samples {
+        if let Some(anim) = query.anim_query() {
+            let mut times = BTreeSet::new();
+            for t in anim.joint_transform_time_samples()? {
+                times.insert(t.to_bits());
+            }
+            for t in anim.blend_shape_weight_time_samples()? {
+                times.insert(t.to_bits());
+            }
+            let mut samples = Vec::with_capacity(times.len());
+            let mut anim_xform_cache = geom::XformCache::default();
+            for bits in times {
+                let t = f64::from_bits(bits);
+                let tc = Some(TimeCode::new(t));
+                anim_xform_cache.set_time(tc);
+                let local_joint_transforms_f64 = query
+                    .joint_local_transforms(tc)?
+                    .map(|mats| mats.into_iter().map(mat4d_to_scene_rows_f64).collect())
+                    .unwrap_or_default();
+                let skel_joint_transforms_f64 = query
+                    .joint_skel_transforms(tc)?
+                    .map(|mats| mats.into_iter().map(mat4d_to_scene_rows_f64).collect())
+                    .unwrap_or_default();
+                let world_joint_transforms_f64 = query
+                    .joint_world_transforms(&mut anim_xform_cache)?
+                    .map(|mats| mats.into_iter().map(mat4d_to_scene_rows_f64).collect())
+                    .unwrap_or_default();
+                let skinning_transforms_f64 = query
+                    .skinning_transforms(tc)?
+                    .map(|mats| mats.into_iter().map(mat4d_to_scene_rows_f64).collect())
+                    .unwrap_or_default();
+                let blend_shape_weights = anim.blend_shape_weights(tc)?.unwrap_or_default();
+                samples.push(UsdSkelTimeSampleData {
+                    time_code: t,
+                    local_joint_transforms_f64,
+                    skel_joint_transforms_f64,
+                    world_joint_transforms_f64,
+                    skinning_transforms_f64,
+                    blend_shape_weights,
+                });
+            }
+            Some(UsdSkelAnimationTrackData {
+                skeleton_path: skeleton.path().as_str().to_owned(),
+                joint_order: query.joint_order().to_vec(),
+                blend_shape_order: anim.blend_shape_order().to_vec(),
+                time_samples: samples,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(Some((
+        UsdSkeletonData {
+            path: skeleton.path().as_str().to_owned(),
+            joints: query.joint_order().to_vec(),
+            parent_indices: query.topology().parents().to_vec(),
+            bind_transforms_f64,
+            rest_local_transforms_f64,
+            world_joint_transforms_f64,
+        },
+        track,
+    )))
 }
 
 fn extract_skinning_binding(

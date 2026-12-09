@@ -16,4 +16,6 @@ pub mod openusd_bridge;
 pub mod scene;
 pub mod transform;
 pub mod usd;
+#[cfg(feature = "openusd")]
+pub mod usd_backend;
 pub mod usd_write;

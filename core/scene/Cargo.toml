@@ -10,4 +10,4 @@ openusd = ["dep:openusd", "dep:openusd-schemas"]
 [dependencies]
 foundation = { path = "../foundation" }
 openusd = { version = "0.9.0", optional = true }
-openusd-schemas = { version = "0.9.0", optional = true, features = ["geom", "shade", "skel"] }
+openusd-schemas = { version = "0.9.0", optional = true, features = ["geom", "lux", "shade", "skel"] }
