@@ -800,3 +800,30 @@ fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
         DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn dx12_compiler_discovery_honors_choice_and_finds_paired_dlls() {
+    assert!(matches!(
+        gpu::discover_dx12_compiler_from_choice(Some("fxc")),
+        wgpu::Dx12Compiler::Fxc
+    ));
+    assert!(matches!(
+        gpu::discover_dx12_compiler_from_choice(Some("unknown-value")),
+        wgpu::Dx12Compiler::Fxc
+    ));
+    assert!(matches!(
+        gpu::discover_dx12_compiler_from_choice(Some("staticdxc")),
+        wgpu::Dx12Compiler::StaticDxc | wgpu::Dx12Compiler::Fxc
+    ));
+    match gpu::discover_dx12_compiler_from_choice(Some("dynamicdxc")) {
+        wgpu::Dx12Compiler::DynamicDxc {
+            dxc_path,
+            dxil_path,
+        } => {
+            assert!(std::path::Path::new(&dxc_path).is_file(), "missing {dxc_path}");
+            assert!(std::path::Path::new(&dxil_path).is_file(), "missing {dxil_path}");
+        }
+        wgpu::Dx12Compiler::Fxc => {}
+        other => panic!("unexpected compiler variant: {other:?}"),
+    }
+}

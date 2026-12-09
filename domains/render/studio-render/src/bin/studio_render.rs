@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use gpu::compute_rt::RayTracingBackend;
 use path_tracer::color_pipeline::ColorPipeline;
 use path_tracer::studio::ToneMapOp;
-use path_tracer::usd_rt::RenderBackend;
+use path_tracer::usd_rt::{DenoiserMode, RenderBackend};
 use scene::character::CharacterBundle;
 use studio_render::{
     CropRect, DccRenderConfig, StudioRenderConfig, evaluate_png_pair, export_usd_for_mitsuba,
@@ -40,8 +40,9 @@ fn print_usage() {
          \x20 --panels 0,1,2,3                 Comma-separated panel indices (default: all)\n\
          \x20 --tile-dir <dir>                 Resumable panel tile cache directory\n\
          \x20 --resume                         Skip tiles already marked done in --tile-dir\n\
-         \x20 --denoise                        Enable 16 px halo + 3-pass a-trous denoiser\n\
+         \x20 --denoise                        Enable denoiser (auto-selects OIDN CUDA/CPU or JointATrous)\n\
          \x20 --no-denoise                     Disable denoiser\n\
+         \x20 --denoiser auto|oidn-cuda|oidn-cpu|atrous|none  Explicit denoiser mode\n\
          \x20 --tonemap <mode>                 khronos (default) | aces | agx | linear\n\
          \x20 --crop x,y,w,h                   1:1 sub-rectangle crop in full-canvas pixels\n\
          \x20 --tile-size <N>                  Interior tile size in pixels (default: 256)\n\
@@ -148,6 +149,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut exposure_scale: f32 = 1.0;
     let mut max_bounces: u32 = 5;
     let mut include_hair = true;
+    let mut denoiser_mode: Option<DenoiserMode> = None;
 
     let mut config = StudioRenderConfig {
         denoise: false,
@@ -261,9 +263,18 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--denoise" => {
                 config.denoise = true;
+                if matches!(denoiser_mode, Some(DenoiserMode::None)) {
+                    denoiser_mode = Some(DenoiserMode::Auto);
+                }
             }
             "--no-denoise" => {
                 config.denoise = false;
+                denoiser_mode = Some(DenoiserMode::None);
+            }
+            "--denoiser" => {
+                let mode = DenoiserMode::parse(next_arg(args, &mut i, flag)?)?;
+                denoiser_mode = Some(mode);
+                config.denoise = mode != DenoiserMode::None;
             }
             "--tonemap" => {
                 let v = next_arg(args, &mut i, flag)?;
@@ -346,6 +357,11 @@ fn run(args: &[String]) -> Result<(), String> {
             rt_backend: rt_backend_flag.unwrap_or(RayTracingBackend::Auto),
             color_pipeline: color_pipeline_flag.unwrap_or(ColorPipeline::OcioAces2),
             denoise: config.denoise,
+            denoiser_mode: denoiser_mode.unwrap_or(if config.denoise {
+                DenoiserMode::Auto
+            } else {
+                DenoiserMode::None
+            }),
             focal_mm,
             sensor_width_mm: sensor_mm,
             f_stop: fstop,
@@ -376,7 +392,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("turnaround RT render failed: {e}"))?;
             let first = &sum.panel_outputs[0];
             println!(
-                "studio-render: turnaround-rt {}x{}@{}spp panels={} backend={} ({}) rt={:?} denoised={} denoise_ms={:.2} rays={} wall_ms={:.2}",
+                "studio-render: turnaround-rt {}x{}@{}spp panels={} backend={} ({}) rt={:?} denoised={} denoiser={} denoise_ms={:.2} rays={} wall_ms={:.2}",
                 sum.width,
                 sum.height,
                 dcc_cfg.spp,
@@ -385,6 +401,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 first.adapter_name,
                 first.active_rt_backend,
                 first.denoised,
+                first.denoiser_used,
                 sum.denoise_ms,
                 sum.total_rays,
                 sum.wall_ms,
@@ -433,7 +450,7 @@ fn run(args: &[String]) -> Result<(), String> {
         };
 
         println!(
-            "studio-render: {}x{}@{}spp backend={} ({}) rt={:?} color={} denoised={} denoise_ms={:.2} bvh_ms={:.2} blas_ms={:.2} tlas_ms={:.2} tris={} rays={} wall_ms={:.2} mrays/s={:.2} rss_mib={:.2} sha256={}",
+            "studio-render: {}x{}@{}spp backend={} ({}) rt={:?} color={} denoised={} denoiser={} denoise_ms={:.2} bvh_ms={:.2} blas_ms={:.2} tlas_ms={:.2} tris={} rays={} wall_ms={:.2} mrays/s={:.2} rss_mib={:.2} sha256={}",
             out.width,
             out.height,
             out.spp,
@@ -442,6 +459,7 @@ fn run(args: &[String]) -> Result<(), String> {
             out.active_rt_backend,
             out.color_pipeline.as_str(),
             out.denoised,
+            out.denoiser_used,
             out.denoise_ms,
             out.accel_stats.bvh_build_ms,
             out.accel_stats.blas_build_ms,

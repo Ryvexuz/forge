@@ -1018,12 +1018,12 @@ pub fn build_turnaround_rig(rig: &AnatomicalRig) -> TurnaroundRig {
         area_lights: vec![
             AreaLightSpec {
                 name: "key_upper_left".to_owned(),
-                center: [-1.45, 2.05, 2.35],
+                center: [-1.25, 2.22, 2.25],
                 u_axis: [0.85, 0.0, 0.526],
                 v_axis: [-0.18, 0.94, 0.29],
-                half_extents: [1.35, 1.55],
-                color_linear: [1.0, 0.985, 0.965],
-                intensity: 3.6,
+                half_extents: [1.15, 1.35],
+                color_linear: [1.0, 0.985, 0.960],
+                intensity: 5.4,
             },
             AreaLightSpec {
                 name: "fill_front_right".to_owned(),
@@ -1031,8 +1031,8 @@ pub fn build_turnaround_rig(rig: &AnatomicalRig) -> TurnaroundRig {
                 u_axis: [0.79, 0.0, -0.61],
                 v_axis: [0.0, 1.0, 0.0],
                 half_extents: [1.50, 1.65],
-                color_linear: [0.97, 0.97, 0.99],
-                intensity: 2.6,
+                color_linear: [0.96, 0.97, 1.0],
+                intensity: 1.8,
             },
             AreaLightSpec {
                 name: "rim_overhead_rear".to_owned(),
@@ -1040,8 +1040,8 @@ pub fn build_turnaround_rig(rig: &AnatomicalRig) -> TurnaroundRig {
                 u_axis: [1.0, 0.0, 0.0],
                 v_axis: [0.0, 0.55, 0.835],
                 half_extents: [1.35, 0.95],
-                color_linear: [1.0, 0.99, 0.97],
-                intensity: 2.1,
+                color_linear: [1.0, 0.99, 0.96],
+                intensity: 3.4,
             },
         ],
         backdrop_top_srgb: [218, 220, 223],

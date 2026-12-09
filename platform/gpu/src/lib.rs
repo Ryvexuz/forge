@@ -17,10 +17,289 @@ pub use rt_types::{
 };
 
 use std::fmt;
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
 
 pub(crate) static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static WARP_EXEC_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(windows)]
+fn read_windows_kits_root_from_registry() -> Vec<PathBuf> {
+    use core::ffi::c_void;
+    type Hkey = *mut c_void;
+    const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002_usize as Hkey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const KEY_WOW64_64KEY: u32 = 0x0100;
+    const KEY_WOW64_32KEY: u32 = 0x0200;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: Hkey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut Hkey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: Hkey) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = to_wide("SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots");
+    let val_name = to_wide("KitsRoot10");
+    let mut roots = Vec::new();
+
+    for view_flag in [KEY_WOW64_64KEY, KEY_WOW64_32KEY, 0] {
+        let mut hkey: Hkey = std::ptr::null_mut();
+        // SAFETY: Valid static null-terminated UTF-16 subkey string and out pointer.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_READ | view_flag,
+                &mut hkey,
+            )
+        };
+        if status != 0 || hkey.is_null() {
+            continue;
+        }
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: Query required buffer size for KitsRoot10 string.
+        let q1 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if q1 == 0 && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ) && byte_len >= 2 {
+            let mut buf = vec![0_u8; byte_len as usize];
+            // SAFETY: `buf` has `byte_len` writable bytes.
+            let q2 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    val_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut reg_type,
+                    buf.as_mut_ptr(),
+                    &mut byte_len,
+                )
+            };
+            if q2 == 0 {
+                let words: Vec<u16> = buf[..byte_len as usize]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .take_while(|&w| w != 0)
+                    .collect();
+                if !words.is_empty() {
+                    let p = PathBuf::from(String::from_utf16_lossy(&words));
+                    if !roots.contains(&p) {
+                        roots.push(p);
+                    }
+                }
+            }
+        }
+        // SAFETY: `hkey` was successfully opened by `RegOpenKeyExW`.
+        unsafe {
+            RegCloseKey(hkey);
+        }
+    }
+    roots
+}
+
+#[cfg(windows)]
+fn parse_dotted_version(name: &str) -> Option<Vec<u32>> {
+    let mut parts = Vec::new();
+    for seg in name.split('.') {
+        let v = seg.parse::<u32>().ok()?;
+        parts.push(v);
+    }
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+#[cfg(windows)]
+fn has_dxc_pair(dir: &Path) -> Option<(String, String)> {
+    let dxc = dir.join("dxcompiler.dll");
+    let dxil = dir.join("dxil.dll");
+    if dxc.is_file() && dxil.is_file() {
+        Some((
+            dxc.to_string_lossy().into_owned(),
+            dxil.to_string_lossy().into_owned(),
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn find_dynamic_dxc_in_kits_root(root: &Path, arch: &str) -> Option<(String, String)> {
+    let bin_dir = root.join("bin");
+    if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+        let mut versioned: Vec<(Vec<u32>, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_dir() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let ver = parse_dotted_version(&name)?;
+                Some((ver, path))
+            })
+            .collect();
+        versioned.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_ver, ver_dir) in versioned {
+            if let Some(pair) = has_dxc_pair(&ver_dir.join(arch)) {
+                return Some(pair);
+            }
+        }
+    }
+    if let Some(pair) = has_dxc_pair(&bin_dir.join(arch)) {
+        return Some(pair);
+    }
+    has_dxc_pair(&root.join("Redist").join("D3D").join(arch))
+}
+
+#[cfg(windows)]
+fn find_dynamic_dxc_paths() -> Option<(String, String)> {
+    let arch = if cfg!(target_arch = "x86_64") {
+        "x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86"
+    };
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            if let Some(pair) = has_dxc_pair(exe_dir) {
+                return Some(pair);
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if let Some(pair) = has_dxc_pair(&dir) {
+                return Some(pair);
+            }
+        }
+    }
+
+    if let Some(vulkan_sdk) = std::env::var_os("VULKAN_SDK") {
+        let sdk = PathBuf::from(vulkan_sdk);
+        for sub in ["Bin", "Bin32"] {
+            if let Some(pair) = has_dxc_pair(&sdk.join(sub)) {
+                return Some(pair);
+            }
+        }
+    }
+
+    let mut kit_roots = read_windows_kits_root_from_registry();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(pf) = std::env::var_os(env_key) {
+            let candidate = PathBuf::from(pf).join("Windows Kits").join("10");
+            if !kit_roots.contains(&candidate) {
+                kit_roots.push(candidate);
+            }
+        }
+    }
+    for root in kit_roots {
+        if let Some(pair) = find_dynamic_dxc_in_kits_root(&root, arch) {
+            return Some(pair);
+        }
+    }
+
+    for env_key in ["SystemRoot", "WINDIR"] {
+        if let Some(sys_root) = std::env::var_os(env_key) {
+            if let Some(pair) = has_dxc_pair(&PathBuf::from(sys_root).join("System32")) {
+                return Some(pair);
+            }
+        }
+    }
+    None
+}
+
+/// Discovers a portable DX12 shader compiler honoring an explicit `choice` string
+/// (`fxc|staticdxc|dxc|dynamicdxc`), falling back cleanly to `Fxc` when unavailable.
+#[must_use]
+pub fn discover_dx12_compiler_from_choice(choice: Option<&str>) -> wgpu::Dx12Compiler {
+    #[cfg(windows)]
+    {
+        let normalized = choice.map(|s| s.trim().to_ascii_lowercase());
+        match normalized.as_deref() {
+            Some("fxc") => wgpu::Dx12Compiler::Fxc,
+            Some("staticdxc") => wgpu::Dx12Compiler::StaticDxc,
+            Some("dxc" | "dynamicdxc") | None | Some("") => {
+                if let Some((dxc_path, dxil_path)) = find_dynamic_dxc_paths() {
+                    wgpu::Dx12Compiler::DynamicDxc {
+                        dxc_path,
+                        dxil_path,
+                    }
+                } else {
+                    wgpu::Dx12Compiler::Fxc
+                }
+            }
+            Some(_) => wgpu::Dx12Compiler::Fxc,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = choice;
+        wgpu::Dx12Compiler::from_env().unwrap_or(wgpu::Dx12Compiler::Fxc)
+    }
+}
+
+/// Discovers a portable DX12 shader compiler (`DynamicDxc` via `PATH`, `VULKAN_SDK`, or
+/// Windows Kits registry/standard directories, honoring `WGPU_DX12_COMPILER`, with clean
+/// fallback to `Fxc` when `dxcompiler.dll` + `dxil.dll` are unavailable).
+#[must_use]
+pub fn discover_dx12_compiler() -> wgpu::Dx12Compiler {
+    let env_choice = std::env::var("WGPU_DX12_COMPILER").ok();
+    discover_dx12_compiler_from_choice(env_choice.as_deref())
+}
+
+pub(crate) fn wgpu_instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
+    let shader_compiler = discover_dx12_compiler();
+    let mut flags = wgpu::InstanceFlags::from_env_or_default();
+    // Under DX12 DynamicDxc, `InstanceFlags::DEBUG` injects `DXC_ARG_SKIP_OPTIMIZATIONS` (-Od),
+    // which causes unoptimized DXIL alloca/control-flow blowup in `d3d10warp.dll`.
+    if backends.contains(wgpu::Backends::DX12)
+        && matches!(shader_compiler, wgpu::Dx12Compiler::DynamicDxc { .. })
+        && std::env::var_os("WGPU_DEBUG").is_none()
+    {
+        flags.remove(wgpu::InstanceFlags::DEBUG);
+    }
+
+    wgpu::InstanceDescriptor {
+        backends,
+        flags,
+        backend_options: wgpu::BackendOptions {
+            gl: wgpu::GlBackendOptions::from_env_or_default(),
+            dx12: wgpu::Dx12BackendOptions { shader_compiler },
+        },
+    }
+}
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 use wgpu::util::DeviceExt;
@@ -159,14 +438,17 @@ pub(crate) fn backend_from_wgpu(b: wgpu::Backend) -> Option<BackendKind> {
     }
 }
 
+pub(crate) fn shared_wgpu_instance(backends: wgpu::Backends) -> wgpu::Instance {
+    wgpu::Instance::new(&wgpu_instance_descriptor(backends))
+}
+
 /// Enumerates all available `wgpu` adapters across Vulkan, DX12, and GL.
 #[must_use]
 pub fn list_backends() -> Vec<AdapterSummary> {
     let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
-        ..Default::default()
-    });
+    let instance = shared_wgpu_instance(
+        wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
+    );
     let mut out = Vec::new();
     for adapter in instance.enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL) {
         let info = adapter.get_info();
@@ -205,10 +487,7 @@ impl GpuDevice {
     /// Opens the preferred hardware (or best available) adapter for `backend`.
     pub fn new(backend: BackendKind) -> Result<Self, GpuError> {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: backend.to_wgpu(),
-            ..Default::default()
-        });
+        let instance = shared_wgpu_instance(backend.to_wgpu());
         let adapters = instance.enumerate_adapters(backend.to_wgpu());
         let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
             .ok()

@@ -78,11 +78,7 @@ impl SurfacePresenter {
         let env_backends = wgpu::Backends::from_env();
         let backends =
             env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
-
+        let instance = crate::shared_wgpu_instance(backends);
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle,
             raw_window_handle,

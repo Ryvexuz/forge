@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use gpu::compute_rt::RayTracingBackend;
 use gpu::ray_query::RayQueryInput;
+use mediaio::denoise::DenoiserSelector;
 use mediaio::exr::decode_exr;
 use mediaio::limits::DecodeLimits;
 use mediaio::png::decode_png;
@@ -18,7 +19,7 @@ use path_tracer::math::{Ray, Rng, Vec3};
 use path_tracer::scene::Camera;
 use path_tracer::studio::{RichMaterial, StudioBackdrop, StudioScene, TileRenderParams, render_tile_dcc};
 use path_tracer::studio_bvh::{CompactTriangle, StudioBvh};
-use path_tracer::usd_rt::{PreparedRtScene, RenderBackend, RtJobParams};
+use path_tracer::usd_rt::{DenoiserMode, PreparedRtScene, RenderBackend, RtJobParams};
 use scene::openusd_bridge::UsdLoadOptions;
 use scene::usd_backend::{PureRustUsdBackend, UsdBackend};
 
@@ -542,6 +543,130 @@ def Xform "World" {
     assert_eq!(hits.results[1].hit, 0, "upward sky ray must miss");
     let any = rq.batch_any_hit(&rays).expect("batch_any_hit");
     assert_eq!(any.results, vec![1, 0]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dcc_denoiser_modes_and_oidn_251_integration() {
+    let dir = temp_dir("oidn_modes");
+    let usda_path = dir.join("cornell_box.usda");
+    let usd_text = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+)
+def Xform "World" {
+    def Cube "RedBox" {
+        float3[] extent = [(-0.5, -0.5, -0.5), (0.5, 0.5, 0.5)]
+        double size = 1.0
+        double3 xformOp:translate = (0, 0.5, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        color3f[] primvars:displayColor = [(0.75, 0.22, 0.16)]
+    }
+    def Mesh "Floor" {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-3, 0, -3), (3, 0, -3), (3, 0, 3), (-3, 0, 3)]
+        color3f[] primvars:displayColor = [(0.55, 0.55, 0.55)]
+    }
+}
+"#;
+    fs::write(&usda_path, usd_text).expect("write usda");
+
+    let mut prepared =
+        PreparedRtScene::load_usd(&usda_path, &UsdLoadOptions::default()).expect("load USD");
+    prepared.camera.eye = Vec3::new(0.0, 1.1, 3.2);
+    prepared.camera.look_at = Vec3::new(0.0, 0.45, 0.0);
+
+    // 280x240 = 67,200 px (> 65,536 threshold), so Auto prefers OIDN CUDA > OIDN CPU when staged.
+    let w = 280;
+    let h = 240;
+
+    let raw = prepared
+        .render(&RtJobParams {
+            width: w,
+            height: h,
+            spp: 4,
+            max_bounces: 4,
+            seed: 9,
+            backend: RenderBackend::Gpu,
+            rt_backend: RayTracingBackend::ComputeBvh,
+            denoiser_mode: DenoiserMode::None,
+            ..RtJobParams::default()
+        })
+        .expect("None render");
+    assert!(!raw.denoised);
+    assert_eq!(raw.denoiser_used, "none");
+
+    let atrous = prepared
+        .render(&RtJobParams {
+            width: w,
+            height: h,
+            spp: 4,
+            max_bounces: 4,
+            seed: 9,
+            backend: RenderBackend::Gpu,
+            rt_backend: RayTracingBackend::ComputeBvh,
+            denoiser_mode: DenoiserMode::ATrous,
+            ..RtJobParams::default()
+        })
+        .expect("ATrous render");
+    assert!(atrous.denoised);
+    assert_eq!(atrous.denoiser_used, "joint-atrous");
+
+    let auto_out = prepared
+        .render(&RtJobParams {
+            width: w,
+            height: h,
+            spp: 4,
+            max_bounces: 4,
+            seed: 9,
+            backend: RenderBackend::Gpu,
+            rt_backend: RayTracingBackend::ComputeBvh,
+            denoise: true,
+            denoiser_mode: DenoiserMode::Auto,
+            ..RtJobParams::default()
+        })
+        .expect("Auto denoised render");
+    assert!(auto_out.denoised);
+
+    let caps = DenoiserSelector::probe_runtime().capabilities();
+    if caps.oidn_cuda_supported {
+        assert_eq!(auto_out.denoiser_used, "oidn-cuda");
+        let oidn_cuda = prepared
+            .render(&RtJobParams {
+                width: w,
+                height: h,
+                spp: 4,
+                max_bounces: 4,
+                seed: 9,
+                backend: RenderBackend::Gpu,
+                rt_backend: RayTracingBackend::ComputeBvh,
+                denoiser_mode: DenoiserMode::OidnCuda,
+                ..RtJobParams::default()
+            })
+            .expect("OidnCuda render");
+        assert_eq!(oidn_cuda.denoiser_used, "oidn-cuda");
+        assert!(oidn_cuda.denoise_ms > 0.0);
+    }
+    if caps.oidn_cpu_supported {
+        let oidn_cpu = prepared
+            .render(&RtJobParams {
+                width: w,
+                height: h,
+                spp: 4,
+                max_bounces: 4,
+                seed: 9,
+                backend: RenderBackend::Gpu,
+                rt_backend: RayTracingBackend::ComputeBvh,
+                denoiser_mode: DenoiserMode::OidnCpu,
+                ..RtJobParams::default()
+            })
+            .expect("OidnCpu render");
+        assert_eq!(oidn_cpu.denoiser_used, "oidn-cpu");
+        assert!(oidn_cpu.denoise_ms > 0.0);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

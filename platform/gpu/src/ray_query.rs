@@ -156,6 +156,7 @@ struct ServiceState {
 pub struct RayQueryService {
     adapter_name: String,
     backend: BackendKind,
+    device_type: wgpu::DeviceType,
     active_rt_backend: RayTracingBackend,
     supports_hw_rt: bool,
     state: Option<ServiceState>,
@@ -281,10 +282,7 @@ impl RayQueryService {
         rt_backend: RayTracingBackend,
     ) -> Result<Self, GpuError> {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
+        let instance = crate::shared_wgpu_instance(backends);
         let fallback_err = if env_backends == Some(wgpu::Backends::DX12) {
             BackendKind::Dx12
         } else {
@@ -454,6 +452,7 @@ impl RayQueryService {
         Ok(Self {
             adapter_name: info.name,
             backend,
+            device_type: info.device_type,
             active_rt_backend,
             supports_hw_rt,
             state: Some(ServiceState {
@@ -854,6 +853,11 @@ impl RayQueryService {
             pass.dispatch_workgroups(n.div_ceil(64), 1, 1);
         }
         enc.copy_buffer_to_buffer(&hits_buf, 0, &readback, 0, hit_bytes);
+        let _warp_guard = if self.device_type == wgpu::DeviceType::Cpu {
+            Some(crate::WARP_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
         state.queue.submit(Some(enc.finish()));
         let raw = map_read(&state.device, &readback, hit_bytes as usize)?;
         let elapsed_s = t0.elapsed().as_secs_f64();
@@ -931,6 +935,11 @@ impl RayQueryService {
             pass.dispatch_workgroups(n.div_ceil(64), 1, 1);
         }
         enc.copy_buffer_to_buffer(&any_buf, 0, &readback, 0, any_bytes);
+        let _warp_guard = if self.device_type == wgpu::DeviceType::Cpu {
+            Some(crate::WARP_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
         state.queue.submit(Some(enc.finish()));
         let raw = map_read(&state.device, &readback, any_bytes as usize)?;
         let elapsed_s = t0.elapsed().as_secs_f64();

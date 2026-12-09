@@ -196,10 +196,7 @@ impl GpuPathTracer {
         rt_backend: RayTracingBackend,
     ) -> Result<Self, GpuError> {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
+        let instance = crate::shared_wgpu_instance(backends);
         let fallback_err = if env_backends == Some(wgpu::Backends::DX12) {
             BackendKind::Dx12
         } else {
@@ -210,7 +207,8 @@ impl GpuPathTracer {
         let info = adapter.get_info();
         let backend = backend_from_wgpu(info.backend).unwrap_or(fallback_err);
         let adapter_features = adapter.features();
-        let supports_hw_rt = adapter_features.contains(HW_RT_FEATURES);
+        let supports_hw_rt = adapter_features.contains(HW_RT_FEATURES)
+            && info.device_type != wgpu::DeviceType::Cpu;
 
         let active_rt_backend = match rt_backend {
             RayTracingBackend::Auto => {
@@ -910,6 +908,11 @@ impl GpuPathTracer {
         if need_accum_readback {
             encoder.copy_buffer_to_buffer(&targets.accum_buf, 0, &targets.hdr_readback, 0, accum_bytes);
         }
+        let _warp_guard = if self.device_type == wgpu::DeviceType::Cpu {
+            Some(crate::WARP_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            None
+        };
         state.queue.submit(Some(encoder.finish()));
 
         let display_rgba8 = map_read(&state.device, &targets.rgba8_readback, rgba8_bytes as usize)?;

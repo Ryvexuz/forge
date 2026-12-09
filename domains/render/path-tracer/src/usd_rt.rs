@@ -12,6 +12,10 @@ use gpu::compute_rt::{
     RayQueryService, RayTracingBackend, RtCamera, RtEnvironment, RtRenderOptions, RtRenderParams,
     RtScene, RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, cpu_trace_scene_with_options,
 };
+use mediaio::denoise::{
+    AovBuffer, DenoiseInput, DenoiserBackendKind, DenoiserSelector, DenoiserWorkload,
+    ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser, OidnDevicePreference,
+};
 use mediaio::image::{Image, SampleFormat};
 use mediaio::jpeg::decode_jpeg;
 use mediaio::limits::DecodeLimits;
@@ -31,7 +35,6 @@ use crate::env::EnvironmentMap;
 use crate::hair::sigma_a_from_melanin;
 use crate::hash::sha256_hex;
 use crate::math::Vec3;
-use crate::studio::denoise_hdr_joint_atrous;
 use crate::texture::srgb_to_linear_f64;
 
 /// Execution backend selectable via CLI and library API.
@@ -75,6 +78,64 @@ pub struct PreparedRtScene {
     pub active_light_count: usize,
     pub up_axis: String,
     pub scene_scale: f64,
+    pub usd_load_ms: f64,
+    pub scene_prep_ms: f64,
+    pub bvh_prep_ms: f64,
+}
+
+/// Per-stage wall-clock timing breakdown (in milliseconds) for end-to-end profiling.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StageTimings {
+    pub usd_load_ms: f64,
+    pub scene_prep_ms: f64,
+    pub bvh_prep_ms: f64,
+    pub gpu_upload_ms: f64,
+    pub trace_ms: f64,
+    pub readback_ms: f64,
+    pub denoise_ms: f64,
+    pub display_encode_ms: f64,
+}
+
+/// Denoiser backend selection mode for [`RtJobParams`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DenoiserMode {
+    /// Workload-aware selection via [`DenoiserSelector`] (`OidnCuda` > `OidnCpu` > `JointATrous`).
+    #[default]
+    Auto,
+    /// Require Intel Open Image Denoise 2.5.1 on CUDA.
+    OidnCuda,
+    /// Require Intel Open Image Denoise 2.5.1 on CPU.
+    OidnCpu,
+    /// Built-in edge-aware Joint A-trous denoiser (`mediaio::denoise::JointATrousDenoiser`).
+    ATrous,
+    /// Disable denoising and output raw linear HDR.
+    None,
+}
+
+impl DenoiserMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OidnCuda => "oidn-cuda",
+            Self::OidnCpu => "oidn-cpu",
+            Self::ATrous => "atrous",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "oidn-cuda" | "cuda" => Ok(Self::OidnCuda),
+            "oidn-cpu" | "cpu" => Ok(Self::OidnCpu),
+            "atrous" | "a-trous" | "joint-atrous" => Ok(Self::ATrous),
+            "none" | "off" | "disabled" => Ok(Self::None),
+            other => Err(format!(
+                "unknown --denoiser `{other}` (expected auto, oidn-cuda, oidn-cpu, atrous, or none)"
+            )),
+        }
+    }
 }
 
 /// Parameters for executing a unified GPU or CPU render pass.
@@ -90,10 +151,28 @@ pub struct RtJobParams {
     pub color_pipeline: ColorPipeline,
     pub rt_backend: RayTracingBackend,
     pub denoise: bool,
+    pub denoiser_mode: DenoiserMode,
     pub output_aovs: bool,
     pub exposure_ev: f32,
     pub white_balance_temp_k: f32,
     pub white_balance_tint: f32,
+}
+
+impl RtJobParams {
+    #[must_use]
+    pub const fn effective_denoiser_mode(&self) -> DenoiserMode {
+        match self.denoiser_mode {
+            DenoiserMode::None => DenoiserMode::None,
+            DenoiserMode::Auto => {
+                if self.denoise {
+                    DenoiserMode::Auto
+                } else {
+                    DenoiserMode::None
+                }
+            }
+            explicit => explicit,
+        }
+    }
 }
 
 impl Default for RtJobParams {
@@ -109,6 +188,7 @@ impl Default for RtJobParams {
             color_pipeline: ColorPipeline::OcioAces2,
             rt_backend: RayTracingBackend::Auto,
             denoise: false,
+            denoiser_mode: DenoiserMode::Auto,
             output_aovs: false,
             exposure_ev: 0.0,
             white_balance_temp_k: 6500.0,
@@ -134,7 +214,10 @@ pub struct RtJobOutput {
     pub peak_rss_mib: f64,
     pub accel_stats: AccelBuildStats,
     pub denoised: bool,
+    pub denoiser_used: String,
+    pub denoiser_reason: String,
     pub denoise_ms: f64,
+    pub stage_timings: StageTimings,
     pub output_sha256: String,
     pub camera_count: usize,
     pub light_count: usize,
@@ -175,7 +258,16 @@ impl RtJobOutput {
         let _ = writeln!(s, "  \"tlas_build_ms\": {:.3},", self.accel_stats.tlas_build_ms);
         let _ = writeln!(s, "  \"bvh_build_ms\": {:.3},", self.accel_stats.bvh_build_ms);
         let _ = writeln!(s, "  \"denoised\": {},", self.denoised);
+        let _ = writeln!(s, "  \"denoiser_used\": \"{}\",", json_escape(&self.denoiser_used));
+        let _ = writeln!(s, "  \"denoiser_reason\": \"{}\",", json_escape(&self.denoiser_reason));
         let _ = writeln!(s, "  \"denoise_ms\": {:.3},", self.denoise_ms);
+        let _ = writeln!(s, "  \"usd_load_ms\": {:.3},", self.stage_timings.usd_load_ms);
+        let _ = writeln!(s, "  \"scene_prep_ms\": {:.3},", self.stage_timings.scene_prep_ms);
+        let _ = writeln!(s, "  \"bvh_prep_ms\": {:.3},", self.stage_timings.bvh_prep_ms);
+        let _ = writeln!(s, "  \"gpu_upload_ms\": {:.3},", self.stage_timings.gpu_upload_ms);
+        let _ = writeln!(s, "  \"trace_ms\": {:.3},", self.stage_timings.trace_ms);
+        let _ = writeln!(s, "  \"readback_ms\": {:.3},", self.stage_timings.readback_ms);
+        let _ = writeln!(s, "  \"display_encode_ms\": {:.3},", self.stage_timings.display_encode_ms);
         let _ = writeln!(s, "  \"peak_rss_mib\": {:.3},", self.peak_rss_mib);
         let _ = writeln!(s, "  \"output_sha256\": \"{}\",", json_escape(&self.output_sha256));
         let _ = writeln!(s, "  \"camera_count\": {},", self.camera_count);
@@ -208,15 +300,20 @@ fn json_escape(raw: &str) -> String {
 impl PreparedRtScene {
     /// Loads a `.usd`, `.usda`, `.usdc`, or `.usdz` stage via `PureRustUsdBackend` (`dyn UsdBackend`).
     pub fn load_usd(path: &Path, options: &UsdLoadOptions) -> Result<Self, String> {
+        let t0 = std::time::Instant::now();
         let backend: &dyn UsdBackend = &PureRustUsdBackend::new(false);
         let usd_scene = backend
             .load_render_scene(path, options)
             .map_err(|e| format!("failed to load USD {}: {e}", path.display()))?;
-        Self::from_usd_render_scene(&usd_scene)
+        let usd_load_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut prepared = Self::from_usd_render_scene(&usd_scene)?;
+        prepared.usd_load_ms = usd_load_ms;
+        Ok(prepared)
     }
 
     /// Converts a composed [`UsdRenderScene`] into a BVH-accelerated [`RtScene`] + physical camera + lights.
     pub fn from_usd_render_scene(usd: &UsdRenderScene) -> Result<Self, String> {
+        let t_prep = std::time::Instant::now();
         let up_axis_str = usd.metrics.up_axis.clone().unwrap_or_else(|| "Y".to_owned());
         let up_axis_z = up_axis_str.eq_ignore_ascii_case("Z");
 
@@ -470,7 +567,7 @@ impl PreparedRtScene {
                 let lx = sum_x * inv;
                 let ly = sum_y * inv - 0.14;
                 let lz = sum_z * inv;
-                let emit_ceiling = rt_scene.add_material(GpuRtMaterial::emissive([22.0, 19.5, 16.0]));
+                let emit_ceiling = rt_scene.add_material(GpuRtMaterial::emissive([28.0, 24.5, 19.5]));
                 rt_scene.add_quad(
                     [lx - 0.55, ly, lz - 0.55],
                     [lx + 0.55, ly, lz - 0.55],
@@ -481,7 +578,7 @@ impl PreparedRtScene {
                 ly
             } else {
                 let ly = bmin[1] + 0.85 * (bmax[1] - bmin[1]);
-                let emit_ceiling = rt_scene.add_material(GpuRtMaterial::emissive([20.0, 18.0, 15.5]));
+                let emit_ceiling = rt_scene.add_material(GpuRtMaterial::emissive([26.0, 22.5, 18.0]));
                 rt_scene.add_quad(
                     [cx - 0.6, ly, cz - 0.6],
                     [cx + 0.6, ly, cz - 0.6],
@@ -491,36 +588,40 @@ impl PreparedRtScene {
                 );
                 ly
             };
-            // Soft cool-white fill panel across the upper-front kitchen area for crisp bounce readability
-            let fill_y = (ceiling_y - 0.25).max(bmin[1] + 1.2);
-            let fill_mat = rt_scene.add_material(GpuRtMaterial::emissive([7.5, 8.2, 9.5]));
+            // Directional cool window fill from the sink/curtain side (-X/+Z) for natural warm-cool depth.
+            let fill_y = (ceiling_y - 0.30).max(bmin[1] + 1.15);
+            let fill_mat = rt_scene.add_material(GpuRtMaterial::emissive([5.2, 6.0, 7.2]));
+            let wx = bmin[0] + 0.14 * (bmax[0] - bmin[0]);
             rt_scene.add_quad(
-                [cx - 1.4, fill_y, cz + 1.65],
-                [cx + 1.4, fill_y, cz + 1.65],
-                [cx + 1.4, fill_y - 0.45, cz + 1.15],
-                [cx - 1.4, fill_y - 0.45, cz + 1.15],
+                [wx - 0.7, fill_y, cz + 1.25],
+                [wx + 0.7, fill_y, cz + 1.25],
+                [wx + 0.7, fill_y - 0.55, cz + 0.85],
+                [wx - 0.7, fill_y - 0.55, cz + 0.85],
                 fill_mat,
             );
             env.enabled = true;
-            env.zenith = [0.65, 0.82, 1.05];
-            env.horizon = [0.95, 0.90, 0.82];
+            env.zenith = [0.40, 0.52, 0.68];
+            env.horizon = [0.48, 0.49, 0.52];
             env.sun_enabled = true;
-            env.sun_dir = normalize_f32([0.45, 0.72, 0.52]);
+            env.sun_dir = normalize_f32([-0.38, 0.64, 0.66]);
             env.sun_half_angle_rad = 2.0_f32.to_radians();
-            env.sun_radiance = [10.0, 9.2, 8.0];
+            env.sun_radiance = [15.5, 14.0, 12.0];
             hdri_dome = Some(EnvironmentMap::from_procedural_sky(
                 64,
                 32,
-                Vec3::new(0.65, 0.82, 1.05),
-                Vec3::new(0.95, 0.90, 0.82),
-                Vec3::new(0.45, 0.72, 0.52),
-                Vec3::new(10.0, 9.2, 8.0),
+                Vec3::new(0.40, 0.52, 0.68),
+                Vec3::new(0.48, 0.49, 0.52),
+                Vec3::new(-0.38, 0.64, 0.66),
+                Vec3::new(15.5, 14.0, 12.0),
                 2.0_f64.to_radians(),
             ));
         }
 
         let _ = default_mat_id;
+        let scene_prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
+        let t_bvh = std::time::Instant::now();
         rt_scene.build_bvh().map_err(|e| format!("BVH build failed: {e}"))?;
+        let bvh_prep_ms = t_bvh.elapsed().as_secs_f64() * 1e3;
 
         let camera = if let Some(cam_spec) = usd.primary_camera() {
             ThinLensCamera::from_usd_camera(cam_spec, up_axis_z, scene_scale)
@@ -550,6 +651,9 @@ impl PreparedRtScene {
             active_light_count,
             up_axis: up_axis_str,
             scene_scale,
+            usd_load_ms: 0.0,
+            scene_prep_ms,
+            bvh_prep_ms,
         })
     }
 
@@ -588,6 +692,7 @@ impl PreparedRtScene {
                 .find(|s| s.panel_index == panel.panel_index)
         };
 
+        let t_prep = std::time::Instant::now();
         let mut rt_scene = RtScene::new();
 
         // Upload character & garment textures into GPU 2D mipmapped atlas within wgpu's 128 MB storage binding budget.
@@ -596,9 +701,11 @@ impl PreparedRtScene {
             if tex.id.ends_with("_sss") {
                 continue;
             }
-            let max_dim = if tex.id.contains("roughness") || tex.id.contains("alpha") {
+            let max_dim = if tex.id.contains("roughness") {
                 256
-            } else if tex.id == "head_face_albedo" || tex.id == "eyes_albedo" {
+            } else if tex.id.contains("alpha") {
+                512
+            } else if tex.id == "head_face_albedo" || tex.id == "head_albedo" || tex.id == "eyes_albedo" {
                 1024
             } else {
                 512
@@ -740,12 +847,12 @@ impl PreparedRtScene {
                 let hmat_id = *hair_mat_cache.entry(key).or_insert_with(|| {
                     let sigma_a = sigma_a_from_melanin(
                         f64::from(strand.melanin),
-                        f64::from(strand.pheomelanin),
+                        f64::from(strand.pheomelanin) * 0.45,
                     );
                     let col = [
-                        ((-0.22 * sigma_a.x).exp() * 0.88).clamp(0.08, 0.90) as f32,
-                        ((-0.22 * sigma_a.y).exp() * 0.83).clamp(0.06, 0.85) as f32,
-                        ((-0.18 * sigma_a.z).exp() * 0.72).clamp(0.05, 0.76) as f32,
+                        ((-0.20 * sigma_a.x).exp() * 0.82).clamp(0.10, 0.85) as f32,
+                        ((-0.22 * sigma_a.y).exp() * 0.78).clamp(0.08, 0.81) as f32,
+                        ((-0.22 * sigma_a.z).exp() * 0.66).clamp(0.06, 0.72) as f32,
                     ];
                     let rough = strand.roughness.clamp(0.18, 0.60);
                     let mut gm = GpuRtMaterial::hair(col, rough, (rough * 1.15).clamp(0.12, 0.65), -0.04);
@@ -864,7 +971,42 @@ impl PreparedRtScene {
             rt_scene.add_quad(p0, p1, p2, p3, lmat);
         }
 
+        let dec = |c: [u8; 3]| -> [f32; 3] {
+            [
+                srgb_to_linear_f64(f64::from(c[0]) / 255.0) as f32,
+                srgb_to_linear_f64(f64::from(c[1]) / 255.0) as f32,
+                srgb_to_linear_f64(f64::from(c[2]) / 255.0) as f32,
+            ]
+        };
+        let mid_lin = dec(bundle.turnaround.lighting.backdrop_mid_srgb);
+        let bg_lin = [
+            (mid_lin[0] * 1.95).clamp(0.85, 1.55),
+            (mid_lin[1] * 1.95).clamp(0.85, 1.55),
+            (mid_lin[2] * 1.95).clamp(0.85, 1.55),
+        ];
+        // Grounded neutral studio cyclorama floor plane at character foot sole for crisp contact shadows.
+        let floor_y = if bmin[1].is_finite() { bmin[1] - 0.0005 } else { -0.0005 };
+        let floor_mat = rt_scene.add_material(GpuRtMaterial::metallic_roughness(
+            [
+                (mid_lin[0] * 1.32).clamp(0.55, 0.96),
+                (mid_lin[1] * 1.32).clamp(0.55, 0.96),
+                (mid_lin[2] * 1.32).clamp(0.55, 0.96),
+            ],
+            0.0,
+            0.88,
+        ));
+        rt_scene.add_quad(
+            [-3.5, floor_y, -3.5],
+            [3.5, floor_y, -3.5],
+            [3.5, floor_y, 3.5],
+            [-3.5, floor_y, 3.5],
+            floor_mat,
+        );
+
+        let scene_prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
+        let t_bvh = std::time::Instant::now();
         rt_scene.build_bvh().map_err(|e| format!("BVH build failed: {e}"))?;
+        let bvh_prep_ms = t_bvh.elapsed().as_secs_f64() * 1e3;
 
         let aspect = 16.0 / 9.0;
         let pinhole = crate::scene::Camera {
@@ -879,19 +1021,6 @@ impl PreparedRtScene {
         };
         let camera = ThinLensCamera::from_pinhole(&pinhole, 36.0, aspect, 0.0, None);
 
-        let dec = |c: [u8; 3]| -> [f32; 3] {
-            [
-                srgb_to_linear_f64(f64::from(c[0]) / 255.0) as f32,
-                srgb_to_linear_f64(f64::from(c[1]) / 255.0) as f32,
-                srgb_to_linear_f64(f64::from(c[2]) / 255.0) as f32,
-            ]
-        };
-        let mid_lin = dec(bundle.turnaround.lighting.backdrop_mid_srgb);
-        let bg_lin = [
-            (mid_lin[0] * 1.85).clamp(0.45, 1.55),
-            (mid_lin[1] * 1.85).clamp(0.45, 1.55),
-            (mid_lin[2] * 1.85).clamp(0.45, 1.55),
-        ];
         let studio_dome = EnvironmentMap::studio_cyclorama_wrap(128, 64, bg_lin);
         let gpu_hdri = studio_dome.to_gpu_hdri().ok();
         let env = RtEnvironment {
@@ -900,7 +1029,7 @@ impl PreparedRtScene {
             horizon: mid_lin,
             sun_enabled: false,
             hdri_enabled: gpu_hdri.is_some(),
-            hdri_intensity: 1.0,
+            hdri_intensity: 0.92,
             hdri_rotation_rad: 0.0,
             ..RtEnvironment::default()
         };
@@ -920,6 +1049,9 @@ impl PreparedRtScene {
             active_light_count,
             up_axis: "Y".to_owned(),
             scene_scale: 1.0,
+            usd_load_ms: 0.0,
+            scene_prep_ms,
+            bvh_prep_ms,
         })
     }
 
@@ -936,15 +1068,18 @@ impl PreparedRtScene {
             (RenderBackend::Gpu, ColorPipeline::Khronos) => Some(bake_khronos_gpu_lut3d(65)?),
             _ => None,
         };
-        let need_aovs = params.output_aovs || params.denoise;
+        let effective_denoiser = params.effective_denoiser_mode();
+        let need_aovs = params.output_aovs || effective_denoiser != DenoiserMode::None;
 
         match params.backend {
             RenderBackend::Gpu => {
                 let mut pt = GpuPathTracer::with_rt_backend(params.rt_backend)
                     .map_err(|e| format!("failed to initialize GpuPathTracer: {e}"))?;
                 let adapter_name = format!("{} ({})", pt.adapter_name(), pt.backend());
+                let t_up = std::time::Instant::now();
                 pt.upload_scene(&mut self.rt_scene)
                     .map_err(|e| format!("GPU upload_scene failed: {e}"))?;
+                let gpu_upload_ms = t_up.elapsed().as_secs_f64() * 1e3;
                 let accel_stats = pt.last_accel_build_stats().unwrap_or_default();
 
                 if self.env.hdri_enabled
@@ -984,22 +1119,34 @@ impl PreparedRtScene {
                     white_balance_tint: params.white_balance_tint,
                     output_aovs: need_aovs,
                 };
+                let t_trace_all = std::time::Instant::now();
                 let out = pt
                     .render_with_options(&rt_cam, &self.env, &rt_options)
                     .map_err(|e| format!("GPU render failed: {e}"))?;
+                let total_gpu_exec_ms = t_trace_all.elapsed().as_secs_f64() * 1e3;
+                let readback_ms = (total_gpu_exec_ms - out.wall_ms).max(0.0);
                 let raw_hdr = out.hdr_rgba32f.unwrap_or_default();
                 let albedo_aov = out.albedo_aov;
                 let normal_aov = out.normal_aov;
 
-                let (hdr, display_rgba8, noisy_hdr_rgba32f, denoise_ms) = if params.denoise {
-                    let (denoised_hdr, d_ms) = denoise_hdr_joint_atrous(
+                let (
+                    hdr,
+                    display_rgba8,
+                    noisy_hdr_rgba32f,
+                    denoise_ms,
+                    display_encode_ms,
+                    denoiser_used,
+                    denoiser_reason,
+                ) = if effective_denoiser != DenoiserMode::None {
+                    let (denoised_hdr, d_ms, used, reason) = denoise_hdr_with_mode(
                         out.width,
                         out.height,
                         &raw_hdr,
                         albedo_aov.as_deref(),
                         normal_aov.as_deref(),
-                        None,
+                        effective_denoiser,
                     )?;
+                    let t_disp = std::time::Instant::now();
                     let disp = encode_display_rgba8(
                         out.width,
                         out.height,
@@ -1007,9 +1154,18 @@ impl PreparedRtScene {
                         params.color_pipeline,
                         aces_ctx.as_ref(),
                     )?;
-                    (denoised_hdr, disp, Some(raw_hdr), d_ms)
+                    let disp_ms = t_disp.elapsed().as_secs_f64() * 1e3;
+                    (denoised_hdr, disp, Some(raw_hdr), d_ms, disp_ms, used, reason)
                 } else {
-                    (raw_hdr, out.display_rgba8, None, 0.0)
+                    (
+                        raw_hdr,
+                        out.display_rgba8,
+                        None,
+                        0.0,
+                        0.0,
+                        "none".to_owned(),
+                        "denoising disabled".to_owned(),
+                    )
                 };
                 let output_sha256 = sha256_hex(&display_rgba8);
 
@@ -1027,8 +1183,20 @@ impl PreparedRtScene {
                     mrays_per_sec: out.mrays_per_sec,
                     peak_rss_mib: peak_rss_mib(),
                     accel_stats,
-                    denoised: params.denoise,
+                    denoised: effective_denoiser != DenoiserMode::None,
+                    denoiser_used,
+                    denoiser_reason,
                     denoise_ms,
+                    stage_timings: StageTimings {
+                        usd_load_ms: self.usd_load_ms,
+                        scene_prep_ms: self.scene_prep_ms,
+                        bvh_prep_ms: self.bvh_prep_ms,
+                        gpu_upload_ms,
+                        trace_ms: out.wall_ms,
+                        readback_ms,
+                        denoise_ms,
+                        display_encode_ms,
+                    },
                     output_sha256,
                     camera_count: self.authored_camera_count.max(1),
                     light_count: self.active_light_count,
@@ -1076,18 +1244,30 @@ impl PreparedRtScene {
                 let albedo_aov = out.albedo_aov;
                 let normal_aov = out.normal_aov;
 
-                let (hdr, noisy_hdr_rgba32f, denoise_ms) = if params.denoise {
-                    let (denoised_hdr, d_ms) = denoise_hdr_joint_atrous(
+                let (
+                    hdr,
+                    noisy_hdr_rgba32f,
+                    denoise_ms,
+                    denoiser_used,
+                    denoiser_reason,
+                ) = if effective_denoiser != DenoiserMode::None {
+                    let (denoised_hdr, d_ms, used, reason) = denoise_hdr_with_mode(
                         out.width,
                         out.height,
                         &raw_hdr,
                         albedo_aov.as_deref(),
                         normal_aov.as_deref(),
-                        None,
+                        effective_denoiser,
                     )?;
-                    (denoised_hdr, Some(raw_hdr), d_ms)
+                    (denoised_hdr, Some(raw_hdr), d_ms, used, reason)
                 } else {
-                    (raw_hdr, None, 0.0)
+                    (
+                        raw_hdr,
+                        None,
+                        0.0,
+                        "none".to_owned(),
+                        "denoising disabled".to_owned(),
+                    )
                 };
 
                 let t_color = std::time::Instant::now();
@@ -1121,8 +1301,20 @@ impl PreparedRtScene {
                         tri_count: self.triangle_count as u32,
                         ..AccelBuildStats::default()
                     },
-                    denoised: params.denoise,
+                    denoised: effective_denoiser != DenoiserMode::None,
+                    denoiser_used,
+                    denoiser_reason,
                     denoise_ms,
+                    stage_timings: StageTimings {
+                        usd_load_ms: self.usd_load_ms,
+                        scene_prep_ms: self.scene_prep_ms,
+                        bvh_prep_ms: self.bvh_prep_ms,
+                        gpu_upload_ms: 0.0,
+                        trace_ms: out.wall_ms,
+                        readback_ms: 0.0,
+                        denoise_ms,
+                        display_encode_ms: color_ms,
+                    },
                     output_sha256,
                     camera_count: self.authored_camera_count.max(1),
                     light_count: self.active_light_count,
@@ -1153,6 +1345,153 @@ fn encode_display_rgba8(
     }
 }
 
+const fn backend_label(kind: DenoiserBackendKind) -> &'static str {
+    match kind {
+        DenoiserBackendKind::JointATrous => "joint-atrous",
+        DenoiserBackendKind::OidnCpu => "oidn-cpu",
+        DenoiserBackendKind::OidnCuda => "oidn-cuda",
+    }
+}
+
+fn flatten_rgba32f(buf: &[[f32; 4]]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(buf.len() * 4);
+    for p in buf {
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+fn denoise_hdr_with_mode(
+    width: u32,
+    height: u32,
+    beauty_rgba32f: &[[f32; 4]],
+    albedo_rgba32f: Option<&[[f32; 4]]>,
+    normal_rgba32f: Option<&[[f32; 4]]>,
+    mode: DenoiserMode,
+) -> Result<(Vec<[f32; 4]>, f64, String, String), String> {
+    let px = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "denoiser image dimensions overflow".to_string())?;
+    if beauty_rgba32f.len() != px {
+        return Err(format!(
+            "beauty buffer length {} != expected {px} ({width}x{height})",
+            beauty_rgba32f.len()
+        ));
+    }
+    if mode == DenoiserMode::None {
+        return Ok((
+            beauty_rgba32f.to_vec(),
+            0.0,
+            "none".to_owned(),
+            "denoising disabled".to_owned(),
+        ));
+    }
+
+    let beauty_flat = flatten_rgba32f(beauty_rgba32f);
+    let albedo_flat = albedo_rgba32f.map(flatten_rgba32f);
+    let normal_flat = normal_rgba32f.map(flatten_rgba32f);
+    let input = DenoiseInput {
+        width,
+        height,
+        beauty_rgba32f: &beauty_flat,
+        albedo: albedo_flat.as_deref().map(AovBuffer::rgba32f),
+        normal: normal_flat.as_deref().map(AovBuffer::rgba32f),
+        temporal_variance: None,
+        prev_denoised_rgba32f: None,
+    };
+
+    let t0 = std::time::Instant::now();
+    let (denoised, used_label, reason) = match mode {
+        DenoiserMode::None => unreachable!(),
+        DenoiserMode::ATrous => {
+            let d = JointATrousDenoiser::default();
+            let out = d
+                .denoise(&input)
+                .map_err(|e| format!("JointATrousDenoiser failed: {e}"))?;
+            (
+                out,
+                "joint-atrous".to_owned(),
+                "explicit JointATrousDenoiser requested".to_owned(),
+            )
+        }
+        DenoiserMode::OidnCuda => {
+            let d = OidnDenoiser::discover(OidnConfig {
+                device: OidnDevicePreference::Cuda,
+                ..OidnConfig::default()
+            })
+            .map_err(|e| format!("OIDN 2.5.1 CUDA unavailable: {e}"))?;
+            let out = d
+                .denoise(&input)
+                .map_err(|e| format!("OIDN 2.5.1 CUDA denoise failed: {e}"))?;
+            (
+                out,
+                "oidn-cuda".to_owned(),
+                format!("explicit OIDN 2.5.1 CUDA ({})", d.device_description()),
+            )
+        }
+        DenoiserMode::OidnCpu => {
+            let d = OidnDenoiser::discover(OidnConfig {
+                device: OidnDevicePreference::Cpu,
+                ..OidnConfig::default()
+            })
+            .map_err(|e| format!("OIDN 2.5.1 CPU unavailable: {e}"))?;
+            let out = d
+                .denoise(&input)
+                .map_err(|e| format!("OIDN 2.5.1 CPU denoise failed: {e}"))?;
+            (
+                out,
+                "oidn-cpu".to_owned(),
+                format!("explicit OIDN 2.5.1 CPU ({})", d.device_description()),
+            )
+        }
+        DenoiserMode::Auto => {
+            let selector = DenoiserSelector::probe_runtime();
+            let workload = DenoiserWorkload {
+                width,
+                height,
+                frame_count: 1,
+                has_albedo: albedo_flat.is_some(),
+                has_normal: normal_flat.is_some(),
+                has_temporal_history: false,
+                prefer_quality: true,
+            };
+            let (decision, denoiser) = selector.select_and_build(workload, OidnConfig::default());
+            match denoiser.denoise(&input) {
+                Ok(out) => (out, backend_label(decision.backend).to_owned(), decision.reason),
+                Err(err) if decision.backend != DenoiserBackendKind::JointATrous => {
+                    let fallback = JointATrousDenoiser::default();
+                    let out = fallback
+                        .denoise(&input)
+                        .map_err(|e| format!("JointATrous fallback failed after `{err}`: {e}"))?;
+                    (
+                        out,
+                        "joint-atrous".to_owned(),
+                        format!(
+                            "{} runtime denoise failed ({err}); fell back to JointATrousDenoiser",
+                            backend_label(decision.backend)
+                        ),
+                    )
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "denoiser `{}` failed: {err}",
+                        backend_label(decision.backend)
+                    ));
+                }
+            }
+        }
+    };
+    let denoise_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let mut rgba = Vec::with_capacity(px);
+    for (idx, chunk) in denoised.rgba32f.as_chunks::<4>().0.iter().enumerate() {
+        let mut p = *chunk;
+        p[3] = beauty_rgba32f[idx][3];
+        rgba.push(p);
+    }
+    Ok((rgba, denoise_ms, used_label, reason))
+}
+
 fn auto_frame_camera(
     _rt_scene: &RtScene,
     bmin: [f32; 3],
@@ -1167,23 +1506,24 @@ fn auto_frame_camera(
     );
     if has_ceiling_light {
         // Interior architectural stage (e.g. Pixar Kitchen_set.usd): place physical camera
-        // inside the room on the south-west side looking across the counter/island toward the north wall.
+        // inside the front-right interior looking across stove/kettle, sink/dish-rack, and fridge
+        // so room walls fill 100% of the viewport without staring past the right edge into void.
         let eye = Vec3::new(
-            f64::from(bmin[0]) + f64::from(ext[0]) * 0.24,
-            f64::from(bmin[1]) + f64::from(ext[1]) * 0.44,
-            f64::from(bmin[2]) + f64::from(ext[2]) * 0.78,
+            f64::from(bmin[0]) + f64::from(ext[0]) * 0.56,
+            f64::from(bmin[1]) + f64::from(ext[1]) * 0.42,
+            f64::from(bmin[2]) + f64::from(ext[2]) * 0.76,
         );
         let look_at = Vec3::new(
-            f64::from(bmin[0]) + f64::from(ext[0]) * 0.62,
-            f64::from(bmin[1]) + f64::from(ext[1]) * 0.36,
-            f64::from(bmin[2]) + f64::from(ext[2]) * 0.34,
+            f64::from(bmin[0]) + f64::from(ext[0]) * 0.35,
+            f64::from(bmin[1]) + f64::from(ext[1]) * 0.34,
+            f64::from(bmin[2]) + f64::from(ext[2]) * 0.28,
         );
         let focus_dist = (look_at - eye).length().max(0.5);
         ThinLensCamera::new(
             eye,
             look_at,
             Vec3::new(0.0, 1.0, 0.0),
-            28.0,
+            31.0,
             36.0,
             0.0,
             focus_dist,
@@ -1516,7 +1856,12 @@ fn convert_character_material(
         mat = mat.with_roughness_tex(rough_id);
     }
     if alpha_id != INVALID_ID {
-        mat = mat.with_opacity_tex(alpha_id, 0.38, false);
+        let thresh = if spec.name.to_ascii_lowercase().contains("eyebrow") {
+            0.66
+        } else {
+            0.38
+        };
+        mat = mat.with_opacity_tex(alpha_id, thresh, false);
     }
     mat
 }
@@ -1555,11 +1900,12 @@ fn upload_hair_gradient_texture(rt_scene: &mut RtScene) -> Result<u32, String> {
     let mut bytes = Vec::with_capacity((h as usize) * 4);
     for y in 0..h {
         let t = (y as f32) / ((h - 1) as f32);
-        // Cool ash-taupe root (t=0..0.28) blending to champagne-blonde without orange saturation
-        let root_blend = ((t / 0.28).clamp(0.0, 1.0)).powf(0.8);
-        let r = 0.44 + (0.86 - 0.44) * root_blend;
-        let g = 0.41 + (0.82 - 0.41) * root_blend;
-        let b = 0.36 + (0.72 - 0.36) * root_blend;
+        // Soft neutral taupe-ash root (v=0..0.22) ramping smoothly to neutral luminance multiplier (1.0)
+        // so strand base_color controls champagne-blonde hue without double-multiplying yellow/orange chroma.
+        let root_blend = ((t / 0.22).clamp(0.0, 1.0)).powf(0.75);
+        let r = 0.72 + (1.00 - 0.72) * root_blend;
+        let g = 0.70 + (0.98 - 0.70) * root_blend;
+        let b = 0.67 + (0.95 - 0.67) * root_blend;
         bytes.push((r * 255.0).round() as u8);
         bytes.push((g * 255.0).round() as u8);
         bytes.push((b * 255.0).round() as u8);

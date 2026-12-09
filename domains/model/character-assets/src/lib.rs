@@ -26,7 +26,7 @@ impl Default for CharacterGenConfig {
     fn default() -> Self {
         Self {
             subdiv_levels: 2,
-            hair_strands: 16_000,
+            hair_strands: 24_000,
         }
     }
 }
@@ -68,6 +68,10 @@ pub fn generate_character_bundle(cfg: &CharacterGenConfig) -> Result<CharacterBu
     submeshes.push(camisole_straps);
     submeshes.push(leggings);
 
+    // Eliminate C1 normal seams where subdivided head_face_neck meets lips and body_skin collar
+    weld_boundary_pair(&mut submeshes, "head_face_neck", "lips", 0.0022, true);
+    weld_boundary_pair(&mut submeshes, "head_face_neck", "body_skin", 0.0030, false);
+
     let hair = hair::build_hair_groom(cfg.hair_strands, 10);
 
     let bundle = CharacterBundle {
@@ -87,23 +91,83 @@ pub fn generate_character_bundle(cfg: &CharacterGenConfig) -> Result<CharacterBu
     Ok(bundle)
 }
 
+/// Welds shading normals (and optionally snaps boundary vertices) between two adjacent SubMeshes
+/// so subdivided skin transitions (`head_face_neck <-> lips`, `head_face_neck <-> body_skin`) render
+/// without visible normal creases.
+fn weld_boundary_pair(
+    submeshes: &mut [scene::character::SubMesh],
+    a_name: &str,
+    b_name: &str,
+    max_dist: f32,
+    snap_positions: bool,
+) {
+    let Some(ai) = submeshes.iter().position(|s| s.name == a_name) else {
+        return;
+    };
+    let Some(bi) = submeshes.iter().position(|s| s.name == b_name) else {
+        return;
+    };
+    if ai == bi {
+        return;
+    }
+    let max_d2 = max_dist * max_dist;
+    let a_pos = submeshes[ai].positions.clone();
+    let a_nrm = submeshes[ai].normals.clone();
+    let b_pos = &mut submeshes[bi].positions;
+    let b_nrm = &mut submeshes[bi].normals;
+
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for j in 0..b_pos.len() {
+        let bp = b_pos[j];
+        let mut best_d2 = max_d2;
+        let mut best_i = None;
+        for (i, &ap) in a_pos.iter().enumerate() {
+            let dx = ap[0] - bp[0];
+            let dy = ap[1] - bp[1];
+            let dz = ap[2] - bp[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_i = Some(i);
+            }
+        }
+        if let Some(i) = best_i {
+            pairs.push((i, j));
+            let na = a_nrm[i];
+            let nb = b_nrm[j];
+            let avg = [na[0] + nb[0], na[1] + nb[1], na[2] + nb[2]];
+            let l = (avg[0] * avg[0] + avg[1] * avg[1] + avg[2] * avg[2]).sqrt();
+            if l > 1e-6 {
+                b_nrm[j] = [avg[0] / l, avg[1] / l, avg[2] / l];
+            }
+            if snap_positions {
+                b_pos[j] = a_pos[i];
+            }
+        }
+    }
+    let b_nrm_ro = submeshes[bi].normals.clone();
+    for (i, j) in pairs {
+        submeshes[ai].normals[i] = b_nrm_ro[j];
+    }
+}
+
 fn build_materials() -> Vec<MaterialSpec> {
     vec![
-        // 0: skin_head
+        // 0: skin_head (neutral albedo multiplier so head_face_albedo renders true warm skin without darkening)
         MaterialSpec {
             name: "skin_head".to_owned(),
             kind: MaterialKind::SkinSss,
-            base_color_linear: [0.74, 0.50, 0.40],
-            roughness: 0.42,
+            base_color_linear: [0.92, 0.78, 0.70],
+            roughness: 0.40,
             metallic: 0.0,
             ior: 1.40,
             transmission: 0.0,
-            sss_radius_m: [0.012, 0.004, 0.002],
-            sss_weight: 0.85,
+            sss_radius_m: [0.014, 0.0045, 0.0022],
+            sss_weight: 0.88,
             sheen: 0.0,
             sheen_roughness: 0.50,
-            coat_weight: 0.10,
-            coat_roughness: 0.28,
+            coat_weight: 0.14,
+            coat_roughness: 0.24,
             anisotropy: 0.0,
             albedo_tex: Some("head_albedo".to_owned()),
             normal_tex: Some("head_normal".to_owned()),
@@ -111,21 +175,21 @@ fn build_materials() -> Vec<MaterialSpec> {
             sss_tex: Some("head_sss".to_owned()),
             alpha_tex: None,
         },
-        // 1: skin_lips
+        // 1: skin_lips (same material shading & roughness baseline as skin_head so lip outer skirt has zero box halo)
         MaterialSpec {
             name: "skin_lips".to_owned(),
             kind: MaterialKind::Lip,
-            base_color_linear: [0.58, 0.28, 0.25],
-            roughness: 0.40,
+            base_color_linear: [0.92, 0.78, 0.70],
+            roughness: 0.36,
             metallic: 0.0,
             ior: 1.40,
             transmission: 0.0,
-            sss_radius_m: [0.012, 0.004, 0.002],
-            sss_weight: 0.85,
+            sss_radius_m: [0.014, 0.0045, 0.0022],
+            sss_weight: 0.88,
             sheen: 0.0,
-            sheen_roughness: 0.40,
-            coat_weight: 0.10,
-            coat_roughness: 0.28,
+            sheen_roughness: 0.45,
+            coat_weight: 0.16,
+            coat_roughness: 0.22,
             anisotropy: 0.0,
             albedo_tex: Some("head_albedo".to_owned()),
             normal_tex: Some("head_normal".to_owned()),
@@ -137,17 +201,17 @@ fn build_materials() -> Vec<MaterialSpec> {
         MaterialSpec {
             name: "skin_body".to_owned(),
             kind: MaterialKind::SkinSss,
-            base_color_linear: [0.74, 0.50, 0.40],
-            roughness: 0.44,
+            base_color_linear: [0.92, 0.78, 0.70],
+            roughness: 0.42,
             metallic: 0.0,
             ior: 1.40,
             transmission: 0.0,
-            sss_radius_m: [0.012, 0.004, 0.002],
-            sss_weight: 0.82,
+            sss_radius_m: [0.014, 0.0045, 0.0022],
+            sss_weight: 0.84,
             sheen: 0.0,
             sheen_roughness: 0.50,
-            coat_weight: 0.08,
-            coat_roughness: 0.30,
+            coat_weight: 0.10,
+            coat_roughness: 0.28,
             anisotropy: 0.0,
             albedo_tex: Some("body_albedo".to_owned()),
             normal_tex: Some("body_normal".to_owned()),
@@ -247,7 +311,7 @@ fn build_materials() -> Vec<MaterialSpec> {
         MaterialSpec {
             name: "eyebrow".to_owned(),
             kind: MaterialKind::Hair,
-            base_color_linear: [0.32, 0.23, 0.15],
+            base_color_linear: [0.48, 0.36, 0.24],
             roughness: 0.44,
             metallic: 0.0,
             ior: 1.55,
@@ -265,19 +329,19 @@ fn build_materials() -> Vec<MaterialSpec> {
             sss_tex: None,
             alpha_tex: None,
         },
-        // 8: camisole_cloth
+        // 8: camisole_cloth (crisp cotton knit)
         MaterialSpec {
             name: "camisole_cloth".to_owned(),
             kind: MaterialKind::Cloth,
-            base_color_linear: [0.68, 0.66, 0.67],
-            roughness: 0.58,
+            base_color_linear: [0.92, 0.91, 0.92],
+            roughness: 0.66,
             metallic: 0.0,
             ior: 1.48,
             transmission: 0.0,
             sss_radius_m: [0.0, 0.0, 0.0],
             sss_weight: 0.0,
-            sheen: 0.55,
-            sheen_roughness: 0.45,
+            sheen: 0.48,
+            sheen_roughness: 0.52,
             coat_weight: 0.0,
             coat_roughness: 0.5,
             anisotropy: 0.0,
@@ -287,21 +351,21 @@ fn build_materials() -> Vec<MaterialSpec> {
             sss_tex: None,
             alpha_tex: None,
         },
-        // 9: leggings_cloth
+        // 9: leggings_cloth (sleek athletic stretch knit with subtle specular contrast vs cotton camisole)
         MaterialSpec {
             name: "leggings_cloth".to_owned(),
             kind: MaterialKind::Cloth,
-            base_color_linear: [0.70, 0.68, 0.70],
-            roughness: 0.62,
+            base_color_linear: [0.94, 0.94, 0.95],
+            roughness: 0.46,
             metallic: 0.0,
             ior: 1.48,
             transmission: 0.0,
             sss_radius_m: [0.0, 0.0, 0.0],
             sss_weight: 0.0,
-            sheen: 0.50,
-            sheen_roughness: 0.48,
-            coat_weight: 0.0,
-            coat_roughness: 0.5,
+            sheen: 0.42,
+            sheen_roughness: 0.36,
+            coat_weight: 0.05,
+            coat_roughness: 0.35,
             anisotropy: 0.0,
             albedo_tex: Some("leggings_albedo".to_owned()),
             normal_tex: Some("leggings_normal".to_owned()),
@@ -309,12 +373,12 @@ fn build_materials() -> Vec<MaterialSpec> {
             sss_tex: None,
             alpha_tex: None,
         },
-        // 10: hair_blonde (warm golden cream-blonde)
+        // 10: hair_blonde (cool neutral champagne-blonde without orange bias)
         MaterialSpec {
             name: "hair_blonde".to_owned(),
             kind: MaterialKind::Hair,
-            base_color_linear: [0.85, 0.72, 0.48],
-            roughness: 0.32,
+            base_color_linear: [0.82, 0.75, 0.60],
+            roughness: 0.34,
             metallic: 0.0,
             ior: 1.55,
             transmission: 0.0,
@@ -331,11 +395,11 @@ fn build_materials() -> Vec<MaterialSpec> {
             sss_tex: None,
             alpha_tex: None,
         },
-        // 11: hair_scalp_roots (warm blonde scalp + braided/layered hair card chart on HeadFace [0.05..0.65, 0.78..0.97])
+        // 11: hair_scalp_roots (champagne-blonde scalp cap & braided hair cards)
         MaterialSpec {
             name: "hair_scalp_roots".to_owned(),
             kind: MaterialKind::Hair,
-            base_color_linear: [0.82, 0.69, 0.47],
+            base_color_linear: [0.92, 0.88, 0.80],
             roughness: 0.36,
             metallic: 0.0,
             ior: 1.55,

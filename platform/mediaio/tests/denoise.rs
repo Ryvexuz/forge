@@ -389,3 +389,95 @@ fn denoiser_selector_is_workload_and_hardware_aware() {
         .unwrap();
     assert_eq!(out.rgba32f.len(), 64 * 48 * 4);
 }
+
+#[test]
+fn denoise_live_oidn_251_cpu_and_cuda_when_staged() {
+    let selector = DenoiserSelector::probe_runtime();
+    let caps = selector.capabilities();
+    eprintln!(
+        "OIDN probe: staged={} cpu={} cuda={}",
+        caps.oidn_staged, caps.oidn_cpu_supported, caps.oidn_cuda_supported
+    );
+    assert!(
+        caps.oidn_staged && caps.oidn_cpu_supported,
+        "expected staged OIDN 2.5.1 runtime with CPU support in this workspace"
+    );
+
+    let scene = generate_scene(256, 144, 0xBEEF_CAFE_2026);
+    let ref_eval =
+        EvalImage::from_linear_rgba32f(scene.width, scene.height, &scene.ref_beauty).unwrap();
+    let noisy8_eval =
+        EvalImage::from_linear_rgba32f(scene.width, scene.height, &scene.noisy_8spp).unwrap();
+    let m_noisy = evaluate(&ref_eval, &noisy8_eval).unwrap();
+
+    let input = DenoiseInput {
+        width: scene.width,
+        height: scene.height,
+        beauty_rgba32f: &scene.noisy_8spp,
+        albedo: Some(AovBuffer::rgb32f(&scene.albedo_rgb)),
+        normal: Some(AovBuffer::rgb32f(&scene.normal_rgb)),
+        temporal_variance: None,
+        prev_denoised_rgba32f: None,
+    };
+
+    let t_cpu_init = Instant::now();
+    let oidn_cpu = OidnDenoiser::discover(OidnConfig {
+        device: OidnDevicePreference::Cpu,
+        ..OidnConfig::default()
+    })
+    .expect("live OIDN CPU discovery must succeed");
+    let cpu_init_ms = t_cpu_init.elapsed().as_secs_f64() * 1e3;
+    let t_cpu = Instant::now();
+    let out_cpu = oidn_cpu.denoise(&input).expect("live OIDN CPU denoise");
+    let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1e3;
+    let m_cpu = evaluate(
+        &ref_eval,
+        &EvalImage::from_linear_rgba32f(scene.width, scene.height, &out_cpu.rgba32f).unwrap(),
+    )
+    .unwrap();
+    eprintln!(
+        "8-spp OIDN CPU ({}; init={:.1}ms exec={:.1}ms): PSNR={:.2} dB SSIM={:.4} DE00={:.3}",
+        oidn_cpu.device_description(),
+        cpu_init_ms,
+        cpu_ms,
+        m_cpu.psnr_db,
+        m_cpu.ssim,
+        m_cpu.ciede2000_mean,
+    );
+    assert!(m_cpu.psnr_db > m_noisy.psnr_db + 8.0);
+    assert!(m_cpu.ssim > m_noisy.ssim + 0.08);
+    assert!(m_cpu.ciede2000_mean < m_noisy.ciede2000_mean * 0.5);
+
+    if caps.oidn_cuda_supported {
+        let t_cuda_init = Instant::now();
+        let oidn_cuda = OidnDenoiser::discover(OidnConfig {
+            device: OidnDevicePreference::Cuda,
+            ..OidnConfig::default()
+        })
+        .expect("live OIDN CUDA discovery must succeed");
+        let cuda_init_ms = t_cuda_init.elapsed().as_secs_f64() * 1e3;
+        let t_cuda = Instant::now();
+        let out_cuda = oidn_cuda.denoise(&input).expect("live OIDN CUDA denoise");
+        let cuda_ms = t_cuda.elapsed().as_secs_f64() * 1e3;
+        let t_cuda_warm = Instant::now();
+        let _ = oidn_cuda.denoise(&input).expect("live OIDN CUDA warm denoise");
+        let cuda_warm_ms = t_cuda_warm.elapsed().as_secs_f64() * 1e3;
+        let m_cuda = evaluate(
+            &ref_eval,
+            &EvalImage::from_linear_rgba32f(scene.width, scene.height, &out_cuda.rgba32f).unwrap(),
+        )
+        .unwrap();
+        eprintln!(
+            "8-spp OIDN CUDA ({}; init={:.1}ms first={:.1}ms warm={:.1}ms): PSNR={:.2} dB SSIM={:.4} DE00={:.3}",
+            oidn_cuda.device_description(),
+            cuda_init_ms,
+            cuda_ms,
+            cuda_warm_ms,
+            m_cuda.psnr_db,
+            m_cuda.ssim,
+            m_cuda.ciede2000_mean,
+        );
+        assert!(m_cuda.psnr_db > m_noisy.psnr_db + 8.0);
+        assert!(m_cuda.ssim > m_noisy.ssim + 0.08);
+    }
+}
