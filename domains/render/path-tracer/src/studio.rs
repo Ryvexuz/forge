@@ -4,6 +4,8 @@
 
 use std::f64::consts::PI;
 
+use crate::camera::ThinLensCamera;
+use crate::env::EnvironmentMap;
 use crate::hair::{
     HairBsdfParams, eval_hair_bsdf, pdf_hair_bsdf, sample_hair_bsdf, sigma_a_from_melanin,
 };
@@ -767,6 +769,7 @@ fn trace_studio_path(
     screen_y_norm: f64,
     params: &TileRenderParams,
     rng: &mut Rng,
+    env_map: Option<&EnvironmentMap>,
 ) -> (Vec3, Vec3, Vec3) {
     let char_aabb = scene.effective_character_aabb();
     let inv_dir0 = Vec3::new(1.0 / ray.dir.x, 1.0 / ray.dir.y, 1.0 / ray.dir.z);
@@ -778,7 +781,12 @@ fn trace_studio_path(
         {
             return (scene.lights[l_idx].emission, Vec3::ZERO, Vec3::ZERO);
         }
-        return (scene.backdrop.eval_primary(screen_y_norm), Vec3::ZERO, Vec3::ZERO);
+        let bg = if let Some(dome) = env_map {
+            dome.eval(ray.dir)
+        } else {
+            scene.backdrop.eval_primary(screen_y_norm)
+        };
+        return (bg, Vec3::ZERO, Vec3::ZERO);
     }
 
     let mut accum = Vec3::ZERO;
@@ -817,7 +825,16 @@ fn trace_studio_path(
         }
 
         let Some(hit) = bvh_hit else {
-            let env = if depth == 0 {
+            let env = if let Some(dome) = env_map {
+                let rad = dome.eval(ray.dir);
+                if depth == 0 || prev_specular_delta {
+                    rad
+                } else {
+                    let pdf_env = dome.pdf(ray.dir);
+                    let w_mis = power_heuristic(prev_bsdf_pdf, pdf_env);
+                    rad * w_mis
+                }
+            } else if depth == 0 {
                 scene.backdrop.eval_primary(screen_y_norm)
             } else {
                 scene.backdrop.eval_env(ray.dir)
@@ -1234,6 +1251,34 @@ fn trace_studio_path(
             }
         }
 
+        // Importance-sampled Environment HDRI / Dome Light NEE + MIS
+        if let Some(dome) = env_map {
+            let es = dome.sample(rng.next_f64(), rng.next_f64());
+            let cos_s = surf.shading_normal.dot(es.dir);
+            if es.pdf > 1e-12 && cos_s > 0.0 && es.dir.dot(hit.geom_normal) > 0.0 {
+                let shadow_trans = trace_shadow_transmittance(
+                    scene,
+                    hit.pos + hit.geom_normal * 2e-5,
+                    es.dir,
+                    1e9,
+                    None,
+                );
+                if shadow_trans.max_component() > 0.0 {
+                    let pdf_bsdf = pdf_rich_brdf(&surf, wo, es.dir);
+                    let w_mis = power_heuristic(es.pdf, pdf_bsdf);
+                    let f = eval_rich_brdf(&surf, wo, es.dir);
+                    let contrib = throughput
+                        .hadamard(f)
+                        .hadamard(shadow_trans)
+                        .hadamard(es.radiance)
+                        * (cos_s * w_mis / es.pdf);
+                    if contrib.is_finite() {
+                        accum += contrib;
+                    }
+                }
+            }
+        }
+
         // Sample next direction from mixture of base PBR and clearcoat
         let p_coat_mix = (0.5 * surf.coat_weight).clamp(0.0, 0.5);
         let wi_world = if p_coat_mix > 0.0 && rng.next_f64() < p_coat_mix {
@@ -1379,6 +1424,8 @@ fn render_pixel_global(
     params: &TileRenderParams,
     gx: u32,
     gy: u32,
+    lens: Option<&ThinLensCamera>,
+    env_map: Option<&EnvironmentMap>,
 ) -> ([f32; 3], [f32; 3], [f32; 3], u32) {
     let max_spp = params.spp.max(1);
     let min_spp = params.min_spp.clamp(1, max_spp);
@@ -1391,16 +1438,28 @@ fn render_pixel_global(
 
     for s in 0..max_spp {
         let mut rng = Rng::new(seed_for_pixel(params.seed, gx, gy, s));
-        let (ray, sy_norm) = generate_studio_camera_ray(
-            &scene.camera,
-            gx,
-            gy,
-            params.full_width,
-            params.full_height,
-            rng.next_f64(),
-            rng.next_f64(),
-        );
-        let (r, a, n) = trace_studio_path(scene, ray, sy_norm, params, &mut rng);
+        let (ray, sy_norm) = if let Some(cam) = lens {
+            let jx = rng.next_f64();
+            let jy = rng.next_f64();
+            let sy = (f64::from(gy) + jy) / f64::from(params.full_height.max(1));
+            let lu1 = rng.next_f64();
+            let lu2 = rng.next_f64();
+            (
+                cam.generate_ray(gx, gy, params.full_width, params.full_height, jx, jy, lu1, lu2),
+                sy,
+            )
+        } else {
+            generate_studio_camera_ray(
+                &scene.camera,
+                gx,
+                gy,
+                params.full_width,
+                params.full_height,
+                rng.next_f64(),
+                rng.next_f64(),
+            )
+        };
+        let (r, a, n) = trace_studio_path(scene, ray, sy_norm, params, &mut rng, env_map);
         sum_rad += r;
         sum_alb += a;
         sum_nrm += n;
@@ -1432,7 +1491,13 @@ fn render_pixel_global(
     )
 }
 
-fn render_tile_impl(scene: &StudioScene, params: TileRenderParams, single_threaded: bool) -> TileOutput {
+fn render_tile_impl(
+    scene: &StudioScene,
+    params: TileRenderParams,
+    single_threaded: bool,
+    lens: Option<&ThinLensCamera>,
+    env_map: Option<&EnvironmentMap>,
+) -> TileOutput {
     let tw = params.tile_w.min(params.full_width.saturating_sub(params.tile_x));
     let th = params.tile_h.min(params.full_height.saturating_sub(params.tile_y));
     let halo = if params.denoise { params.halo_px } else { 0 };
@@ -1456,7 +1521,7 @@ fn render_tile_impl(scene: &StudioScene, params: TileRenderParams, single_thread
             let row_off = ly * pw;
             for lx in 0..pw {
                 let gx = px0 + (lx as u32);
-                let (r, a, n, c) = render_pixel_global(scene, &params, gx, gy);
+                let (r, a, n, c) = render_pixel_global(scene, &params, gx, gy, lens, env_map);
                 pad_rad[row_off + lx] = r;
                 pad_alb[row_off + lx] = a;
                 pad_nrm[row_off + lx] = n;
@@ -1492,7 +1557,8 @@ fn render_tile_impl(scene: &StudioScene, params: TileRenderParams, single_thread
                         let off = ry * pw;
                         for lx in 0..pw {
                             let gx = px0 + (lx as u32);
-                            let (r, a, n, c) = render_pixel_global(scene, &p_copy, gx, gy);
+                            let (r, a, n, c) =
+                                render_pixel_global(scene, &p_copy, gx, gy, lens, env_map);
                             rc[off + lx] = r;
                             ac[off + lx] = a;
                             nc[off + lx] = n;
@@ -1554,11 +1620,23 @@ fn render_tile_impl(scene: &StudioScene, params: TileRenderParams, single_thread
 /// producing bit-identical output to `render_tile_st`.
 #[must_use]
 pub fn render_tile_mt(scene: &StudioScene, params: TileRenderParams) -> TileOutput {
-    render_tile_impl(scene, params, false)
+    render_tile_impl(scene, params, false, None, None)
 }
 
 /// Single-threaded reference tile renderer for determinism/bit-equivalence checks.
 #[must_use]
 pub fn render_tile_st(scene: &StudioScene, params: TileRenderParams) -> TileOutput {
-    render_tile_impl(scene, params, true)
+    render_tile_impl(scene, params, true, None, None)
+}
+
+/// Multi-threaded tile renderer with optional physical [`ThinLensCamera`] (DoF bokeh)
+/// and importance-sampled [`EnvironmentMap`] dome lighting.
+#[must_use]
+pub fn render_tile_dcc(
+    scene: &StudioScene,
+    params: TileRenderParams,
+    lens: Option<&ThinLensCamera>,
+    env_map: Option<&EnvironmentMap>,
+) -> TileOutput {
+    render_tile_impl(scene, params, false, lens, env_map)
 }

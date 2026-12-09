@@ -6,6 +6,10 @@ publish = false
 description = "Memory-bounded tiled 32K turnaround studio renderer."
 
 [dependencies]
+color = { path = "../../../platform/color" }
+foundation = { path = "../../../core/foundation" }
+gpu = { path = "../../../platform/gpu" }
+mediaio = { path = "../../../platform/mediaio" }
 mesh-kernel = { path = "../../../core/mesh-kernel" }
 path-tracer = { path = "../path-tracer" }
 png = "=0.17.16"

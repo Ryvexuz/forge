@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mesh_kernel::tangent::compute_corner_tangents;
 use mesh_kernel::vec3::Vec3 as MkVec3;
+use path_tracer::color_pipeline::{ColorPipeline, write_hdr_exr, write_srgb_png};
 use path_tracer::hair::{CompactHairSegment, HairBsdfParams};
 use path_tracer::material::PbrMaterial;
 use path_tracer::math::{Aabb, Vec3};
@@ -25,10 +26,12 @@ use path_tracer::studio::{
 };
 use path_tracer::studio_bvh::{CompactTriangle, StudioBvh, StudioBvhError};
 use path_tracer::texture::{Texture2D, TextureError, srgb_to_linear_f64};
+use path_tracer::usd_rt::{PreparedRtScene, RenderBackend, RtJobOutput, RtJobParams};
 use scene::character::{
     AreaLightSpec, CharacterBundle, CharacterError, MaterialKind, MaterialSpec, PanelSpec,
     SettledPanelSnapshot, StudioLightingSpec, SubMesh,
 };
+use scene::openusd_bridge::UsdLoadOptions;
 
 pub const DEFAULT_TILE_SIZE: u32 = 256;
 pub const DEFAULT_HALO_PX: u32 = 16;
@@ -1285,4 +1288,180 @@ fn stream_assemble_png(
         .map_err(|e| RenderError::Png(e.to_string()))?;
 
     Ok(())
+}
+
+/// Configuration for unified GPU/CPU DCC rendering (`--usd` or `--bundle` RT mode).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DccRenderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub spp: u32,
+    pub max_bounces: u32,
+    pub seed: u32,
+    pub exposure_scale: f32,
+    pub backend: RenderBackend,
+    pub color_pipeline: ColorPipeline,
+    pub focal_mm: Option<f64>,
+    pub sensor_width_mm: Option<f64>,
+    pub f_stop: Option<f64>,
+    pub focus_distance_m: Option<f64>,
+    pub cam_eye: Option<[f64; 3]>,
+    pub cam_target: Option<[f64; 3]>,
+    pub panel_index: u32,
+    pub include_hair: bool,
+}
+
+impl Default for DccRenderConfig {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            spp: 16,
+            max_bounces: 5,
+            seed: 1,
+            exposure_scale: 1.0,
+            backend: RenderBackend::Gpu,
+            color_pipeline: ColorPipeline::OcioAces2,
+            focal_mm: None,
+            sensor_width_mm: None,
+            f_stop: None,
+            focus_distance_m: None,
+            cam_eye: None,
+            cam_target: None,
+            panel_index: 0,
+            include_hair: true,
+        }
+    }
+}
+
+fn apply_camera_overrides(scene: &mut PreparedRtScene, cfg: &DccRenderConfig) {
+    if let Some(eye) = cfg.cam_eye {
+        scene.camera.eye = Vec3::new(eye[0], eye[1], eye[2]);
+    }
+    if let Some(target) = cfg.cam_target {
+        scene.camera.look_at = Vec3::new(target[0], target[1], target[2]);
+    }
+    if let Some(fl) = cfg.focal_mm {
+        scene.camera.focal_length_mm = fl.max(1.0);
+        scene.camera.sensor_height_mm = None;
+    }
+    if let Some(sw) = cfg.sensor_width_mm {
+        scene.camera.sensor_width_mm = sw.max(1.0);
+        scene.camera.sensor_height_mm = None;
+    }
+    if let Some(fstop) = cfg.f_stop {
+        scene.camera.f_stop = fstop.max(0.0);
+    }
+    if let Some(fd) = cfg.focus_distance_m {
+        scene.camera.focus_distance_m = fd.max(0.01);
+    } else if cfg.cam_eye.is_some() || cfg.cam_target.is_some() {
+        scene.camera.focus_distance_m = (scene.camera.look_at - scene.camera.eye).length().max(0.05);
+    }
+}
+
+fn emit_dcc_outputs(
+    out: &RtJobOutput,
+    scene: &PreparedRtScene,
+    source_label: &str,
+    png_path: Option<&Path>,
+    exr_path: Option<&Path>,
+    json_report_path: Option<&Path>,
+) -> Result<(), RenderError> {
+    if let Some(png) = png_path {
+        write_srgb_png(png, out.width, out.height, 4, &out.display_rgba8)
+            .map_err(RenderError::Png)?;
+    }
+    if let Some(exr) = exr_path {
+        write_hdr_exr(exr, out.width, out.height, &out.hdr_rgba32f)
+            .map_err(RenderError::InvalidConfig)?;
+    }
+    if let Some(json_path) = json_report_path {
+        if let Some(parent) = json_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let extra = [
+            ("source", format!("\"{}\"", source_label.replace('\\', "/").replace('"', "\\\""))),
+            ("up_axis", format!("\"{}\"", scene.up_axis)),
+            ("scene_scale", format!("{:.6}", scene.scene_scale)),
+            ("focal_length_mm", format!("{:.3}", scene.camera.focal_length_mm)),
+            ("f_stop", format!("{:.3}", scene.camera.f_stop)),
+            ("focus_distance_m", format!("{:.4}", scene.camera.focus_distance_m)),
+            ("authored_cameras", format!("{}", scene.authored_camera_count)),
+            ("authored_lights", format!("{}", scene.authored_light_count)),
+        ];
+        fs::write(json_path, out.to_json_report(&extra))?;
+    }
+    Ok(())
+}
+
+/// Loads an OpenUSD stage (`usd`, `usda`, `usdc`, `usdz`), renders via GPU (`GpuPathTracer`) or CPU
+/// reference, and writes optional PNG (`mediaio::png`), HDR OpenEXR (`mediaio::exr`), and JSON telemetry.
+pub fn render_usd_to_outputs(
+    usd_path: &Path,
+    png_path: Option<&Path>,
+    exr_path: Option<&Path>,
+    json_report_path: Option<&Path>,
+    cfg: &DccRenderConfig,
+) -> Result<RtJobOutput, RenderError> {
+    let mut prepared = PreparedRtScene::load_usd(usd_path, &UsdLoadOptions::default())
+        .map_err(RenderError::InvalidConfig)?;
+    apply_camera_overrides(&mut prepared, cfg);
+    let job = RtJobParams {
+        width: cfg.width,
+        height: cfg.height,
+        spp: cfg.spp,
+        max_bounces: cfg.max_bounces,
+        seed: cfg.seed,
+        exposure_scale: cfg.exposure_scale,
+        backend: cfg.backend,
+        color_pipeline: cfg.color_pipeline,
+    };
+    let out = prepared.render(&job).map_err(RenderError::InvalidConfig)?;
+    emit_dcc_outputs(
+        &out,
+        &prepared,
+        &usd_path.display().to_string(),
+        png_path,
+        exr_path,
+        json_report_path,
+    )?;
+    Ok(out)
+}
+
+/// Renders a `BSCHAR01` [`CharacterBundle`] panel via unified GPU/CPU compute RT + OCIO ACES 2.0 / Khronos,
+/// writing optional PNG, HDR EXR, and deterministic JSON telemetry.
+pub fn render_bundle_rt_to_outputs(
+    bundle: &CharacterBundle,
+    source_label: &str,
+    png_path: Option<&Path>,
+    exr_path: Option<&Path>,
+    json_report_path: Option<&Path>,
+    cfg: &DccRenderConfig,
+) -> Result<RtJobOutput, RenderError> {
+    let mut prepared =
+        PreparedRtScene::from_character_bundle(bundle, cfg.panel_index, cfg.include_hair)
+            .map_err(RenderError::InvalidBundle)?;
+    apply_camera_overrides(&mut prepared, cfg);
+    let job = RtJobParams {
+        width: cfg.width,
+        height: cfg.height,
+        spp: cfg.spp,
+        max_bounces: cfg.max_bounces,
+        seed: cfg.seed,
+        exposure_scale: cfg.exposure_scale,
+        backend: cfg.backend,
+        color_pipeline: cfg.color_pipeline,
+    };
+    let out = prepared.render(&job).map_err(RenderError::InvalidConfig)?;
+    emit_dcc_outputs(
+        &out,
+        &prepared,
+        source_label,
+        png_path,
+        exr_path,
+        json_report_path,
+    )?;
+    Ok(out)
 }

@@ -32,28 +32,18 @@ impl fmt::Display for TextureError {
 
 impl std::error::Error for TextureError {}
 
-/// Exact IEC 61966-2-1 sRGB EOTF (`[0, 1]` -> linear `[0, 1]`).
+/// Exact IEC 61966-2-1 sRGB EOTF (`[0, 1]` -> linear `[0, 1]`), delegated to `color::linear`.
 #[inline]
 #[must_use]
 pub fn srgb_to_linear_f64(c: f64) -> f64 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
+    color::linear::srgb_to_linear_f64(c.clamp(0.0, 1.0))
 }
 
-/// Exact IEC 61966-2-1 sRGB OETF (linear `[0, 1]` -> sRGB `[0, 1]`).
+/// Exact IEC 61966-2-1 sRGB OETF (linear `[0, 1]` -> sRGB `[0, 1]`), delegated to `color::linear`.
 #[inline]
 #[must_use]
 pub fn linear_to_srgb_f64(c: f64) -> f64 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.003_130_8 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
+    color::linear::linear_to_srgb_f64(c.clamp(0.0, 1.0))
 }
 
 /// Generates a 256-entry lookup table for fast 8-bit sRGB -> linear `f32` decoding.

@@ -4,8 +4,11 @@
 //! à-trous denoiser, and Khronos metallic-roughness real-time material parity judge.
 
 pub mod bvh;
+pub mod camera;
+pub mod color_pipeline;
 pub mod config;
 pub mod denoise;
+pub mod env;
 pub mod hair;
 pub mod hash;
 pub mod integrator;
@@ -18,3 +21,4 @@ pub mod sss;
 pub mod studio;
 pub mod studio_bvh;
 pub mod texture;
+pub mod usd_rt;

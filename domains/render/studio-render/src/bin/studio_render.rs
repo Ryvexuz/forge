@@ -1,14 +1,36 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use path_tracer::color_pipeline::ColorPipeline;
 use path_tracer::studio::ToneMapOp;
+use path_tracer::usd_rt::RenderBackend;
 use scene::character::CharacterBundle;
-use studio_render::{CropRect, StudioRenderConfig, render_turnaround_to_png};
+use studio_render::{
+    CropRect, DccRenderConfig, StudioRenderConfig, render_bundle_rt_to_outputs,
+    render_turnaround_to_png, render_usd_to_outputs,
+};
 
 fn print_usage() {
     eprintln!(
-        "Usage: studio-render --bundle <path.bschar> --out <out.png> --width <W> --height <H> --spp <S>\n\
-         Options:\n\
+        "Usage:\n\
+         \x20 studio-render --bundle <path.bschar> --out <out.png> --width <W> --height <H> --spp <S> [options]\n\
+         \x20 studio-render --usd <path.usd|usda|usdc|usdz> [--out <out.png>] [--exr <out.exr>] [--json-report <rep.json>] [options]\n\
+         Unified DCC / USD / GPU Options:\n\
+         \x20 --usd <path>                     OpenUSD stage (.usd, .usda, .usdc, .usdz)\n\
+         \x20 --backend gpu|cpu                Path-tracing execution backend (default: gpu for --usd)\n\
+         \x20 --color-pipeline ocio-aces2|khronos  Display transform (default: ocio-aces2 for --usd)\n\
+         \x20 --exr <path.exr>                 HDR linear RGBA32F OpenEXR output\n\
+         \x20 --json-report <path.json>        Deterministic JSON telemetry report\n\
+         \x20 --focal-mm <F>                   Thin-lens focal length in mm\n\
+         \x20 --sensor-mm <W>                  Sensor width in mm (default: 36)\n\
+         \x20 --fstop <N>                      Lens f-stop for aperture bokeh (0 = pinhole)\n\
+         \x20 --focus-dist <M>                 Focus distance in meters\n\
+         \x20 --cam-eye x,y,z                  Camera eye position override\n\
+         \x20 --cam-target x,y,z               Camera look-at target override\n\
+         \x20 --exposure <E>                   Linear exposure multiplier (default: 1.0)\n\
+         \x20 --max-bounces <B>                Maximum path bounces for RT engine (default: 5)\n\
+         \x20 --no-hair                        Omit hair strands in BSCHAR01 RT mode\n\
+         Classic Turnaround Options:\n\
          \x20 --panels 0,1,2,3                 Comma-separated panel indices (default: all)\n\
          \x20 --tile-dir <dir>                 Resumable panel tile cache directory\n\
          \x20 --resume                         Skip tiles already marked done in --tile-dir\n\
@@ -56,6 +78,24 @@ fn parse_crop(raw: &str) -> Result<CropRect, String> {
     })
 }
 
+fn parse_vec3(raw: &str, flag: &str) -> Result<[f64; 3], String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!("{flag} expects x,y,z, got `{raw}`"));
+    }
+    let p = |idx: usize| -> Result<f64, String> {
+        let v = parts[idx]
+            .trim()
+            .parse::<f64>()
+            .map_err(|e| format!("invalid {flag} component `{}`: {e}", parts[idx]))?;
+        if !v.is_finite() {
+            return Err(format!("non-finite {flag} component"));
+        }
+        Ok(v)
+    };
+    Ok([p(0)?, p(1)?, p(2)?])
+}
+
 fn parse_tonemap(raw: &str) -> Result<ToneMapOp, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "khronos" | "khronos-pbr-neutral" | "pbr-neutral" => Ok(ToneMapOp::KhronosPbrNeutral),
@@ -77,10 +117,27 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut bundle_path: Option<PathBuf> = None;
+    let mut usd_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut exr_path: Option<PathBuf> = None;
+    let mut json_report_path: Option<PathBuf> = None;
+
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
     let mut spp: Option<u32> = None;
+
+    let mut backend_flag: Option<RenderBackend> = None;
+    let mut color_pipeline_flag: Option<ColorPipeline> = None;
+    let mut focal_mm: Option<f64> = None;
+    let mut sensor_mm: Option<f64> = None;
+    let mut fstop: Option<f64> = None;
+    let mut focus_dist: Option<f64> = None;
+    let mut cam_eye: Option<[f64; 3]> = None;
+    let mut cam_target: Option<[f64; 3]> = None;
+    let mut exposure_scale: f32 = 1.0;
+    let mut max_bounces: u32 = 5;
+    let mut include_hair = true;
+
     let mut config = StudioRenderConfig {
         denoise: false,
         ..StudioRenderConfig::default()
@@ -97,8 +154,56 @@ fn run(args: &[String]) -> Result<(), String> {
             "--bundle" => {
                 bundle_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
+            "--usd" => {
+                usd_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
             "--out" => {
                 out_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--exr" => {
+                exr_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--json-report" => {
+                json_report_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--backend" => {
+                backend_flag = Some(RenderBackend::parse(next_arg(args, &mut i, flag)?)?);
+            }
+            "--color-pipeline" => {
+                color_pipeline_flag = Some(ColorPipeline::parse(next_arg(args, &mut i, flag)?)?);
+            }
+            "--focal-mm" => {
+                let v = next_arg(args, &mut i, flag)?;
+                focal_mm = Some(v.parse::<f64>().map_err(|e| format!("invalid --focal-mm: {e}"))?);
+            }
+            "--sensor-mm" => {
+                let v = next_arg(args, &mut i, flag)?;
+                sensor_mm = Some(v.parse::<f64>().map_err(|e| format!("invalid --sensor-mm: {e}"))?);
+            }
+            "--fstop" => {
+                let v = next_arg(args, &mut i, flag)?;
+                fstop = Some(v.parse::<f64>().map_err(|e| format!("invalid --fstop: {e}"))?);
+            }
+            "--focus-dist" => {
+                let v = next_arg(args, &mut i, flag)?;
+                focus_dist = Some(v.parse::<f64>().map_err(|e| format!("invalid --focus-dist: {e}"))?);
+            }
+            "--cam-eye" => {
+                cam_eye = Some(parse_vec3(next_arg(args, &mut i, flag)?, flag)?);
+            }
+            "--cam-target" => {
+                cam_target = Some(parse_vec3(next_arg(args, &mut i, flag)?, flag)?);
+            }
+            "--exposure" => {
+                let v = next_arg(args, &mut i, flag)?;
+                exposure_scale = v.parse::<f32>().map_err(|e| format!("invalid --exposure: {e}"))?;
+            }
+            "--max-bounces" => {
+                let v = next_arg(args, &mut i, flag)?;
+                max_bounces = v.parse::<u32>().map_err(|e| format!("invalid --max-bounces: {e}"))?;
+            }
+            "--no-hair" => {
+                include_hair = false;
             }
             "--width" => {
                 let v = next_arg(args, &mut i, flag)?;
@@ -175,7 +280,86 @@ fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let bundle_path = bundle_path.ok_or("missing required --bundle <path.bschar>")?;
+    if usd_path.is_some() && bundle_path.is_some() {
+        return Err("cannot specify both --usd and --bundle".into());
+    }
+
+    let rt_mode = usd_path.is_some()
+        || backend_flag.is_some()
+        || color_pipeline_flag.is_some()
+        || exr_path.is_some()
+        || json_report_path.is_some()
+        || focal_mm.is_some()
+        || fstop.is_some()
+        || focus_dist.is_some();
+
+    if rt_mode {
+        if out_path.is_none() && exr_path.is_none() && json_report_path.is_none() {
+            return Err("missing output target (--out, --exr, or --json-report)".into());
+        }
+        let dcc_cfg = DccRenderConfig {
+            width: width.unwrap_or(1280),
+            height: height.unwrap_or(720),
+            spp: spp.unwrap_or(16),
+            max_bounces,
+            seed: config.seed as u32,
+            exposure_scale,
+            backend: backend_flag.unwrap_or(RenderBackend::Gpu),
+            color_pipeline: color_pipeline_flag.unwrap_or(ColorPipeline::OcioAces2),
+            focal_mm,
+            sensor_width_mm: sensor_mm,
+            f_stop: fstop,
+            focus_distance_m: focus_dist,
+            cam_eye,
+            cam_target,
+            panel_index: config.panels.first().copied().unwrap_or(0),
+            include_hair,
+        };
+
+        let out = if let Some(ref usd) = usd_path {
+            render_usd_to_outputs(
+                usd,
+                out_path.as_deref(),
+                exr_path.as_deref(),
+                json_report_path.as_deref(),
+                &dcc_cfg,
+            )
+            .map_err(|e| format!("USD render failed: {e}"))?
+        } else if let Some(ref bp) = bundle_path {
+            let bundle = CharacterBundle::load(bp)
+                .map_err(|e| format!("failed to load {}: {e}", bp.display()))?;
+            render_bundle_rt_to_outputs(
+                &bundle,
+                &bp.display().to_string(),
+                out_path.as_deref(),
+                exr_path.as_deref(),
+                json_report_path.as_deref(),
+                &dcc_cfg,
+            )
+            .map_err(|e| format!("bundle RT render failed: {e}"))?
+        } else {
+            return Err("missing required --usd <path> or --bundle <path.bschar>".into());
+        };
+
+        println!(
+            "studio-render: {}x{}@{}spp backend={} ({}) color={} tris={} rays={} wall_ms={:.2} mrays/s={:.2} rss_mib={:.2} sha256={}",
+            out.width,
+            out.height,
+            out.spp,
+            out.backend.as_str(),
+            out.adapter_name,
+            out.color_pipeline.as_str(),
+            out.triangle_count,
+            out.total_rays,
+            out.wall_ms,
+            out.mrays_per_sec,
+            out.peak_rss_mib,
+            out.output_sha256,
+        );
+        return Ok(());
+    }
+
+    let bundle_path = bundle_path.ok_or("missing required --bundle <path.bschar> or --usd <path>")?;
     let out_path = out_path.ok_or("missing required --out <out.png>")?;
     config.width = width.ok_or("missing required --width <W>")?;
     config.height = height.ok_or("missing required --height <H>")?;

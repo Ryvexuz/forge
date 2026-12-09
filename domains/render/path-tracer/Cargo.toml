@@ -9,5 +9,10 @@ name = "path_tracer"
 path = "src/lib.rs"
 
 [dependencies]
+color = { path = "../../../platform/color" }
+foundation = { path = "../../../core/foundation" }
+gpu = { path = "../../../platform/gpu" }
+mediaio = { path = "../../../platform/mediaio" }
+scene = { path = "../../../core/scene" }
 
 [dev-dependencies]
