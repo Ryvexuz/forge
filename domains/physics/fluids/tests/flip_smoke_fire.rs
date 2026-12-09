@@ -137,7 +137,7 @@ fn flip_dam_break_and_volume_budget() {
         )
         .expect("create FLIP Ritter sim");
 
-        let dt_step = 0.005;
+        let dt_step = 0.005_f64;
         let bin_half = 0.025;
         let mut current_step = 0usize;
 
@@ -599,4 +599,110 @@ fn fire_source_and_transport_budget() {
     }
     .check_budget()
     .expect("fire 3D divergence budget");
+}
+
+#[test]
+fn flip_empirical_constant_sensitivity() {
+    use fluids::flip::{DEFAULT_PIC_FLIP_BLEND_TAU_S, DEFAULT_THIN_SHEET_GRAVITY_SCALE};
+
+    let config = support::load_crate_config().expect("load crate config");
+    let fixtures = support::InMemoryFixtures::load_from_disk(&support::crate_dir(), &config)
+        .expect("load fixtures");
+    let inv = fixtures.validate(&config).expect("validate fixtures");
+
+    let run_dam = |thin_scale: f64, tau_s: f64| -> (f64, f64) {
+        let dx = inv.ritter.h0 / (config.coarse_resolution as f64);
+        let mut sim = FlipSim::new_block(
+            inv.ritter.lx,
+            inv.ritter.ly,
+            0.0,
+            inv.ritter.x0,
+            0.0,
+            inv.ritter.h0,
+            dx,
+            1000.0,
+            inv.ritter.g,
+            true,
+            &config,
+        )
+        .expect("create FLIP sensitivity sim");
+        sim.thin_sheet_gravity_scale = thin_scale;
+        sim.pic_flip_blend_tau_s = tau_s;
+
+        let dt_step = 0.005_f64;
+        let n_steps = (0.54 / dt_step).round() as usize;
+        for _ in 0..n_steps {
+            sim.step(dt_step, &config).expect("FLIP step");
+        }
+        let ke: f64 = sim
+            .vel
+            .iter()
+            .map(|v| 0.5 * sim.rho0 * sim.particle_volume * (v[0] * v[0] + v[1] * v[1]))
+            .sum();
+        (sim.front_x(), ke)
+    };
+
+    // 1. Sensitivity to `thin_sheet_gravity_scale` (default 0.72)
+    let (front_lo, ke_lo) = run_dam(0.50, DEFAULT_PIC_FLIP_BLEND_TAU_S);
+    let (front_def, ke_def) = run_dam(DEFAULT_THIN_SHEET_GRAVITY_SCALE, DEFAULT_PIC_FLIP_BLEND_TAU_S);
+    let (front_hi, ke_hi) = run_dam(1.00, DEFAULT_PIC_FLIP_BLEND_TAU_S);
+    assert!(
+        (front_hi - front_def).abs() > 1e-4 || (ke_hi - ke_def).abs() > 1e-3,
+        "thin_sheet_gravity_scale=1.0 vs 0.72 must measurably change dam-break dynamics: front=({front_lo:.4}, {front_def:.4}, {front_hi:.4}) ke=({ke_lo:.3}, {ke_def:.3}, {ke_hi:.3})"
+    );
+    assert!(
+        (front_lo - front_def).abs() > 1e-4 || (ke_lo - ke_def).abs() > 1e-3,
+        "thin_sheet_gravity_scale=0.50 vs 0.72 must measurably change dam-break dynamics"
+    );
+
+    // 2. Sensitivity to `pic_flip_blend_tau_s` (default 0.30s in exp(-sub_dt / tau))
+    // On a zero-gravity closed-tank vortex field, smaller tau produces smaller flip_alpha
+    // (more PIC damping) and strictly lower retained kinetic energy & sub-grid velocity variance.
+    let run_vortex_ke = |tau_s: f64| -> (f64, f64) {
+        let mut sim = FlipSim::new_block(
+            0.4, 0.4, 0.0, 0.4, 0.0, 0.4, 0.025, 1000.0, 0.0, true, &config,
+        )
+        .expect("create vortex FLIP sim");
+        sim.flip_ratio = 0.50;
+        sim.pic_flip_blend_tau_s = tau_s;
+        for (p, pv) in sim.pos.iter().zip(sim.vel.iter_mut()) {
+            let x = p[0] / 0.4;
+            let y = p[1] / 0.4;
+            pv[0] = (std::f64::consts::PI * x).sin() * (std::f64::consts::PI * y).cos() * 2.0;
+            pv[1] = -(std::f64::consts::PI * x).cos() * (std::f64::consts::PI * y).sin() * 2.0;
+        }
+        for _ in 0..20 {
+            sim.step(0.005, &config).expect("vortex FLIP step");
+        }
+        let ke: f64 = sim
+            .vel
+            .iter()
+            .map(|v| 0.5 * sim.rho0 * sim.particle_volume * (v[0] * v[0] + v[1] * v[1]))
+            .sum();
+        let p2g = sim.p2g_transfer_velocity().expect("p2g");
+        let disp: f64 = sim
+            .pos
+            .iter()
+            .zip(sim.vel.iter())
+            .map(|(&p, &v)| {
+                let g = sim.g2p_sample_velocity(&p2g.u, &p2g.v, p);
+                let dx = v[0] - g[0];
+                let dy = v[1] - g[1];
+                dx * dx + dy * dy
+            })
+            .sum::<f64>()
+            / (sim.pos.len() as f64);
+        (ke, disp)
+    };
+    let (ke_damped, disp_damped) = run_vortex_ke(0.005);
+    let (ke_mid, disp_mid) = run_vortex_ke(DEFAULT_PIC_FLIP_BLEND_TAU_S);
+    let (ke_undamped, disp_undamped) = run_vortex_ke(10.0);
+    assert!(
+        ke_damped < ke_mid && ke_mid < ke_undamped,
+        "smaller pic_flip_blend_tau_s must increase PIC viscous damping (reduce KE): ke_damped={ke_damped:.6} < ke_mid={ke_mid:.6} < ke_undamped={ke_undamped:.6}"
+    );
+    assert!(
+        disp_damped < disp_mid && disp_mid < disp_undamped,
+        "smaller pic_flip_blend_tau_s must damp particle-vs-grid dispersion: disp_damped={disp_damped:.6} < disp_mid={disp_mid:.6} < disp_undamped={disp_undamped:.6}"
+    );
 }

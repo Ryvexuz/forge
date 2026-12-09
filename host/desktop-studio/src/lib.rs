@@ -10,8 +10,9 @@ pub mod viewport;
 pub mod win32_host;
 
 pub use session::{
-    LatencyCsvLogger, LatencyCsvReport, ProceduralTextureGraph, StudioSessionData,
-    analyze_latency_csv_path, analyze_latency_csv_text, fnv1a64, verify_portable_game_package,
+    JsonValue, LatencyCsvLogger, LatencyCsvReport, ProceduralTextureGraph, StudioSessionData,
+    analyze_latency_csv_path, analyze_latency_csv_text, fnv1a64, json_escape, parse_json_str,
+    verify_portable_game_package,
 };
 
 use std::collections::BTreeSet;
@@ -182,6 +183,13 @@ pub struct DesktopStudioApp {
     next_entity_id: u64,
     pub last_level_status: String,
     pub last_step_export_path: Option<PathBuf>,
+    authored_level_name: Option<String>,
+    imported_glb_bytes: Option<Vec<u8>>,
+    imported_mesh_source: Option<(String, SourceMesh)>,
+    cli_level_input: Option<String>,
+    cli_obj_input: Option<String>,
+    cli_glb_input: Option<String>,
+    cli_session_input: Option<String>,
     pub mode_status: String,
     pub sculpt_refit_count: u64,
     pub last_refit_us: f64,
@@ -314,6 +322,13 @@ impl DesktopStudioApp {
             next_entity_id: 1,
             last_level_status: String::new(),
             last_step_export_path: None,
+            authored_level_name: None,
+            imported_glb_bytes: None,
+            imported_mesh_source: None,
+            cli_level_input: None,
+            cli_obj_input: None,
+            cli_glb_input: None,
+            cli_session_input: None,
             mode_status: "ready".to_string(),
             sculpt_refit_count: 0,
             last_refit_us: 0.0,
@@ -936,6 +951,7 @@ impl DesktopStudioApp {
         self.sculpt_stamps = level.sculpt_stamps.clone();
         self.placed_entities = level.entities.clone();
         self.loaded_heightfield = level.heightfield.clone();
+        self.authored_level_name = Some(level.name.clone());
         self.active_biome = level.biome;
         self.next_entity_id = self
             .placed_entities
@@ -964,6 +980,12 @@ impl DesktopStudioApp {
     pub fn load_level_from_path(&mut self, path: &Path) -> Result<PlayableLevel, String> {
         let level = PlayableLevel::load_from_path(path).map_err(|e| e.to_string())?;
         self.apply_playable_level(&level)?;
+        self.cli_level_input = Some(
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("level.bslevel")
+                .to_string(),
+        );
         self.last_level_status = format!("loaded {}", path.display());
         Ok(level)
     }
@@ -1002,6 +1024,9 @@ impl DesktopStudioApp {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("mesh.obj");
+        self.imported_glb_bytes = None;
+        self.imported_mesh_source = Some((fname.to_string(), mesh));
+        self.cli_obj_input = Some(fname.to_string());
         self.activate_imported_dag(dag, false, format!("obj {fname} ({tri_count} tris)"));
         Ok(())
     }
@@ -1020,6 +1045,14 @@ impl DesktopStudioApp {
             is_foliage: false,
         };
         let dag = ClusterDag::build(&mesh);
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset.glb")
+            .to_string();
+        self.imported_glb_bytes = Some(bytes);
+        self.imported_mesh_source = None;
+        self.cli_glb_input = Some(fname);
         self.activate_imported_dag(
             dag,
             false,
@@ -1308,6 +1341,12 @@ impl DesktopStudioApp {
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
         let data = StudioSessionData::load_from_path(path)?;
         self.apply_session(&data)?;
+        self.cli_session_input = Some(
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session.bssession")
+                .to_string(),
+        );
         Ok(data)
     }
 
@@ -1387,6 +1426,7 @@ impl DesktopStudioApp {
                         self.proc_graph.blend_factor(),
                         self.proc_graph.solid_luma()
                     ))?;
+                    self.sync_active_studio_from_workspace_mode();
                     out.executed_commands += 1;
                 }
                 "save_session" => {
@@ -1400,7 +1440,7 @@ impl DesktopStudioApp {
                     if tokens.len() != 2 {
                         return Err(format!("script line {line_no}: usage: package_game <dir>"));
                     }
-                    let _ = export_portable_game_package(Path::new(tokens[1]), None)?;
+                    let _ = self.export_portable_game_package(Path::new(tokens[1]), None)?;
                     out.executed_commands += 1;
                 }
                 "query" if tokens.len() == 2 && tokens[1] == "biome" => {
@@ -1421,11 +1461,18 @@ impl DesktopStudioApp {
                 _ => {
                     let sub = studio_shell::exec_script(&mut self.workspace, line)
                         .map_err(|e| format!("script line {line_no}: {e}"))?;
+                    self.sync_active_studio_from_workspace_mode();
                     out.executed_commands += sub.executed_commands;
                     out.queries.extend(sub.queries);
                 }
             }
         }
+        self.sync_active_studio_from_workspace_mode();
+        self.verify_invariants()?;
+        Ok(out)
+    }
+
+    fn sync_active_studio_from_workspace_mode(&mut self) {
         if let Some(preset) = self
             .presets
             .iter()
@@ -1433,8 +1480,6 @@ impl DesktopStudioApp {
         {
             self.active_studio = preset.id;
         }
-        self.verify_invariants()?;
-        Ok(out)
     }
 
     /// Evaluates `groups/shell/timeline` `AnimationDriver`, `AudioDriver`, and `VideoDriver` at the current playhead.
@@ -1924,7 +1969,7 @@ impl DesktopStudioApp {
                 let _ = self.cycle_biome();
             }
             ModeUiAction::GeoPackageGame => {
-                let summary = export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
+                let summary = self.export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
                 self.mode_status = summary;
             }
             ModeUiAction::ImagePaintStart { u, v } => {
@@ -3391,7 +3436,7 @@ impl DesktopStudioApp {
                 }
             }
             HostEvent::PackagePortableGame => {
-                let summary = export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
+                let summary = self.export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
                 self.mode_status = summary;
             }
             HostEvent::PenPressure {
@@ -4587,100 +4632,423 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     ))
 }
 
+impl DesktopStudioApp {
+    /// Exports this active authored workspace (`--level`/`--glb`/`--obj`/`--session` or interactive
+    /// scene edits) as a self-contained portable game package with `PACKAGE_MANIFEST.txt` and
+    /// `export_manifest.json`. Falls back to the 8-entity demo course only when no authored scene
+    /// geometry, entities, imported mesh, or CLI inputs are present, and records the fallback
+    /// explicitly in `export_manifest.json`.
+    pub fn export_portable_game_package(
+        &mut self,
+        out_dir: &Path,
+        exe_override: Option<&Path>,
+    ) -> Result<String, String> {
+        let assets_dir = out_dir.join("assets");
+        std::fs::create_dir_all(&assets_dir)
+            .map_err(|e| format!("failed to create game package dir {}: {e}", assets_dir.display()))?;
+
+        let has_authored_scene = !self.placed_entities.is_empty()
+            || !self.sculpt_stamps.is_empty()
+            || self.loaded_heightfield.is_some()
+            || self.authored_level_name.is_some()
+            || self.imported_glb_bytes.is_some()
+            || self.imported_mesh_source.is_some()
+            || self.imported_dag.is_some()
+            || self.cli_level_input.is_some()
+            || self.cli_obj_input.is_some()
+            || self.cli_glb_input.is_some()
+            || self.cli_session_input.is_some();
+        let is_demo_fallback = !has_authored_scene;
+
+        let png_bytes = self
+            .workspace
+            .interactive
+            .paint
+            .export_png_and_publish(&mut self.workspace.context.doc.db)?;
+        std::fs::write(assets_dir.join("hero_albedo.png"), &png_bytes)
+            .map_err(|e| e.to_string())?;
+
+        let glb_out = assets_dir.join("hero_character.glb");
+        let glb_bytes = if let Some(ref imported_glb) = self.imported_glb_bytes {
+            std::fs::write(&glb_out, imported_glb).map_err(|e| e.to_string())?;
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("format".into(), "glb_2_0_imported".into());
+            self.workspace.context.doc.db.upsert(
+                "dcc://hero/character_rig.glb",
+                asset_db::AssetKind::Mesh,
+                imported_glb.clone(),
+                meta,
+            );
+            imported_glb.clone()
+        } else if let Some((ref name, ref mesh)) = self.imported_mesh_source {
+            let uvs = vec![[0.0_f32, 0.0_f32]; mesh.positions.len()];
+            let encoded = export_glb_textured_bytes(
+                name,
+                &mesh.positions,
+                &mesh.normals,
+                &mesh.colors,
+                &uvs,
+                &mesh.indices,
+                None,
+            )?;
+            std::fs::write(&glb_out, &encoded).map_err(|e| e.to_string())?;
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("format".into(), "glb_2_0_from_obj".into());
+            meta.insert("tris".into(), mesh.indices.len().to_string());
+            self.workspace.context.doc.db.upsert(
+                "dcc://hero/character_rig.glb",
+                asset_db::AssetKind::Mesh,
+                encoded.clone(),
+                meta,
+            );
+            encoded
+        } else {
+            let _ = self.export_dcc_hero_glb(&glb_out)?;
+            std::fs::read(&glb_out).map_err(|e| e.to_string())?
+        };
+
+        let wav_bytes = self
+            .workspace
+            .interactive
+            .audio
+            .synthesize_stereo_wav_and_publish(&mut self.workspace.context.doc.db);
+        std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes)
+            .map_err(|e| e.to_string())?;
+
+        let level_name = self
+            .authored_level_name
+            .as_deref()
+            .unwrap_or(if is_demo_fallback {
+                "demo_fallback_course"
+            } else {
+                "studio_authored"
+            });
+        let mut level = self.export_playable_level(level_name);
+        if is_demo_fallback && level.entities.is_empty() {
+            level.entities = self.build_demo_fallback_entities();
+            if let Some(spawn) = level
+                .entities
+                .iter()
+                .find(|e| e.kind == LevelEntityKind::PlayerSpawn)
+            {
+                level.player_spawn = spawn.pos;
+            }
+        }
+        level
+            .save_to_path(&assets_dir.join("level.bslevel"))
+            .map_err(|e| e.to_string())?;
+        let level_bytes =
+            std::fs::read(assets_dir.join("level.bslevel")).map_err(|e| e.to_string())?;
+
+        self.save_session_to_path(&assets_dir.join("session.bssession"))?;
+        let sess_bytes =
+            std::fs::read(assets_dir.join("session.bssession")).map_err(|e| e.to_string())?;
+
+        let mut manifest_entries: Vec<(&'static str, &'static str, Vec<u8>)> = vec![
+            ("assets/hero_albedo.png", "texture", png_bytes),
+            ("assets/hero_character.glb", "mesh", glb_bytes),
+            ("assets/soundtrack.wav", "audio", wav_bytes),
+            ("assets/level.bslevel", "level", level_bytes),
+            ("assets/session.bssession", "session", sess_bytes),
+        ];
+
+        let copy_candidate = exe_override.map(PathBuf::from).or_else(|| {
+            std::env::current_exe().ok().filter(|p| {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                name == "broadsword-studio.exe" || name == "broadsword-studio"
+            })
+        });
+        let mut bundled_exe_info: Option<(String, usize, String)> = None;
+        if let Some(src_exe) = copy_candidate
+            && src_exe.is_file()
+        {
+            let exe_bytes = std::fs::read(&src_exe)
+                .map_err(|e| format!("failed to read exe {}: {e}", src_exe.display()))?;
+            let exe_sha = asset_db::sha256_hex(&exe_bytes);
+            let exe_size = exe_bytes.len();
+            let exe_name = src_exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("broadsword-studio.exe")
+                .to_string();
+            std::fs::write(out_dir.join("broadsword-studio.exe"), &exe_bytes)
+                .map_err(|e| format!("failed to copy studio exe into package: {e}"))?;
+            bundled_exe_info = Some((exe_name, exe_size, exe_sha));
+            manifest_entries.push(("broadsword-studio.exe", "executable", exe_bytes));
+        }
+
+        let bat_body = "@echo off\r\n\"%~dp0broadsword-studio.exe\" --level \"%~dp0assets\\level.bslevel\" --glb \"%~dp0assets\\hero_character.glb\" --session \"%~dp0assets\\session.bssession\" --play\r\n";
+        std::fs::write(out_dir.join("launch_playtest.bat"), bat_body.as_bytes())
+            .map_err(|e| e.to_string())?;
+        manifest_entries.push((
+            "launch_playtest.bat",
+            "launcher",
+            bat_body.as_bytes().to_vec(),
+        ));
+
+        let mut manifest = String::new();
+        manifest.push_str(session::GAME_PKG_HEADER);
+        manifest.push('\n');
+        for (rel, _kind, bytes) in &manifest_entries {
+            manifest.push_str(&format!(
+                "{rel}|{}|{:016x}\n",
+                bytes.len(),
+                fnv1a64(bytes)
+            ));
+        }
+        std::fs::write(out_dir.join("PACKAGE_MANIFEST.txt"), manifest.as_bytes())
+            .map_err(|e| e.to_string())?;
+
+        let invoker_exe = std::env::current_exe().ok().and_then(|p| {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            std::fs::read(&p)
+                .ok()
+                .map(|bytes| (name, bytes.len(), asset_db::sha256_hex(&bytes)))
+        });
+
+        let export_json = self.build_export_manifest_json(
+            has_authored_scene,
+            is_demo_fallback,
+            &level,
+            &manifest_entries,
+            bundled_exe_info.as_ref(),
+            invoker_exe.as_ref(),
+        );
+        std::fs::write(out_dir.join("export_manifest.json"), export_json.as_bytes())
+            .map_err(|e| e.to_string())?;
+
+        let verified = verify_portable_game_package(out_dir)?;
+        self.verify_invariants()?;
+        Ok(format!(
+            "game_pkg_ok files={verified} authored={has_authored_scene} core_copies={}",
+            self.workspace.context.core_copies
+        ))
+    }
+
+    fn build_demo_fallback_entities(&self) -> Vec<LevelEntity> {
+        let specs = [
+            (0.50_f32, 0.50_f32, LevelEntityKind::PlayerSpawn),
+            (0.36, 0.42, LevelEntityKind::Crystal),
+            (0.64, 0.40, LevelEntityKind::Crystal),
+            (0.62, 0.64, LevelEntityKind::Crystal),
+            (0.38, 0.66, LevelEntityKind::Crystal),
+            (0.50, 0.34, LevelEntityKind::PatrolDrone),
+            (0.50, 0.68, LevelEntityKind::PatrolDrone),
+            (0.74, 0.52, LevelEntityKind::Prop),
+        ];
+        specs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (nx, ny, kind))| {
+                let id = (idx + 1) as u64;
+                let hx = (nx - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
+                let hz = (ny - 0.5) * (TERRAIN_WORLD_SIZE * 0.45);
+                let hy = sample_terrain_height(&self.sculpt_positions, hx, hz);
+                let speed = match kind {
+                    LevelEntityKind::PatrolDrone => 5.5,
+                    _ => 0.0,
+                };
+                LevelEntity {
+                    id,
+                    name: format!("{}_{}", kind.as_str(), id),
+                    kind,
+                    pos: [hx, hy, hz],
+                    yaw: 0.0,
+                    speed,
+                }
+            })
+            .collect()
+    }
+
+    fn build_export_manifest_json(
+        &self,
+        is_authored_scene: bool,
+        is_demo_fallback: bool,
+        level: &PlayableLevel,
+        manifest_entries: &[(&str, &str, Vec<u8>)],
+        bundled_exe: Option<&(String, usize, String)>,
+        invoker_exe: Option<&(String, usize, String)>,
+    ) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(4096);
+        out.push_str("{\n");
+        let _ = writeln!(
+            out,
+            "  \"schema_version\": {},",
+            session::EXPORT_MANIFEST_SCHEMA_VERSION
+        );
+        let _ = writeln!(
+            out,
+            "  \"package_format\": {},",
+            json_escape(session::GAME_PKG_HEADER)
+        );
+        let _ = writeln!(out, "  \"is_authored_scene\": {is_authored_scene},");
+        let _ = writeln!(out, "  \"is_demo_fallback\": {is_demo_fallback},");
+
+        out.push_str("  \"executable\": {\n");
+        if let Some((name, size, sha)) = bundled_exe {
+            let _ = writeln!(out, "    \"present\": true,");
+            let _ = writeln!(out, "    \"file_name\": {},", json_escape(name));
+            let _ = writeln!(out, "    \"package_path\": \"broadsword-studio.exe\",");
+            let _ = writeln!(out, "    \"size_bytes\": {size},");
+            let _ = writeln!(out, "    \"sha256\": {}", json_escape(sha));
+        } else {
+            out.push_str("    \"present\": false,\n");
+            out.push_str("    \"file_name\": null,\n");
+            out.push_str("    \"package_path\": null,\n");
+            out.push_str("    \"size_bytes\": null,\n");
+            out.push_str("    \"sha256\": null\n");
+        }
+        out.push_str("  },\n");
+
+        out.push_str("  \"invoker_executable\": {\n");
+        if let Some((name, size, sha)) = invoker_exe {
+            let _ = writeln!(out, "    \"file_name\": {},", json_escape(name));
+            let _ = writeln!(out, "    \"size_bytes\": {size},");
+            let _ = writeln!(out, "    \"sha256\": {}", json_escape(sha));
+        } else {
+            out.push_str("    \"file_name\": null,\n");
+            out.push_str("    \"size_bytes\": null,\n");
+            out.push_str("    \"sha256\": null\n");
+        }
+        out.push_str("  },\n");
+
+        out.push_str("  \"scene\": {\n");
+        let _ = writeln!(out, "    \"level_name\": {},", json_escape(&level.name));
+        let _ = writeln!(out, "    \"biome\": {},", json_escape(level.biome.as_str()));
+        let _ = writeln!(out, "    \"entity_count\": {},", level.entities.len());
+        let _ = writeln!(
+            out,
+            "    \"sculpt_stamp_count\": {},",
+            level.sculpt_stamps.len()
+        );
+        let _ = writeln!(
+            out,
+            "    \"has_heightfield\": {},",
+            level.heightfield.is_some()
+        );
+        let _ = writeln!(
+            out,
+            "    \"imported_mesh\": {},",
+            self.imported_glb_bytes.is_some()
+                || self.imported_mesh_source.is_some()
+                || self.imported_dag.is_some()
+        );
+        let _ = writeln!(
+            out,
+            "    \"paint_stroke_count\": {},",
+            self.workspace.interactive.paint.stroke_count
+        );
+        out.push_str("    \"cli_inputs\": {\n");
+        let opt_json = |v: &Option<String>| match v {
+            Some(s) => json_escape(s),
+            None => "null".to_string(),
+        };
+        let _ = writeln!(out, "      \"level\": {},", opt_json(&self.cli_level_input));
+        let _ = writeln!(out, "      \"obj\": {},", opt_json(&self.cli_obj_input));
+        let _ = writeln!(out, "      \"glb\": {},", opt_json(&self.cli_glb_input));
+        let _ = writeln!(out, "      \"session\": {}", opt_json(&self.cli_session_input));
+        out.push_str("    },\n");
+
+        out.push_str("    \"entities\": [\n");
+        for (idx, ent) in level.entities.iter().enumerate() {
+            let comma = if idx + 1 < level.entities.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "      {{\"id\": {}, \"name\": {}, \"kind\": {}, \"pos\": [{:.4}, {:.4}, {:.4}], \"yaw\": {:.4}, \"speed\": {:.4}}}{comma}",
+                ent.id,
+                json_escape(&ent.name),
+                json_escape(ent.kind.as_str()),
+                ent.pos[0],
+                ent.pos[1],
+                ent.pos[2],
+                ent.yaw,
+                ent.speed
+            );
+        }
+        out.push_str("    ]\n");
+        out.push_str("  },\n");
+
+        out.push_str("  \"assets\": [\n");
+        for (idx, (rel, kind, bytes)) in manifest_entries.iter().enumerate() {
+            let comma = if idx + 1 < manifest_entries.len() { "," } else { "" };
+            let sha = asset_db::sha256_hex(bytes);
+            let fnv = format!("{:016x}", fnv1a64(bytes));
+            let _ = writeln!(
+                out,
+                "    {{\"path\": {}, \"kind\": {}, \"size_bytes\": {}, \"sha256\": {}, \"fnv1a64\": {}}}{comma}",
+                json_escape(rel),
+                json_escape(kind),
+                bytes.len(),
+                json_escape(&sha),
+                json_escape(&fnv)
+            );
+        }
+        out.push_str("  ],\n");
+
+        let mut db_records: Vec<_> = self.workspace.context.doc.db.records().collect();
+        db_records.sort_by(|a, b| a.uri.cmp(&b.uri));
+        out.push_str("  \"asset_db_inventory\": [\n");
+        for (idx, rec) in db_records.iter().enumerate() {
+            let comma = if idx + 1 < db_records.len() { "," } else { "" };
+            let sha = asset_db::sha256_hex(&rec.payload);
+            let _ = writeln!(
+                out,
+                "    {{\"id\": {}, \"uri\": {}, \"kind\": {}, \"version\": {}, \"size_bytes\": {}, \"sha256\": {}}}{comma}",
+                rec.id.0,
+                json_escape(&rec.uri),
+                json_escape(rec.kind.as_str()),
+                rec.version,
+                rec.payload.len(),
+                json_escape(&sha)
+            );
+        }
+        out.push_str("  ]\n");
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Bundles a self-contained, relocatable game package from explicit CLI asset/scene inputs
+/// (`--level`, `--obj`, `--glb`, `--session`), or falls back to a default workspace if none are given.
+pub fn export_portable_game_package_with_cli(
+    out_dir: &Path,
+    exe_override: Option<&Path>,
+    level_path: Option<&Path>,
+    obj_path: Option<&Path>,
+    glb_path: Option<&Path>,
+    session_path: Option<&Path>,
+) -> Result<String, String> {
+    let mut app = DesktopStudioApp::new();
+    if let Some(p) = session_path {
+        let _ = app.load_session_from_path(p)?;
+    }
+    if let Some(p) = level_path {
+        let _ = app.load_level_from_path(p)?;
+    }
+    if let Some(p) = obj_path {
+        app.load_obj_from_path(p)?;
+    }
+    if let Some(p) = glb_path {
+        let _ = app.load_glb_from_path(p)?;
+    }
+    app.export_portable_game_package(out_dir, exe_override)
+}
+
 /// Bundles a self-contained, relocatable game package (`assets/` + optional executable + `%~dp0`
-/// launcher + `BSGAMEPKG 1` checksum manifest) and verifies every entry cleanly.
+/// launcher + `BSGAMEPKG 1` checksum manifest + `export_manifest.json`) and verifies every entry cleanly.
 pub fn export_portable_game_package(
     out_dir: &Path,
     exe_override: Option<&Path>,
 ) -> Result<String, String> {
-    let assets_dir = out_dir.join("assets");
-    std::fs::create_dir_all(&assets_dir)
-        .map_err(|e| format!("failed to create game package dir {}: {e}", assets_dir.display()))?;
-
-    let mut app = DesktopStudioApp::new();
-    let _ = app.apply_procedural_nodegraph_to_canvas()?;
-    let png_bytes = app
-        .workspace
-        .interactive
-        .paint
-        .export_png_and_publish(&mut app.workspace.context.doc.db)?;
-    std::fs::write(assets_dir.join("hero_albedo.png"), &png_bytes).map_err(|e| e.to_string())?;
-
-    let _ = app.export_dcc_hero_glb(&assets_dir.join("hero_character.glb"))?;
-    let glb_bytes =
-        std::fs::read(assets_dir.join("hero_character.glb")).map_err(|e| e.to_string())?;
-
-    app.workspace.interactive.audio.master_fx = studio_shell::AudioMasterFx::WarmDrive;
-    let wav_bytes = app
-        .workspace
-        .interactive
-        .audio
-        .synthesize_stereo_wav_and_publish(&mut app.workspace.context.doc.db);
-    std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes).map_err(|e| e.to_string())?;
-
-    app.select_studio(StudioId::Geo);
-    app.populate_authored_demo_course();
-    let _ = app.export_level_to_path(&assets_dir.join("level.bslevel"))?;
-    let level_bytes =
-        std::fs::read(assets_dir.join("level.bslevel")).map_err(|e| e.to_string())?;
-
-    app.save_session_to_path(&assets_dir.join("session.bssession"))?;
-    let sess_bytes =
-        std::fs::read(assets_dir.join("session.bssession")).map_err(|e| e.to_string())?;
-
-    let mut manifest_entries: Vec<(String, Vec<u8>)> = vec![
-        ("assets/hero_albedo.png".to_string(), png_bytes),
-        ("assets/hero_character.glb".to_string(), glb_bytes),
-        ("assets/soundtrack.wav".to_string(), wav_bytes),
-        ("assets/level.bslevel".to_string(), level_bytes),
-        ("assets/session.bssession".to_string(), sess_bytes),
-    ];
-
-    let copy_candidate = exe_override.map(PathBuf::from).or_else(|| {
-        std::env::current_exe().ok().filter(|p| {
-            let name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            name == "broadsword-studio.exe" || name == "broadsword-studio"
-        })
-    });
-    if let Some(src_exe) = copy_candidate
-        && src_exe.is_file()
-    {
-        let exe_bytes = std::fs::read(&src_exe)
-            .map_err(|e| format!("failed to read exe {}: {e}", src_exe.display()))?;
-        std::fs::write(out_dir.join("broadsword-studio.exe"), &exe_bytes)
-            .map_err(|e| format!("failed to copy studio exe into package: {e}"))?;
-        manifest_entries.push(("broadsword-studio.exe".to_string(), exe_bytes));
-    }
-
-    let bat_body = "@echo off\r\n\"%~dp0broadsword-studio.exe\" --level \"%~dp0assets\\level.bslevel\" --glb \"%~dp0assets\\hero_character.glb\" --session \"%~dp0assets\\session.bssession\" --play\r\n";
-    std::fs::write(out_dir.join("launch_playtest.bat"), bat_body.as_bytes())
-        .map_err(|e| e.to_string())?;
-    manifest_entries.push((
-        "launch_playtest.bat".to_string(),
-        bat_body.as_bytes().to_vec(),
-    ));
-
-    let mut manifest = String::new();
-    manifest.push_str(session::GAME_PKG_HEADER);
-    manifest.push('\n');
-    for (rel, bytes) in &manifest_entries {
-        manifest.push_str(&format!(
-            "{rel}|{}|{:016x}\n",
-            bytes.len(),
-            fnv1a64(bytes)
-        ));
-    }
-    std::fs::write(out_dir.join("PACKAGE_MANIFEST.txt"), manifest.as_bytes())
-        .map_err(|e| e.to_string())?;
-
-    let verified = verify_portable_game_package(out_dir)?;
-    app.verify_invariants()?;
-    Ok(format!(
-        "game_pkg_ok files={verified} core_copies={}",
-        app.workspace.context.core_copies
-    ))
+    export_portable_game_package_with_cli(out_dir, exe_override, None, None, None, None)
 }

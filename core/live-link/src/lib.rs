@@ -11,11 +11,12 @@ pub use level::{
     SculptStamp, TerrainHeightfield,
 };
 pub use studio_bridges::{
-    EdlClipSpec, GlbMeshData, encode_pcm16_stereo_wav_bytes, encode_pcm16_wav_bytes,
-    export_binary_stl_bytes, export_dem_contour_svg, export_edl_text, export_glb_bytes,
-    export_glb_textured_bytes, export_parametric_gcode, export_parametric_step_ap214,
-    export_pcb_excellon_drl, export_pcb_gerber_rs274x, export_rgba_png_bytes,
-    generate_synthetic_dem_ascii, import_glb_mesh_bytes,
+    EdlClipSpec, GlbMeshData, StepBrepSummary, count_step_advanced_faces,
+    encode_pcm16_stereo_wav_bytes, encode_pcm16_wav_bytes, export_binary_stl_bytes,
+    export_dem_contour_svg, export_edl_text, export_glb_bytes, export_glb_textured_bytes,
+    export_parametric_gcode, export_parametric_step_ap214, export_pcb_excellon_drl,
+    export_pcb_gerber_rs274x, export_rgba_png_bytes, generate_synthetic_dem_ascii,
+    import_glb_mesh_bytes, step_brep_summary,
 };
 
 use std::collections::BTreeMap;

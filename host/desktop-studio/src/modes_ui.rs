@@ -577,8 +577,12 @@ fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         298,
         1,
         &format!(
-            "STP:{} STL:{} NC:{} T:{}",
-            cad.last_step_bytes, cad.last_stl_bytes, cad.last_gcode_bytes, cad.last_tri_count
+            "STP:{}({}F) STL:{} NC:{} T:{}",
+            cad.last_step_bytes,
+            cad.last_step_face_count,
+            cad.last_stl_bytes,
+            cad.last_gcode_bytes,
+            cad.last_tri_count
         ),
         rgb(174, 192, 220),
     );
@@ -1284,7 +1288,13 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     draw_button(fb, SIM_STIFF_DEC_BTN, "-", accent, false);
     draw_button(fb, SIM_STIFF_INC_BTN, "+", accent, false);
 
-    draw_button(fb, SIM_SOLVE_BTN, "SOLVE FEM + PUBLISH DB", accent, true);
+    draw_button(
+        fb,
+        SIM_SOLVE_BTN,
+        &format!("{} + DB", sim.solver_label),
+        accent,
+        true,
+    );
 
     // Beam deflection curve canvas
     fb.fill_rounded_rect(32, 252, 278, 52, 4, rgb(18, 22, 30));
@@ -1311,8 +1321,8 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         312,
         1,
         &format!(
-            "D:{:.2}mm | S:{:.1}MPa | SF:{:.2}",
-            sim.max_deflection_mm, sim.max_stress_mpa, sim.safety_factor
+            "D:{:.2}mm | S:{:.1}MPa | SF:{:.2} | {:.0}Hz",
+            sim.max_deflection_mm, sim.max_stress_mpa, sim.safety_factor, sim.natural_freq_hz
         ),
         rgb(168, 226, 198),
     );

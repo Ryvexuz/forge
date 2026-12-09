@@ -192,9 +192,154 @@ impl SphSim {
             ws: SphWorkspace::default(),
         })
     }
+}
 
+/// Genuine SPH continuity and volume-conservation diagnostics (`total_mass` is only particle-mass
+/// invariance; `mean_rho_ratio`, `effective_volume`, `bbox_area`, and `velocity_divergence_rms`
+/// track compressible density drift and volumetric continuity over simulation steps).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphContinuityMetrics {
+    pub total_mass: f64,
+    pub mean_rho: f64,
+    pub mean_rho_ratio: f64,
+    pub min_rho_ratio: f64,
+    pub max_rho_ratio: f64,
+    /// Sum of `m_i / rho_i` across all particles (2D fluid area integral).
+    pub effective_volume: f64,
+    /// Axis-aligned particle bounding area padded by half-spacing on each side.
+    pub bbox_area: f64,
+    /// RMS SPH continuity velocity divergence `(1 / rho_i) * sum_j m_j (v_i - v_j) . grad_W_ij` (1/s).
+    pub velocity_divergence_rms: f64,
+}
+
+impl SphSim {
     pub fn total_mass(&self) -> f64 {
         self.mass.iter().sum()
+    }
+
+    /// Computes genuine SPH density, effective fluid volume (`sum m_i / rho_i`),
+    /// bounding-box area, and Wendland C2 kernel velocity-divergence RMS.
+    pub fn continuity_metrics(&self) -> SphContinuityMetrics {
+        let n = self.pos.len();
+        if n == 0 {
+            return SphContinuityMetrics {
+                total_mass: 0.0,
+                mean_rho: 0.0,
+                mean_rho_ratio: 0.0,
+                min_rho_ratio: 0.0,
+                max_rho_ratio: 0.0,
+                effective_volume: 0.0,
+                bbox_area: 0.0,
+                velocity_divergence_rms: 0.0,
+            };
+        }
+
+        let total_mass: f64 = self.mass.iter().sum();
+        let mut sum_rho = 0.0f64;
+        let mut min_rho = f64::INFINITY;
+        let mut max_rho = f64::NEG_INFINITY;
+        let mut eff_vol = 0.0f64;
+        let mut x_min = f64::INFINITY;
+        let mut x_max = f64::NEG_INFINITY;
+        let mut y_min = f64::INFINITY;
+        let mut y_max = f64::NEG_INFINITY;
+
+        for i in 0..n {
+            let r = self.rho[i];
+            sum_rho += r;
+            min_rho = min_rho.min(r);
+            max_rho = max_rho.max(r);
+            eff_vol += self.mass[i] / r;
+            x_min = x_min.min(self.pos[i][0]);
+            x_max = x_max.max(self.pos[i][0]);
+            y_min = y_min.min(self.pos[i][1]);
+            y_max = y_max.max(self.pos[i][1]);
+        }
+
+        let mean_rho = sum_rho / (n as f64);
+        let bbox_area = (x_max - x_min + self.spacing) * (y_max - y_min + self.spacing);
+
+        let h_supp = self.smoothing_radius;
+        let h2 = h_supp * h_supp;
+        let inv_h = 1.0 / h_supp;
+        let w_scale = (7.0 / (PI * h2)) / WENDLAND_LATTICE_NORM;
+        let dw_inv_h = (w_scale * (-20.0 / h_supp)) * inv_h;
+
+        let mut div_sq_sum = 0.0f64;
+        for i in 0..n {
+            let xi = self.pos[i][0];
+            let yi = self.pos[i][1];
+            let vxi = self.vel[i][0];
+            let vyi = self.vel[i][1];
+            let mut drho_dt = 0.0f64;
+            let near_bot = yi < h_supp;
+            let near_left = xi < h_supp;
+            let near_right = self.lx - xi < h_supp;
+            for j in 0..n {
+                let xj = self.pos[j][0];
+                let yj = self.pos[j][1];
+                let vxj = self.vel[j][0];
+                let vyj = self.vel[j][1];
+                let mj = self.mass[j];
+                if i != j {
+                    let dx = xi - xj;
+                    let dy = yi - yj;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 < h2 && r2 > 1e-24 {
+                        let r = r2.sqrt();
+                        let omp = 1.0 - r * inv_h;
+                        let grad_factor = dw_inv_h * (omp * omp * omp);
+                        drho_dt += mj * grad_factor * ((vxi - vxj) * dx + (vyi - vyj) * dy);
+                    }
+                }
+                if near_bot && yj < h_supp {
+                    let dx = xi - xj;
+                    let dy = yi + yj;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 < h2 && r2 > 1e-24 {
+                        let r = r2.sqrt();
+                        let omp = 1.0 - r * inv_h;
+                        let grad_factor = dw_inv_h * (omp * omp * omp);
+                        drho_dt += mj * grad_factor * ((vxi - vxj) * dx + (vyi + vyj) * dy);
+                    }
+                }
+                if near_left && xj < h_supp {
+                    let dx = xi + xj;
+                    let dy = yi - yj;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 < h2 && r2 > 1e-24 {
+                        let r = r2.sqrt();
+                        let omp = 1.0 - r * inv_h;
+                        let grad_factor = dw_inv_h * (omp * omp * omp);
+                        drho_dt += mj * grad_factor * ((vxi + vxj) * dx + (vyi - vyj) * dy);
+                    }
+                }
+                if near_right && self.lx - xj < h_supp {
+                    let dx = xi - (2.0 * self.lx - xj);
+                    let dy = yi - yj;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 < h2 && r2 > 1e-24 {
+                        let r = r2.sqrt();
+                        let omp = 1.0 - r * inv_h;
+                        let grad_factor = dw_inv_h * (omp * omp * omp);
+                        drho_dt += mj * grad_factor * ((vxi + vxj) * dx + (vyi - vyj) * dy);
+                    }
+                }
+            }
+            let div_i = -drho_dt / self.rho[i];
+            div_sq_sum += div_i * div_i;
+        }
+
+        SphContinuityMetrics {
+            total_mass,
+            mean_rho,
+            mean_rho_ratio: mean_rho / self.rho0,
+            min_rho_ratio: min_rho / self.rho0,
+            max_rho_ratio: max_rho / self.rho0,
+            effective_volume: eff_vol,
+            bbox_area,
+            velocity_divergence_rms: (div_sq_sum / (n as f64)).sqrt(),
+        }
     }
 
     pub fn front_x(&self) -> f64 {

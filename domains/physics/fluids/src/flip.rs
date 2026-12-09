@@ -5,6 +5,26 @@ use crate::harness::{
 };
 use crate::pressure::{CellKind, MacGrid, PressureSolveStats, PressureSolver, PressureWorkspace};
 
+/// Empirical gravity scale applied to a single-particle-deep (`cell_counts[cb] < 2`)
+/// bottom-row (`j == 1`) air-adjacent fluid cell face.
+///
+/// Rationale: on coarse MAC grids, a thin spreading dam-break front occupies less than a full
+/// cell height `h`; applying full `g * sub_dt` on the top `v` face over-accelerates the sub-grid
+/// sheet. `0.72` is an empirical sub-cell fill correction tuned for Ritter front propagation;
+/// it is exposed on [`FlipSim::thin_sheet_gravity_scale`] for inspection and sensitivity tests.
+pub const DEFAULT_THIN_SHEET_GRAVITY_SCALE: f64 = 0.72;
+
+/// Empirical viscous relaxation time constant (seconds) for PIC/FLIP velocity blending:
+/// `flip_alpha = exp(-sub_dt / tau).clamp(flip_ratio, FLIP_ALPHA_MAX)`.
+///
+/// Rationale: mixes ~`(1 - flip_alpha)` PIC smoothing per substep (~0.6-1.5% at typical `sub_dt`)
+/// to damp sub-grid particle velocity ringing while approaching pure FLIP (`FLIP_ALPHA_MAX`) as
+/// `sub_dt -> 0`. Exposed on [`FlipSim::pic_flip_blend_tau_s`] for sensitivity analysis.
+pub const DEFAULT_PIC_FLIP_BLEND_TAU_S: f64 = 0.30;
+
+/// Upper bound on the FLIP blend factor `flip_alpha` so minimal PIC smoothing always remains active.
+pub const FLIP_ALPHA_MAX: f64 = 0.996;
+
 #[derive(Debug, Clone)]
 struct FlipWorkspace {
     cand_grid: MacGrid,
@@ -34,6 +54,10 @@ pub struct FlipSim {
     pub rho0: f64,
     pub gravity: f64,
     pub flip_ratio: f64,
+    /// Empirical gravity scale applied to thin (`cell_counts < 2`) bottom-row air-adjacent faces.
+    pub thin_sheet_gravity_scale: f64,
+    /// Empirical PIC/FLIP blend decay time constant `tau` (seconds) in `exp(-sub_dt / tau)`.
+    pub pic_flip_blend_tau_s: f64,
     pub transfer_enabled: bool,
     pub time: f64,
     pub pos: Vec<[f64; 3]>,
@@ -141,6 +165,8 @@ impl FlipSim {
             rho0,
             gravity,
             flip_ratio: 0.90,
+            thin_sheet_gravity_scale: DEFAULT_THIN_SHEET_GRAVITY_SCALE,
+            pic_flip_blend_tau_s: DEFAULT_PIC_FLIP_BLEND_TAU_S,
             transfer_enabled,
             time: 0.0,
             pos,
@@ -283,6 +309,18 @@ impl FlipSim {
     pub fn step(&mut self, dt: f64, config: &FluidsConfig) -> Result<usize, FluidsError> {
         config.validate_dt(dt)?;
         config.validate_particle_count(self.pos.len())?;
+        validate_physical_f64(
+            "thin_sheet_gravity_scale",
+            self.thin_sheet_gravity_scale,
+            0.0,
+            2.0,
+        )?;
+        validate_physical_f64(
+            "pic_flip_blend_tau_s",
+            self.pic_flip_blend_tau_s,
+            1e-4,
+            1000.0,
+        )?;
         validate_particles_in_bounds(&self.pos, [0.0, 0.0, 0.0], [self.lx, self.ly, 0.0])?;
         self.grid.validate_layout_and_finiteness()?;
 
@@ -461,7 +499,7 @@ impl FlipSim {
                                 && ws.cand_grid.cells[ct] == CellKind::Air
                                 && ws.cell_counts[cb] < 2
                             {
-                                0.72
+                                self.thin_sheet_gravity_scale
                             } else {
                                 1.0
                             };
@@ -489,7 +527,9 @@ impl FlipSim {
                 last_proj = Some(stats);
 
                 // 5 & 6. Fused G2P PIC/FLIP update + advection + free-slip walls
-                let flip_alpha = (-sub_dt / 0.30).exp().clamp(self.flip_ratio, 0.996);
+                let flip_alpha = (-sub_dt / self.pic_flip_blend_tau_s)
+                    .exp()
+                    .clamp(self.flip_ratio, FLIP_ALPHA_MAX);
                 let one_minus_alpha = 1.0 - flip_alpha;
                 let gu = &ws.cand_grid.u;
                 let gv = &ws.cand_grid.v;

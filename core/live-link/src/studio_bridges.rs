@@ -32,7 +32,8 @@ fn validate_parametric_part(
     Ok(trimmed.to_string())
 }
 
-/// Exports a parametric box/bracket solid with fillet metadata as ISO-10303-21 STEP AP214 ASCII text.
+/// Exports a 6-face planar `MANIFOLD_SOLID_BREP` envelope with parametric dimensions and
+/// fillet radius metadata as ISO-10303-21 STEP AP214 ASCII text.
 pub fn export_parametric_step_ap214(
     part_name: &str,
     dims_m: [f32; 3],
@@ -225,6 +226,51 @@ pub fn export_parametric_step_ap214(
     out.push_str("ENDSEC;\n");
     out.push_str("END-ISO-10303-21;\n");
     Ok(out)
+}
+
+/// Exact B-rep entity & fan-triangulation counts parsed from STEP AP214 text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepBrepSummary {
+    pub face_count: usize,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+}
+
+/// Counts `ADVANCED_FACE(`, `VERTEX_POINT(`, and polygon `EDGE_LOOP(` fan triangles
+/// directly from STEP AP214 ASCII text.
+pub fn step_brep_summary(step_text: &str) -> StepBrepSummary {
+    let mut face_count = 0usize;
+    let mut vertex_count = 0usize;
+    let mut triangle_count = 0usize;
+    for line in step_text.lines() {
+        let t = line.trim();
+        if t.contains("ADVANCED_FACE(") {
+            face_count += 1;
+        } else if t.contains("VERTEX_POINT(") {
+            vertex_count += 1;
+        } else if let Some(start) = t.find("EDGE_LOOP('',(") {
+            let rest = &t[start + "EDGE_LOOP('',(".len()..];
+            if let Some(end) = rest.find(')') {
+                let edges = rest[..end]
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .count();
+                if edges >= 3 {
+                    triangle_count += edges - 2;
+                }
+            }
+        }
+    }
+    StepBrepSummary {
+        face_count,
+        vertex_count,
+        triangle_count,
+    }
+}
+
+/// Counts the exact number of `ADVANCED_FACE(` B-rep entities present in STEP AP214 text.
+pub fn count_step_advanced_faces(step_text: &str) -> usize {
+    step_brep_summary(step_text).face_count
 }
 
 /// Generates a deterministic synthetic ESRI ASCII Grid (`.asc`) DEM for supported presets:

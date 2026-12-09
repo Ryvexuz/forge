@@ -12,6 +12,8 @@ pub mod broadphase;
 pub mod cad;
 pub mod car_contact;
 pub mod collide;
+pub mod cora;
+pub mod diagnostic;
 pub mod format;
 pub mod gltf_export;
 pub mod input;
