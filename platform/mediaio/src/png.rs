@@ -219,9 +219,84 @@ pub fn decode_png_raw(bytes: &[u8], limits: &DecodeLimits) -> Result<DecodedPng,
     })
 }
 
+fn sub_byte_scale_u8(bit_depth: u8, sample: u8) -> Result<u8, PngError> {
+    match bit_depth {
+        1 => Ok(sample * 255),
+        2 => Ok(sample * 85),
+        4 => Ok(sample * 17),
+        other => Err(PngError::InvalidParameter(format!(
+            "unsupported sub-byte bit depth {other}"
+        ))),
+    }
+}
+
+fn sub_byte_scale_u16(bit_depth: u8, sample: u8) -> Result<u16, PngError> {
+    match bit_depth {
+        1 => Ok(u16::from(sample) * 65535),
+        2 => Ok(u16::from(sample) * 21845),
+        4 => Ok(u16::from(sample) * 4369),
+        other => Err(PngError::InvalidParameter(format!(
+            "unsupported sub-byte bit depth {other}"
+        ))),
+    }
+}
+
+fn checked_expected_packed_len(width: usize, height: usize, bit_depth: u8) -> Result<(usize, usize), PngError> {
+    if !matches!(bit_depth, 1 | 2 | 4 | 8) {
+        return Err(PngError::InvalidParameter(format!(
+            "unsupported packed bit depth {bit_depth}"
+        )));
+    }
+    let bits_per_row = width
+        .checked_mul(usize::from(bit_depth))
+        .ok_or_else(|| PngError::InvalidParameter("PNG row bit count overflow".into()))?;
+    let row_bytes = bits_per_row.div_ceil(8);
+    let total = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| PngError::InvalidParameter("PNG packed byte count overflow".into()))?;
+    Ok((row_bytes, total))
+}
+
+fn for_each_packed_sample<F>(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    mut emit: F,
+) -> Result<(), PngError>
+where
+    F: FnMut(u8) -> Result<(), PngError>,
+{
+    let (row_bytes, expected_len) = checked_expected_packed_len(width, height, bit_depth)?;
+    if data.len() != expected_len {
+        return Err(PngError::InvalidParameter(format!(
+            "packed PNG payload length mismatch: expected {expected_len}, got {}",
+            data.len()
+        )));
+    }
+    let bpp = usize::from(bit_depth);
+    let mask = ((1_u16 << bit_depth) - 1) as u8;
+    for y in 0..height {
+        let row = &data[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..width {
+            let bit_idx = x * bpp;
+            let byte = row[bit_idx / 8];
+            let shift = 8 - bpp - (bit_idx % 8);
+            emit((byte >> shift) & mask)?;
+        }
+    }
+    Ok(())
+}
+
 /// Decodes PNG into a uniform plain `Image` (`U8` for `<= 8`-bit, native LE `U16` for 16-bit).
 pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError> {
     let raw = decode_png_raw(bytes, limits)?;
+    let w = raw.width as usize;
+    let h = raw.height as usize;
+    let px = w
+        .checked_mul(h)
+        .ok_or_else(|| PngError::InvalidParameter("PNG pixel count overflow".into()))?;
+
     if raw.bit_depth == 16 {
         let channels = match raw.color_type {
             PngColorType::Grey => 1,
@@ -232,6 +307,15 @@ pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError
                 return Err(PngError::Decode("invalid 16-bit indexed PNG".into()));
             }
         };
+        let expected = px
+            .checked_mul(channels as usize * 2)
+            .ok_or_else(|| PngError::InvalidParameter("PNG 16-bit payload overflow".into()))?;
+        if raw.data.len() != expected {
+            return Err(PngError::Decode(format!(
+                "16-bit PNG length mismatch: expected {expected}, got {}",
+                raw.data.len()
+            )));
+        }
         let mut le = Vec::with_capacity(raw.data.len());
         for ch in raw.data.as_chunks::<2>().0 {
             le.push(ch[1]);
@@ -263,6 +347,29 @@ pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError
         });
     }
 
+    if matches!(raw.color_type, PngColorType::Grey) && matches!(raw.bit_depth, 1 | 2 | 4) {
+        let mut expanded = Vec::with_capacity(px);
+        let depth = raw.bit_depth;
+        for_each_packed_sample(&raw.data, w, h, depth, |sample| {
+            expanded.push(sub_byte_scale_u8(depth, sample)?);
+            Ok(())
+        })?;
+        return Ok(Image {
+            width: raw.width,
+            height: raw.height,
+            channels: 1,
+            sample: SampleFormat::U8,
+            color: ColorTag::Srgb,
+            data: expanded,
+        });
+    }
+
+    if raw.bit_depth != 8 {
+        return Err(PngError::InvalidParameter(format!(
+            "unsupported PNG bit depth {} for {:?}",
+            raw.bit_depth, raw.color_type
+        )));
+    }
     let channels = match raw.color_type {
         PngColorType::Grey => 1,
         PngColorType::GreyAlpha => 2,
@@ -270,6 +377,15 @@ pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError
         PngColorType::Rgba => 4,
         PngColorType::Indexed { .. } => 4,
     };
+    let expected = px
+        .checked_mul(channels as usize)
+        .ok_or_else(|| PngError::InvalidParameter("PNG 8-bit payload overflow".into()))?;
+    if raw.data.len() != expected {
+        return Err(PngError::Decode(format!(
+            "8-bit PNG length mismatch: expected {expected}, got {}",
+            raw.data.len()
+        )));
+    }
     Ok(Image {
         width: raw.width,
         height: raw.height,
@@ -281,24 +397,45 @@ pub fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<Image, PngError
 }
 
 impl DecodedPng {
-    /// Expands any PNG (1/2/4/8/16-bit, grey/RGB/indexed+tRNS) to native 16-bit RGBA tuples (`width * height * 4` `u16`s)
-    /// matching `v * 257` for 8-bit values.
+    /// Expands any PNG (1/2/4/8/16-bit, grey/grey-alpha/RGB/RGBA/indexed+tRNS) to native 16-bit RGBA
+    /// tuples (`width * height * 4` `u16`s) matching `v * 257` for 8-bit values.
     pub fn to_rgba16(&self) -> Result<Vec<u16>, PngError> {
         let w = self.width as usize;
         let h = self.height as usize;
-        let mut out = Vec::with_capacity(w * h * 4);
+        let px = w
+            .checked_mul(h)
+            .ok_or_else(|| PngError::InvalidParameter("PNG pixel count overflow".into()))?;
+        let out_len = px
+            .checked_mul(4)
+            .ok_or_else(|| PngError::InvalidParameter("PNG RGBA16 buffer overflow".into()))?;
+        let check_len = |expected: usize| -> Result<(), PngError> {
+            if self.data.len() != expected {
+                return Err(PngError::InvalidParameter(format!(
+                    "PNG payload length mismatch for {:?} @ {} bit: expected {expected}, got {}",
+                    self.color_type,
+                    self.bit_depth,
+                    self.data.len()
+                )));
+            }
+            Ok(())
+        };
+
+        let mut out = Vec::with_capacity(out_len);
         match &self.color_type {
             PngColorType::Rgba if self.bit_depth == 16 => {
+                check_len(px * 8)?;
                 for ch in self.data.as_chunks::<2>().0 {
                     out.push(u16::from_be_bytes([ch[0], ch[1]]));
                 }
             }
             PngColorType::Rgba if self.bit_depth == 8 => {
+                check_len(px * 4)?;
                 for &v in &self.data {
                     out.push(u16::from(v) * 257);
                 }
             }
             PngColorType::Rgb if self.bit_depth == 8 => {
+                check_len(px * 3)?;
                 for px in self.data.as_chunks::<3>().0 {
                     out.push(u16::from(px[0]) * 257);
                     out.push(u16::from(px[1]) * 257);
@@ -307,6 +444,7 @@ impl DecodedPng {
                 }
             }
             PngColorType::Rgb if self.bit_depth == 16 => {
+                check_len(px * 6)?;
                 for px in self.data.as_chunks::<6>().0 {
                     out.push(u16::from_be_bytes([px[0], px[1]]));
                     out.push(u16::from_be_bytes([px[2], px[3]]));
@@ -314,16 +452,41 @@ impl DecodedPng {
                     out.push(0xFFFF);
                 }
             }
+            PngColorType::Grey if matches!(self.bit_depth, 1 | 2 | 4) => {
+                let depth = self.bit_depth;
+                for_each_packed_sample(&self.data, w, h, depth, |sample| {
+                    let v = sub_byte_scale_u16(depth, sample)?;
+                    out.extend_from_slice(&[v, v, v, 0xFFFF]);
+                    Ok(())
+                })?;
+            }
             PngColorType::Grey if self.bit_depth == 8 => {
+                check_len(px)?;
                 for &g in &self.data {
                     let v = u16::from(g) * 257;
                     out.extend_from_slice(&[v, v, v, 0xFFFF]);
                 }
             }
+            PngColorType::Grey if self.bit_depth == 16 => {
+                check_len(px * 2)?;
+                for ch in self.data.as_chunks::<2>().0 {
+                    let v = u16::from_be_bytes([ch[0], ch[1]]);
+                    out.extend_from_slice(&[v, v, v, 0xFFFF]);
+                }
+            }
             PngColorType::GreyAlpha if self.bit_depth == 8 => {
+                check_len(px * 2)?;
                 for px in self.data.as_chunks::<2>().0 {
                     let g = u16::from(px[0]) * 257;
                     let a = u16::from(px[1]) * 257;
+                    out.extend_from_slice(&[g, g, g, a]);
+                }
+            }
+            PngColorType::GreyAlpha if self.bit_depth == 16 => {
+                check_len(px * 4)?;
+                for px in self.data.as_chunks::<4>().0 {
+                    let g = u16::from_be_bytes([px[0], px[1]]);
+                    let a = u16::from_be_bytes([px[2], px[3]]);
                     out.extend_from_slice(&[g, g, g, a]);
                 }
             }
@@ -331,27 +494,19 @@ impl DecodedPng {
                 palette_rgb,
                 trns_alpha,
             } => {
-                let bpp = usize::from(self.bit_depth);
-                let row_bytes = (w * bpp).div_ceil(8);
-                let mask = ((1_u16 << self.bit_depth) - 1) as u8;
-                for y in 0..h {
-                    let row = &self.data[y * row_bytes..(y + 1) * row_bytes];
-                    for x in 0..w {
-                        let bit_idx = x * bpp;
-                        let byte = row[bit_idx / 8];
-                        let shift = 8 - bpp - (bit_idx % 8);
-                        let idx = usize::from((byte >> shift) & mask);
-                        let base = idx * 3;
-                        if base + 2 >= palette_rgb.len() {
-                            return Err(PngError::Decode("palette index out of range".into()));
-                        }
-                        let a = trns_alpha.as_ref().and_then(|t| t.get(idx).copied()).unwrap_or(255);
-                        out.push(u16::from(palette_rgb[base]) * 257);
-                        out.push(u16::from(palette_rgb[base + 1]) * 257);
-                        out.push(u16::from(palette_rgb[base + 2]) * 257);
-                        out.push(u16::from(a) * 257);
+                for_each_packed_sample(&self.data, w, h, self.bit_depth, |sample| {
+                    let idx = usize::from(sample);
+                    let base = idx * 3;
+                    if base + 2 >= palette_rgb.len() {
+                        return Err(PngError::Decode("palette index out of range".into()));
                     }
-                }
+                    let a = trns_alpha.as_ref().and_then(|t| t.get(idx).copied()).unwrap_or(255);
+                    out.push(u16::from(palette_rgb[base]) * 257);
+                    out.push(u16::from(palette_rgb[base + 1]) * 257);
+                    out.push(u16::from(palette_rgb[base + 2]) * 257);
+                    out.push(u16::from(a) * 257);
+                    Ok(())
+                })?;
             }
             _ => {
                 return Err(PngError::InvalidParameter(format!(

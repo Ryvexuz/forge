@@ -104,6 +104,7 @@ fn convert_rows(
     u_plane: &[u8],
     v_plane: &[u8],
     out: &mut [u8],
+    out_row_base: usize,
     w: usize,
     cw: usize,
     rows: std::ops::Range<usize>,
@@ -121,7 +122,8 @@ fn convert_rows(
         let y1 = &y_plane[(py + 1) * w..(py + 2) * w];
         let ur = &u_plane[cy * cw..(cy + 1) * cw];
         let vr = &v_plane[cy * cw..(cy + 1) * cw];
-        let (dst0, dst1) = out[py * row_bytes..(py + 2) * row_bytes].split_at_mut(row_bytes);
+        let out_y = py - out_row_base;
+        let (dst0, dst1) = out[out_y * row_bytes..(out_y + 2) * row_bytes].split_at_mut(row_bytes);
 
         // Compute chroma offsets once per 2x2 pixel quad (exact same arithmetic as yuv_bt709_limited_pixel).
         for px_pair in 0..pairs {
@@ -173,7 +175,8 @@ fn convert_rows(
         let y_row = &y_plane[py * w..(py + 1) * w];
         let u_row = &u_plane[cy * cw..(cy + 1) * cw];
         let v_row = &v_plane[cy * cw..(cy + 1) * cw];
-        let dst_row = &mut out[py * row_bytes..(py + 1) * row_bytes];
+        let out_y = py - out_row_base;
+        let dst_row = &mut out[out_y * row_bytes..(out_y + 1) * row_bytes];
         for px_pair in 0..pairs {
             let x = px_pair * 2;
             let o = x * 4;
@@ -194,6 +197,10 @@ fn convert_rows(
     }
 }
 
+fn checked_rgba_len(w: usize, h: usize) -> Option<usize> {
+    w.checked_mul(h).and_then(|px| px.checked_mul(4))
+}
+
 /// Converts a `VideoFrame` (YUV 4:2:0) into tightly packed RGBA8.
 pub fn yuv420_to_rgba8(frame: &VideoFrame, spec: YuvSpec) -> Result<Vec<u8>, YuvError> {
     if spec != YuvSpec::BT709_LIMITED {
@@ -208,7 +215,13 @@ pub fn yuv420_to_rgba8(frame: &VideoFrame, spec: YuvSpec) -> Result<Vec<u8>, Yuv
     let w = frame.width as usize;
     let h = frame.height as usize;
     let cw = frame.width.div_ceil(2) as usize;
-    let mut out = vec![0_u8; w * h * 4];
+    let Some(out_len) = checked_rgba_len(w, h) else {
+        return Err(YuvError::InvalidFrameLayout {
+            width: frame.width,
+            height: frame.height,
+        });
+    };
+    let mut out = vec![0_u8; out_len];
     yuv420_to_rgba8_into(frame, spec, &mut out, w, h, cw)?;
     Ok(out)
 }
@@ -225,37 +238,64 @@ pub fn yuv420_to_rgba8_into(
     if spec != YuvSpec::BT709_LIMITED {
         return Err(YuvError::UnsupportedColorimetry(spec));
     }
-    if !frame.is_valid_layout() || frame.width as usize != w || frame.height as usize != h || out.len() < w * h * 4 {
+    let expected_cw = frame.width.div_ceil(2) as usize;
+    let Some(needed) = checked_rgba_len(w, h) else {
+        return Err(YuvError::InvalidFrameLayout {
+            width: frame.width,
+            height: frame.height,
+        });
+    };
+    if !frame.is_valid_layout()
+        || frame.width as usize != w
+        || frame.height as usize != h
+        || cw != expected_cw
+        || out.len() < needed
+    {
         return Err(YuvError::InvalidFrameLayout {
             width: frame.width,
             height: frame.height,
         });
     }
-    convert_rows(&frame.y, &frame.u, &frame.v, out, w, cw, 0..h);
+    convert_rows(&frame.y, &frame.u, &frame.v, out, 0, w, cw, 0..h);
     Ok(())
 }
 
 #[derive(Clone, Copy)]
-struct SharedJobPtrs {
-    y_ptr: usize,
-    y_len: usize,
-    u_ptr: usize,
-    u_len: usize,
-    v_ptr: usize,
-    v_len: usize,
-    out_ptr: usize,
+struct SendConstPtr(*const u8);
+// SAFETY: Shared read-only Y/U/V backing memory outlives worker execution (`remaining == 0` barrier).
+unsafe impl Send for SendConstPtr {}
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+// SAFETY: Each `WorkerOutSlice` owns a distinct slice split via `split_at_mut` before dispatch.
+unsafe impl Send for SendMutPtr {}
+
+#[derive(Clone, Copy)]
+struct WorkerOutSlice {
+    out_ptr: SendMutPtr,
     out_len: usize,
+    row_start: usize,
+    row_end: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SharedJobMeta {
+    y_ptr: SendConstPtr,
+    y_len: usize,
+    u_ptr: SendConstPtr,
+    u_len: usize,
+    v_ptr: SendConstPtr,
+    v_len: usize,
     w: usize,
-    h: usize,
     cw: usize,
-    workers: usize,
 }
 
 struct PoolState {
     epoch: u64,
     shutdown: bool,
     remaining: usize,
-    job: Option<SharedJobPtrs>,
+    meta: Option<SharedJobMeta>,
+    worker_slices: Vec<WorkerOutSlice>,
 }
 
 /// Persistent worker pool converting YUV 4:2:0 frames into caller RGBA buffers with zero
@@ -283,7 +323,8 @@ impl YuvConverter {
                 epoch: 0,
                 shutdown: false,
                 remaining: 0,
-                job: None,
+                meta: None,
+                worker_slices: Vec::with_capacity(workers),
             }),
             Condvar::new(),
         ));
@@ -293,7 +334,7 @@ impl YuvConverter {
             handles.push(std::thread::spawn(move || {
                 let mut seen_epoch = 0_u64;
                 loop {
-                    let job = {
+                    let work = {
                         let (lock, cv) = &*st;
                         let mut guard = lock.lock().expect("yuv pool mutex poisoned");
                         while !guard.shutdown && guard.epoch == seen_epoch {
@@ -303,33 +344,26 @@ impl YuvConverter {
                             return;
                         }
                         seen_epoch = guard.epoch;
-                        guard.job
+                        guard.meta.map(|m| (m, guard.worker_slices[tid]))
                     };
 
-                    if let Some(j) = job {
-                        // Align split boundaries to even rows so each band sits cleanly on a 2x2 chroma row pair.
-                        let pairs_total = j.h.div_ceil(2);
-                        let start_pair = (pairs_total * tid) / j.workers;
-                        let end_pair = (pairs_total * (tid + 1)) / j.workers;
-                        let row_start = (start_pair * 2).min(j.h);
-                        let row_end = (end_pair * 2).min(j.h);
-                        if row_start < row_end {
-                            // SAFETY: Caller waits in `convert_into` on `remaining == 0` before releasing
-                            // `y`/`u`/`v`/`out` borrows; each worker mutates only disjoint rows `[row_start..row_end)`
-                            // of `out` (`w * 4` bytes per row, so worker ranges never overlap).
-                            let y = unsafe { std::slice::from_raw_parts(j.y_ptr as *const u8, j.y_len) };
-                            let u = unsafe { std::slice::from_raw_parts(j.u_ptr as *const u8, j.u_len) };
-                            let v = unsafe { std::slice::from_raw_parts(j.v_ptr as *const u8, j.v_len) };
-                            let out = unsafe { std::slice::from_raw_parts_mut(j.out_ptr as *mut u8, j.out_len) };
-                            convert_rows(y, u, v, out, j.w, j.cw, row_start..row_end);
-                        }
+                    if let Some((j, ws)) = work
+                        && ws.row_start < ws.row_end
+                    {
+                        // SAFETY: Caller splits `out` into disjoint `split_at_mut` slices per `tid`
+                        // and waits in `convert_into` until `remaining == 0` before releasing borrows.
+                        let y = unsafe { std::slice::from_raw_parts(j.y_ptr.0, j.y_len) };
+                        let u = unsafe { std::slice::from_raw_parts(j.u_ptr.0, j.u_len) };
+                        let v = unsafe { std::slice::from_raw_parts(j.v_ptr.0, j.v_len) };
+                        let out = unsafe { std::slice::from_raw_parts_mut(ws.out_ptr.0, ws.out_len) };
+                        convert_rows(y, u, v, out, ws.row_start, j.w, j.cw, ws.row_start..ws.row_end);
                     }
 
                     let (lock, cv) = &*st;
                     let mut guard = lock.lock().expect("yuv pool mutex poisoned");
                     guard.remaining = guard.remaining.saturating_sub(1);
                     if guard.remaining == 0 {
-                        guard.job = None;
+                        guard.meta = None;
                         cv.notify_all();
                     }
                 }
@@ -349,35 +383,59 @@ impl YuvConverter {
         let w = frame.width as usize;
         let h = frame.height as usize;
         let cw = frame.width.div_ceil(2) as usize;
-        if !frame.is_valid_layout() || out.len() < w * h * 4 {
+        let Some(needed) = checked_rgba_len(w, h) else {
+            return Err(YuvError::InvalidFrameLayout {
+                width: frame.width,
+                height: frame.height,
+            });
+        };
+        if !frame.is_valid_layout() || out.len() < needed {
             return Err(YuvError::InvalidFrameLayout {
                 width: frame.width,
                 height: frame.height,
             });
         }
         if h < 256 || self.workers <= 1 {
-            convert_rows(&frame.y, &frame.u, &frame.v, out, w, cw, 0..h);
+            convert_rows(&frame.y, &frame.u, &frame.v, out, 0, w, cw, 0..h);
             return Ok(());
         }
 
-        let job = SharedJobPtrs {
-            y_ptr: frame.y.as_ptr() as usize,
-            y_len: frame.y.len(),
-            u_ptr: frame.u.as_ptr() as usize,
-            u_len: frame.u.len(),
-            v_ptr: frame.v.as_ptr() as usize,
-            v_len: frame.v.len(),
-            out_ptr: out.as_mut_ptr() as usize,
-            out_len: out.len(),
-            w,
-            h,
-            cw,
-            workers: self.workers,
-        };
-
+        let row_bytes = w * 4;
+        let pairs_total = h.div_ceil(2);
         let (lock, cv) = &*self.shared;
         let mut guard = lock.lock().expect("yuv pool mutex poisoned");
-        guard.job = Some(job);
+        guard.worker_slices.clear();
+
+        let mut rest = &mut out[..needed];
+        let mut cursor_row = 0_usize;
+        for tid in 0..self.workers {
+            let start_pair = (pairs_total * tid) / self.workers;
+            let end_pair = (pairs_total * (tid + 1)) / self.workers;
+            let row_start = (start_pair * 2).min(h);
+            let row_end = (end_pair * 2).min(h);
+            debug_assert_eq!(row_start, cursor_row);
+            let chunk_rows = row_end - row_start;
+            let (head, tail) = rest.split_at_mut(chunk_rows * row_bytes);
+            rest = tail;
+            cursor_row = row_end;
+            guard.worker_slices.push(WorkerOutSlice {
+                out_ptr: SendMutPtr(head.as_mut_ptr()),
+                out_len: head.len(),
+                row_start,
+                row_end,
+            });
+        }
+
+        guard.meta = Some(SharedJobMeta {
+            y_ptr: SendConstPtr(frame.y.as_ptr()),
+            y_len: frame.y.len(),
+            u_ptr: SendConstPtr(frame.u.as_ptr()),
+            u_len: frame.u.len(),
+            v_ptr: SendConstPtr(frame.v.as_ptr()),
+            v_len: frame.v.len(),
+            w,
+            cw,
+        });
         guard.remaining = self.workers;
         guard.epoch += 1;
         cv.notify_all();

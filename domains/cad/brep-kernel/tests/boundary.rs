@@ -370,3 +370,86 @@ fn kernel_boundary_rejects_invalid_and_limit_inputs() {
 
     println!("boundary: all negative/limit/confinement checks passed");
 }
+
+#[test]
+fn step_rejects_deeply_nested_args_without_stack_overflow() {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let config = BrepConfig::load_from_crate_dir(&crate_dir).expect("load brep-kernel config");
+
+    // 10_000 nested list parentheses inside an entity argument must fail cleanly with InvalidInput
+    // instead of overflowing the parser/Drop call stack.
+    let depth = 10_000;
+    let nested_open = "(".repeat(depth);
+    let nested_close = ")".repeat(depth);
+    let malicious_step = format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('test'),'2;1');\nFILE_NAME('deep','2026-01-01',('a'),('b'),'c','d','e');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',{nested_open}0.0{nested_close});\nENDSEC;\nEND-ISO-10303-21;\n"
+    );
+    let err = import_step_solid(&malicious_step, &config).unwrap_err();
+    assert!(
+        matches!(err, CadError::InvalidInput { .. }) && err.to_string().contains("depth"),
+        "expected depth-limit InvalidInput error, got: {err:?}"
+    );
+
+    // 200-level nested TypedValue wrappers must also hit the depth limit cleanly.
+    let mut typed = "0.0".to_string();
+    for _ in 0..200 {
+        typed = format!("LENGTH_MEASURE({typed})");
+    }
+    let nested_typed_step = format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('test'),'2;1');\nFILE_NAME('deep2','2026-01-01',('a'),('b'),'c','d','e');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',({typed},0.0,0.0));\nENDSEC;\nEND-ISO-10303-21;\n"
+    );
+    let err2 = import_step_solid(&nested_typed_step, &config).unwrap_err();
+    assert!(
+        matches!(err2, CadError::InvalidInput { .. }) && err2.to_string().contains("depth"),
+        "expected depth-limit InvalidInput error, got: {err2:?}"
+    );
+}
+
+#[test]
+fn brep_handles_micro_scale_1e_5_and_1e_6_solids() {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut micro = BrepConfig::load_from_crate_dir(&crate_dir).expect("load brep-kernel config");
+    micro.length_min_mm = 1e-7;
+    micro.radius_min_mm = 1e-7;
+    micro.length_tol_mm = 1e-9;
+
+    // 1e-5 mm offset extruded box (2D polygon area = 1e-10 <= legacy fixed 1e-9 threshold).
+    let s = 1e-5_f64;
+    let profile_1e5 = [[s, 2.0 * s], [2.0 * s, 2.0 * s], [2.0 * s, 3.0 * s], [s, 3.0 * s]];
+    let solid_1e5 =
+        Solid::extrude_profile_on_plane(SketchPlaneFrame::xy(), &profile_1e5, s, 1, 1, &micro)
+            .expect("1e-5 mm extruded solid must succeed");
+    let mp5 = solid_1e5.mass_properties().expect("1e-5 mass_properties");
+    assert!(
+        (mp5.volume_mm3 - 1e-15).abs() < 1e-22,
+        "1e-5 volume mismatch: {}",
+        mp5.volume_mm3
+    );
+    assert!(
+        (mp5.centroid_mm[0] - 1.5e-5).abs() < 1e-12
+            && (mp5.centroid_mm[1] - 2.5e-5).abs() < 1e-12
+            && (mp5.centroid_mm[2] - 0.5e-5).abs() < 1e-12,
+        "1e-5 centroid mismatch: {:?}",
+        mp5.centroid_mm
+    );
+
+    // 1e-6 mm cube has volume 1e-18, which previously collapsed centroid to [0,0,0].
+    let u = 1e-6_f64;
+    let profile_1e6 = [[2.0 * u, 3.0 * u], [3.0 * u, 3.0 * u], [3.0 * u, 4.0 * u], [2.0 * u, 4.0 * u]];
+    let solid_1e6 =
+        Solid::extrude_profile_on_plane(SketchPlaneFrame::xy(), &profile_1e6, u, 1, 2, &micro)
+            .expect("1e-6 mm extruded solid must succeed");
+    let mp6 = solid_1e6.mass_properties().expect("1e-6 mass_properties");
+    assert!(
+        (mp6.volume_mm3 - 1e-18).abs() < 1e-25,
+        "1e-6 volume mismatch: {}",
+        mp6.volume_mm3
+    );
+    assert!(
+        (mp6.centroid_mm[0] - 2.5e-6).abs() < 1e-13
+            && (mp6.centroid_mm[1] - 3.5e-6).abs() < 1e-13
+            && (mp6.centroid_mm[2] - 0.5e-6).abs() < 1e-13,
+        "1e-6 centroid collapsed or shifted: {:?}",
+        mp6.centroid_mm
+    );
+}

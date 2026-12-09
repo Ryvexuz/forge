@@ -763,3 +763,48 @@ fn gltf_refuses_malformed_structure() {
         );
     }
 }
+
+#[test]
+fn adversarial_glb_and_oversized_counts_fail_before_allocation() {
+    // Raw GLB header with huge claimed total/chunk lengths cannot trigger binary chunk pre-allocation.
+    let mut fake_glb = Vec::new();
+    fake_glb.extend_from_slice(b"glTF");
+    fake_glb.extend_from_slice(&2_u32.to_le_bytes());
+    fake_glb.extend_from_slice(&u32::MAX.to_le_bytes());
+    fake_glb.extend_from_slice(&(u32::MAX - 20).to_le_bytes());
+    fake_glb.extend_from_slice(b"JSON");
+    assert!(matches!(
+        import_gltf(&fake_glb, "mesh.bin", &[]),
+        Err(GltfError::Json(_) | GltfError::Utf8)
+    ));
+
+    let text = hierarchy_text();
+    let bin = hierarchy_bytes();
+
+    // Claimed buffer length exceeding actual `bin.len()` fails immediately with `BinLength`.
+    let huge_buf = edit(
+        &text,
+        &format!(r#""byteLength": {}"#, bin.len()),
+        r#""byteLength": 4294967295"#,
+    );
+    refuses(
+        &huge_buf,
+        &bin,
+        GltfError::BinLength {
+            declared: 4_294_967_295,
+            actual: bin.len(),
+        },
+    );
+
+    // Oversized `bufferViews[0].byteOffset + byteLength` fails with `OutOfRange`.
+    let oob_view = edit(
+        &text,
+        r#""byteOffset": 0, "byteLength": 36"#,
+        r#""byteOffset": 4294967290, "byteLength": 16"#,
+    );
+    refuses(&oob_view, &bin, GltfError::OutOfRange("bufferViews[0]".into()));
+
+    // Oversized `accessors[0].count` (4B vertices) rejected by checked byte-range math before `Vec::with_capacity`.
+    let huge_acc = edit(&text, r#""count": 3, "type": "VEC3""#, r#""count": 4294967295, "type": "VEC3""#);
+    refuses(&huge_acc, &bin, GltfError::OutOfRange("accessors[0]".into()));
+}

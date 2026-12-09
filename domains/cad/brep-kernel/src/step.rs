@@ -393,6 +393,17 @@ impl Parser {
     }
 
     fn parse_arg(&mut self) -> Result<StepArg, CadError> {
+        self.parse_arg_depth(0)
+    }
+
+    fn parse_arg_depth(&mut self, depth: usize) -> Result<StepArg, CadError> {
+        const MAX_ARG_DEPTH: usize = 64;
+        if depth >= MAX_ARG_DEPTH {
+            return Err(CadError::invalid_input(
+                "step.parser",
+                format!("STEP argument nesting depth exceeds limit ({MAX_ARG_DEPTH})"),
+            ));
+        }
         match self.next()? {
             Token::Ref(id) => Ok(StepArg::Ref(id)),
             Token::Str(s) => Ok(StepArg::Str(s)),
@@ -408,7 +419,7 @@ impl Parser {
                     return Ok(StepArg::List(items));
                 }
                 loop {
-                    items.push(self.parse_arg()?);
+                    items.push(self.parse_arg_depth(depth + 1)?);
                     match self.next()? {
                         Token::Comma => continue,
                         Token::RParen => break,
@@ -430,7 +441,7 @@ impl Parser {
                     ));
                 }
                 self.expect_token(Token::LParen)?;
-                let inner = self.parse_arg()?;
+                let inner = self.parse_arg_depth(depth + 1)?;
                 self.expect_token(Token::RParen)?;
                 Ok(StepArg::TypedValue(name, Box::new(inner)))
             }
@@ -637,18 +648,20 @@ fn parse_step_document(step_text: &str, config: &BrepConfig) -> Result<ParsedSte
 }
 
 fn collect_arg_refs(arg: &StepArg, out: &mut Vec<u64>) {
-    match arg {
-        StepArg::Ref(id) => out.push(*id),
-        StepArg::List(items) => {
-            for item in items {
-                collect_arg_refs(item, out);
+    let mut stack = vec![arg];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            StepArg::Ref(id) => out.push(*id),
+            StepArg::List(items) => {
+                for item in items {
+                    stack.push(item);
+                }
             }
+            StepArg::TypedValue(_type_name, inner) => {
+                stack.push(inner);
+            }
+            _ => {}
         }
-        StepArg::TypedValue(type_name, inner) => {
-            let _ = type_name;
-            collect_arg_refs(inner, out);
-        }
-        _ => {}
     }
 }
 

@@ -1062,7 +1062,10 @@ impl Solid {
         }
 
         let volume_mm3 = total_vol_sum / 3.0;
-        let centroid_mm = if volume_mm3.abs() > 1e-18 {
+        // Scale-invariant volume significance threshold against A^(3/2) avoids returning a zero
+        // centroid for valid micro-scale solids (e.g. 1e-6 mm cubes) while still guarding 0/0.
+        let vol_sig = (total_area.max(0.0).powf(1.5) * 1e-12).max(1e-300);
+        let centroid_mm = if volume_mm3.abs() > vol_sig {
             [
                 moment_sum[0] / (2.0 * volume_mm3),
                 moment_sum[1] / (2.0 * volume_mm3),
@@ -2497,7 +2500,8 @@ fn validate_simple_ccw_polygon(pts: &[[f64; 2]], config: &BrepConfig) -> Result<
         }
     }
     let area = signed_area_2d(pts);
-    if area <= 1e-9 {
+    let min_area = (config.length_min_mm * config.length_min_mm * 1e-3).clamp(1e-30, 1e-9);
+    if area <= min_area {
         return Err(CadError::invalid_input(
             "profile",
             format!("polygon must be strictly counter-clockwise with positive area, got {area}"),
@@ -2510,26 +2514,44 @@ fn segments_intersect_2d(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2])
     let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
         (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
     };
+    let edge_scale = ((a2[0] - a1[0]).hypot(a2[1] - a1[1]))
+        .max((b2[0] - b1[0]).hypot(b2[1] - b1[1]));
+    let coord_scale = a1[0]
+        .abs()
+        .max(a1[1].abs())
+        .max(a2[0].abs())
+        .max(a2[1].abs())
+        .max(b1[0].abs())
+        .max(b1[1].abs())
+        .max(b2[0].abs())
+        .max(b2[1].abs());
+    let len_tol = (edge_scale * 1e-12)
+        .max(coord_scale * 1e-14)
+        .max(1e-30);
+    let area_tol = (edge_scale * edge_scale * 1e-12)
+        .max(edge_scale * coord_scale * 1e-14)
+        .max(1e-60);
+
     let o1 = orient(a1, a2, b1);
     let o2 = orient(a1, a2, b2);
     let o3 = orient(b1, b2, a1);
     let o4 = orient(b1, b2, a2);
 
-    if (o1 > 1e-12 && o2 < -1e-12 || o1 < -1e-12 && o2 > 1e-12)
-        && (o3 > 1e-12 && o4 < -1e-12 || o3 < -1e-12 && o4 > 1e-12)
+    if (o1 > area_tol && o2 < -area_tol || o1 < -area_tol && o2 > area_tol)
+        && (o3 > area_tol && o4 < -area_tol || o3 < -area_tol && o4 > area_tol)
     {
         return true;
     }
     let on_seg = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> bool {
-        q[0] >= p[0].min(r[0]) - 1e-12
-            && q[0] <= p[0].max(r[0]) + 1e-12
-            && q[1] >= p[1].min(r[1]) - 1e-12
-            && q[1] <= p[1].max(r[1]) + 1e-12
+        q[0] >= p[0].min(r[0]) - len_tol
+            && q[0] <= p[0].max(r[0]) + len_tol
+            && q[1] >= p[1].min(r[1]) - len_tol
+            && q[1] <= p[1].max(r[1]) + len_tol
     };
-    (o1.abs() <= 1e-12 && on_seg(a1, b1, a2))
-        || (o2.abs() <= 1e-12 && on_seg(a1, b2, a2))
-        || (o3.abs() <= 1e-12 && on_seg(b1, a1, b2))
-        || (o4.abs() <= 1e-12 && on_seg(b1, a2, b2))
+    (o1.abs() <= area_tol && on_seg(a1, b1, a2))
+        || (o2.abs() <= area_tol && on_seg(a1, b2, a2))
+        || (o3.abs() <= area_tol && on_seg(b1, a1, b2))
+        || (o4.abs() <= area_tol && on_seg(b1, a2, b2))
 }
 
 fn point_in_polygon_2d(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
@@ -2554,7 +2576,8 @@ fn point_to_segment_dist_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let wx = p[0] - a[0];
     let wy = p[1] - a[1];
     let c2 = vx * vx + vy * vy;
-    if c2 <= 1e-24 {
+    let coord_eps = a[0].abs().max(a[1].abs()).max(b[0].abs()).max(b[1].abs()) * 1e-15;
+    if c2 <= (coord_eps * coord_eps).max(1e-300) {
         return (wx * wx + wy * wy).sqrt();
     }
     let t = ((wx * vx + wy * vy) / c2).clamp(0.0, 1.0);
@@ -2582,9 +2605,10 @@ fn loop_pure_circle_2d(
             match all_same_circle {
                 None => all_same_circle = Some((c2, *radius, span)),
                 Some((prev_c, prev_r, ref mut total_span)) => {
-                    if (c2[0] - prev_c[0]).abs() < 1e-9
-                        && (c2[1] - prev_c[1]).abs() < 1e-9
-                        && (*radius - prev_r).abs() < 1e-9
+                    let tol = ((*radius).max(prev_r) * 1e-9).max(1e-18);
+                    if (c2[0] - prev_c[0]).abs() < tol
+                        && (c2[1] - prev_c[1]).abs() < tol
+                        && (*radius - prev_r).abs() < tol
                     {
                         *total_span += span;
                     } else {

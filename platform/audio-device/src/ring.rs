@@ -5,11 +5,12 @@
 //! state plus an explicit active-callback reference count so no teardown drops shared buffers while
 //! a callback is in flight.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
+use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-/// Fixed-capacity SPSC ring for real-time audio callbacks (zero allocations after creation).
-pub struct SpscRing<T: Copy + Default> {
+struct SpscRingInner<T: Copy + Default> {
     slots: Box<[UnsafeCell<T>]>,
     mask_len: usize,
     head: AtomicUsize,
@@ -19,18 +20,10 @@ pub struct SpscRing<T: Copy + Default> {
     error_latched: AtomicBool,
 }
 
-// SAFETY: Single-producer writes only at `[head]`, single-consumer reads only at `[tail]`,
-// synchronized with Acquire/Release loads/stores on `head` and `tail`.
-unsafe impl<T: Copy + Default + Send> Send for SpscRing<T> {}
-// SAFETY: `head` is written only by consumer, `tail` only by producer; distinct cells accessed per index.
-unsafe impl<T: Copy + Default + Send> Sync for SpscRing<T> {}
-
-impl<T: Copy + Default> SpscRing<T> {
-    /// Allocates one fixed power-of-two capacity + 1 backing slot upfront (rounded up from `min_cap`).
-    #[must_use]
-    pub fn new(min_cap: usize) -> Self {
+impl<T: Copy + Default> SpscRingInner<T> {
+    fn new(min_cap: usize) -> Self {
         let cap = min_cap.max(2);
-        let total = cap + 1;
+        let total = cap.checked_add(1).expect("SpscRing capacity overflow");
         let vec: Vec<UnsafeCell<T>> = (0..total).map(|_| UnsafeCell::new(T::default())).collect();
         Self {
             slots: vec.into_boxed_slice(),
@@ -43,13 +36,11 @@ impl<T: Copy + Default> SpscRing<T> {
         }
     }
 
-    #[must_use]
-    pub fn capacity(&self) -> usize {
+    fn capacity(&self) -> usize {
         self.mask_len - 1
     }
 
-    #[must_use]
-    pub fn len(&self) -> usize {
+    fn len(&self) -> usize {
         let h = self.head.load(Ordering::Acquire);
         let t = self.tail.load(Ordering::Acquire);
         if t >= h {
@@ -59,14 +50,9 @@ impl<T: Copy + Default> SpscRing<T> {
         }
     }
 
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Enqueues up to `items.len()` elements without blocking or allocating; returns pushed count.
-    /// Increments overflow counter if the ring lacks room for the full slice.
-    pub fn push_slice(&self, items: &[T]) -> usize {
+    /// # Safety
+    /// Caller must be the sole concurrent producer (`tail` writer).
+    unsafe fn push_slice_unchecked(&self, items: &[T]) -> usize {
         let h = self.head.load(Ordering::Acquire);
         let t = self.tail.load(Ordering::Relaxed);
         let used = if t >= h { t - h } else { self.mask_len - (h - t) };
@@ -78,7 +64,7 @@ impl<T: Copy + Default> SpscRing<T> {
         }
         let mut idx = t;
         for &item in &items[..n] {
-            // SAFETY: Single producer owns slots between `tail` and `head - 1`; `idx < mask_len`.
+            // SAFETY: Sole producer writes only unconsumed slots `[tail .. head - 1)` before `tail` Release.
             unsafe { *self.slots[idx].get() = item };
             idx += 1;
             if idx == self.mask_len {
@@ -89,8 +75,9 @@ impl<T: Copy + Default> SpscRing<T> {
         n
     }
 
-    /// Dequeues up to `dst.len()` elements without blocking or allocating; returns popped count.
-    pub fn pop_slice(&self, dst: &mut [T]) -> usize {
+    /// # Safety
+    /// Caller must be the sole concurrent consumer (`head` writer).
+    unsafe fn pop_slice_unchecked(&self, dst: &mut [T]) -> usize {
         let t = self.tail.load(Ordering::Acquire);
         let h = self.head.load(Ordering::Relaxed);
         let avail = if t >= h { t - h } else { self.mask_len - (h - t) };
@@ -101,7 +88,7 @@ impl<T: Copy + Default> SpscRing<T> {
         }
         let mut idx = h;
         for out in &mut dst[..n] {
-            // SAFETY: Single consumer reads only committed slots published via Release on `tail`.
+            // SAFETY: Sole consumer reads only committed slots published via Release on `tail`.
             *out = unsafe { *self.slots[idx].get() };
             idx += 1;
             if idx == self.mask_len {
@@ -111,24 +98,209 @@ impl<T: Copy + Default> SpscRing<T> {
         self.head.store(idx, Ordering::Release);
         n
     }
+}
+
+/// Fixed-capacity SPSC ring for real-time audio callbacks (zero allocations after creation).
+///
+/// `SpscRing` is `Send` but intentionally `!Sync`, preventing unsound multi-producer or
+/// multi-consumer sharing via `&SpscRing`. Call [`SpscRing::into_split`] to move producer and
+/// consumer endpoints onto separate threads.
+///
+/// ```compile_fail
+/// use audio_device::ring::SpscRing;
+/// let ring = SpscRing::<f32>::new(16);
+/// std::thread::scope(|s| {
+///     s.spawn(|| { let _ = ring.push_slice(&[1.0]); });
+///     s.spawn(|| { let _ = ring.push_slice(&[2.0]); });
+/// });
+/// ```
+pub struct SpscRing<T: Copy + Default> {
+    inner: Arc<SpscRingInner<T>>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+// SAFETY: `SpscRing<T>` is `!Sync`, so an unsplit handle can only move uniquely between threads.
+unsafe impl<T: Copy + Default + Send> Send for SpscRing<T> {}
+
+/// Exclusive producer endpoint returned by [`SpscRing::into_split`]. Intentionally `!Sync` and `!Clone`.
+///
+/// ```compile_fail
+/// use audio_device::ring::SpscRing;
+/// let (mut tx, _rx) = SpscRing::<f32>::new(16).into_split();
+/// fn assert_sync<T: Sync>(_: &T) {}
+/// assert_sync(&tx);
+/// ```
+pub struct SpscProducer<T: Copy + Default> {
+    inner: Arc<SpscRingInner<T>>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+// SAFETY: Only one `SpscProducer` exists per ring; `&mut self` prevents concurrent producer calls
+// and `tail` Release pairs with `SpscConsumer` `tail` Acquire.
+unsafe impl<T: Copy + Default + Send> Send for SpscProducer<T> {}
+
+/// Exclusive consumer endpoint returned by [`SpscRing::into_split`]. Intentionally `!Sync` and `!Clone`.
+///
+/// ```compile_fail
+/// use audio_device::ring::SpscRing;
+/// let (_tx, mut rx) = SpscRing::<f32>::new(16).into_split();
+/// fn assert_sync<T: Sync>(_: &T) {}
+/// assert_sync(&rx);
+/// ```
+pub struct SpscConsumer<T: Copy + Default> {
+    inner: Arc<SpscRingInner<T>>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+// SAFETY: Only one `SpscConsumer` exists per ring; `&mut self` prevents concurrent consumer calls
+// and `head` Release pairs with `SpscProducer` `head` Acquire.
+unsafe impl<T: Copy + Default + Send> Send for SpscConsumer<T> {}
+
+impl<T: Copy + Default> SpscRing<T> {
+    /// Allocates one fixed capacity + 1 backing slot upfront (clamped to `min_cap.max(2)`).
+    #[must_use]
+    pub fn new(min_cap: usize) -> Self {
+        Self {
+            inner: Arc::new(SpscRingInner::new(min_cap)),
+            _not_sync: PhantomData,
+        }
+    }
+
+    /// Splits the ring into exclusive `!Sync` producer and consumer endpoints for cross-thread SPSC use.
+    #[must_use]
+    pub fn into_split(self) -> (SpscProducer<T>, SpscConsumer<T>) {
+        let inner = self.inner;
+        (
+            SpscProducer {
+                inner: Arc::clone(&inner),
+                _not_sync: PhantomData,
+            },
+            SpscConsumer {
+                inner,
+                _not_sync: PhantomData,
+            },
+        )
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Enqueues up to `items.len()` elements without blocking or allocating; returns pushed count.
+    /// Increments overflow counter if the ring lacks room for the full slice.
+    pub fn push_slice(&self, items: &[T]) -> usize {
+        // SAFETY: `SpscRing` is `!Sync` and unsplit, so no other thread can concurrently push or pop.
+        unsafe { self.inner.push_slice_unchecked(items) }
+    }
+
+    /// Dequeues up to `dst.len()` elements without blocking or allocating; returns popped count.
+    pub fn pop_slice(&self, dst: &mut [T]) -> usize {
+        // SAFETY: `SpscRing` is `!Sync` and unsplit, so no other thread can concurrently push or pop.
+        unsafe { self.inner.pop_slice_unchecked(dst) }
+    }
 
     #[must_use]
     pub fn overflows(&self) -> u64 {
-        self.overflows.load(Ordering::Relaxed)
+        self.inner.overflows.load(Ordering::Relaxed)
     }
 
     #[must_use]
     pub fn underflows(&self) -> u64 {
-        self.underflows.load(Ordering::Relaxed)
+        self.inner.underflows.load(Ordering::Relaxed)
     }
 
     pub fn latch_error(&self) {
-        self.error_latched.store(true, Ordering::Release);
+        self.inner.error_latched.store(true, Ordering::Release);
     }
 
     #[must_use]
     pub fn has_error(&self) -> bool {
-        self.error_latched.load(Ordering::Acquire)
+        self.inner.error_latched.load(Ordering::Acquire)
+    }
+}
+
+impl<T: Copy + Default> SpscProducer<T> {
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Enqueues up to `items.len()` elements without blocking or allocating; returns pushed count.
+    pub fn push_slice(&mut self, items: &[T]) -> usize {
+        // SAFETY: Sole `SpscProducer` taking `&mut self` guarantees exclusive `tail` ownership.
+        unsafe { self.inner.push_slice_unchecked(items) }
+    }
+
+    #[must_use]
+    pub fn overflows(&self) -> u64 {
+        self.inner.overflows.load(Ordering::Relaxed)
+    }
+
+    pub fn latch_error(&self) {
+        self.inner.error_latched.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn has_error(&self) -> bool {
+        self.inner.error_latched.load(Ordering::Acquire)
+    }
+}
+
+impl<T: Copy + Default> SpscConsumer<T> {
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Dequeues up to `dst.len()` elements without blocking or allocating; returns popped count.
+    pub fn pop_slice(&mut self, dst: &mut [T]) -> usize {
+        // SAFETY: Sole `SpscConsumer` taking `&mut self` guarantees exclusive `head` ownership.
+        unsafe { self.inner.pop_slice_unchecked(dst) }
+    }
+
+    #[must_use]
+    pub fn underflows(&self) -> u64 {
+        self.inner.underflows.load(Ordering::Relaxed)
+    }
+
+    pub fn latch_error(&self) {
+        self.inner.error_latched.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn has_error(&self) -> bool {
+        self.inner.error_latched.load(Ordering::Acquire)
     }
 }
 
@@ -155,27 +327,28 @@ impl StreamLifecycle {
         }
     }
 
-    /// Tries to enter a real-time callback slice; returns `false` if stopping or device was lost.
+    /// Tries to enter a real-time callback slice; returns `None` if stopping or device was lost.
     #[must_use]
     pub fn enter_callback(&self) -> Option<CallbackGuard<'_>> {
-        self.in_flight.fetch_add(1, Ordering::AcqRel);
-        if !self.running.load(Ordering::Acquire) || self.device_lost.load(Ordering::Acquire) {
-            self.in_flight.fetch_sub(1, Ordering::Release);
+        // SeqCst establishes total order with `shutdown_and_wait` / `signal_device_loss` (Dekker pattern).
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if !self.running.load(Ordering::SeqCst) || self.device_lost.load(Ordering::SeqCst) {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
         Some(CallbackGuard { owner: self })
     }
 
     pub fn signal_device_loss(&self) {
-        self.device_lost.store(true, Ordering::Release);
-        self.running.store(false, Ordering::Release);
+        self.device_lost.store(true, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
     }
 
     /// Signals stop and waits up to `grace` for active callback invocations to drain.
     pub fn shutdown_and_wait(&self, grace: std::time::Duration) -> bool {
-        self.running.store(false, Ordering::Release);
+        self.running.store(false, Ordering::SeqCst);
         let deadline = std::time::Instant::now() + grace;
-        while self.in_flight.load(Ordering::Acquire) > 0 {
+        while self.in_flight.load(Ordering::SeqCst) > 0 {
             if std::time::Instant::now() >= deadline {
                 return false;
             }
@@ -186,7 +359,7 @@ impl StreamLifecycle {
 
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
-        self.device_lost.load(Ordering::Acquire)
+        self.device_lost.load(Ordering::SeqCst)
     }
 }
 
@@ -196,6 +369,6 @@ pub struct CallbackGuard<'a> {
 
 impl Drop for CallbackGuard<'_> {
     fn drop(&mut self) {
-        self.owner.in_flight.fetch_sub(1, Ordering::Release);
+        self.owner.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
