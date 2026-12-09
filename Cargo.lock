@@ -301,7 +301,6 @@ name = "character-assets"
 version = "0.1.0"
 dependencies = [
  "mesh-kernel",
- "numerics",
  "rigging-tools",
  "scene",
  "sculpt",
