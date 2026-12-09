@@ -3,7 +3,8 @@ use std::time::Instant;
 
 use foundation::rng::Rng;
 use mediaio::denoise::{
-    AovBuffer, DenoiseError, DenoiseInput, ImageDenoiser, JointATrousConfig, JointATrousDenoiser,
+    AovBuffer, DenoiseError, DenoiseInput, DenoiserBackendKind, DenoiserCapabilities,
+    DenoiserSelector, DenoiserWorkload, ImageDenoiser, JointATrousConfig, JointATrousDenoiser,
     OIDN_VERIFIED_MANIFEST, OidnConfig, OidnDenoiser, OidnDevicePreference,
 };
 use mediaio::visual_eval::{EvalImage, evaluate};
@@ -303,4 +304,88 @@ fn denoise_oidn_missing_dir_and_manifest_invariants() {
     let d = JointATrousDenoiser::default();
     let bad = DenoiseInput::beauty_only(4, 4, &[0.0; 10]);
     assert!(matches!(d.denoise(&bad), Err(DenoiseError::InvalidInput(_))));
+}
+
+#[test]
+fn denoiser_selector_is_workload_and_hardware_aware() {
+    let unstaged = DenoiserSelector::new(DenoiserCapabilities::default());
+    let large_aov = DenoiserWorkload {
+        width: 1280,
+        height: 720,
+        frame_count: 1,
+        has_albedo: true,
+        has_normal: true,
+        has_temporal_history: false,
+        prefer_quality: true,
+    };
+    let d_unstaged = unstaged.select(large_aov);
+    assert_eq!(d_unstaged.backend, DenoiserBackendKind::JointATrous);
+
+    // Small preview & interactive temporal viewport prefer zero-cold-start JointATrous even when OIDN exists.
+    let full_hw = DenoiserSelector::new(DenoiserCapabilities {
+        oidn_staged: true,
+        oidn_cpu_supported: true,
+        oidn_cuda_supported: true,
+    });
+    let tiny = DenoiserWorkload {
+        width: 128,
+        height: 128,
+        frame_count: 1,
+        has_albedo: true,
+        has_normal: true,
+        has_temporal_history: false,
+        prefer_quality: false,
+    };
+    assert_eq!(full_hw.select(tiny).backend, DenoiserBackendKind::JointATrous);
+
+    let temporal_preview = DenoiserWorkload {
+        width: 320,
+        height: 180,
+        frame_count: 1,
+        has_albedo: true,
+        has_normal: true,
+        has_temporal_history: true,
+        prefer_quality: false,
+    };
+    assert_eq!(full_hw.select(temporal_preview).backend, DenoiserBackendKind::JointATrous);
+
+    // Large render or multi-frame batch selects OIDN CUDA when CUDA is available, else OIDN CPU.
+    assert_eq!(full_hw.select(large_aov).backend, DenoiserBackendKind::OidnCuda);
+
+    let cpu_only = DenoiserSelector::new(DenoiserCapabilities {
+        oidn_staged: true,
+        oidn_cpu_supported: true,
+        oidn_cuda_supported: false,
+    });
+    assert_eq!(cpu_only.select(large_aov).backend, DenoiserBackendKind::OidnCpu);
+
+    // Offline missing directory probes cleanly with zero panics and builds fallback JointATrousDenoiser.
+    let missing_probe = DenoiserSelector::probe_dir(Path::new("nonexistent_oidn_dir_12345"));
+    assert!(!missing_probe.capabilities().oidn_staged);
+    let scene = generate_scene(64, 48, 0xCAFE_BEEF);
+    let (dec, denoiser) = missing_probe.select_and_build(
+        DenoiserWorkload {
+            width: 64,
+            height: 48,
+            frame_count: 1,
+            has_albedo: true,
+            has_normal: true,
+            has_temporal_history: false,
+            prefer_quality: true,
+        },
+        OidnConfig::default(),
+    );
+    assert_eq!(dec.backend, DenoiserBackendKind::JointATrous);
+    let out = denoiser
+        .denoise(&DenoiseInput {
+            width: scene.width,
+            height: scene.height,
+            beauty_rgba32f: &scene.noisy_8spp,
+            albedo: Some(AovBuffer::rgb32f(&scene.albedo_rgb)),
+            normal: Some(AovBuffer::rgb32f(&scene.normal_rgb)),
+            temporal_variance: None,
+            prev_denoised_rgba32f: None,
+        })
+        .unwrap();
+    assert_eq!(out.rgba32f.len(), 64 * 48 * 4);
 }

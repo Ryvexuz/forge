@@ -72,6 +72,7 @@ VALID_LINKAGES = frozenset({
 
 OPTIONAL_NATIVE_DIR_KEYS = frozenset({
     "native_openusd_dir",
+    "native_oidn_dir",
 })
 
 BROADSWORD_NATIVE_DIR_KEYS = (
@@ -83,6 +84,7 @@ BROADSWORD_NATIVE_DIR_KEYS = (
     "native_proj_gdal_dir",
     "native_usd_fixtures_dir",
     "native_openusd_dir",
+    "native_oidn_dir",
 )
 
 RECEIPT_NAME = ".broadsword-native.json"
@@ -104,6 +106,7 @@ class ComponentSpec:
     sha256: str
     strip_prefix: str = ""
     include_paths: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = ()
     info_paths: tuple[str, ...] = ()
 
 
@@ -121,7 +124,9 @@ class PackageSpec:
     license_files: tuple[str, ...]
     required_paths: tuple[str, ...]
     include_paths: tuple[str, ...] = ()
+    exclude_paths: tuple[str, ...] = ()
     info_paths: tuple[str, ...] = ()
+    health_checks: tuple[tuple[str, ...], ...] = ()
     components: tuple[ComponentSpec, ...] = ()
     optional: bool = False
 
@@ -278,6 +283,33 @@ def _optional_path_filter(pkg_id: str, entry: dict) -> tuple[str, ...]:
     return _require_str_list(pkg_id, key, entry[key])
 
 
+def _optional_exclude_filter(pkg_id: str, entry: dict) -> tuple[str, ...]:
+    present = [k for k in ("exclude_paths", "exclude_globs") if k in entry]
+    if len(present) > 1:
+        raise NativeDepsError(
+            f"package {pkg_id!r}: specify at most one of exclude_paths, exclude_globs"
+        )
+    if not present:
+        return ()
+    key = present[0]
+    return _require_str_list(pkg_id, key, entry[key])
+
+
+def _optional_health_checks(pkg_id: str, entry: dict) -> tuple[tuple[str, ...], ...]:
+    if "health_checks" not in entry:
+        return ()
+    raw = entry["health_checks"]
+    if not isinstance(raw, list) or not raw:
+        raise NativeDepsError(f"package {pkg_id!r}: `health_checks` must be a non-empty list of command lists")
+    checks: list[tuple[str, ...]] = []
+    for idx, cmd in enumerate(raw):
+        if not isinstance(cmd, list) or not cmd or not all(isinstance(arg, str) and arg for arg in cmd):
+            raise NativeDepsError(f"package {pkg_id!r}: health_checks[{idx}] must be a non-empty list of strings")
+        exe_rel = validate_relative_path(f"package {pkg_id!r}:health_checks[{idx}][0]", cmd[0])
+        checks.append((exe_rel, *cmd[1:]))
+    return tuple(checks)
+
+
 def _optional_info_paths(pkg_id: str, entry: dict) -> tuple[str, ...]:
     if "info_paths" not in entry:
         return ()
@@ -313,6 +345,7 @@ def _parse_component(
         f"component {qualified!r}:strip_prefix", raw_comp.get("strip_prefix", ""), allow_empty=True
     )
     include_paths = _optional_path_filter(qualified, raw_comp)
+    exclude_paths = _optional_exclude_filter(qualified, raw_comp)
     info_paths = _optional_info_paths(qualified, raw_comp)
     return ComponentSpec(
         id=comp_id,
@@ -323,6 +356,7 @@ def _parse_component(
         sha256=sha256.lower(),
         strip_prefix=strip_prefix,
         include_paths=include_paths,
+        exclude_paths=exclude_paths,
         info_paths=info_paths,
     )
 
@@ -405,6 +439,7 @@ def verify_manifest(
 
         license_files = _require_str_list(pkg_id, "license_files", entry.get("license_files"))
         required_paths = _require_str_list(pkg_id, "required_paths", entry.get("required_paths"))
+        health_checks = _optional_health_checks(pkg_id, entry)
         optional = entry.get("optional", False)
         if not isinstance(optional, bool):
             raise NativeDepsError(f"package {pkg_id!r}: `optional` must be a boolean")
@@ -435,6 +470,7 @@ def verify_manifest(
             sha256 = _bundle_sha256(components)
             strip_prefix = ""
             include_paths: tuple[str, ...] = ()
+            exclude_paths = _optional_exclude_filter(pkg_id, entry)
             info_paths: tuple[str, ...] = ()
         else:
             url = entry.get("url", "")
@@ -447,6 +483,7 @@ def verify_manifest(
                 f"package {pkg_id!r}:strip_prefix", entry.get("strip_prefix", ""), allow_empty=True
             )
             include_paths = _optional_path_filter(pkg_id, entry)
+            exclude_paths = _optional_exclude_filter(pkg_id, entry)
             info_paths = _optional_info_paths(pkg_id, entry)
             components = ()
 
@@ -464,7 +501,9 @@ def verify_manifest(
                 license_files=license_files,
                 required_paths=required_paths,
                 include_paths=include_paths,
+                exclude_paths=exclude_paths,
                 info_paths=info_paths,
+                health_checks=health_checks,
                 components=components,
                 optional=optional,
             )
@@ -521,6 +560,32 @@ def _matches_patterns(rel_path: str, patterns: tuple[str, ...]) -> bool:
     return any(fnmatch.fnmatchcase(rel_path, pat) for pat in patterns)
 
 
+def _matches_exclude(rel_path: str, exclude_paths: tuple[str, ...]) -> bool:
+    if not exclude_paths:
+        return False
+    for pat in exclude_paths:
+        if fnmatch.fnmatchcase(rel_path, pat):
+            return True
+        # Treat exact dir prefix (`busybox`) or glob (`busybox/*`) uniformly for directory entries too.
+        trimmed = pat.rstrip("/")
+        if trimmed.endswith("/*"):
+            prefix = trimmed[:-2]
+            if rel_path == prefix or rel_path.startswith(f"{prefix}/"):
+                return True
+        elif "/" not in trimmed and "*" not in trimmed and "?" not in trimmed:
+            if rel_path == trimmed or rel_path.startswith(f"{trimmed}/"):
+                return True
+    return False
+
+
+def _should_extract(
+    rel_path: str,
+    include_paths: tuple[str, ...],
+    exclude_paths: tuple[str, ...],
+) -> bool:
+    return _matches_patterns(rel_path, include_paths) and not _matches_exclude(rel_path, exclude_paths)
+
+
 def _find_tar_bin() -> str:
     if os.name == "nt":
         win_tar = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
@@ -566,6 +631,7 @@ def _extract_zip(
     dest_dir: Path,
     strip_prefix: str,
     include_paths: tuple[str, ...] = (),
+    exclude_paths: tuple[str, ...] = (),
 ) -> None:
     matched_any = False
     with zipfile.ZipFile(archive, "r") as zf:
@@ -575,13 +641,13 @@ def _extract_zip(
                 raise NativeDepsError(f"archive symlink {info.filename!r} is forbidden")
             if info.is_dir():
                 rel = _strip_archive_member(info.filename, strip_prefix, allow_skip_prefix=bool(include_paths))
-                if rel and not include_paths:
+                if rel and not include_paths and not _matches_exclude(rel, exclude_paths):
                     (dest_dir / rel).mkdir(parents=True, exist_ok=True)
                 continue
             rel = _strip_archive_member(info.filename, strip_prefix, allow_skip_prefix=bool(include_paths))
             if not rel:
                 continue
-            if not _matches_patterns(rel, include_paths):
+            if not _should_extract(rel, include_paths, exclude_paths):
                 continue
             matched_any = True
             target = (dest_dir / rel).resolve()
@@ -599,6 +665,7 @@ def _extract_tar(
     dest_dir: Path,
     strip_prefix: str,
     include_paths: tuple[str, ...] = (),
+    exclude_paths: tuple[str, ...] = (),
 ) -> None:
     matched_any = False
     with tarfile.open(archive, "r:*") as tf:
@@ -608,7 +675,7 @@ def _extract_tar(
             rel = _strip_archive_member(member.name, strip_prefix, allow_skip_prefix=bool(include_paths))
             if not rel:
                 continue
-            if not _matches_patterns(rel, include_paths):
+            if not _should_extract(rel, include_paths, exclude_paths):
                 continue
             target = (dest_dir / rel).resolve()
             if not target.is_relative_to(dest_dir.resolve()):
@@ -633,6 +700,7 @@ def _inspect_and_extract_cli_tar(
     dest_dir: Path,
     strip_prefix: str,
     include_paths: tuple[str, ...] = (),
+    exclude_paths: tuple[str, ...] = (),
     *,
     zstd: bool = False,
     fmt_label: str = "tar",
@@ -663,6 +731,7 @@ def _inspect_and_extract_cli_tar(
                 dest_dir,
                 strip_prefix,
                 include_paths,
+                exclude_paths,
                 zstd=False,
                 fmt_label=fmt_label,
             )
@@ -713,7 +782,7 @@ def _inspect_and_extract_cli_tar(
         rel = _strip_archive_member(name, strip_prefix, allow_skip_prefix=bool(include_paths))
         if not rel or name.endswith("/"):
             continue
-        if _matches_patterns(rel, include_paths):
+        if _should_extract(rel, include_paths, exclude_paths):
             selected_raw.append(name)
 
     if include_paths and not selected_raw:
@@ -722,7 +791,7 @@ def _inspect_and_extract_cli_tar(
         )
 
     dest_resolved = dest_dir.resolve()
-    if not strip_prefix and not include_paths:
+    if not strip_prefix and not include_paths and not exclude_paths:
         res = subprocess.run(
             [tar_bin, *zstd_flags, "-xf", str(archive), "-C", str(dest_dir)],
             capture_output=True,
@@ -760,7 +829,7 @@ def _inspect_and_extract_cli_tar(
                     raise NativeDepsError(f"extracted symlink {src!r} is forbidden")
                 rel_raw = src.relative_to(tmp_ext).as_posix()
                 rel = _strip_archive_member(rel_raw, strip_prefix, allow_skip_prefix=bool(include_paths))
-                if not rel or not _matches_patterns(rel, include_paths):
+                if not rel or not _should_extract(rel, include_paths, exclude_paths):
                     continue
                 target = (dest_dir / rel).resolve()
                 if not target.is_relative_to(dest_resolved):
@@ -821,6 +890,7 @@ def _extract_conda(
     dest_dir: Path,
     strip_prefix: str,
     include_paths: tuple[str, ...] = (),
+    exclude_paths: tuple[str, ...] = (),
     info_paths: tuple[str, ...] = (),
     comp_id: str = "pkg",
 ) -> None:
@@ -855,6 +925,7 @@ def _extract_conda(
                     dest_dir,
                     strip_prefix,
                     include_paths=include_paths,
+                    exclude_paths=exclude_paths,
                     zstd=True,
                     fmt_label="conda-pkg",
                 )
@@ -871,24 +942,25 @@ def extract_archive(
     dest_dir: Path,
     strip_prefix: str,
     include_paths: tuple[str, ...] = (),
+    exclude_paths: tuple[str, ...] = (),
     *,
     info_paths: tuple[str, ...] = (),
     comp_id: str = "pkg",
 ) -> None:
     name = archive.name.lower()
     if name.endswith(".zip"):
-        _extract_zip(archive, dest_dir, strip_prefix, include_paths)
+        _extract_zip(archive, dest_dir, strip_prefix, include_paths, exclude_paths)
     elif name.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar")):
-        _extract_tar(archive, dest_dir, strip_prefix, include_paths)
+        _extract_tar(archive, dest_dir, strip_prefix, include_paths, exclude_paths)
     elif name.endswith((".tar.zst", ".tzst")):
         _inspect_and_extract_cli_tar(
-            archive, dest_dir, strip_prefix, include_paths, zstd=True, fmt_label="tar.zst"
+            archive, dest_dir, strip_prefix, include_paths, exclude_paths, zstd=True, fmt_label="tar.zst"
         )
     elif name.endswith(".conda"):
-        _extract_conda(archive, dest_dir, strip_prefix, include_paths, info_paths, comp_id)
+        _extract_conda(archive, dest_dir, strip_prefix, include_paths, exclude_paths, info_paths, comp_id)
     elif name.endswith(".7z"):
         _inspect_and_extract_cli_tar(
-            archive, dest_dir, strip_prefix, include_paths, zstd=False, fmt_label="7z"
+            archive, dest_dir, strip_prefix, include_paths, exclude_paths, zstd=False, fmt_label="7z"
         )
     else:
         raise NativeDepsError(f"unsupported archive format for {archive.name!r}")
@@ -944,8 +1016,18 @@ def _download_and_verify(url: str, expected_sha256: str, scratch_dir: Path) -> P
         raise
 
 
+_GPL_FORBIDDEN_SENTINELS = (
+    "busybox/LICENSE.txt",
+    "busybox/bin/busybox.exe",
+    "share/make/COPYING.txt",
+    "share/gendef/COPYING.txt",
+    "bin/mingw32-make.exe",
+    "bin/gendef.exe",
+)
+
+
 def verify_staged_tree(pkg_dir: Path, pkg: PackageSpec) -> list[str]:
-    """Return list of missing or empty required_paths / license_files under `pkg_dir`."""
+    """Return list of missing/empty required paths, license files, or forbidden excluded/GPL files."""
     missing: list[str] = []
     if not pkg_dir.is_dir():
         return ["<dir missing>"]
@@ -953,6 +1035,22 @@ def verify_staged_tree(pkg_dir: Path, pkg: PackageSpec) -> list[str]:
         p = pkg_dir / rel
         if not p.is_file() or p.stat().st_size == 0:
             missing.append(rel)
+    for sentinel in _GPL_FORBIDDEN_SENTINELS:
+        if (pkg_dir / sentinel).exists():
+            missing.append(f"forbidden GPL path present: {sentinel}")
+    if pkg.exclude_paths:
+        for root_dir, dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+            rel_dir = Path(root_dir).relative_to(pkg_dir)
+            if rel_dir != Path("."):
+                rel_dir_posix = rel_dir.as_posix()
+                if _matches_exclude(rel_dir_posix, pkg.exclude_paths):
+                    missing.append(f"forbidden excluded dir present: {rel_dir_posix}")
+                    dirnames[:] = []
+                    continue
+            for fname in filenames:
+                rel_file = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+                if _matches_exclude(rel_file, pkg.exclude_paths):
+                    missing.append(f"forbidden excluded path present: {rel_file}")
     return missing
 
 
@@ -970,6 +1068,24 @@ def _receipt_components(pkg: PackageSpec) -> list[dict[str, str]]:
     ]
 
 
+def _build_receipt(pkg: PackageSpec) -> dict[str, object]:
+    receipt: dict[str, object] = {
+        "id": pkg.id,
+        "version": pkg.version,
+        "license": pkg.license,
+        "linkage": pkg.linkage,
+        "sha256": pkg.sha256,
+        "rel_dir": pkg.rel_dir,
+    }
+    if pkg.exclude_paths:
+        receipt["exclude_paths"] = list(pkg.exclude_paths)
+    if pkg.components:
+        receipt["components"] = _receipt_components(pkg)
+    else:
+        receipt["url"] = pkg.url
+    return receipt
+
+
 def _receipt_matches(pkg_dir: Path, pkg: PackageSpec) -> bool:
     receipt_path = pkg_dir / RECEIPT_NAME
     if not receipt_path.is_file():
@@ -985,9 +1101,123 @@ def _receipt_matches(pkg_dir: Path, pkg: PackageSpec) -> bool:
         and receipt.get("linkage") == pkg.linkage
     ):
         return False
+    recorded_excludes = receipt.get("exclude_paths") or []
+    if list(pkg.exclude_paths) != list(recorded_excludes):
+        return False
     if pkg.components:
         return receipt.get("components") == _receipt_components(pkg) and receipt.get("sha256") == pkg.sha256
     return receipt.get("sha256") == pkg.sha256 and not receipt.get("components")
+
+
+def _cleanup_abandoned_staging(staging_parent: Path, pkg_id: str) -> None:
+    for entry in staging_parent.iterdir():
+        if entry.is_dir() and entry.name.startswith(f".staging-{pkg_id}-"):
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def _find_rollback_backups(staging_parent: Path, pkg_id: str) -> list[Path]:
+    if not staging_parent.is_dir():
+        return []
+    return sorted(
+        (
+            entry
+            for entry in staging_parent.iterdir()
+            if entry.is_dir() and entry.name.startswith(f".rollback-{pkg_id}-")
+        ),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+
+
+def recover_interrupted_install(target_dir: Path, pkg_id: str) -> bool:
+    """Restore an abandoned `.rollback-<id>-*` backup if `target_dir` was lost mid-swap."""
+    staging_parent = target_dir.parent
+    if not staging_parent.is_dir():
+        return False
+    _cleanup_abandoned_staging(staging_parent, pkg_id)
+    backups = _find_rollback_backups(staging_parent, pkg_id)
+    if target_dir.exists():
+        for b in backups:
+            shutil.rmtree(b, ignore_errors=True)
+        return False
+    for b in backups:
+        os.replace(b, target_dir)
+        for stale in backups[1:]:
+            shutil.rmtree(stale, ignore_errors=True)
+        return True
+    return False
+
+
+def _run_pkg_health_checks(staging_dir: Path, pkg: PackageSpec) -> None:
+    if not pkg.health_checks:
+        return
+    env = os.environ.copy()
+    bin_dir = staging_dir / "bin"
+    if bin_dir.is_dir():
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    for cmd_tuple in pkg.health_checks:
+        exe = (staging_dir / cmd_tuple[0]).resolve()
+        if not exe.is_relative_to(staging_dir.resolve()) or not exe.is_file():
+            raise NativeDepsError(
+                f"package {pkg.id!r}: health check executable missing in staged tree: {cmd_tuple[0]}"
+            )
+        res = subprocess.run(
+            [str(exe), *cmd_tuple[1:]],
+            cwd=str(staging_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise NativeDepsError(
+                f"package {pkg.id!r}: staged health check `{cmd_tuple[0]}` failed (exit {res.returncode}): {detail}"
+            )
+
+
+def _atomic_swap_with_rollback(
+    staging_dir: Path,
+    target_dir: Path,
+    pkg: PackageSpec,
+    *,
+    health_check=None,
+) -> None:
+    """Validate `staging_dir`, run health checks, and atomically swap over `target_dir` with rollback backup."""
+    missing = verify_staged_tree(staging_dir, pkg)
+    if missing:
+        raise NativeDepsError(
+            f"package {pkg.id!r}: staged tree missing required/license files or has forbidden paths: {missing}"
+        )
+    _run_pkg_health_checks(staging_dir, pkg)
+    if health_check is not None:
+        health_check(staging_dir)
+
+    receipt = _build_receipt(pkg)
+    (staging_dir / RECEIPT_NAME).write_text(
+        json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+    )
+
+    backup_dir: Path | None = None
+    if target_dir.exists():
+        backup_dir = target_dir.parent / f".rollback-{pkg.id}-{os.getpid()}"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        os.replace(target_dir, backup_dir)
+    try:
+        os.replace(staging_dir, target_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            try:
+                os.replace(backup_dir, target_dir)
+            except OSError:
+                pass
+        raise
+    if backup_dir is not None and backup_dir.exists():
+        shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def fetch_package(
@@ -995,9 +1225,11 @@ def fetch_package(
     pkg: PackageSpec,
     *,
     force: bool = False,
+    health_check=None,
 ) -> str:
     """Fetch, verify, and stage `pkg` into `<root>/<pkg.rel_dir>`. Returns status summary."""
     target_dir = manifest.root / pkg.rel_dir
+    recover_interrupted_install(target_dir, pkg.id)
     if not force and target_dir.is_dir():
         if _receipt_matches(target_dir, pkg) and not verify_staged_tree(target_dir, pkg):
             return f"{pkg.id}: cached ({pkg.version})"
@@ -1013,11 +1245,13 @@ def fetch_package(
             for comp in pkg.components:
                 archive_path = _download_and_verify(comp.url, comp.sha256, scratch_dir)
                 try:
+                    comp_excludes = tuple(dict.fromkeys([*pkg.exclude_paths, *comp.exclude_paths]))
                     extract_archive(
                         archive_path,
                         staging_dir,
                         comp.strip_prefix,
                         comp.include_paths,
+                        comp_excludes,
                         info_paths=comp.info_paths,
                         comp_id=comp.id,
                     )
@@ -1031,39 +1265,61 @@ def fetch_package(
                     staging_dir,
                     pkg.strip_prefix,
                     pkg.include_paths,
+                    pkg.exclude_paths,
                     info_paths=pkg.info_paths,
                     comp_id=pkg.id,
                 )
             finally:
                 archive_path.unlink(missing_ok=True)
 
-        missing = verify_staged_tree(staging_dir, pkg)
-        if missing:
-            raise NativeDepsError(
-                f"package {pkg.id!r}: staged tree missing required/license files: {missing}"
-            )
-        receipt: dict[str, object] = {
-            "id": pkg.id,
-            "version": pkg.version,
-            "license": pkg.license,
-            "linkage": pkg.linkage,
-            "sha256": pkg.sha256,
-            "rel_dir": pkg.rel_dir,
-        }
-        if pkg.components:
-            receipt["components"] = _receipt_components(pkg)
-        else:
-            receipt["url"] = pkg.url
-
-        (staging_dir / RECEIPT_NAME).write_text(
-            json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
-        )
-        if target_dir.exists():
-            shutil.rmtree(target_dir)
-        os.replace(staging_dir, target_dir)
+        _atomic_swap_with_rollback(staging_dir, target_dir, pkg, health_check=health_check)
         if pkg.components:
             return f"{pkg.id}: staged ({pkg.version}, {len(pkg.components)} components)"
         return f"{pkg.id}: staged ({pkg.version})"
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+
+def sanitize_staged_package(
+    manifest: ManifestData,
+    pkg: PackageSpec,
+    *,
+    health_check=None,
+) -> str:
+    """Clean excluded files from an already-staged package inside a temp dir, check health, and atomic-swap."""
+    target_dir = manifest.root / pkg.rel_dir
+    recover_interrupted_install(target_dir, pkg.id)
+    if not target_dir.is_dir():
+        raise NativeDepsError(f"package {pkg.id!r}: cannot sanitize missing directory {target_dir}")
+    if _receipt_matches(target_dir, pkg) and not verify_staged_tree(target_dir, pkg):
+        _run_pkg_health_checks(target_dir, pkg)
+        return f"{pkg.id}: clean ({pkg.version})"
+
+    staging_parent = target_dir.parent
+    staging_dir = Path(
+        tempfile.mkdtemp(prefix=f".staging-{pkg.id}-", dir=str(staging_parent))
+    )
+    removed = 0
+    try:
+        for root_dir, _, filenames in os.walk(target_dir, followlinks=False):
+            src_root = Path(root_dir)
+            rel_dir = src_root.relative_to(target_dir)
+            for fname in filenames:
+                src = src_root / fname
+                if src.is_symlink():
+                    raise NativeDepsError(f"staged symlink {src!r} is forbidden")
+                rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
+                if rel == RECEIPT_NAME:
+                    continue
+                if _matches_exclude(rel, pkg.exclude_paths) or rel in _GPL_FORBIDDEN_SENTINELS:
+                    removed += 1
+                    continue
+                dst = staging_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        _atomic_swap_with_rollback(staging_dir, target_dir, pkg, health_check=health_check)
+        return f"{pkg.id}: sanitized ({removed} excluded file(s) removed)"
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
@@ -1088,7 +1344,10 @@ def package_status(manifest: ManifestData) -> list[dict[str, object]]:
         pkg_dir = manifest.root / pkg.rel_dir
         missing = verify_staged_tree(pkg_dir, pkg)
         if not pkg_dir.is_dir():
-            state = "missing"
+            if _find_rollback_backups(pkg_dir.parent, pkg.id):
+                state = "interrupted (rollback backup present)"
+            else:
+                state = "missing"
         elif missing:
             state = f"incomplete ({len(missing)} missing)"
         elif not _receipt_matches(pkg_dir, pkg):
@@ -1136,6 +1395,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Exit non-zero unless all required packages (and any staged optional packages) are valid",
     )
 
+    p_sanitize = sub.add_parser(
+        "sanitize",
+        help="Re-stage existing package(s) without excluded/GPL files via health check + rollback swap",
+    )
+    p_sanitize.add_argument("target", help="Package id or `all`")
+
     args = parser.parse_args(argv)
     try:
         manifest = verify_manifest(root=args.root, manifest_rel=args.manifest)
@@ -1161,6 +1426,18 @@ def main(argv: list[str] | None = None) -> int:
                     raise NativeDepsError(f"unknown package {args.target!r}; known: {known}")
             for pkg in selected:
                 print(fetch_package(manifest, pkg, force=args.force))
+            return 0
+
+        if args.cmd == "sanitize":
+            if args.target == "all":
+                selected = [p for p in manifest.packages if (manifest.root / p.rel_dir).is_dir()]
+            else:
+                selected = [p for p in manifest.packages if p.id == args.target]
+                if not selected:
+                    known = ", ".join(p.id for p in manifest.packages)
+                    raise NativeDepsError(f"unknown package {args.target!r}; known: {known}")
+            for pkg in selected:
+                print(sanitize_staged_package(manifest, pkg))
             return 0
 
         if args.cmd == "status":
