@@ -543,11 +543,16 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "asset-db",
+ "editor-shell",
+ "foundation",
  "gpu",
  "live-link",
  "nodegraph",
  "studio-shell",
+ "text",
  "timeline",
+ "vector2d",
+ "window-input",
 ]
 
 [[package]]
@@ -1833,6 +1838,9 @@ version = "0.1.0"
 [[package]]
 name = "nodegraph"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "nom"
@@ -2955,6 +2963,9 @@ dependencies = [
 [[package]]
 name = "timeline"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "tokio"
