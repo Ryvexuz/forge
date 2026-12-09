@@ -4,6 +4,7 @@
 use std::time::Instant;
 
 use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
+use editor_shell::viewport_state::{TransformGizmoMode, ViewportInspectorState, ViewportQualityMode};
 use gpu::visbuffer::GpuDagCutStats;
 use live_link::level::{LevelEntity, LevelEntityKind};
 use studio_shell::{StudioId, StudioInteractiveState, StudioMode, StudioPreset, WorkflowOutcome};
@@ -506,6 +507,7 @@ pub struct ViewportRenderState<'a> {
     pub last_refit_us: f64,
     pub camera_zoom: f32,
     pub camera_dist: f32,
+    pub viewport_inspector: Option<&'a ViewportInspectorState>,
     pub dag: &'a ClusterDag,
     pub gi_grid: &'a VoxelGiGrid,
     pub cut: &'a CutSelection,
@@ -1006,7 +1008,23 @@ fn render_3d_viewport(
         &format!("3D VIEWPORT // {}", state.preset.title.to_ascii_uppercase()),
         accent,
     );
-    let hdr_right = if state.adaptive_enabled {
+    let hdr_right = if let Some(insp) = state.viewport_inspector
+        && insp.quality_mode == ViewportQualityMode::PathTraced
+    {
+        format!(
+            "PATHTRACED [{}] | {} | {} | SPP {}/{} | EV {:+.1}",
+            insp.accum.active_rt_backend,
+            insp.aov_mode.label(),
+            if insp.lighting.aces_ocio_enabled {
+                "ACES2.0"
+            } else {
+                "FILMIC"
+            },
+            insp.accum.accumulated_spp,
+            insp.accum.target_spp,
+            insp.lighting.exposure_ev
+        )
+    } else if state.adaptive_enabled {
         format!(
             "{} | SCULPT:{} | VIZ:{} | ZOOM {:.2}x",
             if state.use_gpu_visbuffer {
@@ -1336,11 +1354,37 @@ fn render_adaptive_viewport(
 
     let t_ui = Instant::now();
     render_entity_overlays(fb, state, clip);
+    if let Some(insp) = state.viewport_inspector
+        && insp.quality_mode == ViewportQualityMode::PathTraced
+    {
+        render_transform_gizmo_overlay(fb, state, insp, clip);
+    }
 
     // Compact live Adaptive Cut HUD pill inside bottom-left of 3D viewport
     let hud_x = clip.x0 + 10;
     let hud_y = clip.y1 - 28;
-    let hud_text = if let Some(ref pie) = state.playtest_overlay {
+    let hud_text = if let Some(insp) = state.viewport_inspector
+        && insp.quality_mode == ViewportQualityMode::PathTraced
+    {
+        let sel_str = if let Some(ref tr) = insp.selected_transform {
+            format!(
+                "SEL:{}({:.2},{:.2},{:.2})",
+                tr.name, tr.translation[0], tr.translation[1], tr.translation[2]
+            )
+        } else {
+            "SEL:NONE".to_string()
+        };
+        format!(
+            "{} | GIZMO:{} | {} | {:.1}ms ({:.1}Mr/s) | WATCH:{} | JOBS:{}",
+            insp.accum.active_rt_backend,
+            insp.gizmo_mode.label(),
+            sel_str,
+            insp.accum.last_pass_ms,
+            insp.accum.last_mrays_per_sec,
+            insp.watcher.reload_count,
+            insp.background_jobs.len()
+        )
+    } else if let Some(ref pie) = state.playtest_overlay {
         format!(
             "PIE PLAYTEST {}/{} | MOVE:WASD/X | P:EXIT | {} | TRIS {}/{}",
             pie.collected,
@@ -1466,6 +1510,47 @@ fn render_entity_overlays(
                 );
             }
         }
+    }
+}
+
+fn render_transform_gizmo_overlay(
+    fb: &mut StudioFramebuffer,
+    state: &ViewportRenderState<'_>,
+    insp: &ViewportInspectorState,
+    clip: ClipRect,
+) {
+    let Some(ref tr) = insp.selected_transform else {
+        return;
+    };
+    let cam = CamBasis::from_camera(state.camera_view, clip);
+    let origin = tr.translation;
+    let Some(p0) = cam.project(origin) else {
+        return;
+    };
+    let axis_len = 0.65_f32;
+    let axes = [
+        ([origin[0] + axis_len, origin[1], origin[2]], rgb(245, 76, 76), "X"),
+        ([origin[0], origin[1] + axis_len, origin[2]], rgb(88, 232, 118), "Y"),
+        ([origin[0], origin[1], origin[2] + axis_len], rgb(82, 168, 250), "Z"),
+    ];
+    for (tip, col, lbl) in axes {
+        if let Some(p1) = cam.project(tip) {
+            fb.draw_line_clipped(p0.0 as i32, p0.1 as i32, p1.0 as i32, p1.1 as i32, col, clip);
+            let tx = (p1.0 as i32 + 4).clamp(clip.x0, clip.x1 - 16);
+            let ty = (p1.1 as i32 - 5).clamp(clip.y0, clip.y1 - 12);
+            fb.draw_text(tx, ty, 1, lbl, col);
+        }
+    }
+    let cx = p0.0 as i32;
+    let cy = p0.1 as i32;
+    if cx >= clip.x0 + 6 && cx < clip.x1 - 6 && cy >= clip.y0 + 6 && cy < clip.y1 - 6 {
+        let mode_col = match insp.gizmo_mode {
+            TransformGizmoMode::Select => rgb(230, 236, 248),
+            TransformGizmoMode::Translate => rgb(250, 214, 88),
+            TransformGizmoMode::Rotate => rgb(120, 224, 250),
+            TransformGizmoMode::Scale => rgb(244, 134, 212),
+        };
+        fb.fill_rect(cx - 3, cy - 3, 7, 7, mode_col);
     }
 }
 

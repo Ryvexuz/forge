@@ -1,0 +1,1122 @@
+//! Wave 3 Interactive GPU Viewport Engine (`platform/gpu` + `platform/color` + `core/asset-db`).
+//!
+//! Wires together:
+//! - `gpu::compute_rt::GpuPathTracer` (`HardwareRayQuery` on RTX 4050 Vulkan, `ComputeBvh` fallback on DX12 WARP)
+//! - `gpu::ray_query::RayQueryService` (`batch_closest_hit` click picking + dynamic `update_tlas_instances` refit)
+//! - `color::ocio_lut::SharedAcesDisplayContext` (baked 33^3 OCIO ACES 2.0 `GpuLut3D` cached in `DerivedCache`)
+//! - `asset_db::{AssetDb, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord}` (live reload + persistence)
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use asset_db::{
+    AssetDb, AssetKind, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord,
+    WatchChangeKind, sha256_hex,
+};
+use color::ocio::WorkingSpace;
+use color::ocio_lut::{LutDomain, SharedAcesDisplayContext};
+use editor_shell::viewport_state::{
+    InteractiveObjectTransform, OrbitCameraState, ViewportAovMode, ViewportInspectorState,
+    ViewportMaterialEdit, ViewportQualityMode,
+};
+use gpu::compute_rt::GpuPathTracer;
+use gpu::ray_query::{RayQueryInput, RayQueryInstance, RayQueryService};
+use gpu::rt_types::{
+    GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas,
+    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID, MAT_EMISSIVE,
+    RayTracingBackend, RtCamera, RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderParams,
+    RtScene, RtToneMapMode,
+};
+
+const ACES_LUT_SIZE: u32 = 33;
+const ACES_LUT_SOURCE_TAG: &[u8] = b"OCIO_BUILTIN_V5_ACES20_SDR_REC709_V1";
+const ACES_LUT_PARAMS_TAG: &[u8] = b"size=33;domain=log2shaper(1/256,16.0);srgb=1";
+
+/// One selectable, transformable mesh object in the interactive live viewport.
+#[derive(Debug, Clone)]
+pub struct LiveSceneObject {
+    pub transform: InteractiveObjectTransform,
+    pub mesh_id: u32,
+    pub local_tris: Vec<GpuRtTriangle>,
+    pub local_bounds_min: [f32; 3],
+    pub local_bounds_max: [f32; 3],
+}
+
+/// Persistent `AssetWatcher` + `DerivedCache` + `AssetDb` manager for the studio viewport.
+pub struct StudioAssetSync {
+    pub root: PathBuf,
+    pub db_dir: PathBuf,
+    pub db: AssetDb,
+    pub watcher: AssetWatcher,
+    pub derived_cache: DerivedCache,
+}
+
+impl StudioAssetSync {
+    pub fn open(watch_root: &Path, cache_root: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(watch_root)
+            .map_err(|e| format!("create watch root {}: {e}", watch_root.display()))?;
+        std::fs::create_dir_all(cache_root)
+            .map_err(|e| format!("create cache root {}: {e}", cache_root.display()))?;
+
+        let db_dir = cache_root.join("asset_db");
+        let db = if db_dir.join("manifest.txt").is_file() {
+            AssetDb::load_from_dir(&db_dir).unwrap_or_else(|_| AssetDb::new())
+        } else {
+            AssetDb::new()
+        };
+        let derived_cache = DerivedCache::open(cache_root.join("derived_cache"))
+            .map_err(|e| format!("open DerivedCache failed: {e}"))?;
+        let mut watcher = AssetWatcher::new(watch_root);
+        watcher.set_uri_prefix("studio://watched");
+
+        Ok(Self {
+            root: watch_root.to_path_buf(),
+            db_dir,
+            db,
+            watcher,
+            derived_cache,
+        })
+    }
+
+    /// Polls the watched directory for modified/created/deleted assets and updates `AssetDb` + `DerivedCache`.
+    pub fn poll_changes(
+        &mut self,
+        inspector: &mut ViewportInspectorState,
+    ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
+        let change_set = self
+            .watcher
+            .poll(&mut self.db)
+            .map_err(|e| format!("AssetWatcher poll failed: {e}"))?;
+
+        inspector.watcher.enabled = true;
+        inspector.watcher.watched_root = self.root.display().to_string();
+        inspector.watcher.tracked_files = self.watcher.tracked_count();
+        inspector.watcher.poll_count += 1;
+
+        let mut reloaded = Vec::new();
+        for ch in &change_set.changes {
+            if matches!(ch.change, WatchChangeKind::Created | WatchChangeKind::Modified) {
+                let _ = self.derived_cache.invalidate_source(&ch.sha256);
+                let mut pmap = BTreeMap::new();
+                pmap.insert("uri".to_string(), ch.uri.clone());
+                let prov = ProvenanceRecord::new(
+                    "desktop-studio",
+                    "wave3",
+                    "asset_watcher_ingest",
+                    vec![ch.sha256.clone()],
+                    pmap,
+                );
+                if let Some(id) = ch.asset_id {
+                    let _ = self.db.set_provenance(id, prov);
+                }
+                inspector.watcher.reload_count += 1;
+                inspector.watcher.last_reloaded_uri = ch.uri.clone();
+                reloaded.push((ch.uri.clone(), ch.kind, ch.path.clone()));
+            }
+        }
+
+        if !change_set.is_empty() {
+            self.db
+                .save_to_dir(&self.db_dir)
+                .map_err(|e| format!("AssetDb save_to_dir failed: {e}"))?;
+        }
+        self.sync_cache_telemetry(inspector);
+        Ok(reloaded)
+    }
+
+    pub fn sync_cache_telemetry(&self, inspector: &mut ViewportInspectorState) {
+        let stats = self.derived_cache.stats();
+        inspector.watcher.derived_cache_hits = stats.hit_count;
+        inspector.watcher.derived_cache_misses = stats.miss_count;
+        inspector.watcher.derived_dedup_saved_bytes = stats.dedup_saved_bytes;
+        inspector.watcher.db_persisted_assets = self.db.asset_count();
+    }
+}
+
+/// Bakes or retrieves the OCIO ACES 2.0 33^3 `GpuLut3D` from `DerivedCache`.
+pub fn load_or_bake_aces_lut3d(
+    derived_cache: Option<&mut DerivedCache>,
+) -> Result<(GpuLut3D, bool), String> {
+    let source_sha = sha256_hex(ACES_LUT_SOURCE_TAG);
+    let key = DerivedKey::from_params(&source_sha, "ocio_aces2_lut3d", ACES_LUT_PARAMS_TAG)
+        .map_err(|e| format!("DerivedKey error: {e}"))?;
+    let expected_floats = (ACES_LUT_SIZE as usize).pow(3) * 4;
+    let expected_bytes = expected_floats * std::mem::size_of::<f32>();
+
+    let decode_lut = |bytes: &[u8]| -> Result<GpuLut3D, String> {
+        if bytes.len() != expected_bytes {
+            return Err(format!(
+                "cached ACES LUT byte size mismatch: expected {expected_bytes}, got {}",
+                bytes.len()
+            ));
+        }
+        let mut entries = Vec::with_capacity(expected_floats / 4);
+        let (fchunks, _) = bytes.as_chunks::<4>();
+        for rgba in fchunks.as_chunks::<4>().0 {
+            entries.push([
+                f32::from_le_bytes(rgba[0]),
+                f32::from_le_bytes(rgba[1]),
+                f32::from_le_bytes(rgba[2]),
+                f32::from_le_bytes(rgba[3]),
+            ]);
+        }
+        GpuLut3D::new(
+            ACES_LUT_SIZE,
+            RtLutDomain::Log2Shaper {
+                epsilon: 1.0 / 256.0,
+                max_linear: 16.0,
+            },
+            true,
+            entries,
+        )
+        .map_err(|e| format!("GpuLut3D validation failed: {e}"))
+    };
+
+    if let Some(cache) = derived_cache {
+        if let Ok(Some(bytes)) = cache.get_bytes(&key)
+            && let Ok(lut) = decode_lut(&bytes)
+        {
+            return Ok((lut, true));
+        }
+        let ctx = SharedAcesDisplayContext::new_srgb(
+            WorkingSpace::LinearSrgb,
+            ACES_LUT_SIZE,
+            LutDomain::aces_hdr_default(),
+        )
+        .map_err(|e| format!("OCIO ACES 2.0 init failed: {e}"))?;
+        let mut raw = Vec::with_capacity(expected_bytes);
+        for px in ctx.baked_lut.entries_rgba_f32() {
+            for c in px {
+                raw.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut params = BTreeMap::new();
+        params.insert("size".to_string(), ACES_LUT_SIZE.to_string());
+        params.insert("view".to_string(), "ACES 2.0 - SDR 100 nits (Rec.709)".to_string());
+        let prov = ProvenanceRecord {
+            creator_tool: "platform/color".to_string(),
+            creator_version: "2.6.0".to_string(),
+            parent_hashes: vec![source_sha],
+            params,
+            transform_id: "ocio_aces2_lut3d".to_string(),
+            timestamp_unix_ms: asset_db::now_unix_ms(),
+        };
+        let _ = cache.put(key, &raw, prov);
+        let lut = decode_lut(&raw)?;
+        return Ok((lut, false));
+    }
+
+    let ctx = SharedAcesDisplayContext::new_srgb(
+        WorkingSpace::LinearSrgb,
+        ACES_LUT_SIZE,
+        LutDomain::aces_hdr_default(),
+    )
+    .map_err(|e| format!("OCIO ACES 2.0 init failed: {e}"))?;
+    let lut = GpuLut3D::new(
+        ACES_LUT_SIZE,
+        RtLutDomain::Log2Shaper {
+            epsilon: 1.0 / 256.0,
+            max_linear: 16.0,
+        },
+        true,
+        ctx.baked_lut.entries_rgba_f32().to_vec(),
+    )
+    .map_err(|e| format!("GpuLut3D creation failed: {e}"))?;
+    Ok((lut, false))
+}
+
+/// Interactive Wave 3 GPU Path-Tracer + Hardware Ray-Query Picker + OCIO ACES 2.0 Engine.
+pub struct LiveViewportEngine {
+    pub path_tracer: GpuPathTracer,
+    pub ray_query: RayQueryService,
+    pub rt_scene: RtScene,
+    pub scene_objects: Vec<LiveSceneObject>,
+    pub material_names: Vec<String>,
+    pub base_emissions: Vec<[f32; 3]>,
+    pub env: RtEnvironment,
+    pub hdri: GpuHdriEnvMap,
+    pub aces_lut: GpuLut3D,
+    pub aces_lut_cache_hit: bool,
+    pub last_cold_build_ms: f64,
+    pub last_tlas_refit_ms: f64,
+    pub last_material_upload_ms: f64,
+    pub albedo_tex_id: u32,
+    pub accum_rgba8: Vec<u8>,
+    pub accum_w: u32,
+    pub accum_h: u32,
+    last_aov: ViewportAovMode,
+    last_aces_enabled: bool,
+}
+
+impl LiveViewportEngine {
+    pub fn new(derived_cache: Option<&mut DerivedCache>) -> Result<Self, String> {
+        let t_cold0 = Instant::now();
+        let mut path_tracer =
+            GpuPathTracer::new().map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
+        let mut ray_query = RayQueryService::new(RayTracingBackend::Auto)
+            .map_err(|e| format!("RayQueryService init failed: {e}"))?;
+        let (aces_lut, aces_lut_cache_hit) = load_or_bake_aces_lut3d(derived_cache)?;
+        let hdri = GpuHdriEnvMap::studio_softbox_dome(64, 32);
+
+        let ShowcaseSceneInit {
+            mut rt_scene,
+            objects: scene_objects,
+            material_names,
+            base_emissions,
+            albedo_tex_id,
+        } = build_studio_showcase_scene()?;
+
+        let meshes: Vec<Vec<GpuRtTriangle>> =
+            scene_objects.iter().map(|o| o.local_tris.clone()).collect();
+        let instances: Vec<RayQueryInstance> = scene_objects
+            .iter()
+            .enumerate()
+            .map(|(idx, obj)| RayQueryInstance {
+                mesh_id: obj.mesh_id,
+                transform: obj.transform.to_row_major_3x4(),
+                custom_index: idx as u32,
+                mask: 0xFF,
+            })
+            .collect();
+
+        ray_query
+            .upload_meshes_and_instances(&meshes, &instances)
+            .map_err(|e| format!("RayQueryService upload failed: {e}"))?;
+
+        rebuild_world_triangles(&scene_objects, &mut rt_scene)?;
+        path_tracer
+            .set_lut3d(Some(&aces_lut))
+            .map_err(|e| format!("set_lut3d failed: {e}"))?;
+        path_tracer
+            .set_hdri_env(Some(&hdri))
+            .map_err(|e| format!("set_hdri_env failed: {e}"))?;
+        path_tracer
+            .upload_scene(&mut rt_scene)
+            .map_err(|e| format!("GpuPathTracer upload_scene failed: {e}"))?;
+
+        let last_cold_build_ms = t_cold0.elapsed().as_secs_f64() * 1e3;
+
+        let env = RtEnvironment {
+            enabled: false,
+            sun_enabled: false,
+            hdri_enabled: true,
+            hdri_intensity: 0.95,
+            hdri_rotation_rad: 0.35,
+            ..RtEnvironment::default()
+        };
+
+        Ok(Self {
+            path_tracer,
+            ray_query,
+            rt_scene,
+            scene_objects,
+            material_names,
+            base_emissions,
+            env,
+            hdri,
+            aces_lut,
+            aces_lut_cache_hit,
+            last_cold_build_ms,
+            last_tlas_refit_ms: 0.0,
+            last_material_upload_ms: 0.0,
+            albedo_tex_id,
+            accum_rgba8: Vec::new(),
+            accum_w: 0,
+            accum_h: 0,
+            last_aov: ViewportAovMode::Beauty,
+            last_aces_enabled: true,
+        })
+    }
+
+    #[must_use]
+    pub fn active_rt_backend(&self) -> RayTracingBackend {
+        self.path_tracer.active_rt_backend()
+    }
+
+    #[must_use]
+    pub fn active_rt_backend_label(&self) -> &'static str {
+        match self.path_tracer.active_rt_backend() {
+            RayTracingBackend::HardwareRayQuery => "HW-RayQuery",
+            RayTracingBackend::ComputeBvh => "ComputeBvh",
+            RayTracingBackend::Auto => "Auto",
+        }
+    }
+
+    #[must_use]
+    pub fn find_object(&self, object_id: u64) -> Option<&LiveSceneObject> {
+        self.scene_objects
+            .iter()
+            .find(|o| o.transform.object_id == object_id)
+    }
+
+    #[must_use]
+    pub fn find_object_mut(&mut self, object_id: u64) -> Option<&mut LiveSceneObject> {
+        self.scene_objects
+            .iter_mut()
+            .find(|o| o.transform.object_id == object_id)
+    }
+
+    /// Ray-picks an object in the viewport using shared `RayQueryService::batch_closest_hit`.
+    pub fn pick_object_at_norm(
+        &mut self,
+        camera: &OrbitCameraState,
+        aspect: f32,
+        norm_x: f32,
+        norm_y: f32,
+    ) -> Result<(Option<u64>, f64), String> {
+        let rt_cam = orbit_to_rt_camera(camera);
+        let ray_dir = viewport_ray_dir_rt(&rt_cam, aspect, norm_x, norm_y);
+        let ray = RayQueryInput {
+            origin: rt_cam.origin,
+            t_min: 1e-4,
+            dir: ray_dir,
+            t_max: 1e6,
+        };
+        let t0 = Instant::now();
+        let batch = self
+            .ray_query
+            .batch_closest_hit(&[ray])
+            .map_err(|e| format!("RayQueryService pick failed: {e}"))?;
+        let pick_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let hit = batch.results.first().copied();
+        let picked = hit.and_then(|h| {
+            if h.hit != 0 {
+                self.scene_objects
+                    .get(h.instance_index as usize)
+                    .map(|o| o.transform.object_id)
+            } else {
+                None
+            }
+        });
+        Ok((picked, pick_ms))
+    }
+
+    /// Incrementally updates `RayQueryService` TLAS instances (zero BLAS rebuild) and syncs
+    /// transformed triangles to `GpuPathTracer` without regenerating source meshes.
+    pub fn sync_object_transforms(&mut self) -> Result<(f64, f64), String> {
+        let instances: Vec<RayQueryInstance> = self
+            .scene_objects
+            .iter()
+            .enumerate()
+            .map(|(idx, obj)| RayQueryInstance {
+                mesh_id: obj.mesh_id,
+                transform: obj.transform.to_row_major_3x4(),
+                custom_index: idx as u32,
+                mask: 0xFF,
+            })
+            .collect();
+
+        let tlas_ms = self
+            .ray_query
+            .update_tlas_instances(&instances)
+            .map_err(|e| format!("update_tlas_instances failed: {e}"))?;
+        self.last_tlas_refit_ms = tlas_ms;
+
+        let t_up0 = Instant::now();
+        rebuild_world_triangles(&self.scene_objects, &mut self.rt_scene)?;
+        self.path_tracer
+            .upload_scene(&mut self.rt_scene)
+            .map_err(|e| format!("upload_scene after transform failed: {e}"))?;
+        let total_update_ms = tlas_ms + t_up0.elapsed().as_secs_f64() * 1e3;
+        Ok((tlas_ms, total_update_ms))
+    }
+
+    /// Updates materials and area light emissions in place without rebuilding BVH or meshes.
+    pub fn sync_materials_and_lighting(&mut self, light_intensity: f32) -> Result<f64, String> {
+        let t0 = Instant::now();
+        let scale = light_intensity.clamp(0.0, 20.0);
+        for (mat_idx, mat) in self.rt_scene.materials.iter_mut().enumerate() {
+            if mat.material_type == MAT_EMISSIVE
+                && let Some(base) = self.base_emissions.get(mat_idx)
+            {
+                mat.emission = [base[0] * scale, base[1] * scale, base[2] * scale];
+            }
+        }
+        for light in &mut self.rt_scene.lights {
+            let mat_id = self
+                .rt_scene
+                .triangles
+                .get(light.tri_index as usize)
+                .map(|t| t.material_id as usize);
+            if let Some(mid) = mat_id
+                && let Some(mat) = self.rt_scene.materials.get(mid)
+            {
+                light.emission = mat.emission;
+            }
+        }
+        // `rt_scene.bvh_dirty` stays false so `ensure_bvh_built` is skipped!
+        self.path_tracer
+            .upload_scene(&mut self.rt_scene)
+            .map_err(|e| format!("upload_scene material update failed: {e}"))?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.last_material_upload_ms = ms;
+        Ok(ms)
+    }
+
+    /// Replaces the albedo texture in `rt_scene.texture_atlas` and re-uploads to GPU.
+    pub fn reload_albedo_texture_rgba8(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        let mut atlas = GpuTextureAtlas::new();
+        let tex_id = atlas
+            .add_rgba8(
+                GpuTextureDesc {
+                    width,
+                    height,
+                    format: GpuTextureFormat::Rgba8Srgb,
+                    filter: GpuTextureFilter::Trilinear,
+                    address_u: GpuAddressMode::Repeat,
+                    address_v: GpuAddressMode::Repeat,
+                    generate_mipmaps: true,
+                },
+                rgba,
+            )
+            .map_err(|e| format!("reload_albedo_texture_rgba8 failed: {e}"))?;
+        self.rt_scene.texture_atlas = atlas;
+        self.albedo_tex_id = tex_id;
+        if let Some(floor_mat) = self.rt_scene.materials.get_mut(0) {
+            floor_mat.albedo_tex = tex_id;
+        }
+        self.path_tracer
+            .upload_scene(&mut self.rt_scene)
+            .map_err(|e| format!("upload_scene after texture reload failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Syncs `ViewportInspectorState` selection fields from the active object/material.
+    pub fn refresh_inspector_selection(&self, inspector: &mut ViewportInspectorState) {
+        let Some(sel_id) = inspector.selected_object_id else {
+            inspector.selected_transform = None;
+            inspector.selected_material = None;
+            return;
+        };
+        let Some(obj) = self.find_object(sel_id) else {
+            inspector.selected_transform = None;
+            inspector.selected_material = None;
+            return;
+        };
+        inspector.selected_transform = Some(obj.transform.clone());
+        let mid = obj.transform.material_id as usize;
+        if let Some(mat) = self.rt_scene.materials.get(mid) {
+            let name = self
+                .material_names
+                .get(mid)
+                .cloned()
+                .unwrap_or_else(|| format!("Material {mid}"));
+            inspector.selected_material = Some(ViewportMaterialEdit {
+                material_id: obj.transform.material_id,
+                name,
+                base_color: mat.base_color,
+                roughness: mat.roughness,
+                metallic: mat.metallic,
+                emission: mat.emission,
+                ior: mat.ior,
+            });
+        }
+    }
+
+    /// Applies any dirty transform/material/lighting edits and renders the next progressive
+    /// or interactive GPU frame into `self.accum_rgba8`, returning `(w, h, rgba8)`.
+    pub fn render_step(
+        &mut self,
+        inspector: &mut ViewportInspectorState,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<(u32, u32, &[u8]), String> {
+        let target_w = target_w.max(1);
+        let target_h = target_h.max(1);
+
+        if inspector.scene_tlas_dirty {
+            let (tlas_ms, _) = self.sync_object_transforms()?;
+            inspector.accum.last_tlas_update_ms = tlas_ms;
+            inspector.scene_tlas_dirty = false;
+        }
+        if inspector.material_dirty {
+            let mat_ms = self.sync_materials_and_lighting(inspector.lighting.light_intensity)?;
+            inspector.accum.last_material_update_ms = mat_ms;
+            inspector.material_dirty = false;
+        }
+
+        self.env.hdri_intensity = inspector.lighting.hdri_intensity;
+        self.env.hdri_rotation_rad = inspector.lighting.hdri_rotation_rad;
+
+        if inspector.aov_mode != self.last_aov
+            || inspector.lighting.aces_ocio_enabled != self.last_aces_enabled
+        {
+            inspector.accum_dirty = true;
+            inspector.accum.accumulated_spp = 0;
+            inspector.accum.converged = false;
+            self.last_aov = inspector.aov_mode;
+            self.last_aces_enabled = inspector.lighting.aces_ocio_enabled;
+        }
+
+        let low_res_nav = inspector.accum.is_navigating
+            || inspector.quality_mode == ViewportQualityMode::Preview;
+        let div = if low_res_nav {
+            inspector.accum.interactive_scale_div.max(1)
+        } else {
+            1
+        };
+        let render_w = (target_w / div).max(64);
+        let render_h = (target_h / div).max(64);
+
+        let size_changed = self.accum_w != render_w || self.accum_h != render_h;
+        let need_reset = inspector.accum_dirty || size_changed || low_res_nav;
+
+        if !need_reset
+            && inspector.accum.converged
+            && self.accum_rgba8.len() == (render_w * render_h * 4) as usize
+        {
+            inspector.accum.active_rt_backend = self.active_rt_backend_label().to_string();
+            return Ok((self.accum_w, self.accum_h, &self.accum_rgba8));
+        }
+
+        let sample_offset = if need_reset {
+            0
+        } else {
+            inspector.accum.accumulated_spp
+        };
+        let want_aovs = inspector.aov_mode != ViewportAovMode::Beauty;
+        let tone_map = if inspector.lighting.aces_ocio_enabled {
+            RtToneMapMode::Lut3D
+        } else {
+            RtToneMapMode::AcesFilmic
+        };
+
+        let rt_cam = orbit_to_rt_camera(&inspector.camera);
+        let options = RtRenderOptions {
+            params: RtRenderParams {
+                width: render_w,
+                height: render_h,
+                samples_per_dispatch: 1,
+                sample_offset,
+                max_bounces: if low_res_nav { 3 } else { 5 },
+                base_seed: 2026,
+                reset_accum: need_reset,
+                exposure_scale: 1.0,
+                tone_map,
+                readback_hdr: false,
+            },
+            exposure_ev: inspector.lighting.exposure_ev,
+            white_balance_temp_k: inspector.lighting.white_balance_k,
+            white_balance_tint: 0.0,
+            output_aovs: want_aovs,
+        };
+
+        let out = self
+            .path_tracer
+            .render_with_options(&rt_cam, &self.env, &options)
+            .map_err(|e| format!("GpuPathTracer render failed: {e}"))?;
+
+        self.accum_w = render_w;
+        self.accum_h = render_h;
+        self.accum_rgba8 = match inspector.aov_mode {
+            ViewportAovMode::Beauty => out.display_rgba8,
+            ViewportAovMode::Albedo => {
+                if let Some(ref alb) = out.albedo_aov {
+                    linear_aov_to_rgba8(alb, false)
+                } else {
+                    out.display_rgba8
+                }
+            }
+            ViewportAovMode::Normal => {
+                if let Some(ref norm) = out.normal_aov {
+                    linear_aov_to_rgba8(norm, true)
+                } else {
+                    out.display_rgba8
+                }
+            }
+        };
+
+        inspector.accum_dirty = false;
+        inspector.accum.accumulated_spp = out.total_samples;
+        inspector.accum.converged =
+            !low_res_nav && out.total_samples >= inspector.accum.target_spp;
+        inspector.accum.is_navigating = false;
+        inspector.accum.last_render_width = render_w;
+        inspector.accum.last_render_height = render_h;
+        inspector.accum.last_pass_ms = out.wall_ms;
+        inspector.accum.last_mrays_per_sec = out.mrays_per_sec;
+        inspector.accum.active_rt_backend = self.active_rt_backend_label().to_string();
+
+        Ok((self.accum_w, self.accum_h, &self.accum_rgba8))
+    }
+
+    /// Renders a multi-spp benchmark pass at explicit dimensions (`width x height`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_benchmark_pass(
+        &mut self,
+        camera: &OrbitCameraState,
+        width: u32,
+        height: u32,
+        spp: u32,
+        reset_accum: bool,
+        sample_offset: u32,
+        aces_lut: bool,
+    ) -> Result<gpu::rt_types::RtRenderOutput, String> {
+        let rt_cam = orbit_to_rt_camera(camera);
+        let options = RtRenderOptions {
+            params: RtRenderParams {
+                width,
+                height,
+                samples_per_dispatch: spp.max(1),
+                sample_offset,
+                max_bounces: 4,
+                base_seed: 2026,
+                reset_accum,
+                exposure_scale: 1.0,
+                tone_map: if aces_lut {
+                    RtToneMapMode::Lut3D
+                } else {
+                    RtToneMapMode::AcesFilmic
+                },
+                readback_hdr: false,
+            },
+            exposure_ev: 0.0,
+            white_balance_temp_k: 6500.0,
+            white_balance_tint: 0.0,
+            output_aovs: false,
+        };
+        self.path_tracer
+            .render_with_options(&rt_cam, &self.env, &options)
+            .map_err(|e| format!("benchmark render failed: {e}"))
+    }
+}
+
+/// Converts an `OrbitCameraState` into `gpu::rt_types::RtCamera`.
+#[must_use]
+pub fn orbit_to_rt_camera(cam: &OrbitCameraState) -> RtCamera {
+    let (eye, forward, right, up) = cam.basis();
+    RtCamera {
+        origin: eye,
+        forward,
+        right,
+        up,
+        fov_y_rad: cam.fov_y_rad,
+        aperture_radius: cam.aperture_radius,
+        focus_distance: cam.focus_distance,
+    }
+}
+
+fn viewport_ray_dir_rt(cam: &RtCamera, aspect: f32, norm_x: f32, norm_y: f32) -> [f32; 3] {
+    let tan_half_v = (cam.fov_y_rad.clamp(0.05, 3.0) * 0.5).tan().max(1e-4);
+    let tan_half_h = tan_half_v * aspect.max(0.01);
+    let ndc_x = norm_x * 2.0 - 1.0;
+    let ndc_y = 1.0 - norm_y * 2.0;
+    normalize3([
+        cam.forward[0] + cam.right[0] * (ndc_x * tan_half_h) + cam.up[0] * (ndc_y * tan_half_v),
+        cam.forward[1] + cam.right[1] * (ndc_x * tan_half_h) + cam.up[1] * (ndc_y * tan_half_v),
+        cam.forward[2] + cam.right[2] * (ndc_x * tan_half_h) + cam.up[2] * (ndc_y * tan_half_v),
+    ])
+}
+
+/// Parses an ASCII (`P3`) or binary (`P6`) PPM image into `(width, height, rgba8)` for live reload.
+pub fn decode_ppm_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    let skip_ws_comments = |idx: &mut usize| {
+        while *idx < bytes.len() {
+            if bytes[*idx].is_ascii_whitespace() {
+                *idx += 1;
+            } else if bytes[*idx] == b'#' {
+                while *idx < bytes.len() && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    };
+    while tokens.len() < 4 && i < bytes.len() {
+        skip_ws_comments(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'#' {
+            i += 1;
+        }
+        tokens.push(std::str::from_utf8(&bytes[start..i]).map_err(|e| e.to_string())?);
+    }
+    if tokens.len() < 4 {
+        return Err("PPM header truncated".to_string());
+    }
+    let magic = tokens[0];
+    let w: u32 = tokens[1].parse().map_err(|_| "invalid PPM width")?;
+    let h: u32 = tokens[2].parse().map_err(|_| "invalid PPM height")?;
+    let max_val: u32 = tokens[3].parse().map_err(|_| "invalid PPM maxval")?;
+    if w == 0 || h == 0 || max_val == 0 || max_val > 255 {
+        return Err("unsupported PPM dimensions or maxval".to_string());
+    }
+    let px_count = (w as usize) * (h as usize);
+    let mut out = Vec::with_capacity(px_count * 4);
+    if magic == "P6" {
+        if i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let need = px_count * 3;
+        if bytes.len() < i + need {
+            return Err("P6 PPM pixel payload truncated".to_string());
+        }
+        for rgb in bytes[i..i + need].as_chunks::<3>().0 {
+            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        Ok((w, h, out))
+    } else if magic == "P3" {
+        let rest = std::str::from_utf8(&bytes[i..]).map_err(|e| e.to_string())?;
+        let vals: Vec<u8> = rest
+            .split_whitespace()
+            .filter(|s| !s.starts_with('#'))
+            .filter_map(|s| s.parse::<u16>().ok())
+            .map(|v| ((v * 255) / max_val as u16).min(255) as u8)
+            .collect();
+        if vals.len() < px_count * 3 {
+            return Err("P3 PPM pixel payload truncated".to_string());
+        }
+        for rgb in vals[..px_count * 3].as_chunks::<3>().0 {
+            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        Ok((w, h, out))
+    } else {
+        Err(format!("unsupported PPM magic '{magic}'"))
+    }
+}
+
+fn linear_aov_to_rgba8(buf: &[[f32; 4]], is_normal: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buf.len() * 4);
+    for px in buf {
+        if is_normal {
+            let r = ((px[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = ((px[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = ((px[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        } else {
+            let r = (linear_to_srgb_ch(px[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
+            let g = (linear_to_srgb_ch(px[1].clamp(0.0, 1.0)) * 255.0).round() as u8;
+            let b = (linear_to_srgb_ch(px[2].clamp(0.0, 1.0)) * 255.0).round() as u8;
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    out
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+struct ShowcaseSceneInit {
+    rt_scene: RtScene,
+    objects: Vec<LiveSceneObject>,
+    material_names: Vec<String>,
+    base_emissions: Vec<[f32; 3]>,
+    albedo_tex_id: u32,
+}
+
+fn build_studio_showcase_scene() -> Result<ShowcaseSceneInit, String> {
+    let mut scene = RtScene::new();
+
+    // Procedural checker albedo texture (128x128 RGBA8 sRGB)
+    let tex_w = 64_u32;
+    let tex_h = 64_u32;
+    let mut checker = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+    for y in 0..tex_h {
+        for x in 0..tex_w {
+            let tile = ((x / 8) + (y / 8)) % 2 == 0;
+            if tile {
+                checker.extend_from_slice(&[205, 210, 218, 255]);
+            } else {
+                checker.extend_from_slice(&[110, 118, 132, 255]);
+            }
+        }
+    }
+    let checker_tex = scene
+        .add_texture_rgba8(
+            GpuTextureDesc {
+                width: tex_w,
+                height: tex_h,
+                format: GpuTextureFormat::Rgba8Srgb,
+                filter: GpuTextureFilter::Trilinear,
+                address_u: GpuAddressMode::Repeat,
+                address_v: GpuAddressMode::Repeat,
+                generate_mipmaps: true,
+            },
+            &checker,
+        )
+        .map_err(|e| format!("add checker texture failed: {e}"))?;
+
+    let mut floor_mat = GpuRtMaterial::diffuse([0.82, 0.84, 0.88]).with_albedo_tex(checker_tex);
+    floor_mat.uv_scale = [6.0, 6.0];
+    floor_mat.roughness = 0.85;
+
+    let gold_mat = GpuRtMaterial::metallic_roughness([0.96, 0.77, 0.35], 1.0, 0.16);
+    let glass_mat = GpuRtMaterial::dielectric([0.96, 0.99, 1.0], 1.5);
+    let skin_mat = GpuRtMaterial::skin([0.82, 0.61, 0.50], 0.38, 0.55, [1.0, 0.38, 0.22]);
+    let cloth_mat = GpuRtMaterial::cloth([0.22, 0.38, 0.68], 0.62, [0.85, 0.90, 1.0], 0.32, 0.25, 0.0);
+    let pedestal_mat = GpuRtMaterial::metallic_roughness([0.26, 0.29, 0.34], 0.12, 0.42);
+    let light_mat = GpuRtMaterial::emissive([18.0, 16.5, 14.2]);
+
+    let m_floor = scene.add_material(floor_mat);
+    let m_gold = scene.add_material(gold_mat);
+    let m_glass = scene.add_material(glass_mat);
+    let m_skin = scene.add_material(skin_mat);
+    let m_cloth = scene.add_material(cloth_mat);
+    let m_pedestal = scene.add_material(pedestal_mat);
+    let m_light = scene.add_material(light_mat);
+
+    let material_names = vec![
+        "CheckerFloor".to_string(),
+        "BrushedGold".to_string(),
+        "ClearGlass".to_string(),
+        "SculptSkin".to_string(),
+        "WovenCloth".to_string(),
+        "SlatePedestal".to_string(),
+        "StudioSoftbox".to_string(),
+    ];
+    let base_emissions: Vec<[f32; 3]> = scene.materials.iter().map(|m| m.emission).collect();
+
+    let objects = vec![
+        make_quad_object(
+            1,
+            "StudioFloor",
+            0,
+            m_floor,
+            [
+                [-4.5, 0.0, 4.5],
+                [4.5, 0.0, 4.5],
+                [4.5, 0.0, -4.5],
+                [-4.5, 0.0, -4.5],
+            ],
+        ),
+        make_sphere_object(
+            2,
+            "GoldSphere",
+            1,
+            m_gold,
+            [-0.95, 0.95, -0.15],
+            0.48,
+            (16, 24),
+        ),
+        make_sphere_object(
+            3,
+            "GlassSphere",
+            2,
+            m_glass,
+            [0.95, 0.52, 0.35],
+            0.50,
+            (16, 24),
+        ),
+        make_sphere_object(
+            4,
+            "SkinBust",
+            3,
+            m_skin,
+            [0.0, 1.05, -0.55],
+            0.45,
+            (16, 24),
+        ),
+        make_box_object(
+            5,
+            "ClothBanner",
+            4,
+            m_cloth,
+            [0.0, 0.85, -1.35],
+            [1.15, 0.72, 0.08],
+        ),
+        make_box_object(
+            6,
+            "Pedestal",
+            5,
+            m_pedestal,
+            [-0.95, 0.24, -0.15],
+            [0.44, 0.24, 0.44],
+        ),
+        make_quad_object(
+            7,
+            "KeySoftbox",
+            6,
+            m_light,
+            [
+                [-0.9, 3.2, -0.9],
+                [0.9, 3.2, -0.9],
+                [0.9, 3.2, 0.9],
+                [-0.9, 3.2, 0.9],
+            ],
+        ),
+    ];
+
+    Ok(ShowcaseSceneInit {
+        rt_scene: scene,
+        objects,
+        material_names,
+        base_emissions,
+        albedo_tex_id: checker_tex,
+    })
+}
+
+fn make_quad_object(
+    id: u64,
+    name: &str,
+    mesh_id: u32,
+    material_id: u32,
+    quad: [[f32; 3]; 4],
+) -> LiveSceneObject {
+    let mut tmp = RtScene::new();
+    tmp.add_quad(quad[0], quad[1], quad[2], quad[3], material_id);
+    build_live_object(id, name, mesh_id, material_id, [0.0, 0.0, 0.0], tmp.triangles)
+}
+
+fn make_box_object(
+    id: u64,
+    name: &str,
+    mesh_id: u32,
+    material_id: u32,
+    center: [f32; 3],
+    half: [f32; 3],
+) -> LiveSceneObject {
+    let mut tmp = RtScene::new();
+    tmp.add_box(
+        [-half[0], -half[1], -half[2]],
+        [half[0], half[1], half[2]],
+        material_id,
+    );
+    build_live_object(id, name, mesh_id, material_id, center, tmp.triangles)
+}
+
+fn make_sphere_object(
+    id: u64,
+    name: &str,
+    mesh_id: u32,
+    material_id: u32,
+    center: [f32; 3],
+    radius: f32,
+    stacks_slices: (u32, u32),
+) -> LiveSceneObject {
+    let mut tmp = RtScene::new();
+    tmp.add_uv_sphere([0.0, 0.0, 0.0], radius, stacks_slices.0, stacks_slices.1, material_id);
+    build_live_object(id, name, mesh_id, material_id, center, tmp.triangles)
+}
+
+fn build_live_object(
+    id: u64,
+    name: &str,
+    mesh_id: u32,
+    material_id: u32,
+    translation: [f32; 3],
+    local_tris: Vec<GpuRtTriangle>,
+) -> LiveSceneObject {
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    for t in &local_tris {
+        let pts = [t.p0, add3(t.p0, t.e1), add3(t.p0, t.e2)];
+        for p in pts {
+            for k in 0..3 {
+                bmin[k] = bmin[k].min(p[k]);
+                bmax[k] = bmax[k].max(p[k]);
+            }
+        }
+    }
+    let mut tr = InteractiveObjectTransform::new(id, name, material_id);
+    tr.translation = translation;
+    LiveSceneObject {
+        transform: tr,
+        mesh_id,
+        local_tris,
+        local_bounds_min: bmin,
+        local_bounds_max: bmax,
+    }
+}
+
+fn rebuild_world_triangles(
+    objects: &[LiveSceneObject],
+    rt_scene: &mut RtScene,
+) -> Result<(), String> {
+    rt_scene.triangles.clear();
+    for obj in objects {
+        let m = obj.transform.to_row_major_3x4();
+        let mat_id = obj.transform.material_id;
+        for tri in &obj.local_tris {
+            let p0 = xform_point(m, tri.p0);
+            let p1 = xform_point(m, add3(tri.p0, tri.e1));
+            let p2 = xform_point(m, add3(tri.p0, tri.e2));
+            let n0 = xform_vec_norm(m, tri.n0);
+            let n1 = xform_vec_norm(m, tri.n1);
+            let n2 = xform_vec_norm(m, tri.n2);
+            let t0 = xform_vec_norm(m, tri.t0);
+            let t1 = xform_vec_norm(m, tri.t1);
+            let t2 = xform_vec_norm(m, tri.t2);
+            rt_scene.triangles.push(GpuRtTriangle {
+                p0,
+                material_id: mat_id,
+                e1: sub3(p1, p0),
+                light_id: INVALID_ID,
+                e2: sub3(p2, p0),
+                flags: tri.flags,
+                n0,
+                tangent_sign: tri.tangent_sign,
+                n1,
+                _pad1: 0,
+                n2,
+                _pad2: 0,
+                t0,
+                _pad3: 0,
+                t1,
+                _pad4: 0,
+                t2,
+                _pad5: 0,
+                uv0: tri.uv0,
+                uv1: tri.uv1,
+                uv2: tri.uv2,
+                _pad6: [0, 0],
+            });
+        }
+    }
+    rt_scene
+        .build_bvh()
+        .map_err(|e| format!("rebuild_world_triangles build_bvh failed: {e}"))
+}
+
+#[inline]
+fn xform_point(m: [f32; 12], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+        m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+        m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11],
+    ]
+}
+
+#[inline]
+fn xform_vec_norm(m: [f32; 12], v: [f32; 3]) -> [f32; 3] {
+    normalize3([
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[4] * v[0] + m[5] * v[1] + m[6] * v[2],
+        m[8] * v[0] + m[9] * v[1] + m[10] * v[2],
+    ])
+}
+
+#[inline]
+fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}

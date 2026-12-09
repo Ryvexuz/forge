@@ -1,5 +1,7 @@
 //! Broadsword Studio desktop application host (`groups/shell/desktop-studio`).
 
+pub mod background_jobs;
+pub mod live_viewport;
 pub mod modes_ui;
 pub mod sculpt;
 pub mod session;
@@ -21,6 +23,11 @@ use adaptive_geom::{
     CameraView, ClusterDag, CutConfig, CutSelection, DagScene, MutableClusterGrid,
     ParametricSolidKind, SourceMesh, VoxelBrickLod, VoxelGiGrid,
 };
+use background_jobs::BackgroundComputePool;
+use editor_shell::viewport_state::{
+    TransformGizmoMode, ViewportAovMode, ViewportInspectorState, ViewportQualityMode,
+};
+use live_viewport::{LiveViewportEngine, StudioAssetSync, decode_ppm_rgba8};
 use foundation::trace;
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use window_input::latency::{Clock, LatencyRecorder, QpcClock};
@@ -185,6 +192,12 @@ pub struct DesktopStudioApp {
     pub last_cut: CutSelection,
     pub gpu_vis: Option<GpuVisBufferRenderer>,
     gpu_backend_label: String,
+    pub viewport_inspector: ViewportInspectorState,
+    pub live_viewport: Option<LiveViewportEngine>,
+    pub asset_sync: Option<StudioAssetSync>,
+    pub bg_pool: BackgroundComputePool,
+    pub camera_pan_offset: [f32; 3],
+    last_watched_poll_frame: u64,
     sculpt_positions: Vec<[f32; 3]>,
     sculpt_normals: Vec<[f32; 3]>,
     gpu_rgba_scratch: Vec<u8>,
@@ -311,6 +324,12 @@ impl DesktopStudioApp {
             last_cut: CutSelection::default(),
             gpu_vis,
             gpu_backend_label,
+            viewport_inspector: ViewportInspectorState::default(),
+            live_viewport: None,
+            asset_sync: None,
+            bg_pool: BackgroundComputePool::new(),
+            camera_pan_offset: [0.0, 0.0, 0.0],
+            last_watched_poll_frame: 0,
             sculpt_positions,
             sculpt_normals,
             gpu_rgba_scratch: Vec::new(),
@@ -363,13 +382,30 @@ impl DesktopStudioApp {
     }
 
     pub fn compute_camera_view(&self) -> CameraView {
-        let target = if self.vis_scene_source == VisBufferSceneSource::ImportedMesh
+        if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+            let (eye, forward, _, _) = self.viewport_inspector.camera.basis();
+            return CameraView {
+                eye,
+                forward,
+                fov_y_rad: self.viewport_inspector.camera.fov_y_rad,
+                viewport_w: VIEWPORT_3D_W,
+                viewport_h: VIEWPORT_3D_H,
+                enable_frustum: true,
+                enable_backface: true,
+            };
+        }
+        let base_target = if self.vis_scene_source == VisBufferSceneSource::ImportedMesh
             && let Some((center, _)) = self.imported_focus
         {
             center
         } else {
             [0.0_f32, 11.0, 0.0]
         };
+        let target = [
+            base_target[0] + self.camera_pan_offset[0],
+            base_target[1] + self.camera_pan_offset[1],
+            base_target[2] + self.camera_pan_offset[2],
+        ];
         let dist = self.camera_distance();
         let (sy, cy) = self.orbit_yaw.sin_cos();
         let (sp, cp) = self.orbit_pitch.clamp(-1.25, 1.25).sin_cos();
@@ -2549,6 +2585,403 @@ impl DesktopStudioApp {
         &self.framebuffer
     }
 
+    // =========================================================================
+    // Wave 3 Interactive GPU Viewport, Ray-Picking, Gizmo, Watcher & Bg Jobs
+    // =========================================================================
+
+    /// Lazily initializes the Wave 3 `LiveViewportEngine` (`GpuPathTracer`, `RayQueryService`,
+    /// OCIO ACES 2.0 `GpuLut3D`, `GpuHdriEnvMap`), using `DerivedCache` when available.
+    pub fn ensure_live_viewport(&mut self) -> Result<&mut LiveViewportEngine, String> {
+        if self.live_viewport.is_none() {
+            let cache_opt = self.asset_sync.as_mut().map(|s| &mut s.derived_cache);
+            let engine = LiveViewportEngine::new(cache_opt)?;
+            self.viewport_inspector.accum.active_rt_backend =
+                engine.active_rt_backend_label().to_string();
+            self.viewport_inspector.accum_dirty = true;
+            if let Some(ref sync) = self.asset_sync {
+                sync.sync_cache_telemetry(&mut self.viewport_inspector);
+            }
+            self.live_viewport = Some(engine);
+        }
+        Ok(self.live_viewport.as_mut().expect("initialized above"))
+    }
+
+    pub fn set_viewport_quality_mode(&mut self, mode: ViewportQualityMode) -> Result<(), String> {
+        self.viewport_inspector.quality_mode = mode;
+        if mode == ViewportQualityMode::PathTraced {
+            let _ = self.ensure_live_viewport()?;
+            self.viewport_inspector.reset_accumulation();
+            if self.viewport_inspector.selected_object_id.is_none() {
+                self.select_viewport_object(Some(2)); // Default focus on GoldSphere
+            }
+            self.mode_status = format!(
+                "viewport: PATHTRACED ({})",
+                self.viewport_inspector.accum.active_rt_backend
+            );
+        } else {
+            self.mode_status = "viewport: PREVIEW".to_string();
+        }
+        Ok(())
+    }
+
+    pub fn set_viewport_aov_mode(&mut self, aov: ViewportAovMode) {
+        self.viewport_inspector.aov_mode = aov;
+        self.viewport_inspector.reset_accumulation();
+        self.mode_status = format!("aov: {}", aov.label());
+    }
+
+    pub fn set_gizmo_mode(&mut self, mode: TransformGizmoMode) {
+        self.viewport_inspector.gizmo_mode = mode;
+        self.mode_status = format!("gizmo: {}", mode.label());
+    }
+
+    pub fn pan_viewport(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        self.viewport_inspector.camera.pan_immediate(dx, dy);
+        let cam_view = self.compute_camera_view();
+        let f = normalize3(cam_view.forward);
+        let up_ref = if f[1].abs() > 0.99 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let right = normalize3(cross3(f, up_ref));
+        let up = cross3(right, f);
+        let scale = self.camera_distance() * 0.002;
+        for k in 0..3 {
+            self.camera_pan_offset[k] += -right[k] * dx * scale + up[k] * dy * scale;
+        }
+        if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+            self.viewport_inspector.mark_camera_moved();
+        }
+    }
+
+    /// Click ray-picks an object in the interactive 3D viewport via `RayQueryService::batch_closest_hit`.
+    pub fn pick_viewport_object_at_norm(
+        &mut self,
+        norm_x: f32,
+        norm_y: f32,
+    ) -> Result<Option<u64>, String> {
+        let cam = self.viewport_inspector.camera.clone();
+        let aspect = (VIEWPORT_3D_W.max(1) as f32) / (VIEWPORT_3D_H.max(1) as f32);
+        let _ = self.ensure_live_viewport()?;
+        let (picked, pick_ms) = {
+            let engine = self.live_viewport.as_mut().unwrap();
+            engine.pick_object_at_norm(&cam, aspect, norm_x, norm_y)?
+        };
+        self.viewport_inspector.accum.last_pick_ms = pick_ms;
+        self.select_viewport_object(picked);
+        Ok(picked)
+    }
+
+    pub fn select_viewport_object(&mut self, object_id: Option<u64>) {
+        self.viewport_inspector.selected_object_id = object_id;
+        if let Some(ref engine) = self.live_viewport {
+            engine.refresh_inspector_selection(&mut self.viewport_inspector);
+        }
+        if let Some(ref tr) = self.viewport_inspector.selected_transform {
+            self.mode_status = format!("picked {} (#{})", tr.name, tr.object_id);
+        }
+    }
+
+    /// Edits the selected object's translation / rotation / scale and queues an incremental
+    /// TLAS refit (without rebuilding BLAS or source meshes).
+    pub fn transform_selected_object(
+        &mut self,
+        dpos: [f32; 3],
+        drot: [f32; 3],
+        dscale: [f32; 3],
+    ) -> Result<bool, String> {
+        let Some(sel_id) = self.viewport_inspector.selected_object_id else {
+            return Ok(false);
+        };
+        let _ = self.ensure_live_viewport()?;
+        let Some(engine) = self.live_viewport.as_mut() else {
+            return Ok(false);
+        };
+        let Some(obj) = engine.find_object_mut(sel_id) else {
+            return Ok(false);
+        };
+        for k in 0..3 {
+            obj.transform.translation[k] += dpos[k];
+            obj.transform.rotation_euler[k] += drot[k];
+            obj.transform.scale[k] = (obj.transform.scale[k] + dscale[k]).clamp(0.05, 20.0);
+        }
+        engine.refresh_inspector_selection(&mut self.viewport_inspector);
+        self.viewport_inspector.mark_scene_transform_changed();
+        Ok(true)
+    }
+
+    /// Edits the selected object's material properties (albedo, roughness, metallic, emission)
+    /// without rebuilding geometry or BVH.
+    pub fn set_selected_material_properties(
+        &mut self,
+        albedo: Option<[f32; 3]>,
+        roughness: Option<f32>,
+        metallic: Option<f32>,
+        emission: Option<[f32; 3]>,
+    ) -> Result<bool, String> {
+        let Some(sel_id) = self.viewport_inspector.selected_object_id else {
+            return Ok(false);
+        };
+        let _ = self.ensure_live_viewport()?;
+        let Some(engine) = self.live_viewport.as_mut() else {
+            return Ok(false);
+        };
+        let Some(mat_id) = engine.find_object(sel_id).map(|o| o.transform.material_id as usize) else {
+            return Ok(false);
+        };
+        let Some(mat) = engine.rt_scene.materials.get_mut(mat_id) else {
+            return Ok(false);
+        };
+        if let Some(rgb) = albedo {
+            mat.base_color = [
+                rgb[0].clamp(0.0, 1.0),
+                rgb[1].clamp(0.0, 1.0),
+                rgb[2].clamp(0.0, 1.0),
+            ];
+        }
+        if let Some(r) = roughness {
+            mat.roughness = r.clamp(0.02, 1.0);
+        }
+        if let Some(m) = metallic {
+            mat.metallic = m.clamp(0.0, 1.0);
+        }
+        if let Some(em) = emission {
+            mat.emission = [em[0].max(0.0), em[1].max(0.0), em[2].max(0.0)];
+            if let Some(base) = engine.base_emissions.get_mut(mat_id) {
+                *base = mat.emission;
+            }
+        }
+        engine.refresh_inspector_selection(&mut self.viewport_inspector);
+        self.viewport_inspector.mark_material_or_lighting_changed();
+        Ok(true)
+    }
+
+    pub fn set_viewport_lighting(
+        &mut self,
+        light_intensity: Option<f32>,
+        exposure_ev: Option<f32>,
+        aces_ocio: Option<bool>,
+    ) {
+        if let Some(int) = light_intensity {
+            self.viewport_inspector.lighting.light_intensity = int.clamp(0.0, 20.0);
+            self.viewport_inspector.mark_material_or_lighting_changed();
+        }
+        if let Some(ev) = exposure_ev {
+            self.viewport_inspector.lighting.exposure_ev = ev.clamp(-8.0, 8.0);
+            self.viewport_inspector.reset_accumulation();
+        }
+        if let Some(aces) = aces_ocio {
+            self.viewport_inspector.lighting.aces_ocio_enabled = aces;
+            self.viewport_inspector.reset_accumulation();
+        }
+    }
+
+    /// Enables live `AssetWatcher` + `DerivedCache` + disk-persisted `AssetDb` polling.
+    pub fn enable_asset_watcher(&mut self, watch_root: &Path, cache_root: &Path) -> Result<(), String> {
+        let mut sync = StudioAssetSync::open(watch_root, cache_root)?;
+        let _ = sync.poll_changes(&mut self.viewport_inspector)?;
+        self.asset_sync = Some(sync);
+        Ok(())
+    }
+
+    /// Polls `AssetWatcher`, reloads modified `.ppm`/material files seamlessly into the GPU
+    /// viewport, invalidates `DerivedCache`, and persists `AssetDb` to disk.
+    pub fn poll_asset_watcher(&mut self) -> Result<usize, String> {
+        let Some(ref mut sync) = self.asset_sync else {
+            return Ok(0);
+        };
+        let changes = sync.poll_changes(&mut self.viewport_inspector)?;
+        if changes.is_empty() {
+            return Ok(0);
+        }
+
+        let mut applied = 0usize;
+        for (uri, kind, path) in &changes {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if (*kind == asset_db::AssetKind::Texture || ext == "ppm")
+                && ext == "ppm"
+                && let Ok(bytes) = std::fs::read(path)
+                && let Ok((w, h, rgba)) = decode_ppm_rgba8(&bytes)
+            {
+                if let Some(ref mut engine) = self.live_viewport {
+                    engine.reload_albedo_texture_rgba8(w, h, &rgba)?;
+                }
+                self.viewport_inspector.reset_accumulation();
+                self.mode_status = format!("reloaded tex {uri}");
+                applied += 1;
+            } else if ext == "mat" || ext == "txt" {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    self.apply_watched_material_override(&text)?;
+                    self.mode_status = format!("reloaded mat {uri}");
+                    applied += 1;
+                }
+            } else {
+                self.viewport_inspector.reset_accumulation();
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
+
+    fn apply_watched_material_override(&mut self, text: &str) -> Result<(), String> {
+        let mut albedo: Option<[f32; 3]> = None;
+        let mut roughness: Option<f32> = None;
+        let mut metallic: Option<f32> = None;
+        let mut exposure: Option<f32> = None;
+        let mut intensity: Option<f32> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "albedo" => {
+                        let parts: Vec<f32> = val
+                            .split(',')
+                            .filter_map(|p| p.trim().parse::<f32>().ok())
+                            .collect();
+                        if parts.len() == 3 {
+                            albedo = Some([parts[0], parts[1], parts[2]]);
+                        }
+                    }
+                    "roughness" => roughness = val.parse().ok(),
+                    "metallic" => metallic = val.parse().ok(),
+                    "exposure" => exposure = val.parse().ok(),
+                    "intensity" => intensity = val.parse().ok(),
+                    _ => {}
+                }
+            }
+        }
+        if self.viewport_inspector.selected_object_id.is_none() {
+            self.viewport_inspector.selected_object_id = Some(2);
+        }
+        if albedo.is_some() || roughness.is_some() || metallic.is_some() {
+            let _ = self.set_selected_material_properties(albedo, roughness, metallic, None)?;
+        }
+        if intensity.is_some() || exposure.is_some() {
+            self.set_viewport_lighting(intensity, exposure, None);
+        }
+        Ok(())
+    }
+
+    /// Spawns a decoupled background GPU path-tracing job that owns its own GPU/OCIO context and
+    /// survives minimizing or closing the viewport window cleanly.
+    pub fn spawn_background_render_job(
+        &mut self,
+        width: u32,
+        height: u32,
+        spp: u32,
+        out_png_path: Option<PathBuf>,
+    ) -> Result<u64, String> {
+        let camera = self.viewport_inspector.camera.clone();
+        let exposure_ev = self.viewport_inspector.lighting.exposure_ev;
+        let aces_ocio = self.viewport_inspector.lighting.aces_ocio_enabled;
+        let job_id = self.bg_pool.spawn_job(
+            format!("bg-rt-{width}x{height}@{spp}spp"),
+            move |ctx| {
+                ctx.set_progress(0.1, "initializing decoupled GPU RT");
+                let mut engine = LiveViewportEngine::new(None)?;
+                if ctx.is_cancelled() {
+                    return Ok("cancelled".to_string());
+                }
+                let rt_cam = live_viewport::orbit_to_rt_camera(&camera);
+                let mut last_bytes = 0usize;
+                for s in 0..spp.max(1) {
+                    if ctx.is_cancelled() {
+                        return Ok("cancelled".to_string());
+                    }
+                    let opt = gpu::rt_types::RtRenderOptions {
+                        params: gpu::rt_types::RtRenderParams {
+                            width,
+                            height,
+                            samples_per_dispatch: 1,
+                            sample_offset: s,
+                            max_bounces: 4,
+                            base_seed: 777,
+                            reset_accum: s == 0,
+                            exposure_scale: 1.0,
+                            tone_map: if aces_ocio {
+                                gpu::rt_types::RtToneMapMode::Lut3D
+                            } else {
+                                gpu::rt_types::RtToneMapMode::AcesFilmic
+                            },
+                            readback_hdr: false,
+                        },
+                        exposure_ev,
+                        white_balance_temp_k: 6500.0,
+                        white_balance_tint: 0.0,
+                        output_aovs: false,
+                    };
+                    let out = engine
+                        .path_tracer
+                        .render_with_options(&rt_cam, &engine.env, &opt)
+                        .map_err(|e| format!("bg render failed: {e}"))?;
+                    last_bytes = out.display_rgba8.len();
+                    ctx.set_progress(
+                        0.15 + 0.8 * ((s + 1) as f32 / spp.max(1) as f32),
+                        format!("sample {}/{}", s + 1, spp.max(1)),
+                    );
+                    if s + 1 == spp.max(1)
+                        && let Some(ref path) = out_png_path
+                    {
+                        let png = export_rgba_png_bytes(width, height, &out.display_rgba8)?;
+                        if let Some(parent) = path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(path, &png)
+                            .map_err(|e| format!("write bg PNG {}: {e}", path.display()))?;
+                    }
+                }
+                Ok(format!(
+                    "completed {}x{}@{}spp ({} bytes, {})",
+                    width,
+                    height,
+                    spp.max(1),
+                    last_bytes,
+                    engine.active_rt_backend_label()
+                ))
+            },
+        )?;
+        self.viewport_inspector.background_jobs = self.bg_pool.snapshot();
+        Ok(job_id)
+    }
+
+    /// Spawns a decoupled background simulation/solver job surviving window minimize/close.
+    pub fn spawn_background_sim_job(&mut self, steps: usize) -> Result<u64, String> {
+        let steps = steps.max(1);
+        let job_id = self.bg_pool.spawn_job(format!("bg-sim-{steps}"), move |ctx| {
+            let mut acc = 0.0_f64;
+            for step in 0..steps {
+                if ctx.is_cancelled() {
+                    return Ok("cancelled".to_string());
+                }
+                for j in 0..2000 {
+                    acc += ((step + j) as f64 * 0.001).sin().abs();
+                }
+                ctx.set_progress(
+                    (step + 1) as f32 / steps as f32,
+                    format!("sim step {}/{}", step + 1, steps),
+                );
+            }
+            Ok(format!("sim solved {steps} steps (energy={acc:.2})"))
+        })?;
+        self.viewport_inspector.background_jobs = self.bg_pool.snapshot();
+        Ok(job_id)
+    }
+
     pub fn select_studio(&mut self, studio: StudioId) {
         let mode = self
             .presets
@@ -2629,7 +3062,11 @@ impl DesktopStudioApp {
                         PlacementTool::Orbit
                             if !self.sculpt_mode && !right_button && self.playtest.is_none() =>
                         {
-                            let _ = self.select_entity_at_norm(norm_x, norm_y);
+                            if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+                                let _ = self.pick_viewport_object_at_norm(norm_x, norm_y)?;
+                            } else {
+                                let _ = self.select_entity_at_norm(norm_x, norm_y);
+                            }
                         }
                         _ if self.sculpt_mode => {
                             self.begin_sculpt_stroke();
@@ -2754,16 +3191,63 @@ impl DesktopStudioApp {
                 } else if dx != 0 || dy != 0 {
                     self.orbit_yaw += dx as f32 * 0.008;
                     self.orbit_pitch = (self.orbit_pitch + dy as f32 * 0.008).clamp(-1.25, 1.25);
+                    self.viewport_inspector
+                        .camera
+                        .orbit_immediate(dx as f32 * 0.008, dy as f32 * 0.008);
+                    if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+                        self.viewport_inspector.mark_camera_moved();
+                    }
                 }
             }
             HostEvent::OrbitDelta { dyaw, dpitch } => {
                 self.orbit_yaw += dyaw;
                 self.orbit_pitch = (self.orbit_pitch + dpitch).clamp(-1.25, 1.25);
+                self.viewport_inspector.camera.orbit_immediate(dyaw, dpitch);
+                if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+                    self.viewport_inspector.mark_camera_moved();
+                }
+            }
+            HostEvent::PanDelta { dx, dy } => {
+                self.pan_viewport(dx, dy);
             }
             HostEvent::ZoomFactor(factor) => {
                 if factor.is_finite() && factor > 0.0 {
                     self.camera_zoom = (self.camera_zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+                    self.viewport_inspector.camera.zoom_immediate(factor);
+                    if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+                        self.viewport_inspector.mark_camera_moved();
+                    }
                 }
+            }
+            HostEvent::ResetViewportCamera => {
+                self.camera_pan_offset = [0.0, 0.0, 0.0];
+                self.viewport_inspector.camera = Default::default();
+                if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+                    self.viewport_inspector.mark_camera_moved();
+                }
+            }
+            HostEvent::TogglePathTraced => {
+                let next = self.viewport_inspector.quality_mode.next();
+                self.set_viewport_quality_mode(next)?;
+            }
+            HostEvent::CycleViewportAov => {
+                let next = self.viewport_inspector.aov_mode.next();
+                self.set_viewport_aov_mode(next);
+            }
+            HostEvent::CycleGizmoMode => {
+                let next = self.viewport_inspector.gizmo_mode.next();
+                self.set_gizmo_mode(next);
+            }
+            HostEvent::AdjustExposureEv(delta) => {
+                let ev = self.viewport_inspector.lighting.exposure_ev + delta;
+                self.set_viewport_lighting(None, Some(ev), None);
+            }
+            HostEvent::AdjustLightingIntensity(delta) => {
+                let int = self.viewport_inspector.lighting.light_intensity + delta;
+                self.set_viewport_lighting(Some(int), None, None);
+            }
+            HostEvent::TransformSelected { dpos, drot, dscale } => {
+                let _ = self.transform_selected_object(dpos, drot, dscale)?;
             }
             HostEvent::ToggleAdaptive => {
                 self.adaptive_enabled = !self.adaptive_enabled;
@@ -2949,7 +3433,21 @@ impl DesktopStudioApp {
         self.verify_invariants()?;
         if !self.paused && self.playtest.is_none() {
             self.orbit_yaw += 0.04;
+            if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+                self.viewport_inspector.camera.orbit_immediate(0.04, 0.0);
+                self.viewport_inspector.mark_camera_moved();
+            }
         }
+        if self.viewport_inspector.camera.step_smooth(1.0 / 60.0)
+            && self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced
+        {
+            self.viewport_inspector.mark_camera_moved();
+        }
+        if self.asset_sync.is_some() && self.frame_index.saturating_sub(self.last_watched_poll_frame) >= 15 {
+            self.last_watched_poll_frame = self.frame_index;
+            let _ = self.poll_asset_watcher();
+        }
+        self.viewport_inspector.background_jobs = self.bg_pool.snapshot();
         if self.playtest.is_some() {
             let _ = self.step_playtest(0.0, 0.0, 1.0 / 60.0);
         }
@@ -2976,7 +3474,21 @@ impl DesktopStudioApp {
         self.last_cut = self.dag().select_cut(&camera_view, &self.cut_config);
 
         self.gpu_rgba_scratch.clear();
-        if self.adaptive_enabled
+        if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+            let _ = self.ensure_live_viewport()?;
+            if let Some(ref mut engine) = self.live_viewport {
+                let (rw, rh, rgba) = engine.render_step(
+                    &mut self.viewport_inspector,
+                    VIEWPORT_3D_W,
+                    VIEWPORT_3D_H,
+                )?;
+                if rw == VIEWPORT_3D_W && rh == VIEWPORT_3D_H {
+                    self.gpu_rgba_scratch.extend_from_slice(rgba);
+                } else {
+                    upscale_rgba8_bilinear(rgba, rw, rh, VIEWPORT_3D_W, VIEWPORT_3D_H, &mut self.gpu_rgba_scratch);
+                }
+            }
+        } else if self.adaptive_enabled
             && self.use_gpu_visbuffer
             && let Some(ref mut vis) = self.gpu_vis
         {
@@ -3106,6 +3618,7 @@ impl DesktopStudioApp {
             last_refit_us: self.last_refit_us,
             camera_zoom: self.camera_zoom,
             camera_dist: self.camera_distance(),
+            viewport_inspector: Some(&self.viewport_inspector),
             dag: active_dag,
             gi_grid: &self.gi_grid,
             cut: &self.last_cut,
@@ -3245,6 +3758,46 @@ fn build_studio_timeline() -> Timeline {
 }
 
 #[inline]
+fn upscale_rgba8_bilinear(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.resize((dw * dh * 4) as usize, 255);
+    if sw == 0 || sh == 0 || src.len() < (sw * sh * 4) as usize {
+        return;
+    }
+    let sx_scale = sw as f32 / dw.max(1) as f32;
+    let sy_scale = sh as f32 / dh.max(1) as f32;
+    for y in 0..dh {
+        let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = fy - y0 as f32;
+        for x in 0..dw {
+            let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = fx - x0 as f32;
+
+            let i00 = ((y0 * sw + x0) * 4) as usize;
+            let i10 = ((y0 * sw + x1) * 4) as usize;
+            let i01 = ((y1 * sw + x0) * 4) as usize;
+            let i11 = ((y1 * sw + x1) * 4) as usize;
+            let di = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                let a = f32::from(src[i00 + c]) + (f32::from(src[i10 + c]) - f32::from(src[i00 + c])) * tx;
+                let b = f32::from(src[i01 + c]) + (f32::from(src[i11 + c]) - f32::from(src[i01 + c])) * tx;
+                out[di + c] = (a + (b - a) * ty).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let u = t.clamp(0.0, 1.0);
     [
