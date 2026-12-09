@@ -1112,3 +1112,125 @@ fn m5_files_differ_only_in_crush_lines() {
     let (a_m5, b_m5) = (repo_text(pairs[0].1), repo_text(pairs[1].1));
     check_m5_physics(&a_m5, &b_m5, steel_e, &ranges).unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// Regression test verifying the exact root cause of check 5.4's `+67.5%` / `+66.1%`
+/// `ImplicitEuler` pulse-duration jump on `scenarios/validation_wall_m5.bsn`:
+/// 1) Backward Euler artificial damping (`zeta_num ~ omega * h`) damps crush work before the
+///    operator-split yield pass at `substeps=10` (`h=0.1 ms`), so static crush increases
+///    monotonically toward the explicit limit as `h -> 0` (`10 -> 20 -> 40`).
+/// 2) At `substeps=20` (`h=0.05 ms`), halving numerical damping amplifies a late elastic rebound
+///    oscillation around `t ~ 0.135-0.139 s` just past the `-20 m/s^2` gap-counting threshold
+///    of `pulse::duration`, producing a >50% duration jump that disappears again at `substeps=40`.
+#[test]
+fn implicit_euler_check_5_4_step_size_divergence_root_cause() {
+    let body = crash_sim::format::parse(&repo_text("scenarios/validation_wall_m5.bsn"))
+        .expect("parse validation_wall_m5.bsn");
+    let sensor: Vec<usize> = body
+        .groups
+        .iter()
+        .find(|g| g.name == "sensor")
+        .expect("sensor group")
+        .nodes
+        .iter()
+        .map(|id| body.node_index(*id).expect("sensor node"))
+        .collect();
+    let rear: Vec<usize> = body
+        .groups
+        .iter()
+        .find(|g| g.name == "rear")
+        .expect("rear group")
+        .nodes
+        .iter()
+        .map(|id| body.node_index(*id).expect("rear node"))
+        .collect();
+    let front: Vec<usize> = body
+        .groups
+        .iter()
+        .find(|g| g.name == "front")
+        .expect("front group")
+        .nodes
+        .iter()
+        .map(|id| body.node_index(*id).expect("front node"))
+        .collect();
+
+    let run_at_substeps = |substeps: u32| -> (f64, f64, f64) {
+        let h = 0.001 / f64::from(substeps);
+        let solver = ImplicitEuler::new(M5_TOLERANCES).expect("ImplicitEuler");
+        let cfg = Config {
+            dt: 0.001,
+            substeps: 1,
+            duration: 0.25,
+            gravity: 0.0,
+            ..Config::default()
+        };
+        let mut sim = Sim::from_car_with_solver(cfg, &body, Box::new(solver))
+            .expect("Sim::from_car_with_solver");
+        sim.cfg.dt = h;
+        sim.cfg.substeps = 1;
+
+        let mean_x = |s: &Sim, ix: &[usize]| -> f64 {
+            ix.iter().map(|&i| s.pos[i].x).sum::<f64>() / ix.len() as f64
+        };
+        let mean_u = |s: &Sim| -> f64 {
+            let (mut p, mut m) = (0.0, 0.0);
+            for &i in &sensor {
+                p += s.mass[i] * s.vel[i].x;
+                m += s.mass[i];
+            }
+            p / m
+        };
+
+        let n_sub = (0.25 / h).round() as usize;
+        let mut u = Vec::with_capacity(n_sub + 1);
+        let l0 = (mean_x(&sim, &front) - mean_x(&sim, &rear)).abs();
+        let mut contact: Option<usize> = None;
+        u.push(mean_u(&sim));
+        for k in 1..=n_sub {
+            sim.advance();
+            assert!(sim.check().is_ok(), "unstable at substep {k}");
+            u.push(mean_u(&sim));
+            if contact.is_none()
+                && sim.planes[1..]
+                    .iter()
+                    .any(|pl| sim.pos.iter().any(|p| (*p - pl.point).dot(pl.normal) <= 1e-9))
+            {
+                contact = Some(k);
+            }
+        }
+        let kc = contact.expect("wall contact");
+        let n_win = (0.15 / h * (1.0 + 1e-9)).floor() as usize + 1;
+        let accel: Vec<f64> = u.windows(2).map(|w| (w[1] - w[0]) / h).collect();
+        let f60 = crash_sim::pulse::cfc_filter(&accel, h, 60.0).expect("cfc60");
+        let win = &f60[kc - 1..kc - 1 + n_win];
+        let dur = crash_sim::pulse::duration(win, h, 20.0)
+            .expect("duration")
+            .expect("pulse above 20 m/s^2 threshold");
+        let dv = crash_sim::pulse::delta_v(win, h).expect("delta_v");
+        let crush = l0 - (mean_x(&sim, &front) - mean_x(&sim, &rear)).abs();
+        (dur, dv, crush)
+    };
+
+    let (dur10, dv10, crush10) = run_at_substeps(10);
+    let (dur20, dv20, crush20) = run_at_substeps(20);
+    let (dur40, _dv40, crush40) = run_at_substeps(40);
+
+    // 1. Artificial numerical damping decreases as h -> 0, so crush depth increases monotonically.
+    assert!(
+        crush10 < crush20 && crush20 < crush40,
+        "expected monotonic crush increase as numerical damping shrinks: {crush10:.4} < {crush20:.4} < {crush40:.4}"
+    );
+    // 2. Reduced damping at h=0.05 ms raises rebound |dv| and crosses the -20 m/s^2 threshold cliff.
+    assert!(
+        dv20.abs() > dv10.abs(),
+        "expected higher |dv20| from lower numerical damping: dv10={dv10:.4}, dv20={dv20:.4}"
+    );
+    let rel_jump = (dur20 - dur10) / dur10;
+    assert!(
+        rel_jump > 0.50,
+        "expected >50% duration jump at substeps=20 due to late tail rebound crossing threshold: dur10={dur10:.4} dur20={dur20:.4} ({rel_jump:+.3})"
+    );
+    assert!(
+        dur40 < 0.115 && dur20 > dur40 * 1.25,
+        "expected duration cliff to recede cleanly at substeps=40: dur10={dur10:.4} dur20={dur20:.4} dur40={dur40:.4}"
+    );
+}

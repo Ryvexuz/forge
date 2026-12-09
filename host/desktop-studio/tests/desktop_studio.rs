@@ -2090,3 +2090,219 @@ fn desktop_studio_smoke_reports_metrics_and_rss() {
         peak_rss_mib
     );
 }
+
+#[test]
+fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
+    use desktop_studio::modes_ui::resolve_scratch_file;
+    use desktop_studio::{
+        DesktopStudioApp, JsonValue, StudioSessionData, parse_json_str,
+        run_smoke_session_with_options, verify_portable_game_package,
+    };
+    use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
+    use live_link::{export_glb_bytes, import_glb_mesh_bytes};
+    use studio_shell::{AudioMasterFx, StudioId};
+
+    // 1. Author a non-demo scene in an active DesktopStudioApp (3 custom entities, 1 sculpt stamp,
+    //    Volcanic biome, LowPass audio FX, custom paint dab, non-default nodegraph params).
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.select_studio(StudioId::Audio);
+    app.run_script_text("set_biome volcanic").unwrap();
+    app.workspace.interactive.audio.master_fx = AudioMasterFx::LowPass;
+    app.workspace.interactive.audio.bpm = 138.0;
+    app.proc_graph.set_blend_factor(0.35).unwrap();
+    app.proc_graph.set_solid_luma(0.55).unwrap();
+    app.workspace.interactive.paint.begin_stroke();
+    app.workspace.interactive.paint.paint_dab(0.25, 0.75);
+
+    app.sculpt_stamps.push(SculptStamp {
+        center: [2.5, 0.0, -3.5],
+        radius: 6.0,
+        delta_y: 3.25,
+    });
+    app.placed_entities = vec![
+        LevelEntity {
+            id: 41,
+            name: "authored_spawn_pad".to_string(),
+            kind: LevelEntityKind::PlayerSpawn,
+            pos: [-4.0, 1.5, 2.0],
+            yaw: 0.75,
+            speed: 0.0,
+        },
+        LevelEntity {
+            id: 42,
+            name: "authored_beacon_crystal".to_string(),
+            kind: LevelEntityKind::Crystal,
+            pos: [6.0, 2.0, -5.0],
+            yaw: 0.0,
+            speed: 0.0,
+        },
+        LevelEntity {
+            id: 43,
+            name: "authored_sentinel_prop".to_string(),
+            kind: LevelEntityKind::Prop,
+            pos: [1.0, 1.0, 8.0],
+            yaw: 1.57,
+            speed: 0.0,
+        },
+    ];
+
+    let active_pkg_dir = resolve_scratch_file("authored_active_pkg");
+    let _ = std::fs::remove_dir_all(&active_pkg_dir);
+    let summary = app.export_portable_game_package(&active_pkg_dir, None).unwrap();
+    assert!(summary.contains("authored=true"), "summary={summary}");
+    assert!(verify_portable_game_package(&active_pkg_dir).unwrap() >= 5);
+
+    // Verify export_manifest.json flags and exact 3 authored entities (NOT the 8-entity demo)
+    let manifest_json = parse_json_str(
+        &std::fs::read_to_string(active_pkg_dir.join("export_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest_json.field("schema_version").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(manifest_json.field("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(manifest_json.field("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
+    let scene_obj = manifest_json.field("scene").unwrap();
+    assert_eq!(scene_obj.field("entity_count").and_then(JsonValue::as_u64), Some(3));
+    assert_eq!(scene_obj.field("sculpt_stamp_count").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(scene_obj.field("biome").and_then(JsonValue::as_str), Some("volcanic"));
+
+    // Reload packaged files into an independent DesktopStudioApp and assert exact parity
+    let mut reloaded = DesktopStudioApp::new();
+    let loaded_sess = reloaded
+        .load_session_from_path(&active_pkg_dir.join("assets").join("session.bssession"))
+        .unwrap();
+    let loaded_lvl = reloaded
+        .load_level_from_path(&active_pkg_dir.join("assets").join("level.bslevel"))
+        .unwrap();
+    assert_eq!(loaded_lvl.entities.len(), 3);
+    assert_eq!(loaded_lvl.entities[0].name, "authored_spawn_pad");
+    assert_eq!(loaded_lvl.entities[1].name, "authored_beacon_crystal");
+    assert_eq!(loaded_lvl.entities[2].name, "authored_sentinel_prop");
+    assert_eq!(loaded_lvl.sculpt_stamps.len(), 1);
+    assert!((loaded_lvl.sculpt_stamps[0].delta_y - 3.25).abs() < 1e-4);
+    assert_eq!(loaded_lvl.biome, LevelBiome::Volcanic);
+    assert_eq!(loaded_sess.audio_fx, AudioMasterFx::LowPass);
+    assert!((loaded_sess.audio_bpm - 138.0).abs() < 1e-4);
+    assert!((loaded_sess.nodegraph_blend - 0.35).abs() < 1e-4);
+    assert!((loaded_sess.nodegraph_solid - 0.55).abs() < 1e-4);
+    assert_eq!(reloaded.active_studio, StudioId::Audio);
+
+    // 2. Test CLI `--level` + `--glb` + `--session` + `--package-game` via the compiled binary
+    let cli_inputs_dir = resolve_scratch_file("authored_cli_inputs");
+    let cli_pkg_dir = resolve_scratch_file("authored_cli_pkg");
+    let _ = std::fs::remove_dir_all(&cli_inputs_dir);
+    let _ = std::fs::remove_dir_all(&cli_pkg_dir);
+    std::fs::create_dir_all(&cli_inputs_dir).unwrap();
+
+    let mut custom_level = PlayableLevel::new("cliffside_custom_level");
+    custom_level.biome = LevelBiome::Forest;
+    custom_level.entities = vec![
+        LevelEntity {
+            id: 7,
+            name: "cli_spawn".to_string(),
+            kind: LevelEntityKind::PlayerSpawn,
+            pos: [0.0, 2.0, 0.0],
+            yaw: 0.25,
+            speed: 0.0,
+        },
+        LevelEntity {
+            id: 8,
+            name: "cli_drone".to_string(),
+            kind: LevelEntityKind::PatrolDrone,
+            pos: [5.0, 2.0, 5.0],
+            yaw: 1.0,
+            speed: 7.25,
+        },
+    ];
+    let in_level_path = cli_inputs_dir.join("custom.bslevel");
+    custom_level.save_to_path(&in_level_path).unwrap();
+
+    // Distinct custom GLB pyramid (4 verts, 4 tris) so we verify it is NOT overwritten by hero GLB
+    let custom_glb_bytes = export_glb_bytes(
+        "authored_pyramid_prop",
+        &[
+            [0.0, 1.5, 0.0],
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [0.0, 0.0, 1.2],
+        ],
+        &[
+            [0.0, 1.0, 0.0],
+            [-0.5, 0.5, -0.5],
+            [0.5, 0.5, -0.5],
+            [0.0, 0.5, 0.6],
+        ],
+        &[[0.9, 0.2, 0.1]; 4],
+        &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+    )
+    .unwrap();
+    let in_glb_path = cli_inputs_dir.join("custom.glb");
+    std::fs::write(&in_glb_path, &custom_glb_bytes).unwrap();
+
+    let mut custom_sess =
+        StudioSessionData::from_text("BSSESSION 1\nstudio=0\nbiome=forest\n").unwrap();
+    custom_sess.biome = LevelBiome::Forest;
+    custom_sess.audio_fx = AudioMasterFx::WarmDrive;
+    custom_sess.nodegraph_blend = 0.80;
+    let in_sess_path = cli_inputs_dir.join("custom.bssession");
+    custom_sess.save_to_path(&in_sess_path).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_broadsword-studio");
+    let out = std::process::Command::new(exe)
+        .arg("--level")
+        .arg(&in_level_path)
+        .arg("--glb")
+        .arg(&in_glb_path)
+        .arg("--session")
+        .arg(&in_sess_path)
+        .arg("--package-game")
+        .arg(&cli_pkg_dir)
+        .output()
+        .expect("spawn broadsword-studio --package-game");
+    assert!(
+        out.status.success(),
+        "broadsword-studio --package-game failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let verified_files = verify_portable_game_package(&cli_pkg_dir).unwrap();
+    assert!(verified_files >= 7, "expected >=7 files incl. exe, got {verified_files}");
+
+    let cli_manifest = parse_json_str(
+        &std::fs::read_to_string(cli_pkg_dir.join("export_manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cli_manifest.field("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(cli_manifest.field("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
+    let exe_obj = cli_manifest.field("executable").unwrap();
+    assert_eq!(exe_obj.field("present").and_then(JsonValue::as_bool), Some(true));
+    let exe_sha = exe_obj.field("sha256").and_then(JsonValue::as_str).unwrap();
+    assert_eq!(exe_sha.len(), 64);
+
+    let pkg_glb_bytes = std::fs::read(cli_pkg_dir.join("assets").join("hero_character.glb")).unwrap();
+    assert_eq!(pkg_glb_bytes, custom_glb_bytes);
+    let decoded_glb = import_glb_mesh_bytes(&pkg_glb_bytes).unwrap();
+    assert_eq!(decoded_glb.name, "authored_pyramid_prop");
+    assert_eq!(decoded_glb.indices.len(), 4);
+
+    let pkg_lvl = PlayableLevel::load_from_path(&cli_pkg_dir.join("assets").join("level.bslevel")).unwrap();
+    assert_eq!(pkg_lvl.name, "cliffside_custom_level");
+    assert_eq!(pkg_lvl.entities.len(), 2);
+    assert_eq!(pkg_lvl.entities[1].name, "cli_drone");
+
+    let smoke = run_smoke_session_with_options(
+        Some(&cli_pkg_dir.join("assets").join("level.bslevel")),
+        Some(&cli_pkg_dir.join("assets").join("hero_character.glb")),
+        Some(&cli_pkg_dir.join("assets").join("session.bssession")),
+        true,
+        2,
+        false,
+    )
+    .unwrap();
+    assert_eq!(smoke.frames, 2);
+    assert_eq!(smoke.core_copies, 0);
+
+    let _ = std::fs::remove_dir_all(&active_pkg_dir);
+    let _ = std::fs::remove_dir_all(&cli_inputs_dir);
+    let _ = std::fs::remove_dir_all(&cli_pkg_dir);
+}

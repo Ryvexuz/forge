@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use desktop_studio::{
-    analyze_latency_csv_path, export_deliverables_bundle, export_portable_game_package,
+    analyze_latency_csv_path, export_deliverables_bundle, export_portable_game_package_with_cli,
     run_interactive_with_cli, run_smoke_session_with_options, run_studio_script_file,
 };
 
@@ -165,7 +165,14 @@ fn main() {
     }
 
     if let Some(dir) = package_game_dir {
-        match export_portable_game_package(&dir, None) {
+        match export_portable_game_package_with_cli(
+            &dir,
+            None,
+            level_path.as_deref(),
+            obj_path.as_deref(),
+            glb_path.as_deref(),
+            session_path.as_deref(),
+        ) {
             Ok(summary) => {
                 println!("broadsword_studio: {summary}");
                 return;

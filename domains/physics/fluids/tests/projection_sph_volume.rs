@@ -283,7 +283,7 @@ fn sph_dam_break_and_mass_budget() {
         ritter_failures.join("\n")
     );
 
-    // Enclosed tank conservation test
+    // Enclosed tank conservation & genuine fluid continuity test
     let mut tank_sim = SphSim::new_block(
         inv.tank.lx,
         inv.tank.ly,
@@ -303,21 +303,127 @@ fn sph_dam_break_and_mass_budget() {
     let init_err = (m0 - inv.tank.expected_initial_mass).abs() / inv.tank.expected_initial_mass;
     assert!(init_err <= config.mass_rel_tol);
 
-    for _ in 0..inv.tank.steps {
+    let c0 = tank_sim.continuity_metrics();
+    assert!(
+        (c0.mean_rho_ratio - 1.0).abs() < 0.02,
+        "initial mean_rho / rest_density out of band: {}",
+        c0.mean_rho_ratio
+    );
+    let sample_stride = (inv.tank.steps / 5).max(1);
+    let mut max_rho_ratio_err = (c0.mean_rho_ratio - 1.0).abs();
+    let mut max_eff_vol_drift = 0.0_f64;
+    let mut min_bbox_area = c0.bbox_area;
+    let mut max_bbox_area = c0.bbox_area;
+    let mut max_div_rms = c0.velocity_divergence_rms;
+    let mut step_rho_ratios = vec![c0.mean_rho_ratio];
+
+    for step in 0..inv.tank.steps {
         tank_sim.step(inv.tank.dt, &config).expect("SPH tank step");
+        if (step + 1) % sample_stride == 0 || step + 1 == inv.tank.steps {
+            let cm = tank_sim.continuity_metrics();
+            max_rho_ratio_err = max_rho_ratio_err.max((cm.mean_rho_ratio - 1.0).abs());
+            max_eff_vol_drift =
+                max_eff_vol_drift.max((cm.effective_volume - c0.effective_volume).abs() / c0.effective_volume);
+            min_bbox_area = min_bbox_area.min(cm.bbox_area);
+            max_bbox_area = max_bbox_area.max(cm.bbox_area);
+            max_div_rms = max_div_rms.max(cm.velocity_divergence_rms);
+            step_rho_ratios.push(cm.mean_rho_ratio);
+        }
     }
     let m_end = tank_sim.total_mass();
     let mass_drift = (m_end - m0).abs() / m0;
+    // 1) Particle-mass invariance (constant particle mass array check)
     MetricReport {
         case_name: "sph_closed_tank".to_string(),
         resolution: format!("spacing={}", inv.tank.spacing),
-        norm: "mass_rel_drift".to_string(),
+        norm: "particle_mass_rel_drift".to_string(),
         measured: mass_drift,
         bound: config.mass_rel_tol,
         samples: tank_sim.pos.len(),
     }
     .check_budget()
-    .expect("SPH tank mass budget");
+    .expect("SPH tank particle-mass invariance budget");
+
+    // 2) Genuine density/volume continuity & divergence checks over simulation steps
+    MetricReport {
+        case_name: "sph_closed_tank_continuity".to_string(),
+        resolution: format!("spacing={}", inv.tank.spacing),
+        norm: "max_abs_mean_rho_over_rho0_err".to_string(),
+        measured: max_rho_ratio_err,
+        bound: 0.03,
+        samples: step_rho_ratios.len(),
+    }
+    .check_budget()
+    .expect("SPH closed tank density continuity budget");
+
+    MetricReport {
+        case_name: "sph_closed_tank_continuity".to_string(),
+        resolution: format!("spacing={}", inv.tank.spacing),
+        norm: "max_effective_volume_rel_drift".to_string(),
+        measured: max_eff_vol_drift,
+        bound: 0.03,
+        samples: step_rho_ratios.len(),
+    }
+    .check_budget()
+    .expect("SPH closed tank effective volume continuity budget");
+
+    let tank_domain_area = inv.tank.lx * inv.tank.ly;
+    assert!(
+        min_bbox_area >= 0.80 * c0.bbox_area && max_bbox_area <= tank_domain_area,
+        "SPH tank fluid bbox area drifted out of physical bounds: min={min_bbox_area:.6} max={max_bbox_area:.6} init={:.6} domain={tank_domain_area:.6}",
+        c0.bbox_area
+    );
+    let step_vol_strain_rms = max_div_rms * inv.tank.dt;
+    MetricReport {
+        case_name: "sph_closed_tank_continuity".to_string(),
+        resolution: format!("spacing={}", inv.tank.spacing),
+        norm: "max_dt_velocity_div_rms".to_string(),
+        measured: step_vol_strain_rms,
+        bound: 0.05,
+        samples: step_rho_ratios.len(),
+    }
+    .check_budget()
+    .expect("SPH closed tank step velocity divergence budget");
+    // Verify density does not monotonically diverge toward the end of the run
+    let final_rho_err = (step_rho_ratios.last().unwrap() - 1.0).abs();
+    assert!(
+        final_rho_err < 0.03,
+        "final mean_rho/rho0 diverged: {}",
+        step_rho_ratios.last().unwrap()
+    );
+
+    // Continuity negative control: disabling pressure leaves particle mass invariant (0.0 drift)
+    // while fluid bounding area collapses under gravity (proving particle-mass-only check is blind).
+    let mut no_p_tank = SphSim::new_block(
+        inv.tank.lx,
+        inv.tank.ly,
+        inv.tank.fluid_x_min,
+        inv.tank.fluid_x_max,
+        inv.tank.fluid_y_min,
+        inv.tank.fluid_y_max,
+        inv.tank.spacing,
+        inv.tank.rho0,
+        inv.tank.gravity,
+        10.0,
+        false,
+        &config,
+    )
+    .expect("create pressure-disabled tank SPH");
+    for _ in 0..inv.tank.steps {
+        if no_p_tank.step(inv.tank.dt, &config).is_err() {
+            break;
+        }
+    }
+    let no_p_mass_drift = (no_p_tank.total_mass() - m0).abs() / m0;
+    assert!(no_p_mass_drift <= config.mass_rel_tol);
+    let no_p_cm = no_p_tank.continuity_metrics();
+    assert!(
+        no_p_cm.bbox_area < 0.55 * c0.bbox_area,
+        "pressure-disabled closed tank must fail volume/area continuity even though particle mass is constant: area={:.6} vs init={:.6}",
+        no_p_cm.bbox_area,
+        c0.bbox_area
+    );
+
     let frame = tank_sim.to_particle_frame(&config).expect("particle frame");
     assert_eq!(frame.particles.len(), tank_sim.pos.len());
 

@@ -692,3 +692,37 @@ fn wave_i_audio_master_fx_and_dev_symbol_jump() {
     );
     assert_eq!(ws.context.core_copies, 0);
 }
+
+#[test]
+fn honest_ui_indicators_use_real_step_counts_and_transparent_solver_labels() {
+    let mut ws = StudioWorkspace::default();
+    let (step_uri, step_txt) = ws
+        .interactive
+        .cad
+        .export_step_and_publish(&mut ws.context.doc)
+        .unwrap();
+    let parsed = live_link::step_brep_summary(&step_txt);
+    assert_eq!(parsed.face_count, 6);
+    assert_eq!(parsed.vertex_count, 8);
+    assert_eq!(parsed.triangle_count, 12);
+    assert_eq!(ws.interactive.cad.last_step_face_count, parsed.face_count);
+    assert_eq!(ws.interactive.cad.last_vert_count, parsed.vertex_count);
+    assert_eq!(ws.interactive.cad.last_tri_count, parsed.triangle_count);
+    assert!(ws.context.doc.db.get_by_uri(&step_uri).is_some());
+
+    assert!(ws.interactive.eda.drc_summary.contains("16x10 GRID DRC"));
+    assert_eq!(ws.interactive.eda.drc_engine, "16x10_grid_clearance");
+
+    assert!(ws.interactive.sim.solver_label.contains("1D"));
+    let sim_out = execute_studio_preset(&mut ws, StudioId::SimAnalysis).unwrap();
+    let sim_rec = ws.context.doc.db.get_by_uri(&sim_out.artifact_uri).unwrap();
+    let sim_report = String::from_utf8_lossy(&sim_rec.payload);
+    assert!(sim_report.contains("1d_euler_bernoulli_analytic"));
+    assert!(!sim_report.contains("cfd=ok"));
+    assert!(!sim_report.contains("multiphysics=ok"));
+
+    let dev_out = execute_studio_preset(&mut ws, StudioId::DevSelfHost).unwrap();
+    let dev_rec = ws.context.doc.db.get_by_uri(&dev_out.artifact_uri).unwrap();
+    let dev_report = String::from_utf8_lossy(&dev_rec.payload);
+    assert!(!dev_report.contains("check-deps=0_violations"));
+}

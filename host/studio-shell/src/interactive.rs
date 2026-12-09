@@ -12,6 +12,7 @@ use live_link::{
     encode_pcm16_stereo_wav_bytes, encode_pcm16_wav_bytes, export_dem_contour_svg, export_edl_text,
     export_parametric_gcode, export_parametric_step_ap214, export_pcb_excellon_drl,
     export_pcb_gerber_rs274x, export_rgba_png_bytes, generate_synthetic_dem_ascii,
+    step_brep_summary,
 };
 
 const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
@@ -38,6 +39,8 @@ pub struct CadStudioState {
     pub last_stl_bytes: usize,
     pub last_gcode_bytes: usize,
     pub last_tri_count: usize,
+    pub last_vert_count: usize,
+    pub last_step_face_count: usize,
 }
 
 impl Default for CadStudioState {
@@ -50,6 +53,8 @@ impl Default for CadStudioState {
             last_stl_bytes: 0,
             last_gcode_bytes: 0,
             last_tri_count: 0,
+            last_vert_count: 0,
+            last_step_face_count: 0,
         }
     }
 }
@@ -92,13 +97,11 @@ impl CadStudioState {
         let part_name = self.solid_name();
         let step_text = export_parametric_step_ap214(part_name, self.dims_m, self.fillet_r_m)?;
 
-        let segs = if self.fillet_r_m > 1e-4 { 6 } else { 2 };
-        let tri_count = match self.solid_kind_idx % 3 {
-            0 => 192 + segs * 48,
-            1 => 240 + segs * 48,
-            _ => 96 + segs * 24,
-        };
-        let vert_count = tri_count / 2 + 12;
+        // Derive vertex, face, and fan-triangulated triangle counts directly from the exported STEP B-rep.
+        let summary = step_brep_summary(&step_text);
+        let step_face_count = summary.face_count;
+        let vert_count = summary.vertex_count.max(1);
+        let tri_count = summary.triangle_count.max(1);
 
         let rec = doc
             .publish_cad_part(
@@ -119,11 +122,15 @@ impl CadStudioState {
         meta.insert("format".into(), "STEP-AP214".into());
         meta.insert("part".into(), part_name.into());
         meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        meta.insert("step_faces".into(), step_face_count.to_string());
+        meta.insert("verts".into(), vert_count.to_string());
         meta.insert("tris".into(), tri_count.to_string());
 
         let step_bytes = step_text.as_bytes().to_vec();
         self.last_step_bytes = step_bytes.len();
         self.last_tri_count = tri_count;
+        self.last_vert_count = vert_count;
+        self.last_step_face_count = step_face_count;
 
         let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
         let _ = doc.db.add_dependency(step_id, rec.asset_id);
@@ -1774,6 +1781,7 @@ pub struct EdaStudioState {
     pub bottom_copper: Vec<bool>,
     pub drc_violations: usize,
     pub drc_summary: String,
+    pub drc_engine: String,
     pub last_gerber_bytes: usize,
 }
 
@@ -1814,7 +1822,8 @@ impl Default for EdaStudioState {
             top_copper: vec![false; width * height],
             bottom_copper: vec![false; width * height],
             drc_violations: 0,
-            drc_summary: "DRC OK".to_string(),
+            drc_summary: "16x10 GRID DRC: 0 ERR".to_string(),
+            drc_engine: "16x10_grid_clearance".to_string(),
             last_gerber_bytes: 0,
         };
         for gx in 3..=12 {
@@ -1854,6 +1863,7 @@ impl EdaStudioState {
         let _ = self.run_drc();
     }
 
+    /// Checks simplified 16x10 grid board-edge clearance and pad-short rules (not a full `eda-pcb` DRC).
     pub fn run_drc(&mut self) -> usize {
         let mut violations = 0usize;
         for gy in 0..self.height {
@@ -1863,7 +1873,7 @@ impl EdaStudioState {
                     if !grid[idx] {
                         continue;
                     }
-                    // Board-edge clearance keepout
+                    // Board-edge clearance keepout on the 16x10 interactive cell grid
                     if gx == 0 || gx + 1 == self.width || gy == 0 || gy + 1 == self.height {
                         violations += 1;
                         continue;
@@ -1882,11 +1892,12 @@ impl EdaStudioState {
                 }
             }
         }
+        self.drc_engine = "16x10_grid_clearance".to_string();
         self.drc_violations = violations;
         self.drc_summary = if violations == 0 {
-            "DRC PASS: 0 ERRORS".to_string()
+            "16x10 GRID DRC: 0 ERR".to_string()
         } else {
-            format!("DRC FAIL: {violations} CLEARANCE")
+            format!("16x10 GRID DRC: {violations} CLEARANCE")
         };
         violations
     }
@@ -1925,6 +1936,7 @@ impl EdaStudioState {
         let mut meta = BTreeMap::new();
         meta.insert("format".into(), "rs274x".into());
         meta.insert("layer".into(), self.active_layer.to_string());
+        meta.insert("drc_engine".into(), self.drc_engine.clone());
         meta.insert("drc_violations".into(), self.drc_violations.to_string());
         doc.db
             .upsert(&uri, AssetKind::Generic, gbr.as_bytes().to_vec(), meta);
@@ -1950,6 +1962,8 @@ pub struct SimStudioState {
     pub max_deflection_mm: f32,
     pub max_stress_mpa: f32,
     pub safety_factor: f32,
+    pub natural_freq_hz: f32,
+    pub solver_label: String,
     pub profile_y: [f32; 16],
     pub solve_count: u64,
 }
@@ -1964,6 +1978,8 @@ impl Default for SimStudioState {
             max_deflection_mm: 0.0,
             max_stress_mpa: 0.0,
             safety_factor: 1.0,
+            natural_freq_hz: 0.0,
+            solver_label: "1D BEAM ANALYTIC".to_string(),
             profile_y: [0.0; 16],
             solve_count: 0,
         };
@@ -2000,6 +2016,7 @@ impl SimStudioState {
         }
     }
 
+    /// Evaluates the simplified 1D Euler-Bernoulli analytic beam estimator (not a full 3D `fem` mesh solve).
     pub fn solve_fem(&mut self) {
         let p_n = f64::from(self.load_kn) * 1000.0;
         let e_pa = f64::from(self.stiffness_gpa) * 1.0e9;
@@ -2009,25 +2026,44 @@ impl SimStudioState {
         let h = 0.14_f64;
         let inertia = (b * h * h * h) / 12.0;
         let section_z = inertia / (h * 0.5);
+        let mass_per_len = 7850.0 * b * h;
 
-        let (k_def, k_mom) = match self.preset_idx % 3 {
-            0 => (1.0 / 3.0, 1.0),     // End-loaded cantilever: P L^3 / 3EI, M = P L
-            1 => (1.0 / 48.0, 0.25),   // Mid-span simply supported: P L^3 / 48EI, M = P L / 4
-            _ => (1.0 / 16.0, 0.35),   // Pin-jointed Warren truss equiv stiffness
+        let (k_def, k_mom, freq_coeff, label) = match self.preset_idx % 3 {
+            0 => (
+                1.0 / 3.0,
+                1.0,
+                1.8751_f64.powi(2) / (f64::from(TAU) * l * l),
+                "1D BEAM ANALYTIC",
+            ),
+            1 => (
+                1.0 / 48.0,
+                0.25,
+                std::f64::consts::PI.powi(2) / (f64::from(TAU) * l * l),
+                "1D BEAM ANALYTIC",
+            ),
+            _ => (
+                1.0 / 16.0,
+                0.35,
+                (1.4 * std::f64::consts::PI).powi(2) / (f64::from(TAU) * l * l),
+                "1D EQUIV ESTIMATE",
+            ),
         };
 
         let delta_m = k_def * p_n * l * l * l / (e_pa * inertia);
         let max_moment = k_mom * p_n * l;
         let stress_pa = max_moment / section_z;
+        let nat_freq_hz = freq_coeff * (e_pa * inertia / mass_per_len).sqrt();
 
         self.max_deflection_mm = (delta_m * 1000.0) as f32;
         self.max_stress_mpa = (stress_pa / 1.0e6) as f32;
         self.safety_factor = (250.0 / self.max_stress_mpa.max(0.1)).clamp(0.1, 99.9);
+        self.natural_freq_hz = nat_freq_hz as f32;
+        self.solver_label = label.to_string();
 
         for i in 0..16 {
             let u = i as f32 / 15.0;
             let shape = match self.preset_idx % 3 {
-                0 => 0.5 * u * u * (3.0 - u), // cantilever curve 0..1
+                0 => 0.5 * u * u * (3.0 - u),
                 1 => (std::f32::consts::PI * u).sin(),
                 _ => {
                     let tri = 1.0 - (2.0 * u - 1.0).abs();
@@ -2042,18 +2078,21 @@ impl SimStudioState {
     pub fn publish_fem_to_live_doc(&mut self, doc: &mut LiveDocument) -> String {
         self.solve_fem();
         let payload = format!(
-            "{{\"preset\":\"{}\",\"load_kn\":{:.2},\"E_gpa\":{:.1},\"deflection_mm\":{:.4},\"stress_mpa\":{:.2},\"sf\":{:.2}}}",
+            "{{\"preset\":\"{}\",\"solver\":\"{}\",\"load_kn\":{:.2},\"E_gpa\":{:.1},\"deflection_mm\":{:.4},\"stress_mpa\":{:.2},\"sf\":{:.2},\"natural_freq_hz\":{:.2}}}",
             self.preset_name(),
+            self.solver_label,
             self.load_kn,
             self.stiffness_gpa,
             self.max_deflection_mm,
             self.max_stress_mpa,
             self.safety_factor,
+            self.natural_freq_hz,
         );
         let uri = "sim://fem/beam_solution.json".to_string();
         let mut meta = BTreeMap::new();
         meta.insert("format".into(), "fem_json".into());
         meta.insert("preset".into(), self.preset_name().to_string());
+        meta.insert("solver".into(), self.solver_label.clone());
         doc.db.upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
         uri
     }

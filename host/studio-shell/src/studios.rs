@@ -132,23 +132,29 @@ pub fn execute_studio_preset(
 
     let (uri, kind, payload): (String, AssetKind, Vec<u8>) = match studio {
         StudioId::Dcc => {
+            let paint = &ws.interactive.paint;
             let mesh = ws.context.doc.db.upsert(
                 "dcc://hero/character_mesh",
                 AssetKind::Mesh,
-                b"mesh:verts=2048;rig=biped;clip=idle;render=pbr".to_vec(),
+                format!(
+                    "preset=dcc_placeholder;mode=Model;canvas={}x{};strokes={}",
+                    paint.width, paint.height, paint.stroke_count
+                )
+                .into_bytes(),
                 meta.clone(),
             );
+            let tex_payload: Vec<u8> = paint.pixels.iter().flat_map(|px| px.iter().copied()).collect();
             let render = ws.context.doc.db.upsert(
-                "dcc://hero/turntable_render",
+                "dcc://hero/albedo_preview",
                 AssetKind::Texture,
-                b"rgba:1024x1024:turntable".to_vec(),
+                tex_payload.clone(),
                 meta.clone(),
             );
             let _ = ws.context.doc.db.add_dependency(render, mesh);
             (
-                "dcc://hero/turntable_render".to_string(),
+                "dcc://hero/albedo_preview".to_string(),
                 AssetKind::Texture,
-                b"rgba:1024x1024:turntable".to_vec(),
+                tex_payload,
             )
         }
         StudioId::ImageTexture => {
@@ -170,32 +176,38 @@ pub fn execute_studio_preset(
             )
         }
         StudioId::Cad => {
+            let (step_uri, step_txt) = ws.interactive.cad.export_step_and_publish(&mut ws.context.doc)?;
+            let summary = live_link::step_brep_summary(&step_txt);
             let rec = ws
                 .context
                 .doc
-                .publish_cad_part("motor_mount_v1", [0.12, 0.08, 0.03], MaterialSpec::aluminum_6061(), 128, 240)
+                .publish_cad_part(
+                    "motor_mount_v1",
+                    [0.12, 0.08, 0.03],
+                    MaterialSpec::aluminum_6061(),
+                    summary.vertex_count.max(1),
+                    summary.triangle_count.max(1),
+                )
                 .map_err(|e| e.to_string())?;
-            let _ = ws.interactive.cad.export_step_and_publish(&mut ws.context.doc)?;
-            let gcode_id = ws.context.doc.db.upsert(
-                "cad://mfg/motor_mount_v1.nc",
-                AssetKind::Generic,
-                format!("G90\nG0 Z5.0\nG1 X120 Y80 F600\nM30 ;mass={:.4}", rec.phys.mass_kg)
-                    .into_bytes(),
-                meta.clone(),
-            );
-            let _ = ws.context.doc.db.add_dependency(gcode_id, rec.asset_id);
-            (
-                "cad://mfg/motor_mount_v1.nc".to_string(),
-                AssetKind::Generic,
-                format!("G90\nG0 Z5.0\nG1 X120 Y80 F600\nM30 ;mass={:.4}", rec.phys.mass_kg)
-                    .into_bytes(),
-            )
+            let (gcode_uri, gcode_txt) = ws
+                .interactive
+                .cad
+                .export_gcode_and_publish(&mut ws.context.doc)?;
+            if let Some(step_rec) = ws.context.doc.db.get_by_uri(&step_uri).map(|r| r.id) {
+                let _ = ws.context.doc.db.add_dependency(step_rec, rec.asset_id);
+            }
+            if let Some(gcode_rec) = ws.context.doc.db.get_by_uri(&gcode_uri).map(|r| r.id) {
+                let _ = ws.context.doc.db.add_dependency(gcode_rec, rec.asset_id);
+            }
+            (gcode_uri, AssetKind::Generic, gcode_txt.into_bytes())
         }
-        StudioId::Media => (
-            "media://deliverables/reel_master.mp4".to_string(),
-            AssetKind::Generic,
-            b"video=1920x1080@60fps;grade=aces;audio=stereo_48khz_-14lufs".to_vec(),
-        ),
+        StudioId::Media => {
+            let (uri, edl) = ws
+                .interactive
+                .media
+                .export_edl_and_publish(&mut ws.context.doc)?;
+            (uri, AssetKind::Generic, edl.into_bytes())
+        }
         StudioId::Audio => {
             let wav = ws.interactive.audio.synthesize_wav();
             (
@@ -206,9 +218,20 @@ pub fn execute_studio_preset(
         }
         StudioId::SimAnalysis => {
             let _ = ws
+                .interactive
+                .sim
+                .publish_fem_to_live_doc(&mut ws.context.doc);
+            let sim_len = f64::from(ws.interactive.sim.length_m);
+            let _ = ws
                 .context
                 .doc
-                .publish_cad_part("sim_cantilever", [1.0, 0.1, 0.1], MaterialSpec::structural_steel(), 64, 120)
+                .publish_cad_part(
+                    "sim_cantilever",
+                    [sim_len, 0.14, 0.10],
+                    MaterialSpec::structural_steel(),
+                    16,
+                    30,
+                )
                 .map_err(|e| e.to_string())?;
             let after = ws
                 .context
@@ -216,42 +239,68 @@ pub fn execute_studio_preset(
                 .attach_fem_result(
                     "sim_cantilever",
                     FemAnalysisPayload {
-                        max_von_mises_pa: 42.0e6,
-                        safety_factor: 5.95,
-                        max_displacement_m: 1.5e-4,
-                        natural_freq_hz: 57.3,
+                        max_von_mises_pa: f64::from(ws.interactive.sim.max_stress_mpa) * 1.0e6,
+                        safety_factor: f64::from(ws.interactive.sim.safety_factor),
+                        max_displacement_m: f64::from(ws.interactive.sim.max_deflection_mm) * 1.0e-3,
+                        natural_freq_hz: f64::from(ws.interactive.sim.natural_freq_hz).max(1.0),
                     },
                 )
                 .map_err(|e| e.to_string())?;
+            let fem_out = after.fem.as_ref().expect("attached fem");
             (
                 "sim://benchmarks/suite_report".to_string(),
                 AssetKind::Generic,
-                format!("fem=ok;cfd=ok;multiphysics=ok;sf={:.2}", after.fem.unwrap().safety_factor)
-                    .into_bytes(),
+                format!(
+                    "model=1d_euler_bernoulli_analytic;full_3d_fem=not_run;cfd=not_run;preset={};sf={:.2};freq_hz={:.2}",
+                    ws.interactive.sim.preset_name(),
+                    fem_out.safety_factor,
+                    fem_out.natural_freq_hz
+                )
+                .into_bytes(),
             )
         }
         StudioId::DevSelfHost => (
             "dev://workspace/broadsword_selfhost".to_string(),
             AssetKind::Script,
-            b"workspace=projects/forge;check-deps=0_violations;dap=rust+ll".to_vec(),
+            format!(
+                "workspace=projects/forge;crates_scanned={};editing={}",
+                ws.interactive.dev.crates.len(),
+                ws.interactive.dev.editing
+            )
+            .into_bytes(),
         ),
-        StudioId::Eda => (
-            "eda://fab/ctrl_board_gerber.zip".to_string(),
-            AssetKind::Generic,
-            b"gerber=rs274x;layers=4;drc_violations=0;excellon=ok".to_vec(),
-        ),
+        StudioId::Eda => {
+            let (uri, gbr, _drl) = ws
+                .interactive
+                .eda
+                .export_gerber_and_publish(&mut ws.context.doc)?;
+            (uri, AssetKind::Generic, gbr.into_bytes())
+        }
         StudioId::Geo => {
+            let level = ws.interactive.geo.build_playable_level(&mut ws.context.doc)?;
+            let (nx, nz) = ws.interactive.geo.last_dem_dims;
+            let verts = nx * nz;
+            let tris = nx.saturating_sub(1) * nz.saturating_sub(1) * 2;
             let _ = ws
                 .context
                 .doc
-                .publish_cad_part("geo_terrain_patch", [256.0, 42.0, 256.0], MaterialSpec::structural_steel(), 1024, 1800)
+                .publish_cad_part(
+                    "geo_terrain_patch",
+                    [
+                        f64::from(level.terrain_world_size),
+                        f64::from(ws.interactive.geo.elevation_scale),
+                        f64::from(level.terrain_world_size),
+                    ],
+                    MaterialSpec::structural_steel(),
+                    verts,
+                    tris,
+                )
                 .map_err(|e| e.to_string())?;
-            let _ = ws.interactive.geo.build_playable_level(&mut ws.context.doc)?;
-            (
-                "geo://exports/terrain_utm18n_map.svg".to_string(),
-                AssetKind::Generic,
-                b"crs=UTM18N;dem=bilinear;osm_ways=verified;engine_heightfield=linked".to_vec(),
-            )
+            let (svg_uri, svg_txt) = ws
+                .interactive
+                .geo
+                .export_contour_svg_and_publish(&mut ws.context.doc)?;
+            (svg_uri, AssetKind::Generic, svg_txt.into_bytes())
         }
     };
 
