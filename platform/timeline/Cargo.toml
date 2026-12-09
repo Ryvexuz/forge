@@ -7,5 +7,6 @@ edition = "2021"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
+foundation = { path = "../../core/foundation" }
 
 [dev-dependencies]

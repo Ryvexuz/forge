@@ -271,3 +271,134 @@ fn redo_after_full_undo_returns_end_state() {
         assert!(!stack.redo(&mut state).unwrap());
     }
 }
+
+#[test]
+fn undo_stack_api_and_bounded_memory_1000_edits() {
+    use timeline::edit::UndoError;
+
+    assert_eq!(UndoStack::with_capacity(0).unwrap_err(), UndoError::InvalidCapacity);
+    let mut stack = UndoStack::with_capacity(64).unwrap();
+    assert_eq!(stack.capacity(), 64);
+    assert!(stack.is_empty());
+    assert_eq!(stack.len(), 0);
+    assert!(!stack.can_undo());
+    assert!(!stack.can_redo());
+
+    let mut state = initial();
+    state.tracks[0].clips.push(clip(0, 100));
+    for i in 0..1_000_i64 {
+        let delta = if i % 2 == 0 { 10 } else { -10 };
+        stack
+            .apply(
+                &mut state,
+                Edit::MoveClip {
+                    track: 0,
+                    clip: 0,
+                    delta: Time(delta),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(stack.len(), 64);
+    assert_eq!(stack.undo_len(), 64);
+    assert_eq!(stack.redo_len(), 0);
+    assert_eq!(stack.dropped(), 936);
+    assert!(stack.can_undo());
+    assert!(!stack.can_redo());
+
+    assert!(stack.undo(&mut state).unwrap());
+    assert!(stack.can_redo());
+    assert_eq!(stack.len(), 63);
+    assert_eq!(stack.redo_len(), 1);
+
+    stack.clear();
+    assert!(stack.is_empty());
+    assert_eq!(stack.len(), 0);
+    assert_eq!(stack.redo_len(), 0);
+    assert!(!stack.can_undo());
+    assert!(!stack.can_redo());
+}
+
+#[test]
+fn undo_redo_1000_edits_roundtrip_throughput() {
+    use std::time::Instant;
+
+    let mut state = Timeline {
+        tracks: vec![
+            Track {
+                id: 1,
+                kind: "animation".into(),
+                name: "Anim".into(),
+                clips: vec![clip(0, 10_000)],
+                channels: vec![Channel {
+                    target: "pos.x".into(),
+                    keys: vec![],
+                }],
+            },
+            Track {
+                id: 2,
+                kind: "video".into(),
+                name: "Video".into(),
+                clips: vec![clip(0, 5_000)],
+                channels: vec![],
+            },
+        ],
+    };
+    let start = state.clone();
+    let mut stack = UndoStack::new();
+    let edits = 1_000_usize;
+
+    let t_apply = Instant::now();
+    for i in 0..edits {
+        let edit = if i % 2 == 0 {
+            Edit::InsertKey {
+                track: 0,
+                channel: 0,
+                key: Keyframe {
+                    time: Time((i as i64) * 10),
+                    value: i as f64 * 0.25,
+                    interp: Interp::Linear,
+                    handles: None,
+                },
+            }
+        } else {
+            Edit::MoveClip {
+                track: 1,
+                clip: 0,
+                delta: Time(5),
+            }
+        };
+        stack.apply(&mut state, edit).unwrap();
+    }
+    let apply_ns = t_apply.elapsed().as_nanos();
+    let end = state.clone();
+    assert_eq!(stack.len(), edits);
+
+    let t_undo = Instant::now();
+    for _ in 0..edits {
+        assert!(stack.undo(&mut state).unwrap());
+    }
+    let undo_ns = t_undo.elapsed().as_nanos();
+    assert!(!stack.undo(&mut state).unwrap());
+    assert_eq!(state, start);
+    assert_eq!(stack.redo_len(), edits);
+
+    let t_redo = Instant::now();
+    for _ in 0..edits {
+        assert!(stack.redo(&mut state).unwrap());
+    }
+    let redo_ns = t_redo.elapsed().as_nanos();
+    assert!(!stack.redo(&mut state).unwrap());
+    assert_eq!(state, end);
+    assert_eq!(stack.undo_len(), edits);
+
+    println!(
+        "timeline 1000-edit roundtrip: apply={:.2} us/op ({:.0} ops/s) undo={:.2} us/op ({:.0} ops/s) redo={:.2} us/op ({:.0} ops/s)",
+        apply_ns as f64 / (edits as f64 * 1000.0),
+        (edits as f64 * 1e9) / (apply_ns.max(1) as f64),
+        undo_ns as f64 / (edits as f64 * 1000.0),
+        (edits as f64 * 1e9) / (undo_ns.max(1) as f64),
+        redo_ns as f64 / (edits as f64 * 1000.0),
+        (edits as f64 * 1e9) / (redo_ns.max(1) as f64),
+    );
+}

@@ -467,3 +467,112 @@ fn force_full_recomputes_every_demanded_node() {
     read_tails(&mut e, &g, &r, &tails, false);
     calls(&mut e, &counter, 0);
 }
+
+#[test]
+fn procedural_texture_graph_eval_metrics_and_throughput() {
+    use nodegraph::kinds::register_all;
+    use std::time::Instant;
+
+    let mut reg = KindRegistry::new();
+    register_all(&mut reg).unwrap();
+
+    let mut g = Graph::new();
+    let grad = g
+        .add_node(
+            &reg,
+            "image.gradient",
+            vec![Value::Int(64), Value::Int(64)],
+            ORIGIN,
+        )
+        .unwrap();
+    let blur = g.add_node(&reg, "image.blur", vec![], ORIGIN).unwrap();
+    let solid_a = g
+        .add_node(
+            &reg,
+            "image.solid",
+            vec![Value::Int(64), Value::Int(64), Value::F64(0.7)],
+            ORIGIN,
+        )
+        .unwrap();
+    let blend = g
+        .add_node(&reg, "image.blend", vec![Value::F64(0.35)], ORIGIN)
+        .unwrap();
+    let solid_b = g
+        .add_node(
+            &reg,
+            "image.solid",
+            vec![Value::Int(64), Value::Int(64), Value::F64(0.4)],
+            ORIGIN,
+        )
+        .unwrap();
+    let inv = g.add_node(&reg, "image.invert", vec![], ORIGIN).unwrap();
+    let mul = g.add_node(&reg, "image.multiply", vec![], ORIGIN).unwrap();
+    let out_node = g
+        .add_node(&reg, "image.threshold", vec![Value::F64(0.5)], ORIGIN)
+        .unwrap();
+
+    wire(&mut g, grad, blur, "a");
+    wire(&mut g, blur, blend, "a");
+    wire(&mut g, solid_a, blend, "b");
+    wire(&mut g, solid_b, inv, "a");
+    wire(&mut g, blend, mul, "a");
+    wire(&mut g, inv, mul, "b");
+    wire(&mut g, mul, out_node, "a");
+
+    let mut ev = Evaluator::new();
+
+    // 1. Cold pass: all 8 nodes evaluated, 0 cache hits.
+    let cold_val = ev.evaluate(&g, &reg, (out_node, "out")).unwrap();
+    assert!(matches!(cold_val, Value::Image(ref img) if img.width == 64 && img.height == 64));
+    let cold_m = ev.last_metrics();
+    assert_eq!(cold_m.nodes_evaluated, 8);
+    assert_eq!(cold_m.cache_hits, 0);
+    assert_eq!(cold_m.cache_hit_ratio(), 0.0);
+    assert_eq!(ev.metrics(), cold_m);
+
+    // 2. Warm cached passes: 0 nodes evaluated, 8 cache hits per eval (100% hit ratio).
+    let warm_iters = 50_u64;
+    let t_warm = Instant::now();
+    for _ in 0..warm_iters {
+        let v = ev.evaluate(&g, &reg, (out_node, "out")).unwrap();
+        assert_eq!(v, cold_val);
+        let m = ev.last_metrics();
+        assert_eq!(m.nodes_evaluated, 0);
+        assert_eq!(m.cache_hits, 8);
+        assert!((m.cache_hit_ratio() - 1.0).abs() < 1e-12);
+    }
+    let warm_ns = t_warm.elapsed().as_nanos();
+
+    // 3. Incremental parameter edits on blend.factor (re-evaluates blend, mul, threshold = 3 nodes;
+    //    5 upstream nodes stay cached -> 5/8 = 62.5% cache hit ratio).
+    ev.reset_metrics();
+    assert_eq!(ev.metrics().nodes_evaluated, 0);
+    assert_eq!(ev.metrics().cache_hits, 0);
+    assert_eq!(ev.metrics().elapsed_us, 0);
+
+    let inc_iters = 20_u64;
+    let t_inc = Instant::now();
+    for i in 0..inc_iters {
+        let factor = (i as f64) * 0.04;
+        g.set_param(blend, "factor", Value::F64(factor)).unwrap();
+        let val = ev.evaluate(&g, &reg, (out_node, "out")).unwrap();
+        assert!(matches!(val, Value::Image(ref img) if img.pixels.iter().all(|p| p.is_finite())));
+        let m = ev.last_metrics();
+        assert_eq!(m.nodes_evaluated, 3);
+        assert_eq!(m.cache_hits, 5);
+        assert!((m.cache_hit_ratio() - 0.625).abs() < 1e-12);
+    }
+    let inc_ns = t_inc.elapsed().as_nanos();
+    let cum = ev.metrics();
+    assert_eq!(cum.nodes_evaluated, 3 * inc_iters);
+    assert_eq!(cum.cache_hits, 5 * inc_iters);
+    assert!((cum.cache_hit_ratio() - 0.625).abs() < 1e-12);
+
+    println!(
+        "nodegraph procedural texture (8 nodes, 64x64): cold_us={} warm_us_per_eval={:.2} inc_us_per_eval={:.2} inc_cache_hit_ratio={:.3}",
+        cold_m.elapsed_us,
+        warm_ns as f64 / (warm_iters as f64 * 1000.0),
+        inc_ns as f64 / (inc_iters as f64 * 1000.0),
+        cum.cache_hit_ratio(),
+    );
+}

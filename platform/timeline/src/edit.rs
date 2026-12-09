@@ -1,5 +1,11 @@
 //! Atomic, reversible timeline edits. Indices refer to the current timeline.
 
+use core::any::Any;
+use core::fmt;
+
+use foundation::undo::{Command, History};
+pub use foundation::undo::UndoError;
+
 use crate::time::Time;
 use crate::track::{Clip, Keyframe, Timeline, Track};
 
@@ -76,6 +82,48 @@ pub enum EditError {
     Overlap,
     InvalidSplit,
     IncompatibleClips,
+}
+
+impl EditError {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::MissingItem => "MissingItem",
+            Self::DuplicateTime => "DuplicateTime",
+            Self::DuplicateTrack => "DuplicateTrack",
+            Self::InvalidKey => "InvalidKey",
+            Self::InvalidRange => "InvalidRange",
+            Self::SourceRange => "SourceRange",
+            Self::Overflow => "Overflow",
+            Self::Overlap => "Overlap",
+            Self::InvalidSplit => "InvalidSplit",
+            Self::IncompatibleClips => "IncompatibleClips",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "MissingItem" => Some(Self::MissingItem),
+            "DuplicateTime" => Some(Self::DuplicateTime),
+            "DuplicateTrack" => Some(Self::DuplicateTrack),
+            "InvalidKey" => Some(Self::InvalidKey),
+            "InvalidRange" => Some(Self::InvalidRange),
+            "SourceRange" => Some(Self::SourceRange),
+            "Overflow" => Some(Self::Overflow),
+            "Overlap" => Some(Self::Overlap),
+            "InvalidSplit" => Some(Self::InvalidSplit),
+            "IncompatibleClips" => Some(Self::IncompatibleClips),
+            _ => None,
+        }
+    }
+}
+
+fn map_undo_error(err: UndoError) -> EditError {
+    match err {
+        UndoError::CommandFailed(code) => {
+            EditError::from_code(&code).unwrap_or(EditError::MissingItem)
+        }
+        _ => EditError::MissingItem,
+    }
 }
 
 fn end(clip: &Clip) -> Result<i64, EditError> {
@@ -307,37 +355,123 @@ impl Edit {
     }
 }
 
-#[derive(Default, Debug)]
-pub struct UndoStack {
-    undo: Vec<Edit>,
-    redo: Vec<Edit>,
+struct TimelineCommand {
+    forward: Edit,
+    inverse: Option<Edit>,
 }
 
-impl UndoStack {
-    pub fn apply(&mut self, timeline: &mut Timeline, edit: Edit) -> Result<(), EditError> {
-        let inverse = edit.apply(timeline)?;
-        self.undo.push(inverse);
-        self.redo.clear();
+impl Command<Timeline> for TimelineCommand {
+    fn apply(&mut self, timeline: &mut Timeline) -> Result<(), String> {
+        let inverse = self
+            .forward
+            .apply(timeline)
+            .map_err(|e| e.code().to_owned())?;
+        self.inverse = Some(inverse);
         Ok(())
     }
 
+    fn undo(&mut self, timeline: &mut Timeline) -> Result<(), String> {
+        let inverse = self
+            .inverse
+            .as_ref()
+            .ok_or_else(|| EditError::MissingItem.code().to_owned())?;
+        let redo_edit = inverse.apply(timeline).map_err(|e| e.code().to_owned())?;
+        self.forward = redo_edit;
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Reversible timeline edit history backed by `foundation::undo::History`.
+pub struct UndoStack {
+    history: History<Timeline>,
+}
+
+impl Default for UndoStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for UndoStack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UndoStack")
+            .field("undo_len", &self.history.undo_len())
+            .field("redo_len", &self.history.redo_len())
+            .field("capacity", &self.history.capacity())
+            .finish()
+    }
+}
+
+impl UndoStack {
+    pub fn new() -> Self {
+        Self {
+            history: History::new(usize::MAX).expect("non-zero default capacity"),
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> Result<Self, UndoError> {
+        Ok(Self {
+            history: History::new(capacity)?,
+        })
+    }
+
+    pub fn apply(&mut self, timeline: &mut Timeline, edit: Edit) -> Result<(), EditError> {
+        self.history
+            .execute(
+                timeline,
+                Box::new(TimelineCommand {
+                    forward: edit,
+                    inverse: None,
+                }),
+            )
+            .map_err(map_undo_error)
+    }
+
     pub fn undo(&mut self, timeline: &mut Timeline) -> Result<bool, EditError> {
-        let Some(edit) = self.undo.last() else {
-            return Ok(false);
-        };
-        let inverse = edit.apply(timeline)?;
-        self.undo.pop();
-        self.redo.push(inverse);
-        Ok(true)
+        self.history.try_undo(timeline).map_err(map_undo_error)
     }
 
     pub fn redo(&mut self, timeline: &mut Timeline) -> Result<bool, EditError> {
-        let Some(edit) = self.redo.last() else {
-            return Ok(false);
-        };
-        let inverse = edit.apply(timeline)?;
-        self.redo.pop();
-        self.undo.push(inverse);
-        Ok(true)
+        self.history.try_redo(timeline).map_err(map_undo_error)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn clear(&mut self) {
+        self.history.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.history.undo_len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.history.undo_len() == 0
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.history.undo_len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.history.redo_len()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.history.capacity()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.history.dropped()
     }
 }

@@ -43,7 +43,16 @@ fn read_manifest(source: &str) -> Result<Manifest, String> {
         if !bare_key(key) {
             return Err(format!("unsupported key: {key}"));
         }
-        let value = string_value(value.trim())?;
+        let value = if table == "dependencies" && key == "foundation" {
+            let trimmed = value.trim();
+            if trimmed == "{ path = \"../../core/foundation\" }" {
+                trimmed.to_owned()
+            } else {
+                string_value(trimmed)?
+            }
+        } else {
+            string_value(value.trim())?
+        };
         if manifest
             .entries
             .insert((table.clone(), key.to_owned()), value)
@@ -109,10 +118,16 @@ fn dependency_free(source: &str) -> Result<(), String> {
         }
     }
     if !manifest.tables.contains("dependencies") {
-        return Err("missing empty [dependencies] table".into());
+        return Err("missing [dependencies] table".into());
     }
-    for (table, key) in manifest.entries.keys() {
-        if table == "dependencies" || dependency_key(key) {
+    for ((table, key), value) in &manifest.entries {
+        if table == "dependencies" {
+            if key == "foundation" && value == "{ path = \"../../core/foundation\" }" {
+                continue;
+            }
+            return Err(format!("dependency assignment is forbidden: {table}.{key}"));
+        }
+        if dependency_key(key) {
             return Err(format!("dependency assignment is forbidden: {table}.{key}"));
         }
     }
@@ -218,10 +233,19 @@ const BASE: &str = "[package]\nname = \"nodegraph\"\n[dependencies]\n";
 #[test]
 fn dependency_guard_rejects_mutations() {
     assert_eq!(dependency_free(BASE), Ok(()));
+    assert_eq!(
+        dependency_free(&format!(
+            "{BASE}foundation = {{ path = \"../../core/foundation\" }}\n"
+        )),
+        Ok(())
+    );
     for mutation in [
         "example = \"1\"\n",
         "example = '1' # dependency comment\n",
         "example = { path = \"../other\" }\n",
+        "foundation = \"1\"\n",
+        "foundation = { path = \"../other\" }\n",
+        "other = { path = \"../../core/foundation\" }\n",
         "[dev-dependencies]\nexample = \"1\"\n",
         "[build-dependencies]\nexample = \"1\"\n",
         "[target.windows.dependencies]\nexample = \"1\"\n",

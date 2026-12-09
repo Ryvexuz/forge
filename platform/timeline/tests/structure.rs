@@ -28,8 +28,22 @@ fn check_manifest(text: &str) -> Result<(), String> {
             }
             continue;
         }
-        if matches!(table, "dependencies" | "dev-dependencies") {
-            return Err(error("dependency tables must be empty"));
+        if table == "dev-dependencies" {
+            return Err(error("dev-dependencies table must be empty"));
+        }
+        if table == "dependencies" {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| error("expected a single-line assignment"))?;
+            let key = key.trim();
+            let value = value.trim();
+            if !fields.insert((table, key)) {
+                return Err(error("duplicate field"));
+            }
+            if key == "foundation" && value == "{ path = \"../../core/foundation\" }" {
+                continue;
+            }
+            return Err(error("only core/foundation path dependency is permitted"));
         }
         let (key, value) = line
             .split_once('=')
@@ -135,7 +149,7 @@ fn structure_no_dependencies_and_no_absolute_paths() {
         !has_forbidden_path(&manifest),
         "forbidden path text in Cargo.toml"
     );
-    println!("manifest: empty dependency tables; lib and cdylib; edition 2021");
+    println!("manifest: foundation path dependency only; lib and cdylib; edition 2021");
 
     let files = source_files(root);
     for required in ["src/lib.rs", "README.md", "tests/structure.rs"] {
@@ -208,6 +222,23 @@ fn manifest_check_rejects_dependency_bypasses() {
     let populated_dependencies =
         VALID_MANIFEST.replace("[dependencies]", "[dependencies]\nother = \"1\"");
     assert!(check_manifest(&populated_dependencies).is_err());
+    let allowed_foundation = VALID_MANIFEST.replace(
+        "[dependencies]",
+        "[dependencies]\nfoundation = { path = \"../../core/foundation\" }",
+    );
+    assert!(check_manifest(&allowed_foundation).is_ok());
+    for bad_foundation in [
+        "[dependencies]\nfoundation = \"0.1.0\"",
+        "[dependencies]\nfoundation = { path = \"../other\" }",
+        "[dependencies]\nother = { path = \"../../core/foundation\" }",
+        "[dev-dependencies]\nfoundation = { path = \"../../core/foundation\" }",
+    ] {
+        let candidate = VALID_MANIFEST.replace("[dependencies]", bad_foundation);
+        assert!(
+            check_manifest(&candidate).is_err(),
+            "accepted disallowed dependency: {bad_foundation}"
+        );
+    }
     for invalid in [
         String::new(),
         VALID_MANIFEST.replace("[dependencies]\n", ""),

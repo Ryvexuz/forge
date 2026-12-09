@@ -603,3 +603,81 @@ fn remove_node_refuses_a_type_the_registry_lacks() {
     assert_eq!(editor2.undo(), Ok(true));
     same_graph(editor2.graph(), &graph, 0);
 }
+
+#[test]
+fn editor_1000_edit_undo_redo_throughput_and_cap_memory() {
+    use std::time::Instant;
+
+    let registry = registry();
+    let mut graph = Graph::new();
+    let c = graph
+        .add_node(&registry, "math.constant", vec![Value::F64(1.0)], pos(0.0, 0.0))
+        .unwrap();
+    let n = graph
+        .add_node(&registry, "math.negate", vec![], pos(120.0, 0.0))
+        .unwrap();
+    graph.connect(c, "out", n, "a").unwrap();
+
+    let mut editor = Editor::with_graph(&registry, graph.clone());
+    let start = editor.graph().clone();
+    let edits = 1_000_usize;
+
+    let t_apply = Instant::now();
+    for i in 0..edits {
+        if i % 2 == 0 {
+            editor
+                .set_param(c, "value", Value::F64((i as f64) + 2.0))
+                .unwrap();
+        } else {
+            editor
+                .move_node(n, pos(120.0 + i as f32, (i % 50) as f32))
+                .unwrap();
+        }
+    }
+    let apply_ns = t_apply.elapsed().as_nanos();
+    let end = editor.graph().clone();
+    assert_eq!(editor.undo_len(), edits);
+
+    let t_undo = Instant::now();
+    for _ in 0..edits {
+        assert_eq!(editor.undo(), Ok(true));
+    }
+    let undo_ns = t_undo.elapsed().as_nanos();
+    assert_eq!(editor.undo(), Ok(false));
+    same_graph(editor.graph(), &start, 1000);
+
+    let t_redo = Instant::now();
+    for _ in 0..edits {
+        assert_eq!(editor.redo(), Ok(true));
+    }
+    let redo_ns = t_redo.elapsed().as_nanos();
+    assert_eq!(editor.redo(), Ok(false));
+    same_graph(editor.graph(), &end, 1001);
+
+    // Bounded capacity & eviction check over 1,000 commands.
+    let mut bounded = History::with_cap(64);
+    let mut target = Vec::new();
+    for i in 0..1_000_i32 {
+        bounded.run(&mut target, push(i)).unwrap();
+    }
+    assert_eq!(bounded.capacity(), 64);
+    assert_eq!(bounded.undo_len(), 64);
+    assert_eq!(bounded.dropped(), 936);
+    assert!(bounded.can_undo());
+    assert!(!bounded.can_redo());
+    bounded.clear();
+    assert_eq!(bounded.undo_len(), 0);
+    assert_eq!(bounded.redo_len(), 0);
+    assert!(!bounded.can_undo());
+    assert!(!bounded.can_redo());
+
+    println!(
+        "nodegraph 1000-edit roundtrip: apply={:.2} us/op ({:.0} ops/s) undo={:.2} us/op ({:.0} ops/s) redo={:.2} us/op ({:.0} ops/s)",
+        apply_ns as f64 / (edits as f64 * 1000.0),
+        (edits as f64 * 1e9) / (apply_ns.max(1) as f64),
+        undo_ns as f64 / (edits as f64 * 1000.0),
+        (edits as f64 * 1e9) / (undo_ns.max(1) as f64),
+        redo_ns as f64 / (edits as f64 * 1000.0),
+        (edits as f64 * 1e9) / (redo_ns.max(1) as f64),
+    );
+}

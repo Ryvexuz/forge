@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::Instant;
 
 use crate::graph::{Graph, NodeId};
 use crate::kind::{KindRegistry, NodeError};
@@ -21,6 +22,26 @@ use crate::value::Value;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvalStats {
     pub calls: u64,
+}
+
+/// Lightweight telemetry for graph evaluation cost and cache efficiency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvalMetrics {
+    pub nodes_evaluated: u64,
+    pub cache_hits: u64,
+    pub elapsed_us: u64,
+}
+
+impl EvalMetrics {
+    /// Ratio of cache hits to total demanded node visits in `[0.0, 1.0]`.
+    pub fn cache_hit_ratio(&self) -> f64 {
+        let total = self.nodes_evaluated.saturating_add(self.cache_hits);
+        if total == 0 {
+            0.0
+        } else {
+            self.cache_hits as f64 / total as f64
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +98,9 @@ pub struct Evaluator {
     pruned_at: Option<u64>,
     next_stamp: u64,
     stats: EvalStats,
+    metrics: EvalMetrics,
+    last_metrics: EvalMetrics,
+    elapsed_ns: u128,
     force_full: bool,
 }
 
@@ -117,6 +141,27 @@ impl Evaluator {
         registry: &KindRegistry,
         output: (NodeId, &str),
     ) -> Result<Value, EvalError> {
+        let start = Instant::now();
+        let before_evals = self.metrics.nodes_evaluated;
+        let before_hits = self.metrics.cache_hits;
+        let result = self.evaluate_inner(graph, registry, output);
+        let elapsed_ns = start.elapsed().as_nanos();
+        self.elapsed_ns = self.elapsed_ns.saturating_add(elapsed_ns);
+        self.metrics.elapsed_us = u64::try_from(self.elapsed_ns / 1000).unwrap_or(u64::MAX);
+        self.last_metrics = EvalMetrics {
+            nodes_evaluated: self.metrics.nodes_evaluated - before_evals,
+            cache_hits: self.metrics.cache_hits - before_hits,
+            elapsed_us: u64::try_from(elapsed_ns / 1000).unwrap_or(u64::MAX),
+        };
+        result
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        graph: &Graph,
+        registry: &KindRegistry,
+        output: (NodeId, &str),
+    ) -> Result<Value, EvalError> {
         if self.pruned_at != Some(graph.version()) {
             self.cache.retain(|id, _| graph.node(*id).is_some());
             self.pruned_at = Some(graph.version());
@@ -152,6 +197,8 @@ impl Evaluator {
         for id in order {
             if !self.clean(graph, id, &clean_sources) {
                 self.run(graph, registry, id)?;
+            } else {
+                self.metrics.cache_hits += 1;
             }
             clean_sources.insert(id);
         }
@@ -194,6 +241,7 @@ impl Evaluator {
         }
         let params: Vec<_> = node.params.iter().map(|(_, value)| value.clone()).collect();
         self.stats.calls += 1;
+        self.metrics.nodes_evaluated += 1;
         self.next_stamp += 1;
         let outputs = catch_unwind(AssertUnwindSafe(|| kind.eval(&params, &inputs)))
             .map_err(|payload| {
@@ -289,6 +337,22 @@ impl Evaluator {
 
     pub fn reset_stats(&mut self) {
         self.stats = EvalStats::default();
+    }
+
+    /// Cumulative evaluation telemetry since creation or `reset_metrics`.
+    pub fn metrics(&self) -> EvalMetrics {
+        self.metrics
+    }
+
+    /// Telemetry recorded for the most recent `evaluate` call.
+    pub fn last_metrics(&self) -> EvalMetrics {
+        self.last_metrics
+    }
+
+    pub fn reset_metrics(&mut self) {
+        self.metrics = EvalMetrics::default();
+        self.last_metrics = EvalMetrics::default();
+        self.elapsed_ns = 0;
     }
 
     pub fn cached_len(&self) -> usize {

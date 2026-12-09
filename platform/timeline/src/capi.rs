@@ -49,6 +49,12 @@ struct State {
     playhead: Time,
 }
 
+// SAFETY: `UndoStack` wraps `foundation::undo::History<Timeline>`, which stores
+// `Box<dyn Command<Timeline>>` without a `+ Send` trait bound, but `UndoStack`
+// only ever boxes `TimelineCommand` (plain `Edit` values, which are `Send`),
+// and every access to `State` is serialized by `TABLE`'s `Mutex`.
+unsafe impl Send for State {}
+
 struct Slot {
     generation: u32,
     state: Option<State>,
