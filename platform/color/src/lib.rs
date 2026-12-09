@@ -7,5 +7,6 @@ pub mod hash;
 pub mod icc;
 pub mod linear;
 pub mod ocio;
+pub mod ocio_lut;
 pub mod ocio_native;
 pub mod service;

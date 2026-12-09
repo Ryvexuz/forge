@@ -1,10 +1,12 @@
 //! GPU compute and render abstraction backed by `wgpu` (Vulkan & DX12),
 //! paired with deterministic CPU references for cross-backend parity checks.
 
+pub mod compute_rt;
 pub mod presenter;
 pub mod reference;
 pub mod visbuffer;
 
+pub use compute_rt::{COMPUTE_RT_WGSL, GpuPathTracer};
 pub use presenter::SurfacePresenter;
 
 use std::fmt;
@@ -119,6 +121,12 @@ pub fn shader_hashes() -> [(&'static str, u64); 4] {
         ("triangles.wgsl", fnv1a64(TRIANGLES_WGSL.as_bytes())),
         ("visbuffer.wgsl", fnv1a64(VISBUFFER_WGSL.as_bytes())),
     ]
+}
+
+/// Returns the deterministic 64-bit FNV-1a hash of `compute_rt.wgsl`.
+#[must_use]
+pub fn compute_rt_shader_hash() -> u64 {
+    fnv1a64(COMPUTE_RT_WGSL.as_bytes())
 }
 
 /// Returns deterministic 64-bit FNV-1a hashes of all 7 embedded WGSL shader sources.
@@ -278,6 +286,7 @@ impl GpuDevice {
             ("cull_hiz.wgsl", CULL_HIZ_WGSL),
             ("dag_cut.wgsl", DAG_CUT_WGSL),
             ("dag_compact.wgsl", DAG_COMPACT_WGSL),
+            ("compute_rt.wgsl", COMPUTE_RT_WGSL),
         ] {
             self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let _module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {

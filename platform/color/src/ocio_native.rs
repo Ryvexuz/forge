@@ -28,6 +28,12 @@ use crate::ocio::WorkingSpace;
 pub const BUILTIN_STUDIO_CONFIG_V5: &str = "ocio://studio-config-v5.0.0_aces-v2.1_ocio-v2.6";
 pub const BUILTIN_CG_CONFIG_V5: &str = "ocio://cg-config-v5.0.0_aces-v2.1_ocio-v2.6";
 pub const EXPECTED_OCIO_MAJOR: u32 = 2;
+pub use crate::ocio_lut::{
+    BakedLut3D, DEFAULT_ACES_DISPLAY, DEFAULT_ACES_VIEW_P3_D65, DEFAULT_ACES_VIEW_SDR_REC709,
+    LutDomain, SharedAcesDisplayContext, bake_aces_srgb_lut3d, bake_lut3d,
+    create_aces_srgb_display_processor, create_colorspace_processor, create_display_view_processor,
+    rgba32f_to_rgba8_bytes, rgba32f_to_rgba8_clamped, srgb_rgba8_to_linear_rgba32f,
+};
 pub const EXPECTED_OCIO_MINOR: u32 = 6;
 
 const BSW_OCIO_OK: i32 = 0;
