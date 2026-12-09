@@ -542,6 +542,7 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "asset-db",
+ "color",
  "editor-shell",
  "foundation",
  "gpu",
