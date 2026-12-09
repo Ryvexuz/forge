@@ -10,6 +10,11 @@ name = "broadsword-studio"
 path = "src/main.rs"
 
 [dependencies]
+foundation = { path = "../../core/foundation" }
+window-input = { path = "../../platform/window-input" }
+editor-shell = { path = "../../platform/editor-shell" }
+text = { path = "../../platform/text" }
+vector2d = { path = "../../platform/vector2d" }
 studio-shell = { path = "../studio-shell" }
 timeline = { path = "../../platform/timeline" }
 nodegraph = { path = "../../platform/nodegraph" }

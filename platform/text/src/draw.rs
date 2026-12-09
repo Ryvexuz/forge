@@ -37,6 +37,104 @@ impl GlyphCache {
         self.entries.is_empty()
     }
 
+    /// Blends every glyph in `layout` into a top-down `0xAARRGGBB` pixel buffer clipped to
+    /// `[x0, y0, x1, y1]` using this persistent glyph bitmap cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_layout_into_bgra_u32(
+        &mut self,
+        layout: &TextLayout,
+        fonts: &[FontFace],
+        origin_x: f32,
+        origin_y: f32,
+        pixels: &mut [u32],
+        fb_width: usize,
+        fb_height: usize,
+        clip: [i32; 4],
+    ) {
+        if fb_width == 0 || fb_height == 0 || pixels.len() < fb_width.saturating_mul(fb_height) {
+            return;
+        }
+        let cx0 = clip[0].max(0) as isize;
+        let cy0 = clip[1].max(0) as isize;
+        let cx1 = clip[2].min(fb_width as i32) as isize;
+        let cy1 = clip[3].min(fb_height as i32) as isize;
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+
+        for line in &layout.lines {
+            let base_y = origin_y + line.baseline_y;
+            for run in &line.runs {
+                let Some(font) = fonts.get(run.font_id) else {
+                    continue;
+                };
+                let [sr, sg, sb, sa] = run.color;
+                if sa == 0 {
+                    continue;
+                }
+                let sr = u32::from(sr);
+                let sg = u32::from(sg);
+                let sb = u32::from(sb);
+                let sa = u32::from(sa);
+
+                for glyph in &run.glyphs {
+                    let gx = (origin_x + glyph.x).round() as isize;
+                    let gy = (base_y + glyph.y).round() as isize;
+                    if gx >= cx1 || gy >= cy1 {
+                        continue;
+                    }
+                    let Some(bmp) =
+                        self.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
+                    else {
+                        continue;
+                    };
+                    if bmp.width == 0 || bmp.height == 0 {
+                        continue;
+                    }
+                    let dx = gx + bmp.x_offset;
+                    let dy = gy + bmp.y_offset;
+                    let sy_start = (cy0 - dy).max(0) as usize;
+                    let sy_end = (cy1 - dy).min(bmp.height as isize).max(0) as usize;
+                    let sx_start = (cx0 - dx).max(0) as usize;
+                    let sx_end = (cx1 - dx).min(bmp.width as isize).max(0) as usize;
+                    if sy_start >= sy_end || sx_start >= sx_end {
+                        continue;
+                    }
+                    for sy in sy_start..sy_end {
+                        let py = (dy + sy as isize) as usize;
+                        let row_off = py * fb_width;
+                        let src_off = sy * bmp.width;
+                        for sx in sx_start..sx_end {
+                            let c = u32::from(bmp.cov[src_off + sx]);
+                            if c == 0 {
+                                continue;
+                            }
+                            let alpha = (c * sa + 127) / 255;
+                            if alpha == 0 {
+                                continue;
+                            }
+                            let px = (dx + sx as isize) as usize;
+                            let idx = row_off + px;
+                            if alpha >= 255 {
+                                pixels[idx] = 0xFF00_0000 | (sr << 16) | (sg << 8) | sb;
+                            } else {
+                                let dst = pixels[idx];
+                                let inv = 255 - alpha;
+                                let dr = (dst >> 16) & 0xFF;
+                                let dg = (dst >> 8) & 0xFF;
+                                let db = dst & 0xFF;
+                                let r = (sr * alpha + dr * inv + 127) / 255;
+                                let g = (sg * alpha + dg * inv + 127) / 255;
+                                let b = (sb * alpha + db * inv + 127) / 255;
+                                pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn get_or_rasterize(
         &mut self,
         font_id: usize,

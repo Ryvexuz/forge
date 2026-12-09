@@ -3,6 +3,7 @@
 pub mod modes_ui;
 pub mod sculpt;
 pub mod session;
+pub mod ui_compositor;
 pub mod viewport;
 pub mod win32_host;
 
@@ -20,7 +21,9 @@ use adaptive_geom::{
     CameraView, ClusterDag, CutConfig, CutSelection, DagScene, MutableClusterGrid,
     ParametricSolidKind, SourceMesh, VoxelBrickLod, VoxelGiGrid,
 };
+use foundation::trace;
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
+use window_input::latency::{Clock, LatencyRecorder, QpcClock};
 use live_link::WinmmAudioOut;
 use live_link::{
     export_binary_stl_bytes, export_glb_textured_bytes, export_parametric_gcode,
@@ -335,6 +338,10 @@ impl DesktopStudioApp {
             .as_ref()
             .map(|v| v.adapter_name())
             .unwrap_or("CPU Software Fallback")
+    }
+
+    pub fn last_ui_composite_ms(&self) -> f64 {
+        self.framebuffer.last_ui_composite_ms()
     }
 
     pub fn record_input_latency_ms(&mut self, ms: f32) {
@@ -3344,6 +3351,12 @@ pub struct SmokeReport {
     pub max_far_voxels: usize,
     pub sculpt_refits: u64,
     pub gpu_active: bool,
+    pub presenter_mode: String,
+    pub presenter_adapter: String,
+    pub ui_composite_us: u64,
+    pub frame_p50_us: u64,
+    pub frame_p95_us: u64,
+    pub frame_p99_us: u64,
     pub last_uri: String,
 }
 
@@ -3380,6 +3393,9 @@ pub fn run_smoke_session_with_options(
     let mut hashes = BTreeSet::new();
     let mut studios = BTreeSet::new();
     let mut max_far_voxels = 0usize;
+    let frame_clock = QpcClock::new();
+    let mut frame_recorder = LatencyRecorder::new();
+    let mut ui_recorder = LatencyRecorder::new();
     let viz_cycle = [
         AdaptiveVizMode::LitGi,
         AdaptiveVizMode::ClusterIds,
@@ -3466,11 +3482,16 @@ pub fn run_smoke_session_with_options(
         }
 
         if custom_scene {
+            let t0 = frame_clock.now_us();
             if start_playtest {
                 let _ = app.step_playtest(0.35, 0.0, 1.0 / 60.0);
             }
-            let hash = app.step_and_render()?;
+            let hash = trace::scope("smoke_frame", || app.step_and_render())?;
             window.present(app.framebuffer())?;
+            let t1 = frame_clock.now_us();
+            frame_recorder.record(t0, t1);
+            let ui_us = (app.last_ui_composite_ms() * 1000.0).round().max(0.0) as u64;
+            ui_recorder.record(0, ui_us);
             hashes.insert(hash);
             studios.insert(app.active_studio);
             max_far_voxels = max_far_voxels.max(app.last_cut.voxel_bricks.len());
@@ -3487,6 +3508,7 @@ pub fn run_smoke_session_with_options(
         app.camera_zoom = 0.6_f32 * (ZOOM_MAX / 0.6_f32).powf(t);
         app.adaptive_viz = viz_cycle[i % viz_cycle.len()];
 
+        let t0 = frame_clock.now_us();
         let outcome = app.run_active_preset()?;
         if outcome.studio != studio {
             return Err(format!(
@@ -3494,8 +3516,12 @@ pub fn run_smoke_session_with_options(
                 outcome.studio, studio
             ));
         }
-        let hash = app.step_and_render()?;
+        let hash = trace::scope("smoke_frame", || app.step_and_render())?;
         window.present(app.framebuffer())?;
+        let t1 = frame_clock.now_us();
+        frame_recorder.record(t0, t1);
+        let ui_us = (app.last_ui_composite_ms() * 1000.0).round().max(0.0) as u64;
+        ui_recorder.record(0, ui_us);
         hashes.insert(hash);
         studios.insert(studio);
         max_far_voxels = max_far_voxels.max(app.last_cut.voxel_bricks.len());
@@ -3510,6 +3536,18 @@ pub fn run_smoke_session_with_options(
         .as_ref()
         .map(|o| o.artifact_uri.clone())
         .unwrap_or_default();
+    let frame_summary = frame_recorder.summary();
+    let frame_p95_us = {
+        let mut sorted = frame_recorder.samples().to_vec();
+        if sorted.is_empty() {
+            0
+        } else {
+            sorted.sort_unstable();
+            let idx = (sorted.len() - 1) * 95 / 100;
+            sorted[idx]
+        }
+    };
+    let ui_composite_us = ui_recorder.summary().map(|s| s.p50_us).unwrap_or(0);
     Ok(SmokeReport {
         frames,
         studios_visited: studios.len(),
@@ -3519,6 +3557,15 @@ pub fn run_smoke_session_with_options(
         max_far_voxels,
         sculpt_refits: app.sculpt_refit_count,
         gpu_active: app.use_gpu_visbuffer,
+        presenter_mode: window.presenter_mode().as_str().to_string(),
+        presenter_adapter: window
+            .presenter_adapter_name()
+            .unwrap_or("gdi-stretchdibits")
+            .to_string(),
+        ui_composite_us,
+        frame_p50_us: frame_summary.map(|s| s.p50_us).unwrap_or(0),
+        frame_p95_us,
+        frame_p99_us: frame_summary.map(|s| s.p99_us).unwrap_or(0),
         last_uri,
     })
 }
