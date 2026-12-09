@@ -1,0 +1,479 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use asset_db::{
+    AdvisoryFileLock, AssetDb, AssetDbError, AssetKind, AssetWatcher, CacheHitStatus,
+    DerivedCache, DerivedKey, LockPolicy, ProvenanceRecord, WatchChangeKind, WatcherConfig,
+    sha256_hex,
+};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "asset_db_w2_{prefix}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn asset_watcher_detects_changes_verifies_sha256_and_invalidates_transitively() {
+    let dir = TempDir::new("watcher");
+    let tex_path = dir.path().join("textures/oak.png");
+    let mat_path = dir.path().join("materials/oak.mat");
+    let mesh_path = dir.path().join("meshes/chair.glb");
+    let brep_path = dir.path().join("cad/chair.step");
+    let scene_path = dir.path().join("scenes/room.bsscene");
+
+    for p in [&tex_path, &mat_path, &mesh_path, &brep_path, &scene_path] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+    fs::write(&tex_path, b"oak_pixels_v1").unwrap();
+    fs::write(&mat_path, b"oak_material_v1").unwrap();
+    fs::write(&mesh_path, b"chair_mesh_v1").unwrap();
+    fs::write(&brep_path, b"chair_brep_v1").unwrap();
+    fs::write(&scene_path, b"room_scene_v1").unwrap();
+
+    let mut db = AssetDb::new();
+    let mut watcher = AssetWatcher::new(dir.path());
+
+    // Initial poll discovers all 5 assets with deterministic classification.
+    let first = watcher.poll(&mut db).expect("initial poll");
+    assert_eq!(first.files_scanned, 5);
+    assert_eq!(first.hashes_computed, 5);
+    assert_eq!(first.created().count(), 5);
+    assert_eq!(
+        db.get_by_uri("textures/oak.png").unwrap().kind,
+        AssetKind::Texture
+    );
+    assert_eq!(
+        db.get_by_uri("materials/oak.mat").unwrap().kind,
+        AssetKind::Material
+    );
+    assert_eq!(
+        db.get_by_uri("meshes/chair.glb").unwrap().kind,
+        AssetKind::Mesh
+    );
+    assert_eq!(
+        db.get_by_uri("cad/chair.step").unwrap().kind,
+        AssetKind::BrepPart
+    );
+    assert_eq!(
+        db.get_by_uri("scenes/room.bsscene").unwrap().kind,
+        AssetKind::Scene
+    );
+
+    // Wire DAG: texture -> material -> mesh -> brep -> scene
+    let tex_id = db.get_by_uri("textures/oak.png").unwrap().id;
+    let mat_id = db.get_by_uri("materials/oak.mat").unwrap().id;
+    let mesh_id = db.get_by_uri("meshes/chair.glb").unwrap().id;
+    let brep_id = db.get_by_uri("cad/chair.step").unwrap().id;
+    let scene_id = db.get_by_uri("scenes/room.bsscene").unwrap().id;
+    db.add_dependency(mat_id, tex_id).unwrap();
+    db.add_dependency(mesh_id, mat_id).unwrap();
+    db.add_dependency(brep_id, mesh_id).unwrap();
+    db.add_dependency(scene_id, brep_id).unwrap();
+
+    // Unchanged poll hits mtime+size fast path (0 hashes computed).
+    let idle = watcher.poll(&mut db).expect("idle poll");
+    assert!(idle.is_empty());
+    assert_eq!(idle.hashes_computed, 0);
+
+    // Touch texture with identical bytes after advancing mtime -> SHA-256 verification suppresses false invalidation.
+    thread::sleep(Duration::from_millis(25));
+    fs::write(&tex_path, b"oak_pixels_v1").unwrap();
+    let touch = watcher.poll(&mut db).expect("touch poll");
+    assert_eq!(touch.hashes_computed, 1);
+    assert!(
+        touch.is_empty(),
+        "identical content touch must not emit change or invalidation: {touch:?}"
+    );
+
+    // Modify texture bytes -> Modified event + 4 transitive downstream invalidations across all studio kinds.
+    thread::sleep(Duration::from_millis(25));
+    fs::write(&tex_path, b"oak_pixels_v2_edited").unwrap();
+    let edited = watcher.poll(&mut db).expect("edit poll");
+    assert_eq!(edited.modified().count(), 1);
+    assert_eq!(edited.changes[0].uri, "textures/oak.png");
+    assert_eq!(edited.changes[0].version, 2);
+    assert_eq!(edited.transitive_invalidations.len(), 4);
+    let inv_uris: Vec<&str> = edited
+        .transitive_invalidations
+        .iter()
+        .map(|e| e.uri.as_str())
+        .collect();
+    assert_eq!(
+        inv_uris,
+        vec![
+            "cad/chair.step",
+            "materials/oak.mat",
+            "meshes/chair.glb",
+            "scenes/room.bsscene",
+        ]
+    );
+
+    // Verify paranoid mode re-hashes unchanged mtime files cleanly.
+    let mut strict_watcher = AssetWatcher::with_config(
+        dir.path(),
+        WatcherConfig {
+            verify_unchanged_mtime: true,
+            ..WatcherConfig::default()
+        },
+    );
+    let _ = strict_watcher.poll_filesystem().expect("strict seed");
+    let strict_again = strict_watcher.poll_filesystem().expect("strict rehash");
+    assert_eq!(strict_again.hashes_computed, 5);
+    assert!(strict_again.is_empty());
+
+    // Delete material -> emits Deleted and invalidates mesh, brep, scene.
+    fs::remove_file(&mat_path).unwrap();
+    let deleted = watcher.poll(&mut db).expect("delete poll");
+    assert_eq!(deleted.deleted().count(), 1);
+    assert_eq!(deleted.changes[0].change, WatchChangeKind::Deleted);
+    assert_eq!(deleted.transitive_invalidations.len(), 3);
+}
+
+#[test]
+fn derived_cache_reuses_and_deduplicates_artifacts_across_domains() {
+    let dir = TempDir::new("derived_cache");
+    let mut cache = DerivedCache::open(dir.path()).expect("open derived cache");
+
+    let tex_sha = sha256_hex(b"albedo_4k_source_bytes");
+    let mesh_sha = sha256_hex(b"hero_mesh_source_bytes");
+    let lut_sha = sha256_hex(b"aces_cg_source_lut");
+
+    let mip_key = DerivedKey::from_params(&tex_sha, "mipmap_chain", b"filter=lanczos3;levels=6").unwrap();
+    let tan_key = DerivedKey::from_params(&mesh_sha, "mikkt_tangents", b"weld=true").unwrap();
+    let bvh_key_render = DerivedKey::from_params(&mesh_sha, "bvh_blob", b"sah_bins=16").unwrap();
+    let bvh_key_physics = DerivedKey::from_params(&mesh_sha, "bvh_blob", b"sah_bins=16;domain=physics").unwrap();
+    let lut_key = DerivedKey::from_params(&lut_sha, "baked_lut", b"size=33").unwrap();
+
+    let mut params = BTreeMap::new();
+    params.insert("filter".into(), "lanczos3".into());
+    let prov = ProvenanceRecord::new(
+        "image-studio",
+        "0.2.0",
+        "mipmap_chain",
+        vec![tex_sha.clone()],
+        params,
+    );
+
+    let mut compute_calls = 0usize;
+    let (mip_bytes, status1) = cache
+        .get_or_compute(mip_key.clone(), prov.clone(), || {
+            compute_calls += 1;
+            Ok(vec![11u8; 4096])
+        })
+        .unwrap();
+    assert_eq!(status1, CacheHitStatus::MissComputed);
+    assert_eq!(compute_calls, 1);
+
+    // Another domain asks for the exact same derived key -> cache hit, 0 recomputes.
+    let (mip_bytes_2, status2) = cache
+        .get_or_compute(mip_key.clone(), prov, || {
+            compute_calls += 1;
+            Ok(vec![99u8; 4096])
+        })
+        .unwrap();
+    assert_eq!(status2, CacheHitStatus::Hit);
+    assert_eq!(compute_calls, 1);
+    assert_eq!(mip_bytes, mip_bytes_2);
+
+    // Identical BVH bytes under two different domain param keys deduplicate physically.
+    let shared_bvh = vec![42u8; 8192];
+    let prov_bvh = ProvenanceRecord::new(
+        "mesh-kernel",
+        "0.1.0",
+        "bvh_blob",
+        vec![mesh_sha.clone()],
+        BTreeMap::new(),
+    );
+    let out1 = cache
+        .put(bvh_key_render.clone(), &shared_bvh, prov_bvh.clone())
+        .unwrap();
+    let out2 = cache
+        .put(bvh_key_physics.clone(), &shared_bvh, prov_bvh)
+        .unwrap();
+    assert!(!out1.blob_deduplicated);
+    assert!(out2.blob_deduplicated, "expected physical blob dedup across domains");
+
+    cache
+        .put(
+            tan_key.clone(),
+            &[7u8; 2048],
+            ProvenanceRecord::new("mesh-kernel", "0.1.0", "mikkt_tangents", vec![mesh_sha.clone()], BTreeMap::new()),
+        )
+        .unwrap();
+    cache
+        .put(
+            lut_key.clone(),
+            &[3u8; 1024],
+            ProvenanceRecord::new("color-ocio", "0.1.0", "baked_lut", vec![lut_sha], BTreeMap::new()),
+        )
+        .unwrap();
+
+    let stats = cache.stats();
+    assert_eq!(stats.entry_count, 5);
+    assert_eq!(stats.unique_blob_count, 4);
+    assert_eq!(stats.dedup_saved_bytes, 8192);
+    drop(cache);
+
+    // Reopen from disk and verify streaming reader + corruption fail-closed.
+    let mut reopened = DerivedCache::open(dir.path()).expect("reopen cache");
+    assert_eq!(reopened.get_entry(&mip_key).unwrap().unwrap().provenance.creator_tool, "image-studio");
+    let mut reader = reopened
+        .open_verified_reader(&bvh_key_physics)
+        .unwrap()
+        .expect("verified stream");
+    let mut streamed = Vec::new();
+    reader.read_to_end(&mut streamed).unwrap();
+    assert_eq!(streamed, shared_bvh);
+    drop(reader);
+
+    // Corrupt a blob on disk -> fails closed.
+    let corrupt_sha = reopened.get_entry(&lut_key).unwrap().unwrap().artifact_sha256.clone();
+    let blob_path = dir.path().join("blobs").join(&corrupt_sha);
+    let mut tampered = fs::read(&blob_path).unwrap();
+    tampered[0] ^= 0xff;
+    fs::write(&blob_path, tampered).unwrap();
+    let err = reopened.get_bytes(&lut_key).unwrap_err();
+    assert!(matches!(err, AssetDbError::HashMismatch { .. }));
+
+    // Invalidate source mesh -> drops tangent + both BVH entries; GC reclaims unreferenced blobs.
+    let removed = reopened.invalidate_source(&mesh_sha).unwrap();
+    assert_eq!(removed, 3);
+    let gc = reopened.gc_unreferenced_blobs().unwrap();
+    assert_eq!(gc.removed_blobs, 2);
+}
+
+#[test]
+fn asset_db_persists_provenance_records_roundtrip() {
+    let dir = TempDir::new("prov_roundtrip");
+    let mut db = AssetDb::new();
+    let parent_sha = sha256_hex(b"source_step_brep");
+    let id = db.upsert("meshes/housing.glb", AssetKind::Mesh, b"glb_bytes".to_vec(), BTreeMap::new());
+    let mut params = BTreeMap::new();
+    params.insert("chord_tol".into(), "0.01".into());
+    let prov = ProvenanceRecord::new(
+        "cad-tessellator",
+        "1.2.3",
+        "brep_to_mesh",
+        vec![parent_sha.clone()],
+        params,
+    );
+    db.set_provenance(id, prov.clone()).unwrap();
+    db.save_to_dir(dir.path()).unwrap();
+
+    let loaded = AssetDb::load_from_dir(dir.path()).unwrap();
+    let loaded_prov = loaded.provenance(id).expect("loaded provenance");
+    assert_eq!(loaded_prov, &prov);
+}
+
+#[test]
+fn advisory_lock_detects_contention_and_serializes_concurrent_cache_puts() {
+    let dir = TempDir::new("lock_conc");
+    let lock_path = dir.path().join("custom.lock");
+    let guard = AdvisoryFileLock::acquire(&lock_path, "holder-a", LockPolicy::try_once()).unwrap();
+    let err = AdvisoryFileLock::acquire(&lock_path, "holder-b", LockPolicy::try_once()).unwrap_err();
+    assert!(matches!(err, AssetDbError::LockContention { .. }));
+    guard.release().unwrap();
+    assert!(!lock_path.exists());
+
+    // Multi-threaded DerivedCache writes coordinate cleanly via cache.lock.
+    let cache_root = Arc::new(dir.path().join("shared_cache"));
+    let src_sha = Arc::new(sha256_hex(b"concurrent_source"));
+    let mut handles = Vec::new();
+    for tid in 0..4u32 {
+        let root = Arc::clone(&cache_root);
+        let src = Arc::clone(&src_sha);
+        handles.push(thread::spawn(move || {
+            let mut cache = DerivedCache::open(&*root).expect("thread open cache");
+            let key = DerivedKey::from_params(&*src, format!("worker_{tid}"), b"p=1").unwrap();
+            let payload = vec![(tid as u8) + 1; 4096];
+            cache
+                .put(
+                    key,
+                    &payload,
+                    ProvenanceRecord::new("worker", "1.0", "test", vec![(*src).clone()], BTreeMap::new()),
+                )
+                .expect("thread put");
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let mut final_cache = DerivedCache::open(&*cache_root).expect("reopen after concurrent puts");
+    assert_eq!(final_cache.stats().entry_count, 4);
+    for tid in 0..4u32 {
+        let key = DerivedKey::from_params(&*src_sha, format!("worker_{tid}"), b"p=1").unwrap();
+        let got = final_cache.get_bytes(&key).unwrap().unwrap();
+        assert_eq!(got, vec![(tid as u8) + 1; 4096]);
+    }
+}
+
+#[test]
+fn journal_crash_recovery_rolls_back_uncommitted_and_replays_committed() {
+    let dir = TempDir::new("crash_recovery");
+    let src_sha = sha256_hex(b"crash_source");
+
+    // Seed one good entry first.
+    let good_key = DerivedKey::from_params(&src_sha, "good_mip", b"lvl=0").unwrap();
+    {
+        let mut cache = DerivedCache::open(dir.path()).unwrap();
+        cache
+            .put(
+                good_key.clone(),
+                b"good_mip_bytes",
+                ProvenanceRecord::new("studio", "1.0", "good_mip", vec![src_sha.clone()], BTreeMap::new()),
+            )
+            .unwrap();
+    }
+
+    // Case 1: Simulated crash BEFORE COMMIT (uncommitted WAL + stray temp blob).
+    let uncommitted_key = DerivedKey::from_params(&src_sha, "uncommitted", b"lvl=1").unwrap();
+    let uncommitted_payload = b"partial_uncommitted_bytes";
+    let uncommitted_sha = sha256_hex(uncommitted_payload);
+    let stray_tmp_name = ".tmp.derived.99999-1";
+    fs::write(dir.path().join("blobs").join(stray_tmp_name), uncommitted_payload).unwrap();
+    let partial_wal = format!(
+        "BEGIN tx=99999-1\nSTAGE_BLOB tx=99999-1 sha256={uncommitted_sha} tmp={stray_tmp_name} size={}\nPUT_ENTRY cache_id={} src={src_sha} transform=uncommitted params_sha={} artifact={uncommitted_sha} size={} tool=studio ver=1.0 prov_transform=uncommitted ts=1 parents={src_sha} prov_params=\n",
+        uncommitted_payload.len(),
+        uncommitted_key.cache_id(),
+        uncommitted_key.params_sha256,
+        uncommitted_payload.len(),
+    );
+    fs::write(dir.path().join("journal.wal"), partial_wal).unwrap();
+
+    {
+        let mut recovered = DerivedCache::open(dir.path()).expect("recover from uncommitted crash");
+        assert_eq!(recovered.stats().rolled_back_transactions, 1);
+        assert_eq!(recovered.stats().recovered_transactions, 0);
+        assert_eq!(recovered.get_bytes(&good_key).unwrap().unwrap(), b"good_mip_bytes");
+        assert!(recovered.get_bytes(&uncommitted_key).unwrap().is_none());
+        assert!(!dir.path().join("blobs").join(stray_tmp_name).exists());
+        assert!(!dir.path().join("journal.wal").exists());
+    }
+
+    // Case 2: Simulated crash AFTER COMMIT (committed WAL + staged blob not yet promoted to index.txt).
+    let committed_key = DerivedKey::from_params(&src_sha, "committed_after_crash", b"lvl=2").unwrap();
+    let committed_payload = b"committed_wal_payload_survived_crash";
+    let committed_sha = sha256_hex(committed_payload);
+    let staged_tmp_name = ".tmp.derived.88888-1";
+    fs::write(dir.path().join("blobs").join(staged_tmp_name), committed_payload).unwrap();
+
+    let tx_body = format!(
+        "BEGIN tx=88888-1\nSTAGE_BLOB tx=88888-1 sha256={committed_sha} tmp={staged_tmp_name} size={}\nPUT_ENTRY cache_id={} src={src_sha} transform=committed_after_crash params_sha={} artifact={committed_sha} size={} tool=studio ver=1.0 prov_transform=committed_after_crash ts=2 parents={src_sha} prov_params=\n",
+        committed_payload.len(),
+        committed_key.cache_id(),
+        committed_key.params_sha256,
+        committed_payload.len(),
+    );
+    let tx_sha = sha256_hex(tx_body.as_bytes());
+    let committed_wal = format!("{tx_body}COMMIT tx=88888-1 tx_sha256={tx_sha}\n");
+    fs::write(dir.path().join("journal.wal"), committed_wal).unwrap();
+
+    let mut replayed = DerivedCache::open(dir.path()).expect("replay committed WAL");
+    assert_eq!(replayed.stats().recovered_transactions, 1);
+    assert_eq!(replayed.stats().rolled_back_transactions, 0);
+    assert_eq!(
+        replayed.get_bytes(&committed_key).unwrap().unwrap(),
+        committed_payload
+    );
+    assert_eq!(replayed.get_bytes(&good_key).unwrap().unwrap(), b"good_mip_bytes");
+    assert!(!dir.path().join("journal.wal").exists());
+}
+
+#[test]
+fn large_asset_streaming_dedup_reduces_storage_and_rebuild_time() {
+    struct PatternStream {
+        remaining: usize,
+        byte: u8,
+    }
+    impl Read for PatternStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.remaining);
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                *b = self.byte.wrapping_add((i & 0xff) as u8);
+            }
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    let dir = TempDir::new("stream_dedup");
+    let mut cache = DerivedCache::open(dir.path()).unwrap();
+    let blob_bytes = 2 * 1024 * 1024; // 2 MiB per derived artifact
+    let src_sha = sha256_hex(b"large_4k_texture_and_mesh_source");
+
+    let domains = ["render-engine", "game-engine", "cad-studio", "image-studio"];
+    let mut keys = Vec::new();
+    for domain in domains {
+        let key = DerivedKey::from_params(&src_sha, "bvh_blob", domain.as_bytes()).unwrap();
+        let prov = ProvenanceRecord::new(
+            domain,
+            "0.2.0",
+            "bvh_blob",
+            vec![src_sha.clone()],
+            BTreeMap::new(),
+        );
+        let mut stream = PatternStream {
+            remaining: blob_bytes,
+            byte: 0x3a,
+        };
+        cache.put_streaming(key.clone(), &mut stream, prov).unwrap();
+        keys.push(key);
+    }
+
+    let stats = cache.stats();
+    assert_eq!(stats.entry_count, 4);
+    assert_eq!(stats.unique_blob_count, 1);
+    assert_eq!(stats.logical_bytes, 4 * blob_bytes as u64);
+    assert_eq!(stats.physical_bytes, blob_bytes as u64);
+    assert_eq!(stats.dedup_saved_bytes, 3 * blob_bytes as u64);
+
+    // Verify streaming reader on each domain key returns exact 2 MiB payload.
+    let mut sink = [0u8; 64 * 1024];
+    for key in &keys {
+        let mut reader = cache.open_verified_reader(key).unwrap().unwrap();
+        let mut total = 0usize;
+        loop {
+            let n = reader.read(&mut sink).unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        assert_eq!(total, blob_bytes);
+    }
+}

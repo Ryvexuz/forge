@@ -1,10 +1,27 @@
 //! Public sandboxed agent automation API & text-brief level builder (`core/agent-api`, Node 5.3).
 
+pub mod capabilities;
+pub mod headless;
+pub mod json;
+pub mod protocol;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use asset_db::{AssetId, AssetKind};
 use live_link::{LiveDocument, MaterialSpec};
+
+pub use capabilities::{
+    CAPABILITY_SCHEMA_VERSION, CapabilityBudget, CapabilityDescriptor, CapabilityDomain,
+    CapabilityRegistry, ParameterSpec, PermissionBoundary, PermissionScope,
+};
+pub use headless::{CapabilityPolicy, ConfiguredLight, ConfiguredMaterial};
+pub use json::{JsonValue, parse_json, to_json_canonical, to_json_pretty};
+pub use protocol::{
+    AgentErrorPayload, AgentOperation, AgentRequest, AgentResponse, AssetQueryReport,
+    AssetSummary, CandidateComparisonMetrics, ComparisonReport, ControlledComparisonSpec,
+    EnhancementMetrics, FidelityMode, LightKind, RenderMetrics, ResponsePayload, ResponseStatus,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandKind {
@@ -68,6 +85,23 @@ pub enum AgentError {
     PolicyDenied(String),
     UnknownEntity(String),
     ValidationFailed(String),
+    UnsupportedSchemaVersion(String),
+    UnsupportedCapability(String),
+    SerializationError(String),
+}
+
+impl AgentError {
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::BudgetExceeded(_) => "budget_exceeded",
+            Self::PolicyDenied(_) => "policy_denied",
+            Self::UnknownEntity(_) => "unknown_entity",
+            Self::ValidationFailed(_) => "validation_failed",
+            Self::UnsupportedSchemaVersion(_) => "unsupported_schema_version",
+            Self::UnsupportedCapability(_) => "unsupported_capability",
+            Self::SerializationError(_) => "serialization_error",
+        }
+    }
 }
 
 impl fmt::Display for AgentError {
@@ -77,6 +111,9 @@ impl fmt::Display for AgentError {
             Self::PolicyDenied(m) => write!(f, "agent policy denied: {m}"),
             Self::UnknownEntity(e) => write!(f, "unknown entity: {e}"),
             Self::ValidationFailed(m) => write!(f, "level validation failed: {m}"),
+            Self::UnsupportedSchemaVersion(v) => write!(f, "unsupported schema version: {v}"),
+            Self::UnsupportedCapability(c) => write!(f, "unsupported capability: {c}"),
+            Self::SerializationError(m) => write!(f, "JSON serialization error: {m}"),
         }
     }
 }
@@ -94,7 +131,11 @@ struct HistoryEntry {
 pub struct AgentSession {
     pub doc: LiveDocument,
     pub budget: PolicyBudget,
-    entities: BTreeMap<String, LevelEntity>,
+    pub(crate) capabilities: CapabilityRegistry,
+    pub(crate) capability_policy: CapabilityPolicy,
+    pub(crate) entities: BTreeMap<String, LevelEntity>,
+    pub(crate) materials: BTreeMap<String, ConfiguredMaterial>,
+    pub(crate) lights: BTreeMap<String, ConfiguredLight>,
     spawn_pos: Option<[f64; 3]>,
     goal_pos: Option<[f64; 3]>,
     history: Vec<HistoryEntry>,
@@ -106,12 +147,48 @@ impl AgentSession {
         Self {
             doc: LiveDocument::new(),
             budget,
+            capabilities: CapabilityRegistry::v1_default(),
+            capability_policy: CapabilityPolicy::default(),
             entities: BTreeMap::new(),
+            materials: BTreeMap::new(),
+            lights: BTreeMap::new(),
             spawn_pos: None,
             goal_pos: None,
             history: Vec::new(),
             commands_used: 0,
         }
+    }
+
+    pub fn capabilities(&self) -> &CapabilityRegistry {
+        &self.capabilities
+    }
+
+    pub fn set_capability_policy(&mut self, policy: CapabilityPolicy) {
+        self.capability_policy = policy;
+    }
+
+    pub fn capability_policy(&self) -> &CapabilityPolicy {
+        &self.capability_policy
+    }
+
+    /// Execute a structured `v1` [`AgentRequest`] headlessly without GUI interaction.
+    pub fn execute_request(&mut self, req: AgentRequest) -> AgentResponse {
+        headless::execute_request(self, req)
+    }
+
+    /// Parse a JSON-encoded `AgentRequest`, execute it headlessly, and return deterministic JSON.
+    pub fn execute_json(&mut self, request_json: &str) -> String {
+        let resp = match AgentRequest::from_json(request_json) {
+            Ok(req) => self.execute_request(req),
+            Err(err) => AgentResponse::err("invalid_request", &err),
+        };
+        resp.to_json().unwrap_or_else(|e| {
+            format!(
+                "{{\"schema_version\":\"v1\",\"request_id\":\"invalid_request\",\"status\":\"error\",\"payload\":null,\"error\":{{\"code\":\"{}\",\"message\":\"{}\",\"retryable\":false}}}}",
+                e.error_code(),
+                e
+            )
+        })
     }
 
     pub fn command_log(&self) -> Vec<AgentCommand> {

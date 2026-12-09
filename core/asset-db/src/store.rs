@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::lock::{AdvisoryFileLock, LockPolicy};
 use crate::sha256::sha256_hex;
-use crate::{AssetDb, AssetDbError, AssetId, AssetKind, AssetRecord, fnv1a_64};
+use crate::{AssetDb, AssetDbError, AssetId, AssetKind, AssetRecord, ProvenanceRecord, fnv1a_64};
 
 const MANIFEST_FILE: &str = "manifest.txt";
 const BLOBS_DIR: &str = "blobs";
+const STORE_LOCK_FILE: &str = "store.lock";
 const STORE_SCHEMA: &str = "bsdb-v1";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -20,6 +22,11 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<(), AssetDbErro
     validate_store_dir_path(dir)?;
     let blobs_dir = dir.join(BLOBS_DIR);
     fs::create_dir_all(&blobs_dir).map_err(|e| io_err(&blobs_dir, e))?;
+    let _lock = AdvisoryFileLock::acquire(
+        dir.join(STORE_LOCK_FILE),
+        "asset-db-save",
+        LockPolicy::default(),
+    )?;
 
     // Write every unique content blob before updating the manifest so the manifest
     // never references a missing or partially written blob.
@@ -70,6 +77,27 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<(), AssetDbErro
     for (from_id, targets) in &db.deps {
         for to_id in targets {
             manifest_body.push_str(&format!("dep from={} to={}\n", from_id.0, to_id.0));
+        }
+    }
+
+    for (asset_id, prov) in &db.provenance {
+        let parents = prov.parent_hashes.join(",");
+        manifest_body.push_str(&format!(
+            "prov id={} tool={} ver={} transform={} ts={} parents={}\n",
+            asset_id.0,
+            percent_encode(&prov.creator_tool),
+            percent_encode(&prov.creator_version),
+            percent_encode(&prov.transform_id),
+            prov.timestamp_unix_ms,
+            percent_encode(&parents),
+        ));
+        for (pk, pv) in &prov.params {
+            manifest_body.push_str(&format!(
+                "prov_param id={} key={} val={}\n",
+                asset_id.0,
+                percent_encode(pk),
+                percent_encode(pv),
+            ));
         }
     }
 
@@ -156,6 +184,26 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<AssetDb, AssetDbError> {
             }
         } else if let Some(rest) = raw_line.strip_prefix("dep ") {
             pending_deps.push(parse_dep_line(rest)?);
+        } else if let Some(rest) = raw_line.strip_prefix("prov ") {
+            let (id, prov) = parse_prov_line(rest)?;
+            if !db.records.contains_key(&id) {
+                return Err(AssetDbError::NotFound(format!("{id:?}")));
+            }
+            if db.provenance.insert(id, prov).is_some() {
+                return Err(AssetDbError::CorruptStore(format!(
+                    "duplicate provenance record for {id:?}"
+                )));
+            }
+        } else if let Some(rest) = raw_line.strip_prefix("prov_param ") {
+            let (id, key, val) = parse_meta_line(rest)?;
+            let prov = db.provenance.get_mut(&id).ok_or_else(|| {
+                AssetDbError::CorruptStore(format!("prov_param without prov for {id:?}"))
+            })?;
+            if prov.params.insert(key.clone(), val).is_some() {
+                return Err(AssetDbError::CorruptStore(format!(
+                    "duplicate provenance param '{key}' for {id:?}"
+                )));
+            }
         } else {
             return Err(AssetDbError::CorruptStore(format!(
                 "unrecognized manifest line '{raw_line}'"
@@ -292,7 +340,38 @@ fn parse_dep_line(line: &str) -> Result<(AssetId, AssetId), AssetDbError> {
     Ok((from, to))
 }
 
-fn parse_kv_tokens(line: &str) -> Result<BTreeMap<&str, &str>, AssetDbError> {
+fn parse_prov_line(line: &str) -> Result<(AssetId, ProvenanceRecord), AssetDbError> {
+    let fields = parse_kv_tokens(line)?;
+    let id = AssetId(parse_u64_field(&fields, "id")?);
+    let creator_tool = percent_decode(require_field(&fields, "tool")?)?;
+    let creator_version = percent_decode(require_field(&fields, "ver")?)?;
+    let transform_id = percent_decode(require_field(&fields, "transform")?)?;
+    let ts_raw = require_field(&fields, "ts")?;
+    let timestamp_unix_ms = ts_raw
+        .parse::<u128>()
+        .map_err(|_| AssetDbError::CorruptStore(format!("invalid timestamp '{ts_raw}'")))?;
+    let parents_raw = percent_decode(require_field(&fields, "parents")?)?;
+    let mut parent_hashes = Vec::new();
+    if !parents_raw.is_empty() {
+        for h in parents_raw.split(',') {
+            validate_sha256_hex(h, "provenance parent")?;
+            parent_hashes.push(h.to_string());
+        }
+    }
+    Ok((
+        id,
+        ProvenanceRecord {
+            creator_tool,
+            creator_version,
+            parent_hashes,
+            params: BTreeMap::new(),
+            transform_id,
+            timestamp_unix_ms,
+        },
+    ))
+}
+
+pub(crate) fn parse_kv_tokens(line: &str) -> Result<BTreeMap<&str, &str>, AssetDbError> {
     let mut map = BTreeMap::new();
     for tok in line.split(' ') {
         let (k, v) = tok
@@ -307,20 +386,20 @@ fn parse_kv_tokens(line: &str) -> Result<BTreeMap<&str, &str>, AssetDbError> {
     Ok(map)
 }
 
-fn require_field<'a>(fields: &BTreeMap<&str, &'a str>, key: &str) -> Result<&'a str, AssetDbError> {
+pub(crate) fn require_field<'a>(fields: &BTreeMap<&str, &'a str>, key: &str) -> Result<&'a str, AssetDbError> {
     fields
         .get(key)
         .copied()
         .ok_or_else(|| AssetDbError::CorruptStore(format!("missing field '{key}'")))
 }
 
-fn parse_u64_field(fields: &BTreeMap<&str, &str>, key: &str) -> Result<u64, AssetDbError> {
+pub(crate) fn parse_u64_field(fields: &BTreeMap<&str, &str>, key: &str) -> Result<u64, AssetDbError> {
     let raw = require_field(fields, key)?;
     raw.parse::<u64>()
         .map_err(|_| AssetDbError::CorruptStore(format!("invalid integer '{raw}' for '{key}'")))
 }
 
-fn validate_sha256_hex(hex: &str, context: &str) -> Result<(), AssetDbError> {
+pub(crate) fn validate_sha256_hex(hex: &str, context: &str) -> Result<(), AssetDbError> {
     if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(AssetDbError::CorruptStore(format!(
             "invalid sha256 hex '{hex}' for '{context}'"
@@ -329,7 +408,7 @@ fn validate_sha256_hex(hex: &str, context: &str) -> Result<(), AssetDbError> {
     Ok(())
 }
 
-fn ensure_blob_on_disk(blob_path: &Path, expected_sha: &str, payload: &[u8]) -> Result<(), AssetDbError> {
+pub(crate) fn ensure_blob_on_disk(blob_path: &Path, expected_sha: &str, payload: &[u8]) -> Result<(), AssetDbError> {
     if let Ok(meta) = fs::symlink_metadata(blob_path) {
         if meta.file_type().is_symlink() {
             return Err(AssetDbError::CorruptStore(format!(
@@ -348,7 +427,7 @@ fn ensure_blob_on_disk(blob_path: &Path, expected_sha: &str, payload: &[u8]) -> 
     atomic_write_file(blob_path, payload)
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), AssetDbError> {
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), AssetDbError> {
     let parent = path.parent().ok_or_else(|| {
         AssetDbError::CorruptStore(format!("path '{}' has no parent", path.display()))
     })?;
@@ -379,7 +458,7 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), AssetDbError> {
     Ok(())
 }
 
-fn ensure_not_symlink(path: &Path) -> Result<(), AssetDbError> {
+pub(crate) fn ensure_not_symlink(path: &Path) -> Result<(), AssetDbError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -402,14 +481,14 @@ fn validate_store_dir_path(dir: &Path) -> Result<(), AssetDbError> {
     Ok(())
 }
 
-fn io_err(path: &Path, err: std::io::Error) -> AssetDbError {
+pub(crate) fn io_err(path: &Path, err: std::io::Error) -> AssetDbError {
     AssetDbError::Io {
         path: PathBuf::from(path),
         message: err.to_string(),
     }
 }
 
-fn percent_encode(input: &str) -> String {
+pub(crate) fn percent_encode(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
@@ -424,7 +503,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn percent_decode(input: &str) -> Result<String, AssetDbError> {
+pub(crate) fn percent_decode(input: &str) -> Result<String, AssetDbError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

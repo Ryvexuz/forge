@@ -15,47 +15,116 @@ const INITIAL_STATE: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-/// Computes the SHA-256 digest of `bytes`.
-pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut state = INITIAL_STATE;
-    let bit_len = (bytes.len() as u64).wrapping_mul(8);
-
-    let full_blocks = bytes.len() / 64;
-    for i in 0..full_blocks {
-        let block = &bytes[i * 64..(i + 1) * 64];
-        compress(&mut state, block);
-    }
-
-    let rem = &bytes[full_blocks * 64..];
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-
-    let padded_len = if rem.len() + 1 + 8 <= 64 { 64 } else { 128 };
-    tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
-
-    compress(&mut state, &tail[..64]);
-    if padded_len == 128 {
-        compress(&mut state, &tail[64..128]);
-    }
-
-    let mut out = [0u8; 32];
-    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *chunk = word.to_be_bytes();
-    }
-    out
+/// Incremental pure-`std` SHA-256 hasher (FIPS 180-4) for streaming large assets.
+#[derive(Clone)]
+pub struct Sha256Hasher {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_bytes: u64,
 }
 
-/// Computes the lowercase 64-character hex SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
+impl Default for Sha256Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Self {
+        Self {
+            state: INITIAL_STATE,
+            buffer: [0u8; 64],
+            buffer_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                compress(&mut self.state, &self.buffer);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let rem_len = self.buffer_len;
+        let mut tail = [0u8; 128];
+        tail[..rem_len].copy_from_slice(&self.buffer[..rem_len]);
+        tail[rem_len] = 0x80;
+
+        let padded_len = if rem_len + 1 + 8 <= 64 { 64 } else { 128 };
+        tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_be_bytes());
+
+        compress(&mut self.state, &tail[..64]);
+        if padded_len == 128 {
+            compress(&mut self.state, &tail[64..128]);
+        }
+
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        digest_to_hex(self.finalize())
+    }
+}
+
+pub fn digest_to_hex(digest: [u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = sha256(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Streams bytes from `reader` in 64 KiB chunks and returns `(total_bytes, sha256_hex)`.
+pub fn sha256_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<(u64, String)> {
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hasher.finalize_hex()))
+}
+
+/// Computes the SHA-256 digest of `bytes`.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    digest_to_hex(sha256(bytes))
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8]) {
