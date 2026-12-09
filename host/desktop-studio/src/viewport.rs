@@ -1,6 +1,8 @@
 //! Software UI & lit 3D wireframe+shaded studio viewport renderer (`1280 x 720`)
 //! with live `adaptive-geom` depth-buffered Cluster DAG + Voxel GI rasterization.
 
+use std::time::Instant;
+
 use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
 use gpu::visbuffer::GpuDagCutStats;
 use live_link::level::{LevelEntity, LevelEntityKind};
@@ -8,6 +10,7 @@ use studio_shell::{StudioId, StudioInteractiveState, StudioMode, StudioPreset, W
 
 use crate::modes_ui::{ModePanelView, TimelineDriverSample, has_interactive_panel, render_mode_panel};
 use crate::sculpt::SculptBrush;
+use crate::ui_compositor::{StudioDockLayout, StudioUiCompositor};
 use timeline::view::TimelineView;
 
 pub const VIEWPORT_WIDTH: usize = 1280;
@@ -140,12 +143,13 @@ pub fn hit_test_tab(x: i32, y: i32) -> Option<StudioId> {
     None
 }
 
-/// BGRA8 top-down framebuffer suitable for Win32 `StretchDIBits` (`0xAARRGGBB`).
+/// BGRA8 top-down framebuffer (`0xAARRGGBB`) backed by `editor-shell`, `vector2d`, and `text`.
 pub struct StudioFramebuffer {
     width: usize,
     height: usize,
     pixels: Vec<u32>,
     depth: Vec<f32>,
+    ui: StudioUiCompositor,
 }
 
 impl StudioFramebuffer {
@@ -155,7 +159,16 @@ impl StudioFramebuffer {
             height,
             pixels: vec![rgb(17, 20, 27); width * height],
             depth: vec![0.0; width * height],
+            ui: StudioUiCompositor::new(width, height),
         }
+    }
+
+    pub fn layout(&self) -> &StudioDockLayout {
+        &self.ui.layout
+    }
+
+    pub fn last_ui_composite_ms(&self) -> f64 {
+        self.ui.last_ui_composite_ms
     }
 
     pub fn width(&self) -> usize {
@@ -280,135 +293,96 @@ impl StudioFramebuffer {
     }
 
     #[inline]
-    fn put_pixel_clipped(&mut self, x: i32, y: i32, color: u32, clip: ClipRect) {
-        if x >= clip.x0 && x < clip.x1 && y >= clip.y0 && y < clip.y1 {
-            self.put_pixel(x, y, color);
-        }
-    }
-
-    pub fn blend_pixel(&mut self, x: i32, y: i32, color: u32, alpha: u8) {
-        if x < 0 || y < 0 || (x as usize) >= self.width || (y as usize) >= self.height {
-            return;
-        }
-        let idx = y as usize * self.width + x as usize;
-        let dst = self.pixels[idx];
-        let a = u32::from(alpha);
-        let inv = 255 - a;
-        let sr = (color >> 16) & 0xFF;
-        let sg = (color >> 8) & 0xFF;
-        let sb = color & 0xFF;
-        let dr = (dst >> 16) & 0xFF;
-        let dg = (dst >> 8) & 0xFF;
-        let db = dst & 0xFF;
-        let r = (sr * a + dr * inv) / 255;
-        let g = (sg * a + dg * inv) / 255;
-        let b = (sb * a + db * inv) / 255;
-        self.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    fn full_clip(&self) -> [i32; 4] {
+        [0, 0, self.width as i32, self.height as i32]
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
-        for py in y0..y1 {
-            let row = py as usize * self.width;
-            for px in x0..x1 {
-                self.pixels[row + px as usize] = color;
-            }
-        }
+        let clip = self.full_clip();
+        self.ui
+            .vector
+            .fill_rect(&mut self.pixels, self.width, self.height, x, y, w, h, color, clip);
     }
 
     pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let r = radius.clamp(0, w.min(h) / 2);
-        let r2 = r * r;
-        for dy in 0..h {
-            for dx in 0..w {
-                let cx = if dx < r {
-                    r - dx
-                } else if dx >= w - r {
-                    dx - (w - r - 1)
-                } else {
-                    0
-                };
-                let cy = if dy < r {
-                    r - dy
-                } else if dy >= h - r {
-                    dy - (h - r - 1)
-                } else {
-                    0
-                };
-                if cx * cx + cy * cy <= r2 {
-                    self.put_pixel(x + dx, y + dy, color);
-                }
-            }
-        }
+        let clip = self.full_clip();
+        self.ui.vector.fill_rounded_rect(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            color,
+            clip,
+        );
     }
 
     pub fn stroke_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
-        if w <= 1 || h <= 1 {
-            return;
-        }
-        let r = radius.clamp(0, w.min(h) / 2);
-        let r2_outer = r * r;
-        let r_inner = (r - 1).max(0);
-        let r2_inner = r_inner * r_inner;
-        for dy in 0..h {
-            for dx in 0..w {
-                let on_edge = dx == 0 || dy == 0 || dx == w - 1 || dy == h - 1;
-                let cx = if dx < r {
-                    r - dx
-                } else if dx >= w - r {
-                    dx - (w - r - 1)
-                } else {
-                    0
-                };
-                let cy = if dy < r {
-                    r - dy
-                } else if dy >= h - r {
-                    dy - (h - r - 1)
-                } else {
-                    0
-                };
-                let d2 = cx * cx + cy * cy;
-                if cx > 0 && cy > 0 {
-                    if d2 <= r2_outer && d2 >= r2_inner {
-                        self.put_pixel(x + dx, y + dy, color);
-                    }
-                } else if on_edge {
-                    self.put_pixel(x + dx, y + dy, color);
-                }
-            }
-        }
+        let clip = self.full_clip();
+        self.ui.vector.stroke_rounded_rect(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            color,
+            clip,
+        );
     }
 
     pub fn draw_line_clipped(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, clip: ClipRect) {
-        let mut x = x0;
-        let mut y = y0;
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
-            self.put_pixel_clipped(x, y, color, clip);
-            if x == x1 && y == y1 {
+        self.ui.vector.draw_line_clipped(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            x0,
+            y0,
+            x1,
+            y1,
+            color,
+            [clip.x0, clip.y0, clip.x1, clip.y1],
+        );
+    }
+
+    pub fn stroke_polygon_clipped(
+        &mut self,
+        pts: &[(f32, f32)],
+        closed: bool,
+        stroke_width: f32,
+        color: u32,
+        clip: ClipRect,
+    ) {
+        self.ui.vector.stroke_polygon_clipped(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            pts,
+            closed,
+            stroke_width,
+            color,
+            [clip.x0, clip.y0, clip.x1, clip.y1],
+        );
+    }
+
+    pub fn blit_rgba_2x(&mut self, dst_x: i32, dst_y: i32, w: usize, h: usize, src: &[[u8; 4]]) {
+        for py in 0..h {
+            let Some(row_slice) = src.get(py * w..(py + 1) * w) else {
                 break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
+            };
+            for (px, &[r, g, b, _]) in row_slice.iter().enumerate() {
+                let col = rgb(r, g, b);
+                let dx = dst_x + (px as i32) * 2;
+                let dy = dst_y + (py as i32) * 2;
+                self.put_pixel(dx, dy, col);
+                self.put_pixel(dx + 1, dy, col);
+                self.put_pixel(dx, dy + 1, col);
+                self.put_pixel(dx + 1, dy + 1, col);
             }
         }
     }
@@ -447,25 +421,23 @@ impl StudioFramebuffer {
         }
     }
 
+    pub fn measure_text_w(&mut self, text: &str, scale: i32) -> i32 {
+        self.ui.text.measure_width(text, scale)
+    }
+
     pub fn draw_text(&mut self, x: i32, y: i32, scale: i32, text: &str, color: u32) {
-        let s = scale.max(1);
-        let advance = 6 * s;
-        let mut cursor_x = x;
-        for ch in text.chars() {
-            let glyph = glyph_5x7(ch);
-            for (row, &bits) in glyph.iter().enumerate() {
-                for col in 0..5 {
-                    if (bits >> (4 - col)) & 1 != 0 {
-                        if s == 1 {
-                            self.put_pixel(cursor_x + col, y + row as i32, color);
-                        } else {
-                            self.fill_rect(cursor_x + col * s, y + row as i32 * s, s, s, color);
-                        }
-                    }
-                }
-            }
-            cursor_x += advance;
-        }
+        let clip = self.full_clip();
+        self.ui.text.draw_text(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            x,
+            y,
+            scale,
+            text,
+            color,
+            clip,
+        );
     }
 }
 
@@ -542,17 +514,24 @@ pub struct ViewportRenderState<'a> {
 
 pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>) {
     let accent = studio_accent_color(state.active_studio);
-    fb.clear(rgb(15, 18, 24));
+    let bg_rgb = (fb.ui.layout.theme.bg >> 8) | 0xFF00_0000;
+    fb.clear(bg_rgb);
 
+    let ui_t0 = Instant::now();
     render_top_bar(fb, state.active_studio, accent);
     render_left_inspector(fb, state, accent);
-    render_3d_viewport(fb, state, accent);
     render_bottom_legend(fb, state, accent);
+    let ui_chrome_elapsed = ui_t0.elapsed();
+
+    let vp_3d_elapsed = render_3d_viewport(fb, state, accent);
+    let total_ui_ms = (ui_chrome_elapsed + vp_3d_elapsed).as_secs_f64() * 1000.0;
+    fb.ui.last_ui_composite_ms = total_ui_ms;
 }
 
 fn render_top_bar(fb: &mut StudioFramebuffer, active_studio: StudioId, accent: u32) {
-    fb.fill_rect(0, 0, fb.width() as i32, TOP_BAR_HEIGHT, rgb(22, 26, 36));
-    fb.fill_rect(0, TOP_BAR_HEIGHT - 1, fb.width() as i32, 1, rgb(42, 50, 68));
+    let top_rect = fb.layout().top_bar;
+    fb.fill_rect(top_rect.x, top_rect.y, top_rect.w, top_rect.h, rgb(22, 26, 36));
+    fb.fill_rect(top_rect.x, top_rect.y + top_rect.h - 1, top_rect.w, 1, rgb(42, 50, 68));
 
     // Brand badge
     fb.fill_rounded_rect(BRAND_LEFT, 8, BRAND_WIDTH, 36, 6, rgb(32, 38, 52));
@@ -578,10 +557,11 @@ fn render_top_bar(fb: &mut StudioFramebuffer, active_studio: StudioId, accent: u
 }
 
 fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>, accent: u32) {
-    let px = 12;
-    let py = 64;
-    let pw = 318;
-    let ph = 602;
+    let insp = fb.layout().inspector;
+    let px = insp.x + 12;
+    let py = insp.y + 12;
+    let pw = insp.w - 18;
+    let ph = insp.h - 18;
     fb.fill_rounded_rect(px, py, pw, ph, 8, rgb(22, 27, 37));
     fb.stroke_rounded_rect(px, py, pw, ph, 8, rgb(44, 52, 70));
 
@@ -906,10 +886,11 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
 }
 
 fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>, accent: u32) {
-    let lx = 12;
-    let ly = 674;
-    let lw = 1256;
-    let lh = 36;
+    let leg = fb.layout().bottom_legend;
+    let lx = leg.x + 12;
+    let ly = leg.y + 2;
+    let lw = leg.w - 24;
+    let lh = leg.h - 12;
     fb.fill_rounded_rect(lx, ly, lw, lh, 6, rgb(22, 26, 36));
     fb.stroke_rounded_rect(lx, ly, lw, lh, 6, rgb(42, 50, 68));
     fb.draw_text(
@@ -920,7 +901,8 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         rgb(192, 204, 224),
     );
     let badge = format!("FRAME {:04}", state.frame_index);
-    fb.draw_text(lx + lw - 96, ly + 14, 1, &badge, accent);
+    let badge_w = fb.measure_text_w(&badge, 1);
+    fb.draw_text(lx + lw - badge_w - 16, ly + 14, 1, &badge, accent);
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -992,11 +974,17 @@ struct Tri3D {
     edge_color: u32,
 }
 
-fn render_3d_viewport(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>, accent: u32) {
-    let vx = 342;
-    let vy = 64;
-    let vw = 926;
-    let vh = 602;
+fn render_3d_viewport(
+    fb: &mut StudioFramebuffer,
+    state: &ViewportRenderState<'_>,
+    accent: u32,
+) -> std::time::Duration {
+    let t_chrome = Instant::now();
+    let vp_rect = fb.layout().viewport;
+    let vx = vp_rect.x + 6;
+    let vy = vp_rect.y + 12;
+    let vw = vp_rect.w - 18;
+    let vh = vp_rect.h - 18;
 
     fb.fill_rounded_rect(vx, vy, vw, vh, 8, rgb(13, 16, 22));
     fb.stroke_rounded_rect(vx, vy, vw, vh, 8, rgb(44, 52, 70));
@@ -1033,17 +1021,19 @@ fn render_3d_viewport(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_
     } else {
         format!("MODE: {:?} | YAW {:.2}", state.active_mode, state.orbit_yaw)
     };
+    let hdr_right_w = fb.measure_text_w(&hdr_right, 1);
     fb.draw_text(
-        vx + vw - (hdr_right.len() as i32 * 6 + 14),
+        vx + vw - (hdr_right_w + 14),
         vy + 12,
         1,
         &hdr_right,
         rgb(174, 186, 210),
     );
+    let mut ui_elapsed = t_chrome.elapsed();
 
     if state.adaptive_enabled {
-        render_adaptive_viewport(fb, state, accent, clip);
-        return;
+        ui_elapsed += render_adaptive_viewport(fb, state, accent, clip);
+        return ui_elapsed;
     }
 
     let cx = vx as f32 + vw as f32 * 0.5;
@@ -1148,6 +1138,7 @@ fn render_3d_viewport(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_
             clip,
         );
     }
+    ui_elapsed
 }
 
 struct CamBasis {
@@ -1317,7 +1308,7 @@ fn render_adaptive_viewport(
     state: &ViewportRenderState<'_>,
     accent: u32,
     clip: ClipRect,
-) {
+) -> std::time::Duration {
     let expected_bytes = (VIEWPORT_3D_W as usize) * (VIEWPORT_3D_H as usize) * 4;
     if let Some(rgba_bytes) = state.gpu_rgba.filter(|b| b.len() == expected_bytes) {
         let fb_w = fb.width();
@@ -1343,6 +1334,7 @@ fn render_adaptive_viewport(
         render_adaptive_cpu_fallback(fb, state, accent, clip);
     }
 
+    let t_ui = Instant::now();
     render_entity_overlays(fb, state, clip);
 
     // Compact live Adaptive Cut HUD pill inside bottom-left of 3D viewport
@@ -1378,10 +1370,12 @@ fn render_adaptive_viewport(
             state.dag.source_tri_count
         )
     };
-    let hud_w = (hud_text.len() as i32 * 6 + 18).min(clip.x1 - clip.x0 - 20);
+    let hud_text_w = fb.measure_text_w(&hud_text, 1);
+    let hud_w = (hud_text_w + 18).min(clip.x1 - clip.x0 - 20);
     fb.fill_rounded_rect(hud_x, hud_y, hud_w, 20, 4, rgb(18, 22, 32));
     fb.stroke_rounded_rect(hud_x, hud_y, hud_w, 20, 4, accent);
     fb.draw_text(hud_x + 9, hud_y + 6, 1, &hud_text, rgb(228, 236, 248));
+    t_ui.elapsed()
 }
 
 fn render_entity_overlays(
@@ -1413,19 +1407,32 @@ fn render_entity_overlays(
             LevelEntityKind::Prop => rgb(88, 206, 228),
         };
         fb.draw_line_clipped(p_base.0 as i32, p_base.1 as i32, cx, cy, col, clip);
-        let r = 6_i32;
-        fb.draw_line_clipped(cx, cy - r, cx + r, cy, col, clip);
-        fb.draw_line_clipped(cx + r, cy, cx, cy + r, col, clip);
-        fb.draw_line_clipped(cx, cy + r, cx - r, cy, col, clip);
-        fb.draw_line_clipped(cx - r, cy, cx, cy - r, col, clip);
+        let r = 6.0_f32;
+        let fcx = cx as f32 + 0.5;
+        let fcy = cy as f32 + 0.5;
+        fb.stroke_polygon_clipped(
+            &[(fcx, fcy - r), (fcx + r, fcy), (fcx, fcy + r), (fcx - r, fcy)],
+            true,
+            1.4,
+            col,
+            clip,
+        );
 
         if state.playtest_overlay.is_none() && state.selected_entity_id == Some(ent.id) {
-            let sr = 10_i32;
+            let sr = 10.0_f32;
             let sel_col = rgb(255, 255, 255);
-            fb.draw_line_clipped(cx - sr, cy - sr, cx + sr, cy - sr, sel_col, clip);
-            fb.draw_line_clipped(cx + sr, cy - sr, cx + sr, cy + sr, sel_col, clip);
-            fb.draw_line_clipped(cx + sr, cy + sr, cx - sr, cy + sr, sel_col, clip);
-            fb.draw_line_clipped(cx - sr, cy + sr, cx - sr, cy - sr, sel_col, clip);
+            fb.stroke_polygon_clipped(
+                &[
+                    (fcx - sr, fcy - sr),
+                    (fcx + sr, fcy - sr),
+                    (fcx + sr, fcy + sr),
+                    (fcx - sr, fcy + sr),
+                ],
+                true,
+                1.4,
+                sel_col,
+                clip,
+            );
             let label = format!("#{}", ent.id);
             let lx = (cx + 12).min(clip.x1 - 32);
             let ly = (cy - 4).clamp(clip.y0 + 4, clip.y1 - 14);
@@ -1443,10 +1450,20 @@ fn render_entity_overlays(
             fb.draw_line_clipped(pb.0 as i32, pb.1 as i32, px, py, p_col, clip);
             if px >= clip.x0 + 6 && px < clip.x1 - 6 && py >= clip.y0 + 6 && py < clip.y1 - 6 {
                 fb.fill_rect(px - 4, py - 4, 9, 9, p_col);
-                fb.draw_line_clipped(px - 6, py - 6, px + 6, py - 6, rgb(255, 255, 255), clip);
-                fb.draw_line_clipped(px + 6, py - 6, px + 6, py + 6, rgb(255, 255, 255), clip);
-                fb.draw_line_clipped(px + 6, py + 6, px - 6, py + 6, rgb(255, 255, 255), clip);
-                fb.draw_line_clipped(px - 6, py + 6, px - 6, py - 6, rgb(255, 255, 255), clip);
+                let fpx = px as f32 + 0.5;
+                let fpy = py as f32 + 0.5;
+                fb.stroke_polygon_clipped(
+                    &[
+                        (fpx - 6.0, fpy - 6.0),
+                        (fpx + 6.0, fpy - 6.0),
+                        (fpx + 6.0, fpy + 6.0),
+                        (fpx - 6.0, fpy + 6.0),
+                    ],
+                    true,
+                    1.2,
+                    rgb(255, 255, 255),
+                    clip,
+                );
             }
         }
     }
@@ -1977,110 +1994,5 @@ fn build_studio_scene(studio: StudioId, accent: u32, tris: &mut Vec<Tri3D>) {
                 }
             }
         }
-    }
-}
-
-// ============================================================================
-// Crisp 5x7 Bitmap Font (ASCII 32..=126)
-// ============================================================================
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x00, 0x00, 0x04],
-        '"' => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '#' => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00],
-        '$' => [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04],
-        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        '\'' => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04],
-        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        ':' => [0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00],
-        ';' => [0x00, 0x00, 0x04, 0x00, 0x04, 0x04, 0x08],
-        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-        '@' => [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        '\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01],
-        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        '^' => [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        '`' => [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
-        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
-        'b' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1E],
-        'c' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
-        'd' => [0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F],
-        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
-        'f' => [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08],
-        'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
-        'h' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
-        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
-        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
-        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
-        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11],
-        'n' => [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
-        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
-        'p' => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10],
-        'q' => [0x00, 0x00, 0x0D, 0x13, 0x0F, 0x01, 0x01],
-        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
-        's' => [0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E],
-        't' => [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06],
-        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
-        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
-        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
-        'y' => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E],
-        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
-        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
-        '~' => [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
-        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
     }
 }

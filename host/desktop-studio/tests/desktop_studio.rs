@@ -1878,3 +1878,215 @@ fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer()
     );
     assert_eq!(app.workspace.context.core_copies, 0);
 }
+
+#[test]
+fn editor_shell_dock_layout_has_zero_overlap_and_exact_bounds() {
+    use desktop_studio::ui_compositor::StudioDockLayout;
+    use desktop_studio::viewport::{VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
+
+    let layout = StudioDockLayout::compute(VIEWPORT_WIDTH as i32, VIEWPORT_HEIGHT as i32);
+    assert!(
+        layout.has_zero_overlap(),
+        "editor-shell DockTree must produce non-overlapping positive panels"
+    );
+    assert_eq!(layout.top_bar.x, 0);
+    assert_eq!(layout.top_bar.y, 0);
+    assert_eq!(layout.top_bar.w, VIEWPORT_WIDTH as i32);
+    assert_eq!(layout.inspector.x, 0);
+    assert_eq!(layout.viewport.x, layout.inspector.x + layout.inspector.w);
+    assert_eq!(layout.viewport.w + layout.inspector.w, VIEWPORT_WIDTH as i32);
+    assert_eq!(
+        layout.top_bar.h + layout.viewport.h + layout.bottom_legend.h,
+        VIEWPORT_HEIGHT as i32
+    );
+}
+
+#[test]
+fn text_and_vector2d_ui_compositor_renders_deterministic_chrome_and_telemetry() {
+    use desktop_studio::viewport::{StudioFramebuffer, VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
+
+    let mut app_a = DesktopStudioApp::new();
+    let hash_a = app_a.step_and_render().expect("first render succeeds");
+    let ui_ms = app_a.last_ui_composite_ms();
+    assert!(ui_ms > 0.0 && ui_ms.is_finite(), "ui_composite_ms={ui_ms}");
+
+    let mut app_b = DesktopStudioApp::new();
+    let hash_b = app_b.step_and_render().expect("second render succeeds");
+    assert_eq!(hash_a, hash_b, "UI + viewport composition must be deterministic");
+
+    // Verify top bar & legend chrome regions contain rendered non-background glyph/vector pixels.
+    let fb = app_a.framebuffer();
+    assert_eq!(fb.width(), VIEWPORT_WIDTH);
+    assert_eq!(fb.height(), VIEWPORT_HEIGHT);
+    let top_distinct: std::collections::BTreeSet<u32> = fb.pixels()[..VIEWPORT_WIDTH * 48]
+        .iter()
+        .copied()
+        .collect();
+    assert!(
+        top_distinct.len() >= 12,
+        "expected rich text + vector2d chrome colors in top bar, got {}",
+        top_distinct.len()
+    );
+
+    let mut direct_fb = StudioFramebuffer::new(320, 120);
+    direct_fb.fill_rounded_rect(8, 8, 120, 32, 6, 0xFF1E293B);
+    direct_fb.stroke_rounded_rect(8, 8, 120, 32, 6, 0xFF38BDF8);
+    direct_fb.draw_text(18, 16, 1, "STUDIO", 0xFFF8FAFC);
+    assert!(direct_fb.measure_text_w("STUDIO", 1) >= 24);
+    assert!(direct_fb.pixels().iter().any(|&p| p == 0xFFF8FAFC || p != 0));
+}
+
+#[test]
+fn win32_window_records_explicit_presenter_mode_and_supports_gdi_fallback() {
+    use desktop_studio::viewport::{VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
+    use desktop_studio::win32_host::{Placement, PresenterMode, Win32Window};
+
+    let mut offscreen = Win32Window::open(
+        "Broadsword Studio Test OffScreen",
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+        Placement::OffScreen,
+    )
+    .expect("offscreen Win32Window opens");
+    let mode_str = offscreen.presenter_mode().as_str();
+    assert!(
+        mode_str == "wgpu-surface" || mode_str == "gdi-fallback",
+        "unexpected presenter_mode: {mode_str}"
+    );
+    let mut app = DesktopStudioApp::new();
+    let _ = app.step_and_render().expect("render succeeds");
+    offscreen
+        .present(app.framebuffer())
+        .expect("offscreen present succeeds");
+
+    // Minimized windows explicitly use GDI fallback without swapchain churn.
+    let mut minimized = Win32Window::open(
+        "Broadsword Studio Test Minimised",
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+        Placement::Minimised,
+    )
+    .expect("minimised Win32Window opens");
+    assert_eq!(minimized.presenter_mode(), PresenterMode::GdiFallback);
+    assert_eq!(minimized.presenter_mode().as_str(), "gdi-fallback");
+    minimized
+        .present(app.framebuffer())
+        .expect("minimised present is clean no-op");
+}
+
+#[test]
+fn window_input_pen_and_latency_recorder_integrate_end_to_end() {
+    use window_input::events::{EventKind, InputEvent, WindowId, decode_log, encode_log};
+    use window_input::latency::{Clock, LatencyRecorder, QpcClock};
+    use window_input::pen::{decode_pen_pressure, decode_pen_tilt};
+
+    assert_eq!(decode_pen_pressure(0), Ok(0.0));
+    assert_eq!(decode_pen_pressure(1024), Ok(1.0));
+    assert!((decode_pen_pressure(512).expect("valid") - 0.5).abs() < 1e-6);
+    assert_eq!(decode_pen_tilt(90), Ok(90));
+    assert_eq!(decode_pen_tilt(-90), Ok(-90));
+    assert!(decode_pen_tilt(95).is_err());
+
+    let clock = QpcClock::new();
+    let t0 = clock.now_us();
+    let mut rec = LatencyRecorder::new();
+    rec.record(t0, t0 + 1200);
+    rec.record(t0, t0 + 3400);
+    let summary = rec.summary().expect("latency summary exists");
+    assert_eq!(summary.count, 2);
+    assert!(summary.p99_us >= summary.p50_us);
+
+    let mut app = DesktopStudioApp::new();
+    let pressure = decode_pen_pressure(768).expect("valid pressure");
+    let tilt_x = decode_pen_tilt(15).expect("valid tilt") as i32;
+    let tilt_y = decode_pen_tilt(-10).expect("valid tilt") as i32;
+    assert!(
+        app.handle_event(HostEvent::PenPressure {
+            pressure,
+            tilt_x,
+            tilt_y,
+            is_pen: true,
+        })
+        .expect("pen sample handled")
+    );
+    assert!((app.pen_pressure - 0.75).abs() < 1e-6);
+    assert!(app.pen_active);
+
+    let log = [InputEvent {
+        window: WindowId(1),
+        t0_us: 10,
+        t1_us: 25,
+        kind: EventKind::Pen {
+            x: 640,
+            y: 360,
+            pressure,
+            tilt_x: tilt_x as i16,
+            tilt_y: tilt_y as i16,
+            rotation: 0,
+        },
+    }];
+    let encoded = encode_log(&log);
+    let decoded = decode_log(&encoded).expect("log round-trips");
+    assert_eq!(decoded.len(), 1);
+}
+
+#[test]
+fn desktop_studio_smoke_reports_metrics_and_rss() {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(
+            process: isize,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let report = run_smoke_session(18, false).expect("18-frame smoke succeeds");
+    assert!(
+        report.presenter_mode == "wgpu-surface" || report.presenter_mode == "gdi-fallback",
+        "unexpected presenter_mode: {}",
+        report.presenter_mode
+    );
+    assert!(report.ui_composite_us > 0);
+    assert!(report.frame_p50_us > 0);
+    assert!(report.frame_p95_us >= report.frame_p50_us);
+    assert!(report.frame_p99_us >= report.frame_p95_us);
+
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
+    };
+    assert_ne!(ok, 0, "K32GetProcessMemoryInfo succeeds");
+    let rss_mib = counters.working_set_size as f64 / (1024.0 * 1024.0);
+    let peak_rss_mib = counters.peak_working_set_size as f64 / (1024.0 * 1024.0);
+    println!(
+        "PHASEC_METRICS presenter_mode={} presenter_adapter=\"{}\" gpu_active={} ui_composite_ms={:.3} frame_p50_ms={:.3} frame_p95_ms={:.3} frame_p99_ms={:.3} rss_mib={:.2} peak_rss_mib={:.2}",
+        report.presenter_mode,
+        report.presenter_adapter,
+        report.gpu_active,
+        report.ui_composite_us as f64 / 1000.0,
+        report.frame_p50_us as f64 / 1000.0,
+        report.frame_p95_us as f64 / 1000.0,
+        report.frame_p99_us as f64 / 1000.0,
+        rss_mib,
+        peak_rss_mib
+    );
+}

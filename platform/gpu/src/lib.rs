@@ -1,8 +1,11 @@
 //! GPU compute and render abstraction backed by `wgpu` (Vulkan & DX12),
 //! paired with deterministic CPU references for cross-backend parity checks.
 
+pub mod presenter;
 pub mod reference;
 pub mod visbuffer;
+
+pub use presenter::SurfacePresenter;
 
 use std::fmt;
 use std::str::FromStr;
@@ -105,6 +108,7 @@ pub const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
 pub const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
 pub const DAG_CUT_WGSL: &str = include_str!("../shaders/dag_cut.wgsl");
 pub const DAG_COMPACT_WGSL: &str = include_str!("../shaders/dag_compact.wgsl");
+pub const SURFACE_BLIT_WGSL: &str = include_str!("../shaders/surface_blit.wgsl");
 
 /// Returns deterministic 64-bit FNV-1a hashes of the core 4 embedded WGSL shader sources.
 #[must_use]

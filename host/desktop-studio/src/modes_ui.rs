@@ -672,18 +672,7 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     // Draw 64x64 texture at 2x2 scale inside IMG_CANVAS_RECT (128x128).
     let w = paint.width.min(64);
     let h = paint.height.min(64);
-    for py in 0..h {
-        for px in 0..w {
-            let [r, g, b, _] = paint.pixels[py * paint.width + px];
-            fb.fill_rect(
-                IMG_CANVAS_RECT.x + (px as i32) * 2,
-                IMG_CANVAS_RECT.y + (py as i32) * 2,
-                2,
-                2,
-                rgb(r, g, b),
-            );
-        }
-    }
+    fb.blit_rgba_2x(IMG_CANVAS_RECT.x, IMG_CANVAS_RECT.y, w, h, &paint.pixels);
     fb.stroke_rounded_rect(
         IMG_CANVAS_RECT.x - 1,
         IMG_CANVAS_RECT.y - 1,
@@ -1355,7 +1344,7 @@ fn draw_button(
     };
     fb.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, bg);
     fb.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 4, border);
-    let text_w = label.len() as i32 * 6;
+    let text_w = fb.measure_text_w(label, 1);
     let tx = rect.x + ((rect.w - text_w) / 2).max(4);
     let ty = rect.y + ((rect.h - 7) / 2).max(2);
     fb.draw_text(tx, ty, 1, label, rgb(240, 245, 255));

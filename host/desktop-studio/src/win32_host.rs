@@ -1,6 +1,24 @@
-//! Raw Win32 FFI desktop window host (`user32` + `gdi32` + `kernel32`) with zero external crates.
+//! Win32 desktop window host (`user32` + `gdi32` + `kernel32`) backed by `gpu::SurfacePresenter`
+//! (with Win32 `StretchDIBits` fallback) and `window-input` pen/QPC latency telemetry.
 
 use studio_shell::StudioId;
+
+/// Active presentation backend used by [`Win32Window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresenterMode {
+    WgpuSurface,
+    GdiFallback,
+}
+
+impl PresenterMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WgpuSurface => "wgpu-surface",
+            Self::GdiFallback => "gdi-fallback",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -78,13 +96,16 @@ pub enum HostEvent {
 
 #[cfg(windows)]
 mod imp {
-    use super::{HostEvent, Placement};
+    use super::{HostEvent, Placement, PresenterMode};
     use crate::viewport::{StudioFramebuffer, studio_by_index};
+    use gpu::SurfacePresenter;
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::marker::PhantomData;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Instant;
+    use window_input::events::{EventKind, InputEvent, MouseButton, WindowId};
+    use window_input::latency::{Clock, LatencyRecorder, LatencySummary, QpcClock};
+    use window_input::pen::{decode_pen_pressure, decode_pen_tilt};
 
     type Hwnd = isize;
 
@@ -311,8 +332,10 @@ mod imp {
         left_dragging: RefCell<bool>,
         right_dragging: RefCell<bool>,
         last_mouse: RefCell<(i32, i32)>,
-        last_input_at: RefCell<Option<Instant>>,
+        clock: QpcClock,
+        last_input_us: RefCell<Option<u64>>,
         events: RefCell<Vec<HostEvent>>,
+        input_events: RefCell<Vec<InputEvent>>,
     }
 
     impl WindowState {
@@ -323,16 +346,34 @@ mod imp {
                 left_dragging: RefCell::new(false),
                 right_dragging: RefCell::new(false),
                 last_mouse: RefCell::new((0, 0)),
-                last_input_at: RefCell::new(None),
+                clock: QpcClock::new(),
+                last_input_us: RefCell::new(None),
                 events: RefCell::new(Vec::new()),
+                input_events: RefCell::new(Vec::new()),
             }
         }
 
-        fn mark_input_now(&self) {
-            let mut slot = self.last_input_at.borrow_mut();
+        fn mark_input_now(&self) -> u64 {
+            let now = self.clock.now_us();
+            let mut slot = self.last_input_us.borrow_mut();
             if slot.is_none() {
-                *slot = Some(Instant::now());
+                *slot = Some(now);
             }
+            now
+        }
+
+        fn push_input_event(&self, t0_us: u64, kind: EventKind) {
+            let t1_us = self.clock.now_us().max(t0_us);
+            let mut log = self.input_events.borrow_mut();
+            if log.len() >= 1024 {
+                log.drain(..512);
+            }
+            log.push(InputEvent {
+                window: WindowId(1),
+                t0_us,
+                t1_us,
+                kind,
+            });
         }
 
         fn push_event(&self, ev: HostEvent) {
@@ -357,12 +398,21 @@ mod imp {
             let state = unsafe { &*ptr };
             match msg {
                 WM_CLOSE => {
+                    let t0 = state.mark_input_now();
                     state.close_requested.store(true, Ordering::SeqCst);
+                    state.push_input_event(t0, EventKind::Close);
                     state.push_event(HostEvent::Close);
                     return 0;
                 }
                 WM_KEYDOWN => {
-                    state.mark_input_now();
+                    let t0 = state.mark_input_now();
+                    state.push_input_event(
+                        t0,
+                        EventKind::Key {
+                            code: wparam as u32,
+                            down: true,
+                        },
+                    );
                     let ctrl_down = unsafe { GetKeyState(0x11) } < 0;
                     let shift_down = unsafe { GetKeyState(0x10) } < 0;
                     if state.text_capture.load(Ordering::Relaxed) {
@@ -606,27 +656,42 @@ mod imp {
                     }
                 }
                 WM_POINTERDOWN | WM_POINTERUPDATE => {
-                    state.mark_input_now();
+                    let t0 = state.mark_input_now();
                     let pointer_id = (wparam & 0xFFFF) as u32;
                     let mut ptype = 0u32;
                     if unsafe { GetPointerType(pointer_id, &mut ptype) } != 0 && ptype == PT_PEN {
                         let mut info = PointerPenInfo::default();
                         if unsafe { GetPointerPenInfo(pointer_id, &mut info) } != 0 {
                             let pressure = if (info.pen_mask & PEN_MASK_PRESSURE) != 0 {
-                                (info.pressure as f32 / 1024.0).clamp(0.05, 1.0)
+                                decode_pen_pressure(info.pressure as i32)
+                                    .unwrap_or(1.0)
+                                    .clamp(0.05, 1.0)
                             } else {
                                 1.0
                             };
-                            let tilt_x = if (info.pen_mask & PEN_MASK_TILT_X) != 0 {
-                                info.tilt_x
+                            let tilt_x_i16 = if (info.pen_mask & PEN_MASK_TILT_X) != 0 {
+                                decode_pen_tilt(info.tilt_x).unwrap_or(0)
                             } else {
                                 0
                             };
-                            let tilt_y = if (info.pen_mask & PEN_MASK_TILT_Y) != 0 {
-                                info.tilt_y
+                            let tilt_y_i16 = if (info.pen_mask & PEN_MASK_TILT_Y) != 0 {
+                                decode_pen_tilt(info.tilt_y).unwrap_or(0)
                             } else {
                                 0
                             };
+                            let tilt_x = i32::from(tilt_x_i16);
+                            let tilt_y = i32::from(tilt_y_i16);
+                            state.push_input_event(
+                                t0,
+                                EventKind::Pen {
+                                    x: info.pointer_info.pt_pixel.x,
+                                    y: info.pointer_info.pt_pixel.y,
+                                    pressure,
+                                    tilt_x: tilt_x_i16,
+                                    tilt_y: tilt_y_i16,
+                                    rotation: 0,
+                                },
+                            );
                             state.push_event(HostEvent::PenPressure {
                                 pressure,
                                 tilt_x,
@@ -645,11 +710,20 @@ mod imp {
                     });
                 }
                 WM_LBUTTONDOWN => {
-                    state.mark_input_now();
+                    let t0 = state.mark_input_now();
                     let (x, y) = decode_lparam_xy(lparam);
                     let shift = (wparam & MK_SHIFT) != 0;
                     *state.left_dragging.borrow_mut() = true;
                     *state.last_mouse.borrow_mut() = (x, y);
+                    state.push_input_event(
+                        t0,
+                        EventKind::MouseButton {
+                            button: MouseButton::Left,
+                            down: true,
+                            x,
+                            y,
+                        },
+                    );
                     state.push_event(HostEvent::Click { x, y });
                     state.push_event(HostEvent::ViewportPointerDown {
                         x,
@@ -660,15 +734,36 @@ mod imp {
                     return 0;
                 }
                 WM_LBUTTONUP => {
+                    let t0 = state.clock.now_us();
+                    let (x, y) = decode_lparam_xy(lparam);
                     *state.left_dragging.borrow_mut() = false;
+                    state.push_input_event(
+                        t0,
+                        EventKind::MouseButton {
+                            button: MouseButton::Left,
+                            down: false,
+                            x,
+                            y,
+                        },
+                    );
                     state.push_event(HostEvent::ViewportPointerUp);
                     return 0;
                 }
                 WM_RBUTTONDOWN => {
+                    let t0 = state.clock.now_us();
                     let (x, y) = decode_lparam_xy(lparam);
                     let shift = (wparam & MK_SHIFT) != 0;
                     *state.right_dragging.borrow_mut() = true;
                     *state.last_mouse.borrow_mut() = (x, y);
+                    state.push_input_event(
+                        t0,
+                        EventKind::MouseButton {
+                            button: MouseButton::Right,
+                            down: true,
+                            x,
+                            y,
+                        },
+                    );
                     state.push_event(HostEvent::ViewportPointerDown {
                         x,
                         y,
@@ -678,7 +773,18 @@ mod imp {
                     return 0;
                 }
                 WM_RBUTTONUP => {
+                    let t0 = state.clock.now_us();
+                    let (x, y) = decode_lparam_xy(lparam);
                     *state.right_dragging.borrow_mut() = false;
+                    state.push_input_event(
+                        t0,
+                        EventKind::MouseButton {
+                            button: MouseButton::Right,
+                            down: false,
+                            x,
+                            y,
+                        },
+                    );
                     return 0;
                 }
                 WM_MOUSEWHEEL => {
@@ -693,11 +799,12 @@ mod imp {
                     let (x, y) = decode_lparam_xy(lparam);
                     let shift = (wparam & MK_SHIFT) != 0;
                     if (wparam & MK_LBUTTON) != 0 && *state.left_dragging.borrow() {
-                        state.mark_input_now();
+                        let t0 = state.mark_input_now();
                         let (lx, ly) = *state.last_mouse.borrow();
                         let dx = x - lx;
                         let dy = y - ly;
                         *state.last_mouse.borrow_mut() = (x, y);
+                        state.push_input_event(t0, EventKind::MouseMove { x, y });
                         state.push_event(HostEvent::ViewportPointerDrag {
                             x,
                             y,
@@ -742,6 +849,10 @@ mod imp {
         width: usize,
         height: usize,
         state: Box<WindowState>,
+        surface_presenter: Option<SurfacePresenter>,
+        presenter_mode: PresenterMode,
+        rgba_scratch: Vec<u8>,
+        latency_recorder: LatencyRecorder,
         last_present_latency_ms: Option<f32>,
         _not_send: PhantomData<*const ()>,
     }
@@ -835,11 +946,35 @@ mod imp {
                     },
                 );
 
+                let force_gdi = std::env::var("BROADSWORD_FORCE_GDI")
+                    .ok()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let surface_presenter = if placement == Placement::Minimised || force_gdi {
+                    None
+                } else {
+                    SurfacePresenter::from_win32_hwnd(
+                        hwnd,
+                        instance,
+                        width as u32,
+                        height as u32,
+                    )
+                    .ok()
+                };
+                let presenter_mode = if surface_presenter.is_some() {
+                    PresenterMode::WgpuSurface
+                } else {
+                    PresenterMode::GdiFallback
+                };
+
                 Ok(Self {
                     hwnd,
                     width,
                     height,
                     state,
+                    surface_presenter,
+                    presenter_mode,
+                    rgba_scratch: vec![255_u8; width * height * 4],
+                    latency_recorder: LatencyRecorder::new(),
                     last_present_latency_ms: None,
                     _not_send: PhantomData,
                 })
@@ -848,6 +983,24 @@ mod imp {
 
         pub fn hwnd(&self) -> isize {
             self.hwnd
+        }
+
+        pub const fn presenter_mode(&self) -> PresenterMode {
+            self.presenter_mode
+        }
+
+        pub fn presenter_adapter_name(&self) -> Option<&str> {
+            self.surface_presenter
+                .as_ref()
+                .map(|p| p.adapter_name())
+        }
+
+        pub fn latency_summary(&self) -> Option<LatencySummary> {
+            self.latency_recorder.summary()
+        }
+
+        pub fn drain_input_log(&mut self) -> Vec<InputEvent> {
+            self.state.input_events.borrow_mut().drain(..).collect()
         }
 
         pub fn set_text_capture(&self, enabled: bool) {
@@ -888,49 +1041,86 @@ mod imp {
             if unsafe { IsIconic(self.hwnd) } != 0 {
                 return Ok(());
             }
-            let info = BitmapInfo {
-                header: BitmapInfoHeader {
-                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    width: self.width as i32,
-                    height: -(self.height as i32), // top-down DIB
-                    planes: 1,
-                    bit_count: 32,
-                    compression: 0, // BI_RGB
-                    size_image: 0,
-                    x_pels: 0,
-                    y_pels: 0,
-                    clr_used: 0,
-                    clr_important: 0,
-                },
-                colors: [0],
-            };
-            unsafe {
-                let hdc = GetDC(self.hwnd);
-                if hdc == 0 {
-                    return Err("GetDC failed".to_string());
+
+            let mut presented_wgpu = false;
+            if let Some(ref mut presenter) = self.surface_presenter {
+                let needed = self.width * self.height * 4;
+                if self.rgba_scratch.len() != needed {
+                    self.rgba_scratch.resize(needed, 255);
                 }
-                let lines = StretchDIBits(
-                    hdc,
-                    0,
-                    0,
-                    self.width as i32,
-                    self.height as i32,
-                    0,
-                    0,
-                    self.width as i32,
-                    self.height as i32,
-                    fb.pixels().as_ptr() as *const c_void,
-                    &info,
-                    0, // DIB_RGB_COLORS
-                    SRCCOPY,
-                );
-                ReleaseDC(self.hwnd, hdc);
-                if lines == 0 {
-                    return Err("StretchDIBits copied no scan lines".to_string());
+                for (dst, &px) in self
+                    .rgba_scratch
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(fb.pixels().iter())
+                {
+                    dst[0] = ((px >> 16) & 0xFF) as u8;
+                    dst[1] = ((px >> 8) & 0xFF) as u8;
+                    dst[2] = (px & 0xFF) as u8;
+                    dst[3] = ((px >> 24) & 0xFF) as u8;
+                }
+                if presenter
+                    .present_rgba8(&self.rgba_scratch, self.width as u32, self.height as u32)
+                    .is_ok()
+                {
+                    presented_wgpu = true;
+                } else {
+                    self.surface_presenter = None;
+                    self.presenter_mode = PresenterMode::GdiFallback;
                 }
             }
-            if let Some(t0) = self.state.last_input_at.borrow_mut().take() {
-                self.last_present_latency_ms = Some(t0.elapsed().as_secs_f32() * 1000.0);
+
+            if !presented_wgpu {
+                self.presenter_mode = PresenterMode::GdiFallback;
+                let info = BitmapInfo {
+                    header: BitmapInfoHeader {
+                        size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                        width: self.width as i32,
+                        height: -(self.height as i32), // top-down DIB
+                        planes: 1,
+                        bit_count: 32,
+                        compression: 0, // BI_RGB
+                        size_image: 0,
+                        x_pels: 0,
+                        y_pels: 0,
+                        clr_used: 0,
+                        clr_important: 0,
+                    },
+                    colors: [0],
+                };
+                unsafe {
+                    let hdc = GetDC(self.hwnd);
+                    if hdc == 0 {
+                        return Err("GetDC failed".to_string());
+                    }
+                    let lines = StretchDIBits(
+                        hdc,
+                        0,
+                        0,
+                        self.width as i32,
+                        self.height as i32,
+                        0,
+                        0,
+                        self.width as i32,
+                        self.height as i32,
+                        fb.pixels().as_ptr() as *const c_void,
+                        &info,
+                        0, // DIB_RGB_COLORS
+                        SRCCOPY,
+                    );
+                    ReleaseDC(self.hwnd, hdc);
+                    if lines == 0 {
+                        return Err("StretchDIBits copied no scan lines".to_string());
+                    }
+                }
+            }
+
+            if let Some(t0_us) = self.state.last_input_us.borrow_mut().take() {
+                let t1_us = self.state.clock.now_us();
+                self.latency_recorder.record(t0_us, t1_us);
+                self.last_present_latency_ms =
+                    Some((t1_us.saturating_sub(t0_us)) as f32 / 1000.0);
             }
             Ok(())
         }
@@ -953,6 +1143,8 @@ mod imp {
 
     impl Drop for Win32Window {
         fn drop(&mut self) {
+            // Drop wgpu::Surface before destroying the native Win32 HWND.
+            self.surface_presenter = None;
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);
@@ -984,6 +1176,22 @@ impl Win32Window {
 
     pub fn is_open(&self) -> bool {
         false
+    }
+
+    pub fn presenter_mode(&self) -> PresenterMode {
+        PresenterMode::GdiFallback
+    }
+
+    pub fn presenter_adapter_name(&self) -> Option<&str> {
+        None
+    }
+
+    pub fn latency_summary(&self) -> Option<window_input::latency::LatencySummary> {
+        None
+    }
+
+    pub fn drain_input_log(&mut self) -> Vec<window_input::events::InputEvent> {
+        Vec::new()
     }
 
     pub fn present(&mut self, _fb: &crate::viewport::StudioFramebuffer) -> Result<(), String> {

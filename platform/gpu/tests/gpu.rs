@@ -665,3 +665,134 @@ fn visbuffer_live_albedo_texture_and_sun_direction_change_pixels() {
         .expect("render with updated sun & GI");
     assert_ne!(px_tex, px_sun, "sun direction & GI update must visibly alter pixels");
 }
+
+#[test]
+fn surface_blit_wgsl_validates_and_rejects_null_hwnd() {
+    use gpu::{SURFACE_BLIT_WGSL, SurfacePresenter};
+
+    assert!(SURFACE_BLIT_WGSL.contains("vs_main"));
+    assert!(SURFACE_BLIT_WGSL.contains("fs_main"));
+    assert!(SurfacePresenter::from_win32_hwnd(0, 0, 320, 240).is_err());
+
+    for backend in hardware_backends() {
+        let dev = GpuDevice::new(backend).unwrap();
+        dev.validate_wgsl_sources().unwrap();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
+    use gpu::SurfacePresenter;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: isize,
+        icon: isize,
+        cursor: isize,
+        background: isize,
+        menu_name: *const u16,
+        class_name: *const u16,
+        icon_sm: isize,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassExW(class: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut c_void,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    let cls: Vec<u16> = "BroadswordGpuSurfaceTestWnd\0".encode_utf16().collect();
+    let title: Vec<u16> = "GpuSurfaceTest\0".encode_utf16().collect();
+    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let wc = WndClassExW {
+        cb_size: std::mem::size_of::<WndClassExW>() as u32,
+        style: 0,
+        wnd_proc: Some(DefWindowProcW),
+        cls_extra: 0,
+        wnd_extra: 0,
+        instance,
+        icon: 0,
+        cursor: 0,
+        background: 0,
+        menu_name: std::ptr::null(),
+        class_name: cls.as_ptr(),
+        icon_sm: 0,
+    };
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0x0800_0080, // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            cls.as_ptr(),
+            title.as_ptr(),
+            0x00C0_0000, // WS_CAPTION
+            -32000,
+            -32000,
+            160,
+            120,
+            0,
+            0,
+            instance,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(hwnd, 0);
+
+    let res = SurfacePresenter::from_win32_hwnd(hwnd, instance, 160, 120);
+    match res {
+        Ok(mut presenter) => {
+            let mut rgba = vec![0_u8; 160 * 120 * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [32, 96, 192, 255];
+            }
+            presenter
+                .present_rgba8(&rgba, 160, 120)
+                .expect("present 160x120 rgba8");
+            presenter.resize(200, 150).expect("resize surface");
+            let rgba2 = vec![128_u8; 200 * 150 * 4];
+            presenter
+                .present_rgba8(&rgba2, 200, 150)
+                .expect("present resized 200x150 rgba8");
+            assert_eq!(presenter.size(), (200, 150));
+            println!(
+                "surface_presenter ok backend={} adapter={} format={:?}",
+                presenter.backend(),
+                presenter.adapter_name(),
+                presenter.surface_format()
+            );
+        }
+        Err(e) => {
+            panic!("SurfacePresenter failed on offscreen Win32 HWND: {e}");
+        }
+    }
+
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+}

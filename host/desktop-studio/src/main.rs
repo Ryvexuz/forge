@@ -223,7 +223,7 @@ fn main() {
     ) {
         Ok(report) => {
             println!(
-                "broadsword_studio: ok frames={} studios={} distinct_hashes={} core_copies={} adaptive_tris={} far_voxels={} sculpt_refits={} gpu={} window=win32",
+                "broadsword_studio: ok frames={} studios={} distinct_hashes={} core_copies={} adaptive_tris={} far_voxels={} sculpt_refits={} gpu={} window=win32 presenter_mode={} adapter=\"{}\" ui_composite_ms={:.3} frame_p50_ms={:.3} frame_p95_ms={:.3} frame_p99_ms={:.3}",
                 report.frames,
                 report.studios_visited,
                 report.distinct_hashes,
@@ -231,7 +231,13 @@ fn main() {
                 report.adaptive_source_tris,
                 report.max_far_voxels,
                 report.sculpt_refits,
-                report.gpu_active
+                report.gpu_active,
+                report.presenter_mode,
+                report.presenter_adapter,
+                report.ui_composite_us as f64 / 1000.0,
+                report.frame_p50_us as f64 / 1000.0,
+                report.frame_p95_us as f64 / 1000.0,
+                report.frame_p99_us as f64 / 1000.0
             );
         }
         Err(err) => {
