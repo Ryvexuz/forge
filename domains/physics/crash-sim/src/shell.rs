@@ -1,4 +1,9 @@
 //! Line-oriented game shell. Menus, settings validation and save rules stay in their modules.
+//!
+//! For the thin-shell finite element crash solver, see [`crate::thin_shell`] (also re-exported
+//! here as [`fem`]).
+
+pub use crate::thin_shell as fem;
 
 use crate::menu::{self, Action, Event, State};
 use crate::save::{self, Save};

@@ -2,8 +2,9 @@
 //! 6-DOF structural crash solver (`crash_sim::structural`).
 
 use crash_sim::structural::{
-    run_single_rail_validation, run_vehicle_crash, BoxRailSection, StructuralEval,
-    StructuralSolverConfig, StructuralSim, VehicleGeometrySpec,
+    run_single_rail_validation, run_vehicle_crash, run_vehicle_crash_shell, BoxRailSection,
+    ShellVehicleEval, StructuralEval, StructuralSim, StructuralSolverConfig, VehicleGeometrySpec,
+    VehicleShellConfig,
 };
 use std::path::PathBuf;
 
@@ -318,4 +319,137 @@ fn neg_control_d_multi_vehicle_validation_and_blind_controls() {
         ev_40.sim_dv_mps.abs(),
         ev_a.sim_dv_mps.abs()
     );
+}
+
+fn print_shell_eval(sev: &ShellVehicleEval) {
+    print_eval(&sev.eval);
+    eprintln!(
+        "  [Shell FEA] elems={}, spotwelds={}, failed_welds={}, eroded={}, hg_ratio={:.3}%",
+        sev.shell_element_count,
+        sev.spotweld_count,
+        sev.failed_spotwelds,
+        sev.eroded_elements,
+        sev.hourglass_ratio * 100.0,
+    );
+}
+
+#[test]
+fn shell_multi_vehicle_validation_and_blind_controls() {
+    let cfg = VehicleShellConfig::default();
+
+    let accent = VehicleGeometrySpec::hyundai_accent_2012();
+    let sev_a = run_vehicle_crash_shell(
+        &accent,
+        56.2,
+        cfg,
+        Some((
+            &repo_path("validation/test-a.pulse.csv"),
+            &repo_path("validation/test-a.meta"),
+        )),
+    )
+    .expect("Shell Test A");
+    print_shell_eval(&sev_a);
+
+    let rio = VehicleGeometrySpec::kia_rio_2012();
+    let sev_b = run_vehicle_crash_shell(
+        &rio,
+        56.1,
+        cfg,
+        Some((
+            &repo_path("validation/test-b.pulse.csv"),
+            &repo_path("validation/test-b.meta"),
+        )),
+    )
+    .expect("Shell Test B");
+    print_shell_eval(&sev_b);
+
+    let ev_spec = VehicleGeometrySpec::blind_ev_sedan();
+    let sev_blind = run_vehicle_crash_shell(&ev_spec, 56.2, cfg, None).expect("Shell Blind EV");
+    print_shell_eval(&sev_blind);
+
+    let sev_40 = run_vehicle_crash_shell(&accent, 40.0, cfg, None).expect("Shell Accent 40 km/h");
+    print_shell_eval(&sev_40);
+
+    for sev in [&sev_a, &sev_b, &sev_blind, &sev_40] {
+        let ev = &sev.eval;
+        assert!(ev.cg_height_m <= 0.60, "{}: CG height {:.3} > 0.60 m", ev.label, ev.cg_height_m);
+        assert_eq!(ev.ground_contacts_in_window, 0, "{}: chassis hit ground", ev.label);
+        assert!(
+            ev.max_rel_energy_residual <= 0.02,
+            "{}: energy residual {:.3}% > 2%",
+            ev.label,
+            ev.max_rel_energy_residual * 100.0
+        );
+        assert!(
+            sev.hourglass_ratio < 0.05,
+            "{}: hourglass ratio {:.3}% >= 5%",
+            ev.label,
+            sev.hourglass_ratio * 100.0
+        );
+    }
+
+    assert!(sev_a.eval.max_firewall_contact_force_n > 10_000.0);
+    assert!(sev_b.eval.max_firewall_contact_force_n > 10_000.0);
+    assert_eq!(sev_blind.eval.max_firewall_contact_force_n, 0.0);
+    assert!(sev_blind.eval.derived_firewall_clearance_m.is_none());
+
+    let iso_a = sev_a.eval.cora.expect("Test A CORA").iso18571;
+    let iso_b = sev_b.eval.cora.expect("Test B CORA").iso18571;
+    assert!(
+        iso_a >= 0.75,
+        "Test A ISO 18571 {:.4} must reach >= 0.75",
+        iso_a
+    );
+    assert!(
+        iso_b >= 0.75,
+        "Test B ISO 18571 {:.4} must reach >= 0.75",
+        iso_b
+    );
+
+    assert!(
+        sev_40.eval.static_crush_m < sev_a.eval.static_crush_m,
+        "40 km/h crush {:.4} should be < 56.2 km/h crush {:.4}",
+        sev_40.eval.static_crush_m,
+        sev_a.eval.static_crush_m
+    );
+    assert!(
+        sev_40.eval.sim_dv_mps.abs() < sev_a.eval.sim_dv_mps.abs(),
+        "40 km/h |dv| {:.2} should be < 56.2 km/h |dv| {:.2}",
+        sev_40.eval.sim_dv_mps.abs(),
+        sev_a.eval.sim_dv_mps.abs()
+    );
+}
+
+#[test]
+fn shell_timestep_convergence() {
+    let accent = VehicleGeometrySpec::hyundai_accent_2012();
+    let cfg_dt = VehicleShellConfig {
+        duration_s: 0.090,
+        ..VehicleShellConfig::default()
+    };
+    let cfg_half = VehicleShellConfig {
+        dt_s: 0.5 * cfg_dt.dt_s,
+        ..cfg_dt
+    };
+    let sev_dt = run_vehicle_crash_shell(&accent, 56.2, cfg_dt, None).expect("dt baseline");
+    let sev_half = run_vehicle_crash_shell(&accent, 56.2, cfg_half, None).expect("dt/2");
+
+    let crush_diff = (sev_dt.eval.max_dynamic_crush_m - sev_half.eval.max_dynamic_crush_m).abs()
+        / sev_half.eval.max_dynamic_crush_m.max(1e-6);
+    let dv_diff = (sev_dt.eval.sim_dv_mps - sev_half.eval.sim_dv_mps).abs()
+        / sev_half.eval.sim_dv_mps.abs().max(1e-6);
+    eprintln!(
+        "SHELL DT CONVERGENCE: dyn_crush(dt={:.4} m, dt/2={:.4} m, diff={:.2}%) dv(dt={:.2}, dt/2={:.2}, diff={:.2}%) hg={:.3}%/{:.3}%",
+        sev_dt.eval.max_dynamic_crush_m,
+        sev_half.eval.max_dynamic_crush_m,
+        crush_diff * 100.0,
+        sev_dt.eval.sim_dv_mps,
+        sev_half.eval.sim_dv_mps,
+        dv_diff * 100.0,
+        sev_dt.hourglass_ratio * 100.0,
+        sev_half.hourglass_ratio * 100.0,
+    );
+    assert!(crush_diff < 0.05, "shell timestep crush convergence diff {:.3}% >= 5%", crush_diff * 100.0);
+    assert!(dv_diff < 0.02, "shell timestep dv convergence diff {:.3}% >= 2%", dv_diff * 100.0);
+    assert!(sev_half.hourglass_ratio < 0.05);
 }

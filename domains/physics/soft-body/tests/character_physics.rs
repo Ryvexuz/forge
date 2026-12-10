@@ -1484,3 +1484,108 @@ fn correction_ablation_measures_pure_xpbd_vs_artificial_corrections() {
     let _ = r_no_proj;
     let _ = r_no_jclamp;
 }
+
+#[test]
+fn pure_xpbd_profile_runtime_and_accuracy_benchmark() {
+    use std::time::Instant;
+
+    let base = build_test_character_bundle();
+
+    // 1. 4-panel turnaround (steps=90): default corrected vs pure-XPBD profile
+    let cfg_def = SoftBodyConfig {
+        steps: 90,
+        ..SoftBodyConfig::default()
+    };
+    let cfg_xpbd = SoftBodyConfig {
+        steps: 90,
+        ..SoftBodyConfig::pure_xpbd_profile()
+    };
+
+    let t0 = Instant::now();
+    let mut b_def = base.clone();
+    let r_def = simulate_bundle(&mut b_def, &cfg_def).expect("default turnaround");
+    let dt_def = t0.elapsed().as_secs_f64();
+
+    let t1 = Instant::now();
+    let mut b_xpbd = base.clone();
+    let r_xpbd = simulate_bundle(&mut b_xpbd, &cfg_xpbd).expect("pure-XPBD turnaround");
+    let dt_xpbd = t1.elapsed().as_secs_f64();
+
+    // 2. Joint-limit hyperextension stress (1 panel, steps=60)
+    let run_j = |c: &SoftBodyConfig| -> (f64, f64) {
+        let mut b = base.clone();
+        b.turnaround.panels.truncate(1);
+        b.turnaround.panels[0].pose.bone_targets = vec![
+            BonePoseTarget {
+                bone_index: 5,
+                local_rot: quat_to_xyzw(quat_from_axis_angle(Vec3::X, -0.9)),
+                local_pos_offset: [0.0; 3],
+            },
+            BonePoseTarget {
+                bone_index: 6,
+                local_rot: quat_to_xyzw(quat_from_axis_angle(Vec3::Z, 1.8)),
+                local_pos_offset: [0.0; 3],
+            },
+        ];
+        let t = Instant::now();
+        let rep = simulate_bundle(&mut b, c).expect("joint stress");
+        (t.elapsed().as_secs_f64(), rep.max_joint_limit_violation_rad)
+    };
+    let (dt_j_def, jv_def) = run_j(&SoftBodyConfig { steps: 60, ..SoftBodyConfig::default() });
+    let (dt_j_xpbd, jv_xpbd) = run_j(&SoftBodyConfig { steps: 60, ..SoftBodyConfig::pure_xpbd_profile() });
+
+    // 3. Soft-tissue internal collider (1 panel, steps=120)
+    let run_t = |c: &SoftBodyConfig| -> (f64, soft_body::PhysicsReport) {
+        let mut b = base.clone();
+        b.turnaround.panels.truncate(1);
+        for side in [-1.0_f64, 1.0_f64] {
+            b.colliders.push(ColliderPrimitive::Ellipsoid {
+                bone: 2,
+                center: [side * 0.068, 0.0, 0.125],
+                axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                radii: [0.055, 0.055, 0.055],
+            });
+        }
+        let t = Instant::now();
+        let rep = simulate_bundle(&mut b, c).expect("soft tissue collider");
+        (t.elapsed().as_secs_f64(), rep)
+    };
+    let (dt_t_def, r_t_def) = run_t(&SoftBodyConfig::default());
+    let (dt_t_xpbd, r_t_xpbd) = run_t(&SoftBodyConfig::pure_xpbd_profile());
+
+    eprintln!(
+        "SOFT_BODY_BENCH TURNAROUND(90steps,4panels): default={dt_def:.3}s [cpen={:.2e} hpen={:.2e} linv={:.2e} jv={:.2e} vmax={:.2e}] | pure_xpbd={dt_xpbd:.3}s ({:.2}x) [cpen={:.2e} hpen={:.2e} linv={:.2e} jv={:.2e} vmax={:.2e}]",
+        r_def.max_cloth_skin_penetration_m,
+        r_def.max_hair_skin_penetration_m,
+        r_def.max_cloth_layer_inversion_m,
+        r_def.max_joint_limit_violation_rad,
+        r_def.max_vertex_speed,
+        dt_xpbd / dt_def.max(1e-6),
+        r_xpbd.max_cloth_skin_penetration_m,
+        r_xpbd.max_hair_skin_penetration_m,
+        r_xpbd.max_cloth_layer_inversion_m,
+        r_xpbd.max_joint_limit_violation_rad,
+        r_xpbd.max_vertex_speed,
+    );
+    eprintln!(
+        "SOFT_BODY_BENCH JOINT_STRESS(60steps,1panel): default={dt_j_def:.3}s jv={jv_def:.3e} | pure_xpbd={dt_j_xpbd:.3}s ({:.2}x) jv={jv_xpbd:.3e}",
+        dt_j_xpbd / dt_j_def.max(1e-6)
+    );
+    eprintln!(
+        "SOFT_BODY_BENCH SOFT_TISSUE(120steps,1panel): default={dt_t_def:.3}s [cpen={:.2e} vmax={:.2e}] | pure_xpbd={dt_t_xpbd:.3}s ({:.2}x) [cpen={:.2e} vmax={:.2e}]",
+        r_t_def.max_cloth_skin_penetration_m,
+        r_t_def.max_vertex_speed,
+        dt_t_xpbd / dt_t_def.max(1e-6),
+        r_t_xpbd.max_cloth_skin_penetration_m,
+        r_t_xpbd.max_vertex_speed,
+    );
+
+    assert_eq!(r_xpbd.max_cloth_skin_penetration_m, 0.0);
+    assert_eq!(r_xpbd.max_hair_skin_penetration_m, 0.0);
+    assert_eq!(r_xpbd.max_cloth_layer_inversion_m, 0.0);
+    assert!(r_xpbd.max_joint_limit_violation_rad <= 1e-6);
+    assert!(r_xpbd.max_vertex_speed < 1e-3);
+    assert!(r_xpbd.kinetic_energy_final < r_xpbd.kinetic_energy_initial);
+    assert_eq!(r_t_xpbd.max_cloth_skin_penetration_m, 0.0);
+    assert!(r_t_xpbd.max_vertex_speed < 1e-3);
+}
