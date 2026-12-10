@@ -24,7 +24,7 @@ use mesh_kernel::vec3::Vec3 as MkVec3;
 use path_tracer::color_pipeline::{ColorPipeline, write_hdr_exr, write_srgb_png};
 use path_tracer::hair::{CompactHairSegment, HairBsdfParams};
 use path_tracer::material::PbrMaterial;
-use path_tracer::math::{Aabb, Vec3};
+use path_tracer::math::{Aabb, Vec3, Vec3Ext};
 use path_tracer::scene::Camera;
 use path_tracer::studio::{
     AreaLightQuad, RichMaterial, StudioBackdrop, StudioScene, TileRenderParams, ToneMapOp,
