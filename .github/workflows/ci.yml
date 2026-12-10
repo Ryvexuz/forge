@@ -57,6 +57,7 @@ jobs:
             'native_occt_dir = "shared/native/occt-8.0.2"'
             'native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"'
             'native_usd_fixtures_dir = "shared/native/openusd-fixtures"'
+            'native_oidn_dir = "shared/native/oidn-2.5.1"'
           ) -join "`n"
           $toml += "`n"
           [System.IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE "broadsword.toml"), $toml, [System.Text.UTF8Encoding]::new($false))
@@ -77,6 +78,8 @@ jobs:
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml verify-manifest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch oidn
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -101,7 +104,7 @@ jobs:
           $rc = $LASTEXITCODE
           $log | ForEach-Object { Write-Output $_ }
           if ($rc -ne 0) {
-            $failLines = ($log | Select-String -Pattern 'FAILED|panicked at|error\[' | Select-Object -First 8 | ForEach-Object { $_.Line }) -join ' | '
+            $failLines = ($log | Select-String -CaseSensitive -Pattern 'FAILED|panicked at|error\[|error: test failed' | Select-Object -First 8 | ForEach-Object { $_.Line }) -join ' | '
             if (-not $failLines) {
               $failLines = (($log | Select-Object -Last 12) -join ' | ')
             }
@@ -119,7 +122,8 @@ jobs:
             @{ pkg = 'color'; test = 'ocio_native'; min = 6 },
             @{ pkg = 'brep-kernel'; test = 'occt_native'; min = 4 },
             @{ pkg = 'gis-core'; test = 'proj_gdal_native'; min = 5 },
-            @{ pkg = 'scene'; test = 'openusd_bridge'; min = 4 }
+            @{ pkg = 'scene'; test = 'openusd_bridge'; min = 4 },
+            @{ pkg = 'mediaio'; test = 'denoise'; min = 4 }
           )
           foreach ($s in $suites) {
             $lines = cargo test --locked -p $s.pkg --test $s.test -- --nocapture 2>&1
