@@ -11,9 +11,9 @@
 //! 4x4 matrix across the boundary so transforms compose identically in Broadsword.
 
 use crate::hierarchy::Node;
-use crate::math::{Mat4, Quat, Vec3};
+use crate::math::Mat4;
 use crate::scene::{Mesh, Scene};
-use crate::transform::Transform;
+use crate::transform::decompose_affine_trs;
 use openusd::usd::{self, InitialLoadSet, PrimPredicate, SchemaBase, Stage, TimeCode};
 use openusd::{gf, sdf, usd_utils, vt};
 use openusd_schemas::geom::{
@@ -310,7 +310,7 @@ impl UsdSceneSnapshot {
                 .parent_path
                 .as_deref()
                 .and_then(|p| path_to_node.get(p).copied());
-            let transform = decompose_local_transform(&prim.local_transform_f64);
+            let transform = decompose_affine_trs(&prim.local_transform_f64);
             let node_idx = scene.hierarchy.nodes.len();
             scene.hierarchy.nodes.push(Node {
                 parent,
@@ -2059,65 +2059,4 @@ fn mat4d_to_scene_mat4(m: gf::Mat4d) -> Mat4 {
     }
 }
 
-/// Decompose a column-vector affine matrix `[row][col]` into TRS for `scene::Transform`.
-fn decompose_local_transform(m: &[[f64; 4]; 4]) -> Transform {
-    let translation = Vec3::new(m[0][3] as f32, m[1][3] as f32, m[2][3] as f32);
-    let sx = (m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]).sqrt();
-    let sy = (m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1]).sqrt();
-    let sz = (m[0][2] * m[0][2] + m[1][2] * m[1][2] + m[2][2] * m[2][2]).sqrt();
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    let sz = if det < 0.0 { -sz } else { sz };
-    let safe_inv = |s: f64| if s.abs() > 1e-12 { 1.0 / s } else { 0.0 };
-    let (ix, iy, iz) = (safe_inv(sx), safe_inv(sy), safe_inv(sz));
-    let r = [
-        [m[0][0] * ix, m[0][1] * iy, m[0][2] * iz],
-        [m[1][0] * ix, m[1][1] * iy, m[1][2] * iz],
-        [m[2][0] * ix, m[2][1] * iy, m[2][2] * iz],
-    ];
-    let rotation = rotation_matrix_to_quat(r);
-    Transform {
-        translation,
-        rotation,
-        scale: Vec3::new(sx as f32, sy as f32, sz as f32),
-    }
-}
 
-fn rotation_matrix_to_quat(r: [[f64; 3]; 3]) -> Quat {
-    let trace = r[0][0] + r[1][1] + r[2][2];
-    let (x, y, z, w) = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        (
-            (r[2][1] - r[1][2]) / s,
-            (r[0][2] - r[2][0]) / s,
-            (r[1][0] - r[0][1]) / s,
-            0.25 * s,
-        )
-    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
-        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
-        (
-            0.25 * s,
-            (r[0][1] + r[1][0]) / s,
-            (r[0][2] + r[2][0]) / s,
-            (r[2][1] - r[1][2]) / s,
-        )
-    } else if r[1][1] > r[2][2] {
-        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
-        (
-            (r[0][1] + r[1][0]) / s,
-            0.25 * s,
-            (r[1][2] + r[2][1]) / s,
-            (r[0][2] - r[2][0]) / s,
-        )
-    } else {
-        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
-        (
-            (r[0][2] + r[2][0]) / s,
-            (r[1][2] + r[2][1]) / s,
-            0.25 * s,
-            (r[1][0] - r[0][1]) / s,
-        )
-    };
-    Quat::new(x as f32, y as f32, z as f32, w as f32).unwrap_or(Quat::IDENTITY)
-}

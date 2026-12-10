@@ -529,3 +529,66 @@ fn stereo_pcm16_wav_header_and_interleaved_channels_round_trip() {
     assert_eq!(i16::from_le_bytes(wav[48..50].try_into().unwrap()), 3500);
     assert_eq!(i16::from_le_bytes(wav[50..52].try_into().unwrap()), -4500);
 }
+
+#[test]
+fn typed_units_and_spatial_frame_prevent_mm_to_m_and_zup_to_yup_errors() {
+    use live_link::{LengthUnit, OriginConvention, SpatialFrame, UpAxis};
+
+    let cad = SpatialFrame::cad_brep();
+    assert_eq!(cad.unit, LengthUnit::Millimeters);
+    assert_eq!(cad.up_axis, UpAxis::ZUp);
+    assert_eq!(cad.origin, OriginConvention::CornerMin);
+
+    let rb = SpatialFrame::rigid_body();
+    assert_eq!(rb.unit, LengthUnit::Meters);
+    assert_eq!(rb.up_axis, UpAxis::YUp);
+    assert_eq!(rb.origin, OriginConvention::Centered);
+
+    // 100 mm x 50 mm x 25 mm Z-up corner box -> 0.100 m x 0.025 m x 0.050 m Y-up centered
+    let dims_mm = [100.0, 50.0, 25.0];
+    let dims_m = cad.convert_dimensions(rb, dims_mm).unwrap();
+    assert!((dims_m[0] - 0.100).abs() < 1e-12);
+    assert!((dims_m[1] - 0.025).abs() < 1e-12);
+    assert!((dims_m[2] - 0.050).abs() < 1e-12);
+
+    let half_ext = cad.box_half_extents_m_yup(dims_mm).unwrap();
+    assert!((half_ext[0] - 0.050).abs() < 1e-12);
+    assert!((half_ext[1] - 0.0125).abs() < 1e-12);
+    assert!((half_ext[2] - 0.025).abs() < 1e-12);
+
+    // Corner-at-origin centroid [50, 25, 12.5] mm maps to [0, 0, 0] m in rigid_body frame.
+    let com_rb = cad.convert_point(rb, [50.0, 25.0, 12.5], Some(dims_mm)).unwrap();
+    for c in com_rb {
+        assert!(c.abs() < 1e-12, "expected centered CoM 0, got {com_rb:?}");
+    }
+    // Top corner [100, 50, 25] mm maps to [+0.05, +0.0125, -0.025] m in Y-up (-90 deg about X).
+    let top_rb = cad.convert_point(rb, [100.0, 50.0, 25.0], Some(dims_mm)).unwrap();
+    assert!((top_rb[0] - 0.050).abs() < 1e-12);
+    assert!((top_rb[1] - 0.0125).abs() < 1e-12);
+    assert!((top_rb[2] + 0.025).abs() < 1e-12);
+
+    // Stress conversion: 200 GPa = 200e9 Pa = 200e3 N/mm^2 (MPa).
+    let e_pa = 200.0e9;
+    let e_mpa = LengthUnit::Millimeters.pascals_to_unit_stress(e_pa);
+    assert!((e_mpa - 200_000.0).abs() < 1e-6);
+    assert!((LengthUnit::Millimeters.stress_to_pascals(e_mpa) - e_pa).abs() < 1e-3);
+
+    // Negative control: publish 100 mm cube via SpatialFrame::cad_brep() and verify
+    // rigid mass matches rho * V within 0.1% (catching any 10^9x mm-as-m bug).
+    let mut doc = LiveDocument::new();
+    let mat = MaterialSpec::structural_steel();
+    let rec = doc
+        .publish_cad_part_in_frame("cube_100mm", [100.0, 100.0, 100.0], cad, mat.clone(), 8, 12)
+        .unwrap();
+    assert!((rec.dimensions_m[0] - 0.100).abs() < 1e-12);
+    let expected_vol_m3 = 0.100 * 0.100 * 0.100;
+    let expected_mass_kg = expected_vol_m3 * mat.density_kg_m3;
+    let rel_mass_err = (rec.phys.mass_kg - expected_mass_kg).abs() / expected_mass_kg;
+    assert!(rel_mass_err < 1e-3, "mass error {rel_mass_err} >= 0.1%");
+
+    let body = doc.spawn_game_body("cube_100mm").unwrap();
+    assert_eq!(body.unit, LengthUnit::Meters);
+    assert_eq!(body.up_axis, UpAxis::YUp);
+    assert!((body.half_extents_m[0] - 0.050).abs() < 1e-12);
+    assert!((body.mass_kg - expected_mass_kg).abs() < 1e-9);
+}

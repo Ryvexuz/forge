@@ -319,3 +319,110 @@ fn persisted_dependency_graph_invalidates_transitively_across_studio_kinds() {
     let err = loaded.add_dependency(tex, scene).unwrap_err();
     assert!(matches!(err, AssetDbError::CycleDetected { from, to } if from == tex && to == scene));
 }
+
+#[test]
+fn asset_db_is_send_and_sync_and_snapshot_matches_packed_overlay_parity() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<AssetDb>();
+    assert_send_sync::<asset_db::PackedCsrGraph>();
+    assert_send_sync::<asset_db::EpochMark>();
+
+    let mut db = AssetDb::new();
+    let a = db.upsert("a.tex", AssetKind::Texture, vec![1], BTreeMap::new());
+    let b = db.upsert("b.mat", AssetKind::Material, vec![2], BTreeMap::new());
+    let c = db.upsert("c.msh", AssetKind::Mesh, vec![3], BTreeMap::new());
+    let d = db.upsert("d.scn", AssetKind::Scene, vec![4], BTreeMap::new());
+    let temp = db.upsert("tmp.bin", AssetKind::Generic, vec![5], BTreeMap::new());
+
+    db.add_dependency(b, a).unwrap();
+    db.add_dependency(c, b).unwrap();
+    db.add_dependency(d, c).unwrap();
+    db.add_dependency(temp, a).unwrap();
+
+    // Remove `tmp.bin` to exercise tombstone + generational slot reuse on next upsert.
+    assert!(db.remove_by_uri("tmp.bin").is_some());
+    assert!(db.get(temp).is_none());
+    let e = db.upsert("e.scn", AssetKind::Scene, vec![6], BTreeMap::new());
+    db.add_dependency(e, b).unwrap();
+    assert_eq!(db.asset_count(), 5);
+
+    let snap = db.snapshot_packed_graph();
+    assert_eq!(snap.node_count(), 5);
+    assert!(!snap.contains(temp));
+
+    let mut scratch = asset_db::EpochMark::new(8);
+    assert_eq!(snap.transitive_dependents(a, &mut scratch), db.transitive_dependents(a));
+    assert_eq!(snap.dependencies(e), db.dependencies(e));
+    assert_eq!(snap.dependents(b), db.dependents(b));
+
+    let mut branch = snap.fork();
+    assert_eq!(branch.transitive_dependents(a, &mut scratch), db.transitive_dependents(a));
+
+    // Counterfactual branch adds/removes without mutating db or base snapshot.
+    branch.add_dependency(e, a, &mut scratch).unwrap();
+    assert!(branch.remove_dependency(d, c));
+    assert_eq!(branch.transitive_dependents(a, &mut scratch), vec![b, c, e]);
+    assert_eq!(snap.transitive_dependents(a, &mut scratch), vec![b, c, d, e]);
+
+    // Atomic batch rollback on cycle.
+    let before_entries = branch.overlay_entry_count();
+    let err = branch
+        .add_dependency_batch_atomic(&[(d, a), (a, e)], &mut scratch)
+        .unwrap_err();
+    assert!(matches!(err, AssetDbError::CycleDetected { .. }));
+    assert_eq!(branch.overlay_entry_count(), before_entries);
+
+    // Compacted snapshot preserves exact overlay state.
+    let compacted = branch.compact();
+    assert_eq!(
+        compacted.transitive_dependents(a, &mut scratch),
+        branch.transitive_dependents(a, &mut scratch)
+    );
+}
+
+#[test]
+fn star_hub_10k_and_kahn_load_parity() {
+    let mut db = AssetDb::new();
+    let hub = db.upsert("shaders/master.wgsl", AssetKind::Script, vec![1], BTreeMap::new());
+    let mut deps = Vec::with_capacity(10_000);
+    for i in 0..10_000_u32 {
+        let m = db.upsert(
+            format!("mats/m_{i}.mat"),
+            AssetKind::Material,
+            vec![(i & 0xff) as u8],
+            BTreeMap::new(),
+        );
+        db.add_dependency(m, hub).unwrap();
+        deps.push(m);
+    }
+    assert_eq!(db.dependents(hub).len(), 10_000);
+
+    let snap = db.snapshot_packed_graph();
+    let mut branch = snap.fork();
+    for &m in &deps[..2_500] {
+        assert!(branch.remove_dependency(m, hub));
+        assert!(db.remove_dependency(m, hub));
+    }
+    let mut scratch = asset_db::EpochMark::new(10_005);
+    let db_td = db.transitive_dependents(hub);
+    let br_td = branch.transitive_dependents(hub, &mut scratch);
+    assert_eq!(db_td.len(), 7_500);
+    assert_eq!(db_td, br_td);
+
+    // Verify O(V+E) Kahn load roundtrip on a 2000-node chain.
+    let dir = TempDir::new("kahn_chain");
+    let mut chain_db = AssetDb::new();
+    let mut prev = chain_db.upsert("chain/0", AssetKind::Generic, vec![0], BTreeMap::new());
+    for i in 1..2_000_u32 {
+        let cur = chain_db.upsert(format!("chain/{i}"), AssetKind::Generic, vec![1], BTreeMap::new());
+        chain_db.add_dependency(cur, prev).unwrap();
+        prev = cur;
+    }
+    chain_db.save_to_dir(dir.path()).unwrap();
+    let loaded = AssetDb::load_from_dir(dir.path()).unwrap();
+    assert_eq!(loaded.asset_count(), 2_000);
+    assert_eq!(
+        loaded.transitive_dependents(AssetId(1)).len(),
+        1_999
+    );
+}

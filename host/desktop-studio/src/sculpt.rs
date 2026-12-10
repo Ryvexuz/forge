@@ -106,13 +106,10 @@ impl SculptSnapshot {
 }
 
 pub fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let l2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
-    if l2 > 1e-12 && l2.is_finite() {
-        let inv = 1.0 / l2.sqrt();
-        [v[0] * inv, v[1] * inv, v[2] * inv]
-    } else {
-        [0.0, 1.0, 0.0]
-    }
+    foundation::vec::Vec3::from_array(v)
+        .try_normalize_scaled()
+        .unwrap_or(foundation::vec::Vec3::new(0.0, 1.0, 0.0))
+        .to_array()
 }
 
 pub fn sample_terrain_height(positions: &[[f32; 3]], x: f32, z: f32) -> f32 {

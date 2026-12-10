@@ -138,6 +138,20 @@ impl CadStudioState {
         Ok((uri, step_text))
     }
 
+    /// Updates CAD metrics from an authoritative `brep-kernel` solid and tessellation.
+    pub fn apply_real_brep_metrics(
+        &mut self,
+        face_count: usize,
+        vert_count: usize,
+        tri_count: usize,
+        step_bytes: usize,
+    ) {
+        self.last_step_face_count = face_count;
+        self.last_vert_count = vert_count;
+        self.last_tri_count = tri_count;
+        self.last_step_bytes = step_bytes;
+    }
+
     pub fn export_gcode_and_publish(
         &mut self,
         doc: &mut LiveDocument,
@@ -1951,6 +1965,17 @@ impl EdaStudioState {
         );
         Ok((uri, gbr, drl))
     }
+
+    /// Updates EDA DRC status from an authoritative `eda-pcb` DRC report.
+    pub fn apply_real_drc_report(&mut self, violations: usize, engine: impl Into<String>) {
+        self.drc_violations = violations;
+        self.drc_engine = engine.into();
+        self.drc_summary = if violations == 0 {
+            "EDA-PCB DRC: 0 ERR".to_string()
+        } else {
+            format!("EDA-PCB DRC: {violations} ERR")
+        };
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2095,6 +2120,25 @@ impl SimStudioState {
         meta.insert("solver".into(), self.solver_label.clone());
         doc.db.upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
         uri
+    }
+
+    /// Updates SimStudioState from an authoritative `fem` 3D elasticity / beam solution.
+    pub fn apply_real_fem_solution(
+        &mut self,
+        max_deflection_mm: f32,
+        max_stress_mpa: f32,
+        safety_factor: f32,
+        natural_freq_hz: f32,
+        profile_y: [f32; 16],
+        solver_label: impl Into<String>,
+    ) {
+        self.max_deflection_mm = max_deflection_mm;
+        self.max_stress_mpa = max_stress_mpa;
+        self.safety_factor = safety_factor;
+        self.natural_freq_hz = natural_freq_hz;
+        self.profile_y = profile_y;
+        self.solver_label = solver_label.into();
+        self.solve_count += 1;
     }
 }
 

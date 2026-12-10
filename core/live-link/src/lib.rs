@@ -3,8 +3,10 @@
 pub mod audio_out;
 pub mod level;
 pub mod studio_bridges;
+pub mod units;
 
 pub use audio_out::WinmmAudioOut;
+pub use units::{LengthUnit, OriginConvention, SpatialFrame, UpAxis};
 
 pub use level::{
     LEVEL_HEADER, LevelBiome, LevelEntity, LevelEntityKind, LevelError, PlayableLevel,
@@ -85,11 +87,28 @@ impl MaterialSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalProperties {
+    pub unit: LengthUnit,
+    pub up_axis: UpAxis,
     pub mass_kg: f64,
     pub center_of_mass: [f64; 3],
     pub inertia_diag: [f64; 3],
+    /// Off-diagonal products of inertia `[I_xy, I_xz, I_yz]` in `kg * m^2`.
+    pub inertia_off_diag: [f64; 3],
     pub volume_m3: f64,
     pub material: MaterialSpec,
+}
+
+impl PhysicalProperties {
+    /// Full symmetric 3x3 inertia tensor in `kg * m^2` about `center_of_mass`.
+    pub const fn inertia_tensor(&self) -> [[f64; 3]; 3] {
+        let [ixx, iyy, izz] = self.inertia_diag;
+        let [ixy, ixz, iyz] = self.inertia_off_diag;
+        [
+            [ixx, ixy, ixz],
+            [ixy, iyy, iyz],
+            [ixz, iyz, izz],
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +126,7 @@ pub struct PhysicalAssetRecord {
     pub asset_id: AssetId,
     pub mesh_vertices: usize,
     pub mesh_triangles: usize,
+    pub source_frame: SpatialFrame,
     pub dimensions_m: [f64; 3],
     pub phys: PhysicalProperties,
     pub fem: Option<FemAnalysisPayload>,
@@ -116,9 +136,13 @@ pub struct PhysicalAssetRecord {
 pub struct GameRigidBodyDesc {
     pub part_id: String,
     pub source_asset: AssetId,
+    pub unit: LengthUnit,
+    pub up_axis: UpAxis,
     pub mass_kg: f64,
     pub center_of_mass: [f64; 3],
+    pub half_extents_m: [f64; 3],
     pub inertia_diag: [f64; 3],
+    pub inertia_off_diag: [f64; 3],
     pub friction_coeff: f64,
     pub restitution_coeff: f64,
     pub yield_strength_pa: f64,
@@ -183,6 +207,7 @@ impl LiveDocument {
         Ok(())
     }
 
+    /// Publishes a CAD part whose `dimensions` are already in canonical `Meters`, `YUp`, `Centered`.
     pub fn publish_cad_part(
         &mut self,
         part_id: impl Into<String>,
@@ -191,19 +216,35 @@ impl LiveDocument {
         mesh_vertices: usize,
         mesh_triangles: usize,
     ) -> Result<PhysicalAssetRecord, LiveLinkError> {
+        self.publish_cad_part_in_frame(
+            part_id,
+            dimensions_m,
+            SpatialFrame::rigid_body(),
+            material,
+            mesh_vertices,
+            mesh_triangles,
+        )
+    }
+
+    /// Publishes a CAD part with explicit `source_frame` (e.g., `SpatialFrame::cad_brep()` for
+    /// `brep-kernel` `mm`, `ZUp`, `[0..L]`), converting dimensions and physical properties into
+    /// canonical `Meters`, `YUp`, `Centered`.
+    pub fn publish_cad_part_in_frame(
+        &mut self,
+        part_id: impl Into<String>,
+        dimensions: [f64; 3],
+        source_frame: SpatialFrame,
+        material: MaterialSpec,
+        mesh_vertices: usize,
+        mesh_triangles: usize,
+    ) -> Result<PhysicalAssetRecord, LiveLinkError> {
         let pid = part_id.into();
         if pid.trim().is_empty() {
             return Err(LiveLinkError::EmptyPartId);
         }
-        for &d in &dimensions_m {
-            if !d.is_finite() || d <= 0.0 {
-                return Err(LiveLinkError::InvalidPhysics(
-                    "part dimensions must be positive finite meters".into(),
-                ));
-            }
-        }
         material.validate()?;
 
+        let dimensions_m = source_frame.convert_dimensions(SpatialFrame::rigid_body(), dimensions)?;
         let [lx, ly, lz] = dimensions_m;
         let volume_m3 = lx * ly * lz;
         let mass_kg = volume_m3 * material.density_kg_m3;
@@ -217,8 +258,12 @@ impl LiveDocument {
         let mut meta = BTreeMap::new();
         meta.insert("material".into(), material.name.clone());
         meta.insert("mass_kg".into(), format!("{mass_kg:.9}"));
+        meta.insert("unit".into(), LengthUnit::Meters.as_str().into());
+        meta.insert("up_axis".into(), UpAxis::YUp.as_str().into());
+        meta.insert("source_unit".into(), source_frame.unit.as_str().into());
+        meta.insert("source_up_axis".into(), source_frame.up_axis.as_str().into());
         let payload = format!(
-            "part={pid};dims={lx:.6},{ly:.6},{lz:.6};mass={mass_kg:.9};mat={}",
+            "part={pid};dims_m={lx:.6},{ly:.6},{lz:.6};mass={mass_kg:.9};mat={};unit=m;up=Y",
             material.name
         )
         .into_bytes();
@@ -231,11 +276,15 @@ impl LiveDocument {
             asset_id,
             mesh_vertices,
             mesh_triangles,
+            source_frame,
             dimensions_m,
             phys: PhysicalProperties {
+                unit: LengthUnit::Meters,
+                up_axis: UpAxis::YUp,
                 mass_kg,
                 center_of_mass: [0.0, 0.0, 0.0],
                 inertia_diag,
+                inertia_off_diag: [0.0, 0.0, 0.0],
                 volume_m3,
                 material,
             },
@@ -292,9 +341,17 @@ impl LiveDocument {
         Ok(GameRigidBodyDesc {
             part_id: rec.part_id.clone(),
             source_asset: rec.asset_id,
+            unit: rec.phys.unit,
+            up_axis: rec.phys.up_axis,
             mass_kg: rec.phys.mass_kg,
             center_of_mass: rec.phys.center_of_mass,
+            half_extents_m: [
+                rec.dimensions_m[0] * 0.5,
+                rec.dimensions_m[1] * 0.5,
+                rec.dimensions_m[2] * 0.5,
+            ],
             inertia_diag: rec.phys.inertia_diag,
+            inertia_off_diag: rec.phys.inertia_off_diag,
             friction_coeff: rec.phys.material.friction_coeff,
             restitution_coeff: rec.phys.material.restitution_coeff,
             yield_strength_pa: rec.phys.material.yield_strength_pa,

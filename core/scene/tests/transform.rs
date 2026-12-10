@@ -1,6 +1,8 @@
-use scene::hierarchy::{Hierarchy, HierarchyError, Node};
+use foundation::rng::Rng;
+use scene::hierarchy::{Hierarchy, HierarchyError, IncrementalHierarchy, Node};
 use scene::math::{Mat4, Quat, Vec3};
 use scene::transform::Transform;
+use std::time::Instant;
 
 fn product(a: [[f64; 4]; 4], b: [[f64; 4]; 4]) -> [[f64; 4]; 4] {
     let mut out = [[0.0; 4]; 4];
@@ -264,5 +266,176 @@ fn quat_components_returns_normalized_xyzw() {
     assert_eq!(
         Quat::new(0.0, 0.0, 0.0, -1.0).unwrap().components()[3],
         -1.0
+    );
+}
+
+#[test]
+fn incremental_hierarchy_matches_full_parity_and_rolls_back_atomically() {
+    let mut rng = Rng::from_seed(0x5CE4_E123);
+    // Child-before-parent arena ordering (same adversarial layout as reference test).
+    let n = 128_usize;
+    let mut hierarchy = Hierarchy::default();
+    for i in 0..n {
+        let parent = if i == n - 1 || rng.gen_range_usize(7) == 0 {
+            None
+        } else {
+            Some(i + 1 + rng.gen_range_usize(n - 1 - i))
+        };
+        let rot = Quat::new(
+            rng.range_f32(-1.0, 1.0),
+            rng.range_f32(-1.0, 1.0),
+            rng.range_f32(-1.0, 1.0),
+            rng.range_f32(0.2, 1.0),
+        )
+        .unwrap();
+        hierarchy.nodes.push(Node {
+            parent,
+            mesh: Some(i as u32),
+            transform: Transform {
+                translation: Vec3::new(
+                    rng.range_f32(-10.0, 10.0),
+                    rng.range_f32(-10.0, 10.0),
+                    rng.range_f32(-10.0, 10.0),
+                ),
+                rotation: rot,
+                scale: Vec3::new(0.8, 1.1, 0.9),
+            },
+        });
+    }
+
+    let mut inc = IncrementalHierarchy::new(hierarchy.clone()).unwrap();
+    assert_eq!(inc.world_matrices(), hierarchy.world_matrices().unwrap().as_slice());
+
+    // Multi-round edits including overlapping ancestor+descendant dirty roots.
+    for _round in 0..16 {
+        let edits = 1 + rng.gen_range_usize(12);
+        for _ in 0..edits {
+            let idx = rng.gen_range_usize(inc.nodes().len());
+            let new_t = Transform {
+                translation: Vec3::new(
+                    rng.range_f32(-5.0, 5.0),
+                    rng.range_f32(-5.0, 5.0),
+                    rng.range_f32(-5.0, 5.0),
+                ),
+                rotation: Quat::new(
+                    rng.range_f32(-1.0, 1.0),
+                    rng.range_f32(-1.0, 1.0),
+                    rng.range_f32(-1.0, 1.0),
+                    rng.range_f32(0.2, 1.0),
+                )
+                .unwrap(),
+                scale: Vec3::new(1.0, 1.25, 0.75),
+            };
+            hierarchy.nodes[idx].transform = new_t;
+            inc.set_transform(idx, new_t).unwrap();
+        }
+        let propagated = inc.propagate().unwrap().to_vec();
+        let oracle = hierarchy.world_matrices().unwrap();
+        assert_eq!(propagated, oracle);
+        // Clean propagate is O(1) with zero updates.
+        assert_eq!(inc.propagate().unwrap(), oracle.as_slice());
+        assert_eq!(inc.last_updated_count(), 0);
+    }
+
+    // Exercise dynamic add_node and set_parent + cycle rejection.
+    let child_idx = inc
+        .add_node(Node {
+            parent: Some(0),
+            mesh: None,
+            transform: Transform {
+                translation: Vec3::new(1.0, 2.0, 3.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::new(1.0, 1.0, 1.0),
+            },
+        })
+        .unwrap();
+    hierarchy.nodes.push(inc.nodes()[child_idx].clone());
+    assert_eq!(inc.propagate().unwrap(), hierarchy.world_matrices().unwrap().as_slice());
+
+    assert_eq!(inc.set_parent(0, Some(child_idx)), Err(HierarchyError::Cycle));
+    inc.set_parent(child_idx, Some(1)).unwrap();
+    hierarchy.nodes[child_idx].parent = Some(1);
+    assert_eq!(inc.propagate().unwrap(), hierarchy.world_matrices().unwrap().as_slice());
+
+    // Error atomicity: dirtying a valid node + an invalid (NaN) node rolls back all partial writes.
+    let snapshot_before = inc.world_matrices().to_vec();
+    inc.set_transform(
+        0,
+        Transform {
+            translation: Vec3::new(99.0, 0.0, 0.0),
+            ..Transform::default()
+        },
+    )
+    .unwrap();
+    let mut bad_t = Transform::default();
+    bad_t.scale.x = f32::NAN;
+    inc.set_transform(child_idx, bad_t).unwrap();
+    assert!(matches!(
+        inc.propagate(),
+        Err(HierarchyError::InvalidTransform { node }) if node == child_idx
+    ));
+    assert_eq!(inc.world_matrices(), snapshot_before.as_slice());
+}
+
+#[test]
+fn incremental_hierarchy_dirty_cone_is_sublinear_and_faster_than_full_recompute() {
+    // Build 20,000 nodes arranged as 1,000 disjoint binary subtrees of 20 nodes each (Wait: 1,000 * 20 = 20,000).
+    let subtrees = 1_000_usize;
+    let per_tree = 20_usize;
+    let n = subtrees * per_tree;
+    let mut nodes = Vec::with_capacity(n);
+    for t in 0..subtrees {
+        let base = t * per_tree;
+        for local in 0..per_tree {
+            let parent = if local == 0 {
+                None
+            } else {
+                Some(base + (local - 1) / 2)
+            };
+            nodes.push(Node {
+                parent,
+                mesh: Some((base + local) as u32),
+                transform: Transform {
+                    translation: Vec3::new(1.0, 0.5, -0.25),
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::new(1.0, 1.0, 1.0),
+                },
+            });
+        }
+    }
+
+    let mut full = Hierarchy { nodes };
+    let mut inc = IncrementalHierarchy::new(full.clone()).unwrap();
+
+    // Update a single subtree root (dirty cone = 20 nodes out of 20,000) across 40 frames.
+    let frames = 40_usize;
+    let t_inc = Instant::now();
+    for frame in 0..frames {
+        let root = (frame % 10) * per_tree;
+        let t = Transform {
+            translation: Vec3::new(frame as f32 * 0.25, 1.0, -0.5),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::new(1.0, 1.0, 1.0),
+        };
+        inc.set_transform(root, t).unwrap();
+        let _mats = inc.propagate().unwrap();
+        assert_eq!(inc.last_updated_count(), per_tree);
+    }
+    let inc_dur = t_inc.elapsed();
+
+    let t_full = Instant::now();
+    for frame in 0..frames {
+        let root = (frame % 10) * per_tree;
+        full.nodes[root].transform.translation = Vec3::new(frame as f32 * 0.25, 1.0, -0.5);
+        let mats = full.world_matrices().unwrap();
+        if frame == frames - 1 {
+            assert_eq!(inc.world_matrices(), mats.as_slice());
+        }
+    }
+    let full_dur = t_full.elapsed();
+
+    assert!(
+        inc_dur < full_dur,
+        "expected IncrementalHierarchy ({inc_dur:?}) to beat full Hierarchy::world_matrices ({full_dur:?})"
     );
 }

@@ -1,6 +1,7 @@
 //! Broadsword Studio UI Shell & Studio Presets (`groups/shell/studio-shell`, Nodes 4.3–4.11 & 5.4).
 
 pub mod interactive;
+pub mod schema;
 pub mod script;
 pub mod shell;
 pub mod studios;
@@ -10,6 +11,7 @@ pub use interactive::{
     GeoStudioState, MediaClip, MediaStudioState, SimStudioState, StudioInteractiveState,
     TexturePaintCanvas,
 };
+pub use schema::{StudioSchema, UiParamSchema, UiParamWidget, studio_parameter_schemas};
 pub use script::{ScriptError, ScriptOutput, exec_script};
 pub use shell::{
     Keymap, PanelLifecycle, SharedCoreContext, StudioMode, StudioTheme, StudioWorkspace,

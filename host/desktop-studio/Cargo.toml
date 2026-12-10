@@ -23,3 +23,11 @@ color = { path = "../../platform/color" }
 asset-db = { path = "../../core/asset-db" }
 live-link = { path = "../../core/live-link" }
 adaptive-geom = { path = "../../core/adaptive-geom" }
+agent-api = { path = "../../core/agent-api" }
+scene = { path = "../../core/scene" }
+mediaio = { path = "../../platform/mediaio" }
+brep-kernel = { path = "../../domains/cad/brep-kernel" }
+fem = { path = "../../domains/sim/fem" }
+eda-pcb = { path = "../../domains/eda/eda-pcb" }
+rigid-body = { path = "../../domains/physics/rigid-body" }
+path-tracer = { path = "../../domains/render/path-tracer" }

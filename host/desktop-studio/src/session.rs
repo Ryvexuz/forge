@@ -504,12 +504,7 @@ pub const GAME_PKG_HEADER: &str = "BSGAMEPKG 1";
 pub const EXPORT_MANIFEST_SCHEMA_VERSION: u64 = 1;
 
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    asset_db::fnv1a_64(bytes)
 }
 
 pub fn json_escape(s: &str) -> String {
@@ -852,11 +847,17 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
     if !bat.contains("%~dp0") {
         return Err("launch_playtest.bat must use relocatable %~dp0 paths".to_string());
     }
+    if !bat.contains("broadsword-game.exe") || bat.contains("broadsword-studio.exe") {
+        return Err("launch_playtest.bat must launch broadsword-game.exe (not broadsword-studio.exe)".to_string());
+    }
     let has_drive_path = bat.as_bytes().windows(2).any(|w| {
         w[0].is_ascii_alphabetic() && w[1] == b':'
     });
     if has_drive_path {
         return Err("launch_playtest.bat must not contain hardcoded drive letters".to_string());
+    }
+    if pkg_dir.join("broadsword-studio.exe").exists() {
+        return Err("portable game package must not bundle broadsword-studio.exe".to_string());
     }
 
     let json_path = pkg_dir.join("export_manifest.json");
@@ -872,6 +873,15 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
         return Err(format!(
             "unsupported export_manifest.json schema_version {schema}"
         ));
+    }
+    let exe_obj = json
+        .field("executable")
+        .ok_or("export_manifest.json missing executable object")?;
+    if exe_obj.field("present").and_then(JsonValue::as_bool) != Some(true) {
+        return Err("export_manifest.json executable.present must be true".to_string());
+    }
+    if exe_obj.field("package_path").and_then(JsonValue::as_str) != Some("broadsword-game.exe") {
+        return Err("export_manifest.json executable.package_path must be broadsword-game.exe".to_string());
     }
     let is_authored = json
         .field("is_authored_scene")
