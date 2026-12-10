@@ -137,12 +137,22 @@ struct GpuRtAreaLight {
     _pad1: u32,
 };
 
+struct GpuRtInstance {
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    row2: vec4<f32>,
+    inv_t_row0: vec4<f32>,
+    inv_t_row1: vec4<f32>,
+    inv_t_row2: vec4<f32>,
+};
+
 struct HitInfo {
     hit: bool,
     t: f32,
     u: f32,
     v: f32,
     tri_idx: u32,
+    inst_idx: u32,
 };
 
 struct SurfaceMat {
@@ -184,6 +194,35 @@ struct SurfaceMat {
 @group(0) @binding(6) var<storage, read_write> accum_buffers: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> out_rgba8: array<u32>;
 @group(0) @binding(8) var<storage, read_write> ray_stats: array<atomic<u32>>;
+@group(0) @binding(9) var<storage, read> instances: array<GpuRtInstance>;
+
+fn xform_inst_vec(inst: GpuRtInstance, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(inst.row0.xyz, v),
+        dot(inst.row1.xyz, v),
+        dot(inst.row2.xyz, v),
+    );
+}
+
+fn xform_inst_normal(inst: GpuRtInstance, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(inst.inv_t_row0.xyz, v),
+        dot(inst.inv_t_row1.xyz, v),
+        dot(inst.inv_t_row2.xyz, v),
+    );
+}
+
+fn resolve_tri_and_mat(prim_idx: u32, inst_custom_idx: u32) -> vec2<u32> {
+    if (params.scene_counts.x == 0u) {
+        let tid = prim_idx;
+        return vec2<u32>(tid, triangles[tid].material_id);
+    }
+    let inst = instances[inst_custom_idx];
+    let tid = bitcast<u32>(inst.inv_t_row1.w) + prim_idx;
+    let mat_ov = bitcast<u32>(inst.inv_t_row2.w);
+    let mid = select(triangles[tid].material_id, mat_ov, mat_ov != INVALID_ID);
+    return vec2<u32>(tid, mid);
+}
 
 var<workgroup> wg_rays: atomic<u32>;
 
@@ -330,14 +369,16 @@ fn tex_lod_for_cone(tex_id: u32, cone_radius: f32, n_dot_v: f32) -> f32 {
 }
 
 fn hit_is_opaque(
-    tri_idx: u32,
+    prim_idx: u32,
+    inst_custom_idx: u32,
     u: f32,
     v: f32,
     cone_radius: f32,
     rng: ptr<function, u32>,
 ) -> bool {
-    let tri = triangles[tri_idx];
-    let mat = materials[tri.material_id];
+    let tm = resolve_tri_and_mat(prim_idx, inst_custom_idx);
+    let tri = triangles[tm.x];
+    let mat = materials[tm.y];
     if (mat.opacity_tex == INVALID_ID && mat.opacity >= 0.999) {
         return true;
     }
@@ -900,7 +941,7 @@ fn sample_direct_lights(
                         while (rayQueryProceed(&shadow_rq)) {}
                         let isect = rayQueryGetCommittedIntersection(&shadow_rq);
                         if (isect.kind == RAY_QUERY_INTERSECTION_NONE) { break; }
-                        if (hit_is_opaque(isect.primitive_index, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
+                        if (hit_is_opaque(isect.primitive_index, isect.instance_custom_index, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
                             occluded = true;
                             break;
                         }
@@ -939,7 +980,7 @@ fn sample_direct_lights(
                     while (rayQueryProceed(&shadow_rq)) {}
                     let isect = rayQueryGetCommittedIntersection(&shadow_rq);
                     if (isect.kind == RAY_QUERY_INTERSECTION_NONE) { break; }
-                    if (hit_is_opaque(isect.primitive_index, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
+                    if (hit_is_opaque(isect.primitive_index, isect.instance_custom_index, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
                         occluded = true;
                         break;
                     }
@@ -974,7 +1015,7 @@ fn sample_direct_lights(
                     while (rayQueryProceed(&shadow_rq)) {}
                     let isect = rayQueryGetCommittedIntersection(&shadow_rq);
                     if (isect.kind == RAY_QUERY_INTERSECTION_NONE) { break; }
-                    if (hit_is_opaque(isect.primitive_index, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
+                    if (hit_is_opaque(isect.primitive_index, isect.instance_custom_index, isect.barycentrics.x, isect.barycentrics.y, 0.02, rng)) {
                         occluded = true;
                         break;
                     }
@@ -1053,7 +1094,7 @@ fn trace_path(
 
     for (var bounce: u32 = 0u; bounce < max_bounces; bounce = bounce + 1u) {
         let est_cone_r = max((cone_dist + 1.0) * cone_angle, 1e-4);
-        var hit = HitInfo(false, T_MAX_INF, 0.0, 0.0, 0u);
+        var hit = HitInfo(false, T_MAX_INF, 0.0, 0.0, 0u, 0u);
         var cur_orig = ray_orig;
         for (var alpha_step: u32 = 0u; alpha_step < 16u; alpha_step = alpha_step + 1u) {
             *ray_counter = *ray_counter + 1u;
@@ -1064,12 +1105,13 @@ fn trace_path(
                 hit.hit = false;
                 break;
             }
-            if (hit_is_opaque(isect.primitive_index, isect.barycentrics.x, isect.barycentrics.y, est_cone_r, &rng)) {
+            if (hit_is_opaque(isect.primitive_index, isect.instance_custom_index, isect.barycentrics.x, isect.barycentrics.y, est_cone_r, &rng)) {
                 hit.hit = true;
                 hit.t = length((cur_orig + ray_dir * isect.t) - ray_orig);
                 hit.u = isect.barycentrics.x;
                 hit.v = isect.barycentrics.y;
                 hit.tri_idx = isect.primitive_index;
+                hit.inst_idx = isect.instance_custom_index;
                 break;
             }
             cur_orig = cur_orig + ray_dir * (isect.t + EPS_HIT);
@@ -1104,12 +1146,27 @@ fn trace_path(
         }
 
         cone_dist = cone_dist + hit.t;
-        let tri = triangles[hit.tri_idx];
+        let tm = resolve_tri_and_mat(hit.tri_idx, hit.inst_idx);
+        var tri = triangles[tm.x];
+        tri.material_id = tm.y;
+        var det_sign = 1.0;
+        if (params.scene_counts.x > 0u) {
+            let inst = instances[hit.inst_idx];
+            det_sign = inst.inv_t_row0.w;
+            tri.e1 = xform_inst_vec(inst, tri.e1);
+            tri.e2 = xform_inst_vec(inst, tri.e2);
+            tri.n0 = normalize(xform_inst_normal(inst, tri.n0));
+            tri.n1 = normalize(xform_inst_normal(inst, tri.n1));
+            tri.n2 = normalize(xform_inst_normal(inst, tri.n2));
+            tri.t0 = normalize(xform_inst_vec(inst, tri.t0));
+            tri.t1 = normalize(xform_inst_vec(inst, tri.t1));
+            tri.t2 = normalize(xform_inst_vec(inst, tri.t2));
+        }
         let mat = materials[tri.material_id];
         let hit_pos = ray_orig + ray_dir * hit.t;
         let w = 1.0 - hit.u - hit.v;
         let interp_n = normalize(tri.n0 * w + tri.n1 * hit.u + tri.n2 * hit.v);
-        let geom_n = normalize(cross(tri.e1, tri.e2));
+        let geom_n = normalize(cross(tri.e1, tri.e2)) * det_sign;
         let front_face = dot(ray_dir, geom_n) < 0.0;
 
         var n = interp_n;

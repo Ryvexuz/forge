@@ -19,9 +19,9 @@ use path_tracer::math::{Ray, Rng, Vec3};
 use path_tracer::scene::Camera;
 use path_tracer::studio::{RichMaterial, StudioBackdrop, StudioScene, TileRenderParams, render_tile_dcc};
 use path_tracer::studio_bvh::{CompactTriangle, StudioBvh};
-use path_tracer::usd_rt::{DenoiserMode, PreparedRtScene, RenderBackend, RtJobParams};
+use path_tracer::usd_rt::{DenoiserMode, PreparedRtScene, RenderBackend, RenderSession, RtJobParams};
 use scene::openusd_bridge::UsdLoadOptions;
-use scene::usd_backend::{PureRustUsdBackend, UsdBackend};
+use scene::usd_backend::{PureRustUsdBackend, UsdBackend, UsdBackendKind};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -582,90 +582,233 @@ def Xform "World" {
     // 280x240 = 67,200 px (> 65,536 threshold), so Auto prefers OIDN CUDA > OIDN CPU when staged.
     let w = 280;
     let h = 240;
+    let mut session = RenderSession::new();
 
-    let raw = prepared
-        .render(&RtJobParams {
-            width: w,
-            height: h,
-            spp: 4,
-            max_bounces: 4,
-            seed: 9,
-            backend: RenderBackend::Gpu,
-            rt_backend: RayTracingBackend::ComputeBvh,
-            denoiser_mode: DenoiserMode::None,
-            ..RtJobParams::default()
-        })
+    let raw = session
+        .render(
+            &mut prepared,
+            &RtJobParams {
+                width: w,
+                height: h,
+                spp: 4,
+                max_bounces: 4,
+                seed: 9,
+                backend: RenderBackend::Gpu,
+                rt_backend: RayTracingBackend::ComputeBvh,
+                denoiser_mode: DenoiserMode::None,
+                ..RtJobParams::default()
+            },
+        )
         .expect("None render");
     assert!(!raw.denoised);
     assert_eq!(raw.denoiser_used, "none");
 
-    let atrous = prepared
-        .render(&RtJobParams {
-            width: w,
-            height: h,
-            spp: 4,
-            max_bounces: 4,
-            seed: 9,
-            backend: RenderBackend::Gpu,
-            rt_backend: RayTracingBackend::ComputeBvh,
-            denoiser_mode: DenoiserMode::ATrous,
-            ..RtJobParams::default()
-        })
+    let atrous = session
+        .render(
+            &mut prepared,
+            &RtJobParams {
+                width: w,
+                height: h,
+                spp: 4,
+                max_bounces: 4,
+                seed: 9,
+                backend: RenderBackend::Gpu,
+                rt_backend: RayTracingBackend::ComputeBvh,
+                denoiser_mode: DenoiserMode::ATrous,
+                ..RtJobParams::default()
+            },
+        )
         .expect("ATrous render");
     assert!(atrous.denoised);
     assert_eq!(atrous.denoiser_used, "joint-atrous");
 
-    let auto_out = prepared
-        .render(&RtJobParams {
-            width: w,
-            height: h,
-            spp: 4,
-            max_bounces: 4,
-            seed: 9,
-            backend: RenderBackend::Gpu,
-            rt_backend: RayTracingBackend::ComputeBvh,
-            denoise: true,
-            denoiser_mode: DenoiserMode::Auto,
-            ..RtJobParams::default()
-        })
+    let auto_out = session
+        .render(
+            &mut prepared,
+            &RtJobParams {
+                width: w,
+                height: h,
+                spp: 4,
+                max_bounces: 4,
+                seed: 9,
+                backend: RenderBackend::Gpu,
+                rt_backend: RayTracingBackend::ComputeBvh,
+                denoise: true,
+                denoiser_mode: DenoiserMode::Auto,
+                ..RtJobParams::default()
+            },
+        )
         .expect("Auto denoised render");
     assert!(auto_out.denoised);
 
     let caps = DenoiserSelector::probe_runtime().capabilities();
     if caps.oidn_cuda_supported {
-        assert_eq!(auto_out.denoiser_used, "oidn-cuda");
-        let oidn_cuda = prepared
-            .render(&RtJobParams {
-                width: w,
-                height: h,
-                spp: 4,
-                max_bounces: 4,
-                seed: 9,
-                backend: RenderBackend::Gpu,
-                rt_backend: RayTracingBackend::ComputeBvh,
-                denoiser_mode: DenoiserMode::OidnCuda,
-                ..RtJobParams::default()
-            })
+        assert_eq!(auto_out.denoiser_used, "oidn-detail-cuda");
+        let oidn_cuda = session
+            .render(
+                &mut prepared,
+                &RtJobParams {
+                    width: w,
+                    height: h,
+                    spp: 4,
+                    max_bounces: 4,
+                    seed: 9,
+                    backend: RenderBackend::Gpu,
+                    rt_backend: RayTracingBackend::ComputeBvh,
+                    denoiser_mode: DenoiserMode::OidnCuda,
+                    ..RtJobParams::default()
+                },
+            )
             .expect("OidnCuda render");
         assert_eq!(oidn_cuda.denoiser_used, "oidn-cuda");
         assert!(oidn_cuda.denoise_ms > 0.0);
+
+        let oidn_detail = session
+            .render(
+                &mut prepared,
+                &RtJobParams {
+                    width: w,
+                    height: h,
+                    spp: 4,
+                    max_bounces: 4,
+                    seed: 9,
+                    backend: RenderBackend::Gpu,
+                    rt_backend: RayTracingBackend::ComputeBvh,
+                    denoiser_mode: DenoiserMode::OidnDetail,
+                    ..RtJobParams::default()
+                },
+            )
+            .expect("OidnDetail render");
+        assert_eq!(oidn_detail.denoiser_used, "oidn-detail");
+        assert!(oidn_detail.denoise_ms > 0.0);
     }
     if caps.oidn_cpu_supported {
-        let oidn_cpu = prepared
-            .render(&RtJobParams {
-                width: w,
-                height: h,
-                spp: 4,
-                max_bounces: 4,
-                seed: 9,
-                backend: RenderBackend::Gpu,
-                rt_backend: RayTracingBackend::ComputeBvh,
-                denoiser_mode: DenoiserMode::OidnCpu,
-                ..RtJobParams::default()
-            })
+        let oidn_cpu = session
+            .render(
+                &mut prepared,
+                &RtJobParams {
+                    width: w,
+                    height: h,
+                    spp: 4,
+                    max_bounces: 4,
+                    seed: 9,
+                    backend: RenderBackend::Gpu,
+                    rt_backend: RayTracingBackend::ComputeBvh,
+                    denoiser_mode: DenoiserMode::OidnCpu,
+                    ..RtJobParams::default()
+                },
+            )
             .expect("OidnCpu render");
         assert_eq!(oidn_cpu.denoiser_used, "oidn-cpu");
         assert!(oidn_cpu.denoise_ms > 0.0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistent_render_session_warm_reuse_and_usd_backend_parity() {
+    let dir = temp_dir("render_session_warm");
+    let usda_path = dir.join("instanced_boxes.usda");
+    let usd_text = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+    metersPerUnit = 1.0
+)
+def Xform "World" {
+    def Camera "MainCam" {
+        float focalLength = 35.0
+        float horizontalAperture = 36.0
+        double3 xformOp:translate = (0.0, 1.2, 4.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def RectLight "Key" {
+        color3f inputs:color = (1.0, 0.96, 0.92)
+        float inputs:intensity = 10.0
+        float inputs:width = 1.5
+        float inputs:height = 1.5
+        double3 xformOp:translate = (0.0, 2.5, 0.5)
+        float3 xformOp:rotateXYZ = (90.0, 0.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+    def Mesh "Floor" {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-3, 0, -3), (3, 0, -3), (3, 0, 3), (-3, 0, 3)]
+    }
+    def Mesh "BoxA" {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0,1,2,3, 4,7,6,5, 0,4,5,1, 1,5,6,2, 2,6,7,3, 3,7,4,0]
+        point3f[] points = [(-0.4,0,-0.4),(0.4,0,-0.4),(0.4,0,0.4),(-0.4,0,0.4),(-0.4,0.8,-0.4),(0.4,0.8,-0.4),(0.4,0.8,0.4),(-0.4,0.8,0.4)]
+        double3 xformOp:translate = (-0.9, 0.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "BoxB" {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [0,1,2,3, 4,7,6,5, 0,4,5,1, 1,5,6,2, 2,6,7,3, 3,7,4,0]
+        point3f[] points = [(-0.4,0,-0.4),(0.4,0,-0.4),(0.4,0,0.4),(-0.4,0,0.4),(-0.4,0.8,-0.4),(0.4,0.8,-0.4),(0.4,0.8,0.4),(-0.4,0.8,0.4)]
+        double3 xformOp:translate = (0.9, 0.0, 0.0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+"#;
+    fs::write(&usda_path, usd_text).expect("write usda");
+
+    let (mut scene_pr, dec_pr) = PreparedRtScene::load_usd_with_backend(
+        &usda_path,
+        &UsdLoadOptions::default(),
+        Some(UsdBackendKind::PureRust),
+    )
+    .expect("load PureRust");
+    assert_eq!(dec_pr.chosen, UsdBackendKind::PureRust);
+    assert_eq!(scene_pr.bvh_prep_ms, 0.0, "scene prep must skip eager CPU BVH2");
+    assert_eq!(
+        scene_pr.prototype_count, 3,
+        "BoxA+BoxB share 1 proto + 1 static Floor proto + 1 Key light quad proto"
+    );
+    assert_eq!(scene_pr.instance_count, 4, "Floor + BoxA + BoxB + Key light quad");
+
+    let mut session = RenderSession::new();
+    let job = RtJobParams {
+        width: 280,
+        height: 240,
+        spp: 8,
+        max_bounces: 4,
+        seed: 7,
+        backend: RenderBackend::Gpu,
+        rt_backend: RayTracingBackend::Auto,
+        denoise: true,
+        denoiser_mode: DenoiserMode::Auto,
+        ..RtJobParams::default()
+    };
+    let cold = session.render(&mut scene_pr, &job).expect("cold render");
+    let warm = session.render(&mut scene_pr, &job).expect("warm render");
+    assert_eq!(cold.output_sha256, warm.output_sha256);
+    assert_eq!(warm.stage_timings.gpu_upload_ms, 0.0, "warm frame must skip GPU upload");
+    assert_eq!(warm.stage_timings.bvh_prep_ms, 0.0, "warm frame must skip BVH prep");
+    if cold.active_rt_backend == RayTracingBackend::HardwareRayQuery {
+        assert_eq!(cold.stage_timings.bvh_prep_ms, 0.0, "HW RT must never build CPU BVH2");
+        assert_eq!(cold.accel_stats.bvh_build_ms, 0.0);
+        assert!(cold.accel_stats.blas_count < cold.accel_stats.instance_count);
+    }
+
+    if let Ok((mut scene_px, dec_px)) = PreparedRtScene::load_usd_with_backend(
+        &usda_path,
+        &UsdLoadOptions::default(),
+        Some(UsdBackendKind::PixarNative),
+    ) {
+        assert_eq!(dec_px.chosen, UsdBackendKind::PixarNative);
+        assert_eq!(scene_px.triangle_count, scene_pr.triangle_count);
+        let px_out = session.render(&mut scene_px, &job).expect("PixarNative render");
+        let (psnr_db, _rmse) = compare_display_rgba8(
+            280,
+            240,
+            &cold.display_rgba8,
+            &px_out.display_rgba8,
+        )
+        .unwrap();
+        assert!(psnr_db > 45.0, "PureRust vs PixarNative PSNR too low: {psnr_db:.2} dB");
     }
 
     let _ = fs::remove_dir_all(&dir);

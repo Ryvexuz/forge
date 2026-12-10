@@ -1247,15 +1247,118 @@ pub struct RtRenderOutput {
     pub active_backend: RayTracingBackend,
 }
 
+/// Prototype triangle mesh range inside [`RtScene::proto_triangles`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtMeshPrototype {
+    pub tri_offset: u32,
+    pub tri_count: u32,
+}
+
+/// Instance placement referencing an [`RtMeshPrototype`] with a row-major 3x4 affine transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RtInstance {
+    pub prototype_id: u32,
+    /// Row-major `3x4` object-to-world affine transform `[m00, m01, m02, tx, m10..ty, m20..tz]`.
+    pub transform: [f32; 12],
+    /// Optional material override (`INVALID_ID` keeps the prototype triangle's `material_id`).
+    pub material_id: u32,
+}
+
+impl RtInstance {
+    #[must_use]
+    pub const fn new(prototype_id: u32, transform: [f32; 12], material_id: u32) -> Self {
+        Self {
+            prototype_id,
+            transform,
+            material_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn identity(prototype_id: u32) -> Self {
+        Self {
+            prototype_id,
+            transform: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+            ],
+            material_id: INVALID_ID,
+        }
+    }
+
+    #[must_use]
+    pub fn to_gpu(self, proto_tri_offset: u32) -> GpuRtInstance {
+        let m = &self.transform;
+        let a00 = m[0];
+        let a01 = m[1];
+        let a02 = m[2];
+        let a10 = m[4];
+        let a11 = m[5];
+        let a12 = m[6];
+        let a20 = m[8];
+        let a21 = m[9];
+        let a22 = m[10];
+
+        let c00 = a11 * a22 - a12 * a21;
+        let c01 = a12 * a20 - a10 * a22;
+        let c02 = a10 * a21 - a11 * a20;
+        let c10 = a02 * a21 - a01 * a22;
+        let c11 = a00 * a22 - a02 * a20;
+        let c12 = a01 * a20 - a00 * a21;
+        let c20 = a01 * a12 - a02 * a11;
+        let c21 = a02 * a10 - a00 * a12;
+        let c22 = a00 * a11 - a01 * a10;
+        let det = a00 * c00 + a01 * c01 + a02 * c02;
+        let det_sign = if det < 0.0 { -1.0_f32 } else { 1.0_f32 };
+        let inv_det = if det.abs() > 1e-12 { 1.0 / det } else { 1.0 };
+
+        GpuRtInstance {
+            row0: [m[0], m[1], m[2], m[3]],
+            row1: [m[4], m[5], m[6], m[7]],
+            row2: [m[8], m[9], m[10], m[11]],
+            inv_t_row0: [c00 * inv_det, c01 * inv_det, c02 * inv_det, det_sign],
+            inv_t_row1: [
+                c10 * inv_det,
+                c11 * inv_det,
+                c12 * inv_det,
+                f32::from_bits(proto_tri_offset),
+            ],
+            inv_t_row2: [
+                c20 * inv_det,
+                c21 * inv_det,
+                c22 * inv_det,
+                f32::from_bits(self.material_id),
+            ],
+        }
+    }
+}
+
+/// GPU-packed instance transform + inverse-transpose normal matrix (`96` bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq)]
+pub struct GpuRtInstance {
+    pub row0: [f32; 4],
+    pub row1: [f32; 4],
+    pub row2: [f32; 4],
+    pub inv_t_row0: [f32; 4],
+    pub inv_t_row1: [f32; 4],
+    pub inv_t_row2: [f32; 4],
+}
+
 /// Triangle-mesh + material + texture atlas + BVH2 path-tracing scene builder.
 #[derive(Debug, Clone)]
 pub struct RtScene {
     pub materials: Vec<GpuRtMaterial>,
     pub triangles: Vec<GpuRtTriangle>,
+    pub prototypes: Vec<RtMeshPrototype>,
+    pub proto_triangles: Vec<GpuRtTriangle>,
+    pub instances: Vec<RtInstance>,
     pub bvh_nodes: Vec<GpuBvhNode>,
     pub lights: Vec<GpuRtAreaLight>,
     pub texture_atlas: GpuTextureAtlas,
     pub(crate) bvh_dirty: bool,
+    pub(crate) lights_dirty: bool,
 }
 
 impl Default for RtScene {
@@ -1270,10 +1373,53 @@ impl RtScene {
         Self {
             materials: Vec::new(),
             triangles: Vec::new(),
+            prototypes: Vec::new(),
+            proto_triangles: Vec::new(),
+            instances: Vec::new(),
             bvh_nodes: Vec::new(),
             lights: Vec::new(),
             texture_atlas: GpuTextureAtlas::new(),
             bvh_dirty: true,
+            lights_dirty: true,
+        }
+    }
+
+    /// Registers a reusable prototype mesh (in local coordinates) and returns its `prototype_id`.
+    pub fn add_prototype(&mut self, tris: &[GpuRtTriangle]) -> u32 {
+        let id = self.prototypes.len() as u32;
+        let tri_offset = self.proto_triangles.len() as u32;
+        self.proto_triangles.extend_from_slice(tris);
+        self.prototypes.push(RtMeshPrototype {
+            tri_offset,
+            tri_count: tris.len() as u32,
+        });
+        self.bvh_dirty = true;
+        self.lights_dirty = true;
+        id
+    }
+
+    /// Adds an instance referencing a previously registered prototype mesh.
+    pub fn add_instance(&mut self, inst: RtInstance) -> u32 {
+        let id = self.instances.len() as u32;
+        self.instances.push(inst);
+        self.triangles.clear();
+        self.bvh_dirty = true;
+        self.lights_dirty = true;
+        id
+    }
+
+    /// Total logical world-space triangles (accounting for instanced prototypes).
+    #[must_use]
+    pub fn logical_triangle_count(&self) -> usize {
+        if self.instances.is_empty() {
+            self.triangles.len()
+        } else {
+            self.instances
+                .iter()
+                .filter_map(|inst| self.prototypes.get(inst.prototype_id as usize))
+                .map(|p| p.tri_count as usize)
+                .sum::<usize>()
+                + self.triangles.len()
         }
     }
 
@@ -1281,6 +1427,7 @@ impl RtScene {
         let id = self.materials.len() as u32;
         self.materials.push(mat);
         self.bvh_dirty = true;
+        self.lights_dirty = true;
         id
     }
 
@@ -1414,6 +1561,7 @@ impl RtScene {
             _pad6: [0, 0],
         });
         self.bvh_dirty = true;
+        self.lights_dirty = true;
         idx
     }
 
@@ -1518,8 +1666,169 @@ impl RtScene {
         }
     }
 
-    /// Builds a flat depth-first binned-SAH BVH2 and extracts area lights for emissive triangles.
+    /// Extracts emissive area lights and sets `tri.light_id` without building a CPU BVH2.
+    pub fn ensure_lights_ready(&mut self) -> Result<(), GpuError> {
+        if self.materials.is_empty() || (self.triangles.is_empty() && self.instances.is_empty()) {
+            return Err(GpuError::InvalidInput(
+                "RtScene requires at least 1 material and 1 triangle or instance".to_owned(),
+            ));
+        }
+        if !self.lights_dirty {
+            return Ok(());
+        }
+        self.lights.clear();
+        if !self.instances.is_empty() {
+            for proto in &self.prototypes {
+                let start = proto.tri_offset as usize;
+                let end = start + (proto.tri_count as usize);
+                for tri in &mut self.proto_triangles[start..end] {
+                    tri.light_id = INVALID_ID;
+                }
+            }
+            for inst in &self.instances {
+                let Some(&proto) = self.prototypes.get(inst.prototype_id as usize) else {
+                    return Err(GpuError::InvalidInput(format!(
+                        "instance references out-of-bounds prototype_id {}",
+                        inst.prototype_id
+                    )));
+                };
+                let gpu_inst = inst.to_gpu(proto.tri_offset);
+                let start = proto.tri_offset as usize;
+                let end = start + (proto.tri_count as usize);
+                for tri in &mut self.proto_triangles[start..end] {
+                    let mat_id = if inst.material_id != INVALID_ID {
+                        inst.material_id
+                    } else {
+                        tri.material_id
+                    };
+                    let Some(&mat) = self.materials.get(mat_id as usize) else {
+                        return Err(GpuError::InvalidInput(format!(
+                            "prototype triangle references out-of-bounds material_id {mat_id}"
+                        )));
+                    };
+                    if mat.material_type == MAT_EMISSIVE {
+                        let p0 = xform_point_3x4(&inst.transform, tri.p0);
+                        let e1 = xform_dir_3x4(&inst.transform, tri.e1);
+                        let e2 = xform_dir_3x4(&inst.transform, tri.e2);
+                        let area = 0.5 * len3(cross3(e1, e2));
+                        if area > 1e-8 {
+                            let lid = self.lights.len() as u32;
+                            tri.light_id = lid;
+                            let _ = gpu_inst;
+                            self.lights.push(GpuRtAreaLight {
+                                p0,
+                                area,
+                                e1,
+                                tri_index: INVALID_ID,
+                                e2,
+                                _pad0: 0,
+                                emission: mat.emission,
+                                _pad1: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, tri) in self.triangles.iter_mut().enumerate() {
+            let Some(&mat) = self.materials.get(tri.material_id as usize) else {
+                return Err(GpuError::InvalidInput(format!(
+                    "triangle {idx} references out-of-bounds material_id {}",
+                    tri.material_id
+                )));
+            };
+            if mat.material_type == MAT_EMISSIVE {
+                let area = 0.5 * len3(cross3(tri.e1, tri.e2));
+                if area > 1e-8 {
+                    let lid = self.lights.len() as u32;
+                    tri.light_id = lid;
+                    self.lights.push(GpuRtAreaLight {
+                        p0: tri.p0,
+                        area,
+                        e1: tri.e1,
+                        tri_index: idx as u32,
+                        e2: tri.e2,
+                        _pad0: 0,
+                        emission: mat.emission,
+                        _pad1: 0,
+                    });
+                } else {
+                    tri.light_id = INVALID_ID;
+                }
+            } else {
+                tri.light_id = INVALID_ID;
+            }
+        }
+        self.lights_dirty = false;
+        Ok(())
+    }
+
+    /// Expands instanced prototypes into flat world-space `self.triangles` for `ComputeBvh`/`Cpu`.
+    pub fn materialize_world_triangles(&mut self) -> Result<(), GpuError> {
+        if self.instances.is_empty() || !self.triangles.is_empty() {
+            return Ok(());
+        }
+        let total: usize = self
+            .instances
+            .iter()
+            .filter_map(|i| self.prototypes.get(i.prototype_id as usize))
+            .map(|p| p.tri_count as usize)
+            .sum();
+        self.triangles.reserve(total);
+        for inst in &self.instances {
+            let Some(&proto) = self.prototypes.get(inst.prototype_id as usize) else {
+                return Err(GpuError::InvalidInput(format!(
+                    "instance references out-of-bounds prototype_id {}",
+                    inst.prototype_id
+                )));
+            };
+            let gpu_inst = inst.to_gpu(proto.tri_offset);
+            let n_m0 = [gpu_inst.inv_t_row0[0], gpu_inst.inv_t_row0[1], gpu_inst.inv_t_row0[2]];
+            let n_m1 = [gpu_inst.inv_t_row1[0], gpu_inst.inv_t_row1[1], gpu_inst.inv_t_row1[2]];
+            let n_m2 = [gpu_inst.inv_t_row2[0], gpu_inst.inv_t_row2[1], gpu_inst.inv_t_row2[2]];
+            let det_neg = gpu_inst.inv_t_row0[3] < 0.0;
+            let start = proto.tri_offset as usize;
+            let end = start + (proto.tri_count as usize);
+            for src in &self.proto_triangles[start..end] {
+                let mut t = *src;
+                let p0 = xform_point_3x4(&inst.transform, src.p0);
+                let mut e1 = xform_dir_3x4(&inst.transform, src.e1);
+                let mut e2 = xform_dir_3x4(&inst.transform, src.e2);
+                let n0 = normalize3(xform_mat3(n_m0, n_m1, n_m2, src.n0));
+                let mut n1 = normalize3(xform_mat3(n_m0, n_m1, n_m2, src.n1));
+                let mut n2 = normalize3(xform_mat3(n_m0, n_m1, n_m2, src.n2));
+                let t0 = normalize3(xform_dir_3x4(&inst.transform, src.t0));
+                let mut t1 = normalize3(xform_dir_3x4(&inst.transform, src.t1));
+                let mut t2 = normalize3(xform_dir_3x4(&inst.transform, src.t2));
+                if det_neg {
+                    std::mem::swap(&mut e1, &mut e2);
+                    std::mem::swap(&mut n1, &mut n2);
+                    std::mem::swap(&mut t1, &mut t2);
+                    std::mem::swap(&mut t.uv1, &mut t.uv2);
+                }
+                t.p0 = p0;
+                t.e1 = e1;
+                t.e2 = e2;
+                t.n0 = n0;
+                t.n1 = n1;
+                t.n2 = n2;
+                t.t0 = t0;
+                t.t1 = t1;
+                t.t2 = t2;
+                if inst.material_id != INVALID_ID {
+                    t.material_id = inst.material_id;
+                }
+                self.triangles.push(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a flat depth-first binned-SAH BVH2 and preserves canonical area-light ordering.
     pub fn build_bvh(&mut self) -> Result<(), GpuError> {
+        self.ensure_lights_ready()?;
+        let had_lights = !self.lights.is_empty();
+        self.materialize_world_triangles()?;
         if self.materials.is_empty() || self.triangles.is_empty() {
             return Err(GpuError::InvalidInput(
                 "RtScene requires at least 1 material and 1 triangle".to_owned(),
@@ -1558,36 +1867,25 @@ impl RtScene {
         build_bvh_recursive(&mut tri_info, 0, n_tris, &mut nodes);
 
         self.triangles.clear();
-        self.lights.clear();
-        for (i, item) in tri_info.into_iter().enumerate() {
-            let mut tri = item.tri;
-            let mat = self.materials[tri.material_id as usize];
-            if mat.material_type == MAT_EMISSIVE {
-                let area = 0.5 * len3(cross3(tri.e1, tri.e2));
-                if area > 1e-8 {
-                    let lid = self.lights.len() as u32;
-                    tri.light_id = lid;
-                    self.lights.push(GpuRtAreaLight {
-                        p0: tri.p0,
-                        area,
-                        e1: tri.e1,
-                        tri_index: i as u32,
-                        e2: tri.e2,
-                        _pad0: 0,
-                        emission: mat.emission,
-                        _pad1: 0,
-                    });
-                } else {
-                    tri.light_id = INVALID_ID;
+        if had_lights {
+            for (i, item) in tri_info.into_iter().enumerate() {
+                let tri = item.tri;
+                if tri.light_id != INVALID_ID {
+                    if let Some(light) = self.lights.get_mut(tri.light_id as usize) {
+                        light.tri_index = i as u32;
+                    }
                 }
-            } else {
-                tri.light_id = INVALID_ID;
+                self.triangles.push(tri);
             }
-            self.triangles.push(tri);
+        } else {
+            for item in tri_info {
+                self.triangles.push(item.tri);
+            }
         }
 
         self.bvh_nodes = nodes;
         self.bvh_dirty = false;
+        self.lights_dirty = false;
         Ok(())
     }
 
@@ -1839,6 +2137,29 @@ pub fn white_balance_rgb(temp_k: f32, tint: f32) -> [f32; 3] {
     } else {
         [1.0, 1.0, 1.0]
     }
+}
+
+#[inline]
+fn xform_point_3x4(m: &[f32; 12], p: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3],
+        m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7],
+        m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11],
+    ]
+}
+
+#[inline]
+fn xform_dir_3x4(m: &[f32; 12], d: [f32; 3]) -> [f32; 3] {
+    [
+        m[0] * d[0] + m[1] * d[1] + m[2] * d[2],
+        m[4] * d[0] + m[5] * d[1] + m[6] * d[2],
+        m[8] * d[0] + m[9] * d[1] + m[10] * d[2],
+    ]
+}
+
+#[inline]
+fn xform_mat3(r0: [f32; 3], r1: [f32; 3], r2: [f32; 3], v: [f32; 3]) -> [f32; 3] {
+    [dot3(r0, v), dot3(r1, v), dot3(r2, v)]
 }
 
 #[inline]

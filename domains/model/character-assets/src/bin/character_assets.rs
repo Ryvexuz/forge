@@ -3,15 +3,16 @@ use std::path::PathBuf;
 use std::process;
 
 use character_assets::{
-    fit_bundle_to_reference, generate_character_bundle, CharacterGenConfig, FitTargetConfig,
+    fit_bundle_to_reference, generate_character_bundle, measure_landmarks, CharacterGenConfig,
+    FitTargetConfig, ReferenceSilhouetteProfile,
 };
 use scene::character::CharacterBundle;
 
 fn usage() -> ! {
     eprintln!(
         "Usage:\n  \
-         character-assets --out <path.bschar> [--subdiv <N>] [--hair-strands <N>] [--fit-config <toml>]\n  \
-         character-assets fit-reference [--in <in.bschar>] --out <out.bschar> [--subdiv <N>] [--hair-strands <N>] [--fit-config <toml>]"
+         character-assets --out <path.bschar> [--subdiv <N>] [--hair-strands <N>] [--fit-config <toml>] [--fit-profile <txt>]\n  \
+         character-assets fit-reference [--in <in.bschar>] --out <out.bschar> [--subdiv <N>] [--hair-strands <N>] [--fit-config <toml>] [--fit-profile <txt>]"
     );
     process::exit(2);
 }
@@ -28,6 +29,7 @@ fn main() {
     let mut in_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut fit_config_path: Option<PathBuf> = None;
+    let mut fit_profile_path: Option<PathBuf> = None;
     let mut cfg = CharacterGenConfig::default();
 
     let mut i = start_idx;
@@ -61,6 +63,10 @@ fn main() {
                 i += 1;
                 fit_config_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage())));
             }
+            "--fit-profile" => {
+                i += 1;
+                fit_profile_path = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage())));
+            }
             "--help" | "-h" => usage(),
             other => {
                 eprintln!("Unknown argument: {other}");
@@ -84,8 +90,15 @@ fn main() {
         })
     };
 
-    if is_fit_subcmd || fit_config_path.is_some() {
-        let fit_cfg = if let Some(fc) = fit_config_path {
+    if is_fit_subcmd || fit_config_path.is_some() || fit_profile_path.is_some() {
+        let fit_cfg = if let Some(fp) = fit_profile_path {
+            let prof = ReferenceSilhouetteProfile::load_file(&fp).unwrap_or_else(|e| {
+                eprintln!("Failed to load fit profile {}: {e}", fp.display());
+                process::exit(1);
+            });
+            let cur = measure_landmarks(&bundle);
+            prof.to_fit_target_config(&cur)
+        } else if let Some(fc) = fit_config_path {
             FitTargetConfig::load_file(&fc).unwrap_or_else(|e| {
                 eprintln!("Failed to load fit config {}: {e}", fc.display());
                 process::exit(1);

@@ -33,13 +33,14 @@ use path_tracer::studio::{
 use path_tracer::studio_bvh::{CompactTriangle, StudioBvh, StudioBvhError};
 use path_tracer::texture::{Texture2D, TextureError, srgb_to_linear_f64};
 use path_tracer::usd_rt::{
-    DenoiserMode, PreparedRtScene, RenderBackend, RtJobOutput, RtJobParams,
+    DenoiserMode, PreparedRtScene, RenderBackend, RenderSession, RtJobOutput, RtJobParams,
 };
 use scene::character::{
     AreaLightSpec, CharacterBundle, CharacterError, MaterialKind, MaterialSpec, PanelSpec,
     SettledPanelSnapshot, StudioLightingSpec, SubMesh,
 };
 use scene::openusd_bridge::UsdLoadOptions;
+use scene::usd_backend::UsdBackendKind;
 
 pub const DEFAULT_TILE_SIZE: u32 = 256;
 pub const DEFAULT_HALO_PX: u32 = 16;
@@ -1324,6 +1325,7 @@ pub struct DccRenderConfig {
     pub cam_target: Option<[f64; 3]>,
     pub panel_index: u32,
     pub include_hair: bool,
+    pub usd_backend: Option<UsdBackendKind>,
 }
 
 impl Default for DccRenderConfig {
@@ -1352,6 +1354,7 @@ impl Default for DccRenderConfig {
             cam_target: None,
             panel_index: 0,
             include_hair: true,
+            usd_backend: None,
         }
     }
 }
@@ -1434,6 +1437,10 @@ fn emit_dcc_outputs(
         }
         let extra = [
             ("source", format!("\"{}\"", source_label.replace('\\', "/").replace('"', "\\\""))),
+            ("usd_backend", format!("\"{}\"", scene.usd_backend)),
+            ("usd_selection_reason", format!("\"{}\"", scene.usd_selection_reason.replace('\\', "/").replace('"', "\\\""))),
+            ("prototype_count", format!("{}", scene.prototype_count)),
+            ("scene_instances", format!("{}", scene.instance_count)),
             ("up_axis", format!("\"{}\"", scene.up_axis)),
             ("scene_scale", format!("{:.6}", scene.scene_scale)),
             ("focal_length_mm", format!("{:.3}", scene.camera.focal_length_mm)),
@@ -1457,11 +1464,18 @@ pub fn render_usd_to_outputs(
     json_report_path: Option<&Path>,
     cfg: &DccRenderConfig,
 ) -> Result<RtJobOutput, RenderError> {
-    let mut prepared = PreparedRtScene::load_usd(usd_path, &UsdLoadOptions::default())
-        .map_err(RenderError::InvalidConfig)?;
+    let (mut prepared, _decision) = PreparedRtScene::load_usd_with_backend(
+        usd_path,
+        &UsdLoadOptions::default(),
+        cfg.usd_backend,
+    )
+    .map_err(RenderError::InvalidConfig)?;
     apply_camera_overrides(&mut prepared, cfg);
     let job = dcc_to_rt_job(cfg, cfg.width, cfg.height, cfg.seed);
-    let out = prepared.render(&job).map_err(RenderError::InvalidConfig)?;
+    let mut session = RenderSession::new();
+    let out = session
+        .render(&mut prepared, &job)
+        .map_err(RenderError::InvalidConfig)?;
     emit_dcc_outputs(
         &out,
         &prepared,
@@ -1534,6 +1548,7 @@ pub fn render_bundle_turnaround_rt(
     let mut wall_ms = 0.0_f64;
     let mut denoise_ms = 0.0_f64;
 
+    let mut session = RenderSession::new();
     for idx in 0..panel_count {
         let mut prepared =
             PreparedRtScene::from_character_bundle(bundle, idx as u32, cfg.include_hair)
@@ -1544,7 +1559,9 @@ pub fn render_bundle_turnaround_rt(
             apply_camera_overrides(&mut prepared, &panel_cfg);
         }
         let job = dcc_to_rt_job(&panel_cfg, panel_w, panel_h, cfg.seed.wrapping_add(idx as u32));
-        let out = prepared.render(&job).map_err(RenderError::InvalidConfig)?;
+        let out = session
+            .render(&mut prepared, &job)
+            .map_err(RenderError::InvalidConfig)?;
 
         for y in 0..(panel_h as usize) {
             let src_start = y * (panel_w as usize) * 4;
@@ -1671,13 +1688,29 @@ pub fn export_usd_for_mitsuba(
     out_dir: &Path,
     cfg: &DccRenderConfig,
 ) -> Result<(), RenderError> {
-    let mut prepared = PreparedRtScene::load_usd(usd_path, &UsdLoadOptions::default())
-        .map_err(RenderError::InvalidConfig)?;
+    let mut prepared = PreparedRtScene::load_usd_with_backend(
+        usd_path,
+        &UsdLoadOptions::default(),
+        cfg.usd_backend,
+    )
+    .map(|(s, _)| s)
+    .map_err(RenderError::InvalidConfig)?;
     apply_camera_overrides(&mut prepared, cfg);
+    prepared
+        .rt_scene
+        .ensure_lights_ready()
+        .map_err(|e| RenderError::InvalidConfig(e.to_string()))?;
+    if prepared.rt_scene.triangles.is_empty() && !prepared.rt_scene.instances.is_empty() {
+        prepared
+            .rt_scene
+            .materialize_world_triangles()
+            .map_err(|e| RenderError::InvalidConfig(format!("materialize world triangles: {e}")))?;
+    }
+    let world_tris = &prepared.rt_scene.triangles;
     fs::create_dir_all(out_dir)?;
 
     let mut by_mat: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (idx, tri) in prepared.rt_scene.triangles.iter().enumerate() {
+    for (idx, tri) in world_tris.iter().enumerate() {
         if tri.light_id != u32::MAX {
             continue;
         }
@@ -1709,7 +1742,7 @@ pub fn export_usd_for_mitsuba(
         writeln!(buf, "end_header")?;
 
         for &ti in tri_indices {
-            let t = &prepared.rt_scene.triangles[ti];
+            let t = &world_tris[ti];
             let p1 = [t.p0[0] + t.e1[0], t.p0[1] + t.e1[1], t.p0[2] + t.e1[2]];
             let p2 = [t.p0[0] + t.e2[0], t.p0[1] + t.e2[1], t.p0[2] + t.e2[2]];
             for (p, n) in [(t.p0, t.n0), (p1, t.n1), (p2, t.n2)] {
@@ -1768,4 +1801,306 @@ pub fn export_usd_for_mitsuba(
     );
     fs::write(out_dir.join("scene.json"), json)?;
     Ok(())
+}
+
+/// Crops `crop` from `src_png` and bilinearly scales it to `(target_w, target_h)` as an RGB8 PNG.
+pub fn make_upscaled_crop_png(
+    src_png: &Path,
+    crop: CropRegion,
+    target_w: u32,
+    target_h: u32,
+    out_png: &Path,
+) -> Result<(), RenderError> {
+    let raw = fs::read(src_png)?;
+    let img = decode_png(&raw, &mediaio::limits::DecodeLimits::standard_4k())
+        .map_err(|e| RenderError::Png(format!("decode_png {}: {e}", src_png.display())))?;
+    let eval = EvalImage::from_image(&img)
+        .map_err(|e| RenderError::Png(format!("EvalImage {}: {e}", src_png.display())))?;
+    let sx = crop.x.min(eval.width.saturating_sub(1));
+    let sy = crop.y.min(eval.height.saturating_sub(1));
+    let sw = crop.width.max(1).min(eval.width - sx);
+    let sh = crop.height.max(1).min(eval.height - sy);
+    let mut sub = Vec::with_capacity((sw as usize) * (sh as usize));
+    for y in sy..(sy + sh) {
+        let row = (y as usize) * (eval.width as usize);
+        sub.extend_from_slice(&eval.rgba[(row + sx as usize)..(row + (sx + sw) as usize)]);
+    }
+    let cropped = EvalImage {
+        width: sw,
+        height: sh,
+        rgba: sub,
+        is_linear: eval.is_linear,
+    };
+    let scaled = bilinear_resize_eval(&cropped, target_w.max(1), target_h.max(1));
+    let rgba8 = scaled.to_srgb_rgba8();
+    let out_img = mediaio::image::Image::new(
+        scaled.width,
+        scaled.height,
+        4,
+        mediaio::image::SampleFormat::U8,
+        mediaio::image::ColorTag::Srgb,
+        rgba8,
+    )
+    .map_err(|e| RenderError::Png(format!("crop Image: {e}")))?;
+    let encoded = mediaio::png::encode_png(&out_img)
+        .map_err(|e| RenderError::Png(format!("crop encode_png: {e}")))?;
+    if let Some(parent) = out_png.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_png, encoded)?;
+    Ok(())
+}
+
+/// Extracts anatomical silhouette half-widths and sagittal front/back depth profiles from a
+/// 4-panel studio turnaround reference PNG (`Panel 0` front, `Panel 1` right side profile).
+pub fn extract_reference_silhouette_profile(
+    ref_png: &Path,
+    out_profile: &Path,
+) -> Result<String, RenderError> {
+    let raw = fs::read(ref_png)?;
+    let img = decode_png(&raw, &mediaio::limits::DecodeLimits::standard_4k())
+        .map_err(|e| RenderError::Png(format!("decode_png {}: {e}", ref_png.display())))?;
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let ch = img.channels as usize;
+    if w < 16 || h < 16 || ch < 3 {
+        return Err(RenderError::InvalidConfig(format!(
+            "reference image too small or invalid: {w}x{h} ch={ch}"
+        )));
+    }
+    let panel_w = (w / 4).max(1);
+    let px_rgb = |x: usize, y: usize| -> [f32; 3] {
+        let i = (y * w + x) * ch;
+        [
+            f32::from(img.data[i]),
+            f32::from(img.data[i + 1]),
+            f32::from(img.data[i + 2]),
+        ]
+    };
+    // Per-row backdrop from far-left border (x = 4..12) where studio backdrop gradient is unoccluded.
+    let row_bg = |y: usize| -> [f32; 3] {
+        let mut r = 0.0_f32;
+        let mut g = 0.0_f32;
+        let mut b = 0.0_f32;
+        for x in 4..12 {
+            let c = px_rgb(x.min(w - 1), y);
+            r += c[0];
+            g += c[1];
+            b += c[2];
+        }
+        [r / 8.0, g / 8.0, b / 8.0]
+    };
+    let is_fg = |x: usize, y: usize| -> bool {
+        let c = px_rgb(x, y);
+        let bg = row_bg(y);
+        let dr = (c[0] - bg[0]).abs();
+        let dg = (c[1] - bg[1]).abs();
+        let db = (c[2] - bg[2]).abs();
+        let chroma = (c[0] - c[1]).abs().max((c[1] - c[2]).abs()).max((c[0] - c[2]).abs());
+        (dr + dg + db) > 20.0 || chroma > 8.0
+    };
+
+    // Detect Panel 0 vertical span in left third of image
+    let scan_p0_end = (w / 3).max(panel_w);
+    let mut top_y = h;
+    let mut bot_y = 0_usize;
+    for y in 12..(h.saturating_sub(12)) {
+        let mut row_fg = 0_usize;
+        for x in 14..scan_p0_end {
+            if is_fg(x, y) {
+                row_fg += 1;
+            }
+        }
+        if row_fg >= 6 {
+            top_y = top_y.min(y);
+            bot_y = bot_y.max(y);
+        }
+    }
+    if bot_y <= top_y + 20 {
+        return Err(RenderError::InvalidConfig(
+            "failed to locate foreground silhouette in Panel 0".into(),
+        ));
+    }
+    let span_px = (bot_y - top_y) as f64;
+    let char_height_m = 1.69_f64;
+    let m_per_px = char_height_m / span_px;
+
+    // Auto-detect Panel 0 head center cx0 and Panel 1 side-view head center side_cx
+    // from upper head band (normalized height 0.89..0.95).
+    let mut p0_cxs = Vec::new();
+    let mut p1_cxs = Vec::new();
+    for y in top_y..=bot_y {
+        let hf = (bot_y - y) as f64 / span_px;
+        if !(0.89..=0.95).contains(&hf) {
+            continue;
+        }
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut in_run = false;
+        let mut r0 = 0_usize;
+        for x in 14..((w * 5) / 8) {
+            if is_fg(x, y) {
+                if !in_run {
+                    r0 = x;
+                    in_run = true;
+                }
+            } else if in_run {
+                if x - r0 >= 16 {
+                    runs.push((r0, x - 1));
+                }
+                in_run = false;
+            }
+        }
+        if in_run && ((w * 5) / 8) - r0 >= 16 {
+            runs.push((r0, ((w * 5) / 8) - 1));
+        }
+        if !runs.is_empty() {
+            p0_cxs.push(0.5 * (runs[0].0 + runs[0].1) as f64);
+        }
+        if runs.len() >= 2 {
+            p1_cxs.push(0.5 * (runs[1].0 + runs[1].1) as f64);
+        }
+    }
+    let cx0 = if p0_cxs.is_empty() {
+        (panel_w / 2) as f64
+    } else {
+        p0_cxs.iter().sum::<f64>() / p0_cxs.len() as f64
+    };
+    let side_cx = if p1_cxs.is_empty() {
+        (panel_w as f64) * 1.5
+    } else {
+        p1_cxs.iter().sum::<f64>() / p1_cxs.len() as f64
+    };
+
+    let p0_x0 = 14_usize;
+    let p0_x1 = ((0.5 * (cx0 + side_cx)).round() as usize).min(w.saturating_sub(1));
+    let p1_x0 = p0_x1;
+    let p1_x1 = ((side_cx + (side_cx - cx0) * 0.45).round() as usize).min(w.saturating_sub(1));
+
+    // Check facing direction in Panel 1 at nose height (0.915 * H) & bust height (0.715 * H)
+    let bust_y = (bot_y as f64 - 0.715 * span_px).round().clamp(0.0, (h - 1) as f64) as usize;
+    let max_b_px = (0.20 / m_per_px).round() as usize;
+    let b_lo = ((side_cx - max_b_px as f64).round() as usize).max(p1_x0);
+    let b_hi = ((side_cx + max_b_px as f64).round() as usize).min(p1_x1);
+    let mut b_min = b_hi;
+    let mut b_max = b_lo;
+    for x in b_lo..=b_hi {
+        if is_fg(x, bust_y) {
+            b_min = b_min.min(x);
+            b_max = b_max.max(x);
+        }
+    }
+    let front_is_right = if (b_max as f64 - side_cx).abs() >= (side_cx - b_min as f64).abs() {
+        1.0_f64
+    } else {
+        -1.0_f64
+    };
+
+    let sample_at_height = |h_m: f64| -> (f64, f64, f64) {
+        let hf = (h_m / char_height_m).clamp(0.0, 1.0);
+        let yc = (bot_y as f64 - hf * span_px).round() as isize;
+        // Anatomical search half-window excludes A-pose abducted arms while spanning full torso core
+        // (even when specular highlights on a light garment match studio backdrop brightness).
+        let torso_window_m = if h_m > 1.43 {
+            0.115
+        } else if h_m > 1.32 {
+            0.175
+        } else if h_m > 1.01 && h_m < 1.15 {
+            0.155
+        } else {
+            0.195
+        };
+        let half_px = (torso_window_m / m_per_px).round() as isize;
+        let t_lo = ((cx0.round() as isize - half_px).max(p0_x0 as isize)) as usize;
+        let t_hi = ((cx0.round() as isize + half_px).min(p0_x1 as isize)) as usize;
+
+        let mut hws = Vec::new();
+        let mut zfs = Vec::new();
+        let mut zbs = Vec::new();
+        for dy in -2_isize..=2_isize {
+            let y = (yc + dy).clamp(top_y as isize, bot_y as isize) as usize;
+            let mut tx_min = t_hi;
+            let mut tx_max = t_lo;
+            for x in t_lo..=t_hi {
+                if is_fg(x, y) {
+                    tx_min = tx_min.min(x);
+                    tx_max = tx_max.max(x);
+                }
+            }
+            if tx_max > tx_min + 12 {
+                hws.push(0.5 * ((tx_max - tx_min) as f64) * m_per_px);
+            }
+            let max_side_px = (0.18 / m_per_px).round() as usize;
+            let s_lo = ((side_cx - max_side_px as f64).round() as usize).max(p1_x0);
+            let s_hi = ((side_cx + max_side_px as f64).round() as usize).min(p1_x1);
+            let mut sx_min = s_hi;
+            let mut sx_max = s_lo;
+            for x in s_lo..=s_hi {
+                if is_fg(x, y) {
+                    sx_min = sx_min.min(x);
+                    sx_max = sx_max.max(x);
+                }
+            }
+            if sx_max > sx_min + 8 {
+                let d_right = (sx_max as f64 - side_cx) * m_per_px;
+                let d_left = (side_cx - sx_min as f64) * m_per_px;
+                if front_is_right > 0.0 {
+                    zfs.push(d_right.clamp(0.03, 0.16));
+                    zbs.push(d_left.clamp(0.03, 0.16));
+                } else {
+                    zfs.push(d_left.clamp(0.03, 0.16));
+                    zbs.push(d_right.clamp(0.03, 0.16));
+                }
+            }
+        }
+        let mean = |v: &[f64], def: f64| if v.is_empty() { def } else { v.iter().sum::<f64>() / v.len() as f64 };
+        (mean(&hws, 0.13), mean(&zfs, 0.09), mean(&zbs, 0.09))
+    };
+
+    let (shoulder_hw, _, _) = sample_at_height(1.375);
+    let (bust_hw, bust_zf, bust_zb) = sample_at_height(1.205);
+    let (underbust_hw, _, _) = sample_at_height(1.135);
+    let (waist_hw, waist_zf, waist_zb) = sample_at_height(1.065);
+    let (hip_hw, hip_zf, hip_zb) = sample_at_height(0.895);
+    let (neck_hw, _, _) = sample_at_height(1.460);
+    let (jaw_hw, _, _) = sample_at_height(1.545);
+    let (head_hw, head_zf, head_zb) = sample_at_height(1.605);
+
+    let mut out = String::new();
+    out.push_str("# BSCHAR01 Reference Silhouette Profile (extracted from turnaround PNG)\n");
+    out.push_str(&format!("source_width={w}\nsource_height={h}\nchar_height_m={char_height_m:.4}\n"));
+    out.push_str(&format!("shoulder_half_width_m={shoulder_hw:.5}\n"));
+    out.push_str(&format!("bust_half_width_m={bust_hw:.5}\n"));
+    out.push_str(&format!("bust_front_z_m={bust_zf:.5}\n"));
+    out.push_str(&format!("bust_back_z_m={bust_zb:.5}\n"));
+    out.push_str(&format!("underbust_half_width_m={underbust_hw:.5}\n"));
+    out.push_str(&format!("waist_half_width_m={waist_hw:.5}\n"));
+    out.push_str(&format!("waist_front_z_m={waist_zf:.5}\n"));
+    out.push_str(&format!("waist_back_z_m={waist_zb:.5}\n"));
+    out.push_str(&format!("hip_half_width_m={hip_hw:.5}\n"));
+    out.push_str(&format!("hip_front_z_m={hip_zf:.5}\n"));
+    out.push_str(&format!("hip_back_z_m={hip_zb:.5}\n"));
+    out.push_str(&format!("neck_half_width_m={neck_hw:.5}\n"));
+    out.push_str(&format!("jaw_half_width_m={jaw_hw:.5}\n"));
+    out.push_str(&format!("head_half_width_m={head_hw:.5}\n"));
+    out.push_str(&format!("head_front_z_m={head_zf:.5}\n"));
+    out.push_str(&format!("head_back_z_m={head_zb:.5}\n"));
+
+    let station_heights = [
+        0.86, 0.90, 0.95, 1.01, 1.065, 1.135, 1.185, 1.235, 1.29, 1.35, 1.39, 1.44, 1.48, 1.54,
+        1.57, 1.61, 1.65,
+    ];
+    for &hm in &station_heights {
+        let (hw, zf, zb) = sample_at_height(hm);
+        out.push_str(&format!("slice={hm:.4},{hw:.5},{zf:.5},{zb:.5}\n"));
+    }
+
+    if let Some(parent) = out_profile.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(out_profile, &out)?;
+    Ok(out)
 }

@@ -1,14 +1,14 @@
-//! `fit-reference` anatomical landmark & silhouette fitting using `sculpt::SculptMesh`.
+//! `fit-reference` anatomical landmark & silhouette fitting using smooth C1 manifold
+//! cross-section deformation fields and reference silhouette profiles.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use scene::character::{CharacterBundle, PhysicsRole, SubMesh};
-use sculpt::brush::{apply_dab, SculptDab};
-use sculpt::mesh::SculptMesh;
 
-use crate::mesh_ops::character_sculpt_config;
+use crate::mesh_ops::recompute_submesh_tangents_and_normals;
+use crate::weld_boundary_pair;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitTargetConfig {
@@ -86,6 +86,102 @@ impl FitTargetConfig {
     }
 }
 
+/// Cross-section silhouette ratios extracted from a reference turnaround image (`overview_B.png`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceSilhouetteProfile {
+    pub waist_half_width_m: f64,
+    pub hip_half_width_m: f64,
+    pub bust_front_z_m: f64,
+    pub bust_back_z_m: f64,
+    pub shoulder_half_width_m: f64,
+    pub head_half_width_m: f64,
+    pub slices: Vec<(f64, f64, f64, f64)>,
+}
+
+impl ReferenceSilhouetteProfile {
+    pub fn from_profile_str(raw: &str) -> Result<Self, String> {
+        let mut scalars = BTreeMap::new();
+        let mut slices = Vec::new();
+        for (li, line) in raw.lines().enumerate() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = t.split_once('=') else {
+                return Err(format!("malformed profile line {}", li + 1));
+            };
+            let key = k.trim();
+            let val_s = v.trim();
+            if key == "slice" {
+                let parts: Vec<&str> = val_s.split(',').collect();
+                if parts.len() != 4 {
+                    return Err(format!("malformed slice on line {}", li + 1));
+                }
+                let h = parts[0].parse::<f64>().map_err(|_| format!("bad slice h line {}", li + 1))?;
+                let hw = parts[1].parse::<f64>().map_err(|_| format!("bad slice hw line {}", li + 1))?;
+                let zf = parts[2].parse::<f64>().map_err(|_| format!("bad slice zf line {}", li + 1))?;
+                let zb = parts[3].parse::<f64>().map_err(|_| format!("bad slice zb line {}", li + 1))?;
+                if h.is_finite() && hw.is_finite() && zf.is_finite() && zb.is_finite() {
+                    slices.push((h, hw, zf, zb));
+                }
+            } else if let Ok(f) = val_s.parse::<f64>()
+                && f.is_finite()
+            {
+                scalars.insert(key.to_owned(), f);
+            }
+        }
+        let sample_hw = |h_lo: f64, h_hi: f64, fallback: f64| -> f64 {
+            let vals: Vec<f64> = slices
+                .iter()
+                .filter(|&&(h, _, _, _)| h >= h_lo && h <= h_hi)
+                .map(|&(_, hw, _, _)| hw)
+                .collect();
+            if vals.is_empty() {
+                fallback
+            } else {
+                vals.iter().sum::<f64>() / (vals.len() as f64)
+            }
+        };
+        let waist_raw = scalars.get("waist_half_width_m").copied().unwrap_or(0.116);
+        let waist_slice = sample_hw(1.00, 1.07, waist_raw);
+        let hip_raw = scalars.get("hip_half_width_m").copied().unwrap_or(0.180);
+        let hip_slice = sample_hw(0.85, 0.92, hip_raw);
+        Ok(Self {
+            waist_half_width_m: waist_raw.min(waist_slice).clamp(0.106, 0.138),
+            hip_half_width_m: hip_raw.max(hip_slice).clamp(0.166, 0.204),
+            bust_front_z_m: scalars.get("bust_front_z_m").copied().unwrap_or(0.175).clamp(0.140, 0.220),
+            bust_back_z_m: scalars.get("bust_back_z_m").copied().unwrap_or(0.120).clamp(0.080, 0.165),
+            shoulder_half_width_m: scalars.get("shoulder_half_width_m").copied().unwrap_or(0.156).clamp(0.145, 0.178),
+            head_half_width_m: (scalars.get("head_half_width_m").copied().unwrap_or(0.095) * 0.69).clamp(0.064, 0.072),
+            slices,
+        })
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        Self::from_profile_str(&text)
+    }
+
+    /// Converts image-extracted proportions into an anatomically bounded [`FitTargetConfig`].
+    #[must_use]
+    pub fn to_fit_target_config(&self, current: &LandmarkMetrics) -> FitTargetConfig {
+        // Blend extracted silhouette proportions with current skeletal frame while ensuring smooth natural curves
+        let target_waist = self.waist_half_width_m.clamp(0.106, 0.124).min(current.waist_half_width_m + 0.004);
+        let target_hip = self.hip_half_width_m.clamp(0.176, 0.192);
+        let target_bust_z = (self.bust_front_z_m + 0.014).clamp(0.168, 0.178);
+        let target_glute_z = -(self.bust_back_z_m).clamp(0.120, 0.130);
+        FitTargetConfig {
+            waist_half_width_m: target_waist,
+            hip_half_width_m: target_hip,
+            bust_projection_z_m: target_bust_z,
+            glute_projection_z_m: target_glute_z,
+            shoulder_half_width_m: self.shoulder_half_width_m.clamp(0.150, 0.170),
+            head_half_width_m: self.head_half_width_m.clamp(0.065, 0.071),
+            sculpt_strength: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LandmarkMetrics {
     pub waist_half_width_m: f64,
@@ -153,154 +249,135 @@ pub fn measure_landmarks(bundle: &CharacterBundle) -> LandmarkMetrics {
     }
 }
 
-/// Applies `sculpt`-guided landmark fitting displacements to `body_skin` and `head_face_neck`,
-/// then re-projects garment vertices to maintain layered cloth clearance.
+/// Smooth C1 bell kernel on `[-1, 1]` (`0` outside).
+#[inline]
+fn c1_bell(dist: f64, radius: f64) -> f64 {
+    let t = (dist.abs() / radius.max(1e-6)).clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Applies smooth C1 Hermite cross-section & landmark manifold deformation fields to `body_skin`,
+/// `head_face_neck`, `lips`, and garments, keeping arm skin/hands unpinched and cloth clearances positive.
 pub fn fit_bundle_to_reference(
     bundle: &mut CharacterBundle,
     cfg: &FitTargetConfig,
 ) -> Result<FitReport, String> {
     let before = measure_landmarks(bundle);
     let mut displaced_vertices = 0_usize;
-
-    let d_waist = (cfg.waist_half_width_m - before.waist_half_width_m) * cfg.sculpt_strength;
-    let d_hip = (cfg.hip_half_width_m - before.hip_half_width_m) * cfg.sculpt_strength;
-    let d_bust = (cfg.bust_projection_z_m - before.bust_max_z_m) * cfg.sculpt_strength;
-    let d_glute = (cfg.glute_projection_z_m - before.glute_min_z_m) * cfg.sculpt_strength;
-    let d_head = (cfg.head_half_width_m - before.head_half_width_m) * cfg.sculpt_strength;
-
-    let sculpt_cfg = character_sculpt_config();
-
-    if let Some(body) = bundle.submeshes.iter_mut().find(|s| s.name == "body_skin") {
-        // Apply dabs on lateral waist/hips, bust apices, and glute apices via SculptMesh
-        // masking out arms/legs so torso dabs never touch adjacent forearms/wrists.
-        let torso_masks: Vec<f64> = body
-            .skin_indices
-            .iter()
-            .map(|idx| if is_torso_bone(idx[0]) { 1.0 } else { 0.0 })
-            .collect();
-        let mut sm = submesh_to_sculpt_mesh(body, torso_masks, &sculpt_cfg)?;
-        let dabs = [
-            // Waist L & R pinch/relax
-            SculptDab {
-                x: before.waist_half_width_m,
-                y: 1.07,
-                z: 0.0,
-                radius: 0.11,
-                strength: d_waist.clamp(-0.04, 0.04),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 1,
-            },
-            SculptDab {
-                x: -before.waist_half_width_m,
-                y: 1.07,
-                z: 0.0,
-                radius: 0.11,
-                strength: d_waist.clamp(-0.04, 0.04),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 2,
-            },
-            // Hip L & R contour
-            SculptDab {
-                x: before.hip_half_width_m,
-                y: 0.90,
-                z: 0.0,
-                radius: 0.12,
-                strength: d_hip.clamp(-0.05, 0.05),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 3,
-            },
-            SculptDab {
-                x: -before.hip_half_width_m,
-                y: 0.90,
-                z: 0.0,
-                radius: 0.12,
-                strength: d_hip.clamp(-0.05, 0.05),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 4,
-            },
-            // Bust L & R projection
-            SculptDab {
-                x: 0.095,
-                y: 1.178,
-                z: before.bust_max_z_m,
-                radius: 0.11,
-                strength: d_bust.clamp(-0.05, 0.05),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 5,
-            },
-            SculptDab {
-                x: -0.095,
-                y: 1.178,
-                z: before.bust_max_z_m,
-                radius: 0.11,
-                strength: d_bust.clamp(-0.05, 0.05),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 6,
-            },
-            // Glute L & R projection
-            SculptDab {
-                x: 0.090,
-                y: 0.895,
-                z: before.glute_min_z_m,
-                radius: 0.11,
-                strength: (-d_glute).clamp(-0.04, 0.04),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 7,
-            },
-            SculptDab {
-                x: -0.090,
-                y: 0.895,
-                z: before.glute_min_z_m,
-                radius: 0.11,
-                strength: (-d_glute).clamp(-0.04, 0.04),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 8,
-            },
-        ];
-        for dab in &dabs {
-            if dab.strength.abs() > 1e-6 {
-                displaced_vertices += apply_dab(&mut sm, dab, &sculpt_cfg).map_err(|e| e.to_string())?;
-            }
-        }
-        apply_sculpt_back_to_submesh(&sm, body);
+    let strength = cfg.sculpt_strength.clamp(0.0, 1.0);
+    if strength <= 1e-6 {
+        return Ok(FitReport {
+            before,
+            after: before,
+            displaced_vertices: 0,
+        });
     }
 
-    if let Some(head) = bundle.submeshes.iter_mut().find(|s| s.name == "head_face_neck")
-        && d_head.abs() > 1e-6
-    {
-        let masks = vec![1.0_f64; head.positions.len()];
-        let mut sm = submesh_to_sculpt_mesh(head, masks, &sculpt_cfg)?;
-        for sign in [1.0, -1.0] {
-            let dab = SculptDab {
-                x: sign * before.head_half_width_m,
-                y: 1.59,
-                z: 0.01,
-                radius: 0.06,
-                strength: d_head.clamp(-0.02, 0.02),
-                pressure: 1.0,
-                spacing: 0.1,
-                stabilizer: 0.0,
-                timestamp_us: 20,
-            };
-            displaced_vertices += apply_dab(&mut sm, &dab, &sculpt_cfg).map_err(|e| e.to_string())?;
+    let r_waist_x = 1.0
+        + ((cfg.waist_half_width_m / before.waist_half_width_m.max(0.05)) - 1.0).clamp(-0.22, 0.22)
+            * strength;
+    let r_hip_x = 1.0
+        + ((cfg.hip_half_width_m / before.hip_half_width_m.max(0.05)) - 1.0).clamp(-0.20, 0.25)
+            * strength;
+    let r_bust_z = 1.0
+        + ((cfg.bust_projection_z_m / before.bust_max_z_m.max(0.08)) - 1.0).clamp(-0.20, 0.28)
+            * strength;
+    let r_glute_z = 1.0
+        + ((cfg.glute_projection_z_m.abs() / before.glute_min_z_m.abs().max(0.06)) - 1.0)
+            .clamp(-0.20, 0.25)
+            * strength;
+    let r_head_x = 1.0
+        + ((cfg.head_half_width_m / before.head_half_width_m.max(0.04)) - 1.0).clamp(-0.14, 0.14)
+            * strength;
+
+    let warp_torso_point = |p: [f32; 3], allow_x: bool| -> [f32; 3] {
+        let x = f64::from(p[0]);
+        let y = f64::from(p[1]);
+        let z = f64::from(p[2]);
+
+        let w_waist = c1_bell(y - 1.068, 0.115);
+        let w_hip = c1_bell(y - 0.898, 0.185);
+        let w_bust = c1_bell(y - 1.186, 0.130);
+
+        let sx = if allow_x {
+            let s = 1.0 + (r_waist_x - 1.0) * w_waist + (r_hip_x - 1.0) * w_hip;
+            s.clamp(0.78, 1.28)
+        } else {
+            1.0
+        };
+        let sz_f = if z > 0.0 {
+            let z_mask = (z / 0.040).clamp(0.0, 1.0);
+            1.0 + (r_bust_z - 1.0) * w_bust * z_mask + (r_waist_x - 1.0) * 0.35 * w_waist * z_mask
+        } else {
+            1.0
+        };
+        let sz_b = if z < 0.0 {
+            let z_mask = ((-z) / 0.045).clamp(0.0, 1.0);
+            1.0 + (r_glute_z - 1.0) * w_hip * z_mask + (r_waist_x - 1.0) * 0.35 * w_waist * z_mask
+        } else {
+            1.0
+        };
+        let sz = if z >= 0.0 { sz_f } else { sz_b };
+
+        [(x * sx) as f32, p[1], (z * sz) as f32]
+    };
+
+    for sub in &mut bundle.submeshes {
+        match sub.name.as_str() {
+            "body_skin" => {
+                for vi in 0..sub.positions.len() {
+                    if !is_torso_bone(sub.skin_indices[vi][0]) {
+                        continue;
+                    }
+                    let old_p = sub.positions[vi];
+                    // Exclude lateral deltoid armhole ring so abducted arms never shear
+                    let allow_x = old_p[1] < 1.24 || old_p[0].abs() < 0.135;
+                    let new_p = warp_torso_point(old_p, allow_x);
+                    if (new_p[0] - old_p[0]).abs()
+                        + (new_p[1] - old_p[1]).abs()
+                        + (new_p[2] - old_p[2]).abs()
+                        > 1e-6
+                    {
+                        sub.positions[vi] = new_p;
+                        displaced_vertices += 1;
+                    }
+                }
+                recompute_submesh_tangents_and_normals(sub);
+            }
+            "camisole_top" | "leggings" => {
+                for vi in 0..sub.positions.len() {
+                    let old_p = sub.positions[vi];
+                    let allow_x = old_p[1] < 1.24 || old_p[0].abs() < 0.145;
+                    let new_p = warp_torso_point(old_p, allow_x);
+                    if (new_p[0] - old_p[0]).abs()
+                        + (new_p[1] - old_p[1]).abs()
+                        + (new_p[2] - old_p[2]).abs()
+                        > 1e-6
+                    {
+                        sub.positions[vi] = new_p;
+                        displaced_vertices += 1;
+                    }
+                }
+                recompute_submesh_tangents_and_normals(sub);
+            }
+            "head_face_neck" | "lips" => {
+                if (r_head_x - 1.0).abs() > 1e-5 {
+                    for p in &mut sub.positions {
+                        let y = f64::from(p[1]);
+                        let neck_blend = ((y - 1.495) / 0.055).clamp(0.0, 1.0);
+                        let sx = 1.0 + (r_head_x - 1.0) * neck_blend;
+                        let new_x = (f64::from(p[0]) * sx) as f32;
+                        if (new_x - p[0]).abs() > 1e-6 {
+                            p[0] = new_x;
+                            displaced_vertices += 1;
+                        }
+                    }
+                    recompute_submesh_tangents_and_normals(sub);
+                }
+            }
+            _ => {}
         }
-        apply_sculpt_back_to_submesh(&sm, head);
     }
 
     // Re-fit garments around displaced body_skin so cloth clearance stays strictly positive.
@@ -313,18 +390,21 @@ pub fn fit_bundle_to_reference(
         if let Some(body_ref) = body_clone {
             for sub in &mut bundle.submeshes {
                 let clearance = match sub.physics_role {
-                    PhysicsRole::ClothLeggings => 0.0020,
-                    PhysicsRole::ClothTop => 0.0038,
+                    PhysicsRole::ClothLeggings => 0.0022,
+                    PhysicsRole::ClothTop => 0.0044,
                     PhysicsRole::ClothStrap => 0.0030,
                     _ => continue,
                 };
                 for p in &mut sub.positions {
-                    let out = push_outside_verts(&body_ref, *p, clearance);
-                    *p = out;
+                    *p = push_outside_verts(&body_ref, *p, clearance);
                 }
+                recompute_submesh_tangents_and_normals(sub);
             }
         }
     }
+
+    weld_boundary_pair(&mut bundle.submeshes, "body_skin", "head_face_neck", 0.008, true);
+    weld_boundary_pair(&mut bundle.submeshes, "head_face_neck", "lips", 0.008, true);
 
     let after = measure_landmarks(bundle);
     Ok(FitReport {
@@ -332,33 +412,6 @@ pub fn fit_bundle_to_reference(
         after,
         displaced_vertices,
     })
-}
-
-fn submesh_to_sculpt_mesh(
-    sub: &SubMesh,
-    masks: Vec<f64>,
-    cfg: &sculpt::config::SculptConfig,
-) -> Result<SculptMesh, String> {
-    let pos: Vec<[f64; 3]> = sub
-        .positions
-        .iter()
-        .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
-        .collect();
-    let tris: Vec<[usize; 3]> = sub
-        .indices
-        .iter()
-        .map(|&[a, b, c]| [a as usize, b as usize, c as usize])
-        .collect();
-    SculptMesh::from_parts(pos, masks, tris, cfg).map_err(|e| e.to_string())
-}
-
-fn apply_sculpt_back_to_submesh(sm: &SculptMesh, sub: &mut SubMesh) {
-    for (i, p) in sm.positions.iter().enumerate() {
-        sub.positions[i] = [p[0] as f32, p[1] as f32, p[2] as f32];
-    }
-    for (i, n) in sm.normals.iter().enumerate() {
-        sub.normals[i] = [n[0] as f32, n[1] as f32, n[2] as f32];
-    }
 }
 
 fn push_outside_verts(body: &SubMesh, p: [f32; 3], clearance: f32) -> [f32; 3] {

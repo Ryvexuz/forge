@@ -777,9 +777,36 @@ struct OidnApi {
     execute_filter: unsafe extern "C" fn(*mut c_void),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OidnFilterKey {
+    width: u32,
+    height: u32,
+    has_albedo: bool,
+    has_normal: bool,
+    clean_aux: bool,
+    quality: OidnQuality,
+}
+
+struct OidnCachedFilter {
+    key: OidnFilterKey,
+    pixels: usize,
+    byte_size: usize,
+    color_buf: OidnBufferGuard,
+    out_buf: OidnBufferGuard,
+    albedo_buf: Option<OidnBufferGuard>,
+    normal_buf: Option<OidnBufferGuard>,
+    filter: OidnFilterGuard,
+    color_scratch: Vec<f32>,
+    albedo_scratch: Vec<f32>,
+    normal_scratch: Vec<f32>,
+    out_scratch: Vec<f32>,
+}
+
 struct OidnDeviceHandle {
     ptr: *mut c_void,
     release: unsafe extern "C" fn(*mut c_void),
+    // Must drop cached filter/buffers BEFORE `oidnReleaseDevice(ptr)`.
+    cached: Option<OidnCachedFilter>,
 }
 
 // SAFETY: `OidnDenoiser` serializes access to its `OIDNDevice` via `Mutex`.
@@ -787,6 +814,7 @@ unsafe impl Send for OidnDeviceHandle {}
 
 impl Drop for OidnDeviceHandle {
     fn drop(&mut self) {
+        self.cached = None;
         if !self.ptr.is_null() {
             // SAFETY: Valid `OIDNDevice` created by `oidnNewDevice` and not yet released.
             unsafe { (self.release)(self.ptr) };
@@ -994,6 +1022,7 @@ impl OidnDenoiser {
             device: Mutex::new(OidnDeviceHandle {
                 ptr: device_ptr,
                 release: release_device,
+                cached: None,
             }),
             config,
             bin_dir,
@@ -1025,25 +1054,25 @@ impl OidnDenoiser {
     }
 }
 
-fn pack_rgb32f_from_rgba(rgba: &[f32], pixels: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(pixels * 3);
+fn pack_rgb32f_from_rgba_into(rgba: &[f32], pixels: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(pixels * 3);
     for px in rgba.as_chunks::<4>().0 {
         out.push(if px[0].is_finite() { px[0].max(0.0) } else { 0.0 });
         out.push(if px[1].is_finite() { px[1].max(0.0) } else { 0.0 });
         out.push(if px[2].is_finite() { px[2].max(0.0) } else { 0.0 });
     }
-    out
 }
 
-fn pack_rgb32f_from_aov(aov: AovBuffer<'_>, pixels: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(pixels * 3);
+fn pack_rgb32f_from_aov_into(aov: AovBuffer<'_>, pixels: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(pixels * 3);
     for i in 0..pixels {
         let rgb = aov.read_rgb(i);
         out.push(if rgb[0].is_finite() { rgb[0] } else { 0.0 });
         out.push(if rgb[1].is_finite() { rgb[1] } else { 0.0 });
         out.push(if rgb[2].is_finite() { rgb[2] } else { 0.0 });
     }
-    out
 }
 
 impl ImageDenoiser for OidnDenoiser {
@@ -1056,156 +1085,217 @@ impl ImageDenoiser for OidnDenoiser {
         let w = input.width as usize;
         let h = input.height as usize;
         let byte_size = pixels * 3 * std::mem::size_of::<f32>();
+        let key = OidnFilterKey {
+            width: input.width,
+            height: input.height,
+            has_albedo: input.albedo.is_some(),
+            has_normal: input.normal.is_some(),
+            clean_aux: self.config.clean_aux,
+            quality: self.config.quality,
+        };
 
-        let color_rgb = pack_rgb32f_from_rgba(input.beauty_rgba32f, pixels);
-        let albedo_rgb = input.albedo.map(|a| pack_rgb32f_from_aov(a, pixels));
-        let normal_rgb = input.normal.map(|n| pack_rgb32f_from_aov(n, pixels));
-        let mut out_rgb = vec![0.0_f32; pixels * 3];
-
-        let dev_guard = self.device.lock().map_err(|_| DenoiseError::BackendFailure {
+        let mut dev_guard = self.device.lock().map_err(|_| DenoiseError::BackendFailure {
             code: -1,
             detail: "OIDN device mutex poisoned".into(),
         })?;
         let dev = dev_guard.ptr;
 
-        // Helper to allocate + upload an OIDN buffer managed via RAII Drop guard.
-        let alloc_buffer = |src: Option<&[f32]>| -> Result<OidnBufferGuard, DenoiseError> {
-            // SAFETY: `dev` is committed and `byte_size > 0`.
-            let buf_ptr = unsafe { (self.api.new_buffer)(dev, byte_size) };
-            if buf_ptr.is_null() {
+        let need_rebuild = dev_guard.cached.as_ref().is_none_or(|c| c.key != key);
+        if need_rebuild {
+            dev_guard.cached = None;
+            let alloc_buffer = || -> Result<OidnBufferGuard, DenoiseError> {
+                // SAFETY: `dev` is committed and `byte_size > 0`.
+                let buf_ptr = unsafe { (self.api.new_buffer)(dev, byte_size) };
+                if buf_ptr.is_null() {
+                    self.check_device_error(dev)?;
+                    return Err(DenoiseError::BackendFailure {
+                        code: -1,
+                        detail: "oidnNewBuffer returned null".into(),
+                    });
+                }
+                Ok(OidnBufferGuard {
+                    ptr: buf_ptr,
+                    release: self.api.release_buffer,
+                })
+            };
+
+            let color_buf = alloc_buffer()?;
+            let out_buf = alloc_buffer()?;
+            let albedo_buf = if key.has_albedo {
+                Some(alloc_buffer()?)
+            } else {
+                None
+            };
+            let normal_buf = if key.has_normal {
+                Some(alloc_buffer()?)
+            } else {
+                None
+            };
+
+            let rt_name = CString::new("RT").unwrap();
+            // SAFETY: `dev` is committed and `"RT"` is a valid filter type string.
+            let filter_ptr = unsafe { (self.api.new_filter)(dev, rt_name.as_ptr()) };
+            if filter_ptr.is_null() {
                 self.check_device_error(dev)?;
                 return Err(DenoiseError::BackendFailure {
                     code: -1,
-                    detail: "oidnNewBuffer returned null".into(),
+                    detail: "oidnNewFilter(\"RT\") returned null".into(),
                 });
             }
-            let guard = OidnBufferGuard {
-                ptr: buf_ptr,
-                release: self.api.release_buffer,
+            let filter = OidnFilterGuard {
+                ptr: filter_ptr,
+                release: self.api.release_filter,
             };
-            if let Some(data) = src {
-                // SAFETY: `data` has `byte_size` readable bytes.
-                unsafe {
-                    (self.api.write_buffer)(
-                        guard.ptr,
+
+            let c_color = CString::new("color").unwrap();
+            let c_output = CString::new("output").unwrap();
+            let c_albedo = CString::new("albedo").unwrap();
+            let c_normal = CString::new("normal").unwrap();
+            let c_hdr = CString::new("hdr").unwrap();
+            let c_clean_aux = CString::new("cleanAux").unwrap();
+            let c_quality = CString::new("quality").unwrap();
+
+            let quality_val = match self.config.quality {
+                OidnQuality::Default => oidn_ffi::OIDN_QUALITY_DEFAULT,
+                OidnQuality::Fast => oidn_ffi::OIDN_QUALITY_FAST,
+                OidnQuality::Balanced => oidn_ffi::OIDN_QUALITY_BALANCED,
+                OidnQuality::High => oidn_ffi::OIDN_QUALITY_HIGH,
+            };
+
+            // SAFETY: All buffers are kept alive in `OidnCachedFilter` and match `w * h * 3 * f32`.
+            unsafe {
+                (self.api.set_filter_image)(
+                    filter.ptr,
+                    c_color.as_ptr(),
+                    color_buf.ptr,
+                    oidn_ffi::OIDN_FORMAT_FLOAT3,
+                    w,
+                    h,
+                    0,
+                    0,
+                    0,
+                );
+                (self.api.set_filter_image)(
+                    filter.ptr,
+                    c_output.as_ptr(),
+                    out_buf.ptr,
+                    oidn_ffi::OIDN_FORMAT_FLOAT3,
+                    w,
+                    h,
+                    0,
+                    0,
+                    0,
+                );
+                if let Some(ref alb) = albedo_buf {
+                    (self.api.set_filter_image)(
+                        filter.ptr,
+                        c_albedo.as_ptr(),
+                        alb.ptr,
+                        oidn_ffi::OIDN_FORMAT_FLOAT3,
+                        w,
+                        h,
                         0,
-                        byte_size,
-                        data.as_ptr().cast::<c_void>(),
+                        0,
+                        0,
                     );
                 }
+                if let Some(ref nrm) = normal_buf {
+                    (self.api.set_filter_image)(
+                        filter.ptr,
+                        c_normal.as_ptr(),
+                        nrm.ptr,
+                        oidn_ffi::OIDN_FORMAT_FLOAT3,
+                        w,
+                        h,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                (self.api.set_filter_bool)(filter.ptr, c_hdr.as_ptr(), true);
+                (self.api.set_filter_bool)(filter.ptr, c_clean_aux.as_ptr(), self.config.clean_aux);
+                (self.api.set_filter_int)(filter.ptr, c_quality.as_ptr(), quality_val);
+                (self.api.commit_filter)(filter.ptr);
             }
-            Ok(guard)
-        };
-
-        let color_buf = alloc_buffer(Some(&color_rgb))?;
-        let out_buf = alloc_buffer(None)?;
-        let albedo_buf = albedo_rgb.as_deref().map(Some).map(alloc_buffer).transpose()?;
-        let normal_buf = normal_rgb.as_deref().map(Some).map(alloc_buffer).transpose()?;
-
-        let rt_name = CString::new("RT").unwrap();
-        // SAFETY: `dev` is committed and `"RT"` is a valid filter type string.
-        let filter_ptr = unsafe { (self.api.new_filter)(dev, rt_name.as_ptr()) };
-        if filter_ptr.is_null() {
             self.check_device_error(dev)?;
-            return Err(DenoiseError::BackendFailure {
-                code: -1,
-                detail: "oidnNewFilter(\"RT\") returned null".into(),
+
+            dev_guard.cached = Some(OidnCachedFilter {
+                key,
+                pixels,
+                byte_size,
+                color_buf,
+                out_buf,
+                albedo_buf,
+                normal_buf,
+                filter,
+                color_scratch: Vec::with_capacity(pixels * 3),
+                albedo_scratch: if key.has_albedo {
+                    Vec::with_capacity(pixels * 3)
+                } else {
+                    Vec::new()
+                },
+                normal_scratch: if key.has_normal {
+                    Vec::with_capacity(pixels * 3)
+                } else {
+                    Vec::new()
+                },
+                out_scratch: vec![0.0_f32; pixels * 3],
             });
         }
-        let filter = OidnFilterGuard {
-            ptr: filter_ptr,
-            release: self.api.release_filter,
-        };
 
-        let c_color = CString::new("color").unwrap();
-        let c_output = CString::new("output").unwrap();
-        let c_albedo = CString::new("albedo").unwrap();
-        let c_normal = CString::new("normal").unwrap();
-        let c_hdr = CString::new("hdr").unwrap();
-        let c_clean_aux = CString::new("cleanAux").unwrap();
-        let c_quality = CString::new("quality").unwrap();
+        let cached = dev_guard.cached.as_mut().expect("cached filter initialized");
+        pack_rgb32f_from_rgba_into(input.beauty_rgba32f, cached.pixels, &mut cached.color_scratch);
+        if let Some(alb_aov) = input.albedo {
+            pack_rgb32f_from_aov_into(alb_aov, cached.pixels, &mut cached.albedo_scratch);
+        }
+        if let Some(nrm_aov) = input.normal {
+            pack_rgb32f_from_aov_into(nrm_aov, cached.pixels, &mut cached.normal_scratch);
+        }
 
-        let quality_val = match self.config.quality {
-            OidnQuality::Default => oidn_ffi::OIDN_QUALITY_DEFAULT,
-            OidnQuality::Fast => oidn_ffi::OIDN_QUALITY_FAST,
-            OidnQuality::Balanced => oidn_ffi::OIDN_QUALITY_BALANCED,
-            OidnQuality::High => oidn_ffi::OIDN_QUALITY_HIGH,
-        };
-
-        // SAFETY: All buffers remain alive through `oidnExecuteFilter`, and image dimensions match `byte_size`.
+        // SAFETY: Scratch slices have exact `cached.byte_size` bytes matching the OIDN device buffers.
         unsafe {
-            (self.api.set_filter_image)(
-                filter.ptr,
-                c_color.as_ptr(),
-                color_buf.ptr,
-                oidn_ffi::OIDN_FORMAT_FLOAT3,
-                w,
-                h,
+            (self.api.write_buffer)(
+                cached.color_buf.ptr,
                 0,
-                0,
-                0,
+                cached.byte_size,
+                cached.color_scratch.as_ptr().cast::<c_void>(),
             );
-            (self.api.set_filter_image)(
-                filter.ptr,
-                c_output.as_ptr(),
-                out_buf.ptr,
-                oidn_ffi::OIDN_FORMAT_FLOAT3,
-                w,
-                h,
-                0,
-                0,
-                0,
-            );
-            if let Some(ref alb) = albedo_buf {
-                (self.api.set_filter_image)(
-                    filter.ptr,
-                    c_albedo.as_ptr(),
-                    alb.ptr,
-                    oidn_ffi::OIDN_FORMAT_FLOAT3,
-                    w,
-                    h,
+            if let Some(ref alb_buf) = cached.albedo_buf {
+                (self.api.write_buffer)(
+                    alb_buf.ptr,
                     0,
-                    0,
-                    0,
+                    cached.byte_size,
+                    cached.albedo_scratch.as_ptr().cast::<c_void>(),
                 );
             }
-            if let Some(ref nrm) = normal_buf {
-                (self.api.set_filter_image)(
-                    filter.ptr,
-                    c_normal.as_ptr(),
-                    nrm.ptr,
-                    oidn_ffi::OIDN_FORMAT_FLOAT3,
-                    w,
-                    h,
+            if let Some(ref nrm_buf) = cached.normal_buf {
+                (self.api.write_buffer)(
+                    nrm_buf.ptr,
                     0,
-                    0,
-                    0,
+                    cached.byte_size,
+                    cached.normal_scratch.as_ptr().cast::<c_void>(),
                 );
             }
-            (self.api.set_filter_bool)(filter.ptr, c_hdr.as_ptr(), true);
-            (self.api.set_filter_bool)(filter.ptr, c_clean_aux.as_ptr(), self.config.clean_aux);
-            (self.api.set_filter_int)(filter.ptr, c_quality.as_ptr(), quality_val);
-            (self.api.commit_filter)(filter.ptr);
-            (self.api.execute_filter)(filter.ptr);
+            (self.api.execute_filter)(cached.filter.ptr);
         }
         self.check_device_error(dev)?;
 
-        // SAFETY: `out_rgb` has `byte_size` writable bytes.
+        // SAFETY: `out_scratch` has `cached.byte_size` writable bytes.
         unsafe {
             (self.api.read_buffer)(
-                out_buf.ptr,
+                cached.out_buf.ptr,
                 0,
-                byte_size,
-                out_rgb.as_mut_ptr().cast::<c_void>(),
+                cached.byte_size,
+                cached.out_scratch.as_mut_ptr().cast::<c_void>(),
             );
         }
         self.check_device_error(dev)?;
 
         let mut rgba32f = Vec::with_capacity(pixels * 4);
         for i in 0..pixels {
-            rgba32f.push(out_rgb[i * 3]);
-            rgba32f.push(out_rgb[i * 3 + 1]);
-            rgba32f.push(out_rgb[i * 3 + 2]);
+            rgba32f.push(cached.out_scratch[i * 3]);
+            rgba32f.push(cached.out_scratch[i * 3 + 1]);
+            rgba32f.push(cached.out_scratch[i * 3 + 2]);
             rgba32f.push(input.beauty_rgba32f[i * 4 + 3]);
         }
 
@@ -1221,6 +1311,216 @@ impl ImageDenoiser for OidnDenoiser {
             variance,
         })
     }
+}
+
+/// Parameters for albedo- and edge-guided high-frequency detail preservation over OIDN output.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetailPreservingOidnConfig {
+    /// Gain for restoring high-frequency albedo texture modulation smoothed by OIDN (`0.0..=1.0`).
+    pub albedo_detail_gain: f32,
+    /// Weight for edge-aware crispness blend at strong normal/albedo discontinuities (`0.0..=0.5`).
+    pub edge_detail_weight: f32,
+    /// Minimum albedo channel floor when estimating local irradiance (`>= 0.02`).
+    pub min_albedo_floor: f32,
+    /// Maximum allowed irradiance ratio `C / A` before clamping detail injection (protects specular/emissive).
+    pub max_irradiance_ratio: f32,
+}
+
+impl Default for DetailPreservingOidnConfig {
+    fn default() -> Self {
+        Self {
+            albedo_detail_gain: 0.75,
+            edge_detail_weight: 0.0,
+            min_albedo_floor: 0.04,
+            max_irradiance_ratio: 3.5,
+        }
+    }
+}
+
+/// Restores sub-pixel micro-grain texture and crisp fine-feature contrast smoothed out by OIDN
+/// using parallel same-normal irradiance demodulation (`E[C] / E[A]`) guided by clean albedo and
+/// normal AOVs, without introducing shadow/geometry boundary halos or raw Monte Carlo noise.
+pub fn restore_detail_over_oidn(
+    width: u32,
+    height: u32,
+    noisy_rgba32f: &[f32],
+    oidn_rgba32f: &mut [f32],
+    albedo: Option<AovBuffer<'_>>,
+    normal: Option<AovBuffer<'_>>,
+    cfg: DetailPreservingOidnConfig,
+) -> Result<(), DenoiseError> {
+    let px = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| DenoiseError::InvalidInput("image dimensions overflow".into()))?;
+    if width == 0 || height == 0 || noisy_rgba32f.len() != px * 4 || oidn_rgba32f.len() != px * 4 {
+        return Err(DenoiseError::InvalidInput(format!(
+            "buffer length mismatch for {width}x{height} detail restoration"
+        )));
+    }
+    let Some(albedo_buf) = albedo else {
+        return Ok(());
+    };
+
+    let w = width as usize;
+    let h = height as usize;
+    let oidn_copy = oidn_rgba32f.to_vec();
+
+    let gain = cfg.albedo_detail_gain.clamp(0.0, 1.0);
+    let edge_w_max = cfg.edge_detail_weight.clamp(0.0, 0.5);
+    let floor_a = cfg.min_albedo_floor.max(0.02);
+    let max_irr = cfg.max_irradiance_ratio.max(1.0);
+
+    let thread_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(h.max(1));
+    let rows_per_chunk = h.div_ceil(thread_count);
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, out_chunk) in oidn_rgba32f.chunks_mut(rows_per_chunk * w * 4).enumerate() {
+            let y_start = chunk_idx * rows_per_chunk;
+            let chunk_rows = out_chunk.len() / (w * 4);
+            let oidn_ref = &oidn_copy;
+            let noisy_ref = noisy_rgba32f;
+            scope.spawn(move || {
+                for local_y in 0..chunk_rows {
+                    let y = y_start + local_y;
+                    let y0 = y.saturating_sub(1);
+                    let y1 = (y + 1).min(h - 1);
+                    for x in 0..w {
+                        let x0 = x.saturating_sub(1);
+                        let x1 = (x + 1).min(w - 1);
+                        let idx = y * w + x;
+                        let mut out_c = [
+                            oidn_ref[idx * 4],
+                            oidn_ref[idx * 4 + 1],
+                            oidn_ref[idx * 4 + 2],
+                        ];
+
+                        if gain > 0.0 {
+                            let n0 = normal.map(|n| n.read_rgb(idx));
+                            let ac = albedo_buf.read_rgb(idx);
+
+                            // Same-normal neighborhood energy pooling: E[C] / E[A] estimates smooth patch irradiance
+                            // accurately even when OIDN blurred across 1-2px dark strands or micro-texture tiles.
+                            let mut c_lp = [0.0_f32; 3];
+                            let mut a_lp = [0.0_f32; 3];
+                            let mut w_sum = 0.0_f32;
+                            let mut matched_neighbors = 0_u32;
+
+                            for ny in y0..=y1 {
+                                let wy = if ny == y { 2.0_f32 } else { 1.0_f32 };
+                                for nx in x0..=x1 {
+                                    let wx = if nx == x { 2.0_f32 } else { 1.0_f32 };
+                                    let nidx = ny * w + nx;
+                                    if let (Some(n_buf), Some(nc)) = (normal, n0) {
+                                        let nn = n_buf.read_rgb(nidx);
+                                        let dot = nc[0] * nn[0] + nc[1] * nn[1] + nc[2] * nn[2];
+                                        if dot < 0.94 {
+                                            continue;
+                                        }
+                                    }
+                                    let kw = wx * wy;
+                                    let na = albedo_buf.read_rgb(nidx);
+                                    for ch in 0..3 {
+                                        c_lp[ch] += oidn_ref[nidx * 4 + ch].max(0.0) * kw;
+                                        a_lp[ch] += na[ch].max(0.0) * kw;
+                                    }
+                                    w_sum += kw;
+                                    matched_neighbors += 1;
+                                }
+                            }
+
+                            if matched_neighbors >= 4 && w_sum > 0.0 {
+                                let inv_w = 1.0 / w_sum;
+                                for ch in 0..3 {
+                                    c_lp[ch] *= inv_w;
+                                    a_lp[ch] *= inv_w;
+                                }
+                                let da = [ac[0] - a_lp[0], ac[1] - a_lp[1], ac[2] - a_lp[2]];
+                                let da_energy = da[0] * da[0] + da[1] * da[1] + da[2] * da[2];
+                                if da_energy > 2e-6 {
+                                    let mut exp_dc = [0.0_f32; 3];
+                                    let mut oidn_dc = [0.0_f32; 3];
+                                    for ch in 0..3 {
+                                        let a_safe = a_lp[ch].max(floor_a);
+                                        let irr = (c_lp[ch] / a_safe).clamp(0.0, max_irr);
+                                        let reliability = ((a_lp[ch] - 0.03) / 0.07).clamp(0.0, 1.0)
+                                            * (1.0 - ((c_lp[ch] / a_safe - 1.8) / max_irr).clamp(0.0, 1.0));
+                                        exp_dc[ch] = irr * da[ch] * reliability;
+                                        oidn_dc[ch] = out_c[ch] - c_lp[ch];
+                                    }
+                                    let exp_norm2 =
+                                        exp_dc[0] * exp_dc[0] + exp_dc[1] * exp_dc[1] + exp_dc[2] * exp_dc[2];
+                                    if exp_norm2 > 1e-8 {
+                                        let dot_kept = oidn_dc[0] * exp_dc[0]
+                                            + oidn_dc[1] * exp_dc[1]
+                                            + oidn_dc[2] * exp_dc[2];
+                                        let kept_ratio = (dot_kept / exp_norm2).clamp(0.0, 1.0);
+                                        // Restore missing micro-grain only where OIDN smoothed >32% of expected albedo detail.
+                                        if kept_ratio < 0.68 {
+                                            let missing = ((0.68 - kept_ratio) / 0.68) * gain;
+                                            for ch in 0..3 {
+                                                out_c[ch] = (out_c[ch] + missing * exp_dc[ch]).max(0.0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if edge_w_max > 0.0 {
+                            let mut nrm_diff_max = 0.0_f32;
+                            if let Some(n_buf) = normal {
+                                let nc = n_buf.read_rgb(idx);
+                                for ny in y0..=y1 {
+                                    for nx in x0..=x1 {
+                                        let nn = n_buf.read_rgb(ny * w + nx);
+                                        let d = (nn[0] - nc[0]).abs()
+                                            + (nn[1] - nc[1]).abs()
+                                            + (nn[2] - nc[2]).abs();
+                                        if d > nrm_diff_max {
+                                            nrm_diff_max = d;
+                                        }
+                                    }
+                                }
+                            }
+                            if nrm_diff_max > 0.35 {
+                                let edge_strength = ((nrm_diff_max - 0.35) / 0.65).clamp(0.0, 1.0);
+                                let mut diff_norm2 = 0.0_f32;
+                                let mut ref_norm2 = 1e-4_f32;
+                                for ch in 0..3 {
+                                    let n_val = noisy_ref[idx * 4 + ch];
+                                    let d = n_val - out_c[ch];
+                                    diff_norm2 += d * d;
+                                    ref_norm2 += out_c[ch] * out_c[ch];
+                                }
+                                let rel_noise = (diff_norm2 / ref_norm2).sqrt();
+                                if rel_noise < 0.25 {
+                                    let w_blend = edge_w_max * edge_strength * (1.0 - rel_noise / 0.25);
+                                    for ch in 0..3 {
+                                        let n_val = noisy_ref[idx * 4 + ch];
+                                        if n_val.is_finite() {
+                                            out_c[ch] =
+                                                (out_c[ch] * (1.0 - w_blend) + n_val.max(0.0) * w_blend).max(0.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let out_off = (local_y * w + x) * 4;
+                        out_chunk[out_off] = out_c[0];
+                        out_chunk[out_off + 1] = out_c[1];
+                        out_chunk[out_off + 2] = out_c[2];
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(())
 }
 
 /// Backend family chosen by [`DenoiserSelector`].

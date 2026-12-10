@@ -39,18 +39,18 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
 
     let mut strands = Vec::with_capacity(total);
 
-    // 1. Face-framing temple tendrils draping cleanly OUTSIDE |x| >= 0.058 m below y = 1.64 (never blocking eyes/nose/lips)
+    // 1. Face-framing temple tendrils draping smoothly along head contour behind cheek/brow line
     let tendril_clumps = 8_usize;
     for i in 0..n_tendrils {
         let side = if i % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
         let clump_id = (i / 2) % tendril_clumps;
         let cf = (clump_id as f64) / ((tendril_clumps - 1).max(1) as f64);
 
-        let x0 = side * (0.012 + 0.032 * cf) + rng.range(-0.002, 0.002);
-        let y0 = 1.694 - 0.018 * cf + rng.range(-0.002, 0.002);
-        let z0 = 0.058 - 0.038 * cf + rng.range(-0.002, 0.002);
+        let x0 = side * (0.014 + 0.036 * cf) + rng.range(-0.002, 0.002);
+        let y0 = 1.696 - 0.018 * cf + rng.range(-0.002, 0.002);
+        let z0 = 0.052 - 0.038 * cf + rng.range(-0.002, 0.002);
 
-        let len_drop = 0.25 + 0.07 * cf + rng.range(-0.012, 0.012);
+        let len_drop = 0.22 + 0.05 * cf + rng.range(-0.008, 0.008);
         let n_pts = 22_usize;
         let wave_phase = cf * 2.8 + side * 0.6;
         let mut points = Vec::with_capacity(n_pts);
@@ -60,31 +60,25 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
 
         for k in 0..n_pts {
             let t = (k as f64) / ((n_pts - 1) as f64);
-            // Rapid temple sweep out past |x| >= 0.060 ABOVE eye level (by t=0.22 -> y~1.64)
-            let arch_t = (t / 0.26).min(1.0);
+            // Smooth C1 drape curving cleanly down along cheek/temple contour (r_x ~ 0.072, no boxy overhang)
+            let arch_t = (t / 0.42).min(1.0);
             let s_arch = arch_t * arch_t * (3.0 - 2.0 * arch_t);
-            let arch_x = side * (0.052 + 0.018 * (1.0 - cf)) * s_arch;
-            let wave_x = (t * 2.4 * PI + wave_phase).sin() * 0.004 * t;
-            let wave_z = (t * 2.4 * PI + wave_phase).cos() * 0.004 * t;
+            let target_x = side * (0.070 + 0.008 * (1.0 - cf));
+            let wave_x = (t * 2.0 * PI + wave_phase).sin() * 0.003 * t;
+            let wave_z = (t * 2.0 * PI + wave_phase).cos() * 0.003 * t;
 
-            let mut px = x0 + arch_x + wave_x + rng.range(-0.0005, 0.0005) * t;
-            let py = y0 - len_drop * t.powf(1.02);
-            let pz = z0 - 0.036 * t + wave_z + rng.range(-0.0005, 0.0005) * t;
-            if py < 1.645 && px.abs() < 0.058 {
-                px = side * 0.058;
-            }
+            let px = x0 * (1.0 - s_arch) + target_x * s_arch + wave_x + rng.range(-0.0004, 0.0004) * t;
+            let py = y0 - len_drop * t.powf(1.03);
+            let pz = z0 - 0.018 * s_arch + 0.008 * t + wave_z + rng.range(-0.0004, 0.0004) * t;
 
-            let mut safe = push_outside_head_neck([px, py, pz], 0.0050);
-            if safe[1] < 1.645 && safe[0].abs() < 0.058 {
-                safe[0] = side * 0.058;
-            }
+            let safe = push_outside_head_neck([px, py, pz], 0.0052);
             points.push([safe[0] as f32, safe[1] as f32, safe[2] as f32]);
-            radii.push((0.00072 * (1.0 - 0.42 * t)) as f32);
+            radii.push((0.00090 * (1.0 - 0.36 * t)) as f32);
             uvs.push([((i % 16) as f32) / 16.0, t as f32]);
             pins.push(if k == 0 {
                 1.0
-            } else if k <= 3 {
-                0.92 - 0.14 * (k as f32)
+            } else if k <= 7 {
+                (0.98 - 0.07 * (k as f64)) as f32
             } else {
                 (0.45 * (1.0 - t)) as f32
             });
@@ -112,9 +106,9 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
         let x0 = side * (0.002 + 0.058 * lat + rng.range(-0.003, 0.003));
         let y0 = 1.706 - 0.040 * lat * lat + 0.009 * (1.0 - (s - 0.45).abs() * 1.4).max(0.0);
 
-        let x_end = side * rng.range(0.0, 0.056);
-        let y_end = 1.622 + rng.range(-0.004, 0.004);
-        let z_end = -0.098 + (x_end.abs() * 0.28);
+        let x_end = side * rng.range(0.0, 0.050);
+        let y_end = 1.628 + rng.range(-0.003, 0.003);
+        let z_end = -0.090 + (x_end.abs() * 0.22);
 
         let n_pts = 18_usize;
         let mut points = Vec::with_capacity(n_pts);
@@ -132,7 +126,7 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
             }
             let safe = push_outside_head_neck([px, py, pz], 0.0114);
             points.push([safe[0] as f32, safe[1] as f32, safe[2] as f32]);
-            radii.push(0.00068);
+            radii.push(0.00105);
             uvs.push([0.5, t as f32]);
             pins.push((0.98 - 0.10 * t) as f32);
         }
@@ -213,7 +207,7 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
     let mut clump_params = Vec::with_capacity(num_clumps);
     for c in 0..num_clumps {
         let frac = (c as f64) / ((num_clumps - 1).max(1) as f64);
-        let theta = (2.26 + frac * (2.0 * PI - 4.52)) % (2.0 * PI);
+        let theta = (2.42 + frac * (2.0 * PI - 4.84)) % (2.0 * PI);
         let layer = (c % 3) as f64;
         let wave_phase = rng.range(0.0, 2.0 * PI);
         let wave_amp = rng.range(0.0085, 0.0145);
@@ -244,13 +238,13 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
             let sz = (wave_freq * t + wave_phase + 0.9).cos() * (wave_amp * 0.55) * env;
             let flare = 1.0 + 0.16 * t.powf(0.85) + layer * 0.04 * t;
 
-            let px = x0 * flare + sx + rng.range(-0.0012, 0.0012) * t;
+            let px = x0 * flare + sx + rng.range(-0.0010, 0.0010) * t;
             let py = y0 - len * t;
-            let pz = z0 * (1.0 + 0.14 * t + layer * 0.04 * t) + sz + rng.range(-0.0012, 0.0012) * t;
+            let pz = z0 * (1.0 + 0.24 * t + layer * 0.05 * t) - 0.018 * t + sz + rng.range(-0.0010, 0.0010) * t;
 
-            let safe = push_outside_head_neck([px, py, pz], 0.0062);
+            let safe = push_outside_head_neck([px, py, pz], 0.0085);
             points.push([safe[0] as f32, safe[1] as f32, safe[2] as f32]);
-            radii.push((0.00076 * (1.0 - 0.42 * t)) as f32);
+            radii.push((0.00108 * (1.0 - 0.36 * t)) as f32);
             uvs.push([((i % 32) as f32) / 32.0, t as f32]);
             pins.push(if k == 0 {
                 1.0
@@ -273,13 +267,13 @@ pub fn build_hair_groom(total_strands: usize, material_id: u32) -> HairStrandSet
         });
     }
 
-    // 5. Fine wispy flyaways draping smoothly down rear silhouette (strictly behind ears, zero lateral ear spikes)
+    // 5. Fine wispy flyaways draping smoothly down rear silhouette (strictly behind ears & shoulders)
     for i in 0..n_flyaways {
-        let theta = rng.range(2.12, 2.0 * PI - 2.12);
-        let y0 = rng.range(1.59, 1.68);
-        let x0 = theta.sin() * 0.076;
-        let z0 = theta.cos() * 0.096;
-        let len = rng.range(0.15, 0.27);
+        let theta = rng.range(2.46, 2.0 * PI - 2.46);
+        let y0 = rng.range(1.59, 1.67);
+        let x0 = theta.sin() * 0.072;
+        let z0 = theta.cos() * 0.098;
+        let len = rng.range(0.14, 0.22);
         let n_pts = 10_usize;
         let phase = rng.range(0.0, 2.0 * PI);
 

@@ -5,26 +5,32 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpu::compute_rt::{
-    AccelBuildStats, GpuAddressMode, GpuHdriEnvMap, GpuPathTracer, GpuRtMaterial,
-    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID, MAT_FLAG_DOUBLE_SIDED,
-    RayQueryService, RayTracingBackend, RtCamera, RtEnvironment, RtRenderOptions, RtRenderParams,
-    RtScene, RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, cpu_trace_scene_with_options,
+    AccelBuildStats, GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuPathTracer, GpuRtMaterial,
+    GpuRtTriangle, GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID,
+    MAT_EMISSIVE, MAT_FLAG_DOUBLE_SIDED, RayQueryService, RayTracingBackend, RtCamera,
+    RtEnvironment, RtInstance, RtRenderOptions, RtRenderParams, RtScene, RtToneMapMode,
+    TRI_FLAG_DOUBLE_SIDED, cpu_trace_scene_with_options,
 };
 use mediaio::denoise::{
     AovBuffer, DenoiseInput, DenoiserBackendKind, DenoiserSelector, DenoiserWorkload,
-    ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser, OidnDevicePreference,
+    DetailPreservingOidnConfig, ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser,
+    OidnDevicePreference, restore_detail_over_oidn,
 };
 use mediaio::image::{Image, SampleFormat};
 use mediaio::jpeg::decode_jpeg;
 use mediaio::limits::DecodeLimits;
 use mediaio::png::decode_png;
 use scene::character::{CharacterBundle, MaterialKind, MaterialSpec, TextureAsset};
-use scene::openusd_bridge::{UsdLoadOptions, UsdTextureRef};
+use scene::openusd_bridge::{UsdLoadOptions, UsdMesh, UsdTextureRef};
 use scene::usd_backend::{
-    PureRustUsdBackend, UsdBackend, UsdLightKind, UsdMaterialSpec, UsdRenderScene,
+    UsdBackendKind, UsdBackendSelector, UsdLightKind, UsdMaterialSpec, UsdRenderScene,
+    UsdSelectionDecision, UsdSelectionPolicy, UsdWorkloadHints,
 };
+
+static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::camera::ThinLensCamera;
 use crate::color_pipeline::{
@@ -65,6 +71,7 @@ impl RenderBackend {
 /// Converted scene ready for both `GpuPathTracer` and `cpu_trace_scene`.
 #[derive(Debug, Clone)]
 pub struct PreparedRtScene {
+    pub scene_id: u64,
     pub rt_scene: RtScene,
     pub camera: ThinLensCamera,
     pub env: RtEnvironment,
@@ -73,11 +80,15 @@ pub struct PreparedRtScene {
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     pub triangle_count: usize,
+    pub prototype_count: usize,
+    pub instance_count: usize,
     pub authored_camera_count: usize,
     pub authored_light_count: usize,
     pub active_light_count: usize,
     pub up_axis: String,
     pub scene_scale: f64,
+    pub usd_backend: String,
+    pub usd_selection_reason: String,
     pub usd_load_ms: f64,
     pub scene_prep_ms: f64,
     pub bvh_prep_ms: f64,
@@ -99,12 +110,15 @@ pub struct StageTimings {
 /// Denoiser backend selection mode for [`RtJobParams`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DenoiserMode {
-    /// Workload-aware selection via [`DenoiserSelector`] (`OidnCuda` > `OidnCpu` > `JointATrous`).
+    /// Workload-aware selection via [`DenoiserSelector`] (`OidnCuda` > `OidnCpu` > `JointATrous`)
+    /// with albedo/edge high-frequency detail preservation.
     #[default]
     Auto,
-    /// Require Intel Open Image Denoise 2.5.1 on CUDA.
+    /// Require Intel Open Image Denoise 2.5.1 on CUDA + albedo/edge detail preservation.
+    OidnDetail,
+    /// Require Intel Open Image Denoise 2.5.1 on CUDA (raw OIDN output).
     OidnCuda,
-    /// Require Intel Open Image Denoise 2.5.1 on CPU.
+    /// Require Intel Open Image Denoise 2.5.1 on CPU (raw OIDN output).
     OidnCpu,
     /// Built-in edge-aware Joint A-trous denoiser (`mediaio::denoise::JointATrousDenoiser`).
     ATrous,
@@ -117,6 +131,7 @@ impl DenoiserMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::OidnDetail => "oidn-detail",
             Self::OidnCuda => "oidn-cuda",
             Self::OidnCpu => "oidn-cpu",
             Self::ATrous => "atrous",
@@ -127,12 +142,13 @@ impl DenoiserMode {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
+            "oidn-detail" | "detail" | "hybrid" => Ok(Self::OidnDetail),
             "oidn-cuda" | "cuda" => Ok(Self::OidnCuda),
             "oidn-cpu" | "cpu" => Ok(Self::OidnCpu),
             "atrous" | "a-trous" | "joint-atrous" => Ok(Self::ATrous),
             "none" | "off" | "disabled" => Ok(Self::None),
             other => Err(format!(
-                "unknown --denoiser `{other}` (expected auto, oidn-cuda, oidn-cpu, atrous, or none)"
+                "unknown --denoiser `{other}` (expected auto, oidn-detail, oidn-cuda, oidn-cpu, atrous, or none)"
             )),
         }
     }
@@ -257,6 +273,8 @@ impl RtJobOutput {
         let _ = writeln!(s, "  \"blas_build_ms\": {:.3},", self.accel_stats.blas_build_ms);
         let _ = writeln!(s, "  \"tlas_build_ms\": {:.3},", self.accel_stats.tlas_build_ms);
         let _ = writeln!(s, "  \"bvh_build_ms\": {:.3},", self.accel_stats.bvh_build_ms);
+        let _ = writeln!(s, "  \"blas_count\": {},", self.accel_stats.blas_count);
+        let _ = writeln!(s, "  \"instance_count\": {},", self.accel_stats.instance_count);
         let _ = writeln!(s, "  \"denoised\": {},", self.denoised);
         let _ = writeln!(s, "  \"denoiser_used\": \"{}\",", json_escape(&self.denoiser_used));
         let _ = writeln!(s, "  \"denoiser_reason\": \"{}\",", json_escape(&self.denoiser_reason));
@@ -297,57 +315,182 @@ fn json_escape(raw: &str) -> String {
     out
 }
 
+/// Default OpenUSD policy for `path-tracer`: prefer provisioned `PixarNative` (`openusd-26.08`)
+/// for speed, MaterialX, and `UsdSkel` coverage while falling back transparently to `PureRust`
+/// in zero-install sandboxes.
+#[must_use]
+pub fn preferred_usd_policy() -> UsdSelectionPolicy {
+    UsdSelectionPolicy {
+        forced_backend: Some(UsdBackendKind::PixarNative),
+        allow_fallback_to_pure_rust: true,
+        extract_skel_time_samples: false,
+        ..UsdSelectionPolicy::default()
+    }
+}
+
+fn usd_backend_label(kind: UsdBackendKind) -> &'static str {
+    match kind {
+        UsdBackendKind::PureRust => "pure-rust",
+        UsdBackendKind::PixarNative => "pixar-native",
+    }
+}
+
+#[inline]
+fn mesh_geom_fingerprint(mesh: &UsdMesh, is_left_handed: bool) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    mix(&mut h, mesh.points.len() as u64);
+    mix(&mut h, mesh.triangle_indices.len() as u64);
+    mix(&mut h, mesh.triangle_corner_normals.len() as u64);
+    mix(&mut h, mesh.triangle_corner_uvs.len() as u64);
+    mix(&mut h, u64::from(is_left_handed));
+    for idx in [0, mesh.points.len() / 2, mesh.points.len().saturating_sub(1)] {
+        if let Some(&p) = mesh.points.get(idx) {
+            mix(&mut h, u64::from(p[0].to_bits()));
+            mix(&mut h, u64::from(p[1].to_bits()));
+            mix(&mut h, u64::from(p[2].to_bits()));
+        }
+    }
+    for idx in [
+        0,
+        mesh.triangle_indices.len() / 2,
+        mesh.triangle_indices.len().saturating_sub(1),
+    ] {
+        if let Some(&ti) = mesh.triangle_indices.get(idx) {
+            mix(&mut h, u64::from(ti));
+        }
+    }
+    h
+}
+
+fn meshes_share_local_geometry(a: &UsdMesh, b: &UsdMesh) -> bool {
+    a.points.len() == b.points.len()
+        && a.triangle_indices.len() == b.triangle_indices.len()
+        && a.triangle_corner_normals.len() == b.triangle_corner_normals.len()
+        && a.triangle_corner_uvs.len() == b.triangle_corner_uvs.len()
+        && a.orientation.eq_ignore_ascii_case(&b.orientation)
+        && a.points == b.points
+        && a.triangle_indices == b.triangle_indices
+        && a.triangle_corner_normals == b.triangle_corner_normals
+        && a.triangle_corner_uvs == b.triangle_corner_uvs
+}
+
+#[inline]
+fn usd_to_bsw_instance_xform(m: &[[f64; 4]; 4], up_axis_z: bool, scene_scale: f64) -> [f32; 12] {
+    let tx = m[0][3] * scene_scale;
+    let ty = m[1][3] * scene_scale;
+    let tz = m[2][3] * scene_scale;
+    if up_axis_z {
+        [
+            m[0][0] as f32,
+            m[0][1] as f32,
+            m[0][2] as f32,
+            tx as f32,
+            m[2][0] as f32,
+            m[2][1] as f32,
+            m[2][2] as f32,
+            tz as f32,
+            (-m[1][0]) as f32,
+            (-m[1][1]) as f32,
+            (-m[1][2]) as f32,
+            (-ty) as f32,
+        ]
+    } else {
+        [
+            m[0][0] as f32,
+            m[0][1] as f32,
+            m[0][2] as f32,
+            tx as f32,
+            m[1][0] as f32,
+            m[1][1] as f32,
+            m[1][2] as f32,
+            ty as f32,
+            m[2][0] as f32,
+            m[2][1] as f32,
+            m[2][2] as f32,
+            tz as f32,
+        ]
+    }
+}
+
 impl PreparedRtScene {
-    /// Loads a `.usd`, `.usda`, `.usdc`, or `.usdz` stage via `PureRustUsdBackend` (`dyn UsdBackend`).
+    /// Loads a `.usd`, `.usda`, `.usdc`, or `.usdz` stage via [`UsdBackendSelector`]
+    /// (preferring provisioned `PixarNative`, falling back cleanly to `PureRust`).
     pub fn load_usd(path: &Path, options: &UsdLoadOptions) -> Result<Self, String> {
+        let (scene, _decision) =
+            Self::load_usd_with_backend(path, options, None)?;
+        Ok(scene)
+    }
+
+    /// Loads a USD stage with an optional forced [`UsdBackendKind`] override and returns
+    /// both the prepared scene and the backend selection decision.
+    pub fn load_usd_with_backend(
+        path: &Path,
+        options: &UsdLoadOptions,
+        forced_backend: Option<UsdBackendKind>,
+    ) -> Result<(Self, UsdSelectionDecision), String> {
+        let mut policy = preferred_usd_policy();
+        if let Some(kind) = forced_backend {
+            policy.forced_backend = Some(kind);
+            policy.allow_fallback_to_pure_rust = false;
+        }
+        let selector = UsdBackendSelector::new(policy);
         let t0 = std::time::Instant::now();
-        let backend: &dyn UsdBackend = &PureRustUsdBackend::new(false);
-        let usd_scene = backend
-            .load_render_scene(path, options)
+        let (usd_scene, decision) = selector
+            .load_render_scene(path, options, &UsdWorkloadHints::default())
             .map_err(|e| format!("failed to load USD {}: {e}", path.display()))?;
         let usd_load_ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut prepared = Self::from_usd_render_scene(&usd_scene)?;
         prepared.usd_load_ms = usd_load_ms;
-        Ok(prepared)
+        prepared.usd_backend = usd_backend_label(decision.chosen).to_owned();
+        prepared.usd_selection_reason = decision.reason.clone();
+        Ok((prepared, decision))
     }
 
-    /// Converts a composed [`UsdRenderScene`] into a BVH-accelerated [`RtScene`] + physical camera + lights.
+    /// Converts a composed [`UsdRenderScene`] into a GPU/CPU-ready [`RtScene`] + physical camera + lights.
+    ///
+    /// CPU BVH2 construction is deferred lazily until `ComputeBvh` or `Cpu` rendering is requested,
+    /// eliminating wasted CPU BVH prep on `HardwareRayQuery` devices. Shared USD prototype meshes
+    /// are emitted as deduplicated BLAS prototypes + TLAS instances.
     pub fn from_usd_render_scene(usd: &UsdRenderScene) -> Result<Self, String> {
         let t_prep = std::time::Instant::now();
         let up_axis_str = usd.metrics.up_axis.clone().unwrap_or_else(|| "Y".to_owned());
         let up_axis_z = up_axis_str.eq_ignore_ascii_case("Z");
 
-        // Compute raw world-space bounds across visible meshes to detect cm-scale USD stages
-        // (e.g. Pixar Kitchen_set.usd uses centimeters without authored metersPerUnit).
-        let mut raw_min = [f64::INFINITY; 3];
-        let mut raw_max = [f64::NEG_INFINITY; 3];
-        for mesh in &usd.meshes {
-            if !mesh.visible {
-                continue;
-            }
-            let m = &mesh.world_transform_f64;
-            for &pt in &mesh.points {
-                let wp = xform_point(m, pt);
-                let yp = map_up(wp, up_axis_z);
-                for c in 0..3 {
-                    if yp[c].is_finite() {
-                        raw_min[c] = raw_min[c].min(yp[c]);
-                        raw_max[c] = raw_max[c].max(yp[c]);
-                    }
-                }
-            }
-        }
-        let raw_extent = if raw_min[0].is_finite() {
-            (raw_max[0] - raw_min[0])
-                .max(raw_max[1] - raw_min[1])
-                .max(raw_max[2] - raw_min[2])
-        } else {
-            1.0
-        };
+        // Only scan raw bounds to detect cm-scale USD stages when `metersPerUnit` is unauthored.
         let scene_scale = match usd.metrics.meters_per_unit {
             Some(m) if m.is_finite() && m > 0.0 => m,
-            _ if raw_extent > 50.0 => 0.01,
-            _ => 1.0,
+            _ => {
+                let mut raw_min = [f64::INFINITY; 3];
+                let mut raw_max = [f64::NEG_INFINITY; 3];
+                for mesh in &usd.meshes {
+                    if !mesh.visible {
+                        continue;
+                    }
+                    let m = &mesh.world_transform_f64;
+                    for &pt in &mesh.points {
+                        let wp = xform_point(m, pt);
+                        let yp = map_up(wp, up_axis_z);
+                        for c in 0..3 {
+                            if yp[c].is_finite() {
+                                raw_min[c] = raw_min[c].min(yp[c]);
+                                raw_max[c] = raw_max[c].max(yp[c]);
+                            }
+                        }
+                    }
+                }
+                let raw_extent = if raw_min[0].is_finite() {
+                    (raw_max[0] - raw_min[0])
+                        .max(raw_max[1] - raw_min[1])
+                        .max(raw_max[2] - raw_min[2])
+                } else {
+                    1.0
+                };
+                if raw_extent > 50.0 { 0.01 } else { 1.0 }
+            }
         };
 
         let mut rt_scene = RtScene::new();
@@ -369,10 +512,45 @@ impl PreparedRtScene {
         let mut bmax = [f32::NEG_INFINITY; 3];
         let mut ceiling_light_centers: Vec<[f32; 3]> = Vec::new();
 
-        for mesh in &usd.meshes {
+        // Detect shared local geometries across visible meshes so repeated props share 1 BLAS.
+        let mut fp_groups: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut mesh_group_rep: Vec<Option<usize>> = vec![None; usd.meshes.len()];
+        let mut rep_counts: HashMap<usize, usize> = HashMap::new();
+        for (mi, mesh) in usd.meshes.iter().enumerate() {
             if !mesh.visible || mesh.points.is_empty() || mesh.triangle_indices.len() < 3 {
                 continue;
             }
+            let lh = mesh.orientation.eq_ignore_ascii_case("leftHanded");
+            let fp = mesh_geom_fingerprint(mesh, lh);
+            let group = fp_groups.entry(fp).or_default();
+            let mut found_rep = None;
+            for &rep in group.iter() {
+                if meshes_share_local_geometry(&usd.meshes[rep], mesh) {
+                    found_rep = Some(rep);
+                    break;
+                }
+            }
+            let rep = match found_rep {
+                Some(r) => r,
+                None => {
+                    group.push(mi);
+                    mi
+                }
+            };
+            mesh_group_rep[mi] = Some(rep);
+            *rep_counts.entry(rep).or_insert(0) += 1;
+        }
+
+        let has_shared_prototypes = rep_counts.values().any(|&c| c >= 2);
+        let mut proto_id_by_rep: HashMap<usize, u32> = HashMap::new();
+        let mut static_world_tris: Vec<GpuRtTriangle> = Vec::new();
+        let mut world_pts_scratch: Vec<[f32; 3]> = Vec::new();
+        let mut world_nrms_scratch: Vec<[f32; 3]> = Vec::new();
+
+        for (mi, mesh) in usd.meshes.iter().enumerate() {
+            let Some(rep) = mesh_group_rep[mi] else {
+                continue;
+            };
             let mat_id = if let Some(ref mp) = mesh.material_path
                 && let Some(&id) = mat_map.get(mp)
             {
@@ -385,79 +563,25 @@ impl PreparedRtScene {
                 prim_mat_cache.insert(mesh.path.clone(), id);
                 id
             };
+            let is_emissive = rt_scene
+                .materials
+                .get(mat_id as usize)
+                .is_some_and(|m| m.material_type == MAT_EMISSIVE);
 
             let m = &mesh.world_transform_f64;
             let det3 = mat3_det(m);
-            let flip_winding = (det3 < 0.0) ^ mesh.orientation.eq_ignore_ascii_case("leftHanded");
-            let normal_m = mat3_cofactor_transpose(m);
-            let has_corner_normals = mesh.triangle_corner_normals.len() == mesh.triangle_indices.len();
-            let has_corner_uvs = mesh.triangle_corner_uvs.len() == mesh.triangle_indices.len();
+            let is_lh = mesh.orientation.eq_ignore_ascii_case("leftHanded");
+            let use_proto = has_shared_prototypes && !is_emissive && rep_counts[&rep] >= 2;
 
+            // Transform vertices ONCE per mesh (instead of per triangle corner) for bounds & static tris.
+            world_pts_scratch.clear();
+            world_pts_scratch.reserve(mesh.points.len());
             let mut mesh_center = [0.0_f64; 3];
             let mut mesh_vcount = 0_usize;
-
-            let tri_count = mesh.triangle_indices.len() / 3;
-            for ti in 0..tri_count {
-                let base = ti * 3;
-                let i0 = mesh.triangle_indices[base] as usize;
-                let (i1, i2, c1, c2) = if flip_winding {
-                    (
-                        mesh.triangle_indices[base + 2] as usize,
-                        mesh.triangle_indices[base + 1] as usize,
-                        base + 2,
-                        base + 1,
-                    )
-                } else {
-                    (
-                        mesh.triangle_indices[base + 1] as usize,
-                        mesh.triangle_indices[base + 2] as usize,
-                        base + 1,
-                        base + 2,
-                    )
-                };
-                if i0 >= mesh.points.len() || i1 >= mesh.points.len() || i2 >= mesh.points.len() {
-                    continue;
-                }
-                let p0 = scale_map_up(xform_point(m, mesh.points[i0]), up_axis_z, scene_scale);
-                let p1 = scale_map_up(xform_point(m, mesh.points[i1]), up_axis_z, scene_scale);
-                let p2 = scale_map_up(xform_point(m, mesh.points[i2]), up_axis_z, scene_scale);
-                if !all_finite3(p0) || !all_finite3(p1) || !all_finite3(p2) {
-                    continue;
-                }
-                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                let area_vec = cross_f32(e1, e2);
-                if dot_f32(area_vec, area_vec) <= 1e-18 {
-                    continue;
-                }
-                let geom_n = normalize_f32(area_vec);
-
-                let (n0, n1, n2) = if has_corner_normals {
-                    let xn = |idx: usize| -> [f32; 3] {
-                        let raw = mesh.triangle_corner_normals[idx];
-                        let tn = xform_dir(&normal_m, raw);
-                        let mn = map_up(tn, up_axis_z);
-                        let f = [mn[0] as f32, mn[1] as f32, mn[2] as f32];
-                        if det3 < 0.0 {
-                            normalize_or([-f[0], -f[1], -f[2]], geom_n)
-                        } else {
-                            normalize_or(f, geom_n)
-                        }
-                    };
-                    (xn(base), xn(c1), xn(c2))
-                } else {
-                    (geom_n, geom_n, geom_n)
-                };
-
-                if has_corner_uvs {
-                    let uv0 = mesh.triangle_corner_uvs[base];
-                    let uv1 = mesh.triangle_corner_uvs[c1];
-                    let uv2 = mesh.triangle_corner_uvs[c2];
-                    rt_scene.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
-                } else {
-                    rt_scene.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
-                }
-                for p in [p0, p1, p2] {
+            for &pt in &mesh.points {
+                let p = scale_map_up(xform_point(m, pt), up_axis_z, scene_scale);
+                world_pts_scratch.push(p);
+                if all_finite3(p) {
                     for c in 0..3 {
                         bmin[c] = bmin[c].min(p[c]);
                         bmax[c] = bmax[c].max(p[c]);
@@ -477,9 +601,185 @@ impl PreparedRtScene {
                     (mesh_center[2] * inv) as f32,
                 ]);
             }
+
+            if use_proto {
+                let proto_id = if let Some(&pid) = proto_id_by_rep.get(&rep) {
+                    pid
+                } else {
+                    let rep_mesh = &usd.meshes[rep];
+                    let has_corner_normals =
+                        rep_mesh.triangle_corner_normals.len() == rep_mesh.triangle_indices.len();
+                    let has_corner_uvs =
+                        rep_mesh.triangle_corner_uvs.len() == rep_mesh.triangle_indices.len();
+                    let s = scene_scale as f32;
+                    let mut tmp = RtScene::new();
+                    let tri_count = rep_mesh.triangle_indices.len() / 3;
+                    for ti in 0..tri_count {
+                        let base = ti * 3;
+                        let i0 = rep_mesh.triangle_indices[base] as usize;
+                        let (i1, i2, c1, c2) = if is_lh {
+                            (
+                                rep_mesh.triangle_indices[base + 2] as usize,
+                                rep_mesh.triangle_indices[base + 1] as usize,
+                                base + 2,
+                                base + 1,
+                            )
+                        } else {
+                            (
+                                rep_mesh.triangle_indices[base + 1] as usize,
+                                rep_mesh.triangle_indices[base + 2] as usize,
+                                base + 1,
+                                base + 2,
+                            )
+                        };
+                        if i0 >= rep_mesh.points.len()
+                            || i1 >= rep_mesh.points.len()
+                            || i2 >= rep_mesh.points.len()
+                        {
+                            continue;
+                        }
+                        let p0 = [
+                            rep_mesh.points[i0][0] * s,
+                            rep_mesh.points[i0][1] * s,
+                            rep_mesh.points[i0][2] * s,
+                        ];
+                        let p1 = [
+                            rep_mesh.points[i1][0] * s,
+                            rep_mesh.points[i1][1] * s,
+                            rep_mesh.points[i1][2] * s,
+                        ];
+                        let p2 = [
+                            rep_mesh.points[i2][0] * s,
+                            rep_mesh.points[i2][1] * s,
+                            rep_mesh.points[i2][2] * s,
+                        ];
+                        if !all_finite3(p0) || !all_finite3(p1) || !all_finite3(p2) {
+                            continue;
+                        }
+                        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                        let area_vec = cross_f32(e1, e2);
+                        if dot_f32(area_vec, area_vec) <= 1e-18 {
+                            continue;
+                        }
+                        let geom_n = normalize_f32(area_vec);
+                        let (n0, n1, n2) = if has_corner_normals {
+                            (
+                                normalize_or(rep_mesh.triangle_corner_normals[base], geom_n),
+                                normalize_or(rep_mesh.triangle_corner_normals[c1], geom_n),
+                                normalize_or(rep_mesh.triangle_corner_normals[c2], geom_n),
+                            )
+                        } else {
+                            (geom_n, geom_n, geom_n)
+                        };
+                        if has_corner_uvs {
+                            let uv0 = rep_mesh.triangle_corner_uvs[base];
+                            let uv1 = rep_mesh.triangle_corner_uvs[c1];
+                            let uv2 = rep_mesh.triangle_corner_uvs[c2];
+                            tmp.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
+                        } else {
+                            tmp.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
+                        }
+                    }
+                    let pid = rt_scene.add_prototype(&tmp.triangles);
+                    proto_id_by_rep.insert(rep, pid);
+                    pid
+                };
+                let inst_xform = usd_to_bsw_instance_xform(m, up_axis_z, scene_scale);
+                rt_scene.add_instance(RtInstance::new(proto_id, inst_xform, mat_id));
+                continue;
+            }
+
+            let flip_winding = (det3 < 0.0) ^ is_lh;
+            let normal_m = mat3_cofactor_transpose(m);
+            let has_corner_normals = mesh.triangle_corner_normals.len() == mesh.triangle_indices.len();
+            let has_corner_uvs = mesh.triangle_corner_uvs.len() == mesh.triangle_indices.len();
+
+            if has_corner_normals {
+                world_nrms_scratch.clear();
+                world_nrms_scratch.reserve(mesh.triangle_corner_normals.len());
+                for &raw in &mesh.triangle_corner_normals {
+                    let tn = xform_dir(&normal_m, raw);
+                    let mn = map_up(tn, up_axis_z);
+                    let f = if det3 < 0.0 {
+                        [-mn[0] as f32, -mn[1] as f32, -mn[2] as f32]
+                    } else {
+                        [mn[0] as f32, mn[1] as f32, mn[2] as f32]
+                    };
+                    world_nrms_scratch.push(f);
+                }
+            }
+
+            let mut tmp_static = RtScene::new();
+            let tri_count = mesh.triangle_indices.len() / 3;
+            for ti in 0..tri_count {
+                let base = ti * 3;
+                let i0 = mesh.triangle_indices[base] as usize;
+                let (i1, i2, c1, c2) = if flip_winding {
+                    (
+                        mesh.triangle_indices[base + 2] as usize,
+                        mesh.triangle_indices[base + 1] as usize,
+                        base + 2,
+                        base + 1,
+                    )
+                } else {
+                    (
+                        mesh.triangle_indices[base + 1] as usize,
+                        mesh.triangle_indices[base + 2] as usize,
+                        base + 1,
+                        base + 2,
+                    )
+                };
+                if i0 >= world_pts_scratch.len()
+                    || i1 >= world_pts_scratch.len()
+                    || i2 >= world_pts_scratch.len()
+                {
+                    continue;
+                }
+                let p0 = world_pts_scratch[i0];
+                let p1 = world_pts_scratch[i1];
+                let p2 = world_pts_scratch[i2];
+                if !all_finite3(p0) || !all_finite3(p1) || !all_finite3(p2) {
+                    continue;
+                }
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let area_vec = cross_f32(e1, e2);
+                if dot_f32(area_vec, area_vec) <= 1e-18 {
+                    continue;
+                }
+                let geom_n = normalize_f32(area_vec);
+                let (n0, n1, n2) = if has_corner_normals {
+                    (
+                        normalize_or(world_nrms_scratch[base], geom_n),
+                        normalize_or(world_nrms_scratch[c1], geom_n),
+                        normalize_or(world_nrms_scratch[c2], geom_n),
+                    )
+                } else {
+                    (geom_n, geom_n, geom_n)
+                };
+                if has_corner_uvs {
+                    let uv0 = mesh.triangle_corner_uvs[base];
+                    let uv1 = mesh.triangle_corner_uvs[c1];
+                    let uv2 = mesh.triangle_corner_uvs[c2];
+                    tmp_static.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
+                } else {
+                    tmp_static.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
+                }
+            }
+            if has_shared_prototypes {
+                static_world_tris.extend(tmp_static.triangles);
+            } else {
+                rt_scene.triangles.extend(tmp_static.triangles);
+            }
         }
 
-        if rt_scene.triangles.is_empty() {
+        if has_shared_prototypes && !static_world_tris.is_empty() {
+            let static_pid = rt_scene.add_prototype(&static_world_tris);
+            rt_scene.add_instance(RtInstance::identity(static_pid));
+        }
+
+        if rt_scene.logical_triangle_count() == 0 {
             return Err("USD stage produced zero visible valid triangles".into());
         }
         if !bmin[0].is_finite() {
@@ -618,10 +918,16 @@ impl PreparedRtScene {
         }
 
         let _ = default_mat_id;
+        if !rt_scene.instances.is_empty() && !rt_scene.triangles.is_empty() {
+            let light_tris = std::mem::take(&mut rt_scene.triangles);
+            let lpid = rt_scene.add_prototype(&light_tris);
+            rt_scene.add_instance(RtInstance::identity(lpid));
+        }
+        rt_scene
+            .ensure_lights_ready()
+            .map_err(|e| format!("light extraction failed: {e}"))?;
         let scene_prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
-        let t_bvh = std::time::Instant::now();
-        rt_scene.build_bvh().map_err(|e| format!("BVH build failed: {e}"))?;
-        let bvh_prep_ms = t_bvh.elapsed().as_secs_f64() * 1e3;
+        let bvh_prep_ms = 0.0;
 
         let camera = if let Some(cam_spec) = usd.primary_camera() {
             ThinLensCamera::from_usd_camera(cam_spec, up_axis_z, scene_scale)
@@ -637,8 +943,14 @@ impl PreparedRtScene {
         }
 
         let active_light_count = rt_scene.lights.len() + usize::from(env.enabled) + usize::from(env.sun_enabled);
+        let triangle_count = rt_scene.logical_triangle_count();
+        let prototype_count = rt_scene.prototypes.len();
+        let instance_count = rt_scene.instances.len();
         Ok(Self {
-            triangle_count: rt_scene.triangles.len(),
+            scene_id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
+            triangle_count,
+            prototype_count,
+            instance_count,
             rt_scene,
             camera,
             env,
@@ -651,6 +963,8 @@ impl PreparedRtScene {
             active_light_count,
             up_axis: up_axis_str,
             scene_scale,
+            usd_backend: usd_backend_label(usd.backend).to_owned(),
+            usd_selection_reason: "from_usd_render_scene".to_owned(),
             usd_load_ms: 0.0,
             scene_prep_ms,
             bvh_prep_ms,
@@ -662,6 +976,9 @@ impl PreparedRtScene {
         let mut svc = RayQueryService::new(rt_backend)
             .map_err(|e| format!("failed to initialize RayQueryService: {e}"))?;
         let mut scene_copy = self.rt_scene.clone();
+        scene_copy
+            .materialize_world_triangles()
+            .map_err(|e| format!("RayQueryService materialize failed: {e}"))?;
         svc.upload_scene(&mut scene_copy)
             .map_err(|e| format!("RayQueryService upload_scene failed: {e}"))?;
         Ok(svc)
@@ -822,12 +1139,8 @@ impl PreparedRtScene {
             }
         }
 
-        // Convert settled hair strands into tangent-aligned anisotropic MAT_HAIR ribbons.
-        let eye_pos = [
-            panel.camera.eye[0] as f32,
-            panel.camera.eye[1] as f32,
-            panel.camera.eye[2] as f32,
-        ];
+        // Convert settled hair strands into continuous, parallel-transported 3-sided smooth tubes
+        // (`BasisCurves` tube tessellation) — eliminates camera-facing ribbon starbursts & twists.
         if include_hair {
             let mut hair_mat_cache: HashMap<(u32, u16, u16, u16), u32> = HashMap::new();
             for (s_idx, strand) in bundle.hair.strands.iter().enumerate() {
@@ -850,9 +1163,9 @@ impl PreparedRtScene {
                         f64::from(strand.pheomelanin) * 0.45,
                     );
                     let col = [
-                        ((-0.20 * sigma_a.x).exp() * 0.82).clamp(0.10, 0.85) as f32,
-                        ((-0.22 * sigma_a.y).exp() * 0.78).clamp(0.08, 0.81) as f32,
-                        ((-0.22 * sigma_a.z).exp() * 0.66).clamp(0.06, 0.72) as f32,
+                        ((-0.20 * sigma_a.x).exp() * 0.88).clamp(0.14, 0.90) as f32,
+                        ((-0.22 * sigma_a.y).exp() * 0.84).clamp(0.11, 0.86) as f32,
+                        ((-0.22 * sigma_a.z).exp() * 0.72).clamp(0.08, 0.78) as f32,
                     ];
                     let rough = strand.roughness.clamp(0.18, 0.60);
                     let mut gm = GpuRtMaterial::hair(col, rough, (rough * 1.15).clamp(0.12, 0.65), -0.04);
@@ -862,40 +1175,7 @@ impl PreparedRtScene {
                     rt_scene.add_material(gm)
                 });
 
-                let seg_count = (pts.len() - 1).max(1) as f32;
-                for k in 0..(pts.len() - 1) {
-                    let p0 = pts[k];
-                    let p1 = pts[k + 1];
-                    let r0 = strand.radii[k].clamp(0.00045, 0.02);
-                    let r1 = strand.radii[k + 1].clamp(0.00045, 0.02);
-                    let seg = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                    if dot_f32(seg, seg) <= 1e-12 {
-                        continue;
-                    }
-                    let strand_dir = normalize_f32(seg);
-                    let mid = [
-                        0.5 * (p0[0] + p1[0]),
-                        0.5 * (p0[1] + p1[1]),
-                        0.5 * (p0[2] + p1[2]),
-                    ];
-                    let to_cam = [eye_pos[0] - mid[0], eye_pos[1] - mid[1], eye_pos[2] - mid[2]];
-                    let side = normalize_f32(cross_f32(seg, to_cam));
-                    let front_n = normalize_f32(cross_f32(side, seg));
-                    let a = [p0[0] - side[0] * r0, p0[1] - side[1] * r0, p0[2] - side[2] * r0];
-                    let b = [p0[0] + side[0] * r0, p0[1] + side[1] * r0, p0[2] + side[2] * r0];
-                    let c = [p1[0] + side[0] * r1, p1[1] + side[1] * r1, p1[2] + side[2] * r1];
-                    let d = [p1[0] - side[0] * r1, p1[1] - side[1] * r1, p1[2] - side[2] * r1];
-                    let v0 = (k as f32) / seg_count;
-                    let v1 = ((k + 1) as f32) / seg_count;
-                    rt_scene.add_triangle_full(
-                        a, b, c, front_n, front_n, front_n, strand_dir, strand_dir, strand_dir, 1.0,
-                        [0.0, v0], [1.0, v0], [1.0, v1], TRI_FLAG_DOUBLE_SIDED, hmat_id,
-                    );
-                    rt_scene.add_triangle_full(
-                        a, c, d, front_n, front_n, front_n, strand_dir, strand_dir, strand_dir, 1.0,
-                        [0.0, v0], [1.0, v1], [0.0, v1], TRI_FLAG_DOUBLE_SIDED, hmat_id,
-                    );
-                }
+                add_hair_strand_tube(&mut rt_scene, pts, &strand.radii, hmat_id);
             }
         }
 
@@ -980,20 +1260,20 @@ impl PreparedRtScene {
         };
         let mid_lin = dec(bundle.turnaround.lighting.backdrop_mid_srgb);
         let bg_lin = [
-            (mid_lin[0] * 1.95).clamp(0.85, 1.55),
-            (mid_lin[1] * 1.95).clamp(0.85, 1.55),
-            (mid_lin[2] * 1.95).clamp(0.85, 1.55),
+            (mid_lin[0] * 1.45).clamp(0.75, 0.92),
+            (mid_lin[1] * 1.45).clamp(0.75, 0.92),
+            (mid_lin[2] * 1.45).clamp(0.75, 0.92),
         ];
-        // Grounded neutral studio cyclorama floor plane at character foot sole for crisp contact shadows.
+        // Grounded neutral studio cyclorama floor + backdrop plane for crisp contact shadows and directional key/fill depth.
         let floor_y = if bmin[1].is_finite() { bmin[1] - 0.0005 } else { -0.0005 };
         let floor_mat = rt_scene.add_material(GpuRtMaterial::metallic_roughness(
             [
-                (mid_lin[0] * 1.32).clamp(0.55, 0.96),
-                (mid_lin[1] * 1.32).clamp(0.55, 0.96),
-                (mid_lin[2] * 1.32).clamp(0.55, 0.96),
+                (mid_lin[0] * 1.32).clamp(0.68, 0.88),
+                (mid_lin[1] * 1.32).clamp(0.68, 0.88),
+                (mid_lin[2] * 1.32).clamp(0.68, 0.88),
             ],
             0.0,
-            0.88,
+            0.90,
         ));
         rt_scene.add_quad(
             [-3.5, floor_y, -3.5],
@@ -1003,10 +1283,11 @@ impl PreparedRtScene {
             floor_mat,
         );
 
+        rt_scene
+            .ensure_lights_ready()
+            .map_err(|e| format!("light extraction failed: {e}"))?;
         let scene_prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
-        let t_bvh = std::time::Instant::now();
-        rt_scene.build_bvh().map_err(|e| format!("BVH build failed: {e}"))?;
-        let bvh_prep_ms = t_bvh.elapsed().as_secs_f64() * 1e3;
+        let bvh_prep_ms = 0.0;
 
         let aspect = 16.0 / 9.0;
         let pinhole = crate::scene::Camera {
@@ -1029,14 +1310,18 @@ impl PreparedRtScene {
             horizon: mid_lin,
             sun_enabled: false,
             hdri_enabled: gpu_hdri.is_some(),
-            hdri_intensity: 0.92,
+            hdri_intensity: 0.46,
             hdri_rotation_rad: 0.0,
             ..RtEnvironment::default()
         };
 
         let active_light_count = rt_scene.lights.len() + 1;
+        let triangle_count = rt_scene.logical_triangle_count();
         Ok(Self {
-            triangle_count: rt_scene.triangles.len(),
+            scene_id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
+            triangle_count,
+            prototype_count: rt_scene.prototypes.len(),
+            instance_count: rt_scene.instances.len(),
             rt_scene,
             camera,
             env,
@@ -1049,57 +1334,408 @@ impl PreparedRtScene {
             active_light_count,
             up_axis: "Y".to_owned(),
             scene_scale: 1.0,
+            usd_backend: "bschar01".to_owned(),
+            usd_selection_reason: "BSCHAR01 CharacterBundle".to_owned(),
             usd_load_ms: 0.0,
             scene_prep_ms,
             bvh_prep_ms,
         })
     }
 
-    /// Executes the unified GPU or CPU path tracer with optional `JointATrousDenoiser` and OCIO ACES 2.0 / Khronos.
+    /// Executes the unified GPU or CPU path tracer using a single-shot [`RenderSession`].
+    /// For warm multi-frame rendering without re-initializing GPU/OIDN/OCIO state, prefer [`RenderSession::render`].
     pub fn render(&mut self, params: &RtJobParams) -> Result<RtJobOutput, String> {
-        let aspect = f64::from(params.width.max(1)) / f64::from(params.height.max(1));
-        let rt_cam: RtCamera = self.camera.to_rt_camera(aspect);
+        let mut session = RenderSession::new();
+        session.render(self, params)
+    }
+}
 
-        let aces_ctx = match params.color_pipeline {
-            ColorPipeline::OcioAces2 => Some(Aces2ColorContext::new(65)?),
-            ColorPipeline::Khronos => None,
+/// Persistent rendering session caching GPU device/pipelines, uploaded scene/BLAS/TLAS,
+/// baked `65^3` ACES2/Khronos LUTs, and persistent `OidnDenoiser` CUDA/CPU device + filter buffers
+/// across warm renders.
+pub struct RenderSession {
+    gpu: Option<GpuPathTracer>,
+    uploaded_scene_id: Option<u64>,
+    uploaded_rt_backend: Option<RayTracingBackend>,
+    uploaded_lut_key: Option<(ColorPipeline, u32)>,
+    uploaded_hdri_scene_id: Option<u64>,
+    aces_ctx: Option<Aces2ColorContext>,
+    khronos_lut: Option<GpuLut3D>,
+    oidn_selector: Option<DenoiserSelector>,
+    oidn_cuda: Option<OidnDenoiser>,
+    oidn_cpu: Option<OidnDenoiser>,
+}
+
+impl Default for RenderSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderSession {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            gpu: None,
+            uploaded_scene_id: None,
+            uploaded_rt_backend: None,
+            uploaded_lut_key: None,
+            uploaded_hdri_scene_id: None,
+            aces_ctx: None,
+            khronos_lut: None,
+            oidn_selector: None,
+            oidn_cuda: None,
+            oidn_cpu: None,
+        }
+    }
+
+    /// Invalidates cached scene upload state (e.g. if `scene.rt_scene` was mutated externally).
+    pub fn invalidate_scene(&mut self) {
+        self.uploaded_scene_id = None;
+        self.uploaded_hdri_scene_id = None;
+    }
+
+    /// Updates instance transforms/materials on an already-uploaded instanced scene via TLAS-only rebuild.
+    pub fn update_tlas_instances(
+        &mut self,
+        scene: &mut PreparedRtScene,
+        instances: &[RtInstance],
+    ) -> Result<f64, String> {
+        if self.uploaded_scene_id != Some(scene.scene_id) {
+            return Err("scene is not currently uploaded to this RenderSession".to_owned());
+        }
+        let pt = self
+            .gpu
+            .as_mut()
+            .ok_or_else(|| "GpuPathTracer not initialized".to_owned())?;
+        scene.rt_scene.instances = instances.to_vec();
+        pt.update_tlas_instances(instances)
+            .map_err(|e| format!("TLAS update failed: {e}"))
+    }
+
+    fn ensure_aces(&mut self) -> Result<&Aces2ColorContext, String> {
+        if self.aces_ctx.is_none() {
+            self.aces_ctx = Some(Aces2ColorContext::new(65)?);
+        }
+        Ok(self.aces_ctx.as_ref().expect("aces_ctx initialized"))
+    }
+
+    fn ensure_khronos_lut(&mut self) -> Result<&GpuLut3D, String> {
+        if self.khronos_lut.is_none() {
+            self.khronos_lut = Some(bake_khronos_gpu_lut3d(65)?);
+        }
+        Ok(self.khronos_lut.as_ref().expect("khronos_lut initialized"))
+    }
+
+    fn ensure_gpu(&mut self, rt_backend: RayTracingBackend) -> Result<&mut GpuPathTracer, String> {
+        let need_new = match self.gpu.as_ref() {
+            None => true,
+            Some(pt) => {
+                rt_backend == RayTracingBackend::HardwareRayQuery && !pt.supports_hardware_ray_query()
+            }
         };
-        let khronos_lut = match (params.backend, params.color_pipeline) {
-            (RenderBackend::Gpu, ColorPipeline::Khronos) => Some(bake_khronos_gpu_lut3d(65)?),
-            _ => None,
+        if need_new {
+            let pt = GpuPathTracer::with_rt_backend(rt_backend)
+                .map_err(|e| format!("failed to initialize GpuPathTracer: {e}"))?;
+            self.gpu = Some(pt);
+            self.uploaded_scene_id = None;
+            self.uploaded_rt_backend = None;
+            self.uploaded_lut_key = None;
+            self.uploaded_hdri_scene_id = None;
+        }
+        let pt = self.gpu.as_mut().expect("gpu initialized");
+        pt.set_rt_backend(rt_backend)
+            .map_err(|e| format!("set_rt_backend failed: {e}"))?;
+        Ok(pt)
+    }
+
+    fn get_or_init_oidn(&mut self, pref: OidnDevicePreference) -> Result<&OidnDenoiser, String> {
+        match pref {
+            OidnDevicePreference::Cuda => {
+                if self.oidn_cuda.is_none() {
+                    let d = OidnDenoiser::discover(OidnConfig {
+                        device: OidnDevicePreference::Cuda,
+                        ..OidnConfig::default()
+                    })
+                    .map_err(|e| format!("OIDN 2.5.1 CUDA unavailable: {e}"))?;
+                    self.oidn_cuda = Some(d);
+                }
+                Ok(self.oidn_cuda.as_ref().expect("oidn_cuda initialized"))
+            }
+            OidnDevicePreference::Cpu | OidnDevicePreference::Auto => {
+                if self.oidn_cpu.is_none() {
+                    let d = OidnDenoiser::discover(OidnConfig {
+                        device: OidnDevicePreference::Cpu,
+                        ..OidnConfig::default()
+                    })
+                    .map_err(|e| format!("OIDN 2.5.1 CPU unavailable: {e}"))?;
+                    self.oidn_cpu = Some(d);
+                }
+                Ok(self.oidn_cpu.as_ref().expect("oidn_cpu initialized"))
+            }
+        }
+    }
+
+    fn denoise_cached(
+        &mut self,
+        width: u32,
+        height: u32,
+        beauty_rgba32f: &[[f32; 4]],
+        albedo_rgba32f: Option<&[[f32; 4]]>,
+        normal_rgba32f: Option<&[[f32; 4]]>,
+        mode: DenoiserMode,
+    ) -> Result<(Vec<[f32; 4]>, f64, String, String), String> {
+        let px = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "denoiser image dimensions overflow".to_string())?;
+        if beauty_rgba32f.len() != px {
+            return Err(format!(
+                "beauty buffer length {} != expected {px} ({width}x{height})",
+                beauty_rgba32f.len()
+            ));
+        }
+        if mode == DenoiserMode::None {
+            return Ok((
+                beauty_rgba32f.to_vec(),
+                0.0,
+                "none".to_owned(),
+                "denoising disabled".to_owned(),
+            ));
+        }
+
+        let beauty_flat = flatten_rgba32f(beauty_rgba32f);
+        let albedo_flat = albedo_rgba32f.map(flatten_rgba32f);
+        let normal_flat = normal_rgba32f.map(flatten_rgba32f);
+        let input = DenoiseInput {
+            width,
+            height,
+            beauty_rgba32f: &beauty_flat,
+            albedo: albedo_flat.as_deref().map(AovBuffer::rgba32f),
+            normal: normal_flat.as_deref().map(AovBuffer::rgba32f),
+            temporal_variance: None,
+            prev_denoised_rgba32f: None,
         };
+
+        let t0 = std::time::Instant::now();
+        let (mut denoised_vec, used_label, reason) = match mode {
+            DenoiserMode::None => unreachable!(),
+            DenoiserMode::ATrous => {
+                let d = JointATrousDenoiser::default();
+                let out = d
+                    .denoise(&input)
+                    .map_err(|e| format!("JointATrousDenoiser failed: {e}"))?;
+                (
+                    out.rgba32f,
+                    "joint-atrous".to_owned(),
+                    "explicit JointATrousDenoiser requested".to_owned(),
+                )
+            }
+            DenoiserMode::OidnCuda => {
+                let d = self.get_or_init_oidn(OidnDevicePreference::Cuda)?;
+                let out = d
+                    .denoise(&input)
+                    .map_err(|e| format!("OIDN 2.5.1 CUDA denoise failed: {e}"))?;
+                (
+                    out.rgba32f,
+                    "oidn-cuda".to_owned(),
+                    format!("explicit OIDN 2.5.1 CUDA ({})", d.device_description()),
+                )
+            }
+            DenoiserMode::OidnCpu => {
+                let d = self.get_or_init_oidn(OidnDevicePreference::Cpu)?;
+                let out = d
+                    .denoise(&input)
+                    .map_err(|e| format!("OIDN 2.5.1 CPU denoise failed: {e}"))?;
+                (
+                    out.rgba32f,
+                    "oidn-cpu".to_owned(),
+                    format!("explicit OIDN 2.5.1 CPU ({})", d.device_description()),
+                )
+            }
+            DenoiserMode::OidnDetail => {
+                let d = self.get_or_init_oidn(OidnDevicePreference::Cuda)?;
+                let mut out = d
+                    .denoise(&input)
+                    .map_err(|e| format!("OIDN 2.5.1 CUDA denoise failed: {e}"))?;
+                restore_detail_over_oidn(
+                    width,
+                    height,
+                    &beauty_flat,
+                    &mut out.rgba32f,
+                    input.albedo,
+                    input.normal,
+                    DetailPreservingOidnConfig::default(),
+                )
+                .map_err(|e| format!("detail-preserving OIDN blend failed: {e}"))?;
+                (
+                    out.rgba32f,
+                    "oidn-detail".to_owned(),
+                    format!(
+                        "explicit detail-preserving OIDN 2.5.1 CUDA ({})",
+                        d.device_description()
+                    ),
+                )
+            }
+            DenoiserMode::Auto => {
+                if self.oidn_selector.is_none() {
+                    self.oidn_selector = Some(DenoiserSelector::probe_runtime());
+                }
+                let selector = *self.oidn_selector.as_ref().expect("selector initialized");
+                let workload = DenoiserWorkload {
+                    width,
+                    height,
+                    frame_count: 1,
+                    has_albedo: albedo_flat.is_some(),
+                    has_normal: normal_flat.is_some(),
+                    has_temporal_history: false,
+                    prefer_quality: true,
+                };
+                let decision = selector.select(workload);
+                match decision.backend {
+                    DenoiserBackendKind::JointATrous => {
+                        let out = JointATrousDenoiser::default()
+                            .denoise(&input)
+                            .map_err(|e| format!("JointATrousDenoiser failed: {e}"))?;
+                        (out.rgba32f, "joint-atrous".to_owned(), decision.reason)
+                    }
+                    DenoiserBackendKind::OidnCuda | DenoiserBackendKind::OidnCpu => {
+                        let pref = if decision.backend == DenoiserBackendKind::OidnCuda {
+                            OidnDevicePreference::Cuda
+                        } else {
+                            OidnDevicePreference::Cpu
+                        };
+                        let res = self
+                            .get_or_init_oidn(pref)
+                            .and_then(|d| d.denoise(&input).map_err(|e| e.to_string()));
+                        match res {
+                            Ok(mut out) => {
+                                if input.albedo.is_some() || input.normal.is_some() {
+                                    let _ = restore_detail_over_oidn(
+                                        width,
+                                        height,
+                                        &beauty_flat,
+                                        &mut out.rgba32f,
+                                        input.albedo,
+                                        input.normal,
+                                        DetailPreservingOidnConfig::default(),
+                                    );
+                                }
+                                let lbl = if decision.backend == DenoiserBackendKind::OidnCuda {
+                                    "oidn-detail-cuda"
+                                } else {
+                                    "oidn-detail-cpu"
+                                };
+                                (out.rgba32f, lbl.to_owned(), decision.reason)
+                            }
+                            Err(err) => {
+                                let out = JointATrousDenoiser::default().denoise(&input).map_err(|e| {
+                                    format!("JointATrous fallback failed after `{err}`: {e}")
+                                })?;
+                                (
+                                    out.rgba32f,
+                                    "joint-atrous".to_owned(),
+                                    format!(
+                                        "{} runtime denoise failed ({err}); fell back to JointATrousDenoiser",
+                                        backend_label(decision.backend)
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let denoise_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let mut rgba = Vec::with_capacity(px);
+        for (idx, chunk) in denoised_vec.as_chunks::<4>().0.iter().enumerate() {
+            let mut p = *chunk;
+            p[3] = beauty_rgba32f[idx][3];
+            rgba.push(p);
+        }
+        let _ = &mut denoised_vec;
+        Ok((rgba, denoise_ms, used_label, reason))
+    }
+
+    /// Renders `scene` using cached GPU, LUT, and OIDN state where unchanged.
+    pub fn render(
+        &mut self,
+        scene: &mut PreparedRtScene,
+        params: &RtJobParams,
+    ) -> Result<RtJobOutput, String> {
+        let aspect = f64::from(params.width.max(1)) / f64::from(params.height.max(1));
+        let rt_cam: RtCamera = scene.camera.to_rt_camera(aspect);
+
         let effective_denoiser = params.effective_denoiser_mode();
         let need_aovs = params.output_aovs || effective_denoiser != DenoiserMode::None;
 
         match params.backend {
             RenderBackend::Gpu => {
-                let mut pt = GpuPathTracer::with_rt_backend(params.rt_backend)
-                    .map_err(|e| format!("failed to initialize GpuPathTracer: {e}"))?;
-                let adapter_name = format!("{} ({})", pt.adapter_name(), pt.backend());
-                let t_up = std::time::Instant::now();
-                pt.upload_scene(&mut self.rt_scene)
-                    .map_err(|e| format!("GPU upload_scene failed: {e}"))?;
-                let gpu_upload_ms = t_up.elapsed().as_secs_f64() * 1e3;
-                let accel_stats = pt.last_accel_build_stats().unwrap_or_default();
+                match params.color_pipeline {
+                    ColorPipeline::OcioAces2 => {
+                        self.ensure_aces()?;
+                    }
+                    ColorPipeline::Khronos => {
+                        self.ensure_khronos_lut()?;
+                    }
+                }
+                let _ = self.ensure_gpu(params.rt_backend)?;
+                let active_rt = self.gpu.as_ref().unwrap().active_rt_backend();
+                let need_upload = self.uploaded_scene_id != Some(scene.scene_id)
+                    || (active_rt == RayTracingBackend::ComputeBvh
+                        && self.uploaded_rt_backend != Some(RayTracingBackend::ComputeBvh));
 
-                if self.env.hdri_enabled
-                    && let Some(ref hdri) = self.gpu_hdri
+                let gpu_upload_ms = if need_upload {
+                    let t_up = std::time::Instant::now();
+                    self.gpu
+                        .as_mut()
+                        .unwrap()
+                        .upload_scene(&mut scene.rt_scene)
+                        .map_err(|e| format!("GPU upload_scene failed: {e}"))?;
+                    self.uploaded_scene_id = Some(scene.scene_id);
+                    self.uploaded_rt_backend = Some(active_rt);
+                    self.uploaded_hdri_scene_id = None;
+                    self.uploaded_lut_key = None;
+                    t_up.elapsed().as_secs_f64() * 1e3
+                } else {
+                    0.0
+                };
+
+                let pt = self.gpu.as_mut().unwrap();
+                let adapter_name = format!("{} ({})", pt.adapter_name(), pt.backend());
+                let accel_stats = pt.last_accel_build_stats().unwrap_or_default();
+                let bvh_prep_ms = if need_upload {
+                    scene.bvh_prep_ms + accel_stats.bvh_build_ms
+                } else {
+                    0.0
+                };
+
+                if scene.env.hdri_enabled
+                    && self.uploaded_hdri_scene_id != Some(scene.scene_id)
+                    && let Some(ref hdri) = scene.gpu_hdri
                 {
                     pt.set_hdri_env(Some(hdri))
                         .map_err(|e| format!("GPU set_hdri_env failed: {e}"))?;
+                    self.uploaded_hdri_scene_id = Some(scene.scene_id);
                 }
 
-                let tone_map = if let Some(ref ctx) = aces_ctx {
-                    pt.set_lut3d(Some(&ctx.gpu_lut))
-                        .map_err(|e| format!("GPU set_lut3d failed: {e}"))?;
-                    RtToneMapMode::Lut3D
-                } else if let Some(ref klut) = khronos_lut {
-                    pt.set_lut3d(Some(klut))
-                        .map_err(|e| format!("GPU set_lut3d failed: {e}"))?;
-                    RtToneMapMode::Lut3D
-                } else {
-                    RtToneMapMode::AcesFilmic
-                };
+                let desired_lut_key = (params.color_pipeline, 65_u32);
+                if self.uploaded_lut_key != Some(desired_lut_key) {
+                    match params.color_pipeline {
+                        ColorPipeline::OcioAces2 => {
+                            let ctx = self.aces_ctx.as_ref().unwrap();
+                            pt.set_lut3d(Some(&ctx.gpu_lut))
+                                .map_err(|e| format!("GPU set_lut3d failed: {e}"))?;
+                        }
+                        ColorPipeline::Khronos => {
+                            let klut = self.khronos_lut.as_ref().unwrap();
+                            pt.set_lut3d(Some(klut))
+                                .map_err(|e| format!("GPU set_lut3d failed: {e}"))?;
+                        }
+                    }
+                    self.uploaded_lut_key = Some(desired_lut_key);
+                }
+                let tone_map = RtToneMapMode::Lut3D;
 
                 let rt_options = RtRenderOptions {
                     params: RtRenderParams {
@@ -1121,7 +1757,7 @@ impl PreparedRtScene {
                 };
                 let t_trace_all = std::time::Instant::now();
                 let out = pt
-                    .render_with_options(&rt_cam, &self.env, &rt_options)
+                    .render_with_options(&rt_cam, &scene.env, &rt_options)
                     .map_err(|e| format!("GPU render failed: {e}"))?;
                 let total_gpu_exec_ms = t_trace_all.elapsed().as_secs_f64() * 1e3;
                 let readback_ms = (total_gpu_exec_ms - out.wall_ms).max(0.0);
@@ -1138,7 +1774,7 @@ impl PreparedRtScene {
                     denoiser_used,
                     denoiser_reason,
                 ) = if effective_denoiser != DenoiserMode::None {
-                    let (denoised_hdr, d_ms, used, reason) = denoise_hdr_with_mode(
+                    let (denoised_hdr, d_ms, used, reason) = self.denoise_cached(
                         out.width,
                         out.height,
                         &raw_hdr,
@@ -1152,7 +1788,7 @@ impl PreparedRtScene {
                         out.height,
                         &denoised_hdr,
                         params.color_pipeline,
-                        aces_ctx.as_ref(),
+                        self.aces_ctx.as_ref(),
                     )?;
                     let disp_ms = t_disp.elapsed().as_secs_f64() * 1e3;
                     (denoised_hdr, disp, Some(raw_hdr), d_ms, disp_ms, used, reason)
@@ -1177,7 +1813,7 @@ impl PreparedRtScene {
                     active_rt_backend: out.active_backend,
                     adapter_name,
                     color_pipeline: params.color_pipeline,
-                    triangle_count: self.triangle_count,
+                    triangle_count: scene.triangle_count,
                     total_rays: out.total_rays,
                     wall_ms: out.wall_ms,
                     mrays_per_sec: out.mrays_per_sec,
@@ -1188,9 +1824,9 @@ impl PreparedRtScene {
                     denoiser_reason,
                     denoise_ms,
                     stage_timings: StageTimings {
-                        usd_load_ms: self.usd_load_ms,
-                        scene_prep_ms: self.scene_prep_ms,
-                        bvh_prep_ms: self.bvh_prep_ms,
+                        usd_load_ms: scene.usd_load_ms,
+                        scene_prep_ms: scene.scene_prep_ms,
+                        bvh_prep_ms,
                         gpu_upload_ms,
                         trace_ms: out.wall_ms,
                         readback_ms,
@@ -1198,8 +1834,8 @@ impl PreparedRtScene {
                         display_encode_ms,
                     },
                     output_sha256,
-                    camera_count: self.authored_camera_count.max(1),
-                    light_count: self.active_light_count,
+                    camera_count: scene.authored_camera_count.max(1),
+                    light_count: scene.active_light_count,
                     display_rgba8,
                     hdr_rgba32f: hdr,
                     noisy_hdr_rgba32f,
@@ -1208,6 +1844,20 @@ impl PreparedRtScene {
                 })
             }
             RenderBackend::Cpu => {
+                if params.color_pipeline == ColorPipeline::OcioAces2 {
+                    self.ensure_aces()?;
+                }
+                let t_bvh = std::time::Instant::now();
+                let need_bvh = scene.rt_scene.bvh_nodes.is_empty();
+                scene
+                    .rt_scene
+                    .ensure_bvh_built()
+                    .map_err(|e| format!("CPU BVH build failed: {e}"))?;
+                let bvh_prep_ms = if need_bvh {
+                    t_bvh.elapsed().as_secs_f64() * 1e3
+                } else {
+                    0.0
+                };
                 let rt_options = RtRenderOptions {
                     params: RtRenderParams {
                         width: params.width,
@@ -1226,15 +1876,15 @@ impl PreparedRtScene {
                     white_balance_tint: params.white_balance_tint,
                     output_aovs: need_aovs,
                 };
-                let gpu_hdri_ref = if self.env.hdri_enabled {
-                    self.gpu_hdri.as_ref()
+                let gpu_hdri_ref = if scene.env.hdri_enabled {
+                    scene.gpu_hdri.as_ref()
                 } else {
                     None
                 };
                 let out = cpu_trace_scene_with_options(
-                    &mut self.rt_scene,
+                    &mut scene.rt_scene,
                     &rt_cam,
-                    &self.env,
+                    &scene.env,
                     gpu_hdri_ref,
                     None,
                     &rt_options,
@@ -1251,7 +1901,7 @@ impl PreparedRtScene {
                     denoiser_used,
                     denoiser_reason,
                 ) = if effective_denoiser != DenoiserMode::None {
-                    let (denoised_hdr, d_ms, used, reason) = denoise_hdr_with_mode(
+                    let (denoised_hdr, d_ms, used, reason) = self.denoise_cached(
                         out.width,
                         out.height,
                         &raw_hdr,
@@ -1276,7 +1926,7 @@ impl PreparedRtScene {
                     params.height,
                     &hdr,
                     params.color_pipeline,
-                    aces_ctx.as_ref(),
+                    self.aces_ctx.as_ref(),
                 )?;
                 let color_ms = t_color.elapsed().as_secs_f64() * 1e3;
                 let wall_ms = out.wall_ms + color_ms + denoise_ms;
@@ -1291,14 +1941,15 @@ impl PreparedRtScene {
                     active_rt_backend: RayTracingBackend::ComputeBvh,
                     adapter_name: "cpu_trace_scene + OCIO2.6 parallel".to_owned(),
                     color_pipeline: params.color_pipeline,
-                    triangle_count: self.triangle_count,
+                    triangle_count: scene.triangle_count,
                     total_rays: out.total_rays,
                     wall_ms,
                     mrays_per_sec,
                     peak_rss_mib: peak_rss_mib(),
                     accel_stats: AccelBuildStats {
                         backend: RayTracingBackend::ComputeBvh,
-                        tri_count: self.triangle_count as u32,
+                        tri_count: scene.triangle_count as u32,
+                        bvh_build_ms: bvh_prep_ms,
                         ..AccelBuildStats::default()
                     },
                     denoised: effective_denoiser != DenoiserMode::None,
@@ -1306,9 +1957,9 @@ impl PreparedRtScene {
                     denoiser_reason,
                     denoise_ms,
                     stage_timings: StageTimings {
-                        usd_load_ms: self.usd_load_ms,
-                        scene_prep_ms: self.scene_prep_ms,
-                        bvh_prep_ms: self.bvh_prep_ms,
+                        usd_load_ms: scene.usd_load_ms,
+                        scene_prep_ms: scene.scene_prep_ms,
+                        bvh_prep_ms,
                         gpu_upload_ms: 0.0,
                         trace_ms: out.wall_ms,
                         readback_ms: 0.0,
@@ -1316,8 +1967,8 @@ impl PreparedRtScene {
                         display_encode_ms: color_ms,
                     },
                     output_sha256,
-                    camera_count: self.authored_camera_count.max(1),
-                    light_count: self.active_light_count,
+                    camera_count: scene.authored_camera_count.max(1),
+                    light_count: scene.active_light_count,
                     display_rgba8,
                     hdr_rgba32f: hdr,
                     noisy_hdr_rgba32f,
@@ -1325,6 +1976,138 @@ impl PreparedRtScene {
                     normal_aov: if params.output_aovs { normal_aov } else { None },
                 })
             }
+        }
+    }
+}
+
+/// Tessellates one hair strand into a continuous 3-sided parallel-transported (Bishop frame)
+/// cylindrical tube (`BasisCurves` tube mesh) so strands never exhibit camera-facing ribbon
+/// starbursts, bowtie twists, or segment gaps at any viewing angle.
+fn add_hair_strand_tube(rt_scene: &mut RtScene, pts: &[[f32; 3]], radii: &[f32], mat_id: u32) {
+    let n_pts = pts.len();
+    if n_pts < 2 {
+        return;
+    }
+    let seg_count = (n_pts - 1) as f32;
+    let mut tangents = Vec::with_capacity(n_pts);
+    for k in 0..n_pts {
+        let dir = if k == 0 {
+            [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]]
+        } else if k + 1 == n_pts {
+            [
+                pts[k][0] - pts[k - 1][0],
+                pts[k][1] - pts[k - 1][1],
+                pts[k][2] - pts[k - 1][2],
+            ]
+        } else {
+            [
+                pts[k + 1][0] - pts[k - 1][0],
+                pts[k + 1][1] - pts[k - 1][1],
+                pts[k + 1][2] - pts[k - 1][2],
+            ]
+        };
+        tangents.push(normalize_or(dir, [0.0, -1.0, 0.0]));
+    }
+
+    // Initial Bishop frame perpendicular to tangents[0]
+    let t0 = tangents[0];
+    let seed_ax = if t0[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let mut u_ax = normalize_f32(cross_f32(t0, seed_ax));
+    let mut v_ax = normalize_f32(cross_f32(t0, u_ax));
+
+    const SIDES: usize = 3;
+    const COS_ANG: [f32; 3] = [1.0, -0.5, -0.5];
+    const SIN_ANG: [f32; 3] = [0.0, 0.866_025_4, -0.866_025_4];
+
+    let mut rings_p: Vec<[[f32; 3]; SIDES]> = Vec::with_capacity(n_pts);
+    let mut rings_n: Vec<[[f32; 3]; SIDES]> = Vec::with_capacity(n_pts);
+    for k in 0..n_pts {
+        let tk = tangents[k];
+        if k > 0 {
+            // Parallel transport u_ax onto plane perpendicular to tk
+            let dot_tu = dot_f32(u_ax, tk);
+            let proj = [
+                u_ax[0] - tk[0] * dot_tu,
+                u_ax[1] - tk[1] * dot_tu,
+                u_ax[2] - tk[2] * dot_tu,
+            ];
+            u_ax = normalize_or(proj, u_ax);
+            v_ax = normalize_or(cross_f32(tk, u_ax), v_ax);
+        }
+        let r = radii
+            .get(k)
+            .copied()
+            .unwrap_or(0.00055)
+            .clamp(0.00025, 0.015);
+        let center = pts[k];
+        let mut rp = [[0.0_f32; 3]; SIDES];
+        let mut rn = [[0.0_f32; 3]; SIDES];
+        for s in 0..SIDES {
+            let nx = u_ax[0] * COS_ANG[s] + v_ax[0] * SIN_ANG[s];
+            let ny = u_ax[1] * COS_ANG[s] + v_ax[1] * SIN_ANG[s];
+            let nz = u_ax[2] * COS_ANG[s] + v_ax[2] * SIN_ANG[s];
+            rn[s] = normalize_f32([nx, ny, nz]);
+            rp[s] = [
+                center[0] + rn[s][0] * r,
+                center[1] + rn[s][1] * r,
+                center[2] + rn[s][2] * r,
+            ];
+        }
+        rings_p.push(rp);
+        rings_n.push(rn);
+    }
+
+    for k in 0..(n_pts - 1) {
+        let p_a = &rings_p[k];
+        let p_b = &rings_p[k + 1];
+        let n_a = &rings_n[k];
+        let n_b = &rings_n[k + 1];
+        let ta = tangents[k];
+        let tb = tangents[k + 1];
+        let v0 = (k as f32) / seg_count;
+        let v1 = ((k + 1) as f32) / seg_count;
+        for s in 0..SIDES {
+            let s_next = (s + 1) % SIDES;
+            let u0 = (s as f32) / (SIDES as f32);
+            let u1 = ((s + 1) as f32) / (SIDES as f32);
+            rt_scene.add_triangle_full(
+                p_a[s],
+                p_a[s_next],
+                p_b[s_next],
+                n_a[s],
+                n_a[s_next],
+                n_b[s_next],
+                ta,
+                ta,
+                tb,
+                1.0,
+                [u0, v0],
+                [u1, v0],
+                [u1, v1],
+                TRI_FLAG_DOUBLE_SIDED,
+                mat_id,
+            );
+            rt_scene.add_triangle_full(
+                p_a[s],
+                p_b[s_next],
+                p_b[s],
+                n_a[s],
+                n_b[s_next],
+                n_b[s],
+                ta,
+                tb,
+                tb,
+                1.0,
+                [u0, v0],
+                [u1, v1],
+                [u0, v1],
+                TRI_FLAG_DOUBLE_SIDED,
+                mat_id,
+            );
         }
     }
 }
@@ -1361,136 +2144,7 @@ fn flatten_rgba32f(buf: &[[f32; 4]]) -> Vec<f32> {
     out
 }
 
-fn denoise_hdr_with_mode(
-    width: u32,
-    height: u32,
-    beauty_rgba32f: &[[f32; 4]],
-    albedo_rgba32f: Option<&[[f32; 4]]>,
-    normal_rgba32f: Option<&[[f32; 4]]>,
-    mode: DenoiserMode,
-) -> Result<(Vec<[f32; 4]>, f64, String, String), String> {
-    let px = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| "denoiser image dimensions overflow".to_string())?;
-    if beauty_rgba32f.len() != px {
-        return Err(format!(
-            "beauty buffer length {} != expected {px} ({width}x{height})",
-            beauty_rgba32f.len()
-        ));
-    }
-    if mode == DenoiserMode::None {
-        return Ok((
-            beauty_rgba32f.to_vec(),
-            0.0,
-            "none".to_owned(),
-            "denoising disabled".to_owned(),
-        ));
-    }
-
-    let beauty_flat = flatten_rgba32f(beauty_rgba32f);
-    let albedo_flat = albedo_rgba32f.map(flatten_rgba32f);
-    let normal_flat = normal_rgba32f.map(flatten_rgba32f);
-    let input = DenoiseInput {
-        width,
-        height,
-        beauty_rgba32f: &beauty_flat,
-        albedo: albedo_flat.as_deref().map(AovBuffer::rgba32f),
-        normal: normal_flat.as_deref().map(AovBuffer::rgba32f),
-        temporal_variance: None,
-        prev_denoised_rgba32f: None,
-    };
-
-    let t0 = std::time::Instant::now();
-    let (denoised, used_label, reason) = match mode {
-        DenoiserMode::None => unreachable!(),
-        DenoiserMode::ATrous => {
-            let d = JointATrousDenoiser::default();
-            let out = d
-                .denoise(&input)
-                .map_err(|e| format!("JointATrousDenoiser failed: {e}"))?;
-            (
-                out,
-                "joint-atrous".to_owned(),
-                "explicit JointATrousDenoiser requested".to_owned(),
-            )
-        }
-        DenoiserMode::OidnCuda => {
-            let d = OidnDenoiser::discover(OidnConfig {
-                device: OidnDevicePreference::Cuda,
-                ..OidnConfig::default()
-            })
-            .map_err(|e| format!("OIDN 2.5.1 CUDA unavailable: {e}"))?;
-            let out = d
-                .denoise(&input)
-                .map_err(|e| format!("OIDN 2.5.1 CUDA denoise failed: {e}"))?;
-            (
-                out,
-                "oidn-cuda".to_owned(),
-                format!("explicit OIDN 2.5.1 CUDA ({})", d.device_description()),
-            )
-        }
-        DenoiserMode::OidnCpu => {
-            let d = OidnDenoiser::discover(OidnConfig {
-                device: OidnDevicePreference::Cpu,
-                ..OidnConfig::default()
-            })
-            .map_err(|e| format!("OIDN 2.5.1 CPU unavailable: {e}"))?;
-            let out = d
-                .denoise(&input)
-                .map_err(|e| format!("OIDN 2.5.1 CPU denoise failed: {e}"))?;
-            (
-                out,
-                "oidn-cpu".to_owned(),
-                format!("explicit OIDN 2.5.1 CPU ({})", d.device_description()),
-            )
-        }
-        DenoiserMode::Auto => {
-            let selector = DenoiserSelector::probe_runtime();
-            let workload = DenoiserWorkload {
-                width,
-                height,
-                frame_count: 1,
-                has_albedo: albedo_flat.is_some(),
-                has_normal: normal_flat.is_some(),
-                has_temporal_history: false,
-                prefer_quality: true,
-            };
-            let (decision, denoiser) = selector.select_and_build(workload, OidnConfig::default());
-            match denoiser.denoise(&input) {
-                Ok(out) => (out, backend_label(decision.backend).to_owned(), decision.reason),
-                Err(err) if decision.backend != DenoiserBackendKind::JointATrous => {
-                    let fallback = JointATrousDenoiser::default();
-                    let out = fallback
-                        .denoise(&input)
-                        .map_err(|e| format!("JointATrous fallback failed after `{err}`: {e}"))?;
-                    (
-                        out,
-                        "joint-atrous".to_owned(),
-                        format!(
-                            "{} runtime denoise failed ({err}); fell back to JointATrousDenoiser",
-                            backend_label(decision.backend)
-                        ),
-                    )
-                }
-                Err(err) => {
-                    return Err(format!(
-                        "denoiser `{}` failed: {err}",
-                        backend_label(decision.backend)
-                    ));
-                }
-            }
-        }
-    };
-    let denoise_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-    let mut rgba = Vec::with_capacity(px);
-    for (idx, chunk) in denoised.rgba32f.as_chunks::<4>().0.iter().enumerate() {
-        let mut p = *chunk;
-        p[3] = beauty_rgba32f[idx][3];
-        rgba.push(p);
-    }
-    Ok((rgba, denoise_ms, used_label, reason))
-}
+// Old `denoise_hdr_with_mode` replaced by `RenderSession::denoise_cached`.
 
 fn auto_frame_camera(
     _rt_scene: &RtScene,
@@ -1900,12 +2554,12 @@ fn upload_hair_gradient_texture(rt_scene: &mut RtScene) -> Result<u32, String> {
     let mut bytes = Vec::with_capacity((h as usize) * 4);
     for y in 0..h {
         let t = (y as f32) / ((h - 1) as f32);
-        // Soft neutral taupe-ash root (v=0..0.22) ramping smoothly to neutral luminance multiplier (1.0)
-        // so strand base_color controls champagne-blonde hue without double-multiplying yellow/orange chroma.
-        let root_blend = ((t / 0.22).clamp(0.0, 1.0)).powf(0.75);
-        let r = 0.72 + (1.00 - 0.72) * root_blend;
-        let g = 0.70 + (0.98 - 0.70) * root_blend;
-        let b = 0.67 + (0.95 - 0.67) * root_blend;
+        // Soft neutral taupe-ash root (v=0..0.10) ramping smoothly to neutral luminance multiplier (1.0)
+        // so strand base_color controls champagne-blonde hue without dark banding across the crown.
+        let root_blend = ((t / 0.10).clamp(0.0, 1.0)).powf(0.8);
+        let r = 0.88 + (1.00 - 0.88) * root_blend;
+        let g = 0.84 + (0.98 - 0.84) * root_blend;
+        let b = 0.78 + (0.95 - 0.78) * root_blend;
         bytes.push((r * 255.0).round() as u8);
         bytes.push((g * 255.0).round() as u8);
         bytes.push((b * 255.0).round() as u8);

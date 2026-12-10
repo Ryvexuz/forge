@@ -10,9 +10,9 @@ use sculpt::brush::SculptDab;
 use crate::mesh_ops::{finalize_submesh, CageBuilder, SculptRefinement, SubMeshSpec};
 use crate::skeleton_rig::{AnatomicalRig, SkinRegionHint};
 
-const EYE_L_CENTER: [f64; 3] = [0.0315, 1.605, 0.0736];
-const EYE_R_CENTER: [f64; 3] = [-0.0315, 1.605, 0.0736];
-const EYE_RADIUS: f64 = 0.0108;
+const EYE_L_CENTER: [f64; 3] = [0.0315, 1.605, 0.0718];
+const EYE_R_CENTER: [f64; 3] = [-0.0315, 1.605, 0.0718];
+const EYE_RADIUS: f64 = 0.0102;
 
 fn to_f64_uv(uv: [f32; 2]) -> [f64; 2] {
     [f64::from(uv[0]), f64::from(uv[1])]
@@ -324,9 +324,9 @@ fn eval_head_surface(ri: usize, base_y: f64, theta: f64) -> [f64; 3] {
         2 => (0.038, 0.044, 0.047, 0.0),
         3 => {
             let chin_dip = if cz > 0.0 { -0.004 * cz.powi(2) } else { 0.024 * (-cz) };
-            (0.042, 0.078, 0.056, chin_dip)
+            (0.042, 0.083, 0.056, chin_dip)
         }
-        4 => (0.050, 0.086, 0.068, if cz < 0.0 { 0.014 * (-cz) } else { 0.0 }),
+        4 => (0.050, 0.088, 0.068, if cz < 0.0 { 0.014 * (-cz) } else { 0.0 }),
         5 => (0.058, 0.090, 0.077, if cz < 0.0 { 0.010 * (-cz) } else { 0.0 }),
         6 => (0.064, 0.092, 0.083, 0.0),
         7 => (0.070, 0.091, 0.088, 0.0),
@@ -355,24 +355,29 @@ fn eval_head_surface(ri: usize, base_y: f64, theta: f64) -> [f64; 3] {
         let bridge_w = if ri == 7 { 0.0092 } else { 0.0080 };
         let center_w = (-(x / bridge_w).powi(2)).exp();
         let nose_proj = match ri {
-            6 => 0.0038,
-            7 => 0.0245,
-            8 => 0.0148,
-            9 => 0.0082,
-            10 => 0.0030,
+            6 => 0.0040,
+            7 => 0.0260,
+            8 => 0.0156,
+            9 => 0.0086,
+            10 => 0.0032,
             _ => 0.0,
         };
         z += nose_proj * center_w * ang_w;
         if ri == 7 {
-            let ala_w = (-((x.abs() - 0.0118) / 0.0038).powi(2)).exp();
-            z += 0.0082 * ala_w;
-            y -= 0.0042 * center_w;
+            let ala_w = (-((x.abs() - 0.0112) / 0.0036).powi(2)).exp();
+            z += 0.0084 * ala_w;
+            y -= 0.0040 * center_w;
         }
     }
 
-    // Taper lower cheek / jawline smoothly toward heart-oval silhouette
-    if cz > 0.15 && (3..=5).contains(&ri) {
-        x *= 0.90;
+    // Taper lower cheek / jawline smoothly toward heart-oval silhouette matching overview_B.png
+    if cz > 0.10 && (3..=5).contains(&ri) {
+        let jaw_scale = match ri {
+            3 => 0.85,
+            4 => 0.87,
+            _ => 0.91,
+        };
+        x *= jaw_scale;
     }
 
     // Gentle recessed orbital pockets around eye centers + sculpted superciliary brow ridge
@@ -436,7 +441,7 @@ fn build_eyelid_socket(cage: &mut CageBuilder, rim: &[usize], eye_center: [f64; 
                 + (EYE_RADIUS * EYE_RADIUS - r2.min(EYE_RADIUS * EYE_RADIUS * 0.90))
                     .max(0.0)
                     .sqrt();
-            let pz = (z_ball + dz).max(eye_center[2] + 0.0052);
+            let pz = (z_ball + dz + 0.0014).max(eye_center[2] + 0.0056);
             let pt = [px, py, pz];
             cur.push(cage.add_vertex(pt));
             cur_uv.push(cage.add_uv(head_face_uv(pt)));
@@ -527,12 +532,12 @@ fn build_lips_submesh(
         prev_uv.push(cage.add_uv(head_face_uv(p)));
     }
 
-    let mouth_center = [0.0, 1.535, 0.095];
+    let mouth_center = [0.0, 1.535, 0.089];
     let ring_specs: [(f64, f64, f64, f64); 4] = [
-        (0.88, 0.0014, 0.0020, 0.0040), // wider serene vermilion crest with subtle cupid's bow
-        (0.72, 0.0008, 0.0004, 0.00010), // closed soft inner lip seam
-        (0.50, -0.0038, 0.0, 0.00005),   // gentle inner seal
-        (0.32, -0.0085, 0.0, 0.00002),   // closed inner cavity
+        (0.88, 0.0006, 0.0016, 0.0016), // serene natural vermilion crest seated flush on face
+        (0.72, 0.0002, 0.0003, 0.00010), // closed soft inner lip seam
+        (0.50, -0.0036, 0.0, 0.00005),   // gentle inner seal
+        (0.32, -0.0080, 0.0, 0.00002),   // closed inner cavity
     ];
 
     for (si, &(scale_x, dz, bow_amp, gap_y)) in ring_specs.iter().enumerate() {
@@ -560,7 +565,7 @@ fn build_lips_submesh(
                 if is_upper {
                     mouth_center[1] + gap_y * corner_t + cupids_bow
                 } else {
-                    mouth_center[1] - gap_y * 1.32 * corner_t
+                    mouth_center[1] - gap_y * 1.25 * corner_t
                 }
             } else if is_upper {
                 mouth_center[1] + gap_y * corner_t
@@ -570,7 +575,7 @@ fn build_lips_submesh(
             let z = mouth_center[2]
                 + dz
                 + if si == 0 {
-                    (if is_upper { 0.0050 } else { 0.0058 }) * corner_t
+                    (if is_upper { 0.0020 } else { 0.0024 }) * corner_t
                 } else {
                     0.0
                 };
@@ -609,7 +614,11 @@ fn build_lips_submesh(
         sss_group_id: 1,
         skin_hint: SkinRegionHint::HeadNeckCollar,
         subdiv_levels,
-        sculpt: SculptRefinement::default(),
+        sculpt: SculptRefinement {
+            laplacian_passes: 2,
+            laplacian_lambda: 0.16,
+            dabs: Vec::new(),
+        },
     };
 
     finalize_submesh(cage.into_attributed(), &spec, rig, |_, _| 1.0, |_, _| false)
