@@ -314,6 +314,18 @@ impl ArticulatedSkeleton {
         kd: f64,
         damping: f64,
     ) -> Result<(), SoftBodyError> {
+        self.step_with_options(dt, kp, kd, damping, 4, true)
+    }
+
+    pub fn step_with_options(
+        &mut self,
+        dt: f64,
+        kp: f64,
+        kd: f64,
+        damping: f64,
+        joint_xpbd_iters: usize,
+        enable_final_joint_clamp: bool,
+    ) -> Result<(), SoftBodyError> {
         if self.skeleton.bones.is_empty() {
             return Ok(());
         }
@@ -454,8 +466,9 @@ impl ArticulatedSkeleton {
             rot[i] = b.orientation;
         }
 
-        for iter in 0..4 {
-            let final_pass = iter == 3;
+        let iters = joint_xpbd_iters.max(1);
+        for iter in 0..iters {
+            let final_pass = enable_final_joint_clamp && (iter + 1 == iters);
             for &i in &self.topo_order {
                 let bone = &self.skeleton.bones[i];
                 match bone.parent {
