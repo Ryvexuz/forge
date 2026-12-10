@@ -21,33 +21,39 @@ impl Default for ChromaKeyParams {
     }
 }
 
+#[inline]
+#[must_use]
+pub fn chroma_key_pixel(p: [f32; 4], params: &ChromaKeyParams) -> [f32; 4] {
+    let denom = (params.tolerance_high - params.tolerance_low).max(1e-5);
+    // Greenness metric vs max(R, B) + euclidean screen chroma proximity
+    let dr = p[0] - params.screen_rgb[0];
+    let dg = p[1] - params.screen_rgb[1];
+    let db = p[2] - params.screen_rgb[2];
+    let dist = (dr * dr + dg * dg + db * db).sqrt();
+    let raw_alpha = ((dist - params.tolerance_low) / denom).clamp(0.0, 1.0);
+    let alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
+
+    // Spill suppression caps excess screen green to avg(R, B) proportional to spill_suppress
+    let rb_limit = 0.5 * (p[0] + p[2]);
+    let g = if p[1] > rb_limit {
+        let excess = p[1] - rb_limit;
+        p[1] - excess * params.spill_suppress.clamp(0.0, 1.0)
+    } else {
+        p[1]
+    };
+    [
+        p[0].clamp(0.0, 1.0),
+        g.clamp(0.0, 1.0),
+        p[2].clamp(0.0, 1.0),
+        (p[3] * alpha).clamp(0.0, 1.0),
+    ]
+}
+
 #[must_use]
 pub fn apply_chroma_key(img: &ImageRgba, params: &ChromaKeyParams) -> ImageRgba {
-    let denom = (params.tolerance_high - params.tolerance_low).max(1e-5);
     let mut pixels = Vec::with_capacity(img.pixels.len());
     for &p in &img.pixels {
-        // Greenness metric vs max(R, B) + euclidean screen chroma proximity
-        let dr = p[0] - params.screen_rgb[0];
-        let dg = p[1] - params.screen_rgb[1];
-        let db = p[2] - params.screen_rgb[2];
-        let dist = (dr * dr + dg * dg + db * db).sqrt();
-        let raw_alpha = ((dist - params.tolerance_low) / denom).clamp(0.0, 1.0);
-        let alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
-
-        // Spill suppression caps excess screen green to avg(R, B) proportional to spill_suppress
-        let rb_limit = 0.5 * (p[0] + p[2]);
-        let g = if p[1] > rb_limit {
-            let excess = p[1] - rb_limit;
-            p[1] - excess * params.spill_suppress.clamp(0.0, 1.0)
-        } else {
-            p[1]
-        };
-        pixels.push([
-            p[0].clamp(0.0, 1.0),
-            g.clamp(0.0, 1.0),
-            p[2].clamp(0.0, 1.0),
-            (p[3] * alpha).clamp(0.0, 1.0),
-        ]);
+        pixels.push(chroma_key_pixel(p, params));
     }
     ImageRgba {
         width: img.width,

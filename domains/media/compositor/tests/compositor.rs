@@ -142,3 +142,67 @@ fn node_comp_key_grade_track_pipeline() {
     assert_eq!((pw, ph), (w, h));
     assert_eq!(decoded, img.to_rgba8());
 }
+
+#[test]
+fn fused_l1_tile_eval_matches_reference_bit_exact_and_catches_errors() {
+    let cfg = CompositorConfig::load_from_crate_dir(&crate_dir()).unwrap();
+    let (w, h) = (97, 65); // non-tile-multiple dimensions to exercise partial tiles
+    let mut bg_px = Vec::with_capacity(w * h);
+    let mut fg_px = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            bg_px.push([0.1 + 0.3 * fx, 0.2 + 0.2 * fy, 0.4, 1.0]);
+            if (x + y) % 3 == 0 {
+                fg_px.push([0.7 * fx, 0.4 * fy, 0.25, 1.0]);
+            } else {
+                fg_px.push([0.05, 0.85, 0.12, 1.0]);
+            }
+        }
+    }
+    let bg = ImageRgba::from_pixels(w, h, cfg.max_dim, bg_px).unwrap();
+    let fg = ImageRgba::from_pixels(w, h, cfg.max_dim, fg_px).unwrap();
+    let grade1 = ColorWheelsGrade {
+        lift: [0.02, -0.01, 0.0],
+        gamma: [1.1, 1.0, 0.9],
+        gain: [1.15, 0.95, 0.9],
+        saturation: 1.15,
+        exposure_stops: 0.2,
+    };
+    let grade2 = ColorWheelsGrade {
+        lift: [-0.01, 0.01, 0.02],
+        gamma: [0.95, 1.02, 1.0],
+        gain: [0.95, 1.05, 1.0],
+        saturation: 0.92,
+        exposure_stops: -0.1,
+    };
+
+    let mut graph = CompGraph::new(cfg.max_nodes);
+    let bg_id = graph.add_node(CompOp::Source(bg)).unwrap();
+    let fg_id = graph.add_node(CompOp::Source(fg)).unwrap();
+    let k1 = graph.add_node(CompOp::ChromaKey { input: fg_id, params: ChromaKeyParams::default() }).unwrap();
+    let g1 = graph.add_node(CompOp::ColorGrade { input: k1, grade: grade1 }).unwrap();
+    let k2 = graph.add_node(CompOp::ChromaKey { input: g1, params: ChromaKeyParams::default() }).unwrap();
+    let g2 = graph.add_node(CompOp::ColorGrade { input: k2, grade: grade2 }).unwrap();
+    let over = graph.add_node(CompOp::TransformOver { bg: bg_id, fg: g2, dx: 2.35, dy: -1.75 }).unwrap();
+
+    let expected = graph.eval(over).unwrap();
+    let fused = graph.eval_fused(over).unwrap();
+    let (fw, fh, fused_u8) = graph.eval_fused_rgba8(over).unwrap();
+    assert_eq!((fw, fh), (w, h));
+    for (p_exp, p_fus) in expected.pixels.iter().zip(fused.pixels.iter()) {
+        for c in 0..4 {
+            assert_eq!(p_exp[c].to_bits(), p_fus[c].to_bits());
+        }
+    }
+    assert_eq!(fused_u8, expected.to_rgba8());
+
+    // Dimension mismatch and cycle detection fail cleanly
+    let bad_fg = ImageRgba::filled(16, 16, cfg.max_dim, [0.5, 0.5, 0.5, 1.0]).unwrap();
+    let bad_id = graph.add_node(CompOp::Source(bad_fg)).unwrap();
+    let bad_over = graph.add_node(CompOp::TransformOver { bg: bg_id, fg: bad_id, dx: 0.0, dy: 0.0 }).unwrap();
+    assert_eq!(graph.eval_fused(bad_over), Err(GraphError::Image(ImageError::InvalidDimensions)));
+
+    graph.set_op(bg_id, CompOp::ColorGrade { input: over, grade: grade1 }).unwrap_err();
+}

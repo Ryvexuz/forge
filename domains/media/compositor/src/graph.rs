@@ -158,9 +158,599 @@ impl CompGraph {
         Ok(img)
     }
 
+    /// Zero-intermediate Strymonas-fused 16 KB L1 stack-tile evaluation (`16x16` RGBA32F).
+    ///
+    /// Eliminates per-node intermediate `ImageRgba` heap allocations and `BTreeMap` clones
+    /// while preserving bit-exact `f32` parity with [`CompGraph::eval`].
+    pub fn eval_fused(&self, root: NodeId) -> Result<ImageRgba, GraphError> {
+        let plan = FusedPlan::compile(&self.nodes, root)?;
+        if plan.path_ops > 256 || plan.max_transform_depth > 8 {
+            return self.eval_unfused_readonly(root);
+        }
+        let w = plan.width;
+        let h = plan.height;
+        let mut pixels = vec![[0.0_f32; 4]; w * h];
+        let tile_dim = if plan.max_transform_depth <= 1 { 16 } else { 8 };
+        let mut out_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+
+        let mut ty = 0;
+        while ty < h {
+            let th = (h - ty).min(tile_dim);
+            let mut tx = 0;
+            while tx < w {
+                let tw = (w - tx).min(tile_dim);
+                plan.eval_tile_into(plan.root_idx, tx, ty, tw, th, &mut out_tile[..tw * th])?;
+                for ly in 0..th {
+                    let dst_row = (ty + ly) * w + tx;
+                    let src_row = ly * tw;
+                    pixels[dst_row..dst_row + tw]
+                        .copy_from_slice(&out_tile[src_row..src_row + tw]);
+                }
+                tx += tile_dim;
+            }
+            ty += tile_dim;
+        }
+        Ok(ImageRgba {
+            width: w,
+            height: h,
+            pixels,
+        })
+    }
+
+    /// Zero-intermediate Strymonas-fused `32x32` RGBA8 stack-tile evaluation.
+    ///
+    /// Evaluates RGBA32F operations in L1 stack tiles and quantizes straight into a `32x32`
+    /// RGBA8 stack tile (`4 KB`) before writing the final `Vec<[u8; 4]>`, avoiding both
+    /// intermediate node buffers and a full-frame `f32` output allocation.
+    pub fn eval_fused_rgba8(&self, root: NodeId) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
+        let plan = FusedPlan::compile(&self.nodes, root)?;
+        if plan.path_ops > 256 || plan.max_transform_depth > 8 {
+            let img = self.eval_unfused_readonly(root)?;
+            return Ok((img.width, img.height, img.to_rgba8()));
+        }
+        let w = plan.width;
+        let h = plan.height;
+        let mut out = vec![[0_u8; 4]; w * h];
+        let sub_dim = if plan.max_transform_depth <= 1 { 16 } else { 8 };
+        let mut f32_tile = [[0.0_f32; 4]; 16 * 16]; // 4,096 B in L1
+        let mut u8_tile = [[0_u8; 4]; 32 * 32]; // 4,096 B in L1 (32x32 RGBA8)
+
+        let mut ty32 = 0;
+        while ty32 < h {
+            let th32 = (h - ty32).min(32);
+            let mut tx32 = 0;
+            while tx32 < w {
+                let tw32 = (w - tx32).min(32);
+                let mut sy = 0;
+                while sy < th32 {
+                    let sh = (th32 - sy).min(sub_dim);
+                    let mut sx = 0;
+                    while sx < tw32 {
+                        let sw = (tw32 - sx).min(sub_dim);
+                        plan.eval_tile_into(
+                            plan.root_idx,
+                            tx32 + sx,
+                            ty32 + sy,
+                            sw,
+                            sh,
+                            &mut f32_tile[..sw * sh],
+                        )?;
+                        for ly in 0..sh {
+                            let src_row = ly * sw;
+                            let dst_row = (sy + ly) * tw32 + sx;
+                            for lx in 0..sw {
+                                let p = f32_tile[src_row + lx];
+                                u8_tile[dst_row + lx] = [
+                                    (p[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (p[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (p[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (p[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                ];
+                            }
+                        }
+                        sx += sub_dim;
+                    }
+                    sy += sub_dim;
+                }
+                for ly in 0..th32 {
+                    let dst_row = (ty32 + ly) * w + tx32;
+                    let src_row = ly * tw32;
+                    out[dst_row..dst_row + tw32].copy_from_slice(&u8_tile[src_row..src_row + tw32]);
+                }
+                tx32 += 32;
+            }
+            ty32 += 32;
+        }
+        Ok((w, h, out))
+    }
+
+    fn eval_unfused_readonly(&self, root: NodeId) -> Result<ImageRgba, GraphError> {
+        let mut vis = BTreeMap::new();
+        check_cycle(root, &self.nodes, &mut vis)?;
+        let mut temp = BTreeMap::new();
+        eval_readonly_rec(root, &self.nodes, &mut temp)
+    }
+
     #[must_use]
     pub fn eval_count(&self) -> usize {
         self.eval_count
+    }
+}
+
+fn eval_readonly_rec(
+    id: NodeId,
+    nodes: &BTreeMap<NodeId, CompOp>,
+    memo: &mut BTreeMap<NodeId, ImageRgba>,
+) -> Result<ImageRgba, GraphError> {
+    if let Some(cached) = memo.get(&id) {
+        return Ok(cached.clone());
+    }
+    let op = nodes.get(&id).ok_or(GraphError::MissingNode(id))?;
+    let img = match op {
+        CompOp::Source(img) => img.clone(),
+        CompOp::ChromaKey { input, params } => {
+            let src = eval_readonly_rec(*input, nodes, memo)?;
+            apply_chroma_key(&src, params)
+        }
+        CompOp::ColorGrade { input, grade } => {
+            let src = eval_readonly_rec(*input, nodes, memo)?;
+            apply_color_grade(&src, grade)
+        }
+        CompOp::TransformOver { bg, fg, dx, dy } => {
+            let b = eval_readonly_rec(*bg, nodes, memo)?;
+            let f = eval_readonly_rec(*fg, nodes, memo)?;
+            b.composite_over(&f, *dx, *dy)?
+        }
+    };
+    memo.insert(id, img.clone());
+    Ok(img)
+}
+
+enum PointOp {
+    ChromaKey {
+        screen_rgb: [f32; 3],
+        tol_low: f32,
+        denom: f32,
+        spill: f32,
+    },
+    ColorGrade {
+        lift: [f32; 3],
+        gain: [f32; 3],
+        saturation: f32,
+        exp_mul: f32,
+        inv_gamma: [f32; 3],
+    },
+}
+
+enum FusedInst<'a> {
+    Source(&'a ImageRgba),
+    PointChain {
+        src_base: usize,
+        op_start: usize,
+        op_len: usize,
+    },
+    TransformOver {
+        bg: usize,
+        fg: usize,
+        dx: f64,
+        dy: f64,
+    },
+}
+
+struct FusedPlan<'a> {
+    insts: Vec<FusedInst<'a>>,
+    point_ops: Vec<PointOp>,
+    root_idx: usize,
+    width: usize,
+    height: usize,
+    path_ops: usize,
+    max_transform_depth: usize,
+}
+
+impl<'a> FusedPlan<'a> {
+    fn compile(nodes: &'a BTreeMap<NodeId, CompOp>, root: NodeId) -> Result<Self, GraphError> {
+        let mut state: BTreeMap<NodeId, u8> = BTreeMap::new();
+        let mut stack = vec![(root, false)];
+        let mut order = Vec::new();
+        while let Some((id, expanded)) = stack.pop() {
+            if expanded {
+                order.push(id);
+            } else {
+                match state.get(&id).copied() {
+                    Some(1) => return Err(GraphError::CycleDetected),
+                    Some(2) => continue,
+                    _ => {}
+                }
+                let op = nodes.get(&id).ok_or(GraphError::MissingNode(id))?;
+                state.insert(id, 1);
+                stack.push((id, true));
+                match op {
+                    CompOp::Source(_) => {}
+                    CompOp::ChromaKey { input, .. } | CompOp::ColorGrade { input, .. } => {
+                        if state.get(input).copied() == Some(1) {
+                            return Err(GraphError::CycleDetected);
+                        }
+                        stack.push((*input, false));
+                    }
+                    CompOp::TransformOver { bg, fg, .. } => {
+                        if state.get(fg).copied() == Some(1) || state.get(bg).copied() == Some(1) {
+                            return Err(GraphError::CycleDetected);
+                        }
+                        stack.push((*fg, false));
+                        stack.push((*bg, false));
+                    }
+                }
+            }
+            if expanded {
+                state.insert(id, 2);
+            }
+        }
+
+        let mut id_to_idx: BTreeMap<NodeId, usize> = BTreeMap::new();
+        let mut insts = Vec::with_capacity(order.len());
+        let mut point_ops = Vec::new();
+        let mut ops_cost: Vec<usize> = Vec::with_capacity(order.len());
+        let mut t_depth: Vec<usize> = Vec::with_capacity(order.len());
+        let mut dims: Option<(usize, usize)> = None;
+
+        for id in order {
+            if id_to_idx.contains_key(&id) {
+                continue;
+            }
+            let op = &nodes[&id];
+            let (inst, cost, depth) = match op {
+                CompOp::Source(img) => {
+                    if let Some((w, h)) = dims {
+                        if w != img.width || h != img.height {
+                            return Err(GraphError::Image(ImageError::InvalidDimensions));
+                        }
+                    } else {
+                        dims = Some((img.width, img.height));
+                    }
+                    (FusedInst::Source(img), 1usize, 0usize)
+                }
+                CompOp::ChromaKey { input, params } => {
+                    let src = id_to_idx[input];
+                    let pop = PointOp::ChromaKey {
+                        screen_rgb: params.screen_rgb,
+                        tol_low: params.tolerance_low,
+                        denom: (params.tolerance_high - params.tolerance_low).max(1e-5),
+                        spill: params.spill_suppress.clamp(0.0, 1.0),
+                    };
+                    let inst = match &insts[src] {
+                        FusedInst::PointChain {
+                            src_base,
+                            op_start,
+                            op_len,
+                        } if *op_start + *op_len == point_ops.len() => {
+                            let sb = *src_base;
+                            let os = *op_start;
+                            let ol = *op_len + 1;
+                            point_ops.push(pop);
+                            FusedInst::PointChain {
+                                src_base: sb,
+                                op_start: os,
+                                op_len: ol,
+                            }
+                        }
+                        _ => {
+                            let os = point_ops.len();
+                            point_ops.push(pop);
+                            FusedInst::PointChain {
+                                src_base: src,
+                                op_start: os,
+                                op_len: 1,
+                            }
+                        }
+                    };
+                    (inst, ops_cost[src].saturating_add(1), t_depth[src])
+                }
+                CompOp::ColorGrade { input, grade } => {
+                    let src = id_to_idx[input];
+                    let pop = PointOp::ColorGrade {
+                        lift: grade.lift,
+                        gain: grade.gain,
+                        saturation: grade.saturation,
+                        exp_mul: 2.0_f32.powf(grade.exposure_stops),
+                        inv_gamma: [
+                            1.0 / grade.gamma[0].max(1e-4),
+                            1.0 / grade.gamma[1].max(1e-4),
+                            1.0 / grade.gamma[2].max(1e-4),
+                        ],
+                    };
+                    let inst = match &insts[src] {
+                        FusedInst::PointChain {
+                            src_base,
+                            op_start,
+                            op_len,
+                        } if *op_start + *op_len == point_ops.len() => {
+                            let sb = *src_base;
+                            let os = *op_start;
+                            let ol = *op_len + 1;
+                            point_ops.push(pop);
+                            FusedInst::PointChain {
+                                src_base: sb,
+                                op_start: os,
+                                op_len: ol,
+                            }
+                        }
+                        _ => {
+                            let os = point_ops.len();
+                            point_ops.push(pop);
+                            FusedInst::PointChain {
+                                src_base: src,
+                                op_start: os,
+                                op_len: 1,
+                            }
+                        }
+                    };
+                    (inst, ops_cost[src].saturating_add(1), t_depth[src])
+                }
+                CompOp::TransformOver { bg, fg, dx, dy } => {
+                    let bi = id_to_idx[bg];
+                    let fi = id_to_idx[fg];
+                    let d = t_depth[bi].max(t_depth[fi]).saturating_add(1);
+                    (
+                        FusedInst::TransformOver {
+                            bg: bi,
+                            fg: fi,
+                            dx: *dx,
+                            dy: *dy,
+                        },
+                        ops_cost[bi].saturating_add(ops_cost[fi]).saturating_add(1),
+                        d,
+                    )
+                }
+            };
+            let idx = insts.len();
+            id_to_idx.insert(id, idx);
+            insts.push(inst);
+            ops_cost.push(cost);
+            t_depth.push(depth);
+        }
+
+        let (width, height) = dims.ok_or(GraphError::MissingNode(root))?;
+        let root_idx = id_to_idx[&root];
+        Ok(Self {
+            insts,
+            point_ops,
+            root_idx,
+            width,
+            height,
+            path_ops: ops_cost[root_idx],
+            max_transform_depth: t_depth[root_idx],
+        })
+    }
+
+    fn eval_tile_into(
+        &self,
+        inst_idx: usize,
+        x0: usize,
+        y0: usize,
+        tw: usize,
+        th: usize,
+        out: &mut [[f32; 4]],
+    ) -> Result<(), GraphError> {
+        match &self.insts[inst_idx] {
+            FusedInst::Source(img) => {
+                let w = img.width;
+                for ly in 0..th {
+                    let src_row = (y0 + ly) * w + x0;
+                    let dst_row = ly * tw;
+                    out[dst_row..dst_row + tw].copy_from_slice(&img.pixels[src_row..src_row + tw]);
+                }
+                Ok(())
+            }
+            FusedInst::PointChain {
+                src_base,
+                op_start,
+                op_len,
+            } => {
+                self.eval_tile_into(*src_base, x0, y0, tw, th, out)?;
+                let ops = &self.point_ops[*op_start..*op_start + *op_len];
+                for op in ops {
+                    apply_point_op_tile(op, out);
+                }
+                Ok(())
+            }
+            FusedInst::TransformOver { bg, fg, dx, dy } => {
+                let bg_is_source = matches!(&self.insts[*bg], FusedInst::Source(_));
+                if !bg_is_source {
+                    self.eval_tile_into(*bg, x0, y0, tw, th, out)?;
+                }
+                let w = self.width;
+                let h = self.height;
+                let max_x = (w - 1) as f64;
+                let max_y = (h - 1) as f64;
+                let hi_x = w as f64 - 0.5;
+                let hi_y = h as f64 - 0.5;
+
+                let mut fx_min = usize::MAX;
+                let mut fx_max = 0usize;
+                for lx in 0..tw {
+                    let sx = (x0 + lx) as f64 - *dx;
+                    if (-0.5..=hi_x).contains(&sx) {
+                        let px0 = sx.clamp(0.0, max_x).floor() as usize;
+                        let px1 = (px0 + 1).min(w - 1);
+                        fx_min = fx_min.min(px0);
+                        fx_max = fx_max.max(px1);
+                    }
+                }
+
+                let mut fy_min = usize::MAX;
+                let mut fy_max = 0usize;
+                for ly in 0..th {
+                    let sy = (y0 + ly) as f64 - *dy;
+                    if (-0.5..=hi_y).contains(&sy) {
+                        let py0 = sy.clamp(0.0, max_y).floor() as usize;
+                        let py1 = (py0 + 1).min(h - 1);
+                        fy_min = fy_min.min(py0);
+                        fy_max = fy_max.max(py1);
+                    }
+                }
+
+                if fx_min > fx_max || fy_min > fy_max {
+                    if let FusedInst::Source(bg_img) = &self.insts[*bg] {
+                        for ly in 0..th {
+                            let src_row = (y0 + ly) * w + x0;
+                            let dst_row = ly * tw;
+                            for lx in 0..tw {
+                                let bgp = bg_img.pixels[src_row + lx];
+                                out[dst_row + lx] = [
+                                    bgp[0].clamp(0.0, 1.0),
+                                    bgp[1].clamp(0.0, 1.0),
+                                    bgp[2].clamp(0.0, 1.0),
+                                    bgp[3].clamp(0.0, 1.0),
+                                ];
+                            }
+                        }
+                    } else {
+                        for bgp in out.iter_mut() {
+                            *bgp = [
+                                bgp[0].clamp(0.0, 1.0),
+                                bgp[1].clamp(0.0, 1.0),
+                                bgp[2].clamp(0.0, 1.0),
+                                bgp[3].clamp(0.0, 1.0),
+                            ];
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let fw = fx_max - fx_min + 1;
+                let fh = fy_max - fy_min + 1;
+                // 18x18 * 16 B = 5,184 B in L1 stack
+                let mut fg_tile = [[0.0_f32; 4]; 18 * 18];
+                debug_assert!(fw * fh <= fg_tile.len());
+                self.eval_tile_into(*fg, fx_min, fy_min, fw, fh, &mut fg_tile[..fw * fh])?;
+
+                let mut x_taps = [(false, 0usize, 0usize, 0.0_f32); 16];
+                for lx in 0..tw {
+                    let sx = (x0 + lx) as f64 - *dx;
+                    if (-0.5..=hi_x).contains(&sx) {
+                        let fx = sx.clamp(0.0, max_x);
+                        let px0 = fx.floor() as usize;
+                        let px1 = (px0 + 1).min(w - 1);
+                        x_taps[lx] = (true, px0 - fx_min, px1 - fx_min, (fx - px0 as f64) as f32);
+                    }
+                }
+
+                let bg_pixels = if let FusedInst::Source(bg_img) = &self.insts[*bg] {
+                    Some(bg_img.pixels.as_slice())
+                } else {
+                    None
+                };
+
+                for ly in 0..th {
+                    let sy = (y0 + ly) as f64 - *dy;
+                    let y_in = (-0.5..=hi_y).contains(&sy);
+                    let (ry0, ry1, ty) = if y_in {
+                        let fy = sy.clamp(0.0, max_y);
+                        let py0 = fy.floor() as usize;
+                        let py1 = (py0 + 1).min(h - 1);
+                        (py0 - fy_min, py1 - fy_min, (fy - py0 as f64) as f32)
+                    } else {
+                        (0, 0, 0.0_f32)
+                    };
+                    let row_off = ly * tw;
+                    let bg_row = (y0 + ly) * w + x0;
+                    for lx in 0..tw {
+                        let bgp = match bg_pixels {
+                            Some(pxs) => pxs[bg_row + lx],
+                            None => out[row_off + lx],
+                        };
+                        let (x_in, rx0, rx1, tx) = x_taps[lx];
+                        let fgp = if y_in && x_in {
+                            let p00 = fg_tile[ry0 * fw + rx0];
+                            let p10 = fg_tile[ry0 * fw + rx1];
+                            let p01 = fg_tile[ry1 * fw + rx0];
+                            let p11 = fg_tile[ry1 * fw + rx1];
+                            let mut s = [0.0_f32; 4];
+                            for c in 0..4 {
+                                let a = p00[c] * (1.0 - tx) + p10[c] * tx;
+                                let b = p01[c] * (1.0 - tx) + p11[c] * tx;
+                                s[c] = a * (1.0 - ty) + b * ty;
+                            }
+                            s
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        let a = fgp[3].clamp(0.0, 1.0);
+                        out[row_off + lx] = [
+                            (fgp[0] * a + bgp[0] * (1.0 - a)).clamp(0.0, 1.0),
+                            (fgp[1] * a + bgp[1] * (1.0 - a)).clamp(0.0, 1.0),
+                            (fgp[2] * a + bgp[2] * (1.0 - a)).clamp(0.0, 1.0),
+                            (a + bgp[3] * (1.0 - a)).clamp(0.0, 1.0),
+                        ];
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_point_op_tile(op: &PointOp, out: &mut [[f32; 4]]) {
+    match op {
+        PointOp::ChromaKey {
+            screen_rgb,
+            tol_low,
+            denom,
+            spill,
+        } => {
+            let sr = screen_rgb[0];
+            let sg = screen_rgb[1];
+            let sb = screen_rgb[2];
+            let tl = *tol_low;
+            let dn = *denom;
+            let sp = *spill;
+            for p in out.iter_mut() {
+                let dr = p[0] - sr;
+                let dg = p[1] - sg;
+                let db = p[2] - sb;
+                let dist = (dr * dr + dg * dg + db * db).sqrt();
+                let raw_alpha = ((dist - tl) / dn).clamp(0.0, 1.0);
+                let alpha = raw_alpha * raw_alpha * (3.0 - 2.0 * raw_alpha);
+                let rb_limit = 0.5 * (p[0] + p[2]);
+                let g = if p[1] > rb_limit {
+                    p[1] - (p[1] - rb_limit) * sp
+                } else {
+                    p[1]
+                };
+                *p = [
+                    p[0].clamp(0.0, 1.0),
+                    g.clamp(0.0, 1.0),
+                    p[2].clamp(0.0, 1.0),
+                    (p[3] * alpha).clamp(0.0, 1.0),
+                ];
+            }
+        }
+        PointOp::ColorGrade {
+            lift,
+            gain,
+            saturation,
+            exp_mul,
+            inv_gamma,
+        } => {
+            let em = *exp_mul;
+            let sat = *saturation;
+            let [l0, l1, l2] = *lift;
+            let [g0, g1, g2] = *gain;
+            let [ig0, ig1, ig2] = *inv_gamma;
+            for p in out.iter_mut() {
+                let b0 = ((p[0] * em * g0) + l0).clamp(0.0, 100.0);
+                let b1 = ((p[1] * em * g1) + l1).clamp(0.0, 100.0);
+                let b2 = ((p[2] * em * g2) + l2).clamp(0.0, 100.0);
+                let c0 = if ig0 == 1.0 { b0.clamp(0.0, 1.0) } else { b0.powf(ig0).clamp(0.0, 1.0) };
+                let c1 = if ig1 == 1.0 { b1.clamp(0.0, 1.0) } else { b1.powf(ig1).clamp(0.0, 1.0) };
+                let c2 = if ig2 == 1.0 { b2.clamp(0.0, 1.0) } else { b2.powf(ig2).clamp(0.0, 1.0) };
+                let luma = 0.2126 * c0 + 0.7152 * c1 + 0.0722 * c2;
+                p[0] = (luma + (c0 - luma) * sat).clamp(0.0, 1.0);
+                p[1] = (luma + (c1 - luma) * sat).clamp(0.0, 1.0);
+                p[2] = (luma + (c2 - luma) * sat).clamp(0.0, 1.0);
+            }
+        }
     }
 }
 
