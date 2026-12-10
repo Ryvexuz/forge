@@ -1,38 +1,6 @@
 //! 1D beam and 3D 5-tet conformal hexahedral-split tetrahedral mesh generator.
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Vec3 {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-impl Vec3 {
-    #[must_use]
-    pub const fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    #[must_use]
-    #[allow(clippy::should_implement_trait)]
-    pub fn sub(self, rhs: Self) -> Self {
-        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
-    }
-
-    #[must_use]
-    pub fn dot(self, rhs: Self) -> f64 {
-        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
-    }
-
-    #[must_use]
-    pub fn cross(self, rhs: Self) -> Self {
-        Self {
-            x: self.y * rhs.z - self.z * rhs.y,
-            y: self.z * rhs.x - self.x * rhs.z,
-            z: self.x * rhs.y - self.y * rhs.x,
-        }
-    }
-}
+pub use foundation::vec::DVec3 as Vec3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TetMesh {
@@ -103,8 +71,8 @@ impl TetMesh {
 #[must_use]
 pub fn tet_det6(nodes: &[Vec3], t: [usize; 4]) -> f64 {
     let p0 = nodes[t[0]];
-    let e1 = nodes[t[1]].sub(p0);
-    let e2 = nodes[t[2]].sub(p0);
-    let e3 = nodes[t[3]].sub(p0);
+    let e1 = nodes[t[1]] - p0;
+    let e2 = nodes[t[2]] - p0;
+    let e3 = nodes[t[3]] - p0;
     e1.dot(e2.cross(e3))
 }

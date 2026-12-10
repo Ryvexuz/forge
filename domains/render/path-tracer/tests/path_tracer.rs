@@ -11,7 +11,7 @@ use path_tracer::integrator::{
     RenderParams, image_error_metrics, render_candidate, render_independent_bruteforce_reference,
 };
 use path_tracer::material::{PbrMaterial, eval_bsdf_local};
-use path_tracer::math::{Ray, Rng, Vec3, encode_linear_as_srgb_ppm, local_to_world};
+use path_tracer::math::{Ray, Rng, RngExt, Vec3, Vec3Ext, encode_linear_as_srgb_ppm, local_to_world};
 use path_tracer::parity::{
     MaterialCapture, ParityError, judge_material_parity, load_material_capture,
     validate_manifest_metadata,
@@ -104,7 +104,7 @@ fn acceptance_inventory_and_rejections() {
 #[test]
 fn bvh_matches_bruteforce() {
     let cfg = PathTracerConfig::load_from_crate_dir(&crate_dir()).unwrap();
-    let mut rng = Rng::new(42_4242);
+    let mut rng = Rng::from_seed(42_4242);
     let mut tris = Vec::new();
     // Deterministic cloud of triangles + grazing + coincident pair + enclosing box around origin
     for i in 0..160 {
@@ -198,7 +198,7 @@ fn bsdf_and_sampling_reference() {
     let wo = Vec3::new(0.35, 0.25, (1.0_f64 - 0.35 * 0.35 - 0.25 * 0.25).sqrt());
 
     // 1. Helmholtz reciprocity across random incoming directions
-    let mut rng = Rng::new(777);
+    let mut rng = Rng::from_seed(777);
     for mat in &mats {
         for _ in 0..64 {
             let z = 0.05 + 0.95 * rng.next_f64();
@@ -458,7 +458,7 @@ fn denoiser_preserves_signal() {
     let mut noisy_rad = vec![Vec3::ZERO; n];
     let mut albedo = vec![Vec3::ZERO; n];
     let mut normal = vec![Vec3::ZERO; n];
-    let mut rng = Rng::new(2026);
+    let mut rng = Rng::from_seed(2026);
     for y in 0..h {
         for x in 0..w {
             let idx = (y * w + x) as usize;

@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 use std::fmt;
 
-use crate::math::Vec3;
+use crate::math::{Vec3, Vec3Ext};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PbrMaterial {

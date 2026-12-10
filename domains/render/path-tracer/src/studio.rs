@@ -14,7 +14,7 @@ use crate::hair::{
 };
 use crate::material::{PbrMaterial, d_ggx, eval_bsdf_local, f_schlick, v_smith_ggx_correlated};
 use crate::math::{
-    Aabb, Ray, Rng, Vec3, local_to_world, seed_for_pixel, world_to_local,
+    Aabb, Ray, Rng, RngExt, Vec3, Vec3Ext, local_to_world, seed_for_pixel, world_to_local,
 };
 use crate::sampling::{
     pdf_bsdf_world, power_heuristic, sample_bsdf, sample_cosine_hemisphere, sample_ggx_half,
@@ -1440,7 +1440,7 @@ fn render_pixel_global(
     let mut used = 0_u32;
 
     for s in 0..max_spp {
-        let mut rng = Rng::new(seed_for_pixel(params.seed, gx, gy, s));
+        let mut rng = Rng::from_seed(seed_for_pixel(params.seed, gx, gy, s));
         let (ray, sy_norm) = if let Some(cam) = lens {
             let jx = rng.next_f64();
             let jy = rng.next_f64();

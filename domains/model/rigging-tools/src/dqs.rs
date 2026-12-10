@@ -24,14 +24,14 @@ impl DualQuat {
 
     #[must_use]
     pub fn from_rotation_translation(rot: Quat, trans: Vec3) -> Self {
-        let r = rot.normalized().unwrap_or(Quat::IDENTITY);
+        let r = rot.try_normalize(1e-12).unwrap_or(Quat::IDENTITY);
         let t_q = Quat {
             x: trans.x,
             y: trans.y,
             z: trans.z,
             w: 0.0,
         };
-        let tr = t_q.mul(r);
+        let tr = t_q * r;
         Self {
             real: r,
             dual: Quat {
@@ -61,9 +61,9 @@ impl DualQuat {
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
-        let real = self.real.mul(rhs.real);
-        let a = self.real.mul(rhs.dual);
-        let b = self.dual.mul(rhs.real);
+        let real = self.real * rhs.real;
+        let a = self.real * rhs.dual;
+        let b = self.dual * rhs.real;
         Self {
             real,
             dual: Quat {
@@ -114,7 +114,7 @@ impl DualQuat {
     #[must_use]
     pub fn to_rotation_translation(self) -> (Quat, Vec3) {
         let n = self.normalized().unwrap_or(Self::IDENTITY);
-        let t_q = n.dual.mul(n.real.conjugate());
+        let t_q = n.dual * n.real.conjugate();
         let trans = Vec3::new(2.0 * t_q.x, 2.0 * t_q.y, 2.0 * t_q.z);
         (n.real, trans)
     }
@@ -122,14 +122,14 @@ impl DualQuat {
     #[must_use]
     pub fn transform_point(self, p: Vec3) -> Vec3 {
         let (rot, trans) = self.to_rotation_translation();
-        rot.rotate_vec(p).vadd(trans)
+        rot.rotate_vec(p) + trans
     }
 
     #[must_use]
     pub fn transform_normal(self, n: Vec3) -> Vec3 {
         let (rot, _) = self.to_rotation_translation();
         rot.rotate_vec(n)
-            .normalized()
+            .try_normalize(1e-12)
             .unwrap_or(Vec3::new(0.0, 1.0, 0.0))
     }
 
@@ -170,8 +170,8 @@ impl DualQuat {
 
 #[must_use]
 pub fn invert_world_pose(pose: WorldPose) -> WorldPose {
-    let inv_rot = pose.rot.conjugate().normalized().unwrap_or(Quat::IDENTITY);
-    let inv_pos = inv_rot.rotate_vec(pose.pos.scale(-1.0));
+    let inv_rot = pose.rot.conjugate().try_normalize(1e-12).unwrap_or(Quat::IDENTITY);
+    let inv_pos = inv_rot.rotate_vec(pose.pos * -1.0);
     WorldPose {
         pos: inv_pos,
         rot: inv_rot,
@@ -209,10 +209,10 @@ pub fn deform_dqs(
     for (curr, inv) in world_bone_transforms.iter().zip(rest_world_inverse.iter()) {
         if !curr.pos.is_finite()
             || !curr.rot.is_finite()
-            || curr.rot.normalized().is_none()
+            || curr.rot.try_normalize(1e-12).is_none()
             || !inv.pos.is_finite()
             || !inv.rot.is_finite()
-            || inv.rot.normalized().is_none()
+            || inv.rot.try_normalize(1e-12).is_none()
         {
             return Err(WeightError::DimensionMismatch);
         }

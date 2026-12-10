@@ -605,6 +605,7 @@ impl LiveViewportEngine {
             white_balance_temp_k: inspector.lighting.white_balance_k,
             white_balance_tint: 0.0,
             output_aovs: want_aovs,
+            readback_display: true,
         };
 
         let out = self
@@ -680,6 +681,7 @@ impl LiveViewportEngine {
             white_balance_temp_k: 6500.0,
             white_balance_tint: 0.0,
             output_aovs: false,
+            readback_display: true,
         };
         self.path_tracer
             .render_with_options(&rt_cam, &self.env, &options)

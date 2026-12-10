@@ -2703,3 +2703,130 @@ fn layer3_capability_pipeline_executes_real_domain_workflows_and_agent_ops() {
         other => panic!("unexpected payload: {other:?}"),
     }
 }
+
+#[test]
+fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engines() {
+    use brep_kernel::step::import_step_solid;
+    use cam::parse_gcode_rs274;
+    use desktop_studio::capability_pipeline::{
+        default_brep_config, execute_real_audio_dsp_wav, execute_real_cad_cam_bundle,
+        execute_real_geo_deliverable,
+    };
+    use desktop_studio::export_deliverables_bundle;
+    use desktop_studio::modes_ui::resolve_scratch_file;
+    use live_link::LiveDocument;
+    use live_link::level::PlayableLevel;
+    use studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, GeoStudioState};
+
+    let out_dir = resolve_scratch_file("test_wave5c_deliverables");
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let summary = export_deliverables_bundle(&out_dir).expect("export_deliverables_bundle");
+    assert!(summary.contains("cam_gouges=0"), "summary={summary}");
+    assert!(summary.contains("dsp_nodes=9"), "summary={summary}");
+    assert!(summary.contains("utm_zone=10"), "summary={summary}");
+    assert!(summary.contains("core_copies=0"), "summary={summary}");
+
+    // 1. Verify brep-kernel STEP AP214 + binary STL + cam RS-274 G-code
+    let step_txt = std::fs::read_to_string(out_dir.join("4.5-cad/filleted_bracket.step"))
+        .expect("read STEP");
+    assert!(step_txt.contains("ISO-10303-21;"));
+    assert!(step_txt.contains("ADVANCED_FACE("));
+    assert!(
+        step_txt.contains("CYLINDRICAL_SURFACE("),
+        "expected brep-kernel fillet cylindrical surface in STEP"
+    );
+    let brep_cfg = default_brep_config().unwrap();
+    let imported = import_step_solid(&step_txt, &brep_cfg).expect("brep-kernel STEP roundtrip");
+    assert!(imported.solid.faces().len() > 6, "filleted solid must have >6 faces");
+
+    let stl_bytes = std::fs::read(out_dir.join("4.5-cad/filleted_bracket.stl")).expect("read STL");
+    assert!(stl_bytes.len() > 84);
+
+    let nc_txt =
+        std::fs::read_to_string(out_dir.join("4.5-cad/filleted_bracket.nc")).expect("read G-code");
+    assert!(nc_txt.contains("(BROADSWORD CAM RS-274)"));
+    let parsed_nc = parse_gcode_rs274(&nc_txt).expect("cam::parse_gcode_rs274");
+    assert!(parsed_nc.metric_mm && parsed_nc.absolute_mode && parsed_nc.has_program_end);
+    assert!(parsed_nc.moves.len() > 10);
+
+    // 2. Verify eda-pcb RS-274X Gerber + Excellon drill
+    let gbr_txt =
+        std::fs::read_to_string(out_dir.join("4.10-eda/ctrl_board.gbr")).expect("read Gerber");
+    assert!(gbr_txt.contains("%FSLAX"));
+    assert!(gbr_txt.contains("M02*"));
+    let drl_txt =
+        std::fs::read_to_string(out_dir.join("4.10-eda/ctrl_board.drl")).expect("read Excellon");
+    assert!(drl_txt.contains("M48"));
+    assert!(drl_txt.contains("METRIC"));
+
+    // 3. Verify gis-core DEM + WGS84/UTM provenance + contour SVG + .bslevel roundtrip
+    let svg_txt =
+        std::fs::read_to_string(out_dir.join("4.11-geo/alpine_ridge_map.svg")).expect("read SVG");
+    assert!(svg_txt.contains("BROADSWORD GIS TOPO: alpine_ridge"));
+    assert!(svg_txt.contains("ENGINE: gis-core"));
+    assert!(svg_txt.contains("UTM: Z10N"));
+    assert!(svg_txt.contains("WGS84:"));
+    assert!(svg_txt.contains("<line "), "expected marching-squares contour lines");
+    let reloaded_lvl = PlayableLevel::load_from_path(&out_dir.join("4.11-geo/geo_terrain.bslevel"))
+        .expect("reload .bslevel");
+    let hf = reloaded_lvl.heightfield.expect("heightfield");
+    assert_eq!((hf.ncols, hf.nrows), (33, 33));
+
+    // 4. Verify audio-dsp multi-node MixerGraph WAV output (valid RIFF PCM16 stereo, non-silence)
+    let wav_bytes =
+        std::fs::read(out_dir.join("4.7-audio/track_01_master.wav")).expect("read WAV");
+    assert!(wav_bytes.len() > 44);
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    assert_eq!(&wav_bytes[12..16], b"fmt ");
+    assert_eq!(u16::from_le_bytes(wav_bytes[20..22].try_into().unwrap()), 1); // PCM
+    assert_eq!(u16::from_le_bytes(wav_bytes[22..24].try_into().unwrap()), 2); // Stereo
+    assert_eq!(
+        u32::from_le_bytes(wav_bytes[24..28].try_into().unwrap()),
+        22_050
+    );
+    let data_len = u32::from_le_bytes(wav_bytes[40..44].try_into().unwrap()) as usize;
+    assert_eq!(wav_bytes.len(), 44 + data_len);
+    let mut peak_i16 = 0i16;
+    for chunk in wav_bytes[44..].chunks_exact(2) {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        peak_i16 = peak_i16.max(s.saturating_abs());
+    }
+    assert!(
+        peak_i16 > 2_000,
+        "expected audible non-silent audio-dsp WAV, peak_i16={peak_i16}"
+    );
+
+    // 5. Direct pipeline negative controls & provenance checks
+    let mut doc = LiveDocument::new();
+    let mut cad = CadStudioState::default();
+    let cc = execute_real_cad_cam_bundle(
+        &mut cad,
+        &mut doc,
+        live_link::MaterialSpec::aluminum_6061(),
+    )
+    .expect("execute_real_cad_cam_bundle");
+    assert_eq!(cc.backplot.gouge_count, 0);
+    assert_eq!(cc.backplot.rapid_crash_count, 0);
+    assert!(cc.backplot.removed_volume_mm3 > 1000.0);
+
+    let mut geo = GeoStudioState::default();
+    geo.cycle_preset(); // volcanic_caldera
+    let gres = execute_real_geo_deliverable(&mut geo, &mut doc).expect("execute_real_geo");
+    assert!(gres.roundtrip_err_deg < 1e-8);
+    assert!(gres.mean_slope_deg > 1.0);
+    assert!(gres.svg_text.contains("ENGINE: gis-core"));
+
+    let mut audio = AudioPatternState::default();
+    let clean_res = execute_real_audio_dsp_wav(&mut audio, &mut doc.db).expect("clean audio");
+    assert!(clean_res.peak > 0.1);
+    audio.master_fx = AudioMasterFx::LowPass;
+    let lpf_res = execute_real_audio_dsp_wav(&mut audio, &mut doc.db).expect("lpf audio");
+    assert_ne!(clean_res.wav_bytes, lpf_res.wav_bytes);
+    audio.track_muted = [true; 4];
+    let muted_res = execute_real_audio_dsp_wav(&mut audio, &mut doc.db).expect("muted audio");
+    assert_eq!(muted_res.peak, 0.0);
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

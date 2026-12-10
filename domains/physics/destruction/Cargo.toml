@@ -9,5 +9,6 @@ name = "destruction"
 path = "src/lib.rs"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]

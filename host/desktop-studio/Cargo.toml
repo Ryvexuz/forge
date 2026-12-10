@@ -27,7 +27,10 @@ agent-api = { path = "../../core/agent-api" }
 scene = { path = "../../core/scene" }
 mediaio = { path = "../../platform/mediaio" }
 brep-kernel = { path = "../../domains/cad/brep-kernel" }
+cam = { path = "../../domains/cad/cam" }
 fem = { path = "../../domains/sim/fem" }
 eda-pcb = { path = "../../domains/eda/eda-pcb" }
+gis-core = { path = "../../domains/geo/gis-core" }
+audio-dsp = { path = "../../domains/audio/audio-dsp" }
 rigid-body = { path = "../../domains/physics/rigid-body" }
 path-tracer = { path = "../../domains/render/path-tracer" }

@@ -66,7 +66,7 @@ fn rigging_bones_and_weights() {
     let shifted_world = skel.eval_world_poses(&shifted_local).unwrap();
     let deformed = weights.deform_lbs(&verts, &rest_world, &shifted_world).unwrap();
     for (v_rest, v_def) in verts.iter().zip(deformed.iter()) {
-        assert!((v_def.vsub(*v_rest).vsub(Vec3::new(0.5, 0.0, 0.0))).length() <= 1e-6);
+        assert!(((*v_def - *v_rest) - Vec3::new(0.5, 0.0, 0.0)).length() <= 1e-6);
     }
 
     println!("rigging_bones_and_weights: PASS");
@@ -115,12 +115,12 @@ fn rigging_constraints_and_controls() {
     .unwrap();
 
     let world = skel.eval_world_poses(&locals).unwrap();
-    let head_fwd = world[head].rot.rotate_vec(Vec3::new(0.0, 0.0, 1.0)).normalized().unwrap();
-    let to_target = target.vsub(world[head].pos).normalized().unwrap();
+    let head_fwd = world[head].rot.rotate_vec(Vec3::new(0.0, 0.0, 1.0)).try_normalize(1e-12).unwrap();
+    let to_target = (target - world[head].pos).try_normalize(1e-12).unwrap();
     let ang_err = head_fwd.dot(to_target).clamp(-1.0, 1.0).acos();
     assert!(ang_err <= cfg.quat_angle_tol, "AimAt angular error {ang_err} > tol");
 
-    let ik_err = world[foot_l].pos.vsub(ik_target).length() / skel.rest_height;
+    let ik_err = (world[foot_l].pos - ik_target).length() / skel.rest_height;
     assert!(ik_err <= cfg.foot_drift_tol, "TwoBoneIk error {ik_err} > tol");
 
     println!("rigging_constraints_and_controls: PASS");

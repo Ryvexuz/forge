@@ -15,7 +15,7 @@ use path_tracer::color_pipeline::{
 };
 use path_tracer::env::EnvironmentMap;
 use path_tracer::material::PbrMaterial;
-use path_tracer::math::{Ray, Rng, Vec3};
+use path_tracer::math::{Ray, Rng, RngExt, Vec3, Vec3Ext};
 use path_tracer::scene::Camera;
 use path_tracer::studio::{RichMaterial, StudioBackdrop, StudioScene, TileRenderParams, render_tile_dcc};
 use path_tracer::studio_bvh::{CompactTriangle, StudioBvh};
@@ -167,7 +167,7 @@ fn hdri_dome_2d_cdf_importance_sampling_and_exr_roundtrip() {
     );
 
     // 1. Monte Carlo integral of E[L(w) / pdf(w)] must match uniform spherical integral of L(w)
-    let mut rng = Rng::new(7777);
+    let mut rng = Rng::from_seed(7777);
     let n_samples = 24_000_usize;
     let mut is_sum = Vec3::ZERO;
     let mut uni_sum = Vec3::ZERO;

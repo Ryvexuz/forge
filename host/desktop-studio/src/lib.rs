@@ -37,8 +37,8 @@ use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use window_input::latency::{Clock, LatencyRecorder, QpcClock};
 use live_link::WinmmAudioOut;
 use live_link::{
-    export_binary_stl_bytes, export_glb_textured_bytes, export_parametric_gcode,
-    export_parametric_step_ap214, export_rgba_png_bytes, import_glb_mesh_bytes,
+    export_binary_stl_bytes, export_glb_textured_bytes, export_rgba_png_bytes,
+    import_glb_mesh_bytes,
 };
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
@@ -1678,13 +1678,12 @@ impl DesktopStudioApp {
         self.mode_status = "scene: terrain".to_string();
     }
 
-    /// Generates the active Geo DEM preset, applies it to the Studio terrain, and exports `BSLEVEL 1`.
+    /// Generates the active Geo DEM preset via `gis-core`, applies it to the Studio terrain, and exports `BSLEVEL 1`.
     pub fn apply_geo_dem_to_terrain(&mut self) -> Result<PlayableLevel, String> {
-        let level = self
-            .workspace
-            .interactive
-            .geo
-            .build_playable_level(&mut self.workspace.context.doc)?;
+        let level = capability_pipeline::build_real_geo_level(
+            &mut self.workspace.interactive.geo,
+            &mut self.workspace.context.doc,
+        )?;
         self.apply_playable_level(&level)?;
         let out_path = resolve_scratch_file("geo-terrain.bslevel");
         level.save_to_path(&out_path).map_err(|e| e.to_string())?;
@@ -1747,35 +1746,43 @@ impl DesktopStudioApp {
         Ok((out_path, byte_len))
     }
 
-    /// Exports the active CAD parametric solid as 2.5D RS-274 CNC G-code into scratch and `AssetDb`.
+    /// Exports the active CAD parametric solid as backplot-verified 2.5D RS-274 CNC G-code
+    /// via `domains/cad/cam` into scratch and `AssetDb`.
     pub fn export_cad_gcode_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
-        let (uri, gcode) = self
-            .workspace
-            .interactive
-            .cad
-            .export_gcode_and_publish(&mut self.workspace.context.doc)?;
+        let (uri, gcode, backplot) = capability_pipeline::execute_real_cad_gcode(
+            &mut self.workspace.interactive.cad,
+            &mut self.workspace.context.doc,
+        )?;
         let part_name = self.workspace.interactive.cad.solid_name();
         let out_path = write_scratch_text(&format!("{part_name}.nc"), &gcode)?;
         self.workspace.context.selected_uri = Some(uri.clone());
-        self.mode_status = format!("GCODE {} ({}B)", uri, gcode.len());
+        self.mode_status = format!(
+            "GCODE {} ({}B, {} cuts, gouges={})",
+            uri,
+            gcode.len(),
+            backplot.cut_move_count,
+            backplot.gouge_count
+        );
         Ok((out_path, gcode))
     }
 
-    /// Exports the active Geo DEM preset as a print-ready contour `.svg` sheet into scratch and `AssetDb`.
+    /// Exports the active Geo DEM preset via `domains/geo/gis-core` as a print-ready contour `.svg`
+    /// sheet into scratch and `AssetDb`.
     pub fn export_geo_svg_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
-        let uri = apply_studio_action(&mut self.workspace, StudioAction::GeoExportContourSvg)?;
+        let geo_res = capability_pipeline::execute_real_geo_deliverable(
+            &mut self.workspace.interactive.geo,
+            &mut self.workspace.context.doc,
+        )?;
         let preset = self.workspace.interactive.geo.preset_name();
-        let rec = self
-            .workspace
-            .context
-            .doc
-            .db
-            .get_by_uri(&uri)
-            .ok_or_else(|| format!("missing contour SVG asset {uri}"))?;
-        let svg_text = String::from_utf8_lossy(&rec.payload).to_string();
-        let out_path = write_scratch_text(&format!("{preset}_map.svg"), &svg_text)?;
-        self.mode_status = format!("SVG {} ({}B)", uri, svg_text.len());
-        Ok((out_path, svg_text))
+        self.workspace.context.selected_uri = Some(geo_res.svg_uri.clone());
+        let out_path = write_scratch_text(&format!("{preset}_map.svg"), &geo_res.svg_text)?;
+        self.mode_status = format!(
+            "SVG {} ({}B, UTM Z{})",
+            geo_res.svg_uri,
+            geo_res.svg_text.len(),
+            geo_res.utm_zone
+        );
+        Ok((out_path, geo_res.svg_text))
     }
 
     /// Renders `frames` Studio frames paired with synthesized sequential audio and muxes them via `ffmpeg`
@@ -1798,7 +1805,11 @@ impl DesktopStudioApp {
         let wav_path = parent.join(format!("_bs_tmp_{pid}.wav"));
 
         let res = (|| -> Result<usize, String> {
-            let wav = self.workspace.interactive.audio.synthesize_stereo_wav();
+            let wav = capability_pipeline::execute_real_audio_dsp_wav(
+                &mut self.workspace.interactive.audio,
+                &mut self.workspace.context.doc.db,
+            )?
+            .wav_bytes;
             std::fs::write(&wav_path, &wav)
                 .map_err(|e| format!("failed to write temp wav {}: {e}", wav_path.display()))?;
 
@@ -2304,25 +2315,17 @@ impl DesktopStudioApp {
             }
             ModeUiAction::AudioPublishWav => {
                 if self.workspace.interactive.audio.stereo_export {
-                    let wav = self
-                        .workspace
-                        .interactive
-                        .audio
-                        .synthesize_stereo_wav_and_publish(&mut self.workspace.context.doc.db);
-                    // Also keep canonical master URI updated as stereo PCM16.
-                    let mut meta = std::collections::BTreeMap::new();
-                    meta.insert("format".into(), "wav_pcm16_stereo".into());
-                    meta.insert("sample_rate".into(), "22050".into());
-                    meta.insert("channels".into(), "2".into());
-                    self.workspace.context.doc.db.upsert(
-                        "audio://masters/track_01_master.wav",
-                        asset_db::AssetKind::Audio,
-                        wav.clone(),
-                        meta,
-                    );
+                    let dsp = capability_pipeline::execute_real_audio_dsp_wav(
+                        &mut self.workspace.interactive.audio,
+                        &mut self.workspace.context.doc.db,
+                    )?;
                     self.workspace.context.selected_uri =
                         Some("audio://masters/track_01_master.wav".to_string());
-                    self.mode_status = format!("stereo wav ({}B)", wav.len());
+                    self.mode_status = format!(
+                        "audio-dsp wav ({}B, {} nodes)",
+                        dsp.wav_bytes.len(),
+                        dsp.graph_eval_order.len()
+                    );
                 } else {
                     let uri =
                         apply_studio_action(&mut self.workspace, StudioAction::AudioSynthesizeWav)?;
@@ -3009,6 +3012,7 @@ impl DesktopStudioApp {
                         white_balance_temp_k: 6500.0,
                         white_balance_tint: 0.0,
                         output_aovs: false,
+                        readback_display: true,
                     };
                     let out = engine
                         .path_tracer
@@ -3173,6 +3177,51 @@ impl DesktopStudioApp {
                     studio: StudioId::Eda,
                     node: "4.10",
                     artifact_uri: uri,
+                    asset_version: rec.version,
+                    content_hash: rec.content_hash,
+                }
+            }
+            StudioId::Audio => {
+                self.workspace.switch_mode(StudioMode::Audio);
+                let _ = capability_pipeline::execute_real_audio_dsp_wav(
+                    &mut self.workspace.interactive.audio,
+                    &mut self.workspace.context.doc.db,
+                )?;
+                let uri = "audio://masters/track_01_master.wav".to_string();
+                self.workspace.context.selected_uri = Some(uri.clone());
+                let rec = self
+                    .workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(&uri)
+                    .ok_or("missing stored audio-dsp WAV artifact")?;
+                WorkflowOutcome {
+                    studio: StudioId::Audio,
+                    node: "4.7",
+                    artifact_uri: uri,
+                    asset_version: rec.version,
+                    content_hash: rec.content_hash,
+                }
+            }
+            StudioId::Geo => {
+                self.workspace.switch_mode(StudioMode::Geo);
+                let geo_res = capability_pipeline::execute_real_geo_deliverable(
+                    &mut self.workspace.interactive.geo,
+                    &mut self.workspace.context.doc,
+                )?;
+                self.workspace.context.selected_uri = Some(geo_res.svg_uri.clone());
+                let rec = self
+                    .workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(&geo_res.svg_uri)
+                    .ok_or("missing stored Geo SVG artifact")?;
+                WorkflowOutcome {
+                    studio: StudioId::Geo,
+                    node: "4.11",
+                    artifact_uri: geo_res.svg_uri,
                     asset_version: rec.version,
                     content_hash: rec.content_hash,
                 }
@@ -4679,34 +4728,33 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     app.select_studio(StudioId::Dcc);
     let glb_len = app.export_dcc_hero_glb(&dcc_dir.join("hero_character.glb"))?;
 
-    // 4.5 CAD: STEP AP214 + binary STL + RS-274 G-code
+    // 4.5 CAD: real brep-kernel STEP AP214 + binary STL + cam RS-274 G-code (+ backplot verification)
     app.select_studio(StudioId::Cad);
-    let solid = &app.workspace.interactive.cad;
-    let step_txt = export_parametric_step_ap214(solid.solid_name(), solid.dims_m, solid.fillet_r_m)?;
-    let nc_txt = export_parametric_gcode(solid.solid_name(), solid.dims_m, solid.fillet_r_m)?;
-    let mesh = SourceMesh::parametric_solid(
-        ParametricSolidKind::FilletedBracket,
-        solid.dims_m,
-        solid.fillet_r_m,
-        6,
+    let cad_cam = capability_pipeline::execute_real_cad_cam_bundle(
+        &mut app.workspace.interactive.cad,
+        &mut app.workspace.context.doc,
+        live_link::MaterialSpec::aluminum_6061(),
     )?;
-    let stl_bytes = export_binary_stl_bytes(solid.solid_name(), &mesh.positions, &mesh.indices)?;
-    let step_path = cad_dir.join(format!("{}.step", solid.solid_name()));
-    let stl_path = cad_dir.join(format!("{}.stl", solid.solid_name()));
-    let nc_path = cad_dir.join(format!("{}.nc", solid.solid_name()));
+    let part_id = &cad_cam.cad.part_id;
+    let step_txt = &cad_cam.cad.step_text;
+    let stl_bytes = &cad_cam.stl_bytes;
+    let nc_txt = &cad_cam.gcode_text;
+    let step_path = cad_dir.join(format!("{part_id}.step"));
+    let stl_path = cad_dir.join(format!("{part_id}.stl"));
+    let nc_path = cad_dir.join(format!("{part_id}.nc"));
     std::fs::write(&step_path, step_txt.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::write(&stl_path, &stl_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&stl_path, stl_bytes).map_err(|e| e.to_string())?;
     std::fs::write(&nc_path, nc_txt.as_bytes()).map_err(|e| e.to_string())?;
 
-    // 4.7 Audio: synthesized stereo WAV soundtrack
+    // 4.7 Audio: real audio-dsp multi-node MixerGraph stereo WAV soundtrack
     app.select_studio(StudioId::Audio);
-    let wav_bytes = app
-        .workspace
-        .interactive
-        .audio
-        .synthesize_stereo_wav_and_publish(&mut app.workspace.context.doc.db);
+    let audio_res = capability_pipeline::execute_real_audio_dsp_wav(
+        &mut app.workspace.interactive.audio,
+        &mut app.workspace.context.doc.db,
+    )?;
+    let wav_bytes = &audio_res.wav_bytes;
     let wav_path = audio_dir.join("track_01_master.wav");
-    std::fs::write(&wav_path, &wav_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&wav_path, wav_bytes).map_err(|e| e.to_string())?;
 
     // 4.6 Media: EDL + real muxed H.264/AAC MP4
     app.select_studio(StudioId::Media);
@@ -4719,28 +4767,23 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
     let mp4_path = media_dir.join("reel_master.mp4");
     let mp4_len = app.export_media_mp4(&mp4_path, 30)?;
 
-    // 4.10 EDA: RS-274X Gerber + Excellon drill
+    // 4.10 EDA: real eda-pcb DRC + RS-274X Gerber + Excellon drill
     app.select_studio(StudioId::Eda);
-    let (_, gbr_txt, drl_txt) = app
-        .workspace
-        .interactive
-        .eda
-        .export_gerber_and_publish(&mut app.workspace.context.doc)?;
+    let (_, gbr_txt, drl_txt) = capability_pipeline::execute_real_eda_gerber(
+        &mut app.workspace.interactive.eda,
+        &mut app.workspace.context.doc,
+    )?;
     std::fs::write(eda_dir.join("ctrl_board.gbr"), gbr_txt.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::write(eda_dir.join("ctrl_board.drl"), drl_txt.as_bytes()).map_err(|e| e.to_string())?;
 
-    // 4.11 Geo: print-ready contour SVG map + BSLEVEL heightfield
+    // 4.11 Geo: real gis-core DemGrid + WGS84/UTM provenance + contour SVG + BSLEVEL heightfield
     app.select_studio(StudioId::Geo);
-    let level = app
-        .workspace
-        .interactive
-        .geo
-        .build_playable_level(&mut app.workspace.context.doc)?;
-    let (_, svg_txt) = app
-        .workspace
-        .interactive
-        .geo
-        .export_contour_svg_and_publish(&mut app.workspace.context.doc)?;
+    let geo_res = capability_pipeline::execute_real_geo_deliverable(
+        &mut app.workspace.interactive.geo,
+        &mut app.workspace.context.doc,
+    )?;
+    let level = &geo_res.level;
+    let svg_txt = &geo_res.svg_text;
     std::fs::write(
         geo_dir.join(format!("{}_map.svg", level.name)),
         svg_txt.as_bytes(),
@@ -4752,18 +4795,22 @@ pub fn export_deliverables_bundle(out_dir: &Path) -> Result<String, String> {
 
     app.verify_invariants()?;
     Ok(format!(
-        "deliverables: glb={}B png={}B step={}B stl={}B nc={}B wav={}B edl={}B mp4={}B gbr={}B drl={}B svg={}B core_copies={}",
+        "deliverables: glb={}B png={}B step={}B stl={}B nc={}B cam_cuts={} cam_gouges={} wav={}B dsp_nodes={} edl={}B mp4={}B gbr={}B drl={}B svg={}B utm_zone={} core_copies={}",
         glb_len,
         png_bytes.len(),
         step_txt.len(),
         stl_bytes.len(),
         nc_txt.len(),
+        cad_cam.backplot.cut_move_count,
+        cad_cam.backplot.gouge_count,
         wav_bytes.len(),
+        audio_res.graph_eval_order.len(),
         edl_txt.len(),
         mp4_len,
         gbr_txt.len(),
         drl_txt.len(),
         svg_txt.len(),
+        geo_res.utm_zone,
         app.workspace.context.core_copies
     ))
 }
@@ -4843,11 +4890,11 @@ impl DesktopStudioApp {
             std::fs::read(&glb_out).map_err(|e| e.to_string())?
         };
 
-        let wav_bytes = self
-            .workspace
-            .interactive
-            .audio
-            .synthesize_stereo_wav_and_publish(&mut self.workspace.context.doc.db);
+        let wav_bytes = capability_pipeline::execute_real_audio_dsp_wav(
+            &mut self.workspace.interactive.audio,
+            &mut self.workspace.context.doc.db,
+        )?
+        .wav_bytes;
         std::fs::write(assets_dir.join("soundtrack.wav"), &wav_bytes)
             .map_err(|e| e.to_string())?;
 

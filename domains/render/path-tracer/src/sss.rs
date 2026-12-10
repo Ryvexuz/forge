@@ -3,7 +3,7 @@
 
 use std::f64::consts::PI;
 
-use crate::math::{Ray, Rng, Vec3, local_to_world};
+use crate::math::{Ray, Rng, RngExt, Vec3, Vec3Ext, local_to_world};
 use crate::sampling::sample_cosine_hemisphere;
 use crate::studio_bvh::{RichHit, StudioBvh};
 

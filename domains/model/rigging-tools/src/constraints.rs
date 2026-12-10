@@ -93,22 +93,19 @@ pub fn apply_constraints(
                 let fwd_w = world[*bone]
                     .rot
                     .rotate_vec(*local_forward)
-                    .normalized()
+                    .try_normalize(1e-12)
                     .ok_or(ConstraintError::InvalidConstraint("AimAt forward zero"))?;
-                let desired = world_target
-                    .vsub(bpos)
-                    .normalized()
+                let desired = (*world_target - bpos)
+                    .try_normalize(1e-12)
                     .ok_or(ConstraintError::InvalidConstraint("AimAt target coincident"))?;
                 let delta_w = quat_from_to(fwd_w, desired);
-                let new_world_rot = delta_w.mul(world[*bone].rot).normalized().unwrap();
+                let new_world_rot = (delta_w * world[*bone].rot).try_normalize(1e-12).unwrap();
                 let parent_rot = match skel.bones[*bone].parent {
                     Some(p) => world[p].rot,
                     None => Quat::IDENTITY,
                 };
-                locals[*bone].rot = parent_rot
-                    .conjugate()
-                    .mul(new_world_rot)
-                    .normalized()
+                locals[*bone].rot = (parent_rot.conjugate() * new_world_rot)
+                    .try_normalize(1e-12)
                     .unwrap();
             }
             RigConstraint::FloorContact { bone, floor_y } => {
@@ -120,7 +117,7 @@ pub fn apply_constraints(
                     let lift = *floor_y - world[*bone].pos.y;
                     if let Some(p) = skel.bones[*bone].parent {
                         let inv_parent = world[p].rot.conjugate();
-                        locals[*bone].pos = locals[*bone].pos.vadd(inv_parent.rotate_vec(Vec3::new(0.0, lift, 0.0)));
+                        locals[*bone].pos += inv_parent.rotate_vec(Vec3::new(0.0, lift, 0.0));
                     } else {
                         locals[*bone].pos.y += lift;
                     }
@@ -170,13 +167,13 @@ pub fn solve_two_bone_ik(
     let knee_pos = world[lower].pos;
     let foot_pos = world[end].pos;
 
-    let l1 = knee_pos.vsub(hip_pos).length();
-    let l2 = foot_pos.vsub(knee_pos).length();
+    let l1 = (knee_pos - hip_pos).length();
+    let l2 = (foot_pos - knee_pos).length();
     if l1 <= 1e-6 || l2 <= 1e-6 {
         return Err(ConstraintError::InvalidConstraint("zero bone length in IK"));
     }
 
-    let to_target = world_target.vsub(hip_pos);
+    let to_target = world_target - hip_pos;
     let raw_dist = to_target.length();
     if raw_dist <= 1e-9 {
         return Err(ConstraintError::InvalidConstraint("IK target coincident with root"));
@@ -184,19 +181,19 @@ pub fn solve_two_bone_ik(
     let min_reach = (l1 - l2).abs() + 1e-4;
     let max_reach = (l1 + l2) - 1e-4;
     let dist = raw_dist.clamp(min_reach, max_reach);
-    let dir = to_target.scale(1.0 / raw_dist);
+    let dir = to_target * (1.0 / raw_dist);
 
     // Orthonormal bend basis (dir, bend_perp) in the plane defined by target and pole_dir
-    let pole_proj = pole_dir.vsub(dir.scale(pole_dir.dot(dir)));
+    let pole_proj = pole_dir - dir * pole_dir.dot(dir);
     let bend_perp = pole_proj
-        .normalized()
+        .try_normalize(1e-12)
         .unwrap_or_else(|| Vec3::new(0.0, 0.0, 1.0));
-    let plane_normal = dir.cross(bend_perp).normalized().unwrap();
+    let plane_normal = dir.cross(bend_perp).try_normalize(1e-12).unwrap();
 
     // Law of cosines for hip offset angle alpha and exterior knee bend angle (pi - gamma)
     let cos_alpha = ((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist)).clamp(-1.0, 1.0);
     let sin_alpha = (1.0 - cos_alpha * cos_alpha).max(0.0).sqrt();
-    let upper_dir_world = dir.scale(cos_alpha).vadd(bend_perp.scale(sin_alpha));
+    let upper_dir_world = dir * cos_alpha + bend_perp * sin_alpha;
 
     // Align `upper` rest local bone vector to `upper_dir_world`
     let parent_world_rot = match skel.bones[upper].parent {
@@ -206,32 +203,29 @@ pub fn solve_two_bone_ik(
     let rest_upper_dir_world = world[upper]
         .rot
         .rotate_vec(locals[lower].pos)
-        .normalized()
+        .try_normalize(1e-12)
         .unwrap();
     let q_align = quat_from_to(rest_upper_dir_world, upper_dir_world);
-    let new_upper_world_rot = q_align.mul(world[upper].rot).normalized().unwrap();
-    locals[upper].rot = parent_world_rot
-        .conjugate()
-        .mul(new_upper_world_rot)
-        .normalized()
+    let new_upper_world_rot = (q_align * world[upper].rot).try_normalize(1e-12).unwrap();
+    locals[upper].rot = (parent_world_rot.conjugate() * new_upper_world_rot)
+        .try_normalize(1e-12)
         .unwrap();
 
     // Solve `lower` rotation so child end effector vector aligns to (world_target_clamped - knee_world)
     let world_mid = skel.eval_world_poses(locals)?;
-    let clamped_target = hip_pos.vadd(dir.scale(dist));
-    let desired_lower_dir = clamped_target.vsub(world_mid[lower].pos).normalized().unwrap();
+    let clamped_target = hip_pos + dir * dist;
+    let desired_lower_dir = (clamped_target - world_mid[lower].pos)
+        .try_normalize(1e-12)
+        .unwrap();
     let current_lower_dir = world_mid[lower]
         .rot
         .rotate_vec(locals[end].pos)
-        .normalized()
+        .try_normalize(1e-12)
         .unwrap();
     let q_knee = quat_from_to(current_lower_dir, desired_lower_dir);
-    let new_lower_world_rot = q_knee.mul(world_mid[lower].rot).normalized().unwrap();
-    locals[lower].rot = world_mid[upper]
-        .rot
-        .conjugate()
-        .mul(new_lower_world_rot)
-        .normalized()
+    let new_lower_world_rot = (q_knee * world_mid[lower].rot).try_normalize(1e-12).unwrap();
+    locals[lower].rot = (world_mid[upper].rot.conjugate() * new_lower_world_rot)
+        .try_normalize(1e-12)
         .unwrap();
 
     let _ = plane_normal;
@@ -240,8 +234,8 @@ pub fn solve_two_bone_ik(
 
 #[must_use]
 pub fn quat_from_to(from: Vec3, to: Vec3) -> Quat {
-    let a = from.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    let b = to.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+    let a = from.try_normalize(1e-12).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+    let b = to.try_normalize(1e-12).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
     let dot = a.dot(b).clamp(-1.0, 1.0);
     if dot > 0.999_999_999 {
         return Quat::IDENTITY;
@@ -261,6 +255,6 @@ pub fn quat_from_to(from: Vec3, to: Vec3) -> Quat {
         z: axis.z,
         w: 1.0 + dot,
     }
-    .normalized()
+    .try_normalize(1e-12)
     .unwrap_or(Quat::IDENTITY)
 }

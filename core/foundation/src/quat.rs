@@ -124,6 +124,14 @@ macro_rules! impl_quat {
             }
 
             #[inline]
+            pub fn is_finite(self) -> bool {
+                self.w.is_finite()
+                    && self.x.is_finite()
+                    && self.y.is_finite()
+                    && self.z.is_finite()
+            }
+
+            #[inline]
             pub fn dot(self, rhs: Self) -> $scalar {
                 self.w * rhs.w + self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
             }
@@ -145,6 +153,16 @@ macro_rules! impl_quat {
                     Self::new(self.w / n, self.x / n, self.y / n, self.z / n)
                 } else {
                     Self::IDENTITY
+                }
+            }
+
+            #[inline]
+            pub fn try_normalize(self, eps: $scalar) -> Option<Self> {
+                let n = self.norm();
+                if n.is_finite() && n > eps {
+                    Some(Self::new(self.w / n, self.x / n, self.y / n, self.z / n))
+                } else {
+                    None
                 }
             }
 

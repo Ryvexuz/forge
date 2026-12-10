@@ -15,81 +15,7 @@ impl Vec2 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Vec3 {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-impl Vec3 {
-    pub const ZERO: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-
-    #[must_use]
-    pub const fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    #[must_use]
-    pub fn dot(self, rhs: Self) -> f64 {
-        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
-    }
-
-    #[must_use]
-    pub fn cross(self, rhs: Self) -> Self {
-        Self {
-            x: self.y * rhs.z - self.z * rhs.y,
-            y: self.z * rhs.x - self.x * rhs.z,
-            z: self.x * rhs.y - self.y * rhs.x,
-        }
-    }
-
-    #[must_use]
-    pub fn length_sq(self) -> f64 {
-        self.dot(self)
-    }
-
-    #[must_use]
-    pub fn length(self) -> f64 {
-        self.length_sq().sqrt()
-    }
-
-    #[must_use]
-    pub fn normalized(self) -> Option<Self> {
-        let len = self.length();
-        if !len.is_finite() || len <= 1e-12 {
-            None
-        } else {
-            Some(Self::new(self.x / len, self.y / len, self.z / len))
-        }
-    }
-
-    #[must_use]
-    #[allow(clippy::should_implement_trait)]
-    pub fn sub(self, rhs: Self) -> Self {
-        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
-    }
-
-    #[must_use]
-    #[allow(clippy::should_implement_trait)]
-    pub fn add(self, rhs: Self) -> Self {
-        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
-    }
-
-    #[must_use]
-    pub fn scale(self, s: f64) -> Self {
-        Self::new(self.x * s, self.y * s, self.z * s)
-    }
-
-    #[must_use]
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
-    }
-}
+pub use foundation::vec::DVec3 as Vec3;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshVertex {
@@ -225,33 +151,21 @@ impl MeshSurface {
                     if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
                         let wsum = (w0 + w1 + w2).max(1e-12);
                         let (b0, b1, b2) = (w0 / wsum, w1 / wsum, w2 / wsum);
-                        let world_pos = v0
-                            .pos
-                            .scale(b0)
-                            .add(v1.pos.scale(b1))
-                            .add(v2.pos.scale(b2));
-                        let normal = v0
-                            .normal
-                            .scale(b0)
-                            .add(v1.normal.scale(b1))
-                            .add(v2.normal.scale(b2))
-                            .normalized()
+                        let world_pos = v0.pos * b0 + v1.pos * b1 + v2.pos * b2;
+                        let normal = (v0.normal * b0 + v1.normal * b1 + v2.normal * b2)
+                            .try_normalize(1e-12)
                             .ok_or(PaintError::InvalidMesh("zero interpolated normal"))?;
-                        let t_raw = v0
-                            .tangent
-                            .scale(b0)
-                            .add(v1.tangent.scale(b1))
-                            .add(v2.tangent.scale(b2));
-                        let t_ortho = t_raw.sub(normal.scale(t_raw.dot(normal)));
+                        let t_raw = v0.tangent * b0 + v1.tangent * b1 + v2.tangent * b2;
+                        let t_ortho = t_raw - normal * t_raw.dot(normal);
                         let tangent = t_ortho
-                            .normalized()
+                            .try_normalize(1e-12)
                             .ok_or(PaintError::InvalidMesh("tangent collinear with normal"))?;
                         let sign = (v0.bitangent_sign * b0
                             + v1.bitangent_sign * b1
                             + v2.bitangent_sign * b2)
                             .signum();
                         let sign = if sign == 0.0 { 1.0 } else { sign };
-                        let bitangent = normal.cross(tangent).scale(sign);
+                        let bitangent = normal.cross(tangent) * sign;
                         grid[py * width + px] = Some(TexelSample {
                             px,
                             py,
@@ -345,7 +259,7 @@ impl PaintLayerBuffer {
             let Some(sample) = maybe_sample else {
                 continue;
             };
-            let dist = sample.world_pos.sub(stroke.world_center).length();
+            let dist = (sample.world_pos - stroke.world_center).length();
             if dist <= stroke.radius {
                 let t = 1.0 - (dist / stroke.radius);
                 let falloff = (t * t * (3.0 - 2.0 * t)) * stroke.strength;

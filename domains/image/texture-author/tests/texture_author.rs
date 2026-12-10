@@ -59,9 +59,11 @@ fn build_curved_grid_patch(
             let fx = ix as f64 / nx as f64;
             let x = x0 + (x1 - x0) * fx;
             let (z, n_raw) = z_fn(x, y);
-            let n = n_raw.normalized().unwrap();
+            let n = n_raw.try_normalize(1e-12).unwrap();
             let t_raw = Vec3::new(1.0, 0.0, 0.0);
-            let t = t_raw.sub(n.scale(t_raw.dot(n))).normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+            let t = (t_raw - n * t_raw.dot(n))
+                .try_normalize(1e-12)
+                .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
             vertices.push(MeshVertex {
                 pos: Vec3::new(x, y, z),
                 normal: n,

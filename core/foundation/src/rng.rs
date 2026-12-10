@@ -1,4 +1,36 @@
-//! Deterministic seeded PRNG (SplitMix64 seeding + Xoshiro256++).
+//! Deterministic seeded PRNGs (`SplitMix64` and `Xoshiro256++`).
+
+/// Deterministic 64-bit SplitMix64 PRNG.
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    #[inline]
+    pub const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    pub fn next_f64_unit(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+
+    #[inline]
+    pub fn range_f64(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.next_f64_unit()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Rng {
@@ -7,15 +39,8 @@ pub struct Rng {
 
 impl Rng {
     pub fn from_seed(seed: u64) -> Self {
-        let mut s = seed;
-        let mut state = [0_u64; 4];
-        for slot in &mut state {
-            s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = s;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            *slot = z ^ (z >> 31);
-        }
+        let mut sm = SplitMix64::new(seed);
+        let state = [sm.next_u64(), sm.next_u64(), sm.next_u64(), sm.next_u64()];
         Self { state }
     }
 

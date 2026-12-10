@@ -70,14 +70,14 @@ impl JointLimits {
                     return Err(LimitError::InvalidLimits("non-finite hinge_axis"));
                 }
                 let unit = v
-                    .normalized()
+                    .try_normalize(1e-12)
                     .ok_or(LimitError::InvalidLimits("zero hinge_axis"))?;
                 Some(unit)
             }
             None => None,
         };
         let twist_ax = twist_axis
-            .normalized()
+            .try_normalize(1e-12)
             .ok_or(LimitError::InvalidLimits("zero twist_axis"))?;
         let limits = Self {
             swing_limit_rad,
@@ -108,11 +108,11 @@ impl JointLimits {
             return Err(LimitError::InvalidLimits("twist_limit_rad invalid"));
         }
         if let Some(h) = self.hinge_axis
-            && (!h.is_finite() || h.normalized().is_none())
+            && (!h.is_finite() || h.try_normalize(1e-12).is_none())
         {
             return Err(LimitError::InvalidLimits("hinge_axis invalid"));
         }
-        if !self.twist_axis.is_finite() || self.twist_axis.normalized().is_none() {
+        if !self.twist_axis.is_finite() || self.twist_axis.try_normalize(1e-12).is_none() {
             return Err(LimitError::InvalidLimits("twist_axis invalid"));
         }
         Ok(())
@@ -133,7 +133,7 @@ impl JointLimits {
 
     fn evaluate_and_clamp(&self, rel_rot: Quat) -> (Quat, f64, f64) {
         if let Some(hinge) = self.hinge_axis {
-            let h = hinge.normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+            let h = hinge.try_normalize(1e-12).unwrap_or(Vec3::new(1.0, 0.0, 0.0));
             let st = swing_twist_decompose(rel_rot, h);
             let swing_viol = st.swing_angle_rad;
             let (t_clamped, twist_viol) = clamp_angle_range(
@@ -141,18 +141,18 @@ impl JointLimits {
                 self.twist_limit_rad[0],
                 self.twist_limit_rad[1],
             );
-            let q_clamped = Quat::from_axis_angle(h, t_clamped).normalized().unwrap_or(Quat::IDENTITY);
+            let q_clamped = Quat::from_axis_angle(h, t_clamped).try_normalize(1e-12).unwrap_or(Quat::IDENTITY);
             return (q_clamped, swing_viol, twist_viol);
         }
 
-        let axis = self.twist_axis.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+        let axis = self.twist_axis.try_normalize(1e-12).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
         let st = swing_twist_decompose(rel_rot, axis);
         let (e1, e2) = orthonormal_basis_from_axis(axis);
 
         let sv = Vec3::new(st.swing.x, st.swing.y, st.swing.z);
         let sv_len = sv.length();
         let (sx, sy) = if sv_len > 1e-14 && st.swing_angle_rad > 1e-14 {
-            let dir = sv.scale(1.0 / sv_len);
+            let dir = sv * (1.0 / sv_len);
             (
                 st.swing_angle_rad * dir.dot(e1),
                 st.swing_angle_rad * dir.dot(e2),
@@ -169,7 +169,7 @@ impl JointLimits {
             if angle <= 1e-14 {
                 Quat::IDENTITY
             } else {
-                let rot_axis = e1.scale(cx).vadd(e2.scale(cy));
+                let rot_axis = e1 * cx + e2 * cy;
                 Quat::from_axis_angle(rot_axis, angle)
             }
         };
@@ -185,9 +185,8 @@ impl JointLimits {
             Quat::from_axis_angle(axis, t_clamped)
         };
 
-        let q_clamped = swing_clamped
-            .mul(twist_clamped)
-            .normalized()
+        let q_clamped = (swing_clamped * twist_clamped)
+            .try_normalize(1e-12)
             .unwrap_or(Quat::IDENTITY);
         (q_clamped, swing_viol, twist_viol)
     }
@@ -205,8 +204,8 @@ pub struct SwingTwist {
 /// and `swing` rotates `axis` along the shortest arc (zero component along `axis`).
 #[must_use]
 pub fn swing_twist_decompose(q: Quat, axis: Vec3) -> SwingTwist {
-    let ax = axis.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    let mut qn = q.normalized().unwrap_or(Quat::IDENTITY);
+    let ax = axis.try_normalize(1e-12).unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+    let mut qn = q.try_normalize(1e-12).unwrap_or(Quat::IDENTITY);
     if qn.w < 0.0 {
         qn = Quat {
             x: -qn.x,
@@ -217,7 +216,7 @@ pub fn swing_twist_decompose(q: Quat, axis: Vec3) -> SwingTwist {
     }
 
     let v = Vec3::new(qn.x, qn.y, qn.z);
-    let proj = ax.scale(v.dot(ax));
+    let proj = ax * v.dot(ax);
     let twist_norm2 = proj.dot(proj) + qn.w * qn.w;
 
     let (twist, swing) = if twist_norm2 <= 1e-18 {
@@ -230,9 +229,9 @@ pub fn swing_twist_decompose(q: Quat, axis: Vec3) -> SwingTwist {
             z: proj.z,
             w: qn.w,
         }
-        .normalized()
+        .try_normalize(1e-12)
         .unwrap_or(Quat::IDENTITY);
-        let swing = qn.mul(twist.conjugate()).normalized().unwrap_or(Quat::IDENTITY);
+        let swing = (qn * twist.conjugate()).try_normalize(1e-12).unwrap_or(Quat::IDENTITY);
         (twist, swing)
     };
 
@@ -277,17 +276,15 @@ pub fn clamp_pose_to_limits(
     for i in 0..skel.bones.len() {
         let rest_rot = skel.bones[i]
             .rest_local_rot
-            .normalized()
+            .try_normalize(1e-12)
             .ok_or(LimitError::Rig(RigError::InvalidHierarchy("zero rest_local_rot")))?;
         let cur_rot = locals[i]
             .rot
-            .normalized()
+            .try_normalize(1e-12)
             .ok_or(LimitError::Rig(RigError::InvalidPose("zero pose rot")))?;
 
-        let rel = rest_rot
-            .conjugate()
-            .mul(cur_rot)
-            .normalized()
+        let rel = (rest_rot.conjugate() * cur_rot)
+            .try_normalize(1e-12)
             .unwrap_or(Quat::IDENTITY);
 
         let v_before = limits[i].violation_rad(rel);
@@ -297,9 +294,8 @@ pub fn clamp_pose_to_limits(
             let clamped_rel = limits[i].clamp(rel);
             let v_after = limits[i].violation_rad(clamped_rel);
             max_after = max_after.max(v_after);
-            locals[i].rot = rest_rot
-                .mul(clamped_rel)
-                .normalized()
+            locals[i].rot = (rest_rot * clamped_rel)
+                .try_normalize(1e-12)
                 .unwrap_or(rest_rot);
             if v_before > 1e-9 {
                 clamped_bone_count += 1;
@@ -320,11 +316,10 @@ fn orthonormal_basis_from_axis(axis: Vec3) -> (Vec3, Vec3) {
     } else {
         Vec3::new(0.0, 0.0, 1.0)
     };
-    let e1 = ref_v
-        .vsub(axis.scale(ref_v.dot(axis)))
-        .normalized()
+    let e1 = (ref_v - axis * ref_v.dot(axis))
+        .try_normalize(1e-12)
         .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
-    let e2 = e1.cross(axis).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    let e2 = e1.cross(axis).try_normalize(1e-12).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     (e1, e2)
 }
 

@@ -10,7 +10,7 @@ use mediaio::exr::{ExrSamples, decode_exr};
 use mediaio::limits::DecodeLimits;
 use scene::usd_backend::{UsdLightKind, UsdLightSpec};
 
-use crate::math::Vec3;
+use crate::math::{Vec3, Vec3Ext};
 
 /// Result of importance-sampling a direction from [`EnvironmentMap`].
 #[derive(Debug, Clone, Copy, PartialEq)]

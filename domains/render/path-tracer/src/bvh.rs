@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::math::{Aabb, Ray, Vec3};
+use crate::math::{Aabb, Ray, Vec3, Vec3Ext};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Triangle {
