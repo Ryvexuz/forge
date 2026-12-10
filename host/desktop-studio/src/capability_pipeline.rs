@@ -156,7 +156,18 @@ pub fn execute_real_cad_solid(
     doc: &mut LiveDocument,
     material: MaterialSpec,
 ) -> Result<CadPipelineResult, String> {
-    let part_id = cad.solid_name().to_string();
+    execute_real_cad_solid_for_part(cad, doc, None, material)
+}
+
+fn execute_real_cad_solid_for_part(
+    cad: &mut CadStudioState,
+    doc: &mut LiveDocument,
+    part_id_override: Option<&str>,
+    material: MaterialSpec,
+) -> Result<CadPipelineResult, String> {
+    let part_id = part_id_override
+        .unwrap_or_else(|| cad.solid_name())
+        .to_string();
     let dims_m = [
         f64::from(cad.dims_m[0]),
         f64::from(cad.dims_m[1]),
@@ -243,6 +254,8 @@ pub fn execute_real_cad_solid(
 pub struct FemPipelineResult {
     pub asset_uri: String,
     pub max_deflection_m: f64,
+    pub beam_tip_deflection_m: f64,
+    pub tet_max_deflection_m: f64,
     pub max_von_mises_pa: f64,
     pub safety_factor: f64,
     pub natural_freq_hz: f64,
@@ -256,15 +269,38 @@ pub fn execute_real_fem_solve(
     sim: &mut SimStudioState,
     doc: &mut LiveDocument,
 ) -> Result<FemPipelineResult, String> {
+    let mut mat = MaterialSpec::structural_steel();
+    mat.youngs_modulus_pa = f64::from(sim.stiffness_gpa) * 1.0e9;
+    execute_real_fem_solve_with_spec(
+        sim,
+        doc,
+        "sim_cantilever",
+        [f64::from(sim.length_m), 0.14_f64, 0.10_f64],
+        &mat,
+    )
+}
+
+/// Runs 3D tetrahedral + Euler-Bernoulli FEM using explicit `[length_m, height_m, width_m]`
+/// in `SpatialFrame::fem_meters_yup()` (`Y-up` bending) and explicit material properties.
+pub fn execute_real_fem_solve_with_spec(
+    sim: &mut SimStudioState,
+    doc: &mut LiveDocument,
+    part_id: &str,
+    dims_fem_m: [f64; 3],
+    material: &MaterialSpec,
+) -> Result<FemPipelineResult, String> {
     let cfg = default_fem_config();
     let force_n = f64::from(sim.load_kn) * 1000.0;
-    let e_pa = f64::from(sim.stiffness_gpa) * 1.0e9;
-    let l_m = f64::from(sim.length_m);
-    let b_m = 0.10_f64;
-    let h_m = 0.14_f64;
-    let nu = 0.30_f64;
-    let rho = 7850.0_f64;
-    let yield_pa = 250.0e6_f64;
+    let e_pa = material.youngs_modulus_pa;
+    let l_m = dims_fem_m[0];
+    let h_m = dims_fem_m[1];
+    let b_m = dims_fem_m[2];
+    if ![l_m, h_m, b_m, e_pa].into_iter().all(|v| v.is_finite() && v > 0.0) {
+        return Err("FEM geometry dimensions and Young's modulus must be positive finite values".into());
+    }
+    let nu = material.poisson_ratio;
+    let rho = material.density_kg_m3;
+    let yield_pa = material.yield_strength_pa;
     let inertia_z = (b_m * h_m * h_m * h_m) / 12.0;
 
     let nx = 8usize;
@@ -372,21 +408,21 @@ pub fn execute_real_fem_solve(
         "FEM 3D TET + CSR",
     );
 
-    let mut mat = MaterialSpec::structural_steel();
-    mat.youngs_modulus_pa = e_pa;
-    let _ = doc
-        .publish_cad_part_in_frame(
-            "sim_cantilever",
-            [l_m, h_m, b_m],
-            SpatialFrame::fem_meters_yup(),
-            mat,
-            mesh.nodes.len(),
-            mesh.tets.len() * 4,
-        )
-        .map_err(|e| e.to_string())?;
+    if doc.get_part(part_id).is_none() {
+        let _ = doc
+            .publish_cad_part_in_frame(
+                part_id,
+                [l_m, h_m, b_m],
+                SpatialFrame::fem_meters_yup(),
+                material.clone(),
+                mesh.nodes.len(),
+                mesh.tets.len() * 4,
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let _ = doc
         .attach_fem_result(
-            "sim_cantilever",
+            part_id,
             FemAnalysisPayload {
                 max_von_mises_pa,
                 safety_factor,
@@ -397,28 +433,47 @@ pub fn execute_real_fem_solve(
         .map_err(|e| e.to_string())?;
 
     let payload = format!(
-        "{{\"preset\":\"{}\",\"solver\":\"FEM 3D TET + CSR\",\"tets\":{},\"dofs\":{},\"load_kn\":{:.2},\"E_gpa\":{:.1},\"deflection_mm\":{:.4},\"stress_mpa\":{:.2},\"sf\":{:.2},\"natural_freq_hz\":{:.2}}}",
+        "{{\"part_id\":\"{}\",\"preset\":\"{}\",\"solver\":\"FEM 3D TET + CSR\",\"dims_m\":[{:.6},{:.6},{:.6}],\"tets\":{},\"dofs\":{},\"load_kn\":{:.4},\"E_gpa\":{:.3},\"nu\":{:.4},\"rho\":{:.1},\"yield_mpa\":{:.2},\"deflection_mm\":{:.6},\"beam_tip_deflection_mm\":{:.6},\"tet_max_deflection_mm\":{:.6},\"stress_mpa\":{:.4},\"sf\":{:.4},\"natural_freq_hz\":{:.3}}}",
+        part_id,
         sim.preset_name(),
+        l_m,
+        h_m,
+        b_m,
         mesh.tets.len(),
         mesh.nodes.len() * 3,
         sim.load_kn,
-        sim.stiffness_gpa,
+        e_pa / 1.0e9,
+        nu,
+        rho,
+        yield_pa / 1.0e6,
         sim.max_deflection_mm,
+        beam_tip_def_m * 1000.0,
+        max_deflection_3d_m * 1000.0,
         sim.max_stress_mpa,
         sim.safety_factor,
         sim.natural_freq_hz,
     );
-    let uri = "sim://fem/beam_solution.json".to_string();
+    let uri = if part_id == "sim_cantilever" {
+        "sim://fem/beam_solution.json".to_string()
+    } else {
+        format!("sim://fem/{part_id}_solution.json")
+    };
     let mut meta = BTreeMap::new();
     meta.insert("format".into(), "fem_json".into());
+    meta.insert("part_id".into(), part_id.to_string());
     meta.insert("engine".into(), "fem::solve_tet3d_elasticity".into());
     meta.insert("preset".into(), sim.preset_name().to_string());
     meta.insert("solver".into(), sim.solver_label.clone());
-    doc.db.upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
+    let fem_json_id = doc.db.upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
+    if let Some(cad_rec) = doc.get_part(part_id) {
+        let _ = doc.db.add_dependency(fem_json_id, cad_rec.asset_id);
+    }
 
     Ok(FemPipelineResult {
         asset_uri: uri,
         max_deflection_m: effective_def_m,
+        beam_tip_deflection_m: beam_tip_def_m,
+        tet_max_deflection_m: max_deflection_3d_m,
         max_von_mises_pa,
         safety_factor,
         natural_freq_hz,
@@ -791,6 +846,8 @@ pub struct CadFemExportReport {
     pub mass_kg: f64,
     pub step_bytes: usize,
     pub max_deflection_m: f64,
+    pub beam_tip_deflection_m: f64,
+    pub tet_max_deflection_m: f64,
     pub max_von_mises_pa: f64,
     pub fem_uri: String,
 }
@@ -844,17 +901,31 @@ impl CapabilityPipeline {
         let dims_m = SpatialFrame::cad_brep()
             .convert_dimensions(SpatialFrame::rigid_body(), spec.dims_mm)
             .map_err(|e| e.to_string())?;
+        let dims_fem_m = SpatialFrame::cad_brep()
+            .convert_dimensions(SpatialFrame::fem_meters_yup(), spec.dims_mm)
+            .map_err(|e| e.to_string())?;
         cad_state.dims_m = [dims_m[0] as f32, dims_m[1] as f32, dims_m[2] as f32];
         cad_state.fillet_r_m = 0.0;
 
-        let cad_res = execute_real_cad_solid(&mut cad_state, doc, spec.material.clone())?;
+        let cad_res = execute_real_cad_solid_for_part(
+            &mut cad_state,
+            doc,
+            Some(&spec.part_id),
+            spec.material.clone(),
+        )?;
         let mut sim_state = SimStudioState::default();
         sim_state.preset_idx = 0;
         sim_state.load_kn = spec.tip_load_kn;
         sim_state.stiffness_gpa = (spec.material.youngs_modulus_pa / 1.0e9) as f32;
-        sim_state.length_m = dims_m[0] as f32;
+        sim_state.length_m = dims_fem_m[0] as f32;
 
-        let fem_res = execute_real_fem_solve(&mut sim_state, doc)?;
+        let fem_res = execute_real_fem_solve_with_spec(
+            &mut sim_state,
+            doc,
+            &spec.part_id,
+            dims_fem_m,
+            &spec.material,
+        )?;
 
         std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
         std::fs::write(out_dir.join(format!("{}.step", spec.part_id)), cad_res.step_text.as_bytes())
@@ -870,6 +941,8 @@ impl CapabilityPipeline {
             mass_kg: cad_res.mass_kg,
             step_bytes: cad_res.step_text.len(),
             max_deflection_m: fem_res.max_deflection_m,
+            beam_tip_deflection_m: fem_res.beam_tip_deflection_m,
+            tet_max_deflection_m: fem_res.tet_max_deflection_m,
             max_von_mises_pa: fem_res.max_von_mises_pa,
             fem_uri: fem_res.asset_uri,
         })

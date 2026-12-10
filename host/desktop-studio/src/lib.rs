@@ -5182,18 +5182,44 @@ pub fn resolve_broadsword_game_exe(exe_override: Option<&Path>) -> Result<PathBu
         ["broadsword-game", "broadsword-game.exe"]
     };
     let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(cur) = std::env::current_exe()
-        && let Some(dir) = cur.parent()
-    {
-        search_dirs.push(dir.to_path_buf());
-        if let Some(parent) = dir.parent() {
-            search_dirs.push(parent.to_path_buf());
+    let cur_exe = std::env::current_exe().ok();
+    let is_release = cur_exe
+        .as_ref()
+        .map(|p| {
+            p.components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case("release"))
+        })
+        .unwrap_or(false);
+    let (primary_profile, secondary_profile) = if is_release {
+        ("release", "debug")
+    } else {
+        ("debug", "release")
+    };
+    if let Some(cur) = cur_exe {
+        // Cargo 1.100 places test binaries at `<target>/<profile>/build/<pkg>/<hash>/out/<exe>`.
+        for anc in cur.ancestors().skip(1).take(6) {
+            search_dirs.push(anc.to_path_buf());
+            search_dirs.push(anc.join(primary_profile));
+            search_dirs.push(anc.join(secondary_profile));
         }
     }
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         let td = PathBuf::from(target_dir);
-        search_dirs.push(td.join("release"));
-        search_dirs.push(td.join("debug"));
+        search_dirs.push(td.join(primary_profile));
+        search_dirs.push(td.join(secondary_profile));
+    }
+    for base in [
+        std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
+        std::env::current_dir().ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for anc in base.ancestors().take(4) {
+            let build_root = anc.join("build");
+            search_dirs.push(build_root.join(primary_profile));
+            search_dirs.push(build_root.join(secondary_profile));
+        }
     }
     for dir in &search_dirs {
         for name in names {

@@ -2396,10 +2396,11 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
 #[test]
 fn typed_units_negative_control_100mm_cad_to_fem_cantilever_and_rigid_body() {
     use brep_kernel::brep::Solid;
+    use desktop_studio::CapabilityPipeline;
     use desktop_studio::capability_pipeline::{
-        default_brep_config, default_fem_config, execute_real_rigid_body_sim,
+        CadFemExportSpec, default_brep_config, execute_real_rigid_body_sim,
     };
-    use fem::solve_cantilever_beam;
+    use desktop_studio::modes_ui::resolve_scratch_file;
     use live_link::{LengthUnit, LiveDocument, MaterialSpec, SpatialFrame, UpAxis};
 
     // 100 mm x 20 mm x 20 mm Z-up corner CAD box in brep-kernel
@@ -2438,22 +2439,70 @@ fn typed_units_negative_control_100mm_cad_to_fem_cantilever_and_rigid_body() {
     assert!((rb_out.mass_kg - expected_mass_kg).abs() / expected_mass_kg < 1e-3);
     assert!(rb_out.final_y_m < 1.0, "expected Y-up gravity drop");
 
-    // FEM cantilever tip deflection matching Euler-Bernoulli analytical theory delta = P*L^3/(3*E*I) within 2%
-    let l_m = rec.dimensions_m[0];
-    let b_m = rec.dimensions_m[2];
-    let h_m = rec.dimensions_m[1];
-    let inertia_z = (b_m * h_m * h_m * h_m) / 12.0;
-    let tip_force_n = -50.0_f64;
-    let fem_cfg = default_fem_config();
-    let u = solve_cantilever_beam(l_m, mat.youngs_modulus_pa, inertia_z, tip_force_n, 16, &fem_cfg)
+    // End-to-end CapabilityPipeline CAD -> SpatialFrame -> FEM -> Export (50 N tip load = 0.05 kN)
+    let pipe = CapabilityPipeline::new();
+    let out_a = resolve_scratch_file("neg_ctrl_100mm_a");
+    let _ = std::fs::remove_dir_all(&out_a);
+    let mut doc_a = LiveDocument::new();
+    let rep_a = pipe
+        .run_cad_fem_export(
+            &mut doc_a,
+            &CadFemExportSpec {
+                part_id: "cantilever_100mm".to_string(),
+                dims_mm,
+                material: mat.clone(),
+                tip_load_kn: 0.05,
+            },
+            &out_a,
+        )
         .unwrap();
-    let fem_tip_def = u[2 * 16].abs();
-    let analytical_tip_def = (tip_force_n.abs() * l_m.powi(3)) / (3.0 * mat.youngs_modulus_pa * inertia_z);
-    let rel_def_err = (fem_tip_def - analytical_tip_def).abs() / analytical_tip_def;
+    assert_eq!(rep_a.part_id, "cantilever_100mm");
+    assert!((rep_a.mass_kg - expected_mass_kg).abs() / expected_mass_kg < 1e-3);
+    assert!(doc_a.get_part("cantilever_100mm").and_then(|p| p.fem.as_ref()).is_some());
+    assert!(doc_a.get_part("sim_cantilever").is_none());
+
+    let l_m = 0.100_f64;
+    let h_m = 0.020_f64;
+    let b_m = 0.020_f64;
+    let inertia_z = (b_m * h_m * h_m * h_m) / 12.0;
+    let tip_force_n = f64::from(0.05_f32) * 1000.0;
+    let analytical_tip_def = (tip_force_n * l_m.powi(3)) / (3.0 * mat.youngs_modulus_pa * inertia_z);
+    let rel_def_err = (rep_a.beam_tip_deflection_m - analytical_tip_def).abs() / analytical_tip_def;
     assert!(
-        rel_def_err < 0.02,
-        "FEM tip deflection {fem_tip_def:.6e} m vs analytical {analytical_tip_def:.6e} m (err={rel_def_err:.4})"
+        rel_def_err < 0.005,
+        "pipeline FEM tip deflection {:.6e} m vs analytical {:.6e} m (err={rel_def_err:.5})",
+        rep_a.beam_tip_deflection_m,
+        analytical_tip_def,
     );
+
+    // Negative control: double Z-up height (20 mm -> 40 mm) => I_z increases 8x => deflection drops 8x.
+    let out_b = resolve_scratch_file("neg_ctrl_100mm_b");
+    let _ = std::fs::remove_dir_all(&out_b);
+    let mut doc_b = LiveDocument::new();
+    let rep_b = pipe
+        .run_cad_fem_export(
+            &mut doc_b,
+            &CadFemExportSpec {
+                part_id: "cantilever_100mm_tall".to_string(),
+                dims_mm: [100.0, 20.0, 40.0],
+                material: mat,
+                tip_load_kn: 0.05,
+            },
+            &out_b,
+        )
+        .unwrap();
+    let beam_ratio = rep_a.beam_tip_deflection_m / rep_b.beam_tip_deflection_m;
+    let tet_ratio = rep_a.tet_max_deflection_m / rep_b.tet_max_deflection_m;
+    assert!(
+        (beam_ratio - 8.0).abs() / 8.0 < 0.005,
+        "doubling cross-section height must reduce beam deflection 8x, got {beam_ratio:.4}x"
+    );
+    assert!(
+        tet_ratio > 5.0,
+        "doubling cross-section height must sharply reduce 3D tet deflection, got {tet_ratio:.4}x"
+    );
+    let _ = std::fs::remove_dir_all(&out_a);
+    let _ = std::fs::remove_dir_all(&out_b);
 }
 
 #[test]
@@ -2471,24 +2520,31 @@ fn layer3_capability_pipeline_executes_real_domain_workflows_and_agent_ops() {
     let pipe = CapabilityPipeline::new();
     assert!(!pipe.parameter_schemas().is_empty());
 
-    // 1. Multi-stage CAD -> FEM -> Export workflow
+    // 1. Multi-stage CAD -> FEM -> Export workflow (240x140x80 mm Al-6061 bracket)
     let cad_fem_dir = resolve_scratch_file("cap_pipe_cad_fem");
     let _ = std::fs::remove_dir_all(&cad_fem_dir);
     let mut doc = LiveDocument::new();
+    let al = MaterialSpec::aluminum_6061();
     let cad_fem = pipe
         .run_cad_fem_export(
             &mut doc,
             &CadFemExportSpec {
                 part_id: "bracket_mm".to_string(),
                 dims_mm: [240.0, 140.0, 80.0],
-                material: MaterialSpec::aluminum_6061(),
+                material: al.clone(),
                 tip_load_kn: 8.0,
             },
             &cad_fem_dir,
         )
         .unwrap();
+    assert_eq!(cad_fem.part_id, "bracket_mm");
     assert!(cad_fem.step_bytes > 200);
     assert!(cad_fem.max_deflection_m > 0.0);
+    let inertia_z = (0.140_f64 * 0.080_f64.powi(3)) / 12.0;
+    let analytical = (8000.0_f64 * 0.240_f64.powi(3)) / (3.0 * al.youngs_modulus_pa * inertia_z);
+    let rel_err = (cad_fem.beam_tip_deflection_m - analytical).abs() / analytical;
+    assert!(rel_err < 0.005, "Al-6061 bracket beam deflection rel_err={rel_err:.5}");
+    assert!(doc.get_part("bracket_mm").and_then(|p| p.fem.as_ref()).is_some());
     assert!(cad_fem_dir.join("bracket_mm.step").is_file());
     assert!(cad_fem_dir.join("fem_solution.json").is_file());
     let _ = std::fs::remove_dir_all(&cad_fem_dir);
