@@ -2,6 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
+#[allow(deprecated)]
 use character_assets::{
     fit_bundle_to_reference, generate_character_bundle, measure_landmarks, CharacterGenConfig,
     FitTargetConfig, ReferenceSilhouetteProfile,
@@ -106,6 +107,7 @@ fn main() {
         } else {
             FitTargetConfig::default()
         };
+        #[allow(deprecated)]
         let report = fit_bundle_to_reference(&mut bundle, &fit_cfg).unwrap_or_else(|e| {
             eprintln!("fit-reference failed: {e}");
             process::exit(1);

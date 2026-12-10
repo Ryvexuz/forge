@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+#[allow(deprecated)]
 use character_assets::{
     build_anatomical_rig, fit_bundle_to_reference, generate_character_bundle, measure_landmarks,
     CharacterGenConfig, FitTargetConfig,
@@ -386,7 +387,7 @@ fn dqs_deformation_and_reference_fitting() {
         }
     }
 
-    // Test fit_bundle_to_reference sculpt landmark fitting
+    // Test fit_bundle_to_reference sculpt landmark fitting (legacy procedural CI smoke check)
     let before = measure_landmarks(&bundle);
     let fit_cfg = FitTargetConfig {
         waist_half_width_m: before.waist_half_width_m - 0.012,
@@ -394,6 +395,7 @@ fn dqs_deformation_and_reference_fitting() {
         bust_projection_z_m: before.bust_max_z_m + 0.010,
         ..FitTargetConfig::default()
     };
+    #[allow(deprecated)]
     let report = fit_bundle_to_reference(&mut bundle, &fit_cfg).unwrap();
     assert!(report.displaced_vertices > 50);
     assert!(report.after.waist_half_width_m < report.before.waist_half_width_m);

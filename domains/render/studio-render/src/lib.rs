@@ -33,7 +33,8 @@ use path_tracer::studio::{
 use path_tracer::studio_bvh::{CompactTriangle, StudioBvh, StudioBvhError};
 use path_tracer::texture::{Texture2D, TextureError, srgb_to_linear_f64};
 use path_tracer::usd_rt::{
-    DenoiserMode, PreparedRtScene, RenderBackend, RenderSession, RtJobOutput, RtJobParams,
+    CharacterLookdevFraming, DenoiserMode, PreparedRtScene, RenderBackend, RenderSession,
+    RtJobOutput, RtJobParams,
 };
 use scene::character::{
     AreaLightSpec, CharacterBundle, CharacterError, MaterialKind, MaterialSpec, PanelSpec,
@@ -1334,7 +1335,7 @@ impl Default for DccRenderConfig {
             width: 1280,
             height: 720,
             spp: 16,
-            max_bounces: 5,
+            max_bounces: 10,
             seed: 1,
             exposure_scale: 1.0,
             exposure_ev: 0.0,
@@ -1480,6 +1481,36 @@ pub fn render_usd_to_outputs(
         &out,
         &prepared,
         &usd_path.display().to_string(),
+        png_path,
+        exr_path,
+        json_report_path,
+    )?;
+    Ok(out)
+}
+
+/// Loads an artist-authored `.glb` / `.vrm` character asset (with optional external PBR map
+/// directory) via `PreparedRtScene::load_glb_character`, renders via GPU/CPU RT, and emits outputs.
+pub fn render_glb_to_outputs(
+    glb_path: &Path,
+    tex_dir: Option<&Path>,
+    framing: CharacterLookdevFraming,
+    png_path: Option<&Path>,
+    exr_path: Option<&Path>,
+    json_report_path: Option<&Path>,
+    cfg: &DccRenderConfig,
+) -> Result<RtJobOutput, RenderError> {
+    let mut prepared = PreparedRtScene::load_glb_character(glb_path, tex_dir, framing)
+        .map_err(RenderError::InvalidConfig)?;
+    apply_camera_overrides(&mut prepared, cfg);
+    let job = dcc_to_rt_job(cfg, cfg.width, cfg.height, cfg.seed);
+    let mut session = RenderSession::new();
+    let out = session
+        .render(&mut prepared, &job)
+        .map_err(RenderError::InvalidConfig)?;
+    emit_dcc_outputs(
+        &out,
+        &prepared,
+        &glb_path.display().to_string(),
         png_path,
         exr_path,
         json_report_path,
@@ -1761,10 +1792,32 @@ pub fn export_usd_for_mitsuba(
         buf.flush()?;
 
         let m = &prepared.rt_scene.materials[mid as usize];
+        let mat_type_str = match m.material_type {
+            gpu::compute_rt::MAT_EMISSIVE => "emissive",
+            gpu::compute_rt::MAT_DIELECTRIC => "dielectric",
+            gpu::compute_rt::MAT_SKIN => "skin",
+            gpu::compute_rt::MAT_EYE => "eye",
+            gpu::compute_rt::MAT_HAIR => "hair",
+            gpu::compute_rt::MAT_CLOTH => "cloth",
+            _ => "metallic_roughness",
+        };
+        let sigma_a = if (m.flags & gpu::compute_rt::MAT_FLAG_EXPLICIT_ABSORPTION) != 0 {
+            m.subsurface_radius
+        } else if m.material_type == gpu::compute_rt::MAT_DIELECTRIC {
+            [
+                -(m.base_color[0].clamp(1e-4, 1.0)).ln(),
+                -(m.base_color[1].clamp(1e-4, 1.0)).ln(),
+                -(m.base_color[2].clamp(1e-4, 1.0)).ln(),
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let thin_walled = (m.flags & gpu::compute_rt::MAT_FLAG_THIN_WALLED) != 0;
         mat_entries.push(format!(
-            "    {{\"id\": {mid}, \"ply\": \"{ply_name}\", \"base_color\": [{:.6}, {:.6}, {:.6}], \"roughness\": {:.6}, \"metallic\": {:.6}, \"ior\": {:.6}, \"emission\": [{:.6}, {:.6}, {:.6}]}}",
+            "    {{\"id\": {mid}, \"ply\": \"{ply_name}\", \"material_type\": \"{mat_type_str}\", \"base_color\": [{:.6}, {:.6}, {:.6}], \"roughness\": {:.6}, \"metallic\": {:.6}, \"ior\": {:.6}, \"transmission\": {:.6}, \"thin_walled\": {thin_walled}, \"absorption_sigma_a\": [{:.6}, {:.6}, {:.6}], \"emission\": [{:.6}, {:.6}, {:.6}]}}",
             m.base_color[0], m.base_color[1], m.base_color[2],
-            m.roughness, m.metallic, m.ior,
+            m.roughness, m.metallic, m.ior, m.transmission,
+            sigma_a[0], sigma_a[1], sigma_a[2],
             m.emission[0], m.emission[1], m.emission[2],
         ));
     }
@@ -1788,7 +1841,7 @@ pub fn export_usd_for_mitsuba(
             .to_degrees();
     let env = &prepared.env;
     let json = format!(
-        "{{\n  \"camera\": {{\n    \"eye\": [{:.6}, {:.6}, {:.6}],\n    \"look_at\": [{:.6}, {:.6}, {:.6}],\n    \"up\": [{:.6}, {:.6}, {:.6}],\n    \"fov_x_deg\": {:.6}\n  }},\n  \"env\": {{\n    \"enabled\": {},\n    \"zenith\": [{:.6}, {:.6}, {:.6}],\n    \"horizon\": [{:.6}, {:.6}, {:.6}]\n  }},\n  \"materials\": [\n{}\n  ],\n  \"lights\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"camera\": {{\n    \"eye\": [{:.6}, {:.6}, {:.6}],\n    \"look_at\": [{:.6}, {:.6}, {:.6}],\n    \"up\": [{:.6}, {:.6}, {:.6}],\n    \"fov_x_deg\": {:.6}\n  }},\n  \"env\": {{\n    \"enabled\": {},\n    \"zenith\": [{:.6}, {:.6}, {:.6}],\n    \"horizon\": [{:.6}, {:.6}, {:.6}],\n    \"sun_enabled\": {},\n    \"sun_dir\": [{:.6}, {:.6}, {:.6}],\n    \"sun_half_angle_rad\": {:.6},\n    \"sun_radiance\": [{:.6}, {:.6}, {:.6}]\n  }},\n  \"materials\": [\n{}\n  ],\n  \"lights\": [\n{}\n  ]\n}}\n",
         cam.eye.x, cam.eye.y, cam.eye.z,
         cam.look_at.x, cam.look_at.y, cam.look_at.z,
         cam.up.x, cam.up.y, cam.up.z,
@@ -1796,6 +1849,10 @@ pub fn export_usd_for_mitsuba(
         env.enabled,
         env.zenith[0], env.zenith[1], env.zenith[2],
         env.horizon[0], env.horizon[1], env.horizon[2],
+        env.sun_enabled,
+        env.sun_dir[0], env.sun_dir[1], env.sun_dir[2],
+        env.sun_half_angle_rad,
+        env.sun_radiance[0], env.sun_radiance[1], env.sun_radiance[2],
         mat_entries.join(",\n"),
         light_entries.join(",\n"),
     );

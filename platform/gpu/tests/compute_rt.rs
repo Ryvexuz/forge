@@ -614,6 +614,7 @@ fn compute_rt_textures_skin_eye_hair_cloth_hdri_and_aovs_parity() {
         white_balance_temp_k: 5600.0,
         white_balance_tint: 0.05,
         output_aovs: true,
+        readback_display: true,
     };
 
     let gpu_out = pt.render_with_options(&cam, &env, &options).expect("GPU showcase render");
@@ -1017,7 +1018,12 @@ fn compute_rt_benchmark_mrays_per_sec() {
     let t0 = Instant::now();
     let out = pt.render(&cam, &env, &bench).expect("benchmark render");
     let _host_ms = t0.elapsed().as_secs_f64() * 1e3;
-    assert!(out.total_rays >= 128 * 128 * 16);
+    assert!(
+        out.total_rays >= 128 * 128 * 16,
+        "total_rays={} < {}",
+        out.total_rays,
+        128 * 128 * 16
+    );
     assert!(out.mrays_per_sec > 0.0 && out.wall_ms > 0.0);
 
     println!(
@@ -1126,4 +1132,91 @@ fn compute_rt_prototype_blas_and_tlas_instancing_parity() {
     let moved_out = pt_hw.render_with_options(&cam, &env, &opt).unwrap();
     let (moved_diff, _) = compute_rmse_rgba8(&hw_out.display_rgba8, &moved_out.display_rgba8);
     assert!(moved_diff > 0.01, "expected TLAS instance move to change image");
+}
+
+#[test]
+fn compute_rt_dielectric_rough_absorption_nested_ior_and_shadow_parity() {
+    let mut scene = RtScene::new();
+    let white = scene.add_material(GpuRtMaterial::diffuse([0.78, 0.78, 0.78]));
+    let light = scene.add_material(GpuRtMaterial::emissive([18.0, 18.0, 18.0]));
+    let rough_amber = scene.add_material(
+        GpuRtMaterial::dielectric([1.0, 1.0, 1.0], 1.52)
+            .with_roughness(0.24)
+            .with_absorption([0.25, 1.35, 3.2])
+            .with_dielectric_priority(10),
+    );
+    let inner_fluid = scene.add_material(
+        GpuRtMaterial::dielectric([1.0, 1.0, 1.0], 1.333)
+            .with_absorption([1.4, 0.25, 0.08])
+            .with_dielectric_priority(20),
+    );
+
+    scene.add_quad([-2.0, 0.0, 2.0], [2.0, 0.0, 2.0], [2.0, 0.0, -2.0], [-2.0, 0.0, -2.0], white);
+    scene.add_quad([-2.0, 0.0, -2.0], [2.0, 0.0, -2.0], [2.0, 2.5, -2.0], [-2.0, 2.5, -2.0], white);
+    scene.add_quad([-0.6, 2.45, -0.6], [0.6, 2.45, -0.6], [0.6, 2.45, 0.6], [-0.6, 2.45, 0.6], light);
+    scene.add_box([-0.75, 0.05, -0.45], [-0.05, 0.95, 0.35], rough_amber);
+    scene.add_uv_sphere([-0.40, 0.50, -0.05], 0.22, 12, 18, inner_fluid);
+    scene.add_uv_sphere([0.45, 0.45, 0.0], 0.35, 12, 18, rough_amber);
+
+    let cam = RtCamera::look_at(
+        [0.0, 1.0, 2.4],
+        [0.0, 0.55, 0.0],
+        [0.0, 1.0, 0.0],
+        42.0_f32.to_radians(),
+        0.0,
+        2.4,
+    );
+    let env = RtEnvironment::default();
+    let opt = RtRenderOptions {
+        params: RtRenderParams {
+            width: 48,
+            height: 48,
+            samples_per_dispatch: 8,
+            sample_offset: 0,
+            max_bounces: 6,
+            base_seed: 2028,
+            reset_accum: true,
+            exposure_scale: 1.0,
+            tone_map: RtToneMapMode::AcesFilmic,
+            readback_hdr: true,
+        },
+        readback_display: true,
+        ..RtRenderOptions::default()
+    };
+
+    let cpu_out = cpu_trace_scene_with_options(&mut scene, &cam, &env, None, None, &opt).unwrap();
+    let mut pt = GpuPathTracer::new().expect("init GpuPathTracer");
+    pt.upload_scene(&mut scene).unwrap();
+    let gpu_out = pt.render_with_options(&cam, &env, &opt).unwrap();
+
+    let (hdr_rmse, _) = compute_rmse_hdr(
+        gpu_out.hdr_rgba32f.as_ref().unwrap(),
+        cpu_out.hdr_rgba32f.as_ref().unwrap(),
+    );
+    assert!(
+        hdr_rmse < 0.02,
+        "rough/absorbed/nested dielectric GPU vs CPU HDR RMSE too high: {hdr_rmse}"
+    );
+
+    if pt.supports_hardware_ray_query() {
+        pt.set_rt_backend(RayTracingBackend::ComputeBvh).unwrap();
+        pt.upload_scene(&mut scene).unwrap();
+        let bvh_out = pt.render_with_options(&cam, &env, &opt).unwrap();
+        let (hw_bvh_rmse, _) = compute_rmse_hdr(
+            gpu_out.hdr_rgba32f.as_ref().unwrap(),
+            bvh_out.hdr_rgba32f.as_ref().unwrap(),
+        );
+        assert!(
+            hw_bvh_rmse < 0.02,
+            "rough/absorbed/nested dielectric HW vs ComputeBvh HDR RMSE too high: {hw_bvh_rmse}"
+        );
+    }
+
+    // Verify shadow transmission through amber glass reaches the floor beneath it
+    let floor_under_amber = &cpu_out.hdr_rgba32f.as_ref().unwrap()[40 * 48 + 30];
+    assert!(
+        floor_under_amber[0] > floor_under_amber[2] && floor_under_amber[0] > 0.05,
+        "expected Beer-Lambert amber shadow transmittance on floor, got {:?}",
+        floor_under_amber
+    );
 }

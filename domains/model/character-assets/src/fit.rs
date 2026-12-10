@@ -259,6 +259,9 @@ fn c1_bell(dist: f64, radius: f64) -> f64 {
 
 /// Applies smooth C1 Hermite cross-section & landmark manifold deformation fields to `body_skin`,
 /// `head_face_neck`, `lips`, and garments, keeping arm skin/hands unpinched and cloth clearances positive.
+#[deprecated(
+    note = "Section 14: procedural trig-cage anatomy iteration is deprecated in favor of open artist .glb/.vrm ingestion (`character_assets::open_human`)"
+)]
 pub fn fit_bundle_to_reference(
     bundle: &mut CharacterBundle,
     cfg: &FitTargetConfig,
