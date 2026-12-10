@@ -576,3 +576,114 @@ fn procedural_texture_graph_eval_metrics_and_throughput() {
         cum.cache_hit_ratio(),
     );
 }
+
+#[test]
+fn salsa_early_cutoff_and_dense_fallback_parity() {
+    use nodegraph::kinds::register_all;
+
+    let mut reg = KindRegistry::new();
+    register_all(&mut reg).unwrap();
+
+    let mut g = Graph::new();
+    let leaf = g
+        .add_node(&reg, "math.constant", vec![Value::F64(50.0)], ORIGIN)
+        .unwrap();
+    let clamp = g
+        .add_node(
+            &reg,
+            "math.clamp",
+            vec![Value::F64(0.0), Value::F64(10.0)],
+            ORIGIN,
+        )
+        .unwrap();
+    let mut chain = clamp;
+    g.connect(leaf, "out", clamp, "x").unwrap();
+    for _ in 0..8 {
+        let k = g
+            .add_node(&reg, "math.constant", vec![Value::F64(1.0)], ORIGIN)
+            .unwrap();
+        let next = g.add_node(&reg, "math.add", vec![], ORIGIN).unwrap();
+        g.connect(chain, "out", next, "a").unwrap();
+        g.connect(k, "out", next, "b").unwrap();
+        chain = next;
+    }
+
+    let mut ev = Evaluator::with_early_cutoff(true);
+    assert_eq!(ev.evaluate(&g, &reg, (chain, "out")), Ok(Value::F64(18.0)));
+    assert_eq!(ev.early_cutoffs(), 0);
+    ev.reset_stats();
+
+    // Value-preserving edit on leaf (50 -> 75 still clamps to 10.0):
+    // leaf & clamp run (2 calls), clamp cuts off early, all 8 downstream adds are skipped!
+    g.set_param(leaf, "value", Value::F64(75.0)).unwrap();
+    assert_eq!(ev.evaluate(&g, &reg, (chain, "out")), Ok(Value::F64(18.0)));
+    assert_eq!(ev.stats().calls, 2);
+    assert_eq!(ev.early_cutoffs(), 1);
+    assert!(ev.dirty_nodes(&g).is_empty());
+
+    // Value-changing edit on leaf (75 -> 3.0 clamps to 3.0):
+    // full downstream cone re-evaluates and matches fresh Evaluator.
+    ev.reset_stats();
+    g.set_param(leaf, "value", Value::F64(3.0)).unwrap();
+    let actual = ev.evaluate(&g, &reg, (chain, "out")).unwrap();
+    let expected = Evaluator::new().evaluate(&g, &reg, (chain, "out")).unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual, Value::F64(11.0));
+    assert_eq!(ev.stats().calls, 10);
+
+    // -0.0 == 0.0 hash normalization triggers early cutoff cleanly
+    ev.reset_stats();
+    let before_cutoffs = ev.early_cutoffs();
+    g.set_param(leaf, "value", Value::F64(0.0)).unwrap();
+    assert_eq!(ev.evaluate(&g, &reg, (chain, "out")), Ok(Value::F64(8.0)));
+    ev.reset_stats();
+    g.set_param(leaf, "value", Value::F64(-0.0)).unwrap();
+    assert_eq!(ev.evaluate(&g, &reg, (chain, "out")), Ok(Value::F64(8.0)));
+    assert_eq!(ev.stats().calls, 1); // leaf re-ran, produced -0.0 == 0.0, cut off clamp + 8 adds!
+    assert_eq!(ev.early_cutoffs(), before_cutoffs + 1);
+}
+
+#[test]
+fn dense_fallback_30_percent_churn_matches_fresh_eval() {
+    use nodegraph::kinds::register_all;
+
+    let mut reg = KindRegistry::new();
+    register_all(&mut reg).unwrap();
+    let mut g = Graph::new();
+    let mut leaves = Vec::new();
+    for i in 0..100 {
+        leaves.push(
+            g.add_node(&reg, "math.constant", vec![Value::F64(i as f64)], ORIGIN)
+                .unwrap(),
+        );
+    }
+    let mut layer = leaves.clone();
+    while layer.len() > 1 {
+        let mut next = Vec::new();
+        for pair in layer.chunks(2) {
+            if pair.len() == 2 {
+                let s = g.add_node(&reg, "math.add", vec![], ORIGIN).unwrap();
+                g.connect(pair[0], "out", s, "a").unwrap();
+                g.connect(pair[1], "out", s, "b").unwrap();
+                next.push(s);
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        layer = next;
+    }
+    let sink = layer[0];
+    let mut ev = Evaluator::with_early_cutoff(true);
+    let v0 = ev.evaluate(&g, &reg, (sink, "out")).unwrap();
+    assert_eq!(v0, Value::F64(4950.0));
+
+    // Mutate 65% of leaves (> 30% total nodes -> dense fallback path)
+    for (i, &id) in leaves.iter().take(65).enumerate() {
+        g.set_param(id, "value", Value::F64((i * 2) as f64))
+            .unwrap();
+    }
+    let v1 = ev.evaluate(&g, &reg, (sink, "out")).unwrap();
+    let v1_fresh = Evaluator::new().evaluate(&g, &reg, (sink, "out")).unwrap();
+    assert_eq!(v1, v1_fresh);
+    assert!(ev.dirty_nodes(&g).is_empty());
+}

@@ -116,6 +116,15 @@ impl std::fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
+#[derive(Clone, Debug)]
+pub(crate) enum GraphDelta {
+    AddNode(NodeId),
+    RemoveNode(NodeId),
+    Connect { to: NodeId },
+    Disconnect { to: NodeId },
+    SetParam(NodeId),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     nodes: BTreeMap<NodeId, Node>,
@@ -125,6 +134,9 @@ pub struct Graph {
     version: u64,
     revisions: BTreeMap<NodeId, u64>,
     incoming: BTreeMap<(NodeId, String), Edge>,
+    eval_version: u64,
+    deltas_base_eval_version: u64,
+    deltas: Vec<GraphDelta>,
 }
 
 impl PartialEq for Graph {
@@ -230,11 +242,22 @@ impl Graph {
         ))
     }
 
+    fn record_delta(&mut self, delta: GraphDelta) {
+        self.eval_version += 1;
+        if self.deltas.len() >= 65_536 {
+            self.deltas.clear();
+            self.deltas_base_eval_version = self.eval_version;
+        } else {
+            self.deltas.push(delta);
+        }
+    }
+
     fn insert_node(&mut self, id: NodeId, node: Node) {
         self.nodes.insert(id, node);
         self.next_id = self.next_id.max(id.0 + 1);
         self.version += 1;
         self.revisions.insert(id, self.version);
+        self.record_delta(GraphDelta::AddNode(id));
     }
 
     pub fn add_node(
@@ -345,6 +368,7 @@ impl Graph {
         self.edges.insert(edge);
         self.version += 1;
         self.revisions.insert(to, self.version);
+        self.record_delta(GraphDelta::Connect { to });
         Ok(())
     }
 
@@ -377,6 +401,7 @@ impl Graph {
         let removed = self.nodes.remove(&node).expect("checked node");
         self.revisions.remove(&node);
         self.version += 1;
+        self.record_delta(GraphDelta::RemoveNode(node));
         Ok((removed, incoming))
     }
 
@@ -396,6 +421,7 @@ impl Graph {
         self.incoming.remove(&(to, to_port.into()));
         self.version += 1;
         self.revisions.insert(to, self.version);
+        self.record_delta(GraphDelta::Disconnect { to });
         Ok(edge)
     }
 
@@ -421,6 +447,7 @@ impl Graph {
         );
         self.version += 1;
         self.revisions.insert(node, self.version);
+        self.record_delta(GraphDelta::SetParam(node));
         Ok(old)
     }
 
@@ -534,5 +561,22 @@ impl Graph {
 
     pub fn revision(&self, node: NodeId) -> Option<u64> {
         self.revisions.get(&node).copied()
+    }
+
+    pub(crate) fn eval_version(&self) -> u64 {
+        self.eval_version
+    }
+
+    pub(crate) fn deltas_since(&self, since_eval_version: u64) -> Option<&[GraphDelta]> {
+        if since_eval_version < self.deltas_base_eval_version
+            || since_eval_version > self.eval_version
+        {
+            return None;
+        }
+        let offset = usize::try_from(self.eval_version - since_eval_version).ok()?;
+        if offset > self.deltas.len() {
+            return None;
+        }
+        Some(&self.deltas[self.deltas.len() - offset..])
     }
 }
