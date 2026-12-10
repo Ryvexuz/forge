@@ -19,6 +19,20 @@ mod platform {
 
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -70,8 +84,85 @@ mod platform {
         ) -> i32;
         fn AssignProcessToJobObject(hJob: *mut c_void, hProcess: *mut c_void) -> i32;
         fn TerminateJobObject(hJob: *mut c_void, uExitCode: u32) -> i32;
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> isize;
+        fn Thread32First(hSnapshot: isize, lpte: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(hSnapshot: isize, lpte: *mut ThreadEntry32) -> i32;
+        fn OpenThread(dwDesiredAccess: u32, bInheritHandle: i32, dwThreadId: u32) -> *mut c_void;
+        fn ResumeThread(hThread: *mut c_void) -> u32;
         fn CloseHandle(hObject: *mut c_void) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    pub fn prepare(cmd: &mut Command) {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_SUSPENDED);
+    }
+
+    fn resume_pid(pid: u32) -> Result<usize, EditorError> {
+        // SAFETY: `CreateToolhelp32Snapshot` returns either `-1` or an owned snapshot handle closed before return.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == -1 {
+                return Err(EditorError::ProcessError(format!(
+                    "CreateToolhelp32Snapshot failed (GetLastError={})",
+                    GetLastError()
+                )));
+            }
+            let mut entry = ThreadEntry32 {
+                dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+                cnt_usage: 0,
+                th32_thread_id: 0,
+                th32_owner_process_id: 0,
+                tp_base_pri: 0,
+                tp_delta_pri: 0,
+                dw_flags: 0,
+            };
+            let mut resumed = 0usize;
+            let mut err_msg: Option<String> = None;
+            let mut more = Thread32First(snap, &mut entry) != 0;
+            while more {
+                if entry.th32_owner_process_id == pid {
+                    let th = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
+                    if th.is_null() {
+                        err_msg = Some(format!(
+                            "OpenThread {} failed (GetLastError={})",
+                            entry.th32_thread_id,
+                            GetLastError()
+                        ));
+                    } else {
+                        match ResumeThread(th) {
+                            u32::MAX => {
+                                err_msg = Some(format!(
+                                    "ResumeThread {} failed (GetLastError={})",
+                                    entry.th32_thread_id,
+                                    GetLastError()
+                                ));
+                            }
+                            0 => {
+                                err_msg = Some(format!(
+                                    "thread {} was not suspended before Job assignment",
+                                    entry.th32_thread_id
+                                ));
+                            }
+                            _ => resumed += 1,
+                        }
+                        let _ = CloseHandle(th);
+                    }
+                }
+                entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+                more = Thread32Next(snap, &mut entry) != 0;
+            }
+            let _ = CloseHandle(snap as *mut c_void);
+            if let Some(msg) = err_msg {
+                return Err(EditorError::ProcessError(msg));
+            }
+            if resumed == 0 {
+                return Err(EditorError::ProcessError(format!(
+                    "no suspended threads found for pid {pid}"
+                )));
+            }
+            Ok(resumed)
+        }
     }
 
     pub struct ProcessContainment {
@@ -116,7 +207,7 @@ mod platform {
             }
 
             let proc_handle = child.as_raw_handle();
-            // SAFETY: `job` and `proc_handle` are valid handles for the live child process.
+            // SAFETY: `job` and `proc_handle` are valid handles for the live suspended child process.
             let assign_ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
             if assign_ok == 0 {
                 let err = unsafe { GetLastError() };
@@ -129,7 +220,13 @@ mod platform {
                 )));
             }
 
-            Ok(Self { job_handle: job })
+            let mut containment = Self { job_handle: job };
+            if let Err(err) = resume_pid(child.id()) {
+                containment.terminate_and_close();
+                return Err(err);
+            }
+
+            Ok(containment)
         }
 
         pub fn terminate_and_close(&mut self) {
@@ -160,6 +257,8 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
+
+    pub fn prepare(_cmd: &mut Command) {}
 
     pub struct ProcessContainment;
 
@@ -195,6 +294,7 @@ impl ChildSupervisor {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        platform::prepare(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
             EditorError::ProcessError(format!("failed to spawn child process: {e}"))

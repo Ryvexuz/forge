@@ -214,10 +214,7 @@ fn lsp_hostile_streams_and_versions() {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("cmd");
-        cmd.args([
-            "/C",
-            "powershell -NoProfile -Command \"Start-Sleep -Seconds 30\"",
-        ]);
+        cmd.args(["/C", "ping -n 31 127.0.0.1 >nul"]);
         let start_t = Instant::now();
         let mut sup = ChildSupervisor::spawn(cmd, &cfg).unwrap();
         let res = sup.recv_message(Duration::from_millis(150));
