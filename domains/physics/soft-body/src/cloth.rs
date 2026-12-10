@@ -250,7 +250,8 @@ impl ClothMesh {
         let mut col_disp = std::mem::take(&mut self.col_disp_scratch);
         col_disp.resize(n, Vec3::ZERO);
         col_disp.fill(Vec3::ZERO);
-        for iter in 0..3 {
+        let n_iters = cfg.xpbd_constraint_iters.max(1);
+        for iter in 0..n_iters {
             // Pin tethers for partially pinned vertices
             for i in 0..n {
                 let w_i = self.inv_masses[i];
@@ -419,10 +420,11 @@ impl ClothMesh {
             // Deformed-mesh + inner-layer collision; accumulate pushout across
             // all iterations so contact Coulomb damping sees contacts resolved on earlier iterations
             let dense_cloth = self.edges.len() > 2048;
+            let last_iter = iter + 1 == n_iters;
             if !dense_cloth || iter >= 1 {
                 before_col.copy_from_slice(&self.positions);
                 let sub_r = if dense_cloth { 0.006 } else { 0.014 };
-                if dense_cloth && (iter < 2 || !full_edge_collisions) {
+                if dense_cloth && (!last_iter || !full_edge_collisions) {
                     self.project_points_only_parallel(
                         skin_collider,
                         inner_layer_collider,
@@ -431,7 +433,7 @@ impl ClothMesh {
                         sub_r,
                         threads,
                     );
-                } else if full_edge_collisions && iter == 2 {
+                } else if full_edge_collisions && last_iter {
                     self.project_collisions_in_substep(
                         skin_collider,
                         inner_layer_collider,

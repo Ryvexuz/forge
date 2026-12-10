@@ -363,7 +363,9 @@ impl HairState {
                     }
                 }
 
-                for iter in 0..3 {
+                let n_iters = cfg.xpbd_constraint_iters.max(1);
+                for iter in 0..n_iters {
+                    let last_iter = iter + 1 == n_iters;
                     // Pin tethers
                     for i in 0..m {
                         let wi = s.inv_masses[i];
@@ -452,11 +454,11 @@ impl HairState {
 
                     before_pts.resize(m, Vec3::ZERO);
                     before_pts.copy_from_slice(&s.points);
-                    if iter == 2 {
+                    if last_iter {
                         before_iter2.copy_from_slice(&s.points);
                     }
                     if dense_hair {
-                        if iter == 2 && full_edge_collisions {
+                        if last_iter && full_edge_collisions {
                             Self::project_strand_collisions_with_samples(
                                 s,
                                 cfg.hair_margin_m,
@@ -469,7 +471,7 @@ impl HairState {
                                 &mut candidates,
                             );
                         }
-                    } else if full_edge_collisions && iter == 2 {
+                    } else if full_edge_collisions && last_iter {
                         Self::project_strand_collisions_with_samples(
                             s,
                             cfg.hair_margin_m,
@@ -496,7 +498,7 @@ impl HairState {
                     for i in 0..m {
                         col_disp[i] += s.points[i] - before_pts[i];
                     }
-                    if iter == 2 {
+                    if last_iter {
                         for i in 0..s.seg_lengths.len() {
                             let wa = s.inv_masses[i];
                             let wb = s.inv_masses[i + 1];

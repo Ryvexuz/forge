@@ -12,5 +12,7 @@ pub mod solver;
 pub mod spatial_hash;
 pub mod tissue;
 
-pub use config::{PanelPhysicsStats, PhysicsReport, SoftBodyConfig, SoftBodyError};
+pub use config::{
+    CorrectionAblationConfig, PanelPhysicsStats, PhysicsReport, SoftBodyConfig, SoftBodyError,
+};
 pub use solver::{compute_settled_hash, simulate_bundle, simulate_panel};

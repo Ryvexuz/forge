@@ -1315,3 +1315,172 @@ fn soft_tissue_filters_overlapping_internal_colliders_and_preserves_positive_vol
         );
     }
 }
+
+#[test]
+fn correction_ablation_measures_pure_xpbd_vs_artificial_corrections() {
+    use soft_body::CorrectionAblationConfig;
+
+    let base = build_test_character_bundle();
+
+    let run_mode = |label: &str, cfg: &SoftBodyConfig| -> soft_body::PhysicsReport {
+        let mut b = base.clone();
+        let r = simulate_bundle(&mut b, cfg).expect(label);
+        eprintln!(
+            "ABLATION [{label}]: cloth_pen={:.6e} m, hair_pen={:.6e} m, layer_inv={:.6e} m, \
+             joint_viol={:.6e} rad, max_speed={:.6e} m/s, ke_init={:.6e} J, ke_final={:.6e} J",
+            r.max_cloth_skin_penetration_m,
+            r.max_hair_skin_penetration_m,
+            r.max_cloth_layer_inversion_m,
+            r.max_joint_limit_violation_rad,
+            r.max_vertex_speed,
+            r.kinetic_energy_initial,
+            r.kinetic_energy_final,
+        );
+        r
+    };
+
+    // 1. Baseline: all three artificial corrections enabled
+    let cfg_corrected = SoftBodyConfig {
+        steps: 90,
+        ..SoftBodyConfig::default()
+    };
+    let r_corr = run_mode("all_corrected", &cfg_corrected);
+
+    // 2. Without (a) final-25% velocity damping ramp (0.0001)
+    let cfg_no_ramp = SoftBodyConfig {
+        steps: 90,
+        correction_ablation: CorrectionAblationConfig {
+            enable_final_damping_ramp: false,
+            ..CorrectionAblationConfig::all_enabled()
+        },
+        ..SoftBodyConfig::default()
+    };
+    let r_no_ramp = run_mode("no_final_damping_ramp", &cfg_no_ramp);
+
+    // 3. Without (b) 4.5 cm post-sim collision projection pass
+    let cfg_no_proj = SoftBodyConfig {
+        steps: 90,
+        correction_ablation: CorrectionAblationConfig {
+            enable_post_sim_projection: false,
+            ..CorrectionAblationConfig::all_enabled()
+        },
+        ..SoftBodyConfig::default()
+    };
+    let r_no_proj = run_mode("no_post_sim_projection", &cfg_no_proj);
+
+    // 4. Without (c) final-pass joint clamp
+    let cfg_no_jclamp = SoftBodyConfig {
+        steps: 90,
+        correction_ablation: CorrectionAblationConfig {
+            enable_final_joint_clamp: false,
+            ..CorrectionAblationConfig::all_enabled()
+        },
+        ..SoftBodyConfig::default()
+    };
+    let r_no_jclamp = run_mode("no_final_joint_clamp", &cfg_no_jclamp);
+
+    // 5. Pure constitutive XPBD (all 3 artificial corrections OFF, baseline substeps/iters)
+    let cfg_pure = SoftBodyConfig {
+        steps: 90,
+        correction_ablation: CorrectionAblationConfig::pure_xpbd(),
+        ..SoftBodyConfig::default()
+    };
+    let r_pure = run_mode("pure_xpbd_baseline_iters", &cfg_pure);
+
+    // 6. Improved constitutive XPBD (all 3 artificial corrections OFF, higher substeps & XPBD iters)
+    let cfg_pure_improved = SoftBodyConfig {
+        steps: 90,
+        substeps: 8,
+        xpbd_constraint_iters: 6,
+        joint_xpbd_iters: 16,
+        velocity_damping: 0.45,
+        correction_ablation: CorrectionAblationConfig::pure_xpbd(),
+        ..SoftBodyConfig::default()
+    };
+    let r_pure_imp = run_mode("pure_xpbd_improved_substeps_iters", &cfg_pure_improved);
+
+    // Transient active-drape probe (steps=12, mid-motion before equilibrium) to expose
+    // instantaneous reliance on post-sim projection and final damping ramp.
+    let cfg_trans_corr = SoftBodyConfig {
+        steps: 12,
+        ..SoftBodyConfig::default()
+    };
+    let cfg_trans_pure = SoftBodyConfig {
+        steps: 12,
+        correction_ablation: CorrectionAblationConfig::pure_xpbd(),
+        ..SoftBodyConfig::default()
+    };
+    let cfg_trans_imp = SoftBodyConfig {
+        steps: 12,
+        substeps: 8,
+        xpbd_constraint_iters: 6,
+        joint_xpbd_iters: 16,
+        correction_ablation: CorrectionAblationConfig::pure_xpbd(),
+        ..SoftBodyConfig::default()
+    };
+    let _r_t_corr = run_mode("transient_12step_all_corrected", &cfg_trans_corr);
+    let _r_t_pure = run_mode("transient_12step_pure_xpbd", &cfg_trans_pure);
+    let _r_t_imp = run_mode("transient_12step_pure_xpbd_improved", &cfg_trans_imp);
+
+    // Stress test joint limits WITHOUT final clamp (baseline 4 iters vs improved 16 iters)
+    let run_excessive_joint = |label: &str, iters: usize, clamp: bool| -> f64 {
+        let mut b = base.clone();
+        b.turnaround.panels.truncate(1);
+        b.turnaround.panels[0].pose.bone_targets = vec![
+            BonePoseTarget {
+                bone_index: 5,
+                local_rot: quat_to_xyzw(quat_from_axis_angle(Vec3::X, -0.9)),
+                local_pos_offset: [0.0; 3],
+            },
+            BonePoseTarget {
+                bone_index: 6,
+                local_rot: quat_to_xyzw(quat_from_axis_angle(Vec3::Z, 1.8)),
+                local_pos_offset: [0.0; 3],
+            },
+        ];
+        let c = SoftBodyConfig {
+            steps: 60,
+            joint_xpbd_iters: iters,
+            correction_ablation: CorrectionAblationConfig {
+                enable_final_joint_clamp: clamp,
+                ..CorrectionAblationConfig::all_enabled()
+            },
+            ..SoftBodyConfig::default()
+        };
+        let rep = simulate_bundle(&mut b, &c).expect(label);
+        eprintln!(
+            "JOINT_STRESS [{label}]: joint_viol={:.6e} rad",
+            rep.max_joint_limit_violation_rad
+        );
+        rep.max_joint_limit_violation_rad
+    };
+    let jv_clamp = run_excessive_joint("with_final_clamp_4it", 4, true);
+    let jv_noclamp_4 = run_excessive_joint("no_final_clamp_4it", 4, false);
+    let jv_noclamp_16 = run_excessive_joint("no_final_clamp_16it", 16, false);
+
+    // Honest physical assertions:
+    assert_eq!(r_corr.max_cloth_skin_penetration_m, 0.0);
+    assert!(r_corr.max_vertex_speed < 1e-3);
+    assert!(r_no_ramp.max_vertex_speed >= r_corr.max_vertex_speed);
+    assert!(r_pure.kinetic_energy_final < r_pure.kinetic_energy_initial);
+    // Improved pure XPBD reduces penetration and joint violation without artificial clamps
+    assert!(
+        r_pure_imp.max_cloth_skin_penetration_m <= r_pure.max_cloth_skin_penetration_m + 1e-6,
+        "improved XPBD cloth pen {:.6e} > baseline pure XPBD {:.6e}",
+        r_pure_imp.max_cloth_skin_penetration_m,
+        r_pure.max_cloth_skin_penetration_m
+    );
+    assert!(
+        r_pure_imp.max_joint_limit_violation_rad <= r_pure.max_joint_limit_violation_rad + 1e-9,
+        "improved XPBD joint viol {:.6e} > baseline pure XPBD {:.6e}",
+        r_pure_imp.max_joint_limit_violation_rad,
+        r_pure.max_joint_limit_violation_rad
+    );
+    assert!(jv_clamp <= 1e-6);
+    assert!(
+        jv_noclamp_16 <= jv_noclamp_4 + 1e-9,
+        "16 inertia-weighted XPBD iters ({jv_noclamp_16:.3e}) did not improve over 4 iters ({jv_noclamp_4:.3e})"
+    );
+    let _ = r_no_proj;
+    let _ = r_no_jclamp;
+}

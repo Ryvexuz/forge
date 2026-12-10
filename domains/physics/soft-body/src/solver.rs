@@ -615,7 +615,7 @@ pub fn simulate_panel_with_threads(
         };
         let do_edge = !is_prod || step % 20 == 0 || step + 1 == config.steps;
         let mut step_cfg = config.clone();
-        if step >= settle_start {
+        if config.correction_ablation.enable_final_damping_ramp && step >= settle_start {
             let t = ((step - settle_start + 1) as f64)
                 / ((config.steps - settle_start).max(1) as f64);
             // Smooth quiet-settling damping taper over final 25% of steps so first 75% runs
@@ -632,7 +632,14 @@ pub fn simulate_panel_with_threads(
         for sub_idx in 0..config.substeps {
             // 1. Dynamic articulated multibody step
             let sub_damp = step_cfg.velocity_damping.powf(1.0 / (config.substeps as f64));
-            multibody.step(dt_sub, step_cfg.joint_pd_kp, step_cfg.joint_pd_kd, sub_damp)?;
+            multibody.step_with_options(
+                dt_sub,
+                step_cfg.joint_pd_kp,
+                step_cfg.joint_pd_kd,
+                sub_damp,
+                config.joint_xpbd_iters,
+                config.correction_ablation.enable_final_joint_clamp,
+            )?;
             let bone_poses = multibody.current_world_poses();
 
             // 2. Skinning targets + rigid collider submesh updates (zero alloc, multi-threaded)
@@ -756,7 +763,7 @@ pub fn simulate_panel_with_threads(
     if let Some(gc) = &mut garment_skin_collider {
         gc.rebuild_coarse(threads);
     }
-    if !skin_collider.tris.is_empty() {
+    if config.correction_ablation.enable_post_sim_projection && !skin_collider.tris.is_empty() {
         let mut max_tris = skin_collider.tris.len().max(skin_collider.edges.len()).max(1);
         for st in &mut states {
             if let SubmeshSimState::Cloth(cm) = st

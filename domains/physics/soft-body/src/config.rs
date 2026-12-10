@@ -44,6 +44,43 @@ impl From<std::io::Error> for SoftBodyError {
     }
 }
 
+/// Explicit ablation toggles for artificial post-solve / end-of-run corrections vs pure constitutive XPBD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CorrectionAblationConfig {
+    /// (a) Final-25% velocity damping ramp down to 0.0001 (`solver.rs`).
+    pub enable_final_damping_ramp: bool,
+    /// (b) 4.5 cm post-simulation multi-scale collision projection pass (`solver.rs`).
+    pub enable_post_sim_projection: bool,
+    /// (c) Final-pass hard joint angular limit clamp (`multibody.rs`).
+    pub enable_final_joint_clamp: bool,
+}
+
+impl Default for CorrectionAblationConfig {
+    fn default() -> Self {
+        Self::all_enabled()
+    }
+}
+
+impl CorrectionAblationConfig {
+    /// Default corrected mode with all three artificial stabilization passes enabled.
+    pub const fn all_enabled() -> Self {
+        Self {
+            enable_final_damping_ramp: true,
+            enable_post_sim_projection: true,
+            enable_final_joint_clamp: true,
+        }
+    }
+
+    /// Pure constitutive XPBD mode with all three artificial correction passes disabled.
+    pub const fn pure_xpbd() -> Self {
+        Self {
+            enable_final_damping_ramp: false,
+            enable_post_sim_projection: false,
+            enable_final_joint_clamp: false,
+        }
+    }
+}
+
 /// Configuration for the coupled articulated multibody + soft-tissue + cloth + hair solver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoftBodyConfig {
@@ -67,6 +104,9 @@ pub struct SoftBodyConfig {
     pub layer_gap_m: f64,
     pub hair_margin_m: f64,
     pub velocity_damping: f64,
+    pub xpbd_constraint_iters: usize,
+    pub joint_xpbd_iters: usize,
+    pub correction_ablation: CorrectionAblationConfig,
 }
 
 impl Default for SoftBodyConfig {
@@ -92,6 +132,9 @@ impl Default for SoftBodyConfig {
             layer_gap_m: 0.0005,
             hair_margin_m: 0.0004,
             velocity_damping: 0.65,
+            xpbd_constraint_iters: 3,
+            joint_xpbd_iters: 4,
+            correction_ablation: CorrectionAblationConfig::default(),
         }
     }
 }
@@ -147,6 +190,16 @@ impl SoftBodyConfig {
         if self.hair_margin_m < 0.0003 {
             return Err(SoftBodyError::InvalidConfig(
                 "hair_margin_m must be >= 0.0003 (0.3 mm)",
+            ));
+        }
+        if self.xpbd_constraint_iters == 0 || self.xpbd_constraint_iters > 32 {
+            return Err(SoftBodyError::InvalidConfig(
+                "xpbd_constraint_iters must be in 1..=32",
+            ));
+        }
+        if self.joint_xpbd_iters == 0 || self.joint_xpbd_iters > 64 {
+            return Err(SoftBodyError::InvalidConfig(
+                "joint_xpbd_iters must be in 1..=64",
             ));
         }
         Ok(())
