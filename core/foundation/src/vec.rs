@@ -51,6 +51,11 @@ macro_rules! impl_vec_common {
             }
 
             #[inline]
+            pub fn distance(self, rhs: Self) -> $scalar {
+                (self - rhs).length()
+            }
+
+            #[inline]
             pub fn normalize(self) -> Self {
                 let len = self.length();
                 if len > 0.0 {

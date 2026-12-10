@@ -1,92 +1,10 @@
 //! Genuine 3D convex half-space plane clipping Voronoi fracture & exact polyhedral mass/inertia integration.
 
 use std::fmt;
-use std::ops::{Add, Mul, Sub};
 
 use crate::config::DestructionConfig;
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct Vec3 {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-impl Vec3 {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
-
-    #[inline]
-    #[must_use]
-    pub const fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn dot(self, rhs: Self) -> f64 {
-        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn cross(self, rhs: Self) -> Self {
-        Self {
-            x: self.y * rhs.z - self.z * rhs.y,
-            y: self.z * rhs.x - self.x * rhs.z,
-            z: self.x * rhs.y - self.y * rhs.x,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn length(self) -> f64 {
-        self.dot(self).sqrt()
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn length_sq(self) -> f64 {
-        self.dot(self)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn normalize_checked(self) -> Option<Self> {
-        let len = self.length();
-        if !len.is_finite() || len <= 1e-15 {
-            None
-        } else {
-            Some(self * (1.0 / len))
-        }
-    }
-}
-
-impl Add for Vec3 {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
-    }
-}
-
-impl Sub for Vec3 {
-    type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
-    }
-}
-
-impl Mul<f64> for Vec3 {
-    type Output = Self;
-    fn mul(self, rhs: f64) -> Self {
-        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
-    }
-}
+pub use foundation::vec::DVec3 as Vec3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PolyFace {
@@ -289,7 +207,10 @@ fn finalize_cell(seed_id: u32, soup: &PolygonSoup, density: f64) -> Result<Conve
         if idxs.len() >= 3 {
             let e1 = vertices[idxs[1]] - vertices[idxs[0]];
             let e2 = vertices[idxs[2]] - vertices[idxs[0]];
-            let normal = e1.cross(e2).normalize_checked().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+            let normal = e1
+                .cross(e2)
+                .try_normalize(1e-15)
+                .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
             faces.push(PolyFace { indices: idxs, normal });
         }
     }
@@ -438,7 +359,9 @@ pub fn fracture_box_voronoi(
                 continue;
             }
             let mid = (si + sj) * 0.5;
-            let dir = (sj - si).normalize_checked().ok_or(VoronoiError::DuplicateSeeds)?;
+            let dir = (sj - si)
+                .try_normalize(1e-15)
+                .ok_or(VoronoiError::DuplicateSeeds)?;
             soup = clip_soup_halfspace(&soup, mid, dir).ok_or(VoronoiError::EmptyCell(i as u32))?;
         }
         cells.push(finalize_cell(i as u32, &soup, density)?);

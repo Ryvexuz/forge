@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::math::{Vec3, onb_frisvad};
+use crate::math::{Vec3, Vec3Ext, onb_frisvad};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrapMode {

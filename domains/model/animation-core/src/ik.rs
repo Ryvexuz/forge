@@ -36,7 +36,7 @@ pub fn solve_two_bone_ik(
     let dir = if raw_dist > 1e-12 {
         to_target / raw_dist
     } else {
-        (end - root).normalized_or(Vec3::new(0.0, -1.0, 0.0))
+        (end - root).try_normalize(1e-12).unwrap_or(Vec3::new(0.0, -1.0, 0.0))
     };
 
     let min_reach = (l1 - l2).abs() + 1e-7;
@@ -54,16 +54,16 @@ pub fn solve_two_bone_ik(
         };
         bend = dir.cross(fallback_axis);
     }
-    let bend_dir = bend.normalized_or(Vec3::new(0.0, 0.0, 1.0));
+    let bend_dir = bend.try_normalize(1e-12).unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
     // Law of cosines for the triangle with sides l1, l2, and dist.
     let cos_hip = ((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist)).clamp(-1.0, 1.0);
     let sin_hip = (1.0 - cos_hip * cos_hip).max(0.0).sqrt();
 
-    let upper_dir = (dir * cos_hip + bend_dir * sin_hip).normalized_or(dir);
+    let upper_dir = (dir * cos_hip + bend_dir * sin_hip).try_normalize(1e-12).unwrap_or(dir);
     let mid_pos = root + upper_dir * l1;
     let resolved_end = root + dir * dist;
-    let lower_dir = (resolved_end - mid_pos).normalized_or(upper_dir);
+    let lower_dir = (resolved_end - mid_pos).try_normalize(1e-12).unwrap_or(upper_dir);
     let end_pos = mid_pos + lower_dir * l2;
 
     Ok(TwoBoneSolution {
@@ -132,11 +132,13 @@ fn solve_leg_pose(
     let rest_hip_dir = skeleton.joints[leg.knee]
         .rest
         .translation
-        .normalized_or(Vec3::new(0.0, -1.0, 0.0));
+        .try_normalize(1e-12)
+        .unwrap_or(Vec3::new(0.0, -1.0, 0.0));
     let rest_knee_dir = skeleton.joints[leg.ankle]
         .rest
         .translation
-        .normalized_or(Vec3::new(0.0, -1.0, 0.0));
+        .try_normalize(1e-12)
+        .unwrap_or(Vec3::new(0.0, -1.0, 0.0));
 
     let hip_parent_rot = match skeleton.joints[leg.hip].parent {
         Some(p) => world[p].to_rotation_quat(),

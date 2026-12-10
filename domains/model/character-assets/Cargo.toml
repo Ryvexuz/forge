@@ -6,6 +6,7 @@ publish = false
 description = "Anatomical character, tailored garment, and braided/wavy hair asset generator."
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 mesh-kernel = { path = "../../../core/mesh-kernel" }
 rigging-tools = { path = "../rigging-tools" }
 scene = { path = "../../../core/scene" }

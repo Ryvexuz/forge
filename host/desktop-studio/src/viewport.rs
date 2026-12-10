@@ -921,52 +921,18 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 // Software 3D Renderer (Lit Flat-Shaded + Wireframe Studio Scenes)
 // ============================================================================
 
-#[derive(Clone, Copy)]
-struct Vec3 {
-    x: f32,
-    y: f32,
-    z: f32,
+use foundation::vec::Vec3;
+
+#[inline]
+fn rotate_y(v: Vec3, angle: f32) -> Vec3 {
+    let (s, c) = angle.sin_cos();
+    Vec3::new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
 }
 
-impl Vec3 {
-    const fn new(x: f32, y: f32, z: f32) -> Self {
-        Self { x, y, z }
-    }
-
-    fn sub(self, o: Self) -> Self {
-        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
-    }
-
-    fn cross(self, o: Self) -> Self {
-        Self::new(
-            self.y * o.z - self.z * o.y,
-            self.z * o.x - self.x * o.z,
-            self.x * o.y - self.y * o.x,
-        )
-    }
-
-    fn dot(self, o: Self) -> f32 {
-        self.x * o.x + self.y * o.y + self.z * o.z
-    }
-
-    fn normalize(self) -> Self {
-        let len = (self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
-        if len > 1e-6 {
-            Self::new(self.x / len, self.y / len, self.z / len)
-        } else {
-            Self::new(0.0, 1.0, 0.0)
-        }
-    }
-
-    fn rotate_y(self, angle: f32) -> Self {
-        let (s, c) = angle.sin_cos();
-        Self::new(self.x * c + self.z * s, self.y, -self.x * s + self.z * c)
-    }
-
-    fn rotate_x(self, angle: f32) -> Self {
-        let (s, c) = angle.sin_cos();
-        Self::new(self.x, self.y * c - self.z * s, self.y * s + self.z * c)
-    }
+#[inline]
+fn rotate_x(v: Vec3, angle: f32) -> Vec3 {
+    let (s, c) = angle.sin_cos();
+    Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
 }
 
 #[derive(Clone, Copy)]
@@ -1059,7 +1025,7 @@ fn render_3d_viewport(
     let fov = 560.0_f32;
     let cam_dist = 5.4_f32;
 
-    let transform = |p: Vec3| -> Vec3 { p.rotate_y(state.orbit_yaw).rotate_x(state.orbit_pitch) };
+    let transform = |p: Vec3| -> Vec3 { rotate_x(rotate_y(p, state.orbit_yaw), state.orbit_pitch) };
     let project = |p: Vec3| -> Option<(f32, f32, f32)> {
         let z_cam = cam_dist - p.z;
         if z_cam <= 0.4 {
@@ -1105,7 +1071,10 @@ fn render_3d_viewport(
         let tv0 = transform(tri.v[0]);
         let tv1 = transform(tri.v[1]);
         let tv2 = transform(tri.v[2]);
-        let normal = tv1.sub(tv0).cross(tv2.sub(tv0)).normalize();
+        let normal = (tv1 - tv0)
+            .cross(tv2 - tv0)
+            .try_normalize(1e-6)
+            .unwrap_or(Vec3::Y);
         // Backface cull in view space (camera looks toward -Z from +Z)
         let view_dir = Vec3::new(-tv0.x, -tv0.y, cam_dist - tv0.z).normalize();
         if normal.dot(view_dir) <= -0.05 {

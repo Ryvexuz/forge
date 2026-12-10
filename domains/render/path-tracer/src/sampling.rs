@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use crate::material::{PbrMaterial, d_ggx, eval_bsdf_local};
-use crate::math::{Vec3, local_to_world, world_to_local};
+use crate::math::{Vec3, Vec3Ext, local_to_world, world_to_local};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BsdfSample {

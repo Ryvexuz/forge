@@ -3,7 +3,7 @@
 
 use std::f64::consts::PI;
 
-use crate::math::{Vec3, onb_frisvad};
+use crate::math::{Vec3, Vec3Ext, onb_frisvad};
 
 /// Compact `f32`-backed linear tapered hair segment (48 bytes).
 #[derive(Debug, Clone, Copy, PartialEq)]

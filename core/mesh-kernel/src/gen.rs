@@ -37,30 +37,12 @@ impl fmt::Display for GenerateError {
 
 impl Error for GenerateError {}
 
-/// SplitMix64 with explicitly wrapping arithmetic and no external entropy.
-#[derive(Clone, Debug)]
-pub struct SeededRng {
-    state: u64,
-}
+pub use foundation::rng::SplitMix64 as SeededRng;
 
-impl SeededRng {
-    pub fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = self.state;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
-
-    fn corner_offset(&mut self) -> f64 {
-        // The high 53 bits convert exactly; all intermediates are bounded.
-        let unit = (self.next_u64() >> 11) as f64 / ((1_u64 << 53) as f64);
-        (unit * 2.0 - 1.0) / 16.0
-    }
+fn corner_offset(rng: &mut SeededRng) -> f64 {
+    // The high 53 bits convert exactly; all intermediates are bounded.
+    let unit = rng.next_f64_unit();
+    (unit * 2.0 - 1.0) / 16.0
 }
 
 const BOX_VERTICES: [[f64; 3]; 8] = [
@@ -168,7 +150,7 @@ pub fn jittered_closed_mesh(seed: u64) -> Result<Mesh, GenerateError> {
     let mut corners = BOX_VERTICES;
     for corner in &mut corners {
         for coordinate in corner {
-            *coordinate += rng.corner_offset();
+            *coordinate += corner_offset(&mut rng);
         }
     }
     refined_box(n, corners)

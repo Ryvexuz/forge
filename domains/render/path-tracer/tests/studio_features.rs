@@ -5,7 +5,7 @@ use path_tracer::hair::{
     sample_hair_bsdf,
 };
 use path_tracer::material::PbrMaterial;
-use path_tracer::math::{Ray, Rng, Vec3};
+use path_tracer::math::{Ray, Rng, RngExt, Vec3, Vec3Ext};
 use path_tracer::scene::Camera;
 use path_tracer::sss::{SssParams, random_walk_sss};
 use path_tracer::studio::{
@@ -150,7 +150,7 @@ fn studio_bvh_sah_bruteforce_parity_and_footprint() {
     ).unwrap());
 
     let mut segs = Vec::new();
-    let mut rng = Rng::new(1337);
+    let mut rng = Rng::from_seed(1337);
     for i in 0..120 {
         let x0 = (rng.next_f64() * 2.0 - 1.0) as f32;
         let y0 = (0.5 + rng.next_f64() * 1.2) as f32;
@@ -340,7 +340,7 @@ fn hair_intersection_and_bsdf_energy_conservation() {
         }
 
         // Monte Carlo estimator matches quadrature
-        let mut rng = Rng::new(9001);
+        let mut rng = Rng::from_seed(9001);
         let mc_n = 16_000_usize;
         let mut mc_sum = Vec3::ZERO;
         for _ in 0..mc_n {
@@ -556,7 +556,7 @@ fn sss_random_walk_isolation_and_open_boundary() {
         max_steps: 64,
     };
 
-    let mut rng = Rng::new(777);
+    let mut rng = Rng::from_seed(777);
     let mut avg_tp = Vec3::ZERO;
     let mut exited_count = 0_usize;
     let n_walks = 400_usize;

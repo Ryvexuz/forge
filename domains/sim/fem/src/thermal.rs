@@ -29,9 +29,9 @@ pub fn solve_tet3d_thermal(
         let inv6 = 1.0 / det6;
         let vol = det6 / 6.0;
         let p0 = mesh.nodes[tet[0]];
-        let e1 = mesh.nodes[tet[1]].sub(p0);
-        let e2 = mesh.nodes[tet[2]].sub(p0);
-        let e3 = mesh.nodes[tet[3]].sub(p0);
+        let e1 = mesh.nodes[tet[1]] - p0;
+        let e2 = mesh.nodes[tet[2]] - p0;
+        let e3 = mesh.nodes[tet[3]] - p0;
         let g1 = e2.cross(e3);
         let g2 = e3.cross(e1);
         let g3 = e1.cross(e2);

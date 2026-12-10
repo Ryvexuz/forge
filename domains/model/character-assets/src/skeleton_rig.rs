@@ -806,7 +806,7 @@ pub fn build_colliders(rig: &AnatomicalRig) -> Vec<ColliderPrimitive> {
 }
 
 fn quat_to_arr(q: Quat) -> [f64; 4] {
-    let n = q.normalized().unwrap_or(Quat::IDENTITY);
+    let n = q.try_normalize(1e-12).unwrap_or(Quat::IDENTITY);
     [n.x, n.y, n.z, n.w]
 }
 
@@ -818,7 +818,7 @@ fn make_pose_spec(
 ) -> PoseSpec {
     let mut locals: Vec<LocalPose> = rig.skeleton.rest_local_poses();
     for &(bi, rot) in overrides {
-        locals[bi].rot = rot.normalized().unwrap_or(Quat::IDENTITY);
+        locals[bi].rot = rot.try_normalize(1e-12).unwrap_or(Quat::IDENTITY);
     }
     let report = clamp_pose_to_limits(&rig.skeleton, &rig.limits, &mut locals)
         .expect("pose limit check");
@@ -885,12 +885,12 @@ pub fn build_turnaround_rig(rig: &AnatomicalRig) -> TurnaroundRig {
             (
                 b.upper_arm_l,
                 Quat::from_axis_angle(z_ax, -14.5_f64.to_radians())
-                    .mul(Quat::from_axis_angle(x_ax, 3.0_f64.to_radians())),
+                    * Quat::from_axis_angle(x_ax, 3.0_f64.to_radians()),
             ),
             (
                 b.upper_arm_r,
                 Quat::from_axis_angle(z_ax, 14.5_f64.to_radians())
-                    .mul(Quat::from_axis_angle(x_ax, 3.0_f64.to_radians())),
+                    * Quat::from_axis_angle(x_ax, 3.0_f64.to_radians()),
             ),
             (b.forearm_l, Quat::from_axis_angle(x_ax, -10.0_f64.to_radians())),
             (b.forearm_r, Quat::from_axis_angle(x_ax, -10.0_f64.to_radians())),
@@ -933,12 +933,12 @@ pub fn build_turnaround_rig(rig: &AnatomicalRig) -> TurnaroundRig {
             (
                 b.upper_arm_l,
                 Quat::from_axis_angle(z_ax, 0.0_f64.to_radians())
-                    .mul(Quat::from_axis_angle(x_ax, 5.0_f64.to_radians())),
+                    * Quat::from_axis_angle(x_ax, 5.0_f64.to_radians()),
             ),
             (
                 b.upper_arm_r,
                 Quat::from_axis_angle(z_ax, 1.0_f64.to_radians())
-                    .mul(Quat::from_axis_angle(x_ax, 6.0_f64.to_radians())),
+                    * Quat::from_axis_angle(x_ax, 6.0_f64.to_radians()),
             ),
             (b.forearm_l, Quat::from_axis_angle(x_ax, -8.0_f64.to_radians())),
             (b.forearm_r, Quat::from_axis_angle(x_ax, -8.0_f64.to_radians())),
@@ -1105,29 +1105,29 @@ pub fn compute_anatomical_skin_weights(
     for (bi, bone) in rig.skeleton.bones.iter().enumerate() {
         let p0 = rw[bi].pos;
         let dir = if bi == b.clavicle_l {
-            Vec3::new(1.0, -0.18, -0.11).normalized().unwrap()
+            Vec3::new(1.0, -0.18, -0.11).try_normalize(1e-12).unwrap()
         } else if bi == b.clavicle_r {
-            Vec3::new(-1.0, -0.18, -0.11).normalized().unwrap()
+            Vec3::new(-1.0, -0.18, -0.11).try_normalize(1e-12).unwrap()
         } else if bi == b.bust_l || bi == b.bust_r || bi == b.eye_l || bi == b.eye_r || bi == b.jaw {
             Vec3::new(0.0, 0.0, 1.0)
         } else if bi == b.glute_l || bi == b.glute_r {
             Vec3::new(0.0, 0.0, -1.0)
         } else if bi == b.upper_arm_l || bi == b.forearm_l || bi == b.hand_l {
-            Vec3::new(0.3173, -0.9483, 0.0).normalized().unwrap()
+            Vec3::new(0.3173, -0.9483, 0.0).try_normalize(1e-12).unwrap()
         } else if bi == b.upper_arm_r || bi == b.forearm_r || bi == b.hand_r {
-            Vec3::new(-0.3173, -0.9483, 0.0).normalized().unwrap()
+            Vec3::new(-0.3173, -0.9483, 0.0).try_normalize(1e-12).unwrap()
         } else if bi >= b.thumb_l && bi <= b.pinky_l {
-            Vec3::new(0.25, -0.97, 0.0).normalized().unwrap()
+            Vec3::new(0.25, -0.97, 0.0).try_normalize(1e-12).unwrap()
         } else if bi >= b.thumb_r && bi <= b.pinky_r {
-            Vec3::new(-0.25, -0.97, 0.0).normalized().unwrap()
+            Vec3::new(-0.25, -0.97, 0.0).try_normalize(1e-12).unwrap()
         } else if bi == b.thigh_l || bi == b.thigh_r || bi == b.shin_l || bi == b.shin_r {
             Vec3::new(0.0, -1.0, 0.0)
         } else if bi == b.foot_l || bi == b.foot_r || bi == b.toe_l || bi == b.toe_r {
-            Vec3::new(0.0, -0.35, 0.936).normalized().unwrap()
+            Vec3::new(0.0, -0.35, 0.936).try_normalize(1e-12).unwrap()
         } else {
             Vec3::new(0.0, 1.0, 0.0)
         };
-        let p1 = p0.vadd(dir.scale(bone.length * 0.85));
+        let p1 = p0 + dir * (bone.length * 0.85);
         segs.push(([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]));
     }
 

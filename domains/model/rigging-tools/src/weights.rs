@@ -160,7 +160,7 @@ impl SkinWeightTable {
                 .iter()
                 .enumerate()
                 .map(|(bi, bw)| {
-                    let d2 = vp.vsub(bw.pos).dot(vp.vsub(bw.pos)) + 1e-4;
+                    let d2 = (vp - bw.pos).length_sq() + 1e-4;
                     (bi, 1.0 / d2)
                 })
                 .collect();
@@ -190,9 +190,9 @@ impl SkinWeightTable {
             for inf in &self.influences[vi] {
                 let rw = rest_world[inf.bone];
                 let cw = curr_world[inf.bone];
-                let local_pt = rw.rot.conjugate().rotate_vec(vp.vsub(rw.pos));
-                let moved = cw.pos.vadd(cw.rot.rotate_vec(local_pt));
-                acc = acc.vadd(moved.scale(inf.weight));
+                let local_pt = rw.rot.conjugate().rotate_vec(vp - rw.pos);
+                let moved = cw.pos + cw.rot.rotate_vec(local_pt);
+                acc += moved * inf.weight;
             }
             out.push(acc);
         }
@@ -206,8 +206,8 @@ pub fn default_biped_mesh_vertices(skel: &Skeleton) -> Vec<Vec3> {
     let rest_world = skel.eval_world_poses(&rest_local).unwrap();
     let mut verts = Vec::with_capacity(rest_world.len() * 2);
     for bw in &rest_world {
-        verts.push(bw.pos.vadd(Vec3::new(0.0, 0.0, 0.04)));
-        verts.push(bw.pos.vadd(Vec3::new(0.0, 0.0, -0.04)));
+        verts.push(bw.pos + Vec3::new(0.0, 0.0, 0.04));
+        verts.push(bw.pos + Vec3::new(0.0, 0.0, -0.04));
     }
     let _ = Quat::IDENTITY;
     verts

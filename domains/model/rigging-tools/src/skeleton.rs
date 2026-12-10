@@ -2,175 +2,8 @@
 
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Vec3 {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-}
-
-impl Vec3 {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
-
-    #[must_use]
-    pub const fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
-    }
-
-    #[must_use]
-    pub fn dot(self, rhs: Self) -> f64 {
-        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
-    }
-
-    #[must_use]
-    pub fn cross(self, rhs: Self) -> Self {
-        Self {
-            x: self.y * rhs.z - self.z * rhs.y,
-            y: self.z * rhs.x - self.x * rhs.z,
-            z: self.x * rhs.y - self.y * rhs.x,
-        }
-    }
-
-    #[must_use]
-    pub fn length(self) -> f64 {
-        self.dot(self).sqrt()
-    }
-
-    #[must_use]
-    pub fn normalized(self) -> Option<Self> {
-        let len = self.length();
-        if !len.is_finite() || len <= 1e-12 {
-            None
-        } else {
-            Some(Self::new(self.x / len, self.y / len, self.z / len))
-        }
-    }
-
-    #[must_use]
-    pub fn vadd(self, rhs: Self) -> Self {
-        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
-    }
-
-    #[must_use]
-    pub fn vsub(self, rhs: Self) -> Self {
-        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
-    }
-
-    #[must_use]
-    pub fn scale(self, s: f64) -> Self {
-        Self::new(self.x * s, self.y * s, self.z * s)
-    }
-
-    #[must_use]
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Quat {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub w: f64,
-}
-
-impl Quat {
-    pub const IDENTITY: Self = Self { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
-
-    #[must_use]
-    pub fn from_axis_angle(axis: Vec3, angle_rad: f64) -> Self {
-        let n = axis.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-        let (s, c) = (0.5 * angle_rad).sin_cos();
-        Self {
-            x: n.x * s,
-            y: n.y * s,
-            z: n.z * s,
-            w: c,
-        }
-    }
-
-    #[must_use]
-    pub fn normalized(self) -> Option<Self> {
-        let len = (self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w).sqrt();
-        if !len.is_finite() || len <= 1e-12 {
-            None
-        } else {
-            Some(Self {
-                x: self.x / len,
-                y: self.y / len,
-                z: self.z / len,
-                w: self.w / len,
-            })
-        }
-    }
-
-    #[must_use]
-    #[allow(clippy::should_implement_trait)]
-    pub fn mul(self, rhs: Self) -> Self {
-        Self {
-            w: self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
-            x: self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
-            y: self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
-            z: self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
-        }
-    }
-
-    #[must_use]
-    pub fn conjugate(self) -> Self {
-        Self { x: -self.x, y: -self.y, z: -self.z, w: self.w }
-    }
-
-    #[must_use]
-    pub fn rotate_vec(self, v: Vec3) -> Vec3 {
-        let qv = Vec3::new(self.x, self.y, self.z);
-        let t = qv.cross(v).scale(2.0);
-        v.vadd(t.scale(self.w)).vadd(qv.cross(t))
-    }
-
-    #[must_use]
-    pub fn slerp(self, mut rhs: Self, t: f64) -> Self {
-        let mut dot = self.x * rhs.x + self.y * rhs.y + self.z * rhs.z + self.w * rhs.w;
-        if dot < 0.0 {
-            rhs = Self { x: -rhs.x, y: -rhs.y, z: -rhs.z, w: -rhs.w };
-            dot = -dot;
-        }
-        if dot > 0.999_95 {
-            return Self {
-                x: self.x + (rhs.x - self.x) * t,
-                y: self.y + (rhs.y - self.y) * t,
-                z: self.z + (rhs.z - self.z) * t,
-                w: self.w + (rhs.w - self.w) * t,
-            }
-            .normalized()
-            .unwrap_or(Self::IDENTITY);
-        }
-        let theta0 = dot.clamp(-1.0, 1.0).acos();
-        let sin0 = theta0.sin();
-        let theta = theta0 * t;
-        let s0 = (theta0 - theta).sin() / sin0;
-        let s1 = theta.sin() / sin0;
-        Self {
-            x: s0 * self.x + s1 * rhs.x,
-            y: s0 * self.y + s1 * rhs.y,
-            z: s0 * self.z + s1 * rhs.z,
-            w: s0 * self.w + s1 * rhs.w,
-        }
-    }
-
-    #[must_use]
-    pub fn angular_distance(self, rhs: Self) -> f64 {
-        let dot = (self.x * rhs.x + self.y * rhs.y + self.z * rhs.z + self.w * rhs.w)
-            .abs()
-            .clamp(0.0, 1.0);
-        2.0 * dot.acos()
-    }
-
-    #[must_use]
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
-    }
-}
+pub use foundation::quat::DQuat as Quat;
+pub use foundation::vec::DVec3 as Vec3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bone {
@@ -247,7 +80,7 @@ impl Skeleton {
             if b.name.trim().is_empty()
                 || !b.rest_local_pos.is_finite()
                 || !b.rest_local_rot.is_finite()
-                || b.rest_local_rot.normalized().is_none()
+                || b.rest_local_rot.try_normalize(1e-12).is_none()
                 || !b.length.is_finite()
                 || b.length < 0.0
             {
@@ -290,7 +123,10 @@ impl Skeleton {
             return Err(RigError::InvalidPose("local pose length mismatch"));
         }
         for p in locals {
-            if !p.pos.is_finite() || !p.rot.is_finite() || p.rot.normalized().is_none() {
+            if !p.pos.is_finite()
+                || !p.rot.is_finite()
+                || p.rot.try_normalize(1e-12).is_none()
+            {
                 return Err(RigError::InvalidPose("non-finite or zero pose quaternion"));
             }
         }
@@ -305,15 +141,15 @@ impl Skeleton {
                 }
                 match self.bones[i].parent {
                     None => {
-                        let rot = locals[i].rot.normalized().unwrap();
+                        let rot = locals[i].rot.try_normalize(1e-12).unwrap();
                         solved[i] = Some(WorldPose { pos: locals[i].pos, rot });
                         remaining -= 1;
                         progress = true;
                     }
                     Some(p) => {
                         if let Some(pw) = solved[p] {
-                            let rot = pw.rot.mul(locals[i].rot).normalized().unwrap();
-                            let pos = pw.pos.vadd(pw.rot.rotate_vec(locals[i].pos));
+                            let rot = (pw.rot * locals[i].rot).try_normalize(1e-12).unwrap();
+                            let pos = pw.pos + pw.rot.rotate_vec(locals[i].pos);
                             solved[i] = Some(WorldPose { pos, rot });
                             remaining -= 1;
                             progress = true;

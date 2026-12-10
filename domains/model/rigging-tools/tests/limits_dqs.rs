@@ -11,10 +11,10 @@ fn swing_twist_decomposition_and_reconstruction() {
     let axis = Vec3::new(0.0, 1.0, 0.0);
     let q_swing_in = Quat::from_axis_angle(Vec3::new(0.6, 0.0, -0.8), 0.72);
     let q_twist_in = Quat::from_axis_angle(axis, -0.53);
-    let q = q_swing_in.mul(q_twist_in).normalized().unwrap();
+    let q = (q_swing_in * q_twist_in).try_normalize(1e-12).unwrap();
 
     let st = swing_twist_decompose(q, axis);
-    let reconstructed = st.swing.mul(st.twist).normalized().unwrap();
+    let reconstructed = (st.swing * st.twist).try_normalize(1e-12).unwrap();
     assert!(q.angular_distance(reconstructed) <= 1e-11);
     assert!((st.twist_angle_rad - (-0.53)).abs() <= 1e-11);
     assert!((st.swing_angle_rad - 0.72).abs() <= 1e-11);
@@ -66,10 +66,10 @@ fn joint_limits_clamp_cone_twist_and_hinge() {
     let mut locals: Vec<LocalPose> = skel.rest_local_poses();
     // Violate elliptical swing + twist on shoulder_l
     locals[shoulder_l].rot = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), 1.4)
-        .mul(Quat::from_axis_angle(Vec3::new(0.0, -1.0, 0.0), 1.1));
+        * Quat::from_axis_angle(Vec3::new(0.0, -1.0, 0.0), 1.1);
     // Violate hinge (hyperextension + out-of-plane wobble) on shin_l
     locals[shin_l].rot = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), 0.4)
-        .mul(Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -0.35));
+        * Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -0.35);
     // Violate head twist
     locals[head].rot = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 1.5);
 
@@ -110,7 +110,7 @@ fn dqs_antipodal_hemisphere_and_joint_volume_preservation() {
     };
     let blended = DualQuat::blend(&[(dq, 0.6), (dq_neg, 0.4)]);
     let p = Vec3::new(1.0, 2.0, -0.5);
-    assert!(blended.transform_point(p).vsub(dq.transform_point(p)).length() <= 1e-11);
+    assert!((blended.transform_point(p) - dq.transform_point(p)).length() <= 1e-11);
 
     // Two-bone joint bend volume preservation: compare LBS vs DQS on a ring of vertices
     // around the knee joint (y = 0.48) when shin bends 130 degrees + twists 150 degrees.
@@ -124,7 +124,7 @@ fn dqs_antipodal_hemisphere_and_joint_volume_preservation() {
 
     let mut bent_local = rest_local;
     bent_local[shin].rot = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 130.0_f64.to_radians())
-        .mul(Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 150.0_f64.to_radians()));
+        * Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), 150.0_f64.to_radians());
     let bent_world = skel.eval_world_poses(&bent_local).unwrap();
 
     let ring_center = rest_world[shin].pos;
@@ -139,7 +139,7 @@ fn dqs_antipodal_hemisphere_and_joint_volume_preservation() {
     for i in 0..n_ring {
         let ang = 2.0 * PI * (i as f64) / (n_ring as f64);
         let dir = Vec3::new(ang.cos(), 0.0, ang.sin());
-        rest_pos.push(ring_center.vadd(dir.scale(ring_radius)));
+        rest_pos.push(ring_center + dir * ring_radius);
         rest_norm.push(dir);
         skin_idx.push([thigh, shin, 0, 0]);
         skin_w.push([0.5, 0.5, 0.0, 0.0]);
@@ -161,19 +161,19 @@ fn dqs_antipodal_hemisphere_and_joint_volume_preservation() {
         .unwrap();
 
     for i in 0..n_ring {
-        assert!(dqs_pos[i].vsub(dqs_table_pos[i]).length() <= 1e-11);
+        assert!((dqs_pos[i] - dqs_table_pos[i]).length() <= 1e-11);
         assert!((dqs_norm[i].length() - 1.0).abs() <= 1e-11);
     }
 
     // Measure average distance from joint center: LBS candy-wrapper collapses sharply, DQS preserves radius.
     let lbs_mean_r: f64 = lbs_pos
         .iter()
-        .map(|p| p.vsub(bent_world[shin].pos).length())
+        .map(|p| (*p - bent_world[shin].pos).length())
         .sum::<f64>()
         / n_ring as f64;
     let dqs_mean_r: f64 = dqs_pos
         .iter()
-        .map(|p| p.vsub(bent_world[shin].pos).length())
+        .map(|p| (*p - bent_world[shin].pos).length())
         .sum::<f64>()
         / n_ring as f64;
 

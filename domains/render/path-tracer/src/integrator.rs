@@ -1,7 +1,7 @@
 //! Candidate BVH+NEE+MIS CPU path integrator and independent brute-force reference oracle.
 
 use crate::bvh::{Hit, Triangle, intersect_bruteforce};
-use crate::math::{Ray, Rng, Vec3, seed_for_pixel};
+use crate::math::{Ray, Rng, RngExt, Vec3, Vec3Ext, seed_for_pixel};
 use crate::sampling::{eval_bsdf_world, pdf_bsdf_world, power_heuristic, sample_bsdf};
 use crate::scene::{AreaLight, Camera, Scene};
 
@@ -228,7 +228,7 @@ pub fn render_candidate(scene: &Scene, params: RenderParams) -> RenderOutput {
             let mut sum_alb = Vec3::ZERO;
             let mut sum_nrm = Vec3::ZERO;
             for s in 0..params.spp {
-                let mut rng = Rng::new(seed_for_pixel(params.seed, x, y, s));
+                let mut rng = Rng::from_seed(seed_for_pixel(params.seed, x, y, s));
                 let ray = generate_camera_ray(&scene.camera, x, y, params.width, params.height, rng.next_f64(), rng.next_f64());
                 let (r, a, n) = trace_path_candidate(scene, ray, &mut rng, params.max_depth, params.allow_indirect);
                 sum_rad += r;
@@ -377,7 +377,7 @@ pub fn render_independent_bruteforce_reference(scene: &Scene, params: RenderPara
             let idx = (y as usize) * (params.width as usize) + (x as usize);
             let mut sum = Vec3::ZERO;
             for s in 0..params.spp {
-                let mut rng = Rng::new(seed_for_pixel(params.seed ^ 0xA5A5_5A5A_1234_5678, x, y, s));
+                let mut rng = Rng::from_seed(seed_for_pixel(params.seed ^ 0xA5A5_5A5A_1234_5678, x, y, s));
                 let sx = (s % grid) as f64;
                 let sy = ((s / grid) % grid) as f64;
                 let inv_g = 1.0 / f64::from(grid);

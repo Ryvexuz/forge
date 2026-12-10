@@ -67,6 +67,9 @@ dependencies = [
 [[package]]
 name = "animation-core"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "approx"
@@ -300,6 +303,7 @@ dependencies = [
 name = "character-assets"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "mesh-kernel",
  "rigging-tools",
  "scene",
@@ -543,12 +547,15 @@ dependencies = [
  "adaptive-geom",
  "agent-api",
  "asset-db",
+ "audio-dsp",
  "brep-kernel",
+ "cam",
  "color",
  "eda-pcb",
  "editor-shell",
  "fem",
  "foundation",
+ "gis-core",
  "gpu",
  "live-link",
  "mediaio",
@@ -566,6 +573,9 @@ dependencies = [
 [[package]]
 name = "destruction"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "digest"
@@ -764,6 +774,9 @@ dependencies = [
 [[package]]
 name = "fem"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -2472,6 +2485,9 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 [[package]]
 name = "rigging-tools"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "rigid-body"
@@ -2928,6 +2944,7 @@ dependencies = [
 name = "texture-author"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "scene",
 ]
 

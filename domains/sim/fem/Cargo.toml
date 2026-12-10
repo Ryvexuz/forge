@@ -6,5 +6,6 @@ publish = false
 description = "Sparse CSR finite-element solver for 3D tet elasticity, Euler-Bernoulli beams, thermal conduction, and modal analysis (Node 3.19)."
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]

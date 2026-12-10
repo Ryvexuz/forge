@@ -102,7 +102,7 @@ impl WalkClip {
         let a = (scaled - i1 as f64).clamp(0.0, 1.0);
 
         // Cyclic Catmull-Rom tangent indices (closed periodic loop across keys[0] == keys[n_seg])
-        let periodic = self.keys[0].pelvis_offset.vsub(self.keys[n_seg].pelvis_offset).length() < 1e-6
+        let periodic = (self.keys[0].pelvis_offset - self.keys[n_seg].pelvis_offset).length() < 1e-6
             && (self.keys[0].foot_l_z - self.keys[n_seg].foot_l_z).abs() < 1e-6;
         let wrap_idx = |idx: isize| -> usize {
             if periodic {
@@ -174,7 +174,7 @@ pub fn evaluate_walk_pose(
     let shin_r = skel.bone_index("shin_r").ok_or_else(|| WalkError::RigFailure("missing shin_r".into()))?;
     let foot_r = skel.bone_index("foot_r").ok_or_else(|| WalkError::RigFailure("missing foot_r".into()))?;
 
-    locals[pelvis].pos = locals[pelvis].pos.vadd(k.pelvis_offset);
+    locals[pelvis].pos += k.pelvis_offset;
     locals[spine].rot = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), k.spine_twist);
     locals[shoulder_l].rot = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), k.arm_swing_l);
     locals[shoulder_r].rot = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), k.arm_swing_r);
@@ -262,20 +262,10 @@ pub fn verify_authored_walk(
 
     let mut max_loop_deriv_jump = 0.0_f64;
     for b in 0..skel.bones.len() {
-        let end_gap = w1[b].pos.vsub(w0[b].pos).length() / skel.rest_height;
-        let d_start = wp1[b]
-            .pos
-            .scale(4.0)
-            .vsub(w0[b].pos.scale(3.0))
-            .vsub(wp2[b].pos)
-            .scale(clip.period / (2.0 * eps));
-        let d_end = w1[b]
-            .pos
-            .scale(3.0)
-            .vsub(wm1[b].pos.scale(4.0))
-            .vadd(wm2[b].pos)
-            .scale(clip.period / (2.0 * eps));
-        let d_gap = d_end.vsub(d_start).length() / skel.rest_height;
+        let end_gap = (w1[b].pos - w0[b].pos).length() / skel.rest_height;
+        let d_start = (wp1[b].pos * 4.0 - w0[b].pos * 3.0 - wp2[b].pos) * (clip.period / (2.0 * eps));
+        let d_end = (w1[b].pos * 3.0 - wm1[b].pos * 4.0 + wm2[b].pos) * (clip.period / (2.0 * eps));
+        let d_gap = (d_end - d_start).length() / skel.rest_height;
         max_loop_deriv_jump = max_loop_deriv_jump.max(end_gap).max(d_gap);
     }
     if max_loop_deriv_jump > cfg.loop_deriv_tol {

@@ -4,7 +4,7 @@
 use std::fmt;
 
 use crate::hair::{CompactHairSegment, intersect_hair_segment};
-use crate::math::{Aabb, Ray, Vec3};
+use crate::math::{Aabb, Ray, Vec3, Vec3Ext};
 
 const LEAF_CAP: usize = 4;
 const SAH_BINS: usize = 12;

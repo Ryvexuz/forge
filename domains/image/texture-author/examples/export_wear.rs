@@ -37,8 +37,8 @@ fn main() {
             let fx = ix as f64 / nx as f64;
             let x = -0.4 + 0.8 * fx;
             let z = (radius * radius - x * x - y * y).sqrt() - radius + 0.02;
-            let hn = Vec3::new(x, y, z + radius - 0.02).normalized().unwrap();
-            let ht = t.sub(hn.scale(t.dot(hn))).normalized().unwrap();
+            let hn = Vec3::new(x, y, z + radius - 0.02).try_normalize(1e-12).unwrap();
+            let ht = (t - hn * t.dot(hn)).try_normalize(1e-12).unwrap();
             high_verts.push(MeshVertex {
                 pos: Vec3::new(x, y, z),
                 normal: hn,

@@ -4,7 +4,7 @@
 use gpu::compute_rt::RtCamera;
 use scene::usd_backend::UsdCameraSpec;
 
-use crate::math::{Ray, Vec3};
+use crate::math::{Ray, Vec3, Vec3Ext};
 use crate::scene::Camera;
 
 /// Physically based thin-lens perspective camera (`focal_length_mm`, `sensor_width_mm`,
