@@ -19,6 +19,9 @@ use crate::cad::{
     half_fold_length, mean_fold_force, AJ1984_KAPPA, DP590_TENSILE_PA, DP590_YIELD_PA,
     STEEL_DENSITY, STEEL_YOUNG_PA,
 };
+pub use crate::structural_shell::{
+    run_vehicle_crash_shell, ShellVehicleEval, VehicleShellConfig, VehicleShellSim,
+};
 use crate::cora::{score_iso18571, CoraConfig, CoraScore};
 use crate::pulse::{cfc_filter, delta_v, duration, olc, peak};
 use crate::reference::{load_meta, load_pulse, resample_at, Pulse};
