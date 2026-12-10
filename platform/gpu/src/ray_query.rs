@@ -152,6 +152,58 @@ struct ServiceState {
     accel: AccelState,
 }
 
+pub(crate) fn create_mapped_blas_buffers(
+    device: &wgpu::Device,
+    tris: &[GpuRtTriangle],
+    label_prefix: &str,
+) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BlasTriangleGeometrySizeDescriptor) {
+    let vert_count = tris.len() * 3;
+    let vert_bytes = (vert_count * 12).max(16) as u64;
+    let idx_bytes = (vert_count * 4).max(4) as u64;
+
+    let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("{label_prefix}-verts")),
+        size: vert_bytes,
+        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: true,
+    });
+    {
+        let mut view = vbuf.slice(..).get_mapped_range_mut();
+        let dst: &mut [[f32; 3]] = bytemuck::cast_slice_mut(&mut view[..vert_count * 12]);
+        for (ti, tri) in tris.iter().enumerate() {
+            let base = ti * 3;
+            dst[base] = tri.p0;
+            dst[base + 1] = add3(tri.p0, tri.e1);
+            dst[base + 2] = add3(tri.p0, tri.e2);
+        }
+    }
+    vbuf.unmap();
+
+    let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(&format!("{label_prefix}-indices")),
+        size: idx_bytes,
+        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::INDEX,
+        mapped_at_creation: true,
+    });
+    {
+        let mut view = ibuf.slice(..).get_mapped_range_mut();
+        let dst: &mut [u32] = bytemuck::cast_slice_mut(&mut view[..vert_count * 4]);
+        for (i, slot) in dst.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+    }
+    ibuf.unmap();
+
+    let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count: vert_count as u32,
+        index_format: Some(wgpu::IndexFormat::Uint32),
+        index_count: Some(vert_count as u32),
+        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+    };
+    (vbuf, ibuf, size_desc)
+}
+
 /// Reusable GPU ray-query service for collision detection, CAD, robotics, and simulation.
 pub struct RayQueryService {
     adapter_name: String,
@@ -532,32 +584,7 @@ impl RayQueryService {
                 if mesh.is_empty() {
                     return Err(GpuError::InvalidInput(format!("mesh {mi} has 0 triangles")));
                 }
-                let mut verts: Vec<[f32; 3]> = Vec::with_capacity(mesh.len() * 3);
-                let mut indices: Vec<u32> = Vec::with_capacity(mesh.len() * 3);
-                for (ti, tri) in mesh.iter().enumerate() {
-                    let base = (ti as u32) * 3;
-                    verts.push(tri.p0);
-                    verts.push(add3(tri.p0, tri.e1));
-                    verts.push(add3(tri.p0, tri.e2));
-                    indices.extend_from_slice(&[base, base + 1, base + 2]);
-                }
-                let vbuf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("rq-blas-verts"),
-                    contents: cast_slice(&verts),
-                    usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE,
-                });
-                let ibuf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("rq-blas-indices"),
-                    contents: cast_slice(&indices),
-                    usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::INDEX,
-                });
-                let sz = wgpu::BlasTriangleGeometrySizeDescriptor {
-                    vertex_format: wgpu::VertexFormat::Float32x3,
-                    vertex_count: verts.len() as u32,
-                    index_format: Some(wgpu::IndexFormat::Uint32),
-                    index_count: Some(indices.len() as u32),
-                    flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-                };
+                let (vbuf, ibuf, sz) = create_mapped_blas_buffers(&state.device, mesh, "rq-blas");
                 let blas = state.device.create_blas(
                     &wgpu::CreateBlasDescriptor {
                         label: Some("rq-blas"),
@@ -574,6 +601,8 @@ impl RayQueryService {
                 blases.push(blas);
             }
 
+            state.queue.submit(std::iter::empty());
+            state.device.poll(wgpu::Maintain::Wait);
             let mut enc_blas = state
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {

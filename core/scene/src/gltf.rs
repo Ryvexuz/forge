@@ -608,3 +608,794 @@ pub fn import_gltf(json: &[u8], bin_uri: &str, bin: &[u8]) -> Result<Scene, Gltf
         .map_err(GltfError::Hierarchy)?;
     Ok(scene)
 }
+
+// ============================================================================
+// Binary glTF 2.0 (`.glb`) / VRM (`.vrm`) artist-asset ingestion
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GlbAlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlbTextureInfo {
+    pub index: usize,
+    pub tex_coord: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbMaterial {
+    pub name: Option<String>,
+    pub base_color_factor: [f32; 4],
+    pub base_color_texture: Option<GlbTextureInfo>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub metallic_roughness_texture: Option<GlbTextureInfo>,
+    pub normal_texture: Option<GlbTextureInfo>,
+    pub normal_scale: f32,
+    pub occlusion_texture: Option<GlbTextureInfo>,
+    pub occlusion_strength: f32,
+    pub emissive_factor: [f32; 3],
+    pub emissive_texture: Option<GlbTextureInfo>,
+    pub alpha_mode: GlbAlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+}
+
+impl Default for GlbMaterial {
+    fn default() -> Self {
+        Self {
+            name: None,
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            base_color_texture: None,
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            emissive_factor: [0.0, 0.0, 0.0],
+            emissive_texture: None,
+            alpha_mode: GlbAlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlbImage {
+    pub name: Option<String>,
+    pub mime_type: Option<String>,
+    pub uri: Option<String>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbPrimitive {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub texcoords: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+    pub material: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbMesh {
+    pub name: Option<String>,
+    pub primitives: Vec<GlbPrimitive>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbNode {
+    pub name: Option<String>,
+    pub parent: Option<usize>,
+    pub mesh: Option<usize>,
+    pub skin: Option<usize>,
+    pub local_matrix: [[f64; 4]; 4],
+    pub world_matrix: [[f64; 4]; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GlbVrmMetadata {
+    pub spec_version: Option<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub license_name: Option<String>,
+    pub humanoid_bones: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlbDocument {
+    pub meshes: Vec<GlbMesh>,
+    pub nodes: Vec<GlbNode>,
+    pub materials: Vec<GlbMaterial>,
+    pub textures: Vec<Option<usize>>,
+    pub images: Vec<GlbImage>,
+    pub vrm: Option<GlbVrmMetadata>,
+}
+
+fn glb_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    let Value::Object(entries) = v else {
+        return None;
+    };
+    entries.iter().find(|(k, _)| k == key).map(|(_, val)| val)
+}
+
+fn glb_str<'a>(v: Option<&'a Value>) -> Option<&'a str> {
+    match v {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn glb_usize(v: Option<&Value>, path: &str) -> Result<Option<usize>, GltfError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n))
+            if n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX) && n.fract() == 0.0 =>
+        {
+            Ok(Some(*n as usize))
+        }
+        _ => Err(invalid(path)),
+    }
+}
+
+fn glb_f32_array<const N: usize>(v: Option<&Value>, path: &str) -> Result<Option<[f32; N]>, GltfError> {
+    let Some(val) = v else {
+        return Ok(None);
+    };
+    let Value::Array(arr) = val else {
+        return Err(invalid(path));
+    };
+    if arr.len() != N {
+        return Err(invalid(path));
+    }
+    let mut out = [0.0_f32; N];
+    for (dst, item) in out.iter_mut().zip(arr) {
+        let Value::Number(n) = item else {
+            return Err(invalid(path));
+        };
+        let f = *n as f32;
+        if !f.is_finite() {
+            return Err(invalid(path));
+        }
+        *dst = f;
+    }
+    Ok(Some(out))
+}
+
+struct GlbView {
+    offset: usize,
+    length: usize,
+    stride: Option<usize>,
+}
+
+struct GlbAccessor {
+    view: Option<usize>,
+    offset: usize,
+    component: usize,
+    count: usize,
+    kind: String,
+    normalized: bool,
+}
+
+fn glb_component_size(comp: usize) -> Option<usize> {
+    match comp {
+        5120 | 5121 => Some(1),
+        5122 | 5123 => Some(2),
+        5125 | 5126 => Some(4),
+        _ => None,
+    }
+}
+
+fn glb_type_lanes(kind: &str) -> Option<usize> {
+    match kind {
+        "SCALAR" => Some(1),
+        "VEC2" => Some(2),
+        "VEC3" => Some(3),
+        "VEC4" => Some(4),
+        "MAT2" => Some(4),
+        "MAT3" => Some(9),
+        "MAT4" => Some(16),
+        _ => None,
+    }
+}
+
+fn glb_accessor_elem<'a>(
+    acc_idx: usize,
+    acc: &GlbAccessor,
+    views: &[GlbView],
+    bin: &'a [u8],
+    item: usize,
+    comp_size: usize,
+    lanes: usize,
+) -> Result<Option<&'a [u8]>, GltfError> {
+    let Some(view_idx) = acc.view else {
+        return Ok(None);
+    };
+    let view = views
+        .get(view_idx)
+        .ok_or(GltfError::BadIndex { kind: "bufferView", index: view_idx })?;
+    let elem_bytes = comp_size
+        .checked_mul(lanes)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let stride = view.stride.unwrap_or(elem_bytes);
+    if stride < elem_bytes {
+        return Err(bad_accessor(acc_idx, "byteStride smaller than element"));
+    }
+    let rel = acc
+        .offset
+        .checked_add(item.checked_mul(stride).ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let rel_end = rel
+        .checked_add(elem_bytes)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    if rel_end > view.length {
+        return Err(GltfError::OutOfRange(format!("accessors[{acc_idx}]")));
+    }
+    let abs = view
+        .offset
+        .checked_add(rel)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let abs_end = abs
+        .checked_add(elem_bytes)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    let slice = bin
+        .get(abs..abs_end)
+        .ok_or_else(|| GltfError::OutOfRange(format!("accessors[{acc_idx}]")))?;
+    Ok(Some(slice))
+}
+
+fn glb_decode_f32(raw: &[u8], comp: usize, normalized: bool) -> f32 {
+    match comp {
+        5126 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        5121 => {
+            let v = f32::from(raw[0]);
+            if normalized { v / 255.0 } else { v }
+        }
+        5120 => {
+            let v = f32::from(raw[0] as i8);
+            if normalized { (v / 127.0).max(-1.0) } else { v }
+        }
+        5123 => {
+            let v = f32::from(u16::from_le_bytes([raw[0], raw[1]]));
+            if normalized { v / 65535.0 } else { v }
+        }
+        5122 => {
+            let v = f32::from(i16::from_le_bytes([raw[0], raw[1]]));
+            if normalized { (v / 32767.0).max(-1.0) } else { v }
+        }
+        5125 => {
+            let v = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as f64;
+            if normalized { (v / f64::from(u32::MAX)) as f32 } else { v as f32 }
+        }
+        _ => 0.0,
+    }
+}
+
+fn glb_read_f32_vec<const N: usize>(
+    acc_idx: usize,
+    accessors: &[GlbAccessor],
+    views: &[GlbView],
+    bin: &[u8],
+) -> Result<Vec<[f32; N]>, GltfError> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
+    let lanes = glb_type_lanes(&acc.kind).ok_or_else(|| bad_accessor(acc_idx, "unsupported type"))?;
+    let comp_size = glb_component_size(acc.component)
+        .ok_or_else(|| bad_accessor(acc_idx, "unsupported componentType"))?;
+    if lanes != N {
+        return Err(bad_accessor(acc_idx, "unexpected accessor lane count"));
+    }
+    // Check last element range before reserving `acc.count` items.
+    if acc.count > 0 {
+        let _ = glb_accessor_elem(acc_idx, acc, views, bin, acc.count - 1, comp_size, lanes)?;
+    }
+    let mut out = Vec::with_capacity(acc.count);
+    for i in 0..acc.count {
+        let mut item = [0.0_f32; N];
+        if let Some(raw) = glb_accessor_elem(acc_idx, acc, views, bin, i, comp_size, lanes)? {
+            for (k, slot) in item.iter_mut().enumerate() {
+                let f = glb_decode_f32(&raw[k * comp_size..(k + 1) * comp_size], acc.component, acc.normalized);
+                if !f.is_finite() {
+                    return Err(bad_accessor(acc_idx, "non-finite attribute value"));
+                }
+                *slot = f;
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn glb_read_u16_vec4(
+    acc_idx: usize,
+    accessors: &[GlbAccessor],
+    views: &[GlbView],
+    bin: &[u8],
+) -> Result<Vec<[u16; 4]>, GltfError> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
+    let comp_size = glb_component_size(acc.component)
+        .ok_or_else(|| bad_accessor(acc_idx, "unsupported JOINTS componentType"))?;
+    if acc.kind != "VEC4" {
+        return Err(bad_accessor(acc_idx, "JOINTS_0 must be VEC4"));
+    }
+    if acc.count > 0 {
+        let _ = glb_accessor_elem(acc_idx, acc, views, bin, acc.count - 1, comp_size, 4)?;
+    }
+    let mut out = Vec::with_capacity(acc.count);
+    for i in 0..acc.count {
+        let mut item = [0_u16; 4];
+        if let Some(raw) = glb_accessor_elem(acc_idx, acc, views, bin, i, comp_size, 4)? {
+            for (k, slot) in item.iter_mut().enumerate() {
+                let s = &raw[k * comp_size..(k + 1) * comp_size];
+                *slot = match acc.component {
+                    5121 => u16::from(s[0]),
+                    5123 => u16::from_le_bytes([s[0], s[1]]),
+                    5125 => u32::from_le_bytes([s[0], s[1], s[2], s[3]]).min(u32::from(u16::MAX)) as u16,
+                    _ => return Err(bad_accessor(acc_idx, "JOINTS_0 must be integer")),
+                };
+            }
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn glb_read_indices(
+    acc_idx: usize,
+    accessors: &[GlbAccessor],
+    views: &[GlbView],
+    bin: &[u8],
+    vert_count: usize,
+) -> Result<Vec<u32>, GltfError> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or(GltfError::BadIndex { kind: "accessor", index: acc_idx })?;
+    if acc.kind != "SCALAR" || !matches!(acc.component, 5121 | 5123 | 5125) {
+        return Err(bad_accessor(acc_idx, "index accessor must be unsigned SCALAR"));
+    }
+    let comp_size = glb_component_size(acc.component).unwrap();
+    if acc.count > 0 {
+        let _ = glb_accessor_elem(acc_idx, acc, views, bin, acc.count - 1, comp_size, 1)?;
+    }
+    let mut out = Vec::with_capacity(acc.count);
+    for i in 0..acc.count {
+        let raw = glb_accessor_elem(acc_idx, acc, views, bin, i, comp_size, 1)?
+            .ok_or_else(|| bad_accessor(acc_idx, "indices missing bufferView"))?;
+        let idx = match acc.component {
+            5121 => u32::from(raw[0]),
+            5123 => u32::from(u16::from_le_bytes([raw[0], raw[1]])),
+            _ => u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        };
+        if (idx as usize) >= vert_count {
+            return Err(bad_accessor(acc_idx, "index >= vertex count"));
+        }
+        out.push(idx);
+    }
+    Ok(out)
+}
+
+fn glb_trs_to_mat4(t: [f32; 3], r: [f32; 4], s: [f32; 3]) -> [[f64; 4]; 4] {
+    let [x, y, z, w] = [f64::from(r[0]), f64::from(r[1]), f64::from(r[2]), f64::from(r[3])];
+    let len = (x * x + y * y + z * z + w * w).sqrt();
+    let (x, y, z, w) = if len > 1e-12 {
+        (x / len, y / len, z / len, w / len)
+    } else {
+        (0.0, 0.0, 0.0, 1.0)
+    };
+    let xx = x * x;
+    let yy = y * y;
+    let zz = z * z;
+    let xy = x * y;
+    let xz = x * z;
+    let yz = y * z;
+    let wx = w * x;
+    let wy = w * y;
+    let wz = w * z;
+    let [sx, sy, sz] = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2])];
+    [
+        [(1.0 - 2.0 * (yy + zz)) * sx, (2.0 * (xy - wz)) * sy, (2.0 * (xz + wy)) * sz, f64::from(t[0])],
+        [(2.0 * (xy + wz)) * sx, (1.0 - 2.0 * (xx + zz)) * sy, (2.0 * (yz - wx)) * sz, f64::from(t[1])],
+        [(2.0 * (xz - wy)) * sx, (2.0 * (yz + wx)) * sy, (1.0 - 2.0 * (xx + yy)) * sz, f64::from(t[2])],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn glb_mat4_mul(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0_f64; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+fn parse_glb_tex_info(v: Option<&Value>, path: &str, tex_count: usize) -> Result<Option<GlbTextureInfo>, GltfError> {
+    let Some(obj) = v else {
+        return Ok(None);
+    };
+    let idx = glb_usize(glb_field(obj, "index"), &member(path, "index"))?
+        .ok_or_else(|| invalid(&member(path, "index")))?;
+    if idx >= tex_count {
+        return Err(GltfError::BadIndex { kind: "texture", index: idx });
+    }
+    let tc = glb_usize(glb_field(obj, "texCoord"), &member(path, "texCoord"))?.unwrap_or(0) as u32;
+    Ok(Some(GlbTextureInfo { index: idx, tex_coord: tc }))
+}
+
+/// Parses a binary glTF 2.0 (`.glb`) or VRM (`.vrm`) container in-memory with zero external crates.
+pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
+    if bytes.len() < 20 {
+        return Err(invalid("glb header truncated"));
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let total_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if magic != 0x4654_6C67 {
+        return Err(invalid("glb magic != glTF"));
+    }
+    if version != 2 {
+        return Err(GltfError::Unsupported(format!("glb version={version}")));
+    }
+    if total_len > bytes.len() || total_len < 20 {
+        return Err(GltfError::OutOfRange("glb total_len".into()));
+    }
+
+    let mut offset = 12_usize;
+    let mut json_slice: Option<&[u8]> = None;
+    let mut bin_slice: &[u8] = &[];
+    while offset < total_len {
+        if offset + 8 > total_len {
+            return Err(GltfError::OutOfRange("glb chunk header".into()));
+        }
+        let chunk_len = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        offset += 8;
+        let end = offset
+            .checked_add(chunk_len)
+            .filter(|&e| e <= total_len)
+            .ok_or_else(|| GltfError::OutOfRange("glb chunk length".into()))?;
+        match chunk_type {
+            0x4E4F_534A if json_slice.is_none() => json_slice = Some(&bytes[offset..end]),
+            0x004E_4942 if bin_slice.is_empty() => bin_slice = &bytes[offset..end],
+            _ => {}
+        }
+        offset = end;
+    }
+
+    let json_bytes = json_slice.ok_or_else(|| invalid("glb missing JSON chunk"))?;
+    let json_text = std::str::from_utf8(json_bytes).map_err(|_| GltfError::Utf8)?;
+    let root = json::read(json_text).map_err(GltfError::Json)?;
+
+    let mut views = Vec::new();
+    for (i, v) in array(glb_field(&root, "bufferViews"), "bufferViews")?.iter().enumerate() {
+        let p = format!("bufferViews[{i}]");
+        let len = glb_usize(glb_field(v, "byteLength"), &member(&p, "byteLength"))?
+            .ok_or_else(|| invalid(&member(&p, "byteLength")))?;
+        let off = glb_usize(glb_field(v, "byteOffset"), &member(&p, "byteOffset"))?.unwrap_or(0);
+        let stride = glb_usize(glb_field(v, "byteStride"), &member(&p, "byteStride"))?;
+        if off.checked_add(len).is_none_or(|e| e > bin_slice.len()) {
+            return Err(GltfError::OutOfRange(p));
+        }
+        views.push(GlbView { offset: off, length: len, stride });
+    }
+
+    let mut accessors = Vec::new();
+    for (i, v) in array(glb_field(&root, "accessors"), "accessors")?.iter().enumerate() {
+        let p = format!("accessors[{i}]");
+        let view = glb_usize(glb_field(v, "bufferView"), &member(&p, "bufferView"))?;
+        let off = glb_usize(glb_field(v, "byteOffset"), &member(&p, "byteOffset"))?.unwrap_or(0);
+        let component = glb_usize(glb_field(v, "componentType"), &member(&p, "componentType"))?
+            .ok_or_else(|| invalid(&member(&p, "componentType")))?;
+        let count = glb_usize(glb_field(v, "count"), &member(&p, "count"))?
+            .ok_or_else(|| invalid(&member(&p, "count")))?;
+        let kind = glb_str(glb_field(v, "type"))
+            .ok_or_else(|| invalid(&member(&p, "type")))?
+            .to_owned();
+        let normalized = matches!(glb_field(v, "normalized"), Some(Value::Bool(true)));
+        accessors.push(GlbAccessor {
+            view,
+            offset: off,
+            component,
+            count,
+            kind,
+            normalized,
+        });
+    }
+
+    let mut images = Vec::new();
+    for (i, v) in array(glb_field(&root, "images"), "images")?.iter().enumerate() {
+        let p = format!("images[{i}]");
+        let name = glb_str(glb_field(v, "name")).map(str::to_owned);
+        let mime_type = glb_str(glb_field(v, "mimeType")).map(str::to_owned);
+        let uri = glb_str(glb_field(v, "uri")).map(str::to_owned);
+        let data = if let Some(bv) = glb_usize(glb_field(v, "bufferView"), &member(&p, "bufferView"))? {
+            let view = views
+                .get(bv)
+                .ok_or(GltfError::BadIndex { kind: "bufferView", index: bv })?;
+            bin_slice[view.offset..view.offset + view.length].to_vec()
+        } else {
+            Vec::new()
+        };
+        images.push(GlbImage { name, mime_type, uri, data });
+    }
+
+    let mut textures = Vec::new();
+    for (i, v) in array(glb_field(&root, "textures"), "textures")?.iter().enumerate() {
+        let p = format!("textures[{i}]");
+        let src = glb_usize(glb_field(v, "source"), &member(&p, "source"))?;
+        if let Some(s) = src {
+            if s >= images.len() {
+                return Err(GltfError::BadIndex { kind: "image", index: s });
+            }
+        }
+        textures.push(src);
+    }
+
+    let mut materials = Vec::new();
+    for (i, v) in array(glb_field(&root, "materials"), "materials")?.iter().enumerate() {
+        let p = format!("materials[{i}]");
+        let mut m = GlbMaterial {
+            name: glb_str(glb_field(v, "name")).map(str::to_owned),
+            ..GlbMaterial::default()
+        };
+        if let Some(pbr) = glb_field(v, "pbrMetallicRoughness") {
+            if let Some(f) = glb_f32_array::<4>(glb_field(pbr, "baseColorFactor"), &member(&p, "baseColorFactor"))? {
+                m.base_color_factor = f;
+            }
+            m.base_color_texture = parse_glb_tex_info(glb_field(pbr, "baseColorTexture"), &member(&p, "baseColorTexture"), textures.len())?;
+            if let Some(Value::Number(mf)) = glb_field(pbr, "metallicFactor") {
+                m.metallic_factor = *mf as f32;
+            }
+            if let Some(Value::Number(rf)) = glb_field(pbr, "roughnessFactor") {
+                m.roughness_factor = *rf as f32;
+            }
+            m.metallic_roughness_texture = parse_glb_tex_info(
+                glb_field(pbr, "metallicRoughnessTexture"),
+                &member(&p, "metallicRoughnessTexture"),
+                textures.len(),
+            )?;
+        }
+        if let Some(nt) = glb_field(v, "normalTexture") {
+            m.normal_texture = parse_glb_tex_info(Some(nt), &member(&p, "normalTexture"), textures.len())?;
+            if let Some(Value::Number(sc)) = glb_field(nt, "scale") {
+                m.normal_scale = *sc as f32;
+            }
+        }
+        if let Some(ot) = glb_field(v, "occlusionTexture") {
+            m.occlusion_texture = parse_glb_tex_info(Some(ot), &member(&p, "occlusionTexture"), textures.len())?;
+            if let Some(Value::Number(st)) = glb_field(ot, "strength") {
+                m.occlusion_strength = *st as f32;
+            }
+        }
+        if let Some(ef) = glb_f32_array::<3>(glb_field(v, "emissiveFactor"), &member(&p, "emissiveFactor"))? {
+            m.emissive_factor = ef;
+        }
+        m.emissive_texture = parse_glb_tex_info(glb_field(v, "emissiveTexture"), &member(&p, "emissiveTexture"), textures.len())?;
+        m.alpha_mode = match glb_str(glb_field(v, "alphaMode")) {
+            Some("MASK") => GlbAlphaMode::Mask,
+            Some("BLEND") => GlbAlphaMode::Blend,
+            _ => GlbAlphaMode::Opaque,
+        };
+        if let Some(Value::Number(ac)) = glb_field(v, "alphaCutoff") {
+            m.alpha_cutoff = *ac as f32;
+        }
+        m.double_sided = matches!(glb_field(v, "doubleSided"), Some(Value::Bool(true)));
+        materials.push(m);
+    }
+
+    let mut meshes_out = Vec::new();
+    for (mi, v) in array(glb_field(&root, "meshes"), "meshes")?.iter().enumerate() {
+        let p = format!("meshes[{mi}]");
+        let name = glb_str(glb_field(v, "name")).map(str::to_owned);
+        let mut primitives = Vec::new();
+        for (pi, pv) in array(glb_field(v, "primitives"), &member(&p, "primitives"))?.iter().enumerate() {
+            let pp = format!("{p}.primitives[{pi}]");
+            let mode = glb_usize(glb_field(pv, "mode"), &member(&pp, "mode"))?.unwrap_or(4);
+            if mode != 4 {
+                continue;
+            }
+            let attrs = glb_field(pv, "attributes").ok_or_else(|| invalid(&member(&pp, "attributes")))?;
+            let pos_idx = glb_usize(glb_field(attrs, "POSITION"), &member(&pp, "attributes.POSITION"))?
+                .ok_or_else(|| invalid(&member(&pp, "attributes.POSITION")))?;
+            let positions = glb_read_f32_vec::<3>(pos_idx, &accessors, &views, bin_slice)?;
+            let normals = if let Some(ni) = glb_usize(glb_field(attrs, "NORMAL"), &member(&pp, "attributes.NORMAL"))? {
+                glb_read_f32_vec::<3>(ni, &accessors, &views, bin_slice)?
+            } else {
+                Vec::new()
+            };
+            let texcoords = if let Some(ti) = glb_usize(glb_field(attrs, "TEXCOORD_0"), &member(&pp, "attributes.TEXCOORD_0"))? {
+                glb_read_f32_vec::<2>(ti, &accessors, &views, bin_slice)?
+            } else {
+                Vec::new()
+            };
+            let tangents = if let Some(ti) = glb_usize(glb_field(attrs, "TANGENT"), &member(&pp, "attributes.TANGENT"))? {
+                glb_read_f32_vec::<4>(ti, &accessors, &views, bin_slice)?
+            } else {
+                Vec::new()
+            };
+            let joints = if let Some(ji) = glb_usize(glb_field(attrs, "JOINTS_0"), &member(&pp, "attributes.JOINTS_0"))? {
+                glb_read_u16_vec4(ji, &accessors, &views, bin_slice)?
+            } else {
+                Vec::new()
+            };
+            let weights = if let Some(wi) = glb_usize(glb_field(attrs, "WEIGHTS_0"), &member(&pp, "attributes.WEIGHTS_0"))? {
+                glb_read_f32_vec::<4>(wi, &accessors, &views, bin_slice)?
+            } else {
+                Vec::new()
+            };
+            let indices = if let Some(ii) = glb_usize(glb_field(pv, "indices"), &member(&pp, "indices"))? {
+                glb_read_indices(ii, &accessors, &views, bin_slice, positions.len())?
+            } else {
+                (0..positions.len() as u32).collect()
+            };
+            let material = glb_usize(glb_field(pv, "material"), &member(&pp, "material"))?;
+            if let Some(mat_idx) = material {
+                if mat_idx >= materials.len() {
+                    return Err(GltfError::BadIndex { kind: "material", index: mat_idx });
+                }
+            }
+            primitives.push(GlbPrimitive {
+                positions,
+                normals,
+                texcoords,
+                tangents,
+                joints,
+                weights,
+                indices,
+                material,
+            });
+        }
+        meshes_out.push(GlbMesh { name, primitives });
+    }
+
+    let raw_nodes = array(glb_field(&root, "nodes"), "nodes")?;
+    let mut parents = vec![None; raw_nodes.len()];
+    let mut nodes_out = Vec::with_capacity(raw_nodes.len());
+    for (ni, nv) in raw_nodes.iter().enumerate() {
+        let np = format!("nodes[{ni}]");
+        let mesh = glb_usize(glb_field(nv, "mesh"), &member(&np, "mesh"))?;
+        if let Some(m) = mesh {
+            if m >= meshes_out.len() {
+                return Err(GltfError::BadIndex { kind: "mesh", index: m });
+            }
+        }
+        let skin = glb_usize(glb_field(nv, "skin"), &member(&np, "skin"))?;
+        for child_val in array(glb_field(nv, "children"), &member(&np, "children"))? {
+            let child = glb_usize(Some(child_val), &member(&np, "children"))?
+                .ok_or_else(|| invalid(&member(&np, "children")))?;
+            if child >= raw_nodes.len() {
+                return Err(GltfError::BadIndex { kind: "node", index: child });
+            }
+            if parents[child].replace(ni).is_some() {
+                return Err(invalid(&format!("nodes[{child}] has two parents")));
+            }
+        }
+        let local_matrix = if let Some(m) = glb_f32_array::<16>(glb_field(nv, "matrix"), &member(&np, "matrix"))? {
+            [
+                [f64::from(m[0]), f64::from(m[4]), f64::from(m[8]), f64::from(m[12])],
+                [f64::from(m[1]), f64::from(m[5]), f64::from(m[9]), f64::from(m[13])],
+                [f64::from(m[2]), f64::from(m[6]), f64::from(m[10]), f64::from(m[14])],
+                [f64::from(m[3]), f64::from(m[7]), f64::from(m[11]), f64::from(m[15])],
+            ]
+        } else {
+            let t = glb_f32_array::<3>(glb_field(nv, "translation"), &member(&np, "translation"))?
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let r = glb_f32_array::<4>(glb_field(nv, "rotation"), &member(&np, "rotation"))?
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let s = glb_f32_array::<3>(glb_field(nv, "scale"), &member(&np, "scale"))?
+                .unwrap_or([1.0, 1.0, 1.0]);
+            glb_trs_to_mat4(t, r, s)
+        };
+        nodes_out.push(GlbNode {
+            name: glb_str(glb_field(nv, "name")).map(str::to_owned),
+            parent: None,
+            mesh,
+            skin,
+            local_matrix,
+            world_matrix: local_matrix,
+        });
+    }
+    for (n, p) in nodes_out.iter_mut().zip(parents) {
+        n.parent = p;
+    }
+    let mut visited = vec![0_u8; nodes_out.len()];
+    let mut chain = Vec::new();
+    for start in 0..nodes_out.len() {
+        let mut cur = Some(start);
+        while let Some(idx) = cur {
+            match visited[idx] {
+                2 => break,
+                1 => return Err(GltfError::Hierarchy(HierarchyError::Cycle)),
+                _ => {}
+            }
+            visited[idx] = 1;
+            chain.push(idx);
+            cur = nodes_out[idx].parent;
+        }
+        while let Some(idx) = chain.pop() {
+            if let Some(p) = nodes_out[idx].parent {
+                nodes_out[idx].world_matrix = glb_mat4_mul(&nodes_out[p].world_matrix, &nodes_out[idx].local_matrix);
+            }
+            visited[idx] = 2;
+        }
+    }
+
+    let vrm = if let Some(ext) = glb_field(&root, "extensions") {
+        if let Some(vrm0) = glb_field(ext, "VRM") {
+            let meta = glb_field(vrm0, "meta");
+            let mut bones = BTreeMap::new();
+            if let Some(hum) = glb_field(vrm0, "humanoid") {
+                for hb in array(glb_field(hum, "humanBones"), "VRM.humanoid.humanBones")? {
+                    if let (Some(bname), Some(nidx)) = (
+                        glb_str(glb_field(hb, "bone")),
+                        glb_usize(glb_field(hb, "node"), "VRM.humanoid.humanBones.node")?,
+                    ) {
+                        bones.insert(bname.to_owned(), nidx);
+                    }
+                }
+            }
+            Some(GlbVrmMetadata {
+                spec_version: glb_str(glb_field(vrm0, "exporterVersion")).map(str::to_owned),
+                title: meta.and_then(|m| glb_str(glb_field(m, "title"))).map(str::to_owned),
+                author: meta.and_then(|m| glb_str(glb_field(m, "author"))).map(str::to_owned),
+                license_name: meta.and_then(|m| glb_str(glb_field(m, "licenseName"))).map(str::to_owned),
+                humanoid_bones: bones,
+            })
+        } else if let Some(vrm1) = glb_field(ext, "VRMC_vrm") {
+            let meta = glb_field(vrm1, "meta");
+            let mut bones = BTreeMap::new();
+            if let Some(Value::Object(entries)) = glb_field(vrm1, "humanoid").and_then(|h| glb_field(h, "humanBones")) {
+                for (bname, bval) in entries {
+                    if let Some(nidx) = glb_usize(glb_field(bval, "node"), "VRMC_vrm.humanoid.humanBones")? {
+                        bones.insert(bname.clone(), nidx);
+                    }
+                }
+            }
+            Some(GlbVrmMetadata {
+                spec_version: glb_str(glb_field(vrm1, "specVersion")).map(str::to_owned),
+                title: meta.and_then(|m| glb_str(glb_field(m, "name"))).map(str::to_owned),
+                author: meta.and_then(|m| glb_field(m, "authors").and_then(|a| match a { Value::Array(arr) => arr.first(), _ => None })).and_then(|v| glb_str(Some(v))).map(str::to_owned),
+                license_name: meta.and_then(|m| glb_str(glb_field(m, "licenseUrl"))).map(str::to_owned),
+                humanoid_bones: bones,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(GlbDocument {
+        meshes: meshes_out,
+        nodes: nodes_out,
+        materials,
+        textures,
+        images,
+        vrm,
+    })
+}

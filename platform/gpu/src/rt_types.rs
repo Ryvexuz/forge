@@ -28,6 +28,9 @@ pub const MAT_FLAG_ORM_PACKED: u32 = 1 << 1;
 pub const MAT_FLAG_DOUBLE_SIDED: u32 = 1 << 2;
 pub const MAT_FLAG_THIN_WALLED: u32 = 1 << 3;
 pub const MAT_FLAG_OPACITY_FROM_ALPHA: u32 = 1 << 4;
+pub const MAT_FLAG_EXPLICIT_ABSORPTION: u32 = 1 << 5;
+pub const MAT_FLAG_DIELECTRIC_PRIO_SHIFT: u32 = 8;
+pub const MAT_FLAG_DIELECTRIC_PRIO_MASK: u32 = 0xFF << MAT_FLAG_DIELECTRIC_PRIO_SHIFT;
 
 /// Triangle flags (`GpuRtTriangle::flags`).
 pub const TRI_FLAG_DOUBLE_SIDED: u32 = 1 << 0;
@@ -761,9 +764,47 @@ impl GpuRtMaterial {
     pub const fn dielectric(tint: [f32; 3], ior: f32) -> Self {
         let mut m = Self::diffuse(tint);
         m.material_type = MAT_DIELECTRIC;
-        m.roughness = 0.02;
+        m.roughness = 0.0;
         m.ior = ior;
+        m.transmission = 1.0;
+        m.subsurface_radius = [0.0; 3];
         m
+    }
+
+    #[must_use]
+    pub const fn with_roughness(mut self, roughness: f32) -> Self {
+        self.roughness = roughness.clamp(0.0, 1.0);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_transmission(mut self, transmission: f32) -> Self {
+        self.transmission = transmission.clamp(0.0, 1.0);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_absorption(mut self, sigma_a: [f32; 3]) -> Self {
+        self.subsurface_radius = [sigma_a[0].max(0.0), sigma_a[1].max(0.0), sigma_a[2].max(0.0)];
+        self.flags |= MAT_FLAG_EXPLICIT_ABSORPTION;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_thin_walled(mut self, thin_walled: bool) -> Self {
+        if thin_walled {
+            self.flags |= MAT_FLAG_THIN_WALLED;
+        } else {
+            self.flags &= !MAT_FLAG_THIN_WALLED;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_dielectric_priority(mut self, priority: u8) -> Self {
+        self.flags = (self.flags & !MAT_FLAG_DIELECTRIC_PRIO_MASK)
+            | ((priority as u32) << MAT_FLAG_DIELECTRIC_PRIO_SHIFT);
+        self
     }
 
     #[must_use]
@@ -1207,6 +1248,7 @@ pub struct RtRenderOptions {
     pub white_balance_temp_k: f32,
     pub white_balance_tint: f32,
     pub output_aovs: bool,
+    pub readback_display: bool,
 }
 
 impl Default for RtRenderOptions {
@@ -1217,6 +1259,7 @@ impl Default for RtRenderOptions {
             white_balance_temp_k: 6500.0,
             white_balance_tint: 0.0,
             output_aovs: false,
+            readback_display: true,
         }
     }
 }
@@ -1652,13 +1695,13 @@ impl RtScene {
                 let (p01, n01, t01, uv01) = vert(i, j + 1);
                 if i > 0 {
                     self.add_triangle_full(
-                        p00, p10, p01, n00, n10, n01, t00, t10, t01, 1.0, uv00, uv10, uv01, 0,
+                        p00, p01, p10, n00, n01, n10, t00, t01, t10, 1.0, uv00, uv01, uv10, 0,
                         material_id,
                     );
                 }
                 if i + 1 < stacks {
                     self.add_triangle_full(
-                        p10, p11, p01, n10, n11, n01, t10, t11, t01, 1.0, uv10, uv11, uv01, 0,
+                        p10, p01, p11, n10, n01, n11, t10, t01, t11, 1.0, uv10, uv01, uv11, 0,
                         material_id,
                     );
                 }

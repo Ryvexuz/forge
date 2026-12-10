@@ -8,7 +8,7 @@ pub mod reference;
 pub mod rt_types;
 pub mod visbuffer;
 
-pub use compute_rt::{COMPUTE_RT_WGSL, GpuPathTracer, HW_RAY_QUERY_WGSL};
+pub use compute_rt::{COMPUTE_RT_WGSL, COMPUTE_TONEMAP_WGSL, GpuPathTracer, HW_RAY_QUERY_WGSL};
 pub use presenter::SurfacePresenter;
 pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
 pub use rt_types::{
@@ -298,7 +298,6 @@ pub(crate) fn wgpu_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
         lower.contains("basic render") || lower.contains("warp")
     });
     if backends.contains(wgpu::Backends::DX12)
-        && matches!(shader_compiler, wgpu::Dx12Compiler::DynamicDxc { .. })
         && warp_requested
         && std::env::var_os("WGPU_VALIDATION").is_none()
     {

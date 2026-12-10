@@ -4,15 +4,17 @@ use std::process::ExitCode;
 use gpu::compute_rt::RayTracingBackend;
 use path_tracer::color_pipeline::ColorPipeline;
 use path_tracer::studio::ToneMapOp;
-use path_tracer::usd_rt::{DenoiserMode, PreparedRtScene, RenderBackend, RenderSession};
+use path_tracer::usd_rt::{
+    CharacterLookdevFraming, DenoiserMode, PreparedRtScene, RenderBackend, RenderSession,
+};
 use scene::character::CharacterBundle;
 use scene::openusd_bridge::UsdLoadOptions;
 use scene::usd_backend::UsdBackendKind;
 use studio_render::{
     CropRect, DccRenderConfig, StudioRenderConfig, evaluate_png_pair,
     extract_reference_silhouette_profile, export_usd_for_mitsuba, make_upscaled_crop_png,
-    render_bundle_rt_to_outputs, render_bundle_turnaround_rt, render_turnaround_to_png,
-    render_usd_to_outputs,
+    render_bundle_rt_to_outputs, render_bundle_turnaround_rt, render_glb_to_outputs,
+    render_turnaround_to_png, render_usd_to_outputs,
 };
 
 fn print_usage() {
@@ -37,7 +39,7 @@ fn print_usage() {
          \x20 --cam-eye x,y,z                  Camera eye position override\n\
          \x20 --cam-target x,y,z               Camera look-at target override\n\
          \x20 --exposure <E>                   Linear exposure multiplier (default: 1.0)\n\
-         \x20 --max-bounces <B>                Maximum path bounces for RT engine (default: 5)\n\
+         \x20 --max-bounces <B>                Maximum path bounces for RT engine (default: 10)\n\
          \x20 --no-hair                        Omit hair strands in BSCHAR01 RT mode\n\
          Classic Turnaround Options:\n\
          \x20 --panels 0,1,2,3                 Comma-separated panel indices (default: all)\n\
@@ -128,6 +130,9 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 fn run(args: &[String]) -> Result<(), String> {
     let mut bundle_path: Option<PathBuf> = None;
     let mut usd_path: Option<PathBuf> = None;
+    let mut glb_path: Option<PathBuf> = None;
+    let mut tex_dir_path: Option<PathBuf> = None;
+    let mut glb_framing = CharacterLookdevFraming::HeadShoulders;
     let mut out_path: Option<PathBuf> = None;
     let mut exr_path: Option<PathBuf> = None;
     let mut json_report_path: Option<PathBuf> = None;
@@ -150,7 +155,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut cam_eye: Option<[f64; 3]> = None;
     let mut cam_target: Option<[f64; 3]> = None;
     let mut exposure_scale: f32 = 1.0;
-    let mut max_bounces: u32 = 5;
+    let mut max_bounces: u32 = 10;
     let mut include_hair = true;
     let mut denoiser_mode: Option<DenoiserMode> = None;
     let mut usd_backend: Option<UsdBackendKind> = None;
@@ -177,6 +182,15 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--usd" => {
                 usd_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--glb" | "--vrm" => {
+                glb_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--tex-dir" => {
+                tex_dir_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--framing" => {
+                glb_framing = CharacterLookdevFraming::parse(next_arg(args, &mut i, flag)?)?;
             }
             "--out" => {
                 out_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
@@ -422,6 +436,7 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     let rt_mode = usd_path.is_some()
+        || glb_path.is_some()
         || turnaround_rt
         || backend_flag.is_some()
         || rt_backend_flag.is_some()
@@ -622,6 +637,17 @@ fn run(args: &[String]) -> Result<(), String> {
                 )
                 .map_err(|e| format!("USD render failed: {e}"))?
             }
+        } else if let Some(ref glb) = glb_path {
+            render_glb_to_outputs(
+                glb,
+                tex_dir_path.as_deref(),
+                glb_framing,
+                out_path.as_deref(),
+                exr_path.as_deref(),
+                json_report_path.as_deref(),
+                &dcc_cfg,
+            )
+            .map_err(|e| format!("GLB/VRM render failed: {e}"))?
         } else if let Some(ref bp) = bundle_path {
             let bundle = CharacterBundle::load(bp)
                 .map_err(|e| format!("failed to load {}: {e}", bp.display()))?;

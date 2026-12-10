@@ -1,5 +1,9 @@
 //! Anatomical character, tailored garment, and braided/wavy hair asset generator
-//! producing ADR-0004-compliant `core/scene::character::CharacterBundle` (`.bschar`) assets.
+//! plus Section 14 open-licensed artist-authored `.glb` / `.vrm` ingestion (`open_human`).
+//!
+//! **Section 14 Status:** Procedural trigonometric-cage anatomy iteration (`fit`, `head_eyes`, `body`)
+//! is formally deprecated in favor of vetted artist-authored `.glb` / `.vrm` character pipelines;
+//! `generate_character_bundle` remains intact solely for minimal CI determinism & serialization smoke tests.
 
 pub mod body;
 pub mod fit;
@@ -7,15 +11,21 @@ pub mod garments;
 pub mod hair;
 pub mod head_eyes;
 pub mod mesh_ops;
+pub mod open_human;
 pub mod skeleton_rig;
 
 use scene::character::{
     CharacterBundle, CharacterError, MaterialKind, MaterialSpec, BSCHAR_SCHEMA,
 };
 
+#[allow(deprecated)]
 pub use fit::{
     fit_bundle_to_reference, measure_landmarks, FitReport, FitTargetConfig, LandmarkMetrics,
     ReferenceSilhouetteProfile,
+};
+pub use open_human::{
+    classify_open_material, load_open_character, parse_open_character, OpenCharacterAsset,
+    OpenMaterialRole,
 };
 pub use skeleton_rig::{build_anatomical_rig, AnatomicalRig, BoneIds};
 

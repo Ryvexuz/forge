@@ -16,10 +16,11 @@ pub use crate::rt_types::{
     GpuRtInstance, GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas, GpuTextureDesc,
     GpuTextureFilter, GpuTextureFormat, INVALID_ID, MAT_CLOTH, MAT_DIELECTRIC, MAT_DIFFUSE,
     MAT_EMISSIVE, MAT_EYE, MAT_FLAG_ALPHA_STOCHASTIC, MAT_FLAG_DOUBLE_SIDED,
-    MAT_FLAG_OPACITY_FROM_ALPHA, MAT_FLAG_ORM_PACKED, MAT_FLAG_THIN_WALLED, MAT_HAIR,
-    MAT_METALLIC_ROUGHNESS, MAT_SKIN, RayTracingBackend, RtCamera, RtEnvironment, RtInstance,
-    RtLutDomain, RtMeshPrototype, RtRenderOptions, RtRenderOutput, RtRenderParams, RtScene,
-    RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, white_balance_rgb,
+    MAT_FLAG_OPACITY_FROM_ALPHA, MAT_FLAG_ORM_PACKED, MAT_FLAG_THIN_WALLED,
+    MAT_FLAG_EXPLICIT_ABSORPTION, MAT_FLAG_DIELECTRIC_PRIO_MASK, MAT_FLAG_DIELECTRIC_PRIO_SHIFT,
+    MAT_HAIR, MAT_METALLIC_ROUGHNESS, MAT_SKIN, RayTracingBackend, RtCamera, RtEnvironment,
+    RtInstance, RtLutDomain, RtMeshPrototype, RtRenderOptions, RtRenderOutput, RtRenderParams,
+    RtScene, RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, white_balance_rgb,
 };
 
 use crate::ray_query::{HW_RT_FEATURES, map_read, select_rt_adapter};
@@ -31,6 +32,9 @@ use crate::{BackendKind, GpuError, WGPU_INIT_LOCK, backend_from_wgpu};
 
 /// Embedded WGSL compute BVH2 path-tracing shader source.
 pub const COMPUTE_RT_WGSL: &str = include_str!("../shaders/compute_rt.wgsl");
+
+/// Embedded WGSL display tonemap shader source (`ComputeBvh` pass 2).
+pub const COMPUTE_TONEMAP_WGSL: &str = include_str!("../shaders/compute_tonemap.wgsl");
 
 /// Embedded WGSL hardware ray-query path-tracing shader source (`VK_KHR_ray_query`).
 pub const HW_RAY_QUERY_WGSL: &str = include_str!("../shaders/hw_ray_query.wgsl");
@@ -95,6 +99,7 @@ struct RtState {
     queue: wgpu::Queue,
     bvh_bgl: wgpu::BindGroupLayout,
     bvh_pipeline: wgpu::ComputePipeline,
+    tonemap_pipeline: wgpu::ComputePipeline,
     hw_bgl: Option<wgpu::BindGroupLayout>,
     hw_pipeline: Option<wgpu::ComputePipeline>,
     uniforms_buf: wgpu::Buffer,
@@ -257,6 +262,10 @@ impl GpuPathTracer {
             label: Some("compute_rt.wgsl"),
             source: wgpu::ShaderSource::Wgsl(COMPUTE_RT_WGSL.into()),
         });
+        let tonemap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("compute_tonemap.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(COMPUTE_TONEMAP_WGSL.into()),
+        });
         let bvh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rt-bvh-bgl"),
             entries: &common_bgl_entries(bgl_storage(1, true, std::mem::size_of::<GpuBvhNode>() as u64)),
@@ -271,6 +280,14 @@ impl GpuPathTracer {
             layout: Some(&bvh_pl),
             module: &bvh_shader,
             entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let tonemap_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rt-tonemap-pipeline"),
+            layout: Some(&bvh_pl),
+            module: &tonemap_shader,
+            entry_point: Some("tonemap_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -348,6 +365,7 @@ impl GpuPathTracer {
                 queue,
                 bvh_bgl,
                 bvh_pipeline,
+                tonemap_pipeline,
                 hw_bgl,
                 hw_pipeline,
                 uniforms_buf,
@@ -531,6 +549,8 @@ impl GpuPathTracer {
                     );
                     blases.push(b);
                 }
+                state.queue.submit(std::iter::empty());
+                state.device.poll(wgpu::Maintain::Wait);
                 let t_b0 = Instant::now();
                 let mut enc_b = state
                     .device
@@ -604,6 +624,8 @@ impl GpuPathTracer {
                     },
                 );
 
+                state.queue.submit(std::iter::empty());
+                state.device.poll(wgpu::Maintain::Wait);
                 let t_b0 = Instant::now();
                 let mut enc_b = state
                     .device
@@ -1094,7 +1116,18 @@ impl GpuPathTracer {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
-        encoder.copy_buffer_to_buffer(&targets.rgba8_buf, 0, &targets.rgba8_readback, 0, rgba8_bytes);
+        if !use_hw && options.readback_display {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("rt-tonemap-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&state.tonemap_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        if options.readback_display {
+            encoder.copy_buffer_to_buffer(&targets.rgba8_buf, 0, &targets.rgba8_readback, 0, rgba8_bytes);
+        }
         encoder.copy_buffer_to_buffer(&state.stats_buf, 0, &state.stats_readback, 0, 4);
         if need_accum_readback {
             encoder.copy_buffer_to_buffer(&targets.accum_buf, 0, &targets.hdr_readback, 0, accum_bytes);
@@ -1106,7 +1139,11 @@ impl GpuPathTracer {
         };
         state.queue.submit(Some(encoder.finish()));
 
-        let display_rgba8 = map_read(&state.device, &targets.rgba8_readback, rgba8_bytes as usize)?;
+        let display_rgba8 = if options.readback_display {
+            map_read(&state.device, &targets.rgba8_readback, rgba8_bytes as usize)?
+        } else {
+            Vec::new()
+        };
         let stats_raw = map_read(&state.device, &state.stats_readback, 4)?;
         let total_rays = u64::from(u32::from_le_bytes(stats_raw[0..4].try_into().unwrap()));
         let elapsed_s = t0.elapsed().as_secs_f64();
@@ -1316,33 +1353,7 @@ fn create_blas_buffers(
     tris: &[GpuRtTriangle],
     idx: usize,
 ) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BlasTriangleGeometrySizeDescriptor) {
-    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
-    let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
-    for (ti, tri) in tris.iter().enumerate() {
-        let base = (ti as u32) * 3;
-        verts.push(tri.p0);
-        verts.push(add3(tri.p0, tri.e1));
-        verts.push(add3(tri.p0, tri.e2));
-        indices.extend_from_slice(&[base, base + 1, base + 2]);
-    }
-    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(&format!("rt-hw-blas-verts-{idx}")),
-        contents: cast_slice(&verts),
-        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE,
-    });
-    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(&format!("rt-hw-blas-indices-{idx}")),
-        contents: cast_slice(&indices),
-        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::INDEX,
-    });
-    let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
-        vertex_format: wgpu::VertexFormat::Float32x3,
-        vertex_count: verts.len() as u32,
-        index_format: Some(wgpu::IndexFormat::Uint32),
-        index_count: Some(indices.len() as u32),
-        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-    };
-    (vbuf, ibuf, size_desc)
+    crate::ray_query::create_mapped_blas_buffers(device, tris, &format!("rt-hw-blas-{idx}"))
 }
 
 fn build_uniforms(
@@ -1716,7 +1727,10 @@ fn trace_occluded_raw_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], t_max:
                 intersect_tri_cpu(&scene.triangles, orig, dir, best.t, first + i, &mut best);
                 if best.hit {
                     let mat = &scene.materials[scene.triangles[best.tri_idx].material_id as usize];
-                    if mat.opacity_tex == INVALID_ID && mat.opacity >= 0.999 {
+                    if mat.material_type != MAT_DIELECTRIC
+                        && mat.opacity_tex == INVALID_ID
+                        && mat.opacity >= 0.999
+                    {
                         return best;
                     }
                 }
@@ -1737,6 +1751,171 @@ fn trace_occluded_raw_cpu(scene: &RtScene, orig: [f32; 3], dir: [f32; 3], t_max:
     best
 }
 
+fn eval_dielectric_fresnel_cpu(cos_i_in: f32, eta: f32) -> f32 {
+    let cos_i = cos_i_in.clamp(0.0, 1.0);
+    let sin2_t = eta * eta * (1.0 - cos_i * cos_i).max(0.0);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+    let rs = (eta * cos_i - cos_t) / (eta * cos_i + cos_t).max(1e-6);
+    let rp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t).max(1e-6);
+    (0.5 * (rs * rs + rp * rp)).clamp(0.0, 1.0)
+}
+
+fn dielectric_sigma_a_cpu(mat: &GpuRtMaterial) -> [f32; 3] {
+    if (mat.flags & MAT_FLAG_EXPLICIT_ABSORPTION) != 0 {
+        return [
+            mat.subsurface_radius[0].max(0.0),
+            mat.subsurface_radius[1].max(0.0),
+            mat.subsurface_radius[2].max(0.0),
+        ];
+    }
+    if (mat.flags & MAT_FLAG_THIN_WALLED) != 0 {
+        return [0.0; 3];
+    }
+    [
+        (-mat.base_color[0].clamp(1e-3, 1.0).ln() * 4.0).max(0.0),
+        (-mat.base_color[1].clamp(1e-3, 1.0).ln() * 4.0).max(0.0),
+        (-mat.base_color[2].clamp(1e-3, 1.0).ln() * 4.0).max(0.0),
+    ]
+}
+
+fn sample_ggx_vndf_cpu(n: [f32; 3], wo: [f32; 3], alpha: f32, u1: f32, u2: f32) -> [f32; 3] {
+    let onb = build_onb_cpu(n);
+    let (t1, t2) = (onb[0], onb[1]);
+    let ve = [dot3(wo, t1), dot3(wo, t2), dot3(wo, n).max(1e-4)];
+    let vh = normalize3([alpha * ve[0], alpha * ve[1], ve[2]]);
+    let lensq = vh[0] * vh[0] + vh[1] * vh[1];
+    let vt1 = if lensq > 1e-10 {
+        let inv = 1.0 / lensq.sqrt();
+        [-vh[1] * inv, vh[0] * inv, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let vt2 = cross3(vh, vt1);
+    let r = u1.clamp(0.0, 0.999_999).sqrt();
+    let phi = 2.0 * PI * u2;
+    let p1 = r * phi.cos();
+    let mut p2 = r * phi.sin();
+    let s = 0.5 * (1.0 + vh[2]);
+    p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * p2;
+    let pz = (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
+    let nh = [
+        p1 * vt1[0] + p2 * vt2[0] + pz * vh[0],
+        p1 * vt1[1] + p2 * vt2[1] + pz * vh[1],
+        p1 * vt1[2] + p2 * vt2[2] + pz * vh[2],
+    ];
+    let ne = normalize3([alpha * nh[0], alpha * nh[1], nh[2].max(0.0)]);
+    normalize3(add3(mul3_s(t1, ne[0]), add3(mul3_s(t2, ne[1]), mul3_s(n, ne[2]))))
+}
+
+#[derive(Clone, Copy)]
+struct CpuMedEntry {
+    mat_id: u32,
+    ior: f32,
+    prio: u32,
+    sigma: [f32; 3],
+}
+
+fn med_active_cpu(stack: &[CpuMedEntry], skip_mat: Option<u32>) -> (f32, u32, [f32; 3]) {
+    let mut best_ior = 1.0_f32;
+    let mut best_prio = 0_u32;
+    let mut best_sig = [0.0_f32; 3];
+    let mut found = false;
+    for e in stack {
+        if Some(e.mat_id) == skip_mat {
+            continue;
+        }
+        if !found || e.prio >= best_prio {
+            found = true;
+            best_prio = e.prio;
+            best_ior = e.ior;
+            best_sig = e.sigma;
+        }
+    }
+    (best_ior, best_prio, best_sig)
+}
+
+fn med_push_cpu(stack: &mut Vec<CpuMedEntry>, entry: CpuMedEntry) {
+    if let Some(slot) = stack.iter_mut().find(|e| e.mat_id == entry.mat_id) {
+        *slot = entry;
+    } else if stack.len() < 4 {
+        stack.push(entry);
+    }
+}
+
+fn med_remove_cpu(stack: &mut Vec<CpuMedEntry>, mat_id: u32) {
+    if let Some(pos) = stack.iter().position(|e| e.mat_id == mat_id) {
+        stack.remove(pos);
+    }
+}
+
+fn trace_shadow_transmittance_cpu(
+    scene: &RtScene,
+    orig: [f32; 3],
+    dir: [f32; 3],
+    t_max: f32,
+    rng: &mut u32,
+    rays: &mut u64,
+) -> [f32; 3] {
+    let mut cur_orig = orig;
+    let mut rem_t = t_max;
+    let mut tr = [1.0_f32; 3];
+    let mut in_mat = INVALID_ID;
+    let mut enter_t = 0.0_f32;
+    let mut traveled = 0.0_f32;
+    for _ in 0..16 {
+        if rem_t <= EPS_HIT {
+            return tr;
+        }
+        let h = trace_occluded_raw_cpu(scene, cur_orig, dir, rem_t, rays);
+        if !h.hit {
+            return tr;
+        }
+        let tri = &scene.triangles[h.tri_idx];
+        let mid = tri.material_id;
+        let mat = &scene.materials[mid as usize];
+        traveled += h.t;
+        if mat.material_type == MAT_DIELECTRIC {
+            let gn = normalize3(cross3(tri.e1, tri.e2));
+            let fs = eval_dielectric_fresnel_cpu(dot3(dir, gn).abs(), 1.0 / mat.ior.max(1.01));
+            if (mat.flags & MAT_FLAG_THIN_WALLED) != 0 {
+                tr = mul3_c(mul3_s(tr, 1.0 - fs), mat.base_color);
+            } else if dot3(dir, gn) < 0.0 {
+                tr = mul3_s(tr, 1.0 - fs);
+                in_mat = mid;
+                enter_t = traveled;
+            } else {
+                if in_mat == mid {
+                    let seg_d = (traveled - enter_t).max(0.0);
+                    let sig = dielectric_sigma_a_cpu(mat);
+                    tr = mul3_c(
+                        tr,
+                        [
+                            (-sig[0] * seg_d).exp(),
+                            (-sig[1] * seg_d).exp(),
+                            (-sig[2] * seg_d).exp(),
+                        ],
+                    );
+                    in_mat = INVALID_ID;
+                }
+                tr = mul3_s(tr, 1.0 - fs);
+            }
+            if tr[0].max(tr[1]).max(tr[2]) < 1e-3 {
+                return [0.0; 3];
+            }
+        } else if hit_is_opaque_cpu(scene, h.tri_idx, h.u, h.v, 0.02, rng) {
+            return [0.0; 3];
+        }
+        let adv = h.t + EPS_HIT;
+        cur_orig = add3(cur_orig, mul3_s(dir, adv));
+        rem_t -= adv;
+    }
+    tr
+}
+
+#[allow(dead_code)]
 fn trace_occluded_cpu(
     scene: &RtScene,
     orig: [f32; 3],
@@ -1745,24 +1924,8 @@ fn trace_occluded_cpu(
     rng: &mut u32,
     rays: &mut u64,
 ) -> bool {
-    let mut cur_orig = orig;
-    let mut rem_t = t_max;
-    for _ in 0..16 {
-        if rem_t <= EPS_HIT {
-            return false;
-        }
-        let h = trace_occluded_raw_cpu(scene, cur_orig, dir, rem_t, rays);
-        if !h.hit {
-            return false;
-        }
-        if hit_is_opaque_cpu(scene, h.tri_idx, h.u, h.v, 0.02, rng) {
-            return true;
-        }
-        let adv = h.t + EPS_HIT;
-        cur_orig = add3(cur_orig, mul3_s(dir, adv));
-        rem_t -= adv;
-    }
-    false
+    let tr = trace_shadow_transmittance_cpu(scene, orig, dir, t_max, rng, rays);
+    tr[0].max(tr[1]).max(tr[2]) <= 0.0
 }
 
 fn build_onb_cpu(n: [f32; 3]) -> [[f32; 3]; 3] {
@@ -2068,6 +2231,54 @@ fn eval_brdf_pdf_cpu(sm: &CpuSurfaceMat, n: [f32; 3], wo: [f32; 3], wi: [f32; 3]
         return (mul3_s(f_total, sm.ao), pdf);
     }
 
+    if sm.material_type == MAT_DIELECTRIC {
+        let rough = sm.roughness.clamp(0.04, 1.0);
+        if rough <= 0.08 {
+            return ([0.0; 3], 0.0);
+        }
+        let alpha = rough * rough;
+        let ior = sm.ior.max(1.01);
+        let eta_r = 1.0 / ior;
+        if n_dot_l > 0.0 && n_dot_v > 0.0 {
+            let h = normalize3(add3(wo, wi));
+            let n_dot_h = dot3(n, h).max(0.0);
+            let v_dot_h = dot3(wo, h).max(0.0);
+            let f_term = eval_dielectric_fresnel_cpu(v_dot_h, eta_r);
+            let d_term = ggx_d_cpu(n_dot_h, alpha);
+            let g_term = ggx_g1_cpu(n_dot_v, alpha) * ggx_g1_cpu(n_dot_l, alpha);
+            let spec = (f_term * d_term * g_term) / (4.0 * n_dot_v * n_dot_l).max(1e-6);
+            let pdf_spec = (f_term * d_term * ggx_g1_cpu(n_dot_v, alpha)) / (4.0 * n_dot_v).max(1e-6);
+            return ([spec; 3], pdf_spec);
+        } else if n_dot_l < 0.0 && n_dot_v > 0.0 {
+            let eta_t = ior;
+            let h_raw = mul3_s(add3(wo, mul3_s(wi, eta_t)), -1.0);
+            let h_len2 = dot3(h_raw, h_raw);
+            if h_len2 <= 1e-10 {
+                return ([0.0; 3], 0.0);
+            }
+            let mut h = mul3_s(h_raw, 1.0 / h_len2.sqrt());
+            if dot3(n, h) < 0.0 {
+                h = mul3_s(h, -1.0);
+            }
+            let wo_dot_h = dot3(wo, h);
+            let wi_dot_h = dot3(wi, h);
+            if wo_dot_h <= 0.0 || wi_dot_h >= 0.0 {
+                return ([0.0; 3], 0.0);
+            }
+            let n_dot_h = dot3(n, h).max(0.0);
+            let f_term = eval_dielectric_fresnel_cpu(wo_dot_h, eta_r);
+            let d_term = ggx_d_cpu(n_dot_h, alpha);
+            let g_term = ggx_g1_cpu(n_dot_v, alpha) * ggx_g1_cpu(-n_dot_l, alpha);
+            let denom = wo_dot_h + eta_t * wi_dot_h;
+            let denom2 = (denom * denom).max(1e-8);
+            let jac = (eta_t * eta_t * wi_dot_h.abs()) / denom2;
+            let btdf = ((1.0 - f_term) * d_term * g_term * wo_dot_h * jac) / (n_dot_v * (-n_dot_l)).max(1e-6);
+            let pdf_t = ((1.0 - f_term) * d_term * ggx_g1_cpu(n_dot_v, alpha) * wo_dot_h * jac) / n_dot_v.max(1e-6);
+            return (mul3_s(sm.base_color, btdf), pdf_t);
+        }
+        return ([0.0; 3], 0.0);
+    }
+
     if sm.material_type == MAT_CLOTH && n_dot_l < 0.0 && sm.transmission > 0.0 && n_dot_v > 0.0 {
         let back_cos = -n_dot_l;
         return (
@@ -2253,8 +2464,9 @@ fn sample_direct_cpu(
     rays: &mut u64,
 ) -> [f32; 3] {
     let mut direct = [0.0_f32; 3];
-    let allow_back =
-        sm.material_type == MAT_HAIR || (sm.material_type == MAT_CLOTH && sm.transmission > 0.0);
+    let allow_back = sm.material_type == MAT_HAIR
+        || (sm.material_type == MAT_CLOTH && sm.transmission > 0.0)
+        || (sm.material_type == MAT_DIELECTRIC && sm.roughness > 0.08);
     let num_lights = scene.lights.len();
 
     if num_lights > 0 {
@@ -2281,9 +2493,10 @@ fn sample_direct_cpu(
                 if pdf_light > 1e-8 && pdf_bsdf > 1e-8 {
                     let s_sign = if cos_raw >= 0.0 { 1.0 } else { -1.0 };
                     let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT * s_sign));
-                    if !trace_occluded_cpu(scene, shadow_orig, wi, dist - 2.0 * EPS_HIT, rng, rays) {
+                    let shadow_tr = trace_shadow_transmittance_cpu(scene, shadow_orig, wi, dist - 2.0 * EPS_HIT, rng, rays);
+                    if shadow_tr[0].max(shadow_tr[1]).max(shadow_tr[2]) > 0.0 {
                         let w_mis = power_heuristic_cpu(pdf_light, pdf_bsdf);
-                        let contrib = mul3_s(mul3_c(brdf, light.emission), cos_surf * w_mis / pdf_light);
+                        let contrib = mul3_s(mul3_c(mul3_c(brdf, shadow_tr), light.emission), cos_surf * w_mis / pdf_light);
                         direct = add3(direct, contrib);
                     }
                 }
@@ -2307,9 +2520,10 @@ fn sample_direct_cpu(
             if pdf_bsdf > 1e-8 {
                 let s_sign = if cos_raw >= 0.0 { 1.0 } else { -1.0 };
                 let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT * s_sign));
-                if !trace_occluded_cpu(scene, shadow_orig, wi, T_MAX_INF, rng, rays) {
+                let shadow_tr = trace_shadow_transmittance_cpu(scene, shadow_orig, wi, T_MAX_INF, rng, rays);
+                if shadow_tr[0].max(shadow_tr[1]).max(shadow_tr[2]) > 0.0 {
                     let w_mis = power_heuristic_cpu(pdf_sun, pdf_bsdf);
-                    let contrib = mul3_s(mul3_c(brdf, env.sun_radiance), cos_surf * w_mis / pdf_sun);
+                    let contrib = mul3_s(mul3_c(mul3_c(brdf, shadow_tr), env.sun_radiance), cos_surf * w_mis / pdf_sun);
                     direct = add3(direct, contrib);
                 }
             }
@@ -2326,10 +2540,11 @@ fn sample_direct_cpu(
                 if pdf_bsdf > 1e-8 {
                     let s_sign = if cos_raw >= 0.0 { 1.0 } else { -1.0 };
                     let shadow_orig = add3(hit_pos, mul3_s(n, EPS_HIT * s_sign));
-                    if !trace_occluded_cpu(scene, shadow_orig, wi, T_MAX_INF, rng, rays) {
+                    let shadow_tr = trace_shadow_transmittance_cpu(scene, shadow_orig, wi, T_MAX_INF, rng, rays);
+                    if shadow_tr[0].max(shadow_tr[1]).max(shadow_tr[2]) > 0.0 {
                         let env_rad = eval_env_cpu(env, Some(h), wi, false);
                         let w_mis = power_heuristic_cpu(pdf_env, pdf_bsdf);
-                        let contrib = mul3_s(mul3_c(brdf, env_rad), cos_surf * w_mis / pdf_env);
+                        let contrib = mul3_s(mul3_c(mul3_c(brdf, shadow_tr), env_rad), cos_surf * w_mis / pdf_env);
                         direct = add3(direct, contrib);
                     }
                 }
@@ -2448,7 +2663,15 @@ pub fn cpu_trace_scene_with_options(
                 let mut cone_angle = (2.0 * half_h) / (h as f32).max(1.0);
                 let mut cone_dist = 0.0_f32;
 
-                for bounce in 0..params.max_bounces {
+                let mut med_stack: Vec<CpuMedEntry> = Vec::with_capacity(4);
+                let mut bounce = 0_u32;
+                let mut diel_bounces = 0_u32;
+                let max_diel_bounces = 12_u32;
+
+                for _path_step in 0..(params.max_bounces + max_diel_bounces) {
+                    if bounce >= params.max_bounces {
+                        break;
+                    }
                     let est_r = ((cone_dist + 1.0) * cone_angle).max(1e-4);
                     let hit = trace_closest_cpu(scene, ray_orig, ray_dir, est_r, &mut rng, &mut total_rays);
                     if !hit.hit {
@@ -2470,11 +2693,24 @@ pub fn cpu_trace_scene_with_options(
                             };
                             rad = add3(rad, mul3_c(throughput, add3(sky, sun)));
                         }
-                        if bounce == 0 && options.output_aovs {
+                        if bounce == 0 && diel_bounces == 0 && options.output_aovs {
                             let env_c = eval_env_cpu(env, hdri, ray_dir, true);
                             sum_alb = add3(sum_alb, [env_c[0].clamp(0.0, 1.0), env_c[1].clamp(0.0, 1.0), env_c[2].clamp(0.0, 1.0)]);
                         }
                         break;
+                    }
+
+                    if !med_stack.is_empty() {
+                        let (_, _, cur_sig) = med_active_cpu(&med_stack, None);
+                        let t_clamp = hit.t.min(1e4);
+                        throughput = mul3_c(
+                            throughput,
+                            [
+                                (-cur_sig[0] * t_clamp).exp(),
+                                (-cur_sig[1] * t_clamp).exp(),
+                                (-cur_sig[2] * t_clamp).exp(),
+                            ],
+                        );
                     }
 
                     cone_dist += hit.t;
@@ -2500,7 +2736,7 @@ pub fn cpu_trace_scene_with_options(
                     );
                     cone_angle = cone_angle.max(sm.roughness * 0.25);
 
-                    if bounce == 0 && options.output_aovs {
+                    if bounce == 0 && diel_bounces == 0 && options.output_aovs {
                         let a = if mat.material_type == MAT_EMISSIVE {
                             [sm.emission[0].clamp(0.0, 1.0), sm.emission[1].clamp(0.0, 1.0), sm.emission[2].clamp(0.0, 1.0)]
                         } else {
@@ -2546,6 +2782,7 @@ pub fn cpu_trace_scene_with_options(
                         ray_dir = wi;
                         prev_was_delta = false;
                         prev_bsdf_pdf = pdf;
+                        bounce += 1;
                     } else if mat.material_type == MAT_METALLIC_ROUGHNESS {
                         let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
                         rad = add3(rad, mul3_c(throughput, d));
@@ -2572,25 +2809,122 @@ pub fn cpu_trace_scene_with_options(
                         ray_dir = wi;
                         prev_was_delta = false;
                         prev_bsdf_pdf = pdf;
+                        bounce += 1;
                     } else if mat.material_type == MAT_DIELECTRIC {
-                        let n_eff = if front_face { interp_n } else { mul3_s(interp_n, -1.0) };
-                        let ior = sm.ior.max(1.01);
-                        let eta = if front_face { 1.0 / ior } else { ior };
-                        let cos_t = dot3(wo, n_eff).min(1.0);
-                        let sin2_t = eta * eta * (1.0 - cos_t * cos_t).max(0.0);
-                        let r0_s = (1.0 - eta) / (1.0 + eta);
-                        let r0 = r0_s * r0_s;
-                        let fresnel = r0 + (1.0 - r0) * (1.0 - cos_t).max(0.0).powi(5);
-                        if sin2_t > 1.0 || rand_f32_cpu(&mut rng) < fresnel {
-                            ray_dir = normalize3(reflect3(ray_dir, n_eff));
-                            ray_orig = add3(hit_pos, mul3_s(n_eff, EPS_HIT));
-                        } else {
-                            ray_dir = normalize3(refract3(ray_dir, n_eff, eta));
-                            ray_orig = add3(hit_pos, mul3_s(n_eff, -EPS_HIT));
+                        let mut n_eff = if front_face { interp_n } else { mul3_s(interp_n, -1.0) };
+                        if dot3(wo, n_eff) <= 1e-4 {
+                            n_eff = if front_face { geom_n } else { mul3_s(geom_n, -1.0) };
                         }
-                        throughput = mul3_c(throughput, sm.base_color);
-                        prev_was_delta = true;
-                        prev_bsdf_pdf = 1.0;
+                        if dot3(wo, n_eff) <= 1e-4 {
+                            n_eff = normalize3(add3(n_eff, mul3_s(wo, 1e-3 - dot3(wo, n_eff))));
+                        }
+                        let mat_ior = sm.ior.max(1.01);
+                        let is_thin = (mat.flags & MAT_FLAG_THIN_WALLED) != 0;
+                        let mat_prio = (mat.flags & MAT_FLAG_DIELECTRIC_PRIO_MASK) >> MAT_FLAG_DIELECTRIC_PRIO_SHIFT;
+                        let mat_sigma = dielectric_sigma_a_cpu(mat);
+
+                        let mut skip_interface = false;
+                        let mut eta = 1.0_f32;
+                        if is_thin {
+                            eta = 1.0 / mat_ior;
+                        } else if front_face {
+                            let (cur_ior, cur_prio, _) = med_active_cpu(&med_stack, None);
+                            if !med_stack.is_empty() && mat_prio < cur_prio {
+                                med_push_cpu(&mut med_stack, CpuMedEntry { mat_id: tri.material_id, ior: mat_ior, prio: mat_prio, sigma: mat_sigma });
+                                skip_interface = true;
+                            } else {
+                                eta = cur_ior / mat_ior;
+                            }
+                        } else if let Some(slot) = med_stack.iter().find(|e| e.mat_id == tri.material_id).copied() {
+                            let (cur_ior, cur_prio, _) = med_active_cpu(&med_stack, None);
+                            if slot.prio < cur_prio {
+                                med_remove_cpu(&mut med_stack, tri.material_id);
+                                skip_interface = true;
+                            } else {
+                                let (next_ior, _, _) = med_active_cpu(&med_stack, Some(tri.material_id));
+                                eta = cur_ior / next_ior;
+                            }
+                        } else if med_stack.is_empty() {
+                            eta = mat_ior;
+                        } else {
+                            skip_interface = true;
+                        }
+
+                        if skip_interface {
+                            ray_orig = add3(hit_pos, mul3_s(ray_dir, EPS_HIT));
+                        } else if is_thin {
+                            let cos_i = dot3(wo, n_eff).clamp(0.0, 1.0);
+                            let f_val = eval_dielectric_fresnel_cpu(cos_i, eta);
+                            if rand_f32_cpu(&mut rng) < f_val {
+                                ray_dir = normalize3(reflect3(mul3_s(wo, -1.0), n_eff));
+                                ray_orig = add3(hit_pos, mul3_s(n_eff, EPS_HIT));
+                            } else {
+                                ray_orig = add3(hit_pos, mul3_s(n_eff, -EPS_HIT));
+                                throughput = mul3_c(throughput, sm.base_color);
+                            }
+                            prev_was_delta = true;
+                            prev_bsdf_pdf = 1.0;
+                        } else if sm.roughness <= 0.025 {
+                            let cos_i = dot3(wo, n_eff).clamp(0.0, 1.0);
+                            let sin2_t = eta * eta * (1.0 - cos_i * cos_i).max(0.0);
+                            let f_val = eval_dielectric_fresnel_cpu(cos_i, eta);
+                            let r_f = rand_f32_cpu(&mut rng);
+                            if sin2_t >= 1.0 || r_f < f_val {
+                                ray_dir = normalize3(reflect3(mul3_s(wo, -1.0), n_eff));
+                                ray_orig = add3(hit_pos, mul3_s(n_eff, EPS_HIT));
+                            } else {
+                                let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+                                ray_dir = normalize3(add3(mul3_s(wo, -eta), mul3_s(n_eff, eta * cos_i - cos_t)));
+                                ray_orig = add3(hit_pos, mul3_s(n_eff, -EPS_HIT));
+                                if front_face {
+                                    med_push_cpu(&mut med_stack, CpuMedEntry { mat_id: tri.material_id, ior: mat_ior, prio: mat_prio, sigma: mat_sigma });
+                                } else {
+                                    med_remove_cpu(&mut med_stack, tri.material_id);
+                                }
+                            }
+                            prev_was_delta = true;
+                            prev_bsdf_pdf = 1.0;
+                        } else {
+                            if sm.roughness > 0.08 {
+                                let d = sample_direct_cpu(scene, env, hdri, hit_pos, n_eff, wo, &sm, &mut rng, &mut total_rays);
+                                rad = add3(rad, mul3_c(throughput, d));
+                            }
+                            let rough = sm.roughness.clamp(0.025, 1.0);
+                            let alpha = rough * rough;
+                            let m = sample_ggx_vndf_cpu(n_eff, wo, alpha, rand_f32_cpu(&mut rng), rand_f32_cpu(&mut rng));
+                            let wo_dot_m = dot3(wo, m).clamp(0.0, 1.0);
+                            let sin2_t = eta * eta * (1.0 - wo_dot_m * wo_dot_m).max(0.0);
+                            let f_val = eval_dielectric_fresnel_cpu(wo_dot_m, eta);
+                            let r_f = rand_f32_cpu(&mut rng);
+                            if sin2_t >= 1.0 || r_f < f_val {
+                                let wi = normalize3(reflect3(mul3_s(wo, -1.0), m));
+                                let n_dot_l = dot3(n_eff, wi);
+                                if n_dot_l <= 0.0 { break; }
+                                throughput = mul3_s(throughput, ggx_g1_cpu(n_dot_l, alpha).min(1.0));
+                                ray_dir = wi;
+                                ray_orig = add3(hit_pos, mul3_s(n_eff, EPS_HIT));
+                            } else {
+                                let cos_t = (1.0 - sin2_t).max(0.0).sqrt();
+                                let wi = normalize3(add3(mul3_s(wo, -eta), mul3_s(m, eta * wo_dot_m - cos_t)));
+                                let n_dot_l = -dot3(n_eff, wi);
+                                if n_dot_l <= 0.0 { break; }
+                                throughput = mul3_s(throughput, ggx_g1_cpu(n_dot_l, alpha).min(1.0));
+                                ray_dir = wi;
+                                ray_orig = add3(hit_pos, mul3_s(n_eff, -EPS_HIT));
+                                if front_face {
+                                    med_push_cpu(&mut med_stack, CpuMedEntry { mat_id: tri.material_id, ior: mat_ior, prio: mat_prio, sigma: mat_sigma });
+                                } else {
+                                    med_remove_cpu(&mut med_stack, tri.material_id);
+                                }
+                            }
+                            prev_was_delta = sm.roughness <= 0.08;
+                            prev_bsdf_pdf = 1.0;
+                        }
+                        if diel_bounces < max_diel_bounces {
+                            diel_bounces += 1;
+                        } else {
+                            bounce += 1;
+                        }
                     } else if mat.material_type == MAT_SKIN {
                         let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
                         rad = add3(rad, mul3_c(throughput, d));
@@ -2612,6 +2946,7 @@ pub fn cpu_trace_scene_with_options(
                         ray_dir = wi;
                         prev_was_delta = false;
                         prev_bsdf_pdf = pdf;
+                        bounce += 1;
                     } else if mat.material_type == MAT_EYE {
                         let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
                         rad = add3(rad, mul3_c(throughput, d));
@@ -2631,6 +2966,7 @@ pub fn cpu_trace_scene_with_options(
                         ray_dir = wi;
                         prev_was_delta = false;
                         prev_bsdf_pdf = pdf;
+                        bounce += 1;
                     } else if mat.material_type == MAT_HAIR {
                         let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
                         rad = add3(rad, mul3_c(throughput, d));
@@ -2645,6 +2981,7 @@ pub fn cpu_trace_scene_with_options(
                         ray_dir = wi;
                         prev_was_delta = false;
                         prev_bsdf_pdf = pdf;
+                        bounce += 1;
                     } else if mat.material_type == MAT_CLOTH {
                         let d = sample_direct_cpu(scene, env, hdri, hit_pos, n, wo, &sm, &mut rng, &mut total_rays);
                         rad = add3(rad, mul3_c(throughput, d));
@@ -2678,9 +3015,10 @@ pub fn cpu_trace_scene_with_options(
                             prev_was_delta = false;
                             prev_bsdf_pdf = pdf;
                         }
+                        bounce += 1;
                     }
 
-                    if bounce >= 2 {
+                    if bounce >= 2 && mat.material_type != MAT_DIELECTRIC {
                         let p_survive = throughput[0]
                             .max(throughput[1])
                             .max(throughput[2])
@@ -2708,18 +3046,20 @@ pub fn cpu_trace_scene_with_options(
                 }
             }
 
-            let disp = match (params.tone_map, lut) {
-                (RtToneMapMode::Lut3D, Some(l)) => {
-                    let c = l.sample_trilinear(mean);
-                    if l.is_display_srgb { c } else { linear_to_srgb_cpu(c) }
-                }
-                (RtToneMapMode::AcesFilmic, _) => linear_to_srgb_cpu(aces_filmic_cpu(mean)),
-                _ => linear_to_srgb_cpu(mean),
-            };
-            display_rgba8.push((disp[0].clamp(0.0, 1.0) * 255.0).round() as u8);
-            display_rgba8.push((disp[1].clamp(0.0, 1.0) * 255.0).round() as u8);
-            display_rgba8.push((disp[2].clamp(0.0, 1.0) * 255.0).round() as u8);
-            display_rgba8.push(255);
+            if options.readback_display {
+                let disp = match (params.tone_map, lut) {
+                    (RtToneMapMode::Lut3D, Some(l)) => {
+                        let c = l.sample_trilinear(mean);
+                        if l.is_display_srgb { c } else { linear_to_srgb_cpu(c) }
+                    }
+                    (RtToneMapMode::AcesFilmic, _) => linear_to_srgb_cpu(aces_filmic_cpu(mean)),
+                    _ => linear_to_srgb_cpu(mean),
+                };
+                display_rgba8.push((disp[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+                display_rgba8.push((disp[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+                display_rgba8.push((disp[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+                display_rgba8.push(255);
+            }
         }
     }
 

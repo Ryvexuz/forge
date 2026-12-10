@@ -5,12 +5,14 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpu::compute_rt::{
     AccelBuildStats, GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuPathTracer, GpuRtMaterial,
     GpuRtTriangle, GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID,
-    MAT_EMISSIVE, MAT_FLAG_DOUBLE_SIDED, RayQueryService, RayTracingBackend, RtCamera,
+    MAT_EMISSIVE, MAT_FLAG_ALPHA_STOCHASTIC, MAT_FLAG_DOUBLE_SIDED,
+    MAT_FLAG_OPACITY_FROM_ALPHA, RayQueryService, RayTracingBackend, RtCamera,
     RtEnvironment, RtInstance, RtRenderOptions, RtRenderParams, RtScene, RtToneMapMode,
     TRI_FLAG_DOUBLE_SIDED, cpu_trace_scene_with_options,
 };
@@ -24,6 +26,7 @@ use mediaio::jpeg::decode_jpeg;
 use mediaio::limits::DecodeLimits;
 use mediaio::png::decode_png;
 use scene::character::{CharacterBundle, MaterialKind, MaterialSpec, TextureAsset};
+use scene::gltf::{GlbAlphaMode, GlbDocument, GlbMaterial, import_glb};
 use scene::openusd_bridge::{UsdLoadOptions, UsdMesh, UsdTextureRef};
 use scene::usd_backend::{
     UsdBackendKind, UsdBackendSelector, UsdLightKind, UsdMaterialSpec, UsdRenderScene,
@@ -197,7 +200,7 @@ impl Default for RtJobParams {
             width: 1280,
             height: 720,
             spp: 16,
-            max_bounces: 5,
+            max_bounces: 10,
             seed: 1,
             exposure_scale: 1.0,
             backend: RenderBackend::Gpu,
@@ -416,6 +419,30 @@ fn usd_to_bsw_instance_xform(m: &[[f64; 4]; 4], up_axis_z: bool, scene_scale: f6
     }
 }
 
+/// Lookdev framing presets for artist-authored `.glb` / `.vrm` character ingestion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CharacterLookdevFraming {
+    #[default]
+    HeadShoulders,
+    FaceCrop,
+    FullBody,
+}
+
+impl CharacterLookdevFraming {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "head" | "head-shoulders" | "bust" => Ok(Self::HeadShoulders),
+            "face" | "face-crop" | "eyes" => Ok(Self::FaceCrop),
+            "body" | "full" | "full-body" => Ok(Self::FullBody),
+            other => Err(format!(
+                "unknown --framing `{other}` (expected head|face|body)"
+            )),
+        }
+    }
+}
+
+static KHRONOS_LUT65_CACHE: OnceLock<GpuLut3D> = OnceLock::new();
+
 impl PreparedRtScene {
     /// Loads a `.usd`, `.usda`, `.usdc`, or `.usdz` stage via [`UsdBackendSelector`]
     /// (preferring provisioned `PixarNative`, falling back cleanly to `PureRust`).
@@ -543,6 +570,7 @@ impl PreparedRtScene {
 
         let has_shared_prototypes = rep_counts.values().any(|&c| c >= 2);
         let mut proto_id_by_rep: HashMap<usize, u32> = HashMap::new();
+        let mut proto_scratch = RtScene::new();
         let mut static_world_tris: Vec<GpuRtTriangle> = Vec::new();
         let mut world_pts_scratch: Vec<[f32; 3]> = Vec::new();
         let mut world_nrms_scratch: Vec<[f32; 3]> = Vec::new();
@@ -612,7 +640,7 @@ impl PreparedRtScene {
                     let has_corner_uvs =
                         rep_mesh.triangle_corner_uvs.len() == rep_mesh.triangle_indices.len();
                     let s = scene_scale as f32;
-                    let mut tmp = RtScene::new();
+                    proto_scratch.triangles.clear();
                     let tri_count = rep_mesh.triangle_indices.len() / 3;
                     for ti in 0..tri_count {
                         let base = ti * 3;
@@ -676,12 +704,12 @@ impl PreparedRtScene {
                             let uv0 = rep_mesh.triangle_corner_uvs[base];
                             let uv1 = rep_mesh.triangle_corner_uvs[c1];
                             let uv2 = rep_mesh.triangle_corner_uvs[c2];
-                            tmp.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
+                            proto_scratch.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
                         } else {
-                            tmp.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
+                            proto_scratch.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
                         }
                     }
-                    let pid = rt_scene.add_prototype(&tmp.triangles);
+                    let pid = rt_scene.add_prototype(&proto_scratch.triangles);
                     proto_id_by_rep.insert(rep, pid);
                     pid
                 };
@@ -710,7 +738,7 @@ impl PreparedRtScene {
                 }
             }
 
-            let mut tmp_static = RtScene::new();
+            proto_scratch.triangles.clear();
             let tri_count = mesh.triangle_indices.len() / 3;
             for ti in 0..tri_count {
                 let base = ti * 3;
@@ -762,15 +790,15 @@ impl PreparedRtScene {
                     let uv0 = mesh.triangle_corner_uvs[base];
                     let uv1 = mesh.triangle_corner_uvs[c1];
                     let uv2 = mesh.triangle_corner_uvs[c2];
-                    tmp_static.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
+                    proto_scratch.add_triangle_with_uvs(p0, p1, p2, n0, n1, n2, uv0, uv1, uv2, mat_id);
                 } else {
-                    tmp_static.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
+                    proto_scratch.add_triangle_with_normals(p0, p1, p2, n0, n1, n2, mat_id);
                 }
             }
             if has_shared_prototypes {
-                static_world_tris.extend(tmp_static.triangles);
+                static_world_tris.extend(proto_scratch.triangles.iter().copied());
             } else {
-                rt_scene.triangles.extend(tmp_static.triangles);
+                rt_scene.triangles.extend(proto_scratch.triangles.iter().copied());
             }
         }
 
@@ -1342,6 +1370,499 @@ impl PreparedRtScene {
         })
     }
 
+    /// Loads an artist-authored `.glb` / `.vrm` character asset (with optional external PBR map
+    /// directory such as `Map-COL.jpg`, `Map-SPEC.jpg`, `Infinite-Level_02_Tangent_SmoothUV.jpg`)
+    /// into [`PreparedRtScene`] with calibrated 3-point softbox studio cyclorama lighting.
+    pub fn load_glb_character(
+        glb_path: &Path,
+        tex_dir: Option<&Path>,
+        framing: CharacterLookdevFraming,
+    ) -> Result<Self, String> {
+        let t_load = std::time::Instant::now();
+        let bytes = fs::read(glb_path)
+            .map_err(|e| format!("failed to read `{}`: {e}", glb_path.display()))?;
+        let doc = import_glb(&bytes)
+            .map_err(|e| format!("failed to parse GLB/VRM `{}`: {e}", glb_path.display()))?;
+        let usd_load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+
+        let t_prep = std::time::Instant::now();
+        Self::from_glb_document(&doc, glb_path, tex_dir, framing, usd_load_ms, t_prep)
+    }
+
+    fn from_glb_document(
+        doc: &GlbDocument,
+        glb_path: &Path,
+        tex_dir: Option<&Path>,
+        framing: CharacterLookdevFraming,
+        usd_load_ms: f64,
+        t_prep: std::time::Instant,
+    ) -> Result<Self, String> {
+        let is_vrm = doc.vrm.is_some();
+
+        // Collect all drawable (node_world_matrix, mesh_idx) pairs (or unreferenced fallback).
+        let mut instances: Vec<([[f64; 4]; 4], usize)> = Vec::new();
+        for node in &doc.nodes {
+            if let Some(mi) = node.mesh
+                && mi < doc.meshes.len()
+            {
+                instances.push((node.world_matrix, mi));
+            }
+        }
+        if instances.is_empty() {
+            let id = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            for mi in 0..doc.meshes.len() {
+                instances.push((id, mi));
+            }
+        }
+
+        // Scan raw bounds so multi-meter bust exports (e.g. LeePerrySmith ~8 units tall)
+        // normalize cleanly to physical human meter scale for accurate Burley SSS radii.
+        let mut raw_min = [f32::INFINITY; 3];
+        let mut raw_max = [f32::NEG_INFINITY; 3];
+        for (wm, mi) in &instances {
+            for prim in &doc.meshes[*mi].primitives {
+                for &p in &prim.positions {
+                    let wp = xform_point(wm, p);
+                    for c in 0..3 {
+                        let f = wp[c] as f32;
+                        if f.is_finite() {
+                            raw_min[c] = raw_min[c].min(f);
+                            raw_max[c] = raw_max[c].max(f);
+                        }
+                    }
+                }
+            }
+        }
+        let raw_h = if raw_min[1].is_finite() {
+            (raw_max[1] - raw_min[1]).max(0.05)
+        } else {
+            1.0
+        };
+        let scale = if !is_vrm && raw_h > 2.6 {
+            0.48 / f64::from(raw_h)
+        } else {
+            1.0
+        };
+        let shift_x = if !is_vrm {
+            -0.5 * f64::from(raw_min[0] + raw_max[0]) * scale
+        } else {
+            0.0
+        };
+        let shift_y = if !is_vrm {
+            -f64::from(raw_min[1]) * scale
+        } else {
+            0.0
+        };
+        let shift_z = if !is_vrm {
+            -0.5 * f64::from(raw_min[2] + raw_max[2]) * scale
+        } else {
+            0.0
+        };
+        let to_world_pt = |wm: &[[f64; 4]; 4], p: [f32; 3]| -> [f32; 3] {
+            let wp = xform_point(wm, p);
+            [
+                (wp[0] * scale + shift_x) as f32,
+                (wp[1] * scale + shift_y) as f32,
+                (wp[2] * scale + shift_z) as f32,
+            ]
+        };
+
+        let many_images = doc.images.len() > 12;
+        let mut rt_scene = RtScene::new();
+        let mut img_tex_cache: HashMap<(usize, bool), u32> = HashMap::new();
+        let mut get_glb_tex = |rt: &mut RtScene, tex_idx: usize, is_srgb: bool| -> Option<u32> {
+            let img_idx = (*doc.textures.get(tex_idx)?)?;
+            if let Some(&tid) = img_tex_cache.get(&(img_idx, is_srgb)) {
+                return Some(tid);
+            }
+            let img_entry = doc.images.get(img_idx)?;
+            if img_entry.data.is_empty() {
+                return None;
+            }
+            let max_dim = if many_images {
+                if is_srgb { 384 } else { 256 }
+            } else {
+                1024
+            };
+            let tid = upload_encoded_image_to_rt(
+                rt,
+                &img_entry.data,
+                img_entry.mime_type.as_deref(),
+                is_srgb,
+                max_dim,
+            )?;
+            img_tex_cache.insert((img_idx, is_srgb), tid);
+            Some(tid)
+        };
+
+        // Optional external PBR maps (e.g. LeePerrySmith Map-COL / SPEC / Tangent_SmoothUV)
+        let tex_root = tex_dir.or_else(|| glb_path.parent());
+        let ext_albedo = tex_root.and_then(|d| {
+            find_first_existing(d, &["Map-COL.jpg", "Map-COL.png", "albedo.jpg", "albedo.png"])
+                .and_then(|p| fs::read(&p).ok())
+                .and_then(|b| upload_encoded_image_to_rt(&mut rt_scene, &b, None, true, 1024))
+        });
+        let ext_normal = tex_root.and_then(|d| {
+            find_first_existing(
+                d,
+                &[
+                    "Infinite-Level_02_Tangent_SmoothUV.jpg",
+                    "Infinite-Level_02_Tangent_SmoothUV.png",
+                    "normal.jpg",
+                    "normal.png",
+                ],
+            )
+            .and_then(|p| fs::read(&p).ok())
+            .and_then(|b| upload_encoded_image_to_rt(&mut rt_scene, &b, None, false, 1024))
+        });
+        let ext_roughness = tex_root.and_then(|d| {
+            find_first_existing(d, &["Map-SPEC.jpg", "Map-SPEC.png", "roughness.jpg", "roughness.png"])
+                .and_then(|p| fs::read(&p).ok())
+                .and_then(|b| upload_spec_as_roughness_to_rt(&mut rt_scene, &b, 1024))
+        });
+
+        let mut gpu_mats: Vec<u32> = Vec::with_capacity(doc.materials.len().max(1));
+        for mat in &doc.materials {
+            let gpu_mat = convert_glb_material(
+                mat,
+                &mut rt_scene,
+                &mut get_glb_tex,
+                ext_albedo,
+                ext_normal,
+                ext_roughness,
+            );
+            gpu_mats.push(rt_scene.add_material(gpu_mat));
+        }
+        if gpu_mats.is_empty() {
+            let mut m = GpuRtMaterial::skin([0.85, 0.68, 0.58], 0.42, 0.72, [0.95, 0.34, 0.18]);
+            if let Some(tid) = ext_albedo {
+                m = m.with_albedo_tex(tid);
+                m.base_color = [1.0, 1.0, 1.0];
+            }
+            if let Some(nid) = ext_normal {
+                m = m.with_normal_tex(nid, 0.65);
+            }
+            if let Some(rid) = ext_roughness {
+                m = m.with_roughness_tex(rid);
+            }
+            gpu_mats.push(rt_scene.add_material(m));
+        }
+
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        let mut face_min = [f32::INFINITY; 3];
+        let mut face_max = [f32::NEG_INFINITY; 3];
+
+        for (wm, mi) in &instances {
+            let mesh = &doc.meshes[*mi];
+            let is_face_mesh = mesh
+                .name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().contains("face"));
+            let det3 = mat3_det(wm);
+            let flip_winding = det3 < 0.0;
+            let norm_m = mat3_cofactor_transpose(wm);
+
+            for prim in &mesh.primitives {
+                if prim.positions.is_empty() || prim.indices.len() < 3 {
+                    continue;
+                }
+                let mat_id = prim
+                    .material
+                    .and_then(|id| gpu_mats.get(id).copied())
+                    .unwrap_or(gpu_mats[0]);
+                let double_sided = doc
+                    .materials
+                    .get(prim.material.unwrap_or(0))
+                    .is_some_and(|m| m.double_sided);
+                let tri_flags = if double_sided { TRI_FLAG_DOUBLE_SIDED } else { 0 };
+
+                let wpts: Vec<[f32; 3]> = prim
+                    .positions
+                    .iter()
+                    .map(|&p| to_world_pt(wm, p))
+                    .collect();
+                let wnrms: Vec<[f32; 3]> = if prim.normals.len() == wpts.len() {
+                    prim.normals
+                        .iter()
+                        .map(|&n| {
+                            let d = xform_dir(&norm_m, n);
+                            let v = if flip_winding {
+                                [-d[0] as f32, -d[1] as f32, -d[2] as f32]
+                            } else {
+                                [d[0] as f32, d[1] as f32, d[2] as f32]
+                            };
+                            normalize_or(v, [0.0, 1.0, 0.0])
+                        })
+                        .collect()
+                } else {
+                    vec![[0.0, 1.0, 0.0]; wpts.len()]
+                };
+                let has_uvs = prim.texcoords.len() == wpts.len();
+                // External Three.js/OBJ-convention JPG maps (e.g. LeePerrySmith Map-COL.jpg)
+                // pair with bottom-up V (crown near v~1, neck near v~0); flip to glTF top-down V.
+                let flip_v_external = has_uvs
+                    && ext_albedo.is_some()
+                    && !is_vrm
+                    && {
+                        let mut top_i = 0_usize;
+                        let mut bot_i = 0_usize;
+                        for (vi, p) in wpts.iter().enumerate() {
+                            if p[1] > wpts[top_i][1] {
+                                top_i = vi;
+                            }
+                            if p[1] < wpts[bot_i][1] {
+                                bot_i = vi;
+                            }
+                        }
+                        prim.texcoords[top_i][1] > 0.65 && prim.texcoords[bot_i][1] < 0.35
+                    };
+                let effective_uvs: Vec<[f32; 2]> = if flip_v_external {
+                    prim.texcoords.iter().map(|&[u, v]| [u, 1.0 - v]).collect()
+                } else {
+                    prim.texcoords.clone()
+                };
+                let has_tangents = prim.tangents.len() == wpts.len();
+                let computed_tangents = if !has_tangents && has_uvs {
+                    Some(compute_smooth_vertex_tangents(
+                        &wpts,
+                        &wnrms,
+                        &effective_uvs,
+                        &prim.indices,
+                        flip_winding,
+                    ))
+                } else {
+                    None
+                };
+
+                for tri in prim.indices.chunks_exact(3) {
+                    let (i0, i1, i2) = if flip_winding {
+                        (tri[0] as usize, tri[2] as usize, tri[1] as usize)
+                    } else {
+                        (tri[0] as usize, tri[1] as usize, tri[2] as usize)
+                    };
+                    if i0 >= wpts.len() || i1 >= wpts.len() || i2 >= wpts.len() {
+                        continue;
+                    }
+                    let (p0, p1, p2) = (wpts[i0], wpts[i1], wpts[i2]);
+                    if !all_finite3(p0) || !all_finite3(p1) || !all_finite3(p2) {
+                        continue;
+                    }
+                    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                    let area_v = cross_f32(e1, e2);
+                    if dot_f32(area_v, area_v) <= 1e-18 {
+                        continue;
+                    }
+                    let fn_ = normalize_f32(area_v);
+                    let n0 = normalize_or(wnrms[i0], fn_);
+                    let n1 = normalize_or(wnrms[i1], fn_);
+                    let n2 = normalize_or(wnrms[i2], fn_);
+                    let uv0 = if has_uvs { effective_uvs[i0] } else { [0.0, 0.0] };
+                    let uv1 = if has_uvs { effective_uvs[i1] } else { [1.0, 0.0] };
+                    let uv2 = if has_uvs { effective_uvs[i2] } else { [0.0, 1.0] };
+                    let (t0, t1, t2, t_sign) = if has_tangents {
+                        let d0 = xform_dir(&mat3_from_4x4(wm), [prim.tangents[i0][0], prim.tangents[i0][1], prim.tangents[i0][2]]);
+                        let d1 = xform_dir(&mat3_from_4x4(wm), [prim.tangents[i1][0], prim.tangents[i1][1], prim.tangents[i1][2]]);
+                        let d2 = xform_dir(&mat3_from_4x4(wm), [prim.tangents[i2][0], prim.tangents[i2][1], prim.tangents[i2][2]]);
+                        (
+                            normalize_or([d0[0] as f32, d0[1] as f32, d0[2] as f32], [1.0, 0.0, 0.0]),
+                            normalize_or([d1[0] as f32, d1[1] as f32, d1[2] as f32], [1.0, 0.0, 0.0]),
+                            normalize_or([d2[0] as f32, d2[1] as f32, d2[2] as f32], [1.0, 0.0, 0.0]),
+                            prim.tangents[i0][3],
+                        )
+                    } else if let Some(ref ct) = computed_tangents {
+                        (
+                            [ct[i0][0], ct[i0][1], ct[i0][2]],
+                            [ct[i1][0], ct[i1][1], ct[i1][2]],
+                            [ct[i2][0], ct[i2][1], ct[i2][2]],
+                            ct[i0][3],
+                        )
+                    } else {
+                        ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0)
+                    };
+                    rt_scene.add_triangle_full(
+                        p0, p1, p2, n0, n1, n2, t0, t1, t2, t_sign, uv0, uv1, uv2, tri_flags, mat_id,
+                    );
+                    for p in [p0, p1, p2] {
+                        for c in 0..3 {
+                            bmin[c] = bmin[c].min(p[c]);
+                            bmax[c] = bmax[c].max(p[c]);
+                            if is_face_mesh {
+                                face_min[c] = face_min[c].min(p[c]);
+                                face_max[c] = face_max[c].max(p[c]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if rt_scene.logical_triangle_count() == 0 {
+            return Err("GLB/VRM stage produced zero valid triangles".into());
+        }
+
+        // Locate head/eye anchor using VRM humanoid bones or face mesh bounds.
+        let mut head_anchor_y = bmax[1] - (bmax[1] - bmin[1]) * 0.25;
+        let mut eye_anchor = [
+            0.5 * (bmin[0] + bmax[0]),
+            bmax[1] - (bmax[1] - bmin[1]) * 0.18,
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        if face_min[1].is_finite() {
+            head_anchor_y = 0.5 * (face_min[1] + face_max[1]);
+            eye_anchor = [
+                0.5 * (face_min[0] + face_max[0]),
+                face_min[1] + (face_max[1] - face_min[1]) * 0.56,
+                0.5 * (face_min[2] + face_max[2]),
+            ];
+        } else if !is_vrm {
+            head_anchor_y = bmin[1] + (bmax[1] - bmin[1]) * 0.54;
+            eye_anchor = [
+                0.5 * (bmin[0] + bmax[0]),
+                bmin[1] + (bmax[1] - bmin[1]) * 0.64,
+                0.5 * (bmin[2] + bmax[2]) + (bmax[2] - bmin[2]) * 0.15,
+            ];
+        }
+        if let Some(ref vrm) = doc.vrm
+            && let (Some(&li), Some(&ri)) = (
+                vrm.humanoid_bones.get("leftEye"),
+                vrm.humanoid_bones.get("rightEye"),
+            )
+            && let (Some(ln), Some(rn)) = (doc.nodes.get(li), doc.nodes.get(ri))
+        {
+            eye_anchor = [
+                0.5 * (ln.world_matrix[0][3] + rn.world_matrix[0][3]) as f32,
+                0.5 * (ln.world_matrix[1][3] + rn.world_matrix[1][3]) as f32,
+                0.5 * (ln.world_matrix[2][3] + rn.world_matrix[2][3]) as f32,
+            ];
+            head_anchor_y = eye_anchor[1] - 0.04;
+        }
+
+        // VRM 0.x models face -Z; glTF standard models (like LeePerrySmith) face +Z.
+        let front_z: f64 = if is_vrm { -1.0 } else { 1.0 };
+        let body_h = f64::from((bmax[1] - bmin[1]).max(0.2));
+        let (target, eye, fov_deg) = match framing {
+            CharacterLookdevFraming::FullBody => {
+                let tgt = Vec3::new(
+                    0.5 * f64::from(bmin[0] + bmax[0]),
+                    f64::from(bmin[1]) + body_h * 0.52,
+                    0.5 * f64::from(bmin[2] + bmax[2]),
+                );
+                let dist = body_h * 1.45;
+                let e = Vec3::new(tgt.x + dist * 0.12, tgt.y + 0.05, tgt.z + front_z * dist);
+                (tgt, e, 36.0)
+            }
+            CharacterLookdevFraming::HeadShoulders => {
+                let tgt = if is_vrm {
+                    Vec3::new(f64::from(eye_anchor[0]), f64::from(eye_anchor[1]) - 0.065, f64::from(eye_anchor[2]))
+                } else {
+                    Vec3::new(f64::from(eye_anchor[0]), f64::from(head_anchor_y), 0.0)
+                };
+                let dist = if is_vrm { 0.64 } else { 0.80 };
+                let x_off = if is_vrm { -0.10 } else { 0.16 };
+                let e = Vec3::new(tgt.x + x_off, tgt.y + 0.02, tgt.z + front_z * dist);
+                (tgt, e, 34.0)
+            }
+            CharacterLookdevFraming::FaceCrop => {
+                let tgt = Vec3::new(
+                    f64::from(eye_anchor[0]),
+                    f64::from(eye_anchor[1]) - 0.015,
+                    if is_vrm { f64::from(eye_anchor[2]) - 0.03 } else { f64::from(eye_anchor[2]) },
+                );
+                let dist = if is_vrm { 0.34 } else { 0.44 };
+                let x_off = if is_vrm { -0.025 } else { 0.055 };
+                let e = Vec3::new(tgt.x + x_off, tgt.y + 0.008, tgt.z + front_z * dist);
+                (tgt, e, 28.0)
+            }
+        };
+
+        // Grounded neutral studio cyclorama floor + 3-point softbox lighting oriented to front_z.
+        let floor_y = bmin[1] - 0.001;
+        let floor_mat = rt_scene.add_material(GpuRtMaterial::metallic_roughness([0.52, 0.52, 0.54], 0.0, 0.88));
+        rt_scene.add_quad(
+            [-4.0, floor_y, -4.0],
+            [4.0, floor_y, -4.0],
+            [4.0, floor_y, 4.0],
+            [-4.0, floor_y, 4.0],
+            floor_mat,
+        );
+
+        let key_emit = rt_scene.add_material(GpuRtMaterial::emissive([5.8, 5.45, 4.95]));
+        let fill_emit = rt_scene.add_material(GpuRtMaterial::emissive([2.2, 2.45, 2.95]));
+        let rim_emit = rt_scene.add_material(GpuRtMaterial::emissive([4.2, 4.1, 4.0]));
+        let cy = target.y as f32;
+        let fz = front_z as f32;
+        // Key softbox: front-right-upper quadrant
+        add_oriented_softbox(&mut rt_scene, [0.95, cy + 0.65, fz * 1.15], [target.x as f32, cy, target.z as f32], 0.55, 0.65, key_emit);
+        // Cool fill softbox: front-left
+        add_oriented_softbox(&mut rt_scene, [-1.15, cy + 0.20, fz * 0.95], [target.x as f32, cy, target.z as f32], 0.70, 0.75, fill_emit);
+        // Rim softbox: elevated rear-left-upper outside camera vertical FOV for crisp silhouette separation
+        add_oriented_softbox(&mut rt_scene, [-0.85, cy + 1.25, -fz * 1.45], [target.x as f32, cy + 0.05, target.z as f32], 0.45, 0.35, rim_emit);
+
+        rt_scene
+            .ensure_lights_ready()
+            .map_err(|e| format!("light extraction failed: {e}"))?;
+        let scene_prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
+
+        let pinhole = crate::scene::Camera {
+            eye,
+            look_at: target,
+            up: Vec3::new(0.0, 1.0, 0.0),
+            fov_y_deg: fov_deg,
+        };
+        let camera = ThinLensCamera::from_pinhole(&pinhole, 36.0, 16.0 / 9.0, 0.0, None);
+
+        let studio_dome = EnvironmentMap::studio_cyclorama_wrap(128, 64, [0.36, 0.37, 0.40]);
+        let gpu_hdri = studio_dome.to_gpu_hdri().ok();
+        let env = RtEnvironment {
+            enabled: true,
+            zenith: [0.30, 0.32, 0.36],
+            horizon: [0.22, 0.23, 0.26],
+            sun_enabled: false,
+            hdri_enabled: gpu_hdri.is_some(),
+            hdri_intensity: 0.40,
+            hdri_rotation_rad: 0.0,
+            ..RtEnvironment::default()
+        };
+
+        let active_light_count = rt_scene.lights.len() + 1;
+        let triangle_count = rt_scene.logical_triangle_count();
+        Ok(Self {
+            scene_id: NEXT_SCENE_ID.fetch_add(1, Ordering::Relaxed),
+            triangle_count,
+            prototype_count: rt_scene.prototypes.len(),
+            instance_count: rt_scene.instances.len(),
+            rt_scene,
+            camera,
+            env,
+            hdri_dome: Some(studio_dome),
+            gpu_hdri,
+            bounds_min: bmin,
+            bounds_max: bmax,
+            authored_camera_count: 1,
+            authored_light_count: 3,
+            active_light_count,
+            up_axis: "Y".to_owned(),
+            scene_scale: scale,
+            usd_backend: if is_vrm { "glb-vrm".to_owned() } else { "glb-pbr".to_owned() },
+            usd_selection_reason: format!(
+                "Section 14 open artist {} ({} meshes, {} textures)",
+                glb_path.file_name().and_then(|s| s.to_str()).unwrap_or("character"),
+                doc.meshes.len(),
+                doc.images.len(),
+            ),
+            usd_load_ms,
+            scene_prep_ms,
+            bvh_prep_ms: 0.0,
+        })
+    }
+
     /// Executes the unified GPU or CPU path tracer using a single-shot [`RenderSession`].
     /// For warm multi-frame rendering without re-initializing GPU/OIDN/OCIO state, prefer [`RenderSession::render`].
     pub fn render(&mut self, params: &RtJobParams) -> Result<RtJobOutput, String> {
@@ -1422,7 +1943,14 @@ impl RenderSession {
 
     fn ensure_khronos_lut(&mut self) -> Result<&GpuLut3D, String> {
         if self.khronos_lut.is_none() {
-            self.khronos_lut = Some(bake_khronos_gpu_lut3d(65)?);
+            let cached = if let Some(lut) = KHRONOS_LUT65_CACHE.get() {
+                lut.clone()
+            } else {
+                let lut = bake_khronos_gpu_lut3d(65)?;
+                let _ = KHRONOS_LUT65_CACHE.set(lut.clone());
+                lut
+            };
+            self.khronos_lut = Some(cached);
         }
         Ok(self.khronos_lut.as_ref().expect("khronos_lut initialized"))
     }
@@ -1503,15 +2031,15 @@ impl RenderSession {
             ));
         }
 
-        let beauty_flat = flatten_rgba32f(beauty_rgba32f);
-        let albedo_flat = albedo_rgba32f.map(flatten_rgba32f);
-        let normal_flat = normal_rgba32f.map(flatten_rgba32f);
+        let beauty_flat = beauty_rgba32f.as_flattened();
+        let albedo_flat = albedo_rgba32f.map(<[[f32; 4]]>::as_flattened);
+        let normal_flat = normal_rgba32f.map(<[[f32; 4]]>::as_flattened);
         let input = DenoiseInput {
             width,
             height,
-            beauty_rgba32f: &beauty_flat,
-            albedo: albedo_flat.as_deref().map(AovBuffer::rgba32f),
-            normal: normal_flat.as_deref().map(AovBuffer::rgba32f),
+            beauty_rgba32f: beauty_flat,
+            albedo: albedo_flat.map(AovBuffer::rgba32f),
+            normal: normal_flat.map(AovBuffer::rgba32f),
             temporal_variance: None,
             prev_denoised_rgba32f: None,
         };
@@ -1560,7 +2088,7 @@ impl RenderSession {
                 restore_detail_over_oidn(
                     width,
                     height,
-                    &beauty_flat,
+                    beauty_flat,
                     &mut out.rgba32f,
                     input.albedo,
                     input.normal,
@@ -1613,7 +2141,7 @@ impl RenderSession {
                                     let _ = restore_detail_over_oidn(
                                         width,
                                         height,
-                                        &beauty_flat,
+                                        beauty_flat,
                                         &mut out.rgba32f,
                                         input.albedo,
                                         input.normal,
@@ -1754,6 +2282,7 @@ impl RenderSession {
                     white_balance_temp_k: params.white_balance_temp_k,
                     white_balance_tint: params.white_balance_tint,
                     output_aovs: need_aovs,
+                    readback_display: effective_denoiser == DenoiserMode::None,
                 };
                 let t_trace_all = std::time::Instant::now();
                 let out = pt
@@ -1875,6 +2404,7 @@ impl RenderSession {
                     white_balance_temp_k: params.white_balance_temp_k,
                     white_balance_tint: params.white_balance_tint,
                     output_aovs: need_aovs,
+                    readback_display: false,
                 };
                 let gpu_hdri_ref = if scene.env.hdri_enabled {
                     scene.gpu_hdri.as_ref()
@@ -2136,14 +2666,6 @@ const fn backend_label(kind: DenoiserBackendKind) -> &'static str {
     }
 }
 
-fn flatten_rgba32f(buf: &[[f32; 4]]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(buf.len() * 4);
-    for p in buf {
-        out.extend_from_slice(p);
-    }
-    out
-}
-
 // Old `denoise_hdr_with_mode` replaced by `RenderSession::denoise_cached`.
 
 fn auto_frame_camera(
@@ -2213,12 +2735,29 @@ fn convert_usd_material(
         if emissive[0].max(emissive[1]).max(emissive[2]) > 1e-4 {
             return GpuRtMaterial::emissive(emissive);
         }
-        let opacity = ps.opacity.value().copied().unwrap_or(1.0);
-        let ior = ps.ior.value().copied().unwrap_or(1.5).clamp(1.01, 2.5);
-        if opacity < 0.5 && ps.opacity.texture().is_none() {
-            return GpuRtMaterial::dielectric(base_color, ior);
-        }
         let metallic = ps.metallic.value().copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let opacity = ps.opacity.value().copied().unwrap_or(1.0).clamp(0.0, 1.0);
+        let ior = ps.ior.value().copied().unwrap_or(1.5).clamp(1.01, 2.5);
+        if opacity < 0.98
+            && ps.opacity.texture().is_none()
+            && ps.opacity_threshold.value().is_none()
+            && metallic < 0.1
+        {
+            let max_c = base_color[0].max(base_color[1]).max(base_color[2]);
+            let glass_tint = if opacity < 0.35 && max_c < 0.25 {
+                [0.97, 0.99, 1.0]
+            } else {
+                [
+                    base_color[0].clamp(0.05, 1.0),
+                    base_color[1].clamp(0.05, 1.0),
+                    base_color[2].clamp(0.05, 1.0),
+                ]
+            };
+            let glass_rough = ps.roughness.value().copied().unwrap_or(0.02).clamp(0.0, 1.0);
+            return GpuRtMaterial::dielectric(glass_tint, ior)
+                .with_roughness(glass_rough)
+                .with_transmission(1.0 - opacity);
+        }
         let roughness = ps.roughness.value().copied().unwrap_or(0.45).clamp(0.04, 1.0);
         let mut mat = GpuRtMaterial::metallic_roughness(base_color, metallic, roughness);
         if let Some(t) = ps.diffuse_color.texture()
@@ -2259,7 +2798,87 @@ fn convert_usd_material(
         }
         return mat;
     }
+    if let Some(ref mx) = spec.materialx
+        && let Some(mat) = convert_materialx_standard_surface(mx, &spec.path)
+    {
+        return mat;
+    }
     infer_material_from_prim_path(&spec.path)
+}
+
+fn parse_mx_f32(raw: &str) -> Option<f32> {
+    raw.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_mx_vec3(raw: &str) -> Option<[f32; 3]> {
+    let trimmed = raw.trim().trim_start_matches('(').trim_end_matches(')');
+    let parts: Vec<f32> = trimmed.split(',').filter_map(parse_mx_f32).collect();
+    if parts.len() >= 3 {
+        Some([parts[0], parts[1], parts[2]])
+    } else {
+        None
+    }
+}
+
+fn convert_materialx_standard_surface(
+    mx: &scene::usd_backend::UsdMaterialXMetadata,
+    spec_path: &str,
+) -> Option<GpuRtMaterial> {
+    if mx.inputs.is_empty() {
+        return None;
+    }
+    let find = |key: &str| -> Option<&str> {
+        mx.inputs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    };
+    let transmission = find("transmission").and_then(parse_mx_f32).unwrap_or(0.0);
+    let base_color = find("base_color")
+        .and_then(parse_mx_vec3)
+        .unwrap_or_else(|| infer_albedo_from_name(spec_path));
+    if transmission > 0.05 {
+        let tint = find("transmission_color")
+            .and_then(parse_mx_vec3)
+            .unwrap_or(base_color);
+        let ior = find("specular_ior")
+            .or_else(|| find("ior"))
+            .and_then(parse_mx_f32)
+            .unwrap_or(1.5)
+            .clamp(1.01, 2.5);
+        let rough = find("specular_roughness")
+            .or_else(|| find("roughness"))
+            .and_then(parse_mx_f32)
+            .unwrap_or(0.02)
+            .clamp(0.0, 1.0);
+        let thin_walled = find("thin_walled")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1");
+        let mut mat = GpuRtMaterial::dielectric(tint, ior)
+            .with_roughness(rough)
+            .with_transmission(transmission)
+            .with_thin_walled(thin_walled);
+        if let Some(depth) = find("transmission_depth").and_then(parse_mx_f32)
+            && depth > 1e-4
+        {
+            mat = mat.with_absorption([
+                -tint[0].clamp(1e-4, 1.0).ln() / depth,
+                -tint[1].clamp(1e-4, 1.0).ln() / depth,
+                -tint[2].clamp(1e-4, 1.0).ln() / depth,
+            ]);
+        }
+        return Some(mat);
+    }
+    let metallic = find("metalness")
+        .or_else(|| find("metallic"))
+        .and_then(parse_mx_f32)
+        .unwrap_or(0.0)
+        .clamp(0.0, 1.0);
+    let rough = find("specular_roughness")
+        .or_else(|| find("roughness"))
+        .and_then(parse_mx_f32)
+        .unwrap_or(0.45)
+        .clamp(0.04, 1.0);
+    Some(GpuRtMaterial::metallic_roughness(base_color, metallic, rough))
 }
 
 fn load_usd_texture(
@@ -2399,10 +3018,14 @@ fn infer_material_from_prim_path(path: &str) -> GpuRtMaterial {
         return GpuRtMaterial::metallic_roughness([0.74, 0.72, 0.68], 0.0, 0.58);
     }
     // Subtle deterministic albedo tint per prim path so distinct props read cleanly
-    let h = sha256_hex(path.as_bytes());
-    let b0 = u8::from_str_radix(&h[0..2], 16).unwrap_or(160);
-    let b1 = u8::from_str_radix(&h[2..4], 16).unwrap_or(160);
-    let b2 = u8::from_str_radix(&h[4..6], 16).unwrap_or(160);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in path.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let b0 = (h & 0xff) as u8;
+    let b1 = ((h >> 8) & 0xff) as u8;
+    let b2 = ((h >> 16) & 0xff) as u8;
     let tone = infer_albedo_from_name(path);
     let tint = [
         (tone[0] * (0.85 + 0.30 * (f32::from(b0) / 255.0))).clamp(0.08, 0.92),
@@ -2758,4 +3381,267 @@ fn normalize_or(a: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     } else {
         fallback
     }
+}
+
+fn find_first_existing(dir: &Path, candidates: &[&str]) -> Option<std::path::PathBuf> {
+    candidates.iter().map(|c| dir.join(c)).find(|p| p.is_file())
+}
+
+fn decode_image_bytes(bytes: &[u8], mime: Option<&str>) -> Option<Image> {
+    let is_png = mime.is_some_and(|m| m.contains("png")) || bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let is_jpg = mime.is_some_and(|m| m.contains("jpeg") || m.contains("jpg"))
+        || bytes.starts_with(&[0xFF, 0xD8]);
+    let img = if is_png {
+        decode_png(bytes, &DecodeLimits::standard_4k()).ok()?
+    } else if is_jpg {
+        decode_jpeg(bytes, &DecodeLimits::standard_4k()).ok()?
+    } else {
+        decode_png(bytes, &DecodeLimits::standard_4k())
+            .or_else(|_| decode_jpeg(bytes, &DecodeLimits::standard_4k()))
+            .ok()?
+    };
+    if img.sample != SampleFormat::U8 || img.width == 0 || img.height == 0 {
+        return None;
+    }
+    Some(img)
+}
+
+fn upload_encoded_image_to_rt(
+    rt_scene: &mut RtScene,
+    bytes: &[u8],
+    mime: Option<&str>,
+    is_srgb: bool,
+    max_dim: u32,
+) -> Option<u32> {
+    let img = decode_image_bytes(bytes, mime)?;
+    let rgba = expand_to_rgba8(img.width, img.height, img.channels, &img.data)?;
+    let (w, h, capped) = downsample_rgba8_to_max(img.width, img.height, &rgba, max_dim);
+    rt_scene
+        .add_texture_rgba8(
+            GpuTextureDesc {
+                width: w,
+                height: h,
+                format: if is_srgb {
+                    GpuTextureFormat::Rgba8Srgb
+                } else {
+                    GpuTextureFormat::Rgba8Unorm
+                },
+                filter: GpuTextureFilter::Trilinear,
+                address_u: GpuAddressMode::Repeat,
+                address_v: GpuAddressMode::Repeat,
+                generate_mipmaps: true,
+            },
+            &capped,
+        )
+        .ok()
+}
+
+fn upload_spec_as_roughness_to_rt(
+    rt_scene: &mut RtScene,
+    bytes: &[u8],
+    max_dim: u32,
+) -> Option<u32> {
+    let img = decode_image_bytes(bytes, None)?;
+    let rgba = expand_to_rgba8(img.width, img.height, img.channels, &img.data)?;
+    let (w, h, mut capped) = downsample_rgba8_to_max(img.width, img.height, &rgba, max_dim);
+    for px in capped.as_chunks_mut::<4>().0 {
+        let spec = (f32::from(px[0]) + f32::from(px[1]) + f32::from(px[2])) / (3.0 * 255.0);
+        // Map specular intensity to perceptual roughness [0.22..0.72] for realistic skin micro-sheen
+        let r = ((0.72 - 0.50 * spec).clamp(0.20, 0.78) * 255.0).round() as u8;
+        px[0] = r;
+        px[1] = r;
+        px[2] = r;
+        px[3] = 255;
+    }
+    rt_scene
+        .add_texture_rgba8(
+            GpuTextureDesc {
+                width: w,
+                height: h,
+                format: GpuTextureFormat::Rgba8Unorm,
+                filter: GpuTextureFilter::Trilinear,
+                address_u: GpuAddressMode::Repeat,
+                address_v: GpuAddressMode::Repeat,
+                generate_mipmaps: true,
+            },
+            &capped,
+        )
+        .ok()
+}
+
+fn convert_glb_material(
+    m: &GlbMaterial,
+    rt_scene: &mut RtScene,
+    get_tex: &mut dyn FnMut(&mut RtScene, usize, bool) -> Option<u32>,
+    ext_albedo: Option<u32>,
+    ext_normal: Option<u32>,
+    ext_roughness: Option<u32>,
+) -> GpuRtMaterial {
+    let name = m.name.as_deref().unwrap_or("").to_ascii_lowercase();
+    let base = [
+        m.base_color_factor[0].clamp(0.0, 1.0),
+        m.base_color_factor[1].clamp(0.0, 1.0),
+        m.base_color_factor[2].clamp(0.0, 1.0),
+    ];
+    let alb_tid = m
+        .base_color_texture
+        .and_then(|t| get_tex(rt_scene, t.index, true))
+        .or(ext_albedo);
+    let norm_tid = m
+        .normal_texture
+        .and_then(|t| get_tex(rt_scene, t.index, false))
+        .or(ext_normal);
+    let rough_tid = m
+        .metallic_roughness_texture
+        .and_then(|t| get_tex(rt_scene, t.index, false))
+        .or(ext_roughness);
+    let effective_base = if m.base_color_texture.is_none() && ext_albedo.is_some() {
+        [1.0, 1.0, 1.0]
+    } else {
+        base
+    };
+
+    let mut mat = if name.contains("eyelash") || name.contains("eyeline") || name.contains("brow") {
+        GpuRtMaterial::hair(effective_base, 0.35, 0.45, -0.02)
+    } else if name.contains("eyehighlight") || name.contains("eyeextra") {
+        GpuRtMaterial::metallic_roughness(effective_base, 0.0, 0.08)
+    } else if name.contains("eye") || name.contains("iris") || name.contains("sclera") {
+        GpuRtMaterial::eye(effective_base, 1.38, 0.0, 0.0, 0.0)
+    } else if name.contains("hair") {
+        GpuRtMaterial::hair(effective_base, 0.34, 0.40, -0.04)
+    } else if name.contains("cloth") || name.contains("tops") || name.contains("bottoms") || name.contains("shoes") {
+        GpuRtMaterial::cloth(
+            effective_base,
+            m.roughness_factor.clamp(0.35, 0.92),
+            [0.95, 0.95, 0.97],
+            0.45,
+            0.25,
+            0.0,
+        )
+    } else if name.contains("skin") || name.contains("face") || ext_albedo.is_some() {
+        let mut s = GpuRtMaterial::skin(effective_base, 0.42, 0.68, [0.95, 0.34, 0.18]);
+        s.coat_weight = 0.24;
+        s.coat_roughness = 0.38;
+        s
+    } else {
+        GpuRtMaterial::metallic_roughness(
+            effective_base,
+            m.metallic_factor.clamp(0.0, 1.0),
+            m.roughness_factor.clamp(0.08, 1.0),
+        )
+    };
+
+    if let Some(tid) = alb_tid {
+        mat = mat.with_albedo_tex(tid);
+        if m.alpha_mode == GlbAlphaMode::Mask {
+            mat = mat.with_opacity_tex(tid, m.alpha_cutoff.clamp(0.10, 0.70), false);
+            mat.flags |= MAT_FLAG_OPACITY_FROM_ALPHA;
+        } else if m.alpha_mode == GlbAlphaMode::Blend {
+            mat = mat.with_opacity_tex(tid, 0.05, true);
+            mat.flags |= MAT_FLAG_OPACITY_FROM_ALPHA | MAT_FLAG_ALPHA_STOCHASTIC;
+        }
+    }
+    if let Some(tid) = norm_tid {
+        mat = mat.with_normal_tex(tid, m.normal_scale.clamp(0.25, 0.70));
+    }
+    if let Some(tid) = rough_tid {
+        mat = mat.with_roughness_tex(tid);
+    }
+    if m.double_sided {
+        mat.flags |= MAT_FLAG_DOUBLE_SIDED;
+    }
+    mat
+}
+
+fn compute_smooth_vertex_tangents(
+    pts: &[[f32; 3]],
+    nrms: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+    flip_winding: bool,
+) -> Vec<[f32; 4]> {
+    let mut tan1 = vec![[0.0_f32; 3]; pts.len()];
+    let mut tan2 = vec![[0.0_f32; 3]; pts.len()];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = if flip_winding {
+            (tri[0] as usize, tri[2] as usize, tri[1] as usize)
+        } else {
+            (tri[0] as usize, tri[1] as usize, tri[2] as usize)
+        };
+        if i0 >= pts.len() || i1 >= pts.len() || i2 >= pts.len() {
+            continue;
+        }
+        let (v0, v1, v2) = (pts[i0], pts[i1], pts[i2]);
+        let (w0, w1, w2) = (uvs[i0], uvs[i1], uvs[i2]);
+        let x1 = v1[0] - v0[0];
+        let x2 = v2[0] - v0[0];
+        let y1 = v1[1] - v0[1];
+        let y2 = v2[1] - v0[1];
+        let z1 = v1[2] - v0[2];
+        let z2 = v2[2] - v0[2];
+        let s1 = w1[0] - w0[0];
+        let s2 = w2[0] - w0[0];
+        let t1 = w1[1] - w0[1];
+        let t2 = w2[1] - w0[1];
+        let det = s1 * t2 - s2 * t1;
+        if det.abs() <= 1e-10 {
+            continue;
+        }
+        let r = 1.0 / det;
+        let sd = [(t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r, (t2 * z1 - t1 * z2) * r];
+        let td = [(s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r, (s1 * z2 - s2 * z1) * r];
+        for idx in [i0, i1, i2] {
+            for c in 0..3 {
+                tan1[idx][c] += sd[c];
+                tan2[idx][c] += td[c];
+            }
+        }
+    }
+    let mut out = vec![[1.0_f32, 0.0, 0.0, 1.0]; pts.len()];
+    for i in 0..pts.len() {
+        let n = normalize_or(nrms[i], [0.0, 1.0, 0.0]);
+        let t = tan1[i];
+        let d = dot_f32(n, t);
+        let ortho = [t[0] - n[0] * d, t[1] - n[1] * d, t[2] - n[2] * d];
+        let fallback = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] };
+        let t_norm = normalize_or(ortho, normalize_f32(cross_f32(fallback, n)));
+        let sign = if dot_f32(cross_f32(n, t_norm), tan2[i]) < 0.0 { -1.0 } else { 1.0 };
+        out[i] = [t_norm[0], t_norm[1], t_norm[2], sign];
+    }
+    out
+}
+
+fn add_oriented_softbox(
+    rt_scene: &mut RtScene,
+    center: [f32; 3],
+    target: [f32; 3],
+    hw: f32,
+    hh: f32,
+    mat_id: u32,
+) {
+    let fwd = normalize_f32([target[0] - center[0], target[1] - center[1], target[2] - center[2]]);
+    let world_up = if fwd[1].abs() < 0.95 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let u = normalize_f32(cross_f32(fwd, world_up));
+    let v = normalize_f32(cross_f32(u, fwd));
+    let p0 = [
+        center[0] - u[0] * hw - v[0] * hh,
+        center[1] - u[1] * hw - v[1] * hh,
+        center[2] - u[2] * hw - v[2] * hh,
+    ];
+    let p1 = [
+        center[0] + u[0] * hw - v[0] * hh,
+        center[1] + u[1] * hw - v[1] * hh,
+        center[2] + u[2] * hw - v[2] * hh,
+    ];
+    let p2 = [
+        center[0] + u[0] * hw + v[0] * hh,
+        center[1] + u[1] * hw + v[1] * hh,
+        center[2] + u[2] * hw + v[2] * hh,
+    ];
+    let p3 = [
+        center[0] - u[0] * hw + v[0] * hh,
+        center[1] - u[1] * hw + v[1] * hh,
+        center[2] - u[2] * hw + v[2] * hh,
+    ];
+    rt_scene.add_quad(p0, p1, p2, p3, mat_id);
 }
