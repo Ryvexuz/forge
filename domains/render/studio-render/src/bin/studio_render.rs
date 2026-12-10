@@ -4,10 +4,13 @@ use std::process::ExitCode;
 use gpu::compute_rt::RayTracingBackend;
 use path_tracer::color_pipeline::ColorPipeline;
 use path_tracer::studio::ToneMapOp;
-use path_tracer::usd_rt::{DenoiserMode, RenderBackend};
+use path_tracer::usd_rt::{DenoiserMode, PreparedRtScene, RenderBackend, RenderSession};
 use scene::character::CharacterBundle;
+use scene::openusd_bridge::UsdLoadOptions;
+use scene::usd_backend::UsdBackendKind;
 use studio_render::{
-    CropRect, DccRenderConfig, StudioRenderConfig, evaluate_png_pair, export_usd_for_mitsuba,
+    CropRect, DccRenderConfig, StudioRenderConfig, evaluate_png_pair,
+    extract_reference_silhouette_profile, export_usd_for_mitsuba, make_upscaled_crop_png,
     render_bundle_rt_to_outputs, render_bundle_turnaround_rt, render_turnaround_to_png,
     render_usd_to_outputs,
 };
@@ -150,6 +153,11 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut max_bounces: u32 = 5;
     let mut include_hair = true;
     let mut denoiser_mode: Option<DenoiserMode> = None;
+    let mut usd_backend: Option<UsdBackendKind> = None;
+    let mut warm_json_path: Option<PathBuf> = None;
+    let mut eval_pair: Option<(PathBuf, PathBuf)> = None;
+    let mut crop_zoom: Option<(PathBuf, mediaio::visual_eval::CropRegion, u32, u32, PathBuf)> = None;
+    let mut extract_profile: Option<(PathBuf, PathBuf)> = None;
 
     let mut config = StudioRenderConfig {
         denoise: false,
@@ -276,6 +284,60 @@ fn run(args: &[String]) -> Result<(), String> {
                 denoiser_mode = Some(mode);
                 config.denoise = mode != DenoiserMode::None;
             }
+            "--usd-backend" => {
+                let raw = next_arg(args, &mut i, flag)?;
+                usd_backend = match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" => None,
+                    "pure-rust" | "rust" => Some(UsdBackendKind::PureRust),
+                    "pixar-native" | "pixar" | "native" => Some(UsdBackendKind::PixarNative),
+                    other => {
+                        return Err(format!(
+                            "unknown --usd-backend `{other}` (expected auto|pure-rust|pixar-native)"
+                        ));
+                    }
+                };
+            }
+            "--warm-json" => {
+                warm_json_path = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            "--eval-pair" => {
+                let r = PathBuf::from(next_arg(args, &mut i, flag)?);
+                let c = PathBuf::from(next_arg(args, &mut i, flag)?);
+                eval_pair = Some((r, c));
+            }
+            "--crop-zoom" => {
+                let src = PathBuf::from(next_arg(args, &mut i, flag)?);
+                let rect = parse_crop(next_arg(args, &mut i, flag)?)?;
+                let sz = next_arg(args, &mut i, flag)?;
+                let parts: Vec<&str> = sz.split('x').collect();
+                let (tw, th) = if parts.len() == 2 {
+                    (
+                        parts[0].parse::<u32>().map_err(|e| format!("invalid --crop-zoom W: {e}"))?,
+                        parts[1].parse::<u32>().map_err(|e| format!("invalid --crop-zoom H: {e}"))?,
+                    )
+                } else {
+                    let s = sz.parse::<u32>().map_err(|e| format!("invalid --crop-zoom size: {e}"))?;
+                    (s, s)
+                };
+                let dst = PathBuf::from(next_arg(args, &mut i, flag)?);
+                crop_zoom = Some((
+                    src,
+                    mediaio::visual_eval::CropRegion {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                    tw,
+                    th,
+                    dst,
+                ));
+            }
+            "--extract-profile" => {
+                let r = PathBuf::from(next_arg(args, &mut i, flag)?);
+                let o = PathBuf::from(next_arg(args, &mut i, flag)?);
+                extract_profile = Some((r, o));
+            }
             "--tonemap" => {
                 let v = next_arg(args, &mut i, flag)?;
                 config.tonemap = parse_tonemap(v)?;
@@ -321,6 +383,38 @@ fn run(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown argument `{other}`")),
         }
         i += 1;
+    }
+
+    if let Some((ref r, ref o)) = extract_profile {
+        let profile = extract_reference_silhouette_profile(r, o)
+            .map_err(|e| format!("extract-profile failed: {e}"))?;
+        println!("extracted silhouette profile -> {}\n{}", o.display(), profile.trim_end());
+        return Ok(());
+    }
+
+    if let Some((ref src, crop, tw, th, ref dst)) = crop_zoom {
+        make_upscaled_crop_png(src, crop, tw, th, dst)
+            .map_err(|e| format!("crop-zoom failed: {e}"))?;
+        println!("wrote {}x{} crop -> {}", tw, th, dst.display());
+        return Ok(());
+    }
+
+    if let Some((ref r, ref c)) = eval_pair {
+        let m = evaluate_png_pair(r, c, sheet_out_path.as_deref(), &[])
+            .map_err(|e| format!("eval-pair failed: {e}"))?;
+        println!(
+            "visual_eval: psnr={:.2}dB ssim={:.4} ms_ssim={:.4} grad={:.4} de2000_mean={:.2} de2000_p95={:.2} sil_iou={:.4} luma_delta={:.4} wb_delta={:.2}",
+            m.psnr_db,
+            m.ssim,
+            m.ms_ssim,
+            m.gradient_similarity,
+            m.ciede2000_mean,
+            m.ciede2000_p95,
+            m.silhouette_iou,
+            m.luminance_delta,
+            m.white_balance_delta,
+        );
+        return Ok(());
     }
 
     if usd_path.is_some() && bundle_path.is_some() {
@@ -370,6 +464,7 @@ fn run(args: &[String]) -> Result<(), String> {
             cam_target,
             panel_index: config.panels.first().copied().unwrap_or(0),
             include_hair,
+            usd_backend,
             ..DccRenderConfig::default()
         };
 
@@ -425,14 +520,108 @@ fn run(args: &[String]) -> Result<(), String> {
         }
 
         let out = if let Some(ref usd) = usd_path {
-            render_usd_to_outputs(
-                usd,
-                out_path.as_deref(),
-                exr_path.as_deref(),
-                json_report_path.as_deref(),
-                &dcc_cfg,
-            )
-            .map_err(|e| format!("USD render failed: {e}"))?
+            if let Some(ref warm_json) = warm_json_path {
+                let (mut prepared, _dec) = PreparedRtScene::load_usd_with_backend(
+                    usd,
+                    &UsdLoadOptions::default(),
+                    dcc_cfg.usd_backend,
+                )
+                .map_err(|e| format!("USD load failed: {e}"))?;
+                if let Some(eye) = dcc_cfg.cam_eye {
+                    prepared.camera.eye = path_tracer::math::Vec3::new(eye[0], eye[1], eye[2]);
+                }
+                if let Some(target) = dcc_cfg.cam_target {
+                    prepared.camera.look_at =
+                        path_tracer::math::Vec3::new(target[0], target[1], target[2]);
+                }
+                if let Some(fl) = dcc_cfg.focal_mm {
+                    prepared.camera.focal_length_mm = fl.max(1.0);
+                    prepared.camera.sensor_height_mm = None;
+                }
+                let job = path_tracer::usd_rt::RtJobParams {
+                    width: dcc_cfg.width,
+                    height: dcc_cfg.height,
+                    spp: dcc_cfg.spp,
+                    max_bounces: dcc_cfg.max_bounces,
+                    seed: dcc_cfg.seed,
+                    exposure_scale: dcc_cfg.exposure_scale,
+                    exposure_ev: dcc_cfg.exposure_ev,
+                    white_balance_temp_k: dcc_cfg.white_balance_temp_k,
+                    white_balance_tint: dcc_cfg.white_balance_tint,
+                    backend: dcc_cfg.backend,
+                    rt_backend: dcc_cfg.rt_backend,
+                    color_pipeline: dcc_cfg.color_pipeline,
+                    denoise: dcc_cfg.denoise,
+                    denoiser_mode: dcc_cfg.denoiser_mode,
+                    output_aovs: dcc_cfg.output_aovs || dcc_cfg.denoise,
+                };
+                let mut session = RenderSession::new();
+                let cold = session
+                    .render(&mut prepared, &job)
+                    .map_err(|e| format!("cold render failed: {e}"))?;
+                let mut png_encode_ms = 0.0_f64;
+                if let Some(ref png) = out_path {
+                    let t_png = std::time::Instant::now();
+                    path_tracer::color_pipeline::write_srgb_png(
+                        png,
+                        cold.width,
+                        cold.height,
+                        4,
+                        &cold.display_rgba8,
+                    )
+                    .map_err(|e| format!("cold PNG write failed: {e}"))?;
+                    png_encode_ms = t_png.elapsed().as_secs_f64() * 1000.0;
+                }
+                if let Some(ref jpath) = json_report_path {
+                    let extra = [
+                        ("png_encode_ms", format!("{png_encode_ms:.3}")),
+                        ("usd_backend", format!("\"{}\"", prepared.usd_backend)),
+                        ("prototype_count", format!("{}", prepared.prototype_count)),
+                        ("scene_instances", format!("{}", prepared.instance_count)),
+                    ];
+                    std::fs::write(jpath, cold.to_json_report(&extra))
+                        .map_err(|e| format!("cold JSON write failed: {e}"))?;
+                }
+                prepared.usd_load_ms = 0.0;
+                prepared.scene_prep_ms = 0.0;
+                let warm = session
+                    .render(&mut prepared, &job)
+                    .map_err(|e| format!("warm render failed: {e}"))?;
+                let mut warm_png_encode_ms = 0.0_f64;
+                if out_path.is_some() {
+                    let t_png = std::time::Instant::now();
+                    let img = mediaio::image::Image::new(
+                        warm.width,
+                        warm.height,
+                        4,
+                        mediaio::image::SampleFormat::U8,
+                        mediaio::image::ColorTag::Srgb,
+                        warm.display_rgba8.clone(),
+                    )
+                    .map_err(|e| format!("warm PNG image validation failed: {e}"))?;
+                    let _ = mediaio::png::encode_png(&img)
+                        .map_err(|e| format!("warm PNG encode failed: {e}"))?;
+                    warm_png_encode_ms = t_png.elapsed().as_secs_f64() * 1000.0;
+                }
+                let extra = [
+                    ("png_encode_ms", format!("{warm_png_encode_ms:.3}")),
+                    ("usd_backend", format!("\"{}\"", prepared.usd_backend)),
+                    ("prototype_count", format!("{}", prepared.prototype_count)),
+                    ("scene_instances", format!("{}", prepared.instance_count)),
+                ];
+                std::fs::write(warm_json, warm.to_json_report(&extra))
+                    .map_err(|e| format!("warm JSON write failed: {e}"))?;
+                cold
+            } else {
+                render_usd_to_outputs(
+                    usd,
+                    out_path.as_deref(),
+                    exr_path.as_deref(),
+                    json_report_path.as_deref(),
+                    &dcc_cfg,
+                )
+                .map_err(|e| format!("USD render failed: {e}"))?
+            }
         } else if let Some(ref bp) = bundle_path {
             let bundle = CharacterBundle::load(bp)
                 .map_err(|e| format!("failed to load {}: {e}", bp.display()))?;

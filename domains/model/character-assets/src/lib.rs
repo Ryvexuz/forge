@@ -13,7 +13,10 @@ use scene::character::{
     CharacterBundle, CharacterError, MaterialKind, MaterialSpec, BSCHAR_SCHEMA,
 };
 
-pub use fit::{fit_bundle_to_reference, measure_landmarks, FitReport, FitTargetConfig, LandmarkMetrics};
+pub use fit::{
+    fit_bundle_to_reference, measure_landmarks, FitReport, FitTargetConfig, LandmarkMetrics,
+    ReferenceSilhouetteProfile,
+};
 pub use skeleton_rig::{build_anatomical_rig, AnatomicalRig, BoneIds};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +97,7 @@ pub fn generate_character_bundle(cfg: &CharacterGenConfig) -> Result<CharacterBu
 /// Welds shading normals (and optionally snaps boundary vertices) between two adjacent SubMeshes
 /// so subdivided skin transitions (`head_face_neck <-> lips`, `head_face_neck <-> body_skin`) render
 /// without visible normal creases.
-fn weld_boundary_pair(
+pub(crate) fn weld_boundary_pair(
     submeshes: &mut [scene::character::SubMesh],
     a_name: &str,
     b_name: &str,

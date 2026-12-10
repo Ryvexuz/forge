@@ -13,12 +13,13 @@ pub use crate::ray_query::{
 };
 pub use crate::rt_types::{
     AccelBuildStats, GpuAddressMode, GpuBvhNode, GpuHdriEnvMap, GpuLut3D, GpuRtAreaLight,
-    GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas, GpuTextureDesc, GpuTextureFilter,
-    GpuTextureFormat, INVALID_ID, MAT_CLOTH, MAT_DIELECTRIC, MAT_DIFFUSE, MAT_EMISSIVE, MAT_EYE,
-    MAT_FLAG_ALPHA_STOCHASTIC, MAT_FLAG_DOUBLE_SIDED, MAT_FLAG_OPACITY_FROM_ALPHA,
-    MAT_FLAG_ORM_PACKED, MAT_FLAG_THIN_WALLED, MAT_HAIR, MAT_METALLIC_ROUGHNESS, MAT_SKIN,
-    RayTracingBackend, RtCamera, RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderOutput,
-    RtRenderParams, RtScene, RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, white_balance_rgb,
+    GpuRtInstance, GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas, GpuTextureDesc,
+    GpuTextureFilter, GpuTextureFormat, INVALID_ID, MAT_CLOTH, MAT_DIELECTRIC, MAT_DIFFUSE,
+    MAT_EMISSIVE, MAT_EYE, MAT_FLAG_ALPHA_STOCHASTIC, MAT_FLAG_DOUBLE_SIDED,
+    MAT_FLAG_OPACITY_FROM_ALPHA, MAT_FLAG_ORM_PACKED, MAT_FLAG_THIN_WALLED, MAT_HAIR,
+    MAT_METALLIC_ROUGHNESS, MAT_SKIN, RayTracingBackend, RtCamera, RtEnvironment, RtInstance,
+    RtLutDomain, RtMeshPrototype, RtRenderOptions, RtRenderOutput, RtRenderParams, RtScene,
+    RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, white_balance_rgb,
 };
 
 use crate::ray_query::{HW_RT_FEATURES, map_read, select_rt_adapter};
@@ -35,18 +36,21 @@ pub const COMPUTE_RT_WGSL: &str = include_str!("../shaders/compute_rt.wgsl");
 pub const HW_RAY_QUERY_WGSL: &str = include_str!("../shaders/hw_ray_query.wgsl");
 
 struct UploadedRtScene {
-    bvh_buf: wgpu::Buffer,
+    bvh_buf: Option<wgpu::Buffer>,
     tris_buf: wgpu::Buffer,
     mats_buf: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
+    instances_buf: wgpu::Buffer,
     node_count: u32,
     tri_count: u32,
     mat_count: u32,
     light_count: u32,
+    instance_count: u32,
     atlas: GpuTextureAtlas,
-    _blas: Option<wgpu::Blas>,
-    _blas_vbuf: Option<wgpu::Buffer>,
-    _blas_ibuf: Option<wgpu::Buffer>,
+    blases: Vec<wgpu::Blas>,
+    _blas_vbufs: Vec<wgpu::Buffer>,
+    _blas_ibufs: Vec<wgpu::Buffer>,
+    proto_offsets: Vec<u32>,
     tlas_pkg: Option<wgpu::TlasPackage>,
     accel_stats: AccelBuildStats,
 }
@@ -276,14 +280,17 @@ impl GpuPathTracer {
                 label: Some("hw_ray_query.wgsl"),
                 source: wgpu::ShaderSource::Wgsl(HW_RAY_QUERY_WGSL.into()),
             });
+            let mut entries = Vec::with_capacity(10);
+            entries.extend_from_slice(&common_bgl_entries(wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::AccelerationStructure,
+                count: None,
+            }));
+            entries.push(bgl_storage(9, true, std::mem::size_of::<GpuRtInstance>() as u64));
             let hbgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("rt-hw-bgl"),
-                entries: &common_bgl_entries(wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::AccelerationStructure,
-                    count: None,
-                }),
+                entries: &entries,
             });
             let hpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("rt-hw-pl"),
@@ -409,25 +416,42 @@ impl GpuPathTracer {
             .map(|u| u.accel_stats)
     }
 
-    /// Builds BVH2 + optional BLAS/TLAS and uploads triangles, materials, lights, and textures.
+    /// Builds acceleration structures (BLAS/TLAS for `HardwareRayQuery`, or CPU BVH2 for `ComputeBvh`)
+    /// and uploads triangles, materials, lights, instances, and textures.
     pub fn upload_scene(&mut self, scene: &mut RtScene) -> Result<(), GpuError> {
-        let t_bvh0 = Instant::now();
-        scene.ensure_bvh_built()?;
-        let bvh_build_ms = t_bvh0.elapsed().as_secs_f64() * 1e3;
+        let want_bvh = self.active_rt_backend != RayTracingBackend::HardwareRayQuery || !self.supports_hw_rt;
+        let bvh_build_ms = if want_bvh {
+            let t_bvh0 = Instant::now();
+            scene.ensure_bvh_built()?;
+            t_bvh0.elapsed().as_secs_f64() * 1e3
+        } else {
+            scene.ensure_lights_ready()?;
+            0.0
+        };
 
         let state = self
             .state
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
 
-        let bvh_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rt-bvh-nodes"),
-            contents: cast_slice(&scene.bvh_nodes),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let use_instanced_hw = !want_bvh && !scene.instances.is_empty();
+        let bvh_buf = if want_bvh {
+            Some(state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rt-bvh-nodes"),
+                contents: cast_slice(&scene.bvh_nodes),
+                usage: wgpu::BufferUsages::STORAGE,
+            }))
+        } else {
+            None
+        };
+        let tri_slice: &[GpuRtTriangle] = if use_instanced_hw {
+            &scene.proto_triangles
+        } else {
+            &scene.triangles
+        };
         let tris_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rt-triangles"),
-            contents: cast_slice(&scene.triangles),
+            contents: cast_slice(tri_slice),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let mats_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -448,123 +472,222 @@ impl GpuPathTracer {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let mut blas = None;
-        let mut blas_vbuf = None;
-        let mut blas_ibuf = None;
+        let dummy_inst = [GpuRtInstance::zeroed()];
+        let gpu_instances: Vec<GpuRtInstance> = if use_instanced_hw {
+            scene
+                .instances
+                .iter()
+                .map(|inst| {
+                    let off = scene.prototypes[inst.prototype_id as usize].tri_offset;
+                    inst.to_gpu(off)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let inst_slice: &[GpuRtInstance] = if gpu_instances.is_empty() {
+            &dummy_inst
+        } else {
+            &gpu_instances
+        };
+        let instances_buf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rt-hw-instances"),
+            contents: cast_slice(inst_slice),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let mut blases: Vec<wgpu::Blas> = Vec::new();
+        let mut blas_vbufs: Vec<wgpu::Buffer> = Vec::new();
+        let mut blas_ibufs: Vec<wgpu::Buffer> = Vec::new();
+        let mut proto_offsets: Vec<u32> = Vec::new();
         let mut tlas_pkg = None;
         let mut blas_build_ms = 0.0;
         let mut tlas_build_ms = 0.0;
 
         if self.supports_hw_rt {
-            let mut verts: Vec<[f32; 3]> = Vec::with_capacity(scene.triangles.len() * 3);
-            let mut indices: Vec<u32> = Vec::with_capacity(scene.triangles.len() * 3);
-            for (ti, tri) in scene.triangles.iter().enumerate() {
-                let base = (ti as u32) * 3;
-                verts.push(tri.p0);
-                verts.push(add3(tri.p0, tri.e1));
-                verts.push(add3(tri.p0, tri.e2));
-                indices.extend_from_slice(&[base, base + 1, base + 2]);
-            }
-            let vbuf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rt-hw-blas-verts"),
-                contents: cast_slice(&verts),
-                usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE,
-            });
-            let ibuf = state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("rt-hw-blas-indices"),
-                contents: cast_slice(&indices),
-                usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::INDEX,
-            });
-            // Note: wgpu-hal 24.0.4 Vulkan passes `vertex_count` instead of `vertex_count / 3` as
-            // `primitive_count` when `index_buffer` is `None`. Supplying an explicit Uint32 index
-            // buffer avoids that driver overrun (`indices.count / 3` is passed accurately).
-            let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: verts.len() as u32,
-                index_format: Some(wgpu::IndexFormat::Uint32),
-                index_count: Some(indices.len() as u32),
-                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-            };
-            let b = state.device.create_blas(
-                &wgpu::CreateBlasDescriptor {
-                    label: Some("rt-hw-blas"),
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            if use_instanced_hw {
+                let mut size_descs = Vec::with_capacity(scene.prototypes.len());
+                proto_offsets.reserve(scene.prototypes.len());
+                for (pi, proto) in scene.prototypes.iter().enumerate() {
+                    let start = proto.tri_offset as usize;
+                    let end = start + (proto.tri_count as usize);
+                    let tris = &scene.proto_triangles[start..end];
+                    let (vbuf, ibuf, size_desc) = create_blas_buffers(&state.device, tris, pi);
+                    proto_offsets.push(proto.tri_offset);
+                    blas_vbufs.push(vbuf);
+                    blas_ibufs.push(ibuf);
+                    size_descs.push(size_desc);
+                }
+                for (pi, size_desc) in size_descs.iter().enumerate() {
+                    let b = state.device.create_blas(
+                        &wgpu::CreateBlasDescriptor {
+                            label: Some(&format!("rt-hw-blas-{pi}")),
+                            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                        },
+                        wgpu::BlasGeometrySizeDescriptors::Triangles {
+                            descriptors: vec![size_desc.clone()],
+                        },
+                    );
+                    blases.push(b);
+                }
+                let t_b0 = Instant::now();
+                let mut enc_b = state
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rt-hw-blas-batch-enc"),
+                    });
+                let geoms: Vec<wgpu::BlasGeometries<'_>> = (0..blases.len())
+                    .map(|pi| {
+                        wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+                            size: &size_descs[pi],
+                            vertex_buffer: &blas_vbufs[pi],
+                            first_vertex: 0,
+                            vertex_stride: 12,
+                            index_buffer: Some(&blas_ibufs[pi]),
+                            first_index: Some(0),
+                            transform_buffer: None,
+                            transform_buffer_offset: None,
+                        }])
+                    })
+                    .collect();
+                let entries: Vec<wgpu::BlasBuildEntry<'_>> = blases
+                    .iter()
+                    .zip(geoms)
+                    .map(|(b, g)| wgpu::BlasBuildEntry {
+                        blas: b,
+                        geometry: g,
+                    })
+                    .collect();
+                enc_b.build_acceleration_structures(entries.iter(), std::iter::empty());
+                state.queue.submit(Some(enc_b.finish()));
+                state.device.poll(wgpu::Maintain::Wait);
+                blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
+
+                let t_t0 = Instant::now();
+                let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some("rt-hw-tlas"),
+                    max_instances: scene.instances.len().max(1) as u32,
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                        | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
                     update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                },
-                wgpu::BlasGeometrySizeDescriptors::Triangles {
-                    descriptors: vec![size_desc.clone()],
-                },
-            );
-
-            let t_b0 = Instant::now();
-            let mut enc_b = state
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rt-hw-blas-enc"),
                 });
-            let entry = wgpu::BlasBuildEntry {
-                blas: &b,
-                geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
-                    wgpu::BlasTriangleGeometry {
-                        size: &size_desc,
-                        vertex_buffer: &vbuf,
-                        first_vertex: 0,
-                        vertex_stride: 12,
-                        index_buffer: Some(&ibuf),
-                        first_index: Some(0),
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
+                let mut pkg = wgpu::TlasPackage::new(tlas);
+                for (idx, inst) in scene.instances.iter().enumerate() {
+                    pkg[idx] = Some(wgpu::TlasInstance::new(
+                        &blases[inst.prototype_id as usize],
+                        inst.transform,
+                        idx as u32,
+                        0xFF,
+                    ));
+                }
+                let mut enc_t = state
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rt-hw-tlas-enc"),
+                    });
+                enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&pkg));
+                state.queue.submit(Some(enc_t.finish()));
+                state.device.poll(wgpu::Maintain::Wait);
+                tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
+                tlas_pkg = Some(pkg);
+            } else {
+                let (vbuf, ibuf, size_desc) = create_blas_buffers(&state.device, tri_slice, 0);
+                let b = state.device.create_blas(
+                    &wgpu::CreateBlasDescriptor {
+                        label: Some("rt-hw-blas"),
+                        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                     },
-                ]),
-            };
-            enc_b.build_acceleration_structures(std::iter::once(&entry), std::iter::empty());
-            state.queue.submit(Some(enc_b.finish()));
-            state.device.poll(wgpu::Maintain::Wait);
-            blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
+                    wgpu::BlasGeometrySizeDescriptors::Triangles {
+                        descriptors: vec![size_desc.clone()],
+                    },
+                );
 
-            let t_t0 = Instant::now();
-            let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
-                label: Some("rt-hw-tlas"),
-                max_instances: 1,
-                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
-                    | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
-                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-            });
-            let mut pkg = wgpu::TlasPackage::new(tlas);
-            pkg[0] = Some(wgpu::TlasInstance::new(
-                &b,
-                [
-                    1.0, 0.0, 0.0, 0.0,
-                    0.0, 1.0, 0.0, 0.0,
-                    0.0, 0.0, 1.0, 0.0,
-                ],
-                0,
-                0xFF,
-            ));
-            let mut enc_t = state
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rt-hw-tlas-enc"),
+                let t_b0 = Instant::now();
+                let mut enc_b = state
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rt-hw-blas-enc"),
+                    });
+                let entry = wgpu::BlasBuildEntry {
+                    blas: &b,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                        wgpu::BlasTriangleGeometry {
+                            size: &size_desc,
+                            vertex_buffer: &vbuf,
+                            first_vertex: 0,
+                            vertex_stride: 12,
+                            index_buffer: Some(&ibuf),
+                            first_index: Some(0),
+                            transform_buffer: None,
+                            transform_buffer_offset: None,
+                        },
+                    ]),
+                };
+                enc_b.build_acceleration_structures(std::iter::once(&entry), std::iter::empty());
+                state.queue.submit(Some(enc_b.finish()));
+                state.device.poll(wgpu::Maintain::Wait);
+                blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
+
+                let t_t0 = Instant::now();
+                let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some("rt-hw-tlas"),
+                    max_instances: 1,
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                        | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
                 });
-            enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&pkg));
-            state.queue.submit(Some(enc_t.finish()));
-            state.device.poll(wgpu::Maintain::Wait);
-            tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
+                let mut pkg = wgpu::TlasPackage::new(tlas);
+                pkg[0] = Some(wgpu::TlasInstance::new(
+                    &b,
+                    [
+                        1.0, 0.0, 0.0, 0.0,
+                        0.0, 1.0, 0.0, 0.0,
+                        0.0, 0.0, 1.0, 0.0,
+                    ],
+                    0,
+                    0xFF,
+                ));
+                let mut enc_t = state
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rt-hw-tlas-enc"),
+                    });
+                enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&pkg));
+                state.queue.submit(Some(enc_t.finish()));
+                state.device.poll(wgpu::Maintain::Wait);
+                tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
 
-            blas = Some(b);
-            blas_vbuf = Some(vbuf);
-            blas_ibuf = Some(ibuf);
-            tlas_pkg = Some(pkg);
+                blases.push(b);
+                blas_vbufs.push(vbuf);
+                blas_ibufs.push(ibuf);
+                tlas_pkg = Some(pkg);
+            }
         }
 
+        let logical_tris = scene.logical_triangle_count() as u32;
+        let instance_count = if use_instanced_hw {
+            scene.instances.len() as u32
+        } else {
+            0
+        };
         let accel_stats = AccelBuildStats {
             backend: self.active_rt_backend,
             blas_build_ms,
             tlas_build_ms,
             bvh_build_ms,
-            tri_count: scene.triangles.len() as u32,
-            blas_count: u32::from(blas.is_some()),
-            instance_count: u32::from(tlas_pkg.is_some()),
+            tri_count: logical_tris,
+            blas_count: blases.len() as u32,
+            instance_count: if tlas_pkg.is_some() {
+                if use_instanced_hw {
+                    scene.instances.len() as u32
+                } else {
+                    1
+                }
+            } else {
+                0
+            },
         };
 
         state.uploaded_scene = Some(UploadedRtScene {
@@ -572,19 +695,77 @@ impl GpuPathTracer {
             tris_buf,
             mats_buf,
             lights_buf,
+            instances_buf,
             node_count: scene.bvh_nodes.len() as u32,
-            tri_count: scene.triangles.len() as u32,
+            tri_count: tri_slice.len() as u32,
             mat_count: scene.materials.len() as u32,
             light_count: scene.lights.len() as u32,
+            instance_count,
             atlas: scene.texture_atlas.clone(),
-            _blas: blas,
-            _blas_vbuf: blas_vbuf,
-            _blas_ibuf: blas_ibuf,
+            blases,
+            _blas_vbufs: blas_vbufs,
+            _blas_ibufs: blas_ibufs,
+            proto_offsets,
             tlas_pkg,
             accel_stats,
         });
         state.tables_dirty = true;
         Ok(())
+    }
+
+    /// Updates instance transforms/materials on an already-uploaded instanced scene by
+    /// updating only the TLAS + instance buffer without rebuilding any BLAS.
+    pub fn update_tlas_instances(&mut self, instances: &[RtInstance]) -> Result<f64, GpuError> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
+        let uploaded = state
+            .uploaded_scene
+            .as_mut()
+            .ok_or_else(|| GpuError::InvalidInput("no scene uploaded to GpuPathTracer".to_owned()))?;
+        let pkg = uploaded
+            .tlas_pkg
+            .as_mut()
+            .ok_or_else(|| GpuError::InvalidInput("TLAS not initialized for HW RT".to_owned()))?;
+        if uploaded.proto_offsets.is_empty() || instances.len() != (uploaded.instance_count as usize) {
+            return Err(GpuError::InvalidInput(format!(
+                "update_tlas_instances expects {} instances matching uploaded TLAS, got {}",
+                uploaded.instance_count,
+                instances.len()
+            )));
+        }
+
+        let t0 = Instant::now();
+        let mut gpu_instances = Vec::with_capacity(instances.len());
+        for (idx, inst) in instances.iter().enumerate() {
+            let pid = inst.prototype_id as usize;
+            let off = *uploaded.proto_offsets.get(pid).ok_or_else(|| {
+                GpuError::InvalidInput(format!("instance {idx} prototype_id {pid} out of bounds"))
+            })?;
+            gpu_instances.push(inst.to_gpu(off));
+            pkg[idx] = Some(wgpu::TlasInstance::new(
+                &uploaded.blases[pid],
+                inst.transform,
+                idx as u32,
+                0xFF,
+            ));
+        }
+        state
+            .queue
+            .write_buffer(&uploaded.instances_buf, 0, cast_slice(&gpu_instances));
+        let mut enc_t = state
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rt-hw-tlas-update-enc"),
+            });
+        enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&*pkg));
+        state.queue.submit(Some(enc_t.finish()));
+        state.device.poll(wgpu::Maintain::Wait);
+        let tlas_ms = t0.elapsed().as_secs_f64() * 1e3;
+        uploaded.accel_stats.blas_build_ms = 0.0;
+        uploaded.accel_stats.tlas_build_ms = tlas_ms;
+        Ok(tlas_ms)
     }
 
     /// Uploads (or disables with `None`) an optional 3D LUT buffer for ACES/sRGB display output.
@@ -780,15 +961,15 @@ impl GpuPathTracer {
         }
         let targets = state.targets.as_ref().expect("targets initialized");
 
-        let uniforms = build_uniforms(camera, env, options, scene, &state.lut, &state.packed_tables);
+        let use_hw = self.active_rt_backend == RayTracingBackend::HardwareRayQuery
+            && state.hw_pipeline.is_some()
+            && scene.tlas_pkg.is_some();
+
+        let uniforms = build_uniforms(camera, env, options, scene, &state.lut, &state.packed_tables, use_hw);
         state
             .queue
             .write_buffer(&state.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
         state.queue.write_buffer(&state.stats_buf, 0, &[0_u8; 4]);
-
-        let use_hw = self.active_rt_backend == RayTracingBackend::HardwareRayQuery
-            && state.hw_pipeline.is_some()
-            && scene.tlas_pkg.is_some();
 
         let (pipeline, bg) = if use_hw {
             let hbgl = state.hw_bgl.as_ref().unwrap();
@@ -834,10 +1015,20 @@ impl GpuPathTracer {
                         binding: 8,
                         resource: state.stats_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: scene.instances_buf.as_entire_binding(),
+                    },
                 ],
             });
             (hpipe, bg)
         } else {
+            let bvh_buf = scene.bvh_buf.as_ref().ok_or_else(|| {
+                GpuError::InvalidInput(
+                    "ComputeBvh buffer not built; call upload_scene after set_rt_backend(ComputeBvh)"
+                        .to_owned(),
+                )
+            })?;
             let bg = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rt-bvh-bg"),
                 layout: &state.bvh_bgl,
@@ -848,7 +1039,7 @@ impl GpuPathTracer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: scene.bvh_buf.as_entire_binding(),
+                        resource: bvh_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -1120,6 +1311,40 @@ fn push_f32_packed_vec4(dst: &mut Vec<[f32; 4]>, src: &[f32]) {
     }
 }
 
+fn create_blas_buffers(
+    device: &wgpu::Device,
+    tris: &[GpuRtTriangle],
+    idx: usize,
+) -> (wgpu::Buffer, wgpu::Buffer, wgpu::BlasTriangleGeometrySizeDescriptor) {
+    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(tris.len() * 3);
+    let mut indices: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+    for (ti, tri) in tris.iter().enumerate() {
+        let base = (ti as u32) * 3;
+        verts.push(tri.p0);
+        verts.push(add3(tri.p0, tri.e1));
+        verts.push(add3(tri.p0, tri.e2));
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    }
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("rt-hw-blas-verts-{idx}")),
+        contents: cast_slice(&verts),
+        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::STORAGE,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("rt-hw-blas-indices-{idx}")),
+        contents: cast_slice(&indices),
+        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::INDEX,
+    });
+    let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count: verts.len() as u32,
+        index_format: Some(wgpu::IndexFormat::Uint32),
+        index_count: Some(indices.len() as u32),
+        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+    };
+    (vbuf, ibuf, size_desc)
+}
+
 fn build_uniforms(
     cam: &RtCamera,
     env: &RtEnvironment,
@@ -1127,6 +1352,7 @@ fn build_uniforms(
     scene: &UploadedRtScene,
     lut: &LutMeta,
     tables: &PackedTables,
+    use_hw: bool,
 ) -> RtUniforms {
     let params = &options.params;
     let aspect = (params.width as f32) / (params.height as f32);
@@ -1185,7 +1411,7 @@ fn build_uniforms(
             params.tone_map as u32,
         ],
         scene_counts: [
-            scene.node_count,
+            if use_hw { scene.instance_count } else { scene.node_count },
             scene.tri_count,
             scene.mat_count,
             scene.light_count,

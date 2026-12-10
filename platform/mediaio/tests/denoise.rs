@@ -4,8 +4,9 @@ use std::time::Instant;
 use foundation::rng::Rng;
 use mediaio::denoise::{
     AovBuffer, DenoiseError, DenoiseInput, DenoiserBackendKind, DenoiserCapabilities,
-    DenoiserSelector, DenoiserWorkload, ImageDenoiser, JointATrousConfig, JointATrousDenoiser,
-    OIDN_VERIFIED_MANIFEST, OidnConfig, OidnDenoiser, OidnDevicePreference,
+    DenoiserSelector, DenoiserWorkload, DetailPreservingOidnConfig, ImageDenoiser,
+    JointATrousConfig, JointATrousDenoiser, OIDN_VERIFIED_MANIFEST, OidnConfig, OidnDenoiser,
+    OidnDevicePreference, restore_detail_over_oidn,
 };
 use mediaio::visual_eval::{EvalImage, evaluate};
 
@@ -479,5 +480,36 @@ fn denoise_live_oidn_251_cpu_and_cuda_when_staged() {
         );
         assert!(m_cuda.psnr_db > m_noisy.psnr_db + 8.0);
         assert!(m_cuda.ssim > m_noisy.ssim + 0.08);
+
+        let mut detail_buf = out_cuda.rgba32f.clone();
+        restore_detail_over_oidn(
+            scene.width,
+            scene.height,
+            &scene.noisy_8spp,
+            &mut detail_buf,
+            input.albedo,
+            input.normal,
+            DetailPreservingOidnConfig::default(),
+        )
+        .expect("detail-preserving OIDN restoration");
+        let m_detail = evaluate(
+            &ref_eval,
+            &EvalImage::from_linear_rgba32f(scene.width, scene.height, &detail_buf).unwrap(),
+        )
+        .unwrap();
+        eprintln!(
+            "8-spp OIDN+Detail CUDA: PSNR={:.2} dB (raw={:.2}) SSIM={:.4} (raw={:.4}) GradSim={:.4} (raw={:.4})",
+            m_detail.psnr_db,
+            m_cuda.psnr_db,
+            m_detail.ssim,
+            m_cuda.ssim,
+            m_detail.gradient_similarity,
+            m_cuda.gradient_similarity,
+        );
+        assert!(
+            m_detail.gradient_similarity >= m_cuda.gradient_similarity - 1e-4,
+            "detail restoration must not degrade gradient similarity"
+        );
+        assert!(m_detail.psnr_db > m_noisy.psnr_db + 7.5);
     }
 }

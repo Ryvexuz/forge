@@ -764,7 +764,9 @@ fn compute_rt_hw_ray_query_vs_compute_bvh_parity_and_benchmark() {
     }
 
     assert_eq!(pt.active_rt_backend(), RayTracingBackend::HardwareRayQuery);
+    assert_eq!(accel.bvh_build_ms, 0.0, "HW RT upload_scene must skip CPU BVH2 build");
 
+    let mut bvh_uploaded = false;
     for (w, h, spp) in [(128_u32, 128_u32, 8_u32), (512_u32, 512_u32, 4_u32)] {
         let opt = RtRenderOptions {
             params: RtRenderParams {
@@ -799,6 +801,11 @@ fn compute_rt_hw_ray_query_vs_compute_bvh_parity_and_benchmark() {
 
         // Warmup + timed ComputeBvh
         pt.set_rt_backend(RayTracingBackend::ComputeBvh).unwrap();
+        if !bvh_uploaded {
+            pt.upload_scene(&mut scene).expect("upload scene with CPU BVH2");
+            pt.set_hdri_env(Some(&hdri)).expect("rebind HDRI");
+            bvh_uploaded = true;
+        }
         let _ = pt
             .render(
                 &cam,
@@ -1022,4 +1029,101 @@ fn compute_rt_benchmark_mrays_per_sec() {
         out.wall_ms,
         out.mrays_per_sec
     );
+}
+
+#[test]
+fn compute_rt_prototype_blas_and_tlas_instancing_parity() {
+    use gpu::compute_rt::RtInstance;
+
+    let mut box_scene = RtScene::new();
+    let mat_red = box_scene.add_material(GpuRtMaterial::metallic_roughness([0.85, 0.22, 0.18], 0.0, 0.35));
+    let mat_blue = box_scene.add_material(GpuRtMaterial::metallic_roughness([0.20, 0.45, 0.85], 0.0, 0.35));
+    let mat_floor = box_scene.add_material(GpuRtMaterial::diffuse([0.75, 0.75, 0.73]));
+    let mat_light = box_scene.add_material(GpuRtMaterial::emissive([18.0, 17.0, 15.0]));
+
+    box_scene.add_box([-0.5, 0.0, -0.5], [0.5, 1.0, 0.5], mat_red);
+    let box_tris = box_scene.triangles.clone();
+
+    let mut floor_builder = RtScene::new();
+    floor_builder.add_quad([-4.0, 0.0, 4.0], [4.0, 0.0, 4.0], [4.0, 0.0, -4.0], [-4.0, 0.0, -4.0], mat_floor);
+    let floor_tris = floor_builder.triangles.clone();
+
+    let mut light_builder = RtScene::new();
+    light_builder.add_quad([-1.2, 3.2, -1.2], [1.2, 3.2, -1.2], [1.2, 3.2, 1.2], [-1.2, 3.2, 1.2], mat_light);
+    let light_tris = light_builder.triangles.clone();
+
+    let mut inst_scene = RtScene::new();
+    inst_scene.materials = box_scene.materials.clone();
+    let p_box = inst_scene.add_prototype(&box_tris);
+    let p_floor = inst_scene.add_prototype(&floor_tris);
+    let p_light = inst_scene.add_prototype(&light_tris);
+
+    let mut instances = vec![
+        RtInstance::identity(p_floor),
+        RtInstance::identity(p_light),
+        RtInstance::new(p_box, [1.0, 0.0, 0.0, -1.1, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], mat_red),
+        RtInstance::new(p_box, [1.0, 0.0, 0.0, 1.1, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], mat_blue),
+        // Negative-determinant (mirrored X) instance to test normal/winding invariance
+        RtInstance::new(p_box, [-0.8, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 0.0, 0.8, -1.4], mat_blue),
+    ];
+    for &inst in &instances {
+        inst_scene.add_instance(inst);
+    }
+
+    let cam = RtCamera::look_at([0.0, 2.0, 5.0], [0.0, 0.7, -0.3], [0.0, 1.0, 0.0], 45.0_f32.to_radians(), 0.0, 5.0);
+    let env = RtEnvironment::default();
+    let opt = RtRenderOptions {
+        params: RtRenderParams {
+            width: 128,
+            height: 96,
+            samples_per_dispatch: 16,
+            sample_offset: 0,
+            max_bounces: 4,
+            base_seed: 99,
+            reset_accum: true,
+            exposure_scale: 1.0,
+            tone_map: RtToneMapMode::AcesFilmic,
+            readback_hdr: true,
+        },
+        output_aovs: false,
+        ..RtRenderOptions::default()
+    };
+
+    let mut pt_hw = GpuPathTracer::new().expect("init GpuPathTracer");
+    if !pt_hw.supports_hardware_ray_query() {
+        return;
+    }
+    pt_hw.upload_scene(&mut inst_scene).expect("upload instanced HW scene");
+    let stats = pt_hw.last_accel_build_stats().unwrap();
+    assert_eq!(stats.bvh_build_ms, 0.0, "HW RT must skip CPU BVH2");
+    assert_eq!(stats.blas_count, 3, "expected 3 shared prototype BLASes");
+    assert_eq!(stats.instance_count, 5, "expected 5 TLAS instances");
+    assert!(stats.blas_count < stats.instance_count);
+
+    let hw_out = pt_hw.render_with_options(&cam, &env, &opt).unwrap();
+
+    let mut bvh_scene = inst_scene.clone();
+    let mut pt_bvh = GpuPathTracer::with_rt_backend(RayTracingBackend::ComputeBvh).unwrap();
+    pt_bvh.upload_scene(&mut bvh_scene).unwrap();
+    let bvh_out = pt_bvh.render_with_options(&cam, &env, &opt).unwrap();
+
+    let (hdr_rmse, _) = compute_rmse_hdr(
+        hw_out.hdr_rgba32f.as_ref().unwrap(),
+        bvh_out.hdr_rgba32f.as_ref().unwrap(),
+    );
+    assert!(
+        hdr_rmse < 0.025,
+        "instanced HW RT vs flattened ComputeBvh HDR RMSE too high: {hdr_rmse}"
+    );
+
+    // Move instance 3 and verify TLAS-only update changes rendered pixels without BLAS rebuild
+    instances[3].transform[3] = 0.2;
+    instances[3].transform[11] = 0.8;
+    let tlas_ms = pt_hw.update_tlas_instances(&instances).unwrap();
+    let after_stats = pt_hw.last_accel_build_stats().unwrap();
+    assert_eq!(after_stats.blas_build_ms, 0.0);
+    assert!(tlas_ms >= 0.0);
+    let moved_out = pt_hw.render_with_options(&cam, &env, &opt).unwrap();
+    let (moved_diff, _) = compute_rmse_rgba8(&hw_out.display_rgba8, &moved_out.display_rgba8);
+    assert!(moved_diff > 0.01, "expected TLAS instance move to change image");
 }

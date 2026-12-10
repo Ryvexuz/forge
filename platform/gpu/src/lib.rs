@@ -290,6 +290,20 @@ pub(crate) fn wgpu_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
     {
         flags.remove(wgpu::InstanceFlags::DEBUG);
     }
+    // Under DX12 WARP + DynamicDxc, `D3D12SDKLayers.dll` (`VALIDATION`) raises an unhandled
+    // `0x0000087D` exception inside `KERNELBASE.dll` on multi-dispatch compute pipelines.
+    // Keep validation enabled on hardware adapters, Vulkan, and DX12 WARP FXC unless overridden.
+    let warp_requested = std::env::var("WGPU_ADAPTER_NAME").ok().is_some_and(|s| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("basic render") || lower.contains("warp")
+    });
+    if backends.contains(wgpu::Backends::DX12)
+        && matches!(shader_compiler, wgpu::Dx12Compiler::DynamicDxc { .. })
+        && warp_requested
+        && std::env::var_os("WGPU_VALIDATION").is_none()
+    {
+        flags.remove(wgpu::InstanceFlags::VALIDATION);
+    }
 
     wgpu::InstanceDescriptor {
         backends,
