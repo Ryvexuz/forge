@@ -35,7 +35,12 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<(), AssetDbErro
     manifest_body.push_str(&format!("schema={STORE_SCHEMA}\n"));
     manifest_body.push_str(&format!("next_id={}\n", db.next_id));
 
-    for rec in db.records.values() {
+    let live = db.sorted_live_slot_ids();
+    for &(_, slot_idx) in &live {
+        let rec = db.slots[slot_idx as usize]
+            .record
+            .as_ref()
+            .expect("live slot record");
         let computed_fnv = fnv1a_64(&rec.payload);
         if computed_fnv != rec.content_hash {
             return Err(AssetDbError::HashMismatch {
@@ -63,7 +68,11 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<(), AssetDbErro
         ));
     }
 
-    for rec in db.records.values() {
+    for &(_, slot_idx) in &live {
+        let rec = db.slots[slot_idx as usize]
+            .record
+            .as_ref()
+            .expect("live slot record");
         for (k, v) in &rec.metadata {
             manifest_body.push_str(&format!(
                 "meta id={} key={} val={}\n",
@@ -74,30 +83,32 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<(), AssetDbErro
         }
     }
 
-    for (from_id, targets) in &db.deps {
-        for to_id in targets {
+    for &(from_id, _) in &live {
+        for to_id in db.dependencies(from_id) {
             manifest_body.push_str(&format!("dep from={} to={}\n", from_id.0, to_id.0));
         }
     }
 
-    for (asset_id, prov) in &db.provenance {
-        let parents = prov.parent_hashes.join(",");
-        manifest_body.push_str(&format!(
-            "prov id={} tool={} ver={} transform={} ts={} parents={}\n",
-            asset_id.0,
-            percent_encode(&prov.creator_tool),
-            percent_encode(&prov.creator_version),
-            percent_encode(&prov.transform_id),
-            prov.timestamp_unix_ms,
-            percent_encode(&parents),
-        ));
-        for (pk, pv) in &prov.params {
+    for &(asset_id, slot_idx) in &live {
+        if let Some(prov) = &db.slots[slot_idx as usize].provenance {
+            let parents = prov.parent_hashes.join(",");
             manifest_body.push_str(&format!(
-                "prov_param id={} key={} val={}\n",
+                "prov id={} tool={} ver={} transform={} ts={} parents={}\n",
                 asset_id.0,
-                percent_encode(pk),
-                percent_encode(pv),
+                percent_encode(&prov.creator_tool),
+                percent_encode(&prov.creator_version),
+                percent_encode(&prov.transform_id),
+                prov.timestamp_unix_ms,
+                percent_encode(&parents),
             ));
+            for (pk, pv) in &prov.params {
+                manifest_body.push_str(&format!(
+                    "prov_param id={} key={} val={}\n",
+                    asset_id.0,
+                    percent_encode(pk),
+                    percent_encode(pv),
+                ));
+            }
         }
     }
 
@@ -160,22 +171,11 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<AssetDb, AssetDbError> {
     for raw_line in lines {
         if let Some(rest) = raw_line.strip_prefix("record ") {
             let rec = parse_and_load_record(rest, next_id, &blobs_dir, &mut blob_cache)?;
-            if db.records.contains_key(&rec.id) {
-                return Err(AssetDbError::CorruptStore(format!(
-                    "duplicate asset id {}",
-                    rec.id.0
-                )));
-            }
-            if db.by_uri.contains_key(&rec.uri) {
-                return Err(AssetDbError::DuplicateUri(rec.uri));
-            }
-            db.by_uri.insert(rec.uri.clone(), rec.id);
-            db.records.insert(rec.id, rec);
+            db.insert_loaded_record(rec)?;
         } else if let Some(rest) = raw_line.strip_prefix("meta ") {
             let (id, key, val) = parse_meta_line(rest)?;
             let rec = db
-                .records
-                .get_mut(&id)
+                .get_record_mut(id)
                 .ok_or_else(|| AssetDbError::NotFound(format!("{id:?}")))?;
             if rec.metadata.insert(key.clone(), val).is_some() {
                 return Err(AssetDbError::CorruptStore(format!(
@@ -186,17 +186,10 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<AssetDb, AssetDbError> {
             pending_deps.push(parse_dep_line(rest)?);
         } else if let Some(rest) = raw_line.strip_prefix("prov ") {
             let (id, prov) = parse_prov_line(rest)?;
-            if !db.records.contains_key(&id) {
-                return Err(AssetDbError::NotFound(format!("{id:?}")));
-            }
-            if db.provenance.insert(id, prov).is_some() {
-                return Err(AssetDbError::CorruptStore(format!(
-                    "duplicate provenance record for {id:?}"
-                )));
-            }
+            db.insert_loaded_provenance(id, prov)?;
         } else if let Some(rest) = raw_line.strip_prefix("prov_param ") {
             let (id, key, val) = parse_meta_line(rest)?;
-            let prov = db.provenance.get_mut(&id).ok_or_else(|| {
+            let prov = db.provenance_mut(id).ok_or_else(|| {
                 AssetDbError::CorruptStore(format!("prov_param without prov for {id:?}"))
             })?;
             if prov.params.insert(key.clone(), val).is_some() {
@@ -211,9 +204,7 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<AssetDb, AssetDbError> {
         }
     }
 
-    for (from_id, to_id) in pending_deps {
-        db.add_dependency(from_id, to_id)?;
-    }
+    db.add_dependencies_batch_kahn(&pending_deps)?;
 
     Ok(db)
 }

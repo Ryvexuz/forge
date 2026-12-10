@@ -361,7 +361,7 @@ impl UsdRenderScene {
             scene.hierarchy.nodes.push(Node {
                 parent,
                 mesh: None,
-                transform: decompose_trs(&prim.local_transform_f64),
+                transform: crate::transform::decompose_affine_trs(&prim.local_transform_f64),
             });
             path_to_node.insert(prim.path.as_str(), node_idx);
         }
@@ -1165,12 +1165,9 @@ fn collect_texture_bindings(
 }
 
 fn normalize3(v: [f64; 3]) -> [f64; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-12 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        [0.0, 0.0, -1.0]
-    }
+    foundation::vec::DVec3::from_array(v)
+        .try_normalize(1e-12)
+        .map_or([0.0, 0.0, -1.0], foundation::vec::DVec3::to_array)
 }
 
 /// Approximate Planckian color-temperature tint normalized to D65 (~6500K).
@@ -1196,65 +1193,6 @@ fn kelvin_to_linear_rgb(kelvin: f32) -> [f32; 3] {
     [r.powf(2.2), g.powf(2.2), b.powf(2.2)]
 }
 
-fn decompose_trs(m: &[[f64; 4]; 4]) -> crate::transform::Transform {
-    use crate::math::{Quat, Vec3};
-    use crate::transform::Transform;
-
-    let translation = Vec3::new(m[0][3] as f32, m[1][3] as f32, m[2][3] as f32);
-    let sx = (m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]).sqrt();
-    let sy = (m[0][1] * m[0][1] + m[1][1] * m[1][1] + m[2][1] * m[2][1]).sqrt();
-    let sz_raw = (m[0][2] * m[0][2] + m[1][2] * m[1][2] + m[2][2] * m[2][2]).sqrt();
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    let sz = if det < 0.0 { -sz_raw } else { sz_raw };
-    let inv = |s: f64| if s.abs() > 1e-12 { 1.0 / s } else { 0.0 };
-    let (ix, iy, iz) = (inv(sx), inv(sy), inv(sz));
-    let r = [
-        [m[0][0] * ix, m[0][1] * iy, m[0][2] * iz],
-        [m[1][0] * ix, m[1][1] * iy, m[1][2] * iz],
-        [m[2][0] * ix, m[2][1] * iy, m[2][2] * iz],
-    ];
-    let trace = r[0][0] + r[1][1] + r[2][2];
-    let (x, y, z, w) = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        (
-            (r[2][1] - r[1][2]) / s,
-            (r[0][2] - r[2][0]) / s,
-            (r[1][0] - r[0][1]) / s,
-            0.25 * s,
-        )
-    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
-        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
-        (
-            0.25 * s,
-            (r[0][1] + r[1][0]) / s,
-            (r[0][2] + r[2][0]) / s,
-            (r[2][1] - r[1][2]) / s,
-        )
-    } else if r[1][1] > r[2][2] {
-        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
-        (
-            (r[0][1] + r[1][0]) / s,
-            0.25 * s,
-            (r[1][2] + r[2][1]) / s,
-            (r[0][2] - r[2][0]) / s,
-        )
-    } else {
-        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
-        (
-            (r[0][2] + r[2][0]) / s,
-            (r[1][2] + r[2][1]) / s,
-            0.25 * s,
-            (r[1][0] - r[0][1]) / s,
-        )
-    };
-    Transform {
-        translation,
-        rotation: Quat::new(x as f32, y as f32, z as f32, w as f32).unwrap_or(Quat::IDENTITY),
-        scale: Vec3::new(sx as f32, sy as f32, sz as f32),
-    }
-}
 
 struct NativeBridgeFns {
     _lib: &'static DynLib,

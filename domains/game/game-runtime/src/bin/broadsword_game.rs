@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use game_runtime::manifest::run_manifest_smoke_session;
 use game_runtime::play::{
     run_game_smoke_campaign, run_game_smoke_session_with_level, run_interactive_campaign,
     run_interactive_with_level_path,
@@ -21,6 +22,7 @@ fn main() -> ExitCode {
 
     let mut smoke_frames: Option<usize> = None;
     let mut level_path: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
     let mut campaign = false;
     let mut corrupt_sim = false;
     let mut i = 0usize;
@@ -33,6 +35,14 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 };
                 level_path = Some(PathBuf::from(val));
+            }
+            "--manifest" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("broadsword_game: error: --manifest requires an export_manifest.json path");
+                    return ExitCode::from(1);
+                };
+                manifest_path = Some(PathBuf::from(val));
             }
             "--smoke-frames" => {
                 i += 1;
@@ -56,7 +66,7 @@ fn main() -> ExitCode {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--smoke-frames <n>] [--corrupt-sim]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign."
+                    "Usage: broadsword-game [--campaign] [--level <path.bslevel>] [--manifest <export_manifest.json>] [--smoke-frames <n>] [--corrupt-sim]\n  Default (no args): opens interactive 3-stage 1280x720 desktop campaign."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -66,6 +76,44 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if let Some(ref m_path) = manifest_path {
+        let frames = smoke_frames.unwrap_or(8);
+        match run_manifest_smoke_session(m_path, frames) {
+            Ok(rep) => {
+                println!(
+                    "broadsword_game: ok manifest_verified=true level={} entities={} entity_names=[{}] glb_name={} glb_verts={} glb_tris={} glb_sha256={} png={}x{} png_sha256={} wav={}Hz/{}ch/{}frames wav_sha256={} frames={} score={}/{} dist_moved={:.2} drones_moved={} distinct_hashes={} adaptive_tris={} window={}",
+                    rep.level_name,
+                    rep.entity_count,
+                    rep.entity_names.join(","),
+                    rep.glb_name,
+                    rep.glb_verts,
+                    rep.glb_tris,
+                    rep.glb_sha256,
+                    rep.png_width,
+                    rep.png_height,
+                    rep.png_sha256,
+                    rep.wav_sample_rate,
+                    rep.wav_channels,
+                    rep.wav_frames,
+                    rep.wav_sha256,
+                    rep.frames,
+                    rep.score,
+                    rep.total_crystals,
+                    rep.dist_moved,
+                    rep.drones_moved,
+                    rep.distinct_hashes,
+                    rep.adaptive_tris,
+                    rep.window_backend
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("broadsword_game: manifest verification/smoke failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
     }
 
     let loaded_level = match level_path {

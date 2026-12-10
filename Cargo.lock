@@ -541,13 +541,21 @@ name = "desktop-studio"
 version = "0.1.0"
 dependencies = [
  "adaptive-geom",
+ "agent-api",
  "asset-db",
+ "brep-kernel",
  "color",
+ "eda-pcb",
  "editor-shell",
+ "fem",
  "foundation",
  "gpu",
  "live-link",
+ "mediaio",
  "nodegraph",
+ "path-tracer",
+ "rigid-body",
+ "scene",
  "studio-shell",
  "text",
  "timeline",
@@ -865,8 +873,10 @@ name = "game-runtime"
 version = "0.1.0"
 dependencies = [
  "adaptive-geom",
+ "agent-api",
  "asset-db",
  "live-link",
+ "mediaio",
 ]
 
 [[package]]

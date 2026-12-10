@@ -45,7 +45,7 @@ fn capability_registry_v1_covers_all_eight_domains_and_roundtrips_json() {
 }
 
 #[test]
-fn headless_json_workflow_configures_renders_enhances_compares_and_queries_asset_db() {
+fn headless_l0_protocol_configures_scene_queries_db_and_rejects_unwired_compute() {
     let mut sess = AgentSession::new(PolicyBudget::default());
 
     // 1. Inspect capabilities over JSON wire format.
@@ -66,7 +66,7 @@ fn headless_json_workflow_configures_renders_enhances_compares_and_queries_asset
         other => panic!("unexpected payload: {other:?}"),
     }
 
-    // 2. Configure scene entity, material, and lighting headlessly.
+    // 2. Configure scene entity, material, and lighting headlessly (pure L0 state/AssetDb).
     let scene_req = AgentRequest::new(
         "req-2",
         AgentOperation::ConfigureScene {
@@ -80,6 +80,8 @@ fn headless_json_workflow_configures_renders_enhances_compares_and_queries_asset
     );
     let scene_resp = AgentResponse::from_json(&sess.execute_json(&scene_req.to_json().unwrap())).unwrap();
     assert_eq!(scene_resp.status, ResponseStatus::Ok);
+    // Pure scene config must NOT fabricate fake 24-vert steel CAD parts in LiveDocument.
+    assert!(sess.doc.get_part("hero_chassis").is_none());
 
     let mat_req = AgentRequest::new(
         "req-3",
@@ -109,77 +111,48 @@ fn headless_json_workflow_configures_renders_enhances_compares_and_queries_asset
     let light_resp = AgentResponse::from_json(&sess.execute_json(&light_req.to_json().unwrap())).unwrap();
     assert_eq!(light_resp.status, ResponseStatus::Ok);
 
-    // 3. Render 256-spp reference and 4-spp candidate deterministically with locked seed.
-    let ref_req = AgentRequest::new(
+    // 3. Layer-0 must fail closed (zero silent shadow mocks) for compute-backed ops:
+    //    real execution is provided by Layer-3 `desktop-studio::CapabilityPipeline`.
+    let render_req = AgentRequest::new(
         "req-5",
         AgentOperation::InvokeRender {
             output_uri: "renders/ref_256.raw".into(),
             width: 32,
             height: 32,
-            samples_per_pixel: 256,
+            samples_per_pixel: 16,
             aovs: vec!["albedo".into(), "normal".into()],
             seed: 42,
         },
     );
-    let ref_resp = AgentResponse::from_json(&sess.execute_json(&ref_req.to_json().unwrap())).unwrap();
-    assert_eq!(ref_resp.status, ResponseStatus::Ok);
-    let ref_metrics = match ref_resp.payload.unwrap() {
-        ResponsePayload::RenderCompleted(m) => m,
-        other => panic!("unexpected render payload: {other:?}"),
-    };
-    assert_eq!(ref_metrics.byte_len, 8 + 32 * 32 * 4);
-    assert_eq!(ref_metrics.aovs_generated, vec!["albedo", "normal"]);
+    assert!(sess.preflight_request(&render_req).is_ok());
+    let render_resp = AgentResponse::from_json(&sess.execute_json(&render_req.to_json().unwrap())).unwrap();
+    assert_eq!(render_resp.status, ResponseStatus::Error);
+    assert_eq!(render_resp.error.unwrap().code, "unsupported_capability");
 
-    let cand_req = AgentRequest::new(
-        "req-6",
-        AgentOperation::InvokeRender {
-            output_uri: "renders/cand_4.raw".into(),
-            width: 32,
-            height: 32,
-            samples_per_pixel: 4,
-            aovs: vec![],
-            seed: 42,
-        },
-    );
-    let cand_resp = AgentResponse::from_json(&sess.execute_json(&cand_req.to_json().unwrap())).unwrap();
-    assert_eq!(cand_resp.status, ResponseStatus::Ok);
-
-    // 4. Faithful 2x upscale + denoise of the rendered frame.
     let enh_req = AgentRequest::new(
-        "req-7",
+        "req-6",
         AgentOperation::InvokeEnhancement {
-            input_uri: "renders/cand_4.raw".into(),
-            output_uri: "renders/cand_4_upscaled_64.raw".into(),
+            input_uri: "renders/ref_256.raw".into(),
+            output_uri: "renders/upscaled.raw".into(),
             scale_factor: 2,
             fidelity_mode: FidelityMode::FaithfulReconstruction,
             algorithm: "lanczos3".into(),
             denoise: true,
         },
     );
+    assert!(sess.preflight_request(&enh_req).is_ok());
     let enh_resp = AgentResponse::from_json(&sess.execute_json(&enh_req.to_json().unwrap())).unwrap();
-    assert_eq!(enh_resp.status, ResponseStatus::Ok);
-    match enh_resp.payload.unwrap() {
-        ResponsePayload::EnhancementCompleted(m) => {
-            assert_eq!(m.output_width, 64);
-            assert_eq!(m.output_height, 64);
-            assert!(m.denoised);
-        }
-        other => panic!("unexpected enhancement payload: {other:?}"),
-    }
+    assert_eq!(enh_resp.status, ResponseStatus::Error);
+    assert_eq!(enh_resp.error.unwrap().code, "unsupported_capability");
 
-    // 5. ControlledComparisonSpec comparing reference vs self and vs 4-spp candidate.
     let mut thresholds = BTreeMap::new();
     thresholds.insert("psnr_db".into(), 20.0);
     thresholds.insert("ssim".into(), 0.70);
     thresholds.insert("ciede2000".into(), 10.0);
-
     let spec = ControlledComparisonSpec {
         comparison_id: "cmp-001".into(),
         reference_uri: "renders/ref_256.raw".into(),
-        candidate_uris: vec![
-            "renders/ref_256.raw".into(),
-            "renders/cand_4.raw".into(),
-        ],
+        candidate_uris: vec!["renders/ref_256.raw".into()],
         metrics: vec![
             "rmse".into(),
             "psnr_db".into(),
@@ -194,38 +167,22 @@ fn headless_json_workflow_configures_renders_enhances_compares_and_queries_asset
         fidelity_mode: FidelityMode::FaithfulReconstruction,
         pass_thresholds: thresholds,
     };
-
-    // Spec JSON roundtrip.
     let spec_roundtrip = ControlledComparisonSpec::from_json(&spec.to_json().unwrap()).unwrap();
     assert_eq!(spec_roundtrip, spec);
 
-    let cmp_req = AgentRequest::new(
-        "req-8",
-        AgentOperation::RunControlledComparison { spec },
-    );
+    let cmp_req = AgentRequest::new("req-7", AgentOperation::RunControlledComparison { spec });
+    assert!(sess.preflight_request(&cmp_req).is_ok());
     let cmp_resp = AgentResponse::from_json(&sess.execute_json(&cmp_req.to_json().unwrap())).unwrap();
-    assert_eq!(cmp_resp.status, ResponseStatus::Ok);
-    match cmp_resp.payload.unwrap() {
-        ResponsePayload::ComparisonCompleted(report) => {
-            assert!(report.all_passed, "expected both self and 4spp to pass thresholds: {report:?}");
-            let self_cmp = &report.candidates[0];
-            assert!((self_cmp.metrics["ssim"] - 1.0).abs() < 1e-9);
-            assert!((self_cmp.metrics["ciede2000"] - 0.0).abs() < 1e-9);
-            assert!(self_cmp.metrics["psnr_db"] >= 90.0);
-            let noisy_cmp = &report.candidates[1];
-            assert!(noisy_cmp.metrics["rmse"] > 0.0);
-            assert!(noisy_cmp.metrics["psnr_db"] < 90.0);
-        }
-        other => panic!("unexpected comparison payload: {other:?}"),
-    }
+    assert_eq!(cmp_resp.status, ResponseStatus::Error);
+    assert_eq!(cmp_resp.error.unwrap().code, "unsupported_capability");
 
-    // 6. Query AssetDb via JSON request, including transitive dependents of renders/cand_4.raw.
+    // 4. Query AssetDb via JSON request, including transitive dependents of material asset.
     let query_req = AgentRequest::new(
-        "req-9",
+        "req-8",
         AgentOperation::QueryAssetDb {
-            uri_prefix: Some("renders/".into()),
-            kind: Some("texture".into()),
-            include_dependents_of: Some("renders/cand_4.raw".into()),
+            uri_prefix: Some("scene://".into()),
+            kind: Some("scene".into()),
+            include_dependents_of: Some("materials://hero_chassis/AnodizedGold".into()),
         },
     );
     let query_resp = AgentResponse::from_json(&sess.execute_json(&query_req.to_json().unwrap())).unwrap();
@@ -233,7 +190,7 @@ fn headless_json_workflow_configures_renders_enhances_compares_and_queries_asset
     match query_resp.payload.unwrap() {
         ResponsePayload::AssetQueryCompleted(q) => {
             assert_eq!(q.total_matched, 1);
-            assert_eq!(q.assets[0].uri, "renders/cand_4_upscaled_64.raw");
+            assert_eq!(q.assets[0].uri, "scene://entities/hero_chassis");
         }
         other => panic!("unexpected query payload: {other:?}"),
     }
@@ -242,20 +199,6 @@ fn headless_json_workflow_configures_renders_enhances_compares_and_queries_asset
 #[test]
 fn permission_boundaries_and_budgets_reject_silent_hallucination_and_over_budget_requests() {
     let mut sess = AgentSession::new(PolicyBudget::default());
-
-    // Seed input render frame.
-    let render = sess.execute_request(AgentRequest::new(
-        "seed",
-        AgentOperation::InvokeRender {
-            output_uri: "renders/in.raw".into(),
-            width: 8,
-            height: 8,
-            samples_per_pixel: 16,
-            aovs: vec![],
-            seed: 1,
-        },
-    ));
-    assert_eq!(render.status, ResponseStatus::Ok);
 
     // Generative enhancement is denied unless explicitly enabled in CapabilityPolicy.
     let denied_gen = sess.execute_request(AgentRequest::new(
@@ -272,12 +215,12 @@ fn permission_boundaries_and_budgets_reject_silent_hallucination_and_over_budget
     assert_eq!(denied_gen.status, ResponseStatus::Error);
     assert_eq!(denied_gen.error.unwrap().code, "policy_denied");
 
-    // Explicitly opting in allows GenerativeEnhancement.
+    // Explicitly opting in passes the policy gate; L0 still refuses to synthesize pixels without L3 backend.
     sess.set_capability_policy(CapabilityPolicy {
         allow_generative_enhancement: true,
         denied_capabilities: vec![],
     });
-    let allowed_gen = sess.execute_request(AgentRequest::new(
+    let enh_allowed_req = AgentRequest::new(
         "gen-ok",
         AgentOperation::InvokeEnhancement {
             input_uri: "renders/in.raw".into(),
@@ -287,8 +230,11 @@ fn permission_boundaries_and_budgets_reject_silent_hallucination_and_over_budget
             algorithm: "neural_gated".into(),
             denoise: false,
         },
-    ));
-    assert_eq!(allowed_gen.status, ResponseStatus::Ok);
+    );
+    assert!(sess.preflight_request(&enh_allowed_req).is_ok());
+    let allowed_gen = sess.execute_request(enh_allowed_req);
+    assert_eq!(allowed_gen.status, ResponseStatus::Error);
+    assert_eq!(allowed_gen.error.unwrap().code, "unsupported_capability");
 
     // Over-budget render resolution fails closed.
     let over_res = sess.execute_request(AgentRequest::new(

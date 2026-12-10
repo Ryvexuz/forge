@@ -9,6 +9,8 @@ description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta sn
 adaptive-geom = { path = "../../../core/adaptive-geom" }
 asset-db = { path = "../../../core/asset-db" }
 live-link = { path = "../../../core/live-link" }
+agent-api = { path = "../../../core/agent-api" }
+mediaio = { path = "../../../platform/mediaio" }
 
 [dev-dependencies]
 

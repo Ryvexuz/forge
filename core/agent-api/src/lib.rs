@@ -15,7 +15,7 @@ pub use capabilities::{
     CAPABILITY_SCHEMA_VERSION, CapabilityBudget, CapabilityDescriptor, CapabilityDomain,
     CapabilityRegistry, ParameterSpec, PermissionBoundary, PermissionScope,
 };
-pub use headless::{CapabilityPolicy, ConfiguredLight, ConfiguredMaterial};
+pub use headless::{CapabilityPolicy, ConfiguredLight, ConfiguredMaterial, preflight_request};
 pub use json::{JsonValue, parse_json, to_json_canonical, to_json_pretty};
 pub use protocol::{
     AgentErrorPayload, AgentOperation, AgentRequest, AgentResponse, AssetQueryReport,
@@ -169,6 +169,24 @@ impl AgentSession {
 
     pub fn capability_policy(&self) -> &CapabilityPolicy {
         &self.capability_policy
+    }
+
+    pub fn entities(&self) -> &BTreeMap<String, LevelEntity> {
+        &self.entities
+    }
+
+    pub fn materials(&self) -> &BTreeMap<String, ConfiguredMaterial> {
+        &self.materials
+    }
+
+    pub fn lights(&self) -> &BTreeMap<String, ConfiguredLight> {
+        &self.lights
+    }
+
+    /// Validates protocol version, capability policy, budgets, and parameters without
+    /// running Layer-3 compute backends.
+    pub fn preflight_request(&self, req: &AgentRequest) -> Result<(), AgentError> {
+        headless::preflight_request(self, req)
     }
 
     /// Execute a structured `v1` [`AgentRequest`] headlessly without GUI interaction.

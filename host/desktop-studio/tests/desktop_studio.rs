@@ -2276,11 +2276,18 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     assert_eq!(cli_manifest.field("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
     let exe_obj = cli_manifest.field("executable").unwrap();
     assert_eq!(exe_obj.field("present").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        exe_obj.field("package_path").and_then(JsonValue::as_str),
+        Some("broadsword-game.exe")
+    );
     let exe_sha = exe_obj.field("sha256").and_then(JsonValue::as_str).unwrap();
     assert_eq!(exe_sha.len(), 64);
+    assert!(cli_pkg_dir.join("broadsword-game.exe").is_file());
+    assert!(!cli_pkg_dir.join("broadsword-studio.exe").exists());
 
     let pkg_glb_bytes = std::fs::read(cli_pkg_dir.join("assets").join("hero_character.glb")).unwrap();
     assert_eq!(pkg_glb_bytes, custom_glb_bytes);
+    let expected_glb_sha = asset_db::sha256_hex(&custom_glb_bytes);
     let decoded_glb = import_glb_mesh_bytes(&pkg_glb_bytes).unwrap();
     assert_eq!(decoded_glb.name, "authored_pyramid_prop");
     assert_eq!(decoded_glb.indices.len(), 4);
@@ -2289,6 +2296,85 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     assert_eq!(pkg_lvl.name, "cliffside_custom_level");
     assert_eq!(pkg_lvl.entities.len(), 2);
     assert_eq!(pkg_lvl.entities[1].name, "cli_drone");
+
+    // 3. Genuine standalone execution in an isolated temp dir where broadsword-studio.exe does NOT exist.
+    let isolated_dir = std::env::temp_dir().join(format!("bs-isolated-game-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&isolated_dir);
+    std::fs::create_dir_all(isolated_dir.join("assets")).unwrap();
+    for rel in [
+        "broadsword-game.exe",
+        "export_manifest.json",
+        "PACKAGE_MANIFEST.txt",
+        "launch_playtest.bat",
+        "assets/level.bslevel",
+        "assets/hero_character.glb",
+        "assets/hero_albedo.png",
+        "assets/soundtrack.wav",
+        "assets/session.bssession",
+    ] {
+        std::fs::copy(cli_pkg_dir.join(rel), isolated_dir.join(rel)).unwrap();
+    }
+    assert!(!isolated_dir.join("broadsword-studio.exe").exists());
+
+    let mut cmd = std::process::Command::new(isolated_dir.join("broadsword-game.exe"));
+    cmd.current_dir(&isolated_dir)
+        .arg("--manifest")
+        .arg(isolated_dir.join("export_manifest.json"))
+        .arg("--smoke-frames")
+        .arg("8");
+    for (k, _) in std::env::vars() {
+        if k.starts_with("BROADSWORD_") || k.starts_with("CARGO_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let game_out = cmd.output().expect("launch standalone broadsword-game.exe");
+    let game_stdout = String::from_utf8_lossy(&game_out.stdout);
+    let game_stderr = String::from_utf8_lossy(&game_out.stderr);
+    assert!(
+        game_out.status.success(),
+        "standalone broadsword-game.exe failed: stdout={game_stdout} stderr={game_stderr}"
+    );
+    assert!(game_stdout.contains("manifest_verified=true"), "stdout={game_stdout}");
+    assert!(game_stdout.contains("level=cliffside_custom_level"), "stdout={game_stdout}");
+    assert!(game_stdout.contains("entities=2"), "stdout={game_stdout}");
+    assert!(game_stdout.contains("entity_names=[cli_spawn,cli_drone]"), "stdout={game_stdout}");
+    assert!(game_stdout.contains("glb_name=authored_pyramid_prop"), "stdout={game_stdout}");
+    assert!(
+        game_stdout.contains(&format!("glb_sha256={expected_glb_sha}")),
+        "stdout={game_stdout}"
+    );
+    assert!(!game_stdout.contains("dist_moved=0.00"), "expected nonzero motion: {game_stdout}");
+
+    // Negative control: tamper 1 byte of hero_character.glb -> broadsword-game.exe MUST fail closed!
+    let iso_glb_path = isolated_dir.join("assets").join("hero_character.glb");
+    let mut tampered_glb = std::fs::read(&iso_glb_path).unwrap();
+    tampered_glb[0] ^= 0xFF;
+    std::fs::write(&iso_glb_path, &tampered_glb).unwrap();
+    let tampered_out = std::process::Command::new(isolated_dir.join("broadsword-game.exe"))
+        .current_dir(&isolated_dir)
+        .arg("--manifest")
+        .arg(isolated_dir.join("export_manifest.json"))
+        .arg("--smoke-frames")
+        .arg("8")
+        .output()
+        .expect("launch tampered broadsword-game.exe");
+    assert!(
+        !tampered_out.status.success(),
+        "tampered asset must cause broadsword-game.exe to fail closed"
+    );
+    let _ = std::fs::remove_dir_all(&isolated_dir);
+
+    // Negative control: missing broadsword-game executable override must fail closed.
+    let bad_pkg_dir = resolve_scratch_file("bad_missing_exe_pkg");
+    let _ = std::fs::remove_dir_all(&bad_pkg_dir);
+    assert!(
+        desktop_studio::export_portable_game_package(
+            &bad_pkg_dir,
+            Some(std::path::Path::new("nonexistent_broadsword_game_xyz.exe")),
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&bad_pkg_dir);
 
     let smoke = run_smoke_session_with_options(
         Some(&cli_pkg_dir.join("assets").join("level.bslevel")),
@@ -2305,4 +2391,259 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     let _ = std::fs::remove_dir_all(&active_pkg_dir);
     let _ = std::fs::remove_dir_all(&cli_inputs_dir);
     let _ = std::fs::remove_dir_all(&cli_pkg_dir);
+}
+
+#[test]
+fn typed_units_negative_control_100mm_cad_to_fem_cantilever_and_rigid_body() {
+    use brep_kernel::brep::Solid;
+    use desktop_studio::capability_pipeline::{
+        default_brep_config, default_fem_config, execute_real_rigid_body_sim,
+    };
+    use fem::solve_cantilever_beam;
+    use live_link::{LengthUnit, LiveDocument, MaterialSpec, SpatialFrame, UpAxis};
+
+    // 100 mm x 20 mm x 20 mm Z-up corner CAD box in brep-kernel
+    let cfg = default_brep_config().unwrap();
+    let dims_mm = [100.0_f64, 20.0_f64, 20.0_f64];
+    let solid = Solid::box_mm(dims_mm[0], dims_mm[1], dims_mm[2], &cfg).unwrap();
+    let mp = solid.mass_properties().unwrap();
+    assert!((mp.volume_mm3 - 40_000.0).abs() < 1e-6);
+
+    let mat = MaterialSpec::structural_steel();
+    let mut doc = LiveDocument::new();
+    let rec = doc
+        .publish_cad_part_in_frame(
+            "cantilever_100mm",
+            dims_mm,
+            SpatialFrame::cad_brep(),
+            mat.clone(),
+            solid.vertices().len(),
+            solid.faces().len() * 2,
+        )
+        .unwrap();
+
+    // Verify 100 mm -> 0.100 m conversion and rigid mass within 0.1% of rho * V
+    assert!((rec.dimensions_m[0] - 0.100).abs() < 1e-12);
+    assert!((rec.dimensions_m[1] - 0.020).abs() < 1e-12);
+    assert!((rec.dimensions_m[2] - 0.020).abs() < 1e-12);
+    let expected_vol_m3 = LengthUnit::Millimeters.convert_volume(LengthUnit::Meters, mp.volume_mm3);
+    let expected_mass_kg = expected_vol_m3 * mat.density_kg_m3;
+    let rel_mass_err = (rec.phys.mass_kg - expected_mass_kg).abs() / expected_mass_kg;
+    assert!(rel_mass_err < 1e-3, "rigid mass error {rel_mass_err} >= 0.1%");
+
+    let body = doc.spawn_game_body("cantilever_100mm").unwrap();
+    assert_eq!(body.unit, LengthUnit::Meters);
+    assert_eq!(body.up_axis, UpAxis::YUp);
+    let rb_out = execute_real_rigid_body_sim(&body, 1.0, 12, 1.0 / 60.0).unwrap();
+    assert!((rb_out.mass_kg - expected_mass_kg).abs() / expected_mass_kg < 1e-3);
+    assert!(rb_out.final_y_m < 1.0, "expected Y-up gravity drop");
+
+    // FEM cantilever tip deflection matching Euler-Bernoulli analytical theory delta = P*L^3/(3*E*I) within 2%
+    let l_m = rec.dimensions_m[0];
+    let b_m = rec.dimensions_m[2];
+    let h_m = rec.dimensions_m[1];
+    let inertia_z = (b_m * h_m * h_m * h_m) / 12.0;
+    let tip_force_n = -50.0_f64;
+    let fem_cfg = default_fem_config();
+    let u = solve_cantilever_beam(l_m, mat.youngs_modulus_pa, inertia_z, tip_force_n, 16, &fem_cfg)
+        .unwrap();
+    let fem_tip_def = u[2 * 16].abs();
+    let analytical_tip_def = (tip_force_n.abs() * l_m.powi(3)) / (3.0 * mat.youngs_modulus_pa * inertia_z);
+    let rel_def_err = (fem_tip_def - analytical_tip_def).abs() / analytical_tip_def;
+    assert!(
+        rel_def_err < 0.02,
+        "FEM tip deflection {fem_tip_def:.6e} m vs analytical {analytical_tip_def:.6e} m (err={rel_def_err:.4})"
+    );
+}
+
+#[test]
+fn layer3_capability_pipeline_executes_real_domain_workflows_and_agent_ops() {
+    use agent_api::{
+        AgentOperation, AgentRequest, AgentSession, ControlledComparisonSpec, FidelityMode,
+        LightKind, PolicyBudget, ResponsePayload, ResponseStatus,
+    };
+    use desktop_studio::CapabilityPipeline;
+    use desktop_studio::capability_pipeline::{CadFemExportSpec, ScenePhysicsRenderSpec};
+    use desktop_studio::modes_ui::resolve_scratch_file;
+    use live_link::{LiveDocument, MaterialSpec};
+    use std::collections::BTreeMap;
+
+    let pipe = CapabilityPipeline::new();
+    assert!(!pipe.parameter_schemas().is_empty());
+
+    // 1. Multi-stage CAD -> FEM -> Export workflow
+    let cad_fem_dir = resolve_scratch_file("cap_pipe_cad_fem");
+    let _ = std::fs::remove_dir_all(&cad_fem_dir);
+    let mut doc = LiveDocument::new();
+    let cad_fem = pipe
+        .run_cad_fem_export(
+            &mut doc,
+            &CadFemExportSpec {
+                part_id: "bracket_mm".to_string(),
+                dims_mm: [240.0, 140.0, 80.0],
+                material: MaterialSpec::aluminum_6061(),
+                tip_load_kn: 8.0,
+            },
+            &cad_fem_dir,
+        )
+        .unwrap();
+    assert!(cad_fem.step_bytes > 200);
+    assert!(cad_fem.max_deflection_m > 0.0);
+    assert!(cad_fem_dir.join("bracket_mm.step").is_file());
+    assert!(cad_fem_dir.join("fem_solution.json").is_file());
+    let _ = std::fs::remove_dir_all(&cad_fem_dir);
+
+    // 2. Multi-stage Scene -> RigidBody -> PathTrace -> Denoise -> PNG Export workflow
+    let pt_dir = resolve_scratch_file("cap_pipe_pt");
+    let _ = std::fs::remove_dir_all(&pt_dir);
+    let pt_res = pipe
+        .run_scene_physics_pathtrace_export(
+            &mut doc,
+            &ScenePhysicsRenderSpec {
+                part_id: "drop_cube".to_string(),
+                dims_mm: [300.0, 300.0, 300.0],
+                material: MaterialSpec::structural_steel(),
+                drop_height_m: 1.5,
+                physics_steps: 10,
+                dt_s: 1.0 / 60.0,
+                width: 32,
+                height: 24,
+                spp: 2,
+                seed: 7,
+                denoise: true,
+            },
+            &pt_dir,
+        )
+        .unwrap();
+    assert!(pt_res.physics.final_y_m < 1.5);
+    assert_eq!(&pt_res.png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert!(pt_dir.join("render.png").is_file());
+    let _ = std::fs::remove_dir_all(&pt_dir);
+
+    // 3. Real AgentRequest execution via CapabilityPipeline (path-tracer + mediaio::upscale/denoise/visual_eval)
+    let mut sess = AgentSession::new(PolicyBudget::default());
+    for (id, op) in [
+        (
+            "s1",
+            AgentOperation::ConfigureScene {
+                entity_id: "hero_cube".into(),
+                role: "hero".into(),
+                position: [0.0, 0.5, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                visible: true,
+            },
+        ),
+        (
+            "m1",
+            AgentOperation::ConfigureMaterial {
+                entity_id: "hero_cube".into(),
+                material_name: "Copper".into(),
+                base_color: [0.90, 0.45, 0.25, 1.0],
+                roughness: 0.25,
+                metallic: 0.85,
+                albedo_texture_uri: None,
+            },
+        ),
+        (
+            "l1",
+            AgentOperation::ConfigureLighting {
+                light_id: "sun".into(),
+                light_type: LightKind::Directional,
+                direction_or_pos: [-0.4, -0.8, -0.3],
+                color_rgb: [1.0, 0.96, 0.90],
+                intensity: 1.4,
+                environment_hdri_uri: None,
+            },
+        ),
+    ] {
+        let r = pipe.execute_agent_request(&mut sess, AgentRequest::new(id, op));
+        assert_eq!(r.status, ResponseStatus::Ok);
+    }
+
+    let r_ref = pipe.execute_agent_request(
+        &mut sess,
+        AgentRequest::new(
+            "r-ref",
+            AgentOperation::InvokeRender {
+                output_uri: "renders/pt_ref.hdr".into(),
+                width: 24,
+                height: 24,
+                samples_per_pixel: 8,
+                aovs: vec!["albedo".into(), "normal".into()],
+                seed: 11,
+            },
+        ),
+    );
+    assert_eq!(r_ref.status, ResponseStatus::Ok);
+
+    let r_cand = pipe.execute_agent_request(
+        &mut sess,
+        AgentRequest::new(
+            "r-cand",
+            AgentOperation::InvokeRender {
+                output_uri: "renders/pt_cand.hdr".into(),
+                width: 24,
+                height: 24,
+                samples_per_pixel: 1,
+                aovs: vec!["albedo".into(), "normal".into()],
+                seed: 11,
+            },
+        ),
+    );
+    assert_eq!(r_cand.status, ResponseStatus::Ok);
+
+    let r_enh = pipe.execute_agent_request(
+        &mut sess,
+        AgentRequest::new(
+            "enh",
+            AgentOperation::InvokeEnhancement {
+                input_uri: "renders/pt_cand.hdr".into(),
+                output_uri: "renders/pt_cand_2x.hdr".into(),
+                scale_factor: 2,
+                fidelity_mode: FidelityMode::FaithfulReconstruction,
+                algorithm: "lanczos3".into(),
+                denoise: true,
+            },
+        ),
+    );
+    assert_eq!(r_enh.status, ResponseStatus::Ok);
+
+    let mut thresholds = BTreeMap::new();
+    thresholds.insert("psnr_db".into(), 15.0);
+    thresholds.insert("ciede2000".into(), 20.0);
+    let r_cmp = pipe.execute_agent_request(
+        &mut sess,
+        AgentRequest::new(
+            "cmp",
+            AgentOperation::RunControlledComparison {
+                spec: ControlledComparisonSpec {
+                    comparison_id: "l3-cmp".into(),
+                    reference_uri: "renders/pt_ref.hdr".into(),
+                    candidate_uris: vec!["renders/pt_ref.hdr".into(), "renders/pt_cand.hdr".into()],
+                    metrics: vec![
+                        "rmse".into(),
+                        "psnr_db".into(),
+                        "ssim".into(),
+                        "edge_similarity".into(),
+                        "ciede2000".into(),
+                        "silhouette_iou".into(),
+                    ],
+                    locked_seed: 11,
+                    locked_camera_id: None,
+                    roi_crop: Some([4, 4, 16, 16]),
+                    fidelity_mode: FidelityMode::FaithfulReconstruction,
+                    pass_thresholds: thresholds,
+                },
+            },
+        ),
+    );
+    assert_eq!(r_cmp.status, ResponseStatus::Ok);
+    match r_cmp.payload.unwrap() {
+        ResponsePayload::ComparisonCompleted(rep) => {
+            assert!((rep.candidates[0].metrics["ciede2000"] - 0.0).abs() < 1e-9);
+            assert!(rep.candidates[1].metrics["rmse"] > 0.0);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
 }

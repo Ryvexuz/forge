@@ -1,12 +1,14 @@
 //! Unified versioned asset database (`core/asset-db`, Node 5.1).
 
 mod cache;
+pub mod graph;
 mod lock;
 mod sha256;
 mod store;
 mod watcher;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -16,11 +18,19 @@ pub use cache::{
     CacheHitStatus, DerivedCache, DerivedCacheStats, DerivedEntry, DerivedKey, DerivedPutOutcome,
     GcReport, now_unix_ms,
 };
+pub use graph::{
+    EdgeAdj, EdgeDelta, EpochMark, FastMap, FastSet, FlatU32Set, MixHasher, PackedCsrGraph,
+    PackedCsrOverlayBranch,
+};
 pub use lock::{AdvisoryFileLock, LockPolicy};
 pub use sha256::{Sha256Hasher, sha256, sha256_hex, sha256_reader};
 pub use watcher::{
     AssetWatcher, WatchChange, WatchChangeKind, WatchChangeSet, WatchedFileState, WatcherConfig,
 };
+
+thread_local! {
+    static TLS_EPOCH_MARK: RefCell<EpochMark> = RefCell::new(EpochMark::new(0));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AssetId(pub u64);
@@ -189,17 +199,25 @@ struct Subscriber {
     queue: VecDeque<AssetEvent>,
 }
 
+struct AssetSlot {
+    generation: u32,
+    asset_id: AssetId,
+    record: Option<AssetRecord>,
+    /// Forward edges: dense slot indices that this asset depends on.
+    fwd: EdgeAdj,
+    /// Reverse edges: dense slot indices that depend on this asset.
+    rev: EdgeAdj,
+    provenance: Option<ProvenanceRecord>,
+}
+
 #[derive(Default)]
 pub struct AssetDb {
     next_id: u64,
-    records: BTreeMap<AssetId, AssetRecord>,
-    by_uri: HashMap<String, AssetId>,
-    /// Forward edges: `asset -> set of assets it depends on`.
-    deps: BTreeMap<AssetId, BTreeSet<AssetId>>,
-    /// Reverse edges: `dependency -> set of dependents`.
-    rev_deps: BTreeMap<AssetId, BTreeSet<AssetId>>,
-    /// Optional provenance metadata per asset record.
-    provenance: BTreeMap<AssetId, ProvenanceRecord>,
+    slots: Vec<AssetSlot>,
+    free_slots: Vec<u32>,
+    live_count: usize,
+    id_to_slot: FastMap<AssetId, (u32, u32)>,
+    by_uri: FastMap<String, AssetId>,
     subscribers: Vec<Subscriber>,
 }
 
@@ -209,6 +227,60 @@ impl AssetDb {
             next_id: 1,
             ..Self::default()
         }
+    }
+
+    #[inline]
+    fn slot_of(&self, id: AssetId) -> Option<u32> {
+        let &(idx, generation) = self.id_to_slot.get(&id)?;
+        let slot = self.slots.get(idx as usize)?;
+        if slot.generation == generation && slot.record.is_some() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn alloc_slot(&mut self, rec: AssetRecord) -> u32 {
+        let id = rec.id;
+        self.live_count += 1;
+        if let Some(idx) = self.free_slots.pop() {
+            let slot = &mut self.slots[idx as usize];
+            debug_assert!(slot.record.is_none());
+            slot.asset_id = id;
+            slot.record = Some(rec);
+            slot.fwd = EdgeAdj::default();
+            slot.rev = EdgeAdj::default();
+            slot.provenance = None;
+            self.id_to_slot.insert(id, (idx, slot.generation));
+            idx
+        } else {
+            let idx = u32::try_from(self.slots.len()).expect("asset slot count exceeds u32");
+            let generation = 1_u32;
+            self.slots.push(AssetSlot {
+                generation,
+                asset_id: id,
+                record: Some(rec),
+                fwd: EdgeAdj::default(),
+                rev: EdgeAdj::default(),
+                provenance: None,
+            });
+            self.id_to_slot.insert(id, (idx, generation));
+            idx
+        }
+    }
+
+    #[inline]
+    fn with_epoch_mark<R>(&self, f: impl FnOnce(&mut EpochMark) -> R) -> R {
+        let slot_cap = self.slots.len();
+        TLS_EPOCH_MARK.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                guard.ensure_len(slot_cap);
+                f(&mut guard)
+            } else {
+                let mut local = EpochMark::new(slot_cap as u32);
+                f(&mut local)
+            }
+        })
     }
 
     pub fn upsert(
@@ -223,17 +295,23 @@ impl AssetDb {
         let shared = Arc::new(payload);
 
         if let Some(&id) = self.by_uri.get(&uri_str) {
-            let rec = self.records.get_mut(&id).expect("indexed record");
-            if rec.content_hash == hash && rec.kind == kind && rec.metadata == metadata {
-                return id;
-            }
-            rec.kind = kind;
-            rec.version += 1;
-            rec.content_hash = hash;
-            rec.payload = shared;
-            rec.metadata = metadata;
-            let version = rec.version;
-            self.emit_change(id, &uri_str, kind, version, hash);
+            let slot_idx = self.slot_of(id).expect("indexed slot");
+            let version = {
+                let rec = self.slots[slot_idx as usize]
+                    .record
+                    .as_mut()
+                    .expect("indexed record");
+                if rec.content_hash == hash && rec.kind == kind && rec.metadata == metadata {
+                    return id;
+                }
+                rec.kind = kind;
+                rec.version += 1;
+                rec.content_hash = hash;
+                rec.payload = shared;
+                rec.metadata = metadata;
+                rec.version
+            };
+            self.emit_change_slot(slot_idx, id, &uri_str, kind, version, hash);
             return id;
         }
 
@@ -248,18 +326,20 @@ impl AssetDb {
             payload: shared,
             metadata,
         };
-        self.records.insert(id, rec);
+        let slot_idx = self.alloc_slot(rec);
         self.by_uri.insert(uri_str.clone(), id);
-        self.emit_change(id, &uri_str, kind, 1, hash);
+        self.emit_change_slot(slot_idx, id, &uri_str, kind, 1, hash);
         id
     }
 
     pub fn get(&self, id: AssetId) -> Option<&AssetRecord> {
-        self.records.get(&id)
+        let idx = self.slot_of(id)?;
+        self.slots[idx as usize].record.as_ref()
     }
 
     pub fn get_by_uri(&self, uri: &str) -> Option<&AssetRecord> {
-        self.by_uri.get(uri).and_then(|id| self.records.get(id))
+        let &id = self.by_uri.get(uri)?;
+        self.get(id)
     }
 
     pub fn set_provenance(
@@ -267,39 +347,43 @@ impl AssetDb {
         id: AssetId,
         provenance: ProvenanceRecord,
     ) -> Result<(), AssetDbError> {
-        if !self.records.contains_key(&id) {
+        let Some(idx) = self.slot_of(id) else {
             return Err(AssetDbError::NotFound(format!("{id:?}")));
-        }
+        };
         for parent in &provenance.parent_hashes {
             store::validate_sha256_hex(parent, "AssetDb provenance parent")?;
         }
-        self.provenance.insert(id, provenance);
+        self.slots[idx as usize].provenance = Some(provenance);
         Ok(())
     }
 
     pub fn provenance(&self, id: AssetId) -> Option<&ProvenanceRecord> {
-        self.provenance.get(&id)
+        let idx = self.slot_of(id)?;
+        self.slots[idx as usize].provenance.as_ref()
     }
 
     pub fn remove_by_uri(&mut self, uri: &str) -> Option<AssetRecord> {
         let id = self.by_uri.remove(uri)?;
-        let rec = self.records.remove(&id)?;
-        self.emit_change(id, uri, rec.kind, rec.version, rec.content_hash);
-        if let Some(targets) = self.deps.remove(&id) {
-            for target in targets {
-                if let Some(rev) = self.rev_deps.get_mut(&target) {
-                    rev.remove(&id);
-                }
-            }
-        }
-        if let Some(dependents) = self.rev_deps.remove(&id) {
-            for dep in dependents {
-                if let Some(fwd) = self.deps.get_mut(&dep) {
-                    fwd.remove(&id);
-                }
-            }
-        }
-        self.provenance.remove(&id);
+        let slot_idx = self.slot_of(id)?;
+        let rec = self.slots[slot_idx as usize].record.take()?;
+        self.emit_change_slot(slot_idx, id, uri, rec.kind, rec.version, rec.content_hash);
+
+        let targets = std::mem::take(&mut self.slots[slot_idx as usize].fwd);
+        targets.for_each(|target_slot| {
+            self.slots[target_slot as usize].rev.remove(slot_idx);
+        });
+
+        let dependents = std::mem::take(&mut self.slots[slot_idx as usize].rev);
+        dependents.for_each(|dep_slot| {
+            self.slots[dep_slot as usize].fwd.remove(slot_idx);
+        });
+
+        self.slots[slot_idx as usize].provenance = None;
+        self.slots[slot_idx as usize].generation =
+            self.slots[slot_idx as usize].generation.wrapping_add(1).max(1);
+        self.id_to_slot.remove(&id);
+        self.free_slots.push(slot_idx);
+        self.live_count -= 1;
         Some(rec)
     }
 
@@ -329,65 +413,144 @@ impl AssetDb {
         dependent: AssetId,
         depends_on: AssetId,
     ) -> Result<(), AssetDbError> {
-        if !self.records.contains_key(&dependent) {
+        let Some(dep_slot) = self.slot_of(dependent) else {
             return Err(AssetDbError::NotFound(format!("{dependent:?}")));
-        }
-        if !self.records.contains_key(&depends_on) {
+        };
+        let Some(target_slot) = self.slot_of(depends_on) else {
             return Err(AssetDbError::NotFound(format!("{depends_on:?}")));
-        }
-        if dependent == depends_on || self.reaches(depends_on, dependent) {
+        };
+        if dep_slot == target_slot || self.reaches_slot(target_slot, dep_slot) {
             return Err(AssetDbError::CycleDetected {
                 from: dependent,
                 to: depends_on,
             });
         }
-        self.deps.entry(dependent).or_default().insert(depends_on);
-        self.rev_deps.entry(depends_on).or_default().insert(dependent);
+        if self.slots[dep_slot as usize].fwd.insert(target_slot) {
+            self.slots[target_slot as usize].rev.insert(dep_slot);
+        }
         Ok(())
     }
 
+    /// Removes a dependency edge if present; returns `true` if the edge existed.
+    pub fn remove_dependency(&mut self, dependent: AssetId, depends_on: AssetId) -> bool {
+        let (Some(dep_slot), Some(target_slot)) =
+            (self.slot_of(dependent), self.slot_of(depends_on))
+        else {
+            return false;
+        };
+        if self.slots[dep_slot as usize].fwd.remove(target_slot) {
+            self.slots[target_slot as usize].rev.remove(dep_slot);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn transitive_dependents(&self, root: AssetId) -> Vec<AssetId> {
-        let mut seen = BTreeSet::new();
-        let mut q = VecDeque::new();
-        if let Some(direct) = self.rev_deps.get(&root) {
-            for &d in direct {
-                if seen.insert(d) {
-                    q.push_back(d);
+        self.with_epoch_mark(|scratch| self.transitive_dependents_with_scratch(root, scratch))
+    }
+
+    pub fn transitive_dependents_with_scratch(
+        &self,
+        root: AssetId,
+        scratch: &mut EpochMark,
+    ) -> Vec<AssetId> {
+        let Some(root_slot) = self.slot_of(root) else {
+            return Vec::new();
+        };
+        let slots = self.transitive_dependent_slots(root_slot, scratch);
+        let mut out: Vec<AssetId> = slots
+            .into_iter()
+            .map(|s| self.slots[s as usize].asset_id)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn transitive_dependent_slots(&self, root_slot: u32, scratch: &mut EpochMark) -> Vec<u32> {
+        scratch.ensure_len(self.slots.len());
+        scratch.reset();
+        scratch.mark_if_unseen(root_slot);
+        scratch.stack.push(root_slot);
+        let mut out = Vec::new();
+        while let Some(cur) = scratch.stack.pop() {
+            self.slots[cur as usize].rev.for_each(|d| {
+                if scratch.mark_if_unseen(d) {
+                    out.push(d);
+                    scratch.stack.push(d);
                 }
-            }
+            });
         }
-        while let Some(cur) = q.pop_front() {
-            if let Some(nexts) = self.rev_deps.get(&cur) {
-                for &d in nexts {
-                    if seen.insert(d) {
-                        q.push_back(d);
-                    }
-                }
-            }
-        }
-        seen.into_iter().collect()
+        out
     }
 
     pub fn asset_count(&self) -> usize {
-        self.records.len()
+        self.live_count
     }
 
     pub fn records(&self) -> impl Iterator<Item = &AssetRecord> {
-        self.records.values()
+        self.slots.iter().filter_map(|s| s.record.as_ref())
     }
 
     pub fn dependencies(&self, id: AssetId) -> Vec<AssetId> {
-        self.deps
-            .get(&id)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default()
+        let Some(idx) = self.slot_of(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(self.slots[idx as usize].fwd.len());
+        self.slots[idx as usize].fwd.for_each(|s| {
+            out.push(self.slots[s as usize].asset_id);
+        });
+        out.sort_unstable();
+        out
     }
 
     pub fn dependents(&self, id: AssetId) -> Vec<AssetId> {
-        self.rev_deps
-            .get(&id)
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default()
+        let Some(idx) = self.slot_of(id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(self.slots[idx as usize].rev.len());
+        self.slots[idx as usize].rev.for_each(|s| {
+            out.push(self.slots[s as usize].asset_id);
+        });
+        out.sort_unstable();
+        out
+    }
+
+    /// Creates an immutable CSR snapshot of the current dependency graph for read-heavy
+    /// queries and counterfactual overlay branching (`PackedCsrOverlayBranch`).
+    pub fn snapshot_packed_graph(&self) -> Arc<PackedCsrGraph> {
+        let mut live: Vec<(AssetId, u32)> = Vec::with_capacity(self.live_count);
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.record.is_some() {
+                live.push((slot.asset_id, idx as u32));
+            }
+        }
+        live.sort_unstable_by_key(|&(id, _)| id);
+
+        let mut slot_to_dense = vec![u32::MAX; self.slots.len()];
+        let mut idx_to_id = Vec::with_capacity(live.len());
+        let mut id_to_idx = FastMap::with_capacity_and_hasher(live.len(), Default::default());
+        let mut edge_count = 0usize;
+
+        for (dense_i, &(id, slot_idx)) in live.iter().enumerate() {
+            let dense_u32 = dense_i as u32;
+            slot_to_dense[slot_idx as usize] = dense_u32;
+            idx_to_id.push(id);
+            id_to_idx.insert(id, dense_u32);
+            edge_count += self.slots[slot_idx as usize].fwd.len();
+        }
+
+        let mut edges = Vec::with_capacity(edge_count);
+        for (dense_i, &(_, slot_idx)) in live.iter().enumerate() {
+            let u_dense = dense_i as u32;
+            self.slots[slot_idx as usize].fwd.for_each(|target_slot| {
+                let v_dense = slot_to_dense[target_slot as usize];
+                debug_assert_ne!(v_dense, u32::MAX);
+                edges.push((u_dense, v_dense));
+            });
+        }
+
+        PackedCsrGraph::from_sorted_ids_and_dense_edges(idx_to_id, id_to_idx, &edges)
     }
 
     /// Persist all records, metadata, dependency edges, and content-addressed blobs to `dir`.
@@ -400,26 +563,43 @@ impl AssetDb {
         store::load_db_from_dir(dir)
     }
 
-    fn reaches(&self, start: AssetId, target: AssetId) -> bool {
-        let mut visited = BTreeSet::new();
-        let mut stack = vec![start];
-        while let Some(cur) = stack.pop() {
-            if cur == target {
-                return true;
-            }
-            if !visited.insert(cur) {
-                continue;
-            }
-            if let Some(nexts) = self.deps.get(&cur) {
-                for &n in nexts {
-                    stack.push(n);
+    fn reaches_slot(&self, start_slot: u32, target_slot: u32) -> bool {
+        self.with_epoch_mark(|scratch| {
+            scratch.reset();
+            scratch.mark_if_unseen(start_slot);
+            scratch.stack.push(start_slot);
+            while let Some(cur) = scratch.stack.pop() {
+                if cur == target_slot {
+                    return true;
+                }
+                let mut found = false;
+                self.slots[cur as usize].fwd.for_each(|n| {
+                    if n == target_slot {
+                        found = true;
+                    } else if scratch.mark_if_unseen(n) {
+                        scratch.stack.push(n);
+                    }
+                });
+                if found {
+                    return true;
                 }
             }
-        }
-        false
+            false
+        })
     }
 
-    fn emit_change(&mut self, id: AssetId, uri: &str, kind: AssetKind, version: u64, hash: u64) {
+    fn emit_change_slot(
+        &mut self,
+        slot_idx: u32,
+        id: AssetId,
+        uri: &str,
+        kind: AssetKind,
+        version: u64,
+        hash: u64,
+    ) {
+        if self.subscribers.is_empty() {
+            return;
+        }
         let primary = AssetEvent {
             id,
             uri: uri.to_string(),
@@ -428,10 +608,14 @@ impl AssetDb {
             content_hash: hash,
             is_transitive: false,
         };
-        let dependents = self.transitive_dependents(id);
-        let mut dep_events = Vec::with_capacity(dependents.len());
-        for dep_id in dependents {
-            if let Some(rec) = self.records.get(&dep_id) {
+        let mut dep_slots = self.with_epoch_mark(|scratch| {
+            self.transitive_dependent_slots(slot_idx, scratch)
+        });
+        dep_slots.sort_unstable_by_key(|&s| self.slots[s as usize].asset_id);
+
+        let mut dep_events = Vec::with_capacity(dep_slots.len());
+        for dep_slot in dep_slots {
+            if let Some(rec) = self.slots[dep_slot as usize].record.as_ref() {
                 dep_events.push(AssetEvent {
                     id: rec.id,
                     uri: rec.uri.clone(),
@@ -453,6 +637,142 @@ impl AssetDb {
                 }
             }
         }
+    }
+
+    pub(crate) fn insert_loaded_record(&mut self, rec: AssetRecord) -> Result<(), AssetDbError> {
+        if self.slot_of(rec.id).is_some() {
+            return Err(AssetDbError::CorruptStore(format!(
+                "duplicate asset id {}",
+                rec.id.0
+            )));
+        }
+        if self.by_uri.contains_key(&rec.uri) {
+            return Err(AssetDbError::DuplicateUri(rec.uri));
+        }
+        self.by_uri.insert(rec.uri.clone(), rec.id);
+        self.alloc_slot(rec);
+        Ok(())
+    }
+
+    pub(crate) fn get_record_mut(&mut self, id: AssetId) -> Option<&mut AssetRecord> {
+        let idx = self.slot_of(id)?;
+        self.slots[idx as usize].record.as_mut()
+    }
+
+    pub(crate) fn insert_loaded_provenance(
+        &mut self,
+        id: AssetId,
+        prov: ProvenanceRecord,
+    ) -> Result<(), AssetDbError> {
+        let Some(idx) = self.slot_of(id) else {
+            return Err(AssetDbError::NotFound(format!("{id:?}")));
+        };
+        if self.slots[idx as usize].provenance.is_some() {
+            return Err(AssetDbError::CorruptStore(format!(
+                "duplicate provenance record for {id:?}"
+            )));
+        }
+        self.slots[idx as usize].provenance = Some(prov);
+        Ok(())
+    }
+
+    pub(crate) fn provenance_mut(&mut self, id: AssetId) -> Option<&mut ProvenanceRecord> {
+        let idx = self.slot_of(id)?;
+        self.slots[idx as usize].provenance.as_mut()
+    }
+
+    /// O(V + E) batch dependency insertion + Kahn topological cycle verification.
+    pub(crate) fn add_dependencies_batch_kahn(
+        &mut self,
+        edges: &[(AssetId, AssetId)],
+    ) -> Result<(), AssetDbError> {
+        if edges.is_empty() {
+            return Ok(());
+        }
+        for &(from_id, to_id) in edges {
+            let Some(from_slot) = self.slot_of(from_id) else {
+                return Err(AssetDbError::NotFound(format!("{from_id:?}")));
+            };
+            let Some(to_slot) = self.slot_of(to_id) else {
+                return Err(AssetDbError::NotFound(format!("{to_id:?}")));
+            };
+            if from_slot == to_slot {
+                return Err(AssetDbError::CycleDetected {
+                    from: from_id,
+                    to: to_id,
+                });
+            }
+            if self.slots[from_slot as usize].fwd.insert(to_slot) {
+                self.slots[to_slot as usize].rev.insert(from_slot);
+            }
+        }
+
+        // Kahn topological check in O(V + E).
+        let n = self.slots.len();
+        let mut out_deg = vec![0_u32; n];
+        let mut queue = VecDeque::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.record.is_some() {
+                let deg = slot.fwd.len() as u32;
+                out_deg[i] = deg;
+                if deg == 0 {
+                    queue.push_back(i as u32);
+                }
+            }
+        }
+
+        let mut visited = 0_usize;
+        while let Some(u) = queue.pop_front() {
+            visited += 1;
+            self.slots[u as usize].rev.for_each(|dep_slot| {
+                let d = &mut out_deg[dep_slot as usize];
+                if *d > 0 {
+                    *d -= 1;
+                    if *d == 0 {
+                        queue.push_back(dep_slot);
+                    }
+                }
+            });
+        }
+
+        if visited == self.live_count {
+            return Ok(());
+        }
+
+        // Walk unvisited nodes along edges with out_deg > 0 to pinpoint a concrete cycle edge.
+        let start = (0..n)
+            .find(|&i| self.slots[i].record.is_some() && out_deg[i] > 0)
+            .expect("cycle must contain at least one unvisited node") as u32;
+        let mut seen = vec![false; n];
+        let mut cur = start;
+        loop {
+            seen[cur as usize] = true;
+            let mut next_opt = None;
+            self.slots[cur as usize].fwd.for_each(|v| {
+                if next_opt.is_none() && out_deg[v as usize] > 0 {
+                    next_opt = Some(v);
+                }
+            });
+            let next = next_opt.expect("node with out_deg > 0 must have active successor");
+            if seen[next as usize] {
+                return Err(AssetDbError::CycleDetected {
+                    from: self.slots[cur as usize].asset_id,
+                    to: self.slots[next as usize].asset_id,
+                });
+            }
+            cur = next;
+        }
+    }
+
+    pub(crate) fn sorted_live_slot_ids(&self) -> Vec<(AssetId, u32)> {
+        let mut live: Vec<(AssetId, u32)> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.record.as_ref().map(|_| (s.asset_id, i as u32)))
+            .collect();
+        live.sort_unstable_by_key(|&(id, _)| id);
+        live
     }
 }
 

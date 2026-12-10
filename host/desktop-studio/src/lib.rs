@@ -1,6 +1,7 @@
 //! Broadsword Studio desktop application host (`groups/shell/desktop-studio`).
 
 pub mod background_jobs;
+pub mod capability_pipeline;
 pub mod live_viewport;
 pub mod modes_ui;
 pub mod sculpt;
@@ -8,6 +9,8 @@ pub mod session;
 pub mod ui_compositor;
 pub mod viewport;
 pub mod win32_host;
+
+pub use capability_pipeline::CapabilityPipeline;
 
 pub use session::{
     JsonValue, LatencyCsvLogger, LatencyCsvReport, ProceduralTextureGraph, StudioSessionData,
@@ -1690,16 +1693,26 @@ impl DesktopStudioApp {
         Ok(level)
     }
 
-    /// Exports the active CAD solid to STEP AP214 inside the resolved scratch folder and publishes to `LiveDocument`.
+    /// Exports the active CAD solid to STEP AP214 via real `brep-kernel`, converts physical bounds
+    /// through `SpatialFrame::cad_brep()` -> `SpatialFrame::rigid_body()`, writes to scratch, and publishes to `LiveDocument`.
     pub fn export_cad_step_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
-        let uri = apply_studio_action(&mut self.workspace, StudioAction::CadExportStep)?;
-        let cad = &self.workspace.interactive.cad;
-        let step_text =
-            export_parametric_step_ap214(cad.solid_name(), cad.dims_m, cad.fillet_r_m)?;
-        let out_path = write_scratch_text(&format!("{}.step", cad.solid_name()), &step_text)?;
+        self.workspace.switch_mode(StudioMode::Cad);
+        let res = capability_pipeline::execute_real_cad_solid(
+            &mut self.workspace.interactive.cad,
+            &mut self.workspace.context.doc,
+            live_link::MaterialSpec::aluminum_6061(),
+        )?;
+        let uri = format!("cad://exports/{}.step", res.part_id);
+        self.workspace.context.selected_uri = Some(uri.clone());
+        let out_path = write_scratch_text(&format!("{}.step", res.part_id), &res.step_text)?;
         self.last_step_export_path = Some(out_path.clone());
-        self.mode_status = format!("STEP {} ({}B)", uri, step_text.len());
-        Ok((out_path, step_text))
+        self.mode_status = format!(
+            "STEP {} ({}B, {} faces)",
+            uri,
+            res.step_text.len(),
+            res.face_count
+        );
+        Ok((out_path, res.step_text))
     }
 
     /// Exports the active CAD parametric solid to a binary `.stl` file inside scratch and `AssetDb`.
@@ -2419,23 +2432,30 @@ impl DesktopStudioApp {
             }
             ModeUiAction::EdaToggleCell { gx, gy } => {
                 if self.workspace.interactive.eda.toggle_trace(gx, gy) {
+                    let _ = capability_pipeline::execute_real_eda_drc(
+                        &mut self.workspace.interactive.eda,
+                    )?;
                     self.mode_status = format!("trace ({gx},{gy})");
                 }
             }
             ModeUiAction::EdaRunDrc => {
-                let v = self.workspace.interactive.eda.run_drc();
-                self.mode_status = format!("DRC: {v} violations");
+                let v = capability_pipeline::execute_real_eda_drc(
+                    &mut self.workspace.interactive.eda,
+                )?;
+                self.mode_status = format!("DRC: {v} violations (eda-pcb)");
             }
             ModeUiAction::EdaClearTraces => {
                 self.workspace.interactive.eda.clear_traces();
+                let _ = capability_pipeline::execute_real_eda_drc(
+                    &mut self.workspace.interactive.eda,
+                )?;
                 self.mode_status = "EDA traces cleared".to_string();
             }
             ModeUiAction::EdaExportGerber => {
-                let (uri, gbr, drl) = self
-                    .workspace
-                    .interactive
-                    .eda
-                    .export_gerber_and_publish(&mut self.workspace.context.doc)?;
+                let (uri, gbr, drl) = capability_pipeline::execute_real_eda_gerber(
+                    &mut self.workspace.interactive.eda,
+                    &mut self.workspace.context.doc,
+                )?;
                 self.workspace.context.selected_uri = Some(uri.clone());
                 let _ = write_scratch_text("eda-board.gbr", &gbr)?;
                 let _ = write_scratch_text("eda-board.drl", &drl)?;
@@ -2443,19 +2463,41 @@ impl DesktopStudioApp {
             }
             ModeUiAction::SimCyclePreset => {
                 self.workspace.interactive.sim.cycle_preset();
+                let _ = capability_pipeline::execute_real_fem_solve(
+                    &mut self.workspace.interactive.sim,
+                    &mut self.workspace.context.doc,
+                )?;
                 self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
             }
             ModeUiAction::SimAdjustLoad(delta) => {
                 self.workspace.interactive.sim.adjust_load(delta);
+                let _ = capability_pipeline::execute_real_fem_solve(
+                    &mut self.workspace.interactive.sim,
+                    &mut self.workspace.context.doc,
+                )?;
                 self.mode_status = format!("load: {:.0} kN", self.workspace.interactive.sim.load_kn);
             }
             ModeUiAction::SimAdjustStiffness(delta) => {
                 self.workspace.interactive.sim.adjust_stiffness(delta);
+                let _ = capability_pipeline::execute_real_fem_solve(
+                    &mut self.workspace.interactive.sim,
+                    &mut self.workspace.context.doc,
+                )?;
                 self.mode_status = format!("E: {:.0} GPa", self.workspace.interactive.sim.stiffness_gpa);
             }
             ModeUiAction::SimSolveAndPublish => {
-                let uri = apply_studio_action(&mut self.workspace, StudioAction::SimRunSolve)?;
-                self.mode_status = format!("FEM {} (d={:.2}mm)", uri, self.workspace.interactive.sim.max_deflection_mm);
+                self.workspace.switch_mode(StudioMode::Sim);
+                let res = capability_pipeline::execute_real_fem_solve(
+                    &mut self.workspace.interactive.sim,
+                    &mut self.workspace.context.doc,
+                )?;
+                self.workspace.context.selected_uri = Some(res.asset_uri.clone());
+                self.mode_status = format!(
+                    "FEM 3D {} (d={:.2}mm, {} tets)",
+                    res.asset_uri,
+                    self.workspace.interactive.sim.max_deflection_mm,
+                    res.tet_count
+                );
             }
         }
         Ok(())
@@ -3004,24 +3046,48 @@ impl DesktopStudioApp {
         Ok(job_id)
     }
 
-    /// Spawns a decoupled background simulation/solver job surviving window minimize/close.
+    /// Spawns a decoupled background `rigid-body` simulation job surviving window minimize/close.
     pub fn spawn_background_sim_job(&mut self, steps: usize) -> Result<u64, String> {
         let steps = steps.max(1);
         let job_id = self.bg_pool.spawn_job(format!("bg-sim-{steps}"), move |ctx| {
-            let mut acc = 0.0_f64;
+            use rigid_body::body::BodyDesc;
+            use rigid_body::step::World;
+            use rigid_body::Vec3;
+
+            let mut world = World::new(
+                capability_pipeline::default_rigid_settings()?,
+                Vec3::new(0.0, -9.81, 0.0),
+            )
+            .map_err(|e| e.to_string())?;
+            world
+                .add_body(&BodyDesc::static_box(
+                    Vec3::new(25.0, 0.5, 25.0),
+                    Vec3::new(0.0, -0.5, 0.0),
+                ))
+                .map_err(|e| e.to_string())?;
+            let body_id = world
+                .add_body(&BodyDesc::dynamic_box(
+                    12.5,
+                    Vec3::new(0.10, 0.10, 0.10),
+                    Vec3::new(0.0, 1.5, 0.0),
+                ))
+                .map_err(|e| e.to_string())?;
+
             for step in 0..steps {
                 if ctx.is_cancelled() {
                     return Ok("cancelled".to_string());
                 }
-                for j in 0..2000 {
-                    acc += ((step + j) as f64 * 0.001).sin().abs();
-                }
+                world.step(1.0 / 60.0).map_err(|e| e.to_string())?;
                 ctx.set_progress(
                     (step + 1) as f32 / steps as f32,
-                    format!("sim step {}/{}", step + 1, steps),
+                    format!("rigid-body step {}/{}", step + 1, steps),
                 );
             }
-            Ok(format!("sim solved {steps} steps (energy={acc:.2})"))
+            let body = world.arena.get(body_id).map_err(|e| e.to_string())?;
+            Ok(format!(
+                "rigid-body solved {steps} steps (y={:.4}m vy={:.4}m/s)",
+                body.position.y, body.linear_velocity.y
+            ))
         })?;
         self.viewport_inspector.background_jobs = self.bg_pool.snapshot();
         Ok(job_id)
@@ -3042,7 +3108,77 @@ impl DesktopStudioApp {
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
-        let outcome = execute_studio_preset(&mut self.workspace, self.active_studio)?;
+        let outcome = match self.active_studio {
+            StudioId::Cad => {
+                self.workspace.switch_mode(StudioMode::Cad);
+                let res = capability_pipeline::execute_real_cad_solid(
+                    &mut self.workspace.interactive.cad,
+                    &mut self.workspace.context.doc,
+                    live_link::MaterialSpec::aluminum_6061(),
+                )?;
+                let uri = format!("cad://exports/{}.step", res.part_id);
+                self.workspace.context.selected_uri = Some(uri.clone());
+                let rec = self
+                    .workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(&uri)
+                    .ok_or("missing stored CAD STEP artifact")?;
+                WorkflowOutcome {
+                    studio: StudioId::Cad,
+                    node: "4.5",
+                    artifact_uri: uri,
+                    asset_version: rec.version,
+                    content_hash: rec.content_hash,
+                }
+            }
+            StudioId::SimAnalysis => {
+                self.workspace.switch_mode(StudioMode::Sim);
+                let res = capability_pipeline::execute_real_fem_solve(
+                    &mut self.workspace.interactive.sim,
+                    &mut self.workspace.context.doc,
+                )?;
+                self.workspace.context.selected_uri = Some(res.asset_uri.clone());
+                let rec = self
+                    .workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(&res.asset_uri)
+                    .ok_or("missing stored FEM artifact")?;
+                WorkflowOutcome {
+                    studio: StudioId::SimAnalysis,
+                    node: "4.8",
+                    artifact_uri: res.asset_uri,
+                    asset_version: rec.version,
+                    content_hash: rec.content_hash,
+                }
+            }
+            StudioId::Eda => {
+                self.workspace.switch_mode(StudioMode::Eda);
+                let (uri, _, _) = capability_pipeline::execute_real_eda_gerber(
+                    &mut self.workspace.interactive.eda,
+                    &mut self.workspace.context.doc,
+                )?;
+                self.workspace.context.selected_uri = Some(uri.clone());
+                let rec = self
+                    .workspace
+                    .context
+                    .doc
+                    .db
+                    .get_by_uri(&uri)
+                    .ok_or("missing stored EDA artifact")?;
+                WorkflowOutcome {
+                    studio: StudioId::Eda,
+                    node: "4.10",
+                    artifact_uri: uri,
+                    asset_version: rec.version,
+                    content_hash: rec.content_hash,
+                }
+            }
+            _ => execute_studio_preset(&mut self.workspace, self.active_studio)?,
+        };
         self.last_outcome = Some(outcome.clone());
         self.verify_invariants()?;
         Ok(outcome)
@@ -4752,36 +4888,22 @@ impl DesktopStudioApp {
             ("assets/session.bssession", "session", sess_bytes),
         ];
 
-        let copy_candidate = exe_override.map(PathBuf::from).or_else(|| {
-            std::env::current_exe().ok().filter(|p| {
-                let name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                name == "broadsword-studio.exe" || name == "broadsword-studio"
-            })
-        });
-        let mut bundled_exe_info: Option<(String, usize, String)> = None;
-        if let Some(src_exe) = copy_candidate
-            && src_exe.is_file()
-        {
-            let exe_bytes = std::fs::read(&src_exe)
-                .map_err(|e| format!("failed to read exe {}: {e}", src_exe.display()))?;
-            let exe_sha = asset_db::sha256_hex(&exe_bytes);
-            let exe_size = exe_bytes.len();
-            let exe_name = src_exe
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("broadsword-studio.exe")
-                .to_string();
-            std::fs::write(out_dir.join("broadsword-studio.exe"), &exe_bytes)
-                .map_err(|e| format!("failed to copy studio exe into package: {e}"))?;
-            bundled_exe_info = Some((exe_name, exe_size, exe_sha));
-            manifest_entries.push(("broadsword-studio.exe", "executable", exe_bytes));
-        }
+        let src_exe = resolve_broadsword_game_exe(exe_override)?;
+        let exe_bytes = std::fs::read(&src_exe)
+            .map_err(|e| format!("failed to read game exe {}: {e}", src_exe.display()))?;
+        let exe_sha = asset_db::sha256_hex(&exe_bytes);
+        let exe_size = exe_bytes.len();
+        let exe_name = src_exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("broadsword-game.exe")
+            .to_string();
+        std::fs::write(out_dir.join("broadsword-game.exe"), &exe_bytes)
+            .map_err(|e| format!("failed to copy broadsword-game.exe into package: {e}"))?;
+        let bundled_exe_info = Some((exe_name, exe_size, exe_sha));
+        manifest_entries.push(("broadsword-game.exe", "executable", exe_bytes));
 
-        let bat_body = "@echo off\r\n\"%~dp0broadsword-studio.exe\" --level \"%~dp0assets\\level.bslevel\" --glb \"%~dp0assets\\hero_character.glb\" --session \"%~dp0assets\\session.bssession\" --play\r\n";
+        let bat_body = "@echo off\r\n\"%~dp0broadsword-game.exe\" --manifest \"%~dp0export_manifest.json\"\r\n";
         std::fs::write(out_dir.join("launch_playtest.bat"), bat_body.as_bytes())
             .map_err(|e| e.to_string())?;
         manifest_entries.push((
@@ -4898,7 +5020,7 @@ impl DesktopStudioApp {
         if let Some((name, size, sha)) = bundled_exe {
             let _ = writeln!(out, "    \"present\": true,");
             let _ = writeln!(out, "    \"file_name\": {},", json_escape(name));
-            let _ = writeln!(out, "    \"package_path\": \"broadsword-studio.exe\",");
+            let _ = writeln!(out, "    \"package_path\": \"broadsword-game.exe\",");
             let _ = writeln!(out, "    \"size_bytes\": {size},");
             let _ = writeln!(out, "    \"sha256\": {}", json_escape(sha));
         } else {
@@ -5042,6 +5164,46 @@ pub fn export_portable_game_package_with_cli(
         let _ = app.load_glb_from_path(p)?;
     }
     app.export_portable_game_package(out_dir, exe_override)
+}
+
+pub fn resolve_broadsword_game_exe(exe_override: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(p) = exe_override {
+        if p.is_file() {
+            return Ok(p.to_path_buf());
+        }
+        return Err(format!(
+            "explicit game executable not found at {}",
+            p.display()
+        ));
+    }
+    let names = if cfg!(windows) {
+        ["broadsword-game.exe", "broadsword-game"]
+    } else {
+        ["broadsword-game", "broadsword-game.exe"]
+    };
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        search_dirs.push(dir.to_path_buf());
+        if let Some(parent) = dir.parent() {
+            search_dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let td = PathBuf::from(target_dir);
+        search_dirs.push(td.join("release"));
+        search_dirs.push(td.join("debug"));
+    }
+    for dir in &search_dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err("standalone broadsword-game.exe not found (refusing to package broadsword-studio.exe or ship executable.present=false)".to_string())
 }
 
 /// Bundles a self-contained, relocatable game package (`assets/` + optional executable + `%~dp0`

@@ -1103,20 +1103,18 @@ fn xform_vec_norm(m: [f32; 12], v: [f32; 3]) -> [f32; 3] {
 
 #[inline]
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    (foundation::vec::Vec3::from_array(a) + foundation::vec::Vec3::from_array(b)).to_array()
 }
 
 #[inline]
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    (foundation::vec::Vec3::from_array(a) - foundation::vec::Vec3::from_array(b)).to_array()
 }
 
 #[inline]
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-6 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        [0.0, 1.0, 0.0]
-    }
+    foundation::vec::Vec3::from_array(v)
+        .try_normalize_scaled()
+        .unwrap_or(foundation::vec::Vec3::new(0.0, 1.0, 0.0))
+        .to_array()
 }
