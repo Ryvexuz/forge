@@ -1,5 +1,5 @@
 # CI for the forge workspace. No secrets, no deploy steps; third-party actions are pinned to full commit SHAs.
-# Same cargo steps as `broadsword check forge` (cargo build, cargo test), with Cargo.lock tracked for deterministic `--locked` builds.
+# Toolchain pinned via rust-toolchain.toml (1.100.0 + rustfmt, clippy); Cargo.lock tracked for deterministic `--locked` builds.
 name: ci
 
 on:
@@ -14,27 +14,28 @@ permissions:
 jobs:
   build-test:
     runs-on: windows-latest
-    env:
-      CARGO_PROFILE_DEV_OPT_LEVEL: "2"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: projects/forge
-      - name: Rust toolchain
+      - name: Verify pinned Rust toolchain
+        working-directory: projects/forge
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
+          rustc --version
+          cargo --version
       - name: Git identity (some tests make commits)
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
-      - name: FFmpeg & zstd fallback
+      - name: FFmpeg & zstd fallback (pinned Chocolatey versions)
         shell: pwsh
         run: |
-          choco install ffmpeg -y --no-progress
+          choco install ffmpeg --version=9.1.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
           if ($tarVer -notmatch 'zstd') {
-            choco install zstd -y --no-progress
+            choco install zstandard --version=1.6.0.20261206 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Stage CI Broadsword scratch root
@@ -73,6 +74,11 @@ jobs:
           key: native-${{ runner.os }}-${{ hashFiles('projects/forge/native/manifest.toml', 'projects/forge/platform/color/native/**', 'projects/forge/domains/cad/brep-kernel/native/**') }}
           restore-keys: |
             native-${{ runner.os }}-
+      - name: Cache Cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: projects/forge -> ../../build
+          prefix-key: win-build-test
       - name: Provision native dependencies (SHA-256 + License Gate)
         shell: pwsh
         run: |
@@ -99,49 +105,193 @@ jobs:
       - name: Build
         working-directory: projects/forge
         run: cargo build --locked --workspace --all-targets
-      - name: Test
+      - name: Test workspace & verify native integration suites (single pass, zero skips)
         working-directory: projects/forge
         shell: pwsh
         run: |
-          $log = cargo test --locked --workspace 2>&1
-          $rc = $LASTEXITCODE
-          $log | ForEach-Object { Write-Output $_ }
-          if ($rc -ne 0) {
-            $failLines = ($log | Select-String -CaseSensitive -Pattern 'FAILED|panicked at|error\[|error: test failed' | Select-Object -First 8 | ForEach-Object { $_.Line }) -join ' | '
-            if (-not $failLines) {
-              $failLines = (($log | Select-Object -Last 12) -join ' | ')
-            }
-            Write-Output "::error title=cargo test failure::$failLines"
-            exit $rc
-          }
-      - name: Verify native integration tests executed (zero skips)
-        working-directory: projects/forge
-        shell: pwsh
-        run: |
-          $suites = @(
-            @{ pkg = 'mediaio'; test = 'ffmpeg_native'; min = 5 },
-            @{ pkg = 'audio-dsp'; test = 'plugin'; min = 5 },
-            @{ pkg = 'debugger-profiler'; test = 'lldb_dap_e2e'; min = 6 },
-            @{ pkg = 'color'; test = 'ocio_native'; min = 6 },
-            @{ pkg = 'brep-kernel'; test = 'occt_native'; min = 4 },
-            @{ pkg = 'gis-core'; test = 'proj_gdal_native'; min = 5 },
-            @{ pkg = 'scene'; test = 'openusd_bridge'; min = 4 },
-            @{ pkg = 'mediaio'; test = 'denoise'; min = 4 },
-            @{ pkg = 'path-tracer'; test = 'embree_adversarial'; min = 3 }
+          @'
+          import json, pathlib, re, subprocess, sys
+
+          required = [
+              ("mediaio", "ffmpeg_native", 5),
+              ("audio-dsp", "plugin", 5),
+              ("debugger-profiler", "lldb_dap_e2e", 6),
+              ("color", "ocio_native", 6),
+              ("brep-kernel", "occt_native", 4),
+              ("gis-core", "proj_gdal_native", 5),
+              ("scene", "openusd_bridge", 4),
+              ("mediaio", "denoise", 4),
+              ("path-tracer", "embree_adversarial", 3),
+          ]
+
+          proc = subprocess.Popen(
+              ["cargo", "test", "--locked", "--workspace"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
           )
-          foreach ($s in $suites) {
-            $lines = cargo test --locked -p $s.pkg --test $s.test -- --nocapture 2>&1
-            $rc = $LASTEXITCODE
-            $lines | ForEach-Object { Write-Output $_ }
-            if ($rc -ne 0) { throw "$($s.pkg)::$($s.test) failed with exit $rc" }
-            $joined = ($lines | Out-String)
-            if ($joined -match 'test result:\s+ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+(\d+)\s+ignored') {
-              $passed = [int]$Matches[1]
-              $ignored = [int]$Matches[2]
-              if ($passed -lt $s.min -or $ignored -ne 0) {
-                throw "$($s.pkg)::$($s.test) unexpected counts: passed=$passed (min $($s.min)), ignored=$ignored"
-              }
-            } else {
-              throw "$($s.pkg)::$($s.test) did not emit passing test summary"
-            }
+          lines = []
+          for line in proc.stdout:
+              sys.stdout.write(line)
+              lines.append(line)
+          rc = proc.wait()
+          if rc != 0:
+              bad = [l.strip() for l in lines if any(m in l for m in ("FAILED", "panicked at", "error[", "error: test failed"))]
+              msg = " | ".join(bad[:8]) if bad else " | ".join(l.strip() for l in lines[-12:])
+              print(f"::error title=cargo test failure::{msg}")
+              sys.exit(rc)
+
+          meta = subprocess.run(
+              ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json"],
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+              check=True,
+          )
+          exe_to_suite = {}
+          for raw in meta.stdout.splitlines():
+              if not raw.startswith("{"):
+                  continue
+              d = json.loads(raw)
+              if d.get("reason") != "compiler-artifact" or not d.get("executable"):
+                  continue
+              pkg = d["package_id"].split("#")[0].split("/")[-1].split("@")[0].split(" ")[0]
+              tname = d["target"]["name"]
+              exe = pathlib.Path(d["executable"]).name.lower()
+              exe_to_suite[exe] = (pkg, tname)
+
+          running_re = re.compile(r"^\s*Running\s+.+?\((.+)\)\s*$")
+          summary_re = re.compile(r"test result:\s+ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+(\d+)\s+ignored")
+          seen = {}
+          current = None
+          for line in lines:
+              m_run = running_re.match(line)
+              if m_run:
+                  exe_name = pathlib.Path(m_run.group(1).strip()).name.lower()
+                  current = exe_to_suite.get(exe_name)
+                  continue
+              m_sum = summary_re.search(line)
+              if m_sum and current is not None:
+                  seen[current] = (int(m_sum.group(1)), int(m_sum.group(2)))
+                  current = None
+
+          for pkg, test, min_passed in required:
+              counts = seen.get((pkg, test))
+              if counts is None:
+                  raise SystemExit(f"{pkg}::{test} did not emit passing test summary in workspace run")
+              passed, ignored = counts
+              if passed < min_passed or ignored != 0:
+                  raise SystemExit(f"{pkg}::{test} unexpected counts: passed={passed} (min {min_passed}), ignored={ignored}")
+              print(f"verified native suite {pkg}::{test}: passed={passed}, ignored={ignored}")
+          '@ | python -I -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  check-linux:
+    # M4b will remove `--exclude desktop-studio` after cfg(windows) Win32 gating lands.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install C++ toolchain for native build scripts
+        run: sudo apt-get update && sudo apt-get install -y g++
+      - name: Cache Cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: linux-check
+      - name: Check workspace (Linux)
+        run: cargo check --locked --workspace --exclude desktop-studio --all-targets
+
+  clippy-ratchet:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Cache Cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: win-clippy-ratchet
+      - name: Ratcheted Clippy check (0 warnings on clean crates; 0 new warnings workspace-wide)
+        shell: pwsh
+        run: |
+          @'
+          import collections, json, subprocess, sys
+
+          # Legacy warning ceilings per crate (SPEC.md §4.8 ratchet).
+          # Any crate NOT listed here is enforced at 0 warnings (-D warnings semantics).
+          # As crates are cleaned in Stage 7, reduce or remove their entries here.
+          BASELINE_CAPS = {
+              "adaptive-geom": 3,
+              "animation-core": 2,
+              "asset-db": 4,
+              "character-assets": 2,
+              "compositor": 1,
+              "crash-sim": 14,
+              "desktop-studio": 17,
+              "destruction": 9,
+              "fem": 1,
+              "gpu": 4,
+              "mediaio": 1,
+              "nodegraph": 5,
+              "numerics": 24,
+              "path-tracer": 22,
+              "raster": 2,
+              "rigid-body": 2,
+              "scene": 1,
+              "semantic-index": 7,
+              "soft-body": 6,
           }
+
+          proc = subprocess.Popen(
+              ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--message-format=json"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+              encoding="utf-8",
+              errors="replace",
+          )
+          seen = collections.defaultdict(set)
+          rendered = collections.defaultdict(list)
+          for raw in proc.stdout:
+              if not raw.startswith("{"):
+                  continue
+              d = json.loads(raw)
+              if d.get("reason") != "compiler-message":
+                  continue
+              msg = d.get("message") or {}
+              if msg.get("level") != "warning":
+                  continue
+              pkg = d["package_id"].split("#")[0].split("/")[-1].split("@")[0].split(" ")[0]
+              code = (msg.get("code") or {}).get("code") or ""
+              spans = tuple(
+                  (s.get("file_name"), s.get("line_start"), s.get("column_start"))
+                  for s in (msg.get("spans") or [])
+                  if s.get("is_primary")
+              )
+              key = (code, msg.get("message") or "", spans)
+              if key not in seen[pkg]:
+                  seen[pkg].add(key)
+                  rendered[pkg].append(msg.get("rendered") or msg.get("message") or "")
+          stderr_text = proc.stderr.read()
+          rc = proc.wait()
+          if rc != 0:
+              sys.stderr.write(stderr_text)
+              raise SystemExit(f"cargo clippy failed with exit {rc}")
+
+          failures = []
+          for pkg in sorted(set(seen) | set(BASELINE_CAPS)):
+              count = len(seen.get(pkg, ()))
+              cap = BASELINE_CAPS.get(pkg, 0)
+              if count > cap:
+                  failures.append((pkg, count, cap))
+                  print(f"::error title=Clippy ratchet exceeded ({pkg})::{count} warnings > cap {cap}")
+                  for r in rendered[pkg]:
+                      print(r)
+              elif count < cap:
+                  print(f"ratchet progress: {pkg} warnings improved {cap} -> {count} (tighten BASELINE_CAPS)")
+
+          if failures:
+              raise SystemExit(f"clippy ratchet failed on {len(failures)} crate(s): {failures}")
+          print(f"clippy ratchet OK ({sum(len(v) for v in seen.values())} legacy warnings within caps; all other crates 0 warnings)")
+          '@ | python -I -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
