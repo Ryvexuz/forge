@@ -174,6 +174,15 @@ pub struct VehicleShellSim {
     extra_torques: Vec<Vec3>,
     vel_half: Vec<Vec3>,
     omega_half: Vec<Vec3>,
+    roll_pos: Vec<Vec3>,
+    roll_vel: Vec<Vec3>,
+    roll_rot: Vec<DQuat>,
+    roll_omega: Vec<Vec3>,
+}
+
+#[inline]
+fn dquat_finite(q: DQuat) -> bool {
+    q.w.is_finite() && q.x.is_finite() && q.y.is_finite() && q.z.is_finite()
 }
 
 impl VehicleShellSim {
@@ -183,6 +192,9 @@ impl VehicleShellSim {
         cfg: VehicleShellConfig,
     ) -> Result<Self, String> {
         spec.validate()?;
+        if !speed_mps.is_finite() || !cfg.dt_s.is_finite() || cfg.dt_s <= 0.0 {
+            return Err("invalid vehicle shell simulation speed or dt_s".into());
+        }
 
         let x_fa = 0.5 * spec.wheelbase_m;
         let x_ra = -0.5 * spec.wheelbase_m;
@@ -319,7 +331,7 @@ impl VehicleShellSim {
             }
             let n_ring = ring_yz.len();
             let c_mean = 0.5 * (w + h);
-            let h_fold = 0.99 * c_mean.powf(2.0 / 3.0) * t.powf(1.0 / 3.0);
+            let h_fold = 0.99 * libm::pow(c_mean, 2.0 / 3.0) * libm::pow(t, 1.0 / 3.0);
             let len = x_end - x_start;
 
             let mut rings = Vec::with_capacity(nx + 1);
@@ -327,11 +339,11 @@ impl VehicleShellSim {
             for ix in 0..=nx {
                 let x = x_start + (ix as f64 / nx as f64) * len;
                 let dist_tip = x_end - x;
-                let env = (-dist_tip / (3.0 * h_fold.max(dx_seg))).exp();
+                let env = libm::exp(-dist_tip / (3.0 * h_fold.max(dx_seg)));
                 let s_ax = if dx_seg > 1.2 * h_fold {
                     if (nx - ix) % 2 == 1 { 1.0 } else { -1.0 }
                 } else {
-                    (std::f64::consts::PI * dist_tip / h_fold).sin()
+                    libm::sin(std::f64::consts::PI * dist_tip / h_fold)
                 };
                 let mut ring = Vec::with_capacity(n_ring);
                 for &(y0, z0) in &ring_yz {
@@ -1046,6 +1058,10 @@ impl VehicleShellSim {
             extra_torques: vec![Vec3::ZERO; n_nodes],
             vel_half: vec![Vec3::ZERO; n_nodes],
             omega_half: vec![Vec3::ZERO; n_nodes],
+            roll_pos: vec![Vec3::ZERO; n_nodes],
+            roll_vel: vec![Vec3::ZERO; n_nodes],
+            roll_rot: vec![DQuat::IDENTITY; n_nodes],
+            roll_omega: vec![Vec3::ZERO; n_nodes],
         };
         sim.record_initial_energy();
         Ok(sim)
@@ -1287,7 +1303,7 @@ impl VehicleShellSim {
                 } else {
                     1.0
                 };
-                let trigger_decay = (-fm.eps_p_comp / 0.045).exp();
+                let trigger_decay = libm::exp(-fm.eps_p_comp / 0.045);
                 let plateau_hard = 0.08 * (fm.eps_p_comp / fm.kappa.max(0.1)).min(1.0);
                 let mut f_stat = (fm.pm_subgrid * fold_blend)
                     + (fm.p_peak_subgrid - fm.pm_subgrid) * trigger_decay * fold_blend
@@ -1297,7 +1313,7 @@ impl VehicleShellSim {
                     f_stat += (2.5 * fm.pm_subgrid) * over * over;
                 }
                 let rate_factor = if rate_on && eps_dot_comp > 0.0 {
-                    1.0 + (eps_dot_comp / fm.cs_d).max(0.0).powf(1.0 / fm.cs_p)
+                    1.0 + libm::pow((eps_dot_comp / fm.cs_d).max(0.0), 1.0 / fm.cs_p)
                 } else {
                     1.0
                 };
@@ -1656,8 +1672,49 @@ impl VehicleShellSim {
 
     pub fn step(&mut self) -> Result<(), String> {
         let h = self.cfg.dt_s;
+        if !h.is_finite() || h <= 0.0 {
+            return Err(format!("invalid vehicle shell step dt_s = {h}"));
+        }
         let half_h = 0.5 * h;
         let n = self.shell.nodes.len();
+        if self.roll_pos.len() != n {
+            self.roll_pos.resize(n, Vec3::ZERO);
+            self.roll_vel.resize(n, Vec3::ZERO);
+            self.roll_rot.resize(n, DQuat::IDENTITY);
+            self.roll_omega.resize(n, Vec3::ZERO);
+        }
+        for i in 0..n {
+            let nd = &self.shell.nodes[i];
+            if !nd.mass.is_finite() || nd.mass <= 0.0 || !nd.inertia.is_finite() || nd.inertia <= 0.0
+            {
+                return Err(format!(
+                    "non-finite or non-positive mass/inertia at shell vehicle node {i} (part {}) t={:.6}",
+                    nd.part_id, self.shell.time_s
+                ));
+            }
+            if !nd.pos.is_finite()
+                || !nd.vel.is_finite()
+                || !nd.omega.is_finite()
+                || !dquat_finite(nd.rot)
+                || !self.shell.forces_slice()[i].is_finite()
+                || !self.shell.torques_slice()[i].is_finite()
+                || !self.extra_forces[i].is_finite()
+                || !self.extra_torques[i].is_finite()
+            {
+                return Err(format!(
+                    "non-finite input state at shell vehicle node {i} (part {}) t={:.6}",
+                    nd.part_id, self.shell.time_s
+                ));
+            }
+            self.roll_pos[i] = nd.pos;
+            self.roll_vel[i] = nd.vel;
+            self.roll_rot[i] = nd.rot;
+            self.roll_omega[i] = nd.omega;
+        }
+        let prev_plastic = self.shell.plastic_loss_j;
+        let prev_damping = self.shell.damping_loss_j;
+        let prev_hg = self.shell.hg_viscous_loss_j;
+        let prev_eroded = self.shell.eroded_energy_j;
 
         for i in 0..n {
             let f_tot = self.shell.forces_slice()[i] + self.extra_forces[i];
@@ -1684,17 +1741,38 @@ impl VehicleShellSim {
         for i in 0..n {
             let f_tot = self.shell.forces_slice()[i] + self.extra_forces[i];
             let t_tot = self.shell.torques_slice()[i] + self.extra_torques[i];
-            let nd = &mut self.shell.nodes[i];
-            let inv_m = 1.0 / nd.mass;
-            let inv_i = 1.0 / nd.inertia;
-            let v_new = self.vel_half[i] + f_tot * (half_h * inv_m);
-            let w_new = self.omega_half[i] + t_tot * (half_h * inv_i);
-            if !v_new.is_finite() || !nd.pos.is_finite() || nd.pos.length_sq() > 1.0e8 {
+            let (v_new, w_new, bad, part_id, pos_snap) = {
+                let nd = &self.shell.nodes[i];
+                let inv_m = 1.0 / nd.mass;
+                let inv_i = 1.0 / nd.inertia;
+                let v_new = self.vel_half[i] + f_tot * (half_h * inv_m);
+                let w_new = self.omega_half[i] + t_tot * (half_h * inv_i);
+                let bad = !v_new.is_finite()
+                    || !w_new.is_finite()
+                    || !nd.pos.is_finite()
+                    || !dquat_finite(nd.rot)
+                    || nd.pos.length_sq() > 1.0e8;
+                (v_new, w_new, bad, nd.part_id, nd.pos)
+            };
+            if bad {
+                for j in 0..n {
+                    let nd = &mut self.shell.nodes[j];
+                    nd.pos = self.roll_pos[j];
+                    nd.vel = self.roll_vel[j];
+                    nd.rot = self.roll_rot[j];
+                    nd.omega = self.roll_omega[j];
+                }
+                self.shell.plastic_loss_j = prev_plastic;
+                self.shell.damping_loss_j = prev_damping;
+                self.shell.hg_viscous_loss_j = prev_hg;
+                self.shell.eroded_energy_j = prev_eroded;
+                self.compute_all_forces(false);
                 return Err(format!(
-                    "unstable shell vehicle state at node {i} (part {}) pos={:?} vel={:?} t={:.6}",
-                    nd.part_id, nd.pos, v_new, self.shell.time_s
+                    "unstable shell vehicle state at node {i} (part {}) pos={:?} vel={:?} omega={:?} t={:.6}",
+                    part_id, pos_snap, v_new, w_new, self.shell.time_s
                 ));
             }
+            let nd = &mut self.shell.nodes[i];
             nd.vel = v_new;
             nd.omega = w_new;
         }

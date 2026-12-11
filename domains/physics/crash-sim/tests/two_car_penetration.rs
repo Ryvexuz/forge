@@ -77,9 +77,11 @@ fn inputs_at(scripts: &[Vec<(f64, Input)>; 2], tick: u64, cfg: &Config) -> [Inpu
 
 // Copy of tests/two_car_sweep.rs::check_network_hash.
 fn check_network_hash(tick: u64, found: u64) {
+    // Cross-platform pure-Rust `libm::tanh` hashes (replaces MSVC-only `ucrtbase`
+    // 0x8c76e69f8437f16d / 0x00bec3e589a2d5ec).
     let expected = match tick {
-        99 => 0x8c76e69f8437f16d,
-        199 => 0x00bec3e589a2d5ec,
+        99 => 0x17f82ea810f0b278,
+        199 => 0x1355d814ab6aeb0d,
         _ => panic!("no network hash reference for tick={tick}, found={found:016x}"),
     };
     assert_eq!(found, expected, "tick={tick} found hash={found:016x}");

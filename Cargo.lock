@@ -468,6 +468,7 @@ version = "0.1.0"
 dependencies = [
  "ezpz",
  "foundation",
+ "libm",
  "rapier3d",
  "ruststep",
  "serde_json",

@@ -27,12 +27,15 @@ impl CsrMatrix {
             if r >= rows || c >= cols {
                 return Err(NumericsError::InvalidInput("triplet index out of bounds"));
             }
+            if !v.is_finite() {
+                return Err(NumericsError::InvalidInput("triplet contains non-finite value"));
+            }
             row_items[r].push((c, v));
         }
 
         let mut row_ptr = Vec::with_capacity(rows + 1);
         let mut col_idx = Vec::new();
-        let mut values = Vec::new();
+        let mut values: Vec<f64> = Vec::new();
         row_ptr.push(0);
 
         for mut items in row_items {
@@ -42,6 +45,9 @@ impl CsrMatrix {
                 if prev_c == Some(c) {
                     if let Some(last) = values.last_mut() {
                         *last += v;
+                        if !last.is_finite() {
+                            return Err(NumericsError::InvalidInput("duplicate triplet sum overflowed"));
+                        }
                     }
                 } else {
                     col_idx.push(c);
@@ -68,29 +74,50 @@ impl CsrMatrix {
                 got: format!("{}", x.len()),
             });
         }
+        if self.values.iter().any(|v| !v.is_finite()) || x.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput(
+                "sparse matrix or vector contains non-finite values",
+            ));
+        }
         let mut y = vec![0.0; self.rows];
         for r in 0..self.rows {
             let mut sum = 0.0;
             for idx in self.row_ptr[r]..self.row_ptr[r + 1] {
                 sum += self.values[idx] * x.data[self.col_idx[idx]];
             }
+            if !sum.is_finite() {
+                return Err(NumericsError::InvalidInput("sparse mul_vec produced non-finite output"));
+            }
             y[r] = sum;
         }
         Ok(DVector::from_vec(y))
     }
 
-    fn diagonal(&self) -> Vec<f64> {
+    fn inv_diagonal_spd(&self) -> Result<Vec<f64>, NumericsError> {
         let n = self.rows.min(self.cols);
-        let mut d = vec![1.0; n];
+        let mut inv_d = Vec::with_capacity(n);
         for r in 0..n {
+            let mut diag = None;
             for idx in self.row_ptr[r]..self.row_ptr[r + 1] {
-                if self.col_idx[idx] == r && self.values[idx].abs() > 1e-15 {
-                    d[r] = self.values[idx];
+                if self.col_idx[idx] == r {
+                    diag = Some(self.values[idx]);
                     break;
                 }
             }
+            let d = diag.ok_or(NumericsError::NotPositiveDefinite)?;
+            if !d.is_finite() {
+                return Err(NumericsError::InvalidInput("sparse matrix contains non-finite diagonal"));
+            }
+            if d <= 0.0 {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
+            let inv = 1.0 / d;
+            if !inv.is_finite() {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
+            inv_d.push(inv);
         }
-        d
+        Ok(inv_d)
     }
 
     /// Jacobi-preconditioned Conjugate Gradient for symmetric positive definite systems.
@@ -109,8 +136,14 @@ impl CsrMatrix {
                 got: format!("{}", b.len()),
             });
         }
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(NumericsError::InvalidInput("cg_solve requires finite tol >= 0"));
+        }
+        if self.values.iter().any(|v| !v.is_finite()) || b.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("sparse matrix or rhs contains non-finite values"));
+        }
         let n = self.rows;
-        let inv_diag: Vec<f64> = self.diagonal().into_iter().map(|d| 1.0 / d).collect();
+        let inv_diag = self.inv_diagonal_spd()?;
         let mut x = DVector::zeros(n);
         let mut r = b.clone();
         if r.norm_l2() <= tol {
@@ -119,6 +152,9 @@ impl CsrMatrix {
         let mut z = DVector::from_vec((0..n).map(|i| r.data[i] * inv_diag[i]).collect());
         let mut p = z.clone();
         let mut rz_old = r.dot(&z)?;
+        if !rz_old.is_finite() || rz_old <= 0.0 {
+            return Err(NumericsError::NotPositiveDefinite);
+        }
 
         for iter in 1..=max_iter {
             let ap = self.mul_vec(&p)?;
@@ -127,6 +163,9 @@ impl CsrMatrix {
                 return Err(NumericsError::NotPositiveDefinite);
             }
             let alpha = rz_old / p_ap;
+            if !alpha.is_finite() {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
             x.axpy(alpha, &p)?;
             r.axpy(-alpha, &ap)?;
             if r.norm_l2() <= tol {
@@ -136,7 +175,13 @@ impl CsrMatrix {
                 z.data[i] = r.data[i] * inv_diag[i];
             }
             let rz_new = r.dot(&z)?;
+            if !rz_new.is_finite() || rz_new < 0.0 {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
             let beta = rz_new / rz_old;
+            if !beta.is_finite() {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
             for i in 0..n {
                 p.data[i] = z.data[i] + beta * p.data[i];
             }
@@ -163,6 +208,12 @@ impl CsrMatrix {
                 got: format!("{}", b.len()),
             });
         }
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(NumericsError::InvalidInput("bicgstab_solve requires finite tol >= 0"));
+        }
+        if self.values.iter().any(|v| !v.is_finite()) || b.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("sparse matrix or rhs contains non-finite values"));
+        }
         let n = self.rows;
         let mut x = DVector::zeros(n);
         let mut r = b.clone();
@@ -178,16 +229,19 @@ impl CsrMatrix {
 
         for iter in 1..=max_iter {
             let rho = r_hat.dot(&r)?;
-            if rho.abs() <= 1e-30 {
+            if !rho.is_finite() || rho.abs() <= 1e-30 {
                 return Err(NumericsError::SingularMatrix);
             }
             let beta = (rho / rho_prev) * (alpha / omega);
+            if !beta.is_finite() {
+                return Err(NumericsError::SingularMatrix);
+            }
             for i in 0..n {
                 p.data[i] = r.data[i] + beta * (p.data[i] - omega * v.data[i]);
             }
             v = self.mul_vec(&p)?;
             let denom = r_hat.dot(&v)?;
-            if denom.abs() <= 1e-30 {
+            if !denom.is_finite() || denom.abs() <= 1e-30 {
                 return Err(NumericsError::SingularMatrix);
             }
             alpha = rho / denom;
@@ -201,13 +255,19 @@ impl CsrMatrix {
             }
             let t = self.mul_vec(&s)?;
             let tt = t.dot(&t)?;
-            if tt <= 1e-30 {
+            if !tt.is_finite() || tt <= 1e-30 {
                 return Err(NumericsError::SingularMatrix);
             }
             omega = t.dot(&s)? / tt;
+            if !omega.is_finite() {
+                return Err(NumericsError::SingularMatrix);
+            }
             for i in 0..n {
                 x.data[i] += alpha * p.data[i] + omega * s.data[i];
                 r.data[i] = s.data[i] - omega * t.data[i];
+            }
+            if !x.data.iter().all(|xi| xi.is_finite()) || !r.data.iter().all(|ri| ri.is_finite()) {
+                return Err(NumericsError::SingularMatrix);
             }
             if r.norm_l2() <= tol {
                 return Ok((x, iter));

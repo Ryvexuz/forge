@@ -281,3 +281,78 @@ fn fem_nedo_solves_large_strain_and_inversion_without_refactorization() {
         res_stvk.report.final_grad_rms / res_stvk.report.initial_grad_rms.max(1e-12),
     );
 }
+
+#[test]
+fn fem_adversarial_nan_inf_degenerate_and_cg_rejections() {
+    use fem::{
+        solve_tet3d_nonlinear_nedo, CsrBuilder, HyperelasticModel, NonlinearFemConfig,
+    };
+
+    let cfg = FemConfig::load_from_crate_dir(&crate_dir()).unwrap();
+
+    // 1. NaN node coordinates produce NaN det6 and must fail closed (never pass det6 <= 1e-18)
+    let mut bad_mesh = TetMesh::structured_box(1.0, 0.2, 0.2, 1, 1, 1);
+    bad_mesh.nodes[0].x = f64::NAN;
+    assert!(matches!(
+        solve_tet3d_elasticity(&bad_mesh, 70e9, 0.3, &[(0, 0.0)], &[], &cfg),
+        Err(SolverError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        solve_tet3d_thermal(&bad_mesh, 50.0, 0.0, &[(0, 100.0)], &cfg),
+        Err(SolverError::InvalidInput(_))
+    ));
+
+    // 2. Non-finite nodal forces and NaN beam inputs rejected explicitly
+    let good_mesh = TetMesh::structured_box(1.0, 0.2, 0.2, 1, 1, 1);
+    assert!(matches!(
+        solve_tet3d_elasticity(
+            &good_mesh,
+            70e9,
+            0.3,
+            &[(0, 0.0), (1, 0.0), (2, 0.0)],
+            &[(good_mesh.nodes.len() - 1, Vec3::new(f64::NAN, 0.0, 0.0))],
+            &cfg
+        ),
+        Err(SolverError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        solve_cantilever_beam(f64::NAN, 210e9, 1e-4, -10.0, 4, &cfg),
+        Err(SolverError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        cantilever_fundamental_omega1(1.0, f64::INFINITY, 1e-4, 1.0, 4),
+        Err(SolverError::InvalidInput(_))
+    ));
+
+    // 3. CsrMatrix::solve_cg rejects non-finite rhs, tol, or matrix entries
+    let mut builder = CsrBuilder::new(2, 16).unwrap();
+    builder.add_entry(0, 0, 2.0);
+    builder.add_entry(1, 1, 2.0);
+    builder.add_entry(0, 1, f64::NAN);
+    let bad_mat = builder.finish();
+    assert!(matches!(
+        bad_mat.solve_cg(&[1.0, 1.0], 50, 1e-10),
+        Err(SolverError::InvalidInput(_))
+    ));
+    let mut ok_builder = CsrBuilder::new(2, 16).unwrap();
+    ok_builder.add_entry(0, 0, 2.0);
+    ok_builder.add_entry(1, 1, 2.0);
+    let ok_mat = ok_builder.finish();
+    assert!(matches!(
+        ok_mat.solve_cg(&[f64::NAN, 1.0], 50, 1e-10),
+        Err(SolverError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ok_mat.solve_cg(&[1.0, 1.0], 50, f64::NAN),
+        Err(SolverError::InvalidInput(_))
+    ));
+
+    // 4. Nonlinear FEM rejects non-finite initial_positions / grad_tol
+    let mut nl_bad_init = good_mesh.nodes.clone();
+    nl_bad_init[0].y = f64::INFINITY;
+    let nl_cfg = NonlinearFemConfig::for_mesh(&good_mesh, HyperelasticModel::StableNeoHookean);
+    assert!(matches!(
+        solve_tet3d_nonlinear_nedo(&good_mesh, 1e5, 0.35, &[(0, Vec3::ZERO)], &[], Some(&nl_bad_init), &nl_cfg),
+        Err(SolverError::InvalidInput(_))
+    ));
+}

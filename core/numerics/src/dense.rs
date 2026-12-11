@@ -176,11 +176,19 @@ impl DMatrix {
                 got: format!("{}", v.len()),
             });
         }
+        if self.data.iter().any(|x| !x.is_finite()) || v.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput(
+                "matrix or vector contains non-finite values",
+            ));
+        }
         let mut out = DVector::zeros(self.rows);
         for r in 0..self.rows {
             let mut sum = 0.0;
             for c in 0..self.cols {
                 sum += self[(r, c)] * v.data[c];
+            }
+            if !sum.is_finite() {
+                return Err(NumericsError::InvalidInput("mul_vec produced non-finite output"));
             }
             out.data[r] = sum;
         }
@@ -298,6 +306,9 @@ impl DMatrix {
     }
 
     pub fn solve_lu_std(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
+        }
         self.lu_std()?.solve(b)
     }
 
@@ -375,6 +386,9 @@ impl DMatrix {
         if self.rows != self.cols {
             return Err(NumericsError::NotSquare);
         }
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
         let n = self.rows;
         let mut l = Self::zeros(n, n);
         for i in 0..n {
@@ -389,7 +403,11 @@ impl DMatrix {
                     }
                     l[(i, j)] = sum.sqrt();
                 } else {
-                    l[(i, j)] = sum / l[(j, j)];
+                    let v = sum / l[(j, j)];
+                    if !v.is_finite() {
+                        return Err(NumericsError::NotPositiveDefinite);
+                    }
+                    l[(i, j)] = v;
                 }
             }
         }
@@ -436,6 +454,9 @@ impl DMatrix {
                 got: format!("{}", b.len()),
             });
         }
+        if b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
+        }
         let l = self.cholesky_std()?;
         let n = l.rows;
         let mut y = vec![0.0; n];
@@ -445,6 +466,9 @@ impl DMatrix {
                 sum -= l[(i, k)] * y[k];
             }
             y[i] = sum / l[(i, i)];
+            if !y[i].is_finite() {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
         }
         let mut x = vec![0.0; n];
         for i in (0..n).rev() {
@@ -453,6 +477,9 @@ impl DMatrix {
                 sum -= l[(k, i)] * x[k];
             }
             x[i] = sum / l[(i, i)];
+            if !x[i].is_finite() {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
         }
         Ok(DVector::from_vec(x))
     }
@@ -605,6 +632,9 @@ impl DMatrix {
     ) -> Result<(DVector, Self), NumericsError> {
         if self.rows != self.cols {
             return Err(NumericsError::NotSquare);
+        }
+        if self.data.iter().any(|x| !x.is_finite()) || !tol.is_finite() || tol <= 0.0 {
+            return Err(NumericsError::InvalidInput("matrix or tol is non-finite / invalid"));
         }
         let n = self.rows;
         let mut a = self.clone();

@@ -72,7 +72,7 @@ pub fn solve_tet3d_elasticity(
 
     for &tet in &mesh.tets {
         let det6 = tet_det6(&mesh.nodes, tet);
-        if det6 <= 1e-18 {
+        if !det6.is_finite() || det6 <= 1e-18 {
             return Err(SolverError::InvalidInput("degenerate or inverted tetrahedron"));
         }
         let inv6 = 1.0 / det6;
@@ -145,8 +145,8 @@ pub fn solve_tet3d_elasticity(
 
     let mut rhs = vec![0.0_f64; n_dofs];
     for &(nid, f) in nodal_forces {
-        if nid >= mesh.nodes.len() {
-            return Err(SolverError::InvalidInput("force node out of range"));
+        if nid >= mesh.nodes.len() || !f.x.is_finite() || !f.y.is_finite() || !f.z.is_finite() {
+            return Err(SolverError::InvalidInput("invalid or non-finite nodal force"));
         }
         rhs[nid * 3] += f.x;
         rhs[nid * 3 + 1] += f.y;

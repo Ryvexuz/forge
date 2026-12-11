@@ -605,6 +605,15 @@ pub struct StructuralSim {
     torques: Vec<Vec3>,
     vel_half: Vec<Vec3>,
     omega_half: Vec<Vec3>,
+    roll_pos: Vec<Vec3>,
+    roll_vel: Vec<Vec3>,
+    roll_rot: Vec<DQuat>,
+    roll_omega: Vec<Vec3>,
+}
+
+#[inline]
+fn dquat_finite(q: DQuat) -> bool {
+    q.w.is_finite() && q.x.is_finite() && q.y.is_finite() && q.z.is_finite()
 }
 
 /// Summary metrics for a structural crash simulation run.
@@ -681,7 +690,15 @@ impl StructuralSim {
         speed_mps: f64,
         cfg: StructuralSolverConfig,
     ) -> Result<Self, String> {
-        if n_segs == 0 || length_m <= 0.0 || backing_mass_kg <= 0.0 {
+        if n_segs == 0
+            || !length_m.is_finite()
+            || length_m <= 0.0
+            || !backing_mass_kg.is_finite()
+            || backing_mass_kg <= 0.0
+            || !speed_mps.is_finite()
+            || !cfg.dt_s.is_finite()
+            || cfg.dt_s <= 0.0
+        {
             return Err("invalid single_rail parameters".into());
         }
         let pm = section.aj_mean_crush_force_n()?;
@@ -755,6 +772,10 @@ impl StructuralSim {
             torques: vec![Vec3::ZERO; n_nodes],
             vel_half: vec![Vec3::ZERO; n_nodes],
             omega_half: vec![Vec3::ZERO; n_nodes],
+            roll_pos: vec![Vec3::ZERO; n_nodes],
+            roll_vel: vec![Vec3::ZERO; n_nodes],
+            roll_rot: vec![DQuat::IDENTITY; n_nodes],
+            roll_omega: vec![Vec3::ZERO; n_nodes],
         };
         sim.record_initial_energy();
         Ok(sim)
@@ -767,6 +788,9 @@ impl StructuralSim {
         cfg: StructuralSolverConfig,
     ) -> Result<Self, String> {
         spec.validate()?;
+        if !speed_mps.is_finite() || !cfg.dt_s.is_finite() || cfg.dt_s <= 0.0 {
+            return Err("invalid structural simulation speed or dt_s".into());
+        }
         let n_segs = cfg.n_rail_segs.max(2);
 
         let x_fa = 0.5 * spec.wheelbase_m;
@@ -1221,6 +1245,10 @@ impl StructuralSim {
             torques: vec![Vec3::ZERO; n_nodes],
             vel_half: vec![Vec3::ZERO; n_nodes],
             omega_half: vec![Vec3::ZERO; n_nodes],
+            roll_pos: vec![Vec3::ZERO; n_nodes],
+            roll_vel: vec![Vec3::ZERO; n_nodes],
+            roll_rot: vec![DQuat::IDENTITY; n_nodes],
+            roll_omega: vec![Vec3::ZERO; n_nodes],
         };
         sim.record_initial_energy();
         Ok(sim)
@@ -1652,7 +1680,7 @@ impl StructuralSim {
                         b.max_eps_comp = eps_c;
                     }
                     // Smooth buckling trigger softening -> Abramowicz-Jones plateau -> densification
-                    let trigger_decay = (-b.eps_p_comp / 0.045).exp();
+                    let trigger_decay = libm::exp(-b.eps_p_comp / 0.045);
                     let plateau_hard = 0.08 * (b.eps_p_comp / b.kappa.max(0.1)).min(1.0);
                     let mut f_stat = b.pm_stat
                         + (b.p_peak_stat - b.pm_stat) * trigger_decay
@@ -1667,7 +1695,7 @@ impl StructuralSim {
                     // Cowper-Symonds strain-rate enhancement on active plastic loading
                     let rate_factor = if rate_on && eps_dot_comp > 0.0 {
                         let ratio = (eps_dot_comp / b.cs_d).max(0.0);
-                        1.0 + ratio.powf(1.0 / b.cs_p)
+                        1.0 + libm::pow(ratio, 1.0 / b.cs_p)
                     } else {
                         1.0
                     };
@@ -1823,8 +1851,42 @@ impl StructuralSim {
     /// Advances the simulation by one explicit velocity-Verlet substep of `self.cfg.dt_s`.
     pub fn step(&mut self) -> Result<(), String> {
         let h = self.cfg.dt_s;
+        if !h.is_finite() || h <= 0.0 {
+            return Err(format!("invalid structural step dt_s = {h}"));
+        }
         let half_h = 0.5 * h;
         let n = self.nodes.len();
+        if self.roll_pos.len() != n {
+            self.roll_pos.resize(n, Vec3::ZERO);
+            self.roll_vel.resize(n, Vec3::ZERO);
+            self.roll_rot.resize(n, DQuat::IDENTITY);
+            self.roll_omega.resize(n, Vec3::ZERO);
+        }
+        for i in 0..n {
+            let nd = &self.nodes[i];
+            if !nd.mass.is_finite() || nd.mass <= 0.0 || !nd.inertia.is_finite() || nd.inertia <= 0.0
+            {
+                return Err(format!(
+                    "non-finite or non-positive mass/inertia at node {i} at t={:.5} s",
+                    self.time_s
+                ));
+            }
+            if !nd.pos.is_finite()
+                || !nd.vel.is_finite()
+                || !nd.omega.is_finite()
+                || !dquat_finite(nd.rot)
+                || !self.forces[i].is_finite()
+                || !self.torques[i].is_finite()
+            {
+                return Err(format!("non-finite input state at node {i} at t={:.5} s", self.time_s));
+            }
+            self.roll_pos[i] = nd.pos;
+            self.roll_vel[i] = nd.vel;
+            self.roll_rot[i] = nd.rot;
+            self.roll_omega[i] = nd.omega;
+        }
+        let prev_plastic_loss = self.plastic_loss_j;
+        let prev_damping_loss = self.damping_loss_j;
 
         // If time == 0, forces are already initialized from record_initial_energy; otherwise reuse
         // end-of-step forces from previous step (Velocity-Verlet FSAL).
@@ -1854,7 +1916,21 @@ impl StructuralSim {
             let inv_i = 1.0 / self.nodes[i].inertia;
             let v_new = self.vel_half[i] + self.forces[i] * (half_h * inv_m);
             let w_new = self.omega_half[i] + self.torques[i] * (half_h * inv_i);
-            if !v_new.is_finite() || !self.nodes[i].pos.is_finite() {
+            if !v_new.is_finite()
+                || !w_new.is_finite()
+                || !self.nodes[i].pos.is_finite()
+                || !dquat_finite(self.nodes[i].rot)
+                || self.nodes[i].pos.length_sq() > 1.0e8
+            {
+                for j in 0..n {
+                    self.nodes[j].pos = self.roll_pos[j];
+                    self.nodes[j].vel = self.roll_vel[j];
+                    self.nodes[j].rot = self.roll_rot[j];
+                    self.nodes[j].omega = self.roll_omega[j];
+                }
+                self.plastic_loss_j = prev_plastic_loss;
+                self.damping_loss_j = prev_damping_loss;
+                self.compute_forces_and_torques(false);
                 return Err(format!("non-finite state at node {i} at t={:.5} s", self.time_s));
             }
             self.nodes[i].vel = v_new;

@@ -350,7 +350,7 @@ pub fn slope_angle(body: &Body, grip_frac: f64) -> Result<f64, String> {
             first.mu, first.wheel, t.mu, t.wheel
         ));
     }
-    Ok((grip_frac * first.mu).atan())
+    Ok(libm::atan(grip_frac * first.mu))
 }
 
 impl Car {
@@ -618,7 +618,7 @@ impl Car {
         if !w.p.steerable || self.steer == 0.0 {
             return fr.axle;
         }
-        let (s, c) = (self.steer * self.max_steer).sin_cos();
+        let (s, c) = libm::sincos(self.steer * self.max_steer);
         let right = fr.forward.cross(fr.up);
         let rolling = fr.forward * c + right * s;
         fr.up.cross(rolling)
@@ -954,7 +954,7 @@ impl Car {
 /// c_rr load radius once the rolling speed is well above v0. `Car::pre_step` applies it
 /// against the spin.
 pub fn rolling_resistance_moment(c_rr: f64, load: f64, radius: f64, spin: f64) -> f64 {
-    c_rr * load * radius * (spin.abs() * radius / ROLLING_RESISTANCE_RAMP_SPEED).tanh()
+    c_rr * load * radius * libm::tanh(spin.abs() * radius / ROLLING_RESISTANCE_RAMP_SPEED)
 }
 
 /// Add the aero drag of drag area `cda` (m^2) to `extra`: with v the chassis' centre-of-mass

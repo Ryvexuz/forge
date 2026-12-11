@@ -79,7 +79,13 @@ impl CsrBuilder {
             if fixed[r].is_some() {
                 continue;
             }
+            if !rhs[r].is_finite() {
+                return Err(SolverError::InvalidInput("rhs contains non-finite value"));
+            }
             for (&c, &krc) in row {
+                if !krc.is_finite() {
+                    return Err(SolverError::InvalidInput("matrix contains non-finite entry"));
+                }
                 if let Some(val) = fixed[c] {
                     rhs[r] -= krc * val;
                 }
@@ -91,6 +97,11 @@ impl CsrBuilder {
                 self.rows[r].insert(r, 1.0);
                 rhs[r] = val;
             } else {
+                for &v in self.rows[r].values() {
+                    if !v.is_finite() {
+                        return Err(SolverError::InvalidInput("matrix contains non-finite entry"));
+                    }
+                }
                 self.rows[r].retain(|&c, _| fixed[c].is_none());
             }
         }
@@ -141,6 +152,12 @@ impl CsrMatrix {
         if rhs.len() != self.n {
             return Err(SolverError::DimensionMismatch);
         }
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(SolverError::InvalidInput("solve_cg requires finite tol >= 0"));
+        }
+        if self.values.iter().any(|v| !v.is_finite()) || rhs.iter().any(|v| !v.is_finite()) {
+            return Err(SolverError::InvalidInput("matrix or rhs contains non-finite values"));
+        }
         let mut inv_diag = vec![0.0_f64; self.n];
         for r in 0..self.n {
             let mut d = 0.0;
@@ -159,9 +176,15 @@ impl CsrMatrix {
         let mut x = vec![0.0_f64; self.n];
         let mut r_vec = rhs.to_vec();
         let b_norm = dot(&r_vec, &r_vec).sqrt().max(1.0);
+        if !b_norm.is_finite() {
+            return Err(SolverError::InvalidInput("rhs norm is not finite"));
+        }
         let mut z_vec: Vec<f64> = r_vec.iter().zip(&inv_diag).map(|(r, d)| r * d).collect();
         let mut p_vec = z_vec.clone();
         let mut rz_old = dot(&r_vec, &z_vec);
+        if !rz_old.is_finite() {
+            return Err(SolverError::InvalidInput("non-finite initial CG inner product"));
+        }
         if rz_old.sqrt() <= tol * b_norm {
             return Ok(x);
         }
@@ -173,18 +196,31 @@ impl CsrMatrix {
                 return Err(SolverError::SingularSystem);
             }
             let alpha = rz_old / denom;
+            if !alpha.is_finite() {
+                return Err(SolverError::SingularSystem);
+            }
             for i in 0..self.n {
                 x[i] += alpha * p_vec[i];
                 r_vec[i] -= alpha * ap[i];
             }
-            if dot(&r_vec, &r_vec).sqrt() <= tol * b_norm {
+            let r_norm = dot(&r_vec, &r_vec).sqrt();
+            if !r_norm.is_finite() {
+                return Err(SolverError::SingularSystem);
+            }
+            if r_norm <= tol * b_norm {
                 return Ok(x);
             }
             for i in 0..self.n {
                 z_vec[i] = r_vec[i] * inv_diag[i];
             }
             let rz_new = dot(&r_vec, &z_vec);
+            if !rz_new.is_finite() || rz_new < 0.0 {
+                return Err(SolverError::SingularSystem);
+            }
             let beta = rz_new / rz_old;
+            if !beta.is_finite() {
+                return Err(SolverError::SingularSystem);
+            }
             for i in 0..self.n {
                 p_vec[i] = z_vec[i] + beta * p_vec[i];
             }

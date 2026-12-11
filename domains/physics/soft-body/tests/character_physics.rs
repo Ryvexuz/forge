@@ -1589,3 +1589,60 @@ fn pure_xpbd_profile_runtime_and_accuracy_benchmark() {
     assert_eq!(r_t_xpbd.max_cloth_skin_penetration_m, 0.0);
     assert!(r_t_xpbd.max_vertex_speed < 1e-3);
 }
+
+#[test]
+fn adversarial_nan_inf_zero_mass_and_bad_config_rejected() {
+    use soft_body::multibody::ArticulatedSkeleton;
+    use soft_body::{simulate_panel, SoftBodyError};
+
+    let base = build_test_character_bundle();
+
+    // 1. NaN dt / negative stiffness rejected by config.validate()
+    let mut bad_cfg = SoftBodyConfig::default();
+    bad_cfg.dt = f64::NAN;
+    assert!(matches!(
+        simulate_bundle(&mut base.clone(), &bad_cfg),
+        Err(SoftBodyError::InvalidConfig(_))
+    ));
+    let mut neg_cfg = SoftBodyConfig::default();
+    neg_cfg.cloth_pin_stiffness = -1.0;
+    assert!(matches!(
+        simulate_panel(&base, &base.turnaround.panels[0], &neg_cfg),
+        Err(SoftBodyError::InvalidConfig(_))
+    ));
+
+    // 2. NaN / non-positive bone mass rejected by ArticulatedSkeleton::new (never silently clamped to 0.1)
+    let mut nan_mass_skel = base.skeleton.clone();
+    nan_mass_skel.bones[0].mass_kg = f64::NAN;
+    assert!(matches!(
+        ArticulatedSkeleton::new(&nan_mass_skel, &base.turnaround.panels[0].pose, Vec3::ZERO),
+        Err(SoftBodyError::InvalidConfig(_))
+    ));
+    let mut zero_mass_skel = base.skeleton.clone();
+    zero_mass_skel.bones[0].mass_kg = 0.0;
+    assert!(matches!(
+        ArticulatedSkeleton::new(&zero_mass_skel, &base.turnaround.panels[0].pose, Vec3::ZERO),
+        Err(SoftBodyError::InvalidConfig(_))
+    ));
+
+    // 3. step_with_options rejects non-finite dt / kp
+    let mut mb = ArticulatedSkeleton::new(
+        &base.skeleton,
+        &base.turnaround.panels[0].pose,
+        Vec3::new(0.0, -9.81, 0.0),
+    )
+    .unwrap();
+    assert!(matches!(
+        mb.step_with_options(f64::NAN, 100.0, 20.0, 0.9, 4, true),
+        Err(SoftBodyError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        mb.step_with_options(0.0, 100.0, 20.0, 0.9, 4, true),
+        Err(SoftBodyError::InvalidConfig(_))
+    ));
+
+    // 4. Direct simulate_panel rejects NaN submesh vertex positions (bundle validation enforced)
+    let mut bad_bundle = base.clone();
+    bad_bundle.submeshes[0].positions[0][0] = f32::NAN;
+    assert!(simulate_panel(&bad_bundle, &bad_bundle.turnaround.panels[0], &SoftBodyConfig::default()).is_err());
+}

@@ -748,10 +748,12 @@ fn follow_pair_had_impulse_before_refusal() {
             race.multi().last_impulse_keys()
         );
         if tick == 99 || tick == 199 {
+            // Cross-platform pure-Rust `libm::tanh` hashes (replaces MSVC-only `ucrtbase`
+            // 0x8c76e69f8437f16d / 0x00bec3e589a2d5ec which differed by 1 ULP from Linux glibc).
             let expected = if tick == 99 {
-                0x8c76e69f8437f16d
+                0x17f82ea810f0b278
             } else {
-                0x00bec3e589a2d5ec
+                0x1355d814ab6aeb0d
             };
             assert_eq!(race.state_hash(), expected, "tick={tick}");
         }

@@ -482,3 +482,111 @@ fn adversarial_resting_sleep_stability() {
     assert_eq!(sleeping_count, 10, "all 10 resting boxes should enter sleep");
     assert!(ke < 1e-6, "sleeping stack should have near-zero KE, got {ke}");
 }
+
+#[test]
+fn adversarial_rapier_overflow_nan_joint_and_vel_rejected() {
+    use rigid_body::body::{Body, BodyArena};
+    use rigid_body::joints::JointArena;
+    use rigid_body::rapier_backend::RapierBackendState;
+    use rigid_body::Quat;
+
+    let (_, settings) = load_crate_settings();
+    let mut state = RapierBackendState::new(&settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let mut arena = BodyArena::new(16);
+
+    let b1 = arena
+        .insert(
+            &BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(0.0, 2.0, 0.0)),
+            &settings,
+        )
+        .unwrap();
+    let b2 = arena
+        .insert(
+            &BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(2.0, 2.0, 0.0)),
+            &settings,
+        )
+        .unwrap();
+    state.insert_body(arena.get(b1).unwrap()).unwrap();
+    state.insert_body(arena.get(b2).unwrap()).unwrap();
+
+    // 1. Direct RapierBackendState::set_velocity rejects NaN / Inf / f32-overflow
+    assert!(matches!(
+        state.set_velocity(b1, Vec3::new(f64::NAN, 0.0, 0.0), Vec3::ZERO),
+        Err(PhysicsError::NonFinite { .. })
+    ));
+    assert!(matches!(
+        state.set_velocity(b1, Vec3::new(1e50, 0.0, 0.0), Vec3::ZERO),
+        Err(PhysicsError::NonFinite { .. })
+    ));
+
+    // 2. World(Rapier3d) & direct RapierBackendState::add_joint reject NaN & f32-overflow joints
+    let mut rw = RapierRigidWorld::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let rb1 = rw
+        .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(0.0, 2.0, 0.0)))
+        .unwrap();
+    let rb2 = rw
+        .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(2.0, 2.0, 0.0)))
+        .unwrap();
+    assert!(rw
+        .add_joint(JointKind::Distance {
+            body_a: rb1,
+            body_b: rb2,
+            local_anchor_a: Vec3::ZERO,
+            local_anchor_b: Vec3::ZERO,
+            target_distance: f64::NAN,
+        })
+        .is_err());
+
+    let mut wide_settings = settings.clone();
+    wide_settings.rigid31_coord_abs_max = 1e60;
+    let mut wide_joints = JointArena::new(8);
+    let jid = wide_joints
+        .add_joint(
+            JointKind::Distance {
+                body_a: b1,
+                body_b: b2,
+                local_anchor_a: Vec3::new(1e50, 0.0, 0.0),
+                local_anchor_b: Vec3::ZERO,
+                target_distance: 1.0,
+            },
+            &arena,
+            &wide_settings,
+        )
+        .unwrap();
+    let j_overflow = wide_joints.iter().find(|j| j.id == jid).unwrap();
+    assert!(matches!(
+        state.add_joint(j_overflow),
+        Err(PhysicsError::NonFinite { .. })
+    ));
+
+    // 3. Direct RapierBackendState::insert_body rejects f32-overflowing mass/position
+    let bad_body = Body {
+        id: BodyId::new(9, 0),
+        kind: BodyKind::Dynamic {
+            mass: 1e50,
+            inv_mass: 1e-50,
+            inertia_local: Vec3::ONE,
+            inv_inertia_local: Vec3::ONE,
+        },
+        shape: rigid_body::body::Shape::Box {
+            half_extents: Vec3::splat(0.5),
+        },
+        position: Vec3::ZERO,
+        orientation: Quat::IDENTITY,
+        linear_velocity: Vec3::ZERO,
+        angular_velocity: Vec3::ZERO,
+        pseudo_linear_velocity: Vec3::ZERO,
+        pseudo_angular_velocity: Vec3::ZERO,
+        restitution: 0.0,
+        friction: 0.5,
+        active: true,
+    };
+    assert!(matches!(
+        state.insert_body(&bad_body),
+        Err(PhysicsError::NonFinite { .. })
+    ));
+
+    // 4. Direct RapierBackendState::step rejects zero / non-finite dt
+    assert!(state.step(0.0, &mut arena, &settings).is_err());
+    assert!(state.step(f64::NAN, &mut arena, &settings).is_err());
+}

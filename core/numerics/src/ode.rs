@@ -20,8 +20,11 @@ pub fn rk4<F>(
 where
     F: FnMut(f64, &[f64]) -> Vec<f64>,
 {
-    if steps == 0 || t1 <= t0 {
-        return Err(NumericsError::InvalidInput("rk4 requires steps > 0 and t1 > t0"));
+    if steps == 0 || !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return Err(NumericsError::InvalidInput("rk4 requires steps > 0 and finite t1 > t0"));
+    }
+    if y0.iter().any(|v| !v.is_finite()) {
+        return Err(NumericsError::InvalidInput("rk4 initial state contains non-finite values"));
     }
     let n = y0.len();
     let h = (t1 - t0) / (steps as f64);
@@ -33,22 +36,41 @@ where
     ys.push(y.clone());
 
     let mut tmp = vec![0.0; n];
+    let check_rhs = |k: &[f64]| -> Result<(), NumericsError> {
+        if k.len() != n {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{n}"),
+                got: format!("{}", k.len()),
+            });
+        }
+        if k.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("rk4 rhs returned non-finite derivative"));
+        }
+        Ok(())
+    };
     for step in 0..steps {
         let k1 = rhs(t, &y);
+        check_rhs(&k1)?;
         for i in 0..n {
             tmp[i] = y[i] + 0.5 * h * k1[i];
         }
         let k2 = rhs(t + 0.5 * h, &tmp);
+        check_rhs(&k2)?;
         for i in 0..n {
             tmp[i] = y[i] + 0.5 * h * k2[i];
         }
         let k3 = rhs(t + 0.5 * h, &tmp);
+        check_rhs(&k3)?;
         for i in 0..n {
             tmp[i] = y[i] + h * k3[i];
         }
         let k4 = rhs(t + h, &tmp);
+        check_rhs(&k4)?;
         for i in 0..n {
             y[i] += (h / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+            if !y[i].is_finite() {
+                return Err(NumericsError::InvalidInput("rk4 step produced non-finite state"));
+            }
         }
         t = if step + 1 == steps { t1 } else { t0 + ((step + 1) as f64) * h };
         ts.push(t);
@@ -70,8 +92,18 @@ pub fn rk45<F>(
 where
     F: FnMut(f64, &[f64]) -> Vec<f64>,
 {
-    if t1 <= t0 || rtol <= 0.0 || atol <= 0.0 {
+    if !t0.is_finite()
+        || !t1.is_finite()
+        || t1 <= t0
+        || !rtol.is_finite()
+        || rtol <= 0.0
+        || !atol.is_finite()
+        || atol <= 0.0
+    {
         return Err(NumericsError::InvalidInput("invalid interval or tolerances"));
+    }
+    if y0.iter().any(|v| !v.is_finite()) {
+        return Err(NumericsError::InvalidInput("rk45 initial state contains non-finite values"));
     }
     let n = y0.len();
     let mut t = t0;
@@ -115,7 +147,20 @@ where
     let e6 = 22.0 / 525.0;
     let e7 = -1.0 / 40.0;
 
+    let check_rhs = |k: &[f64]| -> Result<(), NumericsError> {
+        if k.len() != n {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{n}"),
+                got: format!("{}", k.len()),
+            });
+        }
+        if k.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("rk45 rhs returned non-finite derivative"));
+        }
+        Ok(())
+    };
     let mut k1 = rhs(t, &y);
+    check_rhs(&k1)?;
     for _ in 0..max_steps {
         if t >= t1 {
             return Ok(OdeSolution { t: ts, y: ys });
@@ -128,29 +173,38 @@ where
             stage[i] = y[i] + h * a21 * k1[i];
         }
         let k2 = rhs(t + c2 * h, &stage);
+        check_rhs(&k2)?;
         for i in 0..n {
             stage[i] = y[i] + h * (a31 * k1[i] + a32 * k2[i]);
         }
         let k3 = rhs(t + c3 * h, &stage);
+        check_rhs(&k3)?;
         for i in 0..n {
             stage[i] = y[i] + h * (a41 * k1[i] + a42 * k2[i] + a43 * k3[i]);
         }
         let k4 = rhs(t + c4 * h, &stage);
+        check_rhs(&k4)?;
         for i in 0..n {
             stage[i] = y[i] + h * (a51 * k1[i] + a52 * k2[i] + a53 * k3[i] + a54 * k4[i]);
         }
         let k5 = rhs(t + c5 * h, &stage);
+        check_rhs(&k5)?;
         for i in 0..n {
             stage[i] =
                 y[i] + h * (a61 * k1[i] + a62 * k2[i] + a63 * k3[i] + a64 * k4[i] + a65 * k5[i]);
         }
         let k6 = rhs(t + h, &stage);
+        check_rhs(&k6)?;
 
         let mut y_next = vec![0.0; n];
         for i in 0..n {
             y_next[i] = y[i] + h * (b1 * k1[i] + b3 * k3[i] + b4 * k4[i] + b5 * k5[i] + b6 * k6[i]);
+            if !y_next[i].is_finite() {
+                return Err(NumericsError::InvalidInput("rk45 step produced non-finite state"));
+            }
         }
         let k7 = rhs(t + h, &y_next);
+        check_rhs(&k7)?;
 
         let mut err_norm = 0.0_f64;
         for i in 0..n {
@@ -159,6 +213,9 @@ where
             err_norm += (err_i / scale) * (err_i / scale);
         }
         err_norm = (err_norm / (n.max(1) as f64)).sqrt();
+        if !err_norm.is_finite() {
+            return Err(NumericsError::InvalidInput("rk45 error norm became non-finite"));
+        }
 
         if err_norm <= 1.0 {
             t += h;
@@ -191,8 +248,11 @@ pub fn backward_euler<F>(
 where
     F: FnMut(f64, &[f64]) -> Vec<f64>,
 {
-    if steps == 0 || t1 <= t0 {
-        return Err(NumericsError::InvalidInput("backward_euler requires steps > 0 and t1 > t0"));
+    if steps == 0 || !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return Err(NumericsError::InvalidInput("backward_euler requires steps > 0 and finite t1 > t0"));
+    }
+    if y0.iter().any(|v| !v.is_finite()) {
+        return Err(NumericsError::InvalidInput("backward_euler initial state contains non-finite values"));
     }
     let n = y0.len();
     let h = (t1 - t0) / (steps as f64);
@@ -209,13 +269,20 @@ where
         let mut converged = false;
         for _iter in 0..30 {
             let f_val = rhs(t_next, &y_next);
+            if f_val.len() != n || f_val.iter().any(|v| !v.is_finite()) {
+                return Err(NumericsError::InvalidInput("backward_euler rhs returned invalid or non-finite values"));
+            }
             let mut g = vec![0.0; n];
             let mut norm_g = 0.0;
             for i in 0..n {
                 g[i] = y_next[i] - y[i] - h * f_val[i];
                 norm_g += g[i] * g[i];
             }
-            if norm_g.sqrt() <= 1e-12 {
+            let norm_g_l2 = norm_g.sqrt();
+            if !norm_g_l2.is_finite() {
+                return Err(NumericsError::InvalidInput("backward_euler residual became non-finite"));
+            }
+            if norm_g_l2 <= 1e-12 {
                 converged = true;
                 break;
             }
@@ -225,6 +292,9 @@ where
                 let mut y_pert = y_next.clone();
                 y_pert[j] += eps;
                 let f_pert = rhs(t_next, &y_pert);
+                if f_pert.len() != n || f_pert.iter().any(|v| !v.is_finite()) {
+                    return Err(NumericsError::InvalidInput("backward_euler perturbed rhs returned non-finite values"));
+                }
                 for i in 0..n {
                     jac[(i, j)] -= h * (f_pert[i] - f_val[i]) / eps;
                 }

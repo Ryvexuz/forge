@@ -176,6 +176,45 @@ impl SymplecticEuler {
         if self.error.is_some() {
             return;
         }
+        if !h.is_finite() || h <= 0.0 {
+            self.fail(format!("substep {} has invalid step h = {h}", self.substep));
+            return;
+        }
+        if !gravity.is_finite() {
+            self.fail(format!(
+                "substep {} has non-finite gravity = {gravity}",
+                self.substep
+            ));
+            return;
+        }
+        if mass.len() != pos.len() || vel.len() != pos.len() {
+            self.fail(format!(
+                "state length mismatch at substep {} (pos={}, vel={}, mass={})",
+                self.substep,
+                pos.len(),
+                vel.len(),
+                mass.len()
+            ));
+            return;
+        }
+        if let Some(i) = mass.iter().position(|&m| !(m.is_finite() && m > 0.0)) {
+            self.fail(format!(
+                "mass of node {i} = {} is not finite and > 0 at substep {}",
+                mass[i], self.substep
+            ));
+            return;
+        }
+        if let Some(e) = extra {
+            if e.len() != pos.len() {
+                self.fail(format!(
+                    "extra force length mismatch at substep {} (pos={}, extra={})",
+                    self.substep,
+                    pos.len(),
+                    e.len()
+                ));
+                return;
+            }
+        }
         let mut force = std::mem::take(&mut self.force);
         force.clear();
         force.extend(mass.iter().map(|&m| Vec3::new(0.0, -gravity * m, 0.0)));
@@ -246,6 +285,21 @@ impl SymplecticEuler {
             h,
         } = fr;
         let n = self.substep;
+        if !h.is_finite() || h <= 0.0 {
+            self.fail(format!("substep {n} has invalid step h = {h}"));
+            return;
+        }
+        if !gravity.is_finite() {
+            self.fail(format!("substep {n} has non-finite gravity = {gravity}"));
+            return;
+        }
+        if let Some(i) = mass.iter().position(|&m| !(m.is_finite() && m > 0.0)) {
+            self.fail(format!(
+                "mass of node {i} = {} is not finite and > 0 at substep {n}",
+                mass[i]
+            ));
+            return;
+        }
         if let Some(i) = (0..pos.len()).find(|&i| !(finite(pos[i]) && finite(vel[i]))) {
             self.fail(format!("node {i} is not finite at substep {n}"));
             return;
@@ -390,29 +444,63 @@ pub fn step_error_with(
     extra_mass: &[f64],
     elements: &[LimitElement],
 ) -> Option<String> {
+    if !h.is_finite() || h <= 0.0 {
+        return Some(format!("physics step h = {h} must be finite and > 0"));
+    }
     let n = mass.len() + extra_mass.len();
     let mut k_at = vec![0.0_f64; n];
     let mut c_at = vec![0.0_f64; n];
     for b in beams {
+        if !b.stiffness.is_finite() || b.stiffness < 0.0 || !b.damping.is_finite() || b.damping < 0.0
+        {
+            return Some(format!(
+                "beam ({}, {}) has invalid stiffness/damping ({}, {})",
+                b.a, b.b, b.stiffness, b.damping
+            ));
+        }
         k_at[b.a] += b.stiffness;
         k_at[b.b] += b.stiffness;
         c_at[b.a] += b.damping;
         c_at[b.b] += b.damping;
     }
     for e in elements {
+        if !e.k.is_finite() || e.k < 0.0 || !e.c.is_finite() || e.c < 0.0 {
+            return Some("element has non-finite or negative stiffness/damping".to_string());
+        }
         let wsum: f64 = e.ends.iter().map(|(_, w)| w.abs()).sum();
         for &(i, w) in &e.ends {
             k_at[i] += e.k * w.abs() * wsum / 2.0;
             c_at[i] += e.c * w.abs() * wsum / 2.0;
         }
     }
-    let m = mass
-        .iter()
-        .chain(extra_mass)
-        .cloned()
-        .fold(f64::INFINITY, f64::min);
-    let w2 = 2.0 * k_at.iter().cloned().fold(0.0, f64::max) / m;
-    let g = 2.0 * c_at.iter().cloned().fold(0.0, f64::max) / m;
+    let mut m = f64::INFINITY;
+    for (i, &mi) in mass.iter().chain(extra_mass).enumerate() {
+        if !mi.is_finite() || mi <= 0.0 {
+            return Some(format!(
+                "node {i} has non-finite or non-positive mass ({mi})"
+            ));
+        }
+        m = m.min(mi);
+    }
+    if n > 0 && !m.is_finite() {
+        return Some("non-finite minimum node mass".to_string());
+    }
+    let mut k_max = 0.0_f64;
+    for &k in &k_at {
+        if !k.is_finite() || k < 0.0 {
+            return Some("non-finite or negative nodal stiffness bound".to_string());
+        }
+        k_max = k_max.max(k);
+    }
+    let mut c_max = 0.0_f64;
+    for &c in &c_at {
+        if !c.is_finite() || c < 0.0 {
+            return Some("non-finite or negative nodal damping bound".to_string());
+        }
+        c_max = c_max.max(c);
+    }
+    let w2 = 2.0 * k_max / m;
+    let g = 2.0 * c_max / m;
     if h * h * w2 + 2.0 * h * g < 4.0 {
         return None;
     }

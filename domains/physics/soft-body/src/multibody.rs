@@ -82,6 +82,30 @@ impl ArticulatedSkeleton {
         gravity: Vec3,
     ) -> Result<Self, SoftBodyError> {
         let settings = default_rigid_settings();
+        if !pose.root_pos.iter().all(|v| v.is_finite())
+            || !pose.root_rot.iter().all(|v| v.is_finite())
+        {
+            return Err(SoftBodyError::NonFiniteState(
+                "pose root transform contains non-finite values",
+            ));
+        }
+        for bone in &skeleton.bones {
+            if !bone.mass_kg.is_finite() || bone.mass_kg <= 0.0 {
+                return Err(SoftBodyError::InvalidConfig(
+                    "bone mass_kg must be finite and > 0",
+                ));
+            }
+            if !bone.length.is_finite() || bone.length < 0.0 {
+                return Err(SoftBodyError::InvalidConfig(
+                    "bone length must be finite and >= 0",
+                ));
+            }
+            if !bone.rest_local_pos.iter().all(|v| v.is_finite()) {
+                return Err(SoftBodyError::NonFiniteState(
+                    "bone rest_local_pos contains non-finite values",
+                ));
+            }
+        }
         // Sub-millimeter (0.15 mm) articulated bone proxies require f64 BuiltinPgs precision
         // rather than Rapier3d's f32 solver tolerances.
         let mut world = World::new_determinism_oracle(settings.clone(), gravity)?;
@@ -328,6 +352,21 @@ impl ArticulatedSkeleton {
         joint_xpbd_iters: usize,
         enable_final_joint_clamp: bool,
     ) -> Result<(), SoftBodyError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(SoftBodyError::InvalidConfig("step dt must be finite and > 0"));
+        }
+        if !kp.is_finite()
+            || kp < 0.0
+            || !kd.is_finite()
+            || kd < 0.0
+            || !damping.is_finite()
+            || damping <= 0.0
+            || damping > 1.0
+        {
+            return Err(SoftBodyError::InvalidConfig(
+                "PD/damping parameters must be finite and valid",
+            ));
+        }
         if self.skeleton.bones.is_empty() {
             return Ok(());
         }
@@ -519,15 +558,31 @@ impl ArticulatedSkeleton {
 
         // True XPBD velocity update from total substep displacement (relative to cur_pos/cur_rot before step)
         let inv_dt = 1.0 / dt;
+        let mut next_states = Vec::with_capacity(n);
         for i in 0..n {
             let lin_v = (pos[i] - cur_pos[i]) * inv_dt * damping;
             let dq = rot[i] * cur_rot[i].conjugate();
             let (ax, theta) = quat_to_axis_angle(dq);
             let ang_v = ax * (theta * inv_dt) * damping;
-
+            let norm_q = normalize_quat_or_identity(rot[i]);
+            if !pos[i].is_finite()
+                || !lin_v.is_finite()
+                || !ang_v.is_finite()
+                || !norm_q.w.is_finite()
+                || !norm_q.x.is_finite()
+                || !norm_q.y.is_finite()
+                || !norm_q.z.is_finite()
+            {
+                return Err(SoftBodyError::NonFiniteState(
+                    "multibody substep produced non-finite bone pose or velocity",
+                ));
+            }
+            next_states.push((pos[i], norm_q, lin_v, ang_v));
+        }
+        for (i, (p, q, lin_v, ang_v)) in next_states.into_iter().enumerate() {
             let b = self.world.arena.get_mut(self.bone_bodies[i])?;
-            b.position = pos[i];
-            b.orientation = normalize_quat_or_identity(rot[i]);
+            b.position = p;
+            b.orientation = q;
             b.linear_velocity = Vec3::new(
                 lin_v.x.clamp(-vel_lim, vel_lim),
                 lin_v.y.clamp(-vel_lim, vel_lim),

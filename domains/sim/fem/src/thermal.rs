@@ -23,7 +23,7 @@ pub fn solve_tet3d_thermal(
 
     for &tet in &mesh.tets {
         let det6 = tet_det6(&mesh.nodes, tet);
-        if det6 <= 1e-18 {
+        if !det6.is_finite() || det6 <= 1e-18 {
             return Err(SolverError::InvalidInput("degenerate tet"));
         }
         let inv6 = 1.0 / det6;

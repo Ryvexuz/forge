@@ -165,6 +165,7 @@ pub fn simulate_panel_with_threads(
 ) -> Result<(SettledPanelSnapshot, PanelPhysicsStats), SoftBodyError> {
     let t0 = Instant::now();
     config.validate()?;
+    bundle.validate()?;
     let gravity = Vec3::new(config.gravity[0], config.gravity[1], config.gravity[2]);
     let rest_world = compute_rest_world_poses(&bundle.skeleton);
 

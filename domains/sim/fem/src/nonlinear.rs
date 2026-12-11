@@ -162,17 +162,22 @@ pub fn solve_tet3d_nonlinear_nedo(
         || youngs <= 0.0
         || !poisson.is_finite()
         || !(-0.9..0.499).contains(&poisson)
+        || !cfg.grad_tol.is_finite()
+        || cfg.grad_tol <= 0.0
     {
-        return Err(SolverError::InvalidInput("invalid E or nu"));
+        return Err(SolverError::InvalidInput("invalid E, nu, or grad_tol"));
     }
     let n = mesh.nodes.len();
     if n == 0 || mesh.tets.is_empty() {
         return Err(SolverError::InvalidInput("empty tet mesh"));
     }
-    if let Some(init) = initial_positions
-        && init.len() != n
-    {
-        return Err(SolverError::InvalidInput("initial_positions length mismatch"));
+    if let Some(init) = initial_positions {
+        if init.len() != n {
+            return Err(SolverError::InvalidInput("initial_positions length mismatch"));
+        }
+        if init.iter().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
+            return Err(SolverError::InvalidInput("initial_positions contains non-finite coordinate"));
+        }
     }
 
     let lam = youngs * poisson / ((1.0 + poisson) * (1.0 - 2.0 * poisson));

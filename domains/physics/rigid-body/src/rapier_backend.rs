@@ -40,46 +40,107 @@ fn from_rapier_rot(r: Rotation) -> Quat {
     )
 }
 
+#[inline]
+fn validate_rapier_vec(v: Vec3, context: &str) -> Result<Vector, PhysicsError> {
+    if !v.is_finite() {
+        return Err(PhysicsError::NonFinite {
+            context: context.to_string(),
+        });
+    }
+    let rv = to_rapier_vec(v);
+    if !rv.is_finite() {
+        return Err(PhysicsError::NonFinite {
+            context: format!("{context} (f32 overflow)"),
+        });
+    }
+    Ok(rv)
+}
+
+#[inline]
+fn validate_rapier_f32(val: f64, context: &str) -> Result<f32, PhysicsError> {
+    if !val.is_finite() {
+        return Err(PhysicsError::NonFinite {
+            context: context.to_string(),
+        });
+    }
+    let fv = val as f32;
+    if !fv.is_finite() {
+        return Err(PhysicsError::NonFinite {
+            context: format!("{context} (f32 overflow)"),
+        });
+    }
+    Ok(fv)
+}
+
 fn shape_to_collider(shape: &Shape) -> Result<ColliderBuilder, PhysicsError> {
     match shape {
-        Shape::Box { half_extents } => Ok(ColliderBuilder::cuboid(
-            half_extents.x as f32,
-            half_extents.y as f32,
-            half_extents.z as f32,
-        )),
-        Shape::Sphere { radius } => Ok(ColliderBuilder::ball(*radius as f32)),
+        Shape::Box { half_extents } => {
+            let hx = validate_rapier_f32(half_extents.x, "rapier3d box half_extents.x")?;
+            let hy = validate_rapier_f32(half_extents.y, "rapier3d box half_extents.y")?;
+            let hz = validate_rapier_f32(half_extents.z, "rapier3d box half_extents.z")?;
+            if hx <= 0.0 || hy <= 0.0 || hz <= 0.0 {
+                return Err(PhysicsError::InvalidBody {
+                    detail: "rapier3d box half_extents must be > 0 in f32".to_string(),
+                });
+            }
+            Ok(ColliderBuilder::cuboid(hx, hy, hz))
+        }
+        Shape::Sphere { radius } => {
+            let r = validate_rapier_f32(*radius, "rapier3d sphere radius")?;
+            if r <= 0.0 {
+                return Err(PhysicsError::InvalidBody {
+                    detail: "rapier3d sphere radius must be > 0 in f32".to_string(),
+                });
+            }
+            Ok(ColliderBuilder::ball(r))
+        }
         Shape::Capsule {
             half_height,
             radius,
-        } => Ok(ColliderBuilder::capsule_y(
-            *half_height as f32,
-            *radius as f32,
-        )),
+        } => {
+            let hh = validate_rapier_f32(*half_height, "rapier3d capsule half_height")?;
+            let r = validate_rapier_f32(*radius, "rapier3d capsule radius")?;
+            if hh <= 0.0 || r <= 0.0 {
+                return Err(PhysicsError::InvalidBody {
+                    detail: "rapier3d capsule dimensions must be > 0 in f32".to_string(),
+                });
+            }
+            Ok(ColliderBuilder::capsule_y(hh, r))
+        }
         Shape::Tetrahedron { vertices } => {
-            let pts: Vec<Vector> = vertices.iter().copied().map(to_rapier_vec).collect();
+            let mut pts = Vec::with_capacity(4);
+            for &v in vertices {
+                pts.push(validate_rapier_vec(v, "rapier3d tetrahedron vertex")?);
+            }
             ColliderBuilder::convex_hull(&pts).ok_or_else(|| PhysicsError::InvalidBody {
                 detail: "rapier3d could not build convex hull for tetrahedron".to_string(),
             })
         }
         Shape::ConvexHull { vertices } => {
-            let pts: Vec<Vector> = vertices.iter().copied().map(to_rapier_vec).collect();
+            let mut pts = Vec::with_capacity(vertices.len());
+            for &v in vertices {
+                pts.push(validate_rapier_vec(v, "rapier3d convex_hull vertex")?);
+            }
             ColliderBuilder::convex_hull(&pts).ok_or_else(|| PhysicsError::InvalidBody {
                 detail: "rapier3d could not build convex hull".to_string(),
             })
         }
         Shape::TriMesh { vertices, indices } => {
-            let pts: Vec<Vector> = vertices.iter().copied().map(to_rapier_vec).collect();
+            let mut pts = Vec::with_capacity(vertices.len());
+            for &v in vertices {
+                pts.push(validate_rapier_vec(v, "rapier3d trimesh vertex")?);
+            }
             ColliderBuilder::trimesh(pts, indices.clone()).map_err(|e| PhysicsError::InvalidBody {
                 detail: format!("rapier3d trimesh error: {e:?}"),
             })
         }
         Shape::Plane { normal, offset } => {
-            let n = to_rapier_vec(*normal);
+            let n = validate_rapier_vec(*normal, "rapier3d plane normal")?;
+            let off = validate_rapier_f32(*offset, "rapier3d plane offset")?;
             let unit_n = n.try_normalize().ok_or_else(|| PhysicsError::InvalidBody {
                 detail: "rapier3d plane normal must be nonzero".to_string(),
             })?;
-            Ok(ColliderBuilder::new(SharedShape::halfspace(unit_n))
-                .translation(unit_n * (*offset as f32)))
+            Ok(ColliderBuilder::new(SharedShape::halfspace(unit_n)).translation(unit_n * off))
         }
     }
 }
@@ -151,15 +212,24 @@ impl RapierBackendState {
     }
 
     pub fn insert_body(&mut self, body: &Body) -> Result<(), PhysicsError> {
+        let friction = validate_rapier_f32(body.friction, "rapier3d body friction")?;
+        let restitution = validate_rapier_f32(body.restitution, "rapier3d body restitution")?;
         let collider_builder = shape_to_collider(&body.shape)?
-            .friction(body.friction as f32)
-            .restitution(body.restitution as f32)
+            .friction(friction)
+            .restitution(restitution)
             .density(0.0);
 
-        let pose = Pose::from_parts(
-            to_rapier_vec(body.position),
-            to_rapier_rot(body.orientation),
-        );
+        let pose_pos = validate_rapier_vec(body.position, "rapier3d body position")?;
+        if !body.orientation.w.is_finite()
+            || !body.orientation.x.is_finite()
+            || !body.orientation.y.is_finite()
+            || !body.orientation.z.is_finite()
+        {
+            return Err(PhysicsError::NonFinite {
+                context: "rapier3d body orientation".to_string(),
+            });
+        }
+        let pose = Pose::from_parts(pose_pos, to_rapier_rot(body.orientation));
         if !pose.translation.is_finite() || !pose.rotation.is_finite() {
             return Err(PhysicsError::NonFinite {
                 context: "rapier3d body pose".to_string(),
@@ -173,17 +243,19 @@ impl RapierBackendState {
                 inertia_local,
                 ..
             } => {
-                let m = mass as f32;
-                let inertia = to_rapier_vec(inertia_local);
-                if !m.is_finite() || m <= 0.0 || !inertia.is_finite() {
+                let m = validate_rapier_f32(mass, "rapier3d body mass")?;
+                let inertia = validate_rapier_vec(inertia_local, "rapier3d body inertia")?;
+                if m <= 0.0 || inertia.x <= 0.0 || inertia.y <= 0.0 || inertia.z <= 0.0 {
                     return Err(PhysicsError::NonFinite {
                         context: "rapier3d body mass/inertia".to_string(),
                     });
                 }
+                let linvel = validate_rapier_vec(body.linear_velocity, "rapier3d body linvel")?;
+                let angvel = validate_rapier_vec(body.angular_velocity, "rapier3d body angvel")?;
                 RigidBodyBuilder::dynamic()
                     .additional_mass_properties(MassProperties::new(Vector::ZERO, m, inertia))
-                    .linvel(to_rapier_vec(body.linear_velocity))
-                    .angvel(to_rapier_vec(body.angular_velocity))
+                    .linvel(linvel)
+                    .angvel(angvel)
                     .can_sleep(true)
             }
         };
@@ -225,15 +297,22 @@ impl RapierBackendState {
             } => {
                 let (ha, _) = self.get_handles(body_a)?;
                 let (hb, _) = self.get_handles(body_b)?;
-                let a1 = to_rapier_vec(local_anchor_a);
-                let a2 = to_rapier_vec(local_anchor_b);
-                let gj = if target_distance <= 1e-6 {
+                let a1 = validate_rapier_vec(local_anchor_a, "rapier3d joint local_anchor_a")?;
+                let a2 = validate_rapier_vec(local_anchor_b, "rapier3d joint local_anchor_b")?;
+                let td = validate_rapier_f32(target_distance, "rapier3d joint target_distance")?;
+                if td < 0.0 {
+                    return Err(PhysicsError::OutOfBand {
+                        field: "joint.target_distance".to_string(),
+                        detail: "rapier3d joint target_distance must be >= 0".to_string(),
+                    });
+                }
+                let gj = if td <= 1e-6 {
                     let mut sph = SphericalJoint::new();
                     sph.set_local_anchor1(a1);
                     sph.set_local_anchor2(a2);
                     sph.data
                 } else {
-                    let mut rope = RopeJoint::new(target_distance as f32);
+                    let mut rope = RopeJoint::new(td);
                     rope.set_local_anchor1(a1);
                     rope.set_local_anchor2(a2);
                     rope.data
@@ -250,11 +329,15 @@ impl RapierBackendState {
             } => {
                 let (ha, _) = self.get_handles(body_a)?;
                 let (hb, _) = self.get_handles(body_b)?;
+                let a1 = validate_rapier_vec(local_anchor_a, "rapier3d hinge local_anchor_a")?;
+                let a2 = validate_rapier_vec(local_anchor_b, "rapier3d hinge local_anchor_b")?;
+                let ax1 = validate_rapier_vec(local_axis_a, "rapier3d hinge local_axis_a")?;
+                let ax2 = validate_rapier_vec(local_axis_b, "rapier3d hinge local_axis_b")?;
                 let gj = GenericJointBuilder::new(JointAxesMask::LOCKED_REVOLUTE_AXES)
-                    .local_anchor1(to_rapier_vec(local_anchor_a))
-                    .local_anchor2(to_rapier_vec(local_anchor_b))
-                    .local_axis1(to_rapier_vec(local_axis_a))
-                    .local_axis2(to_rapier_vec(local_axis_b))
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .local_axis1(ax1)
+                    .local_axis2(ax2)
                     .build();
                 (ha, hb, gj)
             }
@@ -271,14 +354,16 @@ impl RapierBackendState {
         lin_vel: Vec3,
         ang_vel: Vec3,
     ) -> Result<(), PhysicsError> {
+        let rv_lin = validate_rapier_vec(lin_vel, "rapier3d set_velocity.lin_vel")?;
+        let rv_ang = validate_rapier_vec(ang_vel, "rapier3d set_velocity.ang_vel")?;
         let (rb_handle, _) = self.get_handles(id)?;
         let rb = self
             .physics
             .bodies
             .get_mut(rb_handle)
             .ok_or(PhysicsError::StaleHandle { id: id.raw() })?;
-        rb.set_linvel(to_rapier_vec(lin_vel), true);
-        rb.set_angvel(to_rapier_vec(ang_vel), true);
+        rb.set_linvel(rv_lin, true);
+        rb.set_angvel(rv_ang, true);
         Ok(())
     }
 
@@ -328,7 +413,14 @@ impl RapierBackendState {
         arena: &mut BodyArena,
         settings: &Rigid31Settings,
     ) -> Result<(), PhysicsError> {
-        self.physics.integration_parameters.dt = dt as f32;
+        let dt_f32 = validate_rapier_f32(dt, "rapier3d step dt")?;
+        if dt_f32 <= 0.0 {
+            return Err(PhysicsError::OutOfBand {
+                field: "dt".to_string(),
+                detail: format!("rapier3d step dt={dt} must be > 0 in f32"),
+            });
+        }
+        self.physics.integration_parameters.dt = dt_f32;
         self.physics.step();
 
         for entry in self.body_map.iter().flatten() {

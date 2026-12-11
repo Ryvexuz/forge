@@ -375,8 +375,17 @@ pub struct ThinShellSim {
     torques: Vec<Vec3>,
     vel_half: Vec<Vec3>,
     omega_half: Vec<Vec3>,
+    roll_pos: Vec<Vec3>,
+    roll_vel: Vec<Vec3>,
+    roll_rot: Vec<DQuat>,
+    roll_omega: Vec<Vec3>,
     sc_cells: Vec<(u64, usize)>,
     sc_step_counter: usize,
+}
+
+#[inline]
+fn dquat_finite(q: DQuat) -> bool {
+    q.w.is_finite() && q.x.is_finite() && q.y.is_finite() && q.z.is_finite()
 }
 
 #[inline]
@@ -451,6 +460,10 @@ impl ThinShellSim {
             torques: vec![Vec3::ZERO; n],
             vel_half: vec![Vec3::ZERO; n],
             omega_half: vec![Vec3::ZERO; n],
+            roll_pos: vec![Vec3::ZERO; n],
+            roll_vel: vec![Vec3::ZERO; n],
+            roll_rot: vec![DQuat::IDENTITY; n],
+            roll_omega: vec![Vec3::ZERO; n],
             sc_cells: Vec::with_capacity(n),
             sc_step_counter: 0,
         };
@@ -461,7 +474,7 @@ impl ThinShellSim {
 
     /// Distributes shell element mass & rotary inertia onto nodes whose mass was initialized to `0.0`.
     fn initialize_nodal_masses_if_zero(&mut self) {
-        let zero_mass: Vec<bool> = self.nodes.iter().map(|n| n.mass <= 0.0).collect();
+        let zero_mass: Vec<bool> = self.nodes.iter().map(|n| n.mass == 0.0).collect();
         if !zero_mass.iter().any(|&z| z) {
             return;
         }
@@ -486,8 +499,8 @@ impl ThinShellSim {
             }
         }
         for (i, n) in self.nodes.iter_mut().enumerate() {
-            if zero_mass[i] {
-                n.mass = add_m[i].max(1.0e-4);
+            if zero_mass[i] && add_m[i].is_finite() && add_m[i] > 0.0 {
+                n.mass = add_m[i];
                 n.inertia = add_i[i].max(1.0e-7);
             }
         }
@@ -745,8 +758,9 @@ impl ThinShellSim {
             if sw_fail_on && advance_state {
                 // Normal/shear combined failure criterion: (f_n / S_n)^n + (f_s / S_s)^m >= 1
                 let f_mag = f_el.length();
-                let ratio = (f_mag / sw.ss_n.min(sw.sn_n).max(1.0)).powf(sw.m_exp.min(sw.n_exp));
-                if ratio >= 1.0 {
+                let ratio =
+                    libm::pow(f_mag / sw.ss_n.min(sw.sn_n).max(1.0), sw.m_exp.min(sw.n_exp));
+                if !ratio.is_finite() || ratio >= 1.0 {
                     sw.failed = true;
                     sw.last_energy = 0.0;
                     continue;
@@ -864,7 +878,7 @@ impl ThinShellSim {
             // Shape function derivatives at centroid
             let (area, b, c) = if el.is_tri {
                 let two_a = (lx[1] - lx[0]) * (ly[2] - ly[0]) - (lx[2] - lx[0]) * (ly[1] - ly[0]);
-                if two_a <= 1.0e-16 {
+                if !two_a.is_finite() || two_a <= 1.0e-16 {
                     if advance_state && erosion_on {
                         el.eroded = true;
                         self.eroded_energy_j += el.last_internal_energy + el.last_hg_energy;
@@ -884,7 +898,7 @@ impl ThinShellSim {
             } else {
                 let two_a =
                     (lx[2] - lx[0]) * (ly[3] - ly[1]) - (lx[3] - lx[1]) * (ly[2] - ly[0]);
-                if two_a <= 1.0e-16 {
+                if !two_a.is_finite() || two_a <= 1.0e-16 {
                     if advance_state && erosion_on {
                         el.eroded = true;
                         self.eroded_energy_j += el.last_internal_energy + el.last_hg_energy;
@@ -990,8 +1004,10 @@ impl ThinShellSim {
                         + (zk * kap_dot_yy).powi(2))
                     .sqrt();
                     let rate_mult = if rate_on && el.mat.cowper_symonds_d > 0.0 && eff_rate > 0.0 {
-                        1.0 + (eff_rate / el.mat.cowper_symonds_d)
-                            .powf(1.0 / el.mat.cowper_symonds_p.max(0.5))
+                        1.0 + libm::pow(
+                            eff_rate / el.mat.cowper_symonds_d,
+                            1.0 / el.mat.cowper_symonds_p.max(0.5),
+                        )
                     } else {
                         1.0
                     };
@@ -1250,8 +1266,48 @@ impl ThinShellSim {
     /// Advances the simulation by one explicit velocity-Verlet timestep `self.cfg.dt_s`.
     pub fn step(&mut self) -> Result<(), String> {
         let h = self.cfg.dt_s;
-        let half_h = 0.5 * h;
+        if !h.is_finite() || h <= 0.0 {
+            return Err(format!("invalid shell step dt_s = {h}"));
+        }
         let n = self.nodes.len();
+        if self.roll_pos.len() != n {
+            self.roll_pos.resize(n, Vec3::ZERO);
+            self.roll_vel.resize(n, Vec3::ZERO);
+            self.roll_rot.resize(n, DQuat::IDENTITY);
+            self.roll_omega.resize(n, Vec3::ZERO);
+        }
+        for i in 0..n {
+            let nd = &self.nodes[i];
+            if !nd.mass.is_finite() || nd.mass <= 0.0 || !nd.inertia.is_finite() || nd.inertia <= 0.0
+            {
+                return Err(format!(
+                    "non-finite or non-positive shell mass/inertia at node {i} at t={:.6} s",
+                    self.time_s
+                ));
+            }
+            if !nd.pos.is_finite()
+                || !nd.vel.is_finite()
+                || !nd.omega.is_finite()
+                || !dquat_finite(nd.rot)
+                || !self.forces[i].is_finite()
+                || !self.torques[i].is_finite()
+            {
+                return Err(format!(
+                    "non-finite shell input state at node {i} at t={:.6} s",
+                    self.time_s
+                ));
+            }
+            self.roll_pos[i] = nd.pos;
+            self.roll_vel[i] = nd.vel;
+            self.roll_rot[i] = nd.rot;
+            self.roll_omega[i] = nd.omega;
+        }
+        let prev_plastic = self.plastic_loss_j;
+        let prev_damping = self.damping_loss_j;
+        let prev_hg = self.hg_viscous_loss_j;
+        let prev_eroded = self.eroded_energy_j;
+
+        let half_h = 0.5 * h;
 
         for i in 0..n {
             let nd = &mut self.nodes[i];
@@ -1282,21 +1338,41 @@ impl ThinShellSim {
         self.compute_forces(true);
 
         for i in 0..n {
-            let nd = &mut self.nodes[i];
-            let inv_m = 1.0 / nd.mass;
-            let inv_i = 1.0 / nd.inertia;
-            let mut v_new = self.vel_half[i] + self.forces[i] * (half_h * inv_m);
-            let mut w_new = self.omega_half[i] + self.torques[i] * (half_h * inv_i);
-            if nd.fixed_trans[0] { v_new.x = 0.0; }
-            if nd.fixed_trans[1] { v_new.y = 0.0; }
-            if nd.fixed_trans[2] { v_new.z = 0.0; }
-            if nd.fixed_rot[0] { w_new.x = 0.0; }
-            if nd.fixed_rot[1] { w_new.y = 0.0; }
-            if nd.fixed_rot[2] { w_new.z = 0.0; }
-
-            if !v_new.is_finite() || !nd.pos.is_finite() {
+            let (v_new, w_new, bad) = {
+                let nd = &self.nodes[i];
+                let inv_m = 1.0 / nd.mass;
+                let inv_i = 1.0 / nd.inertia;
+                let mut v_new = self.vel_half[i] + self.forces[i] * (half_h * inv_m);
+                let mut w_new = self.omega_half[i] + self.torques[i] * (half_h * inv_i);
+                if nd.fixed_trans[0] { v_new.x = 0.0; }
+                if nd.fixed_trans[1] { v_new.y = 0.0; }
+                if nd.fixed_trans[2] { v_new.z = 0.0; }
+                if nd.fixed_rot[0] { w_new.x = 0.0; }
+                if nd.fixed_rot[1] { w_new.y = 0.0; }
+                if nd.fixed_rot[2] { w_new.z = 0.0; }
+                let bad = !v_new.is_finite()
+                    || !w_new.is_finite()
+                    || !nd.pos.is_finite()
+                    || !dquat_finite(nd.rot)
+                    || nd.pos.length_sq() > 1.0e8;
+                (v_new, w_new, bad)
+            };
+            if bad {
+                for j in 0..n {
+                    let nd = &mut self.nodes[j];
+                    nd.pos = self.roll_pos[j];
+                    nd.vel = self.roll_vel[j];
+                    nd.rot = self.roll_rot[j];
+                    nd.omega = self.roll_omega[j];
+                }
+                self.plastic_loss_j = prev_plastic;
+                self.damping_loss_j = prev_damping;
+                self.hg_viscous_loss_j = prev_hg;
+                self.eroded_energy_j = prev_eroded;
+                self.compute_forces(false);
                 return Err(format!("non-finite shell state at node {i} at t={:.6} s", self.time_s));
             }
+            let nd = &mut self.nodes[i];
             nd.vel = v_new;
             nd.omega = w_new;
         }
@@ -1550,7 +1626,7 @@ pub fn build_box_column(
     let dx = length_m / (nx as f64);
     // Abramowicz-Jones half-fold wavelength H = 0.99 * C^(2/3) * t^(1/3)
     let c_mean = 0.5 * (width_m + height_m);
-    let h_fold = 0.99 * c_mean.powf(2.0 / 3.0) * thickness_m.powf(1.0 / 3.0);
+    let h_fold = 0.99 * libm::pow(c_mean, 2.0 / 3.0) * libm::pow(thickness_m, 1.0 / 3.0);
 
     let mut nodes = Vec::with_capacity((nx + 1) * n_ring);
     let back_node_mass = backing_mass_kg / (n_ring as f64);
@@ -1559,8 +1635,8 @@ pub fn build_box_column(
         let x = (ix as f64) * dx;
         // Symmetric-mode trigger imperfection near the impact end (first 2 folds)
         let dist_from_tip = length_m - x;
-        let envelope = (-dist_from_tip / (3.0 * h_fold)).exp();
-        let sin_axial = (std::f64::consts::PI * dist_from_tip / h_fold).sin();
+        let envelope = libm::exp(-dist_from_tip / (3.0 * h_fold));
+        let sin_axial = libm::sin(std::f64::consts::PI * dist_from_tip / h_fold);
         for (ir, &(y0, z0)) in ring_yz.iter().enumerate() {
             // Symmetric buckling: opposite walls move in opposite normal directions
             let is_horiz_wall = (y0.abs() - hh).abs() < 1.0e-6 && (z0.abs() - hw).abs() > 1.0e-6;

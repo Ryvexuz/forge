@@ -201,14 +201,14 @@ pub fn energy_density(fe: &Mat3, law: &Law) -> f64 {
         return f64::INFINITY;
     }
     let c = ata(fe);
-    let l = je.ln();
+    let l = libm::log(je);
     0.5 * law.mu * (c[0][0] + c[1][1] + c[2][2] - 3.0) - law.mu * l + 0.5 * law.lambda * l * l
 }
 
 /// `P = dW/dFe = mu Fe + (lambda ln Je - mu) Fe^-T` (Pa), for `Je > 0`.
 pub fn first_piola(fe: &Mat3, law: &Law) -> Mat3 {
     let je = det(fe);
-    piola_from(fe, je, je.ln(), law)
+    piola_from(fe, je, libm::log(je), law)
 }
 
 fn piola_from(fe: &Mat3, je: f64, ln_je: f64, law: &Law) -> Mat3 {
@@ -308,7 +308,7 @@ pub fn tangent_bound(fe: &Mat3, law: &Law) -> f64 {
     if !(je > 0.0 && je.is_finite()) {
         return f64::INFINITY;
     }
-    bound_from(sym_eigen(&ata(fe)).lower, je.ln(), law)
+    bound_from(sym_eigen(&ata(fe)).lower, libm::log(je), law)
 }
 
 /// One plastic update (R4b): the increment `d >= 0` of the plastic compression, the unit
@@ -337,7 +337,7 @@ pub fn return_map(fe: &Mat3, e_c: f64, law: &Law) -> Option<Flow> {
     if !(je > 0.0 && je.is_finite()) {
         return None;
     }
-    flow_from(&sym_eigen(&ata(fe)), je.ln(), e_c, law)
+    flow_from(&sym_eigen(&ata(fe)), libm::log(je), e_c, law)
 }
 
 fn flow_from(eig: &Eigen, ln_je: f64, e_c: f64, law: &Law) -> Option<Flow> {
@@ -360,10 +360,12 @@ fn flow_from(eig: &Eigen, ln_je: f64, e_c: f64, law: &Law) -> Option<Flow> {
         return None;
     }
     let g = |d: f64| {
-        law.mu * (l1 * (2.0 * d).exp() - 1.0) + law.lambda * (ln_je + d) + law.sigma_y(e_c + d)
+        law.mu * (l1 * libm::exp(2.0 * d) - 1.0)
+            + law.lambda * (ln_je + d)
+            + law.sigma_y(e_c + d)
     };
     // -ln s1 = -ln(l1) / 2 is the stretch back to 1; e_max - e_c the room left before lock-up.
-    let d_hi = (-0.5 * l1.ln()).min(law.e_max - e_c);
+    let d_hi = (-0.5 * libm::log(l1)).min(law.e_max - e_c);
     let g_hi = g(d_hi);
     let (d, capped) = if g_hi < 0.0 {
         (d_hi, true)
@@ -395,7 +397,7 @@ fn flow_from(eig: &Eigen, ln_je: f64, e_c: f64, law: &Law) -> Option<Flow> {
 /// `Fe' = Fe (I + (e^d - 1) n n^T)`: the elastic part after the flow (its smallest stretch
 /// times `e^d`, `Je' = Je e^d`).
 pub fn apply_flow(fe: &Mat3, flow: &Flow) -> Mat3 {
-    add_outer(fe, flow.d.exp() - 1.0, mat_vec(fe, flow.n), flow.n)
+    add_outer(fe, libm::exp(flow.d) - 1.0, mat_vec(fe, flow.n), flow.n)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1002,7 +1004,7 @@ impl SolverM5 {
                 continue;
             }
             let eig = sym_eigen(&ata(&fe_trial));
-            let mut ln_je = je_trial.ln();
+            let mut ln_je = libm::log(je_trial);
             let (mut fe, mut b, mut fp, mut e_c, mut je) = (fe_trial, t.b, t.fp, t.e_c, je_trial);
             if let Some(flow) = flow_from(&eig, ln_je, t.e_c, &law) {
                 // Fe' = Fe (I + (e^d - 1) n n^T) and b' = b (I + (e^d - 1) n n^T): the same map.
@@ -1014,10 +1016,10 @@ impl SolverM5 {
                     fp[0][1] * flow.n.x + fp[1][1] * flow.n.y + fp[2][1] * flow.n.z,
                     fp[0][2] * flow.n.x + fp[1][2] * flow.n.y + fp[2][2] * flow.n.z,
                 );
-                fp = add_outer(&fp, (-flow.d).exp() - 1.0, flow.n, fpt_n);
+                fp = add_outer(&fp, libm::exp(-flow.d) - 1.0, flow.n, fpt_n);
                 e_c += flow.d;
                 ln_je += flow.d;
-                je *= flow.d.exp();
+                je *= libm::exp(flow.d);
             }
             let p = piola_from(&fe, je, ln_je, &law);
             let rows = [row(&b, 0), row(&b, 1), row(&b, 2)];
@@ -1074,7 +1076,7 @@ impl SolverM5 {
             let gsum: f64 = gn.iter().sum();
             // J |F^-1|^2 <= Je e^-e_c e^(2 e_c) / s_min(Fe)^2 (|Fp^-1| <= e^e_c).
             let c_scale = if t.eta > 0.0 {
-                t.eta * je * e_c.exp() / eig.lower
+                t.eta * je * libm::exp(e_c) / eig.lower
             } else {
                 0.0
             };
@@ -1121,6 +1123,13 @@ impl SolverM5 {
         } = s;
         self.substep += 1;
         let n = self.substep;
+        if self.error.is_some() {
+            return;
+        }
+        if !gravity.is_finite() {
+            self.fail(format!("gravity is not finite at substep {n}"));
+            return;
+        }
         let nn = self.n_nodes;
         if pos.len() != nn
             || vel.len() != nn
@@ -1133,10 +1142,17 @@ impl SolverM5 {
             ));
             return;
         }
-        if h != self.h {
+        if !h.is_finite() || h <= 0.0 || h != self.h {
             self.fail(format!(
                 "the m5 solver was built for h = {} s but substep {n} has h = {h} s",
                 self.h
+            ));
+            return;
+        }
+        if let Some(i) = mass.iter().position(|&m| !(m.is_finite() && m > 0.0)) {
+            self.fail(format!(
+                "mass of node {} = {} is not finite and > 0 at substep {n}",
+                self.node_ids[i], mass[i]
             ));
             return;
         }

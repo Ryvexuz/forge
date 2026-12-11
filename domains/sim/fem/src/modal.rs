@@ -77,7 +77,10 @@ pub fn cantilever_fundamental_omega1(
         for v in &y {
             norm_sq += v * v;
         }
-        let norm = norm_sq.sqrt().max(1e-18);
+        let norm = norm_sq.sqrt();
+        if !norm.is_finite() || norm <= 1e-18 {
+            return Err(SolverError::SingularSystem);
+        }
         for i in 0..free {
             x[i] = y[i] / norm;
         }
@@ -93,8 +96,14 @@ pub fn cantilever_fundamental_omega1(
             num += x[r] * kr;
             den += x[r] * mr;
         }
+        if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+            return Err(SolverError::SingularSystem);
+        }
         omega1_sq = num / den;
     }
 
-    Ok(omega1_sq.max(0.0).sqrt())
+    if !omega1_sq.is_finite() || omega1_sq < 0.0 {
+        return Err(SolverError::SingularSystem);
+    }
+    Ok(omega1_sq.sqrt())
 }

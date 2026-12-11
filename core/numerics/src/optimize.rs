@@ -8,8 +8,14 @@ pub fn brent_root<F>(mut f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize
 where
     F: FnMut(f64) -> f64,
 {
+    if !a.is_finite() || !b.is_finite() || !tol.is_finite() || tol <= 0.0 {
+        return Err(NumericsError::InvalidInput("brent_root requires finite bounds and tol > 0"));
+    }
     let mut fa = f(a);
     let mut fb = f(b);
+    if !fa.is_finite() || !fb.is_finite() {
+        return Err(NumericsError::InvalidInput("brent_root endpoint evaluation is non-finite"));
+    }
     if fa * fb > 0.0 {
         return Err(NumericsError::InvalidInput("root bracket endpoints must have opposite signs"));
     }
@@ -69,6 +75,9 @@ where
         fa = fb;
         b += if d.abs() > tol1 { d } else { tol1.copysign(xm) };
         fb = f(b);
+        if !fb.is_finite() {
+            return Err(NumericsError::InvalidInput("brent_root function returned non-finite value"));
+        }
         if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
             c = a;
             fc = fa;
@@ -91,6 +100,9 @@ pub fn newton_raphson<F>(
 where
     F: FnMut(&[f64]) -> Vec<f64>,
 {
+    if !tol.is_finite() || tol <= 0.0 || x0.iter().any(|v| !v.is_finite()) {
+        return Err(NumericsError::InvalidInput("newton_raphson requires finite x0 and tol > 0"));
+    }
     let n = x0.len();
     let mut x = x0.to_vec();
     for _ in 0..max_iter {
@@ -100,6 +112,9 @@ where
                 expected: format!("{n}"),
                 got: format!("{}", fx.len()),
             });
+        }
+        if fx.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("newton_raphson function returned non-finite values"));
         }
         let norm: f64 = fx.iter().map(|v| v * v).sum::<f64>().sqrt();
         if norm <= tol {
@@ -111,6 +126,9 @@ where
             let mut xp = x.clone();
             xp[j] += eps;
             let fp = f(&xp);
+            if fp.len() != n || fp.iter().any(|v| !v.is_finite()) {
+                return Err(NumericsError::InvalidInput("newton_raphson perturbed function returned non-finite values"));
+            }
             for i in 0..n {
                 jac[(i, j)] = (fp[i] - fx[i]) / eps;
             }
@@ -139,6 +157,9 @@ pub fn levenberg_marquardt<F>(
 where
     F: FnMut(&[f64]) -> Vec<f64>,
 {
+    if !tol.is_finite() || tol <= 0.0 || x0.iter().any(|v| !v.is_finite()) {
+        return Err(NumericsError::InvalidInput("levenberg_marquardt requires finite x0 and tol > 0"));
+    }
     let n = x0.len();
     let mut x = x0.to_vec();
     let mut lambda = 1e-3_f64;
@@ -148,7 +169,13 @@ where
     if m < n {
         return Err(NumericsError::InvalidInput("LM requires residuals >= parameters"));
     }
+    if r.iter().any(|v| !v.is_finite()) {
+        return Err(NumericsError::InvalidInput("LM initial residual contains non-finite values"));
+    }
     let mut cost: f64 = 0.5 * r.iter().map(|v| v * v).sum::<f64>();
+    if !cost.is_finite() {
+        return Err(NumericsError::InvalidInput("LM initial cost is non-finite"));
+    }
 
     for iter in 1..=max_iter {
         let mut jac = DMatrix::zeros(m, n);
@@ -157,6 +184,9 @@ where
             let mut xp = x.clone();
             xp[j] += eps;
             let rp = residual(&xp);
+            if rp.len() != m || rp.iter().any(|v| !v.is_finite()) {
+                return Err(NumericsError::InvalidInput("LM perturbed residual returned non-finite values"));
+            }
             for i in 0..m {
                 jac[(i, j)] = (rp[i] - r[i]) / eps;
             }
@@ -179,8 +209,11 @@ where
             }
             let x_try: Vec<f64> = (0..n).map(|i| x[i] + step.data[i]).collect();
             let r_try = residual(&x_try);
+            if r_try.len() != m || r_try.iter().any(|v| !v.is_finite()) {
+                return Err(NumericsError::InvalidInput("LM trial residual returned non-finite values"));
+            }
             let cost_try = 0.5 * r_try.iter().map(|v| v * v).sum::<f64>();
-            if cost_try < cost {
+            if cost_try.is_finite() && cost_try < cost {
                 x = x_try;
                 r = r_try;
                 let improvement = (cost - cost_try).abs();
