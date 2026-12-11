@@ -91,6 +91,46 @@ pub struct NedoMinimizeReport {
     pub final_log_scale: [f32; 3],
 }
 
+/// Configuration for `propose -> verify -> fallback` minimization (`minimize_energy_verified`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NedoVerifyFallbackConfig {
+    /// Non-monotone Grippo-Lampariello window `m` (`1` = strict monotone decrease; `4` = allow transient ripples bounded by max of last 4 energies).
+    pub monotone_window: usize,
+    /// Armijo sufficient-decrease slope parameter `c1` (default `1e-4`).
+    pub armijo_c1: f32,
+    /// Maximum Armijo line-search halvings in classical fallback (default `28`).
+    pub fallback_max_backtracks: usize,
+    /// Optional consecutive-rejection threshold after which NeDO proposals are bypassed in favor of classical PR-NCG (`0` = always keep trying NeDO).
+    pub fallback_lockout_after: usize,
+}
+
+impl Default for NedoVerifyFallbackConfig {
+    fn default() -> Self {
+        Self {
+            monotone_window: 1,
+            armijo_c1: 1.0e-4,
+            fallback_max_backtracks: 28,
+            fallback_lockout_after: 3,
+        }
+    }
+}
+
+/// Report returned by `NedoCpuOptimizer::minimize_energy_verified`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NedoVerifiedReport {
+    pub iterations: usize,
+    pub proposer_steps: usize,
+    pub fallback_steps: usize,
+    pub rejected_proposals: usize,
+    pub energy_increase_steps: usize,
+    pub initial_energy: f32,
+    pub final_energy: f32,
+    pub initial_grad_rms: f32,
+    pub final_grad_rms: f32,
+    pub converged: bool,
+    pub final_log_scale: [f32; 3],
+}
+
 #[inline]
 fn soft_clip(v: f32) -> f32 {
     10.0 * (v * 0.1).clamp(-20.0, 20.0).tanh()
@@ -594,6 +634,331 @@ impl NedoCpuOptimizer {
 
         Ok(NedoMinimizeReport {
             iterations: iters_done,
+            initial_energy,
+            final_energy: cur_energy,
+            initial_grad_rms,
+            final_grad_rms: cur_grad_rms,
+            converged,
+            final_log_scale: history.log_scale,
+        })
+    }
+
+    /// Minimizes `E(X)` with an explicit `propose -> verify -> fallback` boundary.
+    ///
+    /// Each iteration proposes a NeDO step, optionally applies `post_step_project`, and verifies
+    /// non-monotone Armijo sufficient decrease against the last `vf_cfg.monotone_window` energies.
+    /// If the proposal fails verification (e.g., off-domain graph divergence or late stagnation),
+    /// the proposal is rejected and a verified classical Polak-Ribiere NCG + Armijo backtracking
+    /// fallback step executes instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn minimize_energy_verified<F>(
+        &self,
+        graph: &MeshGraphCsr,
+        positions: &mut [[f32; 3]],
+        pinned: &[bool],
+        max_iters: usize,
+        grad_tol: f32,
+        vf_cfg: NedoVerifyFallbackConfig,
+        mut eval_energy_grad: F,
+        mut post_step_project: Option<&mut dyn FnMut(&mut [[f32; 3]], &[[f32; 3]])>,
+    ) -> Result<NedoVerifiedReport, NumericsError>
+    where
+        F: FnMut(&[[f32; 3]], &mut [[f32; 3]]) -> f32,
+    {
+        let n = graph.n_verts;
+        if positions.len() != n || pinned.len() != n {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{n} vertices"),
+                got: format!("pos={}, pinned={}", positions.len(), pinned.len()),
+            });
+        }
+        let mut grad = vec![[0.0_f32; 3]; n];
+        let mut history = NedoHistory::new(n, self.config.initial_scale);
+
+        let initial_energy = eval_energy_grad(positions, &mut grad);
+        if !initial_energy.is_finite() {
+            return Err(NumericsError::InvalidInput("non-finite initial energy"));
+        }
+        let mut cur_energy = initial_energy;
+        let initial_grad_rms = compute_free_rms(&grad, pinned);
+        let mut cur_grad_rms = initial_grad_rms;
+        if cur_grad_rms <= grad_tol {
+            return Ok(NedoVerifiedReport {
+                iterations: 0,
+                proposer_steps: 0,
+                fallback_steps: 0,
+                rejected_proposals: 0,
+                energy_increase_steps: 0,
+                initial_energy,
+                final_energy: cur_energy,
+                initial_grad_rms,
+                final_grad_rms: cur_grad_rms,
+                converged: true,
+                final_log_scale: history.log_scale,
+            });
+        }
+
+        let win_len = vf_cfg.monotone_window.max(1);
+        let mut recent_energies = vec![cur_energy];
+        let mut cand_pos = vec![[0.0_f32; 3]; n];
+        let mut cand_grad = vec![[0.0_f32; 3]; n];
+        let mut fb_dir = vec![[0.0_f32; 3]; n];
+        let mut prev_fb_grad = vec![[0.0_f32; 3]; n];
+        let mut has_fb_dir = false;
+        let mut fb_alpha_hint = 1.0_f32;
+
+        let mut iters_done = 0usize;
+        let mut proposer_steps = 0usize;
+        let mut fallback_steps = 0usize;
+        let mut rejected_proposals = 0usize;
+        let mut energy_increase_steps = 0usize;
+        let mut consecutive_rejections = 0usize;
+        let mut locked_out = false;
+        let mut converged = false;
+
+        for iter in 0..max_iters {
+            let e_ref = recent_energies
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+
+            let mut accepted_nedo = false;
+            let saved_history = history.clone();
+
+            if !locked_out {
+                if let Ok(res) = self.step(graph, &grad, pinned, &mut history) {
+                    cand_pos.copy_from_slice(positions);
+                    for i in 0..n {
+                        if !pinned[i] {
+                            cand_pos[i][0] += res.updates[i][0];
+                            cand_pos[i][1] += res.updates[i][1];
+                            cand_pos[i][2] += res.updates[i][2];
+                        }
+                    }
+                    if let Some(proj) = post_step_project.as_deref_mut() {
+                        proj(&mut cand_pos, positions);
+                        for i in 0..n {
+                            if pinned[i] {
+                                cand_pos[i] = positions[i];
+                                history.last_update[i] = [0.0; 3];
+                            } else {
+                                history.last_update[i] = [
+                                    cand_pos[i][0] - positions[i][0],
+                                    cand_pos[i][1] - positions[i][1],
+                                    cand_pos[i][2] - positions[i][2],
+                                ];
+                            }
+                        }
+                    }
+
+                    let e_cand = eval_energy_grad(&cand_pos, &mut cand_grad);
+                    if e_cand.is_finite() {
+                        let mut g_dot_dx = 0.0_f64;
+                        for i in 0..n {
+                            if !pinned[i] {
+                                let dx0 = (cand_pos[i][0] - positions[i][0]) as f64;
+                                let dx1 = (cand_pos[i][1] - positions[i][1]) as f64;
+                                let dx2 = (cand_pos[i][2] - positions[i][2]) as f64;
+                                g_dot_dx += (grad[i][0] as f64) * dx0
+                                    + (grad[i][1] as f64) * dx1
+                                    + (grad[i][2] as f64) * dx2;
+                            }
+                        }
+                        let sufficient = if g_dot_dx < 0.0 {
+                            (e_cand as f64)
+                                <= (e_ref as f64) + (vf_cfg.armijo_c1 as f64) * g_dot_dx
+                        } else if win_len > 1 {
+                            e_cand < e_ref
+                        } else {
+                            false
+                        };
+                        if sufficient {
+                            if e_cand > cur_energy {
+                                energy_increase_steps += 1;
+                            }
+                            positions.copy_from_slice(&cand_pos);
+                            grad.copy_from_slice(&cand_grad);
+                            cur_energy = e_cand;
+                            accepted_nedo = true;
+                            proposer_steps += 1;
+                            consecutive_rejections = 0;
+                            has_fb_dir = false;
+                        }
+                    }
+                }
+            }
+
+            if !accepted_nedo {
+                if !locked_out {
+                    rejected_proposals += 1;
+                    consecutive_rejections += 1;
+                    if vf_cfg.fallback_lockout_after > 0
+                        && consecutive_rejections >= vf_cfg.fallback_lockout_after
+                    {
+                        locked_out = true;
+                    }
+                }
+                history = saved_history;
+                for ls in &mut history.log_scale {
+                    *ls = (*ls - 1.0).max(MIN_LOG_SCALE);
+                }
+
+                // Classical Polak-Ribiere NCG / Steepest Descent fallback with Armijo backtracking.
+                if !has_fb_dir {
+                    for i in 0..n {
+                        fb_dir[i] = if pinned[i] {
+                            [0.0; 3]
+                        } else {
+                            [-grad[i][0], -grad[i][1], -grad[i][2]]
+                        };
+                    }
+                } else {
+                    let mut num = 0.0_f64;
+                    let mut den = 0.0_f64;
+                    for i in 0..n {
+                        if !pinned[i] {
+                            for c in 0..3 {
+                                let gn = grad[i][c] as f64;
+                                let go = prev_fb_grad[i][c] as f64;
+                                num += gn * (gn - go);
+                                den += go * go;
+                            }
+                        }
+                    }
+                    let beta = if den > 1.0e-30 {
+                        (num / den).max(0.0) as f32
+                    } else {
+                        0.0
+                    };
+                    for i in 0..n {
+                        if pinned[i] {
+                            fb_dir[i] = [0.0; 3];
+                        } else {
+                            fb_dir[i] = [
+                                -grad[i][0] + beta * fb_dir[i][0],
+                                -grad[i][1] + beta * fb_dir[i][1],
+                                -grad[i][2] + beta * fb_dir[i][2],
+                            ];
+                        }
+                    }
+                }
+
+                let mut slope = 0.0_f64;
+                let mut g_sq = 0.0_f64;
+                for i in 0..n {
+                    if !pinned[i] {
+                        slope += (grad[i][0] as f64) * (fb_dir[i][0] as f64)
+                            + (grad[i][1] as f64) * (fb_dir[i][1] as f64)
+                            + (grad[i][2] as f64) * (fb_dir[i][2] as f64);
+                        g_sq += (grad[i][0] as f64).powi(2)
+                            + (grad[i][1] as f64).powi(2)
+                            + (grad[i][2] as f64).powi(2);
+                    }
+                }
+                if slope >= 0.0 {
+                    for i in 0..n {
+                        fb_dir[i] = if pinned[i] {
+                            [0.0; 3]
+                        } else {
+                            [-grad[i][0], -grad[i][1], -grad[i][2]]
+                        };
+                    }
+                    slope = -g_sq;
+                }
+
+                // Choose scale-aware starting step if fb_alpha_hint is cold
+                let g_norm = g_sq.sqrt().max(1.0e-30);
+                let mut alpha = fb_alpha_hint.max((1.0e-3 / g_norm) as f32);
+                // First expand gently if initial alpha is too tiny
+                for _ in 0..8 {
+                    for i in 0..n {
+                        if pinned[i] {
+                            cand_pos[i] = positions[i];
+                        } else {
+                            cand_pos[i] = [
+                                positions[i][0] + alpha * fb_dir[i][0],
+                                positions[i][1] + alpha * fb_dir[i][1],
+                                positions[i][2] + alpha * fb_dir[i][2],
+                            ];
+                        }
+                    }
+                    let e2 = eval_energy_grad(&cand_pos, &mut cand_grad);
+                    if e2.is_finite() && (e2 as f64) < (cur_energy as f64) + 0.5 * (alpha as f64) * slope {
+                        alpha *= 2.0;
+                    } else {
+                        break;
+                    }
+                }
+
+                let mut fb_ok = false;
+                for _bt in 0..vf_cfg.fallback_max_backtracks {
+                    for i in 0..n {
+                        if pinned[i] {
+                            cand_pos[i] = positions[i];
+                        } else {
+                            cand_pos[i] = [
+                                positions[i][0] + alpha * fb_dir[i][0],
+                                positions[i][1] + alpha * fb_dir[i][1],
+                                positions[i][2] + alpha * fb_dir[i][2],
+                            ];
+                        }
+                    }
+                    if let Some(proj) = post_step_project.as_deref_mut() {
+                        proj(&mut cand_pos, positions);
+                    }
+                    let e_fb = eval_energy_grad(&cand_pos, &mut cand_grad);
+                    if e_fb.is_finite()
+                        && (e_fb as f64) <= (cur_energy as f64) + (vf_cfg.armijo_c1 as f64) * (alpha as f64) * slope
+                    {
+                        prev_fb_grad.copy_from_slice(&grad);
+                        history.last_grad.copy_from_slice(&grad);
+                        for i in 0..n {
+                            history.last_update[i] = if pinned[i] {
+                                [0.0; 3]
+                            } else {
+                                [
+                                    cand_pos[i][0] - positions[i][0],
+                                    cand_pos[i][1] - positions[i][1],
+                                    cand_pos[i][2] - positions[i][2],
+                                ]
+                            };
+                        }
+                        positions.copy_from_slice(&cand_pos);
+                        grad.copy_from_slice(&cand_grad);
+                        cur_energy = e_fb;
+                        fb_alpha_hint = (alpha * 1.5).clamp(1.0e-12, 1.0e4);
+                        has_fb_dir = true;
+                        fb_ok = true;
+                        fallback_steps += 1;
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+                if !fb_ok {
+                    // Precision floor reached without further decrease; terminate cleanly.
+                    iters_done = iter + 1;
+                    break;
+                }
+            }
+
+            if recent_energies.len() >= win_len {
+                recent_energies.remove(0);
+            }
+            recent_energies.push(cur_energy);
+            cur_grad_rms = compute_free_rms(&grad, pinned);
+            iters_done = iter + 1;
+            if cur_grad_rms <= grad_tol {
+                converged = true;
+                break;
+            }
+        }
+
+        Ok(NedoVerifiedReport {
+            iterations: iters_done,
+            proposer_steps,
+            fallback_steps,
+            rejected_proposals,
+            energy_increase_steps,
             initial_energy,
             final_energy: cur_energy,
             initial_grad_rms,

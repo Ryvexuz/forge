@@ -1,12 +1,20 @@
+#![cfg(feature = "nedo")]
+
 use numerics::nedo::{
-    compare_fairing_solvers, f16_to_f32, f32_to_f16, greedy_graph_coloring, sha256_hex,
-    GradSanitizePolicy, MeshFairingProblem, MeshGraphCsr, NedoChecksums, NedoConfig,
-    NedoCpuOptimizer, NedoHistory, NedoWeights, EMBEDDED_F16_BYTES, EMBEDDED_F32_BYTES,
+    compare_fairing_solvers, compare_fairing_solvers_strong, f16_to_f32, f32_to_f16,
+    greedy_graph_coloring, sha256_hex, GradSanitizePolicy,
+    MeshFairingProblem, MeshGraphCsr, NedoChecksums, NedoConfig, NedoCpuOptimizer, NedoHistory,
+    NedoVerifyFallbackConfig, NedoWeights, EMBEDDED_F16_BYTES, EMBEDDED_F32_BYTES,
     EMBEDDED_VECS_BYTES, SHA256_2026_12_05_F16, SHA256_2026_12_05_F32, SHA256_2026_12_05_VECS,
 };
 
 #[test]
 fn nedo_embedded_weights_and_corruption_rejected() {
+    // Compile-time-constant embedded blobs are verified in unit tests rather than re-hashed on every runtime load.
+    assert_eq!(sha256_hex(EMBEDDED_F16_BYTES), SHA256_2026_12_05_F16);
+    assert_eq!(sha256_hex(EMBEDDED_F32_BYTES), SHA256_2026_12_05_F32);
+    assert_eq!(sha256_hex(EMBEDDED_VECS_BYTES), SHA256_2026_12_05_VECS);
+
     let weights = NedoWeights::embedded_2026_12_05().expect("embedded weights valid");
     assert_eq!(weights.f16_sha256, SHA256_2026_12_05_F16);
     assert_eq!(weights.f32_sha256, SHA256_2026_12_05_F32);
@@ -242,4 +250,168 @@ fn nedo_adversarial_nan_isolated_and_disconnected_graph() {
             coloring.vert_colors[e[1] as usize]
         );
     }
+}
+
+#[test]
+fn nedo_verify_then_fallback_catches_offdomain_divergence_and_strong_comparators() {
+    // 1. Adversarial non-mesh / ill-scaled quadratic where pure NeDO overshoots and increases energy.
+    // Force initial_scale = 0.5 on a stiff 1D-chain quadratic with A = diag(1e4) + L so pure NeDO
+    // diverges on step 0 unless verified and rejected.
+    let n = 16usize;
+    let edges: Vec<[u32; 2]> = (0..(n - 1) as u32).map(|i| [i, i + 1]).collect();
+    let graph = MeshGraphCsr::from_edges(n, &edges).unwrap();
+    let pinned = vec![false; n];
+    let mut pos_pure: Vec<[f32; 3]> = (0..n)
+        .map(|i| [1.0e-4 * (i as f32 + 1.0), -2.0e-4, 1.5e-4])
+        .collect();
+    let mut pos_vf = pos_pure.clone();
+
+    let eval_stiff = |p: &[[f32; 3]], g: &mut [[f32; 3]]| -> f32 {
+        let mut e = 0.0_f64;
+        for (i, pos) in p.iter().enumerate() {
+            let k = if i % 2 == 0 { 1.0e4_f64 } else { 10.0_f64 };
+            let x = pos[0] as f64;
+            let y = pos[1] as f64;
+            let z = pos[2] as f64;
+            e += 0.5 * k * (x * x + y * y + z * z);
+            g[i] = [(k * x) as f32, (k * y) as f32, (k * z) as f32];
+        }
+        e as f32
+    };
+
+    let cfg = NedoConfig {
+        initial_scale: 0.5,
+        max_log_scale: 2.0,
+        ..Default::default()
+    };
+    let opt = NedoCpuOptimizer::with_embedded_weights(cfg).unwrap();
+    let rep_pure = opt
+        .minimize_energy(&graph, &mut pos_pure, &pinned, 3, 1.0e-12, eval_stiff, None)
+        .unwrap();
+    assert!(
+        rep_pure.final_energy > rep_pure.initial_energy,
+        "expected unverified large-scale NeDO to overshoot/increase energy on stiff diagonal quadratic (init={} final={})",
+        rep_pure.initial_energy,
+        rep_pure.final_energy
+    );
+
+    let rep_vf = opt
+        .minimize_energy_verified(
+            &graph,
+            &mut pos_vf,
+            &pinned,
+            40,
+            1.0e-8,
+            NedoVerifyFallbackConfig {
+                monotone_window: 1,
+                ..Default::default()
+            },
+            eval_stiff,
+            None,
+        )
+        .unwrap();
+    assert!(
+        rep_vf.rejected_proposals > 0 && rep_vf.fallback_steps > 0,
+        "verify-then-fallback must reject divergent NeDO proposal and invoke classical fallback"
+    );
+    assert!(
+        rep_vf.final_energy < rep_vf.initial_energy * 1.0e-4,
+        "verify-then-fallback failed to drive stiff quadratic energy down: init={} final={}",
+        rep_vf.initial_energy,
+        rep_vf.final_energy
+    );
+
+    // 2. Strong comparators on fairing (11x11, 100:1)
+    let prob = MeshFairingProblem::perturbed_patch(11, 11, 1.0, 1.0, 100.0).unwrap();
+    let strong = compare_fairing_solvers_strong(
+        &prob,
+        120,
+        NedoConfig {
+            initial_scale: 1.0e-3,
+            max_log_scale: 2.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let lbfgs = strong
+        .solvers
+        .iter()
+        .find(|s| s.name.contains("L-BFGS"))
+        .expect("L-BFGS comparator present");
+    let newton_llt = strong
+        .solvers
+        .iter()
+        .find(|s| s.name.contains("faer LLT"))
+        .expect("Newton faer LLT comparator present");
+    assert!(
+        lbfgs.final_grad_rms < 1.0e-6 && newton_llt.final_grad_rms < 1.0e-6,
+        "strong comparators failed to converge fairing 100:1: lbfgs={:.3e} newton={:.3e}",
+        lbfgs.final_grad_rms,
+        newton_llt.final_grad_rms
+    );
+
+    // 3. Off-domain non-mesh heavy-tailed graph check (fast 24-vert unit test; full 7-case 900-vert
+    //    Greg E0 suite runs in --release via `examples/nedo_fairing_bench.rs`).
+    let nh = 24usize;
+    let mut h_edges = Vec::new();
+    for i in 0..nh {
+        h_edges.push([i as u32, ((i + 1) % nh) as u32]);
+        if i % 4 == 0 {
+            for j in (i + 1)..nh {
+                h_edges.push([i as u32, j as u32]);
+            }
+        }
+    }
+    let h_graph = MeshGraphCsr::from_edges(nh, &h_edges).unwrap();
+    let h_pinned = vec![false; nh];
+    let mut h_pos_pure: Vec<[f32; 3]> = (0..nh)
+        .map(|i| [0.02 * ((i % 5) as f32 - 2.0), 0.015, -0.01 * (i as f32)])
+        .collect();
+    let mut h_pos_vf = h_pos_pure.clone();
+    let eval_heavy = |p: &[[f32; 3]], g: &mut [[f32; 3]]| -> f32 {
+        for gg in g.iter_mut() {
+            *gg = [0.0, 0.0, 0.0];
+        }
+        let mut e = 0.0_f64;
+        for (i, pos) in p.iter().enumerate() {
+            e += 0.5 * (pos[0] as f64 * pos[0] as f64 + pos[1] as f64 * pos[1] as f64 + pos[2] as f64 * pos[2] as f64);
+            g[i][0] += pos[0];
+            g[i][1] += pos[1];
+            g[i][2] += pos[2];
+        }
+        for (ei, &[a, b]) in h_edges.iter().enumerate() {
+            let w = if ei % 3 == 0 { 100.0_f64 } else { 1.0_f64 };
+            let au = a as usize;
+            let bu = b as usize;
+            for c in 0..3 {
+                let d = p[au][c] as f64 - p[bu][c] as f64;
+                e += 0.5 * w * d * d;
+                g[au][c] += (w * d) as f32;
+                g[bu][c] -= (w * d) as f32;
+            }
+        }
+        e as f32
+    };
+    let h_opt = NedoCpuOptimizer::with_embedded_weights(NedoConfig::default()).unwrap();
+    let h_pure = h_opt
+        .minimize_energy(&h_graph, &mut h_pos_pure, &h_pinned, 20, 1.0e-7, eval_heavy, None)
+        .unwrap();
+    let h_vf = h_opt
+        .minimize_energy_verified(
+            &h_graph,
+            &mut h_pos_vf,
+            &h_pinned,
+            20,
+            1.0e-7,
+            NedoVerifyFallbackConfig::default(),
+            eval_heavy,
+            None,
+        )
+        .unwrap();
+    assert!(
+        h_vf.final_energy <= h_pure.final_energy + 1.0e-9,
+        "verify-fallback on heavy-tailed graph ({:.3e}) should be <= pure NeDO ({:.3e})",
+        h_vf.final_energy,
+        h_pure.final_energy
+    );
 }

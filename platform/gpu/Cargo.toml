@@ -6,6 +6,6 @@ edition = "2021"
 [dependencies]
 adaptive-geom = { path = "../../core/adaptive-geom" }
 bytemuck = { version = "1", features = ["derive"] }
-numerics = { path = "../../core/numerics" }
+numerics = { path = "../../core/numerics", features = ["nedo"] }
 pollster = "0.4"
 wgpu = "24"

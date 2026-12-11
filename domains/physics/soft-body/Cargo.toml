@@ -9,7 +9,7 @@ description = "Dynamic articulated character, soft-tissue, cloth, and hair physi
 foundation = { path = "../../../core/foundation" }
 gpu = { path = "../../../platform/gpu" }
 mesh-kernel = { path = "../../../core/mesh-kernel" }
-numerics = { path = "../../../core/numerics" }
+numerics = { path = "../../../core/numerics", features = ["nedo"] }
 rigid-body = { path = "../rigid-body" }
 scene = { path = "../../../core/scene" }
 

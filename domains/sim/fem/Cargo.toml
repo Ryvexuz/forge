@@ -7,6 +7,6 @@ description = "Sparse CSR finite-element solver for 3D tet elasticity, Euler-Ber
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
-numerics = { path = "../../../core/numerics" }
+numerics = { path = "../../../core/numerics", features = ["nedo"] }
 
 [dev-dependencies]

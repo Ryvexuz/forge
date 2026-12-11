@@ -248,13 +248,17 @@ pub struct NedoWeights {
 }
 
 impl NedoWeights {
-    /// Loads and SHA-256 verifies the embedded `2026-12-05` Apache-2.0 NeDO checkpoint.
+    /// Loads the embedded `2026-12-05` Apache-2.0 NeDO checkpoint without redundant runtime SHA-256 re-hashing.
+    ///
+    /// Compile-time-constant embedded blobs are verified against `SHA256_2026_12_05_*` in unit tests (`tests/nedo.rs`).
+    /// External/disk weights loaded via [`NedoWeights::from_bytes`] continue to run full runtime SHA-256 verification.
     pub fn embedded_2026_12_05() -> Result<Self, NumericsError> {
-        Self::from_bytes(
+        Self::from_bytes_inner(
             Some(EMBEDDED_F16_BYTES),
             Some(EMBEDDED_F32_BYTES),
             EMBEDDED_VECS_BYTES,
             Some(NedoChecksums::embedded_2026_12_05()),
+            false,
         )
     }
 
@@ -269,15 +273,32 @@ impl NedoWeights {
         vecs_bytes: &[u8],
         expected: Option<NedoChecksums<'_>>,
     ) -> Result<Self, NumericsError> {
+        Self::from_bytes_inner(f16_bytes, f32_bytes, vecs_bytes, expected, true)
+    }
+
+    fn from_bytes_inner(
+        f16_bytes: Option<&[u8]>,
+        f32_bytes: Option<&[u8]>,
+        vecs_bytes: &[u8],
+        expected: Option<NedoChecksums<'_>>,
+        verify_sha256: bool,
+    ) -> Result<Self, NumericsError> {
         if vecs_bytes.len() != NEDO_VECS_BYTES_LEN {
             return Err(NumericsError::InvalidInput("invalid NeDO vecs.bin byte length"));
         }
-        let vecs_sha = sha256_hex(vecs_bytes);
-        if let Some(exp) = expected {
-            if !vecs_sha.eq_ignore_ascii_case(exp.vecs_sha256) {
-                return Err(NumericsError::InvalidInput("NeDO vecs.bin SHA-256 mismatch"));
+        let vecs_sha = if verify_sha256 {
+            let digest = sha256_hex(vecs_bytes);
+            if let Some(exp) = expected {
+                if !digest.eq_ignore_ascii_case(exp.vecs_sha256) {
+                    return Err(NumericsError::InvalidInput("NeDO vecs.bin SHA-256 mismatch"));
+                }
             }
-        }
+            digest
+        } else {
+            expected
+                .map(|exp| exp.vecs_sha256.to_string())
+                .unwrap_or_default()
+        };
         let mut vecs_f32 = Vec::with_capacity(NEDO_VECS_ELEMS);
         for c in vecs_bytes.chunks_exact(4) {
             let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
@@ -292,11 +313,13 @@ impl NedoWeights {
                 if b.len() != NEDO_F16_BYTES_LEN {
                     return Err(NumericsError::InvalidInput("invalid NeDO f16.bin byte length"));
                 }
-                let digest = sha256_hex(b);
-                if let Some(exp) = expected {
-                    if let Some(exp_f16) = exp.f16_sha256 {
-                        if !digest.eq_ignore_ascii_case(exp_f16) {
-                            return Err(NumericsError::InvalidInput("NeDO f16.bin SHA-256 mismatch"));
+                if verify_sha256 {
+                    let digest = sha256_hex(b);
+                    if let Some(exp) = expected {
+                        if let Some(exp_f16) = exp.f16_sha256 {
+                            if !digest.eq_ignore_ascii_case(exp_f16) {
+                                return Err(NumericsError::InvalidInput("NeDO f16.bin SHA-256 mismatch"));
+                            }
                         }
                     }
                 }
@@ -325,11 +348,13 @@ impl NedoWeights {
                 if b.len() != NEDO_F32_BYTES_LEN {
                     return Err(NumericsError::InvalidInput("invalid NeDO f32.bin byte length"));
                 }
-                let digest = sha256_hex(b);
-                if let Some(exp) = expected {
-                    if let Some(exp_f32) = exp.f32_sha256 {
-                        if !digest.eq_ignore_ascii_case(exp_f32) {
-                            return Err(NumericsError::InvalidInput("NeDO f32.bin SHA-256 mismatch"));
+                if verify_sha256 {
+                    let digest = sha256_hex(b);
+                    if let Some(exp) = expected {
+                        if let Some(exp_f32) = exp.f32_sha256 {
+                            if !digest.eq_ignore_ascii_case(exp_f32) {
+                                return Err(NumericsError::InvalidInput("NeDO f32.bin SHA-256 mismatch"));
+                            }
                         }
                     }
                 }
@@ -364,16 +389,30 @@ impl NedoWeights {
             }
         }
 
-        let f16_sha256 = sha256_hex(&matrices_f16_bytes);
-        let f32_sha256 = match f32_bytes {
-            Some(b) => sha256_hex(b),
-            None => {
-                let mut raw = Vec::with_capacity(NEDO_F32_BYTES_LEN);
-                for v in &matrices_f32 {
-                    raw.extend_from_slice(&v.to_le_bytes());
+        let f16_sha256 = if verify_sha256 {
+            sha256_hex(&matrices_f16_bytes)
+        } else {
+            expected
+                .and_then(|exp| exp.f16_sha256)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let f32_sha256 = if verify_sha256 {
+            match f32_bytes {
+                Some(b) => sha256_hex(b),
+                None => {
+                    let mut raw = Vec::with_capacity(NEDO_F32_BYTES_LEN);
+                    for v in &matrices_f32 {
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                    sha256_hex(&raw)
                 }
-                sha256_hex(&raw)
             }
+        } else {
+            expected
+                .and_then(|exp| exp.f32_sha256)
+                .unwrap_or_default()
+                .to_string()
         };
 
         Ok(Self {

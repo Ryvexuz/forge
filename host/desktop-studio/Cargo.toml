@@ -25,7 +25,7 @@ live-link = { path = "../../core/live-link" }
 adaptive-geom = { path = "../../core/adaptive-geom" }
 agent-api = { path = "../../core/agent-api" }
 mesh-kernel = { path = "../../core/mesh-kernel" }
-numerics = { path = "../../core/numerics" }
+numerics = { path = "../../core/numerics", features = ["nedo"] }
 scene = { path = "../../core/scene" }
 mediaio = { path = "../../platform/mediaio" }
 brep-kernel = { path = "../../domains/cad/brep-kernel" }
