@@ -58,6 +58,7 @@ jobs:
             'native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"'
             'native_usd_fixtures_dir = "shared/native/openusd-fixtures"'
             'native_oidn_dir = "shared/native/oidn-2.5.1"'
+            'native_embree_dir = "shared/native/embree-4.5.0"'
           ) -join "`n"
           $toml += "`n"
           [System.IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE "broadsword.toml"), $toml, [System.Text.UTF8Encoding]::new($false))
@@ -80,6 +81,8 @@ jobs:
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch oidn
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch embree
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -123,7 +126,8 @@ jobs:
             @{ pkg = 'brep-kernel'; test = 'occt_native'; min = 4 },
             @{ pkg = 'gis-core'; test = 'proj_gdal_native'; min = 5 },
             @{ pkg = 'scene'; test = 'openusd_bridge'; min = 4 },
-            @{ pkg = 'mediaio'; test = 'denoise'; min = 4 }
+            @{ pkg = 'mediaio'; test = 'denoise'; min = 4 },
+            @{ pkg = 'path-tracer'; test = 'embree_adversarial'; min = 3 }
           )
           foreach ($s in $suites) {
             $lines = cargo test --locked -p $s.pkg --test $s.test -- --nocapture 2>&1

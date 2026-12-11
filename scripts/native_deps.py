@@ -73,6 +73,7 @@ VALID_LINKAGES = frozenset({
 OPTIONAL_NATIVE_DIR_KEYS = frozenset({
     "native_openusd_dir",
     "native_oidn_dir",
+    "native_embree_dir",
 })
 
 BROADSWORD_NATIVE_DIR_KEYS = (
@@ -85,6 +86,7 @@ BROADSWORD_NATIVE_DIR_KEYS = (
     "native_usd_fixtures_dir",
     "native_openusd_dir",
     "native_oidn_dir",
+    "native_embree_dir",
 )
 
 RECEIPT_NAME = ".broadsword-native.json"
