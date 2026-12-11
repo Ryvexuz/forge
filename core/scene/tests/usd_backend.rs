@@ -1,4 +1,4 @@
-use foundation::native::{NativeLib, NativeLocator};
+use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
 use scene::openusd_bridge::UsdLoadOptions;
 use scene::usd_backend::{
     load_render_scene, load_render_scene_auto, load_render_scene_with, PixarNativeUsdBackend,
@@ -334,10 +334,11 @@ def Xform "World"
 
 #[test]
 fn kitchen_set_loads_via_unified_usd_backend() {
-    let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
-        .expect("discover broadsword.toml")
-        .resolve(NativeLib::UsdFixtures)
-        .expect("resolve openusd-fixtures");
+    let fixtures_dir = resolve_from_manifest_or_cwd(
+        NativeLib::UsdFixtures,
+        Some(env!("CARGO_MANIFEST_DIR")),
+    )
+    .expect("resolve openusd-fixtures");
     let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
     let scene = load_render_scene(&kitchen_path, &UsdLoadOptions::default()).expect("load Kitchen_set");
     assert_eq!(scene.prims.len(), 2742);
@@ -348,10 +349,11 @@ fn kitchen_set_loads_via_unified_usd_backend() {
 
 #[test]
 fn usd_backend_selector_policy_and_fallback_work_cleanly() {
-    let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
-        .expect("discover broadsword.toml")
-        .resolve(NativeLib::UsdFixtures)
-        .expect("resolve openusd-fixtures");
+    let fixtures_dir = resolve_from_manifest_or_cwd(
+        NativeLib::UsdFixtures,
+        Some(env!("CARGO_MANIFEST_DIR")),
+    )
+    .expect("resolve openusd-fixtures");
     let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
 
     // 1. Default hints on small/standard stage -> PureRust (even if PixarNative is provisioned)
@@ -433,10 +435,11 @@ fn pixar_native_live_load_and_auto_selector_match_pure_rust_parity() {
     assert!(caps.supports_hydra);
     assert!(caps.supports_plugin_discovery);
 
-    let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
-        .expect("discover broadsword.toml")
-        .resolve(NativeLib::UsdFixtures)
-        .expect("resolve openusd-fixtures");
+    let fixtures_dir = resolve_from_manifest_or_cwd(
+        NativeLib::UsdFixtures,
+        Some(env!("CARGO_MANIFEST_DIR")),
+    )
+    .expect("resolve openusd-fixtures");
     let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
 
     // 1. Auto-selector picks PureRust for default hints, PixarNative for MaterialX/Hydra/size thresholds

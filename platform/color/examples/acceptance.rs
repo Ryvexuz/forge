@@ -437,12 +437,14 @@ fn find_broadsword_root() -> Result<PathBuf, String> {
 
     for start in candidates {
         for anc in start.ancestors() {
-            if anc.join("broadsword.toml").is_file() && anc.join("projects").join("forge").is_dir() {
+            if anc.join("forge.toml").is_file()
+                || (anc.join("Cargo.toml").is_file() && anc.join("core").is_dir())
+            {
                 return Ok(anc.to_path_buf());
             }
         }
     }
-    Err("unable to discover Broadsword root (missing broadsword.toml)".into())
+    Err("unable to discover Forge workspace root (missing forge.toml)".into())
 }
 
 fn find_compiled_artifact(root: &Path, lib_ident: &str) -> Option<PathBuf> {

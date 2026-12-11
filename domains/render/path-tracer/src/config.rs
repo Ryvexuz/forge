@@ -395,31 +395,12 @@ pub fn validate_fixture_manifest(raw: &[u8]) -> Result<BTreeMap<String, String>,
     Ok(map)
 }
 
-/// Resolves the Broadsword orchestration root via bounded ancestor search without hardcoded depth.
+/// Resolves the scratch directory via `foundation::native::resolve_scratch_dir`
+/// (`FORGE_SCRATCH_DIR` -> `forge.toml` -> `CARGO_TARGET_TMPDIR` -> `temp_dir()`).
 pub fn find_broadsword_scratch_dir(start_dir: &Path) -> Result<PathBuf, ConfigError> {
-    let mut cur = fs::canonicalize(start_dir).map_err(|e| ConfigError::Io(e.to_string()))?;
-    for _ in 0..8 {
-        let candidate = cur.join("broadsword.toml");
-        if candidate.is_file() {
-            let text = fs::read_to_string(&candidate).map_err(|e| ConfigError::Io(e.to_string()))?;
-            if text.contains("scratch_dir") && text.contains("projects_dir") {
-                for line in text.lines() {
-                    let t = line.trim();
-                    if let Some((k, v)) = t.split_once('=')
-                        && k.trim() == "scratch_dir"
-                        && let Some(rel) = parse_scalar_value(v.trim())
-                    {
-                        let safe = validate_rel_path(&rel)?;
-                        return Ok(cur.join(safe));
-                    }
-                }
-            }
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    Err(ConfigError::ScratchEscape("broadsword.toml not found in ancestors".into()))
+    let dir = foundation::native::resolve_scratch_dir(Some(start_dir));
+    fs::create_dir_all(&dir).map_err(|e| ConfigError::Io(e.to_string()))?;
+    Ok(dir)
 }
 
 /// Writes an artifact atomically beneath `<scratch_dir>/<artifact_subdir>/<name>`, refusing symlinks.

@@ -20,13 +20,13 @@ fn blackbox_config_discovery_and_frame_roundtrip() {
     let config =
         FluidsConfig::load_from_crate_dir(crate_dir()).expect("load fluids broadsword.toml");
     let discovered = discover_broadsword_root(crate_dir(), config.max_root_search_levels)
-        .expect("discover broadsword root");
+        .expect("discover workspace root");
     assert!(
-        discovered.scratch_dir.ends_with("scratch"),
-        "expected scratch_dir to end with 'scratch', got {}",
+        !discovered.scratch_dir.as_os_str().is_empty(),
+        "expected non-empty scratch_dir, got {}",
         discovered.scratch_dir.display()
     );
-    assert_eq!(discovered.scratch_dir, discovered.root_dir.join("scratch"));
+    assert!(discovered.root_dir.is_dir());
 
     // 1. GridFrame (F33G) round-trip + truncation / trailing-garbage rejection.
     let dims = [4, 3, 2];

@@ -1,7 +1,7 @@
 //! Real `lldb-dap` process-backed Debug Adapter Protocol (DAP) client.
 //!
-//! Resolves `shared/native/lldb-dap-*` via [`foundation::native::NativeLocator`]
-//! (`NativeLib::LldbDap` / `native_lldb_dap_dir` / `BROADSWORD_LLDB_DAP_DIR`),
+//! Resolves `shared/native/lldb-dap-*` via [`foundation::native`]
+//! (`NativeLib::LldbDap` / `native_lldb_dap_dir` / `FORGE_LLDB_DAP_DIR` / `FORGE_NATIVE_ROOT`),
 //! spawns `lldb-dap.exe` with piped stdio, and speaks Content-Length framed DAP JSON.
 
 use core::fmt;
@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use foundation::native::{CONFIG_FILE, NativeError, NativeLib, NativeLocator};
+use foundation::native::{
+    NativeError, NativeLib, resolve_from_dir, resolve_from_manifest_or_cwd,
+};
 
 use crate::dap::{JsonValue, encode_dap_frame, parse_json, read_dap_frame};
 
@@ -84,60 +86,18 @@ impl From<std::io::Error> for LldbDapError {
     }
 }
 
-/// Resolves the `lldb-dap` native package directory walking up from `start_dir`.
-///
-/// Crate-local `broadsword.toml` files (which use `[crate]` metadata tables rather
-/// than flat workspace `key = "value"` entries) are skipped until the workspace root
-/// `broadsword.toml` is reached, where `BROADSWORD_LLDB_DAP_DIR` or
-/// `native_lldb_dap_dir` is resolved via [`NativeLocator`].
+/// Resolves the `lldb-dap` native package directory walking up from `start_dir` via
+/// [`foundation::native::resolve_from_dir`] (`FORGE_LLDB_DAP_DIR`, `FORGE_NATIVE_ROOT`, or `forge.toml`).
 pub fn resolve_lldb_dap_dir_from(start_dir: &Path) -> Result<PathBuf, LldbDapError> {
-    let anchored = if start_dir.is_relative() {
-        std::env::current_dir()?.join(start_dir)
-    } else {
-        start_dir.to_path_buf()
-    };
-    let search_start = if anchored.is_file() {
-        anchored.parent().unwrap_or(anchored.as_path())
-    } else {
-        anchored.as_path()
-    };
-
-    for ancestor in search_start.ancestors() {
-        let candidate = ancestor.join(CONFIG_FILE);
-        if !candidate.is_file() {
-            continue;
-        }
-        match NativeLocator::from_config_file(&candidate) {
-            Ok(locator) => return Ok(locator.resolve(NativeLib::LldbDap)?),
-            Err(NativeError::InvalidConfigSyntax { .. }) => {
-                // Skip crate-level `[crate]` broadsword.toml files while walking up.
-                continue;
-            }
-            Err(err) => return Err(LldbDapError::Native(err)),
-        }
-    }
-
-    Err(LldbDapError::Native(NativeError::ConfigNotFound {
-        start_dir: anchored,
-    }))
+    Ok(resolve_from_dir(NativeLib::LldbDap, start_dir)?)
 }
 
-/// Resolves the `lldb-dap` native package directory from `CARGO_MANIFEST_DIR` or CWD.
+/// Resolves the `lldb-dap` native package directory from `CARGO_MANIFEST_DIR`, CWD, or exe dir.
 pub fn resolve_lldb_dap_dir() -> Result<PathBuf, LldbDapError> {
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR")
-        && !manifest_dir.trim().is_empty()
-    {
-        let p = Path::new(manifest_dir);
-        if p.exists() {
-            match resolve_lldb_dap_dir_from(p) {
-                Ok(dir) => return Ok(dir),
-                Err(LldbDapError::Native(NativeError::ConfigNotFound { .. })) => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    let cwd = std::env::current_dir()?;
-    resolve_lldb_dap_dir_from(&cwd)
+    Ok(resolve_from_manifest_or_cwd(
+        NativeLib::LldbDap,
+        option_env!("CARGO_MANIFEST_DIR"),
+    )?)
 }
 
 /// Returns `<lldb_dap_dir>/bin/lldb-dap(.exe)`.

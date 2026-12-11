@@ -22,7 +22,7 @@ use support::{
 fn acceptance_inventory_is_complete() {
     let (crate_root, settings) = load_crate_settings();
 
-    // Verify real Broadsword root discovery
+    // Verify root discovery (Standalone under forge.toml, or Projects/Worktrees under harness)
     let discovered = discover_broadsword_root(
         &crate_root,
         settings.rigid31_max_root_search_levels,
@@ -32,7 +32,7 @@ fn acceptance_inventory_is_complete() {
     assert!(
         matches!(
             discovered.layout,
-            RootLayout::Worktrees | RootLayout::Projects
+            RootLayout::Standalone | RootLayout::Worktrees | RootLayout::Projects
         ),
         "unexpected root layout"
     );
@@ -54,7 +54,7 @@ fn acceptance_inventory_is_complete() {
         fs::create_dir_all(&crate_sub).unwrap();
         let root_toml =
             "root = \".\"\r\nscratch_dir = \"scratch\"\r\nprojects_dir = \"projects\"\r\nworktrees_dir = \"worktrees\"\r\n";
-        fs::write(root_dir.join("broadsword.toml"), root_toml).unwrap();
+        fs::write(root_dir.join("forge.toml"), root_toml).unwrap();
         let found = discover_broadsword_root(
             &crate_sub,
             settings.rigid31_max_root_search_levels,

@@ -1,40 +1,50 @@
-//! Zero-dependency native-library path locator for Broadsword (`broadsword.toml` + env overrides).
+//! Zero-dependency native-library path locator for Forge (`forge.toml` + env overrides).
 //!
-//! Resolves relative native dependency paths from `BROADSWORD_*_DIR` environment overrides
-//! (when non-empty) or from flat `key = "value"` entries in `broadsword.toml` discovered by
-//! walking up from a start directory (`CARGO_MANIFEST_DIR` or `current_dir`).
+//! Resolution order:
+//! 1. Explicit per-library environment variable `FORGE_<LIB>_DIR` (with compat fallback to
+//!    `BROADSWORD_<LIB>_DIR` when non-empty).
+//! 2. `FORGE_NATIVE_ROOT` environment variable, resolving `<FORGE_NATIVE_ROOT>/<pkg>` or
+//!    `<FORGE_NATIVE_ROOT>/shared/native/<pkg>` without `..` traversal.
+//! 3. Walk up from `start_dir` (`CARGO_MANIFEST_DIR`, `current_dir`, or `current_exe().parent()`)
+//!    for `forge.toml` (skipping `[crate]` metadata manifests).
+//! 4. Only when `FORGE_ALLOW_HARNESS_CONFIG=1`, allow fallback walk-up to `broadsword.toml`.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-pub const CONFIG_FILE: &str = "broadsword.toml";
+pub const CONFIG_FILE: &str = "forge.toml";
+pub const HARNESS_CONFIG_FILE: &str = "broadsword.toml";
+pub const FORGE_NATIVE_ROOT_ENV: &str = "FORGE_NATIVE_ROOT";
+pub const FORGE_ALLOW_HARNESS_CONFIG_ENV: &str = "FORGE_ALLOW_HARNESS_CONFIG";
+pub const FORGE_SCRATCH_DIR_ENV: &str = "FORGE_SCRATCH_DIR";
+pub const HARNESS_SCRATCH_DIR_ENV: &str = "BROADSWORD_SCRATCH_DIR";
 
-/// Supported native-library directory keys in `broadsword.toml` and environment overrides.
+/// Supported native-library directory keys in `forge.toml` and environment overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NativeLib {
-    /// Base native directory (`BROADSWORD_NATIVE_DIR` / `native_dir`).
+    /// Base native directory (`FORGE_NATIVE_DIR` / `native_dir`).
     Base,
-    /// LGPL FFmpeg (`BROADSWORD_FFMPEG_DIR` / `native_ffmpeg_dir`).
+    /// LGPL FFmpeg (`FORGE_FFMPEG_DIR` / `native_ffmpeg_dir`).
     Ffmpeg,
-    /// OpenColorIO (`BROADSWORD_OCIO_DIR` / `native_ocio_dir`).
+    /// OpenColorIO (`FORGE_OCIO_DIR` / `native_ocio_dir`).
     Ocio,
-    /// CLAP audio plugin SDK (`BROADSWORD_CLAP_DIR` / `native_clap_dir`).
+    /// CLAP audio plugin SDK (`FORGE_CLAP_DIR` / `native_clap_dir`).
     Clap,
-    /// LLDB DAP debugger (`BROADSWORD_LLDB_DAP_DIR` / `native_lldb_dap_dir`).
+    /// LLDB DAP debugger (`FORGE_LLDB_DAP_DIR` / `native_lldb_dap_dir`).
     LldbDap,
-    /// OpenCASCADE Technology (`BROADSWORD_OCCT_DIR` / `native_occt_dir`).
+    /// OpenCASCADE Technology (`FORGE_OCCT_DIR` / `native_occt_dir`).
     Occt,
-    /// PROJ + GDAL (`BROADSWORD_PROJ_GDAL_DIR` / `native_proj_gdal_dir`).
+    /// PROJ + GDAL (`FORGE_PROJ_GDAL_DIR` / `native_proj_gdal_dir`).
     ProjGdal,
-    /// OpenUSD fixtures (`BROADSWORD_USD_FIXTURES_DIR` / `native_usd_fixtures_dir`).
+    /// OpenUSD fixtures (`FORGE_USD_FIXTURES_DIR` / `native_usd_fixtures_dir`).
     UsdFixtures,
-    /// Optional headless Pixar OpenUSD C++ SDK (`BROADSWORD_OPENUSD_DIR` / `native_openusd_dir`).
+    /// Optional headless Pixar OpenUSD C++ SDK (`FORGE_OPENUSD_DIR` / `native_openusd_dir`).
     OpenUsd,
-    /// Optional Intel Open Image Denoise SDK (`BROADSWORD_OIDN_DIR` / `native_oidn_dir`).
+    /// Optional Intel Open Image Denoise SDK (`FORGE_OIDN_DIR` / `native_oidn_dir`).
     Oidn,
-    /// Optional Intel Embree ray-tracing SDK (`BROADSWORD_EMBREE_DIR` / `native_embree_dir`).
+    /// Optional Intel Embree ray-tracing SDK (`FORGE_EMBREE_DIR` / `native_embree_dir`).
     Embree,
 }
 
@@ -55,6 +65,23 @@ impl NativeLib {
 
     #[inline]
     pub const fn env_var(self) -> &'static str {
+        match self {
+            Self::Base => "FORGE_NATIVE_DIR",
+            Self::Ffmpeg => "FORGE_FFMPEG_DIR",
+            Self::Ocio => "FORGE_OCIO_DIR",
+            Self::Clap => "FORGE_CLAP_DIR",
+            Self::LldbDap => "FORGE_LLDB_DAP_DIR",
+            Self::Occt => "FORGE_OCCT_DIR",
+            Self::ProjGdal => "FORGE_PROJ_GDAL_DIR",
+            Self::UsdFixtures => "FORGE_USD_FIXTURES_DIR",
+            Self::OpenUsd => "FORGE_OPENUSD_DIR",
+            Self::Oidn => "FORGE_OIDN_DIR",
+            Self::Embree => "FORGE_EMBREE_DIR",
+        }
+    }
+
+    #[inline]
+    pub const fn compat_env_var(self) -> &'static str {
         match self {
             Self::Base => "BROADSWORD_NATIVE_DIR",
             Self::Ffmpeg => "BROADSWORD_FFMPEG_DIR",
@@ -84,6 +111,42 @@ impl NativeLib {
             Self::OpenUsd => "native_openusd_dir",
             Self::Oidn => "native_oidn_dir",
             Self::Embree => "native_embree_dir",
+        }
+    }
+
+    /// Default package subdirectory from `native/manifest.toml` (empty for `Base`).
+    #[inline]
+    pub const fn pkg_subdir(self) -> &'static str {
+        match self {
+            Self::Base => "",
+            Self::Ffmpeg => "ffmpeg-lgpl-9.1",
+            Self::Ocio => "opencolorio-2.6.0",
+            Self::Clap => "clap-1.2.11",
+            Self::LldbDap => "lldb-dap-23.1.7",
+            Self::Occt => "occt-8.0.2",
+            Self::ProjGdal => "proj-gdal-3.13.3",
+            Self::UsdFixtures => "openusd-fixtures",
+            Self::OpenUsd => "openusd-26.08",
+            Self::Oidn => "oidn-2.5.1",
+            Self::Embree => "embree-4.5.0",
+        }
+    }
+
+    /// Default repository-relative directory from `native/manifest.toml`.
+    #[inline]
+    pub const fn manifest_rel_dir(self) -> &'static str {
+        match self {
+            Self::Base => "shared/native",
+            Self::Ffmpeg => "shared/native/ffmpeg-lgpl-9.1",
+            Self::Ocio => "shared/native/opencolorio-2.6.0",
+            Self::Clap => "shared/native/clap-1.2.11",
+            Self::LldbDap => "shared/native/lldb-dap-23.1.7",
+            Self::Occt => "shared/native/occt-8.0.2",
+            Self::ProjGdal => "shared/native/proj-gdal-3.13.3",
+            Self::UsdFixtures => "shared/native/openusd-fixtures",
+            Self::OpenUsd => "shared/native/openusd-26.08",
+            Self::Oidn => "shared/native/oidn-2.5.1",
+            Self::Embree => "shared/native/embree-4.5.0",
         }
     }
 }
@@ -122,7 +185,7 @@ impl fmt::Display for NativeError {
         match self {
             Self::ConfigNotFound { start_dir } => write!(
                 f,
-                "could not locate {CONFIG_FILE} walking up from {}",
+                "could not locate {CONFIG_FILE} walking up from {} (or {FORGE_NATIVE_ROOT_ENV})",
                 start_dir.display()
             ),
             Self::Io { path, message } => {
@@ -162,7 +225,7 @@ impl fmt::Display for NativeError {
 
 impl std::error::Error for NativeError {}
 
-/// Loaded `broadsword.toml` native-path configuration anchored at `root`.
+/// Loaded `forge.toml` (or compat `broadsword.toml` when opted in) native-path configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeLocator {
     root: PathBuf,
@@ -171,13 +234,22 @@ pub struct NativeLocator {
 }
 
 impl NativeLocator {
-    /// Discover `broadsword.toml` by walking up from `start_dir` and parse its flat string entries.
+    /// Discover `forge.toml` by walking up from `start_dir` and parse its flat string entries.
     pub fn discover(start_dir: &Path) -> Result<Self, NativeError> {
-        let config_path = find_config(start_dir)?;
+        Self::discover_with_env(start_dir, |var| std::env::var(var).ok())
+    }
+
+    /// Discover `forge.toml` (or compat `broadsword.toml` iff `FORGE_ALLOW_HARNESS_CONFIG=1`)
+    /// using a caller-supplied environment lookup function.
+    pub fn discover_with_env<F>(start_dir: &Path, env_fn: F) -> Result<Self, NativeError>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let config_path = find_config_with_env(start_dir, env_fn)?;
         Self::from_config_file(&config_path)
     }
 
-    /// Load from an explicit `broadsword.toml` file path.
+    /// Load from an explicit `forge.toml` file path.
     pub fn from_config_file(config_path: &Path) -> Result<Self, NativeError> {
         let abs_config = if config_path.is_relative() {
             std::env::current_dir()
@@ -224,7 +296,7 @@ impl NativeLocator {
         self.entries.get(key).map(String::as_str)
     }
 
-    /// Resolve a `NativeLib` using `std::env::var` overrides (when non-empty) or `broadsword.toml`.
+    /// Resolve a `NativeLib` using `FORGE_*` / `FORGE_NATIVE_ROOT` overrides or `forge.toml`.
     pub fn resolve(&self, lib: NativeLib) -> Result<PathBuf, NativeError> {
         self.resolve_with_env(lib, |var| std::env::var(var).ok())
     }
@@ -234,16 +306,13 @@ impl NativeLocator {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        let env_name = lib.env_var();
-        if let Some(val) = env_fn(env_name) {
-            if !val.is_empty() {
-                return resolve_under_root(&self.root, env_name, &val);
-            }
+        if let Some(resolved) = resolve_env_override_under_root(&self.root, lib, &mut env_fn)? {
+            return Ok(resolved);
         }
         self.resolve_config_key(lib.config_key())
     }
 
-    /// Resolve an arbitrary flat `key = "value"` relative path from `broadsword.toml` under `root`.
+    /// Resolve an arbitrary flat `key = "value"` relative path from `forge.toml` under `root`.
     pub fn resolve_config_key(&self, key: &str) -> Result<PathBuf, NativeError> {
         let raw = self.entries.get(key).ok_or_else(|| NativeError::MissingKey {
             key: key.to_string(),
@@ -261,9 +330,25 @@ fn is_crate_metadata_toml(path: &Path) -> bool {
         .any(|raw| strip_comment(raw).trim() == "[crate]")
 }
 
-/// Walk up from `start_dir` (anchoring relative paths to `current_dir`) to find the workspace
-/// `broadsword.toml`, skipping crate-local `[crate]` metadata manifests.
-pub fn find_config(start_dir: &Path) -> Result<PathBuf, NativeError> {
+fn is_workspace_harness_toml(path: &Path) -> bool {
+    if is_crate_metadata_toml(path) {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(entries) = parse_flat_toml(&text, path) else {
+        return false;
+    };
+    entries.contains_key("native_dir")
+        || entries.contains_key("scratch_dir")
+        || entries.contains_key("root")
+        || NativeLib::ALL
+            .iter()
+            .any(|lib| entries.contains_key(lib.config_key()))
+}
+
+fn anchor_dir(start_dir: &Path) -> Result<PathBuf, NativeError> {
     let anchored = if start_dir.is_relative() {
         std::env::current_dir()
             .map_err(|e| NativeError::Io {
@@ -274,17 +359,45 @@ pub fn find_config(start_dir: &Path) -> Result<PathBuf, NativeError> {
     } else {
         start_dir.to_path_buf()
     };
+    Ok(anchored)
+}
+
+/// Walk up from `start_dir` (anchoring relative paths to `current_dir`) to find `forge.toml`,
+/// skipping crate-local `[crate]` metadata manifests.
+///
+/// Only falls back to `broadsword.toml` when `FORGE_ALLOW_HARNESS_CONFIG=1`.
+pub fn find_config(start_dir: &Path) -> Result<PathBuf, NativeError> {
+    find_config_with_env(start_dir, |var| std::env::var(var).ok())
+}
+
+/// Same as [`find_config`], using a caller-supplied environment lookup function.
+pub fn find_config_with_env<F>(start_dir: &Path, mut env_fn: F) -> Result<PathBuf, NativeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let anchored = anchor_dir(start_dir)?;
     let search_start = if anchored.is_file() {
         anchored.parent().unwrap_or(anchored.as_path())
     } else {
         anchored.as_path()
     };
+
     for ancestor in search_start.ancestors() {
         let candidate = ancestor.join(CONFIG_FILE);
         if candidate.is_file() && !is_crate_metadata_toml(&candidate) {
             return Ok(candidate);
         }
     }
+
+    if env_fn(FORGE_ALLOW_HARNESS_CONFIG_ENV).as_deref() == Some("1") {
+        for ancestor in search_start.ancestors() {
+            let candidate = ancestor.join(HARNESS_CONFIG_FILE);
+            if candidate.is_file() && is_workspace_harness_toml(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+
     Err(NativeError::ConfigNotFound {
         start_dir: anchored,
     })
@@ -292,22 +405,94 @@ pub fn find_config(start_dir: &Path) -> Result<PathBuf, NativeError> {
 
 fn strip_comment(line: &str) -> &str {
     let mut in_quote = false;
+    let mut escaped = false;
     for (idx, ch) in line.char_indices() {
-        match ch {
-            '"' => in_quote = !in_quote,
-            '#' if !in_quote => return &line[..idx],
-            _ => {}
+        if in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+        } else {
+            match ch {
+                '"' => in_quote = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
         }
     }
     line
 }
 
-/// Parse flat `key = "value"` string entries (allowing `#` comments and integer settings).
+fn parse_toml_basic_string(
+    val: &str,
+    config_path: &Path,
+    line_no: usize,
+) -> Result<String, NativeError> {
+    let Some(rest) = val.strip_prefix('"') else {
+        return Err(NativeError::InvalidConfigSyntax {
+            config_path: config_path.to_path_buf(),
+            line: line_no,
+            detail: "expected opening `\"`".to_string(),
+        });
+    };
+    let mut out = String::with_capacity(rest.len());
+    let mut chars = rest.chars();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    return Err(NativeError::InvalidConfigSyntax {
+                        config_path: config_path.to_path_buf(),
+                        line: line_no,
+                        detail: format!("unsupported escape `\\{other}`"),
+                    });
+                }
+                None => {
+                    return Err(NativeError::InvalidConfigSyntax {
+                        config_path: config_path.to_path_buf(),
+                        line: line_no,
+                        detail: "unterminated string literal".to_string(),
+                    });
+                }
+            }
+        } else if ch == '"' {
+            closed = true;
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    if !closed || !chars.as_str().trim().is_empty() {
+        return Err(NativeError::InvalidConfigSyntax {
+            config_path: config_path.to_path_buf(),
+            line: line_no,
+            detail: if !closed {
+                "unterminated string literal".to_string()
+            } else {
+                "unexpected trailing tokens after string literal".to_string()
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Parse flat `key = "value"` string entries (allowing `#` comments and integer settings),
+/// rejecting duplicate keys and supporting `\"` / `\\` TOML escapes.
 pub fn parse_flat_toml(
     text: &str,
     config_path: &Path,
 ) -> Result<BTreeMap<String, String>, NativeError> {
     let mut map = BTreeMap::new();
+    let mut seen_keys = BTreeSet::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = strip_comment(raw_line).trim();
@@ -330,15 +515,16 @@ pub fn parse_flat_toml(
                 detail: "empty key".to_string(),
             });
         }
-        if let Some(rest) = val.strip_prefix('"') {
-            let quoted = rest
-                .strip_suffix('"')
-                .ok_or_else(|| NativeError::InvalidConfigSyntax {
-                    config_path: config_path.to_path_buf(),
-                    line: line_no,
-                    detail: "unterminated string literal".to_string(),
-                })?;
-            map.insert(key.to_string(), quoted.to_string());
+        if !seen_keys.insert(key.to_string()) {
+            return Err(NativeError::InvalidConfigSyntax {
+                config_path: config_path.to_path_buf(),
+                line: line_no,
+                detail: format!("duplicate key `{key}`"),
+            });
+        }
+        if val.starts_with('"') {
+            let parsed = parse_toml_basic_string(val, config_path, line_no)?;
+            map.insert(key.to_string(), parsed);
         } else if val.parse::<i64>().is_err() {
             return Err(NativeError::InvalidConfigSyntax {
                 config_path: config_path.to_path_buf(),
@@ -460,21 +646,112 @@ pub fn resolve_under_root(root: &Path, source: &str, raw: &str) -> Result<PathBu
     Ok(norm_joined)
 }
 
-/// Resolve `lib` walking up from `start_dir` (env override when non-empty, else `broadsword.toml`).
+fn resolve_under_native_root(raw_root: &str, lib: NativeLib) -> Result<PathBuf, NativeError> {
+    let trimmed = raw_root.trim();
+    if trimmed.is_empty() {
+        return Err(NativeError::InvalidRelativePath {
+            source: FORGE_NATIVE_ROOT_ENV.to_string(),
+            value: raw_root.to_string(),
+            reason: "FORGE_NATIVE_ROOT must not be empty",
+        });
+    }
+    if trimmed.contains('\0') {
+        return Err(NativeError::InvalidRelativePath {
+            source: FORGE_NATIVE_ROOT_ENV.to_string(),
+            value: raw_root.to_string(),
+            reason: "FORGE_NATIVE_ROOT must not contain NUL bytes",
+        });
+    }
+    let root_path = Path::new(trimmed);
+    let anchored_root = if root_path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| NativeError::Io {
+                path: root_path.to_path_buf(),
+                message: e.to_string(),
+            })?
+            .join(root_path)
+    } else {
+        root_path.to_path_buf()
+    };
+    let norm_root = normalize_lexical(&anchored_root).unwrap_or(anchored_root);
+
+    if lib == NativeLib::Base {
+        let nested = norm_root.join("shared").join("native");
+        if nested.is_dir() {
+            return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, "shared/native");
+        }
+        return Ok(norm_root);
+    }
+
+    let pkg_sub = lib.pkg_subdir();
+    let manifest_rel = lib.manifest_rel_dir();
+    if norm_root.join(pkg_sub).is_dir() {
+        return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, pkg_sub);
+    }
+    if norm_root.join("shared").join("native").join(pkg_sub).is_dir()
+        || norm_root.join("shared").join("native").is_dir()
+    {
+        return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, manifest_rel);
+    }
+    resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, pkg_sub)
+}
+
+fn resolve_env_override_under_root<F>(
+    root: &Path,
+    lib: NativeLib,
+    env_fn: &mut F,
+) -> Result<Option<PathBuf>, NativeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let env_name = lib.env_var();
+    if let Some(val) = env_fn(env_name) {
+        if !val.is_empty() {
+            return resolve_under_root(root, env_name, &val).map(Some);
+        }
+    }
+    let compat_name = lib.compat_env_var();
+    if let Some(val) = env_fn(compat_name) {
+        if !val.is_empty() {
+            return resolve_under_root(root, compat_name, &val).map(Some);
+        }
+    }
+    if let Some(native_root) = env_fn(FORGE_NATIVE_ROOT_ENV) {
+        if !native_root.trim().is_empty() {
+            return resolve_under_native_root(&native_root, lib).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve `lib` walking up from `start_dir` (env override -> `FORGE_NATIVE_ROOT` -> `forge.toml`).
 pub fn resolve_from_dir(lib: NativeLib, start_dir: &Path) -> Result<PathBuf, NativeError> {
-    NativeLocator::discover(start_dir)?.resolve(lib)
+    resolve_with_env(lib, start_dir, |var| std::env::var(var).ok())
 }
 
 /// Resolve `lib` walking up from `start_dir` using a custom environment lookup closure.
 pub fn resolve_with_env<F>(
     lib: NativeLib,
     start_dir: &Path,
-    env_fn: F,
+    mut env_fn: F,
 ) -> Result<PathBuf, NativeError>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    NativeLocator::discover(start_dir)?.resolve_with_env(lib, env_fn)
+    match NativeLocator::discover_with_env(start_dir, &mut env_fn) {
+        Ok(loc) => loc.resolve_with_env(lib, env_fn),
+        Err(NativeError::ConfigNotFound { start_dir: anchored }) => {
+            if let Some(resolved) =
+                resolve_env_override_under_root(&anchored, lib, &mut env_fn)?
+            {
+                return Ok(resolved);
+            }
+            Err(NativeError::ConfigNotFound {
+                start_dir: anchored,
+            })
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// Resolve `lib` walking up from `std::env::current_dir()`.
@@ -486,14 +763,96 @@ pub fn resolve_current_dir(lib: NativeLib) -> Result<PathBuf, NativeError> {
     resolve_from_dir(lib, &cwd)
 }
 
-/// Resolve `lib` walking up from `manifest_dir` (typically `option_env!("CARGO_MANIFEST_DIR")`)
-/// when `Some` and non-empty, otherwise from `std::env::current_dir()`.
+/// Resolve `lib` from `manifest_dir` (typically `option_env!("CARGO_MANIFEST_DIR")`), falling
+/// back to `current_dir()` and `current_exe().parent()` (plus env overrides `FORGE_<LIB>_DIR` /
+/// `FORGE_NATIVE_ROOT`).
 pub fn resolve_from_manifest_or_cwd(
     lib: NativeLib,
     manifest_dir: Option<&str>,
 ) -> Result<PathBuf, NativeError> {
-    match manifest_dir {
-        Some(dir) if !dir.trim().is_empty() => resolve_from_dir(lib, Path::new(dir)),
-        _ => resolve_current_dir(lib),
+    let mut candidates = Vec::new();
+    if let Some(dir) = manifest_dir {
+        if !dir.trim().is_empty() {
+            let p = Path::new(dir);
+            if p.exists() {
+                candidates.push(p.to_path_buf());
+            }
+        }
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.to_path_buf());
+        }
+    }
+
+    let mut last_err: Option<NativeError> = None;
+    for start in &candidates {
+        match resolve_from_dir(lib, start) {
+            Ok(resolved) => return Ok(resolved),
+            Err(err @ NativeError::ConfigNotFound { .. })
+            | Err(err @ NativeError::MissingKey { .. }) => {
+                last_err = Some(err);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| NativeError::ConfigNotFound {
+        start_dir: PathBuf::from("."),
+    }))
+}
+
+/// Resolve a safe scratch/temp directory without requiring `broadsword.toml`:
+/// `FORGE_SCRATCH_DIR` -> `BROADSWORD_SCRATCH_DIR` -> `forge.toml` (`scratch_dir`) ->
+/// `CARGO_TARGET_TMPDIR` -> `std::env::temp_dir().join("forge-scratch")`.
+pub fn resolve_scratch_dir(start_dir: Option<&Path>) -> PathBuf {
+    resolve_scratch_dir_with_env(start_dir, |var| std::env::var(var).ok())
+}
+
+/// Same as [`resolve_scratch_dir`], using a caller-supplied environment lookup function.
+pub fn resolve_scratch_dir_with_env<F>(start_dir: Option<&Path>, mut env_fn: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for var in [FORGE_SCRATCH_DIR_ENV, HARNESS_SCRATCH_DIR_ENV] {
+        if let Some(val) = env_fn(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.contains('\0') {
+                let p = PathBuf::from(trimmed);
+                if p.is_absolute() {
+                    return p;
+                }
+                if let Ok(rel) = validate_relative_path(var, trimmed) {
+                    let base = start_dir
+                        .map(Path::to_path_buf)
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(std::env::temp_dir);
+                    return base.join(rel);
+                }
+            }
+        }
+    }
+
+    let probe_dir = start_dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    if let Some(dir) = probe_dir {
+        if let Ok(loc) = NativeLocator::discover_with_env(&dir, &mut env_fn) {
+            if let Ok(scratch) = loc.resolve_config_key("scratch_dir") {
+                return scratch;
+            }
+        }
+    }
+
+    if let Some(tmpdir) = env_fn("CARGO_TARGET_TMPDIR") {
+        let trimmed = tmpdir.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    std::env::temp_dir().join("forge-scratch")
 }

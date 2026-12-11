@@ -254,28 +254,9 @@ impl DestructionConfig {
 }
 
 pub fn find_broadsword_scratch_dir(start_dir: &Path) -> Result<PathBuf, ConfigError> {
-    let mut cur = fs::canonicalize(start_dir).map_err(|e| ConfigError::Io(e.to_string()))?;
-    for _ in 0..8 {
-        let cand = cur.join("broadsword.toml");
-        if cand.is_file() {
-            let text = fs::read_to_string(&cand).map_err(|e| ConfigError::Io(e.to_string()))?;
-            if text.contains("scratch_dir") && text.contains("projects_dir") {
-                for line in text.lines() {
-                    if let Some((k, v)) = line.trim().split_once('=')
-                        && k.trim() == "scratch_dir"
-                        && let Some(rel) = parse_scalar(v.trim())
-                    {
-                        let safe = validate_rel_path(&rel)?;
-                        return Ok(cur.join(safe));
-                    }
-                }
-            }
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    Err(ConfigError::UnsafePath("broadsword.toml not found".into()))
+    let dir = foundation::native::resolve_scratch_dir(Some(start_dir));
+    fs::create_dir_all(&dir).map_err(|e| ConfigError::Io(e.to_string()))?;
+    Ok(dir)
 }
 
 pub fn write_scratch_artifact(

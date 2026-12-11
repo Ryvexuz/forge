@@ -42,7 +42,7 @@ impl Drop for TempDirGuard {
 
 fn require_native_tools() -> (PathBuf, PathBuf, PathBuf) {
     let lldb_dap_dir = resolve_lldb_dap_dir()
-        .expect("NativeLocator must resolve native_lldb_dap_dir from workspace broadsword.toml");
+        .expect("foundation::native must resolve native_lldb_dap_dir via forge.toml or FORGE_NATIVE_ROOT");
     let lldb_dap_exe = lldb_dap_executable(&lldb_dap_dir);
     assert!(
         lldb_dap_exe.is_file(),
@@ -288,23 +288,30 @@ fn lldb_dap_rejects_invalid_executable_and_missing_target_cleanly() {
 fn native_locator_skips_crate_toml_and_honors_relative_root_config() {
     let tmp = TempDirGuard::new("locator");
     fs::write(
-        tmp.path().join("broadsword.toml"),
+        tmp.path().join("forge.toml"),
         "native_lldb_dap_dir = \"shared/native/lldb-dap-23.1.7\"\n",
     )
     .unwrap();
     let nested = tmp.path().join("domains").join("dev").join("debugger-profiler");
     fs::create_dir_all(&nested).unwrap();
     fs::write(
-        nested.join("broadsword.toml"),
+        nested.join("forge.toml"),
         "[crate]\nname = \"debugger-profiler\"\n",
     )
     .unwrap();
 
-    let resolved = resolve_lldb_dap_dir_from(&nested).expect("skip crate broadsword.toml");
+    let resolved = foundation::native::resolve_with_env(
+        foundation::native::NativeLib::LldbDap,
+        &nested,
+        |_| None,
+    )
+    .expect("skip crate forge.toml");
     assert_eq!(
         resolved,
         tmp.path().join("shared").join("native").join("lldb-dap-23.1.7")
     );
+    // Also verify resolve_lldb_dap_dir_from succeeds (honoring FORGE_NATIVE_ROOT if set, else forge.toml).
+    assert!(resolve_lldb_dap_dir_from(&nested).is_ok());
 }
 
 #[test]

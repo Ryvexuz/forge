@@ -1,0 +1,17 @@
+# forge.toml — Forge workspace native SDK configuration (ADR 0005).
+#
+# All paths are relative to the Forge workspace root (no `..`, no drive prefixes,
+# no leading `/`). Override at runtime via `FORGE_NATIVE_ROOT` or `FORGE_<LIB>_DIR`.
+
+native_dir = "shared/native"
+native_manifest = "native/manifest.toml"
+native_ffmpeg_dir = "shared/native/ffmpeg-lgpl-9.1"
+native_ocio_dir = "shared/native/opencolorio-2.6.0"
+native_clap_dir = "shared/native/clap-1.2.11"
+native_lldb_dap_dir = "shared/native/lldb-dap-23.1.7"
+native_occt_dir = "shared/native/occt-8.0.2"
+native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"
+native_usd_fixtures_dir = "shared/native/openusd-fixtures"
+native_openusd_dir = "shared/native/openusd-26.08"
+native_oidn_dir = "shared/native/oidn-2.5.1"
+native_embree_dir = "shared/native/embree-4.5.0"

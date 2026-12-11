@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use foundation::dynlib::{DynLib, DynLibError};
-use foundation::native::{NativeError, NativeLib, NativeLocator};
+use foundation::native::{NativeError, NativeLib};
 use gpu::compute_rt::{GpuRtTriangle, INVALID_ID, RtInstance, RtScene};
 
 use crate::math::{Ray, Vec3};
@@ -266,7 +266,7 @@ unsafe impl Sync for EmbreeApi {}
 static SHARED_EMBREE_API: OnceLock<Arc<EmbreeApi>> = OnceLock::new();
 
 impl EmbreeApi {
-    /// Discovers Embree 4 via `BROADSWORD_EMBREE_DIR` env var or `broadsword.toml` (`native_embree_dir`).
+    /// Discovers Embree 4 via `FORGE_EMBREE_DIR`, `FORGE_NATIVE_ROOT`, or `forge.toml` (`native_embree_dir`).
     pub fn load_default() -> Result<Arc<Self>, EmbreeError> {
         if let Some(cached) = SHARED_EMBREE_API.get() {
             return Ok(Arc::clone(cached));
@@ -337,11 +337,10 @@ impl EmbreeApi {
 }
 
 fn discover_embree_dir() -> Result<PathBuf, EmbreeError> {
-    let start = option_env!("CARGO_MANIFEST_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let loc = NativeLocator::discover(&start)?;
-    Ok(loc.resolve(NativeLib::Embree)?)
+    Ok(foundation::native::resolve_from_manifest_or_cwd(
+        NativeLib::Embree,
+        option_env!("CARGO_MANIFEST_DIR"),
+    )?)
 }
 
 /// Owned `RTCDevice` handle with automatic `rtcReleaseDevice` on drop.

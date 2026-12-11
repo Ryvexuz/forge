@@ -236,16 +236,26 @@ def validate_url(pkg_id: str, url: str, *, allow_local_urls: bool = False) -> No
     raise NativeDepsError(f"package {pkg_id!r}: url {url!r} must use https://")
 
 
-def load_broadsword_native_config(root: Path) -> tuple[str, str, dict[str, str]]:
-    """Load and validate native_* keys from `<root>/broadsword.toml`."""
-    cfg_path = root / "broadsword.toml"
-    if not cfg_path.is_file():
-        raise NativeDepsError(f"missing {cfg_path}")
+def load_native_config(root: Path) -> tuple[str, str, dict[str, str], str]:
+    """Load and validate native_* keys from `<root>/forge.toml` or `<root>/broadsword.toml`."""
+    forge_cfg = root / "forge.toml"
+    bs_cfg = root / "broadsword.toml"
+    if forge_cfg.is_file():
+        cfg_path = forge_cfg
+        cfg_name = "forge.toml"
+    elif bs_cfg.is_file():
+        cfg_path = bs_cfg
+        cfg_name = "broadsword.toml"
+    else:
+        raise NativeDepsError(f"missing {forge_cfg} or {bs_cfg}")
     with cfg_path.open("rb") as f:
         data = tomllib.load(f)
 
-    native_dir = validate_relative_path("broadsword.toml:native_dir", data.get("native_dir", ""))
-    native_manifest = validate_relative_path("broadsword.toml:native_manifest", data.get("native_manifest", ""))
+    native_dir = validate_relative_path(f"{cfg_name}:native_dir", data.get("native_dir", ""))
+    native_manifest = validate_relative_path(
+        f"{cfg_name}:native_manifest",
+        data.get("native_manifest", "native/manifest.toml" if cfg_name == "forge.toml" else ""),
+    )
 
     pkg_dirs: dict[str, str] = {}
     for key in BROADSWORD_NATIVE_DIR_KEYS:
@@ -253,14 +263,20 @@ def load_broadsword_native_config(root: Path) -> tuple[str, str, dict[str, str]]
             if key in OPTIONAL_NATIVE_DIR_KEYS:
                 pkg_dirs[key] = ""
                 continue
-            raise NativeDepsError(f"broadsword.toml: missing required key `{key}`")
-        val = validate_relative_path(f"broadsword.toml:{key}", data[key], allow_empty=True)
+            raise NativeDepsError(f"{cfg_name}: missing required key `{key}`")
+        val = validate_relative_path(f"{cfg_name}:{key}", data[key], allow_empty=True)
         if val and not is_strictly_under(val, native_dir):
             raise NativeDepsError(
-                f"broadsword.toml:{key} = {val!r} must reside under native_dir ({native_dir!r})"
+                f"{cfg_name}:{key} = {val!r} must reside under native_dir ({native_dir!r})"
             )
         pkg_dirs[key] = val
 
+    return native_dir, native_manifest, pkg_dirs, cfg_name
+
+
+def load_broadsword_native_config(root: Path) -> tuple[str, str, dict[str, str]]:
+    """Load and validate native_* keys from `<root>/forge.toml` or `<root>/broadsword.toml`."""
+    native_dir, native_manifest, pkg_dirs, _ = load_native_config(root)
     return native_dir, native_manifest, pkg_dirs
 
 
@@ -377,9 +393,9 @@ def verify_manifest(
     *,
     allow_local_urls: bool = False,
 ) -> ManifestData:
-    """Validate `broadsword.toml` native keys and `native/manifest.toml` schema + policy."""
+    """Validate `forge.toml` / `broadsword.toml` native keys and `native/manifest.toml` schema + policy."""
     base = (root or repo_root()).resolve()
-    native_dir, cfg_manifest, cfg_pkg_dirs = load_broadsword_native_config(base)
+    native_dir, cfg_manifest, cfg_pkg_dirs, cfg_name = load_native_config(base)
     mf_rel = validate_relative_path("manifest", manifest_rel) if manifest_rel else cfg_manifest
     mf_path = base / mf_rel
     if not mf_path.is_file():
@@ -435,7 +451,7 @@ def verify_manifest(
                 )
             if cfg_pkg_dirs[broadsword_key] and cfg_pkg_dirs[broadsword_key] != rel_dir:
                 raise NativeDepsError(
-                    f"package {pkg_id!r}: broadsword.toml `{broadsword_key}` ({cfg_pkg_dirs[broadsword_key]!r}) "
+                    f"package {pkg_id!r}: {cfg_name} `{broadsword_key}` ({cfg_pkg_dirs[broadsword_key]!r}) "
                     f"does not match manifest rel_dir ({rel_dir!r})"
                 )
 
@@ -1379,7 +1395,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest", type=str, default=None, help="Manifest path override (relative to root)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("verify-manifest", help="Validate broadsword.toml and native/manifest.toml")
+    sub.add_parser("verify-manifest", help="Validate forge.toml / broadsword.toml and native/manifest.toml")
 
     p_fetch = sub.add_parser("fetch", help="Download, verify SHA-256, and stage package(s)")
     p_fetch.add_argument("target", help="Package id or `all`")

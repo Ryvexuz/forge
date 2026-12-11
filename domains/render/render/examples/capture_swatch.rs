@@ -187,36 +187,9 @@ fn swatch_quad_mesh() -> Mesh {
 }
 
 fn discover_capture_dir() -> Result<PathBuf, String> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut cur = fs::canonicalize(&manifest_dir)
-        .map_err(|e| format!("canonicalize {}: {e}", manifest_dir.display()))?;
-    for _ in 0..8 {
-        let candidate = cur.join("broadsword.toml");
-        if candidate.is_file() {
-            let text = fs::read_to_string(&candidate)
-                .map_err(|e| format!("read {}: {e}", candidate.display()))?;
-            if text.contains("scratch_dir") && text.contains("projects_dir") {
-                for line in text.lines() {
-                    let t = line.trim();
-                    if let Some((k, v)) = t.split_once('=') {
-                        if k.trim() == "scratch_dir" {
-                            let val = v.split('#').next().unwrap_or("").trim().trim_matches('"');
-                            if !val.is_empty() && !val.contains("..") && !val.contains(':') {
-                                return Ok(cur
-                                    .join(val)
-                                    .join("path-tracer")
-                                    .join("realtime_25_captures"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !cur.pop() {
-            break;
-        }
-    }
-    Err("could not locate Broadsword root broadsword.toml".into())
+    Ok(foundation::native::resolve_scratch_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+        .join("path-tracer")
+        .join("realtime_25_captures"))
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {

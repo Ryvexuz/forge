@@ -202,17 +202,19 @@ pub fn discover_broadsword_scratch_dir(
     crate_dir: &Path,
     max_levels: usize,
 ) -> Result<PathBuf, CamError> {
-    if let Ok(env_val) = std::env::var("BROADSWORD_SCRATCH_DIR") {
-        let trimmed = env_val.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            return Err(CamError::unsafe_path(
-                env_val,
-                "BROADSWORD_SCRATCH_DIR is empty or contains NUL",
-            ));
+    for var in ["FORGE_SCRATCH_DIR", "BROADSWORD_SCRATCH_DIR"] {
+        if let Ok(env_val) = std::env::var(var) {
+            let trimmed = env_val.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(CamError::unsafe_path(
+                    env_val,
+                    "scratch dir env var is empty or contains NUL",
+                ));
+            }
+            let p = PathBuf::from(trimmed);
+            ensure_safe_dir(&p)?;
+            return Ok(p);
         }
-        let p = PathBuf::from(trimmed);
-        ensure_safe_dir(&p)?;
-        return Ok(p);
     }
 
     if max_levels == 0 {
@@ -227,6 +229,14 @@ pub fn discover_broadsword_scratch_dir(
     let canon_crate = fs::canonicalize(crate_dir)
         .map_err(|err| CamError::io(crate_dir.display().to_string(), err))?;
 
+    let allow_harness =
+        std::env::var("FORGE_ALLOW_HARNESS_CONFIG").as_deref() == Ok("1");
+    let candidates = if allow_harness {
+        &["forge.toml", "broadsword.toml"][..]
+    } else {
+        &["forge.toml"][..]
+    };
+
     let mut cur_opt: Option<&Path> = Some(canon_crate.as_path());
     for _level in 0..=max_levels {
         let Some(cur) = cur_opt else {
@@ -236,68 +246,72 @@ pub fn discover_broadsword_scratch_dir(
             .map_err(|err| CamError::io(cur.display().to_string(), err))?;
         check_no_reparse_point(cur, &cur_meta)?;
 
-        let candidate = cur.join("broadsword.toml");
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) => {
-                check_no_reparse_point(&candidate, &meta)?;
-                let text = read_bounded_utf8(&candidate, INITIAL_MAX_CONFIG_BYTES)?;
-                if let Some(orch) = parse_orchestration_root_toml(&text)? {
-                    let root_dir = if orch.root == "." {
-                        cur.to_path_buf()
-                    } else {
-                        cur.join(&orch.root)
-                    };
-                    let root_meta = fs::symlink_metadata(&root_dir)
-                        .map_err(|err| CamError::io(root_dir.display().to_string(), err))?;
-                    check_no_reparse_point(&root_dir, &root_meta)?;
-                    let canon_root = fs::canonicalize(&root_dir)
-                        .map_err(|err| CamError::io(root_dir.display().to_string(), err))?;
-                    if !canon_crate.starts_with(&canon_root) {
-                        return Err(CamError::unsafe_path(
-                            crate_dir.display().to_string(),
-                            "crate_dir is outside orchestration root",
-                        ));
-                    }
+        for fname in candidates {
+            let candidate = cur.join(fname);
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    check_no_reparse_point(&candidate, &meta)?;
+                    let text = read_bounded_utf8(&candidate, INITIAL_MAX_CONFIG_BYTES)?;
+                    if let Some(orch) = parse_orchestration_root_toml(&text)? {
+                        let root_dir = if orch.root == "." {
+                            cur.to_path_buf()
+                        } else {
+                            cur.join(&orch.root)
+                        };
+                        let root_meta = fs::symlink_metadata(&root_dir)
+                            .map_err(|err| CamError::io(root_dir.display().to_string(), err))?;
+                        check_no_reparse_point(&root_dir, &root_meta)?;
+                        let canon_root = fs::canonicalize(&root_dir)
+                            .map_err(|err| CamError::io(root_dir.display().to_string(), err))?;
+                        if !canon_crate.starts_with(&canon_root) {
+                            return Err(CamError::unsafe_path(
+                                crate_dir.display().to_string(),
+                                "crate_dir is outside orchestration root",
+                            ));
+                        }
 
-                    let projects_path = root_dir.join(&orch.projects_dir);
-                    let worktrees_path = root_dir.join(&orch.worktrees_dir);
-                    let in_projects =
-                        is_strictly_contained_dir(&canon_crate, &projects_path, &canon_root)?;
-                    let in_worktrees =
-                        is_strictly_contained_dir(&canon_crate, &worktrees_path, &canon_root)?;
-                    if !in_projects && !in_worktrees {
-                        return Err(CamError::unsafe_path(
-                            crate_dir.display().to_string(),
-                            format!(
-                                "crate_dir is not contained under `{}` or `{}`",
-                                orch.projects_dir, orch.worktrees_dir
-                            ),
-                        ));
-                    }
+                        let projects_path = root_dir.join(&orch.projects_dir);
+                        let worktrees_path = root_dir.join(&orch.worktrees_dir);
+                        let in_projects =
+                            is_strictly_contained_dir(&canon_crate, &projects_path, &canon_root)?;
+                        let in_worktrees =
+                            is_strictly_contained_dir(&canon_crate, &worktrees_path, &canon_root)?;
+                        if !in_projects && !in_worktrees {
+                            return Err(CamError::unsafe_path(
+                                crate_dir.display().to_string(),
+                                format!(
+                                    "crate_dir is not contained under `{}` or `{}`",
+                                    orch.projects_dir, orch.worktrees_dir
+                                ),
+                            ));
+                        }
 
-                    let scratch_path = root_dir.join(&orch.scratch_dir);
-                    ensure_safe_dir(&scratch_path)?;
-                    let canon_scratch = fs::canonicalize(&scratch_path)
-                        .map_err(|err| CamError::io(scratch_path.display().to_string(), err))?;
-                    if !canon_scratch.starts_with(&canon_root) {
-                        return Err(CamError::unsafe_path(
-                            scratch_path.display().to_string(),
-                            "scratch_dir escapes root",
-                        ));
+                        let scratch_path = root_dir.join(&orch.scratch_dir);
+                        ensure_safe_dir(&scratch_path)?;
+                        let canon_scratch = fs::canonicalize(&scratch_path)
+                            .map_err(|err| CamError::io(scratch_path.display().to_string(), err))?;
+                        if !canon_scratch.starts_with(&canon_root) {
+                            return Err(CamError::unsafe_path(
+                                scratch_path.display().to_string(),
+                                "scratch_dir escapes root",
+                            ));
+                        }
+                        return Ok(scratch_path);
                     }
-                    return Ok(scratch_path);
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(CamError::io(candidate.display().to_string(), e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(CamError::io(candidate.display().to_string(), e)),
         }
         cur_opt = cur.parent();
     }
 
-    Err(CamError::invalid_settings(format!(
-        "no orchestration broadsword.toml found within {max_levels} levels of `{}`",
-        crate_dir.display()
-    )))
+    let fallback = std::env::var_os("CARGO_TARGET_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("forge-scratch"));
+    ensure_safe_dir(&fallback)?;
+    Ok(fallback)
 }
 
 pub fn write_scratch_artifact(

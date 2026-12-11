@@ -77,7 +77,7 @@ impl Drop for ExampleRoot {
 fn example_fixture_routes() {
     let root = ExampleRoot::new();
     assert!(example::find_root(&root.0).is_err());
-    std::fs::write(root.0.join("broadsword.toml"), "").unwrap();
+    std::fs::write(root.0.join("forge.toml"), "").unwrap();
     std::fs::create_dir(root.0.join("fixtures")).unwrap();
     for name in ["hierarchy.gltf", "hierarchy.bin"] {
         std::fs::write(root.0.join("fixtures").join(name), fixture(name)).unwrap();
@@ -363,7 +363,7 @@ fn gltf_round_trip_keeps_signed_zero_and_empty_scene() {
 #[test]
 fn gltf_roundtrip_never_destroys_old_outputs() {
     let root = ExampleRoot::new();
-    std::fs::write(root.0.join("broadsword.toml"), "").unwrap();
+    std::fs::write(root.0.join("forge.toml"), "").unwrap();
     let found = example::find_root(&root.0).unwrap();
     let out = root.0.join("out");
     std::fs::create_dir(&out).unwrap();

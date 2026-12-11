@@ -1,7 +1,7 @@
 //! Thin dynamic C-ABI loader and safe Rust bridge for staged LGPL FFmpeg 9.1 (`shared/native/ffmpeg-lgpl-9.1`).
 //!
 //! Resolves the native FFmpeg directory via `foundation::native::NativeLocator` (`NativeLib::Ffmpeg` /
-//! `BROADSWORD_FFMPEG_DIR` / `native_ffmpeg_dir` in `broadsword.toml`), dynamically loads the shared
+//! `FORGE_FFMPEG_DIR` / `FORGE_NATIVE_ROOT` / `native_ffmpeg_dir` in `forge.toml`), dynamically loads the shared
 //! libraries in topological dependency order (`avutil` -> `swresample` -> `swscale` -> `avcodec` -> `avformat`),
 //! verifies LGPL-only build configuration (`--enable-gpl` rejected) and minimum ABI majors, and exposes
 //! safe in-process YUV 4:2:0 encode/mux and demux/decode bridging `VideoFrame`.
@@ -485,33 +485,10 @@ const LIB_FILENAMES: [&str; 5] = [
 ];
 
 fn resolve_ffmpeg_root_dir() -> Result<PathBuf, FfmpegError> {
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        let p = Path::new(manifest_dir);
-        if p.is_dir() {
-            match NativeLocator::discover(p) {
-                Ok(loc) => return Ok(loc.resolve(NativeLib::Ffmpeg)?),
-                Err(NativeError::ConfigNotFound { .. }) => {}
-                Err(other) => return Err(other.into()),
-            }
-        }
-    }
-
-    let cwd = std::env::current_dir().map_err(|e| FfmpegError::Locator(e.to_string()))?;
-    match NativeLocator::discover(&cwd) {
-        Ok(loc) => Ok(loc.resolve(NativeLib::Ffmpeg)?),
-        Err(NativeError::ConfigNotFound { .. }) => {
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(parent) = exe.parent()
-            {
-                let loc = NativeLocator::discover(parent)?;
-                return Ok(loc.resolve(NativeLib::Ffmpeg)?);
-            }
-            Err(FfmpegError::Locator(
-                "could not discover broadsword.toml from manifest dir, cwd, or executable dir".into(),
-            ))
-        }
-        Err(other) => Err(other.into()),
-    }
+    Ok(foundation::native::resolve_from_manifest_or_cwd(
+        NativeLib::Ffmpeg,
+        option_env!("CARGO_MANIFEST_DIR"),
+    )?)
 }
 
 fn cstr_to_string(ptr: *const c_char) -> String {

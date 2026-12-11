@@ -2030,6 +2030,7 @@ fn window_input_pen_and_latency_recorder_integrate_end_to_end() {
     assert_eq!(decoded.len(), 1);
 }
 
+#[cfg(windows)]
 #[test]
 fn desktop_studio_smoke_reports_metrics_and_rss() {
     #[repr(C)]

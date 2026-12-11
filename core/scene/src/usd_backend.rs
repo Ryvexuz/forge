@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Environment variable pointing to an opt-in compiled `bsw_usd_bridge.dll` / `.so` / `.dylib`.
-pub const ENV_USD_BRIDGE_DLL: &str = "BROADSWORD_USD_BRIDGE_DLL";
+pub const ENV_USD_BRIDGE_DLL: &str = "FORGE_USD_BRIDGE_DLL";
+const COMPAT_ENV_USD_BRIDGE_DLL: &str = "BROADSWORD_USD_BRIDGE_DLL";
 
 /// Version of `core/scene/native/bsw_usd_c_abi.h` expected by [`PixarNativeUsdBackend`].
 pub const BSW_USD_C_ABI_VERSION: u32 = 1;
@@ -617,23 +618,25 @@ impl PixarNativeUsdBackend {
                 p.display()
             )));
         }
-        if let Ok(val) = std::env::var(ENV_USD_BRIDGE_DLL) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
-                if !p.is_absolute() {
+        for env_name in [ENV_USD_BRIDGE_DLL, COMPAT_ENV_USD_BRIDGE_DLL] {
+            if let Ok(val) = std::env::var(env_name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if !p.is_absolute() {
+                        return Err(UsdBackendError::NotProvisioned(format!(
+                            "{env_name} must be an absolute path: {}",
+                            p.display()
+                        )));
+                    }
+                    if p.is_file() {
+                        return Ok(p);
+                    }
                     return Err(UsdBackendError::NotProvisioned(format!(
-                        "{ENV_USD_BRIDGE_DLL} must be an absolute path: {}",
+                        "{env_name} points to missing file {}",
                         p.display()
                     )));
                 }
-                if p.is_file() {
-                    return Ok(p);
-                }
-                return Err(UsdBackendError::NotProvisioned(format!(
-                    "{ENV_USD_BRIDGE_DLL} points to missing file {}",
-                    p.display()
-                )));
             }
         }
         if let Ok(openusd_dir) = resolve_from_manifest_or_cwd(

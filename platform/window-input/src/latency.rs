@@ -54,8 +54,12 @@ mod qpc {
 }
 
 pub struct QpcClock {
+    #[cfg(windows)]
     origin_ticks: i64,
+    #[cfg(windows)]
     freq_hz: i64,
+    #[cfg(not(windows))]
+    origin: std::time::Instant,
 }
 
 impl Default for QpcClock {
@@ -76,8 +80,7 @@ impl QpcClock {
     #[cfg(not(windows))]
     pub fn new() -> Self {
         Self {
-            origin_ticks: 0,
-            freq_hz: 1_000_000,
+            origin: std::time::Instant::now(),
         }
     }
 }
@@ -91,8 +94,7 @@ impl Clock for QpcClock {
 
     #[cfg(not(windows))]
     fn now_us(&self) -> u64 {
-        let _ = (self.origin_ticks, self.freq_hz);
-        0
+        self.origin.elapsed().as_micros() as u64
     }
 }
 

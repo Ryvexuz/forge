@@ -221,7 +221,7 @@ fn ffmpeg_native_invalid_or_missing_dir_returns_clean_err() {
     );
 
     // NativeLocator rejecting traversal override and loading from synthetic config pointing to missing dir
-    let cfg_path = tmp.path.join("broadsword.toml");
+    let cfg_path = tmp.path.join("forge.toml");
     std::fs::write(&cfg_path, "native_ffmpeg_dir = \"shared/native/missing-ffmpeg\"\n").unwrap();
     let locator = NativeLocator::from_config_file(&cfg_path).unwrap();
 
@@ -230,7 +230,10 @@ fn ffmpeg_native_invalid_or_missing_dir_returns_clean_err() {
         .expect_err("traversal env override must fail");
     assert!(matches!(traversal_err, NativeError::InvalidRelativePath { .. }));
 
-    let loc_load_err = FfmpegNative::load_from_locator(&locator)
+    let missing_dir = locator
+        .resolve_with_env(NativeLib::Ffmpeg, |_| None)
+        .expect("missing-ffmpeg key resolves from synthetic forge.toml");
+    let loc_load_err = FfmpegNative::load_from_dir(&missing_dir)
         .err()
         .expect("locator pointing to missing ffmpeg dir must return Err");
     assert!(matches!(loc_load_err, FfmpegError::MissingDirectory { .. }));

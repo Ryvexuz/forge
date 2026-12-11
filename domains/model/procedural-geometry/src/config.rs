@@ -288,29 +288,19 @@ impl ProceduralConfig {
     }
 }
 
-pub fn find_broadsword_scratch_dir(start_dir: &Path) -> Result<PathBuf, ConfigError> {
-    let mut cur = fs::canonicalize(start_dir).map_err(|e| ConfigError::Io(e.to_string()))?;
-    for _ in 0..8 {
-        let candidate = cur.join("broadsword.toml");
-        if candidate.is_file() {
-            let text = fs::read_to_string(&candidate).map_err(|e| ConfigError::Io(e.to_string()))?;
-            if text.contains("scratch_dir") && text.contains("projects_dir") {
-                for line in text.lines() {
-                    if let Some((k, v)) = line.trim().split_once('=')
-                        && k.trim() == "scratch_dir"
-                        && let Some(rel) = parse_scalar(v.trim())
-                    {
-                        let safe = validate_rel_path(&rel)?;
-                        return Ok(cur.join(safe));
-                    }
-                }
-            }
-        }
-        if !cur.pop() {
-            break;
+pub fn find_broadsword_scratch_dir(_start_dir: &Path) -> Result<PathBuf, ConfigError> {
+    for var in ["FORGE_SCRATCH_DIR", "BROADSWORD_SCRATCH_DIR", "CARGO_TARGET_TMPDIR"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            let dir = PathBuf::from(val);
+            fs::create_dir_all(&dir).map_err(|e| ConfigError::Io(e.to_string()))?;
+            return Ok(dir);
         }
     }
-    Err(ConfigError::ScratchEscape("broadsword.toml not found in ancestors".into()))
+    let dir = std::env::temp_dir().join("forge-scratch");
+    fs::create_dir_all(&dir).map_err(|e| ConfigError::Io(e.to_string()))?;
+    Ok(dir)
 }
 
 pub fn write_scratch_artifact(

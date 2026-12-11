@@ -893,21 +893,16 @@ fn cstr_ptr_to_string(ptr: *const c_char) -> String {
 }
 
 impl OidnDenoiser {
-    /// Discovers OIDN strictly via `broadsword.toml` / manifest (`NativeLocator::resolve(NativeLib::Oidn)`).
+    /// Discovers OIDN strictly via `foundation::native` (`FORGE_OIDN_DIR`, `FORGE_NATIVE_ROOT`, or `forge.toml`).
     pub fn discover(config: OidnConfig) -> Result<Self, DenoiseError> {
-        let start = option_env!("CARGO_MANIFEST_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let loc = NativeLocator::discover(&start).map_err(|e| DenoiseError::MissingDirectory {
-            path: start,
+        let dir = foundation::native::resolve_from_manifest_or_cwd(
+            NativeLib::Oidn,
+            option_env!("CARGO_MANIFEST_DIR"),
+        )
+        .map_err(|e| DenoiseError::MissingDirectory {
+            path: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             reason: e.to_string(),
         })?;
-        let dir = loc
-            .resolve(NativeLib::Oidn)
-            .map_err(|e| DenoiseError::MissingDirectory {
-                path: loc.config_path().to_path_buf(),
-                reason: e.to_string(),
-            })?;
         Self::load_from_dir(&dir, config)
     }
 

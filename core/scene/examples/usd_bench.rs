@@ -5,7 +5,7 @@
 
 #[cfg(feature = "openusd")]
 mod app {
-    use foundation::native::{NativeLib, NativeLocator};
+    use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
     use scene::hierarchy::Node;
     use scene::math::{Quat, Vec3};
     use scene::openusd_bridge::{
@@ -399,10 +399,11 @@ def Xform "StressWorld"
             return;
         }
 
-        let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
-            .expect("discover broadsword.toml")
-            .resolve(NativeLib::UsdFixtures)
-            .expect("resolve openusd-fixtures");
+        let fixtures_dir = resolve_from_manifest_or_cwd(
+            NativeLib::UsdFixtures,
+            Some(env!("CARGO_MANIFEST_DIR")),
+        )
+        .expect("resolve openusd-fixtures");
         let kitchen = fixtures_dir.join("Kitchen_set.usd");
         let kitchen_inst = fixtures_dir.join("Kitchen_set_instanced.usd");
 

@@ -10,7 +10,7 @@ use audio_dsp::plugin::{
 };
 use audio_dsp::processor::DspError;
 use core::mem::{offset_of, size_of};
-use foundation::native::{NativeLib, NativeLocator};
+use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -93,13 +93,12 @@ fn find_vswhere_cl() -> Option<PathBuf> {
 }
 
 fn resolve_c_compiler() -> CCompiler {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Ok(locator) = NativeLocator::discover(manifest_dir) {
-        if let Ok(lldb_dap_dir) = locator.resolve(NativeLib::LldbDap) {
-            let clang = lldb_dap_dir.join("bin").join("clang.exe");
-            if clang.is_file() {
-                return CCompiler::Clang(clang);
-            }
+    if let Ok(lldb_dap_dir) =
+        resolve_from_manifest_or_cwd(NativeLib::LldbDap, Some(env!("CARGO_MANIFEST_DIR")))
+    {
+        let clang = lldb_dap_dir.join("bin").join("clang.exe");
+        if clang.is_file() {
+            return CCompiler::Clang(clang);
         }
     }
     if let Some(cl) = find_vswhere_cl() {
@@ -217,12 +216,11 @@ fn plugin_gain_halves_signal() {
 
 #[test]
 fn clap_headers_resolve_via_native_locator_and_match_1_2_x() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let locator = NativeLocator::discover(manifest_dir)
-        .expect("NativeLocator::discover must locate broadsword.toml");
-    let clap_dir = locator
-        .resolve(NativeLib::Clap)
-        .expect("NativeLib::Clap must resolve from broadsword.toml or BROADSWORD_CLAP_DIR");
+    let clap_dir = resolve_from_manifest_or_cwd(
+        NativeLib::Clap,
+        Some(env!("CARGO_MANIFEST_DIR")),
+    )
+    .expect("NativeLib::Clap must resolve from forge.toml, FORGE_NATIVE_ROOT, or FORGE_CLAP_DIR");
     assert!(
         clap_dir.is_dir(),
         "resolved CLAP directory does not exist: {}",

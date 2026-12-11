@@ -9,7 +9,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
-use foundation::native::{NativeError, NativeLib, NativeLocator};
+use foundation::native::NativeLib;
 
 use crate::limits::DecodeLimits;
 use crate::video::VideoFrame;
@@ -49,42 +49,11 @@ const FFMPEG_EXE_NAME: &str = "ffmpeg";
 static CACHED_FFMPEG: OnceLock<PathBuf> = OnceLock::new();
 
 fn resolve_ffmpeg_root_dir() -> Result<PathBuf, H264Error> {
-    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
-        let p = Path::new(manifest_dir);
-        if p.is_dir() {
-            match NativeLocator::discover(p) {
-                Ok(loc) => {
-                    return loc
-                        .resolve(NativeLib::Ffmpeg)
-                        .map_err(|e| H264Error::MissingLibrary(e.to_string()));
-                }
-                Err(NativeError::ConfigNotFound { .. }) => {}
-                Err(other) => return Err(H264Error::MissingLibrary(other.to_string())),
-            }
-        }
-    }
-
-    let cwd = std::env::current_dir().map_err(|e| H264Error::MissingLibrary(e.to_string()))?;
-    match NativeLocator::discover(&cwd) {
-        Ok(loc) => loc
-            .resolve(NativeLib::Ffmpeg)
-            .map_err(|e| H264Error::MissingLibrary(e.to_string())),
-        Err(NativeError::ConfigNotFound { .. }) => {
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(parent) = exe.parent()
-            {
-                let loc = NativeLocator::discover(parent)
-                    .map_err(|e| H264Error::MissingLibrary(e.to_string()))?;
-                return loc
-                    .resolve(NativeLib::Ffmpeg)
-                    .map_err(|e| H264Error::MissingLibrary(e.to_string()));
-            }
-            Err(H264Error::MissingLibrary(
-                "could not discover broadsword.toml for NativeLib::Ffmpeg".into(),
-            ))
-        }
-        Err(other) => Err(H264Error::MissingLibrary(other.to_string())),
-    }
+    foundation::native::resolve_from_manifest_or_cwd(
+        NativeLib::Ffmpeg,
+        option_env!("CARGO_MANIFEST_DIR"),
+    )
+    .map_err(|e| H264Error::MissingLibrary(e.to_string()))
 }
 
 /// Validates raw `ffmpeg -version` stdout text for pinned 9.1 / n9.1 version and zero-GPL policy.

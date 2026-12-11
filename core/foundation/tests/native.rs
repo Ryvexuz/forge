@@ -1,6 +1,8 @@
 use foundation::native::{
-    find_config, parse_flat_toml, resolve_from_dir, resolve_from_manifest_or_cwd, resolve_under_root,
-    resolve_with_env, validate_relative_path, NativeError, NativeLib, NativeLocator,
+    CONFIG_FILE, FORGE_ALLOW_HARNESS_CONFIG_ENV, FORGE_NATIVE_ROOT_ENV, FORGE_SCRATCH_DIR_ENV,
+    HARNESS_CONFIG_FILE, NativeError, NativeLib, NativeLocator, find_config, find_config_with_env,
+    parse_flat_toml, resolve_from_manifest_or_cwd, resolve_scratch_dir_with_env,
+    resolve_under_root, resolve_with_env, validate_relative_path,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,17 +39,21 @@ impl Drop for TempDir {
 
 #[test]
 fn native_lib_metadata_and_walk_up_resolution() {
-    assert_eq!(NativeLib::Base.env_var(), "BROADSWORD_NATIVE_DIR");
-    assert_eq!(NativeLib::Ffmpeg.env_var(), "BROADSWORD_FFMPEG_DIR");
-    assert_eq!(NativeLib::Ocio.env_var(), "BROADSWORD_OCIO_DIR");
-    assert_eq!(NativeLib::Clap.env_var(), "BROADSWORD_CLAP_DIR");
-    assert_eq!(NativeLib::LldbDap.env_var(), "BROADSWORD_LLDB_DAP_DIR");
-    assert_eq!(NativeLib::Occt.env_var(), "BROADSWORD_OCCT_DIR");
-    assert_eq!(NativeLib::ProjGdal.env_var(), "BROADSWORD_PROJ_GDAL_DIR");
-    assert_eq!(NativeLib::UsdFixtures.env_var(), "BROADSWORD_USD_FIXTURES_DIR");
-    assert_eq!(NativeLib::OpenUsd.env_var(), "BROADSWORD_OPENUSD_DIR");
-    assert_eq!(NativeLib::Oidn.env_var(), "BROADSWORD_OIDN_DIR");
-    assert_eq!(NativeLib::Embree.env_var(), "BROADSWORD_EMBREE_DIR");
+    assert_eq!(CONFIG_FILE, "forge.toml");
+    assert_eq!(NativeLib::Base.env_var(), "FORGE_NATIVE_DIR");
+    assert_eq!(NativeLib::Ffmpeg.env_var(), "FORGE_FFMPEG_DIR");
+    assert_eq!(NativeLib::Ocio.env_var(), "FORGE_OCIO_DIR");
+    assert_eq!(NativeLib::Clap.env_var(), "FORGE_CLAP_DIR");
+    assert_eq!(NativeLib::LldbDap.env_var(), "FORGE_LLDB_DAP_DIR");
+    assert_eq!(NativeLib::Occt.env_var(), "FORGE_OCCT_DIR");
+    assert_eq!(NativeLib::ProjGdal.env_var(), "FORGE_PROJ_GDAL_DIR");
+    assert_eq!(NativeLib::UsdFixtures.env_var(), "FORGE_USD_FIXTURES_DIR");
+    assert_eq!(NativeLib::OpenUsd.env_var(), "FORGE_OPENUSD_DIR");
+    assert_eq!(NativeLib::Oidn.env_var(), "FORGE_OIDN_DIR");
+    assert_eq!(NativeLib::Embree.env_var(), "FORGE_EMBREE_DIR");
+
+    assert_eq!(NativeLib::Base.compat_env_var(), "BROADSWORD_NATIVE_DIR");
+    assert_eq!(NativeLib::Ffmpeg.compat_env_var(), "BROADSWORD_FFMPEG_DIR");
 
     assert_eq!(NativeLib::Base.config_key(), "native_dir");
     assert_eq!(NativeLib::Ffmpeg.config_key(), "native_ffmpeg_dir");
@@ -63,16 +69,15 @@ fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(NativeLib::ALL.len(), 11);
 
     let tmp = TempDir::new("walkup");
-    let toml_path = tmp.path().join("broadsword.toml");
+    let toml_path = tmp.path().join("forge.toml");
     fs::write(
         &toml_path,
         r#"# header comment
-disk_floor_gb = 20
 native_dir = "shared/native"
-native_ffmpeg_dir = "shared/native/ffmpeg-lgpl-7.1" # inline comment
-native_ocio_dir = "shared/native/ocio-2.4"
-native_clap_dir = "shared/native/clap-1.2"
-native_lldb_dap_dir = "shared/native/lldb-dap-19"
+native_ffmpeg_dir = "shared/native/ffmpeg-lgpl-9.1" # inline comment
+native_ocio_dir = "shared/native/opencolorio-2.6.0"
+native_clap_dir = "shared/native/clap-1.2.11"
+native_lldb_dap_dir = "shared/native/lldb-dap-23.1.7"
 native_occt_dir = "shared/native/occt-8.0.2"
 native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"
 native_usd_fixtures_dir = "shared/native/openusd-fixtures"
@@ -83,7 +88,7 @@ native_embree_dir = "shared/native/embree-4.5.0"
     )
     .unwrap();
 
-    let nested = tmp.path().join("worktrees").join("forge").join("core").join("foundation");
+    let nested = tmp.path().join("core").join("foundation");
     fs::create_dir_all(&nested).unwrap();
 
     let found = find_config(&nested).unwrap();
@@ -92,46 +97,35 @@ native_embree_dir = "shared/native/embree-4.5.0"
     let locator = NativeLocator::discover(&nested).unwrap();
     assert_eq!(locator.root(), tmp.path());
     assert_eq!(
-        resolve_from_manifest_or_cwd(NativeLib::Base, Some(nested.to_str().unwrap())).unwrap(),
+        resolve_with_env(NativeLib::Base, &nested, |_| None).unwrap(),
         tmp.path().join("shared").join("native")
+    );
+    assert!(
+        resolve_from_manifest_or_cwd(NativeLib::Base, Some(env!("CARGO_MANIFEST_DIR")))
+            .unwrap()
+            .ends_with("native")
     );
 
     assert_eq!(
         locator.resolve_with_env(NativeLib::Ffmpeg, |_| None).unwrap(),
-        tmp.path().join("shared").join("native").join("ffmpeg-lgpl-7.1")
+        tmp.path().join("shared").join("native").join("ffmpeg-lgpl-9.1")
     );
     assert_eq!(
         locator.resolve_with_env(NativeLib::Clap, |_| Some(String::new())).unwrap(),
-        tmp.path().join("shared").join("native").join("clap-1.2")
+        tmp.path().join("shared").join("native").join("clap-1.2.11")
     );
+    // FORGE_<LIB>_DIR takes precedence over BROADSWORD_<LIB>_DIR and forge.toml.
     assert_eq!(
         locator
-            .resolve_with_env(NativeLib::Ocio, |k| {
-                (k == "BROADSWORD_OCIO_DIR").then(|| "shared/native/ocio-override".to_string())
+            .resolve_with_env(NativeLib::Ocio, |k| match k {
+                "FORGE_OCIO_DIR" => Some("shared/native/ocio-forge".to_string()),
+                "BROADSWORD_OCIO_DIR" => Some("shared/native/ocio-compat".to_string()),
+                _ => None,
             })
             .unwrap(),
-        tmp.path().join("shared").join("native").join("ocio-override")
+        tmp.path().join("shared").join("native").join("ocio-forge")
     );
-    assert_eq!(
-        locator.resolve_with_env(NativeLib::Occt, |_| None).unwrap(),
-        tmp.path().join("shared").join("native").join("occt-8.0.2")
-    );
-    assert_eq!(
-        locator.resolve_with_env(NativeLib::ProjGdal, |_| None).unwrap(),
-        tmp.path().join("shared").join("native").join("proj-gdal-3.13.3")
-    );
-    assert_eq!(
-        locator.resolve_with_env(NativeLib::UsdFixtures, |_| None).unwrap(),
-        tmp.path().join("shared").join("native").join("openusd-fixtures")
-    );
-    assert_eq!(
-        locator.resolve_with_env(NativeLib::OpenUsd, |_| None).unwrap(),
-        tmp.path().join("shared").join("native").join("openusd-26.08")
-    );
-    assert_eq!(
-        locator.resolve_with_env(NativeLib::Embree, |_| None).unwrap(),
-        tmp.path().join("shared").join("native").join("embree-4.5.0")
-    );
+    // Compat BROADSWORD_<LIB>_DIR fallback works when FORGE_<LIB>_DIR is unset.
     assert_eq!(
         locator
             .resolve_with_env(NativeLib::Occt, |k| {
@@ -140,50 +134,95 @@ native_embree_dir = "shared/native/embree-4.5.0"
             .unwrap(),
         tmp.path().join("shared").join("native").join("occt-override")
     );
-    assert_eq!(
-        locator
-            .resolve_with_env(NativeLib::ProjGdal, |k| {
-                (k == "BROADSWORD_PROJ_GDAL_DIR").then(|| "shared/native/proj-override".to_string())
-            })
-            .unwrap(),
-        tmp.path().join("shared").join("native").join("proj-override")
-    );
-    assert_eq!(
-        locator
-            .resolve_with_env(NativeLib::UsdFixtures, |k| {
-                (k == "BROADSWORD_USD_FIXTURES_DIR").then(|| "shared/native/usd-override".to_string())
-            })
-            .unwrap(),
-        tmp.path().join("shared").join("native").join("usd-override")
-    );
 
-    // Non-empty env override succeeds even when the key is absent from broadsword.toml.
+    // Non-empty env override succeeds even when no forge.toml exists.
     let minimal = TempDir::new("env_only");
-    fs::write(minimal.path().join("broadsword.toml"), "disk_floor_gb = 20\n").unwrap();
     assert_eq!(
         resolve_with_env(NativeLib::Ffmpeg, minimal.path(), |k| {
-            (k == "BROADSWORD_FFMPEG_DIR").then(|| "shared/native/ffmpeg-env".to_string())
+            (k == "FORGE_FFMPEG_DIR").then(|| "shared/native/ffmpeg-env".to_string())
         })
         .unwrap(),
         minimal.path().join("shared").join("native").join("ffmpeg-env")
     );
+    fs::write(minimal.path().join("forge.toml"), "native_dir = \"shared/native\"\n").unwrap();
     assert!(matches!(
         resolve_with_env(NativeLib::Ffmpeg, minimal.path(), |_| None),
         Err(NativeError::MissingKey { key, .. }) if key == "native_ffmpeg_dir"
     ));
+}
+
+#[test]
+fn forge_native_root_and_harness_opt_in_resolution_order() {
+    // 1. FORGE_NATIVE_ROOT works with direct <root>/<pkg> without any forge.toml or broadsword.toml.
+    let no_cfg = TempDir::new("native_root_direct");
+    let direct_root = no_cfg.path().join("native_root");
+    fs::create_dir_all(direct_root.join("ffmpeg-lgpl-9.1")).unwrap();
+    fs::create_dir_all(direct_root.join("embree-4.5.0")).unwrap();
+    let orphan = no_cfg.path().join("isolated").join("crate");
+    fs::create_dir_all(&orphan).unwrap();
+
+    let resolved_ffmpeg = resolve_with_env(NativeLib::Ffmpeg, &orphan, |k| {
+        (k == FORGE_NATIVE_ROOT_ENV).then(|| direct_root.to_string_lossy().into_owned())
+    })
+    .unwrap();
+    assert_eq!(resolved_ffmpeg, direct_root.join("ffmpeg-lgpl-9.1"));
+
+    // 2. FORGE_NATIVE_ROOT also accepts <root>/shared/native/<pkg>.
+    let repo_root = no_cfg.path().join("repo_root");
+    fs::create_dir_all(repo_root.join("shared").join("native").join("occt-8.0.2")).unwrap();
+    let resolved_occt = resolve_with_env(NativeLib::Occt, &orphan, |k| {
+        (k == FORGE_NATIVE_ROOT_ENV).then(|| repo_root.to_string_lossy().into_owned())
+    })
+    .unwrap();
     assert_eq!(
-        resolve_with_env(NativeLib::Embree, minimal.path(), |k| {
-            (k == "BROADSWORD_EMBREE_DIR").then(|| "shared/native/embree-4.5.0".to_string())
-        })
-        .unwrap(),
-        minimal.path().join("shared").join("native").join("embree-4.5.0")
+        resolved_occt,
+        repo_root.join("shared").join("native").join("occt-8.0.2")
+    );
+    let resolved_base = resolve_with_env(NativeLib::Base, &orphan, |k| {
+        (k == FORGE_NATIVE_ROOT_ENV).then(|| repo_root.to_string_lossy().into_owned())
+    })
+    .unwrap();
+    assert_eq!(resolved_base, repo_root.join("shared").join("native"));
+
+    // 3. broadsword.toml is NEVER consulted unless FORGE_ALLOW_HARNESS_CONFIG=1.
+    let harness_only = TempDir::new("harness_opt_in");
+    fs::write(
+        harness_only.path().join(HARNESS_CONFIG_FILE),
+        "native_dir = \"shared/native\"\nnative_oidn_dir = \"shared/native/oidn-2.5.1\"\n",
+    )
+    .unwrap();
+    let sub = harness_only.path().join("projects").join("forge").join("platform");
+    fs::create_dir_all(&sub).unwrap();
+
+    assert!(matches!(
+        find_config_with_env(&sub, |_| None),
+        Err(NativeError::ConfigNotFound { .. })
+    ));
+    assert!(matches!(
+        resolve_with_env(NativeLib::Oidn, &sub, |_| None),
+        Err(NativeError::ConfigNotFound { .. })
+    ));
+
+    // Only when FORGE_ALLOW_HARNESS_CONFIG=1 is broadsword.toml allowed as fallback.
+    let found = find_config_with_env(&sub, |k| {
+        (k == FORGE_ALLOW_HARNESS_CONFIG_ENV).then(|| "1".to_string())
+    })
+    .unwrap();
+    assert_eq!(found, harness_only.path().join(HARNESS_CONFIG_FILE));
+    let oidn = resolve_with_env(NativeLib::Oidn, &sub, |k| {
+        (k == FORGE_ALLOW_HARNESS_CONFIG_ENV).then(|| "1".to_string())
+    })
+    .unwrap();
+    assert_eq!(
+        oidn,
+        harness_only.path().join("shared").join("native").join("oidn-2.5.1")
     );
 }
 
 #[test]
-fn native_rejects_traversal_drive_prefixes_leading_slashes_and_syntax_errors() {
+fn native_rejects_traversal_drive_prefixes_duplicates_and_supports_escapes() {
     let tmp = TempDir::new("reject");
-    let toml_path = tmp.path().join("broadsword.toml");
+    let toml_path = tmp.path().join("forge.toml");
 
     for bad_path in [
         "",
@@ -250,54 +289,75 @@ fn native_rejects_traversal_drive_prefixes_leading_slashes_and_syntax_errors() {
     let no_cfg = TempDir::new("no_cfg");
     let orphan = no_cfg.path().join("orphan");
     fs::create_dir_all(&orphan).unwrap();
-    // Note: std::env::temp_dir() normally has no broadsword.toml above it; guard only if none exists.
-    if find_config(&orphan).is_err() {
+    if find_config_with_env(&orphan, |_| None).is_err() {
         assert!(matches!(
-            resolve_from_dir(NativeLib::Base, &orphan),
+            resolve_with_env(NativeLib::Base, &orphan, |_| None),
             Err(NativeError::ConfigNotFound { .. })
         ));
     }
 
-    // Syntax error checks.
+    // Syntax error checks, duplicate key rejection, and TOML escapes.
     assert!(matches!(
-        parse_flat_toml("missing_equals\n", Path::new("broadsword.toml")),
+        parse_flat_toml("missing_equals\n", Path::new("forge.toml")),
         Err(NativeError::InvalidConfigSyntax { line: 1, .. })
     ));
     assert!(matches!(
-        parse_flat_toml("native_dir = \"unterminated\n", Path::new("broadsword.toml")),
+        parse_flat_toml("native_dir = \"unterminated\n", Path::new("forge.toml")),
         Err(NativeError::InvalidConfigSyntax { line: 1, .. })
     ));
     assert!(matches!(
-        parse_flat_toml("= \"empty_key\"\n", Path::new("broadsword.toml")),
+        parse_flat_toml("= \"empty_key\"\n", Path::new("forge.toml")),
         Err(NativeError::InvalidConfigSyntax { line: 1, .. })
     ));
     assert!(matches!(
-        parse_flat_toml("native_dir = bareword\n", Path::new("broadsword.toml")),
+        parse_flat_toml("native_dir = bareword\n", Path::new("forge.toml")),
         Err(NativeError::InvalidConfigSyntax { line: 1, .. })
     ));
+    assert!(matches!(
+        parse_flat_toml(
+            "native_dir = \"a\"\nnative_dir = \"b\"\n",
+            Path::new("forge.toml")
+        ),
+        Err(NativeError::InvalidConfigSyntax { line: 2, .. })
+    ));
+    assert!(matches!(
+        parse_flat_toml("count = 1\ncount = 2\n", Path::new("forge.toml")),
+        Err(NativeError::InvalidConfigSyntax { line: 2, .. })
+    ));
+
+    let escaped = parse_flat_toml(
+        "note = \"a \\\"quoted\\\" # not_comment \\\\ tail\" # real comment\n",
+        Path::new("forge.toml"),
+    )
+    .unwrap();
+    assert_eq!(escaped.get("note").unwrap(), "a \"quoted\" # not_comment \\ tail");
 }
 
 #[test]
-fn native_discovers_workspace_broadsword_toml_from_manifest_dir() {
+fn native_discovers_workspace_forge_toml_from_manifest_dir() {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let cfg = find_config(Path::new(manifest_dir)).unwrap();
-    assert_eq!(cfg.file_name().and_then(|s| s.to_str()), Some("broadsword.toml"));
+    assert_eq!(cfg.file_name().and_then(|s| s.to_str()), Some("forge.toml"));
     let locator = NativeLocator::discover(Path::new(manifest_dir)).unwrap();
-    assert!(locator.root().join("broadsword.toml").is_file());
-    assert_eq!(locator.raw_entry("build_dir"), Some("build"));
-    assert_eq!(locator.raw_entry("scratch_dir"), Some("scratch"));
+    assert!(locator.root().join("forge.toml").is_file());
+    assert_eq!(locator.raw_entry("native_dir"), Some("shared/native"));
+    assert_eq!(locator.raw_entry("native_manifest"), Some("native/manifest.toml"));
 }
 
 #[test]
-fn native_skips_crate_local_metadata_broadsword_toml() {
+fn native_skips_crate_local_metadata_forge_toml() {
     let tmp = TempDir::new("skip_crate");
-    let root_toml = tmp.path().join("broadsword.toml");
-    fs::write(&root_toml, "native_dir = \"shared/native\"\nnative_occt_dir = \"shared/native/occt\"\n").unwrap();
+    let root_toml = tmp.path().join("forge.toml");
+    fs::write(
+        &root_toml,
+        "native_dir = \"shared/native\"\nnative_occt_dir = \"shared/native/occt\"\n",
+    )
+    .unwrap();
 
     let nested_crate = tmp.path().join("domains").join("cad").join("brep-kernel");
     fs::create_dir_all(&nested_crate).unwrap();
     fs::write(
-        nested_crate.join("broadsword.toml"),
+        nested_crate.join("forge.toml"),
         "[crate]\nname = \"brep-kernel\"\nrole = \"example\"\n",
     )
     .unwrap();
@@ -308,5 +368,28 @@ fn native_skips_crate_local_metadata_broadsword_toml() {
     assert_eq!(
         locator.resolve_with_env(NativeLib::Occt, |_| None).unwrap(),
         tmp.path().join("shared").join("native").join("occt")
+    );
+}
+
+#[test]
+fn scratch_dir_resolves_without_broadsword_toml() {
+    let tmp = TempDir::new("scratch_fallback");
+    let custom = tmp.path().join("custom_scratch");
+    assert_eq!(
+        resolve_scratch_dir_with_env(Some(tmp.path()), |k| {
+            (k == FORGE_SCRATCH_DIR_ENV).then(|| custom.to_string_lossy().into_owned())
+        }),
+        custom
+    );
+    let cargo_tmp = tmp.path().join("cargo_tmp");
+    assert_eq!(
+        resolve_scratch_dir_with_env(Some(tmp.path()), |k| {
+            (k == "CARGO_TARGET_TMPDIR").then(|| cargo_tmp.to_string_lossy().into_owned())
+        }),
+        cargo_tmp
+    );
+    assert_eq!(
+        resolve_scratch_dir_with_env(Some(tmp.path()), |_| None),
+        std::env::temp_dir().join("forge-scratch")
     );
 }

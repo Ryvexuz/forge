@@ -104,11 +104,15 @@ impl EditorConfig {
     }
 
     pub fn discover_from_ancestors(start: &Path) -> Result<Self, EditorError> {
+        let allow_harness =
+            std::env::var("FORGE_ALLOW_HARNESS_CONFIG").as_deref() == Ok("1");
         let mut cur = Some(start);
         while let Some(dir) = cur {
-            let candidate = dir.join("broadsword.toml");
-            if candidate.is_file() {
-                return Self::from_broadsword_or_default(dir);
+            if dir.join("forge.toml").is_file() {
+                return Self::from_file_or_default(&dir.join("forge.toml"));
+            }
+            if allow_harness && dir.join("broadsword.toml").is_file() {
+                return Self::from_file_or_default(&dir.join("broadsword.toml"));
             }
             cur = dir.parent();
         }
@@ -116,11 +120,24 @@ impl EditorConfig {
     }
 
     pub fn from_broadsword_or_default(root: &Path) -> Result<Self, EditorError> {
-        let path = root.join("broadsword.toml");
+        let forge_path = root.join("forge.toml");
+        if forge_path.exists() {
+            return Self::from_file_or_default(&forge_path);
+        }
+        if std::env::var("FORGE_ALLOW_HARNESS_CONFIG").as_deref() == Ok("1") {
+            let bs_path = root.join("broadsword.toml");
+            if bs_path.exists() {
+                return Self::from_file_or_default(&bs_path);
+            }
+        }
+        Ok(Self::default())
+    }
+
+    fn from_file_or_default(path: &Path) -> Result<Self, EditorError> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let text = std::fs::read_to_string(&path)
+        let text = std::fs::read_to_string(path)
             .map_err(|e| EditorError::ConfigError(format!("failed to read {}: {e}", path.display())))?;
         Self::parse_toml_inner(&text, false)
     }

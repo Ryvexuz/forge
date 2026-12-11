@@ -1,7 +1,6 @@
 //! Broadsword GIS core (`groups/geo/gis-core`, Node 3.24).
 
 pub mod gdal_native;
-mod native_locator;
 pub mod osm;
 pub mod proj;
 pub mod proj_native;

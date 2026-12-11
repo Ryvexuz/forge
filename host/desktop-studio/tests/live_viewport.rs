@@ -260,8 +260,8 @@ fn section17_decoupled_background_jobs_survive_window_minimize_and_close() {
     let _ = std::fs::remove_dir_all(&out_dir);
 }
 
-#[test]
-fn section17_interactive_viewport_benchmark_1280x720() {
+#[cfg(windows)]
+fn process_rss_mib() -> (f64, f64) {
     #[repr(C)]
     #[derive(Default)]
     struct ProcessMemoryCounters {
@@ -286,6 +286,27 @@ fn section17_interactive_viewport_benchmark_1280x720() {
         ) -> i32;
     }
 
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
+    }
+    (
+        counters.working_set_size as f64 / (1024.0 * 1024.0),
+        counters.peak_working_set_size as f64 / (1024.0 * 1024.0),
+    )
+}
+
+#[cfg(not(windows))]
+fn process_rss_mib() -> (f64, f64) {
+    (0.0, 0.0)
+}
+
+#[cfg(windows)]
+#[test]
+fn section17_interactive_viewport_benchmark_1280x720() {
     let mut engine = LiveViewportEngine::new(None).expect("init LiveViewportEngine");
     let mut cam = editor_shell::viewport_state::OrbitCameraState::default();
 
@@ -354,15 +375,7 @@ fn section17_interactive_viewport_benchmark_1280x720() {
         .expect("viewport 3d render");
     assert_eq!(vp_out.width, VIEWPORT_3D_W);
 
-    let mut counters = ProcessMemoryCounters {
-        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
-    }
-    let rss_mib = counters.working_set_size as f64 / (1024.0 * 1024.0);
-    let peak_rss_mib = counters.peak_working_set_size as f64 / (1024.0 * 1024.0);
+    let (rss_mib, peak_rss_mib) = process_rss_mib();
 
     let is_hw = engine.active_rt_backend() == RayTracingBackend::HardwareRayQuery;
     println!(

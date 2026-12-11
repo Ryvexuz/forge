@@ -3,7 +3,10 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use foundation::native::{NativeError, NativeLib, NativeLocator, parse_flat_toml};
+use foundation::native::{
+    CONFIG_FILE, FORGE_ALLOW_HARNESS_CONFIG_ENV, HARNESS_CONFIG_FILE, NativeError,
+    NativeLocator, parse_flat_toml, resolve_scratch_dir,
+};
 
 use crate::error::CadError;
 
@@ -971,32 +974,6 @@ fn native_err_to_cad(err: NativeError) -> CadError {
     }
 }
 
-/// Discover the orchestration `NativeLocator`, skipping crate-local `broadsword.toml` files
-/// that do not declare workspace root or native library keys.
-pub fn discover_native_locator(start_dir: &Path) -> Result<NativeLocator, CadError> {
-    let mut cur = start_dir.to_path_buf();
-    loop {
-        let locator = NativeLocator::discover(&cur).map_err(native_err_to_cad)?;
-        let candidate = locator.config_path();
-        let meta = fs::symlink_metadata(candidate)
-            .map_err(|e| CadError::io(candidate.display().to_string(), e))?;
-        check_no_reparse_point(candidate, &meta)?;
-        if locator.raw_entry("root").is_some()
-            || locator.raw_entry(NativeLib::Base.config_key()).is_some()
-            || locator.raw_entry(NativeLib::Occt.config_key()).is_some()
-        {
-            return Ok(locator);
-        }
-        let Some(parent) = locator.root().parent() else {
-            return Err(CadError::invalid_settings(format!(
-                "no workspace orchestration broadsword.toml found above `{}`",
-                start_dir.display()
-            )));
-        };
-        cur = parent.to_path_buf();
-    }
-}
-
 pub fn discover_broadsword_root(
     crate_dir: &Path,
     max_levels: usize,
@@ -1013,6 +990,13 @@ pub fn discover_broadsword_root(
     let canon_crate = fs::canonicalize(crate_dir)
         .map_err(|err| CadError::io(crate_dir.display().to_string(), err))?;
 
+    let allow_harness =
+        std::env::var(FORGE_ALLOW_HARNESS_CONFIG_ENV).as_deref() == Ok("1");
+    let mut filenames: Vec<&str> = vec![CONFIG_FILE];
+    if allow_harness {
+        filenames.push(HARNESS_CONFIG_FILE);
+    }
+
     let mut cur_opt: Option<&Path> = Some(canon_crate.as_path());
     for _level in 0..=max_levels {
         let Some(cur) = cur_opt else {
@@ -1022,85 +1006,100 @@ pub fn discover_broadsword_root(
             .map_err(|err| CadError::io(cur.display().to_string(), err))?;
         check_no_reparse_point(cur, &cur_meta)?;
 
-        let candidate = cur.join(foundation::native::CONFIG_FILE);
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) => {
-                check_no_reparse_point(&candidate, &meta)?;
-                let text = read_bounded_utf8(&candidate, INITIAL_MAX_CONFIG_BYTES)?;
-                if let Some(orch) = parse_orchestration_root_toml(&text)? {
-                    let locator =
-                        NativeLocator::from_config_file(&candidate).map_err(native_err_to_cad)?;
-                    let root_dir = if orch.root == "." {
-                        locator.root().to_path_buf()
-                    } else {
-                        locator.resolve_config_key("root").map_err(native_err_to_cad)?
-                    };
-                    let root_meta = fs::symlink_metadata(&root_dir)
-                        .map_err(|err| CadError::io(root_dir.display().to_string(), err))?;
-                    check_no_reparse_point(&root_dir, &root_meta)?;
-                    let canon_root = fs::canonicalize(&root_dir)
-                        .map_err(|err| CadError::io(root_dir.display().to_string(), err))?;
-                    if !canon_crate.starts_with(&canon_root) {
-                        return Err(CadError::unsafe_path(
-                            crate_dir.display().to_string(),
-                            "crate_dir is outside orchestration root",
-                        ));
-                    }
-
-                    let projects_path = locator
-                        .resolve_config_key("projects_dir")
-                        .map_err(native_err_to_cad)?;
-                    let worktrees_path = locator
-                        .resolve_config_key("worktrees_dir")
-                        .map_err(native_err_to_cad)?;
-                    let in_projects =
-                        is_strictly_contained_dir(&canon_crate, &projects_path, &canon_root)?;
-                    let in_worktrees =
-                        is_strictly_contained_dir(&canon_crate, &worktrees_path, &canon_root)?;
-                    if !in_projects && !in_worktrees {
-                        return Err(CadError::unsafe_path(
-                            crate_dir.display().to_string(),
-                            format!(
-                                "crate_dir is not contained under `{}` or `{}`",
-                                orch.projects_dir, orch.worktrees_dir
-                            ),
-                        ));
-                    }
-
-                    let scratch_path = locator
-                        .resolve_config_key("scratch_dir")
-                        .map_err(native_err_to_cad)?;
-                    if let Ok(scratch_meta) = fs::symlink_metadata(&scratch_path) {
-                        check_no_reparse_point(&scratch_path, &scratch_meta)?;
-                        let canon_scratch = fs::canonicalize(&scratch_path).map_err(|err| {
-                            CadError::io(scratch_path.display().to_string(), err)
-                        })?;
-                        if !canon_scratch.starts_with(&canon_root) {
+        for fname in &filenames {
+            let candidate = cur.join(fname);
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    check_no_reparse_point(&candidate, &meta)?;
+                    let text = read_bounded_utf8(&candidate, INITIAL_MAX_CONFIG_BYTES)?;
+                    if let Some(orch) = parse_orchestration_root_toml(&text)? {
+                        let locator =
+                            NativeLocator::from_config_file(&candidate).map_err(native_err_to_cad)?;
+                        let root_dir = if orch.root == "." {
+                            locator.root().to_path_buf()
+                        } else {
+                            locator.resolve_config_key("root").map_err(native_err_to_cad)?
+                        };
+                        let root_meta = fs::symlink_metadata(&root_dir)
+                            .map_err(|err| CadError::io(root_dir.display().to_string(), err))?;
+                        check_no_reparse_point(&root_dir, &root_meta)?;
+                        let canon_root = fs::canonicalize(&root_dir)
+                            .map_err(|err| CadError::io(root_dir.display().to_string(), err))?;
+                        if !canon_crate.starts_with(&canon_root) {
                             return Err(CadError::unsafe_path(
-                                scratch_path.display().to_string(),
-                                "scratch_dir escapes root",
+                                crate_dir.display().to_string(),
+                                "crate_dir is outside orchestration root",
                             ));
                         }
-                    }
 
-                    return Ok(DiscoveredRoot {
-                        root_dir,
-                        scratch_dir: scratch_path,
-                        projects_dir: orch.projects_dir,
-                        worktrees_dir: orch.worktrees_dir,
-                    });
+                        let projects_path = locator
+                            .resolve_config_key("projects_dir")
+                            .map_err(native_err_to_cad)?;
+                        let worktrees_path = locator
+                            .resolve_config_key("worktrees_dir")
+                            .map_err(native_err_to_cad)?;
+                        let in_projects =
+                            is_strictly_contained_dir(&canon_crate, &projects_path, &canon_root)?;
+                        let in_worktrees =
+                            is_strictly_contained_dir(&canon_crate, &worktrees_path, &canon_root)?;
+                        if !in_projects && !in_worktrees {
+                            return Err(CadError::unsafe_path(
+                                crate_dir.display().to_string(),
+                                format!(
+                                    "crate_dir is not contained under `{}` or `{}`",
+                                    orch.projects_dir, orch.worktrees_dir
+                                ),
+                            ));
+                        }
+
+                        let scratch_path = locator
+                            .resolve_config_key("scratch_dir")
+                            .map_err(native_err_to_cad)?;
+                        if let Ok(scratch_meta) = fs::symlink_metadata(&scratch_path) {
+                            check_no_reparse_point(&scratch_path, &scratch_meta)?;
+                            let canon_scratch = fs::canonicalize(&scratch_path).map_err(|err| {
+                                CadError::io(scratch_path.display().to_string(), err)
+                            })?;
+                            if !canon_scratch.starts_with(&canon_root) {
+                                return Err(CadError::unsafe_path(
+                                    scratch_path.display().to_string(),
+                                    "scratch_dir escapes root",
+                                ));
+                            }
+                        }
+
+                        return Ok(DiscoveredRoot {
+                            root_dir,
+                            scratch_dir: scratch_path,
+                            projects_dir: orch.projects_dir,
+                            worktrees_dir: orch.worktrees_dir,
+                        });
+                    } else if *fname == CONFIG_FILE {
+                        let scratch_dir = resolve_scratch_dir(Some(crate_dir));
+                        let _ = fs::create_dir_all(&scratch_dir);
+                        return Ok(DiscoveredRoot {
+                            root_dir: cur.to_path_buf(),
+                            scratch_dir,
+                            projects_dir: String::new(),
+                            worktrees_dir: String::new(),
+                        });
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(CadError::io(candidate.display().to_string(), e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(CadError::io(candidate.display().to_string(), e)),
         }
         cur_opt = cur.parent();
     }
 
-    Err(CadError::invalid_settings(format!(
-        "no orchestration broadsword.toml found within {max_levels} levels of `{}`",
-        crate_dir.display()
-    )))
+    let scratch_dir = resolve_scratch_dir(Some(crate_dir));
+    let _ = fs::create_dir_all(&scratch_dir);
+    Ok(DiscoveredRoot {
+        root_dir: canon_crate.clone(),
+        scratch_dir,
+        projects_dir: String::new(),
+        worktrees_dir: String::new(),
+    })
 }
 
 #[derive(Debug)]

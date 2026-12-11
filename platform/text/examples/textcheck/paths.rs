@@ -18,19 +18,19 @@ pub fn resolve_input_path(raw: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(p)
 }
 
-/// Locates the Broadsword repository root (directory containing `scratch/` and `projects/forge`),
+/// Locates the Forge workspace root (directory containing `forge.toml` and `core/`),
 /// or falls back to `CARGO_MANIFEST_DIR` ancestors.
 pub fn find_broadsword_root() -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         for anc in cwd.ancestors() {
-            if anc.join("projects").join("forge").is_dir() && anc.join("broadsword.toml").is_file() {
+            if anc.join("forge.toml").is_file() && anc.join("core").is_dir() {
                 return anc.to_path_buf();
             }
         }
     }
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     for anc in manifest.ancestors() {
-        if anc.join("projects").join("forge").is_dir() && anc.join("broadsword.toml").is_file() {
+        if anc.join("forge.toml").is_file() && anc.join("core").is_dir() {
             return anc.to_path_buf();
         }
     }

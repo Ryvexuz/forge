@@ -9,7 +9,6 @@ use foundation::vec::DVec3;
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::vec3::Vec3 as MeshVec3;
 
-use crate::config::discover_native_locator;
 use crate::error::CadError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,16 +138,11 @@ pub fn occt_clear_diagnostics() -> Result<(), CadError> {
 }
 
 fn resolve_occt_dirs() -> Result<(PathBuf, PathBuf), CadError> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let locator = discover_native_locator(manifest_dir)
-        .or_else(|_| {
-            std::env::current_dir()
-                .map_err(|e| CadError::io(".", e))
-                .and_then(|cwd| discover_native_locator(&cwd))
-        })?;
-    let occt_root = locator
-        .resolve(foundation::native::NativeLib::Occt)
-        .map_err(|e| CadError::invalid_settings(format!("failed to resolve NativeLib::Occt: {e}")))?;
+    let occt_root = foundation::native::resolve_from_manifest_or_cwd(
+        foundation::native::NativeLib::Occt,
+        option_env!("CARGO_MANIFEST_DIR"),
+    )
+    .map_err(|e| CadError::invalid_settings(format!("failed to resolve NativeLib::Occt: {e}")))?;
 
     let (bin_dir, res_dir) = if occt_root.join("Library").is_dir() {
         let lib_root = occt_root.join("Library");

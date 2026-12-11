@@ -1370,26 +1370,9 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Resolves a scratch output path via `BROADSWORD_SCRATCH_DIR` -> ancestor `scratch/` -> `temp_dir()`.
+/// Resolves a scratch output path via `foundation::native::resolve_scratch_dir`.
 pub fn resolve_scratch_file(filename: &str) -> PathBuf {
-    if let Some(dir) = std::env::var_os("BROADSWORD_SCRATCH_DIR") {
-        let p = PathBuf::from(dir);
-        if p.is_dir() {
-            return p.join(filename);
-        }
-    }
-    if let Ok(mut cur) = std::env::current_dir() {
-        for _ in 0..8 {
-            let scratch = cur.join("scratch");
-            if scratch.is_dir() {
-                return scratch.join(filename);
-            }
-            if !cur.pop() {
-                break;
-            }
-        }
-    }
-    std::env::temp_dir().join(filename)
+    foundation::native::resolve_scratch_dir(None).join(filename)
 }
 
 /// Locates `(forge_root, repo_root)` by walking ancestors from CWD or the running executable.

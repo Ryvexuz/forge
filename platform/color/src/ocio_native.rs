@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use foundation::dynlib::{DynLib, DynLibError};
-use foundation::native::{NativeError, NativeLib, NativeLocator};
+use foundation::native::{NativeError, NativeLib};
 
 use crate::boundary::{
     BoundaryError, MAX_BUFFER_PIXELS, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH, check_no_links,
@@ -308,14 +308,10 @@ const WINDOWS_PRELOAD_DLLS: &[&str] = &[
 ];
 
 fn locate_ocio_root() -> Result<PathBuf, OcioNativeError> {
-    if let Some(dir) = option_env!("CARGO_MANIFEST_DIR")
-        && !dir.trim().is_empty()
-        && let Ok(loc) = NativeLocator::discover(Path::new(dir))
-    {
-        return Ok(loc.resolve(NativeLib::Ocio)?);
-    }
-    let cwd = std::env::current_dir().map_err(|e| OcioNativeError::Locator(e.to_string()))?;
-    Ok(NativeLocator::discover(&cwd)?.resolve(NativeLib::Ocio)?)
+    Ok(foundation::native::resolve_from_manifest_or_cwd(
+        NativeLib::Ocio,
+        option_env!("CARGO_MANIFEST_DIR"),
+    )?)
 }
 
 /// Resolves the OpenColorIO runtime binary directory (`<native_ocio_dir>/clang64/bin` on Windows).

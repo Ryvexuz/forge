@@ -307,13 +307,13 @@ fn find_repo_root() -> Result<PathBuf, String> {
             }
         }
     }
-    Err("NODE210 rust-lsp FAIL: could not locate repo root (broadsword.toml)".to_string())
+    Err("NODE210 rust-lsp FAIL: could not locate repo root (forge.toml)".to_string())
 }
 
 fn walk_for_broadsword_toml(start: &Path) -> Option<PathBuf> {
     let mut cur = Some(start);
     while let Some(dir) = cur {
-        if dir.join("broadsword.toml").is_file() {
+        if dir.join("forge.toml").is_file() || (dir.join("Cargo.toml").is_file() && dir.join("core").is_dir()) {
             return Some(dir.to_path_buf());
         }
         cur = dir.parent();

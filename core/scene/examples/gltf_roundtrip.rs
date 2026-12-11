@@ -86,11 +86,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
 
 pub fn find_root(start: &Path) -> Result<PathBuf, String> {
     for directory in start.ancestors() {
-        if directory.join("broadsword.toml").is_file() {
+        if directory.join("forge.toml").is_file()
+            || directory.join("broadsword.toml").is_file()
+        {
             return directory.canonicalize().map_err(|e| format!("root {e}"));
         }
     }
-    Err(format!("no broadsword.toml above {}", start.display()))
+    Err(format!("no forge.toml above {}", start.display()))
 }
 
 // Reject existing links and check each resolved component before file IO.

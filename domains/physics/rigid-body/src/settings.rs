@@ -63,6 +63,7 @@ pub enum TomlValue {
 pub enum RootLayout {
     Projects,
     Worktrees,
+    Standalone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,6 +802,21 @@ pub fn create_exclusive_artifact_file(
     Ok((cur, file))
 }
 
+fn resolve_rigid_scratch_fallback() -> PathBuf {
+    for var in ["FORGE_SCRATCH_DIR", "BROADSWORD_SCRATCH_DIR", "CARGO_TARGET_TMPDIR"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            let dir = PathBuf::from(val);
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
+    }
+    let dir = std::env::temp_dir().join("forge-scratch");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn discover_broadsword_root(
     start_dir: &Path,
     max_levels: usize,
@@ -818,152 +834,184 @@ pub fn discover_broadsword_root(
         source: e,
     })?;
 
+    let allow_harness =
+        std::env::var("FORGE_ALLOW_HARNESS_CONFIG").as_deref() == Ok("1");
+    let candidates = if allow_harness {
+        &["forge.toml", "broadsword.toml"][..]
+    } else {
+        &["forge.toml"][..]
+    };
+
     let mut cur_dir = Some(canon_start.as_path());
     for _level in 0..=max_levels {
         let Some(dir) = cur_dir else {
-            break;
+            let scratch_dir = resolve_rigid_scratch_fallback();
+            let artifact_dir = scratch_dir.join(&artifact_rel);
+            return Ok(DiscoveredRoot {
+                broadsword_root: canon_start,
+                scratch_dir,
+                artifact_dir,
+                layout: RootLayout::Standalone,
+            });
         };
-        let candidate = dir.join("broadsword.toml");
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(PhysicsError::UnsafePath {
-                        path: candidate.display().to_string(),
-                        reason: "broadsword.toml cannot be a symlink".to_string(),
-                    });
-                }
-                let text = read_bounded_no_symlink(&candidate, INITIAL_SETTINGS_MAX_BYTES)?;
-                let parsed = parse_flat_toml_internal(&text, true)?;
-                let has_orch_keys = ["root", "scratch_dir", "projects_dir", "worktrees_dir"]
-                    .iter()
-                    .all(|k| parsed.contains_key(*k));
-
-                if has_orch_keys {
-                    let orch = parse_orchestration_root_toml(&text)?;
-                    let get_str = |k: &str| -> Result<String, PhysicsError> {
-                        match orch.get(k) {
-                            Some(TomlValue::Str(s)) => Ok(s.clone()),
-                            _ => Err(PhysicsError::MissingSetting { key: k.to_string() }),
-                        }
-                    };
-                    let root_str = get_str("root")?;
-                    let scratch_str = get_str("scratch_dir")?;
-                    let projects_str = get_str("projects_dir")?;
-                    let worktrees_str = get_str("worktrees_dir")?;
-
-                    let scratch_rel = validate_relative_path(&scratch_str)?;
-                    let projects_rel = validate_relative_path(&projects_str)?;
-                    let worktrees_rel = validate_relative_path(&worktrees_str)?;
-
-                    let broadsword_root_raw = if root_str == "." {
-                        dir.to_path_buf()
-                    } else {
-                        let root_rel = validate_relative_path(&root_str)?;
-                        dir.join(root_rel)
-                    };
-                    ensure_not_symlink(
-                        &broadsword_root_raw,
-                        &broadsword_root_raw.display().to_string(),
-                    )?;
-                    let canon_root =
-                        fs::canonicalize(&broadsword_root_raw).map_err(|e| PhysicsError::Io {
-                            path: broadsword_root_raw.display().to_string(),
-                            source: e,
-                        })?;
-
-                    let projects_dir = canon_root.join(&projects_rel);
-                    let worktrees_dir = canon_root.join(&worktrees_rel);
-
-                    let in_projects = match fs::symlink_metadata(&projects_dir) {
-                        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
-                            let cp = fs::canonicalize(&projects_dir).map_err(|e| PhysicsError::Io {
-                                path: projects_dir.display().to_string(),
-                                source: e,
-                            })?;
-                            canon_start.starts_with(&cp)
-                        }
-                        Ok(m) if m.file_type().is_symlink() => {
-                            return Err(PhysicsError::UnsafePath {
-                                path: projects_dir.display().to_string(),
-                                reason: "projects_dir cannot be a symlink".to_string(),
-                            });
-                        }
-                        _ => false,
-                    };
-
-                    let in_worktrees = match fs::symlink_metadata(&worktrees_dir) {
-                        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
-                            let cw =
-                                fs::canonicalize(&worktrees_dir).map_err(|e| PhysicsError::Io {
-                                    path: worktrees_dir.display().to_string(),
-                                    source: e,
-                                })?;
-                            canon_start.starts_with(&cw)
-                        }
-                        Ok(m) if m.file_type().is_symlink() => {
-                            return Err(PhysicsError::UnsafePath {
-                                path: worktrees_dir.display().to_string(),
-                                reason: "worktrees_dir cannot be a symlink".to_string(),
-                            });
-                        }
-                        _ => false,
-                    };
-
-                    let layout = match (in_projects, in_worktrees) {
-                        (true, false) => RootLayout::Projects,
-                        (false, true) => RootLayout::Worktrees,
-                        (true, true) => {
-                            return Err(PhysicsError::AmbiguousRoot {
-                                detail: "crate directory matches both projects_dir and worktrees_dir"
-                                    .to_string(),
-                            });
-                        }
-                        (false, false) => {
-                            return Err(PhysicsError::AmbiguousRoot {
-                                detail: format!(
-                                    "crate '{}' is not contained in '{}' or '{}'",
-                                    canon_start.display(),
-                                    projects_dir.display(),
-                                    worktrees_dir.display()
-                                ),
-                            });
-                        }
-                    };
-
-                    let scratch_dir = canon_root.join(&scratch_rel);
-                    if let Ok(m) = fs::symlink_metadata(&scratch_dir)
-                        && m.file_type().is_symlink()
-                    {
+        for fname in candidates {
+            let candidate = dir.join(fname);
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
                         return Err(PhysicsError::UnsafePath {
-                            path: scratch_dir.display().to_string(),
-                            reason: "scratch_dir cannot be a symlink".to_string(),
+                            path: candidate.display().to_string(),
+                            reason: format!("{fname} cannot be a symlink"),
                         });
                     }
-                    let artifact_dir = scratch_dir.join(artifact_rel);
-                    return Ok(DiscoveredRoot {
-                        broadsword_root: canon_root,
-                        scratch_dir,
-                        artifact_dir,
-                        layout,
+                    let text = read_bounded_no_symlink(&candidate, INITIAL_SETTINGS_MAX_BYTES)?;
+                    let parsed = parse_flat_toml_internal(&text, true)?;
+                    let has_orch_keys = ["root", "scratch_dir", "projects_dir", "worktrees_dir"]
+                        .iter()
+                        .all(|k| parsed.contains_key(*k));
+
+                    if has_orch_keys {
+                        let orch = parse_orchestration_root_toml(&text)?;
+                        let get_str = |k: &str| -> Result<String, PhysicsError> {
+                            match orch.get(k) {
+                                Some(TomlValue::Str(s)) => Ok(s.clone()),
+                                _ => Err(PhysicsError::MissingSetting { key: k.to_string() }),
+                            }
+                        };
+                        let root_str = get_str("root")?;
+                        let scratch_str = get_str("scratch_dir")?;
+                        let projects_str = get_str("projects_dir")?;
+                        let worktrees_str = get_str("worktrees_dir")?;
+
+                        let scratch_rel = validate_relative_path(&scratch_str)?;
+                        let projects_rel = validate_relative_path(&projects_str)?;
+                        let worktrees_rel = validate_relative_path(&worktrees_str)?;
+
+                        let broadsword_root_raw = if root_str == "." {
+                            dir.to_path_buf()
+                        } else {
+                            let root_rel = validate_relative_path(&root_str)?;
+                            dir.join(root_rel)
+                        };
+                        ensure_not_symlink(
+                            &broadsword_root_raw,
+                            &broadsword_root_raw.display().to_string(),
+                        )?;
+                        let canon_root =
+                            fs::canonicalize(&broadsword_root_raw).map_err(|e| PhysicsError::Io {
+                                path: broadsword_root_raw.display().to_string(),
+                                source: e,
+                            })?;
+
+                        let projects_dir = canon_root.join(&projects_rel);
+                        let worktrees_dir = canon_root.join(&worktrees_rel);
+
+                        let in_projects = match fs::symlink_metadata(&projects_dir) {
+                            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                                let cp = fs::canonicalize(&projects_dir).map_err(|e| PhysicsError::Io {
+                                    path: projects_dir.display().to_string(),
+                                    source: e,
+                                })?;
+                                canon_start.starts_with(&cp)
+                            }
+                            Ok(m) if m.file_type().is_symlink() => {
+                                return Err(PhysicsError::UnsafePath {
+                                    path: projects_dir.display().to_string(),
+                                    reason: "projects_dir cannot be a symlink".to_string(),
+                                });
+                            }
+                            _ => false,
+                        };
+
+                        let in_worktrees = match fs::symlink_metadata(&worktrees_dir) {
+                            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                                let cw =
+                                    fs::canonicalize(&worktrees_dir).map_err(|e| PhysicsError::Io {
+                                        path: worktrees_dir.display().to_string(),
+                                        source: e,
+                                    })?;
+                                canon_start.starts_with(&cw)
+                            }
+                            Ok(m) if m.file_type().is_symlink() => {
+                                return Err(PhysicsError::UnsafePath {
+                                    path: worktrees_dir.display().to_string(),
+                                    reason: "worktrees_dir cannot be a symlink".to_string(),
+                                });
+                            }
+                            _ => false,
+                        };
+
+                        let layout = match (in_projects, in_worktrees) {
+                            (true, false) => RootLayout::Projects,
+                            (false, true) => RootLayout::Worktrees,
+                            (true, true) => {
+                                return Err(PhysicsError::AmbiguousRoot {
+                                    detail: "crate directory matches both projects_dir and worktrees_dir"
+                                        .to_string(),
+                                });
+                            }
+                            (false, false) => {
+                                return Err(PhysicsError::AmbiguousRoot {
+                                    detail: format!(
+                                        "crate '{}' is not contained in '{}' or '{}'",
+                                        canon_start.display(),
+                                        projects_dir.display(),
+                                        worktrees_dir.display()
+                                    ),
+                                });
+                            }
+                        };
+
+                        let scratch_dir = canon_root.join(&scratch_rel);
+                        if let Ok(m) = fs::symlink_metadata(&scratch_dir)
+                            && m.file_type().is_symlink()
+                        {
+                            return Err(PhysicsError::UnsafePath {
+                                path: scratch_dir.display().to_string(),
+                                reason: "scratch_dir cannot be a symlink".to_string(),
+                            });
+                        }
+                        let artifact_dir = scratch_dir.join(artifact_rel);
+                        return Ok(DiscoveredRoot {
+                            broadsword_root: canon_root,
+                            scratch_dir,
+                            artifact_dir,
+                            layout,
+                        });
+                    } else if *fname == "forge.toml" {
+                        let canon_root = fs::canonicalize(dir).map_err(|e| PhysicsError::Io {
+                            path: dir.display().to_string(),
+                            source: e,
+                        })?;
+                        let scratch_dir = resolve_rigid_scratch_fallback();
+                        let artifact_dir = scratch_dir.join(&artifact_rel);
+                        return Ok(DiscoveredRoot {
+                            broadsword_root: canon_root,
+                            scratch_dir,
+                            artifact_dir,
+                            layout: RootLayout::Standalone,
+                        });
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(PhysicsError::Io {
+                        path: candidate.display().to_string(),
+                        source: e,
                     });
                 }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(PhysicsError::Io {
-                    path: candidate.display().to_string(),
-                    source: e,
-                });
             }
         }
         cur_dir = dir.parent();
     }
 
-    Err(PhysicsError::AmbiguousRoot {
-        detail: format!(
-            "no Broadsword orchestration root found within {max_levels} ancestor levels of '{}'",
-            start_dir.display()
-        ),
+    let scratch_dir = resolve_rigid_scratch_fallback();
+    let artifact_dir = scratch_dir.join(&artifact_rel);
+    Ok(DiscoveredRoot {
+        broadsword_root: canon_start,
+        scratch_dir,
+        artifact_dir,
+        layout: RootLayout::Standalone,
     })
 }
 

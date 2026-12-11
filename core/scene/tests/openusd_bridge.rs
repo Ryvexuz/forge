@@ -1,4 +1,4 @@
-use foundation::native::{NativeLib, NativeLocator};
+use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
 use scene::hierarchy::Node;
 use scene::math::{Quat, Vec3};
 use scene::openusd_bridge::{
@@ -57,10 +57,11 @@ fn snapshot_types_are_send_and_sync() {
 
 #[test]
 fn kitchen_set_and_instanced_full_composition() {
-    let fixtures_dir = NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
-        .expect("discover broadsword.toml")
-        .resolve(NativeLib::UsdFixtures)
-        .expect("resolve openusd-fixtures");
+    let fixtures_dir = resolve_from_manifest_or_cwd(
+        NativeLib::UsdFixtures,
+        Some(env!("CARGO_MANIFEST_DIR")),
+    )
+    .expect("resolve openusd-fixtures");
     let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
     let instanced_path = fixtures_dir.join("Kitchen_set_instanced.usd");
     assert!(kitchen_path.is_file(), "missing {}", kitchen_path.display());
@@ -131,7 +132,9 @@ fn kitchen_set_and_instanced_full_composition() {
     assert_eq!(snap_no_proxies.prims.len(), 452);
     assert_eq!(snap_no_proxies.meshes.len(), 0);
 
-    if let Ok(eval_dir) = std::env::var("BROADSWORD_USD_EVAL_OUT") {
+    if let Ok(eval_dir) = std::env::var("FORGE_USD_EVAL_OUT")
+        .or_else(|_| std::env::var("BROADSWORD_USD_EVAL_OUT"))
+    {
         let out_dir = PathBuf::from(eval_dir);
         fs::create_dir_all(&out_dir).expect("create eval dir");
         dump_snapshot_json(&snap, kitchen_ms, &out_dir.join("kitchen_rust.json"));
@@ -543,7 +546,9 @@ def Xform "World" (
     assert_eq!(pkg_snap.total_triangle_count(), snap.total_triangle_count());
     assert_eq!(pkg_snap.skeletons.len(), snap.skeletons.len());
 
-    if let Ok(eval_dir) = std::env::var("BROADSWORD_USD_EVAL_OUT") {
+    if let Ok(eval_dir) = std::env::var("FORGE_USD_EVAL_OUT")
+        .or_else(|_| std::env::var("BROADSWORD_USD_EVAL_OUT"))
+    {
         let out_dir = PathBuf::from(eval_dir);
         fs::create_dir_all(&out_dir).expect("create eval dir");
         // Copy complex fixture + exported roundtrip files for Pixar pxr.Usd oracle check

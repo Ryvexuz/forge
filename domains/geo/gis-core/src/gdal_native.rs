@@ -18,8 +18,9 @@ use std::sync::{Mutex, OnceLock};
 use foundation::dynlib::{DynLib, DynLibError};
 use foundation::vec::DVec3;
 
-use crate::native_locator::{ProjGdalLayout, discover_proj_gdal_root, path_to_cstring, resolve_layout};
-use crate::proj_native::ProjLibrary;
+use crate::proj_native::{
+    ProjGdalLayout, ProjLibrary, discover_proj_gdal_root, path_to_cstring, resolve_layout,
+};
 use crate::raster::DemGrid;
 
 /// GDAL pixel data type (`GDALDataType` in `gdal.h`).

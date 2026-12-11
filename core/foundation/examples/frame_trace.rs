@@ -19,7 +19,7 @@ fn find_broadsword_root() -> Option<PathBuf> {
     for seed in seeds {
         let mut cur: &Path = &seed;
         loop {
-            if cur.join("broadsword.toml").is_file() && cur.join("projects").is_dir() {
+            if cur.join("forge.toml").is_file() || (cur.join("Cargo.toml").is_file() && cur.join("core").is_dir()) {
                 return Some(cur.to_path_buf());
             }
             match cur.parent() {

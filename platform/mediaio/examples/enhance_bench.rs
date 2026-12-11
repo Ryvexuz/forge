@@ -210,7 +210,11 @@ fn main() {
     bench_denoiser("JointATrous", &atrous, &scene, &ref_eval, 8);
     bench_denoiser("JointATrous", &atrous, &scene, &ref_eval, 16);
 
-    if let Ok(oidn_dir) = std::env::var("BROADSWORD_OIDN_DIR") {
+    if let Some(oidn_dir) = std::env::var("FORGE_OIDN_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("BROADSWORD_OIDN_DIR").ok().filter(|v| !v.is_empty()))
+    {
         let p = Path::new(&oidn_dir);
         for (label, pref) in [
             ("OIDN-2.5.1-CPU", OidnDevicePreference::Cpu),

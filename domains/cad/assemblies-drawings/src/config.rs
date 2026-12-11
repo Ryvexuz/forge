@@ -229,10 +229,12 @@ pub fn discover_broadsword_scratch_dir(
     crate_dir: &Path,
     max_levels: usize,
 ) -> Result<PathBuf, AsmError> {
-    if let Some(env_val) = std::env::var_os("BROADSWORD_SCRATCH_DIR") {
+    if let Some(env_val) = std::env::var_os("FORGE_SCRATCH_DIR")
+        .or_else(|| std::env::var_os("BROADSWORD_SCRATCH_DIR"))
+    {
         if env_val.is_empty() {
             return Err(AsmError::InvalidSettings {
-                detail: "BROADSWORD_SCRATCH_DIR is set but empty".to_string(),
+                detail: "scratch dir env var is set but empty".to_string(),
             });
         }
         let env_path = PathBuf::from(&env_val);
@@ -255,6 +257,8 @@ pub fn discover_broadsword_scratch_dir(
         source,
     })?;
 
+    let allow_harness =
+        std::env::var(foundation::native::FORGE_ALLOW_HARNESS_CONFIG_ENV).as_deref() == Ok("1");
     let mut cur_opt: Option<&Path> = Some(canon_crate.as_path());
     for _level in 0..=max_levels {
         let Some(cur) = cur_opt else {
@@ -266,84 +270,88 @@ pub fn discover_broadsword_scratch_dir(
         })?;
         check_no_reparse_point(cur, &cur_meta)?;
 
-        let candidate = cur.join("broadsword.toml");
-        match fs::symlink_metadata(&candidate) {
-            Ok(meta) => {
-                check_no_reparse_point(&candidate, &meta)?;
-                let text = read_bounded_utf8(&candidate, INITIAL_MAX_CONFIG_BYTES)?;
-                if let Some(orch) = parse_orchestration_root_toml(&text)? {
-                    let root_dir = if orch.root == "." {
-                        cur.to_path_buf()
-                    } else {
-                        cur.join(&orch.root)
-                    };
-                    let root_meta =
-                        fs::symlink_metadata(&root_dir).map_err(|source| AsmError::Io {
+        let candidates = if allow_harness {
+            &["forge.toml", "broadsword.toml"][..]
+        } else {
+            &["forge.toml"][..]
+        };
+        for fname in candidates {
+            let candidate = cur.join(fname);
+            match fs::symlink_metadata(&candidate) {
+                Ok(meta) => {
+                    check_no_reparse_point(&candidate, &meta)?;
+                    let text = read_bounded_utf8(&candidate, INITIAL_MAX_CONFIG_BYTES)?;
+                    if let Some(orch) = parse_orchestration_root_toml(&text)? {
+                        let root_dir = if orch.root == "." {
+                            cur.to_path_buf()
+                        } else {
+                            cur.join(&orch.root)
+                        };
+                        let root_meta =
+                            fs::symlink_metadata(&root_dir).map_err(|source| AsmError::Io {
+                                path: root_dir.display().to_string(),
+                                source,
+                            })?;
+                        check_no_reparse_point(&root_dir, &root_meta)?;
+                        let canon_root = fs::canonicalize(&root_dir).map_err(|source| AsmError::Io {
                             path: root_dir.display().to_string(),
                             source,
                         })?;
-                    check_no_reparse_point(&root_dir, &root_meta)?;
-                    let canon_root = fs::canonicalize(&root_dir).map_err(|source| AsmError::Io {
-                        path: root_dir.display().to_string(),
-                        source,
-                    })?;
-                    if !canon_crate.starts_with(&canon_root) {
-                        return Err(AsmError::UnsafePath {
-                            path: crate_dir.display().to_string(),
-                            reason: "crate_dir is outside orchestration root".to_string(),
-                        });
-                    }
+                        if !canon_crate.starts_with(&canon_root) {
+                            return Err(AsmError::UnsafePath {
+                                path: crate_dir.display().to_string(),
+                                reason: "crate_dir is outside orchestration root".to_string(),
+                            });
+                        }
 
-                    let projects_path = root_dir.join(&orch.projects_dir);
-                    let worktrees_path = root_dir.join(&orch.worktrees_dir);
-                    let in_projects =
-                        is_strictly_contained_dir(&canon_crate, &projects_path, &canon_root)?;
-                    let in_worktrees =
-                        is_strictly_contained_dir(&canon_crate, &worktrees_path, &canon_root)?;
-                    if !in_projects && !in_worktrees {
-                        return Err(AsmError::UnsafePath {
-                            path: crate_dir.display().to_string(),
-                            reason: format!(
-                                "crate_dir is not contained under `{}` or `{}`",
-                                orch.projects_dir, orch.worktrees_dir
-                            ),
-                        });
-                    }
+                        let projects_path = root_dir.join(&orch.projects_dir);
+                        let worktrees_path = root_dir.join(&orch.worktrees_dir);
+                        let in_projects =
+                            is_strictly_contained_dir(&canon_crate, &projects_path, &canon_root)?;
+                        let in_worktrees =
+                            is_strictly_contained_dir(&canon_crate, &worktrees_path, &canon_root)?;
+                        if !in_projects && !in_worktrees {
+                            return Err(AsmError::UnsafePath {
+                                path: crate_dir.display().to_string(),
+                                reason: format!(
+                                    "crate_dir is not contained under `{}` or `{}`",
+                                    orch.projects_dir, orch.worktrees_dir
+                                ),
+                            });
+                        }
 
-                    let scratch_path = root_dir.join(&orch.scratch_dir);
-                    ensure_safe_existing_or_creatable_dir(&scratch_path)?;
-                    let canon_scratch =
-                        fs::canonicalize(&scratch_path).map_err(|source| AsmError::Io {
-                            path: scratch_path.display().to_string(),
-                            source,
-                        })?;
-                    if !canon_scratch.starts_with(&canon_root) {
-                        return Err(AsmError::UnsafePath {
-                            path: scratch_path.display().to_string(),
-                            reason: "scratch_dir escapes root".to_string(),
-                        });
-                    }
+                        let scratch_path = root_dir.join(&orch.scratch_dir);
+                        ensure_safe_existing_or_creatable_dir(&scratch_path)?;
+                        let canon_scratch =
+                            fs::canonicalize(&scratch_path).map_err(|source| AsmError::Io {
+                                path: scratch_path.display().to_string(),
+                                source,
+                            })?;
+                        if !canon_scratch.starts_with(&canon_root) {
+                            return Err(AsmError::UnsafePath {
+                                path: scratch_path.display().to_string(),
+                                reason: "scratch_dir escapes root".to_string(),
+                            });
+                        }
 
-                    return Ok(scratch_path);
+                        return Ok(scratch_path);
+                    }
                 }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(AsmError::Io {
-                    path: candidate.display().to_string(),
-                    source,
-                });
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(AsmError::Io {
+                        path: candidate.display().to_string(),
+                        source,
+                    });
+                }
             }
         }
         cur_opt = cur.parent();
     }
 
-    Err(AsmError::InvalidSettings {
-        detail: format!(
-            "no orchestration broadsword.toml found within {max_levels} levels of `{}`",
-            crate_dir.display()
-        ),
-    })
+    let fallback = foundation::native::resolve_scratch_dir(Some(crate_dir));
+    ensure_safe_existing_or_creatable_dir(&fallback)?;
+    Ok(fallback)
 }
 
 pub fn write_scratch_artifact(

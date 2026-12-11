@@ -583,12 +583,12 @@ pub fn resolve_scratch_output(arg: &str) -> PathBuf {
     if p.is_absolute() {
         return p.to_path_buf();
     }
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for anc in manifest_dir.ancestors() {
-        let candidate = anc.join("broadsword.toml");
-        if candidate.exists() {
-            return anc.join("scratch").join(p);
+    for var in ["FORGE_SCRATCH_DIR", "BROADSWORD_SCRATCH_DIR", "CARGO_TARGET_TMPDIR"] {
+        if let Some(val) = std::env::var_os(var) {
+            if !val.is_empty() {
+                return PathBuf::from(val).join(p);
+            }
         }
     }
-    PathBuf::from("scratch").join(p)
+    std::env::temp_dir().join("forge-scratch").join(p)
 }

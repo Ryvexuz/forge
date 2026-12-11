@@ -1,6 +1,11 @@
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 use window_input::events::{decode_log, encode_log, EventKind, EventLogError, InputEvent, MouseButton, WindowId};
 use window_input::latency::{Clock, FakeClock, LatencyRecorder, QpcClock};
 use window_input::pen::{decode_pen_pressure, decode_pen_rotation, decode_pen_tilt, PenError};
+#[cfg(not(windows))]
+use window_input::win32::WindowError;
 use window_input::win32::WindowHost;
 
 #[test]
@@ -79,8 +84,24 @@ fn latency_detects_known_delay() {
 
     let real = QpcClock::new();
     let start = real.now_us();
+    let gate = (Mutex::new(false), Condvar::new());
+    let (lock, cvar) = &gate;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // Bounded wait using Condvar timeout rather than an unbounded busy-spin loop.
+    std::thread::sleep(Duration::from_millis(6));
+    let mut guard = lock.lock().unwrap();
     while real.now_us().saturating_sub(start) < 5000 {
-        std::hint::spin_loop();
+        let now = Instant::now();
+        assert!(
+            now < deadline,
+            "QpcClock did not advance by 5000us within bounded 2s deadline"
+        );
+        let step = Duration::from_millis(1).min(deadline.saturating_duration_since(now));
+        let (g, _) = cvar.wait_timeout(guard, step).unwrap();
+        guard = g;
+        if *guard {
+            break;
+        }
     }
     let end = real.now_us();
     let mut real_rec = LatencyRecorder::new();
@@ -122,6 +143,7 @@ fn decode_pen_rejects_out_of_range() {
     assert_eq!(decode_pen_rotation(360), Err(PenError::RotationOutOfRange(360)));
 }
 
+#[cfg(windows)]
 #[test]
 fn two_windows_run_at_once() {
     let mut host = WindowHost::new().unwrap();
@@ -150,4 +172,10 @@ fn two_windows_run_at_once() {
     assert!(ev_b.iter().all(|e| e.window == wb));
     assert!(host.is_alive(wa).unwrap());
     assert!(host.is_alive(wb).unwrap());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn window_host_reports_unsupported_on_non_windows() {
+    assert!(matches!(WindowHost::new(), Err(WindowError::Unsupported)));
 }
