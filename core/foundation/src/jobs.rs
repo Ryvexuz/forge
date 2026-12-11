@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 type JobFn = Box<dyn FnOnce() + Send + 'static>;
@@ -35,9 +35,9 @@ impl ThreadPool {
             workers.push(thread::spawn(move || loop {
                 let task = {
                     let (lock, cv) = &*s;
-                    let mut guard = lock.lock().expect("pool mutex poisoned");
+                    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     while guard.tasks.is_empty() && !guard.shutdown {
-                        guard = cv.wait(guard).expect("pool condvar poisoned");
+                        guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
                     }
                     if guard.shutdown && guard.tasks.is_empty() {
                         return;
@@ -66,7 +66,7 @@ impl ThreadPool {
         F: FnOnce() + Send + 'static,
     {
         let (lock, cv) = &*self.shared;
-        let mut guard = lock.lock().expect("pool mutex poisoned");
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         guard.tasks.push_back(Box::new(f));
         cv.notify_one();
     }
@@ -90,9 +90,25 @@ impl ThreadPool {
         let next_ptr = &next as *const AtomicUsize as usize;
         let panic_ptr = &first_panic as *const AtomicUsize as usize;
 
+        struct DoneGuard {
+            done: Arc<(Mutex<usize>, Condvar)>,
+            chunks: usize,
+        }
+        impl Drop for DoneGuard {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.done;
+                let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
+                *g += 1;
+                if *g == self.chunks {
+                    cv.notify_all();
+                }
+            }
+        }
+
         for _ in 0..chunks {
             let d = done.clone();
             self.spawn_raw(move || {
+                let _done_guard = DoneGuard { done: d, chunks };
                 let f = unsafe { &*(f_ptr as *const F) };
                 let next = unsafe { &*(next_ptr as *const AtomicUsize) };
                 let first_panic = unsafe { &*(panic_ptr as *const AtomicUsize) };
@@ -105,19 +121,13 @@ impl ThreadPool {
                         first_panic.fetch_min(idx, Ordering::Relaxed);
                     }
                 }
-                let (m, cv) = &*d;
-                let mut g = m.lock().expect("done mutex poisoned");
-                *g += 1;
-                if *g == chunks {
-                    cv.notify_all();
-                }
             });
         }
 
         let (m, cv) = &*done;
-        let mut g = m.lock().expect("done mutex poisoned");
+        let mut g = m.lock().unwrap_or_else(PoisonError::into_inner);
         while *g < chunks {
-            g = cv.wait(g).expect("done condvar poisoned");
+            g = cv.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
 
         let lowest = first_panic.load(Ordering::Relaxed);
@@ -142,12 +152,12 @@ impl ThreadPool {
         let slots: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
         self.parallel_for(count, |i| {
             let val = map(i);
-            *slots[i].lock().expect("slot mutex poisoned") = Some(val);
+            *slots[i].lock().unwrap_or_else(PoisonError::into_inner) = Some(val);
         })?;
 
         let mut acc = identity;
         for slot in slots {
-            if let Some(v) = slot.into_inner().expect("slot mutex poisoned") {
+            if let Some(v) = slot.into_inner().unwrap_or_else(PoisonError::into_inner) {
                 acc = reduce(acc, v);
             }
         }
@@ -159,7 +169,7 @@ impl Drop for ThreadPool {
     fn drop(&mut self) {
         {
             let (lock, cv) = &*self.shared;
-            let mut guard = lock.lock().expect("pool mutex poisoned");
+            let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
             guard.shutdown = true;
             cv.notify_all();
         }
@@ -285,7 +295,7 @@ impl TaskGraph {
 
         let initial_ready: Vec<usize> = {
             let (m, _) = &*state;
-            let g = m.lock().unwrap();
+            let g = m.lock().unwrap_or_else(PoisonError::into_inner);
             (0..n).filter(|&i| g.remaining_deps[i] == 0).collect()
         };
 
@@ -306,30 +316,49 @@ impl TaskGraph {
             let slots = task_slots.clone();
             let dn = done.clone();
             pool.spawn_raw(move || {
+                struct GraphDoneGuard {
+                    done: Arc<(Mutex<usize>, Condvar)>,
+                    workers: usize,
+                }
+                impl Drop for GraphDoneGuard {
+                    fn drop(&mut self) {
+                        let (dm, dcv) = &*self.done;
+                        let mut dg = dm.lock().unwrap_or_else(PoisonError::into_inner);
+                        *dg += 1;
+                        if *dg == self.workers {
+                            dcv.notify_all();
+                        }
+                    }
+                }
+                let _done_guard = GraphDoneGuard { done: dn, workers };
+
                 loop {
                     let next_idx = {
                         let (qm, qcv) = &*rq;
-                        let mut q = qm.lock().unwrap();
+                        let mut q = qm.lock().unwrap_or_else(PoisonError::into_inner);
                         loop {
                             if let Some(id) = q.pop_front() {
                                 break Some(id);
                             }
                             let (sm, _) = &*st;
-                            if sm.lock().unwrap().completed == n {
+                            if sm.lock().unwrap_or_else(PoisonError::into_inner).completed == n {
                                 break None;
                             }
-                            q = qcv.wait(q).unwrap();
+                            q = qcv.wait(q).unwrap_or_else(PoisonError::into_inner);
                         }
                     };
                     let Some(idx) = next_idx else {
                         break;
                     };
 
-                    let poisoned = st.0.lock().unwrap().poisoned[idx];
+                    let poisoned = st.0.lock().unwrap_or_else(PoisonError::into_inner).poisoned[idx];
                     let outcome = if poisoned {
                         TaskOutcome::Skipped
                     } else {
-                        let f = slots[idx].lock().unwrap().take();
+                        let f = slots[idx]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
                         match f {
                             Some(fun) => match catch_unwind(AssertUnwindSafe(fun)) {
                                 Ok(Ok(())) => TaskOutcome::Succeeded,
@@ -342,7 +371,7 @@ impl TaskGraph {
                     let mut newly_ready = Vec::new();
                     {
                         let (sm, scv) = &*st;
-                        let mut g = sm.lock().unwrap();
+                        let mut g = sm.lock().unwrap_or_else(PoisonError::into_inner);
                         let mut stack = vec![(idx, outcome)];
                         while let Some((cur, out)) = stack.pop() {
                             if g.outcomes[cur].is_some() {
@@ -371,29 +400,23 @@ impl TaskGraph {
 
                     {
                         let (qm, qcv) = &*rq;
-                        let mut q = qm.lock().unwrap();
+                        let mut q = qm.lock().unwrap_or_else(PoisonError::into_inner);
                         for r in newly_ready {
                             q.push_back(r);
                         }
                         qcv.notify_all();
                     }
                 }
-                let (dm, dcv) = &*dn;
-                let mut dg = dm.lock().unwrap();
-                *dg += 1;
-                if *dg == workers {
-                    dcv.notify_all();
-                }
             });
         }
 
         let (dm, dcv) = &*done;
-        let mut dg = dm.lock().unwrap();
+        let mut dg = dm.lock().unwrap_or_else(PoisonError::into_inner);
         while *dg < workers {
-            dg = dcv.wait(dg).unwrap();
+            dg = dcv.wait(dg).unwrap_or_else(PoisonError::into_inner);
         }
 
-        let st = state.0.lock().unwrap();
+        let st = state.0.lock().unwrap_or_else(PoisonError::into_inner);
         st.outcomes.iter().map(|o| o.unwrap_or(TaskOutcome::Skipped)).collect()
     }
 }

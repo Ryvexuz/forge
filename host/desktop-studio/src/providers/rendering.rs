@@ -189,6 +189,8 @@ impl CapabilityProvider for CpuRtProvider {
         out.details
             .insert("active_backend".into(), accel.backend_label().to_string());
         out.details.insert("sha256".into(), sha);
+        out.is_software_fallback = false;
+        out.backend_label = format!("cpu:{}", accel.backend_label());
         Ok(out)
     }
 }
@@ -285,6 +287,8 @@ impl CapabilityProvider for BvhReferenceProvider {
         out.details
             .insert("active_backend".into(), "BvhReference".into());
         out.details.insert("sha256".into(), sha);
+        out.is_software_fallback = false;
+        out.backend_label = "cpu:BvhReference".into();
         Ok(out)
     }
 }

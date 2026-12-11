@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
+use gpu::{GpuContext, shared_context};
 use wgpu::util::DeviceExt;
 
 use crate::flatten::flatten;
@@ -46,6 +48,7 @@ struct BlendParams {
 
 /// Persistent GPU compute context executing `vector2d` paths, fills, strokes, gradients, and clips.
 pub struct GpuVectorRenderer {
+    context: Arc<GpuContext>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
@@ -74,37 +77,17 @@ fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType, min_size: u64) -> wgpu::
 }
 
 impl GpuVectorRenderer {
-    /// Connects to a real Vulkan or DX12 hardware adapter and compiles compute pipelines.
+    /// Connects via the shared [`GpuContext`] and compiles compute pipelines.
     pub fn new() -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        })
-        .ok_or_else(|| RenderError::Gpu("no wgpu adapter available".into()))?;
+        let context = shared_context().map_err(|e| RenderError::Gpu(e.to_string()))?;
+        Self::with_context(context)
+    }
 
-        let info = adapter.get_info();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("vector2d-gpu"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| RenderError::Gpu(format!("request_device failed: {e}")))?;
+    /// Initializes a [`GpuVectorRenderer`] on top of an existing shared [`GpuContext`].
+    pub fn with_context(context: Arc<GpuContext>) -> Result<Self, RenderError> {
+        let device = context.device.clone();
+        let queue = context.queue.clone();
+        let adapter_name = context.backend_label();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vector2d-wgsl"),
@@ -214,9 +197,10 @@ impl GpuVectorRenderer {
         });
 
         Ok(Self {
+            context,
             device,
             queue,
-            adapter_name: format!("{} ({:?})", info.name, info.backend),
+            adapter_name,
             raster_bgl,
             raster_pipe,
             blend_bgl,
@@ -227,6 +211,21 @@ impl GpuVectorRenderer {
             clip_mul_bgl,
             clip_mul_pipe,
         })
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.context.backend_label()
     }
 
     #[must_use]

@@ -5,9 +5,9 @@
 //! unbiased rough dielectric NEE, and MIS direct lighting) while running across CPU
 //! worker threads on top of either Intel Embree 4 (`Embree4Accel`) or `StudioBvhAccel`.
 
-use std::collections::VecDeque;
+use std::cell::UnsafeCell;
 use std::f32::consts::PI;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use gpu::compute_rt::{
@@ -1263,7 +1263,12 @@ pub fn cpu_trace_with_accel(
             .map(|v| v.chunks_mut(chunk_px * 4).collect());
 
         let num_chunks = hdr_chunks.len();
-        let mut queue = VecDeque::with_capacity(num_chunks);
+        struct SyncChunkSlot<'a>(UnsafeCell<Option<RowSlice<'a>>>);
+        // SAFETY: `ThreadPool::parallel_for` executes each `c_idx` in `0..num_chunks` at most once,
+        // guaranteeing disjoint mutable access to `slots[c_idx]`.
+        unsafe impl<'a> Sync for SyncChunkSlot<'a> {}
+
+        let mut slots = Vec::with_capacity(num_chunks);
         let mut alb_iter = alb_chunks.as_mut().map(|v| v.drain(..));
         let mut norm_iter = norm_chunks.as_mut().map(|v| v.drain(..));
         let mut depth_iter = depth_chunks.as_mut().map(|v| v.drain(..));
@@ -1272,7 +1277,7 @@ pub fn cpu_trace_with_accel(
         for (c_idx, h_chunk) in hdr_chunks.drain(..).enumerate() {
             let start_y = (c_idx * CHUNK_ROWS) as u32;
             let rows = (h_chunk.len() / row_stride) as u32;
-            queue.push_back(RowSlice {
+            slots.push(SyncChunkSlot(UnsafeCell::new(Some(RowSlice {
                 start_y,
                 rows,
                 hdr: h_chunk,
@@ -1280,31 +1285,22 @@ pub fn cpu_trace_with_accel(
                 norm: norm_iter.as_mut().and_then(|it| it.next()),
                 depth: depth_iter.as_mut().and_then(|it| it.next()),
                 display: disp_iter.as_mut().and_then(|it| it.next()),
-            });
+            }))));
         }
 
-        let work = Mutex::new(queue);
-        let total_rays = Mutex::new(0_u64);
+        let total_rays = AtomicU64::new(0);
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .min(num_chunks.max(1));
-
-    std::thread::scope(|s| {
-        for _ in 0..n_threads {
-            s.spawn(|| {
-                let mut local_rays = 0_u64;
-                let mut med_stack: Vec<CpuMedEntry> = Vec::with_capacity(4);
-                loop {
-                    let slice = {
-                        let Ok(mut guard) = work.lock() else {
-                            break;
-                        };
-                        guard.pop_front()
-                    };
-                    let Some(mut slice) = slice else {
-                        break;
-                    };
+        let pool = foundation::jobs::ThreadPool::new(n_threads);
+        if let Err(panicked_chunk) = pool.parallel_for(num_chunks, |c_idx| {
+            // SAFETY: `parallel_for` visits each `c_idx` in `0..num_chunks` once.
+            let Some(mut slice) = (unsafe { &mut *slots[c_idx].0.get() }).take() else {
+                return;
+            };
+            let mut local_rays = 0_u64;
+            let mut med_stack: Vec<CpuMedEntry> = Vec::with_capacity(4);
 
                     for ly in 0..slice.rows {
                         let py = slice.start_y + ly;
@@ -2065,16 +2061,12 @@ pub fn cpu_trace_with_accel(
                             }
                         }
                     }
-                }
-                if let Ok(mut g) = total_rays.lock() {
-                    *g += local_rays;
-                }
-            });
+            total_rays.fetch_add(local_rays, Ordering::Relaxed);
+        }) {
+            return Err(format!("cpu_trace_with_accel chunk {panicked_chunk} panicked"));
         }
-    });
 
-    let total_rays = total_rays.into_inner().unwrap_or(0);
-    total_rays
+        total_rays.load(Ordering::Relaxed)
     };
     let elapsed_s = t0.elapsed().as_secs_f64();
     let wall_ms = elapsed_s * 1e3;

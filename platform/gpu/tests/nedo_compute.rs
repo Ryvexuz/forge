@@ -119,13 +119,22 @@ fn nedo_gpu_zero_nonfinite_policy_matches_cpu() {
     };
     let cpu = NedoCpuOptimizer::new(weights.clone(), cfg);
     let mut cpu_hist = NedoHistory::new(n, cfg.initial_scale);
-    let gpu_kernel = GpuNedoKernel::new(ctx, &graph, &weights, cfg).unwrap();
+    let gpu_kernel = GpuNedoKernel::new(ctx.clone(), &graph, &weights, cfg).unwrap();
 
     let mut grads = vec![[0.5_f32, -0.25, 0.125]; n];
     grads[6] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
     let cpu_res = cpu.step(&graph, &grads, &pinned, &mut cpu_hist).unwrap();
     let gpu_res = gpu_kernel.step(&grads, &pinned).unwrap();
     assert_eq!(cpu_res.sanitized_nonfinite, 3);
+    assert_eq!(gpu_res.is_software_fallback, ctx.is_software_fallback());
+    assert!(!gpu_res.backend_label.is_empty());
+    if ctx.is_software_fallback() {
+        assert!(
+            gpu_res.backend_label.contains("software-emulation"),
+            "software fallback step must be explicitly labeled, got {}",
+            gpu_res.backend_label
+        );
+    }
     for i in 0..n {
         for c in 0..3 {
             assert!(gpu_res.updates[i][c].is_finite());

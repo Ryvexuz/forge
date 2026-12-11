@@ -637,6 +637,8 @@ pub struct RenderMetrics {
     pub aovs_generated: Vec<String>,
     pub output_sha256: String,
     pub byte_len: usize,
+    pub is_software_fallback: bool,
+    pub backend_label: String,
 }
 
 impl RenderMetrics {
@@ -659,11 +661,27 @@ impl RenderMetrics {
             JsonValue::String(self.output_sha256.clone()),
         );
         map.insert("byte_len".into(), JsonValue::Int(self.byte_len as i64));
+        map.insert(
+            "is_software_fallback".into(),
+            JsonValue::Bool(self.is_software_fallback),
+        );
+        map.insert(
+            "backend_label".into(),
+            JsonValue::String(self.backend_label.clone()),
+        );
         JsonValue::Object(map)
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
         let map = val.req_object()?;
+        let is_software_fallback = match map.get("is_software_fallback") {
+            Some(v) => v.req_bool()?,
+            None => false,
+        };
+        let backend_label = match map.get("backend_label") {
+            Some(v) => v.req_str()?.to_string(),
+            None => String::new(),
+        };
         Ok(Self {
             output_uri: obj_req_str(map, "output_uri")?.to_string(),
             width: obj_req(map, "width")?.req_u32()?,
@@ -673,6 +691,8 @@ impl RenderMetrics {
             aovs_generated: obj_req_str_vec(map, "aovs_generated")?,
             output_sha256: obj_req_str(map, "output_sha256")?.to_string(),
             byte_len: obj_req(map, "byte_len")?.req_usize()?,
+            is_software_fallback,
+            backend_label,
         })
     }
 }
@@ -915,6 +935,8 @@ pub struct BackendExecutionReport {
     pub metrics: BTreeMap<String, f64>,
     pub details: BTreeMap<String, String>,
     pub output_uri: Option<String>,
+    pub is_software_fallback: bool,
+    pub backend_label: String,
 }
 
 impl BackendExecutionReport {
@@ -950,6 +972,14 @@ impl BackendExecutionReport {
                 .as_ref()
                 .map_or(JsonValue::Null, |s| JsonValue::String(s.clone())),
         );
+        map.insert(
+            "is_software_fallback".into(),
+            JsonValue::Bool(self.is_software_fallback),
+        );
+        map.insert(
+            "backend_label".into(),
+            JsonValue::String(self.backend_label.clone()),
+        );
         JsonValue::Object(map)
     }
 
@@ -969,15 +999,26 @@ impl BackendExecutionReport {
         for (k, v) in obj_req(map, "details")?.req_object()? {
             details.insert(k.clone(), v.req_str()?.to_string());
         }
+        let provider = obj_req_str(map, "provider")?.to_string();
+        let is_software_fallback = match map.get("is_software_fallback") {
+            Some(v) => v.req_bool()?,
+            None => false,
+        };
+        let backend_label = match map.get("backend_label") {
+            Some(v) => v.req_str()?.to_string(),
+            None => provider.clone(),
+        };
         Ok(Self {
             capability_id: obj_req_str(map, "capability_id")?.to_string(),
             backend_id: obj_req_str(map, "backend_id")?.to_string(),
-            provider: obj_req_str(map, "provider")?.to_string(),
+            provider,
             maturity: obj_req_str(map, "maturity")?.parse()?,
             action: obj_req_str(map, "action")?.to_string(),
             metrics,
             details,
             output_uri: obj_opt_str(map, "output_uri")?,
+            is_software_fallback,
+            backend_label,
         })
     }
 }

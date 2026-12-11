@@ -11,8 +11,8 @@ use numerics::nedo::{
 use wgpu::util::DeviceExt;
 
 use crate::{
-    AdapterSummary, BackendKind, GpuError, WARP_EXEC_LOCK, WGPU_INIT_LOCK, backend_from_wgpu,
-    ray_query::select_rt_adapter, shared_wgpu_instance,
+    AdapterSummary, GpuContext, GpuContextOptions, GpuError, WARP_EXEC_LOCK, WGPU_INIT_LOCK,
+    shared_context_with,
 };
 
 pub const NEDO_NET_F16_WGSL: &str = include_str!("../shaders/nedo_net_f16.wgsl");
@@ -120,10 +120,13 @@ pub struct NedoGpuStepOutput {
     pub log_scale: [f32; 3],
     pub directions: Vec<[f32; 3]>,
     pub updates: Vec<[f32; 3]>,
+    pub is_software_fallback: bool,
+    pub backend_label: String,
 }
 
 /// Shared `wgpu` device + queue + resolved NeDO compute tier.
 pub struct NedoGpuContext {
+    pub context: Arc<GpuContext>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter_info: AdapterSummary,
@@ -139,37 +142,24 @@ impl Drop for NedoGpuContext {
 }
 
 impl NedoGpuContext {
-    /// Creates a headless `wgpu 24.0.5` device honoring `WGPU_BACKEND` and `WGPU_ADAPTER_NAME`
-    /// and resolving `tier_pref` cleanly (`Auto` -> `F16Subgroup` if supported, else `PortableF32`).
+    /// Acquires the shared [`GpuContext`] honoring `WGPU_BACKEND` and `WGPU_ADAPTER_NAME`
+    /// and resolves `tier_pref` cleanly (`Auto` -> `F16Subgroup` if supported, else `PortableF32`).
     pub fn new(tier_pref: NedoComputeTier) -> Result<Self, GpuError> {
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let env_backends = wgpu::Backends::from_env();
-        let backends =
-            env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        let instance = shared_wgpu_instance(backends);
-        let fallback_err = if env_backends == Some(wgpu::Backends::DX12) {
-            BackendKind::Dx12
-        } else {
-            BackendKind::Vulkan
-        };
-        let adapter = select_rt_adapter(&instance, env_backends, backends)
-            .ok_or(GpuError::NoAdapter(fallback_err))?;
+        let context = shared_context_with(GpuContextOptions {
+            preferred_backend: None,
+            required_features: wgpu::Features::empty(),
+            require_hardware: tier_pref == NedoComputeTier::F16Subgroup,
+        })?;
+        Self::with_context(context, tier_pref)
+    }
 
-        let raw_info = adapter.get_info();
-        let backend = backend_from_wgpu(raw_info.backend).unwrap_or(fallback_err);
-        let adapter_info = AdapterSummary {
-            backend,
-            name: raw_info.name.clone(),
-            device_type: format!("{:?}", raw_info.device_type),
-            vendor: raw_info.vendor,
-            device: raw_info.device,
-            driver: raw_info.driver.clone(),
-        };
-
-        let avail = adapter.features();
-        let adapter_limits = adapter.limits();
-        let supports_f16_sg = avail.contains(wgpu::Features::SUBGROUP)
-            && raw_info.device_type != wgpu::DeviceType::Cpu;
+    /// Creates a [`NedoGpuContext`] layered onto an existing shared [`GpuContext`].
+    pub fn with_context(
+        context: Arc<GpuContext>,
+        tier_pref: NedoComputeTier,
+    ) -> Result<Self, GpuError> {
+        let supports_f16_sg = context.features.contains(wgpu::Features::SUBGROUP)
+            && !context.is_software_fallback();
 
         let resolved_tier = match tier_pref {
             NedoComputeTier::Auto => {
@@ -180,12 +170,10 @@ impl NedoGpuContext {
                 }
             }
             NedoComputeTier::F16Subgroup => {
-                if !avail.contains(wgpu::Features::SUBGROUP)
-                    || raw_info.device_type == wgpu::DeviceType::Cpu
-                {
+                if !supports_f16_sg {
                     return Err(GpuError::RequestDevice(format!(
-                        "adapter '{}' ({backend}) lacks hardware SUBGROUP for F16Subgroup tier",
-                        raw_info.name
+                        "adapter '{}' ({}) lacks hardware SUBGROUP for F16Subgroup tier",
+                        context.adapter_info.name, context.backend
                     )));
                 }
                 NedoComputeTier::F16Subgroup
@@ -193,49 +181,30 @@ impl NedoGpuContext {
             NedoComputeTier::PortableF32 => NedoComputeTier::PortableF32,
         };
 
-        let mut req_features = wgpu::Features::empty();
-        if resolved_tier == NedoComputeTier::F16Subgroup {
-            req_features |= wgpu::Features::SUBGROUP;
-        }
-        if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
-            req_features |= wgpu::Features::TIMESTAMP_QUERY;
-        }
-
-        let mut req_limits = wgpu::Limits::default();
-        req_limits.max_compute_workgroup_storage_size = adapter_limits
-            .max_compute_workgroup_storage_size
-            .min(65_536)
-            .max(16_384);
-        req_limits.max_storage_buffer_binding_size = adapter_limits
-            .max_storage_buffer_binding_size
-            .min(512 * 1024 * 1024);
-        req_limits.max_buffer_size = adapter_limits.max_buffer_size.min(1024 * 1024 * 1024);
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("broadsword-nedo-gpu"),
-                required_features: req_features,
-                required_limits: req_limits.clone(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| GpuError::RequestDevice(format!("{} ({backend}): {e}", raw_info.name)))?;
-
         Ok(Self {
-            device,
-            queue,
-            adapter_info,
+            device: context.device.clone(),
+            queue: context.queue.clone(),
+            adapter_info: context.adapter_info.clone(),
             tier: resolved_tier,
-            limits: req_limits,
-            features: req_features,
+            limits: context.limits.clone(),
+            features: context.features,
+            context,
         })
     }
 
     #[must_use]
     pub fn is_warp(&self) -> bool {
-        self.adapter_info.device_type == "Cpu"
-            || self.adapter_info.name.to_ascii_lowercase().contains("basic render")
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.context.backend_label()
     }
 
     /// Reads back a `Pod` slice synchronously from a GPU storage buffer.
@@ -751,6 +720,8 @@ impl GpuNedoKernel {
             log_scale,
             directions,
             updates,
+            is_software_fallback: self.ctx.is_software_fallback(),
+            backend_label: format!("{}:{:?}", self.ctx.backend_label(), self.ctx.tier),
         })
     }
 }

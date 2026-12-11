@@ -371,6 +371,8 @@ fn invoke_backend_preflights_validates_backends_and_rejects_layer0_mock() {
         metrics,
         details,
         output_uri: None,
+        is_software_fallback: false,
+        backend_label: "rapier3d 0.36.1".into(),
     };
     let ok_resp = AgentResponse::ok("be-ok", ResponsePayload::BackendCompleted(rep));
     let roundtrip = AgentResponse::from_json(&ok_resp.to_json().unwrap()).unwrap();

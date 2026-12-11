@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use bytemuck::{Pod, Zeroable, cast_slice};
+use gpu::{GpuContext, GpuContextOptions, shared_context_with};
 use wgpu::util::DeviceExt;
 
 use crate::layer::BlendMode;
@@ -62,13 +63,7 @@ pub fn blend_mode_id(mode: BlendMode) -> u32 {
 /// Returns `true` when `info` identifies a CPU/software rasterizer (e.g. DX12 WARP).
 #[must_use]
 pub fn is_software_adapter_info(device_type: wgpu::DeviceType, name: &str) -> bool {
-    if device_type == wgpu::DeviceType::Cpu {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    lower.contains("microsoft basic render driver")
-        || lower.contains("llvmpipe")
-        || lower.contains("swiftshader")
+    gpu::is_software_adapter_info(device_type, name)
 }
 
 /// Static layer metadata for [`GpuViewportStack`].
@@ -267,6 +262,7 @@ impl Drop for CpuPersistentPool {
 
 enum CompositorBackend {
     Gpu {
+        context: Arc<GpuContext>,
         device: wgpu::Device,
         queue: wgpu::Queue,
         bgl: wgpu::BindGroupLayout,
@@ -301,91 +297,63 @@ fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType, min_size: u64) -> wgpu::
     }
 }
 
-fn select_hardware_adapter(
-    allow_software_adapter: bool,
-) -> Result<(wgpu::Adapter, wgpu::AdapterInfo), String> {
-    let backends = wgpu::Backends::from_env()
-        .unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends,
-        backend_options: wgpu::BackendOptions::from_env_or_default(),
-        ..Default::default()
+fn build_gpu_compositor(context: Arc<GpuContext>) -> GpuTileCompositor {
+    let device = context.device.clone();
+    let queue = context.queue.clone();
+    let hardware_gpu = !context.is_software_fallback();
+    let adapter_name = context.backend_label();
+
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("raster-composite-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
     });
 
-    let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("raster-batch6-bgl"),
+        entries: &[
+            bgl_entry(
+                0,
+                wgpu::BufferBindingType::Uniform,
+                std::mem::size_of::<BatchUniform>() as u64,
+            ),
+            bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 16),
+            bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+            bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+            bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+            bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+            bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+            bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: true }, 16),
+        ],
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("raster-batch6-pl"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("raster-batch6-pipe"),
+        layout: Some(&pl),
+        module: &shader,
+        entry_point: Some("composite_batch6"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
 
-    let selected = if let Some(ref needle) = env_adapter_name {
-        instance
-            .enumerate_adapters(backends)
-            .into_iter()
-            .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-            .or_else(|| {
-                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: true,
-                }))
-            })
-    } else {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-    };
-
-    if let Some(adapter) = selected {
-        let info = adapter.get_info();
-        if allow_software_adapter || !is_software_adapter_info(info.device_type, &info.name) {
-            return Ok((adapter, info));
-        }
-        // Only fall back to scanning other adapters if `WGPU_ADAPTER_NAME` wasn't pinning a CPU/WARP adapter.
-        if env_adapter_name.is_none() {
-            let mut candidates: Vec<(wgpu::Adapter, wgpu::AdapterInfo)> = instance
-                .enumerate_adapters(backends)
-                .into_iter()
-                .filter_map(|a| {
-                    let ai = a.get_info();
-                    (!is_software_adapter_info(ai.device_type, &ai.name)).then_some((a, ai))
-                })
-                .collect();
-            candidates.sort_by_key(|(_, ai)| match ai.device_type {
-                wgpu::DeviceType::DiscreteGpu => 0_u8,
-                wgpu::DeviceType::IntegratedGpu => 1,
-                wgpu::DeviceType::VirtualGpu => 2,
-                _ => 3,
-            });
-            if let Some(best) = candidates.into_iter().next() {
-                return Ok(best);
-            }
-        }
-        return Err(format!(
-            "rejected software/WARP wgpu adapter {:?} ({})",
-            info.backend, info.name
-        ));
+    GpuTileCompositor {
+        backend: CompositorBackend::Gpu {
+            context,
+            device,
+            queue,
+            bgl,
+            pipeline,
+        },
+        adapter_name,
+        hardware_gpu,
     }
-
-    if allow_software_adapter {
-        if let Some(adapter) =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        {
-            let info = adapter.get_info();
-            return Ok((adapter, info));
-        }
-    }
-
-    Err("no non-software wgpu adapter available".to_owned())
 }
 
 impl GpuTileCompositor {
-    /// Connects to a hardware Vulkan/DX12 adapter and builds the compute pipeline,
+    /// Connects to a hardware Vulkan/DX12 adapter via the shared [`GpuContext`] and builds the compute pipeline,
     /// rejecting `wgpu::DeviceType::Cpu` (DX12 WARP) and falling back cleanly to
     /// `raster`'s persistent-pool CPU backend.
     pub fn new() -> Result<Self, String> {
@@ -396,69 +364,13 @@ impl GpuTileCompositor {
     /// When `allow_software_adapter` is `false` and only a CPU/WARP adapter is present,
     /// falls back cleanly to [`CpuPersistentPool`] without creating a WARP `wgpu::Device`.
     pub fn new_with_allow_software_adapter(allow_software_adapter: bool) -> Result<Self, String> {
-        match select_hardware_adapter(allow_software_adapter) {
-            Ok((adapter, info)) => {
-                let hardware_gpu = !is_software_adapter_info(info.device_type, &info.name);
-                let limits = adapter.limits();
-                let (device, queue) = pollster::block_on(adapter.request_device(
-                    &wgpu::DeviceDescriptor {
-                        label: Some("raster-gpu-compositor"),
-                        required_features: wgpu::Features::empty(),
-                        required_limits: limits,
-                        memory_hints: wgpu::MemoryHints::Performance,
-                    },
-                    None,
-                ))
-                .map_err(|e| format!("request_device failed: {e}"))?;
-
-                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("raster-composite-wgsl"),
-                    source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
-                });
-
-                let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("raster-batch6-bgl"),
-                    entries: &[
-                        bgl_entry(
-                            0,
-                            wgpu::BufferBindingType::Uniform,
-                            std::mem::size_of::<BatchUniform>() as u64,
-                        ),
-                        bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 16),
-                        bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                        bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                        bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                        bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                        bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                        bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                    ],
-                });
-                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("raster-batch6-pl"),
-                    bind_group_layouts: &[&bgl],
-                    push_constant_ranges: &[],
-                });
-                let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("raster-batch6-pipe"),
-                    layout: Some(&pl),
-                    module: &shader,
-                    entry_point: Some("composite_batch6"),
-                    compilation_options: Default::default(),
-                    cache: None,
-                });
-
-                Ok(Self {
-                    backend: CompositorBackend::Gpu {
-                        device,
-                        queue,
-                        bgl,
-                        pipeline,
-                    },
-                    adapter_name: format!("{:?} ({})", info.backend, info.name),
-                    hardware_gpu,
-                })
-            }
-            Err(reason) if !allow_software_adapter => {
+        match shared_context_with(GpuContextOptions {
+            preferred_backend: None,
+            required_features: wgpu::Features::empty(),
+            require_hardware: !allow_software_adapter,
+        }) {
+            Ok(context) => Ok(build_gpu_compositor(context)),
+            Err(err) if !allow_software_adapter => {
                 let threads = thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4);
@@ -466,73 +378,29 @@ impl GpuTileCompositor {
                     backend: CompositorBackend::CpuFallback {
                         pool: CpuPersistentPool::new(threads),
                     },
-                    adapter_name: format!("CpuPersistentPool ({threads} threads; {reason})"),
+                    adapter_name: format!("CpuPersistentPool ({threads} threads; {err})"),
                     hardware_gpu: false,
                 })
             }
-            Err(reason) => Err(reason),
+            Err(err) => Err(err.to_string()),
         }
+    }
+
+    /// Builds a [`GpuTileCompositor`] on top of an existing shared [`GpuContext`].
+    #[must_use]
+    pub fn with_context(context: Arc<GpuContext>) -> Self {
+        build_gpu_compositor(context)
     }
 
     /// Requires a non-software hardware GPU adapter; returns `Err` when only WARP / `DeviceType::Cpu` exists.
     pub fn new_hardware_only() -> Result<Self, String> {
-        let (adapter, info) = select_hardware_adapter(false)?;
-        let limits = adapter.limits();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("raster-gpu-compositor"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| format!("request_device failed: {e}"))?;
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("raster-composite-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("raster-batch6-bgl"),
-            entries: &[
-                bgl_entry(
-                    0,
-                    wgpu::BufferBindingType::Uniform,
-                    std::mem::size_of::<BatchUniform>() as u64,
-                ),
-                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: false }, 16),
-                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                bgl_entry(4, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                bgl_entry(5, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                bgl_entry(6, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-                bgl_entry(7, wgpu::BufferBindingType::Storage { read_only: true }, 16),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("raster-batch6-pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("raster-batch6-pipe"),
-            layout: Some(&pl),
-            module: &shader,
-            entry_point: Some("composite_batch6"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Ok(Self {
-            backend: CompositorBackend::Gpu {
-                device,
-                queue,
-                bgl,
-                pipeline,
-            },
-            adapter_name: format!("{:?} ({})", info.backend, info.name),
-            hardware_gpu: true,
+        let context = shared_context_with(GpuContextOptions {
+            preferred_backend: None,
+            required_features: wgpu::Features::empty(),
+            require_hardware: true,
         })
+        .map_err(|e| e.to_string())?;
+        Ok(build_gpu_compositor(context))
     }
 
     /// Explicitly constructs `raster`'s persistent-pool CPU backend (useful for deterministic parity tests).
@@ -556,6 +424,19 @@ impl GpuTileCompositor {
     #[must_use]
     pub fn is_hardware_gpu(&self) -> bool {
         self.hardware_gpu
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        matches!(self.backend, CompositorBackend::Gpu { .. }) && !self.hardware_gpu
+    }
+
+    #[must_use]
+    pub fn context(&self) -> Option<&Arc<GpuContext>> {
+        match &self.backend {
+            CompositorBackend::Gpu { context, .. } => Some(context),
+            CompositorBackend::CpuFallback { .. } => None,
+        }
     }
 
     #[must_use]
@@ -607,6 +488,7 @@ impl GpuTileCompositor {
                 queue,
                 bgl,
                 pipeline,
+                ..
             } => {
                 let buf_bytes = (pixel_count as u64) * 16;
                 let fb_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -758,6 +640,7 @@ impl GpuTileCompositor {
                 queue,
                 bgl,
                 pipeline,
+                ..
             } => {
                 let buf_bytes = (total_pixels as u64) * 16;
                 let mut layer_bufs = Vec::with_capacity(layers.len());

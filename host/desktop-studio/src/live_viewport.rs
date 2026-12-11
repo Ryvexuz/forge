@@ -252,9 +252,12 @@ pub struct LiveViewportEngine {
 impl LiveViewportEngine {
     pub fn new(derived_cache: Option<&mut DerivedCache>) -> Result<Self, String> {
         let t_cold0 = Instant::now();
+        let gpu_ctx =
+            gpu::shared_context().map_err(|e| format!("shared GpuContext init failed: {e}"))?;
         let mut path_tracer =
-            GpuPathTracer::new().map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
-        let mut ray_query = RayQueryService::new(RayTracingBackend::Auto)
+            GpuPathTracer::with_context(gpu_ctx.clone(), RayTracingBackend::Auto)
+                .map_err(|e| format!("GpuPathTracer init failed: {e}"))?;
+        let mut ray_query = RayQueryService::with_context(gpu_ctx, RayTracingBackend::Auto)
             .map_err(|e| format!("RayQueryService init failed: {e}"))?;
         let (aces_lut, aces_lut_cache_hit) = load_or_bake_aces_lut3d(derived_cache)?;
         let hdri = GpuHdriEnvMap::studio_softbox_dome(64, 32);
@@ -338,7 +341,13 @@ impl LiveViewportEngine {
     pub fn active_rt_backend_label(&self) -> &'static str {
         match self.path_tracer.active_rt_backend() {
             RayTracingBackend::HardwareRayQuery => "HW-RayQuery",
-            RayTracingBackend::ComputeBvh => "ComputeBvh",
+            RayTracingBackend::ComputeBvh => {
+                if self.path_tracer.is_software_fallback() {
+                    "ComputeBvh (software-emulation)"
+                } else {
+                    "ComputeBvh"
+                }
+            }
             RayTracingBackend::Auto => "Auto",
         }
     }

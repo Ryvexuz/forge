@@ -39,6 +39,10 @@ fn adr_0004_manifest_and_structure() {
         manifest_text.contains("../../../core/adaptive-geom"),
         "adaptive-geom must reference core/adaptive-geom"
     );
+    assert!(
+        manifest_text.contains("../../../platform/gpu"),
+        "gpu must reference platform/gpu"
+    );
 
     let deps_block = manifest_text
         .split("[dependencies]")
@@ -59,6 +63,7 @@ fn adr_0004_manifest_and_structure() {
         vec![
             "adaptive-geom".to_owned(),
             "bytemuck".to_owned(),
+            "gpu".to_owned(),
             "pollster".to_owned(),
             "wgpu".to_owned(),
         ]

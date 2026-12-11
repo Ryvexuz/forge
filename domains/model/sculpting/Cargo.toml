@@ -9,6 +9,7 @@ name = "sculpt"
 path = "src/lib.rs"
 
 [dependencies]
+gpu = { path = "../../../platform/gpu" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "24"

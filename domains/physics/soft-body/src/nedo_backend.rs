@@ -12,7 +12,10 @@ use std::time::Instant;
 
 use gpu::bytemuck::cast_slice;
 use gpu::wgpu::util::DeviceExt;
-use gpu::{dispatch_2d, wgpu, GpuNedoKernel, NedoComputeTier, NedoGpuContext};
+use gpu::{
+    dispatch_2d, wgpu, GpuContext, GpuNedoKernel, NedoComputeTier, NedoGpuContext,
+    shared_context_with, GpuContextOptions,
+};
 use numerics::nedo::{
     compute_free_rms, greedy_graph_coloring, MeshGraphCsr, NedoConfig, NedoCpuOptimizer,
     NedoHistory, NedoWeights,
@@ -435,6 +438,8 @@ pub struct NedoSoftBodyReport {
     pub min_tet_jacobian: f32,
     pub elapsed_secs: f64,
     pub tier_label: String,
+    pub is_software_fallback: bool,
+    pub backend_label: String,
 }
 
 #[derive(Clone, Copy)]
@@ -496,6 +501,25 @@ impl NedoSoftBodyBackend {
         config: NedoSoftBodyConfig,
         mode: NedoExecMode,
     ) -> Result<Self, SoftBodyError> {
+        Self::new_internal(problem, config, mode, None)
+    }
+
+    /// Creates a [`NedoSoftBodyBackend`] sharing an explicit [`gpu::GpuContext`].
+    pub fn new_with_context(
+        problem: NedoSoftBodyProblem,
+        config: NedoSoftBodyConfig,
+        tier: NedoComputeTier,
+        gpu_context: Arc<GpuContext>,
+    ) -> Result<Self, SoftBodyError> {
+        Self::new_internal(problem, config, NedoExecMode::Gpu(tier), Some(gpu_context))
+    }
+
+    fn new_internal(
+        problem: NedoSoftBodyProblem,
+        config: NedoSoftBodyConfig,
+        mode: NedoExecMode,
+        gpu_context: Option<Arc<GpuContext>>,
+    ) -> Result<Self, SoftBodyError> {
         let n = problem.n_verts();
         if n == 0 || !config.dt.is_finite() || config.dt <= 0.0 || config.substeps == 0 {
             return Err(SoftBodyError::InvalidConfig("invalid problem or time step"));
@@ -532,6 +556,7 @@ impl NedoSoftBodyBackend {
             NedoExecMode::Cpu => None,
             NedoExecMode::Gpu(tier) => Some(init_gpu_pipeline(
                 tier,
+                gpu_context,
                 &problem,
                 &tri_rest,
                 &tet_rest,
@@ -559,9 +584,32 @@ impl NedoSoftBodyBackend {
     #[must_use]
     pub fn tier_label(&self) -> String {
         match &self.gpu {
-            Some(g) => format!("gpu:{}:{}", g.ctx.adapter_info.backend, g.ctx.tier.as_str()),
+            Some(g) => {
+                if g.ctx.is_software_fallback() {
+                    format!(
+                        "gpu:{}:{}:software-emulation",
+                        g.ctx.adapter_info.backend,
+                        g.ctx.tier.as_str()
+                    )
+                } else {
+                    format!("gpu:{}:{}", g.ctx.adapter_info.backend, g.ctx.tier.as_str())
+                }
+            }
             None => "cpu:fp32".to_string(),
         }
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.gpu.as_ref().is_some_and(|g| g.ctx.is_software_fallback())
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.gpu
+            .as_ref()
+            .map(|g| format!("{}:{}", g.ctx.backend_label(), g.ctx.tier.as_str()))
+            .unwrap_or_else(|| "cpu:fp32".to_string())
     }
 
     #[must_use]
@@ -931,6 +979,8 @@ impl NedoSoftBodyBackend {
                 min_tet_jacobian,
                 elapsed_secs,
                 tier_label: self.tier_label(),
+                is_software_fallback: self.is_software_fallback(),
+                backend_label: self.backend_label(),
             });
         }
 
@@ -1059,6 +1109,8 @@ impl NedoSoftBodyBackend {
             min_tet_jacobian,
             elapsed_secs,
             tier_label: self.tier_label(),
+            is_software_fallback: false,
+            backend_label: self.backend_label(),
         })
     }
 
@@ -1208,6 +1260,7 @@ fn build_tet_rest(
 
 fn init_gpu_pipeline(
     tier: NedoComputeTier,
+    gpu_context: Option<Arc<GpuContext>>,
     problem: &NedoSoftBodyProblem,
     tri_rest: &[TriRest],
     tet_rest: &[TetRest],
@@ -1215,10 +1268,24 @@ fn init_gpu_pipeline(
     weights: &NedoWeights,
     config: &NedoSoftBodyConfig,
 ) -> Result<GpuSbPipeline, SoftBodyError> {
-    let ctx = Arc::new(
-        NedoGpuContext::new(tier)
-            .map_err(|e| SoftBodyError::Io(format!("GPU init failed: {e}")))?,
-    );
+    let ctx = match gpu_context {
+        Some(existing) => Arc::new(
+            NedoGpuContext::with_context(existing, tier)
+                .map_err(|e| SoftBodyError::Io(format!("GPU init failed: {e}")))?,
+        ),
+        None => {
+            let shared = shared_context_with(GpuContextOptions {
+                preferred_backend: None,
+                required_features: wgpu::Features::empty(),
+                require_hardware: tier == NedoComputeTier::F16Subgroup,
+            })
+            .map_err(|e| SoftBodyError::Io(format!("GPU init failed: {e}")))?;
+            Arc::new(
+                NedoGpuContext::with_context(shared, tier)
+                    .map_err(|e| SoftBodyError::Io(format!("GPU init failed: {e}")))?,
+            )
+        }
+    };
     let kernel = GpuNedoKernel::new(ctx.clone(), graph, weights, config.nedo)
         .map_err(|e| SoftBodyError::Io(format!("GpuNedoKernel init failed: {e}")))?;
 

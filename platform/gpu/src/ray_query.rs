@@ -5,6 +5,7 @@
 //! RTX 4050 Vulkan) with automatic fallback to 2-level `ComputeBvh` on DX12 WARP / other adapters.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
@@ -14,7 +15,9 @@ use crate::rt_types::{
     AccelBuildStats, GpuBvhNode, GpuRtTriangle, RayTracingBackend, RtScene, add3, max3, min3,
     mul3_s, sub3,
 };
-use crate::{BackendKind, GpuError, WGPU_INIT_LOCK, backend_from_wgpu};
+use crate::{
+    BackendKind, GpuContext, GpuContextOptions, GpuError, WGPU_INIT_LOCK, shared_context_with,
+};
 
 pub const RAY_QUERY_HW_WGSL: &str = include_str!("../shaders/ray_query_hw.wgsl");
 pub const RAY_QUERY_BVH_WGSL: &str = include_str!("../shaders/ray_query_bvh.wgsl");
@@ -206,6 +209,7 @@ pub(crate) fn create_mapped_blas_buffers(
 
 /// Reusable GPU ray-query service for collision detection, CAD, robotics, and simulation.
 pub struct RayQueryService {
+    context: Arc<GpuContext>,
     adapter_name: String,
     backend: BackendKind,
     device_type: wgpu::DeviceType,
@@ -219,83 +223,6 @@ impl Drop for RayQueryService {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         drop(self.state.take());
     }
-}
-
-pub(crate) fn select_rt_adapter(
-    instance: &wgpu::Instance,
-    env_backends: Option<wgpu::Backends>,
-    backends: wgpu::Backends,
-) -> Option<wgpu::Adapter> {
-    let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    if let Some(ref needle) = env_adapter_name {
-        if let Some(matched) = instance
-            .enumerate_adapters(backends)
-            .into_iter()
-            .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-        {
-            return Some(matched);
-        }
-        if let Some(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        })) {
-            if a.get_info().name.to_ascii_lowercase().contains(needle) {
-                return Some(a);
-            }
-        }
-    }
-
-    if env_backends.is_some() {
-        let best = instance
-            .enumerate_adapters(backends)
-            .into_iter()
-            .max_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 4_u8,
-                wgpu::DeviceType::IntegratedGpu => 3_u8,
-                wgpu::DeviceType::VirtualGpu => 2_u8,
-                wgpu::DeviceType::Other => 1_u8,
-                wgpu::DeviceType::Cpu => 0_u8,
-            });
-        if best.is_some() {
-            return best;
-        }
-    } else if let Some(vk_hw) = instance
-        .enumerate_adapters(wgpu::Backends::VULKAN)
-        .into_iter()
-        .filter(|a| {
-            matches!(
-                a.get_info().device_type,
-                wgpu::DeviceType::DiscreteGpu
-                    | wgpu::DeviceType::IntegratedGpu
-                    | wgpu::DeviceType::VirtualGpu
-            )
-        })
-        .max_by_key(|a| match a.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 3_u8,
-            wgpu::DeviceType::IntegratedGpu => 2_u8,
-            _ => 1_u8,
-        })
-    {
-        return Some(vk_hw);
-    }
-
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .or_else(|| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        }))
-    })
 }
 
 fn bgl_storage(binding: u32, read_only: bool, min_size: u64) -> wgpu::BindGroupLayoutEntry {
@@ -312,12 +239,14 @@ fn bgl_storage(binding: u32, read_only: bool, min_size: u64) -> wgpu::BindGroupL
 }
 
 impl RayQueryService {
-    /// Initializes a [`RayQueryService`] honoring `WGPU_BACKEND` / `WGPU_ADAPTER_NAME`.
+    /// Initializes a [`RayQueryService`] using the shared [`GpuContext`].
     pub fn new(rt_backend: RayTracingBackend) -> Result<Self, GpuError> {
-        let env_backends = wgpu::Backends::from_env();
-        let backends =
-            env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        Self::init(env_backends, backends, rt_backend)
+        let context = shared_context_with(GpuContextOptions {
+            preferred_backend: None,
+            required_features: wgpu::Features::empty(),
+            require_hardware: rt_backend == RayTracingBackend::HardwareRayQuery,
+        })?;
+        Self::with_context(context, rt_backend)
     }
 
     /// Initializes a [`RayQueryService`] pinned to a specific [`BackendKind`].
@@ -325,27 +254,23 @@ impl RayQueryService {
         backend: BackendKind,
         rt_backend: RayTracingBackend,
     ) -> Result<Self, GpuError> {
-        Self::init(Some(backend.to_wgpu()), backend.to_wgpu(), rt_backend)
+        let context = shared_context_with(GpuContextOptions {
+            preferred_backend: Some(backend),
+            required_features: wgpu::Features::empty(),
+            require_hardware: rt_backend == RayTracingBackend::HardwareRayQuery,
+        })?;
+        Self::with_context(context, rt_backend)
     }
 
-    fn init(
-        env_backends: Option<wgpu::Backends>,
-        backends: wgpu::Backends,
+    /// Initializes a [`RayQueryService`] on top of an existing shared [`GpuContext`].
+    pub fn with_context(
+        context: Arc<GpuContext>,
         rt_backend: RayTracingBackend,
     ) -> Result<Self, GpuError> {
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = crate::shared_wgpu_instance(backends);
-        let fallback_err = if env_backends == Some(wgpu::Backends::DX12) {
-            BackendKind::Dx12
-        } else {
-            BackendKind::Vulkan
-        };
-        let adapter =
-            select_rt_adapter(&instance, env_backends, backends).ok_or(GpuError::NoAdapter(fallback_err))?;
-        let info = adapter.get_info();
-        let backend = backend_from_wgpu(info.backend).unwrap_or(fallback_err);
-        let adapter_features = adapter.features();
-        let supports_hw_rt = adapter_features.contains(HW_RT_FEATURES);
+        let backend = context.backend;
+        let info = context.adapter.get_info();
+        let supports_hw_rt = context.features.contains(HW_RT_FEATURES)
+            && !context.is_software_fallback();
 
         let active_rt_backend = match rt_backend {
             RayTracingBackend::Auto => {
@@ -367,22 +292,8 @@ impl RayQueryService {
             RayTracingBackend::ComputeBvh => RayTracingBackend::ComputeBvh,
         };
 
-        let required_features = if active_rt_backend == RayTracingBackend::HardwareRayQuery {
-            HW_RT_FEATURES
-        } else {
-            wgpu::Features::empty()
-        };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("broadsword-ray-query-service"),
-                required_features,
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
+        let device = context.device.clone();
+        let queue = context.queue.clone();
 
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let (bgl, closest_pipeline, any_pipeline) = if active_rt_backend
@@ -502,6 +413,7 @@ impl RayQueryService {
         });
 
         Ok(Self {
+            context,
             adapter_name: info.name,
             backend,
             device_type: info.device_type,
@@ -517,6 +429,21 @@ impl RayQueryService {
                 accel: AccelState::None,
             }),
         })
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.context.backend_label()
     }
 
     #[must_use]

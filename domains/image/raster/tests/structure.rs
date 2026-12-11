@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXTERNAL_USE_ALLOW_LIST: &[&str] = &["bytemuck", "pollster", "wgpu"];
-const ALLOWED_MANIFEST_DEPS: &[&str] = &["bytemuck", "pollster", "wgpu"];
+const EXTERNAL_USE_ALLOW_LIST: &[&str] = &["bytemuck", "gpu", "pollster", "wgpu"];
+const ALLOWED_MANIFEST_DEPS: &[&str] = &["bytemuck", "gpu", "pollster", "wgpu"];
 const MANIFEST: &str = include_str!("../Cargo.toml");
 
 // This is intentionally a restricted manifest grammar, not a partial TOML
@@ -40,7 +40,13 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             if !ALLOWED_MANIFEST_DEPS.contains(&dep) {
                 return Err(format!("entry outside allow-list in [dependencies]: {line}"));
             }
-            if val.contains("path") || val.contains("git") {
+            if dep == "gpu" {
+                if val.trim() != "{ path = \"../../../platform/gpu\" }" {
+                    return Err(format!(
+                        "gpu dependency must use canonical ADR 0005 path: {line}"
+                    ));
+                }
+            } else if val.contains("path") || val.contains("git") {
                 return Err(format!("path/git dependency forbidden: {line}"));
             }
             if !keys.insert(format!("dep:{dep}")) {

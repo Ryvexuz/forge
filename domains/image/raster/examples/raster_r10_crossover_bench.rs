@@ -254,6 +254,7 @@ impl Drop for PersistentPool {
 
 // Standalone wgpu context to test specific backend / DX12 WARP adapter explicitly
 struct ExplicitWgpu {
+    _context: Arc<gpu::GpuContext>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     bgl: wgpu::BindGroupLayout,
@@ -277,28 +278,12 @@ fn bgl_entry(binding: u32, ty: wgpu::BufferBindingType, min_size: u64) -> wgpu::
 
 impl ExplicitWgpu {
     fn new_warp_dx12() -> Result<Self, String> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        }))
-        .ok_or_else(|| "no DX12 WARP adapter available".to_owned())?;
-        let info = adapter.get_info();
-        let limits = adapter.limits();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("raster-warp"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| format!("WARP request_device failed: {e}"))?;
+        let context = Arc::new(
+            gpu::GpuContext::new_software_fallback(Some(gpu::BackendKind::Dx12))
+                .map_err(|e| format!("WARP GpuContext failed: {e}"))?,
+        );
+        let device = context.device.clone();
+        let queue = context.queue.clone();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("warp-wgsl"),
@@ -330,13 +315,16 @@ impl ExplicitWgpu {
             compilation_options: Default::default(),
             cache: None,
         });
+        let name = context.backend_label();
+        let is_software_warp = context.is_software_fallback();
         Ok(Self {
+            _context: context,
             device,
             queue,
             bgl,
             pipeline,
-            name: format!("{:?} ({}, {:?})", info.backend, info.name, info.device_type),
-            is_software_warp: info.device_type == wgpu::DeviceType::Cpu,
+            name,
+            is_software_warp,
         })
     }
 

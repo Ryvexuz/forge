@@ -246,10 +246,20 @@ impl DesktopStudioApp {
 
         let gi_grid = build_terrain_gi_grid(&mutable_grid.dag);
 
-        let mut gpu_vis = GpuVisBufferRenderer::new().ok();
+        let shared_gpu_ctx = gpu::shared_context().ok();
+        let mut gpu_vis = shared_gpu_ctx
+            .as_ref()
+            .and_then(|ctx| GpuVisBufferRenderer::with_context(ctx.clone()).ok());
         let gpu_backend_label = if let Some(ref mut vis) = gpu_vis {
             vis.upload_scene(&mutable_grid.dag, Some(&gi_grid));
-            vis.adapter_backend().as_str().to_ascii_uppercase()
+            if vis.is_software_fallback() {
+                format!(
+                    "{} [software-emulation]",
+                    vis.adapter_backend().as_str().to_ascii_uppercase()
+                )
+            } else {
+                vis.adapter_backend().as_str().to_ascii_uppercase()
+            }
         } else {
             "NONE".to_string()
         };

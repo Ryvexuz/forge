@@ -217,5 +217,15 @@ fn nedo_soft_body_unseen_topologies_annulus_and_cylinder() {
         let r = sb_cyl.step_frame().unwrap();
         assert!(r.final_energy.is_finite());
         assert_eq!(r.max_penetration, 0.0);
+        assert_eq!(r.is_software_fallback, sb_cyl.is_software_fallback());
+        assert_eq!(r.backend_label, sb_cyl.backend_label());
+        assert!(!r.backend_label.is_empty());
+        if r.is_software_fallback {
+            assert!(
+                r.backend_label.contains("software-emulation"),
+                "software fallback must be explicitly labeled: {}",
+                r.backend_label
+            );
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! Skin/Eye/Hair/Cloth Materials, HDRI 2D-CDF Importance Sampling, AOVs, & OCIO 3D-LUT Pipeline.
 
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Zeroable, cast_slice};
@@ -23,12 +24,14 @@ pub use crate::rt_types::{
     RtScene, RtToneMapMode, TRI_FLAG_DOUBLE_SIDED, white_balance_rgb,
 };
 
-use crate::ray_query::{HW_RT_FEATURES, map_read, select_rt_adapter};
+use crate::ray_query::{HW_RT_FEATURES, map_read};
 use crate::rt_types::{
     EPS_HIT, INV_PI, PI, RtUniforms, T_MAX_INF, add3, cross3, dot3, len3, lerp3, mul3_c, mul3_s,
     normalize3, reflect3, refract3, sub3,
 };
-use crate::{BackendKind, GpuError, WGPU_INIT_LOCK, backend_from_wgpu};
+use crate::{
+    BackendKind, GpuContext, GpuContextOptions, GpuError, WGPU_INIT_LOCK, shared_context_with,
+};
 
 /// Embedded WGSL compute BVH2 path-tracing shader source.
 pub const COMPUTE_RT_WGSL: &str = include_str!("../shaders/compute_rt.wgsl");
@@ -116,6 +119,7 @@ struct RtState {
 /// Persistent GPU path-tracer supporting both `HardwareRayQuery` (`VK_KHR_ray_query`)
 /// and portable `ComputeBvh` fallback across Vulkan & DX12.
 pub struct GpuPathTracer {
+    context: Arc<GpuContext>,
     adapter_name: String,
     backend: BackendKind,
     device_type: wgpu::DeviceType,
@@ -176,19 +180,17 @@ impl GpuPathTracer {
 
     /// Initializes a `GpuPathTracer` pinned to a specific [`BackendKind`].
     pub fn with_backend(backend: BackendKind) -> Result<Self, GpuError> {
-        Self::init_with_backends(
-            Some(backend.to_wgpu()),
-            backend.to_wgpu(),
-            RayTracingBackend::Auto,
-        )
+        Self::with_backend_and_rt(backend, RayTracingBackend::Auto)
     }
 
     /// Initializes a `GpuPathTracer` requesting a specific [`RayTracingBackend`].
     pub fn with_rt_backend(rt_backend: RayTracingBackend) -> Result<Self, GpuError> {
-        let env_backends = wgpu::Backends::from_env();
-        let backends =
-            env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        Self::init_with_backends(env_backends, backends, rt_backend)
+        let context = shared_context_with(GpuContextOptions {
+            preferred_backend: None,
+            required_features: wgpu::Features::empty(),
+            require_hardware: rt_backend == RayTracingBackend::HardwareRayQuery,
+        })?;
+        Self::with_context(context, rt_backend)
     }
 
     /// Initializes a `GpuPathTracer` pinned to both [`BackendKind`] and [`RayTracingBackend`].
@@ -196,28 +198,23 @@ impl GpuPathTracer {
         backend: BackendKind,
         rt_backend: RayTracingBackend,
     ) -> Result<Self, GpuError> {
-        Self::init_with_backends(Some(backend.to_wgpu()), backend.to_wgpu(), rt_backend)
+        let context = shared_context_with(GpuContextOptions {
+            preferred_backend: Some(backend),
+            required_features: wgpu::Features::empty(),
+            require_hardware: rt_backend == RayTracingBackend::HardwareRayQuery,
+        })?;
+        Self::with_context(context, rt_backend)
     }
 
-    fn init_with_backends(
-        env_backends: Option<wgpu::Backends>,
-        backends: wgpu::Backends,
+    /// Initializes a `GpuPathTracer` on top of an existing shared [`GpuContext`].
+    pub fn with_context(
+        context: Arc<GpuContext>,
         rt_backend: RayTracingBackend,
     ) -> Result<Self, GpuError> {
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = crate::shared_wgpu_instance(backends);
-        let fallback_err = if env_backends == Some(wgpu::Backends::DX12) {
-            BackendKind::Dx12
-        } else {
-            BackendKind::Vulkan
-        };
-        let adapter =
-            select_rt_adapter(&instance, env_backends, backends).ok_or(GpuError::NoAdapter(fallback_err))?;
-        let info = adapter.get_info();
-        let backend = backend_from_wgpu(info.backend).unwrap_or(fallback_err);
-        let adapter_features = adapter.features();
-        let supports_hw_rt = adapter_features.contains(HW_RT_FEATURES)
-            && info.device_type != wgpu::DeviceType::Cpu;
+        let backend = context.backend;
+        let info = context.adapter.get_info();
+        let supports_hw_rt = context.features.contains(HW_RT_FEATURES)
+            && !context.is_software_fallback();
 
         let active_rt_backend = match rt_backend {
             RayTracingBackend::Auto => {
@@ -240,22 +237,8 @@ impl GpuPathTracer {
         };
 
         let request_hw = supports_hw_rt && rt_backend != RayTracingBackend::ComputeBvh;
-        let required_features = if request_hw {
-            HW_RT_FEATURES
-        } else {
-            wgpu::Features::empty()
-        };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("broadsword-gpu-compute-rt"),
-                required_features,
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
+        let device = context.device.clone();
+        let queue = context.queue.clone();
 
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let bvh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -355,6 +338,7 @@ impl GpuPathTracer {
         let packed_tables = pack_tables(&device, None, &lut, None);
 
         Ok(Self {
+            context,
             adapter_name: info.name,
             backend,
             device_type: info.device_type,
@@ -379,6 +363,21 @@ impl GpuPathTracer {
                 targets: None,
             }),
         })
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.context.backend_label()
     }
 
     #[must_use]

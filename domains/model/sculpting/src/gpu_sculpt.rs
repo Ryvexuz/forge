@@ -1,8 +1,10 @@
 //! Hardware `wgpu` persistent-buffer renderer for 5M+ polygon interactive sculpting.
 
 use std::fmt;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
+use gpu::{GpuContext, GpuError, shared_context};
 
 use crate::dyntopo::DyntopoChunkEdit;
 use crate::mesh::SculptMesh;
@@ -22,7 +24,7 @@ impl fmt::Display for GpuSculptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoAdapter => write!(f, "no hardware wgpu adapter available"),
-            Self::RequestDevice(m) => write!(f, "wgpu request_device failed: {m}"),
+            Self::RequestDevice(m) => write!(f, "GPU device request failed: {m}"),
             Self::CapacityExceeded(k) => write!(f, "GPU buffer capacity exceeded `{k}`"),
             Self::BufferMap(m) => write!(f, "GPU buffer map failed: {m}"),
         }
@@ -133,6 +135,7 @@ impl CameraUniforms {
 
 /// Persistent GPU buffers + `wgpu` offscreen render pipeline for interactive 5M+ polygon sculpting.
 pub struct GpuSculptRenderer {
+    context: Arc<GpuContext>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     backend_tag: String,
@@ -155,56 +158,41 @@ pub struct GpuSculptRenderer {
 }
 
 impl GpuSculptRenderer {
-    /// Connects to a hardware GPU adapter and uploads the initial mesh into persistent vertex/index buffers.
+    /// Connects via the shared [`GpuContext`] and uploads the initial mesh into persistent vertex/index buffers.
     pub fn new(
         mesh: &SculptMesh,
         extra_verts: usize,
         extra_tris: usize,
     ) -> Result<Self, GpuSculptError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        })
-        .ok_or(GpuSculptError::NoAdapter)?;
+        let context = shared_context().map_err(|e| match e {
+            GpuError::NoAdapter(_) => GpuSculptError::NoAdapter,
+            other => GpuSculptError::RequestDevice(other.to_string()),
+        })?;
+        Self::with_context(context, mesh, extra_verts, extra_tris)
+    }
 
-        let info = adapter.get_info();
-        let limits = adapter.limits();
-        let backend_str = match info.backend {
-            wgpu::Backend::Vulkan => "Vulkan",
-            wgpu::Backend::Dx12 => "Dx12",
-            wgpu::Backend::Gl => "Gl",
-            wgpu::Backend::Metal => "Metal",
-            other => {
-                let _ = other;
-                "Other"
-            }
+    /// Initializes a [`GpuSculptRenderer`] on top of an existing shared [`GpuContext`].
+    pub fn with_context(
+        context: Arc<GpuContext>,
+        mesh: &SculptMesh,
+        extra_verts: usize,
+        extra_tris: usize,
+    ) -> Result<Self, GpuSculptError> {
+        let limits = &context.limits;
+        let backend_str = format!("{}", context.backend);
+        let sanitized_name = context.adapter_info.name.replace(' ', "_");
+        let backend_tag = if context.is_software_fallback() {
+            format!("{backend_str}:{sanitized_name}[software-emulation]")
+        } else {
+            format!("{backend_str}:{sanitized_name}")
         };
-        let sanitized_name = info.name.replace(' ', "_");
-        let backend_tag = format!("{backend_str}:{sanitized_name}");
-        let adapter_desc = format!("{:?} ({}, {:?})", info.backend, info.name, info.device_type);
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("sculpt-gpu-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits.clone(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| GpuSculptError::RequestDevice(e.to_string()))?;
+        let adapter_desc = format!(
+            "{} ({})",
+            context.backend_label(),
+            context.adapter_info.device_type
+        );
+        let device = context.device.clone();
+        let queue = context.queue.clone();
 
         let vert_capacity = mesh.positions.len() + extra_verts;
         let tri_capacity = mesh.triangles.len() + extra_tris;
@@ -389,6 +377,7 @@ impl GpuSculptRenderer {
         });
 
         Ok(Self {
+            context,
             device,
             queue,
             backend_tag,
@@ -409,6 +398,21 @@ impl GpuSculptRenderer {
             active_index_count: (mesh.triangles.len() * 3) as u32,
             size,
         })
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.context.backend_label()
     }
 
     #[must_use]

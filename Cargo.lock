@@ -25,6 +25,7 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "bytemuck",
+ "gpu",
  "pollster",
  "wgpu",
 ]
@@ -2513,6 +2514,7 @@ name = "raster"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "gpu",
  "pollster",
  "wgpu",
 ]
@@ -2637,6 +2639,7 @@ dependencies = [
  "bytemuck",
  "foundation",
  "gltf",
+ "gpu",
  "image",
  "pollster",
  "wgpu",
@@ -2838,6 +2841,7 @@ name = "sculpt"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "gpu",
  "pollster",
  "wgpu",
 ]
@@ -3593,6 +3597,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "foundation",
+ "gpu",
  "mediaio",
  "pollster",
  "wgpu",

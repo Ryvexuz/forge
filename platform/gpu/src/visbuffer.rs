@@ -2,7 +2,7 @@
 //! Voxel Bricks, AG-7 zero-readback two-pass HZB + GPU DAG cut, and AG-8 instanced scenes.
 
 use std::num::NonZeroU64;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use adaptive_geom::{
     CameraView, Cluster, ClusterDag, CutConfig, CutSelection, DagScene, VoxelBrickLod, VoxelGiGrid,
@@ -10,8 +10,8 @@ use adaptive_geom::{
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    BackendKind, CULL_HIZ_WGSL, DAG_COMPACT_WGSL, GpuError, VISBUFFER_WGSL, WGPU_INIT_LOCK,
-    backend_from_wgpu,
+    BackendKind, CULL_HIZ_WGSL, DAG_COMPACT_WGSL, GpuContext, GpuError, VISBUFFER_WGSL,
+    WGPU_INIT_LOCK, shared_context,
 };
 
 const MAX_ACTIVE_TRIS: usize = 262_143;
@@ -305,8 +305,7 @@ struct VisState {
 
 /// GPU Compute Visibility Buffer renderer for `adaptive-geom` Cluster DAGs & Voxel Bricks.
 pub struct GpuVisBufferRenderer {
-    adapter_name: String,
-    adapter_backend: BackendKind,
+    ctx: Arc<GpuContext>,
     state: Option<VisState>,
     partial_upload_count: u64,
     last_partial_upload_bytes: usize,
@@ -350,118 +349,16 @@ fn create_compute_pipeline(
     })
 }
 
-fn pick_visbuffer_adapter(
-    instance: &wgpu::Instance,
-    env_backends: Option<wgpu::Backends>,
-    backends: wgpu::Backends,
-) -> Option<wgpu::Adapter> {
-    let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    if let Some(ref needle) = env_adapter_name {
-        if let Some(matched) = instance
-            .enumerate_adapters(backends)
-            .into_iter()
-            .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-        {
-            return Some(matched);
-        }
-        if let Some(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        })) {
-            if a.get_info().name.to_ascii_lowercase().contains(needle) {
-                return Some(a);
-            }
-        }
-    }
-
-    if env_backends.is_some() {
-        let best = instance
-            .enumerate_adapters(backends)
-            .into_iter()
-            .max_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 4_u8,
-                wgpu::DeviceType::IntegratedGpu => 3_u8,
-                wgpu::DeviceType::VirtualGpu => 2_u8,
-                wgpu::DeviceType::Other => 1_u8,
-                wgpu::DeviceType::Cpu => 0_u8,
-            });
-        if best.is_some() {
-            return best;
-        }
-    } else {
-        // Default: prefer discrete/integrated Vulkan GPU first, then any hardware adapter, then WARP.
-        let vk_hw = instance
-            .enumerate_adapters(wgpu::Backends::VULKAN)
-            .into_iter()
-            .filter(|a| {
-                matches!(
-                    a.get_info().device_type,
-                    wgpu::DeviceType::DiscreteGpu
-                        | wgpu::DeviceType::IntegratedGpu
-                        | wgpu::DeviceType::VirtualGpu
-                )
-            })
-            .max_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 3_u8,
-                wgpu::DeviceType::IntegratedGpu => 2_u8,
-                _ => 1_u8,
-            });
-        if vk_hw.is_some() {
-            return vk_hw;
-        }
-    }
-
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .or_else(|| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: true,
-        }))
-    })
-}
-
 impl GpuVisBufferRenderer {
-    /// Initializes a `wgpu` device (honoring `WGPU_BACKEND` / `WGPU_ADAPTER_NAME`, defaulting to
-    /// hardware Vulkan/DX12 or WARP fallback) and compiles all Visibility Buffer compute pipelines.
+    /// Initializes a `GpuVisBufferRenderer` using the process-wide shared [`GpuContext`].
     pub fn new() -> Result<Self, GpuError> {
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::with_context(shared_context()?)
+    }
 
-        let env_backends = wgpu::Backends::from_env();
-        let backends =
-            env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        let instance = crate::shared_wgpu_instance(backends);
-
-        let fallback_err_kind = if env_backends == Some(wgpu::Backends::DX12) {
-            BackendKind::Dx12
-        } else {
-            BackendKind::Vulkan
-        };
-        let adapter = pick_visbuffer_adapter(&instance, env_backends, backends)
-            .ok_or(GpuError::NoAdapter(fallback_err_kind))?;
-        let info = adapter.get_info();
-        let adapter_backend = backend_from_wgpu(info.backend).unwrap_or(fallback_err_kind);
-        let limits = adapter.limits();
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("broadsword-gpu-visbuffer"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
+    /// Initializes a `GpuVisBufferRenderer` on an existing shared [`GpuContext`].
+    pub fn with_context(ctx: Arc<GpuContext>) -> Result<Self, GpuError> {
+        let device = ctx.device.clone();
+        let queue = ctx.queue.clone();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("visbuffer.wgsl"),
@@ -965,8 +862,7 @@ impl GpuVisBufferRenderer {
         };
 
         Ok(Self {
-            adapter_name: info.name,
-            adapter_backend,
+            ctx,
             state: Some(VisState {
                 device,
                 queue,
@@ -1031,16 +927,34 @@ impl GpuVisBufferRenderer {
         })
     }
 
+    /// Returns the shared [`GpuContext`].
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.ctx
+    }
+
     /// Returns the active GPU adapter name.
     #[must_use]
     pub fn adapter_name(&self) -> &str {
-        &self.adapter_name
+        &self.ctx.adapter_info.name
     }
 
     /// Returns the active `wgpu` backend (`Vulkan`, `Dx12`, or `Gl`).
     #[must_use]
-    pub const fn adapter_backend(&self) -> BackendKind {
-        self.adapter_backend
+    pub fn adapter_backend(&self) -> BackendKind {
+        self.ctx.backend
+    }
+
+    /// Returns `true` when running on a software-emulated adapter (e.g. DX12 WARP).
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.ctx.is_software_fallback()
+    }
+
+    /// Returns an explicit backend label naming software emulation when applicable.
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.ctx.backend_label()
     }
 
     /// Returns the number of partial cluster buffer update calls performed.

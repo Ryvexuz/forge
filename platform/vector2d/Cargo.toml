@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 foundation = { path = "../../core/foundation" }
+gpu = { path = "../gpu" }
 mediaio = { path = "../mediaio" }
 pollster = "0.4"
 wgpu = "24"

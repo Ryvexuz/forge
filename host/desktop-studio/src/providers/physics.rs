@@ -376,6 +376,8 @@ impl CapabilityProvider for NedoSoftBodyProvider {
         out.metrics
             .insert("final_grad_rms".into(), f64::from(report.final_grad_rms));
         out.details.insert("tier_label".into(), report.tier_label);
+        out.is_software_fallback = report.is_software_fallback;
+        out.backend_label = report.backend_label;
         Ok(out)
     }
 }

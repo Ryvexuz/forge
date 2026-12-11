@@ -4,6 +4,7 @@ use std::path::Path;
 const ALLOWED_REGISTRY_DEPS: &[&str] = &["bytemuck", "pollster", "wgpu"];
 const ALLOWED_WORKSPACE_DEPS: &[(&str, &str)] = &[
     ("foundation", "../../core/foundation"),
+    ("gpu", "../gpu"),
     ("mediaio", "../mediaio"),
 ];
 

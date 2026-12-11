@@ -6,13 +6,11 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use adaptive_geom::{CameraView, ClusterDag, CutConfig, CutSelection, DagScene, VoxelGiGrid};
 use bytemuck::{Pod, Zeroable};
-
-/// Serializes `wgpu` instance/adapter/device initialization across parallel test threads.
-pub static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+use gpu::{GpuContext, GpuError, shared_context};
 
 const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
 const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
@@ -76,7 +74,7 @@ impl fmt::Display for VisError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoAdapter => write!(f, "no compatible wgpu adapter found"),
-            Self::DeviceRequest(e) => write!(f, "wgpu request_device failed: {e}"),
+            Self::DeviceRequest(e) => write!(f, "GPU device request failed: {e}"),
             Self::NoSceneUploaded => write!(f, "render called before upload_scene"),
             Self::InvalidDimensions { width, height } => {
                 write!(f, "invalid render dimensions {width}x{height}")
@@ -263,6 +261,7 @@ struct UploadedScene {
 
 /// GPU Compute Visibility Buffer renderer for `adaptive-geom` Cluster DAGs & Voxel Bricks.
 pub struct AdaptiveVisRenderer {
+    context: Arc<GpuContext>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
@@ -387,68 +386,20 @@ fn create_compute_pipeline(
 }
 
 impl AdaptiveVisRenderer {
-    /// Initializes a `wgpu` device (hardware Vulkan/DX12 preferred, WARP/fallback if unavailable)
-    /// and compiles all Visibility Buffer compute pipelines.
+    /// Initializes a `wgpu` device via the shared [`GpuContext`] and compiles all Visibility Buffer compute pipelines.
     pub fn new() -> Result<Self, VisError> {
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let context = shared_context().map_err(|e| match e {
+            GpuError::NoAdapter(_) => VisError::NoAdapter,
+            other => VisError::DeviceRequest(other.to_string()),
+        })?;
+        Self::with_context(context)
+    }
 
-        let backends = wgpu::Backends::from_env()
-            .unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..Default::default()
-        });
-
-        let desired_name = std::env::var("WGPU_ADAPTER_NAME")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-
-        let adapter = if let Some(ref needle) = desired_name {
-            instance
-                .enumerate_adapters(backends)
-                .into_iter()
-                .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-                .or_else(|| {
-                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::HighPerformance,
-                        compatible_surface: None,
-                        force_fallback_adapter: true,
-                    }))
-                    .filter(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-                })
-        } else {
-            None
-        }
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            }))
-        })
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        })
-        .ok_or(VisError::NoAdapter)?;
-
-        let info = adapter.get_info();
-        let limits = adapter.limits();
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("adaptive-visbuffer-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| VisError::DeviceRequest(e.to_string()))?;
+    /// Initializes an [`AdaptiveVisRenderer`] on top of an existing shared [`GpuContext`].
+    pub fn with_context(context: Arc<GpuContext>) -> Result<Self, VisError> {
+        let info = context.adapter.get_info();
+        let device = context.device.clone();
+        let queue = context.queue.clone();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("visbuffer-wgsl"),
@@ -955,6 +906,7 @@ impl AdaptiveVisRenderer {
         let bg_output = make_output_bg(&device, &bgl_output, &out_pixels_buf, &dummy_gi_buf);
 
         Ok(Self {
+            context,
             device,
             queue,
             adapter_name: info.name,
@@ -1046,6 +998,21 @@ impl AdaptiveVisRenderer {
     /// Returns the active `wgpu` backend (e.g., `Vulkan`, `Dx12`).
     pub fn adapter_backend(&self) -> wgpu::Backend {
         self.adapter_backend
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.context.backend_label()
     }
 
     /// Uploads a `ClusterDag` (clusters, quantized vertices, triangles, 4x4x4 voxel bricks)

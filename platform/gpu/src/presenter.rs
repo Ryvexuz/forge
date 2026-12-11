@@ -1,17 +1,18 @@
 //! Direct `wgpu::Surface<'static>` swapchain presenter for RGBA8 studio framebuffers.
 
 use std::num::NonZeroIsize;
+use std::sync::Arc;
 
-use crate::{BackendKind, GpuError, SURFACE_BLIT_WGSL, WGPU_INIT_LOCK, backend_from_wgpu};
+use crate::{
+    AdapterSummary, BackendKind, GpuContext, GpuContextOptions, GpuError, SURFACE_BLIT_WGSL,
+    shared_context,
+};
 
 /// Swapchain presenter blitting CPU/GPU `RGBA8` framebuffers to a native window surface
 /// via a WGSL fullscreen textured-triangle render pipeline (`surface_blit.wgsl`).
 pub struct SurfacePresenter {
-    backend: BackendKind,
-    adapter_name: String,
+    ctx: Arc<GpuContext>,
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
@@ -26,7 +27,8 @@ pub struct SurfacePresenter {
 }
 
 impl SurfacePresenter {
-    /// Creates a `wgpu::Surface<'static>` swapchain presenter bound to a Win32 `HWND` / `HINSTANCE`.
+    /// Creates a `wgpu::Surface<'static>` swapchain presenter bound to a Win32 `HWND` / `HINSTANCE`,
+    /// sharing the process-wide [`GpuContext`] when surface-compatible.
     ///
     /// # Safety / Validity
     /// `hwnd` must refer to a live Win32 window whose lifetime outlives this `SurfacePresenter`.
@@ -36,9 +38,31 @@ impl SurfacePresenter {
         width: u32,
         height: u32,
     ) -> Result<Self, GpuError> {
+        Self::from_win32_hwnd_inner(None, hwnd, hinstance, width, height)
+    }
+
+    /// Creates a `wgpu::Surface<'static>` swapchain presenter bound to a Win32 `HWND` / `HINSTANCE`
+    /// using an explicit shared [`GpuContext`].
+    pub fn from_win32_hwnd_with_context(
+        ctx: Arc<GpuContext>,
+        hwnd: isize,
+        hinstance: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
+        Self::from_win32_hwnd_inner(Some(ctx), hwnd, hinstance, width, height)
+    }
+
+    fn from_win32_hwnd_inner(
+        ctx: Option<Arc<GpuContext>>,
+        hwnd: isize,
+        hinstance: isize,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
         #[cfg(not(windows))]
         {
-            let _ = (hwnd, hinstance, width, height);
+            let _ = (ctx, hwnd, hinstance, width, height);
             return Err(GpuError::InvalidInput(
                 "Win32 SurfacePresenter requires Windows".to_owned(),
             ));
@@ -53,9 +77,48 @@ impl SurfacePresenter {
             let raw_window = wgpu::rwh::RawWindowHandle::Win32(handle);
             let raw_display =
                 wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new());
-            // SAFETY: Caller passes a live Win32 HWND that outlives the returned SurfacePresenter.
-            unsafe { Self::from_raw_handles(raw_display, raw_window, width, height) }
+            match ctx {
+                // SAFETY: Caller passes a live Win32 HWND that outlives the returned SurfacePresenter.
+                Some(c) => unsafe {
+                    Self::from_raw_handles_with_context(c, raw_display, raw_window, width, height)
+                },
+                // SAFETY: Caller passes a live Win32 HWND that outlives the returned SurfacePresenter.
+                None => unsafe { Self::from_raw_handles(raw_display, raw_window, width, height) },
+            }
         }
+    }
+
+    /// Creates a `SurfacePresenter` from raw `raw-window-handle` (`wgpu::rwh`) display and window handles
+    /// using an explicit shared [`GpuContext`].
+    ///
+    /// # Safety
+    /// Both `raw_display_handle` and `raw_window_handle` must remain valid for the lifetime of the presenter.
+    pub unsafe fn from_raw_handles_with_context(
+        ctx: Arc<GpuContext>,
+        raw_display_handle: wgpu::rwh::RawDisplayHandle,
+        raw_window_handle: wgpu::rwh::RawWindowHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidInput(format!(
+                "surface dimensions must be > 0 (got {width}x{height})"
+            )));
+        }
+        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle,
+            raw_window_handle,
+        };
+        // SAFETY: caller upholds handle validity.
+        let surface = unsafe { ctx.instance.create_surface_unsafe(target) }
+            .map_err(|e| GpuError::RequestDevice(format!("create_surface failed: {e}")))?;
+        if !ctx.adapter.is_surface_supported(&surface) {
+            return Err(GpuError::InvalidInput(format!(
+                "adapter '{}' ({}) does not support presenting to this surface",
+                ctx.adapter_info.name, ctx.backend
+            )));
+        }
+        Self::finish_init(ctx, surface, width, height)
     }
 
     /// Creates a `SurfacePresenter` from raw `raw-window-handle` (`wgpu::rwh`) display and window handles.
@@ -74,30 +137,37 @@ impl SurfacePresenter {
             )));
         }
 
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let env_backends = wgpu::Backends::from_env();
-        let backends =
-            env_backends.unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL);
-        let instance = crate::shared_wgpu_instance(backends);
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle,
-            raw_window_handle,
+        if let Ok(ctx) = shared_context() {
+            let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle,
+                raw_window_handle,
+            };
+            // SAFETY: caller upholds handle validity.
+            if let Ok(surface) = unsafe { ctx.instance.create_surface_unsafe(target) } {
+                if ctx.adapter.is_surface_supported(&surface) {
+                    return Self::finish_init(ctx, surface, width, height);
+                }
+            }
+        }
+
+        // SAFETY: caller upholds handle validity.
+        let (ctx, surface) = unsafe {
+            GpuContext::new_with_surface(
+                GpuContextOptions::default(),
+                raw_display_handle,
+                raw_window_handle,
+            )?
         };
-        let surface = unsafe { instance.create_surface_unsafe(target) }
-            .map_err(|e| GpuError::RequestDevice(format!("create_surface failed: {e}")))?;
+        Self::finish_init(Arc::new(ctx), surface, width, height)
+    }
 
-        let fallback_err_kind = if env_backends == Some(wgpu::Backends::DX12) {
-            BackendKind::Dx12
-        } else {
-            BackendKind::Vulkan
-        };
-        let adapter = pick_surface_adapter(&instance, &surface, env_backends, backends)
-            .ok_or(GpuError::NoAdapter(fallback_err_kind))?;
-
-        let info = adapter.get_info();
-        let backend = backend_from_wgpu(info.backend).unwrap_or(fallback_err_kind);
-
-        let caps = surface.get_capabilities(&adapter);
+    fn finish_init(
+        ctx: Arc<GpuContext>,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, GpuError> {
+        let caps = surface.get_capabilities(&ctx.adapter);
         if caps.formats.is_empty() || caps.present_modes.is_empty() {
             return Err(GpuError::InvalidInput(
                 "surface reported no supported formats or present modes".to_owned(),
@@ -133,17 +203,7 @@ impl SurfacePresenter {
             .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
             .unwrap_or(caps.alpha_modes[0]);
 
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("broadsword-surface-presenter"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
-
+        let device = &ctx.device;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
@@ -154,7 +214,7 @@ impl SurfacePresenter {
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 1,
         };
-        surface.configure(&device, &config);
+        surface.configure(device, &config);
 
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -230,7 +290,7 @@ impl SurfacePresenter {
         });
 
         let (src_tex, src_view, bind_group) =
-            create_source_texture(&device, &bgl, &sampler, src_format, width, height);
+            create_source_texture(device, &bgl, &sampler, src_format, width, height);
 
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             return Err(GpuError::InvalidInput(format!(
@@ -239,11 +299,8 @@ impl SurfacePresenter {
         }
 
         Ok(Self {
-            backend,
-            adapter_name: info.name,
+            ctx,
             surface,
-            device,
-            queue,
             config,
             pipeline,
             bgl,
@@ -259,13 +316,33 @@ impl SurfacePresenter {
     }
 
     #[must_use]
-    pub const fn backend(&self) -> BackendKind {
-        self.backend
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.ctx
+    }
+
+    #[must_use]
+    pub fn backend(&self) -> BackendKind {
+        self.ctx.backend
     }
 
     #[must_use]
     pub fn adapter_name(&self) -> &str {
-        &self.adapter_name
+        &self.ctx.adapter_info.name
+    }
+
+    #[must_use]
+    pub fn adapter_info(&self) -> &AdapterSummary {
+        &self.ctx.adapter_info
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.ctx.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.ctx.backend_label()
     }
 
     #[must_use]
@@ -292,9 +369,9 @@ impl SurfacePresenter {
         self.height = height;
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        self.surface.configure(&self.ctx.device, &self.config);
         let (src_tex, src_view, bind_group) = create_source_texture(
-            &self.device,
+            &self.ctx.device,
             &self.bgl,
             &self.sampler,
             self.src_format,
@@ -338,7 +415,7 @@ impl SurfacePresenter {
             &self.upload_scratch
         };
 
-        self.queue.write_texture(
+        self.ctx.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.src_tex,
                 mip_level: 0,
@@ -361,7 +438,7 @@ impl SurfacePresenter {
         let frame = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&self.device, &self.config);
+                self.surface.configure(&self.ctx.device, &self.config);
                 self.surface
                     .get_current_texture()
                     .map_err(|e| GpuError::BufferMap(format!("surface acquire failed: {e}")))?
@@ -375,6 +452,7 @@ impl SurfacePresenter {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
+            .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("surface-blit-enc"),
@@ -398,7 +476,7 @@ impl SurfacePresenter {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        self.ctx.queue.submit(Some(encoder.finish()));
         frame.present();
         Ok(())
     }
@@ -442,89 +520,4 @@ fn create_source_texture(
         ],
     });
     (tex, view, bg)
-}
-
-fn pick_surface_adapter(
-    instance: &wgpu::Instance,
-    surface: &wgpu::Surface<'_>,
-    env_backends: Option<wgpu::Backends>,
-    backends: wgpu::Backends,
-) -> Option<wgpu::Adapter> {
-    let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    let adapters: Vec<wgpu::Adapter> = instance
-        .enumerate_adapters(backends)
-        .into_iter()
-        .filter(|a| a.is_surface_supported(surface))
-        .collect();
-
-    if let Some(ref needle) = env_adapter_name {
-        if let Some(found) = adapters
-            .iter()
-            .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-            .cloned()
-        {
-            return Some(found);
-        }
-        if let Some(fallback) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(surface),
-            force_fallback_adapter: true,
-        })) {
-            if fallback.get_info().name.to_ascii_lowercase().contains(needle) {
-                return Some(fallback);
-            }
-        }
-    }
-
-    if env_backends.is_some() {
-        let best = adapters
-            .iter()
-            .max_by_key(|a| match a.get_info().device_type {
-                wgpu::DeviceType::DiscreteGpu => 4_u8,
-                wgpu::DeviceType::IntegratedGpu => 3_u8,
-                wgpu::DeviceType::VirtualGpu => 2_u8,
-                wgpu::DeviceType::Other => 1_u8,
-                wgpu::DeviceType::Cpu => 0_u8,
-            })
-            .cloned();
-        if best.is_some() {
-            return best;
-        }
-    } else if let Some(vk_hw) = adapters
-        .iter()
-        .filter(|a| a.get_info().backend == wgpu::Backend::Vulkan)
-        .filter(|a| {
-            matches!(
-                a.get_info().device_type,
-                wgpu::DeviceType::DiscreteGpu
-                    | wgpu::DeviceType::IntegratedGpu
-                    | wgpu::DeviceType::VirtualGpu
-            )
-        })
-        .max_by_key(|a| match a.get_info().device_type {
-            wgpu::DeviceType::DiscreteGpu => 3_u8,
-            wgpu::DeviceType::IntegratedGpu => 2_u8,
-            _ => 1_u8,
-        })
-        .cloned()
-    {
-        return Some(vk_hw);
-    }
-
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: Some(surface),
-        force_fallback_adapter: false,
-    }))
-    .or_else(|| {
-        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(surface),
-            force_fallback_adapter: true,
-        }))
-    })
 }

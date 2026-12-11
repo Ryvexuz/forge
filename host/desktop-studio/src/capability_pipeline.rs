@@ -504,6 +504,8 @@ impl CapabilityPipeline {
             aovs_generated: aovs,
             output_sha256,
             byte_len,
+            is_software_fallback: false,
+            backend_label: "cpu:path-tracer::render_candidate".into(),
         }))
     }
 

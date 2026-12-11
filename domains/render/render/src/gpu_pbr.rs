@@ -9,14 +9,13 @@ use crate::pbr::{validate_pbr, AntiAlias, Coverage, PbrObject, PbrScene, RgbaTex
 use crate::post::HdrImage;
 use crate::raster::{LightSpace, RenderError};
 use bytemuck::{cast_slice, Pod, Zeroable};
+use gpu::{shared_context, GpuContext};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use wgpu::util::DeviceExt;
 
 const PBR_WGSL: &str = include_str!("../shaders/pbr.wgsl");
-
-static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -65,6 +64,7 @@ struct IblCache {
 /// Matches the camera conventions, Cook-Torrance GGX BRDF, split-sum IBL, Khronos PBR Neutral
 /// tonemapping, and linear-to-sRGB encoding of `Renderer::render_pbr`.
 pub struct GpuPbrRenderer {
+    context: Arc<GpuContext>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_summary: String,
@@ -86,48 +86,30 @@ pub struct GpuPbrRenderer {
 }
 
 impl GpuPbrRenderer {
-    /// Initializes a `wgpu` device, preferring a hardware adapter and falling back to a software
-    /// adapter (e.g. WARP on headless CI) if none is found.
+    /// Initializes a `wgpu` device using the shared [`GpuContext`], preferring a hardware adapter
+    /// and falling back to a software adapter (e.g. WARP on headless CI) if none is found.
     pub fn new() -> Result<Self, RenderError> {
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL | wgpu::Backends::GL,
-            ..Default::default()
-        });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: true,
-            }))
-        })
-        .ok_or_else(|| RenderError::Unsupported("no wgpu adapter available".into()))?;
+        let context = shared_context()
+            .map_err(|e| RenderError::Unsupported(format!("gpu shared_context failed: {e}")))?;
+        Self::with_context(context)
+    }
 
-        let info = adapter.get_info();
-        let adapter_summary = format!("{} ({:?})", info.name, info.backend);
-        let limits = adapter.limits();
-        let rgba32f_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba32Float);
-        let hdr_format = if rgba32f_features.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+    /// Initializes a [`GpuPbrRenderer`] on top of an existing shared [`GpuContext`].
+    pub fn with_context(context: Arc<GpuContext>) -> Result<Self, RenderError> {
+        let adapter_summary = context.backend_label();
+        let rgba32f_features = context
+            .adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rgba32Float);
+        let hdr_format = if rgba32f_features
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        {
             wgpu::TextureFormat::Rgba32Float
         } else {
             wgpu::TextureFormat::Rgba16Float
         };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("render-gpu-pbr"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits,
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| RenderError::Unsupported(format!("wgpu request_device failed: {e}")))?;
+        let device = context.device.clone();
+        let queue = context.queue.clone();
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pbr-wgsl"),
@@ -271,6 +253,7 @@ impl GpuPbrRenderer {
         let dummy_shadow_view = dummy_shadow.create_view(&wgpu::TextureViewDescriptor::default());
 
         Ok(Self {
+            context,
             device,
             queue,
             adapter_summary,
@@ -290,6 +273,21 @@ impl GpuPbrRenderer {
             dummy_shadow_view,
             ibl_cache: Mutex::new(IblCache { env: None, lut: None }),
         })
+    }
+
+    #[must_use]
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.context
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.context.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.context.backend_label()
     }
 
     /// Human-readable description of the selected adapter and backend.

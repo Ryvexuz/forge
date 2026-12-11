@@ -2218,6 +2218,8 @@ pub struct CapabilityOutcome {
     pub metrics: BTreeMap<String, f64>,
     pub details: BTreeMap<String, String>,
     pub output_uri: Option<String>,
+    pub is_software_fallback: bool,
+    pub backend_label: String,
 }
 
 impl CapabilityOutcome {
@@ -2230,6 +2232,8 @@ impl CapabilityOutcome {
             metrics: BTreeMap::new(),
             details: BTreeMap::new(),
             output_uri: None,
+            is_software_fallback: false,
+            backend_label: contract.backend.provider.clone(),
         }
     }
 
@@ -2243,6 +2247,8 @@ impl CapabilityOutcome {
             metrics: self.metrics,
             details: self.details,
             output_uri: self.output_uri,
+            is_software_fallback: self.is_software_fallback,
+            backend_label: self.backend_label,
         }
     }
 }

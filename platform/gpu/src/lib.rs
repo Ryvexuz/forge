@@ -28,10 +28,28 @@ use std::fmt;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Once, Weak};
 
 pub(crate) static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) static WARP_EXEC_LOCK: Mutex<()> = Mutex::new(());
+static SHARED_CONTEXT_CACHE: Mutex<Vec<Weak<GpuContext>>> = Mutex::new(Vec::new());
+static VK_FILTER_INIT: Once = Once::new();
+
+pub(crate) fn ensure_vulkan_naga_spv_filter() {
+    VK_FILTER_INIT.call_once(|| {
+        if std::env::var_os("VK_LAYER_MESSAGE_ID_FILTER").is_none() {
+            // Naga 24.0.0's SPIR-V backend emits Relaxed memory order with UniformMemory/WorkgroupMemory
+            // semantics on atomics and ArrayStride decorations on workgroup arrays, which Vulkan SDK
+            // 1.4.363+ spirv-val rejects as VUID-StandaloneSpirv-MemorySemantics-10871 and
+            // VUID-StandaloneSpirv-None-10684. Mute only those two naga-24 SPIR-V IDs so all real
+            // Vulkan validation checks remain active.
+            std::env::set_var(
+                "VK_LAYER_MESSAGE_ID_FILTER",
+                "VUID-StandaloneSpirv-MemorySemantics-10871,VUID-StandaloneSpirv-None-10684",
+            );
+        }
+    });
+}
 
 #[cfg(windows)]
 fn read_windows_kits_root_from_registry() -> Vec<PathBuf> {
@@ -383,6 +401,32 @@ pub struct AdapterSummary {
     pub vendor: u32,
     pub device: u32,
     pub driver: String,
+    pub is_software_fallback: bool,
+}
+
+impl AdapterSummary {
+    /// Returns an explicit backend label that never disguises software emulation as hardware GPU.
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        if self.is_software_fallback {
+            format!("software-emulation:{}:{}", self.backend, self.name)
+        } else {
+            format!("gpu:{}:{}", self.backend, self.name)
+        }
+    }
+}
+
+/// Returns `true` when `(device_type, name)` identifies a CPU/software rasterizer
+/// (such as DX12 WARP / Microsoft Basic Render Driver, llvmpipe, or SwiftShader).
+#[must_use]
+pub fn is_software_adapter_info(device_type: wgpu::DeviceType, name: &str) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("microsoft basic render driver")
+        || lower.contains("llvmpipe")
+        || lower.contains("swiftshader")
 }
 
 /// Errors returned by backend discovery, device setup, or GPU execution.
@@ -390,6 +434,7 @@ pub struct AdapterSummary {
 pub enum GpuError {
     UnknownBackend(String),
     NoAdapter(BackendKind),
+    HardwareAdapterRequired { found: AdapterSummary },
     RequestDevice(String),
     BufferMap(String),
     InvalidInput(String),
@@ -400,6 +445,11 @@ impl fmt::Display for GpuError {
         match self {
             Self::UnknownBackend(s) => write!(f, "unknown backend: '{s}' (expected vulkan|dx12|gl)"),
             Self::NoAdapter(b) => write!(f, "no wgpu adapter available for backend {b}"),
+            Self::HardwareAdapterRequired { found } => write!(
+                f,
+                "hardware GPU adapter required, but only software fallback '{}' ({}) is available",
+                found.name, found.backend
+            ),
             Self::RequestDevice(msg) => write!(f, "request_device failed: {msg}"),
             Self::BufferMap(msg) => write!(f, "buffer map failed: {msg}"),
             Self::InvalidInput(msg) => write!(f, "invalid GPU input: {msg}"),
@@ -459,29 +509,447 @@ pub(crate) fn backend_from_wgpu(b: wgpu::Backend) -> Option<BackendKind> {
     }
 }
 
+pub(crate) fn default_desktop_backends() -> wgpu::Backends {
+    #[cfg(windows)]
+    {
+        // Exclude Backends::GL from default Windows discovery because probing WGL/OpenGL
+        // loads vendor OpenGL ICDs (e.g. atio6axx.dll) that can raise 0xC0000409 on process exit.
+        wgpu::Backends::VULKAN | wgpu::Backends::DX12
+    }
+    #[cfg(not(windows))]
+    {
+        wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL
+    }
+}
+
 pub(crate) fn shared_wgpu_instance(backends: wgpu::Backends) -> wgpu::Instance {
+    ensure_vulkan_naga_spv_filter();
     wgpu::Instance::new(&wgpu_instance_descriptor(backends))
 }
 
-/// Enumerates all available `wgpu` adapters across Vulkan, DX12, and GL.
+/// Options governing [`GpuContext`] creation and shared-context compatibility matching.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GpuContextOptions {
+    pub preferred_backend: Option<BackendKind>,
+    pub required_features: wgpu::Features,
+    pub require_hardware: bool,
+}
+
+/// Canonical single `wgpu` instance, adapter, device, and queue shared across Forge subsystems.
+pub struct GpuContext {
+    pub backend: BackendKind,
+    pub adapter_info: AdapterSummary,
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub features: wgpu::Features,
+    pub limits: wgpu::Limits,
+}
+
+impl Drop for GpuContext {
+    fn drop(&mut self) {
+        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.device.poll(wgpu::Maintain::Wait);
+    }
+}
+
+fn summarize_adapter(fallback_backend: BackendKind, info: &wgpu::AdapterInfo) -> AdapterSummary {
+    let backend = backend_from_wgpu(info.backend).unwrap_or(fallback_backend);
+    let is_software_fallback = is_software_adapter_info(info.device_type, &info.name);
+    AdapterSummary {
+        backend,
+        name: info.name.clone(),
+        device_type: format!("{:?}", info.device_type),
+        vendor: info.vendor,
+        device: info.device,
+        driver: info.driver.clone(),
+        is_software_fallback,
+    }
+}
+
+fn adapter_rank(info: &wgpu::AdapterInfo) -> u8 {
+    if is_software_adapter_info(info.device_type, &info.name) {
+        return 0;
+    }
+    match info.device_type {
+        wgpu::DeviceType::DiscreteGpu => 4,
+        wgpu::DeviceType::IntegratedGpu => 3,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 1,
+        wgpu::DeviceType::Cpu => 0,
+    }
+}
+
+fn select_adapter(
+    instance: &wgpu::Instance,
+    backends: wgpu::Backends,
+    explicit_backend_selection: bool,
+    surface: Option<&wgpu::Surface<'_>>,
+    fallback_backend: BackendKind,
+    require_hardware: bool,
+    force_software_fallback: bool,
+) -> Result<wgpu::Adapter, GpuError> {
+    if force_software_fallback {
+        let mut sw_candidates: Vec<wgpu::Adapter> = instance
+            .enumerate_adapters(backends)
+            .into_iter()
+            .filter(|a| {
+                let info = a.get_info();
+                is_software_adapter_info(info.device_type, &info.name)
+                    && surface.is_none_or(|s| a.is_surface_supported(s))
+            })
+            .collect();
+        if let Some(a) = sw_candidates.pop().or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: surface,
+                force_fallback_adapter: true,
+            }))
+        }) {
+            return Ok(a);
+        }
+        return Err(GpuError::NoAdapter(fallback_backend));
+    }
+    let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut adapters: Vec<wgpu::Adapter> = instance
+        .enumerate_adapters(backends)
+        .into_iter()
+        .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+        .collect();
+
+    if let Some(ref needle) = env_adapter_name {
+        if let Some(idx) = adapters
+            .iter()
+            .position(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
+        {
+            let chosen = adapters.swap_remove(idx);
+            let info = chosen.get_info();
+            if require_hardware && is_software_adapter_info(info.device_type, &info.name) {
+                return Err(GpuError::HardwareAdapterRequired {
+                    found: summarize_adapter(fallback_backend, &info),
+                });
+            }
+            return Ok(chosen);
+        }
+        if let Some(fallback) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface,
+            force_fallback_adapter: true,
+        })) {
+            let info = fallback.get_info();
+            if info.name.to_ascii_lowercase().contains(needle) {
+                if require_hardware && is_software_adapter_info(info.device_type, &info.name) {
+                    return Err(GpuError::HardwareAdapterRequired {
+                        found: summarize_adapter(fallback_backend, &info),
+                    });
+                }
+                return Ok(fallback);
+            }
+        }
+    }
+
+    // Prefer hardware adapters (Vulkan discrete/integrated first when backends weren't pinned).
+    if !explicit_backend_selection {
+        if let Some(vk_hw) = adapters
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                let info = a.get_info();
+                info.backend == wgpu::Backend::Vulkan
+                    && !is_software_adapter_info(info.device_type, &info.name)
+            })
+            .max_by_key(|(_, a)| adapter_rank(&a.get_info()))
+            .map(|(i, _)| i)
+        {
+            return Ok(adapters.swap_remove(vk_hw));
+        }
+    }
+
+    if let Some(hw_idx) = adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            let info = a.get_info();
+            !is_software_adapter_info(info.device_type, &info.name)
+        })
+        .max_by_key(|(_, a)| adapter_rank(&a.get_info()))
+        .map(|(i, _)| i)
+    {
+        return Ok(adapters.swap_remove(hw_idx));
+    }
+
+    if let Some(hw) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: surface,
+        force_fallback_adapter: false,
+    })) {
+        let info = hw.get_info();
+        if !is_software_adapter_info(info.device_type, &info.name) {
+            return Ok(hw);
+        }
+        if require_hardware {
+            return Err(GpuError::HardwareAdapterRequired {
+                found: summarize_adapter(fallback_backend, &info),
+            });
+        }
+        return Ok(hw);
+    }
+
+    // Only software fallback adapters remain.
+    let sw = adapters
+        .into_iter()
+        .next()
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: surface,
+                force_fallback_adapter: true,
+            }))
+        })
+        .ok_or(GpuError::NoAdapter(fallback_backend))?;
+
+    let info = sw.get_info();
+    if require_hardware && is_software_adapter_info(info.device_type, &info.name) {
+        return Err(GpuError::HardwareAdapterRequired {
+            found: summarize_adapter(fallback_backend, &info),
+        });
+    }
+    Ok(sw)
+}
+
+impl GpuContext {
+    /// Creates a new `GpuContext` honoring `options` and environment overrides (`WGPU_BACKEND`, `WGPU_ADAPTER_NAME`).
+    pub fn new(options: GpuContextOptions) -> Result<Self, GpuError> {
+        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::init_locked(options, None, false).map(|(ctx, _)| ctx)
+    }
+
+    /// Creates a dedicated software-fallback `GpuContext` (e.g. DX12 WARP) for diagnostic/crossover benchmarks.
+    pub fn new_software_fallback(preferred_backend: Option<BackendKind>) -> Result<Self, GpuError> {
+        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::init_locked(
+            GpuContextOptions {
+                preferred_backend,
+                required_features: wgpu::Features::empty(),
+                require_hardware: false,
+            },
+            None,
+            true,
+        )
+        .map(|(ctx, _)| ctx)
+    }
+
+    /// Creates a `GpuContext` compatible with a newly created `Surface<'static>` from raw window handles.
+    ///
+    /// # Safety
+    /// `raw_display_handle` and `raw_window_handle` must remain valid for the lifetime of the returned surface.
+    pub(crate) unsafe fn new_with_surface(
+        options: GpuContextOptions,
+        raw_display_handle: wgpu::rwh::RawDisplayHandle,
+        raw_window_handle: wgpu::rwh::RawWindowHandle,
+    ) -> Result<(Self, wgpu::Surface<'static>), GpuError> {
+        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ctx, surf) = Self::init_locked(
+            options,
+            Some(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle,
+                raw_window_handle,
+            }),
+            false,
+        )?;
+        Ok((ctx, surf.expect("surface requested")))
+    }
+
+    fn init_locked(
+        options: GpuContextOptions,
+        surface_target: Option<wgpu::SurfaceTargetUnsafe>,
+        force_software_fallback: bool,
+    ) -> Result<(Self, Option<wgpu::Surface<'static>>), GpuError> {
+        let env_backends = wgpu::Backends::from_env();
+        let (backends, explicit_backend_selection, fallback_backend) =
+            if let Some(pref) = options.preferred_backend {
+                (pref.to_wgpu(), true, pref)
+            } else if let Some(env_b) = env_backends {
+                let fb = if env_b == wgpu::Backends::DX12 {
+                    BackendKind::Dx12
+                } else if env_b == wgpu::Backends::GL {
+                    BackendKind::Gl
+                } else {
+                    BackendKind::Vulkan
+                };
+                (env_b, true, fb)
+            } else {
+                (default_desktop_backends(), false, BackendKind::Vulkan)
+            };
+
+        let instance = shared_wgpu_instance(backends);
+        let surface = match surface_target {
+            Some(target) => {
+                // SAFETY: caller upholds SurfaceTargetUnsafe validity.
+                let surf = unsafe { instance.create_surface_unsafe(target) }
+                    .map_err(|e| GpuError::RequestDevice(format!("create_surface failed: {e}")))?;
+                Some(surf)
+            }
+            None => None,
+        };
+
+        let adapter = select_adapter(
+            &instance,
+            backends,
+            explicit_backend_selection,
+            surface.as_ref(),
+            fallback_backend,
+            options.require_hardware,
+            force_software_fallback,
+        )?;
+
+        let raw_info = adapter.get_info();
+        let adapter_info = summarize_adapter(fallback_backend, &raw_info);
+        let avail = adapter.features();
+        if !avail.contains(options.required_features) {
+            return Err(GpuError::RequestDevice(format!(
+                "adapter '{}' ({}) lacks required features {:?}",
+                adapter_info.name, adapter_info.backend, options.required_features
+            )));
+        }
+
+        let mut features = options.required_features;
+        if !adapter_info.is_software_fallback {
+            if avail.contains(wgpu::Features::SUBGROUP) {
+                features |= wgpu::Features::SUBGROUP;
+            }
+            if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
+                features |= wgpu::Features::TIMESTAMP_QUERY;
+            }
+            let hw_rt = wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
+                | wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+            if avail.contains(hw_rt) {
+                features |= hw_rt;
+            }
+        } else if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
+            features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+
+        let limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("broadsword-forge-gpu-context"),
+                required_features: features,
+                required_limits: limits.clone(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
+
+        let ctx = Self {
+            backend: adapter_info.backend,
+            adapter_info,
+            instance,
+            adapter,
+            device,
+            queue,
+            features,
+            limits,
+        };
+        Ok((ctx, surface))
+    }
+
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.adapter_info.is_software_fallback
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.adapter_info.backend_label()
+    }
+}
+
+fn context_matches_options(ctx: &GpuContext, options: &GpuContextOptions) -> bool {
+    if let Some(pref) = options.preferred_backend {
+        if ctx.backend != pref {
+            return false;
+        }
+    } else if let Some(env_b) = wgpu::Backends::from_env() {
+        if !env_b.contains(ctx.backend.to_wgpu()) {
+            return false;
+        }
+    }
+    if options.preferred_backend.is_none() {
+        if let Ok(needle) = std::env::var("WGPU_ADAPTER_NAME") {
+            let needle = needle.trim().to_ascii_lowercase();
+            if !needle.is_empty() && !ctx.adapter_info.name.to_ascii_lowercase().contains(&needle) {
+                return false;
+            }
+        }
+    }
+    if !ctx.features.contains(options.required_features) {
+        return false;
+    }
+    if options.require_hardware && ctx.adapter_info.is_software_fallback {
+        return false;
+    }
+    true
+}
+
+/// Returns the shared process-wide [`GpuContext`] with default options, creating it if needed.
+///
+/// Uses weak caching so all live Forge subsystems share a single `wgpu::Device` while allowing
+/// clean deterministic teardown before process exit once all owners drop their `Arc<GpuContext>`.
+pub fn shared_context() -> Result<Arc<GpuContext>, GpuError> {
+    shared_context_with(GpuContextOptions::default())
+}
+
+/// Returns a shared [`GpuContext`] compatible with `options`, creating one if none is active.
+pub fn shared_context_with(options: GpuContextOptions) -> Result<Arc<GpuContext>, GpuError> {
+    {
+        let mut cache = SHARED_CONTEXT_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|w| w.strong_count() > 0);
+        for weak in cache.iter() {
+            if let Some(ctx) = weak.upgrade() {
+                if context_matches_options(&ctx, &options) {
+                    return Ok(ctx);
+                }
+            }
+        }
+    }
+
+    let ctx = Arc::new(GpuContext::new(options.clone())?);
+    let mut cache = SHARED_CONTEXT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.retain(|w| w.strong_count() > 0);
+    // Double-check in case another thread created a compatible context concurrently.
+    for weak in cache.iter() {
+        if let Some(existing) = weak.upgrade() {
+            if context_matches_options(&existing, &options) {
+                return Ok(existing);
+            }
+        }
+    }
+    cache.push(Arc::downgrade(&ctx));
+    Ok(ctx)
+}
+
+/// Enumerates all available `wgpu` adapters across Vulkan and DX12 (plus GL if explicitly configured).
 #[must_use]
 pub fn list_backends() -> Vec<AdapterSummary> {
     let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let instance = shared_wgpu_instance(
-        wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL,
-    );
+    let backends = wgpu::Backends::from_env().unwrap_or_else(default_desktop_backends);
+    let instance = shared_wgpu_instance(backends);
     let mut out = Vec::new();
-    for adapter in instance.enumerate_adapters(wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL) {
+    for adapter in instance.enumerate_adapters(backends) {
         let info = adapter.get_info();
         if let Some(backend) = backend_from_wgpu(info.backend) {
-            out.push(AdapterSummary {
-                backend,
-                name: info.name,
-                device_type: format!("{:?}", info.device_type),
-                vendor: info.vendor,
-                device: info.device,
-                driver: info.driver,
-            });
+            out.push(summarize_adapter(backend, &info));
         }
     }
     out
@@ -496,94 +964,53 @@ struct MatmulParams {
     _pad2: u32,
 }
 
-/// Active `wgpu` device and queue bound to one explicit backend (`Vulkan`, `Dx12`, or `Gl`).
+/// Active `wgpu` device and queue bound to one shared [`GpuContext`].
 pub struct GpuDevice {
-    backend: BackendKind,
-    adapter_info: AdapterSummary,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    ctx: Arc<GpuContext>,
 }
 
 impl GpuDevice {
-    /// Opens the preferred hardware (or best available) adapter for `backend`.
+    /// Opens or reuses the shared [`GpuContext`] for `backend`.
     pub fn new(backend: BackendKind) -> Result<Self, GpuError> {
-        let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = shared_wgpu_instance(backend.to_wgpu());
-        let adapters = instance.enumerate_adapters(backend.to_wgpu());
-        let env_adapter_name = std::env::var("WGPU_ADAPTER_NAME")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        // Honor WGPU_ADAPTER_NAME substring if it matches an adapter on this backend;
-        // otherwise prefer discrete/integrated GPU before software/CPU fallback.
-        let adapter = env_adapter_name
-            .as_ref()
-            .and_then(|needle| {
-                adapters
-                    .iter()
-                    .find(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-                    .cloned()
-            })
-            .or_else(|| {
-                adapters
-                    .into_iter()
-                    .max_by_key(|a| match a.get_info().device_type {
-                        wgpu::DeviceType::DiscreteGpu => 4_u8,
-                        wgpu::DeviceType::IntegratedGpu => 3_u8,
-                        wgpu::DeviceType::VirtualGpu => 2_u8,
-                        wgpu::DeviceType::Other => 1_u8,
-                        wgpu::DeviceType::Cpu => 0_u8,
-                    })
-            })
-            .or_else(|| {
-                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: true,
-                }))
-            })
-            .ok_or(GpuError::NoAdapter(backend))?;
+        let ctx = shared_context_with(GpuContextOptions {
+            preferred_backend: Some(backend),
+            ..Default::default()
+        })?;
+        Ok(Self { ctx })
+    }
 
-        let raw_info = adapter.get_info();
-        let adapter_info = AdapterSummary {
-            backend,
-            name: raw_info.name,
-            device_type: format!("{:?}", raw_info.device_type),
-            vendor: raw_info.vendor,
-            device: raw_info.device,
-            driver: raw_info.driver,
-        };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("broadsword-forge-gpu"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::Performance,
-            },
-            None,
-        ))
-        .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
-
-        Ok(Self {
-            backend,
-            adapter_info,
-            device,
-            queue,
-        })
+    /// Wraps an existing shared [`GpuContext`].
+    #[must_use]
+    pub fn from_context(ctx: Arc<GpuContext>) -> Self {
+        Self { ctx }
     }
 
     #[must_use]
-    pub const fn backend(&self) -> BackendKind {
-        self.backend
+    pub fn context(&self) -> &Arc<GpuContext> {
+        &self.ctx
+    }
+
+    #[must_use]
+    pub fn backend(&self) -> BackendKind {
+        self.ctx.backend
     }
 
     #[must_use]
     pub fn adapter_info(&self) -> &AdapterSummary {
-        &self.adapter_info
+        &self.ctx.adapter_info
     }
 
-    /// Compiles all 7 embedded WGSL shaders on this device to verify grammar, types, and bindings.
+    #[must_use]
+    pub fn is_software_fallback(&self) -> bool {
+        self.ctx.is_software_fallback()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> String {
+        self.ctx.backend_label()
+    }
+
+    /// Compiles all embedded WGSL shaders on this device to verify grammar, types, and bindings.
     pub fn validate_wgsl_sources(&self) -> Result<(), GpuError> {
         for (name, src) in [
             ("prefix_sum.wgsl", PREFIX_SUM_WGSL),
@@ -596,12 +1023,12 @@ impl GpuDevice {
             ("compute_rt.wgsl", COMPUTE_RT_WGSL),
             ("ray_query_bvh.wgsl", RAY_QUERY_BVH_WGSL),
         ] {
-            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let _module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            self.ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(src.into()),
             });
-            if let Some(err) = pollster::block_on(self.device.pop_error_scope()) {
+            if let Some(err) = pollster::block_on(self.ctx.device.pop_error_scope()) {
                 return Err(GpuError::InvalidInput(format!(
                     "WGSL validation failed for {name}: {err}"
                 )));
@@ -619,17 +1046,17 @@ impl GpuDevice {
         let mut padded = bytes.to_vec();
         padded.resize(aligned_len as usize, 0);
 
-        let src_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let src_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("roundtrip-src"),
             contents: &padded,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
         let readback = self.readback_buffer(aligned_len);
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("roundtrip-enc"),
         });
         encoder.copy_buffer_to_buffer(&src_buf, 0, &readback, 0, aligned_len);
-        self.queue.submit(Some(encoder.finish()));
+        self.ctx.queue.submit(Some(encoder.finish()));
 
         let mut out = self.map_readback(&readback, aligned_len as usize)?;
         out.truncate(bytes.len());
@@ -648,18 +1075,18 @@ impl GpuDevice {
         let out_bytes = std::mem::size_of_val(input) as u64;
         let hist_bytes = (16 * std::mem::size_of::<u32>()) as u64;
 
-        let in_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let in_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("prefix-in"),
             contents: cast_slice(input),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let out_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("prefix-out"),
             size: out_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let hist_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let hist_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("prefix-hist"),
             contents: &[0_u8; 64],
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -667,11 +1094,11 @@ impl GpuDevice {
         let out_readback = self.readback_buffer(out_bytes);
         let hist_readback = self.readback_buffer(hist_bytes);
 
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("prefix_sum.wgsl"),
             source: wgpu::ShaderSource::Wgsl(PREFIX_SUM_WGSL.into()),
         });
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = self.ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("prefix-sum-pipeline"),
             layout: None,
             module: &module,
@@ -679,7 +1106,7 @@ impl GpuDevice {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("prefix-sum-bg"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
@@ -698,7 +1125,7 @@ impl GpuDevice {
             ],
         });
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("prefix-sum-enc"),
         });
         {
@@ -712,7 +1139,7 @@ impl GpuDevice {
         }
         encoder.copy_buffer_to_buffer(&out_buf, 0, &out_readback, 0, out_bytes);
         encoder.copy_buffer_to_buffer(&hist_buf, 0, &hist_readback, 0, hist_bytes);
-        self.queue.submit(Some(encoder.finish()));
+        self.ctx.queue.submit(Some(encoder.finish()));
 
         let out_raw = self.map_readback(&out_readback, out_bytes as usize)?;
         let hist_raw = self.map_readback(&hist_readback, hist_bytes as usize)?;
@@ -741,22 +1168,22 @@ impl GpuDevice {
         };
         let bytes = (expected * std::mem::size_of::<f32>()) as u64;
 
-        let params_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let params_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("matmul-params"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let a_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let a_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("matmul-a"),
             contents: cast_slice(a),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let b_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let b_buf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("matmul-b"),
             contents: cast_slice(b),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let c_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let c_buf = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("matmul-c"),
             size: bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -764,11 +1191,11 @@ impl GpuDevice {
         });
         let c_readback = self.readback_buffer(bytes);
 
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("matmul.wgsl"),
             source: wgpu::ShaderSource::Wgsl(MATMUL_WGSL.into()),
         });
-        let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = self.ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("matmul-pipeline"),
             layout: None,
             module: &module,
@@ -776,7 +1203,7 @@ impl GpuDevice {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("matmul-bg"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
@@ -800,7 +1227,7 @@ impl GpuDevice {
         });
 
         let wg = dim.div_ceil(16);
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("matmul-enc"),
         });
         {
@@ -813,7 +1240,7 @@ impl GpuDevice {
             pass.dispatch_workgroups(wg, wg, 1);
         }
         encoder.copy_buffer_to_buffer(&c_buf, 0, &c_readback, 0, bytes);
-        self.queue.submit(Some(encoder.finish()));
+        self.ctx.queue.submit(Some(encoder.finish()));
 
         let raw = self.map_readback(&c_readback, bytes as usize)?;
         Ok(cast_slice(&raw).to_vec())
@@ -834,7 +1261,7 @@ impl GpuDevice {
             depth_or_array_layers: 1,
         };
 
-        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+        let color_tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("render-color"),
             size: extent,
             mip_level_count: 1,
@@ -844,7 +1271,7 @@ impl GpuDevice {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+        let depth_tex = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("render-depth"),
             size: extent,
             mip_level_count: 1,
@@ -857,17 +1284,17 @@ impl GpuDevice {
         let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let vbuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let vbuf = self.ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("render-vbuf"),
             contents: cast_slice(verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
 
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = self.ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("triangles.wgsl"),
             source: wgpu::ShaderSource::Wgsl(TRIANGLES_WGSL.into()),
         });
-        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = self.ctx.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("triangles-pipeline"),
             layout: None,
             vertex: wgpu::VertexState {
@@ -928,7 +1355,7 @@ impl GpuDevice {
         let readback_bytes = (padded_bpr as u64) * (size as u64);
         let readback = self.readback_buffer(readback_bytes);
 
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        let mut encoder = self.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("render-enc"),
         });
         {
@@ -979,7 +1406,7 @@ impl GpuDevice {
             },
             extent,
         );
-        self.queue.submit(Some(encoder.finish()));
+        self.ctx.queue.submit(Some(encoder.finish()));
 
         let padded = self.map_readback(&readback, readback_bytes as usize)?;
         if padded_bpr == unpadded_bpr {
@@ -994,7 +1421,7 @@ impl GpuDevice {
     }
 
     fn readback_buffer(&self, size: u64) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
+        self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu-readback"),
             size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
@@ -1008,7 +1435,7 @@ impl GpuDevice {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        self.ctx.device.poll(wgpu::Maintain::Wait);
         let map_res = rx
             .recv()
             .map_err(|e| GpuError::BufferMap(format!("channel recv failed: {e}")))?;

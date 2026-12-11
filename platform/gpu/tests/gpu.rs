@@ -827,3 +827,113 @@ fn dx12_compiler_discovery_honors_choice_and_finds_paired_dlls() {
         other => panic!("unexpected compiler variant: {other:?}"),
     }
 }
+
+#[test]
+fn shared_context_is_reused_across_render_and_compute_subsystems() {
+    use gpu::compute_rt::GpuPathTracer;
+    use gpu::nedo_compute::{NedoComputeTier, NedoGpuContext};
+    use gpu::ray_query::RayQueryService;
+    use gpu::rt_types::RayTracingBackend;
+    use gpu::visbuffer::GpuVisBufferRenderer;
+    use std::sync::Arc;
+
+    let ctx = gpu::shared_context().expect("shared_context");
+    let vis = GpuVisBufferRenderer::new().expect("GpuVisBufferRenderer::new");
+    let pt = GpuPathTracer::new().expect("GpuPathTracer::new");
+    let rq = RayQueryService::new(RayTracingBackend::Auto).expect("RayQueryService::new");
+    let nedo = NedoGpuContext::new(NedoComputeTier::Auto).expect("NedoGpuContext::new");
+
+    assert!(Arc::ptr_eq(&ctx, vis.context()), "VisBufferRenderer should reuse shared GpuContext");
+    assert!(Arc::ptr_eq(&ctx, pt.context()), "GpuPathTracer should reuse shared GpuContext");
+    assert!(Arc::ptr_eq(&ctx, rq.context()), "RayQueryService should reuse shared GpuContext");
+    assert!(Arc::ptr_eq(&ctx, &nedo.context), "NedoGpuContext should reuse shared GpuContext");
+    assert_eq!(vis.is_software_fallback(), ctx.is_software_fallback());
+    assert_eq!(pt.backend_label(), ctx.backend_label());
+    assert_eq!(rq.backend_label(), ctx.backend_label());
+}
+
+#[test]
+fn software_fallback_detection_labels_and_hardware_guard_fail_closed() {
+    use gpu::{AdapterSummary, BackendKind, GpuContext, GpuContextOptions, GpuError};
+
+    if std::env::var_os("BROAD_GPU_WARP_FAIL_CLOSED_PROBE").is_some() {
+        let res = GpuContext::new(GpuContextOptions {
+            preferred_backend: Some(BackendKind::Dx12),
+            required_features: wgpu::Features::empty(),
+            require_hardware: true,
+        });
+        match res {
+            Err(GpuError::HardwareAdapterRequired { found }) => {
+                assert!(found.is_software_fallback);
+                assert!(
+                    found.backend_label().contains("software-emulation"),
+                    "expected explicit software-emulation label, got {}",
+                    found.backend_label()
+                );
+                return;
+            }
+            Err(other) => panic!("expected HardwareAdapterRequired on WARP probe, got Err({other})"),
+            Ok(ctx) => panic!(
+                "expected HardwareAdapterRequired when probing WARP with require_hardware=true, got Ok({})",
+                ctx.backend_label()
+            ),
+        }
+    }
+
+    assert!(gpu::is_software_adapter_info(
+        wgpu::DeviceType::Cpu,
+        "Unknown CPU"
+    ));
+    assert!(gpu::is_software_adapter_info(
+        wgpu::DeviceType::Other,
+        "Microsoft Basic Render Driver"
+    ));
+    assert!(gpu::is_software_adapter_info(
+        wgpu::DeviceType::Other,
+        "llvmpipe (LLVM 15.0.7, 256 bits)"
+    ));
+    assert!(gpu::is_software_adapter_info(
+        wgpu::DeviceType::Other,
+        "SwiftShader Device (Subzero)"
+    ));
+    assert!(!gpu::is_software_adapter_info(
+        wgpu::DeviceType::DiscreteGpu,
+        "NVIDIA GeForce RTX 4050 Laptop GPU"
+    ));
+
+    let sw_summary = AdapterSummary {
+        backend: BackendKind::Dx12,
+        name: "Microsoft Basic Render Driver".into(),
+        device_type: "Cpu".into(),
+        vendor: 0x1414,
+        device: 0x8c,
+        driver: "WARP".into(),
+        is_software_fallback: true,
+    };
+    assert!(sw_summary.backend_label().contains("software-emulation"));
+
+    let hw_summary = AdapterSummary {
+        backend: BackendKind::Vulkan,
+        name: "NVIDIA GeForce RTX 4050 Laptop GPU".into(),
+        device_type: "DiscreteGpu".into(),
+        vendor: 0x10de,
+        device: 0x28e1,
+        driver: "NVIDIA".into(),
+        is_software_fallback: false,
+    };
+    assert!(!hw_summary.backend_label().contains("software-emulation"));
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let status = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("software_fallback_detection_labels_and_hardware_guard_fail_closed")
+        .env("BROAD_GPU_WARP_FAIL_CLOSED_PROBE", "1")
+        .env("WGPU_BACKEND", "dx12")
+        .env("WGPU_ADAPTER_NAME", "Microsoft Basic Render Driver")
+        .status()
+        .expect("spawn child WARP probe");
+    assert!(
+        status.success(),
+        "child WARP require_hardware=true fail-closed probe failed: {status:?}"
+    );
+}

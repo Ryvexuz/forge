@@ -182,6 +182,15 @@ impl Win32Window {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let surface_presenter = if placement == Placement::Minimised || force_gdi {
             None
+        } else if let Ok(ctx) = gpu::shared_context() {
+            SurfacePresenter::from_win32_hwnd_with_context(
+                ctx,
+                inner.hwnd(),
+                inner.hinstance(),
+                width as u32,
+                height as u32,
+            )
+            .ok()
         } else {
             SurfacePresenter::from_win32_hwnd(
                 inner.hwnd(),
