@@ -558,7 +558,7 @@ fn dielectric_sigma_a(mid: u32) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let t = clamp(materials[mid].base_color, vec3<f32>(1e-3), vec3<f32>(1.0));
-    return max(-log(t) * 4.0, vec3<f32>(0.0));
+    return max(-log(t), vec3<f32>(0.0));
 }
 
 fn sample_ggx_vndf(n: vec3<f32>, wo: vec3<f32>, alpha: f32, u1: f32, u2: f32) -> vec3<f32> {
@@ -671,7 +671,7 @@ fn eval_brdf_and_pdf(
             let jac = (eta_t * eta_t * abs(wi_dot_h)) / denom2;
             let btdf = ((1.0 - f_term) * d_term * g_term * wo_dot_h * jac) / max(n_dot_v * (-n_dot_l), 1e-6);
             let pdf_t = ((1.0 - f_term) * d_term * ggx_g1(n_dot_v, alpha) * wo_dot_h * jac) / max(n_dot_v, 1e-6);
-            return vec4<f32>(sm.base_color * btdf, pdf_t);
+            return vec4<f32>(vec3<f32>(btdf), pdf_t);
         }
         return vec4<f32>(0.0);
     }

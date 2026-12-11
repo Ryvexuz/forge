@@ -14,7 +14,7 @@ use gpu::compute_rt::{
     MAT_EMISSIVE, MAT_FLAG_ALPHA_STOCHASTIC, MAT_FLAG_DOUBLE_SIDED,
     MAT_FLAG_OPACITY_FROM_ALPHA, RayQueryService, RayTracingBackend, RtCamera,
     RtEnvironment, RtInstance, RtRenderOptions, RtRenderParams, RtScene, RtToneMapMode,
-    TRI_FLAG_DOUBLE_SIDED, cpu_trace_scene_with_options,
+    TRI_FLAG_DOUBLE_SIDED,
 };
 use mediaio::denoise::{
     AovBuffer, DenoiseInput, DenoiserBackendKind, DenoiserSelector, DenoiserWorkload,
@@ -40,6 +40,8 @@ use crate::color_pipeline::{
     Aces2ColorContext, ColorPipeline, apply_khronos_hdr_to_rgba8_parallel,
     bake_khronos_gpu_lut3d, peak_rss_mib,
 };
+use crate::cpu_rt::cpu_trace_with_accel;
+use crate::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
 use crate::env::EnvironmentMap;
 use crate::hair::sigma_a_from_melanin;
 use crate::hash::sha256_hex;
@@ -169,6 +171,7 @@ pub struct RtJobParams {
     pub backend: RenderBackend,
     pub color_pipeline: ColorPipeline,
     pub rt_backend: RayTracingBackend,
+    pub cpu_rt_backend: CpuRtBackend,
     pub denoise: bool,
     pub denoiser_mode: DenoiserMode,
     pub output_aovs: bool,
@@ -206,6 +209,7 @@ impl Default for RtJobParams {
             backend: RenderBackend::Gpu,
             color_pipeline: ColorPipeline::OcioAces2,
             rt_backend: RayTracingBackend::Auto,
+            cpu_rt_backend: CpuRtBackend::Auto,
             denoise: false,
             denoiser_mode: DenoiserMode::Auto,
             output_aovs: false,
@@ -224,6 +228,7 @@ pub struct RtJobOutput {
     pub spp: u32,
     pub backend: RenderBackend,
     pub active_rt_backend: RayTracingBackend,
+    pub cpu_rt_backend: Option<CpuRtBackend>,
     pub adapter_name: String,
     pub color_pipeline: ColorPipeline,
     pub triangle_count: usize,
@@ -256,10 +261,14 @@ impl RtJobOutput {
             RayTracingBackend::HardwareRayQuery => "hw_ray_query",
             RayTracingBackend::ComputeBvh => "compute_bvh",
         };
+        let cpu_rt_str = self
+            .cpu_rt_backend
+            .map_or("none", CpuRtBackend::as_str);
         let mut s = String::with_capacity(768);
         let _ = writeln!(s, "{{");
         let _ = writeln!(s, "  \"backend\": \"{}\",", json_escape(self.backend.as_str()));
         let _ = writeln!(s, "  \"rt_backend\": \"{rt_str}\",");
+        let _ = writeln!(s, "  \"cpu_rt_backend\": \"{cpu_rt_str}\",");
         let _ = writeln!(s, "  \"adapter\": \"{}\",", json_escape(&self.adapter_name));
         let _ = writeln!(
             s,
@@ -2340,6 +2349,7 @@ impl RenderSession {
                     spp: out.total_samples,
                     backend: RenderBackend::Gpu,
                     active_rt_backend: out.active_backend,
+                    cpu_rt_backend: None,
                     adapter_name,
                     color_pipeline: params.color_pipeline,
                     triangle_count: scene.triangle_count,
@@ -2376,17 +2386,9 @@ impl RenderSession {
                 if params.color_pipeline == ColorPipeline::OcioAces2 {
                     self.ensure_aces()?;
                 }
-                let t_bvh = std::time::Instant::now();
-                let need_bvh = scene.rt_scene.bvh_nodes.is_empty();
-                scene
-                    .rt_scene
-                    .ensure_bvh_built()
-                    .map_err(|e| format!("CPU BVH build failed: {e}"))?;
-                let bvh_prep_ms = if need_bvh {
-                    t_bvh.elapsed().as_secs_f64() * 1e3
-                } else {
-                    0.0
-                };
+                let accel = build_cpu_rt_accel(&scene.rt_scene, params.cpu_rt_backend)
+                    .map_err(|e| format!("CPU BVH/Embree build failed ({:?}): {e}", params.cpu_rt_backend))?;
+                let bvh_prep_ms = accel.build_ms();
                 let rt_options = RtRenderOptions {
                     params: RtRenderParams {
                         width: params.width,
@@ -2411,8 +2413,9 @@ impl RenderSession {
                 } else {
                     None
                 };
-                let out = cpu_trace_scene_with_options(
-                    &mut scene.rt_scene,
+                let out = cpu_trace_with_accel(
+                    &scene.rt_scene,
+                    accel.as_ref(),
                     &rt_cam,
                     &scene.env,
                     gpu_hdri_ref,
@@ -2469,7 +2472,8 @@ impl RenderSession {
                     spp: out.total_samples,
                     backend: RenderBackend::Cpu,
                     active_rt_backend: RayTracingBackend::ComputeBvh,
-                    adapter_name: "cpu_trace_scene + OCIO2.6 parallel".to_owned(),
+                    cpu_rt_backend: Some(accel.backend()),
+                    adapter_name: format!("{} + OCIO2.6 parallel", accel.backend_label()),
                     color_pipeline: params.color_pipeline,
                     triangle_count: scene.triangle_count,
                     total_rays: out.total_rays,
@@ -2479,7 +2483,11 @@ impl RenderSession {
                     accel_stats: AccelBuildStats {
                         backend: RayTracingBackend::ComputeBvh,
                         tri_count: scene.triangle_count as u32,
-                        bvh_build_ms: bvh_prep_ms,
+                        bvh_build_ms: accel.build_ms(),
+                        blas_build_ms: accel.blas_build_ms(),
+                        tlas_build_ms: accel.tlas_build_ms(),
+                        blas_count: accel.blas_count(),
+                        instance_count: accel.instance_count(),
                         ..AccelBuildStats::default()
                     },
                     denoised: effective_denoiser != DenoiserMode::None,
