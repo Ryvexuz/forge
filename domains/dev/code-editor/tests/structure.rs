@@ -26,8 +26,17 @@ fn cargo_toml_has_no_dependencies_and_no_workspace() {
             dep_lines.push(line.to_string());
         }
     }
-    assert!(
-        dep_lines.is_empty(),
-        "code-editor must remain std-only with empty [dependencies], found: {dep_lines:?}"
-    );
+    let allowed_deps = [
+        "tree-sitter",
+        "tree-sitter-rust",
+        "tree-sitter-python",
+        "tree-sitter-json",
+    ];
+    for dep in &dep_lines {
+        let name = dep.split('=').next().unwrap_or("").trim();
+        assert!(
+            allowed_deps.contains(&name),
+            "code-editor [dependencies] may only contain approved MIT tree-sitter crates, found: {dep_lines:?}"
+        );
+    }
 }

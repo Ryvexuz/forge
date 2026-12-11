@@ -26,3 +26,5 @@ pub mod subgraph;
 pub mod value;
 #[forbid(unsafe_code)]
 pub mod view;
+#[forbid(unsafe_code)]
+pub mod wasm_sandbox;

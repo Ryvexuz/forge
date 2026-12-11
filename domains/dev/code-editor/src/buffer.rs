@@ -466,6 +466,44 @@ impl TextBuffer {
         Ok(out)
     }
 
+    /// Returns a contiguous leaf byte slice starting at `byte` (empty at EOF).
+    /// Useful for zero-copy incremental parsing callbacks (e.g. `tree-sitter`).
+    pub fn leaf_bytes_at(&self, byte: usize) -> &[u8] {
+        if byte >= self.len_bytes() {
+            return &[];
+        }
+        let mut cur = &self.root;
+        let mut rem = byte;
+        loop {
+            match cur {
+                Node::Leaf { text, .. } => return &text.as_bytes()[rem..],
+                Node::Internal { children, .. } => {
+                    let mut advanced = false;
+                    for child in children {
+                        let cbytes = child.summary().bytes;
+                        if rem < cbytes {
+                            cur = child;
+                            advanced = true;
+                            break;
+                        }
+                        rem -= cbytes;
+                    }
+                    if !advanced {
+                        return &[];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `(line, byte_column)` for a valid UTF-8 byte offset.
+    pub fn byte_to_point(&self, byte: usize) -> Result<(usize, usize), EditorError> {
+        self.validate_char_boundary(byte)?;
+        let line = self.line_at_byte(byte)?;
+        let line_start = self.line_start_byte(line)?;
+        Ok((line, byte - line_start))
+    }
+
     /// Floors `end` down to a valid UTF-8 char boundary >= `start` (returns truncated flag).
     pub fn slice_bytes_capped(
         &self,

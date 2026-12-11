@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod config;
+pub mod cst;
 pub mod digest;
 pub mod edit;
 pub mod error;
@@ -13,6 +14,9 @@ pub mod view;
 
 pub use buffer::{LineEnding, TextBuffer, TextSummary};
 pub use config::EditorConfig;
+pub use cst::{
+    CstDocument, CstEdit, CstPoint, FoldKind, FoldRange, SyntaxErrorSpan, SyntaxLanguage,
+};
 pub use digest::{sha256_bytes, sha256_file, sha256_hex, Sha256};
 pub use edit::{CursorSet, Document, EditOp, Selection, Transaction};
 pub use error::EditorError;

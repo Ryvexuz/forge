@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::cst_index::index_cst_file;
 use crate::lexer::{Lang, TokKind, Token, is_rust_keyword, tokenize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +12,11 @@ pub enum SymbolKind {
     Enum,
     Constant,
     Local,
+    Class,
+    Trait,
+    TypeAlias,
+    Module,
+    Key,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +59,26 @@ impl SemanticIndex {
         idx
     }
 
+    /// Legacy brace-depth lexical indexer retained as a BEFORE baseline for benchmarks.
+    pub fn build_legacy_lexical(files: &[(&str, &str, Lang)]) -> Self {
+        let mut idx = Self::default();
+        for &(path, src, lang) in files {
+            idx.index_file_lexical(path, src, lang);
+        }
+        idx
+    }
+
     fn index_file(&mut self, path: &str, src: &str, lang: Lang) {
+        let module_scope = module_name_from_path(path);
+        match lang {
+            Lang::Rust | Lang::Python | Lang::Json => {
+                index_cst_file(self, path, src, lang, &module_scope);
+            }
+            Lang::Ll => self.index_file_lexical(path, src, lang),
+        }
+    }
+
+    fn index_file_lexical(&mut self, path: &str, src: &str, lang: Lang) {
         let tokens = tokenize(src, lang);
         let module_scope = module_name_from_path(path);
         let mut brace_depth = 0_usize;
@@ -274,6 +299,9 @@ fn module_name_from_path(path: &str) -> String {
         .next()
         .unwrap_or(path)
         .trim_end_matches(".rs")
-        .trim_end_matches(".ll");
+        .trim_end_matches(".ll")
+        .trim_end_matches(".pyi")
+        .trim_end_matches(".py")
+        .trim_end_matches(".json");
     base.to_string()
 }

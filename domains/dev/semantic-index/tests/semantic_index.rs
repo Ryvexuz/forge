@@ -79,3 +79,93 @@ fn indexer_handles_self_source_cleanly() {
     let idx = SemanticIndex::build(&files);
     assert!(!idx.references.is_empty());
 }
+
+#[test]
+fn indexes_python_and_json_and_preserves_python_strings_in_rename() {
+    let files = [
+        (
+            "app/worker.py",
+            "class Pipeline:\n    def run_job(self, item):\n        label = \"scale_val\"\n        # scale_val\n        return scale_val(item)\n\ndef unused_helper():\n    return 0\n",
+            Lang::Python,
+        ),
+        (
+            "app/math_ops.py",
+            "def scale_val(v):\n    return v * 2\n\ndef main():\n    return Pipeline().run_job(5)\n",
+            Lang::Python,
+        ),
+        (
+            "app/config.json",
+            "{\n  \"render\": {\n    \"width\": 1920,\n    \"height\": 1080\n  }\n}\n",
+            Lang::Json,
+        ),
+    ];
+
+    let idx = SemanticIndex::build(&files);
+    assert_eq!(idx.definitions_named("Pipeline")[0].kind, SymbolKind::Class);
+    assert_eq!(idx.definitions_named("scale_val")[0].kind, SymbolKind::Function);
+    assert!(idx.call_edges["run_job"].contains("scale_val"));
+    assert!(idx.call_edges["main"].contains("run_job"));
+
+    let width_defs = idx.definitions_named("width");
+    assert_eq!(width_defs.len(), 1);
+    assert_eq!(width_defs[0].kind, SymbolKind::Key);
+    assert_eq!(width_defs[0].scope, "config.render");
+
+    let dead: Vec<&str> = idx.dead_functions().into_iter().map(|d| d.name.as_str()).collect();
+    assert!(dead.contains(&"unused_helper"));
+    assert!(!dead.contains(&"scale_val"));
+
+    let renamed = safe_rename(&files[..2], "scale_val", "rescale_val", None).unwrap();
+    assert!(renamed[0].1.contains("return rescale_val(item)"));
+    assert!(renamed[0].1.contains("\"scale_val\""));
+    assert!(renamed[0].1.contains("# scale_val"));
+    assert!(renamed[1].1.contains("def rescale_val(v):"));
+}
+
+#[test]
+fn cst_index_recovers_symbols_and_calls_across_malformed_rust_edits() {
+    let malformed = r####"
+pub fn broken_edit(x: i32) {
+    let raw = r#"fmt "{" ok"#;
+    if x > 0 {
+        let incomplete = 
+}
+
+pub fn healthy_after(v: i32) -> i32 {
+    let out = target_calc::<i32>(v);
+    out
+}
+
+fn target_calc<T>(n: i32) -> i32 {
+    n + 1
+}
+
+fn unreachable_after_err() -> i32 { 42 }
+"####;
+    let files = [("src/broken.rs", malformed, Lang::Rust)];
+    let cst_idx = SemanticIndex::build(&files);
+    let legacy_idx = SemanticIndex::build_legacy_lexical(&files);
+
+    // CST recovers healthy_after, target_calc, and turbofish call edge despite raw string + unmatched `{` + incomplete `let`!
+    assert!(!cst_idx.definitions_named("healthy_after").is_empty());
+    assert!(!cst_idx.definitions_named("target_calc").is_empty());
+    assert!(
+        cst_idx
+            .call_edges
+            .get("healthy_after")
+            .is_some_and(|s| s.contains("target_calc")),
+        "CST index must recover call edge healthy_after -> target_calc after syntax error"
+    );
+    let cst_dead: Vec<&str> = cst_idx.dead_functions().into_iter().map(|d| d.name.as_str()).collect();
+    assert!(cst_dead.contains(&"unreachable_after_err"));
+    assert!(!cst_dead.contains(&"target_calc"));
+
+    // Legacy lexical/brace-depth parser fails on raw string parity + unmatched brace + turbofish call.
+    assert!(
+        !legacy_idx
+            .call_edges
+            .get("healthy_after")
+            .is_some_and(|s| s.contains("target_calc")),
+        "legacy brace parser expected to fail attributing healthy_after -> target_calc"
+    );
+}

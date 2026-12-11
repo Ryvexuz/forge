@@ -1,9 +1,29 @@
-//! Zero-dependency span-preserving tokenizer for Rust and LL source files.
+//! Tokenizer and language tag for Rust, Python, JSON, and LL source files.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Rust,
     Ll,
+    Python,
+    Json,
+}
+
+impl Lang {
+    /// Detects source language from a file path extension.
+    pub fn from_path(path: &str) -> Option<Self> {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".rs") {
+            Some(Self::Rust)
+        } else if lower.ends_with(".ll") {
+            Some(Self::Ll)
+        } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
+            Some(Self::Python)
+        } else if lower.ends_with(".json") {
+            Some(Self::Json)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +61,10 @@ pub fn tokenize(src: &str, lang: Lang) -> Vec<Token> {
             i += 1;
             continue;
         }
-        // Line comments: `//` (both) or `;` / `#` (LL)
+        // Line comments: `//` (Rust/LL/JSON) or `;`/`#` (LL) or `#` (Python)
         if (b == b'/' && i + 1 < n && bytes[i + 1] == b'/')
             || (lang == Lang::Ll && (b == b';' || b == b'#'))
+            || (lang == Lang::Python && b == b'#')
         {
             while i < n && bytes[i] != b'\n' {
                 i += 1;
