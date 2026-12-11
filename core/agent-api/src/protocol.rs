@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use crate::AgentError;
-use crate::capabilities::{CAPABILITY_SCHEMA_VERSION, CapabilityDomain, CapabilityRegistry};
+use crate::capabilities::{
+    BackendMaturity, CAPABILITY_SCHEMA_VERSION, CapabilityDomain, CapabilityRegistry,
+};
 use crate::json::{
     JsonValue, f64_slice_json, obj_opt_str, obj_req, obj_req_f64_3, obj_req_f64_4, obj_req_str,
     obj_req_str_vec, parse_json, str_list_json, to_json_canonical, to_json_pretty,
@@ -236,6 +238,12 @@ pub enum AgentOperation {
         kind: Option<String>,
         include_dependents_of: Option<String>,
     },
+    InvokeBackend {
+        capability_id: String,
+        backend_id: Option<String>,
+        action: String,
+        params: BTreeMap<String, JsonValue>,
+    },
 }
 
 impl AgentOperation {
@@ -385,6 +393,26 @@ impl AgentOperation {
                         .map_or(JsonValue::Null, |s| JsonValue::String(s.clone())),
                 );
             }
+            Self::InvokeBackend {
+                capability_id,
+                backend_id,
+                action,
+                params,
+            } => {
+                map.insert("kind".into(), JsonValue::String("invoke_backend".into()));
+                map.insert(
+                    "capability_id".into(),
+                    JsonValue::String(capability_id.clone()),
+                );
+                map.insert(
+                    "backend_id".into(),
+                    backend_id
+                        .as_ref()
+                        .map_or(JsonValue::Null, |s| JsonValue::String(s.clone())),
+                );
+                map.insert("action".into(), JsonValue::String(action.clone()));
+                map.insert("params".into(), JsonValue::Object(params.clone()));
+            }
         }
         JsonValue::Object(map)
     }
@@ -448,6 +476,18 @@ impl AgentOperation {
                 kind: obj_opt_str(map, "asset_kind")?,
                 include_dependents_of: obj_opt_str(map, "include_dependents_of")?,
             }),
+            "invoke_backend" => {
+                let params = match map.get("params") {
+                    None | Some(JsonValue::Null) => BTreeMap::new(),
+                    Some(v) => v.as_object()?.clone(),
+                };
+                Ok(Self::InvokeBackend {
+                    capability_id: obj_req_str(map, "capability_id")?.to_string(),
+                    backend_id: obj_opt_str(map, "backend_id")?,
+                    action: obj_req_str(map, "action")?.to_string(),
+                    params,
+                })
+            }
             other => Err(AgentError::UnsupportedCapability(format!(
                 "unknown operation kind '{other}'"
             ))),
@@ -854,6 +894,77 @@ impl AssetQueryReport {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct BackendExecutionReport {
+    pub capability_id: String,
+    pub backend_id: String,
+    pub provider: String,
+    pub maturity: BackendMaturity,
+    pub action: String,
+    pub metrics: BTreeMap<String, f64>,
+    pub details: BTreeMap<String, String>,
+    pub output_uri: Option<String>,
+}
+
+impl BackendExecutionReport {
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "capability_id".into(),
+            JsonValue::String(self.capability_id.clone()),
+        );
+        map.insert(
+            "backend_id".into(),
+            JsonValue::String(self.backend_id.clone()),
+        );
+        map.insert("provider".into(), JsonValue::String(self.provider.clone()));
+        map.insert(
+            "maturity".into(),
+            JsonValue::String(self.maturity.as_str().to_string()),
+        );
+        map.insert("action".into(), JsonValue::String(self.action.clone()));
+        let mut metrics = BTreeMap::new();
+        for (k, v) in &self.metrics {
+            metrics.insert(k.clone(), JsonValue::Float(*v));
+        }
+        map.insert("metrics".into(), JsonValue::Object(metrics));
+        let mut details = BTreeMap::new();
+        for (k, v) in &self.details {
+            details.insert(k.clone(), JsonValue::String(v.clone()));
+        }
+        map.insert("details".into(), JsonValue::Object(details));
+        map.insert(
+            "output_uri".into(),
+            self.output_uri
+                .as_ref()
+                .map_or(JsonValue::Null, |s| JsonValue::String(s.clone())),
+        );
+        JsonValue::Object(map)
+    }
+
+    pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
+        let map = val.as_object()?;
+        let mut metrics = BTreeMap::new();
+        for (k, v) in obj_req(map, "metrics")?.as_object()? {
+            metrics.insert(k.clone(), v.as_f64()?);
+        }
+        let mut details = BTreeMap::new();
+        for (k, v) in obj_req(map, "details")?.as_object()? {
+            details.insert(k.clone(), v.as_str()?.to_string());
+        }
+        Ok(Self {
+            capability_id: obj_req_str(map, "capability_id")?.to_string(),
+            backend_id: obj_req_str(map, "backend_id")?.to_string(),
+            provider: obj_req_str(map, "provider")?.to_string(),
+            maturity: obj_req_str(map, "maturity")?.parse()?,
+            action: obj_req_str(map, "action")?.to_string(),
+            metrics,
+            details,
+            output_uri: obj_opt_str(map, "output_uri")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ResponsePayload {
     Capabilities(CapabilityRegistry),
     SceneConfigured {
@@ -875,6 +986,7 @@ pub enum ResponsePayload {
     EnhancementCompleted(EnhancementMetrics),
     ComparisonCompleted(ComparisonReport),
     AssetQueryCompleted(AssetQueryReport),
+    BackendCompleted(BackendExecutionReport),
 }
 
 impl ResponsePayload {
@@ -952,6 +1064,10 @@ impl ResponsePayload {
                 );
                 map.insert("report".into(), q.to_json_value());
             }
+            Self::BackendCompleted(b) => {
+                map.insert("kind".into(), JsonValue::String("backend_completed".into()));
+                map.insert("report".into(), b.to_json_value());
+            }
         }
         JsonValue::Object(map)
     }
@@ -988,6 +1104,9 @@ impl ResponsePayload {
             )),
             "asset_query_completed" => Ok(Self::AssetQueryCompleted(
                 AssetQueryReport::from_json_value(obj_req(map, "report")?)?,
+            )),
+            "backend_completed" => Ok(Self::BackendCompleted(
+                BackendExecutionReport::from_json_value(obj_req(map, "report")?)?,
             )),
             other => Err(AgentError::SerializationError(format!(
                 "unknown response payload kind '{other}'"

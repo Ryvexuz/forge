@@ -12,15 +12,17 @@ use asset_db::{AssetId, AssetKind};
 use live_link::{LiveDocument, MaterialSpec};
 
 pub use capabilities::{
-    CAPABILITY_SCHEMA_VERSION, CapabilityBudget, CapabilityDescriptor, CapabilityDomain,
-    CapabilityRegistry, ParameterSpec, PermissionBoundary, PermissionScope,
+    BackendDescriptor, BackendMaturity, CAPABILITY_SCHEMA_VERSION, CapabilityBudget,
+    CapabilityDescriptor, CapabilityDomain, CapabilityRegistry, ParameterSpec, PermissionBoundary,
+    PermissionScope,
 };
 pub use headless::{CapabilityPolicy, ConfiguredLight, ConfiguredMaterial, preflight_request};
 pub use json::{JsonValue, parse_json, to_json_canonical, to_json_pretty};
 pub use protocol::{
     AgentErrorPayload, AgentOperation, AgentRequest, AgentResponse, AssetQueryReport,
-    AssetSummary, CandidateComparisonMetrics, ComparisonReport, ControlledComparisonSpec,
-    EnhancementMetrics, FidelityMode, LightKind, RenderMetrics, ResponsePayload, ResponseStatus,
+    AssetSummary, BackendExecutionReport, CandidateComparisonMetrics, ComparisonReport,
+    ControlledComparisonSpec, EnhancementMetrics, FidelityMode, LightKind, RenderMetrics,
+    ResponsePayload, ResponseStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

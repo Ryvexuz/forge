@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 
 use agent_api::{
-    AgentError, AgentOperation, AgentRequest, AgentResponse, AgentSession,
-    CAPABILITY_SCHEMA_VERSION, CapabilityDomain, CapabilityPolicy, CapabilityRegistry,
-    ControlledComparisonSpec, FidelityMode, LightKind, PolicyBudget, ResponsePayload,
-    ResponseStatus, parse_json, to_json_canonical,
+    AgentError, AgentOperation, AgentRequest, AgentResponse, AgentSession, BackendExecutionReport,
+    BackendMaturity, CAPABILITY_SCHEMA_VERSION, CapabilityDomain, CapabilityPolicy,
+    CapabilityRegistry, ControlledComparisonSpec, FidelityMode, LightKind, PolicyBudget,
+    ResponsePayload, ResponseStatus, parse_json, to_json_canonical,
 };
 
 #[test]
-fn capability_registry_v1_covers_all_eight_domains_and_roundtrips_json() {
+fn capability_registry_v1_covers_all_domains_and_roundtrips_json() {
     let reg = CapabilityRegistry::v1_default();
     assert_eq!(reg.schema_version, CAPABILITY_SCHEMA_VERSION);
     assert_eq!(reg.schema_version, "v1");
@@ -19,7 +19,47 @@ fn capability_registry_v1_covers_all_eight_domains_and_roundtrips_json() {
             "missing capability descriptor for domain {domain:?}"
         );
     }
-    assert_eq!(reg.domains().len(), 8);
+    assert_eq!(reg.domains().len(), CapabilityDomain::all().len());
+
+    // Verify all Stage 6 backends are discoverable and never overclaim ProductionQualified.
+    let expected_backends = [
+        ("numerics.compute", "faer"),
+        ("numerics.compute", "rustfft"),
+        ("numerics.compute", "nedo_fairing"),
+        ("asset_db.query", "rkyv_lz4"),
+        ("geometry.mesh_ops", "parry3d"),
+        ("geometry.mesh_ops", "robust"),
+        ("geometry.mesh_ops", "meshopt"),
+        ("rendering.invoke_headless", "embree4"),
+        ("rendering.invoke_headless", "studio_bvh"),
+        ("code_intel.analyze", "tree_sitter_cst"),
+        ("code_intel.analyze", "tree_sitter_index"),
+        ("nodegraph.execute_wasm", "wasmi_sandbox"),
+        ("physics.rigid_body", "rapier3d"),
+        ("physics.rigid_body", "builtin_pgs"),
+        ("physics.soft_body", "nedo_soft_body"),
+        ("physics.soft_body", "pure_xpbd"),
+        ("simulation.fem", "fem_direct_factor"),
+        ("simulation.fem", "fem_nonlinear_nedo"),
+    ];
+    for (cap_id, backend_id) in expected_backends {
+        let b = reg
+            .find_backend(cap_id, backend_id)
+            .unwrap_or_else(|| panic!("missing backend {cap_id}/{backend_id}"));
+        assert_ne!(
+            b.maturity,
+            BackendMaturity::ProductionQualified,
+            "{cap_id}/{backend_id} must not overclaim ProductionQualified"
+        );
+    }
+    for (cap_id, b) in reg.all_backends() {
+        assert_ne!(
+            b.maturity,
+            BackendMaturity::ProductionQualified,
+            "registry backend {cap_id}/{} must not overclaim ProductionQualified",
+            b.id
+        );
+    }
 
     // Enhancement capability explicitly documents no silent generative hallucination by default.
     let enh = reg.get("enhancement.upscale_or_enhance").unwrap();
@@ -276,4 +316,63 @@ fn deterministic_json_codec_handles_escapes_and_rejects_malformed_input() {
     assert!(parse_json("{bad}").is_err());
     assert!(parse_json("{\"a\":1} trailing").is_err());
     assert!(parse_json("\"unterminated").is_err());
+}
+
+#[test]
+fn invoke_backend_preflights_validates_backends_and_rejects_layer0_mock() {
+    let mut sess = AgentSession::new(PolicyBudget::default());
+
+    let req = AgentRequest::new(
+        "be-1",
+        AgentOperation::InvokeBackend {
+            capability_id: "physics.rigid_body".into(),
+            backend_id: Some("rapier3d".into()),
+            action: "step_drop".into(),
+            params: BTreeMap::new(),
+        },
+    );
+    assert!(sess.preflight_request(&req).is_ok());
+
+    let wire = req.to_json().unwrap();
+    let decoded_req = AgentRequest::from_json(&wire).unwrap();
+    assert_eq!(decoded_req, req);
+
+    // Layer-0 refuses to execute compute-backed InvokeBackend without Layer-3 CapabilityPipeline.
+    let resp = AgentResponse::from_json(&sess.execute_json(&wire)).unwrap();
+    assert_eq!(resp.status, ResponseStatus::Error);
+    assert_eq!(resp.error.unwrap().code, "unsupported_capability");
+
+    // Unknown backend fails preflight cleanly.
+    let bad_be = AgentRequest::new(
+        "be-bad",
+        AgentOperation::InvokeBackend {
+            capability_id: "physics.rigid_body".into(),
+            backend_id: Some("nonexistent_solver".into()),
+            action: "step_drop".into(),
+            params: BTreeMap::new(),
+        },
+    );
+    assert!(matches!(
+        sess.preflight_request(&bad_be),
+        Err(AgentError::UnsupportedCapability(_))
+    ));
+
+    // BackendExecutionReport JSON roundtrip.
+    let mut metrics = BTreeMap::new();
+    metrics.insert("final_y_m".into(), 0.75);
+    let mut details = BTreeMap::new();
+    details.insert("solver".into(), "Rapier3d".into());
+    let rep = BackendExecutionReport {
+        capability_id: "physics.rigid_body".into(),
+        backend_id: "rapier3d".into(),
+        provider: "rapier3d 0.36.1".into(),
+        maturity: BackendMaturity::Integrated,
+        action: "step_drop".into(),
+        metrics,
+        details,
+        output_uri: None,
+    };
+    let ok_resp = AgentResponse::ok("be-ok", ResponsePayload::BackendCompleted(rep));
+    let roundtrip = AgentResponse::from_json(&ok_resp.to_json().unwrap()).unwrap();
+    assert_eq!(roundtrip, ok_resp);
 }

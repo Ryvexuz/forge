@@ -10,13 +10,19 @@ use std::f64::consts::TAU;
 use std::fmt::Write as _;
 use std::path::Path;
 
+use adaptive_geom::optimize::{
+    analyze_acmr, build_meshlets, optimize_mesh_pipeline, simplify_qem,
+};
 use adaptive_geom::{ParametricSolidKind, SourceMesh};
 use agent_api::{
-    AgentError, AgentOperation, AgentRequest, AgentResponse, AgentSession,
-    CandidateComparisonMetrics, ComparisonReport, EnhancementMetrics, FidelityMode, RenderMetrics,
-    ResponsePayload,
+    AgentError, AgentOperation, AgentRequest, AgentResponse, AgentSession, BackendDescriptor,
+    BackendExecutionReport, CandidateComparisonMetrics, CapabilityRegistry, ComparisonReport,
+    EnhancementMetrics, FidelityMode, JsonValue, RenderMetrics, ResponsePayload,
 };
-use asset_db::{AssetDb, AssetKind, sha256_hex};
+use asset_db::{
+    AssetDb, AssetId, AssetKind, DEFAULT_MAX_DECOMPRESSED_BYTES, PackedCsrGraph,
+    PackedCsrGraphSnapshot, decode_rkyv_lz4, encode_rkyv_lz4, sha256_hex,
+};
 use audio_dsp::block::Block;
 use audio_dsp::effect::{BiquadEffect, DelayEffect, GainEffect};
 use audio_dsp::graph::{MixerGraph, NodeId, NodeKind};
@@ -32,16 +38,22 @@ use cam::{
     Polygon2D, StockSpec, ToolSpec, export_gcode_rs274, generate_toolpath,
     simulate_and_verify_gcode,
 };
+use code_editor::{CstDocument, SyntaxLanguage, TextBuffer};
 use eda_pcb::{
     DesignRules, FootprintPlacement, Layer, Netlist, PadDef, PadLayers, PadShape, PcbBoard,
     PinDirection, PinRef, Schematic, SchematicComponent, SchematicNet, SchematicPin,
     compile_netlist, export_fab_files, run_drc,
 };
 use fem::{
-    FemConfig, TetMesh, Vec3 as FemVec3, cantilever_fundamental_omega1, solve_cantilever_beam,
-    solve_tet3d_elasticity,
+    CsrBuilder, FemConfig, HyperelasticModel, NonlinearFemConfig, NonlinearFemResult, TetMesh,
+    Vec3 as FemVec3, cantilever_fundamental_omega1, solve_cantilever_beam, solve_tet3d_elasticity,
+    solve_tet3d_nonlinear_nedo,
 };
 use gis_core::{Crs, DemGrid, LonLat, UtmCoord, reproject_point, wgs84_to_utm};
+use gpu::compute_rt::{
+    GpuRtMaterial, GpuRtTriangle, INVALID_ID, MAT_DIFFUSE, RtCamera, RtEnvironment,
+    RtRenderOptions, RtRenderParams, RtScene,
+};
 use live_link::{
     FemAnalysisPayload, GameRigidBodyDesc, LengthUnit, LiveDocument, MaterialSpec, PlayableLevel,
     SpatialFrame, UpAxis, export_binary_stl_bytes, export_rgba_png_bytes,
@@ -49,15 +61,34 @@ use live_link::{
 use mediaio::denoise::{AovBuffer, DenoiseInput, ImageDenoiser, JointATrousDenoiser};
 use mediaio::upscale::{UpscaleAlgorithm, upscale_rgba32f};
 use mediaio::visual_eval::{CropRegion, EvalImage, evaluate, extract_crop, linear_to_srgb};
+use mesh_kernel::predicates::{
+    incircle, insphere, orient2d, orient3d, point_in_tetrahedron,
+};
+use mesh_kernel::spatial::{RayCulling, SpatialMeshQuery};
+use mesh_kernel::vec3::Vec3 as MkVec3;
+use nodegraph::value::{Value as NgValue, ValueType as NgValueType};
+use nodegraph::wasm_sandbox::{WasmLimits, WasmNodeSandbox, WasmiSandbox};
+use numerics::dense::{DMatrix, DVector};
+use numerics::fft::{Complex as NumComplex, FftPlan};
+use numerics::nedo::{MeshFairingProblem, NedoConfig, compare_fairing_solvers};
+use numerics::sparse::CsrMatrix as NumCsrMatrix;
 use path_tracer::bvh::{Bvh, Triangle};
+use path_tracer::cpu_rt::cpu_trace_with_accel;
+use path_tracer::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
 use path_tracer::integrator::{RenderParams, render_candidate};
 use path_tracer::material::PbrMaterial;
 use path_tracer::math::Vec3 as PtVec3;
 use path_tracer::scene::{Camera, DirectionalLight, Scene as PtScene};
 use rigid_body::body::BodyDesc;
+use rigid_body::rapier_backend::RigidBackend;
 use rigid_body::settings::Rigid31Settings;
 use rigid_body::step::World as PhysicsWorld;
 use rigid_body::{Quat as RbQuat, Vec3 as RbVec3};
+use semantic_index::{Lang, SemanticIndex};
+use soft_body::{
+    ClothMatParams, NedoExecMode, NedoSoftBodyBackend, NedoSoftBodyConfig, NedoSoftBodyProblem,
+    NedoSoftBodyReport, SoftBodyConfig,
+};
 use studio_shell::{
     AudioMasterFx, AudioPatternState, CadStudioState, EdaStudioState, GeoStudioState,
     SimStudioState, StudioSchema, studio_parameter_schemas,
@@ -1619,17 +1650,37 @@ pub struct RigidBodySimOutcome {
     pub mass_kg: f64,
 }
 
-/// Steps a real `rigid_body::World` under Y-up gravity with a static ground box and dynamic CAD body.
+/// Steps a real `rigid_body::World` under Y-up gravity with a static ground box and dynamic CAD body
+/// using `RigidBackend::BuiltinPgs`.
 pub fn execute_real_rigid_body_sim(
     desc: &GameRigidBodyDesc,
     initial_height_m: f64,
     steps: usize,
     dt_s: f64,
 ) -> Result<RigidBodySimOutcome, String> {
+    execute_real_rigid_body_sim_with_backend(
+        desc,
+        initial_height_m,
+        steps,
+        dt_s,
+        RigidBackend::BuiltinPgs,
+    )
+}
+
+/// Steps a real `rigid_body::World` under Y-up gravity using a selectable [`RigidBackend`]
+/// (`BuiltinPgs` or `Rapier3d`).
+pub fn execute_real_rigid_body_sim_with_backend(
+    desc: &GameRigidBodyDesc,
+    initial_height_m: f64,
+    steps: usize,
+    dt_s: f64,
+    backend: RigidBackend,
+) -> Result<RigidBodySimOutcome, String> {
     let grav = UpAxis::YUp.gravity_m_s2();
-    let mut world = PhysicsWorld::new(
+    let mut world = PhysicsWorld::with_backend(
         default_rigid_settings()?,
         RbVec3::new(grav[0], grav[1], grav[2]),
+        backend,
     )
     .map_err(|e| e.to_string())?;
 
@@ -1663,6 +1714,68 @@ pub fn execute_real_rigid_body_sim(
         final_vy_m_s: body.linear_velocity.y,
         mass_kg: body.kind.mass(),
     })
+}
+
+/// Runs finite-strain 3D tetrahedral hyperelasticity via `fem::nonlinear::solve_tet3d_nonlinear_nedo`.
+pub fn execute_real_fem_nonlinear(
+    dims_m: [f64; 3],
+    material: &MaterialSpec,
+    tip_load_n: f64,
+    model: HyperelasticModel,
+) -> Result<NonlinearFemResult, String> {
+    let (nx, ny, nz) = (4usize, 2usize, 2usize);
+    let mesh = TetMesh::structured_box(dims_m[0], dims_m[1], dims_m[2], nx, ny, nz);
+    let idx = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
+
+    let mut dirichlet_nodes = Vec::new();
+    for k in 0..=nz {
+        for j in 0..=ny {
+            dirichlet_nodes.push((idx(0, j, k), FemVec3::ZERO));
+        }
+    }
+    let tip_nodes = (ny + 1) * (nz + 1);
+    let f_per = tip_load_n / (tip_nodes as f64);
+    let mut nodal_forces = Vec::with_capacity(tip_nodes);
+    for k in 0..=nz {
+        for j in 0..=ny {
+            nodal_forces.push((idx(nx, j, k), FemVec3::new(0.0, f_per, 0.0)));
+        }
+    }
+    let cfg = NonlinearFemConfig::for_mesh(&mesh, model);
+    solve_tet3d_nonlinear_nedo(
+        &mesh,
+        material.youngs_modulus_pa,
+        material.poisson_ratio,
+        &dirichlet_nodes,
+        &nodal_forces,
+        None,
+        &cfg,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Steps an opt-in `soft_body::NedoSoftBodyBackend` cloth simulation frame without altering
+/// `SoftBodyConfig::default()` or `SoftBodyConfig::pure_xpbd_profile()`.
+pub fn execute_real_soft_body_nedo(
+    nx: usize,
+    ny: usize,
+    mode: NedoExecMode,
+) -> Result<NedoSoftBodyReport, String> {
+    let problem = NedoSoftBodyProblem::cloth_grid(
+        nx,
+        ny,
+        1.0,
+        1.0,
+        1.2,
+        1.0,
+        ClothMatParams::default(),
+        0.5,
+        true,
+    );
+    let cfg = NedoSoftBodyConfig::default();
+    let mut backend =
+        NedoSoftBodyBackend::new(problem, cfg, mode).map_err(|e| e.to_string())?;
+    backend.step_frame().map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -1721,6 +1834,82 @@ impl CapabilityPipeline {
 
     pub fn parameter_schemas(&self) -> Vec<StudioSchema> {
         studio_parameter_schemas()
+    }
+
+    /// Returns the canonical `v1` capability registry with all Stage 6 backend descriptors.
+    pub fn capabilities(&self) -> CapabilityRegistry {
+        CapabilityRegistry::v1_default()
+    }
+
+    /// Resolves a registered backend descriptor by capability ID and optional backend ID
+    /// (falling back to the capability's default backend when `requested_backend` is `None`).
+    pub fn resolve_backend(
+        &self,
+        registry: &CapabilityRegistry,
+        capability_id: &str,
+        requested_backend: Option<&str>,
+    ) -> Result<BackendDescriptor, AgentError> {
+        match requested_backend {
+            Some(bid) => registry
+                .find_backend(capability_id, bid)
+                .cloned()
+                .ok_or_else(|| {
+                    AgentError::UnsupportedCapability(format!(
+                        "backend '{bid}' not registered for capability '{capability_id}'"
+                    ))
+                }),
+            None => registry
+                .default_backend(capability_id)
+                .cloned()
+                .ok_or_else(|| {
+                    AgentError::UnsupportedCapability(format!(
+                        "capability '{capability_id}' has no registered default backend"
+                    ))
+                }),
+        }
+    }
+
+    /// Dispatches a Stage 6 backend invocation directly through Desktop Studio's unified
+    /// capability interface without constructing an external JSON request.
+    pub fn dispatch_backend(
+        &self,
+        session: &mut AgentSession,
+        capability_id: impl Into<String>,
+        backend_id: Option<&str>,
+        action: impl Into<String>,
+        params: BTreeMap<String, JsonValue>,
+    ) -> Result<BackendExecutionReport, AgentError> {
+        let req = AgentRequest::new(
+            "studio-dispatch",
+            AgentOperation::InvokeBackend {
+                capability_id: capability_id.into(),
+                backend_id: backend_id.map(str::to_string),
+                action: action.into(),
+                params,
+            },
+        );
+        session.preflight_request(&req)?;
+        match req.operation {
+            AgentOperation::InvokeBackend {
+                capability_id,
+                backend_id,
+                action,
+                params,
+            } => match self.execute_real_backend(
+                session,
+                false,
+                capability_id,
+                backend_id,
+                action,
+                params,
+            )? {
+                ResponsePayload::BackendCompleted(rep) => Ok(rep),
+                other => Err(AgentError::ValidationFailed(format!(
+                    "unexpected payload from InvokeBackend: {other:?}"
+                ))),
+            },
+            _ => unreachable!(),
+        }
     }
 
     /// Executes `CAD (brep-kernel mm/Z-up) -> SpatialFrame (m/Y-up) -> FEM (fem) -> Export (STEP + JSON)`.
@@ -1925,6 +2114,22 @@ impl CapabilityPipeline {
                     Err(err) => AgentResponse::err(req_id, &err),
                 }
             }
+            AgentOperation::InvokeBackend {
+                capability_id,
+                backend_id,
+                action,
+                params,
+            } => match self.execute_real_backend(
+                session,
+                dry_run,
+                capability_id,
+                backend_id,
+                action,
+                params,
+            ) {
+                Ok(payload) => AgentResponse::ok(req_id, payload),
+                Err(err) => AgentResponse::err(req_id, &err),
+            },
             _ => session.execute_request(req),
         }
     }
@@ -2228,6 +2433,811 @@ impl CapabilityPipeline {
             all_passed,
         }))
     }
+
+    fn execute_real_backend(
+        &self,
+        session: &mut AgentSession,
+        dry_run: bool,
+        capability_id: String,
+        requested_backend: Option<String>,
+        action: String,
+        params: BTreeMap<String, JsonValue>,
+    ) -> Result<ResponsePayload, AgentError> {
+        let reg = self.capabilities();
+        let backend = self.resolve_backend(&reg, &capability_id, requested_backend.as_deref())?;
+        let mut metrics = BTreeMap::new();
+        let mut details = BTreeMap::new();
+        let mut output_uri: Option<String> = None;
+
+        match (capability_id.as_str(), backend.id.as_str()) {
+            ("numerics.compute", "faer") => {
+                let n = param_usize(&params, "size", 6).clamp(2, 64);
+                let mut a = DMatrix::zeros(n, n);
+                let mut b_vec = Vec::with_capacity(n);
+                let mut triplets = Vec::new();
+                for i in 0..n {
+                    a[(i, i)] = 4.0;
+                    triplets.push((i, i, 4.0));
+                    if i + 1 < n {
+                        a[(i, i + 1)] = -1.0;
+                        a[(i + 1, i)] = -1.0;
+                        triplets.push((i, i + 1, -1.0));
+                        triplets.push((i + 1, i, -1.0));
+                    }
+                    b_vec.push((i + 1) as f64);
+                }
+                let rhs = DVector::from_vec(b_vec);
+                let x_chol = a
+                    .solve_cholesky_faer(&rhs)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let x_lu = a
+                    .solve_lu_faer(&rhs)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let csr = NumCsrMatrix::from_triplets(n, n, &triplets)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let x_sparse = csr
+                    .cholesky_solve_faer(&rhs)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let ax = csr
+                    .mul_vec(&x_sparse)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let mut res_sq = 0.0;
+                let mut max_diff = 0.0_f64;
+                for i in 0..n {
+                    let r = ax.data[i] - rhs.data[i];
+                    res_sq += r * r;
+                    max_diff = max_diff
+                        .max((x_chol.data[i] - x_sparse.data[i]).abs())
+                        .max((x_lu.data[i] - x_sparse.data[i]).abs());
+                }
+                metrics.insert("dim".into(), n as f64);
+                metrics.insert("sparse_residual_l2".into(), res_sq.sqrt());
+                metrics.insert("dense_sparse_max_diff".into(), max_diff);
+                details.insert("solvers".into(), "faer::{cholesky,lu,sparse_llt}".into());
+            }
+            ("numerics.compute", "rustfft") => {
+                let n = param_usize(&params, "size", 96).clamp(2, 16384);
+                let plan = FftPlan::new(n)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let input: Vec<NumComplex> = (0..n)
+                    .map(|k| {
+                        let t = TAU * 3.0 * (k as f64) / (n as f64);
+                        NumComplex::new(t.cos() + 0.5 * (2.0 * t).sin(), 0.0)
+                    })
+                    .collect();
+                let spectrum = plan
+                    .forward(&input)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let recovered = plan
+                    .inverse(&spectrum)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let max_err = input
+                    .iter()
+                    .zip(&recovered)
+                    .map(|(a, b)| ((a.re - b.re).powi(2) + (a.im - b.im).powi(2)).sqrt())
+                    .fold(0.0_f64, f64::max);
+                let peak_bin = spectrum
+                    .iter()
+                    .take(n / 2 + 1)
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.norm().total_cmp(&b.norm()))
+                    .map_or(0, |(idx, _)| idx);
+                metrics.insert("fft_len".into(), n as f64);
+                metrics.insert("roundtrip_max_err".into(), max_err);
+                metrics.insert("peak_bin".into(), peak_bin as f64);
+                details.insert("plan".into(), "rustfft::FftPlan".into());
+            }
+            ("numerics.compute", "nedo_fairing") => {
+                let grid = param_usize(&params, "size", 8).clamp(4, 24);
+                let iters = param_usize(&params, "iters", 60).clamp(5, 300);
+                let stiff_ratio = param_f64(&params, "stiff_ratio", 10.0).clamp(1.0, 1000.0) as f32;
+                let prob = MeshFairingProblem::perturbed_patch(grid, grid, 1.0, 1.0, stiff_ratio)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let cmp = compare_fairing_solvers(&prob, iters, NedoConfig::default())
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                metrics.insert("initial_energy".into(), f64::from(cmp.initial_energy));
+                metrics.insert("nedo_energy".into(), f64::from(cmp.nedo_energy));
+                metrics.insert("cg_energy".into(), f64::from(cmp.cg_energy));
+                metrics.insert("gd_energy".into(), f64::from(cmp.gd_energy));
+                metrics.insert("nedo_grad_rms".into(), f64::from(cmp.nedo_grad_rms));
+                metrics.insert("cg_grad_rms".into(), f64::from(cmp.cg_grad_rms));
+                details.insert("pilot".into(), "numerics::nedo::MeshFairingProblem".into());
+            }
+            ("asset_db.query", "rkyv_lz4") => {
+                let n_nodes = param_usize(&params, "nodes", 16).clamp(3, 1024);
+                let mut edges = Vec::with_capacity(n_nodes);
+                for i in 0..(n_nodes - 1) {
+                    edges.push((i as u32, (i + 1) as u32));
+                }
+                let csr = PackedCsrGraph::from_dense_dag_edges(n_nodes as u32, &edges);
+                let bytes = csr
+                    .to_rkyv_lz4_bytes()
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let validated =
+                    PackedCsrGraph::access_rkyv_lz4(&bytes, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                        .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let archived = validated
+                    .archived()
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let roundtrip =
+                    PackedCsrGraph::from_rkyv_lz4_bytes(&bytes, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                        .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let snap: PackedCsrGraphSnapshot = roundtrip.to_snapshot();
+                let reencoded = encode_rkyv_lz4(&snap)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let decoded_snap: PackedCsrGraphSnapshot = decode_rkyv_lz4(&reencoded)
+                    .and_then(|a| a.deserialize())
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let sha = sha256_hex(&bytes);
+                let uri = param_str(&params, "output_uri", "assetdb://snapshots/graph.bsdc");
+                if !dry_run {
+                    let mut meta = BTreeMap::new();
+                    meta.insert("format".into(), "bsdc-rkyv-lz4".into());
+                    meta.insert("sha256".into(), sha.clone());
+                    session.doc.db.upsert(uri, AssetKind::Generic, bytes.clone(), meta);
+                }
+                output_uri = Some(uri.to_string());
+                metrics.insert("node_count".into(), roundtrip.node_count() as f64);
+                metrics.insert("edge_count".into(), roundtrip.edge_count() as f64);
+                metrics.insert("archived_nodes".into(), archived.idx_to_id.len() as f64);
+                metrics.insert("compressed_bytes".into(), bytes.len() as f64);
+                metrics.insert("uncompressed_bytes".into(), validated.uncompressed_len() as f64);
+                metrics.insert(
+                    "snapshot_node_match".into(),
+                    if decoded_snap.idx_to_id.len() == n_nodes { 1.0 } else { 0.0 },
+                );
+                details.insert("sha256".into(), sha);
+                details.insert("codec".into(), "asset_db::codec::bsdc-rkyv-lz4".into());
+            }
+            ("asset_db.query", "bsdb_v1") => {
+                let count = session.doc.db.records().count();
+                metrics.insert("asset_count".into(), count as f64);
+                details.insert("store".into(), "asset_db::AssetDb".into());
+            }
+            ("geometry.mesh_ops", "parry3d") => {
+                let src = SourceMesh::parametric_solid(
+                    ParametricSolidKind::ChamferedBlock,
+                    [0.4, 0.3, 0.2],
+                    0.02,
+                    4,
+                )
+                .map_err(AgentError::ValidationFailed)?;
+                let tris: Vec<[u32; 3]> = src
+                    .indices
+                    .iter()
+                    .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
+                    .collect();
+                let query = SpatialMeshQuery::from_triangles_f32(&src.positions, &tris, false)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let proj = query.project_point(MkVec3::new(0.8, 0.0, 0.0), false);
+                let ray_hit = query.cast_ray(
+                    MkVec3::new(2.0, 0.0, 0.0),
+                    MkVec3::new(-1.0, 0.0, 0.0),
+                    10.0,
+                    false,
+                    RayCulling::TwoSided,
+                );
+                let contact = query.contact_with_sphere(MkVec3::new(0.2, 0.0, 0.0), 0.12, 0.5);
+                metrics.insert("triangle_count".into(), query.triangle_count() as f64);
+                metrics.insert("proj_distance".into(), proj.distance);
+                metrics.insert("ray_hit".into(), if ray_hit.is_some() { 1.0 } else { 0.0 });
+                metrics.insert(
+                    "ray_toi".into(),
+                    ray_hit.map_or(-1.0, |h| h.time_of_impact),
+                );
+                metrics.insert(
+                    "contact_found".into(),
+                    if contact.is_some() { 1.0 } else { 0.0 },
+                );
+                details.insert("engine".into(), "parry3d::shape::TriMesh+Bvh".into());
+            }
+            ("geometry.mesh_ops", "robust") => {
+                let o2 = orient2d([0.0, 0.0], [1.0, 0.0], [0.0, 1.0])
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let o3 = orient3d(
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                )
+                .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let ic = incircle([0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.25, 0.25])
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let is = insphere(
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.1, 0.1, 0.1],
+                )
+                .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let pit = point_in_tetrahedron(
+                    [0.1, 0.1, 0.1],
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                )
+                .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                metrics.insert("orient2d".into(), f64::from(o2));
+                metrics.insert("orient3d".into(), f64::from(o3));
+                metrics.insert("incircle".into(), f64::from(ic));
+                metrics.insert("insphere".into(), f64::from(is));
+                metrics.insert("point_in_tet".into(), f64::from(pit));
+                details.insert("engine".into(), "robust::Shewchuk".into());
+            }
+            ("geometry.mesh_ops", "meshopt") => {
+                let src = SourceMesh::parametric_solid(
+                    ParametricSolidKind::FilletedBracket,
+                    [0.24, 0.14, 0.08],
+                    0.012,
+                    8,
+                )
+                .map_err(AgentError::ValidationFailed)?;
+                let tris: Vec<[u32; 3]> = src
+                    .indices
+                    .iter()
+                    .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
+                    .collect();
+                let before = analyze_acmr(&tris, src.positions.len());
+                let (opt_pos, _opt_norm, _opt_col, opt_tris) =
+                    optimize_mesh_pipeline(&src.positions, &src.normals, &src.colors, &tris);
+                let after = analyze_acmr(&opt_tris, opt_pos.len());
+                let target_tris = (opt_tris.len() / 2).max(4);
+                let simplified = simplify_qem(&opt_pos, &opt_tris, target_tris, 0.05, true);
+                let meshlets = build_meshlets(&opt_pos, &opt_tris, 64, 124, 0.5);
+                metrics.insert("source_tris".into(), tris.len() as f64);
+                metrics.insert("acmr_before".into(), f64::from(before.acmr));
+                metrics.insert("acmr_after".into(), f64::from(after.acmr));
+                metrics.insert("simplified_tris".into(), simplified.indices.len() as f64);
+                metrics.insert("simplify_rel_err".into(), f64::from(simplified.relative_error));
+                metrics.insert("meshlet_count".into(), meshlets.descriptors.len() as f64);
+                details.insert("engine".into(), "meshopt 0.7.0".into());
+            }
+            ("rendering.invoke_headless", backend_id @ ("embree4" | "studio_bvh" | "bvh_reference")) => {
+                let width = param_usize(&params, "width", 24).clamp(4, 512) as u32;
+                let height = param_usize(&params, "height", 24).clamp(4, 512) as u32;
+                let spp = param_usize(&params, "samples_per_pixel", 2).clamp(1, 64) as u32;
+                let seed = param_usize(&params, "seed", 42) as u32;
+                let out_uri = param_str(&params, "output_uri", "renders/stage6_cpu_rt.hdr");
+
+                if backend_id == "bvh_reference" {
+                    let scene = build_agent_pt_scene(session)
+                        .map_err(|e| AgentError::ValidationFailed(e))?;
+                    let out = render_candidate(
+                        &scene,
+                        RenderParams {
+                            width,
+                            height,
+                            spp,
+                            max_depth: 4,
+                            seed: u64::from(seed),
+                            allow_indirect: true,
+                        },
+                    );
+                    let hdr = encode_hdr_frame(width, height, &pack_vec3_rgba32f(&out.radiance));
+                    let sha = sha256_hex(&hdr);
+                    if !dry_run {
+                        session.doc.db.upsert(out_uri, AssetKind::Texture, hdr, BTreeMap::new());
+                    }
+                    output_uri = Some(out_uri.to_string());
+                    metrics.insert("width".into(), f64::from(width));
+                    metrics.insert("height".into(), f64::from(height));
+                    details.insert("active_backend".into(), "BvhReference".into());
+                    details.insert("sha256".into(), sha);
+                } else {
+                    let requested = if backend_id == "embree4" {
+                        CpuRtBackend::Embree4
+                    } else {
+                        CpuRtBackend::BuiltinBvh
+                    };
+                    let (rt_scene, cam, env) = build_agent_rt_scene(session);
+                    let accel = build_cpu_rt_accel(&rt_scene, requested)
+                        .map_err(|e| AgentError::UnsupportedCapability(e.to_string()))?;
+                    let mut opts = RtRenderOptions::default();
+                    opts.params = RtRenderParams {
+                        width,
+                        height,
+                        samples_per_dispatch: spp,
+                        max_bounces: 4,
+                        base_seed: seed,
+                        readback_hdr: true,
+                        ..RtRenderParams::default()
+                    };
+                    opts.output_aovs = true;
+                    opts.readback_display = true;
+                    let rt_out = cpu_trace_with_accel(
+                        &rt_scene,
+                        accel.as_ref(),
+                        &cam,
+                        &env,
+                        None,
+                        None,
+                        &opts,
+                    )
+                    .map_err(AgentError::ValidationFailed)?;
+                    let hdr_flat: Vec<f32> = rt_out
+                        .hdr_rgba32f
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .flat_map(|px| px.iter().copied())
+                        .collect();
+                    let encoded = encode_hdr_frame(width, height, &hdr_flat);
+                    let sha = sha256_hex(&encoded);
+                    if !dry_run {
+                        let mut meta = BTreeMap::new();
+                        meta.insert("engine".into(), accel.backend_label().to_string());
+                        meta.insert("sha256".into(), sha.clone());
+                        session.doc.db.upsert(out_uri, AssetKind::Texture, encoded, meta);
+                    }
+                    output_uri = Some(out_uri.to_string());
+                    metrics.insert("width".into(), f64::from(width));
+                    metrics.insert("height".into(), f64::from(height));
+                    metrics.insert("total_rays".into(), rt_out.total_rays as f64);
+                    metrics.insert("build_ms".into(), accel.build_ms());
+                    metrics.insert("wall_ms".into(), rt_out.wall_ms);
+                    metrics.insert("triangle_count".into(), accel.triangle_count() as f64);
+                    details.insert("active_backend".into(), accel.backend_label().to_string());
+                    details.insert("sha256".into(), sha);
+                }
+            }
+            ("code_intel.analyze", "tree_sitter_cst") => {
+                let lang_str = param_str(&params, "language", "rust");
+                let lang = match lang_str.to_ascii_lowercase().as_str() {
+                    "python" | "py" => SyntaxLanguage::Python,
+                    "json" => SyntaxLanguage::Json,
+                    _ => SyntaxLanguage::Rust,
+                };
+                let default_src = "pub fn compute_sum(a: i32, b: i32) -> i32 {\n    let s = a + b;\n    s\n}\n";
+                let src = param_str(&params, "source", default_src);
+                let mut buf = TextBuffer::from_str(src);
+                let mut cst = CstDocument::new(lang)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                cst.parse_full(&buf)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                if param_bool(&params, "apply_incremental_edit", false) && buf.len_bytes() >= 1 {
+                    let end = buf.len_bytes();
+                    let _ = cst.apply_edit_and_replace(&mut buf, end..end, "\n// edited\n");
+                }
+                let folds = cst.fold_ranges();
+                let errors = cst.collect_errors(16);
+                let root_kind = cst
+                    .tree()
+                    .map_or("none", |t| t.root_node().kind())
+                    .to_string();
+                metrics.insert("fold_count".into(), folds.len() as f64);
+                metrics.insert("error_count".into(), errors.len() as f64);
+                metrics.insert("has_errors".into(), if cst.has_errors() { 1.0 } else { 0.0 });
+                details.insert("language".into(), lang.as_str().to_string());
+                details.insert("root_kind".into(), root_kind);
+            }
+            ("code_intel.analyze", "tree_sitter_index") => {
+                let default_src = "pub fn entry_point() -> i32 { helper_fn() }\nfn helper_fn() -> i32 { 42 }\nfn dead_fn() -> i32 { 0 }\n";
+                let src = param_str(&params, "source", default_src);
+                let idx = SemanticIndex::build(&[("src/lib.rs", src, Lang::Rust)]);
+                let dead = idx.dead_functions();
+                metrics.insert("definition_count".into(), idx.definitions.len() as f64);
+                metrics.insert("reference_count".into(), idx.references.len() as f64);
+                metrics.insert("call_edge_sources".into(), idx.call_edges.len() as f64);
+                metrics.insert("dead_fn_count".into(), dead.len() as f64);
+                details.insert("indexer".into(), "semantic_index::cst_index".into());
+            }
+            ("nodegraph.execute_wasm", "wasmi_sandbox") => {
+                let a = param_f64(&params, "a", 3.5);
+                let b = param_f64(&params, "b", 1.25);
+                let export_name = param_str(&params, "export_name", "eval");
+                let max_fuel = param_usize(&params, "max_fuel", 100_000) as u64;
+                let wasm_bytes = if let Some(hex) = params.get("wasm_hex").and_then(|v| v.as_str().ok()) {
+                    decode_hex_bytes(hex)?
+                } else {
+                    DEFAULT_EVAL_WASM.to_vec()
+                };
+                let sandbox = WasmiSandbox::new();
+                let outputs = sandbox
+                    .eval_node(
+                        &wasm_bytes,
+                        export_name,
+                        &[NgValue::F64(a), NgValue::F64(b)],
+                        &[NgValueType::F64],
+                        WasmLimits {
+                            max_fuel,
+                            max_memory_bytes: 1024 * 1024,
+                        },
+                    )
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let out_val = match outputs.first() {
+                    Some(NgValue::F64(v)) => *v,
+                    other => {
+                        return Err(AgentError::ValidationFailed(format!(
+                            "unexpected wasmi output: {other:?}"
+                        )));
+                    }
+                };
+                metrics.insert("result_f64".into(), out_val);
+                metrics.insert("fuel_limit".into(), max_fuel as f64);
+                details.insert("sandbox".into(), sandbox.backend_name().to_string());
+                details.insert("export".into(), export_name.to_string());
+            }
+            ("physics.rigid_body", backend_id @ ("rapier3d" | "builtin_pgs")) => {
+                let steps = param_usize(&params, "steps", 20).clamp(1, 5000);
+                let dt_s = param_f64(&params, "dt_s", 1.0 / 60.0).clamp(1e-5, 0.1);
+                let drop_height_m = param_f64(&params, "drop_height_m", 1.5);
+                let rb_backend = if backend_id == "rapier3d" {
+                    RigidBackend::Rapier3d
+                } else {
+                    RigidBackend::BuiltinPgs
+                };
+                let body = GameRigidBodyDesc {
+                    part_id: "stage6_box".into(),
+                    source_asset: AssetId(0),
+                    unit: LengthUnit::Meters,
+                    up_axis: UpAxis::YUp,
+                    mass_kg: 12.0,
+                    center_of_mass: [0.0, 0.0, 0.0],
+                    half_extents_m: [0.25, 0.25, 0.25],
+                    inertia_diag: [0.5, 0.5, 0.5],
+                    inertia_off_diag: [0.0, 0.0, 0.0],
+                    friction_coeff: 0.6,
+                    restitution_coeff: 0.2,
+                    yield_strength_pa: 2.5e8,
+                    fem_safety_factor: None,
+                    mesh_triangles: 12,
+                };
+                let outcome = execute_real_rigid_body_sim_with_backend(
+                    &body,
+                    drop_height_m,
+                    steps,
+                    dt_s,
+                    rb_backend,
+                )
+                .map_err(AgentError::ValidationFailed)?;
+                metrics.insert("steps".into(), outcome.steps as f64);
+                metrics.insert("initial_y_m".into(), outcome.initial_y_m);
+                metrics.insert("final_y_m".into(), outcome.final_y_m);
+                metrics.insert("final_vy_m_s".into(), outcome.final_vy_m_s);
+                metrics.insert("mass_kg".into(), outcome.mass_kg);
+                details.insert("solver".into(), format!("{rb_backend:?}"));
+            }
+            ("physics.soft_body", "nedo_soft_body") => {
+                let nx = param_usize(&params, "nx", 6).clamp(2, 24);
+                let ny = param_usize(&params, "ny", 6).clamp(2, 24);
+                let report = execute_real_soft_body_nedo(nx, ny, NedoExecMode::Cpu)
+                    .map_err(AgentError::ValidationFailed)?;
+                metrics.insert("substeps_run".into(), report.substeps_run as f64);
+                metrics.insert("initial_energy".into(), report.initial_energy);
+                metrics.insert("final_energy".into(), report.final_energy);
+                metrics.insert("initial_grad_rms".into(), f64::from(report.initial_grad_rms));
+                metrics.insert("final_grad_rms".into(), f64::from(report.final_grad_rms));
+                details.insert("tier_label".into(), report.tier_label);
+            }
+            ("physics.soft_body", "pure_xpbd") => {
+                let def = SoftBodyConfig::default();
+                let pure = SoftBodyConfig::pure_xpbd_profile();
+                def.validate()
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                pure.validate()
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                metrics.insert("default_steps".into(), def.steps as f64);
+                metrics.insert("default_substeps".into(), def.substeps as f64);
+                metrics.insert(
+                    "pure_xpbd_ablation_disabled".into(),
+                    if !pure.correction_ablation.enable_final_damping_ramp
+                        && !pure.correction_ablation.enable_post_sim_projection
+                        && !pure.correction_ablation.enable_final_joint_clamp
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+                details.insert("profile".into(), "SoftBodyConfig::pure_xpbd_profile".into());
+            }
+            ("simulation.fem", "fem_direct_factor") => {
+                let mesh = TetMesh::structured_box(0.5, 0.1, 0.1, 4, 2, 2);
+                let n_dofs = mesh.nodes.len() * 3;
+                let cfg = default_fem_config();
+                let mut builder = CsrBuilder::new(n_dofs, cfg.max_dofs)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                // Build SPD stiffness proxy via beam + 3D linear elasticity solve via DirectFactor.
+                let idx = |i: usize, j: usize, k: usize| (k * 3 + j) * 5 + i;
+                let mut dirichlet = Vec::new();
+                let mut forces = Vec::new();
+                for k in 0..=2 {
+                    for j in 0..=2 {
+                        let nid = idx(0, j, k);
+                        dirichlet.push((nid * 3, 0.0));
+                        dirichlet.push((nid * 3 + 1, 0.0));
+                        dirichlet.push((nid * 3 + 2, 0.0));
+                        forces.push((idx(4, j, k), FemVec3::new(0.0, -500.0, 0.0)));
+                    }
+                }
+                let mat = MaterialSpec::structural_steel();
+                let u = solve_tet3d_elasticity(
+                    &mesh,
+                    mat.youngs_modulus_pa,
+                    mat.poisson_ratio,
+                    &dirichlet,
+                    &forces,
+                    &cfg,
+                )
+                .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let max_disp = u.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+
+                // Also exercise reusable DirectFactor directly over a tridiagonal SPD CSR matrix.
+                let mut rhs1 = vec![1.0_f64; n_dofs];
+                let mut rhs2 = vec![2.0_f64; n_dofs];
+                for i in 0..n_dofs {
+                    builder.add_entry(i, i, 4.0);
+                    if i + 1 < n_dofs {
+                        builder.add_entry(i, i + 1, -1.0);
+                        builder.add_entry(i + 1, i, -1.0);
+                    }
+                }
+                builder
+                    .apply_dirichlet(&mut rhs1, &[(0, 0.0)])
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let mut builder2 = CsrBuilder::new(n_dofs, cfg.max_dofs)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                for i in 0..n_dofs {
+                    builder2.add_entry(i, i, 4.0);
+                    if i + 1 < n_dofs {
+                        builder2.add_entry(i, i + 1, -1.0);
+                        builder2.add_entry(i + 1, i, -1.0);
+                    }
+                }
+                builder2
+                    .apply_dirichlet(&mut rhs2, &[(0, 0.0)])
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let factor = builder
+                    .finish()
+                    .factorize_direct()
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let sol1 = factor
+                    .solve(&rhs1)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                let sol2 = factor
+                    .solve(&rhs2)
+                    .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
+                metrics.insert("dof_count".into(), n_dofs as f64);
+                metrics.insert("tet_max_disp_m".into(), max_disp);
+                metrics.insert(
+                    "multi_loadcase_ratio".into(),
+                    sol2.last().copied().unwrap_or(0.0)
+                        / sol1.last().copied().unwrap_or(1.0).max(1e-12),
+                );
+                details.insert("factorizer".into(), "fem::solver::DirectFactor".into());
+            }
+            ("simulation.fem", "fem_nonlinear_nedo") => {
+                let model_name = param_str(&params, "model", "stable_neohookean");
+                let model = if model_name.eq_ignore_ascii_case("st_venant_kirchhoff") {
+                    HyperelasticModel::StVenantKirchhoff
+                } else {
+                    HyperelasticModel::StableNeoHookean
+                };
+                let mut mat = MaterialSpec::structural_steel();
+                mat.youngs_modulus_pa = 1.0e5;
+                mat.poisson_ratio = 0.35;
+                let nl = execute_real_fem_nonlinear([1.0, 0.25, 0.25], &mat, -18.0, model)
+                    .map_err(AgentError::ValidationFailed)?;
+                let max_disp = nl
+                    .displacements
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0_f64, f64::max);
+                metrics.insert("min_tet_jacobian".into(), nl.min_tet_jacobian);
+                metrics.insert("max_disp_m".into(), max_disp);
+                metrics.insert("initial_energy".into(), f64::from(nl.report.initial_energy));
+                metrics.insert("final_energy".into(), f64::from(nl.report.final_energy));
+                metrics.insert(
+                    "initial_grad_rms".into(),
+                    f64::from(nl.report.initial_grad_rms),
+                );
+                metrics.insert("final_grad_rms".into(), f64::from(nl.report.final_grad_rms));
+                metrics.insert("iterations".into(), nl.report.iterations as f64);
+                details.insert("model".into(), format!("{model:?}"));
+                details.insert("solver".into(), "fem::nonlinear::solve_tet3d_nonlinear_nedo".into());
+            }
+            _ => {
+                return Err(AgentError::UnsupportedCapability(format!(
+                    "no Layer-3 runtime handler wired for '{capability_id}' backend '{}'",
+                    backend.id
+                )));
+            }
+        }
+
+        Ok(ResponsePayload::BackendCompleted(BackendExecutionReport {
+            capability_id,
+            backend_id: backend.id,
+            provider: backend.provider,
+            maturity: backend.maturity,
+            action,
+            metrics,
+            details,
+            output_uri,
+        }))
+    }
+}
+
+/// Minimal valid WASM 1.0 module exporting `eval(f64, f64) -> f64` computing `a * 2.0 + b`.
+const DEFAULT_EVAL_WASM: &[u8] = &[
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // WASM magic + v1
+    0x01, 0x07, 0x01, 0x60, 0x02, 0x7c, 0x7c, 0x01, 0x7c, // Type section: (f64, f64) -> f64
+    0x03, 0x02, 0x01, 0x00, // Function section: func 0 -> type 0
+    0x07, 0x08, 0x01, 0x04, b'e', b'v', b'a', b'l', 0x00, 0x00, // Export section: "eval" -> func 0
+    0x0a, 0x13, 0x01, 0x11, 0x00, // Code section: 1 func, 17-byte body, 0 locals
+    0x20, 0x00, // local.get 0
+    0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, // f64.const 2.0
+    0xa2, // f64.mul
+    0x20, 0x01, // local.get 1
+    0xa0, // f64.add
+    0x0b, // end
+];
+
+fn param_usize(params: &BTreeMap<String, JsonValue>, key: &str, default: usize) -> usize {
+    params
+        .get(key)
+        .and_then(|v| v.as_usize().ok())
+        .unwrap_or(default)
+}
+
+fn param_f64(params: &BTreeMap<String, JsonValue>, key: &str, default: f64) -> f64 {
+    params
+        .get(key)
+        .and_then(|v| v.as_f64().ok())
+        .unwrap_or(default)
+}
+
+fn param_bool(params: &BTreeMap<String, JsonValue>, key: &str, default: bool) -> bool {
+    params
+        .get(key)
+        .and_then(|v| v.as_bool().ok())
+        .unwrap_or(default)
+}
+
+fn param_str<'a>(params: &'a BTreeMap<String, JsonValue>, key: &str, default: &'a str) -> &'a str {
+    params
+        .get(key)
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or(default)
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, AgentError> {
+    let clean = hex.trim();
+    if !clean.len().is_multiple_of(2) {
+        return Err(AgentError::ValidationFailed(
+            "wasm_hex must have even length".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| AgentError::ValidationFailed("invalid UTF-8 in wasm_hex".to_string()))?;
+        let byte = u8::from_str_radix(s, 16)
+            .map_err(|_| AgentError::ValidationFailed("invalid hex byte in wasm_hex".to_string()))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn push_rt_box(
+    tris: &mut Vec<GpuRtTriangle>,
+    center: [f32; 3],
+    half_ext: [f32; 3],
+    material_id: u32,
+) {
+    let [cx, cy, cz] = center;
+    let [hx, hy, hz] = half_ext;
+    let c = [
+        [cx - hx, cy - hy, cz - hz],
+        [cx + hx, cy - hy, cz - hz],
+        [cx + hx, cy + hy, cz - hz],
+        [cx - hx, cy + hy, cz - hz],
+        [cx - hx, cy - hy, cz + hz],
+        [cx + hx, cy - hy, cz + hz],
+        [cx + hx, cy + hy, cz + hz],
+        [cx - hx, cy + hy, cz + hz],
+    ];
+    let quads = [
+        ([4, 5, 6, 7], [0.0, 0.0, 1.0]),
+        ([1, 0, 3, 2], [0.0, 0.0, -1.0]),
+        ([0, 4, 7, 3], [-1.0, 0.0, 0.0]),
+        ([5, 1, 2, 6], [1.0, 0.0, 0.0]),
+        ([7, 6, 2, 3], [0.0, 1.0, 0.0]),
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+    ];
+    for ([a, b, c_i, d], n) in quads {
+        for (p0, p1, p2) in [(c[a], c[b], c[c_i]), (c[a], c[c_i], c[d])] {
+            tris.push(GpuRtTriangle {
+                p0,
+                material_id,
+                e1: [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+                light_id: INVALID_ID,
+                e2: [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+                flags: 0,
+                n0: n,
+                tangent_sign: 1.0,
+                n1: n,
+                _pad1: 0,
+                n2: n,
+                _pad2: 0,
+                t0: [1.0, 0.0, 0.0],
+                _pad3: 0,
+                t1: [1.0, 0.0, 0.0],
+                _pad4: 0,
+                t2: [1.0, 0.0, 0.0],
+                _pad5: 0,
+                uv0: [0.0, 0.0],
+                uv1: [1.0, 0.0],
+                uv2: [0.0, 1.0],
+                _pad6: [0, 0],
+            });
+        }
+    }
+}
+
+fn build_agent_rt_scene(session: &AgentSession) -> (RtScene, RtCamera, RtEnvironment) {
+    let mut rt_scene = RtScene::default();
+    rt_scene.materials.push(GpuRtMaterial {
+        base_color: [0.35, 0.38, 0.42],
+        roughness: 0.85,
+        material_type: MAT_DIFFUSE,
+        ..GpuRtMaterial::default()
+    });
+    push_rt_box(&mut rt_scene.triangles, [0.0, -0.05, 0.0], [12.0, 0.05, 12.0], 0);
+
+    let mut look_target = [0.0_f32, 0.8, 0.0];
+    let mut first = true;
+    for (ent_id, ent) in session.entities() {
+        let m = session.materials().get(ent_id);
+        let mat = if let Some(mat) = m {
+            GpuRtMaterial {
+                base_color: [
+                    mat.base_color[0] as f32,
+                    mat.base_color[1] as f32,
+                    mat.base_color[2] as f32,
+                ],
+                roughness: (mat.roughness as f32).max(0.05),
+                metallic: mat.metallic as f32,
+                material_type: MAT_DIFFUSE,
+                ..GpuRtMaterial::default()
+            }
+        } else {
+            GpuRtMaterial {
+                base_color: [0.7, 0.72, 0.76],
+                roughness: 0.5,
+                material_type: MAT_DIFFUSE,
+                ..GpuRtMaterial::default()
+            }
+        };
+        let mat_idx = rt_scene.materials.len() as u32;
+        rt_scene.materials.push(mat);
+        push_rt_box(
+            &mut rt_scene.triangles,
+            [ent.pos[0] as f32, ent.pos[1] as f32, ent.pos[2] as f32],
+            [
+                (ent.scale[0] * 0.5) as f32,
+                (ent.scale[1] * 0.5) as f32,
+                (ent.scale[2] * 0.5) as f32,
+            ],
+            mat_idx,
+        );
+        if first {
+            look_target = [ent.pos[0] as f32, ent.pos[1] as f32, ent.pos[2] as f32];
+            first = false;
+        }
+    }
+
+    let cam = RtCamera::look_at(
+        [look_target[0], look_target[1] + 1.8, look_target[2] + 4.8],
+        look_target,
+        [0.0, 1.0, 0.0],
+        45.0_f32.to_radians(),
+        0.0,
+        5.0,
+    );
+    let env = RtEnvironment::default();
+    (rt_scene, cam, env)
 }
 
 fn push_pt_box(

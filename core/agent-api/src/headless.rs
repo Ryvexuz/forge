@@ -270,6 +270,31 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
             }
             Ok(())
         }
+        AgentOperation::InvokeBackend {
+            capability_id,
+            backend_id,
+            action,
+            ..
+        } => {
+            check_cap_allowed(session, capability_id)?;
+            if action.trim().is_empty() {
+                return Err(AgentError::ValidationFailed(
+                    "InvokeBackend action must not be empty".to_string(),
+                ));
+            }
+            if let Some(bid) = backend_id {
+                if session.capabilities.find_backend(capability_id, bid).is_none() {
+                    return Err(AgentError::UnsupportedCapability(format!(
+                        "backend '{bid}' is not registered for capability '{capability_id}'"
+                    )));
+                }
+            } else if session.capabilities.default_backend(capability_id).is_none() {
+                return Err(AgentError::UnsupportedCapability(format!(
+                    "capability '{capability_id}' has no registered default backend"
+                )));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -483,6 +508,11 @@ fn dispatch_layer0_operation(
         AgentOperation::RunControlledComparison { .. } => Err(AgentError::UnsupportedCapability(
             "visual_eval.compare requires Layer-3 CapabilityPipeline (mediaio::visual_eval); Layer-0 mock removed".to_string(),
         )),
+        AgentOperation::InvokeBackend { capability_id, .. } => {
+            Err(AgentError::UnsupportedCapability(format!(
+                "{capability_id} requires Layer-3 CapabilityPipeline dispatch; Layer-0 mock prohibited"
+            )))
+        }
         AgentOperation::QueryAssetDb {
             uri_prefix,
             kind,
