@@ -6,6 +6,7 @@
 pub mod cluster;
 pub mod dag;
 pub mod mutable;
+pub mod optimize;
 pub mod quant;
 pub mod scene;
 pub mod voxel;

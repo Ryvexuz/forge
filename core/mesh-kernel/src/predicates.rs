@@ -1,11 +1,13 @@
 //! Adaptive exact signs of determinants of finite binary64 coordinates.
 //!
-//! The first-stage error bounds use unit roundoff, including the error in
-//! coordinate subtraction. Uncertain results use error-free sums and products,
-//! assembled into nonoverlapping floating-point expansions. Each component has
-//! a separate binary exponent: unlike an ordinary binary64 expansion, this
-//! preserves terms below the subnormal range and above the overflow threshold.
-//! No coordinate magnitude restriction is imposed on finite inputs.
+//! Normal-range predicates (`orient2d`, `orient3d`, `incircle`, `insphere`) delegate
+//! to `robust` (`MIT OR Apache-2.0`, Jonathan Shewchuk's adaptive exact arithmetic).
+//! Extreme exponents outside the `f64` normal product window (`filter_range`) fall back
+//! to exponent-tagged nonoverlapping expansions so even subnormals and `f64::MAX` remain
+//! exact without overflow or underflow.
+
+use crate::halfedge::Mesh;
+use std::collections::BTreeMap;
 
 /// A coordinate was NaN or infinite.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,17 +31,13 @@ pub fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> Result<i8, PredicateEr
     validate(&[a, b, c])?;
     let ac = [a[0] - c[0], a[1] - c[1]];
     let bc = [b[0] - c[0], b[1] - c[1]];
-    if filter_range(&[ac, bc]) {
-        let left = ac[0] * bc[1];
-        let right = ac[1] * bc[0];
-        let determinant = left - right;
-        let u = f64::EPSILON / 2.0;
-        // A two-product determinant, with rounded coordinate differences:
-        // the first-order bound is 3u; 16u^2 covers the higher-order terms.
-        let bound = (3.0 + 16.0 * u) * u * (left.abs() + right.abs());
-        if determinant.abs() > bound {
-            return Ok(sign(determinant));
-        }
+    if filter_range(&[a, b, c]) && filter_range(&[ac, bc]) {
+        let det = robust::orient2d(
+            robust::Coord { x: a[0], y: a[1] },
+            robust::Coord { x: b[0], y: b[1] },
+            robust::Coord { x: c[0], y: c[1] },
+        );
+        return Ok(sign(det));
     }
     let acx = Expansion::difference(a[0], c[0]);
     let acy = Expansion::difference(a[1], c[1]);
@@ -57,20 +55,30 @@ pub fn orient3d(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Result<i8
     let ad: [f64; 3] = std::array::from_fn(|i| a[i] - d[i]);
     let bd: [f64; 3] = std::array::from_fn(|i| b[i] - d[i]);
     let cd: [f64; 3] = std::array::from_fn(|i| c[i] - d[i]);
-    if filter_range(&[ad, bd, cd]) {
-        let p = [bd[0] * cd[1], cd[0] * ad[1], ad[0] * bd[1]];
-        let q = [cd[0] * bd[1], ad[0] * cd[1], bd[0] * ad[1]];
-        let determinant = ad[2] * (p[0] - q[0]) + bd[2] * (p[1] - q[1]) + cd[2] * (p[2] - q[2]);
-        let permanent = (p[0].abs() + q[0].abs()) * ad[2].abs()
-            + (p[1].abs() + q[1].abs()) * bd[2].abs()
-            + (p[2].abs() + q[2].abs()) * cd[2].abs();
-        let u = f64::EPSILON / 2.0;
-        // Six triple products and their subtractions give 7u at first
-        // order; the remaining terms are bounded by 56u^2.
-        let bound = (7.0 + 56.0 * u) * u * permanent;
-        if determinant.abs() > bound {
-            return Ok(sign(determinant));
-        }
+    if filter_range(&[a, b, c, d]) && filter_range(&[ad, bd, cd]) {
+        let det = robust::orient3d(
+            robust::Coord3D {
+                x: a[0],
+                y: a[1],
+                z: a[2],
+            },
+            robust::Coord3D {
+                x: b[0],
+                y: b[1],
+                z: b[2],
+            },
+            robust::Coord3D {
+                x: c[0],
+                y: c[1],
+                z: c[2],
+            },
+            robust::Coord3D {
+                x: d[0],
+                y: d[1],
+                z: d[2],
+            },
+        );
+        return Ok(sign(det));
     }
     let ad: [Expansion; 3] = std::array::from_fn(|i| Expansion::difference(a[i], d[i]));
     let bd: [Expansion; 3] = std::array::from_fn(|i| Expansion::difference(b[i], d[i]));
@@ -81,6 +89,165 @@ pub fn orient3d(a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> Result<i8
         .sub(ad[1].mul(&minor(0, 2)))
         .add(ad[2].mul(&minor(0, 1)))
         .sign())
+}
+
+/// Returns +1 if `d` lies inside the circumcircle of CCW `(a, b, c)`, -1 if outside,
+/// and 0 if cocircular, using `robust::incircle` adaptive Shewchuk arithmetic.
+pub fn incircle(
+    a: [f64; 2],
+    b: [f64; 2],
+    c: [f64; 2],
+    d: [f64; 2],
+) -> Result<i8, PredicateError> {
+    validate(&[a, b, c, d])?;
+    let det = robust::incircle(
+        robust::Coord { x: a[0], y: a[1] },
+        robust::Coord { x: b[0], y: b[1] },
+        robust::Coord { x: c[0], y: c[1] },
+        robust::Coord { x: d[0], y: d[1] },
+    );
+    Ok(sign(det))
+}
+
+/// Returns the exact sign of Shewchuk's `insphere` determinant for `(a, b, c, d, e)`.
+/// When `(a, b, c, d)` is positively oriented (`orient3d(a,b,c,d) > 0`), +1 means `e`
+/// lies inside the circumsphere, -1 means outside, and 0 means cospherical.
+pub fn insphere(
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    d: [f64; 3],
+    e: [f64; 3],
+) -> Result<i8, PredicateError> {
+    validate(&[a, b, c, d, e])?;
+    let to_coord = |p: [f64; 3]| robust::Coord3D {
+        x: p[0],
+        y: p[1],
+        z: p[2],
+    };
+    let det = robust::insphere(
+        to_coord(a),
+        to_coord(b),
+        to_coord(c),
+        to_coord(d),
+        to_coord(e),
+    );
+    Ok(sign(det))
+}
+
+/// Returns `true` iff the 3D triangle `(a, b, c)` is exact-collinear / zero-area
+/// (including coincident vertices and sub-ULP collinear triplets).
+pub fn is_triangle_degenerate(
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+) -> Result<bool, PredicateError> {
+    validate(&[a, b, c])?;
+    let xy = orient2d([a[0], a[1]], [b[0], b[1]], [c[0], c[1]])?;
+    let yz = orient2d([a[1], a[2]], [b[1], b[2]], [c[1], c[2]])?;
+    let zx = orient2d([a[2], a[0]], [b[2], b[0]], [c[2], c[0]])?;
+    Ok(xy == 0 && yz == 0 && zx == 0)
+}
+
+/// Exact point-in-tetrahedron test using `orient3d`.
+/// Returns `+1` if strictly inside, `0` if on boundary or degenerate tet, `-1` if outside.
+pub fn point_in_tetrahedron(
+    p: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    d: [f64; 3],
+) -> Result<i8, PredicateError> {
+    let base = orient3d(a, b, c, d)?;
+    if base == 0 {
+        return Ok(0);
+    }
+    let s0 = orient3d(p, b, c, d)? * base;
+    let s1 = orient3d(a, p, c, d)? * base;
+    let s2 = orient3d(a, b, p, d)? * base;
+    let s3 = orient3d(a, b, c, p)? * base;
+    let min_s = s0.min(s1).min(s2).min(s3);
+    Ok(if min_s > 0 {
+        1
+    } else if min_s == 0 {
+        0
+    } else {
+        -1
+    })
+}
+
+/// Exact segment-vs-triangle piercing test using `orient3d` (Plücker / signed tetrahedra).
+/// Returns `true` if segment `[p, q]` strictly pierces or touches the interior/boundary of
+/// non-degenerate triangle `(a, b, c)` across opposing half-spaces.
+pub fn segment_pierces_triangle(
+    p: [f64; 3],
+    q: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+) -> Result<bool, PredicateError> {
+    if is_triangle_degenerate(a, b, c)? {
+        return Ok(false);
+    }
+    let sp = orient3d(a, b, c, p)?;
+    let sq = orient3d(a, b, c, q)?;
+    if (sp > 0 && sq > 0) || (sp < 0 && sq < 0) || (sp == 0 && sq == 0) {
+        return Ok(false);
+    }
+    // Orient segment so p is on positive side (or swap if needed).
+    let (p0, q0) = if sp >= sq { (p, q) } else { (q, p) };
+    let e0 = orient3d(p0, q0, a, b)?;
+    let e1 = orient3d(p0, q0, b, c)?;
+    let e2 = orient3d(p0, q0, c, a)?;
+    let all_nonneg = e0 >= 0 && e1 >= 0 && e2 >= 0;
+    let all_nonpos = e0 <= 0 && e1 <= 0 && e2 <= 0;
+    Ok(all_nonneg || all_nonpos)
+}
+
+/// Summary of exact geometric degeneracy and topological winding audit for a `Mesh`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshGeometryAudit {
+    pub total_faces: usize,
+    pub degenerate_faces: usize,
+    pub boundary_edges: usize,
+    pub inconsistent_winding_edges: usize,
+    pub non_manifold_edges: usize,
+}
+
+/// Audits a `Mesh` using exact Shewchuk predicates for zero-area/collinear faces
+/// and shared-edge winding consistency.
+pub fn audit_mesh_geometry(mesh: &Mesh) -> Result<MeshGeometryAudit, PredicateError> {
+    let (verts, tris) = mesh.to_triangles();
+    let mut audit = MeshGeometryAudit {
+        total_faces: tris.len(),
+        ..MeshGeometryAudit::default()
+    };
+    let mut directed_edges: BTreeMap<(usize, usize), Vec<bool>> = BTreeMap::new();
+    for &[a, b, c] in &tris {
+        let pa = [verts[a].x, verts[a].y, verts[a].z];
+        let pb = [verts[b].x, verts[b].y, verts[b].z];
+        let pc = [verts[c].x, verts[c].y, verts[c].z];
+        if is_triangle_degenerate(pa, pb, pc)? {
+            audit.degenerate_faces += 1;
+        }
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let key = (u.min(v), u.max(v));
+            let forward = u < v;
+            directed_edges.entry(key).or_default().push(forward);
+        }
+    }
+    for dirs in directed_edges.values() {
+        match dirs.as_slice() {
+            [_] => audit.boundary_edges += 1,
+            [d0, d1] => {
+                if d0 == d1 {
+                    audit.inconsistent_winding_edges += 1;
+                }
+            }
+            _ => audit.non_manifold_edges += 1,
+        }
+    }
+    Ok(audit)
 }
 
 fn validate<const N: usize>(points: &[[f64; N]]) -> Result<(), PredicateError> {
