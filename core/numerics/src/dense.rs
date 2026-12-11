@@ -1,6 +1,12 @@
-//! Dense linear algebra: `DVector`, `DMatrix`, LU, Cholesky, QR, SVD, least squares, and symmetric Jacobi eigensolver.
+//! Dense linear algebra: `DVector`, `DMatrix`, LU, Cholesky, QR, SVD, least squares, and symmetric eigensolvers.
+//!
+//! Primary decompositions (`lu`, `cholesky`, `solve_qr_least_squares`, `svd`, `lstsq`,
+//! `symmetric_eigen_faer`) are backed by `faer` (0.24), with `*_std` reference
+//! implementations preserved alongside for parity checks and benchmarking.
 
 use crate::NumericsError;
+use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
+use faer::{Mat, MatRef, Side};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DVector {
@@ -108,6 +114,22 @@ impl DMatrix {
     }
 
     pub fn matmul(&self, rhs: &Self) -> Result<Self, NumericsError> {
+        self.matmul_faer(rhs)
+    }
+
+    pub fn matmul_faer(&self, rhs: &Self) -> Result<Self, NumericsError> {
+        if self.cols != rhs.rows {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}x*", self.cols),
+                got: format!("{}x{}", rhs.rows, rhs.cols),
+            });
+        }
+        let a = self.to_faer();
+        let b = rhs.to_faer();
+        Ok(Self::from_faer((&a * &b).as_ref()))
+    }
+
+    pub fn matmul_std(&self, rhs: &Self) -> Result<Self, NumericsError> {
         if self.cols != rhs.rows {
             return Err(NumericsError::DimensionMismatch {
                 expected: format!("{}x*", self.cols),
@@ -129,6 +151,24 @@ impl DMatrix {
         Ok(out)
     }
 
+    #[inline]
+    pub(crate) fn to_faer(&self) -> Mat<f64> {
+        Mat::from_fn(self.rows, self.cols, |r, c| self[(r, c)])
+    }
+
+    #[inline]
+    pub(crate) fn from_faer(mat: MatRef<'_, f64>) -> Self {
+        let rows = mat.nrows();
+        let cols = mat.ncols();
+        let mut data = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                data.push(mat[(r, c)]);
+            }
+        }
+        Self { rows, cols, data }
+    }
+
     pub fn mul_vec(&self, v: &DVector) -> Result<DVector, NumericsError> {
         if self.cols != v.len() {
             return Err(NumericsError::DimensionMismatch {
@@ -147,16 +187,54 @@ impl DMatrix {
         Ok(out)
     }
 
-    /// LU decomposition with partial pivoting: `P * A = L * U`.
+    /// LU decomposition with partial pivoting (`faer`-backed): `P * A = L * U`.
     pub fn lu(&self) -> Result<LuDecomposition, NumericsError> {
+        self.lu_faer()
+    }
+
+    /// LU decomposition with partial pivoting using `faer`.
+    pub fn lu_faer(&self) -> Result<LuDecomposition, NumericsError> {
         if self.rows != self.cols {
             return Err(NumericsError::NotSquare);
         }
         let n = self.rows;
-        let max_abs = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
-        if !max_abs.is_finite() {
+        if self.data.iter().any(|x| !x.is_finite()) {
             return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
         }
+        let max_abs = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+        if n > 0 && max_abs == 0.0 {
+            return Err(NumericsError::SingularMatrix);
+        }
+        let mat = self.to_faer();
+        let inner = mat.partial_piv_lu();
+        let u = inner.U();
+        let pivot_tol = 1e-14 * max_abs;
+        let mut diag_prod = 1.0_f64;
+        for i in 0..n {
+            let d = u[(i, i)];
+            if !d.is_finite() || d.abs() <= pivot_tol {
+                return Err(NumericsError::SingularMatrix);
+            }
+            diag_prod *= d;
+        }
+        let sign = perm_sign(inner.P().arrays().0);
+        Ok(LuDecomposition {
+            n,
+            inner,
+            det: sign * diag_prod,
+        })
+    }
+
+    /// Reference `std`-only LU decomposition with partial pivoting (`P * A = L * U`).
+    pub fn lu_std(&self) -> Result<LuDecompositionStd, NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        let n = self.rows;
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
+        let max_abs = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
         if n > 0 && max_abs == 0.0 {
             return Err(NumericsError::SingularMatrix);
         }
@@ -196,11 +274,31 @@ impl DMatrix {
                 }
             }
         }
-        Ok(LuDecomposition { n, lu, perm, sign })
+        Ok(LuDecompositionStd { n, lu, perm, sign })
     }
 
     pub fn solve_lu(&self, b: &DVector) -> Result<DVector, NumericsError> {
-        self.lu()?.solve(b)
+        self.solve_lu_faer(b)
+    }
+
+    pub fn solve_lu_faer(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        if self.rows != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.rows),
+                got: format!("{}", b.len()),
+            });
+        }
+        if b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
+        }
+        self.lu_faer()?.solve(b)
+    }
+
+    pub fn solve_lu_std(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        self.lu_std()?.solve(b)
     }
 
     /// Determinant via partial-pivoted LU (`0.0` if singular).
@@ -213,7 +311,17 @@ impl DMatrix {
     }
 
     pub fn inverse(&self) -> Result<Self, NumericsError> {
-        let lu = self.lu()?;
+        self.inverse_faer()
+    }
+
+    pub fn inverse_faer(&self) -> Result<Self, NumericsError> {
+        let lu = self.lu_faer()?;
+        let inv = lu.inner.inverse();
+        Ok(Self::from_faer(inv.as_ref()))
+    }
+
+    pub fn inverse_std(&self) -> Result<Self, NumericsError> {
+        let lu = self.lu_std()?;
         let n = lu.n;
         let mut inv = Self::zeros(n, n);
         for col in 0..n {
@@ -227,8 +335,43 @@ impl DMatrix {
         Ok(inv)
     }
 
-    /// Cholesky decomposition `A = L * L^T` for symmetric positive definite matrices.
+    /// Cholesky decomposition `A = L * L^T` for symmetric positive definite matrices (`faer`-backed).
     pub fn cholesky(&self) -> Result<Self, NumericsError> {
+        self.cholesky_faer()
+    }
+
+    /// `faer`-backed Cholesky decomposition `A = L * L^T`.
+    pub fn cholesky_faer(&self) -> Result<Self, NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        let n = self.rows;
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
+        if n == 0 {
+            return Ok(Self::zeros(0, 0));
+        }
+        let mat = self.to_faer();
+        let llt = mat
+            .llt(Side::Lower)
+            .map_err(|_| NumericsError::NotPositiveDefinite)?;
+        let l_ref = llt.L();
+        let mut out = Self::zeros(n, n);
+        for i in 0..n {
+            let d = l_ref[(i, i)];
+            if !d.is_finite() || d <= 0.0 {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
+            for j in 0..=i {
+                out[(i, j)] = l_ref[(i, j)];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reference `std`-only Cholesky decomposition `A = L * L^T`.
+    pub fn cholesky_std(&self) -> Result<Self, NumericsError> {
         if self.rows != self.cols {
             return Err(NumericsError::NotSquare);
         }
@@ -254,13 +397,46 @@ impl DMatrix {
     }
 
     pub fn solve_cholesky(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        self.solve_cholesky_faer(b)
+    }
+
+    pub fn solve_cholesky_faer(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
         if self.rows != b.len() {
             return Err(NumericsError::DimensionMismatch {
                 expected: format!("{}", self.rows),
                 got: format!("{}", b.len()),
             });
         }
-        let l = self.cholesky()?;
+        if self.data.iter().any(|x| !x.is_finite()) || b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix or rhs contains non-finite values"));
+        }
+        if self.rows == 0 {
+            return Ok(DVector::zeros(0));
+        }
+        let mat = self.to_faer();
+        let llt = mat
+            .llt(Side::Lower)
+            .map_err(|_| NumericsError::NotPositiveDefinite)?;
+        let rhs = vec_to_faer_col(b);
+        let x = llt.solve(rhs.as_ref());
+        let out = faer_col_to_vec(x.as_ref());
+        if out.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::NotPositiveDefinite);
+        }
+        Ok(out)
+    }
+
+    pub fn solve_cholesky_std(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.rows != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.rows),
+                got: format!("{}", b.len()),
+            });
+        }
+        let l = self.cholesky_std()?;
         let n = l.rows;
         let mut y = vec![0.0; n];
         for i in 0..n {
@@ -281,8 +457,57 @@ impl DMatrix {
         Ok(DVector::from_vec(x))
     }
 
-    /// Householder QR least-squares solve `min ||A x - b||_2` (`rows >= cols`).
+    /// Householder QR least-squares solve `min ||A x - b||_2` (`rows >= cols`, `faer`-backed).
     pub fn solve_qr_least_squares(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        self.solve_qr_least_squares_faer(b)
+    }
+
+    /// `faer`-backed QR least-squares solve `min ||A x - b||_2` (`rows >= cols`).
+    pub fn solve_qr_least_squares_faer(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.rows < self.cols {
+            return Err(NumericsError::InvalidInput("QR least squares requires rows >= cols"));
+        }
+        if self.rows != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.rows),
+                got: format!("{}", b.len()),
+            });
+        }
+        if self.data.iter().any(|x| !x.is_finite()) || b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix or rhs contains non-finite values"));
+        }
+        let max_abs = self.data.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+        if self.cols == 0 {
+            return Ok(DVector::zeros(0));
+        }
+        if max_abs == 0.0 {
+            return Err(NumericsError::SingularMatrix);
+        }
+        let mat = self.to_faer();
+        let qr = mat.qr();
+        let r = qr.R();
+        let tol = 1e-14 * max_abs;
+        for i in 0..self.cols {
+            let d = r[(i, i)];
+            if !d.is_finite() || d.abs() <= tol {
+                return Err(NumericsError::SingularMatrix);
+            }
+        }
+        let rhs = vec_to_faer_col(b);
+        let sol = qr.solve_lstsq(rhs.as_ref());
+        let mut x = Vec::with_capacity(self.cols);
+        for i in 0..self.cols {
+            let v = sol[(i, 0)];
+            if !v.is_finite() {
+                return Err(NumericsError::SingularMatrix);
+            }
+            x.push(v);
+        }
+        Ok(DVector::from_vec(x))
+    }
+
+    /// Reference `std`-only Householder QR least-squares solve `min ||A x - b||_2`.
+    pub fn solve_qr_least_squares_std(&self, b: &DVector) -> Result<DVector, NumericsError> {
         if self.rows < self.cols {
             return Err(NumericsError::InvalidInput("QR least squares requires rows >= cols"));
         }
@@ -348,6 +573,28 @@ impl DMatrix {
             x[i] = sum / r[(i, i)];
         }
         Ok(DVector::from_vec(x))
+    }
+
+    /// `faer`-backed symmetric eigendecomposition: returns `(eigenvalues_sorted_asc, eigenvectors_columns)`.
+    pub fn symmetric_eigen_faer(&self) -> Result<(DVector, Self), NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
+        let n = self.rows;
+        if n == 0 {
+            return Ok((DVector::zeros(0), Self::zeros(0, 0)));
+        }
+        let mat = self.to_faer();
+        let evd = mat
+            .self_adjoint_eigen(Side::Lower)
+            .map_err(|_| NumericsError::DidNotConverge { iterations: 0 })?;
+        let s = evd.S().column_vector();
+        let evals: Vec<f64> = (0..n).map(|i| s[i]).collect();
+        let evecs = Self::from_faer(evd.U());
+        Ok((DVector::from_vec(evals), evecs))
     }
 
     /// Symmetric Jacobi eigensolver: returns `(eigenvalues_sorted_asc, eigenvectors_columns)`.
@@ -433,11 +680,38 @@ impl DMatrix {
         })
     }
 
-    /// Thin Singular Value Decomposition via one-sided Jacobi rotations:
+    /// Thin Singular Value Decomposition (`faer`-backed):
     /// returns `(U, sigma, Vt)` where `A = U * DMatrix::from_diag(&sigma) * Vt`,
     /// `U` is `m x k`, `sigma` has length `k = min(m, n)` (non-negative, descending),
     /// and `Vt` is `k x n`, with `U^T U = I_k` and `Vt Vt^T = I_k`.
     pub fn svd(&self) -> Result<(Self, DVector, Self), NumericsError> {
+        self.svd_faer()
+    }
+
+    /// `faer`-backed thin SVD.
+    pub fn svd_faer(&self) -> Result<(Self, DVector, Self), NumericsError> {
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
+        let m = self.rows;
+        let n = self.cols;
+        if m == 0 || n == 0 {
+            return Ok((Self::zeros(m, 0), DVector::zeros(0), Self::zeros(0, n)));
+        }
+        let mat = self.to_faer();
+        let svd = mat
+            .thin_svd()
+            .map_err(|_| NumericsError::DidNotConverge { iterations: 60 })?;
+        let k = m.min(n);
+        let s_col = svd.S().column_vector();
+        let sigma: Vec<f64> = (0..k).map(|i| s_col[i]).collect();
+        let u = Self::from_faer(svd.U());
+        let vt = Self::from_faer(svd.V().transpose());
+        Ok((u, DVector::from_vec(sigma), vt))
+    }
+
+    /// Reference `std`-only thin Singular Value Decomposition via one-sided Jacobi rotations.
+    pub fn svd_std(&self) -> Result<(Self, DVector, Self), NumericsError> {
         if self.data.iter().any(|x| !x.is_finite()) {
             return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
         }
@@ -447,7 +721,7 @@ impl DMatrix {
             return Ok((Self::zeros(m, 0), DVector::zeros(0), Self::zeros(0, n)));
         }
         if m < n {
-            let (u_t, sigma, vt_t) = self.transpose().svd()?;
+            let (u_t, sigma, vt_t) = self.transpose().svd_std()?;
             return Ok((vt_t.transpose(), sigma, u_t.transpose()));
         }
 
@@ -657,15 +931,82 @@ impl core::ops::IndexMut<(usize, usize)> for DMatrix {
     }
 }
 
+#[inline]
+fn vec_to_faer_col(v: &DVector) -> Mat<f64> {
+    Mat::from_fn(v.len(), 1, |r, _| v.data[r])
+}
+
+#[inline]
+fn faer_col_to_vec(col: MatRef<'_, f64>) -> DVector {
+    DVector::from_vec((0..col.nrows()).map(|r| col[(r, 0)]).collect())
+}
+
+fn perm_sign(perm: &[usize]) -> f64 {
+    let n = perm.len();
+    let mut visited = vec![false; n];
+    let mut sign = 1.0_f64;
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        let mut cycle_len = 0usize;
+        let mut cur = i;
+        while !visited[cur] {
+            visited[cur] = true;
+            cur = perm[cur];
+            cycle_len += 1;
+        }
+        if cycle_len % 2 == 0 {
+            sign = -sign;
+        }
+    }
+    sign
+}
+
 #[derive(Debug, Clone)]
 pub struct LuDecomposition {
+    n: usize,
+    inner: faer::linalg::solvers::PartialPivLu<f64>,
+    det: f64,
+}
+
+impl LuDecomposition {
+    pub fn determinant(&self) -> f64 {
+        self.det
+    }
+
+    pub fn solve(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.n != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.n),
+                got: format!("{}", b.len()),
+            });
+        }
+        if b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
+        }
+        if self.n == 0 {
+            return Ok(DVector::zeros(0));
+        }
+        let rhs = vec_to_faer_col(b);
+        let sol = self.inner.solve(rhs.as_ref());
+        let out = faer_col_to_vec(sol.as_ref());
+        if out.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::SingularMatrix);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LuDecompositionStd {
     n: usize,
     lu: DMatrix,
     perm: Vec<usize>,
     sign: f64,
 }
 
-impl LuDecomposition {
+impl LuDecompositionStd {
     pub fn determinant(&self) -> f64 {
         let mut d = self.sign;
         for i in 0..self.n {

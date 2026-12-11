@@ -1,4 +1,4 @@
-//! Headless audio DSP engine and CLAP-ABI plugin host (`std`-only).
+//! Headless audio DSP engine, spectral/FFT convolution (`numerics`/`rustfft`), and CLAP-ABI plugin host.
 
 pub mod automation;
 pub mod block;
@@ -9,4 +9,5 @@ pub mod midi;
 pub mod plugin;
 pub mod processor;
 pub mod sink;
+pub mod spectral;
 pub mod track;

@@ -7,6 +7,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::codec::{
+    DerivedEntrySnapshot, DerivedIndexSnapshot, ValidatedRkyvArchive, decode_rkyv_lz4_with_limit,
+    encode_rkyv_lz4,
+};
 use crate::lock::{AdvisoryFileLock, LockPolicy, current_unix_ms};
 use crate::sha256::{Sha256Hasher, sha256_hex, sha256_reader};
 use crate::store::{
@@ -14,6 +18,12 @@ use crate::store::{
     percent_decode, percent_encode, require_field, validate_sha256_hex,
 };
 use crate::{AssetDbError, ProvenanceRecord};
+use rkyv::api::high::{HighSerializer, HighValidator};
+use rkyv::bytecheck::CheckBytes;
+use rkyv::rancor::Error as RkyvError;
+use rkyv::ser::allocator::ArenaHandle;
+use rkyv::util::AlignedVec;
+use rkyv::{Archive, Portable, Serialize};
 
 const INDEX_FILE: &str = "index.txt";
 const JOURNAL_FILE: &str = "journal.wal";
@@ -442,6 +452,67 @@ impl DerivedCache {
 
     pub fn entries(&self) -> impl Iterator<Item = &DerivedEntry> {
         self.entries.values()
+    }
+
+    /// Serializes and stores a typed `rkyv` + `lz4_flex` derived artifact under `key`.
+    pub fn put_rkyv_lz4<T>(
+        &mut self,
+        key: DerivedKey,
+        value: &T,
+        provenance: ProvenanceRecord,
+    ) -> Result<DerivedPutOutcome, AssetDbError>
+    where
+        T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RkyvError>>,
+    {
+        let encoded = encode_rkyv_lz4(value)?;
+        self.put(key, &encoded, provenance)
+    }
+
+    /// Reads, SHA-256 verifies, decompresses (guarded by `max_decompressed_bytes`),
+    /// and `bytecheck`-validates a `bsdc-rkyv-lz4` derived artifact for zero-copy access.
+    pub fn get_rkyv_lz4<T>(
+        &mut self,
+        key: &DerivedKey,
+        max_decompressed_bytes: usize,
+    ) -> Result<Option<ValidatedRkyvArchive<T>>, AssetDbError>
+    where
+        T: Archive,
+        T::Archived: Portable + for<'a> CheckBytes<HighValidator<'a, RkyvError>>,
+    {
+        let Some(bytes) = self.get_bytes(key)? else {
+            return Ok(None);
+        };
+        let archive = decode_rkyv_lz4_with_limit::<T>(&bytes, max_decompressed_bytes)?;
+        Ok(Some(archive))
+    }
+
+    /// Atomically saves a `bsdc-rkyv-lz4` snapshot of the cache index to `path`.
+    pub fn save_index_rkyv_lz4(&self, path: &Path) -> Result<(), AssetDbError> {
+        let snap = DerivedIndexSnapshot {
+            entries: self
+                .entries
+                .values()
+                .map(DerivedEntrySnapshot::from_entry)
+                .collect(),
+        };
+        let encoded = encode_rkyv_lz4(&snap)?;
+        atomic_write_file(path, &encoded)
+    }
+
+    /// Loads and validates a `bsdc-rkyv-lz4` index snapshot from `path`.
+    pub fn load_index_rkyv_lz4(
+        path: &Path,
+        max_decompressed_bytes: usize,
+    ) -> Result<Vec<DerivedEntry>, AssetDbError> {
+        ensure_not_symlink(path)?;
+        let bytes = fs::read(path).map_err(|e| io_err(path, e))?;
+        let archive =
+            decode_rkyv_lz4_with_limit::<DerivedIndexSnapshot>(&bytes, max_decompressed_bytes)?;
+        let snap = archive.deserialize()?;
+        snap.entries
+            .into_iter()
+            .map(DerivedEntrySnapshot::into_entry)
+            .collect()
     }
 
     fn refresh_from_disk_locked(&mut self) -> Result<(), AssetDbError> {

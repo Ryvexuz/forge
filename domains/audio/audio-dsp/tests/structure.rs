@@ -42,6 +42,22 @@ fn check_manifest_only_foundation(manifest: &str) -> Result<(), String> {
                             has_foundation = true;
                             continue;
                         }
+                    } else if key.trim() == "numerics" {
+                        let inner = value
+                            .trim()
+                            .strip_prefix('{')
+                            .and_then(|v| v.strip_suffix('}'))
+                            .ok_or_else(|| {
+                                "numerics dependency must be an inline path table".to_string()
+                            })?;
+                        let (field, path_val) = inner.split_once('=').ok_or_else(|| {
+                            "numerics dependency must specify path".to_string()
+                        })?;
+                        if field.trim() == "path"
+                            && path_val.trim() == "\"../../../core/numerics\""
+                        {
+                            continue;
+                        }
                     }
                 }
             }
@@ -54,7 +70,7 @@ fn check_manifest_only_foundation(manifest: &str) -> Result<(), String> {
     }
     if !dep_lines.is_empty() {
         return Err(format!(
-            "audio-dsp Cargo.toml may only depend on foundation, found: {dep_lines:?}"
+            "audio-dsp Cargo.toml may only depend on core/foundation and core/numerics, found: {dep_lines:?}"
         ));
     }
     Ok(())

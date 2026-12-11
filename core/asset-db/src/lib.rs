@@ -1,6 +1,7 @@
 //! Unified versioned asset database (`core/asset-db`, Node 5.1).
 
 mod cache;
+pub mod codec;
 pub mod graph;
 mod lock;
 mod sha256;
@@ -17,6 +18,12 @@ use std::sync::Arc;
 pub use cache::{
     CacheHitStatus, DerivedCache, DerivedCacheStats, DerivedEntry, DerivedKey, DerivedPutOutcome,
     GcReport, now_unix_ms,
+};
+pub use codec::{
+    BSDC_RKYV_LZ4_HEADER_LEN, BSDC_RKYV_LZ4_MAGIC, BSDC_RKYV_LZ4_VERSION,
+    DEFAULT_MAX_DECOMPRESSED_BYTES, DerivedEntrySnapshot, DerivedIndexSnapshot,
+    PackedCsrGraphSnapshot, ValidatedRkyvArchive, decode_rkyv_lz4, decode_rkyv_lz4_with_limit,
+    decompress_lz4_size_prepended_guarded, encode_rkyv_lz4,
 };
 pub use graph::{
     EdgeAdj, EdgeDelta, EpochMark, FastMap, FastSet, FlatU32Set, MixHasher, PackedCsrGraph,

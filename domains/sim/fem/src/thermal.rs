@@ -53,5 +53,5 @@ pub fn solve_tet3d_thermal(
 
     builder.apply_dirichlet(&mut rhs, fixed_temps)?;
     let mat = builder.finish();
-    mat.solve_cg(&rhs, cfg.cg_max_iters, cfg.cg_tol)
+    mat.solve_direct(&rhs)
 }

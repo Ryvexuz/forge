@@ -3,8 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::path::Path;
 use std::sync::Arc;
 
+use crate::codec::{
+    DEFAULT_MAX_DECOMPRESSED_BYTES, PackedCsrGraphSnapshot, ValidatedRkyvArchive,
+    decode_rkyv_lz4_with_limit, encode_rkyv_lz4,
+};
+use crate::store::{atomic_write_file, ensure_not_symlink, io_err};
 use crate::{AssetDbError, AssetId};
 
 // ---------------------------------------------------------------------------
@@ -844,6 +850,129 @@ impl PackedCsrGraph {
             }
         }
         count
+    }
+
+    /// Exports this packed CSR graph to a serializable [`PackedCsrGraphSnapshot`].
+    pub fn to_snapshot(&self) -> PackedCsrGraphSnapshot {
+        PackedCsrGraphSnapshot {
+            n: self.n,
+            edge_count: self.edge_count as u64,
+            idx_to_id: self.idx_to_id.iter().map(|id| id.0).collect(),
+            fwd_offsets: self.fwd_offsets.clone(),
+            fwd_edges: self.fwd_edges.clone(),
+            rev_offsets: self.rev_offsets.clone(),
+            rev_edges: self.rev_edges.clone(),
+        }
+    }
+
+    /// Reconstructs and validates a [`PackedCsrGraph`] from a [`PackedCsrGraphSnapshot`].
+    pub fn from_snapshot(snap: &PackedCsrGraphSnapshot) -> Result<Arc<Self>, AssetDbError> {
+        let nu = snap.n as usize;
+        if snap.idx_to_id.len() != nu {
+            return Err(AssetDbError::CorruptStore(format!(
+                "snapshot idx_to_id len {} != n {nu}",
+                snap.idx_to_id.len()
+            )));
+        }
+        if snap.fwd_offsets.len() != nu + 1 || snap.rev_offsets.len() != nu + 1 {
+            return Err(AssetDbError::CorruptStore(
+                "snapshot CSR offset array length mismatch".to_string(),
+            ));
+        }
+        let edge_count = usize::try_from(snap.edge_count).map_err(|_| {
+            AssetDbError::CorruptStore("snapshot edge_count overflows usize".to_string())
+        })?;
+        if snap.fwd_edges.len() != edge_count || snap.rev_edges.len() != edge_count {
+            return Err(AssetDbError::CorruptStore(
+                "snapshot CSR edge array length mismatch".to_string(),
+            ));
+        }
+        let validate_csr = |offsets: &[u32], edges: &[u32]| -> Result<(), AssetDbError> {
+            if offsets.first().copied() != Some(0)
+                || offsets.last().copied().map(|v| v as usize) != Some(edges.len())
+            {
+                return Err(AssetDbError::CorruptStore(
+                    "invalid CSR boundary offsets".to_string(),
+                ));
+            }
+            for w in offsets.windows(2) {
+                if w[0] > w[1] {
+                    return Err(AssetDbError::CorruptStore(
+                        "non-monotonic CSR offsets".to_string(),
+                    ));
+                }
+            }
+            for &dst in edges {
+                if dst >= snap.n {
+                    return Err(AssetDbError::CorruptStore(format!(
+                        "CSR edge target {dst} out of range 0..{}",
+                        snap.n
+                    )));
+                }
+            }
+            Ok(())
+        };
+        validate_csr(&snap.fwd_offsets, &snap.fwd_edges)?;
+        validate_csr(&snap.rev_offsets, &snap.rev_edges)?;
+
+        let mut idx_to_id = Vec::with_capacity(nu);
+        let mut id_to_idx = FastMap::with_capacity_and_hasher(nu, Default::default());
+        for (i, &raw_id) in snap.idx_to_id.iter().enumerate() {
+            let id = AssetId(raw_id);
+            if id_to_idx.insert(id, i as u32).is_some() {
+                return Err(AssetDbError::CorruptStore(format!(
+                    "duplicate AssetId {raw_id} in CSR snapshot"
+                )));
+            }
+            idx_to_id.push(id);
+        }
+
+        Ok(Arc::new(Self {
+            n: snap.n,
+            edge_count,
+            idx_to_id,
+            id_to_idx,
+            fwd_offsets: snap.fwd_offsets.clone(),
+            fwd_edges: snap.fwd_edges.clone(),
+            rev_offsets: snap.rev_offsets.clone(),
+            rev_edges: snap.rev_edges.clone(),
+        }))
+    }
+
+    /// Serializes this packed CSR graph into a validated `bsdc-rkyv-lz4` byte envelope.
+    pub fn to_rkyv_lz4_bytes(&self) -> Result<Vec<u8>, AssetDbError> {
+        encode_rkyv_lz4(&self.to_snapshot())
+    }
+
+    /// Decompresses, `bytecheck`-validates, and opens a zero-copy view of a CSR snapshot.
+    pub fn access_rkyv_lz4(
+        bytes: &[u8],
+        max_decompressed_bytes: usize,
+    ) -> Result<ValidatedRkyvArchive<PackedCsrGraphSnapshot>, AssetDbError> {
+        decode_rkyv_lz4_with_limit(bytes, max_decompressed_bytes)
+    }
+
+    /// Decompresses, `bytecheck`-validates, and reconstructs a [`PackedCsrGraph`].
+    pub fn from_rkyv_lz4_bytes(
+        bytes: &[u8],
+        max_decompressed_bytes: usize,
+    ) -> Result<Arc<Self>, AssetDbError> {
+        let archive = Self::access_rkyv_lz4(bytes, max_decompressed_bytes)?;
+        let snap = archive.deserialize()?;
+        Self::from_snapshot(&snap)
+    }
+
+    /// Atomically persists this packed CSR graph to `path` using `bsdc-rkyv-lz4`.
+    pub fn save_rkyv_lz4(&self, path: &Path) -> Result<(), AssetDbError> {
+        let bytes = self.to_rkyv_lz4_bytes()?;
+        atomic_write_file(path, &bytes)
+    }
+
+    /// Loads and validates a packed CSR graph from a `bsdc-rkyv-lz4` file at `path`.
+    pub fn load_rkyv_lz4(path: &Path) -> Result<Arc<Self>, AssetDbError> {
+        ensure_not_symlink(path)?;
+        let bytes = std::fs::read(path).map_err(|e| io_err(path, e))?;
+        Self::from_rkyv_lz4_bytes(&bytes, DEFAULT_MAX_DECOMPRESSED_BYTES)
     }
 }
 

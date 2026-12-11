@@ -1,8 +1,11 @@
-//! Radix-2 Cooley-Tukey Fast Fourier Transform (`fft`, `ifft`).
+//! Fast Fourier Transform (`rustfft`-backed `FftPlan` / `FftPlanF32` + `fft` / `ifft`,
+//! alongside `std`-only radix-2 Cooley-Tukey `fft_std` / `ifft_std`).
 
 use crate::NumericsError;
 use core::f64::consts::PI;
 use core::ops::{Add, Mul, Sub};
+use rustfft::{num_complex::Complex as RustFftComplex, Fft, FftPlanner};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Complex {
@@ -54,11 +57,228 @@ impl Mul for Complex {
     }
 }
 
+/// Reusable `f64` FFT plan powered by `rustfft` (supports arbitrary non-zero sizes).
+pub struct FftPlan {
+    len: usize,
+    fwd: Arc<dyn Fft<f64>>,
+    inv: Arc<dyn Fft<f64>>,
+    scratch_len: usize,
+}
+
+impl FftPlan {
+    pub fn new(len: usize) -> Result<Self, NumericsError> {
+        if len == 0 {
+            return Err(NumericsError::InvalidInput("FFT length must be > 0"));
+        }
+        let mut planner = FftPlanner::<f64>::new();
+        let fwd = planner.plan_fft_forward(len);
+        let inv = planner.plan_fft_inverse(len);
+        let scratch_len = fwd
+            .get_inplace_scratch_len()
+            .max(inv.get_inplace_scratch_len());
+        Ok(Self {
+            len,
+            fwd,
+            inv,
+            scratch_len,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn scratch_len(&self) -> usize {
+        self.scratch_len
+    }
+
+    pub fn forward(&self, input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
+        let mut buf = input.to_vec();
+        self.forward_in_place(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn inverse(&self, input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
+        let mut buf = input.to_vec();
+        self.inverse_in_place(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn forward_in_place(&self, buf: &mut [Complex]) -> Result<(), NumericsError> {
+        let mut scratch = vec![RustFftComplex::new(0.0, 0.0); self.scratch_len];
+        self.forward_in_place_with_scratch(buf, &mut scratch)
+    }
+
+    pub fn inverse_in_place(&self, buf: &mut [Complex]) -> Result<(), NumericsError> {
+        let mut scratch = vec![RustFftComplex::new(0.0, 0.0); self.scratch_len];
+        self.inverse_in_place_with_scratch(buf, &mut scratch)
+    }
+
+    pub fn forward_in_place_with_scratch(
+        &self,
+        buf: &mut [Complex],
+        scratch: &mut [RustFftComplex<f64>],
+    ) -> Result<(), NumericsError> {
+        if buf.len() != self.len {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.len),
+                got: format!("{}", buf.len()),
+            });
+        }
+        if scratch.len() < self.scratch_len {
+            return Err(NumericsError::InvalidInput("FFT scratch buffer too small"));
+        }
+        let mut work: Vec<RustFftComplex<f64>> = buf
+            .iter()
+            .map(|c| RustFftComplex::new(c.re, c.im))
+            .collect();
+        self.fwd
+            .process_with_scratch(&mut work, &mut scratch[..self.scratch_len]);
+        for (dst, src) in buf.iter_mut().zip(work.iter()) {
+            dst.re = src.re;
+            dst.im = src.im;
+        }
+        Ok(())
+    }
+
+    pub fn inverse_in_place_with_scratch(
+        &self,
+        buf: &mut [Complex],
+        scratch: &mut [RustFftComplex<f64>],
+    ) -> Result<(), NumericsError> {
+        if buf.len() != self.len {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.len),
+                got: format!("{}", buf.len()),
+            });
+        }
+        if scratch.len() < self.scratch_len {
+            return Err(NumericsError::InvalidInput("FFT scratch buffer too small"));
+        }
+        let mut work: Vec<RustFftComplex<f64>> = buf
+            .iter()
+            .map(|c| RustFftComplex::new(c.re, c.im))
+            .collect();
+        self.inv
+            .process_with_scratch(&mut work, &mut scratch[..self.scratch_len]);
+        let scale = 1.0 / (self.len as f64);
+        for (dst, src) in buf.iter_mut().zip(work.iter()) {
+            dst.re = src.re * scale;
+            dst.im = src.im * scale;
+        }
+        Ok(())
+    }
+}
+
+/// Zero-allocation reusable `f32` FFT plan powered by `rustfft` for real-time DSP.
+pub struct FftPlanF32 {
+    len: usize,
+    fwd: Arc<dyn Fft<f32>>,
+    inv: Arc<dyn Fft<f32>>,
+    scratch_len: usize,
+}
+
+impl FftPlanF32 {
+    pub fn new(len: usize) -> Result<Self, NumericsError> {
+        if len == 0 {
+            return Err(NumericsError::InvalidInput("FFT length must be > 0"));
+        }
+        let mut planner = FftPlanner::<f32>::new();
+        let fwd = planner.plan_fft_forward(len);
+        let inv = planner.plan_fft_inverse(len);
+        let scratch_len = fwd
+            .get_inplace_scratch_len()
+            .max(inv.get_inplace_scratch_len());
+        Ok(Self {
+            len,
+            fwd,
+            inv,
+            scratch_len,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn scratch_len(&self) -> usize {
+        self.scratch_len
+    }
+
+    #[inline]
+    pub fn alloc_scratch(&self) -> Vec<RustFftComplex<f32>> {
+        vec![RustFftComplex::new(0.0, 0.0); self.scratch_len]
+    }
+
+    /// Forward FFT in-place on `rustfft::num_complex::Complex<f32>` with caller-owned scratch.
+    pub fn forward_in_place_with_scratch(
+        &self,
+        buf: &mut [RustFftComplex<f32>],
+        scratch: &mut [RustFftComplex<f32>],
+    ) -> Result<(), NumericsError> {
+        if buf.len() != self.len {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.len),
+                got: format!("{}", buf.len()),
+            });
+        }
+        if scratch.len() < self.scratch_len {
+            return Err(NumericsError::InvalidInput("FFT scratch buffer too small"));
+        }
+        self.fwd
+            .process_with_scratch(buf, &mut scratch[..self.scratch_len]);
+        Ok(())
+    }
+
+    /// Normalized inverse FFT in-place (`1/len` scaling) with caller-owned scratch.
+    pub fn inverse_in_place_with_scratch(
+        &self,
+        buf: &mut [RustFftComplex<f32>],
+        scratch: &mut [RustFftComplex<f32>],
+    ) -> Result<(), NumericsError> {
+        if buf.len() != self.len {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.len),
+                got: format!("{}", buf.len()),
+            });
+        }
+        if scratch.len() < self.scratch_len {
+            return Err(NumericsError::InvalidInput("FFT scratch buffer too small"));
+        }
+        self.inv
+            .process_with_scratch(buf, &mut scratch[..self.scratch_len]);
+        let scale = 1.0_f32 / (self.len as f32);
+        for c in buf.iter_mut() {
+            c.re *= scale;
+            c.im *= scale;
+        }
+        Ok(())
+    }
+}
+
+pub use rustfft::num_complex::Complex as FftComplex;
+
+/// Forward FFT powered by `rustfft` (supports any non-zero length).
 pub fn fft(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
+    FftPlan::new(input.len())?.forward(input)
+}
+
+/// Normalized inverse FFT powered by `rustfft` (supports any non-zero length).
+pub fn ifft(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
+    FftPlan::new(input.len())?.inverse(input)
+}
+
+/// Reference `std`-only radix-2 Cooley-Tukey forward FFT (requires power-of-two length).
+pub fn fft_std(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
     fft_impl(input, false)
 }
 
-pub fn ifft(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
+/// Reference `std`-only radix-2 Cooley-Tukey inverse FFT (requires power-of-two length).
+pub fn ifft_std(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
     let mut out = fft_impl(input, true)?;
     let scale = 1.0 / (out.len() as f64);
     for c in &mut out {
