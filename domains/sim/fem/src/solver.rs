@@ -1,7 +1,7 @@
 //! Sparse CSR assembler, `faer` direct sparse/dense solvers, and Preconditioned Conjugate Gradient.
 
 use numerics::dense::{DMatrix, DVector};
-use numerics::sparse::CsrMatrix as NumericsCsr;
+use numerics::sparse::{CsrMatrix as NumericsCsr, SparseCholeskyFactor};
 use numerics::NumericsError;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -195,9 +195,12 @@ impl CsrMatrix {
 
     /// Direct sparse Cholesky (`LL^T`) solve backed by `core/numerics` (`faer`).
     pub fn solve_direct(&self, rhs: &[f64]) -> Result<Vec<f64>, SolverError> {
-        if rhs.len() != self.n {
-            return Err(SolverError::DimensionMismatch);
-        }
+        let factor = self.factorize_direct()?;
+        factor.solve(rhs)
+    }
+
+    /// Computes a reusable sparse Cholesky (`LL^T`) factorization backed by `core/numerics` (`faer`).
+    pub fn factorize_direct(&self) -> Result<DirectFactor, SolverError> {
         let num_mat = NumericsCsr {
             rows: self.n,
             cols: self.n,
@@ -205,9 +208,25 @@ impl CsrMatrix {
             col_idx: self.col_idx.clone(),
             values: self.values.clone(),
         };
+        let inner = SparseCholeskyFactor::factorize(&num_mat).map_err(map_numerics_err)?;
+        Ok(DirectFactor { n: self.n, inner })
+    }
+}
+
+/// Reusable `faer` sparse Cholesky (`LL^T`) factorization for multi-loadcase FEM solves.
+pub struct DirectFactor {
+    n: usize,
+    inner: SparseCholeskyFactor,
+}
+
+impl DirectFactor {
+    pub fn solve(&self, rhs: &[f64]) -> Result<Vec<f64>, SolverError> {
+        if rhs.len() != self.n {
+            return Err(SolverError::DimensionMismatch);
+        }
         let b = DVector::from_vec(rhs.to_vec());
-        num_mat
-            .cholesky_solve_faer(&b)
+        self.inner
+            .solve(&b)
             .map(|x| x.data)
             .map_err(map_numerics_err)
     }

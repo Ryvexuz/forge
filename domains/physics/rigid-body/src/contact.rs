@@ -313,7 +313,15 @@ fn extract_support_face(shape: &Shape, transform: Transform, world_dir: Vec3, sh
                 poly.verts[..n_cand].copy_from_slice(&cands[..n_cand]);
             }
         }
-        Shape::Plane { .. } => {}
+        Shape::Plane { .. } | Shape::TriMesh { .. } => {}
+        Shape::Sphere { .. } | Shape::Capsule { .. } => {
+            poly.normal = world_dir.normalized_or_zero();
+            poly.len = 1;
+            poly.verts[0] = PolyVert {
+                pos: transform.transform_point(shape.support_local(local_dir)),
+                feature_id: shape_tag << 8,
+            };
+        }
     }
 
     poly
@@ -641,7 +649,21 @@ fn build_plane_convex_manifold(
                 count
             }
         }
-        Shape::Plane { .. } => 0,
+        Shape::Sphere { radius } => {
+            let local_n = convex_tf.inv_transform_dir(-plane_normal).normalized_or_zero();
+            local_verts[0] = local_n * *radius;
+            1
+        }
+        Shape::Capsule {
+            half_height,
+            radius,
+        } => {
+            let local_n = convex_tf.inv_transform_dir(-plane_normal).normalized_or_zero();
+            local_verts[0] = Vec3::new(0.0, *half_height, 0.0) + local_n * *radius;
+            local_verts[1] = Vec3::new(0.0, -*half_height, 0.0) + local_n * *radius;
+            2
+        }
+        Shape::Plane { .. } | Shape::TriMesh { .. } => 0,
     };
 
     let mut cands: [CandContact; 32] = std::array::from_fn(|_| CandContact {
@@ -844,6 +866,11 @@ impl ContactSolver {
 
             let mut points = [ContactPoint::default(); 4];
             let (normal, point_count) = match (&ba.shape, &bb.shape) {
+                (Shape::TriMesh { .. }, _) | (_, Shape::TriMesh { .. }) => {
+                    return Err(PhysicsError::InvalidBody {
+                        detail: "TriMesh collision requires RigidBackend::Rapier3d".to_string(),
+                    });
+                }
                 (Shape::Plane { normal, offset }, _) => {
                     build_plane_convex_manifold(
                         *normal,

@@ -2,6 +2,7 @@ use crate::body::{Body, BodyArena, BodyDesc, BodyId, BodyKind};
 use crate::broadphase::SapBroadphase;
 use crate::contact::ContactSolver;
 use crate::joints::{JointArena, JointId, JointKind};
+use crate::rapier_backend::{RapierBackendState, RigidBackend};
 use crate::settings::Rigid31Settings;
 use crate::{PhysicsError, Quat, Vec3};
 
@@ -14,17 +15,31 @@ pub struct World {
     pub joints: JointArena,
     pub broadphase: SapBroadphase,
     pub contacts: ContactSolver,
+    backend: RigidBackend,
+    rapier: Option<RapierBackendState>,
     rollback_bodies: Vec<(usize, Vec3, Quat, Vec3, Vec3)>,
     rollback_joints: Vec<[f64; 5]>,
 }
 
 impl World {
     pub fn new(settings: Rigid31Settings, gravity: Vec3) -> Result<Self, PhysicsError> {
+        Self::with_backend(settings, gravity, RigidBackend::BuiltinPgs)
+    }
+
+    pub fn with_backend(
+        settings: Rigid31Settings,
+        gravity: Vec3,
+        backend: RigidBackend,
+    ) -> Result<Self, PhysicsError> {
         let g = settings.validate_gravity_vec(gravity)?;
         let max_bodies = settings.rigid31_max_bodies;
         let max_pairs = settings.rigid31_max_pairs;
         let max_joints = settings.rigid31_max_joints;
         let coord_max = settings.rigid31_coord_abs_max;
+        let rapier = match backend {
+            RigidBackend::BuiltinPgs => None,
+            RigidBackend::Rapier3d => Some(RapierBackendState::new(&settings, g)?),
+        };
 
         Ok(Self {
             settings,
@@ -34,13 +49,71 @@ impl World {
             joints: JointArena::new(max_joints),
             broadphase: SapBroadphase::new(max_bodies, max_pairs, coord_max),
             contacts: ContactSolver::new(max_bodies, max_pairs),
+            backend,
+            rapier,
             rollback_bodies: Vec::with_capacity(max_bodies.min(1024)),
             rollback_joints: Vec::with_capacity(max_joints.min(256)),
         })
     }
 
+    #[inline]
+    pub fn backend(&self) -> RigidBackend {
+        self.backend
+    }
+
+    pub fn set_body_ccd(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError> {
+        let _ = self.arena.get(id)?;
+        if let Some(rapier) = &mut self.rapier {
+            rapier.set_ccd_enabled(id, enabled)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_body_can_sleep(&mut self, id: BodyId, can_sleep: bool) -> Result<(), PhysicsError> {
+        let _ = self.arena.get(id)?;
+        if let Some(rapier) = &mut self.rapier {
+            rapier.set_can_sleep(id, can_sleep)?;
+        }
+        Ok(())
+    }
+
+    pub fn is_body_sleeping(&self, id: BodyId) -> Result<bool, PhysicsError> {
+        let _ = self.arena.get(id)?;
+        if let Some(rapier) = &self.rapier {
+            return rapier.is_sleeping(id);
+        }
+        Ok(false)
+    }
+
+    pub fn set_rapier_solver_iterations(&mut self, iters: usize) {
+        if let Some(rapier) = &mut self.rapier {
+            rapier.physics.integration_parameters.num_solver_iterations = iters.max(1);
+        }
+    }
+
+    pub fn set_rapier_max_ccd_substeps(&mut self, substeps: usize) {
+        if let Some(rapier) = &mut self.rapier {
+            rapier.physics.integration_parameters.max_ccd_substeps = substeps;
+        }
+    }
+
     pub fn add_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError> {
-        self.arena.insert(desc, &self.settings)
+        if self.backend == RigidBackend::BuiltinPgs
+            && matches!(desc.shape, crate::body::Shape::TriMesh { .. })
+        {
+            return Err(PhysicsError::InvalidBody {
+                detail: "TriMesh shape requires RigidBackend::Rapier3d".to_string(),
+            });
+        }
+        let id = self.arena.insert(desc, &self.settings)?;
+        if let Some(rapier) = &mut self.rapier {
+            let body = self.arena.get(id)?.clone();
+            if let Err(err) = rapier.insert_body(&body) {
+                let _ = self.arena.remove(id);
+                return Err(err);
+            }
+        }
+        Ok(id)
     }
 
     pub fn remove_body(&mut self, id: BodyId) -> Result<Body, PhysicsError> {
@@ -50,11 +123,20 @@ impl World {
                 detail: format!("cannot remove body 0x{:016x} still referenced by a joint", id.raw()),
             });
         }
+        if let Some(rapier) = &mut self.rapier {
+            rapier.remove_body(id)?;
+        }
         self.arena.remove(id)
     }
 
     pub fn add_joint(&mut self, kind: JointKind) -> Result<JointId, PhysicsError> {
-        self.joints.add_joint(kind, &self.arena, &self.settings)
+        let jid = self.joints.add_joint(kind, &self.arena, &self.settings)?;
+        if let Some(rapier) = &mut self.rapier {
+            if let Some(joint) = self.joints.iter().find(|j| j.id == jid) {
+                rapier.add_joint(joint)?;
+            }
+        }
+        Ok(jid)
     }
 
     pub fn apply_impulse(
@@ -89,6 +171,10 @@ impl World {
             .settings
             .validate_ang_vel_vec(cand_w, "apply_impulse.angular_velocity")?;
 
+        if let Some(rapier) = &mut self.rapier {
+            rapier.set_velocity(id, clean_v, clean_w)?;
+        }
+
         let body_mut = self.arena.get_mut(id)?;
         body_mut.linear_velocity = clean_v;
         body_mut.angular_velocity = clean_w;
@@ -104,6 +190,36 @@ impl World {
                     self.step_count, self.settings.rigid31_max_steps
                 ),
             });
+        }
+
+        if let Some(rapier) = &mut self.rapier {
+            self.rollback_bodies.clear();
+            for slot in 0..self.arena.slot_count() {
+                if let Some(b) = self.arena.get_slot(slot) {
+                    self.rollback_bodies.push((
+                        slot,
+                        b.position,
+                        b.orientation,
+                        b.linear_velocity,
+                        b.angular_velocity,
+                    ));
+                }
+            }
+            if let Err(err) = rapier.step(dt, &mut self.arena, &self.settings) {
+                for &(slot, pos, q, v, w) in &self.rollback_bodies {
+                    if let Some(b) = self.arena.get_slot_mut(slot) {
+                        b.position = pos;
+                        b.orientation = q;
+                        b.linear_velocity = v;
+                        b.angular_velocity = w;
+                        b.pseudo_linear_velocity = Vec3::ZERO;
+                        b.pseudo_angular_velocity = Vec3::ZERO;
+                    }
+                }
+                return Err(err);
+            }
+            self.step_count += 1;
+            return Ok(());
         }
 
         // Phase 1: Broadphase + Narrowphase before mutating any body state.

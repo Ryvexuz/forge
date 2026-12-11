@@ -6,9 +6,12 @@ pub mod contact;
 pub mod epa;
 pub mod gjk;
 pub mod joints;
+pub mod rapier_backend;
 pub mod replay;
 pub mod settings;
 pub mod step;
+
+pub use rapier_backend::{RapierRigidWorld, RigidBackend};
 
 use std::fmt;
 use std::ops::{

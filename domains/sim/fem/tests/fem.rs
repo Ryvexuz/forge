@@ -109,3 +109,29 @@ fn fem_cantilever_modal_frequency_reference() {
     let rel_err = ((omega1 - exact) / exact).abs();
     assert!(rel_err < cfg.modal_tol_rel, "modal omega1 {omega1} vs {exact} (err {rel_err})");
 }
+
+#[test]
+fn fem_reusable_sparse_cholesky_multi_loadcase() {
+    use fem::CsrBuilder;
+
+    let mut builder = CsrBuilder::new(4, 100).unwrap();
+    for i in 0..4 {
+        builder.add_entry(i, i, 4.0);
+        if i + 1 < 4 {
+            builder.add_entry(i, i + 1, -1.0);
+            builder.add_entry(i + 1, i, -1.0);
+        }
+    }
+    let mat = builder.finish();
+    let factor = mat.factorize_direct().unwrap();
+    let rhs_a = [1.0, 0.0, 0.0, 1.0];
+    let rhs_b = [2.0, -1.0, 3.0, 0.5];
+    let xa = factor.solve(&rhs_a).unwrap();
+    let xb = factor.solve(&rhs_b).unwrap();
+    let check_a = mat.mul_vec(&xa);
+    let check_b = mat.mul_vec(&xb);
+    for i in 0..4 {
+        assert!((check_a[i] - rhs_a[i]).abs() < 1e-12);
+        assert!((check_b[i] - rhs_b[i]).abs() < 1e-12);
+    }
+}
