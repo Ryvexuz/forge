@@ -21,7 +21,7 @@ fn normalize3(a: [f32; 3]) -> [f32; 3] {
 }
 
 #[test]
-fn zero_external_dependencies_manifest() {
+fn approved_dependencies_manifest() {
     let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     let text = std::fs::read_to_string(&manifest_path).expect("read Cargo.toml");
     let deps_section = text
@@ -33,9 +33,10 @@ fn zero_external_dependencies_manifest() {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    assert!(
-        non_empty_lines.is_empty(),
-        "adaptive-geom must have zero external dependencies, found: {non_empty_lines:?}"
+    assert_eq!(
+        non_empty_lines,
+        vec!["meshopt = \"0.7.0\""],
+        "adaptive-geom must depend only on approved meshopt crate, found: {non_empty_lines:?}"
     );
 }
 

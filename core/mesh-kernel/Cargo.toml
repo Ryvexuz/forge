@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 foundation = { path = "../foundation" }
+parry3d = "0.31.1"
+robust = "1.2.0"

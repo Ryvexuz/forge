@@ -1,14 +1,13 @@
 //! Bottom-up multi-level Cluster DAG, boundary-locked simplification, and continuous screen-space cut selection.
 
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 
 use crate::cluster::{
     Cluster, ClusterGroup, MAX_CLUSTER_TRIS, MAX_CLUSTER_VERTS, SourceMesh, clusterize_mesh,
     clusterize_mesh_chunked, debug_assert_cluster_valid, morton_code_3d,
 };
 use crate::quant::{
-    add3, compute_aabb, compute_scale_inv, cross3, dot3, is_cone_backfacing, len3, len_sq3,
+    add3, compute_aabb, compute_scale_inv, cross3, dot3, is_cone_backfacing, len3,
     merge_bounding_spheres, normalize3_or, scale3, sub3,
 };
 use crate::voxel::VoxelBrickLod;
@@ -660,40 +659,6 @@ struct SimplifiedGroupMesh {
     tris: Vec<[usize; 3]>,
 }
 
-#[derive(Clone, Copy)]
-struct CollapseCandidate {
-    cost: f32,
-    u: usize,
-    v: usize,
-    ver_u: u32,
-    ver_v: u32,
-}
-
-impl PartialEq for CollapseCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.cost == other.cost && self.u == other.u && self.v == other.v
-    }
-}
-
-impl Eq for CollapseCandidate {}
-
-impl PartialOrd for CollapseCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for CollapseCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap via reversed float order.
-        other
-            .cost
-            .total_cmp(&self.cost)
-            .then_with(|| other.u.cmp(&self.u))
-            .then_with(|| other.v.cmp(&self.v))
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn simplify_group_interior(
     child_ids: &[usize],
@@ -789,254 +754,71 @@ fn simplify_group_interior(
     }
 
     let target_tris = (tris.len() / 2).max(1);
-    let mut alive_tri = vec![true; tris.len()];
-    let mut live_tri_count = tris.len();
-    let mut alive_vert = vec![true; vcount];
-    let mut vert_ver = vec![0u32; vcount];
-    let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); vcount];
+    let tris_u32: Vec<[u32; 3]> = tris
+        .iter()
+        .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
+        .collect();
 
-    for (ti, &[a, b, c]) in tris.iter().enumerate() {
-        vert_tris[a].push(ti);
-        vert_tris[b].push(ti);
-        vert_tris[c].push(ti);
+    // Garland-Heckbert QEM simplification via meshopt with locked shared-boundary vertices.
+    let mut simp_out = crate::optimize::simplify_qem_with_locks(
+        &positions,
+        &tris_u32,
+        &is_locked,
+        target_tris,
+        0.35,
+        false,
+        is_foliage,
+    );
+    if simp_out.indices.is_empty() {
+        simp_out = crate::optimize::simplify_qem_with_locks(
+            &positions,
+            &tris_u32,
+            &is_locked,
+            target_tris,
+            1.0,
+            false,
+            false,
+        );
     }
 
-    let eval_edge = |u: usize,
-                     v: usize,
-                     positions: &[[f32; 3]],
-                     normals: &[[f32; 3]],
-                     is_locked: &[bool]|
-     -> Option<f32> {
-        if is_locked[u] && is_locked[v] {
-            return None;
-        }
-        let edge_len = len3(sub3(positions[u], positions[v]));
-        let curv = 1.0 - dot3(normals[u], normals[v]).clamp(-1.0, 1.0);
-        let lock_bias = if is_locked[u] || is_locked[v] { 1.15 } else { 1.0 };
-        Some(edge_len * (1.0 + 2.0 * curv) * lock_bias)
+    let mut kept_tris: Vec<[usize; 3]> = if simp_out.indices.is_empty() {
+        vec![tris[0]]
+    } else {
+        simp_out
+            .indices
+            .iter()
+            .map(|&[a, b, c]| [a as usize, b as usize, c as usize])
+            .collect()
     };
 
-    let mut heap = BinaryHeap::with_capacity(tris.len() * 3);
-    for &[a, b, c] in &tris {
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let (e0, e1) = if u < v { (u, v) } else { (v, u) };
-            if let Some(cost) = eval_edge(e0, e1, &positions, &normals, &is_locked) {
-                heap.push(CollapseCandidate {
-                    cost,
-                    u: e0,
-                    v: e1,
-                    ver_u: 0,
-                    ver_v: 0,
-                });
-            }
-        }
+    // Ensure every locked boundary vertex remains referenced (zero boundary cracks) even if an
+    // adjacent unlocked edge collapsed a corner triangle.
+    let mut used = vec![false; vcount];
+    for &[a, b, c] in &kept_tris {
+        used[a] = true;
+        used[b] = true;
+        used[c] = true;
     }
-
-    let mut max_disp = 0.0_f32;
-
-    while live_tri_count > target_tris {
-        let Some(cand) = heap.pop() else {
-            break;
-        };
-        let (u, v) = (cand.u, cand.v);
-        if !alive_vert[u]
-            || !alive_vert[v]
-            || vert_ver[u] != cand.ver_u
-            || vert_ver[v] != cand.ver_v
-            || (is_locked[u] && is_locked[v])
+    for (vi, &locked) in is_locked.iter().enumerate() {
+        if locked
+            && !used[vi]
+            && let Some(&orig_tri) = tris.iter().find(|t| t.contains(&vi))
         {
-            continue;
-        }
-
-        // Verify edge (u, v) still shares at least one live triangle.
-        let mut shared_tris = 0usize;
-        for &ti in &vert_tris[u] {
-            if alive_tri[ti] && tris[ti].contains(&v) {
-                shared_tris += 1;
-            }
-        }
-        if shared_tris == 0 {
-            continue;
-        }
-
-        // Decide which vertex remains (`keep`) and which is collapsed (`drop`).
-        let (keep, drop, new_p, new_n, new_c) = if is_locked[u] {
-            (u, v, positions[u], normals[u], colors[u])
-        } else if is_locked[v] {
-            (v, u, positions[v], normals[v], colors[v])
-        } else {
-            (
-                u,
-                v,
-                scale3(add3(positions[u], positions[v]), 0.5),
-                normalize3_or(add3(normals[u], normals[v]), normals[u]),
-                scale3(add3(colors[u], colors[v]), 0.5),
-            )
-        };
-
-        // Check for triangle inversions / foldovers if not foliage.
-        let mut valid = true;
-        for &ti in &vert_tris[drop] {
-            if !alive_tri[ti] || tris[ti].contains(&keep) {
-                continue;
-            }
-            if !triangle_survives_cleanly(tris[ti], drop, new_p, &positions, is_foliage) {
-                valid = false;
-                break;
-            }
-        }
-        if valid && !is_locked[keep] {
-            for &ti in &vert_tris[keep] {
-                if !alive_tri[ti] || tris[ti].contains(&drop) {
-                    continue;
-                }
-                if !triangle_survives_cleanly(tris[ti], keep, new_p, &positions, is_foliage) {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        // Guard against orphaning locked boundary vertices or pulling open-mesh perimeter edges inward.
-        if valid && !is_foliage {
-            for &ti in &vert_tris[drop] {
-                if !alive_tri[ti] || !tris[ti].contains(&keep) {
-                    continue;
-                }
-                for &ov in &tris[ti] {
-                    if ov != keep && ov != drop && is_locked[ov] {
-                        let has_other_tri = vert_tris[ov]
-                            .iter()
-                            .any(|&oti| alive_tri[oti] && !tris[oti].contains(&drop));
-                        if !has_other_tri {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-                if !valid {
-                    break;
-                }
-            }
-            if valid {
-                let mut drop_on_border = false;
-                let mut drop_nbrs: Vec<(usize, usize)> = Vec::new();
-                for &ti in &vert_tris[drop] {
-                    if !alive_tri[ti] {
-                        continue;
-                    }
-                    for &nbr in &tris[ti] {
-                        if nbr != drop {
-                            if let Some(e) = drop_nbrs.iter_mut().find(|x| x.0 == nbr) {
-                                e.1 += 1;
-                            } else {
-                                drop_nbrs.push((nbr, 1));
-                            }
-                        }
-                    }
-                }
-                if drop_nbrs.iter().any(|&(_, cnt)| cnt == 1) {
-                    drop_on_border = true;
-                }
-                if drop_on_border && shared_tris > 1 {
-                    valid = false;
-                }
-                if valid && !is_locked[keep] {
-                    let mut keep_nbrs: Vec<(usize, usize)> = Vec::new();
-                    for &ti in &vert_tris[keep] {
-                        if !alive_tri[ti] {
-                            continue;
-                        }
-                        for &nbr in &tris[ti] {
-                            if nbr != keep {
-                                if let Some(e) = keep_nbrs.iter_mut().find(|x| x.0 == nbr) {
-                                    e.1 += 1;
-                                } else {
-                                    keep_nbrs.push((nbr, 1));
-                                }
-                            }
-                        }
-                    }
-                    if keep_nbrs.iter().any(|&(_, cnt)| cnt == 1) && shared_tris > 1 {
-                        valid = false;
-                    }
-                }
-            }
-        }
-        if !valid {
-            continue;
-        }
-
-        let disp = len3(sub3(new_p, positions[drop])).max(len3(sub3(new_p, positions[keep])));
-        if disp > max_disp {
-            max_disp = disp;
-        }
-
-        positions[keep] = new_p;
-        normals[keep] = new_n;
-        colors[keep] = new_c;
-        alive_vert[drop] = false;
-        vert_ver[keep] += 1;
-        vert_ver[drop] += 1;
-
-        // Update triangles incident to `drop`.
-        let drop_list = std::mem::take(&mut vert_tris[drop]);
-        for ti in drop_list {
-            if !alive_tri[ti] {
-                continue;
-            }
-            if tris[ti].contains(&keep) {
-                alive_tri[ti] = false;
-                live_tri_count -= 1;
-            } else {
-                for slot in &mut tris[ti] {
-                    if *slot == drop {
-                        *slot = keep;
-                    }
-                }
-                let [a, b, c] = tris[ti];
-                if a == b || b == c || c == a {
-                    alive_tri[ti] = false;
-                    live_tri_count -= 1;
-                } else {
-                    vert_tris[keep].push(ti);
-                }
-            }
-        }
-
-        // Deduplicate `vert_tris[keep]` and push updated adjacent edges.
-        vert_tris[keep].retain(|&ti| alive_tri[ti]);
-        vert_tris[keep].sort_unstable();
-        vert_tris[keep].dedup();
-
-        for &ti in &vert_tris[keep] {
-            for &nbr in &tris[ti] {
-                if nbr != keep && alive_vert[nbr] {
-                    let (e0, e1) = if keep < nbr { (keep, nbr) } else { (nbr, keep) };
-                    if let Some(cost) = eval_edge(e0, e1, &positions, &normals, &is_locked) {
-                        heap.push(CollapseCandidate {
-                            cost,
-                            u: e0,
-                            v: e1,
-                            ver_u: vert_ver[e0],
-                            ver_v: vert_ver[e1],
-                        });
-                    }
-                }
-            }
+            kept_tris.push(orig_tri);
+            used[orig_tri[0]] = true;
+            used[orig_tri[1]] = true;
+            used[orig_tri[2]] = true;
         }
     }
 
-    // Compact surviving geometry.
+    // Compact surviving vertices.
     let mut remap = vec![usize::MAX; vcount];
     let mut out_pos = Vec::new();
     let mut out_norm = Vec::new();
     let mut out_col = Vec::new();
-    let mut out_tris = Vec::new();
+    let mut out_tris = Vec::with_capacity(kept_tris.len());
 
-    for (ti, &[a, b, c]) in tris.iter().enumerate() {
-        if !alive_tri[ti] {
-            continue;
-        }
+    for [a, b, c] in kept_tris {
         let mut out_tri = [0usize; 3];
         for (k, &vi) in [a, b, c].iter().enumerate() {
             if remap[vi] == usize::MAX {
@@ -1050,14 +832,12 @@ fn simplify_group_interior(
         out_tris.push(out_tri);
     }
 
-    if out_tris.is_empty() {
-        // Fallback: preserve first triangle to guarantee zero dropped geometry.
-        let [a, b, c] = tris[0];
-        out_pos = vec![positions[a], positions[b], positions[c]];
-        out_norm = vec![normals[a], normals[b], normals[c]];
-        out_col = vec![colors[a], colors[b], colors[c]];
-        out_tris = vec![[0, 1, 2]];
-    }
+    let (bmin, bmax) = compute_aabb(&positions);
+    let extent = (bmax[0] - bmin[0])
+        .max(bmax[1] - bmin[1])
+        .max(bmax[2] - bmin[2])
+        .max(1e-4);
+    let geometric_step = (simp_out.relative_error * extent).max(1e-4 * group_radius.max(1e-3));
 
     (
         SimplifiedGroupMesh {
@@ -1066,41 +846,8 @@ fn simplify_group_interior(
             colors: out_col,
             tris: out_tris,
         },
-        max_disp,
+        geometric_step,
     )
-}
-
-#[inline]
-fn triangle_survives_cleanly(
-    tri: [usize; 3],
-    moved_vert: usize,
-    new_pos: [f32; 3],
-    positions: &[[f32; 3]],
-    is_foliage: bool,
-) -> bool {
-    let pa = positions[tri[0]];
-    let pb = positions[tri[1]];
-    let pc = positions[tri[2]];
-    let old_cross = cross3(sub3(pb, pa), sub3(pc, pa));
-
-    let npa = if tri[0] == moved_vert { new_pos } else { pa };
-    let npb = if tri[1] == moved_vert { new_pos } else { pb };
-    let npc = if tri[2] == moved_vert { new_pos } else { pc };
-    let new_cross = cross3(sub3(npb, npa), sub3(npc, npa));
-
-    let new_l2 = len_sq3(new_cross);
-    if new_l2 < 1e-18 {
-        return false;
-    }
-    if is_foliage {
-        return true;
-    }
-    let old_l2 = len_sq3(old_cross);
-    if old_l2 < 1e-18 {
-        return true;
-    }
-    let dot = dot3(old_cross, new_cross) / (old_l2.sqrt() * new_l2.sqrt());
-    dot > 0.25
 }
 
 fn partition_simplified_into_clusters(

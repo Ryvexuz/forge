@@ -1464,6 +1464,48 @@ fn clusterize_mesh_internal(
         return Vec::new();
     }
 
+    if chunk_dims.is_none() {
+        let opt_indices =
+            crate::optimize::optimize_mesh_vertex_cache(&mesh.indices, mesh.positions.len());
+        let batch = crate::optimize::build_meshlets(
+            &mesh.positions,
+            &opt_indices,
+            MAX_CLUSTER_VERTS,
+            MAX_CLUSTER_TRIS,
+            if mesh.is_foliage { 0.0 } else { 0.25 },
+        );
+        let mut clusters = Vec::with_capacity(batch.descriptors.len());
+        for (cid, desc) in batch.descriptors.iter().enumerate() {
+            let v0 = desc.vertex_offset as usize;
+            let v1 = v0 + desc.vertex_count as usize;
+            let t0 = desc.triangle_offset as usize;
+            let t1 = t0 + desc.triangle_count as usize;
+            let src_verts = batch.vertex_indices[v0..v1].to_vec();
+            let mut local_positions = Vec::with_capacity(src_verts.len());
+            let mut local_normals = Vec::with_capacity(src_verts.len());
+            let mut local_colors = Vec::with_capacity(src_verts.len());
+            for &sv in &src_verts {
+                let vi = sv as usize;
+                local_positions.push(mesh.positions[vi]);
+                local_normals.push(mesh.normals.get(vi).copied().unwrap_or([0.0, 1.0, 0.0]));
+                local_colors.push(mesh.colors.get(vi).copied().unwrap_or([0.7, 0.7, 0.7]));
+            }
+            let local_tris = batch.triangle_indices[t0..t1].to_vec();
+            clusters.push(Cluster::from_local_data(
+                cid,
+                0,
+                &local_positions,
+                &local_normals,
+                local_colors,
+                local_tris,
+                src_verts,
+                mesh.is_foliage,
+                None,
+            ));
+        }
+        return clusters;
+    }
+
     let (min, max) = compute_aabb(&mesh.positions);
     let extent = [
         (max[0] - min[0]).max(0.0),

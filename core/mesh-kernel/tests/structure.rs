@@ -9,15 +9,15 @@ const PACKAGE: &str =
 const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
 // This is deliberately a fail-closed manifest-subset guard, not a TOML parser.
-// Only `[package]` metadata and `foundation = { path = "../foundation" }` under
-// `[dependencies]` are permitted. Supporting new manifest syntax requires extending
-// the negative fixtures too.
-fn manifest_has_only_foundation_dependency(manifest: &str) -> Result<(), String> {
+// Only `[package]` metadata and approved ADR 0005 dependencies (`foundation`,
+// `parry3d`, `robust`) under `[dependencies]` are permitted. Supporting new
+// manifest syntax requires extending the negative fixtures too.
+fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String> {
     let mut section = None;
     let mut has_package = false;
     let mut tables = BTreeSet::new();
     let mut package_keys = BTreeSet::new();
-    let mut has_foundation = false;
+    let mut seen_deps = BTreeSet::new();
     for (index, raw) in manifest.lines().enumerate() {
         let fail = |reason: &str| format!("line {}: {reason}", index + 1);
         let line = without_comment(raw)?.trim();
@@ -56,28 +56,41 @@ fn manifest_has_only_foundation_dependency(manifest: &str) -> Result<(), String>
                 .split_once('=')
                 .ok_or_else(|| fail("malformed dependency assignment"))?;
             let path = key_path(key)?;
-            if path.as_slice() != ["foundation"] {
-                return Err(fail("only foundation dependency is permitted"));
+            let dep_name = match path.as_slice() {
+                [name] if matches!(name.as_str(), "foundation" | "parry3d" | "robust") => {
+                    name.as_str()
+                }
+                _ => return Err(fail("only approved dependencies (foundation, parry3d, robust) are permitted")),
+            };
+            if !seen_deps.insert(dep_name.to_owned()) {
+                return Err(fail("duplicate dependency"));
             }
-            if has_foundation {
-                return Err(fail("duplicate foundation dependency"));
+            if dep_name == "foundation" {
+                let inner = value
+                    .trim()
+                    .strip_prefix('{')
+                    .and_then(|v| v.strip_suffix('}'))
+                    .ok_or_else(|| fail("foundation dependency must be inline table"))?;
+                let (field, path_val) = inner
+                    .split_once('=')
+                    .ok_or_else(|| fail("foundation dependency must specify path"))?;
+                if field.trim() != "path" || path_val.trim() != "\"../foundation\"" {
+                    return Err(fail("foundation dependency must use path = \"../foundation\""));
+                }
+            } else {
+                let expected = match dep_name {
+                    "parry3d" => "\"0.31.1\"",
+                    "robust" => "\"1.2.0\"",
+                    _ => unreachable!(),
+                };
+                if value.trim() != expected {
+                    return Err(fail("unexpected version for approved dependency"));
+                }
             }
-            let inner = value
-                .trim()
-                .strip_prefix('{')
-                .and_then(|v| v.strip_suffix('}'))
-                .ok_or_else(|| fail("foundation dependency must be inline table"))?;
-            let (field, path_val) = inner
-                .split_once('=')
-                .ok_or_else(|| fail("foundation dependency must specify path"))?;
-            if field.trim() != "path" || path_val.trim() != "\"../foundation\"" {
-                return Err(fail("foundation dependency must use path = \"../foundation\""));
-            }
-            has_foundation = true;
         } else {
             if section != Some("package") {
                 return Err(fail(
-                    "entry outside package: dependency tables must be empty except foundation",
+                    "entry outside package: dependency tables must be empty except approved deps",
                 ));
             }
             let (key, value) = line
@@ -177,23 +190,25 @@ fn key_path(text: &str) -> Result<Vec<String>, String> {
 }
 
 #[test]
-fn cargo_toml_depends_only_on_foundation() {
+fn cargo_toml_depends_only_on_approved_deps() {
     let manifest = include_str!("../Cargo.toml");
     assert!(!manifest.trim().is_empty(), "manifest must not be empty");
     eprintln!("manifest_bytes={}", manifest.len());
-    manifest_has_only_foundation_dependency(manifest)
-        .unwrap_or_else(|reason| panic!("foundation-only manifest guard failed: {reason}"));
+    manifest_has_only_approved_dependencies(manifest)
+        .unwrap_or_else(|reason| panic!("approved-only manifest guard failed: {reason}"));
 }
 
 #[test]
-fn dependency_guard_accepts_foundation_and_ignores_string_contents() {
-    assert!(manifest_has_only_foundation_dependency(PACKAGE).is_ok());
-    let with_foundation = format!("{PACKAGE}\n[dependencies]\nfoundation = {{ path = \"../foundation\" }}\n");
-    assert!(manifest_has_only_foundation_dependency(&with_foundation).is_ok());
+fn dependency_guard_accepts_approved_and_ignores_string_contents() {
+    assert!(manifest_has_only_approved_dependencies(PACKAGE).is_ok());
+    let with_foundation = format!(
+        "{PACKAGE}\n[dependencies]\nfoundation = {{ path = \"../foundation\" }}\nparry3d = \"0.31.1\"\nrobust = \"1.2.0\"\n"
+    );
+    assert!(manifest_has_only_approved_dependencies(&with_foundation).is_ok());
     for table in DEPENDENCY_TABLES {
         let manifest = format!("{PACKAGE}\n[ {table} ] # no entries\n");
         assert!(
-            manifest_has_only_foundation_dependency(&manifest).is_ok(),
+            manifest_has_only_approved_dependencies(&manifest).is_ok(),
             "{manifest}"
         );
         for selector in [
@@ -203,7 +218,7 @@ fn dependency_guard_accepts_foundation_and_ignores_string_contents() {
         ] {
             let manifest = format!("{PACKAGE}\n[target.{selector}.{table}]\n");
             assert!(
-                manifest_has_only_foundation_dependency(&manifest).is_ok(),
+                manifest_has_only_approved_dependencies(&manifest).is_ok(),
                 "{manifest}"
             );
         }
@@ -212,8 +227,8 @@ fn dependency_guard_accepts_foundation_and_ignores_string_contents() {
         "{PACKAGE}description = \"# [dependencies] escaped \\\"quote\\\"\"\n\
          [\"target\".'cfg(unix)'.\"dependencies\"]\n# injected = \"1\"\n"
     );
-    assert!(manifest_has_only_foundation_dependency(&harmless).is_ok());
-    assert!(manifest_has_only_foundation_dependency(&PACKAGE.replace('\n', "\r\n")).is_ok());
+    assert!(manifest_has_only_approved_dependencies(&harmless).is_ok());
+    assert!(manifest_has_only_approved_dependencies(&PACKAGE.replace('\n', "\r\n")).is_ok());
 }
 
 #[test]
@@ -232,12 +247,12 @@ fn dependency_guard_rejects_mutations() {
             ] {
                 let mutated = format!("{PACKAGE}\n[{prefix}{table}]\n{entry}\n");
                 assert!(
-                    manifest_has_only_foundation_dependency(&mutated).is_err(),
+                    manifest_has_only_approved_dependencies(&mutated).is_err(),
                     "accepted dependency mutation: {mutated}"
                 );
             }
             let subtable = format!("{PACKAGE}\n[{prefix}{table}.injected]\n");
-            assert!(manifest_has_only_foundation_dependency(&subtable).is_err());
+            assert!(manifest_has_only_approved_dependencies(&subtable).is_err());
         }
     }
     for hostile in [
@@ -258,7 +273,7 @@ fn dependency_guard_rejects_mutations() {
         "[workspace]\n",
     ] {
         assert!(
-            manifest_has_only_foundation_dependency(hostile).is_err(),
+            manifest_has_only_approved_dependencies(hostile).is_err(),
             "accepted unsupported or hostile manifest: {hostile}"
         );
     }
@@ -266,7 +281,7 @@ fn dependency_guard_rejects_mutations() {
         "{PACKAGE}[dependencies]\ninjected = '{}'\n",
         "x".repeat(100_000)
     );
-    assert!(manifest_has_only_foundation_dependency(&huge).is_err());
+    assert!(manifest_has_only_approved_dependencies(&huge).is_err());
 }
 
 fn root(parents: &mut [usize], mut vertex: usize) -> usize {
