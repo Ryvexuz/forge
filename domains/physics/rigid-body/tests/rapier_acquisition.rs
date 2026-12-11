@@ -1,0 +1,476 @@
+mod support;
+
+use std::time::Instant;
+
+use rigid_body::body::{BodyDesc, BodyId, BodyKind, BodyKindSpec};
+use rigid_body::joints::JointKind;
+use rigid_body::replay::serialize_world_snapshot;
+use rigid_body::step::World;
+use rigid_body::{PhysicsError, RapierRigidWorld, RigidBackend, Vec3};
+
+use support::stability::obb_obb_penetration;
+use support::{load_crate_settings, sha256_hex};
+
+fn run_1000_box_grid(backend: RigidBackend, steps: usize) -> (f64, f64, f64, f64, String) {
+    let (_, settings) = load_crate_settings();
+    let dt = 1.0 / 60.0;
+    let mut world = World::with_backend(settings, Vec3::new(0.0, -9.81, 0.0), backend)
+        .expect("construct world");
+
+    let mut plane = BodyDesc::static_plane(Vec3::Y, 0.0);
+    plane.restitution = 0.0;
+    plane.friction = 0.6;
+    world.add_body(&plane).expect("add ground plane");
+
+    // 10 x 10 x 10 falling/stacking grid of 1,000 unit boxes (spacing 2.0m in X/Z so stacks stay independent)
+    let mut ids: Vec<BodyId> = Vec::with_capacity(1000);
+    for layer in 0..10 {
+        for ix in 0..10 {
+            for iz in 0..10 {
+                let x = (ix as f64 - 4.5) * 2.0;
+                let z = (iz as f64 - 4.5) * 2.0;
+                let y = 0.52 + (layer as f64) * 1.02;
+                let mut desc = BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(x, y, z));
+                desc.restitution = 0.0;
+                desc.friction = 0.6;
+                ids.push(world.add_body(&desc).expect("add dynamic box"));
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut ke_prev_window = 0.0_f64;
+    for step in 0..steps {
+        world.step(dt).expect("step 1000-box grid");
+        if step + 30 == steps {
+            ke_prev_window = total_kinetic_energy(&world, &ids);
+        }
+    }
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let ke_final = total_kinetic_energy(&world, &ids);
+    let ke_drift = (ke_final - ke_prev_window).abs();
+
+    // Measure max penetration depth (against y=0 plane and within each 10-box vertical column)
+    let mut max_pen = 0.0_f64;
+    for &id in &ids {
+        let b = world.arena.get(id).unwrap();
+        let pen_plane = 0.5 - b.position.y;
+        if pen_plane > max_pen {
+            max_pen = pen_plane;
+        }
+    }
+    for ix in 0..10 {
+        for iz in 0..10 {
+            for layer in 0..9 {
+                let i_a = layer * 100 + ix * 10 + iz;
+                let i_b = (layer + 1) * 100 + ix * 10 + iz;
+                let ba = world.arena.get(ids[i_a]).unwrap();
+                let bb = world.arena.get(ids[i_b]).unwrap();
+                let pen = obb_obb_penetration(
+                    ba.position,
+                    ba.orientation,
+                    Vec3::splat(0.5),
+                    bb.position,
+                    bb.orientation,
+                    Vec3::splat(0.5),
+                );
+                if pen > max_pen {
+                    max_pen = pen;
+                }
+            }
+        }
+    }
+
+    let snap = serialize_world_snapshot(&world).expect("serialize snapshot");
+    let hash = sha256_hex(&snap);
+    (wall_ms, max_pen, ke_final, ke_drift, hash)
+}
+
+fn total_kinetic_energy(world: &World, ids: &[BodyId]) -> f64 {
+    let mut ke = 0.0;
+    for &id in ids {
+        let b = world.arena.get(id).unwrap();
+        if let BodyKind::Dynamic {
+            mass,
+            inertia_local,
+            ..
+        } = b.kind
+        {
+            let w_local = b.orientation.inv_rotate_vec3(b.angular_velocity);
+            let rot_e = 0.5
+                * (inertia_local.x * w_local.x * w_local.x
+                    + inertia_local.y * w_local.y * w_local.y
+                    + inertia_local.z * w_local.z * w_local.z);
+            ke += 0.5 * mass * b.linear_velocity.norm_sq() + rot_e;
+        }
+    }
+    ke
+}
+
+#[test]
+fn rapier_gravity_fall_and_plane_rest() {
+    let (_, settings) = load_crate_settings();
+    let dt = settings.rigid31_step_seconds;
+    let mut world = RapierRigidWorld::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
+
+    world
+        .add_body(&BodyDesc::static_plane(Vec3::Y, 0.0))
+        .unwrap();
+    let box_id = world
+        .add_body(&BodyDesc::dynamic_box(
+            1.0,
+            Vec3::splat(0.5),
+            Vec3::new(0.0, 1.5, 0.0),
+        ))
+        .unwrap();
+
+    for _ in 0..240 {
+        world.step(dt).unwrap();
+    }
+
+    let b = world.arena.get(box_id).unwrap();
+    assert!(b.position.is_finite());
+    assert!(
+        (b.position.y - 0.5).abs() <= 0.01,
+        "Rapier box did not rest on y=0 plane: y={}",
+        b.position.y
+    );
+    assert!(
+        b.linear_velocity.norm() <= 0.02,
+        "Rapier box still moving: v={:?}",
+        b.linear_velocity
+    );
+}
+
+#[test]
+fn rapier_sphere_capsule_convexhull_trimesh_collisions() {
+    let (_, settings) = load_crate_settings();
+    let dt = 1.0 / 60.0;
+
+    // 1. Static TriMesh floor (2 triangles covering [-10, 10] in X/Z at y = 0)
+    let mut world = World::with_backend(
+        settings.clone(),
+        Vec3::new(0.0, -9.81, 0.0),
+        RigidBackend::Rapier3d,
+    )
+    .unwrap();
+    let floor_verts = vec![
+        Vec3::new(-10.0, 0.0, -10.0),
+        Vec3::new(10.0, 0.0, -10.0),
+        Vec3::new(10.0, 0.0, 10.0),
+        Vec3::new(-10.0, 0.0, 10.0),
+    ];
+    let floor_indices = vec![[0, 2, 1], [0, 3, 2]];
+    let trimesh_desc = BodyDesc::static_trimesh(floor_verts, floor_indices, Vec3::ZERO);
+    world.add_body(&trimesh_desc).unwrap();
+
+    // Dynamic sphere
+    let sphere_id = world
+        .add_body(&BodyDesc::dynamic_sphere(
+            2.0,
+            0.5,
+            Vec3::new(-3.0, 1.5, 0.0),
+        ))
+        .unwrap();
+
+    // Dynamic capsule
+    let capsule_id = world
+        .add_body(&BodyDesc::dynamic_capsule(
+            2.0,
+            0.5,
+            0.25,
+            Vec3::new(0.0, 1.75, 0.0),
+        ))
+        .unwrap();
+
+    // Dynamic convex hull (octahedron of radius 0.5)
+    let hull_verts = vec![
+        Vec3::new(0.5, 0.0, 0.0),
+        Vec3::new(-0.5, 0.0, 0.0),
+        Vec3::new(0.0, 0.5, 0.0),
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(0.0, 0.0, 0.5),
+        Vec3::new(0.0, 0.0, -0.5),
+    ];
+    let hull_id = world
+        .add_body(&BodyDesc::dynamic_convex_hull(
+            1.5,
+            hull_verts,
+            Vec3::new(3.0, 1.5, 0.0),
+        ))
+        .unwrap();
+
+    for _ in 0..180 {
+        world.step(dt).unwrap();
+    }
+
+    let s = world.arena.get(sphere_id).unwrap();
+    let c = world.arena.get(capsule_id).unwrap();
+    let h = world.arena.get(hull_id).unwrap();
+
+    assert!(
+        (s.position.y - 0.5).abs() < 0.02,
+        "sphere on trimesh y={} != 0.5",
+        s.position.y
+    );
+    assert!(
+        (c.position.y - 0.75).abs() < 0.02,
+        "capsule on trimesh y={} != 0.75",
+        c.position.y
+    );
+    assert!(
+        h.position.y > 0.2 && h.position.y < 0.6,
+        "convex hull fell through or bounced abnormally: y={}",
+        h.position.y
+    );
+
+    // Confirm BuiltinPgs rejects TriMesh cleanly with InvalidBody
+    let mut builtin = World::new(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let err = builtin.add_body(&trimesh_desc).unwrap_err();
+    assert!(
+        matches!(err, PhysicsError::InvalidBody { .. }),
+        "expected InvalidBody for TriMesh in BuiltinPgs, got {err:?}"
+    );
+    assert_eq!(builtin.arena.len(), 0);
+}
+
+#[test]
+fn rapier_joints_distance_and_hinge() {
+    let (_, settings) = load_crate_settings();
+    let dt = 1.0 / 60.0;
+    let mut world = World::with_backend(
+        settings,
+        Vec3::new(0.0, -9.81, 0.0),
+        RigidBackend::Rapier3d,
+    )
+    .unwrap();
+
+    let anc = world
+        .add_body(&BodyDesc::static_box(Vec3::splat(0.1), Vec3::new(0.0, 5.0, 0.0)))
+        .unwrap();
+    let bob = world
+        .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.2), Vec3::new(1.0, 5.0, 0.0)))
+        .unwrap();
+    world
+        .add_joint(JointKind::Distance {
+            body_a: anc,
+            body_b: bob,
+            local_anchor_a: Vec3::ZERO,
+            local_anchor_b: Vec3::new(-1.0, 0.0, 0.0),
+            target_distance: 0.0,
+        })
+        .unwrap();
+
+    // Hinge pendulum
+    let h_anc = world
+        .add_body(&BodyDesc::static_box(Vec3::splat(0.1), Vec3::new(5.0, 5.0, 0.0)))
+        .unwrap();
+    let h_arm = world
+        .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.2), Vec3::new(6.0, 5.0, 0.0)))
+        .unwrap();
+    world
+        .add_joint(JointKind::Hinge {
+            body_a: h_anc,
+            body_b: h_arm,
+            local_anchor_a: Vec3::ZERO,
+            local_anchor_b: Vec3::new(-1.0, 0.0, 0.0),
+            local_axis_a: Vec3::Z,
+            local_axis_b: Vec3::Z,
+        })
+        .unwrap();
+    world
+        .apply_impulse(h_arm, Vec3::new(0.0, 2.0, 0.0), Vec3::ZERO)
+        .unwrap();
+
+    for _ in 0..60 {
+        world.step(dt).unwrap();
+    }
+
+    let b = world.arena.get(bob).unwrap();
+    let anchor_world_b = b.transform().transform_point(Vec3::new(-1.0, 0.0, 0.0));
+    let dist_err = (anchor_world_b - Vec3::new(0.0, 5.0, 0.0)).norm();
+    assert!(dist_err < 0.02, "spherical/distance joint error {dist_err}");
+
+    let arm = world.arena.get(h_arm).unwrap();
+    let hinge_anchor_world = arm.transform().transform_point(Vec3::new(-1.0, 0.0, 0.0));
+    let hinge_err = (hinge_anchor_world - Vec3::new(5.0, 5.0, 0.0)).norm();
+    assert!(hinge_err < 0.02, "hinge anchor error {hinge_err}");
+    assert!(
+        (arm.position.z).abs() < 1e-3,
+        "hinge should stay in Z=0 plane: z={}",
+        arm.position.z
+    );
+}
+
+#[test]
+fn rapier_deterministic_replay_and_head_to_head_1000_boxes() {
+    let steps = 180;
+    let (ms_r1, pen_r1, ke_r1, drift_r1, hash_r1) = run_1000_box_grid(RigidBackend::Rapier3d, steps);
+    let (_ms_r2, _pen_r2, _ke_r2, _drift_r2, hash_r2) = run_1000_box_grid(RigidBackend::Rapier3d, steps);
+    assert_eq!(hash_r1, hash_r2, "Rapier3d 1,000-box replay must be deterministic!");
+
+    let (ms_b, pen_b, ke_b, drift_b, hash_b) = run_1000_box_grid(RigidBackend::BuiltinPgs, steps);
+    let (_, _, _, _, hash_b2) = run_1000_box_grid(RigidBackend::BuiltinPgs, steps);
+    assert_eq!(hash_b, hash_b2, "BuiltinPgs 1,000-box replay must be deterministic!");
+
+    assert!(pen_r1 <= 0.02, "Rapier3d max penetration too large: {pen_r1}");
+    assert!(pen_b <= 0.02, "BuiltinPgs max penetration too large: {pen_b}");
+    assert!(ke_r1 < 1.0, "Rapier3d boxes should settle near rest, KE={ke_r1}");
+    assert!(ke_b < 1.0, "BuiltinPgs boxes should settle near rest, KE={ke_b}");
+
+    println!(
+        "A3/A5 1000-box ({steps} steps): BuiltinPgs wall={ms_b:.1}ms pen={pen_b:.6} ke={ke_b:.6} drift={drift_b:.6} sha={}\n\
+         Rapier3d   wall={ms_r1:.1}ms pen={pen_r1:.6} ke={ke_r1:.6} drift={drift_r1:.6} sha={}",
+        &hash_b[..12],
+        &hash_r1[..12],
+    );
+}
+
+#[test]
+fn adversarial_zero_mass_nan_inf_rejection() {
+    let (_, settings) = load_crate_settings();
+    for backend in [RigidBackend::BuiltinPgs, RigidBackend::Rapier3d] {
+        let mut world = World::with_backend(settings.clone(), Vec3::new(0.0, -9.81, 0.0), backend).unwrap();
+        world
+            .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        let before = serialize_world_snapshot(&world).unwrap();
+
+        // Zero mass
+        assert!(world
+            .add_body(&BodyDesc::dynamic_box(0.0, Vec3::splat(0.5), Vec3::ZERO))
+            .is_err());
+        // Negative mass
+        assert!(world
+            .add_body(&BodyDesc::dynamic_box(-2.0, Vec3::splat(0.5), Vec3::ZERO))
+            .is_err());
+        // NaN mass
+        assert!(world
+            .add_body(&BodyDesc::dynamic_box(f64::NAN, Vec3::splat(0.5), Vec3::ZERO))
+            .is_err());
+        // NaN position
+        assert!(world
+            .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(f64::NAN, 0.0, 0.0)))
+            .is_err());
+        // Inf velocity
+        let mut inf_vel = BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::ZERO);
+        inf_vel.linear_velocity = Vec3::new(f64::INFINITY, 0.0, 0.0);
+        assert!(world.add_body(&inf_vel).is_err());
+        // NaN sphere radius
+        assert!(world
+            .add_body(&BodyDesc::dynamic_sphere(1.0, f64::NAN, Vec3::ZERO))
+            .is_err());
+        // Invalid TriMesh index
+        assert!(world
+            .add_body(&BodyDesc::static_trimesh(
+                vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                vec![[0, 1, 99]],
+                Vec3::ZERO
+            ))
+            .is_err());
+        // NaN inertia
+        let bad_inertia = BodyDesc {
+            kind: BodyKindSpec::Dynamic {
+                mass: 1.0,
+                inertia_local: Some(Vec3::new(f64::NAN, 1.0, 1.0)),
+            },
+            ..BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::ZERO)
+        };
+        assert!(world.add_body(&bad_inertia).is_err());
+        // Invalid gravity in constructor
+        assert!(World::with_backend(settings.clone(), Vec3::new(0.0, f64::NAN, 0.0), backend).is_err());
+
+        let after = serialize_world_snapshot(&world).unwrap();
+        assert_eq!(before, after, "failed operations mutated world state for {backend:?}");
+    }
+}
+
+#[test]
+fn adversarial_ccd_tunneling_enabled_vs_disabled() {
+    let (_, settings) = load_crate_settings();
+    let dt = 1.0 / 60.0;
+
+    let run_bullet = |ccd_on: bool| -> f64 {
+        let mut world = World::with_backend(
+            settings.clone(),
+            Vec3::ZERO,
+            RigidBackend::Rapier3d,
+        )
+        .unwrap();
+        if !ccd_on {
+            world.set_rapier_max_ccd_substeps(0);
+        } else {
+            world.set_rapier_max_ccd_substeps(4);
+        }
+
+        // Thin wall at x = 2.0 (thickness = 0.02 m)
+        world
+            .add_body(&BodyDesc::static_box(
+                Vec3::new(0.01, 2.0, 2.0),
+                Vec3::new(2.0, 0.0, 0.0),
+            ))
+            .unwrap();
+
+        // Fast dynamic sphere at x = 0.0 moving at 300 m/s (+5.0 m per step)
+        let mut bullet = BodyDesc::dynamic_sphere(1.0, 0.05, Vec3::ZERO);
+        bullet.linear_velocity = Vec3::new(300.0, 0.0, 0.0);
+        let bid = world.add_body(&bullet).unwrap();
+        world.set_body_ccd(bid, ccd_on).unwrap();
+
+        for _ in 0..3 {
+            world.step(dt).unwrap();
+        }
+        world.arena.get(bid).unwrap().position.x
+    };
+
+    let x_no_ccd = run_bullet(false);
+    let x_with_ccd = run_bullet(true);
+    println!("Adversarial CCD tunneling: x_no_ccd={x_no_ccd:.3}m (tunneled past x=2.0), x_with_ccd={x_with_ccd:.3}m (stopped by wall)");
+
+    assert!(
+        x_no_ccd > 3.0,
+        "expected projectile without CCD to tunnel past x=2.0 wall, got x={x_no_ccd}"
+    );
+    assert!(
+        x_with_ccd <= 2.01,
+        "expected projectile WITH CCD not to tunnel past x=2.0 wall, got x={x_with_ccd}"
+    );
+}
+
+#[test]
+fn adversarial_resting_sleep_stability() {
+    let (_, settings) = load_crate_settings();
+    let dt = 1.0 / 60.0;
+    let mut world = World::with_backend(
+        settings,
+        Vec3::new(0.0, -9.81, 0.0),
+        RigidBackend::Rapier3d,
+    )
+    .unwrap();
+
+    world
+        .add_body(&BodyDesc::static_plane(Vec3::Y, 0.0))
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let mut b = BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(0.0, 0.5 + i as f64, 0.0));
+        b.friction = 0.6;
+        b.restitution = 0.0;
+        ids.push(world.add_body(&b).unwrap());
+    }
+
+    for _ in 0..360 {
+        world.step(dt).unwrap();
+    }
+
+    let sleeping_count = ids
+        .iter()
+        .filter(|&&id| world.is_body_sleeping(id).unwrap())
+        .count();
+    let ke = total_kinetic_energy(&world, &ids);
+    println!("Adversarial resting sleep: {sleeping_count}/10 sleeping, residual KE={ke:.6e} J");
+
+    assert_eq!(sleeping_count, 10, "all 10 resting boxes should enter sleep");
+    assert!(ke < 1e-6, "sleeping stack should have near-zero KE, got {ke}");
+}

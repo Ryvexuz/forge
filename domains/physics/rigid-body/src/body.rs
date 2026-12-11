@@ -113,6 +113,9 @@ pub enum Shape {
     Tetrahedron { vertices: [Vec3; 4] },
     ConvexHull { vertices: Vec<Vec3> },
     Plane { normal: Vec3, offset: f64 },
+    Sphere { radius: f64 },
+    Capsule { half_height: f64, radius: f64 },
+    TriMesh { vertices: Vec<Vec3>, indices: Vec<[u32; 3]> },
 }
 
 pub trait ConvexSupport {
@@ -171,6 +174,27 @@ impl Shape {
             Self::Tetrahedron { vertices } => max_dot_vertex(vertices, dir),
             Self::ConvexHull { vertices } => max_dot_vertex(vertices, dir),
             Self::Plane { .. } => Vec3::ZERO,
+            Self::Sphere { radius } => {
+                dir.try_normalized(1e-18).unwrap_or(Vec3::Y) * *radius
+            }
+            Self::Capsule {
+                half_height,
+                radius,
+            } => {
+                let cap_center = if dir.y >= 0.0 {
+                    Vec3::new(0.0, *half_height, 0.0)
+                } else {
+                    Vec3::new(0.0, -*half_height, 0.0)
+                };
+                cap_center + dir.try_normalized(1e-18).unwrap_or(Vec3::Y) * *radius
+            }
+            Self::TriMesh { vertices, .. } => {
+                if vertices.is_empty() {
+                    Vec3::ZERO
+                } else {
+                    max_dot_vertex(vertices, dir)
+                }
+            }
         }
     }
 
@@ -185,6 +209,30 @@ impl Shape {
             }
             Self::Tetrahedron { vertices } => Ok(aabb_inertia(mass, vertices)),
             Self::ConvexHull { vertices } => Ok(aabb_inertia(mass, vertices)),
+            Self::Sphere { radius } => {
+                let i = (0.4 * mass * radius * radius).max(1e-15);
+                Ok(Vec3::splat(i))
+            }
+            Self::Capsule {
+                half_height,
+                radius,
+            } => {
+                let r2 = radius * radius;
+                let h = *half_height;
+                let v_cyl = std::f64::consts::PI * r2 * (2.0 * h);
+                let v_sph = (4.0 / 3.0) * std::f64::consts::PI * r2 * radius;
+                let v_tot = (v_cyl + v_sph).max(1e-18);
+                let m_c = mass * (v_cyl / v_tot);
+                let m_s = mass - m_c;
+                let iy = (0.5 * m_c * r2 + 0.4 * m_s * r2).max(1e-15);
+                let ixz = (m_c * (0.25 * r2 + (4.0 * h * h) / 12.0)
+                    + m_s * (0.4 * r2 + h * h + 0.75 * radius * h))
+                    .max(1e-15);
+                Ok(Vec3::new(ixz, iy, ixz))
+            }
+            Self::TriMesh { .. } => Err(PhysicsError::InvalidBody {
+                detail: "static trimesh cannot have dynamic inertia".to_string(),
+            }),
             Self::Plane { .. } => Err(PhysicsError::InvalidBody {
                 detail: "static plane cannot have dynamic inertia".to_string(),
             }),
@@ -264,6 +312,66 @@ impl Shape {
                     offset: off,
                 })
             }
+            Self::Sphere { radius } => {
+                let r = settings.validate_extent(*radius, "sphere.radius")?;
+                Ok(Self::Sphere { radius: r })
+            }
+            Self::Capsule {
+                half_height,
+                radius,
+            } => {
+                let hh = settings.validate_extent(*half_height, "capsule.half_height")?;
+                let r = settings.validate_extent(*radius, "capsule.radius")?;
+                Ok(Self::Capsule {
+                    half_height: hh,
+                    radius: r,
+                })
+            }
+            Self::TriMesh { vertices, indices } => {
+                if is_dynamic {
+                    return Err(PhysicsError::InvalidBody {
+                        detail: "TriMesh shape must be static".to_string(),
+                    });
+                }
+                if vertices.len() < 3 || indices.is_empty() {
+                    return Err(PhysicsError::InvalidBody {
+                        detail: "TriMesh requires at least 3 vertices and 1 triangle".to_string(),
+                    });
+                }
+                if vertices.len() > 65_536 || indices.len() > 131_072 {
+                    return Err(PhysicsError::ResourceLimit {
+                        context: "TriMesh vertex/triangle count exceeds limit".to_string(),
+                    });
+                }
+                let mut clean_verts = Vec::with_capacity(vertices.len());
+                for &v in vertices {
+                    clean_verts.push(settings.validate_coord_vec(v, "trimesh.vertex")?);
+                }
+                let mut has_non_degenerate = false;
+                for &[a, b, c] in indices {
+                    let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                    if ia >= clean_verts.len() || ib >= clean_verts.len() || ic >= clean_verts.len() {
+                        return Err(PhysicsError::InvalidBody {
+                            detail: format!("TriMesh index out of bounds: [{a}, {b}, {c}]"),
+                        });
+                    }
+                    let area2 = (clean_verts[ib] - clean_verts[ia])
+                        .cross(clean_verts[ic] - clean_verts[ia])
+                        .norm_sq();
+                    if area2.is_finite() && area2 > 1e-18 {
+                        has_non_degenerate = true;
+                    }
+                }
+                if !has_non_degenerate {
+                    return Err(PhysicsError::InvalidBody {
+                        detail: "TriMesh has no non-degenerate triangle".to_string(),
+                    });
+                }
+                Ok(Self::TriMesh {
+                    vertices: clean_verts,
+                    indices: indices.clone(),
+                })
+            }
         }
     }
 
@@ -309,6 +417,19 @@ impl Shape {
                 }
                 Aabb::new(min, max)
             }
+            Self::Sphere { radius } => {
+                Aabb::from_center_half_extents(transform.position, Vec3::splat(*radius))
+            }
+            Self::Capsule {
+                half_height,
+                radius,
+            } => {
+                let p0 = transform.transform_point(Vec3::new(0.0, -*half_height, 0.0));
+                let p1 = transform.transform_point(Vec3::new(0.0, *half_height, 0.0));
+                let r = Vec3::splat(*radius);
+                Aabb::new(p0.min(p1) - r, p0.max(p1) + r)
+            }
+            Self::TriMesh { vertices, .. } => vertices_world_aabb(vertices, transform),
         }
     }
 }
@@ -433,6 +554,74 @@ impl BodyDesc {
         }
     }
 
+    pub fn dynamic_sphere(mass: f64, radius: f64, position: Vec3) -> Self {
+        Self {
+            kind: BodyKindSpec::Dynamic {
+                mass,
+                inertia_local: None,
+            },
+            shape: Shape::Sphere { radius },
+            position,
+            orientation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            restitution: 0.0,
+            friction: 0.5,
+            active: true,
+        }
+    }
+
+    pub fn dynamic_capsule(mass: f64, half_height: f64, radius: f64, position: Vec3) -> Self {
+        Self {
+            kind: BodyKindSpec::Dynamic {
+                mass,
+                inertia_local: None,
+            },
+            shape: Shape::Capsule {
+                half_height,
+                radius,
+            },
+            position,
+            orientation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            restitution: 0.0,
+            friction: 0.5,
+            active: true,
+        }
+    }
+
+    pub fn dynamic_convex_hull(mass: f64, vertices: Vec<Vec3>, position: Vec3) -> Self {
+        Self {
+            kind: BodyKindSpec::Dynamic {
+                mass,
+                inertia_local: None,
+            },
+            shape: Shape::ConvexHull { vertices },
+            position,
+            orientation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            restitution: 0.0,
+            friction: 0.5,
+            active: true,
+        }
+    }
+
+    pub fn static_trimesh(vertices: Vec<Vec3>, indices: Vec<[u32; 3]>, position: Vec3) -> Self {
+        Self {
+            kind: BodyKindSpec::Static,
+            shape: Shape::TriMesh { vertices, indices },
+            position,
+            orientation: Quat::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            restitution: 0.0,
+            friction: 0.5,
+            active: true,
+        }
+    }
+
     pub fn validate_to_body(
         &self,
         id: BodyId,
@@ -518,7 +707,7 @@ impl Body {
     #[inline]
     pub fn as_convex(&self) -> Option<TransformedShape<'_>> {
         match self.shape {
-            Shape::Plane { .. } => None,
+            Shape::Plane { .. } | Shape::TriMesh { .. } => None,
             _ => Some(TransformedShape::new(&self.shape, self.transform())),
         }
     }
