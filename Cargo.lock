@@ -1229,6 +1229,7 @@ version = "0.1.0"
 dependencies = [
  "adaptive-geom",
  "bytemuck",
+ "numerics",
  "pollster",
  "wgpu",
 ]
@@ -2971,6 +2972,7 @@ name = "soft-body"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "gpu",
  "mesh-kernel",
  "numerics",
  "rigid-body",

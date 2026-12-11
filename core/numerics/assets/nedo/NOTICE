@@ -1,0 +1,28 @@
+Broadsword NeDO Weight Assets & Kernel Attribution Notice
+==========================================================
+
+This directory contains pretrained weight binaries and layout metadata for the
+Neural Deformable Optimizer (NeDO), acquired under the Apache License 2.0.
+
+1. Upstream Pretrained Optimizer (`zhojyu/nedo`)
+   - Repository: https://github.com/zhojyu/nedo
+   - License: Apache-2.0
+   - Source checkpoint: `checkpoints/2026-12-05.pt` (462,235 bytes)
+   - Checkpoint SHA-256: `2be06733c735120e89ad008b1a79e216290a3026db9b83d5cb6389e06b3c498f`
+   - Architecture: `width=96`, `depth=1`, `khis=1` (9 input channels, 113,574 parameters, `initial_scale=1e-4`)
+
+2. Rust + Vulkan/WGSL Weight Packing & Kernels (`jethac/nedo-strix`)
+   - Repository: https://github.com/jethac/nedo-strix
+   - License: Apache-2.0
+   - Copyright (c) 2026 Splatterface Games / Jetha
+
+3. Extracted Binary Blobs (`core/numerics/assets/nedo/`)
+   - `nedo_2026_12_05_f16.bin`  (230,400 bytes)
+     SHA-256: `04219c0ea4559d1c098a0237053e4678325a8afb328c463952fb0e13d49d5503`
+   - `nedo_2026_12_05_f32.bin`  (460,800 bytes)
+     SHA-256: `23462c774866ccaff66584130f6e306aecc15d9bf6435c5c58730c0de48cd0ac`
+   - `nedo_2026_12_05_vecs.bin` (6,272 bytes)
+     SHA-256: `12fb41c172a0276d26bb028f14740e85f958229b64928d7c224cbac590ced458`
+
+No Python or PyTorch runtime is required; `core/numerics` verifies SHA-256
+integrity on load in pure Rust (`std`).

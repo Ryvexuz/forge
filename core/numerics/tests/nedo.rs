@@ -1,0 +1,245 @@
+use numerics::nedo::{
+    compare_fairing_solvers, f16_to_f32, f32_to_f16, greedy_graph_coloring, sha256_hex,
+    GradSanitizePolicy, MeshFairingProblem, MeshGraphCsr, NedoChecksums, NedoConfig,
+    NedoCpuOptimizer, NedoHistory, NedoWeights, EMBEDDED_F16_BYTES, EMBEDDED_F32_BYTES,
+    EMBEDDED_VECS_BYTES, SHA256_2026_12_05_F16, SHA256_2026_12_05_F32, SHA256_2026_12_05_VECS,
+};
+
+#[test]
+fn nedo_embedded_weights_and_corruption_rejected() {
+    let weights = NedoWeights::embedded_2026_12_05().expect("embedded weights valid");
+    assert_eq!(weights.f16_sha256, SHA256_2026_12_05_F16);
+    assert_eq!(weights.f32_sha256, SHA256_2026_12_05_F32);
+    assert_eq!(weights.vecs_sha256, SHA256_2026_12_05_VECS);
+    assert_eq!(weights.matrices_f32.len(), 115_200);
+    assert_eq!(weights.vecs_f32.len(), 1_568);
+
+    // Corrupted f16 bytes must be rejected by SHA-256 verification
+    let mut bad_f16 = EMBEDDED_F16_BYTES.to_vec();
+    bad_f16[123] ^= 0x01;
+    assert!(NedoWeights::from_bytes(
+        Some(&bad_f16),
+        Some(EMBEDDED_F32_BYTES),
+        EMBEDDED_VECS_BYTES,
+        Some(NedoChecksums::embedded_2026_12_05()),
+    )
+    .is_err());
+
+    // Corrupted vecs bytes must be rejected
+    let mut bad_vecs = EMBEDDED_VECS_BYTES.to_vec();
+    bad_vecs[0] ^= 0xff;
+    assert!(NedoWeights::from_bytes(
+        Some(EMBEDDED_F16_BYTES),
+        Some(EMBEDDED_F32_BYTES),
+        &bad_vecs,
+        Some(NedoChecksums::embedded_2026_12_05()),
+    )
+    .is_err());
+
+    // Wrong byte length rejected
+    assert!(NedoWeights::from_bytes(
+        Some(&EMBEDDED_F16_BYTES[..100]),
+        None,
+        EMBEDDED_VECS_BYTES,
+        None,
+    )
+    .is_err());
+
+    // Pure-Rust f16 <-> f32 decode/encode parity on embedded f16 blob
+    for c in EMBEDDED_F16_BYTES.chunks_exact(2) {
+        let bits = u16::from_le_bytes([c[0], c[1]]);
+        let val = f16_to_f32(bits);
+        assert!(val.is_finite());
+        let rt = f32_to_f16(val);
+        // Zero signs (-0.0 vs +0.0) may canonicalize, otherwise bit-identical
+        if val != 0.0 {
+            assert_eq!(rt, bits, "f16 roundtrip mismatch for 0x{bits:04x} ({val})");
+        }
+    }
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn nedo_cpu_matches_pytorch_3_steps_exact() {
+    // Reference values generated directly from zhojyu/nedo LearnedOptimizer + checkpoints/2026-12-05.pt
+    let mut edges = Vec::new();
+    for j in 0..3u32 {
+        for i in 0..3u32 {
+            let v = j * 3 + i;
+            if i + 1 < 3 {
+                edges.push([v, v + 1]);
+            }
+            if j + 1 < 3 {
+                edges.push([v, v + 3]);
+            }
+        }
+    }
+    let graph = MeshGraphCsr::from_edges(9, &edges).unwrap();
+    let pinned = [true, false, true, false, false, false, false, false, false];
+
+    let expected_ls = [
+        [-8.2103405_f32, -8.2103405, -8.2103405],
+        [-7.2103405_f32, -7.2103405, -7.2103405],
+        [-6.2103405_f32, -6.2103405, -6.2103405],
+    ];
+    let expected_upd_step0: [[f32; 3]; 9] = [
+        [0.0, 0.0, 0.0], // pinned
+        [6.8068788e-05, -0.00022165656, -9.068916e-05],
+        [0.0, 0.0, 0.0], // pinned
+        [-0.0002440833, -0.00021931266, 0.00012589837],
+        [-0.000264533, -0.00024910289, -3.6695525e-05],
+        [-0.00027030142, -0.00024582795, -0.00014431709],
+        [-0.00027136234, -0.00025056078, 0.0001301648],
+        [-0.00027174098, -0.00025667704, -3.5843295e-05],
+        [-0.00027179689, -0.00025719995, -0.00018226467],
+    ];
+    let expected_upd_step2: [[f32; 3]; 9] = [
+        [0.0, 0.0, 0.0],
+        [-0.0019666988, 0.00080636825, -0.0013009309],
+        [0.0, 0.0, 0.0],
+        [-0.0020077454, -0.0016620744, 0.0017776492],
+        [-0.002007727, -0.0014242143, -0.00088529935],
+        [-0.0020083338, -0.0015526087, -0.0019555148],
+        [-0.0020080984, -0.0017405564, 0.0014076893],
+        [-0.0020081564, -0.0016684299, -0.0007295708],
+        [-0.002008286, -0.0016037186, -0.00184203],
+    ];
+
+    let opt = NedoCpuOptimizer::with_embedded_weights(NedoConfig::default()).unwrap();
+    let mut history = NedoHistory::new(9, opt.config.initial_scale);
+
+    let mut max_ls_err = 0.0_f32;
+    let mut max_upd_err = 0.0_f32;
+    for s in 0..3usize {
+        let grad: Vec<[f32; 3]> = (0..9)
+            .map(|i| {
+                [
+                    i as f32 * 0.37 + s as f32 * 0.19 - 0.5,
+                    i as f32 * 0.11 - s as f32 * 0.23 + 0.2,
+                    (i % 3) as f32 * 0.41 - 0.3,
+                ]
+            })
+            .collect();
+        let res = opt.step(&graph, &grad, &pinned, &mut history).unwrap();
+        for c in 0..3 {
+            max_ls_err = max_ls_err.max((res.log_scale[c] - expected_ls[s][c]).abs());
+        }
+        if s == 0 || s == 2 {
+            let exp = if s == 0 {
+                &expected_upd_step0
+            } else {
+                &expected_upd_step2
+            };
+            for i in 0..9 {
+                for c in 0..3 {
+                    max_upd_err = max_upd_err.max((res.updates[i][c] - exp[i][c]).abs());
+                }
+            }
+        }
+    }
+    assert!(
+        max_ls_err < 1e-6,
+        "log_scale diverged from PyTorch: max_ls_err={max_ls_err:.3e}"
+    );
+    assert!(
+        max_upd_err < 1e-6,
+        "updates diverged from PyTorch: max_upd_err={max_upd_err:.3e}"
+    );
+}
+
+#[test]
+fn nedo_non_physics_mesh_fairing_pilot() {
+    for &stiff_ratio in &[1.0_f32, 100.0_f32] {
+        let prob = MeshFairingProblem::perturbed_patch(13, 13, 1.0, 1.0, stiff_ratio).unwrap();
+        let cmp = compare_fairing_solvers(
+            &prob,
+            30,
+            NedoConfig {
+                initial_scale: 1e-3,
+                max_log_scale: 2.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        eprintln!(
+            "FAIRING_PILOT ratio={stiff_ratio}: E_init={:.4} -> NeDO={:.4} (grad_rms {:.3e}->{:.3e}), GD={:.4} (grad_rms {:.3e}), CG={:.4} (grad_rms {:.3e})",
+            cmp.initial_energy,
+            cmp.nedo_energy,
+            cmp.initial_grad_rms,
+            cmp.nedo_grad_rms,
+            cmp.gd_energy,
+            cmp.gd_grad_rms,
+            cmp.cg_energy,
+            cmp.cg_grad_rms,
+        );
+        assert!(
+            cmp.nedo_energy < cmp.initial_energy && cmp.nedo_energy <= cmp.gd_energy + 1e-5,
+            "NeDO failed to reduce geometric fairing energy at ratio {stiff_ratio}: init={:.4}, nedo={:.4}, gd={:.4}, cg={:.4}",
+            cmp.initial_energy,
+            cmp.nedo_energy,
+            cmp.gd_energy,
+            cmp.cg_energy,
+        );
+        assert!(
+            cmp.nedo_grad_rms < cmp.initial_grad_rms * 0.05,
+            "NeDO failed to reduce geometric fairing grad_rms at ratio {stiff_ratio}: {:.3e} -> {:.3e}",
+            cmp.initial_grad_rms,
+            cmp.nedo_grad_rms,
+        );
+    }
+}
+
+#[test]
+fn nedo_adversarial_nan_isolated_and_disconnected_graph() {
+    // 1. Isolated degree-0 vertices & two disconnected components
+    let graph = MeshGraphCsr::from_edges(6, &[[0, 1], [3, 4]]).unwrap();
+    // Vertices 2 and 5 are isolated degree-0 (have self-loop degree 1)
+    assert_eq!(graph.degree(2), 1);
+    assert_eq!(graph.degree(5), 1);
+
+    let pinned = [false; 6];
+    let grad_ok = [[1.0, -2.0, 0.5]; 6];
+
+    // RejectNonFinite rejects NaN/Inf safely
+    let opt_reject = NedoCpuOptimizer::with_embedded_weights(NedoConfig::default()).unwrap();
+    let mut h1 = NedoHistory::new(6, 1e-4);
+    let mut grad_nan = grad_ok;
+    grad_nan[2][1] = f32::NAN;
+    assert!(opt_reject.step(&graph, &grad_nan, &pinned, &mut h1).is_err());
+
+    let mut grad_inf = grad_ok;
+    grad_inf[5][0] = f32::INFINITY;
+    assert!(opt_reject.step(&graph, &grad_inf, &pinned, &mut h1).is_err());
+
+    // ZeroNonFinite sanitizes NaN/Inf cleanly with zero NaN output
+    let opt_sanitize = NedoCpuOptimizer::with_embedded_weights(NedoConfig {
+        grad_policy: GradSanitizePolicy::ZeroNonFinite,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut h2 = NedoHistory::new(6, 1e-4);
+    let res = opt_sanitize.step(&graph, &grad_nan, &pinned, &mut h2).unwrap();
+    assert_eq!(res.sanitized_nonfinite, 1);
+    assert!(res.updates.iter().flatten().all(|v| v.is_finite()));
+    assert!(res.log_scale.iter().all(|v| v.is_finite()));
+
+    // All-zero gradient on isolated vertices must not divide by zero
+    let zero_grad = [[0.0_f32; 3]; 6];
+    let res_z = opt_reject.step(&graph, &zero_grad, &pinned, &mut h2).unwrap();
+    assert!(res_z.updates.iter().flatten().all(|v| v.is_finite()));
+
+    // Greedy graph coloring on disconnected + isolated mesh assigns valid independent sets
+    let edges: Vec<[u32; 2]> = vec![[0, 1], [1, 2], [2, 0], [4, 5]];
+    let cliques: Vec<&[u32]> = edges.iter().map(|e| e.as_slice()).collect();
+    let coloring = greedy_graph_coloring(6, cliques).unwrap();
+    assert!(coloring.num_colors >= 3);
+    for e in &edges {
+        assert_ne!(
+            coloring.vert_colors[e[0] as usize],
+            coloring.vert_colors[e[1] as usize]
+        );
+    }
+}

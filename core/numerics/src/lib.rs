@@ -3,6 +3,7 @@
 pub mod ad;
 pub mod dense;
 pub mod fft;
+pub mod nedo;
 pub mod ode;
 pub mod optimize;
 pub mod sparse;

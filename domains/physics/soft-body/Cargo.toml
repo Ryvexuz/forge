@@ -7,6 +7,7 @@ description = "Dynamic articulated character, soft-tissue, cloth, and hair physi
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
+gpu = { path = "../../../platform/gpu" }
 mesh-kernel = { path = "../../../core/mesh-kernel" }
 numerics = { path = "../../../core/numerics" }
 rigid-body = { path = "../rigid-body" }

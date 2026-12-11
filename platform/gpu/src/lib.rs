@@ -2,19 +2,27 @@
 //! paired with deterministic CPU references for cross-backend parity checks.
 
 pub mod compute_rt;
+pub mod nedo_compute;
 pub mod presenter;
 pub mod ray_query;
 pub mod reference;
 pub mod rt_types;
 pub mod visbuffer;
 
+pub use bytemuck;
 pub use compute_rt::{COMPUTE_RT_WGSL, COMPUTE_TONEMAP_WGSL, GpuPathTracer, HW_RAY_QUERY_WGSL};
+pub use nedo_compute::{
+    GpuNedoKernel, NEDO_NET_F16_WGSL, NEDO_NET_F32_WGSL, NedoComputeTier, NedoGpuContext,
+    NedoGpuStepOutput, dispatch_2d,
+};
+pub use pollster;
 pub use presenter::SurfacePresenter;
 pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
 pub use rt_types::{
     AccelBuildStats, GpuAddressMode, GpuTextureAtlas, GpuTextureDesc, GpuTextureFilter,
     GpuTextureFormat, RayTracingBackend,
 };
+pub use wgpu;
 
 use std::fmt;
 #[cfg(windows)]
