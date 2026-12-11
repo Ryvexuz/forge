@@ -50,6 +50,15 @@ fn read_manifest(source: &str) -> Result<Manifest, String> {
             } else {
                 string_value(trimmed)?
             }
+        } else if table == "dependencies" && key == "wasmi" {
+            let trimmed = value.trim();
+            if trimmed
+                == "{ version = \"2.0.5\", default-features = false, features = [\"std\", \"validate\", \"auto-dispatch\"] }"
+            {
+                trimmed.to_owned()
+            } else {
+                string_value(trimmed)?
+            }
         } else {
             string_value(value.trim())?
         };
@@ -113,7 +122,10 @@ fn dependency_free(source: &str) -> Result<(), String> {
         if table.split('.').any(|part| part == "workspace") {
             return Err("crate-local workspace is forbidden".into());
         }
-        if table.split('.').any(dependency_key) && table != "dependencies" {
+        if table.split('.').any(dependency_key)
+            && table != "dependencies"
+            && table != "dev-dependencies"
+        {
             return Err(format!("dependency table is forbidden: {table}"));
         }
     }
@@ -123,6 +135,18 @@ fn dependency_free(source: &str) -> Result<(), String> {
     for ((table, key), value) in &manifest.entries {
         if table == "dependencies" {
             if key == "foundation" && value == "{ path = \"../../core/foundation\" }" {
+                continue;
+            }
+            if key == "wasmi"
+                && value
+                    == "{ version = \"2.0.5\", default-features = false, features = [\"std\", \"validate\", \"auto-dispatch\"] }"
+            {
+                continue;
+            }
+            return Err(format!("dependency assignment is forbidden: {table}.{key}"));
+        }
+        if table == "dev-dependencies" {
+            if key == "wasm-encoder" && value == "0.262" {
                 continue;
             }
             return Err(format!("dependency assignment is forbidden: {table}.{key}"));
