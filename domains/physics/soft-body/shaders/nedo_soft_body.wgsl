@@ -340,6 +340,7 @@ fn sb_apply_safeguarded_step(@builtin(global_invocation_id) gid: vec3<u32>, @bui
     var upd = exp(ls) * nedo_vecs[4u * n + i].xyz;
     let g = raw.xyz;
 
+    // Scalar isotropic diagonal Hessian trust-region & descent safeguard (`h_ii`)
     if ((sb.w0.w & 2u) != 0u) {
         let h_ii = max(state[4u * n + i].x, 1.0e-6);
         let dx_newt = -g / h_ii;

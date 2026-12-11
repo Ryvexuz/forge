@@ -104,3 +104,35 @@ fn nedo_gpu_f16_subgroup_matches_cpu() {
 fn nedo_gpu_auto_tier_works_everywhere() {
     check_cpu_gpu_parity(NedoComputeTier::Auto, 1.0e-4, 5.0e-4);
 }
+
+#[test]
+fn nedo_gpu_zero_nonfinite_policy_matches_cpu() {
+    use numerics::nedo::GradSanitizePolicy;
+    let ctx = Arc::new(NedoGpuContext::new(NedoComputeTier::PortableF32).unwrap());
+    let (graph, pinned) = build_grid_graph(5, 5);
+    let n = graph.n_verts;
+    let weights = NedoWeights::embedded_2026_12_05().unwrap();
+    let cfg = NedoConfig {
+        grad_policy: GradSanitizePolicy::ZeroNonFinite,
+        max_log_scale: -3.0,
+        ..Default::default()
+    };
+    let cpu = NedoCpuOptimizer::new(weights.clone(), cfg);
+    let mut cpu_hist = NedoHistory::new(n, cfg.initial_scale);
+    let gpu_kernel = GpuNedoKernel::new(ctx, &graph, &weights, cfg).unwrap();
+
+    let mut grads = vec![[0.5_f32, -0.25, 0.125]; n];
+    grads[6] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    let cpu_res = cpu.step(&graph, &grads, &pinned, &mut cpu_hist).unwrap();
+    let gpu_res = gpu_kernel.step(&grads, &pinned).unwrap();
+    assert_eq!(cpu_res.sanitized_nonfinite, 3);
+    for i in 0..n {
+        for c in 0..3 {
+            assert!(gpu_res.updates[i][c].is_finite());
+            assert!(
+                (cpu_res.updates[i][c] - gpu_res.updates[i][c]).abs() <= 1.0e-5,
+                "ZeroNonFinite mismatch at {i}[{c}]"
+            );
+        }
+    }
+}

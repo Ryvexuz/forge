@@ -16,6 +16,10 @@ struct NedoParams {
     initial_log_scale: f32,
     max_log_scale: f32,
     _pad: u32,
+    width: u32,
+    dispatch_x: u32,
+    _r1: u32,
+    _r2: u32,
 }
 
 const NEDO_W: u32 = 96u;
@@ -690,10 +694,9 @@ fn nedo_scale_step(@builtin(local_invocation_index) tid: u32) {
         let oct = params._pad - 1u;
         let acc_c = select(nedo_meta[195u] + c_iso, c_iso, oct == 0u);
         if (oct == 7u) {
-            let final_ls = clamp(nedo_meta[META_LOG_SCALE] + acc_c, NEDO_MIN_LOG_SCALE, params.max_log_scale);
-            nedo_meta[META_LOG_SCALE] = final_ls;
-            nedo_meta[META_LOG_SCALE + 1u] = final_ls;
-            nedo_meta[META_LOG_SCALE + 2u] = final_ls;
+            nedo_meta[META_LOG_SCALE] = clamp(nedo_meta[META_LOG_SCALE] + acc_c, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+            nedo_meta[META_LOG_SCALE + 1u] = clamp(nedo_meta[META_LOG_SCALE + 1u] + acc_c, NEDO_MIN_LOG_SCALE, params.max_log_scale);
+            nedo_meta[META_LOG_SCALE + 2u] = clamp(nedo_meta[META_LOG_SCALE + 2u] + acc_c, NEDO_MIN_LOG_SCALE, params.max_log_scale);
             nedo_meta[195u] = 0.0;
         } else {
             nedo_meta[195u] = acc_c;

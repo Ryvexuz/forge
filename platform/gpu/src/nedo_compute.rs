@@ -1,11 +1,12 @@
 //! Reusable GPU NeDO compute kernel (`wgpu 24.0.5`) with automatic tier selection:
-//! `F16Subgroup` (`B=32`, `SHADER_F16` + `SUBGROUP`) and `PortableF32` (`B=16`, WebGPU baseline).
+//! `F16Subgroup` (`B=32`, `Features::SUBGROUP` + software `pack2x16float`) and
+//! `PortableF32` (`B=1` vertex per 128-thread workgroup, WebGPU baseline).
 
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable, cast_slice};
 use numerics::nedo::{
-    MIN_LOG_SCALE, MeshGraphCsr, NEDO_WIDTH, NedoConfig, NedoWeights,
+    GradSanitizePolicy, MIN_LOG_SCALE, MeshGraphCsr, NEDO_WIDTH, NedoConfig, NedoWeights,
 };
 use wgpu::util::DeviceExt;
 
@@ -16,6 +17,7 @@ use crate::{
 
 pub const NEDO_NET_F16_WGSL: &str = include_str!("../shaders/nedo_net_f16.wgsl");
 pub const NEDO_NET_F32_WGSL: &str = include_str!("../shaders/nedo_net_f32.wgsl");
+pub const NEDO_REDUCE_F32_WGSL: &str = include_str!("../shaders/nedo_reduce_f32.wgsl");
 
 const NEDO_APPLY_RAW_WGSL: &str = r#"
 struct ApplyParams {
@@ -58,12 +60,12 @@ const META_LOG_SCALE_OFF: usize = 192;
 /// Compute tier selection for `GpuNedoKernel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NedoComputeTier {
-    /// Automatically choose `F16Subgroup` when `SHADER_F16` + `SUBGROUP` are supported,
+    /// Automatically choose `F16Subgroup` when hardware `Features::SUBGROUP` (non-CPU) is supported,
     /// falling back to `PortableF32` everywhere else (including DX12 WARP).
     Auto,
-    /// Native `f16` + `subgroupAdd`/`subgroupMax` with `B = 32` vertices per workgroup.
+    /// Packed `f16` (via `pack2x16float` + `Features::SUBGROUP`) with `B = 32` vertices per workgroup.
     F16Subgroup,
-    /// Portable `f32` fallback with `B = 16` vertices per workgroup (zero optional features).
+    /// Portable `f32` fallback with `B = 1` vertex per 128-thread workgroup (zero optional features).
     PortableF32,
 }
 
@@ -97,6 +99,10 @@ struct NedoParamsGpu {
     initial_log_scale: f32,
     max_log_scale: f32,
     _pad: u32,
+    width: u32,
+    dispatch_x: u32,
+    _r1: u32,
+    _r2: u32,
 }
 
 #[repr(C)]
@@ -344,6 +350,7 @@ impl GpuNedoKernel {
 
         let (graph_words, graph_nbr_off) = graph.pack_u32_words();
         let init_ls = config.initial_scale.max(1.0e-9).ln().max(MIN_LOG_SCALE);
+        let (dispatch_x, _) = dispatch_2d(n_safe.div_ceil(tile_verts));
         let params = NedoParamsGpu {
             n_verts: n,
             n_parts,
@@ -357,6 +364,10 @@ impl GpuNedoKernel {
             initial_log_scale: init_ls,
             max_log_scale: config.max_log_scale,
             _pad: 0,
+            width: NEDO_WIDTH as u32,
+            dispatch_x,
+            _r1: 0,
+            _r2: 0,
         };
 
         let dev = &ctx.device;
@@ -419,6 +430,14 @@ impl GpuNedoKernel {
                 .into(),
             ),
         });
+        let reduce_mod = if use_f16 {
+            None
+        } else {
+            Some(dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("nedo_reduce_f32.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(NEDO_REDUCE_F32_WGSL.into()),
+            }))
+        };
         let apply_mod = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nedo_apply_raw.wgsl"),
             source: wgpu::ShaderSource::Wgsl(NEDO_APPLY_RAW_WGSL.into()),
@@ -513,7 +532,12 @@ impl GpuNedoKernel {
                 cache: None,
             })
         };
-        let pl_reduce = mk_pl("nedo_reduce", &pl_lay_net, &net_mod, "nedo_reduce");
+        let pl_reduce = mk_pl(
+            "nedo_reduce",
+            &pl_lay_net,
+            reduce_mod.as_ref().unwrap_or(&net_mod),
+            "nedo_reduce",
+        );
         let pl_encode = mk_pl("nedo_encode", &pl_lay_net, &net_mod, "nedo_encode");
         let pl_update_stages = if use_f16 {
             vec![mk_pl("nedo_update", &pl_lay_net, &net_mod, "nedo_update")]
@@ -657,11 +681,26 @@ impl GpuNedoKernel {
         }
         let mut g4 = Vec::with_capacity(n);
         for i in 0..n {
-            let g = grads[i];
-            if !pinned[i] && (!g[0].is_finite() || !g[1].is_finite() || !g[2].is_finite()) {
-                return Err(GpuError::InvalidInput(format!(
-                    "non-finite gradient at vertex {i}"
-                )));
+            let mut g = grads[i];
+            if pinned[i] {
+                g = [0.0; 3];
+            } else {
+                for c in 0..3 {
+                    if !g[c].is_finite() {
+                        match self.config.grad_policy {
+                            GradSanitizePolicy::RejectNonFinite => {
+                                return Err(GpuError::InvalidInput(format!(
+                                    "non-finite gradient at vertex {i}"
+                                )));
+                            }
+                            GradSanitizePolicy::ZeroNonFinite => {
+                                g[c] = 0.0;
+                            }
+                        }
+                    } else {
+                        g[c] = g[c].clamp(-1.0e18, 1.0e18);
+                    }
+                }
             }
             let free = if pinned[i] { 0.0_f32 } else { 1.0_f32 };
             g4.push([g[0], g[1], g[2], free]);

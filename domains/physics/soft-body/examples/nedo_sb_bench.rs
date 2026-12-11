@@ -260,12 +260,12 @@ fn main() {
     }
 
     println!(
-        "{:<12} {:>5} {:<14} {:>10} {:>11} {:>11} {:>11} {:>11} {:>8}",
-        "Workload", "Ratio", "Solver", "ms/step", "E_init", "E_final", "g_init", "g_final", "Mem(MB)"
+        "{:<12} {:>5} {:<14} {:>10} {:>11} {:>11} {:>11} {:>11} {:>10}",
+        "Workload", "Ratio", "Solver", "ms/step", "E_init", "E_final", "g_init", "g_final", "EstMem(MB)"
     );
     for r in &rows {
         println!(
-            "{:<12} {:>4}:1 {:<14} {:>10.3} {:>11.3e} {:>11.3e} {:>11.3e} {:>11.3e} {:>8.2}",
+            "{:<12} {:>4}:1 {:<14} {:>10.3} {:>11.3e} {:>11.3e} {:>11.3e} {:>11.3e} {:>10.2}",
             r.workload,
             r.ratio,
             r.solver,

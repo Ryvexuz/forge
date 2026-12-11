@@ -195,7 +195,11 @@ fn fem_direct_factor_wins_linear_statics() {
     let mean_ux_direct: f64 = tip_nodes.iter().map(|&i| u_direct[i * 3]).sum::<f64>() / tip_nodes.len() as f64;
     let err_direct = ((mean_ux_direct - analytic_dl) / analytic_dl).abs();
     assert!(err_direct < 1e-10, "DirectFactor linear statics should be exact: err={err_direct}");
-    assert!(dt_direct < nl_res.elapsed_secs || err_direct < 1e-10);
+    assert!(
+        dt_direct < nl_res.elapsed_secs,
+        "DirectFactor linear statics ({dt_direct:.4}s) should outperform 60-iter nonlinear NeDO ({:.4}s)",
+        nl_res.elapsed_secs
+    );
     assert!(nl_res.report.final_energy < nl_res.report.initial_energy);
     eprintln!(
         "FEM_LINEAR_COMPARE direct_ms={:.3} direct_rel_err={err_direct:.2e} nedo_60it_ms={:.3} nedo_grad_ratio={:.2e}",

@@ -869,7 +869,7 @@ impl CapabilityRegistry {
                 backend(
                     "rkyv_lz4",
                     "rkyv 0.8 + lz4_flex",
-                    "MIT OR Apache-2.0",
+                    "MIT",
                     "core/asset-db::codec",
                     BackendMaturity::Integrated,
                     "Bytecheck-validated zero-copy rkyv + decompression-guarded LZ4 snapshot codec",
@@ -1000,7 +1000,7 @@ impl CapabilityRegistry {
                 backend(
                     "meshopt",
                     "meshopt 0.7.0",
-                    "MIT",
+                    "MIT OR Apache-2.0",
                     "core/adaptive-geom::optimize",
                     BackendMaturity::Integrated,
                     "Vertex cache/overdraw/fetch optimization, QEM simplification, and meshlet packing",
@@ -1193,7 +1193,7 @@ impl CapabilityRegistry {
             backends: vec![
                 backend(
                     "tree_sitter_cst",
-                    "tree-sitter 0.25 CST",
+                    "tree-sitter 0.27.2 CST",
                     "MIT",
                     "domains/dev/code-editor::cst",
                     BackendMaturity::Integrated,

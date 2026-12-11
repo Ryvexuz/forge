@@ -4,7 +4,7 @@
 //! untouched while offering an opt-in CPU (`numerics::nedo::NedoCpuOptimizer`) and
 //! GPU (`gpu::GpuNedoKernel` + colored WGSL physics/DAT kernels) solver for coupled
 //! cloth membrane + dihedral hinge + Stable Neo-Hookean tetrahedral elasticity +
-//! 3x3 diagonal block-Newton safeguard + DAT planar clamping.
+//! scalar isotropic diagonal Hessian safeguard + DAT planar clamping.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -982,6 +982,7 @@ impl NedoSoftBodyBackend {
                     }
                     let mut upd = step.updates[i];
                     let g = grad[i];
+                    // Scalar isotropic diagonal Hessian bound (`hess[i]` = trace-derived isotropic stiffness)
                     if self.config.use_block_newton_safeguard {
                         let h_ii = hess[i].max(1.0e-6);
                         let dx_newt = [-g[0] / h_ii, -g[1] / h_ii, -g[2] / h_ii];
