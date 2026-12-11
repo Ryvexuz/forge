@@ -621,3 +621,146 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
         "expected memory limit rejection on OOM WASM, got: {err}"
     );
 }
+
+#[test]
+fn provider_registry_deterministic_selection_and_honest_maturity() {
+    use agent_api::AgentError;
+
+    let pipe = CapabilityPipeline::new();
+    let reg = pipe.capabilities();
+    let preg = pipe.provider_registry();
+
+    assert_eq!(reg.capabilities.len(), 15);
+    assert_eq!(preg.capability_count(), 9);
+    assert_eq!(preg.len(), 20);
+
+    for prov in preg.providers() {
+        assert_ne!(
+            prov.contract().backend.maturity,
+            BackendMaturity::ProductionQualified,
+            "provider {}/{} must not overclaim ProductionQualified",
+            prov.capability_id(),
+            prov.backend_id()
+        );
+    }
+
+    // Deterministic default selection: highest maturity, tie-broken lexicographically by backend_id.
+    let expected_defaults = [
+        ("asset_db.query", "bsdb_v1"),
+        ("code_intel.analyze", "tree_sitter_cst"),
+        ("geometry.mesh_ops", "meshopt"),
+        ("nodegraph.execute_wasm", "wasmi_sandbox"),
+        ("numerics.compute", "faer"),
+        ("physics.rigid_body", "builtin_pgs"),
+        ("physics.soft_body", "pure_xpbd"),
+        ("rendering.invoke_headless", "bvh_reference"),
+        ("simulation.fem", "fem_direct_factor"),
+    ];
+
+    let mut sess = AgentSession::new(PolicyBudget::default());
+    for (cap_id, expected_bid) in expected_defaults {
+        let selected = preg.select(cap_id, None).expect("default provider");
+        assert_eq!(
+            selected.backend_id(),
+            expected_bid,
+            "unexpected deterministic selection for {cap_id}"
+        );
+        let resolved = pipe
+            .resolve_backend(&reg, cap_id, None)
+            .expect("resolve_backend");
+        assert_eq!(resolved.id, expected_bid);
+
+        let rep = pipe
+            .dispatch_backend(&mut sess, cap_id, None, "default_dispatch", BTreeMap::new())
+            .expect("dispatch default provider");
+        assert_eq!(rep.backend_id, expected_bid);
+    }
+
+    // Unknown requested backend must fail closed (never silently fall back).
+    let err = pipe
+        .resolve_backend(&reg, "numerics.compute", Some("nonexistent_backend"))
+        .unwrap_err();
+    assert!(matches!(err, AgentError::UnsupportedCapability(_)));
+
+    // Additional strict validation controls across providers.
+    let mut bad_dt = BTreeMap::new();
+    bad_dt.insert("dt_s".to_string(), JsonValue::Float(0.0));
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "physics.rigid_body",
+            Some("builtin_pgs"),
+            "step_drop",
+            bad_dt,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("dt_s"), "got: {err}");
+
+    let mut bad_seed = BTreeMap::new();
+    bad_seed.insert("seed".to_string(), JsonValue::Int(i64::from(u32::MAX) + 1));
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "rendering.invoke_headless",
+            Some("bvh_reference"),
+            "render",
+            bad_seed,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("seed"), "got: {err}");
+
+    let mut bad_lang = BTreeMap::new();
+    bad_lang.insert("language".to_string(), JsonValue::String("cobol".into()));
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "code_intel.analyze",
+            Some("tree_sitter_cst"),
+            "parse",
+            bad_lang,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("language"), "got: {err}");
+
+    let mut bad_model = BTreeMap::new();
+    bad_model.insert("model".to_string(), JsonValue::String("bogus_model".into()));
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "simulation.fem",
+            Some("fem_nonlinear_nedo"),
+            "solve",
+            bad_model,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("model"), "got: {err}");
+}
+
+#[test]
+fn capability_contract_spec_json_matches_live_pipeline_export() {
+    let pipe = CapabilityPipeline::new();
+    let exported = pipe
+        .export_contract_spec_json()
+        .expect("export CAPABILITY_CONTRACT_SPEC json");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let spec_path = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("docs")
+        .join("stage7")
+        .join("CAPABILITY_CONTRACT_SPEC.json");
+    let on_disk = std::fs::read_to_string(&spec_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", spec_path.display()))
+        .replace("\r\n", "\n");
+    assert_eq!(
+        on_disk.trim_end(),
+        exported.trim_end(),
+        "docs/stage7/CAPABILITY_CONTRACT_SPEC.json drifted from live CapabilityPipeline export"
+    );
+}

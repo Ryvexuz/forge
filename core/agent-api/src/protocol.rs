@@ -160,7 +160,13 @@ impl ControlledComparisonSpec {
         let mut pass_thresholds = BTreeMap::new();
         if let Some(t_val) = map.get("pass_thresholds") {
             for (k, v) in t_val.req_object()? {
-                pass_thresholds.insert(k.clone(), v.req_f64()?);
+                let f = v.req_f64()?;
+                if !f.is_finite() {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "pass_thresholds['{k}'] must be finite"
+                    )));
+                }
+                pass_thresholds.insert(k.clone(), f);
             }
         }
         Ok(Self {
@@ -753,7 +759,13 @@ impl CandidateComparisonMetrics {
         let map = val.req_object()?;
         let mut metrics = BTreeMap::new();
         for (k, v) in obj_req(map, "metrics")?.req_object()? {
-            metrics.insert(k.clone(), v.req_f64()?);
+            let f = v.req_f64()?;
+            if !f.is_finite() {
+                return Err(AgentError::ValidationFailed(format!(
+                    "metrics['{k}'] must be finite"
+                )));
+            }
+            metrics.insert(k.clone(), f);
         }
         Ok(Self {
             candidate_uri: obj_req_str(map, "candidate_uri")?.to_string(),
@@ -945,7 +957,13 @@ impl BackendExecutionReport {
         let map = val.req_object()?;
         let mut metrics = BTreeMap::new();
         for (k, v) in obj_req(map, "metrics")?.req_object()? {
-            metrics.insert(k.clone(), v.req_f64()?);
+            let f = v.req_f64()?;
+            if !f.is_finite() {
+                return Err(AgentError::ValidationFailed(format!(
+                    "metrics['{k}'] must be finite"
+                )));
+            }
+            metrics.insert(k.clone(), f);
         }
         let mut details = BTreeMap::new();
         for (k, v) in obj_req(map, "details")?.req_object()? {

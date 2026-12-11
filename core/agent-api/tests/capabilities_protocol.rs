@@ -376,3 +376,201 @@ fn invoke_backend_preflights_validates_backends_and_rejects_layer0_mock() {
     let roundtrip = AgentResponse::from_json(&ok_resp.to_json().unwrap()).unwrap();
     assert_eq!(roundtrip, ok_resp);
 }
+
+struct StubProvider {
+    cap_id: &'static str,
+    bid: &'static str,
+    contract: agent_api::CapabilityContract,
+}
+
+impl StubProvider {
+    fn new(
+        cap_id: &'static str,
+        bid: &'static str,
+        maturity: BackendMaturity,
+    ) -> Self {
+        use agent_api::{
+            BackendDescriptor, CapabilityBudget, CapabilityContract, ContractParameter,
+            MAX_WASM_FUEL_CEILING, OutputFieldSpec, OutputShapeSpec, PermissionBoundary,
+            PermissionScope, canonical_error_codes,
+        };
+        let contract = CapabilityContract {
+            capability_id: cap_id.to_string(),
+            backend_id: bid.to_string(),
+            domain: CapabilityDomain::Numerics,
+            backend: BackendDescriptor {
+                id: bid.to_string(),
+                provider: format!("stub-{bid}"),
+                license: "MIT".to_string(),
+                crate_path: "core/agent-api".to_string(),
+                maturity,
+                summary: "test stub provider".to_string(),
+                is_default: false,
+            },
+            actions: vec!["run".to_string()],
+            parameters: vec![
+                ContractParameter::uint_strict("fuel", "strict fuel", 100, 1, MAX_WASM_FUEL_CEILING),
+                ContractParameter::float_finite("alpha", "finite float", 1.0),
+            ],
+            output_shape: OutputShapeSpec::backend_report(
+                vec![OutputFieldSpec::new("alpha", "f64", "echoed alpha")],
+                vec![],
+                false,
+            ),
+            error_codes: canonical_error_codes()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            resource_budget: CapabilityBudget {
+                max_resolution: [0, 0],
+                max_samples_per_pixel: 0,
+                max_memory_mb: 64,
+                max_timeout_ms: 1000,
+                max_batch_items: 8,
+            },
+            permission: PermissionBoundary {
+                scope: PermissionScope::Compute,
+                requires_explicit_approval: false,
+                allow_generative_hallucination: false,
+                allowed_modes: vec!["headless".into()],
+                denied_operations: vec![],
+            },
+            security_policies: vec!["reject_unknown_keys".into()],
+        };
+        Self {
+            cap_id,
+            bid,
+            contract,
+        }
+    }
+}
+
+impl agent_api::CapabilityProvider for StubProvider {
+    fn capability_id(&self) -> &'static str {
+        self.cap_id
+    }
+
+    fn backend_id(&self) -> &'static str {
+        self.bid
+    }
+
+    fn contract(&self) -> &agent_api::CapabilityContract {
+        &self.contract
+    }
+
+    fn execute(
+        &self,
+        params: &agent_api::ValidatedParams,
+    ) -> Result<agent_api::CapabilityOutcome, AgentError> {
+        let mut out = agent_api::CapabilityOutcome::from_contract(&self.contract);
+        out.metrics.insert("alpha".into(), params.req_f64("alpha")?);
+        Ok(out)
+    }
+}
+
+#[test]
+fn provider_registry_deterministic_selection_and_contract_validation() {
+    use agent_api::{JsonValue, ProviderRegistry};
+
+    let mut reg = ProviderRegistry::new();
+    // Register out of lexicographical and maturity order to prove BTreeMap determinism.
+    reg.register(Box::new(StubProvider::new(
+        "test.cap",
+        "zeta_integrated",
+        BackendMaturity::Integrated,
+    )))
+    .unwrap();
+    reg.register(Box::new(StubProvider::new(
+        "test.cap",
+        "aaa_evaluated",
+        BackendMaturity::Evaluated,
+    )))
+    .unwrap();
+    reg.register(Box::new(StubProvider::new(
+        "test.cap",
+        "beta_integrated",
+        BackendMaturity::Integrated,
+    )))
+    .unwrap();
+
+    // Duplicate registration must fail closed.
+    let dup = reg.register(Box::new(StubProvider::new(
+        "test.cap",
+        "beta_integrated",
+        BackendMaturity::Integrated,
+    )));
+    assert!(matches!(dup, Err(AgentError::ValidationFailed(_))));
+
+    // None selects highest maturity (Integrated > Evaluated), tie-broken lexicographically ("beta_integrated" < "zeta_integrated").
+    assert_eq!(reg.select("test.cap", None).unwrap().backend_id(), "beta_integrated");
+
+    // Adding ProductionQualified overrides Integrated regardless of lexicographical order.
+    reg.register(Box::new(StubProvider::new(
+        "test.cap",
+        "omega_prod",
+        BackendMaturity::ProductionQualified,
+    )))
+    .unwrap();
+    assert_eq!(reg.select("test.cap", None).unwrap().backend_id(), "omega_prod");
+
+    // Exact requested_backend match overrides default order; unknown backend fails closed.
+    assert_eq!(
+        reg.select("test.cap", Some("aaa_evaluated")).unwrap().backend_id(),
+        "aaa_evaluated"
+    );
+    assert!(matches!(
+        reg.select("test.cap", Some("missing_backend")),
+        Err(AgentError::UnsupportedCapability(_))
+    ));
+    assert!(matches!(
+        reg.select("missing.cap", None),
+        Err(AgentError::UnsupportedCapability(_))
+    ));
+
+    // Contract validation: unknown key, wrong type, non-finite float, strict integer bounds.
+    let selected = reg.select("test.cap", Some("beta_integrated")).unwrap();
+    let mut bad_key = BTreeMap::new();
+    bad_key.insert("unknown_param".into(), JsonValue::Int(1));
+    let err = selected.contract().validate(&bad_key).unwrap_err();
+    assert!(matches!(err, AgentError::ValidationFailed(ref m) if m.contains("unknown_param")));
+
+    let mut bad_type = BTreeMap::new();
+    bad_type.insert("fuel".into(), JsonValue::String("ten".into()));
+    let err = selected.contract().validate(&bad_type).unwrap_err();
+    assert!(matches!(err, AgentError::ValidationFailed(ref m) if m.contains("fuel")));
+
+    let mut nan_float = BTreeMap::new();
+    nan_float.insert("alpha".into(), JsonValue::Float(f64::NAN));
+    let err = selected.contract().validate(&nan_float).unwrap_err();
+    assert!(matches!(err, AgentError::ValidationFailed(ref m) if m.contains("alpha")));
+
+    let mut bad_fuel = BTreeMap::new();
+    bad_fuel.insert("fuel".into(), JsonValue::Int(0));
+    let err = selected.contract().validate(&bad_fuel).unwrap_err();
+    assert!(matches!(err, AgentError::ValidationFailed(ref m) if m.contains("fuel")));
+
+    // Non-finite pass_thresholds in ControlledComparisonSpec must be rejected at preflight.
+    let sess = AgentSession::new(PolicyBudget::default());
+    let mut thresholds = BTreeMap::new();
+    thresholds.insert("psnr_db".into(), f64::INFINITY);
+    let cmp_req = AgentRequest::new(
+        "cmp-nan",
+        AgentOperation::RunControlledComparison {
+            spec: ControlledComparisonSpec {
+                comparison_id: "c1".into(),
+                reference_uri: "r".into(),
+                candidate_uris: vec!["c".into()],
+                metrics: vec!["psnr_db".into()],
+                locked_seed: 1,
+                locked_camera_id: None,
+                roi_crop: None,
+                fidelity_mode: FidelityMode::FaithfulReconstruction,
+                pass_thresholds: thresholds,
+            },
+        },
+    );
+    assert!(matches!(
+        sess.preflight_request(&cmp_req),
+        Err(AgentError::ValidationFailed(_))
+    ));
+}

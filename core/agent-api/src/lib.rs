@@ -12,9 +12,12 @@ use asset_db::{AssetId, AssetKind};
 use live_link::{LiveDocument, MaterialSpec};
 
 pub use capabilities::{
-    BackendDescriptor, BackendMaturity, CAPABILITY_SCHEMA_VERSION, CapabilityBudget,
-    CapabilityDescriptor, CapabilityDomain, CapabilityRegistry, ParameterSpec, PermissionBoundary,
-    PermissionScope,
+    BackendDescriptor, BackendMaturity, BoundsPolicy, CAPABILITY_SCHEMA_VERSION,
+    CapabilityBudget, CapabilityContract, CapabilityDescriptor, CapabilityDomain, CapabilityOutcome,
+    CapabilityProvider, CapabilityRegistry, ContractParameter, MAX_WASM_FUEL_CEILING,
+    MAX_WASM_MEMORY_BYTES, MAX_WASM_PAYLOAD_BYTES, OutputFieldSpec, OutputShapeSpec, ParamValue,
+    ParameterSpec, PermissionBoundary, PermissionScope, ProviderRegistry, ValidatedParams,
+    canonical_error_codes,
 };
 pub use headless::{CapabilityPolicy, ConfiguredLight, ConfiguredMaterial, preflight_request};
 pub use json::{AgentJsonValueExt, JsonValue, parse_json, to_json_canonical, to_json_pretty};

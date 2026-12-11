@@ -251,6 +251,13 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
                     "roi_crop width and height must be positive".to_string(),
                 ));
             }
+            for (metric_name, &threshold) in &spec.pass_thresholds {
+                if !threshold.is_finite() {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "pass_thresholds['{metric_name}'] must be finite"
+                    )));
+                }
+            }
             Ok(())
         }
         AgentOperation::QueryAssetDb {

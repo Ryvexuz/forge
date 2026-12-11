@@ -13,6 +13,13 @@ use crate::json::{
 /// Current capability schema version exposed by `core/agent-api`.
 pub const CAPABILITY_SCHEMA_VERSION: &str = "v1";
 
+/// Maximum decoded WASM binary payload size accepted by `nodegraph.execute_wasm` (256 KiB).
+pub const MAX_WASM_PAYLOAD_BYTES: usize = 262_144;
+/// Maximum instruction fuel ceiling enforced by `nodegraph.execute_wasm`.
+pub const MAX_WASM_FUEL_CEILING: u64 = 1_000_000;
+/// Maximum linear memory ceiling enforced by `nodegraph.execute_wasm` (16 MiB).
+pub const MAX_WASM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CapabilityDomain {
     Scenes,
@@ -864,6 +871,8 @@ impl CapabilityRegistry {
                 param("uri_prefix", "string", false, "Optional URI prefix filter", &[], None, None),
                 param("kind", "string", false, "Optional AssetKind filter", &[], None, None),
                 param("include_dependents_of", "string", false, "Optional root URI for transitive dependents", &[], None, None),
+                param("nodes", "integer", false, "CSR graph node count for rkyv/lz4 snapshot", &[], Some(3.0), Some(1024.0)),
+                param("output_uri", "string", false, "Destination AssetDb URI for rkyv/lz4 snapshot", &[], None, None),
             ],
             backends: vec![
                 backend(
@@ -914,7 +923,9 @@ impl CapabilityRegistry {
             ]),
             parameters: vec![
                 param("action", "string", true, "Numerics kernel action", &["solve_linear", "fft_roundtrip", "mesh_fairing"], None, None),
-                param("size", "integer", false, "Problem dimension or FFT length", &[], Some(2.0), Some(65536.0)),
+                param("size", "integer", false, "Problem dimension, FFT length, or fairing grid size", &[], Some(2.0), Some(16384.0)),
+                param("iters", "integer", false, "Iteration count for mesh fairing pilot", &[], Some(5.0), Some(300.0)),
+                param("stiff_ratio", "number", false, "Anisotropic stiffness ratio for mesh fairing pilot", &[], Some(1.0), Some(1000.0)),
             ],
             backends: vec![
                 backend(
@@ -940,8 +951,8 @@ impl CapabilityRegistry {
                     "NeDO 2026-12-05",
                     "Apache-2.0",
                     "core/numerics::nedo",
-                    BackendMaturity::Integrated,
-                    "Neural Deformable Optimizer CPU solver & irregular surface fairing pilot",
+                    BackendMaturity::Evaluated,
+                    "Opt-in Neural Deformable Optimizer CPU solver & irregular surface fairing pilot",
                     false,
                 ),
             ],
@@ -1035,8 +1046,9 @@ impl CapabilityRegistry {
                 "deterministic_replay",
             ]),
             parameters: vec![
-                param("steps", "integer", false, "Simulation step count", &[], Some(1.0), Some(20_000.0)),
-                param("dt_s", "number", false, "Fixed timestep in seconds", &[], Some(1e-6), Some(0.1)),
+                param("steps", "integer", false, "Simulation step count", &[], Some(1.0), Some(5_000.0)),
+                param("dt_s", "number", false, "Fixed timestep in seconds (must be finite > 0)", &[], Some(1e-5), Some(0.1)),
+                param("drop_height_m", "number", false, "Initial Y-up drop height in meters (must be finite)", &[], None, None),
             ],
             backends: vec![
                 backend(
@@ -1087,6 +1099,8 @@ impl CapabilityRegistry {
             ]),
             parameters: vec![
                 param("mode", "string", false, "Execution mode (cpu or gpu)", &["cpu", "gpu"], None, None),
+                param("nx", "integer", false, "Cloth grid X vertices", &[], Some(2.0), Some(24.0)),
+                param("ny", "integer", false, "Cloth grid Y vertices", &[], Some(2.0), Some(24.0)),
             ],
             backends: vec![
                 backend(
@@ -1103,7 +1117,7 @@ impl CapabilityRegistry {
                     "NeDO Soft-Body Solver",
                     "Apache-2.0",
                     "domains/physics/soft-body::nedo_backend",
-                    BackendMaturity::Integrated,
+                    BackendMaturity::Evaluated,
                     "Opt-in CPU/GPU neural-deformable coupled cloth/hinge/tet elasticity solver",
                     false,
                 ),
@@ -1153,8 +1167,8 @@ impl CapabilityRegistry {
                     "fem::nonlinear (NeDO)",
                     "Apache-2.0",
                     "domains/sim/fem::nonlinear",
-                    BackendMaturity::Integrated,
-                    "Matrix-free finite-strain hyperelastic 3D tet FEM solver powered by numerics::nedo",
+                    BackendMaturity::Evaluated,
+                    "Opt-in matrix-free finite-strain hyperelastic 3D tet FEM solver powered by numerics::nedo",
                     false,
                 ),
             ],
@@ -1187,8 +1201,9 @@ impl CapabilityRegistry {
                 "dead_function_bfs",
             ]),
             parameters: vec![
-                param("language", "string", false, "Source language", &["rust", "python", "json"], None, None),
+                param("language", "string", false, "Source language", &["rust", "rs", "python", "py", "json"], None, None),
                 param("source", "string", false, "Source code text to parse or index", &[], None, None),
+                param("apply_incremental_edit", "boolean", false, "Apply an incremental CST edit after initial parse", &[], None, None),
             ],
             backends: vec![
                 backend(
@@ -1238,8 +1253,12 @@ impl CapabilityRegistry {
                 "precompiled_module",
             ]),
             parameters: vec![
+                param("a", "number", false, "First f64 input operand (must be finite)", &[], None, None),
+                param("b", "number", false, "Second f64 input operand (must be finite)", &[], None, None),
                 param("export_name", "string", false, "Exported WASM function name", &[], None, None),
-                param("max_fuel", "integer", false, "Instruction fuel budget", &[], Some(1.0), Some(10_000_000.0)),
+                param("max_fuel", "integer", false, "Instruction fuel budget (1..=1_000_000)", &[], Some(1.0), Some(MAX_WASM_FUEL_CEILING as f64)),
+                param("max_memory_bytes", "integer", false, "Linear memory limit in bytes (1..=16 MiB)", &[], Some(1.0), Some(MAX_WASM_MEMORY_BYTES as f64)),
+                param("wasm_hex", "hex_bytes", false, "Hex-encoded WASM 1.0 module (max 256 KiB decoded)", &[], None, Some(MAX_WASM_PAYLOAD_BYTES as f64)),
             ],
             backends: vec![backend(
                 "wasmi_sandbox",
@@ -1289,8 +1308,7 @@ impl CapabilityRegistry {
         let cap = self.capabilities.get(capability_id)?;
         cap.backends
             .iter()
-            .find(|b| b.is_default)
-            .or_else(|| cap.backends.first())
+            .max_by(|a, b| a.maturity.cmp(&b.maturity).then_with(|| b.id.cmp(&a.id)))
     }
 
     pub fn all_backends(&self) -> Vec<(&str, &BackendDescriptor)> {
@@ -1429,4 +1447,1117 @@ fn param(
         min_value,
         max_value,
     }
+}
+
+/// Bounds enforcement policy for numeric parameters in a [`CapabilityContract`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoundsPolicy {
+    Unbounded,
+    StrictReject,
+    ClampFinite,
+}
+
+impl BoundsPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unbounded => "unbounded",
+            Self::StrictReject => "strict_reject",
+            Self::ClampFinite => "clamp_finite",
+        }
+    }
+}
+
+/// Typed validated parameter value produced by [`CapabilityContract::validate`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParamValue {
+    String(String),
+    Int(i64),
+    U64(u64),
+    Float(f64),
+    Bool(bool),
+    Bytes(Vec<u8>),
+    StringArray(Vec<String>),
+}
+
+impl ParamValue {
+    pub fn to_json_value(&self) -> JsonValue {
+        match self {
+            Self::String(s) => JsonValue::String(s.clone()),
+            Self::Int(i) => JsonValue::Int(*i),
+            Self::U64(u) => JsonValue::Int(*u as i64),
+            Self::Float(f) => JsonValue::Float(*f),
+            Self::Bool(b) => JsonValue::Bool(*b),
+            Self::Bytes(b) => JsonValue::String(format!("<{} bytes>", b.len())),
+            Self::StringArray(items) => str_list_json(items),
+        }
+    }
+}
+
+/// Strict, type-checked parameter bundle produced by [`CapabilityContract::validate`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ValidatedParams {
+    values: BTreeMap<String, ParamValue>,
+}
+
+impl ValidatedParams {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, key: impl Into<String>, value: ParamValue) {
+        self.values.insert(key.into(), value);
+    }
+
+    pub fn get(&self, key: &str) -> Option<&ParamValue> {
+        self.values.get(key)
+    }
+
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        match self.values.get(key) {
+            Some(ParamValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn req_str(&self, key: &str) -> Result<&str, AgentError> {
+        self.get_str(key).ok_or_else(|| {
+            AgentError::ValidationFailed(format!("missing validated string parameter '{key}'"))
+        })
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        match self.values.get(key) {
+            Some(ParamValue::U64(v)) => Some(*v),
+            Some(ParamValue::Int(i)) if *i >= 0 => Some(*i as u64),
+            _ => None,
+        }
+    }
+
+    pub fn req_u64(&self, key: &str) -> Result<u64, AgentError> {
+        self.get_u64(key).ok_or_else(|| {
+            AgentError::ValidationFailed(format!("missing validated u64 parameter '{key}'"))
+        })
+    }
+
+    pub fn get_usize(&self, key: &str) -> Option<usize> {
+        self.get_u64(key).and_then(|v| usize::try_from(v).ok())
+    }
+
+    pub fn req_usize(&self, key: &str) -> Result<usize, AgentError> {
+        self.get_usize(key).ok_or_else(|| {
+            AgentError::ValidationFailed(format!("missing validated usize parameter '{key}'"))
+        })
+    }
+
+    pub fn get_f64(&self, key: &str) -> Option<f64> {
+        match self.values.get(key) {
+            Some(ParamValue::Float(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn req_f64(&self, key: &str) -> Result<f64, AgentError> {
+        self.get_f64(key).ok_or_else(|| {
+            AgentError::ValidationFailed(format!("missing validated float parameter '{key}'"))
+        })
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.values.get(key) {
+            Some(ParamValue::Bool(b)) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn req_bool(&self, key: &str) -> Result<bool, AgentError> {
+        self.get_bool(key).ok_or_else(|| {
+            AgentError::ValidationFailed(format!("missing validated bool parameter '{key}'"))
+        })
+    }
+
+    pub fn get_bytes(&self, key: &str) -> Option<&[u8]> {
+        match self.values.get(key) {
+            Some(ParamValue::Bytes(b)) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn req_bytes(&self, key: &str) -> Result<&[u8], AgentError> {
+        self.get_bytes(key).ok_or_else(|| {
+            AgentError::ValidationFailed(format!("missing validated bytes parameter '{key}'"))
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ParamValue)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v))
+    }
+}
+
+/// Machine-readable parameter contract with strict validation, default, and bounds semantics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContractParameter {
+    pub spec: ParameterSpec,
+    pub default_value: Option<ParamValue>,
+    pub bounds_policy: BoundsPolicy,
+    pub exclusive_min: Option<f64>,
+    pub clamp_min: Option<f64>,
+    pub clamp_max: Option<f64>,
+    pub require_finite: bool,
+    pub max_decoded_bytes: Option<usize>,
+    pub case_insensitive_enum: bool,
+}
+
+impl ContractParameter {
+    pub fn uint_clamped(
+        name: &str,
+        description: &str,
+        default: u64,
+        clamp_min: u64,
+        clamp_max: u64,
+    ) -> Self {
+        Self {
+            spec: param(
+                name,
+                "integer",
+                false,
+                description,
+                &[],
+                Some(clamp_min as f64),
+                Some(clamp_max as f64),
+            ),
+            default_value: Some(ParamValue::U64(default)),
+            bounds_policy: BoundsPolicy::ClampFinite,
+            exclusive_min: None,
+            clamp_min: Some(clamp_min as f64),
+            clamp_max: Some(clamp_max as f64),
+            require_finite: true,
+            max_decoded_bytes: None,
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn uint_strict(
+        name: &str,
+        description: &str,
+        default: u64,
+        min: u64,
+        max: u64,
+    ) -> Self {
+        Self {
+            spec: param(
+                name,
+                "integer",
+                false,
+                description,
+                &[],
+                Some(min as f64),
+                Some(max as f64),
+            ),
+            default_value: Some(ParamValue::U64(default)),
+            bounds_policy: BoundsPolicy::StrictReject,
+            exclusive_min: None,
+            clamp_min: None,
+            clamp_max: None,
+            require_finite: true,
+            max_decoded_bytes: None,
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn float_finite(name: &str, description: &str, default: f64) -> Self {
+        Self {
+            spec: param(name, "number", false, description, &[], None, None),
+            default_value: Some(ParamValue::Float(default)),
+            bounds_policy: BoundsPolicy::Unbounded,
+            exclusive_min: None,
+            clamp_min: None,
+            clamp_max: None,
+            require_finite: true,
+            max_decoded_bytes: None,
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn float_clamped(
+        name: &str,
+        description: &str,
+        default: f64,
+        clamp_min: f64,
+        clamp_max: f64,
+    ) -> Self {
+        Self {
+            spec: param(
+                name,
+                "number",
+                false,
+                description,
+                &[],
+                Some(clamp_min),
+                Some(clamp_max),
+            ),
+            default_value: Some(ParamValue::Float(default)),
+            bounds_policy: BoundsPolicy::ClampFinite,
+            exclusive_min: None,
+            clamp_min: Some(clamp_min),
+            clamp_max: Some(clamp_max),
+            require_finite: true,
+            max_decoded_bytes: None,
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn float_positive_clamped(
+        name: &str,
+        description: &str,
+        default: f64,
+        clamp_min: f64,
+        clamp_max: f64,
+    ) -> Self {
+        Self {
+            spec: param(
+                name,
+                "number",
+                false,
+                description,
+                &[],
+                Some(clamp_min),
+                Some(clamp_max),
+            ),
+            default_value: Some(ParamValue::Float(default)),
+            bounds_policy: BoundsPolicy::ClampFinite,
+            exclusive_min: Some(0.0),
+            clamp_min: Some(clamp_min),
+            clamp_max: Some(clamp_max),
+            require_finite: true,
+            max_decoded_bytes: None,
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn string_opt(name: &str, description: &str, default: &str) -> Self {
+        Self {
+            spec: param(name, "string", false, description, &[], None, None),
+            default_value: Some(ParamValue::String(default.to_string())),
+            bounds_policy: BoundsPolicy::Unbounded,
+            exclusive_min: None,
+            clamp_min: None,
+            clamp_max: None,
+            require_finite: false,
+            max_decoded_bytes: None,
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn string_enum(
+        name: &str,
+        description: &str,
+        default: &str,
+        allowed: &[&str],
+    ) -> Self {
+        Self {
+            spec: param(name, "string", false, description, allowed, None, None),
+            default_value: Some(ParamValue::String(default.to_string())),
+            bounds_policy: BoundsPolicy::StrictReject,
+            exclusive_min: None,
+            clamp_min: None,
+            clamp_max: None,
+            require_finite: false,
+            max_decoded_bytes: None,
+            case_insensitive_enum: true,
+        }
+    }
+
+    pub fn bool_opt(name: &str, description: &str, default: bool) -> Self {
+        Self {
+            spec: param(name, "boolean", false, description, &[], None, None),
+            default_value: Some(ParamValue::Bool(default)),
+            bounds_policy: BoundsPolicy::Unbounded,
+            exclusive_min: None,
+            clamp_min: None,
+            clamp_max: None,
+            require_finite: false,
+            max_decoded_bytes: None,
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn hex_bytes_opt(
+        name: &str,
+        description: &str,
+        default_bytes: &[u8],
+        max_decoded_bytes: usize,
+    ) -> Self {
+        Self {
+            spec: param(
+                name,
+                "hex_bytes",
+                false,
+                description,
+                &[],
+                Some(0.0),
+                Some(max_decoded_bytes as f64),
+            ),
+            default_value: Some(ParamValue::Bytes(default_bytes.to_vec())),
+            bounds_policy: BoundsPolicy::StrictReject,
+            exclusive_min: None,
+            clamp_min: None,
+            clamp_max: None,
+            require_finite: false,
+            max_decoded_bytes: Some(max_decoded_bytes),
+            case_insensitive_enum: false,
+        }
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert("spec".into(), self.spec.to_json_value());
+        map.insert(
+            "bounds_policy".into(),
+            JsonValue::String(self.bounds_policy.as_str().to_string()),
+        );
+        map.insert(
+            "require_finite".into(),
+            JsonValue::Bool(self.require_finite),
+        );
+        map.insert(
+            "exclusive_min".into(),
+            self.exclusive_min.map_or(JsonValue::Null, JsonValue::Float),
+        );
+        map.insert(
+            "clamp_min".into(),
+            self.clamp_min.map_or(JsonValue::Null, JsonValue::Float),
+        );
+        map.insert(
+            "clamp_max".into(),
+            self.clamp_max.map_or(JsonValue::Null, JsonValue::Float),
+        );
+        map.insert(
+            "max_decoded_bytes".into(),
+            self.max_decoded_bytes
+                .map_or(JsonValue::Null, |b| JsonValue::Int(b as i64)),
+        );
+        map.insert(
+            "default".into(),
+            self.default_value
+                .as_ref()
+                .map_or(JsonValue::Null, ParamValue::to_json_value),
+        );
+        JsonValue::Object(map)
+    }
+
+    fn validate_value(&self, raw: &JsonValue) -> Result<ParamValue, AgentError> {
+        let key = &self.spec.name;
+        match self.spec.param_type.as_str() {
+            "integer" => {
+                let is_unsigned = self.spec.min_value.is_some_and(|m| m >= 0.0);
+                if is_unsigned {
+                    let val = raw.req_u64().map_err(|_| {
+                        AgentError::ValidationFailed(format!(
+                            "parameter '{key}' must be a non-negative integer"
+                        ))
+                    })?;
+                    match self.bounds_policy {
+                        BoundsPolicy::StrictReject => {
+                            let min_u = self.spec.min_value.map_or(0, |m| m as u64);
+                            let max_u = self.spec.max_value.map_or(u64::MAX, |m| m as u64);
+                            if val < min_u || val > max_u {
+                                return Err(AgentError::ValidationFailed(format!(
+                                    "parameter '{key}' must be in {min_u}..={max_u}, got {val}"
+                                )));
+                            }
+                            Ok(ParamValue::U64(val))
+                        }
+                        BoundsPolicy::ClampFinite => {
+                            let lo = self.clamp_min.map_or(0, |m| m as u64);
+                            let hi = self.clamp_max.map_or(u64::MAX, |m| m as u64);
+                            Ok(ParamValue::U64(val.clamp(lo, hi)))
+                        }
+                        BoundsPolicy::Unbounded => Ok(ParamValue::U64(val)),
+                    }
+                } else {
+                    let val = raw.req_i64().map_err(|_| {
+                        AgentError::ValidationFailed(format!(
+                            "parameter '{key}' must be an integer"
+                        ))
+                    })?;
+                    match self.bounds_policy {
+                        BoundsPolicy::StrictReject => {
+                            let min_i = self.spec.min_value.map_or(i64::MIN, |m| m as i64);
+                            let max_i = self.spec.max_value.map_or(i64::MAX, |m| m as i64);
+                            if val < min_i || val > max_i {
+                                return Err(AgentError::ValidationFailed(format!(
+                                    "parameter '{key}' must be in {min_i}..={max_i}, got {val}"
+                                )));
+                            }
+                            Ok(ParamValue::Int(val))
+                        }
+                        BoundsPolicy::ClampFinite => {
+                            let lo = self.clamp_min.map_or(i64::MIN, |m| m as i64);
+                            let hi = self.clamp_max.map_or(i64::MAX, |m| m as i64);
+                            Ok(ParamValue::Int(val.clamp(lo, hi)))
+                        }
+                        BoundsPolicy::Unbounded => Ok(ParamValue::Int(val)),
+                    }
+                }
+            }
+            "number" => {
+                let val = raw.req_f64().map_err(|_| {
+                    AgentError::ValidationFailed(format!(
+                        "parameter '{key}' must be a finite number"
+                    ))
+                })?;
+                if self.require_finite && !val.is_finite() {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "parameter '{key}' must be finite"
+                    )));
+                }
+                if let Some(ex_min) = self.exclusive_min
+                    && val <= ex_min
+                {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "parameter '{key}' must be > {ex_min}"
+                    )));
+                }
+                match self.bounds_policy {
+                    BoundsPolicy::StrictReject => {
+                        if let Some(min_v) = self.spec.min_value
+                            && val < min_v
+                        {
+                            return Err(AgentError::ValidationFailed(format!(
+                                "parameter '{key}' must be >= {min_v}, got {val}"
+                            )));
+                        }
+                        if let Some(max_v) = self.spec.max_value
+                            && val > max_v
+                        {
+                            return Err(AgentError::ValidationFailed(format!(
+                                "parameter '{key}' must be <= {max_v}, got {val}"
+                            )));
+                        }
+                        Ok(ParamValue::Float(val))
+                    }
+                    BoundsPolicy::ClampFinite => {
+                        let lo = self.clamp_min.unwrap_or(f64::NEG_INFINITY);
+                        let hi = self.clamp_max.unwrap_or(f64::INFINITY);
+                        Ok(ParamValue::Float(val.clamp(lo, hi)))
+                    }
+                    BoundsPolicy::Unbounded => Ok(ParamValue::Float(val)),
+                }
+            }
+            "boolean" => {
+                let b = raw.req_bool().map_err(|_| {
+                    AgentError::ValidationFailed(format!("parameter '{key}' must be a boolean"))
+                })?;
+                Ok(ParamValue::Bool(b))
+            }
+            "string" => {
+                let s = raw.req_str().map_err(|_| {
+                    AgentError::ValidationFailed(format!("parameter '{key}' must be a string"))
+                })?;
+                if !self.spec.allowed_values.is_empty() {
+                    let matched = if self.case_insensitive_enum {
+                        let lower = s.to_ascii_lowercase();
+                        self.spec
+                            .allowed_values
+                            .iter()
+                            .any(|v| v.to_ascii_lowercase() == lower)
+                    } else {
+                        self.spec.allowed_values.iter().any(|v| v == s)
+                    };
+                    if !matched {
+                        return Err(AgentError::ValidationFailed(format!(
+                            "parameter '{key}' has unsupported value '{s}'"
+                        )));
+                    }
+                }
+                Ok(ParamValue::String(s.to_string()))
+            }
+            "hex_bytes" => {
+                let hex = raw.req_str().map_err(|_| {
+                    AgentError::ValidationFailed(format!("parameter '{key}' must be a hex string"))
+                })?;
+                let clean = hex.trim();
+                let max_bytes = self.max_decoded_bytes.unwrap_or(MAX_WASM_PAYLOAD_BYTES);
+                if clean.len() > max_bytes.saturating_mul(2) {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "parameter '{key}' WASM payload exceeds MAX_WASM_PAYLOAD_BYTES ({max_bytes} bytes)"
+                    )));
+                }
+                let decoded = decode_hex_bytes(key, clean)?;
+                if decoded.len() > max_bytes {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "parameter '{key}' WASM payload ({} bytes) exceeds MAX_WASM_PAYLOAD_BYTES ({max_bytes} bytes)",
+                        decoded.len()
+                    )));
+                }
+                Ok(ParamValue::Bytes(decoded))
+            }
+            "string[]" => {
+                let arr = raw.req_array().map_err(|_| {
+                    AgentError::ValidationFailed(format!(
+                        "parameter '{key}' must be an array of strings"
+                    ))
+                })?;
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(
+                        item.req_str()
+                            .map_err(|_| {
+                                AgentError::ValidationFailed(format!(
+                                    "parameter '{key}' elements must be strings"
+                                ))
+                            })?
+                            .to_string(),
+                    );
+                }
+                Ok(ParamValue::StringArray(out))
+            }
+            other => Err(AgentError::ValidationFailed(format!(
+                "unsupported parameter type '{other}' for '{key}'"
+            ))),
+        }
+    }
+}
+
+fn decode_hex_bytes(key: &str, hex: &str) -> Result<Vec<u8>, AgentError> {
+    let clean = hex.trim();
+    if !clean.len().is_multiple_of(2) {
+        return Err(AgentError::ValidationFailed(format!(
+            "parameter '{key}' hex string must have even length"
+        )));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|_| {
+            AgentError::ValidationFailed(format!("invalid UTF-8 in parameter '{key}'"))
+        })?;
+        let byte = u8::from_str_radix(s, 16).map_err(|_| {
+            AgentError::ValidationFailed(format!("invalid hex byte in parameter '{key}'"))
+        })?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+/// Output metric/detail field specification inside a [`CapabilityContract`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputFieldSpec {
+    pub name: String,
+    pub field_type: String,
+    pub description: String,
+}
+
+impl OutputFieldSpec {
+    pub fn new(name: &str, field_type: &str, description: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            field_type: field_type.to_string(),
+            description: description.to_string(),
+        }
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert("name".into(), JsonValue::String(self.name.clone()));
+        map.insert("field_type".into(), JsonValue::String(self.field_type.clone()));
+        map.insert(
+            "description".into(),
+            JsonValue::String(self.description.clone()),
+        );
+        JsonValue::Object(map)
+    }
+}
+
+/// Machine-readable output contract for a [`CapabilityProvider`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputShapeSpec {
+    pub payload_kind: String,
+    pub metrics: Vec<OutputFieldSpec>,
+    pub details: Vec<OutputFieldSpec>,
+    pub produces_output_uri: bool,
+}
+
+impl OutputShapeSpec {
+    pub fn backend_report(
+        metrics: Vec<OutputFieldSpec>,
+        details: Vec<OutputFieldSpec>,
+        produces_output_uri: bool,
+    ) -> Self {
+        Self {
+            payload_kind: "backend_completed".to_string(),
+            metrics,
+            details,
+            produces_output_uri,
+        }
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "payload_kind".into(),
+            JsonValue::String(self.payload_kind.clone()),
+        );
+        map.insert(
+            "metrics".into(),
+            JsonValue::Array(self.metrics.iter().map(OutputFieldSpec::to_json_value).collect()),
+        );
+        map.insert(
+            "details".into(),
+            JsonValue::Array(self.details.iter().map(OutputFieldSpec::to_json_value).collect()),
+        );
+        map.insert(
+            "produces_output_uri".into(),
+            JsonValue::Bool(self.produces_output_uri),
+        );
+        JsonValue::Object(map)
+    }
+}
+
+/// Complete machine-readable contract for a concrete `(capability_id, backend_id)` provider.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilityContract {
+    pub capability_id: String,
+    pub backend_id: String,
+    pub domain: CapabilityDomain,
+    pub backend: BackendDescriptor,
+    pub actions: Vec<String>,
+    pub parameters: Vec<ContractParameter>,
+    pub output_shape: OutputShapeSpec,
+    pub error_codes: Vec<String>,
+    pub resource_budget: CapabilityBudget,
+    pub permission: PermissionBoundary,
+    pub security_policies: Vec<String>,
+}
+
+impl CapabilityContract {
+    /// Strictly validate raw JSON parameters against this contract.
+    ///
+    /// Rejects unknown keys, wrong types, non-finite floats, and out-of-bounds strict values
+    /// with `AgentError::ValidationFailed` naming the offending parameter key.
+    pub fn validate(&self, raw: &BTreeMap<String, JsonValue>) -> Result<ValidatedParams, AgentError> {
+        for key in raw.keys() {
+            if !self.parameters.iter().any(|p| p.spec.name == *key) {
+                return Err(AgentError::ValidationFailed(format!(
+                    "unknown parameter '{key}'"
+                )));
+            }
+        }
+
+        let mut validated = ValidatedParams::new();
+        for param in &self.parameters {
+            match raw.get(&param.spec.name) {
+                Some(raw_val) => {
+                    let parsed = param.validate_value(raw_val)?;
+                    validated.insert(param.spec.name.clone(), parsed);
+                }
+                None => {
+                    if param.spec.required {
+                        return Err(AgentError::ValidationFailed(format!(
+                            "missing required parameter '{}'",
+                            param.spec.name
+                        )));
+                    }
+                    if let Some(default_val) = &param.default_value {
+                        validated.insert(param.spec.name.clone(), default_val.clone());
+                    }
+                }
+            }
+        }
+        Ok(validated)
+    }
+
+    pub fn to_json_value(&self) -> JsonValue {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "capability_id".into(),
+            JsonValue::String(self.capability_id.clone()),
+        );
+        map.insert("backend_id".into(), JsonValue::String(self.backend_id.clone()));
+        map.insert(
+            "domain".into(),
+            JsonValue::String(self.domain.as_str().to_string()),
+        );
+        map.insert("backend".into(), self.backend.to_json_value());
+        map.insert("actions".into(), str_list_json(&self.actions));
+        map.insert(
+            "parameters".into(),
+            JsonValue::Array(
+                self.parameters
+                    .iter()
+                    .map(ContractParameter::to_json_value)
+                    .collect(),
+            ),
+        );
+        map.insert("output_shape".into(), self.output_shape.to_json_value());
+        map.insert("error_codes".into(), str_list_json(&self.error_codes));
+        map.insert("resource_budget".into(), self.resource_budget.to_json_value());
+        map.insert("permission".into(), self.permission.to_json_value());
+        map.insert(
+            "security_policies".into(),
+            str_list_json(&self.security_policies),
+        );
+        JsonValue::Object(map)
+    }
+}
+
+/// Structured execution result emitted by a [`CapabilityProvider`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapabilityOutcome {
+    pub capability_id: String,
+    pub backend_id: String,
+    pub provider: String,
+    pub maturity: BackendMaturity,
+    pub metrics: BTreeMap<String, f64>,
+    pub details: BTreeMap<String, String>,
+    pub output_uri: Option<String>,
+}
+
+impl CapabilityOutcome {
+    pub fn from_contract(contract: &CapabilityContract) -> Self {
+        Self {
+            capability_id: contract.capability_id.clone(),
+            backend_id: contract.backend_id.clone(),
+            provider: contract.backend.provider.clone(),
+            maturity: contract.backend.maturity,
+            metrics: BTreeMap::new(),
+            details: BTreeMap::new(),
+            output_uri: None,
+        }
+    }
+
+    pub fn into_report(self, action: impl Into<String>) -> crate::protocol::BackendExecutionReport {
+        crate::protocol::BackendExecutionReport {
+            capability_id: self.capability_id,
+            backend_id: self.backend_id,
+            provider: self.provider,
+            maturity: self.maturity,
+            action: action.into(),
+            metrics: self.metrics,
+            details: self.details,
+            output_uri: self.output_uri,
+        }
+    }
+}
+
+/// Object-safe provider interface replacing monolithic `(capability_id, backend_id)` match arms.
+pub trait CapabilityProvider: Send + Sync {
+    fn capability_id(&self) -> &'static str;
+    fn backend_id(&self) -> &'static str;
+    fn contract(&self) -> &CapabilityContract;
+    fn execute(&self, params: &ValidatedParams) -> Result<CapabilityOutcome, AgentError>;
+
+    /// Executes with access to the caller's [`AgentSession`] and `dry_run` flag.
+    ///
+    /// Stateless domain providers inherit the default implementation delegating to [`Self::execute`].
+    fn execute_in_session(
+        &self,
+        _session: &mut crate::AgentSession,
+        _dry_run: bool,
+        params: &ValidatedParams,
+    ) -> Result<CapabilityOutcome, AgentError> {
+        self.execute(params)
+    }
+}
+
+/// Deterministic `BTreeMap`-ordered registry of concrete [`CapabilityProvider`] implementations.
+#[derive(Default)]
+pub struct ProviderRegistry {
+    providers: BTreeMap<String, BTreeMap<String, Box<dyn CapabilityProvider>>>,
+}
+
+impl fmt::Debug for ProviderRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<(&str, Vec<&str>)> = self
+            .providers
+            .iter()
+            .map(|(cap, backends)| (cap.as_str(), backends.keys().map(String::as_str).collect()))
+            .collect();
+        f.debug_struct("ProviderRegistry")
+            .field("providers", &keys)
+            .finish()
+    }
+}
+
+impl ProviderRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, provider: Box<dyn CapabilityProvider>) -> Result<(), AgentError> {
+        let cap_id = provider.capability_id().to_string();
+        let backend_id = provider.backend_id().to_string();
+        let contract = provider.contract();
+        if contract.capability_id != cap_id
+            || contract.backend_id != backend_id
+            || contract.backend.id != backend_id
+        {
+            return Err(AgentError::ValidationFailed(format!(
+                "provider contract identity mismatch for '{cap_id}/{backend_id}'"
+            )));
+        }
+        let by_backend = self.providers.entry(cap_id.clone()).or_default();
+        if by_backend.contains_key(&backend_id) {
+            return Err(AgentError::ValidationFailed(format!(
+                "duplicate provider registration for '{cap_id}/{backend_id}'"
+            )));
+        }
+        by_backend.insert(backend_id, provider);
+        Ok(())
+    }
+
+    pub fn has_capability(&self, capability_id: &str) -> bool {
+        self.providers.contains_key(capability_id)
+    }
+
+    pub fn get(&self, capability_id: &str, backend_id: &str) -> Option<&dyn CapabilityProvider> {
+        self.providers
+            .get(capability_id)?
+            .get(backend_id)
+            .map(Box::as_ref)
+    }
+
+    /// Deterministically selects a provider for `capability_id`:
+    /// - When `requested_backend` is `Some(bid)`: exact `bid` match or `UnsupportedCapability`.
+    /// - When `requested_backend` is `None`: highest `BackendMaturity`
+    ///   (`ProductionQualified` > `Integrated` > `Evaluated`), tie-broken lexicographically by `backend_id`.
+    pub fn select(
+        &self,
+        capability_id: &str,
+        requested_backend: Option<&str>,
+    ) -> Result<&dyn CapabilityProvider, AgentError> {
+        let by_backend = self.providers.get(capability_id).ok_or_else(|| {
+            AgentError::UnsupportedCapability(format!(
+                "no Layer-3 provider registered for capability '{capability_id}'"
+            ))
+        })?;
+        match requested_backend {
+            Some(bid) => by_backend.get(bid).map(Box::as_ref).ok_or_else(|| {
+                AgentError::UnsupportedCapability(format!(
+                    "backend '{bid}' is not registered for capability '{capability_id}'"
+                ))
+            }),
+            None => {
+                let mut best: Option<&dyn CapabilityProvider> = None;
+                for candidate in by_backend.values() {
+                    let cand = candidate.as_ref();
+                    let cand_mat = cand.contract().backend.maturity;
+                    match best {
+                        None => best = Some(cand),
+                        Some(cur) if cand_mat > cur.contract().backend.maturity => {
+                            best = Some(cand);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                best.ok_or_else(|| {
+                    AgentError::UnsupportedCapability(format!(
+                        "capability '{capability_id}' has no registered providers"
+                    ))
+                })
+            }
+        }
+    }
+
+    pub fn providers(&self) -> impl Iterator<Item = &dyn CapabilityProvider> {
+        self.providers
+            .values()
+            .flat_map(|m| m.values().map(Box::as_ref))
+    }
+
+    pub fn len(&self) -> usize {
+        self.providers.values().map(BTreeMap::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn capability_count(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// Exports the deterministic machine-readable `CAPABILITY_CONTRACT_SPEC.json` document
+    /// covering all registered capabilities, provider contracts, WASM limits, selection policy,
+    /// and structured error codes.
+    pub fn export_contract_spec_json_value(&self, base_registry: &CapabilityRegistry) -> JsonValue {
+        let mut root = BTreeMap::new();
+        root.insert(
+            "spec_version".into(),
+            JsonValue::String("broadsword-capability-contract-v1".to_string()),
+        );
+        root.insert(
+            "schema_version".into(),
+            JsonValue::String(base_registry.schema_version.clone()),
+        );
+        root.insert(
+            "registry_id".into(),
+            JsonValue::String(base_registry.registry_id.clone()),
+        );
+        root.insert(
+            "capability_count".into(),
+            JsonValue::Int(base_registry.capabilities.len() as i64),
+        );
+        root.insert(
+            "provider_count".into(),
+            JsonValue::Int(self.len() as i64),
+        );
+
+        let mut selection = BTreeMap::new();
+        selection.insert(
+            "structure".into(),
+            JsonValue::String("BTreeMap<capability_id, BTreeMap<backend_id, CapabilityProvider>>".into()),
+        );
+        selection.insert(
+            "requested_backend_policy".into(),
+            JsonValue::String("exact_match_or_unsupported_capability_error".into()),
+        );
+        selection.insert(
+            "default_selection_policy".into(),
+            JsonValue::String(
+                "highest_maturity_then_lexicographical_backend_id (ProductionQualified > Integrated > Evaluated)"
+                    .into(),
+            ),
+        );
+        selection.insert(
+            "honest_maturity_invariant".into(),
+            JsonValue::String(
+                "zero_production_qualified_until_stage7_qualification".into(),
+            ),
+        );
+        root.insert("selection_policy".into(), JsonValue::Object(selection));
+
+        let mut wasm_ceilings = BTreeMap::new();
+        wasm_ceilings.insert(
+            "max_wasm_payload_bytes".into(),
+            JsonValue::Int(MAX_WASM_PAYLOAD_BYTES as i64),
+        );
+        wasm_ceilings.insert(
+            "max_wasm_fuel_ceiling".into(),
+            JsonValue::Int(MAX_WASM_FUEL_CEILING as i64),
+        );
+        wasm_ceilings.insert(
+            "max_wasm_memory_bytes".into(),
+            JsonValue::Int(MAX_WASM_MEMORY_BYTES as i64),
+        );
+        root.insert("wasm_ceilings".into(), JsonValue::Object(wasm_ceilings));
+
+        root.insert("error_codes".into(), canonical_agent_error_codes_json());
+
+        let mut caps_obj = BTreeMap::new();
+        for (cap_id, desc) in &base_registry.capabilities {
+            let mut cap_entry = BTreeMap::new();
+            cap_entry.insert("descriptor".into(), desc.to_json_value());
+            let mut provider_contracts = BTreeMap::new();
+            if let Some(by_backend) = self.providers.get(cap_id) {
+                for (bid, prov) in by_backend {
+                    provider_contracts.insert(bid.clone(), prov.contract().to_json_value());
+                }
+            }
+            cap_entry.insert(
+                "dispatch_mode".into(),
+                JsonValue::String(
+                    if provider_contracts.is_empty() {
+                        "layer0_or_typed_agent_operation"
+                    } else {
+                        "provider_registry_and_typed_operation"
+                    }
+                    .to_string(),
+                ),
+            );
+            cap_entry.insert(
+                "provider_contracts".into(),
+                JsonValue::Object(provider_contracts),
+            );
+            caps_obj.insert(cap_id.clone(), JsonValue::Object(caps_obj_wrap(cap_entry)));
+        }
+        root.insert("capabilities".into(), JsonValue::Object(caps_obj));
+        JsonValue::Object(root)
+    }
+
+    pub fn export_contract_spec_json_pretty(
+        &self,
+        base_registry: &CapabilityRegistry,
+    ) -> Result<String, AgentError> {
+        to_json_pretty(&self.export_contract_spec_json_value(base_registry))
+    }
+}
+
+fn caps_obj_wrap(map: BTreeMap<String, JsonValue>) -> BTreeMap<String, JsonValue> {
+    map
+}
+
+pub fn canonical_error_codes() -> Vec<&'static str> {
+    vec![
+        "budget_exceeded",
+        "policy_denied",
+        "unknown_entity",
+        "validation_failed",
+        "unsupported_schema_version",
+        "unsupported_capability",
+        "serialization_error",
+    ]
+}
+
+fn canonical_agent_error_codes_json() -> JsonValue {
+    let entries = [
+        (
+            "budget_exceeded",
+            "AgentError::BudgetExceeded",
+            "Request exceeds command, entity, resolution, SPP, or scale budget.",
+            false,
+        ),
+        (
+            "policy_denied",
+            "AgentError::PolicyDenied",
+            "Operation or fidelity mode blocked by CapabilityPolicy or PolicyBudget.",
+            false,
+        ),
+        (
+            "unknown_entity",
+            "AgentError::UnknownEntity",
+            "Referenced entity ID or AssetDb URI does not exist in session state.",
+            false,
+        ),
+        (
+            "validation_failed",
+            "AgentError::ValidationFailed",
+            "Unknown parameter key, mistyped value, non-finite float, out-of-bounds parameter, or runtime domain failure.",
+            false,
+        ),
+        (
+            "unsupported_schema_version",
+            "AgentError::UnsupportedSchemaVersion",
+            "Request or registry schema_version differs from v1.",
+            false,
+        ),
+        (
+            "unsupported_capability",
+            "AgentError::UnsupportedCapability",
+            "Unknown capability_id, unknown backend_id, or Layer-3 provider unavailable in Layer-0.",
+            false,
+        ),
+        (
+            "serialization_error",
+            "AgentError::SerializationError",
+            "Malformed JSON payload or schema field type mismatch during wire decode.",
+            false,
+        ),
+    ];
+    let mut obj = BTreeMap::new();
+    for (code, variant, desc, retryable) in entries {
+        let mut item = BTreeMap::new();
+        item.insert("variant".into(), JsonValue::String(variant.to_string()));
+        item.insert("description".into(), JsonValue::String(desc.to_string()));
+        item.insert("retryable".into(), JsonValue::Bool(retryable));
+        obj.insert(code.to_string(), JsonValue::Object(item));
+    }
+    JsonValue::Object(obj)
 }
