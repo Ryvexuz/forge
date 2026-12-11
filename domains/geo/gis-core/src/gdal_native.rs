@@ -197,13 +197,13 @@ const GF_WRITE: c_int = 1;
 const OGRERR_NONE: c_int = 0;
 const OAMS_TRADITIONAL_GIS_ORDER: c_int = 0;
 
-type CplErrorHandler = unsafe extern "system" fn(c_int, c_int, *const c_char);
+type CplErrorHandler = unsafe extern "C" fn(c_int, c_int, *const c_char);
 
 thread_local! {
     static CAPTURED_CPL_ERROR: RefCell<Option<(c_int, c_int, String)>> = const { RefCell::new(None) };
 }
 
-unsafe extern "system" fn non_aborting_error_handler(
+unsafe extern "C" fn non_aborting_error_handler(
     err_class: c_int,
     err_no: c_int,
     msg: *const c_char,
@@ -219,20 +219,20 @@ struct GdalApi {
     layout: ProjGdalLayout,
 
     // CPL config, memory, and error handling
-    cpl_set_config_option: unsafe extern "system" fn(*const c_char, *const c_char),
-    cpl_get_config_option: unsafe extern "system" fn(*const c_char, *const c_char) -> *const c_char,
-    cpl_set_error_handler: unsafe extern "system" fn(Option<CplErrorHandler>) -> Option<CplErrorHandler>,
-    cpl_error_reset: unsafe extern "system" fn(),
-    cpl_get_last_error_no: unsafe extern "system" fn() -> c_int,
-    cpl_get_last_error_type: unsafe extern "system" fn() -> c_int,
-    cpl_get_last_error_msg: unsafe extern "system" fn() -> *const c_char,
+    cpl_set_config_option: unsafe extern "C" fn(*const c_char, *const c_char),
+    cpl_get_config_option: unsafe extern "C" fn(*const c_char, *const c_char) -> *const c_char,
+    cpl_set_error_handler: unsafe extern "C" fn(Option<CplErrorHandler>) -> Option<CplErrorHandler>,
+    cpl_error_reset: unsafe extern "C" fn(),
+    cpl_get_last_error_no: unsafe extern "C" fn() -> c_int,
+    cpl_get_last_error_type: unsafe extern "C" fn() -> c_int,
+    cpl_get_last_error_msg: unsafe extern "C" fn() -> *const c_char,
     vsi_free: unsafe extern "C" fn(*mut c_void),
 
     // GDAL driver & dataset lifecycle
-    gdal_all_register: unsafe extern "system" fn(),
-    gdal_version_info: unsafe extern "system" fn(*const c_char) -> *const c_char,
-    gdal_get_driver_by_name: unsafe extern "system" fn(*const c_char) -> *mut c_void,
-    gdal_create: unsafe extern "system" fn(
+    gdal_all_register: unsafe extern "C" fn(),
+    gdal_version_info: unsafe extern "C" fn(*const c_char) -> *const c_char,
+    gdal_get_driver_by_name: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    gdal_create: unsafe extern "C" fn(
         *mut c_void,
         *const c_char,
         c_int,
@@ -241,32 +241,32 @@ struct GdalApi {
         c_int,
         *const *const c_char,
     ) -> *mut c_void,
-    gdal_open_ex: unsafe extern "system" fn(
+    gdal_open_ex: unsafe extern "C" fn(
         *const c_char,
         c_uint,
         *const *const c_char,
         *const *const c_char,
         *const *const c_char,
     ) -> *mut c_void,
-    gdal_close: unsafe extern "system" fn(*mut c_void) -> c_int,
-    gdal_flush_cache: unsafe extern "system" fn(*mut c_void) -> c_int,
+    gdal_close: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gdal_flush_cache: unsafe extern "C" fn(*mut c_void) -> c_int,
 
     // Raster metadata & IO
-    gdal_get_raster_x_size: unsafe extern "system" fn(*mut c_void) -> c_int,
-    gdal_get_raster_y_size: unsafe extern "system" fn(*mut c_void) -> c_int,
-    gdal_get_raster_count: unsafe extern "system" fn(*mut c_void) -> c_int,
-    gdal_get_raster_band: unsafe extern "system" fn(*mut c_void, c_int) -> *mut c_void,
-    gdal_get_projection_ref: unsafe extern "system" fn(*mut c_void) -> *const c_char,
-    gdal_set_projection: unsafe extern "system" fn(*mut c_void, *const c_char) -> c_int,
+    gdal_get_raster_x_size: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gdal_get_raster_y_size: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gdal_get_raster_count: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gdal_get_raster_band: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
+    gdal_get_projection_ref: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    gdal_set_projection: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     gdal_get_spatial_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     gdal_set_spatial_ref: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
-    gdal_get_geo_transform: unsafe extern "system" fn(*mut c_void, *mut f64) -> c_int,
-    gdal_set_geo_transform: unsafe extern "system" fn(*mut c_void, *const f64) -> c_int,
+    gdal_get_geo_transform: unsafe extern "C" fn(*mut c_void, *mut f64) -> c_int,
+    gdal_set_geo_transform: unsafe extern "C" fn(*mut c_void, *const f64) -> c_int,
 
-    gdal_get_raster_data_type: unsafe extern "system" fn(*mut c_void) -> c_int,
-    gdal_get_raster_band_x_size: unsafe extern "system" fn(*mut c_void) -> c_int,
-    gdal_get_raster_band_y_size: unsafe extern "system" fn(*mut c_void) -> c_int,
-    gdal_raster_io: unsafe extern "system" fn(
+    gdal_get_raster_data_type: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gdal_get_raster_band_x_size: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gdal_get_raster_band_y_size: unsafe extern "C" fn(*mut c_void) -> c_int,
+    gdal_raster_io: unsafe extern "C" fn(
         *mut c_void,
         c_int,
         c_int,
@@ -280,8 +280,8 @@ struct GdalApi {
         c_int,
         c_int,
     ) -> c_int,
-    gdal_get_raster_nodata_value: unsafe extern "system" fn(*mut c_void, *mut c_int) -> f64,
-    gdal_set_raster_nodata_value: unsafe extern "system" fn(*mut c_void, f64) -> c_int,
+    gdal_get_raster_nodata_value: unsafe extern "C" fn(*mut c_void, *mut c_int) -> f64,
+    gdal_set_raster_nodata_value: unsafe extern "C" fn(*mut c_void, f64) -> c_int,
 
     // GDALWarp utility
     gdal_warp_app_options_new: unsafe extern "C" fn(*mut *mut c_char, *mut c_void) -> *mut c_void,
@@ -297,18 +297,18 @@ struct GdalApi {
     ) -> *mut c_void,
 
     // OSR spatial reference & coordinate transformation
-    osr_new_spatial_reference: unsafe extern "system" fn(*const c_char) -> *mut c_void,
-    osr_clone: unsafe extern "system" fn(*mut c_void) -> *mut c_void,
-    osr_destroy_spatial_reference: unsafe extern "system" fn(*mut c_void),
-    osr_import_from_epsg: unsafe extern "system" fn(*mut c_void, c_int) -> c_int,
+    osr_new_spatial_reference: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    osr_clone: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    osr_destroy_spatial_reference: unsafe extern "C" fn(*mut c_void),
+    osr_import_from_epsg: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     osr_import_from_wkt: unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int,
-    osr_set_from_user_input: unsafe extern "system" fn(*mut c_void, *const c_char) -> c_int,
-    osr_export_to_wkt: unsafe extern "system" fn(*mut c_void, *mut *mut c_char) -> c_int,
+    osr_set_from_user_input: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
+    osr_export_to_wkt: unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int,
     osr_set_axis_mapping_strategy: unsafe extern "C" fn(*mut c_void, c_int),
     osr_get_authority_code: unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char,
     osr_is_same: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
-    oct_new_coordinate_transformation: unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void,
-    oct_destroy_coordinate_transformation: unsafe extern "system" fn(*mut c_void),
+    oct_new_coordinate_transformation: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+    oct_destroy_coordinate_transformation: unsafe extern "C" fn(*mut c_void),
 
     // OGR dataset layers, fields, features, geometries
     gdal_dataset_get_layer_count: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -647,8 +647,8 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
         })?
         .leak();
 
-    // SAFETY: Every symbol name, signature, and `extern "system"` (`CPL_STDCALL`) vs `extern "C"`
-    // calling convention matches `Library/include/{cpl_conv,cpl_error,cpl_vsi,gdal,gdal_utils,ogr_api,ogr_srs_api}.h`.
+    // SAFETY: Every symbol name, signature, and `extern "C"` calling convention matches
+    // `Library/include/{cpl_conv,cpl_error,cpl_vsi,gdal,gdal_utils,ogr_api,ogr_srs_api}.h`.
     let api = unsafe {
         GdalApi {
             _lib: lib,

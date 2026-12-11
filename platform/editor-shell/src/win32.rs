@@ -112,10 +112,23 @@ mod imp {
         bmi_colors: [u32; 1],
     }
 
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> Hinstance;
         fn GetLastError() -> u32;
+        fn SetDefaultDllDirectories(directoryFlags: u32) -> i32;
+    }
+
+    fn harden_process_dll_search() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // SAFETY: Restricts default Win32 DLL search paths away from CWD once at startup.
+            unsafe {
+                let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            }
+        });
     }
 
     #[link(name = "user32")]
@@ -296,6 +309,7 @@ mod imp {
 
     impl ShellWindow {
         pub fn open(title: &str, width: i32, height: i32) -> Result<Self, Win32Error> {
+            harden_process_dll_search();
             // SAFETY: Null module handle queries the current process HINSTANCE.
             let hinstance = unsafe { GetModuleHandleW(core::ptr::null()) };
             let class_str = format!("BroadswordShellWindow_{}", std::process::id());

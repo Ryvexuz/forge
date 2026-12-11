@@ -337,24 +337,6 @@ impl EmbreeApi {
 }
 
 fn discover_embree_dir() -> Result<PathBuf, EmbreeError> {
-    if let Ok(env_dir) = std::env::var(NativeLib::Embree.env_var()) {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_absolute() {
-                return Ok(p);
-            }
-            let start = option_env!("CARGO_MANIFEST_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            if let Ok(loc) = NativeLocator::discover(&start)
-                && let Ok(resolved) = loc.resolve(NativeLib::Embree)
-            {
-                return Ok(resolved);
-            }
-            return Ok(p);
-        }
-    }
     let start = option_env!("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));

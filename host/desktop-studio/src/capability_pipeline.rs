@@ -2451,7 +2451,8 @@ impl CapabilityPipeline {
 
         match (capability_id.as_str(), backend.id.as_str()) {
             ("numerics.compute", "faer") => {
-                let n = param_usize(&params, "size", 6).clamp(2, 64);
+                reject_unknown_params(&params, &["size"])?;
+                let n = param_usize(&params, "size", 6)?.clamp(2, 64);
                 let mut a = DMatrix::zeros(n, n);
                 let mut b_vec = Vec::with_capacity(n);
                 let mut triplets = Vec::new();
@@ -2496,7 +2497,8 @@ impl CapabilityPipeline {
                 details.insert("solvers".into(), "faer::{cholesky,lu,sparse_llt}".into());
             }
             ("numerics.compute", "rustfft") => {
-                let n = param_usize(&params, "size", 96).clamp(2, 16384);
+                reject_unknown_params(&params, &["size"])?;
+                let n = param_usize(&params, "size", 96)?.clamp(2, 16384);
                 let plan = FftPlan::new(n)
                     .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
                 let input: Vec<NumComplex> = (0..n)
@@ -2528,9 +2530,10 @@ impl CapabilityPipeline {
                 details.insert("plan".into(), "rustfft::FftPlan".into());
             }
             ("numerics.compute", "nedo_fairing") => {
-                let grid = param_usize(&params, "size", 8).clamp(4, 24);
-                let iters = param_usize(&params, "iters", 60).clamp(5, 300);
-                let stiff_ratio = param_f64(&params, "stiff_ratio", 10.0).clamp(1.0, 1000.0) as f32;
+                reject_unknown_params(&params, &["size", "iters", "stiff_ratio"])?;
+                let grid = param_usize(&params, "size", 8)?.clamp(4, 24);
+                let iters = param_usize(&params, "iters", 60)?.clamp(5, 300);
+                let stiff_ratio = param_f64(&params, "stiff_ratio", 10.0)?.clamp(1.0, 1000.0) as f32;
                 let prob = MeshFairingProblem::perturbed_patch(grid, grid, 1.0, 1.0, stiff_ratio)
                     .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
                 let cmp = compare_fairing_solvers(&prob, iters, NedoConfig::default())
@@ -2544,7 +2547,8 @@ impl CapabilityPipeline {
                 details.insert("pilot".into(), "numerics::nedo::MeshFairingProblem".into());
             }
             ("asset_db.query", "rkyv_lz4") => {
-                let n_nodes = param_usize(&params, "nodes", 16).clamp(3, 1024);
+                reject_unknown_params(&params, &["nodes", "output_uri"])?;
+                let n_nodes = param_usize(&params, "nodes", 16)?.clamp(3, 1024);
                 let mut edges = Vec::with_capacity(n_nodes);
                 for i in 0..(n_nodes - 1) {
                     edges.push((i as u32, (i + 1) as u32));
@@ -2569,7 +2573,7 @@ impl CapabilityPipeline {
                     .and_then(|a| a.deserialize())
                     .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
                 let sha = sha256_hex(&bytes);
-                let uri = param_str(&params, "output_uri", "assetdb://snapshots/graph.bsdc");
+                let uri = param_str(&params, "output_uri", "assetdb://snapshots/graph.bsdc")?;
                 if !dry_run {
                     let mut meta = BTreeMap::new();
                     meta.insert("format".into(), "bsdc-rkyv-lz4".into());
@@ -2590,11 +2594,13 @@ impl CapabilityPipeline {
                 details.insert("codec".into(), "asset_db::codec::bsdc-rkyv-lz4".into());
             }
             ("asset_db.query", "bsdb_v1") => {
+                reject_unknown_params(&params, &[])?;
                 let count = session.doc.db.records().count();
                 metrics.insert("asset_count".into(), count as f64);
                 details.insert("store".into(), "asset_db::AssetDb".into());
             }
             ("geometry.mesh_ops", "parry3d") => {
+                reject_unknown_params(&params, &[])?;
                 let src = SourceMesh::parametric_solid(
                     ParametricSolidKind::ChamferedBlock,
                     [0.4, 0.3, 0.2],
@@ -2632,6 +2638,7 @@ impl CapabilityPipeline {
                 details.insert("engine".into(), "parry3d::shape::TriMesh+Bvh".into());
             }
             ("geometry.mesh_ops", "robust") => {
+                reject_unknown_params(&params, &[])?;
                 let o2 = orient2d([0.0, 0.0], [1.0, 0.0], [0.0, 1.0])
                     .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
                 let o3 = orient3d(
@@ -2667,6 +2674,7 @@ impl CapabilityPipeline {
                 details.insert("engine".into(), "robust::Shewchuk".into());
             }
             ("geometry.mesh_ops", "meshopt") => {
+                reject_unknown_params(&params, &[])?;
                 let src = SourceMesh::parametric_solid(
                     ParametricSolidKind::FilletedBracket,
                     [0.24, 0.14, 0.08],
@@ -2695,11 +2703,18 @@ impl CapabilityPipeline {
                 details.insert("engine".into(), "meshopt 0.7.0".into());
             }
             ("rendering.invoke_headless", backend_id @ ("embree4" | "studio_bvh" | "bvh_reference")) => {
-                let width = param_usize(&params, "width", 24).clamp(4, 512) as u32;
-                let height = param_usize(&params, "height", 24).clamp(4, 512) as u32;
-                let spp = param_usize(&params, "samples_per_pixel", 2).clamp(1, 64) as u32;
-                let seed = param_usize(&params, "seed", 42) as u32;
-                let out_uri = param_str(&params, "output_uri", "renders/stage6_cpu_rt.hdr");
+                reject_unknown_params(
+                    &params,
+                    &["width", "height", "samples_per_pixel", "seed", "output_uri"],
+                )?;
+                let width = param_usize(&params, "width", 24)?.clamp(4, 512) as u32;
+                let height = param_usize(&params, "height", 24)?.clamp(4, 512) as u32;
+                let spp = param_usize(&params, "samples_per_pixel", 2)?.clamp(1, 64) as u32;
+                let seed_u64 = param_u64(&params, "seed", 42)?;
+                let seed = u32::try_from(seed_u64).map_err(|_| {
+                    AgentError::ValidationFailed(format!("parameter 'seed' out of u32 range: {seed_u64}"))
+                })?;
+                let out_uri = param_str(&params, "output_uri", "renders/stage6_cpu_rt.hdr")?;
 
                 if backend_id == "bvh_reference" {
                     let scene = build_agent_pt_scene(session)
@@ -2783,20 +2798,26 @@ impl CapabilityPipeline {
                 }
             }
             ("code_intel.analyze", "tree_sitter_cst") => {
-                let lang_str = param_str(&params, "language", "rust");
+                reject_unknown_params(&params, &["language", "source", "apply_incremental_edit"])?;
+                let lang_str = param_str(&params, "language", "rust")?;
                 let lang = match lang_str.to_ascii_lowercase().as_str() {
+                    "rust" | "rs" => SyntaxLanguage::Rust,
                     "python" | "py" => SyntaxLanguage::Python,
                     "json" => SyntaxLanguage::Json,
-                    _ => SyntaxLanguage::Rust,
+                    other => {
+                        return Err(AgentError::ValidationFailed(format!(
+                            "parameter 'language' has unsupported value '{other}'"
+                        )));
+                    }
                 };
                 let default_src = "pub fn compute_sum(a: i32, b: i32) -> i32 {\n    let s = a + b;\n    s\n}\n";
-                let src = param_str(&params, "source", default_src);
+                let src = param_str(&params, "source", default_src)?;
                 let mut buf = TextBuffer::from_str(src);
                 let mut cst = CstDocument::new(lang)
                     .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
                 cst.parse_full(&buf)
                     .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
-                if param_bool(&params, "apply_incremental_edit", false) && buf.len_bytes() >= 1 {
+                if param_bool(&params, "apply_incremental_edit", false)? && buf.len_bytes() >= 1 {
                     let end = buf.len_bytes();
                     let _ = cst.apply_edit_and_replace(&mut buf, end..end, "\n// edited\n");
                 }
@@ -2813,8 +2834,9 @@ impl CapabilityPipeline {
                 details.insert("root_kind".into(), root_kind);
             }
             ("code_intel.analyze", "tree_sitter_index") => {
+                reject_unknown_params(&params, &["source"])?;
                 let default_src = "pub fn entry_point() -> i32 { helper_fn() }\nfn helper_fn() -> i32 { 42 }\nfn dead_fn() -> i32 { 0 }\n";
-                let src = param_str(&params, "source", default_src);
+                let src = param_str(&params, "source", default_src)?;
                 let idx = SemanticIndex::build(&[("src/lib.rs", src, Lang::Rust)]);
                 let dead = idx.dead_functions();
                 metrics.insert("definition_count".into(), idx.definitions.len() as f64);
@@ -2824,14 +2846,49 @@ impl CapabilityPipeline {
                 details.insert("indexer".into(), "semantic_index::cst_index".into());
             }
             ("nodegraph.execute_wasm", "wasmi_sandbox") => {
-                let a = param_f64(&params, "a", 3.5);
-                let b = param_f64(&params, "b", 1.25);
-                let export_name = param_str(&params, "export_name", "eval");
-                let max_fuel = param_usize(&params, "max_fuel", 100_000) as u64;
-                let wasm_bytes = if let Some(hex) = params.get("wasm_hex").and_then(|v| v.as_str().ok()) {
-                    decode_hex_bytes(hex)?
-                } else {
-                    DEFAULT_EVAL_WASM.to_vec()
+                reject_unknown_params(
+                    &params,
+                    &["a", "b", "export_name", "max_fuel", "max_memory_bytes", "wasm_hex"],
+                )?;
+                let a = param_f64(&params, "a", 3.5)?;
+                let b = param_f64(&params, "b", 1.25)?;
+                let export_name = param_str(&params, "export_name", "eval")?;
+                let max_fuel = param_u64(&params, "max_fuel", 100_000)?;
+                if max_fuel == 0 || max_fuel > MAX_WASM_FUEL_CEILING {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "parameter 'max_fuel' must be in 1..={MAX_WASM_FUEL_CEILING}, got {max_fuel}"
+                    )));
+                }
+                let max_memory_bytes =
+                    param_usize(&params, "max_memory_bytes", MAX_WASM_MEMORY_BYTES)?;
+                if max_memory_bytes == 0 || max_memory_bytes > MAX_WASM_MEMORY_BYTES {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "parameter 'max_memory_bytes' must be in 1..={MAX_WASM_MEMORY_BYTES}, got {max_memory_bytes}"
+                    )));
+                }
+                let wasm_bytes = match params.get("wasm_hex") {
+                    Some(v) => {
+                        let hex = v.as_str().map_err(|_| {
+                            AgentError::ValidationFailed(
+                                "parameter 'wasm_hex' must be a hex string".to_string(),
+                            )
+                        })?;
+                        let clean = hex.trim();
+                        if clean.len() > MAX_WASM_PAYLOAD_BYTES * 2 {
+                            return Err(AgentError::ValidationFailed(format!(
+                                "WASM payload exceeds MAX_WASM_PAYLOAD_BYTES ({MAX_WASM_PAYLOAD_BYTES} bytes)"
+                            )));
+                        }
+                        let decoded = decode_hex_bytes(clean)?;
+                        if decoded.len() > MAX_WASM_PAYLOAD_BYTES {
+                            return Err(AgentError::ValidationFailed(format!(
+                                "WASM payload ({} bytes) exceeds MAX_WASM_PAYLOAD_BYTES ({MAX_WASM_PAYLOAD_BYTES} bytes)",
+                                decoded.len()
+                            )));
+                        }
+                        decoded
+                    }
+                    None => DEFAULT_EVAL_WASM.to_vec(),
                 };
                 let sandbox = WasmiSandbox::new();
                 let outputs = sandbox
@@ -2842,7 +2899,7 @@ impl CapabilityPipeline {
                         &[NgValueType::F64],
                         WasmLimits {
                             max_fuel,
-                            max_memory_bytes: 1024 * 1024,
+                            max_memory_bytes,
                         },
                     )
                     .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
@@ -2860,9 +2917,16 @@ impl CapabilityPipeline {
                 details.insert("export".into(), export_name.to_string());
             }
             ("physics.rigid_body", backend_id @ ("rapier3d" | "builtin_pgs")) => {
-                let steps = param_usize(&params, "steps", 20).clamp(1, 5000);
-                let dt_s = param_f64(&params, "dt_s", 1.0 / 60.0).clamp(1e-5, 0.1);
-                let drop_height_m = param_f64(&params, "drop_height_m", 1.5);
+                reject_unknown_params(&params, &["steps", "dt_s", "drop_height_m"])?;
+                let steps = param_usize(&params, "steps", 20)?.clamp(1, 5000);
+                let dt_s = param_f64(&params, "dt_s", 1.0 / 60.0)?;
+                if dt_s <= 0.0 {
+                    return Err(AgentError::ValidationFailed(
+                        "parameter 'dt_s' must be > 0".to_string(),
+                    ));
+                }
+                let dt_s = dt_s.clamp(1e-5, 0.1);
+                let drop_height_m = param_f64(&params, "drop_height_m", 1.5)?;
                 let rb_backend = if backend_id == "rapier3d" {
                     RigidBackend::Rapier3d
                 } else {
@@ -2900,8 +2964,9 @@ impl CapabilityPipeline {
                 details.insert("solver".into(), format!("{rb_backend:?}"));
             }
             ("physics.soft_body", "nedo_soft_body") => {
-                let nx = param_usize(&params, "nx", 6).clamp(2, 24);
-                let ny = param_usize(&params, "ny", 6).clamp(2, 24);
+                reject_unknown_params(&params, &["nx", "ny"])?;
+                let nx = param_usize(&params, "nx", 6)?.clamp(2, 24);
+                let ny = param_usize(&params, "ny", 6)?.clamp(2, 24);
                 let report = execute_real_soft_body_nedo(nx, ny, NedoExecMode::Cpu)
                     .map_err(AgentError::ValidationFailed)?;
                 metrics.insert("substeps_run".into(), report.substeps_run as f64);
@@ -2912,6 +2977,7 @@ impl CapabilityPipeline {
                 details.insert("tier_label".into(), report.tier_label);
             }
             ("physics.soft_body", "pure_xpbd") => {
+                reject_unknown_params(&params, &[])?;
                 let def = SoftBodyConfig::default();
                 let pure = SoftBodyConfig::pure_xpbd_profile();
                 def.validate()
@@ -2934,6 +3000,7 @@ impl CapabilityPipeline {
                 details.insert("profile".into(), "SoftBodyConfig::pure_xpbd_profile".into());
             }
             ("simulation.fem", "fem_direct_factor") => {
+                reject_unknown_params(&params, &[])?;
                 let mesh = TetMesh::structured_box(0.5, 0.1, 0.1, 4, 2, 2);
                 let n_dofs = mesh.nodes.len() * 3;
                 let cfg = default_fem_config();
@@ -3009,11 +3076,16 @@ impl CapabilityPipeline {
                 details.insert("factorizer".into(), "fem::solver::DirectFactor".into());
             }
             ("simulation.fem", "fem_nonlinear_nedo") => {
-                let model_name = param_str(&params, "model", "stable_neohookean");
-                let model = if model_name.eq_ignore_ascii_case("st_venant_kirchhoff") {
-                    HyperelasticModel::StVenantKirchhoff
-                } else {
-                    HyperelasticModel::StableNeoHookean
+                reject_unknown_params(&params, &["model"])?;
+                let model_name = param_str(&params, "model", "stable_neohookean")?;
+                let model = match model_name.to_ascii_lowercase().as_str() {
+                    "stable_neohookean" => HyperelasticModel::StableNeoHookean,
+                    "st_venant_kirchhoff" => HyperelasticModel::StVenantKirchhoff,
+                    other => {
+                        return Err(AgentError::ValidationFailed(format!(
+                            "parameter 'model' has unsupported value '{other}'"
+                        )));
+                    }
                 };
                 let mut mat = MaterialSpec::structural_steel();
                 mat.youngs_modulus_pa = 1.0e5;
@@ -3059,6 +3131,10 @@ impl CapabilityPipeline {
     }
 }
 
+pub const MAX_WASM_PAYLOAD_BYTES: usize = 262_144;
+pub const MAX_WASM_FUEL_CEILING: u64 = 1_000_000;
+pub const MAX_WASM_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Minimal valid WASM 1.0 module exporting `eval(f64, f64) -> f64` computing `a * 2.0 + b`.
 const DEFAULT_EVAL_WASM: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // WASM magic + v1
@@ -3074,32 +3150,91 @@ const DEFAULT_EVAL_WASM: &[u8] = &[
     0x0b, // end
 ];
 
-fn param_usize(params: &BTreeMap<String, JsonValue>, key: &str, default: usize) -> usize {
-    params
-        .get(key)
-        .and_then(|v| v.as_usize().ok())
-        .unwrap_or(default)
+fn reject_unknown_params(
+    params: &BTreeMap<String, JsonValue>,
+    allowed: &[&str],
+) -> Result<(), AgentError> {
+    for key in params.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(AgentError::ValidationFailed(format!(
+                "unknown parameter '{key}'"
+            )));
+        }
+    }
+    Ok(())
 }
 
-fn param_f64(params: &BTreeMap<String, JsonValue>, key: &str, default: f64) -> f64 {
-    params
-        .get(key)
-        .and_then(|v| v.as_f64().ok())
-        .unwrap_or(default)
+fn param_usize(
+    params: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: usize,
+) -> Result<usize, AgentError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_usize().map_err(|_| {
+            AgentError::ValidationFailed(format!("parameter '{key}' must be a non-negative integer"))
+        }),
+    }
 }
 
-fn param_bool(params: &BTreeMap<String, JsonValue>, key: &str, default: bool) -> bool {
-    params
-        .get(key)
-        .and_then(|v| v.as_bool().ok())
-        .unwrap_or(default)
+fn param_u64(
+    params: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: u64,
+) -> Result<u64, AgentError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_u64().map_err(|_| {
+            AgentError::ValidationFailed(format!("parameter '{key}' must be a non-negative u64 integer"))
+        }),
+    }
 }
 
-fn param_str<'a>(params: &'a BTreeMap<String, JsonValue>, key: &str, default: &'a str) -> &'a str {
-    params
-        .get(key)
-        .and_then(|v| v.as_str().ok())
-        .unwrap_or(default)
+fn param_f64(
+    params: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: f64,
+) -> Result<f64, AgentError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(v) => {
+            let val = v.as_f64().map_err(|_| {
+                AgentError::ValidationFailed(format!("parameter '{key}' must be a finite number"))
+            })?;
+            if !val.is_finite() {
+                return Err(AgentError::ValidationFailed(format!(
+                    "parameter '{key}' must be finite"
+                )));
+            }
+            Ok(val)
+        }
+    }
+}
+
+fn param_bool(
+    params: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: bool,
+) -> Result<bool, AgentError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_bool().map_err(|_| {
+            AgentError::ValidationFailed(format!("parameter '{key}' must be a boolean"))
+        }),
+    }
+}
+
+fn param_str<'a>(
+    params: &'a BTreeMap<String, JsonValue>,
+    key: &str,
+    default: &'a str,
+) -> Result<&'a str, AgentError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_str().map_err(|_| {
+            AgentError::ValidationFailed(format!("parameter '{key}' must be a string"))
+        }),
+    }
 }
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, AgentError> {

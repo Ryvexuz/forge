@@ -157,6 +157,19 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> isize;
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    }
+
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    fn harden_process_dll_search() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // SAFETY: Restricts default Win32 DLL search paths away from CWD once at startup.
+            unsafe {
+                let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            }
+        });
     }
 
     const WM_KILLFOCUS: u32 = 0x0008;
@@ -348,6 +361,7 @@ mod imp {
             height: usize,
             placement: Placement,
         ) -> Result<Self, String> {
+            harden_process_dll_search();
             if width == 0 || height == 0 || width > i32::MAX as usize || height > i32::MAX as usize
             {
                 return Err(format!("window size {width}x{height} is invalid"));

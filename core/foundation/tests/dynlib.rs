@@ -110,7 +110,31 @@ fn dynlib_missing_invalid_and_corrupt_paths() {
     ));
     assert!(matches!(
         DynLib::open_path(Path::new("./definitely_missing_rel_lib.dll")),
-        Err(DynLibError::MissingFile { .. })
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_path(Path::new("kernel32.dll")),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_path(&tmp.path().join("..").join("missing.dll")),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_in_dir(Path::new("relative_dir"), "foo.dll"),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_in_dir(tmp.path(), "../escape.dll"),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_system_library("untrusted_custom.dll"),
+        Err(DynLibError::InvalidPath { .. })
+    ));
+    assert!(matches!(
+        DynLib::open_system_library("sub/kernel32.dll"),
+        Err(DynLibError::InvalidPath { .. })
     ));
 
     assert!(matches!(
@@ -150,9 +174,13 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
     {
         let (sys32, dll_name) = system_library_dir_and_name();
 
-        // 1. Open bare name via LoadLibraryW fallback.
-        let bare = DynLib::open_path(Path::new(dll_name)).unwrap();
-        assert!(unsafe { !bare.raw_handle().is_null() });
+        // 1. Bare names are refused by open_path, while allow-listed OS libraries use open_system_library.
+        assert!(matches!(
+            DynLib::open_path(Path::new(dll_name)),
+            Err(DynLibError::InvalidPath { .. })
+        ));
+        let sys_lib = DynLib::open_system_library(dll_name).unwrap();
+        assert!(unsafe { !sys_lib.raw_handle().is_null() });
 
         // 2. Open via open_in_dir (LoadLibraryExW with DLL_LOAD_DIR | DEFAULT_DIRS).
         let by_dir = DynLib::open_in_dir(&sys32, dll_name).unwrap();
@@ -200,7 +228,7 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
 
         // 6. `leak()` keeps handle resident for `OnceLock` without double-free.
         static LEAKED: OnceLock<&'static DynLib> = OnceLock::new();
-        let leaked = *LEAKED.get_or_init(|| bare.leak());
+        let leaked = *LEAKED.get_or_init(|| sys_lib.leak());
         let f: unsafe extern "system" fn() -> u32 =
             unsafe { leaked.symbol(c"GetCurrentProcessId") }.unwrap();
         assert_eq!(unsafe { f() }, std::process::id());

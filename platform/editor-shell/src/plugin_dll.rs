@@ -1,4 +1,8 @@
-//! Windows DLL loader (`LoadLibraryW`, `GetProcAddress`, `FreeLibrary`) for `plugin_host`.
+//! Windows DLL loader (`LoadLibraryExW`, `GetProcAddress`, `FreeLibrary`) for `plugin_host`.
+//!
+//! Note: `editor-shell` enforces a zero-dependency structure invariant (`tests/structure.rs`), so
+//! this loader intentionally mirrors `foundation::dynlib::DynLib`'s fail-closed `LoadLibraryExW`
+//! contract without adding external crate dependencies.
 
 use crate::plugin_abi::{
     AbiError, AbiVersion, BsBuf, BsHostV1, BsPluginV1, NegotiatedAbi, BS_ABI_MAJOR, BS_ABI_MINOR,
@@ -6,7 +10,7 @@ use crate::plugin_abi::{
 };
 use core::ffi::c_void;
 use core::fmt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub type SafeSendFn = fn(&[u8]) -> i32;
 pub type SafeLogFn = fn(u32, &str);
@@ -14,6 +18,7 @@ pub type SafeLogFn = fn(u32, &str);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DllError {
     UnsupportedPlatform,
+    InvalidPath(String),
     FileNotFound(String),
     LoadFailed(u32),
     SymbolMissing(&'static str),
@@ -27,8 +32,9 @@ impl fmt::Display for DllError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedPlatform => write!(f, "DLL plugin loading unsupported on this OS"),
+            Self::InvalidPath(p) => write!(f, "invalid plugin DLL path: {p}"),
             Self::FileNotFound(p) => write!(f, "plugin DLL not found: {p}"),
-            Self::LoadFailed(err) => write!(f, "LoadLibraryW failed with Win32 error {err}"),
+            Self::LoadFailed(err) => write!(f, "LoadLibraryExW failed with Win32 error {err}"),
             Self::SymbolMissing(s) => write!(f, "missing required export '{s}'"),
             Self::EntryError(c) => write!(f, "bs_plugin_entry returned error code {c}"),
             Self::Abi(e) => write!(f, "{e}"),
@@ -53,18 +59,95 @@ mod imp {
     use super::*;
     use crate::plugin_abi::negotiate;
     use core::ffi::c_char;
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     type Hmodule = isize;
     type EntryFn = unsafe extern "C" fn(*const BsHostV1, *mut BsPluginV1) -> i32;
 
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> Hmodule;
+        fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut c_void, dwFlags: u32) -> Hmodule;
         fn GetProcAddress(hModule: Hmodule, lpProcName: *const c_char) -> *const c_void;
         fn FreeLibrary(hModule: Hmodule) -> i32;
         fn GetLastError() -> u32;
         fn SetErrorMode(uMode: u32) -> u32;
+    }
+
+    fn strip_windows_verbatim_path(path: &Path) -> PathBuf {
+        let mut wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+            .collect();
+        if wide.len() >= 8
+            && wide[0] == b'\\' as u16
+            && wide[1] == b'\\' as u16
+            && wide[2] == b'?' as u16
+            && wide[3] == b'\\' as u16
+            && (wide[4] == b'U' as u16 || wide[4] == b'u' as u16)
+            && (wide[5] == b'N' as u16 || wide[5] == b'n' as u16)
+            && (wide[6] == b'C' as u16 || wide[6] == b'c' as u16)
+            && wide[7] == b'\\' as u16
+        {
+            let mut unc = vec![b'\\' as u16, b'\\' as u16];
+            unc.extend_from_slice(&wide[8..]);
+            wide = unc;
+        } else if wide.len() >= 6
+            && wide[0] == b'\\' as u16
+            && wide[1] == b'\\' as u16
+            && wide[2] == b'?' as u16
+            && wide[3] == b'\\' as u16
+            && u8::try_from(wide[4]).is_ok_and(|c| c.is_ascii_alphabetic())
+            && wide[5] == b':' as u16
+        {
+            wide.drain(..4);
+        }
+        PathBuf::from(OsString::from_wide(&wide))
+    }
+
+    fn canonicalize_plugin_path(dll_path: &Path) -> Result<PathBuf, DllError> {
+        if dll_path.as_os_str().is_empty() {
+            return Err(DllError::InvalidPath("path must not be empty".to_string()));
+        }
+        if dll_path.as_os_str().encode_wide().any(|u| u == 0) {
+            return Err(DllError::InvalidPath(
+                "path contains interior NUL".to_string(),
+            ));
+        }
+        if !dll_path.is_absolute() {
+            return Err(DllError::InvalidPath(format!(
+                "plugin path must be absolute: {}",
+                dll_path.display()
+            )));
+        }
+        if dll_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(DllError::InvalidPath(format!(
+                "plugin path must be canonical without '..': {}",
+                dll_path.display()
+            )));
+        }
+        let canon = std::fs::canonicalize(dll_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DllError::FileNotFound(dll_path.display().to_string())
+            } else {
+                DllError::InvalidPath(format!("{}: {e}", dll_path.display()))
+            }
+        })?;
+        let clean = strip_windows_verbatim_path(&canon);
+        if !clean.is_file() {
+            return Err(DllError::InvalidPath(format!(
+                "plugin path is not a regular file: {}",
+                clean.display()
+            )));
+        }
+        Ok(clean)
     }
 
     const SEM_FAILCRITICALERRORS: u32 = 0x0001;
@@ -127,9 +210,7 @@ mod imp {
             unsafe {
                 SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
             }
-            if !dll_path.exists() {
-                return Err(DllError::FileNotFound(dll_path.display().to_string()));
-            }
+            let canonical_path = canonicalize_plugin_path(dll_path)?;
             let callbacks = Box::new(HostCallbacks { on_send, on_log });
             let cb_ptr: *mut c_void = (&*callbacks as *const HostCallbacks) as *mut c_void;
             let host = BsHostV1 {
@@ -142,14 +223,15 @@ mod imp {
                 log: Some(trampoline_log),
             };
 
-            let wide: Vec<u16> = dll_path
+            let wide: Vec<u16> = canonical_path
                 .as_os_str()
                 .encode_wide()
                 .chain(core::iter::once(0))
                 .collect();
 
-            // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string.
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 canonical path string and `hFile` is null.
+            let module = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), flags) };
             if module == 0 {
                 // SAFETY: `GetLastError` reads thread-local Win32 error state.
                 let err = unsafe { GetLastError() };
@@ -266,7 +348,7 @@ mod imp {
                 shutdown_fn(self.table.ctx);
             }
             if self.module != 0 {
-                // SAFETY: `self.module` is an active HMODULE acquired from `LoadLibraryW`.
+                // SAFETY: `self.module` is an active HMODULE acquired from `LoadLibraryExW`.
                 unsafe {
                     FreeLibrary(self.module);
                 }
@@ -303,3 +385,39 @@ mod imp {
 }
 
 pub use imp::LoadedPlugin;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn noop_send(_: &[u8]) -> i32 {
+        0
+    }
+    fn noop_log(_: u32, _: &str) {}
+
+    #[test]
+    fn load_rejects_relative_bare_and_traversal_paths() {
+        assert!(matches!(
+            LoadedPlugin::load(Path::new(""), noop_send, noop_log),
+            Err(DllError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            LoadedPlugin::load(Path::new("kernel32.dll"), noop_send, noop_log),
+            Err(DllError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            LoadedPlugin::load(Path::new("./relative_plugin.dll"), noop_send, noop_log),
+            Err(DllError::InvalidPath(_))
+        ));
+        let traversal = std::env::temp_dir().join("..").join("missing_plugin.dll");
+        assert!(matches!(
+            LoadedPlugin::load(&traversal, noop_send, noop_log),
+            Err(DllError::InvalidPath(_))
+        ));
+        let missing = std::env::temp_dir().join("definitely_absent_bs_plugin_12345.dll");
+        assert!(matches!(
+            LoadedPlugin::load(&missing, noop_send, noop_log),
+            Err(DllError::FileNotFound(_))
+        ));
+    }
+}

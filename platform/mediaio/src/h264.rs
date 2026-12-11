@@ -1,5 +1,5 @@
-//! H.264 Annex B elementary stream encode/decode via `ffmpeg` (`libx264` + multi-threaded `h264`)
-//! paired with a pure-Rust Annex B / SPS parser so `DecodeLimits` are enforced BEFORE
+//! H.264 Annex B elementary stream encode/decode via staged LGPL `ffmpeg` (`libopenh264` +
+//! `h264`) paired with a pure-Rust Annex B / SPS parser so `DecodeLimits` are enforced BEFORE
 //! spawning `ffmpeg` or allocating video frame buffers.
 
 use std::fmt;
@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+
+use foundation::native::{NativeError, NativeLib, NativeLocator};
 
 use crate::limits::DecodeLimits;
 use crate::video::VideoFrame;
@@ -39,63 +41,119 @@ impl fmt::Display for H264Error {
 
 impl std::error::Error for H264Error {}
 
-fn is_executable_ok(prog: &Path) -> bool {
-    Command::new(prog)
+#[cfg(windows)]
+const FFMPEG_EXE_NAME: &str = "ffmpeg.exe";
+#[cfg(not(windows))]
+const FFMPEG_EXE_NAME: &str = "ffmpeg";
+
+static CACHED_FFMPEG: OnceLock<PathBuf> = OnceLock::new();
+
+fn resolve_ffmpeg_root_dir() -> Result<PathBuf, H264Error> {
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let p = Path::new(manifest_dir);
+        if p.is_dir() {
+            match NativeLocator::discover(p) {
+                Ok(loc) => {
+                    return loc
+                        .resolve(NativeLib::Ffmpeg)
+                        .map_err(|e| H264Error::MissingLibrary(e.to_string()));
+                }
+                Err(NativeError::ConfigNotFound { .. }) => {}
+                Err(other) => return Err(H264Error::MissingLibrary(other.to_string())),
+            }
+        }
+    }
+
+    let cwd = std::env::current_dir().map_err(|e| H264Error::MissingLibrary(e.to_string()))?;
+    match NativeLocator::discover(&cwd) {
+        Ok(loc) => loc
+            .resolve(NativeLib::Ffmpeg)
+            .map_err(|e| H264Error::MissingLibrary(e.to_string())),
+        Err(NativeError::ConfigNotFound { .. }) => {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(parent) = exe.parent()
+            {
+                let loc = NativeLocator::discover(parent)
+                    .map_err(|e| H264Error::MissingLibrary(e.to_string()))?;
+                return loc
+                    .resolve(NativeLib::Ffmpeg)
+                    .map_err(|e| H264Error::MissingLibrary(e.to_string()));
+            }
+            Err(H264Error::MissingLibrary(
+                "could not discover broadsword.toml for NativeLib::Ffmpeg".into(),
+            ))
+        }
+        Err(other) => Err(H264Error::MissingLibrary(other.to_string())),
+    }
+}
+
+/// Validates raw `ffmpeg -version` stdout text for pinned 9.1 / n9.1 version and zero-GPL policy.
+pub fn validate_ffmpeg_version_output(stdout: &str) -> Result<String, H264Error> {
+    let first_line = stdout.lines().next().unwrap_or("").trim();
+    let raw_version = first_line
+        .split_whitespace()
+        .nth(2)
+        .unwrap_or("unknown");
+    let normalized = raw_version.strip_prefix('n').unwrap_or(raw_version);
+    if !normalized.starts_with(EXPECTED_MAJOR_MINOR) {
+        return Err(H264Error::MissingLibrary(format!(
+            "ffmpeg version '{raw_version}' does not match pinned {EXPECTED_MAJOR_MINOR} / n{EXPECTED_MAJOR_MINOR}"
+        )));
+    }
+    if stdout.contains("--enable-gpl") || stdout.contains("--enable-nonfree") {
+        return Err(H264Error::MissingLibrary(
+            "refusing ffmpeg binary built with --enable-gpl or --enable-nonfree".into(),
+        ));
+    }
+    Ok(normalized.to_string())
+}
+
+/// Validates `<root>/bin/ffmpeg(.exe)` without consulting PATH or OS package managers.
+pub fn resolve_ffmpeg_in_root(root_dir: &Path) -> Result<PathBuf, H264Error> {
+    let candidate = root_dir.join("bin").join(FFMPEG_EXE_NAME);
+    if !candidate.is_file() {
+        return Err(H264Error::MissingLibrary(format!(
+            "staged ffmpeg binary not found at {}",
+            candidate.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+        H264Error::MissingLibrary(format!(
+            "failed to canonicalize {}: {e}",
+            candidate.display()
+        ))
+    })?;
+    if !canonical.is_file() {
+        return Err(H264Error::MissingLibrary(format!(
+            "staged ffmpeg path is not a regular file: {}",
+            canonical.display()
+        )));
+    }
+    let out = Command::new(&canonical)
         .arg("-version")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
-        .is_ok_and(|o| o.status.success())
+        .map_err(|e| H264Error::MissingLibrary(format!("failed to invoke ffmpeg: {e}")))?;
+    if !out.status.success() {
+        return Err(H264Error::MissingLibrary(
+            "staged ffmpeg -version exited non-zero".into(),
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let _ = validate_ffmpeg_version_output(&stdout)?;
+    Ok(canonical)
 }
 
-static CACHED_FFMPEG: OnceLock<PathBuf> = OnceLock::new();
-
-/// Discovers the configured `ffmpeg` binary (`BROADSWORD_FFMPEG`, `PATH`, or standard Windows WinGet install).
+/// Discovers the manifest-pinned `ffmpeg` binary strictly via `foundation::native::NativeLocator`.
 pub fn resolve_ffmpeg() -> Result<PathBuf, H264Error> {
-    if let Some(env_path) = std::env::var_os("BROADSWORD_FFMPEG") {
-        let p = PathBuf::from(env_path);
-        if is_executable_ok(&p) {
-            return Ok(p);
-        }
-        return Err(H264Error::MissingLibrary(format!(
-            "BROADSWORD_FFMPEG points to unusable binary: {}",
-            p.display()
-        )));
-    }
     if let Some(cached) = CACHED_FFMPEG.get() {
         return Ok(cached.clone());
     }
-    let direct = PathBuf::from("ffmpeg");
-    if is_executable_ok(&direct) {
-        let _ = CACHED_FFMPEG.set(direct.clone());
-        return Ok(direct);
-    }
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let packages = PathBuf::from(local)
-            .join("Microsoft")
-            .join("WinGet")
-            .join("Packages");
-        if let Ok(entries) = std::fs::read_dir(packages) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_string_lossy().starts_with("Gyan.FFmpeg")
-                    && let Ok(sub) = std::fs::read_dir(entry.path())
-                {
-                    for child in sub.flatten() {
-                        let cand = child.path().join("bin").join("ffmpeg.exe");
-                        if is_executable_ok(&cand) {
-                            let _ = CACHED_FFMPEG.set(cand.clone());
-                            return Ok(cand);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Err(H264Error::MissingLibrary(
-        "ffmpeg not found on PATH or standard install location".into(),
-    ))
+    let root = resolve_ffmpeg_root_dir()?;
+    let verified = resolve_ffmpeg_in_root(&root)?;
+    let _ = CACHED_FFMPEG.set(verified.clone());
+    Ok(verified)
 }
 
 /// Returns `(library_name, version_string)` reported by `ffmpeg -version`.
@@ -111,13 +169,7 @@ pub fn library_info() -> Result<(String, String), H264Error> {
         return Err(H264Error::MissingLibrary("ffmpeg -version exited non-zero".into()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let first_line = text.lines().next().unwrap_or("").trim();
-    // Example: "ffmpeg version 9.1-full_build-www.gyan.dev Copyright ..."
-    let version = first_line
-        .split_whitespace()
-        .nth(2)
-        .unwrap_or("unknown")
-        .to_string();
+    let version = validate_ffmpeg_version_output(&text)?;
     Ok((EXPECTED_LIBRARY_NAME.to_string(), version))
 }
 
@@ -345,7 +397,7 @@ pub fn parse_annexb_dimensions(annexb: &[u8]) -> Result<(u32, u32), H264Error> {
     Ok((w, h))
 }
 
-/// Encodes `frames` (planar YUV 4:2:0) into an Annex B H.264 elementary stream via `ffmpeg` (`libx264`).
+/// Encodes `frames` (planar YUV 4:2:0) into an Annex B H.264 elementary stream via staged LGPL `ffmpeg` (`libopenh264`).
 pub fn encode_h264_annexb(
     frames: &[VideoFrame],
     bitrate_kbps: u32,
@@ -388,11 +440,9 @@ pub fn encode_h264_annexb(
             "-i",
             "pipe:0",
             "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
+            "libopenh264",
+            "-rc_mode",
+            "bitrate",
             "-g",
             "30",
             "-b:v",

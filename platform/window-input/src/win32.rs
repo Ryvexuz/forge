@@ -91,10 +91,23 @@ mod imp {
         pt: Point,
     }
 
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> Hinstance;
         fn GetLastError() -> u32;
+        fn SetDefaultDllDirectories(directoryFlags: u32) -> i32;
+    }
+
+    fn harden_process_dll_search() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            // SAFETY: Restricts default Win32 DLL search paths away from CWD once at startup.
+            unsafe {
+                let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            }
+        });
     }
 
     #[link(name = "user32")]
@@ -285,6 +298,7 @@ mod imp {
 
     impl WindowHost {
         pub fn new() -> Result<Self, WindowError> {
+            harden_process_dll_search();
             let hinstance = unsafe { GetModuleHandleW(core::ptr::null()) };
             let class_str = format!("BroadswordWindowClass_{}", std::process::id());
             let class_name = to_wide(&class_str);

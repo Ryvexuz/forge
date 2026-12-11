@@ -1,6 +1,6 @@
 use mediaio::h264::{
     EXPECTED_LIBRARY_NAME, EXPECTED_MAJOR_MINOR, H264Error, decode_h264_annexb, encode_h264_annexb,
-    library_info,
+    library_info, resolve_ffmpeg_in_root, validate_ffmpeg_version_output,
 };
 use mediaio::image::mse_and_psnr_u8;
 use mediaio::limits::DecodeLimits;
@@ -116,4 +116,40 @@ fn h264_rejects_bad_input_without_crash() {
             }
         }
     }
+}
+
+#[test]
+fn h264_rejects_missing_gpl_and_unpinned_ffmpeg_binaries() {
+    let missing_root = std::env::temp_dir().join("broadsword_nonexistent_ffmpeg_root_m1b");
+    assert!(matches!(
+        resolve_ffmpeg_in_root(&missing_root),
+        Err(H264Error::MissingLibrary(_))
+    ));
+
+    let gpl_out = "ffmpeg version n9.1-15 Copyright\nconfiguration: --enable-shared --enable-gpl\n";
+    assert!(matches!(
+        validate_ffmpeg_version_output(gpl_out),
+        Err(H264Error::MissingLibrary(_))
+    ));
+
+    let nonfree_out =
+        "ffmpeg version 9.1 Copyright\nconfiguration: --enable-shared --enable-nonfree\n";
+    assert!(matches!(
+        validate_ffmpeg_version_output(nonfree_out),
+        Err(H264Error::MissingLibrary(_))
+    ));
+
+    let wrong_ver =
+        "ffmpeg version 7.1.6-0ubuntu0.24.04.1 Copyright\nconfiguration: --enable-shared\n";
+    assert!(matches!(
+        validate_ffmpeg_version_output(wrong_ver),
+        Err(H264Error::MissingLibrary(_))
+    ));
+
+    let ok_lgpl =
+        "ffmpeg version n9.1-15-gf808c539ae Copyright\nconfiguration: --enable-version3 --enable-libopenh264 --disable-libx264\n";
+    assert_eq!(
+        validate_ffmpeg_version_output(ok_lgpl).unwrap(),
+        "9.1-15-gf808c539ae"
+    );
 }

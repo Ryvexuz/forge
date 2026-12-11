@@ -621,6 +621,12 @@ impl PixarNativeUsdBackend {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 let p = PathBuf::from(trimmed);
+                if !p.is_absolute() {
+                    return Err(UsdBackendError::NotProvisioned(format!(
+                        "{ENV_USD_BRIDGE_DLL} must be an absolute path: {}",
+                        p.display()
+                    )));
+                }
                 if p.is_file() {
                     return Ok(p);
                 }

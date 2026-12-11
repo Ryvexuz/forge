@@ -893,13 +893,8 @@ fn cstr_ptr_to_string(ptr: *const c_char) -> String {
 }
 
 impl OidnDenoiser {
-    /// Discovers OIDN via `BROADSWORD_OIDN_DIR` environment override or `broadsword.toml` key `native_oidn_dir`.
+    /// Discovers OIDN strictly via `broadsword.toml` / manifest (`NativeLocator::resolve(NativeLib::Oidn)`).
     pub fn discover(config: OidnConfig) -> Result<Self, DenoiseError> {
-        if let Ok(env_dir) = std::env::var(NativeLib::Oidn.env_var())
-            && !env_dir.trim().is_empty()
-        {
-            return Self::load_from_dir(Path::new(&env_dir), config);
-        }
         let start = option_env!("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
@@ -1588,18 +1583,12 @@ impl DenoiserSelector {
     /// Probes optional `NativeLib::Oidn` directory without failing if OIDN is not staged offline.
     #[must_use]
     pub fn probe_runtime() -> Self {
-        let dir = if let Ok(env_dir) = std::env::var(NativeLib::Oidn.env_var())
-            && !env_dir.trim().is_empty()
-        {
-            Some(PathBuf::from(env_dir))
-        } else {
-            let start = option_env!("CARGO_MANIFEST_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            NativeLocator::discover(&start)
-                .ok()
-                .and_then(|loc| loc.resolve(NativeLib::Oidn).ok())
-        };
+        let start = option_env!("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let dir = NativeLocator::discover(&start)
+            .ok()
+            .and_then(|loc| loc.resolve(NativeLib::Oidn).ok());
         match dir {
             Some(d) => Self::probe_dir(&d),
             None => Self::new(DenoiserCapabilities::default()),

@@ -3,6 +3,7 @@
 use crate::block::Block;
 use crate::processor::DspError;
 use core::ffi::{c_char, c_void};
+use foundation::dynlib::DynLib;
 use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
 use std::path::{Path, PathBuf};
 
@@ -109,9 +110,9 @@ pub struct ClapPluginEntry {
     pub get_factory: Option<unsafe extern "C" fn(factory_id: *const c_char) -> *const c_void>,
 }
 
-// SAFETY: `ClapPluginEntry` only holds immutable metadata and C function pointers; `test_gain`
-// exports it as a `pub static` symbol.
-unsafe impl Sync for ClapPluginEntry {}
+// `ClapPluginEntry` only contains `ClapVersion` and `Option<unsafe extern "C" fn(...)>`,
+// so it is automatically `Send + Sync`. Host callers must still keep the owning `DynLib`
+// alive across any call into its function pointers.
 
 #[repr(C)]
 pub struct ClapPluginDescriptor {
@@ -127,7 +128,12 @@ pub struct ClapPluginDescriptor {
     pub features: *const *const c_char,
 }
 
-// SAFETY: Static plugin descriptor strings and arrays are immutable process-lifetime C literals.
+// SAFETY: When constructed in a plugin crate as a `static` (`examples/test_gain.rs`), all
+// string/feature pointers point to immutable `'static` C-string literals. On the host side,
+// `*const ClapPluginDescriptor` pointers returned by a plugin DLL are ONLY valid while the
+// owning `DynLib` handle (`LoadedLibrary`) remains loaded; `ClapPluginInstance` immediately
+// copies all descriptor strings into owned `PluginIdentity` fields before returning and pins
+// `LoadedLibrary` until after plugin destruction.
 unsafe impl Sync for ClapPluginDescriptor {}
 
 #[repr(C)]
@@ -192,8 +198,7 @@ pub struct ClapPluginFactory {
     >,
 }
 
-// SAFETY: Factory vtables contain only stateless C ABI function pointers.
-unsafe impl Sync for ClapPluginFactory {}
+// `ClapPluginFactory` contains only `Option<unsafe extern "C" fn(...)>` pointers (`Sync`).
 
 #[repr(C)]
 pub struct ClapAudioPortInfo {
@@ -218,8 +223,7 @@ pub struct ClapPluginAudioPorts {
     >,
 }
 
-// SAFETY: Extension vtables contain only stateless C ABI function pointers.
-unsafe impl Sync for ClapPluginAudioPorts {}
+// `ClapPluginAudioPorts` contains only `Option<unsafe extern "C" fn(...)>` pointers (`Sync`).
 
 #[repr(C)]
 pub struct ClapHostAudioPorts {
@@ -228,8 +232,7 @@ pub struct ClapHostAudioPorts {
     pub rescan: Option<unsafe extern "C" fn(host: *const ClapHost, flags: u32)>,
 }
 
-// SAFETY: Host extension vtables contain only stateless C ABI function pointers.
-unsafe impl Sync for ClapHostAudioPorts {}
+// `ClapHostAudioPorts` contains only `Option<unsafe extern "C" fn(...)>` pointers (`Sync`).
 
 #[repr(C)]
 pub struct ClapParamInfo {
@@ -286,8 +289,7 @@ pub struct ClapPluginParams {
     >,
 }
 
-// SAFETY: Extension vtables contain only stateless C ABI function pointers.
-unsafe impl Sync for ClapPluginParams {}
+// `ClapPluginParams` contains only `Option<unsafe extern "C" fn(...)>` pointers (`Sync`).
 
 #[repr(C)]
 pub struct ClapHostParams {
@@ -296,8 +298,7 @@ pub struct ClapHostParams {
     pub request_flush: Option<unsafe extern "C" fn(host: *const ClapHost)>,
 }
 
-// SAFETY: Host extension vtables contain only stateless C ABI function pointers.
-unsafe impl Sync for ClapHostParams {}
+// `ClapHostParams` contains only `Option<unsafe extern "C" fn(...)>` pointers (`Sync`).
 
 #[repr(C)]
 pub struct ClapIStream {
@@ -325,16 +326,14 @@ pub struct ClapPluginState {
     >,
 }
 
-// SAFETY: Extension vtables contain only stateless C ABI function pointers.
-unsafe impl Sync for ClapPluginState {}
+// `ClapPluginState` contains only `Option<unsafe extern "C" fn(...)>` pointers (`Sync`).
 
 #[repr(C)]
 pub struct ClapHostState {
     pub mark_dirty: Option<unsafe extern "C" fn(host: *const ClapHost)>,
 }
 
-// SAFETY: Host extension vtables contain only stateless C ABI function pointers.
-unsafe impl Sync for ClapHostState {}
+// `ClapHostState` contains only `Option<unsafe extern "C" fn(...)>` pointers (`Sync`).
 
 #[repr(C)]
 pub struct ClapAudioBuffer {
@@ -570,7 +569,11 @@ pub fn resolve_clap_include_dir() -> Result<PathBuf, DspError> {
 
 fn resolve_target_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
+        let p = PathBuf::from(dir);
+        return std::fs::canonicalize(&p)
+            .ok()
+            .or_else(|| std::path::absolute(&p).ok())
+            .or(Some(p));
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1) {
@@ -637,98 +640,68 @@ mod imp {
     use core::mem::size_of;
     use std::collections::HashMap;
     use std::ffi::CString;
-    use std::os::windows::ffi::OsStrExt;
     use std::sync::{Mutex, OnceLock};
 
-    type Hmodule = isize;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> Hmodule;
-        fn GetProcAddress(hModule: Hmodule, lpProcName: *const u8) -> *const c_void;
-        fn FreeLibrary(hModule: Hmodule) -> i32;
-        fn GetLastError() -> u32;
-    }
-
     struct LoadedLibrary {
+        _lib: DynLib,
         ref_count: usize,
         entry: *const ClapPluginEntry,
     }
 
-    // SAFETY: Access to `LoadedLibrary` is serialized by `LIBRARY_REGISTRY` mutex and `entry`
-    // points to static read-only `clap_entry` inside the loaded DLL until `FreeLibrary`.
+    // SAFETY: Access to `LoadedLibrary` is serialized by `LIBRARY_REGISTRY` mutex; `DynLib` owns
+    // the OS module handle and `entry` points to its exported `clap_entry` symbol while `lib`
+    // remains alive inside `LIBRARY_REGISTRY`.
     unsafe impl Send for LoadedLibrary {}
 
-    fn registry() -> &'static Mutex<HashMap<Hmodule, LoadedLibrary>> {
-        static REGISTRY: OnceLock<Mutex<HashMap<Hmodule, LoadedLibrary>>> = OnceLock::new();
+    fn registry() -> &'static Mutex<HashMap<usize, LoadedLibrary>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<usize, LoadedLibrary>>> = OnceLock::new();
         REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn acquire_library(path: &Path) -> Result<(Hmodule, *const ClapPluginEntry), DspError> {
-        if !path.is_file() {
-            return Err(DspError::PluginError(format!(
-                "missing plugin: {}",
-                path.display()
-            )));
-        }
+    fn acquire_library(path: &Path) -> Result<(usize, *const ClapPluginEntry), DspError> {
         let path_str = path.to_str().ok_or_else(|| {
             DspError::PluginError(format!("non-UTF-8 plugin path: {}", path.display()))
         })?;
         let c_path = CString::new(path_str).map_err(|_| {
             DspError::PluginError(format!("interior NUL in plugin path: {}", path.display()))
         })?;
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(core::iter::once(0))
-            .collect();
 
         let mut map = registry()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // SAFETY: `wide` is NUL-terminated UTF-16 pointing to an existing file verified above.
-        let hmodule = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if hmodule == 0 {
-            // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
-            let err = unsafe { GetLastError() };
-            return Err(DspError::PluginError(format!(
-                "LoadLibraryW failed for {} (error {err})",
-                path.display()
-            )));
-        }
+        // `DynLib::open_path` enforces an explicit absolute, canonicalized regular file path and
+        // loads via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`.
+        let lib = DynLib::open_path(path).map_err(|e| {
+            DspError::PluginError(format!("failed to load CLAP plugin {}: {e}", path.display()))
+        })?;
+        // SAFETY: `lib` is live and owns an active OS module handle.
+        let module_key = unsafe { lib.raw_handle() } as usize;
 
-        if let Some(existing) = map.get_mut(&hmodule) {
+        if let Some(existing) = map.get_mut(&module_key) {
             existing.ref_count += 1;
             let entry = existing.entry;
-            // Keep OS refcount at 1 so `release_library` frees on `ref_count == 0`.
-            // SAFETY: `hmodule` was just returned by `LoadLibraryW` with refcount >= 2.
-            unsafe {
-                FreeLibrary(hmodule);
-            }
-            return Ok((hmodule, entry));
+            // Drop `lib` so OS refcount stays at 1 owned by `existing.lib` until `ref_count == 0`.
+            drop(lib);
+            return Ok((module_key, entry));
         }
 
-        // SAFETY: `hmodule` is a valid loaded DLL handle and `c"clap_entry"` is NUL-terminated.
-        let sym = unsafe { GetProcAddress(hmodule, c"clap_entry".as_ptr().cast()) };
-        if sym.is_null() {
-            // SAFETY: `hmodule` is valid and has no remaining instances.
-            unsafe {
-                FreeLibrary(hmodule);
-            }
+        // SAFETY: `clap_entry` is an exported `ClapPluginEntry` static data symbol in the CLAP DLL.
+        let entry_ptr: *const ClapPluginEntry = unsafe { lib.symbol(c"clap_entry") }.map_err(|e| {
+            DspError::PluginError(format!(
+                "missing 'clap_entry' export in {}: {e}",
+                path.display()
+            ))
+        })?;
+        if entry_ptr.is_null() {
             return Err(DspError::PluginError(format!(
-                "missing 'clap_entry' export in {}",
+                "null 'clap_entry' export in {}",
                 path.display()
             )));
         }
-        let entry_ptr = sym.cast::<ClapPluginEntry>();
-        // SAFETY: `clap_entry` is an exported `ClapPluginEntry` static in the loaded DLL.
+        // SAFETY: `clap_entry` is a valid exported `ClapPluginEntry` static owned by `lib`.
         let entry_ref = unsafe { &*entry_ptr };
         if !clap_version_is_compatible(entry_ref.clap_version) {
-            // SAFETY: `hmodule` is valid and `entry.init` was not called.
-            unsafe {
-                FreeLibrary(hmodule);
-            }
             return Err(DspError::PluginError(format!(
                 "unsupported CLAP version {}.{}.{} in {}",
                 entry_ref.clap_version.major,
@@ -742,10 +715,6 @@ mod imp {
             // SAFETY: `entry_ref` passed version check and `c_path` is valid NUL-terminated UTF-8.
             let ok = unsafe { init_fn(c_path.as_ptr()) };
             if !ok {
-                // SAFETY: `hmodule` is valid; `init` failed so `deinit` must not be called.
-                unsafe {
-                    FreeLibrary(hmodule);
-                }
                 return Err(DspError::PluginError(format!(
                     "clap_entry.init returned false for {}",
                     path.display()
@@ -754,40 +723,48 @@ mod imp {
         }
 
         map.insert(
-            hmodule,
+            module_key,
             LoadedLibrary {
+                _lib: lib,
                 ref_count: 1,
                 entry: entry_ptr,
             },
         );
-        Ok((hmodule, entry_ptr))
+        Ok((module_key, entry_ptr))
     }
 
-    fn release_library(hmodule: Hmodule) {
+    fn release_library(module_key: usize) {
         let mut map = registry()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(state) = map.get_mut(&hmodule) else {
+        let Some(state) = map.get_mut(&module_key) else {
             return;
         };
         state.ref_count = state.ref_count.saturating_sub(1);
         if state.ref_count == 0 {
-            let entry = state.entry;
-            map.remove(&hmodule);
-            if !entry.is_null() {
-                // SAFETY: `entry` remains valid while `hmodule` is still loaded and no instances remain.
-                let entry_ref = unsafe { &*entry };
-                if let Some(deinit_fn) = entry_ref.deinit {
-                    // SAFETY: Refcount is zero under global registry mutex; safe to deinit before FreeLibrary.
-                    unsafe {
-                        deinit_fn();
+            let loaded = map.remove(&module_key);
+            if let Some(loaded) = loaded {
+                if !loaded.entry.is_null() {
+                    // SAFETY: `entry` remains valid while `loaded.lib` is still loaded and no instances remain.
+                    let entry_ref = unsafe { &*loaded.entry };
+                    if let Some(deinit_fn) = entry_ref.deinit {
+                        // SAFETY: Refcount is zero under global registry mutex; safe to deinit before `loaded.lib` drops.
+                        unsafe {
+                            deinit_fn();
+                        }
                     }
                 }
+                // `loaded.lib` (`DynLib`) drops here, calling `FreeLibrary`.
+                drop(loaded);
             }
-            // SAFETY: `hmodule` is valid and all plugin instances from it are destroyed.
-            unsafe {
-                FreeLibrary(hmodule);
-            }
+        }
+    }
+
+    struct LibraryGuard(usize);
+
+    impl Drop for LibraryGuard {
+        fn drop(&mut self) {
+            release_library(self.0);
         }
     }
 
@@ -1322,7 +1299,6 @@ mod imp {
 
     /// Loaded and managed CLAP plugin instance on Windows.
     pub struct ClapPluginInstance {
-        hmodule: Hmodule,
         plugin: *const ClapPlugin,
         _host: Box<ClapHost>,
         identity: PluginIdentity,
@@ -1339,21 +1315,20 @@ mod imp {
         steady_time: i64,
         in_port_buffers: Vec<PortBuffers>,
         out_port_buffers: Vec<PortBuffers>,
+        // Dropped last so `plugin.destroy` and `_host` finish before releasing the DLL handle.
+        _library: LibraryGuard,
     }
 
     impl ClapPluginInstance {
         /// Loads a CLAP plugin DLL/bundle from `path`, initializes it, and queries identity, ports, and params.
         pub fn load(path: &Path) -> Result<Self, DspError> {
-            let (hmodule, entry_ptr) = acquire_library(path)?;
-            let res = Self::init_from_entry(hmodule, entry_ptr, path);
-            if res.is_err() {
-                release_library(hmodule);
-            }
-            res
+            let (module_key, entry_ptr) = acquire_library(path)?;
+            let library = LibraryGuard(module_key);
+            Self::init_from_entry(library, entry_ptr, path)
         }
 
         fn init_from_entry(
-            hmodule: Hmodule,
+            library: LibraryGuard,
             entry_ptr: *const ClapPluginEntry,
             path: &Path,
         ) -> Result<Self, DspError> {
@@ -1460,7 +1435,6 @@ mod imp {
             let (params, param_cookies) = Self::query_params(plugin_ptr);
 
             Ok(Self {
-                hmodule,
                 plugin: plugin_ptr,
                 _host: host,
                 identity,
@@ -1477,6 +1451,7 @@ mod imp {
                 steady_time: 0,
                 in_port_buffers: Vec::new(),
                 out_port_buffers: Vec::new(),
+                _library: library,
             })
         }
 
@@ -2130,8 +2105,7 @@ mod imp {
                 }
                 self.plugin = core::ptr::null();
             }
-            // `_host` drops after this method finishes, then library refcount is released.
-            release_library(self.hmodule);
+            // `_host` drops next, followed by `_library` (`LibraryGuard`), which releases the `DynLib` refcount.
         }
     }
 }

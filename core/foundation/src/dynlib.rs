@@ -73,10 +73,10 @@ unsafe impl Sync for DynLib {}
 impl DynLib {
     /// Open a dynamic library from `path`.
     ///
-    /// When `path` includes a directory component (or is absolute), this verifies that a regular
-    /// file exists before invoking the OS loader and normalizes any Windows `\\?\` verbatim
-    /// prefix. Bare system library names (e.g. `kernel32.dll`, `libc.so.6`) are passed directly
-    /// to the OS search path.
+    /// Open a dynamic library from an explicit, absolute, canonicalized regular file path.
+    ///
+    /// Relative paths, bare library filenames, and `..` traversal segments are refused fail-closed;
+    /// use [`DynLib::open_system_library`] for allow-listed OS system libraries.
     pub fn open_path(path: &Path) -> Result<Self, DynLibError> {
         if path.as_os_str().is_empty() {
             return Err(DynLibError::InvalidPath {
@@ -84,27 +84,21 @@ impl DynLib {
                 detail: "path must not be empty".to_string(),
             });
         }
+        validate_no_nul(path)?;
+        if !path.is_absolute() {
+            return Err(DynLibError::InvalidPath {
+                path: path.to_path_buf(),
+                detail: "library path must be absolute; use DynLib::open_system_library for allow-listed OS libraries".to_string(),
+            });
+        }
+        if has_parent_dir(path) {
+            return Err(DynLibError::InvalidPath {
+                path: path.to_path_buf(),
+                detail: "library path must be canonical without '..' segments".to_string(),
+            });
+        }
 
-        let has_dir_component =
-            path.is_absolute() || path.parent().is_some_and(|p| !p.as_os_str().is_empty());
-
-        let prepared = if has_dir_component {
-            let normalized = normalize_library_path(path)?;
-            if !normalized.exists() {
-                return Err(DynLibError::MissingFile { path: normalized });
-            }
-            if !normalized.is_file() {
-                return Err(DynLibError::InvalidPath {
-                    path: normalized,
-                    detail: "path is not a regular file".to_string(),
-                });
-            }
-            normalized
-        } else {
-            validate_no_nul(path)?;
-            path.to_path_buf()
-        };
-
+        let prepared = canonicalize_regular_file(path)?;
         let handle = platform::open(&prepared)?;
         Ok(Self {
             handle,
@@ -114,14 +108,28 @@ impl DynLib {
 
     /// Open a dynamic library located at `dir.join(filename)`.
     ///
-    /// Validates `dir` and `filename`, normalizes Windows `\\?\` extended prefixes, verifies the
-    /// resolved file exists before calling the OS loader, and on Windows searches `dir` for
-    /// transitive DLL dependencies via `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`.
+    /// Validates that `dir` is an explicit absolute canonical path and `filename` is a single
+    /// relative filename without path separators or `..`, canonicalizes the resolved file, and on
+    /// Windows searches `dir` for transitive DLL dependencies via
+    /// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`.
     pub fn open_in_dir(dir: &Path, filename: &str) -> Result<Self, DynLibError> {
         if dir.as_os_str().is_empty() {
             return Err(DynLibError::InvalidPath {
                 path: dir.to_path_buf(),
                 detail: "directory must not be empty".to_string(),
+            });
+        }
+        validate_no_nul(dir)?;
+        if !dir.is_absolute() {
+            return Err(DynLibError::InvalidPath {
+                path: dir.to_path_buf(),
+                detail: "directory must be absolute".to_string(),
+            });
+        }
+        if has_parent_dir(dir) {
+            return Err(DynLibError::InvalidPath {
+                path: dir.to_path_buf(),
+                detail: "directory must be canonical without '..' segments".to_string(),
             });
         }
         if filename.is_empty() || filename.contains('\0') {
@@ -130,29 +138,50 @@ impl DynLib {
                 detail: "filename must be non-empty and must not contain NUL bytes".to_string(),
             });
         }
-        if Path::new(filename).is_absolute() {
+        if !is_single_normal_filename(filename) {
             return Err(DynLibError::InvalidPath {
-                path: PathBuf::from(filename),
-                detail: "filename must be relative to directory".to_string(),
+                path: dir.join(filename),
+                detail: "filename must be a single relative file name without path separators or '..'".to_string(),
             });
         }
 
-        let clean_dir = normalize_library_path(dir)?;
-        let candidate = normalize_library_path(&clean_dir.join(filename))?;
-        if !candidate.exists() {
-            return Err(DynLibError::MissingFile { path: candidate });
-        }
-        if !candidate.is_file() {
-            return Err(DynLibError::InvalidPath {
-                path: candidate,
-                detail: "target is not a regular file".to_string(),
-            });
-        }
-
+        let clean_dir = canonicalize_existing_dir(dir, filename)?;
+        let candidate = canonicalize_regular_file(&clean_dir.join(filename))?;
         let handle = platform::open(&candidate)?;
         Ok(Self {
             handle,
             path: candidate,
+        })
+    }
+
+    /// Open an allow-listed OS system library exclusively from the system directory.
+    ///
+    /// On Windows, resolves via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
+    /// Bare names outside the allow-list are refused fail-closed.
+    pub fn open_system_library(name: &str) -> Result<Self, DynLibError> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(DynLibError::InvalidPath {
+                path: PathBuf::from(name),
+                detail: "system library name must be non-empty and must not contain NUL bytes".to_string(),
+            });
+        }
+        if !is_single_normal_filename(name) {
+            return Err(DynLibError::InvalidPath {
+                path: PathBuf::from(name),
+                detail: "system library name must be a bare filename without path separators".to_string(),
+            });
+        }
+        if !is_allowlisted_system_library(name) {
+            return Err(DynLibError::InvalidPath {
+                path: PathBuf::from(name),
+                detail: format!("system library '{name}' is not in the OS system library allow-list"),
+            });
+        }
+
+        let handle = platform::open_system(name)?;
+        Ok(Self {
+            handle,
+            path: PathBuf::from(name),
         })
     }
 
@@ -285,19 +314,101 @@ fn validate_no_nul(path: &Path) -> Result<(), DynLibError> {
     Ok(())
 }
 
-fn normalize_library_path(path: &Path) -> Result<PathBuf, DynLibError> {
-    validate_no_nul(path)?;
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+}
 
-    let abs = if path.is_relative() {
-        std::path::absolute(path).map_err(|e| DynLibError::InvalidPath {
-            path: path.to_path_buf(),
-            detail: format!("failed to resolve absolute path: {e}"),
-        })?
-    } else {
-        path.to_path_buf()
-    };
+fn is_single_normal_filename(name: &str) -> bool {
+    if name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+}
 
-    Ok(strip_windows_verbatim_path(&abs))
+fn is_allowlisted_system_library(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        const ALLOWED_WINDOWS_SYSTEM_DLLS: &[&str] = &[
+            "kernel32.dll",
+            "user32.dll",
+            "gdi32.dll",
+            "advapi32.dll",
+            "ntdll.dll",
+            "shell32.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "winmm.dll",
+            "psapi.dll",
+            "ws2_32.dll",
+            "bcrypt.dll",
+            "secur32.dll",
+        ];
+        ALLOWED_WINDOWS_SYSTEM_DLLS
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+    }
+    #[cfg(unix)]
+    {
+        const ALLOWED_UNIX_SYSTEM_LIBS: &[&str] = &[
+            "libc.so.6",
+            "libc.so",
+            "libdl.so.2",
+            "libm.so.6",
+            "libpthread.so.0",
+            "libSystem.B.dylib",
+        ];
+        ALLOWED_UNIX_SYSTEM_LIBS.contains(&name)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+fn canonicalize_existing_dir(dir: &Path, filename: &str) -> Result<PathBuf, DynLibError> {
+    let canon = std::fs::canonicalize(dir).map_err(|e| {
+        let joined = strip_windows_verbatim_path(&dir.join(filename));
+        if e.kind() == std::io::ErrorKind::NotFound {
+            DynLibError::MissingFile { path: joined }
+        } else {
+            DynLibError::InvalidPath {
+                path: dir.to_path_buf(),
+                detail: format!("failed to canonicalize directory: {e}"),
+            }
+        }
+    })?;
+    if !canon.is_dir() {
+        return Err(DynLibError::InvalidPath {
+            path: strip_windows_verbatim_path(&canon),
+            detail: "directory path is not a directory".to_string(),
+        });
+    }
+    Ok(strip_windows_verbatim_path(&canon))
+}
+
+fn canonicalize_regular_file(path: &Path) -> Result<PathBuf, DynLibError> {
+    let display_path = strip_windows_verbatim_path(path);
+    let canon = std::fs::canonicalize(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            DynLibError::MissingFile { path: display_path }
+        } else {
+            DynLibError::InvalidPath {
+                path: display_path,
+                detail: format!("failed to canonicalize library path: {e}"),
+            }
+        }
+    })?;
+    let clean = strip_windows_verbatim_path(&canon);
+    if !clean.is_file() {
+        return Err(DynLibError::InvalidPath {
+            path: clean,
+            detail: "path is not a regular file".to_string(),
+        });
+    }
+    Ok(clean)
 }
 
 #[cfg(windows)]
@@ -355,14 +466,12 @@ mod platform {
     type FarProc = *const c_void;
 
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-    const ERROR_INVALID_PARAMETER: u32 = 87;
-    const ERROR_NOT_SUPPORTED: u32 = 50;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut c_void, dwFlags: u32) -> HModule;
-        fn LoadLibraryW(lpLibFileName: *const u16) -> HModule;
         fn GetProcAddress(hModule: HModule, lpProcName: *const u8) -> FarProc;
         fn FreeLibrary(hLibModule: HModule) -> i32;
         fn GetLastError() -> u32;
@@ -380,27 +489,40 @@ mod platform {
 
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
         // SAFETY: `wide` is NUL-terminated UTF-16 and `hFile` must be null per Win32 contract.
-        let mut handle = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), flags) };
-        let mut err = if handle.is_null() {
-            // SAFETY: Reads thread-local Win32 error code immediately after failed call.
-            unsafe { GetLastError() }
-        } else {
-            0
-        };
-
-        if handle.is_null() && (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED) {
-            // SAFETY: Fallback when relative paths or OS search-flag constraints reject LoadLibraryExW.
-            handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if handle.is_null() {
-                // SAFETY: Reads thread-local Win32 error code immediately after failed call.
-                err = unsafe { GetLastError() };
-            }
-        }
-
+        let handle = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), flags) };
         if handle.is_null() {
+            // SAFETY: Reads thread-local Win32 error code immediately after failed call.
+            let err = unsafe { GetLastError() };
             return Err(DynLibError::LoadFailed {
                 path: path.to_path_buf(),
-                detail: format!("LoadLibraryExW/LoadLibraryW failed with Win32 error {err}"),
+                detail: format!("LoadLibraryExW failed with Win32 error {err}"),
+            });
+        }
+
+        Ok(handle)
+    }
+
+    pub(super) fn open_system(name: &str) -> Result<*mut c_void, DynLibError> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        if wide.is_empty() || wide.contains(&0) {
+            return Err(DynLibError::InvalidPath {
+                path: PathBuf::from(name),
+                detail: "invalid UTF-16 system library name".to_string(),
+            });
+        }
+        wide.push(0);
+
+        // SAFETY: `wide` is NUL-terminated UTF-16, `hFile` is null, and `LOAD_LIBRARY_SEARCH_SYSTEM32`
+        // restricts resolution strictly to System32 for allow-listed OS libraries.
+        let handle = unsafe {
+            LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
+        if handle.is_null() {
+            // SAFETY: Reads thread-local Win32 error code immediately after failed call.
+            let err = unsafe { GetLastError() };
+            return Err(DynLibError::LoadFailed {
+                path: PathBuf::from(name),
+                detail: format!("LoadLibraryExW(SYSTEM32) failed with Win32 error {err}"),
             });
         }
 
@@ -422,7 +544,7 @@ mod platform {
     }
 
     pub(super) unsafe fn close(handle: *mut c_void) {
-        // SAFETY: `handle` was returned by LoadLibraryExW/LoadLibraryW and is owned by `DynLib`.
+        // SAFETY: `handle` was returned by LoadLibraryExW and is owned by `DynLib`.
         unsafe {
             let _ = FreeLibrary(handle);
         }
@@ -475,6 +597,22 @@ mod platform {
         Ok(handle)
     }
 
+    pub(super) fn open_system(name: &str) -> Result<*mut c_void, DynLibError> {
+        let c_name = CString::new(name).map_err(|_| DynLibError::InvalidPath {
+            path: PathBuf::from(name),
+            detail: "system library name contains interior NUL".to_string(),
+        })?;
+        // SAFETY: `c_name` is an allow-listed NUL-terminated system library name.
+        let handle = unsafe { dlopen(c_name.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(DynLibError::LoadFailed {
+                path: PathBuf::from(name),
+                detail: last_dlerror("dlopen returned null"),
+            });
+        }
+        Ok(handle)
+    }
+
     pub(super) unsafe fn symbol(handle: *mut c_void, name: &CStr) -> Result<*const c_void, DynLibError> {
         // Clear any stale error before `dlsym`.
         // SAFETY: `dlerror` is safe to call with no arguments.
@@ -505,6 +643,13 @@ mod platform {
     pub(super) fn open(path: &Path) -> Result<*mut c_void, DynLibError> {
         Err(DynLibError::LoadFailed {
             path: path.to_path_buf(),
+            detail: "dynamic library loading is unsupported on this platform".to_string(),
+        })
+    }
+
+    pub(super) fn open_system(name: &str) -> Result<*mut c_void, DynLibError> {
+        Err(DynLibError::LoadFailed {
+            path: PathBuf::from(name),
             detail: "dynamic library loading is unsupported on this platform".to_string(),
         })
     }

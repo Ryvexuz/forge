@@ -6,6 +6,7 @@ use agent_api::{
 };
 use desktop_studio::CapabilityPipeline;
 use desktop_studio::capability_pipeline::{
+    MAX_WASM_FUEL_CEILING, MAX_WASM_MEMORY_BYTES, MAX_WASM_PAYLOAD_BYTES,
     execute_real_fem_nonlinear, execute_real_rigid_body_sim_with_backend,
     execute_real_soft_body_nedo,
 };
@@ -440,4 +441,183 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
     );
     assert_eq!(denied_resp.status, ResponseStatus::Error);
     assert_eq!(denied_resp.error.unwrap().code, "policy_denied");
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[test]
+fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
+    let pipe = CapabilityPipeline::new();
+    let mut sess = AgentSession::new(PolicyBudget::default());
+
+    // 1. Unknown parameter key must return explicit ValidationFailed error naming the key.
+    let mut unknown_p = BTreeMap::new();
+    unknown_p.insert("bogus_key".to_string(), JsonValue::Int(1));
+    let err = pipe
+        .dispatch_backend(&mut sess, "numerics.compute", Some("faer"), "solve", unknown_p)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("bogus_key"),
+        "expected error naming unknown key, got: {err}"
+    );
+
+    // 2. Mistyped parameter must fail strictly instead of falling back silently.
+    let mut bad_type = BTreeMap::new();
+    bad_type.insert("size".to_string(), JsonValue::String("not-an-int".into()));
+    let err = pipe
+        .dispatch_backend(&mut sess, "numerics.compute", Some("faer"), "solve", bad_type)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("size"),
+        "expected error naming mistyped key, got: {err}"
+    );
+
+    // 3. Non-finite floats (NaN / +Inf / -Inf) must be rejected on all float parameters.
+    for (cap, backend, key, val) in [
+        ("nodegraph.execute_wasm", "wasmi_sandbox", "a", f64::NAN),
+        ("nodegraph.execute_wasm", "wasmi_sandbox", "b", f64::INFINITY),
+        ("physics.rigid_body", "builtin_pgs", "drop_height_m", f64::NAN),
+        ("physics.rigid_body", "builtin_pgs", "dt_s", f64::INFINITY),
+        ("physics.rigid_body", "builtin_pgs", "dt_s", f64::NEG_INFINITY),
+        ("numerics.compute", "nedo_fairing", "stiff_ratio", f64::NAN),
+    ] {
+        let mut p = BTreeMap::new();
+        p.insert(key.to_string(), JsonValue::Float(val));
+        let err = pipe
+            .dispatch_backend(&mut sess, cap, Some(backend), "run", p)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(key),
+            "expected error rejecting non-finite '{key}', got: {err}"
+        );
+    }
+
+    // 4. WASM fuel bounds: 0 and > MAX_WASM_FUEL_CEILING must be rejected.
+    for bad_fuel in [0_i64, (MAX_WASM_FUEL_CEILING as i64) + 1] {
+        let mut p = BTreeMap::new();
+        p.insert("max_fuel".to_string(), JsonValue::Int(bad_fuel));
+        let err = pipe
+            .dispatch_backend(
+                &mut sess,
+                "nodegraph.execute_wasm",
+                Some("wasmi_sandbox"),
+                "eval",
+                p,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("max_fuel"),
+            "expected error rejecting max_fuel={bad_fuel}, got: {err}"
+        );
+    }
+
+    // 5. WASM payload size cap: > MAX_WASM_PAYLOAD_BYTES (262_144) must be rejected.
+    let oversized_hex = "00".repeat(MAX_WASM_PAYLOAD_BYTES + 1);
+    let mut p_big = BTreeMap::new();
+    p_big.insert("wasm_hex".to_string(), JsonValue::String(oversized_hex));
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "nodegraph.execute_wasm",
+            Some("wasmi_sandbox"),
+            "eval",
+            p_big,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("MAX_WASM_PAYLOAD_BYTES"),
+        "expected oversized payload rejection, got: {err}"
+    );
+
+    // 6. WASM memory cap parameter > MAX_WASM_MEMORY_BYTES (16 MiB) must be rejected.
+    let mut p_mem = BTreeMap::new();
+    p_mem.insert(
+        "max_memory_bytes".to_string(),
+        JsonValue::Int((MAX_WASM_MEMORY_BYTES + 1) as i64),
+    );
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "nodegraph.execute_wasm",
+            Some("wasmi_sandbox"),
+            "eval",
+            p_mem,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("max_memory_bytes"),
+        "expected memory cap rejection, got: {err}"
+    );
+
+    // 7. Infinite-loop WASM module must trap deterministically via fuel exhaustion.
+    let inf_loop_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + v1
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7c, 0x7c, 0x01, 0x7c, // (f64, f64) -> f64
+        0x03, 0x02, 0x01, 0x00, // func 0 -> type 0
+        0x07, 0x08, 0x01, 0x04, b'e', b'v', b'a', b'l', 0x00, 0x00, // export "eval"
+        0x0a, 0x12, 0x01, 0x10, 0x00, // code: 1 body, 16 bytes, 0 locals
+        0x03, 0x40, // loop (void)
+        0x0c, 0x00, // br 0
+        0x0b, // end loop
+        0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // f64.const 0.0
+        0x0b, // end func
+    ];
+    let mut p_loop = BTreeMap::new();
+    p_loop.insert(
+        "wasm_hex".to_string(),
+        JsonValue::String(hex_encode(inf_loop_wasm)),
+    );
+    p_loop.insert("max_fuel".to_string(), JsonValue::Int(500));
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "nodegraph.execute_wasm",
+            Some("wasmi_sandbox"),
+            "eval",
+            p_loop,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("fuel"),
+        "expected OutOfFuel trap on infinite-loop WASM, got: {err}"
+    );
+
+    // 8. OOM WASM module declaring 257 pages (> 16 MiB) must be rejected by StoreLimits.
+    let oom_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + v1
+        0x01, 0x07, 0x01, 0x60, 0x02, 0x7c, 0x7c, 0x01, 0x7c, // (f64, f64) -> f64
+        0x03, 0x02, 0x01, 0x00, // func 0 -> type 0
+        0x05, 0x04, 0x01, 0x00, 0x81, 0x02, // memory 0: min 257 pages (16,448 KiB > 16 MiB)
+        0x07, 0x08, 0x01, 0x04, b'e', b'v', b'a', b'l', 0x00, 0x00, // export "eval"
+        0x0a, 0x0d, 0x01, 0x0b, 0x00, // code: 1 body, 11 bytes, 0 locals
+        0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // f64.const 0.0
+        0x0b, // end func
+    ];
+    let mut p_oom = BTreeMap::new();
+    p_oom.insert(
+        "wasm_hex".to_string(),
+        JsonValue::String(hex_encode(oom_wasm)),
+    );
+    let err = pipe
+        .dispatch_backend(
+            &mut sess,
+            "nodegraph.execute_wasm",
+            Some("wasmi_sandbox"),
+            "eval",
+            p_oom,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("memory")
+            || err.to_string().to_ascii_lowercase().contains("limit"),
+        "expected memory limit rejection on OOM WASM, got: {err}"
+    );
 }

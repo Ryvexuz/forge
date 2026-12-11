@@ -82,20 +82,10 @@ fn read_stamp(path: &Path) -> Result<FileStamp, PluginError> {
 #[cfg(windows)]
 mod platform {
     use super::*;
-
-    type HModule = *mut c_void;
-    type FarProc = *const c_void;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryW(lpLibFileName: *const u16) -> HModule;
-        fn GetProcAddress(hModule: HModule, lpProcName: *const u8) -> FarProc;
-        fn FreeLibrary(hLibModule: HModule) -> i32;
-        fn GetLastError() -> u32;
-    }
+    use crate::dynlib::{DynLib, DynLibError};
 
     pub struct LoadedLib {
-        handle: HModule,
+        lib: Option<DynLib>,
         shadow_path: PathBuf,
         vtable: &'static PluginVTable,
     }
@@ -103,7 +93,13 @@ mod platform {
     impl LoadedLib {
         pub fn open_shadow(source_path: &Path, file_name: &str) -> Result<Self, PluginError> {
             let id = SHADOW_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let shadow_path = std::env::temp_dir().join(format!(
+            let temp_root = std::env::temp_dir();
+            let temp_abs = if temp_root.is_absolute() {
+                temp_root
+            } else {
+                std::path::absolute(&temp_root).map_err(|e| PluginError::Io(e.to_string()))?
+            };
+            let shadow_path = temp_abs.join(format!(
                 "bs_plugin_{}_{}_{}",
                 std::process::id(),
                 id,
@@ -111,45 +107,38 @@ mod platform {
             ));
             std::fs::copy(source_path, &shadow_path).map_err(|e| PluginError::Io(e.to_string()))?;
 
-            use std::os::windows::ffi::OsStrExt;
-            let wide: Vec<u16> = shadow_path
-                .as_os_str()
-                .encode_wide()
-                .chain(core::iter::once(0))
-                .collect();
-            let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if handle.is_null() {
-                let err = unsafe { GetLastError() };
+            let lib = DynLib::open_path(&shadow_path).map_err(|e| {
                 let _ = std::fs::remove_file(&shadow_path);
-                return Err(PluginError::LoadFailed(format!("LoadLibraryW error {err}")));
-            }
+                PluginError::LoadFailed(e.to_string())
+            })?;
 
-            let sym = b"broadsword_plugin_vtable\0";
-            let proc_addr = unsafe { GetProcAddress(handle, sym.as_ptr()) };
-            if proc_addr.is_null() {
-                unsafe {
-                    FreeLibrary(handle);
-                }
-                let _ = std::fs::remove_file(&shadow_path);
-                return Err(PluginError::MissingSymbol("broadsword_plugin_vtable"));
-            }
-
+            // SAFETY: `broadsword_plugin_vtable` returns a pointer to a static `PluginVTable`
+            // residing in the loaded plugin DLL for as long as `lib` remains loaded.
             let get_vtable: extern "C" fn() -> *const PluginVTable =
-                unsafe { core::mem::transmute(proc_addr) };
+                match unsafe { lib.symbol(c"broadsword_plugin_vtable") } {
+                    Ok(f) => f,
+                    Err(DynLibError::SymbolNotFound { .. }) => {
+                        drop(lib);
+                        let _ = std::fs::remove_file(&shadow_path);
+                        return Err(PluginError::MissingSymbol("broadsword_plugin_vtable"));
+                    }
+                    Err(e) => {
+                        drop(lib);
+                        let _ = std::fs::remove_file(&shadow_path);
+                        return Err(PluginError::LoadFailed(e.to_string()));
+                    }
+                };
             let vt_ptr = get_vtable();
             if vt_ptr.is_null() {
-                unsafe {
-                    FreeLibrary(handle);
-                }
+                drop(lib);
                 let _ = std::fs::remove_file(&shadow_path);
                 return Err(PluginError::MissingSymbol("broadsword_plugin_vtable (null)"));
             }
+            // SAFETY: `vt_ptr` is non-null and points into the mapped plugin image owned by `lib`.
             let vtable: &'static PluginVTable = unsafe { &*vt_ptr };
             if vtable.abi_version != PLUGIN_ABI_VERSION {
                 let found = vtable.abi_version;
-                unsafe {
-                    FreeLibrary(handle);
-                }
+                drop(lib);
                 let _ = std::fs::remove_file(&shadow_path);
                 return Err(PluginError::AbiMismatch {
                     expected: PLUGIN_ABI_VERSION,
@@ -158,7 +147,7 @@ mod platform {
             }
 
             Ok(Self {
-                handle,
+                lib: Some(lib),
                 shadow_path,
                 vtable,
             })
@@ -171,12 +160,8 @@ mod platform {
 
     impl Drop for LoadedLib {
         fn drop(&mut self) {
-            if !self.handle.is_null() {
-                unsafe {
-                    FreeLibrary(self.handle);
-                }
-                self.handle = core::ptr::null_mut();
-            }
+            // Drop `DynLib` first so `FreeLibrary` completes before removing the shadow file.
+            self.lib.take();
             let _ = std::fs::remove_file(&self.shadow_path);
         }
     }
