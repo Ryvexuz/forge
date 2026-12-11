@@ -34,10 +34,12 @@ pub enum NativeLib {
     OpenUsd,
     /// Optional Intel Open Image Denoise SDK (`BROADSWORD_OIDN_DIR` / `native_oidn_dir`).
     Oidn,
+    /// Optional Intel Embree ray-tracing SDK (`BROADSWORD_EMBREE_DIR` / `native_embree_dir`).
+    Embree,
 }
 
 impl NativeLib {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Base,
         Self::Ffmpeg,
         Self::Ocio,
@@ -48,6 +50,7 @@ impl NativeLib {
         Self::UsdFixtures,
         Self::OpenUsd,
         Self::Oidn,
+        Self::Embree,
     ];
 
     #[inline]
@@ -63,6 +66,7 @@ impl NativeLib {
             Self::UsdFixtures => "BROADSWORD_USD_FIXTURES_DIR",
             Self::OpenUsd => "BROADSWORD_OPENUSD_DIR",
             Self::Oidn => "BROADSWORD_OIDN_DIR",
+            Self::Embree => "BROADSWORD_EMBREE_DIR",
         }
     }
 
@@ -79,6 +83,7 @@ impl NativeLib {
             Self::UsdFixtures => "native_usd_fixtures_dir",
             Self::OpenUsd => "native_openusd_dir",
             Self::Oidn => "native_oidn_dir",
+            Self::Embree => "native_embree_dir",
         }
     }
 }

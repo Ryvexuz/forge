@@ -377,3 +377,35 @@ required_paths = [
     "bin/OpenImageDenoise_core.dll",
     "include/OpenImageDenoise/oidn.h",
 ]
+
+[[packages]]
+id = "embree"
+version = "4.5.0"
+license = "Apache-2.0"
+linkage = "dynamic-permissive"
+optional = true
+broadsword_key = "native_embree_dir"
+url = "https://github.com/RenderKit/embree/releases/download/v4.5.0/embree-4.5.0.x64.windows.zip"
+sha256 = "06771c1463008e2fac2c9ae165902de302946f70b1b0fd21f91c55a4c88683f6"
+rel_dir = "shared/native/embree-4.5.0"
+exclude_globs = [
+    "bin/models/*",
+    "bin/embree_*.exe",
+]
+license_files = [
+    "share/doc/Embree_superbuild/LICENSE.txt",
+    "share/doc/Embree_superbuild/third-party-programs.txt",
+    "share/doc/Embree_superbuild/third-party-programs-TBB.txt",
+]
+required_paths = [
+    "bin/embree4.dll",
+    "bin/tbb12.dll",
+    "bin/tbbmalloc.dll",
+    "include/embree4/rtcore.h",
+    "include/embree4/rtcore_ray.h",
+    "include/embree4/rtcore_scene.h",
+    "include/embree4/rtcore_geometry.h",
+    "include/embree4/rtcore_device.h",
+    "lib/embree4.lib",
+    "lib/tbb.lib",
+]

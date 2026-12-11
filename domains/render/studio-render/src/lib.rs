@@ -22,6 +22,7 @@ use mediaio::visual_eval::{
 use mesh_kernel::tangent::compute_corner_tangents;
 use mesh_kernel::vec3::Vec3 as MkVec3;
 use path_tracer::color_pipeline::{ColorPipeline, write_hdr_exr, write_srgb_png};
+use path_tracer::embree_rt::CpuRtBackend;
 use path_tracer::hair::{CompactHairSegment, HairBsdfParams};
 use path_tracer::material::PbrMaterial;
 use path_tracer::math::{Aabb, Vec3, Vec3Ext};
@@ -1314,6 +1315,7 @@ pub struct DccRenderConfig {
     pub white_balance_tint: f32,
     pub backend: RenderBackend,
     pub rt_backend: RayTracingBackend,
+    pub cpu_rt_backend: CpuRtBackend,
     pub color_pipeline: ColorPipeline,
     pub denoise: bool,
     pub denoiser_mode: DenoiserMode,
@@ -1343,6 +1345,7 @@ impl Default for DccRenderConfig {
             white_balance_tint: 0.0,
             backend: RenderBackend::Gpu,
             rt_backend: RayTracingBackend::Auto,
+            cpu_rt_backend: CpuRtBackend::Auto,
             color_pipeline: ColorPipeline::OcioAces2,
             denoise: false,
             denoiser_mode: DenoiserMode::Auto,
@@ -1378,6 +1381,7 @@ fn dcc_to_rt_job(cfg: &DccRenderConfig, width: u32, height: u32, seed: u32) -> R
         white_balance_tint: cfg.white_balance_tint,
         backend: cfg.backend,
         rt_backend: cfg.rt_backend,
+        cpu_rt_backend: cfg.cpu_rt_backend,
         color_pipeline: cfg.color_pipeline,
         denoise: cfg.denoise,
         denoiser_mode: cfg.denoiser_mode,

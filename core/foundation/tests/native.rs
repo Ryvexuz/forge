@@ -47,6 +47,7 @@ fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(NativeLib::UsdFixtures.env_var(), "BROADSWORD_USD_FIXTURES_DIR");
     assert_eq!(NativeLib::OpenUsd.env_var(), "BROADSWORD_OPENUSD_DIR");
     assert_eq!(NativeLib::Oidn.env_var(), "BROADSWORD_OIDN_DIR");
+    assert_eq!(NativeLib::Embree.env_var(), "BROADSWORD_EMBREE_DIR");
 
     assert_eq!(NativeLib::Base.config_key(), "native_dir");
     assert_eq!(NativeLib::Ffmpeg.config_key(), "native_ffmpeg_dir");
@@ -58,7 +59,8 @@ fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(NativeLib::UsdFixtures.config_key(), "native_usd_fixtures_dir");
     assert_eq!(NativeLib::OpenUsd.config_key(), "native_openusd_dir");
     assert_eq!(NativeLib::Oidn.config_key(), "native_oidn_dir");
-    assert_eq!(NativeLib::ALL.len(), 10);
+    assert_eq!(NativeLib::Embree.config_key(), "native_embree_dir");
+    assert_eq!(NativeLib::ALL.len(), 11);
 
     let tmp = TempDir::new("walkup");
     let toml_path = tmp.path().join("broadsword.toml");
@@ -76,6 +78,7 @@ native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"
 native_usd_fixtures_dir = "shared/native/openusd-fixtures"
 native_openusd_dir = "shared/native/openusd-26.08"
 native_oidn_dir = "shared/native/oidn-2.5.1"
+native_embree_dir = "shared/native/embree-4.5.0"
 "#,
     )
     .unwrap();
@@ -126,6 +129,10 @@ native_oidn_dir = "shared/native/oidn-2.5.1"
         tmp.path().join("shared").join("native").join("openusd-26.08")
     );
     assert_eq!(
+        locator.resolve_with_env(NativeLib::Embree, |_| None).unwrap(),
+        tmp.path().join("shared").join("native").join("embree-4.5.0")
+    );
+    assert_eq!(
         locator
             .resolve_with_env(NativeLib::Occt, |k| {
                 (k == "BROADSWORD_OCCT_DIR").then(|| "shared/native/occt-override".to_string())
@@ -164,6 +171,13 @@ native_oidn_dir = "shared/native/oidn-2.5.1"
         resolve_with_env(NativeLib::Ffmpeg, minimal.path(), |_| None),
         Err(NativeError::MissingKey { key, .. }) if key == "native_ffmpeg_dir"
     ));
+    assert_eq!(
+        resolve_with_env(NativeLib::Embree, minimal.path(), |k| {
+            (k == "BROADSWORD_EMBREE_DIR").then(|| "shared/native/embree-4.5.0".to_string())
+        })
+        .unwrap(),
+        minimal.path().join("shared").join("native").join("embree-4.5.0")
+    );
 }
 
 #[test]
