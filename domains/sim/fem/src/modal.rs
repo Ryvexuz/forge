@@ -1,6 +1,7 @@
 //! Consistent-mass inverse power iteration modal frequency solver for Euler-Bernoulli beams.
 
-use crate::solver::{solve_dense, SolverError};
+use crate::solver::SolverError;
+use numerics::dense::{DMatrix, DVector};
 
 /// Returns fundamental natural circular frequency `omega_1` (rad/s) for a clamped-free beam.
 pub fn cantilever_fundamental_omega1(
@@ -53,7 +54,10 @@ pub fn cantilever_fundamental_omega1(
         }
     }
 
-    // Inverse iteration on K * x_next = M * x
+    // Inverse iteration on K * x_next = M * x, factoring K once via faer LU.
+    let k_mat = DMatrix::from_row_major(free, free, k_free.clone())
+        .map_err(|_| SolverError::DimensionMismatch)?;
+    let k_lu = k_mat.lu_faer().map_err(|_| SolverError::SingularSystem)?;
     let mut x = vec![1.0_f64; free];
     let mut omega1_sq = 0.0_f64;
     for _ in 0..32 {
@@ -65,7 +69,10 @@ pub fn cantilever_fundamental_omega1(
             }
             mx[r] = s;
         }
-        let y = solve_dense(free, &k_free, &mx)?;
+        let y = k_lu
+            .solve(&DVector::from_vec(mx))
+            .map_err(|_| SolverError::SingularSystem)?
+            .data;
         let mut norm_sq = 0.0;
         for v in &y {
             norm_sq += v * v;

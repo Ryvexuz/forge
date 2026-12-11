@@ -37,7 +37,7 @@ pub fn solve_cantilever_beam(
     rhs[2 * n_elems] = tip_force_y;
     builder.apply_dirichlet(&mut rhs, &[(0, 0.0), (1, 0.0)])?;
     let mat = builder.finish();
-    mat.solve_cg(&rhs, cfg.cg_max_iters, cfg.cg_tol)
+    mat.solve_direct(&rhs)
 }
 
 /// Solves 3D linear elasticity on a tetrahedral mesh with Dirichlet displacement BCs and nodal loads.
@@ -155,5 +155,5 @@ pub fn solve_tet3d_elasticity(
 
     builder.apply_dirichlet(&mut rhs, dirichlet)?;
     let mat = builder.finish();
-    mat.solve_cg(&rhs, cfg.cg_max_iters, cfg.cg_tol)
+    mat.solve_direct(&rhs)
 }

@@ -1,7 +1,11 @@
-//! Compressed Sparse Row (CSR) matrix and iterative solvers (CG, BiCGSTAB).
+//! Compressed Sparse Row (CSR) matrix, iterative solvers (CG, BiCGSTAB), and `faer` sparse direct solvers.
 
 use crate::dense::DVector;
 use crate::NumericsError;
+use faer::linalg::solvers::Solve;
+use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
+use faer::sparse::{SparseColMat, Triplet};
+use faer::{Mat, Side};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CsrMatrix {
@@ -217,5 +221,126 @@ impl CsrMatrix {
         Err(NumericsError::DidNotConverge {
             iterations: max_iter,
         })
+    }
+
+    fn to_faer_csc(&self) -> Result<SparseColMat<usize, f64>, NumericsError> {
+        if self.values.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput(
+                "sparse matrix contains non-finite values",
+            ));
+        }
+        let mut triplets = Vec::with_capacity(self.values.len());
+        for r in 0..self.rows {
+            for idx in self.row_ptr[r]..self.row_ptr[r + 1] {
+                triplets.push(Triplet::new(r, self.col_idx[idx], self.values[idx]));
+            }
+        }
+        SparseColMat::try_new_from_triplets(self.rows, self.cols, &triplets)
+            .map_err(|_| NumericsError::InvalidInput("failed to build sparse matrix"))
+    }
+
+    /// Direct sparse Cholesky (`LL^T`) solve via `faer` for symmetric positive definite systems.
+    pub fn cholesky_solve_faer(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        if self.rows != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.rows),
+                got: format!("{}", b.len()),
+            });
+        }
+        if b.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
+        }
+        if self.rows == 0 {
+            return Ok(DVector::zeros(0));
+        }
+        let factor = SparseCholeskyFactor::factorize(self)?;
+        factor.solve(b)
+    }
+
+    /// Direct sparse LU solve via `faer` for general square sparse systems.
+    pub fn lu_solve_faer(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        if self.rows != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.rows),
+                got: format!("{}", b.len()),
+            });
+        }
+        if b.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
+        }
+        if self.rows == 0 {
+            return Ok(DVector::zeros(0));
+        }
+        let mat = self.to_faer_csc()?;
+        let symbolic =
+            SymbolicLu::try_new(mat.symbolic()).map_err(|_| NumericsError::SingularMatrix)?;
+        let lu = Lu::try_new_with_symbolic(symbolic, mat.as_ref())
+            .map_err(|_| NumericsError::SingularMatrix)?;
+        let rhs = Mat::from_fn(self.rows, 1, |r, _| b.data[r]);
+        let sol = lu.solve(rhs.as_ref());
+        let mut out = Vec::with_capacity(self.rows);
+        for r in 0..self.rows {
+            let v = sol[(r, 0)];
+            if !v.is_finite() {
+                return Err(NumericsError::SingularMatrix);
+            }
+            out.push(v);
+        }
+        Ok(DVector::from_vec(out))
+    }
+}
+
+/// Reusable `faer` sparse Cholesky (`LL^T`) factorization for repeated SPD solves.
+pub struct SparseCholeskyFactor {
+    n: usize,
+    llt: Llt<usize, f64>,
+}
+
+impl SparseCholeskyFactor {
+    /// Compute symbolic + numeric `LL^T` factorization of a square symmetric positive definite CSR matrix.
+    pub fn factorize(matrix: &CsrMatrix) -> Result<Self, NumericsError> {
+        if matrix.rows != matrix.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        let n = matrix.rows;
+        let mat = matrix.to_faer_csc()?;
+        let symbolic = SymbolicLlt::try_new(mat.symbolic(), Side::Lower)
+            .map_err(|_| NumericsError::NotPositiveDefinite)?;
+        let llt = Llt::try_new_with_symbolic(symbolic, mat.as_ref(), Side::Lower)
+            .map_err(|_| NumericsError::NotPositiveDefinite)?;
+        Ok(Self { n, llt })
+    }
+
+    /// Solve `A * x = b` using the precomputed `LL^T` factor.
+    pub fn solve(&self, b: &DVector) -> Result<DVector, NumericsError> {
+        if self.n != b.len() {
+            return Err(NumericsError::DimensionMismatch {
+                expected: format!("{}", self.n),
+                got: format!("{}", b.len()),
+            });
+        }
+        if b.data.iter().any(|v| !v.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
+        }
+        if self.n == 0 {
+            return Ok(DVector::zeros(0));
+        }
+        let rhs = Mat::from_fn(self.n, 1, |r, _| b.data[r]);
+        let sol = self.llt.solve(rhs.as_ref());
+        let mut out = Vec::with_capacity(self.n);
+        for r in 0..self.n {
+            let v = sol[(r, 0)];
+            if !v.is_finite() {
+                return Err(NumericsError::NotPositiveDefinite);
+            }
+            out.push(v);
+        }
+        Ok(DVector::from_vec(out))
     }
 }

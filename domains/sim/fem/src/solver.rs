@@ -1,5 +1,8 @@
-//! Sparse CSR assembler, Preconditioned Conjugate Gradient, and dense SPD Cholesky solver.
+//! Sparse CSR assembler, `faer` direct sparse/dense solvers, and Preconditioned Conjugate Gradient.
 
+use numerics::dense::{DMatrix, DVector};
+use numerics::sparse::CsrMatrix as NumericsCsr;
+use numerics::NumericsError;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -189,54 +192,49 @@ impl CsrMatrix {
         }
         Err(SolverError::DidNotConverge)
     }
+
+    /// Direct sparse Cholesky (`LL^T`) solve backed by `core/numerics` (`faer`).
+    pub fn solve_direct(&self, rhs: &[f64]) -> Result<Vec<f64>, SolverError> {
+        if rhs.len() != self.n {
+            return Err(SolverError::DimensionMismatch);
+        }
+        let num_mat = NumericsCsr {
+            rows: self.n,
+            cols: self.n,
+            row_ptr: self.row_ptr.clone(),
+            col_idx: self.col_idx.clone(),
+            values: self.values.clone(),
+        };
+        let b = DVector::from_vec(rhs.to_vec());
+        num_mat
+            .cholesky_solve_faer(&b)
+            .map(|x| x.data)
+            .map_err(map_numerics_err)
+    }
 }
 
-/// Dense Gaussian elimination with partial pivoting for small/modal linear solves.
+fn map_numerics_err(err: NumericsError) -> SolverError {
+    match err {
+        NumericsError::DimensionMismatch { .. } => SolverError::DimensionMismatch,
+        NumericsError::SingularMatrix | NumericsError::NotPositiveDefinite => {
+            SolverError::SingularSystem
+        }
+        NumericsError::DidNotConverge { .. } => SolverError::DidNotConverge,
+        NumericsError::NotSquare => SolverError::DimensionMismatch,
+        NumericsError::InvalidInput(msg) => SolverError::InvalidInput(msg),
+    }
+}
+
+/// Dense LU solve backed by `core/numerics` (`faer`) for small/modal linear systems.
 pub fn solve_dense(n: usize, a_in: &[f64], b_in: &[f64]) -> Result<Vec<f64>, SolverError> {
     if a_in.len() != n * n || b_in.len() != n {
         return Err(SolverError::DimensionMismatch);
     }
-    let mut a = a_in.to_vec();
-    let mut b = b_in.to_vec();
-    for k in 0..n {
-        let mut piv = k;
-        let mut best = a[k * n + k].abs();
-        for i in (k + 1)..n {
-            let v = a[i * n + k].abs();
-            if v > best {
-                best = v;
-                piv = i;
-            }
-        }
-        if !best.is_finite() || best <= 1e-18 {
-            return Err(SolverError::SingularSystem);
-        }
-        if piv != k {
-            for j in k..n {
-                a.swap(k * n + j, piv * n + j);
-            }
-            b.swap(k, piv);
-        }
-        let diag = a[k * n + k];
-        for i in (k + 1)..n {
-            let factor = a[i * n + k] / diag;
-            if factor != 0.0 {
-                for j in k..n {
-                    a[i * n + j] -= factor * a[k * n + j];
-                }
-                b[i] -= factor * b[k];
-            }
-        }
-    }
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for j in (i + 1)..n {
-            sum -= a[i * n + j] * x[j];
-        }
-        x[i] = sum / a[i * n + i];
-    }
-    Ok(x)
+    let a = DMatrix::from_row_major(n, n, a_in.to_vec()).map_err(map_numerics_err)?;
+    let b = DVector::from_vec(b_in.to_vec());
+    a.solve_lu_faer(&b)
+        .map(|x| x.data)
+        .map_err(map_numerics_err)
 }
 
 #[inline]

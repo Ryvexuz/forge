@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
+numerics = { path = "../../../core/numerics" }
 
 [[example]]
 name = "test_gain"
