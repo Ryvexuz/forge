@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use crate::AgentError;
 use crate::json::{
-    JsonValue, obj_opt_str, obj_req, obj_req_str, obj_req_str_vec, parse_json, str_list_json,
+    AgentJsonValueExt, JsonValue, obj_opt_str, obj_req, obj_req_str, obj_req_str_vec, parse_json, str_list_json,
     to_json_canonical, to_json_pretty,
 };
 
@@ -168,7 +168,7 @@ impl BackendDescriptor {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         Ok(Self {
             id: obj_req_str(map, "id")?.to_string(),
             provider: obj_req_str(map, "provider")?.to_string(),
@@ -176,7 +176,7 @@ impl BackendDescriptor {
             crate_path: obj_req_str(map, "crate_path")?.to_string(),
             maturity: obj_req_str(map, "maturity")?.parse()?,
             summary: obj_req_str(map, "summary")?.to_string(),
-            is_default: obj_req(map, "is_default")?.as_bool()?,
+            is_default: obj_req(map, "is_default")?.req_bool()?,
         })
     }
 }
@@ -253,19 +253,19 @@ impl ParameterSpec {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let min_value = match map.get("min_value") {
             None | Some(JsonValue::Null) => None,
-            Some(v) => Some(v.as_f64()?),
+            Some(v) => Some(v.req_f64()?),
         };
         let max_value = match map.get("max_value") {
             None | Some(JsonValue::Null) => None,
-            Some(v) => Some(v.as_f64()?),
+            Some(v) => Some(v.req_f64()?),
         };
         Ok(Self {
             name: obj_req_str(map, "name")?.to_string(),
             param_type: obj_req_str(map, "param_type")?.to_string(),
-            required: obj_req(map, "required")?.as_bool()?,
+            required: obj_req(map, "required")?.req_bool()?,
             description: obj_req_str(map, "description")?.to_string(),
             allowed_values: obj_req_str_vec(map, "allowed_values")?,
             min_value,
@@ -313,19 +313,19 @@ impl CapabilityBudget {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
-        let res = obj_req(map, "max_resolution")?.as_array()?;
+        let map = val.req_object()?;
+        let res = obj_req(map, "max_resolution")?.req_array()?;
         if res.len() != 2 {
             return Err(AgentError::SerializationError(
                 "max_resolution must have 2 elements".to_string(),
             ));
         }
         Ok(Self {
-            max_resolution: [res[0].as_u32()?, res[1].as_u32()?],
-            max_samples_per_pixel: obj_req(map, "max_samples_per_pixel")?.as_u32()?,
-            max_memory_mb: obj_req(map, "max_memory_mb")?.as_u32()?,
-            max_timeout_ms: obj_req(map, "max_timeout_ms")?.as_u64()?,
-            max_batch_items: obj_req(map, "max_batch_items")?.as_usize()?,
+            max_resolution: [res[0].req_u32()?, res[1].req_u32()?],
+            max_samples_per_pixel: obj_req(map, "max_samples_per_pixel")?.req_u32()?,
+            max_memory_mb: obj_req(map, "max_memory_mb")?.req_u32()?,
+            max_timeout_ms: obj_req(map, "max_timeout_ms")?.req_u64()?,
+            max_batch_items: obj_req(map, "max_batch_items")?.req_usize()?,
         })
     }
 }
@@ -363,12 +363,12 @@ impl PermissionBoundary {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         Ok(Self {
             scope: obj_req_str(map, "scope")?.parse()?,
-            requires_explicit_approval: obj_req(map, "requires_explicit_approval")?.as_bool()?,
+            requires_explicit_approval: obj_req(map, "requires_explicit_approval")?.req_bool()?,
             allow_generative_hallucination: obj_req(map, "allow_generative_hallucination")?
-                .as_bool()?,
+                .req_bool()?,
             allowed_modes: obj_req_str_vec(map, "allowed_modes")?,
             denied_operations: obj_req_str_vec(map, "denied_operations")?,
         })
@@ -419,15 +419,15 @@ impl CapabilityDescriptor {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
-        let param_arr = obj_req(map, "parameters")?.as_array()?;
+        let map = val.req_object()?;
+        let param_arr = obj_req(map, "parameters")?.req_array()?;
         let mut parameters = Vec::with_capacity(param_arr.len());
         for p in param_arr {
             parameters.push(ParameterSpec::from_json_value(p)?);
         }
         let mut backends = Vec::new();
         if let Some(b_val) = map.get("backends") {
-            for b in b_val.as_array()? {
+            for b in b_val.req_array()? {
                 backends.push(BackendDescriptor::from_json_value(b)?);
             }
         }
@@ -1353,14 +1353,14 @@ impl CapabilityRegistry {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let schema_version = obj_req_str(map, "schema_version")?.to_string();
         if schema_version != CAPABILITY_SCHEMA_VERSION {
             return Err(AgentError::UnsupportedSchemaVersion(schema_version));
         }
         let registry_id = obj_opt_str(map, "registry_id")?
             .unwrap_or_else(|| "broadsword.agent_api.v1".to_string());
-        let caps_obj = obj_req(map, "capabilities")?.as_object()?;
+        let caps_obj = obj_req(map, "capabilities")?.req_object()?;
         let mut capabilities = BTreeMap::new();
         for (id, item) in caps_obj {
             let desc = CapabilityDescriptor::from_json_value(item)?;

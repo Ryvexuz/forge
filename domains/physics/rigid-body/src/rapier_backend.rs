@@ -8,10 +8,10 @@ use crate::{PhysicsError, Quat, Vec3};
 /// Replaceable rigid-body physics solver backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RigidBackend {
-    /// Deterministic `f64` SAP broadphase + GJK/EPA + sequential-impulse PGS solver.
-    #[default]
+    /// Explicit determinism-oracle `f64` SAP broadphase + GJK/EPA + sequential-impulse PGS solver.
     BuiltinPgs,
-    /// `rapier3d 0.36.1` (Apache-2.0) BVH broadphase + Parry narrowphase + impulse PGS/CCD solver.
+    /// Canonical `rapier3d 0.36.1` (Apache-2.0) BVH broadphase + Parry narrowphase + impulse PGS/CCD solver.
+    #[default]
     Rapier3d,
 }
 

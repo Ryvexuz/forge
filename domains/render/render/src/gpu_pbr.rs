@@ -1234,26 +1234,4 @@ fn transpose_normal_mat4(m: &Mat4) -> [[f32; 4]; 4] {
     ]
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = (bits >> 10) & 0x1f;
-    let mant = (bits & 0x03ff) as u32;
-    let out_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = 113u32;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | (e << 23) | ((m & 0x03ff) << 13)
-        }
-    } else if exp == 0x1f {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | (((exp as u32) + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(out_bits)
-}
+use foundation::f16::f16_to_f32;

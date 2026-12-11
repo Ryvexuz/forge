@@ -5,10 +5,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use debugger_profiler::dap::JsonValueDapExt;
 use debugger_profiler::{
-    JsonValue, LldbDapClient, LldbDapError, LldbDapEvent, clang_executable, encode_dap_frame,
-    lldb_dap_executable, parse_json, query_lldb_dap_version, read_dap_frame, resolve_lldb_dap_dir,
-    resolve_lldb_dap_dir_from,
+    JsonValue, LldbDapClient, LldbDapError, LldbDapEvent,
+    clang_executable, encode_dap_frame, lldb_dap_executable, parse_json, query_lldb_dap_version,
+    read_dap_frame, resolve_lldb_dap_dir, resolve_lldb_dap_dir_from,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);

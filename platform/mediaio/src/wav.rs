@@ -50,6 +50,36 @@ impl fmt::Display for WavError {
 
 impl std::error::Error for WavError {}
 
+/// Encodes mono 16-bit signed PCM samples into a canonical 44-byte header RIFF/WAVE payload.
+pub fn encode_pcm16_wav_bytes(sample_rate: u32, mono_samples: &[i16]) -> Vec<u8> {
+    encode_pcm16_wav_with_channels(sample_rate, 1, mono_samples)
+}
+
+/// Encodes stereo interleaved 16-bit signed PCM samples (`[L0, R0, L1, R1, ...]`)
+/// into a canonical 44-byte header RIFF/WAVE payload, truncating an odd trailing sample if needed.
+pub fn encode_pcm16_stereo_wav_bytes(sample_rate: u32, stereo_interleaved: &[i16]) -> Vec<u8> {
+    encode_pcm16_wav_with_channels(sample_rate, 2, stereo_interleaved)
+}
+
+fn encode_pcm16_wav_with_channels(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let aligned_len = if channels > 1 {
+        samples.len() - (samples.len() % channels as usize)
+    } else {
+        samples.len()
+    };
+    let mut data = Vec::with_capacity(aligned_len * 2);
+    for &s in &samples[..aligned_len] {
+        data.extend_from_slice(&s.to_le_bytes());
+    }
+    let buf = AudioBuffer {
+        sample_rate,
+        channels,
+        format: AudioSampleFormat::I16,
+        data,
+    };
+    encode_wav(&buf).expect("valid PCM16 WAV buffer")
+}
+
 /// Encodes `buf` into a canonical 44-byte RIFF/WAVE stream preserving every sample bit.
 pub fn encode_wav(buf: &AudioBuffer) -> Result<Vec<u8>, WavError> {
     if buf.channels == 0 || buf.sample_rate == 0 {

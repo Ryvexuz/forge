@@ -1,8 +1,6 @@
-//! Linear f32 RGBA buffer, bilinear sampling, Over blend, and stored-deflate PNG codec.
+//! Linear f32 RGBA buffer, bilinear sampling, Over blend, and PNG codec backed by `mediaio::png`.
 
 use std::fmt;
-
-const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageRgba {
@@ -133,159 +131,28 @@ impl ImageRgba {
     }
 }
 
-#[must_use]
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-#[must_use]
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffff_u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-#[must_use]
-fn adler32(data: &[u8]) -> u32 {
-    let (mut s1, mut s2) = (1_u32, 0_u32);
-    for &b in data {
-        s1 = (s1 + u32::from(b)) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
-}
+pub use foundation::hash::fnv1a64;
 
 pub fn encode_png(img: &ImageRgba) -> Vec<u8> {
     let rgba8 = img.to_rgba8();
-    let mut scan = Vec::with_capacity(img.height * (1 + img.width * 4));
-    for y in 0..img.height {
-        scan.push(0);
-        for x in 0..img.width {
-            scan.extend_from_slice(&rgba8[y * img.width + x]);
-        }
+    let mut flat = Vec::with_capacity(rgba8.len() * 4);
+    for px in &rgba8 {
+        flat.extend_from_slice(px);
     }
-    let mut zlib = vec![0x78, 0x01];
-    let mut off = 0;
-    while off < scan.len() {
-        let take = (scan.len() - off).min(65535);
-        zlib.push(u8::from(off + take == scan.len()));
-        let len16 = take as u16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&(!len16).to_le_bytes());
-        zlib.extend_from_slice(&scan[off..off + take]);
-        off += take;
-    }
-    zlib.extend_from_slice(&adler32(&scan).to_be_bytes());
-
-    let mut out = PNG_SIG.to_vec();
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&(img.width as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(img.height as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    write_chunk(&mut out, b"IHDR", &ihdr);
-    write_chunk(&mut out, b"IDAT", &zlib);
-    write_chunk(&mut out, b"IEND", &[]);
-    out
+    mediaio::export_rgba_png_bytes(img.width as u32, img.height as u32, &flat)
+        .expect("valid compositor ImageRgba PNG")
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<[u8; 4]>), ImageError> {
-    if bytes.len() < 8 || bytes[..8] != PNG_SIG {
-        return Err(ImageError::CorruptPng("bad signature"));
+    let img = mediaio::png::decode_png(bytes, &mediaio::limits::DecodeLimits::standard_4k())
+        .map_err(|_| ImageError::CorruptPng("mediaio PNG decode failed"))?;
+    if img.channels != 4 || img.sample != mediaio::image::SampleFormat::U8 {
+        return Err(ImageError::CorruptPng("unsupported PNG format"));
     }
-    let mut pos = 8;
-    let (mut w, mut h) = (0_usize, 0_usize);
-    let mut zlib = Vec::new();
-    let (mut ihdr, mut iend) = (false, false);
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        if pos + 8 + len > bytes.len() {
-            return Err(ImageError::CorruptPng("truncated chunk"));
-        }
-        let kind: [u8; 4] = bytes[pos..pos + 4].try_into().unwrap();
-        let data = &bytes[pos + 4..pos + 4 + len];
-        let ecrc = u32::from_be_bytes(bytes[pos + 4 + len..pos + 8 + len].try_into().unwrap());
-        if crc32(&bytes[pos..pos + 4 + len]) != ecrc {
-            return Err(ImageError::CorruptPng("CRC mismatch"));
-        }
-        pos += 8 + len;
-        match &kind {
-            b"IHDR" => {
-                if data.len() != 13 || data[8] != 8 || data[9] != 6 {
-                    return Err(ImageError::CorruptPng("unsupported IHDR"));
-                }
-                w = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
-                h = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
-                ihdr = true;
-            }
-            b"IDAT" => zlib.extend_from_slice(data),
-            b"IEND" => {
-                iend = true;
-                break;
-            }
-            _ => {}
-        }
-    }
-    if !ihdr || !iend || w == 0 || h == 0 || zlib.len() < 6 {
-        return Err(ImageError::CorruptPng("missing chunks"));
-    }
-    let mut zp = 2;
-    let mut raw = Vec::new();
-    while zp + 5 <= zlib.len() - 4 {
-        let bfinal = zlib[zp] & 1;
-        if (zlib[zp] >> 1) & 3 != 0 {
-            return Err(ImageError::CorruptPng("unsupported compression"));
-        }
-        let blen = u16::from_le_bytes([zlib[zp + 1], zlib[zp + 2]]) as usize;
-        let bnlen = u16::from_le_bytes([zlib[zp + 3], zlib[zp + 4]]);
-        if (blen as u16) != !bnlen {
-            return Err(ImageError::CorruptPng("stored len mismatch"));
-        }
-        zp += 5;
-        if zp + blen > zlib.len() - 4 {
-            return Err(ImageError::CorruptPng("truncated deflate"));
-        }
-        raw.extend_from_slice(&zlib[zp..zp + blen]);
-        zp += blen;
-        if bfinal == 1 {
-            break;
-        }
-    }
-    if adler32(&raw) != u32::from_be_bytes(zlib[zlib.len() - 4..].try_into().unwrap()) {
-        return Err(ImageError::CorruptPng("Adler32 mismatch"));
-    }
-    let stride = 1 + w * 4;
-    if raw.len() != h * stride {
-        return Err(ImageError::CorruptPng("scanline mismatch"));
-    }
-    let mut px = Vec::with_capacity(w * h);
-    for y in 0..h {
-        if raw[y * stride] != 0 {
-            return Err(ImageError::CorruptPng("bad filter"));
-        }
-        for x in 0..w {
-            let i = y * stride + 1 + x * 4;
-            px.push([raw[i], raw[i + 1], raw[i + 2], raw[i + 3]]);
-        }
-    }
-    Ok((w, h, px))
-}
-
-fn write_chunk(dst: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let s = dst.len();
-    dst.extend_from_slice(kind);
-    dst.extend_from_slice(data);
-    dst.extend_from_slice(&crc32(&dst[s..]).to_be_bytes());
+    let px = img
+        .data
+        .chunks_exact(4)
+        .map(|c| [c[0], c[1], c[2], c[3]])
+        .collect();
+    Ok((img.width as usize, img.height as usize, px))
 }

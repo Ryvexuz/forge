@@ -4,6 +4,7 @@ use crate::clip::{AnimationClip, JointTrack};
 use crate::math::{Mat4, Quat, Transform, Vec3};
 use crate::skeleton::{Joint, Skeleton};
 use crate::AnimError;
+use foundation::json::{JsonValue, parse_json};
 use std::collections::BTreeMap;
 
 /// Imported rigged character asset returned by `import_rigged_gltf`.
@@ -14,218 +15,38 @@ pub struct ImportedCharacter {
     pub clips: Vec<AnimationClip>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(BTreeMap<String, Json>),
+trait GltfJsonExt {
+    fn as_obj(&self) -> Result<&BTreeMap<String, JsonValue>, AnimError>;
+    fn as_arr(&self) -> Result<&[JsonValue], AnimError>;
+    fn as_gltf_str(&self) -> Result<&str, AnimError>;
+    fn as_gltf_usize(&self) -> Result<usize, AnimError>;
+    fn as_gltf_f64(&self) -> Result<f64, AnimError>;
 }
 
-impl Json {
-    fn as_obj(&self) -> Result<&BTreeMap<String, Json>, AnimError> {
-        match self {
-            Self::Obj(m) => Ok(m),
-            _ => Err(AnimError::MalformedFormat("expected JSON object".into())),
-        }
+impl GltfJsonExt for JsonValue {
+    fn as_obj(&self) -> Result<&BTreeMap<String, JsonValue>, AnimError> {
+        self.as_object()
+            .ok_or_else(|| AnimError::MalformedFormat("expected JSON object".into()))
     }
 
-    fn as_arr(&self) -> Result<&[Json], AnimError> {
-        match self {
-            Self::Arr(a) => Ok(a),
-            _ => Err(AnimError::MalformedFormat("expected JSON array".into())),
-        }
+    fn as_arr(&self) -> Result<&[JsonValue], AnimError> {
+        self.as_array()
+            .ok_or_else(|| AnimError::MalformedFormat("expected JSON array".into()))
     }
 
-    fn as_str(&self) -> Result<&str, AnimError> {
-        match self {
-            Self::Str(s) => Ok(s),
-            _ => Err(AnimError::MalformedFormat("expected JSON string".into())),
-        }
+    fn as_gltf_str(&self) -> Result<&str, AnimError> {
+        self.as_str()
+            .ok_or_else(|| AnimError::MalformedFormat("expected JSON string".into()))
     }
 
-    fn as_usize(&self) -> Result<usize, AnimError> {
-        match self {
-            Self::Num(n) if n.is_finite() && *n >= 0.0 && (*n - n.trunc()).abs() == 0.0 => {
-                Ok(*n as usize)
-            }
-            _ => Err(AnimError::MalformedFormat("expected non-negative integer".into())),
-        }
+    fn as_gltf_usize(&self) -> Result<usize, AnimError> {
+        self.as_usize()
+            .ok_or_else(|| AnimError::MalformedFormat("expected non-negative integer".into()))
     }
 
-    fn as_f64(&self) -> Result<f64, AnimError> {
-        match self {
-            Self::Num(n) if n.is_finite() => Ok(*n),
-            _ => Err(AnimError::MalformedFormat("expected finite JSON number".into())),
-        }
-    }
-}
-
-struct Parser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            bytes: input.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect(&mut self, byte: u8) -> Result<(), AnimError> {
-        self.skip_ws();
-        if self.bytes.get(self.pos).copied() == Some(byte) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(AnimError::MalformedFormat(format!(
-                "expected '{}' at byte {}",
-                byte as char, self.pos
-            )))
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<Json, AnimError> {
-        if depth > 64 {
-            return Err(AnimError::MalformedFormat("JSON nesting depth exceeded".into()));
-        }
-        let b = self
-            .peek()
-            .ok_or_else(|| AnimError::MalformedFormat("unexpected end of JSON".into()))?;
-        match b {
-            b'{' => {
-                self.pos += 1;
-                let mut map = BTreeMap::new();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Ok(Json::Obj(map));
-                }
-                loop {
-                    let key = self.parse_string()?;
-                    self.expect(b':')?;
-                    let val = self.parse_value(depth + 1)?;
-                    map.insert(key, val);
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
-                            self.pos += 1;
-                            break;
-                        }
-                        _ => return Err(AnimError::MalformedFormat("expected ',' or '}'".into())),
-                    }
-                }
-                Ok(Json::Obj(map))
-            }
-            b'[' => {
-                self.pos += 1;
-                let mut arr = Vec::new();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(Json::Arr(arr));
-                }
-                loop {
-                    arr.push(self.parse_value(depth + 1)?);
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            break;
-                        }
-                        _ => return Err(AnimError::MalformedFormat("expected ',' or ']'".into())),
-                    }
-                }
-                Ok(Json::Arr(arr))
-            }
-            b'"' => Ok(Json::Str(self.parse_string()?)),
-            b't' => self.parse_lit(b"true", Json::Bool(true)),
-            b'f' => self.parse_lit(b"false", Json::Bool(false)),
-            b'n' => self.parse_lit(b"null", Json::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(AnimError::MalformedFormat(format!(
-                "unexpected token '{}' at {}",
-                b as char, self.pos
-            ))),
-        }
-    }
-
-    fn parse_lit(&mut self, lit: &[u8], val: Json) -> Result<Json, AnimError> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(AnimError::MalformedFormat("invalid literal".into()))
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, AnimError> {
-        self.expect(b'"')?;
-        let mut s = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(s),
-                b'\\' => {
-                    let esc = *self
-                        .bytes
-                        .get(self.pos)
-                        .ok_or_else(|| AnimError::MalformedFormat("dangling escape".into()))?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => s.push('"'),
-                        b'\\' => s.push('\\'),
-                        b'/' => s.push('/'),
-                        b'n' => s.push('\n'),
-                        b'r' => s.push('\r'),
-                        b't' => s.push('\t'),
-                        _ => return Err(AnimError::MalformedFormat("unsupported escape".into())),
-                    }
-                }
-                _ => s.push(b as char),
-            }
-        }
-        Err(AnimError::MalformedFormat("unterminated string".into()))
-    }
-
-    fn parse_number(&mut self) -> Result<Json, AnimError> {
-        let start = self.pos;
-        if self.bytes.get(self.pos) == Some(&b'-') {
-            self.pos += 1;
-        }
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-            )
-        {
-            self.pos += 1;
-        }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| AnimError::MalformedFormat("non-utf8 number".into()))?;
-        let val: f64 = slice
-            .parse()
-            .map_err(|_| AnimError::MalformedFormat(format!("invalid number '{slice}'")))?;
-        if !val.is_finite() {
-            return Err(AnimError::NonFinite("JSON number is non-finite".into()));
-        }
-        Ok(Json::Num(val))
+    fn as_gltf_f64(&self) -> Result<f64, AnimError> {
+        self.as_f64()
+            .ok_or_else(|| AnimError::MalformedFormat("expected finite JSON number".into()))
     }
 }
 
@@ -258,8 +79,8 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, AnimError> {
 
 fn read_accessor_f32s(
     accessor_idx: usize,
-    accessors: &[Json],
-    views: &[Json],
+    accessors: &[JsonValue],
+    views: &[JsonValue],
     buffers: &[Vec<u8>],
 ) -> Result<(usize, String, Vec<f32>), AnimError> {
     let acc = accessors
@@ -269,7 +90,7 @@ fn read_accessor_f32s(
     let comp_type = acc
         .get("componentType")
         .ok_or_else(|| AnimError::MalformedFormat("missing componentType".into()))?
-        .as_usize()?;
+        .as_gltf_usize()?;
     if comp_type != 5126 {
         return Err(AnimError::MalformedFormat(format!(
             "only FLOAT (5126) accessors supported, got {comp_type}"
@@ -278,11 +99,11 @@ fn read_accessor_f32s(
     let count = acc
         .get("count")
         .ok_or_else(|| AnimError::MalformedFormat("missing accessor count".into()))?
-        .as_usize()?;
+        .as_gltf_usize()?;
     let acc_type = acc
         .get("type")
         .ok_or_else(|| AnimError::MalformedFormat("missing accessor type".into()))?
-        .as_str()?
+        .as_gltf_str()?
         .to_owned();
     let lanes = match acc_type.as_str() {
         "SCALAR" => 1,
@@ -298,7 +119,7 @@ fn read_accessor_f32s(
     let bv_idx = acc
         .get("bufferView")
         .ok_or_else(|| AnimError::MalformedFormat("missing bufferView".into()))?
-        .as_usize()?;
+        .as_gltf_usize()?;
     let bv = views
         .get(bv_idx)
         .ok_or_else(|| AnimError::MalformedFormat("bufferView out of range".into()))?
@@ -306,12 +127,12 @@ fn read_accessor_f32s(
     let buf_idx = bv
         .get("buffer")
         .ok_or_else(|| AnimError::MalformedFormat("missing buffer index".into()))?
-        .as_usize()?;
+        .as_gltf_usize()?;
     let buf = buffers
         .get(buf_idx)
         .ok_or_else(|| AnimError::MalformedFormat("buffer index out of range".into()))?;
-    let bv_offset = bv.get("byteOffset").map(Json::as_usize).transpose()?.unwrap_or(0);
-    let acc_offset = acc.get("byteOffset").map(Json::as_usize).transpose()?.unwrap_or(0);
+    let bv_offset = bv.get("byteOffset").map(JsonValue::as_gltf_usize).transpose()?.unwrap_or(0);
+    let acc_offset = acc.get("byteOffset").map(JsonValue::as_gltf_usize).transpose()?.unwrap_or(0);
     let start = bv_offset + acc_offset;
     let floats = count * lanes;
     let byte_len = floats * 4;
@@ -331,14 +152,13 @@ fn read_accessor_f32s(
 
 /// Imports a rigged glTF 2.0 JSON document (with inline data URI or external `bin_bytes`).
 pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<ImportedCharacter, AnimError> {
-    let mut parser = Parser::new(gltf_text);
-    let root = parser.parse_value(0)?;
+    let root = parse_json(gltf_text).map_err(|e| AnimError::MalformedFormat(e.0))?;
     let obj = root.as_obj()?;
 
     for key in ["extensionsRequired", "extensionsUsed"] {
         if let Some(ext_val) = obj.get(key) {
             if let Some(ext) = ext_val.as_arr()?.first() {
-                return Err(AnimError::UnsupportedExtension(ext.as_str()?.to_owned()));
+                return Err(AnimError::UnsupportedExtension(ext.as_gltf_str()?.to_owned()));
             }
         }
     }
@@ -349,7 +169,7 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
             let bobj = b.as_obj()?;
             match bobj.get("uri") {
                 Some(uri) => {
-                    let u = uri.as_str()?;
+                    let u = uri.as_gltf_str()?;
                     if let Some((_, payload)) = u.split_once(";base64,") {
                         buffers.push(decode_base64(payload)?);
                     } else {
@@ -363,12 +183,12 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
 
     let views = obj
         .get("bufferViews")
-        .map(Json::as_arr)
+        .map(JsonValue::as_arr)
         .transpose()?
         .unwrap_or(&[]);
     let accessors = obj
         .get("accessors")
-        .map(Json::as_arr)
+        .map(JsonValue::as_arr)
         .transpose()?
         .unwrap_or(&[]);
     let nodes = obj
@@ -389,12 +209,12 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
         .ok_or_else(|| AnimError::MalformedFormat("skin missing joints".into()))?
         .as_arr()?
         .iter()
-        .map(Json::as_usize)
+        .map(JsonValue::as_gltf_usize)
         .collect::<Result<Vec<_>, _>>()?;
 
     let inv_binds: Vec<Mat4> = if let Some(ibm_acc) = skin0.get("inverseBindMatrices") {
         let (count, acc_type, vals) =
-            read_accessor_f32s(ibm_acc.as_usize()?, accessors, views, &buffers)?;
+            read_accessor_f32s(ibm_acc.as_gltf_usize()?, accessors, views, &buffers)?;
         if acc_type != "MAT4" || count != skin_joints.len() {
             return Err(AnimError::MalformedFormat(
                 "inverseBindMatrices count/type mismatch".into(),
@@ -426,7 +246,7 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
     for (ni, n) in nodes.iter().enumerate() {
         if let Some(children) = n.as_obj()?.get("children") {
             for ch in children.as_arr()? {
-                let ci = ch.as_usize()?;
+                let ci = ch.as_gltf_usize()?;
                 if ci < parent_node.len() {
                     parent_node[ci] = Some(ni);
                 }
@@ -441,29 +261,34 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
             .ok_or_else(|| AnimError::MalformedFormat("skin joint node out of range".into()))?
             .as_obj()?;
         let name = match nobj.get("name") {
-            Some(v) => v.as_str()?.to_owned(),
+            Some(v) => v.as_gltf_str()?.to_owned(),
             None => format!("joint_{ji}"),
         };
         let parent = parent_node[ni].and_then(|pn| node_to_joint.get(&pn).copied());
         let translation = match nobj.get("translation") {
             Some(v) => {
                 let a = v.as_arr()?;
-                Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?)
+                Vec3::new(a[0].as_gltf_f64()?, a[1].as_gltf_f64()?, a[2].as_gltf_f64()?)
             }
             None => Vec3::ZERO,
         };
         let rotation = match nobj.get("rotation") {
             Some(v) => {
                 let a = v.as_arr()?;
-                Quat::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?)
-                    .normalized()
+                Quat::new(
+                    a[0].as_gltf_f64()?,
+                    a[1].as_gltf_f64()?,
+                    a[2].as_gltf_f64()?,
+                    a[3].as_gltf_f64()?,
+                )
+                .normalized()
             }
             None => Quat::IDENTITY,
         };
         let scale = match nobj.get("scale") {
             Some(v) => {
                 let a = v.as_arr()?;
-                Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?)
+                Vec3::new(a[0].as_gltf_f64()?, a[1].as_gltf_f64()?, a[2].as_gltf_f64()?)
             }
             None => Vec3::ONE,
         };
@@ -485,7 +310,7 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
         for (ai, anim) in anims.as_arr()?.iter().enumerate() {
             let aobj = anim.as_obj()?;
             let name = match aobj.get("name") {
-                Some(v) => v.as_str()?.to_owned(),
+                Some(v) => v.as_gltf_str()?.to_owned(),
                 None => format!("clip_{ai}"),
             };
             let samplers = aobj
@@ -505,7 +330,7 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
                 let sampler_idx = cobj
                     .get("sampler")
                     .ok_or_else(|| AnimError::MalformedFormat("channel missing sampler".into()))?
-                    .as_usize()?;
+                    .as_gltf_usize()?;
                 let target = cobj
                     .get("target")
                     .ok_or_else(|| AnimError::MalformedFormat("channel missing target".into()))?
@@ -513,14 +338,14 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
                 let node_idx = target
                     .get("node")
                     .ok_or_else(|| AnimError::MalformedFormat("target missing node".into()))?
-                    .as_usize()?;
+                    .as_gltf_usize()?;
                 let Some(&joint_idx) = node_to_joint.get(&node_idx) else {
                     continue;
                 };
                 let path = target
                     .get("path")
                     .ok_or_else(|| AnimError::MalformedFormat("target missing path".into()))?
-                    .as_str()?;
+                    .as_gltf_str()?;
 
                 let sobj = samplers
                     .get(sampler_idx)
@@ -529,11 +354,11 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
                 let in_acc = sobj
                     .get("input")
                     .ok_or_else(|| AnimError::MalformedFormat("sampler missing input".into()))?
-                    .as_usize()?;
+                    .as_gltf_usize()?;
                 let out_acc = sobj
                     .get("output")
                     .ok_or_else(|| AnimError::MalformedFormat("sampler missing output".into()))?
-                    .as_usize()?;
+                    .as_gltf_usize()?;
 
                 let (t_count, t_type, times) =
                     read_accessor_f32s(in_acc, accessors, views, &buffers)?;

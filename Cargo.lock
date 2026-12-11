@@ -40,6 +40,7 @@ name = "agent-api"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "foundation",
  "live-link",
 ]
 
@@ -124,6 +125,7 @@ dependencies = [
 name = "asset-db"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "lz4_flex",
  "rkyv",
 ]
@@ -364,6 +366,7 @@ dependencies = [
 name = "code-editor"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "tree-sitter",
  "tree-sitter-json",
  "tree-sitter-python",
@@ -390,6 +393,10 @@ dependencies = [
 [[package]]
 name = "compositor"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+ "mediaio",
+]
 
 [[package]]
 name = "constant_time_eq"
@@ -524,6 +531,9 @@ dependencies = [
 [[package]]
 name = "daw"
 version = "0.1.0"
+dependencies = [
+ "mediaio",
+]
 
 [[package]]
 name = "debugger-profiler"
@@ -948,6 +958,7 @@ dependencies = [
  "asset-db",
  "live-link",
  "mediaio",
+ "window-input",
 ]
 
 [[package]]
@@ -1582,6 +1593,7 @@ name = "live-link"
 version = "0.1.0"
 dependencies = [
  "asset-db",
+ "foundation",
 ]
 
 [[package]]
@@ -2052,6 +2064,7 @@ name = "numerics"
 version = "0.1.0"
 dependencies = [
  "faer",
+ "foundation",
  "rustfft",
 ]
 
@@ -2626,6 +2639,7 @@ dependencies = [
  "image",
  "pollster",
  "wgpu",
+ "window-input",
 ]
 
 [[package]]
@@ -2645,6 +2659,7 @@ dependencies = [
 name = "rigid-body"
 version = "0.1.0"
 dependencies = [
+ "foundation",
  "rapier3d",
 ]
 
@@ -3109,6 +3124,7 @@ dependencies = [
  "agent-api",
  "asset-db",
  "live-link",
+ "mediaio",
 ]
 
 [[package]]
@@ -3187,6 +3203,7 @@ name = "texture-author"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "mediaio",
  "scene",
 ]
 
@@ -3574,6 +3591,8 @@ name = "vector2d"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "foundation",
+ "mediaio",
  "pollster",
  "wgpu",
 ]

@@ -12,6 +12,7 @@ name = "replay_probe"
 path = "src/bin/replay_probe.rs"
 
 [dependencies]
+foundation = { path = "../../../core/foundation" }
 rapier3d = "0.36.1"
 
 [dev-dependencies]

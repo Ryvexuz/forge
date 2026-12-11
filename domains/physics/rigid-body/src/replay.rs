@@ -1332,7 +1332,7 @@ pub fn load_scene_from_text(
         let base_center = parse_csv3(get("base_center")?, "base_center")?;
         let step_y = parse_strict_f64(get("step_y")?, "step_y")?;
 
-        let mut world = World::new(settings.clone(), gravity)?;
+        let mut world = World::new_determinism_oracle(settings.clone(), gravity)?;
         let mut plane = BodyDesc::static_plane(plane_normal, plane_offset);
         plane.restitution = restitution;
         plane.friction = friction;
@@ -1383,7 +1383,7 @@ pub fn load_scene_from_text(
     )?;
     let _ = settings.validate_dt(dt)?;
 
-    let mut world = World::new(settings.clone(), gravity)?;
+    let mut world = World::new_determinism_oracle(settings.clone(), gravity)?;
 
     for (sec_name, bmap) in &sections {
         if !sec_name.starts_with("body:") {
@@ -1561,7 +1561,7 @@ mod tests {
     fn compare_r31t_streams_rejects_identical_corrupted_records() {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let settings = Rigid31Settings::load_from_crate_dir(crate_dir).unwrap();
-        let mut world = World::new(settings.clone(), Vec3::ZERO).unwrap();
+        let mut world = World::new_determinism_oracle(settings.clone(), Vec3::ZERO).unwrap();
         let a = world
             .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::ZERO))
             .unwrap();

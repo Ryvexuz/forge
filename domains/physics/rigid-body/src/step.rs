@@ -22,7 +22,17 @@ pub struct World {
 }
 
 impl World {
+    /// Creates a rigid-body world using the canonical default backend (`RigidBackend::Rapier3d`).
     pub fn new(settings: Rigid31Settings, gravity: Vec3) -> Result<Self, PhysicsError> {
+        Self::with_backend(settings, gravity, RigidBackend::default())
+    }
+
+    /// Creates a world explicitly pinned to the `BuiltinPgs` `f64` determinism oracle
+    /// (retained for `R31T` golden replay verification and analytical differential comparison).
+    pub fn new_determinism_oracle(
+        settings: Rigid31Settings,
+        gravity: Vec3,
+    ) -> Result<Self, PhysicsError> {
         Self::with_backend(settings, gravity, RigidBackend::BuiltinPgs)
     }
 
@@ -374,7 +384,7 @@ mod tests {
     ) -> (f64, f64, f64) {
         let settings = crate_settings();
         let dt = settings.rigid31_step_seconds;
-        let mut world = World::new(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+        let mut world = World::new_determinism_oracle(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
         let mut plane = BodyDesc::static_plane(Vec3::Y, 0.0);
         plane.restitution = 0.0;
         plane.friction = 0.5;
@@ -446,7 +456,7 @@ mod tests {
     fn elastic_box_across_air_gap_does_not_lose_velocity_and_bounces() {
         let settings = crate_settings();
         let dt = settings.rigid31_step_seconds;
-        let mut world = World::new(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+        let mut world = World::new_determinism_oracle(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
 
         let mut plane = BodyDesc::static_plane(Vec3::Y, 0.0);
         plane.restitution = 0.8;

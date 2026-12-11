@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use agent_api::{JsonValue, parse_json};
+use agent_api::{AgentJsonValueExt, JsonValue, parse_json};
 use asset_db::{fnv1a_64, sha256_hex};
 use live_link::import_glb_mesh_bytes;
 use live_link::level::PlayableLevel;
@@ -64,7 +64,7 @@ fn validate_pkg_rel_path(rel: &str) -> Result<PathBuf, String> {
 }
 
 fn json_obj_field<'a>(val: &'a JsonValue, key: &str) -> Result<&'a JsonValue, String> {
-    val.as_object()
+    val.req_object()
         .map_err(|e| e.to_string())?
         .get(key)
         .ok_or_else(|| format!("manifest missing field '{key}'"))
@@ -83,17 +83,17 @@ pub fn run_manifest_smoke_session(
         .map_err(|e| format!("invalid export_manifest.json: {e}"))?;
 
     let schema = json_obj_field(&root_json, "schema_version")?
-        .as_u64()
+        .req_u64()
         .map_err(|e| e.to_string())?;
     if schema != 1 {
         return Err(format!("unsupported export_manifest schema_version {schema}"));
     }
 
     let is_authored = json_obj_field(&root_json, "is_authored_scene")?
-        .as_bool()
+        .req_bool()
         .map_err(|e| e.to_string())?;
     let is_demo = json_obj_field(&root_json, "is_demo_fallback")?
-        .as_bool()
+        .req_bool()
         .map_err(|e| e.to_string())?;
     if is_authored == is_demo {
         return Err("export_manifest.json invariant violated: is_authored_scene == is_demo_fallback".to_string());
@@ -101,13 +101,13 @@ pub fn run_manifest_smoke_session(
 
     let exe_obj = json_obj_field(&root_json, "executable")?;
     let exe_present = json_obj_field(exe_obj, "present")?
-        .as_bool()
+        .req_bool()
         .map_err(|e| e.to_string())?;
     if !exe_present {
         return Err("export_manifest.json reports executable.present=false".to_string());
     }
     let exe_pkg_path = json_obj_field(exe_obj, "package_path")?
-        .as_str()
+        .req_str()
         .map_err(|e| e.to_string())?;
     if exe_pkg_path != "broadsword-game.exe" && exe_pkg_path != "broadsword-game" {
         return Err(format!(
@@ -117,11 +117,11 @@ pub fn run_manifest_smoke_session(
 
     let scene_obj = json_obj_field(&root_json, "scene")?;
     let expected_level_name = json_obj_field(scene_obj, "level_name")?
-        .as_str()
+        .req_str()
         .map_err(|e| e.to_string())?
         .to_string();
     let expected_entity_count = json_obj_field(scene_obj, "entity_count")?
-        .as_usize()
+        .req_usize()
         .map_err(|e| e.to_string())?;
 
     let pkg_root = manifest_path
@@ -170,7 +170,7 @@ pub fn run_manifest_smoke_session(
     }
 
     let assets = json_obj_field(&root_json, "assets")?
-        .as_array()
+        .req_array()
         .map_err(|e| e.to_string())?;
 
     let mut level_bytes: Option<Vec<u8>> = None;
@@ -180,16 +180,16 @@ pub fn run_manifest_smoke_session(
 
     for entry in assets {
         let rel = json_obj_field(entry, "path")?
-            .as_str()
+            .req_str()
             .map_err(|e| e.to_string())?;
         let expected_size = json_obj_field(entry, "size_bytes")?
-            .as_usize()
+            .req_usize()
             .map_err(|e| e.to_string())?;
         let expected_sha = json_obj_field(entry, "sha256")?
-            .as_str()
+            .req_str()
             .map_err(|e| e.to_string())?;
         let expected_fnv = json_obj_field(entry, "fnv1a64")?
-            .as_str()
+            .req_str()
             .map_err(|e| e.to_string())?;
 
         let rel_pb = validate_pkg_rel_path(rel)?;

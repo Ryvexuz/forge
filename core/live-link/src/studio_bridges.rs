@@ -343,50 +343,6 @@ pub fn generate_synthetic_dem_ascii(
     Ok(out)
 }
 
-fn encode_pcm16_wav_with_channels(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
-    let aligned_len = if channels > 1 {
-        samples.len() - (samples.len() % channels as usize)
-    } else {
-        samples.len()
-    };
-    let slice = &samples[..aligned_len];
-    let data_bytes = (slice.len().saturating_mul(2)) as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
-    let block_align: u16 = 2u16.saturating_mul(channels);
-    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
-    let bits_per_sample: u16 = 16;
-
-    let mut buf = Vec::with_capacity(44 + slice.len() * 2);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&riff_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format = 1
-    buf.extend_from_slice(&channels.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&block_align.to_le_bytes());
-    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_bytes.to_le_bytes());
-    for &s in slice {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
-    buf
-}
-
-/// Encodes mono 16-bit signed PCM samples into a standard 44-byte header RIFF/WAVE payload.
-pub fn encode_pcm16_wav_bytes(sample_rate: u32, mono_samples: &[i16]) -> Vec<u8> {
-    encode_pcm16_wav_with_channels(sample_rate, 1, mono_samples)
-}
-
-/// Encodes stereo interleaved 16-bit signed PCM samples (`[L0, R0, L1, R1, ...]`)
-/// into a standard 44-byte header RIFF/WAVE payload, truncating an odd trailing sample if needed.
-pub fn encode_pcm16_stereo_wav_bytes(sample_rate: u32, stereo_interleaved: &[i16]) -> Vec<u8> {
-    encode_pcm16_wav_with_channels(sample_rate, 2, stereo_interleaved)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct EdlClipSpec<'a> {
     pub name: &'a str,
@@ -767,102 +723,6 @@ pub fn export_dem_contour_svg(
     Ok(out)
 }
 
-fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &b in chunk_type.iter().chain(data.iter()) {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg() & 0xEDB8_8320_u32;
-            crc = (crc >> 1) ^ mask;
-        }
-    }
-    !crc
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    let len = data.len() as u32;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65_521;
-    let mut a = 1_u32;
-    let mut b = 0_u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD_ADLER;
-        b = (b + a) % MOD_ADLER;
-    }
-    (b << 16) | a
-}
-
-/// Encodes an RGBA8 image into a valid standalone PNG byte stream using pure `std`
-/// (uncompressed stored-DEFLATE zlib blocks + IEEE CRC-32 + Adler-32).
-pub fn export_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("PNG dimensions must be non-zero".to_string());
-    }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "PNG pixel dimensions overflow".to_string())?;
-    if rgba.len() != expected {
-        return Err(format!(
-            "PNG RGBA slice len {} != expected {}",
-            rgba.len(),
-            expected
-        ));
-    }
-
-    let stride = width as usize * 4;
-    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
-    for row in 0..height as usize {
-        raw.push(0); // Filter type 0 (None)
-        let start = row * stride;
-        raw.extend_from_slice(&rgba[start..start + stride]);
-    }
-
-    let mut zlib = Vec::with_capacity(raw.len() + 64);
-    zlib.push(0x78); // CMF: 32K window, Deflate
-    zlib.push(0x01); // FLG: fastest, valid FCHECK ((0x78*256 + 0x01) % 31 == 0)
-
-    let mut pos = 0usize;
-    if raw.is_empty() {
-        zlib.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
-    } else {
-        while pos < raw.len() {
-            let chunk_len = (raw.len() - pos).min(65_535);
-            let is_final = u8::from(pos + chunk_len == raw.len());
-            let len_u16 = chunk_len as u16;
-            let nlen_u16 = !len_u16;
-            zlib.push(is_final);
-            zlib.extend_from_slice(&len_u16.to_le_bytes());
-            zlib.extend_from_slice(&nlen_u16.to_le_bytes());
-            zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
-            pos += chunk_len;
-        }
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-
-    let mut ihdr = [0_u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // color type: RGBA
-    ihdr[10] = 0; // compression
-    ihdr[11] = 0; // filter
-    ihdr[12] = 0; // interlace
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &zlib);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    Ok(png)
-}
-
 /// Decoded triangle mesh extracted from a binary glTF 2.0 (`.glb`) asset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GlbMeshData {
@@ -1191,233 +1051,7 @@ pub fn export_glb_textured_bytes(
     Ok(assemble_glb_container(json, bin))
 }
 
-#[derive(Debug, Clone)]
-enum JsonVal {
-    Null,
-    Bool,
-    Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
-}
-
-impl JsonVal {
-    fn as_obj(&self) -> Option<&BTreeMap<String, JsonVal>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_arr(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn as_usize(&self) -> Option<usize> {
-        match self {
-            Self::Num(v) if v.is_finite() && *v >= 0.0 && (*v - v.trunc()).abs() < 1e-6 => {
-                usize::try_from(*v as u64).ok()
-            }
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn expect(&mut self, ch: u8) -> Result<(), String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b) if b == ch => {
-                self.pos += 1;
-                Ok(())
-            }
-            _ => Err(format!("JSON expected '{}' at byte {}", ch as char, self.pos)),
-        }
-    }
-
-    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, String> {
-        if depth > 32 {
-            return Err("GLB JSON nesting exceeds limit (32)".to_string());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_obj(depth + 1),
-            Some(b'[') => self.parse_arr(depth + 1),
-            Some(b'"') => self.parse_str().map(JsonVal::Str),
-            Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
-                self.pos += 4;
-                Ok(JsonVal::Bool)
-            }
-            Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
-                self.pos += 5;
-                Ok(JsonVal::Bool)
-            }
-            Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
-                self.pos += 4;
-                Ok(JsonVal::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => self.parse_num(),
-            Some(other) => Err(format!(
-                "JSON unexpected byte 0x{other:02X} at {}",
-                self.pos
-            )),
-            None => Err("JSON unexpected EOF".to_string()),
-        }
-    }
-
-    fn parse_str(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'"' {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                let esc = *self
-                    .bytes
-                    .get(self.pos)
-                    .ok_or_else(|| "JSON unterminated escape".to_string())?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos..self.pos + 4)
-                            .ok_or_else(|| "JSON truncated \\u escape".to_string())?;
-                        self.pos += 4;
-                        let s = std::str::from_utf8(hex)
-                            .map_err(|_| "JSON invalid \\u escape".to_string())?;
-                        let cp = u32::from_str_radix(s, 16)
-                            .map_err(|_| "JSON invalid \\u hex".to_string())?;
-                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                    }
-                    _ => return Err(format!("JSON unsupported escape '\\{}'", esc as char)),
-                }
-            } else {
-                // Multi-byte UTF-8 passthrough
-                let start = self.pos - 1;
-                let char_len = if b < 0x80 {
-                    1
-                } else if (b & 0xE0) == 0xC0 {
-                    2
-                } else if (b & 0xF0) == 0xE0 {
-                    3
-                } else {
-                    4
-                };
-                let end = start + char_len;
-                let slice = self
-                    .bytes
-                    .get(start..end)
-                    .ok_or_else(|| "JSON invalid UTF-8".to_string())?;
-                let s = std::str::from_utf8(slice).map_err(|_| "JSON invalid UTF-8".to_string())?;
-                out.push_str(s);
-                self.pos = end;
-            }
-        }
-        Err("JSON unterminated string".to_string())
-    }
-
-    fn parse_num(&mut self) -> Result<JsonVal, String> {
-        let start = self.pos;
-        while let Some(b) = self.peek() {
-            if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "JSON invalid number bytes".to_string())?;
-        let val: f64 = s
-            .parse()
-            .map_err(|_| format!("JSON invalid number '{s}'"))?;
-        Ok(JsonVal::Num(val))
-    }
-
-    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.expect(b'[')?;
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_val(depth)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Arr(items));
-                }
-                _ => return Err(format!("JSON array syntax error at {}", self.pos)),
-            }
-        }
-    }
-
-    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, String> {
-        self.expect(b'{')?;
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_str()?;
-            self.expect(b':')?;
-            let val = self.parse_val(depth)?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonVal::Obj(map));
-                }
-                _ => return Err(format!("JSON object syntax error at {}", self.pos)),
-            }
-        }
-    }
-}
+use foundation::json::{JsonOptions, JsonValue, parse_json_with_options};
 
 struct GlbAccessorMeta<'a> {
     start: usize,
@@ -1429,51 +1063,51 @@ struct GlbAccessorMeta<'a> {
 }
 
 fn read_glb_accessor_meta<'a>(
-    root: &'a BTreeMap<String, JsonVal>,
+    root: &'a BTreeMap<String, JsonValue>,
     bin: &'a [u8],
     accessor_idx: usize,
 ) -> Result<GlbAccessorMeta<'a>, String> {
     let accessors = root
         .get("accessors")
-        .and_then(JsonVal::as_arr)
+        .and_then(JsonValue::as_array)
         .ok_or_else(|| "GLB missing accessors array".to_string())?;
     let acc = accessors
         .get(accessor_idx)
-        .and_then(JsonVal::as_obj)
+        .and_then(JsonValue::as_object)
         .ok_or_else(|| format!("GLB accessor {accessor_idx} out of range"))?;
 
     let bv_idx = acc
         .get("bufferView")
-        .and_then(JsonVal::as_usize)
+        .and_then(JsonValue::as_usize)
         .ok_or_else(|| format!("GLB accessor {accessor_idx} missing bufferView"))?;
     let count = acc
         .get("count")
-        .and_then(JsonVal::as_usize)
+        .and_then(JsonValue::as_usize)
         .ok_or_else(|| format!("GLB accessor {accessor_idx} missing count"))?;
     let comp_type = acc
         .get("componentType")
-        .and_then(JsonVal::as_usize)
+        .and_then(JsonValue::as_usize)
         .ok_or_else(|| format!("GLB accessor {accessor_idx} missing componentType"))?;
     let acc_type = acc
         .get("type")
-        .and_then(JsonVal::as_str)
+        .and_then(JsonValue::as_str)
         .ok_or_else(|| format!("GLB accessor {accessor_idx} missing type"))?;
-    let acc_off = acc.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
+    let acc_off = acc.get("byteOffset").and_then(JsonValue::as_usize).unwrap_or(0);
 
     let buffer_views = root
         .get("bufferViews")
-        .and_then(JsonVal::as_arr)
+        .and_then(JsonValue::as_array)
         .ok_or_else(|| "GLB missing bufferViews array".to_string())?;
     let bv = buffer_views
         .get(bv_idx)
-        .and_then(JsonVal::as_obj)
+        .and_then(JsonValue::as_object)
         .ok_or_else(|| format!("GLB bufferView {bv_idx} out of range"))?;
-    let bv_off = bv.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
+    let bv_off = bv.get("byteOffset").and_then(JsonValue::as_usize).unwrap_or(0);
     let bv_len = bv
         .get("byteLength")
-        .and_then(JsonVal::as_usize)
+        .and_then(JsonValue::as_usize)
         .ok_or_else(|| format!("GLB bufferView {bv_idx} missing byteLength"))?;
-    let stride = bv.get("byteStride").and_then(JsonVal::as_usize).unwrap_or(0);
+    let stride = bv.get("byteStride").and_then(JsonValue::as_usize).unwrap_or(0);
 
     let start = bv_off
         .checked_add(acc_off)
@@ -1495,7 +1129,7 @@ fn read_glb_accessor_meta<'a>(
 }
 
 fn read_glb_vec3_f32(
-    root: &BTreeMap<String, JsonVal>,
+    root: &BTreeMap<String, JsonValue>,
     bin: &[u8],
     accessor_idx: usize,
 ) -> Result<Vec<[f32; 3]>, String> {
@@ -1531,7 +1165,7 @@ fn read_glb_vec3_f32(
 }
 
 fn read_glb_colors(
-    root: &BTreeMap<String, JsonVal>,
+    root: &BTreeMap<String, JsonValue>,
     bin: &[u8],
     accessor_idx: usize,
 ) -> Result<Vec<[f32; 3]>, String> {
@@ -1568,7 +1202,7 @@ fn read_glb_colors(
 }
 
 fn read_glb_indices(
-    root: &BTreeMap<String, JsonVal>,
+    root: &BTreeMap<String, JsonValue>,
     bin: &[u8],
     accessor_idx: usize,
 ) -> Result<Vec<[u32; 3]>, String> {
@@ -1686,34 +1320,39 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
 
     let json_bytes = json_chunk.ok_or_else(|| "GLB missing JSON chunk".to_string())?;
     let bin = bin_chunk.ok_or_else(|| "GLB missing BIN chunk".to_string())?;
-    let mut parser = JsonParser {
-        bytes: json_bytes,
-        pos: 0,
-    };
-    let parsed = parser.parse_val(0)?;
+    let json_str = std::str::from_utf8(json_bytes)
+        .map_err(|_| "GLB JSON chunk is not valid UTF-8".to_string())?;
+    let parsed = parse_json_with_options(
+        json_str,
+        JsonOptions {
+            max_depth: 32,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.0)?;
     let root = parsed
-        .as_obj()
+        .as_object()
         .ok_or_else(|| "GLB root JSON must be an object".to_string())?;
 
     let meshes = root
         .get("meshes")
-        .and_then(JsonVal::as_arr)
+        .and_then(JsonValue::as_array)
         .ok_or_else(|| "GLB missing meshes array".to_string())?;
     let mesh0 = meshes
         .first()
-        .and_then(JsonVal::as_obj)
+        .and_then(JsonValue::as_object)
         .ok_or_else(|| "GLB meshes[0] missing".to_string())?;
     let mesh_name = mesh0
         .get("name")
-        .and_then(JsonVal::as_str)
+        .and_then(JsonValue::as_str)
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
             root.get("nodes")
-                .and_then(JsonVal::as_arr)
+                .and_then(JsonValue::as_array)
                 .and_then(|n| n.first())
-                .and_then(JsonVal::as_obj)
+                .and_then(JsonValue::as_object)
                 .and_then(|n| n.get("name"))
-                .and_then(JsonVal::as_str)
+                .and_then(JsonValue::as_str)
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or("glb_mesh")
@@ -1721,25 +1360,25 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
 
     let prim0 = mesh0
         .get("primitives")
-        .and_then(JsonVal::as_arr)
+        .and_then(JsonValue::as_array)
         .and_then(|p| p.first())
-        .and_then(JsonVal::as_obj)
+        .and_then(JsonValue::as_object)
         .ok_or_else(|| "GLB meshes[0].primitives[0] missing".to_string())?;
     let attrs = prim0
         .get("attributes")
-        .and_then(JsonVal::as_obj)
+        .and_then(JsonValue::as_object)
         .ok_or_else(|| "GLB primitive missing attributes".to_string())?;
 
     let pos_acc = attrs
         .get("POSITION")
-        .and_then(JsonVal::as_usize)
+        .and_then(JsonValue::as_usize)
         .ok_or_else(|| "GLB primitive missing POSITION accessor".to_string())?;
     let positions = read_glb_vec3_f32(root, bin, pos_acc)?;
     if positions.is_empty() {
         return Err("GLB mesh has zero vertices".to_string());
     }
 
-    let indices = if let Some(idx_acc) = prim0.get("indices").and_then(JsonVal::as_usize) {
+    let indices = if let Some(idx_acc) = prim0.get("indices").and_then(JsonValue::as_usize) {
         read_glb_indices(root, bin, idx_acc)?
     } else if positions.len().is_multiple_of(3) {
         (0..positions.len() / 3)
@@ -1761,7 +1400,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         }
     }
 
-    let normals = if let Some(norm_acc) = attrs.get("NORMAL").and_then(JsonVal::as_usize) {
+    let normals = if let Some(norm_acc) = attrs.get("NORMAL").and_then(JsonValue::as_usize) {
         let n = read_glb_vec3_f32(root, bin, norm_acc)?;
         if n.len() != n_verts {
             return Err("GLB NORMAL length mismatch".to_string());
@@ -1771,7 +1410,7 @@ pub fn import_glb_mesh_bytes(bytes: &[u8]) -> Result<GlbMeshData, String> {
         compute_area_normals(&positions, &indices)
     };
 
-    let colors = if let Some(col_acc) = attrs.get("COLOR_0").and_then(JsonVal::as_usize) {
+    let colors = if let Some(col_acc) = attrs.get("COLOR_0").and_then(JsonValue::as_usize) {
         let c = read_glb_colors(root, bin, col_acc)?;
         if c.len() != n_verts {
             return Err("GLB COLOR_0 length mismatch".to_string());

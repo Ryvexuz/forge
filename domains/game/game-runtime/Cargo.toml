@@ -11,6 +11,7 @@ asset-db = { path = "../../../core/asset-db" }
 live-link = { path = "../../../core/live-link" }
 agent-api = { path = "../../../core/agent-api" }
 mediaio = { path = "../../../platform/mediaio" }
+window-input = { path = "../../../platform/window-input" }
 
 [dev-dependencies]
 

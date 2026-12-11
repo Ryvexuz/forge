@@ -245,40 +245,6 @@ fn synthetic_dem_presets_parse_via_from_esri_ascii_dem_and_reject_invalid() {
 }
 
 #[test]
-fn pcm16_wav_encoder_writes_valid_riff_header_and_samples() {
-    use live_link::encode_pcm16_wav_bytes;
-
-    let samples: Vec<i16> = vec![0, 1234, -2468, 32767, -32768];
-    let wav = encode_pcm16_wav_bytes(22_050, &samples);
-    assert_eq!(wav.len(), 44 + samples.len() * 2);
-    assert_eq!(&wav[0..4], b"RIFF");
-    assert_eq!(
-        u32::from_le_bytes(wav[4..8].try_into().unwrap()),
-        36 + (samples.len() * 2) as u32
-    );
-    assert_eq!(&wav[8..12], b"WAVE");
-    assert_eq!(&wav[12..16], b"fmt ");
-    assert_eq!(u32::from_le_bytes(wav[16..20].try_into().unwrap()), 16);
-    assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
-    assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1); // mono
-    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 22_050);
-    assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 44_100);
-    assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2);
-    assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
-    assert_eq!(&wav[36..40], b"data");
-    assert_eq!(
-        u32::from_le_bytes(wav[40..44].try_into().unwrap()),
-        (samples.len() * 2) as u32
-    );
-
-    for (idx, &expected) in samples.iter().enumerate() {
-        let off = 44 + idx * 2;
-        let decoded = i16::from_le_bytes([wav[off], wav[off + 1]]);
-        assert_eq!(decoded, expected);
-    }
-}
-
-#[test]
 fn edl_and_pcb_gerber_excellon_exports_produce_valid_formats_and_reject_invalid() {
     use live_link::{
         EdlClipSpec, export_edl_text, export_pcb_excellon_drl, export_pcb_gerber_rs274x,
@@ -386,23 +352,8 @@ fn binary_stl_and_contour_svg_exports_validate_and_reject_bad_inputs() {
 }
 
 #[test]
-fn png_and_glb_exporters_emit_valid_headers_and_reject_bad_inputs() {
-    use live_link::{export_glb_bytes, export_rgba_png_bytes};
-
-    let rgba = vec![
-        255, 0, 0, 255, 0, 255, 0, 255,
-        0, 0, 255, 255, 255, 255, 255, 255,
-    ];
-    let png = export_rgba_png_bytes(2, 2, &rgba).expect("valid 2x2 PNG");
-    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-    assert_eq!(&png[12..16], b"IHDR");
-    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
-    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
-    assert!(png.windows(4).any(|w| w == b"IDAT"));
-    assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
-
-    assert!(export_rgba_png_bytes(0, 2, &rgba).is_err());
-    assert!(export_rgba_png_bytes(2, 2, &rgba[..4]).is_err());
+fn glb_exporters_emit_valid_headers_and_reject_bad_inputs() {
+    use live_link::export_glb_bytes;
 
     let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
     let normals = [[0.0, 0.0, 1.0]; 3];
@@ -431,12 +382,9 @@ fn png_and_glb_exporters_emit_valid_headers_and_reject_bad_inputs() {
 
 #[test]
 fn glb_textured_export_and_import_round_trip_and_hostile_rejections() {
-    use live_link::{export_glb_textured_bytes, export_rgba_png_bytes, import_glb_mesh_bytes};
+    use live_link::{export_glb_textured_bytes, import_glb_mesh_bytes};
 
-    let rgba = vec![
-        255, 40, 20, 255, 20, 220, 40, 255, 30, 80, 240, 255, 240, 240, 240, 255,
-    ];
-    let png = export_rgba_png_bytes(2, 2, &rgba).expect("valid PNG");
+    let png: [u8; 16] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, b'I', b'E', b'N', b'D'];
     let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.5, 1.0, 0.25]];
     let normals = [[0.0, 0.2425356, 0.9701425]; 3];
     let colors = [[0.9, 0.2, 0.1], [0.1, 0.8, 0.3], [0.2, 0.4, 0.95]];
@@ -504,30 +452,6 @@ fn parametric_gcode_exporter_emits_valid_rs274_and_rejects_bad_inputs() {
     assert!(export_parametric_gcode("", [0.24, 0.14, 0.08], 0.01).is_err());
     assert!(export_parametric_gcode("zero", [0.0, 0.14, 0.08], 0.01).is_err());
     assert!(export_parametric_gcode("big_r", [0.24, 0.14, 0.08], 0.05).is_err());
-}
-
-#[test]
-fn stereo_pcm16_wav_header_and_interleaved_channels_round_trip() {
-    use live_link::encode_pcm16_stereo_wav_bytes;
-
-    let samples = [1000_i16, -2000_i16, 3500_i16, -4500_i16, 12345_i16];
-    // Odd trailing sample (12345) should be truncated so frame count is integer.
-    let wav = encode_pcm16_stereo_wav_bytes(44_100, &samples);
-    assert_eq!(wav.len(), 44 + 4 * 2);
-    assert_eq!(&wav[0..4], b"RIFF");
-    assert_eq!(&wav[8..12], b"WAVE");
-    assert_eq!(&wav[12..16], b"fmt ");
-    assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 2);
-    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 44_100);
-    assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 44_100 * 4);
-    assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 4);
-    assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
-    assert_eq!(&wav[36..40], b"data");
-    assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 8);
-    assert_eq!(i16::from_le_bytes(wav[44..46].try_into().unwrap()), 1000);
-    assert_eq!(i16::from_le_bytes(wav[46..48].try_into().unwrap()), -2000);
-    assert_eq!(i16::from_le_bytes(wav[48..50].try_into().unwrap()), 3500);
-    assert_eq!(i16::from_le_bytes(wav[50..52].try_into().unwrap()), -4500);
 }
 
 #[test]

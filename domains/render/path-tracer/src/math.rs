@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+pub use foundation::aabb::DAabb3;
 pub use foundation::rng::Rng;
 pub use foundation::vec::DVec3 as Vec3;
 
@@ -101,37 +102,55 @@ impl Ray {
     }
 }
 
+/// Axis-aligned bounding box backed by `foundation::aabb::DAabb3`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
 }
 
+impl From<DAabb3> for Aabb {
+    #[inline]
+    fn from(b: DAabb3) -> Self {
+        Self { min: b.min, max: b.max }
+    }
+}
+
+impl From<Aabb> for DAabb3 {
+    #[inline]
+    fn from(b: Aabb) -> Self {
+        Self::new(b.min, b.max)
+    }
+}
+
 impl Aabb {
     pub const EMPTY: Self = Self {
-        min: Vec3::splat(f64::INFINITY),
-        max: Vec3::splat(f64::NEG_INFINITY),
+        min: DAabb3::EMPTY.min,
+        max: DAabb3::EMPTY.max,
     };
 
     #[inline]
+    const fn to_daabb3(self) -> DAabb3 {
+        DAabb3::new(self.min, self.max)
+    }
+
+    #[inline]
     pub fn expand_point(&mut self, p: Vec3) {
-        self.min = self.min.min(p);
-        self.max = self.max.max(p);
+        let next = self.to_daabb3().expand_point(p);
+        self.min = next.min;
+        self.max = next.max;
     }
 
     #[inline]
     #[must_use]
     pub fn union(self, rhs: Self) -> Self {
-        Self {
-            min: self.min.min(rhs.min),
-            max: self.max.max(rhs.max),
-        }
+        Self::from(self.to_daabb3().union(rhs.to_daabb3()))
     }
 
     #[inline]
     #[must_use]
     pub fn centroid(&self) -> Vec3 {
-        (self.min + self.max) * 0.5
+        self.to_daabb3().center()
     }
 
     #[inline]

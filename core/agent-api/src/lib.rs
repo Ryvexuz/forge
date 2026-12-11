@@ -17,7 +17,7 @@ pub use capabilities::{
     PermissionScope,
 };
 pub use headless::{CapabilityPolicy, ConfiguredLight, ConfiguredMaterial, preflight_request};
-pub use json::{JsonValue, parse_json, to_json_canonical, to_json_pretty};
+pub use json::{AgentJsonValueExt, JsonValue, parse_json, to_json_canonical, to_json_pretty};
 pub use protocol::{
     AgentErrorPayload, AgentOperation, AgentRequest, AgentResponse, AssetQueryReport,
     AssetSummary, BackendExecutionReport, CandidateComparisonMetrics, ComparisonReport,

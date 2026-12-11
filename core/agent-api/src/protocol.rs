@@ -9,7 +9,7 @@ use crate::capabilities::{
     BackendMaturity, CAPABILITY_SCHEMA_VERSION, CapabilityDomain, CapabilityRegistry,
 };
 use crate::json::{
-    JsonValue, f64_slice_json, obj_opt_str, obj_req, obj_req_f64_3, obj_req_f64_4, obj_req_str,
+    AgentJsonValueExt, JsonValue, f64_slice_json, obj_opt_str, obj_req, obj_req_f64_3, obj_req_f64_4, obj_req_str,
     obj_req_str_vec, parse_json, str_list_json, to_json_canonical, to_json_pretty,
 };
 
@@ -139,28 +139,28 @@ impl ControlledComparisonSpec {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let roi_crop = match map.get("roi_crop") {
             None | Some(JsonValue::Null) => None,
             Some(v) => {
-                let arr = v.as_array()?;
+                let arr = v.req_array()?;
                 if arr.len() != 4 {
                     return Err(AgentError::SerializationError(
                         "roi_crop must have 4 integer elements [x, y, w, h]".to_string(),
                     ));
                 }
                 Some([
-                    arr[0].as_u32()?,
-                    arr[1].as_u32()?,
-                    arr[2].as_u32()?,
-                    arr[3].as_u32()?,
+                    arr[0].req_u32()?,
+                    arr[1].req_u32()?,
+                    arr[2].req_u32()?,
+                    arr[3].req_u32()?,
                 ])
             }
         };
         let mut pass_thresholds = BTreeMap::new();
         if let Some(t_val) = map.get("pass_thresholds") {
-            for (k, v) in t_val.as_object()? {
-                pass_thresholds.insert(k.clone(), v.as_f64()?);
+            for (k, v) in t_val.req_object()? {
+                pass_thresholds.insert(k.clone(), v.req_f64()?);
             }
         }
         Ok(Self {
@@ -168,7 +168,7 @@ impl ControlledComparisonSpec {
             reference_uri: obj_req_str(map, "reference_uri")?.to_string(),
             candidate_uris: obj_req_str_vec(map, "candidate_uris")?,
             metrics: obj_req_str_vec(map, "metrics")?,
-            locked_seed: obj_req(map, "locked_seed")?.as_u64()?,
+            locked_seed: obj_req(map, "locked_seed")?.req_u64()?,
             locked_camera_id: obj_opt_str(map, "locked_camera_id")?,
             roi_crop,
             fidelity_mode: obj_req_str(map, "fidelity_mode")?.parse()?,
@@ -418,7 +418,7 @@ impl AgentOperation {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let kind = obj_req_str(map, "kind")?;
         match kind {
             "inspect_capabilities" => {
@@ -434,14 +434,14 @@ impl AgentOperation {
                 position: obj_req_f64_3(map, "position")?,
                 scale: obj_req_f64_3(map, "scale")?,
                 rotation_deg: obj_req_f64_3(map, "rotation_deg")?,
-                visible: obj_req(map, "visible")?.as_bool()?,
+                visible: obj_req(map, "visible")?.req_bool()?,
             }),
             "configure_material" => Ok(Self::ConfigureMaterial {
                 entity_id: obj_req_str(map, "entity_id")?.to_string(),
                 material_name: obj_req_str(map, "material_name")?.to_string(),
                 base_color: obj_req_f64_4(map, "base_color")?,
-                roughness: obj_req(map, "roughness")?.as_f64()?,
-                metallic: obj_req(map, "metallic")?.as_f64()?,
+                roughness: obj_req(map, "roughness")?.req_f64()?,
+                metallic: obj_req(map, "metallic")?.req_f64()?,
                 albedo_texture_uri: obj_opt_str(map, "albedo_texture_uri")?,
             }),
             "configure_lighting" => Ok(Self::ConfigureLighting {
@@ -449,24 +449,24 @@ impl AgentOperation {
                 light_type: obj_req_str(map, "light_type")?.parse()?,
                 direction_or_pos: obj_req_f64_3(map, "direction_or_pos")?,
                 color_rgb: obj_req_f64_3(map, "color_rgb")?,
-                intensity: obj_req(map, "intensity")?.as_f64()?,
+                intensity: obj_req(map, "intensity")?.req_f64()?,
                 environment_hdri_uri: obj_opt_str(map, "environment_hdri_uri")?,
             }),
             "invoke_render" => Ok(Self::InvokeRender {
                 output_uri: obj_req_str(map, "output_uri")?.to_string(),
-                width: obj_req(map, "width")?.as_u32()?,
-                height: obj_req(map, "height")?.as_u32()?,
-                samples_per_pixel: obj_req(map, "samples_per_pixel")?.as_u32()?,
+                width: obj_req(map, "width")?.req_u32()?,
+                height: obj_req(map, "height")?.req_u32()?,
+                samples_per_pixel: obj_req(map, "samples_per_pixel")?.req_u32()?,
                 aovs: obj_req_str_vec(map, "aovs")?,
-                seed: obj_req(map, "seed")?.as_u64()?,
+                seed: obj_req(map, "seed")?.req_u64()?,
             }),
             "invoke_enhancement" => Ok(Self::InvokeEnhancement {
                 input_uri: obj_req_str(map, "input_uri")?.to_string(),
                 output_uri: obj_req_str(map, "output_uri")?.to_string(),
-                scale_factor: obj_req(map, "scale_factor")?.as_u32()?,
+                scale_factor: obj_req(map, "scale_factor")?.req_u32()?,
                 fidelity_mode: obj_req_str(map, "fidelity_mode")?.parse()?,
                 algorithm: obj_req_str(map, "algorithm")?.to_string(),
-                denoise: obj_req(map, "denoise")?.as_bool()?,
+                denoise: obj_req(map, "denoise")?.req_bool()?,
             }),
             "run_controlled_comparison" => Ok(Self::RunControlledComparison {
                 spec: ControlledComparisonSpec::from_json_value(obj_req(map, "spec")?)?,
@@ -479,7 +479,7 @@ impl AgentOperation {
             "invoke_backend" => {
                 let params = match map.get("params") {
                     None | Some(JsonValue::Null) => BTreeMap::new(),
-                    Some(v) => v.as_object()?.clone(),
+                    Some(v) => v.req_object()?.clone(),
                 };
                 Ok(Self::InvokeBackend {
                     capability_id: obj_req_str(map, "capability_id")?.to_string(),
@@ -529,12 +529,12 @@ impl AgentRequest {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let schema_version = obj_req_str(map, "schema_version")?.to_string();
         let request_id = obj_req_str(map, "request_id")?.to_string();
         let dry_run = match map.get("dry_run") {
             None => false,
-            Some(v) => v.as_bool()?,
+            Some(v) => v.req_bool()?,
         };
         let operation = AgentOperation::from_json_value(obj_req(map, "operation")?)?;
         Ok(Self {
@@ -612,11 +612,11 @@ impl AgentErrorPayload {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         Ok(Self {
             code: obj_req_str(map, "code")?.to_string(),
             message: obj_req_str(map, "message")?.to_string(),
-            retryable: obj_req(map, "retryable")?.as_bool()?,
+            retryable: obj_req(map, "retryable")?.req_bool()?,
         })
     }
 }
@@ -657,16 +657,16 @@ impl RenderMetrics {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         Ok(Self {
             output_uri: obj_req_str(map, "output_uri")?.to_string(),
-            width: obj_req(map, "width")?.as_u32()?,
-            height: obj_req(map, "height")?.as_u32()?,
-            samples_per_pixel: obj_req(map, "samples_per_pixel")?.as_u32()?,
-            seed: obj_req(map, "seed")?.as_u64()?,
+            width: obj_req(map, "width")?.req_u32()?,
+            height: obj_req(map, "height")?.req_u32()?,
+            samples_per_pixel: obj_req(map, "samples_per_pixel")?.req_u32()?,
+            seed: obj_req(map, "seed")?.req_u64()?,
             aovs_generated: obj_req_str_vec(map, "aovs_generated")?,
             output_sha256: obj_req_str(map, "output_sha256")?.to_string(),
-            byte_len: obj_req(map, "byte_len")?.as_usize()?,
+            byte_len: obj_req(map, "byte_len")?.req_usize()?,
         })
     }
 }
@@ -710,15 +710,15 @@ impl EnhancementMetrics {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         Ok(Self {
             input_uri: obj_req_str(map, "input_uri")?.to_string(),
             output_uri: obj_req_str(map, "output_uri")?.to_string(),
-            output_width: obj_req(map, "output_width")?.as_u32()?,
-            output_height: obj_req(map, "output_height")?.as_u32()?,
+            output_width: obj_req(map, "output_width")?.req_u32()?,
+            output_height: obj_req(map, "output_height")?.req_u32()?,
             fidelity_mode: obj_req_str(map, "fidelity_mode")?.parse()?,
             algorithm: obj_req_str(map, "algorithm")?.to_string(),
-            denoised: obj_req(map, "denoised")?.as_bool()?,
+            denoised: obj_req(map, "denoised")?.req_bool()?,
             output_sha256: obj_req_str(map, "output_sha256")?.to_string(),
         })
     }
@@ -750,15 +750,15 @@ impl CandidateComparisonMetrics {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let mut metrics = BTreeMap::new();
-        for (k, v) in obj_req(map, "metrics")?.as_object()? {
-            metrics.insert(k.clone(), v.as_f64()?);
+        for (k, v) in obj_req(map, "metrics")?.req_object()? {
+            metrics.insert(k.clone(), v.req_f64()?);
         }
         Ok(Self {
             candidate_uri: obj_req_str(map, "candidate_uri")?.to_string(),
             metrics,
-            passed: obj_req(map, "passed")?.as_bool()?,
+            passed: obj_req(map, "passed")?.req_bool()?,
             failed_checks: obj_req_str_vec(map, "failed_checks")?,
         })
     }
@@ -804,8 +804,8 @@ impl ComparisonReport {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
-        let arr = obj_req(map, "candidates")?.as_array()?;
+        let map = val.req_object()?;
+        let arr = obj_req(map, "candidates")?.req_array()?;
         let mut candidates = Vec::with_capacity(arr.len());
         for item in arr {
             candidates.push(CandidateComparisonMetrics::from_json_value(item)?);
@@ -813,10 +813,10 @@ impl ComparisonReport {
         Ok(Self {
             comparison_id: obj_req_str(map, "comparison_id")?.to_string(),
             reference_uri: obj_req_str(map, "reference_uri")?.to_string(),
-            locked_seed: obj_req(map, "locked_seed")?.as_u64()?,
+            locked_seed: obj_req(map, "locked_seed")?.req_u64()?,
             fidelity_mode: obj_req_str(map, "fidelity_mode")?.parse()?,
             candidates,
-            all_passed: obj_req(map, "all_passed")?.as_bool()?,
+            all_passed: obj_req(map, "all_passed")?.req_bool()?,
         })
     }
 }
@@ -846,13 +846,13 @@ impl AssetSummary {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         Ok(Self {
-            id: obj_req(map, "id")?.as_u64()?,
+            id: obj_req(map, "id")?.req_u64()?,
             uri: obj_req_str(map, "uri")?.to_string(),
             kind: obj_req_str(map, "kind")?.to_string(),
-            version: obj_req(map, "version")?.as_u64()?,
-            byte_len: obj_req(map, "byte_len")?.as_usize()?,
+            version: obj_req(map, "version")?.req_u64()?,
+            byte_len: obj_req(map, "byte_len")?.req_usize()?,
             sha256: obj_req_str(map, "sha256")?.to_string(),
             dependents: obj_req_str_vec(map, "dependents")?,
         })
@@ -880,14 +880,14 @@ impl AssetQueryReport {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
-        let arr = obj_req(map, "assets")?.as_array()?;
+        let map = val.req_object()?;
+        let arr = obj_req(map, "assets")?.req_array()?;
         let mut assets = Vec::with_capacity(arr.len());
         for item in arr {
             assets.push(AssetSummary::from_json_value(item)?);
         }
         Ok(Self {
-            total_matched: obj_req(map, "total_matched")?.as_usize()?,
+            total_matched: obj_req(map, "total_matched")?.req_usize()?,
             assets,
         })
     }
@@ -942,14 +942,14 @@ impl BackendExecutionReport {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let mut metrics = BTreeMap::new();
-        for (k, v) in obj_req(map, "metrics")?.as_object()? {
-            metrics.insert(k.clone(), v.as_f64()?);
+        for (k, v) in obj_req(map, "metrics")?.req_object()? {
+            metrics.insert(k.clone(), v.req_f64()?);
         }
         let mut details = BTreeMap::new();
-        for (k, v) in obj_req(map, "details")?.as_object()? {
-            details.insert(k.clone(), v.as_str()?.to_string());
+        for (k, v) in obj_req(map, "details")?.req_object()? {
+            details.insert(k.clone(), v.req_str()?.to_string());
         }
         Ok(Self {
             capability_id: obj_req_str(map, "capability_id")?.to_string(),
@@ -1073,25 +1073,25 @@ impl ResponsePayload {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         match obj_req_str(map, "kind")? {
             "capabilities" => Ok(Self::Capabilities(CapabilityRegistry::from_json_value(
                 obj_req(map, "registry")?,
             )?)),
             "scene_configured" => Ok(Self::SceneConfigured {
                 entity_id: obj_req_str(map, "entity_id")?.to_string(),
-                asset_id: obj_req(map, "asset_id")?.as_u64()?,
-                version: obj_req(map, "version")?.as_u64()?,
+                asset_id: obj_req(map, "asset_id")?.req_u64()?,
+                version: obj_req(map, "version")?.req_u64()?,
             }),
             "material_configured" => Ok(Self::MaterialConfigured {
                 entity_id: obj_req_str(map, "entity_id")?.to_string(),
                 material_name: obj_req_str(map, "material_name")?.to_string(),
-                asset_id: obj_req(map, "asset_id")?.as_u64()?,
+                asset_id: obj_req(map, "asset_id")?.req_u64()?,
             }),
             "lighting_configured" => Ok(Self::LightingConfigured {
                 light_id: obj_req_str(map, "light_id")?.to_string(),
                 light_type: obj_req_str(map, "light_type")?.parse()?,
-                asset_id: obj_req(map, "asset_id")?.as_u64()?,
+                asset_id: obj_req(map, "asset_id")?.req_u64()?,
             }),
             "render_completed" => Ok(Self::RenderCompleted(RenderMetrics::from_json_value(
                 obj_req(map, "metrics")?,
@@ -1175,7 +1175,7 @@ impl AgentResponse {
     }
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
-        let map = val.as_object()?;
+        let map = val.req_object()?;
         let payload = match map.get("payload") {
             None | Some(JsonValue::Null) => None,
             Some(v) => Some(ResponsePayload::from_json_value(v)?),

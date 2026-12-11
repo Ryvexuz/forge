@@ -18,7 +18,7 @@ use foundation::native::{
     NativeError, NativeLib, resolve_from_dir, resolve_from_manifest_or_cwd,
 };
 
-use crate::dap::{JsonValue, encode_dap_frame, parse_json, read_dap_frame};
+use crate::dap::{JsonValue, JsonValueDapExt, encode_dap_frame, parse_json, read_dap_frame};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 

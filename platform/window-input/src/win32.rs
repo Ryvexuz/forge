@@ -110,6 +110,7 @@ mod imp {
         });
     }
 
+    #[allow(clashing_extern_declarations)]
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;

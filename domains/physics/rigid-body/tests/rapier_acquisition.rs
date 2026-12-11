@@ -225,8 +225,16 @@ fn rapier_sphere_capsule_convexhull_trimesh_collisions() {
         h.position.y
     );
 
-    // Confirm BuiltinPgs rejects TriMesh cleanly with InvalidBody
-    let mut builtin = World::new(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    // Confirm canonical World::new defaults to Rapier3d
+    assert_eq!(
+        World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0))
+            .unwrap()
+            .backend(),
+        RigidBackend::Rapier3d
+    );
+
+    // Confirm BuiltinPgs oracle rejects TriMesh cleanly with InvalidBody
+    let mut builtin = World::new_determinism_oracle(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
     let err = builtin.add_body(&trimesh_desc).unwrap_err();
     assert!(
         matches!(err, PhysicsError::InvalidBody { .. }),

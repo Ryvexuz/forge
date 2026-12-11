@@ -20,3 +20,6 @@ pub mod video;
 pub mod visual_eval;
 pub mod wav;
 pub mod yuv;
+
+pub use png::export_rgba_png_bytes;
+pub use wav::{encode_pcm16_stereo_wav_bytes, encode_pcm16_wav_bytes};

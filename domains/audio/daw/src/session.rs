@@ -333,51 +333,26 @@ impl DawSession {
 }
 
 pub fn encode_pcm16_wav(sample_rate: u32, samples: &[[f64; 2]]) -> Vec<u8> {
-    let data_bytes = (samples.len() * 4) as u32;
-    let mut out = Vec::with_capacity(44 + data_bytes as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes()); // PCM
-    out.extend_from_slice(&1_u16.to_le_bytes());
-    out.extend_from_slice(&2_u16.to_le_bytes()); // stereo
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
-    out.extend_from_slice(&4_u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
+    let mut interleaved = Vec::with_capacity(samples.len() * 2);
     for s in samples {
         for &ch in s {
             let q = (ch.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            out.extend_from_slice(&q.to_le_bytes());
+            interleaved.push(q);
         }
     }
-    out
+    mediaio::encode_pcm16_stereo_wav_bytes(sample_rate, &interleaved)
 }
 
 pub fn decode_pcm16_wav(bytes: &[u8]) -> Result<(u32, Vec<[i16; 2]>), SessionError> {
-    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" || &bytes[12..16] != b"fmt " {
-        return Err(SessionError::CorruptWav("bad RIFF/WAVE header"));
-    }
-    let channels = u16::from_le_bytes([bytes[22], bytes[23]]);
-    let sample_rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-    let bits = u16::from_le_bytes([bytes[34], bytes[35]]);
-    if channels != 2 || bits != 16 || &bytes[36..40] != b"data" {
+    let decoded = mediaio::wav::decode_wav(bytes, &mediaio::limits::DecodeLimits::standard_4k())
+        .map_err(|_| SessionError::CorruptWav("bad RIFF/WAVE header"))?;
+    if decoded.channels != 2 || decoded.format != mediaio::audio::AudioSampleFormat::I16 {
         return Err(SessionError::CorruptWav("unsupported PCM16 stereo layout"));
     }
-    let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
-    if 44 + data_len > bytes.len() || !data_len.is_multiple_of(4) {
-        return Err(SessionError::CorruptWav("truncated data chunk"));
-    }
-    let frames = data_len / 4;
-    let mut out = Vec::with_capacity(frames);
-    for i in 0..frames {
-        let p = 44 + i * 4;
-        let l = i16::from_le_bytes([bytes[p], bytes[p + 1]]);
-        let r = i16::from_le_bytes([bytes[p + 2], bytes[p + 3]]);
-        out.push([l, r]);
-    }
-    Ok((sample_rate, out))
+    let out = decoded
+        .data
+        .chunks_exact(4)
+        .map(|c| [i16::from_le_bytes([c[0], c[1]]), i16::from_le_bytes([c[2], c[3]])])
+        .collect();
+    Ok((decoded.sample_rate, out))
 }

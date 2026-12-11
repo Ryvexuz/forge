@@ -9,5 +9,6 @@ description = "Unified zero-copy Studio UI shell, lazy panel lifecycle, keymap/t
 asset-db = { path = "../../core/asset-db" }
 live-link = { path = "../../core/live-link" }
 agent-api = { path = "../../core/agent-api" }
+mediaio = { path = "../../platform/mediaio" }
 
 [dev-dependencies]

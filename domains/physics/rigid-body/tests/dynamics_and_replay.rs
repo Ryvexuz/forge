@@ -325,7 +325,7 @@ fn contacts_and_step_match_reference() {
     let steps: u64 = ff["steps"].parse().unwrap();
     let g = parse_vec3_csv(&ff["gravity"], "gravity").unwrap();
     let pos0 = parse_vec3_csv(&ff["pos0"], "pos0").unwrap();
-    let mut w_ff = World::new(settings.clone(), g).unwrap();
+    let mut w_ff = World::new_determinism_oracle(settings.clone(), g).unwrap();
     let b_ff = w_ff
         .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), pos0))
         .unwrap();
@@ -350,7 +350,7 @@ fn contacts_and_step_match_reference() {
     let vb0 = parse_vec3_csv(&zg["vel_b"], "vel_b").unwrap();
     let pa0 = parse_vec3_csv(&zg["pos_a"], "pos_a").unwrap();
     let pb0 = parse_vec3_csv(&zg["pos_b"], "pos_b").unwrap();
-    let mut w_zg = World::new(settings.clone(), Vec3::ZERO).unwrap();
+    let mut w_zg = World::new_determinism_oracle(settings.clone(), Vec3::ZERO).unwrap();
     let mut da = BodyDesc::dynamic_box(ma, Vec3::splat(0.5), pa0);
     da.linear_velocity = va0;
     da.restitution = 1.0;
@@ -386,7 +386,7 @@ fn contacts_and_step_match_reference() {
     let e_rb: f64 = rb["restitution"].parse().unwrap();
     let v_rb = parse_vec3_csv(&rb["vel0"], "vel0").unwrap();
     let p_rb = parse_vec3_csv(&rb["pos0"], "pos0").unwrap();
-    let mut w_rb = World::new(settings.clone(), Vec3::ZERO).unwrap();
+    let mut w_rb = World::new_determinism_oracle(settings.clone(), Vec3::ZERO).unwrap();
     let mut p_desc = BodyDesc::static_plane(Vec3::Y, 0.0);
     p_desc.restitution = e_rb;
     p_desc.friction = 0.0;
@@ -420,7 +420,7 @@ fn contacts_and_step_match_reference() {
     let v_cf = parse_vec3_csv(&cf["vel0"], "vel0").unwrap();
     let p_cf = parse_vec3_csv(&cf["pos0"], "pos0").unwrap();
     let steps_cf: u64 = cf["steps"].parse().unwrap();
-    let mut w_cf = World::new(settings.clone(), g_cf).unwrap();
+    let mut w_cf = World::new_determinism_oracle(settings.clone(), g_cf).unwrap();
     let mut pl_cf = BodyDesc::static_plane(Vec3::Y, 0.0);
     pl_cf.friction = mu;
     w_cf.add_body(&pl_cf).unwrap();
@@ -470,7 +470,7 @@ fn joints_match_reference() {
     let target_dist: f64 = sd["target_distance"].parse().unwrap();
     let max_err: f64 = sd["max_anchor_error"].parse().unwrap();
 
-    let mut wd = World::new(settings.clone(), g).unwrap();
+    let mut wd = World::new_determinism_oracle(settings.clone(), g).unwrap();
     let id_anc = wd.add_body(&BodyDesc::static_box(Vec3::splat(0.25), anc)).unwrap();
     let id_bob = wd
         .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), bpos))
@@ -505,7 +505,7 @@ fn joints_match_reference() {
     let h_max_ax: f64 = hd["max_axis_error"].parse().unwrap();
     let min_angle: f64 = hd["min_driven_angle"].parse().unwrap();
 
-    let mut wh = World::new(settings.clone(), g).unwrap();
+    let mut wh = World::new_determinism_oracle(settings.clone(), g).unwrap();
     let ha = wh.add_body(&BodyDesc::static_box(Vec3::splat(0.25), h_anc)).unwrap();
     let hb = wh.add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), h_bpos)).unwrap();
     wh.add_joint(JointKind::Hinge {
@@ -626,9 +626,9 @@ fn invalid_inputs_leave_state_unchanged() {
     }
 
     // Exercise World constructors, add_body, remove_body, add_joint, apply_impulse, step
-    assert!(World::new(settings.clone(), Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
+    assert!(World::new_determinism_oracle(settings.clone(), Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
 
-    let mut world = World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let mut world = World::new_determinism_oracle(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
     let static_id = world
         .add_body(&BodyDesc::static_plane(Vec3::Y, 0.0))
         .unwrap();

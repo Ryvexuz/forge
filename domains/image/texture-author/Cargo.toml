@@ -7,6 +7,7 @@ description = "Mesh-space PBR texture painting, layered wear authoring, and high
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
+mediaio = { path = "../../../platform/mediaio" }
 scene = { path = "../../../core/scene" }
 
 [dev-dependencies]

@@ -20,7 +20,8 @@ fn blackbox_world_gravity_fall_and_plane_rest() {
 
     // 1. Unsupported box falls under gravity.
     let mut fall_world =
-        World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).expect("construct fall world");
+        World::new_determinism_oracle(settings.clone(), Vec3::new(0.0, -9.81, 0.0))
+            .expect("construct fall world");
     let fall_id = fall_world
         .add_body(&BodyDesc::dynamic_box(
             1.0,
@@ -54,7 +55,8 @@ fn blackbox_world_gravity_fall_and_plane_rest() {
 
     // 2. Box dropped above a static plane rests cleanly without penetration or NaN.
     let mut rest_world =
-        World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).expect("construct rest world");
+        World::new_determinism_oracle(settings.clone(), Vec3::new(0.0, -9.81, 0.0))
+            .expect("construct rest world");
     rest_world
         .add_body(&BodyDesc::static_plane(Vec3::Y, 0.0))
         .expect("add static ground plane");
@@ -236,7 +238,8 @@ fn blackbox_invalid_inputs_boundaries() {
     let settings = Rigid31Settings::load_from_crate_dir(crate_dir())
         .expect("load crate broadsword.toml settings");
     let mut world =
-        World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).expect("construct world");
+        World::new_determinism_oracle(settings.clone(), Vec3::new(0.0, -9.81, 0.0))
+            .expect("construct world");
     let live_id = world
         .add_body(&BodyDesc::dynamic_box(
             1.0,

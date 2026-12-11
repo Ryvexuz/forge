@@ -2,6 +2,10 @@ use std::fs;
 use std::path::Path;
 
 const ALLOWED_REGISTRY_DEPS: &[&str] = &["bytemuck", "pollster", "wgpu"];
+const ALLOWED_WORKSPACE_DEPS: &[(&str, &str)] = &[
+    ("foundation", "../../core/foundation"),
+    ("mediaio", "../mediaio"),
+];
 
 #[test]
 fn cargo_toml_has_no_dependencies() {
@@ -27,14 +31,24 @@ fn cargo_toml_has_no_dependencies() {
             "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
         ) {
             let dep_name = line.split('=').next().unwrap().trim();
-            assert!(
-                ALLOWED_REGISTRY_DEPS.contains(&dep_name),
-                "unexpected dependency in {active_section}: {line}"
-            );
-            assert!(
-                !line.contains("path") && !line.contains("git"),
-                "path/git dependencies forbidden in {active_section}: {line}"
-            );
+            assert!(!line.contains("git"), "git dependencies forbidden: {line}");
+            if let Some((_, expected_path)) =
+                ALLOWED_WORKSPACE_DEPS.iter().find(|&&(name, _)| name == dep_name)
+            {
+                assert!(
+                    line.contains(expected_path),
+                    "workspace dep '{dep_name}' must use ADR 0005 path '{expected_path}': {line}"
+                );
+            } else {
+                assert!(
+                    ALLOWED_REGISTRY_DEPS.contains(&dep_name),
+                    "unexpected dependency in {active_section}: {line}"
+                );
+                assert!(
+                    !line.contains("path"),
+                    "path dependencies forbidden in {active_section}: {line}"
+                );
+            }
         }
     }
 }

@@ -76,6 +76,25 @@ fn from_bit_depth(d: BitDepth) -> u8 {
     }
 }
 
+/// Encodes an RGBA8 image into a valid standalone PNG byte stream backed by the pinned `png` crate.
+pub fn export_rgba_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("PNG dimensions must be non-zero".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "PNG pixel dimensions overflow".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "PNG RGBA slice len {} != expected {}",
+            rgba.len(),
+            expected
+        ));
+    }
+    encode_png_raw(width, height, 8, &PngColorType::Rgba, rgba).map_err(|e| e.to_string())
+}
+
 /// Encodes raw native PNG scanline pixels (exact bit depth and color type, e.g. `1,2,4,8,16`).
 pub fn encode_png_raw(
     width: u32,

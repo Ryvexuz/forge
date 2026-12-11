@@ -36,10 +36,8 @@ use foundation::trace;
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use window_input::latency::{Clock, LatencyRecorder, QpcClock};
 use live_link::WinmmAudioOut;
-use live_link::{
-    export_binary_stl_bytes, export_glb_textured_bytes, export_rgba_png_bytes,
-    import_glb_mesh_bytes,
-};
+use live_link::{export_binary_stl_bytes, export_glb_textured_bytes, import_glb_mesh_bytes};
+use mediaio::export_rgba_png_bytes;
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
 };

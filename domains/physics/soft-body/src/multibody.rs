@@ -82,7 +82,9 @@ impl ArticulatedSkeleton {
         gravity: Vec3,
     ) -> Result<Self, SoftBodyError> {
         let settings = default_rigid_settings();
-        let mut world = World::new(settings.clone(), gravity)?;
+        // Sub-millimeter (0.15 mm) articulated bone proxies require f64 BuiltinPgs precision
+        // rather than Rapier3d's f32 solver tolerances.
+        let mut world = World::new_determinism_oracle(settings.clone(), gravity)?;
         let n = skeleton.bones.len();
         let topo_order = topological_bone_order(skeleton);
         let raw_target_world = compute_target_world_poses(skeleton, pose);

@@ -223,3 +223,20 @@ fn png_sub_byte_grey_and_grey16_expansion_and_bounds() {
     };
     assert!(matches!(bad_depth.to_rgba16(), Err(PngError::InvalidParameter(_))));
 }
+
+#[test]
+fn export_rgba_png_bytes_emits_valid_png_and_rejects_bad_inputs() {
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let png = mediaio::export_rgba_png_bytes(2, 2, &rgba).expect("valid 2x2 PNG");
+    assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    assert_eq!(&png[12..16], b"IHDR");
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+    assert!(png.windows(4).any(|w| w == b"IDAT"));
+    assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+
+    assert!(mediaio::export_rgba_png_bytes(0, 2, &rgba).is_err());
+    assert!(mediaio::export_rgba_png_bytes(2, 2, &rgba[..4]).is_err());
+}

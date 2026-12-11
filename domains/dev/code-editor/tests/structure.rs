@@ -27,6 +27,7 @@ fn cargo_toml_has_no_dependencies_and_no_workspace() {
         }
     }
     let allowed_deps = [
+        "foundation",
         "tree-sitter",
         "tree-sitter-rust",
         "tree-sitter-python",
@@ -36,7 +37,7 @@ fn cargo_toml_has_no_dependencies_and_no_workspace() {
         let name = dep.split('=').next().unwrap_or("").trim();
         assert!(
             allowed_deps.contains(&name),
-            "code-editor [dependencies] may only contain approved MIT tree-sitter crates, found: {dep_lines:?}"
+            "code-editor [dependencies] may only contain zero-dep foundation and approved MIT tree-sitter crates, found: {dep_lines:?}"
         );
     }
 }

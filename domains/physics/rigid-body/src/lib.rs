@@ -13,6 +13,10 @@ pub mod step;
 
 pub use rapier_backend::{RapierRigidWorld, RigidBackend};
 
+use foundation::aabb::DAabb3;
+use foundation::mat::DMat3;
+use foundation::quat::DQuat;
+use foundation::vec::DVec3;
 use std::fmt;
 use std::ops::{
     Add, AddAssign, Div, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign,
@@ -133,6 +137,7 @@ pub fn validate_non_subnormal_f64(v: f64, context: &str) -> Result<f64, PhysicsE
     Ok(if v == 0.0 { 0.0 } else { v })
 }
 
+/// 3D `f64` vector delegating core algebra to `foundation::vec::DVec3`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Vec3 {
     pub x: f64,
@@ -140,32 +145,26 @@ pub struct Vec3 {
     pub z: f64,
 }
 
+impl From<DVec3> for Vec3 {
+    #[inline]
+    fn from(v: DVec3) -> Self {
+        Self { x: v.x, y: v.y, z: v.z }
+    }
+}
+
+impl From<Vec3> for DVec3 {
+    #[inline]
+    fn from(v: Vec3) -> Self {
+        Self { x: v.x, y: v.y, z: v.z }
+    }
+}
+
 impl Vec3 {
-    pub const ZERO: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-    pub const ONE: Self = Self {
-        x: 1.0,
-        y: 1.0,
-        z: 1.0,
-    };
-    pub const X: Self = Self {
-        x: 1.0,
-        y: 0.0,
-        z: 0.0,
-    };
-    pub const Y: Self = Self {
-        x: 0.0,
-        y: 1.0,
-        z: 0.0,
-    };
-    pub const Z: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        z: 1.0,
-    };
+    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
+    pub const ONE: Self = Self { x: 1.0, y: 1.0, z: 1.0 };
+    pub const X: Self = Self { x: 1.0, y: 0.0, z: 0.0 };
+    pub const Y: Self = Self { x: 0.0, y: 1.0, z: 0.0 };
+    pub const Z: Self = Self { x: 0.0, y: 0.0, z: 1.0 };
 
     #[inline]
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
@@ -178,82 +177,65 @@ impl Vec3 {
     }
 
     #[inline]
+    const fn to_dvec3(self) -> DVec3 {
+        DVec3::new(self.x, self.y, self.z)
+    }
+
+    #[inline]
+    const fn from_dvec3(v: DVec3) -> Self {
+        Self { x: v.x, y: v.y, z: v.z }
+    }
+
+    #[inline]
     pub fn dot(self, rhs: Self) -> f64 {
-        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+        self.to_dvec3().dot(rhs.to_dvec3())
     }
 
     #[inline]
     pub fn cross(self, rhs: Self) -> Self {
-        Self {
-            x: self.y * rhs.z - self.z * rhs.y,
-            y: self.z * rhs.x - self.x * rhs.z,
-            z: self.x * rhs.y - self.y * rhs.x,
-        }
+        Self::from_dvec3(self.to_dvec3().cross(rhs.to_dvec3()))
     }
 
     #[inline]
     pub fn norm_sq(self) -> f64 {
-        self.dot(self)
+        self.to_dvec3().length_sq()
     }
 
     #[inline]
     pub fn norm(self) -> f64 {
-        self.norm_sq().sqrt()
+        self.to_dvec3().length()
     }
 
     #[inline]
     pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+        self.to_dvec3().is_finite()
     }
 
     #[inline]
     pub fn abs(self) -> Self {
-        Self {
-            x: self.x.abs(),
-            y: self.y.abs(),
-            z: self.z.abs(),
-        }
+        Self::from_dvec3(self.to_dvec3().abs())
     }
 
     #[inline]
     pub fn min(self, rhs: Self) -> Self {
-        Self {
-            x: self.x.min(rhs.x),
-            y: self.y.min(rhs.y),
-            z: self.z.min(rhs.z),
-        }
+        Self::from_dvec3(self.to_dvec3().min(rhs.to_dvec3()))
     }
 
     #[inline]
     pub fn max(self, rhs: Self) -> Self {
-        Self {
-            x: self.x.max(rhs.x),
-            y: self.y.max(rhs.y),
-            z: self.z.max(rhs.z),
-        }
+        Self::from_dvec3(self.to_dvec3().max(rhs.to_dvec3()))
     }
 
     #[inline]
     pub fn component_mul(self, rhs: Self) -> Self {
-        Self {
-            x: self.x * rhs.x,
-            y: self.y * rhs.y,
-            z: self.z * rhs.z,
-        }
+        Self::from_dvec3(self.to_dvec3() * rhs.to_dvec3())
     }
 
     #[inline]
     pub fn try_normalized(self, min_norm: f64) -> Option<Self> {
-        if !self.is_finite() {
-            return None;
-        }
-        let n = self.norm();
-        if !n.is_finite() || n <= min_norm {
-            None
-        } else {
-            let inv = 1.0 / n;
-            Some(self * inv)
-        }
+        self.to_dvec3()
+            .try_normalize(min_norm)
+            .map(Self::from_dvec3)
     }
 
     #[inline]
@@ -263,12 +245,13 @@ impl Vec3 {
 
     #[inline]
     pub fn max_abs_component(self) -> f64 {
-        self.x.abs().max(self.y.abs()).max(self.z.abs())
+        let a = self.abs();
+        a.x.max(a.y).max(a.z)
     }
 
     #[inline]
     pub fn to_array(self) -> [f64; 3] {
-        [self.x, self.y, self.z]
+        self.to_dvec3().to_array()
     }
 }
 
@@ -276,16 +259,14 @@ impl Add for Vec3 {
     type Output = Self;
     #[inline]
     fn add(self, rhs: Self) -> Self {
-        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+        Self::from_dvec3(self.to_dvec3() + rhs.to_dvec3())
     }
 }
 
 impl AddAssign for Vec3 {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {
-        self.x += rhs.x;
-        self.y += rhs.y;
-        self.z += rhs.z;
+        *self = *self + rhs;
     }
 }
 
@@ -293,16 +274,14 @@ impl Sub for Vec3 {
     type Output = Self;
     #[inline]
     fn sub(self, rhs: Self) -> Self {
-        Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
+        Self::from_dvec3(self.to_dvec3() - rhs.to_dvec3())
     }
 }
 
 impl SubAssign for Vec3 {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) {
-        self.x -= rhs.x;
-        self.y -= rhs.y;
-        self.z -= rhs.z;
+        *self = *self - rhs;
     }
 }
 
@@ -310,7 +289,7 @@ impl Mul<f64> for Vec3 {
     type Output = Self;
     #[inline]
     fn mul(self, rhs: f64) -> Self {
-        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
+        Self::from_dvec3(self.to_dvec3() * rhs)
     }
 }
 
@@ -318,16 +297,14 @@ impl Mul<Vec3> for f64 {
     type Output = Vec3;
     #[inline]
     fn mul(self, rhs: Vec3) -> Vec3 {
-        Vec3::new(self * rhs.x, self * rhs.y, self * rhs.z)
+        Vec3::from_dvec3(rhs.to_dvec3() * self)
     }
 }
 
 impl MulAssign<f64> for Vec3 {
     #[inline]
     fn mul_assign(&mut self, rhs: f64) {
-        self.x *= rhs;
-        self.y *= rhs;
-        self.z *= rhs;
+        *self = *self * rhs;
     }
 }
 
@@ -335,7 +312,7 @@ impl Div<f64> for Vec3 {
     type Output = Self;
     #[inline]
     fn div(self, rhs: f64) -> Self {
-        Self::new(self.x / rhs, self.y / rhs, self.z / rhs)
+        Self::from_dvec3(self.to_dvec3() / rhs)
     }
 }
 
@@ -343,7 +320,7 @@ impl Neg for Vec3 {
     type Output = Self;
     #[inline]
     fn neg(self) -> Self {
-        Self::new(-self.x, -self.y, -self.z)
+        Self::from_dvec3(-self.to_dvec3())
     }
 }
 
@@ -372,12 +349,27 @@ impl IndexMut<usize> for Vec3 {
     }
 }
 
+/// Hamilton quaternion delegating algebra to `foundation::quat::DQuat`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quat {
     pub w: f64,
     pub x: f64,
     pub y: f64,
     pub z: f64,
+}
+
+impl From<DQuat> for Quat {
+    #[inline]
+    fn from(q: DQuat) -> Self {
+        Self { w: q.w, x: q.x, y: q.y, z: q.z }
+    }
+}
+
+impl From<Quat> for DQuat {
+    #[inline]
+    fn from(q: Quat) -> Self {
+        Self { w: q.w, x: q.x, y: q.y, z: q.z }
+    }
 }
 
 impl Default for Quat {
@@ -387,12 +379,7 @@ impl Default for Quat {
 }
 
 impl Quat {
-    pub const IDENTITY: Self = Self {
-        w: 1.0,
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
+    pub const IDENTITY: Self = Self { w: 1.0, x: 0.0, y: 0.0, z: 0.0 };
 
     #[inline]
     pub const fn new(w: f64, x: f64, y: f64, z: f64) -> Self {
@@ -400,18 +387,28 @@ impl Quat {
     }
 
     #[inline]
+    const fn to_dquat(self) -> DQuat {
+        DQuat::new(self.w, self.x, self.y, self.z)
+    }
+
+    #[inline]
+    const fn from_dquat(q: DQuat) -> Self {
+        Self { w: q.w, x: q.x, y: q.y, z: q.z }
+    }
+
+    #[inline]
     pub fn is_finite(self) -> bool {
-        self.w.is_finite() && self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+        self.to_dquat().is_finite()
     }
 
     #[inline]
     pub fn norm_sq(self) -> f64 {
-        self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z
+        self.to_dquat().norm_sq()
     }
 
     #[inline]
     pub fn norm(self) -> f64 {
-        self.norm_sq().sqrt()
+        self.to_dquat().norm()
     }
 
     pub fn try_normalized(self, context: &str) -> Result<Self, PhysicsError> {
@@ -426,8 +423,13 @@ impl Quat {
                 detail: format!("{context}: quaternion norm {n:e} outside [1e-6, 1e6]"),
             });
         }
-        let inv = 1.0 / n;
-        let q = Self::new(self.w * inv, self.x * inv, self.y * inv, self.z * inv);
+        let q = self
+            .to_dquat()
+            .try_normalize(1e-6)
+            .map(Self::from_dquat)
+            .ok_or_else(|| PhysicsError::InvalidBody {
+                detail: format!("{context}: quaternion norm {n:e} outside [1e-6, 1e6]"),
+            })?;
         if !q.is_finite() {
             return Err(PhysicsError::NonFinite {
                 context: context.to_string(),
@@ -438,24 +440,17 @@ impl Quat {
 
     #[inline]
     pub fn conjugate(self) -> Self {
-        Self::new(self.w, -self.x, -self.y, -self.z)
+        Self::from_dquat(self.to_dquat().conjugate())
     }
 
     #[inline]
     pub fn mul_quat(self, rhs: Self) -> Self {
-        Self {
-            w: self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
-            x: self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
-            y: self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
-            z: self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
-        }
+        Self::from_dquat(self.to_dquat() * rhs.to_dquat())
     }
 
     #[inline]
     pub fn rotate_vec3(self, v: Vec3) -> Vec3 {
-        let qv = Vec3::new(self.x, self.y, self.z);
-        let t = qv.cross(v) * 2.0;
-        v + t * self.w + qv.cross(t)
+        Vec3::from_dvec3(self.to_dquat().rotate_vec(v.to_dvec3()))
     }
 
     #[inline]
@@ -503,10 +498,24 @@ impl Mul<Vec3> for Quat {
     }
 }
 
-/// Column-major 3x3 matrix (`cols[0]`, `cols[1]`, `cols[2]`).
+/// Column-major 3x3 matrix (`cols[0]`, `cols[1]`, `cols[2]`) delegating to `foundation::mat::DMat3`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mat3 {
     pub cols: [Vec3; 3],
+}
+
+impl From<DMat3> for Mat3 {
+    #[inline]
+    fn from(m: DMat3) -> Self {
+        Self::from_dmat3(m)
+    }
+}
+
+impl From<Mat3> for DMat3 {
+    #[inline]
+    fn from(m: Mat3) -> Self {
+        m.to_dmat3()
+    }
 }
 
 impl Default for Mat3 {
@@ -524,19 +533,37 @@ impl Mat3 {
     };
 
     #[inline]
+    const fn to_dmat3(self) -> DMat3 {
+        DMat3::from_cols(
+            self.cols[0].to_dvec3(),
+            self.cols[1].to_dvec3(),
+            self.cols[2].to_dvec3(),
+        )
+    }
+
+    #[inline]
+    const fn from_dmat3(m: DMat3) -> Self {
+        Self {
+            cols: [
+                Vec3::from_dvec3(m.cols[0]),
+                Vec3::from_dvec3(m.cols[1]),
+                Vec3::from_dvec3(m.cols[2]),
+            ],
+        }
+    }
+
+    #[inline]
     pub const fn from_cols(c0: Vec3, c1: Vec3, c2: Vec3) -> Self {
         Self { cols: [c0, c1, c2] }
     }
 
     #[inline]
     pub const fn from_rows(r0: Vec3, r1: Vec3, r2: Vec3) -> Self {
-        Self {
-            cols: [
-                Vec3::new(r0.x, r1.x, r2.x),
-                Vec3::new(r0.y, r1.y, r2.y),
-                Vec3::new(r0.z, r1.z, r2.z),
-            ],
-        }
+        Self::from_dmat3(DMat3::from_rows([
+            [r0.x, r0.y, r0.z],
+            [r1.x, r1.y, r1.z],
+            [r2.x, r2.y, r2.z],
+        ]))
     }
 
     #[inline]
@@ -552,23 +579,7 @@ impl Mat3 {
 
     #[inline]
     pub fn from_quat(q: Quat) -> Self {
-        let xx = q.x * q.x;
-        let yy = q.y * q.y;
-        let zz = q.z * q.z;
-        let xy = q.x * q.y;
-        let xz = q.x * q.z;
-        let yz = q.y * q.z;
-        let wx = q.w * q.x;
-        let wy = q.w * q.y;
-        let wz = q.w * q.z;
-
-        Self {
-            cols: [
-                Vec3::new(1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)),
-                Vec3::new(2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)),
-                Vec3::new(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)),
-            ],
-        }
+        Self::from_dmat3(q.to_dquat().to_mat3())
     }
 
     #[inline]
@@ -578,21 +589,17 @@ impl Mat3 {
 
     #[inline]
     pub fn transpose(self) -> Self {
-        Self::from_rows(self.cols[0], self.cols[1], self.cols[2])
+        Self::from_dmat3(self.to_dmat3().transpose())
     }
 
     #[inline]
     pub fn mul_vec3(self, v: Vec3) -> Vec3 {
-        self.cols[0] * v.x + self.cols[1] * v.y + self.cols[2] * v.z
+        Vec3::from_dvec3(self.to_dmat3().mul_vec3(v.to_dvec3()))
     }
 
     #[inline]
     pub fn mul_mat3(self, rhs: Self) -> Self {
-        Self::from_cols(
-            self.mul_vec3(rhs.cols[0]),
-            self.mul_vec3(rhs.cols[1]),
-            self.mul_vec3(rhs.cols[2]),
-        )
+        Self::from_dmat3(self.to_dmat3() * rhs.to_dmat3())
     }
 
     #[inline]
@@ -606,20 +613,18 @@ impl Mat3 {
 
     #[inline]
     pub fn determinant(self) -> f64 {
-        self.cols[0].dot(self.cols[1].cross(self.cols[2]))
+        self.to_dmat3().determinant()
     }
 
     pub fn try_inverse(self) -> Option<Self> {
-        let c0 = self.cols[1].cross(self.cols[2]);
-        let c1 = self.cols[2].cross(self.cols[0]);
-        let c2 = self.cols[0].cross(self.cols[1]);
-        let det = self.cols[0].dot(c0);
+        let m = self.to_dmat3();
+        let det = m.determinant();
         if !det.is_finite() || det.abs() <= 1e-18 {
             return None;
         }
-        let inv_det = 1.0 / det;
-        let res = Self::from_rows(c0 * inv_det, c1 * inv_det, c2 * inv_det);
-        if res.is_finite() { Some(res) } else { None }
+        m.inverse()
+            .map(Self::from_dmat3)
+            .filter(|res| res.is_finite())
     }
 }
 
@@ -639,13 +644,41 @@ impl Mul<Mat3> for Mat3 {
     }
 }
 
+/// 3D `f64` axis-aligned bounding box delegating to `foundation::aabb::DAabb3`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {
     pub min: Vec3,
     pub max: Vec3,
 }
 
+impl From<DAabb3> for Aabb {
+    #[inline]
+    fn from(a: DAabb3) -> Self {
+        Self::from_daabb3(a)
+    }
+}
+
+impl From<Aabb> for DAabb3 {
+    #[inline]
+    fn from(a: Aabb) -> Self {
+        a.to_daabb3()
+    }
+}
+
 impl Aabb {
+    #[inline]
+    const fn to_daabb3(self) -> DAabb3 {
+        DAabb3::new(self.min.to_dvec3(), self.max.to_dvec3())
+    }
+
+    #[inline]
+    const fn from_daabb3(a: DAabb3) -> Self {
+        Self {
+            min: Vec3::from_dvec3(a.min),
+            max: Vec3::from_dvec3(a.max),
+        }
+    }
+
     #[inline]
     pub const fn new(min: Vec3, max: Vec3) -> Self {
         Self { min, max }
@@ -653,60 +686,45 @@ impl Aabb {
 
     #[inline]
     pub fn from_center_half_extents(center: Vec3, half_extents: Vec3) -> Self {
-        Self {
-            min: center - half_extents,
-            max: center + half_extents,
-        }
+        Self::from_daabb3(DAabb3::from_center_half_extents(
+            center.to_dvec3(),
+            half_extents.to_dvec3(),
+        ))
     }
 
     #[inline]
     pub fn is_finite(self) -> bool {
-        self.min.is_finite() && self.max.is_finite()
+        self.to_daabb3().is_finite()
     }
 
     #[inline]
     pub fn is_valid(self) -> bool {
-        self.is_finite()
-            && self.min.x <= self.max.x
-            && self.min.y <= self.max.y
-            && self.min.z <= self.max.z
+        self.to_daabb3().is_valid()
     }
 
     #[inline]
     pub fn overlaps(self, other: Self) -> bool {
-        self.min.x <= other.max.x
-            && self.max.x >= other.min.x
-            && self.min.y <= other.max.y
-            && self.max.y >= other.min.y
-            && self.min.z <= other.max.z
-            && self.max.z >= other.min.z
+        self.to_daabb3().overlaps(other.to_daabb3())
     }
 
     #[inline]
     pub fn expand(self, margin: f64) -> Self {
-        let m = Vec3::splat(margin);
-        Self {
-            min: self.min - m,
-            max: self.max + m,
-        }
+        Self::from_daabb3(self.to_daabb3().expand(margin))
     }
 
     #[inline]
     pub fn merge(self, other: Self) -> Self {
-        Self {
-            min: self.min.min(other.min),
-            max: self.max.max(other.max),
-        }
+        Self::from_daabb3(self.to_daabb3().merge(other.to_daabb3()))
     }
 
     #[inline]
     pub fn center(self) -> Vec3 {
-        (self.min + self.max) * 0.5
+        Vec3::from_dvec3(self.to_daabb3().center())
     }
 
     #[inline]
     pub fn half_extents(self) -> Vec3 {
-        (self.max - self.min) * 0.5
+        Vec3::from_dvec3(self.to_daabb3().extents())
     }
 }
 

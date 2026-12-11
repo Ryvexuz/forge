@@ -172,3 +172,21 @@ fn wav_rejects_bad_input() {
     };
     assert!(matches!(decode_wav(&base, &tight), Err(WavError::LimitsExceeded(_))));
 }
+
+#[test]
+fn pcm16_mono_and_stereo_wav_helpers_write_valid_riff_headers() {
+    let mono_samples: Vec<i16> = vec![0, 1234, -2468, 32767, -32768];
+    let mono_wav = mediaio::encode_pcm16_wav_bytes(22_050, &mono_samples);
+    assert_eq!(mono_wav.len(), 44 + mono_samples.len() * 2);
+    assert_eq!(&mono_wav[0..4], b"RIFF");
+    assert_eq!(u16::from_le_bytes(mono_wav[22..24].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(mono_wav[24..28].try_into().unwrap()), 22_050);
+
+    let stereo_samples = [1000_i16, -2000_i16, 3500_i16, -4500_i16, 12345_i16];
+    let stereo_wav = mediaio::encode_pcm16_stereo_wav_bytes(44_100, &stereo_samples);
+    assert_eq!(stereo_wav.len(), 44 + 4 * 2);
+    assert_eq!(u16::from_le_bytes(stereo_wav[22..24].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(stereo_wav[24..28].try_into().unwrap()), 44_100);
+    assert_eq!(i16::from_le_bytes(stereo_wav[44..46].try_into().unwrap()), 1000);
+    assert_eq!(i16::from_le_bytes(stereo_wav[50..52].try_into().unwrap()), -4500);
+}

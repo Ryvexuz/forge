@@ -14,6 +14,7 @@ use adaptive_geom::optimize::{
     analyze_acmr, build_meshlets, optimize_mesh_pipeline, simplify_qem,
 };
 use adaptive_geom::{ParametricSolidKind, SourceMesh};
+use agent_api::json::AgentJsonValueExt;
 use agent_api::{
     AgentError, AgentOperation, AgentRequest, AgentResponse, AgentSession, BackendDescriptor,
     BackendExecutionReport, CandidateComparisonMetrics, CapabilityRegistry, ComparisonReport,
@@ -56,8 +57,9 @@ use gpu::compute_rt::{
 };
 use live_link::{
     FemAnalysisPayload, GameRigidBodyDesc, LengthUnit, LiveDocument, MaterialSpec, PlayableLevel,
-    SpatialFrame, UpAxis, export_binary_stl_bytes, export_rgba_png_bytes,
+    SpatialFrame, UpAxis, export_binary_stl_bytes,
 };
+use mediaio::export_rgba_png_bytes;
 use mediaio::denoise::{AovBuffer, DenoiseInput, ImageDenoiser, JointATrousDenoiser};
 use mediaio::upscale::{UpscaleAlgorithm, upscale_rgba32f};
 use mediaio::visual_eval::{CropRegion, EvalImage, evaluate, extract_crop, linear_to_srgb};
@@ -1358,34 +1360,20 @@ pub struct AudioDspResult {
 }
 
 fn encode_block_stereo_pcm16_wav(block: &Block) -> Vec<u8> {
-    let channels = block.channels() as u16;
-    let sample_rate = block.sample_rate();
     let samples = block.samples();
-    let data_bytes = (samples.len().saturating_mul(2)) as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
-    let block_align = 2u16.saturating_mul(channels);
-    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
-
-    let mut buf = Vec::with_capacity(44 + samples.len() * 2);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&riff_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.extend_from_slice(&channels.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&block_align.to_le_bytes());
-    buf.extend_from_slice(&16u16.to_le_bytes());
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    let mut data = Vec::with_capacity(samples.len() * 2);
     for &s in samples {
         let clamped = s.clamp(-1.0, 1.0);
         let q = (clamped * f32::from(i16::MAX)).round() as i16;
-        buf.extend_from_slice(&q.to_le_bytes());
+        data.extend_from_slice(&q.to_le_bytes());
     }
-    buf
+    mediaio::wav::encode_wav(&mediaio::audio::AudioBuffer {
+        sample_rate: block.sample_rate(),
+        channels: block.channels() as u16,
+        format: mediaio::audio::AudioSampleFormat::I16,
+        data,
+    })
+    .expect("valid audio-dsp PCM16 WAV buffer")
 }
 
 /// Synthesizes multi-track stereo audio using `domains/audio/audio-dsp` (`MidiNote` scheduling,
@@ -2868,7 +2856,7 @@ impl CapabilityPipeline {
                 }
                 let wasm_bytes = match params.get("wasm_hex") {
                     Some(v) => {
-                        let hex = v.as_str().map_err(|_| {
+                        let hex = v.req_str().map_err(|_| {
                             AgentError::ValidationFailed(
                                 "parameter 'wasm_hex' must be a hex string".to_string(),
                             )
@@ -3171,7 +3159,7 @@ fn param_usize(
 ) -> Result<usize, AgentError> {
     match params.get(key) {
         None => Ok(default),
-        Some(v) => v.as_usize().map_err(|_| {
+        Some(v) => v.req_usize().map_err(|_| {
             AgentError::ValidationFailed(format!("parameter '{key}' must be a non-negative integer"))
         }),
     }
@@ -3184,7 +3172,7 @@ fn param_u64(
 ) -> Result<u64, AgentError> {
     match params.get(key) {
         None => Ok(default),
-        Some(v) => v.as_u64().map_err(|_| {
+        Some(v) => v.req_u64().map_err(|_| {
             AgentError::ValidationFailed(format!("parameter '{key}' must be a non-negative u64 integer"))
         }),
     }
@@ -3198,7 +3186,7 @@ fn param_f64(
     match params.get(key) {
         None => Ok(default),
         Some(v) => {
-            let val = v.as_f64().map_err(|_| {
+            let val = v.req_f64().map_err(|_| {
                 AgentError::ValidationFailed(format!("parameter '{key}' must be a finite number"))
             })?;
             if !val.is_finite() {
@@ -3218,7 +3206,7 @@ fn param_bool(
 ) -> Result<bool, AgentError> {
     match params.get(key) {
         None => Ok(default),
-        Some(v) => v.as_bool().map_err(|_| {
+        Some(v) => v.req_bool().map_err(|_| {
             AgentError::ValidationFailed(format!("parameter '{key}' must be a boolean"))
         }),
     }
@@ -3231,7 +3219,7 @@ fn param_str<'a>(
 ) -> Result<&'a str, AgentError> {
     match params.get(key) {
         None => Ok(default),
-        Some(v) => v.as_str().map_err(|_| {
+        Some(v) => v.req_str().map_err(|_| {
             AgentError::ValidationFailed(format!("parameter '{key}' must be a string"))
         }),
     }

@@ -441,26 +441,4 @@ fn sample_cdf(cdf: &[f64], u: f64) -> usize {
     lo
 }
 
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from((bits >> 15) & 1) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-    let out_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut e = 127_u32 - 14;
-            let mut m = mant;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | (e << 23) | ((m & 0x03ff) << 13)
-        }
-    } else if exp == 0x1f {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
-    };
-    f32::from_bits(out_bits)
-}
+use foundation::f16::f16_to_f32 as f16_bits_to_f32;

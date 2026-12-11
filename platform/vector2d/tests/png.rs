@@ -1,27 +1,5 @@
+use foundation::hash::{adler32, crc32};
 use vector2d::png::{PngError, decode_png};
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD_ADLER: u32 = 65521;
-    let mut s1 = 1_u32;
-    let mut s2 = 0_u32;
-    for &b in bytes {
-        s1 = (s1 + (b as u32)) % MOD_ADLER;
-        s2 = (s2 + s1) % MOD_ADLER;
-    }
-    (s2 << 16) | s1
-}
 
 fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -128,36 +106,36 @@ fn zlib_fixed(raw: &[u8]) -> Vec<u8> {
 }
 
 fn zlib_dynamic_single_repeat_demo(raw: &[u8]) -> Vec<u8> {
-    // Build a valid dynamic Huffman block where every literal byte 0..=256 has 9-bit canonical code
-    // Wait: HLIT=257 (codes 0..=256). To keep a valid prefix code of 257 symbols:
-    // 255 symbols of length 8 + 2 symbols of length 9 -> 255/256 + 2/512 = 1.0!
-    // Lengths: 0..255 => 8, 255 => 9, 256 (EOB) => 9.
-    // Code-length alphabet: we only use symbol 8 and symbol 9!
-    // Give cl sym 8 length 1 (code 0), cl sym 9 length 1 (code 1)!
-    // Wait: HCLEN = 19 (send all 19 3-bit code lengths so order indices 8 and 9 are included).
+    // Valid RFC 1951 dynamic Huffman block:
+    // - Lit/len (HLIT=257): 255 symbols of len 8 + 2 symbols of len 9 -> 255/256 + 2/512 = 1.0.
+    // - Distance (HDIST=2): 2 symbols of len 1 -> 1/2 + 1/2 = 1.0.
+    // - Code-length alphabet: symbols 1 (len 1 -> 0b0), 8 (len 2 -> 0b10), 9 (len 2 -> 0b11) -> 1/2 + 1/4 + 1/4 = 1.0.
     let mut bw = BitWriter::new();
     bw.write_bits(1, 1); // BFINAL=1
     bw.write_bits(2, 2); // BTYPE=10 (dynamic)
     bw.write_bits(0, 5); // HLIT = 257 - 257 = 0
-    bw.write_bits(0, 5); // HDIST = 1 - 1 = 0
+    bw.write_bits(1, 5); // HDIST = 2 - 1 = 1
     bw.write_bits(15, 4); // HCLEN = 19 - 4 = 15
 
     // ORDER: [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
-    // Give symbol 8 (at order pos 4) length 1, symbol 9 (at order pos 6) length 1.
+    // idx 4 => symbol 8 (len 2), idx 6 => symbol 9 (len 2), idx 17 => symbol 1 (len 1).
     for idx in 0..19 {
-        let cl = if idx == 4 || idx == 6 { 1 } else { 0 };
+        let cl = match idx {
+            17 => 1,
+            4 | 6 => 2,
+            _ => 0,
+        };
         bw.write_bits(cl, 3);
     }
-    // Emit 255 code lengths of 8 (code 0b0, len 1), then 2 code lengths of 9 (code 0b1, len 1).
+    // Emit 255 code lengths of 8 (0b10), then 2 code lengths of 9 (0b11).
     for _ in 0..255 {
-        bw.write_huff_msb(0, 1);
+        bw.write_huff_msb(0b10, 2);
     }
-    bw.write_huff_msb(1, 1);
-    bw.write_huff_msb(1, 1);
-    // Distance length (1 symbol): length 0? Wait: a single unused distance code needs length 0 or 1;
-    // Let's check: if HDIST=1 and dist length = 0, wait: we need symbol 0 in cl tree? No, only length 8 or 9 if we don't have 0!
-    // Give dist 0 length 8 (code 0b0, len 1) -> single-symbol HuffTree still has count[8]=1 and works if unused!
-    bw.write_huff_msb(0, 1);
+    bw.write_huff_msb(0b11, 2);
+    bw.write_huff_msb(0b11, 2);
+    // Emit 2 distance code lengths of 1 (0b0).
+    bw.write_huff_msb(0b0, 1);
+    bw.write_huff_msb(0b0, 1);
 
     // Canonical codes for lit/len:
     // len 8: symbols 0..=254 -> codes 0..=254
