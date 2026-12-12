@@ -726,68 +726,64 @@ impl NedoCpuOptimizer {
             let saved_history = history.clone();
 
             if !locked_out {
-                match self.step(graph, &grad, pinned, &mut history) {
-                    Ok(res) => {
-                        cand_pos.copy_from_slice(positions);
-                        for i in 0..n {
-                            if !pinned[i] {
-                                cand_pos[i][0] += res.updates[i][0];
-                                cand_pos[i][1] += res.updates[i][1];
-                                cand_pos[i][2] += res.updates[i][2];
-                            }
-                        }
-                        if let Some(proj) = post_step_project.as_deref_mut() {
-                            proj(&mut cand_pos, positions);
-                            for i in 0..n {
-                                if pinned[i] {
-                                    cand_pos[i] = positions[i];
-                                    history.last_update[i] = [0.0; 3];
-                                } else {
-                                    history.last_update[i] = [
-                                        cand_pos[i][0] - positions[i][0],
-                                        cand_pos[i][1] - positions[i][1],
-                                        cand_pos[i][2] - positions[i][2],
-                                    ];
-                                }
-                            }
-                        }
-
-                        let e_cand = eval_energy_grad(&cand_pos, &mut cand_grad);
-                        if e_cand.is_finite() && try_compute_free_rms(&cand_grad, pinned).is_ok() {
-                            let mut g_dot_dx = 0.0_f64;
-                            for i in 0..n {
-                                if !pinned[i] {
-                                    let dx0 = (cand_pos[i][0] - positions[i][0]) as f64;
-                                    let dx1 = (cand_pos[i][1] - positions[i][1]) as f64;
-                                    let dx2 = (cand_pos[i][2] - positions[i][2]) as f64;
-                                    g_dot_dx += (grad[i][0] as f64) * dx0
-                                        + (grad[i][1] as f64) * dx1
-                                        + (grad[i][2] as f64) * dx2;
-                                }
-                            }
-                            let sufficient = if g_dot_dx < 0.0 {
-                                (e_cand as f64)
-                                    <= (e_ref as f64) + (vf_cfg.armijo_c1 as f64) * g_dot_dx
-                            } else if win_len > 1 {
-                                e_cand < e_ref
-                            } else {
-                                false
-                            };
-                            if sufficient {
-                                if e_cand > cur_energy {
-                                    energy_increase_steps += 1;
-                                }
-                                positions.copy_from_slice(&cand_pos);
-                                grad.copy_from_slice(&cand_grad);
-                                cur_energy = e_cand;
-                                accepted_nedo = true;
-                                proposer_steps += 1;
-                                consecutive_rejections = 0;
-                                has_fb_dir = false;
-                            }
+                let res = self.step(graph, &grad, pinned, &mut history)?;
+                cand_pos.copy_from_slice(positions);
+                for i in 0..n {
+                    if !pinned[i] {
+                        cand_pos[i][0] += res.updates[i][0];
+                        cand_pos[i][1] += res.updates[i][1];
+                        cand_pos[i][2] += res.updates[i][2];
+                    }
+                }
+                if let Some(proj) = post_step_project.as_deref_mut() {
+                    proj(&mut cand_pos, positions);
+                    for i in 0..n {
+                        if pinned[i] {
+                            cand_pos[i] = positions[i];
+                            history.last_update[i] = [0.0; 3];
+                        } else {
+                            history.last_update[i] = [
+                                cand_pos[i][0] - positions[i][0],
+                                cand_pos[i][1] - positions[i][1],
+                                cand_pos[i][2] - positions[i][2],
+                            ];
                         }
                     }
-                    Err(err) => return Err(err),
+                }
+
+                let e_cand = eval_energy_grad(&cand_pos, &mut cand_grad);
+                if e_cand.is_finite() && try_compute_free_rms(&cand_grad, pinned).is_ok() {
+                    let mut g_dot_dx = 0.0_f64;
+                    for i in 0..n {
+                        if !pinned[i] {
+                            let dx0 = (cand_pos[i][0] - positions[i][0]) as f64;
+                            let dx1 = (cand_pos[i][1] - positions[i][1]) as f64;
+                            let dx2 = (cand_pos[i][2] - positions[i][2]) as f64;
+                            g_dot_dx += (grad[i][0] as f64) * dx0
+                                + (grad[i][1] as f64) * dx1
+                                + (grad[i][2] as f64) * dx2;
+                        }
+                    }
+                    let sufficient = if g_dot_dx < 0.0 {
+                        (e_cand as f64)
+                            <= (e_ref as f64) + (vf_cfg.armijo_c1 as f64) * g_dot_dx
+                    } else if win_len > 1 {
+                        e_cand < e_ref
+                    } else {
+                        false
+                    };
+                    if sufficient {
+                        if e_cand > cur_energy {
+                            energy_increase_steps += 1;
+                        }
+                        positions.copy_from_slice(&cand_pos);
+                        grad.copy_from_slice(&cand_grad);
+                        cur_energy = e_cand;
+                        accepted_nedo = true;
+                        proposer_steps += 1;
+                        consecutive_rejections = 0;
+                        has_fb_dir = false;
+                    }
                 }
             }
 
