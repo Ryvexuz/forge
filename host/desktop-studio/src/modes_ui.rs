@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use studio_shell::{AudioPatternState, StudioId, StudioInteractiveState};
+use crate::studio_shell::{AudioPatternState, StudioId, StudioInteractiveState};
 use timeline::time::TICKS_PER_SECOND;
 use timeline::view::TimelineView;
 
@@ -1004,7 +1004,7 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         AUDIO_FX_BTN,
         audio.master_fx.short_label(),
         rgb(245, 190, 92),
-        audio.master_fx != studio_shell::AudioMasterFx::Clean,
+        audio.master_fx != crate::studio_shell::AudioMasterFx::Clean,
     );
     draw_button(
         fb,

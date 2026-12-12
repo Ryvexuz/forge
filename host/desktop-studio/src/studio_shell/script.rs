@@ -6,9 +6,9 @@ use std::fmt;
 use asset_db::AssetKind;
 use live_link::{FemAnalysisPayload, MaterialSpec};
 
-use crate::interactive::AudioMasterFx;
-use crate::shell::{StudioMode, StudioTheme, StudioWorkspace};
-use crate::studios::{StudioId, execute_studio_preset};
+use super::interactive::AudioMasterFx;
+use super::shell::{StudioMode, StudioTheme, StudioWorkspace};
+use super::studios::{StudioId, execute_studio_preset};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptError {

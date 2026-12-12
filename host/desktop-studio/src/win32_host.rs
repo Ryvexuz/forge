@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpu::SurfacePresenter;
-use studio_shell::StudioId;
+use crate::studio_shell::StudioId;
 use window_input::desktop::{DesktopEvent, DesktopPlacement, DesktopWindow, DesktopWindowOptions};
 use window_input::events::{EventKind, InputEvent, MouseButton, WindowId};
 use window_input::latency::{Clock, LatencyRecorder, LatencySummary};

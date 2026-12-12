@@ -7,7 +7,7 @@ use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGi
 use editor_shell::viewport_state::{TransformGizmoMode, ViewportInspectorState, ViewportQualityMode};
 use gpu::visbuffer::GpuDagCutStats;
 use live_link::level::{LevelEntity, LevelEntityKind};
-use studio_shell::{StudioId, StudioInteractiveState, StudioMode, StudioPreset, WorkflowOutcome};
+use crate::studio_shell::{StudioId, StudioInteractiveState, StudioMode, StudioPreset, WorkflowOutcome};
 
 use crate::modes_ui::{ModePanelView, TimelineDriverSample, has_interactive_panel, render_mode_panel};
 use crate::sculpt::SculptBrush;

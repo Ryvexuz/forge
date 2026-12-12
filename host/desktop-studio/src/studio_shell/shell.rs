@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use agent_api::{AgentSession, BuiltLevel, PolicyBudget};
 use live_link::LiveDocument;
 
-use crate::interactive::StudioInteractiveState;
+use super::interactive::StudioInteractiveState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StudioMode {

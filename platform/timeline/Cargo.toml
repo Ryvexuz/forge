@@ -8,5 +8,6 @@ crate-type = ["lib", "cdylib"]
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+mediaio = { path = "../mediaio" }
 
 [dev-dependencies]

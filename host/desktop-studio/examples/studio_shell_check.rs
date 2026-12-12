@@ -1,4 +1,4 @@
-use studio_shell::{StudioMode, StudioWorkspace, all_studio_presets, execute_studio_preset};
+use desktop_studio::studio_shell::{StudioMode, StudioWorkspace, all_studio_presets, execute_studio_preset};
 
 fn main() {
     let mut ws = StudioWorkspace::new(StudioMode::Model);

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use asset_db::AssetKind;
 use live_link::{FemAnalysisPayload, MaterialSpec};
-use studio_shell::{
+use desktop_studio::studio_shell::{
     ScriptError, StudioId, StudioMode, StudioTheme, StudioWorkspace, exec_script,
     execute_studio_preset,
 };
@@ -168,7 +168,7 @@ fn script_rejects_invalid_commands_arity_and_unknown_targets() {
 
 #[test]
 fn script_sets_and_queries_audio_fx_and_rejects_invalid() {
-    use studio_shell::AudioMasterFx;
+    use desktop_studio::studio_shell::AudioMasterFx;
 
     let mut ws = StudioWorkspace::default();
     let out = exec_script(

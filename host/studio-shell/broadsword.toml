@@ -1,4 +1,0 @@
-[crate]
-name = "studio-shell"
-group = "shell"
-node = "5.4"

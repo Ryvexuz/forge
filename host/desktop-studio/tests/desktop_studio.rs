@@ -1,7 +1,7 @@
 use desktop_studio::viewport::{STUDIO_ORDER, tab_rect};
 use desktop_studio::win32_host::HostEvent;
 use desktop_studio::{AdaptiveVizMode, DesktopStudioApp, run_smoke_session};
-use studio_shell::{StudioMode, all_studio_presets};
+use desktop_studio::studio_shell::{StudioMode, all_studio_presets};
 
 #[test]
 fn smoke_session_covers_all_9_studios_zero_copy_win32() {
@@ -703,7 +703,7 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
         UiRect, has_interactive_panel, resolve_scratch_file,
     };
     use live_link::LevelBiome;
-    use studio_shell::StudioId;
+    use desktop_studio::studio_shell::StudioId;
 
     let click_rect = |app: &mut DesktopStudioApp, r: UiRect| {
         let x = r.x + r.w / 2;
@@ -1046,7 +1046,7 @@ fn hero_glb_textured_roundtrip_live_paint_3d_anim_and_dev_error_jump() {
         DEV_JMP_ERR_BTN, IMG_CANVAS_RECT, IMG_VIEW_HERO_BTN, hit_test_mode_ui,
     };
     use live_link::import_glb_mesh_bytes;
-    use studio_shell::StudioId;
+    use desktop_studio::studio_shell::StudioId;
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1138,7 +1138,7 @@ fn gpu_albedo_texture_sun_gi_cad_gcode_and_audio_mute_work_cleanly() {
         CAD_EXPORT_GCODE_BTN, IMG_CANVAS_RECT, IMG_VIEW_HERO_BTN, audio_track_mute_rect,
         hit_test_mode_ui, resolve_scratch_file,
     };
-    use studio_shell::StudioId;
+    use desktop_studio::studio_shell::StudioId;
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1208,7 +1208,7 @@ fn wave_f_live_timeline_biome_switcher_and_stereo_audio_end_to_end() {
         MEDIA_TIMELINE_RECT, ModeUiAction, hit_test_mode_ui, resolve_scratch_file,
     };
     use live_link::level::{LevelBiome, PlayableLevel};
-    use studio_shell::StudioId;
+    use desktop_studio::studio_shell::StudioId;
     use timeline::edit::Edit;
     use timeline::time::{TICKS_PER_SECOND, Time};
 
@@ -1343,7 +1343,7 @@ fn wave_g_pen_pressure_latency_stereo_audio_dev_clippy_and_biome_handoff() {
     use desktop_studio::modes_ui::{DEV_RUN_CLIPPY_BTN, ModeUiAction, hit_test_mode_ui, resolve_scratch_file};
     use desktop_studio::synthesize_pie_chime_stereo_pcm16;
     use live_link::level::{LevelBiome, PlayableLevel};
-    use studio_shell::StudioId;
+    use desktop_studio::studio_shell::StudioId;
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1463,7 +1463,7 @@ fn wave_h_live_nodegraph_session_roundtrip_script_and_latency_csv() {
     };
     use desktop_studio::{LatencyCsvLogger, StudioSessionData, run_studio_script_file};
     use live_link::level::LevelBiome;
-    use studio_shell::StudioId;
+    use desktop_studio::studio_shell::StudioId;
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1558,7 +1558,7 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
         StudioSessionData, export_portable_game_package, run_smoke_session_with_options,
         verify_portable_game_package,
     };
-    use studio_shell::{AudioMasterFx, StudioId};
+    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1729,7 +1729,7 @@ fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer()
     };
     use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel};
     use std::collections::BTreeMap;
-    use studio_shell::{AudioMasterFx, StudioId};
+    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -2096,12 +2096,12 @@ fn desktop_studio_smoke_reports_metrics_and_rss() {
 fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     use desktop_studio::modes_ui::resolve_scratch_file;
     use desktop_studio::{
-        DesktopStudioApp, JsonValue, StudioSessionData, parse_json_str,
+        DesktopStudioApp, JsonValue, StudioSessionData, parse_json,
         run_smoke_session_with_options, verify_portable_game_package,
     };
     use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
     use live_link::{export_glb_bytes, import_glb_mesh_bytes};
-    use studio_shell::{AudioMasterFx, StudioId};
+    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 
     // 1. Author a non-demo scene in an active DesktopStudioApp (3 custom entities, 1 sculpt stamp,
     //    Volcanic biome, LowPass audio FX, custom paint dab, non-default nodegraph params).
@@ -2155,17 +2155,17 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     assert!(verify_portable_game_package(&active_pkg_dir).unwrap() >= 5);
 
     // Verify export_manifest.json flags and exact 3 authored entities (NOT the 8-entity demo)
-    let manifest_json = parse_json_str(
+    let manifest_json = parse_json(
         &std::fs::read_to_string(active_pkg_dir.join("export_manifest.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(manifest_json.field("schema_version").and_then(JsonValue::as_u64), Some(1));
-    assert_eq!(manifest_json.field("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(manifest_json.field("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
-    let scene_obj = manifest_json.field("scene").unwrap();
-    assert_eq!(scene_obj.field("entity_count").and_then(JsonValue::as_u64), Some(3));
-    assert_eq!(scene_obj.field("sculpt_stamp_count").and_then(JsonValue::as_u64), Some(1));
-    assert_eq!(scene_obj.field("biome").and_then(JsonValue::as_str), Some("volcanic"));
+    assert_eq!(manifest_json.get("schema_version").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(manifest_json.get("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(manifest_json.get("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
+    let scene_obj = manifest_json.get("scene").unwrap();
+    assert_eq!(scene_obj.get("entity_count").and_then(JsonValue::as_u64), Some(3));
+    assert_eq!(scene_obj.get("sculpt_stamp_count").and_then(JsonValue::as_u64), Some(1));
+    assert_eq!(scene_obj.get("biome").and_then(JsonValue::as_str), Some("volcanic"));
 
     // Reload packaged files into an independent DesktopStudioApp and assert exact parity
     let mut reloaded = DesktopStudioApp::new();
@@ -2269,19 +2269,19 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     let verified_files = verify_portable_game_package(&cli_pkg_dir).unwrap();
     assert!(verified_files >= 7, "expected >=7 files incl. exe, got {verified_files}");
 
-    let cli_manifest = parse_json_str(
+    let cli_manifest = parse_json(
         &std::fs::read_to_string(cli_pkg_dir.join("export_manifest.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(cli_manifest.field("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(cli_manifest.field("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
-    let exe_obj = cli_manifest.field("executable").unwrap();
-    assert_eq!(exe_obj.field("present").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(cli_manifest.get("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(cli_manifest.get("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
+    let exe_obj = cli_manifest.get("executable").unwrap();
+    assert_eq!(exe_obj.get("present").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(
-        exe_obj.field("package_path").and_then(JsonValue::as_str),
+        exe_obj.get("package_path").and_then(JsonValue::as_str),
         Some("broadsword-game.exe")
     );
-    let exe_sha = exe_obj.field("sha256").and_then(JsonValue::as_str).unwrap();
+    let exe_sha = exe_obj.get("sha256").and_then(JsonValue::as_str).unwrap();
     assert_eq!(exe_sha.len(), 64);
     assert!(cli_pkg_dir.join("broadsword-game.exe").is_file());
     assert!(!cli_pkg_dir.join("broadsword-studio.exe").exists());
@@ -2717,7 +2717,7 @@ fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engin
     use desktop_studio::modes_ui::resolve_scratch_file;
     use live_link::LiveDocument;
     use live_link::level::PlayableLevel;
-    use studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, GeoStudioState};
+    use desktop_studio::studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, GeoStudioState};
 
     let out_dir = resolve_scratch_file("test_wave5c_deliverables");
     let _ = std::fs::remove_dir_all(&out_dir);

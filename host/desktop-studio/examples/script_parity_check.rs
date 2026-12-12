@@ -1,4 +1,4 @@
-use studio_shell::{StudioWorkspace, exec_script};
+use desktop_studio::studio_shell::{StudioWorkspace, exec_script};
 
 fn main() {
     let mut ws = StudioWorkspace::default();

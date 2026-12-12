@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use asset_db::AssetKind;
 use live_link::LevelBiome;
-use studio_shell::{
+use desktop_studio::studio_shell::{
     StudioAction, StudioId, StudioWorkspace, all_studio_presets, apply_studio_action,
     execute_studio_preset,
 };
@@ -172,7 +172,7 @@ fn dev_workspace_scans_forge_previews_files_and_validates_errors() {
         ws.interactive
             .dev
             .crates
-            .contains(&"host/studio-shell".to_string())
+            .contains(&"host/desktop-studio".to_string())
     );
 
     let live_idx = ws
@@ -467,7 +467,7 @@ fn dev_workspace_2d_cursor_midline_edit_and_search() {
 
 #[test]
 fn dev_workspace_undo_redo_and_rustc_error_jump() {
-    use studio_shell::interactive::DevWorkspaceState;
+    use desktop_studio::studio_shell::interactive::DevWorkspaceState;
 
     let mut ws = StudioWorkspace::default();
     let dev = &mut ws.interactive.dev;
@@ -592,7 +592,7 @@ fn audio_stereo_wav_publish_channel_separation_and_gain_controls() {
 
 #[test]
 fn wave_g_pressure_painting_and_stereo_step_pcm16() {
-    use studio_shell::TexturePaintCanvas;
+    use desktop_studio::studio_shell::TexturePaintCanvas;
 
     let mut light = TexturePaintCanvas::default();
     let baseline = light.pixels.clone();
@@ -638,7 +638,7 @@ fn wave_g_pressure_painting_and_stereo_step_pcm16() {
 
 #[test]
 fn wave_i_audio_master_fx_and_dev_symbol_jump() {
-    use studio_shell::AudioMasterFx;
+    use desktop_studio::studio_shell::AudioMasterFx;
 
     let mut ws = StudioWorkspace::default();
     assert_eq!(ws.interactive.audio.master_fx, AudioMasterFx::Clean);

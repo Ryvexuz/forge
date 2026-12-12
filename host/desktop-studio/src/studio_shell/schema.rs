@@ -2,7 +2,7 @@
 
 use agent_api::ParameterSpec;
 
-use crate::studios::StudioId;
+use super::studios::StudioId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiParamWidget {

@@ -22,7 +22,7 @@ use mediaio::export_rgba_png_bytes;
 use mediaio::upscale::{UpscaleAlgorithm, upscale_rgba32f};
 use mediaio::visual_eval::{CropRegion, EvalImage, evaluate, extract_crop};
 use path_tracer::integrator::{RenderParams, render_candidate};
-use studio_shell::{CadStudioState, SimStudioState, StudioSchema, studio_parameter_schemas};
+use crate::studio_shell::{CadStudioState, SimStudioState, StudioSchema, studio_parameter_schemas};
 
 pub use agent_api::{MAX_WASM_FUEL_CEILING, MAX_WASM_MEMORY_BYTES, MAX_WASM_PAYLOAD_BYTES};
 pub use providers::physics::{

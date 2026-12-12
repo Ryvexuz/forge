@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use asset_db::AssetKind;
 use live_link::{FemAnalysisPayload, MaterialSpec};
 
-use crate::shell::{StudioMode, StudioWorkspace};
+use super::shell::{StudioMode, StudioWorkspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StudioId {

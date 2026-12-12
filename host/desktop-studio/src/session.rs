@@ -12,7 +12,7 @@ use nodegraph::history::{Command, History};
 use nodegraph::kind::KindRegistry;
 use nodegraph::kinds::register_all;
 use nodegraph::value::Value;
-use studio_shell::AudioMasterFx;
+use crate::studio_shell::AudioMasterFx;
 
 struct SetParamCmd {
     node: NodeId,
@@ -507,262 +507,11 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     asset_db::fnv1a_64(bytes)
 }
 
+pub use foundation::json::{JsonValue, parse_json};
+
 pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
-}
-
-impl JsonValue {
-    pub fn as_obj(&self) -> Option<&[(String, JsonValue)]> {
-        match self {
-            Self::Object(fields) => Some(fields),
-            _ => None,
-        }
-    }
-
-    pub fn field(&self, key: &str) -> Option<&JsonValue> {
-        self.as_obj()?
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Number(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
-                Some(*n as u64)
-            }
-            _ => None,
-        }
-    }
-
-    pub fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            Self::Array(items) => Some(items),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            bytes: src.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
-        self.skip_ws();
-        let Some(&b) = self.bytes.get(self.pos) else {
-            return Err("unexpected end of JSON".to_string());
-        };
-        match b {
-            b'n' => self.parse_lit(b"null", JsonValue::Null),
-            b't' => self.parse_lit(b"true", JsonValue::Bool(true)),
-            b'f' => self.parse_lit(b"false", JsonValue::Bool(false)),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b'[' => self.parse_array(),
-            b'{' => self.parse_object(),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(format!("unexpected JSON byte '{}'", other as char)),
-        }
-    }
-
-    fn parse_lit(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err("invalid JSON literal".to_string())
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err("expected '\"'".to_string());
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while let Some(&b) = self.bytes.get(self.pos) {
-            self.pos += 1;
-            if b == b'"' {
-                return Ok(out);
-            }
-            if b == b'\\' {
-                let Some(&esc) = self.bytes.get(self.pos) else {
-                    return Err("unterminated escape in JSON string".to_string());
-                };
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let hex = self
-                            .bytes
-                            .get(self.pos..self.pos + 4)
-                            .ok_or("incomplete \\u escape")?;
-                        let hex_str = std::str::from_utf8(hex).map_err(|_| "bad utf8")?;
-                        let code = u32::from_str_radix(hex_str, 16)
-                            .map_err(|_| "invalid \\u hex escape")?;
-                        let ch = char::from_u32(code).ok_or("invalid unicode scalar")?;
-                        out.push(ch);
-                        self.pos += 4;
-                    }
-                    _ => return Err("invalid JSON escape sequence".to_string()),
-                }
-            } else {
-                let start = self.pos - 1;
-                let s = std::str::from_utf8(&self.bytes[start..])
-                    .map_err(|_| "invalid UTF-8 in JSON string")?;
-                let ch = s.chars().next().ok_or("empty char")?;
-                self.pos = start + ch.len_utf8();
-                out.push(ch);
-            }
-        }
-        Err("unterminated JSON string".to_string())
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number utf8")?;
-        let n: f64 = s.parse().map_err(|_| format!("invalid JSON number '{s}'"))?;
-        if !n.is_finite() {
-            return Err("non-finite JSON number".to_string());
-        }
-        Ok(JsonValue::Number(n))
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(&b',') => self.pos += 1,
-                Some(&b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err("expected ',' or ']' in JSON array".to_string()),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut fields = Vec::new();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(fields));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err("expected ':' in JSON object".to_string());
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            fields.push((key, val));
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(&b',') => self.pos += 1,
-                Some(&b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(fields));
-                }
-                _ => return Err("expected ',' or '}' in JSON object".to_string()),
-            }
-        }
-    }
-}
-
-pub fn parse_json_str(src: &str) -> Result<JsonValue, String> {
-    let mut p = JsonParser::new(src);
-    let v = p.parse_value()?;
-    p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err("trailing characters after JSON value".to_string());
-    }
-    Ok(v)
+    foundation::json::to_json_compact(&JsonValue::String(s.to_owned()))
+        .expect("JSON string serialization")
 }
 
 fn validate_pkg_rel_path(rel: &str) -> Result<PathBuf, String> {
@@ -863,10 +612,10 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
     let json_path = pkg_dir.join("export_manifest.json");
     let json_txt = std::fs::read_to_string(&json_path)
         .map_err(|e| format!("missing {}: {e}", json_path.display()))?;
-    let json = parse_json_str(&json_txt)
+    let json = parse_json(&json_txt)
         .map_err(|e| format!("invalid export_manifest.json: {e}"))?;
     let schema = json
-        .field("schema_version")
+        .get("schema_version")
         .and_then(JsonValue::as_u64)
         .ok_or("export_manifest.json missing integer schema_version")?;
     if schema != EXPORT_MANIFEST_SCHEMA_VERSION {
@@ -875,27 +624,27 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
         ));
     }
     let exe_obj = json
-        .field("executable")
+        .get("executable")
         .ok_or("export_manifest.json missing executable object")?;
-    if exe_obj.field("present").and_then(JsonValue::as_bool) != Some(true) {
+    if exe_obj.get("present").and_then(JsonValue::as_bool) != Some(true) {
         return Err("export_manifest.json executable.present must be true".to_string());
     }
-    if exe_obj.field("package_path").and_then(JsonValue::as_str) != Some("broadsword-game.exe") {
+    if exe_obj.get("package_path").and_then(JsonValue::as_str) != Some("broadsword-game.exe") {
         return Err("export_manifest.json executable.package_path must be broadsword-game.exe".to_string());
     }
     let is_authored = json
-        .field("is_authored_scene")
+        .get("is_authored_scene")
         .and_then(JsonValue::as_bool)
         .ok_or("export_manifest.json missing boolean is_authored_scene")?;
     let is_demo = json
-        .field("is_demo_fallback")
+        .get("is_demo_fallback")
         .and_then(JsonValue::as_bool)
         .ok_or("export_manifest.json missing boolean is_demo_fallback")?;
     if is_authored == is_demo {
         return Err("export_manifest.json is_authored_scene must be !is_demo_fallback".to_string());
     }
     let assets = json
-        .field("assets")
+        .get("assets")
         .and_then(JsonValue::as_array)
         .ok_or("export_manifest.json missing assets array")?;
     if assets.len() < 5 {
@@ -903,15 +652,15 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
     }
     for entry in assets {
         let rel = entry
-            .field("path")
+            .get("path")
             .and_then(JsonValue::as_str)
             .ok_or("export_manifest.json asset missing path")?;
         let expected_sha = entry
-            .field("sha256")
+            .get("sha256")
             .and_then(JsonValue::as_str)
             .ok_or("export_manifest.json asset missing sha256")?;
         let expected_size = entry
-            .field("size_bytes")
+            .get("size_bytes")
             .and_then(JsonValue::as_u64)
             .ok_or("export_manifest.json asset missing size_bytes")? as usize;
         let rel_pb = validate_pkg_rel_path(rel)?;

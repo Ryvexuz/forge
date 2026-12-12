@@ -56,6 +56,25 @@ impl AudioDriver {
         })
     }
 
+    /// The sample rate in Hz.
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Evaluate and return all samples for a half-open tick range.
+    pub fn render_range(&self, range: Range<Time>) -> Result<Vec<f64>, DriverError> {
+        if range.start.0 > range.end.0 {
+            return Err(DriverError::InvalidRange);
+        }
+        let start = self.sample(range.start)?;
+        let end = self.sample(range.end)?;
+        let length = usize::try_from(i128::from(end) - i128::from(start))
+            .map_err(|_| DriverError::InvalidRange)?;
+        let mut out = vec![0.0; length];
+        self.render(start, &mut out)?;
+        Ok(out)
+    }
+
     fn sample(&self, time: Time) -> Result<i64, DriverError> {
         let ticks = i128::from(TICKS_PER_SECOND);
         let numerator = i128::from(time.0) * i128::from(self.sample_rate);

@@ -43,7 +43,10 @@ fn check_manifest(text: &str) -> Result<(), String> {
             if key == "foundation" && value == "{ path = \"../../core/foundation\" }" {
                 continue;
             }
-            return Err(error("only core/foundation path dependency is permitted"));
+            if key == "mediaio" && value == "{ path = \"../mediaio\" }" {
+                continue;
+            }
+            return Err(error("only core/foundation and platform/mediaio path dependencies are permitted"));
         }
         let (key, value) = line
             .split_once('=')
@@ -149,7 +152,7 @@ fn structure_no_dependencies_and_no_absolute_paths() {
         !has_forbidden_path(&manifest),
         "forbidden path text in Cargo.toml"
     );
-    println!("manifest: foundation path dependency only; lib and cdylib; edition 2021");
+    println!("manifest: foundation and mediaio path dependencies only; lib and cdylib; edition 2021");
 
     let files = source_files(root);
     for required in ["src/lib.rs", "README.md", "tests/structure.rs"] {
@@ -224,12 +227,13 @@ fn manifest_check_rejects_dependency_bypasses() {
     assert!(check_manifest(&populated_dependencies).is_err());
     let allowed_foundation = VALID_MANIFEST.replace(
         "[dependencies]",
-        "[dependencies]\nfoundation = { path = \"../../core/foundation\" }",
+        "[dependencies]\nfoundation = { path = \"../../core/foundation\" }\nmediaio = { path = \"../mediaio\" }",
     );
     assert!(check_manifest(&allowed_foundation).is_ok());
     for bad_foundation in [
         "[dependencies]\nfoundation = \"0.1.0\"",
         "[dependencies]\nfoundation = { path = \"../other\" }",
+        "[dependencies]\nmediaio = { path = \"../../core/foundation\" }",
         "[dependencies]\nother = { path = \"../../core/foundation\" }",
         "[dev-dependencies]\nfoundation = { path = \"../../core/foundation\" }",
     ] {

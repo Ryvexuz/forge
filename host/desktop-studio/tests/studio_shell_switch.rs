@@ -1,4 +1,4 @@
-use studio_shell::{StudioMode, StudioTheme, StudioWorkspace};
+use desktop_studio::studio_shell::{StudioMode, StudioTheme, StudioWorkspace};
 
 #[test]
 fn mode_switch_model_paint_engine_edit_is_zero_copy_and_preserves_context() {

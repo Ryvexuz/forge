@@ -9,6 +9,7 @@ pub mod live_viewport;
 pub mod modes_ui;
 pub mod sculpt;
 pub mod session;
+pub mod studio_shell;
 pub mod ui_compositor;
 pub mod viewport;
 pub mod win32_host;
@@ -17,7 +18,7 @@ pub use capability_pipeline::CapabilityPipeline;
 
 pub use session::{
     JsonValue, LatencyCsvLogger, LatencyCsvReport, ProceduralTextureGraph, StudioSessionData,
-    analyze_latency_csv_path, analyze_latency_csv_text, fnv1a64, json_escape, parse_json_str,
+    analyze_latency_csv_path, analyze_latency_csv_text, fnv1a64, json_escape, parse_json,
     verify_portable_game_package,
 };
 
@@ -44,7 +45,7 @@ use mediaio::export_rgba_png_bytes;
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
 };
-use studio_shell::{
+use crate::studio_shell::{
     StudioAction, StudioId, StudioMode, StudioPreset, StudioWorkspace, WorkflowOutcome,
     all_studio_presets, apply_studio_action, execute_studio_preset,
 };

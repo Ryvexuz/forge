@@ -30,7 +30,7 @@ use gis_core::{Crs, DemGrid, LonLat, UtmCoord, reproject_point, wgs84_to_utm};
 use live_link::{
     LengthUnit, LiveDocument, MaterialSpec, PlayableLevel, SpatialFrame, export_binary_stl_bytes,
 };
-use studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, EdaStudioState, GeoStudioState};
+use crate::studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, EdaStudioState, GeoStudioState};
 
 pub fn default_brep_config() -> Result<BrepConfig, String> {
     BrepConfig::from_limits(BrepLimits {

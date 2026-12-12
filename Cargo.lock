@@ -533,7 +533,6 @@ dependencies = [
  "scene",
  "semantic-index",
  "soft-body",
- "studio-shell",
  "text",
  "timeline",
  "vector2d",
@@ -2767,16 +2766,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "studio-shell"
-version = "0.1.0"
-dependencies = [
- "agent-api",
- "asset-db",
- "live-link",
- "mediaio",
-]
-
-[[package]]
 name = "syn"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2911,6 +2900,7 @@ name = "timeline"
 version = "0.1.0"
 dependencies = [
  "foundation",
+ "mediaio",
 ]
 
 [[package]]

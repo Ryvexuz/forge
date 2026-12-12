@@ -13,7 +13,7 @@ use fem::{
     solve_tet3d_nonlinear_nedo,
 };
 use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec, SpatialFrame};
-use studio_shell::SimStudioState;
+use crate::studio_shell::SimStudioState;
 
 use super::contract_from_registry;
 

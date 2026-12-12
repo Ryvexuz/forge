@@ -9,6 +9,7 @@ pub mod clock;
 pub mod curve;
 pub mod driver;
 pub mod edit;
+pub mod export;
 pub mod format;
 pub mod time;
 pub mod track;
