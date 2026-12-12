@@ -355,4 +355,33 @@ fn fem_adversarial_nan_inf_degenerate_and_cg_rejections() {
         solve_tet3d_nonlinear_nedo(&good_mesh, 1e5, 0.35, &[(0, Vec3::ZERO)], &[], Some(&nl_bad_init), &nl_cfg),
         Err(SolverError::InvalidInput(_))
     ));
+
+    // 5. Nonlinear FEM rejects NaN/Inf external nodal forces instead of falsely converging
+    let mut nl_bad_cfg = NonlinearFemConfig::for_mesh(&good_mesh, HyperelasticModel::StableNeoHookean);
+    nl_bad_cfg.max_iters = 5;
+    let free_node = good_mesh.nodes.len() - 1;
+    assert!(matches!(
+        solve_tet3d_nonlinear_nedo(
+            &good_mesh,
+            1e5,
+            0.35,
+            &[(0, Vec3::ZERO)],
+            &[(free_node, Vec3::new(f64::NAN, 0.0, 0.0))],
+            None,
+            &nl_bad_cfg
+        ),
+        Err(SolverError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        solve_tet3d_nonlinear_nedo(
+            &good_mesh,
+            1e5,
+            0.35,
+            &[(0, Vec3::ZERO)],
+            &[(free_node, Vec3::new(0.0, f64::INFINITY, 0.0))],
+            None,
+            &nl_bad_cfg
+        ),
+        Err(SolverError::InvalidInput(_))
+    ));
 }

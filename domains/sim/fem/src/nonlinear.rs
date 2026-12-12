@@ -7,8 +7,7 @@
 use std::time::Instant;
 
 use numerics::nedo::{
-    compute_free_rms, MeshGraphCsr, NedoConfig, NedoCpuOptimizer, NedoHistory,
-    NedoMinimizeReport, NedoWeights,
+    MeshGraphCsr, NedoConfig, NedoCpuOptimizer, NedoHistory, NedoMinimizeReport, NedoWeights,
 };
 
 use crate::mesh::{tet_det6, TetMesh, Vec3};
@@ -381,7 +380,11 @@ pub fn solve_tet3d_nonlinear_nedo(
     let mut trial_grad = vec![[0.0_f32; 3]; n];
     let mut history = NedoHistory::new(n, cfg.nedo.initial_scale);
     let initial_energy = eval_energy_grad(&positions, &mut grad);
-    let initial_grad_rms = compute_free_rms(&grad, &pinned);
+    if !initial_energy.is_finite() {
+        return Err(SolverError::InvalidInput("non-finite initial energy in nonlinear FEM"));
+    }
+    let initial_grad_rms = numerics::nedo::cpu::try_compute_free_rms(&grad, &pinned)
+        .map_err(|_| SolverError::InvalidInput("non-finite initial gradient in nonlinear FEM"))?;
     let mut cur_energy = initial_energy;
     let mut cur_grad_rms = initial_grad_rms;
     let mut iters_done = 0usize;
@@ -409,7 +412,10 @@ pub fn solve_tet3d_nonlinear_nedo(
                     }
                 }
                 let e_try = eval_energy_grad(&trial, &mut trial_grad);
-                if e_try.is_finite() && e_try < cur_energy {
+                if e_try.is_finite()
+                    && e_try < cur_energy
+                    && numerics::nedo::cpu::try_compute_free_rms(&trial_grad, &pinned).is_ok()
+                {
                     positions.copy_from_slice(&trial);
                     grad.copy_from_slice(&trial_grad);
                     if alpha < 1.0 {
@@ -452,7 +458,10 @@ pub fn solve_tet3d_nonlinear_nedo(
                         }
                     }
                     let e_try = eval_energy_grad(&trial, &mut trial_grad);
-                    if e_try.is_finite() && e_try < cur_energy {
+                    if e_try.is_finite()
+                        && e_try < cur_energy
+                        && numerics::nedo::cpu::try_compute_free_rms(&trial_grad, &pinned).is_ok()
+                    {
                         for i in 0..n {
                             history.last_update[i] = [
                                 trial[i][0] - positions[i][0],
@@ -469,7 +478,11 @@ pub fn solve_tet3d_nonlinear_nedo(
                 }
             }
 
-            cur_grad_rms = compute_free_rms(&grad, &pinned);
+            if !cur_energy.is_finite() {
+                return Err(SolverError::InvalidInput("non-finite energy in nonlinear FEM"));
+            }
+            cur_grad_rms = numerics::nedo::cpu::try_compute_free_rms(&grad, &pinned)
+                .map_err(|_| SolverError::InvalidInput("non-finite gradient in nonlinear FEM"))?;
             iters_done = iter + 1;
             if cur_grad_rms <= target_grad_rms {
                 converged = true;

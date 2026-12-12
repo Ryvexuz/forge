@@ -637,7 +637,7 @@ impl CapabilityRegistry {
                     "domains/render/path-tracer::embree_rt::Embree4Accel",
                     BackendMaturity::Integrated,
                     "Dynamic C-ABI Intel Embree 4.5.0 BVH/TLAS CPU ray-tracing backend",
-                    true,
+                    false,
                 ),
                 backend(
                     "studio_bvh",
@@ -655,7 +655,7 @@ impl CapabilityRegistry {
                     "domains/render/path-tracer::integrator::render_candidate",
                     BackendMaturity::Integrated,
                     "f64 reference path-tracer integrator over path_tracer::bvh::Bvh",
-                    false,
+                    true,
                 ),
             ],
             resource_budget: CapabilityBudget {
@@ -765,7 +765,7 @@ impl CapabilityRegistry {
                     "platform/mediaio::upscale",
                     BackendMaturity::Integrated,
                     "Separable 6-tap Lanczos3 faithful resampling",
-                    true,
+                    false,
                 ),
                 backend(
                     "mitchell_netravali",
@@ -783,7 +783,7 @@ impl CapabilityRegistry {
                     "platform/mediaio::upscale",
                     BackendMaturity::Integrated,
                     "Structure-tensor anisotropic resampling",
-                    false,
+                    true,
                 ),
                 backend(
                     "neural_gated",
@@ -882,7 +882,7 @@ impl CapabilityRegistry {
                     "core/asset-db::codec",
                     BackendMaturity::Integrated,
                     "Bytecheck-validated zero-copy rkyv + decompression-guarded LZ4 snapshot codec",
-                    true,
+                    false,
                 ),
                 backend(
                     "bsdb_v1",
@@ -891,7 +891,7 @@ impl CapabilityRegistry {
                     "core/asset-db",
                     BackendMaturity::Integrated,
                     "Content-addressed AssetDb and PackedCsrGraph dependency DAG store",
-                    false,
+                    true,
                 ),
             ],
             resource_budget: CapabilityBudget {
@@ -997,7 +997,7 @@ impl CapabilityRegistry {
                     "core/mesh-kernel::spatial",
                     BackendMaturity::Integrated,
                     "4-wide SIMD BVH TriMesh point projection, raycast, AABB, and GJK/EPA contact queries",
-                    true,
+                    false,
                 ),
                 backend(
                     "robust",
@@ -1015,7 +1015,7 @@ impl CapabilityRegistry {
                     "core/adaptive-geom::optimize",
                     BackendMaturity::Integrated,
                     "Vertex cache/overdraw/fetch optimization, QEM simplification, and meshlet packing",
-                    false,
+                    true,
                 ),
             ],
             resource_budget: CapabilityBudget {
@@ -2566,4 +2566,37 @@ fn canonical_agent_error_codes_json() -> JsonValue {
         obj.insert(code.to_string(), JsonValue::Object(item));
     }
     JsonValue::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_backend_matches_is_default_flags_across_registry() {
+        let reg = CapabilityRegistry::v1_default();
+        for (cap_id, desc) in &reg.capabilities {
+            let defaults: Vec<&str> = desc
+                .backends
+                .iter()
+                .filter(|b| b.is_default)
+                .map(|b| b.id.as_str())
+                .collect();
+            assert_eq!(
+                defaults.len(),
+                1,
+                "capability '{cap_id}' must declare exactly one is_default backend, found {defaults:?}"
+            );
+            let selected = reg
+                .default_backend(cap_id)
+                .expect("default_backend must exist")
+                .id
+                .as_str();
+            assert_eq!(
+                defaults[0], selected,
+                "capability '{cap_id}' is_default='{}' disagrees with default_backend='{selected}'",
+                defaults[0]
+            );
+        }
+    }
 }

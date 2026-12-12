@@ -2832,3 +2832,38 @@ fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engin
 
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn export_media_mp4_uses_manifest_lgpl_ffmpeg_without_path_or_libx264() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lib_src = std::fs::read_to_string(manifest_dir.join("src").join("lib.rs"))
+        .expect("read desktop-studio/src/lib.rs");
+    assert!(
+        !lib_src.contains("Command::new(\"ffmpeg\")"),
+        "desktop-studio must never resolve bare `ffmpeg` from PATH"
+    );
+    assert!(
+        !lib_src.contains("libx264"),
+        "desktop-studio must never invoke GPL libx264"
+    );
+
+    let exe = desktop_studio::resolve_studio_ffmpeg()
+        .expect("resolve staged LGPL ffmpeg via NativeLocator");
+    assert!(exe.is_file(), "resolved ffmpeg binary does not exist: {}", exe.display());
+    assert!(
+        exe.is_absolute(),
+        "resolved ffmpeg path must be canonical absolute: {}",
+        exe.display()
+    );
+
+    let missing_root = std::env::temp_dir().join(format!(
+        "forge_missing_ffmpeg_root_{}",
+        std::process::id()
+    ));
+    let err = mediaio::h264::resolve_ffmpeg_in_root(&missing_root)
+        .expect_err("missing FORGE_FFMPEG_DIR root must fail closed");
+    assert!(
+        err.to_string().contains("staged ffmpeg binary not found"),
+        "unexpected error: {err}"
+    );
+}

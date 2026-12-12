@@ -415,3 +415,127 @@ fn nedo_verify_then_fallback_catches_offdomain_divergence_and_strong_comparators
         h_pure.final_energy
     );
 }
+
+#[test]
+fn nedo_rejects_nonfinite_gradients_and_preserves_pinned_vertices_in_fallback() {
+    use numerics::nedo::cpu::try_compute_free_rms;
+    use numerics::nedo::compute_free_rms;
+    use numerics::NumericsError;
+
+    // 1. compute_free_rms & try_compute_free_rms must never swallow NaN/Inf via IEEE 0.0.max(NaN) == 0.0.
+    let all_nan = [[f32::NAN; 3]; 3];
+    let pinned_none = [false; 3];
+    assert!(compute_free_rms(&all_nan, &pinned_none).is_nan());
+    assert!(matches!(
+        try_compute_free_rms(&all_nan, &pinned_none),
+        Err(NumericsError::InvalidInput(_))
+    ));
+
+    let mut single_nan = [[1.0_f32, -2.0, 0.5]; 3];
+    single_nan[1][2] = f32::NAN;
+    assert!(compute_free_rms(&single_nan, &pinned_none).is_nan());
+    assert!(matches!(
+        try_compute_free_rms(&single_nan, &pinned_none),
+        Err(NumericsError::InvalidInput(_))
+    ));
+
+    let mut inf_grad = [[1.0_f32, 0.0, 0.0]; 3];
+    inf_grad[2][0] = f32::NEG_INFINITY;
+    assert!(compute_free_rms(&inf_grad, &pinned_none).is_nan());
+    assert!(matches!(
+        try_compute_free_rms(&inf_grad, &pinned_none),
+        Err(NumericsError::InvalidInput(_))
+    ));
+
+    // Pinned NaN does not affect unpinned RMS.
+    let pinned_first = [true, false, false];
+    let mut pinned_nan = [[0.0_f32, 3.0, 4.0]; 3];
+    pinned_nan[0] = [f32::NAN; 3];
+    assert!(try_compute_free_rms(&pinned_nan, &pinned_first).is_ok());
+
+    // 2. minimize_energy and minimize_energy_verified fail closed on all-NaN, single-NaN, and Inf gradients.
+    let graph = MeshGraphCsr::from_edges(3, &[[0, 1], [1, 2]]).unwrap();
+    let opt = NedoCpuOptimizer::with_embedded_weights(NedoConfig::default()).unwrap();
+
+    for bad_grad_case in [all_nan, single_nan, inf_grad] {
+        let mut p1 = [[0.1_f32, 0.0, 0.0]; 3];
+        let res1 = opt.minimize_energy(
+            &graph,
+            &mut p1,
+            &pinned_none,
+            5,
+            1e-6,
+            |_, g| {
+                g.copy_from_slice(&bad_grad_case);
+                1.0
+            },
+            None,
+        );
+        assert!(
+            matches!(res1, Err(NumericsError::InvalidInput(_))),
+            "minimize_energy must fail closed on non-finite gradient, got {res1:?}"
+        );
+
+        let mut p2 = [[0.1_f32, 0.0, 0.0]; 3];
+        let res2 = opt.minimize_energy_verified(
+            &graph,
+            &mut p2,
+            &pinned_none,
+            5,
+            1e-6,
+            NedoVerifyFallbackConfig::default(),
+            |_, g| {
+                g.copy_from_slice(&bad_grad_case);
+                1.0
+            },
+            None,
+        );
+        assert!(
+            matches!(res2, Err(NumericsError::InvalidInput(_))),
+            "minimize_energy_verified must fail closed on non-finite gradient, got {res2:?}"
+        );
+    }
+
+    // 3. minimize_energy_verified fallback Armijo path must restore pinned vertices after post_step_project.
+    let pinned_anchor = [true, false, false];
+    let mut p_pin = [[42.0_f32, -7.0, 3.0], [1.0, -2.0, 0.5], [-0.5, 1.5, -1.0]];
+    let opt_huge = NedoCpuOptimizer::with_embedded_weights(NedoConfig {
+        initial_scale: 100.0,
+        max_log_scale: 4.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut bad_proj = |cand: &mut [[f32; 3]], _prev: &[[f32; 3]]| {
+        // Deliberately perturb pinned vertex 0 inside projection callback to verify restoration.
+        cand[0] = [-999.0, -999.0, -999.0];
+    };
+    let rep = opt_huge
+        .minimize_energy_verified(
+            &graph,
+            &mut p_pin,
+            &pinned_anchor,
+            10,
+            1e-6,
+            NedoVerifyFallbackConfig::default(),
+            |p, g| {
+                let mut e = 0.0_f64;
+                for (i, pos) in p.iter().enumerate() {
+                    if pinned_anchor[i] {
+                        g[i] = [0.0; 3];
+                    } else {
+                        let k = 1.0e4_f64;
+                        e += 0.5 * k * ((pos[0] as f64).powi(2) + (pos[1] as f64).powi(2) + (pos[2] as f64).powi(2));
+                        g[i] = [(k * pos[0] as f64) as f32, (k * pos[1] as f64) as f32, (k * pos[2] as f64) as f32];
+                    }
+                }
+                e as f32
+            },
+            Some(&mut bad_proj),
+        )
+        .unwrap();
+    assert!(rep.fallback_steps > 0, "expected fallback path to execute");
+    assert_eq!(
+        p_pin[0], [42.0_f32, -7.0, 3.0],
+        "pinned vertex position must remain invariant across fallback post_step_project"
+    );
+}

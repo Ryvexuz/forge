@@ -38,34 +38,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-      - name: Stage CI Broadsword scratch root
+      - name: Stage Forge CI native & scratch directories
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\scratch", "$env:GITHUB_WORKSPACE\worktrees", "$env:GITHUB_WORKSPACE\build", "$env:GITHUB_WORKSPACE\shared\native" | Out-Null
-          $toml = @(
-            'root = "."'
-            'scratch_dir = "scratch"'
-            'projects_dir = "projects"'
-            'worktrees_dir = "worktrees"'
-            'build_dir = "build"'
-            'disk_floor_gb = 20'
-            'native_dir = "shared/native"'
-            'native_manifest = "projects/forge/native/manifest.toml"'
-            'native_ffmpeg_dir = "shared/native/ffmpeg-lgpl-9.1"'
-            'native_ocio_dir = "shared/native/opencolorio-2.6.0"'
-            'native_clap_dir = "shared/native/clap-1.2.11"'
-            'native_lldb_dap_dir = "shared/native/lldb-dap-23.1.7"'
-            'native_occt_dir = "shared/native/occt-8.0.2"'
-            'native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"'
-            'native_usd_fixtures_dir = "shared/native/openusd-fixtures"'
-            'native_oidn_dir = "shared/native/oidn-2.5.1"'
-            'native_embree_dir = "shared/native/embree-4.5.0"'
-          ) -join "`n"
-          $toml += "`n"
-          [System.IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE "broadsword.toml"), $toml, [System.Text.UTF8Encoding]::new($false))
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\scratch", "$env:GITHUB_WORKSPACE\build", "$env:GITHUB_WORKSPACE\shared\native" | Out-Null
+          $nativeRoot = (Resolve-Path "$env:GITHUB_WORKSPACE\shared\native").Path
           $scratch = (Resolve-Path "$env:GITHUB_WORKSPACE\scratch").Path
           $targetDir = (Resolve-Path "$env:GITHUB_WORKSPACE\build").Path
-          "BROADSWORD_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FORGE_NATIVE_ROOT=$nativeRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FORGE_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Cache native dependencies
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -190,7 +171,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   check-linux:
-    # M4b will remove `--exclude desktop-studio` after cfg(windows) Win32 gating lands.
+    # `desktop-studio` library/bins are cfg(windows)-gated (`window_input::DesktopWindow`),
+    # while `desktop-studio/tests/{desktop_studio,live_viewport}.rs` link `kernel32` directly for Win32 smoke tests.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -200,8 +182,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: linux-check
-      - name: Check workspace (Linux)
+      - name: Check workspace (Linux, excluding Win32-only desktop-studio test targets)
         run: cargo check --locked --workspace --exclude desktop-studio --all-targets
+      - name: Check desktop-studio lib and bins (Linux)
+        run: cargo check --locked -p desktop-studio --lib --bins
 
   clippy-ratchet:
     runs-on: windows-latest

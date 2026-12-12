@@ -224,6 +224,19 @@ impl Default for DesktopStudioApp {
     }
 }
 
+/// Resolves the staged LGPL `ffmpeg` executable strictly via `foundation::native::NativeLocator`
+/// (`NativeLib::Ffmpeg` -> `<root>/bin/ffmpeg(.exe)`), rejecting `PATH` lookups, non-9.1 builds,
+/// and `--enable-gpl` / `--enable-nonfree` binaries.
+pub fn resolve_studio_ffmpeg() -> Result<PathBuf, String> {
+    let root = foundation::native::resolve_from_manifest_or_cwd(
+        foundation::native::NativeLib::Ffmpeg,
+        option_env!("CARGO_MANIFEST_DIR"),
+    )
+    .map_err(|e| format!("failed to locate staged LGPL ffmpeg via NativeLocator: {e}"))?;
+    mediaio::h264::resolve_ffmpeg_in_root(&root)
+        .map_err(|e| format!("staged LGPL ffmpeg validation failed: {e}"))
+}
+
 impl DesktopStudioApp {
     pub fn new() -> Self {
         Self::with_corrupt(false)
@@ -1849,16 +1862,17 @@ impl DesktopStudioApp {
             self.paused = prev_paused;
             self.workspace.interactive.media.playing = prev_playing;
 
+            let ffmpeg_exe = resolve_studio_ffmpeg()?;
             let dim = format!("{VIEWPORT_WIDTH}x{VIEWPORT_HEIGHT}");
-            let output = Command::new("ffmpeg")
+            let output = Command::new(&ffmpeg_exe)
                 .args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &dim, "-r", "15", "-i"])
                 .arg(&raw_path)
                 .arg("-i")
                 .arg(&wav_path)
-                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
+                .args(["-c:v", "libopenh264", "-rc_mode", "bitrate", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
                 .arg(out_path)
                 .output()
-                .map_err(|e| format!("failed to invoke ffmpeg: {e}"))?;
+                .map_err(|e| format!("failed to invoke ffmpeg {}: {e}", ffmpeg_exe.display()))?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 return Err(format!("ffmpeg mux failed ({}): {stderr}", output.status));
