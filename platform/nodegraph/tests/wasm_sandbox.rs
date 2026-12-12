@@ -363,3 +363,63 @@ fn adversarial_wasm_traps_fuel_oob_and_malformed_magic() {
         Err(WasmSandboxError::SignatureMismatch(_))
     ));
 }
+
+#[test]
+fn adversarial_wasm_rejects_nonfinite_inputs_and_outputs() {
+    let sandbox = WasmiSandbox::new();
+    let limits = WasmLimits::default();
+    let valid = build_linear_comb_wasm();
+
+    for bad_in in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let err = sandbox
+            .eval_node(
+                &valid,
+                "eval",
+                &[Value::F64(bad_in), Value::F64(1.0)],
+                &[ValueType::F64],
+                limits,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, WasmSandboxError::UnsupportedValue(_)),
+            "expected UnsupportedValue for non-finite input {bad_in}, got {err:?}"
+        );
+    }
+
+    // Division by zero in f64 (0.0 / 0.0 -> NaN, 1.0 / 0.0 -> +Inf) inside WASM must be rejected on output.
+    let mut div_mod = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::F64, ValType::F64], [ValType::F64]);
+    div_mod.section(&types);
+    let mut funcs = FunctionSection::new();
+    funcs.function(0);
+    div_mod.section(&funcs);
+    let mut exports = ExportSection::new();
+    exports.export("div", ExportKind::Func, 0);
+    div_mod.section(&exports);
+    let mut codes = CodeSection::new();
+    let mut f = Function::new([]);
+    f.instruction(&Instruction::LocalGet(0));
+    f.instruction(&Instruction::LocalGet(1));
+    f.instruction(&Instruction::F64Div);
+    f.instruction(&Instruction::End);
+    codes.function(&f);
+    div_mod.section(&codes);
+    let div_bytes = div_mod.finish();
+
+    for (num, den) in [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0)] {
+        let err = sandbox
+            .eval_node(
+                &div_bytes,
+                "div",
+                &[Value::F64(num), Value::F64(den)],
+                &[ValueType::F64],
+                limits,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, WasmSandboxError::Trap(_)),
+            "expected Trap for non-finite output ({num}/{den}), got {err:?}"
+        );
+    }
+}

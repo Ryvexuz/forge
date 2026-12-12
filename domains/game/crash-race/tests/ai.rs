@@ -316,7 +316,21 @@ fn extreme_finite_inputs_never_give_nan() {
     let mut d = Driver::new(params());
     let s = Model { x: 0.0, z: 0.0, heading: 0.0, speed: 5.0 }.state();
     let c = d.update(&s, &path, &tspeed, 0.1);
-    assert!(c.throttle.is_finite() && c.brake.is_finite() && c.steer.is_finite());
+    assert!(
+        c.throttle.is_finite() && (0.0..=1.0).contains(&c.throttle),
+        "throttle out of [0, 1]: {:?}",
+        c.throttle
+    );
+    assert!(
+        c.brake.is_finite() && (0.0..=1.0).contains(&c.brake),
+        "brake out of [0, 1]: {:?}",
+        c.brake
+    );
+    assert!(
+        c.steer.is_finite() && (-1.0..=1.0).contains(&c.steer),
+        "steer out of [-1, 1]: {:?}",
+        c.steer
+    );
 }
 
 #[test]
