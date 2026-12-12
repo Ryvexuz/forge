@@ -139,6 +139,7 @@ mod imp {
             };
 
             let mut handle: HWaveOut = 0;
+            // SAFETY: `wfx` is initialized for PCM16 and `&mut handle` is a valid out-pointer for `waveOutOpen`.
             let mm = unsafe {
                 waveOutOpen(
                     &mut handle,
@@ -171,6 +172,7 @@ mod imp {
             let hdr_size = size_of::<WaveHdr>() as u32;
             for slot in &mut self.slots {
                 if slot.prepared && (slot.hdr.dw_flags & WHDR_DONE) != 0 {
+                    // SAFETY: `self.handle` is an open `HWaveOut` and `slot.hdr` is a prepared `WaveHdr` of size `hdr_size`.
                     unsafe {
                         let _ = waveOutUnprepareHeader(
                             self.handle,
@@ -202,6 +204,7 @@ mod imp {
                     || (slot.hdr.dw_flags & WHDR_PREPARED) == 0
                 {
                     let hdr_size = size_of::<WaveHdr>() as u32;
+                    // SAFETY: `self.handle` is open and `slot.hdr` is a valid `WaveHdr` no longer in active flight (`WHDR_DONE` or unprepared).
                     unsafe {
                         let _ = waveOutUnprepareHeader(
                             self.handle,
@@ -233,6 +236,7 @@ mod imp {
             slot.hdr.dw_buffer_length = byte_len;
 
             let hdr_size = size_of::<WaveHdr>() as u32;
+            // SAFETY: `self.handle` is open and `slot.hdr` points to `slot.pcm` whose backing buffer stays alive while `slot` is prepared.
             let prep = unsafe {
                 waveOutPrepareHeader(self.handle, slot.hdr.as_mut(), hdr_size)
             };
@@ -242,8 +246,10 @@ mod imp {
             }
             slot.prepared = true;
 
+            // SAFETY: `slot.hdr` was just prepared by `waveOutPrepareHeader` and `slot.pcm` remains pinned in `slot`.
             let wr = unsafe { waveOutWrite(self.handle, slot.hdr.as_mut(), hdr_size) };
             if wr != MMSYSERR_NOERROR {
+                // SAFETY: `slot.hdr` is still prepared and `waveOutWrite` failed before queuing it.
                 unsafe {
                     let _ = waveOutUnprepareHeader(self.handle, slot.hdr.as_mut(), hdr_size);
                 }
@@ -278,11 +284,13 @@ mod imp {
         fn drop(&mut self) {
             if self.handle != 0 {
                 let hdr_size = size_of::<WaveHdr>() as u32;
+                // SAFETY: `self.handle` is an open `HWaveOut`; `waveOutReset` stops playback and marks pending buffers done.
                 unsafe {
                     let _ = waveOutReset(self.handle);
                 }
                 for slot in &mut self.slots {
                     if slot.prepared {
+                        // SAFETY: `waveOutReset` completed all pending buffers, so unpreparing `slot.hdr` is safe.
                         unsafe {
                             let _ = waveOutUnprepareHeader(
                                 self.handle,
@@ -293,6 +301,7 @@ mod imp {
                         slot.prepared = false;
                     }
                 }
+                // SAFETY: All prepared headers have been unprepared and reset; `self.handle` is closed once in `Drop`.
                 unsafe {
                     let _ = waveOutClose(self.handle);
                 }

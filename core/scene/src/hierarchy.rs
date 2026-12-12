@@ -43,14 +43,13 @@ impl Hierarchy {
                 states[index] = 1;
                 path.push(index);
                 next = self.nodes[index].parent;
-                if let Some(parent) = next {
-                    if parent >= self.nodes.len() {
+                if let Some(parent) = next
+                    && parent >= self.nodes.len() {
                         return Err(HierarchyError::InvalidParent {
                             node: index,
                             parent,
                         });
                     }
-                }
             }
             while let Some(index) = path.pop() {
                 let node = &self.nodes[index];
@@ -223,14 +222,13 @@ impl IncrementalHierarchy {
 
     pub fn add_node(&mut self, node: Node) -> Result<usize, HierarchyError> {
         let idx = self.hierarchy.nodes.len();
-        if let Some(p) = node.parent {
-            if p >= idx {
+        if let Some(p) = node.parent
+            && p >= idx {
                 return Err(HierarchyError::InvalidParent {
                     node: idx,
                     parent: p,
                 });
             }
-        }
         let d = node.parent.map_or(0, |p| self.depth[p].saturating_add(1));
         let sibling = node.parent.map_or(NO_NODE, |p| self.first_child[p]);
         if let Some(p) = node.parent {

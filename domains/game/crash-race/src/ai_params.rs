@@ -136,8 +136,8 @@ pub fn parse(text: &str) -> Result<AiParams, ParseError> {
                 let version = content
                     .strip_prefix("ai ")
                     .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-                if let Some(v) = version.and_then(|s| s.parse::<u64>().ok()) {
-                    if v != 1 {
+                if let Some(v) = version.and_then(|s| s.parse::<u64>().ok())
+                    && v != 1 {
                         return Err(error(
                             ErrorKind::UnknownVersion,
                             line,
@@ -145,7 +145,6 @@ pub fn parse(text: &str) -> Result<AiParams, ParseError> {
                             "unsupported ai version",
                         ));
                     }
-                }
                 return Err(error(ErrorKind::Header, line, None, "expected ai 1"));
             }
             continue;

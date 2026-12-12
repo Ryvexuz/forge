@@ -677,7 +677,7 @@ fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
         let min_y = frame.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
         assert_eq!(min_y, sample.min_y);
     }
-    let exported = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let exported = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(exported.structure, "cube");
     assert_eq!(exported.nodes, 8);
     assert_eq!(exported.frames.len(), samples.len());
@@ -720,8 +720,7 @@ fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
         Sim::new(Config {
             duration: 0.04,
             ..Default::default()
-        })
-        .into(),
+        }),
         false,
         DEFAULT_BEAM_RADIUS,
     )
@@ -736,7 +735,7 @@ fn an_untilted_cube_is_the_lattice_skin() {
         tilt: false,
         ..Default::default()
     };
-    let exported = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let exported = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(exported.structure, "skin");
     assert_eq!(exported.frames.len(), 1);
     assert_eq!(triangle_count(&decode(&exported.frames[0])), 12);
@@ -901,7 +900,7 @@ fn a_huge_duration_is_refused_and_one_frame_past_the_cap_is_too() {
         duration: 1e20,
         ..Default::default()
     };
-    let err = export_sim(Sim::new(huge).into(), false, DEFAULT_BEAM_RADIUS).unwrap_err();
+    let err = export_sim(Sim::new(huge), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(err.contains("too many frames"), "{err}");
     assert!(err.contains(&MAX_FRAMES.to_string()), "{err}");
     assert!(!err.contains("overflow"), "{err}");
@@ -912,7 +911,7 @@ fn a_huge_duration_is_refused_and_one_frame_past_the_cap_is_too() {
         dt: 0.01,
         ..Default::default()
     };
-    let err = export_sim(Sim::new(over).into(), false, DEFAULT_BEAM_RADIUS).unwrap_err();
+    let err = export_sim(Sim::new(over), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(
         err.contains(&format!("too many frames: {} ", MAX_FRAMES + 1)),
         "{err}"
@@ -985,7 +984,7 @@ fn refusals_name_the_problem() {
         duration: 30.0,
         ..Default::default()
     };
-    let err = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap_err();
+    let err = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(err.contains("too many frames"), "{err}");
     assert!(err.contains(&MAX_FRAMES.to_string()));
 
@@ -1242,8 +1241,8 @@ fn exported_directories_round_trip_through_the_player_grammar() {
     };
     let sim = Sim::new(cfg.clone());
     let start = sim.pos.clone();
-    let exported = export_sim(Sim::new(cfg.clone()).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
-    let again = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let exported = export_sim(Sim::new(cfg.clone()), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let again = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(again.manifest, exported.manifest);
     assert_eq!(again.frames, exported.frames);
     assert_eq!(exported.structure, "cube");
@@ -1271,7 +1270,7 @@ fn exported_directories_round_trip_through_the_player_grammar() {
         duration: 0.0,
         ..Default::default()
     };
-    let short = export_sim(Sim::new(held).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let short = export_sim(Sim::new(held), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(short.frames.len(), 1);
     let stale = std::fs::read(dir.join("frame_000004.gltf")).unwrap();
     write_gltf_replay(&dir, &short).unwrap();

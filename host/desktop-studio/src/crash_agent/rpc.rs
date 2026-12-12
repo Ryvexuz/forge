@@ -112,11 +112,10 @@ fn serve(mode: Mode) -> i32 {
                 continue;
             }
         };
-        if let Some(response) = reply(&line, &root, mode, &mut session) {
-            if write_line(&mut writer, &response).is_err() {
+        if let Some(response) = reply(&line, &root, mode, &mut session)
+            && write_line(&mut writer, &response).is_err() {
                 return 1;
             }
-        }
     }
 }
 
@@ -460,11 +459,10 @@ fn tools_call(id: Value, params: &Value, root: &Path, session: &Session) -> Valu
                 "content": [{"type": "text", "text": text}],
                 "isError": true,
             });
-            if let Some(data) = err.data {
-                if session.version.is_some_and(|v| v >= "2025-06-18") {
+            if let Some(data) = err.data
+                && session.version.is_some_and(|v| v >= "2025-06-18") {
                     super::json_compat::set(&mut body, "structuredContent", data);
                 }
-            }
             json!({"jsonrpc": "2.0", "id": id, "result": body})
         }
     }

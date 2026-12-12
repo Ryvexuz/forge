@@ -154,8 +154,8 @@ fn main() {
     let mut mode_idx = 0usize;
 
     for f in 0..frames {
-        if let Some(every) = mode_cycle {
-            if f % every == 0 {
+        if let Some(every) = mode_cycle
+            && f % every == 0 {
                 mode_idx = (mode_idx + 1) % modes.len();
                 if let Err(e) = ws.switch_mode(modes[mode_idx]) {
                     eprintln!("shell_bench: FAIL mode switch error: {e}");
@@ -163,7 +163,6 @@ fn main() {
                 }
                 mode_switches += 1;
             }
-        }
         rng = lcg(rng);
         let inputs = vec![
             (

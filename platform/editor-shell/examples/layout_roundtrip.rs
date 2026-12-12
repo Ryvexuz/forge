@@ -49,8 +49,8 @@ fn build_random_tree(rng: &mut u64, mode: &str) -> DockTree {
         if !paths.is_empty() {
             *rng = lcg(*rng);
             let path = &paths[(*rng as usize) % paths.len()];
-            if let Ok(old) = tree.split_ratios(path) {
-                if old.len() == 2 {
+            if let Ok(old) = tree.split_ratios(path)
+                && old.len() == 2 {
                     *rng = lcg(*rng);
                     let r0 = 20000 + ((*rng as u32) % 25536);
                     let _ = tree.resize(path, vec![r0, RATIO_SCALE - r0]);
@@ -58,7 +58,6 @@ fn build_random_tree(rng: &mut u64, mode: &str) -> DockTree {
                         let _ = tree.resize(path, old);
                     }
                 }
-            }
         }
         let ids = tree.panel_ids();
         if ids.len() >= 3 {

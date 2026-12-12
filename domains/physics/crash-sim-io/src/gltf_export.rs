@@ -565,15 +565,14 @@ fn geometry(
             radius,
             material,
         } => {
-            if let Some(mask) = broken {
-                if mask.len() != ends.len() {
+            if let Some(mask) = broken
+                && mask.len() != ends.len() {
                     return Err(format!(
                         "broken list has {} beams, the structure has {}",
                         mask.len(),
                         ends.len()
                     ));
                 }
-            }
             let mut built = BuiltPrim {
                 material: material.clone(),
                 positions: Vec::new(),

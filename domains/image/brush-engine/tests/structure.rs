@@ -11,8 +11,11 @@ fn matches_dependency_free_scaffold(manifest: &str) -> bool {
             "[package]",
             "name = \"brush-engine\"",
             "version = \"0.1.0\"",
-            "edition = \"2021\"",
+            "edition.workspace = true",
+            "rust-version.workspace = true",
             "[dependencies]",
+            "[lints]",
+            "workspace = true",
         ])
 }
 

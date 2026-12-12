@@ -1,5 +1,5 @@
 use mesh_kernel::classify::{classify_faces, Side};
-use mesh_kernel::gen::closed_box_with_triangles;
+use mesh_kernel::r#gen::closed_box_with_triangles;
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::vec3::Vec3;
 

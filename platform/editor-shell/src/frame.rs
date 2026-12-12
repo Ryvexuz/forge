@@ -141,17 +141,15 @@ pub fn run_frame(
             .ok_or_else(|| format!("missing perspective for mode '{}'", ws.layout.active_mode))?;
         for (target_opt, msg) in inputs {
             let pid = target_opt.unwrap_or(default_target);
-            if let Some(slot) = active_tree.find_panel(pid) {
-                if let Some(provider) = ws.providers.get_mut(&slot.kind) {
-                    if let Ok(outputs) = provider.safe_on_input(pid, msg) {
+            if let Some(slot) = active_tree.find_panel(pid)
+                && let Some(provider) = ws.providers.get_mut(&slot.kind)
+                    && let Ok(outputs) = provider.safe_on_input(pid, msg) {
                         for out in outputs {
                             if let crate::protocol::PanelOutputMsg::ApplyEdits(edits) = out {
                                 let _ = core.apply_checked(&edits);
                             }
                         }
                     }
-                }
-            }
         }
     }
 

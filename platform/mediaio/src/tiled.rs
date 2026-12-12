@@ -1175,6 +1175,7 @@ pub fn process_peak_rss_bytes() -> Option<u64> {
         // SAFETY: `cb` matches struct size and `GetCurrentProcess` returns pseudo-handle `-1`.
         let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), pmc.as_mut_ptr(), cb) };
         if ok != 0 {
+            // SAFETY: `K32GetProcessMemoryInfo` succeeded and populated all fields of `pmc`.
             let pmc = unsafe { pmc.assume_init() };
             return Some(pmc.peak_working_set_size as u64);
         }

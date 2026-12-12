@@ -2035,7 +2035,7 @@ fn decode_hex_bytes(key: &str, hex: &str) -> Result<Vec<u8>, AgentError> {
         )));
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.as_bytes().chunks_exact(2) {
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|_| {
             AgentError::ValidationFailed(format!("invalid UTF-8 in parameter '{key}'"))
         })?;

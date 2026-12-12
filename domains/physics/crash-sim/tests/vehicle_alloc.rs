@@ -16,14 +16,17 @@ static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::SeqCst);
-        System.alloc(layout)
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` contract on `layout`.
+        unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout)
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` contract on `ptr` and `layout`.
+        unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::SeqCst);
-        System.realloc(ptr, layout, new_size)
+        // SAFETY: Caller upholds `GlobalAlloc::realloc` contract on `ptr`, `layout`, and `new_size`.
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 

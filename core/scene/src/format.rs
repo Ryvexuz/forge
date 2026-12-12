@@ -351,11 +351,10 @@ pub fn read_scene(text: &str) -> Result<SceneFile, FormatError> {
         if id as usize >= file.scene.hierarchy.nodes.len() {
             return Err(FormatError::UnknownNode { line, id });
         }
-        if let Some(id) = layer {
-            if !file.scene.layers.iter().any(|layer| layer.id == id) {
+        if let Some(id) = layer
+            && !file.scene.layers.iter().any(|layer| layer.id == id) {
                 return Err(FormatError::UnknownLayer { line, id });
             }
-        }
     }
     if transforms < file.scene.hierarchy.nodes.len() {
         return Err(FormatError::MissingTransform { node: transforms });

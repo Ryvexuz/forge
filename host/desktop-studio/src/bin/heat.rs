@@ -214,14 +214,13 @@ fn run() -> Result<ExitCode, String> {
                     .update(prev[i], pos, t0, t1)
                     .map_err(|e| e.to_string())?;
                 for event in events {
-                    if let LapEvent::Lap(lap) = event {
-                        if lap.valid() {
+                    if let LapEvent::Lap(lap) = event
+                        && lap.valid() {
                             stand[i].valid += 1;
                             if stand[i].valid == args.laps && stand[i].finish_t.is_none() {
                                 stand[i].finish_t = Some(lap.end_t);
                             }
                         }
-                    }
                 }
                 stand[i].progress = course.along(course.station(pos.x, pos.z));
                 prev[i] = pos;

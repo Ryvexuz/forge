@@ -23,14 +23,13 @@ fn find_plugin_host_exe() -> Result<PathBuf, String> {
         "release"
     };
     let mut candidates = Vec::new();
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent() {
             candidates.push(dir.join(exe_name));
             if let Some(parent) = dir.parent() {
                 candidates.push(parent.join(exe_name));
             }
         }
-    }
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         candidates.push(PathBuf::from(&target_dir).join(profile).join(exe_name));
         candidates.push(PathBuf::from(&target_dir).join("debug").join(exe_name));

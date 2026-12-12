@@ -19,17 +19,27 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             continue;
         }
         if line.starts_with('[') {
-            if !matches!(line, "[package]" | "[dependencies]") {
+            if !matches!(line, "[package]" | "[dependencies]" | "[lints]") {
                 return Err(format!("unsupported or forbidden table: {line}"));
             }
             if !sections.insert(line.to_owned()) {
                 return Err(format!("duplicate table: {line}"));
             }
-            section = if line == "[package]" {
-                "package"
-            } else {
-                "dependencies"
+            section = match line {
+                "[package]" => "package",
+                "[dependencies]" => "dependencies",
+                "[lints]" => "lints",
+                _ => unreachable!(),
             };
+            continue;
+        }
+        if section == "lints" {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| format!("invalid lints entry: {line}"))?;
+            if key.trim() != "workspace" || value.trim() != "true" || !keys.insert("lints.workspace".to_owned()) {
+                return Err(format!("unsupported or duplicate lints entry: {line}"));
+            }
             continue;
         }
         if section == "dependencies" {
@@ -61,6 +71,12 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             .split_once('=')
             .ok_or_else(|| format!("invalid metadata: {line}"))?;
         let key = key.trim();
+        if matches!(key, "edition.workspace" | "rust-version.workspace") {
+            if !keys.insert(key.to_owned()) || value.trim() != "true" {
+                return Err(format!("unsupported or duplicate metadata key: {key}"));
+            }
+            continue;
+        }
         if key.is_empty()
             || !key
                 .chars()
@@ -82,7 +98,7 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
         if inner.contains(quote) || inner.contains('\\') || inner.chars().any(char::is_control) {
             return Err(format!("unsupported string syntax: {key}"));
         }
-        if (key == "name" && inner != "raster") || (key == "edition" && inner != "2021") {
+        if (key == "name" && inner != "raster") || (key == "edition" && inner != "2021" && inner != "2024") {
             return Err(format!("unexpected {key}: {inner}"));
         }
         if inner.is_empty() {
@@ -92,10 +108,13 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
     if !sections.contains("[package]") || !sections.contains("[dependencies]") {
         return Err("missing package or empty dependencies table".into());
     }
-    for key in ["name", "version", "edition"] {
+    for key in ["name", "version"] {
         if !keys.contains(key) {
             return Err(format!("missing package key: {key}"));
         }
+    }
+    if !keys.contains("edition") && !keys.contains("edition.workspace") {
+        return Err("missing package key: edition".into());
     }
     Ok(())
 }
@@ -339,11 +358,11 @@ fn manifest_checker_rejects_dependency_mutations() {
     let comments = format!("# [workspace]\r\n{MANIFEST}\r\n# foreign = \"1\"\r\n");
     assert_eq!(check_manifest(&comments), Ok(()));
     assert!(check_manifest("").is_err());
-    assert!(check_manifest(&MANIFEST.replace("2021", "2018")).is_err());
+    assert!(check_manifest(&MANIFEST.replace("edition.workspace = true", "edition = \"2018\"")).is_err());
     assert!(check_manifest(&MANIFEST.replace("[dependencies]", "")).is_err());
     assert!(check_manifest(&format!("{MANIFEST}\nforeign = \"unterminated")).is_err());
-    assert!(check_manifest(&MANIFEST.replace("edition =", "name =")).is_err());
-    assert!(check_manifest(&MANIFEST.replace("\"2021\"", "\"20\r21\"")).is_err());
+    assert!(check_manifest(&MANIFEST.replace("edition.workspace =", "name =")).is_err());
+    assert!(check_manifest(&MANIFEST.replace("edition.workspace = true", "edition = \"20\r21\"")).is_err());
     assert!(check_manifest(&MANIFEST.replace("\"raster\"", "\"C:\\\\foreign\"")).is_err());
     let long_comment = format!("#{}\n{MANIFEST}\nforeign = \"1\"\n", "x".repeat(100_000));
     assert!(check_manifest(&long_comment).is_err());

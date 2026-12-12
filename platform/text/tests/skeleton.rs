@@ -46,9 +46,25 @@ fn cargo_toml_strict_dependencies_and_no_workspace() {
         !cargo_toml.contains("[workspace]"),
         "member crate must not contain [workspace]"
     );
-    assert!(cargo_toml.contains("rustybuzz = \"=0.20.1\""));
-    assert!(cargo_toml.contains("ttf-parser = \"=0.25.1\""));
-    assert!(cargo_toml.contains("unicode-bidi = \"=0.3.18\""));
+    let ws_cargo_toml = std::fs::read_to_string(
+        manifest.parent().unwrap().parent().unwrap().join("Cargo.toml"),
+    )
+    .unwrap();
+    assert!(
+        cargo_toml.contains("rustybuzz = \"=0.20.1\"")
+            || (cargo_toml.contains("rustybuzz = { workspace = true }")
+                && ws_cargo_toml.contains("rustybuzz = \"=0.20.1\""))
+    );
+    assert!(
+        cargo_toml.contains("ttf-parser = \"=0.25.1\"")
+            || (cargo_toml.contains("ttf-parser = { workspace = true }")
+                && ws_cargo_toml.contains("ttf-parser = \"=0.25.1\""))
+    );
+    assert!(
+        cargo_toml.contains("unicode-bidi = \"=0.3.18\"")
+            || (cargo_toml.contains("unicode-bidi = { workspace = true }")
+                && ws_cargo_toml.contains("unicode-bidi = \"=0.3.18\""))
+    );
 
     for forbidden in ["gpu", "vector2d", "editor-shell", "window-input", "render", "crash-sim", "foundation"] {
         assert!(

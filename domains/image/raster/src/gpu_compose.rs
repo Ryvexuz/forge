@@ -135,16 +135,18 @@ impl CpuPersistentPool {
                         guard.2.expect("job missing on generation bump")
                     };
 
-                    // SAFETY: Pointers remain valid and disjoint across chunk indices until `active_workers == 0`.
+                    // SAFETY: `job.ops_ptr` points to a valid slice of `job.ops_len` `CpuLayerOp` items kept alive until `active_workers == 0`.
                     let ops = unsafe {
                         std::slice::from_raw_parts(job.ops_ptr as *const CpuLayerOp, job.ops_len)
                     };
+                    // SAFETY: `job.srcs_ptr` points to `job.ops_len` valid layer base pointers kept alive until `active_workers == 0`.
                     let srcs = unsafe {
                         std::slice::from_raw_parts(
                             job.srcs_ptr as *const *const [f32; 4],
                             job.ops_len,
                         )
                     };
+                    // SAFETY: Each worker owns a disjoint slice `[job.offset .. job.offset + job.pixel_count)` of the output framebuffer.
                     let fb = unsafe {
                         std::slice::from_raw_parts_mut(
                             (job.fb_ptr as *mut [f32; 4]).add(job.offset),
@@ -169,6 +171,7 @@ impl CpuPersistentPool {
                                 fb[local_i]
                             };
                             for (layer_idx, &op) in ops.iter().enumerate() {
+                                // SAFETY: `src_i < total_pixels` within each source layer slice kept alive for the dispatch.
                                 let raw = unsafe { *srcs[layer_idx].add(src_i) };
                                 acc = cpu_composite_one(acc, raw, op);
                             }

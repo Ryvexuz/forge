@@ -1,7 +1,8 @@
 [package]
 name = "soft-body"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Dynamic articulated character, soft-tissue, cloth, and hair physics solver (Node 3.2)."
 
@@ -14,3 +15,6 @@ rigid-body = { path = "../rigid-body" }
 scene = { path = "../../../core/scene" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

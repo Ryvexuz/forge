@@ -56,6 +56,7 @@ pub fn load_crate_settings() -> (PathBuf, Rigid31Settings) {
     (dir, settings)
 }
 
+#[allow(unused_imports)]
 pub use foundation::sha256::sha256_hex;
 
 fn unquote_if_quoted(val: &str, line_num: usize) -> Result<String, PhysicsError> {

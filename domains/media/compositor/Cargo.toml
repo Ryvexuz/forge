@@ -1,7 +1,8 @@
 [package]
 name = "compositor"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Node compositor, chroma keyer, color wheels grading, planar tracker, and PNG output (Node 3.15)."
 
@@ -10,3 +11,6 @@ foundation = { path = "../../../core/foundation" }
 mediaio = { path = "../../../platform/mediaio" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

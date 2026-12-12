@@ -56,11 +56,10 @@ impl PanelProvider for ModeBPanel {
     }
     fn draw(&mut self, _panel_id: PanelId, core: &dyn CoreAccess, _rect: Rect) -> Result<DrawList, String> {
         let props = core.properties_for(1);
-        if let Some(p) = props.iter().find(|p| p.key == "prop_1") {
-            if let CoreValue::Int(v) = p.value {
+        if let Some(p) = props.iter().find(|p| p.key == "prop_1")
+            && let CoreValue::Int(v) = p.value {
                 self.observed_prop_1 = v;
             }
-        }
         Ok(DrawList {
             commands: vec![DrawCmd::Rect {
                 x: 0,

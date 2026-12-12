@@ -571,9 +571,11 @@ impl ImageDenoiser for JointATrousDenoiser {
             let next_var_ptr = next_var.as_mut_ptr() as usize;
 
             pool.parallel_for(h, move |y| {
+                // SAFETY: Each worker owns a distinct row `y` of `next_rgb` (`y < h`) and `parallel_for` joins before returning.
                 let row_rgb = unsafe {
                     std::slice::from_raw_parts_mut((next_rgb_ptr as *mut [f32; 3]).add(y * w), w)
                 };
+                // SAFETY: Each worker owns a distinct row `y` of `next_var` (`y < h`) and `parallel_for` joins before returning.
                 let row_var = unsafe {
                     std::slice::from_raw_parts_mut((next_var_ptr as *mut f32).add(y * w), w)
                 };
@@ -867,6 +869,7 @@ pub struct OidnDenoiser {
 
 // SAFETY: `OidnDenoiser` owns a `DynLib` (`Send + Sync`) and protects `OIDNDevice` calls behind a `Mutex`.
 unsafe impl Send for OidnDenoiser {}
+// SAFETY: `OidnDenoiser` serializes all `OIDNDevice` access behind `Mutex`.
 unsafe impl Sync for OidnDenoiser {}
 
 #[cfg(windows)]

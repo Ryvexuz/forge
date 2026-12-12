@@ -161,7 +161,7 @@ fn apply(state: &mut State, edit: Edit) -> Result<(), i32> {
 /// Create a handle.
 /// # Safety
 /// `out_handle` must be writable for one u64 when non-null.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_create(out_handle: *mut u64) -> i32 {
     guard(|| {
         with_table(|table| {
@@ -198,7 +198,7 @@ pub unsafe extern "C" fn tl_create(out_handle: *mut u64) -> i32 {
 }
 
 /// Free a handle; generation MAX retires a slot instead of wrapping.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn tl_free(handle: u64) -> i32 {
     guard(|| {
         with_table(|table| {
@@ -219,7 +219,7 @@ pub extern "C" fn tl_free(handle: u64) -> i32 {
 /// Add a track, with exactly one channel for animation.
 /// # Safety
 /// Non-null text pointers must satisfy the module's C string contract.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_add_track(
     handle: u64,
     track_id: u64,
@@ -276,7 +276,7 @@ pub unsafe extern "C" fn tl_add_track(
 /// Add a clip.
 /// # Safety
 /// Non-null text pointers must satisfy the module's C string contract.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_add_clip(
     handle: u64,
     track_id: u64,
@@ -316,7 +316,7 @@ pub unsafe extern "C" fn tl_add_clip(
 }
 
 /// Insert an animation key.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn tl_add_key(
     handle: u64,
     track_id: u64,
@@ -358,7 +358,7 @@ pub extern "C" fn tl_add_key(
 }
 
 /// Set the playhead without editing history.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn tl_scrub(handle: u64, time: i64) -> i32 {
     guard(|| {
         with_state(handle, |state| {
@@ -374,7 +374,7 @@ pub extern "C" fn tl_scrub(handle: u64, time: i64) -> i32 {
 /// Read an animation channel at the playhead.
 /// # Safety
 /// Non-null `out_value` must be writable for one f64.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_read_value(
     handle: u64,
     track_id: u64,
@@ -412,7 +412,7 @@ pub unsafe extern "C" fn tl_read_value(
 /// Read fixed synthetic audio, including silence outside clips.
 /// # Safety
 /// Non-null `out_samples` must be aligned and writable for `len` f64 values.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_read_audio(
     handle: u64,
     track_id: u64,
@@ -459,7 +459,7 @@ pub unsafe extern "C" fn tl_read_audio(
 /// Read the synthetic video frame index at the playhead.
 /// # Safety
 /// Non-null `out_frame` must be writable for one u64.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_read_video_frame(
     handle: u64,
     track_id: u64,
@@ -484,7 +484,7 @@ pub unsafe extern "C" fn tl_read_video_frame(
 /// Undo one edit.
 /// # Safety
 /// Non-null `out_done` must be writable for one i32.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_undo(handle: u64, out_done: *mut i32) -> i32 {
     guard(|| {
         with_state(handle, |state| {
@@ -503,7 +503,7 @@ pub unsafe extern "C" fn tl_undo(handle: u64, out_done: *mut i32) -> i32 {
 /// Redo one edit.
 /// # Safety
 /// Non-null `out_done` must be writable for one i32.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_redo(handle: u64, out_done: *mut i32) -> i32 {
     guard(|| {
         with_state(handle, |state| {
@@ -523,7 +523,7 @@ pub unsafe extern "C" fn tl_redo(handle: u64, out_done: *mut i32) -> i32 {
 /// # Safety
 /// Non-null `out_len` is writable for one usize; non-null `buf` for `cap` bytes.
 /// These output regions must not overlap.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_save(
     handle: u64,
     buf: *mut u8,
@@ -551,7 +551,7 @@ pub unsafe extern "C" fn tl_save(
 /// Load atomically, resetting history and playhead on success.
 /// # Safety
 /// Non-null `buf` must be readable for `len` bytes in one allocation.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tl_load(handle: u64, buf: *const u8, len: usize) -> i32 {
     guard(|| {
         with_state(handle, |state| {
@@ -575,7 +575,7 @@ pub unsafe extern "C" fn tl_load(handle: u64, buf: *const u8, len: usize) -> i32
 }
 
 /// Boundary self-test: deliberately panic without acquiring or poisoning TABLE.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn tl_selftest_panic() -> i32 {
     guard(|| panic!("timeline C boundary self-test"))
 }

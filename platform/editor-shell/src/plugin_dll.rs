@@ -69,7 +69,7 @@ mod imp {
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut c_void, dwFlags: u32) -> Hmodule;
         fn GetProcAddress(hModule: Hmodule, lpProcName: *const c_char) -> *const c_void;
         fn FreeLibrary(hModule: Hmodule) -> i32;
@@ -325,11 +325,10 @@ mod imp {
 
         fn take_buf(&self, buf: &mut BsBuf) -> Vec<u8> {
             if buf.ptr.is_null() || buf.len == 0 {
-                if let Some(free_fn) = self.table.free_buf {
-                    if !buf.ptr.is_null() {
+                if let Some(free_fn) = self.table.free_buf
+                    && !buf.ptr.is_null() {
                         free_fn(self.table.ctx, buf as *mut BsBuf);
                     }
-                }
                 return Vec::new();
             }
             // SAFETY: The plugin populated `buf.ptr` and `buf.len` for `buf.len` readable bytes

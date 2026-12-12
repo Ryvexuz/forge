@@ -266,9 +266,9 @@ impl Track {
                     "track 1" => {}
                     other => {
                         let mut it = other.split(' ');
-                        if it.next() == Some("track") {
-                            if let (Some(v), None) = (it.next(), it.next()) {
-                                if v.parse::<u64>().is_ok() {
+                        if it.next() == Some("track")
+                            && let (Some(v), None) = (it.next(), it.next())
+                                && v.parse::<u64>().is_ok() {
                                     return Err(err(
                                         ErrorKind::UnknownVersion,
                                         1,
@@ -278,8 +278,6 @@ impl Track {
                                         ),
                                     ));
                                 }
-                            }
-                        }
                         return Err(err(
                             ErrorKind::Header,
                             1,
@@ -910,9 +908,9 @@ impl LapTimer {
                         was_off: false,
                     });
                 }
-            } else if forward {
-                if let Some(run) = self.running.as_mut() {
-                    if run.next == gi - 1 {
+            } else if forward
+                && let Some(run) = self.running.as_mut()
+                    && run.next == gi - 1 {
                         run.next += 1;
                         events.push(LapEvent::Checkpoint {
                             lap: run.n,
@@ -920,15 +918,12 @@ impl LapTimer {
                             t: tc,
                         });
                     }
-                }
-            }
         }
-        if let Some(run) = self.running.as_mut() {
-            if !self.track.on_track(pos) {
+        if let Some(run) = self.running.as_mut()
+            && !self.track.on_track(pos) {
                 run.was_off = true;
                 run.off_track_s += t - prev_t;
             }
-        }
         Ok(events)
     }
 

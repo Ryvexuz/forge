@@ -725,8 +725,8 @@ impl NedoCpuOptimizer {
             let mut accepted_nedo = false;
             let saved_history = history.clone();
 
-            if !locked_out {
-                if let Ok(res) = self.step(graph, &grad, pinned, &mut history) {
+            if !locked_out
+                && let Ok(res) = self.step(graph, &grad, pinned, &mut history) {
                     cand_pos.copy_from_slice(positions);
                     for i in 0..n {
                         if !pinned[i] {
@@ -786,7 +786,6 @@ impl NedoCpuOptimizer {
                         }
                     }
                 }
-            }
 
             if !accepted_nedo {
                 if !locked_out {

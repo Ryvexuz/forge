@@ -283,14 +283,13 @@ fn parse_csv(text: &str) -> Result<Table, AgentError> {
             Ok(value)
         };
         let t = number(fields[0], "t")?;
-        if let Some(prev) = previous_t {
-            if t <= prev {
+        if let Some(prev) = previous_t
+            && t <= prev {
                 return Err(AgentError::params(format!(
                     "CSV line {}: time does not increase",
                     index + 2
                 )));
             }
-        }
         previous_t = Some(t);
         let broken_beams = if broken {
             fields[4].parse::<usize>().map_err(|_| {

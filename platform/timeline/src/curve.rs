@@ -40,14 +40,13 @@ impl Curve {
             if !key.value.is_finite() {
                 return Err(CurveError::NonFiniteValue);
             }
-            if let Some(handles) = key.handles {
-                if handles
+            if let Some(handles) = key.handles
+                && handles
                     .iter()
                     .any(|(x, y)| !x.is_finite() || !y.is_finite())
                 {
                     return Err(CurveError::InvalidHandle);
                 }
-            }
         }
         for pair in keys.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);

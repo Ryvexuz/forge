@@ -1,7 +1,8 @@
 [package]
 name = "fem"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Sparse CSR finite-element solver for 3D tet elasticity, Euler-Bernoulli beams, thermal conduction, and modal analysis (Node 3.19)."
 
@@ -10,3 +11,6 @@ foundation = { path = "../../../core/foundation" }
 numerics = { path = "../../../core/numerics", features = ["nedo"] }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

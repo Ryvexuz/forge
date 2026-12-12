@@ -1,11 +1,11 @@
-use mesh_kernel::gen;
+use mesh_kernel::r#gen;
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::predicates::{incircle, insphere, orient3d};
 use mesh_kernel::spatial::{RayCulling, SpatialMeshQuery};
 use mesh_kernel::vec3::Vec3;
 use std::time::Instant;
 
-fn convert(fixture: gen::Mesh) -> Mesh {
+fn convert(fixture: r#gen::Mesh) -> Mesh {
     Mesh::from_triangles(
         fixture
             .vertices
@@ -49,17 +49,17 @@ fn naive_ray_triangle(
 fn naive_raycast(verts: &[Vec3], tris: &[[usize; 3]], origin: Vec3, dir: Vec3) -> Option<f64> {
     let mut best = f64::INFINITY;
     for &[ia, ib, ic] in tris {
-        if let Some(t) = naive_ray_triangle(origin, dir, verts[ia], verts[ib], verts[ic]) {
-            if t < best {
-                best = t;
-            }
+        if let Some(t) = naive_ray_triangle(origin, dir, verts[ia], verts[ib], verts[ic])
+            && t < best
+        {
+            best = t;
         }
     }
     if best.is_finite() { Some(best) } else { None }
 }
 
 fn bench_mesh(target_tris: usize, n_queries: usize, n_naive: usize) {
-    let mesh = convert(gen::closed_box_with_triangles(target_tris).unwrap());
+    let mesh = convert(r#gen::closed_box_with_triangles(target_tris).unwrap());
     let (verts, tris) = mesh.to_triangles();
     let actual_tris = tris.len();
 

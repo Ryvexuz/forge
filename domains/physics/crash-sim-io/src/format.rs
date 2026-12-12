@@ -360,14 +360,13 @@ pub fn parse(text: &str) -> Result<Body, ParseError> {
                     t.keyword("break_strain")?;
                     let (c, v) = t.number("break_strain")?;
                     positive(&t, c, "break_strain", v)?;
-                    if let Some(y) = yield_strain {
-                        if y >= v {
+                    if let Some(y) = yield_strain
+                        && y >= v {
                             return Err(t.err(
                                 Some(c),
                                 format!("break_strain {v} must be above yield_strain {y}"),
                             ));
                         }
-                    }
                     break_strain = Some(v);
                 }
                 let mut unload_return = None;

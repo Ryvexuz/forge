@@ -281,8 +281,7 @@ pub fn render_layout_to_rgba(
                 let gy = (base_y + glyph.y).round() as isize;
                 if let Some(bmp) =
                     cache.get_or_rasterize(run.font_id, glyph.glyph_id, run.font_size_px, font)
-                {
-                    if bmp.width > 0 && bmp.height > 0 {
+                    && bmp.width > 0 && bmp.height > 0 {
                         img.blend_coverage(
                             gx + bmp.x_offset,
                             gy + bmp.y_offset,
@@ -292,7 +291,6 @@ pub fn render_layout_to_rgba(
                             run.color,
                         );
                     }
-                }
             }
         }
     }

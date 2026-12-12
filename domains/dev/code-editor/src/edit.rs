@@ -342,12 +342,11 @@ impl Document {
         raw_ranges.sort_by_key(|r| (r.start, r.end));
         let mut merged_ops: Vec<EditOp> = Vec::with_capacity(raw_ranges.len());
         for r in raw_ranges {
-            if let Some(last) = merged_ops.last_mut() {
-                if r.start < last.range.end || (r.is_empty() && last.range.is_empty() && r.start == last.range.start) {
+            if let Some(last) = merged_ops.last_mut()
+                && (r.start < last.range.end || (r.is_empty() && last.range.is_empty() && r.start == last.range.start)) {
                     last.range.end = last.range.end.max(r.end);
                     continue;
                 }
-            }
             merged_ops.push(EditOp::new(r, ""));
         }
 

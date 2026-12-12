@@ -509,8 +509,8 @@ impl SymplecticEuler {
             ));
             return;
         }
-        if let Some(e) = extra {
-            if e.len() != pos.len() {
+        if let Some(e) = extra
+            && e.len() != pos.len() {
                 self.fail(format!(
                     "extra force length mismatch at substep {} (pos={}, extra={})",
                     self.substep,
@@ -519,7 +519,6 @@ impl SymplecticEuler {
                 ));
                 return;
             }
-        }
 
         let eff = self.effective_mode(beams.len());
         if eff != BeamExecMode::Serial {
@@ -828,8 +827,9 @@ impl SymplecticEuler {
             let bm_k = &acc.bm_k[..nb];
             let bm_c = &acc.bm_c[..nb];
 
+            type BeamForceChunk<'a> = Mutex<(usize, &'a mut [f64], &'a mut [f64], &'a mut [f64])>;
             let b_chunk = (nb.div_ceil(workers * 2)).max(128);
-            let b_tasks: Vec<Mutex<(usize, &mut [f64], &mut [f64], &mut [f64])>> = acc.bfx[..nb]
+            let b_tasks: Vec<BeamForceChunk<'_>> = acc.bfx[..nb]
                 .chunks_mut(b_chunk)
                 .zip(acc.bfy[..nb].chunks_mut(b_chunk))
                 .zip(acc.bfz[..nb].chunks_mut(b_chunk))
@@ -888,8 +888,17 @@ impl SymplecticEuler {
             let node_head = &acc.node_head[..=nn];
             let node_inc = &acc.node_inc;
 
+            type NodeGatherChunk<'a> = Mutex<(
+                usize,
+                &'a mut [f64],
+                &'a mut [f64],
+                &'a mut [f64],
+                &'a mut [f64],
+                &'a mut [f64],
+                &'a mut [f64],
+            )>;
             let n_chunk = (nn.div_ceil(workers * 2)).max(64);
-            let n_tasks: Vec<Mutex<(usize, &mut [f64], &mut [f64], &mut [f64], &mut [f64], &mut [f64], &mut [f64])>> =
+            let n_tasks: Vec<NodeGatherChunk<'_>> =
                 acc.nvx[..nn]
                     .chunks_mut(n_chunk)
                     .zip(acc.nvy[..nn].chunks_mut(n_chunk))

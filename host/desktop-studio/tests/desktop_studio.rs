@@ -2072,6 +2072,7 @@ fn desktop_studio_smoke_reports_metrics_and_rss() {
         cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
         ..Default::default()
     };
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `counters` is initialized with `cb`.
     let ok = unsafe {
         K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
     };

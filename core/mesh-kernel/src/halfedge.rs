@@ -84,12 +84,11 @@ impl Mesh {
             }
         }
         for group in edges.values() {
-            if let &[a, b] = group.as_slice() {
-                if mesh.halfedges[a].origin != mesh.halfedges[b].origin {
+            if let &[a, b] = group.as_slice()
+                && mesh.halfedges[a].origin != mesh.halfedges[b].origin {
                     mesh.halfedges[a].twin = Some(b);
                     mesh.halfedges[b].twin = Some(a);
                 }
-            }
         }
         Ok(mesh)
     }

@@ -1,7 +1,8 @@
 [package]
 name = "timeline"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 crate-type = ["lib", "cdylib"]
@@ -11,3 +12,6 @@ foundation = { path = "../../core/foundation" }
 mediaio = { path = "../mediaio" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

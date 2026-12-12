@@ -1,7 +1,8 @@
 [package]
 name = "rigid-body"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "rigid_body"
@@ -13,6 +14,9 @@ path = "src/bin/replay_probe.rs"
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
-rapier3d = "0.36.1"
+rapier3d = { workspace = true }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

@@ -729,6 +729,7 @@ fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
 
     let cls: Vec<u16> = "BroadswordGpuSurfaceTestWnd\0".encode_utf16().collect();
     let title: Vec<u16> = "GpuSurfaceTest\0".encode_utf16().collect();
+    // SAFETY: Passing null returns the HINSTANCE of the current executable module.
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
     let wc = WndClassExW {
         cb_size: std::mem::size_of::<WndClassExW>() as u32,
@@ -744,9 +745,11 @@ fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
         class_name: cls.as_ptr(),
         icon_sm: 0,
     };
+    // SAFETY: `wc` is fully initialized with valid static UTF-16 `cls` and `DefWindowProcW` callback.
     unsafe {
         let _ = RegisterClassExW(&wc);
     }
+    // SAFETY: `cls` and `title` are NUL-terminated UTF-16 strings and `instance` is valid.
     let hwnd = unsafe {
         CreateWindowExW(
             0x0800_0080, // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
@@ -764,6 +767,7 @@ fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
         )
     };
     assert_ne!(hwnd, 0);
+    // SAFETY: `hwnd` was just created and verified non-null.
     unsafe {
         ShowWindow(hwnd, 4); // SW_SHOWNOACTIVATE
     }
@@ -796,6 +800,7 @@ fn surface_presenter_presents_rgba8_to_offscreen_win32_hwnd() {
         }
     }
 
+    // SAFETY: `hwnd` is a valid window owned by this thread and `SurfacePresenter` was dropped or finishes cleanly.
     unsafe {
         DestroyWindow(hwnd);
     }

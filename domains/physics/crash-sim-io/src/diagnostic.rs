@@ -211,7 +211,7 @@ fn beam_stored(sim: &Sim) -> f64 {
     sim.beams
         .iter()
         .zip(&sim.broken)
-        .filter(|(_, &brk)| !brk)
+        .filter(|(_, brk)| !**brk)
         .map(|(b, _)| {
             let d = (sim.pos[b.b] - sim.pos[b.a]).length() - b.rest;
             0.5 * b.stiffness * d * d
@@ -458,14 +458,13 @@ pub fn run_diagnostic(
             w_beam_spring_j -= fs.dot(dv_avg) * h;
             beam_damp_loss_j += fd.dot(dv_avg) * h;
         }
-        if fw_damp_force_x != 0.0 {
-            if let (Some(fw), Some(eng)) = (fw_ix, eng_ix) {
+        if fw_damp_force_x != 0.0
+            && let (Some(fw), Some(eng)) = (fw_ix, eng_ix) {
                 let fw_vx_old = fw.iter().map(|&i| vel_old[i].x).sum::<f64>() * 0.25;
                 let fw_vx_new = fw.iter().map(|&i| sim.vel[i].x).sum::<f64>() * 0.25;
                 let v_rel_avg = 0.5 * ((vel_old[eng].x - fw_vx_old) + (sim.vel[eng].x - fw_vx_new));
                 firewall_damp_loss_j -= fw_damp_force_x * v_rel_avg * h;
             }
-        }
         let mut w_car_nodes_j = 0.0_f64;
         for (i, (&fc, &fa)) in car_node_forces.iter().zip(&aero_extra).enumerate() {
             let v_avg = midpoint_v(vel_old[i], sim.vel[i]);

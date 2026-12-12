@@ -1,7 +1,8 @@
 [package]
 name = "character-assets"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Anatomical character, tailored garment, and braided/wavy hair asset generator."
 
@@ -13,3 +14,6 @@ scene = { path = "../../../core/scene" }
 sculpt = { path = "../sculpting" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

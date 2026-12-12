@@ -208,11 +208,10 @@ fn mirror_index(pos: &[Vec3]) -> Result<Vec<Option<usize>>, String> {
             continue;
         }
         let key = (p.x.to_bits(), p.y.to_bits(), (-p.z).to_bits());
-        if let Some(&j) = map.get(&key) {
-            if pos[j].z < 0.0 {
+        if let Some(&j) = map.get(&key)
+            && pos[j].z < 0.0 {
                 partners[i] = Some(j);
             }
-        }
     }
     Ok(partners)
 }

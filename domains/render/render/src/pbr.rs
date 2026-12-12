@@ -530,11 +530,10 @@ fn draw_object(
                     (va.uv[1] * q[0] + vb.uv[1] * q[1] + vc.uv[1] * q[2]) * inv,
                 ];
                 let (_base, alpha, _metallic, _roughness) = obj.material.sample(uv);
-                if let Coverage::Mask { cutoff } = obj.material.coverage {
-                    if alpha < cutoff {
+                if let Coverage::Mask { cutoff } = obj.material.coverage
+                    && alpha < cutoff {
                         return;
                     }
-                }
                 let visibility = match (&scene.shadow, light_space) {
                     (Some(settings), Some(ls)) => {
                         let (u, v, dist) = ls.map(world_p);
@@ -633,11 +632,10 @@ fn check_material(object: usize, m: &PbrMaterial) -> Result<(), RenderError> {
     if !finite(&m.base_color) || !m.alpha.is_finite() || !m.metallic.is_finite() || !m.roughness.is_finite() || !finite(&m.emissive) {
         return Err(bad("a factor is not finite".into()));
     }
-    if let Coverage::Mask { cutoff } = m.coverage {
-        if !(cutoff.is_finite() && (0.0..=1.0).contains(&cutoff)) {
+    if let Coverage::Mask { cutoff } = m.coverage
+        && !(cutoff.is_finite() && (0.0..=1.0).contains(&cutoff)) {
             return Err(bad(format!("alpha cutoff {cutoff} is not in 0..=1")));
         }
-    }
     for (name, tex) in [("base color", &m.base_color_tex), ("metallic-roughness", &m.metallic_roughness_tex)] {
         if let Some(tex) = tex {
             let pixels = (tex.width as usize).checked_mul(tex.height as usize).and_then(|n| n.checked_mul(4));

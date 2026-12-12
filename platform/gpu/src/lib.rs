@@ -43,10 +43,14 @@ pub(crate) fn ensure_vulkan_naga_spv_filter() {
             // 1.4.363+ spirv-val rejects as VUID-StandaloneSpirv-MemorySemantics-10871 and
             // VUID-StandaloneSpirv-None-10684. Mute only those two naga-24 SPIR-V IDs so all real
             // Vulkan validation checks remain active.
-            std::env::set_var(
-                "VK_LAYER_MESSAGE_ID_FILTER",
-                "VUID-StandaloneSpirv-MemorySemantics-10871,VUID-StandaloneSpirv-None-10684",
-            );
+            // SAFETY: Executed once under `VK_FILTER_INIT` before any `wgpu::Instance` or Vulkan
+            // device is created on another thread in this process.
+            unsafe {
+                std::env::set_var(
+                    "VK_LAYER_MESSAGE_ID_FILTER",
+                    "VUID-StandaloneSpirv-MemorySemantics-10871,VUID-StandaloneSpirv-None-10684",
+                );
+            }
         }
     });
 }
@@ -216,13 +220,11 @@ fn find_dynamic_dxc_paths() -> Option<(String, String)> {
         "x86"
     };
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            if let Some(pair) = has_dxc_pair(exe_dir) {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+            && let Some(pair) = has_dxc_pair(exe_dir) {
                 return Some(pair);
             }
-        }
-    }
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -257,11 +259,10 @@ fn find_dynamic_dxc_paths() -> Option<(String, String)> {
     }
 
     for env_key in ["SystemRoot", "WINDIR"] {
-        if let Some(sys_root) = std::env::var_os(env_key) {
-            if let Some(pair) = has_dxc_pair(&PathBuf::from(sys_root).join("System32")) {
+        if let Some(sys_root) = std::env::var_os(env_key)
+            && let Some(pair) = has_dxc_pair(&PathBuf::from(sys_root).join("System32")) {
                 return Some(pair);
             }
-        }
     }
     None
 }
@@ -654,8 +655,8 @@ fn select_adapter(
     }
 
     // Prefer hardware adapters (Vulkan discrete/integrated first when backends weren't pinned).
-    if !explicit_backend_selection {
-        if let Some(vk_hw) = adapters
+    if !explicit_backend_selection
+        && let Some(vk_hw) = adapters
             .iter()
             .enumerate()
             .filter(|(_, a)| {
@@ -668,7 +669,6 @@ fn select_adapter(
         {
             return Ok(adapters.swap_remove(vk_hw));
         }
-    }
 
     if let Some(hw_idx) = adapters
         .iter()
@@ -876,19 +876,17 @@ fn context_matches_options(ctx: &GpuContext, options: &GpuContextOptions) -> boo
         if ctx.backend != pref {
             return false;
         }
-    } else if let Some(env_b) = wgpu::Backends::from_env() {
-        if !env_b.contains(ctx.backend.to_wgpu()) {
+    } else if let Some(env_b) = wgpu::Backends::from_env()
+        && !env_b.contains(ctx.backend.to_wgpu()) {
             return false;
         }
-    }
-    if options.preferred_backend.is_none() {
-        if let Ok(needle) = std::env::var("WGPU_ADAPTER_NAME") {
+    if options.preferred_backend.is_none()
+        && let Ok(needle) = std::env::var("WGPU_ADAPTER_NAME") {
             let needle = needle.trim().to_ascii_lowercase();
             if !needle.is_empty() && !ctx.adapter_info.name.to_ascii_lowercase().contains(&needle) {
                 return false;
             }
         }
-    }
     if !ctx.features.contains(options.required_features) {
         return false;
     }
@@ -914,11 +912,10 @@ pub fn shared_context_with(options: GpuContextOptions) -> Result<Arc<GpuContext>
             .unwrap_or_else(|e| e.into_inner());
         cache.retain(|w| w.strong_count() > 0);
         for weak in cache.iter() {
-            if let Some(ctx) = weak.upgrade() {
-                if context_matches_options(&ctx, &options) {
+            if let Some(ctx) = weak.upgrade()
+                && context_matches_options(&ctx, &options) {
                     return Ok(ctx);
                 }
-            }
         }
     }
 
@@ -929,11 +926,10 @@ pub fn shared_context_with(options: GpuContextOptions) -> Result<Arc<GpuContext>
     cache.retain(|w| w.strong_count() > 0);
     // Double-check in case another thread created a compatible context concurrently.
     for weak in cache.iter() {
-        if let Some(existing) = weak.upgrade() {
-            if context_matches_options(&existing, &options) {
+        if let Some(existing) = weak.upgrade()
+            && context_matches_options(&existing, &options) {
                 return Ok(existing);
             }
-        }
     }
     cache.push(Arc::downgrade(&ctx));
     Ok(ctx)

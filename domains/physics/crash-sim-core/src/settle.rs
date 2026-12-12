@@ -464,11 +464,10 @@ fn measure_inner(
     let mut gain = 0.0_f64;
     let mut first_speed_fail: Option<(f64, f64)> = None; // (speed, t) of the first substep at or after T
     for i in 1..=total {
-        if let Some(script) = car.and_then(|c| c.script.as_ref()) {
-            if let Err(e) = script.apply(&mut sim, (i - 1) as f64 * h, tol) {
+        if let Some(script) = car.and_then(|c| c.script.as_ref())
+            && let Err(e) = script.apply(&mut sim, (i - 1) as f64 * h, tol) {
                 return aborted(e);
             }
-        }
         sim.advance();
         hook(&mut sim, i);
         let t = time(i);

@@ -1,6 +1,5 @@
 //! Content-Length framed Debug Adapter Protocol (DAP) codec, JSON value parser, and request router.
 
-use std::collections::BTreeMap;
 use std::io::BufRead;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

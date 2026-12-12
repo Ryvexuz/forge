@@ -274,11 +274,10 @@ impl CoreAccess for TestCore {
                     key,
                     value,
                 } => {
-                    if let Some(obj) = self.objects.get_mut(object_id) {
-                        if let Some((_, slot_val, _)) = obj.props.get_mut(key) {
+                    if let Some(obj) = self.objects.get_mut(object_id)
+                        && let Some((_, slot_val, _)) = obj.props.get_mut(key) {
                             *slot_val = value.clone();
                         }
-                    }
                 }
             }
         }
@@ -287,11 +286,10 @@ impl CoreAccess for TestCore {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if let Some(sel) = self.selected {
-            if !self.objects.contains_key(&sel) {
+        if let Some(sel) = self.selected
+            && !self.objects.contains_key(&sel) {
                 return Err(format!("dangling selected id {sel}"));
             }
-        }
         if self.revision == 0 {
             return Err("revision must be >= 1".to_string());
         }

@@ -295,11 +295,10 @@ impl Save {
             date: date.to_string(),
         };
         check_entry(track, &entry).map_err(SaveError::Invalid)?;
-        if let Some(old) = self.best.get(track) {
-            if seconds >= old.seconds {
+        if let Some(old) = self.best.get(track)
+            && seconds >= old.seconds {
                 return Ok(false);
             }
-        }
         self.best.insert(track.to_string(), entry);
         Ok(true)
     }
@@ -339,7 +338,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
         let p = p.to_path_buf();
         move |source| SaveError::Io { path: p, source }
     };
-    let result = (|| {
+    (|| {
         // A leftover temp from an earlier crash is removed first (removing a symlink or hard link
         // drops the name, never the file it points at); a directory at that name fails. The new
         // temp is then created exclusively, so it can never be an existing file or link.
@@ -367,6 +366,5 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
             let _ = fs::remove_file(&tmp);
             io(path)(e)
         })
-    })();
-    result
+    })()
 }

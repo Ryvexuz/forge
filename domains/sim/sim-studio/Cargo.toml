@@ -1,7 +1,8 @@
 [package]
 name = "sim-studio"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Unified Simulation & Analysis Studio orchestrating FEM, CFD, Multiphysics, Block-Sim, and Matrix-Lang (Node 4.8)."
 
@@ -13,3 +14,6 @@ block-sim = { path = "../block-sim" }
 matrix-lang = { path = "../matrix-lang" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

@@ -149,14 +149,13 @@ fn no_use_outside_crate() {
         let mut file_local_mods = Vec::new();
         for line in code.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("mod ") {
-                if let Some(name) = rest.split([';', ' ', '{']).next() {
+            if let Some(rest) = trimmed.strip_prefix("mod ")
+                && let Some(name) = rest.split([';', ' ', '{']).next() {
                     let name = name.trim();
                     if !name.is_empty() {
                         file_local_mods.push(name.to_string());
                     }
                 }
-            }
         }
 
         for line in code.lines() {

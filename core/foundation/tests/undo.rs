@@ -40,11 +40,12 @@ impl Command<Doc> for AddSlot {
         if !self.mergeable {
             return false;
         }
-        if let Some(other) = next.as_any().downcast_ref::<AddSlot>() {
-            if other.mergeable && other.idx == self.idx {
-                self.delta += other.delta;
-                return true;
-            }
+        if let Some(other) = next.as_any().downcast_ref::<AddSlot>()
+            && other.mergeable
+            && other.idx == self.idx
+        {
+            self.delta += other.delta;
+            return true;
         }
         false
     }

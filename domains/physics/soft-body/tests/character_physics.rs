@@ -1598,14 +1598,18 @@ fn adversarial_nan_inf_zero_mass_and_bad_config_rejected() {
     let base = build_test_character_bundle();
 
     // 1. NaN dt / negative stiffness rejected by config.validate()
-    let mut bad_cfg = SoftBodyConfig::default();
-    bad_cfg.dt = f64::NAN;
+    let bad_cfg = SoftBodyConfig {
+        dt: f64::NAN,
+        ..SoftBodyConfig::default()
+    };
     assert!(matches!(
         simulate_bundle(&mut base.clone(), &bad_cfg),
         Err(SoftBodyError::InvalidConfig(_))
     ));
-    let mut neg_cfg = SoftBodyConfig::default();
-    neg_cfg.cloth_pin_stiffness = -1.0;
+    let neg_cfg = SoftBodyConfig {
+        cloth_pin_stiffness: -1.0,
+        ..SoftBodyConfig::default()
+    };
     assert!(matches!(
         simulate_panel(&base, &base.turnaround.panels[0], &neg_cfg),
         Err(SoftBodyError::InvalidConfig(_))

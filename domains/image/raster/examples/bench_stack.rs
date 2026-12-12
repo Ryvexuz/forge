@@ -461,11 +461,10 @@ fn run(options: Options) -> Result<u8, String> {
         let start = Instant::now();
         let (layer_idx, view_changed) = bench.paint_changed(frame)?;
         for coord in view_changed {
-            if let Some(slot) = bench.view_tiles.iter().position(|&c| c == coord) {
-                if let Some(tile) = bench.sources[layer_idx].tile_at(coord.0, coord.1) {
+            if let Some(slot) = bench.view_tiles.iter().position(|&c| c == coord)
+                && let Some(tile) = bench.sources[layer_idx].tile_at(coord.0, coord.1) {
                     gpu.upload_viewport_tile(&mut gpu_stack, layer_idx, slot, tile.pixels());
                 }
-            }
         }
         let brightness = ((frame % 21) as f32 - 10.0) * 0.01;
         let contrast = 1.0;

@@ -177,7 +177,7 @@ unsafe fn buffer<T: Copy>(
 /// Report the ABI version.
 /// # Safety
 /// Non-null output pointers must be aligned and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_abi_version(out_version: *mut u32) -> i32 {
     guard(|| {
         pointer(out_version)?;
@@ -190,7 +190,7 @@ pub unsafe extern "C" fn ng_abi_version(out_version: *mut u32) -> i32 {
 /// Create a graph with no nodes.
 /// # Safety
 /// Non-null out_handle must be aligned and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_graph_create(out_handle: *mut u64) -> i32 {
     guard(|| {
         pointer(out_handle)?;
@@ -226,7 +226,7 @@ pub unsafe extern "C" fn ng_graph_create(out_handle: *mut u64) -> i32 {
 }
 
 /// Free a live table entry, invalidating all copies of its handle.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ng_graph_free(handle: u64) -> i32 {
     guard(|| {
         let mut table = table()?;
@@ -241,7 +241,7 @@ pub extern "C" fn ng_graph_free(handle: u64) -> i32 {
 /// # Safety
 /// Non-null text pointers must cover their lengths. Outputs must be aligned,
 /// writable and disjoint from inputs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_add_node(
     handle: u64,
     type_name: *const u8,
@@ -302,7 +302,7 @@ unsafe fn set_param(
 /// Set an F64 parameter.
 /// # Safety
 /// A non-null name must cover name_len readable bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_set_param_f64(
     handle: u64,
     node: u64,
@@ -317,7 +317,7 @@ pub unsafe extern "C" fn ng_set_param_f64(
 /// Set an Int parameter.
 /// # Safety
 /// A non-null name must cover name_len readable bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_set_param_i64(
     handle: u64,
     node: u64,
@@ -332,7 +332,7 @@ pub unsafe extern "C" fn ng_set_param_i64(
 /// Connect two named ports.
 /// # Safety
 /// Non-null port pointers must cover their respective readable byte lengths.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_connect(
     handle: u64,
     from: u64,
@@ -361,7 +361,7 @@ pub unsafe extern "C" fn ng_connect(
 /// # Safety
 /// Non-null port covers port_len readable bytes; out_type is aligned, writable
 /// and disjoint from that input.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_evaluate(
     handle: u64,
     node: u64,
@@ -398,7 +398,7 @@ pub unsafe extern "C" fn ng_evaluate(
 /// Read the last successful F64 value.
 /// # Safety
 /// Non-null out_value must be aligned and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_read_f64(handle: u64, out_value: *mut f64) -> i32 {
     guard(|| {
         with_state(handle, |s| {
@@ -420,7 +420,7 @@ pub unsafe extern "C" fn ng_read_f64(handle: u64, out_value: *mut f64) -> i32 {
 /// # Safety
 /// Scalar outputs must be aligned, writable and mutually disjoint. If cap is
 /// sufficient, buf must cover cap writable f32s disjoint from those outputs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_read_image(
     handle: u64,
     buf: *mut f32,
@@ -462,7 +462,7 @@ pub unsafe extern "C" fn ng_read_image(
 /// # Safety
 /// out_len is aligned and writable. If cap is sufficient, buf covers cap
 /// writable bytes disjoint from out_len.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_save(
     handle: u64,
     buf: *mut u8,
@@ -483,7 +483,7 @@ pub unsafe extern "C" fn ng_save(
 /// Atomically replace a graph from canonical UTF-8, clearing evaluator/value.
 /// # Safety
 /// For len <= isize::MAX, non-null buf must cover len readable bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_load(handle: u64, buf: *const u8, len: usize) -> i32 {
     guard(|| {
         with_state(handle, |s| {
@@ -503,7 +503,7 @@ pub unsafe extern "C" fn ng_load(handle: u64, buf: *const u8, len: usize) -> i32
 /// # Safety
 /// out_len is aligned and writable. If cap is sufficient, buf covers cap
 /// writable bytes disjoint from out_len.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ng_last_error(buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     guard(|| {
         pointer(out_len)?;
@@ -521,7 +521,7 @@ pub unsafe extern "C" fn ng_last_error(buf: *mut u8, cap: usize, out_len: *mut u
 }
 
 /// Exercise panic containment without taking or poisoning the table lock.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ng_selftest_panic() -> i32 {
     guard(|| panic!("nodegraph C ABI selftest panic"))
 }

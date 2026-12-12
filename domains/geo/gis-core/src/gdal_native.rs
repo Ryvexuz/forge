@@ -621,6 +621,7 @@ impl GdalRuntime {
         &self,
         geom_type: OgrWkbGeometryType,
     ) -> Result<GdalGeometry, GdalNativeError> {
+        // SAFETY: `self.api` is initialized and `geom_type as c_int` is a valid `OGRwkbGeometryType` discriminant.
         let ptr = unsafe { (self.api.ogr_g_create_geometry)(geom_type as c_int) };
         let raw = NonNull::new(ptr).ok_or_else(|| GdalNativeError::GdalCall {
             op: "OGR_G_CreateGeometry",
@@ -1130,14 +1131,17 @@ pub struct GdalRasterBand<'ds> {
 
 impl<'ds> GdalRasterBand<'ds> {
     pub fn x_size(&self) -> i32 {
+        // SAFETY: `self.raw` is a valid borrowed `GDALRasterBandH` tied to `&'ds GdalDataset`.
         unsafe { (self.api.gdal_get_raster_band_x_size)(self.raw.as_ptr()) }
     }
 
     pub fn y_size(&self) -> i32 {
+        // SAFETY: `self.raw` is a valid borrowed `GDALRasterBandH` tied to `&'ds GdalDataset`.
         unsafe { (self.api.gdal_get_raster_band_y_size)(self.raw.as_ptr()) }
     }
 
     pub fn data_type(&self) -> GdalDataType {
+        // SAFETY: `self.raw` is a valid borrowed `GDALRasterBandH` tied to `&'ds GdalDataset`.
         GdalDataType::from_raw(unsafe { (self.api.gdal_get_raster_data_type)(self.raw.as_ptr()) })
     }
 
@@ -1427,6 +1431,7 @@ impl GdalSpatialRef {
         let rc = unsafe { (self.api.osr_export_to_wkt)(self.raw.as_ptr(), &mut out_ptr) };
         if rc != OGRERR_NONE || out_ptr.is_null() {
             if !out_ptr.is_null() {
+                // SAFETY: `out_ptr` was allocated by GDAL's `OSRExportToWkt` and must be freed via `VSIFree`.
                 unsafe { (self.api.vsi_free)(out_ptr.cast::<c_void>()) };
             }
             return Err(take_cpl_error(
@@ -1610,15 +1615,18 @@ pub struct GdalLayer<'ds> {
 
 impl<'ds> GdalLayer<'ds> {
     pub fn name(&self) -> String {
+        // SAFETY: `self.raw` is a valid borrowed `OGRLayerH` tied to `&'ds GdalDataset`.
         let ptr = unsafe { (self.api.ogr_l_get_name)(self.raw.as_ptr()) };
         cstr_lossy(ptr)
     }
 
     pub fn geom_type(&self) -> OgrWkbGeometryType {
+        // SAFETY: `self.raw` is a valid borrowed `OGRLayerH` tied to `&'ds GdalDataset`.
         OgrWkbGeometryType::from_raw(unsafe { (self.api.ogr_l_get_geom_type)(self.raw.as_ptr()) })
     }
 
     pub fn feature_count(&self, force: bool) -> i64 {
+        // SAFETY: `self.raw` is a valid borrowed `OGRLayerH` tied to `&'ds GdalDataset`.
         unsafe { (self.api.ogr_l_get_feature_count)(self.raw.as_ptr(), i32::from(force)) }
     }
 
@@ -1629,6 +1637,7 @@ impl<'ds> GdalLayer<'ds> {
     }
 
     pub fn reset_reading(&self) {
+        // SAFETY: `self.raw` is a valid borrowed `OGRLayerH` tied to `&'ds GdalDataset`.
         unsafe { (self.api.ogr_l_reset_reading)(self.raw.as_ptr()) }
     }
 
@@ -1728,6 +1737,7 @@ pub struct GdalFeature<'ds> {
 
 impl<'ds> GdalFeature<'ds> {
     pub fn fid(&self) -> i64 {
+        // SAFETY: `self.raw` is a valid owned `OGRFeatureH`.
         unsafe { (self.api.ogr_f_get_fid)(self.raw.as_ptr()) }
     }
 
@@ -1746,10 +1756,12 @@ impl<'ds> GdalFeature<'ds> {
     }
 
     pub fn geometry_type(&self) -> Option<OgrWkbGeometryType> {
+        // SAFETY: `self.raw` is a valid `OGRFeatureH`; returned geometry is borrowed from `self`.
         let g = unsafe { (self.api.ogr_f_get_geometry_ref)(self.raw.as_ptr()) };
         if g.is_null() {
             None
         } else {
+            // SAFETY: `g` was checked non-null and stays valid while `self` is borrowed.
             Some(OgrWkbGeometryType::from_raw(unsafe {
                 (self.api.ogr_g_get_geometry_type)(g)
             }))
@@ -1757,6 +1769,7 @@ impl<'ds> GdalFeature<'ds> {
     }
 
     pub fn geometry_wkt(&self) -> Result<Option<String>, GdalNativeError> {
+        // SAFETY: `self.raw` is a valid `OGRFeatureH`; returned geometry is borrowed from `self`.
         let g = unsafe { (self.api.ogr_f_get_geometry_ref)(self.raw.as_ptr()) };
         if g.is_null() {
             return Ok(None);
@@ -1777,27 +1790,32 @@ impl<'ds> GdalFeature<'ds> {
 
     /// Reads 3D `DVec3(x, y, z)` coordinates from a geometry.
     pub fn geometry_points_3d(&self) -> Vec<DVec3> {
+        // SAFETY: `OGR_F_GetGeometryRef` returns a borrowed geometry owned by `self`.
         let g = unsafe { (self.api.ogr_f_get_geometry_ref)(self.raw.as_ptr()) };
         if g.is_null() {
             return Vec::new();
         }
+        // SAFETY: `g` is non-null and remains valid while `self` is borrowed.
         unsafe { read_geom_points_3d(self.api, g) }
     }
 
     pub fn set_field_i32(&mut self, name: &str, value: i32) -> Result<(), GdalNativeError> {
         let idx = self.field_index(name)?;
+        // SAFETY: `self.raw` is valid and `idx` was validated by `field_index`.
         unsafe { (self.api.ogr_f_set_field_integer)(self.raw.as_ptr(), idx, value) };
         Ok(())
     }
 
     pub fn set_field_i64(&mut self, name: &str, value: i64) -> Result<(), GdalNativeError> {
         let idx = self.field_index(name)?;
+        // SAFETY: `self.raw` is valid and `idx` was validated by `field_index`.
         unsafe { (self.api.ogr_f_set_field_integer64)(self.raw.as_ptr(), idx, value) };
         Ok(())
     }
 
     pub fn set_field_f64(&mut self, name: &str, value: f64) -> Result<(), GdalNativeError> {
         let idx = self.field_index(name)?;
+        // SAFETY: `self.raw` is valid and `idx` was validated by `field_index`.
         unsafe { (self.api.ogr_f_set_field_double)(self.raw.as_ptr(), idx, value) };
         Ok(())
     }
@@ -1806,6 +1824,7 @@ impl<'ds> GdalFeature<'ds> {
         let idx = self.field_index(name)?;
         let val_c = CString::new(value)
             .map_err(|_| GdalNativeError::InvalidInput("field value contains NUL byte".into()))?;
+        // SAFETY: `self.raw` is valid, `idx` is in bounds, and `val_c` is NUL-terminated.
         unsafe { (self.api.ogr_f_set_field_string)(self.raw.as_ptr(), idx, val_c.as_ptr()) };
         Ok(())
     }
@@ -1815,6 +1834,7 @@ impl<'ds> GdalFeature<'ds> {
         if !self.is_field_set(idx) {
             return Ok(None);
         }
+        // SAFETY: `self.raw` is valid and `idx` is a valid set field index.
         Ok(Some(unsafe {
             (self.api.ogr_f_get_field_as_integer)(self.raw.as_ptr(), idx)
         }))
@@ -1825,6 +1845,7 @@ impl<'ds> GdalFeature<'ds> {
         if !self.is_field_set(idx) {
             return Ok(None);
         }
+        // SAFETY: `self.raw` is valid and `idx` is a valid set field index.
         Ok(Some(unsafe {
             (self.api.ogr_f_get_field_as_integer64)(self.raw.as_ptr(), idx)
         }))
@@ -1835,6 +1856,7 @@ impl<'ds> GdalFeature<'ds> {
         if !self.is_field_set(idx) {
             return Ok(None);
         }
+        // SAFETY: `self.raw` is valid and `idx` is a valid set field index.
         Ok(Some(unsafe {
             (self.api.ogr_f_get_field_as_double)(self.raw.as_ptr(), idx)
         }))
@@ -1845,12 +1867,14 @@ impl<'ds> GdalFeature<'ds> {
         if !self.is_field_set(idx) {
             return Ok(None);
         }
+        // SAFETY: `self.raw` is valid and `idx` is a valid set field index; returned string is copied immediately.
         let ptr = unsafe { (self.api.ogr_f_get_field_as_string)(self.raw.as_ptr(), idx) };
         Ok(Some(cstr_lossy(ptr)))
     }
 
     fn field_index(&self, name: &str) -> Result<c_int, GdalNativeError> {
         let name_c = to_cstring("field_name", name)?;
+        // SAFETY: `self.raw` is valid and `name_c` is NUL-terminated.
         let idx = unsafe { (self.api.ogr_f_get_field_index)(self.raw.as_ptr(), name_c.as_ptr()) };
         if idx < 0 {
             return Err(GdalNativeError::InvalidInput(format!(
@@ -1861,6 +1885,7 @@ impl<'ds> GdalFeature<'ds> {
     }
 
     fn is_field_set(&self, idx: c_int) -> bool {
+        // SAFETY: `self.raw` is valid and `idx` came from `field_index`.
         unsafe { (self.api.ogr_f_is_field_set_and_not_null)(self.raw.as_ptr(), idx) != 0 }
     }
 }
@@ -1880,18 +1905,22 @@ unsafe fn read_geom_points_2d(api: &GdalApi, geom: *mut c_void) -> Vec<(f64, f64
     if n_pts > 0 {
         let mut pts = Vec::with_capacity(n_pts as usize);
         for i in 0..n_pts {
+            // SAFETY: `geom` is valid and `0 <= i < n_pts`.
             let x = unsafe { (api.ogr_g_get_x)(geom, i) };
+            // SAFETY: `geom` is valid and `0 <= i < n_pts`.
             let y = unsafe { (api.ogr_g_get_y)(geom, i) };
             pts.push((x, y));
         }
         return pts;
     }
+    // SAFETY: `geom` is a valid non-null `OGRGeometryH`.
     let n_sub = unsafe { (api.ogr_g_get_geometry_count)(geom) };
     let mut all = Vec::new();
     for i in 0..n_sub {
         // SAFETY: `OGR_G_GetGeometryRef` returns a borrowed child geometry.
         let sub = unsafe { (api.ogr_g_get_geometry_ref)(geom, i) };
         if !sub.is_null() {
+            // SAFETY: `sub` is a valid non-null borrowed child geometry of `geom`.
             all.extend(unsafe { read_geom_points_2d(api, sub) });
         }
     }
@@ -1899,22 +1928,29 @@ unsafe fn read_geom_points_2d(api: &GdalApi, geom: *mut c_void) -> Vec<(f64, f64
 }
 
 unsafe fn read_geom_points_3d(api: &GdalApi, geom: *mut c_void) -> Vec<DVec3> {
+    // SAFETY: Caller guarantees `geom` is a valid non-null `OGRGeometryH`.
     let n_pts = unsafe { (api.ogr_g_get_point_count)(geom) };
     if n_pts > 0 {
         let mut pts = Vec::with_capacity(n_pts as usize);
         for i in 0..n_pts {
+            // SAFETY: `geom` is valid and `0 <= i < n_pts`.
             let x = unsafe { (api.ogr_g_get_x)(geom, i) };
+            // SAFETY: `geom` is valid and `0 <= i < n_pts`.
             let y = unsafe { (api.ogr_g_get_y)(geom, i) };
+            // SAFETY: `geom` is valid and `0 <= i < n_pts`.
             let z = unsafe { (api.ogr_g_get_z)(geom, i) };
             pts.push(DVec3::new(x, y, z));
         }
         return pts;
     }
+    // SAFETY: `geom` is a valid non-null `OGRGeometryH`.
     let n_sub = unsafe { (api.ogr_g_get_geometry_count)(geom) };
     let mut all = Vec::new();
     for i in 0..n_sub {
+        // SAFETY: `OGR_G_GetGeometryRef` returns a borrowed child geometry of `geom`.
         let sub = unsafe { (api.ogr_g_get_geometry_ref)(geom, i) };
         if !sub.is_null() {
+            // SAFETY: `sub` is a valid non-null borrowed child geometry of `geom`.
             all.extend(unsafe { read_geom_points_3d(api, sub) });
         }
     }
@@ -1964,6 +2000,7 @@ fn export_geom_wkt(api: &'static GdalApi, geom: *mut c_void) -> Result<String, G
     let rc = unsafe { (api.ogr_g_export_to_wkt)(geom, &mut out_ptr) };
     if rc != OGRERR_NONE || out_ptr.is_null() {
         if !out_ptr.is_null() {
+            // SAFETY: `out_ptr` was allocated by GDAL's `OGR_G_ExportToWkt` and must be freed via `VSIFree`.
             unsafe { (api.vsi_free)(out_ptr.cast::<c_void>()) };
         }
         return Err(take_cpl_error(
@@ -1973,6 +2010,7 @@ fn export_geom_wkt(api: &'static GdalApi, geom: *mut c_void) -> Result<String, G
         ));
     }
     let s = cstr_lossy(out_ptr);
+    // SAFETY: `out_ptr` was allocated by GDAL's `OGR_G_ExportToWkt` and copied above.
     unsafe {
         (api.vsi_free)(out_ptr.cast::<c_void>());
     }

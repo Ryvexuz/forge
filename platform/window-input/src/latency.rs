@@ -31,13 +31,14 @@ impl Clock for FakeClock {
 #[cfg(windows)]
 mod qpc {
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
         fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
     }
 
     pub fn qpc_freq() -> i64 {
         let mut f = 0_i64;
+        // SAFETY: `&mut f` is a valid initialized `i64` out-pointer for `QueryPerformanceFrequency`.
         unsafe {
             QueryPerformanceFrequency(&mut f);
         }
@@ -46,6 +47,7 @@ mod qpc {
 
     pub fn qpc_now() -> i64 {
         let mut c = 0_i64;
+        // SAFETY: `&mut c` is a valid initialized `i64` out-pointer for `QueryPerformanceCounter`.
         unsafe {
             QueryPerformanceCounter(&mut c);
         }

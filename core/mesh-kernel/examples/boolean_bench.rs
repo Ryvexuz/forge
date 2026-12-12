@@ -1,5 +1,5 @@
 use mesh_kernel::boolean::{union, watertight_gate};
-use mesh_kernel::gen;
+use mesh_kernel::r#gen;
 use mesh_kernel::halfedge::{Mesh, MeshError};
 use mesh_kernel::vec3::Vec3;
 use std::process::ExitCode;
@@ -42,7 +42,7 @@ fn parse_options() -> Result<Options, &'static str> {
     })
 }
 
-fn convert(fixture: gen::Mesh, offset: [f64; 3]) -> Result<Mesh, MeshError> {
+fn convert(fixture: r#gen::Mesh, offset: [f64; 3]) -> Result<Mesh, MeshError> {
     Mesh::from_triangles(
         fixture
             .vertices
@@ -54,10 +54,10 @@ fn convert(fixture: gen::Mesh, offset: [f64; 3]) -> Result<Mesh, MeshError> {
 }
 
 fn run(options: Options) -> Result<(), String> {
-    let a = gen::closed_box_with_triangles(options.tris)
+    let a = r#gen::closed_box_with_triangles(options.tris)
         .map_err(|error| format!("generate {error}"))?;
     let a = convert(a, [0.0; 3]).map_err(|error| format!("mesh {error}"))?;
-    let b = gen::closed_box_with_triangles(options.tris)
+    let b = r#gen::closed_box_with_triangles(options.tris)
         .map_err(|error| format!("generate {error}"))?;
     let b = convert(b, [0.3, 0.2, 0.1]).map_err(|error| format!("mesh {error}"))?;
 

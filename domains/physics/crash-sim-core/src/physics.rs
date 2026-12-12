@@ -167,7 +167,7 @@ pub fn max_strain_unbroken(beams: &[Beam], pos: &[Vec3], broken: &[bool]) -> f64
         beams
             .iter()
             .zip(broken)
-            .filter(|(_, &br)| !br)
+            .filter(|(_, br)| !**br)
             .map(|(b, _)| b),
         pos,
     )

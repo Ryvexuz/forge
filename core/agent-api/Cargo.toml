@@ -1,7 +1,8 @@
 [package]
 name = "agent-api"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Public sandboxed agent automation session, deterministic replay/undo log, and text-brief level builder (Node 5.3)."
 
@@ -11,3 +12,6 @@ asset-db = { path = "../asset-db" }
 live-link = { path = "../live-link" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

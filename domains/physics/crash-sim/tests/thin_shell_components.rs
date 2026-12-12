@@ -59,8 +59,8 @@ fn component_a_elastic_cantilever_bending_and_elastic_wall_energy_balance() {
         let ke = sim.kinetic_energy_j();
         if ke < prev_ke {
             for nd in &mut sim.nodes {
-                nd.vel = nd.vel * 0.0;
-                nd.omega = nd.omega * 0.0;
+                nd.vel *= 0.0;
+                nd.omega *= 0.0;
             }
             prev_ke = 0.0;
         } else {

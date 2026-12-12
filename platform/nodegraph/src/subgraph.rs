@@ -101,16 +101,14 @@ fn asset_rule(graph: &Graph, path: &str) -> Result<(), SubgraphError> {
 fn unique_keys(graph: &Graph) -> Result<(), SubgraphError> {
     let mut seen = BTreeSet::new();
     for (_, node) in graph.nodes() {
-        if node.type_name.starts_with(ASSET_PREFIX) {
-            if let Some((_, Value::Int(key))) = node.params.first() {
-                if !seen.insert((node.type_name.clone(), *key)) {
+        if node.type_name.starts_with(ASSET_PREFIX)
+            && let Some((_, Value::Int(key))) = node.params.first()
+                && !seen.insert((node.type_name.clone(), *key)) {
                     return Err(SubgraphError::DuplicateInstanceKey {
                         type_name: node.type_name.clone(),
                         key: *key,
                     });
                 }
-            }
-        }
     }
     Ok(())
 }
@@ -142,11 +140,10 @@ fn references(text: &str) -> Vec<String> {
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     for name in node_types(text) {
-        if let Some(path) = name.strip_prefix(ASSET_PREFIX) {
-            if seen.insert(path.to_owned()) {
+        if let Some(path) = name.strip_prefix(ASSET_PREFIX)
+            && seen.insert(path.to_owned()) {
                 result.push(path.to_owned());
             }
-        }
     }
     result
 }

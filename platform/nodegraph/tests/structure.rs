@@ -40,6 +40,32 @@ fn read_manifest(source: &str) -> Result<Manifest, String> {
             .split_once('=')
             .ok_or_else(|| format!("expected assignment: {line}"))?;
         let key = key.trim();
+        if table == "package" && matches!(key, "edition.workspace" | "rust-version.workspace") {
+            if value.trim() != "true" {
+                return Err(format!("expected true for {key}"));
+            }
+            if manifest
+                .entries
+                .insert((table.clone(), key.to_owned()), "true".to_owned())
+                .is_some()
+            {
+                return Err(format!("duplicate key: {table}.{key}"));
+            }
+            continue;
+        }
+        if table == "lints" && key == "workspace" {
+            if value.trim() != "true" {
+                return Err("expected true for lints.workspace".into());
+            }
+            if manifest
+                .entries
+                .insert((table.clone(), key.to_owned()), "true".to_owned())
+                .is_some()
+            {
+                return Err(format!("duplicate key: {table}.{key}"));
+            }
+            continue;
+        }
         if !bare_key(key) {
             return Err(format!("unsupported key: {key}"));
         }
@@ -241,7 +267,7 @@ fn editor_source_names_no_kind() {
 #[test]
 fn cargo_toml_identifies_the_skeleton_package() {
     let manifest = read_manifest(&manifest_source()).expect("simple skeleton manifest");
-    for (key, expected) in [("name", "nodegraph"), ("edition", "2021")] {
+    for (key, expected) in [("name", "nodegraph"), ("edition.workspace", "true")] {
         assert_eq!(
             manifest
                 .entries

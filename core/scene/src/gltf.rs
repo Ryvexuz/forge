@@ -205,13 +205,12 @@ fn views(v: Option<&Value>, buffer_count: usize, bin: &[u8]) -> Result<Vec<View>
         let offset = optional_number(o("byteOffset"), &member(&p, "byteOffset"))?.unwrap_or(0);
         let length = number(o("byteLength"), &member(&p, "byteLength"))?;
         let stride = optional_number(o("byteStride"), &member(&p, "byteStride"))?;
-        if let Some(target) = optional_number(o("target"), &member(&p, "target"))? {
-            if !matches!(target, 34962 | 34963) {
+        if let Some(target) = optional_number(o("target"), &member(&p, "target"))?
+            && !matches!(target, 34962 | 34963) {
                 return Err(invalid(&member(&p, "target")));
             }
-        }
         if offset.checked_add(length).is_none_or(|end| end > bin.len()) {
-            return Err(GltfError::OutOfRange(p));
+            return Err(GltfError::OutOfRange(p.clone()));
         }
         result.push(View {
             offset,
@@ -298,14 +297,13 @@ fn data<'a>(
     if !start.is_multiple_of(component) {
         return Err(bad_accessor(i, "misaligned"));
     }
-    if let Some(stride) = v.stride {
-        if stride != size {
+    if let Some(stride) = v.stride
+        && stride != size {
             return Err(GltfError::Unsupported(format!(
                 "bufferViews[{}].byteStride={stride}",
                 a.view
             )));
         }
-    }
     let length = a.count.checked_mul(size).ok_or_else(range_error)?;
     if a.offset
         .checked_add(length)
@@ -346,7 +344,8 @@ fn meshes(
         if o("attributes").is_none() {
             return Err(invalid(&member(&p, "attributes.POSITION")));
         }
-        let attrs = object(o("attributes"), &member(&p, "attributes"), "POSITION")?;
+        let attr_path = member(&p, "attributes");
+        let attrs = object(o("attributes"), &attr_path, "POSITION")?;
         let pos = number(attrs("POSITION"), &member(&p, "attributes.POSITION"))?;
         let a = &accessors[index(pos, accessors.len(), "accessor")?];
         if a.kind != "VEC3" || a.component != 5126 {
@@ -1148,11 +1147,10 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
     for (i, v) in array(glb_field(&root, "textures"), "textures")?.iter().enumerate() {
         let p = format!("textures[{i}]");
         let src = glb_usize(glb_field(v, "source"), &member(&p, "source"))?;
-        if let Some(s) = src {
-            if s >= images.len() {
+        if let Some(s) = src
+            && s >= images.len() {
                 return Err(GltfError::BadIndex { kind: "image", index: s });
             }
-        }
         textures.push(src);
     }
 
@@ -1254,11 +1252,10 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
                 (0..positions.len() as u32).collect()
             };
             let material = glb_usize(glb_field(pv, "material"), &member(&pp, "material"))?;
-            if let Some(mat_idx) = material {
-                if mat_idx >= materials.len() {
+            if let Some(mat_idx) = material
+                && mat_idx >= materials.len() {
                     return Err(GltfError::BadIndex { kind: "material", index: mat_idx });
                 }
-            }
             primitives.push(GlbPrimitive {
                 positions,
                 normals,
@@ -1279,11 +1276,10 @@ pub fn import_glb(bytes: &[u8]) -> Result<GlbDocument, GltfError> {
     for (ni, nv) in raw_nodes.iter().enumerate() {
         let np = format!("nodes[{ni}]");
         let mesh = glb_usize(glb_field(nv, "mesh"), &member(&np, "mesh"))?;
-        if let Some(m) = mesh {
-            if m >= meshes_out.len() {
+        if let Some(m) = mesh
+            && m >= meshes_out.len() {
                 return Err(GltfError::BadIndex { kind: "mesh", index: m });
             }
-        }
         let skin = glb_usize(glb_field(nv, "skin"), &member(&np, "skin"))?;
         for child_val in array(glb_field(nv, "children"), &member(&np, "children"))? {
             let child = glb_usize(Some(child_val), &member(&np, "children"))?

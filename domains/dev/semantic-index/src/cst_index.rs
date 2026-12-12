@@ -302,17 +302,15 @@ fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
         }
 
         "call_expression" => {
-            if let Some(caller) = &ctx.enclosing_fn {
-                if let Some(func_node) = node.child_by_field_name("function") {
-                    if let Some(callee) = extract_rust_callee(func_node, ctx.src) {
+            if let Some(caller) = &ctx.enclosing_fn
+                && let Some(func_node) = node.child_by_field_name("function")
+                    && let Some(callee) = extract_rust_callee(func_node, ctx.src) {
                         ctx.idx
                             .call_edges
                             .entry(caller.clone())
                             .or_default()
                             .insert(callee);
                     }
-                }
-            }
         }
 
         "identifier" | "type_identifier" | "field_identifier" => {
@@ -400,8 +398,8 @@ fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
         }
 
         "assignment" => {
-            if let Some(left) = node.child_by_field_name("left") {
-                if left.kind() == "identifier" {
+            if let Some(left) = node.child_by_field_name("left")
+                && left.kind() == "identifier" {
                     let kind = if ctx.enclosing_fn.is_some() {
                         SymbolKind::Local
                     } else {
@@ -410,21 +408,18 @@ fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
                     let scope = ctx.current_scope();
                     ctx.record_def(left, kind, false, scope);
                 }
-            }
         }
 
         "call" => {
-            if let Some(caller) = &ctx.enclosing_fn {
-                if let Some(func_node) = node.child_by_field_name("function") {
-                    if let Some(callee) = extract_python_callee(func_node, ctx.src) {
+            if let Some(caller) = &ctx.enclosing_fn
+                && let Some(func_node) = node.child_by_field_name("function")
+                    && let Some(callee) = extract_python_callee(func_node, ctx.src) {
                         ctx.idx
                             .call_edges
                             .entry(caller.clone())
                             .or_default()
                             .insert(callee);
                     }
-                }
-            }
         }
 
         "identifier" => {
@@ -449,8 +444,8 @@ struct JsonCtx<'a> {
 }
 
 fn visit_json_node(node: Node<'_>, ctx: &mut JsonCtx<'_>) {
-    if node.kind() == "pair" {
-        if let Some(key_node) = node.child_by_field_name("key") {
+    if node.kind() == "pair"
+        && let Some(key_node) = node.child_by_field_name("key") {
             let inner = find_json_string_content(key_node).unwrap_or(key_node);
             let name = node_text(inner, ctx.src).to_string();
             let start = inner.start_byte();
@@ -485,7 +480,6 @@ fn visit_json_node(node: Node<'_>, ctx: &mut JsonCtx<'_>) {
             }
             return;
         }
-    }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {

@@ -676,6 +676,7 @@ impl PixarNativeUsdBackend {
         // SAFETY: Symbol signatures strictly match `core/scene/native/bsw_usd_c_abi.h` v1.
         let abi_version_fn: unsafe extern "C" fn() -> u32 =
             unsafe { lib.symbol_str("bsw_usd_abi_version") }?;
+        // SAFETY: `abi_version_fn` has no pointer parameters and returns the C-ABI version constant.
         let found_abi = unsafe { abi_version_fn() };
         if found_abi != BSW_USD_C_ABI_VERSION {
             return Err(UsdBackendError::AbiMismatch {
@@ -683,16 +684,20 @@ impl PixarNativeUsdBackend {
                 found: found_abi,
             });
         }
+        // SAFETY: Symbol signature matches `bsw_usd_c_abi.h` v1.
         let backend_info: unsafe extern "C" fn() -> BswUsdBackendInfoC =
             unsafe { lib.symbol_str("bsw_usd_backend_info") }?;
+        // SAFETY: Symbol signature matches `bsw_usd_c_abi.h` v1.
         let load_render_scene: unsafe extern "C" fn(
             *const c_char,
             *const BswUsdLoadOptionsC,
             *mut BswUsdRenderSceneC,
             *mut *mut c_char,
         ) -> i32 = unsafe { lib.symbol_str("bsw_usd_load_render_scene") }?;
+        // SAFETY: Symbol signature matches `bsw_usd_c_abi.h` v1.
         let free_render_scene: unsafe extern "C" fn(*mut BswUsdRenderSceneC) =
             unsafe { lib.symbol_str("bsw_usd_free_render_scene") }?;
+        // SAFETY: Symbol signature matches `bsw_usd_c_abi.h` v1.
         let free_string: unsafe extern "C" fn(*mut c_char) =
             unsafe { lib.symbol_str("bsw_usd_free_string") }?;
 
@@ -721,7 +726,9 @@ impl UsdBackend for PixarNativeUsdBackend {
             Ok(fns) => {
                 // SAFETY: `bsw_usd_backend_info` returns static POD pointers valid for library lifetime.
                 let info = unsafe { (fns.backend_info)() };
+                // SAFETY: `info.sdk_name` is a static NUL-terminated string or null.
                 let sdk_name = unsafe { cstr_opt(info.sdk_name) }.unwrap_or_else(|| "PixarNative".into());
+                // SAFETY: `info.sdk_version` is a static NUL-terminated string or null.
                 let sdk_ver = unsafe { cstr_opt(info.sdk_version) }.unwrap_or_default();
                 UsdBackendCapabilities {
                     kind: UsdBackendKind::PixarNative,
@@ -805,12 +812,16 @@ impl UsdBackend for PixarNativeUsdBackend {
             (fns.load_render_scene)(c_path.as_ptr(), &c_opts, &mut raw_scene, &mut raw_err)
         };
         if !raw_err.is_null() {
+            // SAFETY: `raw_err` is a NUL-terminated error string allocated by `bsw_usd_load_render_scene`.
             let msg = unsafe { CStr::from_ptr(raw_err) }.to_string_lossy().into_owned();
+            // SAFETY: `raw_err` must be freed via `fns.free_string`.
             unsafe { (fns.free_string)(raw_err) };
+            // SAFETY: `raw_scene` is freed via `fns.free_render_scene` after partial/failed load.
             unsafe { (fns.free_render_scene)(&mut raw_scene) };
             return Err(UsdBackendError::NativeFailure(msg));
         }
         if status != 0 {
+            // SAFETY: `raw_scene` is freed via `fns.free_render_scene` on non-zero status.
             unsafe { (fns.free_render_scene)(&mut raw_scene) };
             return Err(UsdBackendError::NativeFailure(format!(
                 "native bridge returned status {status}"
@@ -1046,20 +1057,18 @@ impl UsdBackendSelector {
         if let (Some(est), Some(thresh)) = (
             hints.estimated_prim_count,
             self.policy.native_prim_count_threshold,
-        ) {
-            if est >= thresh {
+        )
+            && est >= thresh {
                 triggers.push(format!("estimated prim count {est} >= threshold {thresh}"));
             }
-        }
         if let Some(byte_thresh) = self.policy.native_file_bytes_threshold {
             let file_bytes = hints.stage_file_bytes.or_else(|| {
                 path.and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
             });
-            if let Some(bytes) = file_bytes {
-                if bytes >= byte_thresh {
+            if let Some(bytes) = file_bytes
+                && bytes >= byte_thresh {
                     triggers.push(format!("stage size {bytes} bytes >= threshold {byte_thresh}"));
                 }
-            }
         }
 
         if triggers.is_empty() {
@@ -1502,11 +1511,13 @@ unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
     if ptr.is_null() {
         None
     } else {
+        // SAFETY: Caller guarantees non-null `ptr` points to a valid NUL-terminated C string.
         Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
     }
 }
 
 unsafe fn cstr_req(ptr: *const c_char) -> String {
+    // SAFETY: Caller upholds `cstr_opt` precondition on `ptr`.
     unsafe { cstr_opt(ptr) }.unwrap_or_default()
 }
 
@@ -1514,6 +1525,7 @@ unsafe fn slice_from<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     if ptr.is_null() || len == 0 {
         &[]
     } else {
+        // SAFETY: Caller guarantees `ptr` is valid and aligned for `len` initialized `T` items for `'a`.
         unsafe { core::slice::from_raw_parts(ptr, len) }
     }
 }
@@ -1539,6 +1551,7 @@ fn flat_to_mat4(m: &[f64; 16]) -> Mat4 {
 }
 
 fn mats_slice_to_rows(ptr: *const f64, count: usize) -> Vec<[[f64; 4]; 4]> {
+    // SAFETY: Caller passes matrix array pointer from `BswUsdRenderSceneC` valid for `count * 16` `f64` values.
     let raw = unsafe { slice_from(ptr, count * 16) };
     raw.as_chunks::<16>()
         .0
@@ -1560,12 +1573,14 @@ fn decode_interp(code: i32) -> Option<crate::openusd_bridge::UsdInterpolation> {
 }
 
 unsafe fn convert_tex_ref(r: &BswUsdTextureRefC) -> Option<UsdTextureRef> {
+    // SAFETY: Caller guarantees `r.asset_path` is null or a valid C string in the live scene buffer.
     let asset = unsafe { cstr_opt(r.asset_path) }?;
     if asset.is_empty() {
         return None;
     }
     Some(UsdTextureRef {
         asset_path: asset,
+        // SAFETY: Caller guarantees `r.resolved_path` is null or a valid C string in the live scene buffer.
         resolved_path: unsafe { cstr_opt(r.resolved_path) },
     })
 }
@@ -1573,6 +1588,7 @@ unsafe fn convert_tex_ref(r: &BswUsdTextureRefC) -> Option<UsdTextureRef> {
 unsafe fn convert_vec3_ch(ch: &BswUsdChannelVec3C) -> UsdChannel<[f32; 3]> {
     match ch.kind {
         1 => UsdChannel::Value(ch.value),
+        // SAFETY: Caller guarantees `ch.texture` C-string pointers are valid while the scene is alive.
         2 => match unsafe { convert_tex_ref(&ch.texture) } {
             Some(tex) => UsdChannel::Texture(tex),
             None => UsdChannel::Unset,
@@ -1584,6 +1600,7 @@ unsafe fn convert_vec3_ch(ch: &BswUsdChannelVec3C) -> UsdChannel<[f32; 3]> {
 unsafe fn convert_f32_ch(ch: &BswUsdChannelF32C) -> UsdChannel<f32> {
     match ch.kind {
         1 => UsdChannel::Value(ch.value),
+        // SAFETY: Caller guarantees `ch.texture` C-string pointers are valid while the scene is alive.
         2 => match unsafe { convert_tex_ref(&ch.texture) } {
             Some(tex) => UsdChannel::Texture(tex),
             None => UsdChannel::Unset,
@@ -1600,302 +1617,308 @@ unsafe fn convert_native_scene(raw: &BswUsdRenderSceneC) -> Result<UsdRenderScen
         });
     }
 
-    let comp_errs = unsafe {
-        slice_from(
+    // SAFETY: `raw` is kept alive by `SceneGuard`; all sub-pointers and counts originate from `bsw_usd_load_render_scene`.
+    unsafe {
+        let comp_errs = slice_from(
             raw.metrics.composition_errors,
             raw.metrics.composition_error_count,
         )
-    }
-    .iter()
-    .map(|&p| unsafe { cstr_req(p) })
-    .collect();
-
-    let metrics = UsdStageMetrics {
-        root_layer_id: unsafe { cstr_req(raw.metrics.root_layer_id) },
-        default_prim: unsafe { cstr_opt(raw.metrics.default_prim) },
-        up_axis: unsafe { cstr_opt(raw.metrics.up_axis) },
-        meters_per_unit: (raw.metrics.has_meters_per_unit != 0)
-            .then_some(raw.metrics.meters_per_unit),
-        start_time_code: (raw.metrics.has_time_range != 0).then_some(raw.metrics.start_time_code),
-        end_time_code: (raw.metrics.has_time_range != 0).then_some(raw.metrics.end_time_code),
-        time_codes_per_second: (raw.metrics.has_time_range != 0)
-            .then_some(raw.metrics.time_codes_per_second),
-        composition_errors: comp_errs,
-    };
-
-    let prims = unsafe { slice_from(raw.prims, raw.prim_count) }
         .iter()
-        .map(|p| UsdPrimInfo {
-            path: unsafe { cstr_req(p.path) },
-            name: unsafe { cstr_req(p.name) },
-            parent_path: unsafe { cstr_opt(p.parent_path) },
-            type_name: unsafe { cstr_req(p.type_name) },
-            is_instance: p.is_instance != 0,
-            is_instance_proxy: p.is_instance_proxy != 0,
-            visible: p.visible != 0,
-            local_transform_f64: flat_to_rows_f64(&p.local_transform),
-            world_transform_f64: flat_to_rows_f64(&p.world_transform),
-            world_transform: flat_to_mat4(&p.world_transform),
-        })
+        .map(|&p| cstr_req(p))
         .collect();
 
-    let meshes = unsafe { slice_from(raw.meshes, raw.mesh_count) }
-        .iter()
-        .map(|m| {
-            let pts = unsafe { slice_from(m.points, m.point_count * 3) }
+        let metrics = UsdStageMetrics {
+            root_layer_id: cstr_req(raw.metrics.root_layer_id),
+            default_prim: cstr_opt(raw.metrics.default_prim),
+            up_axis: cstr_opt(raw.metrics.up_axis),
+            meters_per_unit: (raw.metrics.has_meters_per_unit != 0)
+                .then_some(raw.metrics.meters_per_unit),
+            start_time_code: (raw.metrics.has_time_range != 0).then_some(raw.metrics.start_time_code),
+            end_time_code: (raw.metrics.has_time_range != 0).then_some(raw.metrics.end_time_code),
+            time_codes_per_second: (raw.metrics.has_time_range != 0)
+                .then_some(raw.metrics.time_codes_per_second),
+            composition_errors: comp_errs,
+        };
+
+        let prims = slice_from(raw.prims, raw.prim_count)
+            .iter()
+            .map(|p| UsdPrimInfo {
+                path: cstr_req(p.path),
+                name: cstr_req(p.name),
+                parent_path: cstr_opt(p.parent_path),
+                type_name: cstr_req(p.type_name),
+                is_instance: p.is_instance != 0,
+                is_instance_proxy: p.is_instance_proxy != 0,
+                visible: p.visible != 0,
+                local_transform_f64: flat_to_rows_f64(&p.local_transform),
+                world_transform_f64: flat_to_rows_f64(&p.world_transform),
+                world_transform: flat_to_mat4(&p.world_transform),
+            })
+            .collect();
+
+        let meshes = slice_from(raw.meshes, raw.mesh_count)
+            .iter()
+            .map(|m| {
+                let pts = slice_from(m.points, m.point_count * 3)
+                    .as_chunks::<3>()
+                    .0
+                    .to_vec();
+                let normals = slice_from(m.normals, m.normal_count * 3)
+                    .as_chunks::<3>()
+                    .0
+                    .to_vec();
+                let tri_normals = slice_from(
+                    m.triangle_corner_normals,
+                    m.triangle_corner_normal_count * 3,
+                )
                 .as_chunks::<3>()
                 .0
                 .to_vec();
-            let normals = unsafe { slice_from(m.normals, m.normal_count * 3) }
-                .as_chunks::<3>()
-                .0
-                .to_vec();
-            let tri_normals = unsafe {
-                slice_from(m.triangle_corner_normals, m.triangle_corner_normal_count * 3)
-            }
-            .as_chunks::<3>()
-            .0
-            .to_vec();
-            let st_uvs = unsafe { slice_from(m.st_uvs, m.st_uv_count * 2) }
-                .as_chunks::<2>()
-                .0
-                .to_vec();
-            let tri_uvs =
-                unsafe { slice_from(m.triangle_corner_uvs, m.triangle_corner_uv_count * 2) }
+                let st_uvs = slice_from(m.st_uvs, m.st_uv_count * 2)
+                    .as_chunks::<2>()
+                    .0
+                    .to_vec();
+                let tri_uvs = slice_from(m.triangle_corner_uvs, m.triangle_corner_uv_count * 2)
                     .as_chunks::<2>()
                     .0
                     .to_vec();
 
-            UsdMesh {
-                path: unsafe { cstr_req(m.path) },
-                world_transform: flat_to_mat4(&m.world_transform),
-                world_transform_f64: flat_to_rows_f64(&m.world_transform),
-                visible: m.visible != 0,
-                double_sided: m.double_sided != 0,
-                orientation: unsafe { cstr_opt(m.orientation) }
-                    .unwrap_or_else(|| "rightHanded".to_owned()),
-                points: pts,
-                face_vertex_counts: unsafe { slice_from(m.face_vertex_counts, m.face_count) }
+                UsdMesh {
+                    path: cstr_req(m.path),
+                    world_transform: flat_to_mat4(&m.world_transform),
+                    world_transform_f64: flat_to_rows_f64(&m.world_transform),
+                    visible: m.visible != 0,
+                    double_sided: m.double_sided != 0,
+                    orientation: cstr_opt(m.orientation)
+                        .unwrap_or_else(|| "rightHanded".to_owned()),
+                    points: pts,
+                    face_vertex_counts: slice_from(m.face_vertex_counts, m.face_count).to_vec(),
+                    face_vertex_indices: slice_from(m.face_vertex_indices, m.face_index_count)
+                        .to_vec(),
+                    triangle_indices: slice_from(m.triangle_indices, m.triangle_index_count)
+                        .to_vec(),
+                    triangle_corner_indices: slice_from(
+                        m.triangle_corner_indices,
+                        m.triangle_index_count,
+                    )
                     .to_vec(),
-                face_vertex_indices: unsafe { slice_from(m.face_vertex_indices, m.face_index_count) }
-                    .to_vec(),
-                triangle_indices: unsafe {
-                    slice_from(m.triangle_indices, m.triangle_index_count)
+                    normals_interpolation: decode_interp(m.normals_interp),
+                    normals,
+                    triangle_corner_normals: tri_normals,
+                    st_interpolation: decode_interp(m.st_interp),
+                    st_uvs,
+                    triangle_corner_uvs: tri_uvs,
+                    material_path: cstr_opt(m.material_path),
                 }
-                .to_vec(),
-                triangle_corner_indices: unsafe {
-                    slice_from(m.triangle_corner_indices, m.triangle_index_count)
-                }
-                .to_vec(),
-                normals_interpolation: decode_interp(m.normals_interp),
-                normals,
-                triangle_corner_normals: tri_normals,
-                st_interpolation: decode_interp(m.st_interp),
-                st_uvs,
-                triangle_corner_uvs: tri_uvs,
-                material_path: unsafe { cstr_opt(m.material_path) },
-            }
-        })
-        .collect();
-
-    let cameras = unsafe { slice_from(raw.cameras, raw.camera_count) }
-        .iter()
-        .map(|c| UsdCameraSpec {
-            path: unsafe { cstr_req(c.path) },
-            world_transform_f64: flat_to_rows_f64(&c.world_transform),
-            world_transform: flat_to_mat4(&c.world_transform),
-            visible: c.visible != 0,
-            projection: if c.projection == 1 {
-                UsdCameraProjection::Orthographic
-            } else {
-                UsdCameraProjection::Perspective
-            },
-            focal_length: c.focal_length,
-            horizontal_aperture: c.horizontal_aperture,
-            vertical_aperture: c.vertical_aperture,
-            horizontal_aperture_offset: c.horizontal_aperture_offset,
-            vertical_aperture_offset: c.vertical_aperture_offset,
-            f_stop: c.f_stop,
-            focus_distance: c.focus_distance,
-            near_clip: c.near_clip,
-            far_clip: c.far_clip,
-        })
-        .collect();
-
-    let lights = unsafe { slice_from(raw.lights, raw.light_count) }
-        .iter()
-        .map(|l| {
-            let tex = unsafe { convert_tex_ref(&l.texture_file) };
-            let kind = match l.kind {
-                0 => UsdLightKind::RectLight {
-                    width: l.width,
-                    height: l.height,
-                    texture_file: tex,
-                },
-                1 => UsdLightKind::DistantLight {
-                    angle_deg: l.angle_deg,
-                },
-                2 => UsdLightKind::DomeLight {
-                    texture_file: tex,
-                    texture_format: unsafe { cstr_opt(l.texture_format) },
-                },
-                _ => UsdLightKind::SphereLight {
-                    radius: l.radius,
-                    treat_as_point: l.treat_as_point != 0,
-                },
-            };
-            UsdLightSpec {
-                path: unsafe { cstr_req(l.path) },
-                world_transform_f64: flat_to_rows_f64(&l.world_transform),
-                world_transform: flat_to_mat4(&l.world_transform),
-                visible: l.visible != 0,
-                kind,
-                color: l.color,
-                intensity: l.intensity,
-                exposure: l.exposure,
-                enable_color_temperature: l.enable_color_temperature != 0,
-                color_temperature: l.color_temperature,
-                normalize: l.normalize != 0,
-            }
-        })
-        .collect();
-
-    let materials = unsafe { slice_from(raw.materials, raw.material_count) }
-        .iter()
-        .map(|m| {
-            let preview_surface = (m.has_preview_surface != 0).then(|| UsdPreviewSurfaceData {
-                shader_path: unsafe { cstr_req(m.preview_shader_path) },
-                diffuse_color: unsafe { convert_vec3_ch(&m.diffuse_color) },
-                emissive_color: unsafe { convert_vec3_ch(&m.emissive_color) },
-                specular_color: unsafe { convert_vec3_ch(&m.specular_color) },
-                metallic: unsafe { convert_f32_ch(&m.metallic) },
-                roughness: unsafe { convert_f32_ch(&m.roughness) },
-                clearcoat: unsafe { convert_f32_ch(&m.clearcoat) },
-                clearcoat_roughness: unsafe { convert_f32_ch(&m.clearcoat_roughness) },
-                opacity: unsafe { convert_f32_ch(&m.opacity) },
-                opacity_threshold: unsafe { convert_f32_ch(&m.opacity_threshold) },
-                ior: unsafe { convert_f32_ch(&m.ior) },
-                normal: unsafe { convert_vec3_ch(&m.normal) },
-                occlusion: unsafe { convert_f32_ch(&m.occlusion) },
-            });
-            let materialx = (m.has_materialx != 0).then(|| UsdMaterialXMetadata {
-                render_context: unsafe { cstr_req(m.mtlx_render_context) },
-                shader_path: unsafe { cstr_req(m.mtlx_shader_path) },
-                shader_id: unsafe { cstr_opt(m.mtlx_shader_id) },
-                node_def: unsafe { cstr_opt(m.mtlx_node_def) },
-                inputs: unsafe { slice_from(m.mtlx_inputs, m.mtlx_input_count) }
-                    .iter()
-                    .map(|kv| unsafe { (cstr_req(kv.key), cstr_req(kv.value)) })
-                    .collect(),
-                textures: unsafe { slice_from(m.mtlx_textures, m.mtlx_texture_count) }
-                    .iter()
-                    .filter_map(|t| unsafe { convert_tex_ref(t) })
-                    .collect(),
-            });
-            let texture_bindings =
-                collect_texture_bindings(preview_surface.as_ref(), materialx.as_ref());
-            UsdMaterialSpec {
-                path: unsafe { cstr_req(m.path) },
-                preview_surface,
-                texture_bindings,
-                materialx,
-            }
-        })
-        .collect();
-
-    let mut skeletons = Vec::with_capacity(raw.skeleton_count);
-    let mut skel_tracks = Vec::new();
-    for s in unsafe { slice_from(raw.skeletons, raw.skeleton_count) } {
-        let spath = unsafe { cstr_req(s.path) };
-        let joints: Vec<String> = unsafe { slice_from(s.joints, s.joint_count) }
-            .iter()
-            .map(|&p| unsafe { cstr_req(p) })
+            })
             .collect();
-        let parents = unsafe { slice_from(s.parent_indices, s.joint_count) }.to_vec();
-        skeletons.push(UsdSkeletonData {
-            path: spath.clone(),
-            joints: joints.clone(),
-            parent_indices: parents,
-            bind_transforms_f64: mats_slice_to_rows(s.bind_transforms, s.joint_count),
-            rest_local_transforms_f64: mats_slice_to_rows(s.rest_local_transforms, s.joint_count),
-            world_joint_transforms_f64: mats_slice_to_rows(s.world_joint_transforms, s.joint_count),
-        });
-        if s.time_sample_count > 0 {
-            let blend_order: Vec<String> =
-                unsafe { slice_from(s.blend_shape_order, s.blend_shape_count) }
-                    .iter()
-                    .map(|&p| unsafe { cstr_req(p) })
-                    .collect();
-            let time_samples = unsafe { slice_from(s.time_samples, s.time_sample_count) }
+
+        let cameras = slice_from(raw.cameras, raw.camera_count)
+            .iter()
+            .map(|c| UsdCameraSpec {
+                path: cstr_req(c.path),
+                world_transform_f64: flat_to_rows_f64(&c.world_transform),
+                world_transform: flat_to_mat4(&c.world_transform),
+                visible: c.visible != 0,
+                projection: if c.projection == 1 {
+                    UsdCameraProjection::Orthographic
+                } else {
+                    UsdCameraProjection::Perspective
+                },
+                focal_length: c.focal_length,
+                horizontal_aperture: c.horizontal_aperture,
+                vertical_aperture: c.vertical_aperture,
+                horizontal_aperture_offset: c.horizontal_aperture_offset,
+                vertical_aperture_offset: c.vertical_aperture_offset,
+                f_stop: c.f_stop,
+                focus_distance: c.focus_distance,
+                near_clip: c.near_clip,
+                far_clip: c.far_clip,
+            })
+            .collect();
+
+        let lights = slice_from(raw.lights, raw.light_count)
+            .iter()
+            .map(|l| {
+                let tex = convert_tex_ref(&l.texture_file);
+                let kind = match l.kind {
+                    0 => UsdLightKind::RectLight {
+                        width: l.width,
+                        height: l.height,
+                        texture_file: tex,
+                    },
+                    1 => UsdLightKind::DistantLight {
+                        angle_deg: l.angle_deg,
+                    },
+                    2 => UsdLightKind::DomeLight {
+                        texture_file: tex,
+                        texture_format: cstr_opt(l.texture_format),
+                    },
+                    _ => UsdLightKind::SphereLight {
+                        radius: l.radius,
+                        treat_as_point: l.treat_as_point != 0,
+                    },
+                };
+                UsdLightSpec {
+                    path: cstr_req(l.path),
+                    world_transform_f64: flat_to_rows_f64(&l.world_transform),
+                    world_transform: flat_to_mat4(&l.world_transform),
+                    visible: l.visible != 0,
+                    kind,
+                    color: l.color,
+                    intensity: l.intensity,
+                    exposure: l.exposure,
+                    enable_color_temperature: l.enable_color_temperature != 0,
+                    color_temperature: l.color_temperature,
+                    normalize: l.normalize != 0,
+                }
+            })
+            .collect();
+
+        let materials = slice_from(raw.materials, raw.material_count)
+            .iter()
+            .map(|m| {
+                let preview_surface = (m.has_preview_surface != 0).then(|| UsdPreviewSurfaceData {
+                    shader_path: cstr_req(m.preview_shader_path),
+                    diffuse_color: convert_vec3_ch(&m.diffuse_color),
+                    emissive_color: convert_vec3_ch(&m.emissive_color),
+                    specular_color: convert_vec3_ch(&m.specular_color),
+                    metallic: convert_f32_ch(&m.metallic),
+                    roughness: convert_f32_ch(&m.roughness),
+                    clearcoat: convert_f32_ch(&m.clearcoat),
+                    clearcoat_roughness: convert_f32_ch(&m.clearcoat_roughness),
+                    opacity: convert_f32_ch(&m.opacity),
+                    opacity_threshold: convert_f32_ch(&m.opacity_threshold),
+                    ior: convert_f32_ch(&m.ior),
+                    normal: convert_vec3_ch(&m.normal),
+                    occlusion: convert_f32_ch(&m.occlusion),
+                });
+                let materialx = (m.has_materialx != 0).then(|| UsdMaterialXMetadata {
+                    render_context: cstr_req(m.mtlx_render_context),
+                    shader_path: cstr_req(m.mtlx_shader_path),
+                    shader_id: cstr_opt(m.mtlx_shader_id),
+                    node_def: cstr_opt(m.mtlx_node_def),
+                    inputs: slice_from(m.mtlx_inputs, m.mtlx_input_count)
+                        .iter()
+                        .map(|kv| (cstr_req(kv.key), cstr_req(kv.value)))
+                        .collect(),
+                    textures: slice_from(m.mtlx_textures, m.mtlx_texture_count)
+                        .iter()
+                        .filter_map(|t| convert_tex_ref(t))
+                        .collect(),
+                });
+                let texture_bindings =
+                    collect_texture_bindings(preview_surface.as_ref(), materialx.as_ref());
+                UsdMaterialSpec {
+                    path: cstr_req(m.path),
+                    preview_surface,
+                    texture_bindings,
+                    materialx,
+                }
+            })
+            .collect();
+
+        let mut skeletons = Vec::with_capacity(raw.skeleton_count);
+        let mut skel_tracks = Vec::new();
+        for s in slice_from(raw.skeletons, raw.skeleton_count) {
+            let spath = cstr_req(s.path);
+            let joints: Vec<String> = slice_from(s.joints, s.joint_count)
                 .iter()
-                .map(|ts| UsdSkelTimeSample {
-                    time_code: ts.time_code,
-                    local_joint_transforms_f64: mats_slice_to_rows(
-                        ts.local_joint_transforms,
-                        ts.joint_matrix_count,
-                    ),
-                    skel_joint_transforms_f64: mats_slice_to_rows(
-                        ts.skel_joint_transforms,
-                        ts.joint_matrix_count,
-                    ),
-                    world_joint_transforms_f64: mats_slice_to_rows(
-                        ts.world_joint_transforms,
-                        ts.joint_matrix_count,
-                    ),
-                    skinning_transforms_f64: mats_slice_to_rows(
-                        ts.skinning_transforms,
-                        ts.joint_matrix_count,
-                    ),
-                    blend_shape_weights: unsafe {
-                        slice_from(ts.blend_shape_weights, ts.blend_shape_weight_count)
-                    }
-                    .to_vec(),
-                })
+                .map(|&p| cstr_req(p))
                 .collect();
-            skel_tracks.push(UsdSkelAnimationTrack {
-                skeleton_path: spath,
-                joint_order: joints,
-                blend_shape_order: blend_order,
-                time_samples,
+            let parents = slice_from(s.parent_indices, s.joint_count).to_vec();
+            skeletons.push(UsdSkeletonData {
+                path: spath.clone(),
+                joints: joints.clone(),
+                parent_indices: parents,
+                bind_transforms_f64: mats_slice_to_rows(s.bind_transforms, s.joint_count),
+                rest_local_transforms_f64: mats_slice_to_rows(
+                    s.rest_local_transforms,
+                    s.joint_count,
+                ),
+                world_joint_transforms_f64: mats_slice_to_rows(
+                    s.world_joint_transforms,
+                    s.joint_count,
+                ),
             });
-        }
-    }
-
-    let skinned_bindings = unsafe { slice_from(raw.skinned_bindings, raw.skinned_binding_count) }
-        .iter()
-        .map(|b| UsdSkinnedMeshBinding {
-            mesh_path: unsafe { cstr_req(b.mesh_path) },
-            skeleton_path: unsafe { cstr_opt(b.skeleton_path) },
-            is_rigidly_deformed: b.is_rigidly_deformed != 0,
-            influences_per_component: b.influences_per_component,
-            joint_indices: unsafe { slice_from(b.joint_indices, b.joint_index_count) }.to_vec(),
-            joint_weights: unsafe { slice_from(b.joint_weights, b.joint_weight_count) }.to_vec(),
-            geom_bind_transform_f64: flat_to_rows_f64(&b.geom_bind_transform),
-            skinning_method: unsafe { cstr_opt(b.skinning_method) }
-                .unwrap_or_else(|| "classicLinear".to_owned()),
-            joint_order: (b.joint_order_count > 0).then(|| {
-                unsafe { slice_from(b.joint_order, b.joint_order_count) }
+            if s.time_sample_count > 0 {
+                let blend_order: Vec<String> =
+                    slice_from(s.blend_shape_order, s.blend_shape_count)
+                        .iter()
+                        .map(|&p| cstr_req(p))
+                        .collect();
+                let time_samples = slice_from(s.time_samples, s.time_sample_count)
                     .iter()
-                    .map(|&p| unsafe { cstr_req(p) })
-                    .collect()
-            }),
-            blend_shapes: unsafe { slice_from(b.blend_shapes, b.blend_shape_count) }
-                .iter()
-                .map(|&p| unsafe { cstr_req(p) })
-                .collect(),
-        })
-        .collect();
+                    .map(|ts| UsdSkelTimeSample {
+                        time_code: ts.time_code,
+                        local_joint_transforms_f64: mats_slice_to_rows(
+                            ts.local_joint_transforms,
+                            ts.joint_matrix_count,
+                        ),
+                        skel_joint_transforms_f64: mats_slice_to_rows(
+                            ts.skel_joint_transforms,
+                            ts.joint_matrix_count,
+                        ),
+                        world_joint_transforms_f64: mats_slice_to_rows(
+                            ts.world_joint_transforms,
+                            ts.joint_matrix_count,
+                        ),
+                        skinning_transforms_f64: mats_slice_to_rows(
+                            ts.skinning_transforms,
+                            ts.joint_matrix_count,
+                        ),
+                        blend_shape_weights: slice_from(
+                            ts.blend_shape_weights,
+                            ts.blend_shape_weight_count,
+                        )
+                        .to_vec(),
+                    })
+                    .collect();
+                skel_tracks.push(UsdSkelAnimationTrack {
+                    skeleton_path: spath,
+                    joint_order: joints,
+                    blend_shape_order: blend_order,
+                    time_samples,
+                });
+            }
+        }
 
-    Ok(UsdRenderScene {
-        backend: UsdBackendKind::PixarNative,
-        metrics,
-        prims,
-        meshes,
-        cameras,
-        lights,
-        materials,
-        skeletons,
-        skel_tracks,
-        skinned_bindings,
-    })
+        let skinned_bindings = slice_from(raw.skinned_bindings, raw.skinned_binding_count)
+            .iter()
+            .map(|b| UsdSkinnedMeshBinding {
+                mesh_path: cstr_req(b.mesh_path),
+                skeleton_path: cstr_opt(b.skeleton_path),
+                is_rigidly_deformed: b.is_rigidly_deformed != 0,
+                influences_per_component: b.influences_per_component,
+                joint_indices: slice_from(b.joint_indices, b.joint_index_count).to_vec(),
+                joint_weights: slice_from(b.joint_weights, b.joint_weight_count).to_vec(),
+                geom_bind_transform_f64: flat_to_rows_f64(&b.geom_bind_transform),
+                skinning_method: cstr_opt(b.skinning_method)
+                    .unwrap_or_else(|| "classicLinear".to_owned()),
+                joint_order: (b.joint_order_count > 0).then(|| {
+                    slice_from(b.joint_order, b.joint_order_count)
+                        .iter()
+                        .map(|&p| cstr_req(p))
+                        .collect()
+                }),
+                blend_shapes: slice_from(b.blend_shapes, b.blend_shape_count)
+                    .iter()
+                    .map(|&p| cstr_req(p))
+                    .collect(),
+            })
+            .collect();
+
+        Ok(UsdRenderScene {
+            backend: UsdBackendKind::PixarNative,
+            metrics,
+            prims,
+            meshes,
+            cameras,
+            lights,
+            materials,
+            skeletons,
+            skel_tracks,
+            skinned_bindings,
+        })
+    }
 }

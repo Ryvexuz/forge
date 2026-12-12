@@ -290,6 +290,7 @@ fn process_rss_mib() -> (f64, f64) {
         cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
         ..Default::default()
     };
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `counters` is initialized with `cb`.
     unsafe {
         K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb);
     }

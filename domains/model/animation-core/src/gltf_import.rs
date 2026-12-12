@@ -156,11 +156,10 @@ pub fn import_rigged_gltf(gltf_text: &str, external_bin: &[u8]) -> Result<Import
     let obj = root.as_obj()?;
 
     for key in ["extensionsRequired", "extensionsUsed"] {
-        if let Some(ext_val) = obj.get(key) {
-            if let Some(ext) = ext_val.as_arr()?.first() {
+        if let Some(ext_val) = obj.get(key)
+            && let Some(ext) = ext_val.as_arr()?.first() {
                 return Err(AnimError::UnsupportedExtension(ext.as_gltf_str()?.to_owned()));
             }
-        }
     }
 
     let mut buffers = Vec::new();

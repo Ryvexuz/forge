@@ -101,6 +101,7 @@ fn bench_explicit_cube(reps: usize, steps: usize, mode: BeamExecMode, threads: u
     (times, last_pos)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_explicit_lattice(
     reps: usize,
     steps: usize,

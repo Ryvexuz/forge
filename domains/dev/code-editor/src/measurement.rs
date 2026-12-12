@@ -149,7 +149,7 @@ pub fn current_peak_memory_bytes() -> Result<u64, EditorError> {
     const _: () = assert!(std::mem::size_of::<ProcessMemoryCounters>() == 72);
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn K32GetProcessMemoryInfo(
             process: *mut c_void,
@@ -167,6 +167,7 @@ pub fn current_peak_memory_bytes() -> Result<u64, EditorError> {
     // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `counters` is validly sized.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) };
     if ok == 0 {
+        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
         let err = unsafe { GetLastError() };
         return Err(EditorError::IoError(format!(
             "K32GetProcessMemoryInfo failed (GetLastError={err})"

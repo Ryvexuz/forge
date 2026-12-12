@@ -94,6 +94,7 @@ fn process_memory_mb() -> MemCountersMb {
     }
 
     let mut pmc = std::mem::MaybeUninit::<ProcessMemoryCounters>::zeroed();
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and `pmc` is sized to `cb` for `K32GetProcessMemoryInfo`.
     unsafe {
         let ptr = pmc.as_mut_ptr();
         (*ptr).cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;

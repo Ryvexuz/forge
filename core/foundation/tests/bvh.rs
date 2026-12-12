@@ -28,10 +28,11 @@ fn bvh_closest_and_any_hit_match_brute_force() {
 
         let mut brute_best: Option<(usize, f32)> = None;
         for (idx, tri) in tris.iter().enumerate() {
-            if let Some((t, _, _)) = ray_triangle(ray, *tri) {
-                if t <= t_max && brute_best.is_none_or(|(_, bt)| t < bt) {
-                    brute_best = Some((idx, t));
-                }
+            if let Some((t, _, _)) = ray_triangle(ray, *tri)
+                && t <= t_max
+                && brute_best.is_none_or(|(_, bt)| t < bt)
+            {
+                brute_best = Some((idx, t));
             }
         }
 
@@ -101,10 +102,11 @@ fn dbvh_closest_any_hit_and_query_aabb_match_brute_force() {
         let ray = DRay::new(origin, dir);
         let mut brute_best: Option<(usize, f64)> = None;
         for (idx, tri) in tris.iter().enumerate() {
-            if let Some((t, _, _)) = dray_triangle(ray, *tri) {
-                if t <= 100.0 && brute_best.is_none_or(|(_, bt)| t < bt) {
-                    brute_best = Some((idx, t));
-                }
+            if let Some((t, _, _)) = dray_triangle(ray, *tri)
+                && t <= 100.0
+                && brute_best.is_none_or(|(_, bt)| t < bt)
+            {
+                brute_best = Some((idx, t));
             }
         }
         let got = dbvh.closest_hit(ray, 100.0);

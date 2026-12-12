@@ -141,11 +141,10 @@ impl World {
 
     pub fn add_joint(&mut self, kind: JointKind) -> Result<JointId, PhysicsError> {
         let jid = self.joints.add_joint(kind, &self.arena, &self.settings)?;
-        if let Some(rapier) = &mut self.rapier {
-            if let Some(joint) = self.joints.iter().find(|j| j.id == jid) {
+        if let Some(rapier) = &mut self.rapier
+            && let Some(joint) = self.joints.iter().find(|j| j.id == jid) {
                 rapier.add_joint(joint)?;
             }
-        }
         Ok(jid)
     }
 

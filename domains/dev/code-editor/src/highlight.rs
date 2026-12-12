@@ -320,14 +320,13 @@ impl Highlighter {
             {
                 l_idx += 1;
             }
-            if let Some(prev) = groups.last_mut() {
-                if f_idx <= prev.last_idx + 1 {
+            if let Some(prev) = groups.last_mut()
+                && f_idx <= prev.last_idx + 1 {
                     prev.last_idx = prev.last_idx.max(l_idx);
                     prev.old_len += old_len;
                     prev.new_len += new_len;
                     continue;
                 }
-            }
             groups.push(Group {
                 first_idx: f_idx,
                 last_idx: l_idx,
@@ -485,17 +484,15 @@ impl Highlighter {
                     end: span.end.min(end),
                     kind: span.kind,
                 };
-                if idx == 0 && prev_exit_non_normal {
-                    if let Some(last) = spans.last_mut() {
-                        if last.end == clipped.start
+                if idx == 0 && prev_exit_non_normal
+                    && let Some(last) = spans.last_mut()
+                        && last.end == clipped.start
                             && last.kind == clipped.kind
                             && matches!(last.kind, CaptureKind::Comment | CaptureKind::String)
                         {
                             last.end = clipped.end;
                             continue;
                         }
-                    }
-                }
                 spans.push(clipped);
             }
             prev_exit_non_normal =
@@ -578,11 +575,10 @@ fn lex_chunk_choose_split_with(
         &mut dummy,
         &mut best_split,
     );
-    if let Some((split_at, exit)) = best_split {
-        if split_at > 0 && slice.is_char_boundary(split_at) {
+    if let Some((split_at, exit)) = best_split
+        && split_at > 0 && slice.is_char_boundary(split_at) {
             return (split_at, exit);
         }
-    }
     let exit = lex_str(slice, entry_state, 0, &mut dummy);
     (slice.len(), exit)
 }
@@ -1053,8 +1049,8 @@ fn lex_str_with_split(
                     continue;
                 }
 
-                if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
-                    if let Some(end) = try_scan_char_literal(bytes, i + 1) {
+                if bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\''
+                    && let Some(end) = try_scan_char_literal(bytes, i + 1) {
                         out.push(HighlightSpan {
                             start: i,
                             end,
@@ -1068,7 +1064,6 @@ fn lex_str_with_split(
                         }
                         continue;
                     }
-                }
 
                 // Normal string "..."
                 if bytes[i] == b'"' {

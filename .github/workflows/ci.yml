@@ -217,7 +217,7 @@ jobs:
           @'
           import collections, json, subprocess, sys
 
-          # Legacy warning ceilings per crate (SPEC.md §4.8 ratchet).
+          # Legacy warning ceilings per crate (SPEC.md §4.8 ratchet, tightened in M6c from 127 -> 84).
           # Any crate NOT listed here is enforced at 0 warnings (-D warnings semantics).
           # As crates are cleaned in Stage 7, reduce or remove their entries here.
           BASELINE_CAPS = {
@@ -226,20 +226,19 @@ jobs:
               "asset-db": 4,
               "character-assets": 2,
               "compositor": 1,
-              "crash-sim": 14,
-              "desktop-studio": 17,
+              "desktop-studio": 4,
               "destruction": 9,
               "fem": 1,
-              "gpu": 4,
+              "gpu": 2,
               "mediaio": 1,
               "nodegraph": 5,
-              "numerics": 24,
-              "path-tracer": 22,
+              "numerics": 20,
+              "path-tracer": 20,
               "raster": 2,
-              "rigid-body": 2,
+              "rigid-body": 1,
               "scene": 1,
-              "semantic-index": 7,
-              "soft-body": 6,
+              "semantic-index": 1,
+              "soft-body": 5,
           }
 
           proc = subprocess.Popen(

@@ -109,8 +109,11 @@ impl ThreadPool {
             let d = done.clone();
             self.spawn_raw(move || {
                 let _done_guard = DoneGuard { done: d, chunks };
+                // SAFETY: `parallel_for` waits on `done` until all worker closures exit before returning, keeping `f`, `next`, and `first_panic` alive.
                 let f = unsafe { &*(f_ptr as *const F) };
+                // SAFETY: `next` outlives all worker closures because `parallel_for` joins via `done` before returning.
                 let next = unsafe { &*(next_ptr as *const AtomicUsize) };
+                // SAFETY: `first_panic` outlives all worker closures because `parallel_for` joins via `done` before returning.
                 let first_panic = unsafe { &*(panic_ptr as *const AtomicUsize) };
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);

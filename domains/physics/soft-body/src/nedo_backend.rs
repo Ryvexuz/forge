@@ -132,9 +132,7 @@ impl NedoSoftBodyProblem {
             }
         }
         if pin_top_row {
-            for i in 0..nx {
-                inv_mass[i] = 0.0;
-            }
+            inv_mass[..nx].fill(0.0);
         }
 
         let mut tris = Vec::with_capacity((nx - 1) * (ny - 1) * 2);
@@ -245,9 +243,9 @@ impl NedoSoftBodyProblem {
             for it in 0..nt {
                 let ang = std::f32::consts::TAU * (it as f32 / nt as f32);
                 rest_pos.push([radius * ang.cos(), y, radius * ang.sin()]);
-                if jz == 0 {
-                    inv_mass[it] = 0.0;
-                }
+            }
+            if jz == 0 {
+                inv_mass[..nt].fill(0.0);
             }
         }
         let mut tris = Vec::with_capacity(nt * (nz - 1) * 2);

@@ -179,7 +179,7 @@ extern "C" fn plugin_shutdown(ctx: *mut c_void) {
 
 /// # Safety
 /// `host` and `out` must be valid pointers per `include/broadsword_plugin.h`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn bs_plugin_entry(host: *const BsHostV1, out: *mut BsPluginV1) -> i32 {
     if host.is_null() || out.is_null() {
         return -1;

@@ -746,20 +746,16 @@ fn extract_bundle(
                 let mat_path = MaterialBindingAPI::from_prim_unchecked(prim)
                     .resolve_binding(shade::tokens::ALL_PURPOSE, true, &mut binding_cache)?
                     .map(|resolved| resolved.material_path().as_str().to_owned());
-                if let Some(mp) = &mat_path {
-                    if seen_materials.insert(mp.clone()) {
-                        if let Ok(mat_sdf) = sdf::path(mp.as_str()) {
-                            if let Some(mat) = extract_material(stage, &mat_sdf)? {
-                                if extract_render_extras {
-                                    if let Some(mtlx) = extract_materialx_metadata(stage, &mat_sdf, time)? {
+                if let Some(mp) = &mat_path
+                    && seen_materials.insert(mp.clone())
+                        && let Ok(mat_sdf) = sdf::path(mp.as_str())
+                            && let Some(mat) = extract_material(stage, &mat_sdf)? {
+                                if extract_render_extras
+                                    && let Some(mtlx) = extract_materialx_metadata(stage, &mat_sdf, time)? {
                                         materialx_by_path.insert(mp.clone(), mtlx);
                                     }
-                                }
                                 materials.push(mat);
                             }
-                        }
-                    }
-                }
                 meshes.push(extract_mesh(
                     &usd_mesh,
                     time,
@@ -770,16 +766,14 @@ fn extract_bundle(
                 )?);
             }
             "Material" => {
-                if seen_materials.insert(path_owned.clone()) {
-                    if let Some(mat_data) = extract_material(stage, &path)? {
-                        if extract_render_extras {
-                            if let Some(mtlx) = extract_materialx_metadata(stage, &path, time)? {
+                if seen_materials.insert(path_owned.clone())
+                    && let Some(mat_data) = extract_material(stage, &path)? {
+                        if extract_render_extras
+                            && let Some(mtlx) = extract_materialx_metadata(stage, &path, time)? {
                                 materialx_by_path.insert(path_owned, mtlx);
                             }
-                        }
                         materials.push(mat_data);
                     }
-                }
             }
             "Camera" => {
                 if extract_render_extras {
@@ -788,11 +782,10 @@ fn extract_bundle(
                 }
             }
             "RectLight" | "DistantLight" | "DomeLight" | "DomeLight_1" | "SphereLight" => {
-                if extract_render_extras {
-                    if let Some(light) = extract_light(stage, &path, time, world_raw, visible)? {
+                if extract_render_extras
+                    && let Some(light) = extract_light(stage, &path, time, world_raw, visible)? {
                         lights.push(light);
                     }
-                }
             }
             "SkelRoot" => {
                 skel_roots.push(skel::Root::from_prim_unchecked(prim));
@@ -805,22 +798,18 @@ fn extract_bundle(
                     let mat_path = MaterialBindingAPI::from_prim_unchecked(prim.clone())
                         .resolve_binding(shade::tokens::ALL_PURPOSE, true, &mut binding_cache)?
                         .map(|resolved| resolved.material_path().as_str().to_owned());
-                    if let Some(mp) = &mat_path {
-                        if seen_materials.insert(mp.clone()) {
-                            if let Ok(mat_sdf) = sdf::path(mp.as_str()) {
-                                if let Some(mat) = extract_material(stage, &mat_sdf)? {
-                                    if extract_render_extras {
-                                        if let Some(mtlx) =
+                    if let Some(mp) = &mat_path
+                        && seen_materials.insert(mp.clone())
+                            && let Ok(mat_sdf) = sdf::path(mp.as_str())
+                                && let Some(mat) = extract_material(stage, &mat_sdf)? {
+                                    if extract_render_extras
+                                        && let Some(mtlx) =
                                             extract_materialx_metadata(stage, &mat_sdf, time)?
                                         {
                                             materialx_by_path.insert(mp.clone(), mtlx);
                                         }
-                                    }
                                     materials.push(mat);
                                 }
-                            }
-                        }
-                    }
                     meshes.push(extract_mesh(
                         &usd_mesh,
                         time,
@@ -830,20 +819,17 @@ fn extract_bundle(
                         &mut tri_scratch,
                     )?);
                 }
-                if let Some(mat) = shade::Material::from_prim(prim.clone())? {
-                    if seen_materials.insert(path_owned.clone()) {
-                        if let Some(mat_data) = extract_material(stage, mat.path())? {
-                            if extract_render_extras {
-                                if let Some(mtlx) =
+                if let Some(mat) = shade::Material::from_prim(prim.clone())?
+                    && seen_materials.insert(path_owned.clone())
+                        && let Some(mat_data) = extract_material(stage, mat.path())? {
+                            if extract_render_extras
+                                && let Some(mtlx) =
                                     extract_materialx_metadata(stage, mat.path(), time)?
                                 {
                                     materialx_by_path.insert(path_owned, mtlx);
                                 }
-                            }
                             materials.push(mat_data);
                         }
-                    }
-                }
                 if extract_render_extras {
                     if let Some(cam) = geom::Camera::from_prim(prim.clone())? {
                         cameras.push(extract_camera(&cam, time, world_raw, visible)?);
@@ -1443,26 +1429,24 @@ fn extract_materialx_metadata(
     for input in shader.inputs()? {
         let name = input.base_name().to_owned();
         let val = input.get_at::<vt::Value>(time)?;
-        if let Some(vt::Value::AssetPath(ap)) = &val {
-            if !ap.is_empty() {
+        if let Some(vt::Value::AssetPath(ap)) = &val
+            && !ap.is_empty() {
                 textures.push(UsdTextureRef {
                     asset_path: ap.asset_path().to_owned(),
                     resolved_path: ap.resolved_path().map(str::to_owned),
                 });
             }
-        }
         let produced = ctx.value_producing_attributes(input.clone(), shade::ProducerFilter::ShaderOutputsOnly)?;
         if let Some(src_attr) = produced.first() {
             if let Some(src_shader) = shade::Shader::get(stage, src_attr.path().prim_path())? {
                 for src_in in src_shader.inputs()? {
-                    if let Some(vt::Value::AssetPath(ap)) = src_in.get_at::<vt::Value>(time)? {
-                        if !ap.is_empty() {
+                    if let Some(vt::Value::AssetPath(ap)) = src_in.get_at::<vt::Value>(time)?
+                        && !ap.is_empty() {
                             textures.push(UsdTextureRef {
                                 asset_path: ap.asset_path().to_owned(),
                                 resolved_path: ap.resolved_path().map(str::to_owned),
                             });
                         }
-                    }
                 }
             }
             inputs.push((name, format!("connect:{}", src_attr.path())));
@@ -1528,8 +1512,8 @@ fn extract_skel_data(
         for binding in cache.skel_bindings(root, predicate)? {
             let skel_prim = binding.skeleton();
             let skel_path = skel_prim.path().as_str().to_owned();
-            if seen_skels.insert(skel_path.clone()) {
-                if let Some((data, track)) =
+            if seen_skels.insert(skel_path.clone())
+                && let Some((data, track)) =
                     inspect_skeleton(&mut cache, skel_prim, xform_cache, extract_time_samples)?
                 {
                     skeletons.push(data);
@@ -1537,7 +1521,6 @@ fn extract_skel_data(
                         skel_tracks.push(t);
                     }
                 }
-            }
             for query in binding.skinning_targets() {
                 skinned_bindings.push(extract_skinning_binding(
                     query,
@@ -1550,8 +1533,8 @@ fn extract_skel_data(
 
     for skel_prim in standalone_skels {
         let skel_path = skel_prim.path().as_str().to_owned();
-        if seen_skels.insert(skel_path) {
-            if let Some((data, track)) =
+        if seen_skels.insert(skel_path)
+            && let Some((data, track)) =
                 inspect_skeleton(&mut cache, skel_prim, xform_cache, extract_time_samples)?
             {
                 skeletons.push(data);
@@ -1559,7 +1542,6 @@ fn extract_skel_data(
                     skel_tracks.push(t);
                 }
             }
-        }
     }
 
     Ok(ExtractedSkelData {

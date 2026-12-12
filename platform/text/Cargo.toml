@@ -1,12 +1,16 @@
 [package]
 name = "text"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-rustybuzz = "=0.20.1"
-ttf-parser = "=0.25.1"
-unicode-bidi = "=0.3.18"
+rustybuzz = { workspace = true }
+ttf-parser = { workspace = true }
+unicode-bidi = { workspace = true }
+
+[lints]
+workspace = true

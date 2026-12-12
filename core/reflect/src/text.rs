@@ -432,12 +432,11 @@ impl Parser<'_> {
                         }
                     }
                 }
-                if let Kind::Array(_, expected) = kind {
-                    if values.len() != *expected {
+                if let Kind::Array(_, expected) = kind
+                    && values.len() != *expected {
                         let len = values.len();
                         return Err(at!(WrongLength, line, path, len = len, expected = *expected));
                     }
-                }
                 Ok(Value::List(values))
             }
             Kind::Struct(d) => {

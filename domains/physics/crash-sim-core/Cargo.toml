@@ -1,9 +1,13 @@
 [package]
 name = "crash-sim-core"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
-libm = "0.2.16"
+libm = { workspace = true }
 numerics = { path = "../../../core/numerics" }
+
+[lints]
+workspace = true

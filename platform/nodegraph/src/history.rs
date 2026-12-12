@@ -100,11 +100,10 @@ impl<'c, T, E> History<'c, T, E> {
         while let Some(slot) = self.undone_ids.pop() {
             self.release_slot(slot);
         }
-        if self.done_ids.len() == self.inner.capacity() {
-            if let Some(evicted) = self.done_ids.pop_front() {
+        if self.done_ids.len() == self.inner.capacity()
+            && let Some(evicted) = self.done_ids.pop_front() {
                 self.release_slot(evicted);
             }
-        }
         let slot = self.alloc_slot(command);
         self.done_ids.push_back(slot);
         let mut ledger = Ledger::default();
@@ -132,11 +131,10 @@ impl<'c, T, E> History<'c, T, E> {
             .inner
             .try_undo(&mut ledger)
             .expect("ledger undo succeeds");
-        if undone {
-            if let Some(slot) = self.done_ids.pop_back() {
+        if undone
+            && let Some(slot) = self.done_ids.pop_back() {
                 self.undone_ids.push(slot);
             }
-        }
         Ok(undone)
     }
 
@@ -158,11 +156,10 @@ impl<'c, T, E> History<'c, T, E> {
             .inner
             .try_redo(&mut ledger)
             .expect("ledger redo succeeds");
-        if redone {
-            if let Some(slot) = self.undone_ids.pop() {
+        if redone
+            && let Some(slot) = self.undone_ids.pop() {
                 self.done_ids.push_back(slot);
             }
-        }
         Ok(redone)
     }
 

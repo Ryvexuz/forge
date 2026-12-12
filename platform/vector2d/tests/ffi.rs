@@ -31,21 +31,21 @@ fn ffi_render_matches_rust_api() {
     assert_eq!(out, expected.data);
 
     // Null pointers
-    // SAFETY: testing explicit null pointer validation in v2d_render.
     assert_eq!(
+        // SAFETY: Testing explicit null pointer validation in `v2d_render`.
         unsafe { v2d_render(std::ptr::null(), 0, 64, 64, out.as_mut_ptr(), out.len()) },
         V2D_ERR_NULL
     );
-    // SAFETY: testing explicit null output buffer validation in v2d_render.
     assert_eq!(
+        // SAFETY: Testing explicit null output buffer validation in `v2d_render`.
         unsafe { v2d_render(scene_text.as_ptr(), scene_text.len(), 64, 64, std::ptr::null_mut(), 0) },
         V2D_ERR_NULL
     );
 
     // Undersized buffer
     let mut small = [0_u8; 16];
-    // SAFETY: valid pointers with intentionally undersized out_len.
     assert_eq!(
+        // SAFETY: Valid input/output pointers with intentionally undersized `small` capacity.
         unsafe {
             v2d_render(
                 scene_text.as_ptr(),
@@ -60,8 +60,8 @@ fn ffi_render_matches_rust_api() {
     );
 
     // Zero dims
-    // SAFETY: valid pointers with invalid 0x64 dimensions.
     assert_eq!(
+        // SAFETY: Valid pointers with invalid `0x64` dimensions.
         unsafe {
             v2d_render(
                 scene_text.as_ptr(),
@@ -77,16 +77,16 @@ fn ffi_render_matches_rust_api() {
 
     // Invalid scene
     let bad = b"schema=99\n";
-    // SAFETY: valid pointers with unsupported schema.
     assert_eq!(
+        // SAFETY: Valid pointers with unsupported schema input.
         unsafe { v2d_render(bad.as_ptr(), bad.len(), 64, 64, out.as_mut_ptr(), out.len()) },
         V2D_ERR_INVALID_SCENE
     );
 
     // Invalid UTF-8
     let non_utf8 = [0xff_u8, 0xfe, 0xfd];
-    // SAFETY: valid pointers with non-UTF-8 bytes.
     assert_eq!(
+        // SAFETY: Valid pointers with non-UTF-8 input bytes.
         unsafe {
             v2d_render(
                 non_utf8.as_ptr(),

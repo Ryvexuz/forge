@@ -1,7 +1,8 @@
 [package]
 name = "eda-pcb"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 [lib]
@@ -15,3 +16,6 @@ path = "examples/eda_gerber_check.rs"
 [dependencies]
 
 [dev-dependencies]
+
+[lints]
+workspace = true

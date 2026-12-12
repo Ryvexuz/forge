@@ -165,11 +165,10 @@ pub fn diff_images(actual: &RgbaImage, expected: &RgbaImage, max_channel_tol: u8
 
 /// Writes an `RgbaImage` as a binary P6 PPM file (RGB bytes).
 pub fn write_ppm(path: &Path, img: &RgbaImage) -> Result<(), TextError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
-    }
     let header = format!("P6\n{} {}\n255\n", img.width, img.height);
     let mut bytes = Vec::with_capacity(header.len() + img.width * img.height * 3);
     bytes.extend_from_slice(header.as_bytes());

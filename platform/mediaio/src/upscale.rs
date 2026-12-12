@@ -665,6 +665,7 @@ fn upscale_edge_directed_region(
         let dst_ptr = dst_region.as_mut_ptr() as usize;
         let row_floats_out = rw * 4;
         pool.parallel_for(rh, |dy| {
+            // SAFETY: Each worker owns a distinct output row `dy` (`dy < rh`) of `dst_region` and `parallel_for` joins before returning.
             let dst_row = unsafe {
                 std::slice::from_raw_parts_mut(
                     (dst_ptr as *mut f32).add(dy * row_floats_out),

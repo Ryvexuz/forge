@@ -1,8 +1,8 @@
-//! M11c plan-named volume and watertight tests use 100,000 gen triangles per box.
+//! M11c plan-named volume and watertight tests use 100,000 r#gen triangles per box.
 //! The dyadic_768 tests and remaining tests retain the exact dyadic fixtures.
 
 use mesh_kernel::boolean::{difference, intersection, union, watertight_gate, BooleanError, Operand};
-use mesh_kernel::gen;
+use mesh_kernel::r#gen;
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::vec3::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,7 +123,7 @@ const OFFSET: [f64; 3] = [0.3, 0.2, 0.1];
 fn plan_results() -> &'static [(&'static str, Mesh); 3] {
     static RESULTS: OnceLock<[(&str, Mesh); 3]> = OnceLock::new();
     RESULTS.get_or_init(|| {
-        let convert = |fixture: gen::Mesh, offset: [f64; 3]| {
+        let convert = |fixture: r#gen::Mesh, offset: [f64; 3]| {
             Mesh::from_triangles(
                 fixture
                     .vertices
@@ -134,8 +134,8 @@ fn plan_results() -> &'static [(&'static str, Mesh); 3] {
             )
             .unwrap()
         };
-        let a = convert(gen::closed_box_with_triangles(100_000).unwrap(), [0.0; 3]);
-        let b = convert(gen::closed_box_with_triangles(100_000).unwrap(), OFFSET);
+        let a = convert(r#gen::closed_box_with_triangles(100_000).unwrap(), [0.0; 3]);
+        let b = convert(r#gen::closed_box_with_triangles(100_000).unwrap(), OFFSET);
         for (name, input) in [("A", &a), ("B", &b)] {
             assert_eq!(input.faces.len(), 100_000, "{name}: input faces");
             assert!(input.is_watertight(), "{name}: input watertight");

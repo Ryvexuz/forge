@@ -461,6 +461,7 @@ pub fn peak_rss_mib() -> f64 {
             cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
             ..Default::default()
         };
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `pmc` is initialized with `cb`.
         let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
         if ok != 0 {
             return (pmc.peak_working_set_size as f64) / (1024.0 * 1024.0);

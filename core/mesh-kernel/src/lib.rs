@@ -4,7 +4,7 @@ pub mod attr;
 pub mod boolean;
 pub mod broadphase;
 pub mod classify;
-pub mod gen;
+pub mod r#gen;
 pub mod halfedge;
 pub mod intersect;
 pub mod modifier;

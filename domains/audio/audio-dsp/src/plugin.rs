@@ -577,12 +577,11 @@ fn resolve_target_dir() -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1) {
-            if let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) {
-                if name == "debug" || name == "release" {
-                    if let Some(target_dir) = ancestor.parent() {
-                        return Some(target_dir.to_path_buf());
-                    }
-                }
+            if let Some(name) = ancestor.file_name().and_then(|n| n.to_str())
+                && (name == "debug" || name == "release")
+                && let Some(target_dir) = ancestor.parent()
+            {
+                return Some(target_dir.to_path_buf());
             }
         }
     }
@@ -1456,7 +1455,8 @@ mod imp {
         }
 
         unsafe fn get_extension_ptr<T>(&self, ext_id: &[u8]) -> Option<*const T> {
-            Self::get_extension_ptr_raw(self.plugin, ext_id)
+            // SAFETY: Caller upholds `get_extension_ptr` invariants for `self.plugin` and `ext_id`.
+            unsafe { Self::get_extension_ptr_raw(self.plugin, ext_id) }
         }
 
         unsafe fn get_extension_ptr_raw<T>(
@@ -1967,14 +1967,13 @@ mod imp {
                     self.max_frames
                 )));
             }
-            if let Some(main_in) = self.in_port_buffers.first() {
-                if channels != main_in.channels.len() {
+            if let Some(main_in) = self.in_port_buffers.first()
+                && channels != main_in.channels.len() {
                     return Err(DspError::BlockMismatch(format!(
                         "block channels ({channels}) do not match plugin main input port ({})",
                         main_in.channels.len()
                     )));
                 }
-            }
             let main_out_ch = self
                 .out_port_buffers
                 .first()

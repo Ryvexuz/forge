@@ -1,7 +1,8 @@
 [package]
 name = "crash-race"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
@@ -9,3 +10,6 @@ foundation = { path = "../../../core/foundation" }
 [[bin]]
 name = "crash-shell"
 path = "src/bin/crash_shell.rs"
+
+[lints]
+workspace = true

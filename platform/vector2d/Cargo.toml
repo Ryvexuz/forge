@@ -1,12 +1,16 @@
 [package]
 name = "vector2d"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { workspace = true }
 foundation = { path = "../../core/foundation" }
 gpu = { path = "../gpu" }
 mediaio = { path = "../mediaio" }
-pollster = "0.4"
-wgpu = "24"
+pollster = { workspace = true }
+wgpu = { workspace = true }
+
+[lints]
+workspace = true

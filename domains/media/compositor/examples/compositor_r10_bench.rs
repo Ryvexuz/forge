@@ -25,8 +25,10 @@ static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
 
+// SAFETY: `CountingAlloc` delegates all allocation and deallocation calls directly to `System`.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` invariants for `layout`.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             let sz = layout.size();
@@ -51,6 +53,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         CUR_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` invariants for `ptr` and `layout`.
         unsafe { System.dealloc(ptr, layout) };
     }
 }

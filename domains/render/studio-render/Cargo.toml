@@ -1,7 +1,8 @@
 [package]
 name = "studio-render"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Memory-bounded tiled 32K turnaround studio renderer."
 
@@ -12,7 +13,10 @@ gpu = { path = "../../../platform/gpu" }
 mediaio = { path = "../../../platform/mediaio" }
 mesh-kernel = { path = "../../../core/mesh-kernel" }
 path-tracer = { path = "../path-tracer" }
-png = "=0.17.16"
+png = { workspace = true }
 scene = { path = "../../../core/scene" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

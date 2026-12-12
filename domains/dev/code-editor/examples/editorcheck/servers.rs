@@ -123,8 +123,8 @@ fn run_corrupt_query(
         let def_id = client.send_request("textDocument/definition", corrupt_params.clone())?;
         match client.wait_response(def_id, deadline) {
             Ok(result) => {
-                if let Some((uri, line)) = extract_definition_target(&result) {
-                    if paths_refer_to_same_file(&uri, &staged.lib_rs)
+                if let Some((uri, line)) = extract_definition_target(&result)
+                    && paths_refer_to_same_file(&uri, &staged.lib_rs)
                         && line == staged.compute_def_line
                     {
                         return Err(
@@ -132,7 +132,6 @@ fn run_corrupt_query(
                                 .to_string(),
                         );
                     }
-                }
                 return Err(
                     "NODE210 rust-lsp FAIL: corrupt query at line=9999 col=9999 did not resolve valid symbol"
                         .to_string(),
@@ -295,18 +294,15 @@ fn extract_completion_labels(result: &JsonValue) -> Vec<String> {
 }
 
 fn find_repo_root() -> Result<PathBuf, String> {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(found) = walk_for_broadsword_toml(&cwd) {
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(found) = walk_for_broadsword_toml(&cwd) {
             return Ok(found);
         }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if let Some(found) = walk_for_broadsword_toml(dir) {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+            && let Some(found) = walk_for_broadsword_toml(dir) {
                 return Ok(found);
             }
-        }
-    }
     Err("NODE210 rust-lsp FAIL: could not locate repo root (forge.toml)".to_string())
 }
 
@@ -337,8 +333,7 @@ fn locate_rust_analyzer(config: &EditorConfig, repo_root: &Path) -> Result<PathB
         .args(["which", "rust-analyzer"])
         .stderr(Stdio::null())
         .output()
-    {
-        if output.status.success() {
+        && output.status.success() {
             let candidate = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !candidate.is_empty() {
                 let p = PathBuf::from(&candidate);
@@ -347,7 +342,6 @@ fn locate_rust_analyzer(config: &EditorConfig, repo_root: &Path) -> Result<PathB
                 }
             }
         }
-    }
 
     if let Some(path_var) = std::env::var_os("PATH") {
         let names: &[&str] = if cfg!(windows) {
@@ -734,8 +728,8 @@ impl LspClient {
             };
 
             if let Some(method_val) = obj.get("method") {
-                if let Some(method) = method_val.as_str() {
-                    if self.notifications.len() < 16 {
+                if let Some(method) = method_val.as_str()
+                    && self.notifications.len() < 16 {
                         self.notifications.push(format!(
                             "{method}:{}",
                             obj.get("params")
@@ -743,7 +737,6 @@ impl LspClient {
                                 .unwrap_or_default()
                         ));
                     }
-                }
                 if let Some(req_id) = obj.get("id").filter(|v| !matches!(v, JsonValue::Null)) {
                     let reply = json_obj([
                         ("jsonrpc", JsonValue::String("2.0".to_string())),

@@ -78,11 +78,10 @@ pub(crate) fn check_args(
             return Err(error(IMAGE_SIZE_RANGE));
         }
     }
-    if let [Value::Image(a), Value::Image(b)] = inputs {
-        if a.width != b.width || a.height != b.height {
+    if let [Value::Image(a), Value::Image(b)] = inputs
+        && (a.width != b.width || a.height != b.height) {
             return Err(error(IMAGE_SIZE_MISMATCH));
         }
-    }
     Ok(())
 }
 

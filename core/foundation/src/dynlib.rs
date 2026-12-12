@@ -470,7 +470,7 @@ mod platform {
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn LoadLibraryExW(lpLibFileName: *const u16, hFile: *mut c_void, dwFlags: u32) -> HModule;
         fn GetProcAddress(hModule: HModule, lpProcName: *const u8) -> FarProc;
         fn FreeLibrary(hLibModule: HModule) -> i32;
@@ -561,7 +561,7 @@ mod platform {
     const RTLD_LOCAL: c_int = 0;
 
     #[cfg_attr(target_os = "linux", link(name = "dl"))]
-    extern "C" {
+    unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         fn dlclose(handle: *mut c_void) -> c_int;

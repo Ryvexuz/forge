@@ -239,7 +239,7 @@ unsafe extern "C" fn entry_get_factory(factory_id: *const c_char) -> *const c_vo
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub static clap_entry: ClapPluginEntry = ClapPluginEntry {
     clap_version: CLAP_VERSION_INIT,
     init: Some(entry_init),

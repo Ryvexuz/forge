@@ -108,11 +108,10 @@ impl Viewport {
                 self.line_cache.get(&doc_idx).expect("checked")
             } else {
                 let laid = layout_text(line_str, &[], fonts, &options)?;
-                if self.line_cache.len() >= self.cache_capacity {
-                    if let Some(old_key) = self.cache_order.pop_front() {
+                if self.line_cache.len() >= self.cache_capacity
+                    && let Some(old_key) = self.cache_order.pop_front() {
                         self.line_cache.remove(&old_key);
                     }
-                }
                 self.line_cache.insert(doc_idx, laid);
                 self.cache_order.push_back(doc_idx);
                 shaped_now += 1;

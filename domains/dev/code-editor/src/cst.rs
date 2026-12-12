@@ -313,8 +313,8 @@ impl CstDocument {
             if descending {
                 let start_line = node.start_position().row;
                 let end_line = node.end_position().row;
-                if end_line > start_line {
-                    if let Some(kind) = classify_fold_kind(self.language, node.kind()) {
+                if end_line > start_line
+                    && let Some(kind) = classify_fold_kind(self.language, node.kind()) {
                         out.push(FoldRange {
                             start_line,
                             end_line,
@@ -323,7 +323,6 @@ impl CstDocument {
                             kind,
                         });
                     }
-                }
                 if end_line > start_line && cursor.goto_first_child() {
                     continue;
                 }
@@ -383,11 +382,10 @@ impl CstDocument {
                 } else if let Some(kind) = classify_whole_node_highlight(self.language, &node) {
                     push_clipped_span(&mut spans, n_start, n_end, start_byte, end_byte, kind);
                 } else if node.child_count() == 0 {
-                    if n_end > n_start {
-                        if let Some(kind) = classify_leaf_highlight(self.language, &node) {
+                    if n_end > n_start
+                        && let Some(kind) = classify_leaf_highlight(self.language, &node) {
                             push_clipped_span(&mut spans, n_start, n_end, start_byte, end_byte, kind);
                         }
-                    }
                 } else if cursor.goto_first_child() {
                     continue;
                 }
@@ -491,15 +489,14 @@ fn classify_whole_node_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Optio
         SyntaxLanguage::Json => match kind {
             "comment" => Some(CaptureKind::Comment),
             "string" => {
-                if let Some(parent) = node.parent() {
-                    if parent.kind() == "pair"
+                if let Some(parent) = node.parent()
+                    && parent.kind() == "pair"
                         && parent
                             .child_by_field_name("key")
                             .is_some_and(|k| k.id() == node.id())
                     {
                         return Some(CaptureKind::Attribute);
                     }
-                }
                 Some(CaptureKind::String)
             }
             "number" => Some(CaptureKind::Number),
@@ -537,15 +534,14 @@ fn classify_leaf_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Option<Capt
                             return Some(CaptureKind::Function);
                         }
                         "field_expression" => {
-                            if let Some(grand) = parent.parent() {
-                                if grand.kind() == "call_expression"
+                            if let Some(grand) = parent.parent()
+                                && grand.kind() == "call_expression"
                                     && parent
                                         .child_by_field_name("field")
                                         .is_some_and(|n| n.id() == node.id())
                                 {
                                     return Some(CaptureKind::Function);
                                 }
-                            }
                         }
                         "macro_invocation"
                             if parent
@@ -555,15 +551,14 @@ fn classify_leaf_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Option<Capt
                             return Some(CaptureKind::Macro);
                         }
                         "scoped_identifier" => {
-                            if let Some(grand) = parent.parent() {
-                                if grand.kind() == "call_expression"
+                            if let Some(grand) = parent.parent()
+                                && grand.kind() == "call_expression"
                                     && parent
                                         .child_by_field_name("name")
                                         .is_some_and(|n| n.id() == node.id())
                                 {
                                     return Some(CaptureKind::Function);
                                 }
-                            }
                         }
                         _ => {}
                     }
@@ -599,15 +594,14 @@ fn classify_leaf_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Option<Capt
                             return Some(CaptureKind::Function);
                         }
                         "attribute" => {
-                            if let Some(grand) = parent.parent() {
-                                if grand.kind() == "call"
+                            if let Some(grand) = parent.parent()
+                                && grand.kind() == "call"
                                     && parent
                                         .child_by_field_name("attribute")
                                         .is_some_and(|n| n.id() == node.id())
                                 {
                                     return Some(CaptureKind::Function);
                                 }
-                            }
                         }
                         _ => {}
                     }

@@ -125,11 +125,10 @@ impl NedoWeights {
         }
         let vecs_sha = if verify_sha256 {
             let digest = sha256_hex(vecs_bytes);
-            if let Some(exp) = expected {
-                if !digest.eq_ignore_ascii_case(exp.vecs_sha256) {
+            if let Some(exp) = expected
+                && !digest.eq_ignore_ascii_case(exp.vecs_sha256) {
                     return Err(NumericsError::InvalidInput("NeDO vecs.bin SHA-256 mismatch"));
                 }
-            }
             digest
         } else {
             expected
@@ -137,8 +136,8 @@ impl NedoWeights {
                 .unwrap_or_default()
         };
         let mut vecs_f32 = Vec::with_capacity(NEDO_VECS_ELEMS);
-        for c in vecs_bytes.chunks_exact(4) {
-            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        for &c in vecs_bytes.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(c);
             if !v.is_finite() {
                 return Err(NumericsError::InvalidInput("non-finite value in NeDO vecs.bin"));
             }
@@ -152,13 +151,11 @@ impl NedoWeights {
                 }
                 if verify_sha256 {
                     let digest = sha256_hex(b);
-                    if let Some(exp) = expected {
-                        if let Some(exp_f16) = exp.f16_sha256 {
-                            if !digest.eq_ignore_ascii_case(exp_f16) {
+                    if let Some(exp) = expected
+                        && let Some(exp_f16) = exp.f16_sha256
+                            && !digest.eq_ignore_ascii_case(exp_f16) {
                                 return Err(NumericsError::InvalidInput("NeDO f16.bin SHA-256 mismatch"));
                             }
-                        }
-                    }
                 }
                 b.to_vec()
             }
@@ -172,8 +169,8 @@ impl NedoWeights {
                     return Err(NumericsError::InvalidInput("invalid NeDO f32.bin byte length"));
                 }
                 let mut out = Vec::with_capacity(NEDO_F16_BYTES_LEN);
-                for c in f32_raw.chunks_exact(4) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                for &c in f32_raw.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(c);
                     out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
                 }
                 out
@@ -187,17 +184,15 @@ impl NedoWeights {
                 }
                 if verify_sha256 {
                     let digest = sha256_hex(b);
-                    if let Some(exp) = expected {
-                        if let Some(exp_f32) = exp.f32_sha256 {
-                            if !digest.eq_ignore_ascii_case(exp_f32) {
+                    if let Some(exp) = expected
+                        && let Some(exp_f32) = exp.f32_sha256
+                            && !digest.eq_ignore_ascii_case(exp_f32) {
                                 return Err(NumericsError::InvalidInput("NeDO f32.bin SHA-256 mismatch"));
                             }
-                        }
-                    }
                 }
                 let mut out = Vec::with_capacity(NEDO_MATRIX_ELEMS);
-                for c in b.chunks_exact(4) {
-                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                for &c in b.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(c);
                     if !v.is_finite() {
                         return Err(NumericsError::InvalidInput("non-finite value in NeDO f32.bin"));
                     }
@@ -207,8 +202,8 @@ impl NedoWeights {
             }
             None => {
                 let mut out = Vec::with_capacity(NEDO_MATRIX_ELEMS);
-                for c in matrices_f16_bytes.chunks_exact(2) {
-                    let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                for &c in matrices_f16_bytes.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(c));
                     if !v.is_finite() {
                         return Err(NumericsError::InvalidInput("non-finite value in NeDO f16.bin"));
                     }
@@ -219,8 +214,8 @@ impl NedoWeights {
         };
 
         // Ensure f16 blob has no non-finite values even when f32 was also passed
-        for c in matrices_f16_bytes.chunks_exact(2) {
-            let v = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+        for &c in matrices_f16_bytes.as_chunks::<2>().0 {
+            let v = f16_to_f32(u16::from_le_bytes(c));
             if !v.is_finite() {
                 return Err(NumericsError::InvalidInput("non-finite value in NeDO f16.bin"));
             }

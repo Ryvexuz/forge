@@ -155,13 +155,11 @@ impl<D> History<D> {
             return Ok(());
         }
 
-        if self.merge_allowed {
-            if let Some(last) = self.undo_stack.back_mut() {
-                if last.try_merge(&*cmd) {
+        if self.merge_allowed
+            && let Some(last) = self.undo_stack.back_mut()
+                && last.try_merge(&*cmd) {
                     return Ok(());
                 }
-            }
-        }
 
         if self.undo_stack.len() == self.capacity {
             self.undo_stack.pop_front();

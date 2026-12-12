@@ -1,7 +1,8 @@
 [package]
 name = "render"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 description = "Broadsword's renderer: a software rasterizer (Lambert and metallic-roughness PBR), glTF 2.0 loading, golden-image tests, and a Win32 window"
 
 [dependencies]
@@ -12,13 +13,14 @@ window-input = { path = "../../../platform/window-input" }
 # parser for graphics v2. The Lambert path does not call it. Pinned in Cargo.lock.
 # image is pinned below 0.25.6: later 0.25 releases need Rust 1.85+ (edition 2024) and this
 # toolchain is 1.83. 0.25.2 still decodes the PNG and JPEG glTF textures.
-gltf = { version = "=1.4.1", default-features = false, features = ["import", "names", "utils"] }
-image = { version = "=0.25.2", default-features = false, features = ["png", "jpeg"] }
-bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.4"
-wgpu = "24"
+gltf = { workspace = true }
+image = { workspace = true }
+bytemuck = { workspace = true }
+pollster = { workspace = true }
+wgpu = { workspace = true }
 
 [lints.clippy]
+undocumented_unsafe_blocks = "deny"
 approx_constant = "allow"
 chunks_exact_to_as_chunks = "allow"
 field_reassign_with_default = "allow"
@@ -32,3 +34,6 @@ ptr_arg = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
 unnecessary_map_or = "allow"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

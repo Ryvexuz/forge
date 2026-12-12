@@ -1,7 +1,8 @@
 [package]
 name = "brep-kernel"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "brep_kernel"
@@ -16,3 +17,6 @@ foundation = { path = "../../../core/foundation" }
 mesh-kernel = { path = "../../../core/mesh-kernel" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

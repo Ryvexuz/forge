@@ -94,8 +94,8 @@ fn main() {
     let mut ws = register_demo_workspace(panels, 1);
 
     let layout_path = layout_file_arg.as_deref().map(resolve_scratch_output);
-    if let Some(lp) = &layout_path {
-        if lp.exists() {
+    if let Some(lp) = &layout_path
+        && lp.exists() {
             let text = std::fs::read_to_string(lp).unwrap_or_else(|e| {
                 eprintln!("failed to read layout '{}': {e}", lp.display());
                 std::process::exit(1);
@@ -105,7 +105,6 @@ fn main() {
                 std::process::exit(1);
             });
         }
-    }
 
     let mut win = ShellWindow::open("Broadsword Editor Shell", 1280, 720).unwrap_or_else(|e| {
         eprintln!("shell_live: FAIL {e}");
@@ -147,8 +146,8 @@ fn main() {
                     x,
                     y,
                 } => {
-                    if let Some(tree) = ws.layout.active_tree() {
-                        if let Ok(rects) = tree.rects(fb.width as i32, fb.height as i32) {
+                    if let Some(tree) = ws.layout.active_tree()
+                        && let Ok(rects) = tree.rects(fb.width as i32, fb.height as i32) {
                             for (pid, r) in rects {
                                 if r.contains(*x, *y) && *y < r.y + ws.theme.header_height {
                                     dragging = Some(pid);
@@ -156,7 +155,6 @@ fn main() {
                                 }
                             }
                         }
-                    }
                 }
                 PanelInputMsg::MouseButton {
                     button: 0,
@@ -164,9 +162,9 @@ fn main() {
                     x,
                     y,
                 } => {
-                    if let Some(src_pid) = dragging.take() {
-                        if let Some(tree) = ws.layout.active_tree_mut() {
-                            if let Ok(rects) = tree.rects(fb.width as i32, fb.height as i32) {
+                    if let Some(src_pid) = dragging.take()
+                        && let Some(tree) = ws.layout.active_tree_mut()
+                            && let Ok(rects) = tree.rects(fb.width as i32, fb.height as i32) {
                                 for (target_pid, r) in rects {
                                     if target_pid != src_pid && r.contains(*x, *y) {
                                         let zone = drop_zone_for(r, *x, *y);
@@ -175,8 +173,6 @@ fn main() {
                                     }
                                 }
                             }
-                        }
-                    }
                 }
                 _ => {}
             }

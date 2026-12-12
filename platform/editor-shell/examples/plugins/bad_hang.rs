@@ -58,9 +58,10 @@ fn write_msg(tag: u8, payload: &[u8], out: *mut BsBuf) {
     }
 }
 
-// SAFETY: Helper kept simple without extra unsafe.
+// SAFETY: Caller must provide a valid, aligned, uniquely accessible `out` pointer.
 unsafe fn buf_cap_mut(out: *mut BsBuf) -> &'static mut usize {
-    &mut (*out).cap
+    // SAFETY: Caller upholds `buf_cap_mut` safety contract on `out`.
+    unsafe { &mut (*out).cap }
 }
 
 extern "C" fn plugin_describe(_ctx: *mut c_void, out: *mut BsBuf) -> i32 {
@@ -99,7 +100,7 @@ extern "C" fn plugin_free_buf(_ctx: *mut c_void, buf: *mut BsBuf) {
 
 /// # Safety
 /// `host` and `out` must be valid pointers per `include/broadsword_plugin.h`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn bs_plugin_entry(host: *const BsHostV1, out: *mut BsPluginV1) -> i32 {
     if host.is_null() || out.is_null() {
         return -1;

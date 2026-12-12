@@ -1,7 +1,8 @@
 [package]
 name = "editor-shell"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 
@@ -64,3 +65,6 @@ crate-type = ["cdylib"]
 name = "bad_hijack"
 path = "examples/plugins/bad_hijack.rs"
 crate-type = ["cdylib"]
+
+[lints]
+workspace = true

@@ -23,8 +23,8 @@ fn check_manifest_only_foundation(manifest: &str) -> Result<(), String> {
             section,
             "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
         ) {
-            if section == "[dependencies]" {
-                if let Some((key, value)) = line.split_once('=') {
+            if section == "[dependencies]"
+                && let Some((key, value)) = line.split_once('=') {
                     if key.trim() == "foundation" && !has_foundation {
                         let inner = value
                             .trim()
@@ -60,7 +60,6 @@ fn check_manifest_only_foundation(manifest: &str) -> Result<(), String> {
                         }
                     }
                 }
-            }
             dep_lines.push(line.to_string());
         }
     }

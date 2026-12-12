@@ -1,4 +1,4 @@
-use mesh_kernel::gen::SeededRng;
+use mesh_kernel::r#gen::SeededRng;
 use mesh_kernel::intersect::{intersect_triangles, Intersection, IntersectionError};
 use mesh_kernel::vec3::Vec3;
 

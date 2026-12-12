@@ -358,11 +358,10 @@ impl<'a> TextParser<'a> {
         loop {
             self.skip_ws();
             let key = self.parse_string()?;
-            if let Some(ref prev) = prev_key {
-                if &key <= prev {
+            if let Some(ref prev) = prev_key
+                && &key <= prev {
                     return Err(SerialError::NonCanonicalMapKeys);
                 }
-            }
             prev_key = Some(key.clone());
             self.skip_ws();
             self.expect(b':')?;
@@ -592,11 +591,10 @@ impl<'a> BinReader<'a> {
                 let mut prev: Option<String> = None;
                 for _ in 0..len {
                     let key = self.read_str()?;
-                    if let Some(ref p) = prev {
-                        if &key <= p {
+                    if let Some(ref p) = prev
+                        && &key <= p {
                             return Err(SerialError::NonCanonicalMapKeys);
                         }
-                    }
                     prev = Some(key.clone());
                     let val = self.read_value(depth + 1)?;
                     map.insert(key, val);

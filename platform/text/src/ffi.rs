@@ -74,7 +74,7 @@ fn ffi_guard(f: impl FnOnce() -> i32) -> i32 {
 }
 
 /// Creates a new opaque `TextContext` handle. Returns null only on internal panic.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn text_ctx_create() -> *mut TextContext {
     match catch_unwind(|| {
         let mut guard = table().lock().unwrap_or_else(|e| e.into_inner());
@@ -92,7 +92,7 @@ pub extern "C" fn text_ctx_create() -> *mut TextContext {
 }
 
 /// Destroys a `TextContext` handle. Rejects null and double-free cleanly with `TEXT_ERR_INVALID_HANDLE`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn text_ctx_destroy(ctx: *mut TextContext) -> i32 {
     ffi_guard(|| {
         let Some(id) = handle_id(ctx) else {
@@ -111,7 +111,7 @@ pub extern "C" fn text_ctx_destroy(ctx: *mut TextContext) -> i32 {
 ///
 /// # Safety
 /// `bytes` must point to `len` readable bytes; `out_font_id` must be non-null and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn text_ctx_load_font(
     ctx: *mut TextContext,
     bytes: *const u8,
@@ -151,7 +151,7 @@ pub unsafe extern "C" fn text_ctx_load_font(
 ///
 /// # Safety
 /// If `len > 0`, `utf8` must point to `len` readable UTF-8 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn text_ctx_set_text(
     ctx: *mut TextContext,
     utf8: *const u8,
@@ -187,7 +187,7 @@ pub unsafe extern "C" fn text_ctx_set_text(
 }
 
 /// Clears all rich-text spans on the context.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn text_ctx_clear_spans(ctx: *mut TextContext) -> i32 {
     ffi_guard(|| {
         let Some(id) = handle_id(ctx) else {
@@ -204,7 +204,7 @@ pub extern "C" fn text_ctx_clear_spans(ctx: *mut TextContext) -> i32 {
 }
 
 /// Appends a rich-text style span (`font_id == u32::MAX` selects automatic fallback).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn text_ctx_add_span(
     ctx: *mut TextContext,
     start: u32,
@@ -260,7 +260,7 @@ pub extern "C" fn text_ctx_add_span(
 }
 
 /// Runs shaping and layout (`max_width <= 0.0` means unconstrained single line).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn text_ctx_layout(ctx: *mut TextContext, max_width: f32) -> i32 {
     ffi_guard(|| {
         let Some(id) = handle_id(ctx) else {
@@ -295,7 +295,7 @@ pub extern "C" fn text_ctx_layout(ctx: *mut TextContext, max_width: f32) -> i32 
 ///
 /// # Safety
 /// `out_count` must be non-null and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn text_ctx_run_count(
     ctx: *const TextContext,
     out_count: *mut u32,
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn text_ctx_run_count(
 ///
 /// # Safety
 /// Any non-null output pointer must be writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn text_ctx_run_info(
     ctx: *const TextContext,
     run_idx: u32,
@@ -379,7 +379,7 @@ pub unsafe extern "C" fn text_ctx_run_info(
 ///
 /// # Safety
 /// `out_glyphs` must be writable for `cap` `TextFfiGlyph` elements; `out_written` must be non-null.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn text_ctx_run_glyphs(
     ctx: *const TextContext,
     run_idx: u32,
@@ -436,7 +436,7 @@ pub unsafe extern "C" fn text_ctx_run_glyphs(
 ///
 /// # Safety
 /// `out_len` must be non-null; if `out_buf` is non-null, it must be writable for `cap` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn text_ctx_serialize_wire(
     ctx: *const TextContext,
     out_buf: *mut u8,
@@ -477,7 +477,7 @@ pub unsafe extern "C" fn text_ctx_serialize_wire(
 ///
 /// # Safety
 /// `wire_utf8` must be readable for `wire_len` bytes; `out_len` must be non-null; `out_buf` if non-null must be writable for `cap` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn text_wire_roundtrip(
     wire_utf8: *const u8,
     wire_len: usize,

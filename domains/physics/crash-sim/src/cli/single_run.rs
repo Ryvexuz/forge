@@ -585,8 +585,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) {
         eprintln!("crash-sim: {e}");
     }
     if summary {
-        if result.is_ok() {
-            if let (Some(last), true) = (samples.last(), !samples.is_empty()) {
+        if result.is_ok()
+            && let (Some(last), true) = (samples.last(), !samples.is_empty()) {
                 // From the substep loop, not from the output samples, so a contact
                 // that starts and ends between two samples is still reported.
                 let contact = match first_contact {
@@ -602,7 +602,6 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) {
                     last.center_y
                 ));
             }
-        }
     } else if !samples.is_empty() {
         // The broken_beams column is for --body runs only: the cube's CSV stays as it was.
         emit(&if body.is_some() {
@@ -686,12 +685,11 @@ fn run_car(a: &CarArgs) -> i32 {
     let has_length = settle::run_substeps(a.cfg, &a.setup).is_ok();
     let needs_run =
         a.setup.script.is_some() && has_length && (a.drive.is_some() || rows_mode || heading);
-    if a.setup.script.is_some() && (a.settle.is_some() || a.drive.is_some() || rows_mode) {
-        if let Err(e) = settle::run_substeps(a.cfg, &a.setup) {
+    if a.setup.script.is_some() && (a.settle.is_some() || a.drive.is_some() || rows_mode)
+        && let Err(e) = settle::run_substeps(a.cfg, &a.setup) {
             eprintln!("crash-sim: {e}");
             return 2;
         }
-    }
     let mut frames = String::new();
     let run: Option<DriveRun> = match &a.setup.script {
         Some(_) if needs_run => match input::drive_frames(
@@ -762,11 +760,10 @@ fn run_car(a: &CarArgs) -> i32 {
             }
         }
     }
-    if let Some(r) = &run {
-        if a.drive.is_none() && r.abort.is_none() && !a.trajectory_v2 {
+    if let Some(r) = &run
+        && a.drive.is_none() && r.abort.is_none() && !a.trajectory_v2 {
             out.push_str(&r.final_state.render());
         }
-    }
     emit(&out);
     i32::from(failed)
 }

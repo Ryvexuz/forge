@@ -169,11 +169,10 @@ pub fn parse_pulse(text: &str) -> Result<Pulse, RefError> {
         if !t.is_finite() || !a.is_finite() {
             return Err(RefError::NonFinite { line });
         }
-        if let Some(&prev) = times.last() {
-            if t <= prev {
+        if let Some(&prev) = times.last()
+            && t <= prev {
                 return Err(RefError::NonIncreasing { line });
             }
-        }
         times.push(t);
         accel.push(a);
     }

@@ -100,10 +100,10 @@ extern "C" fn plugin_call(
     }
     // SAFETY: `ctx` points to `PluginCtx` allocated in `bs_plugin_entry` and freed in `plugin_shutdown`.
     let pctx = unsafe { &*(ctx as *const PluginCtx) };
-    // SAFETY: `bytes` is valid for `len` bytes during synchronous `call`.
     let slice = if len == 0 {
         &[]
     } else {
+        // SAFETY: `bytes` is checked non-null above and valid for `len` bytes during synchronous `call`.
         unsafe { core::slice::from_raw_parts(bytes, len) }
     };
     let call_kind = if slice.len() > 6 { slice[6] } else { 3 };
@@ -188,7 +188,7 @@ extern "C" fn plugin_shutdown(ctx: *mut c_void) {
 
 /// # Safety
 /// `host` and `out` must be valid pointers per `include/broadsword_plugin.h`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn bs_plugin_entry(host: *const BsHostV1, out: *mut BsPluginV1) -> i32 {
     if host.is_null() || out.is_null() {
         return BS_ERR_INVALID_ARG;

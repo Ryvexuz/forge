@@ -1420,8 +1420,8 @@ impl GpuVisBufferRenderer {
                 scene.bounds_max[k] = scene.bounds_max[k].max(c.sphere_center[k] + c.sphere_radius);
             }
 
-            if let Some(bi) = c.voxel_brick_idx {
-                if let (Some(brick), Some(vmeta)) = (dag.voxels.get(bi), scene.voxel_meta.get_mut(bi))
+            if let Some(bi) = c.voxel_brick_idx
+                && let (Some(brick), Some(vmeta)) = (dag.voxels.get(bi), scene.voxel_meta.get_mut(bi))
                 {
                     let gpu_brick = pack_gpu_voxel_brick(brick);
                     let brick_bytes = bytemuck::bytes_of(&gpu_brick);
@@ -1434,7 +1434,6 @@ impl GpuVisBufferRenderer {
                     vmeta.center = brick.center;
                     vmeta.half_extent = brick.half_extent;
                 }
-            }
 
             if let Some(gid) = c.parent_group {
                 cur_groups.push(gid);

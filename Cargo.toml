@@ -9,6 +9,42 @@ members = [
     "host/*",
 ]
 
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+
+[workspace.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
+gltf = { version = "=1.4.1", default-features = false, features = ["import", "names", "utils"] }
+image = { version = "=0.25.2", default-features = false, features = ["png", "jpeg"] }
+libm = "0.2.16"
+lz4_flex = "0.14.2"
+meshopt = "0.7.0"
+png = "=0.17.16"
+pollster = "0.4"
+rapier3d = "0.36.1"
+rkyv = { version = "0.8.18", features = ["bytecheck"] }
+rustfft = "6.4.1"
+rustybuzz = "=0.20.1"
+tree-sitter = "0.27"
+tree-sitter-json = "0.24"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+ttf-parser = "=0.25.1"
+unicode-bidi = "=0.3.18"
+wgpu = "24"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [profile.dev]
 # Line-tables debuginfo keeps panic backtraces useful while shrinking PDBs and link time.
 debug = "line-tables-only"

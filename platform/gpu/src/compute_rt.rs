@@ -2529,8 +2529,8 @@ fn sample_direct_cpu(
         }
     }
 
-    if env.hdri_enabled && env.hdri_intensity > 0.0 {
-        if let Some(h) = hdri {
+    if env.hdri_enabled && env.hdri_intensity > 0.0
+        && let Some(h) = hdri {
             let (wi, pdf_env) = h.sample(rand_f32_cpu(rng), rand_f32_cpu(rng), env.hdri_rotation_rad);
             let cos_raw = dot3(n, wi);
             let cos_surf = if allow_back { cos_raw.abs().max(0.15) } else { cos_raw };
@@ -2549,7 +2549,6 @@ fn sample_direct_cpu(
                 }
             }
         }
-    }
 
     direct
 }

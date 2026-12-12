@@ -1,7 +1,8 @@
 [package]
 name = "desktop-studio"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Interactive Broadsword Studio desktop host with Win32 framebuffer presenter and 9-studio viewport."
 
@@ -63,3 +64,6 @@ audio-dsp = { path = "../../domains/audio/audio-dsp" }
 rigid-body = { path = "../../domains/physics/rigid-body" }
 soft-body = { path = "../../domains/physics/soft-body" }
 path-tracer = { path = "../../domains/render/path-tracer" }
+
+[lints]
+workspace = true

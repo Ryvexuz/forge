@@ -335,13 +335,12 @@ impl VehicleGeometrySpec {
         if self.rear_overhang_m() <= 0.1 {
             return Err("rear_overhang_m must be > 0.1 m".into());
         }
-        if let Some(clr) = self.firewall_clearance_m() {
-            if clr <= 0.02 {
+        if let Some(clr) = self.firewall_clearance_m()
+            && clr <= 0.02 {
                 return Err(format!(
                     "derived firewall_clearance_m {clr:.4} m is too small/negative"
                 ));
             }
-        }
         self.crash_box_section.aj_mean_crush_force_n()?;
         self.rail_section.aj_mean_crush_force_n()?;
         self.subframe_section.aj_mean_crush_force_n()?;
@@ -1461,11 +1460,10 @@ impl StructuralSim {
         if let Some(w) = self.wheels.iter().find(|w| w.node == idx) {
             return w.radius;
         }
-        if let Some(pt) = &self.powertrain {
-            if pt.node == idx {
+        if let Some(pt) = &self.powertrain
+            && pt.node == idx {
                 return pt.half_len;
             }
-        }
         0.0
     }
 

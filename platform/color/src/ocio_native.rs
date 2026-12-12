@@ -286,6 +286,7 @@ struct OcioBridge {
 // `!Send + !Sync` on `OcioConfig`/`OcioProcessor`/`OcioCpuProcessor` and `!is_dynamic()` on
 // `OcioStaticCpuProcessor`.
 unsafe impl Send for OcioBridge {}
+// SAFETY: `OcioBridge` holds `DynLib` handles and immutable C-ABI function pointers only.
 unsafe impl Sync for OcioBridge {}
 
 static OCIO_BRIDGE: OnceLock<Result<OcioBridge, OcioNativeError>> = OnceLock::new();

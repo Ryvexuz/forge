@@ -179,23 +179,19 @@ fn extract_family_name(face: &Face<'_>) -> Option<String> {
     // Prefer Typographic Family (ID 16), then Font Family (ID 1).
     for target_id in [name_id::TYPOGRAPHIC_FAMILY, name_id::FAMILY] {
         for name in face.names() {
-            if name.name_id == target_id {
-                if let Some(s) = name.to_string() {
-                    if !s.trim().is_empty() {
+            if name.name_id == target_id
+                && let Some(s) = name.to_string()
+                    && !s.trim().is_empty() {
                         return Some(s);
                     }
-                }
-            }
         }
         // Fallback for Mac Roman ASCII records if `to_string()` returns None.
         for name in face.names() {
-            if name.name_id == target_id && name.platform_id == ttf_parser::PlatformId::Macintosh {
-                if let Ok(s) = std::str::from_utf8(name.name) {
-                    if !s.trim().is_empty() {
+            if name.name_id == target_id && name.platform_id == ttf_parser::PlatformId::Macintosh
+                && let Ok(s) = std::str::from_utf8(name.name)
+                    && !s.trim().is_empty() {
                         return Some(s.to_string());
                     }
-                }
-            }
         }
     }
     None

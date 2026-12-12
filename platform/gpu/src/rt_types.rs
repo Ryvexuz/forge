@@ -1913,11 +1913,10 @@ impl RtScene {
         if had_lights {
             for (i, item) in tri_info.into_iter().enumerate() {
                 let tri = item.tri;
-                if tri.light_id != INVALID_ID {
-                    if let Some(light) = self.lights.get_mut(tri.light_id as usize) {
+                if tri.light_id != INVALID_ID
+                    && let Some(light) = self.lights.get_mut(tri.light_id as usize) {
                         light.tri_index = i as u32;
                     }
-                }
                 self.triangles.push(tri);
             }
         } else {

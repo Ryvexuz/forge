@@ -38,14 +38,13 @@ impl Skeleton {
             return Err(AnimError::InvalidInput("skeleton cannot be empty".into()));
         }
         for (idx, joint) in joints.iter().enumerate() {
-            if let Some(parent) = joint.parent {
-                if parent >= idx {
+            if let Some(parent) = joint.parent
+                && parent >= idx {
                     return Err(AnimError::InvalidInput(format!(
                         "joint '{}' parent index {} must precede joint index {}",
                         joint.name, parent, idx
                     )));
                 }
-            }
         }
         Ok(Self { joints })
     }

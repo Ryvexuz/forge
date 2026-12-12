@@ -341,8 +341,10 @@ mod imp {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        // SAFETY: Reading `GWLP_USERDATA` from the Win32 `hwnd` passed to `wnd_proc` is valid.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowState };
         if !ptr.is_null() {
+            // SAFETY: `GWLP_USERDATA` points to `DesktopWindow::state`, which is cleared before `DestroyWindow` in `Drop`.
             let state = unsafe { &*ptr };
             match msg {
                 WM_CLOSE => {
@@ -357,7 +359,9 @@ mod imp {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     let t0_us = state.clock.now_us();
                     let is_repeat = (lparam & (1 << 30)) != 0;
+                    // SAFETY: `GetKeyState` takes a Win32 virtual-key constant and has no pointer preconditions.
                     let ctrl = unsafe { GetKeyState(0x11) } < 0;
+                    // SAFETY: `GetKeyState` takes a Win32 virtual-key constant and has no pointer preconditions.
                     let shift = unsafe { GetKeyState(0x10) } < 0;
                     state.push(DesktopEvent::KeyDown {
                         vk: wparam,
@@ -382,8 +386,10 @@ mod imp {
                     let t0_us = state.clock.now_us();
                     let pointer_id = (wparam & 0xFFFF) as u32;
                     let mut ptype = 0u32;
+                    // SAFETY: `&mut ptype` is a valid out-pointer for `GetPointerType`.
                     if unsafe { GetPointerType(pointer_id, &mut ptype) } != 0 && ptype == PT_PEN {
                         let mut info = PointerPenInfo::default();
+                        // SAFETY: `&mut info` is a valid initialized `PointerPenInfo` out-pointer for `GetPointerPenInfo`.
                         if unsafe { GetPointerPenInfo(pointer_id, &mut info) } != 0 {
                             let pressure = if (info.pen_mask & PEN_MASK_PRESSURE) != 0 {
                                 decode_pen_pressure(info.pressure as i32)
@@ -482,6 +488,7 @@ mod imp {
                 _ => {}
             }
         }
+        // SAFETY: Forwards unhandled Win32 messages to `DefWindowProcW` with `wnd_proc`'s exact arguments.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -512,6 +519,7 @@ mod imp {
             {
                 return Err(format!("window size {width}x{height} is invalid"));
             }
+            // SAFETY: Win32 window registration/creation with valid UTF-16 strings, initialized `WndClassExW`/`Rect`, and `state` attached via `GWLP_USERDATA` until `Drop`.
             unsafe {
                 let hinstance = GetModuleHandleW(std::ptr::null());
                 let class_name = wide(opts.class_name);
@@ -636,6 +644,7 @@ mod imp {
         }
 
         pub fn is_foreground_key_down(&self, vk: i32) -> bool {
+            // SAFETY: `GetForegroundWindow` and `GetAsyncKeyState` have no pointer preconditions.
             unsafe {
                 GetForegroundWindow() == self.hwnd && (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
             }
@@ -643,6 +652,7 @@ mod imp {
 
         pub fn pump_events(&mut self) -> Vec<DesktopEvent> {
             let filter_hwnd = if self.global_message_pump { 0 } else { self.hwnd };
+            // SAFETY: `msg` is initialized and `self.hwnd` is a live window owned by this thread.
             unsafe {
                 let mut msg = Msg::default();
                 while PeekMessageW(&mut msg, filter_hwnd, 0, 0, PM_REMOVE) != 0 {
@@ -676,6 +686,7 @@ mod imp {
                     expected
                 ));
             }
+            // SAFETY: `self.hwnd` is a live window handle owned by this `DesktopWindow`.
             if unsafe { IsIconic(self.hwnd) } != 0 {
                 return Ok(());
             }
@@ -695,6 +706,7 @@ mod imp {
                 },
                 colors: [0],
             };
+            // SAFETY: `self.hwnd` is valid, `bgra_bytes.len() == width * height * 4` matches `info`, and `hdc` is released after `StretchDIBits`.
             unsafe {
                 let hdc = GetDC(self.hwnd);
                 if hdc == 0 {
@@ -726,6 +738,7 @@ mod imp {
 
     impl Drop for DesktopWindow {
         fn drop(&mut self) {
+            // SAFETY: Clears `GWLP_USERDATA` before destroying `self.hwnd` so `wnd_proc` cannot dereference `self.state` during or after `DestroyWindow`.
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 DestroyWindow(self.hwnd);

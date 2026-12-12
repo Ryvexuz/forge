@@ -116,7 +116,7 @@ impl MixerGraph {
             let cycle_nodes = in_degree
                 .iter()
                 .enumerate()
-                .filter(|(_, &deg)| deg > 0)
+                .filter(|(_, deg)| **deg > 0)
                 .map(|(id, _)| self.nodes[id].name.clone())
                 .collect();
             return Err(DspError::CycleDetected { nodes: cycle_nodes });

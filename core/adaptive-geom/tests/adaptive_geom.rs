@@ -31,11 +31,12 @@ fn approved_dependencies_manifest() {
     let non_empty_lines: Vec<&str> = deps_section
         .lines()
         .map(str::trim)
+        .take_while(|l| !l.starts_with('['))
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
-    assert_eq!(
-        non_empty_lines,
-        vec!["meshopt = \"0.7.0\""],
+    assert!(
+        non_empty_lines == vec!["meshopt = \"0.7.0\""]
+            || non_empty_lines == vec!["meshopt = { workspace = true }"],
         "adaptive-geom must depend only on approved meshopt crate, found: {non_empty_lines:?}"
     );
 }

@@ -35,8 +35,8 @@ fn evaluate_baseline(
 ) -> BaselineEval {
     let text = std::fs::read_to_string(repo_path(bsn_rel)).expect("read bsn");
     let body = crash_sim::format::parse(&text).expect("parse bsn");
-    let refp = load_pulse(&repo_path(pulse_rel)).expect("load pulse");
-    let meta = load_meta(&repo_path(meta_rel)).expect("load meta");
+    let refp = load_pulse(repo_path(pulse_rel)).expect("load pulse");
+    let meta = load_meta(repo_path(meta_rel)).expect("load meta");
 
     let h = 0.0001_f64;
     let total_s = 0.25_f64;

@@ -16,6 +16,7 @@ fn capi_round_trip_through_extern_c() {
     let mut h = 0_u32;
     let mut req = 0_usize;
 
+    // SAFETY: `png_bytes`, `rgba_buf`, and output pointers are valid initialized buffers for this C-ABI call.
     let rc = unsafe {
         mediaio_png_decode_rgba8(
             png_bytes.as_ptr(),
@@ -34,6 +35,7 @@ fn capi_round_trip_through_extern_c() {
 
     let mut re_png = vec![0_u8; 8192];
     let mut re_len = 0_usize;
+    // SAFETY: `rgba_buf`, `re_png`, and `&mut re_len` are valid initialized buffers for this C-ABI call.
     let rc_enc = unsafe {
         mediaio_png_encode_rgba8(
             rgba_buf.as_ptr(),
@@ -49,6 +51,7 @@ fn capi_round_trip_through_extern_c() {
     assert!(re_len > 0);
 
     let mut rgba_round = vec![0_u8; req];
+    // SAFETY: `re_png`, `rgba_round`, and output pointers are valid initialized buffers for this C-ABI call.
     let rc_dec2 = unsafe {
         mediaio_png_decode_rgba8(
             re_png.as_ptr(),
@@ -69,6 +72,7 @@ fn capi_round_trip_through_extern_c() {
     let samples_in: Vec<i16> = (0..120).map(|i| (i * 211) - 10_000).collect();
     let mut wav_buf = vec![0_u8; 1024];
     let mut wav_len = 0_usize;
+    // SAFETY: `samples_in`, `wav_buf`, and `&mut wav_len` are valid initialized buffers for this C-ABI call.
     let rc_wenc = unsafe {
         mediaio_wav_encode_i16(
             samples_in.as_ptr(),
@@ -87,6 +91,7 @@ fn capi_round_trip_through_extern_c() {
     let mut out_rate = 0_u32;
     let mut out_ch = 0_u16;
     let mut out_cnt = 0_usize;
+    // SAFETY: `wav_buf`, `samples_out`, and output pointers are valid initialized buffers for this C-ABI call.
     let rc_wdec = unsafe {
         mediaio_wav_decode_i16(
             wav_buf.as_ptr(),
@@ -108,12 +113,14 @@ fn capi_round_trip_through_extern_c() {
     // 3. H.264 codec version string
     let mut ver_buf = [0_u8; 128];
     let mut ver_len = 0_usize;
+    // SAFETY: `ver_buf` and `&mut ver_len` are valid mutable buffers for `mediaio_h264_version`.
     let rc_ver = unsafe { mediaio_h264_version(ver_buf.as_mut_ptr(), ver_buf.len(), &mut ver_len) };
     assert_eq!(rc_ver, MEDIAIO_OK);
     let ver_str = std::str::from_utf8(&ver_buf[..ver_len]).unwrap();
     assert!(ver_str.starts_with("ffmpeg 9.1"), "unexpected C API version {ver_str}");
 
     // 4. Error handling: NULL pointers, buffer too small, zero length, bad format
+    // SAFETY: Testing explicit null input pointer handling in `mediaio_png_decode_rgba8`.
     let rc_null = unsafe {
         mediaio_png_decode_rgba8(
             std::ptr::null(),
@@ -129,6 +136,7 @@ fn capi_round_trip_through_extern_c() {
     };
     assert_eq!(rc_null, MEDIAIO_ERR_NULL_PTR);
 
+    // SAFETY: Testing explicit zero-length input handling in `mediaio_png_decode_rgba8`.
     let rc_zero = unsafe {
         mediaio_png_decode_rgba8(
             png_bytes.as_ptr(),
@@ -145,6 +153,7 @@ fn capi_round_trip_through_extern_c() {
     assert_eq!(rc_zero, MEDIAIO_ERR_ZERO_LEN);
 
     let mut tiny = [0_u8; 4];
+    // SAFETY: Testing `MEDIAIO_ERR_BUFFER_TOO_SMALL` with intentionally 4-byte `tiny` buffer.
     let rc_small = unsafe {
         mediaio_png_decode_rgba8(
             png_bytes.as_ptr(),
@@ -162,6 +171,7 @@ fn capi_round_trip_through_extern_c() {
     assert_eq!(req, 13 * 9 * 4);
 
     let bad = b"not a valid png payload";
+    // SAFETY: Testing `MEDIAIO_ERR_INVALID_FORMAT` with invalid PNG header bytes.
     let rc_bad = unsafe {
         mediaio_png_decode_rgba8(
             bad.as_ptr(),

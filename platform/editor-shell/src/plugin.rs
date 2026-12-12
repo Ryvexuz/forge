@@ -572,20 +572,18 @@ pub fn resolve_plugin_dll(
     };
 
     let mut candidates = Vec::new();
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(exe_dir) = cur_exe.parent() {
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(exe_dir) = cur_exe.parent() {
             candidates.push(exe_dir.join(&filename));
             candidates.push(exe_dir.join("examples").join(&filename));
             if let Some(parent) = exe_dir.parent() {
                 candidates.push(parent.join("examples").join(&filename));
             }
         }
-    }
-    if let Some(host_exe) = plugin_host_exe {
-        if let Some(host_dir) = host_exe.parent() {
+    if let Some(host_exe) = plugin_host_exe
+        && let Some(host_dir) = host_exe.parent() {
             candidates.push(host_dir.join("examples").join(&filename));
         }
-    }
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
         candidates.push(
             PathBuf::from(target_dir)

@@ -6,7 +6,7 @@ use mesh_kernel::vec3::Vec3;
 
 #[test]
 fn normals_match_reference() {
-    let cube = mesh_kernel::gen::closed_box_with_triangles(12).unwrap();
+    let cube = mesh_kernel::r#gen::closed_box_with_triangles(12).unwrap();
     let mesh = Mesh::from_triangles(
         cube.vertices
             .iter()

@@ -1,7 +1,8 @@
 [package]
 name = "assemblies-drawings"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 
 [lib]
@@ -16,3 +17,6 @@ path = "examples/asm_dxf_check.rs"
 foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

@@ -242,11 +242,10 @@ impl CoreAccess for DemoCore {
                     key,
                     value,
                 } => {
-                    if let Some(props) = self.objects.get_mut(object_id) {
-                        if let Some((_, v, _)) = props.get_mut(key) {
+                    if let Some(props) = self.objects.get_mut(object_id)
+                        && let Some((_, v, _)) = props.get_mut(key) {
                             *v = value.clone();
                         }
-                    }
                 }
             }
         }
@@ -255,18 +254,16 @@ impl CoreAccess for DemoCore {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if let Some(sel) = self.selected {
-            if sel == 0 || sel > 10_000 {
+        if let Some(sel) = self.selected
+            && (sel == 0 || sel > 10_000) {
                 return Err(format!("invalid selected id {sel}"));
             }
-        }
         for (id, props) in &self.objects {
             for (k, (ty, val, _)) in props {
-                if let (PropertyType::Float, CoreValue::Float(f)) = (ty, val) {
-                    if !f.is_finite() {
+                if let (PropertyType::Float, CoreValue::Float(f)) = (ty, val)
+                    && !f.is_finite() {
                         return Err(format!("non-finite float in {id}.{k}"));
                     }
-                }
             }
         }
         Ok(())
@@ -584,11 +581,10 @@ pub fn resolve_scratch_output(arg: &str) -> PathBuf {
         return p.to_path_buf();
     }
     for var in ["FORGE_SCRATCH_DIR", "BROADSWORD_SCRATCH_DIR", "CARGO_TARGET_TMPDIR"] {
-        if let Some(val) = std::env::var_os(var) {
-            if !val.is_empty() {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty() {
                 return PathBuf::from(val).join(p);
             }
-        }
     }
     std::env::temp_dir().join("forge-scratch").join(p)
 }

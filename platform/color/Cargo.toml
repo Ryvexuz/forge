@@ -1,8 +1,8 @@
 [package]
 name = "color"
 version = "0.1.0"
-edition = "2024"
-license = "MIT OR Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
 
 [[example]]
 name = "color_acceptance"
@@ -10,3 +10,6 @@ path = "examples/acceptance.rs"
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
+
+[lints]
+workspace = true

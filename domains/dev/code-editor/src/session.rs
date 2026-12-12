@@ -458,8 +458,8 @@ impl LspSession {
             });
         }
 
-        if let Some(err_val) = obj.get("error") {
-            if !matches!(err_val, JsonValue::Null) {
+        if let Some(err_val) = obj.get("error")
+            && !matches!(err_val, JsonValue::Null) {
                 let msg = err_val
                     .get("message")
                     .and_then(JsonValue::as_str)
@@ -469,7 +469,6 @@ impl LspSession {
                     pending.method
                 )));
             }
-        }
 
         let result = obj.get("result").cloned().ok_or_else(|| {
             EditorError::ProtocolError(format!(
@@ -477,16 +476,14 @@ impl LspSession {
             ))
         })?;
 
-        if let (Some(uri), Some(sent_ver)) = (&pending.doc_uri, pending.sent_doc_version) {
-            if let Some(cur_ver) = self.doc_versions.get(uri).copied() {
-                if cur_ver != sent_ver {
+        if let (Some(uri), Some(sent_ver)) = (&pending.doc_uri, pending.sent_doc_version)
+            && let Some(cur_ver) = self.doc_versions.get(uri).copied()
+                && cur_ver != sent_ver {
                     return Err(EditorError::ProtocolError(format!(
                         "stale response for {} (sent version {sent_ver}, current {cur_ver})",
                         pending.method
                     )));
                 }
-            }
-        }
 
         if pending.method == "initialize" {
             if let Some(enc_str) = result

@@ -1,7 +1,8 @@
 [package]
 name = "texture-author"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Mesh-space PBR texture painting, layered wear authoring, and high-to-low tangent/auxiliary baking (Node 3.8)."
 
@@ -11,3 +12,6 @@ mediaio = { path = "../../../platform/mediaio" }
 scene = { path = "../../../core/scene" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

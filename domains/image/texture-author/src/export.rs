@@ -47,9 +47,9 @@ pub fn decode_rgba8_png(bytes: &[u8]) -> Result<(usize, usize, Vec<[u8; 4]>), Ex
     }
     let pixels = img
         .data
-        .chunks_exact(4)
-        .map(|c| [c[0], c[1], c[2], c[3]])
-        .collect();
+        .as_chunks::<4>()
+        .0
+        .to_vec();
     Ok((img.width as usize, img.height as usize, pixels))
 }
 

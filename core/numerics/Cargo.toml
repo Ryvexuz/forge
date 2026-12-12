@@ -1,7 +1,8 @@
 [package]
 name = "numerics"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [features]
 default = []
@@ -9,9 +10,12 @@ nedo = []
 
 [dependencies]
 foundation = { path = "../foundation" }
-faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
-rustfft = "6.4.1"
+faer = { workspace = true }
+rustfft = { workspace = true }
 
 [[example]]
 name = "nedo_fairing_bench"
 required-features = ["nedo"]
+
+[lints]
+workspace = true

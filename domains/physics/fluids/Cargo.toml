@@ -1,7 +1,8 @@
 [package]
 name = "fluids"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "fluids"
@@ -14,3 +15,6 @@ path = "examples/acceptance.rs"
 [dependencies]
 
 [dev-dependencies]
+
+[lints]
+workspace = true

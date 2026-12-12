@@ -395,15 +395,14 @@ pub(super) fn run_race(
         None => track.grid,
         Some((k, gap)) => crate::crash_race_host::slot_distance(&track, k, gap),
     };
-    if let Some((k, gap)) = grid {
-        if distance > track.centre_length() {
+    if let Some((k, gap)) = grid
+        && distance > track.centre_length() {
             eprintln!(
                 "crash-sim: --grid-slot {k} --grid-gap {gap}: slot {k} is {distance:.2} m before the line, beyond the centreline loop of {:.2} m",
                 track.centre_length()
             );
             return 2;
         }
-    }
     let placed = match crate::crash_race_host::place_on_grid(body, &track, distance) {
         Ok(b) => b,
         Err(e) => {

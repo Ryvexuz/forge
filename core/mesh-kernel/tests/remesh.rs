@@ -1,4 +1,4 @@
-use mesh_kernel::gen::icosphere;
+use mesh_kernel::r#gen::icosphere;
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::remesh::{remesh, RemeshError};
 use mesh_kernel::vec3::Vec3;

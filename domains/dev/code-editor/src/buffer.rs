@@ -237,13 +237,11 @@ impl TextBuffer {
                 }
                 if carry_len > 0 {
                     // Either need more bytes from next read (if chunk exhausted) or invalid UTF-8
-                    if start_idx == chunk.len() && carry_len < 4 {
-                        if let Err(e) = std::str::from_utf8(&carry[..carry_len]) {
-                            if e.error_len().is_none() {
+                    if start_idx == chunk.len() && carry_len < 4
+                        && let Err(e) = std::str::from_utf8(&carry[..carry_len])
+                            && e.error_len().is_none() {
                                 continue;
                             }
-                        }
-                    }
                     return Err(EditorError::InvalidEncoding(
                         "invalid UTF-8 sequence in file".to_string(),
                     ));
@@ -1117,14 +1115,12 @@ fn concat_into_left(left: Node, right: Node) -> Vec<Node> {
             if height - 1 == right.height() {
                 if let (Some(Node::Leaf { text: last, .. }), Node::Leaf { text: rt, .. }) =
                     (children.last_mut(), &right)
-                {
-                    if last.len() + rt.len() <= MAX_LEAF_BYTES {
+                    && last.len() + rt.len() <= MAX_LEAF_BYTES {
                         last.push_str(rt);
                         let updated = Node::from_leaf_string(std::mem::take(last));
                         *children.last_mut().unwrap() = updated;
                         return vec![Node::internal(children)];
                     }
-                }
                 children.push(right);
                 split_children_if_full(children)
             } else {
@@ -1148,15 +1144,13 @@ fn concat_into_right(left: Node, right: Node) -> Vec<Node> {
             if height - 1 == left.height() {
                 if let (Node::Leaf { text: lt, .. }, Some(Node::Leaf { text: first, .. })) =
                     (&left, children.first_mut())
-                {
-                    if lt.len() + first.len() <= MAX_LEAF_BYTES {
+                    && lt.len() + first.len() <= MAX_LEAF_BYTES {
                         let mut combined = String::with_capacity(lt.len() + first.len());
                         combined.push_str(lt);
                         combined.push_str(first);
                         children[0] = Node::from_leaf_string(combined);
                         return vec![Node::internal(children)];
                     }
-                }
                 children.insert(0, left);
                 split_children_if_full(children)
             } else {
@@ -1189,8 +1183,8 @@ fn split_children_if_full(children: Vec<Node>) -> Vec<Node> {
 
 fn append_chunk_to_leaves(s: &str, leaves: &mut Vec<Node>) {
     let mut rem = s;
-    if let Some(Node::Leaf { text, summary }) = leaves.last_mut() {
-        if text.len() < TARGET_LEAF_BYTES {
+    if let Some(Node::Leaf { text, summary }) = leaves.last_mut()
+        && text.len() < TARGET_LEAF_BYTES {
             let need = (MAX_LEAF_BYTES - text.len()).min(rem.len());
             let mut split = need;
             while split > 0 && !rem.is_char_boundary(split) {
@@ -1202,7 +1196,6 @@ fn append_chunk_to_leaves(s: &str, leaves: &mut Vec<Node>) {
                 rem = &rem[split..];
             }
         }
-    }
     if !rem.is_empty() {
         push_str_as_leaves(rem, leaves);
     }

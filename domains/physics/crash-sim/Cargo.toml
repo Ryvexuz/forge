@@ -1,12 +1,16 @@
 [package]
 name = "crash-sim"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
-libm = "0.2.16"
+libm = { workspace = true }
 numerics = { path = "../../../core/numerics" }
 crash-sim-core = { path = "../crash-sim-core" }
 crash-sim-io = { path = "../crash-sim-io" }
-rapier3d = "0.36.1"
+rapier3d = { workspace = true }
+
+[lints]
+workspace = true

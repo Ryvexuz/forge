@@ -74,7 +74,7 @@ mod platform {
     const _: () = assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 144);
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: *const u16) -> *mut c_void;
         fn SetInformationJobObject(
             hJob: *mut c_void,
@@ -177,6 +177,7 @@ mod platform {
             // SAFETY: Null security attributes and unnamed job object per Win32 CreateJobObjectW contract.
             let job = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
             if job.is_null() {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
                 let err = unsafe { GetLastError() };
                 return Err(EditorError::ProcessError(format!(
                     "CreateJobObjectW failed (GetLastError={err})"
@@ -196,6 +197,7 @@ mod platform {
                 )
             };
             if set_ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
                 let err = unsafe { GetLastError() };
                 // SAFETY: `job` is a valid open handle from CreateJobObjectW.
                 unsafe {
@@ -210,6 +212,7 @@ mod platform {
             // SAFETY: `job` and `proc_handle` are valid handles for the live suspended child process.
             let assign_ok = unsafe { AssignProcessToJobObject(job, proc_handle) };
             if assign_ok == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
                 let err = unsafe { GetLastError() };
                 // SAFETY: `job` is a valid open handle.
                 unsafe {

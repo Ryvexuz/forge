@@ -1248,11 +1248,12 @@ fn build_cmap_format4(cmap: &BTreeMap<u16, u16>) -> Vec<u8> {
             continue;
         }
         let delta = gid.wrapping_sub(cp);
-        if let Some(last) = segments.last_mut() {
-            if last.1 + 1 == cp && last.2 == delta {
-                last.1 = cp;
-                continue;
-            }
+        if let Some(last) = segments.last_mut()
+            && last.1 + 1 == cp
+            && last.2 == delta
+        {
+            last.1 = cp;
+            continue;
         }
         segments.push((cp, cp, delta));
     }

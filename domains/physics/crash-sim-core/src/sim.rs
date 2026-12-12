@@ -505,23 +505,20 @@ impl Sim {
             })
             .collect();
         for (i, (y, b)) in yield_strain.iter().zip(&break_strain).enumerate() {
-            if let Some(b) = b {
-                if !(b.is_finite() && *b > 0.0) || y.is_some_and(|y| *b <= y) {
+            if let Some(b) = b
+                && (!(b.is_finite() && *b > 0.0) || y.is_some_and(|y| *b <= y)) {
                     return Err(format!("beam {i}: break_strain {b} must be a positive number above its yield_strain"));
                 }
-            }
-            if let Some(u) = unload_return[i] {
-                if !(u.is_finite() && u > 0.0 && u <= 1.0) {
+            if let Some(u) = unload_return[i]
+                && !(u.is_finite() && u > 0.0 && u <= 1.0) {
                     return Err(format!(
                         "beam {i}: unload_return {u} must be a number > 0 and <= 1"
                     ));
                 }
-            }
-            if let Some(f) = fail_force[i] {
-                if !(f.is_finite() && f > 0.0) {
+            if let Some(f) = fail_force[i]
+                && !(f.is_finite() && f > 0.0) {
                     return Err(format!("beam {i}: fail_force {f} must be a number > 0"));
                 }
-            }
         }
         if !solver.handles_unload() && unload_return.iter().any(|u| u.is_some()) {
             return Err(
@@ -744,11 +741,10 @@ impl Sim {
             if broken_when_stepped.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            if let Some(&r) = rests.get(k) {
-                if r.is_finite() && r > 0.0 {
+            if let Some(&r) = rests.get(k)
+                && r.is_finite() && r > 0.0 {
                     b.rest = r;
                 }
-            }
             k += 1;
         }
     }
@@ -758,7 +754,7 @@ impl Sim {
         self.beams
             .iter()
             .zip(&self.broken)
-            .filter(|(_, &b)| !b)
+            .filter(|(_, b)| !**b)
             .map(|(bm, _)| *bm)
             .collect()
     }

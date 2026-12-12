@@ -1,7 +1,8 @@
 [package]
 name = "nodegraph"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../../core/foundation" }
@@ -9,3 +10,6 @@ wasmi = { version = "2.0.5", default-features = false, features = ["std", "valid
 
 [dev-dependencies]
 wasm-encoder = "0.262"
+
+[lints]
+workspace = true

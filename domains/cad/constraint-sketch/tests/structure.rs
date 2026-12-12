@@ -16,7 +16,7 @@ fn check_dependency_free_manifest(manifest: &str) -> Result<(), String> {
         if line.starts_with('[') {
             if !matches!(
                 line,
-                "[package]" | "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]"
+                "[package]" | "[dependencies]" | "[dev-dependencies]" | "[build-dependencies]" | "[lints]"
             ) {
                 return Err(error("unsupported table"));
             }
@@ -24,6 +24,18 @@ fn check_dependency_free_manifest(manifest: &str) -> Result<(), String> {
                 return Err(error("duplicate table"));
             }
             section = line;
+            continue;
+        }
+        if section == "[lints]" {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| error("expected lints field"))?;
+            if key.trim() != "workspace" || value.trim() != "true" {
+                return Err(error("only workspace = true is permitted under [lints]"));
+            }
+            if !package_keys.insert("lints.workspace") {
+                return Err(error("duplicate lints key"));
+            }
             continue;
         }
         if section != "[package]" {
@@ -34,6 +46,15 @@ fn check_dependency_free_manifest(manifest: &str) -> Result<(), String> {
             .split_once('=')
             .ok_or_else(|| error("expected package field"))?;
         let key = key.trim();
+        if matches!(key, "edition.workspace" | "rust-version.workspace") {
+            if !package_keys.insert(key) {
+                return Err(error("duplicate package key"));
+            }
+            if value.trim() != "true" {
+                return Err(error("workspace inheritance field must be true"));
+            }
+            continue;
+        }
         if key.is_empty()
             || !key
                 .bytes()

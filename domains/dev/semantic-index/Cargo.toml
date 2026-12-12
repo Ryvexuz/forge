@@ -1,14 +1,18 @@
 [package]
 name = "semantic-index"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Multi-file Rust & LL lexical/syntactic symbol index, atomic project-wide safe rename with collision rejection, and call-graph dead-code detector (Node 3.26)."
 
 [dependencies]
-tree-sitter = "0.27"
-tree-sitter-rust = "0.24"
-tree-sitter-python = "0.25"
-tree-sitter-json = "0.24"
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-json = { workspace = true }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

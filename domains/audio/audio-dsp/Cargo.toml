@@ -1,7 +1,8 @@
 [package]
 name = "audio-dsp"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
@@ -19,3 +20,6 @@ path = "examples/tracks64.rs"
 [[example]]
 name = "load_plugin"
 path = "examples/load_plugin.rs"
+
+[lints]
+workspace = true

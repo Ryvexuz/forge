@@ -32,15 +32,14 @@ impl Replay {
         if positions.is_empty() {
             return Err("a frame needs at least one node".into());
         }
-        if let Some(first) = self.frames.first() {
-            if positions.len() != first.len() {
+        if let Some(first) = self.frames.first()
+            && positions.len() != first.len() {
                 return Err(format!(
                     "frame has {} nodes, the replay has {}",
                     positions.len(),
                     first.len()
                 ));
             }
-        }
         if positions
             .iter()
             .any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()))

@@ -1,7 +1,8 @@
 [package]
 name = "parametric-cad"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "parametric_cad"
@@ -11,3 +12,6 @@ path = "src/lib.rs"
 brep-kernel = { path = "../brep-kernel" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

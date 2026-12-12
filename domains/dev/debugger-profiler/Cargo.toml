@@ -1,7 +1,8 @@
 [package]
 name = "debugger-profiler"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Content-Length DAP router, dual Rust-source and LL-bytecode debug targets, stack profiler, and SVG flame graph generator (Node 3.25)."
 
@@ -9,3 +10,6 @@ description = "Content-Length DAP router, dual Rust-source and LL-bytecode debug
 foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

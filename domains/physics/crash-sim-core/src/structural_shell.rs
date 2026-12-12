@@ -254,11 +254,11 @@ impl VehicleShellSim {
         let mut fw_mat = ShellMaterial::hsla340();
         fw_mat.failure_plastic_strain = 1.6;
         let fw_thick = 0.0028;
-        for iy in 0..=fw_ny {
+        for (iy, row) in fw_grid.iter_mut().enumerate() {
             let y = y_sub + (iy as f64 / fw_ny as f64) * (y_apron - y_sub);
-            for iz in 0..=fw_nz {
+            for (iz, cell) in row.iter_mut().enumerate() {
                 let z = -z_rail + (iz as f64 / fw_nz as f64) * (2.0 * z_rail);
-                fw_grid[iy][iz] = add_node(&mut nodes, Vec3::new(x_fw, y, z), 0.0, 0.0, true, 5);
+                *cell = add_node(&mut nodes, Vec3::new(x_fw, y, z), 0.0, 0.0, true, 5);
             }
         }
         for iy in 0..fw_ny {
@@ -285,10 +285,8 @@ impl VehicleShellSim {
         let fw_apr_r = fw_grid[fw_ny][fw_nz];
 
         let mut firewall_shell_nodes = Vec::new();
-        for iy in 0..=fw_ny {
-            for iz in 1..fw_nz {
-                firewall_shell_nodes.push(fw_grid[iy][iz]);
-            }
+        for row in &fw_grid {
+            firewall_shell_nodes.extend_from_slice(&row[1..fw_nz]);
         }
 
         // Helper to build a thin-walled rectangular box tube meshed with BT shell elements
@@ -1045,7 +1043,7 @@ impl VehicleShellSim {
             fold_members,
             dash_firewall_pen_p: 0.0,
             sensor_nodes: vec![sill_r[1], sill_l[1]],
-            front_nodes: front_nodes,
+            front_nodes,
             rear_nodes: vec![sill_l[0], sill_r[0]],
             firewall_nodes: vec![fw_rail_l, fw_rail_r, fw_sub_l, fw_sub_r],
             wall_x,

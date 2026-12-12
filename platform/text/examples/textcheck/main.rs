@@ -10,6 +10,7 @@ pub struct CountingAllocator;
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
 
+// SAFETY: `CountingAllocator` delegates all allocation/deallocation calls directly to `System`.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: Delegates directly to System allocator.

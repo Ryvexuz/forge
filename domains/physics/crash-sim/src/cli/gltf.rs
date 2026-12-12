@@ -210,7 +210,7 @@ fn execute(opts: &Args) -> Result<String, String> {
                 Sim::new(cfg)
             }
         };
-        gltf_export::export_sim(sim.into(), opts.beams, radius)?
+        gltf_export::export_sim(sim, opts.beams, radius)?
     };
     write_gltf_replay(&opts.out, &replay)?;
     Ok(summary(&replay))

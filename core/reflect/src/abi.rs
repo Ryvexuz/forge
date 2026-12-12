@@ -268,7 +268,7 @@ impl ChangeSink for DropChanges {
 
 /// # Safety
 /// Non-null out_version must be aligned and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_abi_version(out_version: *mut u32) -> i32 {
     guard(|| {
         pointer(out_version)?;
@@ -280,7 +280,7 @@ pub unsafe extern "C" fn reflect_abi_version(out_version: *mut u32) -> i32 {
 
 /// # Safety
 /// Non-null out_count must be aligned and writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_type_count(out_count: *mut usize) -> i32 {
     guard(|| {
         pointer(out_count)?;
@@ -295,7 +295,7 @@ pub unsafe extern "C" fn reflect_type_count(out_count: *mut usize) -> i32 {
 /// out_len must be aligned and writable. Sufficient buf must be writable
 /// for cap bytes and disjoint from out_len.
 #[rustfmt::skip]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_type_name(index: usize, buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     guard(|| {
         let desc = registry()?.desc(index).ok_or_else(|| fail(REFLECT_ERR_INDEX, "type index out of range"))?;
@@ -308,7 +308,7 @@ pub unsafe extern "C" fn reflect_type_name(index: usize, buf: *mut u8, cap: usiz
 /// Non-null type_name covers type_len readable bytes. Non-null out_count
 /// must be aligned, writable and disjoint from the input.
 #[rustfmt::skip]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_field_count(type_name: *const u8, type_len: usize, out_count: *mut usize) -> i32 {
     guard(|| {
         pointer(out_count)?;
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn reflect_field_count(type_name: *const u8, type_len: usi
 /// Non-null type_name covers type_len readable bytes. out_len is aligned
 /// and writable; sufficient buf covers cap writable bytes. All are disjoint.
 #[rustfmt::skip]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_field_name(type_name: *const u8, type_len: usize, index: usize, buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     guard(|| {
         // SAFETY: caller guarantees readable input; text validates null and length.
@@ -340,7 +340,7 @@ pub unsafe extern "C" fn reflect_field_name(type_name: *const u8, type_len: usiz
 /// Non-null type_name covers type_len readable bytes. Non-null out_handle
 /// must be aligned, writable and disjoint from the input.
 #[rustfmt::skip]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_create(type_name: *const u8, type_len: usize, out_handle: *mut u64) -> i32 {
     guard(|| {
         pointer(out_handle)?;
@@ -362,7 +362,7 @@ pub unsafe extern "C" fn reflect_create(type_name: *const u8, type_len: usize, o
 
 /// # Safety
 /// Callers must obey the single-threaded, thread-bound handle contract.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_destroy(handle: u64) -> i32 {
     guard(|| {
         let mut table = table()?;
@@ -381,7 +381,7 @@ pub unsafe extern "C" fn reflect_destroy(handle: u64) -> i32 {
 /// Non-null path covers path_len readable bytes. out_len is aligned and
 /// writable; sufficient buf covers cap writable bytes. All are disjoint.
 #[rustfmt::skip]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_get(handle: u64, path: *const u8, path_len: usize, buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     guard(|| {
         with_object(handle, |object| {
@@ -400,7 +400,7 @@ pub unsafe extern "C" fn reflect_get(handle: u64, path: *const u8, path_len: usi
 /// # Safety
 /// Non-null path and value cover their respective readable byte lengths.
 #[rustfmt::skip]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_set(handle: u64, path: *const u8, path_len: usize, value: *const u8, value_len: usize) -> i32 {
     guard(|| {
         with_object(handle, |object| {
@@ -424,7 +424,7 @@ pub unsafe extern "C" fn reflect_set(handle: u64, path: *const u8, path_len: usi
 /// out_len is aligned and writable; sufficient buf covers cap writable
 /// bytes disjoint from out_len.
 #[rustfmt::skip]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_last_error(buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     guard(|| {
         let message = LAST_ERROR.with(|last| last.borrow().clone());
@@ -437,7 +437,7 @@ pub unsafe extern "C" fn reflect_last_error(buf: *mut u8, cap: usize, out_len: *
 /// Exercises containment without taking the handle table lock.
 /// # Safety
 /// Callers must obey the single-threaded ABI contract.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn reflect_selftest_panic() -> i32 {
     guard(|| panic!("reflect selftest panic"))
 }

@@ -65,12 +65,11 @@ impl LapStatsTracker {
                 LapEvent::Checkpoint { .. } => {}
             }
         }
-        if !crossed {
-            if let Some(s) = self.open.as_mut() {
+        if !crossed
+            && let Some(s) = self.open.as_mut() {
                 s.path_m += len;
                 s.max_speed_mps = s.max_speed_mps.max(speed);
             }
-        }
         completed
     }
 }

@@ -1,8 +1,8 @@
-use mesh_kernel::gen::{self, closed_box_with_triangles, icosphere, jittered_closed_mesh};
+use mesh_kernel::r#gen::{self, closed_box_with_triangles, icosphere, jittered_closed_mesh};
 use mesh_kernel::halfedge::{Mesh, MeshError};
 use mesh_kernel::vec3::Vec3;
 
-fn convert(fixture: &gen::Mesh) -> Mesh {
+fn convert(fixture: &r#gen::Mesh) -> Mesh {
     Mesh::from_triangles(
         fixture
             .vertices

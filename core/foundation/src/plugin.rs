@@ -237,6 +237,7 @@ impl HotPlugin {
         let mut state_len = 0usize;
         let state_ptr = (self.lib.vtable().save_state)(self.ctx, &mut state_len);
         let state_bytes = if !state_ptr.is_null() && state_len > 0 {
+            // SAFETY: Plugin `save_state` returned non-null `state_ptr` valid for `state_len` bytes until `free_buf` is called below.
             let slice = unsafe { core::slice::from_raw_parts(state_ptr, state_len) };
             let copied = slice.to_vec();
             (self.lib.vtable().free_buf)(state_ptr, state_len);

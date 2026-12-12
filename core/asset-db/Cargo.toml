@@ -1,13 +1,17 @@
 [package]
 name = "asset-db"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Unified content-addressed asset database with live cross-mode pub/sub invalidation, cycle-checked dependency DAG, and v1->v2 schema migration (Node 5.1)."
 
 [dependencies]
 foundation = { path = "../foundation" }
-lz4_flex = "0.14.2"
-rkyv = { version = "0.8.18", features = ["bytecheck"] }
+lz4_flex = { workspace = true }
+rkyv = { workspace = true }
 
 [dev-dependencies]
+
+[lints]
+workspace = true

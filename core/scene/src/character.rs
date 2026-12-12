@@ -557,15 +557,14 @@ impl CharacterBundle {
                     return Err(CharacterError::InvalidValue("BoneSpec.hinge_axis"));
                 }
             }
-            if let Some(p) = bone.parent {
-                if p >= bone_count || p == bi {
+            if let Some(p) = bone.parent
+                && (p >= bone_count || p == bi) {
                     return Err(CharacterError::InvalidIndex {
                         what: "BoneSpec.parent",
                         index: p,
                         len: bone_count,
                     });
                 }
-            }
         }
 
         // Acyclic skeleton check
@@ -1675,11 +1674,10 @@ impl CharacterBundle {
 
     pub fn save(&self, path: &Path) -> Result<(), CharacterError> {
         let bytes = self.to_bytes()?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
-        }
         fs::write(path, bytes)?;
         Ok(())
     }

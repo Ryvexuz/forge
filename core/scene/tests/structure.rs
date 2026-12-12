@@ -31,7 +31,12 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
             let name = header[1..].trim();
             if !matches!(
                 name,
-                "package" | "features" | "dependencies" | "dev-dependencies" | "build-dependencies"
+                "package"
+                    | "features"
+                    | "dependencies"
+                    | "dev-dependencies"
+                    | "build-dependencies"
+                    | "lints"
             ) {
                 return Err(format!("unsupported manifest table: {name}"));
             }
@@ -90,6 +95,13 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
                 .ok_or_else(|| format!("invalid feature entry at line {}", index + 1))?;
             if !matches!(key.trim(), "default" | "openusd") {
                 return Err(format!("unsupported feature at line {}", index + 1));
+            }
+        } else if section == Some("lints") {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| format!("invalid lints entry at line {}", index + 1))?;
+            if key.trim() != "workspace" || value.trim() != "true" {
+                return Err(format!("unsupported lints entry at line {}", index + 1));
             }
         } else if section != Some("package") {
             return Err(format!("nonempty dependency table at line {}", index + 1));

@@ -1,6 +1,6 @@
 use mesh_kernel::boolean::{difference, intersection, union, BooleanError};
 use mesh_kernel::broadphase::candidate_pairs;
-use mesh_kernel::gen;
+use mesh_kernel::r#gen;
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::intersect::{
     intersect_triangles, intersect_triangles_tagged, Feature, Intersection, IntersectionError,
@@ -118,7 +118,7 @@ fn fixtures() -> Vec<(&'static str, Mesh, Mesh)> {
     ]
 }
 
-fn convert(fixture: gen::Mesh, offset: [f64; 3]) -> Mesh {
+fn convert(fixture: r#gen::Mesh, offset: [f64; 3]) -> Mesh {
     Mesh::from_triangles(
         fixture
             .vertices
@@ -132,8 +132,8 @@ fn convert(fixture: gen::Mesh, offset: [f64; 3]) -> Mesh {
 
 fn boxes(n: usize) -> (Mesh, Mesh) {
     (
-        convert(gen::closed_box_with_triangles(n).unwrap(), [0.0; 3]),
-        convert(gen::closed_box_with_triangles(n).unwrap(), OFFSET),
+        convert(r#gen::closed_box_with_triangles(n).unwrap(), [0.0; 3]),
+        convert(r#gen::closed_box_with_triangles(n).unwrap(), OFFSET),
     )
 }
 
@@ -445,7 +445,7 @@ fn gen_boxes_scale_to_12000() {
 
 #[test]
 fn tag_conflict_and_mismatch_are_refused() {
-    let mesh = convert(gen::closed_box_with_triangles(12).unwrap(), [0.0; 3]);
+    let mesh = convert(r#gen::closed_box_with_triangles(12).unwrap(), [0.0; 3]);
     let p = Vec3::new(0.0, 0.0, -1.0);
     let run = |face: usize, point: Vec3, features: &[Feature]| {
         let mut cuts = vec![Vec::new(); mesh.faces.len()];

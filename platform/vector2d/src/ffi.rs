@@ -20,7 +20,7 @@ pub const V2D_ERR_INTERNAL: i32 = 6;
 /// # Safety
 /// - `scene_text_ptr` must be non-null and valid for `scene_text_len` readable bytes.
 /// - `out_rgba_ptr` must be non-null and valid for `out_len` writable bytes (`>= width * height * 4`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn v2d_render(
     scene_text_ptr: *const u8,
     scene_text_len: usize,

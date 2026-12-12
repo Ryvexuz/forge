@@ -96,11 +96,10 @@ impl Trajectory {
                 if let Some((_, t_prev, nodes)) = open.take() {
                     frames.push((t_prev, nodes.try_into().expect("a complete frame has 8 nodes")));
                 }
-                if let Some(&(t_prev, _)) = frames.last() {
-                    if t < t_prev {
+                if let Some(&(t_prev, _)) = frames.last()
+                    && t < t_prev {
                         return Err(format!("line {n}: time goes backwards: {t} after {t_prev}"));
                     }
-                }
                 open = Some((n, t, vec![p]));
             } else {
                 let (_, t_frame, nodes) = open.as_mut().expect("a frame is open when node > 0");

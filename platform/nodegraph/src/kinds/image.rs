@@ -83,13 +83,11 @@ impl NodeKind for ImageNode {
             Value::F64(v) => v as f32,
             _ => unreachable!("validated parameter"),
         };
-        if self.op == 7 {
-            if let Value::F64(t) = params[0] {
-                if !(0.0..=1.0).contains(&t) {
+        if self.op == 7
+            && let Value::F64(t) = params[0]
+                && !(0.0..=1.0).contains(&t) {
                     return Err(error(BLEND_FACTOR_RANGE));
                 }
-            }
-        }
         let (width, height) = if self.op <= 1 {
             let side = |index: usize| match params[index] {
                 Value::Int(v) => v as u32,

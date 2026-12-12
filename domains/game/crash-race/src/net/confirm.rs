@@ -93,14 +93,13 @@ impl ConfirmedLines {
         if line.is_empty() || line.contains(['\n', '\r']) {
             return Err(ConfirmError::BadLine { tick });
         }
-        if let Some(confirmed_through) = self.confirmed_through {
-            if tick <= confirmed_through {
+        if let Some(confirmed_through) = self.confirmed_through
+            && tick <= confirmed_through {
                 return Err(ConfirmError::LateLine {
                     tick,
                     confirmed_through,
                 });
             }
-        }
         self.lines.push(Line {
             tick,
             t,

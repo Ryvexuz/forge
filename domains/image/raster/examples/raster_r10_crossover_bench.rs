@@ -139,7 +139,7 @@ fn cpu_scoped_spawn(
 
 // Lightweight persistent worker pool (zero per-dispatch thread spawn)
 struct PoolJob {
-    gen: u64,
+    generation: u64,
     quit: bool,
     pixel_count: usize,
     layers_ptr: usize,
@@ -160,7 +160,7 @@ impl PersistentPool {
     fn new(threads: usize) -> Self {
         let shared = Arc::new((
             Mutex::new(PoolJob {
-                gen: 0,
+                generation: 0,
                 quit: false,
                 pixel_count: 0,
                 layers_ptr: 0,
@@ -182,13 +182,13 @@ impl PersistentPool {
                     let job = {
                         let (lock, cv) = &*s;
                         let mut g = lock.lock().unwrap();
-                        while g.gen == seen_gen && !g.quit {
+                        while g.generation == seen_gen && !g.quit {
                             g = cv.wait(g).unwrap();
                         }
                         if g.quit {
                             return;
                         }
-                        seen_gen = g.gen;
+                        seen_gen = g.generation;
                         (
                             g.pixel_count,
                             g.layers_ptr,
@@ -199,8 +199,10 @@ impl PersistentPool {
                         )
                     };
                     let (pixel_count, l_ptr, l_len, o_ptr, o_len, n_threads) = job;
+                    // SAFETY: `l_ptr` points to the slice of `l_len` `GpuLayerInput` items kept alive until `d.wait()` completes.
                     let layers: &[GpuLayerInput<'_>] =
                         unsafe { std::slice::from_raw_parts(l_ptr as *const GpuLayerInput<'_>, l_len) };
+                    // SAFETY: `o_ptr` points to the output buffer of `o_len` pixels; each worker writes only its disjoint `[start..end)` subslice before `d.wait()`.
                     let out: &mut [[f32; 4]] =
                         unsafe { std::slice::from_raw_parts_mut(o_ptr as *mut [f32; 4], o_len) };
                     let chunk = pixel_count.div_ceil(n_threads).max(1);
@@ -225,7 +227,7 @@ impl PersistentPool {
         {
             let (lock, cv) = &*self.shared;
             let mut g = lock.lock().unwrap();
-            g.gen += 1;
+            g.generation += 1;
             g.pixel_count = pixel_count;
             g.layers_ptr = layers.as_ptr() as usize;
             g.layers_len = layers.len();
@@ -548,8 +550,8 @@ fn main() {
             gpu.render_viewport_frame(&mut vp_stack, 0.08, 1.15);
             t_hw_res.push(t4.elapsed().as_secs_f64() * 1000.0);
 
-            if let Some(ref w_ctx) = warp {
-                if px_count <= 256 * 256 || (px_count <= 512 * 512 && run < 3) {
+            if let Some(ref w_ctx) = warp
+                && (px_count <= 256 * 256 || (px_count <= 512 * 512 && run < 3)) {
                     let t5 = Instant::now();
                     let w_out = w_ctx.run_cold(px_count, &layers).unwrap();
                     t_warp.push(t5.elapsed().as_secs_f64() * 1000.0);
@@ -557,7 +559,6 @@ fn main() {
                         assert!(max_diff(&cpu_out, &w_out) <= 1e-5, "{label} WARP parity failed");
                     }
                 }
-            }
         }
 
         let ss = compute_stats(&t_serial);

@@ -266,13 +266,12 @@ fn verify_full_hash_and_undo_restoration(
             "post-undo sha256 {restored_hash} != fixture {expected_sha256}"
         )));
     }
-    if let Some(h) = hl {
-        if h.total_bytes() != doc.buffer().len_bytes() {
+    if let Some(h) = hl
+        && h.total_bytes() != doc.buffer().len_bytes() {
             return Err(EditorError::HighlightError(
                 "highlighter total_bytes mismatch after undo check".to_string(),
             ));
         }
-    }
     Ok(())
 }
 

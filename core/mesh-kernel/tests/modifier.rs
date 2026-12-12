@@ -1,5 +1,5 @@
 use mesh_kernel::attr::{compute_vertex_normals, AttrStore, Attribute, Domain};
-use mesh_kernel::gen::SeededRng;
+use mesh_kernel::r#gen::SeededRng;
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::modifier::*;
 use mesh_kernel::remesh::RemeshError;

@@ -351,8 +351,10 @@ pub fn decode_pcm16_wav(bytes: &[u8]) -> Result<(u32, Vec<[i16; 2]>), SessionErr
     }
     let out = decoded
         .data
-        .chunks_exact(4)
-        .map(|c| [i16::from_le_bytes([c[0], c[1]]), i16::from_le_bytes([c[2], c[3]])])
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[a, b, c, d]| [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])])
         .collect();
     Ok((decoded.sample_rate, out))
 }

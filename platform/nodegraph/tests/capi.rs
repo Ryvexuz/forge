@@ -498,7 +498,7 @@ fn rust_exports(source: &str) -> Vec<(String, Vec<String>)> {
             continue;
         };
         assert!(index > 0);
-        assert_eq!(lines[index - 1].trim(), "#[no_mangle]");
+        assert_eq!(lines[index - 1].trim(), "#[unsafe(no_mangle)]");
         assert!(line.starts_with("pub "), "non-public export");
         let (name, first) = signature.split_once('(').expect("parameter list");
         let rest = std::iter::once(first)
@@ -604,7 +604,7 @@ fn header_matches_capi_exports() {
     assert!(!rust.contains("#[repr(C)]"));
     assert!(!header.contains("struct"));
     // Behavioural negative controls: parsers must expose drift, not ignore it.
-    let extra = "\n#[no_mangle]\npub extern \"C\" fn ng_debug_count() -> i32 { 0 }\n";
+    let extra = "\n#[unsafe(no_mangle)]\npub extern \"C\" fn ng_debug_count() -> i32 { 0 }\n";
     assert_ne!(
         rust_exports(&format!("{rust}{extra}")),
         header_exports(header)

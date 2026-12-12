@@ -115,7 +115,7 @@ mod imp {
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> Hinstance;
         fn GetLastError() -> u32;
         fn SetDefaultDllDirectories(directoryFlags: u32) -> i32;
@@ -132,7 +132,7 @@ mod imp {
     }
 
     #[link(name = "user32")]
-    extern "system" {
+    unsafe extern "system" {
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
         fn CreateWindowExW(
             dwExStyle: u32,
@@ -166,7 +166,7 @@ mod imp {
     }
 
     #[link(name = "gdi32")]
-    extern "system" {
+    unsafe extern "system" {
         fn StretchDIBits(
             hdc: Hdc,
             xDest: i32,
@@ -185,7 +185,7 @@ mod imp {
     }
 
     #[link(name = "winmm")]
-    extern "system" {
+    unsafe extern "system" {
         fn timeBeginPeriod(uPeriod: u32) -> u32;
         fn timeEndPeriod(uPeriod: u32) -> u32;
     }

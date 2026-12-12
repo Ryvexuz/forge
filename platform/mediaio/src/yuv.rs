@@ -350,11 +350,13 @@ impl YuvConverter {
                     if let Some((j, ws)) = work
                         && ws.row_start < ws.row_end
                     {
-                        // SAFETY: Caller splits `out` into disjoint `split_at_mut` slices per `tid`
-                        // and waits in `convert_into` until `remaining == 0` before releasing borrows.
+                        // SAFETY: `j.y_ptr` stays valid for `j.y_len` bytes while `convert_into` waits on `remaining == 0`.
                         let y = unsafe { std::slice::from_raw_parts(j.y_ptr.0, j.y_len) };
+                        // SAFETY: `j.u_ptr` stays valid for `j.u_len` bytes while `convert_into` waits on `remaining == 0`.
                         let u = unsafe { std::slice::from_raw_parts(j.u_ptr.0, j.u_len) };
+                        // SAFETY: `j.v_ptr` stays valid for `j.v_len` bytes while `convert_into` waits on `remaining == 0`.
                         let v = unsafe { std::slice::from_raw_parts(j.v_ptr.0, j.v_len) };
+                        // SAFETY: Each worker receives a disjoint `out` row slice via `split_at_mut` until `remaining == 0`.
                         let out = unsafe { std::slice::from_raw_parts_mut(ws.out_ptr.0, ws.out_len) };
                         convert_rows(y, u, v, out, ws.row_start, j.w, j.cw, ws.row_start..ws.row_end);
                     }

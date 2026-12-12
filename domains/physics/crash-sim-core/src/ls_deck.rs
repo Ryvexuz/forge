@@ -487,15 +487,14 @@ pub fn build_normalized_deck(
         min_edge = min_edge.min(e_min);
         max_edge = max_edge.max(e_max);
 
-        if let Some(part) = part_map.get(&sh.pid) {
-            if let Some(mat) = mat_map.get(&part.mid) {
+        if let Some(part) = part_map.get(&sh.pid)
+            && let Some(mat) = mat_map.get(&part.mid) {
                 let c_wave = (mat.e() / (mat.ro() * (1.0 - mat.pr() * mat.pr())).max(1.0e-9))
                     .sqrt()
                     .max(1.0);
                 let l_char = (area / e_max.max(1.0e-9)).min(e_min);
                 cfl_dt = cfl_dt.min(l_char / c_wave);
             }
-        }
     }
 
     if !degenerate.is_empty() {

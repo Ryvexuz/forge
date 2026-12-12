@@ -448,7 +448,7 @@ fn rust_signatures(source: &str) -> Vec<Signature> {
         let Some((_, tail)) = line.split_once("extern \"C\" fn ") else {
             continue;
         };
-        if i == 0 || lines[i - 1].trim() != "#[no_mangle]" {
+        if i == 0 || lines[i - 1].trim() != "#[unsafe(no_mangle)]" {
             continue;
         }
         let signature = std::iter::once(tail)
@@ -575,7 +575,7 @@ fn capi_symbols_match_header() {
     // and reordered prototypes must all change the comparison.
     let wrong_type = header.replace("double *out_value", "uint64_t *out_value");
     assert_ne!(functions, header_signatures(&wrong_type).expect("wrong_type"));
-    let extra = "\n#[no_mangle]\npub extern \"C\" fn tl_debug_count() -> i32 { 0 }\n";
+    let extra = "\n#[unsafe(no_mangle)]\npub extern \"C\" fn tl_debug_count() -> i32 { 0 }\n";
     assert_ne!(functions, rust_signatures(&format!("{rust}{extra}")));
     let missing_code = header.replace("#define TL_ERR_EVAL -12\n", "");
     assert_ne!(codes, constants(&missing_code, false));

@@ -29,10 +29,12 @@ unsafe impl GlobalAlloc for CountingAlloc {
         if IN_CALLBACK.try_with(Cell::get).unwrap_or(false) {
             ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
         }
+        // SAFETY: Caller upholds `GlobalAlloc::alloc` invariants on `layout`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Caller upholds `GlobalAlloc::dealloc` invariants on `ptr` and `layout`.
         unsafe { System.dealloc(ptr, layout) }
     }
 }

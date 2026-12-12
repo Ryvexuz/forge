@@ -39,11 +39,11 @@ mod app {
             peak_pagefile_usage: usize,
         }
         #[link(name = "kernel32")]
-        extern "system" {
+        unsafe extern "system" {
             fn GetCurrentProcess() -> *mut core::ffi::c_void;
         }
         #[link(name = "psapi")]
-        extern "system" {
+        unsafe extern "system" {
             fn K32GetProcessMemoryInfo(
                 process: *mut core::ffi::c_void,
                 ppsmem_counters: *mut ProcessMemoryCounters,
@@ -54,6 +54,7 @@ mod app {
             cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
             ..Default::default()
         };
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `pmc` is initialized with `cb`.
         let ok = unsafe {
             K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb)
         };

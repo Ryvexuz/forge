@@ -403,11 +403,10 @@ fn script(result: &RaceResult, inputs: &[CarControls]) -> Result<String, String>
         let end_ms = (result.substeps / result.control_substeps)
             .checked_mul(CONTROL_MS)
             .ok_or("input script end timestamp overflow")?;
-        if last_ms != Some(end_ms) {
-            if let Some(c) = inputs.last() {
+        if last_ms != Some(end_ms)
+            && let Some(c) = inputs.last() {
                 text.push_str(&line(end_ms, c));
             }
-        }
     }
     Ok(text)
 }

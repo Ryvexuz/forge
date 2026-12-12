@@ -180,12 +180,15 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
             Err(DynLibError::InvalidPath { .. })
         ));
         let sys_lib = DynLib::open_system_library(dll_name).unwrap();
+        // SAFETY: `raw_handle` is only checked for nullness while `sys_lib` is alive.
         assert!(unsafe { !sys_lib.raw_handle().is_null() });
 
         // 2. Open via open_in_dir (LoadLibraryExW with DLL_LOAD_DIR | DEFAULT_DIRS).
         let by_dir = DynLib::open_in_dir(&sys32, dll_name).unwrap();
         let get_pid: unsafe extern "system" fn() -> u32 =
+            // SAFETY: `GetCurrentProcessId` in kernel32.dll matches `unsafe extern "system" fn() -> u32`.
             unsafe { by_dir.symbol(c"GetCurrentProcessId") }.unwrap();
+        // SAFETY: `get_pid` is a valid kernel32 entry point with no preconditions.
         assert_eq!(unsafe { get_pid() }, std::process::id());
 
         // 3. Canonicalized \\?\ path is normalized cleanly.
@@ -195,22 +198,27 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
 
         // 4. Symbol error cases (missing symbol, empty CStr, interior NUL, wrong type size).
         assert!(matches!(
+            // SAFETY: Symbol lookup tests non-existent symbol error path without calling it.
             unsafe { by_dir.symbol::<unsafe extern "system" fn() -> u32>(c"NonExistentBroadswordSym") },
             Err(DynLibError::SymbolNotFound { symbol, .. }) if symbol == "NonExistentBroadswordSym"
         ));
         assert!(matches!(
+            // SAFETY: Symbol lookup tests empty symbol validation without dereferencing.
             unsafe { by_dir.symbol::<unsafe extern "system" fn() -> u32>(c"") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
         assert!(matches!(
+            // SAFETY: Symbol lookup tests empty string validation without dereferencing.
             unsafe { by_dir.symbol_str::<unsafe extern "system" fn() -> u32>("") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
         assert!(matches!(
+            // SAFETY: Symbol lookup tests interior-NUL validation without dereferencing.
             unsafe { by_dir.symbol_str::<unsafe extern "system" fn() -> u32>("GetCurrent\0ProcessId") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
         assert!(matches!(
+            // SAFETY: Symbol lookup tests type-size mismatch validation without dereferencing.
             unsafe { by_dir.symbol::<u32>(c"GetCurrentProcessId") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
@@ -220,7 +228,9 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
             for _ in 0..4 {
                 scope.spawn(|| {
                     let f: unsafe extern "system" fn() -> u32 =
+                        // SAFETY: `by_dir` stays alive across scoped threads and `GetCurrentProcessId` matches signature.
                         unsafe { by_dir.symbol(c"GetCurrentProcessId") }.unwrap();
+                    // SAFETY: Calling `GetCurrentProcessId` is thread-safe and has no preconditions.
                     assert_eq!(unsafe { f() }, std::process::id());
                 });
             }
@@ -230,31 +240,40 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
         static LEAKED: OnceLock<&'static DynLib> = OnceLock::new();
         let leaked = *LEAKED.get_or_init(|| sys_lib.leak());
         let f: unsafe extern "system" fn() -> u32 =
+            // SAFETY: `leaked` is permanently resident and `GetCurrentProcessId` matches signature.
             unsafe { leaked.symbol(c"GetCurrentProcessId") }.unwrap();
+        // SAFETY: Calling `GetCurrentProcessId` has no preconditions.
         assert_eq!(unsafe { f() }, std::process::id());
     }
 
     #[cfg(unix)]
     {
         let libc = open_system_libc();
+        // SAFETY: `raw_handle` is only checked for nullness while `libc` is alive.
         assert!(unsafe { !libc.raw_handle().is_null() });
 
+        // SAFETY: `getpid` in libc matches `unsafe extern "C" fn() -> i32`.
         let getpid: unsafe extern "C" fn() -> i32 = unsafe { libc.symbol(c"getpid") }.unwrap();
+        // SAFETY: `getpid` is async-signal-safe and has no preconditions.
         assert_eq!(unsafe { getpid() }, std::process::id() as i32);
 
         assert!(matches!(
+            // SAFETY: Symbol lookup tests non-existent symbol error path without calling it.
             unsafe { libc.symbol::<unsafe extern "C" fn() -> i32>(c"NonExistentBroadswordSym") },
             Err(DynLibError::SymbolNotFound { symbol, .. }) if symbol == "NonExistentBroadswordSym"
         ));
         assert!(matches!(
+            // SAFETY: Symbol lookup tests empty symbol validation without dereferencing.
             unsafe { libc.symbol::<unsafe extern "C" fn() -> i32>(c"") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
         assert!(matches!(
+            // SAFETY: Symbol lookup tests empty string validation without dereferencing.
             unsafe { libc.symbol_str::<unsafe extern "C" fn() -> i32>("get\0pid") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
         assert!(matches!(
+            // SAFETY: Symbol lookup tests type-size mismatch validation without dereferencing.
             unsafe { libc.symbol::<u32>(c"getpid") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
@@ -263,7 +282,9 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
             for _ in 0..4 {
                 scope.spawn(|| {
                     let f: unsafe extern "C" fn() -> i32 =
+                        // SAFETY: `libc` stays alive across scoped threads and `getpid` matches signature.
                         unsafe { libc.symbol(c"getpid") }.unwrap();
+                    // SAFETY: Calling `getpid` is thread-safe and has no preconditions.
                     assert_eq!(unsafe { f() }, std::process::id() as i32);
                 });
             }
@@ -271,7 +292,9 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
 
         static LEAKED: OnceLock<&'static DynLib> = OnceLock::new();
         let leaked = *LEAKED.get_or_init(|| libc.leak());
+        // SAFETY: `leaked` is permanently resident and `getpid` matches signature.
         let f: unsafe extern "C" fn() -> i32 = unsafe { leaked.symbol(c"getpid") }.unwrap();
+        // SAFETY: Calling `getpid` has no preconditions.
         assert_eq!(unsafe { f() }, std::process::id() as i32);
     }
 }
@@ -283,7 +306,9 @@ fn dynlib_compiled_cdylib_canonical_path_and_drop_unload() {
 
     let lib = DynLib::open_in_dir(tmp.path(), &filename).unwrap();
     let add_fn: unsafe extern "C" fn(i32, i32) -> i32 =
+        // SAFETY: `broadsword_dynlib_add` in the test cdylib has signature `extern "C" fn(i32, i32) -> i32`.
         unsafe { lib.symbol(c"broadsword_dynlib_add") }.unwrap();
+    // SAFETY: `broadsword_dynlib_add` is pure integer addition with `lib` kept alive.
     assert_eq!(unsafe { add_fn(19, 23) }, 42);
     drop(lib);
 
@@ -292,7 +317,9 @@ fn dynlib_compiled_cdylib_canonical_path_and_drop_unload() {
     let lib2 = DynLib::open_path(&canon).unwrap();
     assert!(!lib2.path().to_string_lossy().starts_with(r"\\?\"));
     let add_fn2: unsafe extern "C" fn(i32, i32) -> i32 =
+        // SAFETY: `broadsword_dynlib_add` in the test cdylib has signature `extern "C" fn(i32, i32) -> i32`.
         unsafe { lib2.symbol_str("broadsword_dynlib_add") }.unwrap();
+    // SAFETY: `broadsword_dynlib_add` is pure integer addition with `lib2` kept alive.
     assert_eq!(unsafe { add_fn2(-5, 12) }, 7);
     drop(lib2);
 

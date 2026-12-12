@@ -1,7 +1,8 @@
 [package]
 name = "game-runtime"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 publish = false
 description = "Fixed-timestep ECS runtime, live asset sync, A* navmesh, delta snapshot replication, and standalone portable build bundler (Node 4.1)."
 
@@ -18,3 +19,6 @@ window-input = { path = "../../../platform/window-input" }
 [[bin]]
 name = "broadsword-game"
 path = "src/bin/broadsword_game.rs"
+
+[lints]
+workspace = true

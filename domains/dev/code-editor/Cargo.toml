@@ -1,15 +1,19 @@
 [package]
 name = "code-editor"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../../../core/foundation" }
-tree-sitter = "0.27"
-tree-sitter-rust = "0.24"
-tree-sitter-python = "0.25"
-tree-sitter-json = "0.24"
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-json = { workspace = true }
 
 [[example]]
 name = "editorcheck"
 path = "examples/editorcheck/main.rs"
+
+[lints]
+workspace = true

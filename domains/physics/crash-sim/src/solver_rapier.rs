@@ -380,8 +380,8 @@ impl Solver for RapierSoftSolver {
             return;
         }
 
-        if self.world.is_none() || self.nodes != pos.len() || self.beams != beams.len() {
-            if let Err(msg) = self.build(pos, &nv, beams, mass) {
+        if (self.world.is_none() || self.nodes != pos.len() || self.beams != beams.len())
+            && let Err(msg) = self.build(pos, &nv, beams, mass) {
                 self.fail(format!(
                     "rapier solver build failed at substep {substep}: {msg}"
                 ));
@@ -389,7 +389,6 @@ impl Solver for RapierSoftSolver {
                 self.pos_scratch = np;
                 return;
             }
-        }
         let world = self.world.as_mut().expect("soft body was just built");
         let handle = self.body.expect("soft body handle");
         world.gravity = Vector::new(0.0, -gf, 0.0);

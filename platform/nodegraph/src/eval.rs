@@ -252,16 +252,16 @@ impl SoaState {
             return;
         }
 
-        if let Some(prev) = self.synced_eval_version {
-            if let Some(deltas) = graph.deltas_since(prev) {
+        if let Some(prev) = self.synced_eval_version
+            && let Some(deltas) = graph.deltas_since(prev) {
                 let only_params = deltas
                     .iter()
                     .all(|d| matches!(d, GraphDelta::SetParam(_)));
                 if only_params {
                     if deltas.len() * 10 >= self.n_nodes.max(1) * 3 {
                         for d in deltas {
-                            if let GraphDelta::SetParam(id) = d {
-                                if let Some(u) = self.id_map.get(*id) {
+                            if let GraphDelta::SetParam(id) = d
+                                && let Some(u) = self.id_map.get(*id) {
                                     let ui = u as usize;
                                     self.graph_revs[ui] = graph.revision(*id).unwrap_or(0);
                                     if let Some(node) = graph.node(*id) {
@@ -271,7 +271,6 @@ impl SoaState {
                                         }
                                     }
                                 }
-                            }
                         }
                         self.clean.fill(false);
                         self.synced_eval_version = Some(g_ver);
@@ -281,8 +280,8 @@ impl SoaState {
                     let ep = self.epoch;
                     self.queue.clear();
                     for d in deltas {
-                        if let GraphDelta::SetParam(id) = d {
-                            if let Some(u) = self.id_map.get(*id) {
+                        if let GraphDelta::SetParam(id) = d
+                            && let Some(u) = self.id_map.get(*id) {
                                 let ui = u as usize;
                                 self.graph_revs[ui] = graph.revision(*id).unwrap_or(0);
                                 if let Some(node) = graph.node(*id) {
@@ -297,7 +296,6 @@ impl SoaState {
                                     self.queue.push(u);
                                 }
                             }
-                        }
                     }
                     let mut head = 0;
                     while head < self.queue.len() {
@@ -343,7 +341,6 @@ impl SoaState {
                 self.synced_eval_version = Some(g_ver);
                 return;
             }
-        }
 
         // Full rebuild (initial eval or delta log overflow / different graph version)
         self.rebuild_preserving_cache(graph, None, &BTreeSet::new());
@@ -1149,13 +1146,11 @@ impl Evaluator {
         if !self.pending_invalidations.is_empty() {
             let mut seen = BTreeSet::new();
             for &id in &self.pending_invalidations {
-                if seen.insert(id) {
-                    if let Some(u) = self.soa.id_map.get(id) {
-                        if self.soa.outputs[u as usize].is_some() {
+                if seen.insert(id)
+                    && let Some(u) = self.soa.id_map.get(id)
+                        && self.soa.outputs[u as usize].is_some() {
                             drop_count += 1;
                         }
-                    }
-                }
             }
         }
         self.soa.cached_len.saturating_sub(drop_count)

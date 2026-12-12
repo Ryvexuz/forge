@@ -1252,11 +1252,10 @@ pub fn parse_svg(svg: &str) -> Result<Scene, SvgError> {
                     "clipPath" => {
                         let mut st = parent_style;
                         apply_style_attrs(&mut st, &attrs, &["clipPathUnits"], "clipPath")?;
-                        if let Some(u) = find_attr(&attrs, "clipPathUnits") {
-                            if u != "userSpaceOnUse" {
+                        if let Some(u) = find_attr(&attrs, "clipPathUnits")
+                            && u != "userSpaceOnUse" {
                                 return Err(SvgError::Unsupported(format!("clipPathUnits:{u}")));
                             }
-                        }
                         let id = find_attr(&attrs, "id")
                             .ok_or_else(|| SvgError::InvalidValue("<clipPath> missing id".to_owned()))?
                             .to_owned();
@@ -1368,8 +1367,8 @@ pub fn parse_svg(svg: &str) -> Result<Scene, SvgError> {
                             }
                         };
 
-                        if can_fill {
-                            if let Some(paint_ref) = resolve_paint(
+                        if can_fill
+                            && let Some(paint_ref) = resolve_paint(
                                 &st.fill,
                                 &mut scene.gradients,
                                 &mut resolved_grads,
@@ -1388,10 +1387,9 @@ pub fn parse_svg(svg: &str) -> Result<Scene, SvgError> {
                                     path: path.clone(),
                                 });
                             }
-                        }
 
-                        if st.stroke_width > 0.0 {
-                            if let Some(paint_ref) = resolve_paint(
+                        if st.stroke_width > 0.0
+                            && let Some(paint_ref) = resolve_paint(
                                 &st.stroke,
                                 &mut scene.gradients,
                                 &mut resolved_grads,
@@ -1415,7 +1413,6 @@ pub fn parse_svg(svg: &str) -> Result<Scene, SvgError> {
                                     path,
                                 });
                             }
-                        }
                     }
                     other => return Err(SvgError::Unsupported(other.to_owned())),
                 }

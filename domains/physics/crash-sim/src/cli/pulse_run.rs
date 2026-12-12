@@ -119,12 +119,11 @@ pub(super) fn run_pulse(cfg: &Config, body: &Body, p: &PulseParams) -> i32 {
             return 2;
         }
     };
-    if let (Some(path), Some(csv)) = (&p.csv, &out.csv) {
-        if let Err(e) = std::fs::write(path, csv) {
+    if let (Some(path), Some(csv)) = (&p.csv, &out.csv)
+        && let Err(e) = std::fs::write(path, csv) {
             eprintln!("crash-sim: --pulse-csv {path}: {e}");
             return 1;
         }
-    }
     if let (true, Some((sim_s, wall_s))) = (p.timing, out.timing) {
         eprintln!(
             "timing: sim_s={sim_s:.4} wall_s={wall_s:.4} rtf={:.4}",

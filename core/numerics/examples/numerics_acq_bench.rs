@@ -17,8 +17,10 @@ static PEAK_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+// SAFETY: CountingAlloc forwards directly to System while tracking live bytes atomically.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: `layout` satisfies the GlobalAlloc precondition forwarded from caller.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -43,6 +45,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: `ptr` and `layout` were originally allocated by `System::alloc`.
         unsafe { System.dealloc(ptr, layout) };
     }
 }

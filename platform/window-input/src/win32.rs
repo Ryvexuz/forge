@@ -94,7 +94,7 @@ mod imp {
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> Hinstance;
         fn GetLastError() -> u32;
         fn SetDefaultDllDirectories(directoryFlags: u32) -> i32;
@@ -112,7 +112,7 @@ mod imp {
 
     #[allow(clashing_extern_declarations)]
     #[link(name = "user32")]
-    extern "system" {
+    unsafe extern "system" {
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
         fn CreateWindowExW(
             dwExStyle: u32,
@@ -170,8 +170,10 @@ mod imp {
     }
 
     extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Lresult {
+        // SAFETY: Reading `GWLP_USERDATA` from the `hwnd` passed to `wnd_proc` is valid.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SharedQueue;
         if !ptr.is_null() {
+            // SAFETY: `GWLP_USERDATA` points to `WindowHost::shared` and is cleared before `DestroyWindow` in `Drop`.
             let shared = unsafe { &*ptr };
             let t1_us = shared.clock.now_us();
             let mut map = shared.queues.borrow_mut();
@@ -286,6 +288,7 @@ mod imp {
                 }
             }
         }
+        // SAFETY: Forwards unhandled messages to `DefWindowProcW` with `wnd_proc`'s exact arguments.
         unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
     }
 
@@ -300,6 +303,7 @@ mod imp {
     impl WindowHost {
         pub fn new() -> Result<Self, WindowError> {
             harden_process_dll_search();
+            // SAFETY: Passing null returns the HINSTANCE of the current executable module.
             let hinstance = unsafe { GetModuleHandleW(core::ptr::null()) };
             let class_str = format!("BroadswordWindowClass_{}", std::process::id());
             let class_name = to_wide(&class_str);
@@ -320,8 +324,10 @@ mod imp {
                         lpsz_class_name: class_name.as_ptr(),
                         h_icon_sm: 0,
                     };
+                    // SAFETY: `wc` is fully initialized with valid `class_name` and `wnd_proc`.
                     let reg = unsafe { RegisterClassExW(&wc) };
                     if reg == 0 {
+                        // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
                         let err = unsafe { GetLastError() };
                         // ERROR_CLASS_ALREADY_EXISTS = 1410
                         if err != 1410 {
@@ -351,6 +357,7 @@ mod imp {
 
         pub fn create_window(&mut self, title: &str, width: i32, height: i32) -> Result<WindowId, WindowError> {
             let title_w = to_wide(title);
+            // SAFETY: `self.class_name` and `title_w` are NUL-terminated UTF-16 strings and `self.hinstance` is valid.
             let hwnd = unsafe {
                 CreateWindowExW(
                     0,
@@ -368,6 +375,7 @@ mod imp {
                 )
             };
             if hwnd == 0 {
+                // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
                 let err = unsafe { GetLastError() };
                 return Err(WindowError::OsError(format!("CreateWindowExW failed ({err})")));
             }
@@ -375,6 +383,7 @@ mod imp {
             self.next_id += 1;
 
             let shared_ptr: *const SharedQueue = &*self.shared;
+            // SAFETY: `hwnd` is a newly created window and `self.shared` outlives it until cleared in `Drop`.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared_ptr as isize);
             }
@@ -399,6 +408,7 @@ mod imp {
 
         pub fn is_alive(&self, id: WindowId) -> Result<bool, WindowError> {
             let hwnd = self.native_handle(id)?;
+            // SAFETY: `IsWindow` safely validates any HWND value.
             let os_alive = unsafe { IsWindow(hwnd) != 0 };
             let flag = self.shared.queues.borrow().get(&hwnd).map(|x| x.alive).unwrap_or(false);
             Ok(os_alive && flag)
@@ -407,6 +417,7 @@ mod imp {
         pub fn post_key(&self, id: WindowId, code: u32, down: bool) -> Result<(), WindowError> {
             let hwnd = self.native_handle(id)?;
             let msg = if down { WM_KEYDOWN } else { WM_KEYUP };
+            // SAFETY: `hwnd` is an owned window handle and `PostMessageW` posts a value message with no pointer payload.
             let ok = unsafe { PostMessageW(hwnd, msg, code as usize, 1) };
             if ok == 0 {
                 return Err(WindowError::OsError("PostMessageW key failed".into()));
@@ -417,6 +428,7 @@ mod imp {
         pub fn post_mouse_move(&self, id: WindowId, x: i32, y: i32) -> Result<(), WindowError> {
             let hwnd = self.native_handle(id)?;
             let lp = (((y as i16 as u16) as isize) << 16) | ((x as i16 as u16) as isize);
+            // SAFETY: `hwnd` is an owned window handle and `PostMessageW` posts a packed coordinate message.
             let ok = unsafe { PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp) };
             if ok == 0 {
                 return Err(WindowError::OsError("PostMessageW mouse move failed".into()));
@@ -428,6 +440,7 @@ mod imp {
             let hwnd = self.native_handle(id)?;
             let t0_us = self.shared.clock.now_us();
             let lp = (((y as i16 as u16) as isize) << 16) | ((x as i16 as u16) as isize);
+            // SAFETY: `hwnd` is an owned window handle and `PostMessageW` posts scalar timestamp and coordinate values.
             let ok = unsafe { PostMessageW(hwnd, WM_APP_LATENCY_PROBE, t0_us as usize, lp) };
             if ok == 0 {
                 return Err(WindowError::OsError("PostMessageW latency probe failed".into()));
@@ -437,7 +450,9 @@ mod imp {
 
         pub fn pump_messages(&self) {
             let mut msg = Msg::default();
+            // SAFETY: `msg` is initialized on the stack for `PeekMessageW`.
             while unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) } != 0 {
+                // SAFETY: `msg` was populated by `PeekMessageW` and is dispatched on the owning UI thread.
                 unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -456,6 +471,7 @@ mod imp {
     impl Drop for WindowHost {
         fn drop(&mut self) {
             for (_, hwnd) in self.id_to_hwnd.drain() {
+                // SAFETY: Clears `GWLP_USERDATA` before destroying `hwnd` so `wnd_proc` never dereferences `self.shared` after drop.
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     DestroyWindow(hwnd);

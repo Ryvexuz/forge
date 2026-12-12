@@ -143,11 +143,10 @@ impl SurfacePresenter {
                 raw_window_handle,
             };
             // SAFETY: caller upholds handle validity.
-            if let Ok(surface) = unsafe { ctx.instance.create_surface_unsafe(target) } {
-                if ctx.adapter.is_surface_supported(&surface) {
+            if let Ok(surface) = unsafe { ctx.instance.create_surface_unsafe(target) }
+                && ctx.adapter.is_surface_supported(&surface) {
                     return Self::finish_init(ctx, surface, width, height);
                 }
-            }
         }
 
         // SAFETY: caller upholds handle validity.

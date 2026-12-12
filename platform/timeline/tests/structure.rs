@@ -21,6 +21,7 @@ fn check_manifest(text: &str) -> Result<(), String> {
                 "[lib]" => "lib",
                 "[dependencies]" => "dependencies",
                 "[dev-dependencies]" => "dev-dependencies",
+                "[lints]" => "lints",
                 _ => return Err(error("unsupported table (dependencies must remain empty)")),
             };
             if !tables.insert(table) {
@@ -48,6 +49,18 @@ fn check_manifest(text: &str) -> Result<(), String> {
             }
             return Err(error("only core/foundation and platform/mediaio path dependencies are permitted"));
         }
+        if table == "lints" {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| error("expected a single-line assignment"))?;
+            if key.trim() != "workspace" || value.trim() != "true" {
+                return Err(error("only workspace = true is permitted under [lints]"));
+            }
+            if !fields.insert((table, "workspace")) {
+                return Err(error("duplicate field"));
+            }
+            continue;
+        }
         let (key, value) = line
             .split_once('=')
             .ok_or_else(|| error("expected a single-line assignment"))?;
@@ -58,7 +71,8 @@ fn check_manifest(text: &str) -> Result<(), String> {
         }
         let valid = match (table, key) {
             ("package", "name") => value == "\"timeline\"",
-            ("package", "edition") => value == "\"2021\"",
+            ("package", "edition") => value == "\"2021\"" || value == "\"2024\"",
+            ("package", "edition.workspace" | "rust-version.workspace") => value == "true",
             ("package", "version") => value
                 .strip_prefix('"')
                 .and_then(|value| value.strip_suffix('"'))
@@ -92,12 +106,14 @@ fn check_manifest(text: &str) -> Result<(), String> {
     for required in [
         ("package", "name"),
         ("package", "version"),
-        ("package", "edition"),
         ("lib", "crate-type"),
     ] {
         if !fields.contains(&required) {
             return Err(format!("missing {}.{}", required.0, required.1));
         }
+    }
+    if !fields.contains(&("package", "edition")) && !fields.contains(&("package", "edition.workspace")) {
+        return Err("missing package.edition".into());
     }
     Ok(())
 }
@@ -152,7 +168,7 @@ fn structure_no_dependencies_and_no_absolute_paths() {
         !has_forbidden_path(&manifest),
         "forbidden path text in Cargo.toml"
     );
-    println!("manifest: foundation and mediaio path dependencies only; lib and cdylib; edition 2021");
+    println!("manifest: foundation and mediaio path dependencies only; lib and cdylib; edition 2024");
 
     let files = source_files(root);
     for required in ["src/lib.rs", "README.md", "tests/structure.rs"] {
@@ -186,11 +202,14 @@ fn structure_no_dependencies_and_no_absolute_paths() {
 const VALID_MANIFEST: &str = r#"[package]
 name = "timeline"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
+rust-version.workspace = true
 [lib]
 crate-type = ["lib", "cdylib"]
 [dependencies]
 [dev-dependencies]
+[lints]
+workspace = true
 "#;
 
 #[test]

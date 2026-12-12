@@ -688,7 +688,7 @@ impl ThinShellSim {
         // Self-contact via sorted spatial hash (rebuild sorted buckets every ~10 us physical interval)
         if self.cfg.self_contact_enabled && self.cfg.self_contact_thickness_m > 0.0 {
             let sc_stride = (1.0e-5 / h.max(1.0e-9)).round().clamp(1.0, 16.0) as usize;
-            if !advance_state || self.sc_step_counter % sc_stride == 0 || self.sc_cells.is_empty() {
+            if !advance_state || self.sc_step_counter.is_multiple_of(sc_stride) || self.sc_cells.is_empty() {
                 self.rebuild_self_contact_grid();
             }
             if advance_state {
@@ -1527,6 +1527,7 @@ pub fn mesh_from_lsdyna(deck: &NormalizedVehicleDeck) -> Result<ThinShellMeshInp
 
 /// Builds a meshed rectangular cantilever plate along `+X` `[0, length_m]` x `[-width_m/2, width_m/2]`
 /// in the `XY` plane (`Z = 0` normal), clamped at `x = 0`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_cantilever_plate(
     length_m: f64,
     width_m: f64,
@@ -1680,9 +1681,9 @@ pub fn build_box_column(
 
     let mut sim = ThinShellSim::new(nodes, elements, Vec::new(), Some(length_m + 0.002), cfg);
     // Add backing mass on top of element tributary mass at ix == 0
-    for ir in 0..n_ring {
-        sim.nodes[ir].mass += back_node_mass;
-        sim.nodes[ir].inertia += back_node_mass * 0.01;
+    for node in &mut sim.nodes[..n_ring] {
+        node.mass += back_node_mass;
+        node.inertia += back_node_mass * 0.01;
     }
     sim.record_initial_energy();
     sim

@@ -705,22 +705,19 @@ where
     F: FnMut(&str) -> Option<String>,
 {
     let env_name = lib.env_var();
-    if let Some(val) = env_fn(env_name) {
-        if !val.is_empty() {
+    if let Some(val) = env_fn(env_name)
+        && !val.is_empty() {
             return resolve_under_root(root, env_name, &val).map(Some);
         }
-    }
     let compat_name = lib.compat_env_var();
-    if let Some(val) = env_fn(compat_name) {
-        if !val.is_empty() {
+    if let Some(val) = env_fn(compat_name)
+        && !val.is_empty() {
             return resolve_under_root(root, compat_name, &val).map(Some);
         }
-    }
-    if let Some(native_root) = env_fn(FORGE_NATIVE_ROOT_ENV) {
-        if !native_root.trim().is_empty() {
+    if let Some(native_root) = env_fn(FORGE_NATIVE_ROOT_ENV)
+        && !native_root.trim().is_empty() {
             return resolve_under_native_root(&native_root, lib).map(Some);
         }
-    }
     Ok(None)
 }
 
@@ -771,22 +768,20 @@ pub fn resolve_from_manifest_or_cwd(
     manifest_dir: Option<&str>,
 ) -> Result<PathBuf, NativeError> {
     let mut candidates = Vec::new();
-    if let Some(dir) = manifest_dir {
-        if !dir.trim().is_empty() {
+    if let Some(dir) = manifest_dir
+        && !dir.trim().is_empty() {
             let p = Path::new(dir);
             if p.exists() {
                 candidates.push(p.to_path_buf());
             }
         }
-    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent() {
             candidates.push(parent.to_path_buf());
         }
-    }
 
     let mut last_err: Option<NativeError> = None;
     for start in &candidates {
@@ -839,13 +834,11 @@ where
     let probe_dir = start_dir
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok());
-    if let Some(dir) = probe_dir {
-        if let Ok(loc) = NativeLocator::discover_with_env(&dir, &mut env_fn) {
-            if let Ok(scratch) = loc.resolve_config_key("scratch_dir") {
+    if let Some(dir) = probe_dir
+        && let Ok(loc) = NativeLocator::discover_with_env(&dir, &mut env_fn)
+            && let Ok(scratch) = loc.resolve_config_key("scratch_dir") {
                 return scratch;
             }
-        }
-    }
 
     if let Some(tmpdir) = env_fn("CARGO_TARGET_TMPDIR") {
         let trimmed = tmpdir.trim();

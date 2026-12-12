@@ -986,7 +986,7 @@ fn perm_sign(perm: &[usize]) -> f64 {
             cur = perm[cur];
             cycle_len += 1;
         }
-        if cycle_len % 2 == 0 {
+        if cycle_len.is_multiple_of(2) {
             sign = -sign;
         }
     }

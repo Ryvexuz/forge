@@ -261,6 +261,7 @@ pub struct EmbreeApi {
 
 // SAFETY: All function pointers are immutable process-wide addresses from the loaded `embree4` shared library.
 unsafe impl Send for EmbreeApi {}
+// SAFETY: All loaded Embree C-ABI function pointers are safe to share across threads.
 unsafe impl Sync for EmbreeApi {}
 
 static SHARED_EMBREE_API: OnceLock<Arc<EmbreeApi>> = OnceLock::new();
@@ -351,6 +352,7 @@ pub struct EmbreeDevice {
 
 // SAFETY: `RTCDevice` is thread-safe across Embree API calls and released once in `Drop`.
 unsafe impl Send for EmbreeDevice {}
+// SAFETY: `RTCDevice` supports concurrent immutable/API queries across threads.
 unsafe impl Sync for EmbreeDevice {}
 
 impl EmbreeDevice {
@@ -426,6 +428,7 @@ pub struct EmbreeScene {
 
 // SAFETY: Committed `RTCScene` queries (`rtcIntersect1`, `rtcOccluded1`) are thread-safe in Embree 4.
 unsafe impl Send for EmbreeScene {}
+// SAFETY: Committed `RTCScene` ray queries are thread-safe for shared concurrent access.
 unsafe impl Sync for EmbreeScene {}
 
 impl EmbreeScene {
@@ -482,6 +485,7 @@ impl EmbreeScene {
             )
         }
         .cast::<[f32; 3]>();
+        // SAFETY: `geom` is a valid newly created triangle geometry and `indices.len()` matches `RTC_FORMAT_UINT3`.
         let i_ptr = unsafe {
             (api.rtc_set_new_geometry_buffer)(
                 geom,

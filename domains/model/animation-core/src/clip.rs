@@ -231,14 +231,13 @@ pub fn parse_clip(text: &str) -> Result<AnimationClip, AnimError> {
 
     let name = name.ok_or_else(|| AnimError::MalformedFormat("missing name".into()))?;
     let duration = duration.ok_or_else(|| AnimError::MalformedFormat("missing duration".into()))?;
-    if let Some(expected) = expected_tracks {
-        if expected != tracks.len() {
+    if let Some(expected) = expected_tracks
+        && expected != tracks.len() {
             return Err(AnimError::MalformedFormat(format!(
                 "track count mismatch: declared {expected}, found {}",
                 tracks.len()
             )));
         }
-    }
     Ok(AnimationClip {
         name,
         duration,

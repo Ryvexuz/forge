@@ -140,7 +140,7 @@ fn explicit_modes_match_physics_on_cube_and_large_lattice() {
         assert!(max_dp < 1e-12, "{mode:?} lattice dp={max_dp}");
         assert!(max_dv < 1e-11, "{mode:?} lattice dv={max_dv}");
         if matches!(mode, BeamExecMode::ParallelColored | BeamExecMode::Auto) {
-            assert!(nc >= 2 && nc <= 32, "unexpected color count {nc}");
+            assert!((2..=32).contains(&nc), "unexpected color count {nc}");
         }
     }
 }

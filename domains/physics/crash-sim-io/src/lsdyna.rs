@@ -508,8 +508,8 @@ fn parse_single_source(
                     let eid = parse_i64_field(&fields, 0, None, file_label, line_no, "EID")?;
                     let pid = parse_i64_field(&fields, 1, None, file_label, line_no, "PID")?;
                     let mut nodes = [0i64; 8];
-                    for k in 0..8 {
-                        nodes[k] = parse_i64_field(&fields, 2 + k, None, file_label, line_no, "N")?;
+                    for (k, node) in nodes.iter_mut().enumerate() {
+                        *node = parse_i64_field(&fields, 2 + k, None, file_label, line_no, "N")?;
                     }
                     acc.solids.push(LsSolidElement { eid, pid, nodes });
                 } else {
@@ -522,8 +522,8 @@ fn parse_single_source(
                         let eid = parse_i64_field(&f1, 0, None, file_label, l1, "EID")?;
                         let pid = parse_i64_field(&f1, 1, None, file_label, l1, "PID")?;
                         let mut nodes = [0i64; 8];
-                        for k in 0..8 {
-                            nodes[k] = parse_i64_field(&f2, k, None, file_label, l2, "N")?;
+                        for (k, node) in nodes.iter_mut().enumerate() {
+                            *node = parse_i64_field(&f2, k, None, file_label, l2, "N")?;
                         }
                         acc.solids.push(LsSolidElement { eid, pid, nodes });
                         card_buf.clear();
@@ -1007,14 +1007,13 @@ impl LsDynaDeck {
 
         let mut warnings = Vec::new();
         for m in &materials {
-            if let LsMaterial::PiecewiseLinearPlasticity { lcss, .. } = m {
-                if *lcss > 0 && !curve_map.contains_key(lcss) {
+            if let LsMaterial::PiecewiseLinearPlasticity { lcss, .. } = m
+                && *lcss > 0 && !curve_map.contains_key(lcss) {
                     return Err(LsDynaError::MissingReference {
                         kind: "DEFINE_CURVE",
                         id: *lcss,
                     });
                 }
-            }
         }
 
         // Convert curve stress ordinates when referenced by MAT_024

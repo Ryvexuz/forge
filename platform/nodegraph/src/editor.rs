@@ -461,15 +461,14 @@ impl<'r> Editor<'r> {
                 }
             }
             EditorInput::ButtonUp => {
-                if let Some((id, start, anchor)) = self.drag.take() {
-                    if self.pointer != anchor {
+                if let Some((id, start, anchor)) = self.drag.take()
+                    && self.pointer != anchor {
                         let position = Position {
                             x: drag_coordinate(start.x, self.pointer.x, anchor.x),
                             y: drag_coordinate(start.y, self.pointer.y, anchor.y),
                         };
                         self.move_node(id, position)?;
                     }
-                }
             }
             EditorInput::Key(key) => match key {
                 Key::Delete => {

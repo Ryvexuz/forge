@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use mesh_kernel::gen::{
+use mesh_kernel::r#gen::{
     closed_box_with_triangles, icosphere, jittered_closed_mesh, GenerateError, Mesh, SeededRng,
 };
 
@@ -39,6 +39,7 @@ fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String>
             section = match path.as_slice() {
                 [name] if name == "package" => Some("package"),
                 [name] if name == "dependencies" => Some("dependencies"),
+                [name] if name == "lints" => Some("lints"),
                 [name] if DEPENDENCY_TABLES.contains(&name.as_str()) => None,
                 [target, selector] if target == "target" && !selector.is_empty() => None,
                 [target, selector, name]
@@ -87,6 +88,17 @@ fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String>
                     return Err(fail("unexpected version for approved dependency"));
                 }
             }
+        } else if section == Some("lints") {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| fail("malformed lints assignment"))?;
+            let path = key_path(key)?;
+            if path.as_slice() != ["workspace"] || value.trim() != "true" {
+                return Err(fail("only workspace = true is permitted under [lints]"));
+            }
+            if !package_keys.insert(vec!["lints".into(), "workspace".into()]) {
+                return Err(fail("duplicate lints key"));
+            }
         } else {
             if section != Some("package") {
                 return Err(fail(
@@ -97,7 +109,11 @@ fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String>
                 .split_once('=')
                 .ok_or_else(|| fail("malformed package assignment"))?;
             let path = key_path(key)?;
-            if path.len() != 1 || value.trim().is_empty() {
+            let valid_workspace_inherit = matches!(
+                path.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                ["edition", "workspace"] | ["rust-version", "workspace"]
+            ) && value.trim() == "true";
+            if (!valid_workspace_inherit && path.len() != 1) || value.trim().is_empty() {
                 return Err(fail("unsupported package assignment"));
             }
             if !package_keys.insert(path) {

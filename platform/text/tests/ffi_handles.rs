@@ -21,6 +21,7 @@ fn abi_handles_reject_null() {
 
     let mut out_u32 = 0u32;
     let mut out_usize = 0usize;
+    // SAFETY: Testing explicit null-handle error handling in the C-ABI entrypoints.
     unsafe {
         assert_eq!(
             text_ctx_load_font(std::ptr::null_mut(), std::ptr::null(), 0, &mut out_u32),
@@ -42,6 +43,7 @@ fn abi_handles_reject_null() {
 
     let ctx = text_ctx_create();
     assert!(!ctx.is_null());
+    // SAFETY: `ctx` is a live context handle and pointers are either valid byte slices or intentionally null for negative tests.
     unsafe {
         assert_eq!(
             text_ctx_load_font(ctx, std::ptr::null(), 10, &mut out_u32),
@@ -71,6 +73,7 @@ fn abi_full_layout_and_wire_roundtrip() {
     assert!(!ctx.is_null());
 
     let mut fid = 99u32;
+    // SAFETY: `ctx` is valid and `font_bytes`/`text` point to initialized byte slices for the duration of each FFI call.
     unsafe {
         assert_eq!(
             text_ctx_load_font(ctx, font_bytes.as_ptr(), font_bytes.len(), &mut fid),
