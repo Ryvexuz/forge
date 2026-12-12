@@ -278,80 +278,9 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) {
         };
         exit(run_pulse(&cfg, b, &params));
     }
-    if let Some(track_path) = track_path {
-        // A timed lap (docs/STAGE7.md, "The race program"): its own path, with the lap timer.
-        let other = summary
-            || events
-            || settle_report
-            || crumple_report
-            || drive_report
-            || cube_only
-            || slope_report
-            || slope_grip.is_some()
-            || slope_from.is_some()
-            || slope_to.is_some()
-            || cmin.is_some()
-            || cmax.is_some()
-            || cdrift.is_some()
-            || crumple_groups.is_some()
-            || by.is_some()
-            || hold.is_some()
-            || speed.is_some()
-            || rise.is_some()
-            || gain.is_some()
-            || lap_heading.is_some()
-            || lap_path.is_some()
-            || lap_close.is_some()
-            || imp_min.is_some()
-            || imp_max.is_some();
-        if other {
-            eprintln!("--track takes only --body, --input (or --live), --duration, --dt, --substeps, --gravity and, with --live, --trajectory-v2");
-            usage()
-        }
-        let grid = match (grid_slot, grid_gap) {
-            (Some(_), None) => {
-                eprintln!("--grid-slot needs --grid-gap");
-                usage()
-            }
-            (None, Some(_)) => {
-                eprintln!("--grid-gap in a single-car run needs --grid-slot");
-                usage()
-            }
-            (Some(k), Some(_)) if !(1..=3).contains(&k) => {
-                eprintln!("--grid-slot <k>: expected 1 to 3");
-                usage()
-            }
-            (Some(_), Some(gap)) if !gap.is_finite() || gap <= 0.0 => {
-                eprintln!("--grid-gap <m>: must be finite and above zero");
-                usage()
-            }
-            pair => pair.0.zip(pair.1),
-        };
-        let Some(b) = body.as_ref() else {
-            eprintln!("--track needs --body");
-            usage()
-        };
-        let mode = if live {
-            if input_path.is_some() || duration_given {
-                eprintln!("--track --live takes the input from stdin and ends at end of input, so it cannot be used with --input or --duration");
-                usage()
-            }
-            RaceMode::Live { v2: trajectory_v2 }
-        } else {
-            let Some(input) = input_path else {
-                eprintln!("--track needs --input (or --live)");
-                usage()
-            };
-            if trajectory_v2 {
-                eprintln!("--trajectory-v2 with --track needs --live");
-                usage()
-            }
-            RaceMode::File {
-                input,
-                duration_given,
-            }
-        };
-        exit(run_race(&cfg, b, &track_path, mode, grid));
+    if let Some(_track_path) = track_path {
+        eprintln!("--track moved to host/desktop-studio (`crash-race-cli`) per ADR 0005");
+        usage()
     }
     if live {
         // The live run has its own path: the input comes from stdin, the length from the input.

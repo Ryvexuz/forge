@@ -134,180 +134,22 @@ impl Json {
     }
 }
 
-struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
-}
-
-fn parse_json(text: &str) -> Json {
-    let mut p = Parser {
-        s: text.as_bytes(),
-        i: 0,
-    };
-    p.skip();
-    let v = p.value();
-    p.skip();
-    assert_eq!(p.i, p.s.len(), "trailing bytes at {}", p.i);
-    v
-}
-
-impl<'a> Parser<'a> {
-    fn skip(&mut self) {
-        while let Some(c) = self.peek() {
-            if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
-                self.i += 1;
-            } else {
-                break;
-            }
+fn to_json(v: foundation::json::JsonValue) -> Json {
+    match v {
+        foundation::json::JsonValue::Null => Json::Null,
+        foundation::json::JsonValue::Bool(b) => Json::Bool(b),
+        foundation::json::JsonValue::Int(i) => Json::Num(i.to_string()),
+        foundation::json::JsonValue::Float(f) => Json::Num(f.to_string()),
+        foundation::json::JsonValue::String(s) => Json::Str(s),
+        foundation::json::JsonValue::Array(a) => Json::Arr(a.into_iter().map(to_json).collect()),
+        foundation::json::JsonValue::Object(o) => {
+            Json::Obj(o.into_iter().map(|(k, v)| (k, to_json(v))).collect())
         }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.i).copied()
-    }
-
-    fn bump(&mut self) -> u8 {
-        let c = self.peek().expect("eof");
-        self.i += 1;
-        c
-    }
-
-    fn eat(&mut self, c: u8) -> bool {
-        if self.peek() == Some(c) {
-            self.i += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn value(&mut self) -> Json {
-        self.skip();
-        match self.peek().expect("value") {
-            b'n' => self.lit(b"null", Json::Null),
-            b't' => self.lit(b"true", Json::Bool(true)),
-            b'f' => self.lit(b"false", Json::Bool(false)),
-            b'"' => Json::Str(self.string()),
-            b'[' => self.array(),
-            b'{' => self.object(),
-            b'-' | b'0'..=b'9' => self.number(),
-            c => panic!("bad value {}", c as char),
-        }
-    }
-
-    fn lit(&mut self, word: &[u8], v: Json) -> Json {
-        for &c in word {
-            assert_eq!(self.bump(), c);
-        }
-        v
-    }
-
-    fn string(&mut self) -> String {
-        assert_eq!(self.bump(), b'"');
-        let mut out = String::new();
-        loop {
-            match self.bump() {
-                b'"' => return out,
-                b'\\' => match self.bump() {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let mut hex = 0u32;
-                        for _ in 0..4 {
-                            hex = (hex << 4) | hex_val(self.bump());
-                        }
-                        out.push(char::from_u32(hex).expect("bad unicode"));
-                    }
-                    c => panic!("bad escape {}", c as char),
-                },
-                c => out.push(c as char),
-            }
-        }
-    }
-
-    fn array(&mut self) -> Json {
-        assert_eq!(self.bump(), b'[');
-        let mut items = Vec::new();
-        self.skip();
-        if self.eat(b']') {
-            return Json::Arr(items);
-        }
-        loop {
-            items.push(self.value());
-            self.skip();
-            if self.eat(b']') {
-                return Json::Arr(items);
-            }
-            assert_eq!(self.bump(), b',');
-        }
-    }
-
-    fn object(&mut self) -> Json {
-        assert_eq!(self.bump(), b'{');
-        let mut items = Vec::new();
-        self.skip();
-        if self.eat(b'}') {
-            return Json::Obj(items);
-        }
-        loop {
-            self.skip();
-            let key = self.string();
-            self.skip();
-            assert_eq!(self.bump(), b':');
-            let value = self.value();
-            items.push((key, value));
-            self.skip();
-            if self.eat(b'}') {
-                return Json::Obj(items);
-            }
-            assert_eq!(self.bump(), b',');
-        }
-    }
-
-    fn number(&mut self) -> Json {
-        let start = self.i;
-        self.eat(b'-');
-        if self.eat(b'0') {
-            assert!(!matches!(self.peek(), Some(b'0'..=b'9')), "leading zero");
-        } else {
-            assert!(matches!(self.peek(), Some(b'1'..=b'9')), "digit");
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-        }
-        if self.eat(b'.') {
-            assert!(matches!(self.peek(), Some(b'0'..=b'9')), "fraction");
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.i += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.i += 1;
-            }
-            assert!(matches!(self.peek(), Some(b'0'..=b'9')), "exponent");
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.i += 1;
-            }
-        }
-        let text = std::str::from_utf8(&self.s[start..self.i]).unwrap();
-        text.parse::<f64>().expect(text);
-        Json::Num(text.to_string())
     }
 }
 
-fn hex_val(c: u8) -> u32 {
-    match c {
-        b'0'..=b'9' => (c - b'0') as u32,
-        b'a'..=b'f' => (c - b'a' + 10) as u32,
-        b'A'..=b'F' => (c - b'A' + 10) as u32,
-        _ => panic!("bad hex {}", c as char),
-    }
+fn parse_gltf_json(text: &str) -> Json {
+    to_json(foundation::json::parse_json(text).expect("valid glTF JSON"))
 }
 
 fn b64_decode(s: &str) -> Vec<u8> {
@@ -384,7 +226,7 @@ fn decode(text: &str) -> Decoded {
     assert!(text.ends_with('\n'));
     assert!(!text.contains("\"animations\""));
     assert!(!text.contains("\"skins\""));
-    let root = parse_json(text);
+    let root = parse_gltf_json(text);
     assert_eq!(root.get("asset").get("version").str(), "2.0");
     let generator = root
         .get("asset")
@@ -835,7 +677,7 @@ fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
         let min_y = frame.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
         assert_eq!(min_y, sample.min_y);
     }
-    let exported = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let exported = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(exported.structure, "cube");
     assert_eq!(exported.nodes, 8);
     assert_eq!(exported.frames.len(), samples.len());
@@ -878,7 +720,8 @@ fn a_cube_fall_matches_the_csv_run_and_lands_in_the_file() {
         Sim::new(Config {
             duration: 0.04,
             ..Default::default()
-        }),
+        })
+        .into(),
         false,
         DEFAULT_BEAM_RADIUS,
     )
@@ -893,7 +736,7 @@ fn an_untilted_cube_is_the_lattice_skin() {
         tilt: false,
         ..Default::default()
     };
-    let exported = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let exported = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(exported.structure, "skin");
     assert_eq!(exported.frames.len(), 1);
     assert_eq!(triangle_count(&decode(&exported.frames[0])), 12);
@@ -1058,7 +901,7 @@ fn a_huge_duration_is_refused_and_one_frame_past_the_cap_is_too() {
         duration: 1e20,
         ..Default::default()
     };
-    let err = export_sim(Sim::new(huge), false, DEFAULT_BEAM_RADIUS).unwrap_err();
+    let err = export_sim(Sim::new(huge).into(), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(err.contains("too many frames"), "{err}");
     assert!(err.contains(&MAX_FRAMES.to_string()), "{err}");
     assert!(!err.contains("overflow"), "{err}");
@@ -1069,7 +912,7 @@ fn a_huge_duration_is_refused_and_one_frame_past_the_cap_is_too() {
         dt: 0.01,
         ..Default::default()
     };
-    let err = export_sim(Sim::new(over), false, DEFAULT_BEAM_RADIUS).unwrap_err();
+    let err = export_sim(Sim::new(over).into(), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(
         err.contains(&format!("too many frames: {} ", MAX_FRAMES + 1)),
         "{err}"
@@ -1142,7 +985,7 @@ fn refusals_name_the_problem() {
         duration: 30.0,
         ..Default::default()
     };
-    let err = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap_err();
+    let err = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap_err();
     assert!(err.contains("too many frames"), "{err}");
     assert!(err.contains(&MAX_FRAMES.to_string()));
 
@@ -1399,8 +1242,8 @@ fn exported_directories_round_trip_through_the_player_grammar() {
     };
     let sim = Sim::new(cfg.clone());
     let start = sim.pos.clone();
-    let exported = export_sim(Sim::new(cfg.clone()), false, DEFAULT_BEAM_RADIUS).unwrap();
-    let again = export_sim(Sim::new(cfg), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let exported = export_sim(Sim::new(cfg.clone()).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let again = export_sim(Sim::new(cfg).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(again.manifest, exported.manifest);
     assert_eq!(again.frames, exported.frames);
     assert_eq!(exported.structure, "cube");
@@ -1428,7 +1271,7 @@ fn exported_directories_round_trip_through_the_player_grammar() {
         duration: 0.0,
         ..Default::default()
     };
-    let short = export_sim(Sim::new(held), false, DEFAULT_BEAM_RADIUS).unwrap();
+    let short = export_sim(Sim::new(held).into(), false, DEFAULT_BEAM_RADIUS).unwrap();
     assert_eq!(short.frames.len(), 1);
     let stale = std::fs::read(dir.join("frame_000004.gltf")).unwrap();
     write_gltf_replay(&dir, &short).unwrap();

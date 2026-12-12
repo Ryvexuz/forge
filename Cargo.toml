@@ -28,6 +28,12 @@ opt-level = 2
 # keeps debug-assertions and overflow-checks enabled while cutting dev test runtime sharply.
 opt-level = 2
 
+[profile.dev.package.crash-sim-core]
+opt-level = 2
+
+[profile.dev.package.crash-sim-io]
+opt-level = 2
+
 [profile.dev.package.soft-body]
 # Character cloth/hair/tissue XPBD turnaround dev tests take ~46s at opt-level = 0; opt-level = 2
 # preserves debug-assertions and overflow-checks while accelerating inner solver loops.

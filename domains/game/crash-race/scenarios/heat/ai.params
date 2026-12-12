@@ -1,0 +1,12 @@
+ai 1
+lookahead_k 0.6
+lookahead_min 3.0
+lookahead_max 12.0
+kp 0.8
+ki 0.3
+integral_max 2.0
+mu 0.6
+g 9.81
+a_accel 2.0
+a_brake 4.0
+v_max 15.0

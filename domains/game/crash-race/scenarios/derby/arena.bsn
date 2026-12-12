@@ -1,0 +1,7 @@
+bsn 1
+material pad stiffness 1 damping 0
+node 0 0 1 0 mass 1
+plane 30 0 0 -1 0 0
+plane -30 0 0 1 0 0
+plane 0 0 30 0 0 -1
+plane 0 0 -30 0 0 1

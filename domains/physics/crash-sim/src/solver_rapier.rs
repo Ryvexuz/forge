@@ -13,9 +13,9 @@
 //! The beam kick is explicit, so `Sim` keeps the Gershgorin step limit. The legacy symplectic
 //! Euler solver remains the default, so the cube CSV stays byte-identical.
 
-use crate::solver::{Solver, State};
-use crate::vec3::Vec3;
-use crate::{Beam, Plane, YIELD_EPS};
+use crash_sim_core::solver::{Solver, State};
+use crash_sim_core::vec3::Vec3;
+use crash_sim_core::{Beam, Plane, YIELD_EPS};
 use rapier3d::prelude::*;
 
 /// Coulomb coefficient for node contact with a rigid plane. Dry steel on concrete is about 0.5.

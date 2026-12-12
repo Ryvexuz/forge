@@ -1,70 +1,32 @@
-//! Starter crash sim: a cube of 8 nodes and 28 beams falling onto a ground plane.
-//!
-//! The default cube is symplectic Euler and stays byte-identical. `--solver rapier` steps
-//! the same nodes and beams with Rapier's soft-body solver (Parry contact, Coulomb friction,
-//! plastic edge rest lengths).
+//! Thin ADR 0005 physics facade over `crash-sim-core`, `crash-sim-io`, and `rapier3d`.
 
-pub mod agent;
-pub mod ai;
-pub mod ai_params;
-pub mod analysis;
-pub mod broadphase;
-pub mod cad;
-pub mod car_contact;
-pub mod collide;
-pub mod cora;
-pub mod diagnostic;
-pub mod format;
-pub mod gltf_export;
-pub mod input;
-pub mod lsdyna;
-pub mod menu;
-pub mod mesh;
-pub mod multi_car;
-pub mod net;
-mod physics;
-pub mod pipeline;
-pub mod pulse;
-pub mod race;
-pub mod race_hash;
-pub mod reference;
-pub mod replay;
-mod runner;
-pub mod save;
-pub mod sculpt;
-pub mod settings;
-pub mod settle;
-pub mod shell;
-mod sim;
-pub mod skin;
-pub mod solver;
-pub mod solver_implicit;
-pub mod solver_m5;
+pub mod rapier_voronoi;
+pub mod sim_compat;
 pub mod solver_rapier;
-pub mod sparse;
-pub mod speed_profile;
-pub mod statehash;
-pub mod structural;
-pub mod structural_shell;
-pub mod studio;
-pub mod thin_shell;
-pub mod track;
-pub mod track_mesh;
-pub mod trajectory;
-pub mod tune;
-pub mod vec3;
-pub mod vehicle;
-pub mod world;
 
-pub use format::{Body, ParseError};
-pub use physics::*;
-pub use runner::*;
-pub use sim::{
-    split_events_text, Beam, BreakEvent, Config, Cut, DebrisChunk, DebrisFragment, FractureEvent,
-    FractureKind, Sample, Sim, SplitEvent, Weld,
+pub use crash_sim_core::{
+    analysis, broadphase, cad, car_contact, collide, cora, multi_car, physics, pulse, race_hash,
+    reference, runner, settle, sim, solver, solver_implicit, solver_m5, sparse, statehash,
+    structural, structural_shell, thin_shell, tune, vec3, vehicle, Sim,
+};
+pub use crash_sim_io::{
+    diagnostic, format, gltf_export, input, lsdyna, mesh, pipeline, replay, sculpt, skin, studio,
+    trajectory,
 };
 
-pub(crate) use collide::Plane;
-pub(crate) use physics::clearly_within;
-pub(crate) use solver::{Solver, State, SymplecticEuler};
-pub(crate) use vec3::Vec3;
+pub use crash_sim_core::sim::{
+    split_events_text, Beam, BreakEvent, Config, Cut, DebrisChunk, DebrisFragment, FractureEvent,
+    FractureKind, Sample, SplitEvent, Weld,
+};
+pub use crash_sim_core::{
+    damped_step_error, events_text, fracture_events_text, max_stable_step,
+    physics::{max_strain_unbroken, YIELD_EPS},
+    run, run_body_checked_with_contact, run_body_report, run_checked,
+    run_checked_with_contact, stable_step_limit, stable_step_limit_with_cause, step_count, to_csv,
+    to_csv_with_broken, Binding, Body, Plane, Report, BEAM_DAMPING, BEAM_STIFFNESS, CSV_HEADER,
+    CSV_HEADER_BROKEN, FRICTION_RATE, GRAVITY, MAX_STRAIN_LIMIT, MIN_DT, NODE_MASS, RESTITUTION,
+    REST_SPEED, STIFFEST_MODE_EIGENVALUE, TILT_DEG,
+};
+
+pub use sim_compat::world;
+pub use world::{Action, Backend, Observation, World};

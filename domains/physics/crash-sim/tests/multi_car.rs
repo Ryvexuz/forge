@@ -716,7 +716,7 @@ fn momentum_scale(cars: &[Sim]) -> f64 {
 }
 
 fn total_energy(cars: &[Sim]) -> f64 {
-    cars.iter().map(Sim::total_energy).sum()
+    cars.iter().map(|s| s.total_energy()).sum()
 }
 
 fn step_contact(cars: &mut [Sim; 2], memory: &mut BTreeSet<ContactKey>) -> ContactReport {
@@ -861,7 +861,7 @@ fn contact_settings(h: f64) -> ContactSettings {
 }
 
 // Independent writer: scalar lists, not the production vector writer.
-fn car_words(sim: &Sim) -> Vec<u64> {
+fn car_words(sim: &crash_sim_core::Sim) -> Vec<u64> {
     let wheels = &sim.car.as_ref().unwrap().wheels;
     let mut words = vec![
         sim.pos.len() as u64,
@@ -900,7 +900,7 @@ fn car_words(sim: &Sim) -> Vec<u64> {
     words
 }
 
-fn assert_same_car(actual: &Sim, expected: &Sim, step: u64) {
+fn assert_same_car(actual: &crash_sim_core::Sim, expected: &crash_sim_core::Sim, step: u64) {
     assert_eq!(car_words(actual), car_words(expected), "step={step}");
     assert_eq!(
         actual.first_contact_s.map(f64::to_bits),
@@ -1337,7 +1337,7 @@ fn multi_sim_refuses_bad_construction_and_controls() {
     ));
 }
 
-fn car_word_count(sim: &Sim) -> usize {
+fn car_word_count(sim: &crash_sim_core::Sim) -> usize {
     3 + 6 * sim.pos.len()
         + sim
             .car

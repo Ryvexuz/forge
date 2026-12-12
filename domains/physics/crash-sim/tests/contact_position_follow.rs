@@ -8,12 +8,9 @@ use crash_sim::car_contact::{
 };
 use crash_sim::collide::Plane;
 use crash_sim::format::parse;
-use crash_sim::input::Script;
-use crash_sim::net::session::{Input, LockstepSim};
-use crash_sim::race::lockstep::{LockstepRace, LockstepSetup};
-use crash_sim::track::Track;
 use crash_sim::vec3::Vec3;
-use crash_sim::{Beam, Config, Sim};
+use crash_sim::{Beam, Config};
+use crash_sim_core::Sim;
 
 #[derive(Clone)]
 struct Chassis {
@@ -598,6 +595,7 @@ fn head_on_follow_keeps_full_state_energy_and_momentum() {
     );
 }
 
+#[test]
 fn check_touching_memory() {
     // Outside/outside end-cap chord adapted from multi_car's grazing refusal.
     // At its midpoint the relative y is zero and the distance is 0.1249,
@@ -682,81 +680,4 @@ fn check_touching_memory() {
     assert!(keys.is_empty());
     drop(views);
     assert_eq!(state_bits(&cars), before);
-}
-
-#[test]
-fn follow_pair_had_impulse_before_refusal() {
-    check_touching_memory();
-    // Same scene, delay and exact-thousandths inputs as two_car_sweep.rs.
-    // Every contact substep now uses the previous substep's impulse keys.
-    let cfg = Config::default();
-    let body = parse(include_str!("../scenarios/car_basic.bsn")).unwrap();
-    let track = Track::parse(include_str!("../scenarios/tracks/oval.track")).unwrap();
-    let scripts = [
-        include_str!("../scenarios/full_brake.input"),
-        include_str!("../scenarios/tracks/oval_lap.input"),
-    ]
-    .map(|text| {
-        Script::parse(text)
-            .unwrap()
-            .lines()
-            .iter()
-            .map(|line| {
-                let convert = |v: f64| {
-                    let m = (v * 1000.0).round();
-                    assert_eq!(m / 1000.0, v, "input line {}: value {v}", line.number);
-                    m as i32
-                };
-                (
-                    line.t,
-                    Input {
-                        throttle: convert(line.throttle),
-                        brake: convert(line.brake),
-                        steer: convert(line.steer),
-                    },
-                )
-            })
-            .collect::<Vec<_>>()
-    });
-    let mut race = LockstepRace::new(&LockstepSetup {
-        cfg: &cfg,
-        body: &body,
-        track: &track,
-        grid_gap_m: 10.0,
-    })
-    .unwrap();
-    assert!(race.multi().last_impulse_keys().is_empty());
-    let tol = cfg.dt / f64::from(cfg.substeps) * 1e-6;
-    for tick in 0..2000 {
-        let inputs = std::array::from_fn(|car| {
-            if tick < 6 {
-                return Input::NEUTRAL;
-            }
-            let t = (tick - 6) as f64 * cfg.dt + tol;
-            let script = &scripts[car];
-            let n = script.partition_point(|(time, _)| *time <= t);
-            script
-                .get(n.saturating_sub(1))
-                .map_or(Input::NEUTRAL, |(_, input)| *input)
-        });
-        race.step(tick, inputs);
-        assert!(
-            race.failure().is_none(),
-            "tick={tick} substep={} failure={:?} previous_impulses={:?}",
-            race.substeps(),
-            race.failure(),
-            race.multi().last_impulse_keys()
-        );
-        if tick == 99 || tick == 199 {
-            // Cross-platform pure-Rust `libm::tanh` hashes (replaces MSVC-only `ucrtbase`
-            // 0x8c76e69f8437f16d / 0x00bec3e589a2d5ec which differed by 1 ULP from Linux glibc).
-            let expected = if tick == 99 {
-                0x17f82ea810f0b278
-            } else {
-                0x1355d814ab6aeb0d
-            };
-            assert_eq!(race.state_hash(), expected, "tick={tick}");
-        }
-    }
-    println!("follow gate no_refusal");
 }

@@ -9,6 +9,26 @@ description = "Interactive Broadsword Studio desktop host with Win32 framebuffer
 name = "broadsword-studio"
 path = "src/main.rs"
 
+[[bin]]
+name = "derby"
+path = "src/bin/derby.rs"
+
+[[bin]]
+name = "heat"
+path = "src/bin/heat.rs"
+
+[[bin]]
+name = "pass"
+path = "src/bin/pass.rs"
+
+[[bin]]
+name = "sprint"
+path = "src/bin/sprint.rs"
+
+[[bin]]
+name = "crash-race-cli"
+path = "src/bin/crash_race_cli.rs"
+
 [dependencies]
 foundation = { path = "../../core/foundation" }
 window-input = { path = "../../platform/window-input" }
@@ -30,6 +50,11 @@ scene = { path = "../../core/scene" }
 mediaio = { path = "../../platform/mediaio" }
 brep-kernel = { path = "../../domains/cad/brep-kernel" }
 cam = { path = "../../domains/cad/cam" }
+constraint-sketch = { path = "../../domains/cad/constraint-sketch" }
+crash-sim-core = { path = "../../domains/physics/crash-sim-core" }
+crash-sim-io = { path = "../../domains/physics/crash-sim-io" }
+crash-sim = { path = "../../domains/physics/crash-sim" }
+crash-race = { path = "../../domains/game/crash-race" }
 code-editor = { path = "../../domains/dev/code-editor" }
 semantic-index = { path = "../../domains/dev/semantic-index" }
 fem = { path = "../../domains/sim/fem" }

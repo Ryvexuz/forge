@@ -1,6 +1,7 @@
+use crash_sim::physics::max_strain;
 use crash_sim::vec3::Vec3;
 use crash_sim::{
-    max_stable_step, max_strain, run, run_checked, to_csv, Config, Sample, Sim, BEAM_STIFFNESS, GRAVITY,
+    max_stable_step, run, run_checked, to_csv, Config, Sample, Sim, BEAM_STIFFNESS, GRAVITY,
     NODE_MASS,
 };
 use std::process::Command;

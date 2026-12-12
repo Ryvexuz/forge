@@ -1,0 +1,9 @@
+[package]
+name = "crash-sim-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+foundation = { path = "../../../core/foundation" }
+libm = "0.2.16"
+numerics = { path = "../../../core/numerics" }

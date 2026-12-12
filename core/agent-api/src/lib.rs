@@ -3,6 +3,7 @@
 pub mod capabilities;
 pub mod headless;
 pub mod json;
+pub mod mcp;
 pub mod protocol;
 
 use std::collections::{BTreeMap, BTreeSet};

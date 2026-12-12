@@ -2,6 +2,9 @@
 
 pub mod background_jobs;
 pub mod capability_pipeline;
+pub mod crash_agent;
+pub mod crash_cad;
+pub mod crash_race_host;
 pub mod live_viewport;
 pub mod modes_ui;
 pub mod sculpt;

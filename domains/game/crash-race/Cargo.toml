@@ -1,0 +1,11 @@
+[package]
+name = "crash-race"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+foundation = { path = "../../../core/foundation" }
+
+[[bin]]
+name = "crash-shell"
+path = "src/bin/crash_shell.rs"
