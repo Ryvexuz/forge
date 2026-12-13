@@ -137,6 +137,9 @@ impl DesktopStudioApp {
                     "libopenh264",
                     "-rc_mode",
                     "bitrate",
+                    // Keep small source-frame label changes legible at 720p.
+                    "-b:v",
+                    "4M",
                     "-pix_fmt",
                     "yuv420p",
                     "-af",

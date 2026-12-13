@@ -30,6 +30,62 @@ fn decode(path: &Path, options: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+// At 15.5 s, both 24 and 30000/1001 fps show source frame 465 followed by
+// 466. Only five foreground pixels in the last glyph distinguish these labels.
+// Test the actual movie: a correct raw frame can lose this edit in H.264.
+fn check_source_frame_transition(path: &Path) {
+    let gray = decode(
+        path,
+        &[
+            "-map",
+            "0:v:0",
+            "-vf",
+            "crop=212:16:32:296,format=gray",
+            "-frames:v",
+            "2",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+        ],
+    );
+    const SIZE: usize = 212 * 16;
+    assert_eq!(gray.len(), 2 * SIZE);
+    let mut fb = desktop_studio::viewport::StudioFramebuffer::new(1280, 720);
+    let mut label = |frame| {
+        fb.clear(0xff000000);
+        // The fixed-width numeric fields determine the last glyph's position.
+        fb.draw_text(
+            0,
+            2,
+            1,
+            &format!("ANM:0.00 AUD:+0.00 VID:F{frame}"),
+            0xffffffff,
+        );
+        fb.pixels()
+            .chunks_exact(1280)
+            .take(16)
+            .flat_map(|row| &row[..212])
+            .map(|px| *px as u8 > 127)
+            .collect::<Vec<_>>()
+    };
+    let before = label(465);
+    let after = label(466);
+    let mut changes = 0;
+    for i in 0..SIZE {
+        if before[i] != after[i] {
+            changes += 1;
+            let levels = (gray[i], gray[SIZE + i]);
+            assert_eq!(
+                (levels.0 > 127, levels.1 > 127),
+                (before[i], after[i]),
+                "F465 to F466 at pixel {i}: {levels:?}"
+            );
+        }
+    }
+    assert!(changes > 0, "source labels were indistinguishable");
+}
+
 fn check_reel(
     bpm: usize,
     start_seconds: f32,
@@ -61,6 +117,9 @@ fn check_reel(
     };
     assert!(previous == app.framebuffer().pixels());
     assert_eq!(live, app.timeline_sample);
+    if start_seconds == 15.5 {
+        check_source_frame_transition(&path);
+    }
     // Decode a narrow strip spanning the visible playhead. No frame-rate conversion.
     let video = decode(
         &path,
