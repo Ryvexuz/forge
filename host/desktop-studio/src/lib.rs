@@ -3158,6 +3158,10 @@ impl DesktopStudioApp {
         Ok(job_id)
     }
 
+    fn showing_fem(&self) -> bool {
+        self.active_studio == StudioId::SimAnalysis && self.playtest.is_none()
+    }
+
     pub fn select_studio(&mut self, studio: StudioId) {
         let mode = self
             .presets
@@ -3327,7 +3331,7 @@ impl DesktopStudioApp {
                 if !right_button && self.click_mode_ui(x, y)? {
                     return Ok(true);
                 }
-                if self.adaptive_enabled && point_in_viewport(x, y) {
+                if !self.showing_fem() && self.adaptive_enabled && point_in_viewport(x, y) {
                     let (norm_x, norm_y) = viewport_norm_coords(x, y);
                     match self.placement_tool {
                         PlacementTool::PlaceCrystal if !right_button => {
@@ -3466,6 +3470,7 @@ impl DesktopStudioApp {
                 if (self.sculpt_mode || self.placement_tool == PlacementTool::Sculpt)
                     && !right_button
                     && self.adaptive_enabled
+                    && !self.showing_fem()
                 {
                     if point_in_viewport(x, y) {
                         let (norm_x, norm_y) = viewport_norm_coords(x, y);
@@ -3478,6 +3483,7 @@ impl DesktopStudioApp {
                     && self.playtest.is_none()
                     && self.selected_entity_id.is_some()
                     && self.adaptive_enabled
+                    && !self.showing_fem()
                 {
                     if point_in_viewport(x, y) {
                         let (norm_x, norm_y) = viewport_norm_coords(x, y);
@@ -3729,7 +3735,7 @@ impl DesktopStudioApp {
             self.workspace.context.core_copies += 1;
         }
         self.verify_invariants()?;
-        if !self.paused && self.playtest.is_none() {
+        if !self.paused && self.playtest.is_none() && !self.showing_fem() {
             self.orbit_yaw += 0.04;
             if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
                 self.viewport_inspector.camera.orbit_immediate(0.04, 0.0);
@@ -3772,7 +3778,7 @@ impl DesktopStudioApp {
         self.last_cut = self.dag().select_cut(&camera_view, &self.cut_config);
 
         self.gpu_rgba_scratch.clear();
-        if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+        if !self.showing_fem() && self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
             let _ = self.ensure_live_viewport()?;
             if let Some(ref mut engine) = self.live_viewport {
                 let (rw, rh, rgba) = engine.render_step(
@@ -3786,7 +3792,7 @@ impl DesktopStudioApp {
                     upscale_rgba8_bilinear(rgba, rw, rh, VIEWPORT_3D_W, VIEWPORT_3D_H, &mut self.gpu_rgba_scratch);
                 }
             }
-        } else if self.adaptive_enabled
+        } else if !self.showing_fem() && self.adaptive_enabled
             && self.use_gpu_visbuffer
             && let Some(ref mut vis) = self.gpu_vis
         {

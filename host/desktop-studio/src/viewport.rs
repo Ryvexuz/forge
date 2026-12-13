@@ -1,6 +1,9 @@
 //! Software UI & lit 3D wireframe+shaded studio viewport renderer (`1280 x 720`)
 //! with live `adaptive-geom` depth-buffered Cluster DAG + Voxel GI rasterization.
 
+mod fem_view;
+pub(crate) use fem_view::stress_color;
+
 use std::time::Instant;
 
 use adaptive_geom::{CameraView, ClusterDag, CutSelection, VoxelBrickLod, VoxelGiGrid};
@@ -514,6 +517,12 @@ pub struct ViewportRenderState<'a> {
     pub camera_view: &'a CameraView,
 }
 
+impl ViewportRenderState<'_> {
+    fn showing_fem(&self) -> bool {
+        self.active_studio == StudioId::SimAnalysis && self.playtest_overlay.is_none()
+    }
+}
+
 pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderState<'_>) {
     let accent = studio_accent_color(state.active_studio);
     let bg_rgb = (fb.ui.layout.theme.bg >> 8) | 0xFF00_0000;
@@ -626,7 +635,12 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             1,
             &format!(
                 "yaw={:.2} pitch={:.2} zoom={:.2}x",
-                state.orbit_yaw, state.orbit_pitch, state.camera_zoom
+                state.orbit_yaw, state.orbit_pitch,
+                if state.showing_fem() {
+                    1.0 / state.camera_zoom
+                } else {
+                    state.camera_zoom
+                }
             ),
             rgb(174, 186, 210),
         );
@@ -745,6 +759,11 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             fb.draw_text(px + 22, cy + 34, 1, "Press [R] to execute.", rgb(200, 210, 230));
         }
         cy += 78;
+    }
+
+    if state.showing_fem() {
+        fem_view::inspector(fb, state, px + 12, cy, pw - 24, accent);
+        return;
     }
 
     // Adaptive Geometry & GPU VisBuffer telemetry card
@@ -899,7 +918,11 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         lx + 14,
         ly + 14,
         1,
-        "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  M:BIOME  L:SUN  N:ANIM  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  [Esc] Exit",
+        if state.showing_fem() {
+            "[1-9] Studio   [Drag/Arrows] Orbit   [Wheel] Zoom   [R] Solve   [Esc] Exit"
+        } else {
+            "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  M:BIOME  L:SUN  N:ANIM  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  [Esc] Exit"
+        },
         rgb(192, 204, 224),
     );
     let badge = format!("FRAME {:04}", state.frame_index);
@@ -974,7 +997,10 @@ fn render_3d_viewport(
         &format!("3D VIEWPORT // {}", state.preset.title.to_ascii_uppercase()),
         accent,
     );
-    let hdr_right = if let Some(insp) = state.viewport_inspector
+    let show_fem = state.showing_fem();
+    let hdr_right = if show_fem {
+        format!("FEM PREVIEW  |  ORTHOGRAPHIC  |  {:.2}x", 1.0 / state.camera_zoom)
+    } else if let Some(insp) = state.viewport_inspector
         && insp.quality_mode == ViewportQualityMode::PathTraced
     {
         format!(
@@ -1015,6 +1041,10 @@ fn render_3d_viewport(
     );
     let mut ui_elapsed = t_chrome.elapsed();
 
+    if show_fem {
+        fem_view::render(fb, state, clip);
+        return ui_elapsed;
+    }
     if state.adaptive_enabled {
         ui_elapsed += render_adaptive_viewport(fb, state, accent, clip);
         return ui_elapsed;
@@ -1972,22 +2002,8 @@ fn build_studio_scene(studio: StudioId, accent: u32, tris: &mut Vec<Tri3D>) {
             }
             push_box(tris, Vec3::new(0.0, -1.06, 0.0), Vec3::new(1.45, 0.10, 0.45), rgb(54, 68, 82), wire);
         }
-        StudioId::SimAnalysis => {
-            // Cantilever beam with FEM stress gradient (blue -> yellow -> red)
-            let stress_cols = [
-                rgb(235, 76, 68),
-                rgb(242, 148, 62),
-                rgb(232, 206, 68),
-                rgb(94, 198, 134),
-                rgb(72, 148, 232),
-            ];
-            push_box(tris, Vec3::new(-1.18, -0.15, 0.0), Vec3::new(0.24, 0.85, 0.62), rgb(88, 96, 114), wire);
-            for (i, &col) in stress_cols.iter().enumerate() {
-                let x = -0.72 + i as f32 * 0.46;
-                let bend_y = -0.02 * (i as f32) * (i as f32);
-                push_box(tris, Vec3::new(x, 0.10 + bend_y, 0.0), Vec3::new(0.21, 0.24, 0.26), col, rgb(255, 245, 210));
-            }
-        }
+        // The FEM viewport draws the solved surface directly.
+        StudioId::SimAnalysis => {}
         StudioId::DevSelfHost => {
             // Core hub + orbiting group module nodes
             push_octahedron(tris, Vec3::new(0.0, 0.0, 0.0), 0.52, accent, rgb(220, 255, 224));

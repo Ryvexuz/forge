@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::studio_shell::SimStudioState;
-use crate::studio_shell::interactive::BeamCase;
+use crate::studio_shell::interactive::{BeamCase, FemSurface, FemSurfaceNode};
 use agent_api::{
     AgentError, CapabilityContract, CapabilityOutcome, CapabilityProvider, ContractParameter,
     OutputFieldSpec, OutputShapeSpec, ProviderRegistry, ValidatedParams,
@@ -16,6 +16,7 @@ use fem::{
 };
 use foundation::json::{JsonValue as Json, to_json_canonical};
 use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec};
+use std::sync::Arc;
 
 use super::contract_from_registry;
 
@@ -147,6 +148,7 @@ pub fn execute_real_fem_solve_with_spec(
 }
 
 struct Study {
+    surface: Option<Arc<FemSurface>>,
     result: FemPipelineResult,
     profile_y: [f32; 16],
     stress_profile_pa: [f64; 16],
@@ -155,6 +157,65 @@ struct Study {
     constrained_dofs: usize,
     force_n: [f64; 3],
     load_location: &'static str,
+}
+
+// On a conforming mesh each interior face occurs twice. Split the remaining
+// faces at the actual quadratic edge nodes so deformation includes their DOFs.
+fn display_surface(
+    mesh: &TetMesh,
+    solid: &Tet10Mesh,
+    solution: &fem::Tet10Solution,
+    dims_m: [f64; 3],
+    peak_position_m: Option<[f64; 3]>,
+    reaction_y_n: [f64; 2],
+    load_location: &'static str,
+) -> Result<FemSurface, String> {
+    let mut boundary = std::collections::BTreeSet::new();
+    for &[a, b, c, d] in &mesh.tets {
+        for mut face in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
+            face.sort_unstable();
+            if !boundary.insert(face) {
+                boundary.remove(&face);
+            }
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut indices = vec![None; solid.nodes().len()];
+    let mut node = |id: usize, stress_pa: f64| {
+        *indices[id].get_or_insert_with(|| {
+            nodes.push(FemSurfaceNode {
+                position_m: solid.nodes()[id].to_array(),
+                displacement_m: std::array::from_fn(|j| solution.displacements[3 * id + j]),
+                stress_pa,
+            });
+            nodes.len() - 1
+        })
+    };
+    let peaks = &solution.vertex_peaks_pa;
+    let mut triangles = Vec::with_capacity(4 * boundary.len());
+    for [a, b, c] in boundary {
+        let [i, j, k] = [a, b, c].map(|id| node(id, peaks[id]));
+        // Colour is interpolated from the exported corner peaks. This is
+        // separate from the displacement, which is solved at every node.
+        let mut mid = |a: usize, b: usize| {
+            let id = solid.midpoint(a, b).ok_or("missing surface midpoint")?;
+            Ok::<_, String>(node(id, 0.5 * (peaks[a] + peaks[b])))
+        };
+        let (ij, jk, ki) = (mid(a, b)?, mid(b, c)?, mid(c, a)?);
+        triangles.extend([[i, ij, ki], [ij, j, jk], [ki, jk, k], [ij, jk, ki]]);
+    }
+    Ok(FemSurface {
+        dims_m,
+        nodes,
+        triangles,
+        peak_pa: solution.max_von_mises_pa,
+        peak_position_m,
+        rms_pa: solution.rms_von_mises_pa,
+        reaction_y_n,
+        load_location,
+        tet_count: mesh.tets.len(),
+        dof_count: solution.displacements.len(),
+    })
 }
 
 fn compute_study(
@@ -251,6 +312,19 @@ fn compute_study(
             peak_position_m = Some(mesh.nodes[i].to_array());
         }
     }
+    let surface = if cells == SOLID_CELLS {
+        Some(Arc::new(display_surface(
+            &mesh,
+            &solid,
+            &solution,
+            [l_m, h_m, b_m],
+            peak_position_m,
+            reactions_n.map(|v| v.y),
+            load_location,
+        )?))
+    } else {
+        None
+    };
     let u3d = solution.displacements;
     // The consistent forces integrate the shape functions against a uniform
     // traction. Their normalized weights integrate the loaded displacement.
@@ -324,6 +398,7 @@ fn compute_study(
         }
     }
     Ok(Study {
+        surface,
         result: FemPipelineResult {
             asset_uri: String::new(),
             max_deflection_m: max_deflection_3d_m,
@@ -362,6 +437,7 @@ impl Study {
             self.profile_y,
             SOLVER,
         );
+        sim.surface = self.surface.clone();
         sim.relative_stress = Some(self.stress_profile_pa.map(|s| {
             if r.max_von_mises_pa == 0.0 {
                 0.0

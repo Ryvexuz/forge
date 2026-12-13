@@ -2152,8 +2152,31 @@ impl BeamCase {
     }
 }
 
+/// Display data for the base Tet10 solution, shared by transactional UI edits.
+#[derive(Debug)]
+pub struct FemSurface {
+    pub(crate) dims_m: [f64; 3],
+    pub(crate) nodes: Vec<FemSurfaceNode>,
+    pub(crate) triangles: Vec<[usize; 3]>,
+    pub(crate) peak_pa: f64,
+    pub(crate) peak_position_m: Option<[f64; 3]>,
+    pub(crate) rms_pa: f64,
+    pub(crate) reaction_y_n: [f64; 2],
+    pub(crate) load_location: &'static str,
+    pub(crate) tet_count: usize,
+    pub(crate) dof_count: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct FemSurfaceNode {
+    pub position_m: [f64; 3],
+    pub displacement_m: [f64; 3],
+    pub stress_pa: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SimStudioState {
+    pub surface: Option<std::sync::Arc<FemSurface>>,
     pub preset_idx: usize,
     /// Spread the simply supported load uniformly over the middle quarter.
     pub supported_strip: bool,
@@ -2175,6 +2198,7 @@ impl Default for SimStudioState {
     fn default() -> Self {
         let mut s = Self {
             preset_idx: 0,
+            surface: None,
             supported_strip: false,
             relative_stress: None,
             load_kn: 12.0,
@@ -2270,6 +2294,7 @@ impl SimStudioState {
             v.powi(2) * (e_pa * inertia / mass_per_len).sqrt() / (std::f64::consts::TAU * l * l)
         });
         self.solver_label = "1D BEAM ANALYTIC".into();
+        self.surface = None;
         self.relative_stress = None;
 
         for (i, y) in self.profile_y.iter_mut().enumerate() {
@@ -2308,6 +2333,8 @@ impl SimStudioState {
         profile_y: [f32; 16],
         solver_label: impl Into<String>,
     ) {
+        self.surface = None;
+        self.relative_stress = None;
         self.max_deflection_mm = max_deflection_mm;
         self.max_stress_mpa = max_stress_mpa;
         self.safety_factor = safety_factor;

@@ -1329,12 +1329,9 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         let px = 42 + (i as i32 * 256) / 15;
         let disp = (u.clamp(0.0, 1.0) * 34.0).round() as i32;
         let py = 265 + disp;
-        let col = match sim.relative_stress.as_ref().map(|v| v[i]) {
-            Some(heat) if heat > 0.7 => rgb(248, 108, 92),
-            Some(heat) if heat > 0.35 => rgb(245, 206, 86),
-            Some(_) => rgb(96, 224, 168),
-            None => rgb(132, 164, 208),
-        };
+        let col = sim.relative_stress.as_ref().map_or(rgb(132, 164, 208), |v| {
+            crate::viewport::stress_color(v[i])
+        });
         fb.fill_rect(px - 2, 265, 6, disp.max(3), col);
         fb.fill_rect(px - 3, py - 2, 8, 5, col);
     }
