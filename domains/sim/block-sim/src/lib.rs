@@ -1,6 +1,7 @@
 //! Node 3.22: Block-diagram RK4 simulator, PID motor control, Scope, and FSM.
 
 pub mod config;
+pub mod motor;
 pub mod sim;
 
 pub use config::{BlockSimConfig, ConfigError};
