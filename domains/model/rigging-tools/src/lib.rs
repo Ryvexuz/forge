@@ -5,6 +5,7 @@ pub mod constraints;
 pub mod dqs;
 pub mod limits;
 pub mod project;
+pub mod sequence;
 pub mod skeleton;
 pub mod walk;
 pub mod weights;
@@ -17,6 +18,7 @@ pub use limits::{
     SwingTwist,
 };
 pub use project::{ProjectError, RigProject};
+pub use sequence::{RigFrame, RigSequence};
 pub use skeleton::{default_biped_skeleton, Bone, LocalPose, Quat, RigError, Skeleton, Vec3, WorldPose};
 pub use walk::{evaluate_walk_pose, swing_height, verify_authored_walk, ClipKey, WalkClip, WalkError, WalkReport};
 pub use weights::{default_biped_mesh_vertices, BoneInfluence, SkinWeightTable, WeightError};

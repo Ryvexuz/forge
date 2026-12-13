@@ -7,7 +7,9 @@ publish = false
 description = "Interactive biped rigging, weight normalization, constraints, project persistence, and walk-cycle evaluation (Node 3.9)."
 
 [dependencies]
+animation-core = { path = "../animation-core" }
 foundation = { path = "../../../core/foundation" }
+timeline = { path = "../../../platform/timeline" }
 
 [dev-dependencies]
 

@@ -68,3 +68,20 @@ fn unknown_influence_bone() {
 fn oversized_count() {
     reject("W 0 4 ", &format!("W 0 {} ", usize::MAX));
 }
+
+#[test]
+fn duplicate_weight_bone() {
+    let mut rig = RigProject::from_canonical_string(&input()).unwrap();
+    let row = &mut rig.weights.influences[0];
+    row[1].bone = row[0].bone;
+    assert!(RigProject::from_canonical_string(&rig.to_canonical_string()).is_err());
+}
+
+#[test]
+fn invalid_clip_times() {
+    let mut rig = RigProject::from_canonical_string(&input()).unwrap();
+    rig.clip.keys.swap(4, 5);
+    assert!(RigProject::from_canonical_string(&rig.to_canonical_string()).is_err());
+    rig.clip.keys.truncate(1);
+    assert!(RigProject::from_canonical_string(&rig.to_canonical_string()).is_err());
+}

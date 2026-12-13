@@ -117,6 +117,7 @@ impl RigProject {
                 count,
             )?;
             let mut list = Vec::new();
+            let mut assigned = std::collections::BTreeSet::new();
             for _ in 0..n {
                 let (index, w) = fields
                     .next()
@@ -125,6 +126,9 @@ impl RigProject {
                 let bone = index
                     .parse()
                     .map_err(|_| ProjectError::CorruptFormat("weight bone"))?;
+                if !assigned.insert(bone) {
+                    return Err(ProjectError::CorruptFormat("duplicate bone in weight row"));
+                }
                 list.push(BoneInfluence {
                     bone,
                     weight: parse_f(w)?,
@@ -219,6 +223,13 @@ pub(crate) fn read_clip<'a>(
     }
     if lines.next().is_some() {
         return Err(ProjectError::CorruptFormat("extra clip records"));
+    }
+    if keys.len() < 5
+        || keys[0].time != 0.0
+        || keys.last().is_none_or(|key| key.time != period)
+        || keys.windows(2).any(|pair| pair[0].time >= pair[1].time)
+    {
+        return Err(ProjectError::CorruptFormat("invalid gait key times"));
     }
     Ok(WalkClip { period, keys })
 }
