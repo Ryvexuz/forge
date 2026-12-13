@@ -200,7 +200,7 @@ impl PlayableGame {
         if !Arc::ptr_eq(&current, request) {
             return Err("stale hero material request".into());
         }
-        self.draw_material(buf, w, h, &current)
+        self.draw_material(buf, w, h, &current, true)
     }
 
     /// Draw the active document's current hero material and return the exact
@@ -214,7 +214,22 @@ impl PlayableGame {
         h: usize,
     ) -> Result<Arc<RunnerMaterial>, String> {
         let material = self.prepare_runner_material(doc, generation)?;
-        self.draw_material(buf, w, h, &material)?;
+        self.draw_material(buf, w, h, &material, true)?;
+        Ok(material)
+    }
+
+    /// Render the same scene and live material for an embedded preview. The
+    /// host supplies its own controls instead of the standalone game's HUD.
+    pub fn render_preview_with_document(
+        &mut self,
+        doc: &mut LiveDocument,
+        generation: u64,
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+    ) -> Result<Arc<RunnerMaterial>, String> {
+        let material = self.prepare_runner_material(doc, generation)?;
+        self.draw_material(buf, w, h, &material, false)?;
         Ok(material)
     }
 
@@ -224,6 +239,7 @@ impl PlayableGame {
         w: usize,
         h: usize,
         material: &RunnerMaterial,
+        show_hud: bool,
     ) -> Result<(), String> {
         if w.checked_mul(h)
             .and_then(|n| n.checked_mul(4))
@@ -231,7 +247,7 @@ impl PlayableGame {
         {
             return Err("invalid BGRA8 runner frame dimensions".into());
         }
-        self.render_scene(buf, w, h, Some(material));
+        self.render_scene(buf, w, h, Some(material), show_hud);
         Ok(())
     }
 }

@@ -86,6 +86,36 @@ fn dab(u: f32) -> Vec<u8> {
 }
 
 #[test]
+fn embedded_preview_omits_standalone_hud_and_keeps_the_same_runner() {
+    let mut game = PlayableGame::new();
+    let mut doc = LiveDocument::new();
+    publish(&mut doc, &RED.repeat(64 * 64));
+    let (pin, standalone) = draw(&mut game, &mut doc, 0, 1);
+    let mut preview = vec![0; W * H * 4];
+    let embedded = game
+        .render_preview_with_document(&mut doc, 0, &mut preview, W, H)
+        .unwrap();
+    assert!(Arc::ptr_eq(&pin, &embedded));
+    assert_eq!(changes(&standalone, &preview, PLAYER), 0);
+    assert!(changes(&standalone, &preview, [16, H - 40, W - 16, H - 16]) > 0);
+    let mut replay = vec![0; W * H * 4];
+    game.render_prepared(&mut doc, 0, &pin, &mut replay, W, H)
+        .unwrap();
+    assert_eq!(changes(&standalone, &replay, [0, 0, W, H]), 0);
+    publish(&mut doc, &dab(31.5));
+    game.render_preview_with_document(&mut doc, 0, &mut replay, W, H)
+        .unwrap();
+    compare(&preview, &replay);
+    let prior = replay.clone();
+    doc.db.remove_by_uri(SOURCE).unwrap();
+    assert!(
+        game.render_preview_with_document(&mut doc, 0, &mut replay, W, H)
+            .is_err()
+    );
+    assert_eq!(changes(&prior, &replay, [0, 0, W, H]), 0);
+}
+
+#[test]
 fn spatial_paint_reaches_only_runner_and_survives_history_and_reload() {
     let mut game = PlayableGame::new();
     let mut doc = LiveDocument::new();

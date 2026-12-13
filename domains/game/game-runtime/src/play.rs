@@ -1187,10 +1187,17 @@ impl PlayableGame {
     /// Z-buffered BGRA8 software renderer drawing sky, adaptive ClusterDag + VoxelGiGrid terrain/canopy,
     /// far-field VoxelBrickLod cubes, crystals, A* patrol drones, runner avatar, shadows, and 5x7 HUD.
     pub fn render_frame(&mut self, buf: &mut [u8], w: usize, h: usize) {
-        self.render_scene(buf, w, h, None);
+        self.render_scene(buf, w, h, None, true);
     }
 
-    fn render_scene(&mut self, buf: &mut [u8], w: usize, h: usize, armor: Option<&RunnerMaterial>) {
+    fn render_scene(
+        &mut self,
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        armor: Option<&RunnerMaterial>,
+        show_hud: bool,
+    ) {
         if w == 0 || h == 0 || buf.len() < w * h * 4 {
             return;
         }
@@ -1470,7 +1477,9 @@ impl PlayableGame {
         }
 
         // 8. Crisp 5x7 bitmap HUD
-        self.render_hud(buf, w, h);
+        if show_hud {
+            self.render_hud(buf, w, h);
+        }
     }
 
     fn render_runner_avatar(
