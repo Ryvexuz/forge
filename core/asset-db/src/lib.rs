@@ -620,6 +620,52 @@ impl AssetDb {
         store::load_db_from_dir(dir).map(|(db, _)| db)
     }
 
+    /// Pin a standalone source for an embedded document. Bind the same record and
+    /// metadata as a single-source store. Derived assets are not portable by themselves.
+    pub fn source_revision(&self, id: AssetId) -> Result<AssetRevision, AssetDbError> {
+        let record = self.get(id).ok_or(AssetDbError::RevisionMismatch(id))?;
+        if !self.dependencies(id).is_empty() {
+            return Err(AssetDbError::RevisionMismatch(id));
+        }
+        Ok(AssetRevision::from_record(record, store::source_digest(record)?))
+    }
+
+    /// Validate and install one embedded source. A document load can restore an
+    /// earlier version, so consumers must invalidate the previous document generation.
+    /// Never retarget an alias or overwrite an unrelated record on ID collision.
+    pub fn restore_source(&mut self, pin: &AssetRevision, bytes: Vec<u8>) -> Result<(), AssetDbError> {
+        let id = pin.id;
+        let record = AssetRecord {
+            id,
+            uri: pin.uri.clone(),
+            kind: pin.kind,
+            version: pin.version,
+            content_hash: fnv1a_64(&bytes),
+            payload: Arc::new(bytes),
+            metadata: pin.metadata.clone(),
+        };
+        if AssetRevision::from_record(&record, store::source_digest(&record)?) != *pin
+            || self.get_by_uri(&pin.uri).is_some_and(|rec| rec.id != id)
+            || self.get(id).is_some_and(|rec| rec.uri != pin.uri || rec.kind != pin.kind)
+            || !self.dependencies(id).is_empty()
+        {
+            return Err(AssetDbError::RevisionMismatch(id));
+        }
+        let hash = record.content_hash;
+        let slot = if let Some(slot) = self.slot_of(id) {
+            let target = &mut self.slots[slot as usize];
+            target.record = Some(record);
+            target.provenance = None;
+            slot
+        } else {
+            self.next_id = self.next_id.max(id.0 + 1);
+            self.by_uri.insert(pin.uri.clone(), id);
+            self.alloc_slot(record)
+        };
+        self.emit_change_slot(slot, id, &pin.uri, pin.kind, pin.version, hash);
+        Ok(())
+    }
+
     /// Commit the database and return a pin for an existing source. An unknown ID
     /// fails before any write. Reusing the directory replaces its previous manifest.
     pub fn save_revision(&self, dir: &Path, id: AssetId) -> Result<AssetRevision, AssetDbError> {

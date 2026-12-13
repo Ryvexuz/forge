@@ -18,6 +18,43 @@ const STORE_SCHEMA: &str = "bsdb-v1";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn append_record(manifest_body: &mut String, rec: &AssetRecord, digest_hex: &str) {
+    manifest_body.push_str(&format!(
+        "record id={} kind={} version={} fnv64={:016x} sha256={} len={} uri={}\n",
+        rec.id.0,
+        rec.kind.as_str(),
+        rec.version,
+        rec.content_hash,
+        digest_hex,
+        rec.payload.len(),
+        percent_encode(&rec.uri),
+    ));
+}
+
+fn append_metadata(manifest_body: &mut String, rec: &AssetRecord) {
+    for (k, v) in &rec.metadata {
+        manifest_body.push_str(&format!(
+            "meta id={} key={} val={}\n",
+            rec.id.0,
+            percent_encode(k),
+            percent_encode(v),
+        ));
+    }
+}
+
+/// The canonical manifest of an isolated source, with no derived edges or provenance.
+pub(crate) fn source_digest(rec: &AssetRecord) -> Result<String, AssetDbError> {
+    if rec.id.0 == 0 || rec.id.0 >= u64::MAX - 1 || rec.version == 0 || rec.version == u64::MAX
+        || rec.uri.is_empty() || rec.content_hash != fnv1a_64(&rec.payload)
+    {
+        return Err(AssetDbError::RevisionMismatch(rec.id));
+    }
+    let mut body = format!("schema={STORE_SCHEMA}\nnext_id={}\n", rec.id.0 + 1);
+    append_record(&mut body, rec, &sha256_hex(&rec.payload));
+    append_metadata(&mut body, rec);
+    Ok(sha256_hex(body.as_bytes()))
+}
+
 pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDbError> {
     validate_store_dir_path(dir)?;
     let blobs_dir = dir.join(BLOBS_DIR);
@@ -56,16 +93,7 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDb
             written_blobs.insert(digest_hex.clone(), rec.payload.len());
         }
 
-        manifest_body.push_str(&format!(
-            "record id={} kind={} version={} fnv64={:016x} sha256={} len={} uri={}\n",
-            rec.id.0,
-            rec.kind.as_str(),
-            rec.version,
-            rec.content_hash,
-            digest_hex,
-            rec.payload.len(),
-            percent_encode(&rec.uri),
-        ));
+        append_record(&mut manifest_body, rec, &digest_hex);
     }
 
     for &(_, slot_idx) in &live {
@@ -73,14 +101,7 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDb
             .record
             .as_ref()
             .expect("live slot record");
-        for (k, v) in &rec.metadata {
-            manifest_body.push_str(&format!(
-                "meta id={} key={} val={}\n",
-                rec.id.0,
-                percent_encode(k),
-                percent_encode(v),
-            ));
-        }
+        append_metadata(&mut manifest_body, rec);
     }
 
     for &(from_id, _) in &live {

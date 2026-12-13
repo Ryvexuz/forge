@@ -595,3 +595,63 @@ fn star_hub_10k_and_kahn_load_parity() {
         1_999
     );
 }
+
+#[test]
+fn embedded_source_matches_single_record_store_and_restores_without_losing_dependents() {
+    let dir = TempDir::new("embedded");
+    let mut db = AssetDb::new();
+    let meta = BTreeMap::from([("format".to_string(), "rgba8".to_string())]);
+    let id = db.upsert("paint", AssetKind::Texture, vec![1, 2, 3, 4], meta.clone());
+    let pin = db.source_revision(id).unwrap();
+    assert_eq!(pin, db.save_revision(dir.path(), id).unwrap());
+    let consumer = db.upsert("consumer", AssetKind::Mesh, vec![9], BTreeMap::new());
+    db.add_dependency(consumer, id).unwrap();
+    assert!(db.source_revision(consumer).is_err());
+    db.upsert("paint", AssetKind::Texture, vec![4, 3, 2, 1], meta);
+    let sid = db.subscribe("watch", None);
+    db.restore_source(&pin, vec![1, 2, 3, 4]).unwrap();
+    assert_eq!(db.source_revision(id).unwrap(), pin);
+    assert_eq!(db.dependencies(consumer), vec![id]);
+    let events = db.drain_events(sid);
+    assert_eq!(events.len(), 2);
+    assert_eq!((events[0].id, events[0].version), (id, 1));
+    assert_eq!(events[1].id, consumer);
+    assert!(events[1].is_transitive);
+    let mut fresh = AssetDb::new();
+    fresh.restore_source(&pin, vec![1, 2, 3, 4]).unwrap();
+    assert_eq!(fresh.get(id), db.get(id));
+    assert_ne!(
+        fresh.upsert("next", AssetKind::Mesh, vec![], BTreeMap::new()),
+        id
+    );
+}
+
+#[test]
+fn embedded_source_refuses_tampering_and_identity_conflicts_before_any_notification() {
+    let mut source = AssetDb::new();
+    let id = source.upsert("paint", AssetKind::Texture, vec![7], BTreeMap::new());
+    let pin = source.source_revision(id).unwrap();
+    let sid = source.subscribe("watch", None);
+    assert!(source.restore_source(&pin, vec![9]).is_err());
+    for change in 0..5 {
+        let mut bad = pin.clone();
+        match change {
+            0 => bad.id = AssetId(0),
+            1 => bad.version += 1,
+            2 => bad.manifest_sha256.clear(),
+            3 => bad.payload_sha256.clear(),
+            _ => bad.kind = AssetKind::Mesh,
+        }
+        assert!(source.restore_source(&bad, vec![7]).is_err());
+    }
+    assert_eq!(source.source_revision(id).unwrap(), pin);
+    assert!(source.drain_events(sid).is_empty());
+    let mut other = AssetDb::new();
+    let keep = other.upsert("unrelated", AssetKind::Texture, vec![8], BTreeMap::new());
+    assert!(other.restore_source(&pin, vec![7]).is_err());
+    assert_eq!(&**other.get(keep).unwrap().payload, &[8]);
+    let existing = other.upsert("paint", AssetKind::Texture, vec![6], BTreeMap::new());
+    other.remove_by_uri("unrelated").unwrap();
+    assert!(other.restore_source(&pin, vec![7]).is_err());
+    assert_eq!(&**other.get(existing).unwrap().payload, &[6]);
+}
