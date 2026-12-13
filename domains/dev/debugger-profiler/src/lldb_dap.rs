@@ -259,6 +259,7 @@ pub struct LldbDapClient {
     next_seq: u64,
     timeout: Duration,
     pending_launch_seq: Option<u64>,
+    session: bool,
     events: VecDeque<LldbDapEvent>,
     responses: BTreeMap<u64, DapRawResponse>,
 }
@@ -276,7 +277,11 @@ impl LldbDapClient {
             return Err(LldbDapError::ExecutableNotFound(lldb_dap_exe.to_path_buf()));
         }
 
-        let mut child = Command::new(lldb_dap_exe)
+        Self::spawn_configured(Command::new(lldb_dap_exe), false)
+    }
+
+    pub(crate) fn spawn_configured(mut command: Command, session: bool) -> Result<Self, LldbDapError> {
+        let mut child = command
             .arg("--no-lldbinit")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -296,15 +301,28 @@ impl LldbDapClient {
             .take()
             .ok_or_else(|| LldbDapError::Protocol("failed to capture child stderr".into()))?;
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(8);
         let stdout_thread = thread::Builder::new()
             .name("lldb-dap-stdout".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 loop {
-                    match read_dap_frame(&mut reader) {
+                    let frame = if session {
+                        crate::dap::read_dap_frame_limited(&mut reader, 1024 * 1024)
+                    } else {
+                        read_dap_frame(&mut reader)
+                    };
+                    match frame {
                         Ok(Some(payload)) => match parse_json(&payload) {
                             Ok(val) => {
+                                // A stopped-session consumer never requests output, module or
+                                // telemetry events. Drain these even while the UI is idle.
+                                if session && val.get("type").and_then(JsonValue::as_str) == Some("event")
+                                    && !matches!(val.get("event").and_then(JsonValue::as_str),
+                                        Some("initialized" | "stopped" | "exited" | "terminated"))
+                                {
+                                    continue;
+                                }
                                 if tx.send(ReaderPacket::Message(val)).is_err() {
                                     break;
                                 }
@@ -358,6 +376,7 @@ impl LldbDapClient {
             next_seq: 1,
             timeout: DEFAULT_TIMEOUT,
             pending_launch_seq: None,
+            session,
             events: VecDeque::new(),
             responses: BTreeMap::new(),
         })
@@ -732,6 +751,15 @@ impl LldbDapClient {
         Ok(out)
     }
 
+    /// Requests one source-level step over on the stopped thread.
+    pub fn step_over(&mut self, thread_id: u64) -> Result<(), LldbDapError> {
+        let mut args = BTreeMap::new();
+        args.insert("threadId".to_string(), JsonValue::Int(thread_id as i64));
+        let seq = self.send_request("next", Some(JsonValue::Object(args)))?;
+        let resp = self.wait_for_response(seq, "next", self.timeout)?;
+        ensure_success(&resp)
+    }
+
     pub fn continue_execution(&mut self, thread_id: u64) -> Result<bool, LldbDapError> {
         let mut args = BTreeMap::new();
         args.insert("threadId".to_string(), JsonValue::Int(thread_id as i64));
@@ -844,6 +872,9 @@ impl LldbDapClient {
     }
 
     fn dispatch_incoming(&mut self, val: JsonValue) -> Result<(), LldbDapError> {
+        if self.session && self.events.len() + self.responses.len() >= 16 {
+            return Err(LldbDapError::Protocol("too many pending DAP messages".into()));
+        }
         let msg_type = val
             .get("type")
             .and_then(JsonValue::as_str)
@@ -887,6 +918,11 @@ impl LldbDapClient {
                     .and_then(JsonValue::as_str)
                     .ok_or_else(|| LldbDapError::Protocol("DAP event missing `event`".to_string()))?;
                 let body = val.get("body").cloned().unwrap_or(JsonValue::Null);
+                if self.session && event == "exited"
+                    && body.get("exitCode").and_then(JsonValue::as_i64).is_none()
+                {
+                    return Err(LldbDapError::Protocol("missing target exit code".into()));
+                }
                 self.events.push_back(parse_dap_event(event, body));
             }
             "request" => {
@@ -939,6 +975,8 @@ impl LldbDapClient {
     }
 
     fn reap_child(&mut self, grace: Duration) {
+        // Release a reader blocked on the bounded queue before waiting for it.
+        drop(std::mem::replace(&mut self.rx, mpsc::channel().1));
         if let Some(mut child) = self.child.take() {
             let deadline = Instant::now() + grace;
             let mut exited = false;
@@ -959,11 +997,15 @@ impl LldbDapClient {
                 let _ = child.wait();
             }
         }
-        if let Some(handle) = self.stdout_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        for handle in [self.stdout_thread.take(), self.stderr_thread.take()].into_iter().flatten() {
+            // A detached descendant can still hold a pipe after the adapter exits.
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }

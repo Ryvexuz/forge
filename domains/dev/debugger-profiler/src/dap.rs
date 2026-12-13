@@ -168,15 +168,26 @@ const MAX_JSON_DEPTH: usize = 128;
 /// Reads a single `Content-Length` framed DAP JSON payload from a buffered stream.
 /// Returns `Ok(None)` on clean EOF before the start of a frame.
 pub fn read_dap_frame<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    read_dap_frame_limited(reader, MAX_DAP_FRAME_BYTES)
+}
+
+pub(crate) fn read_dap_frame_limited<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
     let mut content_length: Option<usize> = None;
     let mut saw_header_line = false;
     let mut line = Vec::new();
+    let mut remaining = 8192;
 
     loop {
         line.clear();
-        let n = reader
+        let n = std::io::Read::take(&mut *reader, remaining + 1)
             .read_until(b'\n', &mut line)
             .map_err(|e| format!("DAP header read error: {e}"))?;
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or("DAP header exceeds 8192 bytes")?;
         if n == 0 {
             if !saw_header_line {
                 return Ok(None);
@@ -196,9 +207,9 @@ pub fn read_dap_frame<R: BufRead>(reader: &mut R) -> Result<Option<String>, Stri
                 .trim()
                 .parse::<usize>()
                 .map_err(|_| format!("invalid DAP Content-Length: `{}`", val.trim()))?;
-            if parsed > MAX_DAP_FRAME_BYTES {
+            if parsed > max_bytes {
                 return Err(format!(
-                    "DAP Content-Length {parsed} exceeds max {MAX_DAP_FRAME_BYTES}"
+                    "DAP Content-Length {parsed} exceeds max {max_bytes}"
                 ));
             }
             content_length = Some(parsed);

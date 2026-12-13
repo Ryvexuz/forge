@@ -3,6 +3,7 @@
 pub mod dap;
 pub mod lldb_dap;
 pub mod profiler;
+mod rust_debug;
 pub mod targets;
 
 pub use dap::{
@@ -16,6 +17,7 @@ pub use lldb_dap::{
     resolve_lldb_dap_dir_from,
 };
 pub use profiler::{FrameStats, StackProfiler};
+pub use rust_debug::{DebugState, DebugStop, RustDebugSession};
 pub use targets::{
     DebugTarget, LlBytecodeTarget, LlInstr, LlOp, RustFunction, RustSourceTarget, RustStmt,
     StackFrame, StopReason, TargetKind, UnifiedDebugSession,
