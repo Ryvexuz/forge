@@ -15,8 +15,8 @@ fn main() {
     }
     tl.add_clip(a1, 200, 0, 10 * chunk, 0, 10 * chunk).unwrap();
 
-    let report = execute_render_queue(&tl, &cfg, ResolutionTier::Full4K, None, 0).expect("render 4k");
-    let out_dir = crate_dir.join("..").join("..").join("..").join("..").join("scratch").join(&cfg.artifact_subdir);
+    let report = execute_render_queue(&tl, &cfg, ResolutionTier::Full4K, None, 0).expect("probe index lookups");
+    let out_dir = crate_dir.ancestors().nth(5).unwrap().join("scratch").join(&cfg.artifact_subdir);
     fs::create_dir_all(&out_dir).expect("mkdir scratch");
     fs::write(
         out_dir.join("render_manifest.txt"),
@@ -28,7 +28,7 @@ fn main() {
     .expect("write manifest");
 
     println!(
-        "nle_check: ok frames={} dropped={} max_frame_us={} manifest_hash={:016x}",
+        "nle_check: ok index_only frames={} dropped={} max_frame_us={} manifest_hash={:016x}",
         report.frames_rendered, report.dropped_frames, report.max_frame_us, report.manifest_hash
     );
 }

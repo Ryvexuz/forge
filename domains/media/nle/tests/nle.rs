@@ -76,7 +76,7 @@ fn nle_proxy_frame_mapping() {
 }
 
 #[test]
-fn nle_render_queue_10min_4k_zero_drops() {
+fn nle_index_probe_hashes_18000_descriptors() {
     let cfg = NleConfig::load_from_crate_dir(&crate_dir()).unwrap();
     let mut tl = NleTimeline::new(cfg.ticks_per_sec, cfg.fps, cfg.max_tracks, cfg.max_clips);
     let v1 = tl.add_track("V1").unwrap();

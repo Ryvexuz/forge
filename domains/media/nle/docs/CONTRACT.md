@@ -1,8 +1,9 @@
-# Node 3.16 — Nonlinear Video Editing Contract
+# Node 3.16 â€” nonlinear editing
 
-1. Strict `std`-only crate under `projects/forge/groups/media/nle` (ADR 0004 compliant).
-2. Inventory parameters (`nle316_*`) strictly validated (`ticks_per_sec` divisible by `fps`, positive bounds).
-3. Exact integer-tick (`60000 Hz`) multitrack timeline rejects overlapping/zero-length clips fail-closed without mutating timeline or undo history.
-4. Supports transactional `ripple_trim`, `roll_edit`, and `razor_split` with exact lossless `undo`/`redo`.
-5. `Proxy720p` and `Full4K` playback/preview resolve identical exact source ticks and source frame indices for any timeline tick.
-6. Deterministic 10-minute (`600s` @ `30fps` = `18,000` frames) 4K render queue guarantees `0` dropped frames within budget and fails closed when tight frame-budget overruns drop frames.
+The project uses 60,000 timeline ticks per second and 30 frames per second by default. Timeline clips have half-open intervals. Source positions and timeline durations use the same tick unit. Frame lookup requires an integral, positive number of ticks per frame.
+
+Use `add_track_kind` for explicit audio and video roles. The legacy `add_track` treats uppercase A followed by digits as an audio label. Other labels default to video. The highest active video track wins. Audio never replaces a picture.
+
+Ripple trim, roll, split and dissolve edits preserve undo and redo snapshots. A rejected edit leaves the entire history unchanged. `set_dissolve(right, n)` uses the first n frames of the incoming shot and n unused frames from the end handle of the outgoing shot. The cut and both source windows must be frame aligned. Frame j, starting at zero, receives incoming weight (j + 1) / (n + 1). Set n to zero to remove the transition. A subsequent edit must preserve the transition and both handles.
+
+The legacy `execute_render_queue` and `nle_check` report a lookup schedule hash. Their frame and dropped counts refer to index lookups and simulated deadlines. The ten-minute fixture visits 18,000 descriptors without encoding media. It gives no 4K export throughput or audiovisual synchronization guarantee.
