@@ -3,6 +3,7 @@
 pub mod automation;
 pub mod config;
 pub mod midi;
+pub mod project;
 pub mod session;
 
 pub use automation::{AutoError, AutoPoint, AutomationLane};
