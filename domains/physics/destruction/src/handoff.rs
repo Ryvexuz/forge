@@ -44,6 +44,7 @@ pub enum HandoffError {
     MissingParent(u64),
     EmptyCells,
     InvalidChunkState(u32),
+    InvalidPartition,
     CapacityExceeded,
 }
 
@@ -52,7 +53,8 @@ impl fmt::Display for HandoffError {
         match self {
             Self::MissingParent(id) => write!(f, "missing parent body {id}"),
             Self::EmptyCells => write!(f, "cannot hand off zero cells"),
-            Self::InvalidChunkState(seed) => write!(f, "invalid non-finite or non-positive chunk {seed}"),
+            Self::InvalidChunkState(seed) => write!(f, "invalid chunk geometry or state for seed {seed}"),
+            Self::InvalidPartition => write!(f, "fragment mass properties differ from parent"),
             Self::CapacityExceeded => write!(f, "chunk vertex/joint capacity exceeded"),
         }
     }
@@ -75,6 +77,13 @@ impl RigidWorldState {
             bodies: BTreeMap::new(),
             joints: BTreeMap::new(),
         }
+    }
+
+    fn checked_body_id(&self, id: u64) -> Result<u64, HandoffError> {
+        if id == 0 || self.bodies.contains_key(&id) || self.joints.contains_key(&id) {
+            return Err(HandoffError::CapacityExceeded);
+        }
+        id.checked_add(1).ok_or(HandoffError::CapacityExceeded)
     }
 
     pub fn spawn_box_body(
@@ -108,8 +117,13 @@ impl RigidWorldState {
         let ixx = mass * (ext.y * ext.y + ext.z * ext.z) / 12.0;
         let iyy = mass * (ext.x * ext.x + ext.z * ext.z) / 12.0;
         let izz = mass * (ext.x * ext.x + ext.y * ext.y) / 12.0;
+        if !com.is_finite()
+            || [density, vol, mass, ixx, iyy, izz].iter().any(|x| !x.is_finite() || *x <= 0.0)
+        {
+            return Err(HandoffError::InvalidChunkState(0));
+        }
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.checked_body_id(id)?;
         self.bodies.insert(
             id,
             RigidChunkBody {
@@ -179,6 +193,85 @@ impl RigidWorldState {
     }
 }
 
+/// Check mass properties in the parent's frame even when it is stationary.
+/// Zero velocity alone would hide missing mass and incorrect inertia.
+fn validate_partition(
+    parent: &RigidChunkBody,
+    cells: &[ConvexCell],
+    cfg: &DestructionConfig,
+) -> Result<(), HandoffError> {
+    let mut seen = vec![false; cells.len()];
+    let mut volume = 0.0;
+    let mut mass = 0.0;
+    let mut first_moment = Vec3::ZERO;
+    let mut inertia = [0.0; 6];
+    let tol = cfg.reference_error.min(cfg.momentum_error);
+    for c in cells {
+        let invalid = HandoffError::InvalidChunkState(c.seed_id);
+        let Some(used) = seen.get_mut(c.seed_id as usize) else {
+            return Err(invalid);
+        };
+        if *used
+            || c.vertices.len() < 4
+            || c.faces.len() < 4
+            || c.faces.iter().any(|f| {
+                !f.normal.is_finite()
+                    || f.indices.len() < 3
+                    || f.indices.iter().any(|&i| i >= c.vertices.len())
+            })
+        {
+            return Err(invalid);
+        }
+        *used = true;
+        let mut half = Vec3::ZERO;
+        for vertex in &c.vertices {
+            let v = *vertex - c.com;
+            if !v.is_finite() {
+                return Err(invalid);
+            }
+            half.x = half.x.max(v.x.abs());
+            half.y = half.y.max(v.y.abs());
+            half.z = half.z.max(v.z.abs());
+        }
+        if half != c.half_extents_local || half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 {
+            return Err(invalid);
+        }
+        let expected_mass = c.volume * (parent.mass / parent.volume);
+        if !expected_mass.is_finite() || (c.mass - expected_mass).abs() > tol * expected_mass {
+            return Err(invalid);
+        }
+        volume += c.volume;
+        mass += c.mass;
+        let r = c.com - parent.pos;
+        first_moment = first_moment + r * c.mass;
+        // Parallel-axis theorem for all six independent tensor entries.
+        let shift = [
+            r.y * r.y + r.z * r.z,
+            r.x * r.x + r.z * r.z,
+            r.x * r.x + r.y * r.y,
+            -r.x * r.y,
+            -r.x * r.z,
+            -r.y * r.z,
+        ];
+        for k in 0..6 {
+            inertia[k] += c.inertia_sym[k] + c.mass * shift[k];
+        }
+    }
+    let moment_limit = tol * parent.mass * parent.half_extents.length();
+    let inertia_limit = tol * parent.inertia_sym[..3].iter().copied().fold(0.0, f64::max);
+    if !((volume - parent.volume).abs() <= tol * parent.volume
+        && (mass - parent.mass).abs() <= tol * parent.mass
+        && first_moment.length() <= moment_limit
+        && inertia
+            .iter()
+            .zip(parent.inertia_sym)
+            .all(|(actual, original)| (actual - original).abs() <= inertia_limit))
+    {
+        return Err(HandoffError::InvalidPartition);
+    }
+    Ok(())
+}
+
 /// Atomically replaces `parent_id` with rigid bodies for `cells`, preserving momentum & failing closed before mutation.
 pub fn handoff_fracture_transactional(
     world: &mut RigidWorldState,
@@ -198,7 +291,7 @@ pub fn handoff_fracture_transactional(
     let total_verts: usize = cells.iter().try_fold(0_usize, |acc, c| {
         acc.checked_add(c.vertices.len()).ok_or(HandoffError::CapacityExceeded)
     })?;
-    if total_verts > cfg.max_vertices {
+    if cells.len() > cfg.max_seeds || total_verts > cfg.max_vertices {
         return Err(HandoffError::CapacityExceeded);
     }
 
@@ -218,6 +311,9 @@ pub fn handoff_fracture_transactional(
         }
         let r = cell.com - parent.pos;
         let vel = parent.vel + parent.ang_vel.cross(r);
+        if !vel.is_finite() {
+            return Err(HandoffError::InvalidChunkState(cell.seed_id));
+        }
         let local_vertices: Vec<Vec3> = cell.vertices.iter().map(|&v| v - cell.com).collect();
         let body = RigidChunkBody {
             id: next_id,
@@ -233,8 +329,9 @@ pub fn handoff_fracture_transactional(
             half_extents: cell.half_extents_local,
         };
         staged.push(body);
-        next_id += 1;
+        next_id = world.checked_body_id(next_id)?;
     }
+    validate_partition(&parent, cells, cfg)?;
 
     // Commit atomically: remove parent, detach stale joints referencing parent, insert staged children.
     world.bodies.remove(&parent_id);

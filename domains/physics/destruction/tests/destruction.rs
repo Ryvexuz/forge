@@ -133,8 +133,116 @@ fn destruction_handoff_conserves_state() {
     assert!(!world.bodies.contains_key(&parent_id));
     let (lin_after, ang_after) = world.total_momentum();
 
+    println!(
+        "handoff fragments={} relative_linear_error={:.9e} relative_angular_error={:.9e}",
+        ids.len(),
+        (lin_after - lin_before).length() / lin_before.length(),
+        (ang_after - ang_before).length() / ang_before.length()
+    );
     assert!((lin_after - lin_before).length() / lin_before.length() <= cfg.momentum_error);
     assert!((ang_after - ang_before).length() / ang_before.length() <= cfg.momentum_error);
+}
+
+#[test]
+fn rejected_wall_fragments_preserve_parent_and_joint() {
+    let cfg = DestructionConfig::load_from_crate_dir(&crate_dir()).unwrap();
+    let min = Vec3::new(-1.0, 1.0, -0.25);
+    let max = Vec3::new(1.0, 3.0, 0.25);
+    let seeds = [Vec3::new(-0.5, 2.0, 0.0), Vec3::new(0.5, 2.0, 0.0)];
+    let cells = fracture_box_voronoi(min, max, &seeds, cfg.density, &cfg).unwrap();
+    let mut world = RigidWorldState::new();
+    let id = world
+        .spawn_box_body(min, max, Vec3::ZERO, Vec3::ZERO, cfg.density)
+        .unwrap();
+    let other = world
+        .spawn_box_body(
+            min + Vec3::Y * 2.0,
+            max + Vec3::Y * 2.0,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            cfg.density,
+        )
+        .unwrap();
+    let joint = add_weld_joint(&mut world, id, other, 100.0, 5.0, &cfg).unwrap();
+
+    let mut accepted = Vec::new();
+    for fault in [
+        "missing",
+        "duplicate",
+        "mass",
+        "volume",
+        "inertia",
+        "com",
+        "vertex",
+        "face",
+        "extents",
+        "overflow",
+        "collision",
+    ] {
+        let mut candidate = world.clone();
+        let mut bad = cells.clone();
+        match fault {
+            "missing" => bad.truncate(1),
+            "duplicate" => bad[1].seed_id = bad[0].seed_id,
+            "mass" => bad[1].mass *= 1.01,
+            "volume" => bad[1].volume *= 0.5,
+            "inertia" => bad[1].inertia_sym[5] += 0.1,
+            "com" => bad[1].com.y += 0.1,
+            "vertex" => bad[1].vertices[0].z = f64::NAN,
+            "face" => bad[1].faces[0].indices[0] = usize::MAX,
+            "extents" => bad[1].half_extents_local.x = -0.5,
+            "overflow" => candidate.next_id = u64::MAX - 1,
+            "collision" => candidate.next_id = other,
+            _ => unreachable!(),
+        }
+        let before = candidate.clone();
+        if handoff_fracture_transactional(&mut candidate, id, &bad, &cfg).is_ok() {
+            accepted.push(fault);
+        } else {
+            assert_eq!(candidate, before, "mutated world on {fault}");
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid wall transfers: {accepted:?}"
+    );
+
+    let children = handoff_fracture_transactional(&mut world, id, &cells, &cfg).unwrap();
+    assert!(!world.joints.contains_key(&joint));
+    assert!(!world.bodies.contains_key(&id));
+    assert!(world.bodies.contains_key(&other));
+    assert_eq!(children.len(), 2);
+    for (index, child) in children.iter().enumerate() {
+        let body = &world.bodies[child];
+        assert_eq!(body.seed_id, index as u32);
+        assert!((body.volume - 1.0).abs() < 1e-10);
+        assert!((body.mass - cfg.density).abs() < 1e-8);
+        assert!((body.pos - seeds[index]).length() < 1e-10);
+    }
+}
+
+#[test]
+fn invalid_box_never_allocates_a_body() {
+    let mut world = RigidWorldState::new();
+    let min = Vec3::ZERO;
+    let max = Vec3::splat(2.0);
+    for density in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::MAX] {
+        let before = world.clone();
+        assert!(
+            world
+                .spawn_box_body(min, max, Vec3::ZERO, Vec3::ZERO, density)
+                .is_err(),
+            "density={density}"
+        );
+        assert_eq!(world, before);
+    }
+    world.next_id = u64::MAX;
+    let before = world.clone();
+    assert_eq!(
+        world.spawn_box_body(min, max, Vec3::ZERO, Vec3::ZERO, 1.0),
+        Err(HandoffError::CapacityExceeded)
+    );
+    assert_eq!(world, before);
 }
 
 #[test]
@@ -196,6 +304,14 @@ fn destruction_wall_settles() {
 
     let (w1, tel1) = run(0.35);
     let (w2, _tel2) = run(0.35);
+    let retained_mass = w1.bodies.values().map(|b| b.mass).sum::<f64>();
+    let expected_mass = 3.0 * 2.0 * 0.4 * cfg.density;
+    assert!((retained_mass - expected_mass).abs() <= cfg.reference_error * expected_mass);
+    println!(
+        "wall fragments={} retained_mass={retained_mass:.9} expected_mass={expected_mass:.9} steps={} contact_steps={} max_pen={:.9} max_drift={:.9}",
+        tel1.retain_count, tel1.total_steps, tel1.nonzero_contact_steps,
+        tel1.max_obs_penetration, tel1.max_obs_drift
+    );
     assert_eq!(tel1.retain_count, seeds.len());
     assert!(tel1.nonzero_contact_steps > 100);
     assert!(tel1.initial_separation_motion > 0.25);
