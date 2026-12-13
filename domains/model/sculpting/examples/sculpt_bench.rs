@@ -1,4 +1,4 @@
-//! Node 3.7 `sculpt_bench` benchmark & interactive 5M-polygon GPU presentation gate.
+//! Node 3.7 `sculpt_bench` benchmark & interactive 5M-polygon synchronous off-screen GPU gate.
 
 use std::path::PathBuf;
 use std::process;
@@ -76,6 +76,35 @@ fn parse_args() -> BenchArgs {
     }
 }
 
+// Compare every coordinate, normal, mask and triangle. Also compare a fixed
+// camera readback to catch missed GPU uploads. Keep this outside frame timing.
+fn verify_replay(
+    label: &str,
+    mesh: &SculptMesh,
+    reference: &SculptMesh,
+    pixels: &[u8],
+    expected: &[u8],
+) {
+    let max_error = mesh
+        .positions
+        .iter()
+        .flatten()
+        .zip(reference.positions.iter().flatten())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    let pixel_errors = pixels
+        .chunks_exact(4)
+        .zip(expected.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    println!("{label} max_coordinate_error={max_error:e} changed_pixels={pixel_errors}");
+    assert!(
+        mesh == reference,
+        "{label} did not restore the complete mesh"
+    );
+    assert!(pixels == expected, "{label} did not restore the GPU output");
+}
+
 fn main() {
     let args = parse_args();
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -124,6 +153,12 @@ fn main() {
     let mut undo = ChunkUndoHistory::new(cfg.max_undo_steps);
     let mut gpu = GpuSculptRenderer::new(&mesh, 1024, 1024).expect("init wgpu renderer");
 
+    assert_eq!(gpu.active_triangle_count(), active_faces);
+    assert!(active_faces >= args.faces);
+    let retained = args.frames.min(cfg.max_undo_steps);
+    let reference_camera = CameraUniforms::default_sculpt([0.0; 4]);
+    let mut baseline = None;
+
     // Warm up GPU pipeline before timed stroke frames.
     let warmup_cam = CameraUniforms::default_sculpt([0.0, 0.0, 0.0, 0.45]);
     for _ in 0..3 {
@@ -132,7 +167,15 @@ fn main() {
 
     let mut frame_ms = Vec::with_capacity(args.frames);
     let mut total_uploaded_bytes = 0_usize;
+    let mut touched = Vec::with_capacity(args.frames);
     for i in 0..args.frames {
+        // Long sessions retain only the final history window.
+        if i == args.frames - retained {
+            let pixels = gpu
+                .render_and_readback(&reference_camera)
+                .expect("read before");
+            baseline = Some((mesh.clone(), pixels));
+        }
         let phase = (i as f64) / (args.frames.max(1) as f64) * std::f64::consts::TAU;
         let dab = SculptDab {
             x: 2.2 * phase.sin(),
@@ -160,12 +203,67 @@ fn main() {
             .expect("upload dirty spans");
         gpu.render_frame(&cam, true);
         frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        touched.push(res.touched_verts);
     }
 
+    println!(
+        "offscreen adapter={} uploaded_bytes={total_uploaded_bytes}",
+        gpu.adapter_desc()
+    );
+    for (frame, (ms, count)) in frame_ms.iter().zip(&touched).enumerate() {
+        println!("frame={frame} ms={ms:.6} touched_vertices={count}");
+    }
     frame_ms.sort_by(|a, b| a.total_cmp(b));
     let p95_idx = ((args.frames * 95).div_ceil(100)).saturating_sub(1).min(args.frames - 1);
     let p95_ms = frame_ms[p95_idx];
     let max_ms = *frame_ms.last().unwrap_or(&0.0);
+
+    {
+        let (initial, pixels_before) = baseline.expect("missing baseline");
+        let edited = mesh.clone();
+        let pixels_after = gpu
+            .render_and_readback(&reference_camera)
+            .expect("read after");
+        let moved = mesh
+            .positions
+            .iter()
+            .zip(&initial.positions)
+            .filter(|(a, b)| a != b)
+            .count();
+        let changed = pixels_after
+            .chunks_exact(4)
+            .zip(pixels_before.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        println!(
+            "stroke dabs={} moved_vertices={moved} changed_pixels={changed}",
+            undo.undo_len()
+        );
+        assert_eq!(undo.undo_len(), retained);
+        assert!(moved > 0 && changed > 0, "stroke had no visible effect");
+
+        for (label, expected_mesh, expected_pixels) in [
+            ("undo", &initial, &pixels_before),
+            ("redo", &edited, &pixels_after),
+        ] {
+            let mut dirty = Vec::new();
+            for _ in 0..retained {
+                let spans = if label == "undo" {
+                    undo.undo(&mut mesh, &mut grid)
+                } else {
+                    undo.redo(&mut mesh, &mut grid)
+                };
+                dirty.extend(spans.expect("missing dab in history"));
+            }
+            let spans = sculpt::mesh::coalesce_spans(dirty);
+            gpu.upload_dirty_spans(&mesh, &spans)
+                .expect("history upload");
+            let pixels = gpu
+                .render_and_readback(&reference_camera)
+                .expect("read history");
+            verify_replay(label, &mesh, expected_mesh, &pixels, expected_pixels);
+        }
+    }
 
     // Separate dynamic topology split + collapse benchmark starting at active target face count.
     let center_u = (nx / 2) * (nx + 1) + (nx / 2);
@@ -217,8 +315,6 @@ fn main() {
     mres.switch_level(0).expect("switch down to level 0");
     mres.switch_level(1).expect("switch up to level 1");
     let multires_ms = t_mres.elapsed().as_secs_f64() * 1000.0;
-
-    let _ = total_uploaded_bytes;
 
     let max_budget_ms = 100.0_f64;
     if p95_ms > args.budget_p95_ms

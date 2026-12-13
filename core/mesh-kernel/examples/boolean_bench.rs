@@ -74,7 +74,25 @@ fn run(options: Options) -> Result<(), String> {
     if mesh.faces.is_empty() {
         return Err("empty".to_owned());
     }
-    let _checked = watertight_gate(mesh).map_err(|_| "watertight".to_owned())?;
+    let checked = watertight_gate(mesh).map_err(|_| "watertight".to_owned())?;
+    // A no-op union could be watertight too. Compare against the two cubes'
+    // combined volume less their overlap, independent of triangulation.
+    let (vertices, triangles) = checked.to_triangles();
+    let volume: f64 = triangles
+        .iter()
+        .map(|&[a, b, c]| vertices[a].dot(vertices[b].cross(vertices[c])) / 6.0)
+        .sum();
+    let expected = 16.0 - 1.7 * 1.8 * 1.9;
+    if !volume.is_finite() || (volume - expected).abs() > 1e-9 * expected {
+        return Err(format!("volume={volume} expected={expected}"));
+    }
+    if a.faces.len() != options.tris || b.faces.len() != options.tris {
+        return Err("input triangle count".to_owned());
+    }
+    println!(
+        "union triangles={} volume={volume:.12} expected={expected:.12}",
+        triangles.len()
+    );
     println!(
         "boolean_bench: ok tris_a={} tris_b={} watertight=true ms={ms}",
         a.faces.len(),
