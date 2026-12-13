@@ -29,6 +29,7 @@ impl UiRect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModeUiAction {
+    ModelCommand(&'static str),
     // CAD
     CadCycleSolid,
     CadAdjustFillet(f32),
@@ -138,6 +139,17 @@ pub struct ModePanelView<'a> {
 // Shared layout rectangles inside the Left Inspector (`x = 24..318, y = 122..346`).
 pub const MODE_PANEL_RECT: UiRect = UiRect::new(24, 136, 294, 208);
 
+const MODEL_CONTROLS: [(UiRect, &str, &str); 8] = [
+    (UiRect::new(32, 148, 134, 24), "NEW BUILDING", "model_new"),
+    (UiRect::new(176, 148, 134, 24), "SUBDIVIDE", "model_subdivide 1"),
+    (UiRect::new(32, 180, 134, 24), "UNDO", "model_undo"),
+    (UiRect::new(176, 180, 134, 24), "REDO", "model_redo"),
+    (UiRect::new(32, 212, 134, 24), "SHOW MODEL", "model_show"),
+    (UiRect::new(176, 212, 134, 24), "TERRAIN", "model_hide"),
+    (UiRect::new(32, 244, 134, 24), "QUICK SAVE", "model_save"),
+    (UiRect::new(176, 244, 134, 24), "QUICK OPEN", "model_open"),
+];
+
 // CAD rects
 pub const CAD_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
 pub const CAD_FILLET_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
@@ -244,7 +256,8 @@ pub const SIM_CHECK_MESH_BTN: UiRect = UiRect::new(203, 224, 107, 22);
 pub const fn has_interactive_panel(studio: StudioId) -> bool {
     matches!(
         studio,
-        StudioId::Cad
+        StudioId::Dcc
+            | StudioId::Cad
             | StudioId::Geo
             | StudioId::ImageTexture
             | StudioId::DevSelfHost
@@ -262,6 +275,9 @@ pub fn hit_test_mode_ui(
     is_drag: bool,
 ) -> Option<ModeUiAction> {
     match studio {
+        StudioId::Dcc if !is_drag => MODEL_CONTROLS.iter().find_map(|(rect, _, cmd)| {
+            rect.contains(x, y).then_some(ModeUiAction::ModelCommand(cmd))
+        }),
         StudioId::Cad if !is_drag => {
             if CAD_CYCLE_BTN.contains(x, y) {
                 Some(ModeUiAction::CadCycleSolid)
@@ -502,6 +518,7 @@ pub fn render_mode_panel(
     let cy = 124;
 
     let title = match view.active_studio {
+        StudioId::Dcc => "MODEL / GENERATOR AND SCULPT",
         StudioId::Cad => "CAD PARAMETRIC + STEP AP214",
         StudioId::Geo => "GEO DEM + BSLEVEL BRIDGE",
         StudioId::ImageTexture => "IMAGE 64x64 PAINT CANVAS",
@@ -510,7 +527,6 @@ pub fn render_mode_panel(
         StudioId::Media => "MEDIA NLE TIMELINE + EDL",
         StudioId::Eda => "EDA 2-LAYER PCB + DRC + GERBER",
         StudioId::SimAnalysis => "SIM FEM BEAM & TRUSS SOLVER",
-        _ => return,
     };
     fb.draw_text(px + 14, cy, 1, title, accent);
     fb.fill_rounded_rect(
@@ -531,6 +547,13 @@ pub fn render_mode_panel(
     );
 
     match view.active_studio {
+        StudioId::Dcc => {
+            for (rect, label, _) in MODEL_CONTROLS {
+                draw_button(fb, rect, label, accent, true);
+            }
+            fb.draw_text(32, 284, 1, "Quick files in scratch / building*.model", rgb(175, 190, 211));
+            fb.draw_text(32, 311, 1, &truncate(view.mode_status, 44), accent);
+        }
         StudioId::Cad => render_cad_panel(fb, view, accent),
         StudioId::Geo => render_geo_panel(fb, view, accent),
         StudioId::ImageTexture => render_image_panel(fb, view, accent),
@@ -539,7 +562,6 @@ pub fn render_mode_panel(
         StudioId::Media => render_media_panel(fb, view, accent),
         StudioId::Eda => render_eda_panel(fb, view, accent),
         StudioId::SimAnalysis => render_sim_panel(fb, view, accent),
-        _ => {}
     }
 }
 

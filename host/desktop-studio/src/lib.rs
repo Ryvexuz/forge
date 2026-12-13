@@ -9,6 +9,7 @@ pub mod game_preview;
 pub mod live_viewport;
 mod material_graph;
 mod media_export;
+mod model_editor;
 pub mod modes_ui;
 pub mod pen_input;
 pub mod sculpt;
@@ -201,6 +202,9 @@ pub struct DesktopStudioApp {
     authored_level_name: Option<String>,
     imported_glb_bytes: Option<Vec<u8>>,
     imported_mesh_source: Option<(String, SourceMesh)>,
+    model: Option<sculpt_model::model_scene::ModelScene>,
+    model_saved: Option<(PathBuf, String)>,
+    model_visible: bool,
     cli_level_input: Option<String>,
     cli_obj_input: Option<String>,
     cli_glb_input: Option<String>,
@@ -367,6 +371,9 @@ impl DesktopStudioApp {
             authored_level_name: None,
             imported_glb_bytes: None,
             imported_mesh_source: None,
+            model: None,
+            model_saved: None,
+            model_visible: false,
             cli_level_input: None,
             cli_obj_input: None,
             cli_glb_input: None,
@@ -981,6 +988,7 @@ impl DesktopStudioApp {
         self.mutable_grid = MutableClusterGrid::with_chunks(base, TERRAIN_CHUNKS, TERRAIN_CHUNKS);
         self.gi_grid = build_terrain_gi_grid(&self.mutable_grid.dag);
         self.active_instanced_scene = None;
+        self.model_visible = false;
         self.imported_dag = None;
         self.imported_focus = None;
         self.hero_mesh_active = false;
@@ -1033,6 +1041,7 @@ impl DesktopStudioApp {
     }
 
     fn activate_imported_dag(&mut self, dag: ClusterDag, hero_active: bool, status: String) {
+        self.model_visible = false;
         let focus = compute_dag_focus(&dag);
         self.active_instanced_scene = None;
         self.imported_focus = Some(focus);
@@ -1424,6 +1433,9 @@ impl DesktopStudioApp {
             .media
             .scrub_to(data.media_playhead_sec);
         self.sync_timeline_playhead_from_media();
+        if self.model_visible {
+            self.restore_terrain_to_visbuffer();
+        }
         self.mode_status = format!(
             "{} ({})",
             if data.is_settings_only() { "settings only imported" } else { "session loaded" },
@@ -1499,6 +1511,15 @@ impl DesktopStudioApp {
                 continue;
             }
             let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens[0].starts_with("model_") || tokens == ["query", "model"] {
+                let reply = self.model_command(line)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                if tokens[0] == "query" {
+                    out.queries.push(("model".into(), reply));
+                }
+                out.executed_commands += 1;
+                continue;
+            }
             if tokens[0].starts_with("graph_") || tokens == ["query", "graph"] {
                 if let Some(result) = self.graph_script(&tokens)
                     .map_err(|e| format!("script line {line_no}: {e}"))?
@@ -1750,6 +1771,7 @@ impl DesktopStudioApp {
 
     /// Uploads an instanced `DagScene` directly to the Studio GPU VisBuffer (`AG-8`).
     pub fn load_instanced_scene_to_visbuffer(&mut self, scene: DagScene) {
+        self.model_visible = false;
         let focus = compute_scene_focus(&scene);
         if let Some(ref mut vis) = self.gpu_vis {
             vis.upload_instanced_scene(&scene, Some(&self.gi_grid));
@@ -1768,6 +1790,7 @@ impl DesktopStudioApp {
 
     /// Re-uploads `&self.mutable_grid.dag` to `gpu_vis` and restores `VisBufferSceneSource::Terrain`.
     pub fn restore_terrain_to_visbuffer(&mut self) {
+        self.model_visible = false;
         self.vis_scene_source = VisBufferSceneSource::Terrain;
         self.active_instanced_scene = None;
         self.imported_dag = None;
@@ -1979,6 +2002,9 @@ impl DesktopStudioApp {
             self.workspace.interactive.paint.check_source(&self.workspace.context.doc.db)?;
         }
         match action {
+            ModeUiAction::ModelCommand(command) => {
+                self.model_command(command)?;
+            }
             ModeUiAction::CadCycleSolid => {
                 let name = apply_studio_action(&mut self.workspace, StudioAction::CadCycleSolid)?;
                 self.mode_status = format!("solid: {name}");
@@ -2542,6 +2568,10 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if matches!(action, ModeUiAction::ModelCommand(_)) => {
+                self.mode_status = message;
+                Ok(())
+            }
             Err(message) if action == ModeUiAction::DevSaveFile => {
                 self.mode_status = format!("Save failed: {message}");
                 self.workspace.interactive.dev.save_error = Some(self.mode_status.clone());
@@ -3317,6 +3347,15 @@ impl DesktopStudioApp {
         match ev {
             HostEvent::Pen(_) | HostEvent::PointerCancel => unreachable!("routed by pen_input"),
             HostEvent::Close => return Ok(false),
+            HostEvent::PackagePortableGame if self.model_visible => {
+                self.mode_status = "Hide model before packaging the level".into();
+            }
+            HostEvent::ToggleAdaptive | HostEvent::TogglePathTraced | HostEvent::ToggleSculptMode
+            | HostEvent::DeleteSelected | HostEvent::CyclePlacementTool | HostEvent::TransformSelected { .. }
+            | HostEvent::TogglePlaytest | HostEvent::ExportAndPlayLevel
+                if self.model_visible => {
+                    self.mode_status = "Use Terrain to leave model preview".into();
+                }
             // The runner must not forward clicks to hidden sculpt and placement tools.
             HostEvent::ViewportPointerDown { x, y, .. }
             | HostEvent::ViewportPointerDrag { x, y, .. }
@@ -3342,7 +3381,7 @@ impl DesktopStudioApp {
                         && modes_ui::IMG_CANVAS_RECT.contains(x, y);
                     return Ok(true);
                 }
-                if !self.showing_fem() && self.adaptive_enabled && point_in_viewport(x, y) {
+                if !self.model_visible && !self.showing_fem() && self.adaptive_enabled && point_in_viewport(x, y) {
                     let (norm_x, norm_y) = viewport_norm_coords(x, y);
                     match self.placement_tool {
                         PlacementTool::PlaceCrystal if !right_button => {
@@ -3395,6 +3434,7 @@ impl DesktopStudioApp {
                 self.drag_entity_undo_pushed = false;
             }
             HostEvent::Undo => match self.active_studio {
+                StudioId::Dcc if self.model_visible => self.dispatch_ui_action(ModeUiAction::ModelCommand("model_undo"))?,
                 StudioId::ImageTexture => self.execute_mode_ui_action(ModeUiAction::ImageUndo)?,
                 StudioId::DevSelfHost => {
                     if self.workspace.interactive.dev.undo_edit() {
@@ -3409,6 +3449,7 @@ impl DesktopStudioApp {
                 _ => { let _ = self.undo(); }
             },
             HostEvent::Redo => match self.active_studio {
+                StudioId::Dcc if self.model_visible => self.dispatch_ui_action(ModeUiAction::ModelCommand("model_redo"))?,
                 StudioId::ImageTexture => self.execute_mode_ui_action(ModeUiAction::ImageRedo)?,
                 StudioId::DevSelfHost => {
                     if self.workspace.interactive.dev.redo_edit() {
@@ -3472,6 +3513,7 @@ impl DesktopStudioApp {
                         let _ = self.apply_sculpt_brush(norm_x, norm_y, !shift);
                     }
                 } else if shift
+                    && !self.model_visible
                     && !right_button
                     && self.placement_tool == PlacementTool::Orbit
                     && !self.sculpt_mode
@@ -3677,8 +3719,11 @@ impl DesktopStudioApp {
                 let _ = self.cycle_biome();
             }
             HostEvent::QuickSaveSession => {
-                self.save_session_to_path(&resolve_scratch_file("studio_quicksave.bssession"))?;
-                self.mode_status = "session saved (F6)".to_string();
+                self.mode_status = match self.save_session_to_path(&resolve_scratch_file("studio_quicksave.bssession")) {
+                    Ok(()) if self.model.is_some() => "Session saved. Save model separately.".into(),
+                    Ok(()) => "session saved (F6)".into(),
+                    Err(e) => format!("Session save failed: {e}"),
+                };
             }
             HostEvent::QuickLoadSession => {
                 let p = resolve_scratch_file("studio_quicksave.bssession");
@@ -4935,6 +4980,9 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        if self.model_visible {
+            return Err("editable models need model_save, game packaging is unsupported".into());
+        }
         let assets_dir = out_dir.join("assets");
         std::fs::create_dir_all(&assets_dir)
             .map_err(|e| format!("failed to create game package dir {}: {e}", assets_dir.display()))?;
