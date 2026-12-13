@@ -10,9 +10,9 @@ use agent_api::{
 };
 use asset_db::AssetKind;
 use fem::{
-    CsrBuilder, FemConfig, HyperelasticModel, NonlinearFemConfig, NonlinearFemResult, TetMesh,
-    Vec3 as FemVec3, cantilever_fundamental_omega1, solve_cantilever_beam, solve_tet3d_elasticity,
-    solve_tet3d_nonlinear_nedo,
+    CsrBuilder, FemConfig, HyperelasticModel, NonlinearFemConfig, NonlinearFemResult, Tet10Mesh,
+    TetMesh, Vec3 as FemVec3, cantilever_fundamental_omega1, solve_cantilever_beam,
+    solve_tet3d_elasticity, solve_tet3d_nonlinear_nedo,
 };
 use foundation::json::{JsonValue as Json, to_json_canonical};
 use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec};
@@ -45,6 +45,8 @@ pub struct FemPipelineResult {
     /// Maximum absolute vertical nodal displacement in the solid mesh.
     pub max_deflection_m: f64,
     pub tet_max_deflection_m: f64,
+    /// Magnitude of the mean vertical displacement over the loaded face or line.
+    pub loaded_mean_deflection_m: f64,
     pub max_von_mises_pa: f64,
     pub safety_factor: Option<f64>,
     /// Separate Euler-Bernoulli references. No 3D modal solve is performed.
@@ -56,7 +58,9 @@ pub struct FemPipelineResult {
     pub dof_count: usize,
 }
 
-const SOLVER: &str = "3D TET PREVIEW";
+const SOLVER: &str = "TET10 PREVIEW";
+// Even subdivisions keep the centreline and midspan load on mesh edges.
+const SOLID_CELLS: [usize; 3] = [16, 2, 2];
 const STUDIO_PART: &str = "sim_cantilever";
 
 fn preset_spec(sim: &SimStudioState) -> ([f64; 3], MaterialSpec) {
@@ -112,49 +116,65 @@ fn compute_study(
     let force_n = case.force_n(sim.load_kn);
     let e_pa = material.youngs_modulus_pa;
     let nu = material.poisson_ratio;
-    let (nx, ny, nz) = (8, 2, 2);
+    let [nx, ny, nz] = SOLID_CELLS;
     let mesh = TetMesh::structured_box(l_m, h_m, b_m, nx, ny, nz);
+    let solid = Tet10Mesh::from_linear(&mesh, &cfg).map_err(|e| e.to_string())?;
     let idx = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
     let mut dirichlet = Vec::new();
-    let mut loaded = Vec::new();
-    let load_location = match case {
+    // Clamp the entire end or support the two bottom edges, including every
+    // shared mid-edge node. End coordinates come directly from structured_box.
+    for (id, v) in solid.nodes().iter().enumerate() {
+        if v.x == 0.0 && (case != BeamCase::SimplySupported || v.y == 0.0) {
+            dirichlet.extend((0..3).map(|i| (3 * id + i, 0.0)));
+        }
+        if case == BeamCase::SimplySupported && v.x == l_m && v.y == 0.0 {
+            dirichlet.push((3 * id + 1, 0.0));
+        }
+    }
+    let total = FemVec3::from_array(force_n);
+    let (load_location, forces) = match case {
         BeamCase::SimplySupported => {
-            for k in 0..=nz {
-                let left = idx(0, 0, k) * 3;
-                dirichlet.extend([(left, 0.0), (left + 1, 0.0), (left + 2, 0.0)]);
-                dirichlet.push((idx(nx, 0, k) * 3 + 1, 0.0));
-                loaded.push(idx(nx / 2, ny, k));
+            // Integrating the quadratic line basis gives weights 1:4:1.
+            let unit = total / (6 * nz) as f64;
+            let mut forces = Vec::with_capacity(3 * nz);
+            for k in 0..nz {
+                let a = idx(nx / 2, ny, k);
+                let b = idx(nx / 2, ny, k + 1);
+                let mid = solid.midpoint(a, b).ok_or("missing midspan load edge")?;
+                forces.extend([(a, unit), (mid, unit * 4.0), (b, unit)]);
             }
-            "top_midspan_line"
+            ("top_midspan_line", forces)
         }
         BeamCase::Cantilever | BeamCase::CombinedCantilever => {
-            for k in 0..=nz {
-                for j in 0..=ny {
-                    let left = idx(0, j, k) * 3;
-                    dirichlet.extend([(left, 0.0), (left + 1, 0.0), (left + 2, 0.0)]);
-                    loaded.push(idx(nx, j, k));
-                }
-            }
-            "tip_face"
+            let traction = total / (h_m * b_m);
+            let forces = solid
+                .face_load(|v| (v.x == l_m).then_some(traction))
+                .map_err(|e| e.to_string())?;
+            ("tip_face", forces)
         }
     };
-    let [fx, fy, fz] = force_n.map(|v| v / loaded.len() as f64);
-    let forces: Vec<_> = loaded
-        .into_iter()
-        .map(|n| (n, FemVec3::new(fx, fy, fz)))
-        .collect();
-    let u3d = solve_tet3d_elasticity(&mesh, e_pa, nu, &dirichlet, &forces, &cfg)
-        .map_err(|e| format!("fem solve_tet3d_elasticity failed: {e}"))?;
-    if !u3d.iter().all(|v| v.is_finite()) {
-        return Err("non-finite FEM displacement".into());
-    }
+    let solution = solid
+        .solve(e_pa, nu, &dirichlet, &forces, &cfg)
+        .map_err(|e| format!("FEM Tet10 solve failed: {e}"))?;
+    let u3d = solution.displacements;
+    // The consistent forces integrate the shape functions against a uniform
+    // traction. Their normalized weights integrate the loaded displacement.
+    let loaded_mean_deflection_m = if force_n[1] == 0.0 {
+        0.0
+    } else {
+        forces
+            .iter()
+            .map(|(i, f)| u3d[3 * i + 1] * (f.y / force_n[1]))
+            .sum::<f64>()
+            .abs()
+    };
     let max_deflection_3d_m = u3d
         .as_chunks::<3>()
         .0
         .iter()
         .map(|u| u[1].abs())
         .fold(0.0_f64, f64::max);
-    let max_von_mises_pa = compute_max_tet_von_mises(&mesh, &u3d, e_pa, nu)?;
+    let max_von_mises_pa = solution.max_von_mises_pa;
     let safety_factor =
         (max_von_mises_pa > 0.0).then(|| material.yield_strength_pa / max_von_mises_pa);
     let inertia_z = b_m * h_m.powi(3) / 12.0;
@@ -192,9 +212,15 @@ fn compute_study(
     if max_deflection_3d_m > 0.0 {
         for (p_idx, slot) in profile_y.iter_mut().enumerate() {
             let x = p_idx as f64 * nx as f64 / 15.0;
-            let i = x.floor() as usize;
-            let y = |i| u3d[idx(i, ny / 2, nz / 2) * 3 + 1];
-            let sample = y(i) + x.fract() * (y((i + 1).min(nx)) - y(i));
+            let i = (x.floor() as usize).min(nx - 1);
+            let t = x - i as f64;
+            let a = idx(i, ny / 2, nz / 2);
+            let b = idx(i + 1, ny / 2, nz / 2);
+            let m = solid.midpoint(a, b).ok_or("missing centreline edge")?;
+            let y = |id: usize| u3d[id * 3 + 1];
+            let sample = (1.0 - t) * (1.0 - 2.0 * t) * y(a)
+                + 4.0 * t * (1.0 - t) * y(m)
+                + t * (2.0 * t - 1.0) * y(b);
             *slot = (sample.abs() / max_deflection_3d_m) as f32;
         }
     }
@@ -203,6 +229,7 @@ fn compute_study(
             asset_uri: String::new(),
             max_deflection_m: max_deflection_3d_m,
             tet_max_deflection_m: max_deflection_3d_m,
+            loaded_mean_deflection_m,
             max_von_mises_pa,
             safety_factor,
             beam_model,
@@ -210,7 +237,7 @@ fn compute_study(
             beam_midspan_deflection_m: midspan,
             natural_freq_hz: hz,
             tet_count: mesh.tets.len(),
-            dof_count: mesh.nodes.len() * 3,
+            dof_count: u3d.len(),
         },
         profile_y,
         force_n,
@@ -249,6 +276,15 @@ impl Study {
             ("geometry_revision", Json::Int(geometry_revision as i64)),
             ("preset", Json::String(sim.preset_name().into())),
             ("solver", Json::String(SOLVER.into())),
+            ("element", Json::String("TET10".into())),
+            (
+                "mesh_cells",
+                Json::Array(SOLID_CELLS.map(|n| Json::Int(n as i64)).to_vec()),
+            ),
+            (
+                "stress_recovery",
+                Json::String("element_vertex_peak".into()),
+            ),
             ("mesh_convergence_verified", Json::Bool(false)),
             ("geometry", Json::String("rectangular_box".into())),
             ("up_axis", Json::String("Y".into())),
@@ -272,6 +308,10 @@ impl Study {
             ("density_kg_m3", Json::Float(mat.density_kg_m3)),
             ("yield_mpa", Json::Float(mat.yield_strength_pa / 1e6)),
             ("max_abs_y_m", Json::Float(r.max_deflection_m)),
+            (
+                "loaded_mean_deflection_m",
+                Json::Float(r.loaded_mean_deflection_m),
+            ),
             ("max_von_mises_pa", Json::Float(r.max_von_mises_pa)),
             ("deflection_mm", mm(r.max_deflection_m)),
             ("tet_max_deflection_mm", mm(r.tet_max_deflection_m)),
@@ -395,7 +435,7 @@ fn publish_study(
         "geometry_revision".into(),
         attached.geometry_revision.to_string(),
     );
-    meta.insert("engine".into(), "fem::solve_tet3d_elasticity".into());
+    meta.insert("engine".into(), "fem::Tet10Mesh::solve".into());
     meta.insert("preset".into(), sim.preset_name().to_string());
     meta.insert("solver".into(), SOLVER.into());
     let id = doc
@@ -409,87 +449,6 @@ fn publish_study(
     study.display(sim);
     study.result.asset_uri = uri;
     Ok(study.result)
-}
-
-fn compute_max_tet_von_mises(
-    mesh: &TetMesh,
-    u: &[f64],
-    youngs: f64,
-    poisson: f64,
-) -> Result<f64, String> {
-    let lam = youngs * poisson / ((1.0 + poisson) * (1.0 - 2.0 * poisson));
-    let mu = youngs / (2.0 * (1.0 + poisson));
-    let mut max_vm = 0.0_f64;
-
-    for &tet in &mesh.tets {
-        let p0 = mesh.nodes[tet[0]];
-        let e1 = mesh.nodes[tet[1]] - p0;
-        let e2 = mesh.nodes[tet[2]] - p0;
-        let e3 = mesh.nodes[tet[3]] - p0;
-        let det6 = e1.dot(e2.cross(e3));
-        if !det6.is_finite() || det6 <= 1e-18 {
-            return Err("invalid stress recovery tetrahedron".into());
-        }
-        let inv6 = 1.0 / det6;
-        let g1 = FemVec3::new(
-            (e2.y * e3.z - e2.z * e3.y) * inv6,
-            (e2.z * e3.x - e2.x * e3.z) * inv6,
-            (e2.x * e3.y - e2.y * e3.x) * inv6,
-        );
-        let g2 = FemVec3::new(
-            (e3.y * e1.z - e3.z * e1.y) * inv6,
-            (e3.z * e1.x - e3.x * e1.z) * inv6,
-            (e3.x * e1.y - e3.y * e1.x) * inv6,
-        );
-        let g3 = FemVec3::new(
-            (e1.y * e2.z - e1.z * e2.y) * inv6,
-            (e1.z * e2.x - e1.x * e2.z) * inv6,
-            (e1.x * e2.y - e1.y * e2.x) * inv6,
-        );
-        let g0 = FemVec3::new(
-            -(g1.x + g2.x + g3.x),
-            -(g1.y + g2.y + g3.y),
-            -(g1.z + g2.z + g3.z),
-        );
-        let grads = [g0, g1, g2, g3];
-
-        let mut exx = 0.0;
-        let mut eyy = 0.0;
-        let mut ezz = 0.0;
-        let mut gxy = 0.0;
-        let mut gyz = 0.0;
-        let mut gxz = 0.0;
-        for (a, &g) in grads.iter().enumerate() {
-            let ux = u[tet[a] * 3];
-            let uy = u[tet[a] * 3 + 1];
-            let uz = u[tet[a] * 3 + 2];
-            exx += g.x * ux;
-            eyy += g.y * uy;
-            ezz += g.z * uz;
-            gxy += g.y * ux + g.x * uy;
-            gyz += g.z * uy + g.y * uz;
-            gxz += g.z * ux + g.x * uz;
-        }
-        let tr = exx + eyy + ezz;
-        let sxx = lam * tr + 2.0 * mu * exx;
-        let syy = lam * tr + 2.0 * mu * eyy;
-        let szz = lam * tr + 2.0 * mu * ezz;
-        let sxy = mu * gxy;
-        let syz = mu * gyz;
-        let sxz = mu * gxz;
-
-        let vm = (0.5
-            * ((sxx - syy).powi(2)
-                + (syy - szz).powi(2)
-                + (szz - sxx).powi(2)
-                + 6.0 * (sxy * sxy + syz * syz + sxz * sxz)))
-            .sqrt();
-        if !vm.is_finite() {
-            return Err("non-finite von Mises stress".into());
-        }
-        max_vm = max_vm.max(vm);
-    }
-    Ok(max_vm)
 }
 
 /// Runs finite-strain 3D tetrahedral hyperelasticity via `fem::nonlinear::solve_tet3d_nonlinear_nedo`.

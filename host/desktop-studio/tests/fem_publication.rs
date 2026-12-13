@@ -45,6 +45,11 @@ fn support_specific_beam_references_are_distinct_from_solid_response() {
         Some("simply_supported_analytical")
     );
     assert!(s.tet_max_deflection_m < c.tet_max_deflection_m);
+    // Same 3D line load and supports on a 48 x 6 x 6 Tet10 grid. Check
+    // refinement separately from the 1D analytical result tested above.
+    let refined_mean_m = 4.446_998_271_288_448e-4;
+    assert!((s.loaded_mean_deflection_m / refined_mean_m - 1.).abs() < 0.01);
+    assert!(s.loaded_mean_deflection_m < s.tet_max_deflection_m);
     sim.cycle_preset();
     let mixed = solve(&mut sim, &mut doc).unwrap();
     let data = export(&doc, &mixed.asset_uri);
@@ -136,6 +141,7 @@ fn zero_load_preserves_zero_and_has_no_safety_ratio() {
     let r = solve(&mut sim, &mut doc).unwrap();
     let data = export(&doc, &r.asset_uri);
     assert_eq!(r.max_von_mises_pa, 0.);
+    assert_eq!(r.loaded_mean_deflection_m, 0.);
     assert_eq!(sim.max_stress_mpa, 0.);
     assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
     assert_eq!(data["stress_mpa"].as_f64(), Some(0.));
@@ -339,4 +345,31 @@ fn invalid_inputs_do_not_replace_the_last_successful_export() {
     assert_eq!(sim.solve_count, count);
     assert_eq!(doc.get_part("sim_cantilever"), Some(&part));
     assert_eq!(export(&doc, &r.asset_uri), original);
+}
+
+#[test]
+fn studio_solid_resolves_slender_cantilever_bending() {
+    let mut doc = LiveDocument::new();
+    let mut sim = SimStudioState::default();
+    let r = solve(&mut sim, &mut doc).unwrap();
+    let inertia = 0.1 * 0.14_f64.powi(3) / 12.0;
+    let tip = 12_000.0 * 2.0_f64.powi(3) / (3.0 * 200e9 * inertia);
+    let error = (r.tet_max_deflection_m / tip - 1.0).abs();
+    println!(
+        "solid={:.12e} beam={tip:.12e} relative_difference={error:.8}",
+        r.tet_max_deflection_m
+    );
+    assert!(error < 0.01, "3D cantilever relative difference {error}");
+    let data = export(&doc, &r.asset_uri);
+    assert_eq!(data["element"].as_str(), Some("TET10"));
+    assert_eq!(
+        data["loaded_mean_deflection_m"].as_f64(),
+        Some(r.loaded_mean_deflection_m)
+    );
+    assert!((r.loaded_mean_deflection_m / tip - 1.0).abs() < 0.01);
+    assert!(r.loaded_mean_deflection_m < r.tet_max_deflection_m);
+    assert_eq!(r.tet_count, 320);
+    assert_eq!(r.dof_count, 2283);
+    assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
+    assert_ne!(r.tet_max_deflection_m, r.beam_tip_deflection_m.unwrap());
 }

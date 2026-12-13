@@ -5,6 +5,7 @@ pub mod elasticity;
 pub mod mesh;
 pub mod modal;
 pub mod nonlinear;
+pub mod quadratic;
 pub mod solver;
 pub mod thermal;
 
@@ -15,5 +16,6 @@ pub use modal::cantilever_fundamental_omega1;
 pub use nonlinear::{
     solve_tet3d_nonlinear_nedo, HyperelasticModel, NonlinearFemConfig, NonlinearFemResult,
 };
+pub use quadratic::{Tet10Mesh, Tet10Solution};
 pub use solver::{solve_dense, CsrBuilder, CsrMatrix, DirectFactor, SolverError};
 pub use thermal::solve_tet3d_thermal;
