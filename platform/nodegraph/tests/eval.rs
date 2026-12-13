@@ -34,6 +34,11 @@ impl NodeKind for TestKind {
     fn eval(&self, params: &[Value], inputs: &[Value]) -> Result<Vec<Value>, NodeError> {
         self.calls.set(self.calls.get() + 1);
         let result = match (self.name, params, inputs) {
+            ("t.ports", [], []) => {
+                return Ok((0..self.outputs.len())
+                    .map(|i| Value::F64(i as f64))
+                    .collect());
+            }
             ("t.const", [Value::F64(value)], []) => *value,
             ("t.add", [Value::F64(k)], [Value::F64(value)]) => value + k,
             ("t.sum", [Value::F64(k)], [Value::F64(a), Value::F64(b)]) => a + b + k,
@@ -650,7 +655,8 @@ fn salsa_early_cutoff_and_dense_fallback_parity() {
     assert_eq!(actual, Value::F64(11.0));
     assert_eq!(ev.stats().calls, 10);
 
-    // -0.0 == 0.0 hash normalization triggers early cutoff cleanly
+    // A sign change must reach the clamp. IEEE max can return either zero
+    // on a tie. If the sign survives, the first add must run as well.
     ev.reset_stats();
     let before_cutoffs = ev.early_cutoffs();
     g.set_param(leaf, "value", Value::F64(0.0)).unwrap();
@@ -658,7 +664,21 @@ fn salsa_early_cutoff_and_dense_fallback_parity() {
     ev.reset_stats();
     g.set_param(leaf, "value", Value::F64(-0.0)).unwrap();
     assert_eq!(ev.evaluate(&g, &reg, (chain, "out")), Ok(Value::F64(8.0)));
-    assert_eq!(ev.stats().calls, 1); // leaf re-ran, produced -0.0 == 0.0, cut off clamp + 8 adds!
+    let Value::F64(fresh) = Evaluator::new().evaluate(&g, &reg, (clamp, "out")).unwrap() else {
+        panic!("expected a scalar clamp result");
+    };
+    assert_eq!(
+        ev.stats().calls,
+        if fresh.is_sign_negative() { 3 } else { 2 }
+    );
+    assert_eq!(ev.early_cutoffs(), before_cutoffs + 1);
+
+    // Repeating the identical bit pattern still cuts off at the leaf.
+    ev.reset_stats();
+    let before_cutoffs = ev.early_cutoffs();
+    g.set_param(leaf, "value", Value::F64(-0.0)).unwrap();
+    assert_eq!(ev.evaluate(&g, &reg, (chain, "out")), Ok(Value::F64(8.0)));
+    assert_eq!(ev.stats().calls, 1);
     assert_eq!(ev.early_cutoffs(), before_cutoffs + 1);
 }
 
@@ -705,4 +725,139 @@ fn dense_fallback_30_percent_churn_matches_fresh_eval() {
     let v1_fresh = Evaluator::new().evaluate(&g, &reg, (sink, "out")).unwrap();
     assert_eq!(v1, v1_fresh);
     assert!(ev.dirty_nodes(&g).is_empty());
+}
+
+#[test]
+fn repeated_source_has_one_call_and_no_cold_cache_hit() {
+    for force in [false, true] {
+        let (r, counter) = registry();
+        let mut g = Graph::new();
+        let source = add(&mut g, &r, "t.const", 2.);
+        let sum = add(&mut g, &r, "t.sum", 0.);
+        wire(&mut g, source, sum, "a");
+        wire(&mut g, source, sum, "b");
+        let mut e = Evaluator::new();
+        e.set_force_full(force);
+        read(&mut e, &g, &r, sum, 4.);
+        calls(&mut e, &counter, 2);
+        assert_eq!(e.last_metrics().cache_hits, 0);
+        read(&mut e, &g, &r, sum, 4.);
+        calls(&mut e, &counter, if force { 2 } else { 0 });
+        assert_eq!(e.last_metrics().cache_hits, if force { 0 } else { 2 });
+    }
+}
+
+#[test]
+fn shared_direct_and_indirect_input_runs_once_in_dependency_order() {
+    let (r, counter) = registry();
+    let mut g = Graph::new();
+    let x = add(&mut g, &r, "t.const", 3.);
+    let plus = add(&mut g, &r, "t.add", 1.);
+    let sum = add(&mut g, &r, "t.sum", 0.);
+    wire(&mut g, x, plus, "in");
+    wire(&mut g, plus, sum, "a");
+    wire(&mut g, x, sum, "b");
+    let mut e = Evaluator::new();
+    e.set_force_full(true);
+    read(&mut e, &g, &r, sum, 7.);
+    calls(&mut e, &counter, 3);
+    // A newly demanded root can reuse an entire previously solved subgraph.
+    let mut other = Evaluator::new();
+    read(&mut other, &g, &r, plus, 4.);
+    read(&mut other, &g, &r, sum, 7.);
+    assert_eq!(other.last_metrics().cache_hits, 2);
+    assert_eq!(other.last_metrics().nodes_evaluated, 1);
+}
+
+#[test]
+fn hit_counts_follow_unique_ancestors_after_edits_and_rewiring() {
+    let (r, _) = registry();
+    let mut g = Graph::new();
+    let head = add(&mut g, &r, "t.const", 0.);
+    let mut tail = head;
+    for _ in 1..4097 {
+        let next = add(&mut g, &r, "t.add", 1.);
+        wire(&mut g, tail, next, "in");
+        tail = next;
+    }
+    let mut e = Evaluator::new();
+    for _ in 0..2 {
+        read(&mut e, &g, &r, tail, 4096.);
+    }
+    assert_eq!(e.last_metrics().cache_hits, 4097);
+    g.set_param(tail, "k", Value::F64(2.)).unwrap();
+    read(&mut e, &g, &r, tail, 4097.);
+    assert_eq!(e.last_metrics().cache_hits, 4096);
+    assert_eq!(e.last_metrics().nodes_evaluated, 1);
+    g.disconnect(tail, "in").unwrap();
+    wire(&mut g, head, tail, "in");
+    read(&mut e, &g, &r, tail, 2.);
+    read(&mut e, &g, &r, tail, 2.);
+    assert_eq!(e.last_metrics().cache_hits, 2);
+}
+
+#[test]
+fn cutoff_preserves_signed_zero_in_scalar_and_image_outputs() {
+    let mut r = KindRegistry::new();
+    nodegraph::kinds::register_all(&mut r).unwrap();
+    let mut g = Graph::new();
+    let x = add(&mut g, &r, "math.constant", 0.);
+    let neg = g.add_node(&r, "math.negate", vec![], ORIGIN).unwrap();
+    wire(&mut g, x, neg, "a");
+    let solid = |g: &mut Graph, f| {
+        g.add_node(
+            &r,
+            "image.solid",
+            vec![Value::Int(1), Value::Int(1), Value::F64(f)],
+            ORIGIN,
+        )
+        .unwrap()
+    };
+    let image = solid(&mut g, 0.);
+    let unit = solid(&mut g, 1.);
+    let product = g.add_node(&r, "image.multiply", vec![], ORIGIN).unwrap();
+    wire(&mut g, image, product, "a");
+    wire(&mut g, unit, product, "b");
+    let mut e = Evaluator::with_early_cutoff(true);
+    for v in [0.0_f64, -0., 0.] {
+        g.set_param(x, "value", Value::F64(v)).unwrap();
+        g.set_param(image, "value", Value::F64(v)).unwrap();
+        let Value::F64(s) = e.evaluate(&g, &r, (neg, "out")).unwrap() else {
+            panic!()
+        };
+        let Value::Image(i) = e.evaluate(&g, &r, (product, "out")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(s.to_bits(), (-v).to_bits());
+        assert_eq!(i.pixels[0].to_bits(), (v as f32).to_bits());
+    }
+}
+
+#[test]
+fn connected_outputs_keep_the_full_port_index_across_rebuilds() {
+    let (mut r, counter) = registry();
+    r.add(Box::new(TestKind {
+        name: "t.ports",
+        inputs: vec![],
+        params: vec![],
+        calls: counter,
+        outputs: (0..=65536)
+            .map(|i| PortDesc {
+                name: format!("p{i}"),
+                value_type: ValueType::F64,
+            })
+            .collect(),
+    }))
+    .unwrap();
+    let mut g = Graph::new();
+    let src = g.add_node(&r, "t.ports", vec![], ORIGIN).unwrap();
+    let dest = add(&mut g, &r, "t.add", 1.);
+    let mut e = Evaluator::new();
+    for idx in [65535, 65536, 0] {
+        let port = format!("p{idx}");
+        g.connect(src, &port, dest, "in").unwrap();
+        assert_eq!(e.evaluate(&g, &r, (src, &port)), Ok(Value::F64(idx as f64)));
+        read(&mut e, &g, &r, dest, idx as f64 + 1.);
+        g.disconnect(dest, "in").unwrap();
+    }
 }

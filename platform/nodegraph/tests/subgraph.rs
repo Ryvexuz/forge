@@ -662,3 +662,56 @@ fn subgraph_nesting_depth_8_evaluates() {
     );
     assert!(evaluator.dirty_nodes(&loaded.graph).is_empty());
 }
+
+#[test]
+fn duplicate_instance_keys_are_rejected_before_serialization() {
+    let source = MapSource::default();
+    source.put("blur.bsg", GOLDEN);
+    let mut registry = kinds();
+    let handle = load_asset("blur.bsg", &source, &register_all, &mut registry).unwrap();
+    let mut g = Graph::new();
+    let mut instance = |key| {
+        let id = add(&mut g, &registry, handle.type_name(), vec![Value::Int(key)]);
+        g.export(&format!("out{key}"), id, "out", PortDir::Output)
+            .unwrap();
+        id
+    };
+    instance(1);
+    let second = instance(2);
+    let saved = save_asset(&g).unwrap();
+    let loaded = load_graph(&saved, &source, &register_all).unwrap();
+    assert_eq!(save_asset(&loaded.graph).unwrap(), saved);
+    g.set_param(second, "instance", Value::Int(1)).unwrap();
+    assert_eq!(
+        save_asset(&g),
+        Err(SubgraphError::DuplicateInstanceKey {
+            type_name: handle.type_name().into(),
+            key: 1,
+        })
+    );
+    g.set_param(second, "instance", Value::Int(2)).unwrap();
+    assert_eq!(save_asset(&g).unwrap(), saved);
+}
+
+#[test]
+fn private_feeders_preserve_signed_zero_between_demands() {
+    let source = MapSource::default();
+    let mut r = kinds();
+    let mut inner = Graph::new();
+    let neg = add(&mut inner, &r, "math.negate", vec![]);
+    inner.export("x", neg, "a", PortDir::Input).unwrap();
+    inner.export("y", neg, "out", PortDir::Output).unwrap();
+    source.put("neg.bsg", &save_asset(&inner).unwrap());
+    let handle = load_asset("neg.bsg", &source, &register_all, &mut r).unwrap();
+    let mut g = Graph::new();
+    let x = constant(&mut g, &r, 0.);
+    let y = instance(&mut g, &r, &handle, x);
+    let mut e = Evaluator::new();
+    for v in [0.0_f64, -0., 0.] {
+        g.set_param(x, "value", Value::F64(v)).unwrap();
+        let Value::F64(out) = evaluate(&g, &r, &mut e, y, "y") else {
+            panic!()
+        };
+        assert_eq!(out.to_bits(), (-v).to_bits());
+    }
+}

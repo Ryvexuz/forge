@@ -30,6 +30,24 @@ pub enum Value {
 }
 
 impl Value {
+    /// Node kinds can observe IEEE sign and payload bits, even for values
+    /// that compare numerically equal. Keep public PartialEq independent.
+    pub(crate) fn cache_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::F64(a), Self::F64(b)) => a.to_bits() == b.to_bits(),
+            (Self::Image(a), Self::Image(b)) => {
+                a.width == b.width
+                    && a.height == b.height
+                    && a.pixels.len() == b.pixels.len()
+                    && a.pixels
+                        .iter()
+                        .zip(&b.pixels)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            _ => self == other,
+        }
+    }
+
     /// Returns the built-in type tag corresponding to this payload.
     pub fn type_of(&self) -> ValueType {
         match self {

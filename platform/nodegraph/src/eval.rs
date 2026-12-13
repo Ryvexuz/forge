@@ -28,6 +28,7 @@ pub struct EvalStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvalMetrics {
     pub nodes_evaluated: u64,
+    /// Distinct demanded nodes reused from cache, counted once per demand.
     pub cache_hits: u64,
     pub elapsed_us: u64,
 }
@@ -137,7 +138,7 @@ struct CachedPayload {
     stamp: u64,
     value_hash: u64,
     outputs: Vec<Value>,
-    in_cached: Vec<(NodeId, u16, u64)>,
+    in_cached: Vec<(NodeId, usize, u64)>,
 }
 
 #[derive(Default)]
@@ -148,7 +149,7 @@ struct SoaState {
     // Input CSR
     in_ptr: Vec<u32>,
     in_src: Vec<u32>,
-    in_src_port: Vec<u16>,
+    in_src_port: Vec<usize>,
     // Children CSR
     out_ptr: Vec<u32>,
     out_dst: Vec<u32>,
@@ -162,17 +163,18 @@ struct SoaState {
     value_hashes: Vec<u64>,
     outputs: Vec<Option<Vec<Value>>>,
     in_cached_src: Vec<u32>,
-    in_cached_port: Vec<u16>,
+    in_cached_port: Vec<usize>,
     in_recorded_stamp: Vec<u64>,
     clean: Vec<bool>,
     cached_len: usize,
     // EpochMark arrays & reusable DFS buffers
     dirty_epoch: Vec<u32>,
     visit_epoch: Vec<u32>,
-    expanded_epoch: Vec<u32>,
+    // Unique ancestor count including the root. Valid until topology changes.
+    demand_size: Vec<u32>,
     epoch: u32,
     visit_gen: u32,
-    stack: Vec<u32>,
+    stack: Vec<(u32, bool)>,
     order: Vec<u32>,
     queue: Vec<u32>,
     inputs_scratch: Vec<Value>,
@@ -203,7 +205,7 @@ impl SoaState {
         self.clean.clear();
         self.dirty_epoch.clear();
         self.visit_epoch.clear();
-        self.expanded_epoch.clear();
+        self.demand_size.clear();
         self.cached_len = 0;
         self.synced_eval_version = None;
     }
@@ -426,7 +428,7 @@ impl SoaState {
                         let p_idx = graph
                             .node(edge.from)
                             .and_then(|sn| sn.outputs.iter().position(|p| p.name == edge.from_port))
-                            .unwrap_or(0) as u16;
+                            .unwrap_or(0);
                         self.in_src.push(src_u);
                         self.in_src_port.push(p_idx);
                         out_counts[src_u as usize] += 1;
@@ -484,7 +486,8 @@ impl SoaState {
 
         self.dirty_epoch.resize(n, 0);
         self.visit_epoch.resize(n, 0);
-        self.expanded_epoch.resize(n, 0);
+        self.demand_size.clear();
+        self.demand_size.resize(n, 0);
         self.cached_len = 0;
 
         let mut dirty_roots = Vec::new();
@@ -565,8 +568,7 @@ fn hash_values(vals: &[Value]) -> u64 {
             }
             Value::F64(f) => {
                 mix(&[3]);
-                let bits = if *f == 0.0 { 0.0_f64.to_bits() } else { f.to_bits() };
-                mix(&bits.to_le_bytes());
+                mix(&f.to_le_bytes());
             }
             Value::Text(s) => {
                 mix(&[4]);
@@ -578,8 +580,7 @@ fn hash_values(vals: &[Value]) -> u64 {
                 mix(&img.width.to_le_bytes());
                 mix(&img.height.to_le_bytes());
                 for &p in &img.pixels {
-                    let bits = if p == 0.0 { 0.0_f32.to_bits() } else { p.to_bits() };
-                    mix(&bits.to_le_bytes());
+                    mix(&p.to_le_bytes());
                 }
             }
         }
@@ -695,21 +696,10 @@ impl Evaluator {
             .get(output.0)
             .ok_or(EvalError::UnknownNode(output.0))?;
 
-        // Fast path: root and all its ancestors are transitively clean
-        if !self.force_full && self.soa.clean[root_u as usize] {
-            // Walk only for exact cache_hits telemetry when graph is small? Wait:
-            // Existing tests (`tests/eval.rs:541`) assert `cache_hits == 8` (number of upstream
-            // nodes in the demanded subgraph on a warm pass!). Let's count demanded nodes!
-            // Note: on large 100K/500K graphs, counting clean subgraph takes O(|demanded|) ONLY if
-            // we traverse; wait: on 0.5% churn, the clean roots are skipped at the boundary, OR
-            // wait: tests/eval.rs:541 checks `m.cache_hits == 8` on an 8-node graph!
-            // If `n_nodes <= 1024`, count exact upstream hits; or wait: let's check what tests check `cache_hits`!
-            if self.soa.n_nodes <= 4096 {
-                let hits = self.count_clean_upstream(root_u);
-                self.metrics.cache_hits += hits;
-            } else {
-                self.metrics.cache_hits += 1;
-            }
+        let root = root_u as usize;
+        let known_size = self.soa.demand_size[root];
+        if !self.force_full && self.soa.clean[root] && known_size != 0 {
+            self.metrics.cache_hits += u64::from(known_size);
             return self.soa.outputs[root_u as usize]
                 .as_ref()
                 .and_then(|v| v.get(out_port_idx))
@@ -720,42 +710,49 @@ impl Evaluator {
                 });
         }
 
-        // Iterative post-order DFS stopping at transitively clean boundaries (when !force_full)
-        self.soa.visit_gen = self.soa.visit_gen.wrapping_add(1).max(1);
+        // A pending entry can appear through several inputs. Only its first
+        // visit schedules an exit, after all dependencies in post-order.
+        self.soa.visit_gen = self.soa.visit_gen.wrapping_add(1);
+        if self.soa.visit_gen == 0 {
+            self.soa.visit_epoch.fill(0);
+            self.soa.visit_gen = 1;
+        }
         let vg = self.soa.visit_gen;
         self.soa.stack.clear();
         self.soa.order.clear();
-        self.soa.stack.push(root_u);
-
-        let mut boundary_hits = 0u64;
-        while let Some(u) = self.soa.stack.pop() {
+        self.soa.stack.push((root_u, false));
+        let mut visited = 0;
+        while let Some((u, exiting)) = self.soa.stack.pop() {
             let ui = u as usize;
-            if self.soa.expanded_epoch[ui] == vg {
+            if exiting {
                 self.soa.order.push(u);
-            } else if self.soa.visit_epoch[ui] != vg {
-                self.soa.visit_epoch[ui] = vg;
-                if !self.force_full && self.soa.clean[ui] {
-                    if self.soa.n_nodes <= 4096 {
-                        boundary_hits += self.count_clean_upstream_sub(u);
-                    } else {
-                        boundary_hits += 1;
-                    }
-                    continue;
-                }
-                self.soa.expanded_epoch[ui] = vg;
-                self.soa.stack.push(u);
-                let s = self.soa.in_ptr[ui] as usize;
-                let e = self.soa.in_ptr[ui + 1] as usize;
-                for &src in self.soa.in_src[s..e].iter().rev() {
-                    if src != u32::MAX && self.soa.visit_epoch[src as usize] != vg {
-                        self.soa.stack.push(src);
-                    }
+                continue;
+            }
+            if self.soa.visit_epoch[ui] == vg {
+                continue;
+            }
+            self.soa.visit_epoch[ui] = vg;
+            visited += 1;
+            if self.force_full || !self.soa.clean[ui] {
+                self.soa.stack.push((u, true));
+            } else if known_size != 0 {
+                // Count the clean cone once per root and topology, then
+                // stop at its boundary even for large, partially dirty DAGs.
+                continue;
+            }
+            let s = self.soa.in_ptr[ui] as usize;
+            let e = self.soa.in_ptr[ui + 1] as usize;
+            for &src in self.soa.in_src[s..e].iter().rev() {
+                if src != u32::MAX && self.soa.visit_epoch[src as usize] != vg {
+                    self.soa.stack.push((src, false));
                 }
             }
         }
-        self.metrics.cache_hits += boundary_hits;
-
+        if known_size == 0 {
+            self.soa.demand_size[root] = visited;
+        }
         let order_len = self.soa.order.len();
+        self.metrics.cache_hits += u64::from(self.soa.demand_size[root]) - order_len as u64;
         for idx in 0..order_len {
             let u = self.soa.order[idx] as usize;
             if self.force_full || !self.soa.is_node_clean(u) {
@@ -774,33 +771,6 @@ impl Evaluator {
                 node: output.0,
                 port: output.1.into(),
             })
-    }
-
-    fn count_clean_upstream(&mut self, root_u: u32) -> u64 {
-        self.soa.visit_gen = self.soa.visit_gen.wrapping_add(1).max(1);
-        self.count_clean_upstream_sub(root_u)
-    }
-
-    fn count_clean_upstream_sub(&mut self, start_u: u32) -> u64 {
-        let vg = self.soa.visit_gen;
-        let mut count = 0u64;
-        let mut q = vec![start_u];
-        while let Some(u) = q.pop() {
-            let ui = u as usize;
-            if self.soa.visit_epoch[ui] == vg {
-                continue;
-            }
-            self.soa.visit_epoch[ui] = vg;
-            count += 1;
-            let s = self.soa.in_ptr[ui] as usize;
-            let e = self.soa.in_ptr[ui + 1] as usize;
-            for &src in &self.soa.in_src[s..e] {
-                if src != u32::MAX && self.soa.visit_epoch[src as usize] != vg {
-                    q.push(src);
-                }
-            }
-        }
-        count
     }
 
     fn run_soa(
@@ -840,7 +810,7 @@ impl Evaluator {
                 });
             }
             let si = src as usize;
-            let p_idx = self.soa.in_src_port[k] as usize;
+            let p_idx = self.soa.in_src_port[k];
             let val = self.soa.outputs[si]
                 .as_ref()
                 .and_then(|v| v.get(p_idx))
@@ -859,7 +829,7 @@ impl Evaluator {
                 })?;
             self.soa.inputs_scratch.push(val);
             self.soa.in_cached_src[k] = src;
-            self.soa.in_cached_port[k] = p_idx as u16;
+            self.soa.in_cached_port[k] = p_idx;
             self.soa.in_recorded_stamp[k] = self.soa.stamps[si];
         }
 
@@ -895,7 +865,10 @@ impl Evaluator {
         let stamp = if self.early_cutoff
             && old_stamp != 0
             && old_hash == new_hash
-            && old_outputs.as_ref() == Some(&outputs)
+            && old_outputs.as_ref().is_some_and(|old| {
+                old.len() == outputs.len()
+                    && old.iter().zip(&outputs).all(|(a, b)| a.cache_eq(b))
+            })
         {
             self.early_cutoffs += 1;
             old_stamp
@@ -1064,7 +1037,7 @@ impl Evaluator {
                 return false;
             }
             let cached_src_id = self.soa.node_ids[cached_src as usize];
-            let cached_port_idx = self.soa.in_cached_port[k] as usize;
+            let cached_port_idx = self.soa.in_cached_port[k];
             let recorded_stamp = self.soa.in_recorded_stamp[k];
             graph.source_of(id, &port.name).is_some_and(|edge| {
                 edge.from == cached_src_id

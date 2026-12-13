@@ -115,6 +115,7 @@ fn unique_keys(graph: &Graph) -> Result<(), SubgraphError> {
 
 pub fn save_asset(graph: &Graph) -> Result<String, SubgraphError> {
     asset_rule(graph, "")?;
+    unique_keys(graph)?;
     interface(graph, PortDir::Input)?;
     for (_, node) in graph.nodes() {
         if let Some(path) = node.type_name.strip_prefix(ASSET_PREFIX) {
@@ -495,7 +496,8 @@ impl NodeKind for InstanceKind {
             }
             let state = states.get_mut(key).expect("state inserted");
             for (id, value) in state.feeders.iter().zip(inputs) {
-                if state.graph.node(*id).expect("private feeder").params[0].1 != *value {
+                let previous = &state.graph.node(*id).expect("private feeder").params[0].1;
+                if !previous.cache_eq(value) {
                     state
                         .graph
                         .set_param(*id, "value", value.clone())
