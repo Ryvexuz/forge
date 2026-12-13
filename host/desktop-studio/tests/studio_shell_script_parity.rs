@@ -37,9 +37,9 @@ fn script_drives_full_ui_create_edit_query_parity() {
             "spar_01",
             FemAnalysisPayload {
                 max_von_mises_pa: 69.0e6,
-                safety_factor: 4.0,
+                safety_factor: Some(4.0),
                 max_displacement_m: 0.0002,
-                natural_freq_hz: 210.0,
+                natural_freq_hz: Some(210.0),
             },
         )
         .unwrap();
