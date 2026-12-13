@@ -4,9 +4,12 @@
 
 use std::collections::BTreeSet;
 
+use crate::editor::{self, Editor};
 use crate::eval::{EvalError, EvalStats, Evaluator};
 use crate::format;
 use crate::graph::{Graph, GraphError, NodeId, Position};
+use crate::history::{Command, History};
+use crate::kind::KindRegistry;
 use crate::subgraph::{
     self, ASSET_PREFIX, AssetSource, BaseKinds, INSTANCE_PARAM, Loaded, SubgraphError,
 };
@@ -15,8 +18,30 @@ use crate::value::Value;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditError {
     Graph(GraphError),
+    Editor(editor::EditError),
+    Asset(SubgraphError),
     DuplicateInstanceKey { type_name: String, key: i64 },
     InstanceKeyExhausted { type_name: String },
+}
+
+impl From<editor::EditError> for EditError {
+    fn from(error: editor::EditError) -> Self {
+        match error {
+            editor::EditError::Graph(e) => Self::Graph(e),
+            other => Self::Editor(other),
+        }
+    }
+}
+
+impl From<SubgraphError> for EditError {
+    fn from(error: SubgraphError) -> Self {
+        match error {
+            SubgraphError::DuplicateInstanceKey { type_name, key } => {
+                Self::DuplicateInstanceKey { type_name, key }
+            }
+            other => Self::Asset(other),
+        }
+    }
 }
 
 impl std::fmt::Display for EditError {
@@ -27,7 +52,32 @@ impl std::fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
+/// Retain commands, not whole graphs. Replay on a candidate so a failed
+/// composite undo/redo never leaves half a rewire in the live document.
+struct Batch(Vec<editor::Step>);
+
+impl Command<Graph, editor::EditError> for Batch {
+    fn apply(&mut self, graph: &mut Graph) -> Result<(), editor::EditError> {
+        let mut next = graph.clone();
+        for step in &mut self.0 {
+            step.apply(&mut next)?;
+        }
+        *graph = next;
+        Ok(())
+    }
+
+    fn undo(&mut self, graph: &mut Graph) -> Result<(), editor::EditError> {
+        let mut next = graph.clone();
+        for step in self.0.iter_mut().rev() {
+            step.undo(&mut next)?;
+        }
+        *graph = next;
+        Ok(())
+    }
+}
+
 pub struct GraphDocument {
+    history: History<'static, Graph, editor::EditError>,
     loaded: Loaded,
     evaluator: Evaluator,
     last_error: Option<EvalError>,
@@ -44,6 +94,7 @@ impl GraphDocument {
         loaded.validate_document()?;
         Ok(Self {
             loaded,
+            history: History::new(),
             evaluator: Evaluator::new(),
             last_error: None,
         })
@@ -76,8 +127,92 @@ impl GraphDocument {
         &self.loaded.graph
     }
 
+    /// Apply a group of editor commands as one undoable step. Inspect nodes,
+    /// sockets and edges through editor.graph() while staging. Propagate command
+    /// errors with ? to discard the entire edit, including any disconnect.
+    pub fn edit<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Editor<'_>) -> Result<T, editor::EditError>,
+    ) -> Result<T, EditError> {
+        let mut editor = Editor::staged(&self.loaded.registry, self.graph().clone());
+        let result = edit(&mut editor)?;
+        let (candidate, steps) = editor.finish()?;
+        if !steps.is_empty() {
+            self.loaded.validate_graph(&candidate)?;
+            format::write(&candidate).map_err(|error| SubgraphError::Format {
+                path: String::new(),
+                error,
+            })?;
+            self.loaded.graph = candidate;
+            self.history.record_applied(Box::new(Batch(steps)));
+        }
+        Ok(result)
+    }
+
+    /// Extract selected nodes as canonical named-asset text. Keep the editor's
+    /// boundary names. Also expose unconsumed outputs so a terminal group can
+    /// be reused before anything else has been connected to it.
+    pub fn group_asset(&self, nodes: &[NodeId]) -> Result<String, EditError> {
+        let mut editor = Editor::with_graph(&self.loaded.registry, self.graph().clone());
+        for &id in nodes {
+            editor.select(id, true)?;
+        }
+        let group = editor.group(true)?;
+        Ok(subgraph::save_asset(&group)?)
+    }
+
+    /// Register a reusable named asset for Editor::add_instance. The caller
+    /// supplies the same named sources on reopen. Registration is independent
+    /// of graph history, so undo never removes a kind needed by redo.
+    pub fn register_asset(
+        &mut self,
+        path: &str,
+        source: &dyn AssetSource,
+        base: BaseKinds<'_>,
+    ) -> Result<(), SubgraphError> {
+        let mut registry = KindRegistry::new();
+        let handle = subgraph::load_asset(path, source, base, &mut registry)?;
+        let staged = Loaded {
+            graph: Graph::new(),
+            registry,
+            assets: vec![handle.clone()],
+        };
+        staged.validate_document()?;
+        self.loaded
+            .registry
+            .add(Box::new(handle.clone()))
+            .map_err(SubgraphError::Kind)?;
+        self.loaded.assets.push(handle);
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<bool, EditError> {
+        self.history
+            .undo(&mut self.loaded.graph)
+            .map_err(Into::into)
+    }
+
+    pub fn redo(&mut self) -> Result<bool, EditError> {
+        self.history
+            .redo(&mut self.loaded.graph)
+            .map_err(Into::into)
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.history.undo_len()
+    }
+    pub fn redo_len(&self) -> usize {
+        self.history.redo_len()
+    }
+
     pub fn set_position(&mut self, id: NodeId, position: Position) -> Result<Position, GraphError> {
-        self.loaded.graph.set_position(id, position)
+        let old = self.loaded.graph.set_position(id, position)?;
+        self.history.record_applied(Box::new(editor::MoveNode {
+            node: id,
+            position,
+            old: Some(old),
+        }));
+        Ok(old)
     }
 
     /// Asset instance keys are unique per type and must leave room for a successor.
@@ -104,10 +239,18 @@ impl GraphDocument {
                 });
             }
         }
-        self.loaded
+        let old = self
+            .loaded
             .graph
-            .set_param(id, name, value)
-            .map_err(EditError::Graph)
+            .set_param(id, name, value.clone())
+            .map_err(EditError::Graph)?;
+        self.history.record_applied(Box::new(editor::SetParam {
+            node: id,
+            name: name.into(),
+            value,
+            old: Some(old.clone()),
+        }));
+        Ok(old)
     }
 
     pub fn evaluate(&mut self, id: NodeId, port: &str) -> Result<Value, EvalError> {

@@ -97,6 +97,12 @@ impl<'c, T, E> History<'c, T, E> {
         mut command: Box<dyn Command<T, E> + 'c>,
     ) -> Result<(), E> {
         command.apply(target)?;
+        self.record_applied(command);
+        Ok(())
+    }
+
+    /// Transfer an already applied command from a successful transaction.
+    pub(crate) fn record_applied(&mut self, command: Box<dyn Command<T, E> + 'c>) {
         while let Some(slot) = self.undone_ids.pop() {
             self.release_slot(slot);
         }
@@ -110,7 +116,12 @@ impl<'c, T, E> History<'c, T, E> {
         self.inner
             .execute(&mut ledger, Box::new(SlotCommand))
             .expect("ledger execution succeeds");
-        Ok(())
+    }
+
+    pub(crate) fn into_applied(mut self) -> Vec<Box<dyn Command<T, E> + 'c>> {
+        self.done_ids.into_iter()
+            .map(|slot| self.slots[slot].take().expect("live undo slot"))
+            .collect()
     }
 
     pub fn undo(&mut self, target: &mut T) -> Result<bool, E> {

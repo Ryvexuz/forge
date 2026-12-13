@@ -7,11 +7,9 @@
 //! externally fed input and every externally read output, and changes no history.
 //! Copies retain ids, types, parameters and positions; the original is unchanged.
 //! Boundary exports are named `in_<id>_<port>` and `out_<id>_<port>`.
-//! Saving a group as an asset belongs to N7.
+//! GraphDocument can publish a staged set of these commands as one undo step.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 use crate::graph::{Edge, Graph, GraphError, Node, NodeId, PortDir, Position};
 use crate::history::{Command, History};
@@ -29,10 +27,11 @@ fn drag_coordinate(start: f32, pointer: f32, anchor: f32) -> f32 {
     (terms[0] + terms[1] + terms[2]) as f32
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EditError {
     Graph(GraphError),
     EmptySelection,
+    ReplacedTransaction,
 }
 
 impl From<GraphError> for EditError {
@@ -57,55 +56,32 @@ pub enum EditorInput {
     Key(Key),
 }
 
-struct AddNode<'r> {
-    registry: &'r KindRegistry,
-    type_name: String,
-    params: Vec<Value>,
-    position: Position,
-    id: Rc<Cell<Option<NodeId>>>,
+struct AddNode {
+    id: NodeId,
+    node: Node,
 }
 
-impl Command<Graph, EditError> for AddNode<'_> {
+impl Command<Graph, EditError> for AddNode {
     fn apply(&mut self, graph: &mut Graph) -> Result<(), EditError> {
-        if let Some(id) = self.id.get() {
-            graph.add_node_with_id(
-                self.registry,
-                id,
-                &self.type_name,
-                self.params.clone(),
-                self.position,
-            )?;
-        } else {
-            let id = graph.add_node(
-                self.registry,
-                &self.type_name,
-                self.params.clone(),
-                self.position,
-            )?;
-            self.id.set(Some(id));
-        }
+        graph.restore_node(self.id, self.node.clone())?;
         Ok(())
     }
 
     fn undo(&mut self, graph: &mut Graph) -> Result<(), EditError> {
-        let id = self.id.get().ok_or(GraphError::IdsExhausted)?;
-        graph.remove_node(id)?;
+        graph.remove_node(self.id)?;
         Ok(())
     }
 }
 
-struct RemoveNode<'r> {
-    registry: &'r KindRegistry,
+struct RemoveNode {
     id: NodeId,
     saved: Option<Node>,
     incoming: Vec<Edge>,
     outgoing: Vec<Edge>,
 }
 
-impl Command<Graph, EditError> for RemoveNode<'_> {
+impl Command<Graph, EditError> for RemoveNode {
     fn apply(&mut self, graph: &mut Graph) -> Result<(), EditError> {
-        let node = graph.node(self.id).ok_or(GraphError::UnknownNode(self.id))?;
-        self.registry.lookup(&node.type_name).map_err(GraphError::Kind)?;
         if let Some((name, _)) = graph.exports().iter().find(|(_, e)| e.node == self.id) {
             return Err(GraphError::NodeExported {
                 node: self.id,
@@ -133,13 +109,7 @@ impl Command<Graph, EditError> for RemoveNode<'_> {
     fn undo(&mut self, graph: &mut Graph) -> Result<(), EditError> {
         let node = self.saved.as_ref().ok_or(GraphError::UnknownNode(self.id))?;
         let mut next = graph.clone();
-        next.add_node_with_id(
-            self.registry,
-            self.id,
-            &node.type_name,
-            node.params.iter().map(|(_, v)| v.clone()).collect(),
-            node.position,
-        )?;
+        next.restore_node(self.id, node.clone())?;
         for edge in self.incoming.iter().chain(&self.outgoing) {
             next.connect(edge.from, &edge.from_port, edge.to, &edge.to_port)?;
         }
@@ -184,11 +154,11 @@ impl Command<Graph, EditError> for Disconnect {
     }
 }
 
-struct SetParam {
-    node: NodeId,
-    name: String,
-    value: Value,
-    old: Option<Value>,
+pub(crate) struct SetParam {
+    pub(crate) node: NodeId,
+    pub(crate) name: String,
+    pub(crate) value: Value,
+    pub(crate) old: Option<Value>,
 }
 
 impl Command<Graph, EditError> for SetParam {
@@ -207,10 +177,10 @@ impl Command<Graph, EditError> for SetParam {
     }
 }
 
-struct MoveNode {
-    node: NodeId,
-    position: Position,
-    old: Option<Position>,
+pub(crate) struct MoveNode {
+    pub(crate) node: NodeId,
+    pub(crate) position: Position,
+    pub(crate) old: Option<Position>,
 }
 
 impl Command<Graph, EditError> for MoveNode {
@@ -226,10 +196,13 @@ impl Command<Graph, EditError> for MoveNode {
     }
 }
 
+pub(crate) type Step = Box<dyn Command<Graph, EditError>>;
+
 pub struct Editor<'r> {
     graph: Graph,
     registry: &'r KindRegistry,
-    history: History<'r, Graph, EditError>,
+    history: History<'static, Graph, EditError>,
+    staged: bool,
     selection: BTreeSet<NodeId>,
     pointer: Position,
     drag: Option<(NodeId, Position, Position)>,
@@ -245,10 +218,28 @@ impl<'r> Editor<'r> {
             graph,
             registry,
             history: History::new(),
+            staged: false,
             selection: BTreeSet::new(),
             pointer: Position { x: 0.0, y: 0.0 },
             drag: None,
         }
+    }
+
+    /// No command may be evicted while a single transaction is staged.
+    pub(crate) fn staged(registry: &'r KindRegistry, graph: Graph) -> Self {
+        Self {
+            history: History::with_cap(usize::MAX),
+            staged: true,
+            ..Self::with_graph(registry, graph)
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(Graph, Vec<Step>), EditError> {
+        // A callback could have assigned an unrelated Editor to the &mut slot.
+        if !self.staged {
+            return Err(EditError::ReplacedTransaction);
+        }
+        Ok((self.graph, self.history.into_applied()))
     }
 
     pub fn graph(&self) -> &Graph {
@@ -269,7 +260,7 @@ impl<'r> Editor<'r> {
         }
     }
 
-    fn run(&mut self, command: Box<dyn Command<Graph, EditError> + 'r>) -> Result<(), EditError> {
+    fn run(&mut self, command: Step) -> Result<(), EditError> {
         let result = self.history.run(&mut self.graph, command);
         self.prune();
         result
@@ -281,21 +272,22 @@ impl<'r> Editor<'r> {
         params: Vec<Value>,
         position: Position,
     ) -> Result<NodeId, EditError> {
-        let id = Rc::new(Cell::new(None));
-        self.run(Box::new(AddNode {
-            registry: self.registry,
-            type_name: type_name.into(),
-            params,
-            position,
-            id: id.clone(),
-        }))?;
-        // A successful first apply always fills the result cell.
-        id.get().ok_or(EditError::Graph(GraphError::IdsExhausted))
+        let (id, node) = self.graph.check_add(self.registry, None, type_name, &params, position)?;
+        self.run(Box::new(AddNode { id, node }))?;
+        Ok(id)
+    }
+
+    /// Instantiate a registered asset under a distinct key in this graph.
+    pub fn add_instance(&mut self, path: &str, position: Position) -> Result<NodeId, EditError> {
+        let kind = format!("{}{path}", crate::subgraph::ASSET_PREFIX);
+        let key = crate::subgraph::next_key_for_type(&self.graph, &kind);
+        self.add_node(&kind, vec![Value::Int(key)], position)
     }
 
     pub fn remove_node(&mut self, node: NodeId) -> Result<(), EditError> {
+        let saved = self.graph.node(node).ok_or(GraphError::UnknownNode(node))?;
+        self.registry.lookup(&saved.type_name).map_err(GraphError::Kind)?;
         self.run(Box::new(RemoveNode {
-            registry: self.registry,
             id: node,
             saved: None,
             incoming: Vec::new(),
@@ -344,6 +336,10 @@ impl<'r> Editor<'r> {
     }
 
     pub fn group_selection(&self) -> Result<Graph, EditError> {
+        self.group(false)
+    }
+
+    pub(crate) fn group(&self, include_terminals: bool) -> Result<Graph, EditError> {
         if self.selection.is_empty() {
             return Err(EditError::EmptySelection);
         }
@@ -372,9 +368,12 @@ impl<'r> Editor<'r> {
                 }
             }
             for port in &node.outputs {
-                if self.graph.edges().any(|e| {
-                    e.from == id && e.from_port == port.name && !self.selection.contains(&e.to)
-                }) {
+                let mut readers = self.graph.edges().filter(|e| e.from == id && e.from_port == port.name).peekable();
+                let exposed = include_terminals && (readers.peek().is_none()
+                    || self.graph.exports().values().any(|e| {
+                        e.dir == PortDir::Output && e.node == id && e.port == port.name
+                    }));
+                if exposed || readers.any(|edge| !self.selection.contains(&edge.to)) {
                     group.export(
                         &format!("out_{}_{}", id.0, port.name),
                         id,

@@ -23,7 +23,7 @@ pub const ASSET_PREFIX: &str = "asset/";
 pub const INSTANCE_PARAM: &str = "instance";
 pub type BaseKinds<'a> = &'a dyn Fn(&mut KindRegistry) -> Result<(), NodeError>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubgraphError {
     BadPath { path: String },
     MissingAsset { path: String },
@@ -274,9 +274,14 @@ impl Loaded {
     /// An editable document must also be a valid asset when it has exports,
     /// and leave room for the next key in each independent instance namespace.
     pub(crate) fn validate_document(&self) -> Result<(), SubgraphError> {
-        if !self.graph.exports().is_empty() {
-            asset_rule(&self.graph, "")?;
-            interface(&self.graph, PortDir::Input)?;
+        self.validate_graph(&self.graph)
+    }
+
+    pub(crate) fn validate_graph(&self, graph: &Graph) -> Result<(), SubgraphError> {
+        unique_keys(graph)?;
+        if !graph.exports().is_empty() {
+            asset_rule(graph, "")?;
+            interface(graph, PortDir::Input)?;
         }
         fn check_keys(graph: &Graph) -> Result<(), SubgraphError> {
             for (_, node) in graph.nodes() {
@@ -290,7 +295,7 @@ impl Loaded {
             }
             Ok(())
         }
-        check_keys(&self.graph)?;
+        check_keys(graph)?;
         let mut pending = self.assets.clone();
         let mut visited = BTreeSet::new();
         while let Some(asset) = pending.pop() {
@@ -728,9 +733,13 @@ pub fn reload_asset(
 /// Returns zero when there are no instances. Callers must leave room above the
 /// largest key; the Int key space cannot represent a successor of `i64::MAX`.
 pub fn next_instance_key(graph: &Graph, handle: &AssetHandle) -> i64 {
+    next_key_for_type(graph, handle.type_name())
+}
+
+pub(crate) fn next_key_for_type(graph: &Graph, type_name: &str) -> i64 {
     graph
         .nodes()
-        .filter(|(_, n)| n.type_name == handle.type_name())
+        .filter(|(_, n)| n.type_name == type_name)
         .filter_map(|(_, n)| match n.params.first() {
             Some((_, Value::Int(key))) => Some(*key),
             _ => None,

@@ -181,7 +181,7 @@ impl Graph {
         Ok(())
     }
 
-    fn check_add(
+    pub(crate) fn check_add(
         &self,
         registry: &KindRegistry,
         fixed: Option<NodeId>,
@@ -258,6 +258,16 @@ impl Graph {
         self.version += 1;
         self.revisions.insert(id, self.version);
         self.record_delta(GraphDelta::AddNode(id));
+    }
+
+    /// Editor commands own the descriptor checked at creation, so undo does
+    /// not need to borrow a registry or re-resolve a possibly different kind.
+    pub(crate) fn restore_node(&mut self, id: NodeId, node: Node) -> Result<(), GraphError> {
+        if self.nodes.contains_key(&id) {
+            return Err(GraphError::DuplicateNodeId(id));
+        }
+        self.insert_node(id, node);
+        Ok(())
     }
 
     pub fn add_node(

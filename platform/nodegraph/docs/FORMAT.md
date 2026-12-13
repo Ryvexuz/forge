@@ -131,3 +131,19 @@ Reload validates a replacement before swapping it, refuses changed ports,
 clears instance caches, and invalidates only direct instances (their readers
 become dirty through evaluator stamps). Failure leaves the old asset intact.
 Reloading an asset nested inside another asset is not supported.
+
+### Authoring transactions
+
+Use `GraphDocument::edit` to stage editor commands for either math or image
+nodes. Inspect the candidate through `editor.graph()`. Propagate errors with
+`?` so a failed replacement after a disconnect leaves the old wire and redo
+history intact. A successful batch forms one undo step. Direct parameter and
+position edits participate in the same history. A successful reload starts
+fresh history. History and the current selection stay out of schema 1.
+
+`group_asset(&[...])` copies a selection as reusable asset text. Inputs use
+`in_<id>_<port>`. External readers, exported outputs and unconsumed outputs
+get `out_<id>_<port>`. Store the text in the caller's asset source under a
+relative name, register it with `register_asset`, then use `editor.add_instance`
+for each copy. Registration leaves the graph untouched. Reopening still
+requires that source, including nested assets.
