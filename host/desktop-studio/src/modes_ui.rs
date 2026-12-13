@@ -103,6 +103,7 @@ pub enum ModeUiAction {
     EdaClearTraces,
     EdaExportGerber,
     // Sim
+    Motor(crate::motor_panel::MotorAction),
     SimCyclePreset,
     SimToggleFootprint,
     SimCheckMesh,
@@ -244,7 +245,7 @@ pub const EDA_GERBER_BTN: UiRect = UiRect::new(222, 142, 88, 20);
 pub const EDA_GRID_RECT: UiRect = UiRect::new(32, 170, 272, 130);
 
 // SimAnalysis rects
-pub const SIM_PRESET_BTN: UiRect = UiRect::new(232, 142, 78, 22);
+pub const SIM_PRESET_BTN: UiRect = UiRect::new(174, 142, 52, 22);
 pub const SIM_FOOTPRINT_BTN: UiRect = UiRect::new(144, 170, 82, 20);
 pub const SIM_LOAD_DEC_BTN: UiRect = UiRect::new(232, 170, 36, 20);
 pub const SIM_LOAD_INC_BTN: UiRect = UiRect::new(274, 170, 36, 20);
@@ -449,7 +450,9 @@ pub fn hit_test_mode_ui(
             }
         }
         StudioId::SimAnalysis if !is_drag => {
-            if SIM_PRESET_BTN.contains(x, y) {
+            if crate::motor_panel::TOGGLE.contains(x, y) {
+                Some(ModeUiAction::Motor(crate::motor_panel::MotorAction::Toggle))
+            } else if SIM_PRESET_BTN.contains(x, y) {
                 Some(ModeUiAction::SimCyclePreset)
             } else if SIM_FOOTPRINT_BTN.contains(x, y) {
                 Some(ModeUiAction::SimToggleFootprint)
@@ -526,6 +529,7 @@ pub fn render_mode_panel(
         StudioId::Audio => "AUDIO 16x4 STEP SEQUENCER",
         StudioId::Media => "MEDIA NLE TIMELINE + EDL",
         StudioId::Eda => "EDA 2-LAYER PCB + DRC + GERBER",
+        StudioId::SimAnalysis if view.interactive.motor.visible() => "SIM / MOTOR CONTROL",
         StudioId::SimAnalysis => "SIM FEM BEAM & TRUSS SOLVER",
     };
     fb.draw_text(px + 14, cy, 1, title, accent);
@@ -1303,15 +1307,19 @@ fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
 }
 
 fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    if view.interactive.motor.visible() {
+        return crate::motor_panel::controls(fb, &view.interactive.motor, view.mode_status, accent);
+    }
     let sim = &view.interactive.sim;
     fb.draw_text(
         32,
         149,
         1,
-        &format!("CASE: {}", truncate(sim.preset_name(), 22)),
+        &truncate(sim.preset_name(), 22),
         rgb(236, 242, 252),
     );
     draw_button(fb, SIM_PRESET_BTN, "CYCLE", accent, true);
+    draw_button(fb, crate::motor_panel::TOGGLE, "MOTOR", accent, false);
 
     fb.draw_text(
         32,

@@ -515,6 +515,7 @@ dependencies = [
  "agent-api",
  "asset-db",
  "audio-dsp",
+ "block-sim",
  "brep-kernel",
  "cam",
  "code-editor",

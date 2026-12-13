@@ -2658,6 +2658,7 @@ pub struct StudioInteractiveState {
     pub media: MediaStudioState,
     pub eda: EdaStudioState,
     pub sim: SimStudioState,
+    pub motor: crate::motor_panel::MotorPanel,
 }
 
 fn extract_rust_symbol(trimmed: &str) -> Option<String> {

@@ -519,6 +519,10 @@ pub struct ViewportRenderState<'a> {
 }
 
 impl ViewportRenderState<'_> {
+    fn showing_motor(&self) -> bool {
+        self.showing_fem() && self.interactive.motor.visible()
+    }
+
     fn showing_fem(&self) -> bool {
         self.active_studio == StudioId::SimAnalysis && self.playtest_overlay.is_none()
     }
@@ -587,10 +591,11 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     fb.fill_rounded_rect(px + 10, py + 8, pw - 20, 44, 6, rgb(30, 36, 50));
     fb.fill_rect(px + 10, py + 8, 4, 44, accent);
     fb.draw_text(px + 22, py + 14, 2, state.preset.title, rgb(245, 248, 255));
-    let sub = format!(
-        "Node {} | Mode {:?}",
-        state.preset.roadmap_node, state.active_mode
-    );
+    let sub = if state.showing_motor() {
+        "Node 3.22 | Sampled motor".into()
+    } else {
+        format!("Node {} | Mode {:?}", state.preset.roadmap_node, state.active_mode)
+    };
     fb.draw_text(px + 22, py + 36, 1, &sub, rgb(164, 178, 204));
 
     // Panels or Interactive Mode UI
@@ -613,6 +618,9 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             proc_graph_redo_len: state.proc_graph_redo_len,
         };
         render_mode_panel(fb, &mode_view, accent);
+        if state.showing_motor() {
+            return crate::motor_panel::inspector(fb, &state.interactive.motor, state.mode_status, accent);
+        }
 
         // Compact shared core context card below the interactive panel
         cy = 352;
@@ -953,6 +961,8 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         1,
         if state.game_preview.is_some() {
             "[1-9] Studio    [Space] Pause or resume    [Ctrl+Z/Y] Undo or redo    [P] Playtest scene    [Esc] Exit"
+        } else if state.showing_motor() {
+            "[1-9] Studio   [R] Run from rest   [Wire] Change scope input   [FEM] Return to beam   [Esc] Exit"
         } else if state.showing_fem() {
             "[1-9] Studio   [Drag/Arrows] Orbit   [Wheel] Zoom   [R] Solve   [Esc] Exit"
         } else {
@@ -1017,6 +1027,10 @@ fn render_3d_viewport(
 
     fb.fill_rounded_rect(vx, vy, vw, vh, 8, rgb(13, 16, 22));
     fb.stroke_rounded_rect(vx, vy, vw, vh, 8, rgb(44, 52, 70));
+    if state.showing_motor() {
+        crate::motor_panel::plot(fb, &state.interactive.motor, crate::modes_ui::UiRect::new(vx, vy, vw, vh), accent);
+        return t_chrome.elapsed();
+    }
 
     let clip = ClipRect {
         x0: VIEWPORT_RECT.0,

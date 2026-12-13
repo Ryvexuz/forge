@@ -12,6 +12,7 @@ mod media_export;
 pub mod model_agent;
 mod model_editor;
 pub mod modes_ui;
+pub mod motor_panel;
 pub mod pen_input;
 pub mod sculpt;
 pub mod session;
@@ -2512,6 +2513,12 @@ impl DesktopStudioApp {
                 let _ = write_scratch_text("eda-board.drl", &drl)?;
                 self.mode_status = format!("Gerber {} ({}B)", uri, gbr.len() + drl.len());
             }
+            ModeUiAction::Motor(command) => {
+                if self.active_studio != StudioId::SimAnalysis || self.playtest.is_some() {
+                    return Err("switch to Sim to edit a motor diagram".into());
+                }
+                self.mode_status = self.workspace.interactive.motor.apply(command)?;
+            }
             ModeUiAction::SimCyclePreset => {
                 self.edit_simulation(|sim| sim.cycle_preset())?;
                 self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
@@ -2569,6 +2576,10 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if matches!(action, ModeUiAction::Motor(_)) => {
+                self.mode_status = format!("Motor error: {message}");
+                Ok(())
+            }
             Err(message) if matches!(action, ModeUiAction::ModelCommand(_)) => {
                 self.mode_status = message;
                 Ok(())
@@ -2583,7 +2594,12 @@ impl DesktopStudioApp {
     }
 
     pub fn click_mode_ui(&mut self, x: i32, y: i32) -> Result<bool, String> {
-        if let Some(action) = hit_test_mode_ui(self.active_studio, x, y, false) {
+        let action = if self.showing_motor() {
+            motor_panel::hit(x, y).map(ModeUiAction::Motor)
+        } else {
+            hit_test_mode_ui(self.active_studio, x, y, false)
+        };
+        if let Some(action) = action {
             self.dispatch_ui_action(action)?;
             Ok(true)
         } else {
@@ -3194,11 +3210,18 @@ impl DesktopStudioApp {
         self.active_studio == StudioId::SimAnalysis && self.playtest.is_none()
     }
 
+    fn showing_motor(&self) -> bool {
+        self.showing_fem() && self.workspace.interactive.motor.visible()
+    }
+
     pub fn select_studio(&mut self, studio: StudioId) {
         self.select_view(self.provider_mode(studio));
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
+        if self.showing_motor() {
+            return Err("return to FEM before publishing a Sim preset".into());
+        }
         if self.active_studio == StudioId::Dcc {
             let game_source = self.game_preview().and_then(|preview| preview.bound());
             if let Some(generation) = self.workspace.interactive.paint.rebind_generation(
@@ -3630,6 +3653,9 @@ impl DesktopStudioApp {
             }
             HostEvent::AdjustBrushStrength(delta) => {
                 self.adjust_brush_strength(delta);
+            }
+            HostEvent::RunPreset if self.showing_motor() => {
+                self.dispatch_ui_action(ModeUiAction::Motor(motor_panel::MotorAction::Run))?;
             }
             HostEvent::RunPreset => {
                 let _ = self.run_active_preset()?;
