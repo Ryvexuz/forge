@@ -17,6 +17,8 @@ pub struct TrackMatch {
     pub score: f64,
 }
 
+/// Translation only. Search at most 128 pixels in either direction and
+/// compare at most 64 million template pixels per call.
 pub fn track_patch_ncc(
     template_frame: &ImageRgba,
     search_frame: &ImageRgba,
@@ -25,15 +27,25 @@ pub fn track_patch_ncc(
 ) -> Option<TrackMatch> {
     if roi.width < 3
         || roi.height < 3
-        || roi.x0 + roi.width > template_frame.width
-        || roi.y0 + roi.height > template_frame.height
+        || roi.x0.checked_add(roi.width)? > template_frame.width
+        || roi.y0.checked_add(roi.height)? > template_frame.height
         || search_frame.width != template_frame.width
         || search_frame.height != template_frame.height
     {
         return None;
     }
 
-    let n = (roi.width * roi.height) as f64;
+    if !(0..=128).contains(&search_radius) {
+        return None;
+    }
+    let sw = (search_radius * 2 + 1) as usize;
+    let area = roi.width.checked_mul(roi.height)?;
+    if area.checked_mul(sw * sw)? > 64_000_000 {
+        return None;
+    }
+    template_frame.validate().ok()?;
+    search_frame.validate().ok()?;
+    let n = area as f64;
     let mut tmpl = Vec::with_capacity(roi.width * roi.height);
     let mut t_mean = 0.0_f64;
     for dy in 0..roi.height {
@@ -49,7 +61,6 @@ pub fn track_patch_ncc(
         return None;
     }
 
-    let sw = (search_radius * 2 + 1) as usize;
     let mut scores = vec![f64::NEG_INFINITY; sw * sw];
     let mut best_ix = 0_isize;
     let mut best_iy = 0_isize;
@@ -85,7 +96,10 @@ pub fn track_patch_ncc(
                 s_var += ds * ds;
             }
             let denom = (t_var * s_var).sqrt();
-            let ncc = if denom > 1e-12 { num / denom } else { -1.0 };
+            if denom <= 1e-12 {
+                continue;
+            }
+            let ncc = num / denom;
             let grid_idx = ((sy + search_radius) as usize) * sw + (sx + search_radius) as usize;
             scores[grid_idx] = ncc;
             if ncc > best_score {
@@ -157,9 +171,17 @@ pub fn track_patch_ncc(
         if denom > 1e-12 { num / denom } else { best_score }
     };
 
+    // Report the score and position of the same candidate, including at exact matches.
+    if refined_score <= best_score {
+        return Some(TrackMatch {
+            dx: best_ix as f64,
+            dy: best_iy as f64,
+            score: best_score.clamp(-1.0, 1.0),
+        });
+    }
     Some(TrackMatch {
         dx: best_ix as f64 + sub_x,
         dy: best_iy as f64 + sub_y,
-        score: refined_score.max(best_score),
+        score: refined_score.clamp(-1.0, 1.0),
     })
 }

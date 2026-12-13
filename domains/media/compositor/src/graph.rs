@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::grade::{apply_color_grade, ColorWheelsGrade};
-use crate::image::{ImageError, ImageRgba};
+use crate::image::{ImageError, ImageRgba, bilinear, over};
 use crate::keyer::{apply_chroma_key, ChromaKeyParams};
 
 pub type NodeId = u64;
@@ -55,6 +55,34 @@ impl From<ImageError> for GraphError {
     }
 }
 
+impl CompOp {
+    /// Validate before changing node IDs, cached results or connections.
+    pub fn validate(&self) -> Result<(), GraphError> {
+        let valid = match self {
+            Self::Source(img) => return img.validate().map_err(GraphError::Image),
+            Self::TransformOver { dx, dy, .. } => dx.is_finite() && dy.is_finite(),
+            Self::ChromaKey { params: p, .. } => {
+                p.screen_rgb.iter().all(|v| (0.0..=1.0).contains(v))
+                    && (0.0..=1.0).contains(&p.spill_suppress)
+                    && p.tolerance_low >= 0.0
+                    && p.tolerance_high.is_finite()
+                    && p.tolerance_high - p.tolerance_low >= 1e-5
+            }
+            Self::ColorGrade { grade: g, .. } => {
+                g.lift.iter().chain(&g.gain).all(|x| x.is_finite())
+                    && g.gamma.iter().all(|x| x.is_finite() && *x >= 1e-4)
+                    && g.saturation.is_finite()
+                    && g.exposure_stops.is_finite()
+                    && g.exposure_stops.exp2().is_finite()
+            }
+        };
+        if !valid {
+            return Err(ImageError::InvalidValue.into());
+        }
+        Ok(())
+    }
+}
+
 pub struct CompGraph {
     max_nodes: usize,
     next_id: NodeId,
@@ -79,6 +107,7 @@ impl CompGraph {
         if self.nodes.len() >= self.max_nodes {
             return Err(GraphError::NodeLimitExceeded);
         }
+        op.validate()?;
         let id = self.next_id;
         self.next_id += 1;
         self.nodes.insert(id, op);
@@ -89,6 +118,7 @@ impl CompGraph {
         if !self.nodes.contains_key(&id) {
             return Err(GraphError::MissingNode(id));
         }
+        op.validate()?;
         let mut temp = self.nodes.clone();
         temp.insert(id, op.clone());
         let mut vis = BTreeMap::new();
@@ -596,22 +626,12 @@ impl<'a> FusedPlan<'a> {
                             let dst_row = ly * tw;
                             for lx in 0..tw {
                                 let bgp = bg_img.pixels[src_row + lx];
-                                out[dst_row + lx] = [
-                                    bgp[0].clamp(0.0, 1.0),
-                                    bgp[1].clamp(0.0, 1.0),
-                                    bgp[2].clamp(0.0, 1.0),
-                                    bgp[3].clamp(0.0, 1.0),
-                                ];
+                                out[dst_row + lx] = over(bgp, [0.0; 4]);
                             }
                         }
                     } else {
                         for bgp in out.iter_mut() {
-                            *bgp = [
-                                bgp[0].clamp(0.0, 1.0),
-                                bgp[1].clamp(0.0, 1.0),
-                                bgp[2].clamp(0.0, 1.0),
-                                bgp[3].clamp(0.0, 1.0),
-                            ];
+                            *bgp = over(*bgp, [0.0; 4]);
                         }
                     }
                     return Ok(());
@@ -665,23 +685,11 @@ impl<'a> FusedPlan<'a> {
                             let p10 = fg_tile[ry0 * fw + rx1];
                             let p01 = fg_tile[ry1 * fw + rx0];
                             let p11 = fg_tile[ry1 * fw + rx1];
-                            let mut s = [0.0_f32; 4];
-                            for c in 0..4 {
-                                let a = p00[c] * (1.0 - tx) + p10[c] * tx;
-                                let b = p01[c] * (1.0 - tx) + p11[c] * tx;
-                                s[c] = a * (1.0 - ty) + b * ty;
-                            }
-                            s
+                            bilinear([p00, p10, p01, p11], tx, ty)
                         } else {
                             [0.0, 0.0, 0.0, 0.0]
                         };
-                        let a = fgp[3].clamp(0.0, 1.0);
-                        out[row_off + lx] = [
-                            (fgp[0] * a + bgp[0] * (1.0 - a)).clamp(0.0, 1.0),
-                            (fgp[1] * a + bgp[1] * (1.0 - a)).clamp(0.0, 1.0),
-                            (fgp[2] * a + bgp[2] * (1.0 - a)).clamp(0.0, 1.0),
-                            (a + bgp[3] * (1.0 - a)).clamp(0.0, 1.0),
-                        ];
+                        out[row_off + lx] = over(bgp, fgp);
                     }
                 }
                 Ok(())

@@ -1,4 +1,4 @@
-//! Linear f32 RGBA buffer, bilinear sampling, Over blend, and PNG codec backed by `mediaio::png`.
+//! Linear straight f32 RGBA buffer, bilinear sampling, Over blend, and PNG codec backed by `mediaio::png`.
 
 use std::fmt;
 
@@ -13,6 +13,7 @@ pub struct ImageRgba {
 pub enum ImageError {
     InvalidDimensions,
     BufferMismatch,
+    InvalidValue,
     CorruptPng(&'static str),
 }
 
@@ -21,6 +22,7 @@ impl fmt::Display for ImageError {
         match self {
             Self::InvalidDimensions => write!(f, "invalid image dimensions"),
             Self::BufferMismatch => write!(f, "pixel buffer size mismatch"),
+            Self::InvalidValue => write!(f, "invalid compositor pixel or parameter"),
             Self::CorruptPng(m) => write!(f, "corrupt PNG: {m}"),
         }
     }
@@ -28,18 +30,74 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
+/// Interpolate associated color, then return straight RGBA as used by the graph.
+/// A keyed-out neighbor must not tint a partially covered foreground.
+#[inline]
+pub(crate) fn bilinear(
+    [mut p00, mut p10, mut p01, mut p11]: [[f32; 4]; 4],
+    tx: f32,
+    ty: f32,
+) -> [f32; 4] {
+    for p in [&mut p00, &mut p10, &mut p01, &mut p11] {
+        let alpha = p[3];
+        for c in &mut p[..3] {
+            *c *= alpha;
+        }
+    }
+    let mut out = [0.0; 4];
+    for c in 0..4 {
+        let top = p00[c] * (1.0 - tx) + p10[c] * tx;
+        let bottom = p01[c] * (1.0 - tx) + p11[c] * tx;
+        out[c] = top * (1.0 - ty) + bottom * ty;
+    }
+    let alpha = out[3];
+    if alpha > 0.0 {
+        for c in &mut out[..3] {
+            *c /= alpha;
+        }
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn over(bg: [f32; 4], fg: [f32; 4]) -> [f32; 4] {
+    let a = fg[3].clamp(0.0, 1.0);
+    let b = bg[3].clamp(0.0, 1.0) * (1.0 - a);
+    let alpha = a + b;
+    if alpha == 0.0 {
+        return [0.0; 4];
+    }
+    let channel = |i: usize| ((fg[i] * a + bg[i] * b) / alpha).clamp(0.0, 1.0);
+    [channel(0), channel(1), channel(2), alpha]
+}
+
 impl ImageRgba {
+    pub(crate) fn validate(&self) -> Result<(), ImageError> {
+        if self.width == 0 || self.height == 0 ||
+            self.width.checked_mul(self.height) != Some(self.pixels.len()) {
+            return Err(ImageError::InvalidDimensions);
+        }
+        if self.pixels.iter().any(|p| !p.iter().all(|c| c.is_finite()) || !(0.0..=1.0).contains(&p[3])) {
+            return Err(ImageError::InvalidValue);
+        }
+        Ok(())
+    }
+
     pub fn filled(width: usize, height: usize, max_dim: usize, rgba: [f32; 4]) -> Result<Self, ImageError> {
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(ImageError::InvalidDimensions);
         }
-        if rgba.iter().any(|c| !c.is_finite()) {
+        let count = width.checked_mul(height).ok_or(ImageError::InvalidDimensions)?;
+        if count > isize::MAX as usize / size_of::<[f32; 4]>() {
+            return Err(ImageError::InvalidDimensions);
+        }
+        if rgba.iter().any(|c| !c.is_finite()) || !(0.0..=1.0).contains(&rgba[3]) {
             return Err(ImageError::BufferMismatch);
         }
         Ok(Self {
             width,
             height,
-            pixels: vec![rgba; width * height],
+            pixels: vec![rgba; count],
         })
     }
 
@@ -47,10 +105,12 @@ impl ImageRgba {
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(ImageError::InvalidDimensions);
         }
-        if pixels.len() != width * height || pixels.iter().any(|p| p.iter().any(|c| !c.is_finite())) {
+        if width.checked_mul(height) != Some(pixels.len()) {
             return Err(ImageError::BufferMismatch);
         }
-        Ok(Self { width, height, pixels })
+        let image = Self { width, height, pixels };
+        image.validate()?;
+        Ok(image)
     }
 
     #[must_use]
@@ -75,13 +135,7 @@ impl ImageRgba {
         let p10 = self.get(x1, y0);
         let p01 = self.get(x0, y1);
         let p11 = self.get(x1, y1);
-        let mut out = [0.0_f32; 4];
-        for c in 0..4 {
-            let a = p00[c] * (1.0 - tx) + p10[c] * tx;
-            let b = p01[c] * (1.0 - tx) + p11[c] * tx;
-            out[c] = a * (1.0 - ty) + b * ty;
-        }
-        out
+        bilinear([p00, p10, p01, p11], tx, ty)
     }
 
     #[must_use]
@@ -91,6 +145,11 @@ impl ImageRgba {
     }
 
     pub fn composite_over(&self, fg: &Self, dx: f64, dy: f64) -> Result<Self, ImageError> {
+        self.validate()?;
+        fg.validate()?;
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(ImageError::InvalidValue);
+        }
         if self.width != fg.width || self.height != fg.height {
             return Err(ImageError::InvalidDimensions);
         }
@@ -99,13 +158,7 @@ impl ImageRgba {
             for x in 0..self.width {
                 let bgp = self.get(x, y);
                 let fgp = fg.sample_bilinear(x as f64 - dx, y as f64 - dy);
-                let a = fgp[3].clamp(0.0, 1.0);
-                out.push([
-                    (fgp[0] * a + bgp[0] * (1.0 - a)).clamp(0.0, 1.0),
-                    (fgp[1] * a + bgp[1] * (1.0 - a)).clamp(0.0, 1.0),
-                    (fgp[2] * a + bgp[2] * (1.0 - a)).clamp(0.0, 1.0),
-                    (a + bgp[3] * (1.0 - a)).clamp(0.0, 1.0),
-                ]);
+                out.push(over(bgp, fgp));
             }
         }
         Ok(Self {
