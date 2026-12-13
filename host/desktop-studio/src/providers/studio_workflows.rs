@@ -9,7 +9,7 @@ use asset_db::{AssetDb, AssetKind};
 use audio_dsp::block::Block;
 use audio_dsp::effect::{BiquadEffect, DelayEffect, GainEffect};
 use audio_dsp::graph::{MixerGraph, NodeId, NodeKind};
-use audio_dsp::midi::{MidiNote, schedule_notes};
+use audio_dsp::midi::{MidiNote, schedule_notes, tick_to_sample};
 use audio_dsp::processor::Processor;
 use audio_dsp::sink::{NullSink, Sink};
 use brep_kernel::brep::{Axis, EdgePredicate, Solid};
@@ -963,18 +963,18 @@ pub fn execute_real_audio_dsp_wav(
 ) -> Result<AudioDspResult, String> {
     let sample_rate: u32 = 22_050;
     let channels: usize = 2;
-    let bpm_f32 = audio.bpm.clamp(40.0, 240.0);
-    let bpm_u32 = bpm_f32.round() as u32;
-    let step_secs = 60.0 / (bpm_f32 * 4.0);
-    let frames_per_step = ((step_secs * sample_rate as f32).round() as usize).max(256);
-    let total_frames = frames_per_step * 16;
-
+    // Use the same integer MIDI tempo for notes and the end of the four beats.
+    // Rounding sixteen steps separately otherwise shortens a 120 BPM bar by four samples.
+    let bpm_u32 = audio.bpm.clamp(40.0, 240.0).round() as u32;
     let ppqn = 480u32;
+    let step_ticks = u64::from(ppqn / 4);
+    let total_frames = tick_to_sample(16 * step_ticks, ppqn, bpm_u32, sample_rate)
+        .map_err(|e| e.to_string())? as usize;
     let bass_keys = [33u8, 36, 38, 40];
     let lead_keys = [69u8, 72, 74, 76];
     let mut notes = Vec::new();
     for step in 0..16 {
-        let tick = (step as u64) * 120;
+        let tick = (step as u64) * step_ticks;
         for track in 0..4 {
             if audio.steps[track][step] && !audio.track_muted[track] {
                 let key = match track {
@@ -986,7 +986,7 @@ pub fn execute_real_audio_dsp_wav(
                 notes.push(MidiNote {
                     track: track as u32,
                     tick,
-                    length: 110,
+                    length: step_ticks,
                     key,
                     velocity: 110,
                 });
@@ -1008,9 +1008,7 @@ pub fn execute_real_audio_dsp_wav(
             continue;
         }
         let start = (ev.start_sample as usize).min(total_frames);
-        let end = (ev.end_sample as usize)
-            .max(start + frames_per_step)
-            .min(total_frames);
+        let end = (ev.end_sample as usize).min(total_frames);
         let freq_hz = 440.0_f64 * 2.0_f64.powf((f64::from(ev.key) - 69.0) / 12.0);
         let (pan_l, pan_r) = match track {
             0 | 2 => (0.75_f32, 0.75_f32),
@@ -1178,7 +1176,7 @@ pub fn execute_real_audio_dsp_wav(
     );
     meta.insert("sample_rate".into(), sample_rate.to_string());
     meta.insert("channels".into(), channels.to_string());
-    meta.insert("bpm".into(), format!("{bpm_f32:.1}"));
+    meta.insert("bpm".into(), format!("{bpm_u32}.0"));
     meta.insert("graph_nodes".into(), graph.node_count().to_string());
     meta.insert("midi_events".into(), scheduled.len().to_string());
     meta.insert("bytes".into(), wav_bytes.len().to_string());

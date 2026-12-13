@@ -1631,7 +1631,7 @@ impl DesktopStudioApp {
             .timeline_view
             .playhead
             .0
-            .clamp(0, (len_ticks - 2).max(1));
+            .clamp(0, (len_ticks - 1).max(0));
         let eval_range = Time(clamped_ticks)..Time(clamped_ticks + 1);
 
         let mut anim_val = self.timeline_sample.anim_value;
@@ -3917,6 +3917,14 @@ impl DesktopStudioApp {
             }
         }
 
+        self.compose_current_frame(&camera_view);
+        Ok(self.framebuffer.fnv1a_hash())
+    }
+
+    // Offline export can composite the current scene without advancing a game,
+    // submitting GPU work, changing the live cut statistics or tracing a new sample.
+    fn compose_current_frame(&mut self, camera_view: &CameraView) {
+        let game_visible = self.showing_game();
         let preset = self
             .presets
             .iter()
@@ -3995,10 +4003,9 @@ impl DesktopStudioApp {
             dag: active_dag,
             gi_grid: &self.gi_grid,
             cut: &self.last_cut,
-            camera_view: &camera_view,
+            camera_view,
         };
         render_studio_frame(&mut self.framebuffer, &state);
-        Ok(self.framebuffer.fnv1a_hash())
     }
 }
 

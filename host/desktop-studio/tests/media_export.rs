@@ -4,6 +4,8 @@ use std::{
     process::Command,
 };
 
+use timeline::time::Rate;
+
 const REEL: &str = "media://deliverables/reel_master.mp4";
 
 fn output(name: &str) -> PathBuf {
@@ -28,11 +30,18 @@ fn decode(path: &Path, options: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
-fn check_reel(bpm: usize) {
+fn check_reel(
+    bpm: usize,
+    start_seconds: f32,
+    num: i64,
+    den: i64,
+    expected_samples: usize,
+    fps: &str,
+) {
     let mut app = DesktopStudioApp::new();
     app.select_studio(StudioId::Media);
     app.paused = true;
-    app.workspace.interactive.media.scrub_to(1.0);
+    app.workspace.interactive.media.scrub_to(start_seconds);
     app.sync_timeline_playhead_from_media();
     let start = app.timeline_view.playhead;
     let audio = &mut app.workspace.interactive.audio;
@@ -41,8 +50,17 @@ fn check_reel(bpm: usize) {
     // One kick half a second into the pattern, at every tempo under test.
     audio.steps[0][bpm / 30] = true;
     audio.playing = true;
-    let path = output(&bpm.to_string());
-    let len = app.export_media_mp4(&path, 30).unwrap();
+    let path = output(&format!("{bpm}-{num}-{den}"));
+    let previous = app.framebuffer().pixels().to_owned();
+    let live = app.timeline_sample;
+    let len = if num == 15 && den == 1 {
+        app.export_media_mp4(&path, 30).unwrap()
+    } else {
+        app.export_media_mp4_at_rate(&path, 30, Rate::new(num, den).unwrap())
+            .unwrap()
+    };
+    assert!(previous == app.framebuffer().pixels());
+    assert_eq!(live, app.timeline_sample);
     // Decode a narrow strip spanning the visible playhead. No frame-rate conversion.
     let video = decode(
         &path,
@@ -60,7 +78,7 @@ fn check_reel(bpm: usize) {
     const SIZE: usize = 246 * 72;
     println!("{bpm} BPM, {} decoded frames", video.len() / SIZE);
     assert_eq!(video.len(), 30 * SIZE);
-    for i in [0, 15, 29] {
+    for i in 0..30 {
         let frame = &video[i * SIZE..(i + 1) * SIZE];
         let x = (0..246)
             .max_by_key(|&x| {
@@ -72,7 +90,8 @@ fn check_reel(bpm: usize) {
                     .sum::<u32>()
             })
             .unwrap();
-        let expected = (246.0 * (1.0 + i as f32 / 15.0) / 16.0).round() as usize;
+        let t = (f64::from(start_seconds) + (i as i64 * den) as f64 / num as f64) % 16.0;
+        let expected = ((246.0 * t / 16.0).round() as usize).min(244);
         println!("frame {i}: playhead column {x}, expected {expected}");
         assert!(
             x.abs_diff(expected) <= 2,
@@ -89,31 +108,31 @@ fn check_reel(bpm: usize) {
         .iter()
         .map(|&v| i16::from_le_bytes(v).unsigned_abs())
         .collect();
-    assert!(
-        (44100..45124).contains(&samples.len()),
-        "decoded samples including AAC padding: {}",
-        samples.len()
-    );
+    assert_eq!(samples.len(), expected_samples);
     let onset = samples
         .iter()
         .position(|&v| v > 1000)
         .expect("missing kick");
     println!(
-        "kick at sample {onset}, decoded {} samples with AAC padding",
+        "kick at sample {onset}, decoded {} presented samples",
         samples.len()
     );
-    assert!(onset.abs_diff(11025) < 220, "kick starts at sample {onset}");
+    assert!(onset.abs_diff(11025) < 24, "kick starts at sample {onset}");
     assert!(
-        samples[33075..].iter().all(|&v| v < 100),
+        samples[19845..].iter().all(|&v| v < 100),
         "expected quiet tail"
     );
     let record = app.workspace.context.doc.db.get_by_uri(REEL).unwrap();
     assert_eq!(record.metadata["frames"], "30");
-    assert_eq!(record.metadata["fps"], "15");
+    assert_eq!(record.metadata["fps"], fps);
+    assert_eq!(
+        record.metadata["audio_samples"],
+        expected_samples.to_string()
+    );
     assert_eq!(record.payload.as_slice(), std::fs::read(&path).unwrap());
     assert_eq!(app.workspace.interactive.media.last_mp4_bytes, len);
     assert_eq!(app.timeline_view.playhead, start);
-    assert_eq!(app.workspace.interactive.media.playhead_sec, 1.0);
+    assert_eq!(app.workspace.interactive.media.playhead_sec, start_seconds);
     assert_eq!(app.workspace.interactive.audio.playhead_step, 0);
     assert!(app.workspace.interactive.audio.playing);
     assert!(app.paused);
@@ -123,15 +142,60 @@ fn check_reel(bpm: usize) {
 
 #[test]
 fn short_pattern_is_padded() {
-    check_reel(240);
+    check_reel(240, 1., 15, 1, 44_100, "15");
 }
 #[test]
 fn default_tempo_keeps_last_frame() {
-    check_reel(120);
+    check_reel(120, 1., 15, 1, 44_100, "15");
 }
 #[test]
 fn long_pattern_is_trimmed() {
-    check_reel(60);
+    check_reel(60, 1., 15, 1, 44_100, "15");
+}
+
+#[test]
+fn film_and_ntsc_wrap_with_exact_audio_lengths() {
+    check_reel(120, 15.5, 24, 1, 27_563, "24");
+    check_reel(240, 15.5, 30_000, 1001, 22_072, "30000/1001");
+}
+
+#[test]
+fn rejected_publication_keeps_last_reel_and_live_frame() {
+    let mut app = DesktopStudioApp::new();
+    app.select_studio(StudioId::Media);
+    app.workspace.interactive.media.scrub_to(15.99);
+    app.sync_timeline_playhead_from_media();
+    let path = output("late");
+    let prior = app.export_media_mp4(&path, 1).unwrap();
+    let reel = std::fs::read(&path).unwrap();
+    let blocked = path.with_extension("dir");
+    std::fs::create_dir(&blocked).unwrap();
+    let live = app.framebuffer().pixels().to_owned();
+    let start = app.timeline_view.playhead;
+    let err = app.export_media_mp4(&blocked, 2).unwrap_err();
+    assert!(err.contains("publish MP4"), "{err}");
+    assert!(blocked.is_dir());
+    assert_eq!(std::fs::read(&path).unwrap(), reel);
+    assert_eq!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .get_by_uri(REEL)
+            .unwrap()
+            .payload
+            .as_slice(),
+        reel
+    );
+    assert_eq!(app.workspace.interactive.media.last_mp4_bytes, prior);
+    assert_eq!(app.timeline_view.playhead, start);
+    assert!(app.framebuffer().pixels() == live);
+    assert_eq!(
+        std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+        2
+    );
+    std::fs::remove_dir(blocked).unwrap();
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
