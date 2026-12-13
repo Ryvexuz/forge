@@ -9,6 +9,7 @@ pub mod game_preview;
 pub mod live_viewport;
 mod material_graph;
 mod media_export;
+pub mod model_agent;
 mod model_editor;
 pub mod modes_ui;
 pub mod pen_input;

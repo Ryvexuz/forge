@@ -219,6 +219,16 @@ impl DesktopStudioApp {
     }
 
     pub(crate) fn model_command(&mut self, line: &str) -> Result<String, String> {
+        self.model_command_checked(line, || Ok(()))
+    }
+
+    // Interactive commands and the local adapter build the same candidate.
+    // Only geometry/history changes reach this last cancellation boundary.
+    pub(crate) fn model_command_checked(
+        &mut self,
+        line: &str,
+        before_install: impl FnOnce() -> Result<(), String>,
+    ) -> Result<String, String> {
         if self.active_studio != StudioId::Dcc || self.playtest.is_some() {
             return Err("switch to Model to edit geometry".into());
         }
@@ -300,6 +310,7 @@ impl DesktopStudioApp {
         };
         let dag = preview(&candidate)?;
         let status = summary(&candidate);
+        before_install()?;
         if reset {
             self.camera_pan_offset = [0.; 3];
             self.camera_zoom = 1.;
