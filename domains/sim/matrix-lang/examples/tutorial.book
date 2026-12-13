@@ -1,0 +1,10 @@
+schema=matrix-notebook-v1
+%% source plot=mag_in
+fs = 1024
+t = linspace(0, 1.0 - 1.0/fs, fs)
+sig = sin(2 * pi * 50 * t) + 0.8 * sin(2 * pi * 220 * t)
+mag_in = fft_mag(sig)
+%% filter plot=mag_out
+h = fir_lowpass(65, 110, fs)
+clean = conv(sig, h)
+mag_out = fft_mag(clean)

@@ -10,7 +10,7 @@ use std::time::Instant;
 use block_sim::{BlockDiagram, BlockKind, BlockSimConfig, MotorMode, MotorSupervisor};
 use cfd::{measure_cavity, CfdConfig};
 use fem::{cantilever_fundamental_omega1, solve_cantilever_beam, FemConfig};
-use matrix_lang::{render_svg_line_plot, MatrixLangConfig, Notebook};
+use matrix_lang::{MatrixLangConfig, NotebookDocument, TUTORIAL};
 use multiphysics::{
     solve_bimetallic_strip, solve_coupled_thermo_bar, timoshenko_bimetallic_tip_deflection,
     MultiPhysicsConfig,
@@ -469,45 +469,29 @@ fn run_matrix_lang_benchmark(fault: bool) -> Result<BenchmarkResult, StudioError
         artifact_subdir: "sim-studio".to_string(),
     };
 
-    let mut nb = Notebook::new(cfg.max_elements);
+    let label = FaultTarget::MatrixLang;
+    let mut nb = NotebookDocument::parse(TUTORIAL).map_err(|err| solver_err(label, err))?;
     if fault {
-        nb.run_cell("fault_out = undefined_signal + 1.0")
-            .map_err(|err| solver_err(FaultTarget::MatrixLang, err))?;
+        nb.edit("source", "mag_in = undefined_signal + 1.0")
+            .map_err(|err| solver_err(label, err))?;
+    }
+    nb.run().map_err(|err| solver_err(label, err))?;
+    if fault {
         return Err(StudioError::ValidationFailure {
-            target: FaultTarget::MatrixLang,
+            target: label,
             detail: "injected notebook error unexpectedly succeeded".to_string(),
         });
     }
 
-    nb.run_cell(
-        "
-        t = linspace(0, 1.0 - 1.0/1024, 1024)
-        sig = sin(2 * pi * 50 * t) + 0.8 * sin(2 * pi * 220 * t)
-        mag_in = fft_mag(sig)
-    ",
-    )
-    .map_err(|err| solver_err(FaultTarget::MatrixLang, err))?;
-
-    nb.run_cell(
-        "
-        h = fir_lowpass(65, 110, 1024)
-        clean = conv(sig, h)
-        mag_out = fft_mag(clean)
-    ",
-    )
-    .map_err(|err| solver_err(FaultTarget::MatrixLang, err))?;
-
     let mag_in = &nb
-        .vars
-        .get("mag_in")
+        .value("mag_in")
         .ok_or_else(|| StudioError::ValidationFailure {
             target: FaultTarget::MatrixLang,
             detail: "missing mag_in variable".to_string(),
         })?
         .data;
     let mag_out = &nb
-        .vars
-        .get("mag_out")
+        .value("mag_out")
         .ok_or_else(|| StudioError::ValidationFailure {
             target: FaultTarget::MatrixLang,
             detail: "missing mag_out variable".to_string(),
@@ -537,11 +521,21 @@ fn run_matrix_lang_benchmark(fault: bool) -> Result<BenchmarkResult, StudioError
         ),
     )?;
 
-    let svg = render_svg_line_plot(mag_out, 400, 180);
+    let plot = nb.plot("filter").ok_or_else(|| StudioError::ValidationFailure {
+        target: label,
+        detail: "missing filter plot".into(),
+    })?;
+    // The 50 Hz line reaches the top of the chart, the attenuated 220 Hz line does not.
+    let peak = |x: usize| (10..30).any(|y| plot.rgba[(y * 400 + x) * 4 + 1] > 70);
     check_threshold(
-        FaultTarget::MatrixLang,
-        svg.contains("<svg") && svg.contains("<polyline"),
-        || "SVG spectrum render missing <svg> or <polyline>".to_string(),
+        label,
+        plot.svg.contains("<svg") && plot.svg.contains("<polyline")
+            && (plot.width, plot.height) == (400, 180)
+            && plot.rgba.len() == 400 * 180 * 4
+            && peak(47) && !peak(173)
+            && mag_out.len() == 513
+            && (mag_out[512] - 0.0002657722710981093).abs() < cfg.solve_tol,
+        || "unexpected filtered spectrum or plot pixels".to_string(),
     )?;
 
     Ok(BenchmarkResult {
@@ -549,8 +543,8 @@ fn run_matrix_lang_benchmark(fault: bool) -> Result<BenchmarkResult, StudioError
         passed: true,
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
         summary: format!(
-            "pass50_db={pass_db:.3} stop220_atten_db={stop_atten_db:.2} svg_bytes={}",
-            svg.len()
+            "pass50_db={pass_db:.3} stop220_atten_db={stop_atten_db:.2} svg_bytes={} rgba_bytes={}",
+            plot.svg.len(), plot.rgba.len()
         ),
     })
 }

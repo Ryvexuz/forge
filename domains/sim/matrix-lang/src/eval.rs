@@ -31,6 +31,15 @@ impl From<MatrixError> for EvalError {
     }
 }
 
+pub(crate) const MAX_BYTES: usize = 65_536;
+pub(crate) const WORK_LIMIT: usize = 64_000_000;
+pub(crate) fn identifier(name: &str) -> bool {
+    name != "pi"
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[derive(Clone)]
 pub struct Notebook {
     pub max_elements: usize,
     pub vars: BTreeMap<String, Matrix>,
@@ -39,39 +48,66 @@ pub struct Notebook {
 impl Notebook {
     #[must_use]
     pub fn new(max_elements: usize) -> Self {
-        Self { max_elements, vars: BTreeMap::new() }
+        Self {
+            max_elements,
+            vars: BTreeMap::new(),
+        }
     }
 
     pub fn run_cell(&mut self, script: &str) -> Result<Option<Matrix>, EvalError> {
+        let mut staged = self.clone();
+        let mut work = WORK_LIMIT;
+        let last = staged.evaluate(script, &mut work)?;
+        *self = staged;
+        Ok(last)
+    }
+
+    // The caller owns the candidate state. Abandon it on the first error.
+    pub(crate) fn evaluate(
+        &mut self,
+        script: &str,
+        work: &mut usize,
+    ) -> Result<Option<Matrix>, EvalError> {
+        if script.len() > MAX_BYTES || self.max_elements == 0 {
+            return Err(MatrixError::ElementLimitExceeded.into());
+        }
         let mut last = None;
-        for raw_stmt in script.split([';', '\n']) {
-            let stmt = raw_stmt.split('#').next().unwrap_or("").trim();
-            if stmt.is_empty() {
-                continue;
-            }
-            if let Some((lhs, rhs)) = stmt.split_once('=')
-                && !rhs.starts_with('=')
-            {
+        let mut used = self.vars.values().map(|v| v.data.len()).sum::<usize>();
+        for stmt in script
+            .lines()
+            .flat_map(|line| line.split('#').next().expect("first segment").split(';'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some((lhs, rhs)) = stmt.split_once('=') {
                 let name = lhs.trim();
-                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                if !identifier(name) {
                     return Err(EvalError::Syntax(format!("invalid variable name {name:?}")));
                 }
-                let val = self.eval_expr(rhs)?;
+                let val = self.eval_expr(rhs, work)?;
+                if let Some(prev) = self.vars.get(name) {
+                    used -= prev.data.len();
+                }
+                used += val.data.len();
+                if used > self.max_elements.min(crate::MAX_ELEMENTS) {
+                    return Err(MatrixError::ElementLimitExceeded.into());
+                }
                 self.vars.insert(name.to_string(), val.clone());
                 last = Some(val);
             } else {
-                last = Some(self.eval_expr(stmt)?);
+                last = Some(self.eval_expr(stmt, work)?);
             }
         }
         Ok(last)
     }
 
-    fn eval_expr(&self, src: &str) -> Result<Matrix, EvalError> {
+    fn eval_expr(&self, src: &str, work: &mut usize) -> Result<Matrix, EvalError> {
         let toks = tokenize(src)?;
         let mut p = Parser {
             toks: &toks,
             pos: 0,
             nb: self,
+            work,
         };
         let v = p.parse_add()?;
         if p.pos != toks.len() {
@@ -105,19 +141,42 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, EvalError> {
             continue;
         }
         match ch {
-            '+' => { out.push(Tok::Plus); i += 1; }
-            '-' => { out.push(Tok::Minus); i += 1; }
-            '*' => { out.push(Tok::Star); i += 1; }
-            '/' => { out.push(Tok::Slash); i += 1; }
-            '(' => { out.push(Tok::LParen); i += 1; }
-            ')' => { out.push(Tok::RParen); i += 1; }
-            ',' => { out.push(Tok::Comma); i += 1; }
+            '+' => {
+                out.push(Tok::Plus);
+                i += 1;
+            }
+            '-' => {
+                out.push(Tok::Minus);
+                i += 1;
+            }
+            '*' => {
+                out.push(Tok::Star);
+                i += 1;
+            }
+            '/' => {
+                out.push(Tok::Slash);
+                i += 1;
+            }
+            '(' => {
+                out.push(Tok::LParen);
+                i += 1;
+            }
+            ')' => {
+                out.push(Tok::RParen);
+                i += 1;
+            }
+            ',' => {
+                out.push(Tok::Comma);
+                i += 1;
+            }
             c if c.is_ascii_digit() || c == '.' => {
                 let s = i;
                 while i < b.len() && ((b[i] as char).is_ascii_digit() || b[i] == b'.') {
                     i += 1;
                 }
-                let n: f64 = src[s..i].parse().map_err(|_| EvalError::Syntax("bad number".into()))?;
+                let n: f64 = src[s..i]
+                    .parse()
+                    .map_err(|_| EvalError::Syntax("bad number".into()))?;
                 out.push(Tok::Num(n));
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
@@ -133,6 +192,19 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, EvalError> {
     if out.is_empty() {
         return Err(EvalError::Syntax("empty expr".into()));
     }
+    let mut depth = 0usize;
+    for token in &out {
+        match token {
+            Tok::LParen => {
+                depth += 1;
+                if depth > 24 {
+                    return Err(EvalError::Syntax("expression nesting exceeds 24".into()));
+                }
+            }
+            Tok::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
     Ok(out)
 }
 
@@ -140,9 +212,21 @@ struct Parser<'a> {
     toks: &'a [Tok],
     pos: usize,
     nb: &'a Notebook,
+    work: &'a mut usize,
 }
 
 impl Parser<'_> {
+    fn charge(&mut self, units: usize) -> Result<(), EvalError> {
+        *self.work = self
+            .work
+            .checked_sub(units)
+            .ok_or_else(|| EvalError::Syntax("script work limit exceeded".into()))?;
+        Ok(())
+    }
+    fn limit(&self) -> usize {
+        self.nb.max_elements.min(crate::MAX_ELEMENTS)
+    }
+
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
@@ -154,11 +238,13 @@ impl Parser<'_> {
                 Tok::Plus => {
                     self.pos += 1;
                     let rhs = self.parse_mul()?;
+                    self.charge(lhs.data.len().max(rhs.data.len()))?;
                     lhs = lhs.elementwise(&rhs, |a, b| Ok(a + b))?;
                 }
                 Tok::Minus => {
                     self.pos += 1;
                     let rhs = self.parse_mul()?;
+                    self.charge(lhs.data.len().max(rhs.data.len()))?;
                     lhs = lhs.elementwise(&rhs, |a, b| Ok(a - b))?;
                 }
                 _ => break,
@@ -174,11 +260,23 @@ impl Parser<'_> {
                 Tok::Star => {
                     self.pos += 1;
                     let rhs = self.parse_unary()?;
+                    if !lhs.is_scalar() && !rhs.is_scalar() {
+                        let size = lhs
+                            .rows
+                            .checked_mul(rhs.cols)
+                            .ok_or(MatrixError::ElementLimitExceeded)?;
+                        if size > self.limit() {
+                            return Err(MatrixError::ElementLimitExceeded.into());
+                        }
+                        self.charge(size.saturating_mul(lhs.cols))?;
+                    }
+                    self.charge(lhs.data.len().max(rhs.data.len()))?;
                     lhs = lhs.matmul(&rhs)?;
                 }
                 Tok::Slash => {
                     self.pos += 1;
                     let rhs = self.parse_unary()?;
+                    self.charge(lhs.data.len().max(rhs.data.len()))?;
                     lhs = lhs.elementwise(&rhs, |a, b| {
                         if b.abs() <= 1e-15 {
                             Err(MatrixError::InvalidValue)
@@ -194,16 +292,22 @@ impl Parser<'_> {
     }
 
     fn parse_unary(&mut self) -> Result<Matrix, EvalError> {
-        if matches!(self.peek(), Some(Tok::Minus)) {
+        let mut negative = false;
+        while matches!(self.peek(), Some(Tok::Minus)) {
             self.pos += 1;
-            let v = self.parse_unary()?;
-            return Ok(v.map(|x| -x));
+            negative = !negative;
         }
-        self.parse_primary()
+        let v = self.parse_primary()?;
+        v.validate()?;
+        self.charge(v.data.len())?;
+        Ok(if negative { v.map(|x| -x) } else { v })
     }
 
     fn parse_primary(&mut self) -> Result<Matrix, EvalError> {
-        let t = self.peek().cloned().ok_or_else(|| EvalError::Syntax("unexpected end".into()))?;
+        let t = self
+            .peek()
+            .cloned()
+            .ok_or_else(|| EvalError::Syntax("unexpected end".into()))?;
         self.pos += 1;
         match t {
             Tok::Num(v) => Ok(Matrix::scalar(v)),
@@ -221,6 +325,9 @@ impl Parser<'_> {
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Some(Tok::RParen)) {
                         loop {
+                            if args.len() == 3 {
+                                return Err(EvalError::Syntax("too many arguments".into()));
+                            }
                             args.push(self.parse_add()?);
                             if matches!(self.peek(), Some(Tok::Comma)) {
                                 self.pos += 1;
@@ -237,7 +344,12 @@ impl Parser<'_> {
                 } else {
                     match name.as_str() {
                         "pi" => Ok(Matrix::scalar(std::f64::consts::PI)),
-                        _ => self.nb.vars.get(&name).cloned().ok_or(EvalError::UnknownIdentifier(name)),
+                        _ => self
+                            .nb
+                            .vars
+                            .get(&name)
+                            .cloned()
+                            .ok_or(EvalError::UnknownIdentifier(name)),
                     }
                 }
             }
@@ -245,37 +357,73 @@ impl Parser<'_> {
         }
     }
 
-    fn call_builtin(&self, name: &str, args: &[Matrix]) -> Result<Matrix, EvalError> {
-        let max_e = self.nb.max_elements;
+    fn call_builtin(&mut self, name: &str, args: &[Matrix]) -> Result<Matrix, EvalError> {
+        let max_e = self.limit();
+        let count = |x: f64| -> Result<usize, MatrixError> {
+            if x < 1.0 || x.fract() != 0.0 {
+                return Err(MatrixError::InvalidValue);
+            }
+            if x > max_e as f64 {
+                return Err(MatrixError::ElementLimitExceeded);
+            }
+            Ok(x as usize)
+        };
+        let vector = |m: &Matrix| -> Result<(), MatrixError> {
+            if m.rows != 1 && m.cols != 1 {
+                return Err(MatrixError::ShapeMismatch);
+            }
+            Ok(())
+        };
         match (name, args) {
             ("zeros", [r, c]) if r.is_scalar() && c.is_scalar() => {
-                Ok(Matrix::zeros(r.data[0].round() as usize, c.data[0].round() as usize, max_e)?)
+                Ok(Matrix::zeros(count(r.data[0])?, count(c.data[0])?, max_e)?)
             }
-            ("eye", [n]) if n.is_scalar() => Ok(Matrix::eye(n.data[0].round() as usize, max_e)?),
-            ("linspace", [a, b, n]) if a.is_scalar() && b.is_scalar() && n.is_scalar() => {
-                Ok(Matrix::linspace(a.data[0], b.data[0], n.data[0].round() as usize, max_e)?)
-            }
+            ("eye", [n]) if n.is_scalar() => Ok(Matrix::eye(count(n.data[0])?, max_e)?),
+            ("linspace", [a, b, n]) if a.is_scalar() && b.is_scalar() && n.is_scalar() => Ok(
+                Matrix::linspace(a.data[0], b.data[0], count(n.data[0])?, max_e)?,
+            ),
             ("sin", [m]) => Ok(m.map(f64::sin)),
             ("cos", [m]) => Ok(m.map(f64::cos)),
             ("norm", [m]) => Ok(Matrix::scalar(m.norm())),
             ("mean", [m]) => Ok(Matrix::scalar(m.mean())),
             ("fft_mag", [m]) => {
+                vector(m)?;
+                let padded = m.data.len().next_power_of_two();
+                self.charge(padded * padded.ilog2() as usize)?;
                 let mag = fft_magnitude(&m.data);
                 let len = mag.len();
                 Ok(Matrix::from_vec(1, len, mag, max_e)?)
             }
-            ("fir_lowpass", [taps, fc, fs]) if taps.is_scalar() && fc.is_scalar() && fs.is_scalar() => {
-                let h = fir_lowpass(taps.data[0].round() as usize, fc.data[0], fs.data[0]);
+            ("fir_lowpass", [taps, fc, fs])
+                if taps.is_scalar() && fc.is_scalar() && fs.is_scalar() =>
+            {
+                let n = count(taps.data[0])?.max(3) | 1;
+                if n > max_e {
+                    return Err(MatrixError::ElementLimitExceeded.into());
+                }
+                if fs.data[0] <= 0.0 || !(1e-4..=0.49).contains(&(fc.data[0] / fs.data[0])) {
+                    return Err(MatrixError::InvalidValue.into());
+                }
+                let h = fir_lowpass(n, fc.data[0], fs.data[0]);
                 let len = h.len();
                 Ok(Matrix::from_vec(1, len, h, max_e)?)
             }
             ("conv", [sig, kern]) => {
+                vector(sig)?;
+                vector(kern)?;
+                self.charge(sig.data.len().saturating_mul(kern.data.len()))?;
                 let y = conv1d_same(&sig.data, &kern.data);
                 let len = y.len();
                 Ok(Matrix::from_vec(1, len, y, max_e)?)
             }
-            ("solve", [a, b]) => Ok(a.solve(b)?),
-            _ => Err(EvalError::UnknownIdentifier(format!("{name}/{}", args.len()))),
+            ("solve", [a, b]) => {
+                self.charge(a.rows.saturating_pow(3))?;
+                Ok(a.solve(b)?)
+            }
+            _ => Err(EvalError::UnknownIdentifier(format!(
+                "{name}/{}",
+                args.len()
+            ))),
         }
     }
 }

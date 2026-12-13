@@ -1,4 +1,9 @@
-//! Dense 2D matrix algebra and Gaussian elimination solver with partial pivoting.
+//! Dense matrix algebra backed by core numerics.
+
+use numerics::{
+    NumericsError,
+    dense::{DMatrix, DVector},
+};
 
 use std::fmt;
 
@@ -31,8 +36,15 @@ impl fmt::Display for MatrixError {
 impl std::error::Error for MatrixError {}
 
 impl Matrix {
-    pub fn from_vec(rows: usize, cols: usize, data: Vec<f64>, max_elements: usize) -> Result<Self, MatrixError> {
-        let len = rows.checked_mul(cols).ok_or(MatrixError::ElementLimitExceeded)?;
+    pub fn from_vec(
+        rows: usize,
+        cols: usize,
+        data: Vec<f64>,
+        max_elements: usize,
+    ) -> Result<Self, MatrixError> {
+        let len = rows
+            .checked_mul(cols)
+            .ok_or(MatrixError::ElementLimitExceeded)?;
         if len == 0 || len != data.len() {
             return Err(MatrixError::ShapeMismatch);
         }
@@ -47,21 +59,36 @@ impl Matrix {
 
     #[must_use]
     pub fn scalar(v: f64) -> Self {
-        Self { rows: 1, cols: 1, data: vec![v] }
+        Self {
+            rows: 1,
+            cols: 1,
+            data: vec![v],
+        }
     }
 
     pub fn zeros(rows: usize, cols: usize, max_elements: usize) -> Result<Self, MatrixError> {
-        let len = rows.checked_mul(cols).ok_or(MatrixError::ElementLimitExceeded)?;
+        let len = rows
+            .checked_mul(cols)
+            .ok_or(MatrixError::ElementLimitExceeded)?;
         if len == 0 {
             return Err(MatrixError::ShapeMismatch);
         }
         if len > max_elements {
             return Err(MatrixError::ElementLimitExceeded);
         }
-        Ok(Self { rows, cols, data: vec![0.0; len] })
+        Ok(Self {
+            rows,
+            cols,
+            data: vec![0.0; len],
+        })
     }
 
-    pub fn linspace(start: f64, end: f64, count: usize, max_elements: usize) -> Result<Self, MatrixError> {
+    pub fn linspace(
+        start: f64,
+        end: f64,
+        count: usize,
+        max_elements: usize,
+    ) -> Result<Self, MatrixError> {
         if count == 0 || !start.is_finite() || !end.is_finite() {
             return Err(MatrixError::InvalidValue);
         }
@@ -74,10 +101,14 @@ impl Matrix {
         } else {
             for i in 0..count {
                 let u = i as f64 / (count - 1) as f64;
-                data.push(start + (end - start) * u);
+                data.push(finite(start + (end - start) * u)?);
             }
         }
-        Ok(Self { rows: 1, cols: count, data })
+        Ok(Self {
+            rows: 1,
+            cols: count,
+            data,
+        })
     }
 
     pub fn eye(n: usize, max_elements: usize) -> Result<Self, MatrixError> {
@@ -111,31 +142,65 @@ impl Matrix {
         }
     }
 
-    pub fn elementwise(&self, rhs: &Self, op: impl Fn(f64, f64) -> Result<f64, MatrixError>) -> Result<Self, MatrixError> {
+    pub fn elementwise(
+        &self,
+        rhs: &Self,
+        op: impl Fn(f64, f64) -> Result<f64, MatrixError>,
+    ) -> Result<Self, MatrixError> {
+        self.validate()?;
+        rhs.validate()?;
         if self.is_scalar() {
             let s = self.data[0];
             let mut out = Vec::with_capacity(rhs.data.len());
             for &v in &rhs.data {
-                out.push(op(s, v)?);
+                out.push(finite(op(s, v)?)?);
             }
-            return Ok(Self { rows: rhs.rows, cols: rhs.cols, data: out });
+            return Ok(Self {
+                rows: rhs.rows,
+                cols: rhs.cols,
+                data: out,
+            });
         }
         if rhs.is_scalar() {
             let s = rhs.data[0];
             let mut out = Vec::with_capacity(self.data.len());
             for &v in &self.data {
-                out.push(op(v, s)?);
+                out.push(finite(op(v, s)?)?);
             }
-            return Ok(Self { rows: self.rows, cols: self.cols, data: out });
+            return Ok(Self {
+                rows: self.rows,
+                cols: self.cols,
+                data: out,
+            });
         }
         if self.rows != rhs.rows || self.cols != rhs.cols {
             return Err(MatrixError::ShapeMismatch);
         }
         let mut out = Vec::with_capacity(self.data.len());
         for (&a, &b) in self.data.iter().zip(rhs.data.iter()) {
-            out.push(op(a, b)?);
+            out.push(finite(op(a, b)?)?);
         }
-        Ok(Self { rows: self.rows, cols: self.cols, data: out })
+        Ok(Self {
+            rows: self.rows,
+            cols: self.cols,
+            data: out,
+        })
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), MatrixError> {
+        if self.data.is_empty() || self.rows.checked_mul(self.cols) != Some(self.data.len()) {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        if !self.data.iter().all(|x| x.is_finite()) {
+            return Err(MatrixError::InvalidValue);
+        }
+        Ok(())
+    }
+
+    fn dense(&self) -> Result<DMatrix, MatrixError> {
+        self.validate()?;
+        DMatrix::from_row_major(self.rows, self.cols, self.data.clone())
+            .map_err(|_| MatrixError::ShapeMismatch)
     }
 
     pub fn matmul(&self, rhs: &Self) -> Result<Self, MatrixError> {
@@ -145,62 +210,33 @@ impl Matrix {
         if self.cols != rhs.rows {
             return Err(MatrixError::ShapeMismatch);
         }
-        let mut out = vec![0.0_f64; self.rows * rhs.cols];
-        for r in 0..self.rows {
-            for c in 0..rhs.cols {
-                let mut sum = 0.0;
-                for k in 0..self.cols {
-                    sum += self.data[r * self.cols + k] * rhs.data[k * rhs.cols + c];
-                }
-                out[r * rhs.cols + c] = sum;
-            }
+        let limit = crate::MAX_ELEMENTS;
+        if self.rows.checked_mul(rhs.cols).is_none_or(|n| n > limit) {
+            return Err(MatrixError::ElementLimitExceeded);
         }
-        Ok(Self { rows: self.rows, cols: rhs.cols, data: out })
+        let out = self
+            .dense()?
+            .matmul(&rhs.dense()?)
+            .map_err(|_| MatrixError::ShapeMismatch)?;
+        Self::from_vec(out.rows, out.cols, out.data, limit)
     }
 
     pub fn solve(&self, rhs: &Self) -> Result<Self, MatrixError> {
         if self.rows != self.cols || rhs.rows != self.rows || rhs.cols != 1 {
             return Err(MatrixError::ShapeMismatch);
         }
-        let n = self.rows;
-        let mut a = self.data.clone();
-        let mut b = rhs.data.clone();
-        for k in 0..n {
-            let mut piv = k;
-            let mut best = a[k * n + k].abs();
-            for i in (k + 1)..n {
-                let v = a[i * n + k].abs();
-                if v > best {
-                    best = v;
-                    piv = i;
-                }
-            }
-            if !best.is_finite() || best <= 1e-12 {
-                return Err(MatrixError::SingularMatrix);
-            }
-            if piv != k {
-                for j in k..n {
-                    a.swap(k * n + j, piv * n + j);
-                }
-                b.swap(k, piv);
-            }
-            let diag = a[k * n + k];
-            for i in (k + 1)..n {
-                let f = a[i * n + k] / diag;
-                for j in k..n {
-                    a[i * n + j] -= f * a[k * n + j];
-                }
-                b[i] -= f * b[k];
-            }
-        }
-        let mut x = vec![0.0_f64; n];
-        for i in (0..n).rev() {
-            let mut s = b[i];
-            for j in (i + 1)..n {
-                s -= a[i * n + j] * x[j];
-            }
-            x[i] = s / a[i * n + i];
-        }
-        Ok(Self { rows: n, cols: 1, data: x })
+        rhs.validate()?;
+        let solution = self
+            .dense()?
+            .solve_lu(&DVector::from_vec(rhs.data.clone()))
+            .map_err(|err| match err {
+                NumericsError::SingularMatrix => MatrixError::SingularMatrix,
+                _ => MatrixError::InvalidValue,
+            })?;
+        Self::from_vec(self.rows, 1, solution.data, self.rows)
     }
+}
+
+fn finite(x: f64) -> Result<f64, MatrixError> {
+    x.is_finite().then_some(x).ok_or(MatrixError::InvalidValue)
 }

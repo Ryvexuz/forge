@@ -16,6 +16,10 @@ fn sim_studio_runs_all_five_benchmarks_end_to_end() {
     for b in &report.benchmarks {
         assert!(b.passed, "{} did not pass", b.target);
         assert!(!b.summary.is_empty(), "{} summary is empty", b.target);
+        if b.target == FaultTarget::MatrixLang {
+            assert!(b.summary.contains("pass50_db=-0.034 stop220_atten_db=63.24"));
+            assert!(b.summary.contains("rgba_bytes=288000"));
+        }
     }
 }
 

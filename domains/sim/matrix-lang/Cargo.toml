@@ -4,9 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "MATLAB-style matrix language, radix-2 FFT & FIR DSP, stateful notebook REPL, and SVG plotting (Node 3.23)."
+description = "MATLAB-style matrix language, FFT & FIR DSP, stateful notebook REPL, and SVG plotting (Node 3.23)."
 
 [dependencies]
+numerics = { path = "../../../core/numerics" }
+vector2d = { path = "../../../platform/vector2d" }
 
 [dev-dependencies]
 
