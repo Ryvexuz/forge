@@ -61,6 +61,11 @@ impl ThreadPool {
         self.num_workers
     }
 
+    fn is_current_worker(&self) -> bool {
+        let current = thread::current().id();
+        self.workers.iter().any(|worker| worker.thread().id() == current)
+    }
+
     fn spawn_raw<F>(&self, f: F)
     where
         F: FnOnce() + Send + 'static,
@@ -78,6 +83,17 @@ impl ThreadPool {
     {
         if count == 0 {
             return Ok(());
+        }
+        // All workers may be waiting on nested calls. Run our own work inline
+        // and keep visiting items after a panic, just like the queued path.
+        if self.is_current_worker() {
+            let mut first_panic = None;
+            for i in 0..count {
+                if catch_unwind(AssertUnwindSafe(|| f(i))).is_err() {
+                    first_panic.get_or_insert(i);
+                }
+            }
+            return first_panic.map_or(Ok(()), Err);
         }
         let next = AtomicUsize::new(0);
         let first_panic = AtomicUsize::new(usize::MAX);
@@ -307,7 +323,9 @@ impl TaskGraph {
         );
         let ready_q = Arc::new((Mutex::new(VecDeque::from(initial_ready)), Condvar::new()));
 
-        let workers = pool.worker_count().min(n);
+        // A single inline driver can drain the DAG without waiting for a free worker.
+        let inline = pool.is_current_worker();
+        let workers = if inline { 1 } else { pool.worker_count().min(n) };
         let (done_m, done_cv) = (Mutex::new(0usize), Condvar::new());
         let done = Arc::new((done_m, done_cv));
 
@@ -318,7 +336,7 @@ impl TaskGraph {
             let deps = dependents.clone();
             let slots = task_slots.clone();
             let dn = done.clone();
-            pool.spawn_raw(move || {
+            let drive = move || {
                 struct GraphDoneGuard {
                     done: Arc<(Mutex<usize>, Condvar)>,
                     workers: usize,
@@ -410,7 +428,12 @@ impl TaskGraph {
                         qcv.notify_all();
                     }
                 }
-            });
+            };
+            if inline {
+                drive();
+            } else {
+                pool.spawn_raw(drive);
+            }
         }
 
         let (dm, dcv) = &*done;

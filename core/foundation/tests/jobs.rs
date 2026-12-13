@@ -123,3 +123,134 @@ fn pool_survives_panics_without_poisoning_and_runs_subsequent_jobs() {
     let out2 = g2.run(&pool);
     assert_eq!(out2[t_ok.0], TaskOutcome::Succeeded);
 }
+
+// Keep a regression in the blocking API from hanging the whole test binary.
+// The driver owns the pool, including shutdown, so timeout never joins a stuck worker.
+fn within_deadline(check: impl FnOnce() + Send + 'static) {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let (tx, rx) = mpsc::channel();
+    let driver = std::thread::spawn(move || {
+        check();
+        tx.send(()).unwrap();
+    });
+    if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        panic!("nested jobs did not complete within five seconds");
+    }
+    driver.join().unwrap();
+}
+
+#[test]
+fn one_worker_can_reduce_on_its_own_pool() {
+    within_deadline(|| {
+        let pool = ThreadPool::new(1);
+        let result = pool.parallel_reduce(
+            3,
+            0,
+            |i| pool.parallel_reduce(2, 0, |j| i + j, |a, b| a + b).unwrap(),
+            |a, b| a + b,
+        );
+        assert_eq!(result, Ok(9));
+    });
+}
+
+#[test]
+fn saturated_workers_preserve_nested_reduction_order() {
+    within_deadline(|| {
+        let pool = ThreadPool::new(4);
+        let barrier = std::sync::Barrier::new(pool.worker_count());
+        // No parent can start its reduction until all workers are occupied.
+        let result = pool.parallel_reduce(
+            4,
+            String::new(),
+            |i| {
+                barrier.wait();
+                pool.parallel_reduce(
+                    3,
+                    String::new(),
+                    |j| format!("{i}{j}"),
+                    |acc, item| acc + &item,
+                )
+                .unwrap()
+            },
+            |acc, item| acc + &item,
+        );
+        assert_eq!(result.unwrap(), "000102101112202122303132");
+    });
+}
+
+#[test]
+fn nested_panics_report_lowest_index_finish_siblings_and_allow_reuse() {
+    within_deadline(|| {
+        let pool = ThreadPool::new(1);
+        let calls = [const { AtomicUsize::new(0) }; 6];
+        pool.parallel_for(1, |_| {
+            let result = pool.parallel_reduce(
+                calls.len(),
+                0,
+                |j| {
+                    calls[j].fetch_add(1, Ordering::Relaxed);
+                    assert!(j != 4 && j != 1, "nested panic at {j}");
+                    j
+                },
+                |a, b| a + b,
+            );
+            assert_eq!(result, Err(1));
+            assert_eq!(pool.parallel_reduce(3, 1, |j| j + 1, |a, b| a * b), Ok(6));
+        })
+        .unwrap();
+        assert_eq!(calls.map(|c| c.into_inner()), [1; 6]);
+        assert_eq!(pool.parallel_reduce(4, 0, |i| i * i, |a, b| a + b), Ok(14));
+    });
+}
+
+#[test]
+fn nested_task_graph_runs_dependencies_and_isolates_failure() {
+    within_deadline(|| {
+        let pool = Arc::new(ThreadPool::new(1));
+        let worker_pool = pool.clone();
+        let mut outer = TaskGraph::new();
+        outer.add_task(move || {
+            let mut inner = TaskGraph::new();
+            let child_pool = worker_pool.clone();
+            let failed = inner.add_task(|| Err(()));
+            let skipped = inner.add_task(|| panic!("failed dependency ran"));
+            let ok = inner.add_task(move || {
+                assert_eq!(
+                    child_pool.parallel_reduce(3, 0, |i| i + 2, |a, b| a + b),
+                    Ok(9)
+                );
+                Ok(())
+            });
+            inner.add_dependency(failed, skipped).unwrap();
+            let outcomes = inner.run(&worker_pool);
+            assert_eq!(outcomes[failed.0], TaskOutcome::Failed);
+            assert_eq!(outcomes[skipped.0], TaskOutcome::Skipped);
+            assert_eq!(outcomes[ok.0], TaskOutcome::Succeeded);
+            Ok(())
+        });
+        assert_eq!(outer.run(&pool), vec![TaskOutcome::Succeeded]);
+    });
+}
+
+#[test]
+fn another_pools_worker_still_dispatches_to_the_target_pool() {
+    within_deadline(|| {
+        let outer = ThreadPool::new(1);
+        let target = ThreadPool::new(1);
+        let caller = std::thread::current().id();
+        let worker = target
+            .parallel_reduce(1, caller, |_| std::thread::current().id(), |_, id| id)
+            .unwrap();
+        assert_ne!(worker, caller);
+        outer
+            .parallel_for(1, |_| {
+                assert_ne!(std::thread::current().id(), worker);
+                target
+                    .parallel_for(2, |_| {
+                        assert_eq!(std::thread::current().id(), worker);
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+    });
+}
