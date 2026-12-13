@@ -290,9 +290,13 @@ pub fn judge_soak_evidence(
             "mismatched or dirty source_revision".into(),
         ));
     }
-    if record.sample_rate != cfg.sample_rate
+    if record.backend != cfg.backend
+        || record.sample_rate != cfg.sample_rate
         || record.channels != cfg.channels
         || record.buffer_frames != cfg.buffer_frames
+        || record.round_trip_limit_ns != cfg.round_trip_limit_ns
+        || record.required_soak_seconds != cfg.soak_seconds
+        || record.allowed_dropouts != cfg.allowed_dropouts
         || record.round_trip_limit_ns > MAX_ALLOWED_ROUND_TRIP_LIMIT_NS
         || record.required_soak_seconds < MIN_REQUIRED_SOAK_SECONDS
         || record.allowed_dropouts > MAX_ALLOWED_DROPOUTS
@@ -301,14 +305,19 @@ pub fn judge_soak_evidence(
             "negotiated format or limits mismatch configured profile".into(),
         ));
     }
+    if record.device.trim().is_empty() || record.driver.trim().is_empty() {
+        return Err(VerdictError::UncalibratedOrIncomplete(
+            "unknown device or driver".into(),
+        ));
+    }
     if !record.calibrated || !record.telemetry_complete || !record.quiet_board {
         return Err(VerdictError::UncalibratedOrIncomplete(format!(
             "calibrated={} telemetry_complete={} quiet_board={}",
             record.calibrated, record.telemetry_complete, record.quiet_board
         )));
     }
-    let min_dur_ns = cfg.soak_seconds.saturating_mul(1_000_000_000);
-    if record.measured_duration_ns < min_dur_ns {
+    let min_dur_ns = u128::from(cfg.soak_seconds) * 1_000_000_000;
+    if u128::from(record.measured_duration_ns) < min_dur_ns {
         return Err(VerdictError::FailedThreshold(format!(
             "measured_duration_ns={} < required {min_dur_ns}",
             record.measured_duration_ns
@@ -320,10 +329,21 @@ pub fn judge_soak_evidence(
             record.observed_frames, record.expected_frames
         )));
     }
-    if record.probe_count < u64::from(cfg.min_probes) {
+    // Compare frames * ns/s against elapsed ns * frames/s without dividing.
+    // Allow the configured clock drift and one frame of endpoint quantization.
+    let nominal = u128::from(record.measured_duration_ns) * u128::from(cfg.sample_rate);
+    let observed = u128::from(record.observed_frames) * 1_000_000_000;
+    let allowance = nominal * u128::from(cfg.drift_ppm_max) / 1_000_000 + 1_000_000_000;
+    if cfg.drift_ppm_max >= 1_000_000 || nominal.abs_diff(observed) > allowance {
+        return Err(VerdictError::FailedThreshold(
+            "frame count inconsistent with duration".into(),
+        ));
+    }
+    if record.probe_count < u64::from(cfg.min_probes) || record.probe_count > record.observed_frames
+    {
         return Err(VerdictError::FailedThreshold(format!(
-            "probe_count={} < min_probes={}",
-            record.probe_count, cfg.min_probes
+            "probe_count={} outside {}..={}",
+            record.probe_count, cfg.min_probes, record.observed_frames
         )));
     }
     if record.max_upper_bound_ns >= cfg.round_trip_limit_ns {
@@ -332,17 +352,36 @@ pub fn judge_soak_evidence(
             record.max_upper_bound_ns, cfg.round_trip_limit_ns
         )));
     }
-    let total_dropouts = record.xruns
-        + record.ring_underflows
-        + record.ring_overflows
-        + record.probe_faults
-        + record.timestamp_gaps
-        + record.device_resets
-        + record.affected_events;
-    if total_dropouts > cfg.allowed_dropouts {
-        return Err(VerdictError::FailedThreshold(format!(
-            "non-zero dropouts recorded (total={total_dropouts})"
-        )));
+    // Peak uncertainty and delay need not be from the same probe. The
+    // reported delay is floored, whereas uncertainty and the bound round up.
+    let min = u128::from(record.min_delay_ns);
+    let max = u128::from(record.max_delay_ns);
+    let uncertainty = u128::from(record.max_uncertainty_ns);
+    let upper = u128::from(record.max_upper_bound_ns);
+    if !(record.min_delay_ns..=record.max_delay_ns).contains(&record.median_delay_ns)
+        || upper < max.max(min + uncertainty)
+        || upper > max + uncertainty + 1
+    {
+        return Err(VerdictError::FailedThreshold(
+            "inconsistent latency summary".into(),
+        ));
+    }
+    // Zero dropouts are required. Some counters overlap, so don't sum them.
+    if [
+        record.xruns,
+        record.ring_underflows,
+        record.ring_overflows,
+        record.probe_faults,
+        record.timestamp_gaps,
+        record.device_resets,
+        record.affected_events,
+    ]
+    .into_iter()
+    .any(|n| n != 0)
+    {
+        return Err(VerdictError::FailedThreshold(
+            "non-zero dropouts recorded".into(),
+        ));
     }
     Ok(())
 }

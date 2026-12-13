@@ -9,6 +9,7 @@ pub enum ContinuityFault {
     RingOverflow,
     FrameCountMismatch,
     MissingProbe,
+    UnexpectedProbe,
     DuplicatedOrReorderedProbe,
     TimestampRegression,
     OutOfBandDrift,
@@ -26,6 +27,7 @@ impl ContinuityFault {
             Self::RingOverflow => "ring_overflow",
             Self::FrameCountMismatch => "frame_count_mismatch",
             Self::MissingProbe => "missing_probe",
+            Self::UnexpectedProbe => "unexpected_probe",
             Self::DuplicatedOrReorderedProbe => "probe_order_fault",
             Self::TimestampRegression => "timestamp_regression",
             Self::OutOfBandDrift => "out_of_band_drift",
@@ -79,37 +81,46 @@ pub fn evaluate_continuity(sample: &ContinuitySample) -> ContinuityReport {
     let mut faults = Vec::new();
     let mut events = 0_u64;
 
-    if !sample.telemetry_complete {
+    if !sample.telemetry_complete
+        || sample.expected_frames == 0
+        || sample.expected_probes == 0
+        || sample.monotonic_timestamps_ns.len() < 2
+    {
         faults.push(ContinuityFault::UnsupportedTelemetry);
-        events += 1;
+        events = events.saturating_add(1);
     }
     if sample.driver_xruns > 0 {
         faults.push(ContinuityFault::DriverXrun);
-        events += sample.driver_xruns;
+        events = events.saturating_add(sample.driver_xruns);
     }
     if sample.ring_underflows > 0 {
         faults.push(ContinuityFault::RingUnderflow);
-        events += sample.ring_underflows;
+        events = events.saturating_add(sample.ring_underflows);
     }
     if sample.ring_overflows > 0 {
         faults.push(ContinuityFault::RingOverflow);
-        events += sample.ring_overflows;
+        events = events.saturating_add(sample.ring_overflows);
     }
     if sample.observed_frames != sample.expected_frames {
         faults.push(ContinuityFault::FrameCountMismatch);
-        events += sample.observed_frames.abs_diff(sample.expected_frames);
+        events = events.saturating_add(sample.observed_frames.abs_diff(sample.expected_frames));
     }
 
     // Check monotonic exact 0..expected_probes sequence without missing, duplicate, or out-of-order slots.
     if sample.probe_slots.len() < sample.expected_probes as usize {
         faults.push(ContinuityFault::MissingProbe);
-        events += (sample.expected_probes as usize - sample.probe_slots.len()) as u64;
+        events = events.saturating_add((sample.expected_probes as usize - sample.probe_slots.len()) as u64);
+    }
+    let expected = sample.expected_probes as usize;
+    if sample.probe_slots.len() > expected {
+        faults.push(ContinuityFault::UnexpectedProbe);
+        events = events.saturating_add((sample.probe_slots.len() - expected) as u64);
     }
     let mut seen_order_fault = false;
-    for (idx, &slot) in sample.probe_slots.iter().enumerate() {
+    for (idx, &slot) in sample.probe_slots.iter().take(expected).enumerate() {
         if slot as usize != idx {
             seen_order_fault = true;
-            events += 1;
+            events = events.saturating_add(1);
         }
     }
     if seen_order_fault {
@@ -119,22 +130,22 @@ pub fn evaluate_continuity(sample: &ContinuitySample) -> ContinuityReport {
     for pair in sample.monotonic_timestamps_ns.windows(2) {
         if pair[1] <= pair[0] {
             faults.push(ContinuityFault::TimestampRegression);
-            events += 1;
+            events = events.saturating_add(1);
             break;
         }
     }
 
     if sample.drift_ppm.unsigned_abs() > u64::from(sample.max_drift_ppm) {
         faults.push(ContinuityFault::OutOfBandDrift);
-        events += 1;
+        events = events.saturating_add(1);
     }
     if sample.device_lost {
         faults.push(ContinuityFault::DeviceLoss);
-        events += 1;
+        events = events.saturating_add(1);
     }
     if sample.interrupted {
         faults.push(ContinuityFault::InterruptedCapture);
-        events += 1;
+        events = events.saturating_add(1);
     }
 
     ContinuityReport {
