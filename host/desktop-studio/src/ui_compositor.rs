@@ -16,10 +16,10 @@ use vector2d::path::{FillRule, Path};
 use vector2d::raster::fill;
 use vector2d::stroke::{LineCap, LineJoin, StrokeStyle, stroke};
 
-const LATIN_REGULAR_TTF: &[u8] =
-    include_bytes!("../../../platform/text/tests/fonts/latin_regular.ttf");
-const LATIN_BOLD_TTF: &[u8] =
-    include_bytes!("../../../platform/text/tests/fonts/latin_bold.ttf");
+// Studio Grid uses the project’s Timeline 5×7 alphabet with ASCII punctuation.
+// The shaping fixtures intentionally use placeholder outlines for most letters.
+const LATIN_REGULAR_TTF: &[u8] = include_bytes!("../assets/studio.ttf");
+const LATIN_BOLD_TTF: &[u8] = include_bytes!("../assets/studio-bold.ttf");
 
 /// Non-overlapping studio workspace rectangles computed via `editor_shell::dock::DockTree`.
 #[derive(Clone, Debug)]
@@ -183,9 +183,9 @@ pub struct StudioTextEngine {
 impl StudioTextEngine {
     pub fn new() -> Self {
         let regular = FontFace::from_bytes(LATIN_REGULAR_TTF.to_vec(), 0)
-            .expect("embedded latin_regular.ttf is valid SFNT");
+            .expect("embedded studio.ttf is valid SFNT");
         let bold = FontFace::from_bytes(LATIN_BOLD_TTF.to_vec(), 0)
-            .expect("embedded latin_bold.ttf is valid SFNT");
+            .expect("embedded studio-bold.ttf is valid SFNT");
         Self {
             fonts: vec![regular, bold],
             glyph_cache: GlyphCache::new(1024),
