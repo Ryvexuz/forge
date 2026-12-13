@@ -1,5 +1,5 @@
 use desktop_studio::capability_pipeline::{
-    execute_real_fem_solve as solve, execute_real_fem_solve_with_spec as solve_part,
+    check_fem_mesh, execute_real_fem_solve as solve, execute_real_fem_solve_with_spec as solve_part,
 };
 use desktop_studio::studio_shell::{
     SimStudioState, StudioAction, StudioId, StudioWorkspace, apply_studio_action,
@@ -45,8 +45,8 @@ fn support_specific_beam_references_are_distinct_from_solid_response() {
         Some("simply_supported_analytical")
     );
     assert!(s.tet_max_deflection_m < c.tet_max_deflection_m);
-    // Same 3D line load and supports on a 48 x 6 x 6 Tet10 grid. Check
-    // refinement separately from the 1D analytical result tested above.
+    // Continuity with the 48 x 6 x 6 solution that fixed the full left edge.
+    // The pin and roller reference is checked separately below.
     let refined_mean_m = 4.446_998_271_288_448e-4;
     assert!((s.loaded_mean_deflection_m / refined_mean_m - 1.).abs() < 0.01);
     assert!(s.loaded_mean_deflection_m < s.tet_max_deflection_m);
@@ -141,6 +141,16 @@ fn zero_load_preserves_zero_and_has_no_safety_ratio() {
     let r = solve(&mut sim, &mut doc).unwrap();
     let data = export(&doc, &r.asset_uri);
     assert_eq!(r.max_von_mises_pa, 0.);
+    assert_eq!(data["peak_position_m"], JsonValue::Null);
+    assert_eq!(sim.relative_stress, Some([0.; 16]));
+    let zero = check_fem_mesh(&mut sim, &mut doc)
+        .unwrap()
+        .refinement
+        .unwrap();
+    assert_eq!(zero.peak_position_m, None);
+    assert_eq!(zero.peak_change_pct, None);
+    assert_eq!(zero.rms_change_pct, None);
+    assert_eq!(zero.rms_pa, 0.);
     assert_eq!(r.loaded_mean_deflection_m, 0.);
     assert_eq!(sim.max_stress_mpa, 0.);
     assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
@@ -372,4 +382,121 @@ fn studio_solid_resolves_slender_cantilever_bending() {
     assert_eq!(r.dof_count, 2283);
     assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
     assert_ne!(r.tet_max_deflection_m, r.beam_tip_deflection_m.unwrap());
+}
+
+#[test]
+fn pin_and_roller_balance_the_load_without_fixing_the_whole_left_edge() {
+    let mut doc = LiveDocument::new();
+    let mut sim = SimStudioState {
+        preset_idx: 1,
+        ..Default::default()
+    };
+    let r = solve(&mut sim, &mut doc).unwrap();
+    let data = export(&doc, &r.asset_uri);
+    assert_eq!(data["support_model"].as_str(), Some("pin_roller"));
+    assert_eq!(data["constrained_dofs"].as_u64(), Some(13));
+    // Two vertical line supports, one axial and two lateral anchors.
+    for key in ["left_reaction_n", "right_reaction_n"] {
+        let reaction = data[key].as_array().unwrap();
+        assert!(reaction[0].as_f64().unwrap().abs() < 1e-4);
+        assert!((reaction[1].as_f64().unwrap() - 6000.).abs() < 1e-4);
+        assert!(reaction[2].as_f64().unwrap().abs() < 1e-4);
+    }
+    assert!((r.loaded_mean_deflection_m / 4.447153696244827e-4 - 1.).abs() < 0.01);
+}
+
+#[test]
+fn cantilever_peak_is_near_the_root_and_stress_is_independent_of_the_drawn_curve() {
+    let mut sim = SimStudioState::default();
+    let mut doc = LiveDocument::new();
+    let r = solve(&mut sim, &mut doc).unwrap();
+    let data = export(&doc, &r.asset_uri);
+    let x = data["peak_position_m"].as_array().unwrap()[0]
+        .as_f64()
+        .unwrap();
+    assert!(x <= sim.length_m as f64 / 8.);
+    let rms = data["rms_von_mises_pa"].as_f64().unwrap();
+    // Euler-Bernoulli nominal RMS for a rectangular cantilever under tip load.
+    let nominal = 12000. * 2. / (0.1 * 0.14_f64.powi(2) / 6.) / 3.;
+    assert!((rms / nominal - 1.).abs() < 0.02);
+    let bins = data["stress_profile_pa"].as_array().unwrap();
+    assert_eq!(bins.len(), 16);
+    assert!(bins[0].as_f64().unwrap() > 5. * bins[15].as_f64().unwrap());
+    assert!(sim.profile_y[0] < sim.profile_y[15]);
+    let stress = sim.relative_stress.unwrap();
+    // The independent vertex sweep places the peak one cell in from the clamp.
+    assert_eq!(x, 0.125);
+    assert_eq!(stress[1], 1.);
+    for (&relative, bin) in stress.iter().zip(bins) {
+        assert_eq!(relative, (bin.as_f64().unwrap() / r.max_von_mises_pa) as f32);
+    }
+    assert!(stress[15] < 0.2);
+    let moment = data["reaction_moment_about_origin_nm"].as_array().unwrap();
+    for (actual, expected) in moment.iter().zip([-600., 0., 24000.]) {
+        assert!((actual.as_f64().unwrap() - expected).abs() < 1e-4);
+    }
+    assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
+}
+
+#[test]
+fn mesh_check_distinguishes_a_line_from_an_equal_force_strip() {
+    let mut doc = LiveDocument::new();
+    let mut sim = SimStudioState {
+        preset_idx: 1,
+        ..Default::default()
+    };
+    let line = check_fem_mesh(&mut sim, &mut doc).unwrap();
+    let first = export(&doc, &line.asset_uri);
+    assert_eq!(first["load_location"].as_str(), Some("top_midspan_line"));
+    assert_eq!(first["strip_width_m"], JsonValue::Null);
+    let fine = line.refinement.unwrap();
+    assert_eq!(fine.cells, [32, 4, 4]);
+    assert!((fine.peak_pa / 19.14155e6 - 1.).abs() < 1e-5);
+    assert!((fine.rms_pa / 6.170547e6 - 1.).abs() < 1e-5);
+    assert!(fine.peak_change_pct.unwrap() > 5.);
+    assert!(fine.rms_change_pct.unwrap().abs() < 0.2);
+    assert_eq!(fine.peak_position_m.unwrap()[1], 0.14);
+
+    sim.supported_strip = true;
+    sim.solve_fem();
+    assert_eq!(sim.relative_stress, None);
+    let analytic = sim.max_deflection_mm;
+    let strip = check_fem_mesh(&mut sim, &mut doc).unwrap();
+    let data = export(&doc, &strip.asset_uri);
+    assert_eq!(data["geometry_revision"], first["geometry_revision"]);
+    assert_eq!(
+        data["part_revision"].as_u64().unwrap(),
+        first["part_revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(data["load_location"].as_str(), Some("top_midspan_strip"));
+    assert_eq!(data["strip_width_m"].as_f64(), Some(0.5));
+    assert_eq!(data["force_n"], first["force_n"]);
+    for key in ["left_reaction_n", "right_reaction_n"] {
+        assert!((data[key].as_array().unwrap()[1].as_f64().unwrap() - 6000.).abs() < 1e-4);
+    }
+    let moment = data["reaction_moment_about_origin_nm"].as_array().unwrap();
+    for (actual, expected) in moment.iter().zip([-600., 0., 12000.]) {
+        assert!((actual.as_f64().unwrap() - expected).abs() < 1e-4);
+    }
+    let beam = strip.beam_midspan_deflection_m.unwrap();
+    assert!((beam / line.beam_midspan_deflection_m.unwrap() - 497. / 512.).abs() < 1e-10);
+    assert!((analytic as f64 / (beam * 1000.) - 1.).abs() < 1e-5);
+    assert!(strip.max_von_mises_pa < line.max_von_mises_pa);
+    assert!((strip.loaded_mean_deflection_m / 4.1840375953373205e-4 - 1.).abs() < 0.01);
+    let refined = data["refinement"].as_object().unwrap();
+    assert!(refined["peak_change_pct"].as_f64().unwrap().abs() < 0.1);
+    assert!(refined["rms_change_pct"].as_f64().unwrap().abs() < 0.2);
+    assert_eq!(
+        refined["peak_position_m"].as_array().unwrap()[1].as_f64(),
+        Some(0.)
+    );
+    assert_eq!(data["mesh_convergence_verified"], JsonValue::Bool(false));
+
+    sim.load_kn *= 2.;
+    let doubled = solve(&mut sim, &mut doc).unwrap();
+    assert!((doubled.rms_von_mises_pa / strip.rms_von_mises_pa - 2.).abs() < 1e-8);
+    assert_eq!(
+        export(&doc, &doubled.asset_uri)["refinement"],
+        JsonValue::Null
+    );
 }

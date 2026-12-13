@@ -48,6 +48,9 @@ pub struct FemPipelineResult {
     /// Magnitude of the mean vertical displacement over the loaded face or line.
     pub loaded_mean_deflection_m: f64,
     pub max_von_mises_pa: f64,
+    pub rms_von_mises_pa: f64,
+    pub peak_position_m: Option<[f64; 3]>,
+    pub refinement: Option<MeshComparison>,
     pub safety_factor: Option<f64>,
     /// Separate Euler-Bernoulli references. No 3D modal solve is performed.
     pub beam_model: Option<&'static str>,
@@ -58,9 +61,44 @@ pub struct FemPipelineResult {
     pub dof_count: usize,
 }
 
+/// A refinement observation, without extrapolating a limiting stress.
+#[derive(Debug, Clone)]
+pub struct MeshComparison {
+    pub cells: [usize; 3],
+    pub peak_pa: f64,
+    pub rms_pa: f64,
+    pub max_y_m: f64,
+    pub peak_position_m: Option<[f64; 3]>,
+    pub peak_change_pct: Option<f64>,
+    pub rms_change_pct: Option<f64>,
+}
+
+impl MeshComparison {
+    fn between(base: &FemPipelineResult, fine: &FemPipelineResult) -> Self {
+        let percent = |a: f64, b: f64| (a > 0.0).then(|| 100.0 * (b / a - 1.0));
+        Self {
+            cells: REFINED_CELLS,
+            peak_pa: fine.max_von_mises_pa,
+            rms_pa: fine.rms_von_mises_pa,
+            max_y_m: fine.tet_max_deflection_m,
+            peak_position_m: fine.peak_position_m,
+            peak_change_pct: percent(base.max_von_mises_pa, fine.max_von_mises_pa),
+            rms_change_pct: percent(base.rms_von_mises_pa, fine.rms_von_mises_pa),
+        }
+    }
+}
+
 const SOLVER: &str = "TET10 PREVIEW";
 // Even subdivisions keep the centreline and midspan load on mesh edges.
 const SOLID_CELLS: [usize; 3] = [16, 2, 2];
+const REFINED_CELLS: [usize; 3] = [32, 4, 4];
+
+enum StudyTarget {
+    Cad,
+    Preset,
+    CheckMesh,
+}
+
 const STUDIO_PART: &str = "sim_cantilever";
 
 fn preset_spec(sim: &SimStudioState) -> ([f64; 3], MaterialSpec) {
@@ -77,7 +115,23 @@ pub fn execute_real_fem_solve(
     doc: &mut LiveDocument,
 ) -> Result<FemPipelineResult, String> {
     let (dims, material) = preset_spec(sim);
-    publish_study(sim, doc, STUDIO_PART, dims, &material, true)
+    publish_study(sim, doc, STUDIO_PART, dims, &material, StudyTarget::Preset)
+}
+
+/// Check a doubled resolution without changing the base result or material.
+pub fn check_fem_mesh(
+    sim: &mut SimStudioState,
+    doc: &mut LiveDocument,
+) -> Result<FemPipelineResult, String> {
+    let (dims, material) = preset_spec(sim);
+    publish_study(
+        sim,
+        doc,
+        STUDIO_PART,
+        dims,
+        &material,
+        StudyTarget::CheckMesh,
+    )
 }
 
 /// Analyze a rectangular part given its exact Y-up dimensions in metres.
@@ -89,12 +143,16 @@ pub fn execute_real_fem_solve_with_spec(
     dims_fem_m: [f64; 3],
     material: &MaterialSpec,
 ) -> Result<FemPipelineResult, String> {
-    publish_study(sim, doc, part_id, dims_fem_m, material, false)
+    publish_study(sim, doc, part_id, dims_fem_m, material, StudyTarget::Cad)
 }
 
 struct Study {
     result: FemPipelineResult,
     profile_y: [f32; 16],
+    stress_profile_pa: [f64; 16],
+    reactions_n: [FemVec3; 2],
+    reaction_moment_nm: FemVec3,
+    constrained_dofs: usize,
     force_n: [f64; 3],
     load_location: &'static str,
 }
@@ -103,6 +161,7 @@ fn compute_study(
     sim: &SimStudioState,
     [l_m, h_m, b_m]: [f64; 3],
     material: &MaterialSpec,
+    cells: [usize; 3],
 ) -> Result<Study, String> {
     if sim.preset_idx >= 3 {
         return Err("unknown FEM load case".into());
@@ -116,23 +175,39 @@ fn compute_study(
     let force_n = case.force_n(sim.load_kn);
     let e_pa = material.youngs_modulus_pa;
     let nu = material.poisson_ratio;
-    let [nx, ny, nz] = SOLID_CELLS;
+    let [nx, ny, nz] = cells;
     let mesh = TetMesh::structured_box(l_m, h_m, b_m, nx, ny, nz);
     let solid = Tet10Mesh::from_linear(&mesh, &cfg).map_err(|e| e.to_string())?;
     let idx = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
     let mut dirichlet = Vec::new();
-    // Clamp the entire end or support the two bottom edges, including every
-    // shared mid-edge node. End coordinates come directly from structured_box.
     for (id, v) in solid.nodes().iter().enumerate() {
-        if v.x == 0.0 && (case != BeamCase::SimplySupported || v.y == 0.0) {
+        if case == BeamCase::SimplySupported {
+            if v.y == 0.0 && (v.x == 0.0 || v.x == l_m) {
+                dirichlet.push((3 * id + 1, 0.0));
+            }
+        } else if v.x == 0.0 {
             dirichlet.extend((0..3).map(|i| (3 * id + i, 0.0)));
         }
-        if case == BeamCase::SimplySupported && v.x == l_m && v.y == 0.0 {
-            dirichlet.push((3 * id + 1, 0.0));
-        }
+    }
+    if case == BeamCase::SimplySupported {
+        // Two vertical support lines. Remove the three remaining in-plane
+        // rigid modes at their centres, leaving axial travel at the roller
+        // and transverse contraction across the width free.
+        let pin = idx(0, 0, nz / 2);
+        let roller = idx(nx, 0, nz / 2);
+        dirichlet.extend([(3 * pin, 0.0), (3 * pin + 2, 0.0), (3 * roller + 2, 0.0)]);
     }
     let total = FemVec3::from_array(force_n);
     let (load_location, forces) = match case {
+        BeamCase::SimplySupported if sim.supported_strip => {
+            // Both grids have cell boundaries exactly at 3/8 and 5/8 span.
+            let strip = (0.375 * l_m)..=(0.625 * l_m);
+            let traction = total / (0.25 * l_m * b_m);
+            let forces = solid
+                .face_load(|v| (v.y == h_m && strip.contains(&v.x)).then_some(traction))
+                .map_err(|e| e.to_string())?;
+            ("top_midspan_strip", forces)
+        }
         BeamCase::SimplySupported => {
             // Integrating the quadratic line basis gives weights 1:4:1.
             let unit = total / (6 * nz) as f64;
@@ -156,6 +231,26 @@ fn compute_study(
     let solution = solid
         .solve(e_pa, nu, &dirichlet, &forces, &cfg)
         .map_err(|e| format!("FEM Tet10 solve failed: {e}"))?;
+    let mut reactions_n = [FemVec3::ZERO; 2];
+    let mut reaction_moment_nm = FemVec3::ZERO;
+    for (&(dof, _), &force) in dirichlet.iter().zip(&solution.reactions_n) {
+        let pos = solid.nodes()[dof / 3];
+        let direction = [FemVec3::X, FemVec3::Y, FemVec3::Z][dof % 3];
+        let reaction = direction * force;
+        reactions_n[usize::from(pos.x == l_m)] += reaction;
+        reaction_moment_nm += pos.cross(reaction);
+    }
+    let mut stress_profile_pa = [0.0_f64; 16];
+    let mut peak_position_m = None;
+    let mut peak = 0.0;
+    for (i, &stress) in solution.vertex_peaks_pa.iter().enumerate() {
+        let station = ((i % (nx + 1)) * 15 + nx / 2) / nx;
+        stress_profile_pa[station] = stress_profile_pa[station].max(stress);
+        if stress > peak {
+            peak = stress;
+            peak_position_m = Some(mesh.nodes[i].to_array());
+        }
+    }
     let u3d = solution.displacements;
     // The consistent forces integrate the shape functions against a uniform
     // traction. Their normalized weights integrate the loaded displacement.
@@ -196,10 +291,14 @@ fn compute_study(
         }
         BeamCase::SimplySupported => {
             let ei = e_pa * inertia_z;
-            let delta = force_n[1].abs() * l_m.powi(3) / (48.0 * ei);
+            let delta = sim.supported_beam_coefficients().0 * force_n[1].abs() * l_m.powi(3) / ei;
             let hz = std::f64::consts::PI * (ei / mass_per_m).sqrt() / (2.0 * l_m.powi(2));
             (
-                Some("simply_supported_analytical"),
+                Some(if sim.supported_strip {
+                    "supported_uniform_strip_analytical"
+                } else {
+                    "simply_supported_analytical"
+                }),
                 None,
                 Some(delta),
                 Some(hz),
@@ -231,6 +330,9 @@ fn compute_study(
             tet_max_deflection_m: max_deflection_3d_m,
             loaded_mean_deflection_m,
             max_von_mises_pa,
+            rms_von_mises_pa: solution.rms_von_mises_pa,
+            peak_position_m,
+            refinement: None,
             safety_factor,
             beam_model,
             beam_tip_deflection_m: tip,
@@ -240,6 +342,10 @@ fn compute_study(
             dof_count: u3d.len(),
         },
         profile_y,
+        reactions_n,
+        reaction_moment_nm,
+        constrained_dofs: dirichlet.len(),
+        stress_profile_pa,
         force_n,
         load_location,
     })
@@ -256,6 +362,13 @@ impl Study {
             self.profile_y,
             SOLVER,
         );
+        sim.relative_stress = Some(self.stress_profile_pa.map(|s| {
+            if r.max_von_mises_pa == 0.0 {
+                0.0
+            } else {
+                (s / r.max_von_mises_pa) as f32
+            }
+        }));
     }
 
     fn export(
@@ -270,6 +383,32 @@ impl Study {
         let r = &self.result;
         let vector = |v: [f64; 3]| Json::Array(v.into_iter().map(Json::Float).collect());
         let mm = |meters: f64| Json::Float(meters * 1000.0);
+        let cells = |v: [usize; 3]| Json::Array(v.map(|n| Json::Int(n as i64)).to_vec());
+        let refinement = r.refinement.as_ref().map_or(Json::Null, |check| {
+            Json::Object(BTreeMap::from([
+                ("mesh_cells".into(), cells(check.cells)),
+                ("max_von_mises_pa".into(), Json::Float(check.peak_pa)),
+                ("rms_von_mises_pa".into(), Json::Float(check.rms_pa)),
+                ("max_abs_y_m".into(), Json::Float(check.max_y_m)),
+                (
+                    "peak_position_m".into(),
+                    check.peak_position_m.map_or(Json::Null, vector),
+                ),
+                (
+                    "peak_change_pct".into(),
+                    check.peak_change_pct.map_or(Json::Null, Json::Float),
+                ),
+                (
+                    "rms_change_pct".into(),
+                    check.rms_change_pct.map_or(Json::Null, Json::Float),
+                ),
+            ]))
+        });
+        let support = if sim.load_case() == BeamCase::SimplySupported {
+            "pin_roller"
+        } else {
+            "clamped_face"
+        };
         let fields = [
             ("part_id", Json::String(part_id.into())),
             ("part_revision", Json::Int(part_revision as i64)),
@@ -277,9 +416,32 @@ impl Study {
             ("preset", Json::String(sim.preset_name().into())),
             ("solver", Json::String(SOLVER.into())),
             ("element", Json::String("TET10".into())),
+            ("mesh_cells", cells(SOLID_CELLS)),
+            ("refinement", refinement),
+            ("support_model", Json::String(support.into())),
+            ("constrained_dofs", Json::Int(self.constrained_dofs as i64)),
+            ("left_reaction_n", vector(self.reactions_n[0].to_array())),
+            ("right_reaction_n", vector(self.reactions_n[1].to_array())),
             (
-                "mesh_cells",
-                Json::Array(SOLID_CELLS.map(|n| Json::Int(n as i64)).to_vec()),
+                "reaction_moment_about_origin_nm",
+                vector(self.reaction_moment_nm.to_array()),
+            ),
+            (
+                "peak_position_m",
+                r.peak_position_m.map_or(Json::Null, vector),
+            ),
+            ("rms_von_mises_pa", Json::Float(r.rms_von_mises_pa)),
+            (
+                "stress_profile_pa",
+                Json::Array(self.stress_profile_pa.map(Json::Float).to_vec()),
+            ),
+            (
+                "strip_width_m",
+                if self.load_location == "top_midspan_strip" {
+                    Json::Float(dims[0] / 4.)
+                } else {
+                    Json::Null
+                },
             ),
             (
                 "stress_recovery",
@@ -343,7 +505,7 @@ impl Study {
 /// Merely opening the panel must not publish a part.
 pub(crate) fn preview_solid(sim: &mut SimStudioState) -> Result<(), String> {
     let (dims, material) = preset_spec(sim);
-    compute_study(sim, dims, &material)?.display(sim);
+    compute_study(sim, dims, &material, SOLID_CELLS)?.display(sim);
     Ok(())
 }
 
@@ -353,8 +515,9 @@ fn publish_study(
     part_id: &str,
     dims: [f64; 3],
     material: &MaterialSpec,
-    preset: bool,
+    target: StudyTarget,
 ) -> Result<FemPipelineResult, String> {
+    let preset = !matches!(target, StudyTarget::Cad);
     if part_id.trim().is_empty() {
         return Err("FEM part ID must not be empty".into());
     }
@@ -376,7 +539,11 @@ fn publish_study(
         Some(p) => (true, p.revision + 1, p.revision + 2),
         None => (true, 1, 2),
     };
-    let mut study = compute_study(sim, dims, material)?;
+    let mut study = compute_study(sim, dims, material, SOLID_CELLS)?;
+    if matches!(target, StudyTarget::CheckMesh) {
+        let fine = compute_study(sim, dims, material, REFINED_CELLS)?;
+        study.result.refinement = Some(MeshComparison::between(&study.result, &fine.result));
+    }
     let r = &study.result;
     let fem = FemAnalysisPayload {
         max_von_mises_pa: r.max_von_mises_pa,

@@ -102,6 +102,8 @@ pub enum ModeUiAction {
     EdaExportGerber,
     // Sim
     SimCyclePreset,
+    SimToggleFootprint,
+    SimCheckMesh,
     SimAdjustLoad(f32),
     SimAdjustStiffness(f32),
     SimSolveAndPublish,
@@ -228,11 +230,13 @@ pub const EDA_GRID_RECT: UiRect = UiRect::new(32, 170, 272, 130);
 
 // SimAnalysis rects
 pub const SIM_PRESET_BTN: UiRect = UiRect::new(232, 142, 78, 22);
+pub const SIM_FOOTPRINT_BTN: UiRect = UiRect::new(144, 170, 82, 20);
 pub const SIM_LOAD_DEC_BTN: UiRect = UiRect::new(232, 170, 36, 20);
 pub const SIM_LOAD_INC_BTN: UiRect = UiRect::new(274, 170, 36, 20);
 pub const SIM_STIFF_DEC_BTN: UiRect = UiRect::new(232, 196, 36, 20);
 pub const SIM_STIFF_INC_BTN: UiRect = UiRect::new(274, 196, 36, 20);
-pub const SIM_SOLVE_BTN: UiRect = UiRect::new(32, 224, 278, 22);
+pub const SIM_SOLVE_BTN: UiRect = UiRect::new(32, 224, 165, 22);
+pub const SIM_CHECK_MESH_BTN: UiRect = UiRect::new(203, 224, 107, 22);
 
 pub const fn has_interactive_panel(studio: StudioId) -> bool {
     matches!(
@@ -425,6 +429,10 @@ pub fn hit_test_mode_ui(
         StudioId::SimAnalysis if !is_drag => {
             if SIM_PRESET_BTN.contains(x, y) {
                 Some(ModeUiAction::SimCyclePreset)
+            } else if SIM_FOOTPRINT_BTN.contains(x, y) {
+                Some(ModeUiAction::SimToggleFootprint)
+            } else if SIM_CHECK_MESH_BTN.contains(x, y) {
+                Some(ModeUiAction::SimCheckMesh)
             } else if SIM_LOAD_DEC_BTN.contains(x, y) {
                 Some(ModeUiAction::SimAdjustLoad(-4.0))
             } else if SIM_LOAD_INC_BTN.contains(x, y) {
@@ -1283,6 +1291,10 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         &format!("LOAD: {:.0} kN", sim.load_kn),
         rgb(208, 220, 240),
     );
+    if sim.preset_idx == 1 {
+        let label = if sim.supported_strip { "L/4 STRIP" } else { "LINE" };
+        draw_button(fb, SIM_FOOTPRINT_BTN, label, accent, sim.supported_strip);
+    }
     draw_button(fb, SIM_LOAD_DEC_BTN, "-", accent, false);
     draw_button(fb, SIM_LOAD_INC_BTN, "+", accent, false);
 
@@ -1304,24 +1316,27 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         true,
     );
 
+    draw_button(fb, SIM_CHECK_MESH_BTN, "CHECK MESH", accent, false);
+
     // Beam deflection curve canvas
     fb.fill_rounded_rect(32, 252, 278, 52, 4, rgb(18, 22, 30));
     fb.stroke_rounded_rect(32, 252, 278, 52, 4, rgb(48, 60, 80));
-    fb.fill_rect(40, 262, 262, 1, rgb(64, 76, 98));
+    if sim.relative_stress.is_some() {
+        fb.draw_text(40, 254, 1, "HEIGHT Y DISP   COLOR RELATIVE STRESS", rgb(174, 196, 224));
+    }
+    fb.fill_rect(40, 265, 262, 1, rgb(64, 76, 98));
     for (i, &u) in sim.profile_y.iter().enumerate() {
         let px = 42 + (i as i32 * 256) / 15;
         let disp = (u.clamp(0.0, 1.0) * 34.0).round() as i32;
-        let py = 262 + disp;
-        let heat = (u * (sim.max_stress_mpa / 120.0)).clamp(0.0, 1.0);
-        let col = if heat > 0.7 {
-            rgb(248, 108, 92)
-        } else if heat > 0.35 {
-            rgb(245, 206, 86)
-        } else {
-            rgb(96, 224, 168)
+        let py = 265 + disp;
+        let col = match sim.relative_stress.as_ref().map(|v| v[i]) {
+            Some(heat) if heat > 0.7 => rgb(248, 108, 92),
+            Some(heat) if heat > 0.35 => rgb(245, 206, 86),
+            Some(_) => rgb(96, 224, 168),
+            None => rgb(132, 164, 208),
         };
-        fb.fill_rect(px - 2, 262, 6, disp.max(3), col);
-        fb.fill_rect(px - 3, py - 2, 8, 5, rgb(242, 248, 255));
+        fb.fill_rect(px - 2, 265, 6, disp.max(3), col);
+        fb.fill_rect(px - 3, py - 2, 8, 5, col);
     }
 
     let sf = sim.safety_factor.map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));

@@ -699,7 +699,8 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
         IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_ERASER_BTN, IMG_EXPORT_PNG_BTN, IMG_RAD_INC_BTN,
         IMG_REDO_BTN, IMG_UNDO_BTN, MEDIA_EDL_BTN,
         MEDIA_GAIN_INC_BTN, MEDIA_PLAY_BTN, MEDIA_SPLIT_BTN, MEDIA_TIMELINE_RECT,
-        MEDIA_TRIM_INC_BTN, SIM_LOAD_INC_BTN, SIM_PRESET_BTN, SIM_SOLVE_BTN, SIM_STIFF_INC_BTN,
+        MEDIA_TRIM_INC_BTN, SIM_CHECK_MESH_BTN, SIM_FOOTPRINT_BTN, SIM_LOAD_INC_BTN, SIM_PRESET_BTN,
+        SIM_SOLVE_BTN, SIM_STIFF_INC_BTN,
         UiRect, has_interactive_panel, resolve_scratch_file,
     };
     use live_link::LevelBiome;
@@ -967,6 +968,15 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
             .get_by_uri("sim://fem/beam_solution.json")
             .is_some()
     );
+
+    let line_peak = app.workspace.interactive.sim.max_stress_mpa;
+    click_rect(&mut app, SIM_FOOTPRINT_BTN);
+    assert_eq!(app.workspace.interactive.sim.preset_name(), "SUPPORTED_STRIP");
+    assert!(app.workspace.interactive.sim.max_stress_mpa < line_peak);
+    click_rect(&mut app, SIM_CHECK_MESH_BTN);
+    assert_eq!(app.mode_status, "2X MESH PEAK -0.1% RMS +0.1%");
+    click_rect(&mut app, SIM_FOOTPRINT_BTN);
+    assert_eq!(app.workspace.interactive.sim.preset_name(), "SIMPLY_SUPPORTED");
 
     // 9. Dev text edit buffer & cursor navigation without mutating real repo files.
     app.select_studio(StudioId::DevSelfHost);

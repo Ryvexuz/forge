@@ -34,7 +34,8 @@ use providers::rendering::{
     linear_rgba32f_to_srgb_rgba8, pack_vec3_rgba32f,
 };
 pub use providers::simulation::{
-    FemPipelineResult, default_fem_config, execute_real_fem_nonlinear, execute_real_fem_solve,
+    FemPipelineResult, MeshComparison, check_fem_mesh, default_fem_config, execute_real_fem_nonlinear,
+    execute_real_fem_solve,
     execute_real_fem_solve_with_spec,
 };
 pub use providers::studio_workflows::{

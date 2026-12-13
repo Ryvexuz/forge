@@ -2155,6 +2155,10 @@ impl BeamCase {
 #[derive(Debug, Clone)]
 pub struct SimStudioState {
     pub preset_idx: usize,
+    /// Spread the simply supported load uniformly over the middle quarter.
+    pub supported_strip: bool,
+    /// Per-station stress relative to the peak. Unavailable in analytical mode.
+    pub relative_stress: Option<[f32; 16]>,
     pub load_kn: f32,
     pub stiffness_gpa: f32,
     pub length_m: f32,
@@ -2171,6 +2175,8 @@ impl Default for SimStudioState {
     fn default() -> Self {
         let mut s = Self {
             preset_idx: 0,
+            supported_strip: false,
+            relative_stress: None,
             load_kn: 12.0,
             stiffness_gpa: 200.0,
             length_m: 2.0,
@@ -2199,9 +2205,17 @@ impl SimStudioState {
     pub fn preset_name(&self) -> &'static str {
         match self.load_case() {
             BeamCase::Cantilever => "CANTILEVER_BEAM",
+            BeamCase::SimplySupported if self.supported_strip => "SUPPORTED_STRIP",
             BeamCase::SimplySupported => "SIMPLY_SUPPORTED",
             BeamCase::CombinedCantilever => "COMBINED_CANTILEVER",
         }
+    }
+
+    /// Integrating the midspan influence function over a centred strip
+    /// of width a*L gives a factor 1 - a^2/2 + a^3/8 relative to a line load.
+    pub(crate) fn supported_beam_coefficients(&self) -> (f64, f64) {
+        let a = if self.supported_strip { 0.25_f64 } else { 0.0 };
+        ((1.0 - a * a / 2.0 + a * a * a / 8.0) / 48.0, (2.0 - a) / 8.0)
     }
 
     pub fn cycle_preset(&mut self) {
@@ -2239,7 +2253,10 @@ impl SimStudioState {
 
         let (k_def, k_mom, beta) = match case {
             BeamCase::Cantilever => (1.0 / 3.0, 1.0, Some(1.875104)),
-            BeamCase::SimplySupported => (1.0 / 48.0, 0.25, Some(std::f64::consts::PI)),
+            BeamCase::SimplySupported => {
+                let (deflection, moment) = self.supported_beam_coefficients();
+                (deflection, moment, Some(std::f64::consts::PI))
+            }
             BeamCase::CombinedCantilever => (1.0 / 3.0, 1.0, None),
         };
 
@@ -2253,6 +2270,7 @@ impl SimStudioState {
             v.powi(2) * (e_pa * inertia / mass_per_len).sqrt() / (std::f64::consts::TAU * l * l)
         });
         self.solver_label = "1D BEAM ANALYTIC".into();
+        self.relative_stress = None;
 
         for (i, y) in self.profile_y.iter_mut().enumerate() {
             let u = i as f32 / 15.0;
@@ -2260,7 +2278,15 @@ impl SimStudioState {
                 0.0
             } else if case == BeamCase::SimplySupported {
                 let x = u.min(1.0 - u);
-                x * (3.0 - 4.0 * x * x)
+                if self.supported_strip {
+                    // Integrate the bending moment up to x on the left half.
+                    let start = 0.375_f32;
+                    let slope = 0.5_f32.powi(2) / 4.0 - 0.125_f32.powi(3) / 1.5;
+                    (slope * x - x.powi(3) / 12.0 + (x - start).max(0.).powi(4) / 6.0)
+                        / k_def as f32
+                } else {
+                    x * (3.0 - 4.0 * x * x)
+                }
             } else {
                 0.5 * u * u * (3.0 - u)
             };

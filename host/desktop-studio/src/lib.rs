@@ -2505,6 +2505,29 @@ impl DesktopStudioApp {
                 self.edit_simulation(|sim| sim.cycle_preset())?;
                 self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
             }
+            ModeUiAction::SimToggleFootprint => {
+                if self.workspace.interactive.sim.preset_idx == 1 {
+                    self.edit_simulation(|sim| sim.supported_strip = !sim.supported_strip)?;
+                    self.mode_status = if self.workspace.interactive.sim.supported_strip {
+                        "Uniform load over middle quarter".into()
+                    } else {
+                        "Midspan line load".into()
+                    };
+                }
+            }
+            ModeUiAction::SimCheckMesh => {
+                self.workspace.switch_mode(StudioMode::Sim);
+                let res = capability_pipeline::check_fem_mesh(
+                    &mut self.workspace.interactive.sim,
+                    &mut self.workspace.context.doc,
+                )?;
+                self.workspace.context.selected_uri = Some(res.asset_uri);
+                let check = res.refinement.ok_or("missing mesh comparison")?;
+                self.mode_status = match (check.peak_change_pct, check.rms_change_pct) {
+                    (Some(p), Some(r)) => format!("2X MESH PEAK {p:+.1}% RMS {r:+.1}%"),
+                    _ => "2X MESH ZERO LOAD".into(),
+                };
+            }
             ModeUiAction::SimAdjustLoad(delta) => {
                 self.edit_simulation(|sim| sim.adjust_load(delta))?;
                 self.mode_status = format!("load: {:.0} kN", self.workspace.interactive.sim.load_kn);
