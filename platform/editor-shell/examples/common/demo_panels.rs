@@ -348,7 +348,7 @@ impl PanelProvider for DemoPanel {
                 core.wireframe_edges(sel, &mut self.edge_scratch);
                 let rw = rect.w.max(1);
                 let rh = rect.h.max(1);
-                for edge in self.edge_scratch.iter().take(250) {
+                for edge in &self.edge_scratch {
                     commands.push(DrawCmd::Line {
                         x0: rect.x + (edge.x0 * rw / 400),
                         y0: rect.y + (edge.y0 * rh / 300),
@@ -361,8 +361,9 @@ impl PanelProvider for DemoPanel {
             DemoPanelKind::Inspector => {
                 let sel = core.selected_id().unwrap_or(1);
                 let props = core.properties_for(sel);
-                let rows = (rect.h / 18).max(1) as usize;
-                for (i, prop) in props.iter().take(rows.min(200)).enumerate() {
+                // The inspector submits the full list. The painter clips rows
+                // outside the panel, as it does for viewport geometry.
+                for (i, prop) in props.iter().enumerate() {
                     let ry = rect.y + 4 + (i as i32) * 18;
                     commands.push(DrawCmd::Rect {
                         x: rect.x + 4,

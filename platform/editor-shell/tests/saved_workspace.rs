@@ -223,3 +223,62 @@ fn live_log_positions_roundtrip_as_independent_panel_state() {
         );
     }
 }
+
+#[test]
+fn each_provider_submits_the_documented_workload() {
+    let mut ws = register_demo_workspace(20, 1);
+    let core = DemoCore::new(1);
+    for mode in ["model", "render", "engine"] {
+        ws.switch_mode(mode).unwrap();
+        let tree = ws.layout.active_tree().unwrap();
+        let mut views = 0;
+        let mut inspectors = 0;
+        for (id, r) in tree.rects(1920, 1080).unwrap() {
+            let kind = &tree.find_panel(id).unwrap().kind;
+            let border = ws.theme.border_width.max(1);
+            let header = ws.theme.header_height.clamp(16, 24);
+            let r = editor_shell::dock::Rect {
+                x: r.x + border,
+                y: r.y + header,
+                w: r.w - 2 * border,
+                h: r.h - header - border,
+            };
+            let list = ws
+                .providers
+                .get_mut(kind)
+                .unwrap()
+                .safe_draw(id, &core, r)
+                .unwrap();
+            let rows = list
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::Glyphs { .. }))
+                .count();
+            let lines = list
+                .commands
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::Line { .. }))
+                .count();
+            match kind.split_once('.').unwrap().1 {
+                "viewport" => {
+                    assert_eq!(lines, 1000, "{kind} {id:?} truncated the wireframe");
+                    views += 1;
+                }
+                "inspector" => {
+                    assert_eq!(rows, 200, "{kind} {id:?} incomplete inspector");
+                    inspectors += 1;
+                }
+                "outliner" | "log" => assert_eq!(rows, (r.h / 18) as usize),
+                "toolbar" => assert_eq!(list.commands.len(), 4),
+                "timeline" => assert!(lines >= 8, "timeline tick marks missing"),
+                unknown => panic!("unexpected provider {unknown}"),
+            }
+        }
+        assert_eq!((views, inspectors), (4, 4));
+        println!(
+            "mode={mode} viewport_edges={} property_rows={}",
+            views * 1000,
+            inspectors * 200
+        );
+    }
+}
