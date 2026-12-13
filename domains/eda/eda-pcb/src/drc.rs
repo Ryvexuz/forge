@@ -6,7 +6,8 @@ use crate::error::EdaError;
 use crate::schematic::NetId;
 
 const DRC_EPS: f64 = 1e-6;
-const CONNECT_TOL_MM: f64 = 1e-4;
+// Roundoff at a tangent is permissible. A gap of one Gerber unit (1e-6 mm) is open.
+const CONNECT_TOL_MM: f64 = 1e-9;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesignRules {
@@ -373,6 +374,9 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
         check_finite(keepout.min_y_mm, "keepout.min_y_mm")?;
         check_finite(keepout.max_x_mm, "keepout.max_x_mm")?;
         check_finite(keepout.max_y_mm, "keepout.max_y_mm")?;
+        if keepout.min_x_mm >= keepout.max_x_mm || keepout.min_y_mm >= keepout.max_y_mm {
+            return Err(EdaError::invalid_input("run_drc", "empty or inverted keepout"));
+        }
         let k_geom = Geom2D::Rect {
             min: [keepout.min_x_mm, keepout.min_y_mm],
             max: [keepout.max_x_mm, keepout.max_y_mm],

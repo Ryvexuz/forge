@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use eda_pcb::{
-    compile_netlist, discover_broadsword_scratch_dir, enforce_drc, export_fab_files,
+    compile_netlist, discover_broadsword_scratch_dir, enforce_drc, export_fab_files_with_rules,
     read_scratch_artifact, route_board, run_erc, verify_fab_round_trip, write_scratch_artifact,
     DesignRules, EdaConfig, FootprintPlacement, KeepoutZone, Layer, PadDef, PadLayers, PadShape,
     PcbBoard, PinDirection, PinRef, RouterOptions, Schematic, SchematicComponent, SchematicNet,
@@ -354,7 +354,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let drc_report = enforce_drc(&board, &rules)?;
 
-    let fab = export_fab_files(&board)?;
+    let fab = export_fab_files_with_rules(&board, &rules)?;
     let scratch_root = discover_broadsword_scratch_dir(&crate_dir, cfg.max_root_search_levels)?;
     let top_path = write_scratch_artifact(
         &scratch_root,

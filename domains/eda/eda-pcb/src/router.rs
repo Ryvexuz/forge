@@ -333,8 +333,13 @@ pub fn route_board(board: &mut PcbBoard, options: &RouterOptions) -> Result<Rout
     check_pos_finite(board.width_mm, "board.width_mm")?;
     check_pos_finite(board.height_mm, "board.height_mm")?;
 
-    let nx = (board.width_mm / options.grid_pitch_mm).floor() as usize + 1;
-    let ny = (board.height_mm / options.grid_pitch_mm).floor() as usize + 1;
+    let grid_count = |length: f64| {
+        ((length / options.grid_pitch_mm).floor() as usize)
+            .checked_add(1)
+            .ok_or_else(|| EdaError::resource_limit("routing grid dimension overflow"))
+    };
+    let nx = grid_count(board.width_mm)?;
+    let ny = grid_count(board.height_mm)?;
     let total_nodes = nx
         .checked_mul(ny)
         .and_then(|v| v.checked_mul(2))

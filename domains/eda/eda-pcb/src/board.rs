@@ -255,20 +255,28 @@ impl PcbBoard {
     }
 
     pub fn resolved_pads(&self) -> Result<Vec<ResolvedPad>, EdaError> {
+        self.validate_net_ownership()?;
         let mut out = Vec::new();
         let mut seen_refdes = BTreeSet::new();
         for placement in &self.placements {
-            if !seen_refdes.insert(placement.refdes.as_str()) {
+            if placement.refdes.trim().is_empty() || !seen_refdes.insert(placement.refdes.as_str()) {
                 return Err(EdaError::invalid_input(
                     "PcbBoard::resolved_pads",
-                    format!("duplicate placement refdes `{}`", placement.refdes),
+                    format!("empty or duplicate placement refdes `{}`", placement.refdes),
                 ));
             }
             check_finite(placement.x_mm, "placement.x_mm")?;
             check_finite(placement.y_mm, "placement.y_mm")?;
             let q = parse_quarter_turns(placement.rotation_deg)?;
 
+            let mut seen_pins = BTreeSet::new();
             for pad in &placement.pads {
+                if pad.pin.trim().is_empty() || !seen_pins.insert(pad.pin.as_str()) {
+                    return Err(EdaError::invalid_input(
+                        "PcbBoard::resolved_pads",
+                        format!("empty or duplicate pad `{}.{}`", placement.refdes, pad.pin),
+                    ));
+                }
                 check_finite(pad.rel_x_mm, "pad.rel_x_mm")?;
                 check_finite(pad.rel_y_mm, "pad.rel_y_mm")?;
                 pad.shape
@@ -277,6 +285,8 @@ impl PcbBoard {
                     check_pos_finite(drill, "pad.drill_mm")?;
                 }
                 let (dx, dy) = rotate_offset(pad.rel_x_mm, pad.rel_y_mm, q);
+                check_finite(placement.x_mm + dx, "resolved pad x_mm")?;
+                check_finite(placement.y_mm + dy, "resolved pad y_mm")?;
                 let pin_ref = PinRef::new(&placement.refdes, &pad.pin);
                 let net_id = self.netlist.pin_to_net.get(&pin_ref).copied();
                 out.push(ResolvedPad {
@@ -291,6 +301,36 @@ impl PcbBoard {
             }
         }
         Ok(out)
+    }
+
+    // Both sides of the compiled index remain publicly editable. A lost
+    // pin mapping would silently remove that terminal from connectivity DRC.
+    fn validate_net_ownership(&self) -> Result<(), EdaError> {
+        let invalid = |detail| EdaError::invalid_input("board netlist", detail);
+        let mut ids = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        let mut pins = BTreeSet::new();
+        for net in &self.netlist.nets {
+            if !ids.insert(net.id) || net.name.trim().is_empty() || !names.insert(&net.name)
+                || net.pins.len() < 2
+            {
+                return Err(invalid(format!("invalid or duplicate net `{}`", net.name)));
+            }
+            for pin in &net.pins {
+                if !pins.insert(pin) || self.netlist.pin_to_net.get(pin) != Some(&net.id) {
+                    return Err(invalid(format!("inconsistent owner for {}.{}", pin.refdes, pin.pin)));
+                }
+            }
+        }
+        if pins.len() != self.netlist.pin_to_net.len() {
+            return Err(invalid("pin index contains undeclared pins".to_string()));
+        }
+        for id in self.traces.iter().map(|t| t.net_id).chain(self.vias.iter().map(|v| v.net_id)) {
+            if !ids.contains(&id) {
+                return Err(invalid(format!("copper references unknown net {}", id.0)));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -534,9 +574,15 @@ pub(crate) fn dist_aabb_aabb(
     min2: [f64; 2],
     max2: [f64; 2],
 ) -> f64 {
-    let dx = (min1[0] - max2[0]).max(min2[0] - max1[0]).max(0.0);
-    let dy = (min1[1] - max2[1]).max(min2[1] - max1[1]).max(0.0);
-    dx.hypot(dy)
+    let dx = (min1[0] - max2[0]).max(min2[0] - max1[0]);
+    let dy = (min1[1] - max2[1]).max(min2[1] - max1[1]);
+    // Keepout checks need a signed gap. For overlapping rectangles the
+    // shortest separation is along the axis of least penetration.
+    if dx <= 0.0 && dy <= 0.0 {
+        dx.max(dy)
+    } else {
+        dx.max(0.0).hypot(dy.max(0.0))
+    }
 }
 
 fn segment_intersects_aabb(a: [f64; 2], b: [f64; 2], min: [f64; 2], max: [f64; 2]) -> bool {

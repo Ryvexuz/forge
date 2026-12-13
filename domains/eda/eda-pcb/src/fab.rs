@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::board::{check_finite, check_pos_finite, Layer, PadLayers, PadShape, PcbBoard};
+use crate::drc::{enforce_drc, DesignRules};
 use crate::error::EdaError;
 
 const GERBER_SCALE: f64 = 1_000_000.0; // FSLAX36Y36 in mm => 1e-6 mm per unit
@@ -188,7 +189,17 @@ fn export_single_gerber(input: &LayerExportInput<'_>) -> Result<String, EdaError
     Ok(out)
 }
 
+/// Emit a board only after it passes the default design rules.
 pub fn export_fab_files(board: &PcbBoard) -> Result<FabOutputs, EdaError> {
+    export_fab_files_with_rules(board, &DesignRules::default())
+}
+
+/// Recheck the live board at export, even if an earlier revision passed DRC.
+pub fn export_fab_files_with_rules(
+    board: &PcbBoard,
+    rules: &DesignRules,
+) -> Result<FabOutputs, EdaError> {
+    enforce_drc(board, rules)?;
     let pads = board.resolved_pads()?;
 
     let mut top = LayerExportInput {
@@ -202,11 +213,6 @@ pub fn export_fab_files(board: &PcbBoard) -> Result<FabOutputs, EdaError> {
     let mut drill_hits: Vec<DrillHit> = Vec::new();
 
     for trace in &board.traces {
-        check_finite(trace.start[0], "trace.start[0]")?;
-        check_finite(trace.start[1], "trace.start[1]")?;
-        check_finite(trace.end[0], "trace.end[0]")?;
-        check_finite(trace.end[1], "trace.end[1]")?;
-        check_pos_finite(trace.width_mm, "trace.width_mm")?;
         match trace.layer {
             Layer::TopCopper => top.traces.push((&trace.start, &trace.end, trace.width_mm)),
             Layer::BottomCopper => bottom
@@ -255,10 +261,6 @@ pub fn export_fab_files(board: &PcbBoard) -> Result<FabOutputs, EdaError> {
     }
 
     for via in &board.vias {
-        check_finite(via.x_mm, "via.x_mm")?;
-        check_finite(via.y_mm, "via.y_mm")?;
-        check_pos_finite(via.pad_diameter_mm, "via.pad_diameter_mm")?;
-        check_pos_finite(via.drill_mm, "via.drill_mm")?;
         let pos = [via.x_mm, via.y_mm];
         let shape = PadShape::Circle {
             diameter_mm: via.pad_diameter_mm,
@@ -883,7 +885,13 @@ pub fn verify_fab_round_trip(
     let mut exp_bottom_flashes = Vec::new();
     let mut exp_drills = Vec::new();
 
+    // Validate the expected geometry too. f64::max can otherwise hide a NaN
+    // while accumulating the largest coordinate or width difference.
     for t in &board.traces {
+        for x in t.start.into_iter().chain(t.end) {
+            check_finite(x, "trace coordinate")?;
+        }
+        check_pos_finite(t.width_mm, "trace.width_mm")?;
         match t.layer {
             Layer::TopCopper => exp_top_draws.push((t.start, t.end, t.width_mm)),
             Layer::BottomCopper => exp_bottom_draws.push((t.start, t.end, t.width_mm)),
@@ -910,6 +918,10 @@ pub fn verify_fab_round_trip(
     }
 
     for via in &board.vias {
+        check_finite(via.x_mm, "via.x_mm")?;
+        check_finite(via.y_mm, "via.y_mm")?;
+        check_pos_finite(via.pad_diameter_mm, "via.pad_diameter_mm")?;
+        check_pos_finite(via.drill_mm, "via.drill_mm")?;
         let pos = [via.x_mm, via.y_mm];
         let shape = PadShape::Circle {
             diameter_mm: via.pad_diameter_mm,

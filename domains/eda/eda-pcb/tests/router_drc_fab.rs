@@ -544,3 +544,185 @@ fn scratch_artifact_roundtrip_uses_unique_per_test_dir_and_cleans_up() {
     assert!(read_back.contains("M02*"));
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
+
+// Start from the same compiled nets but use parallel, isolated runs so a
+// single injected fault cannot be hidden by another crossing or by a via.
+fn parallel_runs() -> PcbBoard {
+    let mut board = build_two_net_crossing_board();
+    board.placements[1].rotation_deg = 0.;
+    board.keepouts.clear();
+    for (pin, y) in [("1", 13.), ("2", 7.)] {
+        board.traces.push(TraceSegment {
+            net_id: board.netlist.pin_to_net[&PinRef::new("U1", pin)],
+            layer: Layer::TopCopper,
+            start: [6.12, y],
+            end: [24.13, y],
+            width_mm: 0.25,
+        });
+    }
+    enforce_drc(&board, &DesignRules::default()).unwrap();
+    board
+}
+
+#[test]
+fn e01_a_gap_visible_at_gerber_resolution_is_an_open() {
+    let mut board = parallel_runs();
+    // Rectangular pad half-width 0.6 mm and trace end radius 0.125 mm.
+    board.traces[0].end[0] = 24.13 - 0.6 - 0.125;
+    enforce_drc(&board, &DesignRules::default()).unwrap();
+    board.traces[0].end[0] -= 0.000050;
+    let drc = run_drc(&board, &DesignRules::default()).unwrap();
+    assert_eq!(drc.routed_nets, 1);
+    assert_eq!(drc.violations.len(), 1);
+    assert_eq!(drc.violations[0].kind, DrcViolationKind::UnroutedNet);
+    assert!(drc.violations[0].detail.contains("N_A"));
+}
+
+#[test]
+fn e01_rectangular_pad_intrusion_is_layer_specific() {
+    let mut board = parallel_runs();
+    board
+        .add_keepout(KeepoutZone {
+            min_x_mm: 5.3,
+            max_x_mm: 5.52,
+            min_y_mm: 12.9,
+            max_y_mm: 13.1,
+            layer: Some(Layer::TopCopper),
+        })
+        .unwrap();
+    enforce_drc(&board, &DesignRules::default()).unwrap(); // touches the pad edge
+    board.keepouts[0].max_x_mm = 5.62;
+    let drc = run_drc(&board, &DesignRules::default()).unwrap();
+    assert_eq!(drc.violations.len(), 1);
+    let v = &drc.violations[0];
+    assert_eq!(v.kind, DrcViolationKind::KeepoutViolation);
+    assert!(v.detail.contains("U1.1"));
+    assert!((v.measured_mm + 0.1).abs() < 1e-10);
+    board.keepouts[0].layer = Some(Layer::BottomCopper);
+    enforce_drc(&board, &DesignRules::default()).unwrap();
+    board.keepouts[0].max_x_mm = 4.9;
+    assert!(run_drc(&board, &DesignRules::default()).is_err());
+}
+
+#[test]
+fn e01_netlist_and_copper_ownership_cannot_diverge() {
+    let rejected = |mut board: PcbBoard| {
+        assert!(matches!(
+            run_drc(&board, &DesignRules::default()),
+            Err(EdaError::InvalidInput { .. })
+        ));
+        assert!(route_board(&mut board, &RouterOptions::default()).is_err());
+        assert!(export_fab_files(&board).is_err());
+    };
+    let mut stale = parallel_runs();
+    stale.traces.remove(0);
+    stale
+        .netlist
+        .pin_to_net
+        .remove(&PinRef::new("U2", "1"))
+        .unwrap();
+    rejected(stale);
+    let mut duplicate = parallel_runs();
+    duplicate.netlist.nets[1].id = duplicate.netlist.nets[0].id;
+    rejected(duplicate);
+    let mut duplicate = parallel_runs();
+    duplicate.placements[1].pads[1].pin = "1".into();
+    rejected(duplicate);
+    let mut unknown = parallel_runs();
+    unknown.traces[0].net_id = eda_pcb::NetId(42);
+    rejected(unknown);
+    let mut unknown = parallel_runs();
+    unknown.vias.push(Via {
+        net_id: eda_pcb::NetId(42),
+        x_mm: 4.,
+        y_mm: 4.,
+        pad_diameter_mm: 0.8,
+        drill_mm: 0.3,
+    });
+    rejected(unknown);
+}
+
+#[test]
+fn e01_export_refuses_open_short_and_clearance_faults() {
+    let baseline = parallel_runs();
+    let fab = export_fab_files(&baseline).unwrap();
+    let report = verify_fab_round_trip(&baseline, &fab, 1e-6).unwrap();
+    assert_eq!(
+        (report.top_draws, report.top_flashes, report.drill_hits),
+        (2, 4, 0)
+    );
+    let mut open = baseline.clone();
+    open.traces.remove(0);
+    let mut short = baseline.clone();
+    short.traces[0].end = [24.13, 7.];
+    let mut near = baseline;
+    near.traces.push(TraceSegment {
+        net_id: near.traces[1].net_id,
+        layer: Layer::TopCopper,
+        start: [6.12, 7.],
+        end: [6.12, 12.375], // 0.100 mm edge gap from rectangular U1.1
+        width_mm: 0.25,
+    });
+    for (board, kind) in [
+        (open, DrcViolationKind::UnroutedNet),
+        (short, DrcViolationKind::ShortCircuit),
+        (near, DrcViolationKind::CopperClearance),
+    ] {
+        let drc = run_drc(&board, &DesignRules::default()).unwrap();
+        let violation = drc.violations.iter().find(|v| v.kind == kind).unwrap();
+        if kind == DrcViolationKind::CopperClearance {
+            assert!((violation.measured_mm - 0.1).abs() < 1e-10);
+            assert_eq!(violation.required_mm, 0.2);
+            let custom = DesignRules {
+                min_clearance_mm: 0.1,
+                ..DesignRules::default()
+            };
+            let accepted = eda_pcb::export_fab_files_with_rules(&board, &custom).unwrap();
+            verify_fab_round_trip(&board, &accepted, 1e-6).unwrap();
+        }
+        assert!(
+            matches!(export_fab_files(&board), Err(EdaError::DrcViolation { .. })),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn e01_fabrication_comparison_rejects_invalid_dimensions() {
+    let mut board = parallel_runs();
+    board.vias.push(Via {
+        net_id: board.traces[0].net_id,
+        x_mm: 12.,
+        y_mm: 13.,
+        pad_diameter_mm: 0.8,
+        drill_mm: 0.3,
+    });
+    let fab = export_fab_files(&board).unwrap();
+    let hits = parse_excellon(&fab.drill_excellon).unwrap().hits;
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!((hit.x_mm, hit.y_mm, hit.diameter_mm), (12., 13., 0.3));
+    board.traces[0].width_mm = f64::NAN;
+    assert!(verify_fab_round_trip(&board, &fab, 1e-3).is_err());
+    board.traces[0].width_mm = 0.25;
+    board.vias[0].drill_mm = f64::NAN;
+    assert!(verify_fab_round_trip(&board, &fab, 1e-3).is_err());
+    board.vias[0].drill_mm = 0.45;
+    assert!(matches!(
+        verify_fab_round_trip(&board, &fab, 1e-3),
+        Err(EdaError::RoundTripMismatch { .. })
+    ));
+}
+
+#[test]
+fn e01_oversized_grid_is_a_bounded_failure() {
+    let mut board = build_two_net_crossing_board();
+    let opts = RouterOptions {
+        grid_pitch_mm: f64::MIN_POSITIVE,
+        ..RouterOptions::default()
+    };
+    assert!(matches!(
+        route_board(&mut board, &opts),
+        Err(EdaError::ResourceLimit { .. })
+    ));
+}
