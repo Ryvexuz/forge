@@ -477,3 +477,297 @@ fn large_asset_streaming_dedup_reduces_storage_and_rebuild_time() {
         assert_eq!(total, blob_bytes);
     }
 }
+
+#[test]
+fn age_cannot_steal_a_live_lock_but_can_reclaim_an_abandoned_marker() {
+    let dir = TempDir::new("stale");
+    let path = dir.path().join("cache.lock");
+    let owner = AdvisoryFileLock::acquire(&path, "owner", LockPolicy::try_once()).unwrap();
+    let contents = fs::read(&path).unwrap();
+    let aggressive = LockPolicy {
+        stale_after_ms: Some(0),
+        ..LockPolicy::try_once()
+    };
+    assert!(matches!(
+        AdvisoryFileLock::acquire(&path, "contender", aggressive),
+        Err(AssetDbError::LockContention { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), contents);
+    owner.release().unwrap();
+    fs::write(&path, "time_ms=1\nlabel=abandoned\n").unwrap();
+    let recovered = AdvisoryFileLock::acquire(&path, "replacement", aggressive).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("label=replacement")
+    );
+    recovered.release().unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
+fn late_computation_cannot_replace_a_newer_publication_or_undo_invalidation() {
+    let dir = TempDir::new("competing_completions");
+    let mut old = DerivedCache::open(dir.path()).unwrap();
+    let mut newer = DerivedCache::open(dir.path()).unwrap();
+    let source = sha256_hex(b"source");
+    let key = DerivedKey::from_params(&source, "mip", b"2").unwrap();
+    let prov = ProvenanceRecord::new("test", "1", "mip", vec![source.clone()], BTreeMap::new());
+    let (bytes, status) = old
+        .get_or_compute(key.clone(), prov.clone(), || {
+            newer.put(key.clone(), b"winner", prov.clone())?;
+            Ok(b"late".to_vec())
+        })
+        .unwrap();
+    assert_eq!(bytes, b"winner");
+    assert_eq!(status, CacheHitStatus::Hit);
+    assert_eq!(newer.invalidate_source(&source).unwrap(), 1);
+    assert!(old.get_bytes(&key).unwrap().is_none());
+    let stale = old.get_or_compute(key.clone(), prov.clone(), || {
+        assert_eq!(newer.invalidate_source(&source)?, 0);
+        Ok(b"withdrawn".to_vec())
+    });
+    assert!(matches!(stale, Err(AssetDbError::InvalidKey(_))));
+    assert!(
+        DerivedCache::open(dir.path())
+            .unwrap()
+            .get_bytes(&key)
+            .unwrap()
+            .is_none()
+    );
+    let fresh = old
+        .get_or_compute(key.clone(), prov, || {
+            newer.invalidate_source(&sha256_hex(b"other"))?;
+            Ok(b"fresh".to_vec())
+        })
+        .unwrap();
+    assert_eq!(fresh, (b"fresh".to_vec(), CacheHitStatus::MissComputed));
+    assert_eq!(newer.get_bytes(&key).unwrap().unwrap(), b"fresh");
+}
+
+#[test]
+fn previously_open_handles_observe_replacement_and_removal_before_gc() {
+    let dir = TempDir::new("old_handles");
+    let mut writer = DerivedCache::open(dir.path()).unwrap();
+    let source = sha256_hex(b"source");
+    let key = DerivedKey::from_params(&source, "mip", b"2").unwrap();
+    let prov = ProvenanceRecord::new("test", "1", "mip", vec![source.clone()], BTreeMap::new());
+    writer.put(key.clone(), b"before", prov.clone()).unwrap();
+    let mut reader = DerivedCache::open(dir.path()).unwrap();
+    writer.put(key.clone(), b"after", prov).unwrap();
+    let mut bytes = Vec::new();
+    reader
+        .open_verified_reader(&key)
+        .unwrap()
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"after");
+    let snapshot = dir.path().join("latest.bsdc.lz4");
+    reader.save_index_rkyv_lz4(&snapshot).unwrap();
+    let saved = DerivedCache::load_index_rkyv_lz4(&snapshot, 1024 * 1024).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].artifact_sha256, sha256_hex(b"after"));
+    assert_eq!(writer.invalidate_source(&source).unwrap(), 1);
+    assert!(reader.open_verified_reader(&key).unwrap().is_none());
+    assert!(reader.get_bytes(&key).unwrap().is_none());
+    assert_eq!(writer.gc_unreferenced_blobs().unwrap().removed_blobs, 2);
+}
+
+#[test]
+fn watcher_batches_shared_dependents_and_never_invalidates_a_deleted_asset() {
+    let dir = TempDir::new("shared_roots");
+    let mut db = AssetDb::new();
+    let mut watcher = AssetWatcher::new(dir.path());
+    for name in ["a.png", "b.png", "m.mat", "scene.usd", "other.png"] {
+        fs::write(dir.path().join(name), name).unwrap();
+    }
+    watcher.poll(&mut db).unwrap();
+    let [a, b, m, scene, other] = ["a.png", "b.png", "m.mat", "scene.usd", "other.png"]
+        .map(|uri| db.get_by_uri(uri).unwrap().id);
+    let untouched = db.get(other).unwrap().clone();
+    db.add_dependency(m, a).unwrap();
+    db.add_dependency(m, b).unwrap();
+    db.add_dependency(scene, m).unwrap();
+    db.add_dependency(scene, a).unwrap();
+    let all = db.subscribe("all", None);
+    let scenes = db.subscribe("scenes", Some(AssetKind::Scene));
+    for name in ["a.png", "b.png"] {
+        fs::write(dir.path().join(name), b"new content").unwrap();
+    }
+    let changes = watcher.poll(&mut db).unwrap();
+    assert_eq!(changes.modified().count(), 2);
+    assert_eq!(
+        changes
+            .transitive_invalidations
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        [m, scene]
+    );
+    let mut events = db
+        .drain_events(all)
+        .into_iter()
+        .map(|e| e.id)
+        .collect::<Vec<_>>();
+    events.sort();
+    assert_eq!(events, [a, b, m, scene]);
+    assert!(watcher.poll(&mut db).unwrap().is_empty());
+    assert!(db.drain_events(all).is_empty());
+    fs::remove_file(dir.path().join("a.png")).unwrap();
+    fs::remove_file(dir.path().join("m.mat")).unwrap();
+    let removed = watcher.poll(&mut db).unwrap();
+    assert_eq!(removed.deleted().count(), 2);
+    assert_eq!(
+        removed
+            .transitive_invalidations
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        [scene]
+    );
+    assert!(db.get(a).is_none() && db.get(m).is_none());
+    assert!(db.dependencies(scene).is_empty());
+    assert_eq!(db.get(other), Some(&untouched));
+    assert_eq!(
+        db.drain_events(scenes)
+            .iter()
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        [scene, scene]
+    );
+    let mut events = db
+        .drain_events(all)
+        .into_iter()
+        .map(|e| (e.id, e.is_transitive))
+        .collect::<Vec<_>>();
+    events.sort();
+    assert_eq!(events, [(a, false), (m, false), (scene, true)]);
+}
+
+#[cfg(windows)]
+#[test]
+fn unreadable_second_file_cannot_publish_a_partial_watcher_batch() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TempDir::new("atomic_watch");
+    let mut db = AssetDb::new();
+    let mut watcher = AssetWatcher::new(dir.path());
+    let [first, last] = ["a.png", "z.png"].map(|p| dir.path().join(p));
+    fs::write(&first, b"old").unwrap();
+    fs::write(&last, b"old").unwrap();
+    watcher.poll(&mut db).unwrap();
+    let sid = db.subscribe("updates", None);
+    fs::write(&first, b"new first").unwrap();
+    fs::write(&last, b"new last").unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&last)
+        .unwrap();
+    assert!(matches!(watcher.poll(&mut db),Err(AssetDbError::Io{path,..}) if path==last));
+    assert_eq!(db.get_by_uri("a.png").unwrap().payload.as_slice(), b"old");
+    assert!(db.drain_events(sid).is_empty());
+    drop(held);
+    assert_eq!(watcher.poll(&mut db).unwrap().modified().count(), 2);
+    assert_eq!(
+        db.drain_events(sid)
+            .into_iter()
+            .map(|e| (e.uri, e.version))
+            .collect::<Vec<_>>(),
+        [("a.png".to_string(), 2), ("z.png".to_string(), 2)]
+    );
+}
+
+#[test]
+fn invalidation_leaves_unrelated_files_and_failed_compute_cleans_its_ticket() {
+    let dir = TempDir::new("marker_names");
+    let source = sha256_hex(b"pixels");
+    let key = DerivedKey::from_params(&source, "mip", b"2").unwrap();
+    let prov = ProvenanceRecord::new("test", "1", "mip", vec![source.clone()], BTreeMap::new());
+    let mut cache = DerivedCache::open(dir.path()).unwrap();
+    let notes =
+        ["user-backup", "17.29"].map(|tail| dir.path().join(format!(".pending.{source}.{tail}")));
+    for file in &notes {
+        fs::write(file, b"keep").unwrap();
+    }
+    assert_eq!(cache.invalidate_source(&source).unwrap(), 0);
+    for file in &notes {
+        assert_eq!(fs::read(file).unwrap(), b"keep");
+    }
+    // The isolated run starts at sequence 1. A crashed ticket using this PID
+    // must not be reused by another computation.
+    let leftover = dir.path().join(format!(".pending.{source}.{}.1", std::process::id()));
+    fs::write(&leftover, b"").unwrap();
+    let err = cache
+        .get_or_compute(key.clone(), prov, || {
+            Err(AssetDbError::NotFound("missing input".into()))
+        })
+        .unwrap_err();
+    assert!(matches!(err, AssetDbError::NotFound(reason) if reason == "missing input"));
+    assert!(leftover.is_file());
+    let prefix = format!(".pending.{source}.");
+    assert_eq!(
+        fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|f| f
+                .as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&prefix))
+            .count(),
+        3
+    );
+    assert!(cache.get_bytes(&key).unwrap().is_none());
+}
+
+#[test]
+fn interrupted_stream_never_replaces_the_last_verified_blob() {
+    struct Broken<'a> {
+        reader: &'a mut DerivedCache,
+        key: &'a DerivedKey,
+        started: bool,
+    }
+    impl Read for Broken<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.started {
+                buf[..4].copy_from_slice(b"half");
+                self.started = true;
+                return Ok(4);
+            }
+            assert!(matches!(
+                self.reader.get_bytes(self.key),
+                Err(AssetDbError::LockContention { .. })
+            ));
+            Err(std::io::Error::other("source interrupted"))
+        }
+    }
+    let dir = TempDir::new("partial_stream");
+    let source = sha256_hex(b"source");
+    let key = DerivedKey::from_params(&source, "mip", b"2").unwrap();
+    let prov = ProvenanceRecord::new("test", "1", "mip", vec![source], BTreeMap::new());
+    let mut cache = DerivedCache::open(dir.path()).unwrap();
+    cache
+        .put(key.clone(), b"last complete", prov.clone())
+        .unwrap();
+    let mut reader = DerivedCache::open_with_policy(dir.path(), LockPolicy::try_once()).unwrap();
+    let mut stream = Broken {
+        reader: &mut reader,
+        key: &key,
+        started: false,
+    };
+    assert!(
+        matches!(cache.put_streaming(key.clone(),&mut stream,prov),Err(AssetDbError::Io{message,..}) if message=="source interrupted")
+    );
+    assert_eq!(reader.get_bytes(&key).unwrap().unwrap(), b"last complete");
+    assert_eq!(
+        DerivedCache::open(dir.path())
+            .unwrap()
+            .get_bytes(&key)
+            .unwrap()
+            .unwrap(),
+        b"last complete"
+    );
+    assert!(!dir.path().join("journal.wal").exists());
+    assert_eq!(fs::read_dir(dir.path().join("blobs")).unwrap().count(), 1);
+}

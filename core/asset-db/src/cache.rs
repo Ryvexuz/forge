@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,6 +32,63 @@ const CACHE_LOCK_FILE: &str = "cache.lock";
 const CACHE_SCHEMA: &str = "bsdc-v1";
 
 static CACHE_TX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// A miss may run arbitrary computation outside the cache lock. One disposable
+// ticket per miss lets invalidation cancel even a first-ever computation, without
+// a permanent tombstone per source or an index format change.
+struct PendingCompute(PathBuf);
+
+impl PendingCompute {
+    fn begin(root: &Path, source: &str) -> Result<Self, AssetDbError> {
+        loop {
+            let seq = CACHE_TX_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(".pending.{source}.{}.{seq}", std::process::id()));
+            match File::create_new(&path) {
+                Ok(_) => return Ok(Self(path)),
+                // A crashed process may have left a ticket under a reused PID.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_err(&path, e)),
+            }
+        }
+    }
+
+    fn cancel(root: &Path, source: &str) -> Result<(), AssetDbError> {
+        let prefix = format!(".pending.{source}.");
+        for item in fs::read_dir(root).map_err(|e| io_err(root, e))? {
+            let item = item.map_err(|e| io_err(root, e))?;
+            let name = item.file_name();
+            let Some((pid, seq)) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix(&prefix))
+                .and_then(|tail| tail.split_once('.'))
+            else {
+                continue;
+            };
+            if pid.parse::<u32>().is_err() || seq.parse::<u64>().is_err() {
+                continue;
+            }
+            // Only our empty tickets are reserved. Preserve arbitrary neighbors.
+            match item.metadata() {
+                Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(&item.path(), e)),
+            }
+            match fs::remove_file(item.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(&item.path(), e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingCompute {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 /// Content-addressed key for derived artifacts (`mipmaps`, `tangents`, `bvh_blob`, `baked_lut`, etc.).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -191,7 +248,7 @@ impl DerivedCache {
         &self.root
     }
 
-    /// Look up entry metadata without reading the payload bytes.
+    /// Look up metadata in this handle's last snapshot. Payload reads refresh it.
     pub fn get_entry(&self, key: &DerivedKey) -> Result<Option<&DerivedEntry>, AssetDbError> {
         key.validate()?;
         Ok(self.entries.get(&key.cache_id()))
@@ -200,6 +257,26 @@ impl DerivedCache {
     /// Look up and read the derived artifact bytes, failing closed on SHA-256 mismatch.
     pub fn get_bytes(&mut self, key: &DerivedKey) -> Result<Option<Vec<u8>>, AssetDbError> {
         key.validate()?;
+        let _lock = self.lock_for_read()?;
+        self.get_bytes_locked(key)
+    }
+
+    fn lock_for_read(&mut self) -> Result<AdvisoryFileLock, AssetDbError> {
+        let lock = AdvisoryFileLock::acquire(
+            self.root.join(CACHE_LOCK_FILE),
+            "derived-cache-read",
+            self.lock_policy,
+        )?;
+        self.entries.clear();
+        self.load_index_if_present()?;
+        let journal = self.root.join(JOURNAL_FILE);
+        if journal.try_exists().map_err(|e| io_err(&journal, e))? {
+            self.recover_journal()?;
+        }
+        Ok(lock)
+    }
+
+    fn get_bytes_locked(&mut self, key: &DerivedKey) -> Result<Option<Vec<u8>>, AssetDbError> {
         let cache_id = key.cache_id();
         let Some(entry) = self.entries.get(&cache_id).cloned() else {
             self.miss_count += 1;
@@ -223,6 +300,7 @@ impl DerivedCache {
     /// Open a streaming file handle to a verified derived blob without loading it all into memory.
     pub fn open_verified_reader(&mut self, key: &DerivedKey) -> Result<Option<File>, AssetDbError> {
         key.validate()?;
+        let _lock = self.lock_for_read()?;
         let cache_id = key.cache_id();
         let Some(entry) = self.entries.get(&cache_id).cloned() else {
             self.miss_count += 1;
@@ -247,8 +325,8 @@ impl DerivedCache {
             )));
         }
         self.hit_count += 1;
-        let reader = File::open(&blob_path).map_err(|e| io_err(&blob_path, e))?;
-        Ok(Some(reader))
+        verify_file.rewind().map_err(|e| io_err(&blob_path, e))?;
+        Ok(Some(verify_file))
     }
 
     /// Store an in-memory derived artifact slice with provenance and journaled atomic recovery.
@@ -271,16 +349,24 @@ impl DerivedCache {
         provenance: ProvenanceRecord,
     ) -> Result<DerivedPutOutcome, AssetDbError> {
         key.validate()?;
-        for parent in &provenance.parent_hashes {
-            validate_sha256_hex(parent, "ProvenanceRecord.parent_hashes")?;
-        }
-
         let _lock = AdvisoryFileLock::acquire(
             self.root.join(CACHE_LOCK_FILE),
             "derived-cache-put",
             self.lock_policy,
         )?;
         self.refresh_from_disk_locked()?;
+        self.put_streaming_locked(key, reader, provenance)
+    }
+
+    fn put_streaming_locked<R: Read>(
+        &mut self,
+        key: DerivedKey,
+        reader: &mut R,
+        provenance: ProvenanceRecord,
+    ) -> Result<DerivedPutOutcome, AssetDbError> {
+        for parent in &provenance.parent_hashes {
+            validate_sha256_hex(parent, "ProvenanceRecord.parent_hashes")?;
+        }
 
         let blobs_dir = self.root.join(BLOBS_DIR);
         let tx_seq = CACHE_TX_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -353,7 +439,8 @@ impl DerivedCache {
         })
     }
 
-    /// Retrieve cached derived artifact or compute and persist it once on miss.
+    /// Compute outside the cache lock on a miss. A concurrent publication wins,
+    /// and source invalidation cancels outstanding work with InvalidKey.
     pub fn get_or_compute<F>(
         &mut self,
         key: DerivedKey,
@@ -363,11 +450,27 @@ impl DerivedCache {
     where
         F: FnOnce() -> Result<Vec<u8>, AssetDbError>,
     {
-        if let Some(bytes) = self.get_bytes(&key)? {
+        key.validate()?;
+        let ticket = {
+            let _lock = self.lock_for_read()?;
+            if let Some(bytes) = self.get_bytes_locked(&key)? {
+                return Ok((bytes, CacheHitStatus::Hit));
+            }
+            PendingCompute::begin(&self.root, &key.source_sha256)?
+        };
+        let computed = compute()?;
+        let _lock = self.lock_for_read()?;
+        if self.entries.contains_key(&key.cache_id())
+            && let Some(bytes) = self.get_bytes_locked(&key)?
+        {
             return Ok((bytes, CacheHitStatus::Hit));
         }
-        let computed = compute()?;
-        self.put(key, &computed, provenance)?;
+        if !ticket.0.try_exists().map_err(|e| io_err(&ticket.0, e))? {
+            return Err(AssetDbError::InvalidKey(
+                "source invalidated during computation".into(),
+            ));
+        }
+        self.put_streaming_locked(key, &mut computed.as_slice(), provenance)?;
         Ok((computed, CacheHitStatus::MissComputed))
     }
 
@@ -380,6 +483,7 @@ impl DerivedCache {
             self.lock_policy,
         )?;
         self.refresh_from_disk_locked()?;
+        PendingCompute::cancel(&self.root, source_sha256)?;
         let before = self.entries.len();
         self.entries
             .retain(|_, entry| entry.key.source_sha256 != source_sha256);
@@ -524,7 +628,7 @@ impl DerivedCache {
 
     fn load_index_if_present(&mut self) -> Result<(), AssetDbError> {
         let index_path = self.root.join(INDEX_FILE);
-        if !index_path.exists() {
+        if !index_path.try_exists().map_err(|e| io_err(&index_path, e))? {
             return Ok(());
         }
         ensure_not_symlink(&index_path)?;
@@ -588,7 +692,7 @@ impl DerivedCache {
     fn recover_journal(&mut self) -> Result<(), AssetDbError> {
         let journal_path = self.root.join(JOURNAL_FILE);
         let blobs_dir = self.root.join(BLOBS_DIR);
-        if !journal_path.exists() {
+        if !journal_path.try_exists().map_err(|e| io_err(&journal_path, e))? {
             cleanup_temp_blobs(&blobs_dir)?;
             return Ok(());
         }

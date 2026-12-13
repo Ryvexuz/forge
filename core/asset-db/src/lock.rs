@@ -1,6 +1,6 @@
 //! Advisory `.lock` file coordination for concurrent `AssetDb` and `DerivedCache` access.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +47,8 @@ impl LockPolicy {
 #[derive(Debug)]
 pub struct AdvisoryFileLock {
     lock_path: PathBuf,
+    // Keep a stable inode locked until the disposable marker is fully released.
+    _guard: File,
     token: String,
     released: bool,
 }
@@ -74,6 +76,44 @@ impl AdvisoryFileLock {
         let timeout = Duration::from_millis(policy.timeout_ms);
         let poll = Duration::from_millis(policy.poll_interval_ms.max(1));
 
+        // Never unlink the guard. Competing openers must all lock the same file,
+        // even if the holder spends longer writing an artifact than stale_after_ms.
+        let mut name = lock_path.as_os_str().to_owned();
+        name.push(".guard");
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&name)
+            .map_err(|err| crate::store::io_err(Path::new(&name), err))?;
+
+        let wait = || -> Result<(), AssetDbError> {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                let holder = fs::read_to_string(&lock_path)
+                    .unwrap_or_else(|_| "unknown".to_string())
+                    .lines()
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(AssetDbError::LockContention {
+                    path: lock_path.clone(),
+                    holder,
+                });
+            }
+            thread::sleep(poll.min(remaining));
+            Ok(())
+        };
+        loop {
+            match guard.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) => wait()?,
+                Err(TryLockError::Error(e)) => {
+                    return Err(crate::store::io_err(Path::new(&name), e));
+                }
+            }
+        }
+
         loop {
             let now_ms = current_unix_ms();
             let contents = format!(
@@ -87,7 +127,10 @@ impl AdvisoryFileLock {
                 .open(&lock_path)
             {
                 Ok(mut file) => {
-                    if let Err(err) = file.write_all(contents.as_bytes()).and_then(|_| file.sync_all()) {
+                    if let Err(err) = file
+                        .write_all(contents.as_bytes())
+                        .and_then(|_| file.sync_all())
+                    {
                         drop(file);
                         let _ = fs::remove_file(&lock_path);
                         return Err(AssetDbError::Io {
@@ -97,6 +140,7 @@ impl AdvisoryFileLock {
                     }
                     return Ok(Self {
                         lock_path,
+                        _guard: guard,
                         token,
                         released: false,
                     });
@@ -105,23 +149,19 @@ impl AdvisoryFileLock {
                     if let Some(stale_ms) = policy.stale_after_ms
                         && is_lock_stale(&lock_path, now_ms, stale_ms)
                     {
-                        let _ = fs::remove_file(&lock_path);
-                        continue;
+                        match fs::remove_file(&lock_path) {
+                            Ok(()) => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) if transient_delete(&e) => wait()?,
+                            Err(e) => return Err(crate::store::io_err(&lock_path, e)),
+                        }
+                    } else {
+                        wait()?;
                     }
-
-                    if start.elapsed() >= timeout {
-                        let holder = fs::read_to_string(&lock_path)
-                            .unwrap_or_else(|_| "unknown".to_string())
-                            .lines()
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        return Err(AssetDbError::LockContention {
-                            path: lock_path,
-                            holder,
-                        });
-                    }
-                    thread::sleep(poll);
                 }
+                // Windows can briefly report ACCESS_DENIED / SHARING_VIOLATION
+                // while the previous marker is pending deletion.
+                Err(err) if transient_delete(&err) && start.elapsed() < timeout => wait()?,
                 Err(err) => {
                     return Err(AssetDbError::Io {
                         path: lock_path,
@@ -178,6 +218,10 @@ pub(crate) fn current_unix_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+fn transient_delete(err: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32))
 }
 
 fn is_lock_stale(lock_path: &Path, now_ms: u128, stale_after_ms: u64) -> bool {

@@ -188,8 +188,8 @@ impl AssetWatcher {
             ..WatchChangeSet::default()
         };
         let mut new_tracked: BTreeMap<String, WatchedFileState> = BTreeMap::new();
-        let mut changed_root_ids: Vec<AssetId> = Vec::new();
-        let mut pre_delete_invalidations: Vec<AssetEvent> = Vec::new();
+        // Stage all fallible reads before mutating the database or notifying consumers.
+        let mut pending = Vec::new();
 
         for (uri, path, mtime_nanos, len) in discovered {
             let kind = self.classify_path(&path);
@@ -234,62 +234,43 @@ impl AssetWatcher {
                 sha256: digest_hex.clone(),
             };
 
-            match prev {
-                Some(p) if p.sha256 == digest_hex && p.kind == kind => {
-                    // Only mtime changed while content digest remained identical: refresh mtime, emit no event.
-                    new_tracked.insert(uri, state);
-                }
-                Some(_) => {
-                    let (asset_id, version) = if let Some(db_ref) = db.as_deref_mut() {
-                        let bytes = payload_opt.unwrap_or_default();
-                        let mut meta = BTreeMap::new();
-                        meta.insert("sha256".to_string(), digest_hex.clone());
-                        meta.insert("source_path".to_string(), normalize_slashes(&path));
-                        let id = db_ref.upsert(uri.clone(), kind, bytes, meta);
-                        let ver = db_ref.get(id).map_or(1, |r| r.version);
-                        changed_root_ids.push(id);
-                        (Some(id), ver)
+            if !prev.is_some_and(|p| p.sha256 == digest_hex && p.kind == kind) {
+                let change = WatchChange {
+                    uri: uri.clone(),
+                    path,
+                    kind,
+                    change: if prev.is_some() {
+                        WatchChangeKind::Modified
                     } else {
-                        (None, 0)
-                    };
-                    change_set.changes.push(WatchChange {
-                        uri: uri.clone(),
-                        path,
-                        kind,
-                        change: WatchChangeKind::Modified,
-                        asset_id,
-                        version,
-                        sha256: digest_hex,
-                        size_bytes: len,
-                    });
-                    new_tracked.insert(uri, state);
-                }
-                None => {
-                    let (asset_id, version) = if let Some(db_ref) = db.as_deref_mut() {
-                        let bytes = payload_opt.unwrap_or_default();
-                        let mut meta = BTreeMap::new();
-                        meta.insert("sha256".to_string(), digest_hex.clone());
-                        meta.insert("source_path".to_string(), normalize_slashes(&path));
-                        let id = db_ref.upsert(uri.clone(), kind, bytes, meta);
-                        let ver = db_ref.get(id).map_or(1, |r| r.version);
-                        changed_root_ids.push(id);
-                        (Some(id), ver)
-                    } else {
-                        (None, 0)
-                    };
-                    change_set.changes.push(WatchChange {
-                        uri: uri.clone(),
-                        path,
-                        kind,
-                        change: WatchChangeKind::Created,
-                        asset_id,
-                        version,
-                        sha256: digest_hex,
-                        size_bytes: len,
-                    });
-                    new_tracked.insert(uri, state);
-                }
+                        WatchChangeKind::Created
+                    },
+                    asset_id: None,
+                    version: 0,
+                    sha256: digest_hex,
+                    size_bytes: len,
+                };
+                pending.push((change, payload_opt));
             }
+            new_tracked.insert(uri, state);
+        }
+
+        let mut dependents = BTreeSet::new();
+        let queue_starts: Vec<_> = db
+            .iter()
+            .flat_map(|db| db.subscribers.iter().map(|sub| sub.queue.len()))
+            .collect();
+        for (mut change, payload) in pending {
+            if let (Some(db), Some(bytes)) = (db.as_deref_mut(), payload) {
+                let meta = BTreeMap::from([
+                    ("sha256".to_string(), change.sha256.clone()),
+                    ("source_path".to_string(), normalize_slashes(&change.path)),
+                ]);
+                let id = db.upsert(change.uri.clone(), change.kind, bytes, meta);
+                change.asset_id = Some(id);
+                change.version = db.get(id).expect("just upserted").version;
+                dependents.extend(db.transitive_dependents(id));
+            }
+            change_set.changes.push(change);
         }
 
         // Detect deleted files in deterministic URI order.
@@ -303,18 +284,7 @@ impl AssetWatcher {
                     let id = rec.id;
                     deleted_id = Some(id);
                     deleted_ver = rec.version;
-                    for dep_id in db_ref.transitive_dependents(id) {
-                        if let Some(dep_rec) = db_ref.get(dep_id) {
-                            pre_delete_invalidations.push(AssetEvent {
-                                id: dep_rec.id,
-                                uri: dep_rec.uri.clone(),
-                                kind: dep_rec.kind,
-                                version: dep_rec.version,
-                                content_hash: dep_rec.content_hash,
-                                is_transitive: true,
-                            });
-                        }
-                    }
+                    dependents.extend(db_ref.transitive_dependents(id));
                     let _ = db_ref.remove_by_uri(uri);
                 }
                 change_set.changes.push(WatchChange {
@@ -330,27 +300,34 @@ impl AssetWatcher {
             }
         }
 
-        if let Some(db_ref) = db.as_deref() {
-            let mut seen_ids: BTreeSet<AssetId> = BTreeSet::new();
-            for ev in pre_delete_invalidations {
-                if seen_ids.insert(ev.id) {
-                    change_set.transitive_invalidations.push(ev);
+        if let Some(db) = db {
+            let primary: BTreeSet<_> = change_set
+                .changes
+                .iter()
+                .filter_map(|c| c.asset_id)
+                .collect();
+            for &id in dependents.difference(&primary) {
+                if let Some(rec) = db.get(id) {
+                    change_set.transitive_invalidations.push(AssetEvent {
+                        id,
+                        uri: rec.uri.clone(),
+                        kind: rec.kind,
+                        version: rec.version,
+                        content_hash: rec.content_hash,
+                        is_transitive: true,
+                    });
                 }
             }
-            for root_id in changed_root_ids {
-                for dep_id in db_ref.transitive_dependents(root_id) {
-                    if seen_ids.insert(dep_id)
-                        && let Some(dep_rec) = db_ref.get(dep_id)
-                    {
-                        change_set.transitive_invalidations.push(AssetEvent {
-                            id: dep_rec.id,
-                            uri: dep_rec.uri.clone(),
-                            kind: dep_rec.kind,
-                            version: dep_rec.version,
-                            content_hash: dep_rec.content_hash,
-                            is_transitive: true,
-                        });
-                    }
+
+            // Only coalesce this poll's new events. Keep queued notifications from
+            // earlier polls, and prefer a direct edit or deletion over invalidation.
+            for (sub, start) in db.subscribers.iter_mut().zip(queue_starts) {
+                if sub.queue.len() > start {
+                    let mut seen = BTreeSet::new();
+                    let batch = sub.queue.split_off(start);
+                    sub.queue.extend(batch.into_iter().filter(|ev| {
+                        !ev.is_transitive || (!primary.contains(&ev.id) && seen.insert(ev.id))
+                    }));
                 }
             }
         }
