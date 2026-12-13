@@ -182,6 +182,48 @@ fn projection_matches_manufactured_field() {
 }
 
 #[test]
+fn sph_dam_break_is_bitwise_stable_across_worker_counts() {
+    let parallel = support::load_crate_config().unwrap();
+    assert_eq!(parallel.max_workers, 4);
+    let mut serial = parallel.clone();
+    serial.max_workers = 1;
+    // Uneven work distribution and several integrator substeps exercise chunk boundaries.
+    let mut a = SphSim::new_block(
+        0.94, 0.05, 0.0, 0.027, 0.0, 0.015, 0.001, 1000.0, 9.81, 4.5, true, &serial,
+    )
+    .unwrap();
+    let mut b = a.clone();
+    let initial_front = a.front_x();
+    let mut substeps = 0;
+    assert_eq!(a.pos.len(), 405);
+    for step in 1..=12 {
+        let count = a.step(0.0025, &serial).unwrap();
+        assert_eq!(count, b.step(0.0025, &parallel).unwrap());
+        substeps += count;
+        for (name, left, right) in [
+            ("positions", a.pos.as_flattened(), b.pos.as_flattened()),
+            ("velocities", a.vel.as_flattened(), b.vel.as_flattened()),
+            ("density", a.rho.as_slice(), b.rho.as_slice()),
+            ("pressure", a.pressure.as_slice(), b.pressure.as_slice()),
+        ] {
+            assert!(
+                left.iter()
+                    .map(|x| x.to_bits())
+                    .eq(right.iter().map(|x| x.to_bits())),
+                "{name} diverged at step {step}"
+            );
+        }
+    }
+    assert!(substeps > 12);
+    assert!(a.front_x() > initial_front, "dam front did not advance");
+    println!(
+        "sph worker parity workers=1,4 particles={} steps=12 substeps={substeps} front0={initial_front:.9} front1={:.9}",
+        a.pos.len(),
+        a.front_x()
+    );
+}
+
+#[test]
 fn sph_dam_break_and_mass_budget() {
     let config = support::load_crate_config().expect("load crate config");
     let fixtures = support::InMemoryFixtures::load_from_disk(&support::crate_dir(), &config)

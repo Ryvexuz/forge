@@ -513,6 +513,16 @@ fn verify_artifacts_on_disk(
             )));
         }
     }
+    // Validate the bytes we will publish, not just the rendered buffers in RAM.
+    for (rel, rendered) in scheduled_ppms {
+        let path = writer.run_dir().join(rel);
+        let saved = fs::read(&path).map_err(|e| FluidsError::io(path.display().to_string(), e))?;
+        if saved != *rendered {
+            return Err(FluidsError::incomplete_artifact(format!(
+                "stored frame differs from render: {rel}"
+            )));
+        }
+    }
     for rel in scheduled_f33g {
         let bytes = fs::read(writer.run_dir().join(rel))
             .map_err(|e| FluidsError::io(rel.clone(), e))?;
@@ -552,6 +562,43 @@ fn verify_artifacts_on_disk(
         )));
     }
     Ok(())
+}
+
+#[test]
+fn saved_smoke_frame_must_match_render_before_publish() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cfg = FluidsConfig::load_from_crate_dir(&root).unwrap();
+    let discovered = discover_broadsword_root(&root, cfg.max_root_search_levels).unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let run = format!("ppm_check_{}_{}", std::process::id(), stamp.as_nanos());
+    let mut writer = create_exclusive_run_dir(
+        &discovered.scratch_dir,
+        &cfg.artifact_subdir,
+        &run,
+        cfg.max_output_bytes,
+    )
+    .unwrap();
+    let mut frames = Vec::new();
+    let mut paths = Vec::new();
+    for label in ["sph", "flip", "smoke", "fire"] {
+        for n in 1..=2 {
+            let name = format!("ppm/{label}_{n:03}.ppm");
+            let mut data = b"P6\n2 1\n255\n".to_vec();
+            data.extend_from_slice(&[0, 0, 0, n * 80, 40, 80]);
+            writer.write_exclusive_file(&name, &data).unwrap();
+            paths.push(name.clone());
+            frames.push((name, data));
+        }
+    }
+    verify_artifacts_on_disk(&writer, &paths, &[], &[], &frames, &cfg).unwrap();
+    // The byte count, header, and every in-memory image are still valid.
+    let path = writer.run_dir().join("ppm/smoke_002.ppm");
+    fs::write(&path, b"P6\n2 1\n255\n\0\0\0\0\0\0").unwrap();
+    let err = verify_artifacts_on_disk(&writer, &paths, &[], &[], &frames, &cfg).unwrap_err();
+    assert!(err.to_string().contains("ppm/smoke_002.ppm"), "{err}");
+    assert!(!writer.run_dir().join("manifest.toml").exists());
 }
 
 fn verify_ppm_sequence(ppms: &[(String, Vec<u8>)], prefix: &str) -> Result<(), FluidsError> {
