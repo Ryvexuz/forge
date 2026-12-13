@@ -2135,6 +2135,23 @@ impl EdaStudioState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeamCase {
+    Cantilever,
+    SimplySupported,
+    CombinedCantilever,
+}
+
+impl BeamCase {
+    pub(crate) fn force_n(self, load_kn: f32) -> [f64; 3] {
+        let p = -f64::from(load_kn) * 1000.0;
+        match self {
+            Self::Cantilever | Self::SimplySupported => [0.0, p, 0.0],
+            Self::CombinedCantilever => [0.25 * p, 0.5 * p, 0.0],
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SimStudioState {
     pub preset_idx: usize,
@@ -2143,8 +2160,8 @@ pub struct SimStudioState {
     pub length_m: f32,
     pub max_deflection_mm: f32,
     pub max_stress_mpa: f32,
-    pub safety_factor: f32,
-    pub natural_freq_hz: f32,
+    pub safety_factor: Option<f64>,
+    pub natural_freq_hz: Option<f64>,
     pub solver_label: String,
     pub profile_y: [f32; 16],
     pub solve_count: u64,
@@ -2159,8 +2176,8 @@ impl Default for SimStudioState {
             length_m: 2.0,
             max_deflection_mm: 0.0,
             max_stress_mpa: 0.0,
-            safety_factor: 1.0,
-            natural_freq_hz: 0.0,
+            safety_factor: None,
+            natural_freq_hz: None,
             solver_label: "1D BEAM ANALYTIC".to_string(),
             profile_y: [0.0; 16],
             solve_count: 0,
@@ -2171,11 +2188,19 @@ impl Default for SimStudioState {
 }
 
 impl SimStudioState {
-    pub fn preset_name(&self) -> &'static str {
+    pub(crate) fn load_case(&self) -> BeamCase {
         match self.preset_idx % 3 {
-            0 => "CANTILEVER_BEAM",
-            1 => "SIMPLY_SUPPORTED",
-            _ => "WARREN_TRUSS",
+            0 => BeamCase::Cantilever,
+            1 => BeamCase::SimplySupported,
+            _ => BeamCase::CombinedCantilever,
+        }
+    }
+
+    pub fn preset_name(&self) -> &'static str {
+        match self.load_case() {
+            BeamCase::Cantilever => "CANTILEVER_BEAM",
+            BeamCase::SimplySupported => "SIMPLY_SUPPORTED",
+            BeamCase::CombinedCantilever => "COMBINED_CANTILEVER",
         }
     }
 
@@ -2200,7 +2225,9 @@ impl SimStudioState {
 
     /// Evaluates the simplified 1D Euler-Bernoulli analytic beam estimator (not a full 3D `fem` mesh solve).
     pub fn solve_fem(&mut self) {
-        let p_n = f64::from(self.load_kn) * 1000.0;
+        let case = self.load_case();
+        let [fx, fy, _] = case.force_n(self.load_kn);
+        let p_n = fy.abs();
         let e_pa = f64::from(self.stiffness_gpa) * 1.0e9;
         let l = f64::from(self.length_m);
         // 100mm x 140mm rectangular steel/alloy section inertia I = b*h^3 / 12
@@ -2210,73 +2237,39 @@ impl SimStudioState {
         let section_z = inertia / (h * 0.5);
         let mass_per_len = 7850.0 * b * h;
 
-        let (k_def, k_mom, freq_coeff, label) = match self.preset_idx % 3 {
-            0 => (
-                1.0 / 3.0,
-                1.0,
-                1.8751_f64.powi(2) / (f64::from(TAU) * l * l),
-                "1D BEAM ANALYTIC",
-            ),
-            1 => (
-                1.0 / 48.0,
-                0.25,
-                std::f64::consts::PI.powi(2) / (f64::from(TAU) * l * l),
-                "1D BEAM ANALYTIC",
-            ),
-            _ => (
-                1.0 / 16.0,
-                0.35,
-                (1.4 * std::f64::consts::PI).powi(2) / (f64::from(TAU) * l * l),
-                "1D EQUIV ESTIMATE",
-            ),
+        let (k_def, k_mom, beta) = match case {
+            BeamCase::Cantilever => (1.0 / 3.0, 1.0, Some(1.875104)),
+            BeamCase::SimplySupported => (1.0 / 48.0, 0.25, Some(std::f64::consts::PI)),
+            BeamCase::CombinedCantilever => (1.0 / 3.0, 1.0, None),
         };
 
         let delta_m = k_def * p_n * l * l * l / (e_pa * inertia);
         let max_moment = k_mom * p_n * l;
-        let stress_pa = max_moment / section_z;
-        let nat_freq_hz = freq_coeff * (e_pa * inertia / mass_per_len).sqrt();
-
+        let stress_pa = max_moment / section_z + fx.abs() / (b * h);
         self.max_deflection_mm = (delta_m * 1000.0) as f32;
         self.max_stress_mpa = (stress_pa / 1.0e6) as f32;
-        self.safety_factor = (250.0 / self.max_stress_mpa.max(0.1)).clamp(0.1, 99.9);
-        self.natural_freq_hz = nat_freq_hz as f32;
-        self.solver_label = label.to_string();
+        self.safety_factor = (stress_pa > 0.0).then(|| 250e6 / stress_pa);
+        self.natural_freq_hz = beta.map(|v| {
+            v.powi(2) * (e_pa * inertia / mass_per_len).sqrt() / (std::f64::consts::TAU * l * l)
+        });
+        self.solver_label = "1D BEAM ANALYTIC".into();
 
-        for i in 0..16 {
+        for (i, y) in self.profile_y.iter_mut().enumerate() {
             let u = i as f32 / 15.0;
-            let shape = match self.preset_idx % 3 {
-                0 => 0.5 * u * u * (3.0 - u),
-                1 => (std::f32::consts::PI * u).sin(),
-                _ => {
-                    let tri = 1.0 - (2.0 * u - 1.0).abs();
-                    0.85 * tri + 0.15 * (std::f32::consts::PI * u).sin()
-                }
+            *y = if p_n == 0.0 {
+                0.0
+            } else if case == BeamCase::SimplySupported {
+                let x = u.min(1.0 - u);
+                x * (3.0 - 4.0 * x * x)
+            } else {
+                0.5 * u * u * (3.0 - u)
             };
-            self.profile_y[i] = shape;
         }
         self.solve_count += 1;
     }
 
-    pub fn publish_fem_to_live_doc(&mut self, doc: &mut LiveDocument) -> String {
-        self.solve_fem();
-        let payload = format!(
-            "{{\"preset\":\"{}\",\"solver\":\"{}\",\"load_kn\":{:.2},\"E_gpa\":{:.1},\"deflection_mm\":{:.4},\"stress_mpa\":{:.2},\"sf\":{:.2},\"natural_freq_hz\":{:.2}}}",
-            self.preset_name(),
-            self.solver_label,
-            self.load_kn,
-            self.stiffness_gpa,
-            self.max_deflection_mm,
-            self.max_stress_mpa,
-            self.safety_factor,
-            self.natural_freq_hz,
-        );
-        let uri = "sim://fem/beam_solution.json".to_string();
-        let mut meta = BTreeMap::new();
-        meta.insert("format".into(), "fem_json".into());
-        meta.insert("preset".into(), self.preset_name().to_string());
-        meta.insert("solver".into(), self.solver_label.clone());
-        doc.db.upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
-        uri
+    pub fn publish_fem_to_live_doc(&mut self, doc: &mut LiveDocument) -> Result<String, String> {
+        crate::capability_pipeline::execute_real_fem_solve(self, doc).map(|r| r.asset_uri)
     }
 
     /// Updates SimStudioState from an authoritative `fem` 3D elasticity / beam solution.
@@ -2284,8 +2277,8 @@ impl SimStudioState {
         &mut self,
         max_deflection_mm: f32,
         max_stress_mpa: f32,
-        safety_factor: f32,
-        natural_freq_hz: f32,
+        safety_factor: Option<f64>,
+        natural_freq_hz: Option<f64>,
         profile_y: [f32; 16],
         solver_label: impl Into<String>,
     ) {

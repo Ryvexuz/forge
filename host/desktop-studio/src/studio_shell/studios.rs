@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use asset_db::AssetKind;
-use live_link::{FemAnalysisPayload, MaterialSpec};
+use live_link::MaterialSpec;
 
 use super::shell::{StudioMode, StudioWorkspace};
 
@@ -217,44 +217,17 @@ pub fn execute_studio_preset(
             )
         }
         StudioId::SimAnalysis => {
-            let _ = ws
-                .interactive
-                .sim
-                .publish_fem_to_live_doc(&mut ws.context.doc);
-            let sim_len = f64::from(ws.interactive.sim.length_m);
-            let _ = ws
-                .context
-                .doc
-                .publish_cad_part(
-                    "sim_cantilever",
-                    [sim_len, 0.14, 0.10],
-                    MaterialSpec::structural_steel(),
-                    16,
-                    30,
-                )
-                .map_err(|e| e.to_string())?;
-            let after = ws
-                .context
-                .doc
-                .attach_fem_result(
-                    "sim_cantilever",
-                    FemAnalysisPayload {
-                        max_von_mises_pa: f64::from(ws.interactive.sim.max_stress_mpa) * 1.0e6,
-                        safety_factor: f64::from(ws.interactive.sim.safety_factor),
-                        max_displacement_m: f64::from(ws.interactive.sim.max_deflection_mm) * 1.0e-3,
-                        natural_freq_hz: f64::from(ws.interactive.sim.natural_freq_hz).max(1.0),
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            let fem_out = after.fem.as_ref().expect("attached fem");
+            // This preset is a preview. Keep it separate from the published study.
+            let mut preview = ws.interactive.sim.clone();
+            preview.solve_fem();
+            let sf = preview.safety_factor.map_or_else(|| "null".into(), |v| v.to_string());
+            let hz = preview.natural_freq_hz.map_or_else(|| "null".into(), |v| v.to_string());
             (
                 "sim://benchmarks/suite_report".to_string(),
                 AssetKind::Generic,
                 format!(
-                    "model=1d_euler_bernoulli_analytic;full_3d_fem=not_run;cfd=not_run;preset={};sf={:.2};freq_hz={:.2}",
-                    ws.interactive.sim.preset_name(),
-                    fem_out.safety_factor,
-                    fem_out.natural_freq_hz
+                    "model=1d_euler_bernoulli_analytic;full_3d_fem=not_run;cfd=not_run;preset={};load_kn={};E_gpa={};length_m={};sf={sf};freq_hz={hz}",
+                    preview.preset_name(), preview.load_kn, preview.stiffness_gpa, preview.length_m
                 )
                 .into_bytes(),
             )
@@ -418,7 +391,7 @@ pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Re
             let uri = ws
                 .interactive
                 .sim
-                .publish_fem_to_live_doc(&mut ws.context.doc);
+                .publish_fem_to_live_doc(&mut ws.context.doc)?;
             ws.context.selected_uri = Some(uri.clone());
             Ok(uri)
         }

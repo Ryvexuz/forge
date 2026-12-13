@@ -85,20 +85,18 @@ pub fn execute_real_cad_solid(
 pub(crate) fn execute_real_cad_solid_for_part(
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
-    part_id_override: Option<&str>,
+    explicit_part: Option<(&str, [f64; 3])>,
     material: MaterialSpec,
 ) -> Result<CadPipelineResult, String> {
-    let part_id = part_id_override
-        .unwrap_or_else(|| cad.solid_name())
-        .to_string();
-    let dims_m = [
-        f64::from(cad.dims_m[0]),
-        f64::from(cad.dims_m[1]),
-        f64::from(cad.dims_m[2]),
-    ];
-    let dims_mm = SpatialFrame::rigid_body()
-        .convert_dimensions(SpatialFrame::cad_brep(), dims_m)
-        .map_err(|e| e.to_string())?;
+    let (part_id, dims_mm) = match explicit_part {
+        Some((id, dims_mm)) => (id.to_string(), dims_mm),
+        None => {
+            let dims_mm = SpatialFrame::rigid_body()
+                .convert_dimensions(SpatialFrame::cad_brep(), cad.dims_m.map(f64::from))
+                .map_err(|e| e.to_string())?;
+            (cad.solid_name().to_string(), dims_mm)
+        }
+    };
     let fillet_r_mm = LengthUnit::Millimeters.from_meters(f64::from(cad.fillet_r_m));
     let cfg = default_brep_config()?;
 

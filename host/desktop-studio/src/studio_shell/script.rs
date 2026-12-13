@@ -216,9 +216,9 @@ pub fn exec_script(ws: &mut StudioWorkspace, script: &str) -> Result<ScriptOutpu
                         tokens[1],
                         FemAnalysisPayload {
                             max_von_mises_pa: vm,
-                            safety_factor: sf,
+                            safety_factor: Some(sf),
                             max_displacement_m: disp,
-                            natural_freq_hz: hz,
+                            natural_freq_hz: Some(hz),
                         },
                     )
                     .map_err(|e| err(line_no, e.to_string()))?;
@@ -340,7 +340,7 @@ fn eval_query(
                 .fem
                 .as_ref()
                 .ok_or_else(|| err(line_no, format!("part '{}' has no FEM result", args[1])))?;
-            format!("{:.4}", fem.safety_factor)
+            fem.safety_factor.map_or_else(|| "null".into(), |sf| format!("{sf:.4}"))
         }
         other => return Err(err(line_no, format!("unknown query '{other}'"))),
     };

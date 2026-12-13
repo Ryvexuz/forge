@@ -216,19 +216,24 @@ impl CapabilityPipeline {
             solid_kind_idx: 0,
             ..CadStudioState::default()
         };
-        let dims_m = SpatialFrame::cad_brep()
-            .convert_dimensions(SpatialFrame::rigid_body(), spec.dims_mm)
-            .map_err(|e| e.to_string())?;
+        if doc.get_part(&spec.part_id).is_some_and(|p| p.simulation_owned) {
+            return Err("cannot replace a simulation-owned part with CAD".into());
+        }
+        if !spec.tip_load_kn.is_finite() {
+            return Err("tip load must be finite".into());
+        }
+        if spec.part_id.trim().is_empty() || spec.part_id.contains(['/', '\\', ':']) {
+            return Err("expected a local CAD part name".into());
+        }
         let dims_fem_m = SpatialFrame::cad_brep()
             .convert_dimensions(SpatialFrame::fem_meters_yup(), spec.dims_mm)
             .map_err(|e| e.to_string())?;
-        cad_state.dims_m = [dims_m[0] as f32, dims_m[1] as f32, dims_m[2] as f32];
         cad_state.fillet_r_m = 0.0;
 
         let cad_res = providers::studio_workflows::execute_real_cad_solid_for_part(
             &mut cad_state,
             doc,
-            Some(&spec.part_id),
+            Some((&spec.part_id, spec.dims_mm)),
             spec.material.clone(),
         )?;
         let mut sim_state = SimStudioState {
@@ -253,10 +258,9 @@ impl CapabilityPipeline {
             cad_res.step_text.as_bytes(),
         )
         .map_err(|e| e.to_string())?;
-        if let Some(fem_rec) = doc.db.get_by_uri(&fem_res.asset_uri) {
-            std::fs::write(out_dir.join("fem_solution.json"), fem_rec.payload.as_slice())
-                .map_err(|e| e.to_string())?;
-        }
+        let fem_rec = doc.db.get_by_uri(&fem_res.asset_uri).ok_or("missing FEM export")?;
+        std::fs::write(out_dir.join("fem_solution.json"), fem_rec.payload.as_slice())
+            .map_err(|e| e.to_string())?;
 
         Ok(CadFemExportReport {
             part_id: cad_res.part_id,
@@ -264,7 +268,7 @@ impl CapabilityPipeline {
             mass_kg: cad_res.mass_kg,
             step_bytes: cad_res.step_text.len(),
             max_deflection_m: fem_res.max_deflection_m,
-            beam_tip_deflection_m: fem_res.beam_tip_deflection_m,
+            beam_tip_deflection_m: fem_res.beam_tip_deflection_m.ok_or("missing cantilever reference")?,
             tet_max_deflection_m: fem_res.tet_max_deflection_m,
             max_von_mises_pa: fem_res.max_von_mises_pa,
             fem_uri: fem_res.asset_uri,

@@ -1324,13 +1324,15 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         fb.fill_rect(px - 3, py - 2, 8, 5, rgb(242, 248, 255));
     }
 
+    let sf = sim.safety_factor.map_or_else(|| "N/A".into(), |v| format!("{v:.2}"));
+    let hz = sim.natural_freq_hz.map_or_else(|| "N/A".into(), |v| format!("{v:.2}Hz"));
     fb.draw_text(
         32,
         312,
         1,
         &format!(
-            "D:{:.2}mm | S:{:.1}MPa | SF:{:.2} | {:.0}Hz",
-            sim.max_deflection_mm, sim.max_stress_mpa, sim.safety_factor, sim.natural_freq_hz
+            "Y:{:.2}mm S:{:.1}MPa SF:{sf} Beam:{hz}",
+            sim.max_deflection_mm, sim.max_stress_mpa
         ),
         rgb(168, 226, 198),
     );

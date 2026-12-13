@@ -16,9 +16,9 @@ fn cad_to_fem_to_game_preserves_physical_properties_exactly() {
             "bracket_01",
             FemAnalysisPayload {
                 max_von_mises_pa: 64.0e6,
-                safety_factor: 276.0e6 / 64.0e6,
+                safety_factor: Some(276.0e6 / 64.0e6),
                 max_displacement_m: 1.2e-4,
-                natural_freq_hz: 185.5,
+                natural_freq_hz: Some(185.5),
             },
         )
         .expect("attach fem result");
@@ -33,6 +33,42 @@ fn cad_to_fem_to_game_preserves_physical_properties_exactly() {
     assert!((body.restitution_coeff - 0.30).abs() < 1e-12);
     assert!((body.fem_safety_factor.unwrap() - (276.0 / 64.0)).abs() < 1e-9);
     assert_eq!(body.mesh_triangles, 480);
+}
+
+#[test]
+fn invalid_stress_ratios_and_modes_cannot_replace_a_zero_load_result() {
+    let mut doc = LiveDocument::new();
+    doc.publish_cad_part("zero", [1.0, 0.1, 0.1], MaterialSpec::structural_steel(), 8, 12)
+        .unwrap();
+    let zero = FemAnalysisPayload {
+        max_von_mises_pa: 0.0,
+        safety_factor: None,
+        max_displacement_m: 0.0,
+        natural_freq_hz: None,
+    };
+    let original = doc.attach_fem_result("zero", zero.clone()).unwrap();
+    let asset = doc.db.get_by_uri("live://fem/zero").unwrap().clone();
+    assert_eq!(asset.metadata["safety_factor"], "null");
+    assert_eq!(doc.spawn_game_body("zero").unwrap().fem_safety_factor, None);
+    for (stress, sf, hz) in [
+        (-1.0, None, None),
+        (0.0, Some(99.9), None),
+        (1.0, None, None),
+        (1.0, Some(f64::INFINITY), None),
+        (1.0, Some(-1.0), None),
+        (1.0, Some(2.0), Some(0.0)),
+        (1.0, Some(2.0), Some(f64::NAN)),
+    ] {
+        let invalid = FemAnalysisPayload {
+            max_von_mises_pa: stress,
+            safety_factor: sf,
+            natural_freq_hz: hz,
+            ..zero
+        };
+        assert!(matches!(doc.attach_fem_result("zero", invalid), Err(LiveLinkError::InvalidPhysics(_))));
+        assert_eq!(doc.get_part("zero"), Some(&original));
+        assert_eq!(doc.db.get_by_uri("live://fem/zero"), Some(&asset));
+    }
 }
 
 #[test]

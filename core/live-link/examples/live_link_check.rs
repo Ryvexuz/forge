@@ -10,9 +10,9 @@ fn main() {
             "chassis_rib",
             FemAnalysisPayload {
                 max_von_mises_pa: 55.2e6,
-                safety_factor: 5.0,
+                safety_factor: Some(5.0),
                 max_displacement_m: 8.5e-5,
-                natural_freq_hz: 240.0,
+                natural_freq_hz: Some(240.0),
             },
         )
         .expect("fem");

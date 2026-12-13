@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::studio_shell::SimStudioState;
+use crate::studio_shell::interactive::BeamCase;
 use agent_api::{
     AgentError, CapabilityContract, CapabilityOutcome, CapabilityProvider, ContractParameter,
     OutputFieldSpec, OutputShapeSpec, ProviderRegistry, ValidatedParams,
@@ -12,8 +14,8 @@ use fem::{
     Vec3 as FemVec3, cantilever_fundamental_omega1, solve_cantilever_beam, solve_tet3d_elasticity,
     solve_tet3d_nonlinear_nedo,
 };
-use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec, SpatialFrame};
-use crate::studio_shell::SimStudioState;
+use foundation::json::{JsonValue as Json, to_json_canonical};
+use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec};
 
 use super::contract_from_registry;
 
@@ -40,35 +42,42 @@ pub fn default_fem_config() -> FemConfig {
 #[derive(Debug, Clone)]
 pub struct FemPipelineResult {
     pub asset_uri: String,
+    /// Maximum absolute vertical nodal displacement in the solid mesh.
     pub max_deflection_m: f64,
-    pub beam_tip_deflection_m: f64,
     pub tet_max_deflection_m: f64,
     pub max_von_mises_pa: f64,
-    pub safety_factor: f64,
-    pub natural_freq_hz: f64,
+    pub safety_factor: Option<f64>,
+    /// Separate Euler-Bernoulli references. No 3D modal solve is performed.
+    pub beam_model: Option<&'static str>,
+    pub beam_tip_deflection_m: Option<f64>,
+    pub beam_midspan_deflection_m: Option<f64>,
+    pub natural_freq_hz: Option<f64>,
     pub tet_count: usize,
     pub dof_count: usize,
 }
 
-/// Runs a real 3D tetrahedral linear elasticity solve + Euler-Bernoulli CSR beam + modal solve
-/// via `domains/sim/fem`, updates `SimStudioState`, and publishes `FemAnalysisPayload` to `LiveDocument`.
+const SOLVER: &str = "3D TET PREVIEW";
+const STUDIO_PART: &str = "sim_cantilever";
+
+fn preset_spec(sim: &SimStudioState) -> ([f64; 3], MaterialSpec) {
+    let mut mat = MaterialSpec::structural_steel();
+    mat.youngs_modulus_pa = f64::from(sim.stiffness_gpa) * 1.0e9;
+    if mat.youngs_modulus_pa != 200e9 {
+        mat.name = "Studio modified steel".into();
+    }
+    ([f64::from(sim.length_m), 0.14, 0.10], mat)
+}
+
 pub fn execute_real_fem_solve(
     sim: &mut SimStudioState,
     doc: &mut LiveDocument,
 ) -> Result<FemPipelineResult, String> {
-    let mut mat = MaterialSpec::structural_steel();
-    mat.youngs_modulus_pa = f64::from(sim.stiffness_gpa) * 1.0e9;
-    execute_real_fem_solve_with_spec(
-        sim,
-        doc,
-        "sim_cantilever",
-        [f64::from(sim.length_m), 0.14_f64, 0.10_f64],
-        &mat,
-    )
+    let (dims, material) = preset_spec(sim);
+    publish_study(sim, doc, STUDIO_PART, dims, &material, true)
 }
 
-/// Runs 3D tetrahedral + Euler-Bernoulli FEM using explicit `[length_m, height_m, width_m]`
-/// in `SpatialFrame::fem_meters_yup()` (`Y-up` bending) and explicit material properties.
+/// Analyze a rectangular part given its exact Y-up dimensions in metres.
+/// An existing CAD part must match the requested geometry and material.
 pub fn execute_real_fem_solve_with_spec(
     sim: &mut SimStudioState,
     doc: &mut LiveDocument,
@@ -76,204 +85,338 @@ pub fn execute_real_fem_solve_with_spec(
     dims_fem_m: [f64; 3],
     material: &MaterialSpec,
 ) -> Result<FemPipelineResult, String> {
-    let cfg = default_fem_config();
-    let force_n = f64::from(sim.load_kn) * 1000.0;
-    let e_pa = material.youngs_modulus_pa;
-    let l_m = dims_fem_m[0];
-    let h_m = dims_fem_m[1];
-    let b_m = dims_fem_m[2];
-    if ![l_m, h_m, b_m, e_pa]
-        .into_iter()
-        .all(|v| v.is_finite() && v > 0.0)
-    {
-        return Err(
-            "FEM geometry dimensions and Young's modulus must be positive finite values".into(),
-        );
-    }
-    let nu = material.poisson_ratio;
-    let rho = material.density_kg_m3;
-    let yield_pa = material.yield_strength_pa;
-    let inertia_z = (b_m * h_m * h_m * h_m) / 12.0;
+    publish_study(sim, doc, part_id, dims_fem_m, material, false)
+}
 
-    let nx = 8usize;
-    let ny = 2usize;
-    let nz = 2usize;
+struct Study {
+    result: FemPipelineResult,
+    profile_y: [f32; 16],
+    force_n: [f64; 3],
+    load_location: &'static str,
+}
+
+fn compute_study(
+    sim: &SimStudioState,
+    [l_m, h_m, b_m]: [f64; 3],
+    material: &MaterialSpec,
+) -> Result<Study, String> {
+    if sim.preset_idx >= 3 {
+        return Err("unknown FEM load case".into());
+    }
+    material.validate().map_err(|e| e.to_string())?;
+    if !sim.load_kn.is_finite() || ![l_m, h_m, b_m].iter().all(|v| v.is_finite() && *v > 0.0) {
+        return Err("FEM requires a finite load and positive finite dimensions".into());
+    }
+    let cfg = default_fem_config();
+    let case = sim.load_case();
+    let force_n = case.force_n(sim.load_kn);
+    let e_pa = material.youngs_modulus_pa;
+    let nu = material.poisson_ratio;
+    let (nx, ny, nz) = (8, 2, 2);
     let mesh = TetMesh::structured_box(l_m, h_m, b_m, nx, ny, nz);
     let idx = |i: usize, j: usize, k: usize| (k * (ny + 1) + j) * (nx + 1) + i;
-
-    let mut dirichlet: Vec<(usize, f64)> = Vec::new();
-    let mut forces: Vec<(usize, FemVec3)> = Vec::new();
-    match sim.preset_idx % 3 {
-        0 => {
+    let mut dirichlet = Vec::new();
+    let mut loaded = Vec::new();
+    let load_location = match case {
+        BeamCase::SimplySupported => {
             for k in 0..=nz {
-                for j in 0..=ny {
-                    let nid = idx(0, j, k);
-                    dirichlet.push((nid * 3, 0.0));
-                    dirichlet.push((nid * 3 + 1, 0.0));
-                    dirichlet.push((nid * 3 + 2, 0.0));
-                }
+                let left = idx(0, 0, k) * 3;
+                dirichlet.extend([(left, 0.0), (left + 1, 0.0), (left + 2, 0.0)]);
+                dirichlet.push((idx(nx, 0, k) * 3 + 1, 0.0));
+                loaded.push(idx(nx / 2, ny, k));
             }
-            let tip_nodes = (ny + 1) * (nz + 1);
-            let f_per = -force_n / (tip_nodes as f64);
-            for k in 0..=nz {
-                for j in 0..=ny {
-                    let nid = idx(nx, j, k);
-                    forces.push((nid, FemVec3::new(0.0, f_per, 0.0)));
-                }
-            }
+            "top_midspan_line"
         }
-        1 => {
-            for k in 0..=nz {
-                let n0 = idx(0, 0, k);
-                dirichlet.push((n0 * 3, 0.0));
-                dirichlet.push((n0 * 3 + 1, 0.0));
-                dirichlet.push((n0 * 3 + 2, 0.0));
-                let n1 = idx(nx, 0, k);
-                dirichlet.push((n1 * 3 + 1, 0.0));
-            }
-            let mid_i = nx / 2;
-            let f_per = -force_n / ((nz + 1) as f64);
-            for k in 0..=nz {
-                forces.push((idx(mid_i, ny, k), FemVec3::new(0.0, f_per, 0.0)));
-            }
-        }
-        _ => {
+        BeamCase::Cantilever | BeamCase::CombinedCantilever => {
             for k in 0..=nz {
                 for j in 0..=ny {
-                    let nid = idx(0, j, k);
-                    dirichlet.push((nid * 3, 0.0));
-                    dirichlet.push((nid * 3 + 1, 0.0));
-                    dirichlet.push((nid * 3 + 2, 0.0));
+                    let left = idx(0, j, k) * 3;
+                    dirichlet.extend([(left, 0.0), (left + 1, 0.0), (left + 2, 0.0)]);
+                    loaded.push(idx(nx, j, k));
                 }
             }
-            let tip_nodes = (ny + 1) * (nz + 1);
-            let f_per = -force_n / (tip_nodes as f64);
-            for k in 0..=nz {
-                for j in 0..=ny {
-                    let nid = idx(nx, j, k);
-                    forces.push((nid, FemVec3::new(f_per * 0.25, f_per * 0.5, 0.0)));
-                }
-            }
+            "tip_face"
         }
-    }
-
+    };
+    let [fx, fy, fz] = force_n.map(|v| v / loaded.len() as f64);
+    let forces: Vec<_> = loaded
+        .into_iter()
+        .map(|n| (n, FemVec3::new(fx, fy, fz)))
+        .collect();
     let u3d = solve_tet3d_elasticity(&mesh, e_pa, nu, &dirichlet, &forces, &cfg)
         .map_err(|e| format!("fem solve_tet3d_elasticity failed: {e}"))?;
-    let max_deflection_3d_m = (0..mesh.nodes.len())
-        .map(|n| u3d[n * 3 + 1].abs())
+    if !u3d.iter().all(|v| v.is_finite()) {
+        return Err("non-finite FEM displacement".into());
+    }
+    let max_deflection_3d_m = u3d
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|u| u[1].abs())
         .fold(0.0_f64, f64::max);
-
-    let max_von_mises_pa = compute_max_tet_von_mises(&mesh, &u3d, e_pa, nu);
-
-    let beam_u = solve_cantilever_beam(l_m, e_pa, inertia_z, -force_n, 16, &cfg)
-        .map_err(|e| format!("fem solve_cantilever_beam failed: {e}"))?;
-    let beam_tip_def_m = beam_u[2 * 16].abs();
-    let omega1 = cantilever_fundamental_omega1(l_m, e_pa, inertia_z, rho * b_m * h_m, 16)
-        .map_err(|e| format!("fem cantilever_fundamental_omega1 failed: {e}"))?;
-    let natural_freq_hz = (omega1 / (2.0 * std::f64::consts::PI)).max(1.0);
-
-    let effective_def_m = if sim.preset_idx.is_multiple_of(3) {
-        max_deflection_3d_m.max(beam_tip_def_m)
-    } else {
-        max_deflection_3d_m
+    let max_von_mises_pa = compute_max_tet_von_mises(&mesh, &u3d, e_pa, nu)?;
+    let safety_factor =
+        (max_von_mises_pa > 0.0).then(|| material.yield_strength_pa / max_von_mises_pa);
+    let inertia_z = b_m * h_m.powi(3) / 12.0;
+    let mass_per_m = material.density_kg_m3 * b_m * h_m;
+    const BEAM_ELEMENTS: usize = 16;
+    let (beam_model, tip, midspan, hz) = match case {
+        BeamCase::Cantilever => {
+            let u = solve_cantilever_beam(l_m, e_pa, inertia_z, force_n[1], BEAM_ELEMENTS, &cfg)
+                .map_err(|e| format!("cantilever static reference failed: {e}"))?;
+            let omega =
+                cantilever_fundamental_omega1(l_m, e_pa, inertia_z, mass_per_m, BEAM_ELEMENTS)
+                    .map_err(|e| format!("cantilever modal reference failed: {e}"))?;
+            (
+                Some("cantilever_euler_bernoulli_fem"),
+                Some(u[2 * BEAM_ELEMENTS].abs()),
+                None,
+                Some(omega / std::f64::consts::TAU),
+            )
+        }
+        BeamCase::SimplySupported => {
+            let ei = e_pa * inertia_z;
+            let delta = force_n[1].abs() * l_m.powi(3) / (48.0 * ei);
+            let hz = std::f64::consts::PI * (ei / mass_per_m).sqrt() / (2.0 * l_m.powi(2));
+            (
+                Some("simply_supported_analytical"),
+                None,
+                Some(delta),
+                Some(hz),
+            )
+        }
+        BeamCase::CombinedCantilever => (None, None, None, None),
     };
 
     let mut profile_y = [0.0_f32; 16];
-    let norm = max_deflection_3d_m.max(1e-12);
-    for (p_idx, slot) in profile_y.iter_mut().enumerate() {
-        let i = (p_idx * nx) / 15;
-        let nid = idx(i, ny / 2, nz / 2);
-        *slot = (u3d[nid * 3 + 1].abs() / norm).clamp(0.0, 1.0) as f32;
+    if max_deflection_3d_m > 0.0 {
+        for (p_idx, slot) in profile_y.iter_mut().enumerate() {
+            let x = p_idx as f64 * nx as f64 / 15.0;
+            let i = x.floor() as usize;
+            let y = |i| u3d[idx(i, ny / 2, nz / 2) * 3 + 1];
+            let sample = y(i) + x.fract() * (y((i + 1).min(nx)) - y(i));
+            *slot = (sample.abs() / max_deflection_3d_m) as f32;
+        }
     }
-
-    let stress_mpa = (max_von_mises_pa / 1.0e6).max(0.01);
-    let safety_factor = (yield_pa / max_von_mises_pa.max(1.0)).clamp(0.05, 99.9);
-    sim.apply_real_fem_solution(
-        (effective_def_m * 1000.0) as f32,
-        stress_mpa as f32,
-        safety_factor as f32,
-        natural_freq_hz as f32,
+    Ok(Study {
+        result: FemPipelineResult {
+            asset_uri: String::new(),
+            max_deflection_m: max_deflection_3d_m,
+            tet_max_deflection_m: max_deflection_3d_m,
+            max_von_mises_pa,
+            safety_factor,
+            beam_model,
+            beam_tip_deflection_m: tip,
+            beam_midspan_deflection_m: midspan,
+            natural_freq_hz: hz,
+            tet_count: mesh.tets.len(),
+            dof_count: mesh.nodes.len() * 3,
+        },
         profile_y,
-        "FEM 3D TET + CSR",
-    );
-
-    if doc.get_part(part_id).is_none() {
-        let _ = doc
-            .publish_cad_part_in_frame(
-                part_id,
-                [l_m, h_m, b_m],
-                SpatialFrame::fem_meters_yup(),
-                material.clone(),
-                mesh.nodes.len(),
-                mesh.tets.len() * 4,
-            )
-            .map_err(|e| e.to_string())?;
-    }
-    let _ = doc
-        .attach_fem_result(
-            part_id,
-            FemAnalysisPayload {
-                max_von_mises_pa,
-                safety_factor,
-                max_displacement_m: effective_def_m,
-                natural_freq_hz,
-            },
-        )
-        .map_err(|e| e.to_string())?;
-
-    let payload = format!(
-        "{{\"part_id\":\"{}\",\"preset\":\"{}\",\"solver\":\"FEM 3D TET + CSR\",\"dims_m\":[{:.6},{:.6},{:.6}],\"tets\":{},\"dofs\":{},\"load_kn\":{:.4},\"E_gpa\":{:.3},\"nu\":{:.4},\"rho\":{:.1},\"yield_mpa\":{:.2},\"deflection_mm\":{:.6},\"beam_tip_deflection_mm\":{:.6},\"tet_max_deflection_mm\":{:.6},\"stress_mpa\":{:.4},\"sf\":{:.4},\"natural_freq_hz\":{:.3}}}",
-        part_id,
-        sim.preset_name(),
-        l_m,
-        h_m,
-        b_m,
-        mesh.tets.len(),
-        mesh.nodes.len() * 3,
-        sim.load_kn,
-        e_pa / 1.0e9,
-        nu,
-        rho,
-        yield_pa / 1.0e6,
-        sim.max_deflection_mm,
-        beam_tip_def_m * 1000.0,
-        max_deflection_3d_m * 1000.0,
-        sim.max_stress_mpa,
-        sim.safety_factor,
-        sim.natural_freq_hz,
-    );
-    let uri = if part_id == "sim_cantilever" {
-        "sim://fem/beam_solution.json".to_string()
-    } else {
-        format!("sim://fem/{part_id}_solution.json")
-    };
-    let mut meta = BTreeMap::new();
-    meta.insert("format".into(), "fem_json".into());
-    meta.insert("part_id".into(), part_id.to_string());
-    meta.insert("engine".into(), "fem::solve_tet3d_elasticity".into());
-    meta.insert("preset".into(), sim.preset_name().to_string());
-    meta.insert("solver".into(), sim.solver_label.clone());
-    let fem_json_id = doc
-        .db
-        .upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
-    if let Some(cad_rec) = doc.get_part(part_id) {
-        let _ = doc.db.add_dependency(fem_json_id, cad_rec.asset_id);
-    }
-
-    Ok(FemPipelineResult {
-        asset_uri: uri,
-        max_deflection_m: effective_def_m,
-        beam_tip_deflection_m: beam_tip_def_m,
-        tet_max_deflection_m: max_deflection_3d_m,
-        max_von_mises_pa,
-        safety_factor,
-        natural_freq_hz,
-        tet_count: mesh.tets.len(),
-        dof_count: mesh.nodes.len() * 3,
+        force_n,
+        load_location,
     })
 }
 
-fn compute_max_tet_von_mises(mesh: &TetMesh, u: &[f64], youngs: f64, poisson: f64) -> f64 {
+impl Study {
+    fn display(&self, sim: &mut SimStudioState) {
+        let r = &self.result;
+        sim.apply_real_fem_solution(
+            (r.max_deflection_m * 1000.0) as f32,
+            (r.max_von_mises_pa / 1e6) as f32,
+            r.safety_factor,
+            r.natural_freq_hz,
+            self.profile_y,
+            SOLVER,
+        );
+    }
+
+    fn export(
+        &self,
+        sim: &SimStudioState,
+        part_id: &str,
+        dims: [f64; 3],
+        mat: &MaterialSpec,
+        geometry_revision: u64,
+        part_revision: u64,
+    ) -> Result<String, String> {
+        let r = &self.result;
+        let vector = |v: [f64; 3]| Json::Array(v.into_iter().map(Json::Float).collect());
+        let mm = |meters: f64| Json::Float(meters * 1000.0);
+        let fields = [
+            ("part_id", Json::String(part_id.into())),
+            ("part_revision", Json::Int(part_revision as i64)),
+            ("geometry_revision", Json::Int(geometry_revision as i64)),
+            ("preset", Json::String(sim.preset_name().into())),
+            ("solver", Json::String(SOLVER.into())),
+            ("mesh_convergence_verified", Json::Bool(false)),
+            ("geometry", Json::String("rectangular_box".into())),
+            ("up_axis", Json::String("Y".into())),
+            ("dims_m", vector(dims)),
+            ("tets", Json::Int(r.tet_count as i64)),
+            ("dofs", Json::Int(r.dof_count as i64)),
+            ("load_kn", Json::Float(f64::from(sim.load_kn))),
+            ("force_n", vector(self.force_n)),
+            ("deflection_axis", Json::String("Y".into())),
+            (
+                "frequency_model",
+                r.beam_model.map_or(Json::Null, |v| Json::String(v.into())),
+            ),
+            ("load_location", Json::String(self.load_location.into())),
+            ("material", Json::String(mat.name.clone())),
+            ("youngs_modulus_pa", Json::Float(mat.youngs_modulus_pa)),
+            ("yield_strength_pa", Json::Float(mat.yield_strength_pa)),
+            ("E_gpa", Json::Float(mat.youngs_modulus_pa / 1e9)),
+            ("nu", Json::Float(mat.poisson_ratio)),
+            ("rho", Json::Float(mat.density_kg_m3)),
+            ("density_kg_m3", Json::Float(mat.density_kg_m3)),
+            ("yield_mpa", Json::Float(mat.yield_strength_pa / 1e6)),
+            ("max_abs_y_m", Json::Float(r.max_deflection_m)),
+            ("max_von_mises_pa", Json::Float(r.max_von_mises_pa)),
+            ("deflection_mm", mm(r.max_deflection_m)),
+            ("tet_max_deflection_mm", mm(r.tet_max_deflection_m)),
+            ("stress_mpa", Json::Float(r.max_von_mises_pa / 1e6)),
+            ("sf", r.safety_factor.map_or(Json::Null, Json::Float)),
+            (
+                "beam_model",
+                r.beam_model.map_or(Json::Null, |v| Json::String(v.into())),
+            ),
+            (
+                "beam_tip_deflection_mm",
+                r.beam_tip_deflection_m.map_or(Json::Null, mm),
+            ),
+            (
+                "beam_midspan_deflection_mm",
+                r.beam_midspan_deflection_m.map_or(Json::Null, mm),
+            ),
+            (
+                "natural_freq_hz",
+                r.natural_freq_hz.map_or(Json::Null, Json::Float),
+            ),
+        ];
+        let object = Json::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect());
+        to_json_canonical(&object).map_err(|e| e.to_string())
+    }
+}
+
+/// Initialize the interactive panel with the same solid model as subsequent edits.
+/// Merely opening the panel must not publish a part.
+pub(crate) fn preview_solid(sim: &mut SimStudioState) -> Result<(), String> {
+    let (dims, material) = preset_spec(sim);
+    compute_study(sim, dims, &material)?.display(sim);
+    Ok(())
+}
+
+fn publish_study(
+    sim: &mut SimStudioState,
+    doc: &mut LiveDocument,
+    part_id: &str,
+    dims: [f64; 3],
+    material: &MaterialSpec,
+    preset: bool,
+) -> Result<FemPipelineResult, String> {
+    if part_id.trim().is_empty() {
+        return Err("FEM part ID must not be empty".into());
+    }
+    let part = doc.get_part(part_id);
+    if let Some(existing) = part {
+        if existing.simulation_owned != preset {
+            return Err("CAD and simulation part IDs cannot overlap".into());
+        }
+        if !preset && (existing.dimensions_m != dims || &existing.phys.material != material) {
+            return Err("FEM geometry or material does not match the current CAD revision".into());
+        }
+    }
+    // Prepare and validate the complete payload before changing the document.
+    // Editing only the load reuses the existing geometry/material revision.
+    let (publish_box, geometry_revision, revision) = match part {
+        Some(p) if p.dimensions_m == dims && &p.phys.material == material => {
+            (false, p.geometry_revision, p.revision + 1)
+        }
+        Some(p) => (true, p.revision + 1, p.revision + 2),
+        None => (true, 1, 2),
+    };
+    let mut study = compute_study(sim, dims, material)?;
+    let r = &study.result;
+    let fem = FemAnalysisPayload {
+        max_von_mises_pa: r.max_von_mises_pa,
+        safety_factor: r.safety_factor,
+        max_displacement_m: r.max_deflection_m,
+        natural_freq_hz: r.natural_freq_hz,
+    };
+    fem.validate().map_err(|e| e.to_string())?;
+    let payload = study.export(sim, part_id, dims, material, geometry_revision, revision)?;
+    let uri = if preset {
+        "sim://fem/beam_solution.json".to_string()
+    } else if part_id == "beam" {
+        // The legacy preset already owns beam_solution.json.
+        "sim://fem/parts/beam_solution.json".to_string()
+    } else {
+        format!("sim://fem/{part_id}_solution.json")
+    };
+    if doc
+        .db
+        .get_by_uri(&uri)
+        .is_some_and(|a| a.metadata.get("part_id").is_none_or(|id| id != part_id))
+    {
+        return Err("FEM export URI already belongs to another asset".into());
+    }
+    if let Some(p) = part {
+        for path in [&uri, &format!("live://fem/{part_id}")] {
+            if let Some(asset) = doc.db.get_by_uri(path)
+                && doc.db.transitive_dependents(asset.id).contains(&p.asset_id)
+            {
+                return Err("cyclic FEM dependency".into());
+            }
+        }
+    }
+    if publish_box {
+        if preset {
+            doc.publish_simulation_box(part_id, dims, material.clone(), 8, 12)
+                .map_err(|e| e.to_string())?;
+        } else {
+            doc.publish_cad_part(part_id, dims, material.clone(), 8, 12)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    let attached = doc
+        .attach_fem_study(
+            part_id,
+            fem,
+            sim.preset_name(),
+            r.beam_model.unwrap_or("none"),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), "fem_json".into());
+    meta.insert("part_id".into(), part_id.to_string());
+    meta.insert("part_revision".into(), attached.revision.to_string());
+    meta.insert(
+        "geometry_revision".into(),
+        attached.geometry_revision.to_string(),
+    );
+    meta.insert("engine".into(), "fem::solve_tet3d_elasticity".into());
+    meta.insert("preset".into(), sim.preset_name().to_string());
+    meta.insert("solver".into(), SOLVER.into());
+    let id = doc
+        .db
+        .upsert(&uri, AssetKind::Generic, payload.into_bytes(), meta);
+    doc.db
+        .add_dependency(id, attached.asset_id)
+        .map_err(|e| e.to_string())?;
+    sim.length_m = dims[0] as f32;
+    sim.stiffness_gpa = (material.youngs_modulus_pa / 1e9) as f32;
+    study.display(sim);
+    study.result.asset_uri = uri;
+    Ok(study.result)
+}
+
+fn compute_max_tet_von_mises(
+    mesh: &TetMesh,
+    u: &[f64],
+    youngs: f64,
+    poisson: f64,
+) -> Result<f64, String> {
     let lam = youngs * poisson / ((1.0 + poisson) * (1.0 - 2.0 * poisson));
     let mu = youngs / (2.0 * (1.0 + poisson));
     let mut max_vm = 0.0_f64;
@@ -284,8 +427,8 @@ fn compute_max_tet_von_mises(mesh: &TetMesh, u: &[f64], youngs: f64, poisson: f6
         let e2 = mesh.nodes[tet[2]] - p0;
         let e3 = mesh.nodes[tet[3]] - p0;
         let det6 = e1.dot(e2.cross(e3));
-        if det6.abs() <= 1e-18 {
-            continue;
+        if !det6.is_finite() || det6 <= 1e-18 {
+            return Err("invalid stress recovery tetrahedron".into());
         }
         let inv6 = 1.0 / det6;
         let g1 = FemVec3::new(
@@ -340,13 +483,13 @@ fn compute_max_tet_von_mises(mesh: &TetMesh, u: &[f64], youngs: f64, poisson: f6
                 + (syy - szz).powi(2)
                 + (szz - sxx).powi(2)
                 + 6.0 * (sxy * sxy + syz * syz + sxz * sxz)))
-            .max(0.0)
             .sqrt();
-        if vm.is_finite() && vm > max_vm {
-            max_vm = vm;
+        if !vm.is_finite() {
+            return Err("non-finite von Mises stress".into());
         }
+        max_vm = max_vm.max(vm);
     }
-    max_vm
+    Ok(max_vm)
 }
 
 /// Runs finite-strain 3D tetrahedral hyperelasticity via `fem::nonlinear::solve_tet3d_nonlinear_nedo`.
@@ -536,11 +679,19 @@ impl FemNonlinearNedoProvider {
             )],
             OutputShapeSpec::backend_report(
                 vec![
-                    OutputFieldSpec::new("min_tet_jacobian", "f64", "Minimum deformed tet Jacobian"),
+                    OutputFieldSpec::new(
+                        "min_tet_jacobian",
+                        "f64",
+                        "Minimum deformed tet Jacobian",
+                    ),
                     OutputFieldSpec::new("max_disp_m", "f64", "Maximum displacement magnitude (m)"),
                     OutputFieldSpec::new("initial_energy", "f64", "Initial strain energy"),
                     OutputFieldSpec::new("final_energy", "f64", "Final strain energy"),
-                    OutputFieldSpec::new("initial_grad_rms", "f64", "Initial residual gradient RMS"),
+                    OutputFieldSpec::new(
+                        "initial_grad_rms",
+                        "f64",
+                        "Initial residual gradient RMS",
+                    ),
                     OutputFieldSpec::new("final_grad_rms", "f64", "Final residual gradient RMS"),
                     OutputFieldSpec::new("iterations", "f64", "Solver iterations executed"),
                 ],

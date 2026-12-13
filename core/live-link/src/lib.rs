@@ -113,15 +113,34 @@ impl PhysicalProperties {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FemAnalysisPayload {
     pub max_von_mises_pa: f64,
-    pub safety_factor: f64,
+    /// Undefined at zero equivalent stress.
+    pub safety_factor: Option<f64>,
     pub max_displacement_m: f64,
-    pub natural_freq_hz: f64,
+    /// None when no modal reference is available for this case.
+    pub natural_freq_hz: Option<f64>,
+}
+
+impl FemAnalysisPayload {
+    pub fn validate(&self) -> Result<(), LiveLinkError> {
+        if !self.max_von_mises_pa.is_finite() || self.max_von_mises_pa < 0.0
+            || self.safety_factor.is_some() != (self.max_von_mises_pa > 0.0)
+            || self.safety_factor.is_some_and(|sf| !sf.is_finite() || sf <= 0.0)
+            || !self.max_displacement_m.is_finite() || self.max_displacement_m < 0.0
+            || self.natural_freq_hz.is_some_and(|hz| !hz.is_finite() || hz <= 0.0)
+        {
+            return Err(LiveLinkError::InvalidPhysics("invalid FEM payload".into()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalAssetRecord {
     pub part_id: String,
     pub revision: u64,
+    /// Revision which supplied the dimensions and material for the current analysis.
+    pub geometry_revision: u64,
+    pub simulation_owned: bool,
     pub asset_id: AssetId,
     pub mesh_vertices: usize,
     pub mesh_triangles: usize,
@@ -253,25 +272,38 @@ impl LiveDocument {
             (mass_kg / 12.0) * (lx * lx + ly * ly),
         ];
 
+        if ![volume_m3, mass_kg, inertia_diag[0], inertia_diag[1], inertia_diag[2]]
+            .iter().all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Err(LiveLinkError::InvalidPhysics("invalid box mass or inertia".into()));
+        }
+        let rev = self.parts.get(&pid).map_or(1, |r| r.revision + 1);
         let uri = format!("live://cad/{pid}");
         let mut meta = BTreeMap::new();
         meta.insert("material".into(), material.name.clone());
-        meta.insert("mass_kg".into(), format!("{mass_kg:.9}"));
+        meta.insert("mass_kg".into(), mass_kg.to_string());
+        meta.insert("geometry_revision".into(), rev.to_string());
+        meta.insert("youngs_modulus_pa".into(), material.youngs_modulus_pa.to_string());
+        meta.insert("density_kg_m3".into(), material.density_kg_m3.to_string());
+        meta.insert("poisson_ratio".into(), material.poisson_ratio.to_string());
+        meta.insert("yield_strength_pa".into(), material.yield_strength_pa.to_string());
         meta.insert("unit".into(), LengthUnit::Meters.as_str().into());
         meta.insert("up_axis".into(), UpAxis::YUp.as_str().into());
         meta.insert("source_unit".into(), source_frame.unit.as_str().into());
         meta.insert("source_up_axis".into(), source_frame.up_axis.as_str().into());
         let payload = format!(
-            "part={pid};dims_m={lx:.6},{ly:.6},{lz:.6};mass={mass_kg:.9};mat={};unit=m;up=Y",
-            material.name
+            "part={pid};dims_m={lx},{ly},{lz};mass={mass_kg};mat={};unit=m;up=Y;E_pa={};nu={};rho={};yield_pa={}",
+            material.name, material.youngs_modulus_pa, material.poisson_ratio,
+            material.density_kg_m3, material.yield_strength_pa
         )
         .into_bytes();
         let asset_id = self.db.upsert(uri, AssetKind::BrepPart, payload, meta);
 
-        let rev = self.parts.get(&pid).map_or(1, |r| r.revision + 1);
         let rec = PhysicalAssetRecord {
             part_id: pid.clone(),
             revision: rev,
+            geometry_revision: rev,
+            simulation_owned: false,
             asset_id,
             mesh_vertices,
             mesh_triangles,
@@ -293,24 +325,42 @@ impl LiveDocument {
         Ok(rec)
     }
 
+    /// Create or refresh a simulation-owned box without replacing a CAD part.
+    pub fn publish_simulation_box(
+        &mut self,
+        part_id: &str,
+        dimensions_m: [f64; 3],
+        material: MaterialSpec,
+        mesh_vertices: usize,
+        mesh_triangles: usize,
+    ) -> Result<(), LiveLinkError> {
+        if self.parts.get(part_id).is_some_and(|part| !part.simulation_owned) {
+            return Err(LiveLinkError::InvalidPhysics("part is owned by CAD".into()));
+        }
+        self.publish_cad_part_in_frame(
+            part_id, dimensions_m, SpatialFrame::fem_meters_yup(), material,
+            mesh_vertices, mesh_triangles,
+        )?;
+        self.parts.get_mut(part_id).expect("just published").simulation_owned = true;
+        Ok(())
+    }
+
     pub fn attach_fem_result(
         &mut self,
         part_id: &str,
         fem: FemAnalysisPayload,
     ) -> Result<PhysicalAssetRecord, LiveLinkError> {
-        if !fem.max_von_mises_pa.is_finite()
-            || !fem.safety_factor.is_finite()
-            || fem.safety_factor <= 0.0
-            || !fem.max_displacement_m.is_finite()
-            || fem.max_displacement_m < 0.0
-            || !fem.natural_freq_hz.is_finite()
-            || fem.natural_freq_hz <= 0.0
-        {
-            return Err(LiveLinkError::InvalidPhysics(
-                "invalid non-finite or non-positive FEM payload".into(),
-            ));
-        }
+        self.attach_fem_study(part_id, fem, "unspecified", "unspecified")
+    }
 
+    pub fn attach_fem_study(
+        &mut self,
+        part_id: &str,
+        fem: FemAnalysisPayload,
+        load_case: &str,
+        modal_model: &str,
+    ) -> Result<PhysicalAssetRecord, LiveLinkError> {
+        fem.validate()?;
         let rec = self
             .parts
             .get_mut(part_id)
@@ -320,10 +370,16 @@ impl LiveDocument {
 
         let fem_uri = format!("live://fem/{part_id}");
         let mut meta = BTreeMap::new();
-        meta.insert("safety_factor".into(), format!("{:.6}", fem.safety_factor));
+        let sf = fem.safety_factor.map_or_else(|| "null".into(), |v| v.to_string());
+        let hz = fem.natural_freq_hz.map_or_else(|| "null".into(), |v| v.to_string());
+        meta.insert("safety_factor".into(), sf.clone());
+        meta.insert("geometry_revision".into(), rec.geometry_revision.to_string());
+        meta.insert("part_revision".into(), rec.revision.to_string());
+        meta.insert("load_case".into(), load_case.into());
+        meta.insert("modal_model".into(), modal_model.into());
         let payload = format!(
-            "part={part_id};vm={:.3};sf={:.6};disp={:.9};hz={:.3}",
-            fem.max_von_mises_pa, fem.safety_factor, fem.max_displacement_m, fem.natural_freq_hz
+            "part={part_id};vm={};sf={sf};disp={};hz={hz};geometry_revision={};part_revision={}",
+            fem.max_von_mises_pa, fem.max_displacement_m, rec.geometry_revision, rec.revision
         )
         .into_bytes();
         let fem_asset = self.db.upsert(fem_uri, AssetKind::Generic, payload, meta);
@@ -354,7 +410,7 @@ impl LiveDocument {
             friction_coeff: rec.phys.material.friction_coeff,
             restitution_coeff: rec.phys.material.restitution_coeff,
             yield_strength_pa: rec.phys.material.yield_strength_pa,
-            fem_safety_factor: rec.fem.as_ref().map(|f| f.safety_factor),
+            fem_safety_factor: rec.fem.as_ref().and_then(|f| f.safety_factor),
             mesh_triangles: rec.mesh_triangles,
         })
     }

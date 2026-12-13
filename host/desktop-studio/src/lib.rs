@@ -1971,6 +1971,17 @@ impl DesktopStudioApp {
         Ok(count)
     }
 
+    fn edit_simulation(
+        &mut self,
+        edit: impl FnOnce(&mut studio_shell::SimStudioState),
+    ) -> Result<(), String> {
+        let mut next = self.workspace.interactive.sim.clone();
+        edit(&mut next);
+        capability_pipeline::execute_real_fem_solve(&mut next, &mut self.workspace.context.doc)?;
+        self.workspace.interactive.sim = next;
+        Ok(())
+    }
+
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match action {
@@ -2491,27 +2502,15 @@ impl DesktopStudioApp {
                 self.mode_status = format!("Gerber {} ({}B)", uri, gbr.len() + drl.len());
             }
             ModeUiAction::SimCyclePreset => {
-                self.workspace.interactive.sim.cycle_preset();
-                let _ = capability_pipeline::execute_real_fem_solve(
-                    &mut self.workspace.interactive.sim,
-                    &mut self.workspace.context.doc,
-                )?;
+                self.edit_simulation(|sim| sim.cycle_preset())?;
                 self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
             }
             ModeUiAction::SimAdjustLoad(delta) => {
-                self.workspace.interactive.sim.adjust_load(delta);
-                let _ = capability_pipeline::execute_real_fem_solve(
-                    &mut self.workspace.interactive.sim,
-                    &mut self.workspace.context.doc,
-                )?;
+                self.edit_simulation(|sim| sim.adjust_load(delta))?;
                 self.mode_status = format!("load: {:.0} kN", self.workspace.interactive.sim.load_kn);
             }
             ModeUiAction::SimAdjustStiffness(delta) => {
-                self.workspace.interactive.sim.adjust_stiffness(delta);
-                let _ = capability_pipeline::execute_real_fem_solve(
-                    &mut self.workspace.interactive.sim,
-                    &mut self.workspace.context.doc,
-                )?;
+                self.edit_simulation(|sim| sim.adjust_stiffness(delta))?;
                 self.mode_status = format!("E: {:.0} GPa", self.workspace.interactive.sim.stiffness_gpa);
             }
             ModeUiAction::SimSolveAndPublish => {
@@ -3145,6 +3144,13 @@ impl DesktopStudioApp {
             .expect("valid studio preset");
         self.workspace.switch_mode(mode);
         self.active_studio = studio;
+        if studio == StudioId::SimAnalysis
+            && let Err(e) = capability_pipeline::providers::simulation::preview_solid(
+                &mut self.workspace.interactive.sim,
+            )
+        {
+            self.mode_status = e;
+        }
         if studio == StudioId::DevSelfHost && self.workspace.interactive.dev.crates.is_empty() {
             let _ = self.scan_dev_workspace();
         }
