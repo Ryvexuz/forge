@@ -4,9 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Integer-tick multitrack nonlinear video editor, proxy mapping, undoable trim/roll/razor, and 4K render queue (Node 3.16)."
+description = "Integer-tick multitrack video edits, proxy relinking and short-form decoded preview (Node 3.16)."
 
 [dependencies]
+color = { path = "../../../platform/color" }
+foundation = { path = "../../../core/foundation" }
+mediaio = { path = "../../../platform/mediaio" }
+timeline = { path = "../../../platform/timeline" }
 
 [dev-dependencies]
 

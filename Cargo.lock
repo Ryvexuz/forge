@@ -1775,6 +1775,12 @@ dependencies = [
 [[package]]
 name = "nle"
 version = "0.1.0"
+dependencies = [
+ "color",
+ "foundation",
+ "mediaio",
+ "timeline",
+]
 
 [[package]]
 name = "nodegraph"
