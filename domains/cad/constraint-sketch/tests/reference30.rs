@@ -1,7 +1,7 @@
 use constraint_sketch::constraint::Constraint;
 use constraint_sketch::dof::{Status, analyse, analyse_at};
 use constraint_sketch::format::parse_sketch;
-use constraint_sketch::solve::{SolveOptions, solve};
+use constraint_sketch::solve::{SolveError, SolveOptions, solve};
 
 const FIXTURE: &str = include_str!("fixtures/sketch30_v1.txt");
 const POSITION_TOLERANCE: f64 = 1e-9;
@@ -69,4 +69,51 @@ fn reference30_is_fully_constrained_at_the_solution() {
     assert_eq!(solved.status, reference.status);
     assert_eq!(solved.rank, reference.rank);
     assert_eq!(solved.dof, reference.dof);
+}
+
+#[test]
+fn reference30_distinguishes_free_translation_redundancy_and_conflict() {
+    let sketch = parse_sketch(FIXTURE).unwrap();
+    let mut points = sketch.start.clone();
+
+    // Removing the only x anchor leaves global horizontal translation free.
+    let unanchored = &sketch.constraints[1..];
+    let free = analyse_at(&sketch.targets, unanchored).unwrap();
+    assert_eq!(free.status, Status::Underconstrained);
+    assert_eq!((free.equations, free.rank, free.dof), (29, 29, 1));
+    assert!(free.redundant.is_empty());
+    assert_eq!(
+        solve(&mut points, unanchored, options()),
+        Err(SolveError::RankDeficient)
+    );
+    assert_eq!(points, sketch.start);
+
+    // A second dimension on the first segment adds no rank. Length 5 is
+    // consistent with the original, but length 6 must fail transactionally.
+    for distance in [5.0, 6.0] {
+        let mut constraints = sketch.constraints.clone();
+        constraints.push(Constraint::Distance {
+            a: 0,
+            b: 1,
+            distance,
+        });
+        let extra = analyse_at(&sketch.targets, &constraints).unwrap();
+        assert_eq!(extra.status, Status::Overconstrained);
+        assert_eq!((extra.equations, extra.rank, extra.dof), (31, 30, 0));
+        assert_eq!(extra.redundant, [30]);
+        assert!((extra.residual_inf - (distance - 5.0)).abs() <= 1e-12);
+        let mut points = sketch.start.clone();
+        let result = solve(&mut points, &constraints, options());
+        if distance == 5.0 {
+            assert_eq!(result, Ok(()));
+            assert!(analyse_at(&points, &constraints).unwrap().residual_inf <= 1e-12);
+            for (point, target) in points.iter().zip(&sketch.targets) {
+                assert!((point.x - target.x).abs() <= POSITION_TOLERANCE);
+                assert!((point.y - target.y).abs() <= POSITION_TOLERANCE);
+            }
+        } else {
+            assert_eq!(result, Err(SolveError::DidNotConverge));
+            assert_eq!(points, sketch.start);
+        }
+    }
 }
