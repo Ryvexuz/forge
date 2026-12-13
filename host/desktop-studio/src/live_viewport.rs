@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod wear_material;
+pub use wear_material::add_wear_material;
+
 use asset_db::{
     AssetDb, AssetKind, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord,
     WatchChangeKind, sha256_hex,

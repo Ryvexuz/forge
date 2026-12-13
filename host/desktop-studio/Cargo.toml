@@ -50,6 +50,7 @@ scene = { path = "../../core/scene" }
 procedural-geometry = { path = "../../domains/model/procedural-geometry" }
 sculpt-model = { package = "sculpt", path = "../../domains/model/sculpting" }
 mediaio = { path = "../../platform/mediaio" }
+texture-author = { path = "../../domains/image/texture-author" }
 brep-kernel = { path = "../../domains/cad/brep-kernel" }
 cam = { path = "../../domains/cad/cam" }
 constraint-sketch = { path = "../../domains/cad/constraint-sketch" }

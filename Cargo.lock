@@ -540,6 +540,7 @@ dependencies = [
  "semantic-index",
  "soft-body",
  "text",
+ "texture-author",
  "timeline",
  "vector2d",
  "window-input",
