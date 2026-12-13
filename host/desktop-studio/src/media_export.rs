@@ -142,6 +142,21 @@ impl DesktopStudioApp {
                     "4M",
                     "-pix_fmt",
                     "yuv420p",
+                    // Preserve the sRGB framebuffer transfer. Use limited-range
+                    // BT.709 for RGB→YUV and declare the same values on decode.
+                    "-vf",
+                    "scale=out_color_matrix=bt709:out_range=tv",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "iec61966-2-1",
+                    "-color_range",
+                    "tv",
+                    // OpenH264 can drop the primaries and transfer from the SPS.
+                    "-bsf:v",
+                    "h264_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0",
                     "-af",
                     &format!("apad,atrim=end_sample={samples}"),
                     "-c:a",
@@ -291,6 +306,13 @@ fn verify_timing(json: &JsonValue, clock: ExportClock) -> Result<(), String> {
     };
     let video = stream("h264")?;
     let audio = stream("aac")?;
+    if text(video, "color_space") != Some("bt709")
+        || text(video, "color_range") != Some("tv")
+        || text(video, "color_primaries") != Some("bt709")
+        || text(video, "color_transfer") != Some("iec61966-2-1")
+    {
+        return Err("expected limited BT.709 video with sRGB transfer".into());
+    }
     if streams.len() != 2 || number(video, "start_pts")? != 0 || number(audio, "start_pts")? != 0 {
         return Err("expected two MP4 streams starting at zero".into());
     }
@@ -365,7 +387,7 @@ fn probe_movie(ffmpeg: &Path, movie: &Path) -> Result<JsonValue, String> {
     } else {
         "ffprobe"
     });
-    let fields = "stream=codec_name,avg_frame_rate,time_base,start_pts,duration_ts,sample_rate,channels:frame=media_type,pts,duration,nb_samples";
+    let fields = "stream=codec_name,avg_frame_rate,time_base,start_pts,duration_ts,sample_rate,channels,color_range,color_space,color_primaries,color_transfer:frame=media_type,pts,duration,nb_samples";
     let info = run(Command::new(probe)
         .args(["-v", "error", "-show_entries", fields, "-of", "json", "-i"])
         .arg(movie))?;
@@ -545,6 +567,21 @@ mod tests {
         let info = probe_movie(&ffmpeg, &path).unwrap();
         let clock = ExportClock::new(1, DEFAULT_RATE).unwrap();
         verify_timing(&info, clock).unwrap();
+        let mut untagged = info.clone();
+        let JsonValue::Object(root) = &mut untagged else {
+            panic!("ffprobe root")
+        };
+        let Some(JsonValue::Array(streams)) = root.get_mut("streams") else {
+            panic!("missing streams")
+        };
+        let video = streams.iter_mut().find(|s| {
+            s.get("codec_name").and_then(JsonValue::as_str) == Some("h264")
+        });
+        let Some(JsonValue::Object(fields)) = video else {
+            panic!("missing video stream")
+        };
+        assert!(fields.remove("color_transfer").is_some());
+        assert!(verify_timing(&untagged, clock).unwrap_err().contains("sRGB transfer"));
         for kind in ["video", "audio"] {
             let mut displaced = info.clone();
             let JsonValue::Object(root) = &mut displaced else {

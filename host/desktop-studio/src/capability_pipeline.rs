@@ -31,7 +31,7 @@ pub use providers::physics::{
 };
 use providers::rendering::{
     build_agent_pt_scene, build_box_pt_scene, decode_hdr_frame, encode_hdr_frame,
-    linear_rgba32f_to_srgb_rgba8, pack_vec3_rgba32f,
+    pack_vec3_rgba32f,
 };
 pub use providers::simulation::{
     FemPipelineResult, MeshComparison, check_fem_mesh, default_fem_config, execute_real_fem_nonlinear,
@@ -422,6 +422,35 @@ impl CapabilityPipeline {
         Ok(report)
     }
 
+    /// Encode straight-alpha, scene-linear Rec.709 as a display PNG.
+    pub fn export_aces_png(width: u32, height: u32, rgba32f: &[f32]) -> Result<Vec<u8>, String> {
+        use color::boundary::{MAX_BUFFER_PIXELS, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH};
+        use color::ocio::WorkingSpace;
+        use color::ocio_lut::{create_aces_srgb_display_processor, rgba32f_to_rgba8_clamped};
+
+        let (input, tail) = rgba32f.as_chunks::<4>();
+        if !(1..=MAX_IMAGE_WIDTH).contains(&width)
+            || !(1..=MAX_IMAGE_HEIGHT).contains(&height)
+            || input.len() > MAX_BUFFER_PIXELS
+            || input.len() != width as usize * height as usize
+            || !tail.is_empty()
+        {
+            return Err("invalid scene-linear RGBA frame dimensions".into());
+        }
+        if input.iter().any(|p| !p.iter().all(|c| c.is_finite()) || !(0.0..=1.0).contains(&p[3])) {
+            return Err("invalid scene-linear RGBA sample".into());
+        }
+        let mut display = input.to_vec();
+        create_aces_srgb_display_processor(WorkingSpace::LinearSrgb)
+            .and_then(|processor| processor.apply_rgba_f32(width, height, &mut display))
+            .map_err(|e| format!("ACES still transform failed: {e}"))?;
+        if !display.as_flattened().iter().all(|c| c.is_finite()) {
+            return Err("non-finite ACES display sample".into());
+        }
+        // The view already includes the sRGB transfer. Quantize only once.
+        export_rgba_png_bytes(width, height, rgba32f_to_rgba8_clamped(&display).as_flattened())
+    }
+
     /// Executes `CAD -> SpatialFrame -> RigidBody -> PathTracer -> Denoise -> PNG Export`.
     pub fn run_scene_physics_pathtrace_export(
         &self,
@@ -484,8 +513,7 @@ impl CapabilityPipeline {
                 .map_err(|e| e.to_string())?;
             rgba32f = denoised.rgba32f;
         }
-        let srgb8 = linear_rgba32f_to_srgb_rgba8(&rgba32f);
-        let png_bytes = export_rgba_png_bytes(spec.width, spec.height, &srgb8)?;
+        let png_bytes = Self::export_aces_png(spec.width, spec.height, &rgba32f)?;
         let png_sha256 = sha256_hex(&png_bytes);
 
         std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
@@ -493,6 +521,8 @@ impl CapabilityPipeline {
         let render_uri = format!("renders/{}/physics_frame.png", spec.part_id);
         let mut meta = BTreeMap::new();
         meta.insert("engine".into(), "path-tracer+rigid-body".into());
+        meta.insert("display".into(), color::reference::DISPLAY.into());
+        meta.insert("view".into(), color::reference::VIEW.into());
         meta.insert("final_y_m".into(), format!("{:.6}", physics.final_y_m));
         let rid = doc
             .db

@@ -3,7 +3,7 @@
 //! Wires together:
 //! - `gpu::compute_rt::GpuPathTracer` (`HardwareRayQuery` on RTX 4050 Vulkan, `ComputeBvh` fallback on DX12 WARP)
 //! - `gpu::ray_query::RayQueryService` (`batch_closest_hit` click picking + dynamic `update_tlas_instances` refit)
-//! - `color::ocio_lut::SharedAcesDisplayContext` (baked 33^3 OCIO ACES 2.0 `GpuLut3D` cached in `DerivedCache`)
+//! - `color::ocio_lut::SharedAcesDisplayContext` (baked 65^3 OCIO ACES 2.0 `GpuLut3D` cached in `DerivedCache`)
 //! - `asset_db::{AssetDb, AssetWatcher, DerivedCache, DerivedKey, ProvenanceRecord}` (live reload + persistence)
 
 use std::collections::BTreeMap;
@@ -16,6 +16,7 @@ use asset_db::{
 };
 use color::ocio::WorkingSpace;
 use color::ocio_lut::{LutDomain, SharedAcesDisplayContext};
+use color::reference::LUT_SIZE as ACES_LUT_SIZE;
 use editor_shell::viewport_state::{
     InteractiveObjectTransform, OrbitCameraState, ViewportAovMode, ViewportInspectorState,
     ViewportMaterialEdit, ViewportQualityMode,
@@ -29,9 +30,7 @@ use gpu::rt_types::{
     RtScene, RtToneMapMode,
 };
 
-const ACES_LUT_SIZE: u32 = 33;
 const ACES_LUT_SOURCE_TAG: &[u8] = b"OCIO_BUILTIN_V5_ACES20_SDR_REC709_V1";
-const ACES_LUT_PARAMS_TAG: &[u8] = b"size=33;domain=log2shaper(1/256,16.0);srgb=1";
 
 /// One selectable, transformable mesh object in the interactive live viewport.
 #[derive(Debug, Clone)]
@@ -133,12 +132,13 @@ impl StudioAssetSync {
     }
 }
 
-/// Bakes or retrieves the OCIO ACES 2.0 33^3 `GpuLut3D` from `DerivedCache`.
+/// Bakes or retrieves the OCIO ACES 2.0 65^3 `GpuLut3D` from `DerivedCache`.
 pub fn load_or_bake_aces_lut3d(
     derived_cache: Option<&mut DerivedCache>,
 ) -> Result<(GpuLut3D, bool), String> {
     let source_sha = sha256_hex(ACES_LUT_SOURCE_TAG);
-    let key = DerivedKey::from_params(&source_sha, "ocio_aces2_lut3d", ACES_LUT_PARAMS_TAG)
+    let params = format!("size={ACES_LUT_SIZE};domain=log2shaper(1/256,16.0);srgb=1");
+    let key = DerivedKey::from_params(&source_sha, "ocio_aces2_lut3d", params.as_bytes())
         .map_err(|e| format!("DerivedKey error: {e}"))?;
     let expected_floats = (ACES_LUT_SIZE as usize).pow(3) * 4;
     let expected_bytes = expected_floats * std::mem::size_of::<f32>();
@@ -192,7 +192,7 @@ pub fn load_or_bake_aces_lut3d(
         }
         let mut params = BTreeMap::new();
         params.insert("size".to_string(), ACES_LUT_SIZE.to_string());
-        params.insert("view".to_string(), "ACES 2.0 - SDR 100 nits (Rec.709)".to_string());
+        params.insert("view".to_string(), color::reference::VIEW.to_string());
         let prov = ProvenanceRecord {
             creator_tool: "platform/color".to_string(),
             creator_version: "2.6.0".to_string(),
@@ -725,6 +725,7 @@ fn viewport_ray_dir_rt(cam: &RtCamera, aspect: f32, norm_x: f32, norm_y: f32) ->
 }
 
 /// Parses an ASCII (`P3`) or binary (`P6`) PPM image into `(width, height, rgba8)` for live reload.
+/// Accepts one raster with maxval 1..=255 within the standard media decode bounds.
 pub fn decode_ppm_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut i = 0usize;
     let mut tokens = Vec::new();
@@ -762,38 +763,52 @@ pub fn decode_ppm_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if w == 0 || h == 0 || max_val == 0 || max_val > 255 {
         return Err("unsupported PPM dimensions or maxval".to_string());
     }
-    let px_count = (w as usize) * (h as usize);
-    let mut out = Vec::with_capacity(px_count * 4);
+    let len = mediaio::limits::DecodeLimits::standard_4k().check_dimensions(w, h, 4)?;
+    let scale = |v: u32| -> Result<u8, String> {
+        if v > max_val {
+            return Err("PPM sample exceeds maxval".into());
+        }
+        Ok(((v * 255 + max_val / 2) / max_val) as u8)
+    };
+    let mut out = Vec::new();
     if magic == "P6" {
-        if i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
+        // Consume only the separator. A pixel component can itself be whitespace or '#'.
+        if !bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            return Err("missing P6 PPM raster separator".into());
         }
-        let need = px_count * 3;
-        if bytes.len() < i + need {
-            return Err("P6 PPM pixel payload truncated".to_string());
+        let raster_len = len / 4 * 3;
+        i += if bytes[i..].starts_with(b"\r\n") && bytes.len() - i == raster_len + 2 {
+            2
+        } else {
+            1
+        };
+        let data = &bytes[i..];
+        if data.len() != raster_len {
+            return Err("expected exactly one P6 PPM raster".into());
         }
-        for rgb in bytes[i..i + need].as_chunks::<3>().0 {
-            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        out.reserve_exact(len);
+        for &[r, g, b] in data.as_chunks::<3>().0 {
+            out.extend_from_slice(&[scale(r.into())?, scale(g.into())?, scale(b.into())?, 255]);
         }
-        Ok((w, h, out))
     } else if magic == "P3" {
-        let rest = std::str::from_utf8(&bytes[i..]).map_err(|e| e.to_string())?;
-        let vals: Vec<u8> = rest
-            .split_whitespace()
-            .filter(|s| !s.starts_with('#'))
-            .filter_map(|s| s.parse::<u16>().ok())
-            .map(|v| ((v * 255) / max_val as u16).min(255) as u8)
-            .collect();
-        if vals.len() < px_count * 3 {
-            return Err("P3 PPM pixel payload truncated".to_string());
+        let mut samples = std::str::from_utf8(&bytes[i..]).map_err(|e| e.to_string())?
+            .lines()
+            .flat_map(|line| line.split('#').next().unwrap().split_ascii_whitespace());
+        let mut next = || {
+            let value = samples.next().ok_or("P3 PPM pixel payload truncated")?
+                .parse::<u32>().map_err(|_| "invalid P3 PPM sample")?;
+            scale(value)
+        };
+        for _ in 0..len / 4 {
+            out.extend_from_slice(&[next()?, next()?, next()?, 255]);
         }
-        for rgb in vals[..px_count * 3].as_chunks::<3>().0 {
-            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        if samples.next().is_some() {
+            return Err("expected exactly one P3 PPM raster".into());
         }
-        Ok((w, h, out))
     } else {
-        Err(format!("unsupported PPM magic '{magic}'"))
+        return Err(format!("unsupported PPM magic '{magic}'"));
     }
+    Ok((w, h, out))
 }
 
 fn linear_aov_to_rgba8(buf: &[[f32; 4]], is_normal: bool) -> Vec<u8> {

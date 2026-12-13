@@ -12,7 +12,6 @@ use gpu::compute_rt::{
     GpuRtMaterial, GpuRtTriangle, INVALID_ID, MAT_DIFFUSE, RtCamera, RtEnvironment,
     RtRenderOptions, RtRenderParams, RtScene,
 };
-use mediaio::visual_eval::linear_to_srgb;
 use path_tracer::bvh::{Bvh, Triangle};
 use path_tracer::cpu_rt::cpu_trace_with_accel;
 use path_tracer::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
@@ -578,17 +577,6 @@ pub(crate) fn pack_vec3_rgba32f(pixels: &[PtVec3]) -> Vec<f32> {
         out.push(p.y as f32);
         out.push(p.z as f32);
         out.push(1.0);
-    }
-    out
-}
-
-pub(crate) fn linear_rgba32f_to_srgb_rgba8(rgba32f: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rgba32f.len());
-    for px in rgba32f.as_chunks::<4>().0 {
-        out.push((linear_to_srgb(px[0]) * 255.0).round().clamp(0.0, 255.0) as u8);
-        out.push((linear_to_srgb(px[1]) * 255.0).round().clamp(0.0, 255.0) as u8);
-        out.push((linear_to_srgb(px[2]) * 255.0).round().clamp(0.0, 255.0) as u8);
-        out.push((px[3].clamp(0.0, 1.0) * 255.0).round() as u8);
     }
     out
 }
