@@ -4,6 +4,7 @@ pub mod config;
 pub mod curve;
 pub mod expr;
 pub mod scene;
+pub mod title;
 
 pub use config::{ConfigError, MoGraphConfig};
 pub use curve::{CubicBezierEase, CurveError};

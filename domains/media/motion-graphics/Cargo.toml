@@ -7,8 +7,16 @@ publish = false
 description = "Cubic Bezier easing, bounded expressions, hierarchical 2D shape trim-path & text animators, and title sequence rasterizer (Node 3.17)."
 
 [dependencies]
+color = { path = "../../../platform/color" }
+foundation = { path = "../../../core/foundation" }
+mediaio = { path = "../../../platform/mediaio" }
+reflect = { path = "../../../core/reflect" }
+text = { path = "../../../platform/text" }
+timeline = { path = "../../../platform/timeline" }
+vector2d = { path = "../../../platform/vector2d" }
 
 [dev-dependencies]
+nle = { path = "../nle" }
 
 [lints]
 workspace = true

@@ -1583,6 +1583,16 @@ dependencies = [
 [[package]]
 name = "motion-graphics"
 version = "0.1.0"
+dependencies = [
+ "color",
+ "foundation",
+ "mediaio",
+ "nle",
+ "reflect",
+ "text",
+ "timeline",
+ "vector2d",
+]
 
 [[package]]
 name = "multiphysics"
