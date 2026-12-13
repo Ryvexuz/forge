@@ -29,7 +29,8 @@ class NativeChecks(unittest.TestCase):
         self.assertEqual(required["desktop-studio", "debug_panel"], 3)
         self.assertEqual(required["debugger-profiler", "rust_debug"], 6)
         rest = [r for r in rows if tuple(r[:2]) != PLUGIN]
-        for bad in [rest, rows + rows[:1], rest + [["audio-dsp", "other", 8]],
+        for bad in [rest, rows + rows[:1], rows + [["--option", "other", 1]],
+                    rest + [["audio-dsp", "other", 8]],
                     rest + [["audio-dsp", "plugin", 5]], rest + [["audio-dsp", "plugin", True]]]:
             with self.subTest(last=bad[-1]), self.assertRaises(ValueError):
                 native.inventory(bad)
@@ -54,6 +55,34 @@ class NativeChecks(unittest.TestCase):
         ]:
             with self.subTest(lines=lines), self.assertRaises(ValueError):
                 parse(*lines)
+
+    def test_compiler_executable_must_be_a_declared_output(self):
+        root = HERE.parent
+        plugin = root / "domains/audio/audio-dsp/tests/plugin.rs"
+        manifest = plugin.parent.parent / "Cargo.toml"
+        target = {"kind": ["test"], "test": True, "name": "plugin", "src_path": str(plugin)}
+        package = {"id": "opaque", "name": "audio-dsp", "manifest_path": str(manifest),
+                   "targets": [target]}
+        metadata = {"workspace_root": str(root), "target_directory": str(HERE),
+                    "workspace_members": ["opaque"], "packages": [package]}
+        # The substituted path exists under the target root but is from a different output.
+        artifact = {"reason": "compiler-artifact", "package_id": "opaque",
+                    "manifest_path": str(manifest), "profile": {"test": True}, "target": target,
+                    "filenames": [str(HERE / "check_native_suites.py")], "executable": __file__}
+        with self.assertRaisesRegex(ValueError, "declared output"):
+            native.artifacts(metadata, [json.dumps(artifact)], {PLUGIN: 8})
+
+    def test_mislabeled_and_contradictory_test_lines(self):
+        names = [f"test plugin_case_{i} ... ok" for i in range(8)]
+        # libav can write stderr between libtest's prefix and the final ok.
+        result = parse(RUN, COUNT, *names[:-1], "test decode ... [matroska,webm] warning",
+                       "Truncating packet of size 12914 to 18", "ok", OK)
+        self.assertEqual(result, {PLUGIN: 8})
+        for bad in ["ignored", "ignored, optional", "FAILED", "skipped"]:
+            with self.subTest(outcome=bad), self.assertRaises(ValueError):
+                parse(RUN, COUNT, *names[:-1], "test plugin_case_7 ... " + bad, OK)
+        with self.assertRaises(ValueError):
+            parse(RUN.replace("tests/plugin.rs", "tests/other.rs"), COUNT, OK)
 
     def test_filtered_measured_ignored_and_malformed_counts(self):
         for summary in [OK.replace("0 " + what, "1 " + what)

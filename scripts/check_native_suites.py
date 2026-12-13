@@ -23,8 +23,9 @@ MINIMUM = {
     ("mediaio", "denoise"): 4,
     ("path-tracer", "embree_adversarial"): 3,
 }
-RUNNING = re.compile(r"\s*Running\s+.+?\s+\((.+)\)\s*")
+RUNNING = re.compile(r"\s*Running\s+(.+?)\s+\((.+)\)\s*")
 COUNT = re.compile(r"running (\d+) tests?")
+BAD_OUTCOME = re.compile(r"(?:test .+? \.\.\. )?(?:ignored|FAILED|skipped)\b")
 SUMMARY = re.compile(
     r"test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
     r"(?:; finished in [0-9]+(?:\.[0-9]+)?s)?"
@@ -39,7 +40,7 @@ def inventory(rows):
         if not isinstance(row, list) or len(row) != 3:
             raise ValueError(f"invalid native suite: {row!r}")
         pkg, target, minimum = row
-        if not all(isinstance(s, str) and re.fullmatch(r"[\w-]+", s, re.ASCII) for s in (pkg, target)):
+        if not all(isinstance(s, str) and re.fullmatch(r"\w[\w-]*", s, re.ASCII) for s in (pkg, target)):
             raise ValueError(f"invalid native selector: {row!r}")
         key = pkg, target
         if key in required or type(minimum) is not int or minimum < MINIMUM.get(key, 1):
@@ -83,7 +84,10 @@ def artifacts(metadata, messages, required):
             path = Path(reported).resolve(strict=True)
             if path != Path(expected).resolve(strict=True) or not path.is_relative_to(root):
                 raise ValueError(f"unexpected source for {suite}: {reported}")
-        exe = Path(obj["executable"]).resolve(strict=True)
+        output = Path(obj["executable"])
+        if not any(output == Path(path) for path in obj.get("filenames", ())):
+            raise ValueError(f"executable is not a declared output for {suite}: {output}")
+        exe = output.resolve(strict=True)
         if not exe.is_file() or not exe.is_relative_to(target_dir):
             raise ValueError(f"unexpected executable for {suite}: {exe}")
         if exe in result or suite in result.values():
@@ -120,8 +124,10 @@ def summaries(lines, executables, required):
             match = RUNNING.fullmatch(line)
             if not match:
                 raise ValueError(f"unrecognized Cargo launch: {line}")
-            exe = Path(match[1]).resolve()
+            exe = Path(match[2]).resolve()
             active = executables.get(exe)
+            if active is not None and match[1].replace("\\", "/") != f"tests/{active[1]}.rs":
+                raise ValueError(f"unexpected source label for {active}: {match[1]}")
             if active is None and exe.name.casefold() in names:
                 raise ValueError(f"unexpected native executable path: {exe}")
             if active in seen:
@@ -131,6 +137,9 @@ def summaries(lines, executables, required):
             if not match or count is not None:
                 raise ValueError(f"unexpected native test count for {active}: {line}")
             count = int(match[1])
+        elif active is not None and BAD_OUTCOME.match(token):
+            # Native stderr may split a successful "test name ... ok" across lines.
+            raise ValueError(f"contradictory native test outcome for {active}: {line}")
         elif active is not None and token.startswith("test result:"):
             match = SUMMARY.fullmatch(token)
             if not match or active in seen or count != int(match[1]) or count < required[active]:
