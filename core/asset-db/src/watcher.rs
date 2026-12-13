@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::sha256::{sha256_hex, sha256_reader};
-use crate::{AssetDb, AssetDbError, AssetEvent, AssetId, AssetKind};
+use crate::{AssetDb, AssetDbError, AssetEvent, AssetId, AssetKind, DerivedCache};
 
 /// Configuration for deterministic directory polling in [`AssetWatcher`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,16 +165,30 @@ impl AssetWatcher {
 
     /// Poll the watched tree using streaming SHA-256 without inserting file payloads into an `AssetDb`.
     pub fn poll_filesystem(&mut self) -> Result<WatchChangeSet, AssetDbError> {
-        self.poll_inner(None)
+        self.poll_inner(None, None)
     }
 
     /// Poll the watched tree, upsert created/modified assets into `db`, remove deleted assets,
     /// and emit deterministic incremental changes plus transitive downstream invalidations.
     pub fn poll(&mut self, db: &mut AssetDb) -> Result<WatchChangeSet, AssetDbError> {
-        self.poll_inner(Some(db))
+        self.poll_inner(Some(db), None)
     }
 
-    fn poll_inner(&mut self, mut db: Option<&mut AssetDb>) -> Result<WatchChangeSet, AssetDbError> {
+    /// Retire derived data when the last watched file using its source digest
+    /// changes or disappears. A cache failure leaves the poll available for retry.
+    pub fn poll_with_cache(
+        &mut self,
+        db: &mut AssetDb,
+        cache: &mut DerivedCache,
+    ) -> Result<WatchChangeSet, AssetDbError> {
+        self.poll_inner(Some(db), Some(cache))
+    }
+
+    fn poll_inner(
+        &mut self,
+        mut db: Option<&mut AssetDb>,
+        cache: Option<&mut DerivedCache>,
+    ) -> Result<WatchChangeSet, AssetDbError> {
         if !self.root.exists() {
             return Err(AssetDbError::NotFound(format!(
                 "watch root does not exist: {}",
@@ -252,6 +266,20 @@ impl AssetWatcher {
                 pending.push((change, payload_opt));
             }
             new_tracked.insert(uri, state);
+        }
+
+        // Compare content across the whole poll so a rename or a shared texture
+        // keeps its cached work. Evict before publishing any changes to consumers.
+        if let Some(cache) = cache
+            && (!pending.is_empty() || self.tracked.len() != new_tracked.len())
+        {
+            let mut retired: BTreeSet<_> = self.tracked.values().map(|s| &s.sha256).collect();
+            for state in new_tracked.values() {
+                retired.remove(&state.sha256);
+            }
+            for digest in retired {
+                cache.invalidate_source(digest)?;
+            }
         }
 
         let mut dependents = BTreeSet::new();

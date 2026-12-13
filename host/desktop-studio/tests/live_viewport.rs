@@ -402,3 +402,101 @@ fn section17_interactive_viewport_benchmark_1280x720() {
         peak_rss_mib
     );
 }
+
+mod watched_cache {
+    use super::StudioAssetSync;
+    use asset_db::{
+        AdvisoryFileLock, DerivedCache, DerivedKey, LockPolicy, ProvenanceRecord, sha256_hex,
+    };
+    use editor_shell::viewport_state::ViewportInspectorState;
+    use std::{collections::BTreeMap, fs};
+
+    fn setup(name: &str) -> (StudioAssetSync, ViewportInspectorState) {
+        let base = std::env::temp_dir().join(format!(
+            "bs-watched-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut sync = StudioAssetSync::open(&base.join("src"), &base.join("cache")).unwrap();
+        let mut inspector = ViewportInspectorState::default();
+        fs::write(sync.root.join("a.png"), b"old").unwrap();
+        assert_eq!(sync.poll_changes(&mut inspector).unwrap().len(), 1);
+        (sync, inspector)
+    }
+
+    fn seed(sync: &mut StudioAssetSync, source: &[u8]) -> DerivedKey {
+        let sha = sha256_hex(source);
+        let key = DerivedKey::from_params(&sha, "preview", b"8x8").unwrap();
+        let provenance = ProvenanceRecord::new("test", "1", "preview", vec![sha], BTreeMap::new());
+        sync.derived_cache
+            .put(key.clone(), b"cached preview", provenance)
+            .unwrap();
+        key
+    }
+
+    #[test]
+    fn watched_cache_retires_only_the_outgoing_revision() {
+        let (mut sync, mut inspector) = setup("replace");
+        let old = seed(&mut sync, b"old");
+        let incoming = seed(&mut sync, b"new revision");
+        let unaffected = seed(&mut sync, b"unrelated");
+        fs::write(sync.root.join("a.png"), b"new revision").unwrap();
+        assert_eq!(sync.poll_changes(&mut inspector).unwrap().len(), 1);
+        let mut disk = DerivedCache::open(sync.derived_cache.root()).unwrap();
+        assert_eq!(
+            [&old, &incoming, &unaffected].map(|k| disk.get_bytes(k).unwrap()),
+            [
+                None,
+                Some(b"cached preview".to_vec()),
+                Some(b"cached preview".to_vec())
+            ]
+        );
+        assert!(sync.poll_changes(&mut inspector).unwrap().is_empty());
+        assert_eq!(inspector.watcher.reload_count, 2);
+    }
+
+    #[test]
+    fn watched_cache_preserves_a_shared_digest_until_the_last_file_is_gone() {
+        let (mut sync, mut inspector) = setup("delete");
+        fs::write(sync.root.join("b.png"), b"old").unwrap();
+        sync.poll_changes(&mut inspector).unwrap();
+        let key = seed(&mut sync, b"old");
+        for (name, count) in [("a.png", 1), ("b.png", 0)] {
+            fs::rename(sync.root.join(name), sync.root.join(format!(".{name}"))).unwrap();
+            assert!(sync.poll_changes(&mut inspector).unwrap().is_empty());
+            assert_eq!(sync.db.asset_count(), count);
+            assert_eq!(
+                sync.derived_cache.get_bytes(&key).unwrap().is_some(),
+                count == 1
+            );
+        }
+    }
+
+    #[test]
+    fn watched_cache_lock_failure_does_not_consume_an_edit() {
+        let (mut sync, mut inspector) = setup("retry");
+        let key = seed(&mut sync, b"old");
+        let policy = LockPolicy {
+            timeout_ms: 0,
+            ..LockPolicy::default()
+        };
+        sync.derived_cache =
+            DerivedCache::open_with_policy(sync.derived_cache.root(), policy).unwrap();
+        let lock =
+            AdvisoryFileLock::acquire(sync.derived_cache.root().join("cache.lock"), "test", policy)
+                .unwrap();
+        fs::write(sync.root.join("a.png"), b"replacement").unwrap();
+        let error = sync.poll_changes(&mut inspector).unwrap_err();
+        assert!(error.contains("cache.lock"), "{error}");
+        assert_eq!(&*sync.db.records().next().unwrap().payload, b"old");
+        assert_eq!(inspector.watcher.reload_count, 1);
+        lock.release().unwrap();
+        assert_eq!(sync.poll_changes(&mut inspector).unwrap().len(), 1);
+        assert!(sync.derived_cache.get_bytes(&key).unwrap().is_none());
+        assert_eq!(&*sync.db.records().next().unwrap().payload, b"replacement");
+        assert_eq!(inspector.watcher.reload_count, 2);
+    }
+}

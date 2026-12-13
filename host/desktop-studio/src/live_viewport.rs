@@ -86,7 +86,7 @@ impl StudioAssetSync {
     ) -> Result<Vec<(String, AssetKind, PathBuf)>, String> {
         let change_set = self
             .watcher
-            .poll(&mut self.db)
+            .poll_with_cache(&mut self.db, &mut self.derived_cache)
             .map_err(|e| format!("AssetWatcher poll failed: {e}"))?;
 
         inspector.watcher.enabled = true;
@@ -97,7 +97,6 @@ impl StudioAssetSync {
         let mut reloaded = Vec::new();
         for ch in &change_set.changes {
             if matches!(ch.change, WatchChangeKind::Created | WatchChangeKind::Modified) {
-                let _ = self.derived_cache.invalidate_source(&ch.sha256);
                 let mut pmap = BTreeMap::new();
                 pmap.insert("uri".to_string(), ch.uri.clone());
                 let prov = ProvenanceRecord::new(
