@@ -1,5 +1,5 @@
 //! Linear workflow, binary ICC profiles, OCIO view transforms, validated processing boundary,
-//! and strict multi-app color acceptance comparator (Node 1.11, std-only).
+//! and shared native OpenColorIO display references (Node 1.11).
 
 pub mod acceptance;
 pub mod boundary;
@@ -9,4 +9,5 @@ pub mod linear;
 pub mod ocio;
 pub mod ocio_lut;
 pub mod ocio_native;
+pub mod reference;
 pub mod service;
