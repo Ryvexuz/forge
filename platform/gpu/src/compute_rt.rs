@@ -1512,7 +1512,10 @@ fn rand_f32_cpu(state: &mut u32) -> f32 {
 
 #[inline]
 fn init_rng_cpu(px: u32, py: u32, sample_idx: u32, base_seed: u32) -> u32 {
-    let s = pcg_hash_cpu(px ^ pcg_hash_cpu(py) ^ pcg_hash_cpu(sample_idx) ^ pcg_hash_cpu(base_seed));
+    // Mix dimensions in order. XOR of independent hashes aliases (row, sample) and
+    // (sample, row), and repeats entire paths when the seed equals the sample index.
+    let sequence = pcg_hash_cpu(sample_idx ^ pcg_hash_cpu(base_seed));
+    let s = pcg_hash_cpu(px ^ pcg_hash_cpu(py ^ sequence));
     if s == 0 { 1 } else { s }
 }
 
@@ -3154,6 +3157,19 @@ fn aces_filmic_cpu(rgb: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rng_distinguishes_row_sample_and_seed() {
+        let mut paths = std::collections::HashSet::new();
+        for seed in [17, 41, 83, 139] {
+            for row in 0..40 {
+                for sample in 0..1024 {
+                    let state = init_rng_cpu(11, row, sample, seed);
+                    assert!(paths.insert(state), "duplicate row={row} sample={sample} seed={seed}");
+                }
+            }
+        }
+    }
 
     fn straight_link(material: GpuRtMaterial, slab: bool) -> [f32; 3] {
         let mut scene = RtScene::new();

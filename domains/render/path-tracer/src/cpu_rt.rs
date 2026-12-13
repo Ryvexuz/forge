@@ -121,7 +121,9 @@ fn rand_f32(state: &mut u32) -> f32 {
 
 #[inline]
 fn init_rng(px: u32, py: u32, sample_idx: u32, base_seed: u32) -> u32 {
-    let s = pcg_hash(px ^ pcg_hash(py) ^ pcg_hash(sample_idx) ^ pcg_hash(base_seed));
+    // Same ordered dimension mix as compute_rt and both GPU paths.
+    let sequence = pcg_hash(sample_idx ^ pcg_hash(base_seed));
+    let s = pcg_hash(px ^ pcg_hash(py ^ sequence));
     if s == 0 { 1 } else { s }
 }
 

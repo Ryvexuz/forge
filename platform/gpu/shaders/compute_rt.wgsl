@@ -202,7 +202,8 @@ fn rand_f32(state: ptr<function, u32>) -> f32 {
 }
 
 fn init_rng(px: u32, py: u32, sample_idx: u32, base_seed: u32) -> u32 {
-    var s = pcg_hash(px ^ pcg_hash(py) ^ pcg_hash(sample_idx) ^ pcg_hash(base_seed));
+    let sequence = pcg_hash(sample_idx ^ pcg_hash(base_seed));
+    var s = pcg_hash(px ^ pcg_hash(py ^ sequence));
     if (s == 0u) {
         s = 1u;
     }
