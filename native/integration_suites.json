@@ -1,0 +1,11 @@
+[
+  ["mediaio", "ffmpeg_native", 5],
+  ["audio-dsp", "plugin", 5],
+  ["debugger-profiler", "lldb_dap_e2e", 6],
+  ["color", "ocio_native", 6],
+  ["brep-kernel", "occt_native", 4],
+  ["gis-core", "proj_gdal_native", 5],
+  ["scene", "openusd_bridge", 4],
+  ["mediaio", "denoise", 4],
+  ["path-tracer", "embree_adversarial", 3]
+]

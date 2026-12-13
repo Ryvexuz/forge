@@ -93,17 +93,11 @@ jobs:
           @'
           import json, pathlib, re, subprocess, sys
 
-          required = [
-              ("mediaio", "ffmpeg_native", 5),
-              ("audio-dsp", "plugin", 5),
-              ("debugger-profiler", "lldb_dap_e2e", 6),
-              ("color", "ocio_native", 6),
-              ("brep-kernel", "occt_native", 4),
-              ("gis-core", "proj_gdal_native", 5),
-              ("scene", "openusd_bridge", 4),
-              ("mediaio", "denoise", 4),
-              ("path-tracer", "embree_adversarial", 3),
-          ]
+          required = json.loads(pathlib.Path("native/integration_suites.json").read_text(encoding="utf-8"))
+          if len(required) < 9 or len({(pkg, test) for pkg, test, _ in required}) != len(required):
+              raise SystemExit("missing or duplicate required native suites")
+          if any(type(minimum) is not int or minimum < 1 for _, _, minimum in required):
+              raise SystemExit("invalid native suite minimum")
 
           proc = subprocess.Popen(
               ["cargo", "test", "--locked", "--workspace"],
@@ -145,7 +139,7 @@ jobs:
               exe_to_suite[exe] = (pkg, tname)
 
           running_re = re.compile(r"^\s*Running\s+.+?\((.+)\)\s*$")
-          summary_re = re.compile(r"test result:\s+ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+(\d+)\s+ignored")
+          summary_re = re.compile(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+(\d+)\s+ignored;\s+0\s+measured;\s+0\s+filtered out")
           seen = {}
           current = None
           for line in lines:
