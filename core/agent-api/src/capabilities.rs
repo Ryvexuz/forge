@@ -627,6 +627,7 @@ impl CapabilityRegistry {
                 param("width", "integer", true, "Image width in pixels", &[], Some(1.0), Some(8192.0)),
                 param("height", "integer", true, "Image height in pixels", &[], Some(1.0), Some(8192.0)),
                 param("samples_per_pixel", "integer", true, "Path-tracer SPP", &[], Some(1.0), Some(4096.0)),
+                param("aovs", "string[]", true, "Unique auxiliary outputs for InvokeRender", &["albedo", "normal", "beauty", "radiance"], None, None),
                 param("seed", "integer", true, "Deterministic RNG seed", &[], Some(0.0), None),
             ],
             backends: vec![
@@ -791,7 +792,7 @@ impl CapabilityRegistry {
                     "FirstParty",
                     "platform/mediaio::upscale",
                     BackendMaturity::Evaluated,
-                    "Explicitly gated generative enhancement slot (disabled by default)",
+                    "Reserved generative enhancement slot. No executable backend is installed.",
                     false,
                 ),
             ],
@@ -858,7 +859,7 @@ impl CapabilityRegistry {
         reg.register(CapabilityDescriptor {
             id: "asset_db.query".into(),
             domain: CapabilityDomain::AssetDbQueries,
-            summary: "Inspect assets, SHA-256 content hashes, dependency DAG edges, transitive invalidations, and rkyv/lz4 snapshots.".into(),
+            summary: "Inspect assets, SHA-256 hashes and dependency edges. The rkyv_lz4 snapshot action writes an asset unless dry_run is true.".into(),
             supported_formats: vec_str(&["bsdb-v1", "bsdc-v1", "bsdc-rkyv-lz4", "json"]),
             supported_features: vec_str(&[
                 "uri_prefix_scan",
@@ -902,10 +903,12 @@ impl CapabilityRegistry {
                 max_batch_items: 1024,
             },
             permission: PermissionBoundary {
-                scope: PermissionScope::ReadOnly,
+                // The capability covers both pure queries and a snapshot writer.
+                // The individual provider contracts narrow this upper bound.
+                scope: PermissionScope::SceneMutate,
                 requires_explicit_approval: false,
                 allow_generative_hallucination: false,
-                allowed_modes: vec_str(&["read_only"]),
+                allowed_modes: vec_str(&["read_only", "snapshot_publish"]),
                 denied_operations: vec_str(&["raw_blob_delete"]),
             },
         });
@@ -2170,6 +2173,14 @@ impl CapabilityContract {
                     }
                 }
             }
+        }
+        if self.output_shape.produces_output_uri
+            && let Some(uri) = validated.get_str("output_uri")
+            && (uri.trim().is_empty() || uri.contains('\0'))
+        {
+            return Err(AgentError::ValidationFailed(
+                "output_uri must be nonblank and contain no NUL".into(),
+            ));
         }
         Ok(validated)
     }

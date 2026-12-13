@@ -13,6 +13,24 @@ use crate::json::{
     obj_req_str_vec, parse_json, str_list_json, to_json_canonical, to_json_pretty,
 };
 
+// A duplicate field must not override an earlier policy flag or output destination.
+// Preserve the foundation parser's normal depth and integer overflow rules.
+fn parse_request_json(json: &str) -> Result<JsonValue, AgentError> {
+    let options = foundation::json::JsonOptions {
+        reject_duplicate_keys: true,
+        ..Default::default()
+    };
+    foundation::json::parse_json_with_options(json, options)
+        .map_err(|err| AgentError::SerializationError(err.0))
+}
+
+fn check_keys(map: &BTreeMap<String, JsonValue>, allowed: &[&str]) -> Result<(), AgentError> {
+    if let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(AgentError::ValidationFailed(format!("unknown field '{key}'")));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FidelityMode {
     FaithfulReconstruction,
@@ -140,6 +158,10 @@ impl ControlledComparisonSpec {
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
         let map = val.req_object()?;
+        check_keys(map, &[
+            "comparison_id", "reference_uri", "candidate_uris", "metrics", "locked_seed",
+            "locked_camera_id", "roi_crop", "fidelity_mode", "pass_thresholds",
+        ])?;
         let roi_crop = match map.get("roi_crop") {
             None | Some(JsonValue::Null) => None,
             Some(v) => {
@@ -187,7 +209,7 @@ impl ControlledComparisonSpec {
     }
 
     pub fn from_json(json: &str) -> Result<Self, AgentError> {
-        Self::from_json_value(&parse_json(json)?)
+        Self::from_json_value(&parse_request_json(json)?)
     }
 }
 
@@ -426,6 +448,21 @@ impl AgentOperation {
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
         let map = val.req_object()?;
         let kind = obj_req_str(map, "kind")?;
+        // Only params and pass_thresholds are open maps. Their own contracts
+        // perform validation after the target has been selected.
+        let fields: &[&str] = match kind {
+            "inspect_capabilities" => &["kind", "domain"],
+            "configure_scene" => &["kind", "entity_id", "role", "position", "scale", "rotation_deg", "visible"],
+            "configure_material" => &["kind", "entity_id", "material_name", "base_color", "roughness", "metallic", "albedo_texture_uri"],
+            "configure_lighting" => &["kind", "light_id", "light_type", "direction_or_pos", "color_rgb", "intensity", "environment_hdri_uri"],
+            "invoke_render" => &["kind", "output_uri", "width", "height", "samples_per_pixel", "aovs", "seed"],
+            "invoke_enhancement" => &["kind", "input_uri", "output_uri", "scale_factor", "fidelity_mode", "algorithm", "denoise"],
+            "run_controlled_comparison" => &["kind", "spec"],
+            "query_asset_db" => &["kind", "uri_prefix", "asset_kind", "include_dependents_of"],
+            "invoke_backend" => &["kind", "capability_id", "backend_id", "action", "params"],
+            other => return Err(AgentError::UnsupportedCapability(format!("unknown operation kind '{other}'"))),
+        };
+        check_keys(map, fields)?;
         match kind {
             "inspect_capabilities" => {
                 let domain = match obj_opt_str(map, "domain")? {
@@ -510,6 +547,15 @@ pub struct AgentRequest {
 }
 
 impl AgentRequest {
+    pub(crate) fn validate_id(id: &str) -> Result<(), AgentError> {
+        if id.trim().is_empty() || id.contains('\0') {
+            return Err(AgentError::ValidationFailed(
+                "request_id must be nonblank and contain no NUL".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(request_id: impl Into<String>, operation: AgentOperation) -> Self {
         Self {
             schema_version: CAPABILITY_SCHEMA_VERSION.to_string(),
@@ -536,8 +582,10 @@ impl AgentRequest {
 
     pub fn from_json_value(val: &JsonValue) -> Result<Self, AgentError> {
         let map = val.req_object()?;
+        check_keys(map, &["schema_version", "request_id", "dry_run", "operation"])?;
         let schema_version = obj_req_str(map, "schema_version")?.to_string();
         let request_id = obj_req_str(map, "request_id")?.to_string();
+        Self::validate_id(&request_id)?;
         let dry_run = match map.get("dry_run") {
             None => false,
             Some(v) => v.req_bool()?,
@@ -560,7 +608,7 @@ impl AgentRequest {
     }
 
     pub fn from_json(json: &str) -> Result<Self, AgentError> {
-        Self::from_json_value(&parse_json(json)?)
+        Self::from_json_value(&parse_request_json(json)?)
     }
 }
 

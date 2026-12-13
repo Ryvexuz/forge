@@ -286,6 +286,8 @@ impl CapabilityPipeline {
 
     /// Dispatches a capability backend invocation directly through Desktop Studio's unified
     /// [`ProviderRegistry`] without constructing an external JSON request.
+    /// With no backend specified the legacy helper spelling `default_dispatch` selects
+    /// the default provider's sole action. Wire requests always require an advertised action.
     pub fn dispatch_backend(
         &self,
         session: &mut AgentSession,
@@ -294,12 +296,23 @@ impl CapabilityPipeline {
         action: impl Into<String>,
         params: BTreeMap<String, JsonValue>,
     ) -> Result<BackendExecutionReport, AgentError> {
+        let capability_id = capability_id.into();
+        let mut action = action.into();
+        if backend_id.is_none() && action == "default_dispatch" {
+            let actions = &self.registry.select(&capability_id, None)?.contract().actions;
+            let [only] = actions.as_slice() else {
+                return Err(AgentError::ValidationFailed(
+                    "default provider requires an explicit action".into(),
+                ));
+            };
+            action.clone_from(only);
+        }
         let req = AgentRequest::new(
             "studio-dispatch",
             AgentOperation::InvokeBackend {
-                capability_id: capability_id.into(),
+                capability_id,
                 backend_id: backend_id.map(str::to_string),
-                action: action.into(),
+                action,
                 params,
             },
         );
@@ -604,6 +617,18 @@ impl CapabilityPipeline {
         let byte_len = encoded.len();
 
         if !dry_run {
+            // Resolve the whole bundle before the first write. A new AOV in the
+            // protocol must not be silently filled with beauty pixels here.
+            let mut planes = Vec::new();
+            for aov in &aovs {
+                let plane = match aov.as_str() {
+                    "albedo" => &out.albedo,
+                    "normal" => &out.normal,
+                    "beauty" | "radiance" => &out.radiance,
+                    _ => return Err(AgentError::UnsupportedCapability(format!("unsupported aov '{aov}'"))),
+                };
+                planes.push((aov, plane));
+            }
             let mut meta = BTreeMap::new();
             meta.insert("engine".into(), "path-tracer::render_candidate".into());
             meta.insert("width".into(), width.to_string());
@@ -616,12 +641,7 @@ impl CapabilityPipeline {
                 encoded,
                 meta,
             );
-            for aov in &aovs {
-                let aov_vec = match aov.as_str() {
-                    "albedo" => &out.albedo,
-                    "normal" => &out.normal,
-                    _ => &out.radiance,
-                };
+            for (aov, aov_vec) in planes {
                 let aov_bytes = encode_hdr_frame(width, height, &pack_vec3_rgba32f(aov_vec));
                 let aov_id = session.doc.db.upsert(
                     format!("{output_uri}.aov.{aov}"),
@@ -659,6 +679,14 @@ impl CapabilityPipeline {
         algorithm: String,
         denoise: bool,
     ) -> Result<ResponsePayload, AgentError> {
+        let algo = match algorithm.to_ascii_lowercase().as_str() {
+            "lanczos3" => UpscaleAlgorithm::Lanczos3,
+            "mitchell" | "mitchell_netravali" => UpscaleAlgorithm::MitchellNetravali,
+            "edge" | "edge_directed" => UpscaleAlgorithm::EdgeDirected,
+            _ => return Err(AgentError::UnsupportedCapability(format!(
+                "enhancement algorithm '{algorithm}' is not installed"
+            ))),
+        };
         let input_rec = session
             .doc
             .db
@@ -715,11 +743,6 @@ impl CapabilityPipeline {
         }
 
         if scale_factor > 1 {
-            let algo = match algorithm.to_ascii_lowercase().as_str() {
-                "mitchell" | "mitchell_netravali" => UpscaleAlgorithm::MitchellNetravali,
-                "edge" | "edge_directed" => UpscaleAlgorithm::EdgeDirected,
-                _ => UpscaleAlgorithm::Lanczos3,
-            };
             buf = upscale_rgba32f(&buf, in_w, in_h, out_w, out_h, algo, 1)
                 .map_err(|e| AgentError::ValidationFailed(e.to_string()))?;
         }
@@ -887,7 +910,14 @@ impl CapabilityPipeline {
         let provider = self
             .registry
             .select(&capability_id, requested_backend.as_deref())?;
-        let validated = provider.contract().validate(&params)?;
+        let contract = provider.contract();
+        if !contract.actions.contains(&action) {
+            return Err(AgentError::UnsupportedCapability(format!(
+                "unknown action for {}/{}; expected one of: {}",
+                contract.capability_id, contract.backend_id, contract.actions.join(", ")
+            )));
+        }
+        let validated = contract.validate(&params)?;
         let outcome = provider.execute_in_session(session, dry_run, &validated)?;
         Ok(ResponsePayload::BackendCompleted(outcome.into_report(action)))
     }

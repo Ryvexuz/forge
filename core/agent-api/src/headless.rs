@@ -48,6 +48,7 @@ pub struct CapabilityPolicy {
 /// Validates schema version, capability policy, resource budgets, and parameter bounds
 /// for any `v1` [`AgentRequest`] without mutating session state or running compute backends.
 pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(), AgentError> {
+    AgentRequest::validate_id(&req.request_id)?;
     if req.schema_version != CAPABILITY_SCHEMA_VERSION {
         return Err(AgentError::UnsupportedSchemaVersion(
             req.schema_version.clone(),
@@ -168,13 +169,23 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
             width,
             height,
             samples_per_pixel,
+            aovs,
             ..
         } => {
             check_cap_allowed(session, "rendering.invoke_headless")?;
-            if output_uri.trim().is_empty() {
+            if output_uri.trim().is_empty() || output_uri.contains('\0') {
                 return Err(AgentError::ValidationFailed(
-                    "output_uri must not be empty".to_string(),
+                    "output_uri must be nonblank and contain no NUL".to_string(),
                 ));
+            }
+            for (i, name) in aovs.iter().enumerate() {
+                if !matches!(name.as_str(), "albedo" | "normal" | "beauty" | "radiance")
+                    || aovs[..i].contains(name)
+                {
+                    return Err(AgentError::ValidationFailed(format!(
+                        "unsupported or duplicate aovs entry '{name}'"
+                    )));
+                }
             }
             let cap = session
                 .capabilities
@@ -230,9 +241,9 @@ pub fn preflight_request(session: &AgentSession, req: &AgentRequest) -> Result<(
                     "scale_factor {scale_factor} must be in 1..=8"
                 )));
             }
-            if input_uri.trim().is_empty() || output_uri.trim().is_empty() {
+            if [input_uri, output_uri].iter().any(|uri| uri.trim().is_empty() || uri.contains('\0')) {
                 return Err(AgentError::ValidationFailed(
-                    "input_uri and output_uri must not be empty".to_string(),
+                    "input_uri and output_uri must be nonblank and contain no NUL".to_string(),
                 ));
             }
             Ok(())

@@ -462,7 +462,7 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
     let mut unknown_p = BTreeMap::new();
     unknown_p.insert("bogus_key".to_string(), JsonValue::Int(1));
     let err = pipe
-        .dispatch_backend(&mut sess, "numerics.compute", Some("faer"), "solve", unknown_p)
+        .dispatch_backend(&mut sess, "numerics.compute", Some("faer"), "solve_linear", unknown_p)
         .unwrap_err();
     assert!(
         err.to_string().contains("bogus_key"),
@@ -473,7 +473,7 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
     let mut bad_type = BTreeMap::new();
     bad_type.insert("size".to_string(), JsonValue::String("not-an-int".into()));
     let err = pipe
-        .dispatch_backend(&mut sess, "numerics.compute", Some("faer"), "solve", bad_type)
+        .dispatch_backend(&mut sess, "numerics.compute", Some("faer"), "solve_linear", bad_type)
         .unwrap_err();
     assert!(
         err.to_string().contains("size"),
@@ -481,18 +481,18 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
     );
 
     // 3. Non-finite floats (NaN / +Inf / -Inf) must be rejected on all float parameters.
-    for (cap, backend, key, val) in [
-        ("nodegraph.execute_wasm", "wasmi_sandbox", "a", f64::NAN),
-        ("nodegraph.execute_wasm", "wasmi_sandbox", "b", f64::INFINITY),
-        ("physics.rigid_body", "builtin_pgs", "drop_height_m", f64::NAN),
-        ("physics.rigid_body", "builtin_pgs", "dt_s", f64::INFINITY),
-        ("physics.rigid_body", "builtin_pgs", "dt_s", f64::NEG_INFINITY),
-        ("numerics.compute", "nedo_fairing", "stiff_ratio", f64::NAN),
+    for (cap, backend, action, key, val) in [
+        ("nodegraph.execute_wasm", "wasmi_sandbox", "eval_node", "a", f64::NAN),
+        ("nodegraph.execute_wasm", "wasmi_sandbox", "eval_node", "b", f64::INFINITY),
+        ("physics.rigid_body", "builtin_pgs", "step_drop", "drop_height_m", f64::NAN),
+        ("physics.rigid_body", "builtin_pgs", "step_drop", "dt_s", f64::INFINITY),
+        ("physics.rigid_body", "builtin_pgs", "step_drop", "dt_s", f64::NEG_INFINITY),
+        ("numerics.compute", "nedo_fairing", "mesh_fairing", "stiff_ratio", f64::NAN),
     ] {
         let mut p = BTreeMap::new();
         p.insert(key.to_string(), JsonValue::Float(val));
         let err = pipe
-            .dispatch_backend(&mut sess, cap, Some(backend), "run", p)
+            .dispatch_backend(&mut sess, cap, Some(backend), action, p)
             .unwrap_err();
         assert!(
             err.to_string().contains(key),
@@ -509,7 +509,7 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
                 &mut sess,
                 "nodegraph.execute_wasm",
                 Some("wasmi_sandbox"),
-                "eval",
+                "eval_node",
                 p,
             )
             .unwrap_err();
@@ -528,7 +528,7 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
             &mut sess,
             "nodegraph.execute_wasm",
             Some("wasmi_sandbox"),
-            "eval",
+            "eval_node",
             p_big,
         )
         .unwrap_err();
@@ -548,7 +548,7 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
             &mut sess,
             "nodegraph.execute_wasm",
             Some("wasmi_sandbox"),
-            "eval",
+            "eval_node",
             p_mem,
         )
         .unwrap_err();
@@ -581,7 +581,7 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
             &mut sess,
             "nodegraph.execute_wasm",
             Some("wasmi_sandbox"),
-            "eval",
+            "eval_node",
             p_loop,
         )
         .unwrap_err();
@@ -611,7 +611,7 @@ fn capability_pipeline_wave7a_security_bounds_and_strict_param_validation() {
             &mut sess,
             "nodegraph.execute_wasm",
             Some("wasmi_sandbox"),
-            "eval",
+            "eval_node",
             p_oom,
         )
         .unwrap_err();
@@ -703,7 +703,7 @@ fn provider_registry_deterministic_selection_and_honest_maturity() {
             &mut sess,
             "rendering.invoke_headless",
             Some("bvh_reference"),
-            "render",
+            "render_candidate",
             bad_seed,
         )
         .unwrap_err();
@@ -716,7 +716,7 @@ fn provider_registry_deterministic_selection_and_honest_maturity() {
             &mut sess,
             "code_intel.analyze",
             Some("tree_sitter_cst"),
-            "parse",
+            "parse_cst",
             bad_lang,
         )
         .unwrap_err();
@@ -729,7 +729,7 @@ fn provider_registry_deterministic_selection_and_honest_maturity() {
             &mut sess,
             "simulation.fem",
             Some("fem_nonlinear_nedo"),
-            "solve",
+            "solve_hyperelastic",
             bad_model,
         )
         .unwrap_err();

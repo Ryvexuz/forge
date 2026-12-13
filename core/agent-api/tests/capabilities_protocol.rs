@@ -209,6 +209,11 @@ fn headless_l0_protocol_configures_scene_queries_db_and_rejects_unwired_compute(
     };
     let spec_roundtrip = ControlledComparisonSpec::from_json(&spec.to_json().unwrap()).unwrap();
     assert_eq!(spec_roundtrip, spec);
+    let extra = spec.to_json().unwrap().replace(
+        "\"locked_seed\":",
+        "\"lock_seed\":99,\"locked_seed\":",
+    );
+    assert!(ControlledComparisonSpec::from_json(&extra).unwrap_err().to_string().contains("lock_seed"));
 
     let cmp_req = AgentRequest::new("req-7", AgentOperation::RunControlledComparison { spec });
     assert!(sess.preflight_request(&cmp_req).is_ok());
@@ -575,4 +580,92 @@ fn provider_registry_deterministic_selection_and_contract_validation() {
         sess.preflight_request(&cmp_req),
         Err(AgentError::ValidationFailed(_))
     ));
+}
+
+fn scene_request() -> AgentRequest {
+    AgentRequest::new(
+        "api01-scene",
+        AgentOperation::ConfigureScene {
+            entity_id: "box".into(),
+            role: "geometry".into(),
+            position: [0.0; 3],
+            scale: [1.0; 3],
+            rotation_deg: [0.0; 3],
+            visible: true,
+        },
+    )
+}
+
+fn assert_rejected_scene(json: &str, field: &str) {
+    let mut session = AgentSession::new(PolicyBudget::default());
+    let response = AgentResponse::from_json(&session.execute_json(json)).unwrap();
+    assert_eq!(session.entity_count(), 0, "{field} modified the scene");
+    assert_eq!(session.doc.db.asset_count(), 0, "{field} created an asset");
+    assert_eq!(response.status, ResponseStatus::Error);
+    let err = response.error.unwrap();
+    assert!(err.message.contains(field), "{err:?}");
+}
+
+#[test]
+fn api01_misspelled_dry_run_cannot_commit() {
+    let mut request = scene_request();
+    request.dry_run = true;
+    let json = request.to_json().unwrap();
+    assert_rejected_scene(&json.replace("dry_run", "dry_rnu"), "dry_rnu");
+    let mut session = AgentSession::new(PolicyBudget::default());
+    let response = AgentResponse::from_json(&session.execute_json(&json)).unwrap();
+    assert_eq!(response.status, ResponseStatus::Ok);
+    assert_eq!(session.doc.db.asset_count(), 0);
+    let commit =
+        AgentResponse::from_json(&session.execute_json(&scene_request().to_json().unwrap()))
+            .unwrap();
+    let Some(ResponsePayload::SceneConfigured {
+        asset_id,
+        version,
+        entity_id,
+    }) = commit.payload
+    else {
+        panic!("missing scene result")
+    };
+    let record = session.doc.db.get_by_uri("scene://entities/box").unwrap();
+    assert_eq!(entity_id, "box");
+    assert_eq!((asset_id, version), (record.id.0, record.version));
+}
+
+#[test]
+fn api01_unknown_operation_fields_are_not_ignored() {
+    let json = scene_request().to_json().unwrap();
+    assert_rejected_scene(
+        &json.replace(r#""visible":"#, r#""visble":false,"visible":"#),
+        "visble",
+    );
+}
+
+#[test]
+fn api01_duplicate_json_keys_are_rejected_before_writes() {
+    let json = scene_request().to_json().unwrap();
+    assert_rejected_scene(
+        &json.replace(r#""dry_run":"#, r#""dry_run":true,"dry_run":"#),
+        "dry_run",
+    );
+    assert_rejected_scene(
+        &json.replace(r#""visible":"#, r#""vis\u0069ble":false,"visible":"#),
+        "visible",
+    );
+    let backend = r#"{"schema_version":"v1","request_id":"b","operation":{"kind":"invoke_backend","capability_id":"asset_db.query","action":"snapshot_roundtrip","params":{"nodes":4,"nodes":8}}}"#;
+    let err = AgentRequest::from_json(backend).unwrap_err();
+    assert!(err.to_string().contains("nodes"), "{err}");
+}
+
+#[test]
+fn api01_blank_request_id_cannot_mutate_the_scene() {
+    let mut req = scene_request();
+    req.request_id = " \t".into();
+    assert_rejected_scene(&req.to_json().unwrap(), "request_id");
+    let mut session = AgentSession::new(PolicyBudget::default());
+    let response = session.execute_request(req);
+    assert_eq!(session.entity_count(), 0);
+    assert_eq!(session.doc.db.asset_count(), 0);
+    assert_eq!(response.status, ResponseStatus::Error);
+    assert!(response.error.unwrap().message.contains("request_id"));
 }

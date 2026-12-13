@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use agent_api::{
     AgentError, AgentSession, CapabilityContract, CapabilityOutcome, CapabilityProvider,
     ContractParameter, OutputFieldSpec, OutputShapeSpec, PolicyBudget, ProviderRegistry,
-    ValidatedParams,
+    PermissionScope, ValidatedParams,
 };
 use asset_db::{
     AssetKind, DEFAULT_MAX_DECOMPRESSED_BYTES, PackedCsrGraph, PackedCsrGraphSnapshot,
@@ -27,7 +27,7 @@ pub struct RkyvLz4Provider {
 
 impl RkyvLz4Provider {
     pub fn new() -> Self {
-        let contract = contract_from_registry(
+        let mut contract = contract_from_registry(
             "asset_db.query",
             "rkyv_lz4",
             &["snapshot_roundtrip"],
@@ -66,6 +66,7 @@ impl RkyvLz4Provider {
                 "decompression_size_guard",
             ],
         );
+        contract.permission.allowed_modes = vec!["snapshot_publish".into()];
         Self { contract }
     }
 }
@@ -168,7 +169,7 @@ pub struct BsdbV1Provider {
 
 impl BsdbV1Provider {
     pub fn new() -> Self {
-        let contract = contract_from_registry(
+        let mut contract = contract_from_registry(
             "asset_db.query",
             "bsdb_v1",
             &["count_assets"],
@@ -184,6 +185,8 @@ impl BsdbV1Provider {
             ),
             &["reject_unknown_keys", "read_only"],
         );
+        contract.permission.scope = PermissionScope::ReadOnly;
+        contract.permission.allowed_modes = vec!["read_only".into()];
         Self { contract }
     }
 }
