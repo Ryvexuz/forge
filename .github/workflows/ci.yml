@@ -90,78 +90,9 @@ jobs:
         working-directory: projects/forge
         shell: pwsh
         run: |
-          @'
-          import json, pathlib, re, subprocess, sys
-
-          required = json.loads(pathlib.Path("native/integration_suites.json").read_text(encoding="utf-8"))
-          if len(required) < 9 or len({(pkg, test) for pkg, test, _ in required}) != len(required):
-              raise SystemExit("missing or duplicate required native suites")
-          if any(type(minimum) is not int or minimum < 1 for _, _, minimum in required):
-              raise SystemExit("invalid native suite minimum")
-
-          proc = subprocess.Popen(
-              ["cargo", "test", "--locked", "--workspace"],
-              stdout=subprocess.PIPE,
-              stderr=subprocess.STDOUT,
-              text=True,
-              encoding="utf-8",
-              errors="replace",
-          )
-          lines = []
-          for line in proc.stdout:
-              sys.stdout.write(line)
-              lines.append(line)
-          rc = proc.wait()
-          if rc != 0:
-              bad = [l.strip() for l in lines if any(m in l for m in ("FAILED", "panicked at", "error[", "error: test failed"))]
-              msg = " | ".join(bad[:8]) if bad else " | ".join(l.strip() for l in lines[-12:])
-              print(f"::error title=cargo test failure::{msg}")
-              sys.exit(rc)
-
-          meta = subprocess.run(
-              ["cargo", "test", "--locked", "--workspace", "--no-run", "--message-format=json"],
-              capture_output=True,
-              text=True,
-              encoding="utf-8",
-              errors="replace",
-              check=True,
-          )
-          exe_to_suite = {}
-          for raw in meta.stdout.splitlines():
-              if not raw.startswith("{"):
-                  continue
-              d = json.loads(raw)
-              if d.get("reason") != "compiler-artifact" or not d.get("executable"):
-                  continue
-              pkg = d["package_id"].split("#")[0].split("/")[-1].split("@")[0].split(" ")[0]
-              tname = d["target"]["name"]
-              exe = pathlib.Path(d["executable"]).name.lower()
-              exe_to_suite[exe] = (pkg, tname)
-
-          running_re = re.compile(r"^\s*Running\s+.+?\((.+)\)\s*$")
-          summary_re = re.compile(r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+(\d+)\s+ignored;\s+0\s+measured;\s+0\s+filtered out")
-          seen = {}
-          current = None
-          for line in lines:
-              m_run = running_re.match(line)
-              if m_run:
-                  exe_name = pathlib.Path(m_run.group(1).strip()).name.lower()
-                  current = exe_to_suite.get(exe_name)
-                  continue
-              m_sum = summary_re.search(line)
-              if m_sum and current is not None:
-                  seen[current] = (int(m_sum.group(1)), int(m_sum.group(2)))
-                  current = None
-
-          for pkg, test, min_passed in required:
-              counts = seen.get((pkg, test))
-              if counts is None:
-                  raise SystemExit(f"{pkg}::{test} did not emit passing test summary in workspace run")
-              passed, ignored = counts
-              if passed < min_passed or ignored != 0:
-                  raise SystemExit(f"{pkg}::{test} unexpected counts: passed={passed} (min {min_passed}), ignored={ignored}")
-              print(f"verified native suite {pkg}::{test}: passed={passed}, ignored={ignored}")
-          '@ | python -I -
+          python -I -B scripts/test_check_native_suites.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check_native_suites.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   check-linux:

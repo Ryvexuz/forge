@@ -1,7 +1,9 @@
 [
   ["mediaio", "ffmpeg_native", 5],
-  ["audio-dsp", "plugin", 5],
+  ["audio-dsp", "plugin", 8],
   ["debugger-profiler", "lldb_dap_e2e", 6],
+  ["debugger-profiler", "rust_debug", 6],
+  ["desktop-studio", "debug_panel", 3],
   ["color", "ocio_native", 6],
   ["brep-kernel", "occt_native", 4],
   ["gis-core", "proj_gdal_native", 5],

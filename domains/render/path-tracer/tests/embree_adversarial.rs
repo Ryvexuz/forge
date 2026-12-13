@@ -10,11 +10,11 @@ use path_tracer::embree_rt::{
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "broadsword_embree_adv_{tag}_{}",
-        std::process::id()
+        "broadsword_embree_adv_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
     ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp dir");
+    fs::create_dir(&dir).expect("create fresh temp dir");
     dir
 }
 
@@ -148,9 +148,16 @@ fn cpu_rt_backend_cli_parser_covers_variants() {
 
 #[test]
 fn embree_validation_nan_rays_instancing_and_bvh_parity() {
-    let Ok(api) = EmbreeApi::load_default() else {
-        // Optional native lib: skip direct Embree ABI assertions only if not staged in environment.
-        return;
+    let api = match EmbreeApi::load_default() {
+        Ok(api) => api,
+        Err(e) => {
+            // CI and the native Swarm lane both set FORGE_NATIVE_ROOT.
+            for name in ["FORGE_NATIVE_ROOT", "FORGE_EMBREE_DIR", "BROADSWORD_EMBREE_DIR"] {
+                assert!(std::env::var_os(name).is_none(), "{name} set but Embree unavailable: {e}");
+            }
+            eprintln!("optional local Embree checks unavailable: {e}");
+            return;
+        }
     };
     let device = EmbreeDevice::new(api).expect("rtcNewDevice");
     assert!(device.version() >= 40500, "unexpected Embree version {}", device.version());
