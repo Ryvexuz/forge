@@ -28,7 +28,7 @@ use eda_pcb::{
 };
 use gis_core::{Crs, DemGrid, LonLat, UtmCoord, reproject_point, wgs84_to_utm};
 use live_link::{
-    LengthUnit, LiveDocument, MaterialSpec, PlayableLevel, SpatialFrame, export_binary_stl_bytes,
+    LengthUnit, LiveDocument, MaterialSpec, PartGeometry, PlayableLevel, SpatialFrame, export_binary_stl_bytes,
 };
 use crate::studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, EdaStudioState, GeoStudioState};
 
@@ -102,19 +102,23 @@ pub(crate) fn execute_real_cad_solid_for_part(
 
     let base_solid = Solid::box_mm(dims_mm[0], dims_mm[1], dims_mm[2], &cfg)
         .map_err(|e| format!("brep-kernel box_mm failed: {e}"))?;
-    let solid = if fillet_r_mm > 0.01 && fillet_r_mm < 0.45 * dims_mm[0].min(dims_mm[1]) {
-        if let Ok(edge) = base_solid.select_edge(&EdgePredicate::AxisAlignedThrough {
+    let (solid, geometry) = if fillet_r_mm == 0.0 {
+        (base_solid, PartGeometry::RectangularBox)
+    } else {
+        if !fillet_r_mm.is_finite() || fillet_r_mm <= 0.01
+            || fillet_r_mm >= 0.45 * dims_mm[0].min(dims_mm[1])
+        {
+            return Err("unsupported fillet radius".into());
+        }
+        let edge = base_solid.select_edge(&EdgePredicate::AxisAlignedThrough {
             axis: Axis::Z,
             coord_a: dims_mm[0],
             coord_b: dims_mm[1],
             tol: cfg.length_tol_mm,
-        }) {
-            fillet_edge(&base_solid, edge, fillet_r_mm, &cfg).unwrap_or(base_solid)
-        } else {
-            base_solid
-        }
-    } else {
-        base_solid
+        }).map_err(|e| e.to_string())?;
+        let fillet = fillet_edge(&base_solid, edge, fillet_r_mm, &cfg)
+            .map_err(|e| format!("brep-kernel fillet: {e}"))?;
+        (fillet, PartGeometry::UnsupportedBrep)
     };
 
     let mp = solid
@@ -129,19 +133,20 @@ pub(crate) fn execute_real_cad_solid_for_part(
     let tri_count = face_count * 2;
     let vol_m3 = LengthUnit::Millimeters.convert_volume(LengthUnit::Meters, mp.volume_mm3);
 
+    let uri = format!("cad://exports/{part_id}.step");
+    if let Some(previous) = doc.db.get_by_uri(&uri)
+        && (previous.metadata.get("part") != Some(&part_id)
+            || !doc.get_part(&part_id).is_some_and(|p| doc.db.dependencies(previous.id) == [p.asset_id]))
+    {
+        return Err("STEP export URI already belongs to another source".into());
+    }
     let rec = doc
-        .publish_cad_part_in_frame(
-            &part_id,
-            dims_mm,
-            SpatialFrame::cad_brep(),
-            material,
-            vertex_count,
-            tri_count,
+        .publish_brep(
+            &part_id, dims_mm, material, (vertex_count, tri_count), geometry, step_text.as_bytes(),
         )
         .map_err(|e| e.to_string())?;
-
-    let uri = format!("cad://exports/{part_id}.step");
-    let mut meta = BTreeMap::new();
+    let mut meta = rec.source_metadata();
+    meta.insert("origin".into(), "CornerMin".into());
     meta.insert("format".into(), "STEP-AP214".into());
     meta.insert("engine".into(), "brep-kernel".into());
     meta.insert("part".into(), part_id.clone());
@@ -156,7 +161,7 @@ pub(crate) fn execute_real_cad_solid_for_part(
     let step_bytes = step_text.as_bytes().to_vec();
     let step_len = step_bytes.len();
     let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
-    let _ = doc.db.add_dependency(step_id, rec.asset_id);
+    doc.db.add_dependency(step_id, rec.asset_id).map_err(|e| e.to_string())?;
 
     cad.apply_real_brep_metrics(face_count, vertex_count, tri_count, step_len);
 
@@ -167,7 +172,7 @@ pub(crate) fn execute_real_cad_solid_for_part(
         edge_count,
         vertex_count,
         volume_m3: vol_m3,
-        mass_kg: rec.phys.mass_kg,
+        mass_kg: vol_m3 * rec.phys.material.density_kg_m3,
     })
 }
 

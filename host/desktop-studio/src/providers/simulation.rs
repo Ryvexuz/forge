@@ -15,7 +15,7 @@ use fem::{
     solve_tet3d_elasticity, solve_tet3d_nonlinear_nedo,
 };
 use foundation::json::{JsonValue as Json, to_json_canonical};
-use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec};
+use live_link::{FemAnalysisPayload, LiveDocument, MaterialSpec, PartGeometry, PhysicalAssetRecord};
 use std::sync::Arc;
 
 use super::contract_from_registry;
@@ -145,6 +145,17 @@ pub fn execute_real_fem_solve_with_spec(
     material: &MaterialSpec,
 ) -> Result<FemPipelineResult, String> {
     publish_study(sim, doc, part_id, dims_fem_m, material, StudyTarget::Cad)
+}
+
+/// The combined export already owns the candidate and commits it after file I/O.
+pub(crate) fn solve_cad_candidate(
+    sim: &mut SimStudioState,
+    doc: &mut LiveDocument,
+    part_id: &str,
+    dims: [f64; 3],
+    material: &MaterialSpec,
+) -> Result<FemPipelineResult, String> {
+    publish_candidate(sim, doc, part_id, dims, material, StudyTarget::Cad)
 }
 
 struct Study {
@@ -450,12 +461,11 @@ impl Study {
     fn export(
         &self,
         sim: &SimStudioState,
-        part_id: &str,
-        dims: [f64; 3],
-        mat: &MaterialSpec,
-        geometry_revision: u64,
-        part_revision: u64,
+        part: &PhysicalAssetRecord,
     ) -> Result<String, String> {
+        let dims = part.dimensions_m;
+        let mat = &part.phys.material;
+        let source = &part.source;
         let r = &self.result;
         let vector = |v: [f64; 3]| Json::Array(v.into_iter().map(Json::Float).collect());
         let mm = |meters: f64| Json::Float(meters * 1000.0);
@@ -486,9 +496,21 @@ impl Study {
             "clamped_face"
         };
         let fields = [
-            ("part_id", Json::String(part_id.into())),
-            ("part_revision", Json::Int(part_revision as i64)),
-            ("geometry_revision", Json::Int(geometry_revision as i64)),
+            ("part_id", Json::String(part.part_id.clone())),
+            ("part_revision", Json::Int(part.revision as i64)),
+            ("geometry_revision", Json::Int(part.geometry_revision as i64)),
+            ("source_asset", Json::Int(source.id.0 as i64)),
+            ("source_version", Json::Int(source.version as i64)),
+            ("source_sha256", Json::String(source.payload_sha256.clone())),
+            ("source_manifest_sha256", Json::String(source.manifest_sha256.clone())),
+            ("step_sha256", source.metadata.get("step_sha256").cloned().map_or(Json::Null, Json::String)),
+            ("source_unit", Json::String(part.source_frame.unit.as_str().into())),
+            ("source_up_axis", Json::String(part.source_frame.up_axis.as_str().into())),
+            ("source_origin", Json::String(format!("{:?}", part.source_frame.origin))),
+            ("unit", Json::String("m".into())),
+            ("origin", Json::String("CornerMin".into())),
+            ("friction_coeff", Json::Float(mat.friction_coeff)),
+            ("restitution_coeff", Json::Float(mat.restitution_coeff)),
             ("preset", Json::String(sim.preset_name().into())),
             ("solver", Json::String(SOLVER.into())),
             ("element", Json::String("TET10".into())),
@@ -593,12 +615,28 @@ fn publish_study(
     material: &MaterialSpec,
     target: StudyTarget,
 ) -> Result<FemPipelineResult, String> {
+    // Only explicit publication takes a snapshot. Per-frame preview has no database writes.
+    doc.stage_update(|candidate| publish_candidate(sim, candidate, part_id, dims, material, target))
+}
+
+fn publish_candidate(
+    sim: &mut SimStudioState,
+    doc: &mut LiveDocument,
+    part_id: &str,
+    dims: [f64; 3],
+    material: &MaterialSpec,
+    target: StudyTarget,
+) -> Result<FemPipelineResult, String> {
     let preset = !matches!(target, StudyTarget::Cad);
     if part_id.trim().is_empty() {
         return Err("FEM part ID must not be empty".into());
     }
     let part = doc.get_part(part_id);
     if let Some(existing) = part {
+        doc.verified_part(part_id).map_err(|e| e.to_string())?;
+        if existing.geometry != PartGeometry::RectangularBox {
+            return Err("FEM requires a rectangular solid, not preview bounds or a fillet".into());
+        }
         if existing.simulation_owned != preset {
             return Err("CAD and simulation part IDs cannot overlap".into());
         }
@@ -606,15 +644,17 @@ fn publish_study(
             return Err("FEM geometry or material does not match the current CAD revision".into());
         }
     }
-    // Prepare and validate the complete payload before changing the document.
     // Editing only the load reuses the existing geometry/material revision.
-    let (publish_box, geometry_revision, revision) = match part {
-        Some(p) if p.dimensions_m == dims && &p.phys.material == material => {
-            (false, p.geometry_revision, p.revision + 1)
+    if part.is_none_or(|p| p.dimensions_m != dims || &p.phys.material != material) {
+        if preset {
+            doc.publish_simulation_box(part_id, dims, material.clone(), 8, 12)
+                .map_err(|e| e.to_string())?;
+        } else {
+            doc.publish_cad_part(part_id, dims, material.clone(), 8, 12)
+                .map_err(|e| e.to_string())?;
         }
-        Some(p) => (true, p.revision + 1, p.revision + 2),
-        None => (true, 1, 2),
-    };
+    }
+    let input = doc.verified_part(part_id).map_err(|e| e.to_string())?.clone();
     let mut study = compute_study(sim, dims, material, SOLID_CELLS)?;
     if matches!(target, StudyTarget::CheckMesh) {
         let fine = compute_study(sim, dims, material, REFINED_CELLS)?;
@@ -628,7 +668,6 @@ fn publish_study(
         natural_freq_hz: r.natural_freq_hz,
     };
     fem.validate().map_err(|e| e.to_string())?;
-    let payload = study.export(sim, part_id, dims, material, geometry_revision, revision)?;
     let uri = if preset {
         "sim://fem/beam_solution.json".to_string()
     } else if part_id == "beam" {
@@ -637,40 +676,23 @@ fn publish_study(
     } else {
         format!("sim://fem/{part_id}_solution.json")
     };
-    if doc
-        .db
-        .get_by_uri(&uri)
-        .is_some_and(|a| a.metadata.get("part_id").is_none_or(|id| id != part_id))
+    if let Some(old) = doc.db.get_by_uri(&uri)
+        && (old.metadata.get("part_id").is_none_or(|id| id != part_id)
+            || doc.db.dependencies(old.id) != [input.asset_id])
     {
         return Err("FEM export URI already belongs to another asset".into());
     }
-    if let Some(p) = part {
-        for path in [&uri, &format!("live://fem/{part_id}")] {
-            if let Some(asset) = doc.db.get_by_uri(path)
-                && doc.db.transitive_dependents(asset.id).contains(&p.asset_id)
-            {
-                return Err("cyclic FEM dependency".into());
-            }
-        }
-    }
-    if publish_box {
-        if preset {
-            doc.publish_simulation_box(part_id, dims, material.clone(), 8, 12)
-                .map_err(|e| e.to_string())?;
-        } else {
-            doc.publish_cad_part(part_id, dims, material.clone(), 8, 12)
-                .map_err(|e| e.to_string())?;
-        }
-    }
     let attached = doc
-        .attach_fem_study(
-            part_id,
+        .attach_fem_study_at(
+            &input,
             fem,
             sim.preset_name(),
             r.beam_model.unwrap_or("none"),
         )
         .map_err(|e| e.to_string())?;
-    let mut meta = BTreeMap::new();
+    let payload = study.export(sim, &attached)?;
+    let mut meta = attached.source_metadata();
+    meta.insert("origin".into(), "CornerMin".into());
     meta.insert("format".into(), "fem_json".into());
     meta.insert("part_id".into(), part_id.to_string());
     meta.insert("part_revision".into(), attached.revision.to_string());

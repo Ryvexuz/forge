@@ -55,6 +55,7 @@ pub struct CadFemExportSpec {
 
 #[derive(Debug, Clone)]
 pub struct CadFemExportReport {
+    pub body: live_link::BoundGameBody,
     pub part_id: String,
     pub volume_m3: f64,
     pub mass_kg: f64,
@@ -87,6 +88,126 @@ pub struct ScenePhysicsRenderReport {
     pub png_bytes: Vec<u8>,
     pub png_sha256: String,
     pub render_uri: String,
+}
+
+fn local_part_name(id: &str) -> bool {
+    let stem = id
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    !stem.is_empty()
+        && !id.ends_with(['.', ' '])
+        && !id
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                    | "\u{b9}" | "\u{b2}" | "\u{b3}"
+                )
+            })
+        })
+}
+
+#[test]
+fn cad_export_rejects_device_names_without_opening_them() {
+    for name in [
+        "", "..", "folder/plate", "folder\\plate", "stream:plate", "plate.", "plate ",
+        "NUL", "prn.step", "CON .x", "conout$", "LPT9", "com1.part",
+        "COM\u{b9}", "com\u{b2}.part", "LPT\u{b3}", "aux", "x\0y",
+    ] {
+        assert!(!local_part_name(name), "{name:?}");
+    }
+    for name in ["plate", "side panel", "COM10", "auxiliary", "part.v2"] {
+        assert!(local_part_name(name), "{name:?}");
+    }
+}
+
+/// Hold the old pair in a private sibling directory until both new files land.
+/// Roll back reported I/O failures. This is not crash-atomic across two names.
+fn write_cad_pair(out: &Path, part: &str, step: &[u8], json: &[u8]) -> Result<(), String> {
+    use std::{
+        fs,
+        io::{self, Write},
+    };
+
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let dir = out.join(".cad-export");
+    fs::create_dir(&dir).map_err(|e| format!("cannot stage {}: {e}", dir.display()))?;
+    let files = [
+        out.join(format!("{part}.step")),
+        out.join("fem_solution.json"),
+    ];
+    let new = [dir.join("new.step"), dir.join("new.json")];
+    let old = [dir.join("old.step"), dir.join("old.json")];
+    let mut saved = [false; 2];
+    let mut installed = [false; 2];
+    let write = (|| -> io::Result<()> {
+        for (path, bytes) in new.iter().zip([step, json]) {
+            let mut file = fs::File::create_new(path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        for i in 0..2 {
+            match fs::symlink_metadata(&files[i]) {
+                Ok(m) if m.is_file() => {
+                    fs::rename(&files[i], &old[i])?;
+                    saved[i] = true;
+                }
+                Ok(_) => return Err(io::Error::other("expected regular output files")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for i in 0..2 {
+            fs::rename(&new[i], &files[i])?;
+            installed[i] = true;
+        }
+        Ok(())
+    })();
+
+    if let Err(primary) = &write {
+        let mut failures = Vec::new();
+        for i in (0..2).rev() {
+            if installed[i]
+                && let Err(e) = fs::rename(&files[i], &new[i])
+            {
+                failures.push(e);
+                continue;
+            }
+            if saved[i]
+                && let Err(e) = fs::rename(&old[i], &files[i])
+            {
+                failures.push(e);
+            }
+        }
+        if !failures.is_empty() {
+            return Err(format!(
+                "{primary}; rollback failed {failures:?}, retained {}",
+                dir.display()
+            ));
+        }
+    }
+    // After commit, cleanup failure must not trigger a rollback of just the live state.
+    for path in if write.is_ok() { old } else { new } {
+        if let Err(e) = fs::remove_file(&path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("retained {}: {e}", path.display());
+        }
+    }
+    if let Err(e) = fs::remove_dir(&dir) {
+        eprintln!("retained {}: {e}", dir.display());
+    }
+    write.map_err(|e| e.to_string())
 }
 
 /// Typed Layer-3 host capability pipeline dispatching `AgentRequest` compute operations through
@@ -213,6 +334,18 @@ impl CapabilityPipeline {
         spec: &CadFemExportSpec,
         out_dir: &Path,
     ) -> Result<CadFemExportReport, String> {
+        if doc.in_transaction() {
+            return Err("finish the live transaction before exporting files".into());
+        }
+        doc.stage_update(|candidate| self.export_candidate(candidate, spec, out_dir))
+    }
+
+    fn export_candidate(
+        &self,
+        doc: &mut LiveDocument,
+        spec: &CadFemExportSpec,
+        out_dir: &Path,
+    ) -> Result<CadFemExportReport, String> {
         let mut cad_state = CadStudioState {
             solid_kind_idx: 0,
             ..CadStudioState::default()
@@ -223,8 +356,11 @@ impl CapabilityPipeline {
         if !spec.tip_load_kn.is_finite() {
             return Err("tip load must be finite".into());
         }
-        if spec.part_id.trim().is_empty() || spec.part_id.contains(['/', '\\', ':']) {
+        if !local_part_name(&spec.part_id) {
             return Err("expected a local CAD part name".into());
+        }
+        if doc.get_part(&spec.part_id).is_some_and(|p| p.geometry != live_link::PartGeometry::RectangularBox) {
+            return Err("cannot replace an unsupported CAD shape with its bounding box".into());
         }
         let dims_fem_m = SpatialFrame::cad_brep()
             .convert_dimensions(SpatialFrame::fem_meters_yup(), spec.dims_mm)
@@ -245,7 +381,7 @@ impl CapabilityPipeline {
             ..SimStudioState::default()
         };
 
-        let fem_res = execute_real_fem_solve_with_spec(
+        let fem_res = providers::simulation::solve_cad_candidate(
             &mut sim_state,
             doc,
             &spec.part_id,
@@ -253,17 +389,10 @@ impl CapabilityPipeline {
             &spec.material,
         )?;
 
-        std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-        std::fs::write(
-            out_dir.join(format!("{}.step", spec.part_id)),
-            cad_res.step_text.as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
         let fem_rec = doc.db.get_by_uri(&fem_res.asset_uri).ok_or("missing FEM export")?;
-        std::fs::write(out_dir.join("fem_solution.json"), fem_rec.payload.as_slice())
-            .map_err(|e| e.to_string())?;
-
-        Ok(CadFemExportReport {
+        let body = doc.spawn_bound_game_body(&spec.part_id).map_err(|e| e.to_string())?;
+        let report = CadFemExportReport {
+            body,
             part_id: cad_res.part_id,
             volume_m3: cad_res.volume_m3,
             mass_kg: cad_res.mass_kg,
@@ -273,7 +402,11 @@ impl CapabilityPipeline {
             tet_max_deflection_m: fem_res.tet_max_deflection_m,
             max_von_mises_pa: fem_res.max_von_mises_pa,
             fem_uri: fem_res.asset_uri,
-        })
+        };
+        write_cad_pair(
+            out_dir, &report.part_id, cad_res.step_text.as_bytes(), &fem_rec.payload,
+        )?;
+        Ok(report)
     }
 
     /// Executes `CAD -> SpatialFrame -> RigidBody -> PathTracer -> Denoise -> PNG Export`.

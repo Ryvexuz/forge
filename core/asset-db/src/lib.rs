@@ -235,12 +235,14 @@ impl fmt::Display for AssetDbError {
 
 impl std::error::Error for AssetDbError {}
 
+#[derive(Clone)]
 struct Subscriber {
     name: String,
     kind_filter: Option<AssetKind>,
     queue: VecDeque<AssetEvent>,
 }
 
+#[derive(Clone)]
 struct AssetSlot {
     generation: u32,
     asset_id: AssetId,
@@ -252,6 +254,7 @@ struct AssetSlot {
     provenance: Option<ProvenanceRecord>,
 }
 
+#[derive(Clone)]
 pub struct AssetDb {
     next_id: u64,
     slots: Vec<AssetSlot>,

@@ -23,7 +23,7 @@ pub use studio_bridges::{
 use std::collections::BTreeMap;
 use std::fmt;
 
-use asset_db::{AssetDb, AssetId, AssetKind, SubscriberId};
+use asset_db::{AssetDb, AssetId, AssetKind, AssetRecord, AssetRevision, SubscriberId};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterialSpec {
@@ -134,6 +134,16 @@ impl FemAnalysisPayload {
     }
 }
 
+/// Only a declared rectangular solid is supported by the box solver and bound body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartGeometry {
+    RectangularBox,
+    /// Legacy dimension-only previews, with no verified topology.
+    BoundsProxy,
+    /// Keep the CAD export, but never substitute its bounds for its shape.
+    UnsupportedBrep,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhysicalAssetRecord {
     pub part_id: String,
@@ -142,12 +152,37 @@ pub struct PhysicalAssetRecord {
     pub geometry_revision: u64,
     pub simulation_owned: bool,
     pub asset_id: AssetId,
+    pub source: AssetRevision,
+    pub geometry: PartGeometry,
+    /// Pin the attached result as well as the CAD input. Payload bytes are shared.
+    pub fem_asset: Option<AssetRecord>,
     pub mesh_vertices: usize,
     pub mesh_triangles: usize,
     pub source_frame: SpatialFrame,
     pub dimensions_m: [f64; 3],
+    /// Bounds estimates only for preview and unsupported shapes.
     pub phys: PhysicalProperties,
     pub fem: Option<FemAnalysisPayload>,
+}
+
+impl PhysicalAssetRecord {
+    /// Common provenance for the STEP export, analysis record and solver JSON.
+    pub fn source_metadata(&self) -> BTreeMap<String, String> {
+        let mut meta = self.source.metadata.clone();
+        meta.insert("source_asset".into(), self.asset_id.0.to_string());
+        meta.insert("source_version".into(), self.source.version.to_string());
+        meta.insert("source_sha256".into(), self.source.payload_sha256.clone());
+        meta.insert("source_manifest_sha256".into(), self.source.manifest_sha256.clone());
+        meta
+    }
+}
+
+/// A physical body with the exact source and attached analysis used to construct it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundGameBody {
+    pub part: PhysicalAssetRecord,
+    pub frame: SpatialFrame,
+    pub desc: GameRigidBodyDesc,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,7 +228,8 @@ impl std::error::Error for LiveLinkError {}
 pub struct LiveDocument {
     pub db: AssetDb,
     parts: BTreeMap<String, PhysicalAssetRecord>,
-    tx_stack: Vec<BTreeMap<String, PhysicalAssetRecord>>,
+    staged: bool,
+    tx_stack: Vec<(AssetDb, BTreeMap<String, PhysicalAssetRecord>)>,
 }
 
 impl LiveDocument {
@@ -206,7 +242,7 @@ impl LiveDocument {
     }
 
     pub fn begin_transaction(&mut self) {
-        self.tx_stack.push(self.parts.clone());
+        self.tx_stack.push((self.db.clone(), self.parts.clone()));
     }
 
     pub fn commit_transaction(&mut self) -> Result<(), LiveLinkError> {
@@ -221,8 +257,29 @@ impl LiveDocument {
             .tx_stack
             .pop()
             .ok_or(LiveLinkError::NoActiveTransaction)?;
-        self.parts = prev;
+        (self.db, self.parts) = prev;
         Ok(())
+    }
+
+    /// Stage a publication with independent queues, edges and allocation state.
+    /// Asset payloads are shared. Only the successful candidate becomes visible.
+    pub fn stage_update<R, E>(
+        &mut self,
+        update: impl FnOnce(&mut Self) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mut staged = Self {
+            db: self.db.clone(),
+            parts: self.parts.clone(),
+            staged: true,
+            tx_stack: Vec::new(),
+        };
+        let result = update(&mut staged)?;
+        (self.db, self.parts) = (staged.db, staged.parts);
+        Ok(result)
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.staged || !self.tx_stack.is_empty()
     }
 
     /// Publishes a CAD part whose `dimensions` are already in canonical `Meters`, `YUp`, `Centered`.
@@ -256,11 +313,65 @@ impl LiveDocument {
         mesh_vertices: usize,
         mesh_triangles: usize,
     ) -> Result<PhysicalAssetRecord, LiveLinkError> {
-        let pid = part_id.into();
+        // Dimension-only publishers declare an analytic box. More complex preview
+        // meshes have no physical topology contract and are legacy proxies only.
+        let geometry = if (mesh_vertices, mesh_triangles) == (8, 12) {
+            PartGeometry::RectangularBox
+        } else {
+            PartGeometry::BoundsProxy
+        };
+        self.publish_part(part_id.into(), dimensions, source_frame, material,
+            (mesh_vertices, mesh_triangles), geometry, None, false)
+    }
+
+    /// The B-rep producer declares the model it built. Shape is not inferred from
+    /// a bounding box, part name or triangle counts.
+    pub fn publish_brep(
+        &mut self,
+        part_id: &str,
+        dims_mm: [f64; 3],
+        material: MaterialSpec,
+        mesh: (usize, usize),
+        geometry: PartGeometry,
+        step: &[u8],
+    ) -> Result<PhysicalAssetRecord, LiveLinkError> {
+        if step.is_empty() || geometry == PartGeometry::BoundsProxy
+            || (geometry == PartGeometry::RectangularBox && mesh != (8, 12))
+        {
+            return Err(LiveLinkError::InvalidPhysics("invalid B-rep descriptor".into()));
+        }
+        self.publish_part(part_id.into(), dims_mm, SpatialFrame::cad_brep(), material, mesh,
+            geometry, Some(asset_db::sha256_hex(step)), false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_part(
+        &mut self,
+        pid: String,
+        dimensions: [f64; 3],
+        source_frame: SpatialFrame,
+        material: MaterialSpec,
+        (mesh_vertices, mesh_triangles): (usize, usize),
+        geometry: PartGeometry,
+        step_sha256: Option<String>,
+        simulation_owned: bool,
+    ) -> Result<PhysicalAssetRecord, LiveLinkError> {
         if pid.trim().is_empty() {
             return Err(LiveLinkError::EmptyPartId);
         }
         material.validate()?;
+        if material.name.trim().is_empty() || mesh_vertices == 0 || mesh_triangles == 0 {
+            return Err(LiveLinkError::InvalidPhysics("missing physical description".into()));
+        }
+        let uri = format!("live://cad/{pid}");
+        if let Some(old) = self.parts.get(&pid) {
+            self.verified_part(&pid)?;
+            if old.simulation_owned != simulation_owned {
+                return Err(LiveLinkError::InvalidPhysics("CAD and simulation ownership conflict".into()));
+            }
+        } else if self.db.get_by_uri(&uri).is_some() {
+            return Err(LiveLinkError::InvalidPhysics("CAD source URI already occupied".into()));
+        }
 
         let dimensions_m = source_frame.convert_dimensions(SpatialFrame::rigid_body(), dimensions)?;
         let [lx, ly, lz] = dimensions_m;
@@ -278,8 +389,28 @@ impl LiveDocument {
             return Err(LiveLinkError::InvalidPhysics("invalid box mass or inertia".into()));
         }
         let rev = self.parts.get(&pid).map_or(1, |r| r.revision + 1);
-        let uri = format!("live://cad/{pid}");
         let mut meta = BTreeMap::new();
+        let model = match geometry {
+            PartGeometry::RectangularBox => "rectangular_box",
+            PartGeometry::BoundsProxy => "bounds_proxy",
+            PartGeometry::UnsupportedBrep => "unsupported_brep",
+        };
+        meta.insert("geometry".into(), model.into());
+        meta.insert("physics_model".into(), if geometry == PartGeometry::RectangularBox {
+            "solid_box".into()
+        } else {
+            "bounds_only".into()
+        });
+        meta.insert("simulation_owned".into(), simulation_owned.to_string());
+        meta.insert("mesh_vertices".into(), mesh_vertices.to_string());
+        meta.insert("mesh_triangles".into(), mesh_triangles.to_string());
+        meta.insert("origin".into(), "Centered".into());
+        meta.insert("source_origin".into(), format!("{:?}", source_frame.origin));
+        meta.insert("friction_coeff".into(), material.friction_coeff.to_string());
+        meta.insert("restitution_coeff".into(), material.restitution_coeff.to_string());
+        if let Some(hash) = step_sha256 {
+            meta.insert("step_sha256".into(), hash);
+        }
         meta.insert("material".into(), material.name.clone());
         meta.insert("mass_kg".into(), mass_kg.to_string());
         meta.insert("geometry_revision".into(), rev.to_string());
@@ -292,9 +423,10 @@ impl LiveDocument {
         meta.insert("source_unit".into(), source_frame.unit.as_str().into());
         meta.insert("source_up_axis".into(), source_frame.up_axis.as_str().into());
         let payload = format!(
-            "part={pid};dims_m={lx},{ly},{lz};mass={mass_kg};mat={};unit=m;up=Y;E_pa={};nu={};rho={};yield_pa={}",
+            "part={pid};dims_m={lx},{ly},{lz};mass={mass_kg};mat={};unit=m;up=Y;E_pa={};nu={};rho={};yield_pa={};friction={};restitution={};geometry={model};revision={rev}",
             material.name, material.youngs_modulus_pa, material.poisson_ratio,
-            material.density_kg_m3, material.yield_strength_pa
+            material.density_kg_m3, material.yield_strength_pa,
+            material.friction_coeff, material.restitution_coeff
         )
         .into_bytes();
         let asset_id = self.db.upsert(uri, AssetKind::BrepPart, payload, meta);
@@ -303,7 +435,11 @@ impl LiveDocument {
             part_id: pid.clone(),
             revision: rev,
             geometry_revision: rev,
-            simulation_owned: false,
+            simulation_owned,
+            source: self.db.source_revision(asset_id)
+                .map_err(|e| LiveLinkError::InvalidPhysics(e.to_string()))?,
+            geometry,
+            fem_asset: None,
             asset_id,
             mesh_vertices,
             mesh_triangles,
@@ -337,11 +473,10 @@ impl LiveDocument {
         if self.parts.get(part_id).is_some_and(|part| !part.simulation_owned) {
             return Err(LiveLinkError::InvalidPhysics("part is owned by CAD".into()));
         }
-        self.publish_cad_part_in_frame(
-            part_id, dimensions_m, SpatialFrame::fem_meters_yup(), material,
-            mesh_vertices, mesh_triangles,
+        self.publish_part(
+            part_id.into(), dimensions_m, SpatialFrame::fem_meters_yup(), material,
+            (mesh_vertices, mesh_triangles), PartGeometry::RectangularBox, None, true,
         )?;
-        self.parts.get_mut(part_id).expect("just published").simulation_owned = true;
         Ok(())
     }
 
@@ -360,16 +495,73 @@ impl LiveDocument {
         load_case: &str,
         modal_model: &str,
     ) -> Result<PhysicalAssetRecord, LiveLinkError> {
+        // Legacy input is unversioned, so it cannot supersede an edit or a solve.
+        let part = self.verified_part(part_id)?.clone();
+        if part.revision != 1 || part.geometry == PartGeometry::UnsupportedBrep {
+            return Err(LiveLinkError::InvalidPhysics("expected a pinned FEM input".into()));
+        }
+        self.attach_verified(part, fem, load_case, modal_model)
+    }
+
+    pub fn verified_part(&self, part_id: &str) -> Result<&PhysicalAssetRecord, LiveLinkError> {
+        let rec = self.parts.get(part_id)
+            .ok_or_else(|| LiveLinkError::NotFound(part_id.into()))?;
+        let current = self.db.source_revision(rec.asset_id)
+            .map_err(|e| LiveLinkError::InvalidPhysics(e.to_string()))?;
+        if current != rec.source {
+            return Err(LiveLinkError::InvalidPhysics("stale CAD source".into()));
+        }
+        if let Some(result) = &rec.fem_asset
+            && (self.db.get(result.id) != Some(result)
+                || self.db.dependencies(result.id) != [rec.asset_id])
+        {
+            return Err(LiveLinkError::InvalidPhysics("stale FEM result".into()));
+        }
+        Ok(rec)
+    }
+
+    /// A delayed result must target exactly the study input, including the prior
+    /// analysis revision. A later solve on the same geometry also supersedes it.
+    pub fn attach_fem_study_at(
+        &mut self,
+        expected: &PhysicalAssetRecord,
+        fem: FemAnalysisPayload,
+        load_case: &str,
+        modal_model: &str,
+    ) -> Result<PhysicalAssetRecord, LiveLinkError> {
+        let part = self.verified_part(&expected.part_id)?;
+        if part != expected || part.geometry != PartGeometry::RectangularBox {
+            return Err(LiveLinkError::InvalidPhysics("stale or unsupported FEM input".into()));
+        }
+        self.attach_verified(part.clone(), fem, load_case, modal_model)
+    }
+
+    fn attach_verified(
+        &mut self,
+        mut rec: PhysicalAssetRecord,
+        fem: FemAnalysisPayload,
+        load_case: &str,
+        modal_model: &str,
+    ) -> Result<PhysicalAssetRecord, LiveLinkError> {
         fem.validate()?;
-        let rec = self
-            .parts
-            .get_mut(part_id)
-            .ok_or_else(|| LiveLinkError::NotFound(part_id.to_string()))?;
+        if fem.safety_factor.is_some_and(|sf| {
+            let expected = rec.phys.material.yield_strength_pa / fem.max_von_mises_pa;
+            !expected.is_finite() || (sf - expected).abs() > expected * 1e-10
+        }) {
+            return Err(LiveLinkError::InvalidPhysics("FEM safety factor disagrees with material".into()));
+        }
+        let part_id = &rec.part_id;
+        let fem_uri = format!("live://fem/{part_id}");
+        if let Some(old) = self.db.get_by_uri(&fem_uri)
+            && (old.metadata.get("source_asset") != Some(&rec.asset_id.0.to_string())
+                || self.db.dependencies(old.id) != [rec.asset_id])
+        {
+            return Err(LiveLinkError::InvalidPhysics("conflicting FEM source".into()));
+        }
         rec.revision += 1;
         rec.fem = Some(fem.clone());
-
-        let fem_uri = format!("live://fem/{part_id}");
-        let mut meta = BTreeMap::new();
+        let mut meta = rec.source_metadata();
+        meta.insert("origin".into(), "CornerMin".into());
         let sf = fem.safety_factor.map_or_else(|| "null".into(), |v| v.to_string());
         let hz = fem.natural_freq_hz.map_or_else(|| "null".into(), |v| v.to_string());
         meta.insert("safety_factor".into(), sf.clone());
@@ -383,16 +575,18 @@ impl LiveDocument {
         )
         .into_bytes();
         let fem_asset = self.db.upsert(fem_uri, AssetKind::Generic, payload, meta);
-        let _ = self.db.add_dependency(fem_asset, rec.asset_id);
-
-        Ok(rec.clone())
+        self.db.add_dependency(fem_asset, rec.asset_id)
+            .map_err(|e| LiveLinkError::InvalidPhysics(e.to_string()))?;
+        rec.fem_asset = Some(self.db.get(fem_asset).expect("just published").clone());
+        self.parts.insert(rec.part_id.clone(), rec.clone());
+        Ok(rec)
     }
 
     pub fn spawn_game_body(&self, part_id: &str) -> Result<GameRigidBodyDesc, LiveLinkError> {
-        let rec = self
-            .parts
-            .get(part_id)
-            .ok_or_else(|| LiveLinkError::NotFound(part_id.to_string()))?;
+        let rec = self.verified_part(part_id)?;
+        if rec.geometry == PartGeometry::UnsupportedBrep {
+            return Err(LiveLinkError::InvalidPhysics("unsupported rigid body shape".into()));
+        }
         Ok(GameRigidBodyDesc {
             part_id: rec.part_id.clone(),
             source_asset: rec.asset_id,
@@ -413,6 +607,22 @@ impl LiveDocument {
             fem_safety_factor: rec.fem.as_ref().and_then(|f| f.safety_factor),
             mesh_triangles: rec.mesh_triangles,
         })
+    }
+
+    pub fn spawn_bound_game_body(&self, part_id: &str) -> Result<BoundGameBody, LiveLinkError> {
+        let desc = self.spawn_game_body(part_id)?;
+        let part = &self.parts[part_id];
+        if part.geometry != PartGeometry::RectangularBox {
+            return Err(LiveLinkError::InvalidPhysics("body requires a rectangular solid".into()));
+        }
+        Ok(BoundGameBody { part: part.clone(), frame: SpatialFrame::rigid_body(), desc })
+    }
+
+    pub fn validate_game_body(&self, body: &BoundGameBody) -> Result<(), LiveLinkError> {
+        if &self.spawn_bound_game_body(&body.part.part_id)? != body {
+            return Err(LiveLinkError::InvalidPhysics("stale or mismatched game body".into()));
+        }
+        Ok(())
     }
 
     pub fn get_part(&self, part_id: &str) -> Option<&PhysicalAssetRecord> {
