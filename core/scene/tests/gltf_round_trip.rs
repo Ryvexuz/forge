@@ -75,8 +75,17 @@ impl Drop for ExampleRoot {
 }
 
 fn example_fixture_routes() {
-    let root = ExampleRoot::new();
-    assert!(example::find_root(&root.0).is_err());
+    // TEMP can itself be inside Broadsword. A relative path only searches
+    // through the unmarked crate directory, independent of TEMP's ancestors.
+    let unmarked = Path::new("tests/fixtures/gltf");
+    assert!(unmarked.is_dir());
+    assert!(example::find_root(unmarked).is_err());
+
+    let outer = ExampleRoot::new();
+    std::fs::write(outer.0.join("broadsword.toml"), "").unwrap();
+    let root = ExampleRoot(outer.0.join("project"));
+    std::fs::create_dir(&root.0).unwrap();
+    assert_eq!(example::find_root(&root.0).unwrap(), outer.0.canonicalize().unwrap());
     std::fs::write(root.0.join("forge.toml"), "").unwrap();
     std::fs::create_dir(root.0.join("fixtures")).unwrap();
     for name in ["hierarchy.gltf", "hierarchy.bin"] {
