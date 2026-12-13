@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXTERNAL_USE_ALLOW_LIST: &[&str] = &["bytemuck", "gpu", "pollster", "wgpu"];
-const ALLOWED_MANIFEST_DEPS: &[&str] = &["bytemuck", "gpu", "pollster", "wgpu"];
+// Pressure dynamics and dab coverage come from this same-domain sibling.
+const EXTERNAL_USE_ALLOW_LIST: &[&str] = &["brush_engine", "bytemuck", "gpu", "pollster", "wgpu"];
+const ALLOWED_MANIFEST_DEPS: &[&str] = &["brush-engine", "bytemuck", "gpu", "pollster", "wgpu"];
 const MANIFEST: &str = include_str!("../Cargo.toml");
 
 // This is intentionally a restricted manifest grammar, not a partial TOML
@@ -55,6 +56,10 @@ fn check_manifest(manifest: &str) -> Result<(), String> {
                     return Err(format!(
                         "gpu dependency must use canonical ADR 0005 path: {line}"
                     ));
+                }
+            } else if dep == "brush-engine" {
+                if val.trim() != "{ path = \"../brush-engine\" }" {
+                    return Err(format!("brush-engine requires the same-domain sibling: {line}"));
                 }
             } else if val.contains("path") || val.contains("git") {
                 return Err(format!("path/git dependency forbidden: {line}"));
@@ -143,7 +148,7 @@ fn cargo_toml_has_no_dependencies() {
         fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     check_manifest(&manifest).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     println!(
-        "manifest_checked: {}; dependencies: empty; workspace_table: absent",
+        "manifest_checked: {}; dependency_allow_list: {ALLOWED_MANIFEST_DEPS:?}; workspace_table: absent",
         path.display()
     );
 }
@@ -337,6 +342,12 @@ fn src_has_no_path_use_outside_the_crate() {
 #[test]
 fn manifest_checker_rejects_dependency_mutations() {
     assert_eq!(check_manifest(MANIFEST), Ok(()));
+    for path in ["../foreign", "../../model/brush-engine", "brush-engine"] {
+        let mutated = MANIFEST.replace("../brush-engine", path);
+        assert!(check_manifest(&mutated).is_err());
+    }
+    let registry = MANIFEST.replace("{ path = \"../brush-engine\" }", "\"1\"");
+    assert!(check_manifest(&registry).is_err());
     for entry in [
         "foreign = \"1\"",
         "foreign = { path = \"../foreign\" }",

@@ -158,6 +158,10 @@ impl Document {
         &self.layers
     }
 
+    pub(crate) fn layer_tiles_mut(&mut self, index: usize) -> &mut TileStore {
+        &mut self.layers[index].tiles
+    }
+
     pub fn push_layer(&mut self, layer: Layer) {
         self.layers.push(layer);
     }

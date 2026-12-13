@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+brush-engine = { path = "../brush-engine" }
 gpu = { path = "../../../platform/gpu" }
 bytemuck = { workspace = true }
 pollster = { workspace = true }

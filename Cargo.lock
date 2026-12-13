@@ -2219,6 +2219,7 @@ dependencies = [
 name = "raster"
 version = "0.1.0"
 dependencies = [
+ "brush-engine",
  "bytemuck",
  "gpu",
  "pollster",

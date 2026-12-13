@@ -4,7 +4,7 @@ use raster::adjust::Adjustment;
 use raster::gpu_compose::{GpuLayerMeta, GpuTileCompositor};
 use raster::layer::{composite_document, composite_pixel, BlendMode, Document, Layer};
 use raster::mask::compose_alpha;
-use raster::paint::stamp_line;
+use raster::paint::{stamp_line, PaintSurface, PressureDab};
 use raster::tile::{Tile, TileStore, TILE_PIXEL_COUNT, TILE_SIZE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ struct Options {
     frames: u32,
     budget_ms: f64,
     max_resident_gib: f64,
+    pressure: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -33,7 +34,15 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     ];
     let mut values: [Option<String>; 6] = std::array::from_fn(|_| None);
     let mut args = args.into_iter();
+    let mut pressure = false;
     while let Some(flag) = args.next() {
+        if flag == "--pressure" {
+            if pressure {
+                return Err("duplicate --pressure".into());
+            }
+            pressure = true;
+            continue;
+        }
         let i = FLAGS
             .iter()
             .position(|&known| known == flag)
@@ -77,6 +86,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         coverage: real(3)?,
         budget_ms: real(4)?,
         max_resident_gib: real(5)?,
+        pressure,
     })
 }
 
@@ -143,8 +153,35 @@ fn layout(options: &Options) -> Result<Layout, String> {
     })
 }
 
+enum Sources {
+    Line(Vec<TileStore>),
+    Pressure(PaintSurface),
+}
+
+impl Sources {
+    fn len(&self) -> usize {
+        match self {
+            Self::Line(stores) => stores.len(),
+            Self::Pressure(surface) => surface.document().layers().len(),
+        }
+    }
+
+    fn layer(&self, index: usize) -> &TileStore {
+        match self {
+            Self::Line(stores) => &stores[index],
+            Self::Pressure(surface) => surface.document().layers()[index].tiles(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &TileStore> {
+        (0..self.len()).map(|k| self.layer(k))
+    }
+}
+
+const HISTORY_BYTES: usize = 32 * 1024 * 1024;
+
 struct Bench {
-    sources: Vec<TileStore>,
+    sources: Sources,
     opacity: Vec<f32>,
     modes: Vec<BlendMode>,
     adjust_layer: usize,
@@ -159,7 +196,7 @@ struct Bench {
 impl Bench {
     fn new(options: &Options, layout: &Layout) -> Result<Bench, String> {
         let mut bench = Self {
-            sources: Vec::new(),
+            sources: Sources::Line(Vec::new()),
             opacity: Vec::new(),
             modes: Vec::new(),
             adjust_layer: (options.layers / 2) as usize,
@@ -170,24 +207,49 @@ impl Bench {
             view_tiles: layout.view_tiles.clone(),
             size: options.size,
         };
+        let mut stores = Vec::new();
         for (k, &(x, y)) in layout.patch_origins.iter().enumerate() {
             let a = 0.25 + 0.125 * (k % 5) as f32;
             let colour = [37, 53, 71].map(|m| ((k % 100) * m % 100) as f32 / 100.0);
-            let tile = Tile::from_pixels(vec![
-                [colour[0] * a, colour[1] * a, colour[2] * a, a];
-                TILE_PIXEL_COUNT
-            ])
-            .map_err(|e| e.to_string())?;
+            let template = |phase: usize| {
+                let pixels = if options.pressure {
+                    (0..TILE_PIXEL_COUNT).map(|i| {
+                        let x = i % TILE_SIZE;
+                        let y = i / TILE_SIZE;
+                        let alpha = a * (0.75 + ((x + 3 * y + phase) % 64) as f32 / 256.0);
+                        let r = ((x + phase + 13 * k) % 251) as f32 / 256.0;
+                        let g = ((y + phase + 7 * k) % 239) as f32 / 256.0;
+                        [r * alpha, g * alpha, colour[2] * alpha, alpha]
+                    }).collect()
+                } else {
+                    vec![[colour[0] * a, colour[1] * a, colour[2] * a, a]; TILE_PIXEL_COUNT]
+                };
+                Tile::from_pixels(pixels).map_err(|e| e.to_string())
+            };
+            let first = template(0)?;
+            let second = if options.pressure { template(93)? } else { first.clone() };
             let mut store = TileStore::new();
             for ty in y..y + layout.patch_tiles {
                 for tx in x..x + layout.patch_tiles {
-                    store.write_tile(tx, ty, tile.clone());
+                    let source = if (tx + ty) % 2 == 0 { &first } else { &second };
+                    store.write_tile(tx, ty, source.clone());
                 }
             }
-            bench.sources.push(store);
+            stores.push(store);
             bench.opacity.push(0.5 + 0.1 * (k % 5) as f32);
             bench.modes.push(BlendMode::ALL[k % 12]);
         }
+        bench.sources = if options.pressure {
+            let mut doc = Document::new(options.size, options.size).map_err(|e| e.to_string())?;
+            for (k, store) in stores.into_iter().enumerate() {
+                let layer = Layer::new(store, bench.opacity[k], bench.modes[k], None)
+                    .map_err(|e| e.to_string())?;
+                doc.push_layer(layer);
+            }
+            Sources::Pressure(PaintSurface::new(doc, HISTORY_BYTES))
+        } else {
+            Sources::Line(stores)
+        };
         bench.composite_dirty()?;
         Ok(bench)
     }
@@ -217,8 +279,29 @@ impl Bench {
             from.0.checked_add(40).ok_or("paint x endpoint overflow")?,
             from.1.checked_add(25).ok_or("paint y endpoint overflow")?,
         );
-        let changed = stamp_line(&mut self.sources[p], from, to, 12, [0.2, 0.1, 0.05, 0.5])
-            .map_err(|e| e.to_string())?;
+        let ink = [0.2, 0.1, 0.05, 0.5];
+        let changed = match &mut self.sources {
+            Sources::Line(stores) => stamp_line(&mut stores[p], from, to, 12, ink)
+                .map_err(|e| e.to_string())?,
+            Sources::Pressure(surface) => {
+                let dabs = std::array::from_fn::<_, 5, _>(|i| {
+                    let u = i as f64 / 4.0;
+                    PressureDab {
+                        center: [
+                            f64::from(from.0) + u * f64::from(to.0 - from.0),
+                            f64::from(from.1) + u * f64::from(to.1 - from.1),
+                        ],
+                        pressure: [0.25, 0.5, 0.75, 1.0, 0.5][i],
+                    }
+                });
+                let change = surface.stroke(p, &dabs, ink, 0.65)
+                    .map_err(|e| format!("pressure stroke: {e:?}"))?;
+                if change.tiles.is_empty() {
+                    return Err(format!("pressure stroke {frame} made no change"));
+                }
+                change.tiles
+            }
+        };
         let mut view_changed = Vec::new();
         for c in changed {
             if self.view_tiles.contains(&c) {
@@ -240,7 +323,7 @@ impl Bench {
         });
         self.adjusted.clear();
         for &c in &self.view_tiles {
-            if self.sources[self.adjust_layer].tile_at(c.0, c.1).is_some() {
+            if self.sources.layer(self.adjust_layer).tile_at(c.0, c.1).is_some() {
                 self.dirty.insert(c);
             }
         }
@@ -425,7 +508,7 @@ fn run(options: Options) -> Result<u8, String> {
             coverage: compose_alpha(bench.opacity[k], 1.0, 1.0).expect("valid coverage"),
         })
         .collect();
-    let source_counts = |sources: &[TileStore]| {
+    let source_counts = |sources: &Sources| {
         let logical: usize = sources.iter().map(TileStore::len).sum();
         let unique = sources.iter().flat_map(TileStore::tiles)
             .map(|(_, tile)| tile.pixels().as_ptr()).collect::<BTreeSet<_>>().len();
@@ -462,12 +545,17 @@ fn run(options: Options) -> Result<u8, String> {
         gpu.adapter_name()
     );
     let mut uploads = 0usize;
+    let mut last_before = None;
     for frame in 0..options.frames {
+        if options.pressure && frame == options.frames - 1 {
+            let layer = frame as usize % bench.sources.len();
+            last_before = Some((layer, bench.sources.layer(layer).clone()));
+        }
         let start = Instant::now();
         let (layer_idx, view_changed) = bench.paint_changed(frame)?;
         for coord in view_changed {
             if let Some(slot) = bench.view_tiles.iter().position(|&c| c == coord)
-                && let Some(tile) = bench.sources[layer_idx].tile_at(coord.0, coord.1) {
+                && let Some(tile) = bench.sources.layer(layer_idx).tile_at(coord.0, coord.1) {
                     gpu.upload_shared_viewport_tile(&mut gpu_stack, layer_idx, slot, tile);
                     uploads += 1;
                 }
@@ -495,6 +583,29 @@ fn run(options: Options) -> Result<u8, String> {
             return Ok(1);
         }
         return Err(error);
+    }
+    if let Sources::Pressure(surface) = &mut bench.sources {
+        let (layer, before) = last_before.ok_or("missing pressure frame")?;
+        let snapshot = |s: &PaintSurface| s.document().layers()[layer].tiles().clone();
+        let same = |a: &TileStore, b: &TileStore| {
+            a.len() == b.len() && a.tiles().all(|(&(x, y), t)| {
+                b.tile_at(x, y).is_some_and(|u| {
+                    std::ptr::eq(t.pixels(), u.pixels()) || t == u
+                })
+            })
+        };
+        let after = snapshot(surface);
+        let undo = surface.undo().ok_or("missing undo")?;
+        if undo.layer != layer || same(&before, &after) || !same(&before, &snapshot(surface)) {
+            return Err("pressure undo mismatch".into());
+        }
+        if surface.redo().as_ref() != Some(&undo) || !same(&after, &snapshot(surface)) {
+            return Err("pressure redo mismatch".into());
+        }
+        println!(
+            "bench_stack: pressure_dabs={} history_bytes={} history_budget={} undo_redo_tiles={}",
+            u64::from(options.frames) * 5, surface.history_bytes(), HISTORY_BYTES, undo.tiles.len()
+        );
     }
     let (count, unique) = source_counts(&bench.sources);
     let peak = peak_resident_bytes()?;
@@ -586,6 +697,7 @@ mod tests {
                 frames: 600,
                 budget_ms: 16.7,
                 max_resident_gib: 16.0,
+                pressure: false,
             }
         );
         for (flag, bad) in [
@@ -608,6 +720,7 @@ mod tests {
             vec!["--unknown", "1"],
             vec!["--size", "2048"],
             vec!["--unknown"],
+            vec!["--pressure", "--pressure"],
         ] {
             let mut args = arguments();
             args.extend(extra.into_iter().map(str::to_owned));
@@ -710,6 +823,30 @@ mod tests {
             bench.composite_dirty().unwrap();
             bench.verify().unwrap();
         }
+    }
+
+    #[test]
+    fn pressure_strokes_reach_compositor_with_spatially_varying_sources() {
+        let mut args = arguments();
+        args.push("--pressure".to_owned());
+        let mut options = parse(args).unwrap();
+        assert!(options.pressure);
+        options.size = 2048;
+        options.coverage = 1.0;
+        options.layers = 3;
+        let mut bench = Bench::new(&options, &layout(&options).unwrap()).unwrap();
+        let store = bench.sources.layer(0);
+        let a = store.tile_at(0, 0).unwrap();
+        let b = store.tile_at(0, 1).unwrap();
+        assert_ne!(a.pixel(0, 4).unwrap(), a.pixel(122, 49).unwrap());
+        assert_ne!(a.pixel(0, 4).unwrap(), b.pixel(0, 4).unwrap());
+        let before = bench.cache.clone();
+        for frame in 0..5 {
+            bench.paint(frame).unwrap();
+            bench.composite_dirty().unwrap();
+        }
+        bench.verify().unwrap();
+        assert_ne!(bench.cache, before);
     }
 
     #[test]

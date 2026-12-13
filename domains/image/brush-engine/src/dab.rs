@@ -48,6 +48,23 @@ impl RoundDab {
         })
     }
 
+    /// Source alpha at a pixel's displacement from the centre, before any
+    /// storage conversion. The outer boundary is excluded even at hardness 1.
+    pub fn alpha_at(&self, dx: f64, dy: f64) -> f64 {
+        let radius = (self.diameter * self.pressure) * 0.5;
+        let distance = dx.hypot(dy);
+        if !distance.is_finite() || distance >= radius {
+            return 0.0;
+        }
+        let normalized = distance / radius;
+        let coverage = if normalized <= self.hardness {
+            1.0
+        } else {
+            (1.0 - normalized) / (1.0 - self.hardness)
+        };
+        coverage * self.opacity
+    }
+
     /// Stamp RGB ink into tightly packed RGBA8. Hardness is the fraction of
     /// radius with full coverage; the remainder falls linearly to zero.
     /// The radius boundary is excluded, including at hardness 1.
@@ -74,17 +91,10 @@ impl RoundDab {
         for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let dx = i % width;
             let dy = i / width;
-            let distance = (dx as f64 - center[0]).hypot(dy as f64 - center[1]);
-            if distance >= radius {
+            let source_alpha = self.alpha_at(dx as f64 - center[0], dy as f64 - center[1]);
+            if source_alpha == 0.0 {
                 continue;
             }
-            let normalized = distance / radius;
-            let coverage = if normalized <= self.hardness {
-                1.0
-            } else {
-                (1.0 - normalized) / (1.0 - self.hardness)
-            };
-            let source_alpha = coverage * self.opacity;
             let retained_alpha = f64::from(pixel[3]) / 255.0 * (1.0 - source_alpha);
             let alpha = source_alpha + retained_alpha;
             if alpha > 0.0 {
