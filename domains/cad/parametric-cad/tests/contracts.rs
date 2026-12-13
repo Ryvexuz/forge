@@ -108,6 +108,7 @@ fn contracts_and_rejections() {
     // Cycle rejection in codec / DAG
     let cyclic_doc = PartDocument {
         unit: "mm".into(),
+        suppressed: Default::default(),
         revision: 0,
         features: vec![
             FeatureNode {

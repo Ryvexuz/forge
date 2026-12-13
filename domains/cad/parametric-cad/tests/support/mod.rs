@@ -348,6 +348,7 @@ pub fn build_mixed_commands(r2: f64) -> Vec<Command> {
 pub fn doc_from_features(features: Vec<FeatureNode>) -> PartDocument {
     PartDocument {
         unit: "mm".to_string(),
+        suppressed: Default::default(),
         revision: 0,
         features,
     }

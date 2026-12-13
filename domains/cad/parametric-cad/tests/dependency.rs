@@ -70,6 +70,7 @@ fn dependency_and_reference_contract() {
     // Insert in reverse order to prove canonical topological sorting
     let doc = PartDocument {
         unit: "mm".into(),
+        suppressed: Default::default(),
         revision: 0,
         features: vec![f3.clone(), f11.clone(), f2.clone(), f10.clone(), f1.clone()],
     };

@@ -558,6 +558,8 @@ fn check_point_pair(
 pub struct PartDocument {
     pub unit: String,
     pub revision: u64,
+    /// Explicit suppression roots. Dependent features are inactive only while blocked.
+    pub suppressed: BTreeSet<FeatureId>,
     pub features: Vec<FeatureNode>,
 }
 
@@ -572,6 +574,7 @@ impl PartDocument {
         Self {
             unit: "mm".to_string(),
             revision: 0,
+            suppressed: BTreeSet::new(),
             features: Vec::new(),
         }
     }
@@ -608,6 +611,13 @@ impl PartDocument {
                 return Err(ParametricError::duplicate_id("feature", f.id.0.to_string()));
             }
             f.validate(config)?;
+        }
+
+        if let Some(id) = self.suppressed.difference(&seen_ids).next() {
+            return Err(ParametricError::invalid_input(
+                "document.suppressed",
+                format!("unknown feature {}", id.0),
+            ));
         }
 
         // Cross-feature existence and kind compatibility checks

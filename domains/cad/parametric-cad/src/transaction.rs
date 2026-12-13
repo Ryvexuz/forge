@@ -136,8 +136,27 @@ impl PartSession {
         Self::load_from_str(&encoded, self.config.clone())
     }
 
+    fn next_revision(&self) -> Result<u64, ParametricError> {
+        self.revision
+            .checked_add(1)
+            .ok_or_else(|| ParametricError::resource_limit("part revision exhausted"))
+    }
+
+    /// A suppressed feature and its dependents produce no geometry or cached revisions.
+    /// Restoring a root regenerates its active descendants before committing anything.
+    pub fn set_suppressed(
+        &mut self,
+        feature_id: FeatureId,
+        suppressed: bool,
+    ) -> Result<(), ParametricError> {
+        self.apply_command(Command::SetSuppressed {
+            feature_id,
+            suppressed,
+        })
+    }
+
     pub fn apply_command(&mut self, cmd: Command) -> Result<(), ParametricError> {
-        let cand_rev = self.revision + 1;
+        let cand_rev = self.next_revision()?;
         let mut cand_doc = self.document.clone();
         let mut cand_hist = self.history.clone();
 
@@ -162,7 +181,7 @@ impl PartSession {
         dim_name: &str,
         new_value_mm: f64,
     ) -> Result<(), ParametricError> {
-        let cand_rev = self.revision + 1;
+        let cand_rev = self.next_revision()?;
         let old_value_mm = match get_dimension_value(&self.document, feature_id, dim_name) {
             Ok(v) => v,
             Err(err) => {
@@ -184,7 +203,7 @@ impl PartSession {
         param_name: &str,
         new_value_mm: f64,
     ) -> Result<(), ParametricError> {
-        let cand_rev = self.revision + 1;
+        let cand_rev = self.next_revision()?;
         let old_value_mm = match get_feature_param_value(&self.document, feature_id, param_name) {
             Ok(v) => v,
             Err(err) => {
@@ -201,7 +220,7 @@ impl PartSession {
     }
 
     pub fn undo(&mut self) -> Result<(), ParametricError> {
-        let cand_rev = self.revision + 1;
+        let cand_rev = self.next_revision()?;
         let mut cand_doc = self.document.clone();
         let mut cand_hist = self.history.clone();
 
@@ -221,7 +240,7 @@ impl PartSession {
     }
 
     pub fn redo(&mut self) -> Result<(), ParametricError> {
-        let cand_rev = self.revision + 1;
+        let cand_rev = self.next_revision()?;
         let mut cand_doc = self.document.clone();
         let mut cand_hist = self.history.clone();
 
@@ -241,7 +260,7 @@ impl PartSession {
     }
 
     pub fn regenerate_all(&mut self) -> Result<(), ParametricError> {
-        let cand_rev = self.revision + 1;
+        let cand_rev = self.next_revision()?;
         let all_ids: Vec<FeatureId> = self.document.features.iter().map(|f| f.id).collect();
         let cand_doc = self.document.clone();
         let cand_hist = self.history.clone();
@@ -254,7 +273,11 @@ impl PartSession {
         let mut solids = BTreeMap::new();
         let mut revs = BTreeMap::new();
 
+        let inactive = inactive_features(&self.document)?;
         for fid in &order {
+            if inactive.contains(fid) {
+                continue;
+            }
             let node = self.document.feature(*fid).unwrap();
             let out = execute_feature(node, &sketches, &solids, &self.config, &self.brep_config)?;
             match out {
@@ -325,7 +348,14 @@ impl PartSession {
             }
         };
 
+        let inactive = inactive_features(&cand_doc)?;
         for fid in &eval_order {
+            if inactive.contains(fid) {
+                cand_sketches.remove(fid);
+                cand_solids.remove(fid);
+                cand_revs.remove(fid);
+                continue;
+            }
             let node = cand_doc.feature(*fid).unwrap();
             match execute_feature(
                 node,
@@ -389,6 +419,14 @@ impl PartSession {
             error_message: err.to_string(),
         });
     }
+}
+
+fn inactive_features(doc: &PartDocument) -> Result<BTreeSet<FeatureId>, ParametricError> {
+    if doc.suppressed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let roots: Vec<_> = doc.suppressed.iter().copied().collect();
+    dirty_descendants(doc, &roots)
 }
 
 fn find_final_solid(

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use brep_kernel::brep::TopoRole;
 
@@ -30,8 +30,14 @@ pub fn encode_document(
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(MAGIC_DOC.to_string());
+    // Keep the legacy wire representation byte-for-byte when nothing is suppressed.
+    let mut suppression = String::new();
+    if !doc.suppressed.is_empty() {
+        let roots: Vec<_> = doc.suppressed.iter().map(|id| id.0.to_string()).collect();
+        suppression = format!(" suppressed={}", roots.join(","));
+    }
     lines.push(format!(
-        "DOC version={} unit={} revision={} cursor={} feature_count={} history_count={}",
+        "DOC version={} unit={} revision={} cursor={} feature_count={} history_count={}{suppression}",
         config.doc_format_version,
         doc.unit,
         doc.revision,
@@ -110,6 +116,7 @@ pub fn decode_document(
             "revision",
             "cursor",
             "feature_count",
+            "suppressed",
             "history_count",
         ],
         "DOC",
@@ -134,6 +141,18 @@ pub fn decode_document(
         )));
     }
 
+    let mut suppressed = BTreeSet::new();
+    if let Some(roots) = doc_kv.get("suppressed") {
+        for token in roots.split(',') {
+            let id = FeatureId(parse_strict_u64(token, "DOC.suppressed")?);
+            if !suppressed.insert(id) || suppressed.len() > feature_count {
+                return Err(ParametricError::invalid_input(
+                    "DOC.suppressed",
+                    "duplicate or excess suppression roots",
+                ));
+            }
+        }
+    }
     let mut pos = 2usize;
     let mut features = Vec::with_capacity(feature_count);
     for _ in 0..feature_count {
@@ -174,6 +193,7 @@ pub fn decode_document(
     }
 
     let doc = PartDocument {
+        suppressed,
         unit,
         revision,
         features,
@@ -486,6 +506,16 @@ fn encode_history_entry(
     lines: &mut Vec<String>,
 ) -> Result<(), ParametricError> {
     match cmd {
+        Command::SetSuppressed {
+            feature_id,
+            suppressed,
+        } => {
+            let op = if *suppressed { "SUPPRESS" } else { "RESTORE" };
+            lines.push(format!(
+                "HISTORY_ENTRY idx={idx} op={op} feature_id={}",
+                feature_id.0
+            ));
+        }
         Command::AddFeature(node) => {
             lines.push(format!("HISTORY_ENTRY idx={idx} op=ADD_FEATURE"));
             encode_feature_node(node, "  ", config, lines)?;
@@ -523,6 +553,16 @@ fn encode_history_entry(
             ));
             for (sub_idx, sub) in commands.iter().enumerate() {
                 match sub {
+                    Command::SetSuppressed {
+                        feature_id,
+                        suppressed,
+                    } => {
+                        let op = if *suppressed { "SUPPRESS" } else { "RESTORE" };
+                        lines.push(format!(
+                            "  GROUP_SUB idx={sub_idx} op={op} feature_id={}",
+                            feature_id.0
+                        ));
+                    }
                     Command::AddFeature(node) => {
                         lines.push(format!("  GROUP_SUB idx={sub_idx} op=ADD_FEATURE"));
                         encode_feature_node(node, "    ", config, lines)?;
@@ -1038,6 +1078,17 @@ fn parse_history_entry(
     }
     let op = req_field(&kv, "op", line_num)?;
     match op {
+        "SUPPRESS" | "RESTORE" => {
+            ensure_no_extra_fields(&kv, &["idx", "op", "feature_id"], "HISTORY_ENTRY", line_num)?;
+            let id = parse_strict_u64(
+                req_field(&kv, "feature_id", line_num)?,
+                "HISTORY_ENTRY.feature_id",
+            )?;
+            Ok(Command::SetSuppressed {
+                feature_id: FeatureId(id),
+                suppressed: op == "SUPPRESS",
+            })
+        }
         "ADD_FEATURE" => {
             ensure_no_extra_fields(&kv, &["idx", "op"], "HISTORY_ENTRY", line_num)?;
             let node = parse_feature_node(lines, pos, config)?;
@@ -1166,6 +1217,17 @@ fn parse_group_sub(
     }
     let op = req_field(&kv, "op", line_num)?;
     match op {
+        "SUPPRESS" | "RESTORE" => {
+            ensure_no_extra_fields(&kv, &["idx", "op", "feature_id"], "GROUP_SUB", line_num)?;
+            let id = parse_strict_u64(
+                req_field(&kv, "feature_id", line_num)?,
+                "GROUP_SUB.feature_id",
+            )?;
+            Ok(Command::SetSuppressed {
+                feature_id: FeatureId(id),
+                suppressed: op == "SUPPRESS",
+            })
+        }
         "ADD_FEATURE" => {
             ensure_no_extra_fields(&kv, &["idx", "op"], "GROUP_SUB", line_num)?;
             let node = parse_feature_node(lines, pos, config)?;

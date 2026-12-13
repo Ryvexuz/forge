@@ -8,6 +8,10 @@ use crate::settings::{ParametricConfig, ParametricError};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     AddFeature(FeatureNode),
+    SetSuppressed {
+        feature_id: FeatureId,
+        suppressed: bool,
+    },
     EditDimension {
         feature_id: FeatureId,
         dim_name: String,
@@ -38,6 +42,15 @@ impl Command {
     ) -> Result<(), ParametricError> {
         match self {
             Self::AddFeature(node) => node.validate(config),
+            Self::SetSuppressed { feature_id, .. } => {
+                if feature_id.0 == 0 {
+                    return Err(ParametricError::invalid_input(
+                        "command.feature_id",
+                        "feature id must be >= 1",
+                    ));
+                }
+                Ok(())
+            }
             Self::EditDimension {
                 feature_id,
                 dim_name,
@@ -297,6 +310,31 @@ pub fn apply_command_to_document(
     Ok(touched.into_iter().collect())
 }
 
+fn set_suppression(
+    doc: &mut PartDocument,
+    id: FeatureId,
+    suppressed: bool,
+) -> Result<(), ParametricError> {
+    if doc.feature(id).is_none() {
+        return Err(ParametricError::invalid_input(
+            "suppression",
+            format!("unknown feature {}", id.0),
+        ));
+    }
+    let changed = if suppressed {
+        doc.suppressed.insert(id)
+    } else {
+        doc.suppressed.remove(&id)
+    };
+    if !changed {
+        return Err(ParametricError::history(format!(
+            "stale suppression state for feature {}",
+            id.0
+        )));
+    }
+    Ok(())
+}
+
 fn apply_inner(
     doc: &mut PartDocument,
     cmd: &Command,
@@ -304,6 +342,13 @@ fn apply_inner(
     touched: &mut BTreeSet<FeatureId>,
 ) -> Result<(), ParametricError> {
     match cmd {
+        Command::SetSuppressed {
+            feature_id,
+            suppressed,
+        } => {
+            set_suppression(doc, *feature_id, *suppressed)?;
+            touched.insert(*feature_id);
+        }
         Command::AddFeature(node) => {
             if doc.feature(node.id).is_some() {
                 return Err(ParametricError::duplicate_id(
@@ -376,6 +421,13 @@ fn unapply_inner(
     removed: &mut BTreeSet<FeatureId>,
 ) -> Result<(), ParametricError> {
     match cmd {
+        Command::SetSuppressed {
+            feature_id,
+            suppressed,
+        } => {
+            set_suppression(doc, *feature_id, !*suppressed)?;
+            dirty.insert(*feature_id);
+        }
         Command::AddFeature(node) => {
             let pos = doc
                 .features
