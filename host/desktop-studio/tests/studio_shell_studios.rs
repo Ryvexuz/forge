@@ -434,15 +434,27 @@ fn texture_paint_eraser_radius_and_png_export() {
     assert_eq!(ws.context.core_copies, 0);
 }
 
+fn load_editor_source(name: &str, text: &str) -> desktop_studio::studio_shell::DevWorkspaceState {
+    let root = foundation::native::resolve_scratch_dir(None)
+        .join(format!("studio-shell-{name}-{}", std::process::id()));
+    let dir = root.join("core/sample");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), text).unwrap();
+    let mut dev = desktop_studio::studio_shell::DevWorkspaceState::default();
+    assert_eq!(dev.scan_workspace(&root).unwrap(), 1);
+    let source = dev.files.iter().position(|path| path.ends_with("lib.rs")).unwrap();
+    dev.select_file(source, &root);
+    assert!(dev.can_edit());
+    dev
+}
+
 #[test]
 fn dev_workspace_2d_cursor_midline_edit_and_search() {
-    let mut ws = StudioWorkspace::default();
-    let dev = &mut ws.interactive.dev;
-    dev.edit_lines = vec![
-        "pub fn alpha() -> i32 { 1 }".to_string(),
-        "pub fn beta() -> i32 { 2 }".to_string(),
-        "pub fn gamma() -> i32 { 3 }".to_string(),
-    ];
+    let mut dev = load_editor_source(
+        "cursor",
+        "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\npub fn gamma() -> i32 { 3 }",
+    );
     dev.toggle_editing();
     dev.cursor_end();
     dev.move_col(-2); // right after '1' in "{ 1 }"
@@ -469,9 +481,7 @@ fn dev_workspace_2d_cursor_midline_edit_and_search() {
 fn dev_workspace_undo_redo_and_rustc_error_jump() {
     use desktop_studio::studio_shell::interactive::DevWorkspaceState;
 
-    let mut ws = StudioWorkspace::default();
-    let dev = &mut ws.interactive.dev;
-    dev.edit_lines = vec!["fn ok() {}".to_string()];
+    let mut dev = load_editor_source("history", "fn ok() {}");
     dev.toggle_editing();
     dev.cursor_end();
     dev.insert_char('!');
