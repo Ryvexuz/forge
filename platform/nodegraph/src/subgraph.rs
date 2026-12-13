@@ -270,6 +270,40 @@ pub struct Loaded {
     pub assets: Vec<AssetHandle>,
 }
 
+impl Loaded {
+    /// An editable document must also be a valid asset when it has exports,
+    /// and leave room for the next key in each independent instance namespace.
+    pub(crate) fn validate_document(&self) -> Result<(), SubgraphError> {
+        if !self.graph.exports().is_empty() {
+            asset_rule(&self.graph, "")?;
+            interface(&self.graph, PortDir::Input)?;
+        }
+        fn check_keys(graph: &Graph) -> Result<(), SubgraphError> {
+            for (_, node) in graph.nodes() {
+                if node.type_name.starts_with(ASSET_PREFIX)
+                    && matches!(node.params.first(), Some((_, Value::Int(i64::MAX))))
+                {
+                    return Err(SubgraphError::Kind(evaluation(format!(
+                        "{} instance key has no Int successor", node.type_name
+                    ))));
+                }
+            }
+            Ok(())
+        }
+        check_keys(&self.graph)?;
+        let mut pending = self.assets.clone();
+        let mut visited = BTreeSet::new();
+        while let Some(asset) = pending.pop() {
+            if visited.insert(Rc::as_ptr(&asset.kind.template)) {
+                let template = asset.kind.template.borrow();
+                check_keys(&template.graph)?;
+                pending.extend(template.children.values().cloned());
+            }
+        }
+        Ok(())
+    }
+}
+
 fn evaluation(error: impl std::fmt::Display) -> NodeError {
     NodeError::Evaluation(error.to_string())
 }

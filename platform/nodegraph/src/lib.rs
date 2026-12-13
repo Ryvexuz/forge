@@ -1,11 +1,11 @@
-//! Shared node values and kind interfaces for a dependency-free node graph.
-//!
-//! Graph execution, persistence, editing, presentation, and the C interface are
-//! reserved modules in this initial skeleton.
+//! Node graphs, execution and persistence. Start with [`document::GraphDocument`]
+//! to keep a loaded graph, its named assets and evaluation state together.
 
 // This boundary is reserved for the future C interface.
 pub mod capi;
 
+#[forbid(unsafe_code)]
+pub mod document;
 #[forbid(unsafe_code)]
 pub mod editor;
 #[forbid(unsafe_code)]
