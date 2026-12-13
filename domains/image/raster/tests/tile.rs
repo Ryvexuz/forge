@@ -1,6 +1,48 @@
 use raster::tile::{Tile, TileError, TileStore, TILE_PIXEL_COUNT, TILE_SIZE};
 
 #[test]
+fn sparse_clones_share_unchanged_backing_and_isolate_real_paint() {
+    use raster::paint::stamp_line;
+
+    let pixels: Vec<_> = (0..TILE_PIXEL_COUNT)
+        .map(|i| {
+            let a = 0.25 + (i % 31) as f32 / 64.0;
+            [a * (i % 73) as f32 / 72.0, 0.0, a / 2.0, a]
+        })
+        .collect();
+    let original = Tile::from_pixels(pixels.clone()).unwrap();
+    let mut store = TileStore::new();
+    for x in 0..3 {
+        store.write_tile(x, 0, original.clone());
+    }
+    let snapshot = store.clone();
+    let backing = original.pixels().as_ptr();
+    for x in 0..3 {
+        assert_eq!(snapshot.tile_at(x, 0).unwrap().pixels().as_ptr(), backing);
+    }
+    let mut rejected = original.clone();
+    assert!(rejected.set_pixel(0, 0, [1.0, 0.0, 0.0, 0.5]).is_err());
+    assert_eq!(rejected.pixels().as_ptr(), backing);
+    let ink = [0.0, 0.5, 0.0, 0.5];
+    let dirty = stamp_line(&mut store, (255, 5), (256, 5), 0, ink).unwrap();
+    assert_eq!(dirty, [(0, 0), (1, 0)].into());
+    for x in 0..3 {
+        let actual = store.tile_at(x, 0).unwrap();
+        let mut expected = pixels.clone();
+        if x < 2 {
+            let i = 5 * TILE_SIZE + if x == 0 { 255 } else { 0 };
+            let [r, _, b, a] = pixels[i];
+            expected[i] = [r / 2.0, 0.5, b / 2.0, 0.5 + a / 2.0];
+            assert_ne!(actual.pixels().as_ptr(), backing);
+        } else {
+            assert_eq!(actual.pixels().as_ptr(), backing);
+        }
+        assert_eq!(actual.pixels(), expected);
+        assert_eq!(snapshot.tile_at(x, 0).unwrap().pixels(), pixels);
+    }
+}
+
+#[test]
 fn tile_store_round_trip() {
     let palette = [
         [0.125, 0.25, 0.5, 0.75],

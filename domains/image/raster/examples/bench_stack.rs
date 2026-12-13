@@ -425,25 +425,29 @@ fn run(options: Options) -> Result<u8, String> {
             coverage: compose_alpha(bench.opacity[k], 1.0, 1.0).expect("valid coverage"),
         })
         .collect();
-    let initial_tiles: Vec<Vec<[f32; 4]>> = bench
+    let source_counts = |sources: &[TileStore]| {
+        let logical: usize = sources.iter().map(TileStore::len).sum();
+        let unique = sources.iter().flat_map(TileStore::tiles)
+            .map(|(_, tile)| tile.pixels().as_ptr()).collect::<BTreeSet<_>>().len();
+        (logical, unique)
+    };
+    let (initial_count, initial_unique) = source_counts(&bench.sources);
+    let zero = Tile::default();
+    let initial_tiles: Vec<Vec<Tile>> = bench
         .sources
         .iter()
         .map(|store| {
-            let mut buf = Vec::with_capacity(bench.view_tiles.len() * TILE_PIXEL_COUNT);
-            let zero = Tile::default();
-            for &coord in &bench.view_tiles {
-                let t = store.tile_at(coord.0, coord.1).unwrap_or(&zero);
-                buf.extend_from_slice(t.pixels());
-            }
-            buf
+            bench.view_tiles.iter().map(|&(x, y)| {
+                store.tile_at(x, y).unwrap_or(&zero).clone()
+            }).collect()
         })
         .collect();
-    let mut gpu_stack = gpu.create_viewport_stack(
-        bench.view_tiles.len(),
+    let mut gpu_stack = gpu.create_tiled_viewport_stack(
         &layer_meta,
         &initial_tiles,
         bench.adjust_layer,
     )?;
+    drop(initial_tiles);
 
     let mut times = Vec::new();
     times
@@ -457,13 +461,15 @@ fn run(options: Options) -> Result<u8, String> {
         layout.patch_tiles,
         gpu.adapter_name()
     );
+    let mut uploads = 0usize;
     for frame in 0..options.frames {
         let start = Instant::now();
         let (layer_idx, view_changed) = bench.paint_changed(frame)?;
         for coord in view_changed {
             if let Some(slot) = bench.view_tiles.iter().position(|&c| c == coord)
                 && let Some(tile) = bench.sources[layer_idx].tile_at(coord.0, coord.1) {
-                    gpu.upload_viewport_tile(&mut gpu_stack, layer_idx, slot, tile.pixels());
+                    gpu.upload_shared_viewport_tile(&mut gpu_stack, layer_idx, slot, tile);
+                    uploads += 1;
                 }
         }
         let brightness = ((frame % 21) as f32 - 10.0) * 0.01;
@@ -475,7 +481,7 @@ fn run(options: Options) -> Result<u8, String> {
         gpu.render_viewport_frame(&mut gpu_stack, brightness, contrast);
         times.push(start.elapsed());
     }
-    let resident_gib = peak_resident_bytes()? as f64 / 1_073_741_824.0;
+    let frame_peak = peak_resident_bytes()?;
     let gpu_pixels = gpu.readback_viewport(&gpu_stack)?;
     for (slot, &coord) in bench.view_tiles.iter().enumerate() {
         let start = slot * TILE_PIXEL_COUNT;
@@ -490,6 +496,19 @@ fn run(options: Options) -> Result<u8, String> {
         }
         return Err(error);
     }
+    let (count, unique) = source_counts(&bench.sources);
+    let peak = peak_resident_bytes()?;
+    let resident_gib = peak as f64 / 1_073_741_824.0;
+    let gpu_tile_buffers = if gpu.is_hardware_gpu() {
+        (bench.sources.len() + 2) * bench.view_tiles.len()
+    } else {
+        0
+    };
+    println!(
+        "bench_stack: initial_tiles={initial_count} initial_backings={initial_unique} final_tiles={count} final_backings={unique} bytes_per_tile={} uploads={uploads} frame_peak_bytes={frame_peak} peak_bytes={peak} gpu_tile_buffer_bytes={} reference_channels={} tolerance=1e-5",
+        TILE_PIXEL_COUNT * 16, gpu_tile_buffers * TILE_PIXEL_COUNT * 16, gpu_pixels.len() * 4
+    );
+    println!("bench_stack: frame_ns={:?}", times.iter().map(Duration::as_nanos).collect::<Vec<_>>());
     let p99_ms = p99(&mut times)?.as_secs_f64() * 1000.0;
     match verdict(
         p99_ms,

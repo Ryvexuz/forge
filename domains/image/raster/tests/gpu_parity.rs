@@ -1,8 +1,76 @@
 use raster::adjust::Adjustment;
-use raster::gpu_compose::{GpuLayerInput, GpuTileCompositor};
+use raster::gpu_compose::{GpuLayerInput, GpuLayerMeta, GpuTileCompositor};
 use raster::layer::{BlendMode, Document, Layer, composite_document};
 use raster::mask::compose_alpha;
 use raster::tile::{TILE_PIXEL_COUNT, Tile, TileStore};
+
+fn check_tiled_viewport(gpu: &GpuTileCompositor) {
+    let meta: Vec<_> = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen]
+        .into_iter()
+        .map(|mode| GpuLayerMeta { mode, coverage: 0.8 })
+        .collect();
+    let mut slots: Vec<Vec<_>> = (0..3)
+        .map(|layer| {
+            let tile = Tile::from_pixels(
+                (0..TILE_PIXEL_COUNT)
+                    .map(|i| {
+                        let v = ((i * 7 + layer * 43) % 251) as f32 / 512.0;
+                        [v, v * 0.5, 0.125, 0.5 + v]
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            vec![tile.clone(), tile]
+        })
+        .collect();
+    let mut viewport = gpu.create_tiled_viewport_stack(&meta, &slots, 1).unwrap();
+    for frame in 0..3 {
+        if frame == 1 {
+            slots[0][1].set_pixel(17, 42, [1.0, 0.0, 0.0, 1.0]).unwrap();
+            gpu.upload_shared_viewport_tile(&mut viewport, 0, 1, &slots[0][1]);
+        } else if frame == 2 {
+            slots[2][0].set_pixel(11, 221, [0.0, 0.0, 1.0, 1.0]).unwrap();
+            gpu.upload_viewport_tile(&mut viewport, 2, 0, slots[2][0].pixels());
+        }
+        gpu.render_viewport_frame(&mut viewport, 0.08, 1.0);
+        let actual = gpu.readback_viewport(&viewport).unwrap();
+        assert_eq!(actual.len(), 2 * TILE_PIXEL_COUNT);
+        let mut doc = Document::new(512, 256).unwrap();
+        for (layer, row) in slots.iter().enumerate() {
+            let mut store = TileStore::new();
+            for (x, raw) in row.iter().enumerate() {
+                let tile = if layer == 1 {
+                    Adjustment::BrightnessContrast { brightness: 0.08, contrast: 1.0 }
+                        .apply(raw)
+                        .unwrap()
+                } else {
+                    raw.clone()
+                };
+                store.write_tile(x as i32, 0, tile);
+            }
+            doc.push_layer(Layer::new(store, 0.8, meta[layer].mode, None).unwrap());
+        }
+        let expected = composite_document(&doc).unwrap();
+        for (x, pixels) in actual.chunks_exact(TILE_PIXEL_COUNT).enumerate() {
+            let slot = expected.tile_at(x as i32, 0).unwrap();
+            for (i, (a, b)) in pixels.iter().flatten().zip(slot.pixels().iter().flatten()).enumerate() {
+                assert!((a - b).abs() <= 1e-5, "frame {frame}, slot {x}, channel {i}: {a} != {b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tiled_viewport_matches_document_after_lower_and_upper_edits() {
+    let gpu = GpuTileCompositor::new().unwrap();
+    println!("tiled viewport backend: {}", gpu.adapter_name());
+    check_tiled_viewport(&gpu);
+}
+
+#[test]
+fn cpu_tiled_viewport_matches_document_after_lower_and_upper_edits() {
+    check_tiled_viewport(&GpuTileCompositor::new_cpu_fallback(3));
+}
 
 #[test]
 fn gpu_composite_all_12_modes_and_adjustment_match_cpu() {

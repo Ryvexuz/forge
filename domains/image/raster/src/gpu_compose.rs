@@ -14,7 +14,7 @@ use gpu::{GpuContext, GpuContextOptions, shared_context_with};
 use wgpu::util::DeviceExt;
 
 use crate::layer::BlendMode;
-use crate::tile::TILE_PIXEL_COUNT;
+use crate::tile::{TILE_PIXEL_COUNT, Tile};
 
 const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
 
@@ -73,6 +73,27 @@ pub struct GpuLayerMeta {
     pub coverage: f32,
 }
 
+enum ViewportTile<'a> {
+    Dense(&'a [[f32; 4]]),
+    Shared(&'a Tile),
+}
+
+impl ViewportTile<'_> {
+    fn pixels(&self) -> &[[f32; 4]] {
+        match self {
+            Self::Dense(pixels) => pixels,
+            Self::Shared(tile) => tile.pixels(),
+        }
+    }
+
+    fn snapshot(&self) -> Arc<Vec<[f32; 4]>> {
+        match self {
+            Self::Dense(pixels) => Arc::new(pixels.to_vec()),
+            Self::Shared(tile) => tile.shared_pixels(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CpuLayerOp {
     mode: u32,
@@ -83,13 +104,11 @@ struct CpuLayerOp {
 #[derive(Clone, Copy)]
 struct CpuDispatchJob {
     fb_ptr: usize,
-    offset: usize,
     pixel_count: usize,
     clear_fb: bool,
     ops_ptr: usize,
     ops_len: usize,
     srcs_ptr: usize,
-    src_stride: usize,
 }
 
 struct PoolShared {
@@ -103,6 +122,7 @@ struct PoolShared {
 /// Persistent worker-thread pool used when hardware GPU is unavailable or software/WARP is rejected.
 struct CpuPersistentPool {
     shared: Arc<PoolShared>,
+    dispatch: Mutex<()>,
     threads: usize,
     handles: Vec<JoinHandle<()>>,
 }
@@ -146,14 +166,6 @@ impl CpuPersistentPool {
                             job.ops_len,
                         )
                     };
-                    // SAFETY: Each worker owns a disjoint slice `[job.offset .. job.offset + job.pixel_count)` of the output framebuffer.
-                    let fb = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            (job.fb_ptr as *mut [f32; 4]).add(job.offset),
-                            job.pixel_count,
-                        )
-                    };
-
                     let chunk_sz = 1024_usize;
                     let total_chunks = job.pixel_count.div_ceil(chunk_sz);
                     loop {
@@ -163,19 +175,27 @@ impl CpuPersistentPool {
                         }
                         let start = c * chunk_sz;
                         let end = (start + chunk_sz).min(job.pixel_count);
-                        for local_i in start..end {
-                            let src_i = job.offset + local_i * job.src_stride;
+                        // SAFETY: Only the worker claiming this chunk creates a
+                        // mutable slice of it. Other workers use disjoint chunks.
+                        let fb = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (job.fb_ptr as *mut [f32; 4]).add(start),
+                                end - start,
+                            )
+                        };
+                        for (local_i, pixel) in fb.iter_mut().enumerate() {
+                            let src_i = start + local_i;
                             let mut acc = if job.clear_fb {
                                 [0.0_f32; 4]
                             } else {
-                                fb[local_i]
+                                *pixel
                             };
                             for (layer_idx, &op) in ops.iter().enumerate() {
                                 // SAFETY: `src_i < total_pixels` within each source layer slice kept alive for the dispatch.
                                 let raw = unsafe { *srcs[layer_idx].add(src_i) };
                                 acc = cpu_composite_one(acc, raw, op);
                             }
-                            fb[local_i] = acc;
+                            *pixel = acc;
                         }
                     }
 
@@ -188,6 +208,7 @@ impl CpuPersistentPool {
         }
         Self {
             shared,
+            dispatch: Mutex::new(()),
             threads,
             handles,
         }
@@ -196,25 +217,24 @@ impl CpuPersistentPool {
     fn run_batch(
         &self,
         fb: &mut [[f32; 4]],
-        offset: usize,
-        pixel_count: usize,
         clear_fb: bool,
         ops: &[CpuLayerOp],
-        srcs: &[*const [f32; 4]],
+        sources: &[&[[f32; 4]]],
     ) {
+        let pixel_count = fb.len();
+        assert_eq!(ops.len(), sources.len());
+        assert!(sources.iter().all(|src| src.len() == pixel_count));
         if pixel_count == 0 || ops.is_empty() {
             if clear_fb {
-                fb[offset..offset + pixel_count].fill([0.0; 4]);
+                fb.fill([0.0; 4]);
             }
             return;
         }
         if pixel_count <= 4096 || self.threads == 1 {
-            for local_i in 0..pixel_count {
-                let idx = offset + local_i;
+            for idx in 0..pixel_count {
                 let mut acc = if clear_fb { [0.0_f32; 4] } else { fb[idx] };
                 for (layer_idx, &op) in ops.iter().enumerate() {
-                    // SAFETY: Caller guarantees `srcs[layer_idx]` has at least `offset + pixel_count` elements.
-                    let raw = unsafe { *srcs[layer_idx].add(idx) };
+                    let raw = sources[layer_idx][idx];
                     acc = cpu_composite_one(acc, raw, op);
                 }
                 fb[idx] = acc;
@@ -222,19 +242,21 @@ impl CpuPersistentPool {
             return;
         }
 
+        // Multiple callers may share a compositor. Keep this dispatch and
+        // its borrowed pointers live until all workers finish this job.
+        let _dispatch = self.dispatch.lock().expect("pool dispatch poisoned");
+        let srcs: Vec<_> = sources.iter().map(|src| src.as_ptr()).collect();
         self.shared.next_chunk.store(0, Ordering::Release);
         self.shared
             .active_workers
             .store(self.threads, Ordering::Release);
         let job = CpuDispatchJob {
             fb_ptr: fb.as_mut_ptr() as usize,
-            offset,
             pixel_count,
             clear_fb,
             ops_ptr: ops.as_ptr() as usize,
             ops_len: ops.len(),
             srcs_ptr: srcs.as_ptr() as usize,
-            src_stride: 1,
         };
         {
             let mut guard = self.shared.generation.lock().expect("pool mutex poisoned");
@@ -480,9 +502,8 @@ impl GpuTileCompositor {
                             brightness_contrast: l.brightness_contrast,
                         })
                         .collect();
-                    let srcs: Vec<*const [f32; 4]> =
-                        chunk.iter().map(|l| l.pixels.as_ptr()).collect();
-                    pool.run_batch(&mut fb, 0, pixel_count, chunk_idx == 0, &ops, &srcs);
+                    let srcs: Vec<_> = chunk.iter().map(|l| l.pixels).collect();
+                    pool.run_batch(&mut fb, chunk_idx == 0, &ops, &srcs);
                 }
                 Ok(fb)
             }
@@ -614,21 +635,55 @@ impl GpuTileCompositor {
         if tile_count == 0 || layers.len() != initial_tiles.len() {
             return Err("invalid viewport stack geometry".into());
         }
-        let total_pixels = tile_count * TILE_PIXEL_COUNT;
+        let total_pixels = tile_count.checked_mul(TILE_PIXEL_COUNT).ok_or("viewport overflow")?;
         for (i, pixels) in initial_tiles.iter().enumerate() {
             if pixels.len() != total_pixels {
                 return Err(format!("initial viewport buffer mismatch on layer {i}"));
             }
         }
+        self.viewport_from_tiles(tile_count, layers, adjust_layer, |i, slot| {
+            let start = slot * TILE_PIXEL_COUNT;
+            ViewportTile::Dense(&initial_tiles[i][start..start + TILE_PIXEL_COUNT])
+        })
+    }
+
+    /// Initializes from cheap tile snapshots, without packing a dense host
+    /// copy of the layer stack. Each layer must supply the same slot order.
+    pub fn create_tiled_viewport_stack(
+        &self,
+        layers: &[GpuLayerMeta],
+        initial_tiles: &[Vec<Tile>],
+        adjust_layer: usize,
+    ) -> Result<GpuViewportStack, String> {
+        let tile_count = initial_tiles.first().map_or(0, Vec::len);
+        if tile_count == 0 || layers.len() != initial_tiles.len()
+            || initial_tiles.iter().any(|row| row.len() != tile_count)
+        {
+            return Err("invalid tiled viewport geometry".into());
+        }
+        self.viewport_from_tiles(tile_count, layers, adjust_layer, |i, slot| {
+            ViewportTile::Shared(&initial_tiles[i][slot])
+        })
+    }
+
+    fn viewport_from_tiles<'a>(
+        &self,
+        tile_count: usize,
+        layers: &[GpuLayerMeta],
+        adjust_layer: usize,
+        initial: impl Fn(usize, usize) -> ViewportTile<'a>,
+    ) -> Result<GpuViewportStack, String> {
+        let total_pixels = tile_count.checked_mul(TILE_PIXEL_COUNT).ok_or("viewport overflow")?;
+        let buf_bytes = total_pixels.checked_mul(16).ok_or("viewport byte overflow")? as u64;
 
         match &self.backend {
             CompositorBackend::CpuFallback { pool } => {
                 let mut stack = CpuViewportStack {
-                    tile_count,
-                    total_pixels,
                     adjust_layer,
                     layers: layers.to_vec(),
-                    layer_buffers: initial_tiles.to_vec(),
+                    layer_buffers: (0..layers.len()).map(|i| {
+                        (0..tile_count).map(|slot| initial(i, slot).snapshot()).collect()
+                    }).collect(),
                     below_cache: vec![[0.0; 4]; total_pixels],
                     out_fb: vec![[0.0; 4]; total_pixels],
                     below_dirty: vec![true; tile_count],
@@ -645,14 +700,32 @@ impl GpuTileCompositor {
                 pipeline,
                 ..
             } => {
-                let buf_bytes = (total_pixels as u64) * 16;
+                let limits = device.limits();
+                if buf_bytes > u64::from(limits.max_storage_buffer_binding_size)
+                    || buf_bytes > limits.max_buffer_size
+                    || total_pixels.div_ceil(256) > limits.max_compute_workgroups_per_dimension as usize
+                {
+                    return Err("viewport exceeds adapter limits".into());
+                }
                 let mut layer_bufs = Vec::with_capacity(layers.len());
-                for (i, pixels) in initial_tiles.iter().enumerate() {
-                    layer_bufs.push(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                for i in 0..layers.len() {
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some(&format!("vp-layer-{i}")),
-                        contents: cast_slice(pixels),
+                        size: buf_bytes,
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    }));
+                        mapped_at_creation: true,
+                    });
+                    {
+                        let mut mapped = buffer.slice(..).get_mapped_range_mut();
+                        for (slot, dst) in mapped.chunks_exact_mut(TILE_PIXEL_COUNT * 16).enumerate() {
+                            dst.copy_from_slice(cast_slice(initial(i, slot).pixels()));
+                        }
+                    }
+                    buffer.unmap();
+                    // Drain deferred staging copies before mapping another layer.
+                    queue.submit([]);
+                    device.poll(wgpu::Maintain::Wait);
+                    layer_bufs.push(buffer);
                 }
 
                 let below_cache = device.create_buffer(&wgpu::BufferDescriptor {
@@ -722,19 +795,39 @@ impl GpuTileCompositor {
         tile_slot: usize,
         pixels: &[[f32; 4]],
     ) {
-        debug_assert_eq!(pixels.len(), TILE_PIXEL_COUNT);
+        assert_eq!(pixels.len(), TILE_PIXEL_COUNT);
+        self.update_slot(stack, layer_idx, tile_slot, ViewportTile::Dense(pixels));
+    }
+
+    /// CPU fallback retains an immutable snapshot of the uploaded tile.
+    pub fn upload_shared_viewport_tile(
+        &self,
+        stack: &mut GpuViewportStack,
+        layer_idx: usize,
+        tile_slot: usize,
+        tile: &Tile,
+    ) {
+        self.update_slot(stack, layer_idx, tile_slot, ViewportTile::Shared(tile));
+    }
+
+    fn update_slot(
+        &self,
+        stack: &mut GpuViewportStack,
+        layer_idx: usize,
+        tile_slot: usize,
+        tile: ViewportTile<'_>,
+    ) {
         match (&self.backend, &mut stack.inner) {
             (CompositorBackend::CpuFallback { .. }, ViewportInner::Cpu(s)) => {
-                let offset = tile_slot * TILE_PIXEL_COUNT;
-                s.layer_buffers[layer_idx][offset..offset + TILE_PIXEL_COUNT]
-                    .copy_from_slice(pixels);
+                s.layer_buffers[layer_idx][tile_slot] = tile.snapshot();
                 if layer_idx < s.adjust_layer {
                     s.below_dirty[tile_slot] = true;
                 }
             }
             (CompositorBackend::Gpu { queue, .. }, ViewportInner::Gpu(s)) => {
+                assert!(tile_slot < s.tile_count);
                 let offset_bytes = (tile_slot * TILE_PIXEL_COUNT * 16) as u64;
-                queue.write_buffer(&s.layer_bufs[layer_idx], offset_bytes, cast_slice(pixels));
+                queue.write_buffer(&s.layer_bufs[layer_idx], offset_bytes, cast_slice(tile.pixels()));
                 if layer_idx < s.adjust_layer {
                     s.below_dirty[tile_slot] = true;
                 }
@@ -771,17 +864,12 @@ impl GpuTileCompositor {
                             },
                         })
                         .collect();
-                    let srcs: Vec<*const [f32; 4]> = (0..chunk.len())
-                        .map(|slot| s.layer_buffers[base + slot].as_ptr())
-                        .collect();
-                    pool.run_batch(
-                        &mut s.out_fb,
-                        0,
-                        s.total_pixels,
-                        below_end == 0 && chunk_idx == 0,
-                        &ops,
-                        &srcs,
-                    );
+                    for (slot, dst) in s.out_fb.chunks_exact_mut(TILE_PIXEL_COUNT).enumerate() {
+                        let srcs: Vec<_> = (0..chunk.len())
+                            .map(|i| s.layer_buffers[base + i][slot].as_slice())
+                            .collect();
+                        pool.run_batch(dst, below_end == 0 && chunk_idx == 0, &ops, &srcs);
+                    }
                 }
             }
             (
@@ -859,12 +947,9 @@ pub struct GpuViewportStack {
 }
 
 struct CpuViewportStack {
-    #[allow(dead_code)]
-    tile_count: usize,
-    total_pixels: usize,
     adjust_layer: usize,
     layers: Vec<GpuLayerMeta>,
-    layer_buffers: Vec<Vec<[f32; 4]>>,
+    layer_buffers: Vec<Vec<Arc<Vec<[f32; 4]>>>>,
     below_cache: Vec<[f32; 4]>,
     out_fb: Vec<[f32; 4]>,
     below_dirty: Vec<bool>,
@@ -892,13 +977,11 @@ impl CpuViewportStack {
                         brightness_contrast: None,
                     })
                     .collect();
-                let srcs: Vec<*const [f32; 4]> = (0..chunk.len())
-                    .map(|s| self.layer_buffers[base + s].as_ptr())
+                let srcs: Vec<_> = (0..chunk.len())
+                    .map(|s| self.layer_buffers[base + s][slot].as_slice())
                     .collect();
                 pool.run_batch(
-                    &mut self.below_cache,
-                    offset_px,
-                    TILE_PIXEL_COUNT,
+                    &mut self.below_cache[offset_px..offset_px + TILE_PIXEL_COUNT],
                     chunk_idx == 0,
                     &ops,
                     &srcs,
@@ -955,7 +1038,6 @@ impl GpuInnerViewportStack {
                 queue.submit(Some(encoder.finish()));
             }
         }
-        let _ = self.tile_count;
     }
 }
 
@@ -1246,6 +1328,61 @@ mod tests {
                 "hardware-only constructor must reject WARP adapter"
             );
         }
+    }
+
+    #[test]
+    fn cpu_shared_viewport_holds_snapshots_until_explicit_upload() {
+        let cpu = GpuTileCompositor::new_cpu_fallback(2);
+        let meta = GpuLayerMeta {
+            mode: BlendMode::Normal,
+            coverage: 1.0,
+        };
+        let mut tile = Tile::from_pixels(vec![[0.2, 0.1, 0.0, 0.5]; TILE_PIXEL_COUNT]).unwrap();
+        let slots = vec![tile.clone(), tile.clone()];
+        assert!(cpu.create_tiled_viewport_stack(&[meta], &[], 0).is_err());
+        assert!(cpu.create_tiled_viewport_stack(&[meta], &[vec![]], 0).is_err());
+        assert!(cpu.create_tiled_viewport_stack(
+            &[meta; 2], &[slots.clone(), vec![tile.clone()]], 0
+        ).is_err());
+        assert!(cpu.create_viewport_stack(usize::MAX, &[meta], &[vec![]], 0).is_err());
+        let mut view = cpu.create_tiled_viewport_stack(&[meta], &[slots], 0).unwrap();
+        let check = |view: &GpuViewportStack, slot, expected: &Tile| {
+            let ViewportInner::Cpu(stack) = &view.inner else {
+                panic!("expected CPU viewport")
+            };
+            assert!(Arc::ptr_eq(&stack.layer_buffers[0][slot], &expected.shared_pixels()));
+        };
+        let old = tile.clone();
+        tile.set_pixel(23, 17, [0.8, 0.0, 0.3, 1.0]).unwrap();
+        check(&view, 0, &old);
+        check(&view, 1, &old);
+        cpu.upload_shared_viewport_tile(&mut view, 0, 1, &tile);
+        check(&view, 0, &old);
+        check(&view, 1, &tile);
+    }
+
+    #[test]
+    fn cpu_concurrent_dispatches_preserve_distinct_framebuffers() {
+        let cpu = GpuTileCompositor::new_cpu_fallback(3);
+        let start = std::sync::Barrier::new(2);
+        let run = |ink| {
+            let pixels = vec![ink; 8199];
+            let input = GpuLayerInput {
+                pixels: &pixels,
+                mode: BlendMode::Normal,
+                coverage: 1.0,
+                brightness_contrast: None,
+            };
+            start.wait();
+            for _ in 0..10 {
+                let result = cpu.composite_stack_rgba32f(pixels.len(), &[input]).unwrap();
+                assert!(result.iter().all(|&pixel| pixel == ink));
+            }
+        };
+        thread::scope(|threads| {
+            threads.spawn(|| run([0.25, 0.125, 0.0, 0.5]));
+            threads.spawn(|| run([0.0, 0.5, 0.75, 1.0]));
+        });
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Width and height of a tile in pixels.
 pub const TILE_SIZE: usize = 256;
@@ -35,17 +36,18 @@ impl std::error::Error for TileError {}
 
 /// A heap-backed 256 × 256 tile of row-major, premultiplied `f32` RGBA.
 ///
+/// Clones share their immutable backing until the first valid pixel edit.
 /// This storage accepts normalized channels only: finite values satisfying
 /// `0 <= R,G,B <= A <= 1`. Mutation is validated before changing the tile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tile {
-    pixels: Vec<[f32; 4]>,
+    pixels: Arc<Vec<[f32; 4]>>,
 }
 
 impl Default for Tile {
     fn default() -> Self {
         Self {
-            pixels: vec![[0.0; 4]; TILE_PIXEL_COUNT],
+            pixels: Arc::new(vec![[0.0; 4]; TILE_PIXEL_COUNT]),
         }
     }
 }
@@ -61,7 +63,7 @@ impl Tile {
         for (index, &pixel) in pixels.iter().enumerate() {
             Self::validate_pixel(pixel, index)?;
         }
-        Ok(Self { pixels })
+        Ok(Self { pixels: Arc::new(pixels) })
     }
 
     fn validate_pixel(pixel: [f32; 4], index: usize) -> Result<(), TileError> {
@@ -89,6 +91,10 @@ impl Tile {
         &self.pixels
     }
 
+    pub(crate) fn shared_pixels(&self) -> Arc<Vec<[f32; 4]>> {
+        Arc::clone(&self.pixels)
+    }
+
     pub fn pixel(&self, x: usize, y: usize) -> Result<[f32; 4], TileError> {
         Ok(self.pixels[Self::index(x, y)?])
     }
@@ -96,7 +102,7 @@ impl Tile {
     pub fn set_pixel(&mut self, x: usize, y: usize, pixel: [f32; 4]) -> Result<(), TileError> {
         let index = Self::index(x, y)?;
         Self::validate_pixel(pixel, index)?;
-        self.pixels[index] = pixel;
+        Arc::make_mut(&mut self.pixels)[index] = pixel;
         Ok(())
     }
 
@@ -126,6 +132,11 @@ impl TileStore {
 
     pub fn is_empty(&self) -> bool {
         self.tiles.is_empty()
+    }
+
+    /// Iterate stored, nonempty tiles without scanning the unpainted canvas.
+    pub fn tiles(&self) -> impl Iterator<Item = (&(i32, i32), &Tile)> {
+        self.tiles.iter()
     }
 
     /// Borrows a painted tile; absent coordinates return `None`.
