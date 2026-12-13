@@ -20,6 +20,9 @@ use crate::GameRuntime;
 use crate::NavGrid;
 use crate::win32_game::{InputState, Placement, Win32GameWindow};
 
+mod material;
+pub use material::RunnerMaterial;
+
 pub const GAME_WIDTH: usize = 1280;
 pub const GAME_HEIGHT: usize = 720;
 pub const FIXED_DT: f32 = 1.0 / 60.0;
@@ -225,6 +228,7 @@ pub struct GameSmokeReport {
 pub struct PlayableGame {
     pub world: GameRuntime,
     pub live_doc: LiveDocument,
+    runner_slot: material::RunnerSlot,
     pub asset_ids: BTreeMap<String, AssetId>,
     pub asset_count: usize,
     pub core_copies: usize,
@@ -320,6 +324,7 @@ impl PlayableGame {
         let mut game = Self {
             world: GameRuntime::new(NavGrid::new(NAV_SIZE, NAV_SIZE, NAV_CELL_M)),
             live_doc,
+            runner_slot: material::RunnerSlot::default(),
             asset_ids,
             asset_count,
             core_copies: 0,
@@ -1182,6 +1187,10 @@ impl PlayableGame {
     /// Z-buffered BGRA8 software renderer drawing sky, adaptive ClusterDag + VoxelGiGrid terrain/canopy,
     /// far-field VoxelBrickLod cubes, crystals, A* patrol drones, runner avatar, shadows, and 5x7 HUD.
     pub fn render_frame(&mut self, buf: &mut [u8], w: usize, h: usize) {
+        self.render_scene(buf, w, h, None);
+    }
+
+    fn render_scene(&mut self, buf: &mut [u8], w: usize, h: usize, armor: Option<&RunnerMaterial>) {
         if w == 0 || h == 0 || buf.len() < w * h * 4 {
             return;
         }
@@ -1237,6 +1246,7 @@ impl PlayableGame {
                     &cam,
                     [proj_verts[a], proj_verts[b], proj_verts[d]],
                     [vert_cols[a], vert_cols[b], vert_cols[d]],
+                    None,
                 );
             }
         }
@@ -1430,7 +1440,7 @@ impl PlayableGame {
         }
 
         // 7. Stylized runner avatar
-        self.render_runner_avatar(buf, w, h, &cam, sun_dir);
+        self.render_runner_avatar(buf, w, h, &cam, sun_dir, armor);
 
         // 7b. Active VFX particle bursts
         for burst in &self.vfx_bursts {
@@ -1470,13 +1480,15 @@ impl PlayableGame {
         h: usize,
         cam: &CamBasis,
         sun_dir: [f32; 3],
+        armor: Option<&RunnerMaterial>,
     ) {
         let flash = self.invuln_timer > 0.0 && ((self.elapsed_secs * 18.0) as i32 % 2 == 0);
         let armor_col = if flash {
             [1.0, 0.85, 0.35]
         } else {
-            [0.18, 0.52, 0.94]
+            material::ARMOR
         };
+        let armor = if flash { None } else { armor };
         let dark_col = [0.16, 0.19, 0.26];
         let visor_col = [0.28, 0.96, 1.0];
 
@@ -1518,7 +1530,7 @@ impl PlayableGame {
         );
 
         // Torso
-        draw_box(
+        draw_surface_box(
             buf,
             &mut self.depth_buf,
             w,
@@ -1529,6 +1541,7 @@ impl PlayableGame {
             yaw,
             armor_col,
             sun_dir,
+            armor,
         );
 
         // Backpack thruster
@@ -1548,7 +1561,7 @@ impl PlayableGame {
         // Arms
         let arm_r_off = [cy * 0.42 - sy * stride * 0.8, 1.00, sy * 0.42 + cy * stride * 0.8];
         let arm_l_off = [-cy * 0.42 + sy * stride * 0.8, 1.00, -sy * 0.42 - cy * stride * 0.8];
-        draw_box(
+        draw_surface_box(
             buf,
             &mut self.depth_buf,
             w,
@@ -1559,8 +1572,9 @@ impl PlayableGame {
             yaw,
             armor_col,
             sun_dir,
+            armor,
         );
-        draw_box(
+        draw_surface_box(
             buf,
             &mut self.depth_buf,
             w,
@@ -1571,6 +1585,7 @@ impl PlayableGame {
             yaw,
             armor_col,
             sun_dir,
+            armor,
         );
 
         // Helmet & visor
@@ -2527,6 +2542,7 @@ fn draw_world_triangle(
     cam: &CamBasis,
     verts: [[f32; 3]; 3],
     cols: [[f32; 3]; 3],
+    texture: Option<&RunnerMaterial>,
 ) {
     const Z_NEAR: f32 = 0.25;
     let cv = [
@@ -2555,7 +2571,7 @@ fn draw_world_triangle(
             let p0 = cam.project_cam(cv[0]);
             let p1 = cam.project_cam(cv[1]);
             let p2 = cam.project_cam(cv[2]);
-            raster_tri_z(buf, depth, w, h, p0, p1, p2, cols[0], cols[1], cols[2]);
+            raster_tri_z(buf, depth, w, h, p0, p1, p2, cols[0], cols[1], cols[2], texture);
         }
         1 => {
             let i0 = inside_idx[0];
@@ -2574,6 +2590,7 @@ fn draw_world_triangle(
                 cols[i0],
                 c1,
                 c2,
+                texture,
             );
         }
         2 => {
@@ -2586,8 +2603,8 @@ fn draw_world_triangle(
             let pi1 = cam.project_cam(cv[i1]);
             let pa = cam.project_cam(a);
             let pb = cam.project_cam(b);
-            raster_tri_z(buf, depth, w, h, pi0, pi1, pa, cols[i0], cols[i1], ca);
-            raster_tri_z(buf, depth, w, h, pi1, pb, pa, cols[i1], cb, ca);
+            raster_tri_z(buf, depth, w, h, pi0, pi1, pa, cols[i0], cols[i1], ca, texture);
+            raster_tri_z(buf, depth, w, h, pi1, pb, pa, cols[i1], cb, ca, texture);
         }
         _ => {}
     }
@@ -2634,6 +2651,7 @@ fn raster_tri_z(
     c0: [f32; 3],
     c1: [f32; 3],
     c2: [f32; 3],
+    texture: Option<&RunnerMaterial>,
 ) {
     let min_x = (p0.0.min(p1.0).min(p2.0).floor() as i32).max(0);
     let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(w as i32 - 1);
@@ -2677,9 +2695,17 @@ fn raster_tri_z(
                 let idx = row_idx + px as usize;
                 if inv_z > depth[idx] {
                     depth[idx] = inv_z;
-                    let r = ((b0 * c0[0] + b1 * c1[0] + b2 * c2[0]).clamp(0.0, 1.0) * 255.0) as u8;
-                    let g = ((b0 * c0[1] + b1 * c1[1] + b2 * c2[1]).clamp(0.0, 1.0) * 255.0) as u8;
-                    let b = ((b0 * c0[2] + b1 * c1[2] + b2 * c2[2]).clamp(0.0, 1.0) * 255.0) as u8;
+                    let rgb = if let Some(material) = texture {
+                        // Clip attributes in camera space above, then recover
+                        // perspective-correct UVs using reciprocal depth.
+                        let uv = |k: usize| {
+                            (b0 * p0.2 * c0[k] + b1 * p1.2 * c1[k] + b2 * p2.2 * c2[k]) / inv_z
+                        };
+                        material.shade(uv(0), uv(1), c0[2])
+                    } else {
+                        std::array::from_fn(|k| b0 * c0[k] + b1 * c1[k] + b2 * c2[k])
+                    };
+                    let [r, g, b] = rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8);
                     let off = idx * 4;
                     buf[off] = b;
                     buf[off + 1] = g;
@@ -2709,6 +2735,23 @@ fn draw_box(
     yaw: f32,
     base_col: [f32; 3],
     sun_dir: [f32; 3],
+) {
+    draw_surface_box(buf, depth, w, h, cam, center, half, yaw, base_col, sun_dir, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_surface_box(
+    buf: &mut [u8],
+    depth: &mut [f32],
+    w: usize,
+    h: usize,
+    cam: &CamBasis,
+    center: [f32; 3],
+    half: [f32; 3],
+    yaw: f32,
+    base_col: [f32; 3],
+    sun_dir: [f32; 3],
+    texture: Option<&RunnerMaterial>,
 ) {
     let (sy, cy) = yaw.sin_cos();
     let local = [
@@ -2744,24 +2787,17 @@ fn draw_box(
             (base_col[1] * shade).clamp(0.0, 1.0),
             (base_col[2] * shade).clamp(0.0, 1.0),
         ];
-        draw_world_triangle(
-            buf,
-            depth,
-            w,
-            h,
-            cam,
-            [corners[f[0]], corners[f[1]], corners[f[2]]],
-            [c, c, c],
-        );
-        draw_world_triangle(
-            buf,
-            depth,
-            w,
-            h,
-            cam,
-            [corners[f[0]], corners[f[2]], corners[f[3]]],
-            [c, c, c],
-        );
+        // Per-face UVs run from bottom left to top left in winding order.
+        let attrs = if texture.is_some() {
+            [[0., 1., shade], [1., 1., shade], [1., 0., shade], [0., 0., shade]]
+        } else {
+            [c; 4]
+        };
+        for tri in [[0, 1, 2], [0, 2, 3]] {
+            draw_world_triangle(
+                buf, depth, w, h, cam, tri.map(|i| corners[f[i]]), tri.map(|i| attrs[i]), texture,
+            );
+        }
     }
 }
 
@@ -2812,8 +2848,8 @@ fn draw_octahedron(
             (col_outer[1] * shade_t).clamp(0.0, 1.0),
             (col_outer[2] * shade_t).clamp(0.0, 1.0),
         ];
-        draw_world_triangle(buf, depth, w, h, cam, [top, ring[i], ring[j]], [col_tip, co_t, co_t]);
-        draw_world_triangle(buf, depth, w, h, cam, [bot, ring[j], ring[i]], [col_tip, co_t, co_t]);
+        draw_world_triangle(buf, depth, w, h, cam, [top, ring[i], ring[j]], [col_tip, co_t, co_t], None);
+        draw_world_triangle(buf, depth, w, h, cam, [bot, ring[j], ring[i]], [col_tip, co_t, co_t], None);
     }
 }
 
@@ -2836,7 +2872,7 @@ fn draw_shadow_disc(
             center[1],
             center[2] + ang.sin() * radius,
         ];
-        draw_world_triangle(buf, depth, w, h, cam, [center, prev, next], [dark, dark, dark]);
+        draw_world_triangle(buf, depth, w, h, cam, [center, prev, next], [dark, dark, dark], None);
         prev = next;
     }
 }
