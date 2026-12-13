@@ -12,6 +12,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from collections.abc import Iterator
 from dataclasses import dataclass
 import fnmatch
 import hashlib
@@ -1094,6 +1095,15 @@ def _build_receipt(pkg: PackageSpec) -> dict[str, object]:
         "linkage": pkg.linkage,
         "sha256": pkg.sha256,
         "rel_dir": pkg.rel_dir,
+        "extraction": [
+            {
+                "strip_prefix": source.strip_prefix,
+                "include_paths": list(source.include_paths),
+                "exclude_paths": list(source.exclude_paths),
+                "info_paths": list(source.info_paths),
+            }
+            for source in pkg.components or (pkg,)
+        ],
     }
     if pkg.exclude_paths:
         receipt["exclude_paths"] = list(pkg.exclude_paths)
@@ -1104,27 +1114,85 @@ def _build_receipt(pkg: PackageSpec) -> dict[str, object]:
     return receipt
 
 
-def _receipt_matches(pkg_dir: Path, pkg: PackageSpec) -> bool:
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate receipt key")
+    return result
+
+
+def _receipt_files(pkg_dir: Path, pkg: PackageSpec) -> dict[str, str]:
     receipt_path = pkg_dir / RECEIPT_NAME
+    if pkg_dir.is_symlink() or pkg_dir.is_junction() or receipt_path.is_symlink():
+        raise NativeDepsError("invalid package or receipt link")
     if not receipt_path.is_file():
-        return False
+        raise NativeDepsError("missing receipt")
     try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not (
-        receipt.get("id") == pkg.id
-        and receipt.get("version") == pkg.version
-        and receipt.get("license") == pkg.license
-        and receipt.get("linkage") == pkg.linkage
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise NativeDepsError("unreadable or malformed receipt") from exc
+    if not isinstance(receipt, dict):
+        raise NativeDepsError("malformed receipt")
+    metadata = _build_receipt(pkg)
+    if "files_sha256" not in receipt and "extraction" not in receipt:
+        del metadata["extraction"]
+        if receipt == metadata:
+            raise NativeDepsError("unverified (legacy receipt lacks extraction recipe and staged file hashes)")
+    files = receipt.pop("files_sha256", None)
+    if receipt != metadata:
+        raise NativeDepsError("stale")
+    if not isinstance(files, dict) or not files or not all(
+        isinstance(value, str) and _HEX64_RE.fullmatch(value) for value in files.values()
     ):
-        return False
-    recorded_excludes = receipt.get("exclude_paths") or []
-    if list(pkg.exclude_paths) != list(recorded_excludes):
-        return False
-    if pkg.components:
-        return receipt.get("components") == _receipt_components(pkg) and receipt.get("sha256") == pkg.sha256
-    return receipt.get("sha256") == pkg.sha256 and not receipt.get("components")
+        raise NativeDepsError("malformed receipt file hashes")
+    return files
+
+
+def _staged_files(pkg_dir: Path) -> Iterator[tuple[str, Path]]:
+    """Enumerate actual files only. Never use receipt keys as filesystem paths."""
+    def fail(error: OSError) -> None:
+        raise error
+
+    for root, dirs, names in pkg_dir.walk(on_error=fail):
+        for name in (*dirs, *names):
+            path = root / name
+            if path.is_symlink() or path.is_junction():
+                raise NativeDepsError(f"forbidden staged link: {path}")
+        for name in names:
+            path = root / name
+            if not path.is_file():
+                raise NativeDepsError(f"not a regular staged file: {path}")
+            if path != pkg_dir / RECEIPT_NAME:
+                yield path.relative_to(pkg_dir).as_posix(), path
+
+
+def _file_hashes(pkg_dir: Path, expected: dict[str, str] | None = None) -> dict[str, str]:
+    """Stamp a verified extraction, or check the entire staged tree against its receipt."""
+    hashes = {}
+    for rel, path in _staged_files(pkg_dir):
+        if expected is not None and rel not in expected:
+            raise NativeDepsError(f"unexpected staged file: {rel}")
+        with path.open("rb") as stream:
+            hashes[rel] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if expected is not None and hashes[rel] != expected[rel]:
+            raise NativeDepsError(f"staged SHA-256 mismatch: {rel}")
+    if expected is not None and len(hashes) != len(expected):
+        raise NativeDepsError(f"missing staged file: {min(expected.keys() - hashes.keys())}")
+    return hashes
+
+
+def _receipt_state(pkg_dir: Path, pkg: PackageSpec) -> str:
+    try:
+        _file_hashes(pkg_dir, _receipt_files(pkg_dir, pkg))
+    except NativeDepsError as exc:
+        return str(exc)
+    except OSError as exc:
+        return f"unreadable staged files: {exc}"
+    return "staged"
+
+
+def _receipt_matches(pkg_dir: Path, pkg: PackageSpec) -> bool:
+    return _receipt_state(pkg_dir, pkg) == "staged"
 
 
 def _cleanup_abandoned_staging(staging_parent: Path, pkg_id: str) -> None:
@@ -1203,6 +1271,7 @@ def _atomic_swap_with_rollback(
     pkg: PackageSpec,
     *,
     health_check=None,
+    expected_files: dict[str, str] | None = None,
 ) -> None:
     """Validate `staging_dir`, run health checks, and atomically swap over `target_dir` with rollback backup."""
     missing = verify_staged_tree(staging_dir, pkg)
@@ -1210,11 +1279,15 @@ def _atomic_swap_with_rollback(
         raise NativeDepsError(
             f"package {pkg.id!r}: staged tree missing required/license files or has forbidden paths: {missing}"
         )
+    files = _file_hashes(staging_dir, expected_files)
     _run_pkg_health_checks(staging_dir, pkg)
     if health_check is not None:
         health_check(staging_dir)
+    if pkg.health_checks or health_check is not None:
+        _file_hashes(staging_dir, files)
 
     receipt = _build_receipt(pkg)
+    receipt["files_sha256"] = files
     (staging_dir / RECEIPT_NAME).write_text(
         json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
     )
@@ -1310,7 +1383,9 @@ def sanitize_staged_package(
     recover_interrupted_install(target_dir, pkg.id)
     if not target_dir.is_dir():
         raise NativeDepsError(f"package {pkg.id!r}: cannot sanitize missing directory {target_dir}")
-    if _receipt_matches(target_dir, pkg) and not verify_staged_tree(target_dir, pkg):
+    # Cleaning a local tree must never create a new trust baseline for its bytes.
+    expected = _receipt_files(target_dir, pkg)
+    if not verify_staged_tree(target_dir, pkg) and _receipt_matches(target_dir, pkg):
         _run_pkg_health_checks(target_dir, pkg)
         return f"{pkg.id}: clean ({pkg.version})"
 
@@ -1320,23 +1395,18 @@ def sanitize_staged_package(
     )
     removed = 0
     try:
-        for root_dir, _, filenames in os.walk(target_dir, followlinks=False):
-            src_root = Path(root_dir)
-            rel_dir = src_root.relative_to(target_dir)
-            for fname in filenames:
-                src = src_root / fname
-                if src.is_symlink():
-                    raise NativeDepsError(f"staged symlink {src!r} is forbidden")
-                rel = (rel_dir / fname).as_posix() if rel_dir != Path(".") else fname
-                if rel == RECEIPT_NAME:
-                    continue
-                if _matches_exclude(rel, pkg.exclude_paths) or rel in _GPL_FORBIDDEN_SENTINELS:
-                    removed += 1
-                    continue
-                dst = staging_dir / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-        _atomic_swap_with_rollback(staging_dir, target_dir, pkg, health_check=health_check)
+        for rel, src in _staged_files(target_dir):
+            if _matches_exclude(rel, pkg.exclude_paths) or rel in _GPL_FORBIDDEN_SENTINELS:
+                removed += 1
+                continue
+            if rel not in expected:
+                raise NativeDepsError(f"unexpected staged file: {rel}")
+            dst = staging_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        _atomic_swap_with_rollback(
+            staging_dir, target_dir, pkg, health_check=health_check, expected_files=expected
+        )
         return f"{pkg.id}: sanitized ({removed} excluded file(s) removed)"
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1360,18 +1430,20 @@ def package_status(manifest: ManifestData) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for pkg in manifest.packages:
         pkg_dir = manifest.root / pkg.rel_dir
-        missing = verify_staged_tree(pkg_dir, pkg)
-        if not pkg_dir.is_dir():
+        invalid_dir = pkg_dir.is_symlink() or pkg_dir.is_junction() or (pkg_dir.exists() and not pkg_dir.is_dir())
+        if invalid_dir:
+            state = "invalid staging directory"
+        elif not pkg_dir.is_dir():
             if _find_rollback_backups(pkg_dir.parent, pkg.id):
                 state = "interrupted (rollback backup present)"
             else:
                 state = "missing"
-        elif missing:
-            state = f"incomplete ({len(missing)} missing)"
-        elif not _receipt_matches(pkg_dir, pkg):
-            state = "stale"
+        elif pkg.broadsword_key and not manifest.config_native_dirs[pkg.broadsword_key]:
+            state = f"unstaged (empty {pkg.broadsword_key})"
+        elif missing := verify_staged_tree(pkg_dir, pkg):
+            state = f"incomplete ({len(missing)} issues, first: {missing[0]})"
         else:
-            state = "staged"
+            state = _receipt_state(pkg_dir, pkg)
         rows.append(
             {
                 "id": pkg.id,
@@ -1380,7 +1452,7 @@ def package_status(manifest: ManifestData) -> list[dict[str, object]]:
                 "linkage": pkg.linkage,
                 "rel_dir": pkg.rel_dir,
                 "state": state,
-                "size_mb": round(dir_size_mb(pkg_dir), 2),
+                "size_mb": 0.0 if invalid_dir else round(dir_size_mb(pkg_dir), 2),
                 "sha256": pkg.sha256,
                 "components": len(pkg.components),
                 "optional": pkg.optional,
