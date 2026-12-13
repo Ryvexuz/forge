@@ -512,3 +512,49 @@ fn dxf_negative_controls_and_scratch_roundtrip_cleanup() {
     ));
     let _empty: BTreeMap<PartId, Se3> = BTreeMap::new();
 }
+
+#[test]
+fn round_trip_requires_the_exported_millimetre_scale() {
+    let mut asm = Assembly::new();
+    asm.add_part(grounded_box(1, [0.0; 3], [25.4, 12.7, 6.35]))
+        .unwrap();
+    let solved = solve_assembly(&asm, &SolverOptions::default()).unwrap();
+    let sheet = generate_orthographic_drawing(&solved, &[ViewKind::Front], "Scale").unwrap();
+    let dxf = export_dxf_r12(&sheet).unwrap();
+    let marker = "  9\n$INSUNITS\n 70\n4\n";
+    assert_eq!(dxf.matches(marker).count(), 1);
+    let report = verify_dxf_round_trip(&sheet, &dxf, 1e-9).unwrap();
+    assert!(report.dimension_count >= 2);
+    for replacement in [
+        "  9\n$INSUNITS\n 70\n1\n",
+        "  9\n$INSUNITS\n 70\n0\n",
+        "  9\n$INSUNITS\n 70\n4\n 70\n1\n",
+        "  9\n$INSUNITS\n 70\n1\n  9\n$INSUNITS\n 70\n4\n",
+        "  9\n$INSUNITS\n  1\n4\n",
+        "",
+    ] {
+        let changed = dxf.replace(marker, replacement);
+        let err = verify_dxf_round_trip(&sheet, &changed, 1e-9).expect_err(replacement);
+        assert!(err.to_string().contains("INSUNITS"), "{err}");
+    }
+}
+
+#[test]
+fn dimension_fields_cannot_be_silently_overwritten() {
+    let mut asm = Assembly::new();
+    asm.add_part(grounded_box(1, [0.0; 3], [20.0, 30.0, 40.0]))
+        .unwrap();
+    let solved = solve_assembly(&asm, &SolverOptions::default()).unwrap();
+    let sheet = generate_orthographic_drawing(&solved, &[ViewKind::Front], "Datum").unwrap();
+    let dxf = export_dxf_r12(&sheet).unwrap();
+    verify_dxf_round_trip(&sheet, &dxf, 1e-9).unwrap();
+    for code in [13, 23, 14, 24, 42] {
+        let changed = dxf.replacen(
+            "  0\nDIMENSION\n",
+            &format!("  0\nDIMENSION\n{code:>3}\n9999\n"),
+            1,
+        );
+        let err = verify_dxf_round_trip(&sheet, &changed, 1e-9).unwrap_err();
+        assert!(err.to_string().contains("duplicate DIMENSION"), "{err}");
+    }
+}

@@ -573,6 +573,12 @@ fn parse_dxf_i32(val: &str, line: usize, label: &str) -> Result<i32, AsmError> {
 }
 
 pub fn parse_dxf_r12(input: &str) -> Result<DxfDocument, AsmError> {
+    parse_dxf(input, false)
+}
+
+// Unitless R12 drawings remain readable. A verified round trip of our own
+// output must also preserve its explicit millimetre declaration.
+fn parse_dxf(input: &str, require_mm: bool) -> Result<DxfDocument, AsmError> {
     let pairs = tokenize_dxf(input)?;
     let mut idx = 0usize;
 
@@ -604,6 +610,7 @@ pub fn parse_dxf_r12(input: &str) -> Result<DxfDocument, AsmError> {
     let mut ext_max_x: Option<f64> = None;
     let mut ext_max_y: Option<f64> = None;
     let mut cur_var: Option<&str> = None;
+    let mut units_seen = false;
 
     loop {
         let p = pairs.get(idx).ok_or_else(|| AsmError::DxfFormat {
@@ -622,8 +629,25 @@ pub fn parse_dxf_r12(input: &str) -> Result<DxfDocument, AsmError> {
         }
         if p.code == 9 {
             cur_var = Some(p.val.trim());
+            if cur_var == Some("$INSUNITS") {
+                if units_seen || !pairs.get(idx + 1).is_some_and(|value| value.code == 70) {
+                    return Err(AsmError::DxfFormat {
+                        line: p.line,
+                        detail: "expected one $INSUNITS declaration with code 70".to_string(),
+                    });
+                }
+                units_seen = true;
+            }
         } else {
             match (cur_var, p.code) {
+                (Some("$INSUNITS"), _) => {
+                    if pairs[idx - 1].code != 9 || parse_dxf_i32(p.val, p.line, "$INSUNITS")? != 4 {
+                        return Err(AsmError::DxfFormat {
+                            line: p.line,
+                            detail: "expected one $INSUNITS value of 4 (millimetres)".to_string(),
+                        });
+                    }
+                }
                 (Some("$ACADVER"), 1) => acad_version = Some(p.val.trim().to_string()),
                 (Some("$EXTMIN"), 10) => {
                     ext_min_x = Some(parse_dxf_f64(p.val, p.line, "$EXTMIN.x")?);
@@ -643,6 +667,12 @@ pub fn parse_dxf_r12(input: &str) -> Result<DxfDocument, AsmError> {
         idx += 1;
     }
 
+    if require_mm && !units_seen {
+        return Err(AsmError::DxfFormat {
+            line: 1,
+            detail: "missing $INSUNITS in HEADER".to_string(),
+        });
+    }
     let acad_version = acad_version.ok_or_else(|| AsmError::DxfFormat {
         line: 1,
         detail: "missing $ACADVER in HEADER".to_string(),
@@ -946,7 +976,16 @@ pub fn parse_dxf_r12(input: &str) -> Result<DxfDocument, AsmError> {
                 let mut dim_type = None;
                 let mut text_override = None;
                 let mut measurement = None;
+                let mut seen = BTreeSet::new();
                 for gp in slice {
+                    if matches!(gp.code, 1 | 8 | 10 | 11 | 13 | 14 | 20 | 21 | 23 | 24 | 30 | 31 | 33 | 34 | 42 | 70)
+                        && !seen.insert(gp.code)
+                    {
+                        return Err(AsmError::DxfFormat {
+                            line: gp.line,
+                            detail: format!("duplicate DIMENSION field (code {})", gp.code),
+                        });
+                    }
                     match gp.code {
                         8 => layer = Some(gp.val.trim().to_string()),
                         10 => def_x = Some(parse_dxf_f64(gp.val, gp.line, "DIMENSION.def_x")?),
@@ -1066,7 +1105,7 @@ pub fn verify_dxf_round_trip(
         });
     }
 
-    let doc = parse_dxf_r12(dxf_text)?;
+    let doc = parse_dxf(dxf_text, true)?;
     let (_, expected) = sheet_to_entities(sheet)?;
 
     let mut max_err = 0.0_f64;
