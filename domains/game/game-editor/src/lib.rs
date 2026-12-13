@@ -427,6 +427,8 @@ pub struct ScriptGraph {
 }
 
 impl ScriptGraph {
+    pub const MAX_NODES: usize = 1024;
+
     pub fn add_node(&mut self, op: ScriptOp) -> usize {
         let idx = self.ops.len();
         self.ops.push(op);
@@ -434,20 +436,65 @@ impl ScriptGraph {
     }
 
     pub fn eval(&self, node_idx: usize, params: &BTreeMap<String, f64>) -> Result<f64, String> {
-        let op = self
-            .ops
-            .get(node_idx)
-            .ok_or_else(|| format!("invalid script node index {node_idx}"))?;
-        match op {
-            ScriptOp::Const(v) => Ok(*v),
-            ScriptOp::Param(k) => params
-                .get(k)
-                .copied()
-                .ok_or_else(|| format!("missing script param '{k}'")),
-            ScriptOp::Add(a, b) => Ok(self.eval(*a, params)? + self.eval(*b, params)?),
-            ScriptOp::Mul(a, b) => Ok(self.eval(*a, params)? * self.eval(*b, params)?),
-            ScriptOp::Clamp { src, min, max } => Ok(self.eval(*src, params)?.clamp(*min, *max)),
+        self.evaluate(node_idx, params, false)
+    }
+
+    // Postorder traversal accepts forward edges and visits each operation once.
+    // Project loading also checks disconnected nodes so edits cannot hide a cycle.
+    fn evaluate(
+        &self,
+        output: usize,
+        params: &BTreeMap<String, f64>,
+        all: bool,
+    ) -> Result<f64, String> {
+        use ScriptOp::*;
+        if self.ops.len() > Self::MAX_NODES {
+            return Err(format!("script exceeds {} nodes", Self::MAX_NODES));
         }
+        let mut stack = vec![(output, false)];
+        if all {
+            stack.extend((0..self.ops.len()).map(|i| (i, false)));
+        }
+        let mut active = vec![false; self.ops.len()];
+        let mut values = vec![None::<f64>; self.ops.len()];
+        while let Some((i, finish)) = stack.pop() {
+            let op = self.ops.get(i).ok_or_else(|| format!("invalid script node index {i}"))?;
+            if values[i].is_some() {
+                continue;
+            }
+            if !finish {
+                if active[i] {
+                    return Err(format!("script cycle at node {i}"));
+                }
+                active[i] = true;
+                stack.push((i, true));
+                match op {
+                    Add(a, b) | Mul(a, b) => stack.extend([(*a, false), (*b, false)]),
+                    Clamp { src, .. } => stack.push((*src, false)),
+                    Const(_) | Param(_) => {}
+                }
+                continue;
+            }
+            let input = |j: usize| values[j].expect("input visited before parent");
+            let value: f64 = match op {
+                Const(v) => *v,
+                Param(k) => *params.get(k).ok_or_else(|| format!("missing script param '{k}' at node {i}"))?,
+                Add(a, b) => input(*a) + input(*b),
+                Mul(a, b) => input(*a) * input(*b),
+                Clamp { src, min, max } => {
+                    if !min.is_finite() || !max.is_finite() || min > max {
+                        return Err(format!("invalid clamp bounds at script node {i}"));
+                    }
+                    input(*src).clamp(*min, *max)
+                }
+            };
+            if !value.is_finite() {
+                return Err(format!("non-finite script value at node {i}"));
+            }
+            values[i] = Some(value);
+            active[i] = false;
+        }
+        Ok(values[output].expect("requested output was evaluated"))
     }
 }
 
