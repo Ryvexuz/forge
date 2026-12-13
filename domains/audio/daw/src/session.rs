@@ -151,7 +151,7 @@ impl DawSession {
             if cur == bus_id || !seen.insert(cur) {
                 return Err(SessionError::RoutingCycle);
             }
-            cur = self.buses[&cur].output_bus;
+            cur = self.buses.get(&cur).ok_or(SessionError::MissingBus(cur))?.output_bus;
         }
         self.buses.get_mut(&bus_id).unwrap().output_bus = target_bus;
         Ok(())
@@ -215,7 +215,10 @@ impl DawSession {
     }
 
     pub fn mixdown_stereo(&self, total_frames: usize, bpm: f64) -> Result<(Vec<[f64; 2]>, MixStats), SessionError> {
-        if total_frames == 0 || !bpm.is_finite() || bpm <= 0.0 {
+        let master_bus = self.buses.get(&MASTER_BUS).ok_or(SessionError::MissingBus(MASTER_BUS))?;
+        if total_frames == 0 || !bpm.is_finite() || bpm <= 0.0 || !master_bus.gain.is_finite()
+            || !self.limiter_ceiling.is_finite() || self.limiter_ceiling <= 0.0
+        {
             return Err(SessionError::InvalidRange);
         }
         let any_solo = self.tracks.values().any(|t| t.solo);
@@ -259,10 +262,9 @@ impl DawSession {
 
                 for s in &tr.sends {
                     let send_src = if s.pre_fader { pre } else { post };
-                    if let Some(dst) = bus_bufs.get_mut(&s.target_bus) {
-                        dst[i][0] += send_src[0] * s.gain;
-                        dst[i][1] += send_src[1] * s.gain;
-                    }
+                    let dst = bus_bufs.get_mut(&s.target_bus).ok_or(SessionError::MissingBus(s.target_bus))?;
+                    dst[i][0] += send_src[0] * s.gain;
+                    dst[i][1] += send_src[1] * s.gain;
                 }
             }
         }
@@ -290,12 +292,16 @@ impl DawSession {
         }
 
         // Master bus gain + smooth limiter within ceiling
-        let master = &mut bus_bufs.get_mut(&MASTER_BUS).unwrap();
+        let mut master = bus_bufs.remove(&MASTER_BUS).ok_or(SessionError::MissingBus(MASTER_BUS))?;
         let ceil = self.limiter_ceiling;
         let mut peak = 0.0_f64;
         let mut sq_sum = 0.0_f64;
         for sample in master.iter_mut() {
             for ch in sample.iter_mut() {
+                *ch = if master_bus.mute { 0.0 } else { *ch * master_bus.gain };
+                if !ch.is_finite() {
+                    return Err(SessionError::InvalidRange);
+                }
                 let abs_v = ch.abs();
                 if abs_v > ceil {
                     *ch = ch.signum() * ceil * (abs_v / ceil).tanh();
@@ -306,8 +312,7 @@ impl DawSession {
             }
         }
         let rms = (sq_sum / (2.0 * total_frames as f64)).sqrt();
-        let out = master.clone();
-        Ok((out, MixStats { frames: total_frames, peak, rms }))
+        Ok((master, MixStats { frames: total_frames, peak, rms }))
     }
 
     fn topo_aux_buses(&self) -> Result<Vec<usize>, SessionError> {
@@ -322,7 +327,7 @@ impl DawSession {
                 if !seen.insert(cur) {
                     return Err(SessionError::RoutingCycle);
                 }
-                cur = self.buses[&cur].output_bus;
+                cur = self.buses.get(&cur).ok_or(SessionError::MissingBus(cur))?.output_bus;
                 d += 1;
             }
             depth_list.push((d, id));
