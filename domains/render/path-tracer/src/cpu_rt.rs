@@ -456,6 +456,14 @@ fn trace_shadow_transmittance(
         let mat = &scene.materials[mid as usize];
         traveled += hit.t;
         if mat.material_type == MAT_DIELECTRIC {
+            // Smooth solids bend the light path, already sampled by BSDF continuation.
+            if mat.flags & MAT_FLAG_THIN_WALLED == 0
+                && (mat.ior - 1.0).abs() > 1e-6
+                && mat.roughness_tex == INVALID_ID
+                && mat.roughness <= 0.025
+            {
+                return [0.0; 3];
+            }
             let gn = normalize3(mul3_s(cross3(tri.e1, tri.e2), det_sign));
             let fs = eval_dielectric_fresnel(dot3(dir, gn).abs(), 1.0 / mat.ior.max(1.01));
             if (mat.flags & MAT_FLAG_THIN_WALLED) != 0 {

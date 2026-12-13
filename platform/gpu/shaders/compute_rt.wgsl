@@ -1154,6 +1154,12 @@ fn trace_path(
                 s_abs_d = s_abs_d + cand.t;
             }
             if (shadow_in && materials[smid].material_type == MAT_DIELECTRIC) {
+                // Smooth solid refraction is already sampled by BSDF continuation.
+                if ((materials[smid].flags & MAT_FLAG_THIN_WALLED) == 0u && abs(materials[smid].ior - 1.0) > 1e-6
+                    && materials[smid].roughness_tex == INVALID_ID && materials[smid].roughness <= 0.025) {
+                    hit_opaque = true;
+                    break;
+                }
                 let ior_s = max(materials[smid].ior, 1.01);
                 let gn = normalize(cross(triangles[cand.tri_idx].e1, triangles[cand.tri_idx].e2));
                 let cos_s = clamp(abs(dot(cur_dir, gn)), 0.0, 1.0);

@@ -1877,6 +1877,15 @@ fn trace_shadow_transmittance_cpu(
         let mat = &scene.materials[mid as usize];
         traveled += h.t;
         if mat.material_type == MAT_DIELECTRIC {
+            // Smooth solids bend the light path, already sampled by BSDF continuation.
+            // Match the delta cutoff below. Keep the approximation for rough or mapped glass.
+            if mat.flags & MAT_FLAG_THIN_WALLED == 0
+                && (mat.ior - 1.0).abs() > 1e-6
+                && mat.roughness_tex == INVALID_ID
+                && mat.roughness <= 0.025
+            {
+                return [0.0; 3];
+            }
             let gn = normalize3(cross3(tri.e1, tri.e2));
             let fs = eval_dielectric_fresnel_cpu(dot3(dir, gn).abs(), 1.0 / mat.ior.max(1.01));
             if (mat.flags & MAT_FLAG_THIN_WALLED) != 0 {
@@ -3140,4 +3149,51 @@ fn aces_filmic_cpu(rgb: [f32; 3]) -> [f32; 3] {
         ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
     };
     [map(rgb[0]), map(rgb[1]), map(rgb[2])]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn straight_link(material: GpuRtMaterial, slab: bool) -> [f32; 3] {
+        let mut scene = RtScene::new();
+        let mat = scene.add_material(material);
+        scene.add_quad(
+            [-1., 1., -1.], [1., 1., -1.], [1., 1., 1.], [-1., 1., 1.], mat,
+        );
+        if slab {
+            scene.add_quad(
+                [-1., 2., 1.], [1., 2., 1.], [1., 2., -1.], [-1., 2., -1.], mat,
+            );
+        }
+        scene.ensure_bvh_built().unwrap();
+        trace_shadow_transmittance_cpu(
+            &scene, [0.25, 0., 0.], [0., 1., 0.], 3., &mut 17, &mut 0,
+        )
+    }
+
+    #[test]
+    fn refracting_solid_has_no_straight_light_connection() {
+        let glass = GpuRtMaterial::dielectric([1.; 3], 1.5);
+        assert_eq!(straight_link(glass, true), [0.; 3]);
+        assert_eq!(straight_link(glass.with_roughness(0.025), true), [0.; 3]);
+        let rough = straight_link(glass.with_roughness(0.025f32.next_up()), true);
+        assert!((rough[0] - 0.96 * 0.96).abs() < 1e-6, "{rough:?}");
+    }
+
+    #[test]
+    fn thin_sheet_and_index_matched_volume_keep_straight_transmission() {
+        let sheet = GpuRtMaterial::dielectric([1., 0.5, 0.25], 1.5).with_thin_walled(true);
+        // At normal incidence, Fresnel reflectance is ((1.5 - 1) / (1.5 + 1))².
+        let tr = straight_link(sheet, false);
+        for (actual, expected) in tr.into_iter().zip([0.96, 0.48, 0.24]) {
+            assert!((actual - expected).abs() < 1e-6, "{tr:?}");
+        }
+        let volume = GpuRtMaterial::dielectric([1.; 3], 1.).with_absorption([0., 1., 2.]);
+        let tr = straight_link(volume, true);
+        // Unit thickness, allowing for the surface offset and numerical IOR clamp.
+        for (actual, expected) in tr.into_iter().zip([1., (-1f32).exp(), (-2f32).exp()]) {
+            assert!((actual - expected).abs() < 1e-3, "{tr:?}");
+        }
+    }
 }

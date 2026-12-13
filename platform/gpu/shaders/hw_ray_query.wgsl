@@ -486,6 +486,12 @@ fn eval_dielectric_fresnel(cos_i_in: f32, eta: f32) -> f32 {
     return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
 }
 
+// Smooth solid refraction is already sampled by BSDF continuation.
+fn bends_light_link(mat: GpuRtMaterial) -> bool {
+    return (mat.flags & MAT_FLAG_THIN_WALLED) == 0u && abs(mat.ior - 1.0) > 1e-6
+        && mat.roughness_tex == INVALID_ID && mat.roughness <= 0.025;
+}
+
 fn dielectric_sigma_a(mat: GpuRtMaterial) -> vec3<f32> {
     if ((mat.flags & MAT_FLAG_EXPLICIT_ABSORPTION) != 0u) {
         return max(mat.subsurface_radius, vec3<f32>(0.0));
@@ -1153,6 +1159,10 @@ fn sample_direct_lights(
                         let smat = materials[stm.y];
                         traveled = traveled + isect.t;
                         if (smat.material_type == MAT_DIELECTRIC) {
+                            if (bends_light_link(smat)) {
+                                shadow_tr = vec3<f32>(0.0);
+                                break;
+                            }
                             let stri = triangles[stm.x];
                             var gn = normalize(cross(stri.e1, stri.e2));
                             if (params.scene_counts.x > 0u) {
@@ -1224,6 +1234,10 @@ fn sample_direct_lights(
                     let smat = materials[stm.y];
                     traveled = traveled + isect.t;
                     if (smat.material_type == MAT_DIELECTRIC) {
+                        if (bends_light_link(smat)) {
+                            shadow_tr = vec3<f32>(0.0);
+                            break;
+                        }
                         let stri = triangles[stm.x];
                         var gn = normalize(cross(stri.e1, stri.e2));
                         if (params.scene_counts.x > 0u) {
@@ -1291,6 +1305,10 @@ fn sample_direct_lights(
                     let smat = materials[stm.y];
                     traveled = traveled + isect.t;
                     if (smat.material_type == MAT_DIELECTRIC) {
+                        if (bends_light_link(smat)) {
+                            shadow_tr = vec3<f32>(0.0);
+                            break;
+                        }
                         let stri = triangles[stm.x];
                         var gn = normalize(cross(stri.e1, stri.e2));
                         if (params.scene_counts.x > 0u) {
