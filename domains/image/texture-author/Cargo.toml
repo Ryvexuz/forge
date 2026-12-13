@@ -7,6 +7,7 @@ publish = false
 description = "Mesh-space PBR texture painting, layered wear authoring, and high-to-low tangent/auxiliary baking (Node 3.8)."
 
 [dependencies]
+png.workspace = true
 foundation = { path = "../../../core/foundation" }
 mediaio = { path = "../../../platform/mediaio" }
 scene = { path = "../../../core/scene" }

@@ -83,6 +83,9 @@ pub fn bake_high_to_low(
     high_poly.validate()?;
 
     let low_samples = low_poly.rasterize_uv_samples(opts.width, opts.height, opts.max_dim)?;
+    if !low_samples.iter().any(Option::is_some) {
+        return Err(BakeError::UnmatchedLowTexels);
+    }
     let n = opts.width * opts.height;
 
     let mut hit_mask = vec![false; n];

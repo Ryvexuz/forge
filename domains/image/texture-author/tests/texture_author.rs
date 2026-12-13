@@ -488,7 +488,8 @@ fn auxiliary_bakers_reference() {
     let mut stack = MaterialStack::new(16, 16, cfg.max_layers, cfg.max_dim).unwrap();
     stack.push_layer(PbrLayer::solid("metal", 16, 16, [0.7, 0.6, 0.5, 1.0], 0.35, 0.8).unwrap()).unwrap();
     let flat = stack.flatten();
-    let out_dir = crate_dir().join("../../../../scratch/node38-test-export");
+    let out_dir = std::env::temp_dir().join(format!("node38-test-export-{}", std::process::id()));
+    std::fs::create_dir(&out_dir).unwrap();
     let manifest = export_wear_bundle(&out_dir, &cfg.run_id, &flat, &plane_bake).unwrap();
     let raw_norm = std::fs::read(out_dir.join("normal.png")).unwrap();
     let (pw, ph, px) = decode_rgba8_png(&raw_norm).unwrap();
