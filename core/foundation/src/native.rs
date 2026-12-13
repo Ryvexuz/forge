@@ -760,13 +760,25 @@ pub fn resolve_current_dir(lib: NativeLib) -> Result<PathBuf, NativeError> {
     resolve_from_dir(lib, &cwd)
 }
 
-/// Resolve `lib` from `manifest_dir` (typically `option_env!("CARGO_MANIFEST_DIR")`), falling
-/// back to `current_dir()` and `current_exe().parent()` (plus env overrides `FORGE_<LIB>_DIR` /
-/// `FORGE_NATIVE_ROOT`).
+/// Prefer a packaged `forge.toml` above the executable so a relocated application
+/// cannot silently reuse its build tree. Without one, try the manifest directory,
+/// working directory and finally the executable's optional harness configuration.
+/// Environment overrides still apply within the selected root.
 pub fn resolve_from_manifest_or_cwd(
     lib: NativeLib,
     manifest_dir: Option<&str>,
 ) -> Result<PathBuf, NativeError> {
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    if let Some(parent) = exe_dir {
+        // A shared build directory may sit under a separate harness. Only a
+        // Forge config takes priority, including its missing or invalid keys.
+        match NativeLocator::discover_with_env(parent, |_| None) {
+            Ok(locator) => return locator.resolve(lib),
+            Err(NativeError::ConfigNotFound { .. }) => {}
+            Err(err) => return Err(err),
+        }
+    }
     let mut candidates = Vec::new();
     if let Some(dir) = manifest_dir
         && !dir.trim().is_empty() {
@@ -778,10 +790,9 @@ pub fn resolve_from_manifest_or_cwd(
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd);
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent() {
-            candidates.push(parent.to_path_buf());
-        }
+    if let Some(parent) = exe_dir {
+        candidates.push(parent.to_path_buf());
+    }
 
     let mut last_err: Option<NativeError> = None;
     for start in &candidates {

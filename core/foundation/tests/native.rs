@@ -38,6 +38,59 @@ impl Drop for TempDir {
 }
 
 #[test]
+fn relocated_executable_owns_its_native_configuration() {
+    const CHILD: &str = "FOUNDATION_NATIVE_RELOCATION_CASE";
+    if let Ok(case) = std::env::var(CHILD) {
+        let app = std::env::current_exe().unwrap();
+        let root = app.parent().unwrap().parent().unwrap();
+        let manifest = root.join("source");
+        let result = resolve_from_manifest_or_cwd(NativeLib::Base, manifest.to_str());
+        match case.as_str() {
+            "moved" => assert_eq!(result.unwrap(), root.join("packaged")),
+            "override" => assert_eq!(result.unwrap(), root.join("override")),
+            "missing" => assert!(matches!(result, Err(NativeError::MissingKey { .. }))),
+            "invalid" => assert!(matches!(result, Err(NativeError::InvalidRelativePath { .. }))),
+            _ => panic!("unexpected case {case}"),
+        }
+        println!("relocation checked {case}");
+        return;
+    }
+
+    let tmp = TempDir::new("relocation");
+    let root = tmp.path();
+    for name in ["bin", "source", "cwd", "packaged", "override"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    for name in ["source", "cwd"] {
+        fs::write(root.join(name).join(CONFIG_FILE), "native_dir = \"other\"").unwrap();
+    }
+    let exe = std::env::current_exe().unwrap();
+    let copy = root.join("bin").join(exe.file_name().unwrap());
+    fs::copy(exe, &copy).unwrap();
+    for (case, config) in [
+        ("moved", "native_dir = \"packaged\""),
+        ("override", "native_dir = \"packaged\""),
+        ("missing", "scratch_dir = \"scratch\""),
+        ("invalid", "native_dir = \"../other\""),
+    ] {
+        fs::write(root.join(CONFIG_FILE), config).unwrap();
+        let mut cmd = std::process::Command::new(&copy);
+        cmd.current_dir(root.join("cwd"))
+            .env(CHILD, case)
+            .env_remove(NativeLib::Base.env_var())
+            .env_remove(NativeLib::Base.compat_env_var())
+            .env_remove(FORGE_NATIVE_ROOT_ENV)
+            .args(["--exact", "relocated_executable_owns_its_native_configuration", "--nocapture"]);
+        if case == "override" {
+            cmd.env(FORGE_NATIVE_ROOT_ENV, root.join("override"));
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{case}: {output:?}");
+        assert!(String::from_utf8(output.stdout).unwrap().contains(&format!("relocation checked {case}")));
+    }
+}
+
+#[test]
 fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(CONFIG_FILE, "forge.toml");
     assert_eq!(NativeLib::Base.env_var(), "FORGE_NATIVE_DIR");
