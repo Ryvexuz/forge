@@ -23,14 +23,22 @@ enum Case {
     Strip,
 }
 
-fn study(case: Case) {
+struct Observation {
+    mean: f64,
+    peak_stress: f64,
+    rms_stress: f64,
+}
+
+fn study(case: Case, n: usize) -> Observation {
     let cfg =
         FemConfig::load_from_crate_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let base = TetMesh::structured_box(L, H, B, 16, 2, 2);
-    assert_eq!(base.tets.len(), 320);
+    let base = TetMesh::structured_box(L, H, B, 8 * n, n, n);
+    assert_eq!(base.tets.len(), 40 * n.pow(3));
     let mesh = Tet10Mesh::from_linear(&base, &cfg).unwrap();
     let nodes = mesh.nodes();
-    assert_eq!(3 * nodes.len(), 2283);
+    if n == 2 {
+        assert_eq!(3 * nodes.len(), 2283);
+    }
     let mut fixed = Vec::new();
     for (i, p) in nodes.iter().enumerate() {
         if case == Case::Clamp {
@@ -50,12 +58,12 @@ fn study(case: Case) {
         }
     }
     let (reference, expected_fixed, prior_mean) = match case {
-        Case::Clamp => (TIP, 75, None),
+        Case::Clamp => (TIP, 3 * (2 * n + 1).pow(2), None),
         // Same-family 48x6x6 loaded means from the earlier reference run.
         // These are discretization checks only, separate from beam agreement.
-        Case::Legacy => (MID, 20, Some(4.446_998_271_288_448e-4)),
-        Case::Pin => (MID, 13, Some(4.447_153_696_244_827e-4)),
-        Case::Strip => (STRIP, 13, Some(4.184_037_595_337_320_5e-4)),
+        Case::Legacy => (MID, 4 * (2 * n + 1), Some(4.446_998_271_288_448e-4)),
+        Case::Pin => (MID, 4 * n + 5, Some(4.447_153_696_244_827e-4)),
+        Case::Strip => (STRIP, 4 * n + 5, Some(4.184_037_595_337_320_5e-4)),
     };
     assert_eq!(fixed.len(), expected_fixed);
     let forces = match case {
@@ -73,10 +81,19 @@ fn study(case: Case) {
                 .filter(|&i| nodes[i].x == L / 2. && nodes[i].y == H)
                 .collect();
             ids.sort_by(|&i, &j| nodes[i].z.total_cmp(&nodes[j].z));
-            assert_eq!(ids.len(), 5);
+            assert_eq!(ids.len(), 2 * n + 1);
             ids.into_iter()
-                .zip([1., 4., 2., 4., 1.])
-                .map(|(i, w)| (i, Vec3::Y * (-P * w / 12.)))
+                .enumerate()
+                .map(|(j, i)| {
+                    let w = if j == 0 || j == 2 * n {
+                        1.
+                    } else if j % 2 == 0 {
+                        2.
+                    } else {
+                        4.
+                    };
+                    (i, Vec3::Y * (-P * w / (6 * n) as f64))
+                })
                 .collect()
         }
     };
@@ -88,7 +105,13 @@ fn study(case: Case) {
 
     let result = mesh.solve(E, NU, &fixed, &forces, &cfg).unwrap();
     let mut reaction = [0.; 2];
+    let mut total = Vec3::ZERO;
+    let mut torque = Vec3::ZERO;
+    assert_eq!(fixed.len(), result.reactions_n.len());
     for (&(dof, _), &load) in fixed.iter().zip(&result.reactions_n) {
+        let force = [Vec3::X, Vec3::Y, Vec3::Z][dof % 3] * load;
+        total += force;
+        torque += nodes[dof / 3].cross(force);
         if dof % 3 == 1 {
             reaction[usize::from(nodes[dof / 3].x == L)] += load;
         }
@@ -96,6 +119,12 @@ fn study(case: Case) {
     let right = if case == Case::Clamp { 0. } else { P / 2. };
     assert!((reaction[0] - (P - right)).abs() < 1e-4);
     assert!((reaction[1] - right).abs() < 1e-4);
+    assert!((total - Vec3::Y * P).length_hypot() < 1e-4, "{total:?}");
+    let expected_torque = Vec3::new(-P * B / 2., 0., P * arm);
+    assert!(
+        (torque - expected_torque).length_hypot() < 1e-4,
+        "{torque:?}"
+    );
     let mean = forces
         .iter()
         .map(|&(i, f)| result.displacements[3 * i + 1] * f.y / P)
@@ -107,7 +136,7 @@ fn study(case: Case) {
         .fold(0., f64::max);
     let error = peak / reference - 1.;
     println!(
-        "case={case:?} fixed={} reference_m={reference:.15e} peak_m={peak:.15e} mean_m={mean:.15e} signed_pct={:.10} peak_pa={:.12e} rms_pa={:.12e} left_n={:.7} right_n={:.7}",
+        "case={case:?} fixed={} reference_m={reference:.15e} peak_m={peak:.15e} mean_m={mean:.15e} signed_pct={:.10} peak_pa={:.12e} rms_pa={:.12e} left_n={:.7} right_n={:.7} across={n} reaction_nm={torque:?}",
         fixed.len(),
         100. * error,
         result.max_von_mises_pa,
@@ -124,16 +153,40 @@ fn study(case: Case) {
         assert!((beam[32] / TIP + 1.).abs() < 1e-9);
         assert!(error.abs() < 0.01 && (mean / TIP - 1.).abs() < 0.01);
     }
+    Observation {
+        mean,
+        peak_stress: result.max_von_mises_pa,
+        rms_stress: result.rms_von_mises_pa,
+    }
 }
 
 #[test]
 fn cantilever_peak_and_loaded_mean_meet_one_percent_beam_target() {
-    study(Case::Clamp)
+    study(Case::Clamp, 2);
 }
 
 #[test]
 fn supported_displacements_track_refined_means_and_report_beam_differences() {
     for case in [Case::Legacy, Case::Pin, Case::Strip] {
-        study(case);
+        study(case, 2);
+    }
+}
+
+#[test]
+fn stress_and_loaded_displacement_respond_differently_to_refinement() {
+    for case in [Case::Clamp, Case::Pin, Case::Strip] {
+        let [base, mid, fine] = [2, 3, 4].map(|n| study(case, n));
+        // These are comparisons on this mesh family. None estimates a limiting stress.
+        for sample in [&mid, &fine] {
+            assert!((sample.mean / base.mean - 1.).abs() < 0.01);
+            assert!((sample.rms_stress / base.rms_stress - 1.).abs() < 0.01);
+        }
+        let change = fine.peak_stress / base.peak_stress - 1.;
+        match case {
+            Case::Pin => assert!(change > 0.05),
+            Case::Clamp => assert!(change > 0.03),
+            Case::Strip => assert!(change.abs() < 0.001),
+            Case::Legacy => unreachable!(),
+        }
     }
 }
