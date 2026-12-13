@@ -272,6 +272,9 @@ dependencies = [
 [[package]]
 name = "cfd"
 version = "0.1.0"
+dependencies = [
+ "numerics",
+]
 
 [[package]]
 name = "cfg-if"

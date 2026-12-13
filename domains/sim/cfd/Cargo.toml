@@ -7,6 +7,7 @@ publish = false
 description = "2D staggered MAC-grid incompressible Navier-Stokes projection solver, Ghia cavity benchmark, and k-epsilon turbulence (Node 3.20)."
 
 [dependencies]
+numerics = { path = "../../../core/numerics" }
 
 [dev-dependencies]
 

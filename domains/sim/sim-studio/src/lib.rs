@@ -8,7 +8,7 @@ use std::fmt;
 use std::time::Instant;
 
 use block_sim::{BlockDiagram, BlockKind, BlockSimConfig, MotorMode, MotorSupervisor};
-use cfd::{CfdConfig, MacCavity};
+use cfd::{measure_cavity, CfdConfig};
 use fem::{cantilever_fundamental_omega1, solve_cantilever_beam, FemConfig};
 use matrix_lang::{render_svg_line_plot, MatrixLangConfig, Notebook};
 use multiphysics::{
@@ -249,94 +249,16 @@ fn run_fem_benchmark(fault: bool) -> Result<BenchmarkResult, StudioError> {
 
 fn run_cfd_benchmark(fault: bool) -> Result<BenchmarkResult, StudioError> {
     let t0 = Instant::now();
-    let cfg = CfdConfig {
-        max_config_bytes: 65536,
-        max_grid: 256,
-        pressure_iters: 80,
-        sor_omega: 1.75,
-        div_tol: 1e-5,
-        ghia_rms_tol: 0.03,
-        poiseuille_tol: 1e-4,
-        run_id: "sim-studio-cfd".to_string(),
-        artifact_subdir: "sim-studio".to_string(),
-    };
-
-    let re = if fault { -100.0_f64 } else { 100.0_f64 };
-    let mut sim = MacCavity::new(32, 32, 1.0, 1.0, re, 1.0, cfg.max_grid)
+    let cfg = CfdConfig::parse_toml_str(include_str!("../../cfd/broadsword.toml"))
         .map_err(|err| solver_err(FaultTarget::Cfd, err))?;
-
-    let mut max_div = 0.0_f64;
-    for _ in 0..2500 {
-        max_div = sim
-            .step(0.005, cfg.pressure_iters, cfg.sor_omega)
-            .map_err(|err| solver_err(FaultTarget::Cfd, err))?;
-    }
-    check_threshold(
-        FaultTarget::Cfd,
-        max_div.is_finite() && max_div <= cfg.div_tol,
-        || format!("max_div {max_div:.6e} > {}", cfg.div_tol),
-    )?;
-
-    // Ghia, Ghia & Shin (1982) Re=100 centerline references
-    let ghia_u: &[(f64, f64)] = &[
-        (0.0000, 0.00000),
-        (0.0547, -0.03717),
-        (0.1016, -0.06434),
-        (0.1719, -0.10150),
-        (0.2813, -0.15662),
-        (0.4531, -0.21090),
-        (0.5000, -0.20581),
-        (0.6172, -0.13641),
-        (0.7344, 0.00332),
-        (0.8516, 0.23151),
-        (0.9531, 0.68717),
-        (0.9688, 0.78871),
-        (1.0000, 1.00000),
-    ];
-    let ghia_v: &[(f64, f64)] = &[
-        (0.0000, 0.00000),
-        (0.0625, 0.09233),
-        (0.1563, 0.16077),
-        (0.2344, 0.17527),
-        (0.5000, 0.05454),
-        (0.8047, -0.24533),
-        (0.8594, -0.22445),
-        (0.9063, -0.16914),
-        (0.9453, -0.10313),
-        (1.0000, 0.00000),
-    ];
-
-    let rms_u = (ghia_u
-        .iter()
-        .map(|&(y, u_ref)| (sim.sample_u_vertical_centerline(y) - u_ref).powi(2))
-        .sum::<f64>()
-        / ghia_u.len() as f64)
-        .sqrt();
-    let rms_v = (ghia_v
-        .iter()
-        .map(|&(x, v_ref)| (sim.sample_v_horizontal_centerline(x) - v_ref).powi(2))
-        .sum::<f64>()
-        / ghia_v.len() as f64)
-        .sqrt();
-
-    check_threshold(
-        FaultTarget::Cfd,
-        rms_u.is_finite() && rms_u <= cfg.ghia_rms_tol,
-        || format!("ghia_rms_u {rms_u:.5} > {}", cfg.ghia_rms_tol),
-    )?;
-    check_threshold(
-        FaultTarget::Cfd,
-        rms_v.is_finite() && rms_v <= cfg.ghia_rms_tol,
-        || format!("ghia_rms_v {rms_v:.5} > {}", cfg.ghia_rms_tol),
-    )?;
-
+    let report = measure_cavity(32, if fault { 1.5 } else { 1.0 }, &cfg)
+        .map_err(|err| solver_err(FaultTarget::Cfd, err))?;
+    check_threshold(FaultTarget::Cfd, report.passes(&cfg), || report.to_string())?;
     Ok(BenchmarkResult {
         target: FaultTarget::Cfd,
         passed: true,
         duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        summary: format!(
-            "re=100 max_div={max_div:.3e} ghia_rms_u={rms_u:.5} ghia_rms_v={rms_v:.5}"
-        ),
+        summary: report.to_string(),
     })
 }
 

@@ -40,16 +40,49 @@ pub struct MacCavity {
     pub p: Vec<f64>,
 }
 
+// Interpolate the advecting velocity once at the shared control-volume
+// face. Blend central transport with 20% donor-cell dissipation.
+fn flux(speed: f64, low: f64, high: f64) -> f64 {
+    0.5 * (speed * (low + high) + 0.20 * speed.abs() * (low - high))
+}
+
+fn dimensions(nx: usize, ny: usize) -> Result<(usize, usize, usize), CfdError> {
+    let cells = nx.checked_mul(ny).ok_or(CfdError::InvalidGrid)?;
+    let u = cells.checked_add(ny).ok_or(CfdError::InvalidGrid)?;
+    let v = cells.checked_add(nx).ok_or(CfdError::InvalidGrid)?;
+    if nx < 4 || ny < 4 || u.max(v) > isize::MAX as usize / size_of::<f64>() {
+        return Err(CfdError::InvalidGrid);
+    }
+    Ok((u, v, cells))
+}
+
 impl MacCavity {
-    pub fn new(nx: usize, ny: usize, lx: f64, ly: f64, re: f64, u_lid: f64, max_grid: usize) -> Result<Self, CfdError> {
-        if nx < 4 || ny < 4 || nx > max_grid || ny > max_grid {
+    pub fn new(
+        nx: usize,
+        ny: usize,
+        lx: f64,
+        ly: f64,
+        re: f64,
+        u_lid: f64,
+        max_grid: usize,
+    ) -> Result<Self, CfdError> {
+        if nx > max_grid || ny > max_grid {
             return Err(CfdError::InvalidGrid);
         }
-        if !lx.is_finite() || lx <= 0.0 || !ly.is_finite() || ly <= 0.0
-            || !re.is_finite() || re <= 0.0 || !u_lid.is_finite() || u_lid <= 0.0
+        if !lx.is_finite()
+            || lx <= 0.0
+            || !ly.is_finite()
+            || ly <= 0.0
+            || !re.is_finite()
+            || re <= 0.0
+            || !u_lid.is_finite()
+            || u_lid <= 0.0
         {
-            return Err(CfdError::InvalidPhysics("Re, domain, and u_lid must be positive finite"));
+            return Err(CfdError::InvalidPhysics(
+                "Re, domain, and u_lid must be positive finite",
+            ));
         }
+        let (u, v, cells) = dimensions(nx, ny)?;
         Ok(Self {
             nx,
             ny,
@@ -59,9 +92,9 @@ impl MacCavity {
             dy: ly / ny as f64,
             re,
             u_lid,
-            u: vec![0.0; (nx + 1) * ny],
-            v: vec![0.0; nx * (ny + 1)],
-            p: vec![0.0; nx * ny],
+            u: vec![0.0; u],
+            v: vec![0.0; v],
+            p: vec![0.0; cells],
         })
     }
 
@@ -95,10 +128,56 @@ impl MacCavity {
         self.v[jj * self.nx + (i as usize)]
     }
 
+    /// Advance one explicit step, returning the maximum absolute cell
+    /// divergence after projection. The caller checks its convergence tolerance.
+    /// Re uses lid speed and cavity width as reference scales.
     pub fn step(&mut self, dt: f64, sor_iters: usize, sor_omega: f64) -> Result<f64, CfdError> {
-        let nu = 1.0 / self.re;
-        let h_min = self.dx.min(self.dy);
-        if !dt.is_finite() || dt <= 0.0 || dt * self.u_lid / h_min > 0.8 || dt * nu / (h_min * h_min) > 0.45 {
+        let dims = dimensions(self.nx, self.ny)?;
+        if dims != (self.u.len(), self.v.len(), self.p.len())
+            || self.dx != self.lx / self.nx as f64
+            || self.dy != self.ly / self.ny as f64
+        {
+            return Err(CfdError::InvalidGrid);
+        }
+        if sor_iters == 0 || !(0.0 < sor_omega && sor_omega < 2.0) {
+            return Err(CfdError::InvalidPhysics(
+                "invalid pressure projection settings",
+            ));
+        }
+        let nu = self.u_lid * self.lx / self.re;
+        if [self.dx, self.dy, self.u_lid, self.re, nu]
+            .iter()
+            .any(|&x| !x.is_finite() || x <= 0.0)
+            || self
+                .u
+                .iter()
+                .chain(&self.v)
+                .chain(&self.p)
+                .any(|x| !x.is_finite())
+        {
+            return Err(CfdError::InvalidPhysics("invalid field or physical scale"));
+        }
+        if self
+            .u
+            .chunks_exact(self.nx + 1)
+            .any(|row| row[0] != 0.0 || row[self.nx] != 0.0)
+            || self.v[..self.nx]
+                .iter()
+                .chain(&self.v[self.nx * self.ny..])
+                .any(|&v| v != 0.0)
+        {
+            return Err(CfdError::InvalidPhysics("nonzero wall-normal velocity"));
+        }
+        let speed = |field: &[f64]| field.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let adv = dt * (speed(&self.u).max(self.u_lid) / self.dx + speed(&self.v) / self.dy);
+        let diffusion = 2.0 * dt * nu * (self.dx.recip().powi(2) + self.dy.recip().powi(2));
+        if !dt.is_finite()
+            || dt <= 0.0
+            || !dt.recip().is_finite()
+            || adv > 0.8
+            || !diffusion.is_finite()
+            || adv + diffusion > 1.0
+        {
             return Err(CfdError::UnstableCfl);
         }
 
@@ -119,14 +198,11 @@ impl MacCavity {
                 let ue = self.u_at(ii + 1, jj);
                 let us = self.u_at(ii, jj - 1);
                 let un = self.u_at(ii, jj + 1);
-                let vc = 0.25 * (self.v_at(ii - 1, jj) + self.v_at(ii, jj) + self.v_at(ii - 1, jj + 1) + self.v_at(ii, jj + 1));
-
-                let du2_dx = 0.25 * inv_dx * ((uc + ue).powi(2) - (uw + uc).powi(2))
-                    + 0.20 * 0.25 * inv_dx * ((uc + ue).abs() * (uc - ue) - (uw + uc).abs() * (uw - uc));
-                let vn_uv = 0.5 * (self.v_at(ii - 1, jj + 1) + self.v_at(ii, jj + 1));
-                let vs_uv = 0.5 * (self.v_at(ii - 1, jj) + self.v_at(ii, jj));
-                let duv_dy = 0.25 * inv_dy * ((vc + vn_uv) * (uc + un) - (vs_uv + vc) * (us + uc))
-                    + 0.20 * 0.25 * inv_dy * ((vc + vn_uv).abs() * (uc - un) - (vs_uv + vc).abs() * (us - uc));
+                let vn = 0.5 * (self.v_at(ii - 1, jj + 1) + self.v_at(ii, jj + 1));
+                let vs = 0.5 * (self.v_at(ii - 1, jj) + self.v_at(ii, jj));
+                let du2_dx =
+                    (flux(0.5 * (uc + ue), uc, ue) - flux(0.5 * (uw + uc), uw, uc)) * inv_dx;
+                let duv_dy = (flux(vn, uc, un) - flux(vs, us, uc)) * inv_dy;
 
                 let lap = (ue - 2.0 * uc + uw) * inv_dx2 + (un - 2.0 * uc + us) * inv_dy2;
                 u_star[j * (self.nx + 1) + i] = uc + dt * (nu * lap - du2_dx - duv_dy);
@@ -143,14 +219,11 @@ impl MacCavity {
                 let ve = self.v_at(ii + 1, jj);
                 let vs = self.v_at(ii, jj - 1);
                 let vn = self.v_at(ii, jj + 1);
-                let uc = 0.25 * (self.u_at(ii, jj - 1) + self.u_at(ii + 1, jj - 1) + self.u_at(ii, jj) + self.u_at(ii + 1, jj));
-
-                let dv2_dy = 0.25 * inv_dy * ((vc + vn).powi(2) - (vs + vc).powi(2))
-                    + 0.20 * 0.25 * inv_dy * ((vc + vn).abs() * (vc - vn) - (vs + vc).abs() * (vs - vc));
-                let ue_uv = 0.5 * (self.u_at(ii + 1, jj - 1) + self.u_at(ii + 1, jj));
-                let uw_uv = 0.5 * (self.u_at(ii, jj - 1) + self.u_at(ii, jj));
-                let duv_dx = 0.25 * inv_dx * ((uc + ue_uv) * (vc + ve) - (uw_uv + uc) * (vw + vc))
-                    + 0.20 * 0.25 * inv_dx * ((uc + ue_uv).abs() * (vc - ve) - (uw_uv + uc).abs() * (vw - vc));
+                let ue = 0.5 * (self.u_at(ii + 1, jj - 1) + self.u_at(ii + 1, jj));
+                let uw = 0.5 * (self.u_at(ii, jj - 1) + self.u_at(ii, jj));
+                let dv2_dy =
+                    (flux(0.5 * (vc + vn), vc, vn) - flux(0.5 * (vs + vc), vs, vc)) * inv_dy;
+                let duv_dx = (flux(ue, vc, ve) - flux(uw, vw, vc)) * inv_dx;
 
                 let lap = (ve - 2.0 * vc + vw) * inv_dx2 + (vn - 2.0 * vc + vs) * inv_dy2;
                 v_star[j * self.nx + i] = vc + dt * (nu * lap - duv_dx - dv2_dy);
@@ -162,44 +235,61 @@ impl MacCavity {
         let inv_dt = 1.0 / dt;
         for j in 0..self.ny {
             for i in 0..self.nx {
-                let div = (u_star[j * (self.nx + 1) + i + 1] - u_star[j * (self.nx + 1) + i]) * inv_dx
+                let div = (u_star[j * (self.nx + 1) + i + 1] - u_star[j * (self.nx + 1) + i])
+                    * inv_dx
                     + (v_star[(j + 1) * self.nx + i] - v_star[j * self.nx + i]) * inv_dy;
                 rhs[j * self.nx + i] = -div * inv_dt;
             }
         }
 
+        let mut pressure = self.p.clone();
         for _ in 0..sor_iters {
             for j in 0..self.ny {
                 for i in 0..self.nx {
                     let mut sum_nb = 0.0;
                     let mut coeff = 0.0;
-                    if i > 0 { sum_nb += self.p[j * self.nx + i - 1] * inv_dx2; coeff += inv_dx2; }
-                    if i + 1 < self.nx { sum_nb += self.p[j * self.nx + i + 1] * inv_dx2; coeff += inv_dx2; }
-                    if j > 0 { sum_nb += self.p[(j - 1) * self.nx + i] * inv_dy2; coeff += inv_dy2; }
-                    if j + 1 < self.ny { sum_nb += self.p[(j + 1) * self.nx + i] * inv_dy2; coeff += inv_dy2; }
+                    if i > 0 {
+                        sum_nb += pressure[j * self.nx + i - 1] * inv_dx2;
+                        coeff += inv_dx2;
+                    }
+                    if i + 1 < self.nx {
+                        sum_nb += pressure[j * self.nx + i + 1] * inv_dx2;
+                        coeff += inv_dx2;
+                    }
+                    if j > 0 {
+                        sum_nb += pressure[(j - 1) * self.nx + i] * inv_dy2;
+                        coeff += inv_dy2;
+                    }
+                    if j + 1 < self.ny {
+                        sum_nb += pressure[(j + 1) * self.nx + i] * inv_dy2;
+                        coeff += inv_dy2;
+                    }
                     let p_gs = (sum_nb + rhs[j * self.nx + i]) / coeff;
                     let idx = j * self.nx + i;
-                    self.p[idx] = self.p[idx] + sor_omega * (p_gs - self.p[idx]);
+                    pressure[idx] = pressure[idx] + sor_omega * (p_gs - pressure[idx]);
                 }
             }
         }
         // Gauge pin to avoid mean pressure drift
-        let p0 = self.p[0];
-        for pv in &mut self.p {
+        let p0 = pressure[0];
+        for pv in &mut pressure {
             *pv -= p0;
+            if !pv.is_finite() {
+                return Err(CfdError::InvalidPhysics("non-finite pressure"));
+            }
         }
 
         // 4. Velocity projection
         for j in 0..self.ny {
             for i in 1..self.nx {
-                let dp_dx = (self.p[j * self.nx + i] - self.p[j * self.nx + i - 1]) * inv_dx;
-                self.u[j * (self.nx + 1) + i] = u_star[j * (self.nx + 1) + i] - dt * dp_dx;
+                let dp_dx = (pressure[j * self.nx + i] - pressure[j * self.nx + i - 1]) * inv_dx;
+                u_star[j * (self.nx + 1) + i] -= dt * dp_dx;
             }
         }
         for j in 1..self.ny {
             for i in 0..self.nx {
-                let dp_dy = (self.p[j * self.nx + i] - self.p[(j - 1) * self.nx + i]) * inv_dy;
-                self.v[j * self.nx + i] = v_star[j * self.nx + i] - dt * dp_dy;
+                let dp_dy = (pressure[j * self.nx + i] - pressure[(j - 1) * self.nx + i]) * inv_dy;
+                v_star[j * self.nx + i] -= dt * dp_dy;
             }
         }
 
@@ -207,15 +297,22 @@ impl MacCavity {
         let mut max_div = 0.0_f64;
         for j in 0..self.ny {
             for i in 0..self.nx {
-                let div = (self.u[j * (self.nx + 1) + i + 1] - self.u[j * (self.nx + 1) + i]) * inv_dx
-                    + (self.v[(j + 1) * self.nx + i] - self.v[j * self.nx + i]) * inv_dy;
+                let div = (u_star[j * (self.nx + 1) + i + 1] - u_star[j * (self.nx + 1) + i])
+                    * inv_dx
+                    + (v_star[(j + 1) * self.nx + i] - v_star[j * self.nx + i]) * inv_dy;
+                if !div.is_finite() {
+                    return Err(CfdError::InvalidPhysics("non-finite divergence"));
+                }
                 max_div = max_div.max(div.abs());
             }
         }
+        self.u = u_star;
+        self.v = v_star;
+        self.p = pressure;
         Ok(max_div)
     }
 
-    /// Interpolates horizontal velocity `u(0.5, y)` along the vertical centerline.
+    /// Interpolates horizontal velocity `u(lx/2, y)` along the vertical centerline.
     #[must_use]
     pub fn sample_u_vertical_centerline(&self, y: f64) -> f64 {
         let i_mid = self.nx / 2;
@@ -229,12 +326,20 @@ impl MacCavity {
         let f = y / self.dy - 0.5;
         let j0 = f.floor() as isize;
         let a = f - j0 as f64;
-        let u0 = self.u_at(i_mid as isize, j0);
-        let u1 = self.u_at(i_mid as isize, j0 + 1);
+        let row = |j| {
+            let left = self.u_at(i_mid as isize, j);
+            if self.nx % 2 == 0 {
+                left
+            } else {
+                0.5 * (left + self.u_at(i_mid as isize + 1, j))
+            }
+        };
+        let u0 = row(j0);
+        let u1 = row(j0 + 1);
         u0 * (1.0 - a) + u1 * a
     }
 
-    /// Interpolates vertical velocity `v(x, 0.5)` along the horizontal centerline.
+    /// Interpolates vertical velocity `v(x, ly/2)` along the horizontal centerline.
     #[must_use]
     pub fn sample_v_horizontal_centerline(&self, x: f64) -> f64 {
         let j_mid = self.ny / 2;
@@ -244,8 +349,16 @@ impl MacCavity {
         let f = x / self.dx - 0.5;
         let i0 = f.floor() as isize;
         let a = f - i0 as f64;
-        let v0 = self.v_at(i0, j_mid as isize);
-        let v1 = self.v_at(i0 + 1, j_mid as isize);
+        let column = |i| {
+            let bottom = self.v_at(i, j_mid as isize);
+            if self.ny % 2 == 0 {
+                bottom
+            } else {
+                0.5 * (bottom + self.v_at(i, j_mid as isize + 1))
+            }
+        };
+        let v0 = column(i0);
+        let v1 = column(i0 + 1);
         v0 * (1.0 - a) + v1 * a
     }
 }
