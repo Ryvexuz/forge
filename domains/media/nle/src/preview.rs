@@ -1,6 +1,6 @@
 //! Short-form picture preview. Decoded source cache entries are never edit results.
 //! A seek re-resolves the timeline, including trims, undo, overlays and dissolves.
-mod media;
+pub(crate) mod media;
 
 use crate::{NleTimeline, ResolutionTier, ResolvedSample};
 use ::timeline::time::{Rate, Time};

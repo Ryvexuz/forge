@@ -274,3 +274,134 @@ fn edit_seeks_decode_each_tier_and_relink_only_the_right_proxy() {
     assert!(player.seek(&bogus, time(0), Full4K).is_err());
     println!("seek statistics {:?}", player.stats());
 }
+
+#[test]
+fn movie_queue_clocks_handles_and_rollback() {
+    use nle::MovieQueue;
+    let dir = fixture();
+    let a = movie(&dir, false, FULL, 30, "before.mp4");
+    let b = movie(&dir, true, FULL, 30, "after.mp4");
+    let output = dir.join("edit.mov");
+    let pcm: Vec<[i16; 2]> = (0..14 * 1600).map(|i| [i, -i]).collect();
+    let mut q = MovieQueue::new(FULL.0, FULL.1, 30).unwrap();
+    assert!(MovieQueue::new(127, 80, 30).is_err());
+    assert!(MovieQueue::new(128, 80, 29).is_err());
+    assert!(q.bind_pcm(7, pcm[..1601].to_vec()).is_err());
+    q.bind_pcm(7, pcm.clone()).unwrap();
+    q.bind_video(1, &a).unwrap();
+    assert!(q.bind_video(1, &b).is_err());
+    let mut t = NleTimeline::new(60000, 30, 8, 20);
+    let v = t.add_track("V1").unwrap();
+    let s = t.add_track("A1").unwrap();
+    t.add_clip(v, 1, 0, 6 * STEP, 2 * STEP, 14 * STEP).unwrap();
+    let incoming = t.add_clip(v, 2, 6 * STEP, 6 * STEP, 0, 14 * STEP).unwrap();
+    t.set_dissolve(incoming, 3).unwrap();
+    assert!(
+        q.render(&t, &output, |_, _| Ok(()))
+            .unwrap_err()
+            .contains("unbound")
+    );
+    q.bind_video(2, &b).unwrap();
+    assert!(
+        q.render(&t, &output, |_, _| Ok(()))
+            .unwrap_err()
+            .contains("audio gap")
+    );
+    t.add_clip(s, 7, 0, 12 * STEP, STEP, 14 * STEP).unwrap();
+    let extra = t.add_track("A2").unwrap();
+    t.add_clip(extra, 7, STEP, STEP, 0, 14 * STEP).unwrap();
+    assert!(
+        q.render(&t, &output, |_, _| Ok(()))
+            .unwrap_err()
+            .contains("overlapping")
+    );
+    t.undo().unwrap();
+    let count = || fs::read_dir(&dir).unwrap().count();
+    let original = count();
+    assert_eq!(
+        q.render(&t, &output, |_, f| if f.pts == 2 {
+            Err("cancel".into())
+        } else {
+            Ok(())
+        })
+        .unwrap_err(),
+        "cancel"
+    );
+    assert!(!output.exists());
+    assert!(
+        q.render(&t, &output, |_, f| {
+            f.u.pop();
+            Ok(())
+        })
+        .unwrap_err()
+        .contains("layout")
+    );
+    assert_eq!(count(), original);
+    // If a second writer wins the destination race, keep its bytes.
+    let concurrent = dir.join("concurrent.mov");
+    assert!(
+        q.render(&t, &concurrent, |_, frame| {
+            if frame.pts == 3 {
+                fs::write(&concurrent, b"other writer").unwrap();
+            }
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(fs::read(&concurrent).unwrap(), b"other writer");
+    let mut luma = vec![];
+    let report = q
+        .render(&t, &output, |at, f| {
+            assert_eq!(at, time(luma.len() as i64));
+            luma.push(f.y[f.y.len() - 1]);
+            Ok(())
+        })
+        .unwrap();
+    println!("movie {:?} luma {:?}", report, luma);
+    assert_eq!(report.frames, 12);
+    assert_eq!(report.samples_per_channel, 19200);
+    assert_eq!(report.output_bytes, output.metadata().unwrap().len());
+    assert_eq!(report.write_us.len(), 12);
+    assert!(luma[5..10].windows(2).all(|s| s[0] < s[1]));
+    assert!(luma[0].abs_diff(48) < 5 && luma[9].abs_diff(156) < 5);
+    // Independent BT.709 / sRGB oracle at the last pixel. The two clips
+    // use different chroma. A hard cut is also monotone on these shots.
+    let linear = |y: f64, cb: f64, cr: f64| {
+        let y = (y - 16.) / 219.;
+        let r = y + 1.5748 * (cr - 128.) / 224.;
+        let b = y + 1.8556 * (cb - 128.) / 224.;
+        let g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
+        [r, g, b].map(|v| ((v + 0.055) / 1.055).powf(2.4))
+    };
+    for j in 0..3 {
+        let old = linear(72. + 4. * j as f64, 118., 140.);
+        let new = linear(144. + 4. * j as f64, 138., 116.);
+        let w = (j + 1) as f64 / 4.;
+        let band = |i: usize| 1.055 * ((1. - w) * old[i] + w * new[i]).powf(1. / 2.4) - 0.055;
+        let y = 16. + 219. * (0.2126 * band(0) + 0.7152 * band(1) + 0.0722 * band(2));
+        assert!(
+            (f64::from(luma[6 + j]) - y).abs() < 5.,
+            "dissolve at {j}, expected {y}"
+        );
+    }
+    let sound = Command::new(resolve_ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args(["-map", "0:a:0", "-f", "s16le", "pipe:1"])
+        .output()
+        .unwrap();
+    assert!(sound.status.success());
+    assert_eq!(
+        sound.stdout,
+        pcm[1600..20800]
+            .iter()
+            .flatten()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    let original = fs::read(&output).unwrap();
+    assert!(q.render(&t, &output, |_, _| Ok(())).is_err());
+    assert_eq!(fs::read(&output).unwrap(), original);
+    fs::write(&b, [0u8; 1024]).unwrap();
+    assert!(q.render(&t, &dir.join("stale.mov"), |_, _| Ok(())).is_err());
+}

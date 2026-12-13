@@ -20,7 +20,7 @@ const MAX_FRAMES: usize = 120;
 const SIGNATURE_LEN: usize = 8 * 8 * 3 / 2;
 
 #[derive(Debug)]
-pub(super) struct Source {
+pub(crate) struct Source {
     path: PathBuf,
     pub hash: String,
     pub frames: usize,
@@ -43,7 +43,7 @@ fn digest(path: &Path) -> Result<String, String> {
     Ok(sha256_hex(&data))
 }
 
-fn capture(command: &mut Command, max: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn capture(command: &mut Command, max: usize) -> Result<Vec<u8>, String> {
     let mut child = command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -195,7 +195,7 @@ fn frame_count(path: &Path, size: (u32, u32), fps: u32) -> Result<usize, String>
 }
 
 impl Source {
-    fn open(path: &Path, size: (u32, u32), fps: u32) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path, size: (u32, u32), fps: u32) -> Result<Self, String> {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         let hash = digest(&path)?;
         let frames = frame_count(&path, size, fps)?;
@@ -223,7 +223,12 @@ impl Source {
         Ok(())
     }
 
-    fn decode(&self, filter: &str, frames: usize, length: usize) -> Result<Vec<u8>, String> {
+    pub(crate) fn decode(
+        &self,
+        filter: &str,
+        frames: usize,
+        length: usize,
+    ) -> Result<Vec<u8>, String> {
         let exe = resolve_ffmpeg().map_err(|e| e.to_string())?;
         let mut input = Command::new(exe);
         input
