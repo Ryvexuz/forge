@@ -1093,28 +1093,24 @@ impl DesktopStudioApp {
         Ok(tri_count)
     }
 
-    /// Syncs `TexturePaintCanvas` pixels into GPU VisBuffer albedo texture when hero 3D view is active.
-    pub fn sync_paint_albedo_to_gpu(&mut self) {
+    /// Upload the bound DCC image, or the standalone canvas before the preset is bound.
+    pub fn sync_paint_albedo_to_gpu(&mut self) -> Result<(), String> {
         let paint = &self.workspace.interactive.paint;
         let Some(ref mut vis) = self.gpu_vis else {
-            return;
+            return Ok(());
         };
-        if !self.hero_mesh_active || paint.stroke_count == 0 || paint.width == 0 || paint.height == 0
-        {
+        let preview = paint.preview_pixels(&self.workspace.context.doc.db)?;
+        if !self.hero_mesh_active || (preview.is_none() && paint.stroke_count == 0) {
             vis.clear_albedo_texture();
-            return;
+            return Ok(());
         }
-        let mut rgba = Vec::with_capacity(paint.pixels.len() * 4);
-        for px in &paint.pixels {
-            rgba.extend_from_slice(px);
-        }
-        let _ = vis.set_albedo_texture_rgba8(
-            paint.width as u32,
-            paint.height as u32,
-            &rgba,
-            0.72,
-            0.90,
-        );
+        let (width, height, pixels) = match preview {
+            Some(pixels) => (64, 64, pixels),
+            None => (paint.width, paint.height, paint.pixels.as_slice()),
+        };
+        vis.set_albedo_texture_rgba8(
+            width as u32, height as u32, pixels.as_flattened(), 0.72, 0.90,
+        ).map_err(|error| format!("DCC texture upload failed: {error:?}"))
     }
 
     /// Cycles the directional sun preset and re-propagates `VoxelGiGrid` bounce irradiance to GPU.
@@ -1256,12 +1252,10 @@ impl DesktopStudioApp {
             .workspace
             .interactive
             .paint
-            .commit_to_asset_db(&mut self.workspace.context.doc.db);
+            .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
         self.workspace.context.selected_uri =
             Some("textures://hero/painted_albedo.png".to_string());
-        if self.hero_mesh_active {
-            let _ = self.load_hero_mesh_to_visbuffer();
-        }
+        self.refresh_active_hero();
         self.mode_status = format!("{action_label} -> v{ver}");
         Ok(())
     }
@@ -1353,12 +1347,14 @@ impl DesktopStudioApp {
                 material.paint.pixels.as_flattened().to_vec(),
             ).map_err(|e| e.to_string())?;
             self.proc_graph = material.graph;
-            self.workspace.interactive.paint = material.paint;
+            let mut paint = material.paint;
+            paint.resume_preview(
+                &mut self.workspace.interactive.paint, generation, &mut self.workspace.context.doc.db,
+            );
+            self.workspace.interactive.paint = paint;
             self.workspace.context.selected_uri = Some(material.pin.uri);
             self.material_generation = generation;
-            if self.hero_mesh_active {
-                let _ = self.load_hero_mesh_to_visbuffer();
-            }
+            self.refresh_active_hero();
         } else if self.workspace.context.doc.db.get_by_uri(session::SOURCE).is_none() {
             // A settings-only import has no artwork to replace an active graph or canvas.
             let mut graph = ProceduralTextureGraph::new();
@@ -1667,10 +1663,19 @@ impl DesktopStudioApp {
         Ok(redone)
     }
 
+    fn refresh_active_hero(&mut self) {
+        // A failed upload remains pending and is retried on the next frame.
+        if self.hero_mesh_active && self.workspace.interactive.paint.pending_preview_upload() {
+            let _ = self.load_hero_mesh_to_visbuffer();
+        }
+    }
+
     /// Uploads the stylized hero rig colored by `TexturePaintCanvas` into the Studio VisBuffer.
     pub fn load_hero_mesh_to_visbuffer(&mut self) -> Result<usize, String> {
-        let (mesh, _) =
-            build_dcc_hero_mesh(&self.workspace.interactive.paint, self.hero_anim_phase);
+        let paint = &mut self.workspace.interactive.paint;
+        paint.sync_dcc_preview(&mut self.workspace.context.doc.db)?;
+        let preview = paint.preview_pixels(&self.workspace.context.doc.db)?;
+        let (mesh, _) = build_dcc_hero_mesh(paint, self.hero_anim_phase, preview);
         let tri_count = mesh.indices.len();
         let dag = ClusterDag::build(&mesh);
         self.activate_imported_dag(
@@ -1678,7 +1683,8 @@ impl DesktopStudioApp {
             true,
             format!("hero -> 3D ({tri_count} tris)"),
         );
-        self.sync_paint_albedo_to_gpu();
+        self.sync_paint_albedo_to_gpu()?;
+        self.workspace.interactive.paint.mark_preview_uploaded();
         Ok(tri_count)
     }
 
@@ -1858,20 +1864,19 @@ impl DesktopStudioApp {
         self.workspace.context.selected_uri =
             Some("textures://hero/painted_albedo.png".to_string());
         let out_path = write_scratch_bytes("hero_albedo.png", &png)?;
-        self.mode_status = format!("PNG exported ({byte_len}B)");
+        self.mode_status = format!("PNG exported {} ({byte_len}B)", studio_shell::interactive::EXPORTED_PNG);
         Ok((out_path, byte_len))
     }
 
     /// Exports a procedural stylized hero character rig assembly as binary glTF 2.0 (`.glb`),
     /// embedding the live painted `TexturePaintCanvas` albedo PNG texture.
     pub fn export_dcc_hero_glb(&mut self, out_path: &Path) -> Result<usize, String> {
-        let paint = &self.workspace.interactive.paint;
-        let (mesh, uvs) = build_dcc_hero_mesh(paint, self.hero_anim_phase);
-        let mut raw_rgba = Vec::with_capacity(paint.pixels.len() * 4);
-        for px in &paint.pixels {
-            raw_rgba.extend_from_slice(px);
-        }
-        let png = export_rgba_png_bytes(paint.width as u32, paint.height as u32, &raw_rgba)?;
+        let paint = &mut self.workspace.interactive.paint;
+        let mut meta = paint.export_binding(&mut self.workspace.context.doc.db)?;
+        let (mesh, uvs) = build_dcc_hero_mesh(paint, self.hero_anim_phase, None);
+        let png = export_rgba_png_bytes(
+            paint.width as u32, paint.height as u32, paint.pixels.as_flattened(),
+        )?;
         let tri_count = mesh.indices.len();
         let glb = export_glb_textured_bytes(
             "hero_character",
@@ -1891,7 +1896,6 @@ impl DesktopStudioApp {
         }
         std::fs::write(out_path, &glb)
             .map_err(|e| format!("failed to write GLB {}: {e}", out_path.display()))?;
-        let mut meta = std::collections::BTreeMap::new();
         meta.insert("format".into(), "glb_2_0_textured".into());
         meta.insert("tris".into(), tri_count.to_string());
         self.workspace.context.doc.db.upsert(
@@ -1990,12 +1994,10 @@ impl DesktopStudioApp {
                     .workspace
                     .interactive
                     .paint
-                    .commit_to_asset_db(&mut self.workspace.context.doc.db);
+                    .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
                 self.workspace.context.selected_uri =
                     Some("textures://hero/painted_albedo.png".to_string());
-                if self.hero_mesh_active {
-                    let _ = self.load_hero_mesh_to_visbuffer();
-                }
+                self.refresh_active_hero();
                 self.mode_status = format!("paint stroke -> v{ver}");
             }
             ModeUiAction::ImagePaintDrag { u, v } => {
@@ -2008,10 +2010,8 @@ impl DesktopStudioApp {
                     .workspace
                     .interactive
                     .paint
-                    .commit_to_asset_db(&mut self.workspace.context.doc.db);
-                if self.hero_mesh_active {
-                    let _ = self.load_hero_mesh_to_visbuffer();
-                }
+                    .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                self.refresh_active_hero();
                 self.mode_status = format!("paint dab -> v{ver}");
             }
             ModeUiAction::ImageCycleColor => {
@@ -2024,10 +2024,8 @@ impl DesktopStudioApp {
                         .workspace
                         .interactive
                         .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db);
-                    if self.hero_mesh_active {
-                        let _ = self.load_hero_mesh_to_visbuffer();
-                    }
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.refresh_active_hero();
                     self.mode_status = format!("paint undo -> v{ver}");
                 }
             }
@@ -2037,10 +2035,8 @@ impl DesktopStudioApp {
                         .workspace
                         .interactive
                         .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db);
-                    if self.hero_mesh_active {
-                        let _ = self.load_hero_mesh_to_visbuffer();
-                    }
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.refresh_active_hero();
                     self.mode_status = format!("paint redo -> v{ver}");
                 }
             }
@@ -2064,7 +2060,7 @@ impl DesktopStudioApp {
                     .workspace
                     .interactive
                     .paint
-                    .commit_to_asset_db(&mut self.workspace.context.doc.db);
+                    .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
                 self.workspace.context.selected_uri =
                     Some("textures://hero/painted_albedo.png".to_string());
                 self.mode_status = format!("committed AssetDb v{ver}");
@@ -3246,6 +3242,11 @@ impl DesktopStudioApp {
             }
             _ => execute_studio_preset(&mut self.workspace, self.active_studio)?,
         };
+        if self.active_studio == StudioId::Dcc
+            && (!self.hero_mesh_active || self.workspace.interactive.paint.pending_preview_upload())
+        {
+            self.load_hero_mesh_to_visbuffer()?;
+        }
         self.last_outcome = Some(outcome.clone());
         self.verify_invariants()?;
         Ok(outcome)
@@ -3337,10 +3338,8 @@ impl DesktopStudioApp {
                         .workspace
                         .interactive
                         .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db);
-                    if self.hero_mesh_active {
-                        let _ = self.load_hero_mesh_to_visbuffer();
-                    }
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.refresh_active_hero();
                     self.mode_status = format!("paint undo -> v{ver}");
                 } else if self.active_studio == StudioId::DevSelfHost
                     && self.workspace.interactive.dev.undo_edit()
@@ -3362,10 +3361,8 @@ impl DesktopStudioApp {
                         .workspace
                         .interactive
                         .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db);
-                    if self.hero_mesh_active {
-                        let _ = self.load_hero_mesh_to_visbuffer();
-                    }
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.refresh_active_hero();
                     self.mode_status = format!("paint redo -> v{ver}");
                 } else if self.active_studio == StudioId::DevSelfHost
                     && self.workspace.interactive.dev.redo_edit()
@@ -3679,6 +3676,16 @@ impl DesktopStudioApp {
     }
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
+        match self.workspace.interactive.paint.sync_dcc_preview(&mut self.workspace.context.doc.db) {
+            Err(error) => self.mode_status = format!("DCC preview stale: {error}"),
+            Ok(_) if self.hero_mesh_active
+                && self.workspace.interactive.paint.pending_preview_upload()
+                && self.workspace.interactive.paint.preview_pixels(&self.workspace.context.doc.db)?.is_some() =>
+            {
+                self.load_hero_mesh_to_visbuffer()?;
+            }
+            _ => {}
+        }
         if self.corrupt_mode {
             self.workspace.context.core_copies += 1;
         }
@@ -3710,10 +3717,13 @@ impl DesktopStudioApp {
             self.workspace.interactive.media.advance(1.0 / 60.0);
             self.sync_timeline_playhead_from_media();
         }
-        if self.hero_anim_playing && self.hero_mesh_active && !self.paused {
+        if self.hero_anim_playing && self.hero_mesh_active && !self.paused
+            && self.workspace.interactive.paint.dcc_preview_error().is_none()
+        {
             self.hero_anim_phase += 0.14;
-            let (mesh, _) =
-                build_dcc_hero_mesh(&self.workspace.interactive.paint, self.hero_anim_phase);
+            let paint = &self.workspace.interactive.paint;
+            let preview = paint.preview_pixels(&self.workspace.context.doc.db)?;
+            let (mesh, _) = build_dcc_hero_mesh(paint, self.hero_anim_phase, preview);
             let dag = ClusterDag::build(&mesh);
             if let Some(ref mut vis) = self.gpu_vis {
                 vis.upload_scene(&dag, Some(&self.gi_grid));
@@ -4566,6 +4576,7 @@ pub fn synthesize_pie_chime_pcm16(kind: u8, sample_rate: u32) -> Vec<i16> {
 fn build_dcc_hero_mesh(
     paint: &studio_shell::interactive::TexturePaintCanvas,
     anim_phase: f32,
+    preview: Option<&[[u8; 4]]>,
 ) -> (SourceMesh, Vec<[f32; 2]>) {
     let mut positions = Vec::new();
     let mut normals = Vec::new();
@@ -4576,7 +4587,7 @@ fn build_dcc_hero_mesh(
     let bob = (anim_phase * 2.0).sin().abs() * 0.04;
     let stride = anim_phase.sin() * 0.22;
     let arm_swing = anim_phase.sin() * 0.18;
-    let use_paint = paint.stroke_count > 0;
+    let use_paint = preview.is_some() || paint.stroke_count > 0;
 
     let mut push_part =
         |mesh: SourceMesh, offset: [f32; 3], scale: [f32; 3], tint: [f32; 3], textured: bool| {
@@ -4590,7 +4601,10 @@ fn build_dcc_hero_mesh(
                 let u = ((wp[0] + 0.55) / 1.10).clamp(0.0, 1.0);
                 let v = (1.0 - (wp[1] / 1.85)).clamp(0.0, 1.0);
                 let col = if textured && use_paint {
-                    let s = paint.sample_rgb_f32(u, v);
+                    let s = match preview {
+                        Some(pixels) => studio_shell::TexturePaintCanvas::sample_pixels(pixels, 64, 64, u, v),
+                        None => paint.sample_rgb_f32(u, v),
+                    };
                     [
                         tint[0] * 0.25 + s[0] * 0.75,
                         tint[1] * 0.25 + s[1] * 0.75,

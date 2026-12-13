@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use asset_db::{AssetDb, AssetKind};
+use asset_db::{AssetDb, AssetId, AssetKind, AssetRevision, SubscriberId};
+use crate::session::SOURCE;
 use live_link::{
     EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, export_dem_contour_svg,
     export_edl_text, export_parametric_gcode, export_parametric_step_ap214,
@@ -264,6 +265,57 @@ impl GeoStudioState {
     }
 }
 
+pub(crate) const PREVIEW: &str = "dcc://hero/albedo_preview";
+const MESH: &str = "dcc://hero/character_mesh";
+pub(crate) const EXPORTED_PNG: &str = "exports://hero/painted_albedo.png";
+
+#[derive(Debug, Clone)]
+struct DccPreview {
+    observer: SubscriberId,
+    source: Option<AssetId>,
+    error: Option<String>,
+    pending_upload: bool,
+}
+
+fn validate_rgba(width: usize, height: usize, bytes: usize) -> Result<(), String> {
+    if (width, height) != (64, 64)
+        || width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(bytes)
+    {
+        return Err("expected a complete 64x64 RGBA8 hero texture".into());
+    }
+    Ok(())
+}
+
+fn source_pin(db: &AssetDb, bound: Option<AssetId>) -> Result<AssetRevision, String> {
+    let source = db.get_by_uri(SOURCE).ok_or("missing hero source")?;
+    if bound.is_some_and(|id| id != source.id) {
+        return Err("hero source was replaced, rebind the DCC preset".into());
+    }
+    let pin = db.source_revision(source.id).map_err(|e| e.to_string())?;
+    let dimension = |key: &str| pin.metadata.get(key).and_then(|s| s.parse().ok()).unwrap_or(0);
+    validate_rgba(dimension("width"), dimension("height"), source.payload.len())?;
+    if pin.kind != AssetKind::Texture || pin.format() != Some("rgba8")
+        || pin.metadata.len() != 4
+        || pin.metadata.get("strokes").and_then(|s| s.parse::<u64>().ok()).is_none()
+    {
+        return Err("invalid hero source kind, format or layout".into());
+    }
+    Ok(pin)
+}
+
+fn binding(pin: &AssetRevision, generation: u64) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("material".into(), "hero/base_color".into()),
+        ("source_generation".into(), generation.to_string()),
+        ("source_id".into(), pin.id.0.to_string()),
+        ("source_uri".into(), pin.uri.clone()),
+        ("source_version".into(), pin.version.to_string()),
+        ("source_sha256".into(), pin.payload_sha256.clone()),
+        ("source_manifest_sha256".into(), pin.manifest_sha256.clone()),
+        ("source_layout".into(), "64x64/rgba8/srgb/straight/top-left".into()),
+    ])
+}
+
 #[derive(Debug, Clone)]
 pub struct TexturePaintCanvas {
     pub width: usize,
@@ -277,6 +329,8 @@ pub struct TexturePaintCanvas {
     pub redo_stack: Vec<Vec<[u8; 4]>>,
     pub stroke_count: u64,
     pub(crate) palette_idx: usize,
+    generation: u64,
+    preview: Option<DccPreview>,
 }
 
 fn checker_pixel(x: usize, y: usize) -> [u8; 4] {
@@ -309,6 +363,8 @@ impl Default for TexturePaintCanvas {
             redo_stack: Vec::new(),
             stroke_count: 0,
             palette_idx: 0,
+            generation: 0,
+            preview: None,
         }
     }
 }
@@ -410,32 +466,29 @@ impl TexturePaintCanvas {
     }
 
     pub fn sample_rgb_f32(&self, u: f32, v: f32) -> [f32; 3] {
-        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+        Self::sample_pixels(&self.pixels, self.width, self.height, u, v)
+    }
+
+    pub(crate) fn sample_pixels(pixels: &[[u8; 4]], width: usize, height: usize, u: f32, v: f32) -> [f32; 3] {
+        if width == 0 || height == 0 || pixels.is_empty() {
             return [0.75, 0.78, 0.82];
         }
         let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.5 };
         let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 };
-        let px = ((u * (self.width - 1) as f32).round() as usize).min(self.width - 1);
-        let py = ((v * (self.height - 1) as f32).round() as usize).min(self.height - 1);
-        let [r, g, b, _] = self.pixels[py * self.width + px];
+        let px = ((u * (width - 1) as f32).round() as usize).min(width - 1);
+        let py = ((v * (height - 1) as f32).round() as usize).min(height - 1);
+        let [r, g, b, _] = pixels[py * width + px];
         [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0]
     }
 
     pub fn export_png_and_publish(&mut self, db: &mut AssetDb) -> Result<Vec<u8>, String> {
-        let mut raw = Vec::with_capacity(self.pixels.len() * 4);
-        for px in &self.pixels {
-            raw.extend_from_slice(px);
-        }
-        let png = export_rgba_png_bytes(self.width as u32, self.height as u32, &raw)?;
+        let mut meta = self.export_binding(db)?;
+        let png = export_rgba_png_bytes(self.width as u32, self.height as u32, self.pixels.as_flattened())?;
         self.last_png_bytes = png.len();
-        let mut meta = BTreeMap::new();
-        meta.insert("width".into(), self.width.to_string());
-        meta.insert("height".into(), self.height.to_string());
+        meta.extend(self.source_metadata());
         meta.insert("format".into(), "png".into());
-        meta.insert("strokes".into(), self.stroke_count.to_string());
-        self.commit_to_asset_db(db);
         db.upsert(
-            "exports://hero/painted_albedo.png",
+            EXPORTED_PNG,
             AssetKind::Texture,
             png.clone(),
             meta,
@@ -452,14 +505,131 @@ impl TexturePaintCanvas {
         ])
     }
 
-    pub fn commit_to_asset_db(&mut self, db: &mut AssetDb) -> u64 {
+    /// Export the exact committed image. Never replace an existing source with a stale canvas.
+    pub(crate) fn export_binding(&mut self, db: &mut AssetDb) -> Result<BTreeMap<String, String>, String> {
+        if db.get_by_uri(SOURCE).is_none() && self.preview.is_none() {
+            self.commit_to_asset_db(db)?;
+        }
+        let pin = source_pin(db, self.preview.as_ref().and_then(|p| p.source))?;
+        if pin.metadata != self.source_metadata()
+            || db.get(pin.id).unwrap().payload.as_slice() != self.pixels.as_flattened()
+        {
+            return Err("commit the current hero canvas before export".into());
+        }
+        Ok(binding(&pin, self.generation))
+    }
+
+    pub fn commit_to_asset_db(&mut self, db: &mut AssetDb) -> Result<u64, String> {
+        validate_rgba(self.width, self.height, self.pixels.as_flattened().len())?;
         let id = db.upsert(
-            crate::session::SOURCE,
+            SOURCE,
             AssetKind::Texture,
             self.pixels.as_flattened().to_vec(),
             self.source_metadata(),
         );
-        db.get(id).expect("just published source").version
+        let version = db.get(id).expect("just published source").version;
+        // The source is committed even when a consumer is stale. Report that
+        // separately through dcc_preview_error and the host's frame status.
+        let _ = self.sync_dcc_preview(db);
+        Ok(version)
+    }
+
+    pub(crate) fn pending_preview_upload(&self) -> bool {
+        match &self.preview {
+            Some(p) => p.pending_upload && p.error.is_none(),
+            None => true,
+        }
+    }
+
+    pub(crate) fn mark_preview_uploaded(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            preview.pending_upload = false;
+        }
+    }
+
+    pub(crate) fn preview_pixels<'a>(&self, db: &'a AssetDb) -> Result<Option<&'a [[u8; 4]]>, String> {
+        let Some(preview) = &self.preview else { return Ok(None) };
+        if let Some(error) = &preview.error {
+            return Err(format!("DCC preview stale: {error}"));
+        }
+        let record = db.get_by_uri(PREVIEW).ok_or("missing DCC preview")?;
+        validate_rgba(64, 64, record.payload.len())?;
+        Ok(Some(record.payload.as_chunks::<4>().0))
+    }
+
+    pub fn dcc_preview_error(&self) -> Option<&str> {
+        self.preview.as_ref()?.error.as_deref()
+    }
+
+    pub(crate) fn bind_dcc_preview(&mut self, db: &mut AssetDb) -> Result<(), String> {
+        let first = self.preview.is_none();
+        self.preview.get_or_insert_with(|| DccPreview {
+            observer: db.subscribe("DCC hero albedo", None),
+            source: None,
+            error: None,
+            pending_upload: false,
+        });
+        // A fresh DCC preset can start on the built-in canvas. Never replace
+        // a missing bound source on an automatic refresh.
+        if first && db.get_by_uri(SOURCE).is_none() {
+            self.commit_to_asset_db(db)?;
+        }
+        self.refresh_preview(db, true).map(|_| ())
+    }
+
+    pub(crate) fn resume_preview(&mut self, old: &mut Self, generation: u64, db: &mut AssetDb) {
+        self.generation = generation;
+        self.preview = old.preview.take();
+        if self.preview.is_some() {
+            let _ = self.refresh_preview(db, true);
+        }
+    }
+
+    /// Also drain on frame submission to catch edits from other document producers.
+    pub fn sync_dcc_preview(&mut self, db: &mut AssetDb) -> Result<bool, String> {
+        let Some(preview) = &self.preview else { return Ok(false) };
+        if !db.drain_events(preview.observer).iter().any(|event|
+            matches!(event.uri.as_str(), SOURCE | MESH | PREVIEW)
+        ) {
+            return match &preview.error {
+                Some(e) => Err(e.clone()),
+                None => Ok(false),
+            };
+        }
+        self.refresh_preview(db, false)
+    }
+
+    fn refresh_preview(&mut self, db: &mut AssetDb, rebind: bool) -> Result<bool, String> {
+        let preview = self.preview.as_mut().expect("bound DCC preset");
+        let bound = if rebind { None } else { preview.source };
+        let result = (|| {
+            let pin = source_pin(db, bound)?;
+            let mut meta = binding(&pin, self.generation);
+            meta.extend(pin.metadata.clone());
+            meta.insert("studio".into(), "DCC Studio".into());
+            meta.insert("node".into(), "4.3".into());
+            let mesh = if rebind {
+                db.upsert(MESH, AssetKind::Mesh, b"preset=dcc_placeholder;mode=Model".to_vec(),
+                    BTreeMap::from([("studio".into(), "DCC Studio".into()), ("node".into(), "4.3".into())]))
+            } else {
+                db.get_by_uri(MESH).filter(|m| m.kind == AssetKind::Mesh)
+                    .ok_or("missing DCC hero mesh")?.id
+            };
+            let bytes = db.get(pin.id).unwrap().payload.to_vec();
+            let prior = db.get_by_uri(PREVIEW).map(|r| (r.id, r.version));
+            let id = db.upsert(PREVIEW, AssetKind::Texture, bytes, meta);
+            db.add_dependency(id, mesh).map_err(|e| e.to_string())?;
+            db.add_dependency(id, pin.id).map_err(|e| e.to_string())?;
+            preview.source = Some(pin.id);
+            let changed = prior != Some((id, db.get(id).unwrap().version));
+            preview.pending_upload |= changed;
+            Ok(changed)
+        })();
+        // Publication is synchronous with exclusive access. Consume our own
+        // notification without discarding any future source edit.
+        db.drain_events(preview.observer);
+        preview.error = result.as_ref().err().cloned();
+        result
     }
 }
 

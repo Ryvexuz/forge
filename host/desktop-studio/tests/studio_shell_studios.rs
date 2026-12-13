@@ -108,7 +108,7 @@ fn texture_paint_canvas_undo_redo_and_subscriber_invalidation() {
     let v1 = ws
         .interactive
         .paint
-        .commit_to_asset_db(&mut ws.context.doc.db);
+        .commit_to_asset_db(&mut ws.context.doc.db).unwrap();
     assert_eq!(v1, 1);
     let ev1 = ws.context.doc.db.drain_events(sub);
     assert_eq!(ev1.len(), 1);
@@ -125,7 +125,7 @@ fn texture_paint_canvas_undo_redo_and_subscriber_invalidation() {
     let v2 = ws
         .interactive
         .paint
-        .commit_to_asset_db(&mut ws.context.doc.db);
+        .commit_to_asset_db(&mut ws.context.doc.db).unwrap();
     assert_eq!(v2, 2);
     let ev2 = ws.context.doc.db.drain_events(sub);
     assert_eq!(ev2.len(), 1);
@@ -419,7 +419,7 @@ fn texture_paint_eraser_radius_and_png_export() {
         paint.paint_dab(0.5, 0.5);
     }
 
-    let source_version = paint.commit_to_asset_db(&mut ws.context.doc.db);
+    let source_version = paint.commit_to_asset_db(&mut ws.context.doc.db).unwrap();
     let png = paint
         .export_png_and_publish(&mut ws.context.doc.db)
         .expect("PNG export");

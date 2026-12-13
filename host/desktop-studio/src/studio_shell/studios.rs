@@ -131,43 +131,22 @@ pub fn execute_studio_preset(
     meta.insert("node".into(), preset.roadmap_node.to_string());
 
     let (uri, kind, payload): (String, AssetKind, Vec<u8>) = match studio {
-        StudioId::Dcc => {
-            let paint = &ws.interactive.paint;
-            let mesh = ws.context.doc.db.upsert(
-                "dcc://hero/character_mesh",
-                AssetKind::Mesh,
-                format!(
-                    "preset=dcc_placeholder;mode=Model;canvas={}x{};strokes={}",
-                    paint.width, paint.height, paint.stroke_count
-                )
-                .into_bytes(),
-                meta.clone(),
-            );
-            let tex_payload: Vec<u8> = paint.pixels.iter().flat_map(|px| px.iter().copied()).collect();
-            let render = ws.context.doc.db.upsert(
-                "dcc://hero/albedo_preview",
-                AssetKind::Texture,
-                tex_payload.clone(),
-                meta.clone(),
-            );
-            let _ = ws.context.doc.db.add_dependency(render, mesh);
-            (
-                "dcc://hero/albedo_preview".to_string(),
-                AssetKind::Texture,
-                tex_payload,
-            )
-        }
-        StudioId::ImageTexture => {
-            if ws.interactive.paint.stroke_count == 0 {
-                ws.interactive.paint.begin_stroke();
-                ws.interactive.paint.paint_dab(0.5, 0.5);
-            }
-            meta = ws.interactive.paint.source_metadata();
-            (
-                crate::session::SOURCE.to_string(),
-                AssetKind::Texture,
-                ws.interactive.paint.pixels.as_flattened().to_vec(),
-            )
+        StudioId::Dcc | StudioId::ImageTexture => {
+            let paint = &mut ws.interactive.paint;
+            let db = &mut ws.context.doc.db;
+            let uri = if studio == StudioId::Dcc {
+                paint.bind_dcc_preview(db)?;
+                super::interactive::PREVIEW
+            } else {
+                if paint.stroke_count == 0 {
+                    paint.begin_stroke();
+                    paint.paint_dab(0.5, 0.5);
+                }
+                paint.commit_to_asset_db(db)?;
+                crate::session::SOURCE
+            };
+            ws.context.selected_uri = Some(crate::session::SOURCE.into());
+            return outcome(ws, &preset, uri.into());
         }
         StudioId::Cad => {
             let (step_uri, step_txt) = ws.interactive.cad.export_step_and_publish(&mut ws.context.doc)?;
@@ -271,17 +250,15 @@ pub fn execute_studio_preset(
         }
     };
 
-    let id = ws.context.doc.db.upsert(&uri, kind, payload, meta);
-    let rec = ws
-        .context
-        .doc
-        .db
-        .get(id)
-        .ok_or("missing stored studio artifact")?;
+    ws.context.doc.db.upsert(&uri, kind, payload, meta);
     ws.context.selected_uri = Some(uri.clone());
+    outcome(ws, &preset, uri)
+}
 
+fn outcome(ws: &StudioWorkspace, preset: &StudioPreset, uri: String) -> Result<WorkflowOutcome, String> {
+    let rec = ws.context.doc.db.get_by_uri(&uri).ok_or("missing stored studio artifact")?;
     Ok(WorkflowOutcome {
-        studio,
+        studio: preset.id,
         node: preset.roadmap_node,
         artifact_uri: uri,
         asset_version: rec.version,
@@ -342,7 +319,7 @@ pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Re
             ws.switch_mode(StudioMode::Paint);
             ws.interactive.paint.begin_stroke();
             ws.interactive.paint.paint_dab(u, v);
-            let ver = ws.interactive.paint.commit_to_asset_db(&mut ws.context.doc.db);
+            let ver = ws.interactive.paint.commit_to_asset_db(&mut ws.context.doc.db)?;
             let uri = "textures://hero/painted_albedo.png".to_string();
             ws.context.selected_uri = Some(uri.clone());
             Ok(format!("{uri}@v{ver}"))

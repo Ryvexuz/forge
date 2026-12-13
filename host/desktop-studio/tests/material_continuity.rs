@@ -9,6 +9,12 @@ fn explicit_preview_refresh_uses_the_new_source() {
 }
 
 #[test]
+fn committed_paint_updates_the_preview_without_a_second_preset() {
+    let (source, automatic, _) = fixture::preview();
+    fixture::compare(&source, &automatic).unwrap();
+}
+
+#[test]
 fn graph_paint_undo_redo_and_unchanged_glb_agree() {
     let dir = fixture::scratch();
     let mut app = desktop_studio::DesktopStudioApp::new();
