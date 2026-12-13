@@ -126,6 +126,48 @@ fn ten_parts_rebind_caps_and_reject_stale_drawing() {
 }
 
 #[test]
+fn edited_width_reopens_and_recenters_the_next_plate() {
+    let mut sources = [session("prism"), session("prism")];
+    let joints = mates(2);
+    let old = build(&sources, &joints).unwrap();
+    sources[0].edit_dimension(FeatureId(1), "w", 26.5).unwrap();
+    sources[0].edit_dimension(FeatureId(2), "h", 33.25).unwrap();
+    sources[0] = sources[0].save_and_reopen().unwrap();
+    let new = build(&sources, &joints).unwrap();
+    let pos = new.solved().poses[&PartId(2)].translation;
+    for (actual, expected) in pos.into_iter().zip([3.25, 0., 34.25]) {
+        assert!((actual - expected).abs() < 1e-7);
+    }
+    let dxf = new.export_current(&parts(&sources), &joints).unwrap();
+    assert!(parse_dxf_r12(&dxf).unwrap().entities.iter().any(|entity| {
+        matches!(entity, DxfEntity::Dimension { measurement, .. } if (measurement - 26.5).abs() < 1e-7)
+    }));
+    assert!(
+        old.export_current(&parts(&sources), &joints)
+            .unwrap_err()
+            .to_string()
+            .contains("stale")
+    );
+}
+
+#[test]
+fn skewed_extrusion_cannot_be_replaced_with_its_bounds() {
+    let prism = session("prism");
+    let text = prism.save_to_string().unwrap();
+    let before = text.split("  CONSTRAINT").next().unwrap();
+    let after = text.split_once("FEATURE id=2").unwrap().1;
+    let skewed = format!(
+        "{}  CONSTRAINT kind=FIXED point=0 x=0 y=0\n  CONSTRAINT kind=FIXED point=1 x=20 y=0\n  CONSTRAINT kind=FIXED point=2 x=20.01 y=30\n  CONSTRAINT kind=FIXED point=3 x=0 y=30\nFEATURE id=2{after}",
+        before.replace("constraints=7", "constraints=4")
+    );
+    let part = PartSession::load_from_str(&skewed, prism.config().clone()).unwrap();
+    assert!(matches!(
+        build(&[part], &[]),
+        Err(AsmError::InvalidInput { detail, .. }) if detail.contains("axis-aligned")
+    ));
+}
+
+#[test]
 fn mismatched_references_and_conflicting_mates_fail() {
     let mut sources = [session("prism"), session("prism")];
     let mut joints = mates(2);

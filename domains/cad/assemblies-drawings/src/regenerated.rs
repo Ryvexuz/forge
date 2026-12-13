@@ -74,16 +74,26 @@ impl ExtrusionPart<'_> {
         }
         let shape = PartShape::Box { min, max };
         shape.validate()?;
+        // Re-solving a sketch can leave nominally aligned vertices a few ulps
+        // apart. Keep the eight corner neighborhoods disjoint even on thin parts.
+        let cfg = self.session.config();
+        let tol = (0..3)
+            .map(|i| (max[i] - min[i]) * 0.25)
+            .fold(cfg.sketch_residual_tol.min(cfg.length_tol_mm), f64::min);
         for x in [min[0], max[0]] {
             for y in [min[1], max[1]] {
                 for z in [min[2], max[2]] {
-                    if !solid.vertices().iter().any(|v| v.point == [x, y, z]) {
+                    if !solid.vertices().iter().any(|v| {
+                        (v.point[0] - x).abs() <= tol
+                            && (v.point[1] - y).abs() <= tol
+                            && (v.point[2] - z).abs() <= tol
+                    }) {
                         return Err(invalid("expected all eight axis-aligned corners"));
                     }
                 }
             }
         }
-        let cap = |role, z| {
+        let cap = |role, z: f64| {
             let reference = SemanticRef::FaceByProvenance {
                 owner_feature: self.feature,
                 role,
@@ -95,7 +105,7 @@ impl ExtrusionPart<'_> {
             let SurfaceGeom::Plane { origin, normal, .. } = face.surface else {
                 return Err(invalid("missing planar cap"));
             };
-            if origin[2] != z || normal[2].abs() != 1.0 {
+            if (origin[2] - z).abs() > tol || normal[2].abs() != 1.0 {
                 return Err(invalid("expected extrusion along positive Z"));
             }
             LocalDatum::with_ref(
