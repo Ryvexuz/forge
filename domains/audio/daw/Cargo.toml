@@ -7,7 +7,11 @@ publish = false
 description = "Multitrack DAW recording punch-in, MIDI piano-roll editor, sample-accurate automation, bus routing, and PCM WAV mixdown (Node 3.18)."
 
 [dependencies]
+audio-dsp = { path = "../audio-dsp" }
+foundation = { path = "../../../core/foundation" }
 mediaio = { path = "../../../platform/mediaio" }
+reflect = { path = "../../../core/reflect" }
+timeline = { path = "../../../platform/timeline" }
 
 [dev-dependencies]
 
