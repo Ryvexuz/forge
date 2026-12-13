@@ -903,6 +903,14 @@ fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         }
     }
 
+    if let Some(error) = &dev.save_error {
+        fb.draw_text(32, 326, 1, &truncate(error, 44), rgb(245, 112, 102));
+        return;
+    }
+    if !dev.can_edit() && !dev.preview_lines.is_empty() && !dev.show_output {
+        fb.draw_text(32, 326, 1, "READ ONLY - incomplete source", rgb(245, 196, 92));
+        return;
+    }
     let check_lbl = match dev.last_exit_code {
         Some(0) => format!("EXIT 0 | {}:{}", dev.cursor_line + 1, dev.cursor_col + 1),
         Some(c) => format!("EXIT {c} | {}:{}", dev.cursor_line + 1, dev.cursor_col + 1),

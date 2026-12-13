@@ -2532,9 +2532,22 @@ impl DesktopStudioApp {
         Ok(())
     }
 
+    // A failed save must not unwind the window loop and strand other drafts.
+    // Keep the programmatic action fallible for scripts and callers.
+    fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        match self.execute_mode_ui_action(action) {
+            Err(message) if action == ModeUiAction::DevSaveFile => {
+                self.mode_status = format!("Save failed: {message}");
+                self.workspace.interactive.dev.save_error = Some(self.mode_status.clone());
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     pub fn click_mode_ui(&mut self, x: i32, y: i32) -> Result<bool, String> {
         if let Some(action) = hit_test_mode_ui(self.active_studio, x, y, false) {
-            self.execute_mode_ui_action(action)?;
+            self.dispatch_ui_action(action)?;
             Ok(true)
         } else {
             Ok(false)
@@ -3418,7 +3431,7 @@ impl DesktopStudioApp {
                 if !right_button
                     && let Some(action) = hit_test_mode_ui(self.active_studio, x, y, true)
                 {
-                    self.execute_mode_ui_action(action)?;
+                    self.dispatch_ui_action(action)?;
                     return Ok(true);
                 }
                 if (self.sculpt_mode || self.placement_tool == PlacementTool::Sculpt)
@@ -3608,7 +3621,7 @@ impl DesktopStudioApp {
             }
             HostEvent::DevSaveFile => {
                 if self.active_studio == StudioId::DevSelfHost {
-                    self.execute_mode_ui_action(ModeUiAction::DevSaveFile)?;
+                    self.dispatch_ui_action(ModeUiAction::DevSaveFile)?;
                 }
             }
             HostEvent::DevJumpError => {

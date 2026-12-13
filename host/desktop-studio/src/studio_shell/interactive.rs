@@ -484,11 +484,80 @@ pub struct DevWorkspaceState {
     pub last_command: String,
     pub last_exit_code: Option<i32>,
     pub last_output_lines: Vec<String>,
-    pub edit_undo_stack: Vec<(Vec<String>, usize, usize)>,
-    pub edit_redo_stack: Vec<(Vec<String>, usize, usize)>,
+    pub save_error: Option<String>,
+    // A separator belongs to the gap between two editable lines. Keeping each
+    // one preserves mixed endings as well as a missing final newline.
+    endings: Vec<&'static str>,
+    loaded: Option<(PathBuf, String)>,
+    drafts: std::collections::BTreeMap<PathBuf, DevDraft>,
+    edit_undo_stack: Vec<DevEdit>,
+    edit_redo_stack: Vec<DevEdit>,
+}
+
+#[derive(Clone, Debug)]
+struct DevEdit {
+    lines: Vec<String>,
+    endings: Vec<&'static str>,
+    line: usize,
+    col: usize,
+}
+
+#[derive(Clone, Debug)]
+struct DevDraft {
+    original: String,
+    edit: DevEdit,
+    undo: Vec<DevEdit>,
+    redo: Vec<DevEdit>,
 }
 
 impl DevWorkspaceState {
+    pub fn can_edit(&self) -> bool {
+        self.loaded.is_some()
+    }
+
+    fn replace_edit(&mut self, edit: DevEdit) -> DevEdit {
+        use std::mem::replace;
+        DevEdit {
+            lines: replace(&mut self.edit_lines, edit.lines),
+            endings: replace(&mut self.endings, edit.endings),
+            line: replace(&mut self.cursor_line, edit.line),
+            col: replace(&mut self.cursor_col, edit.col),
+        }
+    }
+
+    fn leave_file(&mut self) {
+        use std::mem::take;
+        self.save_error = None;
+        if let Some((path, original)) = self.loaded.take()
+            && self.dirty
+        {
+            self.drafts.insert(
+                path,
+                DevDraft {
+                    original,
+                    edit: DevEdit {
+                        lines: take(&mut self.edit_lines),
+                        endings: take(&mut self.endings),
+                        line: self.cursor_line,
+                        col: self.cursor_col,
+                    },
+                    undo: take(&mut self.edit_undo_stack),
+                    redo: take(&mut self.edit_redo_stack),
+                },
+            );
+        }
+        self.edit_lines.clear();
+        self.endings.clear();
+        self.preview_lines.clear();
+        self.edit_undo_stack.clear();
+        self.edit_redo_stack.clear();
+        self.editing = false;
+        self.dirty = false;
+        self.cursor_line = 0;
+        self.cursor_col = 0;
+        self.last_match_line = None;
+    }
+
     pub fn scan_workspace(&mut self, forge_root: &Path) -> Result<usize, String> {
         if !forge_root.is_dir() {
             return Err(format!(
@@ -566,8 +635,9 @@ impl DevWorkspaceState {
         files.sort();
         self.files = files;
         self.selected_file_idx = 0;
-        self.preview_lines.clear();
-        if !self.files.is_empty() {
+        if self.files.is_empty() {
+            self.leave_file();
+        } else {
             self.select_file(0, forge_root);
         }
     }
@@ -579,26 +649,45 @@ impl DevWorkspaceState {
         let Some(rel_file) = self.files.get(idx) else {
             return;
         };
-        self.selected_file_idx = idx;
-        self.editing = false;
-        self.dirty = false;
-        self.cursor_line = 0;
-        self.cursor_col = 0;
-        self.last_match_line = None;
-        self.edit_undo_stack.clear();
-        self.edit_redo_stack.clear();
         let full_path = forge_root.join(rel_crate).join(rel_file);
+        self.leave_file();
+        self.selected_file_idx = idx;
+        if let Some(draft) = self.drafts.remove(&full_path) {
+            self.loaded = Some((full_path, draft.original));
+            self.replace_edit(draft.edit);
+            self.edit_undo_stack = draft.undo;
+            self.edit_redo_stack = draft.redo;
+            self.dirty = true;
+            self.refresh_preview();
+            return;
+        }
+
+        const MAX_LINES: usize = 32_768;
         match fs::read_to_string(&full_path) {
             Ok(content) => {
-                self.edit_lines = content.lines().take(32_768).map(str::to_string).collect();
-                if self.edit_lines.is_empty() {
+                for (i, raw) in content.split_inclusive('\n').enumerate() {
+                    if i == MAX_LINES {
+                        self.refresh_preview();
+                        return; // A partial preview never receives a writable source.
+                    }
+                    if let Some(line) = raw.strip_suffix("\r\n") {
+                        self.endings.push("\r\n");
+                        self.edit_lines.push(line.to_string());
+                    } else if let Some(line) = raw.strip_suffix('\n') {
+                        self.endings.push("\n");
+                        self.edit_lines.push(line.to_string());
+                    } else {
+                        self.edit_lines.push(raw.to_string());
+                    }
+                }
+                if content.is_empty() || content.ends_with('\n') {
                     self.edit_lines.push(String::new());
                 }
+                self.loaded = Some((full_path, content));
                 self.refresh_preview();
             }
             Err(e) => {
-                self.edit_lines.clear();
-                self.preview_lines = vec![format!("error reading {}: {e}", full_path.display())];
+                self.preview_lines = vec![format!("Read only: {e} ({})", full_path.display())];
             }
         }
     }
@@ -616,8 +705,8 @@ impl DevWorkspaceState {
     }
 
     pub fn toggle_editing(&mut self) {
-        if self.edit_lines.is_empty() && !self.preview_lines.is_empty() {
-            self.edit_lines = self.preview_lines.clone();
+        if !self.can_edit() {
+            return;
         }
         self.editing = !self.editing;
         self.refresh_preview();
@@ -720,45 +809,52 @@ impl DevWorkspaceState {
         if self.edit_undo_stack.len() >= MAX_UNDO {
             self.edit_undo_stack.remove(0);
         }
-        self.edit_undo_stack
-            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
+        self.edit_undo_stack.push(DevEdit {
+            lines: self.edit_lines.clone(),
+            endings: self.endings.clone(),
+            line: self.cursor_line,
+            col: self.cursor_col,
+        });
         self.edit_redo_stack.clear();
     }
 
     pub fn undo_edit(&mut self) -> bool {
-        let Some((lines, cl, cc)) = self.edit_undo_stack.pop() else {
+        let Some(edit) = self.edit_undo_stack.pop() else {
             return false;
         };
-        self.edit_redo_stack
-            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
-        self.edit_lines = lines;
-        self.cursor_line = cl;
-        self.cursor_col = cc;
-        self.clamp_cursor();
-        self.dirty = true;
-        self.show_output = false;
-        self.refresh_preview();
+        let previous = self.replace_edit(edit);
+        self.edit_redo_stack.push(previous);
+        self.finish_history_edit();
         true
     }
 
     pub fn redo_edit(&mut self) -> bool {
-        let Some((lines, cl, cc)) = self.edit_redo_stack.pop() else {
+        let Some(edit) = self.edit_redo_stack.pop() else {
             return false;
         };
-        self.edit_undo_stack
-            .push((self.edit_lines.clone(), self.cursor_line, self.cursor_col));
-        self.edit_lines = lines;
-        self.cursor_line = cl;
-        self.cursor_col = cc;
-        self.clamp_cursor();
-        self.dirty = true;
-        self.show_output = false;
-        self.refresh_preview();
+        let previous = self.replace_edit(edit);
+        self.edit_undo_stack.push(previous);
+        self.finish_history_edit();
         true
     }
 
+    fn finish_history_edit(&mut self) {
+        self.clamp_cursor();
+        // Undoing a conflicted draft back to its original text must let the
+        // user switch away and reopen the version now on disk.
+        self.dirty = self
+            .loaded
+            .as_ref()
+            .is_some_and(|(_, original)| self.edit_text().as_ref() != Some(original));
+        if !self.dirty {
+            self.save_error = None;
+        }
+        self.show_output = false;
+        self.refresh_preview();
+    }
+
     pub fn insert_char(&mut self, ch: char) {
-        if !ch.is_ascii() || ch.is_ascii_control() {
+        if !self.can_edit() || !ch.is_ascii() || ch.is_ascii_control() {
             return;
         }
         if self.edit_lines.is_empty() {
@@ -776,7 +872,7 @@ impl DevWorkspaceState {
     }
 
     pub fn backspace(&mut self) {
-        if self.edit_lines.is_empty() {
+        if !self.can_edit() || self.edit_lines.is_empty() {
             return;
         }
         self.clamp_cursor();
@@ -796,6 +892,7 @@ impl DevWorkspaceState {
         } else if self.cursor_line > 0 {
             let tail = self.edit_lines.remove(self.cursor_line);
             self.cursor_line -= 1;
+            self.endings.remove(self.cursor_line);
             let join_col = self.edit_lines[self.cursor_line].len();
             self.edit_lines[self.cursor_line].push_str(&tail);
             self.cursor_col = join_col;
@@ -805,18 +902,22 @@ impl DevWorkspaceState {
     }
 
     pub fn insert_newline(&mut self) {
-        self.push_edit_undo();
-        if self.edit_lines.is_empty() {
-            self.edit_lines.push(String::new());
-            self.cursor_line = 0;
-            self.cursor_col = 0;
-        } else {
-            self.clamp_cursor();
-            let tail = self.edit_lines[self.cursor_line].split_off(self.cursor_col);
-            self.cursor_line += 1;
-            self.cursor_col = 0;
-            self.edit_lines.insert(self.cursor_line, tail);
+        if !self.can_edit() || self.edit_lines.is_empty() {
+            return;
         }
+        self.clamp_cursor();
+        self.push_edit_undo();
+        let tail = self.edit_lines[self.cursor_line].split_off(self.cursor_col);
+        let ending = self
+            .endings
+            .get(self.cursor_line)
+            .or(self.endings.last())
+            .copied()
+            .unwrap_or("\n");
+        self.endings.insert(self.cursor_line, ending);
+        self.cursor_line += 1;
+        self.cursor_col = 0;
+        self.edit_lines.insert(self.cursor_line, tail);
         self.dirty = true;
         self.refresh_preview();
     }
@@ -942,6 +1043,19 @@ impl DevWorkspaceState {
         None
     }
 
+    fn edit_text(&self) -> Option<String> {
+        if self.edit_lines.len() != self.endings.len() + 1 {
+            return None;
+        }
+        let mut body = String::new();
+        for (line, ending) in self.edit_lines.iter().zip(&self.endings) {
+            body.push_str(line);
+            body.push_str(ending);
+        }
+        body.push_str(self.edit_lines.last()?);
+        Some(body)
+    }
+
     pub fn save_current_file(&mut self, forge_root: &Path) -> Result<PathBuf, String> {
         let rel_crate = self
             .crates
@@ -981,13 +1095,21 @@ impl DevWorkspaceState {
             ));
         }
 
-        let mut body = self.edit_lines.join("\n");
-        body.push('\n');
-        fs::write(&target, body.as_bytes())
-            .map_err(|e| format!("failed to write '{}': {e}", target.display()))?;
-        self.dirty = false;
-        self.last_command = format!("save {rel_crate}/{rel_file}");
+        let body = self.edit_text().ok_or("incomplete source buffer")?;
+        let (opened_path, original) = self
+            .loaded
+            .as_mut()
+            .ok_or("read-only preview or incomplete read")?;
+        if *opened_path != target {
+            return Err("source selection changed".into());
+        }
+
+        replace_dev_file(&target, original, &body)?;
         self.last_output_lines = vec![format!("saved {} bytes", body.len())];
+        *original = body;
+        self.dirty = false;
+        self.save_error = None;
+        self.last_command = format!("save {rel_crate}/{rel_file}");
         Ok(target)
     }
 
@@ -1085,6 +1207,41 @@ impl DevWorkspaceState {
         self.output_scroll = self.last_output_lines.len().saturating_sub(8);
         Ok(code)
     }
+}
+
+// Stage beside the original so the final rename stays on the same filesystem.
+// Recheck the source after writing to catch outside edits made while staging.
+fn replace_dev_file(target: &Path, original: &str, body: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let meta = fs::symlink_metadata(target).map_err(|e| format!("source unavailable: {e}"))?;
+    if !meta.is_file() || meta.permissions().readonly() {
+        return Err("source is not a writable regular file".into());
+    }
+    let temp = target.with_file_name(format!(
+        ".broadsword-save-{}-{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&temp).map_err(|e| format!("cannot stage save: {e}"))?;
+    let result = (|| {
+        file.set_permissions(meta.permissions())
+            .and_then(|_| file.write_all(body.as_bytes()))
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("cannot write draft: {e}"))?;
+        drop(file);
+        let current = fs::read(target).map_err(|e| format!("cannot recheck source: {e}"))?;
+        if current != original.as_bytes() {
+            return Err("file changed on disk, draft kept".into());
+        }
+        fs::rename(&temp, target).map_err(|e| format!("cannot replace source: {e}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 fn collect_crate_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
