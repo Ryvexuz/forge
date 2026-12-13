@@ -392,11 +392,15 @@ impl MotorDiagram {
             return Err("drive chatter above 1 V per final tick".into());
         }
         if overshoot > 0.10 || steady_error > 0.005 || settled_s > 3.5 {
+            let settling = if settled_s > STEPS as f64 * PERIOD_S {
+                "not settled by 4 s".to_string()
+            } else {
+                format!("settled in {settled_s:.3} s")
+            };
             return Err(format!(
-                "tracking failed: peak +{:.2}% tail {:.2}% settle {:.3}s",
+                "tracking failed: peak +{:.2}% tail {:.2}% {settling}",
                 overshoot * 100.,
-                steady_error * 100.,
-                settled_s
+                steady_error * 100.
             ));
         }
         Ok(Trace {

@@ -120,7 +120,10 @@ fn invalid_edits_links_and_cycles_cannot_replace_state() {
 #[test]
 fn final_speed_alone_cannot_qualify_a_controller() {
     let mut d = MotorDiagram::new().unwrap();
-    for (kp, ki, kd) in [(0.5, 0.3, 0.), (1.2, 5., 0.1)] {
+    for (kp, ki, kd, reason) in [
+        (0.5, 0.3, 0., "not settled by 4 s"),
+        (1.2, 5., 0.1, "peak +11.35%"),
+    ] {
         d.tune(Tuning {
             kp,
             ki,
@@ -130,6 +133,6 @@ fn final_speed_alone_cannot_qualify_a_controller() {
         .unwrap();
         let failure = d.run().unwrap_err();
         println!("tracking rejection kp={kp} ki={ki} kd={kd} {failure}");
-        assert!(failure.contains("tracking failed"));
+        assert!(failure.contains("tracking failed") && failure.contains(reason));
     }
 }
