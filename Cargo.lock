@@ -521,6 +521,7 @@ dependencies = [
  "editor-shell",
  "fem",
  "foundation",
+ "game-runtime",
  "gis-core",
  "gpu",
  "live-link",

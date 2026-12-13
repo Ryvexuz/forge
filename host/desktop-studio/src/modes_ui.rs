@@ -55,6 +55,7 @@ pub enum ModeUiAction {
     ImageCommitAssetDb,
     ImageExportPng,
     ImageApplyToHero3d,
+    ImageToggleGamePreview,
     ImageApplyProcGraph,
     ImageCycleProcSolid,
     ImageProcUndo,
@@ -119,6 +120,7 @@ pub struct TimelineDriverSample {
 
 pub struct ModePanelView<'a> {
     pub active_studio: StudioId,
+    pub game_visible: bool,
     pub interactive: &'a StudioInteractiveState,
     pub is_imported_mesh: bool,
     pub sculpt_stamp_count: usize,
@@ -167,6 +169,7 @@ pub const IMG_COMMIT_BTN: UiRect = UiRect::new(170, 224, 66, 22);
 pub const IMG_EXPORT_PNG_BTN: UiRect = UiRect::new(242, 224, 68, 22);
 pub const IMG_VIEW_HERO_BTN: UiRect = UiRect::new(170, 250, 76, 22);
 pub const IMG_PROC_GRAPH_BTN: UiRect = UiRect::new(250, 250, 60, 22);
+pub const IMG_GAME_PREVIEW_BTN: UiRect = UiRect::new(212, 275, 98, 17);
 pub const IMG_NODE_SOLID_BTN: UiRect = UiRect::new(32, 294, 78, 18);
 pub const IMG_NODE_UNDO_BTN: UiRect = UiRect::new(114, 294, 46, 18);
 pub const IMG_NODE_REDO_BTN: UiRect = UiRect::new(164, 294, 46, 18);
@@ -334,6 +337,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::ImageExportPng)
             } else if IMG_VIEW_HERO_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageApplyToHero3d)
+            } else if IMG_GAME_PREVIEW_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageToggleGamePreview)
             } else if IMG_PROC_GRAPH_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageApplyProcGraph)
             } else if IMG_NODE_SOLID_BTN.contains(x, y) {
@@ -719,9 +724,10 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         32,
         278,
         1,
-        &format!("STROKES: {} | PNG: {} B", paint.stroke_count, paint.last_png_bytes),
+        &truncate(&format!("STROKES {} | PNG {} B", paint.stroke_count, paint.last_png_bytes), 27),
         rgb(220, 228, 244),
     );
+    draw_button(fb, IMG_GAME_PREVIEW_BTN, "GAME VIEW", rgb(108, 224, 192), view.game_visible);
     draw_button(
         fb,
         IMG_NODE_SOLID_BTN,

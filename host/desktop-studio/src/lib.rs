@@ -5,6 +5,7 @@ pub mod capability_pipeline;
 pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
+pub mod game_preview;
 pub mod live_viewport;
 mod media_export;
 pub mod modes_ui;
@@ -171,6 +172,7 @@ pub struct DesktopStudioApp {
     sculpt_drag_active: bool,
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
+    game_preview: Option<Box<game_preview::GamePreview>>,
     pub pie_audio_trigger: Option<u8>,
     pub hero_anim_playing: bool,
     pub hero_anim_phase: f32,
@@ -329,6 +331,7 @@ impl DesktopStudioApp {
             sculpt_drag_active: false,
             drag_sculpt_undo_pushed: false,
             playtest: None,
+            game_preview: None,
             pie_audio_trigger: None,
             hero_anim_playing: false,
             hero_anim_phase: 0.0,
@@ -1115,10 +1118,11 @@ impl DesktopStudioApp {
 
     /// Cycles the directional sun preset and re-propagates `VoxelGiGrid` bounce irradiance to GPU.
     pub fn cycle_sun_angle(&mut self) {
-        self.apply_sun_preset(self.sun_angle_idx + 1);
+        let material = self.workspace.context.doc.db.get_by_uri(session::SOURCE).is_some();
+        self.apply_sun_preset(self.sun_angle_idx + 1, material);
     }
 
-    fn apply_sun_preset(&mut self, idx: usize) {
+    fn apply_sun_preset(&mut self, idx: usize, material: bool) {
         struct SunPreset {
             label: &'static str,
             dir: [f32; 3],
@@ -1153,7 +1157,14 @@ impl DesktopStudioApp {
         ];
         self.sun_angle_idx = idx % SUN_PRESETS.len();
         let p = &SUN_PRESETS[self.sun_angle_idx];
-        let gi = build_terrain_gi_grid_with_sun(self.dag(), p.dir, p.sun_col, p.sky_col);
+        // The hero is lit by the same environment whether loaded before
+        // or after the preset. Its painted albedo must not become the light.
+        let environment = if material && self.hero_mesh_active {
+            &self.mutable_grid.dag
+        } else {
+            self.dag()
+        };
+        let gi = build_terrain_gi_grid_with_sun(environment, p.dir, p.sun_col, p.sky_col);
         if let Some(ref mut vis) = self.gpu_vis {
             vis.set_sun_direction(p.dir);
             vis.update_gi_grid(&gi);
@@ -1353,7 +1364,7 @@ impl DesktopStudioApp {
             );
             self.workspace.interactive.paint = paint;
             self.workspace.context.selected_uri = Some(material.pin.uri);
-            self.material_generation = generation;
+            self.install_material_generation(generation);
             self.refresh_active_hero();
         } else if self.workspace.context.doc.db.get_by_uri(session::SOURCE).is_none() {
             // A settings-only import has no artwork to replace an active graph or canvas.
@@ -1365,9 +1376,14 @@ impl DesktopStudioApp {
         if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
             self.select_studio(studio);
         }
-        self.active_biome = data.biome;
-        self.apply_biome_palette();
-        self.apply_sun_preset(data.sun_angle_idx);
+        let rebuild = data.is_settings_only() || self.active_biome != data.biome;
+        if rebuild {
+            self.active_biome = data.biome;
+            self.apply_biome_palette();
+        }
+        if rebuild || self.sun_angle_idx != data.sun_angle_idx {
+            self.apply_sun_preset(data.sun_angle_idx, !data.is_settings_only());
+        }
         self.workspace.interactive.cad.solid_kind_idx = data.cad_solid_idx;
         self.workspace.interactive.cad.fillet_r_m = data.cad_fillet_r_m.clamp(0.0, 0.03);
         self.workspace.interactive.geo.preset_idx = data.geo_preset_idx % 3;
@@ -2068,7 +2084,19 @@ impl DesktopStudioApp {
             ModeUiAction::ImageExportPng => {
                 let _ = self.export_image_png_to_scratch()?;
             }
+            ModeUiAction::ImageToggleGamePreview => {
+                let preview = self.game_preview.get_or_insert_with(|| Box::new(game_preview::GamePreview::new()));
+                preview.set_enabled(!preview.enabled());
+                self.mode_status = if preview.enabled() {
+                    if self.playtest.is_some() { "End playtest to view the runner" } else { "Game view on" }
+                } else {
+                    "Game view off"
+                }.into();
+            }
             ModeUiAction::ImageApplyToHero3d => {
+                if let Some(preview) = self.game_preview.as_mut() {
+                    preview.set_enabled(false);
+                }
                 let _ = self.load_hero_mesh_to_visbuffer()?;
             }
             ModeUiAction::ImageApplyProcGraph => {
@@ -3100,6 +3128,23 @@ impl DesktopStudioApp {
         Ok(job_id)
     }
 
+    pub fn game_preview(&self) -> Option<&game_preview::GamePreview> {
+        self.game_preview.as_deref()
+    }
+
+    fn showing_game(&self) -> bool {
+        self.active_studio == StudioId::ImageTexture
+            && self.playtest.is_none()
+            && self.game_preview().is_some_and(|preview| preview.enabled())
+    }
+
+    fn install_material_generation(&mut self, generation: u64) {
+        self.material_generation = generation;
+        if let Some(preview) = self.game_preview.as_mut() {
+            preview.invalidate();
+        }
+    }
+
     fn showing_fem(&self) -> bool {
         self.active_studio == StudioId::SimAnalysis && self.playtest.is_none()
     }
@@ -3126,6 +3171,14 @@ impl DesktopStudioApp {
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
+        if self.active_studio == StudioId::Dcc {
+            let game_source = self.game_preview().and_then(|preview| preview.bound());
+            if let Some(generation) = self.workspace.interactive.paint.rebind_generation(
+                &self.workspace.context.doc.db, game_source,
+            )? {
+                self.install_material_generation(generation);
+            }
+        }
         let outcome = match self.active_studio {
             StudioId::Cad => {
                 self.workspace.switch_mode(StudioMode::Cad);
@@ -3262,6 +3315,12 @@ impl DesktopStudioApp {
     pub fn handle_event(&mut self, ev: HostEvent) -> Result<bool, String> {
         match ev {
             HostEvent::Close => return Ok(false),
+            // The runner must not forward clicks to hidden sculpt and placement tools.
+            HostEvent::ViewportPointerDown { x, y, .. }
+            | HostEvent::ViewportPointerDrag { x, y, .. }
+                if self.showing_game() && point_in_viewport(x, y) => return Ok(true),
+            HostEvent::OrbitDelta { .. } | HostEvent::PanDelta { .. } | HostEvent::ZoomFactor(_)
+                if self.showing_game() => return Ok(true),
             HostEvent::SelectStudio(studio) => {
                 self.select_studio(studio);
             }
@@ -3690,7 +3749,7 @@ impl DesktopStudioApp {
             self.workspace.context.core_copies += 1;
         }
         self.verify_invariants()?;
-        if !self.paused && self.playtest.is_none() && !self.showing_fem() {
+        if !self.paused && self.playtest.is_none() && !self.showing_fem() && !self.showing_game() {
             self.orbit_yaw += 0.04;
             if self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
                 self.viewport_inspector.camera.orbit_immediate(0.04, 0.0);
@@ -3717,7 +3776,7 @@ impl DesktopStudioApp {
             self.workspace.interactive.media.advance(1.0 / 60.0);
             self.sync_timeline_playhead_from_media();
         }
-        if self.hero_anim_playing && self.hero_mesh_active && !self.paused
+        if self.hero_anim_playing && self.hero_mesh_active && !self.paused && !self.showing_game()
             && self.workspace.interactive.paint.dcc_preview_error().is_none()
         {
             self.hero_anim_phase += 0.14;
@@ -3739,7 +3798,14 @@ impl DesktopStudioApp {
         self.last_cut = self.dag().select_cut(&camera_view, &self.cut_config);
 
         self.gpu_rgba_scratch.clear();
-        if !self.showing_fem() && self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
+        let game_visible = self.showing_game();
+        if game_visible {
+            self.game_preview.as_mut().expect("enabled preview").frame(
+                &mut self.workspace.context.doc,
+                self.material_generation,
+                self.paused,
+            );
+        } else if !self.showing_fem() && self.viewport_inspector.quality_mode == ViewportQualityMode::PathTraced {
             let _ = self.ensure_live_viewport()?;
             if let Some(ref mut engine) = self.live_viewport {
                 let (rw, rh, rgba) = engine.render_step(
@@ -3830,6 +3896,7 @@ impl DesktopStudioApp {
             &self.mutable_grid.dag
         };
         let state = ViewportRenderState {
+            game_preview: self.game_preview.as_deref().filter(|_| game_visible),
             active_studio: self.active_studio,
             active_mode: self.workspace.active_mode,
             preset: &preset,

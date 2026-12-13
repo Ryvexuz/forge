@@ -292,15 +292,20 @@ fn source_pin(db: &AssetDb, bound: Option<AssetId>) -> Result<AssetRevision, Str
         return Err("hero source was replaced, rebind the DCC preset".into());
     }
     let pin = db.source_revision(source.id).map_err(|e| e.to_string())?;
+    validate_hero_layout(&pin, source.payload.len())?;
+    Ok(pin)
+}
+
+pub(crate) fn validate_hero_layout(pin: &AssetRevision, bytes: usize) -> Result<(), String> {
     let dimension = |key: &str| pin.metadata.get(key).and_then(|s| s.parse().ok()).unwrap_or(0);
-    validate_rgba(dimension("width"), dimension("height"), source.payload.len())?;
+    validate_rgba(dimension("width"), dimension("height"), bytes)?;
     if pin.kind != AssetKind::Texture || pin.format() != Some("rgba8")
         || pin.metadata.len() != 4
         || pin.metadata.get("strokes").and_then(|s| s.parse::<u64>().ok()).is_none()
     {
         return Err("invalid hero source kind, format or layout".into());
     }
-    Ok(pin)
+    Ok(())
 }
 
 fn binding(pin: &AssetRevision, generation: u64) -> BTreeMap<String, String> {
@@ -559,6 +564,23 @@ impl TexturePaintCanvas {
 
     pub fn dcc_preview_error(&self) -> Option<&str> {
         self.preview.as_ref()?.error.as_deref()
+    }
+
+    /// Only an explicit preset activation may accept a recreated source ID.
+    pub(crate) fn rebind_generation(
+        &mut self,
+        db: &AssetDb,
+        game_source: Option<AssetId>,
+    ) -> Result<Option<u64>, String> {
+        let Some(current) = db.get_by_uri(SOURCE) else { return Ok(None) };
+        let prior = self.preview.as_ref().and_then(|p| p.source);
+        if [prior, game_source].into_iter().flatten().any(|id| id != current.id) {
+            source_pin(db, None)?;
+            self.generation = self.generation.checked_add(1).ok_or("generation exhausted")?;
+            Ok(Some(self.generation))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn bind_dcc_preview(&mut self, db: &mut AssetDb) -> Result<(), String> {

@@ -466,6 +466,7 @@ pub struct PlaytestOverlay<'a> {
 }
 
 pub struct ViewportRenderState<'a> {
+    pub game_preview: Option<&'a crate::game_preview::GamePreview>,
     pub active_studio: StudioId,
     pub active_mode: StudioMode,
     pub preset: &'a StudioPreset,
@@ -534,7 +535,13 @@ pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderSta
     render_bottom_legend(fb, state, accent);
     let ui_chrome_elapsed = ui_t0.elapsed();
 
-    let vp_3d_elapsed = render_3d_viewport(fb, state, accent);
+    let vp_3d_elapsed = if let Some(preview) = state.game_preview {
+        let start = Instant::now();
+        preview.present(fb, state.paused);
+        start.elapsed()
+    } else {
+        render_3d_viewport(fb, state, accent)
+    };
     let total_ui_ms = (ui_chrome_elapsed + vp_3d_elapsed).as_secs_f64() * 1000.0;
     fb.ui.last_ui_composite_ms = total_ui_ms;
 }
@@ -590,6 +597,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     let mut cy = py + 60;
     if has_interactive_panel(state.active_studio) {
         let mode_view = ModePanelView {
+            game_visible: state.game_preview.is_some(),
             active_studio: state.active_studio,
             interactive: state.interactive,
             is_imported_mesh: state.is_imported_mesh,
@@ -629,6 +637,31 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             ),
             copies_col,
         );
+        if let Some(preview) = state.game_preview {
+            let mint = rgb(108, 224, 192);
+            let text = rgb(198, 209, 230);
+            fb.draw_text(px + 22, cy + 22, 1, "Hero / Base color", text);
+            fb.draw_text(px + 22, cy + 38, 1, crate::session::SOURCE, text);
+            cy += 68;
+            fb.draw_text(px + 14, cy, 1, "GAME VIEW", accent);
+            cy += 14;
+            fb.fill_rounded_rect(px + 12, cy, pw - 24, 166, 6, rgb(26, 32, 44));
+            let x = px + 22;
+            fb.draw_text(x, cy + 12, 1, "Runner    CPU raster    640 x 360", mint);
+            fb.draw_text(x, cy + 31, 1, &format!("Time   {:.2} s", preview.elapsed_secs()), text);
+            if let Some(token) = preview.material() {
+                let pin = token.revision();
+                let info = format!("Document {}   Source {}   v{}", token.generation(), pin.id.0, pin.version);
+                fb.draw_text(x, cy + 50, 1, &info, text);
+                fb.draw_text(x, cy + 69, 1, &format!("SHA-256   {}", &pin.payload_sha256[..16]), text);
+            } else {
+                fb.draw_text(x, cy + 50, 1, "Material unavailable", rgb(255, 173, 100));
+            }
+            fb.draw_text(x, cy + 101, 1, "Paint directly on the canvas.", text);
+            fb.draw_text(x, cy + 120, 1, "Use 3D HERO for a close view.", text);
+            fb.draw_text(x, cy + 139, 1, "SPACE pauses the simulation.", text);
+            return;
+        }
         fb.draw_text(
             px + 22,
             cy + 22,
@@ -918,7 +951,9 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         lx + 14,
         ly + 14,
         1,
-        if state.showing_fem() {
+        if state.game_preview.is_some() {
+            "[1-9] Studio    [Space] Pause or resume    [Ctrl+Z/Y] Undo or redo    [P] Playtest scene    [Esc] Exit"
+        } else if state.showing_fem() {
             "[1-9] Studio   [Drag/Arrows] Orbit   [Wheel] Zoom   [R] Solve   [Esc] Exit"
         } else {
             "[1-9] Studio  [Drag/Arrows] Orbit  S:SCULPT  M:BIOME  L:SUN  N:ANIM  P:PIE  Ctrl+Z/Y:Undo  Ctrl+S/O:Lvl  [Esc] Exit"
