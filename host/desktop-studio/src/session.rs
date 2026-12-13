@@ -699,10 +699,19 @@ fn parse_finite_f32(raw: &str, name: &str) -> Result<f32, String> {
 /// Versioned CSV logger for Win32 input-to-present latency and stylus pressure (`Nodes 1.1`/`2.2`).
 pub struct LatencyCsvLogger {
     writer: BufWriter<File>,
+    trace: bool,
 }
 
 impl LatencyCsvLogger {
     pub fn create(path: &Path) -> Result<Self, String> {
+        Self::open(path, false)
+    }
+
+    pub fn create_trace(path: &Path) -> Result<Self, String> {
+        Self::open(path, true)
+    }
+
+    fn open(path: &Path, trace: bool) -> Result<Self, String> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -712,12 +721,30 @@ impl LatencyCsvLogger {
         let file = File::create(path)
             .map_err(|e| format!("failed to create latency log {}: {e}", path.display()))?;
         let mut writer = BufWriter::new(file);
-        writeln!(writer, "version,sample_idx,latency_ms,pen_pressure,pen_active")
+        writeln!(writer, "{}", if trace { PAINT_TRACE_HEADER } else { LATENCY_CSV_HEADER })
             .map_err(|e| format!("failed to write CSV header: {e}"))?;
         writer
             .flush()
             .map_err(|e| format!("failed to flush CSV header: {e}"))?;
-        Ok(Self { writer })
+        Ok(Self { writer, trace })
+    }
+
+    pub fn log_painted(&mut self, sample_idx: u64, dab: PaintedSample, present_us: u64) -> Result<(), String> {
+        if !self.trace {
+            return Err("paint samples require a v2 trace".into());
+        }
+        let ms = validate_dab(dab, present_us)?;
+        let p = dab.sample;
+        let source = match p.source {
+            PenTimeSource::Synthetic => "synthetic",
+            PenTimeSource::PointerQpc => "pointer_qpc",
+            PenTimeSource::DispatchQpc => "dispatch_qpc",
+        };
+        let phase = if p.phase == PenPhase::Down { "down" } else { "move" };
+        writeln!(self.writer, "2,{sample_idx},{ms},{},1,{source},{},{phase},{},{},{},{},{},{},{present_us}",
+            p.pressure, p.id, p.x, p.y, p.tilt_x, p.tilt_y, p.t0_us, dab.painted_us)
+            .and_then(|_| self.writer.flush())
+            .map_err(|e| format!("failed to write paint trace: {e}"))
     }
 
     pub fn log_sample(
@@ -727,21 +754,17 @@ impl LatencyCsvLogger {
         pen_pressure: f32,
         pen_active: bool,
     ) -> Result<(), String> {
-        let lat = if latency_ms.is_finite() {
-            latency_ms.max(0.0)
+        if !latency_ms.is_finite() || latency_ms < 0.0 || !(0.0..=1.0).contains(&pen_pressure) {
+            return Err("invalid latency or pressure".into());
+        }
+        if self.trace {
+            if pen_active || pen_pressure != 1.0 {
+                return Err("use log_painted for pen samples".into());
+            }
+            writeln!(self.writer, "2,{sample_idx},{latency_ms},1,0,frame_qpc,,,,,,,,,")
         } else {
-            0.0
-        };
-        let pres = if pen_pressure.is_finite() {
-            pen_pressure.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        writeln!(
-            self.writer,
-            "1,{sample_idx},{lat:.3},{pres:.3},{}",
-            u8::from(pen_active)
-        )
+            writeln!(self.writer, "1,{sample_idx},{latency_ms:.3},{pen_pressure:.3},{}", u8::from(pen_active))
+        }
         .map_err(|e| format!("failed to write latency CSV sample: {e}"))?;
         self.writer
             .flush()
@@ -932,6 +955,68 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
     Ok(verified_count)
 }
 
+use crate::pen_input::PaintedSample;
+use window_input::pen::{PenPhase, PenSample, PenTimeSource};
+
+pub const PAINT_TRACE_HEADER: &str = "version,sample_idx,latency_ms,pen_pressure,pen_active,source,pointer_id,phase,x,y,tilt_x,tilt_y,t0_us,painted_us,present_us";
+
+fn validate_dab(dab: PaintedSample, present_us: u64) -> Result<f32, String> {
+    if !dab.sample.valid() || !matches!(dab.sample.phase, PenPhase::Down | PenPhase::Move)
+        || dab.sample.t0_us > dab.painted_us || dab.painted_us > present_us
+    {
+        return Err("invalid paint sample or timestamp order".into());
+    }
+    Ok((present_us - dab.sample.t0_us) as f32 / 1000.0)
+}
+
+/// Decode one v2 row after header validation. Frame-only rows have no pen payload.
+pub fn decode_paint_row(row: &str) -> Result<Option<(PaintedSample, u64)>, String> {
+    let cols: Vec<_> = row.split(',').collect();
+    if cols.len() != 15 || cols[0] != "2" {
+        return Err("expected a v2 latency row".into());
+    }
+    let invalid = || "invalid paint trace field".to_string();
+    let _: u64 = cols[1].parse().map_err(|_| invalid())?;
+    let ms: f32 = cols[2].parse().map_err(|_| invalid())?;
+    let pressure: f32 = cols[3].parse().map_err(|_| invalid())?;
+    if !ms.is_finite() || ms < 0.0 {
+        return Err(invalid());
+    }
+    if cols[5] == "frame_qpc" && cols[4] == "0" && pressure == 1.0
+        && cols[6..].iter().all(|value| value.is_empty()) {
+        return Ok(None);
+    }
+    if cols[4] != "1" {
+        return Err(invalid());
+    }
+    let sample = PenSample {
+        source: match cols[5] {
+            "synthetic" => PenTimeSource::Synthetic,
+            "pointer_qpc" => PenTimeSource::PointerQpc,
+            "dispatch_qpc" => PenTimeSource::DispatchQpc,
+            _ => return Err(invalid()),
+        },
+        id: cols[6].parse().map_err(|_| invalid())?,
+        phase: match cols[7] {
+            "down" => PenPhase::Down,
+            "move" => PenPhase::Move,
+            _ => return Err(invalid()),
+        },
+        x: cols[8].parse().map_err(|_| invalid())?,
+        y: cols[9].parse().map_err(|_| invalid())?,
+        pressure,
+        tilt_x: cols[10].parse().map_err(|_| invalid())?,
+        tilt_y: cols[11].parse().map_err(|_| invalid())?,
+        t0_us: cols[12].parse().map_err(|_| invalid())?,
+    };
+    let dab = PaintedSample { sample, painted_us: cols[13].parse().map_err(|_| invalid())? };
+    let present_us = cols[14].parse().map_err(|_| invalid())?;
+    if ms != validate_dab(dab, present_us)? {
+        return Err("latency disagrees with the paint timestamps".into());
+    }
+    Ok(Some((dab, present_us)))
+}
+
 pub const LATENCY_CSV_HEADER: &str = "version,sample_idx,latency_ms,pen_pressure,pen_active";
 
 /// Summary statistics from a `--log-latency` CSV capture (`Nodes 1.1`/`2.2`).
@@ -939,6 +1024,7 @@ pub const LATENCY_CSV_HEADER: &str = "version,sample_idx,latency_ms,pen_pressure
 pub struct LatencyCsvReport {
     pub sample_count: usize,
     pub pen_active_count: usize,
+    pub sources: Vec<String>,
     pub min_pressure: f32,
     pub max_pressure: f32,
     pub p50_ms: f32,
@@ -951,14 +1037,15 @@ pub struct LatencyCsvReport {
 impl LatencyCsvReport {
     pub fn summary_line(&self) -> String {
         format!(
-            "latency_ok samples={} pen_active={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} budget_16ms={}",
+            "latency_ok samples={} pen_active={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} max_ms={:.3} budget_16ms={} sources={}",
             self.sample_count,
             self.pen_active_count,
             self.p50_ms,
             self.p95_ms,
             self.p99_ms,
             self.max_ms,
-            self.within_budget_16ms
+            self.within_budget_16ms,
+            self.sources.join("+")
         )
     }
 }
@@ -968,12 +1055,14 @@ pub fn analyze_latency_csv_text(text: &str) -> Result<LatencyCsvReport, String> 
     let Some(header) = lines.next() else {
         return Err("empty latency CSV".to_string());
     };
-    if header != LATENCY_CSV_HEADER {
+    let trace = header == PAINT_TRACE_HEADER;
+    if !trace && header != LATENCY_CSV_HEADER {
         return Err(format!(
             "invalid latency CSV header '{header}' (expected '{LATENCY_CSV_HEADER}')"
         ));
     }
 
+    let mut sources = std::collections::BTreeSet::new();
     let mut latencies: Vec<f32> = Vec::new();
     let mut pen_active_count = 0usize;
     let mut min_pressure = f32::INFINITY;
@@ -981,10 +1070,13 @@ pub fn analyze_latency_csv_text(text: &str) -> Result<LatencyCsvReport, String> 
 
     for (row_idx, line) in lines.enumerate() {
         let cols: Vec<&str> = line.split(',').collect();
-        if cols.len() != 5 {
+        if trace {
+            decode_paint_row(line)?;
+            sources.insert(cols[5].to_string());
+        } else if cols.len() != 5 {
             return Err(format!("malformed CSV row {}: '{line}'", row_idx + 1));
         }
-        if cols[0] != "1" {
+        if !trace && cols[0] != "1" {
             return Err(format!("unsupported latency CSV version '{}'", cols[0]));
         }
         let _: u64 = cols[1]
@@ -1034,6 +1126,7 @@ pub fn analyze_latency_csv_text(text: &str) -> Result<LatencyCsvReport, String> 
     Ok(LatencyCsvReport {
         sample_count: n,
         pen_active_count,
+        sources: if trace { sources.into_iter().collect() } else { vec!["legacy_unspecified".into()] },
         min_pressure,
         max_pressure,
         p50_ms,

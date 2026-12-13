@@ -9,6 +9,7 @@ pub mod game_preview;
 pub mod live_viewport;
 mod media_export;
 pub mod modes_ui;
+pub mod pen_input;
 pub mod sculpt;
 pub mod session;
 mod shell_context;
@@ -181,6 +182,7 @@ pub struct DesktopStudioApp {
     pub sun_angle_idx: usize,
     pub pen_pressure: f32,
     pub pen_active: bool,
+    pointer: pen_input::PointerState,
     pub last_input_latency_ms: f32,
     pub max_input_latency_ms: f32,
     pub input_latency_samples: u64,
@@ -340,6 +342,7 @@ impl DesktopStudioApp {
             sun_angle_idx: 0,
             pen_pressure: 1.0,
             pen_active: false,
+            pointer: pen_input::PointerState::default(),
             last_input_latency_ms: 0.0,
             max_input_latency_ms: 0.0,
             input_latency_samples: 0,
@@ -3255,8 +3258,9 @@ impl DesktopStudioApp {
     }
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
-    pub fn handle_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+    fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
         match ev {
+            HostEvent::Pen(_) | HostEvent::PointerCancel => unreachable!("routed by pen_input"),
             HostEvent::Close => return Ok(false),
             // The runner must not forward clicks to hidden sculpt and placement tools.
             HostEvent::ViewportPointerDown { x, y, .. }
@@ -3279,6 +3283,8 @@ impl DesktopStudioApp {
             } => {
                 self.drag_entity_undo_pushed = false;
                 if !right_button && self.click_mode_ui(x, y)? {
+                    self.pointer.painting = self.active_studio == StudioId::ImageTexture
+                        && modes_ui::IMG_CANVAS_RECT.contains(x, y);
                     return Ok(true);
                 }
                 if !self.showing_fem() && self.adaptive_enabled && point_in_viewport(x, y) {
@@ -3389,9 +3395,15 @@ impl DesktopStudioApp {
                 right_button,
                 shift,
             } => {
+                if self.pointer.painting && !modes_ui::IMG_CANVAS_RECT.contains(x, y) {
+                    return Ok(true);
+                }
                 if !right_button
                     && let Some(action) = hit_test_mode_ui(self.active_studio, x, y, true)
                 {
+                    if matches!(action, ModeUiAction::ImagePaintDrag { .. }) && !self.pointer.painting {
+                        return Ok(true);
+                    }
                     self.dispatch_ui_action(action)?;
                     return Ok(true);
                 }
@@ -4466,15 +4478,20 @@ pub fn run_interactive_with_cli(
     }
     let _ = app.run_active_preset()?;
     let mut latency_logger = latency_csv_path
-        .map(LatencyCsvLogger::create)
+        .map(LatencyCsvLogger::create_trace)
         .transpose()?;
     let mut audio_out = WinmmAudioOut::try_open(22_050, 2).ok();
     let mut last_audio_step: Option<usize> = None;
 
     while window.is_open() {
         window.set_text_capture(app.is_dev_text_editing());
+        let mut painted = Vec::new();
         for ev in window.pump() {
-            if !app.handle_event(ev)? {
+            let (keep_running, dab) = app.handle_timed_event(ev, window.clock())?;
+            if let Some(dab) = dab {
+                painted.push(dab);
+            }
+            if !keep_running {
                 if let Some(p) = session_path {
                     app.save_session_to_path(p)?;
                 }
@@ -4506,15 +4523,17 @@ pub fn run_interactive_with_cli(
             last_audio_step = None;
         }
         window.present(app.framebuffer())?;
+        let present_us = window.clock().now_us();
+        for dab in painted {
+            app.record_input_latency_ms((present_us - dab.sample.t0_us) as f32 / 1000.0);
+            if let Some(ref mut logger) = latency_logger {
+                logger.log_painted(app.input_latency_samples, dab, present_us)?;
+            }
+        }
         if let Some(ms) = window.take_last_present_latency_ms() {
             app.record_input_latency_ms(ms);
             if let Some(ref mut logger) = latency_logger {
-                let _ = logger.log_sample(
-                    app.input_latency_samples,
-                    ms,
-                    app.pen_pressure,
-                    app.pen_active,
-                );
+                logger.log_sample(app.input_latency_samples, ms, 1.0, false)?;
             }
         }
         std::thread::sleep(Duration::from_millis(16));

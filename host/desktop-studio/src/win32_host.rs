@@ -97,6 +97,8 @@ pub enum HostEvent {
     QuickSaveSession,
     QuickLoadSession,
     PackagePortableGame,
+    Pen(window_input::pen::PenSample),
+    PointerCancel,
     PenPressure {
         pressure: f32,
         tilt_x: i32,
@@ -181,6 +183,7 @@ impl Win32Window {
             },
         )?;
 
+        inner.enable_direct_pen();
         let force_gdi = std::env::var("BROADSWORD_FORCE_GDI")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -227,6 +230,10 @@ impl Win32Window {
             last_input_us: None,
             input_events: Vec::new(),
         })
+    }
+
+    pub fn clock(&self) -> &window_input::latency::QpcClock {
+        self.inner.clock()
     }
 
     fn mark_input(&mut self, t0_us: u64) {
@@ -432,6 +439,16 @@ impl Win32Window {
                         out.push(HostEvent::TextChar(ch));
                     }
                 }
+                DesktopEvent::Pen(sample) => {
+                    use window_input::pen::PenPhase;
+                    if matches!(sample.phase, PenPhase::Down | PenPhase::Move) {
+                        self.push_input_event(sample.t0_us, EventKind::Pen {
+                            x: sample.x, y: sample.y, pressure: sample.pressure,
+                            tilt_x: sample.tilt_x, tilt_y: sample.tilt_y, rotation: 0,
+                        });
+                    }
+                    out.push(HostEvent::Pen(sample));
+                }
                 DesktopEvent::PointerPen {
                     x,
                     y,
@@ -576,8 +593,9 @@ impl Win32Window {
                             right_button: false,
                             shift,
                         });
-                    } else if !lbutton {
+                    } else if !lbutton && self.left_dragging {
                         self.left_dragging = false;
+                        out.push(HostEvent::ViewportPointerUp);
                     }
                     if rbutton && self.right_dragging {
                         let (lx, ly) = self.last_mouse;
@@ -607,7 +625,13 @@ impl Win32Window {
                         self.middle_dragging = false;
                     }
                 }
-                DesktopEvent::KillFocus | DesktopEvent::KeyUp { .. } => {}
+                DesktopEvent::KillFocus | DesktopEvent::PointerCancel => {
+                    self.left_dragging = false;
+                    self.right_dragging = false;
+                    self.middle_dragging = false;
+                    out.push(HostEvent::PointerCancel);
+                }
+                DesktopEvent::KeyUp { .. } => {}
             }
         }
         if !self.is_open() && !out.iter().any(|e| matches!(e, HostEvent::Close)) {

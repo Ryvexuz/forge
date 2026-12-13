@@ -70,6 +70,16 @@ impl Default for QpcClock {
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn pointer_time_is_relative_to_the_window_origin() {
+    let clock = QpcClock { origin_ticks: 10_000, freq_hz: 10_000_000 };
+    assert_eq!(clock.pointer_us(11_500, 200), Some(150));
+    assert_eq!(clock.pointer_us(0, 200), None);
+    assert_eq!(clock.pointer_us(9_999, 200), None);
+    assert_eq!(clock.pointer_us(12_010, 200), None);
+}
+
 impl QpcClock {
     #[cfg(windows)]
     pub fn new() -> Self {
@@ -77,6 +87,15 @@ impl QpcClock {
             origin_ticks: qpc::qpc_now(),
             freq_hz: qpc::qpc_freq(),
         }
+    }
+
+    /// Convert POINTER_INFO::PerformanceCount into this window's QPC time base.
+    /// Missing, pre-window and future samples use the explicitly labelled dispatch fallback.
+    #[cfg(windows)]
+    pub fn pointer_us(&self, ticks: u64, dispatch_us: u64) -> Option<u64> {
+        let delta = ticks.checked_sub(self.origin_ticks as u64)?;
+        let us = u64::try_from(u128::from(delta) * 1_000_000 / self.freq_hz as u128).ok()?;
+        (ticks != 0 && us <= dispatch_us).then_some(us)
     }
 
     #[cfg(not(windows))]

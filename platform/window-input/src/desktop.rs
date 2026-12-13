@@ -53,6 +53,8 @@ pub enum DesktopEvent {
         t0_us: u64,
     },
     PointerUp,
+    Pen(crate::pen::PenSample),
+    PointerCancel,
     MouseButton {
         button: MouseButton,
         down: bool,
@@ -80,7 +82,7 @@ mod imp {
     use super::{DesktopEvent, DesktopPlacement, DesktopWindowOptions};
     use crate::events::MouseButton;
     use crate::latency::{Clock, QpcClock};
-    use crate::pen::{decode_pen_pressure, decode_pen_tilt};
+    use crate::pen::{PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_tilt, is_promoted_pen};
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::marker::PhantomData;
@@ -222,6 +224,8 @@ mod imp {
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetAsyncKeyState(vk: i32) -> i16;
         fn GetForegroundWindow() -> Hwnd;
+        fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
+        fn GetMessageExtraInfo() -> isize;
         fn GetPointerType(pointer_id: u32, pointer_type: *mut u32) -> i32;
         fn GetPointerPenInfo(pointer_id: u32, pen_info: *mut PointerPenInfo) -> i32;
     }
@@ -281,6 +285,11 @@ mod imp {
     const WM_POINTERUPDATE: u32 = 0x0245;
     const WM_POINTERDOWN: u32 = 0x0246;
     const WM_POINTERUP: u32 = 0x0247;
+    const WM_CANCELMODE: u32 = 0x001f;
+    const WM_CAPTURECHANGED: u32 = 0x0215;
+    const WM_POINTERCAPTURECHANGED: u32 = 0x024c;
+    const POINTER_FLAG_CANCELED: u32 = 0x8000;
+    const POINTER_FLAG_INCONTACT: u32 = 0x0004;
     const PT_PEN: u32 = 3;
     const PEN_MASK_PRESSURE: u32 = 0x0001;
     const PEN_MASK_TILT_X: u32 = 0x0004;
@@ -313,6 +322,7 @@ mod imp {
         close_requested: AtomicBool,
         clock: QpcClock,
         events: RefCell<Vec<DesktopEvent>>,
+        direct_pen: std::cell::Cell<bool>,
     }
 
     impl WindowState {
@@ -321,12 +331,59 @@ mod imp {
                 close_requested: AtomicBool::new(false),
                 clock: QpcClock::new(),
                 events: RefCell::new(Vec::new()),
+                direct_pen: std::cell::Cell::new(false),
             }
         }
 
         fn push(&self, ev: DesktopEvent) {
             self.events.borrow_mut().push(ev);
         }
+    }
+
+    fn contact(hwnd: Hwnd, clock: &QpcClock, msg: u32, sample: PenSample) -> Option<PenSample> {
+        let mut info = PointerPenInfo::default();
+        // SAFETY: info has the POINTER_PEN_INFO layout and is writable.
+        if unsafe { GetPointerPenInfo(sample.id, &mut info) } == 0 {
+            return None;
+        }
+        decode_contact(hwnd, clock, msg, sample, info)
+    }
+
+    fn decode_contact(
+        hwnd: Hwnd,
+        clock: &QpcClock,
+        msg: u32,
+        mut sample: PenSample,
+        info: PointerPenInfo,
+    ) -> Option<PenSample> {
+        let flags = info.pointer_info.pointer_flags;
+        if flags & POINTER_FLAG_CANCELED != 0 || flags & POINTER_FLAG_INCONTACT == 0 {
+            return None;
+        }
+        let mut point = info.pointer_info.pt_pixel;
+        // SAFETY: hwnd owns this message and point is writable.
+        if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
+            return None;
+        }
+        sample.phase = if msg == WM_POINTERDOWN { PenPhase::Down } else { PenPhase::Move };
+        sample.x = point.x;
+        sample.y = point.y;
+        sample.pressure = if info.pen_mask & PEN_MASK_PRESSURE != 0 {
+            decode_pen_pressure(info.pressure as i32).ok()?
+        } else {
+            1.0
+        };
+        if info.pen_mask & PEN_MASK_TILT_X != 0 {
+            sample.tilt_x = decode_pen_tilt(info.tilt_x).ok()?;
+        }
+        if info.pen_mask & PEN_MASK_TILT_Y != 0 {
+            sample.tilt_y = decode_pen_tilt(info.tilt_y).ok()?;
+        }
+        if let Some(us) = clock.pointer_us(info.pointer_info.performance_count, sample.t0_us) {
+            sample.t0_us = us;
+            sample.source = PenTimeSource::PointerQpc;
+        }
+        Some(sample)
     }
 
     fn decode_lparam_xy(lparam: isize) -> (i32, i32) {
@@ -381,6 +438,42 @@ mod imp {
                         state.push(DesktopEvent::Char(wparam as u8 as char));
                         return 0;
                     }
+                }
+                WM_CANCELMODE | WM_CAPTURECHANGED if state.direct_pen.get() => {
+                    state.push(DesktopEvent::PointerCancel);
+                }
+                WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED
+                    if state.direct_pen.get() =>
+                {
+                    let dispatch = state.clock.now_us();
+                    let id = (wparam & 0xffff) as u32;
+                    let mut ptype = 0;
+                    // SAFETY: id comes from WPARAM and ptype is writable.
+                    let known = unsafe { GetPointerType(id, &mut ptype) } != 0;
+                    if msg == WM_POINTERCAPTURECHANGED || !known || ptype == PT_PEN {
+                        let mut sample = PenSample {
+                            id, phase: PenPhase::Cancel, x: 0, y: 0, pressure: 0.0,
+                            tilt_x: 0, tilt_y: 0, t0_us: dispatch, source: PenTimeSource::DispatchQpc,
+                        };
+                        if known && ptype == PT_PEN {
+                            if msg == WM_POINTERUP {
+                                sample.phase = PenPhase::Up;
+                            } else if msg != WM_POINTERCAPTURECHANGED {
+                                sample = contact(hwnd, &state.clock, msg, sample).unwrap_or(sample);
+                            }
+                        }
+                        state.push(DesktopEvent::Pen(sample));
+                        if ptype == PT_PEN {
+                            return 0;
+                        }
+                    }
+                }
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+                    if state.direct_pen.get()
+                        // SAFETY: reads metadata for this thread's current message.
+                        && is_promoted_pen(unsafe { GetMessageExtraInfo() } as usize) =>
+                {
+                    return 0;
                 }
                 WM_POINTERDOWN | WM_POINTERUPDATE => {
                     let t0_us = state.clock.now_us();
@@ -635,6 +728,11 @@ mod imp {
             self.height
         }
 
+        /// Opt in to contact events instead of pen-promoted mouse messages.
+        pub fn enable_direct_pen(&self) {
+            self.state.direct_pen.set(true);
+        }
+
         pub fn clock(&self) -> &QpcClock {
             &self.state.clock
         }
@@ -748,7 +846,40 @@ mod imp {
 
     #[cfg(all(test, target_pointer_width = "64"))]
     mod tests {
-        use super::{PointerInfo, PointerPenInfo};
+        use super::*;
+
+        #[test]
+        fn pen_screen_coordinates_and_contact_flags_are_decoded_on_the_receiving_window() {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
+            }
+            let window = DesktopWindow::open(
+                "Pen input test", 320, 280, DesktopPlacement::OffScreen, DesktopWindowOptions::default(),
+            ).unwrap();
+            let sample = PenSample {
+                id: 7, phase: PenPhase::Cancel, x: 0, y: 0, pressure: 0.0,
+                tilt_x: 0, tilt_y: 0, t0_us: 320, source: PenTimeSource::DispatchQpc,
+            };
+            let decode = |flags| {
+                let mut point = Point { x: 33, y: 145 };
+                // SAFETY: the test owns this offscreen window and the writable point.
+                assert_ne!(unsafe { ClientToScreen(window.hwnd(), &mut point) }, 0);
+                assert_ne!((point.x, point.y), (33, 145));
+                let info = PointerPenInfo {
+                    pointer_info: PointerInfo { pt_pixel: point, pointer_flags: flags, ..Default::default() },
+                    pen_mask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                    pressure: 16, tilt_x: -45, tilt_y: 60, ..Default::default()
+                };
+                decode_contact(window.hwnd(), window.clock(), WM_POINTERDOWN, sample, info)
+            };
+            let contact = decode(POINTER_FLAG_INCONTACT).unwrap();
+            assert_eq!((contact.x, contact.y, contact.phase), (33, 145, PenPhase::Down));
+            assert_eq!((contact.pressure, contact.tilt_x, contact.tilt_y), (0.015625, -45, 60));
+            assert_eq!((contact.t0_us, contact.source), (320, PenTimeSource::DispatchQpc));
+            assert_eq!(decode(0), None, "hover cannot paint");
+            assert_eq!(decode(POINTER_FLAG_INCONTACT | POINTER_FLAG_CANCELED), None);
+        }
 
         #[test]
         fn pointer_pen_info_matches_win64_abi_size() {
@@ -791,6 +922,8 @@ mod imp {
         pub fn height(&self) -> usize {
             0
         }
+
+        pub fn enable_direct_pen(&self) {}
 
         pub fn clock(&self) -> &QpcClock {
             unreachable!("DesktopWindow unsupported on non-Windows")

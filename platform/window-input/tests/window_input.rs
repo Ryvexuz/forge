@@ -9,6 +9,16 @@ use window_input::win32::WindowError;
 use window_input::win32::WindowHost;
 
 #[test]
+fn promoted_pen_is_distinct_from_mouse_and_touch() {
+    use window_input::pen::is_promoted_pen;
+    assert!(is_promoted_pen(0xff51_5700));
+    assert!(is_promoted_pen(0xff51_577f));
+    assert!(!is_promoted_pen(0xff51_5781));
+    assert!(!is_promoted_pen(0));
+    assert!(!is_promoted_pen(0xff51_5601));
+}
+
+#[test]
 fn latency_log_round_trip() {
     let events = vec![
         InputEvent {

@@ -47,3 +47,47 @@ pub fn decode_pen_rotation(raw: i32) -> Result<u16, PenError> {
     }
     Ok(raw as u16)
 }
+
+/// A single contact in client coordinates. Hover never starts a stroke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// The timestamp origin is always the receiving window's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PenTimeSource {
+    Synthetic,
+    PointerQpc,
+    DispatchQpc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PenSample {
+    pub id: u32,
+    pub phase: PenPhase,
+    pub x: i32,
+    pub y: i32,
+    pub pressure: f32,
+    pub tilt_x: i16,
+    pub tilt_y: i16,
+    pub t0_us: u64,
+    pub source: PenTimeSource,
+}
+
+impl PenSample {
+    pub fn valid(&self) -> bool {
+        (0.0..=1.0).contains(&self.pressure)
+            && (-90..=90).contains(&self.tilt_x)
+            && (-90..=90).contains(&self.tilt_y)
+    }
+}
+
+/// Windows tags pen-promoted mouse messages with MI_WP_SIGNATURE, with bit 7 clear.
+/// Touch promotion carries the same signature with bit 7 set.
+pub fn is_promoted_pen(extra_info: usize) -> bool {
+    extra_info & 0xffff_ff80 == 0xff51_5700
+}

@@ -55,6 +55,9 @@ impl DesktopStudioApp {
 
     pub(crate) fn sync_active_studio_from_workspace_mode(&mut self) {
         let mode = self.workspace.active_mode;
+        if self.provider_mode(self.active_studio) != mode {
+            self.cancel_contact();
+        }
         let studio = match mode {
             StudioMode::Engine => {
                 let preview = self

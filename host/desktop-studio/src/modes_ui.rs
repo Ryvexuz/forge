@@ -304,8 +304,9 @@ pub fn hit_test_mode_ui(
         }
         StudioId::ImageTexture => {
             if IMG_CANVAS_RECT.contains(x, y) {
-                let u = ((x - IMG_CANVAS_RECT.x) as f32 + 0.5) / IMG_CANVAS_RECT.w as f32;
-                let v = ((y - IMG_CANVAS_RECT.y) as f32 + 0.5) / IMG_CANVAS_RECT.h as f32;
+                // blit_rgba_2x displays each texel in a 2×2 square. Dabs use UV × (size − 1).
+                let u = ((x - IMG_CANVAS_RECT.x) / 2) as f32 / (IMG_CANVAS_RECT.w / 2 - 1) as f32;
+                let v = ((y - IMG_CANVAS_RECT.y) / 2) as f32 / (IMG_CANVAS_RECT.h / 2 - 1) as f32;
                 if is_drag {
                     Some(ModeUiAction::ImagePaintDrag {
                         u: u.clamp(0.0, 1.0),
