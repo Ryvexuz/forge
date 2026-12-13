@@ -857,6 +857,15 @@ impl GpuContext {
             features,
             limits,
         };
+        // Report the device actually opened, which can differ from the request.
+        if std::env::var_os("FORGE_REPORT_ADAPTER").is_some() {
+            eprintln!(
+                "FORGE_ADAPTER\t{}\t{}\t{}",
+                ctx.backend,
+                ctx.adapter_info.is_software_fallback,
+                ctx.adapter_info.name.replace(['\t', '\r', '\n'], " ")
+            );
+        }
         Ok((ctx, surface))
     }
 
