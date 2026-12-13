@@ -808,6 +808,25 @@ struct DevDraft {
 }
 
 impl DevWorkspaceState {
+    pub(crate) fn has_debug_draft(&self, path: &Path) -> bool {
+        let same = |p: &PathBuf| p.canonicalize().is_ok_and(|current| current == path);
+        self.drafts.keys().any(same)
+            || self.loaded.as_ref().is_some_and(|(p, original)| {
+                same(p) && (self.dirty || self.edit_text().as_ref() != Some(original))
+            })
+    }
+
+    // A standalone view has no save target, Cargo package or writable buffer.
+    pub(crate) fn debug_preview(path: &Path, body: &str) -> Self {
+        let mut view = Self {
+            files: vec![path.display().to_string()],
+            edit_lines: body.lines().map(str::to_owned).collect(),
+            ..Self::default()
+        };
+        view.refresh_preview();
+        view
+    }
+
     pub fn can_edit(&self) -> bool {
         self.loaded.is_some()
     }

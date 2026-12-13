@@ -5,6 +5,7 @@ pub mod capability_pipeline;
 pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
+pub mod debug_panel;
 pub mod game_preview;
 pub mod live_viewport;
 mod material_graph;
@@ -143,6 +144,7 @@ pub struct PlaytestState {
 }
 
 pub struct DesktopStudioApp {
+    debug: Option<Box<debug_panel::DebugPanel>>,
     pub workspace: StudioWorkspace,
     pub active_studio: StudioId,
     pub presets: Vec<StudioPreset>,
@@ -307,6 +309,7 @@ impl DesktopStudioApp {
         };
 
         let mut app = Self {
+            debug: None,
             workspace: StudioWorkspace::new(initial_mode),
             active_studio: initial,
             presets,
@@ -2594,6 +2597,10 @@ impl DesktopStudioApp {
     }
 
     pub fn click_mode_ui(&mut self, x: i32, y: i32) -> Result<bool, String> {
+        if self.active_studio == StudioId::DevSelfHost && self.debug.is_some() {
+            self.click_debug_panel(x, y);
+            return Ok(true);
+        }
         let action = if self.showing_motor() {
             motor_panel::hit(x, y).map(ModeUiAction::Motor)
         } else {
@@ -3371,6 +3378,11 @@ impl DesktopStudioApp {
         match ev {
             HostEvent::Pen(_) | HostEvent::PointerCancel => unreachable!("routed by pen_input"),
             HostEvent::Close => return Ok(false),
+            HostEvent::ViewportPointerDrag { .. }
+            | HostEvent::ViewportPointerDown { right_button: true, .. }
+            | HostEvent::DevSaveFile
+            | HostEvent::DevJumpError
+                if self.active_studio == StudioId::DevSelfHost && self.debug.is_some() => return Ok(true),
             HostEvent::PackagePortableGame if self.model_visible => {
                 self.mode_status = "Hide model before packaging the level".into();
             }
@@ -3803,6 +3815,7 @@ impl DesktopStudioApp {
     }
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
+        self.poll_debug_panel();
         match self.workspace.interactive.paint.sync_dcc_preview(&mut self.workspace.context.doc.db) {
             Err(error) => self.mode_status = format!("DCC preview stale: {error}"),
             Ok(_) if self.hero_mesh_active
@@ -3945,6 +3958,10 @@ impl DesktopStudioApp {
         }
 
         self.compose_current_frame(&camera_view);
+        // Keep debugger locals out of the offline export compositor.
+        if self.active_studio == StudioId::DevSelfHost && let Some(panel) = &self.debug {
+            panel.render(&mut self.framebuffer, &self.workspace.interactive.dev);
+        }
         Ok(self.framebuffer.fnv1a_hash())
     }
 
@@ -4586,6 +4603,23 @@ pub fn run_interactive_with_cli(
     latency_csv_path: Option<&Path>,
     start_playtest: bool,
 ) -> Result<(), String> {
+    run_window(level_path, obj_path, glb_path, session_path, latency_csv_path, start_playtest, None)
+}
+
+/// Opens the selected files for review. Execution requires an explicit panel click.
+pub fn run_rust_debug(program: &Path, source: &Path) -> Result<(), String> {
+    run_window(None, None, None, None, None, false, Some((program, source)))
+}
+
+fn run_window(
+    level_path: Option<&Path>,
+    obj_path: Option<&Path>,
+    glb_path: Option<&Path>,
+    session_path: Option<&Path>,
+    latency_csv_path: Option<&Path>,
+    start_playtest: bool,
+    debug: Option<(&Path, &Path)>,
+) -> Result<(), String> {
     let mut window = Win32Window::open(
         "Broadsword Studio",
         VIEWPORT_WIDTH,
@@ -4610,7 +4644,11 @@ pub fn run_interactive_with_cli(
     if start_playtest {
         let _ = app.toggle_playtest();
     }
-    let _ = app.run_active_preset()?;
+    if let Some((program, source)) = debug {
+        app.prepare_rust_debug(program, source)?;
+    } else {
+        let _ = app.run_active_preset()?;
+    }
     let mut latency_logger = latency_csv_path
         .map(LatencyCsvLogger::create_trace)
         .transpose()?;

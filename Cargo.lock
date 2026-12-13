@@ -525,6 +525,7 @@ dependencies = [
  "crash-sim",
  "crash-sim-core",
  "crash-sim-io",
+ "debugger-profiler",
  "eda-pcb",
  "editor-shell",
  "fem",

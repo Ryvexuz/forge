@@ -60,6 +60,7 @@ crash-sim = { path = "../../domains/physics/crash-sim" }
 game-runtime = { path = "../../domains/game/game-runtime" }
 crash-race = { path = "../../domains/game/crash-race" }
 code-editor = { path = "../../domains/dev/code-editor" }
+debugger-profiler = { path = "../../domains/dev/debugger-profiler" }
 semantic-index = { path = "../../domains/dev/semantic-index" }
 fem = { path = "../../domains/sim/fem" }
 block-sim = { path = "../../domains/sim/block-sim" }
