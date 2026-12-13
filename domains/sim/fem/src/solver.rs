@@ -63,6 +63,38 @@ impl CsrBuilder {
         }
     }
 
+    /// Solve and recover K u - f on the constrained DOFs, in boundary-condition order.
+    /// Only those original rows are needed after symmetric elimination.
+    pub fn solve_with_reactions(
+        mut self,
+        mut rhs: Vec<f64>,
+        bcs: &[(usize, f64)],
+    ) -> Result<(Vec<f64>, Vec<f64>), SolverError> {
+        if rhs.len() != self.n {
+            return Err(SolverError::DimensionMismatch);
+        }
+        let mut constrained = Vec::with_capacity(bcs.len());
+        let mut seen = vec![false; self.n];
+        for &(dof, _) in bcs {
+            if dof >= self.n || seen[dof] || !rhs[dof].is_finite() {
+                return Err(SolverError::InvalidInput("invalid or repeated constrained DOF"));
+            }
+            seen[dof] = true;
+            constrained.push((self.rows[dof].clone(), rhs[dof]));
+        }
+        self.apply_dirichlet(&mut rhs, bcs)?;
+        let u = self.finish().solve_direct(&rhs)?;
+        let mut reactions = Vec::with_capacity(bcs.len());
+        for (row, load) in constrained {
+            let force = row.iter().map(|(&j, &k)| k * u[j]).sum::<f64>() - load;
+            if !force.is_finite() {
+                return Err(SolverError::InvalidInput("non-finite reaction"));
+            }
+            reactions.push(force);
+        }
+        Ok((u, reactions))
+    }
+
     /// Eliminates fixed Dirichlet DOFs symmetrically (`K[d,:] = 0, K[:,d] = 0, K[d,d] = 1`, `rhs` updated).
     pub fn apply_dirichlet(&mut self, rhs: &mut [f64], bcs: &[(usize, f64)]) -> Result<(), SolverError> {
         if rhs.len() != self.n {

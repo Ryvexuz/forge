@@ -18,6 +18,12 @@ pub struct Tet10Solution {
     pub displacements: Vec<f64>,
     /// Largest element-side stress, without nodal averaging.
     pub max_von_mises_pa: f64,
+    /// Volume root mean square of the element stress field.
+    pub rms_von_mises_pa: f64,
+    /// Maximum incident element stress at each original mesh vertex.
+    pub vertex_peaks_pa: Vec<f64>,
+    /// Restrained forces in the same order as the prescribed DOFs.
+    pub reactions_n: Vec<f64>,
 }
 
 impl Tet10Mesh {
@@ -187,36 +193,49 @@ impl Tet10Mesh {
             let dofs = std::array::from_fn::<_, 30, _>(|i| 3 * ids[i / 3] + i % 3);
             builder.add_local_matrix(&dofs, &stiffness);
         }
-        builder.apply_dirichlet(&mut rhs, bcs)?;
-        let u = builder.finish().solve_direct(&rhs)?;
+        let (u, reactions_n) = builder.solve_with_reactions(rhs, bcs)?;
         if u.iter().any(|x| !x.is_finite()) {
             return Err(SolverError::InvalidInput("non-finite displacement"));
         }
         // Stress is affine inside a straight-sided P2 element. The convex
         // von Mises norm therefore attains a maximum at a vertex.
-        let mut peak = 0.0_f64;
+        let mut vertex_peaks_pa = vec![0.0_f64; self.nodes.len() - self.midpoints.len()];
+        let mut integrated_sq = 0.0;
+        let mut total_volume = 0.0;
         for ids in &self.elements {
-            for g in self.vertex_gradients(ids).1 {
+            let (volume, gradients) = self.vertex_gradients(ids);
+            let mut sum = [Vec3::ZERO; 3];
+            let mut sq = 0.0;
+            for (v, g) in gradients.into_iter().enumerate() {
                 let mut du = [Vec3::ZERO; 3];
                 for (&id, gradient) in ids.iter().zip(g) {
                     for i in 0..3 {
                         du[i] += gradient * u[3 * id + i];
                     }
                 }
-                let [x, y, z] = du;
-                // The hydrostatic term cancels out of the deviatoric stress.
-                let normal = (x.x - y.y).powi(2) + (y.y - z.z).powi(2) + (z.z - x.x).powi(2);
-                let shear = (x.y + y.x).powi(2) + (y.z + z.y).powi(2) + (z.x + x.z).powi(2);
-                let vm = mu * (2. * normal + 3. * shear).sqrt();
-                if !vm.is_finite() {
-                    return Err(SolverError::InvalidInput("non-finite stress"));
+                for i in 0..3 {
+                    sum[i] += du[i];
                 }
-                peak = peak.max(vm);
+                let vm_sq = von_mises_sq(du, mu);
+                sq += vm_sq;
+                let peak = &mut vertex_peaks_pa[ids[v]];
+                *peak = peak.max(vm_sq.sqrt());
             }
+            // The squared deviatoric norm is quadratic. Integrate with the
+            // same barycentric second moments as K, before any nodal recovery.
+            integrated_sq += volume * (sq + von_mises_sq(sum, mu)) / 20.0;
+            total_volume += volume;
+        }
+        let rms_von_mises_pa = (integrated_sq / total_volume).sqrt();
+        if !rms_von_mises_pa.is_finite() || !total_volume.is_finite() {
+            return Err(SolverError::InvalidInput("non-finite stress or volume"));
         }
         Ok(Tet10Solution {
             displacements: u,
-            max_von_mises_pa: peak,
+            max_von_mises_pa: vertex_peaks_pa.iter().copied().fold(0.0, f64::max),
+            rms_von_mises_pa,
+            vertex_peaks_pa,
+            reactions_n,
         })
     }
 
@@ -243,4 +262,11 @@ impl Tet10Mesh {
         }
         (det / 6., grad)
     }
+}
+
+// The hydrostatic term cancels out of the deviatoric stress.
+fn von_mises_sq([x, y, z]: [Vec3; 3], mu: f64) -> f64 {
+    let normal = (x.x - y.y).powi(2) + (y.y - z.z).powi(2) + (z.z - x.x).powi(2);
+    let shear = (x.y + y.x).powi(2) + (y.z + z.y).powi(2) + (z.x + x.z).powi(2);
+    mu * mu * (2. * normal + 3. * shear)
 }

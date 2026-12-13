@@ -42,6 +42,19 @@ fn quadratic_bending_reproduces_the_full_three_dimensional_field() {
         let r = mesh.solve(e, nu, &bcs, &loads, &cfg).unwrap();
         let peak = e * kappa.abs() * h / 2.;
         assert!((r.max_von_mises_pa / peak - 1.).abs() < 1e-7);
+        // A linear through-thickness stress has RMS equal to peak / sqrt(3).
+        assert!((r.rms_von_mises_pa * 3.0_f64.sqrt() / peak - 1.).abs() < 1e-7);
+        let fixed_moment = bcs
+            .iter()
+            .zip(&r.reactions_n)
+            .filter(|((d, _), _)| d % 3 == 0)
+            .map(|(&(d, _), &f)| -(mesh.nodes()[d / 3].y - h / 2.) * f)
+            .sum::<f64>();
+        assert!((fixed_moment / moment + 1.).abs() < 1e-7);
+        for (i, stress) in r.vertex_peaks_pa.iter().enumerate() {
+            let expected = e * kappa.abs() * (mesh.nodes()[i].y - h / 2.).abs();
+            assert!((stress - expected).abs() < peak * 1e-7);
+        }
         for (i, &p) in mesh.nodes().iter().enumerate() {
             for (j, want) in exact(p).into_iter().enumerate() {
                 let got = r.displacements[3 * i + j];
@@ -79,6 +92,7 @@ fn constant_shear_has_the_expected_stress_and_displacement() {
     );
     let r = mesh.solve(e, nu, &fixed, &f, &cfg).unwrap();
     assert!((r.max_von_mises_pa / tau - 3.0_f64.sqrt()).abs() < 1e-9);
+    assert!((r.rms_von_mises_pa / tau - 3.0_f64.sqrt()).abs() < 1e-9);
     for (i, p) in mesh.nodes().iter().enumerate() {
         assert!((r.displacements[3 * i + 1] - gamma * p.x).abs() < 1e-12);
         assert!(r.displacements[3 * i].abs() < 1e-12);
@@ -149,4 +163,25 @@ fn malformed_tets_and_over_budget_enrichment_are_rejected() {
         mesh.solve(1e9, 0.3, &[], &[], &cfg),
         Err(SolverError::DofLimitExceeded)
     ));
+}
+
+#[test]
+fn reactions_include_loads_applied_directly_to_fixed_dofs() {
+    let cfg = config();
+    let solid =
+        Tet10Mesh::from_linear(&TetMesh::structured_box(1., 1., 1., 1, 1, 1), &cfg).unwrap();
+    let mut fixed = Vec::new();
+    for (id, v) in solid.nodes().iter().enumerate() {
+        if v.x == 0. {
+            fixed.extend((0..3).map(|j| (3 * id + j, 0.)));
+        }
+    }
+    let r = solid
+        .solve(200e9, 0.3, &fixed, &[(0, Vec3::Y * (-42.))], &cfg)
+        .unwrap();
+    assert_eq!(r.reactions_n[1], 42.);
+    assert_eq!(r.reactions_n.iter().map(|f| f.abs()).sum::<f64>(), 42.);
+    assert_eq!(r.rms_von_mises_pa, 0.);
+    fixed.push(fixed[0]);
+    assert!(solid.solve(200e9, 0.3, &fixed, &[], &cfg).is_err());
 }
