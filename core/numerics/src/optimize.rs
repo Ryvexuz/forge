@@ -1,54 +1,74 @@
 //! Root-finding and nonlinear optimization: Brent's 1D root finder, Newton-Raphson, Levenberg-Marquardt.
 
-use crate::dense::{DMatrix, DVector};
 use crate::NumericsError;
+use crate::dense::{DMatrix, DVector};
 
-/// 1D Brent's root-finding method on `[a, b]` where `f(a)` and `f(b)` have opposite signs.
-pub fn brent_root<F>(mut f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize) -> Result<f64, NumericsError>
+/// Brent's method for a continuous function with a sign-changing bracket.
+/// `tol` bounds the bracket width in x, with an allowance for roundoff.
+/// Endpoint checks do not consume the budget of `max_iter` trial points.
+pub fn brent_root<F>(
+    mut f: F,
+    mut a: f64,
+    mut b: f64,
+    tol: f64,
+    max_iter: usize,
+) -> Result<f64, NumericsError>
 where
     F: FnMut(f64) -> f64,
 {
     if !a.is_finite() || !b.is_finite() || !tol.is_finite() || tol <= 0.0 {
-        return Err(NumericsError::InvalidInput("brent_root requires finite bounds and tol > 0"));
+        return Err(NumericsError::InvalidInput(
+            "brent_root requires finite bounds and tol > 0",
+        ));
     }
     let mut fa = f(a);
     let mut fb = f(b);
     if !fa.is_finite() || !fb.is_finite() {
-        return Err(NumericsError::InvalidInput("brent_root endpoint evaluation is non-finite"));
+        return Err(NumericsError::InvalidInput(
+            "brent_root endpoint evaluation is non-finite",
+        ));
     }
-    if fa * fb > 0.0 {
-        return Err(NumericsError::InvalidInput("root bracket endpoints must have opposite signs"));
+    if fa == 0.0 {
+        return Ok(a);
     }
-    if fa.abs() < fb.abs() {
-        core::mem::swap(&mut a, &mut b);
-        core::mem::swap(&mut fa, &mut fb);
+    if fb == 0.0 {
+        return Ok(b);
+    }
+    // A product of two tiny same-sign values can underflow to zero.
+    if fa.is_sign_positive() == fb.is_sign_positive() {
+        return Err(NumericsError::InvalidInput(
+            "root bracket endpoints must have opposite signs",
+        ));
     }
     let mut c = a;
     let mut fc = fa;
     let mut d = b - a;
     let mut e = d;
 
-    for _ in 0..max_iter {
-        if fb == 0.0 || (b - a).abs() <= tol {
+    for iteration in 0..=max_iter {
+        // b and c bracket the root. a is the previous estimate and can be
+        // arbitrarily close to b even when the bracket is still wide.
+        if fb == 0.0 {
             return Ok(b);
         }
-        if fa.abs() < fb.abs() {
-            a = b;
-            b = c;
-            c = a;
-            fa = fb;
-            fb = fc;
-            fc = fa;
+        if fc.abs() < fb.abs() {
+            (a, b, c) = (b, c, b);
+            (fa, fb, fc) = (fb, fc, fb);
+        }
+        let width = (c - b).abs();
+        if width.is_finite() && width <= tol + 4.0 * f64::EPSILON * b.abs() {
+            return Ok(b);
+        }
+        if iteration == max_iter {
+            break;
         }
         let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * tol;
-        let xm = 0.5 * (c - b);
-        if xm.abs() <= tol1 || fb == 0.0 {
-            return Ok(b);
-        }
+        let midpoint = b.midpoint(c);
+        let xm = midpoint - b;
 
         if e.abs() >= tol1 && fa.abs() > fb.abs() {
             let s = fb / fa;
-            let (p, q) = if (a - c).abs() < f64::EPSILON {
+            let (p, q) = if a == c {
                 (2.0 * xm * s, 1.0 - s)
             } else {
                 let q1 = fa / fc;
@@ -73,12 +93,20 @@ where
         }
         a = b;
         fa = fb;
-        b += if d.abs() > tol1 { d } else { tol1.copysign(xm) };
+        let trial = b + if d.abs() > tol1 { d } else { tol1.copysign(xm) };
+        // Roundoff or overflow in interpolation must never escape the bracket.
+        b = if trial > a.min(c) && trial < a.max(c) {
+            trial
+        } else {
+            midpoint
+        };
         fb = f(b);
         if !fb.is_finite() {
-            return Err(NumericsError::InvalidInput("brent_root function returned non-finite value"));
+            return Err(NumericsError::InvalidInput(
+                "brent_root function returned non-finite value",
+            ));
         }
-        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+        if fb.is_sign_positive() == fc.is_sign_positive() {
             c = a;
             fc = fa;
             e = b - a;
@@ -91,6 +119,8 @@ where
 }
 
 /// Multi-dimensional Newton-Raphson solver for `F(x) = 0` using finite-difference Jacobian.
+/// Success requires an evaluated residual with Euclidean norm at most `tol`.
+/// `max_iter` counts updates, including the last update whose residual is checked.
 pub fn newton_raphson<F>(
     mut f: F,
     x0: &[f64],
@@ -101,11 +131,13 @@ where
     F: FnMut(&[f64]) -> Vec<f64>,
 {
     if !tol.is_finite() || tol <= 0.0 || x0.iter().any(|v| !v.is_finite()) {
-        return Err(NumericsError::InvalidInput("newton_raphson requires finite x0 and tol > 0"));
+        return Err(NumericsError::InvalidInput(
+            "newton_raphson requires finite x0 and tol > 0",
+        ));
     }
     let n = x0.len();
     let mut x = x0.to_vec();
-    for _ in 0..max_iter {
+    for iteration in 0..=max_iter {
         let fx = f(&x);
         if fx.len() != n {
             return Err(NumericsError::DimensionMismatch {
@@ -114,32 +146,53 @@ where
             });
         }
         if fx.iter().any(|v| !v.is_finite()) {
-            return Err(NumericsError::InvalidInput("newton_raphson function returned non-finite values"));
+            return Err(NumericsError::InvalidInput(
+                "newton_raphson function returned non-finite values",
+            ));
         }
-        let norm: f64 = fx.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let norm = fx.iter().copied().fold(0.0_f64, f64::hypot);
         if norm <= tol {
             return Ok(x);
+        }
+        if iteration == max_iter {
+            break;
         }
         let mut jac = DMatrix::zeros(n, n);
         for j in 0..n {
             let eps = 1e-7 * x[j].abs().max(1.0);
             let mut xp = x.clone();
             xp[j] += eps;
+            if !xp[j].is_finite() {
+                xp[j] = x[j] - eps;
+            }
+            let delta = xp[j] - x[j];
             let fp = f(&xp);
             if fp.len() != n || fp.iter().any(|v| !v.is_finite()) {
-                return Err(NumericsError::InvalidInput("newton_raphson perturbed function returned non-finite values"));
+                return Err(NumericsError::InvalidInput(
+                    "newton_raphson perturbed function returned non-finite values",
+                ));
             }
             for i in 0..n {
-                jac[(i, j)] = (fp[i] - fx[i]) / eps;
+                jac[(i, j)] = (fp[i] - fx[i]) / delta;
             }
         }
         let rhs = DVector::from_vec(fx.iter().map(|v| -v).collect());
         let step = jac.solve_lu(&rhs)?;
-        for i in 0..n {
-            x[i] += step.data[i];
+        let mut moved = false;
+        for (xi, dx) in x.iter_mut().zip(step.data) {
+            let next = *xi + dx;
+            if !next.is_finite() {
+                return Err(NumericsError::InvalidInput(
+                    "newton_raphson update is non-finite",
+                ));
+            }
+            moved |= next != *xi;
+            *xi = next;
         }
-        if step.norm_l2() <= tol {
-            return Ok(x);
+        if !moved {
+            return Err(NumericsError::DidNotConverge {
+                iterations: iteration + 1,
+            });
         }
     }
     Err(NumericsError::DidNotConverge {
