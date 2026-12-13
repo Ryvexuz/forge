@@ -15,6 +15,8 @@ pub enum RenameError {
     },
 }
 
+/// Legacy name and scope heuristic. Use [`crate::RustLibrary::plan_rename`]
+/// for compiler-checked Rust function edits.
 pub fn safe_rename(
     files: &[(&str, &str, Lang)],
     target_name: &str,

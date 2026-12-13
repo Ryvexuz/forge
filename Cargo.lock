@@ -2525,6 +2525,7 @@ dependencies = [
 name = "semantic-index"
 version = "0.1.0"
 dependencies = [
+ "code-editor",
  "tree-sitter",
  "tree-sitter-json",
  "tree-sitter-python",

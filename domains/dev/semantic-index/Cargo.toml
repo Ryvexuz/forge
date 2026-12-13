@@ -7,6 +7,7 @@ publish = false
 description = "Multi-file Rust & LL lexical/syntactic symbol index, atomic project-wide safe rename with collision rejection, and call-graph dead-code detector (Node 3.26)."
 
 [dependencies]
+code-editor = { path = "../code-editor" }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-python = { workspace = true }

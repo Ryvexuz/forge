@@ -251,7 +251,8 @@ impl SemanticIndex {
         self.references.iter().filter(|r| r.name == name).collect()
     }
 
-    /// Computes unreachable non-entry functions via BFS over the call graph.
+    /// Legacy name-based call-graph estimate. For Rust diagnostics by definition
+    /// span use [`crate::RustLibrary::dead_functions`].
     pub fn dead_functions(&self) -> Vec<&SymbolDef> {
         let mut reachable: BTreeSet<String> = BTreeSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
