@@ -17,7 +17,7 @@ fn print_eval(ev: &StructuralEval) {
         "=== {} ===\n  mass={:.1} kg, CG_y={:.3} m, CG_behind_fa={:.3} m, derived_fw_clr={:?} m\n  \
          KE0={:.1} J, KE_end={:.1} J, rebound={:.2} m/s\n  \
          crush_static={:.4} m (ref={:?}), crush_dyn_max={:.4} m\n  \
-         dv={:.2} m/s (ref={:?}), peak={:.1} m/s2 @ {:.4} s (ref={:?}), dur20g={:.4} s (ref={:?}), olc={:.1} (ref={:?})\n  \
+         dv={:.2} m/s (ref={:?}), peak={:.1} m/s2 @ {:.4} s (ref={:?}), dur20mps2={:.4} s (ref={:?}), olc={:.1} (ref={:?})\n  \
          plastic_loss={:.1} J, damp_loss={:.1} J, num_defect={:.3} J ({:.4}% KE0), fw_force_max={:.1} N, ground_hits={}, fractured={}\n  \
          cora={:?}",
         ev.label,
