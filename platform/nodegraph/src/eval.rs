@@ -811,6 +811,7 @@ impl Evaluator {
     ) -> Result<(), EvalError> {
         let id = self.soa.node_ids[u];
         // Drop old cached output before any fallible step so failures leave node uncached.
+        self.soa.clean[u] = false;
         let old_outputs = self.soa.outputs[u].take();
         if old_outputs.is_some() {
             self.soa.cached_len = self.soa.cached_len.saturating_sub(1);

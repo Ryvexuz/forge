@@ -469,6 +469,25 @@ fn force_full_recomputes_every_demanded_node() {
 }
 
 #[test]
+fn failed_force_full_rerun_leaves_node_dirty_for_retry() {
+    let (r, counter) = registry();
+    let mut g = Graph::new();
+    let id = add(&mut g, &r, "t.const", 3.0);
+    let mut e = Evaluator::new();
+    e.set_force_full(true);
+    read(&mut e, &g, &r, id, 3.0);
+    assert!(matches!(
+        e.evaluate(&g, &KindRegistry::new(), (id, "out")),
+        Err(EvalError::Kind { node, .. }) if node == id
+    ));
+    e.set_force_full(false);
+    let dirty = e.dirty_nodes(&g);
+    read(&mut e, &g, &r, id, 3.0);
+    assert!(dirty.contains(&id));
+    assert_eq!(counter.get(), 2);
+}
+
+#[test]
 fn procedural_texture_graph_eval_metrics_and_throughput() {
     use nodegraph::kinds::register_all;
     use std::time::Instant;
