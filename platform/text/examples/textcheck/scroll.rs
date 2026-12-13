@@ -16,6 +16,7 @@ pub fn run(args: &[String]) -> u8 {
     let mut max_p99_arg: Option<String> = None;
     let mut max_frame_arg: Option<String> = None;
     let mut max_heap_arg: Option<String> = None;
+    let mut coverage_height = 720;
     let mut inject_fault: Option<String> = None;
 
     let mut i = 0;
@@ -77,6 +78,14 @@ pub fn run(args: &[String]) -> u8 {
                 };
                 max_heap_arg = Some(v.clone());
             }
+            "--coverage-height" => {
+                i += 1;
+                let Some(height @ 720..=16384) = args.get(i).and_then(|v| v.parse::<usize>().ok()) else {
+                    eprintln!("--coverage-height requires a height between 720 and 16384");
+                    return 2;
+                };
+                coverage_height = height;
+            }
             "--inject-fault" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -112,7 +121,7 @@ pub fn run(args: &[String]) -> u8 {
     )
     else {
         eprintln!(
-            "usage: textcheck scroll --lines <n> --frames <n> --window <n> --seed <n> --max-p99-ms <x> --max-frame-ms <x> --max-heap-mb <n> [--inject-fault <skip-line>]"
+            "usage: textcheck scroll --lines <n> --frames <n> --window <n> --seed <n> --max-p99-ms <x> --max-frame-ms <x> --max-heap-mb <n> [--coverage-height <pixels>] [--inject-fault <skip-line>]"
         );
         return 2;
     };
@@ -214,7 +223,11 @@ pub fn run(args: &[String]) -> u8 {
     }
 
     let mut viewport = Viewport::new(window, 16.0);
-    let mut cov_buf = CoverageBuffer::new(1280, 720);
+    // The historical 720p run shapes all requested rows but clips rows
+    // below 720 px. At the default 20 px line height, 60 rows need 1200 px.
+    let mut cov_buf = CoverageBuffer::new(1280, coverage_height);
+    let rows_that_fit = coverage_height / viewport.line_height_px as usize;
+    println!("coverage width=1280 height={coverage_height} full_row_capacity={rows_that_fit}");
     let mut frame_times_ms = Vec::with_capacity(frames);
     let mut verify_mismatches = 0usize;
 
@@ -225,10 +238,10 @@ pub fn run(args: &[String]) -> u8 {
             return 1;
         }
         let vis = viewport.visible_lines(&doc, top, fault_skip_line);
-        let mut frame_bad = false;
-        for (row_idx, got_text) in vis {
+        let mut frame_bad = vis.len() != window.min(doc.line_count());
+        for (slot, (row_idx, got_text)) in vis.into_iter().enumerate() {
             let exp_text = expected_seeded_line(row_idx, seed);
-            if got_text != exp_text {
+            if row_idx != top + slot || got_text != exp_text {
                 frame_bad = true;
                 break;
             }

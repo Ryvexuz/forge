@@ -63,3 +63,36 @@ fn viewport_fault_skip_line_detected_by_readback() {
         .count();
     assert!(mismatches > 0);
 }
+
+#[test]
+fn sixty_line_viewport_reaches_the_last_row_only_on_the_taller_surface() {
+    let fonts = load_fonts();
+    let text = (0..60)
+        .map(|row| format!("office row {row}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let doc = Document::from_bytes(text.into_bytes());
+    let mut vp = Viewport::new(60, 16.0);
+    assert_eq!(vp.line_height_px, 20.);
+    let mut full = CoverageBuffer::new(1280, 1200);
+    let mut clipped = CoverageBuffer::new(1280, 720);
+    let report = vp.render_frame(&doc, &fonts, 0, &mut full, false).unwrap();
+    assert_eq!(report.visible_lines, 60);
+    vp.render_frame(&doc, &fonts, 0, &mut clipped, false)
+        .unwrap();
+    assert_eq!(clipped.data, full.data[..720 * 1280]);
+    let row = Document::from_bytes(b"office row 59".to_vec());
+    let mut reference = CoverageBuffer::new(1280, 20);
+    Viewport::new(1, 16.)
+        .render_frame(&row, &fonts, 0, &mut reference, false)
+        .unwrap();
+    assert!(reference.data.iter().any(|p| *p > 0));
+    assert_eq!(reference.data, full.data[1180 * 1280..]);
+    assert_eq!(
+        full.data
+            .chunks_exact(1280 * 20)
+            .filter(|row| row.iter().any(|p| *p > 0))
+            .count(),
+        60
+    );
+}
