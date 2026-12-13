@@ -1296,7 +1296,17 @@ mod imp {
         }
     }
 
+    const MAX_PORTS_PER_DIRECTION: u32 = 64;
+    const MAX_CHANNELS_PER_PORT: u32 = 64;
+    const MAX_PARAMS: u32 = 4096;
+    const MAX_FRAMES: u32 = 65_536;
+    const MAX_PLANAR_SAMPLES: u64 = 4_194_304;
+    type ParamMetadata = (Vec<ParamInfo>, HashMap<u32, *mut c_void>);
+
     /// Loaded and managed CLAP plugin instance on Windows.
+    ///
+    /// Supports up to 64 ports per direction, 1–64 channels per port and 4096 parameters.
+    /// These limits bound host metadata counts. Native code still runs in the host process.
     pub struct ClapPluginInstance {
         plugin: *const ClapPlugin,
         _host: Box<ClapHost>,
@@ -1431,19 +1441,16 @@ mod imp {
                 }
             }
 
-            let (has_audio_ports_ext, input_ports, output_ports) =
-                Self::query_audio_ports(plugin_ptr);
-            let (params, param_cookies) = Self::query_params(plugin_ptr);
-
-            Ok(Self {
+            // Take ownership before fallible metadata discovery so Drop calls destroy on rejection.
+            let mut instance = Self {
                 plugin: plugin_ptr,
                 _host: host,
                 identity,
-                has_audio_ports_ext,
-                input_ports,
-                output_ports,
-                params,
-                param_cookies,
+                has_audio_ports_ext: false,
+                input_ports: Vec::new(),
+                output_ports: Vec::new(),
+                params: Vec::new(),
+                param_cookies: HashMap::new(),
                 pending_events: Vec::new(),
                 last_output_events: Vec::new(),
                 activated: false,
@@ -1455,7 +1462,11 @@ mod imp {
                 in_port_buffers: Vec::new(),
                 out_port_buffers: Vec::new(),
                 _library: library,
-            })
+            };
+            (instance.has_audio_ports_ext, instance.input_ports, instance.output_ports) =
+                Self::query_audio_ports(plugin_ptr)?;
+            instance.try_rescan_params()?;
+            Ok(instance)
         }
 
         unsafe fn get_extension_ptr<T>(&self, ext_id: &[u8]) -> Option<*const T> {
@@ -1481,22 +1492,25 @@ mod imp {
 
         fn query_audio_ports(
             plugin_ptr: *const ClapPlugin,
-        ) -> (bool, Vec<AudioPortSummary>, Vec<AudioPortSummary>) {
+        ) -> Result<(bool, Vec<AudioPortSummary>, Vec<AudioPortSummary>), DspError> {
             // SAFETY: `CLAP_EXT_AUDIO_PORTS` is NUL-terminated.
             let Some(ext_ptr) = (unsafe {
                 Self::get_extension_ptr_raw::<ClapPluginAudioPorts>(plugin_ptr, CLAP_EXT_AUDIO_PORTS)
             }) else {
-                return (false, Vec::new(), Vec::new());
+                return Ok((false, Vec::new(), Vec::new()));
             };
             // SAFETY: Extension pointer for `clap.audio-ports` points to `ClapPluginAudioPorts`.
             let ext = unsafe { &*ext_ptr };
             let (Some(count_fn), Some(get_fn)) = (ext.count, ext.get) else {
-                return (true, Vec::new(), Vec::new());
+                return Err(DspError::PluginError("incomplete CLAP audio port extension".into()));
             };
 
-            let read_ports = |is_input: bool| -> Vec<AudioPortSummary> {
+            let read_ports = |is_input: bool| -> Result<Vec<AudioPortSummary>, DspError> {
                 // SAFETY: `plugin_ptr` is valid on main thread after `init`.
                 let n = unsafe { count_fn(plugin_ptr, is_input) };
+                if n > MAX_PORTS_PER_DIRECTION {
+                    return Err(DspError::PluginError(format!("unsupported CLAP port count {n}")));
+                }
                 let mut ports = Vec::with_capacity(n as usize);
                 for i in 0..n {
                     let mut info = ClapAudioPortInfo {
@@ -1510,6 +1524,11 @@ mod imp {
                     // SAFETY: `info` is valid stack storage for `ClapAudioPortInfo`.
                     let ok = unsafe { get_fn(plugin_ptr, i, is_input, &mut info) };
                     if ok {
+                        if !(1..=MAX_CHANNELS_PER_PORT).contains(&info.channel_count) {
+                            return Err(DspError::PluginError(format!(
+                                "unsupported CLAP channel count {}", info.channel_count
+                            )));
+                        }
                         // SAFETY: `info.port_type` is null or a valid C string literal.
                         let port_type = unsafe { read_cstr_opt(info.port_type) };
                         ports.push(AudioPortSummary {
@@ -1521,32 +1540,37 @@ mod imp {
                             port_type,
                             in_place_pair: info.in_place_pair,
                         });
+                    } else {
+                        return Err(DspError::PluginError(format!("missing CLAP port metadata at {i}")));
                     }
                 }
-                ports
+                Ok(ports)
             };
 
-            (true, read_ports(true), read_ports(false))
+            Ok((true, read_ports(true)?, read_ports(false)?))
         }
 
-        fn query_params(
-            plugin_ptr: *const ClapPlugin,
-        ) -> (Vec<ParamInfo>, HashMap<u32, *mut c_void>) {
+        fn query_params(plugin_ptr: *const ClapPlugin) -> Result<ParamMetadata, DspError> {
             let mut params = Vec::new();
             let mut cookies = HashMap::new();
             // SAFETY: `CLAP_EXT_PARAMS` is NUL-terminated.
             let Some(ext_ptr) = (unsafe {
                 Self::get_extension_ptr_raw::<ClapPluginParams>(plugin_ptr, CLAP_EXT_PARAMS)
             }) else {
-                return (params, cookies);
+                return Ok((params, cookies));
             };
             // SAFETY: Extension pointer for `clap.params` points to `ClapPluginParams`.
             let ext = unsafe { &*ext_ptr };
             let (Some(count_fn), Some(get_info_fn)) = (ext.count, ext.get_info) else {
-                return (params, cookies);
+                return Err(DspError::PluginError("incomplete CLAP parameter extension".into()));
             };
             // SAFETY: `plugin_ptr` is initialized and called on main thread.
             let count = unsafe { count_fn(plugin_ptr) };
+            if count > MAX_PARAMS {
+                return Err(DspError::PluginError(format!(
+                    "unsupported CLAP parameter count {count}"
+                )));
+            }
             params.reserve(count as usize);
             for idx in 0..count {
                 let mut raw = ClapParamInfo {
@@ -1571,9 +1595,11 @@ mod imp {
                         max_value: raw.max_value,
                         default_value: raw.default_value,
                     });
+                } else {
+                    return Err(DspError::PluginError(format!("missing CLAP parameter metadata at {idx}")));
                 }
             }
-            (params, cookies)
+            Ok((params, cookies))
         }
 
         pub fn identity(&self) -> &PluginIdentity {
@@ -1593,11 +1619,17 @@ mod imp {
             &self.params
         }
 
-        /// Re-queries `clap.params` metadata and cookies from the plugin.
+        /// Refreshes metadata, clearing it on rejection. Use `try_rescan_params` for diagnostics.
         pub fn rescan_params(&mut self) {
-            let (params, cookies) = Self::query_params(self.plugin);
-            self.params = params;
-            self.param_cookies = cookies;
+            let _ = self.try_rescan_params();
+        }
+
+        /// Invalidates old cookies before rescanning and publishes only a complete result.
+        pub fn try_rescan_params(&mut self) -> Result<(), DspError> {
+            self.params.clear();
+            self.param_cookies.clear();
+            (self.params, self.param_cookies) = Self::query_params(self.plugin)?;
+            Ok(())
         }
 
         /// Reads the current plain value of `param_id` via `clap.params.get_value`.
@@ -1819,11 +1851,11 @@ mod imp {
                     self.identity.id
                 )));
             }
-            self.rescan_params();
-            Ok(())
+            self.try_rescan_params()
         }
 
         /// Activates the plugin for processing with the specified sample rate and frame bounds.
+        /// Supports at most 65,536 frames and 16 MiB of combined planar f32 sample storage.
         pub fn activate(
             &mut self,
             sample_rate: f64,
@@ -1833,12 +1865,21 @@ mod imp {
             if !sample_rate.is_finite()
                 || sample_rate <= 0.0
                 || min_frames == 0
-                || max_frames > i32::MAX as u32
+                || max_frames > MAX_FRAMES
                 || min_frames > max_frames
             {
                 return Err(DspError::InvalidConfig(
                     "invalid plugin activation sample_rate or frame bounds".into(),
                 ));
+            }
+            let channels: u64 = if self.has_audio_ports_ext {
+                self.input_ports.iter().chain(&self.output_ports)
+                    .map(|port| u64::from(port.channel_count)).sum()
+            } else {
+                4 // stereo input and output
+            };
+            if channels * u64::from(max_frames) > MAX_PLANAR_SAMPLES {
+                return Err(DspError::InvalidConfig("CLAP planar buffer budget exceeded".into()));
             }
             if self.activated {
                 self.deactivate();
@@ -2175,6 +2216,10 @@ mod imp {
         }
 
         pub fn rescan_params(&mut self) {}
+
+        pub fn try_rescan_params(&mut self) -> Result<(), DspError> {
+            Err(DspError::PluginError("CLAP host requires Windows".into()))
+        }
 
         pub fn get_param_value(&self, _param_id: u32) -> Result<f64, DspError> {
             Err(DspError::PluginError("CLAP host requires Windows".into()))

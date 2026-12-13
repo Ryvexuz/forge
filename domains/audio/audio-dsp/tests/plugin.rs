@@ -562,16 +562,7 @@ int main(void) {
     }
 }
 
-#[test]
-fn real_c_clap_plugin_full_host_roundtrip() {
-    let include_dir = resolve_clap_include_dir().expect("resolve CLAP include dir");
-    let compiler = resolve_c_compiler();
-    let temp = TempDirGuard::new("audio_dsp_c_clap");
-
-    let c_src = temp.path().join("c_gain_plugin.c");
-    let dll_path = temp.path().join("c_gain_plugin.clap");
-
-    let c_plugin_source = r#"
+const C_GAIN_SOURCE: &str = r#"
 #include <clap/clap.h>
 #include <math.h>
 #include <stdio.h>
@@ -623,7 +614,7 @@ static const clap_plugin_descriptor_t DESCRIPTOR = {
 static uint32_t CLAP_ABI audio_ports_count(const clap_plugin_t *plugin, bool is_input) {
     (void)plugin;
     (void)is_input;
-    return 1;
+    return TEST_PORTS;
 }
 
 static bool CLAP_ABI audio_ports_get(
@@ -633,13 +624,15 @@ static bool CLAP_ABI audio_ports_get(
     clap_audio_port_info_t *info
 ) {
     (void)plugin;
-    if (index != 0 || !info) return false;
+    if (index >= TEST_PORTS || !info) return false;
+    // The two-port fixture deliberately omits its final descriptor.
+    if (TEST_PORTS == 2 && index == 1) return false;
     memset(info, 0, sizeof(*info));
-    info->id = is_input ? 1 : 2;
+    info->id = 2 * index + (is_input ? 1 : 2);
     snprintf(info->name, sizeof(info->name), "%s", is_input ? "C Main In" : "C Main Out");
-    info->flags = CLAP_AUDIO_PORT_IS_MAIN;
-    info->channel_count = 2;
-    info->port_type = CLAP_PORT_STEREO;
+    info->flags = index == 0 ? CLAP_AUDIO_PORT_IS_MAIN : 0;
+    info->channel_count = TEST_CHANNELS;
+    info->port_type = TEST_CHANNELS == 2 ? CLAP_PORT_STEREO : NULL;
     info->in_place_pair = CLAP_INVALID_ID;
     return true;
 }
@@ -650,8 +643,8 @@ static const clap_plugin_audio_ports_t AUDIO_PORTS_EXT = {
 };
 
 static uint32_t CLAP_ABI params_count(const clap_plugin_t *plugin) {
-    (void)plugin;
-    return 2;
+    const c_gain_plugin_t *p = (const c_gain_plugin_t *)plugin->plugin_data;
+    return TEST_PARAMS + (p->active && TEST_PARAMS == 4096);
 }
 
 static bool CLAP_ABI params_get_info(
@@ -681,6 +674,13 @@ static bool CLAP_ABI params_get_info(
         param_info->min_value = -1.0;
         param_info->max_value = 1.0;
         param_info->default_value = 0.0;
+        return true;
+    }
+    // The three-parameter fixture deliberately omits its final descriptor.
+    if (TEST_PARAMS != 3 && param_index < TEST_PARAMS) {
+        param_info->id = 1000 + param_index;
+        snprintf(param_info->name, sizeof(param_info->name), "Extra %u", param_index);
+        param_info->max_value = 1.0;
         return true;
     }
     return false;
@@ -1015,8 +1015,82 @@ CLAP_EXPORT const clap_plugin_entry_t clap_entry = {
     .get_factory = entry_get_factory
 };
 "#;
-    fs::write(&c_src, c_plugin_source).expect("write c_gain_plugin.c");
+fn compile_gain(temp: &TempDirGuard, ports: u32, channels: u32, params: u32) -> PathBuf {
+    let include_dir = resolve_clap_include_dir().expect("resolve CLAP include dir");
+    let compiler = resolve_c_compiler();
+    let c_src = temp.path().join("c_gain_plugin.c");
+    let dll_path = temp.path().join("c_gain_plugin.clap");
+    let defines = format!(
+        "#define TEST_PORTS {ports}\n#define TEST_CHANNELS {channels}\n#define TEST_PARAMS {params}\n"
+    );
+    fs::write(&c_src, defines + C_GAIN_SOURCE).expect("write c_gain_plugin.c");
     compile_c_shared_library(&compiler, &include_dir, &c_src, &dll_path);
+    dll_path
+}
+
+#[test]
+fn plugin_activation_frame_limit_preserves_previous_activation() {
+    let path = resolve_plugin_by_name("test_gain").unwrap();
+    let mut plugin = ClapPluginInstance::load(&path).unwrap();
+    plugin.activate(48_000.0, 1, 65_536).unwrap();
+    assert!(matches!(
+        plugin.activate(48_000.0, 1, 65_537),
+        Err(DspError::InvalidConfig(_))
+    ));
+    let mut block = Block::new(65_536, 2, 48_000).unwrap();
+    block.samples_mut().fill(0.125);
+    plugin.process_block(&mut block).unwrap();
+    assert!(block.samples().iter().all(|&value| value == 0.0625));
+}
+
+#[test]
+fn c_plugin_metadata_limits_and_combined_buffer_budget() {
+    for (ports, channels, params, reason) in [
+        (65, 2, 2, "port count"),
+        (1, 65, 2, "channel count"),
+        (1, 0, 2, "channel count"),
+        (1, 2, 4097, "parameter count"),
+        (2, 2, 2, "port metadata"),
+        (1, 2, 3, "parameter metadata"),
+    ] {
+        let temp = TempDirGuard::new("audio_dsp_c_limits");
+        let path = compile_gain(&temp, ports, channels, params);
+        assert!(matches!(
+            ClapPluginInstance::load(&path),
+            Err(DspError::PluginError(msg)) if msg.contains(reason)
+        ), "{reason}");
+    }
+    let temp = TempDirGuard::new("audio_dsp_c_limits");
+    let path = compile_gain(&temp, 64, 64, 4096);
+    let mut plugin = ClapPluginInstance::load(&path).unwrap();
+    assert_eq!(plugin.input_ports().len(), 64);
+    assert_eq!(plugin.output_ports().len(), 64);
+    assert_eq!(plugin.params().len(), 4096);
+    // 2 directions * 64 ports * 64 channels * 512 frames * sizeof(f32) = 16 MiB.
+    plugin.activate(48_000.0, 1, 512).unwrap();
+    assert!(matches!(
+        plugin.activate(48_000.0, 1, 513),
+        Err(DspError::InvalidConfig(msg)) if msg.contains("buffer budget")
+    ));
+    // This fixture advertises one extra parameter while activated.
+    assert!(matches!(
+        plugin.try_rescan_params(),
+        Err(DspError::PluginError(msg)) if msg.contains("parameter count")
+    ));
+    assert!(plugin.params().is_empty());
+    assert!(plugin.set_param_value(100, 0.75).is_err());
+    plugin.deactivate();
+    plugin.rescan_params();
+    assert_eq!(plugin.params().len(), 4096);
+    plugin.set_param_value(100, 0.75).unwrap();
+    plugin.flush_params().unwrap();
+    assert_eq!(plugin.get_param_value(100).unwrap(), 0.75);
+}
+
+#[test]
+fn real_c_clap_plugin_full_host_roundtrip() {
+    let temp = TempDirGuard::new("audio_dsp_c_clap");
+    let dll_path = compile_gain(&temp, 1, 2, 2);
 
     let mut plugin = ClapPluginInstance::load(&dll_path).expect("load C .clap plugin DLL");
 
