@@ -6,6 +6,7 @@ pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
 pub mod live_viewport;
+mod media_export;
 pub mod modes_ui;
 pub mod sculpt;
 pub mod session;
@@ -1808,96 +1809,6 @@ impl DesktopStudioApp {
             geo_res.utm_zone
         );
         Ok((out_path, geo_res.svg_text))
-    }
-
-    /// Renders `frames` Studio frames paired with synthesized sequential audio and muxes them via `ffmpeg`
-    /// into an H.264/AAC `.mp4` deliverable (`Node 4.6`).
-    pub fn export_media_mp4(&mut self, out_path: &Path, frames: usize) -> Result<usize, String> {
-        use std::io::Write;
-
-        if frames == 0 {
-            return Err("MP4 export requires frames >= 1".to_string());
-        }
-        let parent = out_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create MP4 output dir '{}': {e}", parent.display()))?;
-
-        let pid = std::process::id();
-        let raw_path = parent.join(format!("_bs_tmp_{pid}.bgra"));
-        let wav_path = parent.join(format!("_bs_tmp_{pid}.wav"));
-
-        let res = (|| -> Result<usize, String> {
-            let wav = capability_pipeline::execute_real_audio_dsp_wav(
-                &mut self.workspace.interactive.audio,
-                &mut self.workspace.context.doc.db,
-            )?
-            .wav_bytes;
-            std::fs::write(&wav_path, &wav)
-                .map_err(|e| format!("failed to write temp wav {}: {e}", wav_path.display()))?;
-
-            let prev_paused = self.paused;
-            let prev_playing = self.workspace.interactive.media.playing;
-            self.paused = false;
-            self.workspace.interactive.media.playing = true;
-
-            let file = std::fs::File::create(&raw_path)
-                .map_err(|e| format!("failed to create raw video {}: {e}", raw_path.display()))?;
-            let mut writer = std::io::BufWriter::new(file);
-            for _ in 0..frames {
-                let _ = self.step_and_render()?;
-                for &px in self.framebuffer().pixels() {
-                    writer
-                        .write_all(&px.to_le_bytes())
-                        .map_err(|e| format!("rawvideo write failed: {e}"))?;
-                }
-            }
-            writer
-                .flush()
-                .map_err(|e| format!("rawvideo flush failed: {e}"))?;
-            drop(writer);
-
-            self.paused = prev_paused;
-            self.workspace.interactive.media.playing = prev_playing;
-
-            let ffmpeg_exe = resolve_studio_ffmpeg()?;
-            let dim = format!("{VIEWPORT_WIDTH}x{VIEWPORT_HEIGHT}");
-            let output = Command::new(&ffmpeg_exe)
-                .args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", &dim, "-r", "15", "-i"])
-                .arg(&raw_path)
-                .arg("-i")
-                .arg(&wav_path)
-                .args(["-c:v", "libopenh264", "-rc_mode", "bitrate", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"])
-                .arg(out_path)
-                .output()
-                .map_err(|e| format!("failed to invoke ffmpeg {}: {e}", ffmpeg_exe.display()))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("ffmpeg mux failed ({}): {stderr}", output.status));
-            }
-            let mp4_bytes = std::fs::read(out_path)
-                .map_err(|e| format!("failed to read muxed mp4 {}: {e}", out_path.display()))?;
-            let len = mp4_bytes.len();
-            self.workspace.interactive.media.last_mp4_bytes = len;
-
-            let mut meta = std::collections::BTreeMap::new();
-            meta.insert("format".into(), "mp4_h264_aac".into());
-            meta.insert("frames".into(), frames.to_string());
-            meta.insert("bytes".into(), len.to_string());
-            self.workspace.context.doc.db.upsert(
-                "media://deliverables/reel_master.mp4",
-                asset_db::AssetKind::Generic,
-                mp4_bytes,
-                meta,
-            );
-            Ok(len)
-        })();
-
-        let _ = std::fs::remove_file(&raw_path);
-        let _ = std::fs::remove_file(&wav_path);
-        res
     }
 
     /// Exports the active ImageTexture paint canvas as a standalone PNG inside scratch and `AssetDb`.
@@ -3773,7 +3684,10 @@ impl DesktopStudioApp {
             self.imported_dag = Some(dag);
         }
         self.frame_index += 1;
+        self.render_current_frame()
+    }
 
+    fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
         self.last_cut = self.dag().select_cut(&camera_view, &self.cut_config);
 
