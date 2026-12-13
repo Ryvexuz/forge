@@ -94,7 +94,9 @@ dependencies = [
 name = "assemblies-drawings"
 version = "0.1.0"
 dependencies = [
+ "brep-kernel",
  "foundation",
+ "parametric-cad",
 ]
 
 [[package]]

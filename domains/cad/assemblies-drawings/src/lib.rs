@@ -4,6 +4,7 @@ pub mod drawing;
 pub mod dxf;
 pub mod error;
 pub mod math;
+pub mod regenerated;
 pub mod solver;
 
 pub use assembly::{

@@ -14,6 +14,8 @@ name = "asm_dxf_check"
 path = "examples/asm_dxf_check.rs"
 
 [dependencies]
+brep-kernel = { path = "../brep-kernel" }
+parametric-cad = { path = "../parametric-cad" }
 foundation = { path = "../../../core/foundation" }
 
 [dev-dependencies]
