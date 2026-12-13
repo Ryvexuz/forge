@@ -7,7 +7,6 @@ use demo_panels::{register_demo_workspace, resolve_asset_path, resolve_scratch_o
 use editor_shell::atlas;
 use editor_shell::dock::{DropPlacement, PanelId, Rect};
 use editor_shell::frame::{run_frame, Clock, FrameRecorder, RealClock};
-use editor_shell::layout_file;
 use editor_shell::paint::Framebuffer;
 use editor_shell::protocol::PanelInputMsg;
 use editor_shell::win32::ShellWindow;
@@ -100,7 +99,7 @@ fn main() {
                 eprintln!("failed to read layout '{}': {e}", lp.display());
                 std::process::exit(1);
             });
-            layout_file::load_into(&mut ws.layout, &text).unwrap_or_else(|e| {
+            demo_panels::load_demo_layout(&mut ws, &text).unwrap_or_else(|e| {
                 eprintln!("failed to parse layout '{}': {e}", lp.display());
                 std::process::exit(1);
             });
@@ -121,7 +120,7 @@ fn main() {
     let frame_period_us = 16_667u64;
     let mut dragging: Option<PanelId> = None;
     let modes = ["model", "render", "engine"];
-    let mut mode_idx = 0usize;
+    let mut mode_idx = modes.iter().position(|m| *m == ws.layout.active_mode).expect("registered mode");
 
     while !win.close_requested() && clock.now_us().saturating_sub(start_us) < total_budget_us {
         let frame_t0 = clock.now_us();
@@ -207,7 +206,7 @@ fn main() {
         if let Some(parent) = lp.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let text = layout_file::save(&ws.layout);
+        let text = demo_panels::save_demo_layout(&ws);
         if let Err(e) = std::fs::write(lp, text) {
             eprintln!("shell_live: FAIL saving layout '{}': {e}", lp.display());
             std::process::exit(1);

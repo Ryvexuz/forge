@@ -291,7 +291,7 @@ pub enum DemoPanelKind {
 pub struct DemoPanel {
     pub kind_name: String,
     pub variant: DemoPanelKind,
-    pub scroll: usize,
+    scroll: BTreeMap<PanelId, usize>,
     pub edge_scratch: Vec<WireframeEdge>,
     pub outliner_scratch: Vec<(u64, String)>,
     pub log_scratch: Vec<String>,
@@ -302,7 +302,7 @@ impl DemoPanel {
         Self {
             kind_name: kind_name.into(),
             variant,
-            scroll: 0,
+            scroll: BTreeMap::new(),
             edge_scratch: Vec::with_capacity(1024),
             outliner_scratch: Vec::with_capacity(64),
             log_scratch: Vec::with_capacity(64),
@@ -315,28 +315,21 @@ impl PanelProvider for DemoPanel {
         &self.kind_name
     }
 
-    fn on_input(&mut self, _panel_id: PanelId, msg: &PanelInputMsg) -> Vec<PanelOutputMsg> {
-        match msg {
-            PanelInputMsg::Wheel { delta_y, .. } => {
-                if *delta_y < 0 {
-                    self.scroll = self.scroll.saturating_add(1);
-                } else {
-                    self.scroll = self.scroll.saturating_sub(1);
-                }
+    fn on_input(&mut self, panel_id: PanelId, msg: &PanelInputMsg) -> Vec<PanelOutputMsg> {
+        if let PanelInputMsg::Wheel { delta_y, .. } = msg {
+            let row = self.scroll.entry(panel_id).or_default();
+            if *delta_y < 0 {
+                *row = row.saturating_add(1);
+            } else if *delta_y > 0 {
+                *row = row.saturating_sub(1);
             }
-            PanelInputMsg::MouseMove { .. } => {
-                if matches!(self.variant, DemoPanelKind::Log) {
-                    self.scroll = (self.scroll + 1) % 9900;
-                }
-            }
-            _ => {}
         }
         Vec::new()
     }
 
     fn draw(
         &mut self,
-        _panel_id: PanelId,
+        panel_id: PanelId,
         core: &dyn CoreAccess,
         rect: Rect,
     ) -> Result<DrawList, String> {
@@ -389,7 +382,7 @@ impl PanelProvider for DemoPanel {
             DemoPanelKind::Outliner => {
                 let rows = (rect.h / 18).max(1) as usize;
                 let total = core.outliner_count();
-                let start = if total > rows { self.scroll % (total - rows) } else { 0 };
+                let start = if total > rows { self.scroll.get(&panel_id).copied().unwrap_or(0) % (total - rows + 1) } else { 0 };
                 self.outliner_scratch.clear();
                 core.outliner_range(start, rows, &mut self.outliner_scratch);
                 for (i, (_, name)) in self.outliner_scratch.iter().enumerate() {
@@ -405,7 +398,7 @@ impl PanelProvider for DemoPanel {
             DemoPanelKind::Log => {
                 let rows = (rect.h / 18).max(1) as usize;
                 let total = core.log_count();
-                let start = if total > rows { self.scroll % (total - rows) } else { 0 };
+                let start = if total > rows { self.scroll.get(&panel_id).copied().unwrap_or(0) % (total - rows + 1) } else { 0 };
                 self.log_scratch.clear();
                 core.log_range(start, rows, &mut self.log_scratch);
                 for (i, line) in self.log_scratch.iter().enumerate() {
@@ -455,15 +448,15 @@ impl PanelProvider for DemoPanel {
         Ok(DrawList { commands })
     }
 
-    fn state(&self, _panel_id: PanelId) -> Vec<u8> {
-        (self.scroll as u64).to_le_bytes().to_vec()
+    fn state(&self, panel_id: PanelId) -> Vec<u8> {
+        (self.scroll.get(&panel_id).copied().unwrap_or(0) as u64).to_le_bytes().to_vec()
     }
 
-    fn restore_state(&mut self, _panel_id: PanelId, bytes: &[u8]) {
+    fn restore_state(&mut self, panel_id: PanelId, bytes: &[u8]) {
         if bytes.len() == 8 {
             let mut arr = [0u8; 8];
             arr.copy_from_slice(bytes);
-            self.scroll = u64::from_le_bytes(arr) as usize;
+            self.scroll.insert(panel_id, u64::from_le_bytes(arr) as usize);
         }
     }
 }
@@ -498,7 +491,9 @@ pub fn build_demo_tree(panel_count: usize, kind_prefix: &str, seed: u64) -> Dock
             (ids[(rng as usize) % ids.len()], SplitDir::Horizontal)
         };
         let ratio = RATIO_SCALE / 2;
-        let kind = format!("{kind_prefix}.{}", kinds[i % kinds.len()]);
+        // For 20 panels, the last eight repeat only the four heavy providers.
+        let cycle = if panel_count == 20 && i >= 12 { 4 } else { kinds.len() };
+        let kind = format!("{kind_prefix}.{}", kinds[i % cycle]);
         let _ = tree.split(target, dir, ratio, kind, vec![i as u8]);
     }
     tree
@@ -587,4 +582,62 @@ pub fn resolve_scratch_output(arg: &str) -> PathBuf {
             }
     }
     std::env::temp_dir().join("forge-scratch").join(p)
+}
+
+/// One mouse move and a one-row wheel event for each independent log.
+pub fn bench_inputs(
+    ws: &Workspace,
+    rng: u64,
+    width: u32,
+    height: u32,
+    wheel: i32,
+) -> Vec<(Option<PanelId>, PanelInputMsg)> {
+    let mut inputs = vec![(None, PanelInputMsg::MouseMove {
+        x: (rng % width as u64) as i32,
+        y: ((rng >> 16) % height as u64) as i32,
+    })];
+    if let Some(tree) = ws.layout.active_tree() {
+        for id in tree.panel_ids() {
+            if tree.find_panel(id).is_some_and(|slot| slot.kind.ends_with(".log")) {
+                inputs.push((Some(id), PanelInputMsg::Wheel {
+                    delta_x: 0, delta_y: wheel, x: 100, y: 100,
+                }));
+            }
+        }
+    }
+    inputs
+}
+
+/// Persist scroll positions for the built-in demo views. Opaque slots and
+/// dormant providers keep the original bytes.
+pub fn save_demo_layout(ws: &Workspace) -> String {
+    let mut layout = ws.layout.clone();
+    for (_, tree) in &mut layout.perspectives {
+        for id in tree.panel_ids() {
+            let slot = tree.find_panel_mut(id).expect("existing panel");
+            if (slot.kind.ends_with(".log") || slot.kind.ends_with(".outliner"))
+                && let Some(provider) = ws.providers.get(&slot.kind)
+            {
+                slot.state = provider.provider.state(id);
+            }
+        }
+    }
+    editor_shell::layout_file::save(&layout)
+}
+
+pub fn load_demo_layout(ws: &mut Workspace, text: &str) -> Result<(), String> {
+    let layout = editor_shell::layout_file::load(text).map_err(|e| e.to_string())?;
+    ws.registry.select(&layout.active_mode).map_err(|e| e.to_string())?;
+    for (_, tree) in &layout.perspectives {
+        for id in tree.panel_ids() {
+            let slot = tree.find_panel(id).expect("existing panel");
+            if (slot.kind.ends_with(".log") || slot.kind.ends_with(".outliner"))
+                && let Some(provider) = ws.providers.get_mut(&slot.kind)
+            {
+                provider.provider.restore_state(id, &slot.state);
+            }
+        }
+    }
+    ws.layout = layout;
+    Ok(())
 }

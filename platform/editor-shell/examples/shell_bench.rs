@@ -5,9 +5,8 @@ mod demo_panels;
 
 use demo_panels::{lcg, register_demo_workspace, resolve_asset_path, DemoCore};
 use editor_shell::atlas;
-use editor_shell::frame::{run_frame, FrameRecorder, RealClock};
+use editor_shell::frame::{run_frame, Clock, FrameRecorder, RealClock};
 use editor_shell::paint::Framebuffer;
-use editor_shell::protocol::PanelInputMsg;
 use editor_shell::services::CoreAccess;
 
 fn parse_size(s: &str) -> Option<(u32, u32)> {
@@ -114,7 +113,10 @@ fn main() {
     };
 
     let mut core = DemoCore::new(seed);
+    // Measure a freshly restored workspace with the same providers as shell_live.
+    let saved = demo_panels::save_demo_layout(&register_demo_workspace(panels, seed));
     let mut ws = register_demo_workspace(panels, seed);
+    demo_panels::load_demo_layout(&mut ws, &saved).expect("valid demo layout");
     let mut fb = Framebuffer::new(width, height);
     let clock = RealClock::new();
 
@@ -124,24 +126,7 @@ fn main() {
     // 60 warm-up frames (uncounted).
     for f in 0..60 {
         rng = lcg(rng);
-        let inputs = vec![
-            (
-                None,
-                PanelInputMsg::MouseMove {
-                    x: (rng % width as u64) as i32,
-                    y: ((rng >> 16) % height as u64) as i32,
-                },
-            ),
-            (
-                None,
-                PanelInputMsg::Wheel {
-                    delta_x: 0,
-                    delta_y: if f % 2 == 0 { -120 } else { 120 },
-                    x: 100,
-                    y: 100,
-                },
-            ),
-        ];
+        let inputs = demo_panels::bench_inputs(&ws, rng, width, height, if f % 2 == 0 { -120 } else { 120 });
         if let Err(e) = run_frame(&mut ws, &mut core, &atlas, &mut fb, &clock, &inputs) {
             eprintln!("shell_bench: FAIL warmup error: {e}");
             std::process::exit(1);
@@ -154,6 +139,7 @@ fn main() {
     let mut mode_idx = 0usize;
 
     for f in 0..frames {
+        let start = clock.now_us();
         if let Some(every) = mode_cycle
             && f % every == 0 {
                 mode_idx = (mode_idx + 1) % modes.len();
@@ -164,27 +150,11 @@ fn main() {
                 mode_switches += 1;
             }
         rng = lcg(rng);
-        let inputs = vec![
-            (
-                None,
-                PanelInputMsg::MouseMove {
-                    x: (rng % width as u64) as i32,
-                    y: ((rng >> 16) % height as u64) as i32,
-                },
-            ),
-            (
-                None,
-                PanelInputMsg::Wheel {
-                    delta_x: 0,
-                    delta_y: -120,
-                    x: 100,
-                    y: 100,
-                },
-            ),
-        ];
+        let inputs = demo_panels::bench_inputs(&ws, rng, width, height, -120);
         match run_frame(&mut ws, &mut core, &atlas, &mut fb, &clock, &inputs) {
             Ok(rep) => {
-                recorder.push(rep.frame_us);
+                // Include mode changes and input preparation as well as painting.
+                recorder.push(clock.now_us().saturating_sub(start));
                 panels_painted_total += rep.panels_painted;
             }
             Err(e) => {
@@ -206,8 +176,8 @@ fn main() {
 
     if !passed {
         println!(
-            "shell_bench: FAIL p99_us={} (budget {p99_max_us}) max_us={} (budget {max_frame_us}) panels_painted={panels_painted_total}/{expected_painted} core_copies={core_copies}",
-            stats.p99_us, stats.max_us
+            "shell_bench: FAIL p99_us={} (budget {p99_max_us}) max_us={} (budget {max_frame_us}) panels_painted={panels_painted_total}/{expected_painted} core_copies={core_copies} p50_us={} mode_switches={mode_switches} fb_hash={fb_hash:016x}",
+            stats.p99_us, stats.max_us, stats.p50_us
         );
         std::process::exit(1);
     }
