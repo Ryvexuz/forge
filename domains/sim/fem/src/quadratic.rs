@@ -133,6 +133,49 @@ impl Tet10Mesh {
         Ok(loads)
     }
 
+    /// Consistent loads for isotropic free strain alpha * (T - reference).
+    /// Supply kelvin values on the original linear vertices, not the edge
+    /// nodes. A constant temperature increment has no shear contribution.
+    pub fn thermal_loads(
+        &self,
+        youngs: f64,
+        nu: f64,
+        alpha_per_k: f64,
+        reference_k: f64,
+        temperatures_k: &[f64],
+    ) -> Result<Vec<(usize, Vec3)>, SolverError> {
+        if !youngs.is_finite()
+            || youngs <= 0.
+            || !(-0.9..0.499).contains(&nu)
+            || !alpha_per_k.is_finite()
+            || !reference_k.is_finite()
+            || reference_k <= 0.
+            || temperatures_k.len() != self.nodes.len() - self.midpoints.len()
+            || temperatures_k.iter().any(|&t| !t.is_finite() || t <= 0.)
+        {
+            return Err(SolverError::InvalidInput("invalid thermal loading"));
+        }
+        let factor = youngs * alpha_per_k / (1. - 2. * nu);
+        let mut loads: Vec<_> = (0..self.nodes.len()).map(|i| (i, Vec3::ZERO)).collect();
+        for ids in &self.elements {
+            let (volume, grad) = self.vertex_gradients(ids);
+            let delta = std::array::from_fn::<_, 4, _>(|i| temperatures_k[ids[i]] - reference_k);
+            let sum = delta.iter().sum::<f64>();
+            // Both the P2 shape gradients and P1 temperatures are affine.
+            // Integrate their product with int(L_i L_j)=V*(1+delta_ij)/20.
+            for v in 0..4 {
+                let weight = (sum + delta[v]) * volume * factor / 20.;
+                for (&node, g) in ids.iter().zip(grad[v]) {
+                    loads[node].1 += g * weight;
+                }
+            }
+        }
+        if loads.iter().any(|(_, v)| !v.is_finite()) {
+            return Err(SolverError::InvalidInput("non-finite thermal load"));
+        }
+        Ok(loads)
+    }
+
     /// Assemble the full quadratic stiffness and solve with the existing
     /// sparse Cholesky backend. All constraints and loads use enriched indices.
     pub fn solve(

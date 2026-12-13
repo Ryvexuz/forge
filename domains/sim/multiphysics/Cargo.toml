@@ -7,6 +7,7 @@ publish = false
 description = "Weak-form PDE framework and coupled thermo-elastic / Timoshenko bimetallic solver (Node 3.21)."
 
 [dependencies]
+fem = { path = "../fem" }
 
 [dev-dependencies]
 

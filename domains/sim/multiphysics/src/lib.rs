@@ -2,6 +2,9 @@
 
 pub mod config;
 pub mod solver;
+mod thermal_box;
+
+pub use thermal_box::{AxialRestraint, ThermalBox, ThermalStudy};
 
 pub use config::{ConfigError, MultiPhysicsConfig};
 pub use solver::{
