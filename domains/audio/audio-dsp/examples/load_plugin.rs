@@ -110,6 +110,10 @@ fn main() {
         sum_out += (out as f64).abs();
     }
 
+    if nonzero_out == 0 {
+        println!("load_plugin: FAIL {} produced silent output", plugin.identity().id);
+        process::exit(1);
+    }
     let out_ratio = if sum_in > 0.0 { sum_out / sum_in } else { 0.0 };
     println!(
         "load_plugin: ok plugin={} frames={FRAMES} channels={CHANNELS} out_ratio={out_ratio} nonzero_out={nonzero_out}",

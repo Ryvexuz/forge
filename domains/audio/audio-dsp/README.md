@@ -1,6 +1,6 @@
 # audio-dsp
 
-Headless, `std`-only audio DSP engine and Windows CLAP-ABI plugin host (Node 2.7).
+Headless audio DSP engine and Windows CLAP-ABI plugin host (Node 2.7).
 
 ## Scope
 
@@ -8,15 +8,26 @@ Headless, `std`-only audio DSP engine and Windows CLAP-ABI plugin host (Node 2.7
 - **CLAP Host (`#[cfg(windows)]`)**: Hand-declared `#[repr(C)]` CLAP ABI bindings using `LoadLibraryW` / `GetProcAddress` / `FreeLibrary` in `src/plugin.rs` with thread-safe per-module refcounting.
 - **Examples**:
   - `test_gain`: `cdylib` CLAP gain plugin (`0.5` gain, `audio-dsp-test-gain`).
-  - `tracks64`: 64-track / 192-effect real-time offline render benchmark.
+  - `tracks64`: 64-track / 192-effect offline render benchmark.
   - `load_plugin`: CLAP plugin host runner and verification tool.
 
-## Verification
+## Offline verification
+
+From the Broadsword root with staged native dependencies and a quiet CPU, run these commands.
 
 ```powershell
-$env:CARGO_TARGET_DIR = "c:\Users\setup\Desktop\Broadsword\build"
-cargo clippy --offline -p audio-dsp --all-targets -- -D warnings
-cargo test --offline -p audio-dsp
-cargo run --offline --release -p audio-dsp --example tracks64 -- --tracks 64 --seconds 60 --budget-ratio 0.5
-cargo run --offline --release -p audio-dsp --example load_plugin -- --plugin-name test_gain
+$env:CARGO_TARGET_DIR = (Resolve-Path build).Path
+$env:FORGE_NATIVE_ROOT = (Resolve-Path shared/native).Path
+$common = @('--manifest-path', 'projects/forge/Cargo.toml', '--offline', '--locked', '--release', '-p', 'audio-dsp')
+cargo test @common
+cargo run @common --example tracks64 -- --tracks 64 --seconds 60 --budget-ratio 0.5
+cargo run @common --example load_plugin -- --plugin-name test_gain
 ```
+
+`tracks64` repeats a seeded stereo block per track. Each 512-frame callback at 48 kHz includes input copies, filtering, delay, gain automation, routing and a null sink. Success requires the p99 duration ratio within budget, no missed block deadlines and zero Rust allocation requests during rendering. The counts exclude setup and optional capture I/O. A partial final block is processed in full. Append `--capture scratch/mix.f32le` to write only the requested frames as raw interleaved stereo little-endian floats. The file must be new.
+
+The graph benchmark excludes CLAP. The CLAP host uses separate buffers and may allocate per block. On invalid block dimensions, invalid input event timing, process error, unexpected status or non-finite main output, the caller retains its original audio. Native plugin state may have changed.
+
+## External CLAP check (X03)
+
+Only after approval of the specific plugin and its license, run `cargo run @common --example load_plugin -- --plugin $approvedAbsolutePath` with a trusted Windows stereo effect. Run it as a separate process with a timeout. It invokes native code in-process and provides no sandbox. Record the plugin identity, exact file hash and version, exit status, output ratio and nonzero sample count. This one-block check requires a non-silent output. A plugin with latency or a gated input may need a separate test. Live devices and the one-hour soak remain separate checks.

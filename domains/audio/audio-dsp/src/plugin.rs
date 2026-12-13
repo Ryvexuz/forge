@@ -1310,6 +1310,8 @@ mod imp {
         last_output_events: Vec<ClapEvent>,
         activated: bool,
         processing: bool,
+        sample_rate: f64,
+        min_frames: usize,
         max_frames: usize,
         steady_time: i64,
         in_port_buffers: Vec<PortBuffers>,
@@ -1446,6 +1448,8 @@ mod imp {
                 last_output_events: Vec::new(),
                 activated: false,
                 processing: false,
+                sample_rate: 0.0,
+                min_frames: 0,
                 max_frames: 0,
                 steady_time: 0,
                 in_port_buffers: Vec::new(),
@@ -1828,7 +1832,8 @@ mod imp {
         ) -> Result<(), DspError> {
             if !sample_rate.is_finite()
                 || sample_rate <= 0.0
-                || max_frames == 0
+                || min_frames == 0
+                || max_frames > i32::MAX as u32
                 || min_frames > max_frames
             {
                 return Err(DspError::InvalidConfig(
@@ -1864,6 +1869,8 @@ mod imp {
                 .into_iter()
                 .map(|ch| PortBuffers::new(ch, max_frames as usize))
                 .collect();
+            self.sample_rate = sample_rate;
+            self.min_frames = min_frames as usize;
             self.max_frames = max_frames as usize;
             self.steady_time = 0;
 
@@ -1948,23 +1955,25 @@ mod imp {
         }
 
         /// Processes an interleaved `Block` with additional sample-accurate input events, returning output events.
+        /// Invalid queued batches are discarded. On failure, the block stays dry and no
+        /// output events are published. Native plugin state cannot be rolled back.
         pub fn process_block_with_events(
             &mut self,
             block: &mut Block,
             events: &[ClapEvent],
         ) -> Result<Vec<ClapEvent>, DspError> {
+            self.last_output_events.clear();
             if !self.activated {
                 return Err(DspError::PluginError("plugin is not activated".into()));
             }
-            if !self.processing {
-                self.start_processing()?;
-            }
             let frames = block.frames();
             let channels = block.channels();
-            if frames > self.max_frames {
+            if !(self.min_frames..=self.max_frames).contains(&frames)
+                || f64::from(block.sample_rate()) != self.sample_rate
+            {
                 return Err(DspError::BlockMismatch(format!(
-                    "block frames ({frames}) exceed activated max_frames ({})",
-                    self.max_frames
+                    "{frames} frames at {} Hz outside activated {}..={} frames at {} Hz",
+                    block.sample_rate(), self.min_frames, self.max_frames, self.sample_rate
                 )));
             }
             if let Some(main_in) = self.in_port_buffers.first()
@@ -1987,6 +1996,24 @@ mod imp {
                 )));
             }
 
+            let invalid = |event: &ClapEvent| {
+                event.time() as usize >= frames || match event {
+                    ClapEvent::ParamValue { value, .. } => !value.is_finite(),
+                    ClapEvent::ParamMod { amount, .. } => !amount.is_finite(),
+                    ClapEvent::NoteOn { velocity, .. } | ClapEvent::NoteOff { velocity, .. } => !velocity.is_finite(),
+                    _ => false,
+                }
+            };
+            if self.pending_events.iter().any(invalid) {
+                self.pending_events.clear();
+                return Err(DspError::InvalidConfig("invalid queued CLAP event batch".into()));
+            }
+            if events.iter().any(invalid) {
+                return Err(DspError::InvalidConfig("invalid CLAP event for block".into()));
+            }
+            if !self.processing {
+                self.start_processing()?;
+            }
             let samples = block.samples();
             let mut audio_inputs = Vec::with_capacity(self.in_port_buffers.len());
             for (port_idx, port) in self.in_port_buffers.iter_mut().enumerate() {
@@ -2077,8 +2104,18 @@ mod imp {
                 )));
             }
 
-            self.steady_time = self.steady_time.saturating_add(frames as i64);
+            if !(CLAP_PROCESS_CONTINUE..=CLAP_PROCESS_SLEEP).contains(&status) {
+                return Err(DspError::PluginError(format!(
+                    "unexpected process status {status} for '{}'", self.identity.id
+                )));
+            }
             let out_port = &self.out_port_buffers[0];
+            if out_port.channels.iter().any(|ch| ch[..frames].iter().any(|x| !x.is_finite())) {
+                return Err(DspError::PluginError(format!(
+                    "non-finite audio from '{}'", self.identity.id
+                )));
+            }
+            self.steady_time = self.steady_time.saturating_add(frames as i64);
             let out_samples = block.samples_mut();
             for f in 0..frames {
                 for ch in 0..channels {

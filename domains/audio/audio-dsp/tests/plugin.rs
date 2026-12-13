@@ -26,10 +26,7 @@ impl TempDirGuard {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-        if path.exists() {
-            let _ = fs::remove_dir_all(&path);
-        }
-        fs::create_dir_all(&path).expect("create temp dir for CLAP C test");
+        fs::create_dir(&path).expect("reserve fresh temp dir for CLAP C test");
         Self { path }
     }
 
@@ -177,6 +174,25 @@ fn plugin_loads_and_reports_identity() {
     let missing = resolve_plugin_by_name("no_such_plugin_a27")
         .expect_err("missing plugin name must fail");
     assert!(matches!(missing, DspError::PluginError(_)));
+}
+
+#[test]
+fn plugin_enforces_negotiated_block_before_processing() {
+    let path = resolve_plugin_by_name("test_gain").unwrap();
+    let mut plugin = ClapPluginInstance::load(&path).unwrap();
+    let mut valid = Block::from_interleaved(64, 2, 48_000, vec![0.75; 128]).unwrap();
+    assert!(matches!(plugin.process_block(&mut valid), Err(DspError::PluginError(_))));
+    assert!(matches!(plugin.activate(48_000.0, 0, 64), Err(DspError::InvalidConfig(_))));
+    plugin.activate(48_000.0, 32, 64).unwrap();
+    for (frames, channels, rate) in [(31, 2, 48_000), (65, 2, 48_000), (64, 1, 48_000), (64, 2, 44_100)] {
+        let mut bad = Block::new(frames, channels, rate).unwrap();
+        bad.samples_mut().fill(0.25);
+        let dry = bad.clone();
+        assert!(matches!(plugin.process_block(&mut bad), Err(DspError::BlockMismatch(_))));
+        assert_eq!(bad, dry);
+    }
+    plugin.process_block(&mut valid).unwrap();
+    assert_eq!(valid.samples(), &[0.375; 128]);
 }
 
 #[test]
@@ -557,6 +573,7 @@ fn real_c_clap_plugin_full_host_roundtrip() {
 
     let c_plugin_source = r#"
 #include <clap/clap.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -860,6 +877,14 @@ static clap_process_status CLAP_ABI plugin_process(
     const clap_audio_buffer_t *in_buf = &process->audio_inputs[0];
     clap_audio_buffer_t *out_buf = &process->audio_outputs[0];
     if (!in_buf->data32 || !out_buf->data32) return CLAP_PROCESS_ERROR;
+    // Out-of-band input markers exercise failures after touching plugin output.
+    float marker = in_buf->data32[0][0];
+    if (marker == -9 || marker == -10 || marker == -11) {
+        out_buf->data32[0][0] = NAN;
+        if (marker == -9) return CLAP_PROCESS_ERROR;
+        if (marker == -10) return 99;
+        return CLAP_PROCESS_CONTINUE;
+    }
 
     uint32_t channels = in_buf->channel_count < out_buf->channel_count
         ? in_buf->channel_count
@@ -1107,6 +1132,21 @@ CLAP_EXPORT const clap_plugin_entry_t clap_entry = {
         key: -1,
         flags: CLAP_EVENT_IS_LIVE,
     }];
+    let mut late = mid_events[0].clone();
+    let ClapEvent::ParamValue { time, .. } = &mut late else { unreachable!() };
+    *time = FRAMES as u32;
+    assert!(matches!(
+        plugin.process_block_with_events(&mut block2, &[late]),
+        Err(DspError::InvalidConfig(_))
+    ));
+    assert_eq!(block2.samples(), input_samples);
+    let mut invalid = mid_events[0].clone();
+    let ClapEvent::ParamValue { value, .. } = &mut invalid else { unreachable!() };
+    *value = f64::NAN;
+    plugin.queue_event(invalid);
+    assert!(matches!(plugin.process_block(&mut block2), Err(DspError::InvalidConfig(_))));
+    assert_eq!(block2.samples(), input_samples);
+    assert_eq!(plugin.get_param_value(100).unwrap(), 2.0);
     plugin
         .process_block_with_events(&mut block2, &mid_events)
         .expect("process block 2 with mid-block event");
@@ -1123,6 +1163,17 @@ CLAP_EXPORT const clap_plugin_entry_t clap_entry = {
         }
     }
 
+    // Failures must leave the caller's block dry and clear the last event acknowledgement.
+    assert_eq!(plugin.last_output_events(), &[ClapEvent::ParamGestureEnd { time: 32, param_id: 100, flags: 0 }]);
+    for (marker, reason) in [(-9.0, "CLAP_PROCESS_ERROR"), (-10.0, "status 99"), (-11.0, "non-finite")] {
+        let mut dry = block2.clone();
+        dry.samples_mut()[0] = marker;
+        let mut attempt = dry.clone();
+        let error = plugin.process_block(&mut attempt).unwrap_err();
+        assert!(matches!(error, DspError::PluginError(ref msg) if msg.contains(reason)), "{error}");
+        assert_eq!(attempt, dry);
+        assert!(plugin.last_output_events().is_empty());
+    }
     // 6. Save state via clap.state, mutate/reset state, restore state, and verify identical audio!
     assert!(plugin.supports_state());
     plugin.stop_processing();
