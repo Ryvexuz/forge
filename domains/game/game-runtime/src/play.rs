@@ -272,6 +272,7 @@ pub struct PlayableGame {
     footstep_phase_accum: f32,
     drone_alert_cooldowns: Vec<f32>,
     mission_complete_emitted: bool,
+    habit: bool,
     hot_reload_toast_timer: f32,
     sim_tick: u64,
     depth_buf: Vec<f32>,
@@ -293,8 +294,75 @@ impl PlayableGame {
     }
 
     pub fn from_level(level: Option<&PlayableLevel>, corrupt_mode: bool) -> Self {
-        let biome_theme = level.map_or_else(BiomeTheme::default, BiomeTheme::from_level);
-        let (dag, gi_grid, terrain_heights) = build_level_scene(level, &biome_theme);
+        Self::build(level, corrupt_mode, false)
+    }
+
+    /// Check the standalone ground placements understood by Habit.
+    pub fn validate_habit(level: &PlayableLevel) -> Result<(), String> {
+        use LevelEntityKind::*;
+        level.validate().map_err(|e| e.to_string())?;
+        if level.terrain_world_size != TERRAIN_WORLD_SIZE || level.terrain_height_scale != TERRAIN_HEIGHT_SCALE
+            || level.heightfield.is_some()
+            || level.entities.len() > 256 || level.sculpt_stamps.len() > 256
+        {
+            return Err("Habit needs a 96 m field and at most 256 placements and 256 stamps".into());
+        }
+        for (i, st) in level.sculpt_stamps.iter().enumerate() {
+            if st.center.iter().any(|a| a.abs() > WORLD_HALF)
+                || !(0.001..=TERRAIN_WORLD_SIZE).contains(&st.radius)
+                || st.delta_y.abs() > TERRAIN_WORLD_SIZE
+            {
+                return Err(format!("Habit terrain stamp {i} outside field or brush limits"));
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut spawn = None;
+        for e in &level.entities {
+            if e.id == 0 || !ids.insert(e.id) {
+                return Err(format!("invalid or duplicate Habit entity ID {}", e.id));
+            }
+            if e.pos[0].abs() > WORLD_HALF - 2.0 || e.pos[2].abs() > WORLD_HALF - 2.0
+                || e.pos[1] != 0.0 || e.speed != 0.0 || (e.kind != Prop && e.yaw != 0.0)
+            {
+                return Err(format!("invalid ground placement for Habit entity {}", e.id));
+            }
+            match e.kind {
+                PlayerSpawn => {
+                    if spawn.replace(e.pos).is_some() {
+                        return Err("multiple Habit spawns".into());
+                    }
+                }
+                PatrolDrone => return Err("Habit only accepts spawn, crystal and prop".into()),
+                _ => {}
+            }
+        }
+        if spawn != Some(level.player_spawn) || !level.entities.iter().any(|e| e.kind == Crystal) {
+            return Err("Habit requires one matching spawn and at least one crystal".into());
+        }
+        Ok(())
+    }
+
+    /// Authored Habit sessions use a flat sculptable field with only the placed
+    /// objects. A missing or inaccessible objective never launches the demo.
+    pub fn from_habit(level: &PlayableLevel) -> Result<Self, String> {
+        Self::validate_habit(level)?;
+        let game = Self::build(Some(level), false, true);
+        let start = world_to_cell(game.player_pos[0], game.player_pos[2]);
+        for e in level.entities.iter().filter(|e| e.kind == LevelEntityKind::Crystal) {
+            if game.world.nav.astar_path(start, world_to_cell(e.pos[0], e.pos[2])).is_none() {
+                return Err(format!("no walkable path from spawn to crystal {} ({})", e.id, e.name));
+            }
+        }
+        Ok(game)
+    }
+
+    fn build(level: Option<&PlayableLevel>, corrupt_mode: bool, habit: bool) -> Self {
+        let biome_theme = match level {
+            Some(level) if habit => BiomeTheme::from_biome(level.biome),
+            Some(level) => BiomeTheme::from_level(level),
+            None => BiomeTheme::default(),
+        };
+        let (dag, gi_grid, terrain_heights) = build_level_scene(level, &biome_theme, habit);
 
         let cut_config = CutConfig {
             target_err_px: 1.5,
@@ -313,11 +381,13 @@ impl PlayableGame {
             ("actors/patrol_drone.mesh", AssetKind::Mesh, b"drone_mk2_v1".as_slice()),
             ("materials/runner_armor.mat", AssetKind::Material, b"cobalt_pbr".as_slice()),
         ];
-        for (uri, kind, payload) in asset_specs {
-            let aid = live_doc
-                .db
-                .upsert(uri, kind, payload.to_vec(), BTreeMap::new());
-            asset_ids.insert(uri.to_string(), aid);
+        if !habit {
+            for (uri, kind, payload) in asset_specs {
+                let aid = live_doc
+                    .db
+                    .upsert(uri, kind, payload.to_vec(), BTreeMap::new());
+                asset_ids.insert(uri.to_string(), aid);
+            }
         }
         let asset_count = asset_ids.len();
 
@@ -364,6 +434,7 @@ impl PlayableGame {
             footstep_phase_accum: 0.0,
             drone_alert_cooldowns: Vec::new(),
             mission_complete_emitted: false,
+            habit,
             hot_reload_toast_timer: 0.0,
             sim_tick: 0,
             depth_buf: vec![0.0; GAME_WIDTH * GAME_HEIGHT],
@@ -408,9 +479,11 @@ impl PlayableGame {
 
     /// Hot-reloads a `PlayableLevel` into the active game session, rebuilding terrain/DAG/GI
     /// and resetting entities while preserving the host window.
+    /// This selects legacy BSLEVEL behavior. Restart a Habit project through its editor instead.
     pub fn reload_level(&mut self, level: &PlayableLevel) {
         self.biome_theme = BiomeTheme::from_level(level);
-        let (dag, gi_grid, terrain_heights) = build_level_scene(Some(level), &self.biome_theme);
+        self.habit = false;
+        let (dag, gi_grid, terrain_heights) = build_level_scene(Some(level), &self.biome_theme, false);
         self.dag = dag;
         self.gi_grid = gi_grid;
         self.terrain_heights = terrain_heights;
@@ -460,7 +533,7 @@ impl PlayableGame {
                 .filter(|e| e.kind == LevelEntityKind::Crystal)
                 .map(|e| [e.pos[0], e.pos[2]])
                 .collect();
-            if crystals.is_empty() {
+            if !self.habit && crystals.is_empty() {
                 crystals = default_crystals.clone();
             }
             let mut drones: Vec<(Vec<(usize, usize)>, f32)> = lvl
@@ -477,7 +550,7 @@ impl PlayableGame {
                     (wps, e.speed.max(3.5))
                 })
                 .collect();
-            if drones.is_empty() {
+            if !self.habit && drones.is_empty() {
                 drones = default_loops.clone();
             }
             let props: Vec<(u64, String, [f32; 3], f32)> = lvl
@@ -493,11 +566,12 @@ impl PlayableGame {
 
         let (prop_radius_default, prop_height_default) = prop_dimensions(self.biome_theme.prop_kind);
 
-        // Keep spawn, crystal cells, and drone patrol vertices passable.
-        let spawn_cell = world_to_cell(spawn_xz[0], spawn_xz[1]);
-        unblock_pad(&mut nav, spawn_cell);
-        for &[cx, cz] in &crystal_xz {
-            unblock_pad(&mut nav, world_to_cell(cx, cz));
+        // Demo layouts can carve paths. Authored Habit levels must stand on their own.
+        if !self.habit {
+            unblock_pad(&mut nav, world_to_cell(spawn_xz[0], spawn_xz[1]));
+            for &[cx, cz] in &crystal_xz {
+                unblock_pad(&mut nav, world_to_cell(cx, cz));
+            }
         }
         for (loop_wps, _) in &drone_specs {
             for &wp in loop_wps {
@@ -550,9 +624,9 @@ impl PlayableGame {
         let start_y = self.terrain_height_at(spawn_xz[0], spawn_xz[1]);
         self.player_pos = [spawn_xz[0], start_y, spawn_xz[1]];
         self.player_vel = [0.0, 0.0, 0.0];
-        let first_dx = crystal_xz[0][0] - spawn_xz[0];
-        let first_dz = crystal_xz[0][1] - spawn_xz[1];
-        let initial_yaw = first_dx.atan2(-first_dz);
+        let initial_yaw = crystal_xz.first().map_or(0.0, |c| {
+            (c[0] - spawn_xz[0]).atan2(spawn_xz[1] - c[1])
+        });
         self.player_yaw = initial_yaw;
         self.cam_yaw = initial_yaw;
         self.cam_pitch = 0.24;
@@ -950,6 +1024,18 @@ impl PlayableGame {
             }
         }
 
+        if self.habit {
+            let (c, r) = world_to_cell(self.player_pos[0], self.player_pos[2]);
+            if self.world.nav.is_blocked(c, r) {
+                self.player_pos[0] = prev_x;
+                self.player_pos[2] = prev_z;
+                self.player_vel[0] = 0.0;
+                self.player_vel[2] = 0.0;
+                if self.grounded {
+                    self.player_pos[1] = self.terrain_height_at(prev_x, prev_z);
+                }
+            }
+        }
         let step_dx = self.player_pos[0] - prev_x;
         let step_dz = self.player_pos[2] - prev_z;
         let step_horiz = (step_dx * step_dx + step_dz * step_dz).sqrt();
@@ -2117,8 +2203,13 @@ fn sample_heights_at(heights: &[f32], x: f32, z: f32) -> f32 {
 fn build_level_scene(
     level: Option<&PlayableLevel>,
     theme: &BiomeTheme,
+    habit: bool,
 ) -> (ClusterDag, VoxelGiGrid, Vec<f32>) {
-    let mut terrain = if let Some(lvl) = level
+    let mut terrain = if habit {
+        let n = TERRAIN_GRID_N + 1;
+        SourceMesh::from_heightfield(n, n, &vec![0.0; n * n], TERRAIN_WORLD_SIZE, TERRAIN_HEIGHT_SCALE)
+            .expect("fixed flat Habit field")
+    } else if let Some(lvl) = level
         && let Some(ref hf) = lvl.heightfield
     {
         let vx = TERRAIN_GRID_N + 1;
@@ -2177,15 +2268,6 @@ fn build_level_scene(
         }
     }
 
-    let mut canopy = SourceMesh::canopy_forest(theme.canopy_trees, theme.canopy_seed);
-    if theme.biome != LevelBiome::Alpine {
-        for c in &mut canopy.colors {
-            c[0] = (c[0] * theme.canopy_tint[0]).clamp(0.0, 1.0);
-            c[1] = (c[1] * theme.canopy_tint[1]).clamp(0.0, 1.0);
-            c[2] = (c[2] * theme.canopy_tint[2]).clamp(0.0, 1.0);
-        }
-    }
-
     let mut props_mesh = SourceMesh {
         positions: Vec::new(),
         normals: Vec::new(),
@@ -2220,11 +2302,24 @@ fn build_level_scene(
         }
     }
 
-    let dag = if props_mesh.indices.is_empty() {
-        ClusterDag::build_multi(&[&terrain, &canopy])
-    } else {
-        ClusterDag::build_multi(&[&terrain, &canopy, &props_mesh])
-    };
+    let mut meshes = vec![&terrain];
+    let canopy;
+    if !habit {
+        let mut trees = SourceMesh::canopy_forest(theme.canopy_trees, theme.canopy_seed);
+        if theme.biome != LevelBiome::Alpine {
+            for c in &mut trees.colors {
+                c[0] = (c[0] * theme.canopy_tint[0]).clamp(0.0, 1.0);
+                c[1] = (c[1] * theme.canopy_tint[1]).clamp(0.0, 1.0);
+                c[2] = (c[2] * theme.canopy_tint[2]).clamp(0.0, 1.0);
+            }
+        }
+        canopy = trees;
+        meshes.push(&canopy);
+    }
+    if !props_mesh.indices.is_empty() {
+        meshes.push(&props_mesh);
+    }
+    let dag = ClusterDag::build_multi(&meshes);
 
     let mut gi_grid = VoxelGiGrid::new(26, 10, 26, [-52.0, -2.0, -52.0], 4.0);
     if let Some(level0) = dag.levels.first() {

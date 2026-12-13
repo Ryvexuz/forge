@@ -7,6 +7,9 @@ use game_runtime::{GameRuntime, NavGrid};
 use live_link::LiveDocument;
 use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
 
+mod habit;
+pub use habit::{HabitPie, HabitProject};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
     pub id: u64,
