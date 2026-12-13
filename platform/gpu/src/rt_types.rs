@@ -177,6 +177,39 @@ pub struct GpuTextureAtlas {
     pub(crate) texels: Vec<[f32; 4]>,
 }
 
+// WGSL and the CPU sampler address floor-halved levels. For a source axis
+// of length 2n+1, output i spans [2i+i/n, 2i+2+(i+1)/n). The three
+// integer overlap lengths below use units of 1/n of a source texel.
+fn area_mip_texel(src: &[[f32; 4]], w: u32, h: u32, x: u32, y: u32) -> [f32; 4] {
+    fn weights(size: u32, i: u32) -> [u32; 3] {
+        match size {
+            1 => [1, 0, 0],
+            s if s % 2 == 0 => [1, 1, 0],
+            s => [s / 2 - i, s / 2, i + 1],
+        }
+    }
+
+    let mut sums = [0.0_f64; 4];
+    let mut area = 0.0;
+    for (dy, wy) in weights(h, y).into_iter().enumerate() {
+        if wy == 0 {
+            break;
+        }
+        for (dx, wx) in weights(w, x).into_iter().enumerate() {
+            if wx == 0 {
+                break;
+            }
+            let weight = f64::from(wx) * f64::from(wy);
+            let index = (2 * y as usize + dy) * w as usize + 2 * x as usize + dx;
+            for (sum, value) in sums.iter_mut().zip(src[index]) {
+                *sum += weight * f64::from(value);
+            }
+            area += weight;
+        }
+    }
+    sums.map(|v| (v / area) as f32)
+}
+
 impl GpuTextureAtlas {
     #[must_use]
     pub fn new() -> Self {
@@ -290,10 +323,15 @@ impl GpuTextureAtlas {
             let nw = (w / 2).max(1);
             let nh = (h / 2).max(1);
             let mut next = Vec::with_capacity((nw * nh) as usize);
+            let odd = (w > 1 && w % 2 != 0) || (h > 1 && h % 2 != 0);
             for y in 0..nh {
                 let y0 = (y * 2).min(h - 1);
                 let y1 = (y * 2 + 1).min(h - 1);
                 for x in 0..nw {
+                    if odd {
+                        next.push(area_mip_texel(&cur, w, h, x, y));
+                        continue;
+                    }
                     let x0 = (x * 2).min(w - 1);
                     let x1 = (x * 2 + 1).min(w - 1);
                     let c00 = cur[(y0 * w + x0) as usize];
@@ -2283,4 +2321,64 @@ pub(crate) fn refract3(uv: [f32; 3], n: [f32; 3], eta: f32) -> [f32; 3] {
     let r_perp = mul3_s(add3(uv, mul3_s(n, cos_t)), eta);
     let k = (1.0 - dot3(r_perp, r_perp)).max(0.0);
     add3(r_perp, mul3_s(n, -k.sqrt()))
+}
+
+#[cfg(test)]
+mod mip_tests {
+    use super::*;
+
+    #[test]
+    fn thin_srgb_mips_keep_the_last_texel_and_linear_alpha() {
+        for (width, height) in [(3, 1), (1, 3)] {
+            let mut atlas = GpuTextureAtlas::new();
+            let tex = atlas
+                .add_rgba8(
+                    GpuTextureDesc {
+                        width,
+                        height,
+                        filter: GpuTextureFilter::Trilinear,
+                        format: GpuTextureFormat::Rgba8Srgb,
+                        ..Default::default()
+                    },
+                    &[0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255],
+                )
+                .unwrap();
+            for (lod, value) in [(0.5, 1.0 / 6.0), (1.0, 1.0 / 3.0)] {
+                assert_eq!(
+                    atlas.sample_rgba(tex, [0.5; 2], lod),
+                    [value, 0., 0., value]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn odd_mips_split_center_texels_and_preserve_the_final_mean() {
+        let mut atlas = GpuTextureAtlas::new();
+        // 5x3 -> 2x1 splits column two evenly between the two equal-area cells.
+        let pixels: Vec<_> = (0..15)
+            .map(|i| {
+                [
+                    i as f32,
+                    if i == 14 { 15.0 } else { 0.0 },
+                    if i == 7 { 15.0 } else { 0.0 },
+                    (i / 5) as f32 / 2.0,
+                ]
+            })
+            .collect();
+        let id = atlas
+            .add_rgba32f(
+                GpuTextureDesc {
+                    width: 5,
+                    height: 3,
+                    filter: GpuTextureFilter::Nearest,
+                    ..Default::default()
+                },
+                &pixels,
+            )
+            .unwrap();
+        assert_eq!(atlas.sample_rgba(id, [0.25, 0.5], 1.), [5.8, 0., 1., 0.5]);
+        assert_eq!(atlas.sample_rgba(id, [0.75, 0.5], 1.), [8.2, 2., 1., 0.5]);
+        assert_eq!(atlas.sample_rgba(id, [0.5; 2], 2.), [7., 1., 1., 0.5]);
+    }
 }
