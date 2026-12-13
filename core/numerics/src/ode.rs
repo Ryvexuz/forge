@@ -80,6 +80,8 @@ where
 }
 
 /// Adaptive Dormand-Prince RK45 solver on `[t0, t1]`.
+/// `max_steps` limits trial steps, including rejected trials. An accepted
+/// step reaching `t1` completes the integration even on the final attempt.
 pub fn rk45<F>(
     mut rhs: F,
     t0: f64,
@@ -108,7 +110,7 @@ where
     let n = y0.len();
     let mut t = t0;
     let mut y = y0.to_vec();
-    let mut h = ((t1 - t0) * 0.01).min(0.05);
+    let mut h = ((t1 - t0) * 0.01).min(0.05).max(t0.next_up() - t0);
     let mut ts = vec![t];
     let mut ys = vec![y.clone()];
 
@@ -161,13 +163,14 @@ where
     };
     let mut k1 = rhs(t, &y);
     check_rhs(&k1)?;
-    for _ in 0..max_steps {
-        if t >= t1 {
-            return Ok(OdeSolution { t: ts, y: ys });
+    for attempt in 0..max_steps {
+        // Integrate the time increment we can actually represent. A retry
+        // smaller than the clock resolution must not advance y at fixed t.
+        let next_t = (t + h).min(t1);
+        if next_t <= t {
+            return Err(NumericsError::DidNotConverge { iterations: attempt });
         }
-        if t + h > t1 {
-            h = t1 - t;
-        }
+        h = next_t - t;
         let mut stage = vec![0.0; n];
         for i in 0..n {
             stage[i] = y[i] + h * a21 * k1[i];
@@ -193,7 +196,7 @@ where
             stage[i] =
                 y[i] + h * (a61 * k1[i] + a62 * k2[i] + a63 * k3[i] + a64 * k4[i] + a65 * k5[i]);
         }
-        let k6 = rhs(t + h, &stage);
+        let k6 = rhs(next_t, &stage);
         check_rhs(&k6)?;
 
         let mut y_next = vec![0.0; n];
@@ -203,7 +206,7 @@ where
                 return Err(NumericsError::InvalidInput("rk45 step produced non-finite state"));
             }
         }
-        let k7 = rhs(t + h, &y_next);
+        let k7 = rhs(next_t, &y_next);
         check_rhs(&k7)?;
 
         let mut err_norm = 0.0_f64;
@@ -218,11 +221,14 @@ where
         }
 
         if err_norm <= 1.0 {
-            t += h;
+            t = next_t;
             y = y_next;
             k1 = k7;
             ts.push(t);
             ys.push(y.clone());
+            if t == t1 {
+                return Ok(OdeSolution { t: ts, y: ys });
+            }
         }
         let factor = if err_norm == 0.0 {
             5.0

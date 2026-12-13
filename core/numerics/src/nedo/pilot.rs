@@ -784,10 +784,13 @@ fn fairing_assemble_hessian_csr(problem: &MeshFairingProblem, pos: &[f64]) -> (C
         let dir = [dx / d, dy / d, dz / d];
         let k_axial = bw * (l0 / d).min(1.0);
         let mut block = [[0.0_f64; 3]; 3];
+        // Mirror the axial outer product before summing contributions from
+        // different edges. Cancellation can magnify independent roundoff.
         for r in 0..3 {
-            for c in 0..3 {
+            for c in 0..=r {
                 let diag = if r == c { k_iso } else { 0.0 };
                 block[r][c] = (diag + k_axial * dir[r] * dir[c]).max(if r == c { 1.0e-8 } else { -1.0e9 });
+                block[c][r] = block[r][c];
             }
         }
         let pin_a = problem.pinned[a];

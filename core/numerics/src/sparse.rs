@@ -1,6 +1,6 @@
 //! Compressed Sparse Row (CSR) matrix, iterative solvers (CG, BiCGSTAB), and `faer` sparse direct solvers.
 
-use crate::dense::DVector;
+use crate::dense::{DVector, check_cholesky_pair};
 use crate::NumericsError;
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
@@ -364,12 +364,21 @@ pub struct SparseCholeskyFactor {
 
 impl SparseCholeskyFactor {
     /// Compute symbolic + numeric `LL^T` factorization of a square symmetric positive definite CSR matrix.
+    /// Both triangles must be supplied. Missing entries are zero and mirrored
+    /// values have the same relative roundoff allowance as dense Cholesky.
     pub fn factorize(matrix: &CsrMatrix) -> Result<Self, NumericsError> {
         if matrix.rows != matrix.cols {
             return Err(NumericsError::NotSquare);
         }
         let n = matrix.rows;
         let mat = matrix.to_faer_csc()?;
+        // Check the assembled matrix so duplicate triplets are already summed.
+        for entry in mat.triplet_iter() {
+            if entry.row != entry.col {
+                let mirror = mat.get(entry.col, entry.row).copied().unwrap_or(0.0);
+                check_cholesky_pair(*entry.val, mirror)?;
+            }
+        }
         let symbolic = SymbolicLlt::try_new(mat.symbolic(), Side::Lower)
             .map_err(|_| NumericsError::NotPositiveDefinite)?;
         let llt = Llt::try_new_with_symbolic(symbolic, mat.as_ref(), Side::Lower)

@@ -125,13 +125,16 @@ pub fn solve_tet3d_elasticity(
             }
         }
         let mut ke = [0.0_f64; 144];
+        // D is symmetric. Compute each stiffness pair once so both global
+        // entries receive the same rounded contribution from this element.
         for r in 0..12 {
-            for c in 0..12 {
+            for c in 0..=r {
                 let mut sum = 0.0;
                 for m in 0..6 {
                     sum += b[m][r] * db[m][c];
                 }
                 ke[r * 12 + c] = sum * vol;
+                ke[c * 12 + r] = ke[r * 12 + c];
             }
         }
         let dofs = [

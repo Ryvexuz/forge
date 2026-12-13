@@ -8,6 +8,15 @@ use crate::NumericsError;
 use faer::linalg::solvers::{DenseSolveCore, Solve, SolveLstsq};
 use faer::{Mat, MatRef, Side};
 
+// A few rounding operations in assembly may differ between mirrored entries.
+// No absolute floor: a missing mirror must not pass just because the units are small.
+pub(crate) fn check_cholesky_pair(a: f64, b: f64) -> Result<(), NumericsError> {
+    if (a - b).abs() > (8.0 * f64::EPSILON) * a.abs().max(b.abs()) {
+        return Err(NumericsError::NotPositiveDefinite);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DVector {
     pub data: Vec<f64>,
@@ -346,20 +355,32 @@ impl DMatrix {
         Ok(inv)
     }
 
-    /// Cholesky decomposition `A = L * L^T` for symmetric positive definite matrices (`faer`-backed).
+    fn check_cholesky_matrix(&self) -> Result<(), NumericsError> {
+        if self.rows != self.cols {
+            return Err(NumericsError::NotSquare);
+        }
+        if self.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
+        }
+        for i in 0..self.rows {
+            for j in 0..i {
+                check_cholesky_pair(self[(i, j)], self[(j, i)])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cholesky decomposition `A = L * L^T` for a full symmetric positive definite matrix.
+    /// Mirrored entries must agree within eight machine epsilons relative to
+    /// the larger magnitude. The lower triangle is used after validation.
     pub fn cholesky(&self) -> Result<Self, NumericsError> {
         self.cholesky_faer()
     }
 
     /// `faer`-backed Cholesky decomposition `A = L * L^T`.
     pub fn cholesky_faer(&self) -> Result<Self, NumericsError> {
-        if self.rows != self.cols {
-            return Err(NumericsError::NotSquare);
-        }
+        self.check_cholesky_matrix()?;
         let n = self.rows;
-        if self.data.iter().any(|x| !x.is_finite()) {
-            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
-        }
         if n == 0 {
             return Ok(Self::zeros(0, 0));
         }
@@ -383,12 +404,7 @@ impl DMatrix {
 
     /// Reference `std`-only Cholesky decomposition `A = L * L^T`.
     pub fn cholesky_std(&self) -> Result<Self, NumericsError> {
-        if self.rows != self.cols {
-            return Err(NumericsError::NotSquare);
-        }
-        if self.data.iter().any(|x| !x.is_finite()) {
-            return Err(NumericsError::InvalidInput("matrix contains non-finite values"));
-        }
+        self.check_cholesky_matrix()?;
         let n = self.rows;
         let mut l = Self::zeros(n, n);
         for i in 0..n {
@@ -414,6 +430,7 @@ impl DMatrix {
         Ok(l)
     }
 
+    /// Solve `A x = b` with the full-matrix symmetry checks of [Self::cholesky].
     pub fn solve_cholesky(&self, b: &DVector) -> Result<DVector, NumericsError> {
         self.solve_cholesky_faer(b)
     }
@@ -428,9 +445,10 @@ impl DMatrix {
                 got: format!("{}", b.len()),
             });
         }
-        if self.data.iter().any(|x| !x.is_finite()) || b.data.iter().any(|x| !x.is_finite()) {
-            return Err(NumericsError::InvalidInput("matrix or rhs contains non-finite values"));
+        if b.data.iter().any(|x| !x.is_finite()) {
+            return Err(NumericsError::InvalidInput("rhs contains non-finite values"));
         }
+        self.check_cholesky_matrix()?;
         if self.rows == 0 {
             return Ok(DVector::zeros(0));
         }
