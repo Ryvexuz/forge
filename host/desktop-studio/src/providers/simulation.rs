@@ -52,6 +52,8 @@ pub struct FemPipelineResult {
     pub rms_von_mises_pa: f64,
     pub peak_position_m: Option<[f64; 3]>,
     pub refinement: Option<MeshComparison>,
+    pub equilibrium: FemEquilibrium,
+    /// Preview only. Yield divided by the recovered peak, with no convergence or certification claim.
     pub safety_factor: Option<f64>,
     /// Separate Euler-Bernoulli references. No 3D modal solve is performed.
     pub beam_model: Option<&'static str>,
@@ -69,6 +71,10 @@ pub struct MeshComparison {
     pub peak_pa: f64,
     pub rms_pa: f64,
     pub max_y_m: f64,
+    pub loaded_mean_deflection_m: f64,
+    pub max_y_change_pct: Option<f64>,
+    pub loaded_mean_change_pct: Option<f64>,
+    pub equilibrium: FemEquilibrium,
     pub peak_position_m: Option<[f64; 3]>,
     pub peak_change_pct: Option<f64>,
     pub rms_change_pct: Option<f64>,
@@ -82,11 +88,98 @@ impl MeshComparison {
             peak_pa: fine.max_von_mises_pa,
             rms_pa: fine.rms_von_mises_pa,
             max_y_m: fine.tet_max_deflection_m,
+            loaded_mean_deflection_m: fine.loaded_mean_deflection_m,
+            max_y_change_pct: percent(base.tet_max_deflection_m, fine.tet_max_deflection_m),
+            loaded_mean_change_pct: percent(base.loaded_mean_deflection_m, fine.loaded_mean_deflection_m),
+            equilibrium: fine.equilibrium,
             peak_position_m: fine.peak_position_m,
             peak_change_pct: percent(base.max_von_mises_pa, fine.max_von_mises_pa),
             rms_change_pct: percent(base.rms_von_mises_pa, fine.rms_von_mises_pa),
         }
     }
+}
+
+/// SI resultants of the assembled nodal loads and support reactions.
+/// Moments use the lower corner of the Y-up solver box, not the body center.
+#[derive(Debug, Clone, Copy)]
+pub struct FemEquilibrium {
+    pub applied_force_n: FemVec3,
+    pub applied_moment_about_origin_nm: FemVec3,
+    pub left_reaction_n: FemVec3,
+    pub right_reaction_n: FemVec3,
+    pub reaction_moment_about_origin_nm: FemVec3,
+}
+
+impl FemEquilibrium {
+    pub fn force_residual_n(&self) -> FemVec3 {
+        self.applied_force_n + self.left_reaction_n + self.right_reaction_n
+    }
+
+    pub fn moment_residual_nm(&self) -> FemVec3 {
+        self.applied_moment_about_origin_nm + self.reaction_moment_about_origin_nm
+    }
+
+    fn check(&self, requested: FemVec3, center: FemVec3, span: f64) -> Result<(), String> {
+        // Test both the requested load and equilibrium. A misplaced or omitted
+        // traction could balance its own reactions while solving the wrong case.
+        let force_tol = 1e-7 * requested.length_hypot();
+        let moment_tol = force_tol * span;
+        let within = |v: FemVec3, tol: f64| tol.is_finite() && v.length_hypot() <= tol;
+        if !within(self.applied_force_n - requested, force_tol)
+            || !within(self.applied_moment_about_origin_nm - center.cross(requested), moment_tol)
+        {
+            return Err("FEM applied force or moment disagrees with requested load".into());
+        }
+        if !within(self.force_residual_n(), force_tol)
+            || !within(self.moment_residual_nm(), moment_tol)
+        {
+            return Err("FEM reactions violate force or moment equilibrium".into());
+        }
+        Ok(())
+    }
+
+    fn export(&self, fields: &mut BTreeMap<String, Json>) {
+        for (name, value) in [
+            ("applied_force_n", self.applied_force_n),
+            ("applied_moment_about_origin_nm", self.applied_moment_about_origin_nm),
+            ("left_reaction_n", self.left_reaction_n),
+            ("right_reaction_n", self.right_reaction_n),
+            ("reaction_moment_about_origin_nm", self.reaction_moment_about_origin_nm),
+            ("force_residual_n", self.force_residual_n()),
+            ("moment_residual_nm", self.moment_residual_nm()),
+        ] {
+            fields.insert(name.into(), Json::Array(value.to_array().map(Json::Float).to_vec()));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn equilibrium_rejects_a_balanced_wrong_load_and_independent_reaction_faults() {
+    // Start with the exact resultants for a centered load on a pin and roller.
+    let force = FemVec3::new(0., -1000., 0.);
+    let center = FemVec3::new(1., 0.14, 0.05);
+    let balance = FemEquilibrium {
+        applied_force_n: force,
+        applied_moment_about_origin_nm: FemVec3::new(50., 0., -1000.),
+        left_reaction_n: FemVec3::Y * 500.,
+        right_reaction_n: FemVec3::Y * 500.,
+        reaction_moment_about_origin_nm: FemVec3::new(-50., 0., 1000.),
+    };
+    let check = |e: FemEquilibrium| e.check(force, center, 2.);
+    check(balance).unwrap();
+    let mut fault = balance;
+    fault.right_reaction_n += FemVec3::X;
+    assert!(check(fault).is_err());
+    fault = balance;
+    fault.reaction_moment_about_origin_nm += FemVec3::Z;
+    assert!(check(fault).is_err());
+    fault.applied_moment_about_origin_nm -= FemVec3::Z;
+    assert!(check(fault).unwrap_err().contains("requested"));
+    fault = balance;
+    fault.applied_force_n += FemVec3::X;
+    fault.left_reaction_n -= FemVec3::X;
+    assert!(check(fault).unwrap_err().contains("requested"));
 }
 
 const SOLVER: &str = "TET10 PREVIEW";
@@ -96,6 +189,7 @@ const REFINED_CELLS: [usize; 3] = [32, 4, 4];
 
 enum StudyTarget {
     Cad,
+    CheckCadMesh,
     Preset,
     CheckMesh,
 }
@@ -147,6 +241,23 @@ pub fn execute_real_fem_solve_with_spec(
     publish_study(sim, doc, part_id, dims_fem_m, material, StudyTarget::Cad)
 }
 
+/// Compare two meshes against an exact current CAD box revision.
+/// A superseded load case is stale even when its material and dimensions match.
+pub fn check_cad_fem_mesh(
+    sim: &mut SimStudioState,
+    doc: &mut LiveDocument,
+    expected: &PhysicalAssetRecord,
+) -> Result<FemPipelineResult, String> {
+    let part = doc.verified_part(&expected.part_id).map_err(|e| e.to_string())?;
+    if part != expected {
+        return Err("stale CAD study input".into());
+    }
+    publish_study(
+        sim, doc, &expected.part_id, expected.dimensions_m,
+        &expected.phys.material, StudyTarget::CheckCadMesh,
+    )
+}
+
 /// The combined export already owns the candidate and commits it after file I/O.
 pub(crate) fn solve_cad_candidate(
     sim: &mut SimStudioState,
@@ -163,8 +274,6 @@ struct Study {
     result: FemPipelineResult,
     profile_y: [f32; 16],
     stress_profile_pa: [f64; 16],
-    reactions_n: [FemVec3; 2],
-    reaction_moment_nm: FemVec3,
     constrained_dofs: usize,
     force_n: [f64; 3],
     load_location: &'static str,
@@ -303,6 +412,9 @@ fn compute_study(
     let solution = solid
         .solve(e_pa, nu, &dirichlet, &forces, &cfg)
         .map_err(|e| format!("FEM Tet10 solve failed: {e}"))?;
+    if solution.reactions_n.len() != dirichlet.len() {
+        return Err("incomplete FEM reactions".into());
+    }
     let mut reactions_n = [FemVec3::ZERO; 2];
     let mut reaction_moment_nm = FemVec3::ZERO;
     for (&(dof, _), &force) in dirichlet.iter().zip(&solution.reactions_n) {
@@ -312,6 +424,23 @@ fn compute_study(
         reactions_n[usize::from(pos.x == l_m)] += reaction;
         reaction_moment_nm += pos.cross(reaction);
     }
+    let mut equilibrium = FemEquilibrium {
+        applied_force_n: FemVec3::ZERO,
+        applied_moment_about_origin_nm: FemVec3::ZERO,
+        left_reaction_n: reactions_n[0],
+        right_reaction_n: reactions_n[1],
+        reaction_moment_about_origin_nm: reaction_moment_nm,
+    };
+    for &(node, force) in &forces {
+        equilibrium.applied_force_n += force;
+        equilibrium.applied_moment_about_origin_nm += solid.nodes()[node].cross(force);
+    }
+    let center = if case == BeamCase::SimplySupported {
+        FemVec3::new(l_m * 0.5, h_m, b_m * 0.5)
+    } else {
+        FemVec3::new(l_m, h_m * 0.5, b_m * 0.5)
+    };
+    equilibrium.check(total, center, l_m.max(h_m).max(b_m))?;
     let mut stress_profile_pa = [0.0_f64; 16];
     let mut peak_position_m = None;
     let mut peak = 0.0;
@@ -419,6 +548,7 @@ fn compute_study(
             rms_von_mises_pa: solution.rms_von_mises_pa,
             peak_position_m,
             refinement: None,
+            equilibrium,
             safety_factor,
             beam_model,
             beam_tip_deflection_m: tip,
@@ -428,8 +558,6 @@ fn compute_study(
             dof_count: u3d.len(),
         },
         profile_y,
-        reactions_n,
-        reaction_moment_nm,
         constrained_dofs: dirichlet.len(),
         stress_profile_pa,
         force_n,
@@ -471,11 +599,14 @@ impl Study {
         let mm = |meters: f64| Json::Float(meters * 1000.0);
         let cells = |v: [usize; 3]| Json::Array(v.map(|n| Json::Int(n as i64)).to_vec());
         let refinement = r.refinement.as_ref().map_or(Json::Null, |check| {
-            Json::Object(BTreeMap::from([
+            let mut fields = BTreeMap::from([
                 ("mesh_cells".into(), cells(check.cells)),
                 ("max_von_mises_pa".into(), Json::Float(check.peak_pa)),
                 ("rms_von_mises_pa".into(), Json::Float(check.rms_pa)),
                 ("max_abs_y_m".into(), Json::Float(check.max_y_m)),
+                ("loaded_mean_deflection_m".into(), Json::Float(check.loaded_mean_deflection_m)),
+                ("max_y_change_pct".into(), check.max_y_change_pct.map_or(Json::Null, Json::Float)),
+                ("loaded_mean_change_pct".into(), check.loaded_mean_change_pct.map_or(Json::Null, Json::Float)),
                 (
                     "peak_position_m".into(),
                     check.peak_position_m.map_or(Json::Null, vector),
@@ -488,7 +619,9 @@ impl Study {
                     "rms_change_pct".into(),
                     check.rms_change_pct.map_or(Json::Null, Json::Float),
                 ),
-            ]))
+            ]);
+            check.equilibrium.export(&mut fields);
+            Json::Object(fields)
         });
         let support = if sim.load_case() == BeamCase::SimplySupported {
             "pin_roller"
@@ -518,12 +651,6 @@ impl Study {
             ("refinement", refinement),
             ("support_model", Json::String(support.into())),
             ("constrained_dofs", Json::Int(self.constrained_dofs as i64)),
-            ("left_reaction_n", vector(self.reactions_n[0].to_array())),
-            ("right_reaction_n", vector(self.reactions_n[1].to_array())),
-            (
-                "reaction_moment_about_origin_nm",
-                vector(self.reaction_moment_nm.to_array()),
-            ),
             (
                 "peak_position_m",
                 r.peak_position_m.map_or(Json::Null, vector),
@@ -546,6 +673,9 @@ impl Study {
                 Json::String("element_vertex_peak".into()),
             ),
             ("mesh_convergence_verified", Json::Bool(false)),
+            ("stress_verified", Json::Bool(false)),
+            ("safety_factor_verified", Json::Bool(false)),
+            ("safety_factor_basis", Json::String("yield_over_preview_peak".into())),
             ("geometry", Json::String("rectangular_box".into())),
             ("up_axis", Json::String("Y".into())),
             ("dims_m", vector(dims)),
@@ -594,8 +724,9 @@ impl Study {
                 r.natural_freq_hz.map_or(Json::Null, Json::Float),
             ),
         ];
-        let object = Json::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect());
-        to_json_canonical(&object).map_err(|e| e.to_string())
+        let mut object = fields.into_iter().map(|(k, v)| (k.into(), v)).collect();
+        r.equilibrium.export(&mut object);
+        to_json_canonical(&Json::Object(object)).map_err(|e| e.to_string())
     }
 }
 
@@ -627,7 +758,7 @@ fn publish_candidate(
     material: &MaterialSpec,
     target: StudyTarget,
 ) -> Result<FemPipelineResult, String> {
-    let preset = !matches!(target, StudyTarget::Cad);
+    let preset = !matches!(target, StudyTarget::Cad | StudyTarget::CheckCadMesh);
     if part_id.trim().is_empty() {
         return Err("FEM part ID must not be empty".into());
     }
@@ -656,7 +787,7 @@ fn publish_candidate(
     }
     let input = doc.verified_part(part_id).map_err(|e| e.to_string())?.clone();
     let mut study = compute_study(sim, dims, material, SOLID_CELLS)?;
-    if matches!(target, StudyTarget::CheckMesh) {
+    if matches!(target, StudyTarget::CheckMesh | StudyTarget::CheckCadMesh) {
         let fine = compute_study(sim, dims, material, REFINED_CELLS)?;
         study.result.refinement = Some(MeshComparison::between(&study.result, &fine.result));
     }

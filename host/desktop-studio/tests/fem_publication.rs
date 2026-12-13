@@ -471,6 +471,27 @@ fn mesh_check_distinguishes_a_line_from_an_equal_force_strip() {
     assert_eq!(data["load_location"].as_str(), Some("top_midspan_strip"));
     assert_eq!(data["strip_width_m"].as_f64(), Some(0.5));
     assert_eq!(data["force_n"], first["force_n"]);
+    // Different footprints, same integrated force and centroid. Check the
+    // doubled meshes as well as the two base publications.
+    for study in [&first, &data] {
+        let refined = study["refinement"].as_object().unwrap();
+        for mesh in [study, refined] {
+            for (field, target) in [
+                ("applied_force_n", [0., -12000., 0.]),
+                ("applied_moment_about_origin_nm", [600., 0., -12000.]),
+                ("left_reaction_n", [0., 6000., 0.]),
+                ("right_reaction_n", [0., 6000., 0.]),
+                ("force_residual_n", [0.; 3]),
+                ("moment_residual_nm", [0.; 3]),
+            ] {
+                let values = mesh[field].as_array().unwrap();
+                assert_eq!(values.len(), 3);
+                for (value, expected) in values.iter().zip(target) {
+                    assert!((value.as_f64().unwrap() - expected).abs() < 1e-4, "{field}");
+                }
+            }
+        }
+    }
     for key in ["left_reaction_n", "right_reaction_n"] {
         assert!((data[key].as_array().unwrap()[1].as_f64().unwrap() - 6000.).abs() < 1e-4);
     }

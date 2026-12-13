@@ -34,7 +34,8 @@ use providers::rendering::{
     pack_vec3_rgba32f,
 };
 pub use providers::simulation::{
-    FemPipelineResult, MeshComparison, check_fem_mesh, default_fem_config, execute_real_fem_nonlinear,
+    FemEquilibrium, FemPipelineResult, MeshComparison, check_cad_fem_mesh, check_fem_mesh,
+    default_fem_config, execute_real_fem_nonlinear,
     execute_real_fem_solve,
     execute_real_fem_solve_with_spec,
 };
