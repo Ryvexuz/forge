@@ -76,6 +76,33 @@ fn flat_search_has_no_valid_ncc_denominator() {
 }
 
 #[test]
+fn nonzero_flat_window_is_rejected_independently_of_template_contrast() {
+    let (w, h) = (97, 78);
+    let roi = TrackBox {
+        x0: 26,
+        y0: 17,
+        width: 37,
+        height: 39,
+    };
+    let mut pattern = ImageRgba::filled(w, h, 100, [0., 0., 0., 1.]).unwrap();
+    for (i, pixel) in pattern.pixels.iter_mut().enumerate() {
+        let value = ((13 * i + i * i) % 991) as f32 / 991.;
+        *pixel = [value, value, value, 1.];
+    }
+    let mut flat = ImageRgba::filled(w, h, 100, [0.54, 0.72, 0.13, 1.]).unwrap();
+    assert!(track_patch_ncc(&pattern, &flat, roi, 4).is_none());
+    assert!(track_patch_ncc(&flat, &pattern, roi, 4).is_none());
+    // A single next-representable value still leaves far below 1e-12 total variation.
+    flat.pixels[25 * w + 33][0] = 0.54_f32.next_up();
+    assert!(track_patch_ncc(&pattern, &flat, roi, 4).is_none());
+    assert!(track_patch_ncc(&flat, &pattern, roi, 4).is_none());
+    flat.pixels[25 * w + 33][0] = 0.8;
+    let hit = track_patch_ncc(&flat, &flat, roi, 4).unwrap();
+    assert_eq!((hit.dx, hit.dy), (0., 0.));
+    assert!((hit.score - 1.).abs() < 1e-12);
+}
+
+#[test]
 fn invalid_search_bounds_fail_before_allocation() {
     let img = patterned();
     assert!(track_patch_ncc(&img, &img, ROI, -1).is_none());

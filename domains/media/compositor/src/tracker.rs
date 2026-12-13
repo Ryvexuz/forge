@@ -17,6 +17,19 @@ pub struct TrackMatch {
     pub score: f64,
 }
 
+// Center relative to one sample so summation drift cannot invent texture
+// in a nonzero constant patch. Use the same variance floor in every window.
+fn center(samples: &mut [f64]) -> Option<f64> {
+    let origin = samples[0];
+    let mean = samples.iter().map(|v| v - origin).sum::<f64>() / samples.len() as f64;
+    let mut variance = 0.0;
+    for sample in samples {
+        *sample = (*sample - origin) - mean;
+        variance += *sample * *sample;
+    }
+    (variance > 1e-12).then_some(variance)
+}
+
 /// Translation only. Search at most 128 pixels in either direction and
 /// compare at most 64 million template pixels per call.
 pub fn track_patch_ncc(
@@ -45,27 +58,25 @@ pub fn track_patch_ncc(
     }
     template_frame.validate().ok()?;
     search_frame.validate().ok()?;
-    let n = area as f64;
-    let mut tmpl = Vec::with_capacity(roi.width * roi.height);
-    let mut t_mean = 0.0_f64;
+    let mut tmpl = Vec::with_capacity(area);
     for dy in 0..roi.height {
         for dx in 0..roi.width {
-            let l = template_frame.luma(roi.x0 + dx, roi.y0 + dy);
-            tmpl.push(l);
-            t_mean += l;
+            tmpl.push(template_frame.luma(roi.x0 + dx, roi.y0 + dy));
         }
     }
-    t_mean /= n;
-    let t_var: f64 = tmpl.iter().map(|v| (v - t_mean) * (v - t_mean)).sum();
-    if t_var <= 1e-12 {
-        return None;
-    }
+    let t_var = center(&mut tmpl)?;
+    let correlate = |window: &mut [f64]| -> Option<f64> {
+        let variance = center(window)?;
+        let dot: f64 = tmpl.iter().zip(window.iter()).map(|(t, s)| t * s).sum();
+        Some(dot / (t_var * variance).sqrt())
+    };
 
     let mut scores = vec![f64::NEG_INFINITY; sw * sw];
     let mut best_ix = 0_isize;
     let mut best_iy = 0_isize;
     let mut best_score = f64::NEG_INFINITY;
 
+    let mut window = Vec::with_capacity(area);
     for sy in -search_radius..=search_radius {
         for sx in -search_radius..=search_radius {
             let rx0 = roi.x0 as isize + sx;
@@ -77,29 +88,15 @@ pub fn track_patch_ncc(
             {
                 continue;
             }
-            let mut s_vals = Vec::with_capacity(tmpl.len());
-            let mut s_mean = 0.0_f64;
+            window.clear();
             for py in 0..roi.height {
                 for px in 0..roi.width {
-                    let l = search_frame.luma(rx0 as usize + px, ry0 as usize + py);
-                    s_vals.push(l);
-                    s_mean += l;
+                    window.push(search_frame.luma(rx0 as usize + px, ry0 as usize + py));
                 }
             }
-            s_mean /= n;
-            let mut num = 0.0_f64;
-            let mut s_var = 0.0_f64;
-            for (tv, sv) in tmpl.iter().zip(s_vals.iter()) {
-                let dt = *tv - t_mean;
-                let ds = *sv - s_mean;
-                num += dt * ds;
-                s_var += ds * ds;
-            }
-            let denom = (t_var * s_var).sqrt();
-            if denom <= 1e-12 {
+            let Some(ncc) = correlate(&mut window) else {
                 continue;
-            }
-            let ncc = num / denom;
+            };
             let grid_idx = ((sy + search_radius) as usize) * sw + (sx + search_radius) as usize;
             scores[grid_idx] = ncc;
             if ncc > best_score {
@@ -147,29 +144,15 @@ pub fn track_patch_ncc(
     // Compute true sub-pixel NCC score at refined (dx, dy)
     let rx = roi.x0 as f64 + best_ix as f64 + sub_x;
     let ry = roi.y0 as f64 + best_iy as f64 + sub_y;
-    let mut r_vals = Vec::with_capacity(tmpl.len());
-    let mut r_mean = 0.0_f64;
+    window.clear();
     for py in 0..roi.height {
         for px in 0..roi.width {
             let p = search_frame.sample_bilinear(rx + px as f64, ry + py as f64);
             let l = 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
-            r_vals.push(l);
-            r_mean += l;
+            window.push(l);
         }
     }
-    r_mean /= n;
-    let mut num = 0.0_f64;
-    let mut r_var = 0.0_f64;
-    for (tv, rv) in tmpl.iter().zip(r_vals.iter()) {
-        let dt = *tv - t_mean;
-        let ds = *rv - r_mean;
-        num += dt * ds;
-        r_var += ds * ds;
-    }
-    let refined_score = {
-        let denom = (t_var * r_var).sqrt();
-        if denom > 1e-12 { num / denom } else { best_score }
-    };
+    let refined_score = correlate(&mut window).unwrap_or(best_score);
 
     // Report the score and position of the same candidate, including at exact matches.
     if refined_score <= best_score {
