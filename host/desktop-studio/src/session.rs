@@ -1,4 +1,4 @@
-//! Hosted `nodegraph` procedural texture pipeline (`Node 1.7`), unified `BSSESSION 1`
+//! Hosted `nodegraph` procedural texture pipeline (`Node 1.7`), unified `BSSESSION`
 //! workspace persistence (`Nodes 4.2`-`4.7`), and tablet latency CSV logging (`Nodes 1.1`/`2.2`).
 
 use std::fs::File;
@@ -45,6 +45,7 @@ pub struct ProceduralTextureGraph {
     history: History<'static, Graph, GraphError>,
     solid_node: NodeId,
     blend_node: NodeId,
+    pub(crate) applied_tint: Option<[u8; 4]>,
 }
 
 impl Default for ProceduralTextureGraph {
@@ -98,6 +99,7 @@ impl ProceduralTextureGraph {
             history: History::new(),
             solid_node,
             blend_node,
+            applied_tint: None,
         }
     }
 
@@ -232,9 +234,208 @@ impl ProceduralTextureGraph {
     }
 }
 
+use crate::studio_shell::TexturePaintCanvas;
+use asset_db::{AssetDb, AssetId, AssetKind, AssetRevision, sha256_hex};
+
+const PROJECT_HEADER: &str = "BSSESSION 2\n";
+const MATERIAL: &str = "material=hero/base_color\n";
+const MAX_SESSION_BYTES: usize = 128 * 1024;
+pub(crate) const SOURCE: &str = "textures://hero/painted_albedo.png";
+
+pub(crate) struct RestoredMaterial {
+    pub graph: ProceduralTextureGraph,
+    pub paint: TexturePaintCanvas,
+    pub pin: AssetRevision,
+}
+
+impl ProceduralTextureGraph {
+    fn from_settings(settings: &StudioSessionData) -> Result<Self, String> {
+        let mut graph = Self::new();
+        graph.set_blend_factor(settings.nodegraph_blend)?;
+        graph.set_solid_luma(settings.nodegraph_solid)?;
+        graph.history = History::new();
+        Ok(graph)
+    }
+
+    fn source(&self) -> Result<String, String> {
+        nodegraph::format::write(&self.graph)
+            .map_err(|e| format!("cannot serialize material graph: {e:?}"))
+    }
+
+    fn base_pixels(&mut self, tint: Option<[u8; 4]>) -> Result<Vec<[u8; 4]>, String> {
+        self.applied_tint = tint;
+        match tint {
+            Some(t) => self.evaluate_rgba(t),
+            None => Ok(TexturePaintCanvas::default().pixels),
+        }
+    }
+}
+
+fn rgba(value: &str) -> Result<[u8; 4], String> {
+    if value.len() != 8 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid material RGBA".into());
+    }
+    let bytes = u32::from_str_radix(value, 16)
+        .map_err(|_| "invalid material RGBA")?
+        .to_be_bytes();
+    if bytes[3] != 255 {
+        return Err("material brush must be opaque".into());
+    }
+    Ok(bytes)
+}
+
+impl StudioSessionData {
+    pub fn is_settings_only(&self) -> bool {
+        self.material.is_none()
+    }
+
+    pub(crate) fn attach_material(
+        &mut self,
+        graph: &ProceduralTextureGraph,
+        paint: &TexturePaintCanvas,
+        db: &AssetDb,
+    ) -> Result<(), String> {
+        let Some(source) = db.get_by_uri(SOURCE) else {
+            if paint.stroke_count != 0 || paint.pixels != TexturePaintCanvas::default().pixels {
+                return Err("missing committed material source".into());
+            }
+            return Ok(());
+        };
+        let pin = db.source_revision(source.id).map_err(|e| e.to_string())?;
+        if (paint.width, paint.height, paint.pixels.len()) != (64, 64, 4096)
+            || source.payload.as_slice() != paint.pixels.as_flattened()
+            || pin.kind != AssetKind::Texture
+            || pin.metadata != paint.source_metadata()
+        {
+            return Err("canvas differs from committed RGBA8 source".into());
+        }
+        // The graph is the base layer. Save only pixels overridden by painting.
+        let base = ProceduralTextureGraph::from_settings(self)?.base_pixels(graph.applied_tint)?;
+        let tint = graph.applied_tint.map_or_else(
+            || "none".to_string(),
+            |rgba| format!("{:08x}", u32::from_be_bytes(rgba)),
+        );
+        let mut body = format!(
+            "{MATERIAL}source={SOURCE}\nlayout=64x64/rgba8/srgb/straight/top-left\nid={}\nversion={}\npayload={}\nmanifest={}\ntint={tint}\nbrush={:08x}\npalette={}\nradius={}\neraser={}\nstrokes={}\npaint=",
+            pin.id.0,
+            pin.version,
+            pin.payload_sha256,
+            pin.manifest_sha256,
+            u32::from_be_bytes(paint.brush_color),
+            paint.palette_idx,
+            paint.brush_radius,
+            paint.eraser,
+            paint.stroke_count
+        );
+        for (idx, (pixel, original)) in paint.pixels.iter().zip(base).enumerate() {
+            if *pixel != original {
+                use std::fmt::Write as _;
+                write!(body, "{idx:04x}{:08x}", u32::from_be_bytes(*pixel))
+                    .expect("write to string");
+            }
+        }
+        body.push_str("\ngraph\n");
+        body.push_str(&graph.source()?);
+        self.material = Some(body);
+        Ok(())
+    }
+
+    pub(crate) fn restored_material(&self) -> Result<Option<RestoredMaterial>, String> {
+        let Some(body) = self.material.as_ref() else {
+            return Ok(None);
+        };
+        let (fields, source) = body
+            .split_once("\ngraph\n")
+            .ok_or("missing material graph")?;
+        let mut fields = fields.lines();
+        let mut field = |name: &str| {
+            fields
+                .next()
+                .and_then(|line| line.strip_prefix(name))
+                .ok_or_else(|| format!("expected material field {name}"))
+        };
+        if field("material=")? != "hero/base_color"
+            || field("source=")? != SOURCE
+            || field("layout=")? != "64x64/rgba8/srgb/straight/top-left"
+        {
+            return Err("unknown material binding or layout".into());
+        }
+        let id = AssetId(field("id=")?.parse().map_err(|_| "bad source ID")?);
+        let version = field("version=")?
+            .parse()
+            .map_err(|_| "bad source version")?;
+        let payload_sha256 = field("payload=")?.to_string();
+        let manifest_sha256 = field("manifest=")?.to_string();
+        let tint = match field("tint=")? {
+            "none" => None,
+            raw => Some(rgba(raw)?),
+        };
+        let mut paint = TexturePaintCanvas::default();
+        paint.brush_color = rgba(field("brush=")?)?;
+        paint.palette_idx = field("palette=")?
+            .parse()
+            .map_err(|_| "bad palette index")?;
+        paint.brush_radius = parse_finite_f32(field("radius=")?, "radius")?;
+        if paint.palette_idx >= crate::studio_shell::interactive::PAINT_PALETTE.len()
+            || !(1.0..=16.0).contains(&paint.brush_radius)
+        {
+            return Err("invalid brush controls".into());
+        }
+        paint.eraser = field("eraser=")?.parse().map_err(|_| "bad eraser flag")?;
+        paint.stroke_count = field("strokes=")?
+            .parse::<u64>()
+            .map_err(|_| "bad stroke count")?;
+        let edits = field("paint=")?;
+        if fields.next().is_some()
+            || paint.stroke_count == u64::MAX
+            || !edits.len().is_multiple_of(12)
+            || edits.len() > 4096 * 12
+            || !edits.is_ascii()
+        {
+            return Err("invalid material paint data".into());
+        }
+
+        // Only the hosted four-node graph is editable today. Reject extra nodes,
+        // arbitrary dependencies and dimensions before evaluating any saved input.
+        let mut graph = ProceduralTextureGraph::from_settings(self)?;
+        if graph.source()? != source {
+            return Err("unsupported or mismatched material graph".into());
+        }
+        graph.graph = nodegraph::format::parse(source, &graph.registry)
+            .map_err(|e| format!("invalid material graph: {e:?}"))?;
+        paint.pixels = graph.base_pixels(tint)?;
+        if !edits.is_empty() {
+            paint.undo_stack.push(paint.pixels.clone());
+        }
+        let mut previous = None;
+        for i in (0..edits.len()).step_by(12) {
+            let index =
+                usize::from_str_radix(&edits[i..i + 4], 16).map_err(|_| "bad paint index")?;
+            if index >= paint.pixels.len() || previous.is_some_and(|old| old >= index) {
+                return Err("invalid paint override order or index".into());
+            }
+            previous = Some(index);
+            paint.pixels[index] = rgba(&edits[i + 4..i + 12])?;
+        }
+        let pin = AssetRevision {
+            id,
+            uri: SOURCE.into(),
+            kind: AssetKind::Texture,
+            version,
+            metadata: paint.source_metadata(),
+            payload_sha256,
+            manifest_sha256,
+        };
+        AssetDb::new()
+            .restore_source(&pin, paint.pixels.as_flattened().to_vec())
+            .map_err(|e| e.to_string())?;
+        Ok(Some(RestoredMaterial { graph, paint, pin }))
+    }
+}
+
 pub const SESSION_HEADER: &str = "BSSESSION 1";
 
-/// Unified cross-studio workspace snapshot (`BSSESSION 1`) persisted cleanly with zero external deps.
+/// Settings-only legacy snapshot or a self-contained project with verified artwork.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudioSessionData {
     pub active_studio_idx: usize,
@@ -253,13 +454,18 @@ pub struct StudioSessionData {
     pub media_playhead_sec: f32,
     pub nodegraph_blend: f64,
     pub nodegraph_solid: f64,
+    pub(crate) material: Option<String>,
 }
 
 impl StudioSessionData {
     pub fn to_text(&self) -> String {
         let mut out = String::new();
-        out.push_str(SESSION_HEADER);
-        out.push('\n');
+        if self.material.is_some() {
+            out.push_str(PROJECT_HEADER);
+        } else {
+            out.push_str(SESSION_HEADER);
+            out.push('\n');
+        }
         out.push_str(&format!("studio={}\n", self.active_studio_idx));
         out.push_str(&format!("biome={}\n", self.biome.as_str()));
         out.push_str(&format!("sun={}\n", self.sun_angle_idx));
@@ -286,12 +492,38 @@ impl StudioSessionData {
             out.push_str(&format!("audio_step_{t}={bits}\n"));
         }
         out.push_str(&format!("media_playhead={:.6}\n", self.media_playhead_sec));
-        out.push_str(&format!("nodegraph_blend={:.6}\n", self.nodegraph_blend));
-        out.push_str(&format!("nodegraph_solid={:.6}\n", self.nodegraph_solid));
+        out.push_str(&format!("nodegraph_blend={}\n", self.nodegraph_blend));
+        out.push_str(&format!("nodegraph_solid={}\n", self.nodegraph_solid));
+        if let Some(body) = &self.material {
+            out.push_str(body);
+            let digest = sha256_hex(out.as_bytes());
+            out.push_str(&format!("session_sha256={digest}\n"));
+        }
         out
     }
 
     pub fn from_text(text: &str) -> Result<Self, String> {
+        if text.len() > MAX_SESSION_BYTES {
+            return Err("session exceeds size limit".into());
+        }
+        if text.starts_with(PROJECT_HEADER) {
+            let (body, checksum) = text.rsplit_once("session_sha256=").ok_or("missing session checksum")?;
+            if checksum.strip_suffix('\n') != Some(sha256_hex(body.as_bytes()).as_str()) {
+                return Err("session checksum mismatch".into());
+            }
+            let (settings, material) = body[PROJECT_HEADER.len()..].split_once(MATERIAL).ok_or("missing material")?;
+            let mut data = Self::parse_settings(&format!("{SESSION_HEADER}\n{settings}"))?;
+            data.material = Some(format!("{MATERIAL}{material}"));
+            if data.to_text() != text {
+                return Err("invalid or incomplete project settings".into());
+            }
+            data.restored_material()?;
+            return Ok(data);
+        }
+        Self::parse_settings(text)
+    }
+
+    fn parse_settings(text: &str) -> Result<Self, String> {
         let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
         let Some(first) = lines.next() else {
             return Err("empty session file".to_string());
@@ -317,6 +549,7 @@ impl StudioSessionData {
             media_playhead_sec: 2.0,
             nodegraph_blend: 0.35,
             nodegraph_solid: 0.72,
+            material: None,
         };
 
         for line in lines {
@@ -426,12 +659,28 @@ impl StudioSessionData {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create session dir: {e}"))?;
         }
-        std::fs::write(path, self.to_text().as_bytes())
-            .map_err(|e| format!("failed to save session {}: {e}", path.display()))
+        // Publish one complete file, including graph and verified source. Never
+        // truncate a previous good project when a write or replacement fails.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let text = self.to_text();
+        Self::from_text(&text)?;
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".tmp.session.{}.{seq}", std::process::id()));
+        let mut file = File::create_new(&temp).map_err(|e| format!("stage session: {e}"))?;
+        let write = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+        drop(file);
+        write.and_then(|()| std::fs::rename(&temp, path)).map_err(|e| {
+            let _ = std::fs::remove_file(&temp);
+            format!("failed to save session {}: {e}", path.display())
+        })
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
+        use std::io::Read;
+        let mut text = String::new();
+        File::open(path)
+            .and_then(|file| file.take(MAX_SESSION_BYTES as u64 + 1).read_to_string(&mut text))
             .map_err(|e| format!("failed to read session {}: {e}", path.display()))?;
         Self::from_text(&text)
     }

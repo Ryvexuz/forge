@@ -162,17 +162,11 @@ pub fn execute_studio_preset(
                 ws.interactive.paint.begin_stroke();
                 ws.interactive.paint.paint_dab(0.5, 0.5);
             }
-            let payload: Vec<u8> = ws
-                .interactive
-                .paint
-                .pixels
-                .iter()
-                .flat_map(|px| px.iter().copied())
-                .collect();
+            meta = ws.interactive.paint.source_metadata();
             (
-                "textures://hero/painted_albedo.png".to_string(),
+                crate::session::SOURCE.to_string(),
                 AssetKind::Texture,
-                payload,
+                ws.interactive.paint.pixels.as_flattened().to_vec(),
             )
         }
         StudioId::Cad => {

@@ -21,7 +21,7 @@ const GEO_PRESETS: [(&str, LevelBiome); 3] = [
     ("volcanic_caldera", LevelBiome::Volcanic),
     ("river_canyon", LevelBiome::Forest),
 ];
-const PAINT_PALETTE: [[u8; 4]; 6] = [
+pub(crate) const PAINT_PALETTE: [[u8; 4]; 6] = [
     [235, 140, 52, 255],  // Forge Amber
     [68, 178, 224, 255],  // Glacier Cyan
     [88, 186, 98, 255],   // Alpine Moss
@@ -276,7 +276,7 @@ pub struct TexturePaintCanvas {
     pub undo_stack: Vec<Vec<[u8; 4]>>,
     pub redo_stack: Vec<Vec<[u8; 4]>>,
     pub stroke_count: u64,
-    palette_idx: usize,
+    pub(crate) palette_idx: usize,
 }
 
 fn checker_pixel(x: usize, y: usize) -> [u8; 4] {
@@ -433,8 +433,9 @@ impl TexturePaintCanvas {
         meta.insert("height".into(), self.height.to_string());
         meta.insert("format".into(), "png".into());
         meta.insert("strokes".into(), self.stroke_count.to_string());
+        self.commit_to_asset_db(db);
         db.upsert(
-            "textures://hero/painted_albedo.png",
+            "exports://hero/painted_albedo.png",
             AssetKind::Texture,
             png.clone(),
             meta,
@@ -442,20 +443,23 @@ impl TexturePaintCanvas {
         Ok(png)
     }
 
-    pub fn commit_to_asset_db(&mut self, db: &mut AssetDb) -> u64 {
-        let mut payload = Vec::with_capacity(self.pixels.len() * 4);
-        for px in &self.pixels {
-            payload.extend_from_slice(px);
-        }
-        let mut meta = BTreeMap::new();
-        meta.insert("width".into(), self.width.to_string());
-        meta.insert("height".into(), self.height.to_string());
-        meta.insert("format".into(), "rgba8".into());
-        meta.insert("strokes".into(), self.stroke_count.to_string());
+    pub(crate) fn source_metadata(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("width".into(), self.width.to_string()),
+            ("height".into(), self.height.to_string()),
+            ("format".into(), "rgba8".into()),
+            ("strokes".into(), self.stroke_count.to_string()),
+        ])
+    }
 
-        let uri = "textures://hero/painted_albedo.png";
-        let id = db.upsert(uri, AssetKind::Texture, payload, meta);
-        db.get(id).map_or(1, |r| r.version)
+    pub fn commit_to_asset_db(&mut self, db: &mut AssetDb) -> u64 {
+        let id = db.upsert(
+            crate::session::SOURCE,
+            AssetKind::Texture,
+            self.pixels.as_flattened().to_vec(),
+            self.source_metadata(),
+        );
+        db.get(id).expect("just published source").version
     }
 }
 

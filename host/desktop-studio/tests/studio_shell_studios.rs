@@ -419,17 +419,29 @@ fn texture_paint_eraser_radius_and_png_export() {
         paint.paint_dab(0.5, 0.5);
     }
 
+    let source_version = paint.commit_to_asset_db(&mut ws.context.doc.db);
     let png = paint
         .export_png_and_publish(&mut ws.context.doc.db)
         .expect("PNG export");
     assert_eq!(&png[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
     assert!(paint.last_png_bytes > 100);
-    let rec = ws
+    let source = ws
         .context
         .doc
         .db
         .get_by_uri("textures://hero/painted_albedo.png")
+        .expect("editable source preserved");
+    assert_eq!(source.version, source_version);
+    assert_eq!(source.payload.as_slice(), paint.pixels.as_flattened());
+    assert_eq!(source.metadata.get("format").map(String::as_str), Some("rgba8"));
+    let rec = ws
+        .context
+        .doc
+        .db
+        .get_by_uri("exports://hero/painted_albedo.png")
         .expect("PNG published");
+    assert_ne!(rec.id, source.id);
+    assert_eq!(rec.payload.as_slice(), png);
     assert_eq!(rec.metadata.get("format").map(String::as_str), Some("png"));
     assert_eq!(ws.context.core_copies, 0);
 }

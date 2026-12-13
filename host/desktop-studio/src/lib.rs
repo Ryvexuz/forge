@@ -182,6 +182,8 @@ pub struct DesktopStudioApp {
     pub max_input_latency_ms: f32,
     pub input_latency_samples: u64,
     pub proc_graph: ProceduralTextureGraph,
+    /// Changes on a full material restore even if the saved ID and version repeat.
+    pub material_generation: u64,
     pub timeline_view: TimelineView,
     timeline_undo: UndoStack,
     timeline_undo_depth: usize,
@@ -338,6 +340,7 @@ impl DesktopStudioApp {
             max_input_latency_ms: 0.0,
             input_latency_samples: 0,
             proc_graph: ProceduralTextureGraph::new(),
+            material_generation: 0,
             timeline_view: TimelineView::new(
                 build_studio_timeline(),
                 20,
@@ -1244,6 +1247,7 @@ impl DesktopStudioApp {
         self.workspace.switch_mode(StudioMode::Paint);
         let tint = self.workspace.interactive.paint.brush_color;
         let rgba = self.proc_graph.evaluate_rgba(tint)?;
+        self.proc_graph.applied_tint = Some(tint);
         self.workspace.interactive.paint.begin_stroke();
         if rgba.len() == self.workspace.interactive.paint.pixels.len() {
             self.workspace.interactive.paint.pixels = rgba;
@@ -1304,6 +1308,7 @@ impl DesktopStudioApp {
         Ok(true)
     }
 
+    /// Capture settings for legacy imports. Use `capture_project` to include authored artwork.
     pub fn capture_session(&self) -> StudioSessionData {
         let active_studio_idx = STUDIO_ORDER
             .iter()
@@ -1326,10 +1331,41 @@ impl DesktopStudioApp {
             media_playhead_sec: self.workspace.interactive.media.playhead_sec,
             nodegraph_blend: self.proc_graph.blend_factor(),
             nodegraph_solid: self.proc_graph.solid_luma(),
+            material: None,
         }
     }
 
+    pub fn capture_project(&self) -> Result<StudioSessionData, String> {
+        let mut data = self.capture_session();
+        data.attach_material(
+            &self.proc_graph,
+            &self.workspace.interactive.paint,
+            &self.workspace.context.doc.db,
+        )?;
+        Ok(data)
+    }
+
     pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
+        if let Some(material) = data.restored_material()? {
+            let generation = self.material_generation.checked_add(1).ok_or("generation exhausted")?;
+            self.workspace.context.doc.db.restore_source(
+                &material.pin,
+                material.paint.pixels.as_flattened().to_vec(),
+            ).map_err(|e| e.to_string())?;
+            self.proc_graph = material.graph;
+            self.workspace.interactive.paint = material.paint;
+            self.workspace.context.selected_uri = Some(material.pin.uri);
+            self.material_generation = generation;
+            if self.hero_mesh_active {
+                let _ = self.load_hero_mesh_to_visbuffer();
+            }
+        } else if self.workspace.context.doc.db.get_by_uri(session::SOURCE).is_none() {
+            // A settings-only import has no artwork to replace an active graph or canvas.
+            let mut graph = ProceduralTextureGraph::new();
+            graph.set_blend_factor(data.nodegraph_blend)?;
+            graph.set_solid_luma(data.nodegraph_solid)?;
+            self.proc_graph = graph;
+        }
         if let Some(studio) = STUDIO_ORDER.get(data.active_studio_idx).copied() {
             self.select_studio(studio);
         }
@@ -1354,17 +1390,16 @@ impl DesktopStudioApp {
             .media
             .scrub_to(data.media_playhead_sec);
         self.sync_timeline_playhead_from_media();
-        self.proc_graph.set_blend_factor(data.nodegraph_blend)?;
-        self.proc_graph.set_solid_luma(data.nodegraph_solid)?;
         self.mode_status = format!(
-            "session loaded ({})",
+            "{} ({})",
+            if data.is_settings_only() { "settings only imported" } else { "session loaded" },
             self.active_biome.as_str().to_ascii_uppercase()
         );
         Ok(())
     }
 
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
-        self.capture_session().save_to_path(path)
+        self.capture_project()?.save_to_path(path)
     }
 
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
@@ -3599,8 +3634,10 @@ impl DesktopStudioApp {
             HostEvent::QuickLoadSession => {
                 let p = resolve_scratch_file("studio_quicksave.bssession");
                 if p.is_file() {
-                    let _ = self.load_session_from_path(&p)?;
-                    self.mode_status = "session loaded (F7)".to_string();
+                    let loaded = self.load_session_from_path(&p)?;
+                    if !loaded.is_settings_only() {
+                        self.mode_status = "session loaded (F7)".to_string();
+                    }
                 } else {
                     self.mode_status = "no quicksave session yet".to_string();
                 }
