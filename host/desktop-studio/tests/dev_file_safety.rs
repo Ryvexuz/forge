@@ -187,6 +187,60 @@ fn read_only_destination_keeps_the_draft_and_allows_retry() {
 }
 
 #[test]
+fn same_length_external_edit_keeps_mixed_unicode_draft_and_history() {
+    let original = "αβ\r\nδ\n🙂";
+    let external = "αβ\r\nε\n🙂";
+    let (root, path, mut dev) = fixture("mixed-unicode", original.as_bytes());
+    dev.cursor_end();
+    dev.backspace();
+    dev.insert_char('!');
+    dev.select_file(0, &root);
+    fs::write(&path, external).unwrap();
+    dev.select_file(1, &root);
+    let err = dev.save_current_file(&root).unwrap_err();
+    assert!(err.contains("changed on disk"), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), external.as_bytes());
+    assert_eq!(dev.edit_lines, ["α!", "δ", "🙂"]);
+    assert!(dev.dirty);
+    assert!(dev.undo_edit());
+    assert_eq!(dev.edit_lines[0], "α");
+    assert!(dev.redo_edit());
+    fs::write(&path, original).unwrap();
+    dev.save_current_file(&root).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), "α!\r\nδ\n🙂".as_bytes());
+    assert!(dev.undo_edit() && dev.dirty);
+    assert!(dev.redo_edit() && !dev.dirty);
+    assert!(dev.undo_edit() && dev.undo_edit());
+    dev.save_current_file(&root).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+}
+
+#[cfg(windows)]
+#[test]
+fn sharing_violation_during_replace_leaves_no_partial_file_and_retries() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (root, path, mut dev) = fixture("locked", b"one\r\ntwo\n");
+    dev.insert_char('#');
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let err = dev.save_current_file(&root).unwrap_err();
+    assert!(err.contains("cannot replace source"), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), b"one\r\ntwo\n");
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    assert!(dev.dirty);
+    assert_eq!(dev.edit_lines[0], "#one");
+    drop(lock);
+    dev.save_current_file(&root).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"#one\r\ntwo\n");
+    assert!(dev.undo_edit());
+    dev.save_current_file(&root).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"one\r\ntwo\n");
+}
+
+#[test]
 fn failed_keyboard_and_button_saves_keep_the_window_and_draft_alive() {
     use desktop_studio::DesktopStudioApp;
     use desktop_studio::modes_ui::{DEV_SAVE_BTN, ModeUiAction};

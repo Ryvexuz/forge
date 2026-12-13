@@ -46,7 +46,8 @@ pub fn complete_probe(s: &Solver) {
 pub fn run_rust_lsp(config: &EditorConfig, corrupt_query: bool) -> Result<(), String> {
     let repo_root = find_repo_root()?;
     let rust_analyzer = locate_rust_analyzer(config, &repo_root)?;
-    let staged = StagedProject::create(&repo_root)?;
+    let scratch = foundation::native::resolve_scratch_dir(Some(&repo_root));
+    let staged = StagedProject::create(&scratch)?;
 
     let root_uri = path_to_file_uri(&staged.root)?;
     let lib_uri = path_to_file_uri(&staged.lib_rs)?;
@@ -54,17 +55,30 @@ pub fn run_rust_lsp(config: &EditorConfig, corrupt_query: bool) -> Result<(), St
     let mut client = LspClient::spawn(&rust_analyzer, &staged.root, config)?;
     let deadline = Instant::now() + OVERALL_TIMEOUT;
 
-    let res = run_rust_lsp_exchange(&mut client, &staged, &root_uri, &lib_uri, corrupt_query, deadline);
-    let shutdown_res = client.shutdown();
-
-    match (res, shutdown_res) {
-        (Ok((def_line, completions)), Ok(())) => {
-            println!("NODE210 rust-lsp PASS definition_line={def_line} completions={completions}");
-            Ok(())
-        }
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(se)) => Err(se),
+    let exchange = run_rust_lsp_exchange(&mut client, &staged, &root_uri, &lib_uri, deadline)
+        .and_then(|result| {
+            if corrupt_query {
+                run_corrupt_query(&mut client, &lib_uri, deadline)?;
+            }
+            Ok(result)
+        });
+    let shutdown = client.shutdown();
+    let (line, initial, shifted) = match (exchange, shutdown) {
+        (Ok(values), Ok(())) => values,
+        (Err(error), Err(close)) => return Err(format!("{error} | shutdown: {close}")),
+        (Err(error), _) | (_, Err(error)) => return Err(error),
+    };
+    if corrupt_query {
+        return Err(format!(
+            "NODE210 rust-lsp FAIL: corrupt query at line=9999 col=9999 rejected after valid requests, definition_line={line} shifted_line={} shutdown=clean",
+            line + 1
+        ));
     }
+    println!(
+        "NODE210 rust-lsp PASS definition_line={line} completions={initial} shifted_line={} shifted_completions={shifted} labels=compute,value shutdown=clean",
+        line + 1
+    );
+    Ok(())
 }
 
 pub fn run_ll_lsp(config: &EditorConfig) -> Result<(), String> {
@@ -77,13 +91,20 @@ fn run_rust_lsp_exchange(
     staged: &StagedProject,
     root_uri: &str,
     lib_uri: &str,
-    corrupt_query: bool,
     deadline: Instant,
-) -> Result<(u32, usize), String> {
+) -> Result<(u32, usize, usize), String> {
     let init_params = json_obj([
         ("processId", JsonValue::Integer(std::process::id() as i64)),
         ("rootUri", JsonValue::String(root_uri.to_string())),
         ("capabilities", json_obj([])),
+        ("initializationOptions", json_obj([
+            ("checkOnSave", JsonValue::Bool(false)),
+            ("cargo", json_obj([
+                ("buildScripts", json_obj([("enable", JsonValue::Bool(false))])),
+                ("extraArgs", JsonValue::Array(vec![JsonValue::String("--offline".into())])),
+            ])),
+            ("procMacro", json_obj([("enable", JsonValue::Bool(false))])),
+        ])),
     ]);
     let init_id = client.send_request("initialize", init_params)?;
     let _init_result = client
@@ -103,40 +124,39 @@ fn run_rust_lsp_exchange(
     )]);
     client.send_notification("textDocument/didOpen", did_open_params)?;
 
-    if corrupt_query {
-        return run_corrupt_query(client, staged, lib_uri, deadline);
-    }
+    let line = poll_definition(client, staged, lib_uri, 0, deadline)?;
+    let initial = poll_completion(client, staged, lib_uri, 0, deadline)?;
 
-    let def_line_zero_based = poll_definition(client, staged, lib_uri, deadline)?;
-    let completion_count = poll_completion(client, staged, lib_uri, deadline)?;
-    Ok((def_line_zero_based + 1, completion_count))
+    // Keep the file on disk unchanged. Only a server applying didChange
+    // to the open document can return the shifted identifier range.
+    client.send_notification("textDocument/didChange", json_obj([
+        ("textDocument", json_obj([
+            ("uri", JsonValue::String(lib_uri.to_string())),
+            ("version", JsonValue::Integer(2)),
+        ])),
+        ("contentChanges", JsonValue::Array(vec![json_obj([(
+            "text", JsonValue::String(format!("// shifted\n{SAMPLE_LIB_RS}")),
+        )])])),
+    ]))?;
+    poll_definition(client, staged, lib_uri, 1, deadline)?;
+    let shifted = poll_completion(client, staged, lib_uri, 1, deadline)?;
+    Ok((line + 1, initial, shifted))
 }
 
 fn run_corrupt_query(
     client: &mut LspClient,
-    staged: &StagedProject,
     lib_uri: &str,
     deadline: Instant,
-) -> Result<(u32, usize), String> {
+) -> Result<(), String> {
     let corrupt_params = text_doc_pos_params(lib_uri, 9_999, 9_999);
     loop {
         let def_id = client.send_request("textDocument/definition", corrupt_params.clone())?;
         match client.wait_response(def_id, deadline) {
-            Ok(result) => {
-                if let Some((uri, line)) = extract_definition_target(&result)
-                    && paths_refer_to_same_file(&uri, &staged.lib_rs)
-                        && line == staged.compute_def_line
-                    {
-                        return Err(
-                            "NODE210 rust-lsp FAIL: corrupt offset unexpectedly resolved compute definition"
-                                .to_string(),
-                        );
-                    }
-                return Err(
-                    "NODE210 rust-lsp FAIL: corrupt query at line=9999 col=9999 did not resolve valid symbol"
-                        .to_string(),
-                );
-            }
+            Ok(JsonValue::Null) => return Ok(()),
+            Ok(JsonValue::Array(items)) if items.is_empty() => return Ok(()),
+            Ok(result) => return Err(format!(
+                "NODE210 rust-lsp FAIL: corrupt offset returned an unexpected result: {result:?}"
+            )),
             Err(ResponseError::Transient(_)) => {
                 if Instant::now() >= deadline {
                     return Err(format!(
@@ -146,9 +166,13 @@ fn run_corrupt_query(
                 }
                 std::thread::sleep(POLL_INTERVAL);
             }
-            Err(ResponseError::Fatal(err)) => {
-                return Err(format!("NODE210 rust-lsp FAIL: corrupt query rejected: {err}"));
+            Err(ResponseError::Rpc { code: Some(-32603 | -32602), message, .. })
+                if message.starts_with("Invalid offset LineCol { line: 9999, col: 9999 }") =>
+            {
+                println!("NODE210 rust-lsp offset rejection: {message}");
+                return Ok(());
             }
+            Err(err) => return Err(err.to_string()),
         }
     }
 }
@@ -157,11 +181,12 @@ fn poll_definition(
     client: &mut LspClient,
     staged: &StagedProject,
     lib_uri: &str,
+    shift: u32,
     deadline: Instant,
 ) -> Result<u32, String> {
     let mut last_note = String::from("none");
     loop {
-        let params = text_doc_pos_params(lib_uri, staged.def_query_line, staged.def_query_char);
+        let params = text_doc_pos_params(lib_uri, staged.def_query_line + shift, staged.def_query_char);
         let req_id = client.send_request("textDocument/definition", params)?;
         match client.wait_response(req_id, deadline) {
             Ok(result) => {
@@ -171,10 +196,11 @@ fn poll_definition(
                             "NODE210 rust-lsp FAIL: definition pointed to unexpected URI '{uri}'"
                         ));
                     }
-                    if line != staged.compute_def_line {
+                    let expected = staged.compute_def_line + shift;
+                    if line != expected {
                         return Err(format!(
                             "NODE210 rust-lsp FAIL: definition line mismatch (got 0-based {line}, expected {})",
-                            staged.compute_def_line
+                            expected
                         ));
                     }
                     return Ok(line);
@@ -184,7 +210,7 @@ fn poll_definition(
             Err(ResponseError::Transient(msg)) => {
                 last_note = format!("transient:{msg}");
             }
-            Err(ResponseError::Fatal(e)) => {
+            Err(e) => {
                 return Err(format!("{e} (last={last_note}) | {}", client.diagnostics_summary()));
             }
         }
@@ -202,11 +228,12 @@ fn poll_completion(
     client: &mut LspClient,
     staged: &StagedProject,
     lib_uri: &str,
+    shift: u32,
     deadline: Instant,
 ) -> Result<usize, String> {
     let mut last_note = String::from("none");
     loop {
-        let params = text_doc_pos_params(lib_uri, staged.comp_query_line, staged.comp_query_char);
+        let params = text_doc_pos_params(lib_uri, staged.comp_query_line + shift, staged.comp_query_char);
         let req_id = client.send_request("textDocument/completion", params)?;
         match client.wait_response(req_id, deadline) {
             Ok(result) => {
@@ -221,7 +248,7 @@ fn poll_completion(
             Err(ResponseError::Transient(msg)) => {
                 last_note = format!("transient:{msg}");
             }
-            Err(ResponseError::Fatal(e)) => {
+            Err(e) => {
                 return Err(format!("{e} (last={last_note}) | {}", client.diagnostics_summary()));
             }
         }
@@ -244,33 +271,26 @@ fn completion_matches(label: &str, expected: &str) -> bool {
 
 fn extract_definition_target(result: &JsonValue) -> Option<(String, u32)> {
     let loc = match result {
-        JsonValue::Null => return None,
-        JsonValue::Array(arr) => arr.first()?,
+        JsonValue::Array(items) if items.len() == 1 => &items[0],
         JsonValue::Object(_) => result,
         _ => return None,
     };
-
-    if let Some(uri) = loc.get("uri").and_then(JsonValue::as_str) {
-        let line = loc
-            .get("range")
-            .and_then(|r| r.get("start"))
-            .and_then(|s| s.get("line"))
-            .and_then(JsonValue::as_u64)?;
-        return Some((uri.to_string(), u32::try_from(line).ok()?));
+    let (uri, range) = if let Some(uri) = loc.get("uri") {
+        (uri, loc.get("range")?)
+    } else {
+        (loc.get("targetUri")?, loc.get("targetSelectionRange")?)
+    };
+    let start = range.get("start")?;
+    let end = range.get("end")?;
+    let line = start.get("line")?.as_u64()?;
+    let (_, col) = find_line_col(SAMPLE_LIB_RS, "compute(&self").ok()?;
+    if start.get("character")?.as_u64()? != u64::from(col)
+        || end.get("line")?.as_u64()? != line
+        || end.get("character")?.as_u64()? != u64::from(col) + 7
+    {
+        return None;
     }
-
-    if let Some(uri) = loc.get("targetUri").and_then(JsonValue::as_str) {
-        let range = loc
-            .get("targetSelectionRange")
-            .or_else(|| loc.get("targetRange"))?;
-        let line = range
-            .get("start")
-            .and_then(|s| s.get("line"))
-            .and_then(JsonValue::as_u64)?;
-        return Some((uri.to_string(), u32::try_from(line).ok()?));
-    }
-
-    None
+    Some((uri.as_str()?.to_string(), u32::try_from(line).ok()?))
 }
 
 fn extract_completion_labels(result: &JsonValue) -> Vec<String> {
@@ -376,10 +396,22 @@ struct StagedProject {
 }
 
 impl StagedProject {
-    fn create(repo_root: &Path) -> Result<Self, String> {
-        let root = repo_root.join("scratch").join("node210-rust-lsp");
+    fn create(scratch: &Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        std::fs::create_dir_all(scratch)
+            .map_err(|e| format!("NODE210 rust-lsp FAIL: scratch: {e}"))?;
+        let root = loop {
+            let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let root = scratch.join(format!("node210-rust-lsp-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => break root,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("NODE210 rust-lsp FAIL: private workspace: {e}")),
+            }
+        };
         let src_dir = root.join("src");
-        std::fs::create_dir_all(&src_dir)
+        std::fs::create_dir(&src_dir)
             .map_err(|e| format!("NODE210 rust-lsp FAIL: failed to create {}: {e}", src_dir.display()))?;
 
         let cargo_toml = root.join("Cargo.toml");
@@ -408,7 +440,18 @@ impl StagedProject {
 
 impl Drop for StagedProject {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
+        // Only clear known probe inputs if unchanged. Never recursively remove
+        // a folder that could contain unrelated files added during the run.
+        for (path, text) in [
+            (self.lib_rs.clone(), SAMPLE_LIB_RS),
+            (self.root.join("Cargo.toml"), SAMPLE_CARGO_TOML),
+        ] {
+            if std::fs::read(&path).is_ok_and(|bytes| bytes == text.as_bytes()) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let _ = std::fs::remove_dir(self.root.join("src"));
+        let _ = std::fs::remove_dir(&self.root);
     }
 }
 
@@ -501,6 +544,7 @@ fn normalize_comparable_path(path: &Path) -> String {
 
 enum ResponseError {
     Transient(String),
+    Rpc { id: i64, code: Option<i64>, message: String },
     Fatal(String),
 }
 
@@ -508,6 +552,10 @@ impl std::fmt::Display for ResponseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transient(s) | Self::Fatal(s) => f.write_str(s),
+            Self::Rpc { id, code, message } => write!(
+                f,
+                "NODE210 rust-lsp FAIL: JSON-RPC error for id={id} (code={code:?}): {message}"
+            ),
         }
     }
 }
@@ -534,7 +582,7 @@ impl LspClient {
     fn spawn(exe: &Path, workdir: &Path, config: &EditorConfig) -> Result<Self, String> {
         let mut cmd = Command::new(exe);
         cmd.current_dir(workdir)
-            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_NET_OFFLINE", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -766,12 +814,16 @@ impl LspClient {
                         "code={err_code:?} {err_msg}"
                     )));
                 }
-                return Err(ResponseError::Fatal(format!(
-                    "NODE210 rust-lsp FAIL: JSON-RPC error for id={expected_id} (code={err_code:?}): {err_msg}"
-                )));
+                return Err(ResponseError::Rpc {
+                    id: expected_id,
+                    code: err_code,
+                    message: err_msg.to_string(),
+                });
             }
 
-            return Ok(obj.get("result").cloned().unwrap_or(JsonValue::Null));
+            return obj.get("result").cloned().ok_or_else(|| ResponseError::Fatal(
+                format!("NODE210 rust-lsp FAIL: missing result for id={expected_id}")
+            ));
         }
     }
 
@@ -889,4 +941,36 @@ fn text_doc_pos_params(uri: &str, line: u32, character: u32) -> JsonValue {
             ]),
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_projects_are_private_even_with_an_existing_legacy_slot() {
+        let base = foundation::native::resolve_scratch_dir(None).join(format!(
+            "node210-slot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old = base.join("scratch/node210-rust-lsp");
+        std::fs::create_dir_all(&old).unwrap();
+        let sentinel = old.join("other-work.txt");
+        std::fs::write(&sentinel, b"already here").unwrap();
+        let a = StagedProject::create(&base).unwrap();
+        let b = StagedProject::create(&base).unwrap();
+        assert_ne!(a.root, b.root);
+        assert_ne!(a.root, old);
+        let extra = a.root.join("other-work.txt");
+        std::fs::write(&extra, b"added later").unwrap();
+        drop(a);
+        assert_eq!(std::fs::read(extra).unwrap(), b"added later");
+        assert_eq!(std::fs::read_to_string(&b.lib_rs).unwrap(), SAMPLE_LIB_RS);
+        drop(b);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"already here");
+    }
 }
