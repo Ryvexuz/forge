@@ -1,4 +1,34 @@
+use asset_db::{AssetDb, AssetId, AssetKind};
 use live_link::{FemAnalysisPayload, LiveDocument, LiveLinkError, MaterialSpec};
+
+#[test]
+fn live_document_asset_store_keeps_part_ids_across_reload() {
+    let scratch = foundation::native::resolve_scratch_dir(None);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = scratch.join(format!("live-link-store-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut doc = LiveDocument::new();
+    let parts = ["plate", "bracket", "pin"];
+    for (i, name) in parts.iter().enumerate() {
+        doc.db.save_to_dir(&dir).unwrap();
+        doc.db = AssetDb::load_from_dir(&dir).unwrap();
+        assert_eq!(doc.db.asset_count(), i);
+        for (j, previous) in parts[..i].iter().enumerate() {
+            let record = doc.db.get_by_uri(&format!("live://cad/{previous}")).unwrap();
+            assert_eq!(record.id, AssetId(j as u64 + 1));
+            assert_eq!(record.kind, AssetKind::BrepPart);
+        }
+        let part = doc
+            .publish_cad_part(*name, [0.4, 0.2, 0.1], MaterialSpec::aluminum_6061(), 256, 480)
+            .unwrap();
+        assert_eq!(part.asset_id, AssetId(i as u64 + 1));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
 
 #[test]
 fn cad_to_fem_to_game_preserves_physical_properties_exactly() {

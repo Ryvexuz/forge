@@ -217,7 +217,6 @@ struct AssetSlot {
     provenance: Option<ProvenanceRecord>,
 }
 
-#[derive(Default)]
 pub struct AssetDb {
     next_id: u64,
     slots: Vec<AssetSlot>,
@@ -228,11 +227,23 @@ pub struct AssetDb {
     subscribers: Vec<Subscriber>,
 }
 
+impl Default for AssetDb {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AssetDb {
     pub fn new() -> Self {
         Self {
+            // The store requires positive asset IDs and a positive next_id even when empty.
             next_id: 1,
-            ..Self::default()
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            live_count: 0,
+            id_to_slot: FastMap::default(),
+            by_uri: FastMap::default(),
+            subscribers: Vec::new(),
         }
     }
 

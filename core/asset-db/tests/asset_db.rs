@@ -144,6 +144,42 @@ fn sha256_matches_nist_vectors() {
     );
 }
 
+fn check_store_ids(mut db: AssetDb, count: u8) {
+    let dir = TempDir::new("constructor");
+    for i in 0..count {
+        db.upsert(
+            format!("tex/{i}"),
+            AssetKind::Texture,
+            vec![i, 2, 3, 255],
+            BTreeMap::new(),
+        );
+    }
+    db.save_to_dir(dir.path()).unwrap();
+    let mut loaded = AssetDb::load_from_dir(dir.path()).unwrap();
+    assert_eq!(loaded.asset_count(), usize::from(count));
+    let next = loaded.upsert("tex/next", AssetKind::Texture, vec![42], BTreeMap::new());
+    assert_eq!(next, AssetId(u64::from(count) + 1));
+    for i in 0..count {
+        let record = loaded.get_by_uri(&format!("tex/{i}")).unwrap();
+        assert_eq!(record.id, AssetId(u64::from(i) + 1));
+        assert_eq!(record.payload.as_slice(), [i, 2, 3, 255]);
+    }
+}
+
+#[test]
+fn empty_stores_allocate_one_after_reload() {
+    check_store_ids(AssetDb::new(), 0);
+    check_store_ids(AssetDb::default(), 0);
+}
+
+#[test]
+fn populated_stores_preserve_ids_and_advance_after_reload() {
+    for count in [1, 3] {
+        check_store_ids(AssetDb::new(), count);
+        check_store_ids(AssetDb::default(), count);
+    }
+}
+
 #[test]
 fn persistent_store_roundtrip_dedup_and_deterministic_manifest() {
     let dir_a = TempDir::new("roundtrip_a");
@@ -257,6 +293,19 @@ fn persistent_store_fails_closed_on_blob_or_manifest_corruption() {
     fs::write(&manifest_path, &tampered_manifest).unwrap();
     let err = AssetDb::load_from_dir(dir.path()).err().expect("tampered manifest must fail");
     assert!(matches!(err, AssetDbError::HashMismatch { .. }), "unexpected err: {err:?}");
+
+    // A valid checksum must not make a zero counter or record ID loadable.
+    let body = manifest_orig.split_once("manifest_sha256=").unwrap().0;
+    let schema = body.lines().next().unwrap();
+    for invalid in [
+        format!("{schema}\nnext_id=0\n"),
+        body.replace("record id=1 ", "record id=0 "),
+    ] {
+        let hash = sha256_hex(invalid.as_bytes());
+        fs::write(&manifest_path, format!("{invalid}manifest_sha256={hash}\n")).unwrap();
+        let result = AssetDb::load_from_dir(dir.path());
+        assert!(matches!(result, Err(AssetDbError::CorruptStore(_))));
+    }
 
     // Crafted manifest with valid manifest_sha256 containing a dependency cycle must still fail closed.
     let mut cycle_body = manifest_orig
