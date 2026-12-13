@@ -173,7 +173,10 @@ fn main() -> ExitCode {
     let gpu = match args.backend.as_str() {
         "cpu" => None,
         "gpu" => match GpuVectorRenderer::new() {
-            Ok(g) => Some(g),
+            Ok(g) => {
+                println!("adapter={}", g.adapter_name());
+                Some(g)
+            },
             Err(e) => {
                 eprintln!("svgcheck: {e}");
                 return ExitCode::from(2);
