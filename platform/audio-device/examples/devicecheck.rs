@@ -5,9 +5,44 @@ use std::process::ExitCode;
 
 use audio_device::backend::verify_loopback_endpoints;
 use audio_device::config::load_from_path;
-use audio_device::continuity::{ContinuitySample, evaluate_continuity};
+use audio_device::continuity::{ContinuityFault, ContinuitySample, evaluate_continuity};
 use audio_device::evidence::{EvidenceRecord, judge_soak_evidence};
 use audio_device::latency::is_strictly_under_limit_rational;
+use audio_device::synthetic::{self, Fault};
+
+fn run_synthetic() -> Result<(), String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cfg = load_from_path(&dir.join("broadsword.toml")).map_err(|e| e.to_string())?;
+    let block = cfg.buffer_frames as usize;
+    let delay = (block + 13).min(cfg.ring_capacity_frames - block);
+    let drift = i32::try_from(cfg.drift_ppm_max).ok()
+        .and_then(|v| v.checked_add(1)).ok_or("drift profile exceeds exercise range")?;
+    for (fault, skew, expected) in [
+        (Fault::None, 0, None),
+        (Fault::None, -drift, Some(ContinuityFault::OutOfBandDrift)),
+        (Fault::Underflow, 0, Some(ContinuityFault::RingUnderflow)),
+        (Fault::Overflow, 0, Some(ContinuityFault::RingOverflow)),
+        (Fault::Disconnect, 0, Some(ContinuityFault::DeviceLoss)),
+    ] {
+        let report = synthetic::run(&cfg, delay, skew, fault).map_err(|e| format!("{e:?}"))?;
+        let sample = &report.sample;
+        let offsets: Vec<_> = report.probes.iter().map(|p| (p.slot, p.delay_samples)).collect();
+        println!("synthetic physical_io=false configured={} selected={:?}", cfg.backend, report.backend);
+        println!("injection={fault:?} skew={skew} measured_ppm={} frames={}/{} underflows={} overflows={} lost={} events={} faults={:?}",
+            sample.drift_ppm, sample.observed_frames, sample.expected_frames,
+            sample.ring_underflows, sample.ring_overflows, sample.device_lost,
+            report.continuity.affected_events, report.continuity.faults);
+        println!("probe_slot_offset_frames={offsets:?} latency={:?}", report.latency);
+        let valid = match expected {
+            None => report.clean() && report.probes.iter().all(|p| p.delay_samples == delay as u64),
+            Some(want) => !report.clean() && report.continuity.faults.contains(&want),
+        };
+        if !valid {
+            return Err(format!("unexpected result for {fault:?} at {skew} ppm"));
+        }
+    }
+    Ok(())
+}
 
 fn run_negative_controls() -> Result<(), String> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -143,6 +178,16 @@ fn main() -> ExitCode {
     }
 
     match case.as_deref() {
+        Some("synthetic") => match run_synthetic() {
+            Ok(()) => {
+                println!("synthetic: PASS offline transport only, physical soak unverified");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("synthetic: FAIL {error}");
+                ExitCode::FAILURE
+            }
+        },
         Some("negative-controls") => match run_negative_controls() {
             Ok(()) => {
                 println!("negative-controls: PASS clean_accepted faults_rejected");
@@ -157,15 +202,19 @@ fn main() -> ExitCode {
             let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("broadsword.toml");
             match load_from_path(&cfg_path) {
                 Ok(cfg) => {
-                    let err = verify_loopback_endpoints(&cfg).unwrap_err();
-                    eprintln!("{live}: FAIL {err}");
+                    eprintln!("configured={} rate={} channels={} format={} buffer_frames={} physical_io=false",
+                        cfg.backend, cfg.sample_rate, cfg.channels, cfg.sample_format, cfg.buffer_frames);
+                    match verify_loopback_endpoints(&cfg) {
+                        Err(err) => eprintln!("{live}: FAIL {err}"),
+                        Ok(()) => eprintln!("{live}: FAIL no physical capture recorded"),
+                    }
                 }
                 Err(e) => eprintln!("{live}: FAIL {e}"),
             }
             ExitCode::from(1)
         }
         _ => {
-            eprintln!("usage: devicecheck --case <negative-controls|latency|soak|inspect>");
+            eprintln!("usage: devicecheck --case <synthetic|negative-controls|latency|soak|inspect>");
             ExitCode::from(2)
         }
     }

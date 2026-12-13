@@ -106,25 +106,36 @@ pub fn evaluate_continuity(sample: &ContinuitySample) -> ContinuityReport {
         events = events.saturating_add(sample.observed_frames.abs_diff(sample.expected_frames));
     }
 
-    // Check monotonic exact 0..expected_probes sequence without missing, duplicate, or out-of-order slots.
-    if sample.probe_slots.len() < sample.expected_probes as usize {
-        faults.push(ContinuityFault::MissingProbe);
-        events = events.saturating_add((sample.expected_probes as usize - sample.probe_slots.len()) as u64);
-    }
-    let expected = sample.expected_probes as usize;
-    if sample.probe_slots.len() > expected {
-        faults.push(ContinuityFault::UnexpectedProbe);
-        events = events.saturating_add((sample.probe_slots.len() - expected) as u64);
-    }
-    let mut seen_order_fault = false;
-    for (idx, &slot) in sample.probe_slots.iter().take(expected).enumerate() {
-        if slot as usize != idx {
-            seen_order_fault = true;
-            events = events.saturating_add(1);
+    // Keep the clean path allocation-free. On a gap, compare identities and
+    // ordering separately so later valid slots don't all count as reordered.
+    if sample.probe_slots.iter().copied().ne(0..sample.expected_probes) {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut previous = None;
+        let mut unexpected = 0_u64;
+        let mut order_faults = 0_u64;
+        for &slot in &sample.probe_slots {
+            if slot >= sample.expected_probes {
+                unexpected += 1;
+                continue;
+            }
+            if !seen.insert(slot) || previous.is_some_and(|last| slot < last) {
+                order_faults += 1;
+            }
+            previous = Some(slot);
         }
-    }
-    if seen_order_fault {
-        faults.push(ContinuityFault::DuplicatedOrReorderedProbe);
+        let missing = sample.expected_probes as usize - seen.len();
+        if missing != 0 {
+            faults.push(ContinuityFault::MissingProbe);
+            events = events.saturating_add(missing as u64);
+        }
+        if unexpected != 0 {
+            faults.push(ContinuityFault::UnexpectedProbe);
+            events = events.saturating_add(unexpected);
+        }
+        if order_faults != 0 {
+            faults.push(ContinuityFault::DuplicatedOrReorderedProbe);
+            events = events.saturating_add(order_faults);
+        }
     }
 
     for pair in sample.monotonic_timestamps_ns.windows(2) {
