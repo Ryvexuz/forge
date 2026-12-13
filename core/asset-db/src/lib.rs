@@ -109,6 +109,39 @@ pub struct AssetRecord {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// A source binding pinned to the contents of one committed store snapshot.
+/// Preserve this alongside the session's store reference. IDs are local to a store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetRevision {
+    pub id: AssetId,
+    pub uri: String,
+    pub kind: AssetKind,
+    pub version: u64,
+    pub metadata: BTreeMap<String, String>,
+    pub payload_sha256: String,
+    /// SHA-256 of the manifest body, excluding its checksum trailer.
+    pub manifest_sha256: String,
+}
+
+impl AssetRevision {
+    /// The declared encoding, if present. Never infer it from the URI extension.
+    pub fn format(&self) -> Option<&str> {
+        self.metadata.get("format").map(String::as_str)
+    }
+
+    fn from_record(record: &AssetRecord, manifest_sha256: String) -> Self {
+        Self {
+            id: record.id,
+            uri: record.uri.clone(),
+            kind: record.kind,
+            version: record.version,
+            metadata: record.metadata.clone(),
+            payload_sha256: sha256_hex(&record.payload),
+            manifest_sha256,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetEvent {
     pub id: AssetId,
@@ -151,6 +184,7 @@ impl ProvenanceRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssetDbError {
     NotFound(String),
+    RevisionMismatch(AssetId),
     DuplicateUri(String),
     CycleDetected { from: AssetId, to: AssetId },
     MigrationError(String),
@@ -170,6 +204,7 @@ impl fmt::Display for AssetDbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(s) => write!(f, "asset not found: {s}"),
+            Self::RevisionMismatch(id) => write!(f, "store does not match pinned revision for {id:?}"),
             Self::DuplicateUri(u) => write!(f, "duplicate asset uri: {u}"),
             Self::CycleDetected { from, to } => {
                 write!(f, "dependency cycle detected adding {:?} -> {:?}", from, to)
@@ -319,7 +354,11 @@ impl AssetDb {
                     .record
                     .as_mut()
                     .expect("indexed record");
-                if rec.content_hash == hash && rec.kind == kind && rec.metadata == metadata {
+                if rec.content_hash == hash
+                    && rec.kind == kind
+                    && rec.metadata == metadata
+                    && rec.payload == shared
+                {
                     return id;
                 }
                 rec.kind = kind;
@@ -573,12 +612,31 @@ impl AssetDb {
 
     /// Persist all records, metadata, dependency edges, and content-addressed blobs to `dir`.
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), AssetDbError> {
-        store::save_db_to_dir(self, dir)
+        store::save_db_to_dir(self, dir).map(|_| ())
     }
 
     /// Load an `AssetDb` from `dir`, verifying manifest integrity and FNV/SHA-256 blob hashes.
     pub fn load_from_dir(dir: &Path) -> Result<Self, AssetDbError> {
-        store::load_db_from_dir(dir)
+        store::load_db_from_dir(dir).map(|(db, _)| db)
+    }
+
+    /// Commit the database and return a pin for an existing source. An unknown ID
+    /// fails before any write. Reusing the directory replaces its previous manifest.
+    pub fn save_revision(&self, dir: &Path, id: AssetId) -> Result<AssetRevision, AssetDbError> {
+        let record = self.get(id).ok_or_else(|| AssetDbError::NotFound(format!("{id:?}")))?;
+        let digest = store::save_db_to_dir(self, dir)?;
+        Ok(AssetRevision::from_record(record, digest))
+    }
+
+    /// Return a fully verified candidate for the caller to install. Reject even a
+    /// valid snapshot if it differs from the expected manifest or source binding.
+    pub fn load_revision(dir: &Path, expected: &AssetRevision) -> Result<Self, AssetDbError> {
+        let (db, digest) = store::load_db_from_dir(dir)?;
+        let record = db.get(expected.id).ok_or(AssetDbError::RevisionMismatch(expected.id))?;
+        if AssetRevision::from_record(record, digest) != *expected {
+            return Err(AssetDbError::RevisionMismatch(expected.id));
+        }
+        Ok(db)
     }
 
     fn reaches_slot(&self, start_slot: u32, target_slot: u32) -> bool {
@@ -843,4 +901,25 @@ pub fn migrate_manifest_v1_to_v2(text: &str) -> Result<String, AssetDbError> {
     let checksum = fnv1a_64(body.as_bytes());
     body.push_str(&format!("checksum={checksum:016x}"));
     Ok(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_fast_hash_cannot_hide_changed_bytes() {
+        let mut db = AssetDb::new();
+        let id = db.upsert("source", AssetKind::Texture, vec![1], BTreeMap::new());
+        // Force the collision branch without relying on a particular FNV collision pair.
+        db.get_record_mut(id).unwrap().content_hash = fnv1a_64(&[2]);
+        let sub = db.subscribe("renderer", None);
+        assert_eq!(db.upsert("source", AssetKind::Texture, vec![2], BTreeMap::new()), id);
+        let updated = db.get(id).unwrap();
+        assert_eq!(updated.payload.as_slice(), [2]);
+        assert_eq!(updated.version, 2);
+        let events = db.drain_events(sub);
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].id, events[0].version), (id, 2));
+    }
 }

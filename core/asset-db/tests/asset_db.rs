@@ -181,6 +181,126 @@ fn populated_stores_preserve_ids_and_advance_after_reload() {
 }
 
 #[test]
+fn pinned_revision_rejects_stale_fields_and_stale_store() {
+    let dir = TempDir::new("revision");
+    let mut db = AssetDb::new();
+    let uri = "textures://hero/painted_albedo.png";
+    let bytes = vec![3, 4, 5, 255];
+    let mut meta = BTreeMap::from([
+        ("format".into(), "rgba8".into()),
+        ("width".into(), "1".into()),
+        ("height".into(), "1".into()),
+        ("space".into(), "sRGB".into()),
+    ]);
+    let id = db.upsert(uri, AssetKind::Texture, bytes.clone(), meta.clone());
+    let pin = db.save_revision(dir.path(), id).unwrap();
+    assert_eq!((pin.id, pin.version, pin.kind), (id, 1, AssetKind::Texture));
+    assert_eq!(pin.uri, uri);
+    assert_eq!(pin.metadata, meta);
+    assert_eq!(pin.format(), Some("rgba8"));
+    assert_eq!(pin.payload_sha256, sha256_hex(&bytes));
+    let manifest = fs::read_to_string(dir.path().join("manifest.txt")).unwrap();
+    let (body, _) = manifest.split_once("manifest_sha256=").unwrap();
+    assert_eq!(pin.manifest_sha256, sha256_hex(body.as_bytes()));
+    let restored = AssetDb::load_revision(dir.path(), &pin).unwrap();
+    assert_eq!(restored.get(id).unwrap().payload.as_slice(), bytes);
+
+    // A session can carry stale binding fields even if its manifest hash is current.
+    let wrong = |edit: fn(&mut asset_db::AssetRevision)| {
+        let mut stale = pin.clone();
+        edit(&mut stale);
+        assert!(matches!(
+            AssetDb::load_revision(dir.path(), &stale),
+            Err(AssetDbError::RevisionMismatch(_))
+        ));
+    };
+    wrong(|r| r.version += 1);
+    wrong(|r| r.id = AssetId(0));
+    wrong(|r| r.uri.push_str(".copy"));
+    wrong(|r| r.kind = AssetKind::Mesh);
+    wrong(|r| r.payload_sha256 = sha256_hex(b"stale"));
+    wrong(|r| *r.metadata.get_mut("format").unwrap() = "png".into());
+    wrong(|r| *r.metadata.get_mut("space").unwrap() = "linear".into());
+
+    // Same source, different surrounding store. Only the manifest digest distinguishes them.
+    db.upsert("scene", AssetKind::Scene, vec![42], BTreeMap::new());
+    db.save_to_dir(dir.path()).unwrap();
+    assert!(matches!(
+        AssetDb::load_revision(dir.path(), &pin),
+        Err(AssetDbError::RevisionMismatch(_))
+    ));
+    meta.insert("space".into(), "linear".into());
+    assert_eq!(db.upsert(uri, AssetKind::Texture, bytes, meta), id);
+    let current = db.save_revision(dir.path(), id).unwrap();
+    assert_eq!(current.version, 2);
+    assert_eq!(current.payload_sha256, pin.payload_sha256);
+    assert_ne!(current.metadata, pin.metadata);
+    assert_ne!(current.manifest_sha256, pin.manifest_sha256);
+    let loaded = AssetDb::load_revision(dir.path(), &current).unwrap();
+    assert_eq!(loaded.get(id).unwrap().metadata["space"], "linear");
+}
+
+#[test]
+fn failed_blob_stage_keeps_prior_manifest_and_rejects_bad_inputs() {
+    let dir = TempDir::new("stage");
+    let mut db = AssetDb::new();
+    let source = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
+    let old = db.save_revision(dir.path(), source).unwrap();
+    let manifest = dir.path().join("manifest.txt");
+    let committed = fs::read_to_string(&manifest).unwrap();
+    db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
+    db.upsert("other", AssetKind::Mesh, vec![3], BTreeMap::new());
+    let blobs = dir.path().join("blobs");
+    let staged = blobs.join(sha256_hex(&[2]));
+    assert!(matches!(
+        db.save_revision(dir.path(), AssetId(99)),
+        Err(AssetDbError::NotFound(_))
+    ));
+    assert!(!staged.exists());
+    // The first new blob succeeds. Block the second with a directory at its final path.
+    let blocker = blobs.join(sha256_hex(&[3]));
+    fs::create_dir(&blocker).unwrap();
+    assert!(matches!(db.save_revision(dir.path(), source), Err(AssetDbError::Io { .. })));
+    assert_eq!(fs::read(&staged).unwrap(), [2]);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), committed);
+    let active = AssetDb::load_revision(dir.path(), &old).unwrap();
+    assert_eq!(active.asset_count(), 1);
+    assert_eq!(active.get(source).unwrap().payload.as_slice(), [1]);
+
+    fs::remove_dir(&blocker).unwrap();
+    let new = db.save_revision(dir.path(), source).unwrap();
+    assert_eq!(AssetDb::load_revision(dir.path(), &new).unwrap().asset_count(), 2);
+    fs::write(&staged, [9]).unwrap();
+    assert!(matches!(
+        AssetDb::load_revision(dir.path(), &new),
+        Err(AssetDbError::HashMismatch { .. })
+    ));
+    fs::remove_file(&staged).unwrap();
+    assert!(matches!(AssetDb::load_revision(dir.path(), &new), Err(AssetDbError::Io { .. })));
+    assert_eq!(active.get(source).unwrap().payload.as_slice(), [1]);
+}
+
+#[cfg(windows)]
+#[test]
+fn sharing_violation_at_manifest_commit_keeps_old_revision() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TempDir::new("busy");
+    let mut db = AssetDb::new();
+    let id = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
+    let old = db.save_revision(dir.path(), id).unwrap();
+    let path = dir.path().join("manifest.txt");
+    // Allow readers but deny replacement of the committed manifest.
+    let reader = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+    db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
+    assert!(matches!(db.save_revision(dir.path(), id), Err(AssetDbError::Io { path: p, .. }) if p == path));
+    assert_eq!(fs::read(dir.path().join("blobs").join(sha256_hex(&[2]))).unwrap(), [2]);
+    assert_eq!(AssetDb::load_revision(dir.path(), &old).unwrap().get(id).unwrap().version, 1);
+    drop(reader);
+    let new = db.save_revision(dir.path(), id).unwrap();
+    assert_eq!(AssetDb::load_revision(dir.path(), &new).unwrap().get(id).unwrap().version, 2);
+}
+
+#[test]
 fn persistent_store_roundtrip_dedup_and_deterministic_manifest() {
     let dir_a = TempDir::new("roundtrip_a");
     let dir_b = TempDir::new("roundtrip_b");

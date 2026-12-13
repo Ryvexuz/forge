@@ -18,7 +18,7 @@ const STORE_SCHEMA: &str = "bsdb-v1";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<(), AssetDbError> {
+pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<String, AssetDbError> {
     validate_store_dir_path(dir)?;
     let blobs_dir = dir.join(BLOBS_DIR);
     fs::create_dir_all(&blobs_dir).map_err(|e| io_err(&blobs_dir, e))?;
@@ -116,10 +116,13 @@ pub(crate) fn save_db_to_dir(db: &AssetDb, dir: &Path) -> Result<(), AssetDbErro
     manifest_body.push_str(&format!("manifest_sha256={manifest_digest}\n"));
 
     let manifest_path = dir.join(MANIFEST_FILE);
-    atomic_write_file(&manifest_path, manifest_body.as_bytes())
+    // This rename is the commit point. Return the digest of those exact bytes
+    // without reopening a path that another writer could already have replaced.
+    atomic_write_file(&manifest_path, manifest_body.as_bytes())?;
+    Ok(manifest_digest)
 }
 
-pub(crate) fn load_db_from_dir(dir: &Path) -> Result<AssetDb, AssetDbError> {
+pub(crate) fn load_db_from_dir(dir: &Path) -> Result<(AssetDb, String), AssetDbError> {
     validate_store_dir_path(dir)?;
     let manifest_path = dir.join(MANIFEST_FILE);
     ensure_not_symlink(&manifest_path)?;
@@ -206,7 +209,7 @@ pub(crate) fn load_db_from_dir(dir: &Path) -> Result<AssetDb, AssetDbError> {
 
     db.add_dependencies_batch_kahn(&pending_deps)?;
 
-    Ok(db)
+    Ok((db, actual_manifest_sha))
 }
 
 fn split_and_verify_manifest_trailer(text: &str) -> Result<(&str, &str), AssetDbError> {
