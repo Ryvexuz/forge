@@ -1,0 +1,239 @@
+//! Live shell routing. The nine Studio presets stay addressable while the
+//! Image and Media panels also host Engine and Edit on the current document.
+use crate::{
+    DesktopStudioApp,
+    game_preview::GamePreview,
+    modes_ui::UiRect,
+    studio_shell::{MediaStudioState, StudioId, StudioMode},
+};
+use timeline::{
+    edit::Edit,
+    time::{TICKS_PER_SECOND, Time},
+};
+
+pub(crate) const VIEWS: [(StudioMode, &str, &str, UiRect); 4] = [
+    (
+        StudioMode::Model,
+        "MODEL",
+        "switch_model",
+        UiRect::new(860, 679, 72, 24),
+    ),
+    (
+        StudioMode::Paint,
+        "PAINT",
+        "switch_paint",
+        UiRect::new(938, 679, 72, 24),
+    ),
+    (
+        StudioMode::Engine,
+        "ENGINE",
+        "switch_engine",
+        UiRect::new(1016, 679, 72, 24),
+    ),
+    (
+        StudioMode::Edit,
+        "EDIT",
+        "switch_edit",
+        UiRect::new(1094, 679, 72, 24),
+    ),
+];
+
+impl DesktopStudioApp {
+    pub(crate) fn function_key(&mut self, n: u8) {
+        let key = format!("F{n}");
+        if let Some(binding) = self.workspace.keymap.bindings.get(&key)
+            && let Some(&(mode, ..)) = VIEWS.iter().find(|(_, _, action, _)| *action == binding)
+        {
+            self.select_view(mode);
+        }
+    }
+
+    pub(crate) fn select_view(&mut self, mode: StudioMode) {
+        self.workspace.switch_mode(mode);
+        self.sync_active_studio_from_workspace_mode();
+    }
+
+    pub(crate) fn sync_active_studio_from_workspace_mode(&mut self) {
+        let mode = self.workspace.active_mode;
+        let studio = match mode {
+            StudioMode::Engine => {
+                let preview = self
+                    .game_preview
+                    .get_or_insert_with(|| Box::new(GamePreview::new()));
+                if !preview.enabled() {
+                    self.mode_status.clear();
+                    preview.set_enabled(true);
+                }
+                StudioId::ImageTexture
+            }
+            StudioMode::Paint => {
+                if let Some(preview) = self.game_preview.as_mut()
+                    && preview.enabled()
+                {
+                    self.mode_status.clear();
+                    preview.set_enabled(false);
+                }
+                StudioId::ImageTexture
+            }
+            StudioMode::Edit => StudioId::Media,
+            _ => {
+                self.presets
+                    .iter()
+                    .find(|p| p.default_mode == mode)
+                    .expect("registered Studio mode")
+                    .id
+            }
+        };
+        if self.active_studio != studio {
+            self.active_studio = studio;
+            self.mode_status.clear();
+            if studio == StudioId::Media {
+                self.evaluate_live_timeline();
+            }
+            if studio == StudioId::DevSelfHost
+                && self.workspace.interactive.dev.crates.is_empty()
+                && let Err(error) = self.scan_dev_workspace()
+            {
+                self.mode_status = error;
+            }
+            if studio == StudioId::SimAnalysis
+                && let Err(error) = crate::capability_pipeline::providers::simulation::preview_solid(
+                    &mut self.workspace.interactive.sim,
+                )
+            {
+                self.mode_status = error;
+            }
+        }
+    }
+
+    pub(crate) fn provider_mode(&self, studio: StudioId) -> StudioMode {
+        match studio {
+            StudioId::ImageTexture if self.game_preview().is_some_and(GamePreview::enabled) => {
+                StudioMode::Engine
+            }
+            _ => {
+                self.presets
+                    .iter()
+                    .find(|p| p.id == studio)
+                    .expect("valid studio preset")
+                    .default_mode
+            }
+        }
+    }
+
+    // Image operations are available alongside the runner. Committing a dab
+    // must not unmount Engine or select the hidden Paint provider.
+    pub(crate) fn activate_paint_tools(&mut self) {
+        if self.workspace.active_mode != StudioMode::Engine {
+            self.select_view(StudioMode::Paint);
+        }
+    }
+}
+
+// An EDL edit and a driver edit may occur together (split), or independently
+// (gain, trim, direct timeline edit). Track their order in a single history.
+// Only clip contents and selection swap. Leave transport and exports intact.
+#[derive(Default)]
+pub(crate) struct MediaHistory {
+    undo: Vec<MediaChange>,
+    redo: Vec<MediaChange>,
+}
+
+struct MediaChange {
+    driver: bool,
+    clips: Option<MediaStudioState>,
+}
+
+impl DesktopStudioApp {
+    pub(crate) fn record_media_edit(
+        &mut self,
+        driver: Option<Edit>,
+        mut next: Option<MediaStudioState>,
+    ) -> Result<(), String> {
+        let changes_driver = driver.is_some();
+        if let Some(edit) = driver {
+            self.timeline_undo
+                .apply(&mut self.timeline_view.timeline, edit)
+                .map_err(|e| format!("timeline edit failed: {e:?}"))?;
+        }
+        if let Some(media) = next.as_mut() {
+            media.swap_edit_list(&mut self.workspace.interactive.media);
+        }
+        self.media_history.redo.clear();
+        self.media_history.undo.push(MediaChange {
+            driver: changes_driver,
+            clips: next,
+        });
+        self.evaluate_live_timeline();
+        Ok(())
+    }
+
+    pub(crate) fn move_media_history(&mut self, redo: bool) -> Result<bool, String> {
+        let MediaHistory { undo, redo: future } = &mut self.media_history;
+        let (from, to) = if redo { (future, undo) } else { (undo, future) };
+        let Some(change) = from.last_mut() else {
+            return Ok(false);
+        };
+        if change.driver {
+            let driver = &mut self.timeline_view.timeline;
+            let changed = if redo {
+                self.timeline_undo.redo(driver)
+            } else {
+                self.timeline_undo.undo(driver)
+            }
+            .map_err(|e| format!("timeline history failed: {e:?}"))?;
+            if !changed {
+                return Err("timeline history is out of sync".into());
+            }
+        }
+        if let Some(clips) = change.clips.as_mut() {
+            clips.swap_edit_list(&mut self.workspace.interactive.media);
+        }
+        to.push(from.pop().expect("history entry"));
+        self.evaluate_live_timeline();
+        Ok(true)
+    }
+
+    pub(crate) fn split_media_clip(&mut self) -> Result<bool, String> {
+        let mut next = self.workspace.interactive.media.clone();
+        if !next.split_selected_at_playhead() {
+            return Ok(false);
+        }
+        // The EDL can snap to the selected clip's midpoint. Use that actual
+        // cut (and its audio/video track), even when the cursor lies elsewhere.
+        let right = &next.clips[next.selected_clip_idx + 1];
+        let at = Time((right.start_sec as f64 * TICKS_PER_SECOND as f64).round() as i64);
+        let track = if right.track == 0 { 2 } else { 1 };
+        let driver = self
+            .timeline_view
+            .timeline
+            .tracks
+            .get(track)
+            .ok_or("missing media driver")?;
+        let edit = driver
+            .clips
+            .iter()
+            .position(|c| at.0 > c.start.0 && at.0 < c.start.0 + c.len.0)
+            .map(|clip| Edit::SplitClip { track, clip, at });
+        self.record_media_edit(edit, Some(next))?;
+        Ok(true)
+    }
+
+    pub(crate) fn adjust_media_clip(
+        &mut self,
+        update: impl FnOnce(&mut MediaStudioState),
+    ) -> Result<(), String> {
+        let mut next = self.workspace.interactive.media.clone();
+        update(&mut next);
+        if next.clips != self.workspace.interactive.media.clips {
+            self.record_media_edit(None, Some(next))?;
+        }
+        Ok(())
+    }
+}
+
+impl MediaHistory {
+    pub(crate) fn depth(&self) -> usize {
+        self.undo.len()
+    }
+}

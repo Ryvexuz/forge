@@ -51,6 +51,7 @@ impl From<Placement> for DesktopPlacement {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HostEvent {
     SelectStudio(StudioId),
+    FunctionKey(u8),
     OrbitDelta { dyaw: f32, dpitch: f32 },
     PanDelta { dx: f32, dy: f32 },
     ZoomFactor(f32),
@@ -123,6 +124,9 @@ pub enum HostEvent {
 const VK_BACK: usize = 0x08;
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
+const VK_MENU: i32 = 0x12;
+const VK_F1: usize = 0x70;
+const VK_F4: usize = 0x73;
 const VK_SPACE: usize = 0x20;
 const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
@@ -287,7 +291,7 @@ impl Win32Window {
                     ctrl,
                     shift,
                     t0_us,
-                    ..
+                    is_repeat,
                 } => {
                     self.mark_input(t0_us);
                     self.push_input_event(
@@ -297,6 +301,12 @@ impl Win32Window {
                             down: true,
                         },
                     );
+                    if (VK_F1..=VK_F4).contains(&vk)
+                        && !is_repeat && !ctrl && !shift && !self.inner.is_foreground_key_down(VK_MENU)
+                    {
+                        out.push(HostEvent::FunctionKey((vk - VK_F1 + 1) as u8));
+                        continue;
+                    }
                     if self.text_capture.load(Ordering::Relaxed) {
                         match vk {
                             VK_ESCAPE => out.push(HostEvent::TextEscape),

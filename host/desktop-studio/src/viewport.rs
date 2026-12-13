@@ -960,6 +960,9 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         },
         rgb(192, 204, 224),
     );
+    for (mode, label, _, rect) in crate::shell_context::VIEWS {
+        crate::modes_ui::draw_button(fb, rect, label, accent, state.active_mode == mode);
+    }
     let badge = format!("FRAME {:04}", state.frame_index);
     let badge_w = fb.measure_text_w(&badge, 1);
     fb.draw_text(lx + lw - badge_w - 16, ly + 14, 1, &badge, accent);

@@ -125,7 +125,11 @@ pub fn execute_studio_preset(
         .find(|p| p.id == studio)
         .ok_or_else(|| format!("unknown studio preset {studio:?}"))?;
 
-    ws.switch_mode(preset.default_mode);
+    if !matches!((studio, ws.active_mode),
+        (StudioId::ImageTexture, StudioMode::Engine) | (StudioId::Media, StudioMode::Edit))
+    {
+        ws.switch_mode(preset.default_mode);
+    }
     let mut meta = BTreeMap::new();
     meta.insert("studio".into(), preset.title.to_string());
     meta.insert("node".into(), preset.roadmap_node.to_string());

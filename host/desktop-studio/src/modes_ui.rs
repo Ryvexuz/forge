@@ -1363,7 +1363,7 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     );
 }
 
-fn draw_button(
+pub(crate) fn draw_button(
     fb: &mut StudioFramebuffer,
     rect: UiRect,
     label: &str,

@@ -1963,7 +1963,7 @@ fn analyze_peak_and_bands(samples: &[f32]) -> (f32, [f32; 8]) {
     (peak, bands)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaClip {
     pub id: u32,
     pub name: String,
@@ -2034,6 +2034,12 @@ impl Default for MediaStudioState {
 }
 
 impl MediaStudioState {
+    pub(crate) fn swap_edit_list(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.clips, &mut other.clips);
+        std::mem::swap(&mut self.selected_clip_idx, &mut other.selected_clip_idx);
+        std::mem::swap(&mut self.next_clip_id, &mut other.next_clip_id);
+    }
+
     pub fn toggle_play(&mut self) {
         self.playing = !self.playing;
     }

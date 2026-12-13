@@ -11,6 +11,7 @@ mod media_export;
 pub mod modes_ui;
 pub mod sculpt;
 pub mod session;
+mod shell_context;
 pub mod studio_shell;
 pub mod ui_compositor;
 pub mod viewport;
@@ -188,7 +189,7 @@ pub struct DesktopStudioApp {
     pub material_generation: u64,
     pub timeline_view: TimelineView,
     timeline_undo: UndoStack,
-    timeline_undo_depth: usize,
+    media_history: shell_context::MediaHistory,
     pub timeline_sample: TimelineDriverSample,
     next_entity_id: u64,
     pub last_level_status: String,
@@ -352,7 +353,7 @@ impl DesktopStudioApp {
             )
             .expect("valid initial studio timeline view"),
             timeline_undo: UndoStack::default(),
-            timeline_undo_depth: 0,
+            media_history: shell_context::MediaHistory::default(),
             timeline_sample: TimelineDriverSample::default(),
             next_entity_id: 1,
             last_level_status: String::new(),
@@ -1251,7 +1252,7 @@ impl DesktopStudioApp {
     }
 
     fn refresh_canvas_from_proc_graph(&mut self, action_label: &str) -> Result<(), String> {
-        self.workspace.switch_mode(StudioMode::Paint);
+        self.activate_paint_tools();
         let tint = self.workspace.interactive.paint.brush_color;
         let rgba = self.proc_graph.evaluate_rgba(tint)?;
         self.proc_graph.applied_tint = Some(tint);
@@ -1548,16 +1549,6 @@ impl DesktopStudioApp {
         Ok(out)
     }
 
-    fn sync_active_studio_from_workspace_mode(&mut self) {
-        if let Some(preset) = self
-            .presets
-            .iter()
-            .find(|p| p.default_mode == self.workspace.active_mode)
-        {
-            self.active_studio = preset.id;
-        }
-    }
-
     /// Evaluates `groups/shell/timeline` `AnimationDriver`, `AudioDriver`, and `VideoDriver` at the current playhead.
     pub fn evaluate_live_timeline(&mut self) {
         let len_ticks =
@@ -1632,7 +1623,7 @@ impl DesktopStudioApp {
             anim_value: anim_val,
             audio_sample: audio_val,
             video_frame,
-            undo_depth: self.timeline_undo_depth,
+            undo_depth: self.media_history.depth(),
         };
         if self.active_studio == StudioId::Media {
             self.hero_anim_phase = anim_val as f32;
@@ -1647,36 +1638,15 @@ impl DesktopStudioApp {
     }
 
     pub fn apply_timeline_edit(&mut self, edit: Edit) -> Result<(), String> {
-        self.timeline_undo
-            .apply(&mut self.timeline_view.timeline, edit)
-            .map_err(|e| format!("timeline edit failed: {e:?}"))?;
-        self.timeline_undo_depth += 1;
-        self.evaluate_live_timeline();
-        Ok(())
+        self.record_media_edit(Some(edit), None)
     }
 
     pub fn media_timeline_undo(&mut self) -> Result<bool, String> {
-        let undone = self
-            .timeline_undo
-            .undo(&mut self.timeline_view.timeline)
-            .map_err(|e| format!("timeline undo failed: {e:?}"))?;
-        if undone {
-            self.timeline_undo_depth = self.timeline_undo_depth.saturating_sub(1);
-            self.evaluate_live_timeline();
-        }
-        Ok(undone)
+        self.move_media_history(false)
     }
 
     pub fn media_timeline_redo(&mut self) -> Result<bool, String> {
-        let redone = self
-            .timeline_undo
-            .redo(&mut self.timeline_view.timeline)
-            .map_err(|e| format!("timeline redo failed: {e:?}"))?;
-        if redone {
-            self.timeline_undo_depth += 1;
-            self.evaluate_live_timeline();
-        }
-        Ok(redone)
+        self.move_media_history(true)
     }
 
     fn refresh_active_hero(&mut self) {
@@ -1870,7 +1840,7 @@ impl DesktopStudioApp {
 
     /// Exports the active ImageTexture paint canvas as a standalone PNG inside scratch and `AssetDb`.
     pub fn export_image_png_to_scratch(&mut self) -> Result<(PathBuf, usize), String> {
-        self.workspace.switch_mode(StudioMode::Paint);
+        self.activate_paint_tools();
         let png = self
             .workspace
             .interactive
@@ -2000,7 +1970,7 @@ impl DesktopStudioApp {
                 self.mode_status = summary;
             }
             ModeUiAction::ImagePaintStart { u, v } => {
-                self.workspace.switch_mode(StudioMode::Paint);
+                self.activate_paint_tools();
                 self.workspace.interactive.paint.begin_stroke();
                 self.workspace
                     .interactive
@@ -2017,7 +1987,7 @@ impl DesktopStudioApp {
                 self.mode_status = format!("paint stroke -> v{ver}");
             }
             ModeUiAction::ImagePaintDrag { u, v } => {
-                self.workspace.switch_mode(StudioMode::Paint);
+                self.activate_paint_tools();
                 self.workspace
                     .interactive
                     .paint
@@ -2085,18 +2055,16 @@ impl DesktopStudioApp {
                 let _ = self.export_image_png_to_scratch()?;
             }
             ModeUiAction::ImageToggleGamePreview => {
-                let preview = self.game_preview.get_or_insert_with(|| Box::new(game_preview::GamePreview::new()));
-                preview.set_enabled(!preview.enabled());
-                self.mode_status = if preview.enabled() {
+                let enabled = !self.game_preview().is_some_and(|p| p.enabled());
+                self.select_view(if enabled { StudioMode::Engine } else { StudioMode::Paint });
+                self.mode_status = if enabled {
                     if self.playtest.is_some() { "End playtest to view the runner" } else { "Game view on" }
                 } else {
                     "Game view off"
                 }.into();
             }
             ModeUiAction::ImageApplyToHero3d => {
-                if let Some(preview) = self.game_preview.as_mut() {
-                    preview.set_enabled(false);
-                }
+                self.select_view(StudioMode::Paint);
                 let _ = self.load_hero_mesh_to_visbuffer()?;
             }
             ModeUiAction::ImageApplyProcGraph => {
@@ -2363,7 +2331,7 @@ impl DesktopStudioApp {
                 }
             }
             ModeUiAction::MediaTrimSelected(delta) => {
-                self.workspace.interactive.media.trim_selected(delta);
+                self.adjust_media_clip(|media| media.trim_selected(delta))?;
                 if let Some(c) = self
                     .workspace
                     .interactive
@@ -2375,19 +2343,7 @@ impl DesktopStudioApp {
                 }
             }
             ModeUiAction::MediaSplitClip => {
-                if self.workspace.interactive.media.split_selected_at_playhead() {
-                    let at = self.timeline_view.playhead;
-                    if let Some(track2) = self.timeline_view.timeline.tracks.get(2)
-                        && let Some((c_idx, _)) = track2.clips.iter().enumerate().find(|(_, c)| {
-                            at.0 > c.start.0 && at.0 < c.start.0 + c.len.0
-                        })
-                    {
-                        let _ = self.apply_timeline_edit(Edit::SplitClip {
-                            track: 2,
-                            clip: c_idx,
-                            at,
-                        });
-                    }
+                if self.split_media_clip()? {
                     self.mode_status = format!(
                         "split -> {} clips",
                         self.workspace.interactive.media.clips.len()
@@ -2397,7 +2353,7 @@ impl DesktopStudioApp {
                 }
             }
             ModeUiAction::MediaAdjustGain(delta) => {
-                self.workspace.interactive.media.adjust_gain(delta);
+                self.adjust_media_clip(|media| media.adjust_gain(delta))?;
                 if let Some(c) = self
                     .workspace
                     .interactive
@@ -3150,24 +3106,7 @@ impl DesktopStudioApp {
     }
 
     pub fn select_studio(&mut self, studio: StudioId) {
-        let mode = self
-            .presets
-            .iter()
-            .find(|p| p.id == studio)
-            .map(|p| p.default_mode)
-            .expect("valid studio preset");
-        self.workspace.switch_mode(mode);
-        self.active_studio = studio;
-        if studio == StudioId::SimAnalysis
-            && let Err(e) = capability_pipeline::providers::simulation::preview_solid(
-                &mut self.workspace.interactive.sim,
-            )
-        {
-            self.mode_status = e;
-        }
-        if studio == StudioId::DevSelfHost && self.workspace.interactive.dev.crates.is_empty() {
-            let _ = self.scan_dev_workspace();
-        }
+        self.select_view(self.provider_mode(studio));
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
@@ -3306,6 +3245,10 @@ impl DesktopStudioApp {
     }
 
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
+        if let Some(&(mode, ..)) = shell_context::VIEWS.iter().find(|(_, _, _, rect)| rect.contains(x, y)) {
+            self.select_view(mode);
+            return Some(self.active_studio);
+        }
         let hit = hit_test_tab(x, y)?;
         self.select_studio(hit);
         Some(hit)
@@ -3321,6 +3264,7 @@ impl DesktopStudioApp {
                 if self.showing_game() && point_in_viewport(x, y) => return Ok(true),
             HostEvent::OrbitDelta { .. } | HostEvent::PanDelta { .. } | HostEvent::ZoomFactor(_)
                 if self.showing_game() => return Ok(true),
+            HostEvent::FunctionKey(n) => self.function_key(n),
             HostEvent::SelectStudio(studio) => {
                 self.select_studio(studio);
             }
@@ -3389,52 +3333,34 @@ impl DesktopStudioApp {
                 self.end_sculpt_stroke();
                 self.drag_entity_undo_pushed = false;
             }
-            HostEvent::Undo => {
-                if self.active_studio == StudioId::ImageTexture
-                    && self.workspace.interactive.paint.undo()
-                {
-                    let ver = self
-                        .workspace
-                        .interactive
-                        .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
-                    self.refresh_active_hero();
-                    self.mode_status = format!("paint undo -> v{ver}");
-                } else if self.active_studio == StudioId::DevSelfHost
-                    && self.workspace.interactive.dev.undo_edit()
-                {
-                    self.mode_status = "dev edit undo".to_string();
-                } else if self.active_studio == StudioId::Media
-                    && self.media_timeline_undo()?
-                {
-                    self.mode_status = format!("timeline undo ({})", self.timeline_undo_depth);
-                } else {
-                    let _ = self.undo();
+            HostEvent::Undo => match self.active_studio {
+                StudioId::ImageTexture => self.execute_mode_ui_action(ModeUiAction::ImageUndo)?,
+                StudioId::DevSelfHost => {
+                    if self.workspace.interactive.dev.undo_edit() {
+                        self.mode_status = "dev edit undo".into();
+                    }
                 }
-            }
-            HostEvent::Redo => {
-                if self.active_studio == StudioId::ImageTexture
-                    && self.workspace.interactive.paint.redo()
-                {
-                    let ver = self
-                        .workspace
-                        .interactive
-                        .paint
-                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
-                    self.refresh_active_hero();
-                    self.mode_status = format!("paint redo -> v{ver}");
-                } else if self.active_studio == StudioId::DevSelfHost
-                    && self.workspace.interactive.dev.redo_edit()
-                {
-                    self.mode_status = "dev edit redo".to_string();
-                } else if self.active_studio == StudioId::Media
-                    && self.media_timeline_redo()?
-                {
-                    self.mode_status = format!("timeline redo ({})", self.timeline_undo_depth);
-                } else {
-                    let _ = self.redo();
+                StudioId::Media => {
+                    if self.media_timeline_undo()? {
+                        self.mode_status = format!("timeline undo ({})", self.media_history.depth());
+                    }
                 }
-            }
+                _ => { let _ = self.undo(); }
+            },
+            HostEvent::Redo => match self.active_studio {
+                StudioId::ImageTexture => self.execute_mode_ui_action(ModeUiAction::ImageRedo)?,
+                StudioId::DevSelfHost => {
+                    if self.workspace.interactive.dev.redo_edit() {
+                        self.mode_status = "dev edit redo".into();
+                    }
+                }
+                StudioId::Media => {
+                    if self.media_timeline_redo()? {
+                        self.mode_status = format!("timeline redo ({})", self.media_history.depth());
+                    }
+                }
+                _ => { let _ = self.redo(); }
+            },
             HostEvent::DeleteSelected => {
                 let _ = self.delete_selected_entity();
             }
@@ -3724,8 +3650,11 @@ impl DesktopStudioApp {
                 self.workspace.context.core_copies
             ));
         }
-        let expected_mode = self.active_preset().default_mode;
-        if self.workspace.active_mode != expected_mode {
+        let expected_mode = match (self.active_studio, self.workspace.active_mode) {
+            (StudioId::Media, StudioMode::Edit) => StudioMode::Edit,
+            _ => self.provider_mode(self.active_studio),
+        };
+        if self.workspace.active_mode != expected_mode || self.workspace.mounted_modes() != [expected_mode] {
             return Err(format!(
                 "studio mode mismatch: active_mode={:?} expected={:?}",
                 self.workspace.active_mode, expected_mode
@@ -3903,7 +3832,7 @@ impl DesktopStudioApp {
             asset_count: self.workspace.context.doc.db.asset_count(),
             core_copies: self.workspace.context.core_copies,
             mounted_modes: &mounted,
-            last_outcome: self.last_outcome.as_ref(),
+            last_outcome: self.last_outcome.as_ref().filter(|out| out.studio == self.active_studio),
             orbit_yaw: self.orbit_yaw,
             orbit_pitch: self.orbit_pitch,
             paused: self.paused,
