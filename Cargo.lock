@@ -2497,7 +2497,10 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "gpu",
+ "mesh-kernel",
  "pollster",
+ "procedural-geometry",
+ "scene",
  "wgpu",
 ]
 

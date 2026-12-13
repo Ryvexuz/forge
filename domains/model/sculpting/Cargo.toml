@@ -9,6 +9,9 @@ name = "sculpt"
 path = "src/lib.rs"
 
 [dependencies]
+mesh-kernel = { path = "../../../core/mesh-kernel" }
+procedural-geometry = { path = "../procedural-geometry" }
+scene = { path = "../../../core/scene", default-features = false }
 gpu = { path = "../../../platform/gpu" }
 bytemuck = { workspace = true }
 pollster = { workspace = true }
