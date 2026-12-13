@@ -79,6 +79,28 @@ where
     Ok(OdeSolution { t: ts, y: ys })
 }
 
+// Keep the original evaluation order for ordinary inputs. Individual tableau
+// products can overflow even when h times their sum is small. Every row has
+// absolute coefficient sum below 32, so divide by this exact power of two
+// before combining derivatives and restore the scale after adding the state.
+fn rk45_stage<const N: usize>(
+    y: f64,
+    h: f64,
+    terms: [(f64, f64); N],
+) -> Result<f64, NumericsError> {
+    let sum = terms.iter().fold(0.0, |s, &(a, k)| s + a * k);
+    let trial = y + h * sum;
+    if trial.is_finite() {
+        return Ok(trial);
+    }
+    let reduced = terms.iter().fold(0.0, |s, &(a, k)| s + (a / 32.0) * k);
+    let trial = (y / 32.0 + h * reduced) * 32.0;
+    if !trial.is_finite() {
+        return Err(NumericsError::InvalidInput("rk45 step produced non-finite state"));
+    }
+    Ok(trial)
+}
+
 /// Adaptive Dormand-Prince RK45 solver on `[t0, t1]`.
 /// `max_steps` limits trial steps, including rejected trials. An accepted
 /// step reaching `t1` completes the integration even on the final attempt.
@@ -174,37 +196,42 @@ where
         let mut stage = vec![0.0; n];
         for i in 0..n {
             stage[i] = y[i] + h * a21 * k1[i];
+            if !stage[i].is_finite() {
+                stage[i] = rk45_stage(y[i], h, [(a21, k1[i])])?;
+            }
         }
         let k2 = rhs(t + c2 * h, &stage);
         check_rhs(&k2)?;
         for i in 0..n {
-            stage[i] = y[i] + h * (a31 * k1[i] + a32 * k2[i]);
+            stage[i] = rk45_stage(y[i], h, [(a31, k1[i]), (a32, k2[i])])?;
         }
         let k3 = rhs(t + c3 * h, &stage);
         check_rhs(&k3)?;
         for i in 0..n {
-            stage[i] = y[i] + h * (a41 * k1[i] + a42 * k2[i] + a43 * k3[i]);
+            stage[i] = rk45_stage(y[i], h, [(a41, k1[i]), (a42, k2[i]), (a43, k3[i])])?;
         }
         let k4 = rhs(t + c4 * h, &stage);
         check_rhs(&k4)?;
         for i in 0..n {
-            stage[i] = y[i] + h * (a51 * k1[i] + a52 * k2[i] + a53 * k3[i] + a54 * k4[i]);
+            stage[i] = rk45_stage(y[i], h, [
+                (a51, k1[i]), (a52, k2[i]), (a53, k3[i]), (a54, k4[i]),
+            ])?;
         }
         let k5 = rhs(t + c5 * h, &stage);
         check_rhs(&k5)?;
         for i in 0..n {
-            stage[i] =
-                y[i] + h * (a61 * k1[i] + a62 * k2[i] + a63 * k3[i] + a64 * k4[i] + a65 * k5[i]);
+            stage[i] = rk45_stage(y[i], h, [
+                (a61, k1[i]), (a62, k2[i]), (a63, k3[i]), (a64, k4[i]), (a65, k5[i]),
+            ])?;
         }
         let k6 = rhs(next_t, &stage);
         check_rhs(&k6)?;
 
         let mut y_next = vec![0.0; n];
         for i in 0..n {
-            y_next[i] = y[i] + h * (b1 * k1[i] + b3 * k3[i] + b4 * k4[i] + b5 * k5[i] + b6 * k6[i]);
-            if !y_next[i].is_finite() {
-                return Err(NumericsError::InvalidInput("rk45 step produced non-finite state"));
-            }
+            y_next[i] = rk45_stage(y[i], h, [
+                (b1, k1[i]), (b3, k3[i]), (b4, k4[i]), (b5, k5[i]), (b6, k6[i]),
+            ])?;
         }
         let k7 = rhs(next_t, &y_next);
         check_rhs(&k7)?;
