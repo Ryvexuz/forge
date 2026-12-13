@@ -118,7 +118,10 @@ fn osm_xml_loads_ways_and_geodesic_length() {
     let ds = OsmDataset::from_xml(xml).expect("parse osm xml");
     assert_eq!(ds.nodes.len(), 3);
     assert_eq!(ds.ways.len(), 1);
-    assert_eq!(ds.node(1).unwrap().tags.get("name").map(String::as_str), Some("Origin"));
+    assert_eq!(
+        ds.node(1).unwrap().tags.get("name").map(String::as_str),
+        Some("Origin")
+    );
 
     let len_m = ds.way_length_m(100).expect("way length");
     let d12 = vincenty_distance_m(LonLat::new(0.0, 0.0), LonLat::new(0.01, 0.0));
@@ -200,5 +203,154 @@ fn dem_ascii_grid_round_trip_preserves_elevations() {
     assert_eq!(parsed.nrows, dem.nrows);
     for (a, b) in parsed.data.iter().zip(dem.data.iter()) {
         assert!((a - b).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn osm_named_axes_and_antimeridian_distance() {
+    let map = OsmDataset::from_xml(
+        r#"<osm>
+        <node id="3" lat="-12.5" lon="56.25"/>
+        <node id="5" lat="0" lon="179.75"/>
+        <node id="6" lat="0" lon="-179.75"/>
+        <way id="7"><nd ref="5"/><nd ref="6"/></way></osm>"#,
+    )
+    .unwrap();
+    assert_eq!(map.node(3).unwrap().coord, LonLat::new(56.25, -12.5));
+    let expected_m = 6_378_137.0 * std::f64::consts::PI / 360.0;
+    let error_m = (map.way_length_m(7).unwrap() - expected_m).abs();
+    println!("equatorial antimeridian distance error {error_m:.10} m");
+    assert!(error_m < 1e-4);
+}
+
+#[test]
+fn osm_distinguishes_id_from_uid() {
+    let xml = "<osm><node uid='9' id = '3' lat='40' lon='-75'/></osm>";
+    let map = OsmDataset::from_xml(xml).unwrap();
+    assert_eq!(map.node(3).unwrap().coord, LonLat::new(-75., 40.));
+    assert!(map.node(9).is_none());
+    assert!(OsmDataset::from_xml(&xml.replace(" id = '3'", "")).is_err());
+}
+
+#[test]
+fn osm_rejects_invalid_axis_values() {
+    for (lat, lon) in [
+        ("122", "45"),
+        ("-91", "0"),
+        ("0", "181"),
+        ("0", "-181"),
+        ("NaN", "0"),
+        ("0", "inf"),
+    ] {
+        let xml = format!("<osm><node id='1' lat='{lat}' lon='{lon}'/></osm>");
+        assert!(OsmDataset::from_xml(&xml).is_err(), "{xml}");
+    }
+}
+
+#[test]
+fn osm_rejects_ambiguous_nodes_and_ways() {
+    for extra in ["<node id='1' lat='2' lon='3'/>", "<way id='1'/>"] {
+        let xml = format!("<osm><node id='1' lat='0' lon='0'/><way id='1'/>{extra}</osm>");
+        assert!(OsmDataset::from_xml(&xml).is_err(), "{xml}");
+    }
+}
+
+const GRID: &str =
+    "ncols 2\nnrows 2\nxllcenter 10\nyllcenter -8\ncellsize 2\nNODATA_value -7\n20 -7\n10 14\n";
+
+#[test]
+fn dem_centers_and_corners_recover_metre_ramp() {
+    let corner = GRID
+        .replace("xllcenter 10", "xllcorner 9")
+        .replace("yllcenter -8", "yllcorner -9");
+    let dem = DemGrid::from_ascii_grid(GRID).unwrap();
+    assert_eq!(dem, DemGrid::from_ascii_grid(&corner).unwrap());
+    // z rises 4 m across 2 m of easting and 10 m across 2 m of northing.
+    assert_eq!(dem.sample_bilinear(11., -8.), Some(12.));
+    assert_eq!(dem.sample_bilinear(10., -7.), Some(15.));
+    assert_eq!(dem.sample_bilinear(10., -6.), Some(20.));
+    assert_eq!(dem.sample_bilinear(12., -6.), None);
+    assert_eq!(dem.sample_bilinear(11., -7.), None);
+    assert_eq!(dem.sample_bilinear(9., -5.), Some(20.));
+}
+
+#[test]
+fn dem_decimal_center_beside_a_missing_column() {
+    let dem = DemGrid::from_ascii_grid(
+        "ncols 2\nnrows 1\nxllcorner 1000\nyllcorner 2000\ncellsize 0.1\n-9999 32.5",
+    )
+    .unwrap();
+    assert_eq!(dem.sample_bilinear(1000.15, 2000.05), Some(32.5));
+    assert_eq!(dem.sample_bilinear(1000.14999999, 2000.05), None);
+    assert_eq!(dem.sample_bilinear(1000.2, 2000.1), Some(32.5));
+    assert_eq!(dem.sample_bilinear(1000.20001, 2000.1), None);
+}
+
+#[test]
+fn dem_invalid_headers() {
+    for (from, to) in [
+        ("cellsize 2", "cellsize NaN"),
+        ("xllcenter 10", "xllcenter inf"),
+        ("xllcenter 10", "xllcenter 1e30"),
+        ("yllcenter -8", "yllcorner -9"),
+        ("cellsize 2", "cellsize 1\ncellsize 2"),
+        ("cellsize 2", "cellsize 2 3"),
+        ("ncols 2", "ncols 0"),
+        ("NODATA_value -7", "NODATA_value NaN"),
+    ] {
+        assert!(
+            DemGrid::from_ascii_grid(&GRID.replace(from, to)).is_err(),
+            "{to}"
+        );
+    }
+    assert!(DemGrid::from_ascii_grid(&format!("{GRID}cellsize 3")).is_err());
+}
+
+#[test]
+fn dem_dimension_overflow_is_an_error() {
+    let bad = GRID.replace("nrows 2", &format!("nrows {}", usize::MAX));
+    assert!(DemGrid::from_ascii_grid(&bad).is_err());
+}
+
+#[test]
+fn dem_nonfinite_data_or_query_cannot_yield_elevation() {
+    let dem = DemGrid::from_ascii_grid(&GRID.replace("20 -7", "20 22")).unwrap();
+    assert_eq!(dem.sample_bilinear(f64::NAN, -7.), None);
+    assert_eq!(dem.slope_aspect_rad(11., f64::NAN), None);
+    for value in ["NaN", "inf", "-inf"] {
+        assert!(DemGrid::from_ascii_grid(&GRID.replace("20", value)).is_err());
+        let mut bad = dem.clone();
+        bad.data[0] = value.parse().unwrap();
+        assert_eq!(bad.elev_at(0, 0), None);
+        assert_eq!(bad.sample_bilinear(10., -6.), None);
+    }
+}
+
+#[test]
+fn dem_nonintegral_nodata_survives_export_without_poisoning_nearby_heights() {
+    let dem =
+        DemGrid::from_ascii_grid(&GRID.replace("-7", "-7.123456").replace("20", "-7.12345599"))
+            .unwrap();
+    let parsed = DemGrid::from_ascii_grid(&dem.to_ascii_grid()).unwrap();
+    assert_eq!(parsed.elev_at(1, 0), None);
+    assert_eq!(parsed.elev_at(0, 0), Some(-7.12345599));
+}
+
+#[test]
+fn osm_quoted_attributes_comments_and_truncation() {
+    let node = r#"<node note="id='8'" id='2' lat='90' lon='-180'/>"#;
+    let map =
+        OsmDataset::from_xml(&format!("<osm><!-- {node} -->{node}<way id='2'/></osm>")).unwrap();
+    assert_eq!(map.nodes.len(), 1);
+    assert_eq!(map.node(2).unwrap().coord, LonLat::new(-180., 90.));
+    assert_eq!(map.way(2).unwrap().id, 2);
+    for malformed in [
+        node.replace("id='2'", "id='2' id='5'"),
+        node.replace("lat='90'", "lat='90' lat='2'"),
+        node.replace("/>", ">"),
+        node.replace("/>", ""),
+        format!("<way id='7'>{node}</way>"),
+    ] {
+        assert!(OsmDataset::from_xml(&malformed).is_err(), "{malformed}");
     }
 }

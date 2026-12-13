@@ -32,48 +32,67 @@ impl OsmDataset {
         let mut cur_node: Option<OsmNode> = None;
         let mut cur_way: Option<OsmWay> = None;
 
-        for raw_tag in xml.split('<') {
-            let chunk = raw_tag.trim();
-            if chunk.is_empty() || chunk.starts_with('?') || chunk.starts_with('!') {
+        let mut rest = xml;
+        while let Some((_, chunk)) = rest.split_once('<') {
+            if chunk.starts_with("!--") {
+                rest = chunk.split_once("-->").ok_or("unterminated comment")?.1;
                 continue;
             }
-            let Some((tag_body, _rest)) = chunk.split_once('>') else {
+            if chunk.starts_with('?') {
+                rest = chunk.split_once("?>").ok_or("unterminated instruction")?.1;
                 continue;
-            };
+            }
+            let (tag_body, tail) = chunk.split_once('>').ok_or("unterminated XML tag")?;
+            if tag_body.contains('<') || tag_body.starts_with('!') {
+                return Err("malformed or unsupported XML tag".into());
+            }
+            rest = tail;
             let self_closing = tag_body.ends_with('/');
             let body = tag_body.trim_end_matches('/').trim();
 
             if body == "/node" {
-                if let Some(n) = cur_node.take() {
-                    ds.push_node(n);
-                }
+                ds.push_node(cur_node.take().ok_or("unexpected </node>")?);
                 continue;
             }
             if body == "/way" {
-                if let Some(w) = cur_way.take() {
-                    ds.push_way(w);
-                }
+                ds.push_way(cur_way.take().ok_or("unexpected </way>")?);
                 continue;
             }
             if body.starts_with('/') {
                 continue;
             }
 
-            let name = body.split_whitespace().next().unwrap_or("");
+            let name = body.split_whitespace().next().ok_or("empty XML tag")?;
+            if !matches!(name, "node" | "way" | "nd" | "tag") {
+                continue;
+            }
+            if matches!(name, "node" | "way") && (cur_node.is_some() || cur_way.is_some()) {
+                return Err("nested OSM node or way".into());
+            }
+            let attrs = attributes(&body[name.len()..])?;
             match name {
                 "node" => {
-                    let id: u64 = attr(body, "id")
+                    let id: u64 = attrs
+                        .get("id")
                         .ok_or("node missing id")?
                         .parse()
                         .map_err(|_| "invalid node id")?;
-                    let lat: f64 = attr(body, "lat")
+                    if ds.node_index.contains_key(&id) {
+                        return Err(format!("duplicate node id {id}"));
+                    }
+                    let lat: f64 = attrs
+                        .get("lat")
                         .ok_or("node missing lat")?
                         .parse()
                         .map_err(|_| "invalid node lat")?;
-                    let lon: f64 = attr(body, "lon")
+                    let lon: f64 = attrs
+                        .get("lon")
                         .ok_or("node missing lon")?
                         .parse()
                         .map_err(|_| "invalid node lon")?;
+                    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+                        return Err(format!("node {id} outside WGS84 latitude/longitude range"));
+                    }
                     let node = OsmNode {
                         id,
                         coord: LonLat::new(lon, lat),
@@ -86,10 +105,14 @@ impl OsmDataset {
                     }
                 }
                 "way" => {
-                    let id: u64 = attr(body, "id")
+                    let id: u64 = attrs
+                        .get("id")
                         .ok_or("way missing id")?
                         .parse()
                         .map_err(|_| "invalid way id")?;
+                    if ds.way_index.contains_key(&id) {
+                        return Err(format!("duplicate way id {id}"));
+                    }
                     let way = OsmWay {
                         id,
                         node_refs: Vec::new(),
@@ -103,7 +126,8 @@ impl OsmDataset {
                 }
                 "nd" => {
                     if let Some(way) = cur_way.as_mut() {
-                        let r: u64 = attr(body, "ref")
+                        let r: u64 = attrs
+                            .get("ref")
                             .ok_or("nd missing ref")?
                             .parse()
                             .map_err(|_| "invalid nd ref")?;
@@ -111,8 +135,8 @@ impl OsmDataset {
                     }
                 }
                 "tag" => {
-                    let k = attr(body, "k").unwrap_or_default();
-                    let v = attr(body, "v").unwrap_or_default();
+                    let k = attrs.get("k").ok_or("tag missing k")?.to_string();
+                    let v = attrs.get("v").ok_or("tag missing v")?.to_string();
                     if let Some(node) = cur_node.as_mut() {
                         node.tags.insert(k, v);
                     } else if let Some(way) = cur_way.as_mut() {
@@ -123,11 +147,8 @@ impl OsmDataset {
             }
         }
 
-        if let Some(n) = cur_node.take() {
-            ds.push_node(n);
-        }
-        if let Some(w) = cur_way.take() {
-            ds.push_way(w);
+        if cur_node.is_some() || cur_way.is_some() {
+            return Err("unterminated OSM node or way".into());
         }
         Ok(ds)
     }
@@ -168,15 +189,28 @@ impl OsmDataset {
     }
 }
 
-fn attr(body: &str, key: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{key}={quote}");
-        if let Some(pos) = body.find(&needle) {
-            let rest = &body[pos + needle.len()..];
-            if let Some(end) = rest.find(quote) {
-                return Some(rest[..end].to_string());
-            }
+// Consume complete quoted values. Substring searches can mistake uid or text inside
+// another attribute for the feature id.
+fn attributes(mut rest: &str) -> Result<HashMap<&str, &str>, String> {
+    let mut attrs = HashMap::new();
+    while !rest.is_empty() {
+        if !rest.starts_with(char::is_whitespace) {
+            return Err("missing space before XML attribute".into());
         }
+        let (key, value) = rest.split_once('=').ok_or("missing attribute value")?;
+        let key = key.trim();
+        let value = value.trim_start();
+        let Some(quote @ ('"' | '\'')) = value.chars().next() else {
+            return Err("unquoted XML attribute".into());
+        };
+        let (text, tail) = value[1..]
+            .split_once(quote)
+            .ok_or("unterminated attribute")?;
+        if key.is_empty() || key.contains(char::is_whitespace) || attrs.insert(key, text).is_some()
+        {
+            return Err(format!("invalid or duplicate XML attribute '{key}'"));
+        }
+        rest = tail;
     }
-    None
+    Ok(attrs)
 }
