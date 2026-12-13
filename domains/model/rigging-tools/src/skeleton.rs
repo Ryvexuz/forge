@@ -95,6 +95,9 @@ impl Skeleton {
             let mut cur = b.parent;
             let mut steps = 0;
             while let Some(p) = cur {
+                if p >= self.bones.len() {
+                    return Err(RigError::InvalidHierarchy("parent index out of bounds"));
+                }
                 if p == i || steps >= self.bones.len() {
                     return Err(RigError::InvalidHierarchy("cycle in bone parenting"));
                 }
@@ -147,7 +150,7 @@ impl Skeleton {
                         progress = true;
                     }
                     Some(p) => {
-                        if let Some(pw) = solved[p] {
+                        if let Some(pw) = *solved.get(p).ok_or(RigError::InvalidHierarchy("parent index out of bounds"))? {
                             let rot = (pw.rot * locals[i].rot).try_normalize(1e-12).unwrap();
                             let pos = pw.pos + pw.rot.rotate_vec(locals[i].pos);
                             solved[i] = Some(WorldPose { pos, rot });
@@ -165,7 +168,7 @@ impl Skeleton {
     }
 }
 
-/// Canonical 13-bone biped rig (height 1.8m, hip height 0.96m, 0.48m thigh + 0.48m shin).
+/// Canonical 14-bone biped rig (height 1.8m, hip height 0.96m, 0.48m thigh + 0.48m shin).
 #[must_use]
 pub fn default_biped_skeleton() -> Skeleton {
     let id = Quat::IDENTITY;

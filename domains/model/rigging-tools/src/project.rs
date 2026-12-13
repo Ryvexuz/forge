@@ -59,140 +59,171 @@ impl RigProject {
             }
             s.push('\n');
         }
-        s.push_str(&format!(
-            "CLIP {:.17e} {}\n",
-            self.clip.period,
-            self.clip.keys.len()
-        ));
-        for k in &self.clip.keys {
-            s.push_str(&format!(
-                "KEY {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}\n",
-                k.time,
-                k.pelvis_offset.x,
-                k.pelvis_offset.y,
-                k.pelvis_offset.z,
-                k.spine_twist,
-                k.arm_swing_l,
-                k.arm_swing_r,
-                k.foot_l_z,
-                k.foot_r_z
-            ));
-        }
+        write_clip(&mut s, &self.clip);
         s
     }
 
     pub fn from_canonical_string(raw: &str) -> Result<Self, ProjectError> {
-        let mut lines = raw.lines();
+        let mut lines = raw.lines().filter(|line| !line.trim().is_empty());
         if lines.next() != Some("RIGPROJ_V1") {
             return Err(ProjectError::CorruptFormat("bad header"));
         }
-        let mut rest_height = 0.0_f64;
+        let height = row(&mut lines, "REST_HEIGHT", 2)?;
+        let rest_height = parse_f(height[1])?;
+        let count = parse_count(row(&mut lines, "BONES", 2)?[1], 4096)?;
         let mut bones = Vec::new();
+        for _ in 0..count {
+            let b = row(&mut lines, "BONE", 11)?;
+            let parent = match b[2] {
+                "-1" => None,
+                value => Some(
+                    value
+                        .parse()
+                        .map_err(|_| ProjectError::CorruptFormat("BONE parent"))?,
+                ),
+            };
+            bones.push(Bone {
+                name: b[1].to_owned(),
+                parent,
+                rest_local_pos: Vec3::new(parse_f(b[3])?, parse_f(b[4])?, parse_f(b[5])?),
+                rest_local_rot: Quat {
+                    x: parse_f(b[6])?,
+                    y: parse_f(b[7])?,
+                    z: parse_f(b[8])?,
+                    w: parse_f(b[9])?,
+                },
+                length: parse_f(b[10])?,
+            });
+        }
+        let skeleton = Skeleton { rest_height, bones };
+        skeleton
+            .validate(4096)
+            .map_err(|_| ProjectError::CorruptFormat("invalid skeleton"))?;
+        let vertex_count = parse_count(row(&mut lines, "VERTICES", 2)?[1], 1_000_000)?;
         let mut influences = Vec::new();
-        let mut period = 0.0_f64;
-        let mut keys = Vec::new();
-
-        for line in lines {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.is_empty() {
-                continue;
+        for vi in 0..vertex_count {
+            let line = lines
+                .next()
+                .ok_or(ProjectError::CorruptFormat("missing weight row"))?;
+            let mut fields = line.split_whitespace();
+            if fields.next() != Some("W") || fields.next().and_then(|v| v.parse().ok()) != Some(vi)
+            {
+                return Err(ProjectError::CorruptFormat("weight vertex index"));
             }
-            match parts[0] {
-                "REST_HEIGHT" => {
-                    rest_height = parse_f(parts.get(1))?;
-                }
-                "BONES" | "VERTICES" | "CLIP" => {
-                    if parts[0] == "CLIP" {
-                        period = parse_f(parts.get(1))?;
-                    }
-                }
-                "BONE" => {
-                    if parts.len() != 11 {
-                        return Err(ProjectError::CorruptFormat("BONE field count"));
-                    }
-                    let parent_raw: isize = parts[2]
-                        .parse()
-                        .map_err(|_| ProjectError::CorruptFormat("BONE parent"))?;
-                    let parent = if parent_raw < 0 {
-                        None
-                    } else {
-                        Some(parent_raw as usize)
-                    };
-                    bones.push(Bone {
-                        name: parts[1].to_string(),
-                        parent,
-                        rest_local_pos: Vec3::new(parse_f(Some(&parts[3]))?, parse_f(Some(&parts[4]))?, parse_f(Some(&parts[5]))?),
-                        rest_local_rot: Quat {
-                            x: parse_f(Some(&parts[6]))?,
-                            y: parse_f(Some(&parts[7]))?,
-                            z: parse_f(Some(&parts[8]))?,
-                            w: parse_f(Some(&parts[9]))?,
-                        },
-                        length: parse_f(Some(&parts[10]))?,
-                    });
-                }
-                "W" => {
-                    if parts.len() < 3 {
-                        return Err(ProjectError::CorruptFormat("W field count"));
-                    }
-                    let count: usize = parts[2]
-                        .parse()
-                        .map_err(|_| ProjectError::CorruptFormat("W count"))?;
-                    if parts.len() != 3 + count {
-                        return Err(ProjectError::CorruptFormat("W items mismatch"));
-                    }
-                    let mut list = Vec::with_capacity(count);
-                    for tok in &parts[3..] {
-                        let (b_str, w_str) = tok
-                            .split_once(':')
-                            .ok_or(ProjectError::CorruptFormat("W pair"))?;
-                        let bone: usize = b_str
-                            .parse()
-                            .map_err(|_| ProjectError::CorruptFormat("W bone"))?;
-                        let weight = parse_f(Some(&w_str))?;
-                        list.push(BoneInfluence { bone, weight });
-                    }
-                    influences.push(list);
-                }
-                "KEY" => {
-                    if parts.len() != 10 {
-                        return Err(ProjectError::CorruptFormat("KEY field count"));
-                    }
-                    keys.push(ClipKey {
-                        time: parse_f(Some(&parts[1]))?,
-                        pelvis_offset: Vec3::new(
-                            parse_f(Some(&parts[2]))?,
-                            parse_f(Some(&parts[3]))?,
-                            parse_f(Some(&parts[4]))?,
-                        ),
-                        spine_twist: parse_f(Some(&parts[5]))?,
-                        arm_swing_l: parse_f(Some(&parts[6]))?,
-                        arm_swing_r: parse_f(Some(&parts[7]))?,
-                        foot_l_z: parse_f(Some(&parts[8]))?,
-                        foot_r_z: parse_f(Some(&parts[9]))?,
-                    });
-                }
-                _ => return Err(ProjectError::CorruptFormat("unknown record")),
+            let n = parse_count(
+                fields
+                    .next()
+                    .ok_or(ProjectError::CorruptFormat("missing weight count"))?,
+                count,
+            )?;
+            let mut list = Vec::new();
+            for _ in 0..n {
+                let (index, w) = fields
+                    .next()
+                    .and_then(|v| v.split_once(':'))
+                    .ok_or(ProjectError::CorruptFormat("weight pair"))?;
+                let bone = index
+                    .parse()
+                    .map_err(|_| ProjectError::CorruptFormat("weight bone"))?;
+                list.push(BoneInfluence {
+                    bone,
+                    weight: parse_f(w)?,
+                });
             }
+            if fields.next().is_some() {
+                return Err(ProjectError::CorruptFormat("extra influences"));
+            }
+            influences.push(list);
         }
-
-        if bones.is_empty() || influences.is_empty() || keys.is_empty() {
-            return Err(ProjectError::CorruptFormat("missing project sections"));
-        }
+        let weights = SkinWeightTable {
+            vertex_count,
+            bone_count: count,
+            influences,
+        };
+        weights
+            .validate(1e-6)
+            .map_err(|_| ProjectError::CorruptFormat("invalid skin weights"))?;
+        let clip = read_clip(lines)?;
         Ok(Self {
-            skeleton: Skeleton { rest_height, bones },
-            weights: SkinWeightTable {
-                vertex_count: influences.len(),
-                bone_count: influences.iter().flatten().map(|i| i.bone + 1).max().unwrap_or(1).max(14),
-                influences,
-            },
-            clip: WalkClip { period, keys },
+            skeleton,
+            weights,
+            clip,
         })
     }
 }
 
-fn parse_f(s: Option<&&str>) -> Result<f64, ProjectError> {
-    let raw = s.ok_or(ProjectError::CorruptFormat("missing float"))?;
+fn row<'a>(
+    lines: &mut impl Iterator<Item = &'a str>,
+    tag: &'static str,
+    len: usize,
+) -> Result<Vec<&'a str>, ProjectError> {
+    let fields: Vec<_> = lines
+        .next()
+        .ok_or(ProjectError::CorruptFormat(tag))?
+        .split_whitespace()
+        .take(len + 1)
+        .collect();
+    if fields.len() != len || fields[0] != tag {
+        return Err(ProjectError::CorruptFormat(tag));
+    }
+    Ok(fields)
+}
+
+fn parse_count(field: &str, limit: usize) -> Result<usize, ProjectError> {
+    field
+        .parse()
+        .ok()
+        .filter(|n| (1..=limit).contains(n))
+        .ok_or(ProjectError::CorruptFormat("invalid record count"))
+}
+
+pub(crate) fn write_clip(s: &mut String, clip: &WalkClip) {
+    s.push_str(&format!("CLIP {:.17e} {}\n", clip.period, clip.keys.len()));
+    for k in &clip.keys {
+        s.push_str(&format!(
+            "KEY {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e} {:.17e}\n",
+            k.time,
+            k.pelvis_offset.x,
+            k.pelvis_offset.y,
+            k.pelvis_offset.z,
+            k.spine_twist,
+            k.arm_swing_l,
+            k.arm_swing_r,
+            k.foot_l_z,
+            k.foot_r_z
+        ));
+    }
+}
+
+pub(crate) fn read_clip<'a>(
+    mut lines: impl Iterator<Item = &'a str>,
+) -> Result<WalkClip, ProjectError> {
+    let header = row(&mut lines, "CLIP", 3)?;
+    let period = parse_f(header[1])?;
+    if period <= 0.0 {
+        return Err(ProjectError::CorruptFormat("clip period"));
+    }
+    let n = parse_count(header[2], 1_000_000)?;
+    let mut keys = Vec::new();
+    for _ in 0..n {
+        let k = row(&mut lines, "KEY", 10)?;
+        keys.push(ClipKey {
+            time: parse_f(k[1])?,
+            pelvis_offset: Vec3::new(parse_f(k[2])?, parse_f(k[3])?, parse_f(k[4])?),
+            spine_twist: parse_f(k[5])?,
+            arm_swing_l: parse_f(k[6])?,
+            arm_swing_r: parse_f(k[7])?,
+            foot_l_z: parse_f(k[8])?,
+            foot_r_z: parse_f(k[9])?,
+        });
+    }
+    if lines.next().is_some() {
+        return Err(ProjectError::CorruptFormat("extra clip records"));
+    }
+    Ok(WalkClip { period, keys })
+}
+
+fn parse_f(raw: &str) -> Result<f64, ProjectError> {
     let v: f64 = raw
         .parse()
         .map_err(|_| ProjectError::CorruptFormat("bad float"))?;
