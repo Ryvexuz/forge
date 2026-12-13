@@ -321,6 +321,16 @@ fn binding(pin: &AssetRevision, generation: u64) -> BTreeMap<String, String> {
     ])
 }
 
+// Assigned graphs own the base layer. Track where a dab was actually applied,
+// even when it produced the same RGBA value as a later graph evaluation.
+#[derive(Debug, Clone)]
+struct PaintLayer {
+    source: Option<AssetRevision>,
+    mask: Vec<bool>,
+    undo: Vec<Vec<bool>>,
+    redo: Vec<Vec<bool>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TexturePaintCanvas {
     pub width: usize,
@@ -336,6 +346,7 @@ pub struct TexturePaintCanvas {
     pub(crate) palette_idx: usize,
     generation: u64,
     preview: Option<DccPreview>,
+    layer: Option<PaintLayer>,
 }
 
 fn checker_pixel(x: usize, y: usize) -> [u8; 4] {
@@ -370,19 +381,94 @@ impl Default for TexturePaintCanvas {
             palette_idx: 0,
             generation: 0,
             preview: None,
+            layer: None,
         }
     }
 }
 
 impl TexturePaintCanvas {
+    pub(crate) fn start_layer(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.layer = Some(PaintLayer {
+            source: None,
+            mask: vec![false; self.pixels.len()],
+            undo: Vec::new(),
+            redo: Vec::new(),
+        });
+    }
+
+    pub(crate) fn track_source(&mut self, source: &AssetRevision) {
+        if let Some(layer) = &mut self.layer {
+            layer.source = Some(source.clone());
+        }
+    }
+
+    pub(crate) fn check_source(&self, db: &AssetDb) -> Result<(), String> {
+        validate_rgba(self.width, self.height, self.pixels.as_flattened().len())?;
+        let expected = self.layer.as_ref().and_then(|layer| layer.source.as_ref());
+        if expected.is_none() && self.preview.is_none() && db.get_by_uri(SOURCE).is_none() {
+            return Ok(());
+        }
+        let pin = source_pin(db, self.preview.as_ref().and_then(|p| p.source))?;
+        if pin.version >= u64::MAX - 1 || self.stroke_count >= u64::MAX - 1 {
+            return Err("hero asset version or stroke count exhausted".into());
+        }
+        if expected.is_some_and(|prior| *prior != pin)
+            || pin.metadata != self.source_metadata()
+            || db.get(pin.id).unwrap().payload.as_slice() != self.pixels.as_flattened()
+        {
+            return Err("hero source changed outside the graph, reload before editing".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_override(&mut self, index: usize) {
+        if let Some(layer) = &mut self.layer {
+            layer.mask[index] = true;
+        }
+    }
+
+    pub(crate) fn overridden(&self, index: usize) -> bool {
+        self.layer.as_ref().is_some_and(|layer| layer.mask[index])
+    }
+
+    pub(crate) fn rebase_paint(&mut self, base: &[[u8; 4]]) {
+        let layer = self.layer.as_ref().expect("assigned material");
+        let apply = |pixels: &mut Vec<[u8; 4]>, mask: &[bool]| {
+            for ((pixel, source), covered) in pixels.iter_mut().zip(base).zip(mask) {
+                if !covered {
+                    *pixel = *source;
+                }
+            }
+        };
+        apply(&mut self.pixels, &layer.mask);
+        for (history, masks) in [(&mut self.undo_stack, &layer.undo), (&mut self.redo_stack, &layer.redo)] {
+            for (pixels, mask) in history.iter_mut().zip(masks) {
+                apply(pixels, mask);
+            }
+        }
+    }
+
     pub fn begin_stroke(&mut self) {
+        self.snapshot();
+        self.stroke_count += 1;
+    }
+
+    pub(crate) fn snapshot(&mut self) {
         const MAX_UNDO: usize = 64;
         if self.undo_stack.len() >= MAX_UNDO {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(self.pixels.clone());
         self.redo_stack.clear();
-        self.stroke_count += 1;
+        if let Some(layer) = &mut self.layer {
+            if layer.undo.len() >= MAX_UNDO {
+                layer.undo.remove(0);
+            }
+            layer.undo.push(layer.mask.clone());
+            layer.redo.clear();
+        }
     }
 
     pub fn paint_dab(&mut self, u: f32, v: f32) {
@@ -419,6 +505,7 @@ impl TexturePaintCanvas {
                     let falloff = ((1.0 - (d2.sqrt() / r).powi(2)).clamp(0.2, 1.0) * alpha_scale)
                         .clamp(0.05, 1.0);
                     let idx = y * self.width + x;
+                    self.mark_override(idx);
                     let dst = self.pixels[idx];
                     let target = if self.eraser {
                         checker_pixel(x, y)
@@ -441,6 +528,10 @@ impl TexturePaintCanvas {
             return false;
         };
         self.redo_stack.push(self.pixels.clone());
+        if let Some(layer) = &mut self.layer {
+            let prior = layer.undo.pop().expect("paired paint undo");
+            layer.redo.push(std::mem::replace(&mut layer.mask, prior));
+        }
         self.pixels = prev;
         true
     }
@@ -450,6 +541,10 @@ impl TexturePaintCanvas {
             return false;
         };
         self.undo_stack.push(self.pixels.clone());
+        if let Some(layer) = &mut self.layer {
+            let next_mask = layer.redo.pop().expect("paired paint redo");
+            layer.undo.push(std::mem::replace(&mut layer.mask, next_mask));
+        }
         self.pixels = next;
         true
     }
@@ -512,6 +607,9 @@ impl TexturePaintCanvas {
 
     /// Export the exact committed image. Never replace an existing source with a stale canvas.
     pub(crate) fn export_binding(&mut self, db: &mut AssetDb) -> Result<BTreeMap<String, String>, String> {
+        if self.layer.is_some() {
+            self.check_source(db)?;
+        }
         if db.get_by_uri(SOURCE).is_none() && self.preview.is_none() {
             self.commit_to_asset_db(db)?;
         }
@@ -533,6 +631,9 @@ impl TexturePaintCanvas {
             self.source_metadata(),
         );
         let version = db.get(id).expect("just published source").version;
+        if let Some(layer) = &mut self.layer {
+            layer.source = Some(db.source_revision(id).map_err(|e| e.to_string())?);
+        }
         // The source is committed even when a consumer is stale. Report that
         // separately through dcc_preview_error and the host's frame status.
         let _ = self.sync_dcc_preview(db);

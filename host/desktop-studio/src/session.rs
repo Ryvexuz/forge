@@ -6,45 +6,20 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use live_link::level::LevelBiome;
-use nodegraph::eval::Evaluator;
-use nodegraph::graph::{Graph, GraphError, NodeId, Position};
-use nodegraph::history::{Command, History};
+use nodegraph::document::GraphDocument;
+use nodegraph::graph::{Graph, NodeId, Position};
+use crate::material_graph::open_graph;
 use nodegraph::kind::KindRegistry;
 use nodegraph::kinds::register_all;
 use nodegraph::value::Value;
 use crate::studio_shell::AudioMasterFx;
 
-struct SetParamCmd {
-    node: NodeId,
-    name: String,
-    new_value: Value,
-    old_value: Option<Value>,
-}
-
-impl Command<Graph, GraphError> for SetParamCmd {
-    fn apply(&mut self, target: &mut Graph) -> Result<(), GraphError> {
-        let prev = target.set_param(self.node, &self.name, self.new_value.clone())?;
-        self.old_value = Some(prev);
-        Ok(())
-    }
-
-    fn undo(&mut self, target: &mut Graph) -> Result<(), GraphError> {
-        let Some(ref prev) = self.old_value else {
-            return Err(GraphError::UnknownNode(self.node));
-        };
-        let _ = target.set_param(self.node, &self.name, prev.clone())?;
-        Ok(())
-    }
-}
-
-/// Live 4-node procedural image graph (`gradient -> blur -> blend <- solid`) backed by `groups/shell/nodegraph`.
+/// Live image document. The built-in graph remains the default for legacy sessions.
 pub struct ProceduralTextureGraph {
-    registry: KindRegistry,
-    graph: Graph,
-    evaluator: Evaluator,
-    history: History<'static, Graph, GraphError>,
-    solid_node: NodeId,
-    blend_node: NodeId,
+    pub(crate) document: GraphDocument,
+    pub(crate) solid_node: NodeId,
+    pub(crate) blend_node: NodeId,
+    pub(crate) authored: bool,
     pub(crate) applied_tint: Option<[u8; 4]>,
 }
 
@@ -93,10 +68,8 @@ impl ProceduralTextureGraph {
         graph.connect(solid_node, "out", blend_node, "b").expect("solid->blend.b");
 
         Self {
-            registry,
-            graph,
-            evaluator: Evaluator::new(),
-            history: History::new(),
+            document: open_graph(&nodegraph::format::write(&graph).expect("preset graph")).expect("preset document"),
+            authored: false,
             solid_node,
             blend_node,
             applied_tint: None,
@@ -104,7 +77,7 @@ impl ProceduralTextureGraph {
     }
 
     pub fn blend_factor(&self) -> f64 {
-        self.graph
+        self.document.graph()
             .node(self.blend_node)
             .and_then(|n| n.params.iter().find(|(k, _)| k == "factor"))
             .and_then(|(_, v)| match v {
@@ -119,15 +92,9 @@ impl ProceduralTextureGraph {
             return Err("nodegraph blend factor must be finite".to_string());
         }
         let clamped = factor.clamp(0.0, 1.0);
-        let cmd = Box::new(SetParamCmd {
-            node: self.blend_node,
-            name: "factor".to_string(),
-            new_value: Value::F64(clamped),
-            old_value: None,
-        });
-        self.history
-            .run(&mut self.graph, cmd)
-            .map_err(|e| format!("nodegraph edit failed: {e}"))
+        self.document.set_param(self.blend_node, "factor", Value::F64(clamped))
+            .map(|_| ())
+            .map_err(|e| format!("nodegraph blend edit failed: {e:?}"))
     }
 
     pub fn cycle_blend_factor(&mut self) -> Result<f64, String> {
@@ -143,7 +110,7 @@ impl ProceduralTextureGraph {
     }
 
     pub fn solid_luma(&self) -> f64 {
-        self.graph
+        self.document.graph()
             .node(self.solid_node)
             .and_then(|n| n.params.iter().find(|(k, _)| k == "value"))
             .and_then(|(_, v)| match v {
@@ -158,15 +125,9 @@ impl ProceduralTextureGraph {
             return Err("nodegraph solid luma must be finite".to_string());
         }
         let clamped = luma.clamp(0.0, 1.0);
-        let cmd = Box::new(SetParamCmd {
-            node: self.solid_node,
-            name: "value".to_string(),
-            new_value: Value::F64(clamped),
-            old_value: None,
-        });
-        self.history
-            .run(&mut self.graph, cmd)
-            .map_err(|e| format!("nodegraph solid edit failed: {e}"))
+        self.document.set_param(self.solid_node, "value", Value::F64(clamped))
+            .map(|_| ())
+            .map_err(|e| format!("nodegraph solid edit failed: {e:?}"))
     }
 
     pub fn cycle_solid_luma(&mut self) -> Result<f64, String> {
@@ -182,41 +143,44 @@ impl ProceduralTextureGraph {
     }
 
     pub fn undo(&mut self) -> Result<bool, String> {
-        self.history
-            .undo(&mut self.graph)
-            .map_err(|e| format!("nodegraph undo failed: {e}"))
+        self.document
+            .undo()
+            .map_err(|e| format!("nodegraph undo failed: {e:?}"))
     }
 
     pub fn redo(&mut self) -> Result<bool, String> {
-        self.history
-            .redo(&mut self.graph)
-            .map_err(|e| format!("nodegraph redo failed: {e}"))
+        self.document
+            .redo()
+            .map_err(|e| format!("nodegraph redo failed: {e:?}"))
     }
 
     pub fn undo_len(&self) -> usize {
-        self.history.undo_len()
+        self.document.undo_len()
     }
 
     pub fn redo_len(&self) -> usize {
-        self.history.redo_len()
+        self.document.redo_len()
     }
 
     pub fn node_count(&self) -> usize {
-        self.graph.nodes().count()
+        self.document.graph().node_count()
     }
 
     pub fn eval_calls(&self) -> u64 {
-        self.evaluator.stats().calls
+        self.document.stats().calls
     }
 
     pub fn evaluate_rgba(&mut self, tint: [u8; 4]) -> Result<Vec<[u8; 4]>, String> {
         let out = self
-            .evaluator
-            .evaluate(&self.graph, &self.registry, (self.blend_node, "out"))
+            .document
+            .evaluate(self.blend_node, "out")
             .map_err(|e| format!("nodegraph evaluation failed: {e}"))?;
         let Value::Image(img) = out else {
             return Err("nodegraph blend node did not produce an image".to_string());
         };
+        if (img.width, img.height, img.pixels.len()) != (64, 64, 4096) {
+            return Err("expected a complete 64x64 image output".into());
+        }
         let tr = f32::from(tint[0]);
         let tg = f32::from(tint[1]);
         let tb = f32::from(tint[2]);
@@ -238,6 +202,7 @@ use crate::studio_shell::TexturePaintCanvas;
 use asset_db::{AssetDb, AssetId, AssetKind, AssetRevision, sha256_hex};
 
 const PROJECT_HEADER: &str = "BSSESSION 2\n";
+const AUTHORED_HEADER: &str = "BSSESSION 3\n";
 const MATERIAL: &str = "material=hero/base_color\n";
 const MAX_SESSION_BYTES: usize = 128 * 1024;
 pub(crate) const SOURCE: &str = "textures://hero/painted_albedo.png";
@@ -253,16 +218,16 @@ impl ProceduralTextureGraph {
         let mut graph = Self::new();
         graph.set_blend_factor(settings.nodegraph_blend)?;
         graph.set_solid_luma(settings.nodegraph_solid)?;
-        graph.history = History::new();
+        graph.document = open_graph(&graph.source()?)?;
         Ok(graph)
     }
 
-    fn source(&self) -> Result<String, String> {
-        nodegraph::format::write(&self.graph)
+    pub(crate) fn source(&self) -> Result<String, String> {
+        self.document.write()
             .map_err(|e| format!("cannot serialize material graph: {e:?}"))
     }
 
-    fn base_pixels(&mut self, tint: Option<[u8; 4]>) -> Result<Vec<[u8; 4]>, String> {
+    pub(crate) fn base_pixels(&mut self, tint: Option<[u8; 4]>) -> Result<Vec<[u8; 4]>, String> {
         self.applied_tint = tint;
         match tint {
             Some(t) => self.evaluate_rgba(t),
@@ -310,7 +275,13 @@ impl StudioSessionData {
             return Err("canvas differs from committed RGBA8 source".into());
         }
         // The graph is the base layer. Save only pixels overridden by painting.
-        let base = ProceduralTextureGraph::from_settings(self)?.base_pixels(graph.applied_tint)?;
+        let base = if graph.authored {
+            paint.check_source(db)?;
+            let mut copy = ProceduralTextureGraph::authored(&graph.source()?, graph.blend_node, graph.solid_node)?;
+            copy.base_pixels(graph.applied_tint)?
+        } else {
+            ProceduralTextureGraph::from_settings(self)?.base_pixels(graph.applied_tint)?
+        };
         let tint = graph.applied_tint.map_or_else(
             || "none".to_string(),
             |rgba| format!("{:08x}", u32::from_be_bytes(rgba)),
@@ -328,11 +299,22 @@ impl StudioSessionData {
             paint.stroke_count
         );
         for (idx, (pixel, original)) in paint.pixels.iter().zip(base).enumerate() {
-            if *pixel != original {
+            let overridden = if graph.authored {
+                paint.overridden(idx)
+            } else {
+                *pixel != original
+            };
+            if !overridden && *pixel != original {
+                return Err("uncommitted hero graph parameters".into());
+            }
+            if overridden {
                 use std::fmt::Write as _;
                 write!(body, "{idx:04x}{:08x}", u32::from_be_bytes(*pixel))
                     .expect("write to string");
             }
+        }
+        if graph.authored {
+            body.push_str(&format!("\nroles={},{}", graph.blend_node.0, graph.solid_node.0));
         }
         body.push_str("\ngraph\n");
         body.push_str(&graph.source()?);
@@ -386,6 +368,7 @@ impl StudioSessionData {
             .parse::<u64>()
             .map_err(|_| "bad stroke count")?;
         let edits = field("paint=")?;
+        let roles = fields.next();
         if fields.next().is_some()
             || paint.stroke_count == u64::MAX
             || !edits.len().is_multiple_of(12)
@@ -395,17 +378,34 @@ impl StudioSessionData {
             return Err("invalid material paint data".into());
         }
 
-        // Only the hosted four-node graph is editable today. Reject extra nodes,
-        // arbitrary dependencies and dimensions before evaluating any saved input.
-        let mut graph = ProceduralTextureGraph::from_settings(self)?;
-        if graph.source()? != source {
-            return Err("unsupported or mismatched material graph".into());
-        }
-        graph.graph = nodegraph::format::parse(source, &graph.registry)
-            .map_err(|e| format!("invalid material graph: {e:?}"))?;
+        let mut graph = if let Some(roles) = roles {
+            // Leave ID space for the mesh, preview and both derived exports.
+            if id.0 > u64::MAX - 5 || version >= u64::MAX - 1 {
+                return Err("hero asset identifiers or version exhausted".into());
+            }
+            let (output, solid) = roles.strip_prefix("roles=").and_then(|s| s.split_once(','))
+                .ok_or("invalid material roles")?;
+            let id = |s: &str| s.parse::<u64>().map(NodeId).map_err(|_| "invalid role ID");
+            let graph = ProceduralTextureGraph::authored(source, id(output)?, id(solid)?)?;
+            if graph.blend_factor() != self.nodegraph_blend || graph.solid_luma() != self.nodegraph_solid
+                || tint.is_none() || roles != format!("roles={},{}", graph.blend_node.0, graph.solid_node.0)
+            {
+                return Err("inconsistent authored material roles, tint or settings".into());
+            }
+            graph
+        } else {
+            let graph = ProceduralTextureGraph::from_settings(self)?;
+            if graph.source()? != source {
+                return Err("unsupported or mismatched material graph".into());
+            }
+            graph
+        };
         paint.pixels = graph.base_pixels(tint)?;
+        if graph.authored {
+            paint.start_layer();
+        }
         if !edits.is_empty() {
-            paint.undo_stack.push(paint.pixels.clone());
+            paint.snapshot();
         }
         let mut previous = None;
         for i in (0..edits.len()).step_by(12) {
@@ -416,6 +416,7 @@ impl StudioSessionData {
             }
             previous = Some(index);
             paint.pixels[index] = rgba(&edits[i + 4..i + 12])?;
+            paint.mark_override(index);
         }
         let pin = AssetRevision {
             id,
@@ -429,6 +430,7 @@ impl StudioSessionData {
         AssetDb::new()
             .restore_source(&pin, paint.pixels.as_flattened().to_vec())
             .map_err(|e| e.to_string())?;
+        paint.track_source(&pin);
         Ok(Some(RestoredMaterial { graph, paint, pin }))
     }
 }
@@ -460,8 +462,8 @@ pub struct StudioSessionData {
 impl StudioSessionData {
     pub fn to_text(&self) -> String {
         let mut out = String::new();
-        if self.material.is_some() {
-            out.push_str(PROJECT_HEADER);
+        if let Some(body) = &self.material {
+            out.push_str(if body.contains("\nroles=") { AUTHORED_HEADER } else { PROJECT_HEADER });
         } else {
             out.push_str(SESSION_HEADER);
             out.push('\n');
@@ -506,7 +508,7 @@ impl StudioSessionData {
         if text.len() > MAX_SESSION_BYTES {
             return Err("session exceeds size limit".into());
         }
-        if text.starts_with(PROJECT_HEADER) {
+        if text.starts_with(PROJECT_HEADER) || text.starts_with(AUTHORED_HEADER) {
             let (body, checksum) = text.rsplit_once("session_sha256=").ok_or("missing session checksum")?;
             if checksum.strip_suffix('\n') != Some(sha256_hex(body.as_bytes()).as_str()) {
                 return Err("session checksum mismatch".into());

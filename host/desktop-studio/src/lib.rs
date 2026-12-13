@@ -7,6 +7,7 @@ pub mod crash_cad;
 pub mod crash_race_host;
 pub mod game_preview;
 pub mod live_viewport;
+mod material_graph;
 mod media_export;
 pub mod modes_ui;
 pub mod pen_input;
@@ -187,6 +188,7 @@ pub struct DesktopStudioApp {
     pub max_input_latency_ms: f32,
     pub input_latency_samples: u64,
     pub proc_graph: ProceduralTextureGraph,
+    graph_draft: Option<nodegraph::document::GraphDocument>,
     /// Changes on a full material restore even if the saved ID and version repeat.
     pub material_generation: u64,
     pub timeline_view: TimelineView,
@@ -347,6 +349,7 @@ impl DesktopStudioApp {
             max_input_latency_ms: 0.0,
             input_latency_samples: 0,
             proc_graph: ProceduralTextureGraph::new(),
+            graph_draft: None,
             material_generation: 0,
             timeline_view: TimelineView::new(
                 build_studio_timeline(),
@@ -1256,12 +1259,16 @@ impl DesktopStudioApp {
 
     fn refresh_canvas_from_proc_graph(&mut self, action_label: &str) -> Result<(), String> {
         self.activate_paint_tools();
-        let tint = self.workspace.interactive.paint.brush_color;
-        let rgba = self.proc_graph.evaluate_rgba(tint)?;
-        self.proc_graph.applied_tint = Some(tint);
-        self.workspace.interactive.paint.begin_stroke();
-        if rgba.len() == self.workspace.interactive.paint.pixels.len() {
-            self.workspace.interactive.paint.pixels = rgba;
+        let paint = &mut self.workspace.interactive.paint;
+        if self.proc_graph.authored {
+            let tint = self.proc_graph.applied_tint.ok_or("missing material tint")?;
+            paint.rebase_paint(&self.proc_graph.evaluate_rgba(tint)?);
+        } else {
+            let tint = paint.brush_color;
+            let rgba = self.proc_graph.evaluate_rgba(tint)?;
+            self.proc_graph.applied_tint = Some(tint);
+            paint.begin_stroke();
+            paint.pixels = rgba;
         }
         let ver = self
             .workspace
@@ -1278,18 +1285,21 @@ impl DesktopStudioApp {
     /// Evaluates `ProceduralTextureGraph` (`groups/shell/nodegraph`), fills `TexturePaintCanvas`,
     /// commits to `AssetDb`, and refreshes hero 3D albedo if active.
     pub fn apply_procedural_nodegraph_to_canvas(&mut self) -> Result<f64, String> {
+        self.check_graph_edit()?;
         let factor = self.proc_graph.cycle_blend_factor()?;
         self.refresh_canvas_from_proc_graph(&format!("nodegraph B={factor:.2}"))?;
         Ok(factor)
     }
 
     pub fn cycle_procedural_nodegraph_solid(&mut self) -> Result<f64, String> {
+        self.check_graph_edit()?;
         let luma = self.proc_graph.cycle_solid_luma()?;
         self.refresh_canvas_from_proc_graph(&format!("nodegraph SLD={luma:.2}"))?;
         Ok(luma)
     }
 
     pub fn undo_procedural_nodegraph(&mut self) -> Result<bool, String> {
+        self.check_graph_edit()?;
         if !self.proc_graph.undo()? {
             self.mode_status = "nodegraph: nothing to undo".to_string();
             return Ok(false);
@@ -1304,6 +1314,7 @@ impl DesktopStudioApp {
     }
 
     pub fn redo_procedural_nodegraph(&mut self) -> Result<bool, String> {
+        self.check_graph_edit()?;
         if !self.proc_graph.redo()? {
             self.mode_status = "nodegraph: nothing to redo".to_string();
             return Ok(false);
@@ -1345,6 +1356,7 @@ impl DesktopStudioApp {
     }
 
     pub fn capture_project(&self) -> Result<StudioSessionData, String> {
+        self.check_graph_edit()?;
         let mut data = self.capture_session();
         data.attach_material(
             &self.proc_graph,
@@ -1355,6 +1367,10 @@ impl DesktopStudioApp {
     }
 
     pub fn apply_session(&mut self, data: &StudioSessionData) -> Result<(), String> {
+        if self.graph_draft.is_some() {
+            return Err("assign or abort the graph draft before loading".into());
+        }
+        let loading_material = !data.is_settings_only();
         if let Some(material) = data.restored_material()? {
             let generation = self.material_generation.checked_add(1).ok_or("generation exhausted")?;
             self.workspace.context.doc.db.restore_source(
@@ -1369,7 +1385,9 @@ impl DesktopStudioApp {
             self.workspace.interactive.paint = paint;
             self.workspace.context.selected_uri = Some(material.pin.uri);
             self.install_material_generation(generation);
-            self.refresh_active_hero();
+            if !self.proc_graph.authored {
+                self.refresh_active_hero();
+            }
         } else if self.workspace.context.doc.db.get_by_uri(session::SOURCE).is_none() {
             // A settings-only import has no artwork to replace an active graph or canvas.
             let mut graph = ProceduralTextureGraph::new();
@@ -1411,6 +1429,9 @@ impl DesktopStudioApp {
             if data.is_settings_only() { "settings only imported" } else { "session loaded" },
             self.active_biome.as_str().to_ascii_uppercase()
         );
+        if loading_material && self.proc_graph.authored {
+            self.show_authored_hero();
+        }
         Ok(())
     }
 
@@ -1478,7 +1499,20 @@ impl DesktopStudioApp {
                 continue;
             }
             let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens[0].starts_with("graph_") || tokens == ["query", "graph"] {
+                if let Some(result) = self.graph_script(&tokens)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?
+                {
+                    out.queries.push((if tokens[0] == "query" { "graph" } else { tokens[0] }.into(), result));
+                }
+                out.executed_commands += 1;
+                continue;
+            }
             match tokens[0] {
+                "load_session" if tokens.len() == 2 => {
+                    self.load_session_from_path(Path::new(tokens[1]))?;
+                    out.executed_commands += 1;
+                }
                 "set_biome" => {
                     if tokens.len() != 2 {
                         return Err(format!("script line {line_no}: usage: set_biome <alpine|forest|volcanic>"));
@@ -1499,8 +1533,23 @@ impl DesktopStudioApp {
                     let solid: f64 = tokens[2]
                         .parse()
                         .map_err(|_| format!("script line {line_no}: bad solid '{}'", tokens[2]))?;
-                    self.proc_graph.set_blend_factor(blend)?;
-                    self.proc_graph.set_solid_luma(solid)?;
+                    self.check_graph_edit()?;
+                    if !blend.is_finite() || !solid.is_finite() {
+                        return Err(format!("script line {line_no}: nonfinite graph parameters"));
+                    }
+                    if self.proc_graph.authored {
+                        let graph = &mut self.proc_graph;
+                        if !(0.0..=1.0).contains(&blend) || !(0.0..=1.0).contains(&solid) {
+                            return Err(format!("script line {line_no}: graph parameters outside [0,1]"));
+                        }
+                        graph.document.edit(|e| {
+                            e.set_param(graph.blend_node, "factor", nodegraph::value::Value::F64(blend))?;
+                            e.set_param(graph.solid_node, "value", nodegraph::value::Value::F64(solid))
+                        }).map_err(|e| format!("script line {line_no}: {e}"))?;
+                    } else {
+                        self.proc_graph.set_blend_factor(blend)?;
+                        self.proc_graph.set_solid_luma(solid)?;
+                    }
                     self.refresh_canvas_from_proc_graph(&format!(
                         "nodegraph B={:.2} S={:.2}",
                         self.proc_graph.blend_factor(),
@@ -1923,6 +1972,12 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if self.proc_graph.authored && matches!(action, ModeUiAction::ImagePaintStart { .. }
+            | ModeUiAction::ImagePaintDrag { .. } | ModeUiAction::ImageUndo | ModeUiAction::ImageRedo
+            | ModeUiAction::ImageCommitAssetDb)
+        {
+            self.workspace.interactive.paint.check_source(&self.workspace.context.doc.db)?;
+        }
         match action {
             ModeUiAction::CadCycleSolid => {
                 let name = apply_studio_action(&mut self.workspace, StudioAction::CadCycleSolid)?;
