@@ -931,6 +931,10 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     click_rect(&mut app, EDA_DRC_BTN);
     assert!(app.workspace.interactive.eda.drc_violations > 0);
     click_rect(&mut app, EDA_CLEAR_BTN);
+    assert_eq!(app.workspace.interactive.eda.drc_violations, 2);
+    click_rect(&mut app, EDA_GERBER_BTN);
+    assert!(app.mode_status.contains("DRC failed"));
+    app.run_script_text("eda_route vcc top\neda_route gnd bottom").unwrap();
     assert_eq!(app.workspace.interactive.eda.drc_violations, 0);
     click_rect(&mut app, EDA_GERBER_BTN);
     assert!(
@@ -941,12 +945,10 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
             .get_by_uri("eda://boards/main_top.gbr")
             .is_some()
     );
-    let gbr_path = resolve_scratch_file("eda-board.gbr");
-    let drl_path = resolve_scratch_file("eda-board.drl");
-    assert!(gbr_path.is_file());
-    assert!(drl_path.is_file());
-    let _ = std::fs::remove_file(&gbr_path);
-    let _ = std::fs::remove_file(&drl_path);
+    let bundle = std::path::Path::new(app.mode_status.strip_prefix("Review bundle ").unwrap());
+    for layer in ["top.gbr", "bottom.gbr", "outline.gbr", "holes.drl"] {
+        assert!(bundle.join(layer).is_file());
+    }
 
     // 8. SimAnalysis interactive UI: preset cycle, load/stiffness tuning, FEM solve -> AssetDb.
     app.select_studio(StudioId::SimAnalysis);

@@ -98,6 +98,7 @@ pub enum ModeUiAction {
     MediaExportEdl,
     MediaExportMp4,
     // Eda
+    EdaProject(&'static str),
     EdaToggleLayer,
     EdaToggleCell { gx: usize, gy: usize },
     EdaRunDrc,
@@ -240,6 +241,14 @@ pub const MEDIA_GAIN_INC_BTN: UiRect = UiRect::new(284, 170, 26, 20);
 pub const MEDIA_TIMELINE_RECT: UiRect = UiRect::new(32, 198, 278, 78);
 
 // Eda rects
+const EDA_CONTROLS: [(UiRect, &str, &str);6] = [
+    (UiRect::new(32,352,134,24),"QUICK SAVE","eda_save"),
+    (UiRect::new(176,352,134,24),"QUICK OPEN","eda_open"),
+    (UiRect::new(32,396,134,24),"VCC TOP","eda_route vcc top"),
+    (UiRect::new(176,396,134,24),"VCC BOTTOM","eda_route vcc bottom"),
+    (UiRect::new(32,426,134,24),"GND TOP","eda_route gnd top"),
+    (UiRect::new(176,426,134,24),"GND BOTTOM","eda_route gnd bottom"),
+];
 pub const EDA_LAYER_BTN: UiRect = UiRect::new(32, 142, 74, 20);
 pub const EDA_DRC_BTN: UiRect = UiRect::new(112, 142, 52, 20);
 pub const EDA_CLEAR_BTN: UiRect = UiRect::new(170, 142, 46, 20);
@@ -437,7 +446,9 @@ pub fn hit_test_mode_ui(
             }
         }
         StudioId::Eda if !is_drag => {
-            if EDA_LAYER_BTN.contains(x, y) {
+            if let Some((_,_,cmd)) = EDA_CONTROLS.iter().find(|(r,_,_)| r.contains(x,y)) {
+                Some(ModeUiAction::EdaProject(cmd))
+            } else if EDA_LAYER_BTN.contains(x, y) {
                 Some(ModeUiAction::EdaToggleLayer)
             } else if EDA_DRC_BTN.contains(x, y) {
                 Some(ModeUiAction::EdaRunDrc)
@@ -1242,6 +1253,17 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
 
 fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let eda = &view.interactive.eda;
+    if crate::eda_project::validate(eda).is_err() {
+        fb.draw_text(32,148,1,"Invalid continuity board",accent);
+        return;
+    }
+    for (rect,label,_) in EDA_CONTROLS {
+        draw_button(fb,rect,label,accent,false);
+    }
+    fb.draw_text(32,382,1,"REPLACE DIRECT ROUTE",accent);
+    fb.draw_text(32,470,1,"Editor grid   +Y down",accent);
+    fb.draw_text(32,490,1,"VCC row 2    GND row 7",accent);
+    fb.draw_text(32,510,1,"Review only / fabrication pending",accent);
     draw_button(
         fb,
         EDA_LAYER_BTN,
@@ -1251,7 +1273,7 @@ fn render_eda_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     );
     draw_button(fb, EDA_DRC_BTN, "DRC", accent, false);
     draw_button(fb, EDA_CLEAR_BTN, "CLR", accent, false);
-    draw_button(fb, EDA_GERBER_BTN, "GERBER", accent, true);
+    draw_button(fb, EDA_GERBER_BTN, "BUNDLE", accent, true);
 
     fb.fill_rect(
         EDA_GRID_RECT.x,

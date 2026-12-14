@@ -189,6 +189,22 @@ fn export_single_gerber(input: &LayerExportInput<'_>) -> Result<String, EdaError
     Ok(out)
 }
 
+/// Rectangular board perimeter on a separate metric drawing layer.
+/// The board edge follows the center of the stroke.
+pub fn export_outline(board: &PcbBoard) -> Result<String, EdaError> {
+    let (w, h) = (board.width_mm, board.height_mm);
+    check_pos_finite(w, "board width")?;
+    check_pos_finite(h, "board height")?;
+    if encode_gerber_coord(w)? == 0 || encode_gerber_coord(h)? == 0 {
+        return Err(EdaError::invalid_input("outline", "edge below coordinate resolution"));
+    }
+    let points = [[0., 0.], [w, 0.], [w, h], [0., h], [0., 0.]];
+    export_single_gerber(&LayerExportInput {
+        traces: points.windows(2).map(|p| (&p[0], &p[1], 0.1)).collect(),
+        flashes: Vec::new(),
+    })
+}
+
 /// Emit a board only after it passes the default design rules.
 pub fn export_fab_files(board: &PcbBoard) -> Result<FabOutputs, EdaError> {
     export_fab_files_with_rules(board, &DesignRules::default())

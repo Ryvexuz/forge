@@ -8,6 +8,7 @@ pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
 pub mod debug_panel;
+mod eda_project;
 pub mod engineering_project;
 pub mod game_preview;
 pub mod live_viewport;
@@ -185,6 +186,7 @@ pub struct DesktopStudioApp {
     sculpt_drag_active: bool,
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
+    saved_copper: Option<String>,
     study: study_panel::StudyPanel,
     game_preview: Option<Box<game_preview::GamePreview>>,
     pub pie_audio_trigger: Option<u8>,
@@ -360,6 +362,7 @@ impl DesktopStudioApp {
             sculpt_drag_active: false,
             drag_sculpt_undo_pushed: false,
             playtest: None,
+            saved_copper: None,
             study: Default::default(),
             game_preview: None,
             pie_audio_trigger: None,
@@ -1512,6 +1515,20 @@ impl DesktopStudioApp {
             if self.showing_study() && !matches!(tokens[0], "query" | "switch_mode") {
                 return Err(format!("script line {line_no}: use study_hide to return to CAD first"));
             }
+            if tokens[0].starts_with("eda_") || tokens == ["query", "eda"] {
+                let reply = self.eda_command(line).map_err(|e| format!("script line {line_no}: {e}"))?;
+                if tokens[0] == "query" {
+                    out.queries.push(("eda".into(), reply));
+                }
+                out.executed_commands += 1;
+                continue;
+            }
+            if tokens.len() == 2 && tokens[0] == "run_studio" && tokens[1].eq_ignore_ascii_case("eda") {
+                self.select_studio(StudioId::Eda);
+                self.run_active_preset().map_err(|e| format!("script line {line_no}: {e}"))?;
+                out.executed_commands += 1;
+                continue;
+            }
             if tokens[0].starts_with("model_") || tokens == ["query", "model"] {
                 let reply = self.model_command(line)
                     .map_err(|e| format!("script line {line_no}: {e}"))?;
@@ -2008,6 +2025,14 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if matches!(action, ModeUiAction::EdaToggleLayer | ModeUiAction::EdaToggleCell { .. }
+            | ModeUiAction::EdaClearTraces | ModeUiAction::EdaRunDrc | ModeUiAction::EdaExportGerber)
+        {
+            if !self.showing_eda() {
+                return Err("Switch to EDA before editing the board".into());
+            }
+            eda_project::validate(&self.workspace.interactive.eda)?;
+        }
         if self.showing_study() && !matches!(action, ModeUiAction::StudyCommand(_)) {
             return Err("Leave Study first".into());
         }
@@ -2491,6 +2516,9 @@ impl DesktopStudioApp {
                 let bytes = self.export_media_mp4(&mp4_path, 30)?;
                 self.mode_status = format!("MP4 exported ({bytes}B)");
             }
+            ModeUiAction::EdaProject(command) => {
+                self.eda_command(command)?;
+            }
             ModeUiAction::EdaToggleLayer => {
                 self.workspace.interactive.eda.toggle_layer();
                 self.mode_status = if self.workspace.interactive.eda.active_layer == 0 {
@@ -2504,7 +2532,10 @@ impl DesktopStudioApp {
                     let _ = capability_pipeline::execute_real_eda_drc(
                         &mut self.workspace.interactive.eda,
                     )?;
+                    self.workspace.interactive.eda.last_gerber_bytes = 0;
                     self.mode_status = format!("trace ({gx},{gy})");
+                } else {
+                    return Err("Expected an editable board cell".into());
                 }
             }
             ModeUiAction::EdaRunDrc => {
@@ -2518,17 +2549,11 @@ impl DesktopStudioApp {
                 let _ = capability_pipeline::execute_real_eda_drc(
                     &mut self.workspace.interactive.eda,
                 )?;
+                self.workspace.interactive.eda.last_gerber_bytes = 0;
                 self.mode_status = "EDA traces cleared".to_string();
             }
             ModeUiAction::EdaExportGerber => {
-                let (uri, gbr, drl) = capability_pipeline::execute_real_eda_gerber(
-                    &mut self.workspace.interactive.eda,
-                    &mut self.workspace.context.doc,
-                )?;
-                self.workspace.context.selected_uri = Some(uri.clone());
-                let _ = write_scratch_text("eda-board.gbr", &gbr)?;
-                let _ = write_scratch_text("eda-board.drl", &drl)?;
-                self.mode_status = format!("Gerber {} ({}B)", uri, gbr.len() + drl.len());
+                self.eda_command("eda_export")?;
             }
             ModeUiAction::Motor(command) => {
                 if self.active_studio != StudioId::SimAnalysis || self.playtest.is_some() {
@@ -2593,6 +2618,10 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if self.showing_eda() => {
+                self.mode_status = format!("Board error: {message}");
+                Ok(())
+            }
             Err(message) if matches!(action, ModeUiAction::Motor(_)) => {
                 self.mode_status = format!("Motor error: {message}");
                 Ok(())
@@ -3313,6 +3342,24 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if self.showing_eda() {
+            let action = match ev {
+                HostEvent::SelectStudio(_) | HostEvent::FunctionKey(_) | HostEvent::Click { .. }
+                | HostEvent::Close => None,
+                HostEvent::ViewportPointerDown { x, y, right_button: false, .. } => {
+                    self.click_mode_ui(x, y)?;
+                    return Ok(true);
+                }
+                HostEvent::SaveLevel => Some(ModeUiAction::EdaProject("eda_save")),
+                HostEvent::LoadLevel => Some(ModeUiAction::EdaProject("eda_open")),
+                HostEvent::RunPreset => Some(ModeUiAction::EdaRunDrc),
+                _ => return Ok(true),
+            };
+            if let Some(action) = action {
+                self.dispatch_ui_action(action)?;
+                return Ok(true);
+            }
+        }
         if self.showing_study() {
             // Do not forward gestures, saves or hotkeys to the hidden terrain.
             let command = match ev {
@@ -3778,6 +3825,11 @@ impl DesktopStudioApp {
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
         self.poll_debug_panel();
+        if self.showing_eda() {
+            self.verify_invariants()?;
+            self.frame_index += 1;
+            return self.render_current_frame();
+        }
         if self.showing_study() {
             self.verify_invariants()?;
             self.study.render(true)?;
@@ -3844,6 +3896,10 @@ impl DesktopStudioApp {
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
+        if self.showing_eda() {
+            self.compose_current_frame(&camera_view);
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
         if self.showing_study() {
             self.study.render(false)?;
             self.compose_current_frame(&camera_view);

@@ -349,7 +349,8 @@ pub fn execute_real_cad_cam_bundle(
     })
 }
 
-fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, String> {
+pub(crate) fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, String> {
+    crate::eda_project::validate(eda)?;
     let pitch = 2.54_f64;
     let margin = 0.50_f64;
     let board_w = (eda.width.saturating_sub(1) as f64) * pitch + 2.0 * margin;
@@ -358,7 +359,6 @@ fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, String> {
         [gx as f64 * pitch + margin, gy as f64 * pitch + margin]
     };
 
-    let has_any_copper = eda.top_copper.iter().any(|&c| c) || eda.bottom_copper.iter().any(|&c| c);
     let mut schematic = Schematic::new();
     schematic
         .add_component(SchematicComponent {
@@ -395,24 +395,23 @@ fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, String> {
         })
         .map_err(|e| e.to_string())?;
 
-    if has_any_copper {
-        schematic
-            .add_net(SchematicNet {
-                name: "VCC".to_string(),
-                pins: vec![PinRef::new("U1", "VCC"), PinRef::new("J1", "VCC")],
-            })
-            .map_err(|e| e.to_string())?;
-        schematic
-            .add_net(SchematicNet {
-                name: "GND".to_string(),
-                pins: vec![PinRef::new("U1", "GND"), PinRef::new("J1", "GND")],
-            })
-            .map_err(|e| e.to_string())?;
-    }
+    // Clearing copper creates two opens. It never deletes schematic nets.
+    schematic
+        .add_net(SchematicNet {
+            name: "VCC".to_string(),
+            pins: vec![PinRef::new("U1", "VCC"), PinRef::new("J1", "VCC")],
+        })
+        .map_err(|e| e.to_string())?;
+    schematic
+        .add_net(SchematicNet {
+            name: "GND".to_string(),
+            pins: vec![PinRef::new("U1", "GND"), PinRef::new("J1", "GND")],
+        })
+        .map_err(|e| e.to_string())?;
 
     let netlist: Netlist = compile_netlist(&schematic).map_err(|e| e.to_string())?;
-    let vcc_net = netlist.nets.iter().find(|n| n.name == "VCC").map(|n| n.id);
-    let gnd_net = netlist.nets.iter().find(|n| n.name == "GND").map(|n| n.id);
+    let vcc_net = netlist.nets.iter().find(|n| n.name == "VCC").ok_or("missing VCC net")?.id;
+    let gnd_net = netlist.nets.iter().find(|n| n.name == "GND").ok_or("missing GND net")?.id;
 
     let mut board = PcbBoard::new(board_w, board_h, netlist).map_err(|e| e.to_string())?;
 
@@ -477,51 +476,48 @@ fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, String> {
         })
         .map_err(|e| e.to_string())?;
 
-    let default_net = vcc_net.or(gnd_net);
-    if let Some(fallback_net) = default_net {
-        for (layer, grid) in [
-            (Layer::TopCopper, &eda.top_copper),
-            (Layer::BottomCopper, &eda.bottom_copper),
-        ] {
-            for gy in 0..eda.height {
-                let mut run_start: Option<usize> = None;
-                for gx in 0..=eda.width {
-                    let on = gx < eda.width && grid[gy * eda.width + gx];
-                    match (run_start, on) {
-                        (None, true) => run_start = Some(gx),
-                        (Some(x0), false) => {
-                            let x1 = gx - 1;
-                            let net_id = if gy >= 5 {
-                                gnd_net.unwrap_or(fallback_net)
-                            } else {
-                                vcc_net.unwrap_or(fallback_net)
-                            };
-                            let seg_start_x = if x0 == 3 && (gy == 2 || gy == 7) {
-                                2
-                            } else {
-                                x0
-                            };
-                            let seg_end_x = if x1 == 12 && (gy == 2 || gy == 7) {
-                                13
-                            } else {
-                                x1
-                            };
-                            let p0 = cell_xy(seg_start_x, gy);
-                            let mut p1 = cell_xy(seg_end_x, gy);
-                            if (p1[0] - p0[0]).abs() < 1e-6 && (p1[1] - p0[1]).abs() < 1e-6 {
-                                p1[0] += 0.20;
-                            }
-                            board.traces.push(eda_pcb::TraceSegment {
-                                net_id,
-                                layer,
-                                start: p0,
-                                end: p1,
-                                width_mm: 0.60,
-                            });
-                            run_start = None;
+    for (layer, grid) in [
+        (Layer::TopCopper, &eda.top_copper),
+        (Layer::BottomCopper, &eda.bottom_copper),
+    ] {
+        for gy in 0..eda.height {
+            let mut run_start: Option<usize> = None;
+            for gx in 0..=eda.width {
+                let on = gx < eda.width && grid[gy * eda.width + gx];
+                match (run_start, on) {
+                    (None, true) => run_start = Some(gx),
+                    (Some(x0), false) => {
+                        let x1 = gx - 1;
+                        let net_id = if gy >= 5 {
+                            gnd_net
+                        } else {
+                            vcc_net
+                        };
+                        let seg_start_x = if x0 == 3 && (gy == 2 || gy == 7) {
+                            2
+                        } else {
+                            x0
+                        };
+                        let seg_end_x = if x1 == 12 && (gy == 2 || gy == 7) {
+                            13
+                        } else {
+                            x1
+                        };
+                        let p0 = cell_xy(seg_start_x, gy);
+                        let mut p1 = cell_xy(seg_end_x, gy);
+                        if (p1[0] - p0[0]).abs() < 1e-6 && (p1[1] - p0[1]).abs() < 1e-6 {
+                            p1[0] += 0.20;
                         }
-                        _ => {}
+                        board.traces.push(eda_pcb::TraceSegment {
+                            net_id,
+                            layer,
+                            start: p0,
+                            end: p1,
+                            width_mm: 0.60,
+                        });
+                        run_start = None;
                     }
+                    _ => {}
                 }
             }
         }
@@ -534,7 +530,15 @@ fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, String> {
 pub fn execute_real_eda_drc(eda: &mut EdaStudioState) -> Result<usize, String> {
     let board = build_eda_pcb_board(eda)?;
     let report = run_drc(&board, &DesignRules::default()).map_err(|e| e.to_string())?;
-    let count = report.violations.len();
+    // The continuity fixture supports only direct lanes between the headers.
+    // Kernel DRC counts disconnected pads, but ignores orphan segments.
+    let extra = board.traces.iter().filter(|trace| {
+        let row = (trace.start[1] - 0.5) / 2.54;
+        ![2., 7.].iter().any(|r| (row - r).abs() < 1e-8)
+            || (trace.start[0] - (2. * 2.54 + 0.5)).abs() > 1e-8
+            || (trace.end[0] - (13. * 2.54 + 0.5)).abs() > 1e-8
+    }).count();
+    let count = report.violations.len() + extra;
     eda.apply_real_drc_report(count, "eda-pcb::drc");
     Ok(count)
 }
@@ -544,27 +548,29 @@ pub fn execute_real_eda_gerber(
     eda: &mut EdaStudioState,
     doc: &mut LiveDocument,
 ) -> Result<(String, String, String), String> {
-    let _ = execute_real_eda_drc(eda)?;
+    if execute_real_eda_drc(eda)? != 0 {
+        return Err("EDA export blocked by DRC or incomplete direct lanes".into());
+    }
     let board = build_eda_pcb_board(eda)?;
     let fab = export_fab_files(&board).map_err(|e| e.to_string())?;
-    let gbr = if eda.active_layer == 0 {
-        fab.top_copper_gbr
+    eda_pcb::verify_fab_round_trip(&board, &fab, 1e-6).map_err(|e| e.to_string())?;
+    for (layer, bytes) in [("top", &fab.top_copper_gbr), ("bottom", &fab.bottom_copper_gbr)] {
+        let uri = format!("eda://boards/main_{layer}.gbr");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "rs274x".into());
+        meta.insert("engine".into(), "eda-pcb::export_fab_files".into());
+        meta.insert("layer".into(), layer.to_string());
+        meta.insert("drc_engine".into(), eda.drc_engine.clone());
+        meta.insert("drc_violations".into(), eda.drc_violations.to_string());
+        doc.db.upsert(&uri, AssetKind::Generic, bytes.as_bytes().to_vec(), meta);
+    }
+    let (uri, gbr) = if eda.active_layer == 0 {
+        ("eda://boards/main_top.gbr".to_string(), fab.top_copper_gbr)
     } else {
-        fab.bottom_copper_gbr
+        ("eda://boards/main_bottom.gbr".to_string(), fab.bottom_copper_gbr)
     };
     let drl = fab.drill_excellon;
     eda.last_gerber_bytes = gbr.len() + drl.len();
-
-    let uri = "eda://boards/main_top.gbr".to_string();
-    let mut meta = BTreeMap::new();
-    meta.insert("format".into(), "rs274x".into());
-    meta.insert("engine".into(), "eda-pcb::export_fab_files".into());
-    meta.insert("layer".into(), eda.active_layer.to_string());
-    meta.insert("drc_engine".into(), eda.drc_engine.clone());
-    meta.insert("drc_violations".into(), eda.drc_violations.to_string());
-    doc.db
-        .upsert(&uri, AssetKind::Generic, gbr.as_bytes().to_vec(), meta);
-
     let mut dmeta = BTreeMap::new();
     dmeta.insert("format".into(), "excellon".into());
     dmeta.insert("engine".into(), "eda-pcb::export_fab_files".into());
