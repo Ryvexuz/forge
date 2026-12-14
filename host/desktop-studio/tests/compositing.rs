@@ -306,3 +306,104 @@ fn tracked_shot_can_be_edited_and_reopened() {
     assert!(shot.save(&path).is_err());
     assert_eq!(fs::read_to_string(path).unwrap(), record);
 }
+
+#[test]
+fn display_patches_survive_linear_compositing_and_reopen() {
+    use color::reference::PATCHES;
+
+    fn linear(code: u8) -> f64 {
+        let s = f64::from(code) / 255.;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn encode(light: f64) -> u8 {
+        let s = if light <= 0.0031308 {
+            12.92 * light
+        } else {
+            1.055 * light.powf(1. / 2.4) - 0.055
+        };
+        (s * 255.).round() as u8
+    }
+
+    let dir = fixture();
+    // Top to bottom: opaque display codes, straight patch alpha and masked alpha.
+    // A zero-coverage pass isolates the decoded plate background from codec loss.
+    let mut plate = Vec::new();
+    let mut mask = Vec::<u8>::new();
+    for y in 0..H {
+        for x in 0..W {
+            let patch = PATCHES[x / 8];
+            plate.extend(patch.display_codes());
+            plate.push(if y < 16 {
+                255
+            } else {
+                (patch.alpha * 255.).round() as u8
+            });
+            mask.extend([255, 255, 255, if y < 32 { 255 } else { 107 }]);
+        }
+    }
+    for (name, data) in [
+        ("chart.png", &plate),
+        ("coverage.png", &mask),
+        ("zero.png", &vec![0; W * H * 4]),
+    ] {
+        fs::write(
+            dir.join(name),
+            mediaio::export_rgba_png_bytes(W as u32, H as u32, data).unwrap(),
+        )
+        .unwrap();
+    }
+    let make = |coverage: &str| {
+        let mut p =
+            CompositeProject::create(&dir, "surface.mp4", "chart.png", coverage, ROI, 8).unwrap();
+        p.set_key(None).unwrap();
+        p.set_grade(None).unwrap();
+        p
+    };
+    let background = make("zero.png").render(Time(0)).unwrap();
+    let shot = make("coverage.png");
+    let saved = dir.join("chart.comp");
+    shot.save(&saved).unwrap();
+    let frame = CompositeProject::load(&saved)
+        .unwrap()
+        .render(Time(0))
+        .unwrap();
+    assert_eq!(frame, shot.render(Time(0)).unwrap());
+    assert_eq!((frame.track.dx, frame.track.dy), (0., 0.));
+    assert_eq!(frame.rgba.len(), W * H * 4);
+    assert_eq!(frame.matte.len(), W * H);
+    fs::write(dir.join("chart.rgba"), &frame.rgba).unwrap();
+    fs::write(dir.join("background.rgba"), &background.rgba).unwrap();
+    fs::write(
+        dir.join("chart.matte"),
+        frame
+            .matte
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut nonlinear_misses = 0;
+    for i in 0..W * H {
+        let j = i * 4;
+        let a = f64::from(plate[j + 3]) * f64::from(mask[j + 3]) / (255. * 255.);
+        assert!((f64::from(frame.matte[i]) - a).abs() < 1e-6, "matte {i}");
+        assert_eq!(frame.rgba[j + 3], 255);
+        for c in j..j + 3 {
+            let p = plate[c];
+            let b = background.rgba[c];
+            let expected = encode(linear(p) * a + linear(b) * (1. - a));
+            let wrong = (f64::from(p) * a + f64::from(b) * (1. - a)).round() as u8;
+            nonlinear_misses += usize::from(wrong.abs_diff(expected) > 2);
+            let tolerance = u8::from(a > 0. && a < 1.);
+            assert!(frame.rgba[c].abs_diff(expected) <= tolerance, "channel {c}");
+        }
+    }
+    assert!(
+        nonlinear_misses > 1000,
+        "chart should distinguish display-space blending"
+    );
+}
