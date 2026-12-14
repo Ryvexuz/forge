@@ -982,7 +982,7 @@ pub struct StudioBvhAccel {
 
 impl StudioBvhAccel {
     pub fn from_rt_scene(rt_scene: &RtScene) -> Result<Self, EmbreeError> {
-        let world_tris = materialize_world_triangles_readonly(rt_scene);
+        let world_tris = materialize_world_triangles_readonly(rt_scene)?;
         if world_tris.is_empty() {
             return Err(EmbreeError::InvalidInput(
                 "scene contains zero triangles".into(),
@@ -1191,28 +1191,39 @@ fn xform_normal_inv_t(gpu_inst: &gpu::compute_rt::GpuRtInstance, n: [f32; 3]) ->
     }
 }
 
-fn materialize_world_triangles_readonly(rt_scene: &RtScene) -> Vec<GpuRtTriangle> {
-    if rt_scene.instances.is_empty() || !rt_scene.triangles.is_empty() {
-        return rt_scene.triangles.clone();
-    }
-    let total: usize = rt_scene
-        .instances
-        .iter()
-        .filter_map(|i| rt_scene.prototypes.get(i.prototype_id as usize))
-        .map(|p| p.tri_count as usize)
-        .sum();
-    let mut out = Vec::with_capacity(total);
+fn materialize_world_triangles_readonly(rt_scene: &RtScene) -> Result<Vec<GpuRtTriangle>, EmbreeError> {
+    // Validate the whole instance list before trusting a cached mesh or reserving
+    // expanded storage. Falling back from Embree must not drop broken instances.
+    let prototype = |inst: &RtInstance| {
+        let proto = rt_scene
+            .prototypes
+            .get(inst.prototype_id as usize)
+            .ok_or_else(|| EmbreeError::InvalidInput("instance prototype_id out of bounds".into()))?;
+        let start = proto.tri_offset as usize;
+        let tris = rt_scene
+            .proto_triangles
+            .get(start..)
+            .and_then(|tail| tail.get(..proto.tri_count as usize))
+            .ok_or_else(|| EmbreeError::InvalidInput("prototype triangle range out of bounds".into()))?;
+        Ok::<_, EmbreeError>((proto, tris))
+    };
+    let mut total = 0_u32;
     for inst in &rt_scene.instances {
-        let Some(proto) = rt_scene.prototypes.get(inst.prototype_id as usize) else {
-            continue;
-        };
+        let (proto, _) = prototype(inst)?;
+        total = total.checked_add(proto.tri_count).ok_or_else(|| {
+            EmbreeError::InvalidInput("expanded triangle count exceeds 32-bit indices".into())
+        })?;
+    }
+    if rt_scene.instances.is_empty() || !rt_scene.triangles.is_empty() {
+        return Ok(rt_scene.triangles.clone());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(total as usize)
+        .map_err(|_| EmbreeError::InvalidInput("cannot allocate expanded triangle storage".into()))?;
+    for inst in &rt_scene.instances {
+        let (proto, tris) = prototype(inst)?;
         let gpu_inst = inst.to_gpu(proto.tri_offset);
         let det_sign = gpu_inst.inv_t_row0[3];
-        let start = proto.tri_offset as usize;
-        let end = start + (proto.tri_count as usize);
-        let Some(tris) = rt_scene.proto_triangles.get(start..end) else {
-            continue;
-        };
         for tri in tris {
             let mut wt = *tri;
             let p0 = xform_point_3x4(&inst.transform, tri.p0);
@@ -1252,7 +1263,7 @@ fn materialize_world_triangles_readonly(rt_scene: &RtScene) -> Vec<GpuRtTriangle
             out.push(wt);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Resolves the hit triangle (with world-space edges/normals/tangents) and material ID from a [`CpuRtHit`].

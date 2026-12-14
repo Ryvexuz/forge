@@ -254,3 +254,60 @@ fn embree_validation_nan_rays_instancing_and_bvh_parity() {
     let (btri, _) = resolve_hit_triangle(&rt_scene, &bvh_accel, bh);
     assert_eq!(etri.material_id, btri.material_id);
 }
+
+#[test]
+fn fallback_rejects_partial_instance_expansion_before_allocation() {
+    let missing = std::env::temp_dir().join("no-embree-for-instance-check");
+    for defect in ["unknown", "range", "huge"] {
+        let mut scene = instanced_rt_scene();
+        scene.prototypes.push(RtMeshPrototype {
+            tri_offset: if defect == "huge" { u32::MAX } else { 1 },
+            tri_count: 1,
+        });
+        let mut broken = scene.instances[0];
+        broken.prototype_id = if defect == "unknown" { 2 } else { 1 };
+        scene.instances.push(broken);
+        for backend in [CpuRtBackend::BuiltinBvh, CpuRtBackend::Auto] {
+            let result = build_cpu_rt_accel_with_dir(&scene, backend, Some(&missing));
+            assert!(
+                matches!(result, Err(EmbreeError::InvalidInput(_))),
+                "{backend:?} accepted malformed {defect} scene"
+            );
+        }
+    }
+}
+
+#[test]
+fn forced_fallback_preserves_instanced_grid_hits_and_materials() {
+    const SIDE: usize = 128;
+    let mut scene = instanced_rt_scene();
+    scene.materials.push(GpuRtMaterial::default());
+    let mut inst = scene.instances[0];
+    scene.instances.clear();
+    for i in 0..SIDE * SIDE {
+        inst.transform[3] = (i % SIDE) as f32;
+        inst.transform[7] = (i / SIDE) as f32;
+        inst.transform[11] = -((i % 7) as f32);
+        inst.material_id = (i % 2) as u32;
+        scene.instances.push(inst);
+    }
+    let missing = std::env::temp_dir().join("no-embree-for-grid-check");
+    let begin = std::time::Instant::now();
+    let accel = build_cpu_rt_accel_with_dir(&scene, CpuRtBackend::Auto, Some(&missing)).unwrap();
+    let elapsed = begin.elapsed();
+    assert_eq!(accel.backend(), CpuRtBackend::BuiltinBvh);
+    assert_eq!(accel.triangle_count(), SIDE * SIDE);
+    let dir = [0.0, 0.0, -1.0];
+    for i in 0..SIDE * SIDE {
+        let origin = [(i % SIDE) as f32, (i / SIDE) as f32, 1.0];
+        let distance = 1.0 + (i % 7) as f32;
+        let hit = accel.intersect_closest(origin, dir, 0.001, 10.0).expect("grid cell");
+        assert!((hit.t - distance).abs() < 1e-5);
+        assert_eq!(hit.tri_idx, i as u32);
+        let (tri, _) = resolve_hit_triangle(&scene, accel.as_ref(), hit);
+        assert_eq!(tri.material_id, (i % 2) as u32);
+        assert!(!accel.occluded(origin, dir, 0.001, distance - 0.01));
+    }
+    assert!(!accel.occluded([-1.0, 0.0, 1.0], dir, 0.001, 10.0));
+    println!("backend={} triangles={} grid_build={elapsed:?}", accel.backend_label(), accel.triangle_count());
+}
