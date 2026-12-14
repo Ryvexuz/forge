@@ -466,6 +466,7 @@ pub struct PlaytestOverlay<'a> {
 }
 
 pub struct ViewportRenderState<'a> {
+    pub study: Option<&'a crate::study_panel::StudyPanel>,
     pub game_preview: Option<&'a crate::game_preview::GamePreview>,
     pub active_studio: StudioId,
     pub active_mode: StudioMode,
@@ -539,7 +540,11 @@ pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderSta
     render_bottom_legend(fb, state, accent);
     let ui_chrome_elapsed = ui_t0.elapsed();
 
-    let vp_3d_elapsed = if let Some(preview) = state.game_preview {
+    let vp_3d_elapsed = if let Some(study) = state.study {
+        let start = Instant::now();
+        study.present(fb);
+        start.elapsed()
+    } else if let Some(preview) = state.game_preview {
         let start = Instant::now();
         preview.present(fb, state.paused);
         start.elapsed()
@@ -591,13 +596,18 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
     fb.fill_rounded_rect(px + 10, py + 8, pw - 20, 44, 6, rgb(30, 36, 50));
     fb.fill_rect(px + 10, py + 8, 4, 44, accent);
     fb.draw_text(px + 22, py + 14, 2, state.preset.title, rgb(245, 248, 255));
-    let sub = if state.showing_motor() {
+    let sub = if state.study.is_some() {
+        "CAD / RAIL STUDY".into()
+    } else if state.showing_motor() {
         "Node 3.22 | Sampled motor".into()
     } else {
         format!("Node {} | Mode {:?}", state.preset.roadmap_node, state.active_mode)
     };
     fb.draw_text(px + 22, py + 36, 1, &sub, rgb(164, 178, 204));
 
+    if let Some(study) = state.study {
+        return study.inspector(fb, state.mode_status, accent);
+    }
     // Panels or Interactive Mode UI
     let mut cy = py + 60;
     if has_interactive_panel(state.active_studio) {
@@ -959,7 +969,9 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         lx + 14,
         ly + 14,
         1,
-        if state.game_preview.is_some() {
+        if state.study.is_some() {
+            "[1-9] Studio    [Space] Play / pause    [R] Step    [Ctrl+S/O] Quick save / open    [Esc] Exit"
+        } else if state.game_preview.is_some() {
             "[1-9] Studio    [Space] Pause or resume    [Ctrl+Z/Y] Undo or redo    [P] Playtest scene    [Esc] Exit"
         } else if state.showing_motor() {
             "[1-9] Studio   [R] Run from rest   [Wire] Change scope input   [FEM] Return to beam   [Esc] Exit"

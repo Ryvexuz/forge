@@ -30,6 +30,7 @@ impl UiRect {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModeUiAction {
     ModelCommand(&'static str),
+    StudyCommand(&'static str),
     // CAD
     CadCycleSolid,
     CadAdjustFillet(f32),
@@ -159,7 +160,8 @@ pub const CAD_EXPORT_STEP_BTN: UiRect = UiRect::new(32, 202, 88, 26);
 pub const CAD_EXPORT_STL_BTN: UiRect = UiRect::new(126, 202, 88, 26);
 pub const CAD_EXPORT_GCODE_BTN: UiRect = UiRect::new(220, 202, 90, 26);
 pub const CAD_IMPORT_VIS_BTN: UiRect = UiRect::new(32, 234, 278, 26);
-pub const CAD_RETURN_TERRAIN_BTN: UiRect = UiRect::new(32, 266, 278, 24);
+pub const CAD_RETURN_TERRAIN_BTN: UiRect = UiRect::new(32, 266, 192, 24);
+pub const CAD_STUDY_BTN: UiRect = UiRect::new(232, 266, 78, 24);
 
 // Geo rects
 pub const GEO_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
@@ -294,6 +296,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::CadExportGcode)
             } else if CAD_IMPORT_VIS_BTN.contains(x, y) {
                 Some(ModeUiAction::CadImportVisBuffer)
+            } else if CAD_STUDY_BTN.contains(x, y) {
+                Some(ModeUiAction::StudyCommand("study_show"))
             } else if CAD_RETURN_TERRAIN_BTN.contains(x, y) {
                 Some(ModeUiAction::ReturnToTerrain)
             } else {
@@ -600,6 +604,7 @@ fn render_cad_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         accent,
         true,
     );
+    draw_button(fb, CAD_STUDY_BTN, "STUDY", accent, true);
     draw_button(
         fb,
         CAD_RETURN_TERRAIN_BTN,

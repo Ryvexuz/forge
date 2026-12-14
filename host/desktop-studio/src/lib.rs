@@ -17,6 +17,7 @@ pub mod model_agent;
 mod model_editor;
 pub mod modes_ui;
 pub mod motor_panel;
+pub mod study_panel;
 pub mod pen_input;
 pub mod sculpt;
 pub mod session;
@@ -183,6 +184,7 @@ pub struct DesktopStudioApp {
     sculpt_drag_active: bool,
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
+    study: study_panel::StudyPanel,
     game_preview: Option<Box<game_preview::GamePreview>>,
     pub pie_audio_trigger: Option<u8>,
     pub hero_anim_playing: bool,
@@ -357,6 +359,7 @@ impl DesktopStudioApp {
             sculpt_drag_active: false,
             drag_sculpt_undo_pushed: false,
             playtest: None,
+            study: Default::default(),
             game_preview: None,
             pie_audio_trigger: None,
             hero_anim_playing: false,
@@ -1496,6 +1499,18 @@ impl DesktopStudioApp {
                 continue;
             }
             let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens[0].starts_with("study_") || tokens == ["query", "study"] {
+                let reply = self.study_command(line)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                if tokens[0] == "query" {
+                    out.queries.push(("study".into(), reply));
+                }
+                out.executed_commands += 1;
+                continue;
+            }
+            if self.showing_study() && !matches!(tokens[0], "query" | "switch_mode") {
+                return Err(format!("script line {line_no}: use study_hide to return to CAD first"));
+            }
             if tokens[0].starts_with("model_") || tokens == ["query", "model"] {
                 let reply = self.model_command(line)
                     .map_err(|e| format!("script line {line_no}: {e}"))?;
@@ -1980,6 +1995,9 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if self.showing_study() && !matches!(action, ModeUiAction::StudyCommand(_)) {
+            return Err("Leave Study first".into());
+        }
         if self.proc_graph.authored && matches!(action, ModeUiAction::ImagePaintStart { .. }
             | ModeUiAction::ImagePaintDrag { .. } | ModeUiAction::ImageUndo | ModeUiAction::ImageRedo
             | ModeUiAction::ImageCommitAssetDb)
@@ -1987,6 +2005,9 @@ impl DesktopStudioApp {
             self.workspace.interactive.paint.check_source(&self.workspace.context.doc.db)?;
         }
         match action {
+            ModeUiAction::StudyCommand(command) => {
+                self.study_command(command)?;
+            }
             ModeUiAction::ModelCommand(command) => {
                 self.model_command(command)?;
             }
@@ -2563,7 +2584,7 @@ impl DesktopStudioApp {
                 self.mode_status = format!("Motor error: {message}");
                 Ok(())
             }
-            Err(message) if matches!(action, ModeUiAction::ModelCommand(_)) => {
+            Err(message) if matches!(action, ModeUiAction::ModelCommand(_) | ModeUiAction::StudyCommand(_)) => {
                 self.mode_status = message;
                 Ok(())
             }
@@ -2581,7 +2602,9 @@ impl DesktopStudioApp {
             self.click_debug_panel(x, y);
             return Ok(true);
         }
-        let action = if self.showing_motor() {
+        let action = if self.showing_study() {
+            study_panel::StudyPanel::hit(x, y).map(ModeUiAction::StudyCommand)
+        } else if self.showing_motor() {
             motor_panel::hit(x, y).map(ModeUiAction::Motor)
         } else {
             hit_test_mode_ui(self.active_studio, x, y, false)
@@ -3125,6 +3148,9 @@ impl DesktopStudioApp {
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
+        if self.showing_study() {
+            return Err("Return to CAD before running a preset".into());
+        }
         if self.showing_motor() {
             return Err("return to FEM before publishing a Sim preset".into());
         }
@@ -3274,6 +3300,30 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if self.showing_study() {
+            // Do not forward gestures, saves or hotkeys to the hidden terrain.
+            let command = match ev {
+                HostEvent::SelectStudio(_) | HostEvent::FunctionKey(_) | HostEvent::Click { .. }
+                | HostEvent::Close => None,
+                HostEvent::ViewportPointerDown { x, y, right_button: false, .. } => {
+                    self.click_mode_ui(x, y)?;
+                    return Ok(true);
+                }
+                HostEvent::SaveLevel => Some("study_save"),
+                HostEvent::LoadLevel => Some("study_open"),
+                HostEvent::TogglePause | HostEvent::TogglePlaytest => Some("study_play"),
+                HostEvent::RunPreset => Some("study_step 1"),
+                HostEvent::PackagePortableGame | HostEvent::ExportAndPlayLevel => {
+                    self.mode_status = "Use Quick Save for a study project".into();
+                    return Ok(true);
+                }
+                _ => return Ok(true),
+            };
+            if let Some(command) = command {
+                self.dispatch_ui_action(ModeUiAction::StudyCommand(command))?;
+                return Ok(true);
+            }
+        }
         match ev {
             HostEvent::Pen(_) | HostEvent::PointerCancel => unreachable!("routed by pen_input"),
             HostEvent::Close => return Ok(false),
@@ -3715,6 +3765,12 @@ impl DesktopStudioApp {
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
         self.poll_debug_panel();
+        if self.showing_study() {
+            self.verify_invariants()?;
+            self.study.render(true)?;
+            self.frame_index += 1;
+            return self.render_current_frame();
+        }
         match self.workspace.interactive.paint.sync_dcc_preview(&mut self.workspace.context.doc.db) {
             Err(error) => self.mode_status = format!("DCC preview stale: {error}"),
             Ok(_) if self.hero_mesh_active
@@ -3775,6 +3831,11 @@ impl DesktopStudioApp {
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
+        if self.showing_study() {
+            self.study.render(false)?;
+            self.compose_current_frame(&camera_view);
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
         self.last_cut = self.dag().select_cut(&camera_view, &self.cut_config);
 
         self.gpu_rgba_scratch.clear();
@@ -3888,6 +3949,7 @@ impl DesktopStudioApp {
             &self.mutable_grid.dag
         };
         let state = ViewportRenderState {
+            study: self.showing_study().then_some(&self.study),
             game_preview: self.game_preview.as_deref().filter(|_| game_visible),
             active_studio: self.active_studio,
             active_mode: self.workspace.active_mode,
@@ -4984,6 +5046,9 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        if self.showing_study() {
+            return Err("Study projects require study_save, game packaging is unsupported".into());
+        }
         if self.model_visible {
             return Err("editable models need model_save, game packaging is unsupported".into());
         }
