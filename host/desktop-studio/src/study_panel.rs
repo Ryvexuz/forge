@@ -38,10 +38,18 @@ const BUTTONS: &[(UiRect, &str, &str)] = &[
     (UiRect::new(102, 486, 64, 24), "STEP", "study_step 1"),
     (UiRect::new(172, 486, 66, 24), "WALK", "study_walk 15"),
     (UiRect::new(244, 486, 66, 24), "RESET", "study_reset"),
+    (UiRect::new(32, 518, 80, 24), "CAM", "study_cam"),
+    (
+        UiRect::new(120, 518, 96, 24),
+        "EXPORT SIM",
+        "study_cam_export",
+    ),
+    (UiRect::new(224, 518, 86, 24), "LEVEL", "study_cam_hide"),
 ];
 
 #[derive(Default)]
 pub struct StudyPanel {
+    cam: Option<crate::study_cam::Preview>,
     project: Option<EngineeringProject>,
     visible: bool,
     playing: bool,
@@ -205,6 +213,7 @@ impl StudyPanel {
             } else {
                 (sample_rail()?, "New rail sample".into())
             };
+            self.cam = None;
             self.project = Some(project);
             self.dirty = name == "study_new";
             self.playing = false;
@@ -219,6 +228,40 @@ impl StudyPanel {
             .project
             .as_mut()
             .ok_or("New Rail or Open a study first")?;
+        if name == "study_cam" {
+            // A rejected setup must not accidentally export a previous offset.
+            self.cam = None;
+            let offset = match words.as_slice() {
+                [_] => [12., 12.],
+                [_, x, y] => [number(x)?, number(y)?],
+                _ => return Err("Expected study_cam [X_MM Y_MM]".into()),
+            };
+            self.playing = false;
+            self.cam = Some(crate::study_cam::Preview::build(project, offset)?);
+            return Ok(format!("CAM simulation r{}", project.generation()));
+        }
+        if line == "study_cam_hide" {
+            self.cam = None;
+            return Ok("Playable level".into());
+        }
+        if name == "study_cam_export" || name == "study_cam_verify" {
+            let cam = self.cam.as_ref().ok_or("Run CAM for this study first")?;
+            let verify = name == "study_cam_verify";
+            let dir = if !arg.is_empty() {
+                PathBuf::from(arg)
+            } else if verify {
+                return Err("Expected study_cam_verify DIR".into());
+            } else {
+                let dir = resolve_scratch_file("");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos();
+                dir.join(format!("study-simulation-{id}"))
+            };
+            return cam.files(project, &dir, verify);
+        }
         if name == "study_save" {
             let file = path(arg, true)?;
             project.save_new(&file)?;
@@ -243,6 +286,7 @@ impl StudyPanel {
                 ));
             }
             ["study_play"] => {
+                self.cam = None;
                 self.playing = !self.playing;
                 return Ok(if self.playing {
                     "Running at one tick per frame"
@@ -271,12 +315,16 @@ impl StudyPanel {
                 self.dirty = true;
             }
         }
+        self.cam = None;
         self.pixels.clear();
         self.playing = false;
         Ok(format!("Study revision {}", project.generation()))
     }
 
     pub(crate) fn render(&mut self, advance: bool) -> Result<(), String> {
+        if self.cam.is_some() {
+            return Ok(());
+        }
         if let Some(p) = self.project.as_mut() {
             if advance && self.playing {
                 p.step(&InputState::default())?;
@@ -380,8 +428,7 @@ impl StudyPanel {
                 muted,
             );
         }
-        fb.draw_text(36, 524, 1, "Play  1 tick/frame     Walk  15 ticks", text);
-        fb.draw_text(36, 541, 1, "Saves reopen at the authored spawn", muted);
+
         fb.draw_text(36, 558, 1, "Quick slots in scratch / study-NNNN.bs", muted);
         let mut chars = status.chars();
         for i in 0..4 {
@@ -391,6 +438,9 @@ impl StudyPanel {
     }
 
     pub(crate) fn present(&self, fb: &mut StudioFramebuffer) {
+        if let Some(cam) = &self.cam {
+            return cam.present(fb);
+        }
         let (x, y, w, h) = VIEWPORT_RECT;
         let left = x + (w - W as i32) / 2;
         let top = y + (h - H as i32) / 2;

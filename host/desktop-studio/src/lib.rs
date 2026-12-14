@@ -18,6 +18,7 @@ mod model_editor;
 pub mod modes_ui;
 pub mod motor_panel;
 pub mod study_panel;
+mod study_cam;
 pub mod pen_input;
 pub mod sculpt;
 pub mod session;
@@ -1749,6 +1750,9 @@ impl DesktopStudioApp {
 
     /// Tessellates the active CAD parametric solid and uploads its `ClusterDag` into the GPU VisBuffer.
     pub fn load_parametric_cad_to_visbuffer(&mut self) -> Result<(), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
         let cad = &mut self.workspace.interactive.cad;
         let kind = match cad.solid_kind_idx % 3 {
             0 => ParametricSolidKind::FilletedBracket,
@@ -1823,6 +1827,9 @@ impl DesktopStudioApp {
     /// Exports the active CAD solid to STEP AP214 via real `brep-kernel`, converts physical bounds
     /// through `SpatialFrame::cad_brep()` -> `SpatialFrame::rigid_body()`, writes to scratch, and publishes to `LiveDocument`.
     pub fn export_cad_step_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
         self.workspace.switch_mode(StudioMode::Cad);
         let res = capability_pipeline::execute_real_cad_solid(
             &mut self.workspace.interactive.cad,
@@ -1844,6 +1851,9 @@ impl DesktopStudioApp {
 
     /// Exports the active CAD parametric solid to a binary `.stl` file inside scratch and `AssetDb`.
     pub fn export_cad_stl_to_scratch(&mut self) -> Result<(PathBuf, usize), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
         let cad = &mut self.workspace.interactive.cad;
         let kind = match cad.solid_kind_idx % 3 {
             0 => ParametricSolidKind::FilletedBracket,
@@ -1877,6 +1887,9 @@ impl DesktopStudioApp {
     /// Exports the active CAD parametric solid as backplot-verified 2.5D RS-274 CNC G-code
     /// via `domains/cad/cam` into scratch and `AssetDb`.
     pub fn export_cad_gcode_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
         let (uri, gcode, backplot) = capability_pipeline::execute_real_cad_gcode(
             &mut self.workspace.interactive.cad,
             &mut self.workspace.context.doc,
