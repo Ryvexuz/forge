@@ -3,11 +3,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn compile_cdylib(src: &Path, out_dll: &Path) {
+    compile_fixture(src, out_dll, &[]);
+}
+
+fn compile_fixture(src: &Path, out_dll: &Path, flags: &[&str]) {
     let status = Command::new("rustc")
         .arg("--edition")
         .arg("2021")
         .arg("--crate-type")
         .arg("cdylib")
+        .args(flags)
         .arg(src)
         .arg("-o")
         .arg(out_dll)
@@ -21,6 +26,22 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn missing_saved_bytes_do_not_reset_the_live_instance() {
+    let tmp = TempDir(std::env::temp_dir().join(format!("foundation_state_test_{}", std::process::id())));
+    std::fs::create_dir_all(&tmp.0).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/plugins");
+    let live = tmp.0.join("plugin_v1.dll");
+    compile_fixture(&fixtures.join("plugin_v1.rs"), &live, &["--cfg", "missing_state"]);
+    let mut host = HotPlugin::load(&live).unwrap();
+    assert_eq!(host.invoke(7), 17);
+    compile_cdylib(&fixtures.join("plugin_v2.rs"), &live);
+    let result = host.force_reload();
+    let after = host.invoke(2);
+    assert_eq!(result, Err(PluginError::MissingState { expected_bytes: 4 }));
+    assert_eq!(after, 19);
 }
 
 #[test]
@@ -79,4 +100,11 @@ fn plugin_allowlist_abi_mismatch_and_hot_reload() {
     );
     // Old v2 plugin still live: 45 + 1*10 = 55.
     assert_eq!(host.invoke(1), 55);
+
+    compile_fixture(&v1_src, &live_dll, &["--cfg", "reject_init"]);
+    assert_eq!(host.force_reload(), Err(PluginError::InitFailed));
+    assert_eq!(host.invoke(2), 75);
+    compile_cdylib(&v1_src, &live_dll);
+    host.force_reload().unwrap();
+    assert_eq!(host.invoke(2), 77);
 }

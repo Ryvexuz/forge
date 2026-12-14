@@ -15,6 +15,9 @@ struct State {
 }
 
 extern "C" fn init(state_ptr: *const u8, state_len: usize) -> *mut c_void {
+    if cfg!(reject_init) {
+        return core::ptr::null_mut();
+    }
     let acc = if !state_ptr.is_null() && state_len == 4 {
         let bytes = unsafe { core::slice::from_raw_parts(state_ptr, 4) };
         i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
@@ -33,6 +36,11 @@ extern "C" fn shutdown(ctx: *mut c_void) {
 }
 
 extern "C" fn save_state(ctx: *mut c_void, out_len: *mut usize) -> *mut u8 {
+    if cfg!(missing_state) {
+        // SAFETY: The host supplies writable storage for the returned length.
+        unsafe { *out_len = 4 };
+        return core::ptr::null_mut();
+    }
     let st = unsafe { &*(ctx as *const State) };
     let mut buf = st.acc.to_le_bytes().to_vec().into_boxed_slice();
     let ptr = buf.as_mut_ptr();

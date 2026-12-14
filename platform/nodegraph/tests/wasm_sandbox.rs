@@ -7,7 +7,8 @@ use nodegraph::wasm_sandbox::{
 };
 use wasm_encoder::{
     CodeSection, ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType,
-    Instruction, MemArg, MemorySection, MemoryType, Module, TypeSection, ValType,
+    EntityType, ImportSection, Instruction, MemArg, MemorySection, MemoryType, Module, TypeSection,
+    ValType,
 };
 
 fn build_linear_comb_wasm() -> Vec<u8> {
@@ -231,6 +232,36 @@ fn build_mem_grow_wasm() -> Vec<u8> {
     codes.function(&f);
     module.section(&codes);
     module.finish()
+}
+
+#[test]
+fn host_edit_import_is_unavailable_and_growth_respects_exact_byte_limit() {
+    let sandbox = WasmiSandbox::new();
+    let mut module = Module::new();
+    let mut types = TypeSection::new();
+    types.ty().function([], []);
+    module.section(&types);
+    let mut imports = ImportSection::new();
+    imports.import("studio", "edit", EntityType::Function(0));
+    module.section(&imports);
+    let mut exports = ExportSection::new();
+    exports.export("edit", ExportKind::Func, 0);
+    module.section(&exports);
+    let err = sandbox.call_raw(&module.finish(), "edit", &[], WasmLimits::default()).unwrap_err();
+    assert!(
+        matches!(&err, WasmSandboxError::Trap(msg) if msg.contains("studio") && msg.contains("edit")),
+        "expected unresolved host import, got {err:?}"
+    );
+
+    // The module starts at one page and asks for another 64.
+    let grow = build_mem_grow_wasm();
+    let mut limits = WasmLimits { max_memory_bytes: 65 * 65536, ..WasmLimits::default() };
+    assert_eq!(sandbox.call_raw(&grow, "grow", &[], limits).unwrap(), [WasmVal::I32(1)]);
+    limits.max_memory_bytes -= 1;
+    assert!(matches!(
+        sandbox.call_raw(&grow, "grow", &[], limits),
+        Err(WasmSandboxError::MemoryLimitExceeded(_))
+    ));
 }
 
 #[test]

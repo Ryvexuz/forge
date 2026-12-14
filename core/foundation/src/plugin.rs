@@ -29,6 +29,7 @@ pub enum PluginError {
     LoadFailed(String),
     MissingSymbol(&'static str),
     AbiMismatch { expected: u32, found: u32 },
+    MissingState { expected_bytes: usize },
     InitFailed,
 }
 
@@ -42,6 +43,9 @@ impl fmt::Display for PluginError {
             Self::MissingSymbol(sym) => write!(f, "missing required symbol '{sym}'"),
             Self::AbiMismatch { expected, found } => {
                 write!(f, "plugin ABI mismatch: expected v{expected}, found v{found}")
+            }
+            Self::MissingState { expected_bytes } => {
+                write!(f, "plugin returned null for {expected_bytes} bytes of saved state")
             }
             Self::InitFailed => write!(f, "plugin init returned null"),
         }
@@ -87,7 +91,7 @@ mod platform {
     pub struct LoadedLib {
         lib: Option<DynLib>,
         shadow_path: PathBuf,
-        vtable: &'static PluginVTable,
+        vtable: *const PluginVTable,
     }
 
     impl LoadedLib {
@@ -112,8 +116,8 @@ mod platform {
                 PluginError::LoadFailed(e.to_string())
             })?;
 
-            // SAFETY: `broadsword_plugin_vtable` returns a pointer to a static `PluginVTable`
-            // residing in the loaded plugin DLL for as long as `lib` remains loaded.
+            // SAFETY: The trusted fixture exports this C signature. The returned
+            // table is valid only while the DLL is loaded.
             let get_vtable: extern "C" fn() -> *const PluginVTable =
                 match unsafe { lib.symbol(c"broadsword_plugin_vtable") } {
                     Ok(f) => f,
@@ -134,10 +138,10 @@ mod platform {
                 let _ = std::fs::remove_file(&shadow_path);
                 return Err(PluginError::MissingSymbol("broadsword_plugin_vtable (null)"));
             }
-            // SAFETY: `vt_ptr` is non-null and points into the mapped plugin image owned by `lib`.
-            let vtable: &'static PluginVTable = unsafe { &*vt_ptr };
-            if vtable.abi_version != PLUGIN_ABI_VERSION {
-                let found = vtable.abi_version;
+            // SAFETY: All versions start with a readable u32 version field.
+            // An incompatible table need not have the rest of the v1 layout.
+            let found = unsafe { vt_ptr.cast::<u32>().read_unaligned() };
+            if found != PLUGIN_ABI_VERSION {
                 drop(lib);
                 let _ = std::fs::remove_file(&shadow_path);
                 return Err(PluginError::AbiMismatch {
@@ -149,12 +153,14 @@ mod platform {
             Ok(Self {
                 lib: Some(lib),
                 shadow_path,
-                vtable,
+                vtable: vt_ptr,
             })
         }
 
-        pub fn vtable(&self) -> &'static PluginVTable {
-            self.vtable
+        pub fn vtable(&self) -> &PluginVTable {
+            // SAFETY: The accepted ABI supplies a complete immutable v1 table.
+            // This borrow of its owner keeps the DLL loaded for the entire call.
+            unsafe { &*self.vtable }
         }
     }
 
@@ -236,6 +242,9 @@ impl HotPlugin {
         // Export state from old plugin before initializing new one.
         let mut state_len = 0usize;
         let state_ptr = (self.lib.vtable().save_state)(self.ctx, &mut state_len);
+        if state_ptr.is_null() && state_len != 0 {
+            return Err(PluginError::MissingState { expected_bytes: state_len });
+        }
         let state_bytes = if !state_ptr.is_null() && state_len > 0 {
             // SAFETY: Plugin `save_state` returned non-null `state_ptr` valid for `state_len` bytes until `free_buf` is called below.
             let slice = unsafe { core::slice::from_raw_parts(state_ptr, state_len) };
