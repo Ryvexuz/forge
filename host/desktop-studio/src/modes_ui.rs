@@ -120,6 +120,7 @@ pub enum ModeUiAction {
     EdaClearTraces,
     EdaExportGerber,
     // Sim
+    Notebook(crate::sim_notebook::Action),
     Motor(crate::motor_panel::MotorAction),
     SimCyclePreset,
     SimToggleFootprint,
@@ -496,7 +497,9 @@ pub fn hit_test_mode_ui(
             }
         }
         StudioId::SimAnalysis if !is_drag => {
-            if crate::motor_panel::TOGGLE.contains(x, y) {
+            if crate::sim_notebook::REOPEN.contains(x, y) {
+                Some(ModeUiAction::Notebook(crate::sim_notebook::Action::Reopen))
+            } else if crate::motor_panel::TOGGLE.contains(x, y) {
                 Some(ModeUiAction::Motor(crate::motor_panel::MotorAction::Toggle))
             } else if SIM_PRESET_BTN.contains(x, y) {
                 Some(ModeUiAction::SimCyclePreset)
@@ -1386,6 +1389,7 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
     );
     draw_button(fb, SIM_PRESET_BTN, "CYCLE", accent, true);
     draw_button(fb, crate::motor_panel::TOGGLE, "MOTOR", accent, false);
+    draw_button(fb, crate::sim_notebook::REOPEN, "NOTEBOOK", accent, false);
 
     fb.draw_text(
         32,
@@ -1405,7 +1409,7 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         202,
         1,
-        &format!("MODULUS: {:.0} GPa", sim.stiffness_gpa),
+        &format!("E: {:.0} GPa", sim.stiffness_gpa),
         rgb(208, 220, 240),
     );
     draw_button(fb, SIM_STIFF_DEC_BTN, "-", accent, false);

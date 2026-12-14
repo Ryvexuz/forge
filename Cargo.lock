@@ -542,6 +542,7 @@ dependencies = [
  "gis-core",
  "gpu",
  "live-link",
+ "matrix-lang",
  "mediaio",
  "mesh-kernel",
  "motion-graphics",

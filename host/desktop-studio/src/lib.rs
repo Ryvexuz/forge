@@ -22,6 +22,7 @@ pub mod model_agent;
 mod model_editor;
 pub mod modes_ui;
 pub mod motor_panel;
+pub mod sim_notebook;
 pub mod study_panel;
 mod study_cam;
 pub mod pen_input;
@@ -195,6 +196,8 @@ pub struct DesktopStudioApp {
     last_mix: Option<PathBuf>,
     cut_editor: Option<media_cut::CutEditor>,
     last_cut_dir: Option<PathBuf>,
+    notebook: Option<sim_notebook::Editor>,
+    last_notebook: Option<PathBuf>,
     study: study_panel::StudyPanel,
     game_preview: Option<Box<game_preview::GamePreview>>,
     pub pie_audio_trigger: Option<u8>,
@@ -375,6 +378,8 @@ impl DesktopStudioApp {
             last_mix: None,
             cut_editor: None,
             last_cut_dir: None,
+            notebook: None,
+            last_notebook: None,
             study: Default::default(),
             game_preview: None,
             pie_audio_trigger: None,
@@ -2037,6 +2042,9 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if self.showing_notebook() && !matches!(action, ModeUiAction::Notebook(_)) {
+            return Err("Return to FEM or switch Studio first".into());
+        }
         if self.showing_cut() {
             return self.cut_action(action);
         }
@@ -2598,6 +2606,7 @@ impl DesktopStudioApp {
             ModeUiAction::EdaExportGerber => {
                 self.eda_command("eda_export")?;
             }
+            ModeUiAction::Notebook(command) => self.notebook_action(command)?,
             ModeUiAction::Motor(command) => {
                 if self.active_studio != StudioId::SimAnalysis || self.playtest.is_some() {
                     return Err("switch to Sim to edit a motor diagram".into());
@@ -2661,6 +2670,10 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if matches!(action, ModeUiAction::Notebook(_)) => {
+                self.mode_status = format!("Notebook error: {message}");
+                Ok(())
+            }
             Err(message) if self.showing_cut() || action == ModeUiAction::MediaOpenCut => {
                 self.mode_status = format!("Cut error: {message}");
                 Ok(())
@@ -2699,7 +2712,9 @@ impl DesktopStudioApp {
             self.click_debug_panel(x, y);
             return Ok(true);
         }
-        let action = if self.showing_cut() {
+        let action = if self.showing_notebook() {
+            sim_notebook::hit(x, y).map(ModeUiAction::Notebook)
+        } else if self.showing_cut() {
             media_cut::hit(x, y)
         } else if self.showing_mix() {
             audio_mix::AudioMix::hit(x, y)
@@ -3249,6 +3264,9 @@ impl DesktopStudioApp {
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
+        if self.showing_notebook() {
+            return Err("Return to FEM before publishing a Sim preset".into());
+        }
         if self.showing_cut() {
             return Err("Return to the timeline before running a preset".into());
         }
@@ -3396,8 +3414,8 @@ impl DesktopStudioApp {
     }
 
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
-        if self.showing_cut() && y >= 52 {
-            return None; // The cut panel covers the bottom view shortcuts.
+        if (self.showing_cut() || self.showing_notebook()) && y >= 52 {
+            return None; // These panels cover the bottom view shortcuts.
         }
         if let Some(&(mode, ..)) = shell_context::VIEWS.iter().find(|(_, _, _, rect)| rect.contains(x, y)) {
             self.select_view(mode);
@@ -3410,6 +3428,9 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if self.showing_notebook() && self.notebook_event(ev)? {
+            return Ok(true);
+        }
         if self.showing_cut() || self.showing_mix() {
             match ev {
                 HostEvent::SelectStudio(_) | HostEvent::FunctionKey(_) | HostEvent::Click { .. }
@@ -3991,6 +4012,13 @@ impl DesktopStudioApp {
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
+        if self.showing_notebook() {
+            self.compose_current_frame(&camera_view);
+            if let Some(editor) = &self.notebook {
+                editor.present(&mut self.framebuffer, &self.mode_status);
+            }
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
         if self.showing_cut() {
             self.compose_current_frame(&camera_view);
             if let Some(cut) = &self.cut_editor {
@@ -4793,8 +4821,14 @@ pub fn run_offline_cut(dir: &Path) -> Result<(), String> {
     run_window(None, None, None, None, None, false, None, Some(Offline::Cut(dir)))
 }
 
+/// Execute the explicit local Matrix Lang document before opening the Sim panel.
+pub fn run_notebook(path: &Path) -> Result<(), String> {
+    run_window(None, None, None, None, None, false, None, Some(Offline::Notebook(path)))
+}
+
 #[derive(Clone, Copy)]
 enum Offline<'a> {
+    Notebook(&'a Path),
     Mix(&'a Path),
     Cut(&'a Path),
 }
@@ -4812,6 +4846,10 @@ fn run_window(
     let mut app = if let Some(file) = offline {
         let mut app = DesktopStudioApp::new_cpu_preview();
         match file {
+            Offline::Notebook(path) => {
+                app.select_studio(StudioId::SimAnalysis);
+                app.open_notebook(path)?;
+            }
             Offline::Mix(path) => {
                 app.select_studio(StudioId::Audio);
                 app.open_mix(path)?;
@@ -4860,7 +4898,7 @@ fn run_window(
     let mut last_audio_step: Option<usize> = None;
 
     while window.is_open() {
-        window.set_text_capture(app.is_dev_text_editing());
+        window.set_text_capture(app.is_dev_text_editing() || app.showing_notebook());
         let mut painted = Vec::new();
         for ev in window.pump() {
             let (keep_running, dab) = app.handle_timed_event(ev, window.clock())?;
@@ -4874,7 +4912,7 @@ fn run_window(
                 return Ok(());
             }
         }
-        window.set_text_capture(app.is_dev_text_editing());
+        window.set_text_capture(app.is_dev_text_editing() || app.showing_notebook());
         let _ = app.step_and_render()?;
         if let Some(kind) = app.pie_audio_trigger.take()
             && let Some(ref mut ao) = audio_out
