@@ -1431,7 +1431,12 @@ pub struct GpuRtInstance {
 #[derive(Debug, Clone)]
 pub struct RtScene {
     pub materials: Vec<GpuRtMaterial>,
+    /// Direct geometry until expansion. After expansion this holds the complete
+    /// world mesh, possibly reordered by the BVH. Use the add_* methods to edit.
     pub triangles: Vec<GpuRtTriangle>,
+    // Keep the direct input only while the world mesh is materialized. A pure
+    // instance scene uses an empty boxed slice, which allocates no heap storage.
+    direct_before_expansion: Option<Box<[GpuRtTriangle]>>,
     pub prototypes: Vec<RtMeshPrototype>,
     pub proto_triangles: Vec<GpuRtTriangle>,
     pub instances: Vec<RtInstance>,
@@ -1454,6 +1459,7 @@ impl RtScene {
         Self {
             materials: Vec::new(),
             triangles: Vec::new(),
+            direct_before_expansion: None,
             prototypes: Vec::new(),
             proto_triangles: Vec::new(),
             instances: Vec::new(),
@@ -1482,26 +1488,49 @@ impl RtScene {
     /// Adds an instance referencing a previously registered prototype mesh.
     pub fn add_instance(&mut self, inst: RtInstance) -> u32 {
         let id = self.instances.len() as u32;
+        self.discard_expansion();
         self.instances.push(inst);
-        self.triangles.clear();
         self.bvh_dirty = true;
         self.lights_dirty = true;
         id
     }
 
-    /// Total logical world-space triangles (accounting for instanced prototypes).
+    fn discard_expansion(&mut self) {
+        if let Some(direct) = self.direct_before_expansion.take() {
+            self.triangles = direct.into_vec();
+            self.bvh_dirty = true;
+        }
+    }
+
+    /// Author-supplied world triangles, excluding any expanded instance copies.
+    #[must_use]
+    pub fn direct_triangles(&self) -> &[GpuRtTriangle] {
+        self.direct_before_expansion.as_deref().unwrap_or(&self.triangles)
+    }
+
+    /// Count each direct triangle and each instance exactly once, including after BVH sorting.
     #[must_use]
     pub fn logical_triangle_count(&self) -> usize {
-        if self.instances.is_empty() {
-            self.triangles.len()
-        } else {
-            self.instances
-                .iter()
-                .filter_map(|inst| self.prototypes.get(inst.prototype_id as usize))
-                .map(|p| p.tri_count as usize)
-                .sum::<usize>()
-                + self.triangles.len()
+        self.instances.iter()
+            .filter_map(|inst| self.prototypes.get(inst.prototype_id as usize))
+            .fold(self.direct_triangles().len(), |n, p| n.saturating_add(p.tri_count as usize))
+    }
+
+    /// Validate references and index capacity before allocating or using a cached mesh.
+    pub fn checked_triangle_count(&self) -> Result<u32, GpuError> {
+        let overflow = || GpuError::InvalidInput("expanded triangle count exceeds 32-bit indices".into());
+        let mut count = u32::try_from(self.direct_triangles().len()).map_err(|_| overflow())?;
+        for inst in &self.instances {
+            let proto = self.prototypes.get(inst.prototype_id as usize)
+                .ok_or_else(|| GpuError::InvalidInput("instance prototype_id out of bounds".into()))?;
+            if self.proto_triangles.get(proto.tri_offset as usize..)
+                .and_then(|tail| tail.get(..proto.tri_count as usize)).is_none()
+            {
+                return Err(GpuError::InvalidInput("prototype triangle range out of bounds".into()));
+            }
+            count = count.checked_add(proto.tri_count).ok_or_else(overflow)?;
         }
+        Ok(count)
     }
 
     pub fn add_material(&mut self, mat: GpuRtMaterial) -> u32 {
@@ -1616,6 +1645,7 @@ impl RtScene {
         flags: u32,
         material_id: u32,
     ) -> u32 {
+        self.discard_expansion();
         let idx = self.triangles.len() as u32;
         self.triangles.push(GpuRtTriangle {
             p0,
@@ -1757,12 +1787,18 @@ impl RtScene {
         if !self.lights_dirty {
             return Ok(());
         }
+        // Recompute light IDs on authored geometry only, then refresh any
+        // world copy. A BVH build may have permuted that copy arbitrarily.
+        let expanded = self.direct_before_expansion.is_some();
+        self.discard_expansion();
         self.lights.clear();
         if !self.instances.is_empty() {
             for proto in &self.prototypes {
                 let start = proto.tri_offset as usize;
-                let end = start + (proto.tri_count as usize);
-                for tri in &mut self.proto_triangles[start..end] {
+                let tris = self.proto_triangles.get_mut(start..)
+                    .and_then(|tail| tail.get_mut(..proto.tri_count as usize))
+                    .ok_or_else(|| GpuError::InvalidInput("prototype triangle range out of bounds".into()))?;
+                for tri in tris {
                     tri.light_id = INVALID_ID;
                 }
             }
@@ -1841,28 +1877,29 @@ impl RtScene {
             }
         }
         self.lights_dirty = false;
+        if expanded {
+            self.materialize_world_triangles()?;
+        }
         Ok(())
     }
 
     /// Expands instanced prototypes into flat world-space `self.triangles` for `ComputeBvh`/`Cpu`.
+    /// Pure instance caches are reused in constant time. Edit geometry with the
+    /// builder methods. Direct vector mutations do not invalidate a cached mesh.
     pub fn materialize_world_triangles(&mut self) -> Result<(), GpuError> {
-        if self.instances.is_empty() || !self.triangles.is_empty() {
+        if self.instances.is_empty() || self.direct_before_expansion.as_ref().is_some_and(|v| v.is_empty()) {
             return Ok(());
         }
-        let total: usize = self
-            .instances
-            .iter()
-            .filter_map(|i| self.prototypes.get(i.prototype_id as usize))
-            .map(|p| p.tri_count as usize)
-            .sum();
-        self.triangles.reserve(total);
+        let total = self.checked_triangle_count()?;
+        if self.direct_before_expansion.is_some() {
+            return Ok(());
+        }
+        let mut world = Vec::new();
+        world.try_reserve_exact(total as usize)
+            .map_err(|_| GpuError::InvalidInput("cannot allocate expanded triangle storage".into()))?;
+        world.extend_from_slice(&self.triangles);
         for inst in &self.instances {
-            let Some(&proto) = self.prototypes.get(inst.prototype_id as usize) else {
-                return Err(GpuError::InvalidInput(format!(
-                    "instance references out-of-bounds prototype_id {}",
-                    inst.prototype_id
-                )));
-            };
+            let proto = self.prototypes[inst.prototype_id as usize];
             let gpu_inst = inst.to_gpu(proto.tri_offset);
             let n_m0 = [gpu_inst.inv_t_row0[0], gpu_inst.inv_t_row0[1], gpu_inst.inv_t_row0[2]];
             let n_m1 = [gpu_inst.inv_t_row1[0], gpu_inst.inv_t_row1[1], gpu_inst.inv_t_row1[2]];
@@ -1899,14 +1936,18 @@ impl RtScene {
                 if inst.material_id != INVALID_ID {
                     t.material_id = inst.material_id;
                 }
-                self.triangles.push(t);
+                world.push(t);
             }
         }
+        self.direct_before_expansion = Some(std::mem::replace(&mut self.triangles, world).into_boxed_slice());
         Ok(())
     }
 
     /// Builds a flat depth-first binned-SAH BVH2 and preserves canonical area-light ordering.
     pub fn build_bvh(&mut self) -> Result<(), GpuError> {
+        if self.direct_before_expansion.is_some() {
+            self.checked_triangle_count()?;
+        }
         self.ensure_lights_ready()?;
         let had_lights = !self.lights.is_empty();
         self.materialize_world_triangles()?;

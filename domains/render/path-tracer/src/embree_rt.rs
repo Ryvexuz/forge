@@ -836,7 +836,8 @@ impl Embree4Accel {
             None => EmbreeApi::load_default()?,
         };
         let device = EmbreeDevice::new(api)?;
-        let triangle_count = rt_scene.logical_triangle_count();
+        let triangle_count = rt_scene.checked_triangle_count()
+            .map_err(|e| EmbreeError::InvalidInput(e.to_string()))? as usize;
         if triangle_count == 0 {
             return Err(EmbreeError::InvalidInput(
                 "scene contains zero triangles".into(),
@@ -871,8 +872,8 @@ impl Embree4Accel {
                     .ok_or_else(|| EmbreeError::InvalidInput("instance prototype_id out of bounds".into()))?;
                 top.add_instance(proto, &inst.transform, Some(inst_idx as u32))?;
             }
-            if !rt_scene.triangles.is_empty() {
-                let (verts, idxs) = pack_gpu_triangles(&rt_scene.triangles);
+            if !rt_scene.direct_triangles().is_empty() {
+                let (verts, idxs) = pack_gpu_triangles(rt_scene.direct_triangles());
                 let gid = top.add_triangle_mesh(&verts, &idxs)?;
                 let _ = gid;
             }
@@ -1192,36 +1193,19 @@ fn xform_normal_inv_t(gpu_inst: &gpu::compute_rt::GpuRtInstance, n: [f32; 3]) ->
 }
 
 fn materialize_world_triangles_readonly(rt_scene: &RtScene) -> Result<Vec<GpuRtTriangle>, EmbreeError> {
-    // Validate the whole instance list before trusting a cached mesh or reserving
-    // expanded storage. Falling back from Embree must not drop broken instances.
-    let prototype = |inst: &RtInstance| {
-        let proto = rt_scene
-            .prototypes
-            .get(inst.prototype_id as usize)
-            .ok_or_else(|| EmbreeError::InvalidInput("instance prototype_id out of bounds".into()))?;
-        let start = proto.tri_offset as usize;
-        let tris = rt_scene
-            .proto_triangles
-            .get(start..)
-            .and_then(|tail| tail.get(..proto.tri_count as usize))
-            .ok_or_else(|| EmbreeError::InvalidInput("prototype triangle range out of bounds".into()))?;
-        Ok::<_, EmbreeError>((proto, tris))
-    };
-    let mut total = 0_u32;
-    for inst in &rt_scene.instances {
-        let (proto, _) = prototype(inst)?;
-        total = total.checked_add(proto.tri_count).ok_or_else(|| {
-            EmbreeError::InvalidInput("expanded triangle count exceeds 32-bit indices".into())
-        })?;
-    }
-    if rt_scene.instances.is_empty() || !rt_scene.triangles.is_empty() {
+    let total = rt_scene.checked_triangle_count()
+        .map_err(|e| EmbreeError::InvalidInput(e.to_string()))? as usize;
+    if rt_scene.triangles.len() == total {
         return Ok(rt_scene.triangles.clone());
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(total as usize)
+    out.try_reserve_exact(total)
         .map_err(|_| EmbreeError::InvalidInput("cannot allocate expanded triangle storage".into()))?;
+    out.extend_from_slice(rt_scene.direct_triangles());
     for inst in &rt_scene.instances {
-        let (proto, tris) = prototype(inst)?;
+        let proto = &rt_scene.prototypes[inst.prototype_id as usize];
+        let start = proto.tri_offset as usize;
+        let tris = &rt_scene.proto_triangles[start..start + proto.tri_count as usize];
         let gpu_inst = inst.to_gpu(proto.tri_offset);
         let det_sign = gpu_inst.inv_t_row0[3];
         for tri in tris {
@@ -1278,7 +1262,7 @@ pub fn resolve_hit_triangle(
         return (tri, 1.0);
     }
     if hit.inst_idx == INVALID_ID {
-        let tri = scene.triangles[hit.tri_idx as usize];
+        let tri = scene.direct_triangles()[hit.tri_idx as usize];
         return (tri, 1.0);
     }
     let inst: &RtInstance = &scene.instances[hit.inst_idx as usize];

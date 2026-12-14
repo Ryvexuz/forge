@@ -436,13 +436,21 @@ impl GpuPathTracer {
     /// Builds acceleration structures (BLAS/TLAS for `HardwareRayQuery`, or CPU BVH2 for `ComputeBvh`)
     /// and uploads triangles, materials, lights, instances, and textures.
     pub fn upload_scene(&mut self, scene: &mut RtScene) -> Result<(), GpuError> {
+        let logical_tris = scene.checked_triangle_count()?;
         let want_bvh = self.active_rt_backend != RayTracingBackend::HardwareRayQuery || !self.supports_hw_rt;
+        // The instanced shader indexes only prototype triangles. Mixed inputs
+        // use a single identity BLAS/TLAS over the complete world mesh, so a
+        // transform edit requires a fresh upload instead of a TLAS-only refit.
+        let use_instanced_hw = !want_bvh && !scene.instances.is_empty() && scene.direct_triangles().is_empty();
         let bvh_build_ms = if want_bvh {
             let t_bvh0 = Instant::now();
             scene.ensure_bvh_built()?;
             t_bvh0.elapsed().as_secs_f64() * 1e3
         } else {
             scene.ensure_lights_ready()?;
+            if !use_instanced_hw {
+                scene.materialize_world_triangles()?;
+            }
             0.0
         };
 
@@ -451,7 +459,6 @@ impl GpuPathTracer {
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
 
-        let use_instanced_hw = !want_bvh && !scene.instances.is_empty();
         let bvh_buf = if want_bvh {
             Some(state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("rt-bvh-nodes"),
@@ -687,7 +694,6 @@ impl GpuPathTracer {
             }
         }
 
-        let logical_tris = scene.logical_triangle_count() as u32;
         let instance_count = if use_instanced_hw {
             scene.instances.len() as u32
         } else {
