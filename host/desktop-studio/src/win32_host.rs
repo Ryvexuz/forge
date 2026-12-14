@@ -284,18 +284,31 @@ impl Win32Window {
     }
 
     pub fn pump(&mut self) -> Vec<HostEvent> {
-        self.pump_input(false)
+        self.pump_input(false, None)
+    }
+
+    pub(crate) fn pump_trail(&mut self, live: &mut crate::habit_editor::live::Playback) -> Vec<HostEvent> {
+        self.pump_input(false, Some(live))
     }
 
     /// A modal button needs the final position and an actual release.
     pub fn pump_dialog(&mut self) -> Vec<HostEvent> {
-        self.pump_input(true)
+        self.pump_input(true, None)
     }
 
-    fn pump_input(&mut self, dialog: bool) -> Vec<HostEvent> {
+    fn pump_input(&mut self, dialog: bool, mut live: Option<&mut crate::habit_editor::live::Playback>) -> Vec<HostEvent> {
         let events = self.inner.pump_events();
         let mut out = Vec::new();
         for ev in events {
+            if let Some(game) = live.as_deref_mut()
+                && game.capture(ev)
+            {
+                if let DesktopEvent::KeyDown { vk, t0_us, .. } = ev {
+                    self.mark_input(t0_us);
+                    self.push_input_event(t0_us, EventKind::Key { code: vk as u32, down: true });
+                }
+                continue;
+            }
             match ev {
                 DesktopEvent::Close => {
                     let t0 = self.inner.clock().now_us();

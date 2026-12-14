@@ -45,7 +45,7 @@ const BUTTONS: [(UiRect, &str, Action); 14] = [
         "BACK TO PREVIEW",
         A::Preview,
     ),
-    (UiRect::new(44, 552, 204, 36), "FORWARD   W", A::Move(1, 0)),
+    (UiRect::new(44, 552, 204, 36), "STEP FORWARD", A::Move(1, 0)),
 ];
 pub(crate) fn hit(editor: &Editor, x: i32, y: i32) -> Option<Action> {
     let playing = editor.playing.is_some();
@@ -115,11 +115,11 @@ impl Editor {
         let info = if playing {
             [
                 "PLAY IN EDITOR",
-                "W / X   Travel",
-                "A / D   Strafe",
-                "One step per press",
-                "First pickup enables",
-                "automatic sprint.",
+                "WASD   Move",
+                "Q / E   Turn",
+                "Space   Jump",
+                "Shift   Sprint",
+                "M   Mute / unmute",
             ]
         } else if self.saved_run.is_some() && !self.dirty() && self.folder.is_some() {
             [
@@ -173,6 +173,13 @@ impl Editor {
         );
         if playing {
             fb.draw_text(340, 125, 2, "PLAY   /   STUDIO TRAIL", MINT);
+            fb.draw_text(
+                836,
+                130,
+                1,
+                &format!("{:.1} / 60 s", self.recording.ticks as f64 / 60.0),
+                WHITE,
+            );
             let stride = fb.width();
             let pixels = fb.pixels_mut();
             for (y, row) in self.pixels.chunks_exact(640 * 4).enumerate() {
@@ -184,7 +191,21 @@ impl Editor {
                     *dst = u32::from_le_bytes(*p)
                 }
             }
-            fb.draw_text(340, 581, 1, "Stop play to return to your layout.", DIM);
+            fb.draw_text(
+                340,
+                563,
+                1,
+                "Pad 1   D-pad / stick to move   A jump   B sprint   LB / RB turn",
+                DIM,
+            );
+            fb.draw_text(340, 586, 1, self.live.status(), MINT);
+            fb.draw_text(
+                340,
+                609,
+                1,
+                "Stop Play to edit. Sprint unlocks at the first crystal.",
+                DIM,
+            );
         } else {
             fb.draw_text(390, 69, 1, "NORTH  /  -Z", DIM);
             fb.draw_text(

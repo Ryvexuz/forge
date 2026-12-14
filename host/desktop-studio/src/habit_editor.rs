@@ -18,6 +18,9 @@ use std::{
 };
 
 mod export;
+pub(crate) mod live;
+#[cfg(test)]
+mod live_tests;
 mod panel;
 mod storage;
 pub(super) use panel::{ENTRY, hit};
@@ -120,6 +123,7 @@ pub(super) struct Editor {
     saved_run: Option<String>,
     completed: Option<(Layout, String)>,
     recording: Recording,
+    live: live::Playback,
     kit: Option<Kit>,
     playing: Option<Box<game_editor::HabitPie>>,
     pixels: Vec<u8>,
@@ -138,6 +142,7 @@ impl Editor {
             saved_run: None,
             completed: None,
             recording: Recording::default(),
+            live: live::Playback::default(),
             kit: None,
             playing: None,
             pixels: Vec::new(),
@@ -165,18 +170,23 @@ impl Editor {
         }
         None
     }
-    fn play_frame(&mut self, input: Option<InputState>) -> Result<String, String> {
+    fn play_frame(&mut self, step: Option<InputState>, count: usize) -> Result<String, String> {
         let pie = self.playing.as_mut().ok_or("Start Play before moving")?;
         let total = pie.game().crystals.len();
-        if let Some(input) = input
-            && pie.game().score() < total
-        {
+        if count != 0 && pie.game().score() < total {
             let mut ticks = 0;
-            while ticks < 10 && pie.game().score() < total {
+            while ticks < count && pie.game().score() < total {
+                let input = step.unwrap_or_else(|| self.live.controls.tick());
                 pie.step(&input);
+                if step.is_none() {
+                    self.recording.append(input, 1);
+                    self.live.mix(pie);
+                }
                 ticks += 1;
             }
-            self.recording.append(input, ticks);
+            if let Some(input) = step {
+                self.recording.append(input, ticks);
+            }
             if pie.game().score() == total && self.recording.ticks <= MAX_TICKS {
                 self.completed = Some((
                     self.history[self.cursor].clone(),
@@ -295,6 +305,7 @@ impl DesktopStudioApp {
             A::Preview => {
                 e.visible = false;
                 e.playing = None;
+                e.live = live::Playback::default();
                 "Preview".into()
             }
             A::Select(t) => {
@@ -353,6 +364,7 @@ impl DesktopStudioApp {
             }
             A::Play if e.playing.is_some() => {
                 e.playing = None;
+                e.live = live::Playback::default();
                 "Play stopped".into()
             }
             A::Save | A::Play => {
@@ -385,25 +397,36 @@ impl DesktopStudioApp {
                     let kit = new.as_mut().or(e.kit.as_mut()).ok_or("Missing artwork")?;
                     e.playing = Some(Box::new(layout.build(kit.hero)?.start_pie(&mut kit.doc)?));
                     e.recording = Recording::default();
+                    // Key presses may share the pump that delivered Play.
+                    let controls = std::mem::take(&mut e.live.controls);
+                    e.live = live::Playback::default();
+                    e.live.controls = controls;
                     String::new()
                 };
                 if let Some(kit) = new {
                     e.kit = Some(kit)
                 }
                 if a == A::Play {
-                    e.play_frame(None)?
+                    e.play_frame(None, 0)?
                 } else {
                     result
                 }
             }
-            A::Move(f, r) => e.play_frame(Some(InputState {
-                forward: f > 0,
-                backward: f < 0,
-                right: r > 0,
-                left: r < 0,
-                sprint: true,
-                ..Default::default()
-            }))?,
+            A::Move(1, 0) if e.live.running() => {
+                e.live.controls.forward_button();
+                self.mode_status.clone()
+            }
+            A::Move(f, r) => e.play_frame(
+                Some(InputState {
+                    forward: f > 0,
+                    backward: f < 0,
+                    right: r > 0,
+                    left: r < 0,
+                    sprint: true,
+                    ..Default::default()
+                }),
+                10,
+            )?,
         };
         Ok(())
     }
@@ -426,16 +449,23 @@ impl Recording {
             return;
         }
         self.script.push_str(&format!("{ticks} "));
+        let start = self.script.len();
         for (down, key) in [
             (input.forward, 'W'),
             (input.backward, 'S'),
             (input.left, 'A'),
             (input.right, 'D'),
+            (input.cam_left, 'Q'),
+            (input.cam_right, 'E'),
+            (input.jump, 'J'),
             (input.sprint, '+'),
         ] {
             if down {
                 self.script.push(key);
             }
+        }
+        if self.script.len() == start {
+            self.script.push('-');
         }
         self.script.push('\n');
     }

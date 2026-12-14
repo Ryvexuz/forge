@@ -8,7 +8,7 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn soundtrack(dir: &Path) -> Result<Vec<[i16; 2]>, String> {
+pub(super) fn soundtrack(dir: &Path) -> Result<Vec<[i16; 2]>, String> {
     let path = dir.join("master.wav");
     const MAX: usize = 48_000 * 60 * 4 + 65_536;
     if !path

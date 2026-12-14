@@ -4964,6 +4964,7 @@ fn run_window(
         .map(LatencyCsvLogger::create_trace)
         .transpose()?;
     let mut audio_out = if offline.is_none() { WinmmAudioOut::try_open(22_050, 2).ok() } else { None };
+    let mut trail_stream = None;
     let mut last_audio_step: Option<usize> = None;
 
     // Always dispatch close requests, including those arriving during present.
@@ -4971,7 +4972,7 @@ fn run_window(
         let dialog = app.confirming_close();
         window.set_text_capture(dialog || app.is_dev_text_editing() || app.showing_notebook());
         let mut painted = Vec::new();
-        let events = if dialog { window.pump_dialog() } else { window.pump() };
+        let events = app.trail_events(&mut window);
         for ev in events {
             let (keep_running, dab) = app.handle_timed_event(ev, window.clock())?;
             if ev == HostEvent::Close && keep_running {
@@ -4987,6 +4988,7 @@ fn run_window(
                 return Ok(());
             }
         }
+        app.monitor_trail(&window, &mut trail_stream);
         let _ = app.step_and_render()?;
         if let Some(kind) = app.pie_audio_trigger.take()
             && let Some(ref mut ao) = audio_out
