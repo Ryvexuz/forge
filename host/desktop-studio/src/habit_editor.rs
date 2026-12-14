@@ -153,7 +153,7 @@ impl Editor {
         }
         let kit = self.kit.as_mut().ok_or("Missing artwork")?;
         self.pixels.resize(640 * 360 * 4, 0);
-        if let Err(message) = pie.render(&mut kit.doc, &mut self.pixels, 640, 360) {
+        if let Err(message) = pie.render_preview(&mut kit.doc, &mut self.pixels, 640, 360) {
             self.playing = None;
             return Err(message);
         }

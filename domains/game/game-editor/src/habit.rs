@@ -146,6 +146,20 @@ impl HabitPie {
         controls.sprint &= self.sprint_enabled();
         self.game.step(&controls, FIXED_DT);
     }
+    /// Embedded editors supply their own input bindings and status display.
+    pub fn render_preview(
+        &mut self,
+        doc: &mut LiveDocument,
+        buf: &mut [u8],
+        width: usize,
+        height: usize,
+    ) -> Result<(), String> {
+        check_hero(doc, self.hero)?;
+        self.game
+            .render_preview_with_document(doc, 1, buf, width, height)
+            .map(|_| ())
+            .map_err(|err| format!("{HERO}: {err}"))
+    }
     pub fn render(
         &mut self,
         doc: &mut LiveDocument,

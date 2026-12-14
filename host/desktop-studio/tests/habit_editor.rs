@@ -179,6 +179,42 @@ fn malformed_copy_hidden_draft_and_legacy_exports_are_isolated() {
     action(&mut a, Reset).unwrap();
     action(&mut a, Open).unwrap();
     action(&mut a, Play).unwrap();
+    // Compare the complete embedded image against the runtime's host-controlled
+    // view of this saved scene. The standalone player still draws its own HUD.
+    let project = game_editor::HabitProject::from_text(&text).unwrap();
+    let scene = project.scene.export_playable_level(&project.name);
+    let mut game = game_runtime::play::PlayableGame::from_habit(&scene).unwrap();
+    let mut expected = vec![0; 640 * 360 * 4];
+    let doc = &mut a.workspace.context.doc;
+    game.render_preview_with_document(doc, 1, &mut expected, 640, 360)
+        .unwrap();
+    let mut standalone = vec![0; expected.len()];
+    project
+        .start_pie(doc)
+        .unwrap()
+        .render(doc, &mut standalone, 640, 360)
+        .unwrap();
+    let differences = |left: &[u8], right: &[u8]| {
+        assert_eq!(left.len(), right.len());
+        left.chunks_exact(4)
+            .zip(right.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count()
+    };
+    let hud = differences(&standalone, &expected);
+    assert!(hud > 0, "standalone controls missing");
+    a.step_and_render().unwrap();
+    let fb = a.framebuffer();
+    let displayed: Vec<u8> = fb
+        .pixels()
+        .chunks_exact(fb.width())
+        .skip(180)
+        .take(360)
+        .flat_map(|row| row[340..980].iter().flat_map(|p| p.to_le_bytes()))
+        .collect();
+    let mismatch = differences(&displayed, &expected);
+    println!("Habit preview pixels=230400 standalone_delta={hud} display_delta={mismatch}");
+    assert_eq!(mismatch, 0, "unexpected player overlays inside Studio");
     assert!(action(&mut a, Undo).is_err());
     assert!(action(&mut a, Save).is_err());
     action(&mut a, Play).unwrap();
