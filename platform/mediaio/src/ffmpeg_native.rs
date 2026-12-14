@@ -18,6 +18,8 @@ use foundation::native::{NativeError, NativeLib, NativeLocator};
 use crate::limits::DecodeLimits;
 use crate::video::VideoFrame;
 
+mod resample;
+
 pub const MIN_AVUTIL_MAJOR: u32 = 61;
 pub const MIN_AVCODEC_MAJOR: u32 = 63;
 pub const MIN_AVFORMAT_MAJOR: u32 = 63;

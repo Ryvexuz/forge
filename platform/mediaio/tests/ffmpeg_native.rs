@@ -281,3 +281,39 @@ fn ffmpeg_native_enforces_decode_limits_and_bad_inputs() {
         .expect_err("corrupt mkv must return Err");
     assert!(matches!(err_corrupt, FfmpegError::FfmpegCall { .. }));
 }
+
+#[test]
+fn stereo_rate_conversion_preserves_pitch_channel_order_and_duration() {
+    let api = FfmpegNative::global().unwrap();
+    let tone = |i: usize, rate: f64, hz: f64| {
+        (12000. * (std::f64::consts::TAU * i as f64 * hz / rate).sin()).round() as i16
+    };
+    let input: Vec<_> = (0..48000)
+        .map(|i| [tone(i, 48000., 440.), tone(i, 48000., 1234.)])
+        .collect();
+    let output = api.stereo_48k_to_44100(&input).unwrap();
+    assert_eq!(output.len(), 44100);
+    for (i, pair) in output.iter().enumerate().take(44036).skip(64) {
+        for (sample, hz) in pair.iter().zip([440., 1234.]) {
+            assert!(sample.abs_diff(tone(i, 44100., hz)) <= 6, "{i}: {pair:?}");
+        }
+    }
+    assert!(api.stereo_48k_to_44100(&input[..159]).is_err());
+    assert_eq!(api.stereo_48k_to_44100(&input[..160]).unwrap().len(), 147);
+    assert_eq!(api.stereo_48k_to_44100(&input[..161]).unwrap().len(), 148);
+    let hot: Vec<_> = (0..4800)
+        .map(|i| {
+            if i < 2400 {
+                [0, 0]
+            } else {
+                [i16::MAX, i16::MIN]
+            }
+        })
+        .collect();
+    let converted = api.stereo_48k_to_44100(&hot).unwrap();
+    assert!(
+        converted[2206..]
+            .iter()
+            .all(|p| p[0] > 28000 && p[1] < -28000)
+    );
+}
