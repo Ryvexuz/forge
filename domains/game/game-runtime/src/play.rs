@@ -225,8 +225,17 @@ pub struct GameSmokeReport {
     pub window_backend: &'static str,
 }
 
+/// A host-simulated box in world metres. The three vectors point from the
+/// center to the positive X, Y and Z faces in the body's current orientation.
+#[derive(Clone, Copy, Debug)]
+pub struct SolvedBox {
+    pub entity_id: u64,
+    pub half_axes: [[f32; 3]; 3],
+}
+
 pub struct PlayableGame {
     pub world: GameRuntime,
+    pub solved_box: Option<SolvedBox>,
     pub live_doc: LiveDocument,
     runner_slot: material::RunnerSlot,
     pub asset_ids: BTreeMap<String, AssetId>,
@@ -393,6 +402,7 @@ impl PlayableGame {
 
         let mut game = Self {
             world: GameRuntime::new(NavGrid::new(NAV_SIZE, NAV_SIZE, NAV_CELL_M)),
+            solved_box: None,
             live_doc,
             runner_slot: material::RunnerSlot::default(),
             asset_ids,
@@ -614,6 +624,7 @@ impl PlayableGame {
         }
 
         self.world = GameRuntime::new(nav);
+        self.solved_box = None;
         self.world
             .bind_live_document(&mut self.live_doc, "broadsword-game");
 
@@ -964,7 +975,7 @@ impl PlayableGame {
         }
 
         // Advance `GameRuntime` ECS fixed timestep and apply player terrain grounding.
-        self.world.step_fixed(f64::from(dt));
+        self.world.step_except(f64::from(dt), self.solved_box.map(|b| b.entity_id));
 
         let prev_x = self.player_pos[0];
         let prev_z = self.player_pos[2];
@@ -1369,6 +1380,26 @@ impl PlayableGame {
                     );
                 }
             }
+        }
+
+        if let Some(b) = self.solved_box
+            && let Some(e) = self.world.entities.get(&b.entity_id)
+        {
+            let center = e.pos.map(|v| v as f32);
+            let corners = std::array::from_fn(|i| {
+                let signs = [matches!(i % 4, 1 | 2), i % 4 >= 2, i >= 4];
+                let mut point = center;
+                for (positive, axis) in signs.into_iter().zip(b.half_axes) {
+                    for (p, d) in point.iter_mut().zip(axis) {
+                        *p += if positive { d } else { -d };
+                    }
+                }
+                point
+            });
+            draw_box_faces(
+                buf, &mut self.depth_buf, w, h, &cam, corners, b.half_axes.map(|a| norm3(a, [0., 1., 0.])),
+                [0.98, 0.46, 0.09], sun_dir, None,
+            );
         }
 
         // 4. Shadow discs under player, crystals, and drones
@@ -2876,13 +2907,23 @@ fn draw_surface_box(
             center[2] + lp[0] * sy + lp[2] * cy,
         ];
     }
-    let faces: [([usize; 4], [f32; 3]); 6] = [
-        ([4, 5, 6, 7], [sy, 0.0, cy]),
-        ([1, 0, 3, 2], [-sy, 0.0, -cy]),
-        ([5, 1, 2, 6], [cy, 0.0, -sy]),
-        ([0, 4, 7, 3], [-cy, 0.0, sy]),
-        ([3, 7, 6, 2], [0.0, 1.0, 0.0]),
-        ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+    draw_box_faces(buf, depth, w, h, cam, corners,
+        [[cy, 0., -sy], [0., 1., 0.], [sy, 0., cy]], base_col, sun_dir, texture);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_box_faces(
+    buf: &mut [u8], depth: &mut [f32], w: usize, h: usize, cam: &CamBasis,
+    corners: [[f32; 3]; 8], [x, y, z]: [[f32; 3]; 3],
+    base_col: [f32; 3], sun_dir: [f32; 3], texture: Option<&RunnerMaterial>,
+) {
+    let faces = [
+        ([4, 5, 6, 7], z),
+        ([1, 0, 3, 2], z.map(|n| -n)),
+        ([5, 1, 2, 6], x),
+        ([0, 4, 7, 3], x.map(|n| -n)),
+        ([3, 7, 6, 2], y),
+        ([0, 1, 5, 4], y.map(|n| -n)),
     ];
     for (f, n) in faces {
         let shade = 0.34 + 0.66 * dot3(n, sun_dir).max(0.0);

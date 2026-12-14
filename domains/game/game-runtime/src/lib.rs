@@ -228,6 +228,9 @@ impl GameRuntime {
         if let Some(rec) = doc.db.get(body.source_asset)
             && let Some(ent) = self.entities.get_mut(&eid)
         {
+            // The generic entity constructor clamps arbitrary input. A verified
+            // physical part can legitimately weigh less than one gram.
+            ent.mass_kg = body.mass_kg;
             ent.asset_version = rec.version;
             ent.asset_hash = rec.content_hash;
         }
@@ -235,14 +238,38 @@ impl GameRuntime {
     }
 
     pub fn sync_live_assets(&mut self, doc: &mut LiveDocument) -> usize {
+        if doc.in_transaction() {
+            return 0;
+        }
         let Some(sub) = self.asset_sub else {
             return 0;
         };
         let events = doc.db.drain_events(sub);
         let mut updated = 0;
         for ev in events {
+            // Never attach a newer revision label to an older mass or bounce.
+            // Only the current, verified CAD record can supply all three.
+            let physical = if let Some(part) = ev.uri.strip_prefix("live://cad/") {
+                let Ok(body) = doc.spawn_game_body(part) else {
+                    continue;
+                };
+                if body.source_asset != ev.id
+                    || !doc.db.get(ev.id).is_some_and(|rec| {
+                        rec.version == ev.version && rec.content_hash == ev.content_hash
+                    })
+                {
+                    continue;
+                }
+                Some(body)
+            } else {
+                None
+            };
             for ent in self.entities.values_mut() {
                 if ent.asset_id == Some(ev.id) {
+                    if let Some(body) = &physical {
+                        ent.mass_kg = body.mass_kg;
+                        ent.restitution = body.restitution_coeff;
+                    }
                     ent.asset_version = ev.version;
                     ent.asset_hash = ev.content_hash;
                     updated += 1;
@@ -253,9 +280,14 @@ impl GameRuntime {
     }
 
     pub fn step_fixed(&mut self, dt: f64) {
+        self.step_except(dt, None);
+    }
+
+    // The host's solver already integrated its entity, including ground contact.
+    fn step_except(&mut self, dt: f64, solved: Option<u64>) {
         self.tick += 1;
         for ent in self.entities.values_mut() {
-            if ent.mass_kg < 1.0e6 {
+            if Some(ent.id) != solved && ent.mass_kg < 1.0e6 {
                 ent.vel[1] += self.gravity_mps2 * dt;
                 for axis in 0..3 {
                     ent.pos[axis] += ent.vel[axis] * dt;

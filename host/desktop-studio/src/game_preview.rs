@@ -1,5 +1,8 @@
 //! Live Image Studio preview of the game runtime's runner.
 //! The preview owns its simulation, but reads each render request from Studio's document.
+mod study;
+pub use study::StudyLevel;
+
 use std::sync::Arc;
 
 use asset_db::AssetId;
