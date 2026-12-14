@@ -253,13 +253,11 @@ impl NedoCpuOptimizer {
             raw_grad[i] = g;
         }
 
-        let inv_peak = if peak > 0.0 { 1.0 / peak } else { 1.0 };
+        let normalize = rms_normalizer(peak);
         let mut sum_sq = 0.0_f32;
         for (i, g) in raw_grad.iter().enumerate() {
             if !pinned[i] {
-                let sx = g[0] * inv_peak;
-                let sy = g[1] * inv_peak;
-                let sz = g[2] * inv_peak;
+                let [sx, sy, sz] = g.map(normalize);
                 sum_sq += sx * sx + sy * sy + sz * sz;
             }
         }
@@ -977,6 +975,13 @@ impl NedoCpuOptimizer {
     }
 }
 
+// For subnormal peaks the reciprocal can overflow even when every ratio is
+// in [-1, 1]. Preserve the normal path's single reciprocal and rounding.
+fn rms_normalizer(peak: f32) -> impl Fn(f32) -> f32 + Copy {
+    let inv_peak = 1.0 / peak.max(TINY_F32);
+    move |x| if peak.is_subnormal() { x / peak } else { x * inv_peak }
+}
+
 /// Computes overflow-safe free-vertex gradient RMS matching PyTorch/WGSL NeDO normalization,
 /// failing closed on dimension mismatch or any non-finite (`NaN`/`±Inf`) unpinned gradient entry.
 pub fn try_compute_free_rms(grad: &[[f32; 3]], pinned: &[bool]) -> Result<f32, NumericsError> {
@@ -1002,13 +1007,11 @@ pub fn try_compute_free_rms(grad: &[[f32; 3]], pinned: &[bool]) -> Result<f32, N
     if peak == 0.0 || n_free == 0 {
         return Ok(0.0);
     }
-    let inv_peak = 1.0 / peak;
+    let normalize = rms_normalizer(peak);
     let mut sum_sq = 0.0_f32;
     for (i, g) in grad.iter().enumerate() {
         if !pinned[i] {
-            let sx = g[0] * inv_peak;
-            let sy = g[1] * inv_peak;
-            let sz = g[2] * inv_peak;
+            let [sx, sy, sz] = g.map(normalize);
             sum_sq += sx * sx + sy * sy + sz * sz;
         }
     }

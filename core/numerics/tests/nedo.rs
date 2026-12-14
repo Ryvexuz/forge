@@ -1,6 +1,37 @@
 #![cfg(feature = "nedo")]
 
 #[test]
+fn subnormal_gradient_rms_preserves_sign_symmetry_and_excludes_pins() {
+    use numerics::nedo::cpu::try_compute_free_rms;
+
+    for bits in [1, 0x0010_0000, 0x0020_0000, 0x0040_0000, 0x0080_0000] {
+        let v = f32::from_bits(bits);
+        let g = [[v, -v, v], [f32::MAX; 3]];
+        let rms = try_compute_free_rms(&g, &[false, true]).unwrap();
+        assert_eq!(rms.to_bits(), bits);
+    }
+    let v = f32::from_bits(0x0010_0000);
+    let expected = (f64::from(v) * (1.25_f64 / 3.).sqrt()) as f32;
+    let mixed = try_compute_free_rms(&[[0., -v, v * 0.5]], &[false]).unwrap();
+    assert_eq!(mixed.to_bits(), expected.to_bits());
+    assert!(try_compute_free_rms(&[[v, f32::NAN, v]], &[false]).is_err());
+}
+
+#[test]
+fn subnormal_optimizer_inputs_use_the_normalization_floor() {
+    let config = NedoConfig::default();
+    let opt = NedoCpuOptimizer::with_embedded_weights(config).unwrap();
+    let graph = MeshGraphCsr::from_edges(1, &[]).unwrap();
+    for bits in [0, 1, 0x0010_0000, 0x0020_0000, 0x0040_0000, 0x0080_0000] {
+        let v = f32::from_bits(bits);
+        let mut history = NedoHistory::new(1, config.initial_scale);
+        let result = opt.step(&graph, &[[v, -v, v]], &[false], &mut history).unwrap();
+        assert_eq!(result.grad_rms, f32::MIN_POSITIVE);
+        assert_eq!(result.sanitized_nonfinite, 0);
+    }
+}
+
+#[test]
 fn rejected_warm_start_spends_only_the_attempted_step() {
     // The first oversized proposal must be discarded. With a two-step
     // budget, the hybrid should still get one Jacobi-PCG iteration.
