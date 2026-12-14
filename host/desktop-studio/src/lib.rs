@@ -13,6 +13,7 @@ mod audio_mix;
 mod eda_project;
 pub mod engineering_project;
 pub mod game_preview;
+pub mod habit_editor;
 pub mod live_viewport;
 mod material_graph;
 mod media_export;
@@ -202,6 +203,7 @@ pub struct DesktopStudioApp {
     last_notebook: Option<PathBuf>,
     study: study_panel::StudyPanel,
     game_preview: Option<Box<game_preview::GamePreview>>,
+    habit: Option<Box<habit_editor::Editor>>,
     pub pie_audio_trigger: Option<u8>,
     pub hero_anim_playing: bool,
     pub hero_anim_phase: f32,
@@ -387,6 +389,7 @@ impl DesktopStudioApp {
             last_notebook: None,
             study: Default::default(),
             game_preview: None,
+            habit: None,
             pie_audio_trigger: None,
             hero_anim_playing: false,
             hero_anim_phase: 0.0,
@@ -1545,6 +1548,9 @@ impl DesktopStudioApp {
                 continue;
             }
             let tokens: Vec<&str> = line.split_whitespace().collect();
+            if self.showing_habit() && !matches!(tokens[0], "query" | "switch_mode") {
+                return Err(format!("script line {line_no}: leave Level Editor first"));
+            }
             if tokens[0].starts_with("study_") || tokens == ["query", "study"] {
                 let reply = self.study_command(line)
                     .map_err(|e| format!("script line {line_no}: {e}"))?;
@@ -2067,6 +2073,9 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if self.showing_habit() && !matches!(action, ModeUiAction::Habit(_)) {
+            return Err("Return to Preview or switch Studio first".into());
+        }
         if self.showing_notebook() && !matches!(action, ModeUiAction::Notebook(_)) {
             return Err("Return to FEM or switch Studio first".into());
         }
@@ -2111,6 +2120,7 @@ impl DesktopStudioApp {
             self.workspace.interactive.paint.check_source(&self.workspace.context.doc.db)?;
         }
         match action {
+            ModeUiAction::Habit(action) => self.habit_action(action)?,
             ModeUiAction::StudyCommand(command) => {
                 self.study_command(command)?;
             }
@@ -2695,6 +2705,10 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if matches!(action, ModeUiAction::Habit(_)) => {
+                self.mode_status = format!("Level error: {message}");
+                Ok(())
+            }
             Err(message) if matches!(action, ModeUiAction::Notebook(_)) => {
                 self.mode_status = format!("Notebook error: {message}");
                 Ok(())
@@ -2737,7 +2751,11 @@ impl DesktopStudioApp {
             self.click_debug_panel(x, y);
             return Ok(true);
         }
-        let action = if self.showing_notebook() {
+        let action = if self.showing_habit() {
+            self.habit.as_deref().and_then(|editor| habit_editor::hit(editor, x, y)).map(ModeUiAction::Habit)
+        } else if self.showing_game() && habit_editor::ENTRY.contains(x, y) {
+            Some(ModeUiAction::Habit(habit_editor::Action::Enter))
+        } else if self.showing_notebook() {
             sim_notebook::hit(x, y).map(ModeUiAction::Notebook)
         } else if self.showing_cut() {
             media_cut::hit(x, y)
@@ -2872,6 +2890,9 @@ impl DesktopStudioApp {
     }
 
     pub fn export_level_to_path(&self, path: &Path) -> Result<PlayableLevel, String> {
+        if self.showing_habit() {
+            return Err("Use Save Copy for Habit levels".into());
+        }
         let level = self.export_playable_level("studio_authored");
         level.save_to_path(path).map_err(|e| e.to_string())?;
         Ok(level)
@@ -3289,6 +3310,9 @@ impl DesktopStudioApp {
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
+        if self.showing_habit() {
+            return Err("Return to Preview before publishing a preset".into());
+        }
         if self.showing_notebook() {
             return Err("Return to FEM before publishing a Sim preset".into());
         }
@@ -3439,7 +3463,7 @@ impl DesktopStudioApp {
     }
 
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
-        if (self.showing_cut() || self.showing_notebook()) && y >= 52 {
+        if (self.showing_cut() || self.showing_notebook() || self.showing_habit()) && y >= 52 {
             return None; // These panels cover the bottom view shortcuts.
         }
         if let Some(&(mode, ..)) = shell_context::VIEWS.iter().find(|(_, _, _, rect)| rect.contains(x, y)) {
@@ -3453,6 +3477,9 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if self.showing_habit() && self.habit_event(ev)? {
+            return Ok(true);
+        }
         if self.showing_notebook() && self.notebook_event(ev)? {
             return Ok(true);
         }
@@ -3970,7 +3997,7 @@ impl DesktopStudioApp {
             return Ok(self.draw_close_prompt());
         }
         self.poll_debug_panel();
-        if self.showing_eda() || self.showing_mix() || self.showing_cut() {
+        if self.showing_eda() || self.showing_mix() || self.showing_cut() || self.showing_habit() {
             self.verify_invariants()?;
             self.frame_index += 1;
             return self.render_current_frame();
@@ -4041,6 +4068,13 @@ impl DesktopStudioApp {
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
+        if self.showing_habit() {
+            self.compose_current_frame(&camera_view);
+            if let Some(editor) = &self.habit {
+                editor.present(&mut self.framebuffer, &self.mode_status);
+            }
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
         if self.showing_notebook() {
             self.compose_current_frame(&camera_view);
             if let Some(editor) = &self.notebook {
@@ -4855,8 +4889,13 @@ pub fn run_notebook(path: &Path) -> Result<(), String> {
     run_window(None, None, None, None, None, false, None, Some(Offline::Notebook(path)))
 }
 
+pub fn run_trails(dir: &Path) -> Result<(), String> {
+    run_window(None, None, None, None, None, false, None, Some(Offline::Trails(dir)))
+}
+
 #[derive(Clone, Copy)]
 enum Offline<'a> {
+    Trails(&'a Path),
     Notebook(&'a Path),
     Mix(&'a Path),
     Cut(&'a Path),
@@ -4875,6 +4914,7 @@ fn run_window(
     let mut app = if let Some(file) = offline {
         let mut app = DesktopStudioApp::new_cpu_preview();
         match file {
+            Offline::Trails(dir) => app.open_trail_folder(dir)?,
             Offline::Notebook(path) => {
                 app.select_studio(StudioId::SimAnalysis);
                 app.open_notebook(path)?;
@@ -5324,6 +5364,9 @@ impl DesktopStudioApp {
         out_dir: &Path,
         exe_override: Option<&Path>,
     ) -> Result<String, String> {
+        if self.showing_habit() {
+            return Err("Use Save Copy for Habit levels. Packaging requires the Habit player.".into());
+        }
         if self.showing_study() {
             return Err("Study projects require study_save, game packaging is unsupported".into());
         }

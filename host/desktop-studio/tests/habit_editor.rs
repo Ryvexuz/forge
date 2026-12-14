@@ -1,0 +1,186 @@
+use desktop_studio::{
+    DesktopStudioApp as App, modes_ui::ModeUiAction as UI, studio_shell::StudioMode,
+    win32_host::HostEvent as E,
+};
+use std::{fs, process::Command};
+
+fn unique_dir() -> std::path::PathBuf {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = foundation::native::resolve_scratch_dir(None)
+        .join(format!("habit-{}-{suffix}", std::process::id()));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn click(app: &mut App, x: i32, y: i32) {
+    assert!(app.handle_event(E::Click { x, y }).unwrap());
+    assert!(
+        app.handle_event(E::ViewportPointerDown {
+            x,
+            y,
+            right_button: false,
+            shift: false
+        })
+        .unwrap()
+    );
+    assert!(app.handle_event(E::ViewportPointerUp).unwrap());
+}
+fn enter(app: &mut App) {
+    app.handle_event(E::FunctionKey(3)).unwrap();
+    assert_eq!(app.workspace.active_mode, StudioMode::Engine);
+    click(app, 87, 282);
+    assert!(
+        app.mode_status.contains("Habit"),
+        "No Habit editor entry in Engine. Status = {}",
+        app.mode_status
+    );
+}
+#[test]
+fn author_on_a_blank_field_resume_in_another_process_and_reedit() {
+    let mut app = App::new_cpu_preview();
+    const KEY: &str = "HABIT_REOPEN_CHILD";
+    if let Some(folder) = std::env::var_os(KEY) {
+        app.open_trail_folder(std::path::Path::new(&folder))
+            .unwrap();
+        app.handle_event(E::LoadLevel).unwrap();
+        assert!(app.mode_status.contains("Opened"), "{}", app.mode_status);
+        assert!(
+            app.workspace
+                .context
+                .doc
+                .db
+                .get_by_uri("textures://hero/painted_albedo.png")
+                .is_none()
+        );
+        app.handle_event(E::TogglePlaytest).unwrap();
+        assert!(app.mode_status.contains("0/1"), "{}", app.mode_status);
+        for _ in 0..15 {
+            app.handle_event(E::PlaytestMove {
+                forward: 1.,
+                right: 0.,
+            })
+            .unwrap();
+            if app.mode_status.contains("1/1") {
+                break;
+            }
+        }
+        assert!(app.mode_status.contains("1/1"), "{}", app.mode_status);
+        app.handle_event(E::TogglePlaytest).unwrap();
+        click(&mut app, 110, 252);
+        click(&mut app, 732, 366);
+        app.handle_event(E::SaveLevel).unwrap();
+        assert!(app.mode_status.contains("Saved"), "{}", app.mode_status);
+        println!("Habit replayed and edited without replacing the canvas");
+        return;
+    }
+    app.execute_mode_ui_action(UI::ImageApplyProcGraph).unwrap();
+    let hero = app.workspace.interactive.paint.pixels.clone();
+    let dir = unique_dir();
+    app.open_trail_folder(&dir).unwrap();
+    click(&mut app, 1100, 580);
+    enter(&mut app);
+    app.handle_event(E::SaveLevel).unwrap();
+    assert!(app.mode_status.contains("spawn"), "{}", app.mode_status);
+    click(&mut app, 660, 426);
+    click(&mut app, 108, 202);
+    click(&mut app, 660, 366);
+    app.step_and_render().unwrap();
+    let fb = app.framebuffer();
+    assert_eq!(fb.pixels()[426 * fb.width() + 660], 0xff6be1bc);
+    assert_eq!(fb.pixels()[366 * fb.width() + 660], 0xffffc055);
+    app.handle_event(E::Undo).unwrap();
+    app.handle_event(E::TogglePlaytest).unwrap();
+    assert!(app.mode_status.contains("crystal"), "{}", app.mode_status);
+    app.handle_event(E::Redo).unwrap();
+    app.handle_event(E::SaveLevel).unwrap();
+    assert!(app.mode_status.contains("Saved"), "{}", app.mode_status);
+    assert_eq!(app.workspace.interactive.paint.pixels, hero);
+    let path = dir.join("trail-001/level.habit");
+    let prior = fs::read_to_string(&path).unwrap();
+    assert_eq!(prior.lines().filter(|l| l.starts_with("node,")).count(), 2);
+    let r = Command::new(std::env::current_exe().unwrap())
+        .env(KEY, &dir)
+        .args([
+            "--exact",
+            "author_on_a_blank_field_resume_in_another_process_and_reedit",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{r:?}");
+    let stdout = String::from_utf8(r.stdout).unwrap();
+    assert!(stdout.contains("Habit replayed and edited"));
+    println!("{stdout}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), prior);
+    let revised = fs::read_to_string(dir.join("trail-002/level.habit")).unwrap();
+    assert_eq!(
+        revised.lines().filter(|l| l.starts_with("node,")).count(),
+        3
+    );
+    assert!(revised.contains(",prop,12,0,"));
+}
+
+#[test]
+fn malformed_copy_hidden_draft_and_legacy_exports_are_isolated() {
+    let mut a = App::new_cpu_preview();
+    let dir = unique_dir();
+    let action = |a: &mut App, cmd| a.execute_mode_ui_action(UI::Habit(cmd));
+    use desktop_studio::habit_editor::Action::*;
+    assert!(action(&mut a, Enter).is_err());
+    a.open_trail_folder(&dir).unwrap();
+    let wrong = dir.join("wrong");
+    assert!(
+        a.export_portable_game_package(&wrong, None)
+            .unwrap_err()
+            .contains("Habit")
+    );
+    assert!(
+        a.export_level_to_path(&wrong)
+            .unwrap_err()
+            .contains("Habit")
+    );
+    assert!(
+        a.run_script_text(&format!("save_session {}", wrong.display()))
+            .unwrap_err()
+            .contains("Level Editor")
+    );
+    assert!(!wrong.exists());
+    click(&mut a, 660, 426);
+    assert!(action(&mut a, Place(1, 0)).is_err());
+    click(&mut a, 100, 202);
+    click(&mut a, 660, 366);
+    assert!(action(&mut a, Save).unwrap_err().contains("Paint"));
+    assert!(action(&mut a, Open).is_err());
+    assert!(a.open_trail_folder(&dir).is_err());
+    assert!(dir.read_dir().unwrap().next().is_none());
+    a.handle_event(E::FunctionKey(2)).unwrap();
+    assert!(action(&mut a, Reset).is_err());
+    assert!(a.handle_event(E::Close).unwrap());
+    a.step_and_render().unwrap();
+    assert!(a.handle_event(E::TextEnter).unwrap());
+    a.execute_mode_ui_action(UI::ImageApplyProcGraph).unwrap();
+    a.handle_event(E::FunctionKey(3)).unwrap();
+    click(&mut a, 100, 302);
+    click(&mut a, 540, 366);
+    action(&mut a, Save).unwrap();
+    let level = dir.join("trail-001/level.habit");
+    let text = fs::read_to_string(&level).unwrap();
+    assert!(text.contains("stamp,-20,0,0,6,0.5"));
+    fs::write(&level, text.replace("crystal,0,0", "crystal,2,0")).unwrap();
+    assert!(action(&mut a, Open).unwrap_err().contains("checksum"));
+    action(&mut a, Save).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("trail-002/level.habit")).unwrap(),
+        text
+    );
+    action(&mut a, Reset).unwrap();
+    action(&mut a, Open).unwrap();
+    action(&mut a, Play).unwrap();
+    assert!(action(&mut a, Undo).is_err());
+    assert!(action(&mut a, Save).is_err());
+    action(&mut a, Play).unwrap();
+    assert!(!a.handle_event(E::Close).unwrap());
+}

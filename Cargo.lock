@@ -538,6 +538,7 @@ dependencies = [
  "editor-shell",
  "fem",
  "foundation",
+ "game-editor",
  "game-runtime",
  "gis-core",
  "gpu",

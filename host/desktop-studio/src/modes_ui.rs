@@ -121,6 +121,7 @@ pub enum ModeUiAction {
     EdaExportGerber,
     // Sim
     Notebook(crate::sim_notebook::Action),
+    Habit(crate::habit_editor::Action),
     Motor(crate::motor_panel::MotorAction),
     SimCyclePreset,
     SimToggleFootprint,
@@ -799,13 +800,17 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     draw_button(fb, IMG_VIEW_HERO_BTN, "3D HERO", accent, true);
     draw_button(fb, IMG_PROC_GRAPH_BTN, "NODE+", rgb(118, 210, 245), true);
 
-    fb.draw_text(
-        32,
-        278,
-        1,
-        &truncate(&format!("STROKES {} | PNG {} B", paint.stroke_count, paint.last_png_bytes), 27),
-        rgb(220, 228, 244),
-    );
+    if view.game_visible {
+        draw_button(fb, crate::habit_editor::ENTRY, "LEVEL EDITOR", accent, true);
+    } else {
+        fb.draw_text(
+            32,
+            278,
+            1,
+            &truncate(&format!("STROKES {} | PNG {} B", paint.stroke_count, paint.last_png_bytes), 27),
+            rgb(220, 228, 244),
+        );
+    }
     draw_button(fb, IMG_GAME_PREVIEW_BTN, "GAME VIEW", rgb(108, 224, 192), view.game_visible);
     draw_button(
         fb,

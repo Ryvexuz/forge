@@ -9,6 +9,17 @@ use desktop_studio::{
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--trails") {
+        if args.len() != 2 || args[1].starts_with("--") {
+            eprintln!("Usage: broadsword-studio --trails <trusted-local-directory>");
+            std::process::exit(1);
+        }
+        if let Err(err) = desktop_studio::run_trails(args[1].as_ref()) {
+            eprintln!("broadsword_studio: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--notebook") {
         if args.len() != 2 || args[1].starts_with("--") {
             eprintln!("Usage: broadsword-studio --notebook <trusted-local.book>");
@@ -169,6 +180,7 @@ fn main() {
                 corrupt = true;
             }
             "--help" | "-h" => {
+                println!("broadsword-studio --trails <trusted-local-directory>\nCreate a Habit level or use Open Last in an existing project folder.");
                 println!("broadsword-studio --notebook <trusted-local.book>\nRun and edit a Matrix Lang notebook in Sim. Save Copy writes a new sibling.");
                 println!("broadsword-studio --cut <trusted-local-directory>\nEdit a Glass Orchard cut and export a new MOV.");
                 println!("broadsword-studio --mix <local-project.daw>\nOpen a four-strip recording for offline editing and export.");

@@ -1,0 +1,358 @@
+//! A bounded Habit authoring surface in Engine. A saved level pins its own
+//! runner artwork so opening a level never replaces the active paint canvas.
+use crate::{
+    DesktopStudioApp,
+    modes_ui::{ModeUiAction, UiRect, resolve_scratch_file},
+    session::StudioSessionData,
+    studio_shell::StudioMode,
+    win32_host::HostEvent,
+};
+use asset_db::{AssetId, sha256_hex};
+use game_editor::{HabitProject, SceneEditor, ScriptGraph, ScriptOp};
+use game_runtime::win32_game::InputState;
+use live_link::{LiveDocument, level::SculptStamp};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+mod panel;
+mod storage;
+pub(super) use panel::{ENTRY, hit};
+use storage::Kit;
+const MAX_ITEMS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Spawn,
+    Crystal,
+    Prop,
+    Rise,
+    Erase,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Enter,
+    Preview,
+    Select(Tool),
+    Place(i32, i32),
+    Undo,
+    Redo,
+    Save,
+    Open,
+    Play,
+    Move(i8, i8),
+    Reset,
+}
+use Action as A;
+#[derive(Clone, Default, PartialEq)]
+struct Layout(Vec<(Tool, i32, i32)>);
+
+impl Layout {
+    fn drop_at(&mut self, t: Tool, x: i32, z: i32) -> Result<(), String> {
+        if !(-44..=44).contains(&x) || !(-44..=44).contains(&z) || x % 2 != 0 || z % 2 != 0 {
+            return Err("Choose a 2 m grid point".into());
+        }
+        let pos = self.0.iter().position(|&(_, u, v)| u == x && v == z);
+        if t == Tool::Erase {
+            self.0.remove(pos.ok_or("Nothing to erase here")?);
+            return Ok(());
+        }
+        if pos.is_some() {
+            return Err("Cell occupied".into());
+        }
+        if t == Tool::Spawn {
+            self.0.retain(|(k, ..)| *k != Tool::Spawn);
+        }
+        if self.0.len() >= MAX_ITEMS {
+            return Err("Level full (64 marks)".into());
+        }
+        self.0.push((t, x, z));
+        Ok(())
+    }
+    fn build(&self, hero: AssetId) -> Result<HabitProject, String> {
+        let mut scene = SceneEditor::new();
+        scene.set_brush(6., 0.5);
+        for &(kind, x, z) in &self.0 {
+            let point = [x as f64, 0., z as f64];
+            let name = match kind {
+                Tool::Spawn => "spawn",
+                Tool::Crystal => "crystal",
+                Tool::Prop => "prop",
+                Tool::Rise => {
+                    scene.add_sculpt_stamp(SculptStamp {
+                        center: point.map(|a| a as f32),
+                        radius: scene.brush_radius,
+                        delta_y: scene.brush_strength,
+                    });
+                    continue;
+                }
+                Tool::Erase => return Err("Invalid layout".into()),
+            };
+            let id = scene.create_node(format!("{name}_{}_{}", x, z), None, point, 10.);
+            scene.set_instance_override(id, "kind", name)?;
+            if kind == Tool::Spawn {
+                scene.nodes.get_mut(&id).unwrap().asset_id = Some(hero);
+            }
+        }
+        let mut sprint = ScriptGraph::default();
+        let output = sprint.add_node(ScriptOp::Param("collected".into()));
+        Ok(HabitProject {
+            scene,
+            name: "Studio Trail".to_string(),
+            sprint,
+            output,
+        })
+    }
+}
+
+pub(super) struct Editor {
+    folder: Option<PathBuf>,
+    visible: bool,
+    tool: Tool,
+    history: Vec<Layout>,
+    cursor: usize,
+    saved: Layout,
+    kit: Option<Kit>,
+    playing: Option<Box<game_editor::HabitPie>>,
+    pixels: Vec<u8>,
+}
+
+impl Editor {
+    fn blank(folder: Option<PathBuf>) -> Self {
+        Self {
+            folder,
+            visible: true,
+            tool: Tool::Spawn,
+            history: vec![Layout::default()],
+            cursor: 0,
+            saved: Layout::default(),
+            kit: None,
+            playing: None,
+            pixels: Vec::new(),
+        }
+    }
+    fn root(&self) -> PathBuf {
+        self.folder
+            .clone()
+            .unwrap_or_else(|| resolve_scratch_file(""))
+    }
+    fn current(&self) -> &Layout {
+        &self.history[self.cursor]
+    }
+    pub(super) fn dirty(&self) -> bool {
+        self.current() != &self.saved
+    }
+    fn play_frame(&mut self, input: Option<InputState>) -> Result<String, String> {
+        let pie = self.playing.as_mut().ok_or("Start Play before moving")?;
+        if let Some(input) = input {
+            for _ in 0..10 {
+                pie.step(&input);
+            }
+        }
+        let kit = self.kit.as_mut().ok_or("Missing artwork")?;
+        self.pixels.resize(640 * 360 * 4, 0);
+        if let Err(message) = pie.render(&mut kit.doc, &mut self.pixels, 640, 360) {
+            self.playing = None;
+            return Err(message);
+        }
+        let score = pie.game().score();
+        let total = pie.game().crystals.len();
+        Ok(format!(
+            "Crystals {score}/{total}   {}",
+            if score == total {
+                "Trail complete"
+            } else if pie.sprint_enabled() {
+                "Sprint unlocked"
+            } else {
+                "Collect one to sprint"
+            }
+        ))
+    }
+}
+
+impl DesktopStudioApp {
+    /// Opening a folder leaves its files alone until the user chooses Open Last.
+    pub fn open_trail_folder(&mut self, dir: &Path) -> Result<(), String> {
+        if self.playtest.is_some() || self.habit.as_ref().is_some_and(|e| e.dirty()) {
+            return Err("Stop playtesting and save the current level first".into());
+        }
+        crate::audio_mix::local(dir)?;
+        let dir = dir.canonicalize().map_err(|e| e.to_string())?;
+        crate::audio_mix::local(&dir)?;
+        if !dir.is_dir() {
+            return Err("Choose a project folder".into());
+        }
+        self.select_view(StudioMode::Engine);
+        self.habit = Some(Box::new(Editor::blank(Some(dir))));
+        self.mode_status = "Habit  /  Open Last or place a spawn and a crystal".into();
+        Ok(())
+    }
+
+    pub(super) fn showing_habit(&self) -> bool {
+        self.showing_game() && self.habit.as_ref().is_some_and(|h| h.visible)
+    }
+    pub(super) fn habit_event(&mut self, event: HostEvent) -> Result<bool, String> {
+        use HostEvent as E;
+        let a = match event {
+            E::SelectStudio(_) | E::FunctionKey(_) | E::Click { .. } | E::Close => {
+                return Ok(false);
+            }
+            E::ViewportPointerDown {
+                x,
+                y,
+                right_button: false,
+                ..
+            } => {
+                self.click_mode_ui(x, y)?;
+                return Ok(true);
+            }
+            E::Undo => A::Undo,
+            E::Redo => A::Redo,
+            E::SaveLevel => A::Save,
+            E::LoadLevel => A::Open,
+            E::TogglePlaytest => A::Play,
+            E::PlaytestMove { forward, right } => A::Move(forward as i8, right as i8),
+            E::PackagePortableGame
+            | E::ExportAndPlayLevel
+            | E::QuickSaveSession
+            | E::QuickLoadSession => {
+                self.mode_status = "Use Save Copy or Open Last for this level".into();
+                return Ok(true);
+            }
+            _ => return Ok(true),
+        };
+        self.dispatch_ui_action(ModeUiAction::Habit(a))?;
+        Ok(true)
+    }
+
+    pub(super) fn habit_action(&mut self, a: Action) -> Result<(), String> {
+        if !self.showing_game() || self.workspace.active_mode != StudioMode::Engine {
+            return Err("Switch to Engine first".into());
+        }
+        if a == A::Enter {
+            self.habit
+                .get_or_insert_with(|| Box::new(Editor::blank(None)))
+                .visible = true;
+            self.mode_status = "Habit  /  Place a spawn and at least one crystal".into();
+            return Ok(());
+        }
+        if !self.showing_habit() {
+            return Err("Open Level Editor first".into());
+        }
+        let need_art =
+            self.habit.as_ref().is_some_and(|e| e.kit.is_none()) && matches!(a, A::Save | A::Play);
+        let art = if need_art {
+            Some(self.capture_material_project()?)
+        } else {
+            None
+        };
+        let e = self.habit.as_mut().ok_or("Open Level Editor first")?;
+        if e.playing.is_some() && !matches!(a, A::Play | A::Move(..) | A::Preview) {
+            return Err("Stop Play before editing".into());
+        }
+        self.mode_status = match a {
+            A::Enter => unreachable!(),
+            A::Preview => {
+                e.visible = false;
+                e.playing = None;
+                "Preview".into()
+            }
+            A::Select(t) => {
+                e.tool = t;
+                format!("Tool  /  {t:?}")
+            }
+            A::Place(x, z) => {
+                let mut next = e.current().clone();
+                next.drop_at(e.tool, x, z)?;
+                e.history.truncate(e.cursor + 1);
+                e.history.push(next);
+                if e.history.len() > 65 {
+                    e.history.remove(0);
+                }
+                e.cursor = e.history.len() - 1;
+                format!("{:?}  /  X {x} m    Z {z} m", e.tool)
+            }
+            A::Undo => {
+                e.cursor = e.cursor.checked_sub(1).ok_or("Nothing to undo")?;
+                "Undone".into()
+            }
+            A::Redo => {
+                if e.cursor + 1 >= e.history.len() {
+                    return Err("Nothing to redo".into());
+                }
+                e.cursor += 1;
+                "Redone".into()
+            }
+            A::Reset => {
+                if e.dirty() {
+                    return Err("Save your changes first".into());
+                }
+                **e = Editor::blank(e.folder.take());
+                "Blank field".into()
+            }
+            A::Open => {
+                if e.dirty() {
+                    return Err("Save your changes first".into());
+                }
+                let (layout, kit, n) = Kit::open(&e.root())?;
+                **e = Editor {
+                    history: vec![layout.clone()],
+                    saved: layout,
+                    kit: Some(kit),
+                    ..Editor::blank(e.folder.take())
+                };
+                format!("Opened trail-{n:03}")
+            }
+            A::Play if e.playing.is_some() => {
+                e.playing = None;
+                "Play stopped".into()
+            }
+            A::Save | A::Play => {
+                let layout = e.current().clone();
+                if !layout.0.iter().any(|v| v.0 == Tool::Spawn) {
+                    return Err("Place a spawn".into());
+                }
+                if !layout.0.iter().any(|v| v.0 == Tool::Crystal) {
+                    return Err("Place at least one crystal".into());
+                }
+                let root = e.root();
+                let mut new = art.map(Kit::new).transpose()?;
+                let kit = new.as_mut().or(e.kit.as_mut()).ok_or("Missing artwork")?;
+                let result = if a == A::Save {
+                    let n = kit.save(&layout, &root)?;
+                    e.saved = layout;
+                    format!(
+                        "Saved trail-{n:03} in {}",
+                        if e.folder.is_some() {
+                            "project folder"
+                        } else {
+                            "temporary scratch"
+                        }
+                    )
+                } else {
+                    e.playing = Some(Box::new(layout.build(kit.hero)?.start_pie(&mut kit.doc)?));
+                    String::new()
+                };
+                if let Some(kit) = new {
+                    e.kit = Some(kit)
+                }
+                if a == A::Play {
+                    e.play_frame(None)?
+                } else {
+                    result
+                }
+            }
+            A::Move(f, r) => e.play_frame(Some(InputState {
+                forward: f > 0,
+                backward: f < 0,
+                right: r > 0,
+                left: r < 0,
+                sprint: true,
+                ..Default::default()
+            }))?,
+        };
+        Ok(())
+    }
+}
