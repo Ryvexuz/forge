@@ -91,6 +91,83 @@ fn relocated_executable_owns_its_native_configuration() {
 }
 
 #[test]
+fn opted_in_harness_is_a_fallback_for_relocated_executables() {
+    const CHILD: &str = "FOUNDATION_NATIVE_HARNESS_CASE";
+    if let Ok(case) = std::env::var(CHILD) {
+        let exe = std::env::current_exe().unwrap();
+        let app = exe.parent().unwrap().parent().unwrap();
+        let root = app.parent().unwrap();
+        let manifest = root.join("source");
+        let (source, expected) = match case.as_str() {
+            "manifest" => (
+                Some(manifest.to_str().unwrap()),
+                manifest.join("source-sdk"),
+            ),
+            "cwd" => (None, root.join("cwd/work-sdk")),
+            "harness" => (None, app.join("harness-sdk")),
+            "packaged" => (Some(manifest.to_str().unwrap()), app.join("packaged-sdk")),
+            _ => panic!("unexpected harness scenario"),
+        };
+        let resolved = resolve_from_manifest_or_cwd(NativeLib::Base, source).unwrap();
+        assert_eq!(resolved, expected);
+        println!("selected {case}");
+        return;
+    }
+
+    let tmp = TempDir::new("relocated_harness");
+    let app = tmp.path().join("app");
+    let bin = app.join("bin");
+    let cwd = tmp.path().join("cwd");
+    let source = tmp.path().join("source");
+    for dir in [&bin, &cwd, &source] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        app.join(HARNESS_CONFIG_FILE),
+        r#"native_dir = "harness-sdk""#,
+    )
+    .unwrap();
+    fs::write(bin.join(CONFIG_FILE), "[crate]\nname = \"demo\"").unwrap();
+    // A local file without the key prevents inheriting the outer workspace harness.
+    fs::write(cwd.join(CONFIG_FILE), r#"scratch_dir = "scratch""#).unwrap();
+    fs::write(source.join(CONFIG_FILE), r#"native_dir = "source-sdk""#).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let copy = bin.join(exe.file_name().unwrap());
+    fs::copy(&exe, &copy).unwrap();
+    let mut failures = Vec::new();
+    for case in ["harness", "manifest", "cwd", "packaged"] {
+        if case == "manifest" {
+            fs::write(cwd.join(CONFIG_FILE), r#"native_dir = "work-sdk""#).unwrap();
+        }
+        if case == "packaged" {
+            fs::write(app.join(CONFIG_FILE), r#"native_dir = "packaged-sdk""#).unwrap();
+        }
+        let output = std::process::Command::new(&copy)
+            .current_dir(&cwd)
+            .env(CHILD, case)
+            .env(FORGE_ALLOW_HARNESS_CONFIG_ENV, "1")
+            .env_remove(NativeLib::Base.env_var())
+            .env_remove(NativeLib::Base.compat_env_var())
+            .env_remove(FORGE_NATIVE_ROOT_ENV)
+            .args([
+                "--exact",
+                "opted_in_harness_is_a_fallback_for_relocated_executables",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if !output.status.success() || !stdout.contains(&format!("selected {case}")) {
+            failures.push(format!(
+                "{case}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(CONFIG_FILE, "forge.toml");
     assert_eq!(NativeLib::Base.env_var(), "FORGE_NATIVE_DIR");
