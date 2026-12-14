@@ -74,8 +74,6 @@ daw = { path = "../../domains/audio/daw" }
 rigid-body = { path = "../../domains/physics/rigid-body" }
 soft-body = { path = "../../domains/physics/soft-body" }
 path-tracer = { path = "../../domains/render/path-tracer" }
-
-[dev-dependencies]
 motion-graphics = { path = "../../domains/media/motion-graphics" }
 nle = { path = "../../domains/media/nle" }
 

@@ -9,6 +9,17 @@ use desktop_studio::{
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--cut") {
+        if args.len() != 2 || args[1].starts_with("--") {
+            eprintln!("Usage: broadsword-studio --cut <trusted-local-directory>");
+            std::process::exit(1);
+        }
+        if let Err(err) = desktop_studio::run_offline_cut(args[1].as_ref()) {
+            eprintln!("broadsword_studio: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--mix") {
         if args.len() != 2 || args[1].starts_with("--") {
             eprintln!("Usage: broadsword-studio --mix <local-project.daw>");
@@ -147,6 +158,7 @@ fn main() {
                 corrupt = true;
             }
             "--help" | "-h" => {
+                println!("broadsword-studio --cut <trusted-local-directory>\nEdit a Glass Orchard cut and export a new MOV.");
                 println!("broadsword-studio --mix <local-project.daw>\nOpen a four-strip recording for offline editing and export.");
                 println!("broadsword-studio --debug-rust <trusted-program> <source.rs>\nOpens a read-only preview. Select a line and click Break + Run to execute.");
                 println!(

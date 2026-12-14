@@ -16,6 +16,8 @@ pub mod game_preview;
 pub mod live_viewport;
 mod material_graph;
 mod media_export;
+mod media_cut;
+pub mod orchard;
 pub mod model_agent;
 mod model_editor;
 pub mod modes_ui;
@@ -191,6 +193,8 @@ pub struct DesktopStudioApp {
     saved_copper: Option<String>,
     mix: Option<audio_mix::AudioMix>,
     last_mix: Option<PathBuf>,
+    cut_editor: Option<media_cut::CutEditor>,
+    last_cut_dir: Option<PathBuf>,
     study: study_panel::StudyPanel,
     game_preview: Option<Box<game_preview::GamePreview>>,
     pub pie_audio_trigger: Option<u8>,
@@ -369,6 +373,8 @@ impl DesktopStudioApp {
             saved_copper: None,
             mix: None,
             last_mix: None,
+            cut_editor: None,
+            last_cut_dir: None,
             study: Default::default(),
             game_preview: None,
             pie_audio_trigger: None,
@@ -2031,6 +2037,17 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if self.showing_cut() {
+            return self.cut_action(action);
+        }
+        if self.cut_editor.is_some() && matches!(action,
+            ModeUiAction::MediaTogglePlay | ModeUiAction::MediaNextClip
+            | ModeUiAction::MediaTrimSelected(_) | ModeUiAction::MediaSplitClip
+            | ModeUiAction::MediaAdjustGain(_) | ModeUiAction::MediaScrub(_)
+            | ModeUiAction::MediaExportEdl | ModeUiAction::MediaExportMp4)
+        {
+            return Err("Close the cut before editing the timeline".into());
+        }
         if self.showing_mix() {
             return self.mix_action(action);
         }
@@ -2460,6 +2477,10 @@ impl DesktopStudioApp {
                     );
                 }
             }
+            ModeUiAction::MediaOpenCut | ModeUiAction::MediaCloseCut
+            | ModeUiAction::MediaSelectShot(_) | ModeUiAction::MediaAdjustDissolve(_)
+            | ModeUiAction::MediaCutUndo | ModeUiAction::MediaCutRedo
+            | ModeUiAction::MediaSaveCut | ModeUiAction::MediaRenderCut => return self.cut_action(action),
             ModeUiAction::MediaTogglePlay => {
                 self.workspace.interactive.media.toggle_play();
                 self.mode_status = if self.workspace.interactive.media.playing {
@@ -2640,6 +2661,10 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if self.showing_cut() || action == ModeUiAction::MediaOpenCut => {
+                self.mode_status = format!("Cut error: {message}");
+                Ok(())
+            }
             Err(message) if self.showing_mix() || action == ModeUiAction::AudioOpenMix => {
                 self.mode_status = format!("Mix error: {message}");
                 Ok(())
@@ -2674,7 +2699,9 @@ impl DesktopStudioApp {
             self.click_debug_panel(x, y);
             return Ok(true);
         }
-        let action = if self.showing_mix() {
+        let action = if self.showing_cut() {
+            media_cut::hit(x, y)
+        } else if self.showing_mix() {
             audio_mix::AudioMix::hit(x, y)
         } else if self.showing_study() {
             study_panel::StudyPanel::hit(x, y).map(ModeUiAction::StudyCommand)
@@ -3222,6 +3249,9 @@ impl DesktopStudioApp {
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
+        if self.showing_cut() {
+            return Err("Return to the timeline before running a preset".into());
+        }
         if self.showing_mix() {
             return Err("Return to the pattern before running a preset".into());
         }
@@ -3366,6 +3396,9 @@ impl DesktopStudioApp {
     }
 
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
+        if self.showing_cut() && y >= 52 {
+            return None; // The cut panel covers the bottom view shortcuts.
+        }
         if let Some(&(mode, ..)) = shell_context::VIEWS.iter().find(|(_, _, _, rect)| rect.contains(x, y)) {
             self.select_view(mode);
             return Some(self.active_studio);
@@ -3377,7 +3410,7 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
-        if self.showing_mix() {
+        if self.showing_cut() || self.showing_mix() {
             match ev {
                 HostEvent::SelectStudio(_) | HostEvent::FunctionKey(_) | HostEvent::Click { .. }
                 | HostEvent::Close => {}
@@ -3385,8 +3418,20 @@ impl DesktopStudioApp {
                     self.click_mode_ui(x,y)?;
                     return Ok(true);
                 }
+                HostEvent::Undo | HostEvent::Redo if self.showing_cut() => {
+                    self.dispatch_ui_action(if ev == HostEvent::Undo {
+                        ModeUiAction::MediaCutUndo
+                    } else {
+                        ModeUiAction::MediaCutRedo
+                    })?;
+                    return Ok(true);
+                }
                 HostEvent::SaveLevel => {
-                    self.dispatch_ui_action(ModeUiAction::AudioRenderMix)?;
+                    self.dispatch_ui_action(if self.showing_cut() {
+                        ModeUiAction::MediaSaveCut
+                    } else {
+                        ModeUiAction::AudioRenderMix
+                    })?;
                     return Ok(true);
                 }
                 _ => return Ok(true),
@@ -3875,7 +3920,7 @@ impl DesktopStudioApp {
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
         self.poll_debug_panel();
-        if self.showing_eda() || self.showing_mix() {
+        if self.showing_eda() || self.showing_mix() || self.showing_cut() {
             self.verify_invariants()?;
             self.frame_index += 1;
             return self.render_current_frame();
@@ -3946,6 +3991,13 @@ impl DesktopStudioApp {
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
+        if self.showing_cut() {
+            self.compose_current_frame(&camera_view);
+            if let Some(cut) = &self.cut_editor {
+                cut.present(&mut self.framebuffer, &self.mode_status);
+            }
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
         if self.showing_mix() {
             self.compose_current_frame(&camera_view);
             if let Some(mix) = &self.mix {
@@ -4733,7 +4785,18 @@ pub fn run_rust_debug(program: &Path, source: &Path) -> Result<(), String> {
 
 /// Start a CPU-only offline mix without opening an audio device.
 pub fn run_offline_mix(path: &Path) -> Result<(), String> {
-    run_window(None, None, None, None, None, false, None, Some(path))
+    run_window(None, None, None, None, None, false, None, Some(Offline::Mix(path)))
+}
+
+/// Open a trusted local film cut before creating the window. No live audio device.
+pub fn run_offline_cut(dir: &Path) -> Result<(), String> {
+    run_window(None, None, None, None, None, false, None, Some(Offline::Cut(dir)))
+}
+
+#[derive(Clone, Copy)]
+enum Offline<'a> {
+    Mix(&'a Path),
+    Cut(&'a Path),
 }
 
 fn run_window(
@@ -4744,12 +4807,20 @@ fn run_window(
     latency_csv_path: Option<&Path>,
     start_playtest: bool,
     debug: Option<(&Path, &Path)>,
-    mix_path: Option<&Path>,
+    offline: Option<Offline<'_>>,
 ) -> Result<(), String> {
-    let mut app = if let Some(path) = mix_path {
+    let mut app = if let Some(file) = offline {
         let mut app = DesktopStudioApp::new_cpu_preview();
-        app.select_studio(StudioId::Audio);
-        app.open_mix(path)?;
+        match file {
+            Offline::Mix(path) => {
+                app.select_studio(StudioId::Audio);
+                app.open_mix(path)?;
+            }
+            Offline::Cut(dir) => {
+                app.select_studio(StudioId::Media);
+                app.open_cut(dir)?;
+            }
+        }
         app
     } else {
         DesktopStudioApp::new()
@@ -4779,13 +4850,13 @@ fn run_window(
     }
     if let Some((program, source)) = debug {
         app.prepare_rust_debug(program, source)?;
-    } else if mix_path.is_none() {
+    } else if offline.is_none() {
         let _ = app.run_active_preset()?;
     }
     let mut latency_logger = latency_csv_path
         .map(LatencyCsvLogger::create_trace)
         .transpose()?;
-    let mut audio_out = if mix_path.is_none() { WinmmAudioOut::try_open(22_050, 2).ok() } else { None };
+    let mut audio_out = if offline.is_none() { WinmmAudioOut::try_open(22_050, 2).ok() } else { None };
     let mut last_audio_step: Option<usize> = None;
 
     while window.is_open() {

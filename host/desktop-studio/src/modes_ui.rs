@@ -96,6 +96,14 @@ pub enum ModeUiAction {
     AudioToggleStep { track: usize, step: usize },
     AudioPublishWav,
     // Media
+    MediaOpenCut,
+    MediaCloseCut,
+    MediaSelectShot(usize),
+    MediaAdjustDissolve(i8),
+    MediaCutUndo,
+    MediaCutRedo,
+    MediaSaveCut,
+    MediaRenderCut,
     MediaTogglePlay,
     MediaNextClip,
     MediaTrimSelected(f32),
@@ -241,6 +249,7 @@ pub const fn audio_track_mute_rect(track: usize) -> UiRect {
 }
 
 // Media rects
+const MEDIA_CUT_BTN: UiRect = UiRect::new(218, 308, 92, 18);
 pub const MEDIA_PLAY_BTN: UiRect = UiRect::new(32, 142, 50, 22);
 pub const MEDIA_CLIP_BTN: UiRect = UiRect::new(86, 142, 50, 22);
 pub const MEDIA_SPLIT_BTN: UiRect = UiRect::new(140, 142, 48, 22);
@@ -443,6 +452,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::MediaScrub(norm.clamp(0.0, 1.0)))
             } else if is_drag {
                 None
+            } else if MEDIA_CUT_BTN.contains(x, y) {
+                Some(ModeUiAction::MediaOpenCut)
             } else if MEDIA_PLAY_BTN.contains(x, y) {
                 Some(ModeUiAction::MediaTogglePlay)
             } else if MEDIA_CLIP_BTN.contains(x, y) {
@@ -1137,6 +1148,7 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
 }
 
 fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
+    draw_button(fb, MEDIA_CUT_BTN, "REOPEN CUT", accent, false);
     let media = &view.interactive.media;
     draw_button(
         fb,
@@ -1264,7 +1276,7 @@ fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         314,
         1,
         &format!(
-            "EDL:{}B | MP4:{}B | {:.1}S",
+            "EDL:{} MP4:{} {:.1}S",
             media.last_edl_bytes, media.last_mp4_bytes, ph_secs
         ),
         rgb(174, 212, 232),

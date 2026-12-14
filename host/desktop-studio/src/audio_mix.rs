@@ -27,7 +27,7 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn local(path: &Path) -> Result<(), String> {
+pub(super) fn local(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
         use std::path::Prefix;
