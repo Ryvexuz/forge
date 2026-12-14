@@ -18,7 +18,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-fn preview(model: &ModelScene) -> Result<ClusterDag, String> {
+pub(super) fn world_mesh(model: &ModelScene) -> Result<SourceMesh, String> {
     let scene = &model.file().scene;
     let index = scene
         .hierarchy
@@ -80,13 +80,17 @@ fn preview(model: &ModelScene) -> Result<ClusterDag, String> {
         .map(|n| [n.x as f32, n.y as f32, n.z as f32])
         .collect();
     let colors = vec![[0.72, 0.61, 0.45]; positions.len()];
-    let dag = ClusterDag::build(&SourceMesh {
+    Ok(SourceMesh {
         positions,
         normals,
         colors,
         indices,
         is_foliage: false,
-    });
+    })
+}
+
+fn preview(model: &ModelScene) -> Result<ClusterDag, String> {
+    let dag = ClusterDag::build(&world_mesh(model)?);
     let (center, radius) = crate::compute_dag_focus(&dag);
     if !radius.is_finite() || !center.iter().all(|v| v.is_finite()) {
         return Err("invalid model bounds".into());

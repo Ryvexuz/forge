@@ -28,7 +28,7 @@ use gpu::compute_rt::GpuPathTracer;
 use gpu::ray_query::{RayQueryInput, RayQueryInstance, RayQueryService};
 use gpu::rt_types::{
     GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuRtMaterial, GpuRtTriangle, GpuTextureAtlas,
-    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID, MAT_EMISSIVE,
+    GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, MAT_EMISSIVE,
     RayTracingBackend, RtCamera, RtEnvironment, RtLutDomain, RtRenderOptions, RtRenderParams,
     RtScene, RtToneMapMode,
 };
@@ -436,26 +436,7 @@ impl LiveViewportEngine {
     /// Updates materials and area light emissions in place without rebuilding BVH or meshes.
     pub fn sync_materials_and_lighting(&mut self, light_intensity: f32) -> Result<f64, String> {
         let t0 = Instant::now();
-        let scale = light_intensity.clamp(0.0, 20.0);
-        for (mat_idx, mat) in self.rt_scene.materials.iter_mut().enumerate() {
-            if mat.material_type == MAT_EMISSIVE
-                && let Some(base) = self.base_emissions.get(mat_idx)
-            {
-                mat.emission = [base[0] * scale, base[1] * scale, base[2] * scale];
-            }
-        }
-        for light in &mut self.rt_scene.lights {
-            let mat_id = self
-                .rt_scene
-                .triangles
-                .get(light.tri_index as usize)
-                .map(|t| t.material_id as usize);
-            if let Some(mid) = mat_id
-                && let Some(mat) = self.rt_scene.materials.get(mid)
-            {
-                light.emission = mat.emission;
-            }
-        }
+        apply_light_scale(&mut self.rt_scene, &self.base_emissions, light_intensity);
         // `rt_scene.bvh_dirty` stays false so `ensure_bvh_built` is skipped!
         self.path_tracer
             .upload_scene(&mut self.rt_scene)
@@ -1062,6 +1043,45 @@ fn build_live_object(
     }
 }
 
+fn apply_light_scale(scene: &mut RtScene, base_emissions: &[[f32; 3]], light_intensity: f32) {
+    let scale = light_intensity.clamp(0.0, 20.0);
+    for (mat_idx, mat) in scene.materials.iter_mut().enumerate() {
+        if mat.material_type == MAT_EMISSIVE
+            && let Some(base) = base_emissions.get(mat_idx)
+        {
+            mat.emission = [base[0] * scale, base[1] * scale, base[2] * scale];
+        }
+    }
+    for light in &mut scene.lights {
+        let mat_id = scene
+            .triangles
+            .get(light.tri_index as usize)
+            .map(|t| t.material_id as usize);
+        if let Some(mid) = mat_id
+            && let Some(mat) = scene.materials.get(mid)
+        {
+            light.emission = mat.emission;
+        }
+    }
+}
+
+/// Reproduce the next live beauty frame without mutating the editor or consuming its dirty flags.
+pub(super) fn freeze_scene(
+    scene: &RtScene,
+    objects: &[LiveSceneObject],
+    base_emissions: &[[f32; 3]],
+    inspector: &ViewportInspectorState,
+) -> Result<RtScene, String> {
+    let mut frozen = scene.clone();
+    if inspector.scene_tlas_dirty {
+        rebuild_world_triangles(objects, &mut frozen)?;
+    }
+    if inspector.material_dirty {
+        apply_light_scale(&mut frozen, base_emissions, inspector.lighting.light_intensity);
+    }
+    Ok(frozen)
+}
+
 fn rebuild_world_triangles(
     objects: &[LiveSceneObject],
     rt_scene: &mut RtScene,
@@ -1080,30 +1100,11 @@ fn rebuild_world_triangles(
             let t0 = xform_vec_norm(m, tri.t0);
             let t1 = xform_vec_norm(m, tri.t1);
             let t2 = xform_vec_norm(m, tri.t2);
-            rt_scene.triangles.push(GpuRtTriangle {
-                p0,
-                material_id: mat_id,
-                e1: sub3(p1, p0),
-                light_id: INVALID_ID,
-                e2: sub3(p2, p0),
-                flags: tri.flags,
-                n0,
-                tangent_sign: tri.tangent_sign,
-                n1,
-                _pad1: 0,
-                n2,
-                _pad2: 0,
-                t0,
-                _pad3: 0,
-                t1,
-                _pad4: 0,
-                t2,
-                _pad5: 0,
-                uv0: tri.uv0,
-                uv1: tri.uv1,
-                uv2: tri.uv2,
-                _pad6: [0, 0],
-            });
+            // The builder also invalidates area-light geometry and triangle IDs on a refit.
+            rt_scene.add_triangle_full(
+                p0, p1, p2, n0, n1, n2, t0, t1, t2, tri.tangent_sign,
+                tri.uv0, tri.uv1, tri.uv2, tri.flags, mat_id,
+            );
         }
     }
     rt_scene
@@ -1135,14 +1136,63 @@ fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    (foundation::vec::Vec3::from_array(a) - foundation::vec::Vec3::from_array(b)).to_array()
-}
-
-#[inline]
 fn normalize3(v: [f32; 3]) -> [f32; 3] {
     foundation::vec::Vec3::from_array(v)
         .try_normalize_scaled()
         .unwrap_or(foundation::vec::Vec3::new(0.0, 1.0, 0.0))
         .to_array()
+}
+#[test]
+fn background_snapshot_applies_pending_transform_and_light_without_touching_editor() {
+    let mut live = build_studio_showcase_scene().unwrap();
+    rebuild_world_triangles(&live.objects, &mut live.rt_scene).unwrap();
+    let count = live.rt_scene.triangles.len();
+    let floor = live.objects[0].transform.material_id;
+    let floor_min = |s: &RtScene| {
+        s.triangles
+            .iter()
+            .filter(|t| t.material_id == floor)
+            .map(|t| t.p0[0])
+            .reduce(f32::min)
+            .unwrap()
+    };
+    let before = floor_min(&live.rt_scene);
+    live.objects[0].transform.translation[0] += 2.25;
+    live.objects.last_mut().unwrap().transform.translation[1] += 1.25;
+    live.rt_scene.materials[1].roughness = 0.27;
+    let mut inspector = ViewportInspectorState::default();
+    inspector.mark_scene_transform_changed();
+    inspector.mark_material_or_lighting_changed();
+    inspector.lighting.light_intensity = 0.5;
+    let scene = freeze_scene(
+        &live.rt_scene,
+        &live.objects,
+        &live.base_emissions,
+        &inspector,
+    )
+    .unwrap();
+    assert!(inspector.scene_tlas_dirty && inspector.material_dirty);
+    assert_eq!(floor_min(&live.rt_scene), before);
+    assert_eq!(floor_min(&scene), before + 2.25);
+    assert_eq!(scene.triangles.len(), count);
+    live.rt_scene.materials[1].roughness = 0.95;
+    live.rt_scene.texture_atlas = GpuTextureAtlas::new();
+    assert_eq!(scene.materials[1].roughness, 0.27);
+    let sample = scene
+        .texture_atlas
+        .sample_rgba(live.albedo_tex_id, [0.04, 0.04], 0.);
+    assert!((sample[0] - 0.6105).abs() < 0.002, "checker {sample:?}");
+    let expected = live.base_emissions.last().unwrap().map(|v| v * 0.5);
+    assert_eq!(scene.lights.len(), 2);
+    for (id, light) in scene.lights.iter().enumerate() {
+        assert!(
+            (light.p0[1] - 4.45).abs() < 1e-5,
+            "stale area light {:?}",
+            light.p0
+        );
+        let tri = scene.triangles[light.tri_index as usize];
+        assert_eq!(tri.light_id, id as u32);
+        assert_eq!(light.p0, tri.p0);
+        assert_eq!(light.emission, expected);
+    }
 }

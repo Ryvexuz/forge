@@ -1,6 +1,7 @@
 //! Broadsword Studio desktop application host (`groups/shell/desktop-studio`).
 
 pub mod background_jobs;
+mod background_render;
 pub mod capability_pipeline;
 pub mod compositing;
 pub mod crash_agent;
@@ -261,7 +262,16 @@ impl DesktopStudioApp {
         Self::with_corrupt(false)
     }
 
+    /// Starts Preview without requesting a GPU adapter. GPU tools remain opt-in.
+    pub fn new_cpu_preview() -> Self {
+        Self::init_preview(false, false)
+    }
+
     pub fn with_corrupt(corrupt_mode: bool) -> Self {
+        Self::init_preview(corrupt_mode, true)
+    }
+
+    fn init_preview(corrupt_mode: bool, use_gpu: bool) -> Self {
         let presets = all_studio_presets();
         let initial = StudioId::Dcc;
         let initial_mode = presets
@@ -282,7 +292,7 @@ impl DesktopStudioApp {
 
         let gi_grid = build_terrain_gi_grid(&mutable_grid.dag);
 
-        let shared_gpu_ctx = gpu::shared_context().ok();
+        let shared_gpu_ctx = if use_gpu { gpu::shared_context().ok() } else { None };
         let mut gpu_vis = shared_gpu_ctx
             .as_ref()
             .and_then(|ctx| GpuVisBufferRenderer::with_context(ctx.clone()).ok());
@@ -1145,38 +1155,6 @@ impl DesktopStudioApp {
     }
 
     fn apply_sun_preset(&mut self, idx: usize, material: bool) {
-        struct SunPreset {
-            label: &'static str,
-            dir: [f32; 3],
-            sun_col: [f32; 3],
-            sky_col: [f32; 3],
-        }
-        const SUN_PRESETS: [SunPreset; 4] = [
-            SunPreset {
-                label: "MORNING",
-                dir: [0.45, 0.85, 0.30],
-                sun_col: [2.4, 2.25, 1.95],
-                sky_col: [0.45, 0.65, 0.95],
-            },
-            SunPreset {
-                label: "NOON",
-                dir: [0.10, 0.98, 0.15],
-                sun_col: [2.8, 2.75, 2.65],
-                sky_col: [0.55, 0.72, 1.00],
-            },
-            SunPreset {
-                label: "GOLDEN",
-                dir: [-0.78, 0.42, -0.46],
-                sun_col: [2.5, 1.65, 0.95],
-                sky_col: [0.40, 0.48, 0.78],
-            },
-            SunPreset {
-                label: "SUNSET",
-                dir: [0.85, 0.24, -0.47],
-                sun_col: [2.2, 1.15, 0.65],
-                sky_col: [0.28, 0.35, 0.68],
-            },
-        ];
         self.sun_angle_idx = idx % SUN_PRESETS.len();
         let p = &SUN_PRESETS[self.sun_angle_idx];
         // The hero is lit by the same environment whether loaded before
@@ -2797,9 +2775,12 @@ impl DesktopStudioApp {
     }
 
     pub fn set_viewport_quality_mode(&mut self, mode: ViewportQualityMode) -> Result<(), String> {
-        self.viewport_inspector.quality_mode = mode;
         if mode == ViewportQualityMode::PathTraced {
+            if self.vis_scene_source == VisBufferSceneSource::ImportedMesh {
+                return Err("Live path tracing cannot display this mesh. Use Preview for model renders.".into());
+            }
             let _ = self.ensure_live_viewport()?;
+            self.viewport_inspector.quality_mode = mode;
             self.viewport_inspector.reset_accumulation();
             if self.viewport_inspector.selected_object_id.is_none() {
                 self.select_viewport_object(Some(2)); // Default focus on GoldSphere
@@ -2809,6 +2790,7 @@ impl DesktopStudioApp {
                 self.viewport_inspector.accum.active_rt_backend
             );
         } else {
+            self.viewport_inspector.quality_mode = mode;
             self.mode_status = "viewport: PREVIEW".to_string();
         }
         Ok(())
@@ -3063,91 +3045,6 @@ impl DesktopStudioApp {
             self.set_viewport_lighting(intensity, exposure, None);
         }
         Ok(())
-    }
-
-    /// Spawns a decoupled background GPU path-tracing job that owns its own GPU/OCIO context and
-    /// survives minimizing or closing the viewport window cleanly.
-    pub fn spawn_background_render_job(
-        &mut self,
-        width: u32,
-        height: u32,
-        spp: u32,
-        out_png_path: Option<PathBuf>,
-    ) -> Result<u64, String> {
-        let camera = self.viewport_inspector.camera.clone();
-        let exposure_ev = self.viewport_inspector.lighting.exposure_ev;
-        let aces_ocio = self.viewport_inspector.lighting.aces_ocio_enabled;
-        let job_id = self.bg_pool.spawn_job(
-            format!("bg-rt-{width}x{height}@{spp}spp"),
-            move |ctx| {
-                ctx.set_progress(0.1, "initializing decoupled GPU RT");
-                let mut engine = LiveViewportEngine::new(None)?;
-                if ctx.is_cancelled() {
-                    return Ok("cancelled".to_string());
-                }
-                let rt_cam = live_viewport::orbit_to_rt_camera(&camera);
-                let mut last_bytes = 0usize;
-                for s in 0..spp.max(1) {
-                    if ctx.is_cancelled() {
-                        return Ok("cancelled".to_string());
-                    }
-                    let opt = gpu::rt_types::RtRenderOptions {
-                        params: gpu::rt_types::RtRenderParams {
-                            width,
-                            height,
-                            samples_per_dispatch: 1,
-                            sample_offset: s,
-                            max_bounces: 4,
-                            base_seed: 777,
-                            reset_accum: s == 0,
-                            exposure_scale: 1.0,
-                            tone_map: if aces_ocio {
-                                gpu::rt_types::RtToneMapMode::Lut3D
-                            } else {
-                                gpu::rt_types::RtToneMapMode::AcesFilmic
-                            },
-                            readback_hdr: false,
-                        },
-                        exposure_ev,
-                        white_balance_temp_k: 6500.0,
-                        white_balance_tint: 0.0,
-                        output_aovs: false,
-                        readback_display: true,
-                    };
-                    let out = engine
-                        .path_tracer
-                        .render_with_options(&rt_cam, &engine.env, &opt)
-                        .map_err(|e| format!("bg render failed: {e}"))?;
-                    last_bytes = out.display_rgba8.len();
-                    ctx.set_progress(
-                        0.15 + 0.8 * ((s + 1) as f32 / spp.max(1) as f32),
-                        format!("sample {}/{}", s + 1, spp.max(1)),
-                    );
-                    if s + 1 == spp.max(1)
-                        && let Some(ref path) = out_png_path
-                    {
-                        let png = export_rgba_png_bytes(width, height, &out.display_rgba8)?;
-                        if let Some(parent) = path.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        std::fs::write(path, &png)
-                            .map_err(|e| format!("write bg PNG {}: {e}", path.display()))?;
-                    }
-                }
-                Ok(format!(
-                    "completed {}x{}@{}spp ({} bytes, {})",
-                    width,
-                    height,
-                    spp.max(1),
-                    last_bytes,
-                    engine.active_rt_backend_label()
-                ))
-            },
-        )?;
-        self.viewport_inspector.background_jobs = self.bg_pool.snapshot();
-        Ok(job_id)
     }
 
     /// Spawns a decoupled background `rigid-body` simulation job surviving window minimize/close.
@@ -4053,6 +3950,39 @@ impl DesktopStudioApp {
         render_studio_frame(&mut self.framebuffer, &state);
     }
 }
+
+struct SunPreset {
+    label: &'static str,
+    dir: [f32; 3],
+    sun_col: [f32; 3],
+    sky_col: [f32; 3],
+}
+const SUN_PRESETS: [SunPreset; 4] = [
+    SunPreset {
+        label: "MORNING",
+        dir: [0.45, 0.85, 0.30],
+        sun_col: [2.4, 2.25, 1.95],
+        sky_col: [0.45, 0.65, 0.95],
+    },
+    SunPreset {
+        label: "NOON",
+        dir: [0.10, 0.98, 0.15],
+        sun_col: [2.8, 2.75, 2.65],
+        sky_col: [0.55, 0.72, 1.00],
+    },
+    SunPreset {
+        label: "GOLDEN",
+        dir: [-0.78, 0.42, -0.46],
+        sun_col: [2.5, 1.65, 0.95],
+        sky_col: [0.40, 0.48, 0.78],
+    },
+    SunPreset {
+        label: "SUNSET",
+        dir: [0.85, 0.24, -0.47],
+        sun_col: [2.2, 1.15, 0.65],
+        sky_col: [0.28, 0.35, 0.68],
+    },
+];
 
 fn build_terrain_gi_grid(dag: &ClusterDag) -> VoxelGiGrid {
     build_terrain_gi_grid_with_sun(
