@@ -68,7 +68,7 @@ fn err(e: std::io::Error) -> String {
 }
 
 pub(super) struct Kit {
-    art: StudioSessionData,
+    pub(super) art: StudioSessionData,
     pub(super) hero: AssetId,
     pub(super) doc: LiveDocument,
 }

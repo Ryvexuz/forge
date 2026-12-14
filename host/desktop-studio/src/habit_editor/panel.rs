@@ -11,7 +11,7 @@ const WHITE: u32 = rgb(231, 238, 248);
 const DIM: u32 = rgb(155, 178, 203);
 const PANEL: u32 = rgb(24, 34, 49);
 const MAP: UiRect = UiRect::new(390, 96, 540, 540);
-const BUTTONS: [(UiRect, &str, Action); 13] = [
+const BUTTONS: [(UiRect, &str, Action); 14] = [
     (
         UiRect::new(44, 135, 204, 36),
         "SPAWN",
@@ -39,6 +39,7 @@ const BUTTONS: [(UiRect, &str, Action); 13] = [
     (UiRect::new(1028, 151, 196, 36), "SAVE COPY", A::Save),
     (UiRect::new(1028, 200, 196, 36), "OPEN LAST", A::Open),
     (UiRect::new(1028, 249, 196, 36), "NEW FIELD", A::Reset),
+    (UiRect::new(1028, 298, 196, 36), "EXPORT GAME", A::Export),
     (
         UiRect::new(1028, 564, 196, 40),
         "BACK TO PREVIEW",
@@ -94,6 +95,9 @@ impl Editor {
                 A::Undo => !playing && self.cursor > 0,
                 A::Redo => !playing && self.cursor + 1 < self.history.len(),
                 A::Move(..) => playing,
+                A::Export => {
+                    !playing && !self.dirty() && self.saved_run.is_some() && self.folder.is_some()
+                }
                 _ => !playing,
             };
             draw_button(
@@ -117,6 +121,15 @@ impl Editor {
                 "First pickup enables",
                 "automatic sprint.",
             ]
+        } else if self.saved_run.is_some() && !self.dirty() && self.folder.is_some() {
+            [
+                "RUN SAVED",
+                "Add master.wav to",
+                "the project folder.",
+                "44.1 or 48 kHz",
+                "16-bit stereo",
+                "Up to 60 seconds.",
+            ]
         } else {
             [
                 "FIELD   /   2 M GRID",
@@ -130,7 +143,7 @@ impl Editor {
         for (i, line) in info.iter().enumerate() {
             fb.draw_text(
                 1028,
-                325 + i as i32 * 23,
+                353 + i as i32 * 21,
                 1,
                 line,
                 if i == 0 { MINT } else { WHITE },

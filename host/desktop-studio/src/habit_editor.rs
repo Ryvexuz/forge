@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod export;
 mod panel;
 mod storage;
 pub(super) use panel::{ENTRY, hit};
@@ -40,6 +41,7 @@ pub enum Action {
     Undo,
     Redo,
     Save,
+    Export,
     Open,
     Play,
     Move(i8, i8),
@@ -114,6 +116,7 @@ pub(super) struct Editor {
     history: Vec<Layout>,
     cursor: usize,
     saved: Layout,
+    slot: u16,
     saved_run: Option<String>,
     completed: Option<(Layout, String)>,
     recording: Recording,
@@ -131,6 +134,7 @@ impl Editor {
             history: vec![Layout::default()],
             cursor: 0,
             saved: Layout::default(),
+            slot: 0,
             saved_run: None,
             completed: None,
             recording: Recording::default(),
@@ -271,6 +275,10 @@ impl DesktopStudioApp {
         if !self.showing_habit() {
             return Err("Open Level Editor first".into());
         }
+        if a == A::Export {
+            self.mode_status = self.export_trail_game()?;
+            return Ok(());
+        }
         let need_art =
             self.habit.as_ref().is_some_and(|e| e.kit.is_none()) && matches!(a, A::Save | A::Play);
         let art = if need_art {
@@ -283,7 +291,7 @@ impl DesktopStudioApp {
             return Err("Stop Play before editing".into());
         }
         self.mode_status = match a {
-            A::Enter => unreachable!(),
+            A::Enter | A::Export => unreachable!(),
             A::Preview => {
                 e.visible = false;
                 e.playing = None;
@@ -330,11 +338,18 @@ impl DesktopStudioApp {
                 **e = Editor {
                     history: vec![layout.clone()],
                     saved: layout,
+                    slot: n,
                     saved_run,
                     kit: Some(kit),
                     ..Editor::blank(e.folder.take())
                 };
-                format!("Opened trail-{n:03}")
+                if e.saved_run.is_some() {
+                    format!(
+                        "Opened trail-{n:03} with a verified run. Add master.wav to the project folder to export."
+                    )
+                } else {
+                    format!("Opened trail-{n:03}")
+                }
             }
             A::Play if e.playing.is_some() => {
                 e.playing = None;
@@ -355,6 +370,7 @@ impl DesktopStudioApp {
                     let kit = new.as_ref().or(e.kit.as_ref()).ok_or("Missing artwork")?;
                     let n = kit.save(&layout, &root, run.as_deref())?;
                     e.saved = layout;
+                    e.slot = n;
                     e.saved_run = run;
                     e.completed = None;
                     format!(

@@ -286,3 +286,163 @@ fn completed_run_survives_a_copy_and_stops_at_the_pickup_tick() {
             .contains("checksum")
     );
 }
+
+#[test]
+fn portable_source_keeps_the_saved_canvas_and_real_strafe_inputs() {
+    use desktop_studio::habit_editor::{Action::*, Tool};
+    let dir = unique_dir();
+    let dest = dir.join("inputs");
+    let mut app = App::new_cpu_preview();
+    app.execute_mode_ui_action(UI::ImageApplyProcGraph).unwrap();
+    let original = app.workspace.interactive.paint.pixels.clone();
+    app.open_trail_folder(&dir).unwrap();
+    let cmd = |a: &mut App, op| a.execute_mode_ui_action(UI::Habit(op)).unwrap();
+    for op in [
+        Place(0, 10),
+        Select(Tool::Crystal),
+        Place(0, 0),
+        Place(8, 0),
+        Save,
+    ] {
+        cmd(&mut app, op);
+    }
+    click(&mut app, 1100, 316);
+    assert!(
+        app.mode_status.contains("Finish the trail"),
+        "{}",
+        app.mode_status
+    );
+    cmd(&mut app, Play);
+    // X to back up, then W to the first pickup and D across the field.
+    cmd(&mut app, Move(-1, 0));
+    for _ in 0..6 {
+        cmd(&mut app, Move(1, 0));
+    }
+    assert!(app.mode_status.contains("1/2"), "{}", app.mode_status);
+    for _ in 0..5 {
+        cmd(&mut app, Move(0, 1));
+    }
+    assert!(app.mode_status.contains("2/2"), "{}", app.mode_status);
+    cmd(&mut app, Play);
+    assert!(
+        app.stage_trail_game(&dest)
+            .unwrap_err()
+            .contains("Save Copy")
+    );
+    cmd(&mut app, Save);
+    let mut other = App::new_cpu_preview();
+    other.open_trail_folder(&dir).unwrap();
+    cmd(&mut other, Open);
+    click(&mut other, 1100, 316);
+    assert!(
+        other.mode_status.contains("master.wav"),
+        "{}",
+        other.mode_status
+    );
+    let master = dir.join("master.wav");
+    fs::write(&master, mediaio::encode_pcm16_wav_bytes(44100, &[1; 300])).unwrap();
+    assert!(
+        other
+            .stage_trail_game(&dest)
+            .unwrap_err()
+            .contains("stereo")
+    );
+    assert!(!dest.exists());
+    let stereo = [1000i16, -2100].repeat(735);
+    fs::write(
+        &master,
+        mediaio::encode_pcm16_stereo_wav_bytes(44100, &stereo),
+    )
+    .unwrap();
+    other.stage_trail_game(&dest).unwrap();
+    assert_eq!(
+        fs::read(dest.join("music.s16le")).unwrap(),
+        stereo
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fs::read(dest.join("hero.rgba")).unwrap(),
+        original.as_flattened()
+    );
+    assert!(
+        other
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("textures://hero/painted_albedo.png")
+            .is_none()
+    );
+    let saved = dir.join("trail-002");
+    let recorded = fs::read_to_string(saved.join("run.txt")).unwrap();
+    assert!(
+        fs::read_to_string(dest.join("controls.txt"))
+            .unwrap()
+            .ends_with(&recorded)
+    );
+    let inputs = game_editor::HabitProject::replay_inputs(&recorded).unwrap();
+    assert!(inputs[..10].iter().all(|i| i.backward && !i.forward));
+    assert!(inputs[10..70].iter().all(|i| i.forward && !i.right));
+    assert!(
+        inputs.len() > 70
+            && inputs[70..]
+                .iter()
+                .all(|i| i.right && i.sprint && !i.forward)
+    );
+    let level = fs::read_to_string(saved.join("level.habit")).unwrap();
+    let mut run = game_editor::HabitProject::from_text(&level)
+        .unwrap()
+        .start_pie(&mut app.workspace.context.doc)
+        .unwrap();
+    let mut pickups = Vec::new();
+    for (t, input) in inputs.iter().enumerate() {
+        assert!(run.game().score() < 2);
+        run.step(input);
+        if run.game().score() > pickups.len() {
+            pickups.push(t + 1);
+        }
+    }
+    assert_eq!(pickups, [63, 93]);
+    println!(
+        "strafe pickups {pickups:?}, end {:?}",
+        run.game().player_pos
+    );
+    let fresh = dir.join("new");
+    // Even with a recomputed checksum a recording must finish on its last tick.
+    let hashes = fs::read_to_string(saved.join("hashes.txt")).unwrap();
+    for (bad, reason) in [
+        ("10 W+\n".to_owned(), "Incomplete"),
+        (format!("{recorded}1 D+\n"), "after the final pickup"),
+    ] {
+        let seal = hashes.replace(
+            &asset_db::sha256_hex(recorded.as_bytes()),
+            &asset_db::sha256_hex(bad.as_bytes()),
+        );
+        fs::write(saved.join("hashes.txt"), seal).unwrap();
+        fs::write(saved.join("run.txt"), bad).unwrap();
+        let error = other.stage_trail_game(&fresh).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert!(!fresh.exists());
+    }
+    fs::write(saved.join("hashes.txt"), hashes).unwrap();
+    fs::write(saved.join("run.txt"), recorded).unwrap();
+    fs::write(saved.join("art.bssession"), b"bad art").unwrap();
+    assert!(
+        other
+            .stage_trail_game(&fresh)
+            .unwrap_err()
+            .contains("checksum")
+    );
+    assert!(!fresh.exists());
+    // A different editor's newer, valid copy must not silently replace ours.
+    cmd(&mut app, Save);
+    assert!(
+        other
+            .stage_trail_game(&fresh)
+            .unwrap_err()
+            .contains("Open Last")
+    );
+    assert!(!fresh.exists());
+}
