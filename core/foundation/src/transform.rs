@@ -69,13 +69,30 @@ macro_rules! impl_transform {
                 self.rotation.rotate_vec(scaled)
             }
 
-            /// Compose `self * rhs` (apply `rhs` first, then `self`).
-            /// Exact TRS composition holds when `self.scale` is uniform (or `rhs.rotation` is identity);
-            /// for general non-uniform scales this falls back to matrix composition and rejects shear.
+            fn checked(self) -> Result<Self, TransformError> {
+                if !self.translation.is_finite() || !self.rotation.norm_sq().is_finite() || !self.scale.is_finite() {
+                    return Err(TransformError::NonFinite);
+                }
+                if self.scale.x.abs() <= $scale_eps
+                    || self.scale.y.abs() <= $scale_eps
+                    || self.scale.z.abs() <= $scale_eps
+                {
+                    return Err(TransformError::ZeroScale);
+                }
+                Ok(self)
+            }
+
+            // Only a scalar multiple of the identity commutes with every rotation.
+            // An absolute tolerance here misclassifies small anisotropic scales.
+            fn uniform_scale(self) -> bool {
+                self.scale.x == self.scale.y && self.scale.y == self.scale.z
+            }
+
+            /// Compose self * rhs (apply rhs first). Reject any resulting shear.
             pub fn try_compose(self, rhs: Self) -> Result<Self, TransformError> {
-                let uniform_parent = (self.scale.x - self.scale.y).abs() <= $shear_tol
-                    && (self.scale.y - self.scale.z).abs() <= $shear_tol;
-                if uniform_parent {
+                self.checked()?;
+                rhs.checked()?;
+                if self.uniform_scale() {
                     let translation = self.transform_point(rhs.translation);
                     let rotation = (self.rotation * rhs.rotation).normalize();
                     let scale = $vec3::new(
@@ -83,35 +100,32 @@ macro_rules! impl_transform {
                         self.scale.y * rhs.scale.y,
                         self.scale.z * rhs.scale.z,
                     );
-                    Ok(Self::new(translation, rotation, scale))
+                    Self::new(translation, rotation, scale).checked()
                 } else {
                     Self::from_mat4(self.to_mat4() * rhs.to_mat4())
                 }
             }
 
-            /// Compute inverse TRS transform. Fails if any scale component is zero.
+            /// Compute the inverse if it is representable without shear.
+            /// Both the input and its reciprocal must clear the scale threshold
+            /// used by from_mat4 and try_compose.
             pub fn try_inverse(self) -> Result<Self, TransformError> {
-                if self.scale.x.abs() <= $scale_eps
-                    || self.scale.y.abs() <= $scale_eps
-                    || self.scale.z.abs() <= $scale_eps
-                {
-                    return Err(TransformError::ZeroScale);
-                }
+                self.checked()?;
                 let inv_scale = $vec3::new(1.0 / self.scale.x, 1.0 / self.scale.y, 1.0 / self.scale.z);
                 let inv_rot = self.rotation.inverse().normalize();
-                let uniform = (self.scale.x - self.scale.y).abs() <= $shear_tol
-                    && (self.scale.y - self.scale.z).abs() <= $shear_tol;
-                if uniform {
+                if self.uniform_scale() {
                     let rotated = inv_rot.rotate_vec(-self.translation);
                     let translation = $vec3::new(
                         rotated.x * inv_scale.x,
                         rotated.y * inv_scale.y,
                         rotated.z * inv_scale.z,
                     );
-                    Ok(Self::new(translation, inv_rot, inv_scale))
+                    Self::new(translation, inv_rot, inv_scale).checked()
                 } else {
-                    let mat_inv = self.to_mat4().inverse().ok_or(TransformError::ZeroScale)?;
-                    Self::from_mat4(mat_inv)
+                    // (R S)^-1 = S^-1 R^-1. Form it directly so a small but
+                    // well-conditioned scale is not rejected by a determinant cutoff.
+                    let linear = $mat3::from_diagonal(inv_scale) * inv_rot.to_mat3();
+                    Self::from_mat4($mat4::from_mat3_translation(linear, linear * -self.translation))
                 }
             }
 
@@ -143,9 +157,18 @@ macro_rules! impl_transform {
                 let c0 = m.cols[0].truncate();
                 let c1 = m.cols[1].truncate();
                 let c2 = m.cols[2].truncate();
-                let sx = c0.length();
-                let sy = c1.length();
-                let mut sz = c2.length();
+                // Keep the ordinary path, but avoid overflow when the norm
+                // fits in the scalar type and its square does not.
+                let length = |c: $vec3| {
+                    let n = c.length();
+                    if n.is_finite() { n } else { c.x.hypot(c.y).hypot(c.z) }
+                };
+                let sx = length(c0);
+                let sy = length(c1);
+                let mut sz = length(c2);
+                if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() {
+                    return Err(TransformError::NonFinite);
+                }
                 if sx <= $scale_eps || sy <= $scale_eps || sz <= $scale_eps {
                     return Err(TransformError::ZeroScale);
                 }

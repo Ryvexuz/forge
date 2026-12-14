@@ -69,3 +69,127 @@ impl ApproxCheck for f64 {
         (self - other).abs() <= eps
     }
 }
+
+#[test]
+fn tiny_anisotropic_scale_must_not_take_the_uniform_shortcut() {
+    let p = Transform::new(Vec3::ZERO, Quat::IDENTITY, Vec3::new(1e-5, 5e-5, 1e-5));
+    let q = Transform::new(
+        Vec3::ZERO,
+        Quat::from_axis_angle(Vec3::Z, core::f32::consts::FRAC_PI_4),
+        Vec3::ONE,
+    );
+    assert_eq!(p.try_compose(q), Err(TransformError::ShearDetected));
+    let point = Vec3::X * 100_000.;
+    assert!(
+        p.try_inverse()
+            .unwrap()
+            .transform_point(p.transform_point(point))
+            .approx_eq(point, 0.02)
+    );
+
+    let rotated = DTransform::new(
+        DVec3::ZERO,
+        DQuat::from_axis_angle(DVec3::Z, core::f64::consts::FRAC_PI_4),
+        DVec3::new(1e-10, 5e-10, 1e-10),
+    );
+    assert_eq!(rotated.try_inverse(), Err(TransformError::ShearDetected));
+    // A rotation exchanging the two principal axes still has a TRS inverse.
+    let swap = DTransform {
+        rotation: DQuat::from_axis_angle(DVec3::Z, core::f64::consts::FRAC_PI_2),
+        ..rotated
+    };
+    let point = DVec3::new(1., 2., -4.);
+    let inv = swap.try_inverse().unwrap();
+    assert!(
+        inv.transform_point(swap.transform_point(point))
+            .approx_eq(point, 1e-12)
+    );
+}
+
+#[test]
+fn uniform_paths_reject_invalid_input_and_arithmetic_overflow() {
+    let bad = DTransform {
+        translation: DVec3::new(f64::INFINITY, 0., 0.),
+        ..DTransform::IDENTITY
+    };
+    assert_eq!(bad.try_inverse(), Err(TransformError::NonFinite));
+    let bad = Transform {
+        rotation: Quat::new(f32::NAN, 0., 0., 0.),
+        ..Transform::IDENTITY
+    };
+    assert_eq!(
+        Transform::IDENTITY.try_compose(bad),
+        Err(TransformError::NonFinite)
+    );
+    let large = Transform {
+        scale: Vec3::splat(f32::MAX),
+        ..Transform::IDENTITY
+    };
+    assert_eq!(
+        large.try_compose(Transform {
+            scale: Vec3::splat(2.),
+            ..Transform::IDENTITY
+        }),
+        Err(TransformError::NonFinite)
+    );
+    let zero = Transform {
+        scale: Vec3::ZERO,
+        ..Transform::IDENTITY
+    };
+    assert_eq!(
+        zero.try_compose(Transform::IDENTITY),
+        Err(TransformError::ZeroScale)
+    );
+    assert_eq!(
+        Transform::IDENTITY.try_compose(zero),
+        Err(TransformError::ZeroScale)
+    );
+}
+
+#[test]
+fn affine_decomposition_distinguishes_large_norm_from_overflow() {
+    let mut m = Mat4::IDENTITY;
+    m.cols[0].x = 1e30;
+    let t = Transform::from_mat4(m).unwrap();
+    assert_eq!(t.scale, Vec3::new(1e30, 1., 1.));
+    m.cols[0].x = f32::MAX;
+    m.cols[0].y = f32::MAX;
+    assert_eq!(Transform::from_mat4(m), Err(TransformError::NonFinite));
+}
+
+#[test]
+fn inverse_returns_only_usable_scales() {
+    for value in [1e8_f32, -1e8] {
+        let huge = Transform {
+            scale: Vec3::splat(value),
+            ..Transform::IDENTITY
+        };
+        assert_eq!(huge.try_inverse(), Err(TransformError::ZeroScale));
+        let large = Transform {
+            scale: Vec3::splat(value * 0.01),
+            ..Transform::IDENTITY
+        };
+        let inv = large.try_inverse().unwrap();
+        assert!(
+            large
+                .try_compose(inv)
+                .unwrap()
+                .approx_eq(Transform::IDENTITY, 1e-6)
+        );
+    }
+    let huge = DTransform {
+        scale: DVec3::splat(1e13),
+        ..DTransform::IDENTITY
+    };
+    assert_eq!(huge.try_inverse(), Err(TransformError::ZeroScale));
+    let good = DTransform {
+        scale: DVec3::splat(1e11),
+        ..DTransform::IDENTITY
+    };
+    let inv = good.try_inverse().unwrap();
+    assert!(
+        inv.try_compose(good)
+            .unwrap()
+            .approx_eq(DTransform::IDENTITY, 1e-14)
+    );
+}
