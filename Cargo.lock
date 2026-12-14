@@ -544,6 +544,8 @@ dependencies = [
  "live-link",
  "mediaio",
  "mesh-kernel",
+ "motion-graphics",
+ "nle",
  "nodegraph",
  "numerics",
  "parametric-cad",
