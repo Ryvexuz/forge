@@ -166,10 +166,37 @@ fn deferred_native_close_and_escape_keep_the_same_window_alive() {
             }
         }
         assert!(window.is_open());
+        // This click is queued after the close batch but before the prompt
+        // reaches the screen. It cannot be a response to the question.
+        let click = |x: isize| {
+            // SAFETY: scalar mouse messages target only our own test window.
+            unsafe {
+                assert_ne!(PostMessageW(hwnd, 0x0201, 1, (430 << 16) | x), 0);
+                assert_ne!(PostMessageW(hwnd, 0x0202, 0, (430 << 16) | x), 0);
+            }
+        };
+        click(700);
         app.step_and_render().unwrap();
         window.present(app.framebuffer()).unwrap();
         assert_eq!(window.hwnd(), hwnd);
-        assert!(!window.pump().contains(&E::Close));
+        for event in window.pump_dialog() {
+            assert_ne!(event, E::Close);
+            assert!(app.handle_event(event).unwrap(), "pre-display click");
+        }
+        // Middle down changes the host's last pointer position. The release
+        // outside must still cancel the previous left-button press.
+        // SAFETY: all parameters are scalar and the target is owned by this test.
+        unsafe {
+            assert_ne!(PostMessageW(hwnd, 0x0201, 1, (430 << 16) | 700), 0);
+            assert_ne!(PostMessageW(hwnd, 0x0207, 17, (430 << 16) | 300), 0);
+            assert_ne!(PostMessageW(hwnd, 0x0202, 16, (430 << 16) | 300), 0);
+            assert_ne!(PostMessageW(hwnd, 0x0208, 0, (430 << 16) | 300), 0);
+        }
+        let mixed = window.pump_dialog();
+        assert!(mixed.contains(&down(700)));
+        for event in mixed {
+            assert!(app.handle_event(event).unwrap(), "mixed-button release");
+        }
         // The OS can coalesce motion. Release outside without an intervening
         // drag, or re-enter with the button already up after leaving the window.
         for (up, position) in [(0x0202, 20), (0x0200, 700)] {
@@ -187,7 +214,12 @@ fn deferred_native_close_and_escape_keep_the_same_window_alive() {
                 );
             }
         }
-        assert!(app.handle_event(E::TextEnter).unwrap());
+        click(450);
+        let keep = window.pump_dialog();
+        assert!(keep.contains(&down(450)));
+        for event in keep {
+            assert!(app.handle_event(event).unwrap());
+        }
     }
     assert!(
         app.handle_event(E::SelectStudio(StudioId::SimAnalysis))

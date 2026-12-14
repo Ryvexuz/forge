@@ -155,6 +155,7 @@ pub struct Win32Window {
     last_present_latency_ms: Option<f32>,
     text_capture: AtomicBool,
     closed: bool,
+    awaiting_dialog_frame: bool,
     left_dragging: bool,
     right_dragging: bool,
     middle_dragging: bool,
@@ -223,6 +224,7 @@ impl Win32Window {
             last_present_latency_ms: None,
             text_capture: AtomicBool::new(false),
             closed: false,
+            awaiting_dialog_frame: false,
             left_dragging: false,
             right_dragging: false,
             middle_dragging: false,
@@ -523,8 +525,9 @@ impl Win32Window {
                         });
                     }
                     (MouseButton::Left, false) => {
-                        if dialog && self.left_dragging && self.last_mouse != (x, y) {
-                            // WM_LBUTTONUP may arrive without a final WM_MOUSEMOVE.
+                        if dialog && self.left_dragging {
+                            // Validate the actual release even when another button
+                            // has changed last_mouse since the last left drag.
                             out.push(HostEvent::ViewportPointerDrag {
                                 x,
                                 y,
@@ -578,6 +581,9 @@ impl Win32Window {
                         );
                     }
                     (MouseButton::Middle, true) => {
+                        if dialog {
+                            out.push(HostEvent::PointerCancel);
+                        }
                         self.middle_dragging = true;
                         self.last_mouse = (x, y);
                     }
@@ -668,6 +674,7 @@ impl Win32Window {
     pub fn cancel_close(&mut self) {
         self.closed = false;
         self.inner.cancel_close();
+        self.awaiting_dialog_frame = true;
     }
 
     pub fn is_open(&self) -> bool {
@@ -732,6 +739,17 @@ impl Win32Window {
                 *dst = px.to_le_bytes();
             }
             self.inner.present_bgra(&self.bgra_scratch, w, h)?;
+        }
+
+        if self.awaiting_dialog_frame {
+            // Input may have arrived while the first confirmation frame was
+            // being drawn. A discard must start after that frame was shown.
+            let _ = self.inner.pump_events();
+            self.inner.cancel_close();
+            self.left_dragging = false;
+            self.right_dragging = false;
+            self.middle_dragging = false;
+            self.awaiting_dialog_frame = false;
         }
 
         if let Some(t0_us) = self.last_input_us.take() {
