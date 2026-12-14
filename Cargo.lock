@@ -532,6 +532,7 @@ dependencies = [
  "crash-sim",
  "crash-sim-core",
  "crash-sim-io",
+ "daw",
  "debugger-profiler",
  "eda-pcb",
  "editor-shell",

@@ -1,6 +1,7 @@
 //! Unified Studio UI Shell & Studio Presets (Nodes 4.3–4.11 & 5.4), hosted in `host/desktop-studio`.
 
 pub mod interactive;
+pub mod mix;
 pub mod schema;
 pub mod script;
 pub mod shell;

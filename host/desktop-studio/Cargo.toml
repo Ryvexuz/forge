@@ -70,6 +70,7 @@ block-sim = { path = "../../domains/sim/block-sim" }
 eda-pcb = { path = "../../domains/eda/eda-pcb" }
 gis-core = { path = "../../domains/geo/gis-core" }
 audio-dsp = { path = "../../domains/audio/audio-dsp" }
+daw = { path = "../../domains/audio/daw" }
 rigid-body = { path = "../../domains/physics/rigid-body" }
 soft-body = { path = "../../domains/physics/soft-body" }
 path-tracer = { path = "../../domains/render/path-tracer" }
