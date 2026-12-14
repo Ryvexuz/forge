@@ -2,6 +2,8 @@
 //! workspace persistence (`Nodes 4.2`-`4.7`), and tablet latency CSV logging (`Nodes 1.1`/`2.2`).
 
 use std::fs::File;
+pub(crate) mod storage;
+pub mod recovery;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -207,7 +209,9 @@ const MATERIAL: &str = "material=hero/base_color\n";
 const MAX_SESSION_BYTES: usize = 128 * 1024;
 const MODEL_HEADER: &str = "BSSESSION 4\n";
 const MODEL_BYTES: usize = 1 << 20;
-const MAX_PROJECT_BYTES: usize = MODEL_BYTES + MAX_SESSION_BYTES + 128;
+const MAX_SAVED_BYTES: usize = MODEL_BYTES + MAX_SESSION_BYTES + 128;
+const MAX_PROJECT_BYTES: usize = MAX_SAVED_BYTES + 16 * 1024 + 128;
+const DRAFT_HEADER: &str = "BSSESSION 5\ndraft=";
 pub(crate) const SOURCE: &str = "textures://hero/painted_albedo.png";
 
 pub(crate) struct RestoredMaterial {
@@ -254,7 +258,7 @@ fn rgba(value: &str) -> Result<[u8; 4], String> {
 
 impl StudioSessionData {
     pub fn is_settings_only(&self) -> bool {
-        self.material.is_none() && self.model.is_none()
+        self.material.is_none() && self.model.is_none() && self.graph_draft.is_none()
     }
 
     pub(crate) fn attach_material(
@@ -461,10 +465,19 @@ pub struct StudioSessionData {
     pub nodegraph_solid: f64,
     pub(crate) material: Option<String>,
     pub(crate) model: Option<(bool, String)>,
+    pub(crate) graph_draft: Option<String>,
 }
 
 impl StudioSessionData {
     pub fn to_text(&self) -> String {
+        let Some(draft) = &self.graph_draft else {
+            return self.project_text();
+        };
+        let body = format!("{DRAFT_HEADER}{}\n{draft}{}", draft.len(), self.project_text());
+        format!("{body}session_sha256={}\n", sha256_hex(body.as_bytes()))
+    }
+
+    fn project_text(&self) -> String {
         let base = self.base_text();
         let Some((visible, scene)) = &self.model else {
             return base;
@@ -527,6 +540,27 @@ impl StudioSessionData {
     pub fn from_text(text: &str) -> Result<Self, String> {
         if text.len() > MAX_PROJECT_BYTES {
             return Err("session exceeds size limit".into());
+        }
+        if let Some(envelope) = text.strip_prefix(DRAFT_HEADER) {
+            let (length, rest) = envelope.split_once('\n').ok_or("missing draft length")?;
+            let n = length.parse::<usize>().ok().filter(|n| (1..=16 * 1024).contains(n))
+                .ok_or("invalid draft length")?;
+            let (draft, rest) = rest.split_at_checked(n).ok_or("truncated draft")?;
+            let (project, _) = rest.rsplit_once("session_sha256=").ok_or("missing recovery checksum")?;
+            let mut data = Self::parse_project(project)?;
+            open_graph(draft)?;
+            data.graph_draft = Some(draft.to_string());
+            if data.to_text() != text {
+                return Err("recovery checksum mismatch or noncanonical project".into());
+            }
+            return Ok(data);
+        }
+        Self::parse_project(text)
+    }
+
+    fn parse_project(text: &str) -> Result<Self, String> {
+        if text.len() > MAX_SAVED_BYTES {
+            return Err("project exceeds size limit".into());
         }
         if !text.starts_with(MODEL_HEADER) {
             return Self::parse_base(text);
@@ -604,6 +638,7 @@ impl StudioSessionData {
             nodegraph_solid: 0.72,
             material: None,
             model: None,
+            graph_draft: None,
         };
 
         for line in lines {
@@ -707,36 +742,12 @@ impl StudioSessionData {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create session dir: {e}"))?;
-        }
-        // Publish one complete file, including graph and verified source. Never
-        // truncate a previous good project when a write or replacement fails.
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let text = self.to_text();
-        Self::from_text(&text)?;
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".tmp.session.{}.{seq}", std::process::id()));
-        let mut file = File::create_new(&temp).map_err(|e| format!("stage session: {e}"))?;
-        let write = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
-        drop(file);
-        write.and_then(|()| std::fs::rename(&temp, path)).map_err(|e| {
-            let _ = std::fs::remove_file(&temp);
-            format!("failed to save session {}: {e}", path.display())
-        })
+        storage::prepare(path)?;
+        storage::publish(path, self, storage::Target::Replace).map(|_| ())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        use std::io::Read;
-        let mut text = String::new();
-        File::open(path)
-            .and_then(|file| file.take(MAX_PROJECT_BYTES as u64 + 1).read_to_string(&mut text))
-            .map_err(|e| format!("failed to read session {}: {e}", path.display()))?;
-        Self::from_text(&text)
+        Self::from_text(&storage::read(path)?)
     }
 }
 

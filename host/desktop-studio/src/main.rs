@@ -114,7 +114,7 @@ fn main() {
             "--session" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
-                    eprintln!("broadsword_studio: --session requires a .bssession path");
+                    eprintln!("broadsword_studio: --session requires a .bssession path. Open a numbered .recovery-NNN.bssession file the same way.");
                     std::process::exit(1);
                 };
                 session_path = Some(PathBuf::from(raw));
@@ -186,7 +186,7 @@ fn main() {
                 println!("broadsword-studio --mix <local-project.daw>\nOpen a four-strip recording for offline editing and export.");
                 println!("broadsword-studio --debug-rust <trusted-program> <source.rs>\nOpens a read-only preview. Select a line and click Break + Run to execute.");
                 println!(
-                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio]"
+                    "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio]\nInteractive --session keeps a numbered recovery copy beside the project during edits. After interruption open that copy with --session."
                 );
                 return;
             }

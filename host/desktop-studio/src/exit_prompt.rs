@@ -23,6 +23,9 @@ pub(super) enum Prompt {
 impl DesktopStudioApp {
     fn unsaved_editors(&self) -> Vec<&'static str> {
         let mut editors = Vec::new();
+        if self.graph_draft.is_some() {
+            editors.push("Graph draft");
+        }
         if self.habit.as_ref().is_some_and(|editor| editor.dirty()) {
             editors.push("Level");
         }

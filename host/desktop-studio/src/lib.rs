@@ -233,6 +233,7 @@ pub struct DesktopStudioApp {
     model_saved: Option<(PathBuf, String)>,
     // A project snapshot is a recovery point, never permission to replace a .model file.
     project_model_digest: std::cell::Cell<Option<[u8; 32]>>,
+    session_files: session::storage::Projects,
     model_visible: bool,
     cli_level_input: Option<String>,
     cli_obj_input: Option<String>,
@@ -423,6 +424,7 @@ impl DesktopStudioApp {
             model: None,
             model_saved: None,
             project_model_digest: Default::default(),
+            session_files: Default::default(),
             model_visible: false,
             cli_level_input: None,
             cli_obj_input: None,
@@ -1380,6 +1382,7 @@ impl DesktopStudioApp {
             nodegraph_solid: self.proc_graph.solid_luma(),
             material: None,
             model: None,
+            graph_draft: None,
         }
     }
 
@@ -1404,6 +1407,7 @@ impl DesktopStudioApp {
         if self.graph_draft.is_some() {
             return Err("assign or abort the graph draft before loading".into());
         }
+        let draft = data.graph_draft.as_deref().map(material_graph::open_graph).transpose()?;
         let model = self.prepare_project_model(data.model.as_ref())?;
         let loading_material = data.material.is_some();
         if let Some(material) = data.restored_material()? {
@@ -1473,12 +1477,16 @@ impl DesktopStudioApp {
         if let Some(model) = model {
             self.install_project_model(model);
         }
+        if let Some(draft) = draft {
+            self.graph_draft = Some(draft);
+            self.mode_status = "Recovered graph draft. Assign or abort it before saving.".into();
+        }
         Ok(())
     }
 
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
         let data = self.capture_project()?;
-        data.save_to_path(path)?;
+        self.session_files.save(path, &data)?;
         self.project_model_digest.set(data.model.as_ref().map(|(_, text)| {
             foundation::sha256::sha256(text.as_bytes())
         }));
@@ -1486,8 +1494,9 @@ impl DesktopStudioApp {
     }
 
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
-        let data = StudioSessionData::load_from_path(path)?;
+        let (data, key, digest) = session::storage::Projects::open(path)?;
         self.apply_session(&data)?;
+        self.session_files.remember(key, digest);
         if let Some((_, text)) = &data.model {
             self.project_model_digest.set(Some(foundation::sha256::sha256(text.as_bytes())));
         }
@@ -1598,6 +1607,13 @@ impl DesktopStudioApp {
             match tokens[0] {
                 "load_session" if tokens.len() == 2 => {
                     self.load_session_from_path(Path::new(tokens[1]))?;
+                    out.executed_commands += 1;
+                }
+                "checkpoint_session" if tokens.len() == 2 => {
+                    let mut recovery = session::recovery::Recovery::new(Path::new(tokens[1]));
+                    recovery.checkpoint(self)?;
+                    let copy = recovery.path().ok_or("missing recovery copy")?;
+                    out.queries.push(("checkpoint".into(), copy.display().to_string()));
                     out.executed_commands += 1;
                 }
                 "set_biome" => {
@@ -4957,8 +4973,13 @@ fn run_window(
     }
     if let Some((program, source)) = debug {
         app.prepare_rust_debug(program, source)?;
-    } else if offline.is_none() && !app.model_visible {
-        let _ = app.run_active_preset()?;
+    } else if offline.is_none() {
+        app.run_startup_preset()?;
+    }
+    let mut recovery = session_path.map(session::recovery::Recovery::new);
+    if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {
+        app.mode_status = format!("Recovery available. Open with --session \"{}\"", copy.display());
+        eprintln!("{}", app.mode_status);
     }
     let mut latency_logger = latency_csv_path
         .map(LatencyCsvLogger::create_trace)
@@ -4973,6 +4994,7 @@ fn run_window(
         window.set_text_capture(dialog || app.is_dev_text_editing() || app.showing_notebook());
         let mut painted = Vec::new();
         let events = app.trail_events(&mut window);
+        let input = !events.is_empty();
         for ev in events {
             let (keep_running, dab) = app.handle_timed_event(ev, window.clock())?;
             if ev == HostEvent::Close && keep_running {
@@ -4982,11 +5004,20 @@ fn run_window(
                 painted.push(dab);
             }
             if !keep_running {
-                if let Some(p) = session_path && !app.confirming_close() {
-                    app.save_session_to_path(p)?;
+                if let Some(r) = &mut recovery {
+                    if app.confirming_close() {
+                        r.retire()?;
+                    } else {
+                        r.finish(&app)?;
+                    }
                 }
                 return Ok(());
             }
+        }
+        if let Some(r) = &mut recovery
+            && let Err(message) = r.update(&app, std::time::Instant::now(), input)
+        {
+            app.mode_status = format!("Recovery failed  /  {message}");
         }
         app.monitor_trail(&window, &mut trail_stream);
         let _ = app.step_and_render()?;
