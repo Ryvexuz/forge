@@ -9,6 +9,17 @@ use desktop_studio::{
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--mix") {
+        if args.len() != 2 || args[1].starts_with("--") {
+            eprintln!("Usage: broadsword-studio --mix <local-project.daw>");
+            std::process::exit(1);
+        }
+        if let Err(err) = desktop_studio::run_offline_mix(args[1].as_ref()) {
+            eprintln!("broadsword_studio: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--debug-rust") {
         if args.len() != 3 || args[1..].iter().any(|arg| arg.starts_with("--")) {
             eprintln!("Usage: broadsword-studio --debug-rust <trusted-program> <source.rs>");
@@ -136,6 +147,7 @@ fn main() {
                 corrupt = true;
             }
             "--help" | "-h" => {
+                println!("broadsword-studio --mix <local-project.daw>\nOpen a four-strip recording for offline editing and export.");
                 println!("broadsword-studio --debug-rust <trusted-program> <source.rs>\nOpens a read-only preview. Select a line and click Break + Run to execute.");
                 println!(
                     "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio]"

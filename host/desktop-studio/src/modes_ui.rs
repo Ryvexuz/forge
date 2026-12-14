@@ -83,6 +83,9 @@ pub enum ModeUiAction {
     DevBookmark,
     DevReopen,
     // Audio
+    AudioOpenMix,
+    AudioRenderMix,
+    AudioCloseMix,
     AudioTogglePlay,
     AudioAdjustBpm(f32),
     AudioToggleMute(usize),
@@ -216,6 +219,7 @@ pub const DEV_LINE_UP_BTN: UiRect = UiRect::new(261, 190, 22, 20);
 pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(287, 190, 23, 20);
 
 // Audio rects
+const AUDIO_OPEN_MIX: UiRect = UiRect::new(217, 312, 93, 20);
 pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
 pub const AUDIO_BPM_DEC_BTN: UiRect = UiRect::new(154, 142, 24, 20);
 pub const AUDIO_BPM_INC_BTN: UiRect = UiRect::new(182, 142, 24, 20);
@@ -504,7 +508,9 @@ pub fn hit_test_mode_ui(
             }
         }
         StudioId::Audio if !is_drag => {
-            if AUDIO_PLAY_BTN.contains(x, y) {
+            if AUDIO_OPEN_MIX.contains(x, y) {
+                Some(ModeUiAction::AudioOpenMix)
+            } else if AUDIO_PLAY_BTN.contains(x, y) {
                 Some(ModeUiAction::AudioTogglePlay)
             } else if AUDIO_BPM_DEC_BTN.contains(x, y) {
                 Some(ModeUiAction::AudioAdjustBpm(-5.0))
@@ -1122,11 +1128,12 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         318,
         1,
         &format!(
-            "WAV: {} B | PK: {:.2} | STEP: {:02}",
+            "{} B PK:{:.2} STEP:{:02}",
             audio.last_wav_bytes, audio.last_peak, audio.playhead_step
         ),
         rgb(168, 218, 198),
     );
+    draw_button(fb, AUDIO_OPEN_MIX, "REOPEN MIX", accent, false);
 }
 
 fn render_media_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {

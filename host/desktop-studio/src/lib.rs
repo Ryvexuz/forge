@@ -9,6 +9,7 @@ pub mod crash_cad;
 pub mod crash_race_host;
 pub mod debug_panel;
 mod dev_session;
+mod audio_mix;
 mod eda_project;
 pub mod engineering_project;
 pub mod game_preview;
@@ -188,6 +189,8 @@ pub struct DesktopStudioApp {
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
     saved_copper: Option<String>,
+    mix: Option<audio_mix::AudioMix>,
+    last_mix: Option<PathBuf>,
     study: study_panel::StudyPanel,
     game_preview: Option<Box<game_preview::GamePreview>>,
     pub pie_audio_trigger: Option<u8>,
@@ -364,6 +367,8 @@ impl DesktopStudioApp {
             drag_sculpt_undo_pushed: false,
             playtest: None,
             saved_copper: None,
+            mix: None,
+            last_mix: None,
             study: Default::default(),
             game_preview: None,
             pie_audio_trigger: None,
@@ -2026,6 +2031,18 @@ impl DesktopStudioApp {
 
     /// Executes a mode-specific interactive UI action cleanly with `core_copies == 0`.
     pub fn execute_mode_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
+        if self.showing_mix() {
+            return self.mix_action(action);
+        }
+        if self.mix.is_some() && matches!(action,
+            ModeUiAction::AudioToggleMute(_) | ModeUiAction::AudioAdjustSelectedGain(_)
+            | ModeUiAction::AudioSelectNextTrack | ModeUiAction::AudioAdjustBpm(_)
+            | ModeUiAction::AudioTogglePlay | ModeUiAction::AudioCycleMasterFx
+            | ModeUiAction::AudioToggleStereo | ModeUiAction::AudioToggleStep { .. }
+            | ModeUiAction::AudioPublishWav)
+        {
+            return Err("Return to Audio Studio to edit the mix".into());
+        }
         if matches!(action, ModeUiAction::EdaToggleLayer | ModeUiAction::EdaToggleCell { .. }
             | ModeUiAction::EdaClearTraces | ModeUiAction::EdaRunDrc | ModeUiAction::EdaExportGerber)
         {
@@ -2353,6 +2370,8 @@ impl DesktopStudioApp {
                 let name = saved.file_name().and_then(|s| s.to_str()).unwrap_or("file");
                 self.mode_status = format!("saved {name}");
             }
+            ModeUiAction::AudioOpenMix | ModeUiAction::AudioRenderMix
+            | ModeUiAction::AudioCloseMix => return self.mix_action(action),
             ModeUiAction::AudioTogglePlay => {
                 self.workspace.interactive.audio.toggle_play();
                 self.mode_status = if self.workspace.interactive.audio.playing {
@@ -2621,6 +2640,10 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if self.showing_mix() || action == ModeUiAction::AudioOpenMix => {
+                self.mode_status = format!("Mix error: {message}");
+                Ok(())
+            }
             Err(message) if self.showing_eda() => {
                 self.mode_status = format!("Board error: {message}");
                 Ok(())
@@ -2651,7 +2674,9 @@ impl DesktopStudioApp {
             self.click_debug_panel(x, y);
             return Ok(true);
         }
-        let action = if self.showing_study() {
+        let action = if self.showing_mix() {
+            audio_mix::AudioMix::hit(x, y)
+        } else if self.showing_study() {
             study_panel::StudyPanel::hit(x, y).map(ModeUiAction::StudyCommand)
         } else if self.showing_motor() {
             motor_panel::hit(x, y).map(ModeUiAction::Motor)
@@ -3197,6 +3222,9 @@ impl DesktopStudioApp {
     }
 
     pub fn run_active_preset(&mut self) -> Result<WorkflowOutcome, String> {
+        if self.showing_mix() {
+            return Err("Return to the pattern before running a preset".into());
+        }
         if self.showing_study() {
             return Err("Return to CAD before running a preset".into());
         }
@@ -3349,6 +3377,21 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if self.showing_mix() {
+            match ev {
+                HostEvent::SelectStudio(_) | HostEvent::FunctionKey(_) | HostEvent::Click { .. }
+                | HostEvent::Close => {}
+                HostEvent::ViewportPointerDown { x, y, right_button: false, .. } => {
+                    self.click_mode_ui(x,y)?;
+                    return Ok(true);
+                }
+                HostEvent::SaveLevel => {
+                    self.dispatch_ui_action(ModeUiAction::AudioRenderMix)?;
+                    return Ok(true);
+                }
+                _ => return Ok(true),
+            }
+        }
         if self.showing_eda() {
             let action = match ev {
                 HostEvent::SelectStudio(_) | HostEvent::FunctionKey(_) | HostEvent::Click { .. }
@@ -3832,7 +3875,7 @@ impl DesktopStudioApp {
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
         self.poll_debug_panel();
-        if self.showing_eda() {
+        if self.showing_eda() || self.showing_mix() {
             self.verify_invariants()?;
             self.frame_index += 1;
             return self.render_current_frame();
@@ -3903,6 +3946,13 @@ impl DesktopStudioApp {
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
+        if self.showing_mix() {
+            self.compose_current_frame(&camera_view);
+            if let Some(mix) = &self.mix {
+                mix.present(&mut self.framebuffer, &self.mode_status);
+            }
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
         if self.showing_eda() {
             self.compose_current_frame(&camera_view);
             return Ok(self.framebuffer.fnv1a_hash());
@@ -4673,12 +4723,17 @@ pub fn run_interactive_with_cli(
     latency_csv_path: Option<&Path>,
     start_playtest: bool,
 ) -> Result<(), String> {
-    run_window(level_path, obj_path, glb_path, session_path, latency_csv_path, start_playtest, None)
+    run_window(level_path, obj_path, glb_path, session_path, latency_csv_path, start_playtest, None, None)
 }
 
 /// Opens the selected files for review. Execution requires an explicit panel click.
 pub fn run_rust_debug(program: &Path, source: &Path) -> Result<(), String> {
-    run_window(None, None, None, None, None, false, Some((program, source)))
+    run_window(None, None, None, None, None, false, Some((program, source)), None)
+}
+
+/// Start a CPU-only offline mix without opening an audio device.
+pub fn run_offline_mix(path: &Path) -> Result<(), String> {
+    run_window(None, None, None, None, None, false, None, Some(path))
 }
 
 fn run_window(
@@ -4689,14 +4744,22 @@ fn run_window(
     latency_csv_path: Option<&Path>,
     start_playtest: bool,
     debug: Option<(&Path, &Path)>,
+    mix_path: Option<&Path>,
 ) -> Result<(), String> {
+    let mut app = if let Some(path) = mix_path {
+        let mut app = DesktopStudioApp::new_cpu_preview();
+        app.select_studio(StudioId::Audio);
+        app.open_mix(path)?;
+        app
+    } else {
+        DesktopStudioApp::new()
+    };
     let mut window = Win32Window::open(
         "Broadsword Studio",
         VIEWPORT_WIDTH,
         VIEWPORT_HEIGHT,
         Placement::Normal,
     )?;
-    let mut app = DesktopStudioApp::new();
     if let Some(p) = session_path
         && p.is_file()
     {
@@ -4716,13 +4779,13 @@ fn run_window(
     }
     if let Some((program, source)) = debug {
         app.prepare_rust_debug(program, source)?;
-    } else {
+    } else if mix_path.is_none() {
         let _ = app.run_active_preset()?;
     }
     let mut latency_logger = latency_csv_path
         .map(LatencyCsvLogger::create_trace)
         .transpose()?;
-    let mut audio_out = WinmmAudioOut::try_open(22_050, 2).ok();
+    let mut audio_out = if mix_path.is_none() { WinmmAudioOut::try_open(22_050, 2).ok() } else { None };
     let mut last_audio_step: Option<usize> = None;
 
     while window.is_open() {

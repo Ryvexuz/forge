@@ -175,6 +175,19 @@ fn capture(take: &mut Vec<Frame>, at: usize, data: &[Frame]) -> Result<()> {
 }
 
 impl Project {
+    /// Strip settings in stem order. Use `set_strip` to validate any edits.
+    pub fn strips(&self) -> impl Iterator<Item = (&str, &Strip)> {
+        self.data.takes.iter().map(|take| (take.name.as_str(), &take.strip))
+    }
+
+    pub fn duration(&self) -> Time {
+        Time(self.data.duration)
+    }
+
+    pub fn has_insert(&self) -> bool {
+        self.data.insert.is_some()
+    }
+
     pub fn new(duration: Time) -> Result<Self> {
         let data = Arrangement {
             duration: duration.0,
