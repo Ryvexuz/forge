@@ -218,11 +218,16 @@ impl StudyLevel {
         let gap = self.body().world_aabb(limits.rigid31_coord_abs_max).min.y - ground;
         let v = self.body().linear_velocity.y;
         let g = -self.physics.gravity.y;
-        if gap <= 0. || gap + dt * (v - g * dt) > 0. {
+        if gap <= 0. && v == 0. {
+            // Static balance. There are no other forces or moving supports.
+            return Ok(());
+        }
+        if gap + dt * (v - g * dt) > 0. {
             return self.physics.step(dt).map_err(message);
         }
 
         // Solve gap + t*(v - g*t) = 0 for the solver's velocity-first step.
+        let gap = gap.max(0.);
         let speed = (v * v + 4. * g * gap).sqrt();
         let hit = if v < 0. {
             2. * gap / (speed - v)
@@ -242,6 +247,24 @@ impl StudyLevel {
         let body = next.arena.get_mut(self.rigid).map_err(message)?;
         body.position.y += ground - body.world_aabb(limits.rigid31_coord_abs_max).min.y;
         next.step(remaining).map_err(message)?;
+        // This level has one degree of freedom. The load and contact resultant
+        // pass through the centre. Project out the tiny asymmetric impulses
+        // from sequential corner solves before they grow on later rebounds.
+        let body = next.arena.get_mut(self.rigid).map_err(message)?;
+        body.orientation = rigid_body::Quat::IDENTITY;
+        body.angular_velocity = Vec3::ZERO;
+        body.position.x = self.placement[0];
+        body.position.z = self.placement[2];
+        body.linear_velocity.x = 0.;
+        body.linear_velocity.z = 0.;
+        let support = ground + self.source.desc.half_extents_m[1];
+        // Below one tick of gravity a rebound cannot lift off in the
+        // velocity-first integrator. Keep contact instead of feeding the
+        // next gravity increment back into restitution indefinitely.
+        if body.linear_velocity.y <= g * dt && body.restitution < 1. {
+            body.position.y = support;
+            body.linear_velocity.y = 0.;
+        }
         self.physics = next;
         Ok(())
     }

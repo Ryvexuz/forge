@@ -269,3 +269,30 @@ fn near_endpoint_impacts_still_resolve_in_the_same_tick() {
         assert!(play.entity().pos[1] >= 0.04);
     }
 }
+
+#[test]
+fn centered_drop_stays_level_and_settles_after_secondary_impacts() {
+    let mut doc = LiveDocument::new();
+    let part = study(&mut doc, "drop", [1600., 150., 200.], 2400., 0.27);
+    let mut play = StudyLevel::spawn(&doc, &scene(), &part, [2.25, 1.85, 6.5], -91.).unwrap();
+    let orientation = play.body().orientation;
+    let mut impacts = 0;
+    for tick in 1..=240 {
+        let incoming = play.body().linear_velocity.y;
+        play.step(&doc, &InputState::default()).unwrap();
+        let body = play.body();
+        if incoming < 0. && body.linear_velocity.y > 0. {
+            impacts += 1;
+        }
+        let bottom = body.world_aabb(1e6).min.y;
+        assert!(bottom >= -1e-6, "tick {tick} lower face at {bottom}");
+        if tick >= 90 {
+            close(body.position.y, 0.1, 1e-8);
+            close(body.linear_velocity.y, 0., 1e-8);
+            assert_eq!(body.orientation, orientation);
+            assert_eq!(body.angular_velocity, rigid_body::Vec3::ZERO);
+            assert_eq!(play.entity().pos, [2.25, 0.1, 6.5]);
+        }
+    }
+    assert!(impacts >= 2, "expected multiple resolved rebounds");
+}
