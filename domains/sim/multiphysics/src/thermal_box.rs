@@ -10,7 +10,7 @@ use fem::{
 pub enum AxialRestraint {
     /// Pin x at the origin only. The box may expand and warp.
     Free,
-    /// Prevent x motion at both ends. Transverse expansion remains free.
+    /// Prevent x motion at both ends. No tangential end constraints.
     BothEnds,
 }
 
@@ -47,10 +47,32 @@ pub struct ThermalStudy {
 }
 
 impl ThermalBox {
+    /// Allow free expansion away from the two lateral symmetry planes.
     pub fn solve(
         &self,
         fem: &FemConfig,
         limits: &MultiPhysicsConfig,
+    ) -> Result<ThermalStudy, SolverError> {
+        self.solve_supported(fem, limits, false)
+    }
+
+    /// Add rigid, frictionless guides on y=width and z=height. All four
+    /// insulated side faces have zero normal displacement and may slide.
+    /// The constraints are bilateral even during cooling (no gap/contact
+    /// model). The axial restraint still selects the end conditions.
+    pub fn solve_in_sleeve(
+        &self,
+        fem: &FemConfig,
+        limits: &MultiPhysicsConfig,
+    ) -> Result<ThermalStudy, SolverError> {
+        self.solve_supported(fem, limits, true)
+    }
+
+    fn solve_supported(
+        &self,
+        fem: &FemConfig,
+        limits: &MultiPhysicsConfig,
+        sleeve: bool,
     ) -> Result<ThermalStudy, SolverError> {
         let [length, width, height] = self.size_m;
         let [nx, ny, nz] = self.cells;
@@ -124,10 +146,10 @@ impl ThermalBox {
             {
                 fixed.push((3 * i, 0.));
             }
-            if p.y == 0. {
+            if p.y == 0. || (sleeve && p.y == width) {
                 fixed.push((3 * i + 1, 0.));
             }
-            if p.z == 0. {
+            if p.z == 0. || (sleeve && p.z == height) {
                 fixed.push((3 * i + 2, 0.));
             }
         }
