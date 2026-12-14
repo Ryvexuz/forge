@@ -1362,6 +1362,23 @@ fn solve_chebyshev_gs_csr(
     (x, done)
 }
 
+#[cfg(test)]
+mod quadratic_tests {
+    use super::*;
+
+    #[test]
+    fn residual_is_recomputed_at_the_represented_position() {
+        // Subtracting 1 from 1e16 rounds back to 1e16. CG's recursive
+        // residual reaches zero, but the actual step ends at 0, not 1.
+        let mat = CsrMatrix::from_triplets(1, 1, &[(0, 0, 1.)]).unwrap();
+        let (steps, _, energy, rms, ..) =
+            solve_spd_quadratic_cg_family(&mat, &[1e16], &[1.], "none", 1);
+        assert_eq!(steps, 1);
+        assert_eq!(energy, 0.5);
+        assert_eq!(rms, 1.);
+    }
+}
+
 fn solve_spd_quadratic_cg_family(
     mat: &CsrMatrix,
     x0: &[f64],
@@ -1486,7 +1503,9 @@ fn solve_spd_quadratic_cg_family(
     if done < 10 { e10 = e; }
     if done < 30 { e30 = e; }
     if done < 100 { e100 = e; }
-    let g_rms = (dot_f64(&r, &r) / n as f64).sqrt();
+    // The recursive residual can drift away from the represented iterate.
+    // a_diff is the freshly evaluated gradient used for the reported energy.
+    let g_rms = (dot_f64(&a_diff, &a_diff) / n as f64).sqrt();
     (done, e0, e, g_rms, e10 / e0.max(1e-60), e30 / e0.max(1e-60), e100 / e0.max(1e-60), 0.0)
 }
 
@@ -1742,14 +1761,17 @@ pub fn run_greg_e0_quadratic_suite(
 
         // 3. Greg E1 Arm A: 15 iters NeDO warm-start -> Jacobi-PCG
         {
-            let k_warm = 15.min(iters);
+            let mut warm_attempts = 0;
             let mut pos: Vec<[f32; 3]> = x0_v3.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
             let mut grad = vec![[0.0_f32; 3]; n];
             let mut hist = NedoHistory::new(n, nedo_cfg.initial_scale);
             let t0 = Instant::now();
             let mut e_cur = eval_quad_f32(&pos, &mut grad) as f64;
             let mut fallback_early = 0usize;
-            for _ in 0..k_warm {
+            for _ in 0..15.min(iters) {
+                // A rejected proposal costs one attempt. Hand all remaining
+                // iterations to Jacobi-PCG as soon as warm-up ends.
+                warm_attempts += 1;
                 let res = nedo.step(&graph, &grad, &pinned, &mut hist)?;
                 let mut cand = pos.clone();
                 for i in 0..n {
@@ -1770,11 +1792,11 @@ pub fn run_greg_e0_quadratic_suite(
             }
             let x_warm: Vec<f64> = pos.iter().flat_map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
             let (pcg_done, _, e_fin, g_rms, _, _, _, _) =
-                solve_spd_quadratic_cg_family(&mat, &x_warm, &x_star, "jacobi", iters.saturating_sub(k_warm));
+                solve_spd_quadratic_cg_family(&mat, &x_warm, &x_star, "jacobi", iters - warm_attempts);
             let wall_ms = t0.elapsed().as_secs_f64() * 1.0e3;
             solvers.push(SolverSummary {
                 name: "ArmA: NeDO(<=15) -> Jacobi-PCG".to_string(),
-                iterations: k_warm + pcg_done,
+                iterations: warm_attempts + pcg_done,
                 wall_ms,
                 initial_energy: e0,
                 final_energy: e_fin,

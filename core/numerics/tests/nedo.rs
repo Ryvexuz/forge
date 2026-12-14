@@ -1,5 +1,31 @@
 #![cfg(feature = "nedo")]
 
+#[test]
+fn rejected_warm_start_spends_only_the_attempted_step() {
+    // The first oversized proposal must be discarded. With a two-step
+    // budget, the hybrid should still get one Jacobi-PCG iteration.
+    let cfg = NedoConfig {
+        initial_scale: 0.5,
+        ..NedoConfig::default()
+    };
+    let results = numerics::nedo::run_greg_e0_quadratic_suite(cfg, 2).unwrap();
+    let stiff = results.iter()
+        .find(|r| r.case_id == "tri_grid_30x30_k1000_scale_1e-3")
+        .unwrap();
+    let warm = stiff.solvers.iter().find(|s| s.name.starts_with("ArmA:")).unwrap();
+    assert_eq!(warm.fallback_steps, 1);
+    assert_eq!(warm.iterations, 2);
+    assert!(
+        warm.final_energy < 0.5 * warm.initial_energy,
+        "one PCG step after rejection should reduce energy, got {} from {}",
+        warm.final_energy, warm.initial_energy
+    );
+    // Independent stencil calculation for the FP32-rounded initial guess,
+    // p = D^-1 r and alpha = (p.r)/(p.Ap) on I + 1000 L.
+    assert!((warm.final_energy - 0.0001667503605512813).abs() < 1e-13);
+    assert!((warm.final_grad_rms - 0.022069913719578355).abs() < 1e-11);
+}
+
 use numerics::nedo::{
     compare_fairing_solvers, compare_fairing_solvers_strong, f16_to_f32, f32_to_f16,
     greedy_graph_coloring, sha256_hex, GradSanitizePolicy,
