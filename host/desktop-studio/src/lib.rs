@@ -16,6 +16,7 @@ pub mod game_preview;
 pub mod habit_editor;
 pub mod live_viewport;
 mod material_graph;
+mod material_panel;
 mod media_export;
 mod media_cut;
 pub mod orchard;
@@ -217,6 +218,7 @@ pub struct DesktopStudioApp {
     pub input_latency_samples: u64,
     pub proc_graph: ProceduralTextureGraph,
     graph_draft: Option<nodegraph::document::GraphDocument>,
+    material_panel: material_panel::Panel,
     /// Changes on a full material restore even if the saved ID and version repeat.
     pub material_generation: u64,
     pub timeline_view: TimelineView,
@@ -404,6 +406,7 @@ impl DesktopStudioApp {
             input_latency_samples: 0,
             proc_graph: ProceduralTextureGraph::new(),
             graph_draft: None,
+            material_panel: Default::default(),
             material_generation: 0,
             timeline_view: TimelineView::new(
                 build_studio_timeline(),
@@ -1496,6 +1499,7 @@ impl DesktopStudioApp {
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
         let (data, key, digest) = session::storage::Projects::open(path)?;
         self.apply_session(&data)?;
+        self.material_panel.beside(&key);
         self.session_files.remember(key, digest);
         if let Some((_, text)) = &data.model {
             self.project_model_digest.set(Some(foundation::sha256::sha256(text.as_bytes())));
@@ -2721,6 +2725,12 @@ impl DesktopStudioApp {
     // Keep the programmatic action fallible for scripts and callers.
     fn dispatch_ui_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         match self.execute_mode_ui_action(action) {
+            Err(message) if self.graph_draft.is_some() && matches!(action,
+                ModeUiAction::ImageApplyProcGraph | ModeUiAction::ImageCycleProcSolid
+                | ModeUiAction::ImageProcUndo | ModeUiAction::ImageProcRedo) => {
+                self.mode_status = message;
+                Ok(())
+            }
             Err(message) if matches!(action, ModeUiAction::Habit(_)) => {
                 self.mode_status = format!("Level error: {message}");
                 Ok(())
@@ -2763,6 +2773,9 @@ impl DesktopStudioApp {
     }
 
     pub fn click_mode_ui(&mut self, x: i32, y: i32) -> Result<bool, String> {
+        if self.material_click(x, y) {
+            return Ok(true);
+        }
         if self.active_studio == StudioId::DevSelfHost && self.debug.is_some() {
             self.click_debug_panel(x, y);
             return Ok(true);
@@ -3479,7 +3492,7 @@ impl DesktopStudioApp {
     }
 
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
-        if (self.showing_cut() || self.showing_notebook() || self.showing_habit()) && y >= 52 {
+        if (self.showing_cut() || self.showing_notebook() || self.showing_habit() || self.showing_material()) && y >= 52 {
             return None; // These panels cover the bottom view shortcuts.
         }
         if let Some(&(mode, ..)) = shell_context::VIEWS.iter().find(|(_, _, _, rect)| rect.contains(x, y)) {
@@ -3493,6 +3506,9 @@ impl DesktopStudioApp {
 
     /// Processes a single window host event. Returns `Ok(false)` when close is requested.
     fn dispatch_host_event(&mut self, ev: HostEvent) -> Result<bool, String> {
+        if self.showing_material() && self.material_event(ev) {
+            return Ok(true);
+        }
         if self.showing_habit() && self.habit_event(ev)? {
             return Ok(true);
         }
@@ -3957,6 +3973,9 @@ impl DesktopStudioApp {
                     Err(e) => format!("Session save failed: {e}"),
                 };
             }
+            HostEvent::QuickLoadSession if self.graph_draft.is_some() => {
+                self.mode_status = "Assign or discard the graph draft first".into();
+            }
             HostEvent::QuickLoadSession => {
                 let p = resolve_scratch_file("studio_quicksave.bssession");
                 if p.is_file() {
@@ -4013,7 +4032,7 @@ impl DesktopStudioApp {
             return Ok(self.draw_close_prompt());
         }
         self.poll_debug_panel();
-        if self.showing_eda() || self.showing_mix() || self.showing_cut() || self.showing_habit() {
+        if self.showing_eda() || self.showing_mix() || self.showing_cut() || self.showing_habit() || self.showing_material() {
             self.verify_invariants()?;
             self.frame_index += 1;
             return self.render_current_frame();
@@ -4084,6 +4103,11 @@ impl DesktopStudioApp {
 
     fn render_current_frame(&mut self) -> Result<u64, String> {
         let camera_view = self.compute_camera_view();
+        if self.showing_material() {
+            self.compose_current_frame(&camera_view);
+            self.present_material();
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
         if self.showing_habit() {
             self.compose_current_frame(&camera_view);
             if let Some(editor) = &self.habit {
@@ -4975,6 +4999,9 @@ fn run_window(
         app.prepare_rust_debug(program, source)?;
     } else if offline.is_none() {
         app.run_startup_preset()?;
+    }
+    if let Some(path) = session_path {
+        app.material_panel.beside(path);
     }
     let mut recovery = session_path.map(session::recovery::Recovery::new);
     if let Some(copy) = recovery.as_ref().and_then(|r| r.previous()) {

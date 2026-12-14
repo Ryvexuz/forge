@@ -803,11 +803,12 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
     if view.game_visible {
         draw_button(fb, crate::habit_editor::ENTRY, "LEVEL EDITOR", accent, true);
     } else {
+        draw_button(fb, crate::material_panel::ENTRY, "MATERIAL GRAPH", accent, true);
         fb.draw_text(
-            32,
+            145,
             278,
             1,
-            &truncate(&format!("STROKES {} | PNG {} B", paint.stroke_count, paint.last_png_bytes), 27),
+            &truncate(&format!("{} STR", paint.stroke_count), 9),
             rgb(220, 228, 244),
         );
     }
@@ -845,8 +846,8 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         315,
         1,
         &format!(
-            "DAG: GRD->BLR->BLD<-SLD U:{} R:{}",
-            view.proc_graph_undo_len, view.proc_graph_redo_len
+            "PNG {} B   GRAPH UNDO {}  REDO {}",
+            paint.last_png_bytes, view.proc_graph_undo_len, view.proc_graph_redo_len
         ),
         rgb(154, 170, 198),
     );

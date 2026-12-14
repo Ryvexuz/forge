@@ -12,8 +12,8 @@ use nodegraph::{
 use std::collections::BTreeSet;
 
 const EMPTY: &str = "schema=1\nkind=graph\nnodes\nedges\n";
-const MAX_NODES: usize = 64;
-const MAX_BYTES: usize = 16 * 1024;
+pub(super) const MAX_NODES: usize = 64;
+pub(super) const MAX_BYTES: usize = 16 * 1024;
 
 struct NoAssets;
 impl AssetSource for NoAssets {
@@ -52,6 +52,11 @@ pub(crate) fn open_graph(text: &str) -> Result<GraphDocument, String> {
     {
         return Err("expected a bounded standalone image graph".into());
     }
+    parse_image(text)?;
+    GraphDocument::open(text, &NoAssets, &image::register).map_err(|e| format!("graph open: {e}"))
+}
+
+pub(super) fn parse_image(text: &str) -> Result<Graph, String> {
     // GraphDocument resolves referenced assets before parsing. Parse against
     // plain image kinds first, without even a directory for an asset reader.
     let mut registry = KindRegistry::new();
@@ -71,7 +76,7 @@ pub(crate) fn open_graph(text: &str) -> Result<GraphDocument, String> {
             }
         }
     }
-    GraphDocument::open(text, &NoAssets, &image::register).map_err(|e| format!("graph open: {e}"))
+    Ok(parsed)
 }
 
 fn validate_roles(graph: &Graph, output: NodeId, solid: NodeId) -> Result<(), String> {
@@ -159,7 +164,7 @@ fn add(
 }
 
 impl DesktopStudioApp {
-    fn assign_material(&mut self, output: NodeId, solid: NodeId) -> Result<(), String> {
+    pub(super) fn assign_material(&mut self, output: NodeId, solid: NodeId) -> Result<(), String> {
         let draft = self
             .graph_draft
             .as_ref()
