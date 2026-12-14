@@ -1,0 +1,9 @@
+Create Rain Cove
+Start at -10.5 -10.5
+Paint hero 56afdf
+Place prop Lighthouse at 7.5 10.5
+Place crystal Lagoon at -10.5 -1.5
+Place crystal Pier at -10.5 4.5
+Move Pier to -10.5 7.5
+Sprint after 2
+Play forward for 250 ticks

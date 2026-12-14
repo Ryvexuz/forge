@@ -12,6 +12,7 @@ live-link = { path = "../../../core/live-link" }
 game-runtime = { path = "../game-runtime" }
 
 [dev-dependencies]
+agent-api = { path = "../../../core/agent-api" }
 
 [lints]
 workspace = true

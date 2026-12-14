@@ -163,6 +163,19 @@ impl SceneEditor {
         id
     }
 
+    /// Bind an existing asset through the same history as placement edits.
+    pub fn bind_asset(&mut self, id: u64, doc: &LiveDocument, asset: AssetId) -> Result<(), String> {
+        if doc.db.get(asset).is_none() {
+            return Err(format!("missing asset {}", asset.0));
+        }
+        if !self.nodes.contains_key(&id) {
+            return Err(format!("node {id} not found"));
+        }
+        self.push_undo();
+        self.nodes.get_mut(&id).expect("validated node").asset_id = Some(asset);
+        Ok(())
+    }
+
     pub fn move_node(&mut self, id: u64, new_pos: [f64; 3]) -> Result<(), String> {
         if !self.nodes.contains_key(&id) {
             return Err(format!("node {id} not found"));

@@ -1,0 +1,10 @@
+Create Juniper Valley
+Paint hero e86238
+Start at 1.5 16.5
+Line 3 crystals from 1.5 7.5 to 1.5 -19.5
+Move crystal-2 to 1.5 -4.5
+Place prop Tower at -7.5 4.5
+Hill at 10 4 radius 5 height 1.5
+Sprint after 1
+Play forward for 30 ticks
+Play sprint for 300 ticks

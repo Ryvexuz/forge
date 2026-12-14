@@ -394,6 +394,14 @@ impl Session {
 }
 
 impl HabitProject {
+    /// Validate and expand the bounded control script used by portable playback.
+    pub fn replay_inputs(script: &str) -> Result<Vec<InputState>, String> {
+        if script.len() > 64 * 1024 {
+            return Err("replay input exceeds 64 KiB".into());
+        }
+        controls(script)
+    }
+
     /// Stage this scene and the pinned LiveDocument hero into a new directory.
     /// Supply stereo PCM16 frames at 44.1 kHz and at most 3600 ticks of input.
     /// Each line holds a count and keys, e.g. "60 W\n240 W+\n" (Shift = +).

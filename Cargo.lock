@@ -853,6 +853,7 @@ dependencies = [
 name = "game-editor"
 version = "0.1.0"
 dependencies = [
+ "agent-api",
  "asset-db",
  "game-runtime",
  "live-link",
