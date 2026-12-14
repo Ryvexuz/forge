@@ -102,10 +102,20 @@ pub fn judge_all_apps(
     if roster.is_empty() || references.is_empty() {
         return Err(AcceptanceError::EmptyRosterOrReferences);
     }
+    if !float_tol.is_finite() || float_tol < 0.0 {
+        return Err(AcceptanceError::MalformedCapture(
+            "float tolerance must be finite and nonnegative".into(),
+        ));
+    }
 
     let mut ref_map: BTreeMap<&str, &ReferenceCase> = BTreeMap::new();
     for r in references {
-        if r.width == 0 || r.height == 0 || r.float_rgb.is_empty() || r.float_rgb.len() != r.code_rgb.len() {
+        let area = u64::from(r.width) * u64::from(r.height);
+        if area == 0
+            || area != r.float_rgb.len() as u64
+            || r.float_rgb.len() != r.code_rgb.len()
+            || r.float_rgb.iter().flatten().any(|sample| !sample.is_finite())
+        {
             return Err(AcceptanceError::MalformedCapture(format!("invalid reference case `{}`", r.case_id)));
         }
         if ref_map.insert(r.case_id.as_str(), r).is_some() {
