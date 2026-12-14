@@ -141,6 +141,49 @@ fn portable_recording_preserves_idle_jump_and_camera_keys() {
 }
 
 #[test]
+fn step_button_advances_with_the_mix_even_before_the_first_window_update() {
+    let (mut app, _, _) = setup();
+    let start = Instant::now();
+    // Stop and immediately restart to exercise a Play and Step click in
+    // the same pump, before the audio master or clock has been initialized.
+    for (x, y) in [(80, 500), (80, 500), (80, 565)] {
+        app.handle_event(HostEvent::Click { x, y }).unwrap();
+        app.handle_event(HostEvent::ViewportPointerDown {
+            x,
+            y,
+            right_button: false,
+            shift: false,
+        })
+        .unwrap();
+        app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    }
+    let e = app.habit.as_mut().unwrap();
+    e.load_music();
+    assert_eq!(e.recording.ticks, 0, "step bypassed the live clock");
+    e.advance(start, true, None).unwrap();
+    let now = at(start, 10, 60);
+    e.advance(now, true, None).unwrap();
+    let mut frames = 0;
+    e.live.submit(now, |pcm| {
+        frames = pcm.len() / 2;
+        true
+    });
+    assert_eq!(frames, 7350);
+    assert_eq!(
+        HabitProject::replay_inputs(&e.recording.script).unwrap(),
+        vec![
+            InputState {
+                forward: true,
+                ..Default::default()
+            };
+            10
+        ]
+    );
+    e.advance(at(start, 11, 60), true, None).unwrap();
+    assert!(e.recording.script.ends_with("1 -\n"));
+}
+
+#[test]
 fn a_short_tap_survives_one_tick_and_keyboard_repeat_cannot_restart_play() {
     let mut live = live::Playback::default();
     let repeat = |vk| DesktopEvent::KeyDown {

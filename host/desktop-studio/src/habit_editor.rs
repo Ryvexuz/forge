@@ -47,6 +47,7 @@ pub enum Action {
     Export,
     Open,
     Play,
+    StepForward,
     Move(i8, i8),
     Reset,
 }
@@ -297,9 +298,15 @@ impl DesktopStudioApp {
             None
         };
         let e = self.habit.as_mut().ok_or("Open Level Editor first")?;
-        if e.playing.is_some() && !matches!(a, A::Play | A::Move(..) | A::Preview) {
+        if e.playing.is_some() && !matches!(a, A::Play | A::StepForward | A::Move(..) | A::Preview)
+        {
             return Err("Stop Play before editing".into());
         }
+        let a = if a == A::Move(1, 0) && e.live.monitoring() {
+            A::StepForward
+        } else {
+            a
+        };
         self.mode_status = match a {
             A::Enter | A::Export => unreachable!(),
             A::Preview => {
@@ -412,9 +419,15 @@ impl DesktopStudioApp {
                     result
                 }
             }
-            A::Move(1, 0) if e.live.running() => {
+            A::StepForward if e.playing.is_none() => return Err("Start Play before moving".into()),
+            // The on-screen button is always clocked, even in the same
+            // message batch as Play. Only offline commands step immediately.
+            A::StepForward => {
                 e.live.controls.forward_button();
                 self.mode_status.clone()
+            }
+            A::Move(..) if e.live.monitoring() => {
+                return Err("Use the live movement controls".into());
             }
             A::Move(f, r) => e.play_frame(
                 Some(InputState {

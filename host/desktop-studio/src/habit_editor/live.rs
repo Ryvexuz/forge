@@ -22,6 +22,10 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
+    pub(super) fn monitoring(&self) -> bool {
+        self.music.is_some() || self.running()
+    }
+
     pub(super) fn running(&self) -> bool {
         self.last.is_some()
     }

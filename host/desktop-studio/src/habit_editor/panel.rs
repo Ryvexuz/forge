@@ -45,7 +45,11 @@ const BUTTONS: [(UiRect, &str, Action); 14] = [
         "BACK TO PREVIEW",
         A::Preview,
     ),
-    (UiRect::new(44, 552, 204, 36), "STEP FORWARD", A::Move(1, 0)),
+    (
+        UiRect::new(44, 552, 204, 36),
+        "STEP FORWARD",
+        A::StepForward,
+    ),
 ];
 pub(crate) fn hit(editor: &Editor, x: i32, y: i32) -> Option<Action> {
     let playing = editor.playing.is_some();
@@ -60,7 +64,7 @@ pub(crate) fn hit(editor: &Editor, x: i32, y: i32) -> Option<Action> {
         .find(|(r, ..)| r.contains(x, y))
         .map(|v| v.2)
         .filter(|action| match action {
-            A::Move(..) => playing,
+            A::StepForward => playing,
             A::Play | A::Preview => true,
             _ => !playing,
         })
@@ -86,7 +90,7 @@ impl Editor {
             if self.dirty() { GOLD } else { DIM },
         );
         for (r, label, a) in BUTTONS {
-            if a == A::Move(1, 0) && !playing {
+            if a == A::StepForward && !playing {
                 continue;
             }
             let selected = match a {
@@ -94,7 +98,7 @@ impl Editor {
                 A::Play | A::Preview => true,
                 A::Undo => !playing && self.cursor > 0,
                 A::Redo => !playing && self.cursor + 1 < self.history.len(),
-                A::Move(..) => playing,
+                A::StepForward => playing,
                 A::Export => {
                     !playing && !self.dirty() && self.saved_run.is_some() && self.folder.is_some()
                 }
