@@ -228,6 +228,9 @@ fn saved_cut_survives_reload_mode_changes_and_bad_inputs() {
     assert!(app.save_cut(&input).is_err());
     assert!(app.render_cut(&movie).is_err());
     app.select_studio(StudioId::Audio);
+    assert!(app.handle_event(E::Close).unwrap());
+    app.step_and_render().unwrap();
+    assert!(app.handle_event(E::TextEnter).unwrap());
     assert!(app.save_cut(&copy).is_err());
     assert!(app.render_cut(&movie).is_err());
     for action in [

@@ -98,11 +98,17 @@ impl DesktopStudioApp {
     }
 
     fn route_pointer(&mut self, ev: HostEvent) -> Result<(bool, Option<PenSample>), String> {
+        if self.confirming_close() || ev == HostEvent::Close {
+            if ev == HostEvent::Close {
+                self.release_pointer();
+            }
+            return Ok((self.confirm_close_event(ev), None));
+        }
         match ev {
             HostEvent::Pen(sample) => return self.route_pen(sample).map(|paint| (true, paint)),
-            HostEvent::PointerCancel | HostEvent::Close => {
+            HostEvent::PointerCancel => {
                 self.release_pointer();
-                return Ok((ev != HostEvent::Close, None));
+                return Ok((true, None));
             }
             HostEvent::Click { .. }
             | HostEvent::ViewportPointerDown { .. }

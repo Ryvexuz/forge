@@ -119,6 +119,9 @@ fn edits_survive_mode_changes_and_reopen_with_exact_direct_echo_and_mute() {
     click(&mut app, 242, 410);
     assert!(app.mode_status.contains("unsaved"));
     app.select_studio(StudioId::Cad);
+    assert!(app.handle_event(HostEvent::Close).unwrap());
+    app.step_and_render().unwrap();
+    assert!(app.handle_event(HostEvent::TextEnter).unwrap());
     for action in [
         A::AudioTogglePlay,
         A::AudioSelectNextTrack,

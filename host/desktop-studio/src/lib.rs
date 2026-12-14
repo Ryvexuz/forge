@@ -25,6 +25,7 @@ pub mod motor_panel;
 pub mod sim_notebook;
 pub mod study_panel;
 mod study_cam;
+mod exit_prompt;
 pub mod pen_input;
 pub mod sculpt;
 pub mod session;
@@ -155,6 +156,7 @@ pub struct PlaytestState {
 }
 
 pub struct DesktopStudioApp {
+    close_prompt: exit_prompt::Prompt,
     debug: Option<Box<debug_panel::DebugPanel>>,
     pub workspace: StudioWorkspace,
     pub active_studio: StudioId,
@@ -378,6 +380,7 @@ impl DesktopStudioApp {
             last_mix: None,
             cut_editor: None,
             last_cut_dir: None,
+            close_prompt: Default::default(),
             notebook: None,
             last_notebook: None,
             study: Default::default(),
@@ -3940,6 +3943,10 @@ impl DesktopStudioApp {
     }
 
     pub fn step_and_render(&mut self) -> Result<u64, String> {
+        if self.confirming_close() {
+            self.frame_index += 1;
+            return Ok(self.draw_close_prompt());
+        }
         self.poll_debug_panel();
         if self.showing_eda() || self.showing_mix() || self.showing_cut() {
             self.verify_invariants()?;
@@ -4897,11 +4904,17 @@ fn run_window(
     let mut audio_out = if offline.is_none() { WinmmAudioOut::try_open(22_050, 2).ok() } else { None };
     let mut last_audio_step: Option<usize> = None;
 
-    while window.is_open() {
-        window.set_text_capture(app.is_dev_text_editing() || app.showing_notebook());
+    // Always dispatch close requests, including those arriving during present.
+    loop {
+        let dialog = app.confirming_close();
+        window.set_text_capture(dialog || app.is_dev_text_editing() || app.showing_notebook());
         let mut painted = Vec::new();
-        for ev in window.pump() {
+        let events = if dialog { window.pump_dialog() } else { window.pump() };
+        for ev in events {
             let (keep_running, dab) = app.handle_timed_event(ev, window.clock())?;
+            if ev == HostEvent::Close && keep_running {
+                window.cancel_close();
+            }
             if let Some(dab) = dab {
                 painted.push(dab);
             }
@@ -4912,7 +4925,6 @@ fn run_window(
                 return Ok(());
             }
         }
-        window.set_text_capture(app.is_dev_text_editing() || app.showing_notebook());
         let _ = app.step_and_render()?;
         if let Some(kind) = app.pie_audio_trigger.take()
             && let Some(ref mut ao) = audio_out
@@ -4952,10 +4964,6 @@ fn run_window(
         }
         std::thread::sleep(Duration::from_millis(16));
     }
-    if let Some(p) = session_path {
-        app.save_session_to_path(p)?;
-    }
-    Ok(())
 }
 
 /// Synthesizes a stereo interleaved crystal pickup chime (`kind == 1`) or victory triad (`kind == 2`).

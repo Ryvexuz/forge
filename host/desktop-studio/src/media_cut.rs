@@ -70,7 +70,7 @@ impl CutEditor {
     fn current(&self) -> [u32; 7] {
         self.history[self.cursor]
     }
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.current() != self.saved
     }
 

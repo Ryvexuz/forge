@@ -98,7 +98,7 @@ impl AudioMix {
             selected: 0,
         })
     }
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.saved != self.current
     }
     // Adjust against the strip as loaded. A zero trim is reversible until reloading the print.

@@ -140,7 +140,7 @@ impl Editor {
         &self.history[self.cursor]
     }
 
-    fn dirty(&self) -> bool {
+    pub(super) fn dirty(&self) -> bool {
         self.output
             .as_ref()
             .is_none_or(|doc| doc.write() != self.saved)

@@ -89,6 +89,9 @@ fn bookmark_reopens_saved_source_and_refuses_stale_or_dirty_buffers() {
     assert!(dev.editing);
     dev.insert_char('X');
     a.execute_mode_ui_action(ModeUiAction::DevPrevFile).unwrap();
+    assert!(a.handle_event(desktop_studio::win32_host::HostEvent::Close).unwrap());
+    a.step_and_render().unwrap();
+    assert!(a.handle_event(desktop_studio::win32_host::HostEvent::TextEscape).unwrap());
     assert!(a.click_mode_ui(244, 396).unwrap());
     assert!(a.mode_status.contains("draft"), "{}", a.mode_status);
     a.execute_mode_ui_action(ModeUiAction::DevNextFile).unwrap();

@@ -741,6 +741,11 @@ mod imp {
             self.state.close_requested.load(Ordering::SeqCst)
         }
 
+        /// WM_CLOSE is deferred. Keep the window alive while the host confirms.
+        pub fn cancel_close(&mut self) {
+            self.state.close_requested.store(false, Ordering::SeqCst);
+        }
+
         pub fn is_foreground_key_down(&self, vk: i32) -> bool {
             // SAFETY: `GetForegroundWindow` and `GetAsyncKeyState` have no pointer preconditions.
             unsafe {
@@ -932,6 +937,8 @@ mod imp {
         pub fn close_requested(&self) -> bool {
             true
         }
+
+        pub fn cancel_close(&mut self) {}
 
         pub fn is_foreground_key_down(&self, _vk: i32) -> bool {
             false

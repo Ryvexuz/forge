@@ -282,6 +282,15 @@ impl Win32Window {
     }
 
     pub fn pump(&mut self) -> Vec<HostEvent> {
+        self.pump_input(false)
+    }
+
+    /// A modal button needs the final position and an actual release.
+    pub fn pump_dialog(&mut self) -> Vec<HostEvent> {
+        self.pump_input(true)
+    }
+
+    fn pump_input(&mut self, dialog: bool) -> Vec<HostEvent> {
         let events = self.inner.pump_events();
         let mut out = Vec::new();
         for ev in events {
@@ -514,6 +523,17 @@ impl Win32Window {
                         });
                     }
                     (MouseButton::Left, false) => {
+                        if dialog && self.left_dragging && self.last_mouse != (x, y) {
+                            // WM_LBUTTONUP may arrive without a final WM_MOUSEMOVE.
+                            out.push(HostEvent::ViewportPointerDrag {
+                                x,
+                                y,
+                                dx: x - self.last_mouse.0,
+                                dy: y - self.last_mouse.1,
+                                right_button: false,
+                                shift,
+                            });
+                        }
                         self.left_dragging = false;
                         self.push_input_event(
                             t0_us,
@@ -595,7 +615,11 @@ impl Win32Window {
                         });
                     } else if !lbutton && self.left_dragging {
                         self.left_dragging = false;
-                        out.push(HostEvent::ViewportPointerUp);
+                        out.push(if dialog {
+                            HostEvent::PointerCancel
+                        } else {
+                            HostEvent::ViewportPointerUp
+                        });
                     }
                     if rbutton && self.right_dragging {
                         let (lx, ly) = self.last_mouse;
@@ -638,6 +662,12 @@ impl Win32Window {
             out.push(HostEvent::Close);
         }
         out
+    }
+
+    /// Clear the Escape and WM_CLOSE latches when a host defers closing.
+    pub fn cancel_close(&mut self) {
+        self.closed = false;
+        self.inner.cancel_close();
     }
 
     pub fn is_open(&self) -> bool {
