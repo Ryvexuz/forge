@@ -20,6 +20,7 @@ use crate::GameRuntime;
 use crate::NavGrid;
 use crate::win32_game::{InputState, Placement, Win32GameWindow};
 
+mod contact;
 mod material;
 pub use material::RunnerMaterial;
 
@@ -244,6 +245,8 @@ pub struct PlayableGame {
 
     pub dag: ClusterDag,
     pub gi_grid: VoxelGiGrid,
+    /// Habit only. Set false to use the original opaque ground discs.
+    pub contact_shadows: bool,
     pub cut_config: CutConfig,
     pub last_cut: CutSelection,
     terrain_heights: Vec<f32>,
@@ -445,6 +448,7 @@ impl PlayableGame {
             drone_alert_cooldowns: Vec::new(),
             mission_complete_emitted: false,
             habit,
+            contact_shadows: true,
             hot_reload_toast_timer: 0.0,
             sim_tick: 0,
             depth_buf: vec![0.0; GAME_WIDTH * GAME_HEIGHT],
@@ -1402,45 +1406,11 @@ impl PlayableGame {
             );
         }
 
-        // 4. Shadow discs under player, crystals, and drones
-        let player_ground = self.terrain_height_at(self.player_pos[0], self.player_pos[2]);
-        let player_height_above = (self.player_pos[1] - player_ground).max(0.0);
-        let p_shadow_r = (0.72 - player_height_above * 0.08).clamp(0.28, 0.72);
-        draw_shadow_disc(
-            buf,
-            &mut self.depth_buf,
-            w,
-            h,
-            &cam,
-            [self.player_pos[0], player_ground + 0.06, self.player_pos[2]],
-            p_shadow_r,
-        );
-
-        for crystal in &self.crystals {
-            if !crystal.collected {
-                let gy = self.terrain_height_at(crystal.pos[0], crystal.pos[2]);
-                draw_shadow_disc(
-                    buf,
-                    &mut self.depth_buf,
-                    w,
-                    h,
-                    &cam,
-                    [crystal.pos[0], gy + 0.06, crystal.pos[2]],
-                    0.58,
-                );
-            }
-        }
-        for drone in &self.drones {
-            let gy = self.terrain_height_at(drone.pos[0], drone.pos[2]);
-            draw_shadow_disc(
-                buf,
-                &mut self.depth_buf,
-                w,
-                h,
-                &cam,
-                [drone.pos[0], gy + 0.06, drone.pos[2]],
-                0.78,
-            );
+        // 4. Shade ground before drawing the actors and standalone HUD.
+        if self.habit && self.contact_shadows {
+            self.shade_contacts(buf, w, h, &cam, sun_dir);
+        } else {
+            self.draw_reference_discs(buf, w, h, &cam);
         }
 
         // 5. Glowing spinning octahedron crystals
@@ -1596,6 +1566,49 @@ impl PlayableGame {
         // 8. Crisp 5x7 bitmap HUD
         if show_hud {
             self.render_hud(buf, w, h);
+        }
+    }
+
+    fn draw_reference_discs(&mut self, buf: &mut [u8], w: usize, h: usize, cam: &CamBasis) {
+        // Reference path used for legacy scenes and direct comparisons.
+        let player_ground = self.terrain_height_at(self.player_pos[0], self.player_pos[2]);
+        let player_height_above = (self.player_pos[1] - player_ground).max(0.0);
+        let p_shadow_r = (0.72 - player_height_above * 0.08).clamp(0.28, 0.72);
+        draw_shadow_disc(
+            buf,
+            &mut self.depth_buf,
+            w,
+            h,
+            cam,
+            [self.player_pos[0], player_ground + 0.06, self.player_pos[2]],
+            p_shadow_r,
+        );
+
+        for crystal in &self.crystals {
+            if !crystal.collected {
+                let gy = self.terrain_height_at(crystal.pos[0], crystal.pos[2]);
+                draw_shadow_disc(
+                    buf,
+                    &mut self.depth_buf,
+                    w,
+                    h,
+                    cam,
+                    [crystal.pos[0], gy + 0.06, crystal.pos[2]],
+                    0.58,
+                );
+            }
+        }
+        for drone in &self.drones {
+            let gy = self.terrain_height_at(drone.pos[0], drone.pos[2]);
+            draw_shadow_disc(
+                buf,
+                &mut self.depth_buf,
+                w,
+                h,
+                cam,
+                [drone.pos[0], gy + 0.06, drone.pos[2]],
+                0.78,
+            );
         }
     }
 

@@ -1,0 +1,133 @@
+//! Soft ground contacts for the CPU Habit renderer. Reconstruct the visible
+//! receiver from inverse depth so a shadow can neither float nor write depth.
+use super::{CamBasis, PLAYER_HEIGHT, PlayableGame, sample_heights_at};
+
+impl PlayableGame {
+    pub(super) fn shade_contacts(
+        &self,
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        cam: &CamBasis,
+        sun: [f32; 3],
+    ) {
+        let horizontal = sun[0].hypot(sun[2]);
+        let axis = [-sun[0] / horizontal, -sun[2] / horizontal];
+        let shear = horizontal / sun[1];
+        let mut shade = |pos: [f32; 3], height: f32, radius: f32, strength: f32| {
+            let [x, y, z] = pos;
+            let ground = self.terrain_height_at(x, z);
+            let lift = (y - ground).max(0.);
+            // Project a vertical caster along the same sun vector as the lit
+            // geometry. Widen and soften the shadow as contact is lost.
+            let width = radius + lift * 0.10;
+            let half_length = width + height * 0.5 * shear;
+            let offset = (lift + height * 0.5) * shear;
+            let center = [x + axis[0] * offset, ground, z + axis[1] * offset];
+            let reach = half_length + width * shear;
+            let Some([x0, y0, x1, y1]) = bounds(cam, w, h, center, reach, width) else {
+                return;
+            };
+            for py in y0..y1 {
+                let v = (cam.cy - (py as f32 + 0.5)) / cam.proj_scale;
+                for px in x0..x1 {
+                    let idx = py * w + px;
+                    let inv = self.depth_buf[idx];
+                    if inv <= 0. {
+                        continue;
+                    }
+                    let u = (px as f32 + 0.5 - cam.cx) / cam.proj_scale;
+                    let world = |k: usize| {
+                        cam.eye[k] + (cam.forward[k] + cam.right[k] * u + cam.up[k] * v) / inv
+                    };
+                    let dy = world(1) - ground;
+                    if dy.abs() >= width {
+                        continue;
+                    }
+                    let dx = world(0) - x;
+                    let dz = world(2) - z;
+                    let along = (dx * axis[0] + dz * axis[1] - offset + dy * shear) / half_length;
+                    let across = (dx * axis[1] - dz * axis[0]) / width;
+                    let distance = along * along + across * across;
+                    if distance >= 1. {
+                        continue;
+                    }
+                    // Reject nearer trunks, overhangs and other non-ground
+                    // geometry. Allow small differences from DAG quantization.
+                    let surface = sample_heights_at(&self.terrain_heights, x + dx, z + dz);
+                    if (ground + dy - surface).abs() > 0.045 {
+                        continue;
+                    }
+                    let penumbra = (1. - distance).clamp(0., 1.);
+                    let cast =
+                        penumbra * penumbra * (3. - 2. * penumbra) * strength / (1. + 0.38 * lift);
+                    let contact =
+                        (1. - (dx * dx + dz * dz + lift * lift) / (radius * radius)).max(0.);
+                    let fade = 1. - (dy / width).powi(2);
+                    let shade = (cast + (1. - cast) * 0.55 * contact * contact) * fade;
+                    // Direct sun is occluded, cool sky fill remains.
+                    for (value, weight) in
+                        buf[idx * 4..idx * 4 + 3].iter_mut().zip([0.64, 0.93, 1.0])
+                    {
+                        *value = (*value as f32 * (1. - shade * weight) + 0.5) as u8;
+                    }
+                }
+            }
+        };
+        shade(self.player_pos, PLAYER_HEIGHT, 0.56, 0.65);
+        for prop in &self.props {
+            shade(prop.pos, prop.height, prop.radius * 1.55, 0.42);
+        }
+        for item in &self.crystals {
+            if !item.collected {
+                let bob = (self.elapsed_secs * 3.1 + item.id as f32 * 0.9).sin() * 0.22;
+                shade(
+                    [item.pos[0], item.pos[1] + bob - 1.05, item.pos[2]],
+                    2.1,
+                    0.59,
+                    0.40,
+                );
+            }
+        }
+    }
+}
+
+// Conservative screen bounds for the projected footprint and local relief.
+// A box crossing the eye plane cannot be bounded by its projected corners.
+fn bounds(
+    cam: &CamBasis,
+    w: usize,
+    h: usize,
+    center: [f32; 3],
+    reach: f32,
+    relief: f32,
+) -> Option<[usize; 4]> {
+    let mut lo = [w as f32, h as f32];
+    let mut hi = [0f32, 0f32];
+    let mut behind = 0;
+    for dx in [-reach, reach] {
+        for dz in [-reach, reach] {
+            for dy in [-relief, relief] {
+                let c = cam.to_cam([center[0] + dx, center[1] + dy, center[2] + dz]);
+                if c[2] <= 0. {
+                    behind += 1;
+                    continue;
+                }
+                let (x, y, _) = cam.project_cam(c);
+                lo = [lo[0].min(x), lo[1].min(y)];
+                hi = [hi[0].max(x), hi[1].max(y)];
+            }
+        }
+    }
+    match behind {
+        8 => None,
+        0 if hi[0] <= lo[0] || hi[1] <= lo[1] => None,
+        0 => Some([
+            lo[0] as usize,
+            lo[1] as usize,
+            (hi[0].ceil() as usize).min(w),
+            (hi[1].ceil() as usize).min(h),
+        ]),
+        _ => Some([0, 0, w, h]),
+    }
+}
