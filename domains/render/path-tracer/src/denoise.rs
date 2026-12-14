@@ -94,6 +94,29 @@ pub fn limit_hdr_denoise_residual(
     beauty: &[[f32; 4]],
     filtered: &mut [[f32; 4]],
 ) -> Result<(), DenoiseError> {
+    limit_residual(width, height, beauty, filtered, false)
+}
+
+/// Like [`limit_hdr_denoise_residual`], but do not restore a peak more than
+/// one stop brighter than both the filtered pixel and all eight raw neighbors.
+/// Useful for isolated fireflies. This can suppress true one-pixel lights.
+/// Leave this mode off when preserving those highlights is important.
+pub fn limit_hdr_denoise_residual_reject_isolated_peaks(
+    width: u32,
+    height: u32,
+    beauty: &[[f32; 4]],
+    filtered: &mut [[f32; 4]],
+) -> Result<(), DenoiseError> {
+    limit_residual(width, height, beauty, filtered, true)
+}
+
+fn limit_residual(
+    width: u32,
+    height: u32,
+    beauty: &[[f32; 4]],
+    filtered: &mut [[f32; 4]],
+    reject_isolated: bool,
+) -> Result<(), DenoiseError> {
     let (w, h) = (width as usize, height as usize);
     if w < 2 || h < 2 || w.checked_mul(h) != Some(beauty.len()) || filtered.len() != beauty.len() {
         return Err(DenoiseError::InvalidInput(format!(
@@ -141,11 +164,21 @@ pub fn limit_hdr_denoise_residual(
         let (x, y) = (i % w, i / w);
         let mut energy = 0.0;
         let mut count = 0;
+        let peak = |p: &[f32; 4]| p[0].max(p[1]).max(p[2]);
+        let mut support = peak(pixel);
         for row in y.saturating_sub(1)..=(y + 1).min(h - 1) {
             for col in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                energy += scratch[row * w + col];
+                let j = row * w + col;
+                if reject_isolated && j != i {
+                    support = support.max(peak(&beauty[j]));
+                }
+                energy += scratch[j];
                 count += 1;
             }
+        }
+        if reject_isolated && 0.5 * peak(&beauty[i]) > support {
+            pixel[3] = beauty[i][3];
+            continue;
         }
         energy /= f64::from(count);
 
@@ -254,5 +287,24 @@ mod tests {
             assert!(limit_hdr_denoise_residual(2, 2, &raw, &mut bad).is_err());
         }
         assert_eq!(out, [[0.5; 4]; 4]);
+    }
+
+    #[test]
+    fn isolated_outlier_rejection_keeps_supported_light_and_alpha() {
+        let mut raw = [[0.5, 0.5, 0.5, 0.25]; 81];
+        for index in [0, 40, 73, 74] {
+            raw[index] = [8.0, 6.0, 4.0, 0.75];
+        }
+        let mut filtered = [[0.5, 0.5, 0.5, 1.0]; 81];
+        let mut original = filtered;
+        limit_hdr_denoise_residual(9, 9, &raw, &mut original).unwrap();
+        assert_eq!(original[40], raw[40]);
+        super::limit_hdr_denoise_residual_reject_isolated_peaks(9, 9, &raw, &mut filtered).unwrap();
+        for index in [0, 40] {
+            assert_eq!(filtered[index], [0.5, 0.5, 0.5, 0.75]);
+        }
+        for index in [73, 74] {
+            assert_eq!(filtered[index], raw[index]);
+        }
     }
 }
