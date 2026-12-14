@@ -545,6 +545,7 @@ dependencies = [
  "mesh-kernel",
  "nodegraph",
  "numerics",
+ "parametric-cad",
  "path-tracer",
  "procedural-geometry",
  "raster",

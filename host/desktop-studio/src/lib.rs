@@ -8,6 +8,7 @@ pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
 pub mod debug_panel;
+pub mod engineering_project;
 pub mod game_preview;
 pub mod live_viewport;
 mod material_graph;

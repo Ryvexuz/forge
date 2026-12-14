@@ -121,12 +121,27 @@ pub(crate) fn execute_real_cad_solid_for_part(
         (fillet, PartGeometry::UnsupportedBrep)
     };
 
+    let step_text =
+        export_step_solid(&solid, &cfg).map_err(|e| format!("brep-kernel STEP export: {e}"))?;
+    let result = publish_cad_solid(doc, part_id, dims_mm, material, geometry, &solid, step_text)?;
+    cad.apply_real_brep_metrics(
+        result.face_count, result.vertex_count, result.face_count * 2, result.step_text.len(),
+    );
+    Ok(result)
+}
+
+pub(crate) fn publish_cad_solid(
+    doc: &mut LiveDocument,
+    part_id: String,
+    dims_mm: [f64; 3],
+    material: MaterialSpec,
+    geometry: PartGeometry,
+    solid: &Solid,
+    step_text: String,
+) -> Result<CadPipelineResult, String> {
     let mp = solid
         .mass_properties()
         .map_err(|e| format!("brep-kernel mass_properties failed: {e}"))?;
-    let step_text =
-        export_step_solid(&solid, &cfg).map_err(|e| format!("brep-kernel STEP export: {e}"))?;
-
     let face_count = solid.faces().len();
     let edge_count = solid.edges().len();
     let vertex_count = solid.vertices().len();
@@ -159,11 +174,8 @@ pub(crate) fn execute_real_cad_solid_for_part(
     meta.insert("volume_m3".into(), format!("{vol_m3:.9}"));
 
     let step_bytes = step_text.as_bytes().to_vec();
-    let step_len = step_bytes.len();
     let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
     doc.db.add_dependency(step_id, rec.asset_id).map_err(|e| e.to_string())?;
-
-    cad.apply_real_brep_metrics(face_count, vertex_count, tri_count, step_len);
 
     Ok(CadPipelineResult {
         part_id,
