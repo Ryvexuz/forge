@@ -229,6 +229,8 @@ pub struct DesktopStudioApp {
     imported_mesh_source: Option<(String, SourceMesh)>,
     model: Option<sculpt_model::model_scene::ModelScene>,
     model_saved: Option<(PathBuf, String)>,
+    // A project snapshot is a recovery point, never permission to replace a .model file.
+    project_model_digest: std::cell::Cell<Option<[u8; 32]>>,
     model_visible: bool,
     cli_level_input: Option<String>,
     cli_obj_input: Option<String>,
@@ -417,6 +419,7 @@ impl DesktopStudioApp {
             imported_mesh_source: None,
             model: None,
             model_saved: None,
+            project_model_digest: Default::default(),
             model_visible: false,
             cli_level_input: None,
             cli_obj_input: None,
@@ -1373,10 +1376,17 @@ impl DesktopStudioApp {
             nodegraph_blend: self.proc_graph.blend_factor(),
             nodegraph_solid: self.proc_graph.solid_luma(),
             material: None,
+            model: None,
         }
     }
 
     pub fn capture_project(&self) -> Result<StudioSessionData, String> {
+        let mut data = self.capture_material_project()?;
+        data.model = self.model.as_ref().map(|m| (self.model_visible, m.serialize()));
+        Ok(data)
+    }
+
+    fn capture_material_project(&self) -> Result<StudioSessionData, String> {
         self.check_graph_edit()?;
         let mut data = self.capture_session();
         data.attach_material(
@@ -1391,7 +1401,8 @@ impl DesktopStudioApp {
         if self.graph_draft.is_some() {
             return Err("assign or abort the graph draft before loading".into());
         }
-        let loading_material = !data.is_settings_only();
+        let model = self.prepare_project_model(data.model.as_ref())?;
+        let loading_material = data.material.is_some();
         if let Some(material) = data.restored_material()? {
             let generation = self.material_generation.checked_add(1).ok_or("generation exhausted")?;
             self.workspace.context.doc.db.restore_source(
@@ -1453,19 +1464,30 @@ impl DesktopStudioApp {
             if data.is_settings_only() { "settings only imported" } else { "session loaded" },
             self.active_biome.as_str().to_ascii_uppercase()
         );
-        if loading_material && self.proc_graph.authored {
+        if loading_material && self.proc_graph.authored && !matches!(data.model, Some((true, _))) {
             self.show_authored_hero();
+        }
+        if let Some(model) = model {
+            self.install_project_model(model);
         }
         Ok(())
     }
 
     pub fn save_session_to_path(&self, path: &Path) -> Result<(), String> {
-        self.capture_project()?.save_to_path(path)
+        let data = self.capture_project()?;
+        data.save_to_path(path)?;
+        self.project_model_digest.set(data.model.as_ref().map(|(_, text)| {
+            foundation::sha256::sha256(text.as_bytes())
+        }));
+        Ok(())
     }
 
     pub fn load_session_from_path(&mut self, path: &Path) -> Result<StudioSessionData, String> {
         let data = StudioSessionData::load_from_path(path)?;
         self.apply_session(&data)?;
+        if let Some((_, text)) = &data.model {
+            self.project_model_digest.set(Some(foundation::sha256::sha256(text.as_bytes())));
+        }
         self.cli_session_input = Some(
             path.file_name()
                 .and_then(|s| s.to_str())
@@ -4895,7 +4917,7 @@ fn run_window(
     }
     if let Some((program, source)) = debug {
         app.prepare_rust_debug(program, source)?;
-    } else if offline.is_none() {
+    } else if offline.is_none() && !app.model_visible {
         let _ = app.run_active_preset()?;
     }
     let mut latency_logger = latency_csv_path
@@ -4919,7 +4941,7 @@ fn run_window(
                 painted.push(dab);
             }
             if !keep_running {
-                if let Some(p) = session_path {
+                if let Some(p) = session_path && !app.confirming_close() {
                     app.save_session_to_path(p)?;
                 }
                 return Ok(());
@@ -5405,7 +5427,8 @@ impl DesktopStudioApp {
         let level_bytes =
             std::fs::read(assets_dir.join("level.bslevel")).map_err(|e| e.to_string())?;
 
-        self.save_session_to_path(&assets_dir.join("session.bssession"))?;
+        // A hidden editor may still contain unrelated, private source geometry.
+        self.capture_material_project()?.save_to_path(&assets_dir.join("session.bssession"))?;
         let sess_bytes =
             std::fs::read(assets_dir.join("session.bssession")).map_err(|e| e.to_string())?;
 

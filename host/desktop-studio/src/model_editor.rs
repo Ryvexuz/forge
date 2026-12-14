@@ -1,5 +1,5 @@
 //! Local-space procedural edits with a world-space preview of the bound mesh.
-//! Editable models are separate files. A terrain or hero upload can replace
+//! Models can be saved separately or in a Studio session. Terrain or hero uploads can replace
 //! the preview without destroying the model or its undo history.
 
 use crate::{ClusterDag, DesktopStudioApp, SourceMesh, StudioId, ViewportQualityMode, modes_ui};
@@ -186,7 +186,71 @@ fn edit(model: &mut ModelScene, words: &[&str]) -> Result<(), String> {
     }
 }
 
+fn model_config() -> Result<(ProceduralConfig, SculptConfig), String> {
+    let config = ProceduralConfig::from_bytes(include_bytes!(
+        "../../../domains/model/procedural-geometry/broadsword.toml"
+    ))
+    .map_err(|e| format!("generator config: {e:?}"))?;
+    let sculpt = SculptConfig::from_bytes(include_bytes!(
+        "../../../domains/model/sculpting/broadsword.toml"
+    ))
+    .map_err(|e| format!("sculpt config: {e:?}"))?;
+    Ok((config, sculpt))
+}
+
+pub(super) fn open_project_model(text: &str) -> Result<ModelScene, String> {
+    let (config, sculpt) = model_config()?;
+    ModelScene::open(text, &config, &sculpt).map_err(|e| format!("model open: {e:?}"))
+}
+
+pub(super) struct ProjectModel {
+    scene: ModelScene,
+    dag: Option<ClusterDag>,
+}
+
 impl DesktopStudioApp {
+    pub(super) fn model_dirty(&self) -> bool {
+        let Some(model) = &self.model else { return false };
+        let text = model.serialize();
+        self.model_saved.as_ref().is_none_or(|(_, saved)| *saved != text)
+            && self.project_model_digest.get() != Some(foundation::sha256::sha256(text.as_bytes()))
+    }
+
+    /// Resolve the geometry and its bounds before changing any live material or settings.
+    pub(super) fn prepare_project_model(
+        &self, entry: Option<&(bool, String)>,
+    ) -> Result<Option<ProjectModel>, String> {
+        let Some((visible, text)) = entry else { return Ok(None) };
+        if self.playtest.is_some() {
+            return Err("Stop playtesting before loading an editable model".into());
+        }
+        if self.model_dirty() && self.model.as_ref().is_some_and(|m| m.serialize() != *text) {
+            return Err("Save your model before replacing it".into());
+        }
+        let scene = open_project_model(text)?;
+        let dag = preview(&scene)?;
+        Ok(Some(ProjectModel {
+            scene,
+            dag: visible.then_some(dag),
+        }))
+    }
+
+    pub(super) fn install_project_model(&mut self, project: ProjectModel) {
+        self.model_saved = None;
+        self.project_model_digest.set(None);
+        if let Some(dag) = project.dag {
+            self.camera_pan_offset = [0.; 3];
+            self.camera_zoom = 1.;
+            self.viewport_inspector.quality_mode = ViewportQualityMode::Preview;
+            self.adaptive_enabled = true;
+            self.hero_anim_playing = false;
+            self.placement_tool = crate::PlacementTool::Orbit;
+            self.activate_imported_dag(dag, false, summary(&project.scene));
+            self.model_visible = true;
+        }
+        self.model = Some(project.scene);
+    }
+
     // Keep earlier quick saves available when creating another building.
     // Quick Open follows the last slot. Named scripts can open any slot.
     fn model_path(&self, arg: &str, writing: bool) -> Result<PathBuf, String> {
@@ -258,25 +322,12 @@ impl DesktopStudioApp {
             self.model_saved = Some((path, text));
             return Ok(self.mode_status.clone());
         }
-        let config = ProceduralConfig::from_bytes(include_bytes!(
-            "../../../domains/model/procedural-geometry/broadsword.toml"
-        ))
-        .map_err(|e| format!("generator config: {e:?}"))?;
-        let sculpt = SculptConfig::from_bytes(include_bytes!(
-            "../../../domains/model/sculpting/broadsword.toml"
-        ))
-        .map_err(|e| format!("sculpt config: {e:?}"))?;
+        let (config, sculpt) = model_config()?;
         let open = |text: &str| {
             ModelScene::open(text, &config, &sculpt).map_err(|e| format!("model open: {e:?}"))
         };
         let reset = matches!(cmd, "model_new" | "model_open" | "model_show");
-        if matches!(cmd, "model_new" | "model_open")
-            && let Some(current) = &self.model
-            && self
-                .model_saved
-                .as_ref()
-                .is_none_or(|(_, original)| current.serialize() != *original)
-        {
+        if matches!(cmd, "model_new" | "model_open") && self.model_dirty() {
             return Err("Save your model before replacing it".into());
         }
         let mut opened = None;
@@ -326,6 +377,7 @@ impl DesktopStudioApp {
         self.activate_imported_dag(dag, false, status.clone());
         if matches!(cmd, "model_new" | "model_open") {
             self.model_saved = opened;
+            self.project_model_digest.set(None);
         }
         self.model = Some(candidate);
         self.model_visible = true;

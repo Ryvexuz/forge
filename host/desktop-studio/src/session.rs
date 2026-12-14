@@ -205,6 +205,9 @@ const PROJECT_HEADER: &str = "BSSESSION 2\n";
 const AUTHORED_HEADER: &str = "BSSESSION 3\n";
 const MATERIAL: &str = "material=hero/base_color\n";
 const MAX_SESSION_BYTES: usize = 128 * 1024;
+const MODEL_HEADER: &str = "BSSESSION 4\n";
+const MODEL_BYTES: usize = 1 << 20;
+const MAX_PROJECT_BYTES: usize = MODEL_BYTES + MAX_SESSION_BYTES + 128;
 pub(crate) const SOURCE: &str = "textures://hero/painted_albedo.png";
 
 pub(crate) struct RestoredMaterial {
@@ -251,7 +254,7 @@ fn rgba(value: &str) -> Result<[u8; 4], String> {
 
 impl StudioSessionData {
     pub fn is_settings_only(&self) -> bool {
-        self.material.is_none()
+        self.material.is_none() && self.model.is_none()
     }
 
     pub(crate) fn attach_material(
@@ -437,7 +440,7 @@ impl StudioSessionData {
 
 pub const SESSION_HEADER: &str = "BSSESSION 1";
 
-/// Settings-only legacy snapshot or a self-contained project with verified artwork.
+/// Legacy settings, verified artwork, or a project with editable model history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudioSessionData {
     pub active_studio_idx: usize,
@@ -457,10 +460,27 @@ pub struct StudioSessionData {
     pub nodegraph_blend: f64,
     pub nodegraph_solid: f64,
     pub(crate) material: Option<String>,
+    pub(crate) model: Option<(bool, String)>,
 }
 
 impl StudioSessionData {
     pub fn to_text(&self) -> String {
+        let base = self.base_text();
+        let Some((visible, scene)) = &self.model else {
+            return base;
+        };
+        // Keep the v1-v3 document intact. Neither a model's embedded strings
+        // nor a material graph may be treated as record separators.
+        let mut body = format!(
+            "{MODEL_HEADER}model={} {}\n{scene}{base}",
+            u8::from(*visible), scene.len()
+        );
+        let digest = sha256_hex(body.as_bytes());
+        body.push_str(&format!("session_sha256={digest}\n"));
+        body
+    }
+
+    fn base_text(&self) -> String {
         let mut out = String::new();
         if let Some(body) = &self.material {
             out.push_str(if body.contains("\nroles=") { AUTHORED_HEADER } else { PROJECT_HEADER });
@@ -505,6 +525,37 @@ impl StudioSessionData {
     }
 
     pub fn from_text(text: &str) -> Result<Self, String> {
+        if text.len() > MAX_PROJECT_BYTES {
+            return Err("session exceeds size limit".into());
+        }
+        if !text.starts_with(MODEL_HEADER) {
+            return Self::parse_base(text);
+        }
+        let (body, checksum) = text.rsplit_once("session_sha256=").ok_or("missing project checksum")?;
+        if checksum.strip_suffix('\n') != Some(sha256_hex(body.as_bytes()).as_str()) {
+            return Err("project checksum mismatch".into());
+        }
+        let (fields, payload) = body.strip_prefix(MODEL_HEADER)
+            .and_then(|s| s.split_once('\n')).ok_or("missing model header")?;
+        let (visible, size) = fields.split_once(' ').ok_or("missing model size")?;
+        let visible = match visible {
+            "model=0" => false,
+            "model=1" => true,
+            _ => return Err("invalid model visibility".into()),
+        };
+        let size = size.parse::<usize>().ok()
+            .filter(|n| (1..=MODEL_BYTES).contains(n)).ok_or("invalid model size")?;
+        let (scene, base) = payload.split_at_checked(size).ok_or("truncated model")?;
+        let mut data = Self::parse_base(base)?;
+        data.model = Some((visible, scene.to_owned()));
+        if data.to_text() != text {
+            return Err("noncanonical model project".into());
+        }
+        super::model_editor::open_project_model(scene)?;
+        Ok(data)
+    }
+
+    fn parse_base(text: &str) -> Result<Self, String> {
         if text.len() > MAX_SESSION_BYTES {
             return Err("session exceeds size limit".into());
         }
@@ -552,6 +603,7 @@ impl StudioSessionData {
             nodegraph_blend: 0.35,
             nodegraph_solid: 0.72,
             material: None,
+            model: None,
         };
 
         for line in lines {
@@ -682,7 +734,7 @@ impl StudioSessionData {
         use std::io::Read;
         let mut text = String::new();
         File::open(path)
-            .and_then(|file| file.take(MAX_SESSION_BYTES as u64 + 1).read_to_string(&mut text))
+            .and_then(|file| file.take(MAX_PROJECT_BYTES as u64 + 1).read_to_string(&mut text))
             .map_err(|e| format!("failed to read session {}: {e}", path.display()))?;
         Self::from_text(&text)
     }

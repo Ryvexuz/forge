@@ -23,6 +23,9 @@ pub(super) enum Prompt {
 impl DesktopStudioApp {
     fn unsaved_editors(&self) -> Vec<&'static str> {
         let mut editors = Vec::new();
+        if self.model_dirty() {
+            editors.push("Model");
+        }
         if self.mix.as_ref().is_some_and(|mix| mix.dirty()) {
             editors.push("Audio mix");
         }
