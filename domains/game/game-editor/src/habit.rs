@@ -10,6 +10,7 @@ use live_link::{
     level::{LevelEntityKind, PlayableLevel},
 };
 use std::collections::BTreeMap;
+mod portable;
 mod project;
 
 const HERO: &str = "textures://hero/painted_albedo.png";
