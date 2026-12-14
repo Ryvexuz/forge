@@ -808,6 +808,32 @@ struct DevDraft {
 }
 
 impl DevWorkspaceState {
+    pub(crate) fn require_clean_buffers(&self) -> Result<(), String> {
+        if self.dirty || !self.drafts.is_empty() || self.loaded.as_ref().is_some_and(|(_, original)| {
+            self.edit_text().as_ref() != Some(original)
+        }) {
+            return Err("Save all source drafts first".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn saved_source(&self, root: &Path) -> Result<(&Path, &str), String> {
+        self.require_clean_buffers()?;
+        let (file, original) = self.loaded.as_ref().ok_or("Select a complete saved file")?;
+        let package = self.crates.get(self.selected_crate_idx).ok_or("Select a crate")?;
+        let name = self.files.get(self.selected_file_idx).ok_or("Select a file")?;
+        let base = root.canonicalize().map_err(|e| e.to_string())?;
+        if !Path::new(package).components().chain(Path::new(name).components())
+            .all(|p| matches!(p, std::path::Component::Normal(_)))
+            || *file != root.join(package).join(name)
+            || !file.canonicalize().is_ok_and(|p| p == base.join(package).join(name))
+            || !fs::read(file).is_ok_and(|bytes| bytes == original.as_bytes())
+        {
+            return Err("Source changed on disk or outside workspace. Reload first".into());
+        }
+        Ok((file, original))
+    }
+
     pub(crate) fn has_debug_draft(&self, path: &Path) -> bool {
         let same = |p: &PathBuf| p.canonicalize().is_ok_and(|current| current == path);
         self.drafts.keys().any(same)
@@ -1512,9 +1538,10 @@ impl DevWorkspaceState {
         for l in String::from_utf8_lossy(&output.stderr).lines() {
             lines.push(l.to_string());
         }
-        if lines.len() > 120 {
-            let start = lines.len() - 120;
-            lines.drain(0..start);
+        if lines.len() > 4096 {
+            let omitted = lines.len() - 4095;
+            lines.drain(0..omitted);
+            lines.insert(0, format!("[{omitted} earlier output lines omitted]"));
         }
 
         self.last_command = cmd_desc;
@@ -1527,7 +1554,7 @@ impl DevWorkspaceState {
 
 // Stage beside the original so the final rename stays on the same filesystem.
 // Recheck the source after writing to catch outside edits made while staging.
-fn replace_dev_file(target: &Path, original: &str, body: &str) -> Result<(), String> {
+pub(crate) fn replace_dev_file(target: &Path, original: &str, body: &str) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1584,7 +1611,7 @@ fn collect_crate_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn read_cargo_package_name(crate_dir: &Path) -> Option<String> {
+pub(crate) fn read_cargo_package_name(crate_dir: &Path) -> Option<String> {
     let text = fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
     let mut in_pkg = false;
     for raw in text.lines() {

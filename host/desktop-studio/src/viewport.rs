@@ -544,6 +544,10 @@ pub fn render_studio_frame(fb: &mut StudioFramebuffer, state: &ViewportRenderSta
         let start = Instant::now();
         crate::eda_project::present(fb, &state.interactive.eda, state.mode_status);
         start.elapsed()
+    } else if state.active_studio == StudioId::DevSelfHost && state.playtest_overlay.is_none() {
+        let start = Instant::now();
+        crate::dev_session::present(fb, &state.interactive.dev, state.mode_status);
+        start.elapsed()
     } else if let Some(study) = state.study {
         let start = Instant::now();
         study.present(fb);
@@ -632,7 +636,7 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
             proc_graph_redo_len: state.proc_graph_redo_len,
         };
         render_mode_panel(fb, &mode_view, accent);
-        if state.active_studio == StudioId::Eda {
+        if matches!(state.active_studio, StudioId::Eda | StudioId::DevSelfHost) {
             return;
         }
         if state.showing_motor() {
@@ -978,6 +982,8 @@ fn render_bottom_legend(fb: &mut StudioFramebuffer, state: &ViewportRenderState<
         1,
         if state.active_studio == StudioId::Eda && state.playtest_overlay.is_none() {
             "[1-9] Studio    [R] Recheck    [Ctrl+S/O] Quick save / open board    [Esc] Exit"
+        } else if state.active_studio == StudioId::DevSelfHost {
+            "[Ctrl+S] Save    [Ctrl+J] Jump to error    [LOG] Source / output    [BOOKMARK] Remember saved cursor in scratch"
         } else if state.study.is_some() {
             "[1-9] Studio    [Space] Play / pause    [R] Step    [Ctrl+S/O] Quick save / open    [Esc] Exit"
         } else if state.game_preview.is_some() {

@@ -8,6 +8,7 @@ pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
 pub mod debug_panel;
+mod dev_session;
 mod eda_project;
 pub mod engineering_project;
 pub mod game_preview;
@@ -2210,6 +2211,8 @@ impl DesktopStudioApp {
             ModeUiAction::DevScanWorkspace => {
                 let _ = self.scan_dev_workspace()?;
             }
+            ModeUiAction::DevBuildDebug | ModeUiAction::DevDiff
+            | ModeUiAction::DevBookmark | ModeUiAction::DevReopen => self.dev_session_action(action)?,
             ModeUiAction::DevPrevCrate => {
                 if let Some((forge_root, _)) = resolve_forge_and_repo_roots() {
                     let dev = &mut self.workspace.interactive.dev;
@@ -2633,6 +2636,10 @@ impl DesktopStudioApp {
             Err(message) if action == ModeUiAction::DevSaveFile => {
                 self.mode_status = format!("Save failed: {message}");
                 self.workspace.interactive.dev.save_error = Some(self.mode_status.clone());
+                Ok(())
+            }
+            Err(message) if self.active_studio == StudioId::DevSelfHost => {
+                self.mode_status = format!("Dev error: {message}");
                 Ok(())
             }
             result => result,

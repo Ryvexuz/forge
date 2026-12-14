@@ -78,6 +78,10 @@ pub enum ModeUiAction {
     DevCursorUp,
     DevCursorDown,
     DevSaveFile,
+    DevBuildDebug,
+    DevDiff,
+    DevBookmark,
+    DevReopen,
     // Audio
     AudioTogglePlay,
     AudioAdjustBpm(f32),
@@ -191,6 +195,10 @@ pub const IMG_NODE_UNDO_BTN: UiRect = UiRect::new(114, 294, 46, 18);
 pub const IMG_NODE_REDO_BTN: UiRect = UiRect::new(164, 294, 46, 18);
 
 // Dev rects
+const DEV_BUILD_DEBUG: UiRect = UiRect::new(32, 358, 170, 22);
+const DEV_DIFF: UiRect = UiRect::new(206, 358, 104, 22);
+const DEV_BOOKMARK: UiRect = UiRect::new(32, 385, 136, 22);
+const DEV_REOPEN: UiRect = UiRect::new(172, 385, 138, 22);
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
 pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
@@ -413,6 +421,14 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::DevCursorUp)
             } else if DEV_LINE_DOWN_BTN.contains(x, y) {
                 Some(ModeUiAction::DevCursorDown)
+            } else if DEV_BUILD_DEBUG.contains(x, y) {
+                Some(ModeUiAction::DevBuildDebug)
+            } else if DEV_DIFF.contains(x, y) {
+                Some(ModeUiAction::DevDiff)
+            } else if DEV_BOOKMARK.contains(x, y) {
+                Some(ModeUiAction::DevBookmark)
+            } else if DEV_REOPEN.contains(x, y) {
+                Some(ModeUiAction::DevReopen)
             } else {
                 None
             }
@@ -820,6 +836,10 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
 
 fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let dev = &view.interactive.dev;
+    draw_button(fb, DEV_BUILD_DEBUG, "BUILD LIB TEST + DEBUG", accent, false);
+    draw_button(fb, DEV_DIFF, "GIT DIFF", accent, false);
+    draw_button(fb, DEV_BOOKMARK, "BOOKMARK", accent, false);
+    draw_button(fb, DEV_REOPEN, "REOPEN", accent, false);
     let crate_name = dev
         .crates
         .get(dev.selected_crate_idx)
