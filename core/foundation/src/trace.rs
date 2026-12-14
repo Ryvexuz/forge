@@ -152,22 +152,36 @@ pub fn event_count() -> usize {
     global_events().lock().expect("trace mutex poisoned").len()
 }
 
-pub fn write_chrome_json(writer: &mut dyn Write) -> io::Result<()> {
+// Validate the complete snapshot before opening a file or writing any prefix.
+// A manually reported event need not have come from an Instant.
+fn export_events() -> io::Result<Vec<TraceEvent>> {
     let events = snapshot_events();
+    if events
+        .iter()
+        .any(|ev| ev.dur_us < 0. || !(ev.start_us + ev.dur_us).is_finite())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trace event needs finite timestamps and a nonnegative duration",
+        ));
+    }
+    Ok(events)
+}
+
+pub fn write_chrome_json(writer: &mut dyn Write) -> io::Result<()> {
+    write_events(writer, &export_events()?)
+}
+
+fn write_events(writer: &mut dyn Write, events: &[TraceEvent]) -> io::Result<()> {
     writeln!(writer, "{{\"traceEvents\":[")?;
+    let mut name = String::new();
     for (idx, ev) in events.iter().enumerate() {
         let comma = if idx + 1 < events.len() { "," } else { "" };
-        write!(writer, "  {{\"name\":\"")?;
-        for ch in ev.name.chars() {
-            match ch {
-                '"' => writer.write_all(b"\\\"")?,
-                '\\' => writer.write_all(b"\\\\")?,
-                _ => write!(writer, "{ch}")?,
-            }
-        }
+        name.clear();
+        crate::json::write_escaped_str(ev.name, &mut name);
         writeln!(
             writer,
-            "\",\"cat\":\"foundation\",\"ph\":\"X\",\"pid\":1,\"tid\":{},\"ts\":{:.3},\"dur\":{:.3}}}{}",
+            "  {{\"name\":{name},\"cat\":\"foundation\",\"ph\":\"X\",\"pid\":1,\"tid\":{},\"ts\":{:.3},\"dur\":{:.3}}}{}",
             ev.tid, ev.start_us, ev.dur_us, comma
         )?;
     }
@@ -176,8 +190,9 @@ pub fn write_chrome_json(writer: &mut dyn Write) -> io::Result<()> {
 
 /// Write recorded trace events as Chrome Trace Event JSON to `path`.
 pub fn write_chrome_json_to_file(path: &Path) -> io::Result<()> {
+    let events = export_events()?;
     let file = File::create(path)?;
     let mut writer = BufWriter::new(file);
-    write_chrome_json(&mut writer)?;
+    write_events(&mut writer, &events)?;
     writer.flush()
 }

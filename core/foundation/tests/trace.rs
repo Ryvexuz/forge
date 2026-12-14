@@ -85,3 +85,64 @@ fn trace_scope_record_event_take_and_write_file() {
     assert_eq!(taken.len(), 2);
     assert_eq!(trace::event_count(), 0);
 }
+
+#[test]
+fn event_labels_round_trip_as_strict_json() {
+    let _lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    trace::clear();
+    trace::set_enabled(true);
+    let name = "line\n\t\"quoted\" \\ \x08\x0c\r\0\u{1f} Δ";
+    trace::record_event(name, 1.25, 0.);
+    trace::set_enabled(false);
+    let mut out = Vec::new();
+    trace::write_chrome_json(&mut out).unwrap();
+    let parsed = foundation::json::parse_json_with_options(
+        std::str::from_utf8(&out).unwrap(),
+        foundation::json::JsonOptions::strict(1024, 4),
+    )
+    .unwrap();
+    let events = parsed.get("traceEvents").unwrap().as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].get("name").unwrap().as_str(), Some(name));
+    assert_eq!(events[0].get("ts").unwrap().as_f64(), Some(1.25));
+    assert_eq!(events[0].get("dur").unwrap().as_f64(), Some(0.));
+    trace::clear();
+}
+
+#[test]
+fn bad_manual_timing_cannot_replace_a_readable_trace() {
+    let _lock = TRACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::env::temp_dir().join(format!("prior-{}.trace", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    trace::clear();
+    trace::set_enabled(true);
+    trace::record_event("frame", 1., 5.);
+    trace::set_enabled(false);
+    trace::write_chrome_json_to_file(&path).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    for (ts, dur) in [
+        (f64::NAN, 1.),
+        (0., f64::INFINITY),
+        (1., -0.5),
+        (f64::MAX, f64::MAX),
+    ] {
+        trace::clear();
+        trace::set_enabled(true);
+        trace::record_event("valid prefix", 1., 1.);
+        trace::record_event("fault", ts, dur);
+        trace::set_enabled(false);
+        let mut out = Vec::new();
+        assert_eq!(
+            trace::write_chrome_json(&mut out).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            trace::write_chrome_json_to_file(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    trace::clear();
+    std::fs::remove_file(path).unwrap();
+}
