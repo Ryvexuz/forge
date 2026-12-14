@@ -220,3 +220,69 @@ fn malformed_copy_hidden_draft_and_legacy_exports_are_isolated() {
     action(&mut a, Play).unwrap();
     assert!(!a.handle_event(E::Close).unwrap());
 }
+
+#[test]
+fn completed_run_survives_a_copy_and_stops_at_the_pickup_tick() {
+    use desktop_studio::habit_editor::{Action::*, Tool};
+    let dir = unique_dir();
+    let mut app = App::new_cpu_preview();
+    app.execute_mode_ui_action(UI::ImageApplyProcGraph).unwrap();
+    app.open_trail_folder(&dir).unwrap();
+    let do_it = |a: &mut App, command| a.execute_mode_ui_action(UI::Habit(command)).unwrap();
+    for op in [Place(0, 10), Select(Tool::Crystal), Place(0, 0), Save, Play] {
+        do_it(&mut app, op);
+    }
+    assert!(!dir.join("trail-001/run.txt").exists());
+    for _ in 0..5 {
+        do_it(&mut app, Move(1, 0));
+    }
+    assert!(app.mode_status.contains("1/1"), "{}", app.mode_status);
+    do_it(&mut app, Play);
+    do_it(&mut app, Save);
+    let run = dir.join("trail-002/run.txt");
+    assert!(run.is_file(), "no replay saved with the completed trail");
+    let script = fs::read_to_string(&run).unwrap();
+    let inputs = game_editor::HabitProject::replay_inputs(&script).unwrap();
+    assert_eq!(
+        inputs.len(),
+        43,
+        "completion precedes the end of movement five"
+    );
+    assert!(
+        inputs
+            .iter()
+            .all(|i| i.forward && i.sprint && !i.left && !i.right && !i.backward)
+    );
+    let project = game_editor::HabitProject::from_text(
+        &fs::read_to_string(dir.join("trail-002/level.habit")).unwrap(),
+    )
+    .unwrap();
+    let mut pie = project.start_pie(&mut app.workspace.context.doc).unwrap();
+    for input in inputs {
+        assert_eq!(pie.game().score(), 0, "extra input after completion");
+        pie.step(&input);
+    }
+    assert_eq!(pie.game().score(), 1);
+    println!(
+        "completed trail at tick 43, position {:?}",
+        pie.game().player_pos
+    );
+    let mut next = App::new_cpu_preview();
+    next.open_trail_folder(&dir).unwrap();
+    do_it(&mut next, Open);
+    do_it(&mut next, Save);
+    assert_eq!(
+        fs::read_to_string(dir.join("trail-003/run.txt")).unwrap(),
+        script
+    );
+    do_it(&mut next, Select(Tool::Prop));
+    do_it(&mut next, Place(12, 0));
+    do_it(&mut next, Save);
+    assert!(!dir.join("trail-004/run.txt").exists());
+    fs::copy(run, dir.join("trail-004/run.txt")).unwrap();
+    assert!(
+        next.execute_mode_ui_action(UI::Habit(Open))
+            .unwrap_err()
+            .contains("checksum")
+    );
+}

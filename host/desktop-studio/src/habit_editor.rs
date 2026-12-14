@@ -114,6 +114,9 @@ pub(super) struct Editor {
     history: Vec<Layout>,
     cursor: usize,
     saved: Layout,
+    saved_run: Option<String>,
+    completed: Option<(Layout, String)>,
+    recording: Recording,
     kit: Option<Kit>,
     playing: Option<Box<game_editor::HabitPie>>,
     pixels: Vec<u8>,
@@ -128,6 +131,9 @@ impl Editor {
             history: vec![Layout::default()],
             cursor: 0,
             saved: Layout::default(),
+            saved_run: None,
+            completed: None,
+            recording: Recording::default(),
             kit: None,
             playing: None,
             pixels: Vec::new(),
@@ -142,13 +148,36 @@ impl Editor {
         &self.history[self.cursor]
     }
     pub(super) fn dirty(&self) -> bool {
-        self.current() != &self.saved
+        self.current() != &self.saved || self.run() != self.saved_run.as_deref()
+    }
+    fn run(&self) -> Option<&str> {
+        if let Some((layout, script)) = &self.completed
+            && layout == self.current()
+        {
+            return Some(script);
+        }
+        if self.current() == &self.saved {
+            return self.saved_run.as_deref();
+        }
+        None
     }
     fn play_frame(&mut self, input: Option<InputState>) -> Result<String, String> {
         let pie = self.playing.as_mut().ok_or("Start Play before moving")?;
-        if let Some(input) = input {
-            for _ in 0..10 {
+        let total = pie.game().crystals.len();
+        if let Some(input) = input
+            && pie.game().score() < total
+        {
+            let mut ticks = 0;
+            while ticks < 10 && pie.game().score() < total {
                 pie.step(&input);
+                ticks += 1;
+            }
+            self.recording.append(input, ticks);
+            if pie.game().score() == total && self.recording.ticks <= MAX_TICKS {
+                self.completed = Some((
+                    self.history[self.cursor].clone(),
+                    self.recording.script.clone(),
+                ));
             }
         }
         let kit = self.kit.as_mut().ok_or("Missing artwork")?;
@@ -158,11 +187,12 @@ impl Editor {
             return Err(message);
         }
         let score = pie.game().score();
-        let total = pie.game().crystals.len();
         Ok(format!(
             "Crystals {score}/{total}   {}",
-            if score == total {
-                "Trail complete"
+            if self.recording.ticks > MAX_TICKS {
+                "Run exceeds 60 seconds. Retry for export."
+            } else if score == total {
+                "Trail complete. Stop Play and Save Copy to keep this run."
             } else if pie.sprint_enabled() {
                 "Sprint unlocked"
             } else {
@@ -296,10 +326,11 @@ impl DesktopStudioApp {
                 if e.dirty() {
                     return Err("Save your changes first".into());
                 }
-                let (layout, kit, n) = Kit::open(&e.root())?;
+                let (layout, kit, saved_run, n) = Kit::open(&e.root())?;
                 **e = Editor {
                     history: vec![layout.clone()],
                     saved: layout,
+                    saved_run,
                     kit: Some(kit),
                     ..Editor::blank(e.folder.take())
                 };
@@ -319,10 +350,13 @@ impl DesktopStudioApp {
                 }
                 let root = e.root();
                 let mut new = art.map(Kit::new).transpose()?;
-                let kit = new.as_mut().or(e.kit.as_mut()).ok_or("Missing artwork")?;
                 let result = if a == A::Save {
-                    let n = kit.save(&layout, &root)?;
+                    let run = e.run().map(str::to_owned);
+                    let kit = new.as_ref().or(e.kit.as_ref()).ok_or("Missing artwork")?;
+                    let n = kit.save(&layout, &root, run.as_deref())?;
                     e.saved = layout;
+                    e.saved_run = run;
+                    e.completed = None;
                     format!(
                         "Saved trail-{n:03} in {}",
                         if e.folder.is_some() {
@@ -332,7 +366,9 @@ impl DesktopStudioApp {
                         }
                     )
                 } else {
+                    let kit = new.as_mut().or(e.kit.as_mut()).ok_or("Missing artwork")?;
                     e.playing = Some(Box::new(layout.build(kit.hero)?.start_pie(&mut kit.doc)?));
+                    e.recording = Recording::default();
                     String::new()
                 };
                 if let Some(kit) = new {
@@ -354,5 +390,37 @@ impl DesktopStudioApp {
             }))?,
         };
         Ok(())
+    }
+}
+
+const MAX_TICKS: usize = 3600;
+
+#[derive(Default)]
+struct Recording {
+    script: String,
+    ticks: usize,
+}
+
+impl Recording {
+    /// Store the requested inputs. HabitPie applies the sprint permission on
+    /// every tick, including when the first pickup falls within a movement.
+    fn append(&mut self, input: InputState, ticks: usize) {
+        self.ticks = self.ticks.saturating_add(ticks);
+        if self.ticks > MAX_TICKS {
+            return;
+        }
+        self.script.push_str(&format!("{ticks} "));
+        for (down, key) in [
+            (input.forward, 'W'),
+            (input.backward, 'S'),
+            (input.left, 'A'),
+            (input.right, 'D'),
+            (input.sprint, '+'),
+        ] {
+            if down {
+                self.script.push(key);
+            }
+        }
+        self.script.push('\n');
     }
 }

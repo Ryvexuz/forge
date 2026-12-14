@@ -52,12 +52,16 @@ fn read_member(dir: &Path, file: &str, max: u64) -> Result<String, String> {
     }
     Ok(text)
 }
-fn pin(level: &str, art: &str) -> String {
-    format!(
+fn pin(level: &str, art: &str, run: Option<&str>) -> String {
+    let mut hashes = format!(
         "{}  level.habit\n{}  art.bssession\n",
         sha256_hex(level.as_bytes()),
         sha256_hex(art.as_bytes())
-    )
+    );
+    if let Some(script) = run {
+        hashes.push_str(&format!("{}  run.txt\n", sha256_hex(script.as_bytes())));
+    }
+    hashes
 }
 fn err(e: std::io::Error) -> String {
     e.to_string()
@@ -86,7 +90,7 @@ impl Kit {
             doc,
         })
     }
-    pub(super) fn open(root: &Path) -> Result<(Layout, Self, u16), String> {
+    pub(super) fn open(root: &Path) -> Result<(Layout, Self, Option<String>, u16), String> {
         let n = latest(root)?;
         if n == 0 {
             return Err("No saved trail".into());
@@ -97,14 +101,37 @@ impl Kit {
         }
         let level = read_member(&dir, "level.habit", 65_536)?;
         let art = read_member(&dir, "art.bssession", 131_072)?;
-        if read_member(&dir, "hashes.txt", 256)? != pin(&level, &art) {
+        let run = match dir.join("run.txt").symlink_metadata() {
+            Ok(_) => Some(read_member(&dir, "run.txt", 65_536)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(err(e)),
+        };
+        if read_member(&dir, "hashes.txt", 256)? != pin(&level, &art, run.as_deref()) {
             return Err("Trail checksum mismatch".into());
         }
-        let kit = Self::new(StudioSessionData::from_text(&art)?)?;
+        let mut kit = Self::new(StudioSessionData::from_text(&art)?)?;
         let layout = parse_layout(&level, kit.hero)?;
-        Ok((layout, kit, n))
+        if let Some(script) = &run {
+            let mut pie = layout.build(kit.hero)?.start_pie(&mut kit.doc)?;
+            let total = pie.game().crystals.len();
+            for input in HabitProject::replay_inputs(script)? {
+                if pie.game().score() == total {
+                    return Err("Unexpected inputs after the final pickup".into());
+                }
+                pie.step(&input);
+            }
+            if pie.game().score() != total {
+                return Err("Incomplete trail recording".into());
+            }
+        }
+        Ok((layout, kit, run, n))
     }
-    pub(super) fn save(&self, layout: &Layout, root: &Path) -> Result<u16, String> {
+    pub(super) fn save(
+        &self,
+        layout: &Layout,
+        root: &Path,
+        run: Option<&str>,
+    ) -> Result<u16, String> {
         let level = layout.build(self.hero)?.to_text()?;
         let art = self.art.to_text();
         parse_layout(&level, self.hero)?;
@@ -120,11 +147,16 @@ impl Kit {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = root.join(format!(".trail-{n}-{}-{seq}", std::process::id()));
         fs::create_dir(&tmp).map_err(err)?;
-        for (name, body) in [
+        let hashes = pin(&level, &art, run);
+        let mut entries = vec![
             ("level.habit", level.as_str()),
             ("art.bssession", &art),
-            ("hashes.txt", &pin(&level, &art)),
-        ] {
+            ("hashes.txt", &hashes),
+        ];
+        if let Some(script) = run {
+            entries.push(("run.txt", script));
+        }
+        for (name, body) in entries {
             let mut f = fs::File::create_new(tmp.join(name)).map_err(err)?;
             f.write_all(body.as_bytes())
                 .and_then(|_| f.sync_all())
