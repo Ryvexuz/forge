@@ -352,6 +352,38 @@ Key adopted libraries include `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`)
 
 All native C/C++ dependencies follow ADR 0003 Option B2 / ADR 0005 (**zero GPL linkage**: permissive static/header/dynamic or unmodified dynamic LGPL only; license files staged in `shared/native/`).
 
+### System runtime libraries (Linux, dlopen)
+
+Forge opens the system soname `libSDL3.so.0` through `foundation::dynlib` for Linux windows. SDL 3.4.2 is [Zlib licensed](https://github.com/libsdl-org/SDL/blob/release-3.4.2/LICENSE.txt), © 1997–2026 Sam Lantinga and contributors. The system libraries are supplied separately by the OS. They add no Rust crates or staged SDK bundles. All LGPL libraries below are dynamically loaded, unmodified distribution binaries.
+
+The Ubuntu 26.04 amd64 audit used `libsdl3-0` version `3.4.2+ds-1ubuntu1`. The archive SHA-256 matched the Ubuntu package index (`9cffe342d34a7787e25ddb28d6244158a4b44f977a2ab29bc6f4526a29e11825`). The extracted `libSDL3.so.0.4.2` SHA-256 was `6c68aecb2057c78c02cb694edc691a81f92bda2b186e6e8ad156d79638c19048`.
+
+The table groups `readelf -d` direct dependencies, the remaining `ldd` closure and additions observed with `LD_DEBUG=files` and `/proc/self/maps` during `SDL_Init(SDL_INIT_VIDEO)`. Names omit ABI suffixes. License choices refer to the library code in the Ubuntu packages’ `/usr/share/doc/<package>/copyright` files.
+
+| Load path | Libraries | License or selected alternative |
+|---|---|---|
+| Direct | libc, libm | LGPL-2.1-or-later (glibc) |
+| Direct | libasound, libpulse, libfribidi | LGPL-2.1-or-later |
+| Direct | libX11, libXext, libXcursor, libXi, libXfixes, libXrandr, libXss, libXtst | MIT/X11 |
+| Direct | libdrm, libgbm, libwayland-egl, libwayland-cursor, libwayland-client, libxkbcommon, libdecor-0 | MIT family |
+| Transitive | ld-linux-x86-64, libmvec, libpulsecommon, libsndfile, libsystemd, libasyncns, libapparmor | LGPL-2.1-or-later |
+| Transitive | libmpg123, libmp3lame | LGPL-2.1, LGPL-2.0-or-later respectively |
+| Transitive | libxcb, libXrender, libXau, libXdmcp, libX11-xcb, libexpat, libffi | MIT/X11 |
+| Transitive | libdbus-1 | AFL-2.1 alternative, with permissive components |
+| Transitive | libFLAC, libvorbis, libvorbisenc, libopus, libogg | BSD-3-Clause, with permissive components |
+| Transitive | libgcc_s | GPL-3.0-or-later WITH GCC-exception-3.1 |
+| Wayland decorations | libdecor-gtk, libXRes, libXcomposite, libXdamage, libXinerama, libxcb-render, libxcb-shm, libepoxy, libpixman-1, libharfbuzz, libfontconfig, liblcms2, libbrotlicommon, libbrotlidec | MIT/X11 family |
+| Wayland decorations | libgtk-3, libgdk-3, libgdk_pixbuf-2.0, libglib-2.0, libgobject-2.0, libgio-2.0, libgmodule-2.0, libpango-1.0, libpangocairo-1.0, libpangoft2-1.0, libmount, libblkid, libdatrie, libthai | LGPL-2.1-or-later, including LGPL-2.0-or-later and permissive components |
+| Wayland decorations | libatk-1.0, libatk-bridge-2.0, libatspi, libdconfsettings, libgvfscommon, libgvfsdbus | LGPL-2.0-or-later family |
+| Wayland decorations | libseccomp, libcairo, libcairo-gobject | LGPL-2.1 (Cairo also offers MPL-1.1) |
+| Wayland decorations | libglycin-2, libgraphite2, libfreetype | MPL-2.0, MPL-1.1, FreeType License respectively |
+| Wayland decorations | libpcre2-8, libpng16, libbz2, libz, libselinux | BSD-3-Clause with PCRE2 exception, libpng, bzip2, Zlib, public domain respectively |
+| Wayland decorations | libatomic | GPL-3.0-or-later WITH GCC-exception-3.1 |
+
+Both dummy and GNOME Wayland video initialization succeeded. Neither trace showed a GPL-only library. The two GCC system runtimes above carry the [GCC Runtime Library Exception](https://github.com/gcc-mirror/gcc/blob/master/COPYING.RUNTIME). The dummy driver added no libraries after SDL loaded. Wayland loaded the libdecor GTK plugin and GIO modules. Other distributions, plugins and drivers can change this set.
+
+Additional loader names embedded in this SDL binary include libudev.so.0/1 (LGPL-2.1-or-later), libpipewire-0.3 and liburing-ffi (MIT), libsndio (ISC), libvulkan (Apache-2.0), libEGL, libGL, libOpenGL, libGLES_CM, libGLESv1_CM and libGLESv2 (typically MIT dispatch libraries, driver-dependent). Neither trace loaded these, the optional tray libraries libappindicator3 and libayatana-appindicator3 (LGPL interfaces with package-specific terms), or proprietary libsteam_api. The audit covers video initialization only. It does not qualify optional subsystems or vendor drivers.
+
 ### Top-Level Native Bundles (10 Packages)
 
 | Bundle ID | Version | SPDX License | Linkage | Staged Path | SHA-256 (or Component Bundle Digest) | License Files |
