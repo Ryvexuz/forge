@@ -138,8 +138,8 @@ pub fn connected_components(world: &RigidWorldState) -> Vec<ComponentAggregate> 
         for &bid in &comp {
             let b = &world.bodies[&bid];
             m_tot += b.mass;
-            mr = mr + b.pos * b.mass;
-            p_tot = p_tot + b.vel * b.mass;
+            mr += b.pos * b.mass;
+            p_tot += b.vel * b.mass;
         }
         let com = if m_tot > 0.0 { mr * (1.0 / m_tot) } else { crate::voronoi::Vec3::ZERO };
         out.push(ComponentAggregate {

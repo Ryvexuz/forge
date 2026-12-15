@@ -92,8 +92,8 @@ fn main() {
     let steps = 240;
     println!("=== rigid-body --release A3/A5 Head-to-Head Benchmark (1,000 boxes, 10x10x10, {steps} steps @ 60Hz) ===");
     println!(
-        "{:<12} {:>10} {:>12} {:>12} {:>12}  {}",
-        "Backend", "Wall (ms)", "MaxPen (m)", "FinalKE (J)", "KE Drift", "Replay SHA-256 (run1 == run2)"
+        "{:<12} {:>10} {:>12} {:>12} {:>12}  Replay SHA-256 (run1 == run2)",
+        "Backend", "Wall (ms)", "MaxPen (m)", "FinalKE (J)", "KE Drift"
     );
     for backend in [RigidBackend::BuiltinPgs, RigidBackend::Rapier3d] {
         let (ms, pen, ke, drift, h1) = bench_backend(backend, steps);

@@ -149,7 +149,7 @@ impl RigidWorldState {
         let mut lin = Vec3::ZERO;
         let mut ang = Vec3::ZERO;
         for b in self.bodies.values() {
-            lin = lin + b.vel * b.mass;
+            lin += b.vel * b.mass;
             let [ixx, iyy, izz, ixy, ixz, iyz] = b.inertia_sym;
             let l_spin = Vec3::new(
                 ixx * b.ang_vel.x + ixy * b.ang_vel.y + ixz * b.ang_vel.z,
@@ -243,7 +243,7 @@ fn validate_partition(
         volume += c.volume;
         mass += c.mass;
         let r = c.com - parent.pos;
-        first_moment = first_moment + r * c.mass;
+        first_moment += r * c.mass;
         // Parallel-axis theorem for all six independent tensor entries.
         let shift = [
             r.y * r.y + r.z * r.z,

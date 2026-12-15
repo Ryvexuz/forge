@@ -89,8 +89,8 @@ pub fn step_world(world: &mut RigidWorldState, cfg: &DestructionConfig) -> (usiz
     // 3. Advance pose by dt, then solve accumulated-lambda PGS floor contacts (`y = 0.0`)
     let mut worst_pen = 0.0_f64;
     for b in world.bodies.values_mut() {
-        b.pos = b.pos + b.vel * dt;
-        b.euler = b.euler + b.ang_vel * dt;
+        b.pos += b.vel * dt;
+        b.euler += b.ang_vel * dt;
 
         let inv_mass = 1.0 / b.mass;
         let inv_i = [
@@ -197,7 +197,7 @@ pub fn step_world(world: &mut RigidWorldState, cfg: &DestructionConfig) -> (usiz
         if min_y <= 1e-4 {
             b.vel.x *= 1.0 - (2.0 * dt).min(0.2);
             b.vel.z *= 1.0 - (2.0 * dt).min(0.2);
-            b.ang_vel = b.ang_vel * (1.0 - (6.0 * dt).min(0.3));
+            b.ang_vel *= 1.0 - (6.0 * dt).min(0.3);
         }
     }
 

@@ -2,7 +2,7 @@ mod support;
 
 use std::fs;
 use std::io::{Cursor, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -208,7 +208,7 @@ fn replay_same_inputs_identical() {
     // 4. Grandchild stdout pipe-retention timeout recovery (must fail with ProcessFailure without hanging)
     #[cfg(windows)]
     {
-        let cmd_exe = Path::new("cmd.exe");
+        let cmd_exe = std::path::Path::new("cmd.exe");
         let args_hang = [
             "/c",
             "start /b powershell -NoProfile -Command Start-Sleep -Seconds 2",

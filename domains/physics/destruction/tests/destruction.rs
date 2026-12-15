@@ -81,7 +81,7 @@ fn destruction_voronoi_partition() {
         }
         tot_vol += c.volume;
         tot_mass += c.mass;
-        mr = mr + c.com * c.mass;
+        mr += c.com * c.mass;
     }
     let com = mr * (1.0 / tot_mass);
     for c in &cells {

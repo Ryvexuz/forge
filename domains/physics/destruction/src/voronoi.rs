@@ -164,7 +164,7 @@ fn clip_soup_halfspace(soup: &PolygonSoup, plane_pt: Vec3, n: Vec3) -> Option<Po
             // Ensure outward winding matches plane normal `n`
             let mut fnrm = Vec3::ZERO;
             for i in 1..cap.len() - 1 {
-                fnrm = fnrm + (cap[i] - cap[0]).cross(cap[i + 1] - cap[0]);
+                fnrm += (cap[i] - cap[0]).cross(cap[i + 1] - cap[0]);
             }
             if fnrm.dot(n) < 0.0 {
                 cap.reverse();
@@ -230,7 +230,7 @@ fn finalize_cell(seed_id: u32, soup: &PolygonSoup, density: f64) -> Result<Conve
             let c = vertices[f.indices[k + 1]] - p_ref;
             let det = a.dot(b.cross(c));
             vol6 += det;
-            m1 = m1 + (a + b + c) * det;
+            m1 += (a + b + c) * det;
         }
     }
     let volume = vol6 / 6.0;
