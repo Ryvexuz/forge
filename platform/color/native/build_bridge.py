@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Reproducible builder for Broadsword's OpenColorIO C-ABI bridge (`ocio_c_bridge.dll` / `.so`).
 
-Discovers `broadsword.toml` and resolves `NativeLib::Ocio` (`BROADSWORD_OCIO_DIR` / `native_ocio_dir`)
-and on Windows `NativeLib::LldbDap` (`BROADSWORD_LLDB_DAP_DIR` / `native_lldb_dap_dir`) so the bridge
-matches the MSYS2 `clang64` Itanium + `libc++` ABI without hardcoding absolute paths.
+Linux uses forge.toml and Foundation's OCIO directory precedence. Set FORGE_OCIO_BRIDGE_DIR
+to a Forge-relative output directory to build separately from a read-only SDK.
+Other platforms use broadsword.toml and the Windows build uses the MSYS2 clang64 ABI.
 """
 
 from __future__ import annotations
@@ -42,12 +42,12 @@ def parse_flat_toml(config_path: Path) -> dict[str, str]:
     return entries
 
 
-def find_broadsword_config(start: Path) -> Path:
+def find_config(start: Path, name: str) -> Path:
     for anc in (start, *start.parents):
-        cand = anc / "broadsword.toml"
+        cand = anc / name
         if cand.is_file():
             return cand
-    raise RuntimeError(f"could not locate broadsword.toml walking up from {start}")
+    raise RuntimeError(f"could not locate {name} walking up from {start}")
 
 
 def resolve_under_root(root: Path, source: str, raw: str) -> Path:
@@ -73,6 +73,21 @@ def resolve_native_dir(root: Path, entries: dict[str, str], env_var: str, config
     if not raw:
         raise RuntimeError(f"missing `{config_key}` in broadsword.toml")
     return resolve_under_root(root, config_key, raw)
+
+
+def linux_ocio_dir(config: Path) -> Path:
+    for name in ("FORGE_OCIO_DIR", "BROADSWORD_OCIO_DIR"):
+        if override := os.environ.get(name):
+            return resolve_under_root(config.parent, name, override)
+    if native_root := os.environ.get("FORGE_NATIVE_ROOT"):
+        if not native_root.strip():
+            raise RuntimeError("empty FORGE_NATIVE_ROOT")
+        root = Path(native_root.strip()).absolute()
+        package = "opencolorio-2.6.0"
+        if not (root / package).is_dir() and (root / "shared/native").is_dir():
+            package = f"shared/native/{package}"
+        return resolve_under_root(root, "FORGE_NATIVE_ROOT", package)
+    return resolve_under_root(config.parent, "native_ocio_dir", parse_flat_toml(config)["native_ocio_dir"])
 
 
 def ensure_runtime_dlls(bin_dir: Path, lldb_dap_dir: Path) -> list[str]:
@@ -142,7 +157,7 @@ def build_windows(ocio_dir: Path, lldb_dap_dir: Path, src_cpp: Path, check_only:
     return out_dll
 
 
-def build_unix(ocio_dir: Path, src_cpp: Path, check_only: bool) -> Path:
+def build_unix(ocio_dir: Path, src_cpp: Path, check_only: bool, output_dir: Path | None = None) -> Path:
     cxx = os.environ.get("CXX") or shutil.which("c++")
     if not cxx:
         raise RuntimeError("C++ compiler (`c++`) not found on PATH")
@@ -150,8 +165,17 @@ def build_unix(ocio_dir: Path, src_cpp: Path, check_only: bool) -> Path:
     include_dir = ocio_dir / "include"
     lib_dir = ocio_dir / "lib"
     ext = ".dylib" if sys.platform == "darwin" else ".so"
-    out_lib = lib_dir / f"libocio_c_bridge{ext}"
+    out_lib = (output_dir or lib_dir) / f"libocio_c_bridge{ext}"
     rpath_flag = "-Wl,-rpath,@loader_path" if sys.platform == "darwin" else "-Wl,-rpath,$ORIGIN"
+    link_flags = [f"-L{lib_dir}", "-lOpenColorIO"]
+    if sys.platform == "linux":
+        runtime = lib_dir / "libOpenColorIO.so.2.6"
+        if not os.path.lexists(runtime):
+            runtime = lib_dir / "libOpenColorIO.so"
+        for artifact in (include_dir / "OpenColorIO/OpenColorIO.h", runtime):
+            if not artifact.is_file():
+                raise RuntimeError(f"required OCIO artifact missing: {artifact}")
+        link_flags = [str(runtime), "-Wl,-z,defs"]
 
     cmd = [
         cxx,
@@ -165,8 +189,7 @@ def build_unix(ocio_dir: Path, src_cpp: Path, check_only: bool) -> Path:
         "-fvisibility=hidden",
         f"-I{include_dir}",
         str(src_cpp),
-        f"-L{lib_dir}",
-        "-lOpenColorIO",
+        *link_flags,
         rpath_flag,
         "-o",
         str(out_lib),
@@ -175,6 +198,8 @@ def build_unix(ocio_dir: Path, src_cpp: Path, check_only: bool) -> Path:
     if check_only:
         return out_lib
 
+    if output_dir:
+        output_dir.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(cmd, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"c++ failed with exit code {proc.returncode}")
@@ -187,6 +212,9 @@ def build_unix(ocio_dir: Path, src_cpp: Path, check_only: bool) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build OpenColorIO C-ABI bridge shared library.")
     parser.add_argument("--check", action="store_true", help="Print resolved paths and command without compiling.")
+    if sys.platform == "linux":
+        parser.add_argument("--output-dir", default=os.environ.get("FORGE_OCIO_BRIDGE_DIR"),
+                            help="Forge-relative bridge directory (defaults to FORGE_OCIO_BRIDGE_DIR or SDK lib/).")
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
@@ -194,7 +222,13 @@ def main() -> int:
     if not src_cpp.is_file():
         raise RuntimeError(f"missing bridge source {src_cpp}")
 
-    config_path = find_broadsword_config(script_dir)
+    if sys.platform == "linux":
+        config = find_config(script_dir, "forge.toml")
+        output_dir = resolve_under_root(config.parent, "bridge output", args.output_dir) if args.output_dir else None
+        build_unix(linux_ocio_dir(config), src_cpp, args.check, output_dir)
+        return 0
+
+    config_path = find_config(script_dir, "broadsword.toml")
     root = config_path.parent
     entries = parse_flat_toml(config_path)
     ocio_dir = resolve_native_dir(root, entries, "BROADSWORD_OCIO_DIR", "native_ocio_dir")

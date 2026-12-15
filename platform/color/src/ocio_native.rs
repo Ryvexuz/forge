@@ -1,15 +1,13 @@
 //! Dynamic C-ABI wrapper for OpenColorIO 2.6.0 (`shared/native/opencolorio-2.6.0`).
 //!
-//! Uses Foundation's native locator. Linux also accepts an absolute SDK prefix in
-//! `FORGE_OCIO_DIR` (or `BROADSWORD_OCIO_DIR`).
-//! Put `libocio_c_bridge.so` in the SDK's `lib/` or set `FORGE_OCIO_BRIDGE_DIR` to the
-//! absolute directory containing the separately built bridge. The SDK tools live in `bin/`.
-//! With both `FORGE_OCIO_DIR` and `FORGE_OCIO_BRIDGE_DIR` set, build from the workspace root.
+//! Foundation locates the SDK. On Linux, point `FORGE_NATIVE_ROOT` at the parent
+//! of `opencolorio-2.6.0`. The runtime and bridge normally live in `lib/` and
+//! the SDK tools in `bin/`. For a read-only SDK, build a separate bridge under
+//! the Forge workspace. Run these commands from the workspace root.
 //! ```sh
-//! c++ -std=c++17 -O2 -shared -fPIC -Wall -Wextra -Werror -fvisibility=hidden \
-//!   -I"$FORGE_OCIO_DIR/include" platform/color/native/ocio_c_bridge.cpp \
-//!   "$FORGE_OCIO_DIR/lib/libOpenColorIO.so.2.6" -Wl,-z,defs -Wl,-rpath,'$ORIGIN' \
-//!   -o "$FORGE_OCIO_BRIDGE_DIR/libocio_c_bridge.so"
+//! export FORGE_NATIVE_ROOT="$HOME/.local/share/broadsword-sdk"
+//! export FORGE_OCIO_BRIDGE_DIR=platform/color/target/ocio
+//! python3 platform/color/native/build_bridge.py
 //! ```
 //!
 //! Preloads the runtime and `ocio_c_bridge` via `foundation::dynlib::DynLib::open_in_dir`
@@ -320,26 +318,6 @@ const WINDOWS_PRELOAD_DLLS: &[&str] = &[
 ];
 
 fn locate_ocio_root() -> Result<PathBuf, OcioNativeError> {
-    // Foundation confines relative overrides and config entries to the Forge root.
-    // A Linux SDK can also be installed outside the checkout. Only an explicit
-    // per-library environment override may select such a prefix.
-    #[cfg(target_os = "linux")]
-    for name in [NativeLib::Ocio.env_var(), NativeLib::Ocio.compat_env_var()] {
-        if let Ok(value) = std::env::var(name)
-            && !value.is_empty()
-        {
-            if value.starts_with('/') {
-                let root = Path::new(&value);
-                if value.starts_with("//") || root.components().any(|c| c == Component::ParentDir) {
-                    return Err(OcioNativeError::Locator(format!(
-                        "invalid absolute SDK path in {name}: {value}"
-                    )));
-                }
-                return Ok(root.to_owned());
-            }
-            break;
-        }
-    }
     Ok(foundation::native::resolve_from_manifest_or_cwd(
         NativeLib::Ocio,
         option_env!("CARGO_MANIFEST_DIR"),
@@ -392,8 +370,9 @@ fn load_bridge() -> Result<OcioBridge, OcioNativeError> {
     #[cfg(target_os = "linux")]
     {
         // Prefer the bridge's DT_NEEDED name, even without a development symlink.
-        // Older bundles ship just libOpenColorIO.so. Never retry a failed load
-        // with a different library or search the system library path.
+        // Older bundles ship just libOpenColorIO.so. The loader can reuse the
+        // preload when its SONAME matches the bridge dependency. A mismatch
+        // can trigger a separate dependency lookup when the bridge loads.
         let soname = "libOpenColorIO.so.2.6";
         let missing = bin_dir
             .join(soname)
@@ -405,11 +384,16 @@ fn load_bridge() -> Result<OcioBridge, OcioNativeError> {
             soname
         };
         libs.push(DynLib::open_in_dir(&bin_dir, runtime)?);
-        let bridge_dir = std::env::var_os("FORGE_OCIO_BRIDGE_DIR").map(PathBuf::from);
-        libs.push(DynLib::open_in_dir(
-            bridge_dir.as_deref().unwrap_or(&bin_dir),
-            "libocio_c_bridge.so",
-        )?);
+        const BRIDGE_DIR: &str = "FORGE_OCIO_BRIDGE_DIR";
+        let bridge_dir = match std::env::var(BRIDGE_DIR) {
+            Ok(raw) if !raw.is_empty() => {
+                let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let locator = foundation::native::NativeLocator::discover(manifest)?;
+                foundation::native::resolve_under_root(locator.root(), BRIDGE_DIR, &raw)?
+            }
+            _ => bin_dir.clone(),
+        };
+        libs.push(DynLib::open_in_dir(&bridge_dir, "libocio_c_bridge.so")?);
     }
 
     #[cfg(target_os = "macos")]

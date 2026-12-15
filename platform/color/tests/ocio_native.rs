@@ -254,11 +254,21 @@ fn parse_ctf_matrices(ctf_xml: &str) -> Vec<[[f64; 3]; 3]> {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_maps_the_selected_ocio_runtime_and_bridge() {
+    use std::collections::BTreeSet;
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
     let lib_dir = color::ocio_native::loaded_bin_dir().unwrap();
-    let bridge_dir = std::env::var_os("FORGE_OCIO_BRIDGE_DIR")
-        .map(PathBuf::from)
+    let bridge_dir = std::env::var("FORGE_OCIO_BRIDGE_DIR")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| {
+            let locator =
+                foundation::native::NativeLocator::discover(Path::new(env!("CARGO_MANIFEST_DIR")))
+                    .unwrap();
+            foundation::native::resolve_under_root(locator.root(), "FORGE_OCIO_BRIDGE_DIR", &dir)
+                .unwrap()
+        })
         .unwrap_or_else(|| lib_dir.to_owned());
     let runtime = lib_dir
         .join("libOpenColorIO.so.2.6")
@@ -267,16 +277,22 @@ fn linux_maps_the_selected_ocio_runtime_and_bridge() {
         .unwrap();
     let bridge = bridge_dir.join("libocio_c_bridge.so").canonicalize().unwrap();
     let maps = fs::read("/proc/self/maps").unwrap();
-    for expected in [runtime, bridge] {
-        assert!(
-            maps.split(|&byte| byte == b'\n').any(|line| {
-                let path = line.iter().position(|&b| b == b'/').map(|i| &line[i..]);
-                path == Some(expected.as_os_str().as_bytes())
-            }),
-            "missing mapping for {}",
-            expected.display()
-        );
-    }
+    // Each library has several mapped segments. Keep full paths, including spaces.
+    let paths: BTreeSet<_> = maps
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let start = line.iter().position(|&b| b == b'/')?;
+            Some(Path::new(OsStr::from_bytes(&line[start..])))
+        })
+        .collect();
+    assert!(paths.contains(bridge.as_path()), "missing mapping for {}", bridge.display());
+    let runtimes: Vec<_> = paths
+        .into_iter()
+        .filter(|path| {
+            path.file_name().is_some_and(|name| name.as_bytes().starts_with(b"libOpenColorIO"))
+        })
+        .collect();
+    assert_eq!(runtimes, [runtime.as_path()], "expected only the selected OCIO runtime");
 }
 
 #[test]
