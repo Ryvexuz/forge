@@ -93,8 +93,10 @@ fn verify_replay(
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f64::max);
     let pixel_errors = pixels
-        .chunks_exact(4)
-        .zip(expected.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0)
         .filter(|(a, b)| a != b)
         .count();
     println!("{label} max_coordinate_error={max_error:e} changed_pixels={pixel_errors}");
@@ -231,8 +233,10 @@ fn main() {
             .filter(|(a, b)| a != b)
             .count();
         let changed = pixels_after
-            .chunks_exact(4)
-            .zip(pixels_before.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels_before.as_chunks::<4>().0)
             .filter(|(a, b)| a != b)
             .count();
         println!(

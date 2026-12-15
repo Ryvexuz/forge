@@ -853,7 +853,7 @@ pub(crate) fn path_to_cstring(path: &Path) -> Result<CString, String> {
     CString::new(s).map_err(|_| format!("path contains interior NUL: {}", path.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -880,7 +880,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn resolve_layout_accepts_gdal_3_13_soname_libgdal_so_39() {
         let tmp = TempDir::new("gdal39");

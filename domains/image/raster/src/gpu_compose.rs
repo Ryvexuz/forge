@@ -717,7 +717,12 @@ impl GpuTileCompositor {
                     });
                     {
                         let mut mapped = buffer.slice(..).get_mapped_range_mut();
-                        for (slot, dst) in mapped.chunks_exact_mut(TILE_PIXEL_COUNT * 16).enumerate() {
+                        for (slot, dst) in mapped
+                            .as_chunks_mut::<{ TILE_PIXEL_COUNT * 16 }>()
+                            .0
+                            .iter_mut()
+                            .enumerate()
+                        {
                             dst.copy_from_slice(cast_slice(initial(i, slot).pixels()));
                         }
                     }
@@ -864,7 +869,13 @@ impl GpuTileCompositor {
                             },
                         })
                         .collect();
-                    for (slot, dst) in s.out_fb.chunks_exact_mut(TILE_PIXEL_COUNT).enumerate() {
+                    for (slot, dst) in s
+                        .out_fb
+                        .as_chunks_mut::<TILE_PIXEL_COUNT>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
                         let srcs: Vec<_> = (0..chunk.len())
                             .map(|i| s.layer_buffers[base + i][slot].as_slice())
                             .collect();

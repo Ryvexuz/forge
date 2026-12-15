@@ -512,9 +512,9 @@ fn main() {
             })
             .collect();
         let mut init_tiles = Vec::with_capacity(6);
-        for k in 0..6 {
+        for buf in bufs.iter().take(6) {
             let mut v = vec![[0.0_f32; 4]; vp_px];
-            v[..px_count].copy_from_slice(&bufs[k]);
+            v[..px_count].copy_from_slice(buf);
             init_tiles.push(v);
         }
         let mut vp_stack = gpu.create_viewport_stack(tile_count, &metas, &init_tiles, 2).unwrap();

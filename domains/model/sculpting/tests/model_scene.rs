@@ -16,8 +16,10 @@ fn setup() -> (ModelScene, ProceduralConfig, SculptConfig) {
     let pg = ProceduralConfig::load_from_crate_dir(&dir.join("../procedural-geometry")).unwrap();
     let cfg = SculptConfig::load_from_crate_dir(dir).unwrap();
     let asset = build_default_building_asset(&pg).unwrap();
-    let mut file = SceneFile::default();
-    file.node_names = vec!["District".into(), "Tower, 東".into()];
+    let mut file = SceneFile {
+        node_names: vec!["District".into(), "Tower, 東".into()],
+        ..Default::default()
+    };
     for (parent, x) in [(None, 100.0), (Some(0), 3.0)] {
         file.scene.hierarchy.nodes.push(Node {
             parent,

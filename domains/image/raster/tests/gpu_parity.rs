@@ -51,7 +51,7 @@ fn check_tiled_viewport(gpu: &GpuTileCompositor) {
             doc.push_layer(Layer::new(store, 0.8, meta[layer].mode, None).unwrap());
         }
         let expected = composite_document(&doc).unwrap();
-        for (x, pixels) in actual.chunks_exact(TILE_PIXEL_COUNT).enumerate() {
+        for (x, pixels) in actual.as_chunks::<TILE_PIXEL_COUNT>().0.iter().enumerate() {
             let slot = expected.tile_at(x as i32, 0).unwrap();
             for (i, (a, b)) in pixels.iter().flatten().zip(slot.pixels().iter().flatten()).enumerate() {
                 assert!((a - b).abs() <= 1e-5, "frame {frame}, slot {x}, channel {i}: {a} != {b}");
