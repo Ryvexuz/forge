@@ -95,6 +95,8 @@ struct FrameTargets {
     rgba8_buf: wgpu::Buffer,
     rgba8_readback: wgpu::Buffer,
     hdr_readback: wgpu::Buffer,
+    stats_buf: wgpu::Buffer,
+    stats_readback: wgpu::Buffer,
 }
 
 struct RtState {
@@ -106,8 +108,6 @@ struct RtState {
     hw_bgl: Option<wgpu::BindGroupLayout>,
     hw_pipeline: Option<wgpu::ComputePipeline>,
     uniforms_buf: wgpu::Buffer,
-    stats_buf: wgpu::Buffer,
-    stats_readback: wgpu::Buffer,
     uploaded_scene: Option<UploadedRtScene>,
     lut: LutMeta,
     hdri: Option<GpuHdriEnvMap>,
@@ -322,18 +322,6 @@ impl GpuPathTracer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let stats_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rt-ray-stats"),
-            contents: &[0_u8; 4],
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-        });
-        let stats_readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rt-ray-stats-readback"),
-            size: 4,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let lut = disabled_lut_meta();
         let packed_tables = pack_tables(&device, None, &lut, None);
 
@@ -353,8 +341,6 @@ impl GpuPathTracer {
                 hw_bgl,
                 hw_pipeline,
                 uniforms_buf,
-                stats_buf,
-                stats_readback,
                 uploaded_scene: None,
                 lut,
                 hdri: None,
@@ -401,7 +387,8 @@ impl GpuPathTracer {
     }
 
     /// Switches active ray-tracing backend between `HardwareRayQuery` and `ComputeBvh`
-    /// when the device was initialized with hardware ray-query support.
+    /// when the device was initialized with hardware ray-query support. Re-upload
+    /// the scene after switching to build the selected backend's acceleration data.
     pub fn set_rt_backend(&mut self, rt_backend: RayTracingBackend) -> Result<(), GpuError> {
         let resolved = match rt_backend {
             RayTracingBackend::Auto => {
@@ -437,12 +424,12 @@ impl GpuPathTracer {
     /// and uploads triangles, materials, lights, instances, and textures.
     pub fn upload_scene(&mut self, scene: &mut RtScene) -> Result<(), GpuError> {
         let logical_tris = scene.checked_triangle_count()?;
-        let want_bvh = self.active_rt_backend != RayTracingBackend::HardwareRayQuery || !self.supports_hw_rt;
+        let want_hw = self.active_rt_backend == RayTracingBackend::HardwareRayQuery;
         // The instanced shader indexes only prototype triangles. Mixed inputs
         // use a single identity BLAS/TLAS over the complete world mesh, so a
         // transform edit requires a fresh upload instead of a TLAS-only refit.
-        let use_instanced_hw = !want_bvh && !scene.instances.is_empty() && scene.direct_triangles().is_empty();
-        let bvh_build_ms = if want_bvh {
+        let use_instanced_hw = want_hw && !scene.instances.is_empty() && scene.direct_triangles().is_empty();
+        let bvh_build_ms = if !want_hw {
             let t_bvh0 = Instant::now();
             scene.ensure_bvh_built()?;
             t_bvh0.elapsed().as_secs_f64() * 1e3
@@ -459,7 +446,7 @@ impl GpuPathTracer {
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
 
-        let bvh_buf = if want_bvh {
+        let bvh_buf = if !want_hw {
             Some(state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("rt-bvh-nodes"),
                 contents: cast_slice(&scene.bvh_nodes),
@@ -528,7 +515,7 @@ impl GpuPathTracer {
         let mut blas_build_ms = 0.0;
         let mut tlas_build_ms = 0.0;
 
-        if self.supports_hw_rt {
+        if want_hw {
             if use_instanced_hw {
                 let mut size_descs = Vec::with_capacity(scene.prototypes.len());
                 proto_offsets.reserve(scene.prototypes.len());
@@ -589,34 +576,6 @@ impl GpuPathTracer {
                 state.queue.submit(Some(enc_b.finish()));
                 state.device.poll(wgpu::Maintain::Wait);
                 blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
-
-                let t_t0 = Instant::now();
-                let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
-                    label: Some("rt-hw-tlas"),
-                    max_instances: scene.instances.len().max(1) as u32,
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
-                        | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                });
-                let mut pkg = wgpu::TlasPackage::new(tlas);
-                for (idx, inst) in scene.instances.iter().enumerate() {
-                    pkg[idx] = Some(wgpu::TlasInstance::new(
-                        &blases[inst.prototype_id as usize],
-                        inst.transform,
-                        idx as u32,
-                        0xFF,
-                    ));
-                }
-                let mut enc_t = state
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("rt-hw-tlas-enc"),
-                    });
-                enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&pkg));
-                state.queue.submit(Some(enc_t.finish()));
-                state.device.poll(wgpu::Maintain::Wait);
-                tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
-                tlas_pkg = Some(pkg);
             } else {
                 let (vbuf, ibuf, size_desc) = create_blas_buffers(&state.device, tri_slice, 0);
                 let b = state.device.create_blas(
@@ -658,40 +617,25 @@ impl GpuPathTracer {
                 state.device.poll(wgpu::Maintain::Wait);
                 blas_build_ms = t_b0.elapsed().as_secs_f64() * 1e3;
 
-                let t_t0 = Instant::now();
-                let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
-                    label: Some("rt-hw-tlas"),
-                    max_instances: 1,
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
-                        | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                });
-                let mut pkg = wgpu::TlasPackage::new(tlas);
-                pkg[0] = Some(wgpu::TlasInstance::new(
-                    &b,
-                    [
-                        1.0, 0.0, 0.0, 0.0,
-                        0.0, 1.0, 0.0, 0.0,
-                        0.0, 0.0, 1.0, 0.0,
-                    ],
-                    0,
-                    0xFF,
-                ));
-                let mut enc_t = state
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("rt-hw-tlas-enc"),
-                    });
-                enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&pkg));
-                state.queue.submit(Some(enc_t.finish()));
-                state.device.poll(wgpu::Maintain::Wait);
-                tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
-
                 blases.push(b);
                 blas_vbufs.push(vbuf);
                 blas_ibufs.push(ibuf);
-                tlas_pkg = Some(pkg);
             }
+
+            let t_t0 = Instant::now();
+            let identity = [RtInstance::identity(0)];
+            let instances = if use_instanced_hw { scene.instances.as_slice() } else { &identity };
+            let tlas = state.device.create_tlas(&wgpu::CreateTlasDescriptor {
+                label: Some("rt-hw-tlas"),
+                max_instances: instances.len() as u32,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                    | wgpu::AccelerationStructureFlags::ALLOW_UPDATE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            });
+            let mut pkg = wgpu::TlasPackage::new(tlas);
+            build_tlas(&state.device, &state.queue, &mut pkg, &blases, instances)?;
+            tlas_build_ms = t_t0.elapsed().as_secs_f64() * 1e3;
+            tlas_pkg = Some(pkg);
         }
 
         let instance_count = if use_instanced_hw {
@@ -743,6 +687,9 @@ impl GpuPathTracer {
     /// Updates instance transforms/materials on an already-uploaded instanced scene by
     /// updating only the TLAS + instance buffer without rebuilding any BLAS.
     pub fn update_tlas_instances(&mut self, instances: &[RtInstance]) -> Result<f64, GpuError> {
+        if self.active_rt_backend != RayTracingBackend::HardwareRayQuery {
+            return Err(GpuError::InvalidInput("TLAS updates require HardwareRayQuery".into()));
+        }
         let state = self
             .state
             .as_mut()
@@ -771,24 +718,9 @@ impl GpuPathTracer {
                 GpuError::InvalidInput(format!("instance {idx} prototype_id {pid} out of bounds"))
             })?;
             gpu_instances.push(inst.to_gpu(off));
-            pkg[idx] = Some(wgpu::TlasInstance::new(
-                &uploaded.blases[pid],
-                inst.transform,
-                idx as u32,
-                0xFF,
-            ));
         }
-        state
-            .queue
-            .write_buffer(&uploaded.instances_buf, 0, cast_slice(&gpu_instances));
-        let mut enc_t = state
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rt-hw-tlas-update-enc"),
-            });
-        enc_t.build_acceleration_structures(std::iter::empty(), std::iter::once(&*pkg));
-        state.queue.submit(Some(enc_t.finish()));
-        state.device.poll(wgpu::Maintain::Wait);
+        build_tlas(&state.device, &state.queue, pkg, &uploaded.blases, instances)?;
+        state.queue.write_buffer(&uploaded.instances_buf, 0, cast_slice(&gpu_instances));
         let tlas_ms = t0.elapsed().as_secs_f64() * 1e3;
         uploaded.accel_stats.blas_build_ms = 0.0;
         uploaded.accel_stats.tlas_build_ms = tlas_ms;
@@ -937,6 +869,11 @@ impl GpuPathTracer {
             .as_ref()
             .ok_or_else(|| GpuError::InvalidInput("no scene uploaded to GpuPathTracer".to_owned()))?;
 
+        if scene.accel_stats.backend != self.active_rt_backend {
+            return Err(GpuError::InvalidInput(
+                "ray-tracing backend changed; call upload_scene before rendering".into(),
+            ));
+        }
         let px_count = (params.width as usize)
             .checked_mul(params.height as usize)
             .ok_or_else(|| GpuError::InvalidInput("framebuffer size overflow".to_owned()))?;
@@ -944,6 +881,9 @@ impl GpuPathTracer {
         let accum_bytes = (px_count * accum_slots * 16) as u64;
         let rgba8_bytes = (px_count * 4) as u64;
 
+        let wg_x = params.width.div_ceil(8);
+        let wg_y = params.height.div_ceil(8);
+        let stats_bytes = u64::from(wg_x) * u64::from(wg_y) * 4;
         let need_alloc = state.targets.as_ref().is_none_or(|t| {
             t.width != params.width
                 || t.height != params.height
@@ -976,7 +916,22 @@ impl GpuPathTracer {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let stats_buf = state.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rt-ray-stats"),
+                // One group total and 63 scratch counters per 8x8 workgroup.
+                size: stats_bytes * 64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let stats_readback = state.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rt-ray-stats-readback"),
+                size: stats_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             state.targets = Some(FrameTargets {
+                stats_buf,
+                stats_readback,
                 width: params.width,
                 height: params.height,
                 aov_enabled: options.output_aovs,
@@ -996,7 +951,6 @@ impl GpuPathTracer {
         state
             .queue
             .write_buffer(&state.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
-        state.queue.write_buffer(&state.stats_buf, 0, &[0_u8; 4]);
 
         let (pipeline, bg) = if use_hw {
             let hbgl = state.hw_bgl.as_ref().unwrap();
@@ -1040,7 +994,7 @@ impl GpuPathTracer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
-                        resource: state.stats_buf.as_entire_binding(),
+                        resource: targets.stats_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 9,
@@ -1094,15 +1048,13 @@ impl GpuPathTracer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
-                        resource: state.stats_buf.as_entire_binding(),
+                        resource: targets.stats_buf.as_entire_binding(),
                     },
                 ],
             });
             (&state.bvh_pipeline, bg)
         };
 
-        let wg_x = params.width.div_ceil(8);
-        let wg_y = params.height.div_ceil(8);
         let want_aovs_now = options.output_aovs && readback_aovs;
         let need_accum_readback = params.readback_hdr || want_aovs_now;
 
@@ -1133,7 +1085,7 @@ impl GpuPathTracer {
         if options.readback_display {
             encoder.copy_buffer_to_buffer(&targets.rgba8_buf, 0, &targets.rgba8_readback, 0, rgba8_bytes);
         }
-        encoder.copy_buffer_to_buffer(&state.stats_buf, 0, &state.stats_readback, 0, 4);
+        encoder.copy_buffer_to_buffer(&targets.stats_buf, 0, &targets.stats_readback, 0, stats_bytes);
         if need_accum_readback {
             encoder.copy_buffer_to_buffer(&targets.accum_buf, 0, &targets.hdr_readback, 0, accum_bytes);
         }
@@ -1149,8 +1101,10 @@ impl GpuPathTracer {
         } else {
             Vec::new()
         };
-        let stats_raw = map_read(&state.device, &state.stats_readback, 4)?;
-        let total_rays = u64::from(u32::from_le_bytes(stats_raw[0..4].try_into().unwrap()));
+        let stats_raw = map_read(&state.device, &targets.stats_readback, stats_bytes as usize)?;
+        let total_rays = stats_raw.chunks_exact(4)
+            .map(|bytes| u64::from(u32::from_le_bytes(bytes.try_into().unwrap())))
+            .sum::<u64>();
         let elapsed_s = t0.elapsed().as_secs_f64();
         let wall_ms = elapsed_s * 1e3;
         let mrays_per_sec = (total_rays as f64 / 1e6) / elapsed_s.max(1e-9);
@@ -1351,6 +1305,96 @@ fn push_f32_packed_vec4(dst: &mut Vec<[f32; 4]>, src: &[f32]) {
         }
         dst.push(v);
     }
+}
+
+/// wgpu-core 24.0.5 copies its private instances_buffer inside the safe TLAS
+/// build. wgpu-hal 24.0.4 transitions it to AS_READ | AS_WRITE, missing
+/// SHADER_READ at ACCELERATION_STRUCTURE_BUILD (SYNC-HAZARD-READ-AFTER-WRITE).
+/// On Vulkan, upload the HAL's own instance records and wait for that submission
+/// *before* encoding the build. Waiting outside a safe build cannot split it.
+fn build_tlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pkg: &mut wgpu::TlasPackage,
+    blases: &[wgpu::Blas],
+    instances: &[RtInstance],
+) -> Result<(), GpuError> {
+    if instances.is_empty() || instances.len() != pkg.get().len() || instances.len() > 1 << 24 {
+        return Err(GpuError::InvalidInput("invalid TLAS instance count".into()));
+    }
+    for (idx, inst) in instances.iter().enumerate() {
+        let blas = blases
+            .get(inst.prototype_id as usize)
+            .ok_or_else(|| GpuError::InvalidInput("invalid TLAS prototype".into()))?;
+        let m = inst.transform.map(f64::from);
+        let det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8])
+            + m[2] * (m[4] * m[9] - m[5] * m[8]);
+        if det == 0.0 || !m.iter().all(|v| v.is_finite()) {
+            return Err(GpuError::InvalidInput(format!(
+                "invalid TLAS transform {idx}"
+            )));
+        }
+        pkg[idx] = Some(wgpu::TlasInstance::new(
+            blas,
+            inst.transform,
+            idx as u32,
+            0xff,
+        ));
+    }
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("rt-hw-tlas-enc"),
+    });
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    {
+        use wgpu::hal::Device as _;
+        // SAFETY: the callback only serializes descriptors, never retaining or destroying the device.
+        let records = unsafe {
+            device.as_hal::<wgpu::hal::api::Vulkan, _, _>(|vk| {
+                let Some(vk) = vk else { return Ok(None) };
+                let mut bytes = Vec::with_capacity(64 * instances.len());
+                for (idx, inst) in instances.iter().enumerate() {
+                    let blas_address =
+                        blases[inst.prototype_id as usize].handle().ok_or_else(|| {
+                            GpuError::InvalidInput("missing Vulkan BLAS address".into())
+                        })?;
+                    bytes.extend(vk.tlas_instance_to_bytes(wgpu::hal::TlasInstance {
+                        transform: inst.transform,
+                        custom_index: idx as u32,
+                        mask: 0xff,
+                        blas_address,
+                    }));
+                }
+                Ok::<_, GpuError>(Some(bytes))
+            })
+        }?;
+        if let Some(bytes) = records {
+            let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rt-tlas-input"),
+                contents: &bytes,
+                usage: wgpu::BufferUsages::TLAS_INPUT,
+            });
+            queue.submit([]);
+            device.poll(wgpu::Maintain::Wait);
+            let entry = wgpu::TlasBuildEntry {
+                tlas: pkg.tlas(),
+                instance_buffer: &input,
+                instance_count: instances.len() as u32,
+            };
+            // SAFETY: the Vulkan HAL encoded exactly one valid record per slot.
+            // Both callers wait for BLAS construction. UploadedRtScene retains
+            // the BLASes unchanged for every use, including through TLAS updates.
+            unsafe {
+                encoder.build_acceleration_structures_unsafe_tlas([], [&entry]);
+            }
+            queue.submit([encoder.finish()]);
+            device.poll(wgpu::Maintain::Wait);
+            return Ok(());
+        }
+    }
+    encoder.build_acceleration_structures([], [&*pkg]);
+    queue.submit([encoder.finish()]);
+    device.poll(wgpu::Maintain::Wait);
+    Ok(())
 }
 
 fn create_blas_buffers(

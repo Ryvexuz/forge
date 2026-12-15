@@ -861,14 +861,21 @@ fn shared_context_is_reused_across_render_and_compute_subsystems() {
 fn software_fallback_detection_labels_and_hardware_guard_fail_closed() {
     use gpu::{AdapterSummary, BackendKind, GpuContext, GpuContextOptions, GpuError};
 
+    let backend = if cfg!(windows) {
+        BackendKind::Dx12
+    } else {
+        BackendKind::Vulkan
+    };
     if std::env::var_os("BROAD_GPU_WARP_FAIL_CLOSED_PROBE").is_some() {
         let res = GpuContext::new(GpuContextOptions {
-            preferred_backend: Some(BackendKind::Dx12),
+            preferred_backend: Some(backend),
             required_features: wgpu::Features::empty(),
             require_hardware: true,
         });
         match res {
             Err(GpuError::HardwareAdapterRequired { found }) => {
+                assert_eq!(found.backend, backend);
+                assert_eq!(found.name, std::env::var("WGPU_ADAPTER_NAME").unwrap());
                 assert!(found.is_software_fallback);
                 assert!(
                     found.backend_label().contains("software-emulation"),
@@ -877,9 +884,11 @@ fn software_fallback_detection_labels_and_hardware_guard_fail_closed() {
                 );
                 return;
             }
-            Err(other) => panic!("expected HardwareAdapterRequired on WARP probe, got Err({other})"),
+            Err(other) => {
+                panic!("expected HardwareAdapterRequired on {backend} probe, got Err({other})")
+            }
             Ok(ctx) => panic!(
-                "expected HardwareAdapterRequired when probing WARP with require_hardware=true, got Ok({})",
+                "expected HardwareAdapterRequired when probing {backend} with require_hardware=true, got Ok({})",
                 ctx.backend_label()
             ),
         }
@@ -928,17 +937,26 @@ fn software_fallback_detection_labels_and_hardware_guard_fail_closed() {
     };
     assert!(!hw_summary.backend_label().contains("software-emulation"));
 
+    let adapter = if cfg!(windows) {
+        "Microsoft Basic Render Driver".to_owned()
+    } else {
+        gpu::list_backends()
+            .into_iter()
+            .find(|a| a.backend == backend && a.is_software_fallback)
+            .expect("software Vulkan adapter for the hardware rejection probe")
+            .name
+    };
     let exe = std::env::current_exe().expect("current_exe");
     let status = std::process::Command::new(exe)
         .arg("--exact")
         .arg("software_fallback_detection_labels_and_hardware_guard_fail_closed")
         .env("BROAD_GPU_WARP_FAIL_CLOSED_PROBE", "1")
-        .env("WGPU_BACKEND", "dx12")
-        .env("WGPU_ADAPTER_NAME", "Microsoft Basic Render Driver")
+        .env("WGPU_BACKEND", backend.as_str())
+        .env("WGPU_ADAPTER_NAME", adapter)
         .status()
-        .expect("spawn child WARP probe");
+        .expect("spawn child software adapter probe");
     assert!(
         status.success(),
-        "child WARP require_hardware=true fail-closed probe failed: {status:?}"
+        "child {backend} require_hardware=true fail-closed probe failed: {status:?}"
     );
 }

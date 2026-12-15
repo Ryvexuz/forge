@@ -354,6 +354,25 @@ fn compute_rt_pod_layouts_and_shader_validation() {
 }
 
 #[test]
+fn ray_counts_exclude_padding_in_partial_workgroups() {
+    let (mut scene, _, env) = cornell_pbr_test_scene();
+    // Look away from the scene so every sample traces exactly one ray.
+    let cam = RtCamera::look_at([0., 100., 0.], [0., 101., 0.], [0., 0., 1.], 0.25, 0., 1.);
+    let mut pt = GpuPathTracer::new().unwrap();
+    pt.upload_scene(&mut scene).unwrap();
+    for (width, height, spp) in [(13, 9, 3), (13, 9, 1), (1, 1, 2)] {
+        let params = RtRenderParams {
+            width,
+            height,
+            samples_per_dispatch: spp,
+            ..Default::default()
+        };
+        let out = pt.render(&cam, &env, &params).unwrap();
+        assert_eq!(out.total_rays, u64::from(width * height * spp));
+    }
+}
+
+#[test]
 fn compute_rt_deterministic_reproducibility_and_progressive_accumulation() {
     let (mut scene, cam, env) = cornell_pbr_test_scene();
     let mut pt = GpuPathTracer::new().expect("init GpuPathTracer");
@@ -767,7 +786,6 @@ fn compute_rt_hw_ray_query_vs_compute_bvh_parity_and_benchmark() {
     assert_eq!(pt.active_rt_backend(), RayTracingBackend::HardwareRayQuery);
     assert_eq!(accel.bvh_build_ms, 0.0, "HW RT upload_scene must skip CPU BVH2 build");
 
-    let mut bvh_uploaded = false;
     for (w, h, spp) in [(128_u32, 128_u32, 8_u32), (512_u32, 512_u32, 4_u32)] {
         let opt = RtRenderOptions {
             params: RtRenderParams {
@@ -787,6 +805,9 @@ fn compute_rt_hw_ray_query_vs_compute_bvh_parity_and_benchmark() {
 
         // Warmup + timed HardwareRayQuery
         pt.set_rt_backend(RayTracingBackend::HardwareRayQuery).unwrap();
+        if pt.last_accel_build_stats().unwrap().backend != RayTracingBackend::HardwareRayQuery {
+            pt.upload_scene(&mut scene).expect("rebuild hardware acceleration structures");
+        }
         let _ = pt
             .render(
                 &cam,
@@ -802,11 +823,12 @@ fn compute_rt_hw_ray_query_vs_compute_bvh_parity_and_benchmark() {
 
         // Warmup + timed ComputeBvh
         pt.set_rt_backend(RayTracingBackend::ComputeBvh).unwrap();
-        if !bvh_uploaded {
-            pt.upload_scene(&mut scene).expect("upload scene with CPU BVH2");
-            pt.set_hdri_env(Some(&hdri)).expect("rebind HDRI");
-            bvh_uploaded = true;
-        }
+        pt.upload_scene(&mut scene).expect("upload scene with CPU BVH2");
+        pt.set_hdri_env(Some(&hdri)).expect("rebind HDRI");
+        let stats = pt.last_accel_build_stats().unwrap();
+        assert_eq!(stats.backend, RayTracingBackend::ComputeBvh);
+        assert_eq!((stats.blas_count, stats.instance_count), (0, 0));
+        assert_eq!((stats.blas_build_ms, stats.tlas_build_ms), (0.0, 0.0));
         let _ = pt
             .render(
                 &cam,

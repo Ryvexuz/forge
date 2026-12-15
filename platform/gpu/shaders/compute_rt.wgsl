@@ -183,7 +183,7 @@ struct SurfaceMat {
 @group(0) @binding(5) var<storage, read> atlas_tables: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> accum_buffers: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read_write> out_rgba8: array<u32>;
-@group(0) @binding(8) var<storage, read_write> ray_stats: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> ray_stats: array<u32>;
 
 fn pcg_next(state: ptr<function, u32>) -> u32 {
     let old = *state;
@@ -1657,6 +1657,9 @@ fn trace_path(
 @compute @workgroup_size(8, 8, 1)
 fn main(
     @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) local_idx: u32,
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
 ) {
     let width = params.img_params.x;
     let height = params.img_params.y;
@@ -1689,11 +1692,24 @@ fn main(
         }
         let total_samples = prev_w + f32(samples_per_dispatch);
         accum_buffers[px_idx] = vec4<f32>(sum_rgb, total_samples);
-        if (local_rays > 0u) {
-            atomicAdd(&ray_stats[0], local_rays);
-        }
         if (width == 0xFFFFFFFFu) {
             out_rgba8[0] = 0u;
         }
+    }
+
+    // Naga 24 emits invalid Vulkan layouts for workgroup arrays and relaxed
+    // atomics. Use one storage slice per group, including zeroes for edge
+    // lanes, and read back only the compact prefix of group totals.
+    let index = group.y * groups.x + group.x;
+    let base = groups.x * groups.y + index * 63u;
+    if (local_idx != 0u) {
+        ray_stats[base + local_idx - 1u] = local_rays;
+    }
+    storageBarrier();
+    if (local_idx == 0u) {
+        for (var i = 0u; i < 63u; i++) {
+            local_rays += ray_stats[base + i];
+        }
+        ray_stats[index] = local_rays;
     }
 }

@@ -1,0 +1,179 @@
+//! Run `cargo run -p gpu --example mixed_geometry` with Vulkan validation installed.
+//! The default requires hardware ray query. `--compute-only` also works on software Vulkan.
+use gpu::{BackendKind, compute_rt::*, reference::fnv1a64};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static ERRORS: AtomicUsize = AtomicUsize::new(0);
+static SYNC_VALIDATION: AtomicBool = AtomicBool::new(false);
+
+struct GpuLogger;
+impl log::Log for GpuLogger {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        // Vulkan calls this over FFI, so fail after polling and dropping the device.
+        if r.level() == log::Level::Error {
+            ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+        if r.level() <= log::Level::Warn {
+            eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
+        } else if r.target().starts_with("wgpu_hal::vulkan")
+            && r.args().to_string().contains("SYNCHRONIZATION_VALIDATION")
+        {
+            SYNC_VALIDATION.store(true, Ordering::Relaxed);
+            println!("{}", r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn quad(s: &mut RtScene, x: f32, mat: u32) {
+    s.add_quad(
+        [x - 0.6, -0.7, 0.],
+        [x + 0.6, -0.7, 0.],
+        [x + 0.6, 0.7, 0.],
+        [x - 0.6, 0.7, 0.],
+        mat,
+    );
+}
+fn scene(mode: &str) -> RtScene {
+    let mut s = RtScene::new();
+    for emission in [[1., 0., 0.], [0., 1., 0.]] {
+        s.add_material(GpuRtMaterial {
+            material_type: MAT_EMISSIVE,
+            emission,
+            ..Default::default()
+        });
+    }
+    if mode == "flat" {
+        quad(&mut s, -1., 1);
+        quad(&mut s, 1., 0);
+        return s;
+    }
+    let mut proto = RtScene::new();
+    quad(&mut proto, 0., 0);
+    let id = s.add_prototype(&proto.triangles);
+    let mut inst = RtInstance::identity(id);
+    inst.transform[3] = -1.;
+    inst.material_id = 1;
+    if mode == "first" {
+        quad(&mut s, 1., 0);
+    }
+    s.add_instance(inst);
+    if mode == "last" {
+        quad(&mut s, 1., 0);
+    }
+    s
+}
+fn main() {
+    let compute_only = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag == "--compute-only" => true,
+        _ => panic!("usage: mixed_geometry [--compute-only]"),
+    };
+    // SAFETY: single-threaded startup, before constructing the Vulkan instance.
+    unsafe {
+        std::env::set_var("WGPU_VALIDATION", "1");
+        std::env::set_var("WGPU_DEBUG", "1");
+        std::env::set_var("VK_LAYER_MESSAGE_ID_FILTER", "");
+    }
+    log::set_logger(&GpuLogger).unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    let mut pt = GpuPathTracer::with_backend(BackendKind::Vulkan).unwrap();
+    let info = pt.context().adapter.get_info();
+    println!(
+        "adapter={:?} backend={:?} software_fallback={} driver={} version={}",
+        info.name,
+        info.backend,
+        pt.is_software_fallback(),
+        info.driver,
+        info.driver_info
+    );
+    assert_eq!(pt.backend(), BackendKind::Vulkan);
+    if !compute_only {
+        assert!(
+            !pt.is_software_fallback() && pt.supports_hardware_ray_query(),
+            "hardware qualification requires a hardware Vulkan ray-query adapter, got {}",
+            info.name
+        );
+    }
+    let cam = RtCamera::look_at(
+        [0., 0., 3.],
+        [0.; 3],
+        [0., 1., 0.],
+        40f32.to_radians(),
+        0.,
+        3.,
+    );
+    let env = RtEnvironment::default();
+    let params = RtRenderParams {
+        width: 64,
+        height: 32,
+        samples_per_dispatch: 4,
+        max_bounces: 2,
+        ..Default::default()
+    };
+    let mut oracle = None;
+    let methods: &[&str] = if compute_only {
+        &["cpu", "compute"]
+    } else {
+        &["cpu", "compute", "hardware"]
+    };
+    for &method in methods {
+        for layout in ["flat", "first", "last"] {
+            let mut s = scene(layout);
+            let result = if method == "cpu" {
+                cpu_trace_scene(&mut s, &cam, &env, None, &params).unwrap()
+            } else {
+                let backend = if method == "hardware" {
+                    RayTracingBackend::HardwareRayQuery
+                } else {
+                    RayTracingBackend::ComputeBvh
+                };
+                pt.set_rt_backend(backend).unwrap();
+                pt.upload_scene(&mut s).unwrap();
+                let stats = pt.last_accel_build_stats().unwrap();
+                assert_eq!(stats.tri_count, 4);
+                assert_eq!(stats.backend, backend);
+                let builds = u32::from(backend == RayTracingBackend::HardwareRayQuery);
+                assert_eq!((stats.blas_count, stats.instance_count), (builds, builds));
+                if layout != "flat" {
+                    assert!(pt.update_tlas_instances(&s.instances).is_err());
+                }
+                let result = pt.render(&cam, &env, &params).unwrap();
+                assert_eq!(result.active_backend, backend);
+                result
+            };
+            // The only surfaces are emitters, so each sample ends on its first ray.
+            assert_eq!(result.total_rays, 64 * 32 * 4, "{method} {layout}");
+            let image = result.hdr_rgba32f.unwrap();
+            let bytes: &[u8] = bytemuck::cast_slice(&image);
+            println!(
+                "{method} {layout} hdr_fnv1a64={:016x} green={:?} red={:?} gap={:?}",
+                fnv1a64(bytes),
+                image[16 * 64 + 17],
+                image[16 * 64 + 46],
+                image[16 * 64 + 32]
+            );
+            for (x, expected) in [(17, [0., 1., 0.]), (46, [1., 0., 0.]), (32, [0., 0., 0.])] {
+                assert_eq!(image[16 * 64 + x][..3], expected);
+            }
+            if let Some(ref flat) = oracle {
+                assert!(flat == bytes, "{method} {layout} differs from flat CPU HDR");
+            } else {
+                oracle = Some(bytes.to_vec());
+            }
+        }
+    }
+    drop(pt);
+    assert_eq!(
+        ERRORS.load(Ordering::Relaxed),
+        0,
+        "Vulkan/wgpu error log records"
+    );
+    assert!(
+        SYNC_VALIDATION.load(Ordering::Relaxed),
+        "Khronos synchronization validation was not confirmed"
+    );
+}
