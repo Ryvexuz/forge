@@ -131,7 +131,9 @@ fn study(case: Case, n: usize) -> Observation {
         .sum::<f64>();
     let peak = result
         .displacements
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|v| v[1].abs())
         .fold(0., f64::max);
     let error = peak / reference - 1.;

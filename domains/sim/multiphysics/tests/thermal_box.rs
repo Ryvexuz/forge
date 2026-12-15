@@ -88,7 +88,7 @@ fn displacement_error(s: &ThermalStudy, expected: impl Fn(Vec3) -> Vec3) -> f64 
     for (p, v) in s
         .nodes_m
         .iter()
-        .zip(s.mechanics.displacements.chunks_exact(3))
+        .zip(s.mechanics.displacements.as_chunks::<3>().0)
     {
         let u = Vec3::new(v[0], v[1], v[2]);
         assert!(u.is_finite());

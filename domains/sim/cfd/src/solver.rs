@@ -328,7 +328,7 @@ impl MacCavity {
         let a = f - j0 as f64;
         let row = |j| {
             let left = self.u_at(i_mid as isize, j);
-            if self.nx % 2 == 0 {
+            if self.nx.is_multiple_of(2) {
                 left
             } else {
                 0.5 * (left + self.u_at(i_mid as isize + 1, j))
@@ -351,7 +351,7 @@ impl MacCavity {
         let a = f - i0 as f64;
         let column = |i| {
             let bottom = self.v_at(i, j_mid as isize);
-            if self.ny % 2 == 0 {
+            if self.ny.is_multiple_of(2) {
                 bottom
             } else {
                 0.5 * (bottom + self.v_at(i, j_mid as isize + 1))

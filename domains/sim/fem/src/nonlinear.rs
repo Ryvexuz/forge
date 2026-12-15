@@ -234,7 +234,7 @@ pub fn solve_tet3d_nonlinear_nedo(
         if vi >= n || !f.x.is_finite() || !f.y.is_finite() || !f.z.is_finite() {
             return Err(SolverError::InvalidInput("invalid nodal force"));
         }
-        ext_forces[vi] = ext_forces[vi] + f;
+        ext_forces[vi] += f;
     }
 
     let tets_u32: Vec<[u32; 4]> = mesh
