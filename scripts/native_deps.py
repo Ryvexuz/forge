@@ -2414,6 +2414,9 @@ def _run_pkg_health_checks(staging_dir: Path, pkg: PackageSpec) -> None:
     if not pkg.health_checks:
         return
     env = os.environ.copy()
+    # LLDB embeds a separate Python interpreter. Keep its imports from writing
+    # bytecode into the SDK between the two integrity scans.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     bin_dir = staging_dir / "bin"
     if bin_dir.is_dir():
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
