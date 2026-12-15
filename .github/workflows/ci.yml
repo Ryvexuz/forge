@@ -41,6 +41,9 @@ jobs:
       - name: Stage Forge CI native & scratch directories
         shell: pwsh
         run: |
+          # native_deps and both Windows bridge builders need the same parent SDK root.
+          # Reuse Forge's package paths. --manifest below points back into the checkout.
+          Copy-Item -LiteralPath projects/forge/forge.toml -Destination "$env:GITHUB_WORKSPACE\broadsword.toml"
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\scratch", "$env:GITHUB_WORKSPACE\build", "$env:GITHUB_WORKSPACE\shared\native" | Out-Null
           $nativeRoot = (Resolve-Path "$env:GITHUB_WORKSPACE\shared\native").Path
           $scratch = (Resolve-Path "$env:GITHUB_WORKSPACE\scratch").Path
