@@ -1202,14 +1202,15 @@ fn materialize_world_triangles_readonly(rt_scene: &RtScene) -> Result<Vec<GpuRtT
     out.try_reserve_exact(total)
         .map_err(|_| EmbreeError::InvalidInput("cannot allocate expanded triangle storage".into()))?;
     out.extend_from_slice(rt_scene.direct_triangles());
-    for inst in &rt_scene.instances {
+    for (instance, inst) in rt_scene.instances.iter().enumerate() {
         let proto = &rt_scene.prototypes[inst.prototype_id as usize];
         let start = proto.tri_offset as usize;
         let tris = &rt_scene.proto_triangles[start..start + proto.tri_count as usize];
         let gpu_inst = inst.to_gpu(proto.tri_offset);
         let det_sign = gpu_inst.inv_t_row0[3];
-        for tri in tris {
+        for (primitive, tri) in tris.iter().enumerate() {
             let mut wt = *tri;
+            wt.light_id = rt_scene.instance_light_id(instance as u32, primitive as u32);
             let p0 = xform_point_3x4(&inst.transform, tri.p0);
             let p1 = xform_point_3x4(
                 &inst.transform,
@@ -1268,6 +1269,7 @@ pub fn resolve_hit_triangle(
     let inst: &RtInstance = &scene.instances[hit.inst_idx as usize];
     let proto = &scene.prototypes[inst.prototype_id as usize];
     let mut tri = scene.proto_triangles[proto.tri_offset as usize + (hit.prim_id_or_tri(hit.tri_idx) as usize)];
+    tri.light_id = scene.instance_light_id(hit.inst_idx, hit.tri_idx);
     let gpu_inst = inst.to_gpu(proto.tri_offset);
     let det_sign = gpu_inst.inv_t_row0[3];
     tri.p0 = xform_point_3x4(&inst.transform, tri.p0);

@@ -2,7 +2,7 @@
 //! repeated expansion, BVH sorting and subsequent edits.
 use gpu::compute_rt::{GpuRtMaterial, MAT_EMISSIVE, RtInstance, RtScene};
 use path_tracer::embree_rt::{
-    CpuRtBackend, EmbreeError, build_cpu_rt_accel_with_dir, resolve_hit_triangle,
+    CpuRtAccel, CpuRtBackend, EmbreeError, build_cpu_rt_accel_with_dir, resolve_hit_triangle,
 };
 
 fn direct(s: &mut RtScene, x: f32, mat: u32) {
@@ -32,20 +32,47 @@ fn instance(s: &mut RtScene, x: f32) {
     s.add_instance(i);
 }
 
-// Geometry is analytically disjoint. Every ray must recover the material of
-// its own triangle, including after the world-space BVH has reordered items.
-fn verify(s: &RtScene, expected: &[(f32, u32)]) {
+fn check_accels(s: &RtScene, check: impl Fn(CpuRtBackend, &dyn CpuRtAccel)) {
     let missing = std::env::temp_dir().join("mixed-scene-no-embree");
     assert!(!missing.exists());
+    let mut automatic = CpuRtBackend::Embree4;
     for (backend, dir) in [
         (CpuRtBackend::BuiltinBvh, None),
         (CpuRtBackend::Auto, Some(missing.as_path())),
+        (CpuRtBackend::Embree4, None),
         (CpuRtBackend::Auto, None),
     ] {
-        let accel = build_cpu_rt_accel_with_dir(s, backend, dir).unwrap();
-        if dir.is_some() {
-            assert_eq!(accel.backend(), CpuRtBackend::BuiltinBvh);
-        }
+        let accel = match build_cpu_rt_accel_with_dir(s, backend, dir) {
+            Err(e @ EmbreeError::MissingDirectory { .. }) if backend == CpuRtBackend::Embree4 => {
+                for var in [
+                    "FORGE_NATIVE_ROOT",
+                    "FORGE_EMBREE_DIR",
+                    "BROADSWORD_EMBREE_DIR",
+                ] {
+                    assert!(
+                        std::env::var_os(var).is_none(),
+                        "{var} set but Embree unavailable: {e}"
+                    );
+                }
+                eprintln!("SKIP explicit Embree4 coverage: {e}");
+                automatic = CpuRtBackend::BuiltinBvh;
+                continue;
+            }
+            result => result.unwrap(),
+        };
+        let required = match (backend, dir) {
+            (CpuRtBackend::Auto, Some(_)) => CpuRtBackend::BuiltinBvh,
+            (CpuRtBackend::Auto, None) => automatic,
+            _ => backend,
+        };
+        assert_eq!(accel.backend(), required);
+        check(backend, accel.as_ref());
+    }
+}
+
+// Geometry is analytically disjoint, even for hits sharing a material.
+fn verify(s: &RtScene, expected: &[(f32, u32)]) {
+    check_accels(s, |backend, accel| {
         let dir = [0.0, 0.0, -1.0];
         for &(x, material) in expected {
             let eye = [x, 0.0, 2.0];
@@ -54,20 +81,19 @@ fn verify(s: &RtScene, expected: &[(f32, u32)]) {
                 .intersect_closest(eye, dir, 0.01, 2.01)
                 .unwrap_or_else(|| panic!("{} lost x={x}", accel.backend_label()));
             assert!((hit.t - 2.0).abs() < 1e-5);
-            assert_eq!(
-                resolve_hit_triangle(s, accel.as_ref(), hit).0.material_id,
-                material
-            );
+            let (tri, _) = resolve_hit_triangle(s, accel, hit);
+            assert_eq!(tri.p0, [x - 0.4, -0.5, 0.0], "{backend:?} x={x}");
+            assert_eq!(tri.material_id, material);
         }
         assert!(!accel.occluded([0.0, 0.0, 2.0], dir, 0.01, 5.0));
         assert_eq!(accel.triangle_count(), expected.len());
         println!(
-            "{} hits={} logical={}",
+            "{backend:?} -> {} hits={} logical={}",
             accel.backend_label(),
             expected.len(),
             s.logical_triangle_count()
         );
-    }
+    });
     assert_eq!(s.logical_triangle_count(), expected.len());
 }
 
@@ -115,6 +141,20 @@ fn instance_then_direct() {
 }
 
 #[test]
+fn sorted_direct_hits_with_the_same_material_keep_their_identity() {
+    let mut s = scene();
+    let mut expected = Vec::new();
+    for i in (1..=8).rev() {
+        direct(&mut s, i as f32, 0);
+        expected.push((i as f32, 0));
+    }
+    instance(&mut s, 10.0);
+    expected.push((10.0, 1));
+    s.build_bvh().unwrap();
+    verify(&s, &expected);
+}
+
+#[test]
 fn flat_oracle_and_pure_instance_counts() {
     let mut flat = scene();
     direct(&mut flat, -2.0, 1);
@@ -146,6 +186,47 @@ fn mixed_emitters_are_extracted_once() {
             assert_eq!(light.p0, t.p0);
         }
     }
+}
+
+#[test]
+fn shared_emitter_has_a_distinct_light_for_each_instance() {
+    let mut s = scene();
+    s.materials[1].material_type = MAT_EMISSIVE;
+    s.materials[1].emission = [1.0; 3];
+    instance(&mut s, 4.0);
+    instance(&mut s, -4.0);
+    for x in 1..4 {
+        direct(&mut s, x as f32, 0);
+    }
+    s.ensure_lights_ready().unwrap();
+    check_accels(&s, |backend, accel| {
+        for (id, x) in [4.0, -4.0].into_iter().enumerate() {
+            let hit = accel
+                .intersect_closest([x, 0., 2.], [0., 0., -1.], 0.01, 2.01)
+                .unwrap();
+            let (tri, _) = resolve_hit_triangle(&s, accel, hit);
+            assert_eq!(tri.light_id, id as u32);
+            assert_eq!(tri.p0, s.lights[id].p0);
+        }
+        println!("{backend:?} -> {} emitter hits=2", accel.backend_label());
+    });
+    let check_lights = |s: &RtScene| {
+        assert_eq!(s.lights.len(), 2);
+        for (id, x) in [4.0, -4.0].into_iter().enumerate() {
+            let p0 = [x - 0.4, -0.5, 0.0];
+            let index = s.triangles.iter().position(|t| t.p0 == p0).unwrap();
+            assert_eq!(s.triangles[index].light_id, id as u32);
+            assert_eq!(s.lights[id].tri_index, index as u32);
+            assert_eq!(s.lights[id].p0, p0);
+        }
+    };
+    s.materialize_world_triangles().unwrap();
+    check_lights(&s);
+    s.build_bvh().unwrap();
+    check_lights(&s);
+    direct(&mut s, 5.0, 0); // Force fresh extraction and another BVH sort.
+    s.build_bvh().unwrap();
+    check_lights(&s);
 }
 
 #[test]

@@ -1513,13 +1513,15 @@ fn trace_path(
         }
 
         if (mat.material_type == MAT_EMISSIVE) {
-            if (prev_was_delta || tri.light_id == INVALID_ID || num_lights == 0u) {
+            // A prototype has no per-copy light ID. Its transformed edges give
+            // the sampling area for this hit, including nonuniform scaling.
+            let area = 0.5 * length(cross(tri.e1, tri.e2));
+            if (prev_was_delta || area <= 1e-8 || num_lights == 0u) {
                 radiance = radiance + throughput * sm.emission;
             } else {
-                let light = lights[tri.light_id];
                 let cos_light = abs(dot(geom_n, -ray_dir));
-                if (cos_light > 1e-6 && light.area > 1e-8) {
-                    let pdf_light = (hit.t * hit.t) / (cos_light * light.area * f32(num_lights));
+                if (cos_light > 1e-6) {
+                    let pdf_light = (hit.t * hit.t) / (cos_light * area * f32(num_lights));
                     let w_bsdf = power_heuristic(prev_bsdf_pdf, pdf_light);
                     radiance = radiance + throughput * sm.emission * w_bsdf;
                 }

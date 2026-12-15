@@ -1086,7 +1086,7 @@ fn rebuild_world_triangles(
     objects: &[LiveSceneObject],
     rt_scene: &mut RtScene,
 ) -> Result<(), String> {
-    rt_scene.triangles.clear();
+    rt_scene.clear_direct_triangles();
     for obj in objects {
         let m = obj.transform.to_row_major_3x4();
         let mat_id = obj.transform.material_id;
@@ -1142,6 +1142,33 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
         .unwrap_or(foundation::vec::Vec3::new(0.0, 1.0, 0.0))
         .to_array()
 }
+#[test]
+fn rebuilding_an_expanded_scene_replaces_only_the_direct_geometry() {
+    let mut scene = RtScene::new();
+    scene.add_material(GpuRtMaterial::default());
+    scene.add_triangle([0., 0., 0.], [1., 0., 0.], [0., 1., 0.], 0);
+    let proto = scene.add_prototype(&[scene.triangles[0]]);
+    let mut instance = gpu::rt_types::RtInstance::identity(proto);
+    instance.transform[3] = 8.;
+    scene.add_instance(instance);
+    scene.build_bvh().unwrap();
+
+    let objects = [make_quad_object(
+        1,
+        "replacement",
+        0,
+        0,
+        [[2., 0., 0.], [3., 0., 0.], [3., 1., 0.], [2., 1., 0.]],
+    )];
+    for _ in 0..2 {
+        rebuild_world_triangles(&objects, &mut scene).unwrap();
+        assert_eq!(scene.direct_triangles().len(), 2);
+        assert!(scene.direct_triangles().iter().all(|t| t.p0[0] >= 2.));
+        assert_eq!(scene.triangles.len(), 3);
+        assert!(scene.triangles.iter().any(|t| t.p0 == [8., 0., 0.]));
+    }
+}
+
 #[test]
 fn background_snapshot_applies_pending_transform_and_light_without_touching_editor() {
     let mut live = build_studio_showcase_scene().unwrap();

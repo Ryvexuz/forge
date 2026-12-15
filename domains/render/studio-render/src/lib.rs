@@ -1731,17 +1731,22 @@ pub fn export_usd_for_mitsuba(
     .map(|(s, _)| s)
     .map_err(RenderError::InvalidConfig)?;
     apply_camera_overrides(&mut prepared, cfg);
-    prepared
-        .rt_scene
+    export_mitsuba_scene(&mut prepared.rt_scene, &prepared.camera, &prepared.env, out_dir)
+}
+
+fn export_mitsuba_scene(
+    scene: &mut gpu::compute_rt::RtScene,
+    cam: &path_tracer::camera::ThinLensCamera,
+    env: &gpu::compute_rt::RtEnvironment,
+    out_dir: &Path,
+) -> Result<(), RenderError> {
+    scene
         .ensure_lights_ready()
         .map_err(|e| RenderError::InvalidConfig(e.to_string()))?;
-    if prepared.rt_scene.triangles.is_empty() && !prepared.rt_scene.instances.is_empty() {
-        prepared
-            .rt_scene
-            .materialize_world_triangles()
-            .map_err(|e| RenderError::InvalidConfig(format!("materialize world triangles: {e}")))?;
-    }
-    let world_tris = &prepared.rt_scene.triangles;
+    scene
+        .materialize_world_triangles()
+        .map_err(|e| RenderError::InvalidConfig(format!("materialize world triangles: {e}")))?;
+    let world_tris = &scene.triangles;
     fs::create_dir_all(out_dir)?;
 
     let mut by_mat: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -1795,7 +1800,7 @@ pub fn export_usd_for_mitsuba(
         }
         buf.flush()?;
 
-        let m = &prepared.rt_scene.materials[mid as usize];
+        let m = &scene.materials[mid as usize];
         let mat_type_str = match m.material_type {
             gpu::compute_rt::MAT_EMISSIVE => "emissive",
             gpu::compute_rt::MAT_DIELECTRIC => "dielectric",
@@ -1826,8 +1831,8 @@ pub fn export_usd_for_mitsuba(
         ));
     }
 
-    let mut light_entries = Vec::with_capacity(prepared.rt_scene.lights.len());
-    for l in &prepared.rt_scene.lights {
+    let mut light_entries = Vec::with_capacity(scene.lights.len());
+    for l in &scene.lights {
         let p0 = l.p0;
         let p1 = [l.p0[0] + l.e1[0], l.p0[1] + l.e1[1], l.p0[2] + l.e1[2]];
         let p2 = [l.p0[0] + l.e2[0], l.p0[1] + l.e2[1], l.p0[2] + l.e2[2]];
@@ -1838,12 +1843,10 @@ pub fn export_usd_for_mitsuba(
         ));
     }
 
-    let cam = &prepared.camera;
     let fov_x_deg = 2.0
         * (cam.sensor_width_mm / (2.0 * cam.focal_length_mm))
             .atan()
             .to_degrees();
-    let env = &prepared.env;
     let json = format!(
         "{{\n  \"camera\": {{\n    \"eye\": [{:.6}, {:.6}, {:.6}],\n    \"look_at\": [{:.6}, {:.6}, {:.6}],\n    \"up\": [{:.6}, {:.6}, {:.6}],\n    \"fov_x_deg\": {:.6}\n  }},\n  \"env\": {{\n    \"enabled\": {},\n    \"zenith\": [{:.6}, {:.6}, {:.6}],\n    \"horizon\": [{:.6}, {:.6}, {:.6}],\n    \"sun_enabled\": {},\n    \"sun_dir\": [{:.6}, {:.6}, {:.6}],\n    \"sun_half_angle_rad\": {:.6},\n    \"sun_radiance\": [{:.6}, {:.6}, {:.6}]\n  }},\n  \"materials\": [\n{}\n  ],\n  \"lights\": [\n{}\n  ]\n}}\n",
         cam.eye.x, cam.eye.y, cam.eye.z,
@@ -1862,6 +1865,43 @@ pub fn export_usd_for_mitsuba(
     );
     fs::write(out_dir.join("scene.json"), json)?;
     Ok(())
+}
+
+#[test]
+fn mitsuba_export_includes_direct_and_transformed_triangles() {
+    use gpu::compute_rt::{GpuRtMaterial, RtInstance, RtScene};
+
+    let out = TempDirGuard::create_temp().unwrap();
+    let mut scene = RtScene::new();
+    scene.add_material(GpuRtMaterial::default());
+    scene.add_triangle([1., 0., 0.], [2., 0., 0.], [1., 1., 0.], 0);
+    let proto = scene.add_prototype(&[scene.triangles[0]]);
+    let mut instance = RtInstance::identity(proto);
+    instance.transform[3] = 4.;
+    scene.add_instance(instance);
+
+    export_mitsuba_scene(
+        &mut scene,
+        &Default::default(),
+        &Default::default(),
+        out.path(),
+    )
+    .unwrap();
+    let json = fs::read_to_string(out.path().join("scene.json")).unwrap();
+    assert!(json.contains("mat_0.ply"));
+    let ply = fs::read(out.path().join("mat_0.ply")).unwrap();
+    let marker = b"end_header\n";
+    let offset = ply.windows(marker.len()).position(|w| w == marker).unwrap() + marker.len();
+    let header = std::str::from_utf8(&ply[..offset]).unwrap();
+    assert!(header.contains("element vertex 6\n"));
+    assert!(header.contains("element face 2\n"));
+    // Each face writes three vertices with xyz and normal, then a face record.
+    let stride = 3 * 6 * size_of::<f32>();
+    assert_eq!(ply.len() - offset, 2 * (stride + 1 + 3 * size_of::<i32>()));
+    for (i, x) in [1_f32, 5.].into_iter().enumerate() {
+        let start = offset + i * stride;
+        assert_eq!(ply[start..start + 4], x.to_le_bytes());
+    }
 }
 
 /// Crops `crop` from `src_png` and bilinearly scales it to `(target_w, target_h)` as an RGB8 PNG.

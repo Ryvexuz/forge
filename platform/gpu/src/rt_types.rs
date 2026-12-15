@@ -1442,6 +1442,9 @@ pub struct RtScene {
     pub instances: Vec<RtInstance>,
     pub bvh_nodes: Vec<GpuBvhNode>,
     pub lights: Vec<GpuRtAreaLight>,
+    // Instance lights precede direct lights. Their (instance, local primitive)
+    // keys are sorted in extraction order, so the position is the light ID.
+    instance_emitters: Vec<(u32, u32)>,
     pub texture_atlas: GpuTextureAtlas,
     pub(crate) bvh_dirty: bool,
     pub(crate) lights_dirty: bool,
@@ -1465,6 +1468,7 @@ impl RtScene {
             instances: Vec::new(),
             bvh_nodes: Vec::new(),
             lights: Vec::new(),
+            instance_emitters: Vec::new(),
             texture_atlas: GpuTextureAtlas::new(),
             bvh_dirty: true,
             lights_dirty: true,
@@ -1500,6 +1504,14 @@ impl RtScene {
             self.triangles = direct.into_vec();
             self.bvh_dirty = true;
         }
+    }
+
+    /// Remove authored triangles and any cached world mesh, retaining the instances.
+    pub fn clear_direct_triangles(&mut self) {
+        self.discard_expansion();
+        self.triangles.clear();
+        self.bvh_dirty = true;
+        self.lights_dirty = true;
     }
 
     /// Author-supplied world triangles, excluding any expanded instance copies.
@@ -1777,6 +1789,17 @@ impl RtScene {
         }
     }
 
+    /// A shared prototype cannot store the light ID of a particular copy.
+    #[must_use]
+    pub fn instance_light_id(&self, instance: u32, primitive: u32) -> u32 {
+        if self.lights_dirty {
+            return INVALID_ID;
+        }
+        self.instance_emitters
+            .binary_search(&(instance, primitive))
+            .map_or(INVALID_ID, |i| i as u32)
+    }
+
     /// Extracts emissive area lights and sets `tri.light_id` without building a CPU BVH2.
     pub fn ensure_lights_ready(&mut self) -> Result<(), GpuError> {
         if self.materials.is_empty() || (self.triangles.is_empty() && self.instances.is_empty()) {
@@ -1792,6 +1815,7 @@ impl RtScene {
         let expanded = self.direct_before_expansion.is_some();
         self.discard_expansion();
         self.lights.clear();
+        self.instance_emitters.clear();
         if !self.instances.is_empty() {
             for proto in &self.prototypes {
                 let start = proto.tri_offset as usize;
@@ -1802,17 +1826,16 @@ impl RtScene {
                     tri.light_id = INVALID_ID;
                 }
             }
-            for inst in &self.instances {
+            for (instance, inst) in self.instances.iter().enumerate() {
                 let Some(&proto) = self.prototypes.get(inst.prototype_id as usize) else {
                     return Err(GpuError::InvalidInput(format!(
                         "instance references out-of-bounds prototype_id {}",
                         inst.prototype_id
                     )));
                 };
-                let gpu_inst = inst.to_gpu(proto.tri_offset);
                 let start = proto.tri_offset as usize;
                 let end = start + (proto.tri_count as usize);
-                for tri in &mut self.proto_triangles[start..end] {
+                for (primitive, tri) in self.proto_triangles[start..end].iter().enumerate() {
                     let mat_id = if inst.material_id != INVALID_ID {
                         inst.material_id
                     } else {
@@ -1829,9 +1852,7 @@ impl RtScene {
                         let e2 = xform_dir_3x4(&inst.transform, tri.e2);
                         let area = 0.5 * len3(cross3(e1, e2));
                         if area > 1e-8 {
-                            let lid = self.lights.len() as u32;
-                            tri.light_id = lid;
-                            let _ = gpu_inst;
+                            self.instance_emitters.push((instance as u32, primitive as u32));
                             self.lights.push(GpuRtAreaLight {
                                 p0,
                                 area,
@@ -1898,7 +1919,7 @@ impl RtScene {
         world.try_reserve_exact(total as usize)
             .map_err(|_| GpuError::InvalidInput("cannot allocate expanded triangle storage".into()))?;
         world.extend_from_slice(&self.triangles);
-        for inst in &self.instances {
+        for (instance, inst) in self.instances.iter().enumerate() {
             let proto = self.prototypes[inst.prototype_id as usize];
             let gpu_inst = inst.to_gpu(proto.tri_offset);
             let n_m0 = [gpu_inst.inv_t_row0[0], gpu_inst.inv_t_row0[1], gpu_inst.inv_t_row0[2]];
@@ -1907,8 +1928,12 @@ impl RtScene {
             let det_neg = gpu_inst.inv_t_row0[3] < 0.0;
             let start = proto.tri_offset as usize;
             let end = start + (proto.tri_count as usize);
-            for src in &self.proto_triangles[start..end] {
+            for (primitive, src) in self.proto_triangles[start..end].iter().enumerate() {
                 let mut t = *src;
+                t.light_id = self.instance_light_id(instance as u32, primitive as u32);
+                if t.light_id != INVALID_ID {
+                    self.lights[t.light_id as usize].tri_index = world.len() as u32;
+                }
                 let p0 = xform_point_3x4(&inst.transform, src.p0);
                 let mut e1 = xform_dir_3x4(&inst.transform, src.e1);
                 let mut e2 = xform_dir_3x4(&inst.transform, src.e2);
