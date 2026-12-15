@@ -9,6 +9,9 @@ rust-version.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 foundation = { path = "../../core/foundation" }
 
+[[test]]
+name = "linux_live_window"
+harness = false
 
 [lints]
 workspace = true
