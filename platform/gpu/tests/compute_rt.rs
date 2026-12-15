@@ -39,7 +39,42 @@ fn process_rss_bytes() -> u64 {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn rss_from_status(status: &str) -> u64 {
+    let bytes = |key: &str| {
+        let field = status
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in /proc/self/status"));
+        field
+            .trim()
+            .strip_suffix(" kB")
+            .and_then(|kb| kb.trim().parse::<u64>().ok())
+            .and_then(|kb| kb.checked_mul(1024))
+            .unwrap_or_else(|| panic!("invalid {key} {field:?} in /proc/self/status"))
+    };
+    let rss = bytes("VmRSS:");
+    assert!(rss > 0 && rss <= bytes("VmSize:"), "implausible VmRSS {rss}");
+    rss
+}
+
+#[cfg(target_os = "linux")]
+fn process_rss_bytes() -> u64 {
+    let rss = rss_from_status(&std::fs::read_to_string("/proc/self/status").expect("read procfs"));
+    // Both samples (including post-upload) should cover at least one showcase HDRI.
+    assert!(rss >= 128 * 64 * size_of::<[f32; 4]>() as u64, "RSS {rss}");
+    rss
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rss_uses_resident_kibibytes_not_virtual_size() {
+    let status = "VmSize:\t  8192 kB\nVmHWM:\t  4096 kB\nVmRSS:\t  1234 kB\n";
+    assert_eq!(rss_from_status(status), 1234 * 1024);
+    assert!(process_rss_bytes() > 0);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_rss_bytes() -> u64 {
     0
 }
@@ -345,11 +380,23 @@ fn compute_rt_pod_layouts_and_shader_validation() {
     dev.validate_wgsl_sources()
         .expect("all standard WGSL shaders including compute_rt.wgsl & ray_query_bvh.wgsl must validate");
 
-    if let Ok(vk) = GpuDevice::new(BackendKind::Vulkan) {
-        vk.validate_wgsl_sources().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        GpuDevice::new(BackendKind::Vulkan)
+            .expect("Linux Vulkan device")
+            .validate_wgsl_sources()
+            .unwrap();
+        assert!(GpuDevice::new(BackendKind::Dx12).is_err());
+        println!("DX12 is absent by design on Linux");
     }
-    if let Ok(dx) = GpuDevice::new(BackendKind::Dx12) {
-        dx.validate_wgsl_sources().unwrap();
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Ok(vk) = GpuDevice::new(BackendKind::Vulkan) {
+            vk.validate_wgsl_sources().unwrap();
+        }
+        if let Ok(dx) = GpuDevice::new(BackendKind::Dx12) {
+            dx.validate_wgsl_sources().unwrap();
+        }
     }
 }
 
