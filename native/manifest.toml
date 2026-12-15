@@ -211,10 +211,19 @@ components = [
 [packages.targets.linux-x86_64]
 kind = "source-build"
 version = "2.6.0"
-source_url = "https://github.com/AcademySoftwareFoundation/OpenColorIO/releases/download/v2.6.0/OpenColorIO-2.6.0.tar.gz"
-sha256 = "9271f4cb7751b465daf0e178323aef3f3fdf7595908ee4bb6442cceb73a24296"
 build_script = "native/build/build-opencolorio.sh"
 install_prefix = "opencolorio-2.6.0-linux-x86_64"
+# OCIO links its seven private dependencies statically into the shared SDK and tools.
+sources = [
+    { id = "opencolorio", version = "2.6.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://github.com/AcademySoftwareFoundation/OpenColorIO/releases/download/v2.6.0/OpenColorIO-2.6.0.tar.gz", sha256 = "9271f4cb7751b465daf0e178323aef3f3fdf7595908ee4bb6442cceb73a24296" },
+    { id = "yaml-cpp", version = "0.9.0", license = "MIT", linkage = "dynamic-permissive", url = "https://github.com/jbeder/yaml-cpp/archive/refs/tags/yaml-cpp-0.9.0.tar.gz", sha256 = "25cb043240f828a8c51beb830569634bc7ac603978e0f69d6b63558dadefd49a" },
+    { id = "pystring", version = "1.1.4", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://github.com/imageworks/pystring/archive/refs/tags/v1.1.4.tar.gz", sha256 = "49da0fe2a049340d3c45cce530df63a2278af936003642330287b68cefd788fb" },
+    { id = "imath", version = "3.2.3", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://github.com/AcademySoftwareFoundation/Imath/archive/refs/tags/v3.2.3.tar.gz", sha256 = "e10c12b3f21f45bf08e09d4215d9c7691368d747beebd840de0b6fefed2df9f8" },
+    { id = "minizip-ng", version = "4.2.2", license = "Zlib", linkage = "dynamic-permissive", url = "https://github.com/zlib-ng/minizip-ng/archive/refs/tags/4.2.2.tar.gz", sha256 = "71af7b9799856d8b03619df3949e9c1be9703f8de0795af71399ba283cb27aac" },
+    { id = "lcms2", version = "2.17", license = "MIT", linkage = "dynamic-permissive", url = "https://github.com/mm2/Little-CMS/archive/refs/tags/lcms2.17.tar.gz", sha256 = "6e6f6411db50e85ae8ff7777f01b2da0614aac13b7b9fcbea66dc56a1bc71418" },
+    { id = "libdeflate", version = "1.25", license = "MIT", linkage = "dynamic-permissive", url = "https://github.com/ebiggers/libdeflate/archive/refs/tags/v1.25.tar.gz", sha256 = "d11473c1ad4c57d874695e8026865e38b47116bbcb872bfc622ec8f37a86017d" },
+    { id = "openexr", version = "3.3.5", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://github.com/AcademySoftwareFoundation/openexr/archive/refs/tags/v3.3.5.tar.gz", sha256 = "cb0c88710c906c9bfc59027eb147e780d508c7be1a90b43af3ec9e3c2987b70d" },
+]
 license_files = [
     "share/licenses/opencolorio/LICENSE",
     "share/licenses/yaml-cpp/LICENSE",
@@ -295,10 +304,13 @@ components = [
 [packages.targets.linux-x86_64]
 kind = "source-build"
 version = "8.0.2"
-source_url = "https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V8_0_2.tar.gz"
-sha256 = "4b3ecaa559cd4f772a8a763668ca692bf79a36b05c41e8871139eb8d4625de9c"
 build_script = "native/build/build-occt.sh"
 install_prefix = "occt-8.0.2-linux-x86_64"
+sources = [
+    { id = "occt", version = "8.0.2", license = "LGPL-2.1-only", linkage = "dynamic-lgpl", url = "https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V8_0_2.tar.gz", sha256 = "4b3ecaa559cd4f772a8a763668ca692bf79a36b05c41e8871139eb8d4625de9c" },
+    { id = "freetype", version = "2.14.2", license = "FTL", linkage = "dynamic-permissive", url = "https://download.savannah.gnu.org/releases/freetype/freetype-2.14.2.tar.xz", sha256 = "4b62dcab4c920a1a860369933221814362e699e26f55792516d671e6ff55b5e1" },
+    { id = "fontconfig", version = "2.16.0", license = "HPND", linkage = "dynamic-permissive", url = "https://www.freedesktop.org/software/fontconfig/release/fontconfig-2.16.0.tar.xz", sha256 = "6a33dc555cc9ba8b10caf7695878ef134eeb36d0af366041f639b1da9b6ed220" },
+]
 license_files = [
     "share/doc/opencascade/LICENSE_LGPL_21.txt",
     "share/doc/opencascade/OCCT_LGPL_EXCEPTION.txt",
@@ -423,6 +435,7 @@ required_paths = [
     "lib/libgeos.so.3.14.1",
     "lib/libcurl.so.4",
     "lib/libsqlite3.so",
+    "lib/libsqlite3.so.0",
     "lib/libtiff.so.6",
     "include/proj.h",
     "include/gdal.h",
@@ -433,6 +446,10 @@ required_paths = [
 sources = [
     { id = "proj", version = "9.9.0", license = "MIT", linkage = "dynamic-permissive", url = "https://download.osgeo.org/proj/proj-9.9.0.tar.gz", sha256 = "791a0610547eeabb17006cfd49cdbd2034f3240f47ed5e88a1031811f4e2bcf3" },
     { id = "gdal", version = "3.13.3", license = "MIT", linkage = "dynamic-permissive", url = "https://download.osgeo.org/gdal/3.13.3/gdal-3.13.3.tar.xz", sha256 = "a3348c2102dd91962290007d7c293b467bb1b0cd89f086f24bb97b9b653a9804" },
+    { id = "sqlite", version = "3.50.4", license = "blessing", linkage = "dynamic-permissive", url = "https://www.sqlite.org/2025/sqlite-autoconf-3500400.tar.gz", sha256 = "a3db587a1b92ee5ddac2f66b3edb41b26f9c867275782d46c3a088977d6a5b18" },
+    { id = "tiff", version = "4.7.1", license = "HPND", linkage = "dynamic-permissive", url = "https://download.osgeo.org/libtiff/tiff-4.7.1.tar.xz", sha256 = "b92017489bdc1db3a4c97191aa4b75366673cb746de0dce5d7a749d5954681ba" },
+    { id = "curl", version = "8.18.0", license = "curl", linkage = "dynamic-permissive", url = "https://curl.se/download/curl-8.18.0.tar.xz", sha256 = "40df79166e74aa20149365e11ee4c798a46ad57c34e4f68fd13100e2c9a91946" },
+    { id = "geos", version = "3.14.1", license = "LGPL-2.1-only", linkage = "dynamic-lgpl", url = "https://download.osgeo.org/geos/geos-3.14.1.tar.bz2", sha256 = "3c20919cda9a505db07b5216baa980bacdaa0702da715b43f176fb07eff7e716" },
 ]
 
 [[packages]]
@@ -518,12 +535,14 @@ components = [
 [packages.targets.linux-x86_64]
 kind = "source-build"
 version = "26.08"
-license = "TOST-1.0"
 source_url = "https://github.com/PixarAnimationStudios/OpenUSD/archive/refs/tags/v26.08.tar.gz"
 sha256 = "4bccbb95cddda1dbeef2f74a08b9456352f2aa91bfd4578c0c613009c7950149"
 build_script = "native/build/build-openusd-native.sh"
 install_prefix = "openusd-native-26.08-linux-x86_64"
-license_files = ["share/licenses/openusd/LICENSE.txt"]
+license_files = [
+    "share/licenses/openusd/LICENSE.txt",
+    "share/licenses/openusd/NOTICE.txt",
+]
 required_paths = [
     "lib/libusd_usd.so",
     "lib/libusd_usdGeom.so",
@@ -568,6 +587,7 @@ install_prefix = "oidn-2.5.1-linux-x86_64"
 license_files = [
     "doc/LICENSE.txt",
     "doc/third-party-programs.txt",
+    "share/doc/OpenImageDenoise/third-party-programs-oneTBB.txt",
 ]
 required_paths = [
     "lib/libOpenImageDenoise.so.2",
@@ -618,6 +638,7 @@ install_prefix = "embree-4.5.0-linux-x86_64"
 license_files = [
     "share/doc/embree/LICENSE.txt",
     "share/doc/embree/third-party-programs.txt",
+    "share/doc/embree4/third-party-programs-TBB.txt",
 ]
 required_paths = [
     "lib/libembree4.so",
