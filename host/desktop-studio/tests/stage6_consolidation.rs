@@ -743,18 +743,12 @@ fn capability_contract_spec_json_matches_live_pipeline_export() {
         .export_contract_spec_json()
         .expect("export CAPABILITY_CONTRACT_SPEC json");
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let spec_path = manifest_dir
+    let forge_root = manifest_dir
         .parent()
-        .unwrap()
+        .expect("desktop-studio is under host")
         .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("docs")
-        .join("stage7")
-        .join("CAPABILITY_CONTRACT_SPEC.json");
+        .expect("host is under the Forge workspace root");
+    let spec_path = forge_root.join("docs/stage7/CAPABILITY_CONTRACT_SPEC.json");
     let on_disk = std::fs::read_to_string(&spec_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", spec_path.display()))
         .replace("\r\n", "\n");

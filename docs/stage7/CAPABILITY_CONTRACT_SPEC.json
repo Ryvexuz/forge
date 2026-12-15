@@ -1,0 +1,4057 @@
+{
+  "capabilities": {
+    "asset_db.query": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "core/asset-db::codec",
+            "id": "rkyv_lz4",
+            "is_default": false,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "rkyv 0.8 + lz4_flex",
+            "summary": "Bytecheck-validated zero-copy rkyv + decompression-guarded LZ4 snapshot codec"
+          },
+          {
+            "crate_path": "core/asset-db",
+            "id": "bsdb_v1",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "AssetDb / DerivedCache",
+            "summary": "Content-addressed AssetDb and PackedCsrGraph dependency DAG store"
+          }
+        ],
+        "domain": "asset_db_queries",
+        "id": "asset_db.query",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Optional URI prefix filter",
+            "max_value": null,
+            "min_value": null,
+            "name": "uri_prefix",
+            "param_type": "string",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Optional AssetKind filter",
+            "max_value": null,
+            "min_value": null,
+            "name": "kind",
+            "param_type": "string",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Optional root URI for transitive dependents",
+            "max_value": null,
+            "min_value": null,
+            "name": "include_dependents_of",
+            "param_type": "string",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "CSR graph node count for rkyv/lz4 snapshot",
+            "max_value": 1024.0,
+            "min_value": 3.0,
+            "name": "nodes",
+            "param_type": "integer",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Destination AssetDb URI for rkyv/lz4 snapshot",
+            "max_value": null,
+            "min_value": null,
+            "name": "output_uri",
+            "param_type": "string",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "read_only",
+            "snapshot_publish"
+          ],
+          "denied_operations": [
+            "raw_blob_delete"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "scene_mutate"
+        },
+        "resource_budget": {
+          "max_batch_items": 1024,
+          "max_memory_mb": 128,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 5000
+        },
+        "summary": "Inspect assets, SHA-256 hashes and dependency edges. The rkyv_lz4 snapshot action writes an asset unless dry_run is true.",
+        "supported_features": [
+          "uri_prefix_scan",
+          "kind_filter",
+          "transitive_dependents",
+          "sha256_integrity",
+          "rkyv_lz4_snapshot"
+        ],
+        "supported_formats": [
+          "bsdb-v1",
+          "bsdc-v1",
+          "bsdc-rkyv-lz4",
+          "json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "bsdb_v1": {
+          "actions": [
+            "count_assets"
+          ],
+          "backend": {
+            "crate_path": "core/asset-db",
+            "id": "bsdb_v1",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "AssetDb / DerivedCache",
+            "summary": "Content-addressed AssetDb and PackedCsrGraph dependency DAG store"
+          },
+          "backend_id": "bsdb_v1",
+          "capability_id": "asset_db.query",
+          "domain": "asset_db_queries",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "asset_db::AssetDb",
+                "field_type": "string",
+                "name": "store"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Total records in session AssetDb",
+                "field_type": "f64",
+                "name": "asset_count"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "read_only"
+            ],
+            "denied_operations": [
+              "raw_blob_delete"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "read_only"
+          },
+          "resource_budget": {
+            "max_batch_items": 1024,
+            "max_memory_mb": 128,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 5000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "read_only"
+          ]
+        },
+        "rkyv_lz4": {
+          "actions": [
+            "snapshot_roundtrip"
+          ],
+          "backend": {
+            "crate_path": "core/asset-db::codec",
+            "id": "rkyv_lz4",
+            "is_default": false,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "rkyv 0.8 + lz4_flex",
+            "summary": "Bytecheck-validated zero-copy rkyv + decompression-guarded LZ4 snapshot codec"
+          },
+          "backend_id": "rkyv_lz4",
+          "capability_id": "asset_db.query",
+          "domain": "asset_db_queries",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "SHA-256 hex digest of compressed blob",
+                "field_type": "string",
+                "name": "sha256"
+              },
+              {
+                "description": "asset_db::codec::bsdc-rkyv-lz4",
+                "field_type": "string",
+                "name": "codec"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Roundtripped CSR node count",
+                "field_type": "f64",
+                "name": "node_count"
+              },
+              {
+                "description": "Roundtripped CSR edge count",
+                "field_type": "f64",
+                "name": "edge_count"
+              },
+              {
+                "description": "Zero-copy archived node count",
+                "field_type": "f64",
+                "name": "archived_nodes"
+              },
+              {
+                "description": "LZ4 payload byte count",
+                "field_type": "f64",
+                "name": "compressed_bytes"
+              },
+              {
+                "description": "Decompressed payload byte count",
+                "field_type": "f64",
+                "name": "uncompressed_bytes"
+              },
+              {
+                "description": "1.0 if snapshot matches node_count",
+                "field_type": "f64",
+                "name": "snapshot_node_match"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 1024.0,
+              "clamp_min": 3.0,
+              "default": 16,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "CSR DAG node count (clamped to 3..=1024)",
+                "max_value": 1024.0,
+                "min_value": 3.0,
+                "name": "nodes",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "assetdb://snapshots/graph.bsdc",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Destination AssetDb URI for encoded snapshot",
+                "max_value": null,
+                "min_value": null,
+                "name": "output_uri",
+                "param_type": "string",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "snapshot_publish"
+            ],
+            "denied_operations": [
+              "raw_blob_delete"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "scene_mutate"
+          },
+          "resource_budget": {
+            "max_batch_items": 1024,
+            "max_memory_mb": 128,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 5000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "decompression_size_guard"
+          ]
+        }
+      }
+    },
+    "code_intel.analyze": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/dev/code-editor::cst",
+            "id": "tree_sitter_cst",
+            "is_default": true,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "tree-sitter 0.27.2 CST",
+            "summary": "Incremental concrete syntax tree parser, fold extractor, and error span collector"
+          },
+          {
+            "crate_path": "domains/dev/semantic-index::cst_index",
+            "id": "tree_sitter_index",
+            "is_default": false,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "tree-sitter SemanticIndex",
+            "summary": "CST-backed multi-file symbol definitions, references, and call-graph reachability"
+          }
+        ],
+        "domain": "code_intelligence",
+        "id": "code_intel.analyze",
+        "parameters": [
+          {
+            "allowed_values": [
+              "rust",
+              "rs",
+              "python",
+              "py",
+              "json"
+            ],
+            "description": "Source language",
+            "max_value": null,
+            "min_value": null,
+            "name": "language",
+            "param_type": "string",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Source code text to parse or index",
+            "max_value": null,
+            "min_value": null,
+            "name": "source",
+            "param_type": "string",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Apply an incremental CST edit after initial parse",
+            "max_value": null,
+            "min_value": null,
+            "name": "apply_incremental_edit",
+            "param_type": "boolean",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "read_only",
+            "deterministic"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "read_only"
+        },
+        "resource_budget": {
+          "max_batch_items": 256,
+          "max_memory_mb": 256,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 10000
+        },
+        "summary": "Perform incremental tree-sitter CST parsing, error recovery, structural folding, and semantic call-graph indexing.",
+        "supported_features": [
+          "incremental_cst",
+          "syntax_error_recovery",
+          "fold_ranges",
+          "symbol_index",
+          "dead_function_bfs"
+        ],
+        "supported_formats": [
+          "rs",
+          "py",
+          "json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "tree_sitter_cst": {
+          "actions": [
+            "parse_cst"
+          ],
+          "backend": {
+            "crate_path": "domains/dev/code-editor::cst",
+            "id": "tree_sitter_cst",
+            "is_default": true,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "tree-sitter 0.27.2 CST",
+            "summary": "Incremental concrete syntax tree parser, fold extractor, and error span collector"
+          },
+          "backend_id": "tree_sitter_cst",
+          "capability_id": "code_intel.analyze",
+          "domain": "code_intelligence",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "Resolved SyntaxLanguage",
+                "field_type": "string",
+                "name": "language"
+              },
+              {
+                "description": "Tree-sitter root node kind",
+                "field_type": "string",
+                "name": "root_kind"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Extracted structural fold count",
+                "field_type": "f64",
+                "name": "fold_count"
+              },
+              {
+                "description": "Collected CST syntax error count",
+                "field_type": "f64",
+                "name": "error_count"
+              },
+              {
+                "description": "1.0 if CST contains syntax errors",
+                "field_type": "f64",
+                "name": "has_errors"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "rust",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [
+                  "rust",
+                  "rs",
+                  "python",
+                  "py",
+                  "json"
+                ],
+                "description": "Source language (rust|rs|python|py|json)",
+                "max_value": null,
+                "min_value": null,
+                "name": "language",
+                "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "pub fn compute_sum(a: i32, b: i32) -> i32 {\n    let s = a + b;\n    s\n}\n",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Source code text to parse",
+                "max_value": null,
+                "min_value": null,
+                "name": "source",
+                "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": false,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Apply a trailing comment edit and incremental re-parse",
+                "max_value": null,
+                "min_value": null,
+                "name": "apply_incremental_edit",
+                "param_type": "boolean",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "read_only",
+              "deterministic"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "read_only"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 256,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 10000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "read_only"
+          ]
+        },
+        "tree_sitter_index": {
+          "actions": [
+            "index_symbols"
+          ],
+          "backend": {
+            "crate_path": "domains/dev/semantic-index::cst_index",
+            "id": "tree_sitter_index",
+            "is_default": false,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "tree-sitter SemanticIndex",
+            "summary": "CST-backed multi-file symbol definitions, references, and call-graph reachability"
+          },
+          "backend_id": "tree_sitter_index",
+          "capability_id": "code_intel.analyze",
+          "domain": "code_intelligence",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "semantic_index::cst_index",
+                "field_type": "string",
+                "name": "indexer"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Indexed symbol definitions",
+                "field_type": "f64",
+                "name": "definition_count"
+              },
+              {
+                "description": "Indexed symbol references",
+                "field_type": "f64",
+                "name": "reference_count"
+              },
+              {
+                "description": "Call-graph source count",
+                "field_type": "f64",
+                "name": "call_edge_sources"
+              },
+              {
+                "description": "Unreachable function count",
+                "field_type": "f64",
+                "name": "dead_fn_count"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "pub fn entry_point() -> i32 { helper_fn() }\nfn helper_fn() -> i32 { 42 }\nfn dead_fn() -> i32 { 0 }\n",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Rust source code text to index",
+                "max_value": null,
+                "min_value": null,
+                "name": "source",
+                "param_type": "string",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "read_only",
+              "deterministic"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "read_only"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 256,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 10000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "read_only"
+          ]
+        }
+      }
+    },
+    "denoising.denoise_aovs": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "platform/mediaio::denoise",
+            "id": "joint_atrous",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "JointATrousDenoiser",
+            "summary": "Albedo/normal/variance-guided edge-aware joint a-trous HDR denoiser"
+          },
+          {
+            "crate_path": "platform/mediaio::denoise::OidnDenoiser",
+            "id": "oidn_dynlib",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "evaluated",
+            "provider": "Intel OIDN v2.5.1",
+            "summary": "Optional dynamic C-ABI OpenImageDenoise backend"
+          }
+        ],
+        "domain": "denoising",
+        "id": "denoising.denoise_aovs",
+        "parameters": [
+          {
+            "allowed_values": [
+              "albedo",
+              "normal",
+              "variance"
+            ],
+            "description": "Auxiliary AOV guides (albedo, normal, variance)",
+            "max_value": null,
+            "min_value": null,
+            "name": "aovs",
+            "param_type": "string[]",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "faithful_reconstruction"
+          ],
+          "denied_operations": [
+            "unbounded_hallucination"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 32,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            8192,
+            8192
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 60000
+        },
+        "summary": "Denoise HDR beauty buffers using feature-guided joint a-trous, temporal variance, or OIDN AOVs.",
+        "supported_features": [
+          "joint_atrous",
+          "temporal_variance_guided",
+          "albedo_normal_guided",
+          "oidn_dynlib_ready"
+        ],
+        "supported_formats": [
+          "raw_rgba32f",
+          "exr",
+          "png"
+        ]
+      },
+      "dispatch_mode": "layer0_or_typed_agent_operation",
+      "provider_contracts": {}
+    },
+    "enhancement.upscale_or_enhance": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "platform/mediaio::upscale",
+            "id": "lanczos3",
+            "is_default": false,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "MediaIO Lanczos3",
+            "summary": "Separable 6-tap Lanczos3 faithful resampling"
+          },
+          {
+            "crate_path": "platform/mediaio::upscale",
+            "id": "mitchell_netravali",
+            "is_default": false,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "MediaIO Mitchell-Netravali",
+            "summary": "Separable 4-tap cubic resampling"
+          },
+          {
+            "crate_path": "platform/mediaio::upscale",
+            "id": "edge_directed",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "MediaIO Edge-Directed",
+            "summary": "Structure-tensor anisotropic resampling"
+          },
+          {
+            "crate_path": "platform/mediaio::upscale",
+            "id": "neural_gated",
+            "is_default": false,
+            "license": "FirstParty",
+            "maturity": "evaluated",
+            "provider": "Policy-Gated Generative Upscaler",
+            "summary": "Reserved generative enhancement slot. No executable backend is installed."
+          }
+        ],
+        "domain": "upscaling_enhancement",
+        "id": "enhancement.upscale_or_enhance",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Upscale multiplier",
+            "max_value": 8.0,
+            "min_value": 1.0,
+            "name": "scale_factor",
+            "param_type": "integer",
+            "required": true
+          },
+          {
+            "allowed_values": [
+              "faithful_reconstruction",
+              "generative_enhancement"
+            ],
+            "description": "Explicit fidelity boundary",
+            "max_value": null,
+            "min_value": null,
+            "name": "fidelity_mode",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [
+              "lanczos3",
+              "mitchell_netravali",
+              "edge_directed",
+              "neural_gated"
+            ],
+            "description": "Resampling or enhancement backend",
+            "max_value": null,
+            "min_value": null,
+            "name": "algorithm",
+            "param_type": "string",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "faithful_reconstruction"
+          ],
+          "denied_operations": [
+            "silent_generative_hallucination"
+          ],
+          "requires_explicit_approval": true,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 8,
+          "max_memory_mb": 256,
+          "max_resolution": [
+            32768,
+            18432
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 300000
+        },
+        "summary": "Upscale/enhance images with explicit FidelityMode gating prohibiting silent hallucination.",
+        "supported_features": [
+          "lanczos3",
+          "mitchell_netravali",
+          "edge_directed",
+          "tiled_out_of_core_32k",
+          "neural_backend_gated"
+        ],
+        "supported_formats": [
+          "png",
+          "exr",
+          "raw_rgba8",
+          "raw_rgba32f"
+        ]
+      },
+      "dispatch_mode": "layer0_or_typed_agent_operation",
+      "provider_contracts": {}
+    },
+    "geometry.mesh_ops": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "core/mesh-kernel::spatial",
+            "id": "parry3d",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "integrated",
+            "provider": "parry3d 0.31.1",
+            "summary": "4-wide SIMD BVH TriMesh point projection, raycast, AABB, and GJK/EPA contact queries"
+          },
+          {
+            "crate_path": "core/mesh-kernel::predicates",
+            "id": "robust",
+            "is_default": false,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "robust 1.2.0",
+            "summary": "Adaptive Shewchuk exact orient2d/orient3d/incircle/insphere geometric predicates"
+          },
+          {
+            "crate_path": "core/adaptive-geom::optimize",
+            "id": "meshopt",
+            "is_default": true,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "meshopt 0.7.0",
+            "summary": "Vertex cache/overdraw/fetch optimization, QEM simplification, and meshlet packing"
+          }
+        ],
+        "domain": "geometry",
+        "id": "geometry.mesh_ops",
+        "parameters": [
+          {
+            "allowed_values": [
+              "spatial_query",
+              "exact_predicates",
+              "optimize_simplify_meshlets"
+            ],
+            "description": "Geometry operation",
+            "max_value": null,
+            "min_value": null,
+            "name": "action",
+            "param_type": "string",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 256,
+          "max_memory_mb": 512,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 30000
+        },
+        "summary": "Execute parry3d BVH spatial queries, robust Shewchuk exact predicates, and meshopt optimization/QEM/meshlets.",
+        "supported_features": [
+          "bvh_point_projection",
+          "bvh_raycast",
+          "gjk_epa_contact",
+          "exact_orient_predicates",
+          "acmr_overdraw_opt",
+          "qem_simplification",
+          "meshlet_building"
+        ],
+        "supported_formats": [
+          "trimesh",
+          "meshlet",
+          "json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "meshopt": {
+          "actions": [
+            "optimize_simplify_meshlets"
+          ],
+          "backend": {
+            "crate_path": "core/adaptive-geom::optimize",
+            "id": "meshopt",
+            "is_default": true,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "meshopt 0.7.0",
+            "summary": "Vertex cache/overdraw/fetch optimization, QEM simplification, and meshlet packing"
+          },
+          "backend_id": "meshopt",
+          "capability_id": "geometry.mesh_ops",
+          "domain": "geometry",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "meshopt 0.7.0",
+                "field_type": "string",
+                "name": "engine"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Input triangle count",
+                "field_type": "f64",
+                "name": "source_tris"
+              },
+              {
+                "description": "ACMR before optimization",
+                "field_type": "f64",
+                "name": "acmr_before"
+              },
+              {
+                "description": "ACMR after optimization",
+                "field_type": "f64",
+                "name": "acmr_after"
+              },
+              {
+                "description": "QEM simplified triangle count",
+                "field_type": "f64",
+                "name": "simplified_tris"
+              },
+              {
+                "description": "QEM relative error",
+                "field_type": "f64",
+                "name": "simplify_rel_err"
+              },
+              {
+                "description": "Generated meshlet count",
+                "field_type": "f64",
+                "name": "meshlet_count"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 512,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 30000
+          },
+          "security_policies": [
+            "reject_unknown_keys"
+          ]
+        },
+        "parry3d": {
+          "actions": [
+            "spatial_query"
+          ],
+          "backend": {
+            "crate_path": "core/mesh-kernel::spatial",
+            "id": "parry3d",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "integrated",
+            "provider": "parry3d 0.31.1",
+            "summary": "4-wide SIMD BVH TriMesh point projection, raycast, AABB, and GJK/EPA contact queries"
+          },
+          "backend_id": "parry3d",
+          "capability_id": "geometry.mesh_ops",
+          "domain": "geometry",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "parry3d::shape::TriMesh+Bvh",
+                "field_type": "string",
+                "name": "engine"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Indexed BVH triangle count",
+                "field_type": "f64",
+                "name": "triangle_count"
+              },
+              {
+                "description": "Point projection distance",
+                "field_type": "f64",
+                "name": "proj_distance"
+              },
+              {
+                "description": "1.0 if ray intersected mesh",
+                "field_type": "f64",
+                "name": "ray_hit"
+              },
+              {
+                "description": "Ray time-of-impact or -1.0",
+                "field_type": "f64",
+                "name": "ray_toi"
+              },
+              {
+                "description": "1.0 if sphere contact found",
+                "field_type": "f64",
+                "name": "contact_found"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 512,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 30000
+          },
+          "security_policies": [
+            "reject_unknown_keys"
+          ]
+        },
+        "robust": {
+          "actions": [
+            "exact_predicates"
+          ],
+          "backend": {
+            "crate_path": "core/mesh-kernel::predicates",
+            "id": "robust",
+            "is_default": false,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "robust 1.2.0",
+            "summary": "Adaptive Shewchuk exact orient2d/orient3d/incircle/insphere geometric predicates"
+          },
+          "backend_id": "robust",
+          "capability_id": "geometry.mesh_ops",
+          "domain": "geometry",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "robust::Shewchuk",
+                "field_type": "string",
+                "name": "engine"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Shewchuk orient2d sign",
+                "field_type": "f64",
+                "name": "orient2d"
+              },
+              {
+                "description": "Shewchuk orient3d sign",
+                "field_type": "f64",
+                "name": "orient3d"
+              },
+              {
+                "description": "Shewchuk incircle sign",
+                "field_type": "f64",
+                "name": "incircle"
+              },
+              {
+                "description": "Shewchuk insphere sign",
+                "field_type": "f64",
+                "name": "insphere"
+              },
+              {
+                "description": "Exact point-in-tet sign",
+                "field_type": "f64",
+                "name": "point_in_tet"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 512,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 30000
+          },
+          "security_policies": [
+            "reject_unknown_keys"
+          ]
+        }
+      }
+    },
+    "lighting.configure": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "core/agent-api",
+            "id": "live_document_lighting",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword ConfiguredLight",
+            "summary": "Physical directional/area/HDRI lighting rig state"
+          }
+        ],
+        "domain": "lighting",
+        "id": "lighting.configure",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Light identifier",
+            "max_value": null,
+            "min_value": null,
+            "name": "light_id",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [
+              "directional",
+              "point",
+              "area",
+              "hdri_environment"
+            ],
+            "description": "Light emitter kind",
+            "max_value": null,
+            "min_value": null,
+            "name": "light_type",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Radiant intensity >= 0",
+            "max_value": 1000000.0,
+            "min_value": 0.0,
+            "name": "intensity",
+            "param_type": "number",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "headless",
+            "physically_based"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "scene_mutate"
+        },
+        "resource_budget": {
+          "max_batch_items": 64,
+          "max_memory_mb": 512,
+          "max_resolution": [
+            8192,
+            4096
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 5000
+        },
+        "summary": "Configure directional, point, area, and HDRI environment lighting rigs.",
+        "supported_features": [
+          "directional",
+          "point",
+          "area",
+          "hdri_environment",
+          "exposure_control"
+        ],
+        "supported_formats": [
+          "exr",
+          "hdr",
+          "bslight"
+        ]
+      },
+      "dispatch_mode": "layer0_or_typed_agent_operation",
+      "provider_contracts": {}
+    },
+    "materials.configure": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "core/live-link",
+            "id": "live_document_pbr",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword MaterialSpec",
+            "summary": "Metallic-roughness PBR material parameter store"
+          }
+        ],
+        "domain": "materials",
+        "id": "materials.configure",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Target entity identifier",
+            "max_value": null,
+            "min_value": null,
+            "name": "entity_id",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Material preset or asset name",
+            "max_value": null,
+            "min_value": null,
+            "name": "material_name",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Linear RGBA base color [0..1]",
+            "max_value": 1.0,
+            "min_value": 0.0,
+            "name": "base_color",
+            "param_type": "vec4",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Microfacet roughness [0..1]",
+            "max_value": 1.0,
+            "min_value": 0.0,
+            "name": "roughness",
+            "param_type": "number",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Metallic factor [0..1]",
+            "max_value": 1.0,
+            "min_value": 0.0,
+            "name": "metallic",
+            "param_type": "number",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "headless",
+            "pbr_validated"
+          ],
+          "denied_operations": [
+            "arbitrary_shader_eval"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "scene_mutate"
+        },
+        "resource_budget": {
+          "max_batch_items": 256,
+          "max_memory_mb": 256,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 5000
+        },
+        "summary": "Configure PBR material properties and bind albedo/normal/roughness textures.",
+        "supported_features": [
+          "pbr_metallic_roughness",
+          "texture_binding",
+          "asset_dependency_link"
+        ],
+        "supported_formats": [
+          "bsmat",
+          "mtlx",
+          "mat"
+        ]
+      },
+      "dispatch_mode": "layer0_or_typed_agent_operation",
+      "provider_contracts": {}
+    },
+    "nodegraph.execute_wasm": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "platform/nodegraph::wasm_sandbox",
+            "id": "wasmi_sandbox",
+            "is_default": true,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "wasmi",
+            "summary": "Pure-Rust bytecode WASM interpreter enforcing fuel and linear memory bounds"
+          }
+        ],
+        "domain": "nodegraph",
+        "id": "nodegraph.execute_wasm",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "First f64 input operand (must be finite)",
+            "max_value": null,
+            "min_value": null,
+            "name": "a",
+            "param_type": "number",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Second f64 input operand (must be finite)",
+            "max_value": null,
+            "min_value": null,
+            "name": "b",
+            "param_type": "number",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Exported WASM function name",
+            "max_value": null,
+            "min_value": null,
+            "name": "export_name",
+            "param_type": "string",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Instruction fuel budget (1..=1_000_000)",
+            "max_value": 1000000.0,
+            "min_value": 1.0,
+            "name": "max_fuel",
+            "param_type": "integer",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Linear memory limit in bytes (1..=16 MiB)",
+            "max_value": 16777216.0,
+            "min_value": 1.0,
+            "name": "max_memory_bytes",
+            "param_type": "integer",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Hex-encoded WASM 1.0 module (max 256 KiB decoded)",
+            "max_value": 262144.0,
+            "min_value": null,
+            "name": "wasm_hex",
+            "param_type": "hex_bytes",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "sandboxed",
+            "deterministic"
+          ],
+          "denied_operations": [
+            "host_fs_access",
+            "network_access"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 64,
+          "max_memory_mb": 128,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 5000
+        },
+        "summary": "Execute fuel-metered, memory-isolated WebAssembly nodegraph plugin modules via wasmi.",
+        "supported_features": [
+          "fuel_metered",
+          "memory_isolated",
+          "deterministic_sandbox",
+          "precompiled_module"
+        ],
+        "supported_formats": [
+          "wasm",
+          "json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "wasmi_sandbox": {
+          "actions": [
+            "eval_node"
+          ],
+          "backend": {
+            "crate_path": "platform/nodegraph::wasm_sandbox",
+            "id": "wasmi_sandbox",
+            "is_default": true,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "wasmi",
+            "summary": "Pure-Rust bytecode WASM interpreter enforcing fuel and linear memory bounds"
+          },
+          "backend_id": "wasmi_sandbox",
+          "capability_id": "nodegraph.execute_wasm",
+          "domain": "nodegraph",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "wasmi",
+                "field_type": "string",
+                "name": "sandbox"
+              },
+              {
+                "description": "Invoked WASM export name",
+                "field_type": "string",
+                "name": "export"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Returned f64 node output",
+                "field_type": "f64",
+                "name": "result_f64"
+              },
+              {
+                "description": "Enforced fuel limit",
+                "field_type": "f64",
+                "name": "fuel_limit"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 3.5,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "First f64 input operand (must be finite)",
+                "max_value": null,
+                "min_value": null,
+                "name": "a",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 1.25,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Second f64 input operand (must be finite)",
+                "max_value": null,
+                "min_value": null,
+                "name": "b",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "eval",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Exported WASM function name",
+                "max_value": null,
+                "min_value": null,
+                "name": "export_name",
+                "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 100000,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Instruction fuel budget (strict 1..=1_000_000)",
+                "max_value": 1000000.0,
+                "min_value": 1.0,
+                "name": "max_fuel",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 16777216,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Linear memory ceiling in bytes (strict 1..=16 MiB)",
+                "max_value": 16777216.0,
+                "min_value": 1.0,
+                "name": "max_memory_bytes",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "<52 bytes>",
+              "exclusive_min": null,
+              "max_decoded_bytes": 262144,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Hex-encoded WASM 1.0 module (max 256 KiB decoded)",
+                "max_value": 262144.0,
+                "min_value": 0.0,
+                "name": "wasm_hex",
+                "param_type": "hex_bytes",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "sandboxed",
+              "deterministic"
+            ],
+            "denied_operations": [
+              "host_fs_access",
+              "network_access"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 64,
+            "max_memory_mb": 128,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 5000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_non_finite_floats",
+            "wasm_payload_ceiling_262144_bytes",
+            "wasm_fuel_ceiling_1000000",
+            "wasm_memory_ceiling_16_mib"
+          ]
+        }
+      }
+    },
+    "numerics.compute": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "core/numerics::{dense,sparse}",
+            "id": "faer",
+            "is_default": true,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "faer 0.24",
+            "summary": "SIMD dense LU/Cholesky/QR/SVD/SymEigen and sparse Cholesky/LU solvers"
+          },
+          {
+            "crate_path": "core/numerics::fft",
+            "id": "rustfft",
+            "is_default": false,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "rustfft 6.4",
+            "summary": "Arbitrary-length complex forward/inverse FFT plans (f64 and f32)"
+          },
+          {
+            "crate_path": "core/numerics::nedo",
+            "id": "nedo_fairing",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "evaluated",
+            "provider": "NeDO 2026-12-05",
+            "summary": "Opt-in Neural Deformable Optimizer CPU solver & irregular surface fairing pilot"
+          }
+        ],
+        "domain": "numerics",
+        "id": "numerics.compute",
+        "parameters": [
+          {
+            "allowed_values": [
+              "solve_linear",
+              "fft_roundtrip",
+              "mesh_fairing"
+            ],
+            "description": "Numerics kernel action",
+            "max_value": null,
+            "min_value": null,
+            "name": "action",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Problem dimension, FFT length, or fairing grid size",
+            "max_value": 16384.0,
+            "min_value": 2.0,
+            "name": "size",
+            "param_type": "integer",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Iteration count for mesh fairing pilot",
+            "max_value": 300.0,
+            "min_value": 5.0,
+            "name": "iters",
+            "param_type": "integer",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Anisotropic stiffness ratio for mesh fairing pilot",
+            "max_value": 1000.0,
+            "min_value": 1.0,
+            "name": "stiff_ratio",
+            "param_type": "number",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 256,
+          "max_memory_mb": 512,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 30000
+        },
+        "summary": "Run faer dense/sparse linear algebra, rustfft spectral transforms, and NeDO geometric optimization/fairing.",
+        "supported_features": [
+          "dense_lu_cholesky_svd_eigen",
+          "sparse_cholesky_lu",
+          "arbitrary_length_fft",
+          "nedo_mesh_fairing"
+        ],
+        "supported_formats": [
+          "f64",
+          "f32",
+          "csr",
+          "json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "faer": {
+          "actions": [
+            "solve_linear"
+          ],
+          "backend": {
+            "crate_path": "core/numerics::{dense,sparse}",
+            "id": "faer",
+            "is_default": true,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "faer 0.24",
+            "summary": "SIMD dense LU/Cholesky/QR/SVD/SymEigen and sparse Cholesky/LU solvers"
+          },
+          "backend_id": "faer",
+          "capability_id": "numerics.compute",
+          "domain": "numerics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "faer::{cholesky,lu,sparse_llt}",
+                "field_type": "string",
+                "name": "solvers"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Matrix dimension solved",
+                "field_type": "f64",
+                "name": "dim"
+              },
+              {
+                "description": "L2 residual ||Ax - b||_2 of sparse Cholesky solution",
+                "field_type": "f64",
+                "name": "sparse_residual_l2"
+              },
+              {
+                "description": "Max abs difference across dense Cholesky, LU, and sparse LL^T",
+                "field_type": "f64",
+                "name": "dense_sparse_max_diff"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 64.0,
+              "clamp_min": 2.0,
+              "default": 6,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "SPD tridiagonal system dimension (clamped to 2..=64)",
+                "max_value": 64.0,
+                "min_value": 2.0,
+                "name": "size",
+                "param_type": "integer",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 512,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 30000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types"
+          ]
+        },
+        "nedo_fairing": {
+          "actions": [
+            "mesh_fairing"
+          ],
+          "backend": {
+            "crate_path": "core/numerics::nedo",
+            "id": "nedo_fairing",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "evaluated",
+            "provider": "NeDO 2026-12-05",
+            "summary": "Opt-in Neural Deformable Optimizer CPU solver & irregular surface fairing pilot"
+          },
+          "backend_id": "nedo_fairing",
+          "capability_id": "numerics.compute",
+          "domain": "numerics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "numerics::nedo::MeshFairingProblem",
+                "field_type": "string",
+                "name": "pilot"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Initial fairing energy",
+                "field_type": "f64",
+                "name": "initial_energy"
+              },
+              {
+                "description": "Final NeDO fairing energy",
+                "field_type": "f64",
+                "name": "nedo_energy"
+              },
+              {
+                "description": "Final CG comparator energy",
+                "field_type": "f64",
+                "name": "cg_energy"
+              },
+              {
+                "description": "Final GD comparator energy",
+                "field_type": "f64",
+                "name": "gd_energy"
+              },
+              {
+                "description": "Final NeDO gradient RMS",
+                "field_type": "f64",
+                "name": "nedo_grad_rms"
+              },
+              {
+                "description": "Final CG gradient RMS",
+                "field_type": "f64",
+                "name": "cg_grad_rms"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 24.0,
+              "clamp_min": 4.0,
+              "default": 8,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Fairing grid side length (clamped to 4..=24)",
+                "max_value": 24.0,
+                "min_value": 4.0,
+                "name": "size",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 300.0,
+              "clamp_min": 5.0,
+              "default": 60,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Maximum solver iterations (clamped to 5..=300)",
+                "max_value": 300.0,
+                "min_value": 5.0,
+                "name": "iters",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 1000.0,
+              "clamp_min": 1.0,
+              "default": 10.0,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Anisotropic stiffness ratio (finite, clamped to 1.0..=1000.0)",
+                "max_value": 1000.0,
+                "min_value": 1.0,
+                "name": "stiff_ratio",
+                "param_type": "number",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 512,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 30000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_non_finite_floats",
+            "opt_in_narrow_domain_pilot"
+          ]
+        },
+        "rustfft": {
+          "actions": [
+            "fft_roundtrip"
+          ],
+          "backend": {
+            "crate_path": "core/numerics::fft",
+            "id": "rustfft",
+            "is_default": false,
+            "license": "MIT OR Apache-2.0",
+            "maturity": "integrated",
+            "provider": "rustfft 6.4",
+            "summary": "Arbitrary-length complex forward/inverse FFT plans (f64 and f32)"
+          },
+          "backend_id": "rustfft",
+          "capability_id": "numerics.compute",
+          "domain": "numerics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "rustfft::FftPlan",
+                "field_type": "string",
+                "name": "plan"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Executed FFT length",
+                "field_type": "f64",
+                "name": "fft_len"
+              },
+              {
+                "description": "Max forward+inverse complex roundtrip error",
+                "field_type": "f64",
+                "name": "roundtrip_max_err"
+              },
+              {
+                "description": "Dominant positive frequency bin",
+                "field_type": "f64",
+                "name": "peak_bin"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 16384.0,
+              "clamp_min": 2.0,
+              "default": 96,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Complex FFT length (clamped to 2..=16384)",
+                "max_value": 16384.0,
+                "min_value": 2.0,
+                "name": "size",
+                "param_type": "integer",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 512,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 30000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types"
+          ]
+        }
+      }
+    },
+    "physics.rigid_body": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/physics/rigid-body::step",
+            "id": "builtin_pgs",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword BuiltinPgs",
+            "summary": "Deterministic f64 SAP broadphase + GJK/EPA + sequential-impulse PGS solver"
+          },
+          {
+            "crate_path": "domains/physics/rigid-body::rapier_backend",
+            "id": "rapier3d",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "integrated",
+            "provider": "rapier3d 0.36.1",
+            "summary": "BVH broadphase + Parry narrowphase + impulse PGS/CCD rigid-body solver with TriMesh support"
+          }
+        ],
+        "domain": "physics",
+        "id": "physics.rigid_body",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Simulation step count",
+            "max_value": 5000.0,
+            "min_value": 1.0,
+            "name": "steps",
+            "param_type": "integer",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Fixed timestep in seconds (must be finite > 0)",
+            "max_value": 0.1,
+            "min_value": 0.00001,
+            "name": "dt_s",
+            "param_type": "number",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Initial Y-up drop height in meters (must be finite)",
+            "max_value": null,
+            "min_value": null,
+            "name": "drop_height_m",
+            "param_type": "number",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 64,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 60000
+        },
+        "summary": "Step rigid-body dynamics, joints, and TriMesh/convex collisions via Rapier3d or BuiltinPgs.",
+        "supported_features": [
+          "rigid_step",
+          "trimesh_collision",
+          "continuous_collision_detection",
+          "deterministic_replay"
+        ],
+        "supported_formats": [
+          "bsbody",
+          "trimesh",
+          "json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "builtin_pgs": {
+          "actions": [
+            "step_drop"
+          ],
+          "backend": {
+            "crate_path": "domains/physics/rigid-body::step",
+            "id": "builtin_pgs",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword BuiltinPgs",
+            "summary": "Deterministic f64 SAP broadphase + GJK/EPA + sequential-impulse PGS solver"
+          },
+          "backend_id": "builtin_pgs",
+          "capability_id": "physics.rigid_body",
+          "domain": "physics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "RigidBackend enum name",
+                "field_type": "string",
+                "name": "solver"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Executed simulation steps",
+                "field_type": "f64",
+                "name": "steps"
+              },
+              {
+                "description": "Initial Y coordinate (m)",
+                "field_type": "f64",
+                "name": "initial_y_m"
+              },
+              {
+                "description": "Final Y coordinate (m)",
+                "field_type": "f64",
+                "name": "final_y_m"
+              },
+              {
+                "description": "Final vertical velocity (m/s)",
+                "field_type": "f64",
+                "name": "final_vy_m_s"
+              },
+              {
+                "description": "Dynamic body mass (kg)",
+                "field_type": "f64",
+                "name": "mass_kg"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 5000.0,
+              "clamp_min": 1.0,
+              "default": 20,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Simulation step count (clamped 1..=5000)",
+                "max_value": 5000.0,
+                "min_value": 1.0,
+                "name": "steps",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 0.1,
+              "clamp_min": 0.00001,
+              "default": 0.016666666666666666,
+              "exclusive_min": 0.0,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Fixed timestep in seconds (must be finite > 0, clamped 1e-5..=0.1)",
+                "max_value": 0.1,
+                "min_value": 0.00001,
+                "name": "dt_s",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 1.5,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Initial Y-up drop height in meters (must be finite)",
+                "max_value": null,
+                "min_value": null,
+                "name": "drop_height_m",
+                "param_type": "number",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 64,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 60000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_non_finite_floats",
+            "reject_non_positive_dt"
+          ]
+        },
+        "rapier3d": {
+          "actions": [
+            "step_drop"
+          ],
+          "backend": {
+            "crate_path": "domains/physics/rigid-body::rapier_backend",
+            "id": "rapier3d",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "integrated",
+            "provider": "rapier3d 0.36.1",
+            "summary": "BVH broadphase + Parry narrowphase + impulse PGS/CCD rigid-body solver with TriMesh support"
+          },
+          "backend_id": "rapier3d",
+          "capability_id": "physics.rigid_body",
+          "domain": "physics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "RigidBackend enum name",
+                "field_type": "string",
+                "name": "solver"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Executed simulation steps",
+                "field_type": "f64",
+                "name": "steps"
+              },
+              {
+                "description": "Initial Y coordinate (m)",
+                "field_type": "f64",
+                "name": "initial_y_m"
+              },
+              {
+                "description": "Final Y coordinate (m)",
+                "field_type": "f64",
+                "name": "final_y_m"
+              },
+              {
+                "description": "Final vertical velocity (m/s)",
+                "field_type": "f64",
+                "name": "final_vy_m_s"
+              },
+              {
+                "description": "Dynamic body mass (kg)",
+                "field_type": "f64",
+                "name": "mass_kg"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 5000.0,
+              "clamp_min": 1.0,
+              "default": 20,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Simulation step count (clamped 1..=5000)",
+                "max_value": 5000.0,
+                "min_value": 1.0,
+                "name": "steps",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 0.1,
+              "clamp_min": 0.00001,
+              "default": 0.016666666666666666,
+              "exclusive_min": 0.0,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Fixed timestep in seconds (must be finite > 0, clamped 1e-5..=0.1)",
+                "max_value": 0.1,
+                "min_value": 0.00001,
+                "name": "dt_s",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 1.5,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Initial Y-up drop height in meters (must be finite)",
+                "max_value": null,
+                "min_value": null,
+                "name": "drop_height_m",
+                "param_type": "number",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 64,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 60000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_non_finite_floats",
+            "reject_non_positive_dt"
+          ]
+        }
+      }
+    },
+    "physics.soft_body": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/physics/soft-body::solver",
+            "id": "pure_xpbd",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword Pure XPBD",
+            "summary": "Preserved default XPBD cloth/hair/tissue solver (SoftBodyConfig::pure_xpbd_profile)"
+          },
+          {
+            "crate_path": "domains/physics/soft-body::nedo_backend",
+            "id": "nedo_soft_body",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "evaluated",
+            "provider": "NeDO Soft-Body Solver",
+            "summary": "Opt-in CPU/GPU neural-deformable coupled cloth/hinge/tet elasticity solver"
+          }
+        ],
+        "domain": "physics",
+        "id": "physics.soft_body",
+        "parameters": [
+          {
+            "allowed_values": [
+              "cpu",
+              "gpu"
+            ],
+            "description": "Execution mode (cpu or gpu)",
+            "max_value": null,
+            "min_value": null,
+            "name": "mode",
+            "param_type": "string",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Cloth grid X vertices",
+            "max_value": 24.0,
+            "min_value": 2.0,
+            "name": "nx",
+            "param_type": "integer",
+            "required": false
+          },
+          {
+            "allowed_values": [],
+            "description": "Cloth grid Y vertices",
+            "max_value": 24.0,
+            "min_value": 2.0,
+            "name": "ny",
+            "param_type": "integer",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 16,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 60000
+        },
+        "summary": "Simulate cloth, dihedral hinges, and hyperelastic soft-body volumes via Pure XPBD or opt-in NeDO.",
+        "supported_features": [
+          "pure_xpbd_default",
+          "nedo_cpu_solver",
+          "nedo_gpu_solver",
+          "stable_neohookean"
+        ],
+        "supported_formats": [
+          "bschar",
+          "cloth",
+          "tet",
+          "json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "nedo_soft_body": {
+          "actions": [
+            "step_frame"
+          ],
+          "backend": {
+            "crate_path": "domains/physics/soft-body::nedo_backend",
+            "id": "nedo_soft_body",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "evaluated",
+            "provider": "NeDO Soft-Body Solver",
+            "summary": "Opt-in CPU/GPU neural-deformable coupled cloth/hinge/tet elasticity solver"
+          },
+          "backend_id": "nedo_soft_body",
+          "capability_id": "physics.soft_body",
+          "domain": "physics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "Execution tier label (e.g. cpu:fp32)",
+                "field_type": "string",
+                "name": "tier_label"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Substeps executed",
+                "field_type": "f64",
+                "name": "substeps_run"
+              },
+              {
+                "description": "Initial cloth energy",
+                "field_type": "f64",
+                "name": "initial_energy"
+              },
+              {
+                "description": "Final cloth energy",
+                "field_type": "f64",
+                "name": "final_energy"
+              },
+              {
+                "description": "Initial gradient RMS",
+                "field_type": "f64",
+                "name": "initial_grad_rms"
+              },
+              {
+                "description": "Final gradient RMS",
+                "field_type": "f64",
+                "name": "final_grad_rms"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 24.0,
+              "clamp_min": 2.0,
+              "default": 6,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Cloth grid X vertex count (clamped 2..=24)",
+                "max_value": 24.0,
+                "min_value": 2.0,
+                "name": "nx",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 24.0,
+              "clamp_min": 2.0,
+              "default": 6,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Cloth grid Y vertex count (clamped 2..=24)",
+                "max_value": 24.0,
+                "min_value": 2.0,
+                "name": "ny",
+                "param_type": "integer",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 16,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 60000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "opt_in_narrow_domain_pilot"
+          ]
+        },
+        "pure_xpbd": {
+          "actions": [
+            "validate_profile"
+          ],
+          "backend": {
+            "crate_path": "domains/physics/soft-body::solver",
+            "id": "pure_xpbd",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword Pure XPBD",
+            "summary": "Preserved default XPBD cloth/hair/tissue solver (SoftBodyConfig::pure_xpbd_profile)"
+          },
+          "backend_id": "pure_xpbd",
+          "capability_id": "physics.soft_body",
+          "domain": "physics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "SoftBodyConfig::pure_xpbd_profile",
+                "field_type": "string",
+                "name": "profile"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Default XPBD steps",
+                "field_type": "f64",
+                "name": "default_steps"
+              },
+              {
+                "description": "Default XPBD substeps",
+                "field_type": "f64",
+                "name": "default_substeps"
+              },
+              {
+                "description": "1.0 if post-sim ablation flags remain disabled",
+                "field_type": "f64",
+                "name": "pure_xpbd_ablation_disabled"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 16,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 60000
+          },
+          "security_policies": [
+            "reject_unknown_keys"
+          ]
+        }
+      }
+    },
+    "rendering.invoke_headless": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/render/path-tracer::embree_rt::Embree4Accel",
+            "id": "embree4",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "integrated",
+            "provider": "Intel Embree v4.5.0",
+            "summary": "Dynamic C-ABI Intel Embree 4.5.0 BVH/TLAS CPU ray-tracing backend"
+          },
+          {
+            "crate_path": "domains/render/path-tracer::embree_rt::StudioBvhAccel",
+            "id": "studio_bvh",
+            "is_default": false,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword StudioBvh",
+            "summary": "Pure-Rust binned-SAH f32 CPU ray-tracing backend & automatic fallback"
+          },
+          {
+            "crate_path": "domains/render/path-tracer::integrator::render_candidate",
+            "id": "bvh_reference",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword Bvh Reference",
+            "summary": "f64 reference path-tracer integrator over path_tracer::bvh::Bvh"
+          }
+        ],
+        "domain": "rendering",
+        "id": "rendering.invoke_headless",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Destination AssetDb URI",
+            "max_value": null,
+            "min_value": null,
+            "name": "output_uri",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Image width in pixels",
+            "max_value": 8192.0,
+            "min_value": 1.0,
+            "name": "width",
+            "param_type": "integer",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Image height in pixels",
+            "max_value": 8192.0,
+            "min_value": 1.0,
+            "name": "height",
+            "param_type": "integer",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Path-tracer SPP",
+            "max_value": 4096.0,
+            "min_value": 1.0,
+            "name": "samples_per_pixel",
+            "param_type": "integer",
+            "required": true
+          },
+          {
+            "allowed_values": [
+              "albedo",
+              "normal",
+              "beauty",
+              "radiance"
+            ],
+            "description": "Unique auxiliary outputs for InvokeRender",
+            "max_value": null,
+            "min_value": null,
+            "name": "aovs",
+            "param_type": "string[]",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Deterministic RNG seed",
+            "max_value": null,
+            "min_value": 0.0,
+            "name": "seed",
+            "param_type": "integer",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [
+            "gui_window_spawn"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 16,
+          "max_memory_mb": 2048,
+          "max_resolution": [
+            8192,
+            8192
+          ],
+          "max_samples_per_pixel": 4096,
+          "max_timeout_ms": 120000
+        },
+        "summary": "Invoke deterministic headless rendering with beauty and auxiliary AOV outputs via Embree4 or StudioBvh.",
+        "supported_features": [
+          "headless_render",
+          "aov_export",
+          "locked_seed",
+          "deterministic_frame",
+          "embree4_cpu_rt",
+          "studio_bvh_fallback"
+        ],
+        "supported_formats": [
+          "exr",
+          "png",
+          "raw_rgba32f"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "bvh_reference": {
+          "actions": [
+            "render_candidate"
+          ],
+          "backend": {
+            "crate_path": "domains/render/path-tracer::integrator::render_candidate",
+            "id": "bvh_reference",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword Bvh Reference",
+            "summary": "f64 reference path-tracer integrator over path_tracer::bvh::Bvh"
+          },
+          "backend_id": "bvh_reference",
+          "capability_id": "rendering.invoke_headless",
+          "domain": "rendering",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "BvhReference",
+                "field_type": "string",
+                "name": "active_backend"
+              },
+              {
+                "description": "SHA-256 of BSHDRF32 payload",
+                "field_type": "string",
+                "name": "sha256"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Rendered image width",
+                "field_type": "f64",
+                "name": "width"
+              },
+              {
+                "description": "Rendered image height",
+                "field_type": "f64",
+                "name": "height"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 512.0,
+              "clamp_min": 4.0,
+              "default": 24,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Image width in pixels (clamped 4..=512)",
+                "max_value": 512.0,
+                "min_value": 4.0,
+                "name": "width",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 512.0,
+              "clamp_min": 4.0,
+              "default": 24,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Image height in pixels (clamped 4..=512)",
+                "max_value": 512.0,
+                "min_value": 4.0,
+                "name": "height",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 64.0,
+              "clamp_min": 1.0,
+              "default": 2,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Path-tracer samples per pixel (clamped 1..=64)",
+                "max_value": 64.0,
+                "min_value": 1.0,
+                "name": "samples_per_pixel",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 42,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Deterministic u32 RNG seed",
+                "max_value": 4294967295.0,
+                "min_value": 0.0,
+                "name": "seed",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "renders/stage6_cpu_rt.hdr",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Destination AssetDb URI for rendered HDR frame",
+                "max_value": null,
+                "min_value": null,
+                "name": "output_uri",
+                "param_type": "string",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [
+              "gui_window_spawn"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 16,
+            "max_memory_mb": 2048,
+            "max_resolution": [
+              8192,
+              8192
+            ],
+            "max_samples_per_pixel": 4096,
+            "max_timeout_ms": 120000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "headless_only"
+          ]
+        },
+        "embree4": {
+          "actions": [
+            "trace_rt_scene"
+          ],
+          "backend": {
+            "crate_path": "domains/render/path-tracer::embree_rt::Embree4Accel",
+            "id": "embree4",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "integrated",
+            "provider": "Intel Embree v4.5.0",
+            "summary": "Dynamic C-ABI Intel Embree 4.5.0 BVH/TLAS CPU ray-tracing backend"
+          },
+          "backend_id": "embree4",
+          "capability_id": "rendering.invoke_headless",
+          "domain": "rendering",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "Resolved CPU RT backend label",
+                "field_type": "string",
+                "name": "active_backend"
+              },
+              {
+                "description": "SHA-256 of BSHDRF32 payload",
+                "field_type": "string",
+                "name": "sha256"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Rendered image width",
+                "field_type": "f64",
+                "name": "width"
+              },
+              {
+                "description": "Rendered image height",
+                "field_type": "f64",
+                "name": "height"
+              },
+              {
+                "description": "Total rays traced",
+                "field_type": "f64",
+                "name": "total_rays"
+              },
+              {
+                "description": "BVH/TLAS build time (ms)",
+                "field_type": "f64",
+                "name": "build_ms"
+              },
+              {
+                "description": "Trace wall-clock time (ms)",
+                "field_type": "f64",
+                "name": "wall_ms"
+              },
+              {
+                "description": "Scene triangle count",
+                "field_type": "f64",
+                "name": "triangle_count"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 512.0,
+              "clamp_min": 4.0,
+              "default": 24,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Image width in pixels (clamped 4..=512)",
+                "max_value": 512.0,
+                "min_value": 4.0,
+                "name": "width",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 512.0,
+              "clamp_min": 4.0,
+              "default": 24,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Image height in pixels (clamped 4..=512)",
+                "max_value": 512.0,
+                "min_value": 4.0,
+                "name": "height",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 64.0,
+              "clamp_min": 1.0,
+              "default": 2,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Path-tracer samples per pixel (clamped 1..=64)",
+                "max_value": 64.0,
+                "min_value": 1.0,
+                "name": "samples_per_pixel",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 42,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Deterministic u32 RNG seed",
+                "max_value": 4294967295.0,
+                "min_value": 0.0,
+                "name": "seed",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "renders/stage6_cpu_rt.hdr",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Destination AssetDb URI for rendered HDR frame",
+                "max_value": null,
+                "min_value": null,
+                "name": "output_uri",
+                "param_type": "string",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [
+              "gui_window_spawn"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 16,
+            "max_memory_mb": 2048,
+            "max_resolution": [
+              8192,
+              8192
+            ],
+            "max_samples_per_pixel": 4096,
+            "max_timeout_ms": 120000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "headless_only"
+          ]
+        },
+        "studio_bvh": {
+          "actions": [
+            "trace_rt_scene"
+          ],
+          "backend": {
+            "crate_path": "domains/render/path-tracer::embree_rt::StudioBvhAccel",
+            "id": "studio_bvh",
+            "is_default": false,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword StudioBvh",
+            "summary": "Pure-Rust binned-SAH f32 CPU ray-tracing backend & automatic fallback"
+          },
+          "backend_id": "studio_bvh",
+          "capability_id": "rendering.invoke_headless",
+          "domain": "rendering",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "Resolved CPU RT backend label",
+                "field_type": "string",
+                "name": "active_backend"
+              },
+              {
+                "description": "SHA-256 of BSHDRF32 payload",
+                "field_type": "string",
+                "name": "sha256"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Rendered image width",
+                "field_type": "f64",
+                "name": "width"
+              },
+              {
+                "description": "Rendered image height",
+                "field_type": "f64",
+                "name": "height"
+              },
+              {
+                "description": "Total rays traced",
+                "field_type": "f64",
+                "name": "total_rays"
+              },
+              {
+                "description": "BVH/TLAS build time (ms)",
+                "field_type": "f64",
+                "name": "build_ms"
+              },
+              {
+                "description": "Trace wall-clock time (ms)",
+                "field_type": "f64",
+                "name": "wall_ms"
+              },
+              {
+                "description": "Scene triangle count",
+                "field_type": "f64",
+                "name": "triangle_count"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 512.0,
+              "clamp_min": 4.0,
+              "default": 24,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Image width in pixels (clamped 4..=512)",
+                "max_value": 512.0,
+                "min_value": 4.0,
+                "name": "width",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 512.0,
+              "clamp_min": 4.0,
+              "default": 24,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Image height in pixels (clamped 4..=512)",
+                "max_value": 512.0,
+                "min_value": 4.0,
+                "name": "height",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "clamp_finite",
+              "clamp_max": 64.0,
+              "clamp_min": 1.0,
+              "default": 2,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Path-tracer samples per pixel (clamped 1..=64)",
+                "max_value": 64.0,
+                "min_value": 1.0,
+                "name": "samples_per_pixel",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 42,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Deterministic u32 RNG seed",
+                "max_value": 4294967295.0,
+                "min_value": 0.0,
+                "name": "seed",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "renders/stage6_cpu_rt.hdr",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Destination AssetDb URI for rendered HDR frame",
+                "max_value": null,
+                "min_value": null,
+                "name": "output_uri",
+                "param_type": "string",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [
+              "gui_window_spawn"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 16,
+            "max_memory_mb": 2048,
+            "max_resolution": [
+              8192,
+              8192
+            ],
+            "max_samples_per_pixel": 4096,
+            "max_timeout_ms": 120000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "headless_only"
+          ]
+        }
+      }
+    },
+    "scenes.configure": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "core/live-link",
+            "id": "live_document",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword LiveDocument",
+            "summary": "Canonical SpatialFrame scene entity & AssetDb metadata store"
+          }
+        ],
+        "domain": "scenes",
+        "id": "scenes.configure",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Unique scene entity identifier",
+            "max_value": null,
+            "min_value": null,
+            "name": "entity_id",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "World-space XYZ translation in meters",
+            "max_value": null,
+            "min_value": null,
+            "name": "position",
+            "param_type": "vec3",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Positive finite XYZ scale",
+            "max_value": 10000.0,
+            "min_value": 0.001,
+            "name": "scale",
+            "param_type": "vec3",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Euler XYZ rotation in degrees",
+            "max_value": null,
+            "min_value": null,
+            "name": "rotation_deg",
+            "param_type": "vec3",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "headless",
+            "deterministic"
+          ],
+          "denied_operations": [
+            "delete_workspace",
+            "modify_host_fs"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "scene_mutate"
+        },
+        "resource_budget": {
+          "max_batch_items": 256,
+          "max_memory_mb": 512,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 5000
+        },
+        "summary": "Configure scene entities, transforms, roles, and visibility headlessly.",
+        "supported_features": [
+          "entity_upsert",
+          "transform_edit",
+          "hierarchy_query",
+          "deterministic_replay"
+        ],
+        "supported_formats": [
+          "bsscene",
+          "usda",
+          "usdc",
+          "glb",
+          "gltf"
+        ]
+      },
+      "dispatch_mode": "layer0_or_typed_agent_operation",
+      "provider_contracts": {}
+    },
+    "simulation.fem": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/sim/fem::solver::DirectFactor",
+            "id": "fem_direct_factor",
+            "is_default": true,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "fem::DirectFactor (faer)",
+            "summary": "Reusable sparse LL^T Cholesky factorization for linear elasticity & thermal FEM"
+          },
+          {
+            "crate_path": "domains/sim/fem::nonlinear",
+            "id": "fem_nonlinear_nedo",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "evaluated",
+            "provider": "fem::nonlinear (NeDO)",
+            "summary": "Opt-in matrix-free finite-strain hyperelastic 3D tet FEM solver powered by numerics::nedo"
+          }
+        ],
+        "domain": "simulation",
+        "id": "simulation.fem",
+        "parameters": [
+          {
+            "allowed_values": [
+              "linear",
+              "stable_neohookean",
+              "st_venant_kirchhoff"
+            ],
+            "description": "Constitutive model",
+            "max_value": null,
+            "min_value": null,
+            "name": "model",
+            "param_type": "string",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 32,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            0,
+            0
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 60000
+        },
+        "summary": "Solve 3D linear statics via DirectFactor sparse Cholesky or finite-strain nonlinear hyperelasticity via NeDO.",
+        "supported_features": [
+          "linear_elasticity_direct_factor",
+          "reusable_cholesky_factor",
+          "nonlinear_stable_neohookean",
+          "nonlinear_stv_kirchhoff"
+        ],
+        "supported_formats": [
+          "tetmesh",
+          "fem_json"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "fem_direct_factor": {
+          "actions": [
+            "solve_linear_and_reuse"
+          ],
+          "backend": {
+            "crate_path": "domains/sim/fem::solver::DirectFactor",
+            "id": "fem_direct_factor",
+            "is_default": true,
+            "license": "MIT",
+            "maturity": "integrated",
+            "provider": "fem::DirectFactor (faer)",
+            "summary": "Reusable sparse LL^T Cholesky factorization for linear elasticity & thermal FEM"
+          },
+          "backend_id": "fem_direct_factor",
+          "capability_id": "simulation.fem",
+          "domain": "simulation",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "fem::solver::DirectFactor",
+                "field_type": "string",
+                "name": "factorizer"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Total 3D tet mesh DOFs",
+                "field_type": "f64",
+                "name": "dof_count"
+              },
+              {
+                "description": "Max 3D displacement (m)",
+                "field_type": "f64",
+                "name": "tet_max_disp_m"
+              },
+              {
+                "description": "Ratio of 2x RHS reuse solve over 1x RHS solve",
+                "field_type": "f64",
+                "name": "multi_loadcase_ratio"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 32,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 60000
+          },
+          "security_policies": [
+            "reject_unknown_keys"
+          ]
+        },
+        "fem_nonlinear_nedo": {
+          "actions": [
+            "solve_hyperelastic"
+          ],
+          "backend": {
+            "crate_path": "domains/sim/fem::nonlinear",
+            "id": "fem_nonlinear_nedo",
+            "is_default": false,
+            "license": "Apache-2.0",
+            "maturity": "evaluated",
+            "provider": "fem::nonlinear (NeDO)",
+            "summary": "Opt-in matrix-free finite-strain hyperelastic 3D tet FEM solver powered by numerics::nedo"
+          },
+          "backend_id": "fem_nonlinear_nedo",
+          "capability_id": "simulation.fem",
+          "domain": "simulation",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "HyperelasticModel variant",
+                "field_type": "string",
+                "name": "model"
+              },
+              {
+                "description": "fem::nonlinear::solve_tet3d_nonlinear_nedo",
+                "field_type": "string",
+                "name": "solver"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Minimum deformed tet Jacobian",
+                "field_type": "f64",
+                "name": "min_tet_jacobian"
+              },
+              {
+                "description": "Maximum displacement magnitude (m)",
+                "field_type": "f64",
+                "name": "max_disp_m"
+              },
+              {
+                "description": "Initial strain energy",
+                "field_type": "f64",
+                "name": "initial_energy"
+              },
+              {
+                "description": "Final strain energy",
+                "field_type": "f64",
+                "name": "final_energy"
+              },
+              {
+                "description": "Initial residual gradient RMS",
+                "field_type": "f64",
+                "name": "initial_grad_rms"
+              },
+              {
+                "description": "Final residual gradient RMS",
+                "field_type": "f64",
+                "name": "final_grad_rms"
+              },
+              {
+                "description": "Solver iterations executed",
+                "field_type": "f64",
+                "name": "iterations"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "stable_neohookean",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [
+                  "stable_neohookean",
+                  "st_venant_kirchhoff"
+                ],
+                "description": "Hyperelastic constitutive model",
+                "max_value": null,
+                "min_value": null,
+                "name": "model",
+                "param_type": "string",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 32,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 60000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "opt_in_narrow_domain_pilot"
+          ]
+        }
+      }
+    },
+    "visual_eval.compare": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "platform/mediaio::visual_eval",
+            "id": "mediaio_visual_eval",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "MediaIO VisualEval",
+            "summary": "RMSE/PSNR/SSIM/CIEDE2000/gradient/IoU quantitative image comparison"
+          }
+        ],
+        "domain": "visual_evaluation",
+        "id": "visual_eval.compare",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Ground-truth reference asset URI",
+            "max_value": null,
+            "min_value": null,
+            "name": "reference_uri",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Candidate asset URIs to compare",
+            "max_value": null,
+            "min_value": null,
+            "name": "candidate_uris",
+            "param_type": "string[]",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Locked seed enforcing controlled comparison",
+            "max_value": null,
+            "min_value": 0.0,
+            "name": "locked_seed",
+            "param_type": "integer",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "read_only",
+            "deterministic"
+          ],
+          "denied_operations": [],
+          "requires_explicit_approval": false,
+          "scope": "read_only"
+        },
+        "resource_budget": {
+          "max_batch_items": 32,
+          "max_memory_mb": 512,
+          "max_resolution": [
+            32768,
+            18432
+          ],
+          "max_samples_per_pixel": 0,
+          "max_timeout_ms": 60000
+        },
+        "summary": "Run controlled image/render comparisons with locked seed, ROI crop, and structured perceptual metrics.",
+        "supported_features": [
+          "rmse",
+          "psnr_db",
+          "ssim",
+          "ciede2000",
+          "edge_similarity",
+          "silhouette_iou",
+          "comparison_sheet"
+        ],
+        "supported_formats": [
+          "png",
+          "exr",
+          "json"
+        ]
+      },
+      "dispatch_mode": "layer0_or_typed_agent_operation",
+      "provider_contracts": {}
+    }
+  },
+  "capability_count": 15,
+  "error_codes": {
+    "budget_exceeded": {
+      "description": "Request exceeds command, entity, resolution, SPP, or scale budget.",
+      "retryable": false,
+      "variant": "AgentError::BudgetExceeded"
+    },
+    "policy_denied": {
+      "description": "Operation or fidelity mode blocked by CapabilityPolicy or PolicyBudget.",
+      "retryable": false,
+      "variant": "AgentError::PolicyDenied"
+    },
+    "serialization_error": {
+      "description": "Malformed JSON payload or schema field type mismatch during wire decode.",
+      "retryable": false,
+      "variant": "AgentError::SerializationError"
+    },
+    "unknown_entity": {
+      "description": "Referenced entity ID or AssetDb URI does not exist in session state.",
+      "retryable": false,
+      "variant": "AgentError::UnknownEntity"
+    },
+    "unsupported_capability": {
+      "description": "Unknown capability_id, unknown backend_id, or Layer-3 provider unavailable in Layer-0.",
+      "retryable": false,
+      "variant": "AgentError::UnsupportedCapability"
+    },
+    "unsupported_schema_version": {
+      "description": "Request or registry schema_version differs from v1.",
+      "retryable": false,
+      "variant": "AgentError::UnsupportedSchemaVersion"
+    },
+    "validation_failed": {
+      "description": "Unknown parameter key, mistyped value, non-finite float, out-of-bounds parameter, or runtime domain failure.",
+      "retryable": false,
+      "variant": "AgentError::ValidationFailed"
+    }
+  },
+  "provider_count": 20,
+  "registry_id": "broadsword.agent_api.v1",
+  "schema_version": "v1",
+  "selection_policy": {
+    "default_selection_policy": "highest_maturity_then_lexicographical_backend_id (ProductionQualified > Integrated > Evaluated)",
+    "honest_maturity_invariant": "zero_production_qualified_until_stage7_qualification",
+    "requested_backend_policy": "exact_match_or_unsupported_capability_error",
+    "structure": "BTreeMap<capability_id, BTreeMap<backend_id, CapabilityProvider>>"
+  },
+  "spec_version": "broadsword-capability-contract-v1",
+  "wasm_ceilings": {
+    "max_wasm_fuel_ceiling": 1000000,
+    "max_wasm_memory_bytes": 16777216,
+    "max_wasm_payload_bytes": 262144
+  }
+}
