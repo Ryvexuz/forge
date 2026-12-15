@@ -13,19 +13,23 @@ use mediaio::{
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const SOURCE: &str = "textures://hero/painted_albedo.png";
 
 pub fn scratch() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = foundation::native::resolve_scratch_dir(None);
     fs::create_dir_all(&root).unwrap();
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = root.join(format!("studio-material-{}-{nonce}", std::process::id()));
+    let pid = std::process::id();
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = root.join(format!("studio-material-{pid}-{nonce}-{seq}"));
     fs::create_dir(&dir).unwrap();
     dir
 }

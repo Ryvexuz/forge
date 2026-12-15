@@ -10,6 +10,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -30,13 +31,15 @@ fn main() {
 "#;
 
 fn fixture() -> (PathBuf, PathBuf, PathBuf) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = foundation::native::resolve_scratch_dir(None).join(format!(
-        "studio debug {} {}",
+        "studio debug {} {} {}",
         std::process::id(),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&root).unwrap();
     let dir = root.join("core/fixture");
