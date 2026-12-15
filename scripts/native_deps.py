@@ -1227,6 +1227,7 @@ def _stage_extracted_tree(
     *,
     skip_names: tuple[str, ...] = (),
     copy_files: bool = False,
+    allow_symlinks: bool = True,
     fmt_label: str = "archive",
     source_name: str = "",
 ) -> None:
@@ -1247,6 +1248,8 @@ def _stage_extracted_tree(
             if dpath.is_junction():
                 raise NativeDepsError(f"extracted junction {rel_raw!r} is forbidden")
             if dpath.is_symlink():
+                if not allow_symlinks:
+                    raise NativeDepsError(f"{fmt_label} archive symlink {rel_raw!r} is forbidden")
                 link_target = os.readlink(dpath)
                 rel = _strip_archive_member(rel_raw, strip_prefix, allow_skip_prefix=bool(include_paths))
                 _validate_in_tree_symlink("extracted symlink", rel or rel_raw, link_target)
@@ -1270,6 +1273,8 @@ def _stage_extracted_tree(
             if src.is_junction():
                 raise NativeDepsError(f"extracted junction {rel_raw!r} is forbidden")
             if src.is_symlink():
+                if not allow_symlinks:
+                    raise NativeDepsError(f"{fmt_label} archive symlink {rel_raw!r} is forbidden")
                 link_target = os.readlink(src)
                 rel = _strip_archive_member(rel_raw, strip_prefix, allow_skip_prefix=bool(include_paths))
                 _validate_in_tree_symlink("extracted symlink", rel or rel_raw, link_target)
@@ -1450,6 +1455,26 @@ def _parse_7z_slt_entries(stdout: str) -> list[dict[str, str]]:
     return entries
 
 
+def _is_7z_slt_symlink(item: dict[str, str]) -> bool:
+    """Detect symlink members in `7z l -slt` output via `Symbolic Link`, `Attributes`, or `Mode`."""
+    if item.get("Symbolic Link", ""):
+        return True
+    for field in ("Attributes", "Mode"):
+        raw = item.get(field, "").strip()
+        if not raw:
+            continue
+        for tok in raw.split():
+            # Unix mode string like `lrwxrwxrwx` or `l---------`
+            if len(tok) == 10 and tok[0] == "l" and all(c in "rwxstST-" for c in tok[1:]):
+                return True
+            # 7-Zip attribute flags containing `L` (symlink / reparse point), e.g. `L_`, `DL_`, `....L`
+            if tok.endswith("_") and "L" in tok[:-1]:
+                return True
+            if len(tok) <= 6 and all(c in "DRHSACILN." for c in tok) and "L" in tok:
+                return True
+    return False
+
+
 def _extract_7z(
     archive: Path,
     dest_dir: Path,
@@ -1475,10 +1500,9 @@ def _extract_7z(
             raw_path = item.get("Path", "")
             if not raw_path:
                 continue
-            rel = _strip_archive_member(raw_path, strip_prefix, allow_skip_prefix=bool(include_paths))
-            link_target = item.get("Symbolic Link", "")
-            if link_target:
-                _validate_in_tree_symlink("7z archive symlink", rel or raw_path, link_target)
+            _strip_archive_member(raw_path, strip_prefix, allow_skip_prefix=bool(include_paths))
+            if _is_7z_slt_symlink(item):
+                raise NativeDepsError(f"7z archive symlink {raw_path!r} is forbidden")
         with tempfile.TemporaryDirectory(prefix=".7z-ext-", dir=str(dest_dir.parent)) as tmp_str:
             tmp_ext = Path(tmp_str)
             res = subprocess.run(
@@ -1498,6 +1522,7 @@ def _extract_7z(
                 strip_prefix,
                 include_paths,
                 exclude_paths,
+                allow_symlinks=False,
                 fmt_label="7z",
                 source_name=archive.name,
             )
@@ -1510,6 +1535,11 @@ def _extract_7z(
             with py7zr.SevenZipFile(archive, mode="r") as szf:
                 for finfo in szf.list():
                     _strip_archive_member(finfo.filename, strip_prefix, allow_skip_prefix=bool(include_paths))
+                    st_mode = getattr(finfo, "st_mode", None)
+                    if getattr(finfo, "is_symlink", False) or (
+                        isinstance(st_mode, int) and stat.S_IFMT(st_mode) == stat.S_IFLNK
+                    ):
+                        raise NativeDepsError(f"7z archive symlink {finfo.filename!r} is forbidden")
                 with tempfile.TemporaryDirectory(prefix=".7z-ext-", dir=str(dest_dir.parent)) as tmp_str:
                     tmp_ext = Path(tmp_str)
                     szf.extractall(path=tmp_ext)
@@ -1519,6 +1549,7 @@ def _extract_7z(
                         strip_prefix,
                         include_paths,
                         exclude_paths,
+                        allow_symlinks=False,
                         fmt_label="7z",
                         source_name=archive.name,
                     )
@@ -1738,8 +1769,22 @@ def _download_and_verify(url: str, expected_sha256: str, scratch_dir: Path) -> P
         raise
 
 
-def _verify_source_build_receipt(install_dir: Path, pkg: PackageSpec) -> dict[str, object]:
-    """Validate `build-receipt.json` inside a local source-build install prefix."""
+def _parse_receipt_mode(pkg_id: str, rel: str, raw_mode: object) -> str:
+    """Parse a build-receipt mode value (`"0755"`, `"755"`, or int) masked to `& 0o777`."""
+    if isinstance(raw_mode, str) and re.fullmatch(r"^[0-7]{3,4}$", raw_mode):
+        mode_val = int(raw_mode, 8) & 0o777
+        return f"{mode_val:04o}"
+    if isinstance(raw_mode, int) and not isinstance(raw_mode, bool) and 0 <= raw_mode <= 0o7777:
+        return f"{raw_mode & 0o777:04o}"
+    raise NativeDepsError(
+        f"package {pkg_id!r}: {BUILD_RECEIPT_NAME} entry {rel!r} has invalid mode {raw_mode!r}"
+    )
+
+
+def _verify_source_build_receipt(
+    install_dir: Path, pkg: PackageSpec
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Validate `build-receipt.json` inside a local source-build install prefix and return expected files/modes/symlinks."""
     receipt_path = install_dir / BUILD_RECEIPT_NAME
     if receipt_path.is_symlink() or not receipt_path.is_file():
         raise NativeDepsError(
@@ -1792,10 +1837,67 @@ def _verify_source_build_receipt(install_dir: Path, pkg: PackageSpec) -> dict[st
                 f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} source/SHA-256 mismatch for {exp_url} "
                 f"(expected {exp_sha})"
             )
-    return raw
+
+    raw_files = raw.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        raise NativeDepsError(
+            f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} must contain a non-empty `files` list"
+        )
+    if "file_count" in raw:
+        fcount = raw["file_count"]
+        if not isinstance(fcount, int) or isinstance(fcount, bool) or fcount != len(raw_files):
+            raise NativeDepsError(
+                f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} file_count ({fcount!r}) does not match files length ({len(raw_files)})"
+            )
+
+    expected_hashes: dict[str, str] = {}
+    expected_modes: dict[str, str] = {}
+    expected_symlinks: dict[str, str] = {}
+    for entry in raw_files:
+        if not isinstance(entry, dict):
+            raise NativeDepsError(
+                f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} `files` entries must be JSON objects"
+            )
+        rel = validate_relative_path(f"{BUILD_RECEIPT_NAME} file entry", entry.get("path"))
+        if rel in (BUILD_RECEIPT_NAME, RECEIPT_NAME):
+            raise NativeDepsError(
+                f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} must not list receipt file {rel!r}"
+            )
+        if rel in expected_hashes or rel in expected_symlinks:
+            raise NativeDepsError(
+                f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} contains duplicate path {rel!r}"
+            )
+        kind = entry.get("kind")
+        if kind == "file":
+            sha = entry.get("sha256")
+            if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha):
+                raise NativeDepsError(
+                    f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} file {rel!r} has invalid sha256 {sha!r}"
+                )
+            expected_hashes[rel] = sha.lower()
+            expected_modes[rel] = _parse_receipt_mode(pkg.id, rel, entry.get("mode"))
+        elif kind == "symlink":
+            target = entry.get("target")
+            if not isinstance(target, str):
+                raise NativeDepsError(
+                    f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} symlink {rel!r} missing string `target`"
+                )
+            _validate_in_tree_symlink(f"{BUILD_RECEIPT_NAME} symlink", rel, target)
+            expected_symlinks[rel] = target
+        else:
+            raise NativeDepsError(
+                f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} entry {rel!r} has invalid kind {kind!r}"
+            )
+    if not expected_hashes:
+        raise NativeDepsError(
+            f"package {pkg.id!r}: {BUILD_RECEIPT_NAME} `files` list must include at least one regular file"
+        )
+    return expected_hashes, expected_modes, expected_symlinks
 
 
-def _stage_from_source_build(pkg: PackageSpec, staging_dir: Path) -> None:
+def _stage_from_source_build(
+    pkg: PackageSpec, staging_dir: Path
+) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     """Verify and stage a locally built SDK from `${BROADSWORD_SDK_PREFIX}/<install_prefix>`."""
     prefix_root = sdk_prefix_root().resolve()
     raw_install = prefix_root / pkg.install_prefix
@@ -1809,7 +1911,15 @@ def _stage_from_source_build(pkg: PackageSpec, staging_dir: Path) -> None:
             f"package {pkg.id!r}: source-build install prefix not found at {install_dir}; "
             f"run `{pkg.build_script}` first"
         )
-    _verify_source_build_receipt(install_dir, pkg)
+    expected_hashes, expected_modes, expected_symlinks = _verify_source_build_receipt(install_dir, pkg)
+    # Verify the entire install prefix matches `build-receipt.json` files[] before copying.
+    _scan_tree_integrity(
+        install_dir,
+        expected_hashes,
+        expected_modes,
+        expected_symlinks,
+        receipt_name=BUILD_RECEIPT_NAME,
+    )
     _stage_extracted_tree(
         install_dir,
         staging_dir,
@@ -1821,6 +1931,22 @@ def _stage_from_source_build(pkg: PackageSpec, staging_dir: Path) -> None:
         fmt_label="source-build",
         source_name=pkg.install_prefix,
     )
+    staged_hashes = {
+        rel: sha
+        for rel, sha in expected_hashes.items()
+        if _should_extract(rel, pkg.include_paths, pkg.exclude_paths)
+    }
+    staged_modes = {
+        rel: mode
+        for rel, mode in expected_modes.items()
+        if _should_extract(rel, pkg.include_paths, pkg.exclude_paths)
+    }
+    staged_symlinks = {
+        rel: tgt
+        for rel, tgt in expected_symlinks.items()
+        if _should_extract(rel, pkg.include_paths, pkg.exclude_paths)
+    }
+    return staged_hashes, staged_modes, staged_symlinks
 
 
 _GPL_FORBIDDEN_SENTINELS = (
@@ -1963,6 +2089,11 @@ def _receipt_spec(
     files = receipt.pop("files_sha256", None)
     modes = receipt.pop("files_mode", None)
     symlinks = receipt.pop("symlinks", None)
+    if "platform" not in receipt:
+        pre_platform_meta = {k: v for k, v in metadata.items() if k not in ("platform", "kind")}
+        if receipt == pre_platform_meta and isinstance(files, dict) and files:
+            raise NativeDepsError("unverified (receipt predates platform/files_mode; re-fetch)")
+        raise NativeDepsError("stale")
     if receipt.get("platform") != pkg.platform:
         raise NativeDepsError(
             f"wrong platform (receipt={receipt.get('platform')!r}, expected={pkg.platform!r})"
@@ -2293,15 +2424,17 @@ def _run_pkg_health_checks(staging_dir: Path, pkg: PackageSpec) -> None:
             existing = env.get(lib_env_key, "")
             prefix = os.pathsep.join(lib_dirs)
             env[lib_env_key] = f"{prefix}{os.pathsep}{existing}" if existing else prefix
+    staging_resolved = staging_dir.resolve()
     for cmd_tuple in pkg.health_checks:
-        exe = (staging_dir / cmd_tuple[0]).resolve()
-        if not exe.is_relative_to(staging_dir.resolve()) or not exe.is_file():
+        cmd_path = staging_resolved / cmd_tuple[0]
+        exe_resolved = cmd_path.resolve()
+        if not exe_resolved.is_relative_to(staging_resolved) or not exe_resolved.is_file():
             raise NativeDepsError(
                 f"package {pkg.id!r}: health check executable missing in staged tree: {cmd_tuple[0]}"
             )
         res = subprocess.run(
-            [str(exe), *cmd_tuple[1:]],
-            cwd=str(staging_dir),
+            [str(cmd_path), *cmd_tuple[1:]],
+            cwd=str(staging_resolved),
             env=env,
             capture_output=True,
             text=True,
@@ -2390,8 +2523,11 @@ def fetch_package(
         tempfile.mkdtemp(prefix=f".staging-{pkg.id}-", dir=str(staging_parent))
     )
     try:
+        expected_files: dict[str, str] | None = None
+        expected_modes: dict[str, str] | None = None
+        expected_symlinks: dict[str, str] | None = None
         if pkg.kind == "source-build":
-            _stage_from_source_build(pkg, staging_dir)
+            expected_files, expected_modes, expected_symlinks = _stage_from_source_build(pkg, staging_dir)
         elif pkg.components:
             for comp in pkg.components:
                 archive_path = _download_and_verify(comp.url, comp.sha256, scratch_dir)
@@ -2423,7 +2559,15 @@ def fetch_package(
             finally:
                 archive_path.unlink(missing_ok=True)
 
-        _atomic_swap_with_rollback(staging_dir, target_dir, pkg, health_check=health_check)
+        _atomic_swap_with_rollback(
+            staging_dir,
+            target_dir,
+            pkg,
+            health_check=health_check,
+            expected_files=expected_files,
+            expected_modes=expected_modes,
+            expected_symlinks=expected_symlinks,
+        )
         if pkg.kind == "source-build":
             return f"{pkg.id}: staged ({pkg.version}, source-build)"
         if pkg.components:
