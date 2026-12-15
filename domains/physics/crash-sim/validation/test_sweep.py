@@ -485,7 +485,8 @@ class Sandbox(unittest.TestCase):
                                     f"damping_ratio={car[2]} score=0.6832")
         self.assertAlmostEqual(float(car[0]) / 7e-5, 1.0, places=9)  # step 8's point in main's files
         self.assertEqual(car[1], "0.0024")
-        self.assertAlmostEqual(float(car[2]) / 0.015, 1.0, places=5)
+        # CAR.md, Barrier contact, supersedes step 8's original 0.015 damping.
+        self.assertAlmostEqual(float(car[2]) / 0.018, 1.0, places=5)
         self.assertEqual(sweep.verify(self.repo, self.log), "calibration: ok")
         with self.assertRaises(sweep.SweepError):  # nothing to apply
             sweep.do_apply(self.repo, self.log)
