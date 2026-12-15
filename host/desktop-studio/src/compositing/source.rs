@@ -244,7 +244,9 @@ pub(super) fn linear_video(frame: &VideoFrame) -> Result<ImageRgba, String> {
 fn linear(w: usize, h: usize, rgba: &[u8]) -> Result<ImageRgba, String> {
     let channel = |v: u8| srgb_to_linear_f32(v as f32 / 255.);
     let pixels = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             [
                 channel(p[0]),

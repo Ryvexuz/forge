@@ -19,8 +19,10 @@ fn changed(a: &[u8], b: &[u8], [x0, y0, x1, y1]: [usize; 4]) -> usize {
         .map(|y| {
             let row = (y * W + x0) * 4..(y * W + x1) * 4;
             a[row.clone()]
-                .chunks_exact(4)
-                .zip(b[row].chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b[row].as_chunks::<4>().0)
                 .filter(|(left, right)| left != right)
                 .count()
         })

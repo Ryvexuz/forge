@@ -178,8 +178,10 @@ fn rewire_paint_reopen_edit_and_undo_reach_both_views_and_glb() {
     let painted = submitted(&mut a, &d, "painted");
     let covered: Vec<_> = painted
         .source
-        .chunks_exact(4)
-        .zip(wired.source.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(wired.source.as_chunks::<4>().0)
         .enumerate()
         .filter_map(|(i, (a, b))| (a != b).then_some(i))
         .collect();

@@ -136,8 +136,7 @@ fn invalid_edits_and_mode_switches_leave_draft_intact() {
     ] {
         let e = app
             .run_script_text(bad)
-            .err()
-            .expect("unexpected command acceptance");
+            .expect_err("unexpected command acceptance");
         println!("{bad} -> {e}");
         assert!(e.contains("script line 1"));
     }

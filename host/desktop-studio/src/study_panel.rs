@@ -472,7 +472,7 @@ impl StudyPanel {
         };
         let stride = fb.width();
         let dst = fb.pixels_mut();
-        for (row, src) in self.pixels.chunks_exact(W * 4).enumerate() {
+        for (row, src) in self.pixels.as_chunks::<{ W * 4 }>().0.iter().enumerate() {
             let offset = (top as usize + row) * stride + left as usize;
             for (out, pixel) in dst[offset..offset + W]
                 .iter_mut()

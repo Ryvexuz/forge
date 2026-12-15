@@ -96,7 +96,7 @@ impl Playback {
         if let Some(music) = &self.music
             && !music.is_empty()
         {
-            for pair in block.chunks_exact_mut(2) {
+            for pair in block.as_chunks_mut::<2>().0 {
                 let frame = music[self.cursor];
                 pair[0] = pair[0].saturating_add(frame[0]);
                 pair[1] = pair[1].saturating_add(frame[1]);

@@ -44,8 +44,10 @@ pub fn compare(expected: &[u8], actual: &[u8]) -> Result<(), String> {
         ));
     }
     let changed = expected
-        .chunks_exact(4)
-        .zip(actual.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(actual.as_chunks::<4>().0)
         .filter(|(a, b)| a != b)
         .count();
     if changed != 0 {

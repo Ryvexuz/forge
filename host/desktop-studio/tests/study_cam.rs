@@ -121,8 +121,7 @@ fn wrong_units_bounds_stale_and_substituted_jobs_are_refused() {
     ] {
         let err = app
             .run_script_text(setup)
-            .err()
-            .expect("accepted invalid setup");
+            .expect_err("accepted invalid setup");
         println!("rejected {setup} -> {err}");
         assert!(
             app.run_script_text(&format!("study_cam_export {}", dir.display()))
@@ -159,8 +158,7 @@ fn wrong_units_bounds_stale_and_substituted_jobs_are_refused() {
         fs::write(&path, &altered).unwrap();
         let reason = app
             .run_script_text(&verify)
-            .err()
-            .expect("accepted corrupted artifact");
+            .expect_err("accepted corrupted artifact");
         assert!(reason.contains(file));
         println!("rejected {file} -> {reason}");
         fs::write(path, original).unwrap();
@@ -173,14 +171,12 @@ fn wrong_units_bounds_stale_and_substituted_jobs_are_refused() {
     fs::write(dir.join("older.svg"), "unrelated").unwrap();
     let error = app
         .run_script_text(&verify)
-        .err()
-        .expect("accepted unrelated file");
+        .expect_err("accepted unrelated file");
     assert!(error.contains("older.svg"), "{error}");
     app.run_script_text("study_edit 1000.0001 80 120 0.75 cantilever aluminum")
         .unwrap();
     let err = app
         .run_script_text("study_cam")
-        .err()
-        .expect("accepted off-grid geometry");
+        .expect_err("accepted off-grid geometry");
     assert!(err.contains("0.001 mm"), "{err}");
 }

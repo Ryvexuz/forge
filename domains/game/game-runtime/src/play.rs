@@ -1349,8 +1349,7 @@ impl PlayableGame {
                 draw_world_triangle(
                     buf,
                     &mut self.depth_buf,
-                    w,
-                    h,
+                    (w, h),
                     &cam,
                     [proj_verts[a], proj_verts[b], proj_verts[d]],
                     [vert_cols[a], vert_cols[b], vert_cols[d]],
@@ -2685,8 +2684,7 @@ fn render_sky(
 fn draw_world_triangle(
     buf: &mut [u8],
     depth: &mut [f32],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
     cam: &CamBasis,
     verts: [[f32; 3]; 3],
     cols: [[f32; 3]; 3],
@@ -2953,7 +2951,13 @@ fn draw_box_faces(
         };
         for tri in [[0, 1, 2], [0, 2, 3]] {
             draw_world_triangle(
-                buf, depth, w, h, cam, tri.map(|i| corners[f[i]]), tri.map(|i| attrs[i]), texture,
+                buf,
+                depth,
+                (w, h),
+                cam,
+                tri.map(|i| corners[f[i]]),
+                tri.map(|i| attrs[i]),
+                texture,
             );
         }
     }
@@ -3006,8 +3010,24 @@ fn draw_octahedron(
             (col_outer[1] * shade_t).clamp(0.0, 1.0),
             (col_outer[2] * shade_t).clamp(0.0, 1.0),
         ];
-        draw_world_triangle(buf, depth, w, h, cam, [top, ring[i], ring[j]], [col_tip, co_t, co_t], None);
-        draw_world_triangle(buf, depth, w, h, cam, [bot, ring[j], ring[i]], [col_tip, co_t, co_t], None);
+        draw_world_triangle(
+            buf,
+            depth,
+            (w, h),
+            cam,
+            [top, ring[i], ring[j]],
+            [col_tip, co_t, co_t],
+            None,
+        );
+        draw_world_triangle(
+            buf,
+            depth,
+            (w, h),
+            cam,
+            [bot, ring[j], ring[i]],
+            [col_tip, co_t, co_t],
+            None,
+        );
     }
 }
 
@@ -3030,7 +3050,15 @@ fn draw_shadow_disc(
             center[1],
             center[2] + ang.sin() * radius,
         ];
-        draw_world_triangle(buf, depth, w, h, cam, [center, prev, next], [dark, dark, dark], None);
+        draw_world_triangle(
+            buf,
+            depth,
+            (w, h),
+            cam,
+            [center, prev, next],
+            [dark, dark, dark],
+            None,
+        );
         prev = next;
     }
 }

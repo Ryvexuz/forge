@@ -156,16 +156,15 @@ impl PlayableGame {
         }
         // Even an invalid newer source supersedes the previous request.
         *version = record.version;
-        if let Some(latest) = &slot.latest {
-            if !invalidated
-                && record.version == latest.revision.version
-                && Arc::ptr_eq(&record.payload, &latest.rgba)
-                && record.metadata == latest.revision.metadata
-                && record.kind == latest.revision.kind
-                && db.dependencies(record.id).is_empty()
-            {
-                return Ok(latest.clone());
-            }
+        if let Some(latest) = &slot.latest
+            && !invalidated
+            && record.version == latest.revision.version
+            && Arc::ptr_eq(&record.payload, &latest.rgba)
+            && record.metadata == latest.revision.metadata
+            && record.kind == latest.revision.kind
+            && db.dependencies(record.id).is_empty()
+        {
+            return Ok(latest.clone());
         }
         let revision = db.source_revision(record.id).map_err(|e| e.to_string())?;
         if let Some(latest) = &slot.latest {

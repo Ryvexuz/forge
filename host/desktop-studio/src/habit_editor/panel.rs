@@ -186,7 +186,7 @@ impl Editor {
             );
             let stride = fb.width();
             let pixels = fb.pixels_mut();
-            for (y, row) in self.pixels.chunks_exact(640 * 4).enumerate() {
+            for (y, row) in self.pixels.as_chunks::<{ 640 * 4 }>().0.iter().enumerate() {
                 let start = (y + 180) * stride + 340;
                 for (dst, p) in pixels[start..start + 640]
                     .iter_mut()

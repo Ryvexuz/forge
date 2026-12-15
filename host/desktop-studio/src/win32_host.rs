@@ -276,7 +276,7 @@ impl Win32Window {
     }
 
     pub fn drain_input_log(&mut self) -> Vec<InputEvent> {
-        self.input_events.drain(..).collect()
+        std::mem::take(&mut self.input_events)
     }
 
     pub fn set_text_capture(&self, enabled: bool) {

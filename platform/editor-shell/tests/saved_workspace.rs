@@ -137,8 +137,10 @@ fn restored_workspace_replays_geometry_state_and_rendering_in_all_modes() {
         let b = render(&mut restored, &mut other);
         let mismatches = a
             .pixels
-            .chunks_exact(4)
-            .zip(b.pixels.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.pixels.as_chunks::<4>().0)
             .filter(|(a, b)| a != b)
             .count();
         println!(

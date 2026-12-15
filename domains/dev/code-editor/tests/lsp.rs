@@ -1,11 +1,14 @@
 use code_editor::{
-    buffer_pos_to_lsp, encode_lsp_message, lsp_pos_to_buffer, ChildSupervisor, EditorConfig,
-    EditorError, JsonValue, LspEvent, LspPosition, LspSession, LspWireDecoder, PositionEncoding,
-    TextBuffer,
+    EditorConfig, EditorError, JsonValue, LspEvent, LspPosition, LspSession, LspWireDecoder,
+    PositionEncoding, TextBuffer, buffer_pos_to_lsp, encode_lsp_message, lsp_pos_to_buffer,
 };
 use std::collections::BTreeMap;
-use std::process::Command;
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+use {
+    code_editor::ChildSupervisor,
+    std::process::Command,
+    std::time::{Duration, Instant},
+};
 
 fn make_response(id: i64, result: JsonValue) -> JsonValue {
     let mut m = BTreeMap::new();

@@ -119,11 +119,26 @@ fn process_memory_mb() -> MemCountersMb {
         let mut commit = 0.0;
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
-                ws = rest.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0;
+                ws = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1024.0;
             } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-                peak = rest.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0;
+                peak = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1024.0;
             } else if let Some(rest) = line.strip_prefix("VmData:") {
-                commit = rest.trim().split_whitespace().next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0;
+                commit = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1024.0;
             }
         }
         return MemCountersMb {

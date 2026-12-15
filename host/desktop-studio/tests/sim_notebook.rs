@@ -85,7 +85,7 @@ fn spectrum(app: &mut App, dir: &Path, name: &str, wide: bool) {
         assert!((9..=11).contains(&peak(47)));
         assert!(range.contains(&peak(173)), "{name} {cell} {}", peak(173));
         let plot = doc.plot(cell).unwrap();
-        for (j, p) in plot.rgba.chunks_exact(4).enumerate() {
+        for (j, p) in plot.rgba.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(
                 pixels[(top + j / 400) * 1280 + 824 + j % 400],
                 rgb(p[0], p[1], p[2])

@@ -4,13 +4,9 @@
 //! this loader intentionally mirrors `foundation::dynlib::DynLib`'s fail-closed `LoadLibraryExW`
 //! contract without adding external crate dependencies.
 
-use crate::plugin_abi::{
-    AbiError, AbiVersion, BsBuf, BsHostV1, BsPluginV1, NegotiatedAbi, BS_ABI_MAJOR, BS_ABI_MINOR,
-    BS_ERR_INVALID_ARG, BS_OK,
-};
-use core::ffi::c_void;
+use crate::plugin_abi::{AbiError, NegotiatedAbi};
 use core::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 pub type SafeSendFn = fn(&[u8]) -> i32;
 pub type SafeLogFn = fn(u32, &str);
@@ -57,10 +53,14 @@ impl From<AbiError> for DllError {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use crate::plugin_abi::negotiate;
-    use core::ffi::c_char;
+    use crate::plugin_abi::{
+        AbiVersion, BS_ABI_MAJOR, BS_ABI_MINOR, BS_ERR_INVALID_ARG, BS_OK, BsBuf, BsHostV1,
+        BsPluginV1, negotiate,
+    };
+    use core::ffi::{c_char, c_void};
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, PathBuf};
 
     type Hmodule = isize;
     type EntryFn = unsafe extern "C" fn(*const BsHostV1, *mut BsPluginV1) -> i32;

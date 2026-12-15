@@ -55,8 +55,10 @@ fn changes(a: &[u8], b: &[u8], [x0, y0, x1, y1]: [usize; 4]) -> usize {
         .map(|y| {
             let row = 4 * (W * y + x0)..4 * (W * y + x1);
             a[row.clone()]
-                .chunks_exact(4)
-                .zip(b[row].chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b[row].as_chunks::<4>().0)
                 .filter(|(l, r)| l != r)
                 .count()
         })
@@ -74,14 +76,21 @@ fn compare(a: &[u8], b: &[u8]) -> usize {
 }
 fn dab(u: f32) -> Vec<u8> {
     let mut rgba = RED.repeat(64 * 64);
-    for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+    for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let dx = (i % 64) as f32 - u;
         let dy = (i / 64) as f32 - 31.5;
         if dx * dx + dy * dy <= 16. {
             pixel.copy_from_slice(&BLUE);
         }
     }
-    assert_eq!(rgba.chunks_exact(4).filter(|px| *px == BLUE).count(), 52);
+    assert_eq!(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&px| px == BLUE)
+            .count(),
+        52
+    );
     rgba
 }
 
@@ -140,12 +149,14 @@ fn spatial_paint_reaches_only_runner_and_survives_history_and_reload() {
     let painted = compare(&a, &b);
     // Confirm actual texels, not an average color, tint, or version overlay.
     for (p, q) in a
-        .chunks_exact(4)
-        .zip(b.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
         .filter(|(p, q)| p != q)
     {
         assert!(p[2] > 0 && p[1] == 0 && p[0] == 0 && p[3] == 255);
-        assert_eq!(q, [p[2], 0, 0, 255]);
+        assert_eq!(*q, [p[2], 0, 0, 255]);
     }
     publish(&mut doc, &red);
     let (_, undo) = draw(&mut game, &mut doc, 0, 3);
@@ -161,9 +172,11 @@ fn spatial_paint_reaches_only_runner_and_survives_history_and_reload() {
     let (_, blue) = draw(&mut game, &mut doc, 0, 6);
     assert!(compare(&a, &blue) > painted);
     for ((p, q), r) in a
-        .chunks_exact(4)
-        .zip(b.chunks_exact(4))
-        .zip(blue.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .zip(blue.as_chunks::<4>().0)
     {
         assert!(
             q == p || q == r,

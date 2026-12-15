@@ -190,8 +190,7 @@ fn fresh_process_reopens_routing_and_detects_substituted_layer_or_hole() {
             fs::write(&file, text.replacen(from, to, 1)).unwrap();
             let e = app
                 .run_script_text(&verify)
-                .err()
-                .expect("accepted altered layer");
+                .expect_err("accepted altered layer");
             assert!(e.contains(name), "{e}");
             fs::write(file, text).unwrap();
         }

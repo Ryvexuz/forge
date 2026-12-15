@@ -107,7 +107,7 @@ fn drums(kick: &mut [Pair], snare: &mut [Pair], bar: usize) {
         let at = bar * BAR + step * STEP + if step % 2 == 1 { 480 } else { 0 };
         if step == 0
             || (1..12).contains(&bar)
-                && (step == 10 || step == 7 && bar % 2 == 0 || step == 14 && bar % 4 == 1)
+                && (step == 10 || step == 7 && bar.is_multiple_of(2) || step == 14 && bar % 4 == 1)
         {
             add(
                 kick,

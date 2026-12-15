@@ -54,7 +54,7 @@ fn export(mut project: EngineeringProject, dir: &Path) -> Result<(), String> {
         project.step(&InputState::default())?;
     }
     project.render(&mut frame, 640, 360)?;
-    for p in frame.chunks_exact_mut(4) {
+    for p in frame.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
     write(

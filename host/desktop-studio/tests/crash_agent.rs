@@ -21,7 +21,7 @@ fn key<'a>(v: &'a Value, k: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing key `{k}` in {}", jstr(v)))
 }
 
-fn idx<'a>(v: &'a Value, i: usize) -> &'a Value {
+fn idx(v: &Value, i: usize) -> &Value {
     v.as_array()
         .and_then(|a| a.get(i))
         .unwrap_or_else(|| panic!("missing index {i} in {}", jstr(v)))

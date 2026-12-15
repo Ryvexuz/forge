@@ -148,7 +148,13 @@ impl GamePreview {
         // its native preview resolution without resampling or swapping channels.
         let stride = fb.width();
         let dst = fb.pixels_mut();
-        for (y, row) in self.pixels.chunks_exact(WIDTH * 4).enumerate() {
+        for (y, row) in self
+            .pixels
+            .as_chunks::<{ WIDTH * 4 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let offset = (top as usize + y) * stride + left as usize;
             for (out, pixel) in dst[offset..offset + WIDTH]
                 .iter_mut()

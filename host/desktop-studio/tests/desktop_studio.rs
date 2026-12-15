@@ -2803,8 +2803,8 @@ fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engin
     let data_len = u32::from_le_bytes(wav_bytes[40..44].try_into().unwrap()) as usize;
     assert_eq!(wav_bytes.len(), 44 + data_len);
     let mut peak_i16 = 0i16;
-    for chunk in wav_bytes[44..].chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in wav_bytes[44..].as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(chunk);
         peak_i16 = peak_i16.max(s.saturating_abs());
     }
     assert!(

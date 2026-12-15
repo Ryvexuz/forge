@@ -196,8 +196,10 @@ fn malformed_copy_hidden_draft_and_legacy_exports_are_isolated() {
         .unwrap();
     let differences = |left: &[u8], right: &[u8]| {
         assert_eq!(left.len(), right.len());
-        left.chunks_exact(4)
-            .zip(right.chunks_exact(4))
+        left.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(right.as_chunks::<4>().0)
             .filter(|(a, b)| a != b)
             .count()
     };

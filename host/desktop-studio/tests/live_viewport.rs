@@ -1,11 +1,10 @@
 use desktop_studio::DesktopStudioApp;
 use desktop_studio::live_viewport::{LiveViewportEngine, StudioAssetSync};
-use desktop_studio::viewport::{VIEWPORT_3D_H, VIEWPORT_3D_W, VIEWPORT_HEIGHT, VIEWPORT_RECT, VIEWPORT_WIDTH};
+use desktop_studio::viewport::{VIEWPORT_HEIGHT, VIEWPORT_RECT, VIEWPORT_WIDTH};
 use desktop_studio::win32_host::{HostEvent, Placement, Win32Window};
 use editor_shell::viewport_state::{
     TransformGizmoMode, ViewportAovMode, ViewportQualityMode,
 };
-use gpu::rt_types::RayTracingBackend;
 
 fn extract_3d_vp(app: &DesktopStudioApp) -> Vec<u32> {
     let fb = app.framebuffer();
@@ -300,14 +299,12 @@ fn process_rss_mib() -> (f64, f64) {
     )
 }
 
-#[cfg(not(windows))]
-fn process_rss_mib() -> (f64, f64) {
-    (0.0, 0.0)
-}
-
 #[cfg(windows)]
 #[test]
 fn section17_interactive_viewport_benchmark_1280x720() {
+    use desktop_studio::viewport::{VIEWPORT_3D_H, VIEWPORT_3D_W};
+    use gpu::rt_types::RayTracingBackend;
+
     let mut engine = LiveViewportEngine::new(None).expect("init LiveViewportEngine");
     let mut cam = editor_shell::viewport_state::OrbitCameraState::default();
 

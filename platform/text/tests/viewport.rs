@@ -90,7 +90,9 @@ fn sixty_line_viewport_reaches_the_last_row_only_on_the_taller_surface() {
     assert_eq!(reference.data, full.data[1180 * 1280..]);
     assert_eq!(
         full.data
-            .chunks_exact(1280 * 20)
+            .as_chunks::<{ 1280 * 20 }>()
+            .0
+            .iter()
             .filter(|row| row.iter().any(|p| *p > 0))
             .count(),
         60

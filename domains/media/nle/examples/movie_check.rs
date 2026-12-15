@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Only mark output ordinals. Shot ID and source frame are encoded
         // on the INPUTS, independently of this callback and its ordinal.
-        for row in pic.y.chunks_exact_mut(3840).take(32) {
+        for row in pic.y.as_chunks_mut::<3840>().0.iter_mut().take(32) {
             for bit in 0..15 {
                 row[bit * 16..bit * 16 + 16].fill(if expected & (1 << bit) == 0 {
                     32

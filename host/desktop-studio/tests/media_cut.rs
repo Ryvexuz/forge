@@ -134,7 +134,7 @@ fn weights(app: &mut App, count: usize) {
     // incoming sample occupies 68 pixels, and the ninth fills the whole row.
     for j in 0..9 {
         let y = 300 + j * 29;
-        let split = 1070 - ((612 * (j + 1) + (count + 1) / 2) / (count + 1)).min(612);
+        let split = 1070 - ((612 * (j + 1) + count.div_ceil(2)) / (count + 1)).min(612);
         for x in 458..1070 {
             let expected = if x < split {
                 rgb(249, 190, 97)

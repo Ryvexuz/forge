@@ -185,7 +185,7 @@ fn reuse_open_sockets_in_a_new_editor_and_undo_the_whole_group() {
             let value = ((127 - 2 * (x / 2)) * 255 + 64) / 128;
             assert_eq!(
                 editor.framebuffer().pixels()[(165 + y) * 1280 + 1098 + x],
-                0xff000000 | value as u32 * 0x010101
+                0xff000000 | (value as u32 * 0x010101)
             );
         }
     }

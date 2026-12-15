@@ -145,8 +145,10 @@ fn reloaded_box_rebounds_from_its_lower_face_and_reaches_the_frame() {
         let mut frame = vec![0; background.len()];
         reopened.render(&doc, &mut frame, 640, 360).unwrap();
         let changed = frame
-            .chunks_exact(4)
-            .zip(background.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(background.as_chunks::<4>().0)
             .filter(|(x, y)| x != y)
             .count();
         assert!(changed > 40, "only {changed} pixels");

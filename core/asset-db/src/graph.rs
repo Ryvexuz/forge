@@ -68,8 +68,8 @@ pub type FastSet<K> = HashSet<K, BuildHasherDefault<MixHasher>>;
 #[inline]
 fn mix32(mut x: u32) -> u32 {
     x = x.wrapping_add(0x9e37_79b9);
-    x = (x ^ (x >> 16)).wrapping_mul(0x45d9_f3b);
-    x = (x ^ (x >> 16)).wrapping_mul(0x45d9_f3b);
+    x = (x ^ (x >> 16)).wrapping_mul(0x045d_9f3b);
+    x = (x ^ (x >> 16)).wrapping_mul(0x045d_9f3b);
     x ^ (x >> 16)
 }
 
@@ -1125,6 +1125,8 @@ impl PackedCsrOverlayBranch {
         }
     }
 
+    // Preserve the public index API's unit error for callers that match Err(()).
+    #[allow(clippy::result_unit_err)]
     pub fn add_dependency_idx(
         &mut self,
         dependent: u32,
@@ -1206,6 +1208,8 @@ impl PackedCsrOverlayBranch {
         self.remove_dependency_idx(d, t)
     }
 
+    // The public batch API shares the single-edge unit error contract after rollback.
+    #[allow(clippy::result_unit_err)]
     pub fn add_dependency_batch_atomic_idx(
         &mut self,
         batch: &[(u32, u32)],

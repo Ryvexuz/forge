@@ -122,7 +122,7 @@ impl Title {
         }
         let h = ((height / 4).min(width / 6).min(256)) & !1;
         let w = h * 4;
-        let left = width / 15 & !1;
+        let left = (width / 15) & !1;
         let up = (amount * h as f32 * 0.28).round() as u32;
         let top = (height - h - height / 16 - up) & !1;
         let mut scene = Scene::new(w, h, Color::TRANSPARENT);

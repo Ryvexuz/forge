@@ -100,7 +100,7 @@ fn live_beauty_uses_the_pinned_view_and_caches_the_correct_lut() {
         assert_eq!((w, h, rgba.len()), (64, 64, 64 * 64 * 4));
         let reference = patch.display_codes();
         let mut error = 0;
-        for pixel in rgba.chunks_exact(4) {
+        for pixel in rgba.as_chunks::<4>().0 {
             for c in 0..3 {
                 error = error.max(pixel[c].abs_diff(reference[c]));
             }
@@ -114,7 +114,9 @@ fn live_beauty_uses_the_pinned_view_and_caches_the_correct_lut() {
         view.lighting.aces_ocio_enabled = false;
         let (_, _, alternate) = engine.render_step(&mut view, 64, 64).unwrap();
         if alternate
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|p| (0..3).any(|c| p[c].abs_diff(reference[c]) > GPU_CODE_TOLERANCE))
         {
             wrong += 1;
@@ -138,7 +140,7 @@ fn check_albedo_import(engine: &mut LiveViewportEngine) {
     }
     let (w, h, rgba) = decode_ppm_rgba8(&ppm).unwrap();
     assert_eq!((w, h), (4, 3));
-    for (actual, patch) in rgba.chunks_exact(4).zip(PATCHES) {
+    for (actual, patch) in rgba.as_chunks::<4>().0.iter().zip(PATCHES) {
         assert_eq!(actual[..3], patch.display_codes());
         assert_eq!(actual[3], 255);
     }
@@ -193,7 +195,7 @@ fn chart() -> DesktopStudioApp {
     let paint = &mut app.workspace.interactive.paint;
     assert_eq!((paint.width, paint.height), (64, 64));
     // 4×3 grid of 16-pixel swatches. Repeat the first row in the extra space.
-    for (y, row) in paint.pixels.chunks_exact_mut(64).enumerate() {
+    for (y, row) in paint.pixels.as_chunks_mut::<64>().0.iter_mut().enumerate() {
         for (x, px) in row.iter_mut().enumerate() {
             *px = expected(PATCHES[(y / 16 * 4 + x / 16) % PATCHES.len()]);
         }

@@ -63,7 +63,9 @@ fn check_source_frame_transition(path: &Path) {
             0xffffffff,
         );
         fb.pixels()
-            .chunks_exact(1280)
+            .as_chunks::<1280>()
+            .0
+            .iter()
             .take(16)
             .flat_map(|row| &row[..212])
             .map(|px| *px as u8 > 127)

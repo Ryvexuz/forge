@@ -22,7 +22,9 @@ pub fn paint(frame: &mut VideoFrame, samples: &[[i16; 2]]) -> Result<(), String>
         return Err("wrong picture or sound clock".into());
     }
     let levels: Vec<i32> = samples
-        .chunks_exact(80)
+        .as_chunks::<80>()
+        .0
+        .iter()
         .map(|s| {
             let peak = s
                 .iter()

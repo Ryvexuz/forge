@@ -156,11 +156,11 @@ impl Editor {
             fb.draw_text(824, y - 29, 1, &label, MINT);
             if let Some(plot) = doc.plot(&cell.name) {
                 let stride = fb.width();
-                for (row, pixels) in plot.rgba.chunks_exact(400 * 4).enumerate() {
+                for (row, pixels) in plot.rgba.as_chunks::<{ 400 * 4 }>().0.iter().enumerate() {
                     let start = (y as usize - 12 + row) * stride + 824;
                     for (dst, pixel) in fb.pixels_mut()[start..start + 400]
                         .iter_mut()
-                        .zip(pixels.chunks_exact(4))
+                        .zip(pixels.as_chunks::<4>().0)
                     {
                         *dst = rgb(pixel[0], pixel[1], pixel[2]);
                     }

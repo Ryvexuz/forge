@@ -78,7 +78,7 @@ fn constraint_sketch_and_extruded_crash_rail_compose_with_crash_sim() {
         5.0,
         0.01,
     );
-    assert!(STEEL_DENSITY > 7000.0);
+    const { assert!(STEEL_DENSITY > 7000.0) };
     let body = parse(&bsn).expect("plate bsn");
     let cfg = Config {
         duration: 0.005,

@@ -45,7 +45,9 @@ pub(super) fn soundtrack(dir: &Path) -> Result<Vec<[i16; 2]>, String> {
     }
     let frames: Vec<_> = audio
         .data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| {
             [
                 i16::from_le_bytes([p[0], p[1]]),

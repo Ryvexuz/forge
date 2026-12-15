@@ -4906,31 +4906,42 @@ pub fn run_interactive_with_cli(
     latency_csv_path: Option<&Path>,
     start_playtest: bool,
 ) -> Result<(), String> {
-    run_window(level_path, obj_path, glb_path, session_path, latency_csv_path, start_playtest, None, None)
+    run_window(WindowOptions {
+        level_path,
+        obj_path,
+        glb_path,
+        session_path,
+        latency_csv_path,
+        start_playtest,
+        ..Default::default()
+    })
 }
 
 /// Opens the selected files for review. Execution requires an explicit panel click.
 pub fn run_rust_debug(program: &Path, source: &Path) -> Result<(), String> {
-    run_window(None, None, None, None, None, false, Some((program, source)), None)
+    run_window(WindowOptions {
+        debug: Some((program, source)),
+        ..Default::default()
+    })
 }
 
 /// Start a CPU-only offline mix without opening an audio device.
 pub fn run_offline_mix(path: &Path) -> Result<(), String> {
-    run_window(None, None, None, None, None, false, None, Some(Offline::Mix(path)))
+    run_offline(Offline::Mix(path))
 }
 
 /// Open a trusted local film cut before creating the window. No live audio device.
 pub fn run_offline_cut(dir: &Path) -> Result<(), String> {
-    run_window(None, None, None, None, None, false, None, Some(Offline::Cut(dir)))
+    run_offline(Offline::Cut(dir))
 }
 
 /// Execute the explicit local Matrix Lang document before opening the Sim panel.
 pub fn run_notebook(path: &Path) -> Result<(), String> {
-    run_window(None, None, None, None, None, false, None, Some(Offline::Notebook(path)))
+    run_offline(Offline::Notebook(path))
 }
 
 pub fn run_trails(dir: &Path) -> Result<(), String> {
-    run_window(None, None, None, None, None, false, None, Some(Offline::Trails(dir)))
+    run_offline(Offline::Trails(dir))
 }
 
 #[derive(Clone, Copy)]
@@ -4941,16 +4952,36 @@ enum Offline<'a> {
     Cut(&'a Path),
 }
 
-fn run_window(
-    level_path: Option<&Path>,
-    obj_path: Option<&Path>,
-    glb_path: Option<&Path>,
-    session_path: Option<&Path>,
-    latency_csv_path: Option<&Path>,
+fn run_offline(file: Offline<'_>) -> Result<(), String> {
+    run_window(WindowOptions {
+        offline: Some(file),
+        ..Default::default()
+    })
+}
+
+#[derive(Default)]
+struct WindowOptions<'a> {
+    level_path: Option<&'a Path>,
+    obj_path: Option<&'a Path>,
+    glb_path: Option<&'a Path>,
+    session_path: Option<&'a Path>,
+    latency_csv_path: Option<&'a Path>,
     start_playtest: bool,
-    debug: Option<(&Path, &Path)>,
-    offline: Option<Offline<'_>>,
-) -> Result<(), String> {
+    debug: Option<(&'a Path, &'a Path)>,
+    offline: Option<Offline<'a>>,
+}
+
+fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
+    let WindowOptions {
+        level_path,
+        obj_path,
+        glb_path,
+        session_path,
+        latency_csv_path,
+        start_playtest,
+        debug,
+        offline,
+    } = options;
     let mut app = if let Some(file) = offline {
         let mut app = DesktopStudioApp::new_cpu_preview();
         match file {

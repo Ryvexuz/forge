@@ -40,7 +40,7 @@ fn sample() -> (HabitProject, LiveDocument) {
     scene.set_instance_override(start, "kind", "spawn").unwrap();
     scene.nodes.get_mut(&start).unwrap().asset_id = Some(hero);
     for z in [4.5, -10.5] {
-        let id = scene.create_node(&format!("Gem{z}"), None, [1.5, 0., z], 2.);
+        let id = scene.create_node(format!("Gem{z}"), None, [1.5, 0., z], 2.);
         scene.set_instance_override(id, "kind", "crystal").unwrap();
     }
     scene.add_sculpt_stamp(SculptStamp {

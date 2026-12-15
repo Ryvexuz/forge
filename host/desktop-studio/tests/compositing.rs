@@ -201,7 +201,7 @@ fn tracked_shot_can_be_edited_and_reopened() {
     let p = (26 * W + 36) * 4;
     // Scalar sRGB decode -> linear wheels -> sRGB for the opaque plate at (36,26).
     assert_eq!(first.rgba[p..p + 4], [223, 88, 79, 255]);
-    assert!((first.matte[30 * W + 31] - 0.42695841).abs() < 1e-6);
+    assert!((first.matte[30 * W + 31] - 0.426_958_4).abs() < 1e-6);
     assert!(
         first
             == shot
