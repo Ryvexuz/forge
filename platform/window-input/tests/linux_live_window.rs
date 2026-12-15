@@ -84,37 +84,37 @@ fn run() -> Result<(), String> {
         },
     }
 
-    let handle = win.native_handle();
-    let x11_window_id = match (backend, handle) {
-        ("wayland", NativeWindowHandle::Wayland { display, surface }) => {
-            if display.is_null() || surface.is_null() {
-                return Err(format!(
-                    "Wayland native_handle returned null pointer: display={display:p} surface={surface:p}"
-                ));
+    let check_handle = |handle| -> Result<Option<u64>, String> {
+        match (backend, handle) {
+            ("wayland", NativeWindowHandle::Wayland { display, surface }) => {
+                if display.is_null() || surface.is_null() {
+                    return Err(format!(
+                        "Wayland native_handle returned null pointer: display={display:p} surface={surface:p}"
+                    ));
+                }
+                Ok(None)
             }
-            None
-        }
-        (
-            "x11",
-            NativeWindowHandle::Xlib {
-                display,
-                window,
-                screen,
-            },
-        ) => {
-            if display.is_null() || window == 0 || screen < 0 {
-                return Err(format!(
-                    "Xlib native_handle invalid: display={display:p} window={window} screen={screen}"
-                ));
+            (
+                "x11",
+                NativeWindowHandle::Xlib {
+                    display,
+                    window,
+                    screen,
+                },
+            ) => {
+                if display.is_null() || window == 0 || screen < 0 {
+                    return Err(format!(
+                        "Xlib native_handle invalid: display={display:p} window={window} screen={screen}"
+                    ));
+                }
+                Ok(Some(window))
             }
-            Some(window)
-        }
-        (_, other) => {
-            return Err(format!(
+            (_, other) => Err(format!(
                 "native_handle variant {other:?} did not match backend '{backend}'"
-            ));
+            )),
         }
     };
+    let initial_id = check_handle(win.native_handle())?;
 
     // Build a deterministic non-uniform BGRA8 test pattern and present 3 frames.
     let mut bgra = vec![0u8; WIDTH * HEIGHT * 4];
@@ -135,6 +135,15 @@ fn run() -> Result<(), String> {
         }
         win.present_bgra(&bgra, WIDTH, HEIGHT)?;
         let _ = win.pump_events();
+    }
+
+    // SDL_GetWindowSurface can recreate the native window when SDL
+    // chooses a texture-backed framebuffer. Validate the new handles too.
+    let x11_window_id = check_handle(win.native_handle())?;
+    if initial_id != x11_window_id {
+        println!(
+            "SDL replaced the X11 window during presentation: {initial_id:?} -> {x11_window_id:?}"
+        );
     }
 
     // On X11 (Xvfb or XWayland), inject synthetic key + click via external `xdotool`

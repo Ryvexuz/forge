@@ -270,7 +270,9 @@ impl LinuxDesktopWindow {
         self.height
     }
 
-    /// Return the native Wayland or Xlib handles for GPU surface creation.
+    /// Return the current native Wayland or Xlib handles for GPU surface creation.
+    /// Reacquire them after software presentation, which may recreate the
+    /// native window when SDL initializes the framebuffer.
     pub fn native_handle(&self) -> NativeWindowHandle {
         let api = self.api;
         // SAFETY: `self.window` is a live SDL_Window owned by this thread.
