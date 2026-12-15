@@ -35,9 +35,41 @@ required_paths = [
     "include/libswscale/swscale.h",
 ]
 
+[packages.targets.linux-x86_64]
+kind = "source-build"
+version = "9.1"
+build_script = "native/build/build-ffmpeg-lgpl.sh"
+install_prefix = "ffmpeg-lgpl-9.1-linux-x86_64"
+sources = [
+    { id = "ffmpeg", version = "9.1", license = "LGPL-3.0-or-later", linkage = "dynamic-lgpl", url = "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz", sha256 = "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433" },
+    { id = "openh264", version = "2.6.0", license = "BSD-2-Clause", linkage = "dynamic-permissive", url = "https://github.com/cisco/openh264/archive/refs/tags/v2.6.0.tar.gz", sha256 = "558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69" },
+]
+license_files = ["LICENSE.txt", "share/licenses/openh264/LICENSE"]
+required_paths = [
+    "bin/ffmpeg",
+    "bin/ffprobe",
+    "lib/libavcodec.so.63",
+    "lib/libavdevice.so.63",
+    "lib/libavfilter.so.12",
+    "lib/libavformat.so.63",
+    "lib/libavutil.so.61",
+    "lib/libopenh264.so.8",
+    "lib/libswscale.so.10",
+    "lib/libswresample.so.7",
+    "include/libavcodec/avcodec.h",
+    "include/libavformat/avformat.h",
+    "include/libavutil/avutil.h",
+    "include/libswscale/swscale.h",
+]
+health_checks = [
+    ["bin/ffmpeg", "-version"],
+    ["bin/ffprobe", "-version"],
+]
+
 [[packages]]
 id = "clap"
 version = "1.2.11"
+platform = "any"
 license = "MIT"
 linkage = "header-only"
 broadsword_key = "native_clap_dir"
@@ -97,6 +129,30 @@ health_checks = [
     ["bin/ld.lld.exe", "--version"],
 ]
 
+[packages.targets.linux-x86_64]
+kind = "archive"
+version = "23.1.7"
+url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/LLVM-23.1.7-Linux-X64.tar.xz"
+sha256 = "18d3b71c62d87d2593e10fb8043b2c7484f3467fd2628c0055ff4629bfe48d78"
+strip_prefix = "LLVM-23.1.7-Linux-X64"
+# The Linux archive ships this LLVM license notice, which links to the full terms.
+license_files = ["include/llvm/Support/LICENSE.TXT"]
+required_paths = [
+    "bin/lldb-dap",
+    "bin/lldb",
+    "bin/lldb-server",
+    "bin/clang++",
+    "bin/ld.lld",
+    "lib/liblldb.so",
+    "lib/liblldb.so.23.1",
+]
+health_checks = [
+    ["bin/lldb-dap", "--version"],
+    ["bin/lldb", "--version"],
+    ["bin/clang++", "--version"],
+    ["bin/ld.lld", "--version"],
+]
+
 [[packages]]
 id = "opencolorio"
 version = "2.6.0-3-clang64"
@@ -150,6 +206,32 @@ components = [
     { id = "openssl", version = "4.1.1-2", license = "Apache-2.0", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-openssl-4.1.1-2-any.pkg.tar.zst", sha256 = "fda337a4615730068922776c5cddd27d4adf2ccea36083bb631b4927b138b31b" },
     { id = "libcxx-runtime", version = "23.1.7-1", license = "Apache-2.0-with-LLVM-exception", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-libc%2B%2B-runtime-23.1.7-1-any.pkg.tar.zst", sha256 = "2c4a7c2bba695aa553cc62956feabec69f969a662eba80ec56166c3eaf6474d0" },
     { id = "libunwind", version = "23.1.7-1", license = "Apache-2.0-with-LLVM-exception", linkage = "dynamic-permissive", url = "https://mirror.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-libunwind-23.1.7-1-any.pkg.tar.zst", sha256 = "cc0386bd38f93baeca66e116efc8700364db7b80c5581646025e1479a0d4ab00" },
+]
+
+[packages.targets.linux-x86_64]
+kind = "source-build"
+version = "2.6.0"
+source_url = "https://github.com/AcademySoftwareFoundation/OpenColorIO/releases/download/v2.6.0/OpenColorIO-2.6.0.tar.gz"
+sha256 = "9271f4cb7751b465daf0e178323aef3f3fdf7595908ee4bb6442cceb73a24296"
+build_script = "native/build/build-opencolorio.sh"
+install_prefix = "opencolorio-2.6.0-linux-x86_64"
+license_files = [
+    "share/licenses/opencolorio/LICENSE",
+    "share/licenses/yaml-cpp/LICENSE",
+    "share/licenses/pystring/LICENSE",
+    "share/licenses/Imath/LICENSE.md",
+    "share/licenses/minizip-ng/LICENSE",
+    "share/licenses/Little-CMS/LICENSE",
+    "share/licenses/libdeflate/COPYING",
+    "share/licenses/openexr/LICENSE.md",
+]
+required_paths = [
+    "lib/libOpenColorIO.so",
+    "lib/libOpenColorIO.so.2.6",
+    "include/OpenColorIO/OpenColorIO.h",
+    "bin/ocioconvert",
+    "bin/ociocheck",
+    "bin/ociochecklut",
 ]
 
 [[packages]]
@@ -208,6 +290,47 @@ components = [
     { id = "openjpeg", version = "2.5.4", license = "BSD-2-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/openjpeg-2.5.4-h90fa87c_2.conda", sha256 = "d1c630ccd9ae0898b48d84e986f4c330f66a25e535f99efe8cbf03f042b33da5" },
     { id = "openjph", version = "0.33.0", license = "BSD-2-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/openjph-0.33.0-hf13a347_0.conda", sha256 = "0df9d040a87995d644a08761306cfc28298b9e4ae78ef6c42bca982915fe5581" },
     { id = "zstd", version = "1.6.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/zstd-1.6.0-h49982e4_0.conda", sha256 = "695ba7625e42c1daf7d8bc1182ffa323c3792c56bda054bf29a2a4536b40b039" },
+]
+
+[packages.targets.linux-x86_64]
+kind = "source-build"
+version = "8.0.2"
+source_url = "https://github.com/Open-Cascade-SAS/OCCT/archive/refs/tags/V8_0_2.tar.gz"
+sha256 = "4b3ecaa559cd4f772a8a763668ca692bf79a36b05c41e8871139eb8d4625de9c"
+build_script = "native/build/build-occt.sh"
+install_prefix = "occt-8.0.2-linux-x86_64"
+license_files = [
+    "share/doc/opencascade/LICENSE_LGPL_21.txt",
+    "share/doc/opencascade/OCCT_LGPL_EXCEPTION.txt",
+    "share/licenses/FTL.TXT",
+    "share/licenses/fontconfig.txt",
+]
+required_paths = [
+    "lib/libTKernel.so",
+    "lib/libTKMath.so",
+    "lib/libTKBRep.so",
+    "lib/libTKTopAlgo.so",
+    "lib/libTKPrim.so",
+    "lib/libTKBO.so",
+    "lib/libTKFillet.so",
+    "lib/libTKMesh.so",
+    "lib/libTKDESTEP.so",
+    "lib/libTKService.so",
+    "lib/libTKernel.so.8.0",
+    "lib/libTKMath.so.8.0",
+    "lib/libTKBRep.so.8.0",
+    "lib/libTKTopAlgo.so.8.0",
+    "lib/libTKPrim.so.8.0",
+    "lib/libTKBO.so.8.0",
+    "lib/libTKFillet.so.8.0",
+    "lib/libTKMesh.so.8.0",
+    "lib/libTKDESTEP.so.8.0",
+    "lib/libTKService.so.8.0",
+    "lib/libfreetype.so.6",
+    "lib/libfontconfig.so.1",
+    "include/opencascade/BRepPrimAPI_MakeBox.hxx",
+    "include/opencascade/STEPControl_Reader.hxx",
+    "share/opencascade/resources/XSTEPResource/STEP",
 ]
 
 [[packages]]
@@ -281,9 +404,41 @@ components = [
     { id = "zstd", version = "1.6.0", license = "BSD-3-Clause", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/zstd-1.6.0-h49982e4_0.conda", sha256 = "695ba7625e42c1daf7d8bc1182ffa323c3792c56bda054bf29a2a4536b40b039" },
 ]
 
+[packages.targets.linux-x86_64]
+kind = "source-build"
+version = "9.9.0-3.13.3"
+build_script = "native/build/build-proj-gdal.sh"
+install_prefix = "proj-gdal-9.9.0-3.13.3-linux-x86_64"
+license_files = [
+    "share/doc/proj/COPYING",
+    "share/gdal/LICENSE.TXT",
+    "share/licenses/curl-8.18.0.txt",
+    "share/licenses/geos-3.14.1.txt",
+    "share/licenses/tiff-4.7.1.txt",
+]
+required_paths = [
+    "lib/libproj.so.25",
+    "lib/libgdal.so.39",
+    "lib/libgeos_c.so.1",
+    "lib/libgeos.so.3.14.1",
+    "lib/libcurl.so.4",
+    "lib/libsqlite3.so",
+    "lib/libtiff.so.6",
+    "include/proj.h",
+    "include/gdal.h",
+    "include/ogr_api.h",
+    "share/proj/proj.db",
+    "share/gdal/cubewerx_extra.wkt",
+]
+sources = [
+    { id = "proj", version = "9.9.0", license = "MIT", linkage = "dynamic-permissive", url = "https://download.osgeo.org/proj/proj-9.9.0.tar.gz", sha256 = "791a0610547eeabb17006cfd49cdbd2034f3240f47ed5e88a1031811f4e2bcf3" },
+    { id = "gdal", version = "3.13.3", license = "MIT", linkage = "dynamic-permissive", url = "https://download.osgeo.org/gdal/3.13.3/gdal-3.13.3.tar.xz", sha256 = "a3348c2102dd91962290007d7c293b467bb1b0cd89f086f24bb97b9b653a9804" },
+]
+
 [[packages]]
 id = "openusd-fixtures"
 version = "Kitchen_set"
+platform = "any"
 license = "TOST-1.0"
 linkage = "header-only"
 broadsword_key = "native_usd_fixtures_dir"
@@ -360,6 +515,31 @@ components = [
     { id = "libzlib", version = "1.3.2", license = "Zlib", linkage = "dynamic-permissive", url = "https://conda.anaconda.org/conda-forge/win-64/libzlib-1.3.2-h6590445_4.conda", sha256 = "49fabae8c6e54e79121eebd0e627f564c6680ae7b7c8bf8c49a604f3002a8a42", include_paths = ["Library/bin/zlib.dll"], info_paths = ["info/licenses/LICENSE"] },
 ]
 
+[packages.targets.linux-x86_64]
+kind = "source-build"
+version = "26.08"
+license = "TOST-1.0"
+source_url = "https://github.com/PixarAnimationStudios/OpenUSD/archive/refs/tags/v26.08.tar.gz"
+sha256 = "4bccbb95cddda1dbeef2f74a08b9456352f2aa91bfd4578c0c613009c7950149"
+build_script = "native/build/build-openusd-native.sh"
+install_prefix = "openusd-native-26.08-linux-x86_64"
+license_files = ["share/licenses/openusd/LICENSE.txt"]
+required_paths = [
+    "lib/libusd_usd.so",
+    "lib/libusd_usdGeom.so",
+    "lib/libusd_usdLux.so",
+    "lib/libusd_usdShade.so",
+    "lib/libusd_usdSkel.so",
+    "lib/libusd_sdf.so",
+    "lib/libusd_tf.so",
+    "lib/libusd_vt.so",
+    "lib/libusd_gf.so",
+    "lib/libusd_plug.so",
+    "lib/libusd_ar.so",
+    "lib/usd/plugInfo.json",
+    "include/pxr/usd/usd/stage.h",
+]
+
 [[packages]]
 id = "oidn"
 version = "2.5.1"
@@ -375,6 +555,24 @@ license_files = ["doc/LICENSE.txt", "doc/third-party-programs.txt"]
 required_paths = [
     "bin/OpenImageDenoise.dll",
     "bin/OpenImageDenoise_core.dll",
+    "include/OpenImageDenoise/oidn.h",
+]
+
+[packages.targets.linux-x86_64]
+kind = "source-build"
+version = "2.5.1"
+source_url = "https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.src.tar.gz"
+sha256 = "e71fd043a70f1cc80e301d1b90df6c1f536098c4dd94baa612742f6db3369c36"
+build_script = "native/build/build-oidn.sh"
+install_prefix = "oidn-2.5.1-linux-x86_64"
+license_files = [
+    "doc/LICENSE.txt",
+    "doc/third-party-programs.txt",
+]
+required_paths = [
+    "lib/libOpenImageDenoise.so.2",
+    "lib/libOpenImageDenoise_core.so.2.5.1",
+    "lib/libOpenImageDenoise_device_cpu.so.2.5.1",
     "include/OpenImageDenoise/oidn.h",
 ]
 
@@ -408,4 +606,25 @@ required_paths = [
     "include/embree4/rtcore_device.h",
     "lib/embree4.lib",
     "lib/tbb.lib",
+]
+
+[packages.targets.linux-x86_64]
+kind = "source-build"
+version = "4.5.0"
+source_url = "https://github.com/RenderKit/embree/archive/refs/tags/v4.5.0.tar.gz"
+sha256 = "6692fdf2b55831ac58732459443336d709974051d7ec642b3e1fcf06271b5eea"
+build_script = "native/build/build-embree.sh"
+install_prefix = "embree-4.5.0-linux-x86_64"
+license_files = [
+    "share/doc/embree/LICENSE.txt",
+    "share/doc/embree/third-party-programs.txt",
+]
+required_paths = [
+    "lib/libembree4.so",
+    "lib/libembree4.so.4",
+    "include/embree4/rtcore.h",
+    "include/embree4/rtcore_ray.h",
+    "include/embree4/rtcore_scene.h",
+    "include/embree4/rtcore_geometry.h",
+    "include/embree4/rtcore_device.h",
 ]
