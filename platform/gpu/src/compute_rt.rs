@@ -99,14 +99,18 @@ struct FrameTargets {
     stats_readback: wgpu::Buffer,
 }
 
+struct HardwarePipeline {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::ComputePipeline,
+}
+
 struct RtState {
     device: wgpu::Device,
     queue: wgpu::Queue,
     bvh_bgl: wgpu::BindGroupLayout,
     bvh_pipeline: wgpu::ComputePipeline,
     tonemap_pipeline: wgpu::ComputePipeline,
-    hw_bgl: Option<wgpu::BindGroupLayout>,
-    hw_pipeline: Option<wgpu::ComputePipeline>,
+    hardware: Option<HardwarePipeline>,
     uniforms_buf: wgpu::Buffer,
     uploaded_scene: Option<UploadedRtScene>,
     lut: LutMeta,
@@ -169,6 +173,60 @@ fn common_bgl_entries(binding1: wgpu::BindGroupLayoutEntry) -> [wgpu::BindGroupL
         bgl_storage(7, false, 4),
         bgl_storage(8, false, 4),
     ]
+}
+
+impl HardwarePipeline {
+    fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
+        eprintln!("rt-hw-pipeline: creating hardware ray-query shader and pipeline");
+        let started = Instant::now();
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hw_ray_query.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(HW_RAY_QUERY_WGSL.into()),
+        });
+        let mut entries = Vec::with_capacity(10);
+        entries.extend_from_slice(&common_bgl_entries(wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::AccelerationStructure,
+            count: None,
+        }));
+        entries.push(bgl_storage(
+            9,
+            true,
+            std::mem::size_of::<GpuRtInstance>() as u64,
+        ));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rt-hw-bgl"),
+            entries: &entries,
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rt-hw-pl"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let compile_started = Instant::now();
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rt-hw-pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let compile_ms = compile_started.elapsed().as_secs_f64() * 1e3;
+        let error = pollster::block_on(device.pop_error_scope());
+        eprintln!(
+            "rt-hw-pipeline: create_compute_pipeline={compile_ms:.3} ms total={:.3} ms",
+            started.elapsed().as_secs_f64() * 1e3
+        );
+        if let Some(err) = error {
+            return Err(GpuError::InvalidInput(format!(
+                "rt-hw-pipeline validation failed: {err}"
+            )));
+        }
+        Ok(Self { layout, pipeline })
+    }
 }
 
 impl GpuPathTracer {
@@ -275,41 +333,6 @@ impl GpuPathTracer {
             cache: None,
         });
 
-        let (hw_bgl, hw_pipeline) = if request_hw {
-            let hw_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("hw_ray_query.wgsl"),
-                source: wgpu::ShaderSource::Wgsl(HW_RAY_QUERY_WGSL.into()),
-            });
-            let mut entries = Vec::with_capacity(10);
-            entries.extend_from_slice(&common_bgl_entries(wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::AccelerationStructure,
-                count: None,
-            }));
-            entries.push(bgl_storage(9, true, std::mem::size_of::<GpuRtInstance>() as u64));
-            let hbgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("rt-hw-bgl"),
-                entries: &entries,
-            });
-            let hpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("rt-hw-pl"),
-                bind_group_layouts: &[&hbgl],
-                push_constant_ranges: &[],
-            });
-            let hpipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("rt-hw-pipeline"),
-                layout: Some(&hpl),
-                module: &hw_shader,
-                entry_point: Some("main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                cache: None,
-            });
-            (Some(hbgl), Some(hpipe))
-        } else {
-            (None, None)
-        };
-
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             return Err(GpuError::InvalidInput(format!(
                 "compute_rt pipeline validation failed: {err}"
@@ -338,8 +361,7 @@ impl GpuPathTracer {
                 bvh_bgl,
                 bvh_pipeline,
                 tonemap_pipeline,
-                hw_bgl,
-                hw_pipeline,
+                hardware: None,
                 uniforms_buf,
                 uploaded_scene: None,
                 lut,
@@ -445,6 +467,12 @@ impl GpuPathTracer {
             .state
             .as_mut()
             .ok_or_else(|| GpuError::InvalidInput("GpuPathTracer dropped".to_owned()))?;
+
+        // Auto can select hardware even when callers only upload compute scenes.
+        // Cache the pair only after validation succeeds, across backend switches.
+        if want_hw && state.hardware.is_none() {
+            state.hardware = Some(HardwarePipeline::new(&state.device)?);
+        }
 
         let bvh_buf = if !want_hw {
             Some(state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -951,9 +979,7 @@ impl GpuPathTracer {
         }
         let targets = state.targets.as_ref().expect("targets initialized");
 
-        let use_hw = self.active_rt_backend == RayTracingBackend::HardwareRayQuery
-            && state.hw_pipeline.is_some()
-            && scene.tlas_pkg.is_some();
+        let use_hw = self.active_rt_backend == RayTracingBackend::HardwareRayQuery;
 
         let uniforms = build_uniforms(camera, env, options, scene, &state.lut, &state.packed_tables, use_hw);
         state
@@ -961,12 +987,17 @@ impl GpuPathTracer {
             .write_buffer(&state.uniforms_buf, 0, bytemuck::bytes_of(&uniforms));
 
         let (pipeline, bg) = if use_hw {
-            let hbgl = state.hw_bgl.as_ref().unwrap();
-            let hpipe = state.hw_pipeline.as_ref().unwrap();
-            let tlas_pkg = scene.tlas_pkg.as_ref().unwrap();
+            let hardware = state
+                .hardware
+                .as_ref()
+                .expect("hardware pipeline built at upload");
+            let tlas_pkg = scene
+                .tlas_pkg
+                .as_ref()
+                .expect("hardware TLAS built at upload");
             let bg = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("rt-hw-bg"),
-                layout: hbgl,
+                layout: &hardware.layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -1010,7 +1041,7 @@ impl GpuPathTracer {
                     },
                 ],
             });
-            (hpipe, bg)
+            (&hardware.pipeline, bg)
         } else {
             let bvh_buf = scene.bvh_buf.as_ref().ok_or_else(|| {
                 GpuError::InvalidInput(

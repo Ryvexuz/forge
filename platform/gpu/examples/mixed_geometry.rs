@@ -93,6 +93,8 @@ fn main() {
     // SAFETY: single-threaded startup, before constructing the Vulkan instance.
     unsafe {
         std::env::set_var("WGPU_VALIDATION", "1");
+        // wgpu 24 also gates VK_EXT_debug_utils on DEBUG. Without its callback
+        // GpuLogger cannot verify synchronization validation or count errors.
         std::env::set_var("WGPU_DEBUG", "1");
         std::env::set_var("VK_LAYER_MESSAGE_ID_FILTER", "");
     }
