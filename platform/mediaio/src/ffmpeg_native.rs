@@ -3,7 +3,7 @@
 //! Resolves the native FFmpeg directory via `foundation::native::NativeLocator` (`NativeLib::Ffmpeg` /
 //! `FORGE_FFMPEG_DIR` / `FORGE_NATIVE_ROOT` / `native_ffmpeg_dir` in `forge.toml`), dynamically loads the shared
 //! libraries in topological dependency order (`avutil` -> `swresample` -> `swscale` -> `avcodec` -> `avformat`),
-//! verifies LGPL-only build configuration (`--enable-gpl` rejected) and minimum ABI majors, and exposes
+//! verifies LGPL-only build configuration (`--enable-gpl` rejected) and exact ABI majors, and exposes
 //! safe in-process YUV 4:2:0 encode/mux and demux/decode bridging `VideoFrame`.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -20,11 +20,18 @@ use crate::video::VideoFrame;
 
 mod resample;
 
-pub const MIN_AVUTIL_MAJOR: u32 = 61;
-pub const MIN_AVCODEC_MAJOR: u32 = 63;
-pub const MIN_AVFORMAT_MAJOR: u32 = 63;
-pub const MIN_SWSCALE_MAJOR: u32 = 10;
-pub const MIN_SWRESAMPLE_MAJOR: u32 = 7;
+pub const EXPECTED_AVUTIL_MAJOR: u32 = 61;
+pub const EXPECTED_AVCODEC_MAJOR: u32 = 63;
+pub const EXPECTED_AVFORMAT_MAJOR: u32 = 63;
+pub const EXPECTED_SWSCALE_MAJOR: u32 = 10;
+pub const EXPECTED_SWRESAMPLE_MAJOR: u32 = 7;
+
+// Compatibility aliases for callers importing `MIN_*_MAJOR`.
+pub const MIN_AVUTIL_MAJOR: u32 = EXPECTED_AVUTIL_MAJOR;
+pub const MIN_AVCODEC_MAJOR: u32 = EXPECTED_AVCODEC_MAJOR;
+pub const MIN_AVFORMAT_MAJOR: u32 = EXPECTED_AVFORMAT_MAJOR;
+pub const MIN_SWSCALE_MAJOR: u32 = EXPECTED_SWSCALE_MAJOR;
+pub const MIN_SWRESAMPLE_MAJOR: u32 = EXPECTED_SWRESAMPLE_MAJOR;
 
 const GPL_FORBIDDEN_ENCODERS: &[&str] = &[
     "libx264",
@@ -59,7 +66,7 @@ pub enum FfmpegError {
     UnsupportedVersion {
         library: &'static str,
         actual: FfmpegVersion,
-        min_major: u32,
+        expected_major: u32,
     },
     InvalidInput(String),
     LimitsExceeded(String),
@@ -103,10 +110,10 @@ impl fmt::Display for FfmpegError {
             Self::UnsupportedVersion {
                 library,
                 actual,
-                min_major,
+                expected_major,
             } => write!(
                 f,
-                "unsupported {library} version {actual} (expected major >= {min_major})"
+                "unsupported {library} version {actual} (expected major == {expected_major})"
             ),
             Self::InvalidInput(msg) => write!(f, "FFmpeg invalid input: {msg}"),
             Self::LimitsExceeded(msg) => write!(f, "FFmpeg DecodeLimits exceeded: {msg}"),
@@ -666,6 +673,70 @@ int main(void) {
 }
 "#;
 
+fn probe_parent_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let cache_root = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|h| h.join(".cache"))
+            });
+        if let Some(cache) = cache_root
+            && cache.is_dir()
+        {
+            let private_parent = cache.join("broadsword-ffmpeg-probe");
+            let ok = match std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&private_parent)
+            {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::symlink_metadata(&private_parent)
+                        .map(|m| m.file_type().is_dir() && (m.permissions().mode() & 0o077) == 0)
+                        .unwrap_or(false)
+                }
+                Err(_) => false,
+            };
+            if ok {
+                return private_parent;
+            }
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn random_probe_token() -> u128 {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut buf = [0_u8; 16];
+            if f.read_exact(&mut buf).is_ok() {
+                return u128::from_ne_bytes(buf);
+            }
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(std::process::id());
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    (u128::from(h1.finish()) << 64) | u128::from(h2.finish())
+}
+
 struct TempProbeDir(PathBuf);
 
 impl TempProbeDir {
@@ -673,18 +744,30 @@ impl TempProbeDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "broadsword_ffmpeg_offsetof_{}_{}_{seq}",
-            std::process::id(),
-            nanos
+        let token = random_probe_token();
+        let dir = probe_parent_dir().join(format!(
+            "broadsword_ffmpeg_offsetof_{}_{seq}_{token:032x}",
+            std::process::id()
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| FfmpegError::StructLayoutCheckFailed {
+        Self::create_at(dir, include_dir)
+    }
+
+    fn create_at(dir: PathBuf, include_dir: &Path) -> Result<Self, FfmpegError> {
+        // Non-recursive creation invokes `mkdir` directly so pre-existing paths fail atomically.
+        #[cfg(unix)]
+        let res = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let res = std::fs::create_dir(&dir);
+
+        res.map_err(|e| FfmpegError::StructLayoutCheckFailed {
             include_dir: include_dir.to_path_buf(),
-            reason: format!("failed to create temporary probe directory: {e}"),
+            reason: format!(
+                "failed to create temporary probe directory {}: {e}",
+                dir.display()
+            ),
         })?;
         Ok(Self(dir))
     }
@@ -713,13 +796,28 @@ fn find_c_compiler() -> Option<&'static str> {
 }
 
 /// Verifies all hardcoded FFmpeg C-ABI struct field offsets and constants against
-/// `<root_dir>/include/libav*/*.h` using a compiled C `offsetof()` probe.
+/// FFmpeg headers under `root_dir` (`<root_dir>/include`, or `<root_dir>/../include`
+/// when `root_dir` is a direct `lib` or `bin` directory) using a compiled C `offsetof()` probe.
 ///
+/// Intended for test-time and SDK build verification (not called during runtime library loading).
 /// Fails clearly with [`FfmpegError::StructLayoutCheckFailed`] whenever headers are absent,
 /// the C compiler cannot compile the probe, or any struct offset differs from Rust constants.
 pub fn verify_struct_layout_against_headers(root_dir: &Path) -> Result<(), FfmpegError> {
-    let include_dir = root_dir.join("include");
-    verify_struct_layout_in_include_dir(&include_dir)
+    let direct_include = root_dir.join("include");
+    if direct_include.is_dir() {
+        return verify_struct_layout_in_include_dir(&direct_include);
+    }
+    if matches!(
+        root_dir.file_name().and_then(|n| n.to_str()),
+        Some("lib" | "bin")
+    ) && let Some(parent) = root_dir.parent()
+    {
+        let sibling_include = parent.join("include");
+        if sibling_include.is_dir() {
+            return verify_struct_layout_in_include_dir(&sibling_include);
+        }
+    }
+    verify_struct_layout_in_include_dir(&direct_include)
 }
 
 /// Verifies all hardcoded FFmpeg C-ABI struct field offsets and constants directly against
@@ -883,18 +981,18 @@ fn validate_library_policy(
     license: &str,
 ) -> Result<(), FfmpegError> {
     let checks = [
-        ("avutil", avutil_ver, MIN_AVUTIL_MAJOR),
-        ("avcodec", avcodec_ver, MIN_AVCODEC_MAJOR),
-        ("avformat", avformat_ver, MIN_AVFORMAT_MAJOR),
-        ("swscale", swscale_ver, MIN_SWSCALE_MAJOR),
-        ("swresample", swresample_ver, MIN_SWRESAMPLE_MAJOR),
+        ("avutil", avutil_ver, EXPECTED_AVUTIL_MAJOR),
+        ("avcodec", avcodec_ver, EXPECTED_AVCODEC_MAJOR),
+        ("avformat", avformat_ver, EXPECTED_AVFORMAT_MAJOR),
+        ("swscale", swscale_ver, EXPECTED_SWSCALE_MAJOR),
+        ("swresample", swresample_ver, EXPECTED_SWRESAMPLE_MAJOR),
     ];
-    for (name, actual, min_major) in checks {
-        if actual.major < min_major {
+    for (name, actual, expected_major) in checks {
+        if actual.major != expected_major {
             return Err(FfmpegError::UnsupportedVersion {
                 library: name,
                 actual,
-                min_major,
+                expected_major,
             });
         }
     }
@@ -1024,9 +1122,6 @@ impl FfmpegNative {
             [&avutil_cfg, &avcodec_cfg, &avformat_cfg],
             &license,
         )?;
-
-        #[cfg(target_os = "linux")]
-        verify_struct_layout_against_headers(root_dir)?;
 
         let info = FfmpegLibraryInfo {
             root_dir: root_dir.to_path_buf(),
@@ -2171,11 +2266,14 @@ typedef struct AVFormatContext {
     fn verify_struct_layout_matches_valid_headers_and_catches_mutated_offsets() {
         let tmp = TempProbeDir::create(Path::new("offsetof_check")).unwrap();
 
-        // Valid matching headers must pass the real compiled C offsetof probe.
+        // Valid matching headers must pass the real compiled C offsetof probe (both from SDK root and from lib/ subdir).
         let valid_root = tmp.0.join("valid");
         write_synthetic_ffmpeg_headers(&valid_root.join("include"), 0, 0);
+        std::fs::create_dir_all(valid_root.join("lib")).unwrap();
         verify_struct_layout_against_headers(&valid_root)
             .expect("matching FFmpeg C headers must pass offsetof check");
+        verify_struct_layout_against_headers(&valid_root.join("lib"))
+            .expect("direct lib/ subdir layout must locate sibling ../include headers");
 
         // Mutated headers with shifted AVFrame.pts and AVCodecContext.width must fail and name both fields.
         let mutated_root = tmp.0.join("mutated");
@@ -2195,5 +2293,136 @@ typedef struct AVFormatContext {
             }
             other => panic!("expected StructLayoutCheckFailed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_library_policy_requires_exact_major_match() {
+        let ok_ver = |major| FfmpegVersion {
+            major,
+            minor: 1,
+            micro: 100,
+        };
+        let cfgs = ["--enable-shared --disable-gpl"; 3];
+        let lic = "LGPL version 2.1 or later";
+
+        validate_library_policy(
+            ok_ver(EXPECTED_AVUTIL_MAJOR),
+            ok_ver(EXPECTED_AVCODEC_MAJOR),
+            ok_ver(EXPECTED_AVFORMAT_MAJOR),
+            ok_ver(EXPECTED_SWSCALE_MAJOR),
+            ok_ver(EXPECTED_SWRESAMPLE_MAJOR),
+            cfgs,
+            lic,
+        )
+        .expect("exact major match must pass");
+
+        // Reject both older (<) and newer (>) majors for every checked library.
+        for delta in [-1_i32, 1_i32] {
+            let bump = |m: u32| (m as i32 + delta) as u32;
+            let cases = [
+                (
+                    "avutil",
+                    EXPECTED_AVUTIL_MAJOR,
+                    validate_library_policy(
+                        ok_ver(bump(EXPECTED_AVUTIL_MAJOR)),
+                        ok_ver(EXPECTED_AVCODEC_MAJOR),
+                        ok_ver(EXPECTED_AVFORMAT_MAJOR),
+                        ok_ver(EXPECTED_SWSCALE_MAJOR),
+                        ok_ver(EXPECTED_SWRESAMPLE_MAJOR),
+                        cfgs,
+                        lic,
+                    ),
+                ),
+                (
+                    "avcodec",
+                    EXPECTED_AVCODEC_MAJOR,
+                    validate_library_policy(
+                        ok_ver(EXPECTED_AVUTIL_MAJOR),
+                        ok_ver(bump(EXPECTED_AVCODEC_MAJOR)),
+                        ok_ver(EXPECTED_AVFORMAT_MAJOR),
+                        ok_ver(EXPECTED_SWSCALE_MAJOR),
+                        ok_ver(EXPECTED_SWRESAMPLE_MAJOR),
+                        cfgs,
+                        lic,
+                    ),
+                ),
+                (
+                    "avformat",
+                    EXPECTED_AVFORMAT_MAJOR,
+                    validate_library_policy(
+                        ok_ver(EXPECTED_AVUTIL_MAJOR),
+                        ok_ver(EXPECTED_AVCODEC_MAJOR),
+                        ok_ver(bump(EXPECTED_AVFORMAT_MAJOR)),
+                        ok_ver(EXPECTED_SWSCALE_MAJOR),
+                        ok_ver(EXPECTED_SWRESAMPLE_MAJOR),
+                        cfgs,
+                        lic,
+                    ),
+                ),
+                (
+                    "swscale",
+                    EXPECTED_SWSCALE_MAJOR,
+                    validate_library_policy(
+                        ok_ver(EXPECTED_AVUTIL_MAJOR),
+                        ok_ver(EXPECTED_AVCODEC_MAJOR),
+                        ok_ver(EXPECTED_AVFORMAT_MAJOR),
+                        ok_ver(bump(EXPECTED_SWSCALE_MAJOR)),
+                        ok_ver(EXPECTED_SWRESAMPLE_MAJOR),
+                        cfgs,
+                        lic,
+                    ),
+                ),
+                (
+                    "swresample",
+                    EXPECTED_SWRESAMPLE_MAJOR,
+                    validate_library_policy(
+                        ok_ver(EXPECTED_AVUTIL_MAJOR),
+                        ok_ver(EXPECTED_AVCODEC_MAJOR),
+                        ok_ver(EXPECTED_AVFORMAT_MAJOR),
+                        ok_ver(EXPECTED_SWSCALE_MAJOR),
+                        ok_ver(bump(EXPECTED_SWRESAMPLE_MAJOR)),
+                        cfgs,
+                        lic,
+                    ),
+                ),
+            ];
+            for (expected_lib, expected_major, res) in cases {
+                let err = res.expect_err("non-exact major version must be rejected");
+                assert!(
+                    matches!(
+                        err,
+                        FfmpegError::UnsupportedVersion {
+                            library,
+                            expected_major: em,
+                            ..
+                        } if library == expected_lib && em == expected_major
+                    ),
+                    "unexpected error for {expected_lib} delta={delta}: {err:?}"
+                );
+                assert!(
+                    err.to_string().contains("expected major =="),
+                    "display message should state exact major requirement: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn temp_probe_dir_fails_if_exists_and_is_mode_0700() {
+        let tmp = TempProbeDir::create(Path::new("probe_dir_security")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&tmp.0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "probe temp dir must be created with mode 0o700");
+        }
+        // Negative control: creating at a pre-existing path must fail atomically (never reuse).
+        let err = TempProbeDir::create_at(tmp.0.clone(), Path::new("probe_dir_security"))
+            .err()
+            .expect("pre-existing probe dir path must fail");
+        assert!(
+            matches!(err, FfmpegError::StructLayoutCheckFailed { .. }),
+            "expected StructLayoutCheckFailed on collision, got {err:?}"
+        );
     }
 }

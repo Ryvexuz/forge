@@ -1,15 +1,20 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use foundation::native::{NativeError, NativeLib, NativeLocator};
 use mediaio::ffmpeg_native::{
-    EncodeConfig, FfmpegError, FfmpegNative, MIN_AVCODEC_MAJOR, MIN_AVFORMAT_MAJOR,
-    MIN_AVUTIL_MAJOR, MIN_SWRESAMPLE_MAJOR, MIN_SWSCALE_MAJOR, demux_decode_yuv420_from_file,
-    encode_mux_yuv420_to_file, library_info,
+    EXPECTED_AVCODEC_MAJOR, EXPECTED_AVFORMAT_MAJOR, EXPECTED_AVUTIL_MAJOR,
+    EXPECTED_SWRESAMPLE_MAJOR, EXPECTED_SWSCALE_MAJOR, EncodeConfig, FfmpegError, FfmpegNative,
+    demux_decode_yuv420_from_file, encode_mux_yuv420_to_file, library_info,
 };
+#[cfg(target_os = "linux")]
+use mediaio::ffmpeg_native::verify_struct_layout_in_include_dir;
 use mediaio::limits::DecodeLimits;
 use mediaio::pattern::{generate_yuv420_frame, read_index};
 use mediaio::yuv::{YuvSpec, yuv420_to_rgba8};
+
+static TEMP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TempTestDir {
     path: PathBuf,
@@ -17,15 +22,25 @@ struct TempTestDir {
 
 impl TempTestDir {
     fn new(tag: &str) -> Self {
+        let seq = TEMP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "broadsword_mediaio_ffmpeg_{tag}_{}_{nanos}",
+            "broadsword_mediaio_ffmpeg_{tag}_{}_{seq}_{nanos}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("create temp test dir");
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir(&dir).expect("create temp test dir");
         Self { path: dir }
     }
 }
@@ -52,11 +67,11 @@ fn ffmpeg_native_versions_and_lgpl_guard() {
     );
     println!("FFmpeg configuration: {}", info.configuration);
 
-    assert!(info.versions.avutil.major >= MIN_AVUTIL_MAJOR);
-    assert!(info.versions.avcodec.major >= MIN_AVCODEC_MAJOR);
-    assert!(info.versions.avformat.major >= MIN_AVFORMAT_MAJOR);
-    assert!(info.versions.swscale.major >= MIN_SWSCALE_MAJOR);
-    assert!(info.versions.swresample.major >= MIN_SWRESAMPLE_MAJOR);
+    assert_eq!(info.versions.avutil.major, EXPECTED_AVUTIL_MAJOR);
+    assert_eq!(info.versions.avcodec.major, EXPECTED_AVCODEC_MAJOR);
+    assert_eq!(info.versions.avformat.major, EXPECTED_AVFORMAT_MAJOR);
+    assert_eq!(info.versions.swscale.major, EXPECTED_SWSCALE_MAJOR);
+    assert_eq!(info.versions.swresample.major, EXPECTED_SWRESAMPLE_MAJOR);
 
     assert!(
         !info.configuration.contains("--enable-gpl"),
@@ -315,5 +330,100 @@ fn stereo_rate_conversion_preserves_pitch_channel_order_and_duration() {
         converted[2206..]
             .iter()
             .all(|p| p[0] > 28000 && p[1] < -28000)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_staged_ffmpeg_sdk_root() -> Result<PathBuf, String> {
+    let native_res = foundation::native::resolve_from_manifest_or_cwd(
+        NativeLib::Ffmpeg,
+        option_env!("CARGO_MANIFEST_DIR"),
+    );
+    if let Ok(ref dir) = native_res
+        && dir.is_dir()
+    {
+        return Ok(dir.clone());
+    }
+
+    let sdk_prefix = std::env::var_os("BROADSWORD_SDK_PREFIX")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share/broadsword-sdk"))
+        });
+    let mut tried_builder: Option<PathBuf> = None;
+    if let Some(prefix) = sdk_prefix {
+        let candidate = prefix.join("ffmpeg-lgpl-9.1-linux-x86_64");
+        if candidate.is_dir() {
+            return Ok(candidate);
+        }
+        tried_builder = Some(candidate);
+    }
+
+    let extra = tried_builder
+        .map(|p| format!("; also checked builder SDK path {}", p.display()))
+        .unwrap_or_default();
+    match native_res {
+        Ok(dir) => Err(format!(
+            "staged FFmpeg SDK directory does not exist at {}{extra}",
+            dir.display()
+        )),
+        Err(err) => Err(format!(
+            "failed to resolve staged FFmpeg SDK via NativeLocator ({err}){extra}"
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ffmpeg_native_struct_layout_matches_staged_sdk_headers_and_runtime_needs_no_headers() {
+    // Follows mediaio's existing convention for native-gated tests (fail loudly when no SDK is staged).
+    let sdk_root = resolve_staged_ffmpeg_sdk_root()
+        .expect("staged FFmpeg 9.1 SDK must be present (via NativeLocator or BROADSWORD_SDK_PREFIX/ffmpeg-lgpl-9.1-linux-x86_64)");
+
+    // 1. Test-time C offsetof probe against the real staged FFmpeg 9.1 headers.
+    verify_struct_layout_in_include_dir(&sdk_root.join("include"))
+        .expect("staged FFmpeg 9.1 headers must exist and match all 35 Rust C-ABI constants and struct offsets");
+
+    // 2. Runtime loader succeeds with exact major versions.
+    let loaded = FfmpegNative::load_from_dir(&sdk_root)
+        .expect("FfmpegNative::load_from_dir must load staged FFmpeg 9.1 SDK");
+    let v = &loaded.info().versions;
+    assert_eq!(v.avutil.major, EXPECTED_AVUTIL_MAJOR);
+    assert_eq!(v.avcodec.major, EXPECTED_AVCODEC_MAJOR);
+    assert_eq!(v.avformat.major, EXPECTED_AVFORMAT_MAJOR);
+    assert_eq!(v.swscale.major, EXPECTED_SWSCALE_MAJOR);
+    assert_eq!(v.swresample.major, EXPECTED_SWRESAMPLE_MAJOR);
+
+    // 3. Runtime loading must NOT require headers (or a C compiler), and must accept direct lib-dir layout.
+    let lib_src = if sdk_root.join("lib").is_dir() {
+        sdk_root.join("lib")
+    } else {
+        sdk_root.join("bin")
+    };
+    let headerless = TempTestDir::new("runtime_no_headers");
+    let linked_lib = headerless.path.join("lib");
+    std::os::unix::fs::symlink(&lib_src, &linked_lib).expect("symlink lib dir into headerless root");
+    assert!(
+        !headerless.path.join("include").exists(),
+        "headerless runtime fixture must not contain include/"
+    );
+
+    FfmpegNative::load_from_dir(&headerless.path)
+        .expect("runtime FfmpegNative::load_from_dir must succeed without include/ headers");
+    FfmpegNative::load_from_dir(&linked_lib)
+        .expect("runtime FfmpegNative::load_from_dir must accept direct lib-dir layout without include/");
+
+    // 4. Negative control: when an SDK directory is present without include/, the test-time probe fails clearly.
+    let missing_hdr_err = verify_struct_layout_in_include_dir(&headerless.path.join("include"))
+        .expect_err("headerless SDK must fail test-time struct layout probe clearly");
+    assert!(
+        matches!(
+            missing_hdr_err,
+            FfmpegError::StructLayoutCheckFailed { ref reason, .. } if reason.contains("absent")
+        ),
+        "expected StructLayoutCheckFailed mentioning absent headers, got {missing_hdr_err:?}"
     );
 }
