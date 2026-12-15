@@ -32,7 +32,7 @@ fn opaque_blit_survives_padded_rows_and_resize() {
     for (width, height) in [(1280, 720), (1279, 720), (1279, 37), (1, 1), (1280, 720)] {
         let mut expected = pattern(width, height);
         presenter.present_rgba8(&expected, width, height).unwrap();
-        for px in expected.chunks_exact_mut(4) {
+        for px in expected.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let actual = presenter.read_back_rgba8().unwrap();

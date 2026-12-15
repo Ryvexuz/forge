@@ -106,11 +106,16 @@ fn choose_present_mode(
 
 fn choose_alpha_mode(
     modes: &[wgpu::CompositeAlphaMode],
+    prefer_premultiplied: bool,
 ) -> Result<wgpu::CompositeAlphaMode, GpuError> {
     use wgpu::CompositeAlphaMode::{Opaque, PreMultiplied};
-    [Opaque, PreMultiplied]
-        .into_iter()
-        .find(|m| modes.contains(m))
+    modes
+        .iter()
+        .copied()
+        .find(|m| *m == Opaque)
+        .or_else(|| {
+            (prefer_premultiplied && modes.contains(&PreMultiplied)).then_some(PreMultiplied)
+        })
         .or_else(|| modes.first().copied())
         .ok_or_else(|| GpuError::InvalidInput("surface has no alpha modes".into()))
 }
@@ -282,13 +287,16 @@ impl SurfacePresenter {
     ) -> Result<Self, GpuError> {
         validate_size(&ctx, width, height)?;
         let caps = surface.get_capabilities(&ctx.adapter);
-        let present_mode = choose_present_mode(
-            &caps.present_modes,
-            std::env::var("FORGE_PRESENT_MODE").ok().as_deref(),
-        )?;
-        let alpha_mode = choose_alpha_mode(&caps.alpha_modes)?;
+        let requested_mode = if cfg!(target_os = "linux") {
+            std::env::var("FORGE_PRESENT_MODE").ok()
+        } else {
+            None
+        };
+        let present_mode = choose_present_mode(&caps.present_modes, requested_mode.as_deref())?;
+        let alpha_mode = choose_alpha_mode(&caps.alpha_modes, cfg!(target_os = "linux"))?;
         let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        if std::env::var("FORGE_SURFACE_READBACK").as_deref() == Ok("1")
+        if cfg!(target_os = "linux")
+            && std::env::var("FORGE_SURFACE_READBACK").as_deref() == Ok("1")
             && caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
         {
             usage |= wgpu::TextureUsages::COPY_SRC;
@@ -339,7 +347,7 @@ impl SurfacePresenter {
         self.skipped_frames
     }
 
-    /// Reads the last captured frame in RGBA order. Capture requires
+    /// Reads the last captured frame in RGBA order. Linux capture requires
     /// FORGE_SURFACE_READBACK=1 and a surface supporting COPY_SRC.
     pub fn read_back_rgba8(&mut self) -> Result<Vec<u8>, GpuError> {
         self.readback
@@ -401,7 +409,7 @@ impl SurfacePresenter {
         Ok(())
     }
 
-    /// Uploads tight row-major RGBA8 pixels. An acquire timeout increments
+    /// Uploads tight row-major RGBA8 pixels. On Linux an acquire timeout increments
     /// [`Self::skipped_frames`] without submitting a frame.
     pub fn present_rgba8(&mut self, rgba8: &[u8], width: u32, height: u32) -> Result<(), GpuError> {
         validate_pixels(rgba8, width, height)?;
@@ -738,7 +746,7 @@ impl FrameReadback {
             bytes.truncate(height * tight);
         }
         if self.bgra {
-            for px in bytes.chunks_exact_mut(4) {
+            for px in bytes.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }
@@ -777,6 +785,34 @@ mod tests {
     }
 
     #[test]
+    fn native_handle_fields_survive_conversion() {
+        let mut display = 0u8;
+        let mut surface = 0u8;
+        let display = std::ptr::from_mut(&mut display).cast();
+        let surface = std::ptr::from_mut(&mut surface).cast();
+        let target = NativeSurfaceTarget::Wayland { display, surface };
+        let (rwh::RawDisplayHandle::Wayland(d), rwh::RawWindowHandle::Wayland(w)) =
+            target.raw().unwrap()
+        else {
+            panic!("expected Wayland handles");
+        };
+        assert_eq!(d.display.as_ptr(), display);
+        assert_eq!(w.surface.as_ptr(), surface);
+        let target = NativeSurfaceTarget::Xlib {
+            display,
+            window: 123,
+            screen: 2,
+        };
+        let (rwh::RawDisplayHandle::Xlib(d), rwh::RawWindowHandle::Xlib(w)) = target.raw().unwrap()
+        else {
+            panic!("expected Xlib handles");
+        };
+        assert_eq!(d.display.unwrap().as_ptr(), display);
+        assert_eq!(d.screen, 2);
+        assert_eq!(w.window, 123);
+    }
+
+    #[test]
     fn surface_modes_follow_capabilities_and_explicit_requests() {
         let all = [Fifo, Immediate, Mailbox];
         assert_eq!(choose_present_mode(&all, None), Ok(Mailbox));
@@ -792,13 +828,20 @@ mod tests {
         assert!(choose_present_mode(&[], None).is_err());
         assert!(choose_present_mode(&[Fifo], Some("mailbox")).is_err());
         assert!(choose_present_mode(&all, Some("unknown")).is_err());
-        assert_eq!(choose_alpha_mode(&[PreMultiplied, Opaque]), Ok(Opaque));
         assert_eq!(
-            choose_alpha_mode(&[PostMultiplied, PreMultiplied]),
+            choose_alpha_mode(&[PreMultiplied, Opaque], true),
+            Ok(Opaque)
+        );
+        assert_eq!(
+            choose_alpha_mode(&[PostMultiplied, PreMultiplied], true),
             Ok(PreMultiplied)
         );
-        assert_eq!(choose_alpha_mode(&[PreMultiplied]), Ok(PreMultiplied));
-        assert!(choose_alpha_mode(&[]).is_err());
+        assert_eq!(choose_alpha_mode(&[PreMultiplied], true), Ok(PreMultiplied));
+        assert!(choose_alpha_mode(&[], true).is_err());
+        assert_eq!(
+            choose_alpha_mode(&[PostMultiplied, PreMultiplied], false),
+            Ok(PostMultiplied)
+        );
     }
 
     #[cfg(not(windows))]

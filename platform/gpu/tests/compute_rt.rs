@@ -54,7 +54,10 @@ fn rss_from_status(status: &str) -> u64 {
             .unwrap_or_else(|| panic!("invalid {key} {field:?} in /proc/self/status"))
     };
     let rss = bytes("VmRSS:");
-    assert!(rss > 0 && rss <= bytes("VmSize:"), "implausible VmRSS {rss}");
+    assert!(
+        rss > 0 && rss <= bytes("VmSize:"),
+        "implausible VmRSS {rss}"
+    );
     rss
 }
 

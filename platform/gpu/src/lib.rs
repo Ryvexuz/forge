@@ -670,7 +670,11 @@ fn select_adapter(
         .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
         .collect();
 
-    let preference = gpu_preference(std::env::var("FORGE_GPU_PREFERENCE").ok().as_deref());
+    let preference = if cfg!(target_os = "linux") {
+        gpu_preference(std::env::var("FORGE_GPU_PREFERENCE").ok().as_deref())
+    } else {
+        wgpu::PowerPreference::HighPerformance
+    };
     let request = |force_fallback_adapter| {
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: preference,
@@ -679,32 +683,29 @@ fn select_adapter(
         }))
     };
     let mut infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+    let matches_name = |info: &wgpu::AdapterInfo| {
+        env_adapter_name
+            .as_ref()
+            .is_some_and(|name| info.name.to_ascii_lowercase().contains(name))
+    };
     // Some backends only expose their software device via request_adapter.
-    if let Some(needle) = &env_adapter_name
-        && !infos
-            .iter()
-            .any(|i| i.name.to_ascii_lowercase().contains(needle))
+    if env_adapter_name.is_some()
+        && !infos.iter().any(matches_name)
         && let Some(fallback) = request(true)
-        && fallback
-            .get_info()
-            .name
-            .to_ascii_lowercase()
-            .contains(needle)
+        && matches_name(&fallback.get_info())
     {
         infos.push(fallback.get_info());
         adapters.push(fallback);
     }
+    // Keep the backend's default device ahead of enumerated software fallbacks.
     if infos
         .iter()
-        .all(|i| is_software_adapter_info(i.device_type, &i.name))
+        .all(|i| is_software_adapter_info(i.device_type, &i.name) && !matches_name(i))
     {
-        let adapter = request(false).or_else(|| {
-            if adapters.is_empty() {
-                request(true)
-            } else {
-                None
-            }
-        });
+        let adapter = match request(false) {
+            None if adapters.is_empty() => request(true),
+            other => other,
+        };
         if let Some(adapter) = adapter {
             infos.insert(0, adapter.get_info());
             adapters.insert(0, adapter);
@@ -721,77 +722,10 @@ fn select_adapter(
     Ok(adapters.swap_remove(index))
 }
 
-#[cfg(test)]
-mod adapter_tests {
-    use super::*;
-    use wgpu::DeviceType::*;
-
-    fn info(device_type: wgpu::DeviceType, name: &str) -> wgpu::AdapterInfo {
-        wgpu::AdapterInfo {
-            name: name.into(),
-            vendor: 0,
-            device: 0,
-            device_type,
-            driver: String::new(),
-            driver_info: String::new(),
-            backend: wgpu::Backend::Vulkan,
-        }
-    }
-
-    #[test]
-    fn hardware_preference_and_name_override() {
-        let infos = [
-            info(IntegratedGpu, "Radeon"),
-            info(DiscreteGpu, "NVIDIA"),
-            info(DiscreteGpu, "llvmpipe"),
-        ];
-        let choose = |preference, name| {
-            preferred_adapter(
-                &infos,
-                name,
-                gpu_preference(preference),
-                true,
-                false,
-                BackendKind::Vulkan,
-            )
-        };
-        assert_eq!(choose(None, None), Ok(1));
-        assert_eq!(choose(Some("discrete"), None), Ok(1));
-        assert_eq!(choose(Some("integrated"), None), Ok(0));
-        assert_eq!(choose(Some("integrated"), Some("nvidia")), Ok(1));
-        assert_eq!(choose(Some("discrete"), Some("radeon")), Ok(0));
-        assert_eq!(choose(None, Some("llvmpipe")), Ok(2));
-    }
-
-    #[test]
-    fn software_only_is_explicit() {
-        let infos = [info(Cpu, "llvmpipe")];
-        let choose = |required| {
-            preferred_adapter(
-                &infos,
-                None,
-                gpu_preference(None),
-                true,
-                required,
-                BackendKind::Vulkan,
-            )
-        };
-        assert_eq!(choose(false), Ok(0));
-        assert!(matches!(
-            choose(true),
-            Err(GpuError::HardwareAdapterRequired { found }) if found.is_software_fallback
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_default_is_vulkan_only() {
-        assert_eq!(default_desktop_backends(), wgpu::Backends::VULKAN);
-    }
-}
-
 impl GpuContext {
-    /// Creates a new `GpuContext` honoring `options` and environment overrides (`WGPU_BACKEND`, `WGPU_ADAPTER_NAME`).
+    /// Creates a context honoring `options`, `WGPU_BACKEND` and `WGPU_ADAPTER_NAME`.
+    /// On Linux, `FORGE_GPU_PREFERENCE=integrated` reverses the discrete-first
+    /// hardware preference. A matching adapter name takes priority.
     pub fn new(options: GpuContextOptions) -> Result<Self, GpuError> {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         Self::init_locked(options, None, false).map(|(ctx, _)| ctx)
@@ -953,17 +887,21 @@ fn context_matches_options(ctx: &GpuContext, options: &GpuContextOptions) -> boo
         if ctx.backend != pref {
             return false;
         }
-    } else if let Some(env_b) = wgpu::Backends::from_env()
-        && !env_b.contains(ctx.backend.to_wgpu()) {
+    } else {
+        // An explicitly opened GL device cannot satisfy Linux default discovery.
+        let backends = wgpu::Backends::from_env();
+        #[cfg(target_os = "linux")]
+        let backends = Some(backends.unwrap_or_else(default_desktop_backends));
+        if backends.is_some_and(|b| !b.contains(ctx.backend.to_wgpu())) {
             return false;
         }
-    if options.preferred_backend.is_none()
-        && let Ok(needle) = std::env::var("WGPU_ADAPTER_NAME") {
+        if let Ok(needle) = std::env::var("WGPU_ADAPTER_NAME") {
             let needle = needle.trim().to_ascii_lowercase();
             if !needle.is_empty() && !ctx.adapter_info.name.to_ascii_lowercase().contains(&needle) {
                 return false;
             }
         }
+    }
     if !ctx.features.contains(options.required_features) {
         return false;
     }
@@ -1518,5 +1456,74 @@ impl GpuDevice {
         drop(data);
         buf.unmap();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+    use wgpu::DeviceType::*;
+
+    fn info(device_type: wgpu::DeviceType, name: &str) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+        }
+    }
+
+    #[test]
+    fn hardware_preference_and_name_override() {
+        let infos = [
+            info(IntegratedGpu, "Radeon"),
+            info(DiscreteGpu, "NVIDIA"),
+            info(DiscreteGpu, "llvmpipe"),
+        ];
+        let choose = |preference, name| {
+            preferred_adapter(
+                &infos,
+                name,
+                gpu_preference(preference),
+                true,
+                false,
+                BackendKind::Vulkan,
+            )
+        };
+        assert_eq!(choose(None, None), Ok(1));
+        assert_eq!(choose(Some("discrete"), None), Ok(1));
+        assert_eq!(choose(Some("integrated"), None), Ok(0));
+        assert_eq!(choose(Some("integrated"), Some("nvidia")), Ok(1));
+        assert_eq!(choose(Some("discrete"), Some("radeon")), Ok(0));
+        assert_eq!(choose(None, Some("llvmpipe")), Ok(2));
+    }
+
+    #[test]
+    fn software_only_is_explicit() {
+        let infos = [info(Cpu, "llvmpipe")];
+        let choose = |required| {
+            preferred_adapter(
+                &infos,
+                None,
+                gpu_preference(None),
+                true,
+                required,
+                BackendKind::Vulkan,
+            )
+        };
+        assert_eq!(choose(false), Ok(0));
+        assert!(matches!(
+            choose(true),
+            Err(GpuError::HardwareAdapterRequired { found }) if found.is_software_fallback
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_is_vulkan_only() {
+        assert_eq!(default_desktop_backends(), wgpu::Backends::VULKAN);
     }
 }
