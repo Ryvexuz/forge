@@ -1,4 +1,7 @@
 //! Studio's public media commands, its shared timeline and its actual CPU frame.
+#[path = "scratch/id.rs"]
+mod scratch_id;
+
 use desktop_studio::{DesktopStudioApp, studio_shell::StudioId};
 use foundation::{rng::Rng, trace};
 use timeline::{
@@ -196,12 +199,7 @@ fn ten_thousand_studio_edits_match_every_undo_and_redo() {
     });
     trace::set_enabled(false);
     assert!(pixels.iter().any(|px| *px != pixels[0]));
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path =
-        std::env::temp_dir().join(format!("studio-frame-{}-{nonce}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("studio-frame-{}.json", scratch_id::unique_id()));
     let mut file = std::fs::File::create_new(&path).unwrap();
     trace::write_chrome_json(&mut file).unwrap();
     drop(file);

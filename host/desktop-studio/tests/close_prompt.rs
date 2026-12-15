@@ -1,21 +1,15 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp, modes_ui::ModeUiAction, sim_notebook::Action, studio_shell::StudioId,
     viewport::rgb, win32_host::HostEvent as E,
 };
-use std::{fs, path::PathBuf, time::SystemTime};
+use std::{fs, path::PathBuf};
 
 const BOOK: &str = "schema=matrix-notebook-v1\n%% input\nx = 42\n";
 
 fn edited() -> (DesktopStudioApp, PathBuf) {
-    let dir = foundation::native::resolve_scratch_dir(None).join(format!(
-        "close-test-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "close-test");
     let path = dir.join("input.book");
     fs::write(&path, BOOK).unwrap();
     let mut app = DesktopStudioApp::new_cpu_preview();

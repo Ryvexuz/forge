@@ -187,15 +187,10 @@ mod tests {
 
     #[test]
     fn opening_an_untouched_paint_project_never_inserts_the_demo_stroke() {
-        let dir = foundation::native::resolve_scratch_dir(None).join(format!(
-            "recovery-paint-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "recovery-paint",
+        );
         let file = dir.join("empty.bssession");
         let mut app = DesktopStudioApp::new_cpu_preview();
         app.select_studio(StudioId::ImageTexture);

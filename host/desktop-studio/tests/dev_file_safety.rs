@@ -1,16 +1,14 @@
+mod scratch;
+
 use desktop_studio::studio_shell::DevWorkspaceState;
 use std::fs;
 use std::path::PathBuf;
 
 fn fixture(label: &str, bytes: &[u8]) -> (PathBuf, PathBuf, DevWorkspaceState) {
-    let root = foundation::native::resolve_scratch_dir(None).join(format!(
-        "dev-save-{}-{label}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let root = scratch::create_dir(
+        foundation::native::resolve_scratch_dir(None),
+        &format!("dev-save-{label}"),
+    );
     let first = root.join("core/first");
     let second = root.join("platform/second");
     fs::create_dir_all(first.join("src")).unwrap();

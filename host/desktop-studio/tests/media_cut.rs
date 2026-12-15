@@ -1,3 +1,5 @@
+mod scratch;
+
 use daw::project::Project;
 use desktop_studio::{
     DesktopStudioApp as App, modes_ui::ModeUiAction as A, orchard::project::Cut,
@@ -7,7 +9,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::SystemTime,
 };
 use timeline::time::{TICKS_PER_SECOND, Time};
 
@@ -45,15 +46,7 @@ fn click(app: &mut App, x: i32, y: i32) {
 
 // Produce a real tagged 104-frame reel and a recorded cue without a live device.
 fn project() -> PathBuf {
-    let root = foundation::native::resolve_scratch_dir(None).join(format!(
-        "cut test {} {}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&root).unwrap();
+    let root = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "cut test");
     let frame = root.join("plate.yuv");
     let mut bytes = vec![128; 768 * 432 * 3 / 2];
     bytes[..768 * 432].fill(42);

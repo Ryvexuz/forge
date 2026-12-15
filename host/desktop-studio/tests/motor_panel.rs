@@ -1,3 +1,6 @@
+#[path = "scratch/id.rs"]
+mod scratch_id;
+
 use block_sim::motor::{Scope, Tuning};
 use desktop_studio::{
     DesktopStudioApp,
@@ -76,11 +79,7 @@ fn ui_tunes_rewires_and_reopens_a_file_without_mutating_fem() {
     assert!(app.workspace.interactive.motor.trace().is_none());
     assert_eq!(trace_columns(&mut app, "edited"), 0);
     click(&mut app, 240, 286);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = resolve_scratch_file(&format!("motor-{stamp}.bsg"));
+    let path = resolve_scratch_file(&format!("motor-{}.bsg", scratch_id::unique_id()));
     app.workspace.interactive.motor.save(&path).unwrap();
     let mut fresh = MotorPanel::default();
     fresh.open(&path).unwrap();

@@ -1,3 +1,6 @@
+#[path = "scratch/id.rs"]
+mod scratch_id;
+
 use asset_db::AssetKind;
 use desktop_studio::capability_pipeline::{
     CadFemExportSpec, CapabilityPipeline, execute_real_cad_solid, execute_real_fem_solve_with_spec,
@@ -11,12 +14,8 @@ const ID: &str = "plate";
 const STEP: &str = "cad://exports/plate.step";
 
 fn output(name: &str) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
     foundation::native::resolve_scratch_dir(None)
-        .join(format!("part-{name}-{}-{nonce}", std::process::id()))
+        .join(format!("part-{name}-{}", scratch_id::unique_id()))
 }
 
 fn spec() -> CadFemExportSpec {
@@ -217,7 +216,9 @@ fn conflicting_output_and_unsuitable_destination_do_not_commit_a_part() {
         assert!(!out.exists());
         doc.db.remove_by_uri(uri).unwrap();
     }
-    fs::create_dir_all(out.join("fem_solution.json")).unwrap();
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(out.join("fem_solution.json")).unwrap();
     fs::write(out.join("plate.step"), b"last good").unwrap();
     assert!(pipeline.run_cad_fem_export(&mut doc, &job, &out).is_err());
     assert_eq!(fs::read(out.join("plate.step")).unwrap(), b"last good");

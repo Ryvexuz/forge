@@ -37,6 +37,10 @@ pub mod ui_compositor;
 pub mod viewport;
 pub mod win32_host;
 
+#[cfg(test)]
+#[path = "../tests/scratch/mod.rs"]
+mod scratch;
+
 pub use capability_pipeline::CapabilityPipeline;
 
 pub use session::{

@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp,
     engineering_project::{EngineeringProject, Support},
@@ -11,14 +13,10 @@ use live_link::MaterialSpec;
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn scratch(label: &str) -> PathBuf {
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = foundation::native::resolve_scratch_dir(None)
-        .join(format!("study {label} {} {id}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch::create_dir(
+        foundation::native::resolve_scratch_dir(None),
+        &format!("study {label}"),
+    )
 }
 fn click(app: &mut DesktopStudioApp, x: i32, y: i32) {
     for ev in [

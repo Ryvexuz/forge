@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp as App, modes_ui::ModeUiAction as Action, session::StudioSessionData,
     studio_shell::StudioId, win32_host::HostEvent,
@@ -6,20 +8,13 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::SystemTime,
 };
 
 fn dir() -> PathBuf {
-    let dir = foundation::native::resolve_scratch_dir(None).join(format!(
-        "model-session-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch::create_dir(
+        foundation::native::resolve_scratch_dir(None),
+        "model-session",
+    )
 }
 
 fn summary(app: &mut App, faces: usize, undos: usize, redos: usize) {

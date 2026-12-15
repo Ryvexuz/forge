@@ -1,14 +1,13 @@
+#[path = "scratch/id.rs"]
+mod scratch_id;
+
 use desktop_studio::{DesktopStudioApp, studio_shell::StudioId};
 use std::{fs, path::PathBuf};
 
 fn path(label: &str) -> PathBuf {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
     foundation::native::resolve_scratch_dir(None).join(format!(
-        "studio model {} {nonce} {label}.model",
-        std::process::id()
+        "studio model {} {label}.model",
+        scratch_id::unique_id()
     ))
 }
 

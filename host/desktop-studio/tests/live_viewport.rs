@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::DesktopStudioApp;
 use desktop_studio::live_viewport::{LiveViewportEngine, StudioAssetSync};
 use desktop_studio::viewport::{VIEWPORT_HEIGHT, VIEWPORT_RECT, VIEWPORT_WIDTH};
@@ -409,14 +411,7 @@ mod watched_cache {
     use std::{collections::BTreeMap, fs};
 
     fn setup(name: &str) -> (StudioAssetSync, ViewportInspectorState) {
-        let base = std::env::temp_dir().join(format!(
-            "bs-watched-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let base = crate::scratch::create_dir(std::env::temp_dir(), &format!("bs-watched-{name}"));
         let mut sync = StudioAssetSync::open(&base.join("src"), &base.join("cache")).unwrap();
         let mut inspector = ViewportInspectorState::default();
         fs::write(sync.root.join("a.png"), b"old").unwrap();

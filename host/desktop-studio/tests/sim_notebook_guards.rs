@@ -1,8 +1,10 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp as App, modes_ui::ModeUiAction as Ui, motor_panel::MotorAction,
     sim_notebook::Action as A, studio_shell::StudioId, win32_host::HostEvent as E,
 };
-use std::{fs, process::Command, time::SystemTime};
+use std::{fs, process::Command};
 
 #[test]
 fn requires_explicit_local_file_and_rejects_unbounded_or_invalid_work() {
@@ -27,14 +29,7 @@ fn requires_explicit_local_file_and_rejects_unbounded_or_invalid_work() {
                 .contains("--notebook")
         );
     }
-    let dir = foundation::native::resolve_scratch_dir(None).join(format!(
-        "guard-{}",
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "guard");
     let good = dir.join("sample.book");
     let source = "schema=matrix-notebook-v1\r\n%% first\r\nx=12\r\n%% second\r\ny=2*x\r\n%% third\r\nz=y+1\r\n";
     fs::write(&good, source).unwrap();

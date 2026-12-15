@@ -1,9 +1,11 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp as App, modes_ui::ModeUiAction, sim_notebook::Action, studio_shell::StudioId,
     viewport::rgb, win32_host::HostEvent as E,
 };
 use matrix_lang::TUTORIAL;
-use std::{fs, path::Path, process::Command, time::SystemTime};
+use std::{fs, path::Path, process::Command};
 
 fn click(app: &mut App, x: i32, y: i32) {
     for event in [
@@ -114,10 +116,9 @@ fn spectrum(app: &mut App, dir: &Path, name: &str, wide: bool) {
 fn tutorial_edit_invalidation_history_and_fresh_process() {
     let mut app = App::new_cpu_preview();
     app.select_studio(StudioId::SimAnalysis);
-    let scratch = foundation::native::resolve_scratch_dir(None);
     let expected = TUTORIAL.replace("\r\n", "\n").replace("65, 110", "65, 245");
-    if let Ok(id) = std::env::var("STUDIO_NOTEBOOK_TEST_CHILD") {
-        let dir = scratch.join(format!("sim-{}", id.parse::<u128>().unwrap()));
+    if let Some(dir) = std::env::var_os("STUDIO_NOTEBOOK_TEST_CHILD") {
+        let dir = std::path::PathBuf::from(dir);
         let saved = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -131,12 +132,7 @@ fn tutorial_edit_invalidation_history_and_fresh_process() {
         spectrum(&mut app, &dir, "fresh", true);
         return;
     }
-    let id = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = scratch.join(format!("sim-{id}"));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "sim");
     let path = dir.join("tutorial.book");
     fs::write(&path, TUTORIAL).unwrap();
     app.open_notebook(&path).unwrap();
@@ -236,7 +232,7 @@ fn tutorial_edit_invalidation_history_and_fresh_process() {
     spectrum(&mut app, &dir, "reopened", true);
     let process = Command::new(std::env::current_exe().unwrap())
         .args(["--test-threads=1", "--nocapture"])
-        .env("STUDIO_NOTEBOOK_TEST_CHILD", id.to_string())
+        .env("STUDIO_NOTEBOOK_TEST_CHILD", &dir)
         .output()
         .unwrap();
     println!(

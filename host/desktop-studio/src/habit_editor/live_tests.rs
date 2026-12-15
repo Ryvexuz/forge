@@ -18,15 +18,8 @@ fn at(start: Instant, n: u64, hz: u64) -> Instant {
 }
 
 fn setup() -> (DesktopStudioApp, PathBuf, Vec<i16>) {
-    let dir = foundation::native::resolve_scratch_dir(None).join(format!(
-        "habit-live-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let dir =
+        crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), "habit-live");
     let samples: Vec<i16> = (0..997i16).flat_map(|v| [200 + v, -1400 - v]).collect();
     fs::write(
         dir.join("master.wav"),

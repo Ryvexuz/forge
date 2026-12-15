@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp,
     capability_pipeline::{execute_real_eda_drc, execute_real_eda_gerber},
@@ -68,14 +70,10 @@ fn floating_copper_and_moved_pads_cannot_be_silently_accepted() {
     assert!(execute_real_eda_drc(&mut eda).is_err());
 }
 fn scratch(label: &str) -> PathBuf {
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let p = foundation::native::resolve_scratch_dir(None)
-        .join(format!("board {label} {} {t}", std::process::id()));
-    fs::create_dir_all(&p).unwrap();
-    p
+    scratch::create_dir(
+        foundation::native::resolve_scratch_dir(None),
+        &format!("board {label}"),
+    )
 }
 
 fn click(app: &mut DesktopStudioApp, x: i32, y: i32) {

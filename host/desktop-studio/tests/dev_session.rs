@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::{DesktopStudioApp, modes_ui::ModeUiAction, studio_shell::StudioId};
 use std::{env, fs, process::Command};
 
@@ -12,15 +14,7 @@ fn app() -> DesktopStudioApp {
 fn bookmark_reopens_saved_source_and_refuses_stale_or_dirty_buffers() {
     const CHILD: &str = "STUDIO_DEV_SESSION_FIXTURE";
     if env::var_os(CHILD).is_none() {
-        let dir = foundation::native::resolve_scratch_dir(None).join(format!(
-            "dev-session-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "dev-session");
         let root = dir.join("projects/forge");
         let pkg = root.join("core/widget");
         fs::create_dir_all(pkg.join("src")).unwrap();

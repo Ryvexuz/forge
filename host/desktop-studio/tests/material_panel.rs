@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::{DesktopStudioApp as App, studio_shell::StudioId, win32_host::HostEvent as E};
 
 fn click(app: &mut App, x: i32, y: i32) {
@@ -75,14 +77,8 @@ fn wire_rewire_and_reject_a_cycle_without_losing_the_live_canvas() {
 use std::{fs, path::PathBuf};
 
 fn project() -> PathBuf {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = foundation::native::resolve_scratch_dir(None)
-        .join(format!("graph-panel-{}-{unique}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir.join("panel.bssession")
+    scratch::create_dir(foundation::native::resolve_scratch_dir(None), "graph-panel")
+        .join("panel.bssession")
 }
 
 fn snapshot(app: &mut App, path: &std::path::Path) {

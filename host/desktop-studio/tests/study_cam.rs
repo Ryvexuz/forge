@@ -1,15 +1,13 @@
+mod scratch;
+
 use desktop_studio::{DesktopStudioApp, viewport::rgb, win32_host::HostEvent};
 use std::{fs, path::PathBuf};
 
 fn work(label: &str) -> PathBuf {
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = foundation::native::resolve_scratch_dir(None)
-        .join(format!("CAM {label} {} {id}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    scratch::create_dir(
+        foundation::native::resolve_scratch_dir(None),
+        &format!("CAM {label}"),
+    )
 }
 
 #[test]

@@ -1,10 +1,11 @@
+mod scratch;
+
 use compositor::{ChromaKeyParams, ColorWheelsGrade, TrackBox};
 use desktop_studio::{compositing::CompositeProject, resolve_studio_ffmpeg};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use timeline::time::{Rate, Time};
 
@@ -20,7 +21,7 @@ const ROI: TrackBox = TrackBox {
 
 // Generate an original moving textured surface and encode it in Studio's SDR profile.
 fn fixture() -> PathBuf {
-    let scratch = std::env::var_os("FORGE_SCRATCH_DIR")
+    let parent = std::env::var_os("FORGE_SCRATCH_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,15 +30,7 @@ fn fixture() -> PathBuf {
                 .unwrap()
                 .join("scratch")
         });
-    let dir = scratch.join(format!(
-        "composite-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch::create_dir(parent, "composite");
     println!("tracked composite fixture {}", dir.display());
     let mut yuv = Vec::new();
     for (dx, dy) in MOTION {

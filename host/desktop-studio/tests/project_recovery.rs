@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp as App,
     modes_ui::ModeUiAction as Action,
@@ -13,16 +15,8 @@ use std::{
 };
 
 fn project() -> PathBuf {
-    let path = foundation::native::resolve_scratch_dir(None).join(format!(
-        "recovery-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&path).unwrap();
-    path.join("scene.bssession")
+    scratch::create_dir(foundation::native::resolve_scratch_dir(None), "recovery")
+        .join("scene.bssession")
 }
 
 #[test]

@@ -1,3 +1,5 @@
+mod scratch;
+
 use desktop_studio::{
     DesktopStudioApp as App, modes_ui::ModeUiAction as UI, studio_shell::StudioMode,
     win32_host::HostEvent as E,
@@ -5,14 +7,7 @@ use desktop_studio::{
 use std::{fs, process::Command};
 
 fn unique_dir() -> std::path::PathBuf {
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = foundation::native::resolve_scratch_dir(None)
-        .join(format!("habit-{}-{suffix}", std::process::id()));
-    fs::create_dir_all(&path).unwrap();
-    path
+    scratch::create_dir(foundation::native::resolve_scratch_dir(None), "habit")
 }
 
 fn click(app: &mut App, x: i32, y: i32) {

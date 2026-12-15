@@ -1,3 +1,5 @@
+mod scratch;
+
 use daw::{
     decode_pcm16_wav,
     project::{Point, Project, Strip},
@@ -6,7 +8,7 @@ use desktop_studio::{
     DesktopStudioApp as App, modes_ui::ModeUiAction as A, studio_shell::StudioId,
     win32_host::HostEvent,
 };
-use std::{fs, path::Path, process::Command, time::SystemTime};
+use std::{fs, path::Path, process::Command};
 use timeline::time::Time;
 
 #[test]
@@ -49,15 +51,7 @@ fn pcm(dir: &Path, name: &str) -> Vec<[i16; 2]> {
 
 #[test]
 fn edits_survive_mode_changes_and_reopen_with_exact_direct_echo_and_mute() {
-    let root = foundation::native::resolve_scratch_dir(None).join(format!(
-        "audio mix {} {}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&root).unwrap();
+    let root = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "audio mix");
     let input = root.join("input.daw");
     let wrong = root.join("other.daw");
     let at = |n| Time::from_samples(n, 48000).unwrap();
