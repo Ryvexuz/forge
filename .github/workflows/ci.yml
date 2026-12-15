@@ -51,11 +51,12 @@ jobs:
           "FORGE_NATIVE_ROOT=$nativeRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "FORGE_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Cache native dependencies
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Restore native dependencies
+        id: native-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ github.workspace }}/shared/native
-          key: native-${{ runner.os }}-${{ hashFiles('projects/forge/native/manifest.toml', 'projects/forge/platform/color/native/**', 'projects/forge/domains/cad/brep-kernel/native/**') }}
+          key: native-${{ runner.os }}-${{ hashFiles('projects/forge/native/manifest.toml', 'projects/forge/scripts/native_deps.py') }}
           restore-keys: |
             native-${{ runner.os }}-
       - name: Cache Cargo target
@@ -76,6 +77,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Bridge builders and debugger tests can add files outside the SDK receipts.
+      - name: Cache verified SDKs before building bridges
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ github.workspace }}/shared/native
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
       - name: Build OCIO C-ABI bridge
         shell: pwsh
         run: |
