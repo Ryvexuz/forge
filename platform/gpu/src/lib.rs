@@ -16,7 +16,7 @@ pub use nedo_compute::{
     NedoGpuStepOutput, dispatch_2d,
 };
 pub use pollster;
-pub use presenter::SurfacePresenter;
+pub use presenter::{NativeSurfaceTarget, SurfacePresenter};
 pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
 pub use rt_types::{
     AccelBuildStats, GpuAddressMode, GpuTextureAtlas, GpuTextureDesc, GpuTextureFilter,
@@ -517,7 +517,11 @@ pub(crate) fn default_desktop_backends() -> wgpu::Backends {
         // loads vendor OpenGL ICDs (e.g. atio6axx.dll) that can raise 0xC0000409 on process exit.
         wgpu::Backends::VULKAN | wgpu::Backends::DX12
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        wgpu::Backends::VULKAN
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::GL
     }
@@ -569,17 +573,58 @@ fn summarize_adapter(fallback_backend: BackendKind, info: &wgpu::AdapterInfo) ->
     }
 }
 
-fn adapter_rank(info: &wgpu::AdapterInfo) -> u8 {
-    if is_software_adapter_info(info.device_type, &info.name) {
-        return 0;
+fn gpu_preference(value: Option<&str>) -> wgpu::PowerPreference {
+    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("integrated")) {
+        wgpu::PowerPreference::LowPower
+    } else {
+        wgpu::PowerPreference::HighPerformance
     }
-    match info.device_type {
-        wgpu::DeviceType::DiscreteGpu => 4,
-        wgpu::DeviceType::IntegratedGpu => 3,
-        wgpu::DeviceType::VirtualGpu => 2,
-        wgpu::DeviceType::Other => 1,
-        wgpu::DeviceType::Cpu => 0,
+}
+
+fn preferred_adapter(
+    infos: &[wgpu::AdapterInfo],
+    name: Option<&str>,
+    preference: wgpu::PowerPreference,
+    prefer_vulkan: bool,
+    require_hardware: bool,
+    fallback_backend: BackendKind,
+) -> Result<usize, GpuError> {
+    use wgpu::DeviceType;
+    let named = name.and_then(|needle| {
+        infos
+            .iter()
+            .position(|info| info.name.to_ascii_lowercase().contains(needle))
+    });
+    let index = named
+        .or_else(|| {
+            infos
+                .iter()
+                .enumerate()
+                .filter(|(_, info)| !is_software_adapter_info(info.device_type, &info.name))
+                .max_by_key(|(_, info)| {
+                    let integrated = preference == wgpu::PowerPreference::LowPower;
+                    let rank = match info.device_type {
+                        DeviceType::DiscreteGpu if !integrated => 4,
+                        DeviceType::IntegratedGpu if integrated => 4,
+                        DeviceType::DiscreteGpu | DeviceType::IntegratedGpu => 3,
+                        DeviceType::VirtualGpu => 2,
+                        DeviceType::Other => 1,
+                        DeviceType::Cpu => 0,
+                    };
+                    (prefer_vulkan && info.backend == wgpu::Backend::Vulkan, rank)
+                })
+                .map(|(index, _)| index)
+        })
+        .unwrap_or(0);
+    let info = infos
+        .get(index)
+        .ok_or(GpuError::NoAdapter(fallback_backend))?;
+    if require_hardware && is_software_adapter_info(info.device_type, &info.name) {
+        return Err(GpuError::HardwareAdapterRequired {
+            found: summarize_adapter(fallback_backend, info),
+        });
     }
+    Ok(index)
 }
 
 fn select_adapter(
@@ -623,103 +668,124 @@ fn select_adapter(
         .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
         .collect();
 
-    if let Some(ref needle) = env_adapter_name {
-        if let Some(idx) = adapters
-            .iter()
-            .position(|a| a.get_info().name.to_ascii_lowercase().contains(needle))
-        {
-            let chosen = adapters.swap_remove(idx);
-            let info = chosen.get_info();
-            if require_hardware && is_software_adapter_info(info.device_type, &info.name) {
-                return Err(GpuError::HardwareAdapterRequired {
-                    found: summarize_adapter(fallback_backend, &info),
-                });
-            }
-            return Ok(chosen);
-        }
-        if let Some(fallback) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+    let preference = gpu_preference(std::env::var("FORGE_GPU_PREFERENCE").ok().as_deref());
+    let request = |force_fallback_adapter| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: preference,
             compatible_surface: surface,
-            force_fallback_adapter: true,
-        })) {
-            let info = fallback.get_info();
-            if info.name.to_ascii_lowercase().contains(needle) {
-                if require_hardware && is_software_adapter_info(info.device_type, &info.name) {
-                    return Err(GpuError::HardwareAdapterRequired {
-                        found: summarize_adapter(fallback_backend, &info),
-                    });
-                }
-                return Ok(fallback);
-            }
-        }
-    }
-
-    // Prefer hardware adapters (Vulkan discrete/integrated first when backends weren't pinned).
-    if !explicit_backend_selection
-        && let Some(vk_hw) = adapters
+            force_fallback_adapter,
+        }))
+    };
+    let mut infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
+    // Some backends only expose their software device via request_adapter.
+    if let Some(needle) = &env_adapter_name
+        && !infos
             .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                let info = a.get_info();
-                info.backend == wgpu::Backend::Vulkan
-                    && !is_software_adapter_info(info.device_type, &info.name)
-            })
-            .max_by_key(|(_, a)| adapter_rank(&a.get_info()))
-            .map(|(i, _)| i)
-        {
-            return Ok(adapters.swap_remove(vk_hw));
-        }
-
-    if let Some(hw_idx) = adapters
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| {
-            let info = a.get_info();
-            !is_software_adapter_info(info.device_type, &info.name)
-        })
-        .max_by_key(|(_, a)| adapter_rank(&a.get_info()))
-        .map(|(i, _)| i)
+            .any(|i| i.name.to_ascii_lowercase().contains(needle))
+        && let Some(fallback) = request(true)
+        && fallback
+            .get_info()
+            .name
+            .to_ascii_lowercase()
+            .contains(needle)
     {
-        return Ok(adapters.swap_remove(hw_idx));
+        infos.push(fallback.get_info());
+        adapters.push(fallback);
     }
-
-    if let Some(hw) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: surface,
-        force_fallback_adapter: false,
-    })) {
-        let info = hw.get_info();
-        if !is_software_adapter_info(info.device_type, &info.name) {
-            return Ok(hw);
-        }
-        if require_hardware {
-            return Err(GpuError::HardwareAdapterRequired {
-                found: summarize_adapter(fallback_backend, &info),
-            });
-        }
-        return Ok(hw);
-    }
-
-    // Only software fallback adapters remain.
-    let sw = adapters
-        .into_iter()
-        .next()
-        .or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: surface,
-                force_fallback_adapter: true,
-            }))
-        })
-        .ok_or(GpuError::NoAdapter(fallback_backend))?;
-
-    let info = sw.get_info();
-    if require_hardware && is_software_adapter_info(info.device_type, &info.name) {
-        return Err(GpuError::HardwareAdapterRequired {
-            found: summarize_adapter(fallback_backend, &info),
+    if infos
+        .iter()
+        .all(|i| is_software_adapter_info(i.device_type, &i.name))
+    {
+        let adapter = request(false).or_else(|| {
+            if adapters.is_empty() {
+                request(true)
+            } else {
+                None
+            }
         });
+        if let Some(adapter) = adapter {
+            infos.insert(0, adapter.get_info());
+            adapters.insert(0, adapter);
+        }
     }
-    Ok(sw)
+    let index = preferred_adapter(
+        &infos,
+        env_adapter_name.as_deref(),
+        preference,
+        !explicit_backend_selection,
+        require_hardware,
+        fallback_backend,
+    )?;
+    Ok(adapters.swap_remove(index))
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    use super::*;
+    use wgpu::DeviceType::*;
+
+    fn info(device_type: wgpu::DeviceType, name: &str) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.into(),
+            vendor: 0,
+            device: 0,
+            device_type,
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+        }
+    }
+
+    #[test]
+    fn hardware_preference_and_name_override() {
+        let infos = [
+            info(IntegratedGpu, "Radeon"),
+            info(DiscreteGpu, "NVIDIA"),
+            info(DiscreteGpu, "llvmpipe"),
+        ];
+        let choose = |preference, name| {
+            preferred_adapter(
+                &infos,
+                name,
+                gpu_preference(preference),
+                true,
+                false,
+                BackendKind::Vulkan,
+            )
+        };
+        assert_eq!(choose(None, None), Ok(1));
+        assert_eq!(choose(Some("discrete"), None), Ok(1));
+        assert_eq!(choose(Some("integrated"), None), Ok(0));
+        assert_eq!(choose(Some("integrated"), Some("nvidia")), Ok(1));
+        assert_eq!(choose(Some("discrete"), Some("radeon")), Ok(0));
+        assert_eq!(choose(None, Some("llvmpipe")), Ok(2));
+    }
+
+    #[test]
+    fn software_only_is_explicit() {
+        let infos = [info(Cpu, "llvmpipe")];
+        let choose = |required| {
+            preferred_adapter(
+                &infos,
+                None,
+                gpu_preference(None),
+                true,
+                required,
+                BackendKind::Vulkan,
+            )
+        };
+        assert_eq!(choose(false), Ok(0));
+        assert!(matches!(
+            choose(true),
+            Err(GpuError::HardwareAdapterRequired { found }) if found.is_software_fallback
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_is_vulkan_only() {
+        assert_eq!(default_desktop_backends(), wgpu::Backends::VULKAN);
+    }
 }
 
 impl GpuContext {
