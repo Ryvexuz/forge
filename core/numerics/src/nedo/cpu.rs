@@ -4,7 +4,7 @@ use crate::NumericsError;
 
 use super::graph::MeshGraphCsr;
 use super::weights::{
-    NedoWeights, NEDO_WIDTH, OFF_B1, OFF_B2, OFF_B3, OFF_B4, OFF_BD1, OFF_BD2, OFF_BP, OFF_BS1,
+    NEDO_WIDTH, NedoWeights, OFF_B1, OFF_B2, OFF_B3, OFF_B4, OFF_BD1, OFF_BD2, OFF_BP, OFF_BS1,
     OFF_BS2, OFF_N1_B, OFF_N1_G, OFF_N2_B, OFF_N2_G, OFF_OUT_B, OFF_OUT_G, OFF_W1, OFF_W2, OFF_W3,
     OFF_W4, OFF_WD1, OFF_WD2, OFF_WP, OFF_WS1, OFF_WS2,
 };
@@ -146,8 +146,8 @@ fn erf_f32(x: f32) -> f32 {
     let s = if x >= 0.0 { 1.0 } else { -1.0 };
     let ax = x.abs();
     let t = 1.0 / (1.0 + 0.3275911 * ax);
-    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
-        + 0.254829592)
+    let poly = ((((1.061_405_4 * t - 1.453_152_1) * t + 1.421_413_8) * t - 0.284_496_72) * t
+        + 0.254_829_6)
         * t;
     s * (1.0 - poly * (-ax * ax).exp())
 }
@@ -174,6 +174,9 @@ fn layer_norm_96(x: &[f32; NEDO_WIDTH], gamma: &[f32], beta: &[f32], out: &mut [
         out[j] = (x[j] - mean) * inv_std * gamma[j] + beta[j];
     }
 }
+
+/// Optional post-step projection/truncation callback `(positions, prev_positions)`.
+pub type PostStepProject<'a> = &'a mut dyn FnMut(&mut [[f32; 3]], &[[f32; 3]]);
 
 /// Pure-Rust FP32 reference implementation of the `2026-12-05` NeDO learned optimizer (`khis=1`).
 #[derive(Debug, Clone)]
@@ -207,7 +210,11 @@ impl NedoCpuOptimizer {
         history: &mut NedoHistory,
     ) -> Result<NedoStepResult, NumericsError> {
         let n = graph.n_verts;
-        if gradient.len() != n || pinned.len() != n || history.last_grad.len() != n || history.last_update.len() != n {
+        if gradient.len() != n
+            || pinned.len() != n
+            || history.last_grad.len() != n
+            || history.last_update.len() != n
+        {
             return Err(NumericsError::DimensionMismatch {
                 expected: format!("{n} vertices"),
                 got: format!(
@@ -220,7 +227,9 @@ impl NedoCpuOptimizer {
             });
         }
         if !self.config.initial_scale.is_finite() || self.config.initial_scale <= 0.0 {
-            return Err(NumericsError::InvalidInput("initial_scale must be finite and > 0"));
+            return Err(NumericsError::InvalidInput(
+                "initial_scale must be finite and > 0",
+            ));
         }
 
         let mut raw_grad = vec![[0.0_f32; 3]; n];
@@ -234,21 +243,23 @@ impl NedoCpuOptimizer {
             }
             n_free += 1;
             let mut g = gradient[i];
-            for c in 0..3 {
-                if !g[c].is_finite() {
+            for comp in &mut g {
+                if !comp.is_finite() {
                     match self.config.grad_policy {
                         GradSanitizePolicy::RejectNonFinite => {
-                            return Err(NumericsError::InvalidInput("non-finite gradient in NeDO step"));
+                            return Err(NumericsError::InvalidInput(
+                                "non-finite gradient in NeDO step",
+                            ));
                         }
                         GradSanitizePolicy::ZeroNonFinite => {
-                            g[c] = 0.0;
+                            *comp = 0.0;
                             sanitized_nonfinite += 1;
                         }
                     }
                 } else {
-                    g[c] = g[c].clamp(-1.0e18, 1.0e18);
+                    *comp = comp.clamp(-1.0e18, 1.0e18);
                 }
-                peak = peak.max(g[c].abs());
+                peak = peak.max(comp.abs());
             }
             raw_grad[i] = g;
         }
@@ -271,7 +282,11 @@ impl NedoCpuOptimizer {
 
         let mut directions = vec![[0.0_f32; 3]; n];
         let mut ctrl_acc = [0.0_f32; 3];
-        let octants = if self.config.reflection_equivariance { 8usize } else { 1usize };
+        let octants = if self.config.reflection_equivariance {
+            8usize
+        } else {
+            1usize
+        };
 
         for oct in 0..octants {
             let sgn = if self.config.reflection_equivariance {
@@ -546,6 +561,9 @@ impl NedoCpuOptimizer {
 
     /// Minimizes any smooth-to-C^1 nodal objective `E(X)` given a gradient+energy evaluator and
     /// an optional projection/truncation callback `(positions, prev_positions)`.
+    // Public API mirrors `minimize_energy_verified` and existing callers; bundling parameters
+    // would break downstream signatures.
+    #[allow(clippy::too_many_arguments)]
     pub fn minimize_energy<F>(
         &self,
         graph: &MeshGraphCsr,
@@ -554,7 +572,7 @@ impl NedoCpuOptimizer {
         max_iters: usize,
         grad_tol: f32,
         mut eval_energy_grad: F,
-        mut post_step_project: Option<&mut dyn FnMut(&mut [[f32; 3]], &[[f32; 3]])>,
+        mut post_step_project: Option<PostStepProject<'_>>,
     ) -> Result<NedoMinimizeReport, NumericsError>
     where
         F: FnMut(&[[f32; 3]], &mut [[f32; 3]]) -> f32,
@@ -620,7 +638,9 @@ impl NedoCpuOptimizer {
 
             cur_energy = eval_energy_grad(positions, &mut grad);
             if !cur_energy.is_finite() {
-                return Err(NumericsError::InvalidInput("non-finite energy during minimization"));
+                return Err(NumericsError::InvalidInput(
+                    "non-finite energy during minimization",
+                ));
             }
             cur_grad_rms = try_compute_free_rms(&grad, pinned)?;
             iters_done = iter + 1;
@@ -658,7 +678,7 @@ impl NedoCpuOptimizer {
         grad_tol: f32,
         vf_cfg: NedoVerifyFallbackConfig,
         mut eval_energy_grad: F,
-        mut post_step_project: Option<&mut dyn FnMut(&mut [[f32; 3]], &[[f32; 3]])>,
+        mut post_step_project: Option<PostStepProject<'_>>,
     ) -> Result<NedoVerifiedReport, NumericsError>
     where
         F: FnMut(&[[f32; 3]], &mut [[f32; 3]]) -> f32,
@@ -763,8 +783,7 @@ impl NedoCpuOptimizer {
                         }
                     }
                     let sufficient = if g_dot_dx < 0.0 {
-                        (e_cand as f64)
-                            <= (e_ref as f64) + (vf_cfg.armijo_c1 as f64) * g_dot_dx
+                        (e_cand as f64) <= (e_ref as f64) + (vf_cfg.armijo_c1 as f64) * g_dot_dx
                     } else if win_len > 1 {
                         e_cand < e_ref
                     } else {
@@ -914,7 +933,9 @@ impl NedoCpuOptimizer {
                     let e_fb = eval_energy_grad(&cand_pos, &mut cand_grad);
                     if e_fb.is_finite()
                         && try_compute_free_rms(&cand_grad, pinned).is_ok()
-                        && (e_fb as f64) <= (cur_energy as f64) + (vf_cfg.armijo_c1 as f64) * (alpha as f64) * slope
+                        && (e_fb as f64)
+                            <= (cur_energy as f64)
+                                + (vf_cfg.armijo_c1 as f64) * (alpha as f64) * slope
                     {
                         prev_fb_grad.copy_from_slice(&grad);
                         history.last_grad.copy_from_slice(&grad);
@@ -979,7 +1000,13 @@ impl NedoCpuOptimizer {
 // in [-1, 1]. Preserve the normal path's single reciprocal and rounding.
 fn rms_normalizer(peak: f32) -> impl Fn(f32) -> f32 + Copy {
     let inv_peak = 1.0 / peak.max(TINY_F32);
-    move |x| if peak.is_subnormal() { x / peak } else { x * inv_peak }
+    move |x| {
+        if peak.is_subnormal() {
+            x / peak
+        } else {
+            x * inv_peak
+        }
+    }
 }
 
 /// Computes overflow-safe free-vertex gradient RMS matching PyTorch/WGSL NeDO normalization,

@@ -1,8 +1,8 @@
 use core::f64::consts::PI;
-use numerics::dense::{DMatrix, DVector};
-use numerics::fft::{fft, fft_std, ifft, Complex, FftPlan, FftPlanF32};
-use numerics::sparse::{CsrMatrix, SparseCholeskyFactor};
 use numerics::NumericsError;
+use numerics::dense::{DMatrix, DVector};
+use numerics::fft::{Complex, FftPlan, FftPlanF32, fft, fft_std, ifft};
+use numerics::sparse::{CsrMatrix, SparseCholeskyFactor};
 
 fn build_spd_matrix(n: usize) -> DMatrix {
     let mut a = DMatrix::zeros(n, n);
@@ -76,44 +76,81 @@ fn adversarial_singular_ill_conditioned_and_nonfinite_rejected() {
     }
     let b = DVector::from_vec(vec![1.0; n]);
     assert_eq!(sing.lu_faer().unwrap_err(), NumericsError::SingularMatrix);
-    assert_eq!(sing.solve_lu_faer(&b).unwrap_err(), NumericsError::SingularMatrix);
-    assert_eq!(sing.solve_qr_least_squares_faer(&b).unwrap_err(), NumericsError::SingularMatrix);
+    assert_eq!(
+        sing.solve_lu_faer(&b).unwrap_err(),
+        NumericsError::SingularMatrix
+    );
+    assert_eq!(
+        sing.solve_qr_least_squares_faer(&b).unwrap_err(),
+        NumericsError::SingularMatrix
+    );
 
     // 2. Severely ill-conditioned matrix (ratio 1e-16 below pivot_tol 1e-14) -> Err(SingularMatrix)
     let mut ill = DMatrix::identity(4);
     ill[(3, 3)] = 1e-16;
     let b4 = DVector::from_vec(vec![1.0; 4]);
-    assert_eq!(ill.solve_lu_faer(&b4).unwrap_err(), NumericsError::SingularMatrix);
+    assert_eq!(
+        ill.solve_lu_faer(&b4).unwrap_err(),
+        NumericsError::SingularMatrix
+    );
 
     // 3. Non-finite entries -> Err(InvalidInput)
     let mut nan_mat = DMatrix::identity(3);
     nan_mat[(1, 2)] = f64::NAN;
     let b3 = DVector::from_vec(vec![1.0; 3]);
-    assert!(matches!(nan_mat.lu_faer(), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(nan_mat.cholesky_faer(), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(nan_mat.svd_faer(), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(nan_mat.symmetric_eigen_faer(), Err(NumericsError::InvalidInput(_))));
+    assert!(matches!(
+        nan_mat.lu_faer(),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        nan_mat.cholesky_faer(),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        nan_mat.svd_faer(),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        nan_mat.symmetric_eigen_faer(),
+        Err(NumericsError::InvalidInput(_))
+    ));
 
     let mut inf_rhs = b3.clone();
     inf_rhs.data[0] = f64::INFINITY;
-    assert!(matches!(DMatrix::identity(3).solve_lu_faer(&inf_rhs), Err(NumericsError::InvalidInput(_))));
+    assert!(matches!(
+        DMatrix::identity(3).solve_lu_faer(&inf_rhs),
+        Err(NumericsError::InvalidInput(_))
+    ));
 
     // 4. Indefinite matrix -> Err(NotPositiveDefinite) on dense & sparse Cholesky
     let indef = DMatrix::from_row_major(2, 2, vec![1.0, 2.0, 2.0, 1.0]).unwrap();
-    assert_eq!(indef.cholesky_faer().unwrap_err(), NumericsError::NotPositiveDefinite);
+    assert_eq!(
+        indef.cholesky_faer().unwrap_err(),
+        NumericsError::NotPositiveDefinite
+    );
 
     let sp_singular = CsrMatrix::from_triplets(3, 3, &[(0, 0, 2.0), (1, 1, 2.0)]).unwrap();
-    assert_eq!(sp_singular.cholesky_solve_faer(&b3).unwrap_err(), NumericsError::NotPositiveDefinite);
-    assert_eq!(sp_singular.lu_solve_faer(&b3).unwrap_err(), NumericsError::SingularMatrix);
+    assert_eq!(
+        sp_singular.cholesky_solve_faer(&b3).unwrap_err(),
+        NumericsError::NotPositiveDefinite
+    );
+    assert_eq!(
+        sp_singular.lu_solve_faer(&b3).unwrap_err(),
+        NumericsError::SingularMatrix
+    );
 
     // 5. Sparse SPD direct solve + reusable factor parity
     let sp_spd = CsrMatrix::from_triplets(
         3,
         3,
         &[
-            (0, 0, 4.0), (0, 1, -1.0),
-            (1, 0, -1.0), (1, 1, 4.0), (1, 2, -1.0),
-            (2, 1, -1.0), (2, 2, 4.0),
+            (0, 0, 4.0),
+            (0, 1, -1.0),
+            (1, 0, -1.0),
+            (1, 1, 4.0),
+            (1, 2, -1.0),
+            (2, 1, -1.0),
+            (2, 2, 4.0),
         ],
     )
     .unwrap();
@@ -130,8 +167,14 @@ fn adversarial_singular_ill_conditioned_and_nonfinite_rejected() {
 #[test]
 fn adversarial_fft_zero_size_and_non_power_of_two() {
     // 1. Zero-size FFT rejected cleanly
-    assert!(matches!(FftPlan::new(0), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(FftPlanF32::new(0), Err(NumericsError::InvalidInput(_))));
+    assert!(matches!(
+        FftPlan::new(0),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        FftPlanF32::new(0),
+        Err(NumericsError::InvalidInput(_))
+    ));
     assert!(matches!(fft(&[]), Err(NumericsError::InvalidInput(_))));
     assert!(matches!(fft_std(&[]), Err(NumericsError::InvalidInput(_))));
 
@@ -152,7 +195,10 @@ fn adversarial_fft_zero_size_and_non_power_of_two() {
             })
             .collect();
         if !n.is_power_of_two() {
-            assert!(matches!(fft_std(&signal), Err(NumericsError::InvalidInput(_))));
+            assert!(matches!(
+                fft_std(&signal),
+                Err(NumericsError::InvalidInput(_))
+            ));
         }
 
         let spec = fft(&signal).unwrap();
@@ -201,32 +247,100 @@ fn adversarial_sparse_ode_optimize_dense_nan_and_zero_diag() {
     );
     let spd2 = CsrMatrix::from_triplets(2, 2, &[(0, 0, 2.0), (1, 1, 3.0)]).unwrap();
     let nan2 = DVector::from_vec(vec![f64::NAN, 1.0]);
-    assert!(matches!(spd2.cg_solve(&nan2, 1e-10, 50), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(spd2.cg_solve(&b2, f64::NAN, 50), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(spd2.bicgstab_solve(&nan2, 1e-10, 50), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(spd2.mul_vec(&nan2), Err(NumericsError::InvalidInput(_))));
+    assert!(matches!(
+        spd2.cg_solve(&nan2, 1e-10, 50),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        spd2.cg_solve(&b2, f64::NAN, 50),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        spd2.bicgstab_solve(&nan2, 1e-10, 50),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        spd2.mul_vec(&nan2),
+        Err(NumericsError::InvalidInput(_))
+    ));
 
     // 2. Dense std reference paths reject NaN
     let mut nan_mat = DMatrix::identity(2);
     nan_mat[(0, 1)] = f64::NAN;
-    assert!(matches!(nan_mat.cholesky_std(), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(DMatrix::identity(2).solve_lu_std(&nan2), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(DMatrix::identity(2).solve_cholesky_std(&nan2), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(nan_mat.symmetric_eigen_jacobi(1e-10, 20), Err(NumericsError::InvalidInput(_))));
+    assert!(matches!(
+        nan_mat.cholesky_std(),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        DMatrix::identity(2).solve_lu_std(&nan2),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        DMatrix::identity(2).solve_cholesky_std(&nan2),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        nan_mat.symmetric_eigen_jacobi(1e-10, 20),
+        Err(NumericsError::InvalidInput(_))
+    ));
 
     // 3. ODE integrators reject NaN y0 and NaN rhs derivatives
-    assert!(matches!(rk4(|_, y| y.to_vec(), 0.0, 1.0, &[f64::NAN], 10), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(rk4(|_, _| vec![f64::NAN], 0.0, 1.0, &[1.0], 10), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(rk45(|_, y| y.to_vec(), 0.0, 1.0, &[f64::INFINITY], 1e-6, 1e-8, 100), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(rk45(|_, _| vec![f64::NAN], 0.0, 1.0, &[1.0], 1e-6, 1e-8, 100), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(backward_euler(|_, y| y.to_vec(), 0.0, 1.0, &[f64::NAN], 10), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(backward_euler(|_, _| vec![f64::NAN], 0.0, 1.0, &[1.0], 10), Err(NumericsError::InvalidInput(_))));
+    assert!(matches!(
+        rk4(|_, y| y.to_vec(), 0.0, 1.0, &[f64::NAN], 10),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        rk4(|_, _| vec![f64::NAN], 0.0, 1.0, &[1.0], 10),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        rk45(
+            |_, y| y.to_vec(),
+            0.0,
+            1.0,
+            &[f64::INFINITY],
+            1e-6,
+            1e-8,
+            100
+        ),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        rk45(|_, _| vec![f64::NAN], 0.0, 1.0, &[1.0], 1e-6, 1e-8, 100),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        backward_euler(|_, y| y.to_vec(), 0.0, 1.0, &[f64::NAN], 10),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        backward_euler(|_, _| vec![f64::NAN], 0.0, 1.0, &[1.0], 10),
+        Err(NumericsError::InvalidInput(_))
+    ));
 
     // 4. Optimizers reject NaN endpoints / NaN residuals / bad tolerances
-    assert!(matches!(brent_root(|_| f64::NAN, -1.0, 1.0, 1e-9, 50), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(brent_root(|x| x, f64::NAN, 1.0, 1e-9, 50), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(newton_raphson(|_| vec![f64::NAN], &[1.0], 1e-9, 20), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(newton_raphson(|x| x.to_vec(), &[f64::NAN], 1e-9, 20), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(levenberg_marquardt(|_| vec![f64::NAN], &[1.0], 1e-9, 20), Err(NumericsError::InvalidInput(_))));
-    assert!(matches!(levenberg_marquardt(|x| x.to_vec(), &[f64::NAN], 1e-9, 20), Err(NumericsError::InvalidInput(_))));
+    assert!(matches!(
+        brent_root(|_| f64::NAN, -1.0, 1.0, 1e-9, 50),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        brent_root(|x| x, f64::NAN, 1.0, 1e-9, 50),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        newton_raphson(|_| vec![f64::NAN], &[1.0], 1e-9, 20),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        newton_raphson(|x| x.to_vec(), &[f64::NAN], 1e-9, 20),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        levenberg_marquardt(|_| vec![f64::NAN], &[1.0], 1e-9, 20),
+        Err(NumericsError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        levenberg_marquardt(|x| x.to_vec(), &[f64::NAN], 1e-9, 20),
+        Err(NumericsError::InvalidInput(_))
+    ));
 }

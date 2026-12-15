@@ -5,12 +5,12 @@
 
 use std::time::Instant;
 
+use crate::NumericsError;
 use crate::dense::DVector;
 use crate::sparse::{CsrMatrix, SparseCholeskyFactor};
-use crate::NumericsError;
 
 use super::cpu::{
-    compute_free_rms, NedoConfig, NedoCpuOptimizer, NedoHistory, NedoVerifyFallbackConfig,
+    NedoConfig, NedoCpuOptimizer, NedoHistory, NedoVerifyFallbackConfig, compute_free_rms,
 };
 use super::graph::MeshGraphCsr;
 
@@ -74,7 +74,11 @@ impl MeshFairingProblem {
                     0.18 * (lz / (ny - 1) as f32) * ((i as f32 * 2.1 - j as f32 * 1.3).cos())
                 };
                 let env = (std::f32::consts::PI * u).sin() * (std::f32::consts::PI * v).sin();
-                let y = env * (0.14 + 0.06 * (5.0 * std::f32::consts::PI * u).sin() * (4.0 * std::f32::consts::PI * v).cos());
+                let y = env
+                    * (0.14
+                        + 0.06
+                            * (5.0 * std::f32::consts::PI * u).sin()
+                            * (4.0 * std::f32::consts::PI * v).cos());
                 positions.push([u * lx + jitter_x, y, v * lz + jitter_z]);
             }
         }
@@ -294,7 +298,11 @@ pub fn compare_fairing_solvers(
                 }
             }
         }
-        let beta = if den > 1e-30 { (num / den).max(0.0) as f32 } else { 0.0 };
+        let beta = if den > 1e-30 {
+            (num / den).max(0.0) as f32
+        } else {
+            0.0
+        };
         for i in 0..n {
             if !problem.pinned[i] {
                 for c in 0..3 {
@@ -596,7 +604,16 @@ where
         e100 = e;
     }
     let g_rms = free_rms_f64(&g, pinned);
-    (x, done, e0, e, g_rms, e10 / e0.max(1e-30), e30 / e0.max(1e-30), e100 / e0.max(1e-30))
+    (
+        x,
+        done,
+        e0,
+        e,
+        g_rms,
+        e10 / e0.max(1e-30),
+        e30 / e0.max(1e-30),
+        e100 / e0.max(1e-30),
+    )
 }
 
 /// Strong L-BFGS (`m = 10`) two-loop recursion with `gamma = (s^T y)/(y^T y)` scaling and Armijo backtracking.
@@ -751,12 +768,24 @@ where
         e100 = e;
     }
     let g_rms = free_rms_f64(&g, pinned);
-    (x, done, e0, e, g_rms, e10 / e0.max(1e-30), e30 / e0.max(1e-30), e100 / e0.max(1e-30))
+    (
+        x,
+        done,
+        e0,
+        e,
+        g_rms,
+        e10 / e0.max(1e-30),
+        e30 / e0.max(1e-30),
+        e100 / e0.max(1e-30),
+    )
 }
 
 /// Computes `fairing` Hessian-vector product `H(pos) * v` and block-diagonal inverse `(H_ii)^{-1}`
 /// for strong Jacobi-PCG and Gauss-Newton / Chebyshev-GS comparators.
-fn fairing_assemble_hessian_csr(problem: &MeshFairingProblem, pos: &[f64]) -> (CsrMatrix, Vec<f64>) {
+fn fairing_assemble_hessian_csr(
+    problem: &MeshFairingProblem,
+    pos: &[f64],
+) -> (CsrMatrix, Vec<f64>) {
     let n = problem.positions.len();
     let dim = n * 3;
     let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(problem.edges.len() * 18 + dim);
@@ -789,15 +818,15 @@ fn fairing_assemble_hessian_csr(problem: &MeshFairingProblem, pos: &[f64]) -> (C
         for r in 0..3 {
             for c in 0..=r {
                 let diag = if r == c { k_iso } else { 0.0 };
-                block[r][c] = (diag + k_axial * dir[r] * dir[c]).max(if r == c { 1.0e-8 } else { -1.0e9 });
+                block[r][c] =
+                    (diag + k_axial * dir[r] * dir[c]).max(if r == c { 1.0e-8 } else { -1.0e9 });
                 block[c][r] = block[r][c];
             }
         }
         let pin_a = problem.pinned[a];
         let pin_b = problem.pinned[b];
-        for r in 0..3 {
-            for c in 0..3 {
-                let v = block[r][c];
+        for (r, row) in block.iter().enumerate() {
+            for (c, &v) in row.iter().enumerate() {
                 if !pin_a {
                     triplets.push((a * 3 + r, a * 3 + c, v));
                 }
@@ -833,7 +862,11 @@ pub fn compare_fairing_solvers_strong(
 ) -> Result<FairingStrongComparison, NumericsError> {
     let n = problem.positions.len();
     let dim = n * 3;
-    let x0_f64: Vec<f64> = problem.positions.iter().flat_map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
+    let x0_f64: Vec<f64> = problem
+        .positions
+        .iter()
+        .flat_map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+        .collect();
     let mut grad0 = vec![0.0_f64; dim];
     let e0 = eval_fairing_f64(problem, &x0_f64, &mut grad0);
     let g0_rms = free_rms_f64(&grad0, &problem.pinned);
@@ -879,9 +912,15 @@ pub fn compare_fairing_solvers_strong(
             }
         }
         let wall_ms = t0.elapsed().as_secs_f64() * 1.0e3;
-        if done < 10 { e10 = e; }
-        if done < 30 { e30 = e; }
-        if done < 100 { e100 = e; }
+        if done < 10 {
+            e10 = e;
+        }
+        if done < 30 {
+            e30 = e;
+        }
+        if done < 100 {
+            e100 = e;
+        }
         solvers.push(SolverSummary {
             name: "NeDO (pure 2026-12-05)".to_string(),
             iterations: done,
@@ -932,14 +971,10 @@ pub fn compare_fairing_solvers_strong(
     // 3. L-BFGS (m = 10)
     {
         let t0 = Instant::now();
-        let (_, done, _, e_fin, g_rms, r10, r30, r100) = run_lbfgs_f64(
-            &x0_f64,
-            &problem.pinned,
-            10,
-            iters,
-            1.0e-7,
-            |x, g| eval_fairing_f64(problem, x, g),
-        );
+        let (_, done, _, e_fin, g_rms, r10, r30, r100) =
+            run_lbfgs_f64(&x0_f64, &problem.pinned, 10, iters, 1.0e-7, |x, g| {
+                eval_fairing_f64(problem, x, g)
+            });
         let wall_ms = t0.elapsed().as_secs_f64() * 1.0e3;
         solvers.push(SolverSummary {
             name: "L-BFGS (m=10)".to_string(),
@@ -960,13 +995,10 @@ pub fn compare_fairing_solvers_strong(
     // 4. Strong Polak-Ribiere+ NCG
     {
         let t0 = Instant::now();
-        let (_, done, _, e_fin, g_rms, r10, r30, r100) = run_pr_ncg_f64(
-            &x0_f64,
-            &problem.pinned,
-            iters,
-            1.0e-7,
-            |x, g| eval_fairing_f64(problem, x, g),
-        );
+        let (_, done, _, e_fin, g_rms, r10, r30, r100) =
+            run_pr_ncg_f64(&x0_f64, &problem.pinned, iters, 1.0e-7, |x, g| {
+                eval_fairing_f64(problem, x, g)
+            });
         let wall_ms = t0.elapsed().as_secs_f64() * 1.0e3;
         solvers.push(SolverSummary {
             name: "PR-NCG (strong)".to_string(),
@@ -1007,7 +1039,9 @@ pub fn compare_fairing_solvers_strong(
                     x_try[i] = x[i] + alpha * sol.data[i];
                 }
                 let e_try = eval_fairing_f64(problem, &x_try, &mut g_try);
-                if e_try.is_finite() && (slope >= 0.0 && e_try <= e || e_try <= e + 1.0e-4 * alpha * slope) {
+                if e_try.is_finite()
+                    && (slope >= 0.0 && e_try <= e || e_try <= e + 1.0e-4 * alpha * slope)
+                {
                     x.copy_from_slice(&x_try);
                     g.copy_from_slice(&g_try);
                     e = e_try;
@@ -1253,7 +1287,11 @@ impl Ic0Factor {
                 });
             }
             let max_d = diag.iter().copied().fold(1.0_f64, f64::max);
-            shift = if attempt == 0 { 1.0e-4 * max_d } else { shift * 10.0 };
+            shift = if attempt == 0 {
+                1.0e-4 * max_d
+            } else {
+                shift * 10.0
+            };
         }
         None
     }
@@ -1360,23 +1398,6 @@ fn solve_chebyshev_gs_csr(
         }
     }
     (x, done)
-}
-
-#[cfg(test)]
-mod quadratic_tests {
-    use super::*;
-
-    #[test]
-    fn residual_is_recomputed_at_the_represented_position() {
-        // Subtracting 1 from 1e16 rounds back to 1e16. CG's recursive
-        // residual reaches zero, but the actual step ends at 0, not 1.
-        let mat = CsrMatrix::from_triplets(1, 1, &[(0, 0, 1.)]).unwrap();
-        let (steps, _, energy, rms, ..) =
-            solve_spd_quadratic_cg_family(&mat, &[1e16], &[1.], "none", 1);
-        assert_eq!(steps, 1);
-        assert_eq!(energy, 0.5);
-        assert_eq!(rms, 1.);
-    }
 }
 
 fn solve_spd_quadratic_cg_family(
@@ -1500,13 +1521,28 @@ fn solve_spd_quadratic_cg_family(
         rz_old = rz_new;
     }
 
-    if done < 10 { e10 = e; }
-    if done < 30 { e30 = e; }
-    if done < 100 { e100 = e; }
+    if done < 10 {
+        e10 = e;
+    }
+    if done < 30 {
+        e30 = e;
+    }
+    if done < 100 {
+        e100 = e;
+    }
     // The recursive residual can drift away from the represented iterate.
     // a_diff is the freshly evaluated gradient used for the reported energy.
     let g_rms = (dot_f64(&a_diff, &a_diff) / n as f64).sqrt();
-    (done, e0, e, g_rms, e10 / e0.max(1e-60), e30 / e0.max(1e-60), e100 / e0.max(1e-60), 0.0)
+    (
+        done,
+        e0,
+        e,
+        g_rms,
+        e10 / e0.max(1e-60),
+        e30 / e0.max(1e-60),
+        e100 / e0.max(1e-60),
+        0.0,
+    )
 }
 
 fn splitmix64(state: &mut u64) -> f64 {
@@ -1518,7 +1554,15 @@ fn splitmix64(state: &mut u64) -> f64 {
     ((z >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
-fn build_quadratic_case(case: QuadraticBenchmarkCase) -> Result<(MeshGraphCsr, CsrMatrix, Vec<[f64; 3]>, Vec<[f64; 3]>, usize), NumericsError> {
+struct QuadraticCase {
+    graph: MeshGraphCsr,
+    mat: CsrMatrix,
+    x0: Vec<[f64; 3]>,
+    x_star: Vec<[f64; 3]>,
+    matvec_macs: usize,
+}
+
+fn build_quadratic_case(case: QuadraticBenchmarkCase) -> Result<QuadraticCase, NumericsError> {
     let mut rng = 0x517c_c1b7_2722_0a95_u64;
     let (n, edges_w): (usize, Vec<(u32, u32, f64)>) = match case {
         QuadraticBenchmarkCase::HeavyTailedRandomGraphNonMesh => {
@@ -1615,10 +1659,18 @@ fn build_quadratic_case(case: QuadraticBenchmarkCase) -> Result<(MeshGraphCsr, C
             x_star[i][c] = 0.05 * (splitmix64(&mut rng) - 0.5);
             let v = match case {
                 QuadraticBenchmarkCase::TriGrid30x30AxisX => {
-                    if c == 0 { splitmix64(&mut rng) - 0.5 } else { 0.0 }
+                    if c == 0 {
+                        splitmix64(&mut rng) - 0.5
+                    } else {
+                        0.0
+                    }
                 }
                 QuadraticBenchmarkCase::TriGrid30x30AxisY => {
-                    if c == 1 { splitmix64(&mut rng) - 0.5 } else { 0.0 }
+                    if c == 1 {
+                        splitmix64(&mut rng) - 0.5
+                    } else {
+                        0.0
+                    }
                 }
                 _ => splitmix64(&mut rng) - 0.5,
             };
@@ -1634,7 +1686,13 @@ fn build_quadratic_case(case: QuadraticBenchmarkCase) -> Result<(MeshGraphCsr, C
         }
     }
     let avg_deg = (graph.neighbors.len() as f64 / n as f64).round() as usize;
-    Ok((graph, mat, x0, x_star, avg_deg * 3))
+    Ok(QuadraticCase {
+        graph,
+        mat,
+        x0,
+        x_star,
+        matvec_macs: avg_deg * 3,
+    })
 }
 
 /// Independently reproduces Greg's E0/E1 synthetic SPD quadratic probes against strong comparators
@@ -1647,7 +1705,13 @@ pub fn run_greg_e0_quadratic_suite(
     let mut reports = Vec::new();
 
     for &case in QuadraticBenchmarkCase::all() {
-        let (graph, mat, x0_v3, x_star_v3, matvec_macs) = build_quadratic_case(case)?;
+        let QuadraticCase {
+            graph,
+            mat,
+            x0: x0_v3,
+            x_star: x_star_v3,
+            matvec_macs,
+        } = build_quadratic_case(case)?;
         let n = graph.n_verts;
         let dim = n * 3;
         let pinned = vec![false; n];
@@ -1674,7 +1738,11 @@ pub fn run_greg_e0_quadratic_suite(
             let mut g64 = vec![0.0_f64; dim];
             csr_matvec_slice(&mat, &diff, &mut g64);
             for i in 0..n {
-                grad[i] = [g64[i * 3] as f32, g64[i * 3 + 1] as f32, g64[i * 3 + 2] as f32];
+                grad[i] = [
+                    g64[i * 3] as f32,
+                    g64[i * 3 + 1] as f32,
+                    g64[i * 3 + 2] as f32,
+                ];
             }
             (0.5 * dot_f64(&diff, &g64)) as f32
         };
@@ -1685,7 +1753,10 @@ pub fn run_greg_e0_quadratic_suite(
 
         // 1. Pure NeDO (Greg E0 probe)
         {
-            let mut pos: Vec<[f32; 3]> = x0_v3.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+            let mut pos: Vec<[f32; 3]> = x0_v3
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect();
             let mut grad = vec![[0.0_f32; 3]; n];
             let mut hist = NedoHistory::new(n, nedo_cfg.initial_scale);
             let t0 = Instant::now();
@@ -1707,9 +1778,15 @@ pub fn run_greg_e0_quadratic_suite(
                     inc_steps += 1;
                 }
                 e = e_new;
-                if k + 1 == 10 { e10 = e; }
-                if k + 1 == 30 { e30 = e; }
-                if k + 1 == 100 { e100 = e; }
+                if k + 1 == 10 {
+                    e10 = e;
+                }
+                if k + 1 == 30 {
+                    e30 = e;
+                }
+                if k + 1 == 100 {
+                    e100 = e;
+                }
             }
             let wall_ms = t0.elapsed().as_secs_f64() * 1.0e3;
             solvers.push(SolverSummary {
@@ -1730,7 +1807,10 @@ pub fn run_greg_e0_quadratic_suite(
 
         // 2. NeDO + Verify-then-Fallback
         {
-            let mut pos: Vec<[f32; 3]> = x0_v3.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+            let mut pos: Vec<[f32; 3]> = x0_v3
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect();
             let t0 = Instant::now();
             let rep = nedo.minimize_energy_verified(
                 &graph,
@@ -1762,7 +1842,10 @@ pub fn run_greg_e0_quadratic_suite(
         // 3. Greg E1 Arm A: 15 iters NeDO warm-start -> Jacobi-PCG
         {
             let mut warm_attempts = 0;
-            let mut pos: Vec<[f32; 3]> = x0_v3.iter().map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect();
+            let mut pos: Vec<[f32; 3]> = x0_v3
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect();
             let mut grad = vec![[0.0_f32; 3]; n];
             let mut hist = NedoHistory::new(n, nedo_cfg.initial_scale);
             let t0 = Instant::now();
@@ -1790,9 +1873,17 @@ pub fn run_greg_e0_quadratic_suite(
                     break;
                 }
             }
-            let x_warm: Vec<f64> = pos.iter().flat_map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]).collect();
-            let (pcg_done, _, e_fin, g_rms, _, _, _, _) =
-                solve_spd_quadratic_cg_family(&mat, &x_warm, &x_star, "jacobi", iters - warm_attempts);
+            let x_warm: Vec<f64> = pos
+                .iter()
+                .flat_map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
+                .collect();
+            let (pcg_done, _, e_fin, g_rms, _, _, _, _) = solve_spd_quadratic_cg_family(
+                &mat,
+                &x_warm,
+                &x_star,
+                "jacobi",
+                iters - warm_attempts,
+            );
             let wall_ms = t0.elapsed().as_secs_f64() * 1.0e3;
             solvers.push(SolverSummary {
                 name: "ArmA: NeDO(<=15) -> Jacobi-PCG".to_string(),
@@ -1915,4 +2006,21 @@ pub fn run_greg_e0_quadratic_suite(
         });
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod quadratic_tests {
+    use super::*;
+
+    #[test]
+    fn residual_is_recomputed_at_the_represented_position() {
+        // Subtracting 1 from 1e16 rounds back to 1e16. CG's recursive
+        // residual reaches zero, but the actual step ends at 0, not 1.
+        let mat = CsrMatrix::from_triplets(1, 1, &[(0, 0, 1.)]).unwrap();
+        let (steps, _, energy, rms, ..) =
+            solve_spd_quadratic_cg_family(&mat, &[1e16], &[1.], "none", 1);
+        assert_eq!(steps, 1);
+        assert_eq!(energy, 0.5);
+        assert_eq!(rms, 1.);
+    }
 }

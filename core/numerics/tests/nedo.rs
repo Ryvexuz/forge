@@ -25,7 +25,9 @@ fn subnormal_optimizer_inputs_use_the_normalization_floor() {
     for bits in [0, 1, 0x0010_0000, 0x0020_0000, 0x0040_0000, 0x0080_0000] {
         let v = f32::from_bits(bits);
         let mut history = NedoHistory::new(1, config.initial_scale);
-        let result = opt.step(&graph, &[[v, -v, v]], &[false], &mut history).unwrap();
+        let result = opt
+            .step(&graph, &[[v, -v, v]], &[false], &mut history)
+            .unwrap();
         assert_eq!(result.grad_rms, f32::MIN_POSITIVE);
         assert_eq!(result.sanitized_nonfinite, 0);
     }
@@ -40,16 +42,22 @@ fn rejected_warm_start_spends_only_the_attempted_step() {
         ..NedoConfig::default()
     };
     let results = numerics::nedo::run_greg_e0_quadratic_suite(cfg, 2).unwrap();
-    let stiff = results.iter()
+    let stiff = results
+        .iter()
         .find(|r| r.case_id == "tri_grid_30x30_k1000_scale_1e-3")
         .unwrap();
-    let warm = stiff.solvers.iter().find(|s| s.name.starts_with("ArmA:")).unwrap();
+    let warm = stiff
+        .solvers
+        .iter()
+        .find(|s| s.name.starts_with("ArmA:"))
+        .unwrap();
     assert_eq!(warm.fallback_steps, 1);
     assert_eq!(warm.iterations, 2);
     assert!(
         warm.final_energy < 0.5 * warm.initial_energy,
         "one PCG step after rejection should reduce energy, got {} from {}",
-        warm.final_energy, warm.initial_energy
+        warm.final_energy,
+        warm.initial_energy
     );
     // Independent stencil calculation for the FP32-rounded initial guess,
     // p = D^-1 r and alpha = (p.r)/(p.Ap) on I + 1000 L.
@@ -58,11 +66,11 @@ fn rejected_warm_start_spends_only_the_attempted_step() {
 }
 
 use numerics::nedo::{
-    compare_fairing_solvers, compare_fairing_solvers_strong, f16_to_f32, f32_to_f16,
-    greedy_graph_coloring, sha256_hex, GradSanitizePolicy,
+    EMBEDDED_F16_BYTES, EMBEDDED_F32_BYTES, EMBEDDED_VECS_BYTES, GradSanitizePolicy,
     MeshFairingProblem, MeshGraphCsr, NedoChecksums, NedoConfig, NedoCpuOptimizer, NedoHistory,
-    NedoVerifyFallbackConfig, NedoWeights, EMBEDDED_F16_BYTES, EMBEDDED_F32_BYTES,
-    EMBEDDED_VECS_BYTES, SHA256_2026_12_05_F16, SHA256_2026_12_05_F32, SHA256_2026_12_05_VECS,
+    NedoVerifyFallbackConfig, NedoWeights, SHA256_2026_12_05_F16, SHA256_2026_12_05_F32,
+    SHA256_2026_12_05_VECS, compare_fairing_solvers, compare_fairing_solvers_strong, f16_to_f32,
+    f32_to_f16, greedy_graph_coloring, sha256_hex,
 };
 
 #[test]
@@ -82,37 +90,45 @@ fn nedo_embedded_weights_and_corruption_rejected() {
     // Corrupted f16 bytes must be rejected by SHA-256 verification
     let mut bad_f16 = EMBEDDED_F16_BYTES.to_vec();
     bad_f16[123] ^= 0x01;
-    assert!(NedoWeights::from_bytes(
-        Some(&bad_f16),
-        Some(EMBEDDED_F32_BYTES),
-        EMBEDDED_VECS_BYTES,
-        Some(NedoChecksums::embedded_2026_12_05()),
-    )
-    .is_err());
+    assert!(
+        NedoWeights::from_bytes(
+            Some(&bad_f16),
+            Some(EMBEDDED_F32_BYTES),
+            EMBEDDED_VECS_BYTES,
+            Some(NedoChecksums::embedded_2026_12_05()),
+        )
+        .is_err()
+    );
 
     // Corrupted vecs bytes must be rejected
     let mut bad_vecs = EMBEDDED_VECS_BYTES.to_vec();
     bad_vecs[0] ^= 0xff;
-    assert!(NedoWeights::from_bytes(
-        Some(EMBEDDED_F16_BYTES),
-        Some(EMBEDDED_F32_BYTES),
-        &bad_vecs,
-        Some(NedoChecksums::embedded_2026_12_05()),
-    )
-    .is_err());
+    assert!(
+        NedoWeights::from_bytes(
+            Some(EMBEDDED_F16_BYTES),
+            Some(EMBEDDED_F32_BYTES),
+            &bad_vecs,
+            Some(NedoChecksums::embedded_2026_12_05()),
+        )
+        .is_err()
+    );
 
     // Wrong byte length rejected
-    assert!(NedoWeights::from_bytes(
-        Some(&EMBEDDED_F16_BYTES[..100]),
-        None,
-        EMBEDDED_VECS_BYTES,
-        None,
-    )
-    .is_err());
+    assert!(
+        NedoWeights::from_bytes(
+            Some(&EMBEDDED_F16_BYTES[..100]),
+            None,
+            EMBEDDED_VECS_BYTES,
+            None,
+        )
+        .is_err()
+    );
 
     // Pure-Rust f16 <-> f32 decode/encode parity on embedded f16 blob
-    for c in EMBEDDED_F16_BYTES.chunks_exact(2) {
-        let bits = u16::from_le_bytes([c[0], c[1]]);
+    let (f16_chunks, f16_rem) = EMBEDDED_F16_BYTES.as_chunks::<2>();
+    assert!(f16_rem.is_empty());
+    for &c in f16_chunks {
+        let bits = u16::from_le_bytes(c);
         let val = f16_to_f32(bits);
         assert!(val.is_finite());
         let rt = f32_to_f16(val);
@@ -152,14 +168,14 @@ fn nedo_cpu_matches_pytorch_3_steps_exact() {
     ];
     let expected_upd_step0: [[f32; 3]; 9] = [
         [0.0, 0.0, 0.0], // pinned
-        [6.8068788e-05, -0.00022165656, -9.068916e-05],
+        [6.806_879e-5, -0.00022165656, -9.068916e-05],
         [0.0, 0.0, 0.0], // pinned
         [-0.0002440833, -0.00021931266, 0.00012589837],
-        [-0.000264533, -0.00024910289, -3.6695525e-05],
+        [-0.000264533, -0.000_249_102_9, -3.6695525e-05],
         [-0.00027030142, -0.00024582795, -0.00014431709],
         [-0.00027136234, -0.00025056078, 0.0001301648],
         [-0.00027174098, -0.00025667704, -3.5843295e-05],
-        [-0.00027179689, -0.00025719995, -0.00018226467],
+        [-0.000_271_796_9, -0.00025719995, -0.00018226467],
     ];
     let expected_upd_step2: [[f32; 3]; 9] = [
         [0.0, 0.0, 0.0],
@@ -178,7 +194,7 @@ fn nedo_cpu_matches_pytorch_3_steps_exact() {
 
     let mut max_ls_err = 0.0_f32;
     let mut max_upd_err = 0.0_f32;
-    for s in 0..3usize {
+    for (s, exp_ls) in expected_ls.iter().enumerate() {
         let grad: Vec<[f32; 3]> = (0..9)
             .map(|i| {
                 [
@@ -189,8 +205,8 @@ fn nedo_cpu_matches_pytorch_3_steps_exact() {
             })
             .collect();
         let res = opt.step(&graph, &grad, &pinned, &mut history).unwrap();
-        for c in 0..3 {
-            max_ls_err = max_ls_err.max((res.log_scale[c] - expected_ls[s][c]).abs());
+        for (c, &exp_val) in exp_ls.iter().enumerate() {
+            max_ls_err = max_ls_err.max((res.log_scale[c] - exp_val).abs());
         }
         if s == 0 || s == 2 {
             let exp = if s == 0 {
@@ -273,11 +289,19 @@ fn nedo_adversarial_nan_isolated_and_disconnected_graph() {
     let mut h1 = NedoHistory::new(6, 1e-4);
     let mut grad_nan = grad_ok;
     grad_nan[2][1] = f32::NAN;
-    assert!(opt_reject.step(&graph, &grad_nan, &pinned, &mut h1).is_err());
+    assert!(
+        opt_reject
+            .step(&graph, &grad_nan, &pinned, &mut h1)
+            .is_err()
+    );
 
     let mut grad_inf = grad_ok;
     grad_inf[5][0] = f32::INFINITY;
-    assert!(opt_reject.step(&graph, &grad_inf, &pinned, &mut h1).is_err());
+    assert!(
+        opt_reject
+            .step(&graph, &grad_inf, &pinned, &mut h1)
+            .is_err()
+    );
 
     // ZeroNonFinite sanitizes NaN/Inf cleanly with zero NaN output
     let opt_sanitize = NedoCpuOptimizer::with_embedded_weights(NedoConfig {
@@ -286,14 +310,18 @@ fn nedo_adversarial_nan_isolated_and_disconnected_graph() {
     })
     .unwrap();
     let mut h2 = NedoHistory::new(6, 1e-4);
-    let res = opt_sanitize.step(&graph, &grad_nan, &pinned, &mut h2).unwrap();
+    let res = opt_sanitize
+        .step(&graph, &grad_nan, &pinned, &mut h2)
+        .unwrap();
     assert_eq!(res.sanitized_nonfinite, 1);
     assert!(res.updates.iter().flatten().all(|v| v.is_finite()));
     assert!(res.log_scale.iter().all(|v| v.is_finite()));
 
     // All-zero gradient on isolated vertices must not divide by zero
     let zero_grad = [[0.0_f32; 3]; 6];
-    let res_z = opt_reject.step(&graph, &zero_grad, &pinned, &mut h2).unwrap();
+    let res_z = opt_reject
+        .step(&graph, &zero_grad, &pinned, &mut h2)
+        .unwrap();
     assert!(res_z.updates.iter().flatten().all(|v| v.is_finite()));
 
     // Greedy graph coloring on disconnected + isolated mesh assigns valid independent sets
@@ -431,7 +459,10 @@ fn nedo_verify_then_fallback_catches_offdomain_divergence_and_strong_comparators
         }
         let mut e = 0.0_f64;
         for (i, pos) in p.iter().enumerate() {
-            e += 0.5 * (pos[0] as f64 * pos[0] as f64 + pos[1] as f64 * pos[1] as f64 + pos[2] as f64 * pos[2] as f64);
+            e += 0.5
+                * (pos[0] as f64 * pos[0] as f64
+                    + pos[1] as f64 * pos[1] as f64
+                    + pos[2] as f64 * pos[2] as f64);
             g[i][0] += pos[0];
             g[i][1] += pos[1];
             g[i][2] += pos[2];
@@ -451,7 +482,15 @@ fn nedo_verify_then_fallback_catches_offdomain_divergence_and_strong_comparators
     };
     let h_opt = NedoCpuOptimizer::with_embedded_weights(NedoConfig::default()).unwrap();
     let h_pure = h_opt
-        .minimize_energy(&h_graph, &mut h_pos_pure, &h_pinned, 20, 1.0e-7, eval_heavy, None)
+        .minimize_energy(
+            &h_graph,
+            &mut h_pos_pure,
+            &h_pinned,
+            20,
+            1.0e-7,
+            eval_heavy,
+            None,
+        )
         .unwrap();
     let h_vf = h_opt
         .minimize_energy_verified(
@@ -475,9 +514,9 @@ fn nedo_verify_then_fallback_catches_offdomain_divergence_and_strong_comparators
 
 #[test]
 fn nedo_rejects_nonfinite_gradients_and_preserves_pinned_vertices_in_fallback() {
-    use numerics::nedo::cpu::try_compute_free_rms;
-    use numerics::nedo::compute_free_rms;
     use numerics::NumericsError;
+    use numerics::nedo::compute_free_rms;
+    use numerics::nedo::cpu::try_compute_free_rms;
 
     // 1. compute_free_rms & try_compute_free_rms must never swallow NaN/Inf via IEEE 0.0.max(NaN) == 0.0.
     let all_nan = [[f32::NAN; 3]; 3];
@@ -581,8 +620,16 @@ fn nedo_rejects_nonfinite_gradients_and_preserves_pinned_vertices_in_fallback() 
                         g[i] = [0.0; 3];
                     } else {
                         let k = 1.0e4_f64;
-                        e += 0.5 * k * ((pos[0] as f64).powi(2) + (pos[1] as f64).powi(2) + (pos[2] as f64).powi(2));
-                        g[i] = [(k * pos[0] as f64) as f32, (k * pos[1] as f64) as f32, (k * pos[2] as f64) as f32];
+                        e += 0.5
+                            * k
+                            * ((pos[0] as f64).powi(2)
+                                + (pos[1] as f64).powi(2)
+                                + (pos[2] as f64).powi(2));
+                        g[i] = [
+                            (k * pos[0] as f64) as f32,
+                            (k * pos[1] as f64) as f32,
+                            (k * pos[2] as f64) as f32,
+                        ];
                     }
                 }
                 e as f32
@@ -592,7 +639,8 @@ fn nedo_rejects_nonfinite_gradients_and_preserves_pinned_vertices_in_fallback() 
         .unwrap();
     assert!(rep.fallback_steps > 0, "expected fallback path to execute");
     assert_eq!(
-        p_pin[0], [42.0_f32, -7.0, 3.0],
+        p_pin[0],
+        [42.0_f32, -7.0, 3.0],
         "pinned vertex position must remain invariant across fallback post_step_project"
     );
 }

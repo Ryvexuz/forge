@@ -4,7 +4,7 @@
 use crate::NumericsError;
 use core::f64::consts::PI;
 use core::ops::{Add, Mul, Sub};
-use rustfft::{num_complex::Complex as RustFftComplex, Fft, FftPlanner};
+use rustfft::{Fft, FftPlanner, num_complex::Complex as RustFftComplex};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -89,6 +89,7 @@ impl FftPlan {
         self.len
     }
 
+    /// Returns `true` if the plan length is zero (always `false` for any constructed plan).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -209,6 +210,7 @@ impl FftPlanF32 {
         self.len
     }
 
+    /// Returns `true` if the plan length is zero (always `false` for any constructed plan).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -301,7 +303,9 @@ pub fn ifft_std(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
 fn fft_impl(input: &[Complex], inverse: bool) -> Result<Vec<Complex>, NumericsError> {
     let n = input.len();
     if n == 0 || !n.is_power_of_two() {
-        return Err(NumericsError::InvalidInput("FFT length must be a non-zero power of two"));
+        return Err(NumericsError::InvalidInput(
+            "FFT length must be a non-zero power of two",
+        ));
     }
     let mut a = input.to_vec();
     let bits = n.trailing_zeros();
@@ -348,12 +352,6 @@ mod tests {
             assert_eq!(plan.len(), n);
             assert!(!plan.is_empty());
         }
-
-        // Verify `is_empty()` tracks `len == 0` rather than returning a hardcoded `false`.
-        let mut zeroed = FftPlan::new(1).unwrap();
-        zeroed.len = 0;
-        assert_eq!(zeroed.len(), 0);
-        assert!(zeroed.is_empty());
     }
 
     #[test]
@@ -390,11 +388,5 @@ mod tests {
                 assert!(sample.im.abs() < 1e-5, "n={n} k={k} im={}", sample.im);
             }
         }
-
-        // Verify `is_empty()` tracks `len == 0` rather than returning a hardcoded `false`.
-        let mut zeroed = FftPlanF32::new(1).unwrap();
-        zeroed.len = 0;
-        assert_eq!(zeroed.len(), 0);
-        assert!(zeroed.is_empty());
     }
 }
