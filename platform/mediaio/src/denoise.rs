@@ -873,11 +873,46 @@ unsafe impl Send for OidnDenoiser {}
 unsafe impl Sync for OidnDenoiser {}
 
 #[cfg(windows)]
-const OIDN_LIB_NAME: &str = "OpenImageDenoise.dll";
+const OIDN_LIB_CANDIDATES: &[&str] = &["OpenImageDenoise.dll"];
 #[cfg(target_os = "linux")]
-const OIDN_LIB_NAME: &str = "libOpenImageDenoise.so.2";
+const OIDN_LIB_CANDIDATES: &[&str] = &["libOpenImageDenoise.so.2", "libOpenImageDenoise.so"];
 #[cfg(target_os = "macos")]
-const OIDN_LIB_NAME: &str = "libOpenImageDenoise.2.dylib";
+const OIDN_LIB_CANDIDATES: &[&str] = &["libOpenImageDenoise.2.dylib", "libOpenImageDenoise.dylib"];
+
+#[cfg(windows)]
+const OIDN_SUBDIR_CANDIDATES: &[&str] = &["", "bin", "lib"];
+#[cfg(not(windows))]
+const OIDN_SUBDIR_CANDIDATES: &[&str] = &["", "lib", "bin", "lib64"];
+
+fn resolve_oidn_lib_in_dir(dir: &Path) -> Result<(PathBuf, &'static str), DenoiseError> {
+    if dir.as_os_str().is_empty() || !dir.is_dir() {
+        return Err(DenoiseError::MissingDirectory {
+            path: dir.to_path_buf(),
+            reason: "directory does not exist".into(),
+        });
+    }
+    for sub in OIDN_SUBDIR_CANDIDATES {
+        let candidate_dir = if sub.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(sub)
+        };
+        if !candidate_dir.is_dir() {
+            continue;
+        }
+        for &lib_name in OIDN_LIB_CANDIDATES {
+            if candidate_dir.join(lib_name).is_file() {
+                return Ok((candidate_dir, lib_name));
+            }
+        }
+    }
+    Err(DenoiseError::MissingDirectory {
+        path: dir.to_path_buf(),
+        reason: format!(
+            "missing OIDN shared library ({OIDN_LIB_CANDIDATES:?}) in {OIDN_SUBDIR_CANDIDATES:?}"
+        ),
+    })
+}
 
 fn load_symbol<T: Copy>(lib: &DynLib, name: &'static str) -> Result<T, DenoiseError> {
     // SAFETY: Caller specifies exact C-ABI signature matching `OpenImageDenoise/oidn.h`.
@@ -909,28 +944,13 @@ impl OidnDenoiser {
         Self::load_from_dir(&dir, config)
     }
 
-    /// Loads `OpenImageDenoise` dynamically from `dir` (accepting either `<root>` containing `bin/` or `<bin_dir>` directly).
+    /// Loads `OpenImageDenoise` dynamically from `dir` (accepting `<root>` containing `lib/` or `bin/`, or the library directory directly).
     pub fn load_from_dir(dir: &Path, config: OidnConfig) -> Result<Self, DenoiseError> {
-        if dir.as_os_str().is_empty() || !dir.is_dir() {
-            return Err(DenoiseError::MissingDirectory {
-                path: dir.to_path_buf(),
-                reason: "directory does not exist".into(),
-            });
-        }
-        let bin_dir = if dir.join(OIDN_LIB_NAME).is_file() {
-            dir.to_path_buf()
-        } else if dir.join("bin").join(OIDN_LIB_NAME).is_file() {
-            dir.join("bin")
-        } else {
-            return Err(DenoiseError::MissingDirectory {
-                path: dir.to_path_buf(),
-                reason: format!("missing `{OIDN_LIB_NAME}` in directory or `bin/` subdirectory"),
-            });
-        };
+        let (bin_dir, lib_name) = resolve_oidn_lib_in_dir(dir)?;
 
-        let lib = DynLib::open_in_dir(&bin_dir, OIDN_LIB_NAME).map_err(|e| {
+        let lib = DynLib::open_in_dir(&bin_dir, lib_name).map_err(|e| {
             DenoiseError::LibraryLoad {
-                path: bin_dir.join(OIDN_LIB_NAME),
+                path: bin_dir.join(lib_name),
                 detail: e.to_string(),
             }
         })?;
@@ -1593,17 +1613,13 @@ impl DenoiserSelector {
         }
     }
 
-    /// Probes a specific OIDN root/`bin` directory for CPU and CUDA runtime support.
+    /// Probes a specific OIDN root/`lib`/`bin` directory for CPU and CUDA runtime support.
     #[must_use]
     pub fn probe_dir(dir: &Path) -> Self {
-        let bin_dir = if dir.join(OIDN_LIB_NAME).is_file() {
-            dir.to_path_buf()
-        } else if dir.join("bin").join(OIDN_LIB_NAME).is_file() {
-            dir.join("bin")
-        } else {
+        let Ok((bin_dir, lib_name)) = resolve_oidn_lib_in_dir(dir) else {
             return Self::new(DenoiserCapabilities::default());
         };
-        let Ok(lib) = DynLib::open_in_dir(&bin_dir, OIDN_LIB_NAME) else {
+        let Ok(lib) = DynLib::open_in_dir(&bin_dir, lib_name) else {
             return Self::new(DenoiserCapabilities::default());
         };
         let Ok(cpu_fn) = load_symbol::<unsafe extern "C" fn() -> bool>(&lib, "oidnIsCPUDeviceSupported") else {
@@ -1754,5 +1770,90 @@ impl DenoiserSelector {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod oidn_loader_tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "broadsword_mediaio_oidn_{tag}_{}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_oidn_lib_finds_lib_and_bin_and_prefers_versioned_so() {
+        let tmp = TempDir::new("lookup");
+        let primary = OIDN_LIB_CANDIDATES[0];
+
+        // 1. Standard Linux layout: <root>/lib/libOpenImageDenoise.so.2 (even when bin/ exists empty).
+        let lib_root = tmp.0.join("with_lib");
+        std::fs::create_dir_all(lib_root.join("bin")).unwrap();
+        std::fs::create_dir_all(lib_root.join("lib")).unwrap();
+        std::fs::write(lib_root.join("lib").join(primary), b"not-a-real-so").unwrap();
+
+        let (found_dir, found_name) = resolve_oidn_lib_in_dir(&lib_root).unwrap();
+        assert_eq!(found_dir, lib_root.join("lib"));
+        assert_eq!(found_name, primary);
+
+        // Corrupt library in lib/ should proceed to DynLib::open_in_dir and report LibraryLoad.
+        let load_err = OidnDenoiser::load_from_dir(&lib_root, OidnConfig::default())
+            .err()
+            .expect("corrupt OIDN library must fail to load");
+        assert!(
+            matches!(load_err, DenoiseError::LibraryLoad { ref path, .. } if path == &lib_root.join("lib").join(primary)),
+            "expected LibraryLoad pointing to lib/{primary}, got {load_err:?}"
+        );
+
+        // 2. Fallback to bin/.
+        let bin_root = tmp.0.join("with_bin");
+        std::fs::create_dir_all(bin_root.join("bin")).unwrap();
+        std::fs::write(bin_root.join("bin").join(primary), b"not-a-real-so").unwrap();
+        let (found_bin, _) = resolve_oidn_lib_in_dir(&bin_root).unwrap();
+        assert_eq!(found_bin, bin_root.join("bin"));
+
+        // 3. Direct library directory.
+        let (found_direct, _) = resolve_oidn_lib_in_dir(&bin_root.join("bin")).unwrap();
+        assert_eq!(found_direct, bin_root.join("bin"));
+
+        // 4. Linux unversioned .so fallback when .so.2 is absent.
+        #[cfg(target_os = "linux")]
+        {
+            let unversioned_root = tmp.0.join("unversioned");
+            std::fs::create_dir_all(unversioned_root.join("lib")).unwrap();
+            std::fs::write(
+                unversioned_root.join("lib/libOpenImageDenoise.so"),
+                b"not-a-real-so",
+            )
+            .unwrap();
+            let (dir, name) = resolve_oidn_lib_in_dir(&unversioned_root).unwrap();
+            assert_eq!(dir, unversioned_root.join("lib"));
+            assert_eq!(name, "libOpenImageDenoise.so");
+        }
+
+        // 5. Missing library fails cleanly with MissingDirectory.
+        let empty = tmp.0.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let err = resolve_oidn_lib_in_dir(&empty).expect_err("empty dir must fail");
+        assert!(matches!(err, DenoiseError::MissingDirectory { .. }));
     }
 }

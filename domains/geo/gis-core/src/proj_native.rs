@@ -751,14 +751,14 @@ pub(crate) struct ProjGdalLayout {
 #[cfg(windows)]
 const PROJ_LIB_CANDIDATES: &[&str] = &["proj_9.dll", "proj.dll"];
 #[cfg(target_os = "linux")]
-const PROJ_LIB_CANDIDATES: &[&str] = &["libproj.so", "libproj.so.25"];
+const PROJ_LIB_CANDIDATES: &[&str] = &["libproj.so.25", "libproj.so"];
 #[cfg(target_os = "macos")]
 const PROJ_LIB_CANDIDATES: &[&str] = &["libproj.dylib", "libproj.25.dylib"];
 
 #[cfg(windows)]
 const GDAL_LIB_CANDIDATES: &[&str] = &["gdal.dll", "gdal313.dll"];
 #[cfg(target_os = "linux")]
-const GDAL_LIB_CANDIDATES: &[&str] = &["libgdal.so", "libgdal.so.38"];
+const GDAL_LIB_CANDIDATES: &[&str] = &["libgdal.so.39", "libgdal.so", "libgdal.so.38"];
 #[cfg(target_os = "macos")]
 const GDAL_LIB_CANDIDATES: &[&str] = &["libgdal.dylib"];
 
@@ -851,4 +851,58 @@ pub(crate) fn path_to_cstring(path: &Path) -> Result<CString, String> {
         .to_str()
         .ok_or_else(|| format!("path is not valid UTF-8: {}", path.display()))?;
     CString::new(s).map_err(|_| format!("path contains interior NUL: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "broadsword_giscore_proj_{tag}_{}_{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_layout_accepts_gdal_3_13_soname_libgdal_so_39() {
+        let tmp = TempDir::new("gdal39");
+        let root = &tmp.0;
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::create_dir_all(root.join("share/proj")).unwrap();
+        std::fs::create_dir_all(root.join("share/gdal")).unwrap();
+        std::fs::write(root.join("lib/libproj.so.25"), b"fake-proj").unwrap();
+        std::fs::write(root.join("lib/libgdal.so.39"), b"fake-gdal-313").unwrap();
+        std::fs::write(root.join("share/proj/proj.db"), b"fake-db").unwrap();
+
+        let layout = resolve_layout(root).expect("GDAL 3.13.3 libgdal.so.39 must resolve");
+        assert_eq!(layout.lib_dir, root.join("lib"));
+        assert_eq!(layout.proj_lib_name, "libproj.so.25");
+        assert_eq!(layout.gdal_lib_name, "libgdal.so.39");
+        assert_eq!(layout.proj_db_path, root.join("share/proj/proj.db"));
+        assert_eq!(layout.gdal_data_dir, root.join("share/gdal"));
+
+        // Negative control: unsupported older SONAME (libgdal.so.37) alone must fail cleanly.
+        std::fs::remove_file(root.join("lib/libgdal.so.39")).unwrap();
+        std::fs::write(root.join("lib/libgdal.so.37"), b"old-gdal").unwrap();
+        let err = resolve_layout(root).expect_err("unsupported libgdal.so.37 must fail");
+        assert!(err.contains("libgdal.so.39"), "error should list libgdal.so.39: {err}");
+    }
 }

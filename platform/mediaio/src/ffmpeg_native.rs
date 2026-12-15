@@ -68,6 +68,10 @@ pub enum FfmpegError {
         code: i32,
         detail: String,
     },
+    StructLayoutCheckFailed {
+        include_dir: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for FfmpegError {
@@ -109,6 +113,14 @@ impl fmt::Display for FfmpegError {
             Self::FfmpegCall { op, code, detail } => {
                 write!(f, "FFmpeg call `{op}` failed ({code}): {detail}")
             }
+            Self::StructLayoutCheckFailed {
+                include_dir,
+                reason,
+            } => write!(
+                f,
+                "FFmpeg C-ABI struct layout check failed for {}: {reason}",
+                include_dir.display()
+            ),
         }
     }
 }
@@ -486,6 +498,355 @@ const LIB_FILENAMES: [&str; 5] = [
     "libavformat.63.dylib",
 ];
 
+#[cfg(windows)]
+const LIB_SUBDIR_CANDIDATES: &[&str] = &["bin", "lib", ""];
+
+#[cfg(not(windows))]
+const LIB_SUBDIR_CANDIDATES: &[&str] = &["lib", "bin", ""];
+
+fn resolve_lib_dir(root_dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), FfmpegError> {
+    if root_dir.as_os_str().is_empty() || !root_dir.is_dir() {
+        return Err(FfmpegError::MissingDirectory {
+            path: root_dir.to_path_buf(),
+            reason: "directory does not exist".to_string(),
+        });
+    }
+
+    let mut first_partial: Option<(PathBuf, &'static str)> = None;
+    for sub in LIB_SUBDIR_CANDIDATES {
+        let candidate_dir = if sub.is_empty() {
+            root_dir.to_path_buf()
+        } else {
+            root_dir.join(sub)
+        };
+        if !candidate_dir.is_dir() {
+            continue;
+        }
+        let mut paths = Vec::with_capacity(LIB_FILENAMES.len());
+        let mut missing_name: Option<&'static str> = None;
+        for fname in LIB_FILENAMES {
+            let lib_path = candidate_dir.join(fname);
+            if lib_path.is_file() {
+                paths.push(lib_path);
+            } else {
+                missing_name = Some(fname);
+                break;
+            }
+        }
+        if let Some(fname) = missing_name {
+            if first_partial.is_none() {
+                first_partial = Some((candidate_dir.join(fname), fname));
+            }
+            continue;
+        }
+        return Ok((candidate_dir, paths));
+    }
+
+    if let Some((missing_path, fname)) = first_partial {
+        return Err(FfmpegError::MissingDirectory {
+            path: missing_path,
+            reason: format!(
+                "missing required FFmpeg library `{fname}` (searched {LIB_SUBDIR_CANDIDATES:?} under {})",
+                root_dir.display()
+            ),
+        });
+    }
+
+    Err(FfmpegError::MissingDirectory {
+        path: root_dir.to_path_buf(),
+        reason: format!("missing library directory (searched {LIB_SUBDIR_CANDIDATES:?})"),
+    })
+}
+
+const REQUIRED_FFMPEG_HEADERS: &[&str] = &[
+    "libavutil/frame.h",
+    "libavcodec/packet.h",
+    "libavcodec/avcodec.h",
+    "libavcodec/codec_par.h",
+    "libavformat/avformat.h",
+];
+
+fn expected_struct_layout_entries() -> [(&'static str, i64); 35] {
+    [
+        ("sizeof(AVRational)", std::mem::size_of::<ffi::AVRational>() as i64),
+        ("AV_PIX_FMT_YUV420P", i64::from(ffi::AV_PIX_FMT_YUV420P)),
+        ("AVMEDIA_TYPE_VIDEO", i64::from(ffi::AVMEDIA_TYPE_VIDEO)),
+        ("AVIO_FLAG_WRITE", i64::from(ffi::AVIO_FLAG_WRITE)),
+        ("AVFMT_NOFILE", i64::from(ffi::AVFMT_NOFILE)),
+        ("AVFMT_GLOBALHEADER", i64::from(ffi::AVFMT_GLOBALHEADER)),
+        ("AV_CODEC_FLAG_GLOBAL_HEADER", i64::from(ffi::AV_CODEC_FLAG_GLOBAL_HEADER)),
+        ("AVERROR_EOF", i64::from(ffi::AVERROR_EOF)),
+        ("AVERROR_EAGAIN", i64::from(ffi::AVERROR_EAGAIN)),
+        ("AVFrame.data", ffi::AVFRAME_DATA_OFFSET as i64),
+        ("AVFrame.linesize", ffi::AVFRAME_LINESIZE_OFFSET as i64),
+        ("AVFrame.width", ffi::AVFRAME_WIDTH_OFFSET as i64),
+        ("AVFrame.height", ffi::AVFRAME_HEIGHT_OFFSET as i64),
+        ("AVFrame.format", ffi::AVFRAME_FORMAT_OFFSET as i64),
+        ("AVFrame.pts", ffi::AVFRAME_PTS_OFFSET as i64),
+        ("AVPacket.stream_index", ffi::AVPACKET_STREAM_INDEX_OFFSET as i64),
+        ("AVCodecContext.flags", ffi::AVCODECCTX_FLAGS_OFFSET as i64),
+        ("AVCodecContext.time_base", ffi::AVCODECCTX_TIME_BASE_OFFSET as i64),
+        ("AVCodecContext.framerate", ffi::AVCODECCTX_FRAMERATE_OFFSET as i64),
+        ("AVCodecContext.width", ffi::AVCODECCTX_WIDTH_OFFSET as i64),
+        ("AVCodecContext.height", ffi::AVCODECCTX_HEIGHT_OFFSET as i64),
+        ("AVCodecContext.pix_fmt", ffi::AVCODECCTX_PIX_FMT_OFFSET as i64),
+        ("AVCodecContext.gop_size", ffi::AVCODECCTX_GOP_SIZE_OFFSET as i64),
+        ("AVCodecParameters.codec_id", ffi::AVCODECPAR_CODEC_ID_OFFSET as i64),
+        ("AVCodecParameters.width", ffi::AVCODECPAR_WIDTH_OFFSET as i64),
+        ("AVCodecParameters.height", ffi::AVCODECPAR_HEIGHT_OFFSET as i64),
+        ("AVOutputFormat.flags", ffi::AVOUTPUTFORMAT_FLAGS_OFFSET as i64),
+        ("AVStream.index", ffi::AVSTREAM_INDEX_OFFSET as i64),
+        ("AVStream.codecpar", ffi::AVSTREAM_CODECPAR_OFFSET as i64),
+        ("AVStream.time_base", ffi::AVSTREAM_TIME_BASE_OFFSET as i64),
+        ("AVStream.avg_frame_rate", ffi::AVSTREAM_AVG_FRAME_RATE_OFFSET as i64),
+        ("AVFormatContext.oformat", ffi::AVFORMATCTX_OFORMAT_OFFSET as i64),
+        ("AVFormatContext.pb", ffi::AVFORMATCTX_PB_OFFSET as i64),
+        ("AVFormatContext.nb_streams", ffi::AVFORMATCTX_NB_STREAMS_OFFSET as i64),
+        ("AVFormatContext.streams", ffi::AVFORMATCTX_STREAMS_OFFSET as i64),
+    ]
+}
+
+const C_OFFSETOF_PROBE_SOURCE: &str = r#"
+#include <errno.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <libavutil/frame.h>
+#include <libavcodec/packet.h>
+#include <libavcodec/avcodec.h>
+#include <libavcodec/codec_par.h>
+#include <libavformat/avformat.h>
+
+#define EMIT_OFF(s, f) printf("%s.%s=%zu\n", #s, #f, offsetof(s, f))
+#define EMIT_INT(name, val) printf("%s=%lld\n", name, (long long)(val))
+
+int main(void) {
+    EMIT_INT("sizeof(AVRational)", sizeof(AVRational));
+    EMIT_INT("AV_PIX_FMT_YUV420P", AV_PIX_FMT_YUV420P);
+    EMIT_INT("AVMEDIA_TYPE_VIDEO", AVMEDIA_TYPE_VIDEO);
+    EMIT_INT("AVIO_FLAG_WRITE", AVIO_FLAG_WRITE);
+    EMIT_INT("AVFMT_NOFILE", AVFMT_NOFILE);
+    EMIT_INT("AVFMT_GLOBALHEADER", AVFMT_GLOBALHEADER);
+    EMIT_INT("AV_CODEC_FLAG_GLOBAL_HEADER", AV_CODEC_FLAG_GLOBAL_HEADER);
+    EMIT_INT("AVERROR_EOF", AVERROR_EOF);
+    EMIT_INT("AVERROR_EAGAIN", AVERROR(EAGAIN));
+
+    EMIT_OFF(AVFrame, data);
+    EMIT_OFF(AVFrame, linesize);
+    EMIT_OFF(AVFrame, width);
+    EMIT_OFF(AVFrame, height);
+    EMIT_OFF(AVFrame, format);
+    EMIT_OFF(AVFrame, pts);
+
+    EMIT_OFF(AVPacket, stream_index);
+
+    EMIT_OFF(AVCodecContext, flags);
+    EMIT_OFF(AVCodecContext, time_base);
+    EMIT_OFF(AVCodecContext, framerate);
+    EMIT_OFF(AVCodecContext, width);
+    EMIT_OFF(AVCodecContext, height);
+    EMIT_OFF(AVCodecContext, pix_fmt);
+    EMIT_OFF(AVCodecContext, gop_size);
+
+    EMIT_OFF(AVCodecParameters, codec_id);
+    EMIT_OFF(AVCodecParameters, width);
+    EMIT_OFF(AVCodecParameters, height);
+
+    EMIT_OFF(AVOutputFormat, flags);
+
+    EMIT_OFF(AVStream, index);
+    EMIT_OFF(AVStream, codecpar);
+    EMIT_OFF(AVStream, time_base);
+    EMIT_OFF(AVStream, avg_frame_rate);
+
+    EMIT_OFF(AVFormatContext, oformat);
+    EMIT_OFF(AVFormatContext, pb);
+    EMIT_OFF(AVFormatContext, nb_streams);
+    EMIT_OFF(AVFormatContext, streams);
+    return 0;
+}
+"#;
+
+struct TempProbeDir(PathBuf);
+
+impl TempProbeDir {
+    fn create(include_dir: &Path) -> Result<Self, FfmpegError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "broadsword_ffmpeg_offsetof_{}_{}_{seq}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!("failed to create temporary probe directory: {e}"),
+        })?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_c_compiler() -> Option<&'static str> {
+    for cc in ["cc", "gcc", "clang"] {
+        let ok = std::process::Command::new(cc)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(cc);
+        }
+    }
+    None
+}
+
+/// Verifies all hardcoded FFmpeg C-ABI struct field offsets and constants against
+/// `<root_dir>/include/libav*/*.h` using a compiled C `offsetof()` probe.
+///
+/// Fails clearly with [`FfmpegError::StructLayoutCheckFailed`] whenever headers are absent,
+/// the C compiler cannot compile the probe, or any struct offset differs from Rust constants.
+pub fn verify_struct_layout_against_headers(root_dir: &Path) -> Result<(), FfmpegError> {
+    let include_dir = root_dir.join("include");
+    verify_struct_layout_in_include_dir(&include_dir)
+}
+
+/// Verifies all hardcoded FFmpeg C-ABI struct field offsets and constants directly against
+/// `include_dir` (the directory containing `libavutil/`, `libavcodec/`, `libavformat/`).
+pub fn verify_struct_layout_in_include_dir(include_dir: &Path) -> Result<(), FfmpegError> {
+    if !include_dir.is_dir() {
+        return Err(FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: "FFmpeg headers directory `include/` is absent; cannot verify C-ABI struct layout".to_string(),
+        });
+    }
+    for rel in REQUIRED_FFMPEG_HEADERS {
+        let hdr = include_dir.join(rel);
+        if !hdr.is_file() {
+            return Err(FfmpegError::StructLayoutCheckFailed {
+                include_dir: include_dir.to_path_buf(),
+                reason: format!("required FFmpeg header `{rel}` is absent at {}", hdr.display()),
+            });
+        }
+    }
+
+    let cc = find_c_compiler().ok_or_else(|| FfmpegError::StructLayoutCheckFailed {
+        include_dir: include_dir.to_path_buf(),
+        reason: "no C compiler (`cc`, `gcc`, or `clang`) available on PATH to verify FFmpeg struct layout".to_string(),
+    })?;
+
+    let tmp = TempProbeDir::create(include_dir)?;
+    let src_path = tmp.0.join("ffmpeg_offsetof_probe.c");
+    let bin_path = tmp.0.join(if cfg!(windows) {
+        "ffmpeg_offsetof_probe.exe"
+    } else {
+        "ffmpeg_offsetof_probe"
+    });
+
+    std::fs::write(&src_path, C_OFFSETOF_PROBE_SOURCE).map_err(|e| {
+        FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!("failed to write C offsetof probe source: {e}"),
+        }
+    })?;
+
+    let compile = std::process::Command::new(cc)
+        .arg("-I")
+        .arg(include_dir)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .map_err(|e| FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!("failed to invoke C compiler `{cc}`: {e}"),
+        })?;
+
+    if !compile.status.success() {
+        let stderr = String::from_utf8_lossy(&compile.stderr);
+        return Err(FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!(
+                "C compiler `{cc}` failed compiling offsetof probe (exit {:?}): {}",
+                compile.status.code(),
+                stderr.trim()
+            ),
+        });
+    }
+
+    let run = std::process::Command::new(&bin_path).output().map_err(|e| {
+        FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!("failed to execute compiled offsetof probe: {e}"),
+        }
+    })?;
+
+    if !run.status.success() {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        return Err(FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!(
+                "offsetof probe exited with {:?}: {}",
+                run.status.code(),
+                stderr.trim()
+            ),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let mut observed = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(FfmpegError::StructLayoutCheckFailed {
+                include_dir: include_dir.to_path_buf(),
+                reason: format!("malformed offsetof probe output line: `{trimmed}`"),
+            });
+        };
+        let parsed = v.parse::<i64>().map_err(|e| FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!("invalid integer value `{v}` for `{k}`: {e}"),
+        })?;
+        observed.insert(k.to_string(), parsed);
+    }
+
+    let mut mismatches = Vec::new();
+    for (key, expected) in expected_struct_layout_entries() {
+        match observed.get(key) {
+            Some(&actual) if actual == expected => {}
+            Some(&actual) => {
+                mismatches.push(format!("{key}: Rust={expected}, C_header={actual}"));
+            }
+            None => {
+                mismatches.push(format!("{key}: missing from C probe output"));
+            }
+        }
+    }
+
+    if !mismatches.is_empty() {
+        return Err(FfmpegError::StructLayoutCheckFailed {
+            include_dir: include_dir.to_path_buf(),
+            reason: format!("FFmpeg C-ABI layout mismatch: {}", mismatches.join("; ")),
+        });
+    }
+
+    Ok(())
+}
+
 fn resolve_ffmpeg_root_dir() -> Result<PathBuf, FfmpegError> {
     Ok(foundation::native::resolve_from_manifest_or_cwd(
         NativeLib::Ffmpeg,
@@ -573,34 +934,10 @@ impl FfmpegNative {
         Self::load_from_dir(&root_dir)
     }
 
-    /// Loads FFmpeg shared libraries directly from `<root_dir>/bin/` in topological dependency order.
+    /// Loads FFmpeg shared libraries from `<root_dir>/lib/` or `<root_dir>/bin/` (or `<root_dir>` directly)
+    /// in topological dependency order.
     pub fn load_from_dir(root_dir: &Path) -> Result<Self, FfmpegError> {
-        if root_dir.as_os_str().is_empty() || !root_dir.is_dir() {
-            return Err(FfmpegError::MissingDirectory {
-                path: root_dir.to_path_buf(),
-                reason: "directory does not exist".to_string(),
-            });
-        }
-        let bin_dir = if root_dir.join("bin").is_dir() {
-            root_dir.join("bin")
-        } else {
-            return Err(FfmpegError::MissingDirectory {
-                path: root_dir.to_path_buf(),
-                reason: "missing `bin` subdirectory".to_string(),
-            });
-        };
-
-        let mut paths = Vec::with_capacity(LIB_FILENAMES.len());
-        for fname in LIB_FILENAMES {
-            let dll_path = bin_dir.join(fname);
-            if !dll_path.is_file() {
-                return Err(FfmpegError::MissingDirectory {
-                    path: dll_path,
-                    reason: format!("missing required FFmpeg library `{fname}`"),
-                });
-            }
-            paths.push(dll_path);
-        }
+        let (bin_dir, paths) = resolve_lib_dir(root_dir)?;
 
         // Load in topological dependency order: avutil -> swresample -> swscale -> avcodec -> avformat.
         let avutil = dynload::SharedLibrary::open(LIB_FILENAMES[0], &paths[0])?;
@@ -687,6 +1024,9 @@ impl FfmpegNative {
             [&avutil_cfg, &avcodec_cfg, &avformat_cfg],
             &license,
         )?;
+
+        #[cfg(target_os = "linux")]
+        verify_struct_layout_against_headers(root_dir)?;
 
         let info = FfmpegLibraryInfo {
             root_dir: root_dir.to_path_buf(),
@@ -1629,6 +1969,231 @@ impl Drop for InputCtxGuard<'_> {
             unsafe {
                 (self.api.avformat_close_input)(&mut self.ptr);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_synthetic_ffmpeg_headers(include_dir: &Path, extra_frame_pts_pad: usize, extra_ctx_width_pad: usize) {
+        let avutil = include_dir.join("libavutil");
+        let avcodec = include_dir.join("libavcodec");
+        let avformat = include_dir.join("libavformat");
+        std::fs::create_dir_all(&avutil).unwrap();
+        std::fs::create_dir_all(&avcodec).unwrap();
+        std::fs::create_dir_all(&avformat).unwrap();
+
+        let frame_pts_pad = 16 + extra_frame_pts_pad;
+        std::fs::write(
+            avutil.join("frame.h"),
+            format!(
+                r#"
+#pragma once
+#include <stdint.h>
+typedef struct AVRational {{ int num; int den; }} AVRational;
+#define AV_PIX_FMT_YUV420P 0
+#define AVMEDIA_TYPE_VIDEO 0
+#define AVERROR(e) (-(e))
+#define AVERROR_EOF (-541478725)
+typedef struct AVFrame {{
+    uint8_t *data[8];
+    int linesize[8];
+    uint8_t _pad0[8];
+    int width;
+    int height;
+    int _pad1;
+    int format;
+    uint8_t _pad2[{frame_pts_pad}];
+    int64_t pts;
+}} AVFrame;
+"#
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            avcodec.join("packet.h"),
+            r#"
+#pragma once
+#include <stdint.h>
+typedef struct AVPacket {
+    uint8_t _pad0[36];
+    int stream_index;
+} AVPacket;
+"#,
+        )
+        .unwrap();
+
+        let ctx_width_pad = 4 + extra_ctx_width_pad;
+        std::fs::write(
+            avcodec.join("avcodec.h"),
+            format!(
+                r#"
+#pragma once
+#include <stdint.h>
+#include <libavutil/frame.h>
+#define AV_CODEC_FLAG_GLOBAL_HEADER (1 << 22)
+typedef struct AVCodecContext {{
+    uint8_t _pad0[64];
+    int flags;
+    uint8_t _pad1[16];
+    AVRational time_base;
+    uint8_t _pad2[8];
+    AVRational framerate;
+    uint8_t _pad3[{ctx_width_pad}];
+    int width;
+    int height;
+    uint8_t _pad4[16];
+    int pix_fmt;
+    uint8_t _pad5[192];
+    int gop_size;
+}} AVCodecContext;
+"#
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            avcodec.join("codec_par.h"),
+            r#"
+#pragma once
+#include <stdint.h>
+typedef struct AVCodecParameters {
+    int codec_type;
+    int codec_id;
+    uint8_t _pad0[64];
+    int width;
+    int height;
+} AVCodecParameters;
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            avformat.join("avformat.h"),
+            r#"
+#pragma once
+#include <stdint.h>
+#include <libavutil/frame.h>
+#include <libavcodec/codec_par.h>
+#define AVIO_FLAG_WRITE 2
+#define AVFMT_NOFILE 0x0001
+#define AVFMT_GLOBALHEADER 0x0040
+typedef struct AVIOContext AVIOContext;
+typedef struct AVOutputFormat {
+    uint8_t _pad0[44];
+    int flags;
+} AVOutputFormat;
+typedef struct AVStream {
+    uint8_t _pad0[8];
+    int index;
+    uint8_t _pad1[4];
+    AVCodecParameters *codecpar;
+    uint8_t _pad2[8];
+    AVRational time_base;
+    uint8_t _pad3[48];
+    AVRational avg_frame_rate;
+} AVStream;
+typedef struct AVFormatContext {
+    uint8_t _pad0[16];
+    const AVOutputFormat *oformat;
+    uint8_t _pad1[8];
+    AVIOContext *pb;
+    uint8_t _pad2[4];
+    unsigned int nb_streams;
+    AVStream **streams;
+} AVFormatContext;
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_lib_dir_supports_lib_and_bin_and_prefers_platform_default() {
+        let tmp = TempProbeDir::create(Path::new("resolve_lib_dir")).unwrap();
+
+        // Both bin/ (empty, e.g. only ffmpeg CLI on Linux) and lib/ (has shared libs) exist.
+        let root_lib = tmp.0.join("root_lib");
+        std::fs::create_dir_all(root_lib.join("bin")).unwrap();
+        std::fs::create_dir_all(root_lib.join("lib")).unwrap();
+        for fname in LIB_FILENAMES {
+            std::fs::write(root_lib.join("lib").join(fname), b"fake").unwrap();
+        }
+        let (found_dir, paths) = resolve_lib_dir(&root_lib).unwrap();
+        assert_eq!(found_dir, root_lib.join("lib"));
+        assert_eq!(paths.len(), LIB_FILENAMES.len());
+
+        // Fallback to bin/ when libraries live in bin/.
+        let root_bin = tmp.0.join("root_bin");
+        std::fs::create_dir_all(root_bin.join("bin")).unwrap();
+        for fname in LIB_FILENAMES {
+            std::fs::write(root_bin.join("bin").join(fname), b"fake").unwrap();
+        }
+        let (found_bin, _) = resolve_lib_dir(&root_bin).unwrap();
+        assert_eq!(found_bin, root_bin.join("bin"));
+
+        // Corrupt .so files in lib/ must proceed to dlopen and fail with LibraryLoad (not MissingDirectory).
+        let err = FfmpegNative::load_from_dir(&root_lib).err().expect("corrupt lib must fail");
+        assert!(
+            matches!(err, FfmpegError::LibraryLoad { ref path, .. } if path.starts_with(root_lib.join("lib"))),
+            "expected LibraryLoad under lib/, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_struct_layout_fails_clearly_when_headers_absent() {
+        let tmp = TempProbeDir::create(Path::new("missing_hdrs")).unwrap();
+
+        // 1. Missing include/ directory altogether.
+        let err_no_inc = verify_struct_layout_against_headers(&tmp.0)
+            .expect_err("missing include/ must fail clearly");
+        assert!(
+            matches!(err_no_inc, FfmpegError::StructLayoutCheckFailed { ref reason, .. } if reason.contains("absent")),
+            "unexpected error: {err_no_inc:?}"
+        );
+
+        // 2. Partial include/ directory missing libavformat/avformat.h.
+        let partial = tmp.0.join("partial");
+        write_synthetic_ffmpeg_headers(&partial.join("include"), 0, 0);
+        std::fs::remove_file(partial.join("include/libavformat/avformat.h")).unwrap();
+        let err_partial = verify_struct_layout_against_headers(&partial)
+            .expect_err("missing avformat.h must fail clearly");
+        assert!(
+            matches!(err_partial, FfmpegError::StructLayoutCheckFailed { ref reason, .. } if reason.contains("libavformat/avformat.h")),
+            "unexpected error: {err_partial:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_struct_layout_matches_valid_headers_and_catches_mutated_offsets() {
+        let tmp = TempProbeDir::create(Path::new("offsetof_check")).unwrap();
+
+        // Valid matching headers must pass the real compiled C offsetof probe.
+        let valid_root = tmp.0.join("valid");
+        write_synthetic_ffmpeg_headers(&valid_root.join("include"), 0, 0);
+        verify_struct_layout_against_headers(&valid_root)
+            .expect("matching FFmpeg C headers must pass offsetof check");
+
+        // Mutated headers with shifted AVFrame.pts and AVCodecContext.width must fail and name both fields.
+        let mutated_root = tmp.0.join("mutated");
+        write_synthetic_ffmpeg_headers(&mutated_root.join("include"), 8, 4);
+        let err = verify_struct_layout_against_headers(&mutated_root)
+            .expect_err("shifted struct offsets must fail offsetof check");
+        match err {
+            FfmpegError::StructLayoutCheckFailed { reason, .. } => {
+                assert!(
+                    reason.contains("AVFrame.pts"),
+                    "expected mismatch to report AVFrame.pts, got: {reason}"
+                );
+                assert!(
+                    reason.contains("AVCodecContext.width"),
+                    "expected mismatch to report AVCodecContext.width, got: {reason}"
+                );
+            }
+            other => panic!("expected StructLayoutCheckFailed, got {other:?}"),
         }
     }
 }
