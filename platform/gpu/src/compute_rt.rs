@@ -916,6 +916,14 @@ impl GpuPathTracer {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            // Naga 24 SPIR-V diagnostics from spirv-val for the two ray counters:
+            // VUID-StandaloneSpirv-MemorySemantics-10871 (atomicAdd):
+            // "AtomicIAdd: Memory Semantics with at least one Vulkan-supported storage class
+            // semantics bit set (UniformMemory, WorkgroupMemory, ImageMemory, or OutputMemory)
+            // must use a non-relaxed memory order (Acquire, Release, or AcquireRelease)"
+            // VUID-StandaloneSpirv-None-10684 (workgroup scratch):
+            // "Invalid explicit layout decorations on type for operand '78[%78]', the Workgroup
+            // storage class has a explicit layout from the ArrayStride decoration."
             let stats_buf = state.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("rt-ray-stats"),
                 // One group total and 63 scratch counters per 8x8 workgroup.
@@ -1307,11 +1315,12 @@ fn push_f32_packed_vec4(dst: &mut Vec<[f32; 4]>, src: &[f32]) {
     }
 }
 
-/// wgpu-core 24.0.5 copies its private instances_buffer inside the safe TLAS
-/// build. wgpu-hal 24.0.4 transitions it to AS_READ | AS_WRITE, missing
-/// SHADER_READ at ACCELERATION_STRUCTURE_BUILD (SYNC-HAZARD-READ-AFTER-WRITE).
-/// On Vulkan, upload the HAL's own instance records and wait for that submission
-/// *before* encoding the build. Waiting outside a safe build cannot split it.
+/// Vulkan SYNC-HAZARD-READ-AFTER-WRITE on wgpu-core 24.0.5's instances_buffer:
+/// vkCmdCopyBuffer writes it, then vkCmdBuildAccelerationStructuresKHR reads it.
+/// wgpu-hal 24.0.4 permits AS_READ | AS_WRITE but misses SHADER_READ at
+/// ACCELERATION_STRUCTURE_BUILD. The safe API encodes both commands together.
+/// Upload the HAL records separately and wait before the build. Remove after
+/// the wgpu upgrade fixes the barrier.
 fn build_tlas(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

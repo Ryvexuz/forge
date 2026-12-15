@@ -583,6 +583,9 @@ impl RayQueryService {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("rq-tlas-build"),
                 });
+            // TODO(R04): Cover both this build and rq-tlas-update with the Vulkan
+            // instances_buffer ordering fix in compute_rt::build_tlas. Validate picking
+            // and transform updates with synchronization validation enabled.
             enc_tlas.build_acceleration_structures(std::iter::empty(), std::iter::once(&tlas_pkg));
             state.queue.submit(Some(enc_tlas.finish()));
             state.device.poll(wgpu::Maintain::Wait);

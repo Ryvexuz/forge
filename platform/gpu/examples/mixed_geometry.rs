@@ -1,4 +1,5 @@
-//! Run `cargo run -p gpu --example mixed_geometry` with Vulkan validation installed.
+//! With the Khronos validation layer installed, run
+//! `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1 cargo run -p gpu --example mixed_geometry`.
 //! The default requires hardware ray query. `--compute-only` also works on software Vulkan.
 use gpu::{BackendKind, compute_rt::*, reference::fnv1a64};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -49,6 +50,23 @@ fn scene(mode: &str) -> RtScene {
     if mode == "flat" {
         quad(&mut s, -1., 1);
         quad(&mut s, 1., 0);
+        return s;
+    }
+    if matches!(mode, "instances" | "updated") {
+        // Distinct local origins and materials exercise BLAS selection,
+        // the instance custom index and the second prototype's offset.
+        let (green_x, red_x) = if mode == "updated" {
+            (1., -1.)
+        } else {
+            (-1., 1.)
+        };
+        for (origin, material, x) in [(0., 1, green_x), (1., 0, red_x)] {
+            let mut proto = RtScene::new();
+            quad(&mut proto, origin, material);
+            let mut inst = RtInstance::identity(s.add_prototype(&proto.triangles));
+            inst.transform[3] = x - origin;
+            s.add_instance(inst);
+        }
         return s;
     }
     let mut proto = RtScene::new();
@@ -114,15 +132,18 @@ fn main() {
         max_bounces: 2,
         ..Default::default()
     };
-    let mut oracle = None;
+    let mut flat = Vec::new();
+    let mut swapped = Vec::new();
     let methods: &[&str] = if compute_only {
         &["cpu", "compute"]
     } else {
         &["cpu", "compute", "hardware"]
     };
     for &method in methods {
-        for layout in ["flat", "first", "last"] {
+        for layout in ["flat", "first", "last", "instances", "updated"] {
             let mut s = scene(layout);
+            let updated = layout == "updated";
+            let instanced = layout == "instances" || updated;
             let result = if method == "cpu" {
                 cpu_trace_scene(&mut s, &cam, &env, None, &params).unwrap()
             } else {
@@ -132,13 +153,26 @@ fn main() {
                     RayTracingBackend::ComputeBvh
                 };
                 pt.set_rt_backend(backend).unwrap();
-                pt.upload_scene(&mut s).unwrap();
+                // Keep the two BLASes from "instances" and move both emitters.
+                // CPU and ComputeBvh render the same edit from scratch.
+                let update_tlas = method == "hardware" && updated;
+                if update_tlas {
+                    pt.update_tlas_instances(&s.instances).unwrap();
+                } else {
+                    pt.upload_scene(&mut s).unwrap();
+                }
                 let stats = pt.last_accel_build_stats().unwrap();
                 assert_eq!(stats.tri_count, 4);
                 assert_eq!(stats.backend, backend);
-                let builds = u32::from(backend == RayTracingBackend::HardwareRayQuery);
-                assert_eq!((stats.blas_count, stats.instance_count), (builds, builds));
-                if layout != "flat" {
+                let expected = match (backend, instanced) {
+                    (RayTracingBackend::HardwareRayQuery, true) => (2, 2),
+                    (RayTracingBackend::HardwareRayQuery, false) => (1, 1),
+                    _ => (0, 0),
+                };
+                assert_eq!((stats.blas_count, stats.instance_count), expected);
+                if update_tlas {
+                    assert_eq!(stats.blas_build_ms, 0.0);
+                } else if layout != "flat" && !instanced {
                     assert!(pt.update_tlas_instances(&s.instances).is_err());
                 }
                 let result = pt.render(&cam, &env, &params).unwrap();
@@ -150,19 +184,34 @@ fn main() {
             let image = result.hdr_rgba32f.unwrap();
             let bytes: &[u8] = bytemuck::cast_slice(&image);
             println!(
-                "{method} {layout} hdr_fnv1a64={:016x} green={:?} red={:?} gap={:?}",
+                "{method} {layout} hdr_fnv1a64={:016x} left={:?} right={:?} gap={:?}",
                 fnv1a64(bytes),
                 image[16 * 64 + 17],
                 image[16 * 64 + 46],
                 image[16 * 64 + 32]
             );
-            for (x, expected) in [(17, [0., 1., 0.]), (46, [1., 0., 0.]), (32, [0., 0., 0.])] {
+            let (green, red) = if updated { (46, 17) } else { (17, 46) };
+            for (x, expected) in [
+                (green, [0., 1., 0.]),
+                (red, [1., 0., 0.]),
+                (32, [0., 0., 0.]),
+            ] {
                 assert_eq!(image[16 * 64 + x][..3], expected);
             }
-            if let Some(ref flat) = oracle {
-                assert!(flat == bytes, "{method} {layout} differs from flat CPU HDR");
+            if method == "cpu" && layout == "flat" {
+                flat = image;
+                // The two quads have identical world-space footprints after
+                // the edit, with red and green exchanged at every sample.
+                swapped = flat.clone();
+                for pixel in &mut swapped {
+                    pixel.swap(0, 1);
+                }
             } else {
-                oracle = Some(bytes.to_vec());
+                let expected = if updated { &swapped } else { &flat };
+                assert!(
+                    bytes == bytemuck::cast_slice(expected),
+                    "{method} {layout} differs from flat CPU HDR"
+                );
             }
         }
     }

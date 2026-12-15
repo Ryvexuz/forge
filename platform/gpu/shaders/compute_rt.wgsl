@@ -1697,9 +1697,9 @@ fn main(
         }
     }
 
-    // Naga 24 emits invalid Vulkan layouts for workgroup arrays and relaxed
-    // atomics. Use one storage slice per group, including zeroes for edge
-    // lanes, and read back only the compact prefix of group totals.
+    // See the rt-ray-stats allocation in compute_rt.rs for the Naga 24
+    // validation errors. Use one storage slice per group, including zeroes
+    // for edge lanes, and read back only the compact prefix of group totals.
     let index = group.y * groups.x + group.x;
     let base = groups.x * groups.y + index * 63u;
     if (local_idx != 0u) {

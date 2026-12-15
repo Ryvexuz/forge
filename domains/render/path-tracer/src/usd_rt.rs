@@ -1919,6 +1919,10 @@ impl RenderSession {
         }
     }
 
+    fn needs_upload(&self, scene_id: u64, active_rt: RayTracingBackend) -> bool {
+        self.uploaded_scene_id != Some(scene_id) || self.uploaded_rt_backend != Some(active_rt)
+    }
+
     /// Invalidates cached scene upload state (e.g. if `scene.rt_scene` was mutated externally).
     pub fn invalidate_scene(&mut self) {
         self.uploaded_scene_id = None;
@@ -2216,11 +2220,8 @@ impl RenderSession {
                         self.ensure_khronos_lut()?;
                     }
                 }
-                let _ = self.ensure_gpu(params.rt_backend)?;
-                let active_rt = self.gpu.as_ref().unwrap().active_rt_backend();
-                let need_upload = self.uploaded_scene_id != Some(scene.scene_id)
-                    || (active_rt == RayTracingBackend::ComputeBvh
-                        && self.uploaded_rt_backend != Some(RayTracingBackend::ComputeBvh));
+                let active_rt = self.ensure_gpu(params.rt_backend)?.active_rt_backend();
+                let need_upload = self.needs_upload(scene.scene_id, active_rt);
 
                 let gpu_upload_ms = if need_upload {
                     let t_up = std::time::Instant::now();
@@ -3652,4 +3653,22 @@ fn add_oriented_softbox(
         center[2] - u[2] * hw + v[2] * hh,
     ];
     rt_scene.add_quad(p0, p1, p2, p3, mat_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RayTracingBackend::*, RenderSession};
+
+    #[test]
+    fn upload_requires_matching_scene_and_active_backend() {
+        let mut session = RenderSession::new();
+        assert!(session.needs_upload(1, ComputeBvh));
+        for (uploaded, next) in [(ComputeBvh, HardwareRayQuery), (HardwareRayQuery, ComputeBvh)] {
+            session.uploaded_scene_id = Some(1);
+            session.uploaded_rt_backend = Some(uploaded);
+            assert!(!session.needs_upload(1, uploaded));
+            assert!(session.needs_upload(2, uploaded));
+            assert!(session.needs_upload(1, next), "{uploaded:?} -> {next:?}");
+        }
+    }
 }

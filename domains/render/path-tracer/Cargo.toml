@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "path_tracer_acceptance"
 path = "examples/acceptance.rs"
 
+# libtest counts a runtime SKIP as a pass and captures its diagnostic.
+[[test]]
+name = "render_session_backend_switch"
+harness = false
+
 [dependencies]
 color = { path = "../../../platform/color" }
 foundation = { path = "../../../core/foundation" }
