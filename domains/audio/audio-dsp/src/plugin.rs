@@ -1,4 +1,4 @@
-//! CLAP 1.2.x C-ABI types, NativeLocator SDK resolution, and cross-platform dynamic plugin host.
+//! CLAP 1.2.x C-ABI types, NativeLocator SDK resolution, and Windows/Linux dynamic plugin host.
 
 use crate::block::Block;
 use crate::processor::DspError;
@@ -607,7 +607,9 @@ where
     let mut dirs = Vec::new();
     if let Some(clap_path) = env_fn("CLAP_PATH").filter(|v| !v.is_empty()) {
         for dir in std::env::split_paths(&clap_path) {
-            push_unique_path(&mut dirs, dir);
+            if dir.is_absolute() {
+                push_unique_path(&mut dirs, dir);
+            }
         }
     }
 
@@ -640,6 +642,7 @@ where
 
     #[cfg(target_os = "macos")]
     {
+        push_unique_path(&mut dirs, PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
         if let Some(home) = env_fn("HOME").filter(|v| !v.is_empty()) {
             push_unique_path(
                 &mut dirs,
@@ -650,17 +653,17 @@ where
                     .join("CLAP"),
             );
         }
-        push_unique_path(&mut dirs, PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
     }
 
     dirs
 }
 
 /// Returns the standard CLAP plugin search directories in lookup order:
-/// entries from `CLAP_PATH`, followed by OS default locations
+/// absolute entries from `CLAP_PATH`, followed by OS default locations
 /// (`~/.clap` and `/usr/lib/clap` on Linux; `%COMMONPROGRAMFILES%\CLAP` and
-/// `%LOCALAPPDATA%\Programs\Common\CLAP` on Windows; `~/Library/Audio/Plug-Ins/CLAP`
-/// and `/Library/Audio/Plug-Ins/CLAP` on macOS).
+/// `%LOCALAPPDATA%\Programs\Common\CLAP` on Windows; `/Library/Audio/Plug-Ins/CLAP`
+/// and `~/Library/Audio/Plug-Ins/CLAP` on macOS, though macOS `.clap` bundle
+/// directories are not yet loaded by this host).
 pub fn clap_search_paths() -> Vec<PathBuf> {
     clap_search_paths_with_env(|key| std::env::var_os(key))
 }
@@ -679,31 +682,50 @@ fn has_clap_extension(path: &Path) -> bool {
     }
 }
 
-fn absolutize_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path)
-        .ok()
-        .or_else(|| std::path::absolute(path).ok())
-        .unwrap_or_else(|| path.to_path_buf())
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_str(s: &str) -> Option<String> {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return Some(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return Some(rest.to_string());
+    }
+    None
 }
 
-fn collect_clap_plugins_recursive(
-    dir: &Path,
-    depth: usize,
-    visited_dirs: &mut HashSet<PathBuf>,
-    found: &mut Vec<PathBuf>,
-) {
+fn absolutize_as_found(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = abs.to_str().and_then(strip_windows_verbatim_str) {
+            return PathBuf::from(stripped);
+        }
+    }
+    abs
+}
+
+#[derive(Default)]
+struct ClapDiscoveryState {
+    visited_dirs: HashSet<PathBuf>,
+    seen_real_paths: HashSet<PathBuf>,
+    found: Vec<PathBuf>,
+    scanned_dirs: usize,
+}
+
+fn collect_clap_plugins_recursive(dir: &Path, depth: usize, state: &mut ClapDiscoveryState) {
     if depth > MAX_CLAP_DISCOVERY_DEPTH {
         return;
     }
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
         return;
     };
-    if !canon_dir.is_dir() || !visited_dirs.insert(canon_dir) {
+    if !canon_dir.is_dir() || !state.visited_dirs.insert(canon_dir) {
         return;
     }
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return;
     };
+    state.scanned_dirs += 1;
     let mut entries: Vec<PathBuf> = read_dir
         .filter_map(|entry| entry.ok().map(|e| e.path()))
         .collect();
@@ -711,21 +733,28 @@ fn collect_clap_plugins_recursive(
 
     for entry in entries {
         if has_clap_extension(&entry) && entry.is_file() {
-            push_unique_path(found, absolutize_path(&entry));
+            let as_found = absolutize_as_found(&entry);
+            let real_path = std::fs::canonicalize(&entry).unwrap_or_else(|_| as_found.clone());
+            if state.seen_real_paths.insert(real_path) {
+                state.found.push(as_found);
+            }
         } else if entry.is_dir() {
-            collect_clap_plugins_recursive(&entry, depth + 1, visited_dirs, found);
+            collect_clap_plugins_recursive(&entry, depth + 1, state);
         }
     }
 }
 
+fn discover_clap_plugins_with_stats(search_dirs: &[PathBuf]) -> (Vec<PathBuf>, usize) {
+    let mut state = ClapDiscoveryState::default();
+    for dir in search_dirs {
+        collect_clap_plugins_recursive(dir, 0, &mut state);
+    }
+    (state.found, state.scanned_dirs)
+}
+
 /// Recursively discovers `.clap` plugin files under `search_dirs` in deterministic order.
 pub fn discover_clap_plugins_in(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut visited_dirs = HashSet::new();
-    let mut found = Vec::new();
-    for dir in search_dirs {
-        collect_clap_plugins_recursive(dir, 0, &mut visited_dirs, &mut found);
-    }
-    found
+    discover_clap_plugins_with_stats(search_dirs).0
 }
 
 /// Recursively discovers `.clap` plugin files across all standard [`clap_search_paths`].
@@ -822,7 +851,7 @@ fn resolve_plugin_by_name_in(
         for filename in &candidates {
             let candidate = primary_dir.join(filename);
             if candidate.is_file() {
-                return Ok(absolutize_path(&candidate));
+                return Ok(absolutize_as_found(&candidate));
             }
         }
         if !cfg!(debug_assertions) {
@@ -830,7 +859,7 @@ fn resolve_plugin_by_name_in(
             for filename in &candidates {
                 let candidate = debug_dir.join(filename);
                 if candidate.is_file() {
-                    return Ok(absolutize_path(&candidate));
+                    return Ok(absolutize_as_found(&candidate));
                 }
             }
         }
@@ -2589,7 +2618,7 @@ mod tests {
         let mut env = HashMap::new();
         env.insert(
             "CLAP_PATH",
-            OsString::from("/opt/custom/clap::/usr/lib/clap:/srv/clap"),
+            OsString::from("/opt/custom/clap::relative/clap:/usr/lib/clap:/srv/clap"),
         );
         env.insert("HOME", OsString::from("/home/tester"));
 
@@ -2673,33 +2702,82 @@ mod tests {
         }
 
         let search_dirs = vec![clap_dir_a.clone(), clap_dir_b.clone()];
-        let discovered = discover_clap_plugins_in(&search_dirs);
+        let (discovered, scanned_dirs) = discover_clap_plugins_with_stats(&search_dirs);
+        assert_eq!(
+            scanned_dirs, 4,
+            "recursive discovery must visit each real directory once even with symlink cycles"
+        );
         assert_eq!(
             discovered,
             vec![
-                std::fs::canonicalize(&nested_clap).unwrap(),
-                std::fs::canonicalize(&second_clap).unwrap(),
+                absolutize_as_found(&nested_clap),
+                absolutize_as_found(&second_clap),
             ]
         );
 
         let resolved_example =
             resolve_plugin_by_name_in("example_fx", Some(&target_dir), &search_dirs).unwrap();
-        assert_eq!(
-            resolved_example,
-            std::fs::canonicalize(&example_file).unwrap()
-        );
+        assert_eq!(resolved_example, absolutize_as_found(&example_file));
 
         let resolved_nested =
             resolve_plugin_by_name_in("nested_synth", Some(&target_dir), &search_dirs).unwrap();
-        assert_eq!(resolved_nested, std::fs::canonicalize(&nested_clap).unwrap());
+        assert_eq!(resolved_nested, absolutize_as_found(&nested_clap));
 
         let resolved_without_target =
             resolve_plugin_by_name_in("second_fx", None, &search_dirs).unwrap();
-        assert_eq!(
-            resolved_without_target,
-            std::fs::canonicalize(&second_clap).unwrap()
-        );
+        assert_eq!(resolved_without_target, absolutize_as_found(&second_clap));
 
         assert!(resolve_plugin_by_name_in("ignored", None, &search_dirs).is_err());
+    }
+
+    #[test]
+    fn windows_verbatim_prefix_is_stripped() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Program Files\Common Files\CLAP\foo.clap")
+                .as_deref(),
+            Some(r"C:\Program Files\Common Files\CLAP\foo.clap")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\plugins\foo.clap").as_deref(),
+            Some(r"\\server\share\plugins\foo.clap")
+        );
+        assert_eq!(strip_windows_verbatim_str(r"C:\plain\foo.clap"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_symlinked_clap_by_link_name_and_deduplicate_by_realpath() {
+        let root = TempDir::new("audio_dsp_clap_symlink_name");
+        let opt_dir = root.path.join("opt").join("foo");
+        let clap_dir_a = root.path.join("clap_a");
+        let clap_dir_b = root.path.join("clap_b");
+        std::fs::create_dir_all(&opt_dir).unwrap();
+        std::fs::create_dir_all(&clap_dir_a).unwrap();
+        std::fs::create_dir_all(&clap_dir_b).unwrap();
+
+        let real_target = opt_dir.join("foo-1.2.clap");
+        std::fs::write(&real_target, b"dummy").unwrap();
+
+        let alias_link = clap_dir_a.join("foo.clap");
+        std::os::unix::fs::symlink(&real_target, &alias_link).unwrap();
+
+        let dup_link = clap_dir_b.join("foo-dup.clap");
+        std::os::unix::fs::symlink(&real_target, &dup_link).unwrap();
+
+        let expected_link = std::path::absolute(&alias_link).unwrap();
+
+        // Resolving by symlink name must find the symlink path, not fail on the target's name.
+        let resolved = resolve_plugin_by_name_in("foo", None, std::slice::from_ref(&clap_dir_a))
+            .expect("symlinked .clap must resolve by its link name");
+        assert_eq!(resolved, expected_link);
+
+        // Target's underlying name is not exposed under clap_dir_a when only the differently named link exists.
+        assert!(
+            resolve_plugin_by_name_in("foo-1.2", None, std::slice::from_ref(&clap_dir_a)).is_err()
+        );
+
+        // Separate realpath deduplication drops later aliases/real copies pointing to the same target.
+        let discovered = discover_clap_plugins_in(&[clap_dir_a, clap_dir_b, opt_dir]);
+        assert_eq!(discovered, vec![expected_link]);
     }
 }

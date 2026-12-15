@@ -188,6 +188,7 @@ fn compile_c_shared_library(
                 .arg("-O2")
                 .arg("-Wall")
                 .arg("-Wextra")
+                .arg("-Werror")
                 .arg("-I")
                 .arg(clap_include_dir)
                 .arg("-o")
@@ -456,6 +457,9 @@ int main(void) {
         #[cfg(not(windows))]
         CCompiler::Cc(cc) => Command::new(cc)
             .arg("-std=c11")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg("-Werror")
             .arg("-I")
             .arg(&include_dir)
             .arg("-o")
@@ -1526,7 +1530,7 @@ fn out_of_process_load_plugin_probe_and_clap_path_discovery() {
     compile_c_shared_library(&compiler, &include_dir, &fixture_src, &clap_file);
 
     let discovered = discover_clap_plugins_in(std::slice::from_ref(&clap_root));
-    assert_eq!(discovered, vec![fs::canonicalize(&clap_file).unwrap()]);
+    assert_eq!(discovered, vec![std::path::absolute(&clap_file).unwrap()]);
 
     let direct_out = Command::new(&load_plugin_bin)
         .arg("--plugin")
@@ -1566,6 +1570,37 @@ fn out_of_process_load_plugin_probe_and_clap_path_discovery() {
         "unexpected stdout: {clap_path_stdout}"
     );
 
+    // 3b. Out-of-process probe resolving a differently named `.clap` symlink via `CLAP_PATH`.
+    #[cfg(unix)]
+    {
+        let symlink_clap_root = temp.path().join("clap_links");
+        fs::create_dir_all(&symlink_clap_root).expect("create symlink CLAP dir");
+        let aliased_link = symlink_clap_root.join("aliased_probe.clap");
+        std::os::unix::fs::symlink(&clap_file, &aliased_link)
+            .expect("symlink differently named .clap fixture");
+
+        let symlink_out = Command::new(&load_plugin_bin)
+            .env("CLAP_PATH", &symlink_clap_root)
+            .env("CARGO_TARGET_DIR", &empty_target)
+            .args(["--plugin-name", "aliased_probe"])
+            .output()
+            .expect("execute load_plugin for symlinked .clap via CLAP_PATH");
+        let symlink_stdout = String::from_utf8_lossy(&symlink_out.stdout);
+        assert!(
+            symlink_out.status.success(),
+            "load_plugin --plugin-name aliased_probe failed ({}):\nstdout: {symlink_stdout}\nstderr: {}",
+            symlink_out.status,
+            String::from_utf8_lossy(&symlink_out.stderr)
+        );
+        assert!(
+            symlink_stdout.contains("load_plugin: ok plugin=broadsword.test.lifecycle-probe"),
+            "unexpected symlink stdout: {symlink_stdout}"
+        );
+        let alias_log_path = PathBuf::from(format!("{}.lifecycle", aliased_link.display()));
+        let alias_log = fs::read_to_string(&alias_log_path).expect("read aliased lifecycle log");
+        assert_eq!(alias_log.lines().collect::<Vec<_>>(), vec!["init", "deinit"]);
+    }
+
     // 4. Negative control: missing plugin fails loudly with non-zero exit code.
     let missing_out = Command::new(&load_plugin_bin)
         .env("CLAP_PATH", &clap_root)
@@ -1598,9 +1633,25 @@ fn out_of_process_load_plugin_probe_and_clap_path_discovery() {
     }
     #[cfg(windows)]
     {
-        assert!(
-            !default_paths.is_empty(),
-            "Windows CLAP search paths should include standard CLAP directories"
-        );
+        if let Some(common) = std::env::var_os("COMMONPROGRAMFILES")
+            .or_else(|| std::env::var_os("CommonProgramFiles"))
+            .filter(|v| !v.is_empty())
+        {
+            let expected_common_dir = PathBuf::from(common).join("CLAP");
+            assert!(
+                default_paths.iter().any(|p| p == &expected_common_dir),
+                "Windows CLAP search paths must include %COMMONPROGRAMFILES%\\CLAP: {default_paths:?}"
+            );
+        }
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let expected_user_dir = PathBuf::from(local_app_data)
+                .join("Programs")
+                .join("Common")
+                .join("CLAP");
+            assert!(
+                default_paths.iter().any(|p| p == &expected_user_dir),
+                "Windows CLAP search paths must include %LOCALAPPDATA%\\Programs\\Common\\CLAP: {default_paths:?}"
+            );
+        }
     }
 }
