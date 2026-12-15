@@ -8,8 +8,8 @@ use color::boundary::BoundaryError;
 use color::ocio::Lut3D;
 use color::ocio_native::{
     BUILTIN_CG_CONFIG_V5, BUILTIN_STUDIO_CONFIG_V5, ExposureContrastParams, ExposureContrastStyle,
-    LutInterpolation, OcioConfig, OcioNativeError, OcioStaticCpuProcessor, TransformDirection,
-    ocio_version, ocio_version_hex, resolve_ocio_bin_dir,
+    LutDomain, LutInterpolation, OcioConfig, OcioNativeError, OcioStaticCpuProcessor,
+    TransformDirection, ocio_version, ocio_version_hex, resolve_ocio_bin_dir,
 };
 
 struct TempTestDir {
@@ -251,11 +251,39 @@ fn parse_ctf_matrices(ctf_xml: &str) -> Vec<[[f64; 3]; 3]> {
     matrices
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_maps_the_selected_ocio_runtime_and_bridge() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let lib_dir = color::ocio_native::loaded_bin_dir().unwrap();
+    let bridge_dir = std::env::var_os("FORGE_OCIO_BRIDGE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lib_dir.to_owned());
+    let runtime = lib_dir
+        .join("libOpenColorIO.so.2.6")
+        .canonicalize()
+        .or_else(|_| lib_dir.join("libOpenColorIO.so").canonicalize())
+        .unwrap();
+    let bridge = bridge_dir.join("libocio_c_bridge.so").canonicalize().unwrap();
+    let maps = fs::read("/proc/self/maps").unwrap();
+    for expected in [runtime, bridge] {
+        assert!(
+            maps.split(|&byte| byte == b'\n').any(|line| {
+                let path = line.iter().position(|&b| b == b'/').map(|i| &line[i..]);
+                path == Some(expected.as_os_str().as_bytes())
+            }),
+            "missing mapping for {}",
+            expected.display()
+        );
+    }
+}
+
 #[test]
 fn ocio_native_version_and_builtin_configs() {
     assert_send_sync::<OcioStaticCpuProcessor>();
 
-    let ver = ocio_version().expect("OCIO DLL + ocio_c_bridge.dll must load");
+    let ver = ocio_version().expect("OpenColorIO and ocio_c_bridge must load");
     let hex = ocio_version_hex().unwrap();
     println!("OCIO runtime version={ver} hex=0x{hex:08x}");
     assert!(ver.starts_with("2.6."), "expected OCIO 2.6.x, got {ver}");
@@ -574,6 +602,8 @@ fn ocio_native_oracle_crosscheck_cli_and_analytical_f64() {
             .processor_colorspace(src, dst)
             .unwrap()
             .default_cpu_processor()
+            .unwrap()
+            .into_static()
             .unwrap();
         let mut got = grid.clone();
         cpu.apply_rgba_f32(64, 64, &mut got).unwrap();
@@ -591,12 +621,39 @@ fn ocio_native_oracle_crosscheck_cli_and_analytical_f64() {
             max_abs_err < 1e-5 && rms_err < 1e-6,
             "analytical error exceeded for {src}->{dst}: max={max_abs_err} rms={rms_err}"
         );
+
+        // Both interpolators reproduce a linear color transform. Offset the
+        // 16^3 probes from the 17^3 lattice and use the same independent f64
+        // oracle to catch axis swaps, clamping and incorrect domain mapping.
+        let domain = LutDomain::Linear {
+            min: [-0.25; 3],
+            max: [4.25; 3],
+        };
+        let lut = cpu.bake_lut3d(17, domain).unwrap();
+        for tetrahedral in [false, true] {
+            let mut sampled = grid.clone();
+            for px in &mut sampled {
+                let rgb = [px[0], px[1], px[2]];
+                let result = if tetrahedral {
+                    lut.sample_tetrahedral(rgb)
+                } else {
+                    lut.sample_trilinear(rgb)
+                };
+                px[..3].copy_from_slice(&result);
+            }
+            let (max, rms) = error_metrics(&sampled, &expected);
+            println!("LUT {src}->{dst} tetrahedral={tetrahedral} max={max:.3e} rms={rms:.3e}");
+            assert!(
+                max < 1e-5 && rms < 1e-6,
+                "LUT error for {src}->{dst} tetrahedral={tetrahedral}: max={max} rms={rms}"
+            );
+        }
     }
 
-    // Upstream CLI oracle check in clang64/bin:
-    // 1. Probe ocioconvert.exe (note: staged PE closure covers libOpenColorIO_2_6.dll only,
-    //    so ocioconvert.exe fails with 0xC0000135 if OpenEXR/freeglut DLLs are absent).
+    // Use the tools from the same SDK as the loaded OCIO runtime.
     let bin_dir = resolve_ocio_bin_dir().unwrap();
+    #[cfg(target_os = "linux")]
+    let bin_dir = bin_dir.with_file_name("bin");
     let ocioconvert = bin_dir.join(if cfg!(windows) { "ocioconvert.exe" } else { "ocioconvert" });
     if ocioconvert.is_file() {
         let probe = Command::new(&ocioconvert)
@@ -605,14 +662,13 @@ fn ocio_native_oracle_crosscheck_cli_and_analytical_f64() {
             .output()
             .expect("spawn ocioconvert");
         println!(
-            "ocioconvert.exe probe: status={:?} code={:?}",
+            "ocioconvert probe: status={:?} code={:?}",
             probe.status,
             probe.status.code()
         );
     }
 
-    // 2. Run upstream ociowrite.exe oracle (shipped in clang64/bin with full PE closure) to
-    //    export the exact upstream OCIO 2.6.0 ProcessList (.ctf) matrices for ACEScg -> Linear Rec.709 (sRGB).
+    // Export OCIO's ProcessList (.ctf) matrices for ACEScg -> Linear Rec.709 (sRGB).
     let ociowrite = bin_dir.join(if cfg!(windows) { "ociowrite.exe" } else { "ociowrite" });
     assert!(ociowrite.is_file(), "expected ociowrite at {}", ociowrite.display());
     let tmp = TempTestDir::new("ociowrite_oracle");
@@ -623,10 +679,10 @@ fn ocio_native_oracle_crosscheck_cli_and_analytical_f64() {
         .env("OCIO", BUILTIN_STUDIO_CONFIG_V5)
         .env("PATH", &bin_dir)
         .output()
-        .expect("run ociowrite.exe");
+        .expect("run ociowrite");
     assert!(
         out.status.success(),
-        "ociowrite.exe failed ({:?}): stderr={}",
+        "ociowrite failed ({:?}): stderr={}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -654,11 +710,11 @@ fn ocio_native_oracle_crosscheck_cli_and_analytical_f64() {
         .collect();
     let (max_abs_err, rms_err) = error_metrics(&got, &oracle_expected);
     println!(
-        "CLI ORACLE (ociowrite.exe CTF) ACEScg -> Linear Rec.709 (sRGB): max_abs_err={max_abs_err:.3e} rms_err={rms_err:.3e}"
+        "CLI ORACLE (ociowrite CTF) ACEScg -> Linear Rec.709 (sRGB): max_abs_err={max_abs_err:.3e} rms_err={rms_err:.3e}"
     );
     assert!(
         max_abs_err < 2e-6 && rms_err < 5e-7,
-        "bridge diverged from ociowrite.exe CTF oracle: max={max_abs_err} rms={rms_err}"
+        "bridge diverged from ociowrite CTF oracle: max={max_abs_err} rms={rms_err}"
     );
 }
 

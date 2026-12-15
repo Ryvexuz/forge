@@ -1,8 +1,19 @@
 //! Dynamic C-ABI wrapper for OpenColorIO 2.6.0 (`shared/native/opencolorio-2.6.0`).
 //!
-//! Resolves `NativeLib::Ocio` via `foundation::native::NativeLocator`, preloads required runtime
-//! DLLs and `ocio_c_bridge` via `foundation::dynlib::DynLib::open_in_dir`, and enforces OCIO's
-//! thread-safety contract in the Rust type system:
+//! Uses Foundation's native locator. Linux also accepts an absolute SDK prefix in
+//! `FORGE_OCIO_DIR` (or `BROADSWORD_OCIO_DIR`).
+//! Put `libocio_c_bridge.so` in the SDK's `lib/` or set `FORGE_OCIO_BRIDGE_DIR` to the
+//! absolute directory containing the separately built bridge. The SDK tools live in `bin/`.
+//! With both `FORGE_OCIO_DIR` and `FORGE_OCIO_BRIDGE_DIR` set, build from the workspace root.
+//! ```sh
+//! c++ -std=c++17 -O2 -shared -fPIC -Wall -Wextra -Werror -fvisibility=hidden \
+//!   -I"$FORGE_OCIO_DIR/include" platform/color/native/ocio_c_bridge.cpp \
+//!   "$FORGE_OCIO_DIR/lib/libOpenColorIO.so.2.6" -Wl,-z,defs -Wl,-rpath,'$ORIGIN' \
+//!   -o "$FORGE_OCIO_BRIDGE_DIR/libocio_c_bridge.so"
+//! ```
+//!
+//! Preloads the runtime and `ocio_c_bridge` via `foundation::dynlib::DynLib::open_in_dir`
+//! and enforces OCIO's thread-safety contract in the Rust type system:
 //! - [`OcioConfig`], [`OcioProcessor`], and [`OcioCpuProcessor`] are `!Send + !Sync`.
 //! - [`OcioStaticCpuProcessor`] verifies `!is_dynamic()` at construction and is `Send + Sync`
 //!   for lock-free parallel pixel processing across worker threads.
@@ -309,13 +320,33 @@ const WINDOWS_PRELOAD_DLLS: &[&str] = &[
 ];
 
 fn locate_ocio_root() -> Result<PathBuf, OcioNativeError> {
+    // Foundation confines relative overrides and config entries to the Forge root.
+    // A Linux SDK can also be installed outside the checkout. Only an explicit
+    // per-library environment override may select such a prefix.
+    #[cfg(target_os = "linux")]
+    for name in [NativeLib::Ocio.env_var(), NativeLib::Ocio.compat_env_var()] {
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            if value.starts_with('/') {
+                let root = Path::new(&value);
+                if value.starts_with("//") || root.components().any(|c| c == Component::ParentDir) {
+                    return Err(OcioNativeError::Locator(format!(
+                        "invalid absolute SDK path in {name}: {value}"
+                    )));
+                }
+                return Ok(root.to_owned());
+            }
+            break;
+        }
+    }
     Ok(foundation::native::resolve_from_manifest_or_cwd(
         NativeLib::Ocio,
         option_env!("CARGO_MANIFEST_DIR"),
     )?)
 }
 
-/// Resolves the OpenColorIO runtime binary directory (`<native_ocio_dir>/clang64/bin` on Windows).
+/// Resolves the runtime library directory (`clang64/bin` on Windows, `lib` on Linux).
 pub fn resolve_ocio_bin_dir() -> Result<PathBuf, OcioNativeError> {
     let root = locate_ocio_root()?;
     #[cfg(windows)]
@@ -360,8 +391,25 @@ fn load_bridge() -> Result<OcioBridge, OcioNativeError> {
 
     #[cfg(target_os = "linux")]
     {
-        libs.push(DynLib::open_in_dir(&bin_dir, "libOpenColorIO.so")?);
-        libs.push(DynLib::open_in_dir(&bin_dir, "libocio_c_bridge.so")?);
+        // Prefer the bridge's DT_NEEDED name, even without a development symlink.
+        // Older bundles ship just libOpenColorIO.so. Never retry a failed load
+        // with a different library or search the system library path.
+        let soname = "libOpenColorIO.so.2.6";
+        let missing = bin_dir
+            .join(soname)
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        let runtime = if missing && bin_dir.join("libOpenColorIO.so").is_file() {
+            "libOpenColorIO.so"
+        } else {
+            soname
+        };
+        libs.push(DynLib::open_in_dir(&bin_dir, runtime)?);
+        let bridge_dir = std::env::var_os("FORGE_OCIO_BRIDGE_DIR").map(PathBuf::from);
+        libs.push(DynLib::open_in_dir(
+            bridge_dir.as_deref().unwrap_or(&bin_dir),
+            "libocio_c_bridge.so",
+        )?);
     }
 
     #[cfg(target_os = "macos")]
@@ -422,18 +470,36 @@ fn load_bridge() -> Result<OcioBridge, OcioNativeError> {
         // SAFETY: `ver_ptr` is non-null and NUL-terminated.
         unsafe { CStr::from_ptr(ver_ptr) }.to_string_lossy().into_owned()
     };
-    let mut parts = ver_str.split('.');
-    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
-    if major != Some(EXPECTED_OCIO_MAJOR) || minor != Some(EXPECTED_OCIO_MINOR) {
-        return Err(OcioNativeError::UnsupportedVersion { actual: ver_str });
-    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: The bridge forwards this argument-free query to OCIO::GetVersionHex.
+    let version_hex = Some(unsafe { (api.version_hex)() });
+    #[cfg(not(target_os = "linux"))]
+    let version_hex = None;
+    validate_runtime_version(ver_str, version_hex)?;
 
     Ok(OcioBridge {
         bin_dir,
         _libs: libs,
         api,
     })
+}
+
+fn validate_runtime_version(version: String, hex: Option<i32>) -> Result<(), OcioNativeError> {
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok());
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok());
+    if major != Some(EXPECTED_OCIO_MAJOR) || minor != Some(EXPECTED_OCIO_MINOR) {
+        return Err(OcioNativeError::UnsupportedVersion { actual: version });
+    }
+    if let Some(hex) = hex {
+        let [major, minor, patch, _] = hex.to_be_bytes();
+        if version.split('-').next() != Some(&format!("{major}.{minor}.{patch}")) {
+            return Err(OcioNativeError::UnsupportedVersion {
+                actual: format!("{version} (GetVersionHex=0x{hex:08x})"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn global_bridge() -> Result<&'static OcioBridge, OcioNativeError> {
@@ -1138,4 +1204,27 @@ fn apply_packed_f32_raw(
         )
     };
     check_status(bridge, status)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_incompatible_or_inconsistent_ocio_versions() {
+        validate_runtime_version("2.6.0".into(), Some(0x02060000)).unwrap();
+        validate_runtime_version("2.6.1".into(), Some(0x02060100)).unwrap();
+        for (version, hex) in [
+            ("2.5.0", 0x02050000),
+            ("3.6.0", 0x03060000),
+            ("2.6.0", 0x02050000),
+            ("2.6.1", 0x02060000),
+            ("2.6", 0x02060000),
+            ("", 0),
+        ] {
+            let err = validate_runtime_version(version.into(), Some(hex)).unwrap_err();
+            assert!(matches!(err, OcioNativeError::UnsupportedVersion { .. }));
+            assert!(err.to_string().contains("expected 2.6.x"));
+        }
+    }
 }
