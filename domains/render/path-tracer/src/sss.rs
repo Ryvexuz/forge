@@ -219,8 +219,8 @@ pub fn random_walk_sss(
             };
         }
         let inv_p = 1.0 / max_p;
-        beta = beta * inv_p;
-        pdf_rel = pdf_rel * inv_p;
+        beta *= inv_p;
+        pdf_rel *= inv_p;
 
         let p_mix = (probs[0] * pdf_rel.x + probs[1] * pdf_rel.y + probs[2] * pdf_rel.z).max(1e-30);
         let cur_est = beta / p_mix;
@@ -254,7 +254,7 @@ pub fn random_walk_sss(
                     used_fallback: true,
                 };
             }
-            beta = beta / p_surv;
+            beta /= p_surv;
         }
 
         pos += dir * dist;

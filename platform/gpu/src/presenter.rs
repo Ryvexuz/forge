@@ -1,5 +1,6 @@
 //! Direct `wgpu::Surface<'static>` swapchain presenter for RGBA8 studio framebuffers.
 
+#[cfg(windows)]
 use std::num::NonZeroIsize;
 use std::sync::Arc;
 
@@ -63,9 +64,9 @@ impl SurfacePresenter {
         #[cfg(not(windows))]
         {
             let _ = (ctx, hwnd, hinstance, width, height);
-            return Err(GpuError::InvalidInput(
+            Err(GpuError::InvalidInput(
                 "Win32 SurfacePresenter requires Windows".to_owned(),
-            ));
+            ))
         }
         #[cfg(windows)]
         {

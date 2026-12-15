@@ -654,8 +654,8 @@ impl GpuNedoKernel {
             if pinned[i] {
                 g = [0.0; 3];
             } else {
-                for c in 0..3 {
-                    if !g[c].is_finite() {
+                for component in &mut g {
+                    if !component.is_finite() {
                         match self.config.grad_policy {
                             GradSanitizePolicy::RejectNonFinite => {
                                 return Err(GpuError::InvalidInput(format!(
@@ -663,11 +663,11 @@ impl GpuNedoKernel {
                                 )));
                             }
                             GradSanitizePolicy::ZeroNonFinite => {
-                                g[c] = 0.0;
+                                *component = 0.0;
                             }
                         }
                     } else {
-                        g[c] = g[c].clamp(-1.0e18, 1.0e18);
+                        *component = component.clamp(-1.0e18, 1.0e18);
                     }
                 }
             }

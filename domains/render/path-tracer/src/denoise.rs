@@ -70,7 +70,7 @@ fn noise_variance(samples: &mut [f64]) -> f64 {
     const HALF_NORMAL_MEDIAN: f64 = 0.674_489_75;
     let n = samples.len();
     let (left, mid, _) = samples.select_nth_unstable_by(n / 2, f64::total_cmp);
-    let median = if n % 2 == 0 {
+    let median = if n.is_multiple_of(2) {
         (left.iter().copied().fold(0.0, f64::max) + *mid) * 0.5
     } else {
         *mid

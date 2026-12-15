@@ -348,8 +348,8 @@ fn cornell_raw_convergence() {
             for run in ref_runs.iter().skip(half_len) {
                 ref_half_b[i] += run[i];
             }
-            ref_half_a[i] = ref_half_a[i] / (half_len as f64);
-            ref_half_b[i] = ref_half_b[i] / ((cfg.seeds.len() - half_len) as f64);
+            ref_half_a[i] /= half_len as f64;
+            ref_half_b[i] /= (cfg.seeds.len() - half_len) as f64;
             ref_full[i] = (ref_half_a[i] + ref_half_b[i]) * 0.5;
         }
         // Standard error of the full ensemble mean estimated from split halves (~half diff / 2).
@@ -625,7 +625,7 @@ fn realtime_material_parity() {
         Err(ParityError::ColorSpaceMismatch(_))
     ));
     let mut altered = rt_cap;
-    altered.linear_rgb.iter_mut().for_each(|p| *p = *p * 0.25);
+    altered.linear_rgb.iter_mut().for_each(|p| *p *= 0.25);
     assert!(matches!(
         judge_material_parity(Some(&altered), Some(&pt_cap), cfg.parity_max_rel_rmse, cfg.parity_near_black_abs_rmse),
         Err(ParityError::ToleranceExceeded { .. })

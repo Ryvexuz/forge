@@ -323,7 +323,7 @@ impl GpuTextureAtlas {
             let nw = (w / 2).max(1);
             let nh = (h / 2).max(1);
             let mut next = Vec::with_capacity((nw * nh) as usize);
-            let odd = (w > 1 && w % 2 != 0) || (h > 1 && h % 2 != 0);
+            let odd = (w > 1 && !w.is_multiple_of(2)) || (h > 1 && !h.is_multiple_of(2));
             for y in 0..nh {
                 let y0 = (y * 2).min(h - 1);
                 let y1 = (y * 2 + 1).min(h - 1);

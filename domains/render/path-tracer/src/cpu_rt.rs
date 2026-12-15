@@ -371,11 +371,15 @@ struct AccelHitResolved {
     det_sign: f32,
 }
 
+struct TraceRay {
+    orig: [f32; 3],
+    dir: [f32; 3],
+}
+
 fn trace_closest(
     scene: &RtScene,
     accel: &dyn CpuRtAccel,
-    orig: [f32; 3],
-    dir: [f32; 3],
+    TraceRay { orig, dir }: TraceRay,
     cone_radius: f32,
     has_cutout_mats: bool,
     rng: &mut u32,
@@ -420,8 +424,7 @@ fn trace_closest(
 fn trace_shadow_transmittance(
     scene: &RtScene,
     accel: &dyn CpuRtAccel,
-    orig: [f32; 3],
-    dir: [f32; 3],
+    TraceRay { orig, dir }: TraceRay,
     t_max: f32,
     has_transmissive_or_cutout: bool,
     rng: &mut u32,
@@ -1050,8 +1053,7 @@ fn sample_direct(
                     let shadow_tr = trace_shadow_transmittance(
                         scene,
                         accel,
-                        shadow_orig,
-                        wi,
+                        TraceRay { orig: shadow_orig, dir: wi },
                         dist - 2.0 * EPS_HIT,
                         has_transmissive_or_cutout,
                         rng,
@@ -1093,8 +1095,7 @@ fn sample_direct(
                 let shadow_tr = trace_shadow_transmittance(
                     scene,
                     accel,
-                    shadow_orig,
-                    wi,
+                    TraceRay { orig: shadow_orig, dir: wi },
                     T_MAX_INF,
                     has_transmissive_or_cutout,
                     rng,
@@ -1129,8 +1130,7 @@ fn sample_direct(
                     let shadow_tr = trace_shadow_transmittance(
                         scene,
                         accel,
-                        shadow_orig,
-                        wi,
+                        TraceRay { orig: shadow_orig, dir: wi },
                         T_MAX_INF,
                         has_transmissive_or_cutout,
                         rng,
@@ -1379,8 +1379,7 @@ pub fn cpu_trace_with_accel(
                                     let Some(hit) = trace_closest(
                                         scene,
                                         accel,
-                                        ray_orig,
-                                        ray_dir,
+                                        TraceRay { orig: ray_orig, dir: ray_dir },
                                         est_r,
                                         has_cutout_mats,
                                         &mut rng,

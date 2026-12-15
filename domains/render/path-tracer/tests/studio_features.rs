@@ -572,7 +572,7 @@ fn sss_random_walk_isolation_and_open_boundary() {
         }
         avg_tp += exit.throughput;
     }
-    avg_tp = avg_tp / (n_walks as f64);
+    avg_tp /= n_walks as f64;
     assert!(exited_count > 300, "expected clean exits on closed skin, got {exited_count}");
     // Red channel penetrates/survives more than blue channel
     assert!(
@@ -600,7 +600,7 @@ fn sss_random_walk_isolation_and_open_boundary() {
             fallback_seen += 1;
         }
     }
-    open_avg = open_avg / 200.0;
+    open_avg /= 200.0;
     assert!(fallback_seen > 0, "open-boundary hemisphere should exercise diffusion fallback");
     assert!(open_avg.max_component() <= 1.05, "open-boundary average throughput exceeded 1.05: {open_avg:?}");
 
@@ -635,7 +635,7 @@ fn sss_random_walk_isolation_and_open_boundary() {
         max_single = max_single.max(exit.throughput.max_component());
         skin_avg += exit.throughput;
     }
-    skin_avg = skin_avg / 800.0;
+    skin_avg /= 800.0;
     assert!(
         max_single <= 2.6,
         "SSS single-sample spike exceeded firefly bound: {max_single}"

@@ -194,7 +194,7 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
             if rng.next_f64() > p_survive {
                 break;
             }
-            throughput = throughput / p_survive;
+            throughput /= p_survive;
         }
         let offset_n = if hit.geom_normal.dot(sample.wi_world) >= 0.0 {
             hit.geom_normal

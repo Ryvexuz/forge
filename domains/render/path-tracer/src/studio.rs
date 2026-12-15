@@ -943,7 +943,7 @@ fn trace_studio_path(
                 if rng.next_f64() > p_surv {
                     break;
                 }
-                throughput = throughput / p_surv;
+                throughput /= p_surv;
             }
             exclude_hair_seg = Some(seg_idx);
             ray = Ray {
@@ -993,7 +993,7 @@ fn trace_studio_path(
                 if wi.dot(hit.geom_normal) <= 0.0 {
                     break;
                 }
-                throughput = throughput * (f_r / p_reflect);
+                throughput *= f_r / p_reflect;
                 prev_specular_delta = alpha_r <= 0.05;
                 prev_bsdf_pdf = 1.0;
                 ray = Ray {
@@ -1020,7 +1020,7 @@ fn trace_studio_path(
                 let wi = (h_vec * (2.0 * wo.dot(h_vec)) - wo)
                     .normalize_checked()
                     .unwrap_or(surf.shading_normal);
-                throughput = throughput * (1.0 / (1.0 - p_reflect));
+                throughput *= 1.0 / (1.0 - p_reflect);
                 prev_specular_delta = true;
                 ray = Ray {
                     origin: hit.pos + hit.geom_normal * 2e-5,
@@ -1327,7 +1327,7 @@ fn trace_studio_path(
             if rng.next_f64() > p_surv {
                 break;
             }
-            throughput = throughput / p_surv;
+            throughput /= p_surv;
         }
         ray = Ray {
             origin: hit.pos + hit.geom_normal * 2e-5,

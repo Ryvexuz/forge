@@ -55,7 +55,7 @@ fn aces_display_matches_reference_on_each_available_backend() {
             assert_eq!(hdr.len(), 64);
             assert_eq!(frame.display_rgba8.len(), 64 * 4);
             let expected = patch.display_codes();
-            for (input, pixel) in hdr.iter().zip(frame.display_rgba8.chunks_exact(4)) {
+            for (input, pixel) in hdr.iter().zip(frame.display_rgba8.as_chunks::<4>().0) {
                 for c in 0..3 {
                     assert!(
                         (input[c] - patch.linear_rgb[c]).abs() < 1e-5,
@@ -84,7 +84,9 @@ fn aces_display_matches_reference_on_each_available_backend() {
             assert_eq!(raw.display_rgba8.len(), 64 * 4);
             if raw
                 .display_rgba8
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|pixel| (0..3).any(|c| pixel[c].abs_diff(expected[c]) > GPU_CODE_TOLERANCE))
             {
                 wrong_view += 1;

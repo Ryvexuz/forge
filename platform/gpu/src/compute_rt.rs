@@ -1110,8 +1110,8 @@ impl GpuPathTracer {
             Vec::new()
         };
         let stats_raw = map_read(&state.device, &targets.stats_readback, stats_bytes as usize)?;
-        let total_rays = stats_raw.chunks_exact(4)
-            .map(|bytes| u64::from(u32::from_le_bytes(bytes.try_into().unwrap())))
+        let total_rays = stats_raw.as_chunks::<4>().0.iter()
+            .map(|&bytes| u64::from(u32::from_le_bytes(bytes)))
             .sum::<u64>();
         let elapsed_s = t0.elapsed().as_secs_f64();
         let wall_ms = elapsed_s * 1e3;

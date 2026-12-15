@@ -1649,7 +1649,7 @@ impl PreparedRtScene {
                     None
                 };
 
-                for tri in prim.indices.chunks_exact(3) {
+                for tri in prim.indices.as_chunks::<3>().0 {
                     let (i0, i1, i2) = if flip_winding {
                         (tri[0] as usize, tri[2] as usize, tri[1] as usize)
                     } else {
@@ -1880,6 +1880,9 @@ impl PreparedRtScene {
     }
 }
 
+// Linear RGBA pixels, elapsed milliseconds, selected denoiser and selection reason.
+type DenoisedFrame = (Vec<[f32; 4]>, f64, String, String);
+
 /// Persistent rendering session caching GPU device/pipelines, uploaded scene/BLAS/TLAS,
 /// baked `65^3` ACES2/Khronos LUTs, and persistent `OidnDenoiser` CUDA/CPU device + filter buffers
 /// across warm renders.
@@ -2025,7 +2028,7 @@ impl RenderSession {
         albedo_rgba32f: Option<&[[f32; 4]]>,
         normal_rgba32f: Option<&[[f32; 4]]>,
         mode: DenoiserMode,
-    ) -> Result<(Vec<[f32; 4]>, f64, String, String), String> {
+    ) -> Result<DenoisedFrame, String> {
         let px = (width as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| "denoiser image dimensions overflow".to_string())?;
@@ -2489,7 +2492,6 @@ impl RenderSession {
                         tlas_build_ms: accel.tlas_build_ms(),
                         blas_count: accel.blas_count(),
                         instance_count: accel.instance_count(),
-                        ..AccelBuildStats::default()
                     },
                     denoised: effective_denoiser != DenoiserMode::None,
                     denoiser_used,
@@ -3571,7 +3573,7 @@ fn compute_smooth_vertex_tangents(
 ) -> Vec<[f32; 4]> {
     let mut tan1 = vec![[0.0_f32; 3]; pts.len()];
     let mut tan2 = vec![[0.0_f32; 3]; pts.len()];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = if flip_winding {
             (tri[0] as usize, tri[2] as usize, tri[1] as usize)
         } else {
