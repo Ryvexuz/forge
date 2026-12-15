@@ -3429,6 +3429,9 @@ dependencies = [
 [[package]]
 name = "window-input"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "windows"
