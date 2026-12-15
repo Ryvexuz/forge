@@ -6,7 +6,7 @@ use audio_dsp::plugin::{
     ClapInputEvents, ClapOStream, ClapOutputEvents, ClapParamInfo, ClapPlugin,
     ClapPluginAudioPorts, ClapPluginDescriptor, ClapPluginEntry, ClapPluginFactory,
     ClapPluginInstance, ClapPluginParams, ClapPluginState, ClapProcess, ClapVersion,
-    resolve_clap_include_dir, resolve_plugin_by_name,
+    clap_search_paths, discover_clap_plugins_in, resolve_clap_include_dir, resolve_plugin_by_name,
 };
 use audio_dsp::processor::DspError;
 use core::mem::{offset_of, size_of};
@@ -42,10 +42,15 @@ impl Drop for TempDirGuard {
 }
 
 enum CCompiler {
+    #[cfg(windows)]
     Clang(PathBuf),
+    #[cfg(windows)]
     MsvcCl(PathBuf),
+    #[cfg(not(windows))]
+    Cc(PathBuf),
 }
 
+#[cfg(windows)]
 fn find_vswhere_cl() -> Option<PathBuf> {
     let pf86 = std::env::var_os("ProgramFiles(x86)")?;
     let vswhere = PathBuf::from(pf86)
@@ -89,30 +94,65 @@ fn find_vswhere_cl() -> Option<PathBuf> {
     cl.is_file().then_some(cl)
 }
 
-fn resolve_c_compiler() -> CCompiler {
-    if let Ok(lldb_dap_dir) =
-        resolve_from_manifest_or_cwd(NativeLib::LldbDap, Some(env!("CARGO_MANIFEST_DIR")))
-    {
-        let clang = lldb_dap_dir.join("bin").join("clang.exe");
-        if clang.is_file() {
-            return CCompiler::Clang(clang);
+#[cfg(not(windows))]
+fn find_in_path(program: &str) -> Option<PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let full = dir.join(program);
+        if full.is_file() {
+            return Some(full);
         }
     }
-    if let Some(cl) = find_vswhere_cl() {
-        return CCompiler::MsvcCl(cl);
+    None
+}
+
+fn resolve_c_compiler() -> CCompiler {
+    #[cfg(windows)]
+    {
+        if let Ok(lldb_dap_dir) =
+            resolve_from_manifest_or_cwd(NativeLib::LldbDap, Some(env!("CARGO_MANIFEST_DIR")))
+        {
+            let clang = lldb_dap_dir.join("bin").join("clang.exe");
+            if clang.is_file() {
+                return CCompiler::Clang(clang);
+            }
+        }
+        if let Some(cl) = find_vswhere_cl() {
+            return CCompiler::MsvcCl(cl);
+        }
+        panic!(
+            "No C compiler found: staged NativeLib::LldbDap clang.exe missing and vswhere cl.exe fallback unavailable"
+        );
     }
-    panic!(
-        "No C compiler found: staged NativeLib::LldbDap clang.exe missing and vswhere cl.exe fallback unavailable"
-    );
+
+    #[cfg(not(windows))]
+    {
+        if let Some(cc_env) = std::env::var("CC").ok().filter(|v| !v.trim().is_empty())
+            && let Some(resolved) = find_in_path(cc_env.trim())
+        {
+            return CCompiler::Cc(resolved);
+        }
+        for name in ["cc", "gcc", "clang"] {
+            if let Some(resolved) = find_in_path(name) {
+                return CCompiler::Cc(resolved);
+            }
+        }
+        panic!("No C compiler found in PATH (tried CC, cc, gcc, clang)");
+    }
 }
 
 fn compile_c_shared_library(
     compiler: &CCompiler,
     clap_include_dir: &Path,
     source_path: &Path,
-    output_dll: &Path,
+    output_lib: &Path,
 ) {
     let mut cmd = match compiler {
+        #[cfg(windows)]
         CCompiler::Clang(clang) => {
             let mut c = Command::new(clang);
             c.arg("-shared")
@@ -123,10 +163,11 @@ fn compile_c_shared_library(
                 .arg("-I")
                 .arg(clap_include_dir)
                 .arg("-o")
-                .arg(output_dll)
+                .arg(output_lib)
                 .arg(source_path);
             c
         }
+        #[cfg(windows)]
         CCompiler::MsvcCl(cl) => {
             let mut c = Command::new(cl);
             c.arg("/nologo")
@@ -135,7 +176,23 @@ fn compile_c_shared_library(
                 .arg("/I")
                 .arg(clap_include_dir)
                 .arg(source_path)
-                .arg(format!("/Fe:{}", output_dll.display()));
+                .arg(format!("/Fe:{}", output_lib.display()));
+            c
+        }
+        #[cfg(not(windows))]
+        CCompiler::Cc(cc) => {
+            let mut c = Command::new(cc);
+            c.arg("-fPIC")
+                .arg("-shared")
+                .arg("-std=c11")
+                .arg("-O2")
+                .arg("-Wall")
+                .arg("-Wextra")
+                .arg("-I")
+                .arg(clap_include_dir)
+                .arg("-o")
+                .arg(output_lib)
+                .arg(source_path);
             c
         }
     };
@@ -148,16 +205,52 @@ fn compile_c_shared_library(
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        output_dll.is_file(),
-        "expected compiled DLL at {}",
-        output_dll.display()
+        output_lib.is_file(),
+        "expected compiled plugin library at {}",
+        output_lib.display()
+    );
+}
+
+fn resolve_example_binary(name: &str) -> PathBuf {
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            for ancestor in exe.ancestors().skip(1) {
+                if let Some(dir_name) = ancestor.file_name().and_then(|n| n.to_str())
+                    && (dir_name == "debug" || dir_name == "release")
+                {
+                    return ancestor.parent().map(Path::to_path_buf);
+                }
+            }
+            None
+        })
+        .expect("locate Cargo target directory for example binary");
+    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let primary = target_dir.join(profile).join("examples").join(&filename);
+    if primary.is_file() {
+        return primary;
+    }
+    let debug_fallback = target_dir.join("debug").join("examples").join(&filename);
+    if debug_fallback.is_file() {
+        return debug_fallback;
+    }
+    panic!(
+        "missing example binary `{name}` at {} (run `cargo test -p audio-dsp` to build examples)",
+        primary.display()
     );
 }
 
 #[test]
 fn plugin_loads_and_reports_identity() {
     let path = resolve_plugin_by_name("test_gain")
-        .expect("CARGO_TARGET_DIR must be set and test_gain.dll must exist");
+        .expect("CARGO_TARGET_DIR must be set and test_gain cdylib must exist");
     let plugin = ClapPluginInstance::load(&path).expect("load test_gain plugin");
 
     let id = plugin.identity();
@@ -202,7 +295,7 @@ fn plugin_gain_halves_signal() {
     const SAMPLE_RATE: u32 = 48_000;
 
     let path = resolve_plugin_by_name("test_gain")
-        .expect("CARGO_TARGET_DIR must be set and test_gain.dll must exist");
+        .expect("CARGO_TARGET_DIR must be set and test_gain cdylib must exist");
     let mut plugin = ClapPluginInstance::load(&path).expect("load test_gain plugin");
 
     plugin
@@ -275,7 +368,9 @@ fn clap_rust_abi_matches_c_header_layout_exactly() {
     let temp = TempDirGuard::new("audio_dsp_clap_abi");
 
     let c_src = temp.path().join("abi_check.c");
-    let exe_path = temp.path().join("abi_check.exe");
+    let exe_path = temp
+        .path()
+        .join(format!("abi_check{}", std::env::consts::EXE_SUFFIX));
     let c_code = r#"
 #include <clap/clap.h>
 #include <stddef.h>
@@ -339,6 +434,7 @@ int main(void) {
     fs::write(&c_src, c_code).expect("write abi_check.c");
 
     let compile_out = match &compiler {
+        #[cfg(windows)]
         CCompiler::Clang(clang) => Command::new(clang)
             .arg("-std=c11")
             .arg("-I")
@@ -348,6 +444,7 @@ int main(void) {
             .arg(&c_src)
             .output()
             .expect("run clang for abi_check"),
+        #[cfg(windows)]
         CCompiler::MsvcCl(cl) => Command::new(cl)
             .arg("/nologo")
             .arg("/I")
@@ -356,6 +453,16 @@ int main(void) {
             .arg(format!("/Fe:{}", exe_path.display()))
             .output()
             .expect("run cl.exe for abi_check"),
+        #[cfg(not(windows))]
+        CCompiler::Cc(cc) => Command::new(cc)
+            .arg("-std=c11")
+            .arg("-I")
+            .arg(&include_dir)
+            .arg("-o")
+            .arg(&exe_path)
+            .arg(&c_src)
+            .output()
+            .expect("run cc for abi_check"),
     };
     assert!(
         compile_out.status.success(),
@@ -365,8 +472,8 @@ int main(void) {
 
     let run_out = Command::new(&exe_path)
         .output()
-        .expect("execute abi_check.exe");
-    assert!(run_out.status.success(), "abi_check.exe failed");
+        .expect("execute abi_check probe");
+    assert!(run_out.status.success(), "abi_check probe failed");
     let stdout = String::from_utf8_lossy(&run_out.stdout);
 
     let expected = [
@@ -1301,4 +1408,199 @@ fn real_c_clap_plugin_full_host_roundtrip() {
         .load_state(b"BAD!")
         .expect_err("corrupt state must return Err");
     assert!(matches!(bad_state_err, DspError::PluginError(_)));
+}
+
+#[test]
+fn c_fixture_supports_clap_and_shared_lib_extensions_with_refcounted_lifecycle() {
+    let include_dir = resolve_clap_include_dir().expect("resolve CLAP include dir");
+    let compiler = resolve_c_compiler();
+    let fixture_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("clap_lifecycle_probe.c");
+    assert!(
+        fixture_src.is_file(),
+        "missing C fixture at {}",
+        fixture_src.display()
+    );
+
+    let temp = TempDirGuard::new("audio_dsp_clap_lifecycle");
+    let clap_path = temp.path().join("lifecycle_probe.clap");
+    let shared_path = temp
+        .path()
+        .join(format!("lifecycle_probe{}", std::env::consts::DLL_SUFFIX));
+    compile_c_shared_library(&compiler, &include_dir, &fixture_src, &clap_path);
+    compile_c_shared_library(&compiler, &include_dir, &fixture_src, &shared_path);
+
+    let log_path = PathBuf::from(format!("{}.lifecycle", clap_path.display()));
+
+    {
+        let mut p1 = ClapPluginInstance::load(&clap_path).expect("load .clap fixture");
+        let p2 = ClapPluginInstance::load(&clap_path).expect("load second handle to same .clap");
+        assert_eq!(p1.identity().id, "broadsword.test.lifecycle-probe");
+        assert_eq!(p2.identity().id, "broadsword.test.lifecycle-probe");
+
+        let log = fs::read_to_string(&log_path).expect("read lifecycle log");
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            vec!["init"],
+            "simultaneous instances of the same DSO must share one clap_entry.init"
+        );
+
+        p1.activate(48_000.0, 32, 32).unwrap();
+        let mut block = Block::from_interleaved(32, 2, 48_000, vec![0.5; 64]).unwrap();
+        p1.process_block(&mut block).unwrap();
+        assert_eq!(block.samples(), &[0.25; 64]);
+
+        drop(p1);
+        let log_after_first_drop = fs::read_to_string(&log_path).expect("read lifecycle log");
+        assert_eq!(
+            log_after_first_drop.lines().collect::<Vec<_>>(),
+            vec!["init"],
+            "dropping one of two instances must not call clap_entry.deinit yet"
+        );
+        drop(p2);
+    }
+
+    let log_after_both_dropped = fs::read_to_string(&log_path).expect("read lifecycle log");
+    assert_eq!(
+        log_after_both_dropped.lines().collect::<Vec<_>>(),
+        vec!["init", "deinit"],
+        "dropping the final instance must call clap_entry.deinit once"
+    );
+
+    // Reloading the same DSO after full release must re-run init/deinit cleanly.
+    {
+        let p3 = ClapPluginInstance::load(&clap_path).expect("reload .clap after release");
+        assert_eq!(p3.identity().name, "Broadsword Lifecycle Probe");
+    }
+    let log_after_reload = fs::read_to_string(&log_path).expect("read lifecycle log");
+    assert_eq!(
+        log_after_reload.lines().collect::<Vec<_>>(),
+        vec!["init", "deinit", "init", "deinit"]
+    );
+
+    // Also verify loading via the native shared-library extension (.so on Linux, .dll on Windows).
+    let mut shared =
+        ClapPluginInstance::load(&shared_path).expect("load native shared-lib fixture");
+    assert_eq!(shared.identity().id, "broadsword.test.lifecycle-probe");
+    shared.activate(48_000.0, 16, 16).unwrap();
+    let mut block = Block::from_interleaved(16, 2, 48_000, vec![-0.75; 32]).unwrap();
+    shared.process_block(&mut block).unwrap();
+    assert_eq!(block.samples(), &[-0.375; 32]);
+}
+
+#[test]
+fn out_of_process_load_plugin_probe_and_clap_path_discovery() {
+    let include_dir = resolve_clap_include_dir().expect("resolve CLAP include dir");
+    let compiler = resolve_c_compiler();
+    let fixture_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("clap_lifecycle_probe.c");
+    let load_plugin_bin = resolve_example_binary("load_plugin");
+
+    // 1. Out-of-process probe with Cargo-built Rust cdylib (`test_gain`).
+    let rust_out = Command::new(&load_plugin_bin)
+        .args(["--plugin-name", "test_gain"])
+        .output()
+        .expect("execute load_plugin for test_gain");
+    let rust_stdout = String::from_utf8_lossy(&rust_out.stdout);
+    assert!(
+        rust_out.status.success(),
+        "load_plugin --plugin-name test_gain failed ({}):\nstdout: {rust_stdout}\nstderr: {}",
+        rust_out.status,
+        String::from_utf8_lossy(&rust_out.stderr)
+    );
+    assert!(
+        rust_stdout.contains("load_plugin: ok plugin=audio-dsp-test-gain"),
+        "unexpected stdout: {rust_stdout}"
+    );
+
+    // 2. Out-of-process probe with compiled C `.clap` fixture via explicit `--plugin` path.
+    let temp = TempDirGuard::new("audio_dsp_clap_probe");
+    let clap_root = temp.path().join("clap_store");
+    let nested_dir = clap_root.join("broadsword");
+    fs::create_dir_all(&nested_dir).expect("create nested CLAP dir");
+    let clap_file = nested_dir.join("probe_gain.clap");
+    compile_c_shared_library(&compiler, &include_dir, &fixture_src, &clap_file);
+
+    let discovered = discover_clap_plugins_in(std::slice::from_ref(&clap_root));
+    assert_eq!(discovered, vec![fs::canonicalize(&clap_file).unwrap()]);
+
+    let direct_out = Command::new(&load_plugin_bin)
+        .arg("--plugin")
+        .arg(&clap_file)
+        .output()
+        .expect("execute load_plugin --plugin");
+    let direct_stdout = String::from_utf8_lossy(&direct_out.stdout);
+    assert!(
+        direct_out.status.success(),
+        "load_plugin --plugin failed ({}):\nstdout: {direct_stdout}\nstderr: {}",
+        direct_out.status,
+        String::from_utf8_lossy(&direct_out.stderr)
+    );
+    assert!(
+        direct_stdout.contains("load_plugin: ok plugin=broadsword.test.lifecycle-probe"),
+        "unexpected stdout: {direct_stdout}"
+    );
+
+    // 3. Out-of-process probe resolving `--plugin-name probe_gain` strictly via `CLAP_PATH`.
+    let empty_target = temp.path().join("empty_target");
+    fs::create_dir_all(&empty_target).expect("create empty target dir");
+    let clap_path_out = Command::new(&load_plugin_bin)
+        .env("CLAP_PATH", &clap_root)
+        .env("CARGO_TARGET_DIR", &empty_target)
+        .args(["--plugin-name", "probe_gain"])
+        .output()
+        .expect("execute load_plugin via CLAP_PATH");
+    let clap_path_stdout = String::from_utf8_lossy(&clap_path_out.stdout);
+    assert!(
+        clap_path_out.status.success(),
+        "load_plugin via CLAP_PATH failed ({}):\nstdout: {clap_path_stdout}\nstderr: {}",
+        clap_path_out.status,
+        String::from_utf8_lossy(&clap_path_out.stderr)
+    );
+    assert!(
+        clap_path_stdout.contains("load_plugin: ok plugin=broadsword.test.lifecycle-probe"),
+        "unexpected stdout: {clap_path_stdout}"
+    );
+
+    // 4. Negative control: missing plugin fails loudly with non-zero exit code.
+    let missing_out = Command::new(&load_plugin_bin)
+        .env("CLAP_PATH", &clap_root)
+        .env("CARGO_TARGET_DIR", &empty_target)
+        .args(["--plugin-name", "no_such_plugin_nx1"])
+        .output()
+        .expect("execute load_plugin for missing plugin");
+    assert!(!missing_out.status.success());
+    let missing_stdout = String::from_utf8_lossy(&missing_out.stdout);
+    assert!(
+        missing_stdout.contains("load_plugin: FAIL missing plugin no_such_plugin_nx1"),
+        "unexpected missing stdout: {missing_stdout}"
+    );
+
+    // 5. Standard OS CLAP search paths include the documented Linux defaults on Linux.
+    let default_paths = clap_search_paths();
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            default_paths.iter().any(|p| p == Path::new("/usr/lib/clap")),
+            "Linux CLAP search paths must include /usr/lib/clap: {default_paths:?}"
+        );
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let expected_user_dir = PathBuf::from(home).join(".clap");
+            assert!(
+                default_paths.iter().any(|p| p == &expected_user_dir),
+                "Linux CLAP search paths must include ~/.clap: {default_paths:?}"
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            !default_paths.is_empty(),
+            "Windows CLAP search paths should include standard CLAP directories"
+        );
+    }
 }

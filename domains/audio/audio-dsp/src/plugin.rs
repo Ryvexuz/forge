@@ -1,10 +1,11 @@
-//! CLAP 1.2.x C-ABI types, NativeLocator SDK resolution, and `#[cfg(windows)]` dynamic plugin host.
+//! CLAP 1.2.x C-ABI types, NativeLocator SDK resolution, and cross-platform dynamic plugin host.
 
 use crate::block::Block;
 use crate::processor::DspError;
 use core::ffi::{c_char, c_void};
-use foundation::dynlib::DynLib;
 use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Pinned CLAP ABI major version (`version.h`).
@@ -591,52 +592,288 @@ fn resolve_target_dir() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
-/// Resolves `<name>.dll` inside `<target_dir>/<profile>/examples/`.
-///
-/// Uses `$CARGO_TARGET_DIR` when set, otherwise infers the active Cargo target
-/// directory from the running executable path. In release builds, falls back to
-/// `<target_dir>/debug/examples/<name>.dll` because `cargo test` builds cdylib
-/// examples under `debug/examples/`.
-pub fn resolve_plugin_by_name(name: &str) -> Result<PathBuf, DspError> {
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+const MAX_CLAP_DISCOVERY_DEPTH: usize = 16;
+
+fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.as_os_str().is_empty() && !out.iter().any(|existing| existing == &path) {
+        out.push(path);
+    }
+}
+
+fn clap_search_paths_with_env<F>(mut env_fn: F) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let mut dirs = Vec::new();
+    if let Some(clap_path) = env_fn("CLAP_PATH").filter(|v| !v.is_empty()) {
+        for dir in std::env::split_paths(&clap_path) {
+            push_unique_path(&mut dirs, dir);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(common) = env_fn("COMMONPROGRAMFILES")
+            .or_else(|| env_fn("CommonProgramFiles"))
+            .filter(|v| !v.is_empty())
+        {
+            push_unique_path(&mut dirs, PathBuf::from(common).join("CLAP"));
+        }
+        if let Some(local_app_data) = env_fn("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            push_unique_path(
+                &mut dirs,
+                PathBuf::from(local_app_data)
+                    .join("Programs")
+                    .join("Common")
+                    .join("CLAP"),
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = env_fn("HOME").filter(|v| !v.is_empty()) {
+            push_unique_path(&mut dirs, PathBuf::from(home).join(".clap"));
+        }
+        push_unique_path(&mut dirs, PathBuf::from("/usr/lib/clap"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env_fn("HOME").filter(|v| !v.is_empty()) {
+            push_unique_path(
+                &mut dirs,
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Audio")
+                    .join("Plug-Ins")
+                    .join("CLAP"),
+            );
+        }
+        push_unique_path(&mut dirs, PathBuf::from("/Library/Audio/Plug-Ins/CLAP"));
+    }
+
+    dirs
+}
+
+/// Returns the standard CLAP plugin search directories in lookup order:
+/// entries from `CLAP_PATH`, followed by OS default locations
+/// (`~/.clap` and `/usr/lib/clap` on Linux; `%COMMONPROGRAMFILES%\CLAP` and
+/// `%LOCALAPPDATA%\Programs\Common\CLAP` on Windows; `~/Library/Audio/Plug-Ins/CLAP`
+/// and `/Library/Audio/Plug-Ins/CLAP` on macOS).
+pub fn clap_search_paths() -> Vec<PathBuf> {
+    clap_search_paths_with_env(|key| std::env::var_os(key))
+}
+
+fn has_clap_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        ext.eq_ignore_ascii_case("clap")
+    }
+    #[cfg(not(windows))]
+    {
+        ext == "clap"
+    }
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .ok()
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn collect_clap_plugins_recursive(
+    dir: &Path,
+    depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_CLAP_DISCOVERY_DEPTH {
+        return;
+    }
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !canon_dir.is_dir() || !visited_dirs.insert(canon_dir) {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+
+    for entry in entries {
+        if has_clap_extension(&entry) && entry.is_file() {
+            push_unique_path(found, absolutize_path(&entry));
+        } else if entry.is_dir() {
+            collect_clap_plugins_recursive(&entry, depth + 1, visited_dirs, found);
+        }
+    }
+}
+
+/// Recursively discovers `.clap` plugin files under `search_dirs` in deterministic order.
+pub fn discover_clap_plugins_in(search_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut visited_dirs = HashSet::new();
+    let mut found = Vec::new();
+    for dir in search_dirs {
+        collect_clap_plugins_recursive(dir, 0, &mut visited_dirs, &mut found);
+    }
+    found
+}
+
+/// Recursively discovers `.clap` plugin files across all standard [`clap_search_paths`].
+pub fn discover_clap_plugins() -> Vec<PathBuf> {
+    discover_clap_plugins_in(&clap_search_paths())
+}
+
+fn example_candidate_filenames(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![format!("{name}.dll"), format!("{name}.clap")]
+    }
+    #[cfg(unix)]
+    {
+        let mut names = vec![
+            format!(
+                "{}{name}{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ),
+            format!("{name}.clap"),
+            format!("{name}{}", std::env::consts::DLL_SUFFIX),
+            format!("{}{name}.clap", std::env::consts::DLL_PREFIX),
+        ];
+        names.dedup();
+        names
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        vec![format!("{name}.clap")]
+    }
+}
+
+fn clap_file_matches_name(path: &Path, name: &str) -> bool {
+    let stem_match = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            #[cfg(windows)]
+            {
+                stem.eq_ignore_ascii_case(name)
+            }
+            #[cfg(not(windows))]
+            {
+                stem == name
+            }
+        });
+    if stem_match {
+        return true;
+    }
+    path.file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(|file_name| {
+            #[cfg(windows)]
+            {
+                file_name.eq_ignore_ascii_case(name)
+            }
+            #[cfg(not(windows))]
+            {
+                file_name == name
+            }
+        })
+}
+
+fn resolve_plugin_by_name_in(
+    name: &str,
+    target_dir: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> Result<PathBuf, DspError> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
         return Err(DspError::PluginError(format!(
             "invalid plugin name: '{name}'"
         )));
     }
-    let base = resolve_target_dir()
-        .ok_or_else(|| DspError::PluginError("missing CARGO_TARGET_DIR".into()))?;
+
     let profile = if cfg!(debug_assertions) {
         "debug"
     } else {
         "release"
     };
-    let primary = base
-        .join(profile)
-        .join("examples")
-        .join(format!("{name}.dll"));
-    if primary.is_file() {
-        return Ok(primary);
-    }
-    if !cfg!(debug_assertions) {
-        let debug_fallback = base
-            .join("debug")
-            .join("examples")
-            .join(format!("{name}.dll"));
-        if debug_fallback.is_file() {
-            return Ok(debug_fallback);
+    let candidates = example_candidate_filenames(name);
+    let mut primary_display: Option<PathBuf> = None;
+
+    if let Some(base) = target_dir {
+        let primary_dir = base.join(profile).join("examples");
+        if let Some(first) = candidates.first() {
+            primary_display = Some(primary_dir.join(first));
+        }
+        for filename in &candidates {
+            let candidate = primary_dir.join(filename);
+            if candidate.is_file() {
+                return Ok(absolutize_path(&candidate));
+            }
+        }
+        if !cfg!(debug_assertions) {
+            let debug_dir = base.join("debug").join("examples");
+            for filename in &candidates {
+                let candidate = debug_dir.join(filename);
+                if candidate.is_file() {
+                    return Ok(absolutize_path(&candidate));
+                }
+            }
         }
     }
-    Err(DspError::PluginError(format!(
-        "missing plugin: {name} ({})",
-        primary.display()
-    )))
+
+    for discovered in discover_clap_plugins_in(search_dirs) {
+        if clap_file_matches_name(&discovered, name) {
+            return Ok(discovered);
+        }
+    }
+
+    if let Some(primary) = primary_display {
+        Err(DspError::PluginError(format!(
+            "missing plugin: {name} ({})",
+            primary.display()
+        )))
+    } else {
+        Err(DspError::PluginError(format!(
+            "missing plugin: {name} (CARGO_TARGET_DIR unset and not found in CLAP search paths)"
+        )))
+    }
 }
 
-#[cfg(windows)]
+/// Resolves a CLAP plugin library by name.
+///
+/// Checks Cargo's `<target_dir>/<profile>/examples/` directory first (using the
+/// platform shared-library naming: `<name>.dll` / `<name>.clap` on Windows,
+/// `lib<name>.so` / `<name>.clap` / `<name>.so` on Linux, and falling back to
+/// `debug/examples/` in release builds), then recursively searches standard CLAP
+/// plugin paths (`CLAP_PATH`, `~/.clap`, `/usr/lib/clap` on Linux; `CLAP_PATH`,
+/// `%COMMONPROGRAMFILES%\CLAP`, `%LOCALAPPDATA%\Programs\Common\CLAP` on Windows).
+pub fn resolve_plugin_by_name(name: &str) -> Result<PathBuf, DspError> {
+    let target_dir = resolve_target_dir();
+    let search_dirs = clap_search_paths();
+    resolve_plugin_by_name_in(name, target_dir.as_deref(), &search_dirs)
+}
+
+#[cfg(any(windows, unix))]
 mod imp {
     use super::*;
     use core::ffi::CStr;
     use core::mem::size_of;
+    use foundation::dynlib::DynLib;
     use std::collections::HashMap;
     use std::ffi::CString;
     use std::sync::{Mutex, OnceLock};
@@ -670,7 +907,8 @@ mod imp {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // `DynLib::open_path` enforces an explicit absolute, canonicalized regular file path and
-        // loads via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`.
+        // loads via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`
+        // on Windows or `dlopen(..., RTLD_NOW | RTLD_LOCAL)` on Unix.
         let lib = DynLib::open_path(path).map_err(|e| {
             DspError::PluginError(format!("failed to load CLAP plugin {}: {e}", path.display()))
         })?;
@@ -680,12 +918,12 @@ mod imp {
         if let Some(existing) = map.get_mut(&module_key) {
             existing.ref_count += 1;
             let entry = existing.entry;
-            // Drop `lib` so OS refcount stays at 1 owned by `existing.lib` until `ref_count == 0`.
+            // Drop `lib` so OS refcount stays at 1 owned by `existing._lib` until `ref_count == 0`.
             drop(lib);
             return Ok((module_key, entry));
         }
 
-        // SAFETY: `clap_entry` is an exported `ClapPluginEntry` static data symbol in the CLAP DLL.
+        // SAFETY: `clap_entry` is an exported `ClapPluginEntry` static data symbol in the CLAP library.
         let entry_ptr: *const ClapPluginEntry = unsafe { lib.symbol(c"clap_entry") }.map_err(|e| {
             DspError::PluginError(format!(
                 "missing 'clap_entry' export in {}: {e}",
@@ -753,7 +991,7 @@ mod imp {
                         }
                     }
                 }
-                // `loaded.lib` (`DynLib`) drops here, calling `FreeLibrary`.
+                // `loaded._lib` (`DynLib`) drops here, calling `FreeLibrary` on Windows or `dlclose` on Unix.
                 drop(loaded);
             }
         }
@@ -1303,7 +1541,7 @@ mod imp {
     const MAX_PLANAR_SAMPLES: u64 = 4_194_304;
     type ParamMetadata = (Vec<ParamInfo>, HashMap<u32, *mut c_void>);
 
-    /// Loaded and managed CLAP plugin instance on Windows.
+    /// Loaded and managed CLAP plugin instance on Windows and Unix.
     ///
     /// Supports up to 64 ports per direction, 1–64 channels per port and 4096 parameters.
     /// These limits bound host metadata counts. Native code still runs in the host process.
@@ -1331,7 +1569,8 @@ mod imp {
     }
 
     impl ClapPluginInstance {
-        /// Loads a CLAP plugin DLL/bundle from `path`, initializes it, and queries identity, ports, and params.
+        /// Loads a CLAP plugin shared library (`.clap`, `.so`, `.dll`, `.dylib`) from `path`,
+        /// initializes it, and queries identity, ports, and params.
         pub fn load(path: &Path) -> Result<Self, DspError> {
             let (module_key, entry_ptr) = acquire_library(path)?;
             let library = LibraryGuard(module_key);
@@ -2187,16 +2426,18 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 mod imp {
     use super::*;
 
-    /// Non-Windows stub returning a clear unsupported error.
+    /// Stub for unsupported targets returning a clear unsupported error.
     pub struct ClapPluginInstance;
 
     impl ClapPluginInstance {
         pub fn load(_path: &Path) -> Result<Self, DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn identity(&self) -> &PluginIdentity {
@@ -2218,29 +2459,41 @@ mod imp {
         pub fn rescan_params(&mut self) {}
 
         pub fn try_rescan_params(&mut self) -> Result<(), DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn get_param_value(&self, _param_id: u32) -> Result<f64, DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn param_value_to_text(&self, _param_id: u32, _value: f64) -> Result<String, DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn param_text_to_value(&self, _param_id: u32, _text: &str) -> Result<f64, DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn queue_event(&mut self, _event: ClapEvent) {}
 
         pub fn set_param_value(&mut self, _param_id: u32, _value: f64) -> Result<(), DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn flush_params(&mut self) -> Result<Vec<ClapEvent>, DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn last_output_events(&self) -> &[ClapEvent] {
@@ -2252,11 +2505,15 @@ mod imp {
         }
 
         pub fn save_state(&self) -> Result<Vec<u8>, DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn load_state(&mut self, _data: &[u8]) -> Result<(), DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn activate(
@@ -2265,11 +2522,15 @@ mod imp {
             _min_frames: u32,
             _max_frames: u32,
         ) -> Result<(), DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn start_processing(&mut self) -> Result<(), DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn stop_processing(&mut self) {}
@@ -2277,7 +2538,9 @@ mod imp {
         pub fn deactivate(&mut self) {}
 
         pub fn process_block(&mut self, _block: &mut Block) -> Result<(), DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
 
         pub fn process_block_with_events(
@@ -2285,9 +2548,158 @@ mod imp {
             _block: &mut Block,
             _events: &[ClapEvent],
         ) -> Result<Vec<ClapEvent>, DspError> {
-            Err(DspError::PluginError("CLAP host requires Windows".into()))
+            Err(DspError::PluginError(
+                "CLAP host requires Windows or Unix".into(),
+            ))
         }
     }
 }
 
 pub use imp::ClapPluginInstance;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}_{}_{n}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_clap_search_paths_follow_spec_order_and_deduplicate() {
+        let mut env = HashMap::new();
+        env.insert(
+            "CLAP_PATH",
+            OsString::from("/opt/custom/clap::/usr/lib/clap:/srv/clap"),
+        );
+        env.insert("HOME", OsString::from("/home/tester"));
+
+        let paths = clap_search_paths_with_env(|k| env.get(k).cloned());
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/opt/custom/clap"),
+                PathBuf::from("/usr/lib/clap"),
+                PathBuf::from("/srv/clap"),
+                PathBuf::from("/home/tester/.clap"),
+            ]
+        );
+
+        let no_env = clap_search_paths_with_env(|_| None);
+        assert_eq!(no_env, vec![PathBuf::from("/usr/lib/clap")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_clap_search_paths_follow_spec_order() {
+        let mut env = HashMap::new();
+        env.insert("CLAP_PATH", OsString::from(r"C:\Custom\CLAP;D:\More\CLAP"));
+        env.insert("COMMONPROGRAMFILES", OsString::from(r"C:\Program Files\Common Files"));
+        env.insert("LOCALAPPDATA", OsString::from(r"C:\Users\Tester\AppData\Local"));
+
+        let paths = clap_search_paths_with_env(|k| env.get(k).cloned());
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from(r"C:\Custom\CLAP"),
+                PathBuf::from(r"D:\More\CLAP"),
+                PathBuf::from(r"C:\Program Files\Common Files\CLAP"),
+                PathBuf::from(r"C:\Users\Tester\AppData\Local\Programs\Common\CLAP"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_plugin_by_name_rejects_invalid_names() {
+        for bad in ["", "../escape", "sub/plugin", r"sub\plugin", "nul\0byte"] {
+            let err = resolve_plugin_by_name_in(bad, None, &[])
+                .expect_err("invalid plugin name must fail");
+            assert!(matches!(err, DspError::PluginError(_)), "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn discover_and_resolve_from_clap_search_dirs_and_examples() {
+        let root = TempDir::new("audio_dsp_clap_search");
+        let target_dir = root.path.join("target");
+        let examples_dir = target_dir.join("debug").join("examples");
+        let clap_dir_a = root.path.join("clap_a");
+        let clap_nested = clap_dir_a.join("vendor").join("sub");
+        let clap_dir_b = root.path.join("clap_b");
+        std::fs::create_dir_all(&examples_dir).unwrap();
+        std::fs::create_dir_all(&clap_nested).unwrap();
+        std::fs::create_dir_all(&clap_dir_b).unwrap();
+
+        let example_file = examples_dir.join(format!(
+            "{}example_fx{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        std::fs::write(&example_file, b"dummy").unwrap();
+
+        let nested_clap = clap_nested.join("nested_synth.clap");
+        let second_clap = clap_dir_b.join("second_fx.clap");
+        let decoy_txt = clap_dir_a.join("readme.txt");
+        let decoy_so = clap_dir_a.join("ignored.so");
+        std::fs::write(&nested_clap, b"dummy").unwrap();
+        std::fs::write(&second_clap, b"dummy").unwrap();
+        std::fs::write(&decoy_txt, b"dummy").unwrap();
+        std::fs::write(&decoy_so, b"dummy").unwrap();
+
+        #[cfg(unix)]
+        {
+            // Verify recursive discovery terminates cleanly on symlink loops.
+            let loop_link = clap_nested.join("loop_back");
+            std::os::unix::fs::symlink(&clap_dir_a, &loop_link).unwrap();
+        }
+
+        let search_dirs = vec![clap_dir_a.clone(), clap_dir_b.clone()];
+        let discovered = discover_clap_plugins_in(&search_dirs);
+        assert_eq!(
+            discovered,
+            vec![
+                std::fs::canonicalize(&nested_clap).unwrap(),
+                std::fs::canonicalize(&second_clap).unwrap(),
+            ]
+        );
+
+        let resolved_example =
+            resolve_plugin_by_name_in("example_fx", Some(&target_dir), &search_dirs).unwrap();
+        assert_eq!(
+            resolved_example,
+            std::fs::canonicalize(&example_file).unwrap()
+        );
+
+        let resolved_nested =
+            resolve_plugin_by_name_in("nested_synth", Some(&target_dir), &search_dirs).unwrap();
+        assert_eq!(resolved_nested, std::fs::canonicalize(&nested_clap).unwrap());
+
+        let resolved_without_target =
+            resolve_plugin_by_name_in("second_fx", None, &search_dirs).unwrap();
+        assert_eq!(
+            resolved_without_target,
+            std::fs::canonicalize(&second_clap).unwrap()
+        );
+
+        assert!(resolve_plugin_by_name_in("ignored", None, &search_dirs).is_err());
+    }
+}
