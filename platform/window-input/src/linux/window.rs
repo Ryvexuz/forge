@@ -7,24 +7,26 @@ use super::sdl3::{
     SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_PEN_AXIS,
     SDL_EVENT_PEN_DOWN, SDL_EVENT_PEN_MOTION, SDL_EVENT_PEN_PROXIMITY_IN,
     SDL_EVENT_PEN_PROXIMITY_OUT, SDL_EVENT_PEN_UP, SDL_EVENT_QUIT, SDL_EVENT_TEXT_INPUT,
-    SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_FOCUS_LOST, SDL_HINT_PEN_MOUSE_EVENTS,
-    SDL_KMOD_ALT, SDL_KMOD_CTRL, SDL_KMOD_SHIFT, SDL_MOUSEWHEEL_FLIPPED, SDL_PEN_AXIS_PRESSURE,
-    SDL_PEN_AXIS_XTILT, SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN, SDL_PEN_MOUSEID,
-    SDL_PIXELFORMAT_ABGR8888, SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA32,
-    SDL_PIXELFORMAT_BGRA8888, SDL_PIXELFORMAT_BGRX8888, SDL_PIXELFORMAT_RGBA8888,
-    SDL_PIXELFORMAT_RGBX8888, SDL_PIXELFORMAT_UNKNOWN, SDL_PIXELFORMAT_XBGR8888,
-    SDL_PIXELFORMAT_XRGB8888, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
-    SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, SDL_PROP_WINDOW_X11_DISPLAY_POINTER,
-    SDL_PROP_WINDOW_X11_SCREEN_NUMBER, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, SDL_SURFACE_LOCK_NEEDED,
-    SDL_WINDOW_HIDDEN, SDL_WINDOW_MINIMIZED, Sdl3Api, SdlEvent, SdlSurface, SdlVideoRuntime,
-    SdlWindow, acquire_video_runtime,
+    SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_FOCUS_LOST, SDL_KMOD_ALT, SDL_KMOD_CTRL,
+    SDL_KMOD_SHIFT, SDL_MOUSEWHEEL_FLIPPED, SDL_PEN_AXIS_PRESSURE, SDL_PEN_AXIS_XTILT,
+    SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN, SDL_PEN_MOUSEID, SDL_PIXELFORMAT_ABGR8888,
+    SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA8888, SDL_PIXELFORMAT_BGRX32,
+    SDL_PIXELFORMAT_BGRX8888, SDL_PIXELFORMAT_RGBA8888, SDL_PIXELFORMAT_RGBX8888,
+    SDL_PIXELFORMAT_UNKNOWN, SDL_PIXELFORMAT_XBGR8888, SDL_PIXELFORMAT_XRGB8888,
+    SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
+    SDL_PROP_WINDOW_X11_DISPLAY_POINTER, SDL_PROP_WINDOW_X11_SCREEN_NUMBER,
+    SDL_PROP_WINDOW_X11_WINDOW_NUMBER, SDL_SURFACE_LOCK_NEEDED, SDL_WINDOW_HIDDEN,
+    SDL_WINDOW_MINIMIZED, Sdl3Api, SdlEvent, SdlKeyboardEvent, SdlMouseButtonEvent,
+    SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent, SdlPenMotionEvent,
+    SdlPenProximityEvent, SdlPenTouchEvent, SdlSurface, SdlVideoRuntime, SdlWindow,
+    acquire_video_runtime,
 };
 use crate::desktop::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
 use crate::events::MouseButton;
 use crate::latency::{Clock, QpcClock};
 use crate::pen::{PenPhase, PenSample, PenTimeSource};
 use core::ffi::{CStr, c_int};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::marker::PhantomData;
@@ -49,11 +51,83 @@ impl Default for PenTrackState {
     }
 }
 
+// SDL has one process-wide queue. Only the video owner can poll it, so the
+// registry lives on that thread. Never retain an SDL-owned text pointer.
+thread_local! {
+    static QUEUES: RefCell<HashMap<u32, Vec<PendingEvent>>> = RefCell::default();
+}
+
+enum PendingEvent {
+    Close,
+    KillFocus,
+    Key(SdlKeyboardEvent),
+    Char(char),
+    Motion(SdlMouseMotionEvent, bool),
+    Button(SdlMouseButtonEvent, bool),
+    Wheel(SdlMouseWheelEvent),
+    Proximity(SdlPenProximityEvent),
+    Axis(SdlPenAxisEvent),
+    Touch(SdlPenTouchEvent),
+    PenMotion(SdlPenMotionEvent),
+}
+
+fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) {
+    use PendingEvent::*;
+    let mut ev = SdlEvent::zeroed();
+    // SAFETY: SDL video is initialized and we are on its owner thread.
+    let shift = || unsafe { (api.get_mod_state)() & SDL_KMOD_SHIFT != 0 };
+    // SAFETY: ev is writable and polling is confined to the owner.
+    while unsafe { (api.poll_event)(&mut ev) } {
+        // SAFETY: Each union read below matches the tag returned by SDL.
+        let (id, event) = unsafe {
+            match ev.r#type {
+                SDL_EVENT_QUIT => {
+                    for queue in queues.values_mut() {
+                        queue.push(Close);
+                    }
+                    continue;
+                }
+                SDL_EVENT_WINDOW_CLOSE_REQUESTED => (ev.window.window_id, Close),
+                SDL_EVENT_WINDOW_FOCUS_LOST => (ev.window.window_id, KillFocus),
+                SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => (ev.key.window_id, Key(ev.key)),
+                SDL_EVENT_TEXT_INPUT => {
+                    let text = ev.text;
+                    if let Some(queue) = queues.get_mut(&text.window_id)
+                        && !text.text.is_null()
+                        // SDL owns this C string until the next poll.
+                        && let Ok(s) = CStr::from_ptr(text.text).to_str()
+                    {
+                        queue.extend(s.chars().filter(|c| (' '..='~').contains(c)).map(Char));
+                    }
+                    continue;
+                }
+                SDL_EVENT_MOUSE_MOTION => (ev.motion.window_id, Motion(ev.motion, shift())),
+                SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                    (ev.button.window_id, Button(ev.button, shift()))
+                }
+                SDL_EVENT_MOUSE_WHEEL => (ev.wheel.window_id, Wheel(ev.wheel)),
+                SDL_EVENT_PEN_PROXIMITY_IN | SDL_EVENT_PEN_PROXIMITY_OUT => {
+                    (ev.pproximity.window_id, Proximity(ev.pproximity))
+                }
+                SDL_EVENT_PEN_AXIS => (ev.paxis.window_id, Axis(ev.paxis)),
+                SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => (ev.ptouch.window_id, Touch(ev.ptouch)),
+                SDL_EVENT_PEN_MOTION => (ev.pmotion.window_id, PenMotion(ev.pmotion)),
+                _ => continue,
+            }
+        };
+        if let Some(queue) = queues.get_mut(&id) {
+            queue.push(event);
+        }
+    }
+}
+
 /// Linux SDL3 implementation of `window_input::desktop::DesktopWindow`.
 ///
-/// Must stay on the thread that initialized the SDL3 video subsystem (`!Send`, `!Sync`).
+/// Open, pump and destroy windows on the process main thread (`!Send`, `!Sync`).
+/// The first successful video initialization permanently binds SDL to that
+/// thread, even after the last window closes. Ownership cannot be transferred.
 pub struct LinuxDesktopWindow {
-    rt: &'static SdlVideoRuntime,
+    api: &'static Sdl3Api,
     window: NonNull<SdlWindow>,
     window_id: u32,
     width: usize,
@@ -114,7 +188,7 @@ impl LinuxDesktopWindow {
         height: usize,
         placement: DesktopPlacement,
     ) -> Result<Self, String> {
-        let api = &rt.api;
+        let api = rt.api()?;
 
         // Wayland cannot start a window minimised; `Minimised` maps to `SDL_WINDOW_HIDDEN`.
         // `Normal` creates a fixed-size non-HiDPI window (D7).
@@ -160,8 +234,9 @@ impl LinuxDesktopWindow {
         // SAFETY: `SDL_GetTicksNS` has no pointer preconditions.
         let sdl_origin_ns = unsafe { (api.get_ticks_ns)() };
 
+        QUEUES.with_borrow_mut(|queues| queues.insert(window_id, Vec::new()));
         Ok(Self {
-            rt,
+            api,
             window,
             window_id,
             width,
@@ -197,7 +272,7 @@ impl LinuxDesktopWindow {
 
     /// Return the native Wayland or Xlib handles for GPU surface creation.
     pub fn native_handle(&self) -> NativeWindowHandle {
-        let api = &self.rt.api;
+        let api = self.api;
         // SAFETY: `self.window` is a live SDL_Window owned by this thread.
         let props = unsafe { (api.get_window_properties)(self.window.as_ptr()) };
         match self.backend_name() {
@@ -255,7 +330,7 @@ impl LinuxDesktopWindow {
 
     /// Return the active windowing backend name (`"wayland"`, `"x11"`, or `"dummy"` in headless tests).
     pub fn backend_name(&self) -> &'static str {
-        match self.rt.api.current_video_driver().as_deref() {
+        match self.api.current_video_driver().as_deref() {
             Some("wayland") => "wayland",
             Some("x11") => "x11",
             Some("dummy") => "dummy",
@@ -268,7 +343,7 @@ impl LinuxDesktopWindow {
         if self.text_input_active.get() == enabled {
             return;
         }
-        let api = &self.rt.api;
+        let api = self.api;
         // SAFETY: `self.window` is a valid live SDL_Window owned by this thread.
         let ok = unsafe {
             if enabled {
@@ -288,13 +363,15 @@ impl LinuxDesktopWindow {
         self.gpu_surface_created.set(true);
     }
 
-    /// Suppress SDL pen-to-mouse event promotion, mirroring Win32 direct-pen capture.
+    /// Filter promoted mouse events locally. Changing SDL_PEN_MOUSE_EVENTS
+    /// here would also disable mouse input for sibling windows.
     pub fn enable_direct_pen(&self) {
         self.direct_pen.set(true);
-        // SAFETY: Both pointers are static NUL-terminated C strings.
-        unsafe {
-            let _ = (self.rt.api.set_hint)(SDL_HINT_PEN_MOUSE_EVENTS.as_ptr(), c"0".as_ptr());
-        }
+    }
+
+    /// Canonical library loaded by the SDK's SDL3 runtime.
+    pub fn sdl_library_path(&self) -> &std::path::Path {
+        self.api.library_path()
     }
 
     pub fn clock(&self) -> &QpcClock {
@@ -311,7 +388,7 @@ impl LinuxDesktopWindow {
 
     /// True while this window has keyboard focus and the specified Win32 VK is held down.
     pub fn is_foreground_key_down(&self, vk: i32) -> bool {
-        let api = &self.rt.api;
+        let api = self.api;
         // SAFETY: `SDL_GetKeyboardFocus` has no pointer preconditions and runs on the owning thread.
         if unsafe { (api.get_keyboard_focus)() } != self.window.as_ptr() {
             return false;
@@ -373,158 +450,97 @@ impl LinuxDesktopWindow {
     }
 
     pub fn pump_events(&mut self) -> Vec<DesktopEvent> {
-        let mut out = Vec::new();
-        let mut ev = SdlEvent::zeroed();
-        let api = &self.rt.api;
-
-        // SAFETY: `ev` is a valid writable `SdlEvent` on the SDL owning thread.
-        while unsafe { (api.poll_event)(&mut ev) } {
-            self.translate_event(&ev, &mut out);
+        let pending = QUEUES.with_borrow_mut(|queues| {
+            dispatch_events(self.api, queues);
+            std::mem::take(
+                queues
+                    .get_mut(&self.window_id)
+                    .expect("registered SDL window"),
+            )
+        });
+        let mut out = Vec::with_capacity(pending.len());
+        for event in pending {
+            self.translate_event(event, &mut out);
         }
         out
     }
 
-    fn translate_event(&mut self, ev: &SdlEvent, out: &mut Vec<DesktopEvent>) {
-        // SAFETY: `r#type` is the leading `u32` tag common to every union variant.
-        let etype = unsafe { ev.r#type };
-        match etype {
-            SDL_EVENT_QUIT => {
+    fn translate_event(&mut self, event: PendingEvent, out: &mut Vec<DesktopEvent>) {
+        use PendingEvent::*;
+        match event {
+            Close => {
                 self.close_requested = true;
                 out.push(DesktopEvent::Close);
             }
-            SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
-                // SAFETY: `etype` verified as a window event.
-                let w = unsafe { ev.window };
-                if w.window_id == self.window_id {
-                    self.close_requested = true;
-                    out.push(DesktopEvent::Close);
-                }
-            }
-            SDL_EVENT_WINDOW_FOCUS_LOST => {
-                // SAFETY: `etype` verified as a window event.
-                let w = unsafe { ev.window };
-                if w.window_id == self.window_id {
-                    out.push(DesktopEvent::KillFocus);
-                }
-            }
-            SDL_EVENT_KEY_DOWN => {
-                // SAFETY: `etype` verified as `SDL_EVENT_KEY_DOWN`.
-                let k = unsafe { ev.key };
-                if k.window_id == self.window_id
-                    && let Some(vk) = sdl_key_to_vk(k.scancode, k.key)
-                {
-                    let (t0_us, _) = self.event_or_dispatch_us(k.timestamp);
+            KillFocus => out.push(DesktopEvent::KillFocus),
+            Char(ch) => out.push(DesktopEvent::Char(ch)),
+            Key(k) => {
+                let Some(vk) = sdl_key_to_vk(k.scancode, k.key) else {
+                    return;
+                };
+                if k.r#type == SDL_EVENT_KEY_DOWN {
                     out.push(DesktopEvent::KeyDown {
                         vk,
                         is_repeat: k.repeat,
                         ctrl: (k.r#mod & SDL_KMOD_CTRL) != 0,
                         shift: (k.r#mod & SDL_KMOD_SHIFT) != 0,
-                        t0_us,
+                        t0_us: self.event_or_dispatch_us(k.timestamp).0,
                     });
-                }
-            }
-            SDL_EVENT_KEY_UP => {
-                // SAFETY: `etype` verified as `SDL_EVENT_KEY_UP`.
-                let k = unsafe { ev.key };
-                if k.window_id == self.window_id
-                    && let Some(vk) = sdl_key_to_vk(k.scancode, k.key)
-                {
+                } else {
                     out.push(DesktopEvent::KeyUp { vk });
                 }
             }
-            SDL_EVENT_TEXT_INPUT => {
-                // SAFETY: `etype` verified as `SDL_EVENT_TEXT_INPUT`.
-                let t = unsafe { ev.text };
-                if t.window_id == self.window_id && !t.text.is_null() {
-                    // SAFETY: SDL3 guarantees `text` is a valid NUL-terminated UTF-8 string
-                    // until the next event poll.
-                    if let Ok(s) = unsafe { CStr::from_ptr(t.text) }.to_str() {
-                        // Decision D6: preserve Win32 printable ASCII filter (0x20..=0x7E).
-                        for ch in s.chars() {
-                            if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) {
-                                out.push(DesktopEvent::Char(ch));
-                            }
-                        }
-                    }
+            Motion(m, shift) => {
+                if self.direct_pen.get() && m.which == SDL_PEN_MOUSEID {
+                    return;
+                }
+                out.push(DesktopEvent::MouseMove {
+                    x: m.x.round() as i32,
+                    y: m.y.round() as i32,
+                    lbutton: (m.state & SDL_BUTTON_LMASK) != 0,
+                    rbutton: (m.state & SDL_BUTTON_RMASK) != 0,
+                    mbutton: (m.state & SDL_BUTTON_MMASK) != 0,
+                    shift,
+                    t0_us: self.event_or_dispatch_us(m.timestamp).0,
+                });
+            }
+            Button(b, shift) => {
+                if self.direct_pen.get() && b.which == SDL_PEN_MOUSEID {
+                    return;
+                }
+                let button = match b.button {
+                    SDL_BUTTON_LEFT => MouseButton::Left,
+                    SDL_BUTTON_MIDDLE => MouseButton::Middle,
+                    SDL_BUTTON_RIGHT => MouseButton::Right,
+                    _ => return,
+                };
+                out.push(DesktopEvent::MouseButton {
+                    button,
+                    down: b.r#type == SDL_EVENT_MOUSE_BUTTON_DOWN,
+                    x: b.x.round() as i32,
+                    y: b.y.round() as i32,
+                    shift,
+                    t0_us: self.event_or_dispatch_us(b.timestamp).0,
+                });
+            }
+            Wheel(w) => {
+                if self.direct_pen.get() && w.which == SDL_PEN_MOUSEID {
+                    return;
+                }
+                let y = if w.direction == SDL_MOUSEWHEEL_FLIPPED {
+                    -w.y
+                } else {
+                    w.y
+                };
+                let delta = (y * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                if delta != 0 {
+                    out.push(DesktopEvent::MouseWheel { delta });
                 }
             }
-            SDL_EVENT_MOUSE_MOTION => {
-                // SAFETY: `etype` verified as `SDL_EVENT_MOUSE_MOTION`.
-                let m = unsafe { ev.motion };
-                if m.window_id == self.window_id
-                    && !(self.direct_pen.get() && m.which == SDL_PEN_MOUSEID)
-                {
-                    let (t0_us, _) = self.event_or_dispatch_us(m.timestamp);
-                    // SAFETY: `SDL_GetModState` has no pointer preconditions.
-                    let shift = (unsafe { (self.rt.api.get_mod_state)() } & SDL_KMOD_SHIFT) != 0;
-                    out.push(DesktopEvent::MouseMove {
-                        x: m.x.round() as i32,
-                        y: m.y.round() as i32,
-                        lbutton: (m.state & SDL_BUTTON_LMASK) != 0,
-                        rbutton: (m.state & SDL_BUTTON_RMASK) != 0,
-                        mbutton: (m.state & SDL_BUTTON_MMASK) != 0,
-                        shift,
-                        t0_us,
-                    });
-                }
-            }
-            SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
-                // SAFETY: `etype` verified as a mouse button event.
-                let b = unsafe { ev.button };
-                if b.window_id == self.window_id
-                    && !(self.direct_pen.get() && b.which == SDL_PEN_MOUSEID)
-                {
-                    let button = match b.button {
-                        SDL_BUTTON_LEFT => Some(MouseButton::Left),
-                        SDL_BUTTON_MIDDLE => Some(MouseButton::Middle),
-                        SDL_BUTTON_RIGHT => Some(MouseButton::Right),
-                        _ => None,
-                    };
-                    if let Some(button) = button {
-                        let (t0_us, _) = self.event_or_dispatch_us(b.timestamp);
-                        // SAFETY: `SDL_GetModState` has no pointer preconditions.
-                        let shift =
-                            (unsafe { (self.rt.api.get_mod_state)() } & SDL_KMOD_SHIFT) != 0;
-                        out.push(DesktopEvent::MouseButton {
-                            button,
-                            down: etype == SDL_EVENT_MOUSE_BUTTON_DOWN,
-                            x: b.x.round() as i32,
-                            y: b.y.round() as i32,
-                            shift,
-                            t0_us,
-                        });
-                    }
-                }
-            }
-            SDL_EVENT_MOUSE_WHEEL => {
-                // SAFETY: `etype` verified as `SDL_EVENT_MOUSE_WHEEL`.
-                let w = unsafe { ev.wheel };
-                if w.window_id == self.window_id {
-                    let y = if w.direction == SDL_MOUSEWHEEL_FLIPPED {
-                        -w.y
-                    } else {
-                        w.y
-                    };
-                    let delta = (y * 120.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                    if delta != 0 {
-                        out.push(DesktopEvent::MouseWheel { delta });
-                    }
-                }
-            }
-            SDL_EVENT_PEN_PROXIMITY_IN => {
-                // SAFETY: `etype` verified as `SDL_EVENT_PEN_PROXIMITY_IN`.
-                let p = unsafe { ev.pproximity };
-                if p.window_id == self.window_id {
+            Proximity(p) => {
+                if p.r#type == SDL_EVENT_PEN_PROXIMITY_IN {
                     self.pens.entry(p.which).or_default();
-                }
-            }
-            SDL_EVENT_PEN_PROXIMITY_OUT => {
-                // SAFETY: `etype` verified as `SDL_EVENT_PEN_PROXIMITY_OUT`.
-                let p = unsafe { ev.pproximity };
-                if p.window_id == self.window_id
-                    && let Some(prev) = self.pens.remove(&p.which)
-                    && prev.down
-                {
+                } else if self.pens.remove(&p.which).is_some_and(|prev| prev.down) {
                     let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
                     out.push(DesktopEvent::Pen(PenSample {
                         id: p.which,
@@ -539,76 +555,28 @@ impl LinuxDesktopWindow {
                     }));
                 }
             }
-            SDL_EVENT_PEN_AXIS => {
-                // SAFETY: `etype` verified as `SDL_EVENT_PEN_AXIS`.
-                let a = unsafe { ev.paxis };
-                if a.window_id == self.window_id {
-                    let state = self.pens.entry(a.which).or_default();
-                    match a.axis {
-                        SDL_PEN_AXIS_PRESSURE if a.value.is_finite() => {
-                            state.pressure = a.value.clamp(0.0, 1.0);
-                        }
-                        SDL_PEN_AXIS_XTILT if a.value.is_finite() => {
-                            state.tilt_x = a.value.round().clamp(-90.0, 90.0) as i16;
-                        }
-                        SDL_PEN_AXIS_YTILT if a.value.is_finite() => {
-                            state.tilt_y = a.value.round().clamp(-90.0, 90.0) as i16;
-                        }
-                        _ => {}
+            Axis(a) => {
+                let state = self.pens.entry(a.which).or_default();
+                match a.axis {
+                    SDL_PEN_AXIS_PRESSURE if a.value.is_finite() => {
+                        state.pressure = a.value.clamp(0.0, 1.0);
                     }
-                    let in_contact = (a.pen_state & SDL_PEN_INPUT_DOWN) != 0 || state.down;
-                    if in_contact {
-                        let sample_state = *state;
-                        let (t0_us, source) = self.event_or_dispatch_us(a.timestamp);
-                        out.push(DesktopEvent::Pen(PenSample {
-                            id: a.which,
-                            phase: PenPhase::Move,
-                            x: a.x.round() as i32,
-                            y: a.y.round() as i32,
-                            pressure: sample_state.pressure,
-                            tilt_x: sample_state.tilt_x,
-                            tilt_y: sample_state.tilt_y,
-                            t0_us,
-                            source,
-                        }));
+                    SDL_PEN_AXIS_XTILT if a.value.is_finite() => {
+                        state.tilt_x = a.value.round().clamp(-90.0, 90.0) as i16;
                     }
+                    SDL_PEN_AXIS_YTILT if a.value.is_finite() => {
+                        state.tilt_y = a.value.round().clamp(-90.0, 90.0) as i16;
+                    }
+                    _ => {}
                 }
-            }
-            SDL_EVENT_PEN_DOWN => {
-                // SAFETY: `etype` verified as `SDL_EVENT_PEN_DOWN`.
-                let p = unsafe { ev.ptouch };
-                if p.window_id == self.window_id {
-                    let state = self.pens.entry(p.which).or_default();
-                    state.down = true;
+                if state.down && (a.pen_state & SDL_PEN_INPUT_DOWN) != 0 {
                     let sample_state = *state;
-                    let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
+                    let (t0_us, source) = self.event_or_dispatch_us(a.timestamp);
                     out.push(DesktopEvent::Pen(PenSample {
-                        id: p.which,
-                        phase: PenPhase::Down,
-                        x: p.x.round() as i32,
-                        y: p.y.round() as i32,
-                        pressure: sample_state.pressure,
-                        tilt_x: sample_state.tilt_x,
-                        tilt_y: sample_state.tilt_y,
-                        t0_us,
-                        source,
-                    }));
-                }
-            }
-            SDL_EVENT_PEN_MOTION => {
-                // SAFETY: `etype` verified as `SDL_EVENT_PEN_MOTION`.
-                let p = unsafe { ev.pmotion };
-                // Hover never starts or continues a stroke (matches Win32 POINTER_FLAG_INCONTACT).
-                if p.window_id == self.window_id && (p.pen_state & SDL_PEN_INPUT_DOWN) != 0 {
-                    let state = self.pens.entry(p.which).or_default();
-                    state.down = true;
-                    let sample_state = *state;
-                    let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
-                    out.push(DesktopEvent::Pen(PenSample {
-                        id: p.which,
+                        id: a.which,
                         phase: PenPhase::Move,
-                        x: p.x.round() as i32,
-                        y: p.y.round() as i32,
+                        x: a.x.round() as i32,
+                        y: a.y.round() as i32,
                         pressure: sample_state.pressure,
                         tilt_x: sample_state.tilt_x,
                         tilt_y: sample_state.tilt_y,
@@ -617,28 +585,53 @@ impl LinuxDesktopWindow {
                     }));
                 }
             }
-            SDL_EVENT_PEN_UP => {
-                // SAFETY: `etype` verified as `SDL_EVENT_PEN_UP`.
-                let p = unsafe { ev.ptouch };
-                if p.window_id == self.window_id {
-                    let state = self.pens.entry(p.which).or_default();
-                    state.down = false;
-                    let sample_state = *state;
-                    let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
-                    out.push(DesktopEvent::Pen(PenSample {
-                        id: p.which,
-                        phase: PenPhase::Up,
-                        x: p.x.round() as i32,
-                        y: p.y.round() as i32,
-                        pressure: 0.0,
-                        tilt_x: sample_state.tilt_x,
-                        tilt_y: sample_state.tilt_y,
-                        t0_us,
-                        source,
-                    }));
+            Touch(p) => {
+                let down = p.r#type == SDL_EVENT_PEN_DOWN;
+                let state = if down {
+                    self.pens.entry(p.which).or_default()
+                } else if let Some(state) = self.pens.get_mut(&p.which) {
+                    state
+                } else {
+                    return;
+                };
+                if state.down == down {
+                    return;
                 }
+                state.down = down;
+                let state = *state;
+                let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
+                out.push(DesktopEvent::Pen(PenSample {
+                    id: p.which,
+                    phase: if down { PenPhase::Down } else { PenPhase::Up },
+                    x: p.x.round() as i32,
+                    y: p.y.round() as i32,
+                    pressure: if down { state.pressure } else { 0.0 },
+                    tilt_x: state.tilt_x,
+                    tilt_y: state.tilt_y,
+                    t0_us,
+                    source,
+                }));
             }
-            _ => {}
+            PenMotion(p) => {
+                let Some(state) = self.pens.get(&p.which) else {
+                    return;
+                };
+                if !state.down || (p.pen_state & SDL_PEN_INPUT_DOWN) == 0 {
+                    return;
+                }
+                let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
+                out.push(DesktopEvent::Pen(PenSample {
+                    id: p.which,
+                    phase: PenPhase::Move,
+                    x: p.x.round() as i32,
+                    y: p.y.round() as i32,
+                    pressure: state.pressure,
+                    tilt_x: state.tilt_x,
+                    tilt_y: state.tilt_y,
+                    t0_us,
+                    source,
+                }));
+            }
         }
     }
 
@@ -675,7 +668,7 @@ impl LinuxDesktopWindow {
             );
         }
 
-        let api = &self.rt.api;
+        let api = self.api;
         // SAFETY: `self.window` is a valid live SDL_Window owned by this thread.
         let flags = unsafe { (api.get_window_flags)(self.window.as_ptr()) };
         if (flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0 {
@@ -689,8 +682,24 @@ impl LinuxDesktopWindow {
         }
 
         {
-            // SAFETY: `surf_ptr` is a valid non-null `SDL_Surface*` owned by `self.window`.
-            let surf = unsafe { &*surf_ptr };
+            // SAFETY: Read only the flags before locking. SDL_LockSurface
+            // may update flags, pitch and the pixel pointer.
+            let needs_lock = unsafe { (*surf_ptr).flags } & SDL_SURFACE_LOCK_NEEDED != 0;
+            if needs_lock {
+                // SAFETY: `surf_ptr` is valid and requires locking before pixel writes.
+                if !unsafe { (api.lock_surface)(surf_ptr) } {
+                    return Err(format!("SDL_LockSurface failed: {}", api.last_error()));
+                }
+            }
+            let _lock_guard = SurfaceLockGuard {
+                api,
+                surface: surf_ptr,
+                locked: needs_lock,
+            };
+
+            // SAFETY: SDL owns this live surface. Snapshot its plain fields
+            // after locking and hold no references across SDL calls.
+            let surf = unsafe { surf_ptr.read() };
             if surf.w <= 0 || surf.h <= 0 || surf.pitch <= 0 || surf.pixels.is_null() {
                 return Err(format!(
                     "SDL window surface has invalid geometry {}x{} pitch={}",
@@ -707,83 +716,8 @@ impl LinuxDesktopWindow {
                 return Err("SDL window surface reported unknown pixel format".to_string());
             }
 
-            let needs_lock = (surf.flags & SDL_SURFACE_LOCK_NEEDED) != 0;
-            if needs_lock {
-                // SAFETY: `surf_ptr` is valid and requires locking before pixel writes.
-                if !unsafe { (api.lock_surface)(surf_ptr) } {
-                    return Err(format!("SDL_LockSurface failed: {}", api.last_error()));
-                }
-            }
-            let _lock_guard = SurfaceLockGuard {
-                api,
-                surface: surf_ptr,
-                locked: needs_lock,
-            };
-
-            let row_bytes = width * 4;
-            let dst_pitch = surf.pitch as usize;
-            if dst_pitch < row_bytes {
-                return Err(format!(
-                    "SDL window surface pitch {} < row bytes {}",
-                    dst_pitch, row_bytes
-                ));
-            }
-
-            match surf.format {
-                SDL_PIXELFORMAT_XRGB8888 | SDL_PIXELFORMAT_ARGB8888 => {
-                    let force_opaque = surf.format == SDL_PIXELFORMAT_ARGB8888;
-                    let dst_base = surf.pixels.cast::<u8>();
-                    for row in 0..height {
-                        let src_row = &bgra_bytes[row * row_bytes..(row + 1) * row_bytes];
-                        // SAFETY: `row < height`, `dst_pitch >= row_bytes`, and `surf.pixels`
-                        // points to `height * dst_pitch` writable bytes while locked.
-                        let dst_row = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                dst_base.add(row * dst_pitch),
-                                row_bytes,
-                            )
-                        };
-                        dst_row.copy_from_slice(src_row);
-                        if force_opaque {
-                            for px in dst_row.as_chunks_mut::<4>().0 {
-                                px[3] = 0xFF;
-                            }
-                        }
-                    }
-                }
-                SDL_PIXELFORMAT_ABGR8888
-                | SDL_PIXELFORMAT_XBGR8888
-                | SDL_PIXELFORMAT_RGBA8888
-                | SDL_PIXELFORMAT_RGBX8888
-                | SDL_PIXELFORMAT_BGRA8888
-                | SDL_PIXELFORMAT_BGRX8888 => {
-                    // SAFETY: Source and destination buffers match `width x height` and pitches.
-                    let ok = unsafe {
-                        (api.convert_pixels)(
-                            width as c_int,
-                            height as c_int,
-                            SDL_PIXELFORMAT_BGRA32,
-                            bgra_bytes.as_ptr().cast(),
-                            row_bytes as c_int,
-                            surf.format,
-                            surf.pixels,
-                            surf.pitch,
-                        )
-                    };
-                    if !ok {
-                        return Err(format!(
-                            "SDL_ConvertPixels failed for format 0x{:08x}: {}",
-                            surf.format,
-                            api.last_error()
-                        ));
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported SDL window surface pixel format 0x{other:08x}"
-                    ));
-                }
-            }
+            // SAFETY: SDL provides height rows for this locked window surface.
+            unsafe { write_pixels(api, &surf, bgra_bytes, width, height) }?;
         }
 
         // SAFETY: `self.window` is valid and surface is unlocked before update.
@@ -802,9 +736,85 @@ impl LinuxDesktopWindow {
     }
 }
 
+/// # Safety
+/// The validated source and writable surface must cover width × height
+/// pixels, be disjoint, and remain live for the entire call.
+unsafe fn write_pixels(
+    api: &Sdl3Api,
+    surf: &SdlSurface,
+    bgra_bytes: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<(), String> {
+    let row_bytes = width * 4;
+    let dst_pitch = surf.pitch as usize;
+    if dst_pitch < row_bytes {
+        return Err(format!(
+            "SDL window surface pitch {} < row bytes {}",
+            dst_pitch, row_bytes
+        ));
+    }
+
+    match surf.format {
+        SDL_PIXELFORMAT_XRGB8888 | SDL_PIXELFORMAT_ARGB8888 if cfg!(target_endian = "little") => {
+            let dst_base = surf.pixels.cast::<u8>();
+            for row in 0..height {
+                let src_row = &bgra_bytes[row * row_bytes..(row + 1) * row_bytes];
+                // SAFETY: `row < height`, `dst_pitch >= row_bytes`, and `surf.pixels`
+                // points to `height * dst_pitch` writable bytes while locked.
+                let dst_row = unsafe {
+                    core::slice::from_raw_parts_mut(dst_base.add(row * dst_pitch), row_bytes)
+                };
+                dst_row.copy_from_slice(src_row);
+                for px in dst_row.as_chunks_mut::<4>().0 {
+                    px[3] = 0xFF;
+                }
+            }
+        }
+        SDL_PIXELFORMAT_XRGB8888
+        | SDL_PIXELFORMAT_ARGB8888
+        | SDL_PIXELFORMAT_ABGR8888
+        | SDL_PIXELFORMAT_XBGR8888
+        | SDL_PIXELFORMAT_RGBA8888
+        | SDL_PIXELFORMAT_RGBX8888
+        | SDL_PIXELFORMAT_BGRA8888
+        | SDL_PIXELFORMAT_BGRX8888 => {
+            // BGRX32 tells SDL to ignore source alpha and supply 255
+            // when converting to a destination with alpha.
+            // SAFETY: Source and destination buffers match `width x height` and pitches.
+            let ok = unsafe {
+                (api.convert_pixels)(
+                    width as c_int,
+                    height as c_int,
+                    SDL_PIXELFORMAT_BGRX32,
+                    bgra_bytes.as_ptr().cast(),
+                    row_bytes as c_int,
+                    surf.format,
+                    surf.pixels,
+                    surf.pitch,
+                )
+            };
+            if !ok {
+                return Err(format!(
+                    "SDL_ConvertPixels failed for format 0x{:08x}: {}",
+                    surf.format,
+                    api.last_error()
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported SDL window surface pixel format 0x{other:08x}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Drop for LinuxDesktopWindow {
     fn drop(&mut self) {
-        let api = &self.rt.api;
+        let api = self.api;
+        QUEUES.with_borrow_mut(|queues| queues.remove(&self.window_id));
         if self.text_input_active.get() {
             // SAFETY: `self.window` is still live on this thread.
             unsafe {
@@ -865,7 +875,7 @@ mod tests {
     #[test]
     fn event_translation_key_text_mouse_wheel_pen_and_controls() {
         on_dummy_sdl_thread(|rt| {
-            let api = &rt.api;
+            let api = rt.api().unwrap();
             let mut win = open_dummy_window(rt, DesktopPlacement::Normal);
             assert_eq!(win.backend_name(), "dummy");
             assert_eq!(win.hwnd(), 0);
@@ -1089,7 +1099,7 @@ mod tests {
     #[test]
     fn pen_translation_clamps_tilt_and_ignores_hover_and_promoted_mouse() {
         on_dummy_sdl_thread(|rt| {
-            let api = &rt.api;
+            let api = rt.api().unwrap();
             let mut win = open_dummy_window(rt, DesktopPlacement::Normal);
             win.enable_direct_pen();
             let wid = win.window_id();
@@ -1123,6 +1133,7 @@ mod tests {
                 pen_state: 0,
                 x: 20.0,
                 y: 30.0,
+                device_type: 0,
             };
             push_event(api, ev);
 
@@ -1134,6 +1145,8 @@ mod tests {
                 timestamp: ts,
                 window_id: wid,
                 which: 7,
+                pen_state: 0,
+                device_type: 0,
             };
             push_event(api, ev);
 
@@ -1154,6 +1167,7 @@ mod tests {
                     y: 50.0,
                     axis,
                     value,
+                    device_type: 0,
                 };
                 push_event(api, ev);
             }
@@ -1170,6 +1184,7 @@ mod tests {
                 y: 50.7,
                 eraser: false,
                 down: true,
+                device_type: 0,
             };
             push_event(api, ev);
 
@@ -1181,6 +1196,8 @@ mod tests {
                 timestamp: ts,
                 window_id: wid,
                 which: 7,
+                pen_state: 0,
+                device_type: 0,
             };
             push_event(api, ev);
 
@@ -1240,6 +1257,176 @@ mod tests {
             // Minimised (hidden) window skips present cleanly.
             let hidden = open_dummy_window(rt, DesktopPlacement::Minimised);
             hidden.present_bgra(&bgra, 64, 48).unwrap();
+        });
+    }
+
+    #[test]
+    fn sibling_input_survives_polling_and_quit_reaches_both_windows() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            let mut first = open_dummy_window(rt, DesktopPlacement::Minimised);
+            let mut second = open_dummy_window(rt, DesktopPlacement::Minimised);
+            first.enable_direct_pen();
+            let text = CString::new("xy").unwrap();
+            let mut ev = SdlEvent::zeroed();
+            ev.text = SdlTextInputEvent {
+                r#type: SDL_EVENT_TEXT_INPUT,
+                reserved: 0,
+                timestamp: 1,
+                window_id: second.window_id(),
+                text: text.as_ptr(),
+            };
+            push_event(api, ev);
+            for window_id in [first.window_id(), second.window_id()] {
+                ev.motion = SdlMouseMotionEvent {
+                    r#type: SDL_EVENT_MOUSE_MOTION,
+                    reserved: 0,
+                    timestamp: 2,
+                    window_id,
+                    which: SDL_PEN_MOUSEID,
+                    state: 0,
+                    x: 7.,
+                    y: 8.,
+                    xrel: 0.,
+                    yrel: 0.,
+                };
+                push_event(api, ev);
+            }
+            ev.common = crate::linux::sdl3::SdlCommonEvent {
+                r#type: SDL_EVENT_QUIT,
+                reserved: 0,
+                timestamp: 3,
+            };
+            push_event(api, ev);
+            assert_eq!(first.pump_events(), [DesktopEvent::Close]);
+            drop(text);
+            drop(first);
+            assert!(matches!(
+                second.pump_events().as_slice(),
+                [
+                    DesktopEvent::Char('x'),
+                    DesktopEvent::Char('y'),
+                    DesktopEvent::MouseMove { x: 7, y: 8, .. },
+                    DesktopEvent::Close
+                ]
+            ));
+            assert!(second.close_requested());
+            assert!(second.pump_events().is_empty());
+        });
+    }
+
+    #[test]
+    fn pen_stroke_requires_down_and_ends_once() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            let mut win = open_dummy_window(rt, DesktopPlacement::Minimised);
+            win.enable_direct_pen();
+            let window_id = win.window_id();
+            let touch = |down| {
+                let mut ev = SdlEvent::zeroed();
+                ev.ptouch = SdlPenTouchEvent {
+                    r#type: if down {
+                        SDL_EVENT_PEN_DOWN
+                    } else {
+                        SDL_EVENT_PEN_UP
+                    },
+                    reserved: 0,
+                    timestamp: 1,
+                    window_id,
+                    which: 42,
+                    pen_state: if down { SDL_PEN_INPUT_DOWN } else { 0 },
+                    x: 1.,
+                    y: 2.,
+                    eraser: false,
+                    down,
+                    device_type: 0,
+                };
+                push_event(api, ev);
+            };
+            let motion = || {
+                let mut ev = SdlEvent::zeroed();
+                ev.pmotion = SdlPenMotionEvent {
+                    r#type: SDL_EVENT_PEN_MOTION,
+                    reserved: 0,
+                    timestamp: 2,
+                    window_id,
+                    which: 42,
+                    pen_state: SDL_PEN_INPUT_DOWN,
+                    x: 3.,
+                    y: 4.,
+                    device_type: 0,
+                };
+                push_event(api, ev);
+                ev.paxis = SdlPenAxisEvent {
+                    r#type: SDL_EVENT_PEN_AXIS,
+                    reserved: 0,
+                    timestamp: 3,
+                    window_id,
+                    which: 42,
+                    pen_state: SDL_PEN_INPUT_DOWN,
+                    x: 3.,
+                    y: 4.,
+                    axis: SDL_PEN_AXIS_PRESSURE,
+                    value: 0.25,
+                    device_type: 0,
+                };
+                push_event(api, ev);
+            };
+            touch(false);
+            motion();
+            touch(false);
+            touch(true);
+            touch(true);
+            motion();
+            touch(false);
+            touch(false);
+            motion();
+            let phases: Vec<_> = win
+                .pump_events()
+                .into_iter()
+                .map(|event| match event {
+                    DesktopEvent::Pen(p) => (p.phase, p.pressure),
+                    other => panic!("unexpected event {other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                phases,
+                [
+                    (PenPhase::Down, 0.25),
+                    (PenPhase::Move, 0.25),
+                    (PenPhase::Move, 0.25),
+                    (PenPhase::Up, 0.0),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn software_pixels_are_opaque_and_respect_pitch() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            for (format, expected) in [
+                (SDL_PIXELFORMAT_ARGB8888, 0xff332211_u32),
+                (SDL_PIXELFORMAT_ABGR8888, 0xff112233),
+                (SDL_PIXELFORMAT_RGBA8888, 0x332211ff),
+                (SDL_PIXELFORMAT_BGRA8888, 0x112233ff),
+            ] {
+                let mut pixels = [0u32; 4];
+                let surf = SdlSurface {
+                    flags: 0,
+                    format,
+                    w: 1,
+                    h: 2,
+                    pitch: 8,
+                    pixels: pixels.as_mut_ptr().cast(),
+                    refcount: 1,
+                    reserved: null_mut(),
+                };
+                let src = [0x11, 0x22, 0x33, 0, 0x11, 0x22, 0x33, 0x7f];
+                // SAFETY: Two disjoint rows of four input and eight output bytes each.
+                unsafe { write_pixels(api, &surf, &src, 1, 2) }.unwrap();
+                assert_eq!(pixels, [expected, 0, expected, 0], "format {format:#x}");
+            }
         });
     }
 }

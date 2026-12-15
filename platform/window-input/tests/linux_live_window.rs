@@ -5,7 +5,8 @@
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    println!("linux_live_window: Linux-only test binary; skipping on non-Linux target.");
+    eprintln!("linux_live_window requires Linux and a live display");
+    std::process::exit(1);
 }
 
 #[cfg(target_os = "linux")]
@@ -54,6 +55,13 @@ fn run() -> Result<(), String> {
         DesktopPlacement::Normal,
         DesktopWindowOptions::default(),
     )?;
+
+    let path = win.sdl_library_path();
+    let (_, sha256) = foundation::sha256::sha256_reader(
+        &mut std::fs::File::open(path).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    println!("SDL3 path={} sha256={sha256}", path.display());
 
     let backend = win.backend_name();
     match requested_driver.as_deref() {
@@ -167,10 +175,10 @@ fn run() -> Result<(), String> {
                     DesktopEvent::MouseButton {
                         button: MouseButton::Left,
                         down: true,
-                        x,
-                        y,
+                        x: 100,
+                        y: 100,
                         ..
-                    } if (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y) => {
+                    } => {
                         saw_left_click = true;
                     }
                     _ => {}

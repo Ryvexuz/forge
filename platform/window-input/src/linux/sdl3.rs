@@ -8,8 +8,8 @@
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::mem::{align_of, offset_of, size_of};
-use foundation::dynlib::{DynLib, DynLibError};
-use std::path::Path;
+use foundation::dynlib::DynLib;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
@@ -93,11 +93,11 @@ pub const SDL_PIXELFORMAT_BGRX8888: u32 = 0x1666_1804;
 pub const SDL_PIXELFORMAT_ABGR8888: u32 = 0x1676_2004;
 pub const SDL_PIXELFORMAT_BGRA8888: u32 = 0x1686_2004;
 
-/// Byte-order BGRA32 format (`[B, G, R, A]` in memory).
+/// Byte-order BGRX32 format (ignore source alpha).
 #[cfg(target_endian = "little")]
-pub const SDL_PIXELFORMAT_BGRA32: u32 = SDL_PIXELFORMAT_ARGB8888;
+pub const SDL_PIXELFORMAT_BGRX32: u32 = SDL_PIXELFORMAT_XRGB8888;
 #[cfg(target_endian = "big")]
-pub const SDL_PIXELFORMAT_BGRA32: u32 = SDL_PIXELFORMAT_BGRA8888;
+pub const SDL_PIXELFORMAT_BGRX32: u32 = SDL_PIXELFORMAT_BGRX8888;
 
 /// SDL3 window property and hint names.
 pub const SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER: &CStr = c"SDL.window.wayland.display";
@@ -105,7 +105,6 @@ pub const SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER: &CStr = c"SDL.window.wayland.
 pub const SDL_PROP_WINDOW_X11_DISPLAY_POINTER: &CStr = c"SDL.window.x11.display";
 pub const SDL_PROP_WINDOW_X11_SCREEN_NUMBER: &CStr = c"SDL.window.x11.screen";
 pub const SDL_PROP_WINDOW_X11_WINDOW_NUMBER: &CStr = c"SDL.window.x11.window";
-pub const SDL_HINT_PEN_MOUSE_EVENTS: &CStr = c"SDL_PEN_MOUSE_EVENTS";
 pub const SDL_HINT_VIDEO_DRIVER: &CStr = c"SDL_VIDEO_DRIVER";
 
 /// Opaque SDL3 window handle.
@@ -228,6 +227,8 @@ pub struct SdlPenProximityEvent {
     pub timestamp: u64,
     pub window_id: u32,
     pub which: u32,
+    pub pen_state: u32,
+    pub device_type: i32,
 }
 
 #[repr(C)]
@@ -243,6 +244,7 @@ pub struct SdlPenTouchEvent {
     pub y: f32,
     pub eraser: bool,
     pub down: bool,
+    pub device_type: i32,
 }
 
 #[repr(C)]
@@ -256,6 +258,7 @@ pub struct SdlPenMotionEvent {
     pub pen_state: u32,
     pub x: f32,
     pub y: f32,
+    pub device_type: i32,
 }
 
 #[repr(C)]
@@ -271,6 +274,7 @@ pub struct SdlPenAxisEvent {
     pub y: f32,
     pub axis: u32,
     pub value: f32,
+    pub device_type: i32,
 }
 
 /// 128-byte SDL3 event union (`SDL_Event`).
@@ -361,11 +365,11 @@ const _: () = {
     assert!(offset_of!(SdlMouseWheelEvent, integer_x) == 44);
     assert!(offset_of!(SdlMouseWheelEvent, integer_y) == 48);
 
-    assert!(size_of::<SdlPenProximityEvent>() == 24);
+    assert!(size_of::<SdlPenProximityEvent>() == 32);
     assert!(offset_of!(SdlPenProximityEvent, window_id) == 16);
     assert!(offset_of!(SdlPenProximityEvent, which) == 20);
 
-    assert!(size_of::<SdlPenTouchEvent>() == 40);
+    assert!(size_of::<SdlPenTouchEvent>() == 48);
     assert!(offset_of!(SdlPenTouchEvent, window_id) == 16);
     assert!(offset_of!(SdlPenTouchEvent, which) == 20);
     assert!(offset_of!(SdlPenTouchEvent, pen_state) == 24);
@@ -406,7 +410,7 @@ const _: () = {
 
 /// Resolved SDL3 function-pointer table kept alive by an owned `DynLib` handle.
 pub struct Sdl3Api {
-    _lib: DynLib,
+    lib: DynLib,
     pub init: unsafe extern "C" fn(flags: u32) -> bool,
     pub quit_sub_system: unsafe extern "C" fn(flags: u32),
     pub get_version: unsafe extern "C" fn() -> c_int,
@@ -461,33 +465,9 @@ pub struct Sdl3Api {
         dst_pitch: c_int,
     ) -> bool,
     #[cfg(test)]
-    pub get_event_description: Option<
+    pub get_event_description:
         unsafe extern "C" fn(event: *const SdlEvent, buf: *mut c_char, buflen: c_int) -> c_int,
-    >,
 }
-
-/// Standard Linux FHS/multiarch system library directories searched via `DynLib::open_in_dir`
-/// when `DynLib::open_system_library` does not yet allow-list `libSDL3.so.0`.
-#[cfg(target_arch = "x86_64")]
-const STANDARD_LINUX_LIB_DIRS: &[&str] = &[
-    "/usr/lib/x86_64-linux-gnu",
-    "/lib/x86_64-linux-gnu",
-    "/usr/lib64",
-    "/usr/lib",
-    "/lib",
-];
-
-#[cfg(target_arch = "aarch64")]
-const STANDARD_LINUX_LIB_DIRS: &[&str] = &[
-    "/usr/lib/aarch64-linux-gnu",
-    "/lib/aarch64-linux-gnu",
-    "/usr/lib64",
-    "/usr/lib",
-    "/lib",
-];
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const STANDARD_LINUX_LIB_DIRS: &[&str] = &["/usr/lib64", "/usr/lib", "/lib"];
 
 /// Decode an SDL3 numeric version (`major * 1_000_000 + minor * 1_000 + micro`) and verify >= 3.2.0.
 pub fn validate_sdl_version(version: i32) -> Result<(i32, i32, i32), String> {
@@ -507,58 +487,38 @@ pub fn validate_sdl_version(version: i32) -> Result<(i32, i32, i32), String> {
     Ok((major, minor, micro))
 }
 
-/// Open `soname` strictly through `foundation::dynlib::DynLib`.
-///
-/// Tries `DynLib::open_system_library(soname)` first so once `core/foundation` allow-lists
-/// `libSDL3.so.0`, system `dlopen` resolution (including `/etc/ld.so.cache`) is used directly.
-/// If `open_system_library` rejects `soname` as not allow-listed, falls back to
-/// `DynLib::open_in_dir` across absolute directories in `LD_LIBRARY_PATH` and standard Linux
-/// system library directories (never hardcoded user or tool paths).
-fn open_sdl3_library(soname: &str) -> Result<DynLib, String> {
-    if soname.is_empty() || soname.contains('/') || soname.contains('\\') || soname.contains('\0') {
-        return Err(format!("invalid SDL3 library soname '{soname}'"));
+/// Resolve only the configured SDK. Allow the usual in-directory SONAME symlink,
+/// but reject links to another installation before executing any library code.
+fn open_sdl3_library(dir: &Path, soname: &str) -> Result<DynLib, String> {
+    if !dir.is_absolute() {
+        return Err("FORGE_SDL3_DIR must be an absolute SDK library directory".into());
     }
-
-    let sys_err = match DynLib::open_system_library(soname) {
-        Ok(lib) => return Ok(lib),
-        Err(err) => err,
-    };
-
-    let mut load_failure: Option<String> = None;
-
-    if let Some(ld_path) = std::env::var_os("LD_LIBRARY_PATH") {
-        for dir in std::env::split_paths(&ld_path) {
-            if !dir.is_absolute() {
-                continue;
-            }
-            match DynLib::open_in_dir(&dir, soname) {
-                Ok(lib) => return Ok(lib),
-                Err(DynLibError::MissingFile { .. }) => {}
-                Err(err) => load_failure = Some(err.to_string()),
-            }
-        }
+    let path = dir.join(soname);
+    let error =
+        |e: std::io::Error| format!("cannot resolve {} in FORGE_SDL3_DIR: {e}", path.display());
+    let dir = dir.canonicalize().map_err(error)?;
+    let file = path.canonicalize().map_err(error)?;
+    if file.parent() != Some(&dir) {
+        return Err(format!(
+            "{} resolves outside FORGE_SDL3_DIR",
+            path.display()
+        ));
     }
-
-    for dir in STANDARD_LINUX_LIB_DIRS {
-        match DynLib::open_in_dir(Path::new(dir), soname) {
-            Ok(lib) => return Ok(lib),
-            Err(DynLibError::MissingFile { .. }) => {}
-            Err(err) => load_failure = Some(err.to_string()),
-        }
-    }
-
-    if let Some(detail) = load_failure {
-        return Err(format!("failed to load {soname}: {detail}"));
-    }
-    Err(format!(
-        "failed to load {soname}: library not found via DynLib::open_system_library ({sys_err}), \
-         LD_LIBRARY_PATH, or standard Linux library directories"
-    ))
+    DynLib::open_in_dir(&dir, soname)
+        .map_err(|e| format!("failed to load {} from FORGE_SDL3_DIR: {e}", path.display()))
 }
 
-/// Load `soname`, resolve the required SDL3 symbol subset, and verify SDL >= 3.2.0.
-pub fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
-    let lib = open_sdl3_library(soname)?;
+fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
+    let dir = std::env::var_os("FORGE_SDL3_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            format!("set FORGE_SDL3_DIR to the absolute SDL3 SDK directory containing {soname}")
+        })?;
+    // SDL itself can redirect all entry points to a different shared library.
+    if std::env::var_os("SDL_DYNAMIC_API").is_some_and(|v| !v.is_empty()) {
+        return Err("unset SDL_DYNAMIC_API to use SDL3 from FORGE_SDL3_DIR".into());
+    }
+    let lib = open_sdl3_library(&dir, soname)?;
 
     macro_rules! resolve {
         ($sym:literal) => {
@@ -572,10 +532,6 @@ pub fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
     // SAFETY: `SDL_GetVersion` has no preconditions and is thread-safe.
     let raw_version = unsafe { get_version() };
     let _ = validate_sdl_version(raw_version)?;
-
-    #[cfg(test)]
-    // SAFETY: Optional SDL 3.4+ diagnostic symbol matching SDL3's C ABI.
-    let get_event_description = unsafe { lib.symbol(c"SDL_GetEventDescription") }.ok();
 
     Ok(Sdl3Api {
         init: resolve!(c"SDL_Init"),
@@ -610,12 +566,16 @@ pub fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         unlock_surface: resolve!(c"SDL_UnlockSurface"),
         convert_pixels: resolve!(c"SDL_ConvertPixels"),
         #[cfg(test)]
-        get_event_description,
-        _lib: lib,
+        get_event_description: resolve!(c"SDL_GetEventDescription"),
+        lib,
     })
 }
 
 impl Sdl3Api {
+    pub fn library_path(&self) -> &Path {
+        self.lib.path()
+    }
+
     /// Return SDL3's thread-local last error string.
     pub fn last_error(&self) -> String {
         // SAFETY: `SDL_GetError` always returns a valid NUL-terminated C string.
@@ -647,21 +607,20 @@ impl Sdl3Api {
 
 /// Process-wide initialized SDL3 video subsystem with enforced single-thread ownership.
 pub struct SdlVideoRuntime {
-    pub api: Sdl3Api,
+    api: Sdl3Api,
     owner_thread: ThreadId,
     version: (i32, i32, i32),
 }
-
-// SAFETY: `SdlVideoRuntime` lives in a process-global `OnceLock`; every accessor enforces
-// `self.owner_thread == std::thread::current().id()` before returning `&Sdl3Api` for video calls.
-unsafe impl Send for SdlVideoRuntime {}
-// SAFETY: Shared references only access `owner_thread` / `version` until `verify_thread()` succeeds.
-unsafe impl Sync for SdlVideoRuntime {}
 
 static SDL_VIDEO_RUNTIME: OnceLock<SdlVideoRuntime> = OnceLock::new();
 static SDL_VIDEO_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 impl SdlVideoRuntime {
+    pub fn api(&self) -> Result<&Sdl3Api, String> {
+        self.verify_thread()?;
+        Ok(&self.api)
+    }
+
     pub fn owner_thread(&self) -> ThreadId {
         self.owner_thread
     }
@@ -744,11 +703,7 @@ pub(crate) mod test_support {
 
     type Job = Box<dyn FnOnce(&'static SdlVideoRuntime) + Send>;
 
-    struct DummyDispatcher {
-        tx: Mutex<mpsc::Sender<Job>>,
-    }
-
-    static DISPATCHER: OnceLock<DummyDispatcher> = OnceLock::new();
+    static DISPATCHER: OnceLock<Result<mpsc::Sender<Job>, String>> = OnceLock::new();
 
     /// Run a closure on the single SDL3 owning thread initialized with `SDL_VIDEO_DRIVER=dummy`.
     ///
@@ -759,39 +714,44 @@ pub(crate) mod test_support {
         F: FnOnce(&'static SdlVideoRuntime) -> R + Send + 'static,
         R: Send + 'static,
     {
-        let dispatcher = DISPATCHER.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<Job>();
-            std::thread::Builder::new()
-                .name("sdl3-dummy-test-owner".to_string())
-                .spawn(move || {
-                    let rt = acquire_video_runtime_with_hint(Some(c"dummy")).unwrap_or_else(|e| {
-                        panic!(
-                            "failed to initialize SDL3 dummy video driver for unit tests \
-                             (hint: set LD_LIBRARY_PATH to the directory containing libSDL3.so.0): {e}"
-                        )
-                    });
-                    assert_eq!(
-                        rt.api.current_video_driver().as_deref(),
-                        Some("dummy"),
-                        "unit tests must run on SDL_VIDEO_DRIVER=dummy"
-                    );
-                    while let Ok(job) = rx.recv() {
-                        job(rt);
-                    }
-                })
-                .expect("failed to spawn sdl3 dummy test owner thread");
-            DummyDispatcher { tx: Mutex::new(tx) }
-        });
+        let dispatcher = DISPATCHER
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::channel::<Job>();
+                // Propagate the original loader diagnostic to every libtest caller,
+                // even when the owner thread exits before receiving its first job.
+                let (ready, init) = mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .name("sdl3-dummy-test-owner".to_string())
+                    .spawn(move || {
+                        let result = acquire_video_runtime_with_hint(Some(c"dummy"));
+                        let _ = ready.send(result.clone().map(|_| ()));
+                        if let Ok(rt) = result {
+                            while let Ok(job) = rx.recv() {
+                                job(rt);
+                            }
+                        }
+                    })
+                    .expect("failed to spawn sdl3 dummy test owner thread");
+                init.recv()
+                    .expect("SDL3 owner exited during initialization")?;
+                Ok(tx)
+            })
+            .as_ref()
+            .unwrap_or_else(|e| panic!("failed to initialize SDL3 dummy driver: {e}"));
 
         let (res_tx, res_rx) = mpsc::sync_channel::<std::thread::Result<R>>(1);
         let job: Job = Box::new(move |rt| {
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(rt)));
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_eq!(
+                    rt.api().unwrap().current_video_driver().as_deref(),
+                    Some("dummy"),
+                    "unit tests must run on SDL_VIDEO_DRIVER=dummy"
+                );
+                f(rt)
+            }));
             let _ = res_tx.send(out);
         });
         dispatcher
-            .tx
-            .lock()
-            .expect("dummy dispatcher lock poisoned")
             .send(job)
             .expect("sdl3 dummy test owner thread exited unexpectedly");
         match res_rx
@@ -837,17 +797,19 @@ mod tests {
         panic!("SDL_PollEvent did not return pushed event type 0x{want_type:x}");
     }
 
-    fn describe_event(api: &Sdl3Api, ev: &SdlEvent) -> Option<String> {
-        let func = api.get_event_description?;
+    fn describe_event(api: &Sdl3Api, ev: &SdlEvent) -> String {
         let mut buf = [0 as c_char; 512];
-        // SAFETY: `ev` is a valid `SdlEvent` and `buf` is a writable 512-byte buffer.
-        let _ = unsafe { func(ev, buf.as_mut_ptr(), buf.len() as c_int) };
-        // SAFETY: SDL3 always NUL-terminates the buffer passed to `SDL_GetEventDescription`.
-        Some(
-            unsafe { CStr::from_ptr(buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned(),
-        )
+        // SAFETY: The event is live and the buffer has the supplied capacity.
+        let len = unsafe { (api.get_event_description)(ev, buf.as_mut_ptr(), buf.len() as c_int) };
+        assert!(
+            len > 0 && (len as usize) < buf.len(),
+            "SDL_GetEventDescription returned {len}"
+        );
+        // SAFETY: SDL writes a NUL-terminated description on success.
+        unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_str()
+            .unwrap()
+            .to_owned()
     }
 
     #[test]
@@ -880,7 +842,9 @@ mod tests {
     #[test]
     fn second_thread_access_returns_err() {
         // Ensure runtime is initialized on the dedicated dummy SDL owner thread first.
-        let owner_id = test_support::on_dummy_sdl_thread(|rt| rt.owner_thread());
+        let rt = test_support::on_dummy_sdl_thread(|rt| rt);
+        assert!(rt.api().err().unwrap().contains("owned by thread"));
+        let owner_id = rt.owner_thread();
         assert_ne!(
             std::thread::current().id(),
             owner_id,
@@ -896,10 +860,65 @@ mod tests {
     }
 
     #[test]
+    fn layout_matches_sdl_3_4_22_headers() {
+        // LP64 C sizeof, _Alignof and offsetof from release-3.4.22
+        // SDL_events.h and SDL_surface.h. SDL_PushEvent just copies bytes.
+        macro_rules! layout {
+            ($ty:ident, $size:literal, $align:literal; $($field:ident = $offset:literal),+) => {
+                assert_eq!(size_of::<$ty>(), $size, stringify!($ty));
+                assert_eq!(align_of::<$ty>(), $align, stringify!($ty));
+                $(assert_eq!(offset_of!($ty, $field), $offset, stringify!($ty.$field));)+
+            };
+        }
+
+        layout!(SdlCommonEvent, 16, 8;
+            r#type = 0, reserved = 4, timestamp = 8);
+        layout!(SdlWindowEvent, 32, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, data1 = 20, data2 = 24);
+        layout!(SdlKeyboardEvent, 40, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, scancode = 24,
+            key = 28, r#mod = 32, raw = 34, down = 36, repeat = 37);
+        layout!(SdlTextInputEvent, 32, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, text = 24);
+        layout!(SdlMouseMotionEvent, 48, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, state = 24,
+            x = 28, y = 32, xrel = 36, yrel = 40);
+        layout!(SdlMouseButtonEvent, 40, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, button = 24,
+            down = 25, clicks = 26, padding = 27, x = 28, y = 32);
+        layout!(SdlMouseWheelEvent, 56, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, x = 24, y = 28,
+            direction = 32, mouse_x = 36, mouse_y = 40, integer_x = 44, integer_y = 48);
+        layout!(SdlPenProximityEvent, 32, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, pen_state = 24,
+            device_type = 28);
+        layout!(SdlPenTouchEvent, 48, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, pen_state = 24,
+            x = 28, y = 32, eraser = 36, down = 37, device_type = 40);
+        layout!(SdlPenMotionEvent, 40, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, pen_state = 24,
+            x = 28, y = 32, device_type = 36);
+        layout!(SdlPenAxisEvent, 48, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, pen_state = 24,
+            x = 28, y = 32, axis = 36, value = 40, device_type = 44);
+        layout!(SdlSurface, 48, 8;
+            flags = 0, format = 4, w = 8, h = 12, pitch = 16, pixels = 24, refcount = 32,
+            reserved = 40);
+        layout!(SdlEvent, 128, 8;
+            r#type = 0, common = 0, window = 0, key = 0, text = 0, motion = 0, button = 0,
+            wheel = 0, pproximity = 0, ptouch = 0, pmotion = 0, paxis = 0, padding = 0);
+    }
+
+    #[test]
     fn push_poll_round_trip_all_declared_event_kinds() {
         test_support::on_dummy_sdl_thread(|rt| {
-            let api = &rt.api;
+            let api = rt.api().unwrap();
             drain_all_events(api);
+            eprintln!(
+                "SDL3 path={} version={:?}",
+                api.library_path().display(),
+                rt.version()
+            );
 
             // 1. Common / Quit
             let expected = SdlCommonEvent {
@@ -912,7 +931,8 @@ mod tests {
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_QUIT`.
             assert_eq!(unsafe { out.common }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_QUIT"), "{desc}");
                 assert!(desc.contains("timestamp=111222333"), "{desc}");
             }
@@ -931,7 +951,8 @@ mod tests {
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_WINDOW_CLOSE_REQUESTED`.
             assert_eq!(unsafe { out.window }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_WINDOW_CLOSE_REQUESTED"), "{desc}");
                 assert!(desc.contains("windowid=42"), "{desc}");
                 assert!(desc.contains("data1=1280"), "{desc}");
@@ -957,7 +978,8 @@ mod tests {
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_KEY_DOWN`.
             assert_eq!(unsafe { out.key }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_KEY_DOWN"), "{desc}");
                 assert!(desc.contains("windowid=43"), "{desc}");
                 assert!(desc.contains("scancode=4"), "{desc}");
@@ -989,7 +1011,8 @@ mod tests {
                 .to_str()
                 .unwrap();
             assert_eq!(decoded_text, "Hello!");
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_TEXT_INPUT"), "{desc}");
                 assert!(desc.contains("text='Hello!'"), "{desc}");
             }
@@ -1012,7 +1035,8 @@ mod tests {
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_MOUSE_MOTION`.
             assert_eq!(unsafe { out.motion }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_MOUSE_MOTION"), "{desc}");
                 assert!(desc.contains("windowid=45"), "{desc}");
                 assert!(desc.contains("state=5"), "{desc}");
@@ -1039,7 +1063,8 @@ mod tests {
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_MOUSE_BUTTON_DOWN`.
             assert_eq!(unsafe { out.button }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_MOUSE_BUTTON_DOWN"), "{desc}");
                 assert!(desc.contains("button=3"), "{desc}");
                 assert!(desc.contains("state=pressed"), "{desc}");
@@ -1066,7 +1091,8 @@ mod tests {
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_MOUSE_WHEEL`.
             assert_eq!(unsafe { out.wheel }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_MOUSE_WHEEL"), "{desc}");
                 assert!(desc.contains("y=2.5"), "{desc}");
                 assert!(desc.contains("integer_y=2"), "{desc}");
@@ -1080,13 +1106,16 @@ mod tests {
                 timestamp: 888_999_000,
                 window_id: 48,
                 which: 99,
+                pen_state: 0,
+                device_type: 0,
             };
             let mut ev = SdlEvent::zeroed();
             ev.pproximity = expected;
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_PEN_PROXIMITY_IN`.
             assert_eq!(unsafe { out.pproximity }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_PEN_PROXIMITY_IN"), "{desc}");
                 assert!(desc.contains("windowid=48"), "{desc}");
                 assert!(desc.contains("which=99"), "{desc}");
@@ -1104,13 +1133,15 @@ mod tests {
                 y: 66.25,
                 eraser: true,
                 down: true,
+                device_type: 0,
             };
             let mut ev = SdlEvent::zeroed();
             ev.ptouch = expected;
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_PEN_DOWN`.
             assert_eq!(unsafe { out.ptouch }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_PEN_DOWN"), "{desc}");
                 assert!(desc.contains("pen_state=1"), "{desc}");
                 assert!(desc.contains("x=55.5"), "{desc}");
@@ -1129,13 +1160,15 @@ mod tests {
                 pen_state: SDL_PEN_INPUT_DOWN,
                 x: 77.5,
                 y: 88.25,
+                device_type: 0,
             };
             let mut ev = SdlEvent::zeroed();
             ev.pmotion = expected;
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_PEN_MOTION`.
             assert_eq!(unsafe { out.pmotion }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_PEN_MOTION"), "{desc}");
                 assert!(desc.contains("pen_state=1"), "{desc}");
                 assert!(desc.contains("x=77.5"), "{desc}");
@@ -1154,13 +1187,15 @@ mod tests {
                 y: 111.25,
                 axis: SDL_PEN_AXIS_PRESSURE,
                 value: 0.625,
+                device_type: 0,
             };
             let mut ev = SdlEvent::zeroed();
             ev.paxis = expected;
             let out = push_and_poll_matching(api, ev);
             // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_PEN_AXIS`.
             assert_eq!(unsafe { out.paxis }, expected);
-            if let Some(desc) = describe_event(api, &out) {
+            {
+                let desc = describe_event(api, &out);
                 assert!(desc.contains("SDL_EVENT_PEN_AXIS"), "{desc}");
                 assert!(desc.contains("axis=PRESSURE"), "{desc}");
                 assert!(desc.contains("value=0.625"), "{desc}");

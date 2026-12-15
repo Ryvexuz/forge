@@ -12,6 +12,7 @@ foundation = { path = "../../core/foundation" }
 [[test]]
 name = "linux_live_window"
 harness = false
+test = false
 
 [lints]
 workspace = true
