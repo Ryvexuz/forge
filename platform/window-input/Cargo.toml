@@ -6,5 +6,9 @@ rust-version.workspace = true
 
 [dependencies]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+foundation = { path = "../../core/foundation" }
+
+
 [lints]
 workspace = true
