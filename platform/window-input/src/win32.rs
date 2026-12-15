@@ -1,8 +1,13 @@
 //! Multi-window Win32 host (`WindowHost`), isolated per-window `InputEvent` queues.
 
-use crate::events::{EventKind, InputEvent, MouseButton, WindowId};
-use crate::latency::{Clock, QpcClock};
+#[cfg(windows)]
+use crate::events::{EventKind, MouseButton};
+use crate::events::{InputEvent, WindowId};
+#[cfg(windows)]
+use crate::latency::Clock;
+use crate::latency::QpcClock;
 use core::fmt;
+#[cfg(windows)]
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

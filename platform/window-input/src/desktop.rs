@@ -1,13 +1,32 @@
-//! Canonical Win32 desktop window, message pump, pen/pointer input capture, and GDI DIB blitter
+//! Canonical desktop window, message pump, pen/pointer input capture, and software blitter
 //! shared by `render`, `game-runtime`, and `desktop-studio`.
+//! Uses Win32 on Windows and dynamically loaded SDL3 on Linux.
 
 use crate::events::MouseButton;
+use core::ffi::c_void;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DesktopPlacement {
     Normal,
     OffScreen,
     Minimised,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeWindowHandle {
+    Win32 {
+        hwnd: isize,
+        hinstance: isize,
+    },
+    Wayland {
+        display: *mut c_void,
+        surface: *mut c_void,
+    },
+    Xlib {
+        display: *mut c_void,
+        window: u64,
+        screen: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +98,7 @@ pub enum DesktopEvent {
 
 #[cfg(windows)]
 mod imp {
-    use super::{DesktopEvent, DesktopPlacement, DesktopWindowOptions};
+    use super::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
     use crate::events::MouseButton;
     use crate::latency::{Clock, QpcClock};
     use crate::pen::{PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_tilt, is_promoted_pen};
@@ -720,6 +739,21 @@ mod imp {
             self.hinstance
         }
 
+        pub fn native_handle(&self) -> NativeWindowHandle {
+            NativeWindowHandle::Win32 {
+                hwnd: self.hwnd,
+                hinstance: self.hinstance,
+            }
+        }
+
+        pub fn backend_name(&self) -> &'static str {
+            "win32"
+        }
+
+        pub fn set_text_input(&self, _enabled: bool) {}
+
+        pub fn mark_gpu_surface_created(&self) {}
+
         pub fn width(&self) -> usize {
             self.width
         }
@@ -894,9 +928,14 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 mod imp {
-    use super::{DesktopEvent, DesktopPlacement, DesktopWindowOptions};
+    pub use crate::linux::window::LinuxDesktopWindow as DesktopWindow;
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+mod imp {
+    use super::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
     use crate::latency::QpcClock;
 
     pub struct DesktopWindow;
@@ -919,6 +958,21 @@ mod imp {
         pub fn hinstance(&self) -> isize {
             0
         }
+
+        pub fn native_handle(&self) -> NativeWindowHandle {
+            NativeWindowHandle::Win32 {
+                hwnd: 0,
+                hinstance: 0,
+            }
+        }
+
+        pub fn backend_name(&self) -> &'static str {
+            "unsupported"
+        }
+
+        pub fn set_text_input(&self, _enabled: bool) {}
+
+        pub fn mark_gpu_surface_created(&self) {}
 
         pub fn width(&self) -> usize {
             0
