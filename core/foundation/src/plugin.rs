@@ -1,15 +1,34 @@
-//! Versioned C ABI plugin host with shadow-copy hot reload (Windows; Unsupported stub elsewhere).
+//! Versioned C ABI plugin host with shadow-copy hot reload (Windows and Unix; Unsupported stub elsewhere).
 
 use core::ffi::c_void;
 use core::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 pub const PLUGIN_ABI_VERSION: u32 = 1;
-pub const ALLOWED_TEST_PLUGINS: &[&str] = &["plugin_v1.dll", "plugin_v2.dll", "plugin_bad_abi.dll"];
 
-static SHADOW_COUNTER: AtomicU64 = AtomicU64::new(1);
+#[cfg(windows)]
+pub const ALLOWED_TEST_PLUGINS: &[&str] = &["plugin_v1.dll", "plugin_v2.dll", "plugin_bad_abi.dll"];
+#[cfg(target_os = "macos")]
+pub const ALLOWED_TEST_PLUGINS: &[&str] = &[
+    "libplugin_v1.dylib",
+    "libplugin_v2.dylib",
+    "libplugin_bad_abi.dylib",
+    "plugin_v1.dylib",
+    "plugin_v2.dylib",
+    "plugin_bad_abi.dylib",
+];
+#[cfg(all(unix, not(target_os = "macos")))]
+pub const ALLOWED_TEST_PLUGINS: &[&str] = &[
+    "libplugin_v1.so",
+    "libplugin_v2.so",
+    "libplugin_bad_abi.so",
+    "plugin_v1.so",
+    "plugin_v2.so",
+    "plugin_bad_abi.so",
+];
+#[cfg(not(any(windows, unix)))]
+pub const ALLOWED_TEST_PLUGINS: &[&str] = &[];
 
 #[repr(C)]
 pub struct PluginVTable {
@@ -59,9 +78,16 @@ fn check_allowed(path: &Path) -> Result<String, PluginError> {
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| PluginError::NotAllowed(path.display().to_string()))?;
-    let ok = ALLOWED_TEST_PLUGINS
-        .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(name));
+    let ok = ALLOWED_TEST_PLUGINS.iter().any(|allowed| {
+        #[cfg(windows)]
+        {
+            allowed.eq_ignore_ascii_case(name)
+        }
+        #[cfg(not(windows))]
+        {
+            *allowed == name
+        }
+    });
     if ok {
         Ok(name.to_string())
     } else {
@@ -73,20 +99,36 @@ fn check_allowed(path: &Path) -> Result<String, PluginError> {
 struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 fn read_stamp(path: &Path) -> Result<FileStamp, PluginError> {
     let meta = std::fs::metadata(path).map_err(|e| PluginError::Io(e.to_string()))?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
     Ok(FileStamp {
         len: meta.len(),
         modified: meta.modified().ok(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 mod platform {
     use super::*;
     use crate::dynlib::{DynLib, DynLibError};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SHADOW_COUNTER: AtomicU64 = AtomicU64::new(1);
 
     pub struct LoadedLib {
         lib: Option<DynLib>,
@@ -98,18 +140,25 @@ mod platform {
         pub fn open_shadow(source_path: &Path, file_name: &str) -> Result<Self, PluginError> {
             let id = SHADOW_COUNTER.fetch_add(1, Ordering::Relaxed);
             let temp_root = std::env::temp_dir();
-            let temp_abs = if temp_root.is_absolute() {
-                temp_root
-            } else {
-                std::path::absolute(&temp_root).map_err(|e| PluginError::Io(e.to_string()))?
-            };
+            let temp_abs = std::fs::canonicalize(&temp_root)
+                .or_else(|_| {
+                    if temp_root.is_absolute() {
+                        Ok(temp_root)
+                    } else {
+                        std::path::absolute(&temp_root)
+                    }
+                })
+                .map_err(|e| PluginError::Io(e.to_string()))?;
             let shadow_path = temp_abs.join(format!(
                 "bs_plugin_{}_{}_{}",
                 std::process::id(),
                 id,
                 file_name
             ));
-            std::fs::copy(source_path, &shadow_path).map_err(|e| PluginError::Io(e.to_string()))?;
+            std::fs::copy(source_path, &shadow_path).map_err(|e| {
+                let _ = std::fs::remove_file(&shadow_path);
+                PluginError::Io(e.to_string())
+            })?;
 
             let lib = DynLib::open_path(&shadow_path).map_err(|e| {
                 let _ = std::fs::remove_file(&shadow_path);
@@ -117,7 +166,7 @@ mod platform {
             })?;
 
             // SAFETY: The trusted fixture exports this C signature. The returned
-            // table is valid only while the DLL is loaded.
+            // table is valid only while the library is loaded.
             let get_vtable: extern "C" fn() -> *const PluginVTable =
                 match unsafe { lib.symbol(c"broadsword_plugin_vtable") } {
                     Ok(f) => f,
@@ -159,21 +208,21 @@ mod platform {
 
         pub fn vtable(&self) -> &PluginVTable {
             // SAFETY: The accepted ABI supplies a complete immutable v1 table.
-            // This borrow of its owner keeps the DLL loaded for the entire call.
+            // This borrow of its owner keeps the library loaded for the entire call.
             unsafe { &*self.vtable }
         }
     }
 
     impl Drop for LoadedLib {
         fn drop(&mut self) {
-            // Drop `DynLib` first so `FreeLibrary` completes before removing the shadow file.
+            // Drop `DynLib` first so `FreeLibrary`/`dlclose` completes before removing the shadow file.
             self.lib.take();
             let _ = std::fs::remove_file(&self.shadow_path);
         }
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 mod platform {
     use super::*;
 

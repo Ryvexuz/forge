@@ -76,14 +76,22 @@ fn system_library_dir_and_name() -> (PathBuf, &'static str) {
 }
 
 #[cfg(unix)]
-fn open_system_libc() -> DynLib {
+fn unix_libc_candidates() -> &'static [&'static str] {
     #[cfg(target_os = "macos")]
-    let candidates = ["libSystem.B.dylib", "/usr/lib/libSystem.B.dylib"];
+    {
+        &["libSystem.B.dylib"]
+    }
     #[cfg(not(target_os = "macos"))]
-    let candidates = ["libc.so.6", "libc.so"];
+    {
+        &["libc.so.6", "libc.so"]
+    }
+}
 
+#[cfg(unix)]
+fn open_system_libc() -> DynLib {
+    let candidates = unix_libc_candidates();
     for candidate in candidates {
-        if let Ok(lib) = DynLib::open_path(Path::new(candidate)) {
+        if let Ok(lib) = DynLib::open_system_library(candidate) {
             return lib;
         }
     }
@@ -248,6 +256,18 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
 
     #[cfg(unix)]
     {
+        // Bare names are refused by open_path, while allow-listed OS libraries use open_system_library.
+        for candidate in unix_libc_candidates() {
+            assert!(matches!(
+                DynLib::open_path(Path::new(candidate)),
+                Err(DynLibError::InvalidPath { .. })
+            ));
+        }
+        assert!(matches!(
+            DynLib::open_system_library("untrusted_custom.so"),
+            Err(DynLibError::InvalidPath { .. })
+        ));
+
         let libc = open_system_libc();
         // SAFETY: `raw_handle` is only checked for nullness while `libc` is alive.
         assert!(unsafe { !libc.raw_handle().is_null() });
@@ -269,6 +289,11 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
         ));
         assert!(matches!(
             // SAFETY: Symbol lookup tests empty string validation without dereferencing.
+            unsafe { libc.symbol_str::<unsafe extern "C" fn() -> i32>("") },
+            Err(DynLibError::InvalidSymbolName { .. })
+        ));
+        assert!(matches!(
+            // SAFETY: Symbol lookup tests interior-NUL validation without dereferencing.
             unsafe { libc.symbol_str::<unsafe extern "C" fn() -> i32>("get\0pid") },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
