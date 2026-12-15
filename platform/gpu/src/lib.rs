@@ -3,6 +3,7 @@
 
 pub mod compute_rt;
 pub mod nedo_compute;
+mod offscreen;
 pub mod presenter;
 pub mod ray_query;
 pub mod reference;
@@ -15,6 +16,7 @@ pub use nedo_compute::{
     GpuNedoKernel, NEDO_NET_F16_WGSL, NEDO_NET_F32_WGSL, NedoComputeTier, NedoGpuContext,
     NedoGpuStepOutput, dispatch_2d,
 };
+pub use offscreen::OffscreenPresenter;
 pub use pollster;
 pub use presenter::{NativeSurfaceTarget, SurfacePresenter};
 pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
