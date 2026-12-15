@@ -157,17 +157,19 @@ fn adversarial_fft_zero_size_and_non_power_of_two() {
 
         let spec = fft(&signal).unwrap();
         let recon = ifft(&spec).unwrap();
+        assert_eq!(spec.len(), n);
+        assert_eq!(recon.len(), n);
 
         // Naive O(N^2) DFT reference
-        for k in 0..n {
+        for (k, spec_k) in spec.iter().enumerate() {
             let mut sum = Complex::default();
             for (j, s) in signal.iter().enumerate() {
                 let angle = -2.0 * PI * ((k * j) as f64) / (n as f64);
                 let w = Complex::new(angle.cos(), angle.sin());
                 sum = sum + (*s * w);
             }
-            assert!((spec[k].re - sum.re).abs() < 1e-10, "n={n} k={k} re");
-            assert!((spec[k].im - sum.im).abs() < 1e-10, "n={n} k={k} im");
+            assert!((spec_k.re - sum.re).abs() < 1e-10, "n={n} k={k} re");
+            assert!((spec_k.im - sum.im).abs() < 1e-10, "n={n} k={k} im");
         }
         for (a, b) in signal.iter().zip(&recon) {
             assert!((a.re - b.re).abs() < 1e-11);

@@ -90,6 +90,11 @@ impl FftPlan {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
     pub fn scratch_len(&self) -> usize {
         self.scratch_len
     }
@@ -202,6 +207,11 @@ impl FftPlanF32 {
     #[inline]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     #[inline]
@@ -320,4 +330,71 @@ fn fft_impl(input: &[Complex], inverse: bool) -> Result<Vec<Complex>, NumericsEr
         len *= 2;
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_plan_len_and_is_empty_consistency() {
+        assert!(matches!(
+            FftPlan::new(0),
+            Err(NumericsError::InvalidInput(_))
+        ));
+
+        for &n in &[1usize, 2, 7, 64, 100] {
+            let plan = FftPlan::new(n).unwrap();
+            assert_eq!(plan.len(), n);
+            assert!(!plan.is_empty());
+        }
+
+        // Verify `is_empty()` tracks `len == 0` rather than returning a hardcoded `false`.
+        let mut zeroed = FftPlan::new(1).unwrap();
+        zeroed.len = 0;
+        assert_eq!(zeroed.len(), 0);
+        assert!(zeroed.is_empty());
+    }
+
+    #[test]
+    fn fft_plan_f32_len_is_empty_and_round_trip() {
+        assert!(matches!(
+            FftPlanF32::new(0),
+            Err(NumericsError::InvalidInput(_))
+        ));
+
+        for &n in &[1usize, 2, 7, 64, 100] {
+            let plan = FftPlanF32::new(n).unwrap();
+            assert_eq!(plan.len(), n);
+            assert!(!plan.is_empty());
+
+            // Delta impulse -> flat unit spectrum -> delta impulse round-trip.
+            let mut buf = vec![FftComplex::new(0.0_f32, 0.0_f32); n];
+            buf[0] = FftComplex::new(1.0_f32, 0.0_f32);
+            let mut scratch = plan.alloc_scratch();
+            plan.forward_in_place_with_scratch(&mut buf, &mut scratch)
+                .unwrap();
+            for (k, bin) in buf.iter().enumerate() {
+                assert!((bin.re - 1.0_f32).abs() < 1e-5, "n={n} k={k} re={}", bin.re);
+                assert!(bin.im.abs() < 1e-5, "n={n} k={k} im={}", bin.im);
+            }
+            plan.inverse_in_place_with_scratch(&mut buf, &mut scratch)
+                .unwrap();
+            for (k, sample) in buf.iter().enumerate() {
+                let expected = if k == 0 { 1.0_f32 } else { 0.0_f32 };
+                assert!(
+                    (sample.re - expected).abs() < 1e-5,
+                    "n={n} k={k} re={}",
+                    sample.re
+                );
+                assert!(sample.im.abs() < 1e-5, "n={n} k={k} im={}", sample.im);
+            }
+        }
+
+        // Verify `is_empty()` tracks `len == 0` rather than returning a hardcoded `false`.
+        let mut zeroed = FftPlanF32::new(1).unwrap();
+        zeroed.len = 0;
+        assert_eq!(zeroed.len(), 0);
+        assert!(zeroed.is_empty());
+    }
 }

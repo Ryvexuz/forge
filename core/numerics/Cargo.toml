@@ -6,10 +6,10 @@ rust-version.workspace = true
 
 [features]
 default = []
-nedo = []
+nedo = ["dep:foundation"]
 
 [dependencies]
-foundation = { path = "../foundation" }
+foundation = { path = "../foundation", optional = true }
 faer = { workspace = true }
 rustfft = { workspace = true }
 
