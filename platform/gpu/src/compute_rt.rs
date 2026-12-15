@@ -177,8 +177,12 @@ fn common_bgl_entries(binding1: wgpu::BindGroupLayoutEntry) -> [wgpu::BindGroupL
 
 impl HardwarePipeline {
     fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
-        eprintln!("rt-hw-pipeline: creating hardware ray-query shader and pipeline");
+        let report = std::env::var_os("FORGE_REPORT_ADAPTER").is_some();
+        if report {
+            eprintln!("rt-hw-pipeline: creating hardware ray-query shader and pipeline");
+        }
         let started = Instant::now();
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hw_ray_query.wgsl"),
@@ -215,12 +219,20 @@ impl HardwarePipeline {
             cache: None,
         });
         let compile_ms = compile_started.elapsed().as_secs_f64() * 1e3;
-        let error = pollster::block_on(device.pop_error_scope());
-        eprintln!(
-            "rt-hw-pipeline: create_compute_pipeline={compile_ms:.3} ms total={:.3} ms",
-            started.elapsed().as_secs_f64() * 1e3
-        );
-        if let Some(err) = error {
+        let validation = pollster::block_on(device.pop_error_scope());
+        let out_of_memory = pollster::block_on(device.pop_error_scope());
+        if report {
+            eprintln!(
+                "rt-hw-pipeline: create_compute_pipeline={compile_ms:.3} ms total={:.3} ms",
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if let Some(err) = out_of_memory {
+            return Err(GpuError::InvalidInput(format!(
+                "rt-hw-pipeline out of memory: {err}"
+            )));
+        }
+        if let Some(err) = validation {
             return Err(GpuError::InvalidInput(format!(
                 "rt-hw-pipeline validation failed: {err}"
             )));
