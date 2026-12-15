@@ -709,6 +709,7 @@ struct ClapDiscoveryState {
     visited_dirs: HashSet<PathBuf>,
     seen_real_paths: HashSet<PathBuf>,
     found: Vec<PathBuf>,
+    all_entries: Vec<PathBuf>,
     scanned_dirs: usize,
 }
 
@@ -734,6 +735,7 @@ fn collect_clap_plugins_recursive(dir: &Path, depth: usize, state: &mut ClapDisc
     for entry in entries {
         if has_clap_extension(&entry) && entry.is_file() {
             let as_found = absolutize_as_found(&entry);
+            state.all_entries.push(as_found.clone());
             let real_path = std::fs::canonicalize(&entry).unwrap_or_else(|_| as_found.clone());
             if state.seen_real_paths.insert(real_path) {
                 state.found.push(as_found);
@@ -744,11 +746,16 @@ fn collect_clap_plugins_recursive(dir: &Path, depth: usize, state: &mut ClapDisc
     }
 }
 
-fn discover_clap_plugins_with_stats(search_dirs: &[PathBuf]) -> (Vec<PathBuf>, usize) {
+fn walk_clap_plugins(search_dirs: &[PathBuf]) -> ClapDiscoveryState {
     let mut state = ClapDiscoveryState::default();
     for dir in search_dirs {
         collect_clap_plugins_recursive(dir, 0, &mut state);
     }
+    state
+}
+
+fn discover_clap_plugins_with_stats(search_dirs: &[PathBuf]) -> (Vec<PathBuf>, usize) {
+    let state = walk_clap_plugins(search_dirs);
     (state.found, state.scanned_dirs)
 }
 
@@ -865,9 +872,9 @@ fn resolve_plugin_by_name_in(
         }
     }
 
-    for discovered in discover_clap_plugins_in(search_dirs) {
-        if clap_file_matches_name(&discovered, name) {
-            return Ok(discovered);
+    for candidate in walk_clap_plugins(search_dirs).all_entries {
+        if clap_file_matches_name(&candidate, name) {
+            return Ok(candidate);
         }
     }
 
@@ -2779,5 +2786,76 @@ mod tests {
         // Separate realpath deduplication drops later aliases/real copies pointing to the same target.
         let discovered = discover_clap_plugins_in(&[clap_dir_a, clap_dir_b, opt_dir]);
         assert_eq!(discovered, vec![expected_link]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_symlinked_clap_aliases_both_directions_without_duplicates() {
+        let root = TempDir::new("audio_dsp_clap_symlink_both_directions");
+        let opt_dir = root.path.join("opt").join("foo");
+        let clap_dir_a = root.path.join("clap_a");
+        let clap_dir_b = root.path.join("clap_b");
+        std::fs::create_dir_all(&opt_dir).unwrap();
+        std::fs::create_dir_all(&clap_dir_a).unwrap();
+        std::fs::create_dir_all(&clap_dir_b).unwrap();
+
+        let real_target = opt_dir.join("foo-1.2.clap");
+        std::fs::write(&real_target, b"dummy").unwrap();
+
+        let alias_link = clap_dir_a.join("foo.clap");
+        std::os::unix::fs::symlink(&real_target, &alias_link).unwrap();
+
+        let dup_link = clap_dir_b.join("foo-dup.clap");
+        std::os::unix::fs::symlink(&real_target, &dup_link).unwrap();
+
+        let expected_link = std::path::absolute(&alias_link).unwrap();
+        let expected_dup = std::path::absolute(&dup_link).unwrap();
+        let expected_target = std::path::absolute(&real_target).unwrap();
+
+        // Direction 1: symlink appears before duplicate symlink and real target.
+        let link_first = vec![clap_dir_a.clone(), clap_dir_b.clone(), opt_dir.clone()];
+        assert_eq!(
+            discover_clap_plugins_in(&link_first),
+            vec![expected_link.clone()],
+            "discovery must still deduplicate aliases pointing to the same target"
+        );
+        assert_eq!(
+            resolve_plugin_by_name_in("foo", None, &link_first)
+                .expect("link name must resolve when link is first"),
+            expected_link
+        );
+        assert_eq!(
+            resolve_plugin_by_name_in("foo-dup", None, &link_first)
+                .expect("secondary alias must resolve even when deduplicated from discovery"),
+            expected_dup
+        );
+        assert_eq!(
+            resolve_plugin_by_name_in("foo-1.2", None, &link_first)
+                .expect("target name must resolve even when an earlier symlink points to it"),
+            expected_target
+        );
+
+        // Direction 2: real target appears before symlinks.
+        let target_first = vec![opt_dir, clap_dir_a, clap_dir_b];
+        assert_eq!(
+            discover_clap_plugins_in(&target_first),
+            vec![expected_target.clone()],
+            "discovery must still deduplicate when real target is found first"
+        );
+        assert_eq!(
+            resolve_plugin_by_name_in("foo-1.2", None, &target_first)
+                .expect("target name must resolve when target is first"),
+            expected_target
+        );
+        assert_eq!(
+            resolve_plugin_by_name_in("foo", None, &target_first)
+                .expect("link name must resolve even when its real target appears earlier"),
+            expected_link
+        );
+        assert_eq!(
+            resolve_plugin_by_name_in("foo-dup", None, &target_first)
+                .expect("secondary alias must resolve when its real target appears earlier"),
+            expected_dup
+        );
     }
 }

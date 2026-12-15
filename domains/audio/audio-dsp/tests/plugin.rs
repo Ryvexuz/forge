@@ -1570,7 +1570,8 @@ fn out_of_process_load_plugin_probe_and_clap_path_discovery() {
         "unexpected stdout: {clap_path_stdout}"
     );
 
-    // 3b. Out-of-process probe resolving a differently named `.clap` symlink via `CLAP_PATH`.
+    // 3b. Out-of-process probe resolving both a differently named `.clap` symlink and its
+    //     target via `CLAP_PATH` without duplicating discovery entries.
     #[cfg(unix)]
     {
         let symlink_clap_root = temp.path().join("clap_links");
@@ -1579,8 +1580,17 @@ fn out_of_process_load_plugin_probe_and_clap_path_discovery() {
         std::os::unix::fs::symlink(&clap_file, &aliased_link)
             .expect("symlink differently named .clap fixture");
 
+        let combined_search_dirs = vec![symlink_clap_root.clone(), clap_root.clone()];
+        assert_eq!(
+            discover_clap_plugins_in(&combined_search_dirs),
+            vec![std::path::absolute(&aliased_link).unwrap()],
+            "combined discovery must deduplicate symlink and target to one entry"
+        );
+        let combined_clap_path = std::env::join_paths(&combined_search_dirs)
+            .expect("join symlink and target CLAP_PATH entries");
+
         let symlink_out = Command::new(&load_plugin_bin)
-            .env("CLAP_PATH", &symlink_clap_root)
+            .env("CLAP_PATH", &combined_clap_path)
             .env("CARGO_TARGET_DIR", &empty_target)
             .args(["--plugin-name", "aliased_probe"])
             .output()
@@ -1599,6 +1609,44 @@ fn out_of_process_load_plugin_probe_and_clap_path_discovery() {
         let alias_log_path = PathBuf::from(format!("{}.lifecycle", aliased_link.display()));
         let alias_log = fs::read_to_string(&alias_log_path).expect("read aliased lifecycle log");
         assert_eq!(alias_log.lines().collect::<Vec<_>>(), vec!["init", "deinit"]);
+
+        let target_log_path = PathBuf::from(format!("{}.lifecycle", clap_file.display()));
+        let target_log_before = fs::read_to_string(&target_log_path)
+            .expect("read target lifecycle log before combined probe");
+        let target_lines_before = target_log_before.lines().count();
+
+        let target_via_combined_out = Command::new(&load_plugin_bin)
+            .env("CLAP_PATH", &combined_clap_path)
+            .env("CARGO_TARGET_DIR", &empty_target)
+            .args(["--plugin-name", "probe_gain"])
+            .output()
+            .expect("execute load_plugin for target .clap via combined CLAP_PATH");
+        let target_via_combined_stdout = String::from_utf8_lossy(&target_via_combined_out.stdout);
+        assert!(
+            target_via_combined_out.status.success(),
+            "load_plugin --plugin-name probe_gain with earlier symlink in CLAP_PATH failed ({}):\nstdout: {target_via_combined_stdout}\nstderr: {}",
+            target_via_combined_out.status,
+            String::from_utf8_lossy(&target_via_combined_out.stderr)
+        );
+        assert!(
+            target_via_combined_stdout
+                .contains("load_plugin: ok plugin=broadsword.test.lifecycle-probe"),
+            "unexpected combined target stdout: {target_via_combined_stdout}"
+        );
+        let target_log_after = fs::read_to_string(&target_log_path)
+            .expect("read target lifecycle log after combined probe");
+        let target_lines_after: Vec<_> = target_log_after.lines().collect();
+        assert_eq!(
+            &target_lines_after[target_lines_before..],
+            &["init", "deinit"],
+            "resolving target name must pass target path to clap_entry.init"
+        );
+        let alias_log_after =
+            fs::read_to_string(&alias_log_path).expect("re-read aliased lifecycle log");
+        assert_eq!(
+            alias_log_after.lines().collect::<Vec<_>>(),
+            vec!["init", "deinit"]
+        );
     }
 
     // 4. Negative control: missing plugin fails loudly with non-zero exit code.
