@@ -2207,7 +2207,7 @@ fn run_smoke_on_game(mut game: PlayableGame, frames: usize) -> Result<GameSmokeR
         drones_moved,
         asset_count: game.asset_count,
         core_copies: game.core_copies,
-        window_backend: "win32",
+        window_backend: win.backend_name(),
     })
 }
 

@@ -217,11 +217,17 @@ fn section17_decoupled_background_jobs_survive_window_minimize_and_close() {
     let mut app = DesktopStudioApp::new();
     app.paused = true;
 
+    let (open_placement, minimized_placement) = if cfg!(target_os = "linux") {
+        (Placement::Headless, Placement::Headless)
+    } else {
+        (Placement::OffScreen, Placement::Minimised)
+    };
+
     let mut window = Win32Window::open(
         "Broadsword Wave 3 BG Job Test",
         VIEWPORT_WIDTH,
         VIEWPORT_HEIGHT,
-        Placement::OffScreen,
+        open_placement,
     )
     .expect("open offscreen window");
     let _ = app.step_and_render().unwrap();
@@ -240,7 +246,7 @@ fn section17_decoupled_background_jobs_survive_window_minimize_and_close() {
         "Broadsword Wave 3 Minimized",
         VIEWPORT_WIDTH,
         VIEWPORT_HEIGHT,
-        Placement::Minimised,
+        minimized_placement,
     )
     .expect("open minimized window");
     minimized.present(app.framebuffer()).unwrap();

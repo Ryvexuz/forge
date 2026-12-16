@@ -329,6 +329,6 @@ pub fn run_manifest_smoke_session(
         total_crystals: game.crystals.len(),
         distinct_hashes: hashes.len(),
         adaptive_tris: game.last_cut.active_tris,
-        window_backend: "win32",
+        window_backend: win.backend_name(),
     })
 }

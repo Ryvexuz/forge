@@ -8,17 +8,25 @@ pub enum Placement {
     /// Visible interactive window (default when launched directly).
     Normal,
     /// Off-screen without activation (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) for headless/CI smoke tests.
+    /// On Linux, maps to [`Self::Headless`] per `review/linux-window-plan/PLAN.md` D3(a).
     OffScreen,
     /// Minimized without activation.
     Minimised,
+    /// Headless host without opening a native OS window.
+    Headless,
 }
 
-impl From<Placement> for DesktopPlacement {
-    fn from(p: Placement) -> Self {
-        match p {
-            Placement::Normal => Self::Normal,
-            Placement::OffScreen => Self::OffScreen,
-            Placement::Minimised => Self::Minimised,
+fn to_desktop_placement(placement: Placement) -> Option<DesktopPlacement> {
+    match placement {
+        Placement::Normal => Some(DesktopPlacement::Normal),
+        Placement::Minimised => Some(DesktopPlacement::Minimised),
+        Placement::Headless => None,
+        Placement::OffScreen => {
+            if cfg!(target_os = "linux") {
+                None
+            } else {
+                Some(DesktopPlacement::OffScreen)
+            }
         }
     }
 }
@@ -94,7 +102,9 @@ fn set_key(keys: &mut HeldKeys, vk: usize, down: bool, is_repeat: bool) {
 }
 
 pub struct Win32GameWindow {
-    inner: DesktopWindow,
+    inner: Option<DesktopWindow>,
+    width: usize,
+    height: usize,
     keys: HeldKeys,
     closed: bool,
 }
@@ -106,35 +116,57 @@ impl Win32GameWindow {
         height: usize,
         placement: Placement,
     ) -> Result<Self, String> {
-        let inner = DesktopWindow::open(
-            title,
-            width,
-            height,
-            placement.into(),
-            DesktopWindowOptions {
-                class_name: "BroadswordGameWindow",
-                use_arrow_cursor: true,
-                offscreen_tool_ex_style: true,
-                global_message_pump: false,
-            },
-        )?;
+        if width == 0 || height == 0 {
+            return Err(format!("window size {width}x{height} is invalid"));
+        }
+        let inner = match to_desktop_placement(placement) {
+            Some(desktop_placement) => Some(DesktopWindow::open(
+                title,
+                width,
+                height,
+                desktop_placement,
+                DesktopWindowOptions {
+                    class_name: "BroadswordGameWindow",
+                    use_arrow_cursor: true,
+                    offscreen_tool_ex_style: true,
+                    global_message_pump: false,
+                },
+            )?),
+            None => None,
+        };
         Ok(Self {
             inner,
+            width,
+            height,
             keys: HeldKeys::default(),
             closed: false,
         })
     }
 
+    pub fn backend_name(&self) -> &'static str {
+        self.inner
+            .as_ref()
+            .map_or("headless", DesktopWindow::backend_name)
+    }
+
     pub fn hwnd(&self) -> isize {
-        self.inner.hwnd()
+        self.inner.as_ref().map_or(0, DesktopWindow::hwnd)
     }
 
     pub fn is_open(&self) -> bool {
-        !(self.closed || self.inner.close_requested())
+        !(self.closed
+            || self
+                .inner
+                .as_ref()
+                .is_some_and(DesktopWindow::close_requested))
     }
 
     pub fn pump(&mut self) -> InputState {
-        for ev in self.inner.pump_events() {
+        let events = match self.inner.as_mut() {
+            Some(inner) => inner.pump_events(),
+            None => Vec::new(),
+        };
+        for ev in events {
             match ev {
                 DesktopEvent::Close => self.closed = true,
                 DesktopEvent::KillFocus => self.keys = HeldKeys::default(),
@@ -200,6 +232,26 @@ impl Win32GameWindow {
     }
 
     pub fn present_bgra(&mut self, buf: &[u8], width: usize, height: usize) -> Result<(), String> {
-        self.inner.present_bgra(buf, width, height)
+        if let Some(ref inner) = self.inner {
+            inner.present_bgra(buf, width, height)
+        } else {
+            if width != self.width || height != self.height {
+                return Err(format!(
+                    "framebuffer is {width}x{height} but window is {}x{}",
+                    self.width, self.height
+                ));
+            }
+            let expected = width
+                .checked_mul(height)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "framebuffer size overflow".to_string())?;
+            if buf.len() != expected {
+                return Err(format!(
+                    "BGRA buffer length {} does not match expected {expected}",
+                    buf.len()
+                ));
+            }
+            Ok(())
+        }
     }
 }

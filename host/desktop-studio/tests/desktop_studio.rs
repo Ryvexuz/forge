@@ -3,9 +3,69 @@ use desktop_studio::win32_host::HostEvent;
 use desktop_studio::{AdaptiveVizMode, DesktopStudioApp, run_smoke_session};
 use desktop_studio::studio_shell::{StudioMode, all_studio_presets};
 
+fn ensure_broadsword_game_exe() {
+    static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let res = BUILT.get_or_init(|| {
+        if desktop_studio::resolve_broadsword_game_exe(None).is_ok() {
+            return Ok(());
+        }
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+        let cur_exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let is_release = cur_exe
+            .components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case("release"));
+        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let profile_name = if is_release { "release" } else { "debug" };
+                cur_exe
+                    .ancestors()
+                    .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(profile_name)))
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+            });
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or(&manifest_dir);
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.current_dir(workspace_root).args([
+            "build",
+            "--locked",
+            "--offline",
+            "-p",
+            "game-runtime",
+            "--bin",
+            "broadsword-game",
+            "-j",
+            "1",
+        ]);
+        if is_release {
+            cmd.arg("--release");
+        }
+        if let Some(td) = target_dir {
+            cmd.env("CARGO_TARGET_DIR", td);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to build broadsword-game: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "cargo build -p game-runtime --bin broadsword-game failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        desktop_studio::resolve_broadsword_game_exe(None).map(|_| ())
+    });
+    if let Err(err) = res {
+        panic!("broadsword-game binary unavailable: {err}");
+    }
+}
+
 #[test]
 fn smoke_session_covers_all_9_studios_zero_copy_win32() {
-    let report = run_smoke_session(18, false).expect("offscreen Win32 smoke session succeeds");
+    let report = run_smoke_session(18, false).expect("smoke session succeeds");
     assert_eq!(report.frames, 18);
     assert_eq!(report.studios_visited, 9);
     assert!(
@@ -24,6 +84,8 @@ fn smoke_session_covers_all_9_studios_zero_copy_win32() {
         "expected live sculpt_refits > 0 in smoke session"
     );
     assert!(report.gpu_active, "expected GPU VisBuffer active");
+    #[cfg(target_os = "linux")]
+    assert_eq!(report.presenter_mode, "headless-cpu");
     assert!(!report.last_uri.is_empty());
 }
 
@@ -1691,6 +1753,7 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
     assert!((legacy_sess.nodegraph_solid - 0.72).abs() < 1e-6);
 
     // 4. Portable game package export, checksum verification, negative controls, & isolated smoke boot
+    ensure_broadsword_game_exe();
     let pkg_dir = resolve_scratch_file("wave_i_game_pkg");
     let _ = std::fs::remove_dir_all(&pkg_dir);
     let pkg_summary = export_portable_game_package(&pkg_dir, None).unwrap();
@@ -1747,6 +1810,7 @@ fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer()
     app.paused = true;
 
     // 1. End-to-end .bs script parity (set_audio_fx, set_biome, set_nodegraph, save_session, package_game, query)
+    ensure_broadsword_game_exe();
     let sess_path = resolve_scratch_file("wave_j_script.bssession");
     let pkg_dir = resolve_scratch_file("wave_j_script_pkg");
     let script_path = resolve_scratch_file("wave_j_recipe.bs");
@@ -1948,6 +2012,7 @@ fn text_and_vector2d_ui_compositor_renders_deterministic_chrome_and_telemetry() 
     assert!(direct_fb.pixels().iter().any(|&p| p == 0xFFF8FAFC || p != 0));
 }
 
+#[cfg(windows)]
 #[test]
 fn win32_window_records_explicit_presenter_mode_and_supports_gdi_fallback() {
     use desktop_studio::viewport::{VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
@@ -1984,6 +2049,73 @@ fn win32_window_records_explicit_presenter_mode_and_supports_gdi_fallback() {
     minimized
         .present(app.framebuffer())
         .expect("minimised present is clean no-op");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_offscreen() {
+    use desktop_studio::viewport::{StudioFramebuffer, VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
+    use desktop_studio::win32_host::{Placement, PresenterMode, Win32Window};
+    use window_input::desktop::{DesktopPlacement, DesktopWindow, DesktopWindowOptions};
+
+    // PLAN.md D3(a): DesktopWindow::open(OffScreen) returns Err on Linux.
+    let desktop_err = match DesktopWindow::open(
+        "Broadsword Studio Test OffScreen",
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+        DesktopPlacement::OffScreen,
+        DesktopWindowOptions::default(),
+    ) {
+        Ok(_) => panic!("DesktopWindow::open(OffScreen) must return Err on Linux"),
+        Err(err) => err,
+    };
+    assert!(
+        desktop_err.contains("OffScreen is unsupported on Linux; use a headless host"),
+        "unexpected Linux DesktopWindow OffScreen error: {desktop_err}"
+    );
+
+    // Explicit Headless placement records headless presenter mode and presents cleanly.
+    let mut headless = Win32Window::open(
+        "Broadsword Studio Test Headless",
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+        Placement::Headless,
+    )
+    .expect("headless Win32Window opens on Linux");
+    assert_eq!(headless.presenter_mode(), PresenterMode::HeadlessCpu);
+    assert_eq!(headless.presenter_mode().as_str(), "headless-cpu");
+    assert_eq!(headless.presenter_adapter_name(), None);
+    assert_eq!(headless.hwnd(), 0);
+    assert!(headless.is_open());
+    assert!(headless.pump().is_empty());
+
+    let mut app = DesktopStudioApp::new();
+    let _ = app.step_and_render().expect("render succeeds");
+    headless
+        .present(app.framebuffer())
+        .expect("headless present succeeds");
+    assert_eq!(headless.presenter_mode(), PresenterMode::HeadlessCpu);
+
+    // Negative controls: mismatched framebuffer size and zero window size fail closed.
+    let wrong_fb = StudioFramebuffer::new(320, 120);
+    assert!(headless.present(&wrong_fb).is_err());
+    assert!(
+        Win32Window::open("Invalid Size", 0, VIEWPORT_HEIGHT, Placement::Headless).is_err()
+    );
+
+    // PLAN.md D3(a): Studio's Placement::OffScreen maps to Headless on Linux.
+    let mut offscreen = Win32Window::open(
+        "Broadsword Studio Test OffScreen",
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT,
+        Placement::OffScreen,
+    )
+    .expect("OffScreen maps to Headless in Win32Window on Linux");
+    assert_eq!(offscreen.presenter_mode(), PresenterMode::HeadlessCpu);
+    assert_eq!(offscreen.presenter_mode().as_str(), "headless-cpu");
+    offscreen
+        .present(app.framebuffer())
+        .expect("mapped headless present succeeds");
 }
 
 #[test]
@@ -2109,12 +2241,15 @@ fn desktop_studio_smoke_reports_metrics_and_rss() {
 fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     use desktop_studio::modes_ui::resolve_scratch_file;
     use desktop_studio::{
-        DesktopStudioApp, JsonValue, StudioSessionData, parse_json,
-        run_smoke_session_with_options, verify_portable_game_package,
+        DesktopStudioApp, GAME_EXE_PACKAGE_NAME, JsonValue, LAUNCHER_SCRIPT_NAME, STUDIO_EXE_NAME,
+        StudioSessionData, parse_json, run_smoke_session_with_options,
+        verify_portable_game_package,
     };
     use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
     use live_link::{export_glb_bytes, import_glb_mesh_bytes};
     use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
+
+    ensure_broadsword_game_exe();
 
     // 1. Author a non-demo scene in an active DesktopStudioApp (3 custom entities, 1 sculpt stamp,
     //    Volcanic biome, LowPass audio FX, custom paint dab, non-default nodegraph params).
@@ -2292,12 +2427,40 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     assert_eq!(exe_obj.get("present").and_then(JsonValue::as_bool), Some(true));
     assert_eq!(
         exe_obj.get("package_path").and_then(JsonValue::as_str),
-        Some("broadsword-game.exe")
+        Some(GAME_EXE_PACKAGE_NAME)
     );
     let exe_sha = exe_obj.get("sha256").and_then(JsonValue::as_str).unwrap();
     assert_eq!(exe_sha.len(), 64);
-    assert!(cli_pkg_dir.join("broadsword-game.exe").is_file());
-    assert!(!cli_pkg_dir.join("broadsword-studio.exe").exists());
+    let packaged_exe = cli_pkg_dir.join(GAME_EXE_PACKAGE_NAME);
+    assert!(packaged_exe.is_file());
+    assert!(!cli_pkg_dir.join(STUDIO_EXE_NAME).exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe_mode = std::fs::metadata(&packaged_exe).unwrap().permissions().mode();
+        assert_ne!(
+            exe_mode & 0o111,
+            0,
+            "packaged {} must keep execute permission (mode={exe_mode:#o})",
+            GAME_EXE_PACKAGE_NAME
+        );
+        let launcher_mode = std::fs::metadata(cli_pkg_dir.join(LAUNCHER_SCRIPT_NAME))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(
+            launcher_mode & 0o111,
+            0,
+            "packaged {} must have execute permission (mode={launcher_mode:#o})",
+            LAUNCHER_SCRIPT_NAME
+        );
+
+        // Negative control: stripping execute bit must fail package verification closed.
+        std::fs::set_permissions(&packaged_exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(verify_portable_game_package(&cli_pkg_dir).is_err());
+        std::fs::set_permissions(&packaged_exe, std::fs::Permissions::from_mode(exe_mode)).unwrap();
+        assert!(verify_portable_game_package(&cli_pkg_dir).is_ok());
+    }
 
     let pkg_glb_bytes = std::fs::read(cli_pkg_dir.join("assets").join("hero_character.glb")).unwrap();
     assert_eq!(pkg_glb_bytes, custom_glb_bytes);
@@ -2311,15 +2474,15 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     assert_eq!(pkg_lvl.entities.len(), 2);
     assert_eq!(pkg_lvl.entities[1].name, "cli_drone");
 
-    // 3. Genuine standalone execution in an isolated temp dir where broadsword-studio.exe does NOT exist.
+    // 3. Genuine standalone execution in an isolated temp dir where broadsword-studio does NOT exist.
     let isolated_dir = std::env::temp_dir().join(format!("bs-isolated-game-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&isolated_dir);
     std::fs::create_dir_all(isolated_dir.join("assets")).unwrap();
     for rel in [
-        "broadsword-game.exe",
+        GAME_EXE_PACKAGE_NAME,
         "export_manifest.json",
         "PACKAGE_MANIFEST.txt",
-        "launch_playtest.bat",
+        LAUNCHER_SCRIPT_NAME,
         "assets/level.bslevel",
         "assets/hero_character.glb",
         "assets/hero_albedo.png",
@@ -2328,9 +2491,21 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     ] {
         std::fs::copy(cli_pkg_dir.join(rel), isolated_dir.join(rel)).unwrap();
     }
-    assert!(!isolated_dir.join("broadsword-studio.exe").exists());
+    assert!(!isolated_dir.join(STUDIO_EXE_NAME).exists());
+    let isolated_exe = isolated_dir.join(GAME_EXE_PACKAGE_NAME);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&isolated_exe).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "isolated {} must retain execute permission",
+            GAME_EXE_PACKAGE_NAME
+        );
+    }
 
-    let mut cmd = std::process::Command::new(isolated_dir.join("broadsword-game.exe"));
+    let mut cmd = std::process::Command::new(&isolated_exe);
     cmd.current_dir(&isolated_dir)
         .arg("--manifest")
         .arg(isolated_dir.join("export_manifest.json"))
@@ -2341,12 +2516,14 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
             cmd.env_remove(&k);
         }
     }
-    let game_out = cmd.output().expect("launch standalone broadsword-game.exe");
+    let game_out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("launch standalone {GAME_EXE_PACKAGE_NAME}: {e}"));
     let game_stdout = String::from_utf8_lossy(&game_out.stdout);
     let game_stderr = String::from_utf8_lossy(&game_out.stderr);
     assert!(
         game_out.status.success(),
-        "standalone broadsword-game.exe failed: stdout={game_stdout} stderr={game_stderr}"
+        "standalone {GAME_EXE_PACKAGE_NAME} failed: stdout={game_stdout} stderr={game_stderr}"
     );
     assert!(game_stdout.contains("manifest_verified=true"), "stdout={game_stdout}");
     assert!(game_stdout.contains("level=cliffside_custom_level"), "stdout={game_stdout}");
@@ -2359,22 +2536,22 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     );
     assert!(!game_stdout.contains("dist_moved=0.00"), "expected nonzero motion: {game_stdout}");
 
-    // Negative control: tamper 1 byte of hero_character.glb -> broadsword-game.exe MUST fail closed!
+    // Negative control: tamper 1 byte of hero_character.glb -> standalone game MUST fail closed!
     let iso_glb_path = isolated_dir.join("assets").join("hero_character.glb");
     let mut tampered_glb = std::fs::read(&iso_glb_path).unwrap();
     tampered_glb[0] ^= 0xFF;
     std::fs::write(&iso_glb_path, &tampered_glb).unwrap();
-    let tampered_out = std::process::Command::new(isolated_dir.join("broadsword-game.exe"))
+    let tampered_out = std::process::Command::new(&isolated_exe)
         .current_dir(&isolated_dir)
         .arg("--manifest")
         .arg(isolated_dir.join("export_manifest.json"))
         .arg("--smoke-frames")
         .arg("8")
         .output()
-        .expect("launch tampered broadsword-game.exe");
+        .unwrap_or_else(|e| panic!("launch tampered {GAME_EXE_PACKAGE_NAME}: {e}"));
     assert!(
         !tampered_out.status.success(),
-        "tampered asset must cause broadsword-game.exe to fail closed"
+        "tampered asset must cause {GAME_EXE_PACKAGE_NAME} to fail closed"
     );
     let _ = std::fs::remove_dir_all(&isolated_dir);
 
