@@ -3,11 +3,11 @@
 use super::{HERO, HabitPie, HabitProject};
 use asset_db::{AssetId, AssetKind, AssetRevision, sha256_hex};
 use game_runtime::{
-    GameAudioKind,
+    GameAudioKind, GameAudioOut,
     play::{GAME_HEIGHT, GAME_WIDTH},
     win32_game::{InputState, Placement, Win32GameWindow},
 };
-use live_link::{LiveDocument, audio_out::WinmmAudioOut};
+use live_link::LiveDocument;
 use std::{
     collections::BTreeMap,
     fs,
@@ -66,7 +66,16 @@ fn fingerprint(files: &Files) -> Vec<u8> {
 fn publish(path: &Path, files: &Files) -> Result<(), String> {
     fs::create_dir(path).map_err(|e| format!("choose a new directory: {e}"))?;
     let put = |name: &str, bytes: &[u8]| {
-        fs::File::create_new(path.join(name))
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        if name == PLAYER {
+            use std::os::unix::fs::OpenOptionsExt;
+            // The copied runtime needs execute permission, subject to umask.
+            options.mode(0o777);
+        }
+        options
+            .open(path.join(name))
             .and_then(|mut f| f.write_all(bytes))
             .map_err(|e| format!("{name}: {e}"))
     };
@@ -355,7 +364,7 @@ impl Session {
             GAME_HEIGHT,
             Placement::Normal,
         )?;
-        let mut output = match WinmmAudioOut::try_open(44_100, 2) {
+        let mut output = match GameAudioOut::try_open(44_100, 2) {
             Ok(stream) => Some(stream),
             Err(e) => {
                 eprintln!("Continuing without an audio device: {e}");

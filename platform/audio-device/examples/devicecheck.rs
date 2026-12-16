@@ -15,8 +15,10 @@ fn run_synthetic() -> Result<(), String> {
     let cfg = load_from_path(&dir.join("broadsword.toml")).map_err(|e| e.to_string())?;
     let block = cfg.buffer_frames as usize;
     let delay = (block + 13).min(cfg.ring_capacity_frames - block);
-    let drift = i32::try_from(cfg.drift_ppm_max).ok()
-        .and_then(|v| v.checked_add(1)).ok_or("drift profile exceeds exercise range")?;
+    let drift = i32::try_from(cfg.drift_ppm_max)
+        .ok()
+        .and_then(|v| v.checked_add(1))
+        .ok_or("drift profile exceeds exercise range")?;
     for (fault, skew, expected) in [
         (Fault::None, 0, None),
         (Fault::None, -drift, Some(ContinuityFault::OutOfBandDrift)),
@@ -26,15 +28,38 @@ fn run_synthetic() -> Result<(), String> {
     ] {
         let report = synthetic::run(&cfg, delay, skew, fault).map_err(|e| format!("{e:?}"))?;
         let sample = &report.sample;
-        let offsets: Vec<_> = report.probes.iter().map(|p| (p.slot, p.delay_samples)).collect();
-        println!("synthetic physical_io=false configured={} selected={:?}", cfg.backend, report.backend);
-        println!("injection={fault:?} skew={skew} measured_ppm={} frames={}/{} underflows={} overflows={} lost={} events={} faults={:?}",
-            sample.drift_ppm, sample.observed_frames, sample.expected_frames,
-            sample.ring_underflows, sample.ring_overflows, sample.device_lost,
-            report.continuity.affected_events, report.continuity.faults);
-        println!("probe_slot_offset_frames={offsets:?} latency={:?}", report.latency);
+        let offsets: Vec<_> = report
+            .probes
+            .iter()
+            .map(|p| (p.slot, p.delay_samples))
+            .collect();
+        println!(
+            "synthetic physical_io=false configured={} selected={:?}",
+            cfg.backend, report.backend
+        );
+        println!(
+            "injection={fault:?} skew={skew} measured_ppm={} frames={}/{} underflows={} overflows={} lost={} events={} faults={:?}",
+            sample.drift_ppm,
+            sample.observed_frames,
+            sample.expected_frames,
+            sample.ring_underflows,
+            sample.ring_overflows,
+            sample.device_lost,
+            report.continuity.affected_events,
+            report.continuity.faults
+        );
+        println!(
+            "probe_slot_offset_frames={offsets:?} latency={:?}",
+            report.latency
+        );
         let valid = match expected {
-            None => report.clean() && report.probes.iter().all(|p| p.delay_samples == delay as u64),
+            None => {
+                report.clean()
+                    && report
+                        .probes
+                        .iter()
+                        .all(|p| p.delay_samples == delay as u64)
+            }
             Some(want) => !report.clean() && report.continuity.faults.contains(&want),
         };
         if !valid {
@@ -49,8 +74,12 @@ fn run_negative_controls() -> Result<(), String> {
     let cfg = load_from_path(&manifest_dir.join("broadsword.toml")).map_err(|e| e.to_string())?;
 
     // 1. Validate independent latency fixture (clean passes under limit, exact/straddling fail).
-    let lat_csv = std::fs::read_to_string(manifest_dir.join(&cfg.fixture_dir).join("latency_reference_v1.csv"))
-        .map_err(|e| e.to_string())?;
+    let lat_csv = std::fs::read_to_string(
+        manifest_dir
+            .join(&cfg.fixture_dir)
+            .join("latency_reference_v1.csv"),
+    )
+    .map_err(|e| e.to_string())?;
     for line in lat_csv.lines().skip(1) {
         let cols: Vec<&str> = line.split(',').collect();
         let name = cols[0];
@@ -63,13 +92,19 @@ fn run_negative_controls() -> Result<(), String> {
         let got = is_strictly_under_limit_rational(delay, align, clk, sr, limit)
             .map_err(|e| e.to_string())?;
         if got != expected {
-            return Err(format!("FAIL fault_accepted: latency case {name} expected {expected} got {got}"));
+            return Err(format!(
+                "FAIL fault_accepted: latency case {name} expected {expected} got {got}"
+            ));
         }
     }
 
     // 2. Validate continuity fixture (clean passes, each fault rejected).
-    let cont_csv = std::fs::read_to_string(manifest_dir.join(&cfg.fixture_dir).join("continuity_v1.csv"))
-        .map_err(|e| e.to_string())?;
+    let cont_csv = std::fs::read_to_string(
+        manifest_dir
+            .join(&cfg.fixture_dir)
+            .join("continuity_v1.csv"),
+    )
+    .map_err(|e| e.to_string())?;
     for line in cont_csv.lines().skip(1) {
         let cols: Vec<&str> = line.split(',').collect();
         let name = cols[0];
@@ -109,10 +144,16 @@ fn run_negative_controls() -> Result<(), String> {
         });
         if want_fault == "none" {
             if !rep.is_clean() {
-                return Err(format!("FAIL clean case `{name}` rejected: {:?}", rep.faults));
+                return Err(format!(
+                    "FAIL clean case `{name}` rejected: {:?}",
+                    rep.faults
+                ));
             }
         } else if !rep.faults.iter().any(|f| f.tag() == want_fault) {
-            return Err(format!("FAIL fault_accepted `{name}`: expected {want_fault}, got {:?}", rep.faults));
+            return Err(format!(
+                "FAIL fault_accepted `{name}`: expected {want_fault}, got {:?}",
+                rep.faults
+            ));
         }
     }
 
@@ -153,7 +194,8 @@ fn run_negative_controls() -> Result<(), String> {
     };
     let clean_wire = base.to_wire();
     let parsed_clean = EvidenceRecord::parse_wire(&clean_wire).map_err(|e| e.to_string())?;
-    judge_soak_evidence(&parsed_clean, &cfg, "nc-1", "prof-nc", "rev1").map_err(|e| e.to_string())?;
+    judge_soak_evidence(&parsed_clean, &cfg, "nc-1", "prof-nc", "rev1")
+        .map_err(|e| e.to_string())?;
 
     let forged_truncated = format!(
         "{}\nPASS simulated footer",
@@ -202,8 +244,14 @@ fn main() -> ExitCode {
             let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("broadsword.toml");
             match load_from_path(&cfg_path) {
                 Ok(cfg) => {
-                    eprintln!("configured={} rate={} channels={} format={} buffer_frames={} physical_io=false",
-                        cfg.backend, cfg.sample_rate, cfg.channels, cfg.sample_format, cfg.buffer_frames);
+                    eprintln!(
+                        "configured={} rate={} channels={} format={} buffer_frames={} physical_io=false",
+                        cfg.backend,
+                        cfg.sample_rate,
+                        cfg.channels,
+                        cfg.sample_format,
+                        cfg.buffer_frames
+                    );
                     match verify_loopback_endpoints(&cfg) {
                         Err(err) => eprintln!("{live}: FAIL {err}"),
                         Ok(()) => eprintln!("{live}: FAIL no physical capture recorded"),
@@ -214,7 +262,9 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
         _ => {
-            eprintln!("usage: devicecheck --case <synthetic|negative-controls|latency|soak|inspect>");
+            eprintln!(
+                "usage: devicecheck --case <synthetic|negative-controls|latency|soak|inspect>"
+            );
             ExitCode::from(2)
         }
     }

@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::config::{AudioDeviceConfig, MAX_ALLOWED_DROPOUTS, MAX_ALLOWED_ROUND_TRIP_LIMIT_NS, MIN_REQUIRED_SOAK_SECONDS};
+use crate::config::{
+    AudioDeviceConfig, MAX_ALLOWED_DROPOUTS, MAX_ALLOWED_ROUND_TRIP_LIMIT_NS,
+    MIN_REQUIRED_SOAK_SECONDS,
+};
 
 pub const RECORD_HEADER: &str = "audio_device_record v1";
 pub const RECORD_FOOTER: &str = "END audio_device_record v1";
@@ -98,7 +101,9 @@ impl fmt::Display for VerdictError {
             Self::MissingField(k) => write!(f, "missing evidence field `{k}`"),
             Self::BadFieldValue(m) => write!(f, "invalid evidence value: {m}"),
             Self::StaleOrMismatchedRun(m) => write!(f, "stale or mismatched run: {m}"),
-            Self::UncalibratedOrIncomplete(m) => write!(f, "uncalibrated or incomplete evidence: {m}"),
+            Self::UncalibratedOrIncomplete(m) => {
+                write!(f, "uncalibrated or incomplete evidence: {m}")
+            }
             Self::FailedThreshold(m) => write!(f, "evidence failed acceptance gate: {m}"),
         }
     }
@@ -180,7 +185,11 @@ affected_events={}\n\
     }
 
     pub fn parse_wire(text: &str) -> Result<Self, VerdictError> {
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         if lines.len() < 3 || lines[0] != RECORD_HEADER || lines[lines.len() - 1] != RECORD_FOOTER {
             return Err(VerdictError::MalformedHeaderOrFooter);
         }
@@ -384,4 +393,45 @@ pub fn judge_soak_evidence(
         ));
     }
     Ok(())
+}
+
+/// Application-to-SDL observations only. No capture, driver xrun counter,
+/// DAC timestamp or probe delay is available. Never a soak EvidenceRecord.
+#[derive(Debug)]
+pub struct PlaybackEvidence {
+    pub driver: String,
+    pub device: String,
+    pub device_rate: u32,
+    pub device_buffer_frames: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames_submitted: u64,
+    pub frames_written: u64,
+    pub callbacks: u64,
+    /// Times relative to the first resume call.
+    pub first_callback_ns: u64,
+    pub last_callback_ns: u64,
+    pub ring_underflows: u64,
+    pub ring_overflows: u64,
+}
+
+impl PlaybackEvidence {
+    /// Checks only the producer and device callback. Cannot certify physical continuity.
+    #[must_use]
+    pub fn transport_continuity(&self) -> crate::continuity::ContinuityReport {
+        let mut faults = Vec::new();
+        let mut affected_events = 0;
+        crate::continuity::check_transport(
+            &mut faults,
+            &mut affected_events,
+            self.frames_submitted,
+            self.frames_written,
+            self.ring_underflows,
+            self.ring_overflows,
+        );
+        crate::continuity::ContinuityReport {
+            faults,
+            affected_events,
+        }
+    }
 }
