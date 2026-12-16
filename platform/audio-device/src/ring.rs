@@ -254,6 +254,17 @@ impl<T: Copy + Default> SpscProducer<T> {
         self.len() == 0
     }
 
+    /// Publish a whole block or nothing, so overflow cannot split a frame.
+    pub fn try_push_slice(&mut self, items: &[T]) -> bool {
+        // The sole consumer can only increase free space after this check.
+        if items.len() > self.capacity() - self.len() {
+            self.inner.overflows.fetch_add(1, Ordering::Relaxed);
+            self.latch_error();
+            return false;
+        }
+        self.push_slice(items) == items.len()
+    }
+
     /// Enqueues up to `items.len()` elements without blocking or allocating; returns pushed count.
     pub fn push_slice(&mut self, items: &[T]) -> usize {
         // SAFETY: Sole `SpscProducer` taking `&mut self` guarantees exclusive `tail` ownership.

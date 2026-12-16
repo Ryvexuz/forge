@@ -504,21 +504,38 @@ fn open_sdl3_library(dir: &Path, soname: &str) -> Result<DynLib, String> {
             path.display()
         ));
     }
-    DynLib::open_in_dir(&dir, soname)
+    DynLib::open_path(&file)
         .map_err(|e| format!("failed to load {} from FORGE_SDL3_DIR: {e}", path.display()))
 }
 
-fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
+/// Load the configured SDK without initializing video or any other subsystem.
+pub fn load_sdl3() -> Result<DynLib, String> {
+    load_library(SDL3_SONAME)
+}
+
+fn load_library(soname: &str) -> Result<DynLib, String> {
     let dir = std::env::var_os("FORGE_SDL3_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| {
             format!("set FORGE_SDL3_DIR to the absolute SDL3 SDK directory containing {soname}")
         })?;
     // SDL itself can redirect all entry points to a different shared library.
-    if std::env::var_os("SDL_DYNAMIC_API").is_some_and(|v| !v.is_empty()) {
-        return Err("unset SDL_DYNAMIC_API to use SDL3 from FORGE_SDL3_DIR".into());
+    for key in ["SDL3_DYNAMIC_API", "SDL_DYNAMIC_API"] {
+        if std::env::var_os(key).is_some_and(|v| !v.is_empty()) {
+            return Err(format!("unset {key} to use SDL3 from FORGE_SDL3_DIR"));
+        }
     }
     let lib = open_sdl3_library(&dir, soname)?;
+    // SAFETY: SDL_GetVersion takes no arguments and returns an int.
+    let get_version: unsafe extern "C" fn() -> c_int =
+        unsafe { lib.symbol(c"SDL_GetVersion") }.map_err(|e| e.to_string())?;
+    // SAFETY: The library is live and SDL_GetVersion needs no initialization.
+    validate_sdl_version(unsafe { get_version() })?;
+    Ok(lib)
+}
+
+fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
+    let lib = load_library(soname)?;
 
     macro_rules! resolve {
         ($sym:literal) => {
@@ -528,15 +545,10 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         };
     }
 
-    let get_version: unsafe extern "C" fn() -> c_int = resolve!(c"SDL_GetVersion");
-    // SAFETY: `SDL_GetVersion` has no preconditions and is thread-safe.
-    let raw_version = unsafe { get_version() };
-    let _ = validate_sdl_version(raw_version)?;
-
     Ok(Sdl3Api {
         init: resolve!(c"SDL_Init"),
         quit_sub_system: resolve!(c"SDL_QuitSubSystem"),
-        get_version,
+        get_version: resolve!(c"SDL_GetVersion"),
         get_error: resolve!(c"SDL_GetError"),
         set_hint: resolve!(c"SDL_SetHint"),
         create_window: resolve!(c"SDL_CreateWindow"),
@@ -613,7 +625,8 @@ pub struct SdlVideoRuntime {
 }
 
 static SDL_VIDEO_RUNTIME: OnceLock<SdlVideoRuntime> = OnceLock::new();
-static SDL_VIDEO_INIT_LOCK: Mutex<()> = Mutex::new(());
+/// SDL subsystem initialization and teardown share process-wide state.
+pub static SDL_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 impl SdlVideoRuntime {
     pub fn api(&self) -> Result<&Sdl3Api, String> {
@@ -654,7 +667,7 @@ pub(crate) fn acquire_video_runtime_with_hint(
         return Ok(rt);
     }
 
-    let _guard = SDL_VIDEO_INIT_LOCK
+    let _guard = SDL_INIT_LOCK
         .lock()
         .map_err(|_| "SDL3 video initialization lock poisoned".to_string())?;
 
@@ -674,7 +687,7 @@ pub(crate) fn acquire_video_runtime_with_hint(
         }
     }
 
-    // SAFETY: Protected by `SDL_VIDEO_INIT_LOCK`, runs once on the owning thread.
+    // SAFETY: Protected by `SDL_INIT_LOCK`, runs once on the owning thread.
     let ok = unsafe { (api.init)(SDL_INIT_VIDEO) };
     if !ok {
         return Err(format!(

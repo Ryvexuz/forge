@@ -75,6 +75,29 @@ impl ContinuityReport {
     }
 }
 
+/// The frame accounting common to output-only playback and duplex checks.
+pub(crate) fn check_transport(
+    faults: &mut Vec<ContinuityFault>,
+    events: &mut u64,
+    expected_frames: u64,
+    observed_frames: u64,
+    ring_underflows: u64,
+    ring_overflows: u64,
+) {
+    if ring_underflows > 0 {
+        faults.push(ContinuityFault::RingUnderflow);
+        *events = events.saturating_add(ring_underflows);
+    }
+    if ring_overflows > 0 {
+        faults.push(ContinuityFault::RingOverflow);
+        *events = events.saturating_add(ring_overflows);
+    }
+    if observed_frames != expected_frames {
+        faults.push(ContinuityFault::FrameCountMismatch);
+        *events = events.saturating_add(observed_frames.abs_diff(expected_frames));
+    }
+}
+
 /// Evaluates continuity across every fault class independently (overlapping classes never cancel).
 #[must_use]
 pub fn evaluate_continuity(sample: &ContinuitySample) -> ContinuityReport {
@@ -93,18 +116,14 @@ pub fn evaluate_continuity(sample: &ContinuitySample) -> ContinuityReport {
         faults.push(ContinuityFault::DriverXrun);
         events = events.saturating_add(sample.driver_xruns);
     }
-    if sample.ring_underflows > 0 {
-        faults.push(ContinuityFault::RingUnderflow);
-        events = events.saturating_add(sample.ring_underflows);
-    }
-    if sample.ring_overflows > 0 {
-        faults.push(ContinuityFault::RingOverflow);
-        events = events.saturating_add(sample.ring_overflows);
-    }
-    if sample.observed_frames != sample.expected_frames {
-        faults.push(ContinuityFault::FrameCountMismatch);
-        events = events.saturating_add(sample.observed_frames.abs_diff(sample.expected_frames));
-    }
+    check_transport(
+        &mut faults,
+        &mut events,
+        sample.expected_frames,
+        sample.observed_frames,
+        sample.ring_underflows,
+        sample.ring_overflows,
+    );
 
     // Keep the clean path allocation-free. On a gap, compare identities and
     // ordering separately so later valid slots don't all count as reordered.

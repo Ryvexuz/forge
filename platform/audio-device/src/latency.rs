@@ -95,6 +95,15 @@ pub fn is_strictly_under_limit_rational(
     Ok(lhs < rhs)
 }
 
+/// Nominal duration of a frame count at a given sample rate.
+pub fn frames_ns_floor(frames: u64, sample_rate: u32) -> Result<u64, LatencyError> {
+    if sample_rate == 0 {
+        return Err(LatencyError::InvalidRateOrLimit);
+    }
+    let ns = u128::from(frames) * 1_000_000_000 / u128::from(sample_rate);
+    u64::try_from(ns).map_err(|_| LatencyError::ArithmeticOverflow)
+}
+
 /// Evaluates one probe sample conservatively (uncertainty added, never subtracted).
 pub fn evaluate_probe(
     probe: &ProbeSample,
@@ -109,10 +118,6 @@ pub fn evaluate_probe(
         limit_ns,
     )?;
     let sr = u128::from(sample_rate);
-    let measured_ns_128 = u128::from(probe.delay_samples)
-        .checked_mul(1_000_000_000)
-        .ok_or(LatencyError::ArithmeticOverflow)?
-        / sr;
     let align_unc_ns_ceil = u128::from(probe.align_unc_samples)
         .checked_mul(1_000_000_000)
         .ok_or(LatencyError::ArithmeticOverflow)?
@@ -134,8 +139,7 @@ pub fn evaluate_probe(
 
     Ok(ProbeVerdict {
         slot: probe.slot,
-        measured_ns_floor: u64::try_from(measured_ns_128)
-            .map_err(|_| LatencyError::ArithmeticOverflow)?,
+        measured_ns_floor: frames_ns_floor(probe.delay_samples, sample_rate)?,
         uncertainty_ns_ceil: u64::try_from(unc_ns_128)
             .map_err(|_| LatencyError::ArithmeticOverflow)?,
         upper_bound_ns_ceil: u64::try_from(ub_128).map_err(|_| LatencyError::ArithmeticOverflow)?,

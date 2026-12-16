@@ -394,3 +394,44 @@ pub fn judge_soak_evidence(
     }
     Ok(())
 }
+
+/// Application-to-SDL observations only. No capture, driver xrun counter,
+/// DAC timestamp or probe delay is available. Never a soak EvidenceRecord.
+#[derive(Debug)]
+pub struct PlaybackEvidence {
+    pub driver: String,
+    pub device: String,
+    pub device_rate: u32,
+    pub device_buffer_frames: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames_submitted: u64,
+    pub frames_written: u64,
+    pub callbacks: u64,
+    /// Times relative to the first resume call.
+    pub first_callback_ns: u64,
+    pub last_callback_ns: u64,
+    pub ring_underflows: u64,
+    pub ring_overflows: u64,
+}
+
+impl PlaybackEvidence {
+    /// Checks only the producer and device callback. Cannot certify physical continuity.
+    #[must_use]
+    pub fn transport_continuity(&self) -> crate::continuity::ContinuityReport {
+        let mut faults = Vec::new();
+        let mut affected_events = 0;
+        crate::continuity::check_transport(
+            &mut faults,
+            &mut affected_events,
+            self.frames_submitted,
+            self.frames_written,
+            self.ring_underflows,
+            self.ring_overflows,
+        );
+        crate::continuity::ContinuityReport {
+            faults,
+            affected_events,
+        }
+    }
+}
