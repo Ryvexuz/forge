@@ -111,6 +111,10 @@ dependencies = [
 [[package]]
 name = "audio-device"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+ "window-input",
+]
 
 [[package]]
 name = "audio-dsp"
@@ -871,6 +875,7 @@ dependencies = [
  "adaptive-geom",
  "agent-api",
  "asset-db",
+ "audio-device",
  "live-link",
  "mediaio",
  "window-input",

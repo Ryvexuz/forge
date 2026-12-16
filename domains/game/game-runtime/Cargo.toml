@@ -14,6 +14,9 @@ agent-api = { path = "../../../core/agent-api" }
 mediaio = { path = "../../../platform/mediaio" }
 window-input = { path = "../../../platform/window-input" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+audio-device = { path = "../../../platform/audio-device" }
+
 [dev-dependencies]
 
 [[bin]]

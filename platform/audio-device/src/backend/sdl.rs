@@ -1,0 +1,396 @@
+//! SDL owns the device thread and any sample rate conversion. The producer
+//! publishes whole interleaved frames, and the callback never waits for data.
+use super::{Backend, Request, select};
+use crate::config::{AudioDeviceConfig, parse_config_str};
+use crate::evidence::PlaybackEvidence;
+use crate::ring::{SpscConsumer, SpscProducer, SpscRing, StreamLifecycle};
+use foundation::dynlib::DynLib;
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use window_input::{SDL_INIT_LOCK, load_sdl3};
+
+const INIT_AUDIO: u32 = 0x10;
+const DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
+const AUDIO_F32: u32 = if cfg!(target_endian = "little") {
+    0x8120
+} else {
+    0x9120
+};
+
+#[repr(C)]
+#[derive(Default)]
+struct Spec {
+    format: u32,
+    channels: c_int,
+    freq: c_int,
+}
+
+type Stream = *mut c_void;
+type Feed = unsafe extern "C" fn(*mut c_void, Stream, c_int, c_int);
+type Put = unsafe extern "C" fn(Stream, *const c_void, c_int) -> bool;
+
+struct Audio {
+    _lib: DynLib,
+    quit: unsafe extern "C" fn(u32),
+    error: unsafe extern "C" fn() -> *const c_char,
+    driver: unsafe extern "C" fn() -> *const c_char,
+    open: unsafe extern "C" fn(u32, *const Spec, Feed, *mut c_void) -> Stream,
+    device: unsafe extern "C" fn(Stream) -> u32,
+    name: unsafe extern "C" fn(u32) -> *const c_char,
+    format: unsafe extern "C" fn(u32, *mut Spec, *mut c_int) -> bool,
+    resume: unsafe extern "C" fn(Stream) -> bool,
+    put: Put,
+    flush: unsafe extern "C" fn(Stream) -> bool,
+    queued: unsafe extern "C" fn(Stream) -> c_int,
+    destroy: unsafe extern "C" fn(Stream),
+}
+
+impl Audio {
+    fn init() -> Result<Self, String> {
+        let _guard = SDL_INIT_LOCK
+            .lock()
+            .map_err(|_| "SDL initialization lock poisoned")?;
+        let lib = load_sdl3()?;
+        macro_rules! symbol {
+            ($name:literal) => {{
+                // SAFETY: Types below follow SDL3's SDL_init.h, SDL_error.h and
+                // SDL_audio.h. Audio holds the library through the final quit.
+                unsafe { lib.symbol($name) }.map_err(|e| e.to_string())?
+            }};
+        }
+        let init: unsafe extern "C" fn(u32) -> bool = symbol!(c"SDL_InitSubSystem");
+        let error: unsafe extern "C" fn() -> *const c_char = symbol!(c"SDL_GetError");
+        // Resolve everything before acquiring the SDL subsystem reference.
+        let quit = symbol!(c"SDL_QuitSubSystem");
+        let driver = symbol!(c"SDL_GetCurrentAudioDriver");
+        let open = symbol!(c"SDL_OpenAudioDeviceStream");
+        let device = symbol!(c"SDL_GetAudioStreamDevice");
+        let name = symbol!(c"SDL_GetAudioDeviceName");
+        let format = symbol!(c"SDL_GetAudioDeviceFormat");
+        let resume = symbol!(c"SDL_ResumeAudioStreamDevice");
+        let put = symbol!(c"SDL_PutAudioStreamData");
+        let flush = symbol!(c"SDL_FlushAudioStream");
+        let queued = symbol!(c"SDL_GetAudioStreamQueued");
+        let destroy = symbol!(c"SDL_DestroyAudioStream");
+        // SAFETY: Serialized with video initialization. No global SDL_Quit.
+        if !unsafe { init(INIT_AUDIO) } {
+            return Err(last_error(error, "SDL_InitSubSystem(audio)"));
+        }
+        Ok(Self {
+            _lib: lib,
+            quit,
+            error,
+            driver,
+            open,
+            device,
+            name,
+            format,
+            resume,
+            put,
+            flush,
+            queued,
+            destroy,
+        })
+    }
+
+    fn failure(&self, operation: &str) -> String {
+        last_error(self.error, operation)
+    }
+}
+
+fn last_error(error: unsafe extern "C" fn() -> *const c_char, operation: &str) -> String {
+    // SAFETY: SDL_GetError returns a non-null thread-local string, copied immediately.
+    let message = unsafe { CStr::from_ptr(error()) };
+    format!("{operation} failed: {}", message.to_string_lossy())
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        let _guard = SDL_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: Exactly one successful initialization, all streams destroyed.
+        unsafe { (self.quit)(INIT_AUDIO) };
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    lifecycle: StreamLifecycle,
+    finishing: AtomicBool,
+    callbacks: AtomicU64,
+    written: AtomicU64,
+    underflows: AtomicU64,
+    first_ns: AtomicU64,
+    last_ns: AtomicU64,
+}
+
+struct Callback {
+    input: SpscConsumer<f32>,
+    scratch: Vec<f32>,
+    channels: usize,
+    put: Put,
+    counters: Arc<Counters>,
+    origin: Instant,
+}
+
+unsafe extern "C" fn feed(data: *mut c_void, stream: Stream, additional: c_int, _: c_int) {
+    // SAFETY: SDL holds the stream lock across every invocation. Only this
+    // callback accesses the box until DestroyAudioStream unbinds the device.
+    let cb = unsafe { &mut *data.cast::<Callback>() };
+    let counts = &cb.counters;
+    let Some(_active) = counts.lifecycle.enter_callback() else {
+        return;
+    };
+    let now = cb.origin.elapsed().as_nanos() as u64;
+    if counts.callbacks.load(Ordering::Relaxed) == 0 {
+        counts.first_ns.store(now, Ordering::Relaxed);
+    }
+    counts.last_ns.store(now, Ordering::Relaxed);
+    let frame_bytes = cb.channels * size_of::<f32>();
+    let mut needed = (additional.max(0) as usize).div_ceil(frame_bytes) * cb.channels;
+    while needed > 0 {
+        let mut n = needed.min(cb.scratch.len());
+        // A final short block is intentional. During streaming, let the ring
+        // count a short read and SDL fill the unserved remainder with silence.
+        if counts.finishing.load(Ordering::Acquire) {
+            n = n.min(cb.input.len());
+        }
+        let got = cb.input.pop_slice(&mut cb.scratch[..n]);
+        if got > 0 {
+            // SAFETY: SDL copies these initialized samples before returning.
+            // The validated ring bounds the byte count to a positive C int.
+            if !unsafe {
+                (cb.put)(
+                    stream,
+                    cb.scratch.as_ptr().cast(),
+                    (got * size_of::<f32>()) as c_int,
+                )
+            } {
+                counts.lifecycle.signal_device_loss();
+                return;
+            }
+            counts
+                .written
+                .fetch_add((got / cb.channels) as u64, Ordering::Release);
+        }
+        if got < n || got == 0 {
+            break;
+        }
+        needed -= got;
+    }
+    counts
+        .underflows
+        .store(cb.input.underflows(), Ordering::Relaxed);
+    counts.callbacks.fetch_add(1, Ordering::Release);
+}
+
+/// Default Linux output. Open and drop on the SDL owner thread. Dropping
+/// cancels pending output. Use finish for a finite clip.
+pub struct Playback {
+    audio: Audio,
+    stream: Stream,
+    callback: *mut Callback,
+    counters: Arc<Counters>,
+    output: SpscProducer<f32>,
+    pcm: Vec<f32>,
+    submitted: u64,
+    started: Option<Instant>,
+    origin: Instant,
+    shutdown: Duration,
+    backend: Backend,
+}
+
+impl Playback {
+    /// PCM16 adapter for interactive game audio.
+    pub fn try_open(sample_rate: u32, channels: u16) -> Result<Self, String> {
+        let mut cfg =
+            parse_config_str(include_str!("../../broadsword.toml")).map_err(|e| e.to_string())?;
+        cfg.sample_rate = sample_rate;
+        cfg.channels = channels;
+        Self::open(&cfg)
+    }
+
+    /// Select output only and open paused. No input endpoint is accessed.
+    pub fn open(cfg: &AudioDeviceConfig) -> Result<Self, String> {
+        let backend = select(cfg, Request::Playback).map_err(|e| e.to_string())?;
+        let audio = Audio::init()?;
+        let spec = Spec {
+            format: AUDIO_F32,
+            channels: i32::from(backend.channels),
+            freq: backend.sample_rate as i32,
+        };
+        let channels = usize::from(backend.channels);
+        let (output, input) = SpscRing::new(backend.ring_capacity_frames * channels).into_split();
+        let counters = Arc::new(Counters::default());
+        let origin = Instant::now();
+        let callback = Box::into_raw(Box::new(Callback {
+            input,
+            channels,
+            counters: counters.clone(),
+            put: audio.put,
+            origin,
+            scratch: vec![0.0; backend.buffer_frames as usize * channels],
+        }));
+        // SAFETY: SDL copies spec, starts paused and retains the stable callback
+        // pointer only for the lifetime of the returned stream.
+        let stream = unsafe { (audio.open)(DEFAULT_PLAYBACK, &spec, feed, callback.cast()) };
+        if stream.is_null() {
+            // SAFETY: No stream was created so SDL cannot call feed.
+            unsafe { drop(Box::from_raw(callback)) };
+            return Err(audio.failure("SDL_OpenAudioDeviceStream"));
+        }
+        Ok(Self {
+            audio,
+            stream,
+            callback,
+            counters,
+            output,
+            pcm: Vec::new(),
+            submitted: 0,
+            started: None,
+            origin,
+            shutdown: Duration::from_millis(cfg.shutdown_grace_ms),
+            backend,
+        })
+    }
+
+    pub fn writable_frames(&self) -> usize {
+        (self.output.capacity() - self.output.len()) / usize::from(self.backend.channels)
+    }
+
+    /// Nonblocking, all-or-nothing submission of interleaved f32 frames.
+    pub fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        let channels = usize::from(self.backend.channels);
+        if !samples.len().is_multiple_of(channels) || samples.iter().any(|s| !s.is_finite()) {
+            return Err("expected complete finite audio frames".into());
+        }
+        if self.counters.lifecycle.is_device_lost() {
+            return Err("SDL audio submission failed".into());
+        }
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !self.output.try_push_slice(samples) {
+            return Err("audio ring full".into());
+        }
+        self.submitted += (samples.len() / channels) as u64;
+        if self.started.is_none() {
+            self.started = Some(Instant::now());
+            // SAFETY: The initialized stream is paused and has queued input.
+            if !unsafe { (self.audio.resume)(self.stream) } {
+                self.counters.lifecycle.signal_device_loss();
+                return Err(self.audio.failure("SDL_ResumeAudioStreamDevice"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_pcm16(&mut self, samples: &[i16]) -> bool {
+        if samples.len() > self.output.capacity() {
+            return false;
+        }
+        let mut pcm = std::mem::take(&mut self.pcm);
+        pcm.clear();
+        pcm.extend(samples.iter().map(|&v| f32::from(v) / 32768.0));
+        let ok = self.write(&pcm).is_ok();
+        self.pcm = pcm;
+        ok
+    }
+
+    /// Drain through an additional device request. This observes delivery to
+    /// SDL, not the time at which the DAC renders the last sample.
+    pub fn finish(self, timeout: Duration) -> Result<PlaybackEvidence, String> {
+        let start = self.started.ok_or("no audio submitted")?;
+        let counts = &self.counters;
+        counts.finishing.store(true, Ordering::Release);
+        let wait = Instant::now();
+        let mut flushed_at = None;
+        loop {
+            if counts.lifecycle.is_device_lost() {
+                return Err("SDL audio submission failed".into());
+            }
+            let callbacks = counts.callbacks.load(Ordering::Acquire);
+            if let Some(at) = flushed_at {
+                // SAFETY: The live stream stays bound until drop.
+                let queued = unsafe { (self.audio.queued)(self.stream) };
+                if queued < 0 {
+                    return Err(self.audio.failure("SDL_GetAudioStreamQueued"));
+                }
+                if queued == 0 && callbacks > at {
+                    break;
+                }
+            } else if counts.written.load(Ordering::Acquire) == self.submitted {
+                // SAFETY: The final block was copied to this live stream.
+                if !unsafe { (self.audio.flush)(self.stream) } {
+                    return Err(self.audio.failure("SDL_FlushAudioStream"));
+                }
+                flushed_at = Some(counts.callbacks.load(Ordering::Acquire));
+            }
+            if wait.elapsed() >= timeout {
+                return Err("SDL playback drain timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Freeze the callback counters before reading the final snapshot.
+        if !counts.lifecycle.shutdown_and_wait(self.shutdown) {
+            return Err("SDL callback still active after drain".into());
+        }
+        self.evidence(start)
+    }
+
+    fn evidence(&self, start: Instant) -> Result<PlaybackEvidence, String> {
+        let mut spec = Spec::default();
+        let mut frames = 0;
+        // SAFETY: Stream is live and the output pointers have SDL_AudioSpec
+        // and int layout. Copy SDL-owned names before teardown.
+        let (driver, device) = unsafe {
+            let id = (self.audio.device)(self.stream);
+            if id == 0 || !(self.audio.format)(id, &mut spec, &mut frames) {
+                return Err(self.audio.failure("SDL_GetAudioDeviceFormat"));
+            }
+            let name = (self.audio.name)(id);
+            if name.is_null() {
+                return Err(self.audio.failure("SDL_GetAudioDeviceName"));
+            }
+            let device = CStr::from_ptr(name).to_string_lossy().into_owned();
+            let driver = (self.audio.driver)();
+            if driver.is_null() {
+                return Err(self.audio.failure("SDL_GetCurrentAudioDriver"));
+            }
+            (
+                CStr::from_ptr(driver).to_string_lossy().into_owned(),
+                device,
+            )
+        };
+        let c = &self.counters;
+        let offset = start.duration_since(self.origin).as_nanos() as u64;
+        Ok(PlaybackEvidence {
+            driver,
+            device,
+            device_rate: spec.freq as u32,
+            device_buffer_frames: frames as u32,
+            sample_rate: self.backend.sample_rate,
+            channels: self.backend.channels,
+            frames_submitted: self.submitted,
+            frames_written: c.written.load(Ordering::Acquire),
+            callbacks: c.callbacks.load(Ordering::Acquire),
+            first_callback_ns: c.first_ns.load(Ordering::Relaxed).saturating_sub(offset),
+            last_callback_ns: c.last_ns.load(Ordering::Relaxed).saturating_sub(offset),
+            ring_underflows: c.underflows.load(Ordering::Relaxed),
+            ring_overflows: self.output.overflows(),
+        })
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.counters.lifecycle.shutdown_and_wait(self.shutdown);
+        // SAFETY: Destroy synchronizes with the device and unbinds the stream
+        // even on a grace timeout. Only then reclaim the unique callback box.
+        unsafe {
+            (self.audio.destroy)(self.stream);
+            drop(Box::from_raw(self.callback));
+        }
+    }
+}

@@ -7,7 +7,7 @@ use gpu::SurfacePresenter;
 use crate::studio_shell::StudioId;
 use window_input::desktop::{DesktopEvent, DesktopPlacement, DesktopWindow, DesktopWindowOptions};
 use window_input::events::{EventKind, InputEvent, MouseButton, WindowId};
-use window_input::latency::{Clock, LatencyRecorder, LatencySummary};
+use window_input::latency::{Clock, LatencyRecorder, LatencySummary, QpcClock};
 
 use crate::viewport::{StudioFramebuffer, studio_by_index};
 
@@ -16,6 +16,9 @@ use crate::viewport::{StudioFramebuffer, studio_by_index};
 pub enum PresenterMode {
     WgpuSurface,
     GdiFallback,
+    SdlSoftware,
+    HeadlessGpu,
+    HeadlessCpu,
 }
 
 impl PresenterMode {
@@ -24,6 +27,9 @@ impl PresenterMode {
         match self {
             Self::WgpuSurface => "wgpu-surface",
             Self::GdiFallback => "gdi-fallback",
+            Self::SdlSoftware => "sdl-software",
+            Self::HeadlessGpu => "headless-gpu",
+            Self::HeadlessCpu => "headless-cpu",
         }
     }
 }
@@ -33,17 +39,25 @@ pub enum Placement {
     /// Visible interactive window (default when launched by user).
     Normal,
     /// Off-screen without activation (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) for CI/smoke tests.
+    /// On Linux, maps to [`Self::Headless`] per `review/linux-window-plan/PLAN.md` D3(a).
     OffScreen,
     /// Minimized without activation.
     Minimised,
+    /// Headless host without opening a native OS window.
+    Headless,
 }
 
-impl From<Placement> for DesktopPlacement {
-    fn from(p: Placement) -> Self {
-        match p {
-            Placement::Normal => Self::Normal,
-            Placement::OffScreen => Self::OffScreen,
-            Placement::Minimised => Self::Minimised,
+fn to_desktop_placement(placement: Placement) -> Option<DesktopPlacement> {
+    match placement {
+        Placement::Normal => Some(DesktopPlacement::Normal),
+        Placement::Minimised => Some(DesktopPlacement::Minimised),
+        Placement::Headless => None,
+        Placement::OffScreen => {
+            if cfg!(target_os = "linux") {
+                None
+            } else {
+                Some(DesktopPlacement::OffScreen)
+            }
         }
     }
 }
@@ -146,7 +160,10 @@ const VK_OEM_4: usize = 0xDB; // '['
 const VK_OEM_6: usize = 0xDD; // ']'
 
 pub struct Win32Window {
-    inner: DesktopWindow,
+    inner: Option<DesktopWindow>,
+    width: usize,
+    height: usize,
+    clock: QpcClock,
     surface_presenter: Option<SurfacePresenter>,
     presenter_mode: PresenterMode,
     rgba_scratch: Vec<u8>,
@@ -171,11 +188,39 @@ impl Win32Window {
         height: usize,
         placement: Placement,
     ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("window size {width}x{height} is invalid"));
+        }
+
+        let Some(desktop_placement) = to_desktop_placement(placement) else {
+            return Ok(Self {
+                inner: None,
+                width,
+                height,
+                clock: QpcClock::new(),
+                surface_presenter: None,
+                presenter_mode: PresenterMode::HeadlessCpu,
+                rgba_scratch: Vec::new(),
+                bgra_scratch: Vec::new(),
+                latency_recorder: LatencyRecorder::new(),
+                last_present_latency_ms: None,
+                text_capture: AtomicBool::new(false),
+                closed: false,
+                awaiting_dialog_frame: false,
+                left_dragging: false,
+                right_dragging: false,
+                middle_dragging: false,
+                last_mouse: (0, 0),
+                last_input_us: None,
+                input_events: Vec::new(),
+            });
+        };
+
         let inner = DesktopWindow::open(
             title,
             width,
             height,
-            placement.into(),
+            desktop_placement,
             DesktopWindowOptions {
                 class_name: "BroadswordDesktopStudioWindow",
                 use_arrow_cursor: true,
@@ -208,14 +253,22 @@ impl Win32Window {
             )
             .ok()
         };
-        let presenter_mode = if surface_presenter.is_some() {
-            PresenterMode::WgpuSurface
+        let fallback_mode = if cfg!(target_os = "linux") {
+            PresenterMode::SdlSoftware
         } else {
             PresenterMode::GdiFallback
         };
+        let presenter_mode = if surface_presenter.is_some() {
+            PresenterMode::WgpuSurface
+        } else {
+            fallback_mode
+        };
 
         Ok(Self {
-            inner,
+            inner: Some(inner),
+            width,
+            height,
+            clock: QpcClock::new(),
             surface_presenter,
             presenter_mode,
             rgba_scratch: vec![255_u8; width * height * 4],
@@ -234,8 +287,8 @@ impl Win32Window {
         })
     }
 
-    pub fn clock(&self) -> &window_input::latency::QpcClock {
-        self.inner.clock()
+    pub fn clock(&self) -> &QpcClock {
+        self.inner.as_ref().map_or(&self.clock, DesktopWindow::clock)
     }
 
     fn mark_input(&mut self, t0_us: u64) {
@@ -245,7 +298,7 @@ impl Win32Window {
     }
 
     fn push_input_event(&mut self, t0_us: u64, kind: EventKind) {
-        let t1_us = self.inner.clock().now_us().max(t0_us);
+        let t1_us = self.clock().now_us().max(t0_us);
         if self.input_events.len() >= 1024 {
             self.input_events.drain(..512);
         }
@@ -258,7 +311,13 @@ impl Win32Window {
     }
 
     pub fn hwnd(&self) -> isize {
-        self.inner.hwnd()
+        self.inner.as_ref().map_or(0, DesktopWindow::hwnd)
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.inner
+            .as_ref()
+            .map_or("headless", DesktopWindow::backend_name)
     }
 
     pub const fn presenter_mode(&self) -> PresenterMode {
@@ -281,6 +340,9 @@ impl Win32Window {
 
     pub fn set_text_capture(&self, enabled: bool) {
         self.text_capture.store(enabled, Ordering::Relaxed);
+        if let Some(ref inner) = self.inner {
+            inner.set_text_input(enabled);
+        }
     }
 
     pub fn pump(&mut self) -> Vec<HostEvent> {
@@ -297,7 +359,10 @@ impl Win32Window {
     }
 
     fn pump_input(&mut self, dialog: bool, mut live: Option<&mut crate::habit_editor::live::Playback>) -> Vec<HostEvent> {
-        let events = self.inner.pump_events();
+        let events = match self.inner.as_mut() {
+            Some(inner) => inner.pump_events(),
+            None => Vec::new(),
+        };
         let mut out = Vec::new();
         for ev in events {
             if let Some(game) = live.as_deref_mut()
@@ -311,7 +376,7 @@ impl Win32Window {
             }
             match ev {
                 DesktopEvent::Close => {
-                    let t0 = self.inner.clock().now_us();
+                    let t0 = self.clock().now_us();
                     self.mark_input(t0);
                     self.closed = true;
                     self.push_input_event(t0, EventKind::Close);
@@ -333,7 +398,13 @@ impl Win32Window {
                         },
                     );
                     if (VK_F1..=VK_F4).contains(&vk)
-                        && !is_repeat && !ctrl && !shift && !self.inner.is_foreground_key_down(VK_MENU)
+                        && !is_repeat
+                        && !ctrl
+                        && !shift
+                        && !self
+                            .inner
+                            .as_ref()
+                            .is_some_and(|w| w.is_foreground_key_down(VK_MENU))
                     {
                         out.push(HostEvent::FunctionKey((vk - VK_F1 + 1) as u8));
                         continue;
@@ -686,17 +757,21 @@ impl Win32Window {
     /// Clear the Escape and WM_CLOSE latches when a host defers closing.
     pub fn cancel_close(&mut self) {
         self.closed = false;
-        self.inner.cancel_close();
+        if let Some(ref mut inner) = self.inner {
+            inner.cancel_close();
+        }
         self.awaiting_dialog_frame = true;
     }
 
     pub fn is_open(&self) -> bool {
-        !(self.closed || self.inner.close_requested())
+        !(self.closed || self.inner.as_ref().is_some_and(DesktopWindow::close_requested))
     }
 
     pub fn present(&mut self, fb: &StudioFramebuffer) -> Result<(), String> {
-        let w = self.inner.width();
-        let h = self.inner.height();
+        let (w, h) = self
+            .inner
+            .as_ref()
+            .map_or((self.width, self.height), |win| (win.width(), win.height()));
         if fb.width() != w || fb.height() != h {
             return Err(format!(
                 "framebuffer is {}x{} but window is {}x{}",
@@ -707,58 +782,69 @@ impl Win32Window {
             ));
         }
 
-        let mut presented_wgpu = false;
-        if let Some(ref mut presenter) = self.surface_presenter {
-            let needed = w * h * 4;
-            if self.rgba_scratch.len() != needed {
-                self.rgba_scratch.resize(needed, 255);
-            }
-            for (dst, &px) in self
-                .rgba_scratch
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(fb.pixels().iter())
-            {
-                dst[0] = ((px >> 16) & 0xFF) as u8;
-                dst[1] = ((px >> 8) & 0xFF) as u8;
-                dst[2] = (px & 0xFF) as u8;
-                dst[3] = ((px >> 24) & 0xFF) as u8;
-            }
-            if presenter
-                .present_rgba8(&self.rgba_scratch, w as u32, h as u32)
-                .is_ok()
-            {
-                presented_wgpu = true;
+        if self.inner.is_some() {
+            let fallback_mode = if cfg!(target_os = "linux") {
+                PresenterMode::SdlSoftware
             } else {
-                self.surface_presenter = None;
-                self.presenter_mode = PresenterMode::GdiFallback;
+                PresenterMode::GdiFallback
+            };
+            let mut presented_wgpu = false;
+            if let Some(ref mut presenter) = self.surface_presenter {
+                let needed = w * h * 4;
+                if self.rgba_scratch.len() != needed {
+                    self.rgba_scratch.resize(needed, 255);
+                }
+                for (dst, &px) in self
+                    .rgba_scratch
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(fb.pixels().iter())
+                {
+                    dst[0] = ((px >> 16) & 0xFF) as u8;
+                    dst[1] = ((px >> 8) & 0xFF) as u8;
+                    dst[2] = (px & 0xFF) as u8;
+                    dst[3] = ((px >> 24) & 0xFF) as u8;
+                }
+                if presenter
+                    .present_rgba8(&self.rgba_scratch, w as u32, h as u32)
+                    .is_ok()
+                {
+                    presented_wgpu = true;
+                } else {
+                    self.surface_presenter = None;
+                    self.presenter_mode = fallback_mode;
+                }
             }
-        }
 
-        if !presented_wgpu {
-            self.presenter_mode = PresenterMode::GdiFallback;
-            let needed = w * h * 4;
-            if self.bgra_scratch.len() != needed {
-                self.bgra_scratch.resize(needed, 0);
+            if !presented_wgpu {
+                self.presenter_mode = fallback_mode;
+                let needed = w * h * 4;
+                if self.bgra_scratch.len() != needed {
+                    self.bgra_scratch.resize(needed, 0);
+                }
+                for (dst, &px) in self
+                    .bgra_scratch
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(fb.pixels().iter())
+                {
+                    *dst = px.to_le_bytes();
+                }
+                if let Some(ref inner) = self.inner {
+                    inner.present_bgra(&self.bgra_scratch, w, h)?;
+                }
             }
-            for (dst, &px) in self
-                .bgra_scratch
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(fb.pixels().iter())
-            {
-                *dst = px.to_le_bytes();
-            }
-            self.inner.present_bgra(&self.bgra_scratch, w, h)?;
         }
 
         if self.awaiting_dialog_frame {
             // Input may have arrived while the first confirmation frame was
             // being drawn. A discard must start after that frame was shown.
-            let _ = self.inner.pump_events();
-            self.inner.cancel_close();
+            if let Some(ref mut inner) = self.inner {
+                let _ = inner.pump_events();
+                inner.cancel_close();
+            }
             self.left_dragging = false;
             self.right_dragging = false;
             self.middle_dragging = false;
@@ -766,7 +852,7 @@ impl Win32Window {
         }
 
         if let Some(t0_us) = self.last_input_us.take() {
-            let t1_us = self.inner.clock().now_us();
+            let t1_us = self.clock().now_us();
             self.latency_recorder.record(t0_us, t1_us);
             self.last_present_latency_ms =
                 Some((t1_us.saturating_sub(t0_us)) as f32 / 1000.0);

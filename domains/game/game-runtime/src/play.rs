@@ -11,7 +11,6 @@ use adaptive_geom::{
 };
 use asset_db::{AssetId, AssetKind, fnv1a_64};
 use live_link::LiveDocument;
-use live_link::audio_out::WinmmAudioOut;
 use live_link::generate_synthetic_dem_ascii;
 use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
 
@@ -2052,7 +2051,7 @@ pub fn run_interactive_with_level_path(level_path: &Path) -> Result<(), String> 
 
 fn run_interactive_game(mut game: PlayableGame, watch_path: Option<&Path>) -> Result<(), String> {
     let mut win = Win32GameWindow::open("Broadsword Game", GAME_WIDTH, GAME_HEIGHT, Placement::Normal)?;
-    let mut audio_out = WinmmAudioOut::try_open(44_100, 2).ok();
+    let mut audio_out = crate::GameAudioOut::try_open(44_100, 2).ok();
     let mut buf = vec![0_u8; GAME_WIDTH * GAME_HEIGHT * 4];
     let mut prev = Instant::now();
     let mut accum = 0.0_f32;
@@ -2207,7 +2206,7 @@ fn run_smoke_on_game(mut game: PlayableGame, frames: usize) -> Result<GameSmokeR
         drones_moved,
         asset_count: game.asset_count,
         core_copies: game.core_copies,
-        window_backend: "win32",
+        window_backend: win.backend_name(),
     })
 }
 

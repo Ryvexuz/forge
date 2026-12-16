@@ -4,7 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+foundation = { path = "../../core/foundation" }
+window-input = { path = "../window-input" }
 
 [lints]
 workspace = true

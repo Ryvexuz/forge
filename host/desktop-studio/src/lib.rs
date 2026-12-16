@@ -44,9 +44,9 @@ mod scratch;
 pub use capability_pipeline::CapabilityPipeline;
 
 pub use session::{
-    JsonValue, LatencyCsvLogger, LatencyCsvReport, ProceduralTextureGraph, StudioSessionData,
-    analyze_latency_csv_path, analyze_latency_csv_text, fnv1a64, json_escape, parse_json,
-    verify_portable_game_package,
+    GAME_EXE_PACKAGE_NAME, JsonValue, LAUNCHER_SCRIPT_NAME, LatencyCsvLogger, LatencyCsvReport,
+    ProceduralTextureGraph, STUDIO_EXE_NAME, StudioSessionData, analyze_latency_csv_path,
+    analyze_latency_csv_text, fnv1a64, json_escape, parse_json, verify_portable_game_package,
 };
 
 use std::collections::BTreeSet;
@@ -4635,6 +4635,7 @@ pub struct SmokeReport {
     pub max_far_voxels: usize,
     pub sculpt_refits: u64,
     pub gpu_active: bool,
+    pub window_backend: String,
     pub presenter_mode: String,
     pub presenter_adapter: String,
     pub ui_composite_us: u64,
@@ -4667,11 +4668,16 @@ pub fn run_smoke_session_with_options(
         || glb_path.is_some()
         || session_path.is_some()
         || start_playtest;
+    let smoke_placement = if cfg!(target_os = "linux") {
+        Placement::Headless
+    } else {
+        Placement::OffScreen
+    };
     let mut window = Win32Window::open(
         "Broadsword Studio (Smoke)",
         VIEWPORT_WIDTH,
         VIEWPORT_HEIGHT,
-        Placement::OffScreen,
+        smoke_placement,
     )?;
     let mut app = DesktopStudioApp::with_corrupt(corrupt);
     let mut hashes = BTreeSet::new();
@@ -4841,10 +4847,14 @@ pub fn run_smoke_session_with_options(
         max_far_voxels,
         sculpt_refits: app.sculpt_refit_count,
         gpu_active: app.use_gpu_visbuffer,
+        window_backend: window.backend_name().to_string(),
         presenter_mode: window.presenter_mode().as_str().to_string(),
         presenter_adapter: window
             .presenter_adapter_name()
-            .unwrap_or("gdi-stretchdibits")
+            .unwrap_or(match window.presenter_mode() {
+                win32_host::PresenterMode::GdiFallback => "gdi-stretchdibits",
+                other => other.as_str(),
+            })
             .to_string(),
         ui_composite_us,
         frame_p50_us: frame_summary.map(|s| s.p50_us).unwrap_or(0),
@@ -5013,6 +5023,13 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         VIEWPORT_HEIGHT,
         Placement::Normal,
     )?;
+    eprintln!(
+        "broadsword_studio: window={} presenter_mode={} size={}x{}",
+        window.backend_name(),
+        window.presenter_mode().as_str(),
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT
+    );
     if let Some(p) = session_path
         && p.is_file()
     {
@@ -5586,20 +5603,56 @@ impl DesktopStudioApp {
         let exe_name = src_exe
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("broadsword-game.exe")
+            .unwrap_or(session::GAME_EXE_PACKAGE_NAME)
             .to_string();
-        std::fs::write(out_dir.join("broadsword-game.exe"), &exe_bytes)
-            .map_err(|e| format!("failed to copy broadsword-game.exe into package: {e}"))?;
+        let dest_exe = out_dir.join(session::GAME_EXE_PACKAGE_NAME);
+        std::fs::write(&dest_exe, &exe_bytes).map_err(|e| {
+            format!(
+                "failed to copy {} into package: {e}",
+                session::GAME_EXE_PACKAGE_NAME
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let src_mode = std::fs::metadata(&src_exe)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0o755);
+            let mode = (src_mode & 0o777) | 0o111;
+            std::fs::set_permissions(&dest_exe, std::fs::Permissions::from_mode(mode)).map_err(
+                |e| {
+                    format!(
+                        "failed to set execute permission on {}: {e}",
+                        dest_exe.display()
+                    )
+                },
+            )?;
+        }
         let bundled_exe_info = Some((exe_name, exe_size, exe_sha));
-        manifest_entries.push(("broadsword-game.exe", "executable", exe_bytes));
+        manifest_entries.push((session::GAME_EXE_PACKAGE_NAME, "executable", exe_bytes));
 
-        let bat_body = "@echo off\r\n\"%~dp0broadsword-game.exe\" --manifest \"%~dp0export_manifest.json\"\r\n";
-        std::fs::write(out_dir.join("launch_playtest.bat"), bat_body.as_bytes())
-            .map_err(|e| e.to_string())?;
+        let launcher_body = if cfg!(windows) {
+            "@echo off\r\n\"%~dp0broadsword-game.exe\" --manifest \"%~dp0export_manifest.json\"\r\n"
+        } else {
+            "#!/bin/sh\nset -eu\nDIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$DIR/broadsword-game\" --manifest \"$DIR/export_manifest.json\" \"$@\"\n"
+        };
+        let launcher_path = out_dir.join(session::LAUNCHER_SCRIPT_NAME);
+        std::fs::write(&launcher_path, launcher_body.as_bytes()).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&launcher_path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| {
+                    format!(
+                        "failed to set execute permission on {}: {e}",
+                        launcher_path.display()
+                    )
+                })?;
+        }
         manifest_entries.push((
-            "launch_playtest.bat",
+            session::LAUNCHER_SCRIPT_NAME,
             "launcher",
-            bat_body.as_bytes().to_vec(),
+            launcher_body.as_bytes().to_vec(),
         ));
 
         let mut manifest = String::new();
@@ -5710,7 +5763,11 @@ impl DesktopStudioApp {
         if let Some((name, size, sha)) = bundled_exe {
             let _ = writeln!(out, "    \"present\": true,");
             let _ = writeln!(out, "    \"file_name\": {},", json_escape(name));
-            let _ = writeln!(out, "    \"package_path\": \"broadsword-game.exe\",");
+            let _ = writeln!(
+                out,
+                "    \"package_path\": {},",
+                json_escape(session::GAME_EXE_PACKAGE_NAME)
+            );
             let _ = writeln!(out, "    \"size_bytes\": {size},");
             let _ = writeln!(out, "    \"sha256\": {}", json_escape(sha));
         } else {
@@ -5866,11 +5923,7 @@ pub fn resolve_broadsword_game_exe(exe_override: Option<&Path>) -> Result<PathBu
             p.display()
         ));
     }
-    let names = if cfg!(windows) {
-        ["broadsword-game.exe", "broadsword-game"]
-    } else {
-        ["broadsword-game", "broadsword-game.exe"]
-    };
+    let names = [session::GAME_EXE_PACKAGE_NAME];
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     let cur_exe = std::env::current_exe().ok();
     let is_release = cur_exe
@@ -5919,7 +5972,11 @@ pub fn resolve_broadsword_game_exe(exe_override: Option<&Path>) -> Result<PathBu
             }
         }
     }
-    Err("standalone broadsword-game.exe not found (refusing to package broadsword-studio.exe or ship executable.present=false)".to_string())
+    Err(format!(
+        "standalone {} not found (refusing to package {} or ship executable.present=false)",
+        session::GAME_EXE_PACKAGE_NAME,
+        session::STUDIO_EXE_NAME
+    ))
 }
 
 /// Bundles a self-contained, relocatable game package (`assets/` + optional executable + `%~dp0`

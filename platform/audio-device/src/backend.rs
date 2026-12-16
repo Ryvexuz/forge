@@ -1,7 +1,12 @@
-//! Audio device backend trait and physical loopback fail-closed guard.
+//! Audio device backend selection and physical loopback fail-closed guard.
 //!
-//! Never substitutes an OS software loopback or emits microphone/speaker audio automatically
-//! without explicit physical endpoint calibration approved by the operator.
+//! Qualification never substitutes software loopback or opens uncalibrated endpoints.
+//! Explicit playback opens only the default output and cannot qualify a loopback.
+
+#[cfg(target_os = "linux")]
+mod sdl;
+#[cfg(target_os = "linux")]
+pub use sdl::Playback;
 
 use std::fmt;
 
@@ -12,6 +17,7 @@ pub enum BackendError {
     UncalibratedEndpoints { input: String, output: String },
     UnsupportedBackend(String),
     InvalidSyntheticProfile,
+    InvalidPlaybackProfile,
 }
 
 impl fmt::Display for BackendError {
@@ -24,6 +30,7 @@ impl fmt::Display for BackendError {
             Self::UnsupportedBackend(b) => {
                 write!(f, "audio backend `{b}` requires hardware qualification")
             }
+            Self::InvalidPlaybackProfile => write!(f, "invalid SDL3 f32 playback profile"),
             Self::InvalidSyntheticProfile => {
                 write!(f, "unsupported synthetic f32 transport profile")
             }
@@ -37,6 +44,9 @@ impl std::error::Error for BackendError {}
 pub enum Request {
     Configured,
     Synthetic,
+    /// Ordinary output only. Never opens the configured measurement endpoints.
+    #[cfg(target_os = "linux")]
+    Playback,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,24 +63,47 @@ pub struct Backend {
 /// The memory transport must be selected explicitly. A missing physical
 /// backend never falls back to the synthetic path.
 pub fn select(cfg: &AudioDeviceConfig, request: Request) -> Result<Backend, BackendError> {
-    if request == Request::Synthetic {
-        if cfg.sample_format != "f32"
-            || !(1..=32).contains(&cfg.channels)
-            || cfg.sample_rate == 0
-            || cfg.buffer_frames == 0
-            || cfg.ring_capacity_frames / 2 < cfg.buffer_frames as usize
-        {
-            return Err(BackendError::InvalidSyntheticProfile);
+    let valid_f32 = cfg.sample_format == "f32"
+        && (1..=32).contains(&cfg.channels)
+        && cfg.sample_rate > 0
+        && cfg.buffer_frames > 0
+        && cfg.ring_capacity_frames / 2 >= cfg.buffer_frames as usize;
+    let route = |name, input, output| Backend {
+        name,
+        input,
+        output,
+        sample_rate: cfg.sample_rate,
+        channels: cfg.channels,
+        buffer_frames: cfg.buffer_frames,
+        ring_capacity_frames: cfg.ring_capacity_frames,
+    };
+    match request {
+        Request::Synthetic => {
+            if !valid_f32 {
+                return Err(BackendError::InvalidSyntheticProfile);
+            }
+            return Ok(route(
+                "synthetic-interleaved-f32",
+                "memory-capture",
+                "memory-render",
+            ));
         }
-        return Ok(Backend {
-            name: "synthetic-interleaved-f32",
-            input: "memory-capture",
-            output: "memory-render",
-            sample_rate: cfg.sample_rate,
-            channels: cfg.channels,
-            buffer_frames: cfg.buffer_frames,
-            ring_capacity_frames: cfg.ring_capacity_frames,
-        });
+        #[cfg(target_os = "linux")]
+        Request::Playback => {
+            // SDL3 supports 1..=8 channels and takes signed int byte counts.
+            let bytes = cfg
+                .ring_capacity_frames
+                .checked_mul(usize::from(cfg.channels) * size_of::<f32>());
+            if !valid_f32
+                || cfg.channels > 8
+                || cfg.sample_rate > i32::MAX as u32
+                || bytes.is_none_or(|n| n > cfg.capture_max_bytes || n > i32::MAX as usize)
+            {
+                return Err(BackendError::InvalidPlaybackProfile);
+            }
+            return Ok(route("sdl3-playback", "none", "default"));
+        }
+        Request::Configured => {}
     }
 
     if cfg.backend != "wasapi-exclusive" {

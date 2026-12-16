@@ -11,8 +11,8 @@ Node `1.1` Window and Input platform crate (`groups/shell/window-input`, std-onl
 Set `FORGE_SDL3_DIR` to the absolute library directory in the source-built
 Broadsword SDL3 SDK (`release-3.4.22`). It must contain `libSDL3.so.0`. The loader
 uses only that directory and reports an error if the SDK is missing. Leave
-`SDL_DYNAMIC_API` unset. The planned winit alternative would require an explicit
-backend decision. There is no automatic fallback.
+`SDL3_DYNAMIC_API` and `SDL_DYNAMIC_API` unset. The planned winit alternative
+would require an explicit backend decision. There is no automatic fallback.
 
 Open, pump, and drop every window on the process main thread. SDL video belongs
 to the first initializing thread for the rest of the process. Pump each window

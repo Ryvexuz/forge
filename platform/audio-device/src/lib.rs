@@ -1,5 +1,5 @@
 //! Low-latency full-duplex audio device verification, ring transport, rational latency math,
-//! continuity monitoring, and evidence gating (Node 1.10, std-only).
+//! continuity monitoring, and evidence gating (Node 1.10). Linux playback uses the configured SDL3 SDK.
 
 pub mod backend;
 pub mod config;

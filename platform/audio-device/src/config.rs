@@ -199,13 +199,17 @@ pub fn validate_safe_relative_path(key: &str, raw: &str) -> Result<(), ConfigErr
 fn check_no_links(path: &Path) -> Result<(), ConfigError> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| ConfigError::Io(e.to_string()))?;
     if meta.file_type().is_symlink() {
-        return Err(ConfigError::SymlinkOrReparsePoint(path.display().to_string()));
+        return Err(ConfigError::SymlinkOrReparsePoint(
+            path.display().to_string(),
+        ));
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes() & 0x400 != 0 {
-            return Err(ConfigError::SymlinkOrReparsePoint(path.display().to_string()));
+            return Err(ConfigError::SymlinkOrReparsePoint(
+                path.display().to_string(),
+            ));
         }
     }
     if meta.len() > SETTINGS_MAX_BYTES as u64 {
@@ -254,10 +258,16 @@ pub fn parse_config_str(text: &str) -> Result<AudioDeviceConfig, ConfigError> {
             continue;
         }
         let Some((raw_k, raw_v)) = stripped.split_once('=') else {
-            return Err(ConfigError::Syntax(format!("expected key = value, got `{stripped}`")));
+            return Err(ConfigError::Syntax(format!(
+                "expected key = value, got `{stripped}`"
+            )));
         };
         let key = raw_k.trim();
-        if key.is_empty() || key.contains('"') || key.contains('\'') || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if key.is_empty()
+            || key.contains('"')
+            || key.contains('\'')
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             return Err(ConfigError::Syntax(format!("invalid key token `{key}`")));
         }
         if !EXPECTED_KEYS.contains(&key) {
@@ -355,7 +365,9 @@ pub fn parse_config_str(text: &str) -> Result<AudioDeviceConfig, ConfigError> {
     if soak_timeout_seconds < min_soak_timeout {
         return Err(ConfigError::InvalidValue {
             key: "audio_device_soak_timeout_seconds".into(),
-            detail: format!("soak_timeout_seconds={soak_timeout_seconds} <= warmup+soak+shutdown={min_soak_timeout}"),
+            detail: format!(
+                "soak_timeout_seconds={soak_timeout_seconds} <= warmup+soak+shutdown={min_soak_timeout}"
+            ),
         });
     }
     if test_timeout_seconds == 0 || latency_timeout_seconds == 0 {
@@ -366,12 +378,13 @@ pub fn parse_config_str(text: &str) -> Result<AudioDeviceConfig, ConfigError> {
     }
 
     let sample_rate_u64 = get_u64("audio_device_sample_rate")?;
-    let sample_rate = u32::try_from(sample_rate_u64).ok().filter(|&r| r > 0).ok_or_else(|| {
-        ConfigError::InvalidValue {
+    let sample_rate = u32::try_from(sample_rate_u64)
+        .ok()
+        .filter(|&r| r > 0)
+        .ok_or_else(|| ConfigError::InvalidValue {
             key: "audio_device_sample_rate".into(),
             detail: "invalid sample rate".into(),
-        }
-    })?;
+        })?;
     let channels = u16::try_from(get_u64("audio_device_channels")?)
         .ok()
         .filter(|&c| (1..=32).contains(&c))
@@ -415,11 +428,12 @@ pub fn parse_config_str(text: &str) -> Result<AudioDeviceConfig, ConfigError> {
             key: "audio_device_min_probes".into(),
             detail: "min_probes must be > 0".into(),
         })?;
-    let drift_ppm_max = u32::try_from(get_u64("audio_device_drift_ppm_max")?)
-        .map_err(|_| ConfigError::InvalidValue {
+    let drift_ppm_max = u32::try_from(get_u64("audio_device_drift_ppm_max")?).map_err(|_| {
+        ConfigError::InvalidValue {
             key: "audio_device_drift_ppm_max".into(),
             detail: "overflow".into(),
-        })?;
+        }
+    })?;
     let corr_min_ratio = get_f64("audio_device_corr_min_ratio")?;
     if !(0.1..=1.0).contains(&corr_min_ratio) {
         return Err(ConfigError::InvalidValue {
