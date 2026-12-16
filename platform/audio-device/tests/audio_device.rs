@@ -49,42 +49,90 @@ fn valid_config_text() -> String {
 #[test]
 fn device_config_rejects_invalid_and_hostile() {
     let base = valid_config_text();
-    let cfg = load_from_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("broadsword.toml")).unwrap();
+    let cfg =
+        load_from_path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("broadsword.toml")).unwrap();
     assert_eq!(cfg.round_trip_limit_ns, 10_000_000);
     assert_eq!(cfg.soak_seconds, 3600);
     assert_eq!(cfg.allowed_dropouts, 0);
 
     // Weakened acceptance rules must fail.
     let too_slow = base.replace("10000000", "10000001");
-    assert!(matches!(parse_config_str(&too_slow), Err(ConfigError::WeakenedProfile(_))));
+    assert!(matches!(
+        parse_config_str(&too_slow),
+        Err(ConfigError::WeakenedProfile(_))
+    ));
 
-    let short_soak = base.replace("audio_device_soak_seconds = 3600", "audio_device_soak_seconds = 3599");
-    assert!(matches!(parse_config_str(&short_soak), Err(ConfigError::WeakenedProfile(_))));
+    let short_soak = base.replace(
+        "audio_device_soak_seconds = 3600",
+        "audio_device_soak_seconds = 3599",
+    );
+    assert!(matches!(
+        parse_config_str(&short_soak),
+        Err(ConfigError::WeakenedProfile(_))
+    ));
 
-    let allow_drop = base.replace("audio_device_allowed_dropouts = 0", "audio_device_allowed_dropouts = 1");
-    assert!(matches!(parse_config_str(&allow_drop), Err(ConfigError::WeakenedProfile(_))));
+    let allow_drop = base.replace(
+        "audio_device_allowed_dropouts = 0",
+        "audio_device_allowed_dropouts = 1",
+    );
+    assert!(matches!(
+        parse_config_str(&allow_drop),
+        Err(ConfigError::WeakenedProfile(_))
+    ));
 
     // Duplicate & unknown keys, quoted lookalikes, missing keys, non-finite floats, zero capacity.
     let dup = format!("{base}\naudio_device_channels = 2\n");
-    assert!(matches!(parse_config_str(&dup), Err(ConfigError::DuplicateKey(_))));
+    assert!(matches!(
+        parse_config_str(&dup),
+        Err(ConfigError::DuplicateKey(_))
+    ));
 
     let unk = format!("{base}\naudio_device_extra = 1\n");
-    assert!(matches!(parse_config_str(&unk), Err(ConfigError::UnknownKey(_))));
+    assert!(matches!(
+        parse_config_str(&unk),
+        Err(ConfigError::UnknownKey(_))
+    ));
 
-    let nan_level = base.replace("audio_device_probe_level = 0.25", "audio_device_probe_level = NaN");
-    assert!(matches!(parse_config_str(&nan_level), Err(ConfigError::InvalidValue { .. })));
+    let nan_level = base.replace(
+        "audio_device_probe_level = 0.25",
+        "audio_device_probe_level = NaN",
+    );
+    assert!(matches!(
+        parse_config_str(&nan_level),
+        Err(ConfigError::InvalidValue { .. })
+    ));
 
-    let zero_cap = base.replace("audio_device_ring_capacity_frames = 4096", "audio_device_ring_capacity_frames = 0");
-    assert!(matches!(parse_config_str(&zero_cap), Err(ConfigError::InvalidValue { .. })));
+    let zero_cap = base.replace(
+        "audio_device_ring_capacity_frames = 4096",
+        "audio_device_ring_capacity_frames = 0",
+    );
+    assert!(matches!(
+        parse_config_str(&zero_cap),
+        Err(ConfigError::InvalidValue { .. })
+    ));
 
     // Oversized config fails before reading full stream.
     let huge = "#".repeat(SETTINGS_MAX_BYTES + 1);
-    assert!(matches!(parse_config_str(&huge), Err(ConfigError::OversizedFile { .. })));
+    assert!(matches!(
+        parse_config_str(&huge),
+        Err(ConfigError::OversizedFile { .. })
+    ));
 
     // Unsafe relative paths rejected (Windows reserved device names, drive/UNC/traversal/ADS).
-    for bad in ["../esc", "/abs", "\\\\server\\share", "dir:stream", "CON", "nul.txt", "COM1"] {
+    for bad in [
+        "../esc",
+        "/abs",
+        "\\\\server\\share",
+        "dir:stream",
+        "CON",
+        "nul.txt",
+        "COM1",
+    ] {
         assert!(
-            matches!(validate_safe_relative_path("k", bad), Err(ConfigError::UnsafePath { .. })),
+            matches!(
+                validate_safe_relative_path("k", bad),
+                Err(ConfigError::UnsafePath { .. })
+            ),
             "expected unsafe path rejection for `{bad}`"
         );
     }
@@ -109,7 +157,10 @@ fn round_trip_reference_and_gate_edges() {
         assert_eq!(got, expected, "reference edge case `{name}` failed");
     }
 
-    assert!(matches!(summarize_probes(&[], 48_000, 10_000_000), Err(LatencyError::EmptyProbes)));
+    assert!(matches!(
+        summarize_probes(&[], 48_000, 10_000_000),
+        Err(LatencyError::EmptyProbes)
+    ));
     assert!(matches!(
         is_strictly_under_limit_rational(u64::MAX, 1, 0, 48_000, 10_000_000),
         Err(LatencyError::ArithmeticOverflow)
@@ -149,7 +200,11 @@ fn round_trip_reference_and_gate_edges() {
         clock_unc_ns: 0,
     }];
     // 479 + 1 = 480 samples at 48 kHz = exactly 10_000_000 ns -> fails strict < 10_000_000.
-    assert!(!summarize_probes(&probes, 48_000, 10_000_000).unwrap().all_within_limit);
+    assert!(
+        !summarize_probes(&probes, 48_000, 10_000_000)
+            .unwrap()
+            .all_within_limit
+    );
 }
 
 #[test]
@@ -170,7 +225,11 @@ fn realtime_bounds_and_lifecycle() {
         drop(guard);
     }
     IN_CALLBACK.with(|c| c.set(false));
-    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 0, "callback performed heap allocations!");
+    assert_eq!(
+        ALLOC_CALLS.load(Ordering::SeqCst),
+        0,
+        "callback performed heap allocations!"
+    );
     assert_eq!(out, input);
 
     // Full / overflow & empty / underflow latch error explicitly.
@@ -211,43 +270,83 @@ fn continuity_rejects_injected_faults() {
 
     let mut del = clean.clone();
     del.observed_frames -= 1;
-    assert!(evaluate_continuity(&del).faults.contains(&ContinuityFault::FrameCountMismatch));
+    assert!(
+        evaluate_continuity(&del)
+            .faults
+            .contains(&ContinuityFault::FrameCountMismatch)
+    );
 
     let mut dup_frame = clean.clone();
     dup_frame.observed_frames += 1;
-    assert!(evaluate_continuity(&dup_frame).faults.contains(&ContinuityFault::FrameCountMismatch));
+    assert!(
+        evaluate_continuity(&dup_frame)
+            .faults
+            .contains(&ContinuityFault::FrameCountMismatch)
+    );
 
     let mut xrun = clean.clone();
     xrun.driver_xruns = 1;
-    assert!(evaluate_continuity(&xrun).faults.contains(&ContinuityFault::DriverXrun));
+    assert!(
+        evaluate_continuity(&xrun)
+            .faults
+            .contains(&ContinuityFault::DriverXrun)
+    );
 
     let mut ovf = clean.clone();
     ovf.ring_overflows = 1;
-    assert!(evaluate_continuity(&ovf).faults.contains(&ContinuityFault::RingOverflow));
+    assert!(
+        evaluate_continuity(&ovf)
+            .faults
+            .contains(&ContinuityFault::RingOverflow)
+    );
 
     let mut missing_probe = clean.clone();
     missing_probe.probe_slots.pop();
-    assert!(evaluate_continuity(&missing_probe).faults.contains(&ContinuityFault::MissingProbe));
+    assert!(
+        evaluate_continuity(&missing_probe)
+            .faults
+            .contains(&ContinuityFault::MissingProbe)
+    );
 
     let mut ts_reg = clean.clone();
     ts_reg.monotonic_timestamps_ns[7] = ts_reg.monotonic_timestamps_ns[6];
-    assert!(evaluate_continuity(&ts_reg).faults.contains(&ContinuityFault::TimestampRegression));
+    assert!(
+        evaluate_continuity(&ts_reg)
+            .faults
+            .contains(&ContinuityFault::TimestampRegression)
+    );
 
     let mut drift = clean.clone();
     drift.drift_ppm = 151;
-    assert!(evaluate_continuity(&drift).faults.contains(&ContinuityFault::OutOfBandDrift));
+    assert!(
+        evaluate_continuity(&drift)
+            .faults
+            .contains(&ContinuityFault::OutOfBandDrift)
+    );
 
     let mut lost = clean.clone();
     lost.device_lost = true;
-    assert!(evaluate_continuity(&lost).faults.contains(&ContinuityFault::DeviceLoss));
+    assert!(
+        evaluate_continuity(&lost)
+            .faults
+            .contains(&ContinuityFault::DeviceLoss)
+    );
 
     let mut interrupted = clean.clone();
     interrupted.interrupted = true;
-    assert!(evaluate_continuity(&interrupted).faults.contains(&ContinuityFault::InterruptedCapture));
+    assert!(
+        evaluate_continuity(&interrupted)
+            .faults
+            .contains(&ContinuityFault::InterruptedCapture)
+    );
 
     let mut no_tel = clean;
     no_tel.telemetry_complete = false;
-    assert!(evaluate_continuity(&no_tel).faults.contains(&ContinuityFault::UnsupportedTelemetry));
+    assert!(
+        evaluate_continuity(&no_tel)
+            .faults
+            .contains(&ContinuityFault::UnsupportedTelemetry)
+    );
 }
 
 #[test]

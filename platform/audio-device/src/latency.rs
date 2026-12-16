@@ -47,7 +47,9 @@ impl fmt::Display for LatencyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyProbes => write!(f, "latency evaluation failed: zero valid probes"),
-            Self::InvalidRateOrLimit => write!(f, "invalid sample rate or latency limit (must be > 0)"),
+            Self::InvalidRateOrLimit => {
+                write!(f, "invalid sample rate or latency limit (must be > 0)")
+            }
             Self::ArithmeticOverflow => write!(f, "rational latency arithmetic overflow"),
             Self::AmbiguousProbePeak { slot } => {
                 write!(f, "ambiguous probe peak at slot {slot}")
@@ -84,7 +86,9 @@ pub fn is_strictly_under_limit_rational(
     let lhs_b = u128::from(clock_unc_ns)
         .checked_mul(sr)
         .ok_or(LatencyError::ArithmeticOverflow)?;
-    let lhs = lhs_a.checked_add(lhs_b).ok_or(LatencyError::ArithmeticOverflow)?;
+    let lhs = lhs_a
+        .checked_add(lhs_b)
+        .ok_or(LatencyError::ArithmeticOverflow)?;
     let rhs = u128::from(limit_ns)
         .checked_mul(sr)
         .ok_or(LatencyError::ArithmeticOverflow)?;
@@ -130,8 +134,10 @@ pub fn evaluate_probe(
 
     Ok(ProbeVerdict {
         slot: probe.slot,
-        measured_ns_floor: u64::try_from(measured_ns_128).map_err(|_| LatencyError::ArithmeticOverflow)?,
-        uncertainty_ns_ceil: u64::try_from(unc_ns_128).map_err(|_| LatencyError::ArithmeticOverflow)?,
+        measured_ns_floor: u64::try_from(measured_ns_128)
+            .map_err(|_| LatencyError::ArithmeticOverflow)?,
+        uncertainty_ns_ceil: u64::try_from(unc_ns_128)
+            .map_err(|_| LatencyError::ArithmeticOverflow)?,
         upper_bound_ns_ceil: u64::try_from(ub_128).map_err(|_| LatencyError::ArithmeticOverflow)?,
         within_strict_limit,
     })
@@ -216,7 +222,9 @@ pub fn estimate_correlation_delay(
     }
 
     if best_score < min_corr_ratio || (second_score > 0.0 && (best_score - second_score) < 0.05) {
-        return Err(LatencyError::AmbiguousProbePeak { slot: best_lag as u32 });
+        return Err(LatencyError::AmbiguousProbePeak {
+            slot: best_lag as u32,
+        });
     }
     Ok(best_lag as u64)
 }

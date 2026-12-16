@@ -55,7 +55,11 @@ impl<T: Copy + Default> SpscRingInner<T> {
     unsafe fn push_slice_unchecked(&self, items: &[T]) -> usize {
         let h = self.head.load(Ordering::Acquire);
         let t = self.tail.load(Ordering::Relaxed);
-        let used = if t >= h { t - h } else { self.mask_len - (h - t) };
+        let used = if t >= h {
+            t - h
+        } else {
+            self.mask_len - (h - t)
+        };
         let free = (self.mask_len - 1) - used;
         let n = items.len().min(free);
         if n < items.len() {
@@ -80,7 +84,11 @@ impl<T: Copy + Default> SpscRingInner<T> {
     unsafe fn pop_slice_unchecked(&self, dst: &mut [T]) -> usize {
         let t = self.tail.load(Ordering::Acquire);
         let h = self.head.load(Ordering::Relaxed);
-        let avail = if t >= h { t - h } else { self.mask_len - (h - t) };
+        let avail = if t >= h {
+            t - h
+        } else {
+            self.mask_len - (h - t)
+        };
         let n = dst.len().min(avail);
         if n < dst.len() {
             self.underflows.fetch_add(1, Ordering::Relaxed);

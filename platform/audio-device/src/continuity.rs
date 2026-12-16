@@ -108,7 +108,12 @@ pub fn evaluate_continuity(sample: &ContinuitySample) -> ContinuityReport {
 
     // Keep the clean path allocation-free. On a gap, compare identities and
     // ordering separately so later valid slots don't all count as reordered.
-    if sample.probe_slots.iter().copied().ne(0..sample.expected_probes) {
+    if sample
+        .probe_slots
+        .iter()
+        .copied()
+        .ne(0..sample.expected_probes)
+    {
         let mut seen = std::collections::BTreeSet::new();
         let mut previous = None;
         let mut unexpected = 0_u64;

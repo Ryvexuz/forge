@@ -6,7 +6,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::config::{AudioDeviceConfig, MAX_ALLOWED_DROPOUTS, MAX_ALLOWED_ROUND_TRIP_LIMIT_NS, MIN_REQUIRED_SOAK_SECONDS};
+use crate::config::{
+    AudioDeviceConfig, MAX_ALLOWED_DROPOUTS, MAX_ALLOWED_ROUND_TRIP_LIMIT_NS,
+    MIN_REQUIRED_SOAK_SECONDS,
+};
 
 pub const RECORD_HEADER: &str = "audio_device_record v1";
 pub const RECORD_FOOTER: &str = "END audio_device_record v1";
@@ -98,7 +101,9 @@ impl fmt::Display for VerdictError {
             Self::MissingField(k) => write!(f, "missing evidence field `{k}`"),
             Self::BadFieldValue(m) => write!(f, "invalid evidence value: {m}"),
             Self::StaleOrMismatchedRun(m) => write!(f, "stale or mismatched run: {m}"),
-            Self::UncalibratedOrIncomplete(m) => write!(f, "uncalibrated or incomplete evidence: {m}"),
+            Self::UncalibratedOrIncomplete(m) => {
+                write!(f, "uncalibrated or incomplete evidence: {m}")
+            }
             Self::FailedThreshold(m) => write!(f, "evidence failed acceptance gate: {m}"),
         }
     }
@@ -180,7 +185,11 @@ affected_events={}\n\
     }
 
     pub fn parse_wire(text: &str) -> Result<Self, VerdictError> {
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
         if lines.len() < 3 || lines[0] != RECORD_HEADER || lines[lines.len() - 1] != RECORD_FOOTER {
             return Err(VerdictError::MalformedHeaderOrFooter);
         }
