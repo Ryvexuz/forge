@@ -28,9 +28,11 @@ use std::fmt;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, Weak};
 
 pub(crate) static WGPU_INIT_LOCK: Mutex<()> = Mutex::new(());
+static GPU_CONTEXTS_CREATED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static WARP_EXEC_LOCK: Mutex<()> = Mutex::new(());
 static SHARED_CONTEXT_CACHE: Mutex<Vec<Weak<GpuContext>>> = Mutex::new(Vec::new());
 static VK_FILTER_INIT: Once = Once::new();
@@ -847,6 +849,7 @@ impl GpuContext {
         ))
         .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
 
+        GPU_CONTEXTS_CREATED.fetch_add(1, Ordering::Relaxed);
         let ctx = Self {
             backend: adapter_info.backend,
             adapter_info,
@@ -914,34 +917,38 @@ pub fn shared_context() -> Result<Arc<GpuContext>, GpuError> {
 }
 
 /// Returns a shared [`GpuContext`] compatible with `options`, creating one if none is active.
+///
+/// The cache lock is held across lookup, creation and insertion, so concurrent first callers
+/// build exactly one context. Building outside the lock let each racer open its own
+/// `wgpu::Instance` and device and drop the losers' copies at once, so `vkDestroyDevice` ran
+/// while the winner was already creating labeled objects. Vulkan-Loader 1.4.341 frees the loader
+/// device under a different mutex than `vkSetDebugUtilsObjectNameEXT` uses to walk the device
+/// list, so that overlap was a use-after-free (SIGSEGV in `loader_get_icd_and_device`; fixed
+/// upstream by Vulkan-Loader commit 5ee27b30).
+/// Lock order is cache, then `WGPU_INIT_LOCK` (taken by `GpuContext::new` and `Drop`).
 pub fn shared_context_with(options: GpuContextOptions) -> Result<Arc<GpuContext>, GpuError> {
-    {
-        let mut cache = SHARED_CONTEXT_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.retain(|w| w.strong_count() > 0);
-        for weak in cache.iter() {
-            if let Some(ctx) = weak.upgrade()
-                && context_matches_options(&ctx, &options) {
-                    return Ok(ctx);
-                }
-        }
-    }
-
-    let ctx = Arc::new(GpuContext::new(options.clone())?);
     let mut cache = SHARED_CONTEXT_CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     cache.retain(|w| w.strong_count() > 0);
-    // Double-check in case another thread created a compatible context concurrently.
     for weak in cache.iter() {
-        if let Some(existing) = weak.upgrade()
-            && context_matches_options(&existing, &options) {
-                return Ok(existing);
-            }
+        if let Some(ctx) = weak.upgrade()
+            && context_matches_options(&ctx, &options)
+        {
+            return Ok(ctx);
+        }
     }
+
+    let ctx = Arc::new(GpuContext::new(options)?);
     cache.push(Arc::downgrade(&ctx));
     Ok(ctx)
+}
+
+/// Number of [`GpuContext`] devices opened in this process (each one is a `wgpu` instance and
+/// device). Lets callers check that shared-context reuse did not open throwaway devices.
+#[must_use]
+pub fn gpu_contexts_created() -> u64 {
+    GPU_CONTEXTS_CREATED.load(Ordering::Relaxed)
 }
 
 /// Enumerates all available `wgpu` adapters across Vulkan and DX12 (plus GL if explicitly configured).
