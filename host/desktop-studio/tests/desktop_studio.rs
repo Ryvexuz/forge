@@ -85,7 +85,12 @@ fn smoke_session_covers_all_9_studios_zero_copy_win32() {
     );
     assert!(report.gpu_active, "expected GPU VisBuffer active");
     #[cfg(target_os = "linux")]
-    assert_eq!(report.presenter_mode, "headless-cpu");
+    {
+        assert_eq!(report.window_backend, "headless");
+        assert_eq!(report.presenter_mode, "headless-cpu");
+    }
+    #[cfg(windows)]
+    assert_eq!(report.window_backend, "win32");
     assert!(!report.last_uri.is_empty());
 }
 
@@ -2082,12 +2087,15 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
         Placement::Headless,
     )
     .expect("headless Win32Window opens on Linux");
+    assert_eq!(headless.backend_name(), "headless");
     assert_eq!(headless.presenter_mode(), PresenterMode::HeadlessCpu);
     assert_eq!(headless.presenter_mode().as_str(), "headless-cpu");
     assert_eq!(headless.presenter_adapter_name(), None);
     assert_eq!(headless.hwnd(), 0);
     assert!(headless.is_open());
     assert!(headless.pump().is_empty());
+    headless.set_text_capture(true);
+    headless.set_text_capture(false);
 
     let mut app = DesktopStudioApp::new();
     let _ = app.step_and_render().expect("render succeeds");
@@ -2111,6 +2119,7 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
         Placement::OffScreen,
     )
     .expect("OffScreen maps to Headless in Win32Window on Linux");
+    assert_eq!(offscreen.backend_name(), "headless");
     assert_eq!(offscreen.presenter_mode(), PresenterMode::HeadlessCpu);
     assert_eq!(offscreen.presenter_mode().as_str(), "headless-cpu");
     offscreen

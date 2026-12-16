@@ -4635,6 +4635,7 @@ pub struct SmokeReport {
     pub max_far_voxels: usize,
     pub sculpt_refits: u64,
     pub gpu_active: bool,
+    pub window_backend: String,
     pub presenter_mode: String,
     pub presenter_adapter: String,
     pub ui_composite_us: u64,
@@ -4846,6 +4847,7 @@ pub fn run_smoke_session_with_options(
         max_far_voxels,
         sculpt_refits: app.sculpt_refit_count,
         gpu_active: app.use_gpu_visbuffer,
+        window_backend: window.backend_name().to_string(),
         presenter_mode: window.presenter_mode().as_str().to_string(),
         presenter_adapter: window
             .presenter_adapter_name()
@@ -5021,6 +5023,13 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         VIEWPORT_HEIGHT,
         Placement::Normal,
     )?;
+    eprintln!(
+        "broadsword_studio: window={} presenter_mode={} size={}x{}",
+        window.backend_name(),
+        window.presenter_mode().as_str(),
+        VIEWPORT_WIDTH,
+        VIEWPORT_HEIGHT
+    );
     if let Some(p) = session_path
         && p.is_file()
     {

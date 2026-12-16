@@ -314,6 +314,12 @@ impl Win32Window {
         self.inner.as_ref().map_or(0, DesktopWindow::hwnd)
     }
 
+    pub fn backend_name(&self) -> &'static str {
+        self.inner
+            .as_ref()
+            .map_or("headless", DesktopWindow::backend_name)
+    }
+
     pub const fn presenter_mode(&self) -> PresenterMode {
         self.presenter_mode
     }
@@ -334,6 +340,9 @@ impl Win32Window {
 
     pub fn set_text_capture(&self, enabled: bool) {
         self.text_capture.store(enabled, Ordering::Relaxed);
+        if let Some(ref inner) = self.inner {
+            inner.set_text_input(enabled);
+        }
     }
 
     pub fn pump(&mut self) -> Vec<HostEvent> {
