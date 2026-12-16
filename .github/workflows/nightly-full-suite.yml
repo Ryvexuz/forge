@@ -1,0 +1,109 @@
+# Nightly full Forge Windows suite. Runs the complete build-test job that used to run on every
+# push/PR, unchanged: build + workspace tests + native integration suite verification (zero skips).
+# Push/PR CI (ci.yml) runs only the quick lib/unit tests; this workflow is the daily full check.
+name: nightly full Windows suite
+
+on:
+  schedule:
+    - cron: "17 9 * * *"  # 09:17 UTC = 01:17 PST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-full-windows-suite:
+    name: NIGHTLY full Windows suite (build + workspace tests + native integration suites, zero skips)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: projects/forge
+      - name: Verify pinned Rust toolchain
+        working-directory: projects/forge
+        run: |
+          rustc --version
+          cargo --version
+      - name: Git identity (some tests make commits)
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+      - name: FFmpeg & zstd fallback (pinned Chocolatey versions)
+        shell: pwsh
+        run: |
+          choco install ffmpeg --version=9.1.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
+          if ($tarVer -notmatch 'zstd') {
+            choco install zstandard --version=1.6.0.20261206 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Stage Forge CI native & scratch directories
+        shell: pwsh
+        run: |
+          # native_deps and both Windows bridge builders need the same parent SDK root.
+          # Reuse Forge's package paths. --manifest below points back into the checkout.
+          Copy-Item -LiteralPath projects/forge/forge.toml -Destination "$env:GITHUB_WORKSPACE\broadsword.toml"
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\scratch", "$env:GITHUB_WORKSPACE\build", "$env:GITHUB_WORKSPACE\shared\native" | Out-Null
+          $nativeRoot = (Resolve-Path "$env:GITHUB_WORKSPACE\shared\native").Path
+          $scratch = (Resolve-Path "$env:GITHUB_WORKSPACE\scratch").Path
+          $targetDir = (Resolve-Path "$env:GITHUB_WORKSPACE\build").Path
+          "FORGE_NATIVE_ROOT=$nativeRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "FORGE_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Restore native dependencies
+        id: native-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ github.workspace }}/shared/native
+          key: native-${{ runner.os }}-${{ hashFiles('projects/forge/native/manifest.toml', 'projects/forge/scripts/native_deps.py') }}
+          restore-keys: |
+            native-${{ runner.os }}-
+      - name: Cache Cargo target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: projects/forge -> ../../build
+          prefix-key: win-build-test
+      - name: Provision native dependencies (SHA-256 + License Gate)
+        shell: pwsh
+        run: |
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml verify-manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch oidn
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch embree
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Bridge builders and debugger tests can add files outside the SDK receipts.
+      - name: Cache verified SDKs before building bridges
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ github.workspace }}/shared/native
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
+      - name: Build OCIO C-ABI bridge
+        shell: pwsh
+        run: |
+          python -I projects/forge/platform/color/native/build_bridge.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build OCCT C-ABI bridge
+        shell: pwsh
+        run: |
+          python -I projects/forge/domains/cad/brep-kernel/native/build_bridge.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build
+        working-directory: projects/forge
+        run: cargo build --locked --workspace --all-targets
+      - name: Test workspace & verify native integration suites (single pass, zero skips)
+        working-directory: projects/forge
+        shell: pwsh
+        run: |
+          python -I -B scripts/test_check_native_suites.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -I -B scripts/check_native_suites.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
