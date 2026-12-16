@@ -1,5 +1,6 @@
 # CI for the forge workspace. No secrets, no deploy steps; third-party actions are pinned to full commit SHAs.
 # Toolchain pinned via rust-toolchain.toml (1.100.0 + rustfmt, clippy); Cargo.lock tracked for deterministic `--locked` builds.
+# Push/PR CI runs workspace lib/unit tests plus the checker self-test; the full workspace + native integration suite runs in nightly-full-suite.yml.
 name: ci
 
 on:
@@ -97,13 +98,13 @@ jobs:
       - name: Build
         working-directory: projects/forge
         run: cargo build --locked --workspace --all-targets
-      - name: Test workspace & verify native integration suites (single pass, zero skips)
+      - name: Quick tests (workspace lib/unit tests; full native suite runs nightly)
         working-directory: projects/forge
         shell: pwsh
         run: |
           python -I -B scripts/test_check_native_suites.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I -B scripts/check_native_suites.py
+          cargo test --locked --workspace --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   check-linux:
