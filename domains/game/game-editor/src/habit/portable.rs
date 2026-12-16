@@ -66,7 +66,16 @@ fn fingerprint(files: &Files) -> Vec<u8> {
 fn publish(path: &Path, files: &Files) -> Result<(), String> {
     fs::create_dir(path).map_err(|e| format!("choose a new directory: {e}"))?;
     let put = |name: &str, bytes: &[u8]| {
-        fs::File::create_new(path.join(name))
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(target_os = "linux")]
+        if name == PLAYER {
+            use std::os::unix::fs::OpenOptionsExt;
+            // The copied runtime needs execute permission, subject to umask.
+            options.mode(0o777);
+        }
+        options
+            .open(path.join(name))
             .and_then(|mut f| f.write_all(bytes))
             .map_err(|e| format!("{name}: {e}"))
     };
