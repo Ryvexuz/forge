@@ -508,17 +508,17 @@ impl Drop for Playback {
     }
 }
 
-/// Copies an SDL-owned C string, or names the failing call.
+/// Copies an SDL-owned C string; `None` for null.
 ///
 /// # Safety
 /// `text` must be null or a valid NUL-terminated string that outlives this call.
 unsafe fn owned(text: *const c_char) -> Option<String> {
-    // SAFETY: Checked for null; the caller guarantees validity.
-    (!text.is_null()).then(|| {
-        unsafe { CStr::from_ptr(text) }
-            .to_string_lossy()
-            .into_owned()
-    })
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: Non-null, and the caller guarantees a live NUL-terminated string.
+    let text = unsafe { CStr::from_ptr(text) };
+    Some(text.to_string_lossy().into_owned())
 }
 
 fn describe(

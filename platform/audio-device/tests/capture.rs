@@ -80,12 +80,16 @@ fn write_raw(path: &Path, samples: &[f32]) {
 /// later captured frame to follow it with no gap, repeat or reorder.
 fn assert_contiguous(source: &[f32], captured: &[f32]) -> usize {
     let first = captured
-        .chunks_exact(2)
-        .position(|f| f != [0.0, 0.0])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|f| *f != [0.0, 0.0])
         .expect("capture held only silence");
     let start = source
-        .chunks_exact(2)
-        .position(|f| f == &captured[first * 2..first * 2 + 2])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|f| f[..] == captured[first * 2..first * 2 + 2])
         .expect("first captured frame not in the source");
     let got = &captured[first * 2..];
     let want = &source[start * 2..start * 2 + got.len()];

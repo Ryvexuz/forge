@@ -58,7 +58,13 @@ fn in_child(case: &str) -> bool {
 }
 
 fn tone(block: &mut Block, index: usize) {
-    for (i, frame) in block.samples_mut().chunks_exact_mut(2).enumerate() {
+    for (i, frame) in block
+        .samples_mut()
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let t = (index * BLOCK + i) as f32 / RATE as f32;
         let v = 0.1 * (std::f32::consts::TAU * 220.0 * t).sin();
         frame.fill(v);
@@ -262,13 +268,17 @@ fn tracks64_device_output_matches_the_rendered_master() {
     let played = to_f32(&played, false);
     // The device may add whole silent frames before the stream starts.
     let lead = played
-        .chunks_exact(2)
-        .position(|f| f != [0.0, 0.0])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|f| *f != [0.0, 0.0])
         .expect("device output silent")
         * 2;
     let first = rendered
-        .chunks_exact(2)
-        .position(|f| f != [0.0, 0.0])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|f| *f != [0.0, 0.0])
         .unwrap()
         * 2;
     assert_eq!(
