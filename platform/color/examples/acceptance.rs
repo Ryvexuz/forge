@@ -454,7 +454,12 @@ fn find_broadsword_root() -> Result<PathBuf, String> {
 }
 
 fn find_compiled_artifact(root: &Path, lib_ident: &str) -> Option<PathBuf> {
-    let mut search_dirs = Vec::new();
+    let mut search_dirs = vec![
+        root.join("build").join("release"),
+        root.join("build").join("release").join("deps"),
+        root.join("build").join("debug"),
+        root.join("build").join("debug").join("deps"),
+    ];
     if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR")
         && !target_dir.is_empty()
     {
@@ -469,10 +474,6 @@ fn find_compiled_artifact(root: &Path, lib_ident: &str) -> Option<PathBuf> {
         root.join("target").join("release").join("deps"),
         root.join("target").join("debug"),
         root.join("target").join("debug").join("deps"),
-        root.join("build").join("release"),
-        root.join("build").join("release").join("deps"),
-        root.join("build").join("debug"),
-        root.join("build").join("debug").join("deps"),
     ]);
     let exact_names = [
         format!("lib{lib_ident}.rlib"),
@@ -707,7 +708,7 @@ fn run_self_check() -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_capture_dir(override_dir: Option<&Path>) -> PathBuf {
+fn resolve_capture_dir(root: &Path, override_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = override_dir {
         return dir.to_path_buf();
     }
@@ -716,9 +717,7 @@ fn resolve_capture_dir(override_dir: Option<&Path>) -> PathBuf {
     {
         return PathBuf::from(scratch).join("color-1.11");
     }
-    std::env::temp_dir()
-        .join("broadsword-scratch")
-        .join("color-1.11")
+    root.join("scratch").join("color-1.11")
 }
 
 fn build_ocio_native_reference_case(pipeline: &ColorPipeline) -> ReferenceCase {
@@ -801,7 +800,7 @@ fn run_all_apps(
     capture_dir_override: Option<&Path>,
 ) -> Result<(), String> {
     let root = find_broadsword_root()?;
-    let capture_dir = resolve_capture_dir(capture_dir_override);
+    let capture_dir = resolve_capture_dir(&root, capture_dir_override);
     fs::create_dir_all(&capture_dir)
         .map_err(|e| format!("failed creating {}: {e}", capture_dir.display()))?;
 
