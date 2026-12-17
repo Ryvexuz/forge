@@ -1,4 +1,4 @@
-use eda_pcb::fab::verify_assembly_csvs;
+use eda_pcb::{AssemblyVerificationReport, verify_assembly_csvs};
 use eda_pcb::{
     DesignRules, DrcViolationKind, EdaError, FabPackageOptions, FootprintPlacement,
     GerberPrimitive, KeepoutZone, Layer, MountingHole, PadDef, PadLayers, PadShape, PcbBoard,
@@ -937,18 +937,27 @@ fn export_assembly_from_disk(board: &PcbBoard, schematic: Option<&Schematic>) ->
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&dir).unwrap();
+    struct AssemblyDir<'a>(&'a std::path::Path);
+    impl Drop for AssemblyDir<'_> {
+        fn drop(&mut self) {
+            let result = fs::remove_dir_all(self.0);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+    let _cleanup = AssemblyDir(&dir);
     for (name, contents) in package.named_files() {
         fs::write(dir.join(name), contents).unwrap();
     }
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 13);
     let bom = fs::read_to_string(dir.join("bom.csv")).unwrap();
     let centroid = fs::read_to_string(dir.join("centroid.csv")).unwrap();
-    fs::remove_dir_all(dir).unwrap();
     (bom, centroid)
 }
 
 fn assert_assembly_mismatch(
-    result: Result<eda_pcb::fab::AssemblyVerificationReport, EdaError>,
+    result: Result<AssemblyVerificationReport, EdaError>,
     designator: &str,
     field: &str,
 ) {
@@ -992,6 +1001,86 @@ fn assembly_verifies_grouped_and_quoted_rows_in_any_order() {
         verify_assembly_csvs(&board, Some(&sch), &reordered, &reversed).unwrap(),
         report
     );
+    // Quoted final fields may end at CRLF or directly at EOF.
+    let quoted = reversed
+        .replace(",Top", ",\"Top\"")
+        .replace(",Bottom", ",\"Bottom\"");
+    assert_eq!(
+        verify_assembly_csvs(&board, Some(&sch), &bom, &quoted).unwrap(),
+        report
+    );
+}
+
+#[test]
+fn assembly_rejects_malformed_bom_quotes() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    verify_assembly_csvs(&board, Some(&sch), &bom, &centroid).unwrap();
+
+    // Stripping the misplaced quotes would leave the expected part data.
+    for (from, to, reason) in [
+        ("10k", "1\"0\"k", "unquoted field"),
+        ("10k", "10\"\"k", "unquoted field"),
+        ("10k", "\"10k\" ", "after closing quote"),
+        ("R1 R2", "\"R1\" R2", "after closing quote"),
+        ("\"100nF, 25V\"", "\"100nF, \"25V", "after closing quote"),
+        ("10k", "\"10k", "unterminated"),
+    ] {
+        let edited = bom.replace(from, to);
+        assert_assembly_mismatch(
+            verify_assembly_csvs(&board, Some(&sch), &edited, &centroid),
+            "bom.csv",
+            reason,
+        );
+    }
+}
+
+#[test]
+fn assembly_rejects_malformed_centroid_quotes() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    verify_assembly_csvs(&board, Some(&sch), &bom, &centroid).unwrap();
+    for (from, to, reason) in [
+        ("24.0000", "\"24\".0000", "after closing quote"),
+        ("10.0000", "1\"0\".0000", "unquoted field"),
+        ("90.0", "\"90.\"0", "after closing quote"),
+        ("Bottom", "Bot\"\"tom", "unquoted field"),
+        ("Bottom", "\"Bottom", "unterminated"),
+    ] {
+        let edited = centroid.replace(from, to);
+        assert_assembly_mismatch(
+            verify_assembly_csvs(&board, Some(&sch), &bom, &edited),
+            "centroid.csv",
+            reason,
+        );
+    }
+}
+
+#[test]
+fn assembly_requires_headers_and_exact_column_counts() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    let check = |bom: &str, centroid: &str| verify_assembly_csvs(&board, Some(&sch), bom, centroid);
+    check(&bom, &centroid).unwrap();
+    for header in ["", "Wrong"] {
+        let edited = bom.replacen(bom.lines().next().unwrap(), header, 1);
+        assert_assembly_mismatch(check(&edited, &centroid), "bom.csv", "header");
+        let edited = centroid.replacen(centroid.lines().next().unwrap(), header, 1);
+        assert_assembly_mismatch(check(&bom, &edited), "centroid.csv", "header");
+    }
+    assert_assembly_mismatch(check("", &centroid), "bom.csv", "header");
+    assert_assembly_mismatch(check(&bom, ""), "centroid.csv", "header");
+    for (suffix, columns) in [("", "4 columns"), (",Bottom,", "6 columns")] {
+        let edited = bom.replace(",Bottom\n", &format!("{suffix}\n"));
+        assert_assembly_mismatch(check(&edited, &centroid), "bom.csv", columns);
+    }
+    for (suffix, columns) in [("", "6 columns"), (",Bottom,", "8 columns")] {
+        let edited = centroid.replace(",Bottom\n", &format!("{suffix}\n"));
+        assert_assembly_mismatch(check(&bom, &edited), "centroid.csv", columns);
+    }
 }
 
 #[test]
@@ -1048,6 +1137,7 @@ fn assembly_requires_each_designator_once_and_correct_group_quantities() {
     let check = |bom: &str, centroid: &str| verify_assembly_csvs(&board, Some(&sch), bom, centroid);
     for (replacement, name, field) in [
         ("R1 R2,1", "R1 R2", "quantity"),
+        ("R1 R2,+2", "R1 R2", "quantity"),
         ("R1 R1,2", "R1", "duplicate"),
         ("R1,1", "R2", "missing"),
         ("R1 R2 R3,3", "R3", "unexpected"),
@@ -1058,6 +1148,12 @@ fn assembly_requires_each_designator_once_and_correct_group_quantities() {
     let c2 = centroid.lines().find(|row| row.starts_with("C2,")).unwrap();
     assert_assembly_mismatch(check(&bom, &format!("{centroid}{c2}\n")), "C2", "duplicate");
     assert_assembly_mismatch(check(&bom, &centroid.replace(c2, "")), "C2", "missing");
+    let extra = c2.replacen("C2", "C3", 1);
+    assert_assembly_mismatch(
+        check(&bom, &format!("{centroid}{extra}\n")),
+        "C3",
+        "unexpected",
+    );
 }
 
 #[test]

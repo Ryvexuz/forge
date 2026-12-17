@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{component_pad_aabb, layer_side_label, parse_csv_line, resolve_component_meta};
+use super::{component_pad_aabb, layer_side_label, resolve_component_meta};
 use crate::board::{PcbBoard, ResolvedPad};
 use crate::error::EdaError;
 use crate::schematic::Schematic;
@@ -14,6 +14,7 @@ pub struct AssemblyVerificationReport {
 }
 
 /// Checks the assembly CSVs against each other and the source design, in any row order.
+/// Fields follow RFC 4180 quoting, with LF or CRLF between records.
 /// Metadata comes from the schematic, then the board, then the exporter's pad-count
 /// fallback. Coordinates and rotation must match the exported precision (4 and 1 decimals).
 /// This is independent of [`super::verify_fab_package`] and does not run DRC.
@@ -37,7 +38,10 @@ pub fn verify_assembly_csvs(
     let mut groups = BTreeMap::new();
     for row @ [names, quantity, ..] in &bom {
         let count = names.split_whitespace().count();
-        if count == 0 || quantity.parse::<usize>().ok() != Some(count) {
+        if count == 0
+            || !quantity.bytes().all(|b| b.is_ascii_digit())
+            || quantity.parse::<usize>().ok() != Some(count)
+        {
             return Err(mismatch(format!(
                 "bom.csv {names}: invalid quantity {quantity:?} for {count} designators"
             )));
@@ -135,30 +139,68 @@ fn rows<const N: usize>(
     text: &str,
     header: &str,
 ) -> Result<Vec<[String; N]>, EdaError> {
-    // The exporter quotes embedded newlines. A doubled quote toggles twice,
-    // leaving the record boundary unchanged for the existing field parser.
-    let mut quoted = false;
-    let mut records = text
-        .split_terminator(|ch| {
-            if ch == '"' {
-                quoted = !quoted;
-            }
-            ch == '\n' && !quoted
-        })
-        .map(|record| record.strip_suffix('\r').unwrap_or(record));
-    if records.next() != Some(header) {
+    let (first, body) = match text.split_once('\n') {
+        Some((line, body)) => (line.strip_suffix('\r').unwrap_or(line), body),
+        None => (text, ""),
+    };
+    if first != header {
         return Err(mismatch(format!("expected {file} header {header:?}")));
     }
-    records
-        .filter(|record| !record.trim().is_empty())
-        .map(|record| {
-            let fields = parse_csv_line(record)?;
-            fields.try_into().map_err(|fields: Vec<String>| {
-                mismatch(format!(
-                    "{file} row has {} columns, expected {N}",
-                    fields.len()
-                ))
-            })
-        })
-        .collect()
+
+    let mut records = Vec::new();
+    let mut chars = body.chars().peekable();
+    let mut row = 1;
+    'records: while chars.peek().is_some() {
+        row += 1;
+        let mut fields = Vec::with_capacity(N);
+        loop {
+            let column = fields.len() + 1;
+            let invalid =
+                |reason: &str| mismatch(format!("{file} row {row} column {column}: {reason}"));
+            let mut field = String::new();
+            let quoted = chars.next_if_eq(&'"').is_some();
+            if quoted {
+                // Commas and line breaks are data until a non-doubled closing quote.
+                loop {
+                    match chars.next() {
+                        Some('"') if chars.next_if_eq(&'"').is_some() => field.push('"'),
+                        Some('"') => break,
+                        Some(ch) => field.push(ch),
+                        None => return Err(invalid("unterminated quoted field")),
+                    }
+                }
+            } else {
+                while let Some(ch) = chars.next_if(|c| !matches!(c, ',' | '\r' | '\n')) {
+                    if ch == '"' {
+                        return Err(invalid("quote in unquoted field"));
+                    }
+                    field.push(ch);
+                }
+            }
+
+            match chars.next() {
+                Some(',') => {
+                    fields.push(field);
+                    continue;
+                }
+                Some('\r') if chars.next_if_eq(&'\n').is_none() => {
+                    return Err(invalid("expected LF after CR"));
+                }
+                None | Some('\n' | '\r') => {}
+                Some(_) => return Err(invalid("unexpected character after closing quote")),
+            }
+            if fields.is_empty() && !quoted && field.trim().is_empty() {
+                continue 'records;
+            }
+            fields.push(field);
+            break;
+        }
+        records.push(fields.try_into().map_err(|fields: Vec<String>| {
+            mismatch(format!(
+                "{file} row {row} has {} columns, expected {N}",
+                fields.len()
+            ))
+        })?);
+    }
+    Ok(records)
 }
