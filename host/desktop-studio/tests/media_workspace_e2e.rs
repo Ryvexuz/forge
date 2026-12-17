@@ -291,8 +291,7 @@ fn background_export_does_not_block_studio_ticks() {
     // Completion is observed through the workspace's own state: the export stays
     // owned (and its pool job registered) until a tick's poll collects the outcome
     // and reaps the job, so the pool is only queried while the job is still live.
-    let mut last_seen = None;
-    loop {
+    let last_seen = loop {
         assert_eq!(app.media_workspace_export_job(), Some(job));
         let before = app
             .bg_pool
@@ -303,12 +302,11 @@ fn background_export_does_not_block_studio_ticks() {
         if !before.completed && before.progress > 0.0 && before.progress < 0.95 {
             mid_progress = true;
         }
-        last_seen = Some(before);
         if app.media_workspace_export_job().is_none() {
-            break;
+            break before;
         }
         assert!(ticks < 1_000_000);
-    }
+    };
     assert!(
         app.poll_media_workspace_export().is_none(),
         "step_and_render already collected the export"
@@ -319,8 +317,8 @@ fn background_export_does_not_block_studio_ticks() {
         app.mode_status
     );
     // If the pool flagged completion before the poll reaped the job, it was a success.
-    if let Some(info) = last_seen.filter(|i| i.completed) {
-        assert!(info.succeeded, "{}", info.summary);
+    if last_seen.completed {
+        assert!(last_seen.succeeded, "{}", last_seen.summary);
     }
     assert!(ticks >= 3, "only {ticks} Studio ticks ran during export");
     assert!(
