@@ -10,6 +10,7 @@ description = "Node compositor, chroma keyer, color wheels grading, planar track
 color = { path = "../../../platform/color" }
 foundation = { path = "../../../core/foundation" }
 mediaio = { path = "../../../platform/mediaio" }
+nodegraph = { path = "../../../platform/nodegraph" }
 
 [dev-dependencies]
 

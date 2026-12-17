@@ -1,11 +1,14 @@
 //! Node 3.15: Node compositor, chroma keyer, color wheels grading, OCIO/LUT3D color pipeline,
-//! float EXR I/O, merge/blur/planar warp ops, and 4-point homography planar tracker.
+//! float EXR I/O, merge/blur/planar warp ops, 4-point homography planar tracker, Bezier/polygon
+//! roto masks, and `platform/nodegraph` integration.
 
 pub mod config;
 pub mod grade;
 pub mod graph;
 pub mod image;
 pub mod keyer;
+pub mod mask;
+pub mod nodegraph_bridge;
 pub mod tracker;
 
 pub use color::{ColorPipeline, ColorPipelineBackend, ColorPipelineSpec};
@@ -20,6 +23,16 @@ pub use image::{
     decode_png, encode_exr, encode_exr_with_compression, encode_png, fnv1a64, merge_pixel,
 };
 pub use keyer::{ChromaKeyParams, apply_chroma_key, chroma_key_pixel};
+pub use mask::{BezierVertex, MaskMode, RotoContour, RotoMask, apply_mask, rasterize_roto_mask};
+pub use nodegraph_bridge::{
+    BridgeError, COMP_APPLY_MASK, COMP_CHROMA_KEY, COMP_COLOR_GRADE, COMP_GAUSSIAN_BLUR,
+    COMP_LUT3D, COMP_MERGE, COMP_OCIO_TRANSFORM, COMP_PLANAR_WARP, COMP_ROTO_MASK, COMP_SOURCE,
+    COMP_TRANSFORM_OVER, SourceLibrary, comp_graph_to_document, comp_graph_to_nodegraph,
+    comp_graph_to_text, document_to_comp_graph, eval_document_image, image_buf_to_rgba,
+    image_rgba_to_buf, nodegraph_to_comp_graph, nodegraph_to_comp_graph_with_sources,
+    open_compositor_document, open_compositor_document_with_sources, register_compositor_kinds,
+    register_compositor_kinds_with_sources,
+};
 pub use tracker::{
     Homography, PlanarQuad, PlanarTrackParams, PlanarTrackResult, TrackBox, TrackMatch,
     apply_planar_warp, track_patch_ncc, track_planar_homography,

@@ -11,6 +11,7 @@ use crate::grade::{
 };
 use crate::image::{ImageError, ImageRgba, MergeMode, apply_gaussian_blur, bilinear, over};
 use crate::keyer::{ChromaKeyParams, apply_chroma_key};
+use crate::mask::{MaskMode, RotoMask, apply_mask, rasterize_roto_mask, validate_mask_dims};
 use crate::tracker::{Homography, apply_planar_warp};
 
 pub type NodeId = u64;
@@ -56,11 +57,24 @@ pub enum CompOp {
         input: NodeId,
         homography: Homography,
     },
+    RotoMask {
+        width: usize,
+        height: usize,
+        mask: RotoMask,
+    },
+    ApplyMask {
+        input: NodeId,
+        mask: NodeId,
+        mode: MaskMode,
+        invert: bool,
+        mix: f32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GraphError {
     MissingNode(NodeId),
+    DuplicateNodeId(NodeId),
     CycleDetected,
     NodeLimitExceeded,
     Image(ImageError),
@@ -71,6 +85,7 @@ impl fmt::Display for GraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingNode(id) => write!(f, "missing node {id}"),
+            Self::DuplicateNodeId(id) => write!(f, "duplicate node id {id}"),
             Self::CycleDetected => write!(f, "cycle detected in compositor graph"),
             Self::NodeLimitExceeded => write!(f, "node limit exceeded"),
             Self::Image(e) => write!(f, "{e}"),
@@ -127,6 +142,15 @@ impl CompOp {
             Self::PlanarWarp { homography, .. } => {
                 homography.is_finite() && homography.inverse().is_some()
             }
+            Self::RotoMask {
+                width,
+                height,
+                mask,
+            } => {
+                validate_mask_dims(*width, *height).map_err(GraphError::Image)?;
+                return mask.validate().map_err(GraphError::Image);
+            }
+            Self::ApplyMask { mix, .. } => mix.is_finite() && (0.0..=1.0).contains(mix),
         };
         if !valid {
             return Err(ImageError::InvalidValue.into());
@@ -168,6 +192,39 @@ impl CompGraph {
         Ok(id)
     }
 
+    /// Inserts a node with an explicit [`NodeId`] (e.g. when restoring from a serialized graph).
+    pub fn add_node_with_id(&mut self, id: NodeId, op: CompOp) -> Result<(), GraphError> {
+        if self.nodes.contains_key(&id) {
+            return Err(GraphError::DuplicateNodeId(id));
+        }
+        if self.nodes.len() >= self.max_nodes {
+            return Err(GraphError::NodeLimitExceeded);
+        }
+        op.validate()?;
+        self.nodes.insert(id, op);
+        self.next_id = self.next_id.max(id.saturating_add(1));
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn max_nodes(&self) -> usize {
+        self.max_nodes
+    }
+
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[must_use]
+    pub fn node(&self, id: NodeId) -> Option<&CompOp> {
+        self.nodes.get(&id)
+    }
+
+    pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &CompOp)> + '_ {
+        self.nodes.iter().map(|(&id, op)| (id, op))
+    }
+
     pub fn set_op(&mut self, id: NodeId, op: CompOp) -> Result<(), GraphError> {
         if !self.nodes.contains_key(&id) {
             return Err(GraphError::MissingNode(id));
@@ -192,7 +249,7 @@ impl CompGraph {
                     continue;
                 }
                 let dirty_dep = match op {
-                    CompOp::Source(_) => false,
+                    CompOp::Source(_) | CompOp::RotoMask { .. } => false,
                     CompOp::ChromaKey { input, .. }
                     | CompOp::ColorGrade { input, .. }
                     | CompOp::OcioTransform { input, .. }
@@ -201,6 +258,9 @@ impl CompGraph {
                     | CompOp::PlanarWarp { input, .. } => !self.cache.contains_key(input),
                     CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
                         !self.cache.contains_key(bg) || !self.cache.contains_key(fg)
+                    }
+                    CompOp::ApplyMask { input, mask, .. } => {
+                        !self.cache.contains_key(input) || !self.cache.contains_key(mask)
                     }
                 };
                 if dirty_dep {
@@ -308,6 +368,22 @@ impl CompGraph {
             CompOp::PlanarWarp { input, homography } => {
                 let src = self.eval_inner(input)?;
                 apply_planar_warp(&src, &homography)?
+            }
+            CompOp::RotoMask {
+                width,
+                height,
+                mask,
+            } => rasterize_roto_mask(width, height, &mask)?,
+            CompOp::ApplyMask {
+                input,
+                mask,
+                mode,
+                invert,
+                mix,
+            } => {
+                let src = self.eval_inner(input)?;
+                let m = self.eval_inner(mask)?;
+                apply_mask(&src, &m, mode, invert, mix)?
             }
         };
         self.eval_count += 1;
@@ -489,6 +565,22 @@ fn eval_readonly_rec(
             let src = eval_readonly_rec(*input, nodes, memo)?;
             apply_planar_warp(&src, homography)?
         }
+        CompOp::RotoMask {
+            width,
+            height,
+            mask,
+        } => rasterize_roto_mask(*width, *height, mask)?,
+        CompOp::ApplyMask {
+            input,
+            mask,
+            mode,
+            invert,
+            mix,
+        } => {
+            let src = eval_readonly_rec(*input, nodes, memo)?;
+            let m = eval_readonly_rec(*mask, nodes, memo)?;
+            apply_mask(&src, &m, *mode, *invert, *mix)?
+        }
     };
     memo.insert(id, img.clone());
     Ok(img)
@@ -556,6 +648,9 @@ impl<'a> FusedPlan<'a> {
                 stack.push((id, true));
                 match op {
                     CompOp::Source(_) => {}
+                    CompOp::RotoMask { .. } => {
+                        has_unfused_op = true;
+                    }
                     CompOp::ChromaKey { input, .. } | CompOp::ColorGrade { input, .. } => {
                         if state.get(input).copied() == Some(1) {
                             return Err(GraphError::CycleDetected);
@@ -586,6 +681,16 @@ impl<'a> FusedPlan<'a> {
                         }
                         stack.push((*fg, false));
                         stack.push((*bg, false));
+                    }
+                    CompOp::ApplyMask { input, mask, .. } => {
+                        has_unfused_op = true;
+                        if state.get(mask).copied() == Some(1)
+                            || state.get(input).copied() == Some(1)
+                        {
+                            return Err(GraphError::CycleDetected);
+                        }
+                        stack.push((*mask, false));
+                        stack.push((*input, false));
                     }
                 }
             }
@@ -726,7 +831,9 @@ impl<'a> FusedPlan<'a> {
                 | CompOp::Lut3D { .. }
                 | CompOp::Merge { .. }
                 | CompOp::GaussianBlur { .. }
-                | CompOp::PlanarWarp { .. } => {
+                | CompOp::PlanarWarp { .. }
+                | CompOp::RotoMask { .. }
+                | CompOp::ApplyMask { .. } => {
                     unreachable!("handled by has_unfused_op early return")
                 }
             };
@@ -986,7 +1093,7 @@ fn check_cycle(
     let op = nodes.get(&id).ok_or(GraphError::MissingNode(id))?;
     state.insert(id, 1);
     match op {
-        CompOp::Source(_) => {}
+        CompOp::Source(_) | CompOp::RotoMask { .. } => {}
         CompOp::ChromaKey { input, .. }
         | CompOp::ColorGrade { input, .. }
         | CompOp::OcioTransform { input, .. }
@@ -998,6 +1105,10 @@ fn check_cycle(
         CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
             check_cycle(*bg, nodes, state)?;
             check_cycle(*fg, nodes, state)?;
+        }
+        CompOp::ApplyMask { input, mask, .. } => {
+            check_cycle(*input, nodes, state)?;
+            check_cycle(*mask, nodes, state)?;
         }
     }
     state.insert(id, 2);
