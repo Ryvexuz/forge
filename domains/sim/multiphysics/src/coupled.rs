@@ -221,6 +221,18 @@ impl CoupledThermalProblem {
         &self.geometry
     }
 
+    /// Materials indexed by [`Self::element_material`].
+    #[must_use]
+    pub fn materials(&self) -> &[ThermalMaterial] {
+        &self.materials
+    }
+
+    /// Material index of each element.
+    #[must_use]
+    pub fn element_material(&self) -> &[usize] {
+        &self.element_material
+    }
+
     #[must_use]
     pub fn node_count(&self) -> usize {
         match &self.geometry {
