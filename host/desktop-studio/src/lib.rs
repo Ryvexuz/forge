@@ -7,6 +7,8 @@ pub mod compositing;
 pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
+pub mod dcc_lookdev;
+pub mod dcc_stage;
 pub mod debug_panel;
 pub mod dev_editor;
 pub mod dev_jobs;
@@ -2200,6 +2202,18 @@ impl DesktopStudioApp {
             ModeUiAction::ModelCommand(command) => {
                 self.model_command(command)?;
             }
+            ModeUiAction::DccStageScrubNext => {
+                let _ = self.dcc_stage_scrub_next()?;
+            }
+            ModeUiAction::DccStageToggleFootIk => {
+                let _ = self.dcc_stage_toggle_foot_ik()?;
+            }
+            ModeUiAction::DccStageInspectUsd => {
+                let _ = self.dcc_stage_inspect_default_usd()?;
+            }
+            ModeUiAction::DccStageRenderLookdev => {
+                let _ = self.dcc_stage_render_lookdev_to_scratch()?;
+            }
             ModeUiAction::CadCycleSolid => {
                 let name = apply_studio_action(&mut self.workspace, StudioAction::CadCycleSolid)?;
                 self.mode_status = format!("solid: {name}");
@@ -2815,7 +2829,15 @@ impl DesktopStudioApp {
                 self.mode_status = format!("Motor error: {message}");
                 Ok(())
             }
-            Err(message) if matches!(action, ModeUiAction::ModelCommand(_) | ModeUiAction::StudyCommand(_)) => {
+            Err(message) if matches!(
+                action,
+                ModeUiAction::ModelCommand(_)
+                    | ModeUiAction::StudyCommand(_)
+                    | ModeUiAction::DccStageScrubNext
+                    | ModeUiAction::DccStageToggleFootIk
+                    | ModeUiAction::DccStageInspectUsd
+                    | ModeUiAction::DccStageRenderLookdev
+            ) => {
                 self.mode_status = message;
                 Ok(())
             }
@@ -2865,6 +2887,226 @@ impl DesktopStudioApp {
         } else {
             Ok(false)
         }
+    }
+
+    fn sync_dcc_stage_mesh_descriptor(&mut self) {
+        let bytes = self
+            .workspace
+            .interactive
+            .dcc
+            .deterministic_mesh_descriptor_bytes();
+        self.workspace
+            .interactive
+            .paint
+            .set_dcc_mesh_descriptor(bytes.clone());
+        let db = &mut self.workspace.context.doc.db;
+        if db.get_by_uri(studio_shell::interactive::MESH).is_some() {
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("studio".to_owned(), "DCC Studio".to_owned());
+            meta.insert("node".to_owned(), "4.3".to_owned());
+            db.upsert(
+                studio_shell::interactive::MESH,
+                asset_db::AssetKind::Mesh,
+                bytes,
+                meta,
+            );
+        }
+    }
+
+    /// Returns mutable access to the active DCC Stage session (`GAP2-04`), initializing it lazily.
+    pub fn dcc_stage_session(&mut self) -> Result<&mut dcc_stage::DccStageSession, String> {
+        self.workspace.interactive.dcc.ensure_session()
+    }
+
+    /// Scrubs the active DCC Stage rig/clip to `time_sec`, updating IK/DQS pose and mesh descriptor.
+    pub fn dcc_stage_scrub_pose(&mut self, time_sec: f64) -> Result<String, String> {
+        let summary = self.workspace.interactive.dcc.scrub_pose(time_sec)?;
+        self.sync_dcc_stage_mesh_descriptor();
+        self.mode_status = format!("dcc scrub -> t={time_sec:.2}s");
+        Ok(summary)
+    }
+
+    /// Advances the active DCC Stage scrub timestamp by one step and updates the mesh descriptor.
+    pub fn dcc_stage_scrub_next(&mut self) -> Result<String, String> {
+        let summary = self.workspace.interactive.dcc.scrub_next_step()?;
+        self.sync_dcc_stage_mesh_descriptor();
+        let t = self
+            .workspace
+            .interactive
+            .dcc
+            .session()
+            .map(|s| s.state.scrub_time_sec)
+            .unwrap_or(0.0);
+        self.mode_status = format!("dcc scrub -> t={t:.2}s");
+        Ok(summary)
+    }
+
+    /// Toggles bipedal foot IK on the active DCC Stage session and re-evaluates the current pose.
+    pub fn dcc_stage_toggle_foot_ik(&mut self) -> Result<bool, String> {
+        let enabled = self.workspace.interactive.dcc.toggle_foot_ik()?;
+        self.sync_dcc_stage_mesh_descriptor();
+        self.mode_status = format!("dcc foot_ik -> {}", if enabled { "on" } else { "off" });
+        Ok(enabled)
+    }
+
+    /// Inspects an OpenUSD stage via `scene::usd_backend` and updates DCC Stage state.
+    pub fn dcc_stage_inspect_usd(
+        &mut self,
+        path: &Path,
+        preferred_backend: Option<dcc_stage::UsdBackendKind>,
+        time_code: Option<f64>,
+    ) -> Result<dcc_stage::UsdStageInspection, String> {
+        let inspection = self
+            .workspace
+            .interactive
+            .dcc
+            .open_usd_stage(path, preferred_backend, time_code)?;
+        self.sync_dcc_stage_mesh_descriptor();
+        self.mode_status = format!(
+            "usd {:?}: {} prims ({} meshes)",
+            inspection.active_backend,
+            inspection.prims.len(),
+            inspection.mesh_count
+        );
+        Ok(inspection)
+    }
+
+    /// Inspects the currently loaded USD stage, or the tracked Forge fixture (`transforms.usda`).
+    pub fn dcc_stage_inspect_default_usd(&mut self) -> Result<dcc_stage::UsdStageInspection, String> {
+        let existing = self
+            .workspace
+            .interactive
+            .dcc
+            .session()
+            .and_then(|s| s.state.usd_stage_path.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file());
+        let usd_path = if let Some(path) = existing {
+            path
+        } else {
+            let forge_root = resolve_forge_and_repo_roots()
+                .map(|(forge, _)| forge)
+                .or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                })
+                .ok_or_else(|| "unable to locate forge root for USD fixture".to_owned())?;
+            let primary = forge_root.join("core/scene/tests/fixtures/usd/transforms.usda");
+            if primary.is_file() {
+                primary
+            } else {
+                let alt = forge_root.join("core/scene/tests/fixtures/usd/hierarchy.usda");
+                if alt.is_file() {
+                    alt
+                } else {
+                    return Err("no tracked USD fixture found in core/scene/tests/fixtures/usd".to_owned());
+                }
+            }
+        };
+        self.dcc_stage_inspect_usd(&usd_path, None, None)
+    }
+
+    /// Loads a rigged glTF character (e.g. `rigged_biped.gltf`) into the active DCC Stage session.
+    pub fn dcc_stage_load_rig_gltf(&mut self, path: &Path) -> Result<String, String> {
+        let summary = self.workspace.interactive.dcc.load_rig_gltf(path)?;
+        self.sync_dcc_stage_mesh_descriptor();
+        self.mode_status = format!(
+            "dcc rig loaded: {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("rig.gltf")
+        );
+        Ok(summary)
+    }
+
+    /// Ingests an artist-authored `.glb` or `.vrm` character via `open_human::load_open_character`.
+    pub fn dcc_stage_load_open_character(
+        &mut self,
+        path: &Path,
+    ) -> Result<dcc_stage::DccCharacterSummary, String> {
+        let summary = self.workspace.interactive.dcc.load_open_character(path)?;
+        self.sync_dcc_stage_mesh_descriptor();
+        let label = summary
+            .vrm_title
+            .as_deref()
+            .or_else(|| path.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("character");
+        self.mode_status = format!("dcc char: {label} ({} tris)", summary.triangle_count);
+        Ok(summary)
+    }
+
+    /// Saves the active DCC Stage state JSON to `path`.
+    pub fn dcc_stage_save_state(&mut self, path: &Path) -> Result<(), String> {
+        self.workspace.interactive.dcc.save_state(path)?;
+        self.mode_status = format!(
+            "dcc stage saved: {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("stage.json")
+        );
+        Ok(())
+    }
+
+    /// Reloads DCC Stage state JSON from `path` and syncs the deterministic mesh descriptor.
+    pub fn dcc_stage_load_state(&mut self, path: &Path) -> Result<(), String> {
+        self.workspace.interactive.dcc.load_state(path)?;
+        self.sync_dcc_stage_mesh_descriptor();
+        self.mode_status = format!(
+            "dcc stage loaded: {}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("stage.json")
+        );
+        Ok(())
+    }
+
+    /// Renders a headless single-frame lookdev PNG of the active DCC Stage geometry via `studio-render`.
+    pub fn dcc_stage_render_lookdev_png(
+        &mut self,
+        out_png: &Path,
+        config: Option<&dcc_lookdev::LookdevTurnaroundConfig>,
+    ) -> Result<dcc_lookdev::LookdevFrameResult, String> {
+        let result = self
+            .workspace
+            .interactive
+            .dcc
+            .render_lookdev_png(out_png, config)?;
+        self.mode_status = format!(
+            "lookdev {}x{} {}",
+            result.verification.width,
+            result.verification.height,
+            if result.verification.is_non_blank {
+                "ok"
+            } else {
+                "blank"
+            }
+        );
+        Ok(result)
+    }
+
+    /// Renders a headless preview lookdev PNG to `scratch/dcc_stage_lookdev.png`.
+    pub fn dcc_stage_render_lookdev_to_scratch(
+        &mut self,
+    ) -> Result<dcc_lookdev::LookdevFrameResult, String> {
+        let out_png = resolve_scratch_file("dcc_stage_lookdev.png");
+        self.dcc_stage_render_lookdev_png(&out_png, None)
+    }
+
+    /// Renders a headless multi-angle turnaround sequence of the active DCC Stage geometry via `studio-render`.
+    pub fn dcc_stage_render_turnaround(
+        &mut self,
+        out_dir: &Path,
+        config: Option<&dcc_lookdev::LookdevTurnaroundConfig>,
+    ) -> Result<dcc_lookdev::LookdevTurnaroundResult, String> {
+        let result = self
+            .workspace
+            .interactive
+            .dcc
+            .render_lookdev_turnaround(out_dir, config)?;
+        self.mode_status = format!("turnaround {} frames", result.frames.len());
+        Ok(result)
     }
 
     pub fn toggle_playtest(&mut self) -> bool {

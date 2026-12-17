@@ -30,6 +30,10 @@ impl UiRect {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModeUiAction {
     ModelCommand(&'static str),
+    DccStageScrubNext,
+    DccStageToggleFootIk,
+    DccStageInspectUsd,
+    DccStageRenderLookdev,
     StudyCommand(&'static str),
     // CAD
     CadCycleSolid,
@@ -176,6 +180,12 @@ const MODEL_CONTROLS: [(UiRect, &str, &str); 8] = [
     (UiRect::new(176, 244, 134, 24), "QUICK OPEN", "model_open"),
 ];
 
+// DCC Stage rects (GAP2-04, strictly below MODEL_CONTROLS inside MODE_PANEL_RECT)
+pub const DCC_STAGE_SCRUB_BTN: UiRect = UiRect::new(32, 274, 66, 20);
+pub const DCC_STAGE_IK_BTN: UiRect = UiRect::new(102, 274, 66, 20);
+pub const DCC_STAGE_USD_BTN: UiRect = UiRect::new(172, 274, 66, 20);
+pub const DCC_STAGE_LOOKDEV_BTN: UiRect = UiRect::new(242, 274, 68, 20);
+
 // CAD rects
 pub const CAD_CYCLE_BTN: UiRect = UiRect::new(232, 144, 78, 22);
 pub const CAD_FILLET_DEC_BTN: UiRect = UiRect::new(232, 172, 36, 22);
@@ -319,9 +329,22 @@ pub fn hit_test_mode_ui(
     is_drag: bool,
 ) -> Option<ModeUiAction> {
     match studio {
-        StudioId::Dcc if !is_drag => MODEL_CONTROLS.iter().find_map(|(rect, _, cmd)| {
-            rect.contains(x, y).then_some(ModeUiAction::ModelCommand(cmd))
-        }),
+        StudioId::Dcc if !is_drag => MODEL_CONTROLS
+            .iter()
+            .find_map(|(rect, _, cmd)| rect.contains(x, y).then_some(ModeUiAction::ModelCommand(cmd)))
+            .or_else(|| {
+                if DCC_STAGE_SCRUB_BTN.contains(x, y) {
+                    Some(ModeUiAction::DccStageScrubNext)
+                } else if DCC_STAGE_IK_BTN.contains(x, y) {
+                    Some(ModeUiAction::DccStageToggleFootIk)
+                } else if DCC_STAGE_USD_BTN.contains(x, y) {
+                    Some(ModeUiAction::DccStageInspectUsd)
+                } else if DCC_STAGE_LOOKDEV_BTN.contains(x, y) {
+                    Some(ModeUiAction::DccStageRenderLookdev)
+                } else {
+                    None
+                }
+            }),
         StudioId::Cad if !is_drag => {
             if CAD_CYCLE_BTN.contains(x, y) {
                 Some(ModeUiAction::CadCycleSolid)
@@ -626,8 +649,32 @@ pub fn render_mode_panel(
             for (rect, label, _) in MODEL_CONTROLS {
                 draw_button(fb, rect, label, accent, true);
             }
-            fb.draw_text(32, 284, 1, "Quick files in scratch / building*.model", rgb(175, 190, 211));
-            fb.draw_text(32, 311, 1, &truncate(view.mode_status, 44), accent);
+            let ik_on = view.interactive.dcc.foot_ik_enabled();
+            draw_button(fb, DCC_STAGE_SCRUB_BTN, "SCRUB +", accent, true);
+            draw_button(
+                fb,
+                DCC_STAGE_IK_BTN,
+                if ik_on { "IK: ON" } else { "IK: OFF" },
+                rgb(112, 212, 162),
+                ik_on,
+            );
+            draw_button(fb, DCC_STAGE_USD_BTN, "USD INSP", rgb(118, 204, 244), true);
+            draw_button(fb, DCC_STAGE_LOOKDEV_BTN, "LOOKDEV", rgb(232, 186, 86), true);
+            fb.draw_text(
+                32,
+                300,
+                1,
+                &truncate(&view.interactive.dcc.status_line(), 44),
+                rgb(175, 190, 211),
+            );
+            fb.draw_text(32, 314, 1, &truncate(view.mode_status, 44), accent);
+            fb.draw_text(
+                32,
+                328,
+                1,
+                "Quick files in scratch / building*.model",
+                rgb(140, 156, 182),
+            );
         }
         StudioId::Cad => render_cad_panel(fb, view, accent),
         StudioId::Geo => render_geo_panel(fb, view, accent),
