@@ -1,5 +1,6 @@
 //! Blocking, worker-owned LLDB sessions for one explicitly selected, trusted local Rust build.
 
+use crate::dap_path::dap_path;
 use crate::{
     DapEvaluateResult, DapStackFrame, DapStoppedBody, DapVariable, LldbDapClient,
     LldbDapError as Error, LldbDapEvent, StackProfiler, lldb_dap_executable, resolve_lldb_dap_dir,
@@ -8,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -68,26 +71,26 @@ fn invalid(message: &str) -> Error {
 
 fn local_file(path: &Path) -> Result<PathBuf, Error> {
     #[cfg(windows)]
-    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
-        use std::path::Prefix;
-        if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
-            return Err(invalid("select a local drive path"));
-        }
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    {
+        return Err(invalid("select a local drive path"));
     }
     let canonical = path.canonicalize()?;
     let name = canonical
         .to_str()
         .ok_or_else(|| invalid("expected UTF-8 path"))?;
     #[cfg(windows)]
-    let name = name.strip_prefix(r"\\?\").unwrap_or(name);
-    #[cfg(windows)]
-    if name.as_bytes().get(1) != Some(&b':') {
+    if !matches!(
+        canonical.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    ) {
         return Err(invalid("expected a local drive path"));
     }
     if !canonical.is_file() {
         return Err(invalid("expected a regular file"));
     }
-    Ok(PathBuf::from(name))
+    Ok(PathBuf::from(dap_path(name)))
 }
 
 struct Source {

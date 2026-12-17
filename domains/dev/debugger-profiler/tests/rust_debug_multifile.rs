@@ -335,15 +335,25 @@ fn multifile_step_in_out_evaluate_sample_profile_and_exit() {
     let helper_path = fixture.helper.canonicalize().unwrap();
     std::thread::spawn(move || {
         let mut session = fixture.launch().unwrap();
+        // Compare canonical files on both sides. On Windows the debugger can
+        // present a plain drive path while canonicalize returns a verbatim path.
         assert_eq!(
-            session.sources(),
-            vec![main_path.as_path(), helper_path.as_path()]
+            session
+                .sources()
+                .into_iter()
+                .map(|path| path.canonicalize().unwrap())
+                .collect::<Vec<_>>(),
+            [main_path.as_path(), helper_path.as_path()]
         );
         assert_eq!(
-            session.breakpoints(),
-            vec![
-                (main_path.as_path(), MAIN_CALL_LINE),
-                (helper_path.as_path(), CHECKPOINT_LINE)
+            session
+                .breakpoints()
+                .into_iter()
+                .map(|(path, line)| (path.canonicalize().unwrap(), line))
+                .collect::<Vec<_>>(),
+            [
+                (main_path.clone(), MAIN_CALL_LINE),
+                (helper_path.clone(), CHECKPOINT_LINE)
             ]
         );
 
