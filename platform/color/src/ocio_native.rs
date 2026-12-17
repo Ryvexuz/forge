@@ -1,14 +1,10 @@
 //! Dynamic C-ABI wrapper for OpenColorIO 2.6.0 (`shared/native/opencolorio-2.6.0`).
 //!
-//! Foundation locates the SDK. On Linux, point `FORGE_NATIVE_ROOT` at the parent
-//! of `opencolorio-2.6.0`. The runtime and bridge normally live in `lib/` and
-//! the SDK tools in `bin/`. For a read-only SDK, build a separate bridge under
-//! the Forge workspace. Run these commands from the workspace root.
-//! ```sh
-//! export FORGE_NATIVE_ROOT="$HOME/.local/share/broadsword-sdk"
-//! export FORGE_OCIO_BRIDGE_DIR=platform/color/target/ocio
-//! python3 platform/color/native/build_bridge.py
-//! ```
+//! Foundation locates the SDK. Linux loads the runtime from the SDK's `lib/`
+//! and the bridge from `bridges/opencolorio` beside the SDK package. Broadsword
+//! stages both. For a standalone build, run `python3 platform/color/native/build_bridge.py`.
+//! Set `FORGE_OCIO_BRIDGE_DIR` to a Forge-relative path to override the bridge
+//! directory for both the builder and the loader.
 //!
 //! Preloads the runtime and `ocio_c_bridge` via `foundation::dynlib::DynLib::open_in_dir`
 //! and enforces OCIO's thread-safety contract in the Rust type system:
@@ -326,7 +322,10 @@ fn locate_ocio_root() -> Result<PathBuf, OcioNativeError> {
 
 /// Resolves the runtime library directory (`clang64/bin` on Windows, `lib` on Linux).
 pub fn resolve_ocio_bin_dir() -> Result<PathBuf, OcioNativeError> {
-    let root = locate_ocio_root()?;
+    ocio_bin_dir(&locate_ocio_root()?)
+}
+
+fn ocio_bin_dir(root: &Path) -> Result<PathBuf, OcioNativeError> {
     #[cfg(windows)]
     let bin_dir = {
         let clang64_bin = root.join("clang64").join("bin");
@@ -355,7 +354,8 @@ pub fn resolve_ocio_bin_dir() -> Result<PathBuf, OcioNativeError> {
 }
 
 fn load_bridge() -> Result<OcioBridge, OcioNativeError> {
-    let bin_dir = resolve_ocio_bin_dir()?;
+    let root = locate_ocio_root()?;
+    let bin_dir = ocio_bin_dir(&root)?;
     let mut libs = Vec::new();
 
     #[cfg(windows)]
@@ -391,7 +391,17 @@ fn load_bridge() -> Result<OcioBridge, OcioNativeError> {
                 let locator = foundation::native::NativeLocator::discover(manifest)?;
                 foundation::native::resolve_under_root(locator.root(), BRIDGE_DIR, &raw)?
             }
-            _ => bin_dir.clone(),
+            _ => {
+                // Follow Foundation's selected package, including relocated native roots.
+                let native = root.parent().ok_or_else(|| {
+                    OcioNativeError::Locator("OCIO SDK has no parent directory".into())
+                })?;
+                foundation::native::resolve_under_root(
+                    native,
+                    "OCIO bridge",
+                    "bridges/opencolorio",
+                )?
+            }
         };
         libs.push(DynLib::open_in_dir(&bridge_dir, "libocio_c_bridge.so")?);
     }
