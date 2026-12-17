@@ -348,6 +348,7 @@ dependencies = [
  "color",
  "foundation",
  "mediaio",
+ "nodegraph",
 ]
 
 [[package]]
