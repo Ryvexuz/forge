@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
 use eda_pcb::{
-    CopperZone, DesignRules, DrcViolationKind, EdaError, FabPackageOptions, FootprintPlacement,
-    KeepoutZone, Layer, MountingHole, NetId, PadDef, PadLayers, PadShape, PcbBoard, PinDirection,
-    PinRef, RouterOptions, Schematic, SchematicComponent, SchematicNet, SchematicPin,
-    SpokeDirection, TraceSegment, VisualVerifyOptions, compile_netlist, enforce_drc,
-    enforce_visual_verification, export_fab_files_with_rules, export_fab_package,
-    parse_gerber_rs274x, route_board, run_drc, run_erc, verify_fab_package, verify_fab_round_trip,
+    CopperZone, DesignRules, DrcViolationKind, EdaError, FabPackageOptions, FilledCopperZone,
+    FootprintPlacement, KeepoutZone, Layer, MountingHole, NetId, PadDef, PadLayers, PadShape,
+    PcbBoard, PinDirection, PinRef, PouredRect, RouterOptions, Schematic, SchematicComponent,
+    SchematicNet, SchematicPin, SpokeDirection, ThermalSpoke, TraceSegment, VisualVerifyOptions,
+    compile_netlist, enforce_drc, enforce_visual_verification, export_fab_files_with_rules,
+    export_fab_package, parse_gerber_rs274x, route_board, run_drc, run_erc, verify_fab_package,
+    verify_fab_round_trip,
 };
 
 fn build_routed_six_component_board() -> (Schematic, PcbBoard) {
@@ -788,4 +789,326 @@ fn multi_zone_priority_and_solid_connection_and_malformed_g36_g37_rejected() {
         parse_gerber_rs274x(open_contour),
         Err(EdaError::GerberFormat { .. })
     ));
+}
+
+#[test]
+fn island_pruning_removes_disconnected_and_no_anchor_islands_and_keeps_anchored() {
+    let mut sch = Schematic::new();
+    for refdes in ["R1", "R2"] {
+        sch.add_component(SchematicComponent {
+            refdes: refdes.to_string(),
+            footprint: "R_0805".to_string(),
+            value: "10k".to_string(),
+            pins: vec![
+                SchematicPin {
+                    name: "1".to_string(),
+                    direction: PinDirection::Passive,
+                },
+                SchematicPin {
+                    name: "2".to_string(),
+                    direction: PinDirection::Passive,
+                },
+            ],
+        })
+        .unwrap();
+    }
+    sch.add_net(SchematicNet {
+        name: "GND".to_string(),
+        pins: vec![PinRef::new("R1", "1"), PinRef::new("R2", "1")],
+    })
+    .unwrap();
+    sch.add_net(SchematicNet {
+        name: "SIG".to_string(),
+        pins: vec![PinRef::new("R1", "2"), PinRef::new("R2", "2")],
+    })
+    .unwrap();
+    let nl = compile_netlist(&sch).unwrap();
+    let gnd = nl.nets.iter().find(|n| n.name == "GND").unwrap().id;
+
+    // 40 x 20 mm board split cleanly down the middle by a full-height TopCopper keepout bar.
+    // Left half has GND pads R1.1 and R2.1 (both TopOnly -> anchored island).
+    // Right half has no GND pads, traces, or vias -> disconnected dead-copper island.
+    let mut base_board = PcbBoard::new(40.0, 20.0, nl).unwrap();
+    for (refdes, y) in [("R1", 7.0), ("R2", 13.0)] {
+        base_board
+            .add_placement(FootprintPlacement {
+                refdes: refdes.to_string(),
+                x_mm: 9.0,
+                y_mm: y,
+                rotation_deg: 0.0,
+                side: Layer::TopCopper,
+                pads: vec![
+                    PadDef {
+                        pin: "1".to_string(),
+                        rel_x_mm: -2.0,
+                        rel_y_mm: 0.0,
+                        shape: PadShape::Rect {
+                            width_mm: 1.2,
+                            height_mm: 1.0,
+                        },
+                        drill_mm: None,
+                        layers: PadLayers::TopOnly,
+                    },
+                    PadDef {
+                        pin: "2".to_string(),
+                        rel_x_mm: 2.0,
+                        rel_y_mm: 0.0,
+                        shape: PadShape::Rect {
+                            width_mm: 1.2,
+                            height_mm: 1.0,
+                        },
+                        drill_mm: None,
+                        layers: PadLayers::TopOnly,
+                    },
+                ],
+            })
+            .unwrap();
+    }
+    base_board
+        .add_keepout(KeepoutZone {
+            min_x_mm: 19.0,
+            min_y_mm: 0.2,
+            max_x_mm: 21.0,
+            max_y_mm: 19.8,
+            layer: None,
+        })
+        .unwrap();
+
+    // 1. With pruning enabled: disconnected right island is removed; anchored left island is kept.
+    let mut pruned_board = base_board.clone();
+    pruned_board
+        .add_copper_zone(
+            CopperZone::rectangle(gnd, Layer::TopCopper, 1.0, 1.0, 39.0, 19.0)
+                .with_clearance(0.30)
+                .with_edge_clearance(0.40)
+                .with_thermal_relief(0.30, 0.35)
+                .with_remove_isolated_islands(true),
+        )
+        .unwrap();
+    let pruned_summary = pruned_board.pour_copper_zones().unwrap();
+    let pruned_fill = pruned_board.copper_zones[0].filled.as_ref().unwrap();
+    assert_eq!(pruned_summary.total_removed_islands, 1);
+    assert_eq!(pruned_fill.removed_isolated_islands, 1);
+    assert!(!pruned_fill.regions.is_empty());
+    assert!(
+        pruned_fill.regions.iter().all(|r| r.max_mm[0] <= 19.01),
+        "all retained regions must belong to the anchored left island, got {:?}",
+        pruned_fill.regions
+    );
+    assert!(pruned_fill.connected_pads.contains(&PinRef::new("R1", "1")));
+    assert!(pruned_fill.connected_pads.contains(&PinRef::new("R2", "1")));
+    assert!(pruned_fill.spoke_count_for_pad(&PinRef::new("R1", "1")) >= 3);
+
+    // Control with pruning disabled: both islands are retained and 0 islands are removed.
+    let mut unpruned_board = base_board.clone();
+    unpruned_board
+        .add_copper_zone(
+            CopperZone::rectangle(gnd, Layer::TopCopper, 1.0, 1.0, 39.0, 19.0)
+                .with_clearance(0.30)
+                .with_edge_clearance(0.40)
+                .with_thermal_relief(0.30, 0.35)
+                .with_remove_isolated_islands(false),
+        )
+        .unwrap();
+    let unpruned_summary = unpruned_board.pour_copper_zones().unwrap();
+    let unpruned_fill = unpruned_board.copper_zones[0].filled.as_ref().unwrap();
+    assert_eq!(unpruned_summary.total_removed_islands, 0);
+    assert!(unpruned_fill.regions.iter().any(|r| r.max_mm[0] <= 19.01));
+    assert!(unpruned_fill.regions.iter().any(|r| r.min_mm[0] >= 20.99));
+
+    // 2. Zero-anchor floating pour (BottomCopper has no GND pads, traces, or vias at all, and the
+    //    all-layer keepout splits the pour into 2 floating islands): all regions must be removed
+    //    and counted as 2 isolated islands.
+    let mut floating_board = base_board.clone();
+    floating_board
+        .add_copper_zone(
+            CopperZone::rectangle(gnd, Layer::BottomCopper, 1.0, 1.0, 39.0, 19.0)
+                .with_clearance(0.30)
+                .with_edge_clearance(0.40)
+                .with_remove_isolated_islands(true),
+        )
+        .unwrap();
+    let float_summary = floating_board.pour_copper_zones().unwrap();
+    let float_fill = floating_board.copper_zones[0].filled.as_ref().unwrap();
+    assert_eq!(float_summary.total_removed_islands, 2);
+    assert_eq!(float_fill.removed_isolated_islands, 2);
+    assert!(float_fill.regions.is_empty());
+    assert!(float_fill.thermal_spokes.is_empty());
+    assert_eq!(float_fill.poured_area_mm2, 0.0);
+
+    // 3. Zero-anchor case where a same-net pad sits inside the zone, but every thermal spoke is
+    //    blocked by surrounding keepouts -> 0 anchors -> entire pour removed and counted.
+    let mut blocked_board = PcbBoard::new(30.0, 20.0, base_board.netlist.clone()).unwrap();
+    blocked_board
+        .add_placement(FootprintPlacement {
+            refdes: "R1".to_string(),
+            x_mm: 15.0,
+            y_mm: 10.0,
+            rotation_deg: 0.0,
+            side: Layer::TopCopper,
+            pads: vec![
+                PadDef {
+                    pin: "1".to_string(),
+                    rel_x_mm: 0.0,
+                    rel_y_mm: 0.0,
+                    shape: PadShape::Rect {
+                        width_mm: 1.2,
+                        height_mm: 1.0,
+                    },
+                    drill_mm: None,
+                    layers: PadLayers::TopOnly,
+                },
+                PadDef {
+                    pin: "2".to_string(),
+                    rel_x_mm: 5.0,
+                    rel_y_mm: 0.0,
+                    shape: PadShape::Rect {
+                        width_mm: 1.2,
+                        height_mm: 1.0,
+                    },
+                    drill_mm: None,
+                    layers: PadLayers::TopOnly,
+                },
+            ],
+        })
+        .unwrap();
+    // Surround R1.1 closely with keepout strips on all 4 cardinal sides so all 4 spokes fail.
+    for (x0, y0, x1, y1) in [
+        (13.8, 9.0, 14.3, 11.0),
+        (15.7, 9.0, 16.2, 11.0),
+        (14.0, 8.8, 16.0, 9.4),
+        (14.0, 10.6, 16.0, 11.2),
+    ] {
+        blocked_board
+            .add_keepout(KeepoutZone {
+                min_x_mm: x0,
+                min_y_mm: y0,
+                max_x_mm: x1,
+                max_y_mm: y1,
+                layer: Some(Layer::TopCopper),
+            })
+            .unwrap();
+    }
+    blocked_board
+        .add_copper_zone(
+            CopperZone::rectangle(gnd, Layer::TopCopper, 1.0, 1.0, 29.0, 19.0)
+                .with_clearance(0.30)
+                .with_edge_clearance(0.40)
+                .with_thermal_relief(0.30, 0.35)
+                .with_remove_isolated_islands(true),
+        )
+        .unwrap();
+    let blocked_summary = blocked_board.pour_copper_zones().unwrap();
+    let blocked_fill = blocked_board.copper_zones[0].filled.as_ref().unwrap();
+    assert!(blocked_fill.thermal_spokes.is_empty());
+    assert!(blocked_fill.regions.is_empty());
+    assert!(blocked_fill.removed_isolated_islands >= 1);
+    assert_eq!(
+        blocked_summary.total_removed_islands,
+        blocked_fill.removed_isolated_islands
+    );
+}
+
+#[test]
+fn touching_only_spoke_does_not_count_as_connected_in_drc() {
+    let mut sch = Schematic::new();
+    for refdes in ["R1", "R2"] {
+        sch.add_component(SchematicComponent {
+            refdes: refdes.to_string(),
+            footprint: "R_0805".to_string(),
+            value: "10k".to_string(),
+            pins: vec![SchematicPin {
+                name: "1".to_string(),
+                direction: PinDirection::Passive,
+            }],
+        })
+        .unwrap();
+    }
+    sch.add_net(SchematicNet {
+        name: "GND".to_string(),
+        pins: vec![PinRef::new("R1", "1"), PinRef::new("R2", "1")],
+    })
+    .unwrap();
+    let nl = compile_netlist(&sch).unwrap();
+    let gnd = nl.nets[0].id;
+
+    let mut board = PcbBoard::new(30.0, 20.0, nl).unwrap();
+    for (refdes, x) in [("R1", 8.0), ("R2", 22.0)] {
+        board
+            .add_placement(FootprintPlacement {
+                refdes: refdes.to_string(),
+                x_mm: x,
+                y_mm: 10.0,
+                rotation_deg: 0.0,
+                side: Layer::TopCopper,
+                pads: vec![PadDef {
+                    pin: "1".to_string(),
+                    rel_x_mm: 0.0,
+                    rel_y_mm: 0.0,
+                    shape: PadShape::Rect {
+                        width_mm: 1.2,
+                        height_mm: 1.0,
+                    },
+                    drill_mm: None,
+                    layers: PadLayers::TopOnly,
+                }],
+            })
+            .unwrap();
+    }
+
+    // Build a cached zone fill where R1's East spoke stops right at the pour's left edge
+    // (x = 10.0, zero overlap) while R2's West spoke properly overlaps by 0.05 mm.
+    let mut zone = CopperZone::rectangle(gnd, Layer::TopCopper, 1.0, 1.0, 29.0, 19.0);
+    zone.filled = Some(FilledCopperZone {
+        regions: vec![PouredRect {
+            min_mm: [10.0, 8.0],
+            max_mm: [20.0, 12.0],
+        }],
+        thermal_spokes: vec![
+            ThermalSpoke {
+                pad_pin: PinRef::new("R1", "1"),
+                direction: SpokeDirection::East,
+                start_mm: [8.0, 10.0],
+                end_mm: [10.0, 10.0],
+                width_mm: 0.35,
+                min_mm: [8.0, 9.825],
+                max_mm: [10.0, 10.175], // tangent edge touch only: x_overlap == 0.0
+            },
+            ThermalSpoke {
+                pad_pin: PinRef::new("R2", "1"),
+                direction: SpokeDirection::West,
+                start_mm: [22.0, 10.0],
+                end_mm: [19.95, 10.0],
+                width_mm: 0.35,
+                min_mm: [19.95, 9.825],
+                max_mm: [22.0, 10.175], // 0.05 mm overlap into pour
+            },
+        ],
+        connected_pads: vec![PinRef::new("R2", "1")],
+        poured_area_mm2: 40.0,
+        removed_isolated_islands: 0,
+    });
+    board.add_copper_zone(zone).unwrap();
+
+    let report = run_drc(&board, &DesignRules::fab_ready()).unwrap();
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|v| v.kind == DrcViolationKind::UnroutedNet),
+        "tangent-only spoke must not establish DRC connectivity, got {:?}",
+        report.violations
+    );
+
+    // Extend R1's East spoke by 0.05 mm into the pour -> now genuinely connected and DRC passes.
+    board.copper_zones[0]
+        .filled
+        .as_mut()
+        .unwrap()
+        .thermal_spokes[0]
+        .max_mm[0] = 10.05;
+    let connected_report = enforce_drc(&board, &DesignRules::fab_ready())
+        .expect("overlapping spoke (>= 0.02 mm) must establish DRC connectivity");
+    assert!(connected_report.passed);
+    assert_eq!(connected_report.routed_nets, 1);
 }

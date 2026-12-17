@@ -63,7 +63,13 @@ pub struct VisualVerifyOptions {
     pub max_drill_offset_mm: f64,
     /// Tolerance for checking whether features lie inside the parsed board outline (mm).
     pub outline_containment_tol_mm: f64,
-    /// Resource cap on total pixels (`width * height`) per layer bitmap.
+    /// Resource cap on pixels (`width * height`) per layer bitmap.
+    ///
+    /// The verifier allocates 14 single-byte layer bitmaps (plus an optional 4-byte/pixel RGBA
+    /// composite when [`VisualVerificationResult::render_composite`] is called, ~18 bytes/pixel
+    /// total across all buffers). The default of `16_000_000` pixels per layer bounds peak memory
+    /// to ~288 MB while comfortably covering boards up to 400 × 400 mm at 254 DPI (or 200 × 200 mm
+    /// at 508 DPI).
     pub max_pixels: usize,
 }
 
@@ -75,7 +81,7 @@ impl Default for VisualVerifyOptions {
             max_pad_mask_offset_mm: 0.05,
             max_drill_offset_mm: 0.05,
             outline_containment_tol_mm: 0.02,
-            max_pixels: 64_000_000,
+            max_pixels: 16_000_000,
         }
     }
 }
@@ -869,21 +875,49 @@ fn parse_gerber_independent(src: &str) -> Result<IndGerber, EdaError> {
                 polarity_dark = true;
             } else if body == "LPC" {
                 polarity_dark = false;
-            } else if body.starts_with("TF.") {
-                // File attribute parsed/accepted
-            } else if let Some(ta) = body.strip_prefix("TA.") {
+            } else if let Some(tf) = body.strip_prefix("TF") {
+                let (name, _) = tf.split_once(',').unwrap_or((tf, ""));
+                if name.strip_prefix('.').unwrap_or(name).trim().is_empty() {
+                    return Err(EdaError::GerberFormat {
+                        line: line_no,
+                        detail: format!("independent verifier: empty TF attribute in `{line}`"),
+                    });
+                }
+            } else if let Some(ta) = body.strip_prefix("TA") {
                 let (name, val) = ta.split_once(',').unwrap_or((ta, ""));
-                if name == "AperFunction" {
+                let trimmed = name.strip_prefix('.').unwrap_or(name).trim();
+                if trimmed.is_empty() {
+                    return Err(EdaError::GerberFormat {
+                        line: line_no,
+                        detail: format!("independent verifier: empty TA attribute in `{line}`"),
+                    });
+                }
+                if name == ".AperFunction" {
                     current_aper_fn = Some(val.to_string());
                 }
             } else if let Some(td) = body.strip_prefix("TD") {
                 if td.is_empty() || td == ".AperFunction" || td == "AperFunction" {
                     current_aper_fn = None;
                 }
+            } else if let Some(to) = body.strip_prefix("TO") {
+                let (name, _) = to.split_once(',').unwrap_or((to, ""));
+                if name.strip_prefix('.').unwrap_or(name).trim().is_empty() {
+                    return Err(EdaError::GerberFormat {
+                        line: line_no,
+                        detail: format!("independent verifier: empty TO attribute in `{line}`"),
+                    });
+                }
             } else if let Some(add) = body.strip_prefix("ADD") {
                 let unit_scale = scale_to_mm.unwrap_or(1.0);
                 let (d_code, shape) = parse_add_independent(add, unit_scale, line_no)?;
                 apertures.insert(d_code, (shape, current_aper_fn.clone()));
+            } else {
+                return Err(EdaError::GerberFormat {
+                    line: line_no,
+                    detail: format!(
+                        "independent verifier: unsupported Gerber extended command `%{body}*%`"
+                    ),
+                });
             }
             continue;
         }
@@ -1285,7 +1319,8 @@ fn parse_excellon_independent(src: &str) -> Result<IndExcellon, EdaError> {
                     line: line_no,
                     detail: format!("independent verifier: bad diameter `{line}`"),
                 })?;
-                if !d.is_finite() || d <= 0.0 {
+                let d_mm = d * unit_scale;
+                if !d.is_finite() || !d_mm.is_finite() || d_mm <= 0.0 {
                     return Err(EdaError::ExcellonFormat {
                         line: line_no,
                         detail: format!(
@@ -1293,7 +1328,7 @@ fn parse_excellon_independent(src: &str) -> Result<IndExcellon, EdaError> {
                         ),
                     });
                 }
-                tools.insert(tn, d * unit_scale);
+                tools.insert(tn, d_mm);
                 continue;
             }
             return Err(EdaError::ExcellonFormat {
@@ -1349,13 +1384,21 @@ fn parse_excellon_independent(src: &str) -> Result<IndExcellon, EdaError> {
                 line: line_no,
                 detail: format!("independent verifier: bad Y `{ys}`"),
             })?;
+            let x_mm = x * unit_scale;
+            let y_mm = y * unit_scale;
+            if !x.is_finite() || !y.is_finite() || !x_mm.is_finite() || !y_mm.is_finite() {
+                return Err(EdaError::ExcellonFormat {
+                    line: line_no,
+                    detail: format!("independent verifier: non-finite drill coordinates `{line}`"),
+                });
+            }
             let tn = active_tool.ok_or_else(|| EdaError::ExcellonFormat {
                 line: line_no,
                 detail: "independent verifier: drill hit before tool select".to_string(),
             })?;
             hits.push(IndDrillHit {
-                x_mm: x * unit_scale,
-                y_mm: y * unit_scale,
+                x_mm,
+                y_mm,
                 diameter_mm: tools[&tn],
             });
             continue;
@@ -1449,12 +1492,11 @@ fn rasterize_drills(excellon: &IndExcellon, grid: &RasterGrid, bmp: &mut LayerBi
     }
 }
 
-fn rasterize_shape(
+fn visit_shape_pixels(
     center: [f64; 2],
     shape: IndShape,
     grid: &RasterGrid,
-    bmp: &mut LayerBitmap,
-    val: u8,
+    mut f: impl FnMut(usize, usize),
 ) {
     match shape {
         IndShape::Circle(d) => {
@@ -1472,7 +1514,7 @@ fn rasterize_shape(
                     let dx = p[0] - center[0];
                     let dy = p[1] - center[1];
                     if dx * dx + dy * dy <= r2 {
-                        bmp.set(x, y, val);
+                        f(x, y);
                     }
                 }
             }
@@ -1489,46 +1531,43 @@ fn rasterize_shape(
                 for x in x0..=x1 {
                     let p = grid.px_center(x, y);
                     if p[0] >= min[0] && p[0] <= max[0] && p[1] >= min[1] && p[1] <= max[1] {
-                        bmp.set(x, y, val);
+                        f(x, y);
                     }
                 }
             }
         }
         IndShape::Oblong(w, h) => {
             if (w - h).abs() <= 1e-12 {
-                rasterize_shape(center, IndShape::Circle(w), grid, bmp, val);
+                visit_shape_pixels(center, IndShape::Circle(w), grid, f);
             } else if w > h {
                 let half = (w - h) * 0.5;
-                rasterize_capsule(
+                visit_capsule_pixels(
                     [center[0] - half, center[1]],
                     [center[0] + half, center[1]],
                     h * 0.5,
                     grid,
-                    bmp,
-                    val,
+                    f,
                 );
             } else {
                 let half = (h - w) * 0.5;
-                rasterize_capsule(
+                visit_capsule_pixels(
                     [center[0], center[1] - half],
                     [center[0], center[1] + half],
                     w * 0.5,
                     grid,
-                    bmp,
-                    val,
+                    f,
                 );
             }
         }
     }
 }
 
-fn rasterize_capsule(
+fn visit_capsule_pixels(
     a: [f64; 2],
     b: [f64; 2],
     radius: f64,
     grid: &RasterGrid,
-    bmp: &mut LayerBitmap,
-    val: u8,
+    mut f: impl FnMut(usize, usize),
 ) {
     let min = [a[0].min(b[0]) - radius, a[1].min(b[1]) - radius];
     let max = [a[0].max(b[0]) + radius, a[1].max(b[1]) + radius];
@@ -1553,10 +1592,46 @@ fn rasterize_capsule(
                 dx * dx + dy * dy
             };
             if d2 <= r2 {
-                bmp.set(x, y, val);
+                f(x, y);
             }
         }
     }
+}
+
+fn rasterize_shape(
+    center: [f64; 2],
+    shape: IndShape,
+    grid: &RasterGrid,
+    bmp: &mut LayerBitmap,
+    val: u8,
+) {
+    visit_shape_pixels(center, shape, grid, |x, y| bmp.set(x, y, val));
+}
+
+fn rasterize_capsule(
+    a: [f64; 2],
+    b: [f64; 2],
+    radius: f64,
+    grid: &RasterGrid,
+    bmp: &mut LayerBitmap,
+    val: u8,
+) {
+    visit_capsule_pixels(a, b, radius, grid, |x, y| bmp.set(x, y, val));
+}
+
+fn count_uncovered_pad_pixels(
+    center: [f64; 2],
+    shape: IndShape,
+    grid: &RasterGrid,
+    mask_bmp: &LayerBitmap,
+) -> usize {
+    let mut uncovered = 0usize;
+    visit_shape_pixels(center, shape, grid, |x, y| {
+        if mask_bmp.get(x, y) == 0 {
+            uncovered += 1;
+        }
+    });
+    uncovered
 }
 
 fn rasterize_polygon(poly: &[[f64; 2]], grid: &RasterGrid, bmp: &mut LayerBitmap, val: u8) {
@@ -1830,6 +1905,9 @@ fn check_gerber_outline_containment(
             });
         }
     }
+    // Geometric region containment tests polygon vertices (exact for convex board outlines);
+    // any region edge/interior cutting across a concave outline is caught by the companion
+    // raster `outside_outline_pixels` check against `outline_interior_bmp`.
     for (idx, reg) in layer.regions.iter().enumerate() {
         if !reg.dark {
             continue;
@@ -1965,16 +2043,10 @@ fn check_pad_to_mask_alignment(
                 ),
             });
         }
-        // Raster-level verification: confirm every pixel of this pad is covered by the mask bitmap.
+        // Raster-level verification: confirm every pixel inside this pad's pixel AABB is
+        // covered by the mask bitmap without allocating or scanning the full canvas.
         if pad_ok {
-            let mut single_pad_bmp = grid.new_bitmap();
-            rasterize_shape(pad.center, pad.shape, grid, &mut single_pad_bmp, 1);
-            let uncovered = single_pad_bmp
-                .pixels
-                .iter()
-                .zip(mask_bmp.pixels.iter())
-                .filter(|&(&p, &m)| p != 0 && m == 0)
-                .count();
+            let uncovered = count_uncovered_pad_pixels(pad.center, pad.shape, grid, mask_bmp);
             if uncovered > 0 {
                 pad_ok = false;
                 defects.push(VisualDefect {

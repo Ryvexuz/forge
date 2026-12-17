@@ -2,7 +2,9 @@ use crate::board::{
     Geom2D, Layer, PadLayers, PadShape, PcbBoard, ResolvedPad, check_finite, check_pos_finite,
     dist_point_point, geom_distance,
 };
-use crate::copper_zone::compute_board_zone_fills;
+use crate::copper_zone::{
+    aabbs_electrically_connected, compute_board_zone_fills, spoke_connects_rect,
+};
 use crate::error::EdaError;
 use crate::schematic::NetId;
 
@@ -107,6 +109,13 @@ pub struct DrcReport {
     pub total_nets: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopperFeatureKind {
+    Standard,
+    ZoneRegion,
+    ZoneSpoke,
+}
+
 #[derive(Debug, Clone)]
 struct CopperFeature {
     net_id: Option<NetId>,
@@ -114,6 +123,7 @@ struct CopperFeature {
     geom: Geom2D,
     label: String,
     is_pad_idx: Option<usize>,
+    kind: CopperFeatureKind,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +263,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             geom,
             label,
             is_pad_idx: Some(pad_idx),
+            kind: CopperFeatureKind::Standard,
         });
     }
 
@@ -311,6 +322,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             geom,
             label: format!("trace #{idx} (net {})", trace.net_id.0),
             is_pad_idx: None,
+            kind: CopperFeatureKind::Standard,
         });
     }
 
@@ -382,6 +394,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             geom,
             label,
             is_pad_idx: None,
+            kind: CopperFeatureKind::Standard,
         });
     }
 
@@ -465,6 +478,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
                         zone.net_id.0
                     ),
                     is_pad_idx: None,
+                    kind: CopperFeatureKind::ZoneRegion,
                 });
             }
             for (s_idx, spoke) in filled.thermal_spokes.iter().enumerate() {
@@ -492,6 +506,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
                         zone.net_id.0
                     ),
                     is_pad_idx: None,
+                    kind: CopperFeatureKind::ZoneSpoke,
                 });
             }
         }
@@ -692,7 +707,46 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
                 if !share_layer {
                     continue;
                 }
-                if geom_distance(a.geom, b.geom) <= CONNECT_TOL_MM {
+                let connected = match (a.kind, b.kind, a.geom, b.geom) {
+                    (
+                        CopperFeatureKind::ZoneRegion,
+                        CopperFeatureKind::ZoneRegion,
+                        Geom2D::Rect {
+                            min: a_min,
+                            max: a_max,
+                        },
+                        Geom2D::Rect {
+                            min: b_min,
+                            max: b_max,
+                        },
+                    ) => aabbs_electrically_connected(a_min, a_max, b_min, b_max),
+                    (
+                        CopperFeatureKind::ZoneSpoke,
+                        CopperFeatureKind::ZoneRegion,
+                        Geom2D::Rect {
+                            min: s_min,
+                            max: s_max,
+                        },
+                        Geom2D::Rect {
+                            min: r_min,
+                            max: r_max,
+                        },
+                    )
+                    | (
+                        CopperFeatureKind::ZoneRegion,
+                        CopperFeatureKind::ZoneSpoke,
+                        Geom2D::Rect {
+                            min: r_min,
+                            max: r_max,
+                        },
+                        Geom2D::Rect {
+                            min: s_min,
+                            max: s_max,
+                        },
+                    ) => spoke_connects_rect(s_min, s_max, r_min, r_max),
+                    _ => geom_distance(a.geom, b.geom) <= CONNECT_TOL_MM,
+                };
+                if connected {
                     uf.union(i, j);
                 }
             }

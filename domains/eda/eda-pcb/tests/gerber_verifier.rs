@@ -695,3 +695,177 @@ fn visual_verifier_parses_standalone_gerber_strings_and_writes_ppm_file() {
     let _ = std::fs::remove_file(&tmp_path);
     assert_eq!(on_disk, img.to_ppm_p6());
 }
+
+#[test]
+fn visual_verifier_pad_to_mask_check_is_aabb_bounded_and_catches_raster_uncovered_pixels() {
+    use eda_pcb::{GerberLayerSet, verify_gerber_layers};
+    use std::fmt::Write as _;
+
+    // Large 200 x 200 mm board at 254 DPI (~4.1M px per layer) with 256 component pads
+    // across Circle, Rect, and Oblong shapes. With per-pad AABB raster checking this runs
+    // in bounded time with zero per-pad canvas allocations.
+    let mut gtl = String::from(
+        "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\n\
+         %TA.AperFunction,ComponentPad*%\n\
+         %ADD10C,1.400000*%\n\
+         %ADD11R,1.600000X1.000000*%\n\
+         %ADD12O,1.800000X1.000000*%\n\
+         %TD*%\nG01*\n",
+    );
+    let mut gts = String::from(
+        "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\n\
+         %TA.AperFunction,Material*%\n\
+         %ADD10C,1.560000*%\n\
+         %ADD11R,1.760000X1.160000*%\n\
+         %ADD12O,1.960000X1.160000*%\n\
+         %ADD20C,1.000000*%\n\
+         %TD*%\nG01*\n",
+    );
+
+    let mut pad_count = 0usize;
+    for row in 0..16usize {
+        for col in 0..16usize {
+            let x_um = (10 + col * 12) * 1_000_000;
+            let y_um = (10 + row * 12) * 1_000_000;
+            let d_code = 10 + (pad_count % 3);
+            let _ = writeln!(gtl, "D{d_code}*\nX{x_um}Y{y_um}D03*");
+            let _ = writeln!(gts, "D{d_code}*\nX{x_um}Y{y_um}D03*");
+            pad_count += 1;
+        }
+    }
+    gtl.push_str("M02*\n");
+    let mut gts_clean = gts.clone();
+    gts_clean.push_str("M02*\n");
+
+    let empty = "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\nG01*\nM02*\n";
+    let outline = "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\n\
+                   %TA.AperFunction,Profile*%\n%ADD10C,0.100000*%\n%TD*%\n\
+                   G01*\nD10*\n\
+                   X0Y0D02*\nX200000000Y0D01*\n\
+                   X200000000Y0D02*\nX200000000Y200000000D01*\n\
+                   X200000000Y200000000D02*\nX0Y200000000D01*\n\
+                   X0Y200000000D02*\nX0Y0D01*\nM02*\n";
+    let drill = "M48\nMETRIC,TZ\n%\nG90\nM71\nM30\n";
+
+    let clean_layers = GerberLayerSet {
+        top_copper: &gtl,
+        bottom_copper: empty,
+        top_mask: &gts_clean,
+        bottom_mask: empty,
+        top_silk: empty,
+        bottom_silk: empty,
+        top_paste: empty,
+        bottom_paste: empty,
+        board_outline: outline,
+        pth_drill: drill,
+        npth_drill: drill,
+    };
+    let clean = verify_gerber_layers(&clean_layers, &VisualVerifyOptions::default()).unwrap();
+    assert!(clean.report.passed, "defects: {:?}", clean.report.defects);
+    assert_eq!(clean.report.top_pads_checked, 256);
+    assert_eq!(clean.report.top_pads_aligned, 256);
+    assert_eq!(clean.report.pad_mask_alignment_ratio, 1.0);
+
+    // Inject a clear-polarity (%LPC*%) flash inside pad #0 at (10, 10) on the solder mask.
+    // The dark mask flash still geometrically covers the pad, so only the AABB raster check
+    // catches the uncovered pixels inside pad #0.
+    let mut gts_cleared = gts;
+    gts_cleared.push_str("%LPC*%\nD20*\nX10000000Y10000000D03*\nM02*\n");
+    let bad_layers = GerberLayerSet {
+        top_mask: &gts_cleared,
+        ..clean_layers
+    };
+    let bad = verify_gerber_layers(&bad_layers, &VisualVerifyOptions::default()).unwrap();
+    assert!(!bad.report.passed);
+    assert_eq!(bad.report.top_pads_aligned, 255);
+    assert!(
+        bad.report
+            .defects
+            .iter()
+            .any(|d| d.kind == VisualDefectKind::MaskUndersized),
+        "expected MaskUndersized from AABB raster check, got {:?}",
+        bad.report.defects
+    );
+}
+
+#[test]
+fn visual_verifier_rejects_non_finite_excellon_and_unsupported_extended_commands() {
+    use eda_pcb::{GerberLayerSet, verify_gerber_layers};
+
+    let base_gtl = "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\n\
+                    %TO.N,GND*%\n\
+                    %TA.AperFunction,ComponentPad*%\n%ADD10C,1.600000*%\n%TD*%\n\
+                    G01*\nD10*\nX5000000Y5000000D03*\nM02*\n";
+    let base_mask = "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\n\
+                     %TA.AperFunction,Material*%\n%ADD10C,1.700000*%\n%TD*%\n\
+                     G01*\nD10*\nX5000000Y5000000D03*\nM02*\n";
+    let empty = "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\nG01*\nM02*\n";
+    let outline = "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\n\
+                   %TA.AperFunction,Profile*%\n%ADD10C,0.100000*%\n%TD*%\n\
+                   G01*\nD10*\n\
+                   X0Y0D02*\nX10000000Y0D01*\n\
+                   X10000000Y0D02*\nX10000000Y10000000D01*\n\
+                   X10000000Y10000000D02*\nX0Y10000000D01*\n\
+                   X0Y10000000D02*\nX0Y0D01*\nM02*\n";
+    let pth_ok = "M48\nMETRIC,TZ\nT01C0.800\n%\nG90\nM71\nT01\nX5.000Y5.000\nM30\n";
+    let npth_ok = "M48\nMETRIC,TZ\n%\nG90\nM71\nM30\n";
+
+    let base = GerberLayerSet {
+        top_copper: base_gtl,
+        bottom_copper: base_gtl,
+        top_mask: base_mask,
+        bottom_mask: base_mask,
+        top_silk: empty,
+        bottom_silk: empty,
+        top_paste: empty,
+        bottom_paste: empty,
+        board_outline: outline,
+        pth_drill: pth_ok,
+        npth_drill: npth_ok,
+    };
+
+    // Valid %TO.*% object attribute is accepted cleanly.
+    let ok = verify_gerber_layers(&base, &VisualVerifyOptions::default()).unwrap();
+    assert!(ok.report.passed, "defects: {:?}", ok.report.defects);
+
+    // Non-finite Excellon coordinates (NaN, inf, -inf) must fail closed in parser.
+    for bad_hit in ["XNaNY5.000", "X5.000YNaN", "XinfY5.000", "X5.000Y-inf"] {
+        let pth_bad = format!("M48\nMETRIC,TZ\nT01C0.800\n%\nG90\nM71\nT01\n{bad_hit}\nM30\n");
+        let layers = GerberLayerSet {
+            pth_drill: &pth_bad,
+            ..base
+        };
+        assert!(
+            matches!(
+                verify_gerber_layers(&layers, &VisualVerifyOptions::default()),
+                Err(EdaError::ExcellonFormat { .. })
+            ),
+            "expected ExcellonFormat error for `{bad_hit}`"
+        );
+    }
+
+    // Unsupported Gerber extended commands must fail closed rather than silently under-render.
+    for bad_ext in [
+        "%SRX2Y2I1.0J1.0*%",
+        "%LMX*%",
+        "%LR90*%",
+        "%LS2.0*%",
+        "%AMMACRO*1,1,1.0,0,0*%",
+        "%AB10*%",
+    ] {
+        let bad_gtl = format!(
+            "%FSLAX36Y36*%\n%MOMM*%\n%LPD*%\n{bad_ext}\n%ADD10C,1.600000*%\nG01*\nD10*\nX5000000Y5000000D03*\nM02*\n"
+        );
+        let layers = GerberLayerSet {
+            top_copper: &bad_gtl,
+            ..base
+        };
+        assert!(
+            matches!(
+                verify_gerber_layers(&layers, &VisualVerifyOptions::default()),
+                Err(EdaError::GerberFormat { .. })
+            ),
+            "expected GerberFormat error for unsupported extended command `{bad_ext}`"
+        );
+    }
+}

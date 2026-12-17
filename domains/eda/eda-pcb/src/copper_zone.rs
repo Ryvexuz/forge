@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use crate::board::{
-    Geom2D, Layer, PcbBoard, ResolvedPad, check_finite, check_pos_finite, dist_aabb_aabb,
-    geom_distance, segments_intersect,
+    Geom2D, Layer, PcbBoard, ResolvedPad, check_finite, check_pos_finite, geom_distance,
+    segments_intersect,
 };
 use crate::error::EdaError;
 use crate::schematic::{NetId, PinRef};
@@ -583,6 +583,9 @@ fn pour_single_zone(
         } else {
             0.0
         };
+    // Note: clipping assumes PcbBoard's current rectangular [0, width_mm] x [0, height_mm]
+    // board outline model. If non-rectangular board outlines are added later, replace this
+    // axis-aligned inset with polygon-inset clipping against the board outline.
     let clip_x_min = edge_inset;
     let clip_x_max = board.width_mm - edge_inset;
     let clip_y_min = edge_inset;
@@ -721,47 +724,46 @@ fn pour_single_zone(
     }
 
     // Optionally prune isolated copper islands disconnected from all same-net anchors.
+    // When no anchors exist on this layer, every poured region is floating dead copper and is
+    // removed and counted as isolated island(s).
     let mut removed_isolated_islands = 0usize;
     if zone.remove_isolated_islands && !regions.is_empty() {
-        let mut same_net_anchors: Vec<Geom2D> = Vec::new();
+        let mut same_net_anchors: Vec<IslandAnchor> = Vec::new();
         for spoke in &thermal_spokes {
-            same_net_anchors.push(spoke.to_geom());
+            same_net_anchors.push(IslandAnchor::Spoke(spoke.min_mm, spoke.max_mm));
         }
         if zone.connection == ZoneConnection::Solid {
             for pad in &same_net_pads {
-                same_net_anchors.push(Geom2D::from_pad(pad));
+                same_net_anchors.push(IslandAnchor::Other(Geom2D::from_pad(pad)));
             }
         }
         for trace in &board.traces {
             if trace.layer == zone.layer && trace.net_id == zone.net_id {
-                same_net_anchors.push(Geom2D::Capsule {
+                same_net_anchors.push(IslandAnchor::Other(Geom2D::Capsule {
                     a: trace.start,
                     b: trace.end,
                     radius: trace.width_mm * 0.5,
-                });
+                }));
             }
         }
         for via in &board.vias {
             if via.net_id == zone.net_id {
-                same_net_anchors.push(Geom2D::Disk {
+                same_net_anchors.push(IslandAnchor::Other(Geom2D::Disk {
                     center: [via.x_mm, via.y_mm],
                     radius: via.pad_diameter_mm * 0.5,
-                });
+                }));
             }
         }
 
-        if !same_net_anchors.is_empty() {
-            let (kept, removed) = prune_isolated_islands(&regions, &same_net_anchors);
-            removed_isolated_islands = removed;
-            regions = kept;
-            // Drop any spoke whose outer end no longer touches a retained poured region.
-            thermal_spokes.retain(|s| {
-                let sg = s.to_geom();
-                regions
-                    .iter()
-                    .any(|r| geom_distance(sg, r.to_geom()) <= CONNECT_TOL_MM)
-            });
-        }
+        let (kept, removed) = prune_isolated_islands(&regions, &same_net_anchors);
+        removed_isolated_islands = removed;
+        regions = kept;
+        // Drop any spoke whose outer end no longer overlaps a retained poured region.
+        thermal_spokes.retain(|s| {
+            regions
+                .iter()
+                .any(|r| spoke_connects_rect(s.min_mm, s.max_mm, r.min_mm, r.max_mm))
+        });
     }
 
     // Determine connected same-net pads.
@@ -880,10 +882,11 @@ fn generate_pad_thermal_spokes(
         {
             continue;
         }
-        // Must actually reach and overlap poured copper outside the thermal gap.
+        // Must actually reach and overlap poured copper outside the thermal gap
+        // (mere corner or tangent-edge contact does not count as connected).
         let reaches_pour = regions
             .iter()
-            .any(|r| dist_aabb_aabb(min_mm, max_mm, r.min_mm, r.max_mm) <= 0.0);
+            .any(|r| spoke_connects_rect(min_mm, max_mm, r.min_mm, r.max_mm));
         if !reaches_pour {
             continue;
         }
@@ -1173,19 +1176,53 @@ impl IslandUf {
     }
 }
 
-fn rects_electrically_connected(a: &PouredRect, b: &PouredRect) -> bool {
-    let x_overlap = a.max_mm[0].min(b.max_mm[0]) - a.min_mm[0].max(b.min_mm[0]);
-    let y_overlap = a.max_mm[1].min(b.max_mm[1]) - a.min_mm[1].max(b.min_mm[1]);
-    let y_touch = (a.max_mm[1] - b.min_mm[1]).abs() <= CONNECT_TOL_MM
-        || (b.max_mm[1] - a.min_mm[1]).abs() <= CONNECT_TOL_MM;
-    let x_touch = (a.max_mm[0] - b.min_mm[0]).abs() <= CONNECT_TOL_MM
-        || (b.max_mm[0] - a.min_mm[0]).abs() <= CONNECT_TOL_MM;
-    (y_touch && x_overlap >= MIN_OVERLAP_CONNECT_MM)
-        || (x_touch && y_overlap >= MIN_OVERLAP_CONNECT_MM)
-        || (x_overlap > 0.0 && y_overlap > 0.0)
+#[derive(Debug, Clone, Copy)]
+enum IslandAnchor {
+    Spoke([f64; 2], [f64; 2]),
+    Other(Geom2D),
 }
 
-fn prune_isolated_islands(regions: &[PouredRect], anchors: &[Geom2D]) -> (Vec<PouredRect>, usize) {
+/// Returns `true` when two axis-aligned poured copper rectangles share a real electrical bridge:
+/// either they meet along a shared horizontal/vertical seam with at least `MIN_OVERLAP_CONNECT_MM`
+/// of contact length, or their interiors overlap by at least `MIN_OVERLAP_CONNECT_MM` on both axes.
+pub(crate) fn aabbs_electrically_connected(
+    a_min: [f64; 2],
+    a_max: [f64; 2],
+    b_min: [f64; 2],
+    b_max: [f64; 2],
+) -> bool {
+    let x_overlap = a_max[0].min(b_max[0]) - a_min[0].max(b_min[0]);
+    let y_overlap = a_max[1].min(b_max[1]) - a_min[1].max(b_min[1]);
+    let y_touch = (a_max[1] - b_min[1]).abs() <= CONNECT_TOL_MM
+        || (b_max[1] - a_min[1]).abs() <= CONNECT_TOL_MM;
+    let x_touch = (a_max[0] - b_min[0]).abs() <= CONNECT_TOL_MM
+        || (b_max[0] - a_min[0]).abs() <= CONNECT_TOL_MM;
+    (y_touch && x_overlap >= MIN_OVERLAP_CONNECT_MM)
+        || (x_touch && y_overlap >= MIN_OVERLAP_CONNECT_MM)
+        || (x_overlap >= MIN_OVERLAP_CONNECT_MM && y_overlap >= MIN_OVERLAP_CONNECT_MM)
+}
+
+/// Returns `true` when a thermal-relief spoke genuinely overlaps a poured copper rectangle
+/// by at least `MIN_OVERLAP_CONNECT_MM` on both axes (a corner or tangent-edge touch is rejected).
+pub(crate) fn spoke_connects_rect(
+    spoke_min: [f64; 2],
+    spoke_max: [f64; 2],
+    rect_min: [f64; 2],
+    rect_max: [f64; 2],
+) -> bool {
+    let x_overlap = spoke_max[0].min(rect_max[0]) - spoke_min[0].max(rect_min[0]);
+    let y_overlap = spoke_max[1].min(rect_max[1]) - spoke_min[1].max(rect_min[1]);
+    x_overlap >= MIN_OVERLAP_CONNECT_MM && y_overlap >= MIN_OVERLAP_CONNECT_MM
+}
+
+fn rects_electrically_connected(a: &PouredRect, b: &PouredRect) -> bool {
+    aabbs_electrically_connected(a.min_mm, a.max_mm, b.min_mm, b.max_mm)
+}
+
+fn prune_isolated_islands(
+    regions: &[PouredRect],
+    anchors: &[IslandAnchor],
+) -> (Vec<PouredRect>, usize) {
     let n = regions.len();
     let mut uf = IslandUf::new(n);
     for i in 0..n {
@@ -1199,10 +1236,13 @@ fn prune_isolated_islands(regions: &[PouredRect], anchors: &[Geom2D]) -> (Vec<Po
     let mut anchored_roots = BTreeSet::new();
     for (i, rect) in regions.iter().enumerate() {
         let rg = rect.to_geom();
-        if anchors
-            .iter()
-            .any(|&a| geom_distance(rg, a) <= CONNECT_TOL_MM)
-        {
+        let connected = anchors.iter().any(|&a| match a {
+            IslandAnchor::Spoke(s_min, s_max) => {
+                spoke_connects_rect(s_min, s_max, rect.min_mm, rect.max_mm)
+            }
+            IslandAnchor::Other(geom) => geom_distance(rg, geom) <= CONNECT_TOL_MM,
+        });
+        if connected {
             anchored_roots.insert(uf.find(i));
         }
     }
