@@ -18,6 +18,21 @@ pub enum ResolutionTier {
     Proxy720p,
 }
 
+/// How the outgoing shot hands over to the incoming shot during a transition.
+/// [`NleTimeline::set_dissolve`] always places a [`TransitionKind::CrossDissolve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TransitionKind {
+    /// Linear-light mix of outgoing and incoming pictures.
+    #[default]
+    CrossDissolve,
+    /// Outgoing fades to black over the first half, incoming fades up from
+    /// black over the second half (linear light). Black at weight 0.5.
+    DipToBlack,
+    /// The incoming picture is revealed from the left edge; the split column
+    /// moves left to right with the incoming weight.
+    HorizontalWipe,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaClip {
     pub id: ClipId,
@@ -84,6 +99,8 @@ pub struct TimelineState {
     next_id: u64,
     kinds: BTreeMap<TrackId, TrackKind>,
     dissolves: BTreeMap<ClipId, u32>,
+    /// Non-default transition kinds keyed like `dissolves`; absent means cross dissolve.
+    transition_kinds: BTreeMap<ClipId, TransitionKind>,
     pub tracks: BTreeMap<TrackId, String>,
     pub clips: BTreeMap<ClipId, MediaClip>,
 }
@@ -107,6 +124,7 @@ impl NleTimeline {
                 next_id: 1,
                 kinds: BTreeMap::new(),
                 dissolves: BTreeMap::new(),
+                transition_kinds: BTreeMap::new(),
                 tracks: BTreeMap::new(),
                 clips: BTreeMap::new(),
             },
@@ -340,16 +358,40 @@ impl NleTimeline {
     /// beyond the cut. Zero frames removes it. Editing either clip must keep
     /// enough media handles and leave the transition on a frame boundary.
     pub fn set_dissolve(&mut self, incoming: ClipId, frames: u32) -> Result<(), EditError> {
+        self.set_transition(incoming, frames, TransitionKind::CrossDissolve)
+    }
+
+    /// Place a transition of `kind` on the incoming clip. Same frame-alignment
+    /// and media-handle rules as [`Self::set_dissolve`]; zero frames removes it.
+    pub fn set_transition(
+        &mut self,
+        incoming: ClipId,
+        frames: u32,
+        kind: TransitionKind,
+    ) -> Result<(), EditError> {
         if !self.state.clips.contains_key(&incoming) {
             return Err(EditError::MissingClip(incoming));
         }
         let mut next = self.state.clone();
         if frames == 0 {
             next.dissolves.remove(&incoming);
+            next.transition_kinds.remove(&incoming);
         } else {
             next.dissolves.insert(incoming, frames);
+            if kind == TransitionKind::CrossDissolve {
+                next.transition_kinds.remove(&incoming);
+            } else {
+                next.transition_kinds.insert(incoming, kind);
+            }
         }
         self.commit_edit(next)
+    }
+
+    /// Kind and length in frames of the transition placed on `incoming`, if any.
+    #[must_use]
+    pub fn transition(&self, incoming: ClipId) -> Option<(TransitionKind, u32)> {
+        let frames = *self.state.dissolves.get(&incoming)?;
+        Some((self.state.transition_kind(incoming), frames))
     }
 
     fn commit_edit(&mut self, next: TimelineState) -> Result<(), EditError> {
@@ -502,6 +544,15 @@ impl TimelineState {
 
     pub fn track_kind(&self, id: TrackId) -> Option<TrackKind> {
         self.kinds.get(&id).copied()
+    }
+
+    /// Transition kind used when `incoming` carries a transition (cross dissolve by default).
+    #[must_use]
+    pub fn transition_kind(&self, incoming: ClipId) -> TransitionKind {
+        self.transition_kinds
+            .get(&incoming)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn cut(&self, incoming: ClipId) -> Option<(&MediaClip, &MediaClip)> {

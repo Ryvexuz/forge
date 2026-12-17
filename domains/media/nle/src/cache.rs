@@ -6,7 +6,7 @@
 //! and held in a cache bounded by both entry count and resident bytes, so a
 //! multi-minute stream never holds more than the configured budget.
 
-use crate::{NleTimeline, ResolutionTier, ResolvedSample};
+use crate::{NleTimeline, ResolutionTier, ResolvedSample, TransitionKind};
 use color::linear::{linear_to_srgb_u8, srgb_to_linear_f32};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -313,7 +313,12 @@ impl<S: FrameSource> StreamingPreview<S> {
         })
     }
 
-    /// Present the frame at a timeline tick. Dissolves blend in linear light like [`crate::Preview`].
+    pub(crate) fn source_and_cache_mut(&mut self) -> (&mut S, &mut FrameCache) {
+        (&mut self.source, &mut self.cache)
+    }
+
+    /// Present the frame at a timeline tick. Dissolves blend in linear light like
+    /// [`crate::Preview`]; dips and wipes follow [`compose_transition_srgb8`].
     pub fn seek_tick(
         &mut self,
         edit: &NleTimeline,
@@ -335,11 +340,14 @@ impl<S: FrameSource> StreamingPreview<S> {
             None => incoming,
             Some(old) => {
                 let outgoing = self.read(edit, old, tier, step)?;
-                Arc::from(dissolve_srgb8(
+                let (w, _) = self.size(tier);
+                Arc::from(compose_transition_srgb8(
+                    state.transition_kind(mix.incoming.clip_id),
                     &outgoing,
                     &incoming,
+                    w,
                     mix.incoming_weight as f32,
-                ))
+                )?)
             }
         };
         let (width, height) = self.size(tier);
@@ -383,4 +391,67 @@ pub fn dissolve_srgb8(outgoing: &[u8], incoming: &[u8], incoming_weight: f32) ->
         }
     }
     out
+}
+
+/// Compose one transition frame of straight sRGB8 RGBA pictures `width` pixels
+/// wide. `incoming_weight` is the timeline's [`crate::VideoMix::incoming_weight`].
+///
+/// * [`TransitionKind::CrossDissolve`] equals [`dissolve_srgb8`].
+/// * [`TransitionKind::DipToBlack`] scales the outgoing picture by `1 - 2w` for
+///   `w < 0.5` and the incoming picture by `2w - 1` from `w >= 0.5`, in linear
+///   light, so the frame at `w == 0.5` is exactly black. Alpha follows the
+///   picture that is showing.
+/// * [`TransitionKind::HorizontalWipe`] shows incoming pixels in columns
+///   `x < round(w * width)` and outgoing pixels elsewhere, so the split moves
+///   monotonically left to right as the weight rises.
+pub fn compose_transition_srgb8(
+    kind: TransitionKind,
+    outgoing: &[u8],
+    incoming: &[u8],
+    width: u32,
+    incoming_weight: f32,
+) -> Result<Vec<u8>, String> {
+    let row = width as usize * 4;
+    if outgoing.len() != incoming.len() || row == 0 || !incoming.len().is_multiple_of(row) {
+        return Err("transition pictures differ in size or width".into());
+    }
+    if incoming_weight.is_nan() {
+        return Err("transition weight is not a number".into());
+    }
+    let w = incoming_weight.clamp(0.0, 1.0);
+    Ok(match kind {
+        TransitionKind::CrossDissolve => dissolve_srgb8(outgoing, incoming, w),
+        TransitionKind::DipToBlack => {
+            let (picture, gain) = if w < 0.5 {
+                (outgoing, 1.0 - 2.0 * w)
+            } else {
+                (incoming, 2.0 * w - 1.0)
+            };
+            let lut: [u8; 256] = std::array::from_fn(|v| {
+                linear_to_srgb_u8(srgb_to_linear_f32(v as f32 / 255.) * gain)
+            });
+            let mut out = picture.to_vec();
+            for px in out.as_chunks_mut::<4>().0 {
+                for c in &mut px[..3] {
+                    *c = lut[usize::from(*c)];
+                }
+            }
+            out
+        }
+        TransitionKind::HorizontalWipe => {
+            let split = wipe_split_column(width, w) as usize * 4;
+            let mut out = outgoing.to_vec();
+            for (dst, src) in out.chunks_exact_mut(row).zip(incoming.chunks_exact(row)) {
+                dst[..split].copy_from_slice(&src[..split]);
+            }
+            out
+        }
+    })
+}
+
+/// First column still showing the outgoing picture during a horizontal wipe.
+#[must_use]
+pub fn wipe_split_column(width: u32, incoming_weight: f32) -> u32 {
+    let w = incoming_weight.clamp(0.0, 1.0);
+    ((f64::from(w) * f64::from(width)).round() as u32).min(width)
 }
