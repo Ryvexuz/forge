@@ -55,6 +55,11 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+[profile.dev.package.audio-dsp]
+# tracks64's 64-track real-time budget (p99 <= 0.5 of a 512-frame block) is
+# exercised by dev tests; opt-level = 0 renders at ~0.52 and misses it.
+opt-level = 2
+
 [profile.dev.package.rigid-body]
 # Real 7,200-step 1,000-box stack replay tests exceed the 60s probe budget under opt-level = 0.
 opt-level = 2

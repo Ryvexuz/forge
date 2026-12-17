@@ -1,7 +1,5 @@
-//! Dependency-free brush-engine skeleton.
-//!
-//! The documented modules reserve the engine's boundaries; they do not yet
-//! implement brush processing, rendering, replay, or measurement.
+//! Dependency-free brush engine for dab rasterization, pressure/tilt dynamics,
+//! stroke stabilization, smudging, replay, tiled rendering, and latency tracking.
 
 pub mod dab;
 pub mod lag;
@@ -11,3 +9,9 @@ pub mod replay;
 pub mod smudge;
 pub mod stabilizer;
 pub mod tiles;
+
+pub use lag::{LagError, LagRecorder, LagSample, LagStats, StageStats};
+pub use tiles::{
+    DEFAULT_TILE_SIZE, DirtyTiles, TileClip, TileCoord, TileError, TileRect, TiledCanvas,
+    TiledSmudgeStroke,
+};

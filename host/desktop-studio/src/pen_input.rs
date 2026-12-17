@@ -1,10 +1,85 @@
 //! One pointer owns a gesture. Live and replayed samples use the same Studio dispatch.
 use crate::DesktopStudioApp;
-use crate::modes_ui::IMG_CANVAS_RECT;
+use crate::modes_ui::{IMG_CANVAS_RECT, UiRect};
 use crate::studio_shell::StudioId;
 use crate::win32_host::HostEvent;
+use raster::brush_engine::lag::{LagError, LagSample};
+use raster::paint::StylusDab;
 use window_input::latency::Clock;
 use window_input::pen::{PenPhase, PenSample};
+
+/// Clamps a `(tilt_x, tilt_y)` degree pair radially onto the 90-degree tilt disk
+/// required by `raster::brush_engine::pressure::TiltEllipse`.
+#[must_use]
+pub fn normalize_pen_tilt_degrees(tilt_x: i16, tilt_y: i16) -> (f32, f32) {
+    let tx = f64::from(tilt_x.clamp(-90, 90));
+    let ty = f64::from(tilt_y.clamp(-90, 90));
+    let mag = tx.hypot(ty);
+    if mag > 90.0 {
+        let scale = 90.0 / mag;
+        ((tx * scale) as f32, (ty * scale) as f32)
+    } else {
+        (tx as f32, ty as f32)
+    }
+}
+
+/// Maps a [`PenSample`] inside `canvas_rect` to a [`StylusDab`] in document pixel
+/// coordinates (`0..doc_width`, `0..doc_height`), preserving pressure and tilt.
+///
+/// Returns `None` if the sample is invalid, outside `canvas_rect`, or if the
+/// target rect/document has zero extent.
+#[must_use]
+pub fn pen_sample_to_stylus_dab(
+    sample: PenSample,
+    canvas_rect: UiRect,
+    doc_width: u32,
+    doc_height: u32,
+    rotation_deg: f32,
+) -> Option<StylusDab> {
+    if !sample.valid()
+        || canvas_rect.w <= 0
+        || canvas_rect.h <= 0
+        || doc_width == 0
+        || doc_height == 0
+        || !canvas_rect.contains(sample.x, sample.y)
+    {
+        return None;
+    }
+    let u = if canvas_rect.w == 1 {
+        0.0
+    } else {
+        (sample.x - canvas_rect.x) as f64 / (canvas_rect.w - 1) as f64
+    };
+    let v = if canvas_rect.h == 1 {
+        0.0
+    } else {
+        (sample.y - canvas_rect.y) as f64 / (canvas_rect.h - 1) as f64
+    };
+    let cx = (u.clamp(0.0, 1.0) * f64::from(doc_width - 1)).min(f64::from(doc_width - 1));
+    let cy = (v.clamp(0.0, 1.0) * f64::from(doc_height - 1)).min(f64::from(doc_height - 1));
+    let (tilt_x, tilt_y) = normalize_pen_tilt_degrees(sample.tilt_x, sample.tilt_y);
+    let rotation = if rotation_deg.is_finite() {
+        rotation_deg.rem_euclid(360.0).min(359.0)
+    } else {
+        0.0
+    };
+    Some(StylusDab::new(
+        [cx, cy],
+        sample.pressure,
+        tilt_x,
+        tilt_y,
+        rotation,
+    ))
+}
+
+/// Converts a [`PaintedSample`] (`t0_input_us`, `t1_raster_us`) plus a display
+/// presentation timestamp (`t2_present_us`) into a validated `brush_engine::lag::LagSample`.
+pub fn painted_sample_to_lag(
+    painted: PaintedSample,
+    present_us: u64,
+) -> Result<LagSample, LagError> {
+    LagSample::new(painted.sample.t0_us, painted.painted_us, present_us)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaintedSample {

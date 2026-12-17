@@ -435,3 +435,48 @@ impl PlaybackEvidence {
         }
     }
 }
+
+/// SDL-to-application capture observations only. Like [`PlaybackEvidence`],
+/// it has no driver xrun counter or DAC/ADC timestamp and never qualifies a
+/// soak. `frames_pending` were captured but not read before `finish`.
+#[derive(Debug)]
+pub struct CaptureEvidence {
+    pub driver: String,
+    pub device: String,
+    pub device_rate: u32,
+    pub device_buffer_frames: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub frames_captured: u64,
+    pub frames_dropped: u64,
+    pub frames_read: u64,
+    pub frames_pending: u64,
+    pub callbacks: u64,
+    /// Times relative to the start call.
+    pub first_callback_ns: u64,
+    pub last_callback_ns: u64,
+    pub ring_underflows: u64,
+    pub ring_overflows: u64,
+}
+
+impl CaptureEvidence {
+    /// Every frame the device delivered must reach the application or remain
+    /// pending. Dropped frames, overflows and consumer underflows are faults.
+    #[must_use]
+    pub fn transport_continuity(&self) -> crate::continuity::ContinuityReport {
+        let mut faults = Vec::new();
+        let mut affected_events = 0;
+        crate::continuity::check_transport(
+            &mut faults,
+            &mut affected_events,
+            self.frames_captured.saturating_add(self.frames_dropped),
+            self.frames_read.saturating_add(self.frames_pending),
+            self.ring_underflows,
+            self.ring_overflows,
+        );
+        crate::continuity::ContinuityReport {
+            faults,
+            affected_events,
+        }
+    }
+}

@@ -602,6 +602,105 @@ pub fn execute_real_eda_gerber(
     Ok((uri, gbr, drl))
 }
 
+/// Runs real ERC + DRC + Gerber X2 `export_fab_package` + `verify_fab_package` on an
+/// [`crate::eda_board_doc::EdaBoardDocument`] and publishes all fabrication artifacts to `LiveDocument`.
+pub fn execute_real_eda_board_fab_package(
+    board_doc: &mut crate::eda_board_doc::EdaBoardDocument,
+    doc: &mut LiveDocument,
+) -> Result<
+    (
+        String,
+        eda_pcb::FabPackage,
+        eda_pcb::FabPackageVerificationReport,
+    ),
+    String,
+> {
+    let (package, report) = board_doc.build_verified_fab_package()?;
+    let board_slug = board_doc.name.as_str();
+    let files = [
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GTL,
+            "gerber-x2",
+            &package.top_copper_gtl,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GBL,
+            "gerber-x2",
+            &package.bottom_copper_gbl,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GTS,
+            "gerber-x2",
+            &package.top_solder_mask_gts,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GBS,
+            "gerber-x2",
+            &package.bottom_solder_mask_gbs,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GTO,
+            "gerber-x2",
+            &package.top_silkscreen_gto,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GBO,
+            "gerber-x2",
+            &package.bottom_silkscreen_gbo,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GTP,
+            "gerber-x2",
+            &package.top_solder_paste_gtp,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GBP,
+            "gerber-x2",
+            &package.bottom_solder_paste_gbp,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_GKO,
+            "gerber-x2",
+            &package.board_outline_gko,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_PTH_DRL,
+            "excellon-pth",
+            &package.pth_drill_excellon,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_NPTH_DRL,
+            "excellon-npth",
+            &package.npth_drill_excellon,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_BOM_CSV,
+            "csv-bom",
+            &package.bom_csv,
+        ),
+        (
+            crate::eda_board_doc::FAB_BUNDLE_CENTROID_CSV,
+            "csv-centroid",
+            &package.centroid_csv,
+        ),
+    ];
+    for (filename, format_tag, content) in files {
+        let uri = format!("eda://boards/{board_slug}/{filename}");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), format_tag.into());
+        meta.insert("engine".into(), "eda-pcb::export_fab_package".into());
+        meta.insert("board".into(), board_slug.to_string());
+        meta.insert("drc_violations".into(), "0".into());
+        doc.db
+            .upsert(&uri, AssetKind::Generic, content.as_bytes().to_vec(), meta);
+    }
+    let primary_uri = format!(
+        "eda://boards/{board_slug}/{}",
+        crate::eda_board_doc::FAB_BUNDLE_GTL
+    );
+    Ok((primary_uri, package, report))
+}
+
 #[derive(Debug, Clone)]
 pub struct GeoPipelineResult {
     pub level: PlayableLevel,

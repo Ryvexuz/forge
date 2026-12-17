@@ -1,5 +1,10 @@
 //! Offline stereo takes. All public times are absolute timeline ticks except
 //! the clip length and the source offset passed to `place`.
+//!
+//! A project has a document format. `Format::V1` projects behave exactly as
+//! before (30 s, 16 tracks, one CLAP insert, `BSDAW1LE`). `Format::V2`
+//! projects (`new_v2` or `upgrade`) add MIDI tracks, per-track CLAP insert
+//! chains and a 10-minute duration, and save as `BSDAW2LE`.
 mod insert;
 mod render;
 mod storage;
@@ -12,8 +17,50 @@ const MAX_FRAMES: usize = 30 * RATE as usize;
 const MAX_TRACKS: usize = 16;
 const MAX_TOTAL: usize = 8_000_000;
 const MAX_EVENTS: usize = 256;
+/// Upper bound of any time on the shared clock, in samples (v2's maximum).
+const MAX_FRAMES_ANY: usize = 600 * RATE as usize;
+/// Inserts in one track's chain (v2).
+const MAX_CHAIN: usize = 8;
 type Result<T> = std::result::Result<T, String>;
 type Frame = [i16; 2];
+
+/// Document format of a [`Project`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    /// `BSDAW1LE`: up to 30 s and 16 takes, one CLAP insert, no MIDI tracks.
+    V1,
+    /// `BSDAW2LE`: up to 10 minutes and 64 tracks, MIDI tracks, and per-track
+    /// insert chains of up to eight CLAP plugins (64 per project).
+    V2,
+}
+
+/// Size limits per format. Duration times track count bounds render memory.
+#[derive(Clone, Copy)]
+struct Caps {
+    frames: usize,
+    tracks: usize,
+    total: usize,
+    inserts: usize,
+}
+
+impl Format {
+    const fn caps(self) -> Caps {
+        match self {
+            Self::V1 => Caps {
+                frames: MAX_FRAMES,
+                tracks: MAX_TRACKS,
+                total: MAX_TOTAL,
+                inserts: 1,
+            },
+            Self::V2 => Caps {
+                frames: MAX_FRAMES_ANY,
+                tracks: 64,
+                total: 32_000_000,
+                inserts: 64,
+            },
+        }
+    }
+}
 
 reflect::reflect! {
     #[reflect(version=1)]
@@ -42,6 +89,12 @@ impl Default for Strip {
         }
     }
 }
+// One MIDI note. `tick` is an absolute timeline time and `length` a
+// timeline duration, both whole samples. Pitch 0..=127, velocity 1..=127.
+reflect::reflect! {
+    #[reflect(version=1)]
+    pub struct Note { pub tick:i64, pub length:i64, pub pitch:u64, pub velocity:u64 }
+}
 reflect::reflect! {
     #[reflect(version=1)]
     struct Take { name:String, start:i64, source_in:i64, length:i64, frames:u64, strip:Strip }
@@ -54,15 +107,29 @@ reflect::reflect! {
     #[reflect(version=1)]
     struct Arrangement { duration:i64, master_gain:f64,master_mute:bool,takes:Vec<Take>,insert:Option<Insert> }
 }
+reflect::reflect! {
+    #[reflect(version=1)]
+    struct MidiTrack { name:String, strip:Strip, notes:Vec<Note> }
+}
+reflect::reflect! {
+    #[reflect(version=2)]
+    struct Song {
+        duration:i64, master_gain:f64, master_mute:bool, takes:Vec<Take>,
+        inserts:Vec<Insert>, midi:Vec<MidiTrack>
+    }
+}
 
 /// An embedded 48 kHz PCM16 project. Loading never opens a plugin or a source file.
 pub struct Project {
-    data: Arrangement,
+    data: Song,
+    format: Format,
     audio: Vec<Vec<Frame>>,
+    /// Opaque insert states, concatenated in insert order.
     state: Vec<u8>,
 }
 
-/// Stereo PCM16 WAVs. Stems follow insertion order and precede the master controls.
+/// Stereo PCM16 WAVs. Stems follow insertion order (audio takes, then MIDI
+/// tracks) and precede the master controls.
 pub struct Bounce {
     pub master: Vec<u8>,
     pub stems: Vec<(String, Vec<u8>)>,
@@ -71,14 +138,16 @@ pub struct Bounce {
 fn sample(tick: i64) -> Result<usize> {
     let at = Time(tick);
     let frames = at.to_samples(RATE.into()).map_err(|_| "invalid time")?;
-    if frames < 0 || frames > MAX_FRAMES as i64 || Time::from_samples(frames, RATE.into()) != Ok(at)
+    if frames < 0
+        || frames > MAX_FRAMES_ANY as i64
+        || Time::from_samples(frames, RATE.into()) != Ok(at)
     {
-        return Err("time must be a whole sample in the first 30 seconds".into());
+        return Err("time must be a whole sample in the first 10 minutes".into());
     }
     Ok(frames as usize)
 }
-fn ticks(frames: usize) -> Result<i64> {
-    if frames > MAX_FRAMES {
+fn ticks(frames: usize, caps: Caps) -> Result<i64> {
+    if frames > caps.frames {
         return Err("take too long".into());
     }
     Time::from_samples(frames as i64, RATE.into())
@@ -100,30 +169,101 @@ fn lane(points: &[Point], frames: usize, base: f64) -> Result<AutomationLane> {
     }
     Ok(lane)
 }
-impl Arrangement {
+fn valid_name(name: &str) -> bool {
+    !(name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control))
+}
+impl Strip {
+    fn validate(&self, n: usize) -> Result<()> {
+        if !(-1.0..=1.0).contains(&self.pan)
+            || !(0.0..=0.85).contains(&self.feedback)
+            || self.delay_samples >= n as u64
+            || (self.delay_samples == 0 && (!self.send.is_empty() || self.feedback != 0.))
+        {
+            return Err("invalid pan, delay or feedback".into());
+        }
+        lane(&self.gain, n, 1.)?;
+        lane(&self.send, n, 0.)?;
+        Ok(())
+    }
+}
+impl MidiTrack {
+    fn validate(&self, n: usize) -> Result<()> {
+        if !valid_name(&self.name) || self.notes.len() > MAX_EVENTS {
+            return Err("invalid MIDI track name or note count".into());
+        }
+        for note in &self.notes {
+            let (at, len) = (sample(note.tick)?, sample(note.length)?);
+            if len == 0 || at + len > n || note.pitch > 127 || !(1..=127).contains(&note.velocity) {
+                return Err("invalid MIDI note placement, pitch or velocity".into());
+            }
+        }
+        self.strip.validate(n)
+    }
+}
+impl Song {
+    fn from_v1(a: Arrangement) -> Self {
+        Self {
+            duration: a.duration,
+            master_gain: a.master_gain,
+            master_mute: a.master_mute,
+            takes: a.takes,
+            inserts: a.insert.into_iter().collect(),
+            midi: vec![],
+        }
+    }
+    fn to_v1(&self) -> Result<Arrangement> {
+        if self.inserts.len() > 1 || !self.midi.is_empty() {
+            return Err("a v1 document holds one insert and no MIDI tracks".into());
+        }
+        Ok(Arrangement {
+            duration: self.duration,
+            master_gain: self.master_gain,
+            master_mute: self.master_mute,
+            takes: self.takes.clone(),
+            insert: self.inserts.first().cloned(),
+        })
+    }
     fn index(&self, name: &str) -> Result<usize> {
         self.takes
             .iter()
             .position(|t| t.name == name)
             .ok_or_else(|| "unknown take".into())
     }
-    fn validate(&self) -> Result<()> {
+    fn midi_index(&self, name: &str) -> Option<usize> {
+        self.midi.iter().position(|m| m.name == name)
+    }
+    /// Visible timeline range `(start, length)` of a take or MIDI track.
+    fn range(&self, name: &str) -> Result<(i64, i64)> {
+        if let Ok(i) = self.index(name) {
+            return Ok((self.takes[i].start, self.takes[i].length));
+        }
+        self.midi_index(name)
+            .map(|_| (0, self.duration))
+            .ok_or_else(|| "unknown track".into())
+    }
+    fn tracks(&self) -> usize {
+        self.takes.len() + self.midi.len()
+    }
+    fn validate(&self, format: Format) -> Result<()> {
+        let caps = format.caps();
         let n = sample(self.duration)?;
         if n == 0
+            || n > caps.frames
             || !(0.0..=4.0).contains(&self.master_gain)
-            || self.takes.len() > MAX_TRACKS
-            || n * self.takes.len() > MAX_TOTAL
+            || self.tracks() > caps.tracks
+            || n * self.tracks() > caps.total
         {
             return Err("invalid duration, master gain or project size".into());
+        }
+        if format == Format::V1 && !self.midi.is_empty() {
+            return Err("MIDI tracks need a v2 project".into());
         }
         let mut total = 0;
         for (i, t) in self.takes.iter().enumerate() {
             let len = sample(t.length)?;
-            if t.name.trim().is_empty()
-                || t.name.len() > 64
-                || t.name.chars().any(char::is_control)
+            if !valid_name(&t.name)
                 || self.index(&t.name)? != i
-                || t.frames > MAX_FRAMES as u64
+                || t.frames > caps.frames as u64
                 || len == 0
                 || sample(t.start)? + len > n
                 || sample(t.source_in)? + len > t.frames as usize
@@ -131,22 +271,26 @@ impl Arrangement {
                 return Err("invalid or duplicate take, placement or trim".into());
             }
             total += t.frames as usize;
-            if total > MAX_TOTAL {
+            if total > caps.total {
                 return Err("too much source audio".into());
             }
-            let s = &t.strip;
-            if !(-1.0..=1.0).contains(&s.pan)
-                || !(0.0..=0.85).contains(&s.feedback)
-                || s.delay_samples >= n as u64
-                || (s.delay_samples == 0 && (!s.send.is_empty() || s.feedback != 0.))
-            {
-                return Err("invalid pan, delay or feedback".into());
-            }
-            lane(&s.gain, n, 1.)?;
-            lane(&s.send, n, 0.)?;
+            t.strip.validate(n)?;
         }
-        if let Some(fx) = &self.insert {
-            fx.validate(&self.takes[self.index(&fx.track)?])?
+        for (i, m) in self.midi.iter().enumerate() {
+            if self.index(&m.name).is_ok() || self.midi_index(&m.name) != Some(i) {
+                return Err("duplicate track name".into());
+            }
+            m.validate(n)?;
+        }
+        if self.inserts.len() > caps.inserts {
+            return Err("too many CLAP inserts for this format".into());
+        }
+        for fx in &self.inserts {
+            if self.inserts.iter().filter(|o| o.track == fx.track).count() > MAX_CHAIN {
+                return Err("insert chain too long".into());
+            }
+            let (start, length) = self.range(&fx.track)?;
+            fx.validate(start, length)?;
         }
         Ok(())
     }
@@ -175,9 +319,11 @@ fn capture(take: &mut Vec<Frame>, at: usize, data: &[Frame]) -> Result<()> {
 }
 
 impl Project {
-    /// Strip settings in stem order. Use `set_strip` to validate any edits.
+    /// Strip settings in stem order (takes, then MIDI tracks). Use
+    /// `set_strip` to validate any edits.
     pub fn strips(&self) -> impl Iterator<Item = (&str, &Strip)> {
-        self.data.takes.iter().map(|take| (take.name.as_str(), &take.strip))
+        let takes = self.data.takes.iter().map(|t| (t.name.as_str(), &t.strip));
+        takes.chain(self.data.midi.iter().map(|m| (m.name.as_str(), &m.strip)))
     }
 
     pub fn duration(&self) -> Time {
@@ -185,43 +331,76 @@ impl Project {
     }
 
     pub fn has_insert(&self) -> bool {
-        self.data.insert.is_some()
+        !self.data.inserts.is_empty()
     }
 
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// A v1 project: at most 30 seconds, 16 takes and one CLAP insert.
     pub fn new(duration: Time) -> Result<Self> {
-        let data = Arrangement {
+        Self::with_format(duration, Format::V1)
+    }
+
+    /// A v2 project: up to 10 minutes, MIDI tracks and insert chains.
+    pub fn new_v2(duration: Time) -> Result<Self> {
+        Self::with_format(duration, Format::V2)
+    }
+
+    fn with_format(duration: Time, format: Format) -> Result<Self> {
+        let data = Song {
             duration: duration.0,
             master_gain: 1.,
             master_mute: false,
             takes: vec![],
-            insert: None,
+            inserts: vec![],
+            midi: vec![],
         };
-        data.validate()?;
+        data.validate(format)?;
         Ok(Self {
             data,
+            format,
             audio: vec![],
             state: vec![],
         })
     }
-    fn edited(&self, name: &str) -> Result<(Arrangement, usize)> {
+
+    /// Switches a v1 project to the v2 format. Content is unchanged; later
+    /// saves write `BSDAW2LE`. A v2 project stays v2.
+    pub fn upgrade(&mut self) {
+        self.format = Format::V2;
+    }
+
+    /// Changes the song length. Every take, note, point and event must still fit.
+    pub fn set_duration(&mut self, duration: Time) -> Result<()> {
+        let mut data = self.data.clone();
+        data.duration = duration.0;
+        self.update(data)
+    }
+
+    fn edited(&self, name: &str) -> Result<(Song, usize)> {
         Ok((self.data.clone(), self.data.index(name)?))
     }
-    fn update(&mut self, data: Arrangement) -> Result<()> {
-        data.validate()?;
+    fn update(&mut self, data: Song) -> Result<()> {
+        data.validate(self.format)?;
         self.data = data;
         Ok(())
     }
-    fn added(&self, name: &str, start: Time, frames: usize) -> Result<Arrangement> {
+    fn added(&self, name: &str, start: Time, frames: usize) -> Result<Song> {
+        if self.data.midi_index(name).is_some() {
+            return Err("duplicate track name".into());
+        }
         let mut data = self.data.clone();
         data.takes.push(Take {
             name: name.into(),
             start: start.0,
             source_in: 0,
-            length: ticks(frames)?,
+            length: ticks(frames, self.format.caps())?,
             frames: frames as u64,
             strip: Strip::default(),
         });
-        data.validate()?;
+        data.validate(self.format)?;
         Ok(data)
     }
     /// Record caller-supplied input frames through an armed DAW track.
@@ -234,7 +413,7 @@ impl Project {
         Ok(())
     }
     pub fn import(&mut self, name: &str, start: Time, wav: &[u8]) -> Result<()> {
-        if wav.len() > 4 * MAX_FRAMES + 65536 {
+        if wav.len() > 4 * self.format.caps().frames + 65536 {
             return Err("WAV exceeds take limit".into());
         }
         let (rate, pcm) = decode_pcm16_wav(wav).map_err(|e| e.to_string())?;
@@ -261,14 +440,24 @@ impl Project {
         let offset = sample(at.0)?
             .checked_sub(sample(t.start)?)
             .ok_or("punch before take")?;
-        if src.is_empty() || src.len() > MAX_FRAMES || offset + src.len() > sample(t.length)? {
+        if src.is_empty()
+            || src.len() > self.format.caps().frames
+            || offset + src.len() > sample(t.length)?
+        {
             return Err("outside take".into());
         }
         capture(&mut self.audio[i], sample(t.source_in)? + offset, src)
     }
+    /// Sets the strip of a take or MIDI track.
     pub fn set_strip(&mut self, name: &str, strip: Strip) -> Result<()> {
-        let (mut data, i) = self.edited(name)?;
-        data.takes[i].strip = strip;
+        let mut data = self.data.clone();
+        if let Ok(i) = data.index(name) {
+            data.takes[i].strip = strip;
+        } else if let Some(i) = data.midi_index(name) {
+            data.midi[i].strip = strip;
+        } else {
+            return Err("unknown track".into());
+        }
         self.update(data)
     }
     pub fn set_master(&mut self, gain: f64, mute: bool) -> Result<()> {
@@ -276,5 +465,47 @@ impl Project {
         data.master_gain = gain;
         data.master_mute = mute;
         self.update(data)
+    }
+
+    /// Adds a MIDI track rendered by the built-in polyphonic synth (v2).
+    /// Notes may be in any order; they render additively.
+    pub fn add_midi(&mut self, name: &str, notes: Vec<Note>) -> Result<()> {
+        if self.format != Format::V2 {
+            return Err("MIDI tracks need a v2 project".into());
+        }
+        if self.data.index(name).is_ok() {
+            return Err("duplicate track name".into());
+        }
+        let mut data = self.data.clone();
+        data.midi.push(MidiTrack {
+            name: name.into(),
+            strip: Strip::default(),
+            notes,
+        });
+        self.update(data)
+    }
+
+    /// Replaces a MIDI track's notes.
+    pub fn set_notes(&mut self, name: &str, notes: Vec<Note>) -> Result<()> {
+        let mut data = self.data.clone();
+        let i = data.midi_index(name).ok_or("unknown MIDI track")?;
+        data.midi[i].notes = notes;
+        self.update(data)
+    }
+
+    /// MIDI track names and notes, in stem order.
+    pub fn midi_tracks(&self) -> impl Iterator<Item = (&str, &[Note])> {
+        self.data
+            .midi
+            .iter()
+            .map(|m| (m.name.as_str(), m.notes.as_slice()))
+    }
+
+    /// `(track, plugin id)` of every insert in processing order.
+    pub fn inserts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.data
+            .inserts
+            .iter()
+            .map(|fx| (fx.track.as_str(), fx.id.as_str()))
     }
 }

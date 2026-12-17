@@ -21,6 +21,20 @@ One track can use a stateful stereo CLAP insert before its fader and send. `atta
 
 `bounce` returns equal-duration WAV stems in insertion order after strip processing and before master gain, mute and limiting. A stem above full scale fails the bounce. The master sums the unquantized stems, applies the master settings, and uses the DAW limiter with a ceiling of 0.98. Project PCM conversion divides by 32768 on input and rounds to the nearest signed code on output, with saturation at +32767. This preserves the negative endpoint. The existing standalone `encode_pcm16_wav` helper keeps its older 32767 scale.
 
+## Version 2 projects
+
+`Project::new_v2` starts a v2 project and `upgrade` converts a v1 project in place. A v1 project keeps every v1 limit and still saves byte-identical `BSDAW1LE` documents; `load` reads both formats and reports `format()`. V2 projects save as `BSDAW2LE` with the same layout (reflection metadata, insert states, takes, SHA-256) and allow up to 10 minutes, 64 tracks, 32 million frames of duration times track count and of combined source audio, and 160 MiB per document.
+
+`add_midi` adds a MIDI track of up to 256 `Note`s (absolute tick, length, pitch 0 to 127, velocity 1 to 127). The built-in polyphonic synth renders it over the whole song with sample-exact note edges, and it has a strip like a take. Track names are unique across takes and MIDI tracks. Stems list takes first, then MIDI tracks.
+
+`push_insert` appends a trusted CLAP instance to a take's or MIDI track's chain: up to eight per track and 64 per project. Events must fall inside the take's visible interval, or anywhere in the song for a MIDI track. A chain runs in push order before the strip. `inserts()` lists `(track, plugin id)` in processing order, and `bounce_chain` needs one fresh matching instance per insert in that order. `bounce(Option)` remains the single-insert form. `attach` still fills a single empty slot in either format, and `detach` removes every insert.
+
+## Live transport
+
+`transport::Transport::from_bounce` loads a bounced master. `seek` moves the playhead to a whole sample. `play` streams whole blocks into any `audio_dsp::sink::Sink` and returns the frames and the sink xruns during the call; the block past the end is zero-padded. On Linux, `record` plays while capturing the default input through `audio_device::backend::Capture`, and returns PCM16 frames for `record` or `punch`. Capture is aligned to its first callback after start, within one input buffer; output latency is not compensated. Neither loop allocates. With `audio_dsp::sink::DeviceSink` the transport plays on the default output, or on SDL3's `dummy`/`disk` drivers without a sound card.
+
+Plugins are explicit, trusted Linux `.so` CLAP binaries. The tests compile two small effects from `tests/fixtures/daw_inserts.c` against the staged CLAP SDK. No plugin path is ever saved.
+
 ## Example
 
 The example uses a local stereo bass WAV of up to 141,600 frames, generates a keyboard take, trims it, punches in a higher note, automates the faders and delay send, and restores the state of the in-tree C gain fixture from `audio-dsp/tests/plugin.rs`. Compile `C_GAIN_SOURCE` against the staged CLAP SDK with one port, two channels and two parameters. Pass this trusted fixture explicitly. Run from the Forge workspace with fresh output directories.

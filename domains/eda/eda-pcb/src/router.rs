@@ -2,10 +2,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::board::{
-    check_finite, check_pos_finite, dist_point_aabb, dist_point_point, geom_distance,
-    segments_intersect, Geom2D, Layer, PadLayers, PcbBoard, ResolvedPad, TraceSegment, Via,
+    Geom2D, Layer, PadLayers, PcbBoard, ResolvedPad, TraceSegment, Via, check_finite,
+    check_pos_finite, dist_point_aabb, dist_point_point, geom_distance, segments_intersect,
 };
-use crate::drc::{run_drc, DesignRules, DrcViolationKind};
+use crate::drc::{DesignRules, DrcViolationKind, run_drc};
 use crate::error::EdaError;
 use crate::schematic::NetId;
 
@@ -236,14 +236,14 @@ impl SpatialBuckets {
         for (idx, tr) in traces.iter().enumerate() {
             let (min, max) = tr.geom.aabb();
             let pad = 1.5;
-            let x0 = (((min[0] - pad) / cell_size).floor() as isize)
-                .clamp(0, bx as isize - 1) as usize;
-            let x1 = (((max[0] + pad) / cell_size).floor() as isize)
-                .clamp(0, bx as isize - 1) as usize;
-            let y0 = (((min[1] - pad) / cell_size).floor() as isize)
-                .clamp(0, by as isize - 1) as usize;
-            let y1 = (((max[1] + pad) / cell_size).floor() as isize)
-                .clamp(0, by as isize - 1) as usize;
+            let x0 =
+                (((min[0] - pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
+            let x1 =
+                (((max[0] + pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
+            let y0 =
+                (((min[1] - pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
+            let y1 =
+                (((max[1] + pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
             for cy in y0..=y1 {
                 for cx in x0..=x1 {
                     trace_buckets[cy * bx + cx].push(idx);
@@ -254,14 +254,14 @@ impl SpatialBuckets {
         for (idx, via) in vias.iter().enumerate() {
             let (min, max) = via.pad_geom.aabb();
             let pad = 1.5;
-            let x0 = (((min[0] - pad) / cell_size).floor() as isize)
-                .clamp(0, bx as isize - 1) as usize;
-            let x1 = (((max[0] + pad) / cell_size).floor() as isize)
-                .clamp(0, bx as isize - 1) as usize;
-            let y0 = (((min[1] - pad) / cell_size).floor() as isize)
-                .clamp(0, by as isize - 1) as usize;
-            let y1 = (((max[1] + pad) / cell_size).floor() as isize)
-                .clamp(0, by as isize - 1) as usize;
+            let x0 =
+                (((min[0] - pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
+            let x1 =
+                (((max[0] + pad) / cell_size).floor() as isize).clamp(0, bx as isize - 1) as usize;
+            let y0 =
+                (((min[1] - pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
+            let y1 =
+                (((max[1] + pad) / cell_size).floor() as isize).clamp(0, by as isize - 1) as usize;
             for cy in y0..=y1 {
                 for cx in x0..=x1 {
                     via_buckets[cy * bx + cx].push(idx);
@@ -328,7 +328,10 @@ struct RouteEnv<'a> {
     buckets: &'a SpatialBuckets,
 }
 
-pub fn route_board(board: &mut PcbBoard, options: &RouterOptions) -> Result<RouteSummary, EdaError> {
+pub fn route_board(
+    board: &mut PcbBoard,
+    options: &RouterOptions,
+) -> Result<RouteSummary, EdaError> {
     options.validate()?;
     check_pos_finite(board.width_mm, "board.width_mm")?;
     check_pos_finite(board.height_mm, "board.height_mm")?;
@@ -479,8 +482,7 @@ pub fn route_board(board: &mut PcbBoard, options: &RouterOptions) -> Result<Rout
         let target_idx = unrouted[0];
         let target_net = &nets_to_route[target_idx];
 
-        let blockers =
-            find_blocking_nets(target_net, &pads, board, &grid, options, &traces, &vias);
+        let blockers = find_blocking_nets(target_net, &pads, board, &grid, options, &traces, &vias);
 
         let mut ripped_indices = Vec::new();
         if !blockers.is_empty() {
@@ -711,6 +713,15 @@ fn segment_static_clear(
             }
         }
     }
+    for hole in &env.board.mounting_holes {
+        let drill_disk = Geom2D::Disk {
+            center: [hole.x_mm, hole.y_mm],
+            radius: hole.drill_mm * 0.5,
+        };
+        if geom_distance(seg, drill_disk) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+            return false;
+        }
+    }
     true
 }
 
@@ -829,6 +840,23 @@ fn via_allowed_for_net(pos: [f64; 2], net_id: NetId, env: &RouteEnv<'_>) -> (boo
         }
     }
 
+    for hole in &env.board.mounting_holes {
+        let hole_center = [hole.x_mm, hole.y_mm];
+        let hole_r = hole.drill_mm * 0.5;
+        if dist_point_point(pos, hole_center) - via_drill_r - hole_r
+            < env.grid.drill_to_drill_mm + MARGIN_EPS
+        {
+            return (false, false);
+        }
+        let hole_disk = Geom2D::Disk {
+            center: hole_center,
+            radius: hole_r,
+        };
+        if geom_distance(via_pad_geom, hole_disk) < env.grid.drill_to_copper_mm + MARGIN_EPS {
+            return (false, false);
+        }
+    }
+
     for tr in env.traces {
         if tr.net_id == net_id {
             continue;
@@ -853,16 +881,14 @@ fn via_allowed_for_net(pos: [f64; 2], net_id: NetId, env: &RouteEnv<'_>) -> (boo
         if geom_distance(via_pad_geom, via.pad_geom) < env.options.clearance_mm + MARGIN_EPS {
             return (false, false);
         }
-        if geom_distance(via_drill_geom, via.pad_geom) < env.grid.drill_to_copper_mm + MARGIN_EPS
-        {
+        if geom_distance(via_drill_geom, via.pad_geom) < env.grid.drill_to_copper_mm + MARGIN_EPS {
             return (false, false);
         }
         let foreign_drill = Geom2D::Disk {
             center: via.center,
             radius: via.drill_r,
         };
-        if geom_distance(via_pad_geom, foreign_drill) < env.grid.drill_to_copper_mm + MARGIN_EPS
-        {
+        if geom_distance(via_pad_geom, foreign_drill) < env.grid.drill_to_copper_mm + MARGIN_EPS {
             return (false, false);
         }
     }
@@ -1062,8 +1088,7 @@ fn astar_route(
         });
     }
 
-    const CARDINAL_DIRS: [(isize, isize, u8); 4] =
-        [(1, 0, 0), (-1, 0, 1), (0, 1, 2), (0, -1, 3)];
+    const CARDINAL_DIRS: [(isize, isize, u8); 4] = [(1, 0, 0), (-1, 0, 1), (0, 1, 2), (0, -1, 3)];
     const OCTILINEAR_DIRS: [(isize, isize, u8); 8] = [
         (1, 0, 0),
         (-1, 0, 1),
@@ -1110,10 +1135,7 @@ fn astar_route(
         for &(dx, dy, dir_code) in dirs {
             let nx_i = ix as isize + dx;
             let ny_i = iy as isize + dy;
-            if nx_i < 0
-                || ny_i < 0
-                || nx_i >= env.grid.nx as isize
-                || ny_i >= env.grid.ny as isize
+            if nx_i < 0 || ny_i < 0 || nx_i >= env.grid.nx as isize || ny_i >= env.grid.ny as isize
             {
                 continue;
             }
@@ -1331,10 +1353,8 @@ fn find_blocking_nets(
     };
 
     for &(src_idx, dst_idx) in &edges {
-        let src_anchors =
-            find_snap_anchors_for_pad(&pads[src_idx], net.net_id, &env, &mut q, true);
-        let dst_anchors =
-            find_snap_anchors_for_pad(&pads[dst_idx], net.net_id, &env, &mut q, true);
+        let src_anchors = find_snap_anchors_for_pad(&pads[src_idx], net.net_id, &env, &mut q, true);
+        let dst_anchors = find_snap_anchors_for_pad(&pads[dst_idx], net.net_id, &env, &mut q, true);
         if src_anchors.is_empty() || dst_anchors.is_empty() {
             continue;
         }
@@ -1464,6 +1484,25 @@ fn find_blocking_nets(
                         if geom_distance(v_disk, kg) < MARGIN_EPS {
                             static_via_ok = false;
                             break;
+                        }
+                    }
+                    if static_via_ok {
+                        let via_drill_r = options.via_drill_mm * 0.5;
+                        for hole in &board.mounting_holes {
+                            let hc = [hole.x_mm, hole.y_mm];
+                            let hr = hole.drill_mm * 0.5;
+                            let h_disk = Geom2D::Disk {
+                                center: hc,
+                                radius: hr,
+                            };
+                            if dist_point_point(p, hc) - via_drill_r - hr
+                                < grid.drill_to_drill_mm + MARGIN_EPS
+                                || geom_distance(v_disk, h_disk)
+                                    < grid.drill_to_copper_mm + MARGIN_EPS
+                            {
+                                static_via_ok = false;
+                                break;
+                            }
                         }
                     }
                 }
