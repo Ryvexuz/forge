@@ -12,10 +12,10 @@ use raster::brush_engine::lag::{LagError, LagRecorder, LagSample, LagStats};
 use raster::brush_engine::tiles::{
     DEFAULT_TILE_SIZE, DirtyTiles, TileCoord, TileError as BrushTileError, TileRect,
 };
-use raster::layer::{BlendMode, Document, Layer, LayerError, composite_document};
+use raster::layer::{BlendMode, Document, Layer, LayerError, composite_document, composite_pixel};
 use raster::mask::{Mask, MaskError};
 use raster::paint::{
-    BrushOptions, PaintChange, PaintError, StrokeStabilizer, StylusDab, smudge_tiles,
+    BrushOptions, PaintChange, PaintError, StrokeStabilizer, StylusDab, TiltDab, smudge_tiles,
     stabilize_points, stamp_tilt_dabs, stamp_tilt_dabs_clipped,
 };
 use raster::tile::{TILE_PIXEL_COUNT, TILE_SIZE, Tile, TileError, TileStore};
@@ -366,6 +366,35 @@ impl ImageDocument {
         self.stroke_count
     }
 
+    /// Returns `true` while an interactive streaming stroke is open.
+    #[must_use]
+    pub fn has_active_stroke(&self) -> bool {
+        self.active_stroke.is_some()
+    }
+
+    /// Returns `true` if any completed stroke is on the undo stack or an active stroke
+    /// has already modified at least one tile.
+    #[must_use]
+    pub fn has_strokes(&self) -> bool {
+        !self.undo_stack.is_empty()
+            || self
+                .active_stroke
+                .as_ref()
+                .is_some_and(|active| !active.before_tiles.is_empty())
+    }
+
+    /// Number of undo revisions currently available on the undo stack.
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of redo revisions currently available on the redo stack.
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
     /// Appends a new empty layer on top of the stack and returns its index.
     pub fn add_layer(
         &mut self,
@@ -375,6 +404,7 @@ impl ImageDocument {
     ) -> Result<usize, ImageDocError> {
         let layer = ImageLayer::new(name, blend_mode, opacity)?;
         self.layers.push(layer);
+        self.mark_all_dirty()?;
         Ok(self.layers.len() - 1)
     }
 
@@ -471,6 +501,7 @@ impl ImageDocument {
             .ok_or(ImageDocError::MissingLayer(index))?;
         layer.default_roughness = roughness;
         layer.default_metallic = metallic;
+        self.mark_all_dirty()?;
         Ok(())
     }
 
@@ -602,7 +633,11 @@ impl ImageDocument {
             )?,
             None => stamp_tilt_dabs(&mut working, self.width, self.height, dabs, colour, options)?,
         };
-        self.commit_tile_diff(layer, working, changed_coords)
+        let change = self.commit_tile_diff_without_dirty(layer, working, changed_coords);
+        if !change.tiles.is_empty() {
+            self.mark_dabs_dirty(dabs, options, clip, &change)?;
+        }
+        Ok(change)
     }
 
     /// Maps `window_input::pen::PenSample` events inside `canvas_rect` to `StylusDab`s
@@ -730,7 +765,9 @@ impl ImageDocument {
             layer: active.layer,
             tiles: changed_coords,
         };
-        change.mark_dirty(&mut self.dirty_tiles)?;
+        if !change.tiles.is_empty() {
+            self.mark_dabs_dirty(&[dab], single_opts, None, &change)?;
+        }
         Ok(change)
     }
 
@@ -774,11 +811,24 @@ impl ImageDocument {
         working: TileStore,
         changed_coords: BTreeSet<(i32, i32)>,
     ) -> Result<PaintChange, ImageDocError> {
+        let change = self.commit_tile_diff_without_dirty(layer, working, changed_coords);
+        if !change.tiles.is_empty() {
+            change.mark_dirty(&mut self.dirty_tiles)?;
+        }
+        Ok(change)
+    }
+
+    fn commit_tile_diff_without_dirty(
+        &mut self,
+        layer: usize,
+        working: TileStore,
+        changed_coords: BTreeSet<(i32, i32)>,
+    ) -> PaintChange {
         if changed_coords.is_empty() {
-            return Ok(PaintChange {
+            return PaintChange {
                 layer,
                 tiles: changed_coords,
-            });
+            };
         }
         let target = &mut self.layers[layer].tiles;
         let mut before = BTreeMap::new();
@@ -795,12 +845,85 @@ impl ImageDocument {
             tiles: before,
         });
         self.stroke_count = self.stroke_count.saturating_add(1);
-        let change = PaintChange {
+        PaintChange {
             layer,
             tiles: changed_coords,
+        }
+    }
+
+    fn mark_dabs_dirty(
+        &mut self,
+        dabs: &[StylusDab],
+        options: BrushOptions,
+        clip: Option<TileRect>,
+        fallback: &PaintChange,
+    ) -> Result<(), ImageDocError> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut marked_any = false;
+        let clamp_and_mark = |dirty: &mut DirtyTiles,
+                              x0: usize,
+                              y0: usize,
+                              x1: usize,
+                              y1: usize|
+         -> Result<bool, ImageDocError> {
+            let mut rx0 = x0.min(w);
+            let mut ry0 = y0.min(h);
+            let mut rx1 = x1.min(w);
+            let mut ry1 = y1.min(h);
+            if let Some(c) = clip {
+                rx0 = rx0.max(c.x);
+                ry0 = ry0.max(c.y);
+                rx1 = rx1.min(c.x.saturating_add(c.width));
+                ry1 = ry1.min(c.y.saturating_add(c.height));
+            }
+            if rx0 < rx1 && ry0 < ry1 {
+                let rect = TileRect::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
+                let _ = dirty.mark_rect(rect)?;
+                return Ok(true);
+            }
+            Ok(false)
         };
-        change.mark_dirty(&mut self.dirty_tiles)?;
-        Ok(change)
+
+        if options.stabilize {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &dab in dabs {
+                if let Ok(td) = TiltDab::from_stylus(dab, options) {
+                    let (hx, hy) = td.half_extents();
+                    min_x = min_x.min(dab.center[0] - hx - 2.0);
+                    min_y = min_y.min(dab.center[1] - hy - 2.0);
+                    max_x = max_x.max(dab.center[0] + hx + 2.0);
+                    max_y = max_y.max(dab.center[1] + hy + 2.0);
+                }
+            }
+            if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+                let x0 = min_x.floor().max(0.0) as usize;
+                let y0 = min_y.floor().max(0.0) as usize;
+                let x1 = max_x.ceil().max(0.0) as usize;
+                let y1 = max_y.ceil().max(0.0) as usize;
+                marked_any = clamp_and_mark(&mut self.dirty_tiles, x0, y0, x1, y1)?;
+            }
+        } else {
+            for &dab in dabs {
+                if let Ok(td) = TiltDab::from_stylus(dab, options) {
+                    let (hx, hy) = td.half_extents();
+                    let x0 = (dab.center[0] - hx - 2.0).floor().max(0.0) as usize;
+                    let y0 = (dab.center[1] - hy - 2.0).floor().max(0.0) as usize;
+                    let x1 = (dab.center[0] + hx + 2.0).ceil().max(0.0) as usize;
+                    let y1 = (dab.center[1] + hy + 2.0).ceil().max(0.0) as usize;
+                    if clamp_and_mark(&mut self.dirty_tiles, x0, y0, x1, y1)? {
+                        marked_any = true;
+                    }
+                }
+            }
+        }
+        if !marked_any {
+            fallback.mark_dirty(&mut self.dirty_tiles)?;
+        }
+        Ok(())
     }
 
     fn push_revision(&mut self, rev: TileRevision) {
@@ -911,6 +1034,156 @@ impl ImageDocument {
         ))
     }
 
+    /// Composites all visible layers within `rect` into a full-image row-major straight
+    /// linear RGBA32F buffer (`out.len() == width * height`), touching only pixels inside `rect`.
+    pub fn composite_region_linear_into(
+        &self,
+        rect: TileRect,
+        out: &mut [[f32; 4]],
+    ) -> Result<(), ImageDocError> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let expected = w.saturating_mul(h);
+        if out.len() != expected {
+            return Err(ImageDocError::InvalidMaskLength {
+                expected,
+                actual: out.len(),
+            });
+        }
+        let x0 = rect.x.min(w);
+        let y0 = rect.y.min(h);
+        let x1 = rect.x.saturating_add(rect.width).min(w);
+        let y1 = rect.y.saturating_add(rect.height).min(h);
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let side = TILE_SIZE;
+        for y in y0..y1 {
+            let ty = (y / side) as i32;
+            let ly = y % side;
+            let row_off = y * w;
+            for x in x0..x1 {
+                let tx = (x / side) as i32;
+                let lx = x % side;
+                let tile_idx = ly * TILE_SIZE + lx;
+                let mut acc = [0.0_f32; 4];
+                for layer in &self.layers {
+                    if !layer.visible {
+                        continue;
+                    }
+                    let Some(tile) = layer.tiles.tile_at(tx, ty) else {
+                        continue;
+                    };
+                    let mask_cov = match &layer.mask {
+                        Some(mask) => match mask.tile_at(tx, ty) {
+                            Some(values) => values[tile_idx],
+                            None => continue,
+                        },
+                        None => 1.0,
+                    };
+                    let coverage = (layer.opacity * mask_cov).clamp(0.0, 1.0);
+                    acc = composite_pixel(acc, tile.pixels()[tile_idx], layer.blend_mode, coverage);
+                }
+                out[row_off + x] = premul_linear_to_straight_linear(acc);
+            }
+        }
+        Ok(())
+    }
+
+    /// Renders a single layer's pixels within `rect` into `out` (straight sRGB RGBA8 over a
+    /// subtle checkerboard for transparent pixels), honoring layer visibility, opacity, and mask.
+    pub fn render_layer_region_rgba8_into(
+        &self,
+        index: usize,
+        rect: TileRect,
+        out: &mut [[u8; 4]],
+    ) -> Result<(), ImageDocError> {
+        let layer = self
+            .layers
+            .get(index)
+            .ok_or(ImageDocError::MissingLayer(index))?;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let expected = w.saturating_mul(h);
+        if out.len() != expected {
+            return Err(ImageDocError::InvalidMaskLength {
+                expected,
+                actual: out.len(),
+            });
+        }
+        let x0 = rect.x.min(w);
+        let y0 = rect.y.min(h);
+        let x1 = rect.x.saturating_add(rect.width).min(w);
+        let y1 = rect.y.saturating_add(rect.height).min(h);
+        let side = TILE_SIZE;
+        for y in y0..y1 {
+            let ty = (y / side) as i32;
+            let ly = y % side;
+            let row_off = y * w;
+            for x in x0..x1 {
+                let bg = preview_checker_rgba(x, y, !layer.visible);
+                if !layer.visible {
+                    out[row_off + x] = bg;
+                    continue;
+                }
+                let tx = (x / side) as i32;
+                let lx = x % side;
+                let tile_idx = ly * TILE_SIZE + lx;
+                let Some(tile) = layer.tiles.tile_at(tx, ty) else {
+                    out[row_off + x] = bg;
+                    continue;
+                };
+                let mask_cov = match &layer.mask {
+                    Some(mask) => match mask.tile_at(tx, ty) {
+                        Some(values) => values[tile_idx],
+                        None => 0.0,
+                    },
+                    None => 1.0,
+                };
+                let coverage = (layer.opacity * mask_cov).clamp(0.0, 1.0);
+                let src = composite_pixel(
+                    [0.0; 4],
+                    tile.pixels()[tile_idx],
+                    BlendMode::Normal,
+                    coverage,
+                );
+                let srgb = premul_linear_to_rgba8_srgb(src);
+                out[row_off + x] = blend_srgb_over_bg(bg, srgb);
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes a deterministic preview buffer for `channel` (and `active_layer` when
+    /// `channel == ImagePreviewChannel::ActiveLayer`) without mutating dirty-tile flags.
+    pub fn preview_rgba8_pixels(
+        &self,
+        channel: ImagePreviewChannel,
+        active_layer: usize,
+    ) -> Result<Vec<[u8; 4]>, ImageDocError> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let full = TileRect::new(0, 0, w, h);
+        let mut out = vec![[0_u8; 4]; w * h];
+        match channel {
+            ImagePreviewChannel::ActiveLayer => {
+                let clamped = active_layer.min(self.layers.len().saturating_sub(1));
+                self.render_layer_region_rgba8_into(clamped, full, &mut out)?;
+            }
+            ImagePreviewChannel::Composite
+            | ImagePreviewChannel::Orm
+            | ImagePreviewChannel::Normal => {
+                let mut linear = vec![[0.0_f32; 4]; w * h];
+                self.composite_region_linear_into(full, &mut linear)?;
+                let (avg_rough, avg_metal) = self.effective_layer_pbr_defaults();
+                fill_channel_preview_region(
+                    channel, &linear, w, h, full, avg_rough, avg_metal, &mut out,
+                );
+            }
+        }
+        Ok(out)
+    }
+
     /// Composites all visible layers into row-major straight sRGB RGBA8 pixels (`[u8; 4]`).
     pub fn composite_rgba8_pixels(&self) -> Result<Vec<[u8; 4]>, ImageDocError> {
         let store = self.composite_tiles()?;
@@ -934,15 +1207,41 @@ impl ImageDocument {
     pub fn from_habit_canvas(canvas: &TexturePaintCanvas) -> Result<Self, ImageDocError> {
         let width = u32::try_from(canvas.width).unwrap_or(0);
         let height = u32::try_from(canvas.height).unwrap_or(0);
+        Self::from_habit_canvas_scaled(canvas, width, height)
+    }
+
+    /// Imports an existing Habit [`TexturePaintCanvas`] into a single-layer [`ImageDocument`]
+    /// of `(width, height)`, copying 1:1 when sizes match or upsampling via exact block mapping
+    /// so untouched Habit texels round-trip bit-exact through [`Self::sync_to_habit_canvas`].
+    pub fn from_habit_canvas_scaled(
+        canvas: &TexturePaintCanvas,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, ImageDocError> {
         let mut doc = Self::new(width, height)?;
         let expected = canvas.width.saturating_mul(canvas.height);
-        if canvas.pixels.len() != expected {
+        if canvas.width == 0 || canvas.height == 0 || canvas.pixels.len() != expected {
             return Err(ImageDocError::ZeroDimensions {
                 width: 0,
                 height: 0,
             });
         }
-        doc.layers[0].tiles = rgba8_pixels_to_tile_store(width, height, &canvas.pixels)?;
+        let dst_w = width as usize;
+        let dst_h = height as usize;
+        if canvas.width == dst_w && canvas.height == dst_h {
+            doc.layers[0].tiles = rgba8_pixels_to_tile_store(width, height, &canvas.pixels)?;
+        } else {
+            let mut scaled = Vec::with_capacity(dst_w.saturating_mul(dst_h));
+            for dy in 0..dst_h {
+                let sy = (dy * canvas.height) / dst_h;
+                let src_row = sy * canvas.width;
+                for dx in 0..dst_w {
+                    let sx = (dx * canvas.width) / dst_w;
+                    scaled.push(canvas.pixels[src_row + sx]);
+                }
+            }
+            doc.layers[0].tiles = rgba8_pixels_to_tile_store(width, height, &scaled)?;
+        }
         doc.stroke_count = canvas.stroke_count;
         doc.mark_all_dirty()?;
         Ok(doc)
@@ -953,35 +1252,58 @@ impl ImageDocument {
     /// - When dimensions match (e.g. 64×64 → 64×64), pixels transfer 1:1.
     /// - When dimensions differ (e.g. 512×512 → 64×64), pixels are box-filtered in
     ///   linear light so high-res multi-layer work previews accurately in Habit Studio.
+    /// - Takes an undoable `canvas.snapshot()` and records `mark_override` on modified texels
+    ///   whenever any pixel changes.
     pub fn sync_to_habit_canvas(
         &self,
         canvas: &mut TexturePaintCanvas,
     ) -> Result<(), ImageDocError> {
+        let _ = self.sync_to_habit_canvas_returning_changed(canvas)?;
+        Ok(())
+    }
+
+    pub(crate) fn sync_to_habit_canvas_returning_changed(
+        &self,
+        canvas: &mut TexturePaintCanvas,
+    ) -> Result<bool, ImageDocError> {
         if canvas.width == 0 || canvas.height == 0 {
             return Err(ImageDocError::ZeroDimensions {
                 width: canvas.width as u32,
                 height: canvas.height as u32,
             });
         }
-        if canvas.width == self.width as usize && canvas.height == self.height as usize {
-            canvas.pixels = self.composite_rgba8_pixels()?;
-        } else {
-            let linear = self.composite_linear_straight()?;
-            canvas.pixels = resample_linear_to_rgba8_srgb(
-                &linear,
-                self.width as usize,
-                self.height as usize,
-                canvas.width,
-                canvas.height,
-            );
+        let next_pixels =
+            if canvas.width == self.width as usize && canvas.height == self.height as usize {
+                self.composite_rgba8_pixels()?
+            } else {
+                let linear = self.composite_linear_straight()?;
+                resample_linear_to_rgba8_srgb(
+                    &linear,
+                    self.width as usize,
+                    self.height as usize,
+                    canvas.width,
+                    canvas.height,
+                )
+            };
+        if next_pixels == canvas.pixels {
+            return Ok(false);
         }
-        Ok(())
+        canvas.snapshot();
+        for (i, pixel) in next_pixels.iter().enumerate() {
+            if canvas.pixels.get(i) != Some(pixel) {
+                canvas.mark_override(i);
+            }
+        }
+        canvas.pixels = next_pixels;
+        Ok(true)
     }
 
     /// Creates a standard 64×64 Habit [`TexturePaintCanvas`] from this document.
     pub fn to_habit_canvas(&self) -> Result<TexturePaintCanvas, ImageDocError> {
         let mut canvas = TexturePaintCanvas::default();
         self.sync_to_habit_canvas(&mut canvas)?;
+        canvas.undo_stack.clear();
+        canvas.redo_stack.clear();
         canvas.stroke_count = self.stroke_count;
         Ok(canvas)
     }
@@ -1142,6 +1464,377 @@ impl ImageDocument {
             pixels,
             inspector.accum.last_pass_ms,
         ))
+    }
+}
+
+/// Selectable preview channel for the live Image & PBR Studio viewport canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImagePreviewChannel {
+    /// Full multi-layer W3C composited albedo preview.
+    #[default]
+    Composite,
+    /// Isolated active layer preview (transparent regions shown on a checkerboard).
+    ActiveLayer,
+    /// Live PBR Occlusion / Roughness / Metallic channel preview (`R=AO, G=Roughness, B=Metallic`).
+    Orm,
+    /// Live tangent-space normal preview derived from the composited luminance relief.
+    Normal,
+}
+
+impl ImagePreviewChannel {
+    /// Cycles `Composite -> ActiveLayer -> Orm -> Normal -> Composite`.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Composite => Self::ActiveLayer,
+            Self::ActiveLayer => Self::Orm,
+            Self::Orm => Self::Normal,
+            Self::Normal => Self::Composite,
+        }
+    }
+
+    /// Short UI badge label for this channel.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Composite => "ALBEDO",
+            Self::ActiveLayer => "LAYER",
+            Self::Orm => "ORM",
+            Self::Normal => "NORMAL",
+        }
+    }
+}
+
+/// Dirty-tile-driven preview cache for [`ImageDocument`] so idle UI frames perform zero
+/// recompositing and localized brush strokes only update affected 64×64 tiles.
+#[derive(Clone, Debug, Default)]
+pub struct ImagePreviewCache {
+    pub width: u32,
+    pub height: u32,
+    pub channel: ImagePreviewChannel,
+    pub active_layer: usize,
+    composite_linear: Vec<[f32; 4]>,
+    preview_rgba: Vec<[u8; 4]>,
+    pub update_count: u64,
+    pub last_dirty_tiles: usize,
+    valid: bool,
+}
+
+impl ImagePreviewCache {
+    /// Marks the cached buffers invalid so the next [`Self::sync`] performs a full rebuild.
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    /// Returns `true` when the cache holds valid preview pixels matching `doc`, `channel`,
+    /// and `active_layer` with no pending dirty tiles on `doc`.
+    #[must_use]
+    pub fn is_valid_for(
+        &self,
+        doc: &ImageDocument,
+        channel: ImagePreviewChannel,
+        active_layer: usize,
+    ) -> bool {
+        let clamped = active_layer.min(doc.layer_count().saturating_sub(1));
+        self.valid
+            && self.width == doc.width()
+            && self.height == doc.height()
+            && self.channel == channel
+            && (channel != ImagePreviewChannel::ActiveLayer || self.active_layer == clamped)
+            && doc.dirty_tiles().is_empty()
+            && self.preview_rgba.len() == (self.width as usize).saturating_mul(self.height as usize)
+    }
+
+    /// Cached straight sRGB RGBA8 preview pixels (`width * height`).
+    #[must_use]
+    pub fn pixels(&self) -> &[[u8; 4]] {
+        &self.preview_rgba
+    }
+
+    /// Incrementally synchronizes the cached preview with `doc` using `doc`'s dirty-tile queue.
+    ///
+    /// Returns `Ok(false)` on idle frames when nothing changed (zero pixels recomposited).
+    /// Returns `Ok(true)` when a dirty-tile or channel/layer update was applied.
+    pub fn sync(
+        &mut self,
+        doc: &mut ImageDocument,
+        channel: ImagePreviewChannel,
+        active_layer: usize,
+    ) -> Result<bool, ImageDocError> {
+        let w = doc.width();
+        let h = doc.height();
+        let wu = w as usize;
+        let hu = h as usize;
+        let clamped_layer = active_layer.min(doc.layer_count().saturating_sub(1));
+        let full_rebuild = !self.valid
+            || self.width != w
+            || self.height != h
+            || self.composite_linear.len() != wu * hu
+            || self.preview_rgba.len() != wu * hu;
+        let view_changed = self.channel != channel
+            || (channel == ImagePreviewChannel::ActiveLayer && self.active_layer != clamped_layer);
+        let dirty = doc.take_dirty_tiles();
+
+        if !full_rebuild && dirty.is_empty() && !view_changed {
+            return Ok(false);
+        }
+
+        let full_rect = TileRect::new(0, 0, wu, hu);
+        let (avg_rough, avg_metal) = doc.effective_layer_pbr_defaults();
+
+        if full_rebuild {
+            self.width = w;
+            self.height = h;
+            self.composite_linear.resize(wu * hu, [0.0; 4]);
+            self.preview_rgba.resize(wu * hu, [0; 4]);
+            doc.composite_region_linear_into(full_rect, &mut self.composite_linear)?;
+            match channel {
+                ImagePreviewChannel::ActiveLayer => {
+                    doc.render_layer_region_rgba8_into(
+                        clamped_layer,
+                        full_rect,
+                        &mut self.preview_rgba,
+                    )?;
+                }
+                _ => {
+                    fill_channel_preview_region(
+                        channel,
+                        &self.composite_linear,
+                        wu,
+                        hu,
+                        full_rect,
+                        avg_rough,
+                        avg_metal,
+                        &mut self.preview_rgba,
+                    );
+                }
+            }
+            self.channel = channel;
+            self.active_layer = clamped_layer;
+            self.valid = true;
+            self.last_dirty_tiles = dirty.len().max(1);
+            self.update_count = self.update_count.saturating_add(1);
+            return Ok(true);
+        }
+
+        // Update dirty tiles in `composite_linear` first (only the affected 64×64 tiles).
+        let mut dirty_rects = Vec::with_capacity(dirty.len());
+        for coord in &dirty {
+            let x0 = coord.x.saturating_mul(DEFAULT_TILE_SIZE).min(wu);
+            let y0 = coord.y.saturating_mul(DEFAULT_TILE_SIZE).min(hu);
+            let x1 = x0.saturating_add(DEFAULT_TILE_SIZE).min(wu);
+            let y1 = y0.saturating_add(DEFAULT_TILE_SIZE).min(hu);
+            if x0 < x1 && y0 < y1 {
+                let rect = TileRect::new(x0, y0, x1 - x0, y1 - y0);
+                doc.composite_region_linear_into(rect, &mut self.composite_linear)?;
+                dirty_rects.push(rect);
+            }
+        }
+
+        if view_changed {
+            match channel {
+                ImagePreviewChannel::ActiveLayer => {
+                    doc.render_layer_region_rgba8_into(
+                        clamped_layer,
+                        full_rect,
+                        &mut self.preview_rgba,
+                    )?;
+                }
+                _ => {
+                    fill_channel_preview_region(
+                        channel,
+                        &self.composite_linear,
+                        wu,
+                        hu,
+                        full_rect,
+                        avg_rough,
+                        avg_metal,
+                        &mut self.preview_rgba,
+                    );
+                }
+            }
+        } else {
+            for rect in dirty_rects {
+                match channel {
+                    ImagePreviewChannel::ActiveLayer => {
+                        doc.render_layer_region_rgba8_into(
+                            clamped_layer,
+                            rect,
+                            &mut self.preview_rgba,
+                        )?;
+                    }
+                    ImagePreviewChannel::Composite => {
+                        fill_channel_preview_region(
+                            channel,
+                            &self.composite_linear,
+                            wu,
+                            hu,
+                            rect,
+                            avg_rough,
+                            avg_metal,
+                            &mut self.preview_rgba,
+                        );
+                    }
+                    ImagePreviewChannel::Orm | ImagePreviewChannel::Normal => {
+                        // Expand by 1px halo so 3×3 Sobel/AO neighborhoods across tile edges stay exact.
+                        let hx0 = rect.x.saturating_sub(1);
+                        let hy0 = rect.y.saturating_sub(1);
+                        let hx1 = rect.x.saturating_add(rect.width).saturating_add(1).min(wu);
+                        let hy1 = rect.y.saturating_add(rect.height).saturating_add(1).min(hu);
+                        let halo = TileRect::new(hx0, hy0, hx1 - hx0, hy1 - hy0);
+                        fill_channel_preview_region(
+                            channel,
+                            &self.composite_linear,
+                            wu,
+                            hu,
+                            halo,
+                            avg_rough,
+                            avg_metal,
+                            &mut self.preview_rgba,
+                        );
+                    }
+                }
+            }
+        }
+
+        self.channel = channel;
+        self.active_layer = clamped_layer;
+        self.last_dirty_tiles = dirty.len();
+        self.update_count = self.update_count.saturating_add(1);
+        Ok(true)
+    }
+}
+
+#[inline]
+fn preview_checker_rgba(x: usize, y: usize, dimmed: bool) -> [u8; 4] {
+    let dark = ((x / 8) + (y / 8)).is_multiple_of(2);
+    if dimmed {
+        if dark {
+            [28, 32, 40, 255]
+        } else {
+            [36, 40, 50, 255]
+        }
+    } else if dark {
+        [44, 50, 62, 255]
+    } else {
+        [56, 63, 78, 255]
+    }
+}
+
+#[inline]
+fn blend_srgb_over_bg(bg: [u8; 4], fg: [u8; 4]) -> [u8; 4] {
+    if fg[3] == 255 {
+        return fg;
+    }
+    if fg[3] == 0 {
+        return bg;
+    }
+    let a = f32::from(fg[3]) / 255.0;
+    let inv = 1.0 - a;
+    [
+        (f32::from(fg[0]) * a + f32::from(bg[0]) * inv).round() as u8,
+        (f32::from(fg[1]) * a + f32::from(bg[1]) * inv).round() as u8,
+        (f32::from(fg[2]) * a + f32::from(bg[2]) * inv).round() as u8,
+        255,
+    ]
+}
+
+#[inline]
+fn linear_luma(px: [f32; 4]) -> f32 {
+    (0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]).clamp(0.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_channel_preview_region(
+    channel: ImagePreviewChannel,
+    composite_linear: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    rect: TileRect,
+    avg_roughness: f32,
+    avg_metallic: f32,
+    out: &mut [[u8; 4]],
+) {
+    let x0 = rect.x.min(width);
+    let y0 = rect.y.min(height);
+    let x1 = rect.x.saturating_add(rect.width).min(width);
+    let y1 = rect.y.saturating_add(rect.height).min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let cfg = PbrAuthoringConfig::default();
+    let base_rough = (cfg.base_roughness * 0.5 + avg_roughness * 0.5).clamp(0.04, 0.98);
+    let base_metal = (cfg.base_metallic * 0.5 + avg_metallic * 0.5).clamp(0.0, 1.0);
+
+    let sample_luma = |sx: isize, sy: isize| -> f32 {
+        let cx = sx.clamp(0, width.saturating_sub(1) as isize) as usize;
+        let cy = sy.clamp(0, height.saturating_sub(1) as isize) as usize;
+        linear_luma(composite_linear[cy * width + cx])
+    };
+
+    for y in y0..y1 {
+        let row = y * width;
+        for x in x0..x1 {
+            let px = composite_linear[row + x];
+            out[row + x] = match channel {
+                ImagePreviewChannel::Composite | ImagePreviewChannel::ActiveLayer => {
+                    let srgb = [
+                        linear_to_srgb_u8(px[0]),
+                        linear_to_srgb_u8(px[1]),
+                        linear_to_srgb_u8(px[2]),
+                        (px[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ];
+                    blend_srgb_over_bg(preview_checker_rgba(x, y, false), srgb)
+                }
+                ImagePreviewChannel::Orm => {
+                    let ix = x as isize;
+                    let iy = y as isize;
+                    let center = linear_luma(px);
+                    let avg_nb = (sample_luma(ix - 1, iy)
+                        + sample_luma(ix + 1, iy)
+                        + sample_luma(ix, iy - 1)
+                        + sample_luma(ix, iy + 1))
+                        * 0.25;
+                    let cavity = (avg_nb - center).max(0.0);
+                    let ao = (1.0 - cavity * 2.5).clamp(0.15, 1.0);
+                    let rough = (base_rough + (0.5 - center) * cfg.luminance_roughness_contrast)
+                        .clamp(0.04, 0.98);
+                    let metal =
+                        (base_metal + center * cfg.luminance_metallic_contrast).clamp(0.0, 1.0);
+                    [
+                        (ao * 255.0).round() as u8,
+                        (rough * 255.0).round() as u8,
+                        (metal * 255.0).round() as u8,
+                        255,
+                    ]
+                }
+                ImagePreviewChannel::Normal => {
+                    let ix = x as isize;
+                    let iy = y as isize;
+                    let tl = sample_luma(ix - 1, iy - 1);
+                    let tc = sample_luma(ix, iy - 1);
+                    let tr = sample_luma(ix + 1, iy - 1);
+                    let ml = sample_luma(ix - 1, iy);
+                    let mr = sample_luma(ix + 1, iy);
+                    let bl = sample_luma(ix - 1, iy + 1);
+                    let bc = sample_luma(ix, iy + 1);
+                    let br = sample_luma(ix + 1, iy + 1);
+                    let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+                    let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+                    let strength = 2.4_f32;
+                    let nx = -gx * strength;
+                    let ny = -gy * strength;
+                    let nz = 1.0_f32;
+                    let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+                    [
+                        (((nx * inv_len) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (((ny * inv_len) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (((nz * inv_len) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    ]
+                }
+            };
+        }
     }
 }
 
@@ -1834,5 +2527,65 @@ mod tests {
         let restored = doc.to_habit_canvas().expect("export 64x64 canvas");
         assert_eq!(restored.pixels, canvas.pixels);
         assert_eq!(restored.stroke_count, canvas.stroke_count);
+    }
+
+    #[test]
+    fn preview_cache_idle_frame_is_noop_and_dirty_tile_matches_full_composite() {
+        let mut doc = ImageDocument::with_background_srgb(128, 128, [216, 198, 174, 255])
+            .expect("128x128 doc");
+        let mut cache = ImagePreviewCache::default();
+
+        assert!(
+            cache
+                .sync(&mut doc, ImagePreviewChannel::Composite, 0)
+                .expect("initial sync")
+        );
+        assert_eq!(cache.update_count, 1);
+        assert!(cache.is_valid_for(&doc, ImagePreviewChannel::Composite, 0));
+
+        // Idle frame: no dirty tiles, no channel change => zero recomposite work.
+        assert!(
+            !cache
+                .sync(&mut doc, ImagePreviewChannel::Composite, 0)
+                .expect("idle sync")
+        );
+        assert_eq!(cache.update_count, 1);
+
+        // Localized stroke in bottom-right tile (tile (1,1) of 2x2 64px tiles).
+        let dab = [StylusDab::new([108.0, 108.0], 0.85, 20.0, -10.0, 30.0)];
+        doc.paint_stylus_stroke(0, &dab, [224, 68, 42, 255], BrushOptions::new(0.8))
+            .expect("paint localized dab");
+        assert!(
+            cache
+                .sync(&mut doc, ImagePreviewChannel::Composite, 0)
+                .expect("dirty sync")
+        );
+        assert_eq!(cache.update_count, 2);
+        assert!(cache.last_dirty_tiles >= 1 && cache.last_dirty_tiles < 4);
+        assert_eq!(
+            cache.pixels(),
+            doc.composite_rgba8_pixels().unwrap().as_slice()
+        );
+
+        // Switching to ORM and Normal produces distinct, non-flat previews.
+        assert!(
+            cache
+                .sync(&mut doc, ImagePreviewChannel::Orm, 0)
+                .expect("orm sync")
+        );
+        let orm_pixels = cache.pixels().to_vec();
+        assert_ne!(orm_pixels, doc.composite_rgba8_pixels().unwrap());
+
+        assert!(
+            cache
+                .sync(&mut doc, ImagePreviewChannel::Normal, 0)
+                .expect("normal sync")
+        );
+        let normal_pixels = cache.pixels().to_vec();
+        assert_ne!(normal_pixels, orm_pixels);
+        assert!(
+            normal_pixels.iter().any(|px| px[0] != 128 || px[1] != 128),
+            "painted stroke edge must yield non-flat tangent normal preview"
+        );
     }
 }
