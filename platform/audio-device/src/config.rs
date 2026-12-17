@@ -497,3 +497,10 @@ pub fn parse_config_str(text: &str) -> Result<AudioDeviceConfig, ConfigError> {
         output_endpoint,
     })
 }
+
+/// The crate's built-in profile (`broadsword.toml`), as used by
+/// `Playback::try_open`. Callers in other crates override the stream format
+/// fields they need instead of reading the file by path.
+pub fn default_profile() -> Result<AudioDeviceConfig, ConfigError> {
+    parse_config_str(include_str!("../broadsword.toml"))
+}

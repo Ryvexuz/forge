@@ -90,6 +90,7 @@ fn sample(phase: PenPhase, x: i32, y: i32) -> PenSample {
         pressure: 0.5,
         tilt_x: -30,
         tilt_y: 46,
+        rotation: 0,
         t0_us: 100,
         source: PenTimeSource::Synthetic,
     }

@@ -2,19 +2,19 @@
 //! workspace persistence (`Nodes 4.2`-`4.7`), and tablet latency CSV logging (`Nodes 1.1`/`2.2`).
 
 use std::fs::File;
-pub(crate) mod storage;
 pub mod recovery;
+pub(crate) mod storage;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use crate::material_graph::open_graph;
+use crate::studio_shell::AudioMasterFx;
 use live_link::level::LevelBiome;
 use nodegraph::document::GraphDocument;
 use nodegraph::graph::{Graph, NodeId, Position};
-use crate::material_graph::open_graph;
 use nodegraph::kind::KindRegistry;
 use nodegraph::kinds::register_all;
 use nodegraph::value::Value;
-use crate::studio_shell::AudioMasterFx;
 
 /// Live image document. The built-in graph remains the default for legacy sessions.
 pub struct ProceduralTextureGraph {
@@ -46,7 +46,12 @@ impl ProceduralTextureGraph {
             )
             .expect("image.gradient");
         let blur = graph
-            .add_node(&registry, "image.blur", vec![], Position { x: 160.0, y: 0.0 })
+            .add_node(
+                &registry,
+                "image.blur",
+                vec![],
+                Position { x: 160.0, y: 0.0 },
+            )
             .expect("image.blur");
         let solid_node = graph
             .add_node(
@@ -66,11 +71,16 @@ impl ProceduralTextureGraph {
             .expect("image.blend");
 
         graph.connect(grad, "out", blur, "a").expect("grad->blur");
-        graph.connect(blur, "out", blend_node, "a").expect("blur->blend.a");
-        graph.connect(solid_node, "out", blend_node, "b").expect("solid->blend.b");
+        graph
+            .connect(blur, "out", blend_node, "a")
+            .expect("blur->blend.a");
+        graph
+            .connect(solid_node, "out", blend_node, "b")
+            .expect("solid->blend.b");
 
         Self {
-            document: open_graph(&nodegraph::format::write(&graph).expect("preset graph")).expect("preset document"),
+            document: open_graph(&nodegraph::format::write(&graph).expect("preset graph"))
+                .expect("preset document"),
             authored: false,
             solid_node,
             blend_node,
@@ -79,7 +89,8 @@ impl ProceduralTextureGraph {
     }
 
     pub fn blend_factor(&self) -> f64 {
-        self.document.graph()
+        self.document
+            .graph()
             .node(self.blend_node)
             .and_then(|n| n.params.iter().find(|(k, _)| k == "factor"))
             .and_then(|(_, v)| match v {
@@ -94,7 +105,8 @@ impl ProceduralTextureGraph {
             return Err("nodegraph blend factor must be finite".to_string());
         }
         let clamped = factor.clamp(0.0, 1.0);
-        self.document.set_param(self.blend_node, "factor", Value::F64(clamped))
+        self.document
+            .set_param(self.blend_node, "factor", Value::F64(clamped))
             .map(|_| ())
             .map_err(|e| format!("nodegraph blend edit failed: {e:?}"))
     }
@@ -112,7 +124,8 @@ impl ProceduralTextureGraph {
     }
 
     pub fn solid_luma(&self) -> f64 {
-        self.document.graph()
+        self.document
+            .graph()
             .node(self.solid_node)
             .and_then(|n| n.params.iter().find(|(k, _)| k == "value"))
             .and_then(|(_, v)| match v {
@@ -127,7 +140,8 @@ impl ProceduralTextureGraph {
             return Err("nodegraph solid luma must be finite".to_string());
         }
         let clamped = luma.clamp(0.0, 1.0);
-        self.document.set_param(self.solid_node, "value", Value::F64(clamped))
+        self.document
+            .set_param(self.solid_node, "value", Value::F64(clamped))
             .map(|_| ())
             .map_err(|e| format!("nodegraph solid edit failed: {e:?}"))
     }
@@ -230,7 +244,8 @@ impl ProceduralTextureGraph {
     }
 
     pub(crate) fn source(&self) -> Result<String, String> {
-        self.document.write()
+        self.document
+            .write()
             .map_err(|e| format!("cannot serialize material graph: {e:?}"))
     }
 
@@ -284,7 +299,11 @@ impl StudioSessionData {
         // The graph is the base layer. Save only pixels overridden by painting.
         let base = if graph.authored {
             paint.check_source(db)?;
-            let mut copy = ProceduralTextureGraph::authored(&graph.source()?, graph.blend_node, graph.solid_node)?;
+            let mut copy = ProceduralTextureGraph::authored(
+                &graph.source()?,
+                graph.blend_node,
+                graph.solid_node,
+            )?;
             copy.base_pixels(graph.applied_tint)?
         } else {
             ProceduralTextureGraph::from_settings(self)?.base_pixels(graph.applied_tint)?
@@ -321,7 +340,10 @@ impl StudioSessionData {
             }
         }
         if graph.authored {
-            body.push_str(&format!("\nroles={},{}", graph.blend_node.0, graph.solid_node.0));
+            body.push_str(&format!(
+                "\nroles={},{}",
+                graph.blend_node.0, graph.solid_node.0
+            ));
         }
         body.push_str("\ngraph\n");
         body.push_str(&graph.source()?);
@@ -390,12 +412,16 @@ impl StudioSessionData {
             if id.0 > u64::MAX - 5 || version >= u64::MAX - 1 {
                 return Err("hero asset identifiers or version exhausted".into());
             }
-            let (output, solid) = roles.strip_prefix("roles=").and_then(|s| s.split_once(','))
+            let (output, solid) = roles
+                .strip_prefix("roles=")
+                .and_then(|s| s.split_once(','))
                 .ok_or("invalid material roles")?;
             let id = |s: &str| s.parse::<u64>().map(NodeId).map_err(|_| "invalid role ID");
             let graph = ProceduralTextureGraph::authored(source, id(output)?, id(solid)?)?;
-            if graph.blend_factor() != self.nodegraph_blend || graph.solid_luma() != self.nodegraph_solid
-                || tint.is_none() || roles != format!("roles={},{}", graph.blend_node.0, graph.solid_node.0)
+            if graph.blend_factor() != self.nodegraph_blend
+                || graph.solid_luma() != self.nodegraph_solid
+                || tint.is_none()
+                || roles != format!("roles={},{}", graph.blend_node.0, graph.solid_node.0)
             {
                 return Err("inconsistent authored material roles, tint or settings".into());
             }
@@ -473,7 +499,11 @@ impl StudioSessionData {
         let Some(draft) = &self.graph_draft else {
             return self.project_text();
         };
-        let body = format!("{DRAFT_HEADER}{}\n{draft}{}", draft.len(), self.project_text());
+        let body = format!(
+            "{DRAFT_HEADER}{}\n{draft}{}",
+            draft.len(),
+            self.project_text()
+        );
         format!("{body}session_sha256={}\n", sha256_hex(body.as_bytes()))
     }
 
@@ -486,7 +516,8 @@ impl StudioSessionData {
         // nor a material graph may be treated as record separators.
         let mut body = format!(
             "{MODEL_HEADER}model={} {}\n{scene}{base}",
-            u8::from(*visible), scene.len()
+            u8::from(*visible),
+            scene.len()
         );
         let digest = sha256_hex(body.as_bytes());
         body.push_str(&format!("session_sha256={digest}\n"));
@@ -496,7 +527,11 @@ impl StudioSessionData {
     fn base_text(&self) -> String {
         let mut out = String::new();
         if let Some(body) = &self.material {
-            out.push_str(if body.contains("\nroles=") { AUTHORED_HEADER } else { PROJECT_HEADER });
+            out.push_str(if body.contains("\nroles=") {
+                AUTHORED_HEADER
+            } else {
+                PROJECT_HEADER
+            });
         } else {
             out.push_str(SESSION_HEADER);
             out.push('\n');
@@ -509,7 +544,10 @@ impl StudioSessionData {
         out.push_str(&format!("geo_preset={}\n", self.geo_preset_idx));
         out.push_str(&format!("geo_elev={:.6}\n", self.geo_elev_scale));
         out.push_str(&format!("audio_bpm={:.4}\n", self.audio_bpm));
-        out.push_str(&format!("audio_stereo={}\n", if self.audio_stereo { 1 } else { 0 }));
+        out.push_str(&format!(
+            "audio_stereo={}\n",
+            if self.audio_stereo { 1 } else { 0 }
+        ));
         out.push_str(&format!(
             "audio_muted={},{},{},{}\n",
             u8::from(self.audio_muted[0]),
@@ -543,10 +581,15 @@ impl StudioSessionData {
         }
         if let Some(envelope) = text.strip_prefix(DRAFT_HEADER) {
             let (length, rest) = envelope.split_once('\n').ok_or("missing draft length")?;
-            let n = length.parse::<usize>().ok().filter(|n| (1..=16 * 1024).contains(n))
+            let n = length
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=16 * 1024).contains(n))
                 .ok_or("invalid draft length")?;
             let (draft, rest) = rest.split_at_checked(n).ok_or("truncated draft")?;
-            let (project, _) = rest.rsplit_once("session_sha256=").ok_or("missing recovery checksum")?;
+            let (project, _) = rest
+                .rsplit_once("session_sha256=")
+                .ok_or("missing recovery checksum")?;
             let mut data = Self::parse_project(project)?;
             open_graph(draft)?;
             data.graph_draft = Some(draft.to_string());
@@ -565,20 +608,27 @@ impl StudioSessionData {
         if !text.starts_with(MODEL_HEADER) {
             return Self::parse_base(text);
         }
-        let (body, checksum) = text.rsplit_once("session_sha256=").ok_or("missing project checksum")?;
+        let (body, checksum) = text
+            .rsplit_once("session_sha256=")
+            .ok_or("missing project checksum")?;
         if checksum.strip_suffix('\n') != Some(sha256_hex(body.as_bytes()).as_str()) {
             return Err("project checksum mismatch".into());
         }
-        let (fields, payload) = body.strip_prefix(MODEL_HEADER)
-            .and_then(|s| s.split_once('\n')).ok_or("missing model header")?;
+        let (fields, payload) = body
+            .strip_prefix(MODEL_HEADER)
+            .and_then(|s| s.split_once('\n'))
+            .ok_or("missing model header")?;
         let (visible, size) = fields.split_once(' ').ok_or("missing model size")?;
         let visible = match visible {
             "model=0" => false,
             "model=1" => true,
             _ => return Err("invalid model visibility".into()),
         };
-        let size = size.parse::<usize>().ok()
-            .filter(|n| (1..=MODEL_BYTES).contains(n)).ok_or("invalid model size")?;
+        let size = size
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MODEL_BYTES).contains(n))
+            .ok_or("invalid model size")?;
         let (scene, base) = payload.split_at_checked(size).ok_or("truncated model")?;
         let mut data = Self::parse_base(base)?;
         data.model = Some((visible, scene.to_owned()));
@@ -594,11 +644,15 @@ impl StudioSessionData {
             return Err("session exceeds size limit".into());
         }
         if text.starts_with(PROJECT_HEADER) || text.starts_with(AUTHORED_HEADER) {
-            let (body, checksum) = text.rsplit_once("session_sha256=").ok_or("missing session checksum")?;
+            let (body, checksum) = text
+                .rsplit_once("session_sha256=")
+                .ok_or("missing session checksum")?;
             if checksum.strip_suffix('\n') != Some(sha256_hex(body.as_bytes()).as_str()) {
                 return Err("session checksum mismatch".into());
             }
-            let (settings, material) = body[PROJECT_HEADER.len()..].split_once(MATERIAL).ok_or("missing material")?;
+            let (settings, material) = body[PROJECT_HEADER.len()..]
+                .split_once(MATERIAL)
+                .ok_or("missing material")?;
             let mut data = Self::parse_settings(&format!("{SESSION_HEADER}\n{settings}"))?;
             data.material = Some(format!("{MATERIAL}{material}"));
             if data.to_text() != text {
@@ -616,7 +670,9 @@ impl StudioSessionData {
             return Err("empty session file".to_string());
         };
         if first != SESSION_HEADER {
-            return Err(format!("invalid session header '{first}' (expected '{SESSION_HEADER}')"));
+            return Err(format!(
+                "invalid session header '{first}' (expected '{SESSION_HEADER}')"
+            ));
         }
 
         let mut data = Self {
@@ -786,15 +842,28 @@ impl LatencyCsvLogger {
         let file = File::create(path)
             .map_err(|e| format!("failed to create latency log {}: {e}", path.display()))?;
         let mut writer = BufWriter::new(file);
-        writeln!(writer, "{}", if trace { PAINT_TRACE_HEADER } else { LATENCY_CSV_HEADER })
-            .map_err(|e| format!("failed to write CSV header: {e}"))?;
+        writeln!(
+            writer,
+            "{}",
+            if trace {
+                PAINT_TRACE_HEADER
+            } else {
+                LATENCY_CSV_HEADER
+            }
+        )
+        .map_err(|e| format!("failed to write CSV header: {e}"))?;
         writer
             .flush()
             .map_err(|e| format!("failed to flush CSV header: {e}"))?;
         Ok(Self { writer, trace })
     }
 
-    pub fn log_painted(&mut self, sample_idx: u64, dab: PaintedSample, present_us: u64) -> Result<(), String> {
+    pub fn log_painted(
+        &mut self,
+        sample_idx: u64,
+        dab: PaintedSample,
+        present_us: u64,
+    ) -> Result<(), String> {
         if !self.trace {
             return Err("paint samples require a v2 trace".into());
         }
@@ -804,12 +873,21 @@ impl LatencyCsvLogger {
             PenTimeSource::Synthetic => "synthetic",
             PenTimeSource::PointerQpc => "pointer_qpc",
             PenTimeSource::DispatchQpc => "dispatch_qpc",
+            PenTimeSource::LinuxMonotonic => "linux_monotonic",
+            PenTimeSource::DispatchMonotonic => "dispatch_monotonic",
         };
-        let phase = if p.phase == PenPhase::Down { "down" } else { "move" };
-        writeln!(self.writer, "2,{sample_idx},{ms},{},1,{source},{},{phase},{},{},{},{},{},{},{present_us}",
-            p.pressure, p.id, p.x, p.y, p.tilt_x, p.tilt_y, p.t0_us, dab.painted_us)
-            .and_then(|_| self.writer.flush())
-            .map_err(|e| format!("failed to write paint trace: {e}"))
+        let phase = if p.phase == PenPhase::Down {
+            "down"
+        } else {
+            "move"
+        };
+        writeln!(
+            self.writer,
+            "2,{sample_idx},{ms},{},1,{source},{},{phase},{},{},{},{},{},{},{present_us}",
+            p.pressure, p.id, p.x, p.y, p.tilt_x, p.tilt_y, p.t0_us, dab.painted_us
+        )
+        .and_then(|_| self.writer.flush())
+        .map_err(|e| format!("failed to write paint trace: {e}"))
     }
 
     pub fn log_sample(
@@ -826,9 +904,16 @@ impl LatencyCsvLogger {
             if pen_active || pen_pressure != 1.0 {
                 return Err("use log_painted for pen samples".into());
             }
-            writeln!(self.writer, "2,{sample_idx},{latency_ms},1,0,frame_qpc,,,,,,,,,")
+            writeln!(
+                self.writer,
+                "2,{sample_idx},{latency_ms},1,0,frame_qpc,,,,,,,,,"
+            )
         } else {
-            writeln!(self.writer, "1,{sample_idx},{latency_ms:.3},{pen_pressure:.3},{}", u8::from(pen_active))
+            writeln!(
+                self.writer,
+                "1,{sample_idx},{latency_ms:.3},{pen_pressure:.3},{}",
+                u8::from(pen_active)
+            )
         }
         .map_err(|e| format!("failed to write latency CSV sample: {e}"))?;
         self.writer
@@ -1015,8 +1100,7 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
     let json_path = pkg_dir.join("export_manifest.json");
     let json_txt = std::fs::read_to_string(&json_path)
         .map_err(|e| format!("missing {}: {e}", json_path.display()))?;
-    let json = parse_json(&json_txt)
-        .map_err(|e| format!("invalid export_manifest.json: {e}"))?;
+    let json = parse_json(&json_txt).map_err(|e| format!("invalid export_manifest.json: {e}"))?;
     let schema = json
         .get("schema_version")
         .and_then(JsonValue::as_u64)
@@ -1082,7 +1166,8 @@ pub fn verify_portable_game_package(pkg_dir: &Path) -> Result<usize, String> {
         let expected_size = entry
             .get("size_bytes")
             .and_then(JsonValue::as_u64)
-            .ok_or("export_manifest.json asset missing size_bytes")? as usize;
+            .ok_or("export_manifest.json asset missing size_bytes")?
+            as usize;
         let rel_pb = validate_pkg_rel_path(rel)?;
         let bytes = std::fs::read(pkg_dir.join(rel_pb))
             .map_err(|e| format!("missing manifest asset '{rel}': {e}"))?;
@@ -1109,8 +1194,10 @@ use window_input::pen::{PenPhase, PenSample, PenTimeSource};
 pub const PAINT_TRACE_HEADER: &str = "version,sample_idx,latency_ms,pen_pressure,pen_active,source,pointer_id,phase,x,y,tilt_x,tilt_y,t0_us,painted_us,present_us";
 
 fn validate_dab(dab: PaintedSample, present_us: u64) -> Result<f32, String> {
-    if !dab.sample.valid() || !matches!(dab.sample.phase, PenPhase::Down | PenPhase::Move)
-        || dab.sample.t0_us > dab.painted_us || dab.painted_us > present_us
+    if !dab.sample.valid()
+        || !matches!(dab.sample.phase, PenPhase::Down | PenPhase::Move)
+        || dab.sample.t0_us > dab.painted_us
+        || dab.painted_us > present_us
     {
         return Err("invalid paint sample or timestamp order".into());
     }
@@ -1130,8 +1217,11 @@ pub fn decode_paint_row(row: &str) -> Result<Option<(PaintedSample, u64)>, Strin
     if !ms.is_finite() || ms < 0.0 {
         return Err(invalid());
     }
-    if cols[5] == "frame_qpc" && cols[4] == "0" && pressure == 1.0
-        && cols[6..].iter().all(|value| value.is_empty()) {
+    if cols[5] == "frame_qpc"
+        && cols[4] == "0"
+        && pressure == 1.0
+        && cols[6..].iter().all(|value| value.is_empty())
+    {
         return Ok(None);
     }
     if cols[4] != "1" {
@@ -1142,6 +1232,8 @@ pub fn decode_paint_row(row: &str) -> Result<Option<(PaintedSample, u64)>, Strin
             "synthetic" => PenTimeSource::Synthetic,
             "pointer_qpc" => PenTimeSource::PointerQpc,
             "dispatch_qpc" => PenTimeSource::DispatchQpc,
+            "linux_monotonic" => PenTimeSource::LinuxMonotonic,
+            "dispatch_monotonic" => PenTimeSource::DispatchMonotonic,
             _ => return Err(invalid()),
         },
         id: cols[6].parse().map_err(|_| invalid())?,
@@ -1155,9 +1247,13 @@ pub fn decode_paint_row(row: &str) -> Result<Option<(PaintedSample, u64)>, Strin
         pressure,
         tilt_x: cols[10].parse().map_err(|_| invalid())?,
         tilt_y: cols[11].parse().map_err(|_| invalid())?,
+        rotation: 0,
         t0_us: cols[12].parse().map_err(|_| invalid())?,
     };
-    let dab = PaintedSample { sample, painted_us: cols[13].parse().map_err(|_| invalid())? };
+    let dab = PaintedSample {
+        sample,
+        painted_us: cols[13].parse().map_err(|_| invalid())?,
+    };
     let present_us = cols[14].parse().map_err(|_| invalid())?;
     if ms != validate_dab(dab, present_us)? {
         return Err("latency disagrees with the paint timestamps".into());
@@ -1274,7 +1370,11 @@ pub fn analyze_latency_csv_text(text: &str) -> Result<LatencyCsvReport, String> 
     Ok(LatencyCsvReport {
         sample_count: n,
         pen_active_count,
-        sources: if trace { sources.into_iter().collect() } else { vec!["legacy_unspecified".into()] },
+        sources: if trace {
+            sources.into_iter().collect()
+        } else {
+            vec!["legacy_unspecified".into()]
+        },
         min_pressure,
         max_pressure,
         p50_ms,

@@ -1,10 +1,13 @@
 //! Multi-window Win32 host (`WindowHost`), isolated per-window `InputEvent` queues.
 
+#[cfg(not(target_os = "linux"))]
+use crate::events::InputEvent;
+use crate::events::WindowId;
 #[cfg(windows)]
 use crate::events::{EventKind, MouseButton};
-use crate::events::{InputEvent, WindowId};
 #[cfg(windows)]
 use crate::latency::Clock;
+#[cfg(not(target_os = "linux"))]
 use crate::latency::QpcClock;
 use core::fmt;
 #[cfg(windows)]
@@ -136,7 +139,13 @@ mod imp {
         fn DestroyWindow(hWnd: Hwnd) -> i32;
         fn IsWindow(hWnd: Hwnd) -> i32;
         fn DefWindowProcW(hWnd: Hwnd, msg: u32, wParam: Wparam, lParam: Lparam) -> Lresult;
-        fn PeekMessageW(lpMsg: *mut Msg, hWnd: Hwnd, wMsgFilterMin: u32, wMsgFilterMax: u32, wRemoveMsg: u32) -> i32;
+        fn PeekMessageW(
+            lpMsg: *mut Msg,
+            hWnd: Hwnd,
+            wMsgFilterMin: u32,
+            wMsgFilterMax: u32,
+            wRemoveMsg: u32,
+        ) -> i32;
         fn TranslateMessage(lpMsg: *const Msg) -> i32;
         fn DispatchMessageW(lpMsg: *const Msg) -> Lresult;
         fn PostMessageW(hWnd: Hwnd, msg: u32, wParam: Wparam, lParam: Lparam) -> i32;
@@ -161,7 +170,10 @@ mod imp {
 
     fn to_wide(s: &str) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
-        std::ffi::OsStr::new(s).encode_wide().chain(core::iter::once(0)).collect()
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(core::iter::once(0))
+            .collect()
     }
 
     #[inline]
@@ -336,7 +348,9 @@ mod imp {
                         let err = unsafe { GetLastError() };
                         // ERROR_CLASS_ALREADY_EXISTS = 1410
                         if err != 1410 {
-                            return Err(WindowError::OsError(format!("RegisterClassExW failed ({err})")));
+                            return Err(WindowError::OsError(format!(
+                                "RegisterClassExW failed ({err})"
+                            )));
                         }
                     }
                     atom.set(1);
@@ -360,7 +374,12 @@ mod imp {
             &self.shared.clock
         }
 
-        pub fn create_window(&mut self, title: &str, width: i32, height: i32) -> Result<WindowId, WindowError> {
+        pub fn create_window(
+            &mut self,
+            title: &str,
+            width: i32,
+            height: i32,
+        ) -> Result<WindowId, WindowError> {
             let title_w = to_wide(title);
             // SAFETY: `self.class_name` and `title_w` are NUL-terminated UTF-16 strings and `self.hinstance` is valid.
             let hwnd = unsafe {
@@ -382,7 +401,9 @@ mod imp {
             if hwnd == 0 {
                 // SAFETY: `GetLastError` reads the calling thread's Win32 last-error code.
                 let err = unsafe { GetLastError() };
-                return Err(WindowError::OsError(format!("CreateWindowExW failed ({err})")));
+                return Err(WindowError::OsError(format!(
+                    "CreateWindowExW failed ({err})"
+                )));
             }
             let id = WindowId(self.next_id);
             self.next_id += 1;
@@ -408,14 +429,23 @@ mod imp {
         }
 
         pub fn native_handle(&self, id: WindowId) -> Result<isize, WindowError> {
-            self.id_to_hwnd.get(&id).copied().ok_or(WindowError::UnknownWindow(id))
+            self.id_to_hwnd
+                .get(&id)
+                .copied()
+                .ok_or(WindowError::UnknownWindow(id))
         }
 
         pub fn is_alive(&self, id: WindowId) -> Result<bool, WindowError> {
             let hwnd = self.native_handle(id)?;
             // SAFETY: `IsWindow` safely validates any HWND value.
             let os_alive = unsafe { IsWindow(hwnd) != 0 };
-            let flag = self.shared.queues.borrow().get(&hwnd).map(|x| x.alive).unwrap_or(false);
+            let flag = self
+                .shared
+                .queues
+                .borrow()
+                .get(&hwnd)
+                .map(|x| x.alive)
+                .unwrap_or(false);
             Ok(os_alive && flag)
         }
 
@@ -436,7 +466,9 @@ mod imp {
             // SAFETY: `hwnd` is an owned window handle and `PostMessageW` posts a packed coordinate message.
             let ok = unsafe { PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp) };
             if ok == 0 {
-                return Err(WindowError::OsError("PostMessageW mouse move failed".into()));
+                return Err(WindowError::OsError(
+                    "PostMessageW mouse move failed".into(),
+                ));
             }
             Ok(())
         }
@@ -448,9 +480,21 @@ mod imp {
             // SAFETY: `hwnd` is an owned window handle and `PostMessageW` posts scalar timestamp and coordinate values.
             let ok = unsafe { PostMessageW(hwnd, WM_APP_LATENCY_PROBE, t0_us as usize, lp) };
             if ok == 0 {
-                return Err(WindowError::OsError("PostMessageW latency probe failed".into()));
+                return Err(WindowError::OsError(
+                    "PostMessageW latency probe failed".into(),
+                ));
             }
             Ok(t0_us)
+        }
+
+        pub fn post_close(&self, id: WindowId) -> Result<(), WindowError> {
+            let hwnd = self.native_handle(id)?;
+            // SAFETY: `hwnd` is an owned window handle and `PostMessageW` posts `WM_CLOSE` with no pointer payload.
+            let ok = unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            if ok == 0 {
+                return Err(WindowError::OsError("PostMessageW close failed".into()));
+            }
+            Ok(())
         }
 
         pub fn pump_messages(&self) {
@@ -487,7 +531,12 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    pub use crate::host::WindowHost;
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::*;
 
@@ -500,7 +549,12 @@ mod imp {
         pub fn clock(&self) -> &QpcClock {
             unreachable!()
         }
-        pub fn create_window(&mut self, _title: &str, _w: i32, _h: i32) -> Result<WindowId, WindowError> {
+        pub fn create_window(
+            &mut self,
+            _title: &str,
+            _w: i32,
+            _h: i32,
+        ) -> Result<WindowId, WindowError> {
             Err(WindowError::Unsupported)
         }
         pub fn native_handle(&self, id: WindowId) -> Result<isize, WindowError> {
@@ -515,7 +569,15 @@ mod imp {
         pub fn post_mouse_move(&self, _id: WindowId, _x: i32, _y: i32) -> Result<(), WindowError> {
             Err(WindowError::Unsupported)
         }
-        pub fn post_latency_probe(&self, _id: WindowId, _x: i32, _y: i32) -> Result<u64, WindowError> {
+        pub fn post_latency_probe(
+            &self,
+            _id: WindowId,
+            _x: i32,
+            _y: i32,
+        ) -> Result<u64, WindowError> {
+            Err(WindowError::Unsupported)
+        }
+        pub fn post_close(&self, _id: WindowId) -> Result<(), WindowError> {
             Err(WindowError::Unsupported)
         }
         pub fn pump_messages(&self) {}

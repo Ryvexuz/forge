@@ -1,6 +1,10 @@
 //! SDL owns the device thread and any sample rate conversion. The producer
 //! publishes whole interleaved frames, and the callback never waits for data.
-use super::{Backend, Request, select};
+mod capture;
+
+pub use capture::Capture;
+
+use super::{AudioDeviceBackend, Backend, DeviceDirection, DeviceInfo, Inventory, Request, select};
 use crate::config::{AudioDeviceConfig, parse_config_str};
 use crate::evidence::PlaybackEvidence;
 use crate::ring::{SpscConsumer, SpscProducer, SpscRing, StreamLifecycle};
@@ -13,6 +17,7 @@ use window_input::{SDL_INIT_LOCK, load_sdl3};
 
 const INIT_AUDIO: u32 = 0x10;
 const DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
+const DEFAULT_RECORDING: u32 = 0xffff_fffe;
 const AUDIO_F32: u32 = if cfg!(target_endian = "little") {
     0x8120
 } else {
@@ -30,6 +35,8 @@ struct Spec {
 type Stream = *mut c_void;
 type Feed = unsafe extern "C" fn(*mut c_void, Stream, c_int, c_int);
 type Put = unsafe extern "C" fn(Stream, *const c_void, c_int) -> bool;
+type Get = unsafe extern "C" fn(Stream, *mut c_void, c_int) -> c_int;
+type DeviceList = unsafe extern "C" fn(*mut c_int) -> *mut u32;
 
 struct SdlAudioApi {
     _lib: DynLib,
@@ -46,6 +53,14 @@ struct SdlAudioApi {
     flush: unsafe extern "C" fn(Stream) -> bool,
     queued: unsafe extern "C" fn(Stream) -> c_int,
     destroy: unsafe extern "C" fn(Stream),
+    get: Get,
+    pause: unsafe extern "C" fn(Stream) -> bool,
+    free: unsafe extern "C" fn(*mut c_void),
+    playback_devices: DeviceList,
+    recording_devices: DeviceList,
+    physical: unsafe extern "C" fn(u32) -> bool,
+    driver_count: unsafe extern "C" fn() -> c_int,
+    driver_at: unsafe extern "C" fn(c_int) -> *const c_char,
 }
 
 // Hold the confined SDL3 library handle process-wide (like window-input's
@@ -77,6 +92,14 @@ impl SdlAudioApi {
         let flush = symbol!(c"SDL_FlushAudioStream");
         let queued = symbol!(c"SDL_GetAudioStreamQueued");
         let destroy = symbol!(c"SDL_DestroyAudioStream");
+        let get = symbol!(c"SDL_GetAudioStreamData");
+        let pause = symbol!(c"SDL_PauseAudioStreamDevice");
+        let free = symbol!(c"SDL_free");
+        let playback_devices = symbol!(c"SDL_GetAudioPlaybackDevices");
+        let recording_devices = symbol!(c"SDL_GetAudioRecordingDevices");
+        let physical = symbol!(c"SDL_IsAudioDevicePhysical");
+        let driver_count = symbol!(c"SDL_GetNumAudioDrivers");
+        let driver_at = symbol!(c"SDL_GetAudioDriver");
         Ok(Self {
             _lib: lib,
             init,
@@ -92,6 +115,14 @@ impl SdlAudioApi {
             flush,
             queued,
             destroy,
+            get,
+            pause,
+            free,
+            playback_devices,
+            recording_devices,
+            physical,
+            driver_count,
+            driver_at,
         })
     }
 }
@@ -288,6 +319,69 @@ impl Playback {
 
     /// Nonblocking, all-or-nothing submission of interleaved f32 frames.
     pub fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        self.queue(samples)?;
+        if !samples.is_empty() {
+            self.start()?;
+        }
+        Ok(())
+    }
+
+    /// Like [`Playback::write`] but leaves a paused stream paused, so a caller
+    /// can prime the ring before the first device callback. Call
+    /// [`Playback::start`] afterwards.
+    pub fn write_paused(&mut self, samples: &[f32]) -> Result<(), String> {
+        self.queue(samples)
+    }
+
+    /// Resumes the device once queued audio exists. Later calls do nothing.
+    pub fn start(&mut self) -> Result<(), String> {
+        if self.started.is_some() {
+            return Ok(());
+        }
+        if self.submitted == 0 {
+            return Err("no audio submitted".into());
+        }
+        self.started = Some(Instant::now());
+        // SAFETY: The initialized stream is paused and has queued input.
+        if !unsafe { (self.audio.api.resume)(self.stream) } {
+            self.counters.lifecycle.signal_device_loss();
+            return Err(self.audio.failure("SDL_ResumeAudioStreamDevice"));
+        }
+        Ok(())
+    }
+
+    /// Callback reads that found fewer queued frames than the device asked
+    /// for, counted so far. Each is an audible gap (a playback xrun).
+    #[must_use]
+    pub fn underflows(&self) -> u64 {
+        self.counters.underflows.load(Ordering::Relaxed)
+    }
+
+    /// Frames copied to SDL by the device callback so far.
+    #[must_use]
+    pub fn frames_written(&self) -> u64 {
+        self.counters.written.load(Ordering::Acquire)
+    }
+
+    /// Frames accepted by `write`/`write_paused` so far.
+    #[must_use]
+    pub fn frames_submitted(&self) -> u64 {
+        self.submitted
+    }
+
+    /// True after SDL rejected a callback submission or a resume.
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        self.counters.lifecycle.is_device_lost()
+    }
+
+    /// The validated route and stream profile.
+    #[must_use]
+    pub fn backend(&self) -> &Backend {
+        &self.backend
+    }
+
+    fn queue(&mut self, samples: &[f32]) -> Result<(), String> {
         let channels = usize::from(self.backend.channels);
         if !samples.len().is_multiple_of(channels) || samples.iter().any(|s| !s.is_finite()) {
             return Err("expected complete finite audio frames".into());
@@ -302,14 +396,6 @@ impl Playback {
             return Err("audio ring full".into());
         }
         self.submitted += (samples.len() / channels) as u64;
-        if self.started.is_none() {
-            self.started = Some(Instant::now());
-            // SAFETY: The initialized stream is paused and has queued input.
-            if !unsafe { (self.audio.api.resume)(self.stream) } {
-                self.counters.lifecycle.signal_device_loss();
-                return Err(self.audio.failure("SDL_ResumeAudioStreamDevice"));
-            }
-        }
         Ok(())
     }
 
@@ -419,5 +505,138 @@ impl Drop for Playback {
             (self.audio.api.destroy)(self.stream);
             drop(Box::from_raw(self.callback));
         }
+    }
+}
+
+/// Copies an SDL-owned C string; `None` for null.
+///
+/// # Safety
+/// `text` must be null or a valid NUL-terminated string that outlives this call.
+unsafe fn owned(text: *const c_char) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: Non-null, and the caller guarantees a live NUL-terminated string.
+    let text = unsafe { CStr::from_ptr(text) };
+    Some(text.to_string_lossy().into_owned())
+}
+
+fn describe(
+    api: &SdlAudioApi,
+    id: u32,
+    direction: DeviceDirection,
+    fallback: &str,
+) -> Result<DeviceInfo, String> {
+    let mut spec = Spec::default();
+    let mut frames = 0;
+    // SAFETY: Audio is initialized; the out pointers have SDL_AudioSpec and int layout.
+    if !unsafe { (api.format)(id, &mut spec, &mut frames) } {
+        return Err(last_error(api.error, "SDL_GetAudioDeviceFormat"));
+    }
+    // SAFETY: SDL returns null or a string valid until the device list changes.
+    let name = unsafe { owned((api.name)(id)) }.unwrap_or_else(|| fallback.to_string());
+    let default = id == DEFAULT_PLAYBACK || id == DEFAULT_RECORDING;
+    Ok(DeviceInfo {
+        id,
+        name,
+        direction,
+        // SAFETY: Any ID is accepted; logical and unknown IDs return false.
+        physical: !default && unsafe { (api.physical)(id) },
+        sample_rate: spec.freq.max(0) as u32,
+        channels: u16::try_from(spec.channels.max(0)).unwrap_or(u16::MAX),
+        buffer_frames: frames.max(0) as u32,
+    })
+}
+
+fn list(
+    api: &SdlAudioApi,
+    devices: DeviceList,
+    direction: DeviceDirection,
+    call: &str,
+) -> Result<Vec<DeviceInfo>, String> {
+    let mut count = 0;
+    // SAFETY: Audio is initialized; SDL allocates a zero-terminated ID array.
+    let ids = unsafe { devices(&mut count) };
+    if ids.is_null() {
+        return Err(last_error(api.error, call));
+    }
+    // SAFETY: SDL reports `count` valid entries; freed exactly once below.
+    let copied = unsafe { std::slice::from_raw_parts(ids, count.max(0) as usize) }.to_vec();
+    // SAFETY: The array came from SDL's allocator.
+    unsafe { (api.free)(ids.cast()) };
+    copied
+        .into_iter()
+        .map(|id| describe(api, id, direction, "unnamed"))
+        .collect()
+}
+
+/// SDL3 behind [`AudioDeviceBackend`]. Driver choice follows SDL
+/// (`SDL_AUDIO_DRIVER`), and the library is the confined Broadsword SDK.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sdl3Backend;
+
+impl AudioDeviceBackend for Sdl3Backend {
+    type Playback = Playback;
+    type Capture = Capture;
+
+    fn name(&self) -> &'static str {
+        "sdl3"
+    }
+
+    fn enumerate(&self) -> Result<Inventory, String> {
+        let audio = Audio::init()?;
+        let api = audio.api;
+        // SAFETY: Pure queries on the initialized subsystem; strings copied at once.
+        let compiled = unsafe {
+            (0..(api.driver_count)())
+                .filter_map(|i| owned((api.driver_at)(i)))
+                .collect()
+        };
+        // SAFETY: Initialized above.
+        let driver = unsafe { owned((api.driver)()) }
+            .ok_or_else(|| last_error(api.error, "SDL_GetCurrentAudioDriver"))?;
+        let mut devices = list(
+            api,
+            api.playback_devices,
+            DeviceDirection::Playback,
+            "SDL_GetAudioPlaybackDevices",
+        )?;
+        devices.extend(list(
+            api,
+            api.recording_devices,
+            DeviceDirection::Recording,
+            "SDL_GetAudioRecordingDevices",
+        )?);
+        // A driver may lack a default in one direction. Record only those present.
+        let defaults = [
+            (
+                DEFAULT_PLAYBACK,
+                DeviceDirection::Playback,
+                "default playback",
+            ),
+            (
+                DEFAULT_RECORDING,
+                DeviceDirection::Recording,
+                "default recording",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(id, dir, name)| describe(api, id, dir, name).ok())
+        .collect();
+        Ok(Inventory {
+            backend: "sdl3",
+            driver,
+            compiled_drivers: compiled,
+            devices,
+            defaults,
+        })
+    }
+
+    fn open_playback(&self, cfg: &AudioDeviceConfig) -> Result<Playback, String> {
+        Playback::open(cfg)
+    }
+
+    fn open_capture(&self, cfg: &AudioDeviceConfig) -> Result<Capture, String> {
+        Capture::open(cfg)
     }
 }
