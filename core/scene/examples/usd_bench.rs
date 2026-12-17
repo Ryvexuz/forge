@@ -71,6 +71,7 @@ mod app {
             if let Some(rest) = line.strip_prefix("VmHWM:") {
                 let mut parts = rest.split_whitespace();
                 let kb: u64 = parts.next()?.parse().ok()?;
+                // Linux `/proc/<pid>/status` reports `VmHWM` in kB; treat a unitless value as kB.
                 if let Some(unit) = parts.next()
                     && !unit.eq_ignore_ascii_case("kB")
                 {

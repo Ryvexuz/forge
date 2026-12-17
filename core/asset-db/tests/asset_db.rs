@@ -301,8 +301,24 @@ fn sharing_violation_at_manifest_commit_keeps_old_revision() {
 }
 
 #[cfg(unix)]
+fn sorted_dir_entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
 #[test]
-fn read_only_store_dir_at_manifest_commit_keeps_old_revision() {
+fn read_only_store_permissions_fail_before_commit_and_keep_old_revision() {
     use std::os::unix::fs::PermissionsExt;
 
     struct UnixModeGuard {
@@ -328,60 +344,70 @@ fn read_only_store_dir_at_manifest_commit_keeps_old_revision() {
         }
     }
 
-    let assert_no_stray_temps = |root: &Path| {
-        for d in [root.to_path_buf(), root.join("blobs")] {
-            for entry in fs::read_dir(&d).expect("read dir") {
-                let name = entry
-                    .expect("dir entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned();
-                assert!(
-                    !name.starts_with(".tmp."),
-                    "stray temp file {name} in {}",
-                    d.display()
-                );
-            }
+    // Running as root (or with CAP_DAC_OVERRIDE) bypasses Unix mode bits.
+    {
+        let probe_dir = TempDir::new("unix_ro_probe");
+        let probe_file = probe_dir.path().join("probe");
+        fs::write(&probe_file, b"probe").expect("write perm probe");
+        let _guard = UnixModeGuard::set(&probe_file, 0o000);
+        if fs::read(&probe_file).is_ok() {
+            eprintln!(
+                "skipping read_only_store_permissions_fail_before_commit_and_keep_old_revision: process bypasses Unix permission bits (e.g. root)"
+            );
+            return;
         }
-    };
+    }
 
     let dir = TempDir::new("unix_ro");
     let mut db = AssetDb::new();
     let id = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
     let old = db.save_revision(dir.path(), id).unwrap();
     let manifest_path = dir.path().join("manifest.txt");
+    let lock_path = dir.path().join("store.lock");
     let committed_manifest = fs::read(&manifest_path).unwrap();
     let blobs_dir = dir.path().join("blobs");
+    let v1_sha = sha256_hex(&[1]);
+    let v2_sha = sha256_hex(&[2]);
+    let v2_blob_path = blobs_dir.join(&v2_sha);
 
     db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
 
-    // 1. Read-only blobs/ directory blocks blob staging while keeping the committed revision intact.
+    // 1. Read-only blobs/ fails at pre-commit blob staging (`blobs/<v2_sha>`) while keeping v1 intact.
     {
         let _blobs_ro = UnixModeGuard::set(&blobs_dir, 0o555);
         let err = db.save_revision(dir.path(), id).unwrap_err();
         assert!(
-            matches!(err, AssetDbError::Io { ref path, .. } if path.starts_with(&blobs_dir)),
-            "expected Io error under blobs/, got {err:?}"
+            matches!(err, AssetDbError::Io { ref path, .. } if path == &v2_blob_path),
+            "expected Io error at {}, got {err:?}",
+            v2_blob_path.display()
         );
         assert_eq!(fs::read(&manifest_path).unwrap(), committed_manifest);
-        assert!(!dir.path().join("store.lock").exists());
-        assert_no_stray_temps(dir.path());
+        assert_eq!(
+            sorted_dir_entries(dir.path()),
+            vec!["blobs", "manifest.txt", "store.lock.guard"]
+        );
+        assert_eq!(sorted_dir_entries(&blobs_dir), vec![v1_sha.clone()]);
         let active = AssetDb::load_revision(dir.path(), &old).unwrap();
         assert_eq!(active.get(id).unwrap().version, 1);
         assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
     }
 
-    // 2. Read-only store root directory blocks commit while readers still load the old revision.
+    // 2. Read-only store root fails pre-commit at `store.lock` acquisition before blob staging,
+    //    while readers still load the committed v1 revision.
     {
         let _dir_ro = UnixModeGuard::set(dir.path(), 0o555);
         let err = db.save_revision(dir.path(), id).unwrap_err();
         assert!(
-            matches!(err, AssetDbError::Io { ref path, .. } if path.starts_with(dir.path())),
-            "expected Io error under store dir, got {err:?}"
+            matches!(err, AssetDbError::Io { ref path, .. } if path == &lock_path),
+            "expected Io error at {}, got {err:?}",
+            lock_path.display()
         );
         assert_eq!(fs::read(&manifest_path).unwrap(), committed_manifest);
-        assert!(!dir.path().join("store.lock").exists());
-        assert_no_stray_temps(dir.path());
+        assert_eq!(
+            sorted_dir_entries(dir.path()),
+            vec!["blobs", "manifest.txt", "store.lock.guard"]
+        );
+        assert_eq!(sorted_dir_entries(&blobs_dir), vec![v1_sha.clone()]);
         let active = AssetDb::load_revision(dir.path(), &old).unwrap();
         assert_eq!(active.get(id).unwrap().version, 1);
         assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
@@ -389,7 +415,89 @@ fn read_only_store_dir_at_manifest_commit_keeps_old_revision() {
 
     // 3. After permissions are restored, committing version 2 succeeds cleanly.
     let new = db.save_revision(dir.path(), id).unwrap();
-    assert_no_stray_temps(dir.path());
+    assert_eq!(
+        sorted_dir_entries(dir.path()),
+        vec!["blobs", "manifest.txt", "store.lock.guard"]
+    );
+    let mut expected_blobs = vec![v1_sha, v2_sha];
+    expected_blobs.sort();
+    assert_eq!(sorted_dir_entries(&blobs_dir), expected_blobs);
+    let loaded = AssetDb::load_revision(dir.path(), &new).unwrap();
+    assert_eq!(loaded.get(id).unwrap().version, 2);
+    assert_eq!(loaded.get(id).unwrap().payload.as_slice(), [2]);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rename_blocked_by_directory_stages_blobs_and_cleans_manifest_temp() {
+    // Probe the exact OS error string for renaming a file over an existing directory (`EISDIR`)
+    // so the assertion proves `fs::rename` itself failed at the manifest commit step.
+    let expected_eisdir_msg = {
+        let probe = TempDir::new("unix_eisdir_probe");
+        let src = probe.path().join("src_file");
+        let dst = probe.path().join("dst_dir");
+        fs::write(&src, b"probe").unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::rename(&src, &dst)
+            .expect_err("renaming file over directory must fail on Unix")
+            .to_string()
+    };
+
+    let dir = TempDir::new("unix_manifest_eisdir");
+    let backup_dir = TempDir::new("unix_manifest_backup");
+    let mut db = AssetDb::new();
+    let id = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
+    let old = db.save_revision(dir.path(), id).unwrap();
+
+    let manifest_path = dir.path().join("manifest.txt");
+    let backup_manifest = backup_dir.path().join("manifest.txt");
+    let blobs_dir = dir.path().join("blobs");
+    let v1_sha = sha256_hex(&[1]);
+    let v2_sha = sha256_hex(&[2]);
+
+    db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
+
+    // Replace manifest.txt with a directory so `store.lock` acquisition, v2 blob staging,
+    // and `.tmp.manifest.txt.*` creation/write/sync all succeed, and `fs::rename` fails
+    // with `EISDIR` at the manifest commit point (`store.rs` `atomic_write_file`).
+    fs::rename(&manifest_path, &backup_manifest).unwrap();
+    fs::create_dir(&manifest_path).unwrap();
+
+    let err = db.save_revision(dir.path(), id).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AssetDbError::Io { ref path, ref message }
+                if path == &manifest_path && message == &expected_eisdir_msg
+        ),
+        "expected EISDIR Io error at {}, got {err:?}",
+        manifest_path.display()
+    );
+
+    // Blob staging completed before manifest commit, and atomic_write_file cleaned up
+    // the created `.tmp.manifest.txt.*` file while AdvisoryFileLock released `store.lock`.
+    assert_eq!(fs::read(blobs_dir.join(&v2_sha)).unwrap(), [2]);
+    assert_eq!(
+        sorted_dir_entries(dir.path()),
+        vec!["blobs", "manifest.txt", "store.lock.guard"]
+    );
+    let mut expected_blobs = vec![v1_sha, v2_sha];
+    expected_blobs.sort();
+    assert_eq!(sorted_dir_entries(&blobs_dir), expected_blobs);
+
+    // Removing the directory blocker restores v1 readability and lets v2 commit cleanly.
+    fs::remove_dir(&manifest_path).unwrap();
+    fs::rename(&backup_manifest, &manifest_path).unwrap();
+    let active = AssetDb::load_revision(dir.path(), &old).unwrap();
+    assert_eq!(active.get(id).unwrap().version, 1);
+    assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
+
+    let new = db.save_revision(dir.path(), id).unwrap();
+    assert_eq!(
+        sorted_dir_entries(dir.path()),
+        vec!["blobs", "manifest.txt", "store.lock.guard"]
+    );
+    assert_eq!(sorted_dir_entries(&blobs_dir), expected_blobs);
     let loaded = AssetDb::load_revision(dir.path(), &new).unwrap();
     assert_eq!(loaded.get(id).unwrap().version, 2);
     assert_eq!(loaded.get(id).unwrap().payload.as_slice(), [2]);

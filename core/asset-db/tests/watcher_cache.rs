@@ -706,6 +706,20 @@ fn unreadable_second_file_cannot_publish_a_partial_watcher_batch_unix() {
         }
     }
 
+    // Running as root (or with CAP_DAC_OVERRIDE) bypasses Unix mode bits.
+    {
+        let probe_dir = TempDir::new("atomic_watch_unix_probe");
+        let probe_file = probe_dir.path().join("probe");
+        fs::write(&probe_file, b"probe").expect("write perm probe");
+        let _guard = UnixModeGuard::set(&probe_file, 0o000);
+        if fs::read(&probe_file).is_ok() {
+            eprintln!(
+                "skipping unreadable_second_file_cannot_publish_a_partial_watcher_batch_unix: process bypasses Unix permission bits (e.g. root)"
+            );
+            return;
+        }
+    }
+
     let dir = TempDir::new("atomic_watch_unix");
     let mut db = AssetDb::new();
     let mut watcher = AssetWatcher::new(dir.path());
@@ -841,12 +855,13 @@ fn interrupted_stream_never_replaces_the_last_verified_blob() {
 
 #[test]
 fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries() {
-    use std::sync::Barrier;
     use std::sync::atomic::AtomicBool;
+    use std::sync::{Barrier, Condvar, Mutex, mpsc};
 
     const WRITERS: usize = 6;
     const READERS: usize = 3;
     const PAYLOAD_LEN: usize = 16 * 1024;
+    const RACE_TIMEOUT: Duration = Duration::from_secs(10);
 
     struct DoneOnDrop(Arc<AtomicBool>);
     impl Drop for DoneOnDrop {
@@ -855,17 +870,42 @@ fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries(
         }
     }
 
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl ReleaseOnDrop {
+        fn release_now(&self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release_now();
+        }
+    }
+
     let assert_clean_cache_dir = |root: &Path| {
         assert!(!root.join("journal.wal").exists(), "stray journal.wal");
         for entry in fs::read_dir(root).expect("read cache root") {
-            let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
             assert!(!name.starts_with(".tmp."), "stray root temp {name}");
-            assert!(!name.starts_with(".pending."), "stray pending ticket {name}");
+            assert!(
+                !name.starts_with(".pending."),
+                "stray pending ticket {name}"
+            );
         }
         let blobs = root.join("blobs");
         if blobs.is_dir() {
             for entry in fs::read_dir(&blobs).expect("read blobs dir") {
-                let name = entry.expect("entry").file_name().to_string_lossy().into_owned();
+                let name = entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned();
                 assert!(!name.starts_with(".tmp."), "stray blob temp {name}");
             }
         }
@@ -938,7 +978,8 @@ fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                thread::yield_now();
+                // Brief sleep avoids starving writers that poll the cache lock every 10 ms.
+                thread::sleep(Duration::from_millis(1));
             }
             observations
         }));
@@ -976,7 +1017,8 @@ fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries(
     }
     drop(done_guard);
     for h in reader_handles {
-        let _ = h.join().expect("reader thread join");
+        let obs = h.join().expect("reader thread join");
+        assert!(obs > 0, "reader must observe published entry at least once");
     }
 
     let miss_count = writer_results
@@ -1022,16 +1064,17 @@ fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries(
     let healthy_key = DerivedKey::from_params(&healthy_src, "mipmap_chain", b"levels=4").unwrap();
     let healthy_payload = vec![0x5A; 4096];
 
-    let entered_barrier = Arc::new(Barrier::new(STALE_WORKERS + 1));
-    let proceed_barrier = Arc::new(Barrier::new(STALE_WORKERS + 1));
+    let (entered_tx, entered_rx) = mpsc::channel::<usize>();
+    let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_guard = ReleaseOnDrop(Arc::clone(&release_gate));
 
     let mut stale_handles = Vec::with_capacity(STALE_WORKERS);
     for wid in 0..STALE_WORKERS {
         let root = Arc::clone(&cache_root);
         let key = stale_key.clone();
         let src = stale_src.clone();
-        let entered = Arc::clone(&entered_barrier);
-        let proceed = Arc::clone(&proceed_barrier);
+        let tx = entered_tx.clone();
+        let gate = Arc::clone(&release_gate);
         stale_handles.push(thread::spawn(move || {
             let mut cache = DerivedCache::open(&*root).expect("stale worker open");
             let prov = ProvenanceRecord::new(
@@ -1042,15 +1085,28 @@ fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries(
                 BTreeMap::new(),
             );
             cache.get_or_compute(key, prov, || {
-                entered.wait();
-                proceed.wait();
+                let _ = tx.send(wid);
+                let (lock, cvar) = &*gate;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (released, timeout) = cvar
+                    .wait_timeout_while(guard, RACE_TIMEOUT, |go| !*go)
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(
+                    *released && !timeout.timed_out(),
+                    "stale worker {wid} timed out waiting for release signal"
+                );
                 Ok(vec![0xEE; 8192])
             })
         }));
     }
+    drop(entered_tx);
 
-    // All workers are now inside their compute closures with pending tickets on disk.
-    entered_barrier.wait();
+    // Wait with a bounded timeout so an unexpected worker exit/panic fails instead of hanging.
+    for i in 0..STALE_WORKERS {
+        entered_rx.recv_timeout(RACE_TIMEOUT).unwrap_or_else(|err| {
+            panic!("stale worker {i}/{STALE_WORKERS} did not enter compute closure: {err}")
+        });
+    }
     assert_eq!(reopened.invalidate_source(&stale_src).unwrap(), 0);
     reopened
         .put(
@@ -1065,7 +1121,7 @@ fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries(
             ),
         )
         .expect("unrelated put during invalidation");
-    proceed_barrier.wait();
+    release_guard.release_now();
 
     for h in stale_handles {
         let res = h.join().expect("stale worker join");

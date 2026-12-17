@@ -824,11 +824,15 @@ fn linux_proc_self_status_vm_hwm_and_usd_bench_report_positive_peak_rss() {
         }
     }
 
+    // Note: `examples/usd_bench.rs` directly unit-tests its shipped `parse_proc_status_vm_hwm_mb`
+    // and `peak_rss_mb()` under `app::tests`; this integration test verifies live `/proc/self/status`
+    // `VmHWM:` telemetry and executes the built `examples/usd_bench` binary when present.
     fn parse_vm_hwm_mb(status: &str) -> Option<f64> {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmHWM:") {
                 let mut parts = rest.split_whitespace();
                 let kb: u64 = parts.next()?.parse().ok()?;
+                // Linux `/proc/<pid>/status` reports `VmHWM` in kB; treat a unitless value as kB.
                 if let Some(unit) = parts.next()
                     && !unit.eq_ignore_ascii_case("kB")
                 {
@@ -840,14 +844,6 @@ fn linux_proc_self_status_vm_hwm_and_usd_bench_report_positive_peak_rss() {
         None
     }
 
-    // Unit-check the /proc/self/status VmHWM parser on valid and invalid inputs.
-    assert_eq!(
-        parse_vm_hwm_mb("VmPeak:\t100 kB\nVmHWM:\t65536 kB\n"),
-        Some(64.0)
-    );
-    assert_eq!(parse_vm_hwm_mb("VmRSS:\t4096 kB\n"), None);
-    assert_eq!(parse_vm_hwm_mb("VmHWM:\tbad kB\n"), None);
-
     // Live /proc/self/status VmHWM read must report positive finite MiB on Linux.
     let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
     let live_mb = parse_vm_hwm_mb(&status).expect("parse live VmHWM from /proc/self/status");
@@ -856,15 +852,15 @@ fn linux_proc_self_status_vm_hwm_and_usd_bench_report_positive_peak_rss() {
         "expected positive finite live VmHWM MiB, got {live_mb}"
     );
 
-    // If `usd_bench` example was built alongside this test binary (supporting both
-    // `target/<profile>/deps/` and Cargo 1.100+ `target/<profile>/build/<pkg>/<hash>/out/`),
-    // run it on a tiny stage and verify its printed `peak_rss_mb=` telemetry is > 0.0.
+    // Locate `target/<profile>/examples/usd_bench` from either `target/<profile>/deps/<bin>`
+    // or `target/<profile>/build/<pkg>/<hash>/out/<bin>`.
     let exe = std::env::current_exe().expect("current_exe");
-    let usd_bench = exe.ancestors().take(7).find_map(|dir| {
-        let candidate = dir.join("examples").join("usd_bench");
-        candidate.is_file().then_some(candidate)
-    });
-    if let Some(bin) = usd_bench {
+    let usd_bench = exe
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "deps" || n == "build"))
+        .and_then(Path::parent)
+        .map(|profile_dir| profile_dir.join("examples").join("usd_bench"));
+    if let Some(bin) = usd_bench.as_deref().filter(|p| p.is_file()) {
         let tmp = CleanupDir(temp_test_dir("usd_bench_rss"));
         let stage = tmp.0.join("tiny.usda");
         fs::write(
@@ -886,7 +882,7 @@ def Xform "Root"
 "#,
         )
         .expect("write tiny.usda");
-        let output = Command::new(&bin)
+        let output = Command::new(bin)
             .args(["--mode", "single", "--path"])
             .arg(&stage)
             .args(["--runs", "1"])
@@ -909,6 +905,14 @@ def Xform "Root"
         assert!(
             bench_rss_mb.is_finite() && bench_rss_mb > 0.0,
             "expected usd_bench peak_rss_mb > 0.0 on Linux, got {bench_rss_mb} (stdout={stdout})"
+        );
+    } else {
+        eprintln!(
+            "note: examples/usd_bench binary not found at {}; build with `cargo build -p scene --example usd_bench` to also run the live subprocess check",
+            usd_bench
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string())
         );
     }
 }
