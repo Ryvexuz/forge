@@ -3,10 +3,14 @@
 //! Resolution order:
 //! 1. Explicit per-library environment variable `FORGE_<LIB>_DIR` (with compat fallback to
 //!    `BROADSWORD_<LIB>_DIR` when non-empty).
-//! 2. `FORGE_NATIVE_ROOT` environment variable, resolving `<FORGE_NATIVE_ROOT>/<pkg>` or
-//!    `<FORGE_NATIVE_ROOT>/shared/native/<pkg>` without `..` traversal.
+//! 2. `FORGE_NATIVE_ROOT` environment variable, resolving `<FORGE_NATIVE_ROOT>/<pkg>`,
+//!    `<FORGE_NATIVE_ROOT>/shared/native/<pkg>`, or target-qualified `<pkg>-linux-x86_64`
+//!    SDK prefixes without `..` traversal or symlink escape.
 //! 3. Walk up from `start_dir` (`CARGO_MANIFEST_DIR`, `current_dir`, or `current_exe().parent()`)
-//!    for `forge.toml` (skipping `[crate]` metadata manifests).
+//!    for `forge.toml` (skipping `[crate]` metadata manifests). Staged `shared/native/<pkg>` is
+//!    preferred first when present on disk; otherwise target-qualified SDK prefixes under
+//!    `BROADSWORD_SDK_PREFIX` (or `$HOME/.local/share/broadsword-sdk` on Linux x86_64 when
+//!    present) are probed strictly confined.
 //! 4. Only when `FORGE_ALLOW_HARNESS_CONFIG=1`, allow fallback walk-up to `broadsword.toml`.
 
 use core::fmt;
@@ -17,6 +21,8 @@ use std::path::{Component, Path, PathBuf};
 pub const CONFIG_FILE: &str = "forge.toml";
 pub const HARNESS_CONFIG_FILE: &str = "broadsword.toml";
 pub const FORGE_NATIVE_ROOT_ENV: &str = "FORGE_NATIVE_ROOT";
+pub const BROADSWORD_SDK_PREFIX_ENV: &str = "BROADSWORD_SDK_PREFIX";
+pub const BRIDGES_SUBDIR: &str = "bridges";
 pub const FORGE_ALLOW_HARNESS_CONFIG_ENV: &str = "FORGE_ALLOW_HARNESS_CONFIG";
 pub const FORGE_SCRATCH_DIR_ENV: &str = "FORGE_SCRATCH_DIR";
 pub const HARNESS_SCRATCH_DIR_ENV: &str = "BROADSWORD_SCRATCH_DIR";
@@ -147,6 +153,40 @@ impl NativeLib {
             Self::OpenUsd => "shared/native/openusd-26.08",
             Self::Oidn => "shared/native/oidn-2.5.1",
             Self::Embree => "shared/native/embree-4.5.0",
+        }
+    }
+
+    /// Target-qualified source-built SDK subdirectory candidates (e.g. `<pkg>-linux-x86_64`)
+    /// matching `native/manifest.toml` `[packages.targets.<target>].install_prefix`
+    /// (empty for `Base` and platform-neutral packages).
+    #[inline]
+    pub const fn target_sdk_subdirs(self) -> &'static [&'static str] {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            match self {
+                Self::Base => &[],
+                Self::Ffmpeg => &["ffmpeg-lgpl-9.1-linux-x86_64"],
+                Self::Ocio => &["opencolorio-2.6.0-linux-x86_64"],
+                Self::Clap => &["clap-1.2.11-linux-x86_64"],
+                Self::LldbDap => &["lldb-dap-23.1.7-linux-x86_64"],
+                Self::Occt => &["occt-8.0.2-linux-x86_64"],
+                Self::ProjGdal => &[
+                    "proj-gdal-9.9.0-3.13.3-linux-x86_64",
+                    "proj-gdal-3.13.3-linux-x86_64",
+                ],
+                Self::UsdFixtures => &[],
+                Self::OpenUsd => &[
+                    "openusd-native-26.08-linux-x86_64",
+                    "openusd-26.08-linux-x86_64",
+                ],
+                Self::Oidn => &["oidn-2.5.1-linux-x86_64"],
+                Self::Embree => &["embree-4.5.0-linux-x86_64"],
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = self;
+            &[]
         }
     }
 }
@@ -309,15 +349,38 @@ impl NativeLocator {
         if let Some(resolved) = resolve_env_override_under_root(&self.root, lib, &mut env_fn)? {
             return Ok(resolved);
         }
-        self.resolve_config_key(lib.config_key())
+        let configured = self.resolve_config_key(lib.config_key())?;
+        if lib == NativeLib::Base || configured.is_dir() {
+            return Ok(configured);
+        }
+        if let Some(raw_cfg) = self.entries.get(lib.config_key())
+            && let Ok(rel_cfg) = validate_relative_path(lib.config_key(), raw_cfg)
+            && let Some(parent_rel) = rel_cfg.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            for sdk_sub in lib.target_sdk_subdirs() {
+                let candidate_rel = parent_rel.join(sdk_sub);
+                if dir_or_symlink_present(&self.root.join(&candidate_rel))
+                    && let Some(candidate_str) = candidate_rel.to_str()
+                {
+                    return resolve_under_root(&self.root, lib.config_key(), candidate_str);
+                }
+            }
+        }
+        if let Some(sdk_dir) = resolve_sdk_prefix_with_env(lib, &mut env_fn)? {
+            return Ok(sdk_dir);
+        }
+        Ok(configured)
     }
 
     /// Resolve an arbitrary flat `key = "value"` relative path from `forge.toml` under `root`.
     pub fn resolve_config_key(&self, key: &str) -> Result<PathBuf, NativeError> {
-        let raw = self.entries.get(key).ok_or_else(|| NativeError::MissingKey {
-            key: key.to_string(),
-            config_path: self.config_path.clone(),
-        })?;
+        let raw = self
+            .entries
+            .get(key)
+            .ok_or_else(|| NativeError::MissingKey {
+                key: key.to_string(),
+                config_path: self.config_path.clone(),
+            })?;
         resolve_under_root(&self.root, key, raw)
     }
 }
@@ -623,7 +686,7 @@ pub fn resolve_under_root(root: &Path, source: &str, raw: &str) -> Result<PathBu
     if let Ok(canon_root) = fs::canonicalize(&norm_root) {
         let mut probe = norm_joined.as_path();
         loop {
-            if probe.exists() {
+            if probe.exists() || probe.symlink_metadata().is_ok() {
                 let canon_probe = fs::canonicalize(probe).map_err(|e| NativeError::Io {
                     path: probe.to_path_buf(),
                     message: e.to_string(),
@@ -644,6 +707,108 @@ pub fn resolve_under_root(root: &Path, source: &str, raw: &str) -> Result<PathBu
     }
 
     Ok(norm_joined)
+}
+
+/// Returns true if `path` exists as a directory or as any symlink (routing symlinks through
+/// `resolve_under_root` so escaping or dangling symlinks fail closed instead of being skipped).
+fn dir_or_symlink_present(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink() || meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn validate_absolute_prefix(source: &str, raw: &str) -> Result<PathBuf, NativeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NativeError::InvalidRelativePath {
+            source: source.to_string(),
+            value: raw.to_string(),
+            reason: "SDK prefix must not be empty",
+        });
+    }
+    if trimmed.contains('\0') {
+        return Err(NativeError::InvalidRelativePath {
+            source: source.to_string(),
+            value: raw.to_string(),
+            reason: "SDK prefix must not contain NUL bytes",
+        });
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(NativeError::InvalidRelativePath {
+            source: source.to_string(),
+            value: raw.to_string(),
+            reason: "BROADSWORD_SDK_PREFIX must be an absolute directory path",
+        });
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(NativeError::InvalidRelativePath {
+            source: source.to_string(),
+            value: raw.to_string(),
+            reason: "`..` parent traversal is not allowed in BROADSWORD_SDK_PREFIX",
+        });
+    }
+    Ok(normalize_lexical(path).unwrap_or_else(|| path.to_path_buf()))
+}
+
+fn probe_sdk_prefix_dir(
+    prefix: &Path,
+    source: &str,
+    lib: NativeLib,
+) -> Result<Option<PathBuf>, NativeError> {
+    if lib == NativeLib::Base || !prefix.is_dir() {
+        return Ok(None);
+    }
+    for sdk_sub in lib.target_sdk_subdirs() {
+        if dir_or_symlink_present(&prefix.join(sdk_sub)) {
+            return resolve_under_root(prefix, source, sdk_sub).map(Some);
+        }
+    }
+    let pkg_sub = lib.pkg_subdir();
+    if !pkg_sub.is_empty() && dir_or_symlink_present(&prefix.join(pkg_sub)) {
+        return resolve_under_root(prefix, source, pkg_sub).map(Some);
+    }
+    Ok(None)
+}
+
+fn resolve_sdk_prefix_with_env<F>(
+    lib: NativeLib,
+    env_fn: &mut F,
+) -> Result<Option<PathBuf>, NativeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if lib == NativeLib::Base {
+        return Ok(None);
+    }
+    if let Some(raw) = env_fn(BROADSWORD_SDK_PREFIX_ENV)
+        && !raw.trim().is_empty()
+    {
+        let prefix = validate_absolute_prefix(BROADSWORD_SDK_PREFIX_ENV, &raw)?;
+        return probe_sdk_prefix_dir(&prefix, BROADSWORD_SDK_PREFIX_ENV, lib);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(home) = env_fn("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            let home_path = Path::new(trimmed);
+            if home_path.is_absolute()
+                && !home_path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                let default_prefix = home_path
+                    .join(".local")
+                    .join("share")
+                    .join("broadsword-sdk");
+                if default_prefix.is_dir() {
+                    return probe_sdk_prefix_dir(&default_prefix, BROADSWORD_SDK_PREFIX_ENV, lib);
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_under_native_root(raw_root: &str, lib: NativeLib) -> Result<PathBuf, NativeError> {
@@ -677,7 +842,7 @@ fn resolve_under_native_root(raw_root: &str, lib: NativeLib) -> Result<PathBuf, 
 
     if lib == NativeLib::Base {
         let nested = norm_root.join("shared").join("native");
-        if nested.is_dir() {
+        if dir_or_symlink_present(&nested) {
             return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, "shared/native");
         }
         return Ok(norm_root);
@@ -685,12 +850,22 @@ fn resolve_under_native_root(raw_root: &str, lib: NativeLib) -> Result<PathBuf, 
 
     let pkg_sub = lib.pkg_subdir();
     let manifest_rel = lib.manifest_rel_dir();
-    if norm_root.join(pkg_sub).is_dir() {
+    if dir_or_symlink_present(&norm_root.join(pkg_sub)) {
         return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, pkg_sub);
     }
-    if norm_root.join("shared").join("native").join(pkg_sub).is_dir()
-        || norm_root.join("shared").join("native").is_dir()
-    {
+    if dir_or_symlink_present(&norm_root.join("shared").join("native").join(pkg_sub)) {
+        return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, manifest_rel);
+    }
+    for sdk_sub in lib.target_sdk_subdirs() {
+        if dir_or_symlink_present(&norm_root.join(sdk_sub)) {
+            return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, sdk_sub);
+        }
+        let nested_rel = format!("shared/native/{sdk_sub}");
+        if dir_or_symlink_present(&norm_root.join("shared").join("native").join(sdk_sub)) {
+            return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, &nested_rel);
+        }
+    }
+    if dir_or_symlink_present(&norm_root.join("shared").join("native")) {
         return resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, manifest_rel);
     }
     resolve_under_root(&norm_root, FORGE_NATIVE_ROOT_ENV, pkg_sub)
@@ -706,18 +881,21 @@ where
 {
     let env_name = lib.env_var();
     if let Some(val) = env_fn(env_name)
-        && !val.is_empty() {
-            return resolve_under_root(root, env_name, &val).map(Some);
-        }
+        && !val.is_empty()
+    {
+        return resolve_under_root(root, env_name, &val).map(Some);
+    }
     let compat_name = lib.compat_env_var();
     if let Some(val) = env_fn(compat_name)
-        && !val.is_empty() {
-            return resolve_under_root(root, compat_name, &val).map(Some);
-        }
+        && !val.is_empty()
+    {
+        return resolve_under_root(root, compat_name, &val).map(Some);
+    }
     if let Some(native_root) = env_fn(FORGE_NATIVE_ROOT_ENV)
-        && !native_root.trim().is_empty() {
-            return resolve_under_native_root(&native_root, lib).map(Some);
-        }
+        && !native_root.trim().is_empty()
+    {
+        return resolve_under_native_root(&native_root, lib).map(Some);
+    }
     Ok(None)
 }
 
@@ -737,11 +915,14 @@ where
 {
     match NativeLocator::discover_with_env(start_dir, &mut env_fn) {
         Ok(loc) => loc.resolve_with_env(lib, env_fn),
-        Err(NativeError::ConfigNotFound { start_dir: anchored }) => {
-            if let Some(resolved) =
-                resolve_env_override_under_root(&anchored, lib, &mut env_fn)?
-            {
+        Err(NativeError::ConfigNotFound {
+            start_dir: anchored,
+        }) => {
+            if let Some(resolved) = resolve_env_override_under_root(&anchored, lib, &mut env_fn)? {
                 return Ok(resolved);
+            }
+            if let Some(sdk_dir) = resolve_sdk_prefix_with_env(lib, &mut env_fn)? {
+                return Ok(sdk_dir);
             }
             Err(NativeError::ConfigNotFound {
                 start_dir: anchored,
@@ -768,25 +949,37 @@ pub fn resolve_from_manifest_or_cwd(
     lib: NativeLib,
     manifest_dir: Option<&str>,
 ) -> Result<PathBuf, NativeError> {
+    resolve_from_manifest_or_cwd_with_env(lib, manifest_dir, |var| std::env::var(var).ok())
+}
+
+fn resolve_from_manifest_or_cwd_with_env<F>(
+    lib: NativeLib,
+    manifest_dir: Option<&str>,
+    mut env_fn: F,
+) -> Result<PathBuf, NativeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
     let exe = std::env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(Path::parent);
     if let Some(parent) = exe_dir {
         // A shared build directory may sit under a separate harness. Only a
         // Forge config takes priority, including its missing or invalid keys.
         match NativeLocator::discover_with_env(parent, |_| None) {
-            Ok(locator) => return locator.resolve(lib),
+            Ok(locator) => return locator.resolve_with_env(lib, env_fn),
             Err(NativeError::ConfigNotFound { .. }) => {}
             Err(err) => return Err(err),
         }
     }
     let mut candidates = Vec::new();
     if let Some(dir) = manifest_dir
-        && !dir.trim().is_empty() {
-            let p = Path::new(dir);
-            if p.exists() {
-                candidates.push(p.to_path_buf());
-            }
+        && !dir.trim().is_empty()
+    {
+        let p = Path::new(dir);
+        if p.exists() {
+            candidates.push(p.to_path_buf());
         }
+    }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd);
     }
@@ -796,7 +989,7 @@ pub fn resolve_from_manifest_or_cwd(
 
     let mut last_err: Option<NativeError> = None;
     for start in &candidates {
-        match resolve_from_dir(lib, start) {
+        match resolve_with_env(lib, start, &mut env_fn) {
             Ok(resolved) => return Ok(resolved),
             Err(err @ NativeError::ConfigNotFound { .. })
             | Err(err @ NativeError::MissingKey { .. }) => {
@@ -809,6 +1002,149 @@ pub fn resolve_from_manifest_or_cwd(
     Err(last_err.unwrap_or_else(|| NativeError::ConfigNotFound {
         start_dir: PathBuf::from("."),
     }))
+}
+
+fn validate_bridge_id(bridge_id: &str) -> Result<&str, NativeError> {
+    let trimmed = bridge_id.trim();
+    if trimmed.is_empty()
+        || trimmed != bridge_id
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return Err(NativeError::InvalidRelativePath {
+            source: "bridge_id".to_string(),
+            value: bridge_id.to_string(),
+            reason: "bridge id must be a single safe directory name",
+        });
+    }
+    let mut comps = Path::new(trimmed).components();
+    if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+        return Err(NativeError::InvalidRelativePath {
+            source: "bridge_id".to_string(),
+            value: bridge_id.to_string(),
+            reason: "bridge id must be a single normal path component",
+        });
+    }
+    Ok(trimmed)
+}
+
+fn discover_root_for_bridge_override<F>(
+    manifest_dir: Option<&str>,
+    env_fn: &mut F,
+) -> Result<PathBuf, NativeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    if let Some(parent) = exe_dir {
+        match NativeLocator::discover_with_env(parent, |_| None) {
+            Ok(locator) => return Ok(locator.root().to_path_buf()),
+            Err(NativeError::ConfigNotFound { .. }) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let mut starts = Vec::new();
+    if let Some(dir) = manifest_dir
+        && !dir.trim().is_empty()
+    {
+        let p = Path::new(dir);
+        if p.exists() {
+            starts.push(p.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    if let Some(parent) = exe_dir {
+        starts.push(parent.to_path_buf());
+    }
+    let mut last_err: Option<NativeError> = None;
+    for start in &starts {
+        match NativeLocator::discover_with_env(start, &mut *env_fn) {
+            Ok(locator) => return Ok(locator.root().to_path_buf()),
+            Err(err @ NativeError::ConfigNotFound { .. }) => last_err = Some(err),
+            Err(other) => return Err(other),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| NativeError::ConfigNotFound {
+        start_dir: PathBuf::from("."),
+    }))
+}
+
+/// Resolve a sidecar C/C++ bridge directory (`<native_root>/bridges/<bridge_id>`), with an
+/// optional Forge-relative environment variable override (e.g. `FORGE_OCCT_BRIDGE_DIR`).
+///
+/// Resolution order (all paths strictly validated and confined against traversal/symlink escape):
+/// 1. Explicit `override_env` when non-empty, resolved relative to the discovered `forge.toml` root.
+/// 2. `<sdk_root>/../bridges/<bridge_id>` beside the resolved SDK package (follows staged
+///    `shared/native` and relocated native roots).
+/// 3. `<native_base>/bridges/<bridge_id>` via `NativeLib::Base` when `sdk_root` came from an
+///    external read-only SDK prefix (such as `BROADSWORD_SDK_PREFIX` or
+///    `$HOME/.local/share/broadsword-sdk`) that does not contain a sidecar `bridges/` directory.
+pub fn resolve_bridge_dir(
+    sdk_root: &Path,
+    bridge_id: &str,
+    override_env: Option<&str>,
+    manifest_dir: Option<&str>,
+) -> Result<PathBuf, NativeError> {
+    resolve_bridge_dir_with_env(sdk_root, bridge_id, override_env, manifest_dir, |var| {
+        std::env::var(var).ok()
+    })
+}
+
+/// Same as [`resolve_bridge_dir`], using a caller-supplied environment lookup function.
+pub fn resolve_bridge_dir_with_env<F>(
+    sdk_root: &Path,
+    bridge_id: &str,
+    override_env: Option<&str>,
+    manifest_dir: Option<&str>,
+    mut env_fn: F,
+) -> Result<PathBuf, NativeError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let id = validate_bridge_id(bridge_id)?;
+    let rel_bridge = format!("{BRIDGES_SUBDIR}/{id}");
+
+    if let Some(env_name) = override_env
+        && let Some(raw) = env_fn(env_name)
+        && !raw.is_empty()
+    {
+        let root = discover_root_for_bridge_override(manifest_dir, &mut env_fn)?;
+        return resolve_under_root(&root, env_name, &raw);
+    }
+
+    let beside = match sdk_root.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(native_parent) => {
+            let candidate = resolve_under_root(native_parent, "bridge dir", &rel_bridge)?;
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+            Some(candidate)
+        }
+        None => None,
+    };
+
+    match resolve_from_manifest_or_cwd_with_env(NativeLib::Base, manifest_dir, &mut env_fn) {
+        Ok(base) => {
+            let workspace_bridge = resolve_under_root(&base, "bridge dir", &rel_bridge)?;
+            if workspace_bridge.is_dir() || beside.is_none() {
+                return Ok(workspace_bridge);
+            }
+        }
+        Err(NativeError::ConfigNotFound { .. } | NativeError::MissingKey { .. }) => {}
+        Err(other) => return Err(other),
+    }
+
+    beside.ok_or_else(|| NativeError::InvalidRelativePath {
+        source: "sdk_root".to_string(),
+        value: sdk_root.display().to_string(),
+        reason: "SDK root has no parent directory for sidecar bridge lookup",
+    })
 }
 
 /// Resolve a safe scratch/temp directory without requiring `broadsword.toml`:
@@ -847,9 +1183,10 @@ where
         .or_else(|| std::env::current_dir().ok());
     if let Some(dir) = probe_dir
         && let Ok(loc) = NativeLocator::discover_with_env(&dir, &mut env_fn)
-            && let Ok(scratch) = loc.resolve_config_key("scratch_dir") {
-                return scratch;
-            }
+        && let Ok(scratch) = loc.resolve_config_key("scratch_dir")
+    {
+        return scratch;
+    }
 
     if let Some(tmpdir) = env_fn("CARGO_TARGET_TMPDIR") {
         let trimmed = tmpdir.trim();

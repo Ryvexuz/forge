@@ -1,5 +1,8 @@
-//! Safe Rust wrapper around the OCCT 8.0.2 C-ABI bridge (`broadsword_occt`).
+//! Safe Rust wrapper around the OCCT 8.0.2 C-ABI bridge (`broadsword_occt` / `libocct_c_bridge.so`).
 //!
+//! Foundation locates the SDK. On Linux, the unmodified LGPL-2.1 OCCT shared libraries are
+//! preloaded from the SDK's `lib/` and the C-ABI bridge (`libocct_c_bridge.so`) is loaded from
+//! `bridges/occt` beside the SDK package (or `FORGE_OCCT_BRIDGE_DIR` as a Forge-relative override).
 //! All `unsafe` FFI calls and raw pointer handling are isolated inside the private [`ffi`]
 //! submodule; the crate-wide `#![deny(unsafe_code)]` remains active across the public API.
 
@@ -91,7 +94,9 @@ impl OcctTessellation {
             .map(MeshVec3::from_dvec3)
             .collect();
         Mesh::from_triangles(verts, &self.triangles).map_err(|err| {
-            CadError::topology(format!("failed to build halfedge Mesh from OCCT tessellation: {err}"))
+            CadError::topology(format!(
+                "failed to build halfedge Mesh from OCCT tessellation: {err}"
+            ))
         })
     }
 }
@@ -137,12 +142,16 @@ pub fn occt_clear_diagnostics() -> Result<(), CadError> {
     ffi::clear_diagnostics()
 }
 
-fn resolve_occt_dirs() -> Result<(PathBuf, PathBuf), CadError> {
-    let occt_root = foundation::native::resolve_from_manifest_or_cwd(
+fn locate_occt_root() -> Result<PathBuf, CadError> {
+    foundation::native::resolve_from_manifest_or_cwd(
         foundation::native::NativeLib::Occt,
         option_env!("CARGO_MANIFEST_DIR"),
     )
-    .map_err(|e| CadError::invalid_settings(format!("failed to resolve NativeLib::Occt: {e}")))?;
+    .map_err(|e| CadError::invalid_settings(format!("failed to resolve NativeLib::Occt: {e}")))
+}
+
+fn resolve_occt_dirs() -> Result<(PathBuf, PathBuf, PathBuf), CadError> {
+    let occt_root = locate_occt_root()?;
 
     let (bin_dir, res_dir) = if occt_root.join("Library").is_dir() {
         let lib_root = occt_root.join("Library");
@@ -153,7 +162,10 @@ fn resolve_occt_dirs() -> Result<(PathBuf, PathBuf), CadError> {
     } else {
         (
             occt_root.join("lib"),
-            occt_root.join("share").join("opencascade").join("resources"),
+            occt_root
+                .join("share")
+                .join("opencascade")
+                .join("resources"),
         )
     };
 
@@ -169,7 +181,18 @@ fn resolve_occt_dirs() -> Result<(PathBuf, PathBuf), CadError> {
             res_dir.display()
         )));
     }
-    Ok((bin_dir, res_dir))
+    Ok((occt_root, bin_dir, res_dir))
+}
+
+/// Resolves the OCCT runtime shared-library directory (`Library/bin` on Windows, `lib` on Linux).
+pub fn resolve_occt_bin_dir() -> Result<PathBuf, CadError> {
+    let (_root, bin_dir, _res_dir) = resolve_occt_dirs()?;
+    Ok(bin_dir)
+}
+
+/// Returns the OCCT runtime shared-library directory loaded by the process-wide bridge.
+pub fn loaded_bin_dir() -> Result<&'static Path, CadError> {
+    ffi::loaded_bin_dir()
 }
 
 fn check_pos_finite(name: &str, v: f64) -> Result<(), CadError> {
@@ -177,14 +200,19 @@ fn check_pos_finite(name: &str, v: f64) -> Result<(), CadError> {
         return Err(CadError::non_finite(format!("{name} must be finite ({v})")));
     }
     if v <= 0.0 {
-        return Err(CadError::out_of_band(name, format!("{name} must be > 0 ({v})")));
+        return Err(CadError::out_of_band(
+            name,
+            format!("{name} must be > 0 ({v})"),
+        ));
     }
     Ok(())
 }
 
 fn check_vec3_finite(name: &str, v: [f64; 3]) -> Result<(), CadError> {
     if !v.iter().all(|c| c.is_finite()) {
-        return Err(CadError::non_finite(format!("{name} contains non-finite coordinate")));
+        return Err(CadError::non_finite(format!(
+            "{name} contains non-finite coordinate"
+        )));
     }
     Ok(())
 }
@@ -253,7 +281,9 @@ impl OcctShape {
             || !props.bbox_min.iter().all(|v| v.is_finite())
             || !props.bbox_max.iter().all(|v| v.is_finite())
         {
-            return Err(CadError::non_finite("OCCT mass properties returned non-finite value"));
+            return Err(CadError::non_finite(
+                "OCCT mass properties returned non-finite value",
+            ));
         }
         Ok(props)
     }
@@ -321,9 +351,18 @@ impl OcctShape {
         check_pos_finite("lin_deflection", lin_deflection)?;
         check_pos_finite("ang_deflection", ang_deflection)?;
         if !weld_tol.is_finite() || weld_tol < 0.0 {
-            return Err(CadError::out_of_band("weld_tol", "weld_tol must be finite and >= 0"));
+            return Err(CadError::out_of_band(
+                "weld_tol",
+                "weld_tol must be finite and >= 0",
+            ));
         }
-        ffi::tessellate(&self.inner, lin_deflection, ang_deflection, run_parallel, weld_tol)
+        ffi::tessellate(
+            &self.inner,
+            lin_deflection,
+            ang_deflection,
+            run_parallel,
+            weld_tol,
+        )
     }
 
     pub fn to_halfedge_mesh(
@@ -336,7 +375,10 @@ impl OcctShape {
         tess.to_halfedge_mesh()
     }
 
-    pub fn from_step_bytes(bytes: &[u8], require_closed_solid: bool) -> Result<OcctStepImport, CadError> {
+    pub fn from_step_bytes(
+        bytes: &[u8],
+        require_closed_solid: bool,
+    ) -> Result<OcctStepImport, CadError> {
         if bytes.is_empty() {
             return Err(CadError::incomplete_artifact("empty STEP buffer"));
         }
@@ -382,7 +424,7 @@ impl OcctShape {
 mod ffi {
     use core::ffi::{CStr, c_char};
     use std::ffi::CString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::ptr::NonNull;
     use std::sync::OnceLock;
 
@@ -415,10 +457,33 @@ mod ffi {
     #[cfg(target_os = "macos")]
     const BRIDGE_LIB_NAME: &str = "libbroadsword_occt.dylib";
     #[cfg(all(unix, not(target_os = "macos")))]
-    const BRIDGE_LIB_NAME: &str = "libbroadsword_occt.so";
+    const BRIDGE_LIB_NAME: &str = "libocct_c_bridge.so";
+
+    #[cfg(target_os = "linux")]
+    const LINUX_PRELOAD_LIBS: &[&str] = &[
+        "TKernel",
+        "TKMath",
+        "TKG2d",
+        "TKG3d",
+        "TKGeomBase",
+        "TKBRep",
+        "TKGeomAlgo",
+        "TKTopAlgo",
+        "TKPrim",
+        "TKBO",
+        "TKBool",
+        "TKShHealing",
+        "TKFillet",
+        "TKOffset",
+        "TKMesh",
+        "TKXSBase",
+        "TKDE",
+        "TKDESTEP",
+    ];
 
     struct OcctApi {
-        _lib: &'static DynLib,
+        bin_dir: PathBuf,
+        _libs: Vec<DynLib>,
         init: unsafe extern "C" fn(*const c_char) -> i32,
         last_error: unsafe extern "C" fn() -> *const c_char,
         last_diagnostics: unsafe extern "C" fn() -> *const c_char,
@@ -443,32 +508,31 @@ mod ffi {
         make_cylinder:
             unsafe extern "C" fn(f64, f64, f64, f64, f64, f64, f64, f64) -> *mut BswOcctShape,
         make_sphere: unsafe extern "C" fn(f64, f64, f64, f64) -> *mut BswOcctShape,
-        boolean_cut:
-            unsafe extern "C" fn(*const BswOcctShape, *const BswOcctShape, i32) -> *mut BswOcctShape,
-        boolean_fuse:
-            unsafe extern "C" fn(*const BswOcctShape, *const BswOcctShape, i32) -> *mut BswOcctShape,
-        boolean_common:
-            unsafe extern "C" fn(*const BswOcctShape, *const BswOcctShape, i32) -> *mut BswOcctShape,
+        boolean_cut: unsafe extern "C" fn(
+            *const BswOcctShape,
+            *const BswOcctShape,
+            i32,
+        ) -> *mut BswOcctShape,
+        boolean_fuse: unsafe extern "C" fn(
+            *const BswOcctShape,
+            *const BswOcctShape,
+            i32,
+        ) -> *mut BswOcctShape,
+        boolean_common: unsafe extern "C" fn(
+            *const BswOcctShape,
+            *const BswOcctShape,
+            i32,
+        ) -> *mut BswOcctShape,
         fillet_all_edges: unsafe extern "C" fn(*const BswOcctShape, f64) -> *mut BswOcctShape,
         fillet_edge_by_midpoint:
             unsafe extern "C" fn(*const BswOcctShape, f64, f64, f64, f64, f64) -> *mut BswOcctShape,
         chamfer_edge_by_midpoint:
             unsafe extern "C" fn(*const BswOcctShape, f64, f64, f64, f64, f64) -> *mut BswOcctShape,
-        tessellate: unsafe extern "C" fn(
-            *const BswOcctShape,
-            f64,
-            f64,
-            i32,
-            f64,
-        ) -> *mut BswOcctMesh,
+        tessellate:
+            unsafe extern "C" fn(*const BswOcctShape, f64, f64, i32, f64) -> *mut BswOcctMesh,
         mesh_counts: unsafe extern "C" fn(*const BswOcctMesh, *mut u32, *mut u32, *mut u32) -> i32,
-        mesh_copy_data: unsafe extern "C" fn(
-            *const BswOcctMesh,
-            *mut f64,
-            *mut f64,
-            *mut u32,
-            *mut u32,
-        ) -> i32,
+        mesh_copy_data:
+            unsafe extern "C" fn(*const BswOcctMesh, *mut f64, *mut f64, *mut u32, *mut u32) -> i32,
         mesh_free: unsafe extern "C" fn(*mut BswOcctMesh),
         read_step_bytes: unsafe extern "C" fn(
             *const u8,
@@ -504,20 +568,67 @@ mod ffi {
 
     fn load_api() -> Result<&'static OcctApi, CadError> {
         let res = OCCT_API.get_or_init(|| {
-            let (bin_dir, res_dir) = resolve_occt_dirs().map_err(|e| e.to_string())?;
-            let lib = DynLib::open_in_dir(&bin_dir, BRIDGE_LIB_NAME)
-                .map_err(|e| {
+            let (occt_root, bin_dir, res_dir) = resolve_occt_dirs().map_err(|e| e.to_string())?;
+            let mut libs = Vec::new();
+
+            #[cfg(target_os = "linux")]
+            {
+                // Preload the unmodified LGPL-2.1 OCCT shared libraries by SONAME so the sidecar
+                // bridge binds exclusively to the selected SDK runtime without hardcoded RPATHs.
+                for name in LINUX_PRELOAD_LIBS {
+                    let soname = format!("lib{name}.so.8.0");
+                    let fallback = format!("lib{name}.so");
+                    let missing = bin_dir
+                        .join(&soname)
+                        .symlink_metadata()
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+                    let runtime = if missing && bin_dir.join(&fallback).is_file() {
+                        fallback.as_str()
+                    } else {
+                        soname.as_str()
+                    };
+                    libs.push(DynLib::open_in_dir(&bin_dir, runtime).map_err(|e| {
+                        format!(
+                            "failed to preload `{runtime}` from `{}`: {e}",
+                            bin_dir.display()
+                        )
+                    })?);
+                }
+
+                let bridge_dir = foundation::native::resolve_bridge_dir(
+                    &occt_root,
+                    "occt",
+                    Some("FORGE_OCCT_BRIDGE_DIR"),
+                    option_env!("CARGO_MANIFEST_DIR"),
+                )
+                .map_err(|e| e.to_string())?;
+                libs.push(DynLib::open_in_dir(&bridge_dir, BRIDGE_LIB_NAME).map_err(|e| {
+                    format!(
+                        "failed to load `{BRIDGE_LIB_NAME}` from `{}` (run `python3 -I -B domains/cad/brep-kernel/native/build_bridge.py`): {e}",
+                        bridge_dir.display()
+                    )
+                })?);
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = &occt_root;
+                libs.push(DynLib::open_in_dir(&bin_dir, BRIDGE_LIB_NAME).map_err(|e| {
                     format!(
                         "failed to load `{BRIDGE_LIB_NAME}` from `{}` (run `python -I domains/cad/brep-kernel/native/build_bridge.py`): {e}",
                         bin_dir.display()
                     )
-                })?
-                .leak();
+                })?);
+            }
+
+            let lib = libs
+                .last()
+                .ok_or_else(|| "OCCT bridge library not loaded".to_string())?;
 
             // SAFETY: Each symbol name and function-pointer signature matches `occt_c_bridge.cpp`.
             let api = unsafe {
                 OcctApi {
-                    _lib: lib,
+                    bin_dir,
                     init: lib.symbol(c"bsw_occt_init").map_err(|e| e.to_string())?,
                     last_error: lib.symbol(c"bsw_occt_last_error").map_err(|e| e.to_string())?,
                     last_diagnostics: lib
@@ -580,6 +691,7 @@ mod ffi {
                         .map_err(|e| e.to_string())?,
                     bytes_data: lib.symbol(c"bsw_occt_bytes_data").map_err(|e| e.to_string())?,
                     bytes_free: lib.symbol(c"bsw_occt_bytes_free").map_err(|e| e.to_string())?,
+                    _libs: libs,
                 }
             };
 
@@ -596,7 +708,8 @@ mod ffi {
             Ok(api)
         });
 
-        res.as_ref().map_err(|msg| CadError::invalid_settings(msg.clone()))
+        res.as_ref()
+            .map_err(|msg| CadError::invalid_settings(msg.clone()))
     }
 
     fn read_last_error(api: &OcctApi, fallback: &str) -> String {
@@ -606,7 +719,9 @@ mod ffi {
             return fallback.to_string();
         }
         // SAFETY: `ptr` is non-null and NUL-terminated for the current thread until next bridge call.
-        let msg = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        let msg = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
         if msg.is_empty() {
             fallback.to_string()
         } else {
@@ -679,6 +794,10 @@ mod ffi {
         }
     }
 
+    pub(super) fn loaded_bin_dir() -> Result<&'static Path, CadError> {
+        Ok(load_api()?.bin_dir.as_path())
+    }
+
     pub(super) fn version() -> Result<OcctVersion, CadError> {
         let api = load_api()?;
         let (mut major, mut minor, mut maintenance) = (0_i32, 0_i32, 0_i32);
@@ -688,7 +807,9 @@ mod ffi {
             format!("{major}.{minor}.{maintenance}")
         } else {
             // SAFETY: Static C string returned by `OCC_VERSION_COMPLETE`.
-            unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
         };
         Ok(OcctVersion {
             major,
@@ -706,7 +827,9 @@ mod ffi {
             return Ok(String::new());
         }
         // SAFETY: `ptr` is NUL-terminated and valid on this thread.
-        Ok(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+        Ok(unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned())
     }
 
     pub(super) fn clear_diagnostics() -> Result<(), CadError> {
@@ -747,7 +870,12 @@ mod ffi {
                 origin[0], origin[1], origin[2], axis[0], axis[1], axis[2], radius, height,
             )
         };
-        ShapePtr::from_raw(api, ptr, "bsw_occt_make_cylinder failed", CadError::topology)
+        ShapePtr::from_raw(
+            api,
+            ptr,
+            "bsw_occt_make_cylinder failed",
+            CadError::topology,
+        )
     }
 
     pub(super) fn make_sphere(center: [f64; 3], radius: f64) -> Result<ShapePtr, CadError> {
@@ -760,7 +888,12 @@ mod ffi {
     pub(super) fn shape_clone(shape: &ShapePtr) -> Result<ShapePtr, CadError> {
         // SAFETY: `shape.raw` is a valid non-null `BswOcctShape*`.
         let ptr = unsafe { (shape.api.shape_clone)(shape.raw.as_ptr()) };
-        ShapePtr::from_raw(shape.api, ptr, "bsw_occt_shape_clone failed", CadError::topology)
+        ShapePtr::from_raw(
+            shape.api,
+            ptr,
+            "bsw_occt_shape_clone failed",
+            CadError::topology,
+        )
     }
 
     pub(super) fn shape_is_valid(shape: &ShapePtr) -> Result<bool, CadError> {
@@ -813,12 +946,7 @@ mod ffi {
         let mut bbox = [0.0_f64; 6];
         // SAFETY: Output pointers point to valid stack locals of expected length.
         let rc = unsafe {
-            (shape.api.shape_mass_props)(
-                shape.raw.as_ptr(),
-                &mut vol,
-                &mut area,
-                bbox.as_mut_ptr(),
-            )
+            (shape.api.shape_mass_props)(shape.raw.as_ptr(), &mut vol, &mut area, bbox.as_mut_ptr())
         };
         if rc != 0 {
             return Err(CadError::topology(read_last_error(
@@ -840,8 +968,14 @@ mod ffi {
         run_parallel: bool,
     ) -> Result<ShapePtr, CadError> {
         // SAFETY: Both `a.raw` and `b.raw` are valid owned `BswOcctShape*`.
-        let ptr = unsafe { (a.api.boolean_cut)(a.raw.as_ptr(), b.raw.as_ptr(), i32::from(run_parallel)) };
-        ShapePtr::from_raw(a.api, ptr, "bsw_occt_boolean_cut failed", CadError::topology)
+        let ptr =
+            unsafe { (a.api.boolean_cut)(a.raw.as_ptr(), b.raw.as_ptr(), i32::from(run_parallel)) };
+        ShapePtr::from_raw(
+            a.api,
+            ptr,
+            "bsw_occt_boolean_cut failed",
+            CadError::topology,
+        )
     }
 
     pub(super) fn boolean_fuse(
@@ -853,7 +987,12 @@ mod ffi {
         let ptr = unsafe {
             (a.api.boolean_fuse)(a.raw.as_ptr(), b.raw.as_ptr(), i32::from(run_parallel))
         };
-        ShapePtr::from_raw(a.api, ptr, "bsw_occt_boolean_fuse failed", CadError::topology)
+        ShapePtr::from_raw(
+            a.api,
+            ptr,
+            "bsw_occt_boolean_fuse failed",
+            CadError::topology,
+        )
     }
 
     pub(super) fn boolean_common(
@@ -865,13 +1004,23 @@ mod ffi {
         let ptr = unsafe {
             (a.api.boolean_common)(a.raw.as_ptr(), b.raw.as_ptr(), i32::from(run_parallel))
         };
-        ShapePtr::from_raw(a.api, ptr, "bsw_occt_boolean_common failed", CadError::topology)
+        ShapePtr::from_raw(
+            a.api,
+            ptr,
+            "bsw_occt_boolean_common failed",
+            CadError::topology,
+        )
     }
 
     pub(super) fn fillet_all_edges(shape: &ShapePtr, radius: f64) -> Result<ShapePtr, CadError> {
         // SAFETY: `shape.raw` is a valid non-null `BswOcctShape*`.
         let ptr = unsafe { (shape.api.fillet_all_edges)(shape.raw.as_ptr(), radius) };
-        ShapePtr::from_raw(shape.api, ptr, "bsw_occt_fillet_all_edges failed", CadError::fillet)
+        ShapePtr::from_raw(
+            shape.api,
+            ptr,
+            "bsw_occt_fillet_all_edges failed",
+            CadError::fillet,
+        )
     }
 
     pub(super) fn fillet_edge_by_midpoint(
@@ -942,8 +1091,9 @@ mod ffi {
             )
         };
         let mesh = MeshPtr {
-            raw: NonNull::new(raw_mesh)
-                .ok_or_else(|| CadError::topology(read_last_error(shape.api, "tessellate failed")))?,
+            raw: NonNull::new(raw_mesh).ok_or_else(|| {
+                CadError::topology(read_last_error(shape.api, "tessellate failed"))
+            })?,
             api: shape.api,
         };
 
@@ -961,9 +1111,19 @@ mod ffi {
 
         let nv = n_verts as usize;
         let nt = n_tris as usize;
-        let mut raw_verts = vec![0.0_f64; nv.checked_mul(3).ok_or_else(|| CadError::resource_limit("vertex count overflow"))?];
+        let mut raw_verts = vec![
+            0.0_f64;
+            nv.checked_mul(3).ok_or_else(|| CadError::resource_limit(
+                "vertex count overflow"
+            ))?
+        ];
         let mut raw_norms = vec![0.0_f64; nv * 3];
-        let mut raw_idx = vec![0_u32; nt.checked_mul(3).ok_or_else(|| CadError::resource_limit("triangle count overflow"))?];
+        let mut raw_idx = vec![
+            0_u32;
+            nt.checked_mul(3).ok_or_else(|| CadError::resource_limit(
+                "triangle count overflow"
+            ))?
+        ];
         let mut face_ids = vec![0_u32; nt];
 
         // SAFETY: Buffers are allocated to exact sizes reported by `bsw_occt_mesh_counts`.
@@ -989,10 +1149,16 @@ mod ffi {
             let b = i * 3;
             let (x, y, z) = (raw_verts[b], raw_verts[b + 1], raw_verts[b + 2]);
             let (nx, ny, nz) = (raw_norms[b], raw_norms[b + 1], raw_norms[b + 2]);
-            if !x.is_finite() || !y.is_finite() || !z.is_finite()
-                || !nx.is_finite() || !ny.is_finite() || !nz.is_finite()
+            if !x.is_finite()
+                || !y.is_finite()
+                || !z.is_finite()
+                || !nx.is_finite()
+                || !ny.is_finite()
+                || !nz.is_finite()
             {
-                return Err(CadError::non_finite("non-finite vertex or normal from OCCT tessellation"));
+                return Err(CadError::non_finite(
+                    "non-finite vertex or normal from OCCT tessellation",
+                ));
             }
             vertices.push(DVec3::new(x, y, z));
             normals.push(DVec3::new(nx, ny, nz));
@@ -1001,7 +1167,11 @@ mod ffi {
         let mut triangles = Vec::with_capacity(nt);
         for t in 0..nt {
             let b = t * 3;
-            triangles.push([raw_idx[b] as usize, raw_idx[b + 1] as usize, raw_idx[b + 2] as usize]);
+            triangles.push([
+                raw_idx[b] as usize,
+                raw_idx[b + 1] as usize,
+                raw_idx[b + 2] as usize,
+            ]);
         }
 
         Ok(OcctTessellation {
@@ -1031,7 +1201,12 @@ mod ffi {
                 &mut roots,
             )
         };
-        let shape = ShapePtr::from_raw(api, ptr, "bsw_occt_read_step_bytes failed", CadError::topology)?;
+        let shape = ShapePtr::from_raw(
+            api,
+            ptr,
+            "bsw_occt_read_step_bytes failed",
+            CadError::topology,
+        )?;
         // SAFETY: `finish_step_reader` NUL-terminates `unit_buf`.
         let unit = unsafe { CStr::from_ptr(unit_buf.as_ptr()) }
             .to_string_lossy()
@@ -1057,7 +1232,12 @@ mod ffi {
                 &mut roots,
             )
         };
-        let shape = ShapePtr::from_raw(api, ptr, "bsw_occt_read_step_file failed", CadError::topology)?;
+        let shape = ShapePtr::from_raw(
+            api,
+            ptr,
+            "bsw_occt_read_step_file failed",
+            CadError::topology,
+        )?;
         // SAFETY: `finish_step_reader` NUL-terminates `unit_buf`.
         let unit = unsafe { CStr::from_ptr(unit_buf.as_ptr()) }
             .to_string_lossy()
@@ -1080,7 +1260,10 @@ mod ffi {
         };
         let buf = ByteBufPtr {
             raw: NonNull::new(raw_buf).ok_or_else(|| {
-                CadError::topology(read_last_error(shape.api, "bsw_occt_write_step_bytes failed"))
+                CadError::topology(read_last_error(
+                    shape.api,
+                    "bsw_occt_write_step_bytes failed",
+                ))
             })?,
             api: shape.api,
         };
@@ -1088,7 +1271,9 @@ mod ffi {
         // SAFETY: `buf.raw` is valid and `len` is a valid stack local.
         let data_ptr = unsafe { (buf.api.bytes_data)(buf.raw.as_ptr(), &mut len) };
         if data_ptr.is_null() || len == 0 {
-            return Err(CadError::incomplete_artifact("STEP writer returned empty buffer"));
+            return Err(CadError::incomplete_artifact(
+                "STEP writer returned empty buffer",
+            ));
         }
         // SAFETY: `data_ptr` points to `len` initialized bytes owned by `buf` until `buf` drops.
         let slice = unsafe { std::slice::from_raw_parts(data_ptr, len) };
