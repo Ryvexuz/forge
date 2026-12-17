@@ -803,7 +803,11 @@ where
                     .join("share")
                     .join("broadsword-sdk");
                 if default_prefix.is_dir() {
-                    return probe_sdk_prefix_dir(&default_prefix, BROADSWORD_SDK_PREFIX_ENV, lib);
+                    return probe_sdk_prefix_dir(
+                        &default_prefix,
+                        "$HOME/.local/share/broadsword-sdk",
+                        lib,
+                    );
                 }
             }
         }

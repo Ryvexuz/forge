@@ -85,8 +85,14 @@ def _validate_relative(raw: str, source: str) -> Path:
 def find_config(start: Path, name: str) -> Path:
     for anc in (start, *start.parents):
         cand = anc / name
-        if cand.is_file():
-            return cand
+        if not cand.is_file():
+            continue
+        if any(
+            _strip_comment(line).strip() == "[crate]"
+            for line in cand.read_text(encoding="utf-8").splitlines()
+        ):
+            continue
+        return cand
     raise RuntimeError(f"could not locate {name} walking up from {start}")
 
 

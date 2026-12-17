@@ -456,8 +456,10 @@ mod ffi {
     const BRIDGE_LIB_NAME: &str = "broadsword_occt.dll";
     #[cfg(target_os = "macos")]
     const BRIDGE_LIB_NAME: &str = "libbroadsword_occt.dylib";
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     const BRIDGE_LIB_NAME: &str = "libocct_c_bridge.so";
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    const BRIDGE_LIB_NAME: &str = "libbroadsword_occt.so";
 
     #[cfg(target_os = "linux")]
     const LINUX_PRELOAD_LIBS: &[&str] = &[

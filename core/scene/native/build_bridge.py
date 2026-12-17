@@ -135,12 +135,29 @@ def _validate_relative(raw: str, source: str) -> pathlib.Path:
     return pathlib.Path(*parts)
 
 
+def _validate_absolute_prefix(source: str, raw: str) -> pathlib.Path:
+    trimmed = raw.strip()
+    if not trimmed:
+        raise RuntimeError(f"empty absolute prefix from {source}")
+    if "\0" in trimmed:
+        raise RuntimeError(f"NUL byte forbidden in {raw!r} from {source}")
+    path = pathlib.Path(trimmed)
+    if not path.is_absolute():
+        raise RuntimeError(f"{source} must be an absolute directory path: {raw!r}")
+    if ".." in path.parts or ".." in trimmed.replace("\\", "/").split("/"):
+        raise RuntimeError(f"traversal forbidden in {raw!r} from {source}")
+    return path
+
+
 def find_config(start: pathlib.Path, name: str) -> pathlib.Path:
     for ancestor in (start, *start.parents):
         cand = ancestor / name
         if not cand.is_file():
             continue
-        if "[crate]" in cand.read_text(encoding="utf-8"):
+        if any(
+            _strip_comment(line).strip() == "[crate]"
+            for line in cand.read_text(encoding="utf-8").splitlines()
+        ):
             continue
         return cand
     raise RuntimeError(f"could not locate {name} walking up from {start}")
@@ -189,7 +206,7 @@ def linux_openusd_dir(config: pathlib.Path) -> tuple[pathlib.Path, bool]:
 
     sdk_prefix_env = os.environ.get("BROADSWORD_SDK_PREFIX", "").strip()
     sdk_prefix_root = (
-        pathlib.Path(sdk_prefix_env).expanduser().absolute()
+        _validate_absolute_prefix("BROADSWORD_SDK_PREFIX", sdk_prefix_env)
         if sdk_prefix_env
         else (pathlib.Path.home() / ".local" / "share" / "broadsword-sdk").absolute()
     )
@@ -202,23 +219,34 @@ def linux_openusd_dir(config: pathlib.Path) -> tuple[pathlib.Path, bool]:
     return configured, True
 
 
-def find_tbb_include_dir(openusd_dir: pathlib.Path) -> pathlib.Path | None:
-    """Locate oneTBB headers needed by OpenUSD public headers (`tf/diagnosticMgr.h`)."""
+def find_tbb_include_dir(openusd_dir: pathlib.Path) -> pathlib.Path:
+    """Locate bundled oneTBB headers needed by OpenUSD public headers (`tf/diagnosticMgr.h`).
+
+    Always returns the resolved directory containing `tbb/enumerable_thread_specific.h`
+    or raises `RuntimeError` so compilation never silently falls back to `/usr/include/tbb`.
+    """
     marker = pathlib.Path("tbb/enumerable_thread_specific.h")
-    if (openusd_dir / "include" / marker).is_file():
-        return None  # Already inside `openusd_dir / "include"`.
+    sdk_include = openusd_dir / "include"
+    if (sdk_include / marker).is_file():
+        return sdk_include.resolve()
 
     candidates = [openusd_dir.parent / "tools" / "include"]
     sdk_prefix_env = os.environ.get("BROADSWORD_SDK_PREFIX", "").strip()
     if sdk_prefix_env:
-        candidates.append(pathlib.Path(sdk_prefix_env).expanduser().absolute() / "tools" / "include")
-    candidates.append(
-        (pathlib.Path.home() / ".local" / "share" / "broadsword-sdk" / "tools" / "include").absolute()
-    )
+        prefix = _validate_absolute_prefix("BROADSWORD_SDK_PREFIX", sdk_prefix_env)
+        candidates.append(prefix / "tools" / "include")
+    else:
+        candidates.append(
+            (pathlib.Path.home() / ".local" / "share" / "broadsword-sdk" / "tools" / "include").absolute()
+        )
     for cand in candidates:
         if (cand / marker).is_file():
-            return cand
-    return None
+            return cand.resolve()
+    searched = ", ".join(str(c) for c in (sdk_include, *candidates))
+    raise RuntimeError(
+        f"bundled oneTBB headers ({marker}) not found (searched: {searched}); "
+        "refusing to fall back to system /usr/include/tbb"
+    )
 
 
 def build_unix(
@@ -258,11 +286,13 @@ def build_unix(
             if not artifact.is_file():
                 raise RuntimeError(f"required OpenUSD artifact missing: {artifact}")
         link_flags = [*(str(lib_dir / lib) for lib in LINUX_LINK_LIBS)]
-        for tbb_name in ("libtbb.so.12", "libtbb.so"):
-            tbb_lib = lib_dir / tbb_name
-            if tbb_lib.is_file():
-                link_flags.append(str(tbb_lib))
-                break
+        tbb_lib = next(
+            (lib_dir / name for name in ("libtbb.so.12", "libtbb.so") if (lib_dir / name).is_file()),
+            None,
+        )
+        if tbb_lib is None:
+            raise RuntimeError(f"required bundled TBB shared library missing under {lib_dir}")
+        link_flags.append(str(tbb_lib))
         link_flags.extend(
             [
                 "-ldl",
@@ -280,7 +310,7 @@ def build_unix(
     extra_includes: list[str] = []
     if sys.platform == "linux":
         tbb_include = find_tbb_include_dir(openusd_dir)
-        if tbb_include is not None:
+        if tbb_include != include_dir.resolve():
             extra_includes.extend(["-isystem", str(tbb_include)])
 
     cmd = [

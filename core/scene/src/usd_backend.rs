@@ -958,18 +958,31 @@ fn locate_openusd_root() -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn preload_linux_openusd_libs() -> Result<Vec<DynLib>, UsdBackendError> {
-    let mut libs = Vec::new();
-    let Some(openusd_dir) = locate_openusd_root() else {
-        return Ok(libs);
-    };
+    let openusd_dir = locate_openusd_root().ok_or_else(|| {
+        UsdBackendError::NotProvisioned(
+            "OpenUSD SDK root could not be resolved for Linux runtime preload".to_owned(),
+        )
+    })?;
     let lib_dir = openusd_dir.join("lib");
     if !lib_dir.is_dir() {
-        return Ok(libs);
+        return Err(UsdBackendError::NotProvisioned(format!(
+            "OpenUSD SDK lib directory not found at {}",
+            lib_dir.display()
+        )));
     }
+    let mut libs = Vec::with_capacity(LINUX_PRELOAD_LIBS.len());
     for name in LINUX_PRELOAD_LIBS {
-        if lib_dir.join(name).is_file() {
-            libs.push(DynLib::open_in_dir(&lib_dir, name)?);
-        }
+        let lib = DynLib::open_in_dir(&lib_dir, name).map_err(|err| match err {
+            DynLibError::MissingFile { path } => UsdBackendError::NotProvisioned(format!(
+                "OpenUSD runtime preload library `{name}` not found at {}",
+                path.display()
+            )),
+            other => UsdBackendError::DynLib(format!(
+                "failed to preload OpenUSD runtime `{name}` from {}: {other}",
+                lib_dir.display()
+            )),
+        })?;
+        libs.push(lib);
     }
     Ok(libs)
 }

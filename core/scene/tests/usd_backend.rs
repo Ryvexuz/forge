@@ -549,9 +549,6 @@ fn linux_maps_selected_openusd_runtime_and_sidecar_bridge() {
 
     let native = PixarNativeUsdBackend::new(true);
     let caps = native.capabilities();
-    if !caps.available && std::env::var_os("CI").is_some() {
-        return;
-    }
     assert!(
         caps.available,
         "PixarNativeUsdBackend must be provisioned locally on Linux; got: {}",
@@ -572,8 +569,12 @@ fn linux_maps_selected_openusd_runtime_and_sidecar_bridge() {
         .join("libpxr_usd_c_bridge.so")
         .canonicalize()
         .expect("canonicalize sidecar libpxr_usd_c_bridge.so");
-    let expected_usd_lib = openusd_dir
-        .join("lib/libusd_usd.so")
+    let expected_lib_dir = openusd_dir
+        .join("lib")
+        .canonicalize()
+        .expect("canonicalize OpenUSD lib/");
+    let expected_usd_lib = expected_lib_dir
+        .join("libusd_usd.so")
         .canonicalize()
         .expect("canonicalize libusd_usd.so");
 
@@ -595,12 +596,58 @@ fn linux_maps_selected_openusd_runtime_and_sidecar_bridge() {
         "missing /proc/self/maps entry for OpenUSD runtime {}",
         expected_usd_lib.display()
     );
+
+    let usd_libs: Vec<_> = paths
+        .iter()
+        .copied()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b"libusd_"))
+        })
+        .collect();
+    assert!(
+        usd_libs.len() >= 11,
+        "expected at least 11 mapped libusd_* libraries, found {}: {usd_libs:?}",
+        usd_libs.len()
+    );
+    for usd_lib in &usd_libs {
+        assert!(
+            usd_lib.starts_with(&expected_lib_dir),
+            "OpenUSD library {} was not loaded from selected SDK lib dir {}",
+            usd_lib.display(),
+            expected_lib_dir.display()
+        );
+    }
+
+    let tbb_libs: Vec<_> = paths
+        .iter()
+        .copied()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.as_bytes().starts_with(b"libtbb"))
+        })
+        .collect();
+    assert!(
+        !tbb_libs.is_empty(),
+        "expected mapped bundled libtbb* library under {}",
+        expected_lib_dir.display()
+    );
+    for tbb_lib in &tbb_libs {
+        assert!(
+            tbb_lib.starts_with(&expected_lib_dir),
+            "TBB library {} was not loaded from selected SDK lib dir {}",
+            tbb_lib.display(),
+            expected_lib_dir.display()
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_bridge_dir_override_rejects_traversal() {
     use std::process::Command;
+
+    const PASS_MARKER: &str = "OPENUSD_TRAVERSAL_REJECTED_OK";
 
     if std::env::var(scene::usd_backend::ENV_OPENUSD_BRIDGE_DIR)
         .ok()
@@ -616,20 +663,151 @@ fn linux_bridge_dir_override_rejects_traversal() {
             matches!(err, UsdBackendError::NotProvisioned(_)),
             "expected NotProvisioned for traversal override, got {err:?}"
         );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid OpenUSD bridge directory"),
+            "expected invalid OpenUSD bridge directory error, got: {msg}"
+        );
+        println!("{PASS_MARKER}");
         return;
     }
 
     let output = Command::new(std::env::current_exe().expect("current_exe"))
-        .args(["--exact", "linux_bridge_dir_override_rejects_traversal"])
+        .args([
+            "--exact",
+            "linux_bridge_dir_override_rejects_traversal",
+            "--nocapture",
+        ])
         .env_remove(scene::usd_backend::ENV_USD_BRIDGE_DLL)
         .env_remove("BROADSWORD_USD_BRIDGE_DLL")
         .env(scene::usd_backend::ENV_OPENUSD_BRIDGE_DIR, "../escape")
         .output()
         .expect("spawn traversal check");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "traversal rejection subprocess failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        output.status.success() && stdout.contains(PASS_MARKER),
+        "traversal rejection subprocess failed or did not run: status={:?} stdout={stdout} stderr={stderr}",
+        output.status
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_openusd_preload_fails_closed_when_sdk_or_lib_missing() {
+    use std::process::Command;
+
+    const MODE_ENV: &str = "FORGE_TEST_OPENUSD_PRELOAD_MODE";
+    const PASS_MARKER: &str = "OPENUSD_PRELOAD_FAIL_CLOSED_OK";
+
+    if let Ok(mode) = std::env::var(MODE_ENV) {
+        let backend = PixarNativeUsdBackend::new(true);
+        assert!(!backend.capabilities().available);
+        let err = backend
+            .load_render_scene(Path::new("scene.usda"), &UsdLoadOptions::default())
+            .expect_err("missing OpenUSD SDK or preload lib must fail closed");
+        let msg = match err {
+            UsdBackendError::NotProvisioned(msg) => msg,
+            other => panic!("expected NotProvisioned for mode={mode}, got {other:?}"),
+        };
+        match mode.as_str() {
+            "missing_preload_lib" => {
+                assert!(
+                    msg.contains("libtbb.so.12"),
+                    "expected missing libtbb.so.12 detail, got: {msg}"
+                );
+            }
+            "missing_sdk_lib_dir" => {
+                assert!(
+                    msg.contains("OpenUSD SDK lib directory not found"),
+                    "expected missing SDK lib directory detail, got: {msg}"
+                );
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+        println!("{PASS_MARKER}:{mode}");
+        return;
+    }
+
+    let openusd_dir =
+        resolve_from_manifest_or_cwd(NativeLib::OpenUsd, Some(env!("CARGO_MANIFEST_DIR")))
+            .expect("resolve NativeLib::OpenUsd");
+    let bridge_dir = foundation::native::resolve_bridge_dir(
+        &openusd_dir,
+        "openusd-native",
+        Some(scene::usd_backend::ENV_OPENUSD_BRIDGE_DIR),
+        Some(env!("CARGO_MANIFEST_DIR")),
+    )
+    .expect("resolve sidecar OpenUSD bridge dir");
+    let real_bridge = bridge_dir.join("libpxr_usd_c_bridge.so");
+    assert!(
+        real_bridge.is_file(),
+        "expected staged bridge at {}",
+        real_bridge.display()
+    );
+
+    let tmp = temp_test_dir("preload_fail_closed");
+
+    // Case 1: SDK `lib/` exists with bridge beside it, but `libtbb.so.12` is missing.
+    let incomplete_root = tmp.join("incomplete_native");
+    let incomplete_lib = incomplete_root.join("openusd-26.08/lib");
+    let incomplete_bridge_dir = incomplete_root.join("bridges/openusd-native");
+    fs::create_dir_all(&incomplete_lib).expect("create incomplete lib dir");
+    fs::create_dir_all(&incomplete_bridge_dir).expect("create incomplete bridge dir");
+    fs::copy(
+        &real_bridge,
+        incomplete_bridge_dir.join("libpxr_usd_c_bridge.so"),
+    )
+    .expect("copy bridge");
+
+    let out1 = Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "linux_openusd_preload_fails_closed_when_sdk_or_lib_missing",
+            "--nocapture",
+        ])
+        .env_remove(scene::usd_backend::ENV_USD_BRIDGE_DLL)
+        .env_remove("BROADSWORD_USD_BRIDGE_DLL")
+        .env_remove(scene::usd_backend::ENV_OPENUSD_BRIDGE_DIR)
+        .env_remove("FORGE_OPENUSD_DIR")
+        .env_remove("BROADSWORD_OPENUSD_DIR")
+        .env("FORGE_NATIVE_ROOT", &incomplete_root)
+        .env(MODE_ENV, "missing_preload_lib")
+        .output()
+        .expect("spawn missing_preload_lib check");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        out1.status.success() && stdout1.contains(&format!("{PASS_MARKER}:missing_preload_lib")),
+        "missing_preload_lib check failed: status={:?} stdout={stdout1} stderr={stderr1}",
+        out1.status
+    );
+
+    // Case 2: Explicit bridge DLL set while SDK has no `lib/` directory.
+    let empty_root = tmp.join("empty_native");
+    fs::create_dir_all(&empty_root).expect("create empty native root");
+    let out2 = Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "linux_openusd_preload_fails_closed_when_sdk_or_lib_missing",
+            "--nocapture",
+        ])
+        .env(scene::usd_backend::ENV_USD_BRIDGE_DLL, &real_bridge)
+        .env_remove("BROADSWORD_USD_BRIDGE_DLL")
+        .env_remove(scene::usd_backend::ENV_OPENUSD_BRIDGE_DIR)
+        .env_remove("FORGE_OPENUSD_DIR")
+        .env_remove("BROADSWORD_OPENUSD_DIR")
+        .env("FORGE_NATIVE_ROOT", &empty_root)
+        .env(MODE_ENV, "missing_sdk_lib_dir")
+        .output()
+        .expect("spawn missing_sdk_lib_dir check");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        out2.status.success() && stdout2.contains(&format!("{PASS_MARKER}:missing_sdk_lib_dir")),
+        "missing_sdk_lib_dir check failed: status={:?} stdout={stdout2} stderr={stderr2}",
+        out2.status
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }
