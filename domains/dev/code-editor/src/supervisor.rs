@@ -1,13 +1,13 @@
 use crate::config::EditorConfig;
 use crate::error::EditorError;
 use crate::json::JsonValue;
-use crate::lsp::{encode_lsp_message, LspWireDecoder};
+use crate::lsp::{LspWireDecoder, encode_lsp_message};
 use crate::session::{LspEvent, LspSession};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -269,11 +269,103 @@ mod platform {
     /// Upper bound on waiting for a killed process group to be fully reaped.
     const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
+    // `waitid` constants. `idtype_t` P_PID is 1 on both; WNOWAIT differs.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod wait_flags {
+        pub const P_PID: i32 = 1;
+        pub const WNOHANG: i32 = 0x1;
+        pub const WEXITED: i32 = 0x4;
+        pub const WNOWAIT: i32 = 0x0100_0000;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    mod wait_flags {
+        pub const P_PID: i32 = 1;
+        pub const WNOHANG: i32 = 0x1;
+        pub const WEXITED: i32 = 0x4;
+        pub const WNOWAIT: i32 = 0x20;
+    }
+
+    /// Storage for `siginfo_t` (128 bytes on Linux, smaller on Apple). Only `si_signo`, the first
+    /// field on every supported target, is read.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[repr(C, align(8))]
+    struct SigInfo {
+        si_signo: i32,
+        _rest: [u8; 124],
+    }
+
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
+        #[cfg(target_os = "linux")]
         fn getppid() -> i32;
         #[cfg(target_os = "linux")]
         fn prctl(option: i32, ...) -> i32;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
+        fn waitid(idtype: i32, id: u32, infop: *mut SigInfo, options: i32) -> i32;
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Every `kill(-pgid, sig)` this thread's containments issued, for the unit tests.
+        pub static GROUP_SIGNALS: std::cell::RefCell<Vec<(i32, i32)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// `kill(-pgid, sig)`; the only place this module signals a process group.
+    fn signal_group(pgid: i32, sig: i32) -> i32 {
+        debug_assert!(pgid > 1);
+        #[cfg(test)]
+        GROUP_SIGNALS.with(|log| log.borrow_mut().push((pgid, sig)));
+        // SAFETY: `kill` has no pointer arguments; callers guarantee `pgid > 1`, so this never
+        // targets our own group (0) or every process (-1).
+        unsafe { kill(-pgid, sig) }
+    }
+
+    /// Whether `child` has exited, *without* reaping it: `Some(true)` means it is now a zombie
+    /// that still pins its pid (and so its process-group id). `None` on targets without a
+    /// non-reaping wait, where the caller must reap and give up the group.
+    pub fn leader_exited(child: &Child) -> std::io::Result<Option<bool>> {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
+        {
+            use wait_flags::*;
+            let mut info = SigInfo {
+                si_signo: 0,
+                _rest: [0; 124],
+            };
+            // SAFETY: `info` is writable storage at least as large as `siginfo_t`; WNOWAIT
+            // leaves the child waitable, so `Child::try_wait` still reaps it later.
+            let rc = unsafe { waitid(P_PID, child.id(), &mut info, WEXITED | WNOHANG | WNOWAIT) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // With WNOHANG and nothing to report, `si_signo` stays zero; otherwise SIGCHLD.
+            Ok(Some(info.si_signo != 0))
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
+        {
+            let _ = child;
+            Ok(None)
+        }
     }
 
     /// Puts the child in a fresh process group (`setpgid(0, 0)`) so the whole tree it spawns can be
@@ -292,8 +384,17 @@ mod platform {
             // async-signal-safe syscalls `prctl` and `getppid`; it allocates nothing.
             unsafe {
                 cmd.pre_exec(move || {
-                    // SAFETY: `PR_SET_PDEATHSIG` takes one integer signal argument.
-                    if prctl(PR_SET_PDEATHSIG, SIGKILL as std::ffi::c_ulong) != 0 {
+                    // SAFETY: `PR_SET_PDEATHSIG` takes one integer signal argument; the unused
+                    // trailing arguments are passed as zero so variadic wrappers read defined values.
+                    let zero: std::ffi::c_ulong = 0;
+                    if prctl(
+                        PR_SET_PDEATHSIG,
+                        SIGKILL as std::ffi::c_ulong,
+                        zero,
+                        zero,
+                        zero,
+                    ) != 0
+                    {
                         return Err(std::io::Error::last_os_error());
                     }
                     // The parent may have died between fork and prctl; then no signal would come.
@@ -309,9 +410,14 @@ mod platform {
 
     /// Owns the child's process group. Killing it reaches every descendant that stayed in the
     /// group, including grandchildren that inherited the LSP pipes.
+    ///
+    /// The pgid is the direct child's pid, so it is only safe to signal while that child is
+    /// unreaped (running or a zombie). Once [`Self::leader_reaped`] is called the group is
+    /// released and nothing here signals it again, so pid reuse cannot redirect a kill.
     pub struct ProcessContainment {
         pgid: i32,
         killed: bool,
+        reaped: bool,
     }
 
     impl ProcessContainment {
@@ -327,29 +433,40 @@ mod platform {
             Ok(Self {
                 pgid,
                 killed: false,
+                reaped: false,
             })
         }
 
-        /// Sends SIGKILL to the whole process group (`kill(-pgid, SIGKILL)`).
+        /// Sends SIGKILL to the whole process group (`kill(-pgid, SIGKILL)`). Must be called
+        /// before the group leader is reaped; afterwards it does nothing.
         pub fn terminate_and_close(&mut self) {
-            if !self.killed {
+            if !self.killed && !self.reaped {
                 self.killed = true;
-                // SAFETY: `kill` has no pointer arguments; `pgid > 1` so this never targets
-                // our own group (0) or every process (-1).
-                let _ = unsafe { kill(-self.pgid, SIGKILL) };
+                let _ = signal_group(self.pgid, SIGKILL);
             }
+        }
+
+        /// Records that the group leader (the direct child) has been reaped. Its pid, and so
+        /// the pgid, may be reused from now on, so the group is never signalled again.
+        pub fn leader_reaped(&mut self) {
+            self.reaped = true;
         }
 
         /// True while any member of the group (including unreaped zombies) still exists.
         fn group_alive(&self) -> bool {
-            // SAFETY: signal 0 only performs the existence/permission check.
-            let rc = unsafe { kill(-self.pgid, 0) };
+            // Signal 0 only performs the existence/permission check, so even a reused pgid
+            // could at worst lengthen the bounded wait below, never hurt another process.
+            let rc = signal_group(self.pgid, 0);
             rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
         }
 
         /// Waits (bounded) until every process of the killed group is gone. Call after the
         /// direct child has been reaped; orphaned grandchildren are reaped by init/subreaper.
+        /// Killed members still pin the pgid until they are gone, so this probes our group.
         pub fn wait_group_exit(&self) -> bool {
+            if !self.killed {
+                return true;
+            }
             let deadline = Instant::now() + GROUP_EXIT_WAIT;
             loop {
                 if !self.group_alive() {
@@ -364,12 +481,14 @@ mod platform {
     }
 
     impl Drop for ProcessContainment {
-        /// Matches Windows `KILL_ON_JOB_CLOSE`: descendants still running when the supervisor
-        /// goes away (e.g. after a clean LSP `exit`) are killed with the group.
+        /// Matches Windows `KILL_ON_JOB_CLOSE` while the leader is unreaped. After the leader
+        /// was reaped (clean shutdown or forced termination) this is a no-op: the pgid is no
+        /// longer pinned and could belong to an unrelated group.
         fn drop(&mut self) {
-            if !self.killed {
+            // No `wait_group_exit` here: the unreaped leader keeps the group visible until its
+            // owner reaps it, so waiting would always run into the timeout.
+            if !self.killed && !self.reaped {
                 self.terminate_and_close();
-                let _ = self.wait_group_exit();
             }
         }
     }
@@ -394,6 +513,11 @@ pub struct ChildSupervisor {
 }
 
 impl ChildSupervisor {
+    /// Spawns `cmd` as a contained LSP child.
+    ///
+    /// On Linux the child gets `PR_SET_PDEATHSIG(SIGKILL)`, which fires when the *thread* that
+    /// called `spawn` exits, not only when the process does. Spawn (and drop) the supervisor
+    /// on a thread that outlives it, or the server is killed when that thread finishes.
     pub fn spawn(mut cmd: Command, config: &EditorConfig) -> Result<Self, EditorError> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -459,7 +583,8 @@ impl ChildSupervisor {
                         }
                     },
                     Err(e) => {
-                        let _ = stdout_tx.send(StdoutMsg::Error(EditorError::IoError(e.to_string())));
+                        let _ =
+                            stdout_tx.send(StdoutMsg::Error(EditorError::IoError(e.to_string())));
                         break;
                     }
                 }
@@ -515,9 +640,10 @@ impl ChildSupervisor {
             ));
         }
         let encoded = encode_lsp_message(msg)?;
-        let stdin = self.stdin.as_mut().ok_or_else(|| {
-            EditorError::ProcessError("child stdin already closed".to_string())
-        })?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| EditorError::ProcessError("child stdin already closed".to_string()))?;
         stdin.write_all(&encoded)?;
         stdin.flush()?;
         Ok(())
@@ -619,7 +745,7 @@ impl ChildSupervisor {
 
         let deadline = Instant::now() + timeout;
         loop {
-            match self.child.try_wait() {
+            match self.poll_exit() {
                 Ok(Some(status)) => {
                     self.terminated = true;
                     if let Some(h) = self.stdout_thread.take() {
@@ -661,6 +787,36 @@ impl ChildSupervisor {
         }
     }
 
+    /// Non-blocking exit check that reaps the child once it has exited.
+    ///
+    /// On Unix the exit is first detected without reaping, then leftover members of the
+    /// process group (detached helpers, pipe-holding grandchildren) are killed while the zombie
+    /// leader still pins the pgid, and only then is the leader reaped. This matches Windows
+    /// `KILL_ON_JOB_CLOSE`, keeps the reader-thread joins from hanging on a helper that holds
+    /// stdout, and means the group is never signalled after its pid could be reused.
+    #[cfg(not(windows))]
+    fn poll_exit(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match platform::leader_exited(&self.child)? {
+            Some(false) => return Ok(None),
+            Some(true) => self.containment.terminate_and_close(),
+            // No non-reaping wait on this target: reap below and give the group up unkilled.
+            None => {}
+        }
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.containment.leader_reaped();
+            let _ = self.containment.wait_group_exit();
+        }
+        Ok(status)
+    }
+
+    /// Non-blocking exit check that reaps the child once it has exited. The job handle is
+    /// immune to pid reuse, so the job (and leftover descendants) is closed on drop.
+    #[cfg(windows)]
+    fn poll_exit(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
     /// Terminates child and all descendant processes BEFORE joining stdout/stderr reader threads
     /// so pipe-holding descendants unblock immediately without hanging.
     pub fn force_terminate(&mut self) {
@@ -675,7 +831,10 @@ impl ChildSupervisor {
         let _ = self.child.wait();
         // The group leader is reaped now; wait (bounded) for killed grandchildren to disappear.
         #[cfg(not(windows))]
-        let _ = self.containment.wait_group_exit();
+        {
+            self.containment.leader_reaped();
+            let _ = self.containment.wait_group_exit();
+        }
 
         if let Some(h) = self.stdout_thread.take() {
             let _ = h.join();
@@ -689,5 +848,98 @@ impl ChildSupervisor {
 impl Drop for ChildSupervisor {
     fn drop(&mut self) {
         self.force_terminate();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::platform::{GROUP_SIGNALS, ProcessContainment};
+    use super::*;
+
+    const SIGKILL: i32 = 9;
+
+    fn take_signals() -> Vec<(i32, i32)> {
+        GROUP_SIGNALS.with(|log| std::mem::take(&mut *log.borrow_mut()))
+    }
+
+    /// Minimal LSP server in `sh`: answers `initialize` (id 1) and `shutdown` (id 2), then exits
+    /// cleanly once stdin closes.
+    fn clean_server() -> Command {
+        let script = concat!(
+            "b1='{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}'\n",
+            "b2='{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}'\n",
+            "printf 'Content-Length: %d\\r\\n\\r\\n%s' ${#b1} \"$b1\"\n",
+            "printf 'Content-Length: %d\\r\\n\\r\\n%s' ${#b2} \"$b2\"\n",
+            "cat >/dev/null\n",
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    /// After a clean shutdown has reaped the group leader, dropping the supervisor must not
+    /// signal the (now reusable) pgid at all; the only SIGKILL went out while the zombie leader
+    /// still pinned it.
+    #[test]
+    fn drop_after_clean_shutdown_never_signals_reaped_pgid() {
+        let _ = take_signals();
+        let mut sup = ChildSupervisor::spawn(clean_server(), &EditorConfig::default()).unwrap();
+        let pgid = sup.id() as i32;
+        let mut sess = LspSession::new();
+        let (init_id, init_req) = sess.begin_initialize(None);
+        sup.send_message(&init_req).unwrap();
+        sup.recv_response(&mut sess, init_id, Duration::from_secs(15))
+            .unwrap();
+        sup.shutdown_and_wait(&mut sess, Duration::from_secs(10))
+            .expect("clean shutdown");
+
+        let during = take_signals();
+        assert_eq!(
+            during.iter().filter(|s| **s == (pgid, SIGKILL)).count(),
+            1,
+            "leftover group killed exactly once, before the leader was reaped: {during:?}"
+        );
+
+        drop(sup);
+        assert_eq!(
+            take_signals(),
+            Vec::<(i32, i32)>::new(),
+            "drop must not signal pgid {pgid} after its leader was reaped"
+        );
+    }
+
+    /// `ProcessContainment::drop` kills the group while the leader is unreaped and is a no-op
+    /// once `leader_reaped` has been recorded.
+    #[test]
+    fn containment_drop_signals_only_while_leader_unreaped() {
+        let _ = take_signals();
+
+        let mut live = Command::new("/bin/sh");
+        live.args(["-c", "sleep 300"]);
+        platform::prepare(&mut live);
+        let mut child = live.spawn().unwrap();
+        let pgid = child.id() as i32;
+        drop(ProcessContainment::attach(&child).unwrap());
+        let signals = take_signals();
+        assert!(
+            signals.contains(&(pgid, SIGKILL)),
+            "drop with an unreaped leader kills the group: {signals:?}"
+        );
+        assert!(!child.wait().unwrap().success());
+
+        let mut quick = Command::new("/bin/sh");
+        quick.args(["-c", "exit 0"]);
+        platform::prepare(&mut quick);
+        let mut child = quick.spawn().unwrap();
+        let mut containment = ProcessContainment::attach(&child).unwrap();
+        assert!(child.wait().unwrap().success());
+        containment.leader_reaped();
+        containment.terminate_and_close();
+        drop(containment);
+        assert_eq!(
+            take_signals(),
+            Vec::<(i32, i32)>::new(),
+            "nothing may signal a group whose leader was reaped"
+        );
     }
 }

@@ -782,6 +782,18 @@ impl RayQueryService {
                         "update_tlas_instances exceeded initial max_instances".to_owned(),
                     ));
                 }
+                // Validate before touching `tlas_pkg`/`instance_count` so a rejected update
+                // leaves the previous TLAS state intact.
+                if instances.is_empty() {
+                    return Err(GpuError::InvalidInput(
+                        "update_tlas_instances needs at least one instance".to_owned(),
+                    ));
+                }
+                if instances.iter().any(|inst| inst.mesh_id as usize >= blases.len()) {
+                    return Err(GpuError::InvalidInput(
+                        "update_tlas_instances mesh_id out of range".to_owned(),
+                    ));
+                }
                 for (i, slot) in tlas_pkg.get_mut_slice(0..tlas_pkg.get().len()).unwrap().iter_mut().enumerate() {
                     if let Some(inst) = instances.get(i) {
                         *slot = Some(wgpu::TlasInstance::new(

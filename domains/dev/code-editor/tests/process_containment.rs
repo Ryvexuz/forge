@@ -26,15 +26,27 @@ fn probe(pid: i32) -> Option<i32> {
     }
 }
 
-fn scratch_file(tag: &str) -> PathBuf {
+/// Per-test scratch directory holding the grandchild pid file; removed when dropped.
+struct Scratch {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn scratch_file(tag: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!(
         "code-editor-containment-{}-{tag}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("grandchild.pid");
-    let _ = std::fs::remove_file(&path);
-    path
+    let file = dir.join("grandchild.pid");
+    let _ = std::fs::remove_file(&file);
+    Scratch { dir, file }
 }
 
 /// Reads the grandchild pid the shell wrote, waiting up to 10 s for it to appear.
@@ -80,12 +92,13 @@ fn assert_gone(pid: i32, what: &str) {
 
 #[test]
 fn force_terminate_on_timeout_kills_child_and_grandchild() {
-    let pid_file = scratch_file("timeout");
+    let scratch = scratch_file("timeout");
+    let pid_file = &scratch.file;
     let start = Instant::now();
-    let mut sup = ChildSupervisor::spawn(pipe_holding_tree(&pid_file), &EditorConfig::default())
+    let mut sup = ChildSupervisor::spawn(pipe_holding_tree(pid_file), &EditorConfig::default())
         .expect("spawn sh");
     let child = sup.id() as i32;
-    let grandchild = read_pid(&pid_file);
+    let grandchild = read_pid(pid_file);
     assert_eq!(probe(child), None, "child alive before termination");
     assert_eq!(
         probe(grandchild),
@@ -121,35 +134,48 @@ fn force_terminate_on_timeout_kills_child_and_grandchild() {
 
 #[test]
 fn dropping_supervisor_kills_child_and_grandchild() {
-    let pid_file = scratch_file("drop");
-    let sup = ChildSupervisor::spawn(pipe_holding_tree(&pid_file), &EditorConfig::default())
+    let scratch = scratch_file("drop");
+    let pid_file = &scratch.file;
+    let sup = ChildSupervisor::spawn(pipe_holding_tree(pid_file), &EditorConfig::default())
         .expect("spawn sh");
     let child = sup.id() as i32;
-    let grandchild = read_pid(&pid_file);
+    let grandchild = read_pid(pid_file);
     assert_eq!(probe(grandchild), None, "grandchild alive before drop");
     drop(sup);
     assert_gone(child, "child");
     assert_gone(grandchild, "grandchild");
 }
 
-/// A server that exits cleanly after `shutdown`/`exit` but left a detached helper running: the
-/// helper is still killed when the supervisor goes away (Windows does this via KILL_ON_JOB_CLOSE).
-#[test]
-fn clean_shutdown_then_drop_kills_leftover_grandchild() {
-    let pid_file = scratch_file("clean");
-    let script = concat!(
-        "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > \"$0\"\n",
-        "b1='{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\"}}}'\n",
-        "b2='{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}'\n",
-        "printf 'Content-Length: %d\\r\\n\\r\\n%s' ${#b1} \"$b1\"\n",
-        "printf 'Content-Length: %d\\r\\n\\r\\n%s' ${#b2} \"$b2\"\n",
-        "cat >/dev/null\n",
+/// `sh` LSP server that answers `initialize` and `shutdown`, exits cleanly when stdin closes,
+/// and first starts a 300 s helper (`helper_redirect` decides whether it keeps the LSP pipes).
+fn clean_server_with_helper(pid_file: &Path, helper_redirect: &str) -> Command {
+    let script = format!(
+        concat!(
+            "sleep 300 {} & echo $! > \"$0\"\n",
+            "b1='{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"capabilities\":{{\"positionEncoding\":\"utf-8\"}}}}}}'\n",
+            "b2='{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}}'\n",
+            "printf 'Content-Length: %d\\r\\n\\r\\n%s' ${{#b1}} \"$b1\"\n",
+            "printf 'Content-Length: %d\\r\\n\\r\\n%s' ${{#b2}} \"$b2\"\n",
+            "cat >/dev/null\n",
+        ),
+        helper_redirect
     );
     let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", script]).arg(&pid_file);
+    cmd.args(["-c", &script]).arg(pid_file);
+    cmd
+}
+
+/// Runs initialize + clean shutdown; returns the supervisor, child pid, helper pid and how long
+/// `shutdown_and_wait` took.
+fn run_clean_shutdown(cmd: Command, pid_file: &Path) -> (ChildSupervisor, i32, i32, Duration) {
     let mut sup = ChildSupervisor::spawn(cmd, &EditorConfig::default()).expect("spawn sh");
     let child = sup.id() as i32;
-    let grandchild = read_pid(&pid_file);
+    let grandchild = read_pid(pid_file);
+    assert_eq!(
+        process_group(grandchild),
+        child,
+        "helper stays in the child's group"
+    );
 
     let mut sess = LspSession::new();
     let (init_id, init_req) = sess.begin_initialize(None);
@@ -157,17 +183,40 @@ fn clean_shutdown_then_drop_kills_leftover_grandchild() {
     sup.recv_response(&mut sess, init_id, Duration::from_secs(15))
         .unwrap();
     assert_eq!(sess.encoding(), PositionEncoding::Utf8);
+    let start = Instant::now();
     sup.shutdown_and_wait(&mut sess, Duration::from_secs(10))
         .expect("clean shutdown");
-    assert_gone(child, "child after clean exit");
-    assert_eq!(
-        probe(grandchild),
-        None,
-        "detached helper outlives the clean exit"
-    );
+    (sup, child, grandchild, start.elapsed())
+}
 
+/// A server that exits cleanly after `shutdown`/`exit` but left a detached helper running: the
+/// helper is killed while the exited server is still an unreaped zombie pinning the process
+/// group id, then the server is reaped (Windows does the same via KILL_ON_JOB_CLOSE). Nothing
+/// is signalled after the reap, so dropping the supervisor afterwards is harmless.
+#[test]
+fn clean_shutdown_kills_leftover_grandchild_while_leader_is_zombie() {
+    let scratch = scratch_file("clean");
+    let cmd = clean_server_with_helper(&scratch.file, "</dev/null >/dev/null 2>&1");
+    let (sup, child, grandchild, _) = run_clean_shutdown(cmd, &scratch.file);
+    assert_gone(child, "child after clean exit");
+    assert_gone(grandchild, "detached helper after clean shutdown");
     drop(sup);
-    assert_gone(grandchild, "detached helper after drop");
+}
+
+/// A helper that still holds the LSP stdout/stderr pipes after the server exits cleanly used to
+/// block the reader-thread joins until it exited on its own; it is now killed before the joins.
+#[test]
+fn clean_shutdown_does_not_hang_on_pipe_holding_grandchild() {
+    let scratch = scratch_file("clean-pipes");
+    let cmd = clean_server_with_helper(&scratch.file, "");
+    let (sup, child, grandchild, took) = run_clean_shutdown(cmd, &scratch.file);
+    assert_gone(child, "child after clean exit");
+    assert_gone(grandchild, "pipe-holding helper after clean shutdown");
+    assert!(
+        took < Duration::from_secs(5),
+        "shutdown must not wait for the 300 s helper (took {took:?})"
+    );
+    drop(sup);
 }
 
 /// `/proc/<pid>/stat` state, or `None` once the pid is fully gone.
@@ -180,16 +229,17 @@ fn proc_state(pid: i32) -> Option<char> {
 /// editor crashes), `PR_SET_PDEATHSIG` makes the kernel SIGKILL the server.
 #[test]
 fn spawning_thread_death_kills_child_via_pdeathsig() {
-    let pid_file = scratch_file("pdeathsig");
+    let scratch = scratch_file("pdeathsig");
+    let pid_file = &scratch.file;
     let (child, grandchild) = std::thread::spawn({
         let pid_file = pid_file.clone();
         move || {
-            let sup =
-                ChildSupervisor::spawn(pipe_holding_tree(&pid_file), &EditorConfig::default())
-                    .expect("spawn sh");
+            let pid_file = &pid_file;
+            let sup = ChildSupervisor::spawn(pipe_holding_tree(pid_file), &EditorConfig::default())
+                .expect("spawn sh");
             let child = sup.id() as i32;
             // Wait until the shell is fully running before this thread "crashes".
-            let grandchild = read_pid(&pid_file);
+            let grandchild = read_pid(pid_file);
             // Simulate a crash: no Drop, no termination.
             std::mem::forget(sup);
             (child, grandchild)

@@ -152,6 +152,8 @@ fn ray_query_picking_and_tlas_updates_are_sync_hazard_free_under_vkval() {
         std::env::set_var("WGPU_VALIDATION", "1");
         // wgpu 24 gates VK_EXT_debug_utils (the layer's message callback) on DEBUG.
         std::env::set_var("WGPU_DEBUG", "1");
+        // An ambient message filter could hide the very SYNC-HAZARD reports this test counts.
+        std::env::set_var("VK_LAYER_MESSAGE_ID_FILTER", "");
     }
     log::set_logger(&ValidationLogger).expect("set logger");
     log::set_max_level(log::LevelFilter::Info);
