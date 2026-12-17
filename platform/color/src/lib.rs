@@ -11,3 +11,5 @@ pub mod ocio_lut;
 pub mod ocio_native;
 pub mod reference;
 pub mod service;
+
+pub use service::{ColorPipeline, ColorPipelineBackend, ColorPipelineSpec};

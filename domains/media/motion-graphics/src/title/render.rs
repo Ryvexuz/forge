@@ -1,4 +1,7 @@
 use super::Title;
+use crate::scene::{LayerContent, MotionComp, MotionLayer, Transform2D};
+use crate::shaped_text::{GlyphAnimator, ShapedTextStyle};
+use crate::trim::{TrimMode, TrimPath};
 use color::linear::{linear_to_srgb_u8, srgb_to_linear_f32};
 use mediaio::{
     video::VideoFrame,
@@ -15,6 +18,7 @@ use vector2d::{
     path::{FillRule, Path},
     render::render,
     scene::{DrawCmd, PaintRef, Scene},
+    stroke::StrokeStyle,
 };
 
 struct Card {
@@ -242,5 +246,183 @@ impl Title {
             }
         }
         Ok(())
+    }
+
+    /// Lowers this title card at time `at` into a unified multi-layer [`MotionComp`]
+    /// using `vector2d` Bezier/trim-path shapes and `text::shape_run` shaped text layers.
+    pub fn to_motion_comp(
+        &self,
+        at: Time,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<MotionComp>, String> {
+        if !(160..=3840).contains(&width)
+            || !(90..=2160).contains(&height)
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+        {
+            return Err("expected even 160x90 to 3840x2160 canvas".into());
+        }
+        if at.0 < self.spec.start_tick {
+            return Ok(None);
+        }
+        let local = at.0 - self.spec.start_tick;
+        if local >= self.duration().0 {
+            return Ok(None);
+        }
+        let amount = self
+            .motion
+            .evaluate(local as f64)
+            .map_err(|e| format!("title curve: {e:?}"))?;
+        let orbit = self.phase(local)?;
+        if amount == 0.0 {
+            return Ok(None);
+        }
+
+        let h = ((height / 4).min(width / 6).min(256)) & !1;
+        let left = (width / 15) & !1;
+        let up = (amount as f32 * h as f32 * 0.28).round() as u32;
+        let top = (height - h - height / 16 - up) & !1;
+        let scale = f64::from(h);
+
+        let dur_s = (self.duration().0 as f64 / timeline::time::TICKS_PER_SECOND as f64).max(1e-3);
+        let mut comp = MotionComp::new(width as usize, height as usize, 3840, 64, 256, dur_s)
+            .map_err(|e| e.to_string())?;
+        comp.set_background([0, 0, 0, 0]);
+        comp.add_font(self.face.clone());
+
+        let card_xform = Transform2D {
+            tx: f64::from(left),
+            ty: f64::from(top),
+            sx: scale,
+            sy: scale,
+            rot_rad: 0.0,
+        };
+
+        let mut next_id = 0_usize;
+        let mut add_fill = |path: Path, rgba: [u8; 4], trim: TrimPath| -> Result<(), String> {
+            let id = next_id;
+            next_id += 1;
+            comp.add_layer(MotionLayer {
+                id,
+                parent: None,
+                transform: card_xform,
+                tx_expr: None,
+                ty_expr: None,
+                content: LayerContent::VectorPath {
+                    path,
+                    trim,
+                    trim_start_expr: None,
+                    trim_end_expr: None,
+                    trim_offset_expr: None,
+                    fill_rgba: Some(rgba),
+                    fill_rule: FillRule::NonZero,
+                    stroke_rgba: None,
+                    stroke_style: StrokeStyle::default(),
+                    opacity: amount,
+                },
+            })
+            .map_err(|e| e.to_string())
+        };
+
+        let ink = [11, 27, 46, 255];
+        let ocean = [107, 226, 209, 255];
+        let gold = [255, 174, 79, 255];
+        let full = TrimPath::default();
+
+        add_fill(rectangle(0., 0., 4., 1.), ink, full)?;
+        add_fill(disc(0.51, 0.48 - 0.055 * orbit as f32, 0.277), gold, full)?;
+        add_fill(rectangle(0.12, 0.55, 0.78, 0.4), ink, full)?;
+        for (i, length) in [0.74_f32, 0.58, 0.36].into_iter().enumerate() {
+            add_fill(
+                rectangle(
+                    0.51 - length * 0.5 + 0.018 * orbit as f32,
+                    0.56 + i as f32 * 0.092,
+                    length,
+                    0.035,
+                ),
+                ocean,
+                full,
+            )?;
+        }
+        add_fill(rectangle(0.94, 0.22, 0.008, 0.56), ocean, full)?;
+
+        // Progress stroke animated with trim-path end = amount.
+        let mut prog_path = Path::new();
+        prog_path.move_to(0.0, 0.984);
+        prog_path.line_to(4.0, 0.984);
+        let prog_id = next_id;
+        next_id += 1;
+        comp.add_layer(MotionLayer {
+            id: prog_id,
+            parent: None,
+            transform: card_xform,
+            tx_expr: None,
+            ty_expr: None,
+            content: LayerContent::VectorPath {
+                path: prog_path,
+                trim: TrimPath::new(0.0, amount, 0.0, TrimMode::Sequential),
+                trim_start_expr: None,
+                trim_end_expr: None,
+                trim_offset_expr: None,
+                fill_rgba: None,
+                fill_rule: FillRule::NonZero,
+                stroke_rgba: Some(gold),
+                stroke_style: StrokeStyle {
+                    width: 0.032,
+                    ..StrokeStyle::default()
+                },
+                opacity: amount,
+            },
+        })
+        .map_err(|e| e.to_string())?;
+
+        // Heading and caption as shaped text layers in pixel space.
+        let static_anim = GlyphAnimator {
+            stagger_per_glyph: 0.0,
+            anim_duration: 1.0,
+            start_opacity: 1.0,
+            end_opacity: 1.0,
+            ..GlyphAnimator::default()
+        };
+        for (text_str, baseline_norm, em_norm, spacing_norm, rgba) in [
+            (
+                &self.spec.heading,
+                0.555_f64,
+                0.51_f64,
+                0.035_f64,
+                [255, 246, 221, 255],
+            ),
+            (&self.spec.caption, 0.805_f64, 0.205_f64, 0.20_f64, ocean),
+        ] {
+            let id = next_id;
+            next_id += 1;
+            let mut style = ShapedTextStyle::new(text_str.clone(), em_norm * scale, rgba);
+            style.animator = GlyphAnimator {
+                start_tracking: spacing_norm * em_norm * scale,
+                end_tracking: spacing_norm * em_norm * scale,
+                ..static_anim
+            };
+            comp.add_layer(MotionLayer {
+                id,
+                parent: None,
+                transform: Transform2D {
+                    tx: f64::from(left) + 1.08 * scale,
+                    ty: f64::from(top) + baseline_norm * scale,
+                    sx: 1.0,
+                    sy: 1.0,
+                    rot_rad: 0.0,
+                },
+                tx_expr: None,
+                ty_expr: None,
+                content: LayerContent::ShapedText {
+                    style,
+                    opacity: amount,
+                },
+            })
+            .map_err(|e| e.to_string())?;
+        }
+
+        Ok(Some(comp))
     }
 }

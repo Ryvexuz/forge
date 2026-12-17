@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#  define _GNU_SOURCE
+#endif
 #define BSW_USD_BRIDGE_EXPORTS
 #include "bsw_usd_c_abi.h"
 
@@ -64,6 +67,9 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#else
+#  include <dlfcn.h>
+#  include <sys/stat.h>
 #endif
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -92,6 +98,53 @@ void ensure_plugins_registered() {
                     PlugRegistry::GetInstance().RegisterPlugins(dir + "\\usd");
                 }
             }
+        }
+#else
+        auto dir_exists = [](const std::string& p) -> bool {
+            struct stat st {};
+            return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+        };
+        auto dirname_of = [](const std::string& p) -> std::string {
+            const auto slash = p.find_last_of('/');
+            return (slash == std::string::npos || slash == 0) ? std::string() : p.substr(0, slash);
+        };
+
+        std::vector<std::string> plug_paths;
+        auto push_if_dir = [&](const std::string& p) {
+            if (!p.empty() && dir_exists(p) &&
+                std::find(plug_paths.begin(), plug_paths.end(), p) == plug_paths.end()) {
+                plug_paths.push_back(p);
+            }
+        };
+
+        // Locate the loaded OpenUSD runtime (`libusd_plug.so`) so plugins are discovered
+        // relative to the SDK prefix even when the bridge `.so` lives in a sidecar directory
+        // (e.g. `shared/native/bridges/openusd-native/`).
+        Dl_info plug_info{};
+        if (dladdr(reinterpret_cast<const void*>(&PlugRegistry::GetInstance), &plug_info) != 0 &&
+            plug_info.dli_fname != nullptr && plug_info.dli_fname[0] != '\0') {
+            const std::string lib_dir = dirname_of(plug_info.dli_fname);
+            if (!lib_dir.empty()) {
+                push_if_dir(lib_dir + "/usd");
+                const std::string sdk_root = dirname_of(lib_dir);
+                if (!sdk_root.empty()) {
+                    push_if_dir(sdk_root + "/plugin/usd");
+                }
+            }
+        }
+
+        // Fallback: also probe beside the bridge shared library itself if plugins are co-located.
+        Dl_info bridge_info{};
+        if (dladdr(reinterpret_cast<const void*>(&ensure_plugins_registered), &bridge_info) != 0 &&
+            bridge_info.dli_fname != nullptr && bridge_info.dli_fname[0] != '\0') {
+            const std::string bridge_dir = dirname_of(bridge_info.dli_fname);
+            if (!bridge_dir.empty()) {
+                push_if_dir(bridge_dir + "/usd");
+            }
+        }
+
+        if (!plug_paths.empty()) {
+            PlugRegistry::GetInstance().RegisterPlugins(plug_paths);
         }
 #endif
     });
@@ -722,7 +775,15 @@ BSW_USD_API BswUsdBackendInfoC bsw_usd_backend_info(void) {
     BswUsdBackendInfoC info{};
     info.abi_version = BSW_USD_C_ABI_VERSION;
     info.pxr_version = PXR_VERSION;
+#if defined(_WIN32)
     info.sdk_name = "Pixar OpenUSD C++ (conda-forge win-64)";
+#elif defined(__linux__)
+    info.sdk_name = "Pixar OpenUSD C++ (linux-x86_64)";
+#elif defined(__APPLE__)
+    info.sdk_name = "Pixar OpenUSD C++ (macos)";
+#else
+    info.sdk_name = "Pixar OpenUSD C++";
+#endif
     info.sdk_version = "26.08";
     info.supports_materialx = 1;
     info.supports_hydra = 1;
@@ -791,9 +852,9 @@ BSW_USD_API int32_t bsw_usd_load_render_scene(
     std::vector<UsdSkelRoot> skel_roots;
     std::vector<UsdSkelSkeleton> standalone_skels;
 
-    const auto predicate = options->traverse_instance_proxies
+    const Usd_PrimFlagsPredicate predicate = options->traverse_instance_proxies
         ? UsdTraverseInstanceProxies()
-        : UsdPrimDefaultPredicate;
+        : Usd_PrimFlagsPredicate(UsdPrimDefaultPredicate);
 
     for (const UsdPrim& prim : stage->Traverse(predicate)) {
         const std::string ppath = prim.GetPath().GetString();
