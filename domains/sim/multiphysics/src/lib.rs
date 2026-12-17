@@ -4,8 +4,10 @@ pub mod config;
 mod coupled;
 pub mod solver;
 mod thermal_box;
+mod thermo_elastic;
 
 pub use thermal_box::{AxialRestraint, ThermalBox, ThermalStudy};
+pub use thermo_elastic::{CoupledThermoElasticProblem, ThermoElasticSolution};
 
 pub use coupled::{
     BoundaryFace, ConvectiveFace, CoupledThermalProblem, EnergyBalance, ThermalGeometry,
