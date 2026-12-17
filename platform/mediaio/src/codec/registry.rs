@@ -28,6 +28,9 @@ fn env_is_truthy(key: &str) -> bool {
 pub struct CodecRegistry {
     policy: CodecPolicy,
     capabilities: Vec<CodecCapability>,
+    /// When set, the only backend this registry may probe, open or retry; every other backend
+    /// is reported as [`BackendStatus::DisabledByPolicy`] without being consulted.
+    only_backend: Option<CodecBackendId>,
 }
 
 impl CodecRegistry {
@@ -62,7 +65,79 @@ impl CodecRegistry {
         Self {
             policy,
             capabilities,
+            only_backend: None,
         }
+    }
+
+    /// Builds an isolated registry that consults only the registered `FfmpegRoyaltyFree`
+    /// backend (CPU-only LGPL FFmpeg).
+    ///
+    /// No other backend is probed, opened or retried, so building or using this registry never
+    /// loads GPU driver libraries or opens GPU device nodes. Excluded backends, including
+    /// explicit pins such as VA-API or the legacy FFmpeg build, are reported as
+    /// [`BackendStatus::DisabledByPolicy`]. H.264, HEVC and AAC decode are therefore unavailable.
+    /// The process-wide [`CodecRegistry::global`] and [`CodecRegistry::probe_with`] are unchanged.
+    #[must_use]
+    pub fn royalty_free_only() -> Self {
+        let policy = CodecPolicy {
+            force_software_ffmpeg: true,
+            allow_cisco_openh264: false,
+        };
+        let only = CodecBackendId::FfmpegRoyaltyFree;
+        let mut capabilities = Vec::new();
+        for codec in VideoCodec::ALL {
+            for direction in [CodecDirection::Decode, CodecDirection::Encode] {
+                capabilities.push(probe_video_capability_filtered(
+                    codec,
+                    direction,
+                    policy,
+                    Some(only),
+                ));
+            }
+        }
+        for codec in AudioCodec::ALL {
+            for direction in [CodecDirection::Decode, CodecDirection::Encode] {
+                capabilities.push(probe_audio_capability_filtered(
+                    codec,
+                    direction,
+                    policy,
+                    Some(only),
+                ));
+            }
+        }
+        Self {
+            policy,
+            capabilities,
+            only_backend: Some(only),
+        }
+    }
+
+    /// The single backend this registry is restricted to, or `None` for the full
+    /// hardware-first order.
+    #[must_use]
+    pub const fn restricted_to(&self) -> Option<CodecBackendId> {
+        self.only_backend
+    }
+
+    fn admits(&self, backend: CodecBackendId) -> bool {
+        self.only_backend.is_none_or(|only| only == backend)
+    }
+
+    fn reject_excluded(
+        &self,
+        backend: CodecBackendId,
+        codec: CodecId,
+        direction: CodecDirection,
+    ) -> Result<(), CodecError> {
+        if self.admits(backend) {
+            return Ok(());
+        }
+        Err(CodecError::Unavailable {
+            codec,
+            direction,
+            attempts: vec![excluded_attempt(backend)],
+            guidance: availability_guidance(codec, direction, self.policy),
+        })
     }
 
     #[must_use]
@@ -131,6 +206,10 @@ impl CodecRegistry {
         let mut attempts = Vec::new();
         for &backend_id in video_selection_order(config.codec, CodecDirection::Decode, self.policy)
         {
+            if !self.admits(backend_id) {
+                attempts.push(excluded_attempt(backend_id));
+                continue;
+            }
             if let Some(entry) = find_backend(backend_id) {
                 let probe = (entry.probe_video)(config.codec, CodecDirection::Decode, self.policy);
                 if matches!(probe.status, BackendStatus::Available { .. })
@@ -189,6 +268,7 @@ impl CodecRegistry {
                 .map_err(CodecError::LimitsExceeded)?;
         }
         let codec_id = CodecId::Video(config.codec);
+        self.reject_excluded(backend, codec_id, CodecDirection::Decode)?;
         let entry =
             require_registered_backend(backend, codec_id, CodecDirection::Decode, self.policy)?;
         let probe = (entry.probe_video)(config.codec, CodecDirection::Decode, self.policy);
@@ -241,6 +321,10 @@ impl CodecRegistry {
         let mut attempts = Vec::new();
         for &backend_id in audio_selection_order(config.codec, CodecDirection::Decode, self.policy)
         {
+            if !self.admits(backend_id) {
+                attempts.push(excluded_attempt(backend_id));
+                continue;
+            }
             if let Some(entry) = find_backend(backend_id) {
                 let probe = (entry.probe_audio)(config.codec, CodecDirection::Decode, self.policy);
                 if matches!(probe.status, BackendStatus::Available { .. })
@@ -298,6 +382,7 @@ impl CodecRegistry {
                 .map_err(CodecError::LimitsExceeded)?;
         }
         let codec_id = CodecId::Audio(config.codec);
+        self.reject_excluded(backend, codec_id, CodecDirection::Decode)?;
         let entry =
             require_registered_backend(backend, codec_id, CodecDirection::Decode, self.policy)?;
         let probe = (entry.probe_audio)(config.codec, CodecDirection::Decode, self.policy);
@@ -336,7 +421,9 @@ impl CodecRegistry {
         config: &VideoStreamConfig,
     ) -> Result<Box<dyn VideoEncoder>, CodecError> {
         let order = video_selection_order(config.codec, CodecDirection::Encode, self.policy);
-        open_video_encoder_with_lookup(config, self.policy, order, find_backend)
+        open_video_encoder_filtered(config, self.policy, order, find_backend, |id| {
+            self.admits(id)
+        })
     }
 
     /// Opens an [`AudioEncoder`] using the deterministic priority order for `config.codec`.
@@ -345,19 +432,36 @@ impl CodecRegistry {
         config: &AudioStreamConfig,
     ) -> Result<Box<dyn AudioEncoder>, CodecError> {
         let order = audio_selection_order(config.codec, CodecDirection::Encode, self.policy);
-        open_audio_encoder_with_lookup(config, self.policy, order, find_backend)
+        open_audio_encoder_filtered(config, self.policy, order, find_backend, |id| {
+            self.admits(id)
+        })
     }
 }
 
+#[cfg(test)]
 fn open_video_encoder_with_lookup(
     config: &VideoStreamConfig,
     policy: CodecPolicy,
     order: &[CodecBackendId],
     lookup: impl Fn(CodecBackendId) -> Option<&'static BackendEntry>,
 ) -> Result<Box<dyn VideoEncoder>, CodecError> {
+    open_video_encoder_filtered(config, policy, order, lookup, |_| true)
+}
+
+fn open_video_encoder_filtered(
+    config: &VideoStreamConfig,
+    policy: CodecPolicy,
+    order: &[CodecBackendId],
+    lookup: impl Fn(CodecBackendId) -> Option<&'static BackendEntry>,
+    admits: impl Fn(CodecBackendId) -> bool,
+) -> Result<Box<dyn VideoEncoder>, CodecError> {
     let codec_id = CodecId::Video(config.codec);
     let mut attempts = Vec::new();
     for &backend_id in order {
+        if !admits(backend_id) {
+            attempts.push(excluded_attempt(backend_id));
+            continue;
+        }
         if let Some(entry) = lookup(backend_id) {
             let probe = (entry.probe_video)(config.codec, CodecDirection::Encode, policy);
             if matches!(probe.status, BackendStatus::Available { .. })
@@ -397,15 +501,30 @@ fn open_video_encoder_with_lookup(
     })
 }
 
+#[cfg(test)]
 fn open_audio_encoder_with_lookup(
     config: &AudioStreamConfig,
     policy: CodecPolicy,
     order: &[CodecBackendId],
     lookup: impl Fn(CodecBackendId) -> Option<&'static BackendEntry>,
 ) -> Result<Box<dyn AudioEncoder>, CodecError> {
+    open_audio_encoder_filtered(config, policy, order, lookup, |_| true)
+}
+
+fn open_audio_encoder_filtered(
+    config: &AudioStreamConfig,
+    policy: CodecPolicy,
+    order: &[CodecBackendId],
+    lookup: impl Fn(CodecBackendId) -> Option<&'static BackendEntry>,
+    admits: impl Fn(CodecBackendId) -> bool,
+) -> Result<Box<dyn AudioEncoder>, CodecError> {
     let codec_id = CodecId::Audio(config.codec);
     let mut attempts = Vec::new();
     for &backend_id in order {
+        if !admits(backend_id) {
+            attempts.push(excluded_attempt(backend_id));
+            continue;
+        }
         if let Some(entry) = lookup(backend_id) {
             let probe = (entry.probe_audio)(config.codec, CodecDirection::Encode, policy);
             if matches!(probe.status, BackendStatus::Available { .. })
@@ -457,6 +576,15 @@ fn require_registered_backend(
         attempts: vec![unregistered_attempt(backend, policy)],
         guidance: availability_guidance(codec, direction, policy),
     })
+}
+
+fn excluded_attempt(backend: CodecBackendId) -> BackendAttempt {
+    BackendAttempt {
+        backend,
+        status: BackendStatus::DisabledByPolicy,
+        detail: "excluded by the royalty-free-only registry (not probed)".into(),
+        version: None,
+    }
 }
 
 fn unregistered_attempt(backend: CodecBackendId, policy: CodecPolicy) -> BackendAttempt {
@@ -600,10 +728,21 @@ fn probe_video_capability(
     direction: CodecDirection,
     policy: CodecPolicy,
 ) -> CodecCapability {
+    probe_video_capability_filtered(codec, direction, policy, None)
+}
+
+fn probe_video_capability_filtered(
+    codec: VideoCodec,
+    direction: CodecDirection,
+    policy: CodecPolicy,
+    only: Option<CodecBackendId>,
+) -> CodecCapability {
     let mut attempts = Vec::new();
     let mut selected = None;
     for &backend_id in video_selection_order(codec, direction, policy) {
-        let attempt = if let Some(entry) = find_backend(backend_id) {
+        let attempt = if only.is_some_and(|o| o != backend_id) {
+            excluded_attempt(backend_id)
+        } else if let Some(entry) = find_backend(backend_id) {
             let probe = (entry.probe_video)(codec, direction, policy);
             if selected.is_none() && matches!(probe.status, BackendStatus::Available { .. }) {
                 selected = Some(backend_id);
@@ -632,10 +771,21 @@ fn probe_audio_capability(
     direction: CodecDirection,
     policy: CodecPolicy,
 ) -> CodecCapability {
+    probe_audio_capability_filtered(codec, direction, policy, None)
+}
+
+fn probe_audio_capability_filtered(
+    codec: AudioCodec,
+    direction: CodecDirection,
+    policy: CodecPolicy,
+    only: Option<CodecBackendId>,
+) -> CodecCapability {
     let mut attempts = Vec::new();
     let mut selected = None;
     for &backend_id in audio_selection_order(codec, direction, policy) {
-        let attempt = if let Some(entry) = find_backend(backend_id) {
+        let attempt = if only.is_some_and(|o| o != backend_id) {
+            excluded_attempt(backend_id)
+        } else if let Some(entry) = find_backend(backend_id) {
             let probe = (entry.probe_audio)(codec, direction, policy);
             if selected.is_none() && matches!(probe.status, BackendStatus::Available { .. }) {
                 selected = Some(backend_id);

@@ -53,6 +53,20 @@ fn registry_for(policy: Option<CodecPolicy>) -> CodecRegistry {
     }
 }
 
+/// Checks that `options.policy`, when set, agrees with an explicitly supplied registry.
+fn check_registry_policy(
+    registry: &CodecRegistry,
+    options: StreamReaderOptions,
+) -> Result<(), CodecError> {
+    match options.policy {
+        Some(p) if p != registry.policy() => Err(CodecError::Container(format!(
+            "StreamReaderOptions::policy {p:?} conflicts with the explicit registry's policy {:?}",
+            registry.policy()
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn find_track(
     demuxer: &Demuxer,
     kind: TrackKind,
@@ -149,11 +163,34 @@ impl VideoStreamReader {
         limits: &DecodeLimits,
         options: StreamReaderOptions,
     ) -> Result<Self, CodecError> {
+        Self::open_inner(path, limits, options, || registry_for(options.policy))
+    }
+
+    /// Opens a video track decoding only through `registry` (for example
+    /// [`CodecRegistry::royalty_free_only`]). The reader keeps a copy of `registry` and uses
+    /// it for every seek, rewind and decoder re-creation. `options.policy` must be `None` or
+    /// equal to the registry's policy; `options.backend` is still checked against `registry`.
+    pub fn open_with_registry(
+        registry: &CodecRegistry,
+        path: &Path,
+        limits: &DecodeLimits,
+        options: StreamReaderOptions,
+    ) -> Result<Self, CodecError> {
+        check_registry_policy(registry, options)?;
+        Self::open_inner(path, limits, options, || registry.clone())
+    }
+
+    fn open_inner(
+        path: &Path,
+        limits: &DecodeLimits,
+        options: StreamReaderOptions,
+        registry: impl FnOnce() -> CodecRegistry,
+    ) -> Result<Self, CodecError> {
         let demuxer = Demuxer::open_with_options(path, limits, DemuxerOptions::annexb())?;
         let track = find_track(&demuxer, TrackKind::Video, options.stream_index)?;
         checked_time_base(track.time_base)?;
         let config = demuxer.video_stream_config(track.stream_index, *limits)?;
-        let registry = registry_for(options.policy);
+        let registry = registry();
         let decoder = match options.backend {
             Some(b) => registry.open_video_decoder_with_backend(b, &config)?,
             None => registry.open_video_decoder(&config)?,
@@ -335,6 +372,29 @@ impl AudioStreamReader {
         limits: &DecodeLimits,
         options: StreamReaderOptions,
     ) -> Result<Self, CodecError> {
+        Self::open_inner(path, limits, options, || registry_for(options.policy))
+    }
+
+    /// Opens an audio track decoding only through `registry` (for example
+    /// [`CodecRegistry::royalty_free_only`]). The reader keeps a copy of `registry` and uses
+    /// it for every seek, rewind and decoder re-creation. `options.policy` must be `None` or
+    /// equal to the registry's policy; `options.backend` is still checked against `registry`.
+    pub fn open_with_registry(
+        registry: &CodecRegistry,
+        path: &Path,
+        limits: &DecodeLimits,
+        options: StreamReaderOptions,
+    ) -> Result<Self, CodecError> {
+        check_registry_policy(registry, options)?;
+        Self::open_inner(path, limits, options, || registry.clone())
+    }
+
+    fn open_inner(
+        path: &Path,
+        limits: &DecodeLimits,
+        options: StreamReaderOptions,
+        registry: impl FnOnce() -> CodecRegistry,
+    ) -> Result<Self, CodecError> {
         let demuxer = Self::open_demuxer(path, limits)?;
         let track = find_track(&demuxer, TrackKind::Audio, options.stream_index)?;
         checked_time_base(track.time_base)?;
@@ -344,7 +404,7 @@ impl AudioStreamReader {
                 "audio track has no sample rate".into(),
             ));
         }
-        let registry = registry_for(options.policy);
+        let registry = registry();
         let decoder = match options.backend {
             Some(b) => registry.open_audio_decoder_with_backend(b, &config)?,
             None => registry.open_audio_decoder(&config)?,
