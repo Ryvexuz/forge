@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::cst_index::index_cst_file;
+use crate::cst_index::index_cst_file_with_backend;
 use crate::lexer::{Lang, TokKind, Token, is_rust_keyword, tokenize};
+use crate::syntax::{SyntaxBackend, TreeSitterBackend};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
@@ -52,9 +53,15 @@ pub struct SemanticIndex {
 
 impl SemanticIndex {
     pub fn build(files: &[(&str, &str, Lang)]) -> Self {
+        Self::build_with_backend(files, &TreeSitterBackend)
+    }
+
+    /// Builds a [`SemanticIndex`] using a caller-supplied [`SyntaxBackend`] for
+    /// languages it supports (falling back to the lexical indexer for [`Lang::Ll`]).
+    pub fn build_with_backend(files: &[(&str, &str, Lang)], backend: &dyn SyntaxBackend) -> Self {
         let mut idx = Self::default();
         for &(path, src, lang) in files {
-            idx.index_file(path, src, lang);
+            idx.index_file_with_backend(path, src, lang, backend);
         }
         idx
     }
@@ -68,11 +75,17 @@ impl SemanticIndex {
         idx
     }
 
-    fn index_file(&mut self, path: &str, src: &str, lang: Lang) {
+    fn index_file_with_backend(
+        &mut self,
+        path: &str,
+        src: &str,
+        lang: Lang,
+        backend: &dyn SyntaxBackend,
+    ) {
         let module_scope = module_name_from_path(path);
         match lang {
             Lang::Rust | Lang::Python | Lang::Json => {
-                index_cst_file(self, path, src, lang, &module_scope);
+                index_cst_file_with_backend(self, path, src, lang, &module_scope, backend);
             }
             Lang::Ll => self.index_file_lexical(path, src, lang),
         }
@@ -143,9 +156,14 @@ impl SemanticIndex {
                     let name_tok = &tokens[name_idx];
                     let clean_name = name_tok.text.clone();
                     let is_entry = kind == SymbolKind::Function
-                        && (pending_pub || pending_test || clean_name == "main" || clean_name == "@main");
+                        && (pending_pub
+                            || pending_test
+                            || clean_name == "main"
+                            || clean_name == "@main");
                     let scope = match (&current_fn, kind) {
-                        (Some((fn_name, _)), SymbolKind::Local) => format!("{module_scope}::{fn_name}"),
+                        (Some((fn_name, _)), SymbolKind::Local) => {
+                            format!("{module_scope}::{fn_name}")
+                        }
                         _ => module_scope.clone(),
                     };
                     let id = self.definitions.len();
@@ -217,12 +235,9 @@ impl SemanticIndex {
                 _ => module_scope.clone(),
             };
 
-            if !is_def
-                && let Some(caller) = &enclosing
-            {
+            if !is_def && let Some(caller) = &enclosing {
                 let next_is_call = tokens.get(idx + 1).is_some_and(|t| t.text == "(");
-                let prev_is_ll_call =
-                    lang == Lang::Ll && idx > 0 && tokens[idx - 1].text == "call";
+                let prev_is_ll_call = lang == Lang::Ll && idx > 0 && tokens[idx - 1].text == "call";
                 if next_is_call || prev_is_ll_call {
                     self.call_edges
                         .entry(caller.clone())
@@ -258,7 +273,9 @@ impl SemanticIndex {
         let mut queue: VecDeque<String> = VecDeque::new();
 
         for def in &self.definitions {
-            if def.kind == SymbolKind::Function && def.is_entry && reachable.insert(def.name.clone())
+            if def.kind == SymbolKind::Function
+                && def.is_entry
+                && reachable.insert(def.name.clone())
             {
                 queue.push_back(def.name.clone());
             }
@@ -294,7 +311,7 @@ fn next_ident(tokens: &[Token], mut idx: usize) -> Option<usize> {
     None
 }
 
-fn module_name_from_path(path: &str) -> String {
+pub(crate) fn module_name_from_path(path: &str) -> String {
     let base = path
         .rsplit(['/', '\\'])
         .next()

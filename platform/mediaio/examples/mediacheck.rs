@@ -1,4 +1,11 @@
 //! Release verification runner for `mediaio` (Node 1.9 m18, m19a, m19).
+//!
+//! Subcommands:
+//! - `play` / `frame`: generate -> H.264 encode -> decode benchmarks (unchanged).
+//! - `codec-info`: in-process FFmpeg versions and the codec registry's selected backends,
+//!   including active hardware decode backends (NVDEC / VA-API).
+//! - `decode-input --input <path>`: decodes a real media file through
+//!   `mediaio::pipeline::VideoStreamReader` (hardware-first) and evaluates playback pacing.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -7,9 +14,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
+use mediaio::codec::{BackendStatus, CodecBackendId, CodecDirection, CodecId, CodecRegistry};
+use mediaio::ffmpeg_native::FfmpegNative;
 use mediaio::h264::{H264Decoder, decode_h264_stream, encode_h264_annexb, library_info};
 use mediaio::limits::DecodeLimits;
 use mediaio::pattern::{generate_yuv420_frame, read_index};
+use mediaio::pipeline::{StreamReaderOptions, VideoStreamReader};
 use mediaio::play::evaluate_playback;
 use mediaio::video::VideoFrame;
 use mediaio::yuv::{YuvConverter, YuvSpec, yuv420_to_rgba8_into};
@@ -32,7 +42,9 @@ fn parse_args() -> Result<CommonArgs, String> {
     let mut it = std::env::args().skip(1);
     let cmd = it
         .next()
-        .ok_or_else(|| "usage: mediacheck <play|frame> [flags]".to_string())?;
+        .ok_or_else(|| {
+            "usage: mediacheck <play|frame|codec-info|decode-input> [flags]".to_string()
+        })?;
     let mut cfg = CommonArgs {
         cmd,
         width: 3840,
@@ -86,7 +98,250 @@ fn write_ppm_rgba(path: &PathBuf, width: u32, height: u32, rgba: &[u8]) -> Resul
     Ok(())
 }
 
+fn backend_is_hw(reg: &CodecRegistry, codec: CodecId, backend: CodecBackendId) -> bool {
+    reg.capability(codec, CodecDirection::Decode)
+        .and_then(|cap| cap.attempts.iter().find(|a| a.backend == backend))
+        .is_some_and(|a| matches!(a.status, BackendStatus::Available { hw: true }))
+}
+
+fn parse_backend(name: &str) -> Result<CodecBackendId, String> {
+    [
+        CodecBackendId::Nvdec,
+        CodecBackendId::VaApi,
+        CodecBackendId::MediaFoundation,
+        CodecBackendId::OpenH264Cisco,
+        CodecBackendId::FfmpegRoyaltyFree,
+        CodecBackendId::FfmpegBundledLegacy,
+    ]
+    .into_iter()
+    .find(|b| b.as_str() == name)
+    .ok_or_else(|| format!("unknown backend `{name}`"))
+}
+
+/// `mediacheck codec-info`: prints in-process FFmpeg versions and every codec capability.
+fn codec_info() -> ExitCode {
+    let ff = match FfmpegNative::global() {
+        Ok(ff) => ff,
+        Err(e) => {
+            eprintln!("codec-info: FAIL staged LGPL FFmpeg did not load: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let v = &ff.info().versions;
+    println!(
+        "ffmpeg: {} avutil={} avcodec={} avformat={} swscale={} swresample={}",
+        ff.release_version(),
+        v.avutil,
+        v.avcodec,
+        v.avformat,
+        v.swscale,
+        v.swresample
+    );
+    let reg = CodecRegistry::global();
+    let mut hw_decode = Vec::new();
+    for cap in reg.capabilities() {
+        let selected = match cap.selected {
+            Some(b) => {
+                let ver = reg
+                    .backend_version(cap.codec, cap.direction)
+                    .map_or_else(|| "unknown".to_string(), |(_, v)| v);
+                let hw =
+                    cap.direction == CodecDirection::Decode && backend_is_hw(reg, cap.codec, b);
+                if hw {
+                    hw_decode.push(format!("{}={b}", cap.codec));
+                }
+                format!("{b} {ver} hw={hw}")
+            }
+            None => "none".to_string(),
+        };
+        let attempts: Vec<String> = cap
+            .attempts
+            .iter()
+            .map(|a| format!("{}:{:?}", a.backend, a.status))
+            .collect();
+        println!(
+            "codec: {} {} selected={selected} attempts=[{}]",
+            cap.codec,
+            cap.direction,
+            attempts.join(", ")
+        );
+    }
+    println!(
+        "codec-info: ok hw_decode=[{}]",
+        if hw_decode.is_empty() {
+            "none".to_string()
+        } else {
+            hw_decode.join(",")
+        }
+    );
+    ExitCode::SUCCESS
+}
+
+/// `mediacheck decode-input --input <path> [--fps N] [--buffer-frames N] [--p99-max-ms X]
+/// [--backend <id>] [--require-hw]`: decodes a real file through `VideoStreamReader`.
+fn decode_input(args: &[String]) -> ExitCode {
+    let mut input: Option<PathBuf> = None;
+    let mut fps: Option<u64> = None;
+    let mut buffer_frames = 8_u64;
+    let mut p99_max_ms = 33.3_f64;
+    let mut backend: Option<CodecBackendId> = None;
+    let mut require_hw = false;
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut value = |name: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        let res: Result<(), String> = match flag.as_str() {
+            "--input" => value("--input").map(|v| input = Some(PathBuf::from(v))),
+            "--fps" => value("--fps").and_then(|v| {
+                v.parse()
+                    .map(|n| fps = Some(n))
+                    .map_err(|_| "bad fps".to_string())
+            }),
+            "--buffer-frames" => value("--buffer-frames").and_then(|v| {
+                v.parse()
+                    .map(|n| buffer_frames = n)
+                    .map_err(|_| "bad buffer-frames".to_string())
+            }),
+            "--p99-max-ms" => value("--p99-max-ms").and_then(|v| {
+                v.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| p99_max_ms = n)
+                    .ok_or_else(|| "bad p99-max-ms (finite, >= 0)".to_string())
+            }),
+            "--backend" => value("--backend")
+                .and_then(|v| parse_backend(&v))
+                .map(|b| backend = Some(b)),
+            "--require-hw" => {
+                require_hw = true;
+                Ok(())
+            }
+            other => Err(format!("unknown flag: {other}")),
+        };
+        if let Err(msg) = res {
+            eprintln!("decode-input: {msg}");
+            return ExitCode::from(2);
+        }
+    }
+    let Some(input) = input else {
+        eprintln!("decode-input: --input <path> is required");
+        return ExitCode::from(2);
+    };
+
+    let limits = DecodeLimits::standard_4k();
+    let options = StreamReaderOptions {
+        backend,
+        ..StreamReaderOptions::default()
+    };
+    let mut reader = match VideoStreamReader::open_with(&input, &limits, options) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("decode-input: FAIL open {}: {e}", input.display());
+            return ExitCode::from(1);
+        }
+    };
+    let reg = CodecRegistry::global();
+    let codec = reader.track().codec;
+    let active = reader.backend();
+    let hw = backend_is_hw(reg, codec, active);
+    if require_hw && !hw {
+        eprintln!("decode-input: FAIL --require-hw but {codec} decodes on {active} (software)");
+        return ExitCode::from(1);
+    }
+    let fps = fps
+        .or_else(|| {
+            reader
+                .track()
+                .framerate
+                .filter(|r| r.num > 0 && r.den > 0)
+                .map(|r| {
+                    (u64::try_from(r.num).unwrap_or(30)).div_ceil(u64::try_from(r.den).unwrap_or(1))
+                })
+        })
+        .unwrap_or(30)
+        .max(1);
+
+    let converter = YuvConverter::new();
+    let mut frame = VideoFrame {
+        width: 0,
+        height: 0,
+        y: Vec::new(),
+        u: Vec::new(),
+        v: Vec::new(),
+        pts: 0,
+    };
+    let mut rgba = Vec::new();
+    let mut per_frame_ns = Vec::new();
+    let mut prev = Instant::now();
+    loop {
+        match reader.read_frame_into(&mut frame) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) => {
+                eprintln!("decode-input: FAIL decode: {e}");
+                return ExitCode::from(1);
+            }
+        }
+        let need = (frame.width as usize) * (frame.height as usize) * 4;
+        if rgba.len() != need {
+            rgba.resize(need, 0);
+        }
+        if let Err(e) = converter.convert_into(&frame, YuvSpec::BT709_LIMITED, &mut rgba) {
+            eprintln!("decode-input: FAIL convert: {e}");
+            return ExitCode::from(1);
+        }
+        let now = Instant::now();
+        per_frame_ns.push(now.duration_since(prev).as_nanos() as u64);
+        prev = now;
+    }
+    let report = match evaluate_playback(
+        &per_frame_ns,
+        fps,
+        buffer_frames,
+        (p99_max_ms * 1_000_000.0).round() as u64,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("decode-input: FAIL {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let tag = if report.passed { "ok" } else { "FAIL" };
+    println!(
+        "decode-input: {tag} input={} codec={codec} backend={active} hw={hw} width={} height={} frames={} dropped={} fps={fps} p50_ms={:.2} p99_ms={:.2} max_ms={:.2}",
+        input.display(),
+        frame.width,
+        frame.height,
+        report.frames,
+        report.dropped,
+        (report.p50_ns as f64) / 1e6,
+        (report.p99_ns as f64) / 1e6,
+        (report.max_ns as f64) / 1e6,
+    );
+    if report.passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("codec-info") => {
+            if let Some(extra) = args.get(1) {
+                eprintln!("codec-info: unexpected argument: {extra}");
+                return ExitCode::from(2);
+            }
+            return codec_info();
+        }
+        Some("decode-input") => return decode_input(&args[1..]),
+        _ => {}
+    }
+
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(msg) => {
