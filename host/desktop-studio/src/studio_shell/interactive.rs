@@ -349,8 +349,21 @@ impl GeoStudioState {
 }
 
 pub(crate) const PREVIEW: &str = "dcc://hero/albedo_preview";
-const MESH: &str = "dcc://hero/character_mesh";
+pub(crate) const MESH: &str = "dcc://hero/character_mesh";
 pub(crate) const EXPORTED_PNG: &str = "exports://hero/painted_albedo.png";
+
+/// Deterministic canonical DCC stage mesh descriptor derived from `dcc_stage::DccStageSession::new()`.
+/// Cached once so repeated `rebind=true` and `apply_session` reloads remain byte-identical.
+pub(crate) fn default_dcc_stage_mesh_descriptor_bytes() -> &'static [u8] {
+    static DEFAULT_DESCRIPTOR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    DEFAULT_DESCRIPTOR
+        .get_or_init(|| {
+            crate::dcc_stage::DccStageSession::new()
+                .map(|session| session.deterministic_mesh_descriptor_bytes())
+                .unwrap_or_else(|_| b"dcc_stage=v1;stage=default_dcc_stage;clip=biped_walk;t=0.0000;usd=none;bones=0;verts=0;tris=0;min=0.0000,0.0000,0.0000;max=0.0000,0.0000,0.0000".to_vec())
+        })
+        .as_slice()
+}
 
 #[derive(Debug, Clone)]
 struct DccPreview {
@@ -430,6 +443,7 @@ pub struct TexturePaintCanvas {
     generation: u64,
     preview: Option<DccPreview>,
     layer: Option<PaintLayer>,
+    dcc_mesh_descriptor: Option<Vec<u8>>,
 }
 
 fn checker_pixel(x: usize, y: usize) -> [u8; 4] {
@@ -465,11 +479,21 @@ impl Default for TexturePaintCanvas {
             generation: 0,
             preview: None,
             layer: None,
+            dcc_mesh_descriptor: None,
         }
     }
 }
 
 impl TexturePaintCanvas {
+    pub(crate) fn set_dcc_mesh_descriptor(&mut self, descriptor: Vec<u8>) {
+        self.dcc_mesh_descriptor = Some(descriptor);
+    }
+
+    pub(crate) fn dcc_mesh_descriptor_bytes(&self) -> Vec<u8> {
+        self.dcc_mesh_descriptor
+            .clone()
+            .unwrap_or_else(|| default_dcc_stage_mesh_descriptor_bytes().to_vec())
+    }
     pub(crate) fn start_layer(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -797,6 +821,7 @@ impl TexturePaintCanvas {
     pub(crate) fn resume_preview(&mut self, old: &mut Self, generation: u64, db: &mut AssetDb) {
         self.generation = generation;
         self.preview = old.preview.take();
+        self.dcc_mesh_descriptor = old.dcc_mesh_descriptor.clone();
         if self.preview.is_some() {
             let _ = self.refresh_preview(db, true);
         }
@@ -817,6 +842,7 @@ impl TexturePaintCanvas {
     }
 
     fn refresh_preview(&mut self, db: &mut AssetDb, rebind: bool) -> Result<bool, String> {
+        let mesh_descriptor = rebind.then(|| self.dcc_mesh_descriptor_bytes());
         let preview = self.preview.as_mut().expect("bound DCC preset");
         let bound = if rebind { None } else { preview.source };
         let result = (|| {
@@ -825,9 +851,16 @@ impl TexturePaintCanvas {
             meta.extend(pin.metadata.clone());
             meta.insert("studio".into(), "DCC Studio".into());
             meta.insert("node".into(), "4.3".into());
-            let mesh = if rebind {
-                db.upsert(MESH, AssetKind::Mesh, b"preset=dcc_placeholder;mode=Model".to_vec(),
-                    BTreeMap::from([("studio".into(), "DCC Studio".into()), ("node".into(), "4.3".into())]))
+            let mesh = if let Some(payload) = mesh_descriptor {
+                db.upsert(
+                    MESH,
+                    AssetKind::Mesh,
+                    payload,
+                    BTreeMap::from([
+                        ("studio".into(), "DCC Studio".into()),
+                        ("node".into(), "4.3".into()),
+                    ]),
+                )
             } else {
                 db.get_by_uri(MESH).filter(|m| m.kind == AssetKind::Mesh)
                     .ok_or("missing DCC hero mesh")?.id
@@ -2803,11 +2836,244 @@ impl SimStudioState {
     }
 }
 
+/// Interactive DCC Stage state owned by [`StudioInteractiveState`] (`GAP2-04`).
+///
+/// Wraps [`crate::dcc_stage::DccStageSession`] lazily so constructing default workspaces
+/// for unrelated studios stays zero-cost while DCC stage actions operate on real OpenUSD,
+/// rigging/IK/DQS, open-human character ingest, and headless `studio-render` lookdev APIs.
+#[derive(Debug, Clone)]
+pub struct DccStudioState {
+    session: Option<crate::dcc_stage::DccStageSession>,
+    pub scrub_step_sec: f64,
+    pub last_lookdev_png: Option<PathBuf>,
+    pub last_status: String,
+}
+
+impl Default for DccStudioState {
+    fn default() -> Self {
+        Self {
+            session: None,
+            scrub_step_sec: 0.25,
+            last_lookdev_png: None,
+            last_status: "stage=default_dcc_stage t=0.00s ik=on".to_owned(),
+        }
+    }
+}
+
+impl DccStudioState {
+    /// Returns a mutable reference to the live [`crate::dcc_stage::DccStageSession`],
+    /// initializing it with the canonical 14-bone biped rig on first access.
+    pub fn ensure_session(&mut self) -> Result<&mut crate::dcc_stage::DccStageSession, String> {
+        if self.session.is_none() {
+            let session = crate::dcc_stage::DccStageSession::new().map_err(|e| e.to_string())?;
+            self.last_status = session.status_summary();
+            self.session = Some(session);
+        }
+        Ok(self.session.as_mut().expect("session initialized above"))
+    }
+
+    /// Returns the live [`crate::dcc_stage::DccStageSession`] if already initialized.
+    #[must_use]
+    pub fn session(&self) -> Option<&crate::dcc_stage::DccStageSession> {
+        self.session.as_ref()
+    }
+
+    /// Replaces the live session (e.g. after reloading a persisted stage file).
+    pub fn set_session(&mut self, session: crate::dcc_stage::DccStageSession) {
+        self.last_lookdev_png = session
+            .state
+            .last_lookdev_output_png
+            .as_deref()
+            .map(PathBuf::from);
+        self.last_status = session.status_summary();
+        self.session = Some(session);
+    }
+
+    /// Returns whether bipedal foot IK is currently enabled on the DCC stage session.
+    #[must_use]
+    pub fn foot_ik_enabled(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_none_or(|s| s.state.foot_ik.enabled)
+    }
+
+    /// Returns deterministic `dcc://hero/character_mesh` descriptor bytes for the active stage.
+    #[must_use]
+    pub fn deterministic_mesh_descriptor_bytes(&self) -> Vec<u8> {
+        self.session
+            .as_ref()
+            .map(crate::dcc_stage::DccStageSession::deterministic_mesh_descriptor_bytes)
+            .unwrap_or_else(|| default_dcc_stage_mesh_descriptor_bytes().to_vec())
+    }
+
+    /// Concise status line for the DCC Studio inspector panel.
+    #[must_use]
+    pub fn status_line(&self) -> String {
+        if let Some(session) = &self.session {
+            let ik = if session.state.foot_ik.enabled { "on" } else { "off" };
+            let usd = match session.state.usd_active_backend {
+                Some(crate::dcc_stage::UsdBackendKind::PixarNative) => "pxr",
+                Some(crate::dcc_stage::UsdBackendKind::PureRust) => "rust",
+                None => "none",
+            };
+            format!(
+                "DCC t={:.2}s ik={ik} usd={usd} {}",
+                session.state.scrub_time_sec, session.state.active_clip_name
+            )
+        } else {
+            self.last_status.clone()
+        }
+    }
+
+    /// Scrubs the active rig/clip at `time_sec` (solving IK and DQS skinning).
+    pub fn scrub_pose(&mut self, time_sec: f64) -> Result<String, String> {
+        let session = self.ensure_session()?;
+        let _ = session.scrub_pose(time_sec).map_err(|e| e.to_string())?;
+        let summary = session.status_summary();
+        self.last_status = summary.clone();
+        Ok(summary)
+    }
+
+    /// Advances the active walk/clip scrub timestamp by `scrub_step_sec` (wrapping at clip duration).
+    pub fn scrub_next_step(&mut self) -> Result<String, String> {
+        let step = if self.scrub_step_sec.is_finite() && self.scrub_step_sec > 0.0 {
+            self.scrub_step_sec
+        } else {
+            0.25
+        };
+        let session = self.ensure_session()?;
+        let period = session.state.clip_duration_sec.max(1e-3);
+        let mut next = session.state.scrub_time_sec + step;
+        if next >= period - 1e-6 {
+            next = 0.0;
+        }
+        let _ = session.scrub_pose(next).map_err(|e| e.to_string())?;
+        let summary = session.status_summary();
+        self.last_status = summary.clone();
+        Ok(summary)
+    }
+
+    /// Toggles bipedal foot IK on the active DCC stage session and re-evaluates the current pose.
+    pub fn toggle_foot_ik(&mut self) -> Result<bool, String> {
+        let session = self.ensure_session()?;
+        session.state.foot_ik.enabled = !session.state.foot_ik.enabled;
+        let enabled = session.state.foot_ik.enabled;
+        let t = session.state.scrub_time_sec;
+        let _ = session.scrub_pose(t).map_err(|e| e.to_string())?;
+        self.last_status = session.status_summary();
+        Ok(enabled)
+    }
+
+    /// Inspects an OpenUSD stage via `scene::usd_backend` and updates session state.
+    pub fn open_usd_stage(
+        &mut self,
+        path: &Path,
+        preferred_backend: Option<crate::dcc_stage::UsdBackendKind>,
+        time_code: Option<f64>,
+    ) -> Result<crate::dcc_stage::UsdStageInspection, String> {
+        let session = self.ensure_session()?;
+        let inspection = session
+            .open_usd_stage(path, preferred_backend, time_code)
+            .map_err(|e| e.to_string())?
+            .clone();
+        self.last_status = session.status_summary();
+        Ok(inspection)
+    }
+
+    /// Loads a rigged glTF character (e.g. `rigged_biped.gltf`) into the active session.
+    pub fn load_rig_gltf(&mut self, path: &Path) -> Result<String, String> {
+        let session = self.ensure_session()?;
+        let _ = session.load_rig_gltf(path).map_err(|e| e.to_string())?;
+        let summary = session.status_summary();
+        self.last_status = summary.clone();
+        Ok(summary)
+    }
+
+    /// Ingests an artist-authored `.glb` or `.vrm` character via `open_human::load_open_character`.
+    pub fn load_open_character(
+        &mut self,
+        path: &Path,
+    ) -> Result<crate::dcc_stage::DccCharacterSummary, String> {
+        let session = self.ensure_session()?;
+        let summary = session
+            .load_open_character(path)
+            .map_err(|e| e.to_string())?
+            .clone();
+        self.last_status = session.status_summary();
+        Ok(summary)
+    }
+
+    /// Persists the live [`crate::dcc_stage::DccStageState`] to JSON at `path`.
+    pub fn save_state(&mut self, path: &Path) -> Result<(), String> {
+        let session = self.ensure_session()?;
+        session.save_state(path).map_err(|e| e.to_string())
+    }
+
+    /// Reloads [`crate::dcc_stage::DccStageSession`] from JSON at `path`.
+    pub fn load_state(&mut self, path: &Path) -> Result<(), String> {
+        let session = crate::dcc_stage::DccStageSession::load_state(path)
+            .map_err(|e| e.to_string())?;
+        self.set_session(session);
+        Ok(())
+    }
+
+    /// Renders a headless single-frame `studio-render` lookdev PNG of the active DCC stage geometry.
+    pub fn render_lookdev_png(
+        &mut self,
+        out_png: &Path,
+        config: Option<&crate::dcc_lookdev::LookdevTurnaroundConfig>,
+    ) -> Result<crate::dcc_lookdev::LookdevFrameResult, String> {
+        let session = self.ensure_session()?;
+        let geom = session
+            .active_lookdev_geometry()
+            .map_err(|e| e.to_string())?;
+        let default_cfg = crate::dcc_lookdev::LookdevTurnaroundConfig::preview_from_camera_state(
+            &session.state.lookdev,
+        );
+        let effective_cfg = config.unwrap_or(&default_cfg);
+        let result = crate::dcc_lookdev::render_stage_geometry_png(&geom, effective_cfg, out_png)?;
+        session.state.last_lookdev_output_png = Some(out_png.to_string_lossy().into_owned());
+        self.last_lookdev_png = Some(out_png.to_path_buf());
+        self.last_status = format!(
+            "lookdev {}x{} ({})",
+            result.verification.width, result.verification.height, result.active_backend
+        );
+        Ok(result)
+    }
+
+    /// Renders a headless multi-angle `studio-render` lookdev turnaround sequence into `out_dir`.
+    pub fn render_lookdev_turnaround(
+        &mut self,
+        out_dir: &Path,
+        config: Option<&crate::dcc_lookdev::LookdevTurnaroundConfig>,
+    ) -> Result<crate::dcc_lookdev::LookdevTurnaroundResult, String> {
+        let session = self.ensure_session()?;
+        let geom = session
+            .active_lookdev_geometry()
+            .map_err(|e| e.to_string())?;
+        let default_cfg =
+            crate::dcc_lookdev::LookdevTurnaroundConfig::from_camera_state(&session.state.lookdev);
+        let effective_cfg = config.unwrap_or(&default_cfg);
+        let result = crate::dcc_lookdev::render_stage_turnaround(&geom, effective_cfg, out_dir)?;
+        if let Some(first) = result.frames.first() {
+            session.state.last_lookdev_output_png = Some(first.path.to_string_lossy().into_owned());
+            self.last_lookdev_png = Some(first.path.clone());
+        }
+        self.last_status = format!(
+            "turnaround {} frames ({})",
+            result.frames.len(),
+            result.active_backend
+        );
+        Ok(result)
+    }
+}
+
 /// Default pixel dimension used when toggling interactive multi-layer Image Studio mode on.
 pub const DEFAULT_IMAGE_DOC_DIM: u32 = 256;
 
 #[derive(Debug, Clone, Default)]
 pub struct StudioInteractiveState {
+    pub dcc: DccStudioState,
     pub cad: CadStudioState,
     pub geo: GeoStudioState,
     pub paint: TexturePaintCanvas,
