@@ -350,7 +350,9 @@ fn s05_symlinked_assets_and_cache_dirs_are_refused_without_writes() {
     // 2. Explicit `--assets` that is a symlink.
     let explicit = base.join("explicit-link");
     symlink(&outside, &explicit).unwrap();
-    let err = app.attach_assets_dir_in(Some(&explicit), &base).unwrap_err();
+    let err = app
+        .attach_assets_dir_in(Some(&explicit), &base)
+        .unwrap_err();
     assert!(err.contains("symlink"), "{err}");
 
     // 3. A real assets folder whose existing `.cache` is a symlink.
@@ -364,13 +366,24 @@ fn s05_symlinked_assets_and_cache_dirs_are_refused_without_writes() {
         .unwrap_err();
     assert!(err.contains("symlink"), "{err}");
 
-    assert_eq!(tree(&outside), untouched, "a refused attach wrote through a symlink");
+    assert_eq!(
+        tree(&outside),
+        untouched,
+        "a refused attach wrote through a symlink"
+    );
     assert!(app.watched_png_status().is_none());
     assert!(app.workspace.context.doc.db.get_by_uri(WATCHED).is_none());
 
     // The same real folder attaches once its `.cache` is a real directory.
     std::fs::remove_file(real.join(CACHE_DIR)).unwrap();
-    assert_eq!(app.attach_assets_dir_in(Some(&real), &base).unwrap(), Some(real.clone()));
-    assert!(std::fs::symlink_metadata(real.join(CACHE_DIR)).unwrap().is_dir());
+    assert_eq!(
+        app.attach_assets_dir_in(Some(&real), &base).unwrap(),
+        Some(real.clone())
+    );
+    assert!(
+        std::fs::symlink_metadata(real.join(CACHE_DIR))
+            .unwrap()
+            .is_dir()
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

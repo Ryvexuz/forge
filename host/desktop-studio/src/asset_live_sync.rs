@@ -128,7 +128,10 @@ pub fn reject_symlinked_roots(watch_root: &Path, cache_root: &Path) -> Result<()
     for path in &paths {
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!("refusing symlinked asset folder {}", path.display()));
+                return Err(format!(
+                    "refusing symlinked asset folder {}",
+                    path.display()
+                ));
             }
             Ok(meta) if !meta.is_dir() => {
                 return Err(format!("{} is not a directory", path.display()));
@@ -192,7 +195,10 @@ impl DesktopStudioApp {
         let meta = std::fs::symlink_metadata(&dir)
             .map_err(|e| format!("--assets {}: {e}", dir.display()))?;
         if meta.file_type().is_symlink() {
-            return Err(format!("--assets {} is a symlink; refusing to follow it", dir.display()));
+            return Err(format!(
+                "--assets {} is a symlink; refusing to follow it",
+                dir.display()
+            ));
         }
         if !meta.is_dir() {
             return Err(format!("--assets {} is not a directory", dir.display()));

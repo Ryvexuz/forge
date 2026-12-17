@@ -916,7 +916,9 @@ mod tests {
 
     impl std::io::Read for Filler {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+            let n = buf
+                .len()
+                .min(usize::try_from(self.left).unwrap_or(usize::MAX));
             buf[..n].fill(b'x');
             self.left -= n as u64;
             Ok(n)
