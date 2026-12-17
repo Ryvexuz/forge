@@ -30,11 +30,38 @@ pub struct ParsedGerber {
     pub primitives: Vec<GerberPrimitive>,
     pub aperture_count: usize,
     pub file_attributes: BTreeMap<String, String>,
+    /// Gerber X2 aperture attributes (`%TA*%`) attached to each aperture D-code when
+    /// its `%ADD*%` was parsed (spec rev. 2024.05, §5.3). Apertures defined with an
+    /// empty attribute dictionary map to an empty set. Standard names keep no leading
+    /// dot, matching `file_attributes` (e.g. `"AperFunction"`).
+    pub aperture_attributes: BTreeMap<u32, BTreeMap<String, String>>,
+    /// D-code that created each entry of `primitives` (parallel vector).
+    pub primitive_apertures: Vec<u32>,
 }
 
 impl ParsedGerber {
     pub fn file_function(&self) -> Option<&str> {
         self.file_attributes.get("FileFunction").map(String::as_str)
+    }
+
+    /// `%TF.FilePolarity*%` value (spec rev. 2024.05, §5.6.4), if present.
+    pub fn file_polarity(&self) -> Option<&str> {
+        self.file_attributes.get("FilePolarity").map(String::as_str)
+    }
+
+    /// `.AperFunction` attached to aperture `d_code` (spec rev. 2024.05, §5.6.10).
+    pub fn aperture_function(&self, d_code: u32) -> Option<&str> {
+        self.aperture_attributes
+            .get(&d_code)
+            .and_then(|attrs| attrs.get("AperFunction"))
+            .map(String::as_str)
+    }
+
+    /// `.AperFunction` of the aperture that created `primitives[idx]`.
+    pub fn primitive_function(&self, idx: usize) -> Option<&str> {
+        self.primitive_apertures
+            .get(idx)
+            .and_then(|&d| self.aperture_function(d))
     }
 }
 
@@ -116,6 +143,76 @@ impl ApertureKey {
     }
 }
 
+/// Gerber X2 `.AperFunction` aperture attribute values emitted by the fab package
+/// (Ucamco Gerber Layer Format Specification rev. 2024.05, §5.6.10).
+///
+/// "One function, one aperture" (§5.6.10): objects with different functions are
+/// always created with different apertures, even when shape and size coincide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AperFunction {
+    /// Copper tracks (copper layers).
+    Conductor,
+    /// Pads around a plated component hole (copper layers).
+    ComponentPad,
+    /// Copper-defined SMD pad (outer copper layers). The package always opens the
+    /// solder mask at `pad + 2 * expansion` with `expansion >= 0`, so pads are CuDef.
+    SmdPadCuDef,
+    /// Via pads (copper layers).
+    ViaPad,
+    /// The proper content of a non-copper data layer (solder mask openings, paste,
+    /// legend). Extra layers cannot take pad values (§5.6.10, "Functions on extra layers").
+    Material,
+    /// Draws that exactly define the board profile (all data layers, §6.5).
+    Profile,
+}
+
+impl AperFunction {
+    const fn attribute_value(self) -> &'static str {
+        match self {
+            Self::Conductor => "Conductor",
+            Self::ComponentPad => "ComponentPad",
+            Self::SmdPadCuDef => "SMDPad,CuDef",
+            Self::ViaPad => "ViaPad",
+            Self::Material => "Material",
+            Self::Profile => "Profile",
+        }
+    }
+}
+
+/// Gerber X2 `.FilePolarity` (spec rev. 2024.05, §5.6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilePolarity {
+    /// The image represents the presence of material (copper, legend ink, paste, profile).
+    Positive,
+    /// The image represents the absence of material: solder mask images draw the
+    /// openings, so they are negative (§5.6.3 `Soldermask`, §5.6.4 warning).
+    Negative,
+}
+
+impl FilePolarity {
+    const fn attribute_value(self) -> &'static str {
+        match self {
+            Self::Positive => "Positive",
+            Self::Negative => "Negative",
+        }
+    }
+}
+
+/// X2 header of one fab-package Gerber layer.
+#[derive(Debug, Clone, Copy)]
+struct X2Layer {
+    file_function: &'static str,
+    polarity: FilePolarity,
+}
+
+/// `%TF.GenerationSoftware,<vendor>,<application>,<version>*%` (spec rev. 2024.05, §5.6.7),
+/// with the version taken from this crate's manifest.
+const X2_GENERATION_SOFTWARE: &str = concat!(
+    "%TF.GenerationSoftware,Broadsword,eda-pcb,",
+    env!("CARGO_PKG_VERSION"),
+    "*%\n"
+);
+
 fn quantize_um(v_mm: f64) -> u64 {
     (v_mm * 1_000_000.0).round().max(1.0) as u64
 }
@@ -139,26 +236,64 @@ fn encode_gerber_coord(v_mm: f64) -> Result<i64, EdaError> {
 struct LayerExportInput<'a> {
     traces: Vec<(&'a [f64; 2], &'a [f64; 2], f64)>,
     flashes: Vec<([f64; 2], PadShape)>,
+    /// `.AperFunction` of every trace aperture. Only emitted on the X2 path.
+    trace_function: AperFunction,
+    /// `.AperFunction` of each flash, parallel to `flashes`. Only emitted on the X2
+    /// path; flashes beyond its length use `AperFunction::Material`.
+    flash_functions: Vec<AperFunction>,
+}
+
+impl LayerExportInput<'_> {
+    fn new(trace_function: AperFunction) -> Self {
+        Self {
+            traces: Vec::new(),
+            flashes: Vec::new(),
+            trace_function,
+            flash_functions: Vec::new(),
+        }
+    }
+
+    fn push_flash(&mut self, pos: [f64; 2], shape: PadShape, function: AperFunction) {
+        self.flashes.push((pos, shape));
+        self.flash_functions.push(function);
+    }
+
+    fn flash_function(&self, idx: usize) -> AperFunction {
+        self.flash_functions
+            .get(idx)
+            .copied()
+            .unwrap_or(AperFunction::Material)
+    }
 }
 
 fn export_single_gerber(input: &LayerExportInput<'_>) -> Result<String, EdaError> {
     export_single_gerber_with_x2(input, None)
 }
 
+/// With `x2 == None` this is the legacy RS-274X writer and its output must stay
+/// byte-identical (no attributes, apertures keyed by shape only). With `Some`, it
+/// writes the X2 header (spec rev. 2024.05 §5.2, §5.6.2–§5.6.7) and one
+/// `%TA.AperFunction*%` before every aperture definition (§5.3, §5.6.10), keying
+/// apertures by `(function, shape)` and clearing the dictionary with `%TD*%` (§5.5)
+/// once the aperture list is complete.
 fn export_single_gerber_with_x2(
     input: &LayerExportInput<'_>,
-    file_function: Option<&str>,
+    x2: Option<X2Layer>,
 ) -> Result<String, EdaError> {
-    let mut apertures: BTreeMap<ApertureKey, u32> = BTreeMap::new();
+    let fn_key = |f: AperFunction| x2.map(|_| f);
+    let mut apertures: BTreeMap<(Option<AperFunction>, ApertureKey), u32> = BTreeMap::new();
     let mut keys = BTreeSet::new();
 
     for &(_, _, w) in &input.traces {
         check_pos_finite(w, "trace width_mm")?;
-        keys.insert(ApertureKey::from_circle(w));
+        keys.insert((fn_key(input.trace_function), ApertureKey::from_circle(w)));
     }
-    for &(_, shape) in &input.flashes {
+    for (idx, &(_, shape)) in input.flashes.iter().enumerate() {
         shape.validate("pad/via shape")?;
-        keys.insert(ApertureKey::from_shape(shape));
+        keys.insert((
+            fn_key(input.flash_function(idx)),
+            ApertureKey::from_shape(shape),
+        ));
     }
 
     for (next_d, k) in (10u32..).zip(keys) {
@@ -166,24 +301,35 @@ fn export_single_gerber_with_x2(
     }
 
     let mut out = String::new();
-    if let Some(func) = file_function {
-        out.push_str("%TF.GenerationSoftware,Broadsword,eda-pcb,0.1.0*%\n");
-        let _ = writeln!(out, "%TF.FileFunction,{func}*%");
+    if let Some(layer) = x2 {
+        out.push_str(X2_GENERATION_SOFTWARE);
+        let _ = writeln!(out, "%TF.FileFunction,{}*%", layer.file_function);
+        let _ = writeln!(
+            out,
+            "%TF.FilePolarity,{}*%",
+            layer.polarity.attribute_value()
+        );
         out.push_str("%TF.Part,Single*%\n");
         out.push_str("%TF.SameCoordinates,Original*%\n");
     }
     out.push_str("%FSLAX36Y36*%\n");
     out.push_str("%MOMM*%\n");
     out.push_str("%LPD*%\n");
-    for (key, d_code) in &apertures {
+    for ((function, key), d_code) in &apertures {
+        if let Some(function) = function {
+            let _ = writeln!(out, "%TA.AperFunction,{}*%", function.attribute_value());
+        }
         out.push_str(&key.format_add(*d_code));
+    }
+    if x2.is_some() && !apertures.is_empty() {
+        out.push_str("%TD*%\n");
     }
     out.push_str("G01*\n");
 
     let mut active_d: Option<u32> = None;
 
     for &(start, end, w) in &input.traces {
-        let key = ApertureKey::from_circle(w);
+        let key = (fn_key(input.trace_function), ApertureKey::from_circle(w));
         let d_code = apertures[&key];
         if active_d != Some(d_code) {
             let _ = writeln!(out, "D{d_code}*");
@@ -197,8 +343,11 @@ fn export_single_gerber_with_x2(
         let _ = writeln!(out, "X{x1}Y{y1}D01*");
     }
 
-    for &(center, shape) in &input.flashes {
-        let key = ApertureKey::from_shape(shape);
+    for (idx, &(center, shape)) in input.flashes.iter().enumerate() {
+        let key = (
+            fn_key(input.flash_function(idx)),
+            ApertureKey::from_shape(shape),
+        );
         let d_code = apertures[&key];
         if active_d != Some(d_code) {
             let _ = writeln!(out, "D{d_code}*");
@@ -228,7 +377,7 @@ pub fn export_outline(board: &PcbBoard) -> Result<String, EdaError> {
     let points = [[0., 0.], [w, 0.], [w, h], [0., h], [0., 0.]];
     export_single_gerber(&LayerExportInput {
         traces: points.windows(2).map(|p| (&p[0], &p[1], 0.1)).collect(),
-        flashes: Vec::new(),
+        ..LayerExportInput::new(AperFunction::Profile)
     })
 }
 
@@ -245,14 +394,8 @@ pub fn export_fab_files_with_rules(
     enforce_drc(board, rules)?;
     let pads = board.resolved_pads()?;
 
-    let mut top = LayerExportInput {
-        traces: Vec::new(),
-        flashes: Vec::new(),
-    };
-    let mut bottom = LayerExportInput {
-        traces: Vec::new(),
-        flashes: Vec::new(),
-    };
+    let mut top = LayerExportInput::new(AperFunction::Conductor);
+    let mut bottom = LayerExportInput::new(AperFunction::Conductor);
     let mut drill_hits: Vec<DrillHit> = Vec::new();
 
     for trace in &board.traces {
@@ -396,6 +539,9 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
     let mut cur_y: f64 = 0.0;
     let mut primitives = Vec::new();
     let mut file_attributes: BTreeMap<String, String> = BTreeMap::new();
+    let mut aperture_dictionary: BTreeMap<String, String> = BTreeMap::new();
+    let mut aperture_attributes: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
+    let mut primitive_apertures: Vec<u32> = Vec::new();
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_num = idx + 1;
@@ -446,6 +592,23 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
                     });
                 }
                 file_attributes.insert(attr_name.to_string(), attr_val.to_string());
+            } else if let Some(ta_body) = inner.strip_prefix("TA.") {
+                // Standard aperture attribute: add or replace in the dictionary (§5.3).
+                let (attr_name, attr_val) = ta_body.split_once(',').unwrap_or((ta_body, ""));
+                if attr_name.trim().is_empty() {
+                    return Err(EdaError::GerberFormat {
+                        line: line_num,
+                        detail: format!("empty Gerber X2 TA attribute name in `%{inner}*%`"),
+                    });
+                }
+                aperture_dictionary.insert(attr_name.to_string(), attr_val.to_string());
+            } else if let Some(td_body) = inner.strip_prefix("TD") {
+                // Delete one (`%TD<name>*%`) or all (`%TD*%`) aperture attributes (§5.5).
+                if td_body.is_empty() {
+                    aperture_dictionary.clear();
+                } else {
+                    aperture_dictionary.remove(td_body.strip_prefix('.').unwrap_or(td_body));
+                }
             } else if let Some(add_body) = inner.strip_prefix("ADD") {
                 let (d_code, shape) = parse_gerber_add(add_body, line_num)?;
                 if apertures.insert(d_code, shape).is_some() {
@@ -454,6 +617,7 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
                         detail: format!("duplicate aperture D{d_code}"),
                     });
                 }
+                aperture_attributes.insert(d_code, aperture_dictionary.clone());
             } else {
                 return Err(EdaError::GerberFormat {
                     line: line_num,
@@ -523,6 +687,7 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
                         end: [nx, ny],
                         width_mm,
                     });
+                    primitive_apertures.push(d_code);
                 }
                 2 => {}
                 3 => {
@@ -530,6 +695,7 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
                         center: [nx, ny],
                         shape,
                     });
+                    primitive_apertures.push(d_code);
                 }
                 other => {
                     return Err(EdaError::GerberFormat {
@@ -563,6 +729,8 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
         primitives,
         aperture_count: apertures.len(),
         file_attributes,
+        aperture_attributes,
+        primitive_apertures,
     })
 }
 
@@ -1245,6 +1413,33 @@ const FILE_FN_TOP_PASTE: &str = "Paste,Top";
 const FILE_FN_BOTTOM_PASTE: &str = "Paste,Bot";
 const FILE_FN_OUTLINE: &str = "Profile,NP";
 
+const fn x2_layer(file_function: &'static str, polarity: FilePolarity) -> X2Layer {
+    X2Layer {
+        file_function,
+        polarity,
+    }
+}
+
+const X2_TOP_COPPER: X2Layer = x2_layer(FILE_FN_TOP_COPPER, FilePolarity::Positive);
+const X2_BOTTOM_COPPER: X2Layer = x2_layer(FILE_FN_BOTTOM_COPPER, FilePolarity::Positive);
+const X2_TOP_MASK: X2Layer = x2_layer(FILE_FN_TOP_MASK, FilePolarity::Negative);
+const X2_BOTTOM_MASK: X2Layer = x2_layer(FILE_FN_BOTTOM_MASK, FilePolarity::Negative);
+const X2_TOP_SILK: X2Layer = x2_layer(FILE_FN_TOP_SILK, FilePolarity::Positive);
+const X2_BOTTOM_SILK: X2Layer = x2_layer(FILE_FN_BOTTOM_SILK, FilePolarity::Positive);
+const X2_TOP_PASTE: X2Layer = x2_layer(FILE_FN_TOP_PASTE, FilePolarity::Positive);
+const X2_BOTTOM_PASTE: X2Layer = x2_layer(FILE_FN_BOTTOM_PASTE, FilePolarity::Positive);
+const X2_OUTLINE: X2Layer = x2_layer(FILE_FN_OUTLINE, FilePolarity::Positive);
+
+/// Copper `.AperFunction` of a component pad (spec rev. 2024.05, §5.6.10): drilled
+/// pads are `ComponentPad`; undrilled outer-layer pads are copper-defined SMD pads.
+fn copper_pad_function(pad: &ResolvedPad) -> AperFunction {
+    if pad.drill_mm.is_some() {
+        AperFunction::ComponentPad
+    } else {
+        AperFunction::SmdPadCuDef
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FabPackageOptions {
     pub solder_mask_expansion_mm: f64,
@@ -1558,14 +1753,8 @@ pub fn export_fab_package(
     let pads = board.resolved_pads()?;
 
     // 1. Top & Bottom Copper (GTL / GBL) + PTH/NPTH Drills + Paste (GTP / GBP)
-    let mut top_copper = LayerExportInput {
-        traces: Vec::new(),
-        flashes: Vec::new(),
-    };
-    let mut bot_copper = LayerExportInput {
-        traces: Vec::new(),
-        flashes: Vec::new(),
-    };
+    let mut top_copper = LayerExportInput::new(AperFunction::Conductor);
+    let mut bot_copper = LayerExportInput::new(AperFunction::Conductor);
     let mut top_paste_flashes: Vec<([f64; 2], PadShape)> = Vec::new();
     let mut bot_paste_flashes: Vec<([f64; 2], PadShape)> = Vec::new();
     let mut pth_drills: Vec<DrillHit> = Vec::new();
@@ -1590,7 +1779,7 @@ pub fn export_fab_package(
         let pos = [pad.x_mm, pad.y_mm];
         match pad.layers {
             PadLayers::TopOnly => {
-                top_copper.flashes.push((pos, pad.shape));
+                top_copper.push_flash(pos, pad.shape, copper_pad_function(pad));
                 if pad.drill_mm.is_none() {
                     let paste_shape = expand_pad_shape(
                         pad.shape,
@@ -1601,7 +1790,7 @@ pub fn export_fab_package(
                 }
             }
             PadLayers::BottomOnly => {
-                bot_copper.flashes.push((pos, pad.shape));
+                bot_copper.push_flash(pos, pad.shape, copper_pad_function(pad));
                 if pad.drill_mm.is_none() {
                     let paste_shape = expand_pad_shape(
                         pad.shape,
@@ -1612,8 +1801,8 @@ pub fn export_fab_package(
                 }
             }
             PadLayers::ThroughHole => {
-                top_copper.flashes.push((pos, pad.shape));
-                bot_copper.flashes.push((pos, pad.shape));
+                top_copper.push_flash(pos, pad.shape, AperFunction::ComponentPad);
+                bot_copper.push_flash(pos, pad.shape, AperFunction::ComponentPad);
                 let Some(d) = pad.drill_mm else {
                     return Err(EdaError::invalid_input(
                         "export_fab_package",
@@ -1648,8 +1837,8 @@ pub fn export_fab_package(
         let shape = PadShape::Circle {
             diameter_mm: via.pad_diameter_mm,
         };
-        top_copper.flashes.push((pos, shape));
-        bot_copper.flashes.push((pos, shape));
+        top_copper.push_flash(pos, shape, AperFunction::ViaPad);
+        bot_copper.push_flash(pos, shape, AperFunction::ViaPad);
         pth_drills.push(DrillHit {
             x_mm: via.x_mm,
             y_mm: via.y_mm,
@@ -1668,31 +1857,31 @@ pub fn export_fab_package(
         });
     }
 
-    let top_copper_gtl = export_single_gerber_with_x2(&top_copper, Some(FILE_FN_TOP_COPPER))?;
-    let bottom_copper_gbl = export_single_gerber_with_x2(&bot_copper, Some(FILE_FN_BOTTOM_COPPER))?;
+    let top_copper_gtl = export_single_gerber_with_x2(&top_copper, Some(X2_TOP_COPPER))?;
+    let bottom_copper_gbl = export_single_gerber_with_x2(&bot_copper, Some(X2_BOTTOM_COPPER))?;
 
     // 2. Top & Bottom Solder Mask (GTS / GBS)
     let top_mask_openings = collect_mask_openings(board, &pads, Layer::TopCopper, options)?;
     let bot_mask_openings = collect_mask_openings(board, &pads, Layer::BottomCopper, options)?;
     let top_solder_mask_gts = export_single_gerber_with_x2(
         &LayerExportInput {
-            traces: Vec::new(),
             flashes: top_mask_openings
                 .iter()
                 .map(|o| (o.center, o.shape))
                 .collect(),
+            ..LayerExportInput::new(AperFunction::Material)
         },
-        Some(FILE_FN_TOP_MASK),
+        Some(X2_TOP_MASK),
     )?;
     let bottom_solder_mask_gbs = export_single_gerber_with_x2(
         &LayerExportInput {
-            traces: Vec::new(),
             flashes: bot_mask_openings
                 .iter()
                 .map(|o| (o.center, o.shape))
                 .collect(),
+            ..LayerExportInput::new(AperFunction::Material)
         },
-        Some(FILE_FN_BOTTOM_MASK),
+        Some(X2_BOTTOM_MASK),
     )?;
 
     // 3. Top & Bottom Silkscreen (GTO / GBO) with 0 silk-over-pad / mask opening
@@ -1711,9 +1900,9 @@ pub fn export_fab_package(
                 .iter()
                 .map(|(a, b)| (a, b, options.silk_stroke_width_mm))
                 .collect(),
-            flashes: Vec::new(),
+            ..LayerExportInput::new(AperFunction::Material)
         },
-        Some(FILE_FN_TOP_SILK),
+        Some(X2_TOP_SILK),
     )?;
     let bottom_silkscreen_gbo = export_single_gerber_with_x2(
         &LayerExportInput {
@@ -1721,25 +1910,25 @@ pub fn export_fab_package(
                 .iter()
                 .map(|(a, b)| (a, b, options.silk_stroke_width_mm))
                 .collect(),
-            flashes: Vec::new(),
+            ..LayerExportInput::new(AperFunction::Material)
         },
-        Some(FILE_FN_BOTTOM_SILK),
+        Some(X2_BOTTOM_SILK),
     )?;
 
     // 4. Top & Bottom Solder Paste (GTP / GBP)
     let top_solder_paste_gtp = export_single_gerber_with_x2(
         &LayerExportInput {
-            traces: Vec::new(),
             flashes: top_paste_flashes,
+            ..LayerExportInput::new(AperFunction::Material)
         },
-        Some(FILE_FN_TOP_PASTE),
+        Some(X2_TOP_PASTE),
     )?;
     let bottom_solder_paste_gbp = export_single_gerber_with_x2(
         &LayerExportInput {
-            traces: Vec::new(),
             flashes: bot_paste_flashes,
+            ..LayerExportInput::new(AperFunction::Material)
         },
-        Some(FILE_FN_BOTTOM_PASTE),
+        Some(X2_BOTTOM_PASTE),
     )?;
 
     // 5. Board Outline (GKO)
@@ -1753,9 +1942,9 @@ pub fn export_fab_package(
                 .windows(2)
                 .map(|p| (&p[0], &p[1], options.outline_width_mm))
                 .collect(),
-            flashes: Vec::new(),
+            ..LayerExportInput::new(AperFunction::Profile)
         },
-        Some(FILE_FN_OUTLINE),
+        Some(X2_OUTLINE),
     )?;
 
     // 6. PTH & NPTH Excellon Drills
@@ -1781,6 +1970,144 @@ pub fn export_fab_package(
         bom_csv,
         centroid_csv,
     })
+}
+
+/// X2 attribute contract of one fab-package layer, looked up by `.FileFunction`:
+/// `.FilePolarity` (spec rev. 2024.05, §5.6.4) and the `.AperFunction` values allowed
+/// for draws and flashes on that layer (§5.6.10).
+fn expected_x2_contract(
+    file_function: &str,
+) -> Option<(
+    FilePolarity,
+    &'static [AperFunction],
+    &'static [AperFunction],
+)> {
+    const COPPER_PADS: &[AperFunction] = &[
+        AperFunction::ComponentPad,
+        AperFunction::SmdPadCuDef,
+        AperFunction::ViaPad,
+    ];
+    match file_function {
+        FILE_FN_TOP_COPPER | FILE_FN_BOTTOM_COPPER => Some((
+            FilePolarity::Positive,
+            &[AperFunction::Conductor],
+            COPPER_PADS,
+        )),
+        FILE_FN_TOP_MASK | FILE_FN_BOTTOM_MASK => {
+            Some((FilePolarity::Negative, &[], &[AperFunction::Material]))
+        }
+        FILE_FN_TOP_SILK | FILE_FN_BOTTOM_SILK => {
+            Some((FilePolarity::Positive, &[AperFunction::Material], &[]))
+        }
+        FILE_FN_TOP_PASTE | FILE_FN_BOTTOM_PASTE => {
+            Some((FilePolarity::Positive, &[], &[AperFunction::Material]))
+        }
+        FILE_FN_OUTLINE => Some((FilePolarity::Positive, &[AperFunction::Profile], &[])),
+        _ => None,
+    }
+}
+
+/// Checks `.FilePolarity` and that every draw/flash was made with an aperture whose
+/// `.AperFunction` is allowed for the layer's draws/flashes.
+fn verify_x2_layer_attributes(name: &str, parsed: &ParsedGerber) -> Result<(), EdaError> {
+    let file_function = parsed.file_function().unwrap_or_default();
+    let Some((polarity, draw_fns, flash_fns)) = expected_x2_contract(file_function) else {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!("{name} has no X2 contract for `.FileFunction` `{file_function}`"),
+        });
+    };
+    if parsed.file_polarity() != Some(polarity.attribute_value()) {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!(
+                "{name} %TF.FilePolarity*% mismatch: expected `{}`, got `{:?}`",
+                polarity.attribute_value(),
+                parsed.file_polarity()
+            ),
+        });
+    }
+    for (idx, prim) in parsed.primitives.iter().enumerate() {
+        let (kind, allowed) = match prim {
+            GerberPrimitive::Draw { .. } => ("draw", draw_fns),
+            GerberPrimitive::Flash { .. } => ("flash", flash_fns),
+        };
+        let got = parsed.primitive_function(idx);
+        if !allowed.iter().any(|f| Some(f.attribute_value()) == got) {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!(
+                    "{name} {kind} #{idx} has `.AperFunction` {got:?}; allowed: {:?}",
+                    allowed
+                        .iter()
+                        .map(|f| f.attribute_value())
+                        .collect::<Vec<_>>()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Independently checks that each expected copper pad / via pad on `layer` is
+/// flashed with the right `.AperFunction`: ComponentPad for drilled pads,
+/// SMDPad,CuDef for SMD pads and ViaPad for vias (spec rev. 2024.05, §5.6.10).
+fn verify_copper_pad_functions(
+    board: &PcbBoard,
+    pads: &[ResolvedPad],
+    name: &str,
+    parsed: &ParsedGerber,
+    layer: Layer,
+    tol_mm: f64,
+) -> Result<(), EdaError> {
+    let mut expected: Vec<([f64; 2], PadShape, AperFunction)> = pads
+        .iter()
+        .filter(|p| p.layers.includes(layer))
+        .map(|p| ([p.x_mm, p.y_mm], p.shape, copper_pad_function(p)))
+        .collect();
+    expected.extend(board.vias.iter().map(|v| {
+        (
+            [v.x_mm, v.y_mm],
+            PadShape::Circle {
+                diameter_mm: v.pad_diameter_mm,
+            },
+            AperFunction::ViaPad,
+        )
+    }));
+    let mut used = vec![false; expected.len()];
+    for (idx, prim) in parsed.primitives.iter().enumerate() {
+        let GerberPrimitive::Flash { center, shape } = *prim else {
+            continue;
+        };
+        let got = parsed.primitive_function(idx);
+        let hit = expected.iter().enumerate().position(|(ei, &(c, s, f))| {
+            !used[ei]
+                && Some(f.attribute_value()) == got
+                && (c[0] - center[0]).abs() <= tol_mm
+                && (c[1] - center[1]).abs() <= tol_mm
+                && pad_shape_err(s, shape).is_some_and(|e| e <= tol_mm)
+        });
+        match hit {
+            Some(ei) => used[ei] = true,
+            None => {
+                return Err(EdaError::RoundTripMismatch {
+                    detail: format!(
+                        "{name} flash at ({:.6}, {:.6}) with `.AperFunction` {got:?} matches no \
+                         expected pad of that function",
+                        center[0], center[1]
+                    ),
+                });
+            }
+        }
+    }
+    if let Some(ei) = used.iter().position(|u| !u) {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!(
+                "{name} is missing the {} flash at ({:.6}, {:.6})",
+                expected[ei].2.attribute_value(),
+                expected[ei].0[0],
+                expected[ei].0[1]
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Independently parses and verifies every Gerber X2 file, both PTH/NPTH Excellon files,
@@ -1811,6 +2138,7 @@ pub fn verify_fab_package(
                     ),
                 });
             }
+            verify_x2_layer_attributes(name, &parsed)?;
             Ok(parsed)
         };
 
@@ -1869,6 +2197,22 @@ pub fn verify_fab_package(
     }
 
     let pads = board.resolved_pads()?;
+    verify_copper_pad_functions(
+        board,
+        &pads,
+        "top_copper.gtl",
+        &gtl,
+        Layer::TopCopper,
+        tol_mm,
+    )?;
+    verify_copper_pad_functions(
+        board,
+        &pads,
+        "bottom_copper.gbl",
+        &gbl,
+        Layer::BottomCopper,
+        tol_mm,
+    )?;
 
     let mut exp_top_draws = Vec::new();
     let mut exp_bot_draws = Vec::new();
