@@ -2,8 +2,8 @@ use foundation::dynlib::{DynLib, DynLibError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -222,7 +222,9 @@ fn dynlib_system_library_symbols_errors_threads_and_leak() {
         ));
         assert!(matches!(
             // SAFETY: Symbol lookup tests interior-NUL validation without dereferencing.
-            unsafe { by_dir.symbol_str::<unsafe extern "system" fn() -> u32>("GetCurrent\0ProcessId") },
+            unsafe {
+                by_dir.symbol_str::<unsafe extern "system" fn() -> u32>("GetCurrent\0ProcessId")
+            },
             Err(DynLibError::InvalidSymbolName { .. })
         ));
         assert!(matches!(
@@ -350,4 +352,80 @@ fn dynlib_compiled_cdylib_canonical_path_and_drop_unload() {
 
     // On Windows, `remove_file` succeeds only if `Drop` properly called `FreeLibrary`.
     fs::remove_file(&dll_path).unwrap();
+}
+
+#[test]
+fn dynlib_codec_system_library_allowlist() {
+    #[cfg(unix)]
+    {
+        // Decode-only OS/GPU libraries allow-listed for WP-3 (NVDEC) and WP-4 (VA-API).
+        for allowed in [
+            "libva.so.2",
+            "libva-drm.so.2",
+            "libcuda.so.1",
+            "libnvcuvid.so.1",
+        ] {
+            assert!(
+                matches!(
+                    DynLib::open_path(Path::new(allowed)),
+                    Err(DynLibError::InvalidPath { .. })
+                ),
+                "open_path must still reject bare library name `{allowed}`"
+            );
+            match DynLib::open_system_library(allowed) {
+                Ok(_lib) => {}
+                Err(DynLibError::LoadFailed { .. }) => {}
+                Err(other) => panic!(
+                    "allow-listed system library `{allowed}` must not be rejected by allow-list, got {other:?}"
+                ),
+            }
+        }
+
+        // Encoder / third-party / distro FFmpeg libraries must remain rejected fail-closed.
+        for forbidden in [
+            "libnvidia-encode.so.1",
+            "libavcodec.so.63",
+            "libopenh264.so.8",
+            "libva.so",
+        ] {
+            assert!(
+                matches!(
+                    DynLib::open_system_library(forbidden),
+                    Err(DynLibError::InvalidPath { .. })
+                ),
+                "non-allow-listed library `{forbidden}` must fail closed with InvalidPath"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        // Media Foundation system DLLs allow-listed for WP-5 and WP-F2.
+        for allowed in ["mfplat.dll", "mfreadwrite.dll", "MFPLAT.DLL"] {
+            assert!(
+                matches!(
+                    DynLib::open_path(Path::new(allowed)),
+                    Err(DynLibError::InvalidPath { .. })
+                ),
+                "open_path must still reject bare DLL name `{allowed}`"
+            );
+            match DynLib::open_system_library(allowed) {
+                Ok(_lib) => {}
+                Err(DynLibError::LoadFailed { .. }) => {}
+                Err(other) => panic!(
+                    "allow-listed system DLL `{allowed}` must not be rejected by allow-list, got {other:?}"
+                ),
+            }
+        }
+
+        for forbidden in ["nvEncodeAPI64.dll", "avcodec-63.dll", "openh264.dll"] {
+            assert!(
+                matches!(
+                    DynLib::open_system_library(forbidden),
+                    Err(DynLibError::InvalidPath { .. })
+                ),
+                "non-allow-listed DLL `{forbidden}` must fail closed with InvalidPath"
+            );
+        }
+    }
 }

@@ -1,7 +1,7 @@
 //! Cross-platform dynamic shared-library loader (`LoadLibraryExW`/`LoadLibraryW` on Windows,
 //! `dlopen`/`dlsym`/`dlclose` on Unix) for Broadsword native FFI bindings and plugin hosts.
 
-use core::ffi::{c_void, CStr};
+use core::ffi::{CStr, c_void};
 use core::fmt;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,11 @@ impl fmt::Display for DynLibError {
                 write!(f, "missing dynamic library file: {}", path.display())
             }
             Self::LoadFailed { path, detail } => {
-                write!(f, "failed to load dynamic library {}: {detail}", path.display())
+                write!(
+                    f,
+                    "failed to load dynamic library {}: {detail}",
+                    path.display()
+                )
             }
             Self::SymbolNotFound { symbol, detail } => {
                 write!(f, "symbol `{symbol}` not found: {detail}")
@@ -141,7 +145,9 @@ impl DynLib {
         if !is_single_normal_filename(filename) {
             return Err(DynLibError::InvalidPath {
                 path: dir.join(filename),
-                detail: "filename must be a single relative file name without path separators or '..'".to_string(),
+                detail:
+                    "filename must be a single relative file name without path separators or '..'"
+                        .to_string(),
             });
         }
 
@@ -162,19 +168,23 @@ impl DynLib {
         if name.is_empty() || name.contains('\0') {
             return Err(DynLibError::InvalidPath {
                 path: PathBuf::from(name),
-                detail: "system library name must be non-empty and must not contain NUL bytes".to_string(),
+                detail: "system library name must be non-empty and must not contain NUL bytes"
+                    .to_string(),
             });
         }
         if !is_single_normal_filename(name) {
             return Err(DynLibError::InvalidPath {
                 path: PathBuf::from(name),
-                detail: "system library name must be a bare filename without path separators".to_string(),
+                detail: "system library name must be a bare filename without path separators"
+                    .to_string(),
             });
         }
         if !is_allowlisted_system_library(name) {
             return Err(DynLibError::InvalidPath {
                 path: PathBuf::from(name),
-                detail: format!("system library '{name}' is not in the OS system library allow-list"),
+                detail: format!(
+                    "system library '{name}' is not in the OS system library allow-list"
+                ),
             });
         }
 
@@ -324,7 +334,8 @@ fn is_single_normal_filename(name: &str) -> bool {
         return false;
     }
     let mut components = Path::new(name).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 fn is_allowlisted_system_library(name: &str) -> bool {
@@ -344,6 +355,8 @@ fn is_allowlisted_system_library(name: &str) -> bool {
             "ws2_32.dll",
             "bcrypt.dll",
             "secur32.dll",
+            "mfplat.dll",
+            "mfreadwrite.dll",
         ];
         ALLOWED_WINDOWS_SYSTEM_DLLS
             .iter()
@@ -358,6 +371,10 @@ fn is_allowlisted_system_library(name: &str) -> bool {
             "libm.so.6",
             "libpthread.so.0",
             "libSystem.B.dylib",
+            "libva.so.2",
+            "libva-drm.so.2",
+            "libcuda.so.1",
+            "libnvcuvid.so.1",
         ];
         ALLOWED_UNIX_SYSTEM_LIBS.contains(&name)
     }
@@ -514,9 +531,8 @@ mod platform {
 
         // SAFETY: `wide` is NUL-terminated UTF-16, `hFile` is null, and `LOAD_LIBRARY_SEARCH_SYSTEM32`
         // restricts resolution strictly to System32 for allow-listed OS libraries.
-        let handle = unsafe {
-            LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32)
-        };
+        let handle =
+            unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
         if handle.is_null() {
             // SAFETY: Reads thread-local Win32 error code immediately after failed call.
             let err = unsafe { GetLastError() };
@@ -529,7 +545,10 @@ mod platform {
         Ok(handle)
     }
 
-    pub(super) unsafe fn symbol(handle: *mut c_void, name: &CStr) -> Result<*const c_void, DynLibError> {
+    pub(super) unsafe fn symbol(
+        handle: *mut c_void,
+        name: &CStr,
+    ) -> Result<*const c_void, DynLibError> {
         // SAFETY: `handle` is an active HMODULE and `name` is a NUL-terminated C string.
         let addr = unsafe { GetProcAddress(handle, name.as_ptr().cast::<u8>()) };
         if addr.is_null() {
@@ -582,10 +601,11 @@ mod platform {
     }
 
     pub(super) fn open(path: &Path) -> Result<*mut c_void, DynLibError> {
-        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| DynLibError::InvalidPath {
-            path: path.to_path_buf(),
-            detail: "path contains interior NUL".to_string(),
-        })?;
+        let c_path =
+            CString::new(path.as_os_str().as_bytes()).map_err(|_| DynLibError::InvalidPath {
+                path: path.to_path_buf(),
+                detail: "path contains interior NUL".to_string(),
+            })?;
         // SAFETY: `c_path` is a NUL-terminated filesystem path.
         let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         if handle.is_null() {
@@ -613,7 +633,10 @@ mod platform {
         Ok(handle)
     }
 
-    pub(super) unsafe fn symbol(handle: *mut c_void, name: &CStr) -> Result<*const c_void, DynLibError> {
+    pub(super) unsafe fn symbol(
+        handle: *mut c_void,
+        name: &CStr,
+    ) -> Result<*const c_void, DynLibError> {
         // Clear any stale error before `dlsym`.
         // SAFETY: `dlerror` is safe to call with no arguments.
         let _ = unsafe { dlerror() };
