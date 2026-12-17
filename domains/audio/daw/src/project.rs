@@ -13,9 +13,11 @@
 //! stems after the track stems. MIDI tracks import from and export to
 //! Standard MIDI Files (`.mid`).
 mod insert;
+mod media_take;
 mod render;
 mod storage;
 
+pub use media_take::{FlacTakeImportReport, FlacTakeRequest, MediaTakeError, SampleRange};
 pub use render::StemRender;
 
 use crate::smf::{Smf, SmfFormat, SmfTrack, TempoChange};
