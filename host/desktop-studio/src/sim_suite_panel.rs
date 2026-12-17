@@ -17,7 +17,7 @@ use sim_studio::{
 use crate::modes_ui::{UiRect, draw_button};
 use crate::viewport::{StudioFramebuffer, rgb};
 
-/// AssetDb URI for the structured Simulation Suite report (replaces `cfd=not_run` when invoked).
+/// AssetDb URI for the structured 5-benchmark Simulation Suite report published by `RUN SUITE`.
 pub const SIM_SUITE_REPORT_URI: &str = "sim://benchmarks/suite_report";
 /// AssetDb URI for the detailed JSON Simulation Suite report.
 pub const SIM_SUITE_JSON_URI: &str = "sim://benchmarks/suite_report.json";
@@ -26,9 +26,10 @@ pub const SIM_CFD_FRAME_URI: &str = "sim://fields/cfd_cavity.png";
 /// AssetDb URI for the rendered 3D Multiphysics thermal-elastic slice PNG.
 pub const SIM_THERMAL_FRAME_URI: &str = "sim://fields/multiphysics_thermal.png";
 
-/// Entry button placed inside the SimAnalysis left inspector panel without overlapping
-/// existing FEM, Motor, or Notebook controls.
-pub const TOGGLE_BTN: UiRect = UiRect::new(216, 322, 94, 18);
+/// Entry button placed on a free row at the bottom of the SimAnalysis left inspector
+/// (below the FEM preview card `y = 426..631`, above the inspector bottom `y = 666`),
+/// leaving the existing 44-character status line and all FEM/Motor/Notebook controls untouched.
+pub const TOGGLE_BTN: UiRect = UiRect::new(32, 637, 278, 22);
 
 /// Header buttons shown while the Simulation Suite overlay is active.
 pub const RUN_SUITE_BTN: UiRect = UiRect::new(430, 76, 118, 32);

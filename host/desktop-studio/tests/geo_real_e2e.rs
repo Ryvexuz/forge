@@ -424,3 +424,84 @@ fn geo_real_e2e_negative_sensitivity_and_fail_closed() {
     assert_eq!(synth_svg_uri, "geo://maps/alpine_ridge.svg");
     assert_eq!(ws.interactive.geo.last_dem_dims, (33, 33));
 }
+
+#[test]
+fn geo_panel_preserves_44_char_status_line_and_non_overlapping_real_geotiff_button() {
+    use desktop_studio::modes_ui::{
+        GEO_APPLY_TERRAIN_BTN, GEO_BIOME_BTN, GEO_CYCLE_BTN, GEO_ELEV_DEC_BTN, GEO_ELEV_INC_BTN,
+        GEO_EXPORT_SVG_BTN, GEO_IMPORT_REAL_BTN, GEO_PKG_GAME_BTN, UiRect,
+    };
+    use desktop_studio::studio_shell::StudioId;
+    use desktop_studio::viewport::StudioFramebuffer;
+
+    let overlaps = |a: UiRect, b: UiRect| {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    };
+    for other in [
+        GEO_CYCLE_BTN,
+        GEO_ELEV_DEC_BTN,
+        GEO_ELEV_INC_BTN,
+        GEO_APPLY_TERRAIN_BTN,
+        GEO_EXPORT_SVG_BTN,
+        GEO_BIOME_BTN,
+        GEO_PKG_GAME_BTN,
+    ] {
+        assert!(
+            !overlaps(GEO_IMPORT_REAL_BTN, other),
+            "GEO_IMPORT_REAL_BTN {GEO_IMPORT_REAL_BTN:?} overlaps {other:?}"
+        );
+    }
+    // Must not overlap the status row at y = 318..330 or GEO_ELEV_DEC_BTN.
+    const {
+        assert!(
+            GEO_IMPORT_REAL_BTN.y + GEO_IMPORT_REAL_BTN.h <= 310,
+            "GEO_IMPORT_REAL_BTN must stay clear of the status row"
+        );
+        assert!(
+            GEO_IMPORT_REAL_BTN.x + GEO_IMPORT_REAL_BTN.w + 2 <= GEO_ELEV_DEC_BTN.x,
+            "GEO_IMPORT_REAL_BTN overlaps GEO_ELEV_DEC_BTN"
+        );
+    }
+
+    let mut fb_measure = StudioFramebuffer::new(1280, 720);
+    let elev_w = fb_measure.measure_text_w("ELEV SCALE: 80.0m", 1);
+    let btn_label_w = fb_measure.measure_text_w("REAL GEOTIFF", 1);
+    assert!(
+        32 + elev_w + 2 <= GEO_IMPORT_REAL_BTN.x,
+        "ELEV SCALE label (32 + {elev_w}) overlaps GEO_IMPORT_REAL_BTN.x={}",
+        GEO_IMPORT_REAL_BTN.x
+    );
+    assert!(
+        btn_label_w + 4 <= GEO_IMPORT_REAL_BTN.w,
+        "REAL GEOTIFF label ({btn_label_w}px) exceeds GEO_IMPORT_REAL_BTN.w={}",
+        GEO_IMPORT_REAL_BTN.w
+    );
+
+    let mut app_short = DesktopStudioApp::new_cpu_preview();
+    app_short.select_studio(StudioId::Geo);
+    app_short.mode_status = "01234567890123456789012345".to_string(); // 26 chars
+
+    let mut app_full = DesktopStudioApp::new_cpu_preview();
+    app_full.select_studio(StudioId::Geo);
+    app_full.mode_status = "01234567890123456789012345678901234567890123".to_string(); // 44 chars
+
+    app_short.step_and_render().expect("render short Geo frame");
+    app_full.step_and_render().expect("render full Geo frame");
+
+    // Status row at y = 318 must render characters 27..44 without truncation or overlap.
+    let fb_short = app_short.framebuffer();
+    let fb_full = app_full.framebuffer();
+    let stride = fb_short.width();
+    let mut changed = 0usize;
+    for y in 314..332 {
+        for x in 170..310 {
+            if fb_short.pixels()[y * stride + x] != fb_full.pixels()[y * stride + x] {
+                changed += 1;
+            }
+        }
+    }
+    assert!(
+        changed > 20,
+        "Geo status line must render full 44 chars without truncation/overlap (changed={changed} px)"
+    );
+}

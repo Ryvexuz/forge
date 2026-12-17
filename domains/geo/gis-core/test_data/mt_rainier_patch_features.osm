@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <osm version="0.6" generator="broadsword-gis-core-fixture-gen">
-  <node id="1001" version="1" lat="46.7799847" lon="-121.7456104"/>
+  <node id="1001" version="1" lat="46.7799847" lon="-121.7456103"/>
   <node id="1002" version="1" lat="46.7804718" lon="-121.7420227"/>
   <node id="1003" version="1" lat="46.7811286" lon="-121.7379201"/>
   <node id="1004" version="1" lat="46.7807326" lon="-121.7338421"/>
@@ -10,7 +10,7 @@
   <node id="1008" version="1" lat="46.7833980" lon="-121.7368452"/>
   <node id="1009" version="1" lat="46.7854807" lon="-121.7347527"/>
   <node id="1010" version="1" lat="46.7879623" lon="-121.7369939"/>
-  <node id="1011" version="1" lat="46.7904072" lon="-121.7359147"/>
+  <node id="1011" version="1" lat="46.7904071" lon="-121.7359147"/>
   <node id="1012" version="1" lat="46.7910722" lon="-121.7325776"/>
   <node id="1013" version="1" lat="46.7833980" lon="-121.7368452"/>
   <node id="1014" version="1" lat="46.7848325" lon="-121.7396219"/>
@@ -26,7 +26,7 @@
   <node id="1024" version="1" lat="46.7785054" lon="-121.7387478"/>
   <node id="1025" version="1" lat="46.7786160" lon="-121.7328700"/>
   <node id="1026" version="1" lat="46.7787489" lon="-121.7290352"/>
-  <node id="1027" version="1" lat="46.7776480" lon="-121.7247186"/>
+  <node id="1027" version="1" lat="46.7776480" lon="-121.7247187"/>
   <node id="1028" version="1" lat="46.7809616" lon="-121.7386904"/>
   <node id="1029" version="1" lat="46.7809447" lon="-121.7371581"/>
   <node id="1030" version="1" lat="46.7818219" lon="-121.7371375"/>
@@ -35,10 +35,10 @@
   <node id="1033" version="1" lat="46.7827244" lon="-121.7394156"/>
   <node id="1034" version="1" lat="46.7844732" lon="-121.7388638"/>
   <node id="1035" version="1" lat="46.7843371" lon="-121.7424436"/>
-  <node id="1036" version="1" lat="46.7904072" lon="-121.7359147">
+  <node id="1036" version="1" lat="46.7904071" lon="-121.7359147">
     <tag k="name" v="Panorama Point"/>
     <tag k="natural" v="peak"/>
-    <tag k="ele" v="2120.6"/>
+    <tag k="ele" v="2091.5"/>
   </node>
   <node id="1037" version="1" lat="46.7822719" lon="-121.7302296">
     <tag k="name" v="Myrtle Falls"/>

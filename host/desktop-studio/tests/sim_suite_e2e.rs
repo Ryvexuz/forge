@@ -398,3 +398,44 @@ fn headless_desktop_studio_sim_suite_fault_injection_fails_closed_for_all_five_s
         assert_eq!(after.payload, good_rec.payload);
     }
 }
+
+#[test]
+fn sim_panel_preserves_44_char_status_line_and_non_overlapping_run_suite_button() {
+    use desktop_studio::modes_ui::MODE_PANEL_RECT;
+
+    // TOGGLE_BTN must sit on its free row below the FEM preview card (y = 426..631)
+    // and well outside MODE_PANEL_RECT (y = 136..344) and above the inspector bottom (y = 666).
+    const {
+        assert!(TOGGLE_BTN.y >= 632);
+        assert!(TOGGLE_BTN.y + TOGGLE_BTN.h <= 665);
+        assert!(TOGGLE_BTN.y >= MODE_PANEL_RECT.y + MODE_PANEL_RECT.h);
+    }
+
+    let mut app_short = DesktopStudioApp::new_cpu_preview();
+    app_short.select_studio(StudioId::SimAnalysis);
+    app_short.mode_status = "0123456789012345678901234567".to_string(); // 28 chars
+
+    let mut app_full = DesktopStudioApp::new_cpu_preview();
+    app_full.select_studio(StudioId::SimAnalysis);
+    app_full.mode_status = "01234567890123456789012345678901234567890123".to_string(); // 44 chars
+
+    app_short
+        .step_and_render()
+        .expect("render short SimAnalysis frame");
+    app_full
+        .step_and_render()
+        .expect("render full SimAnalysis frame");
+
+    // The status row at y = 326 must render characters 29..44 (not truncated at 28 or covered).
+    let row_short = region_pixels(app_short.framebuffer(), 180, 322, 130, 18);
+    let row_full = region_pixels(app_full.framebuffer(), 180, 322, 130, 18);
+    let changed = row_short
+        .iter()
+        .zip(row_full.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed > 20,
+        "SimAnalysis status line must render full 44 chars without truncation/overlap (changed={changed} px)"
+    );
+}

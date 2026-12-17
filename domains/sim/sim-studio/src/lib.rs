@@ -142,6 +142,20 @@ impl BenchmarkSuiteReport {
         self.benchmarks.iter().find(|b| b.target == target)
     }
 
+    /// Returns the first benchmark target that failed or was not run, if any.
+    #[must_use]
+    pub fn first_failing_target(&self) -> Option<FaultTarget> {
+        self.benchmarks
+            .iter()
+            .find(|b| !b.passed)
+            .map(|b| b.target)
+            .or_else(|| {
+                FaultTarget::ALL
+                    .into_iter()
+                    .find(|&t| self.result_for(t).is_none())
+            })
+    }
+
     /// Formats a structured semicolon-delimited report suitable for `AssetDb` storage.
     #[must_use]
     pub fn to_kv_report(&self) -> String {
@@ -543,7 +557,7 @@ impl SimStudioApp {
         let report = Self::run_all_benchmarks(inject_fault)?;
         if !report.all_passed() {
             return Err(StudioError::ValidationFailure {
-                target: FaultTarget::Fem,
+                target: report.first_failing_target().unwrap_or(FaultTarget::Fem),
                 detail: "suite report did not pass all 5 benchmarks".to_string(),
             });
         }

@@ -195,7 +195,7 @@ pub const GEO_APPLY_TERRAIN_BTN: UiRect = UiRect::new(32, 202, 278, 24);
 pub const GEO_EXPORT_SVG_BTN: UiRect = UiRect::new(32, 230, 278, 22);
 pub const GEO_BIOME_BTN: UiRect = UiRect::new(32, 256, 174, 22);
 pub const GEO_PKG_GAME_BTN: UiRect = UiRect::new(210, 256, 100, 22);
-pub const GEO_IMPORT_REAL_BTN: UiRect = UiRect::new(204, 316, 106, 22);
+pub const GEO_IMPORT_REAL_BTN: UiRect = UiRect::new(138, 172, 88, 22);
 
 // Image rects
 pub const IMG_CANVAS_RECT: UiRect = UiRect::new(32, 144, 128, 128);
@@ -778,7 +778,7 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         318,
         1,
-        &truncate(view.mode_status, 26),
+        &truncate(view.mode_status, 44),
         rgb(142, 222, 168),
     );
     draw_button(
@@ -1493,7 +1493,7 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         326,
         1,
-        &truncate(view.mode_status, 28),
+        &truncate(view.mode_status, 44),
         rgb(174, 196, 224),
     );
     draw_button(

@@ -165,3 +165,50 @@ fn sim_studio_suite_with_fields_produces_real_cfd_and_thermal_snapshots() {
         Some(FaultTarget::Cfd)
     );
 }
+
+#[test]
+fn first_failing_target_reports_first_failed_or_missing_benchmark() {
+    use sim_studio::{BenchmarkResult, BenchmarkSuiteReport};
+
+    let make = |target: FaultTarget, passed: bool| BenchmarkResult {
+        target,
+        passed,
+        duration_ms: 1.0,
+        summary: String::new(),
+    };
+
+    let cfd_failed = BenchmarkSuiteReport {
+        benchmarks: vec![
+            make(FaultTarget::Fem, true),
+            make(FaultTarget::Cfd, false),
+            make(FaultTarget::Multiphysics, false),
+            make(FaultTarget::BlockSim, true),
+            make(FaultTarget::MatrixLang, true),
+        ],
+        total_ms: 5.0,
+    };
+    assert_eq!(cfd_failed.first_failing_target(), Some(FaultTarget::Cfd));
+
+    let missing_mp = BenchmarkSuiteReport {
+        benchmarks: vec![
+            make(FaultTarget::Fem, true),
+            make(FaultTarget::Cfd, true),
+            make(FaultTarget::BlockSim, true),
+            make(FaultTarget::MatrixLang, true),
+        ],
+        total_ms: 4.0,
+    };
+    assert_eq!(
+        missing_mp.first_failing_target(),
+        Some(FaultTarget::Multiphysics)
+    );
+
+    let all_ok = BenchmarkSuiteReport {
+        benchmarks: FaultTarget::ALL
+            .into_iter()
+            .map(|t| make(t, true))
+            .collect(),
+        total_ms: 5.0,
+    };
+    assert_eq!(all_ok.first_failing_target(), None);
+}
