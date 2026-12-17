@@ -20,7 +20,9 @@ pub use studio_bridges::{
     export_pcb_excellon_drl, export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
     import_glb_mesh_bytes, step_brep_summary,
 };
-pub use profile::{BeamStudy, PartProfile, ProfileMassProperties, SectionProperties, cantilever_beam_fem};
+pub use profile::{
+    BeamStudy, PartProfile, ProfileMassProperties, SectionProperties, cantilever_beam_fem,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -731,7 +733,9 @@ impl LiveDocument {
         profile.validate()?;
         material.validate()?;
         if material.name.trim().is_empty() || material.name.contains([';', '\n', '\r', '\0']) {
-            return Err(LiveLinkError::InvalidPhysics("missing physical description".into()));
+            return Err(LiveLinkError::InvalidPhysics(
+                "missing physical description".into(),
+            ));
         }
         let uri = format!("live://cad/{pid}");
         if let Some(old) = self.parts.get(pid) {
@@ -742,14 +746,24 @@ impl LiveDocument {
                 ));
             }
         } else if self.db.get_by_uri(&uri).is_some() {
-            return Err(LiveLinkError::InvalidPhysics("CAD source URI already occupied".into()));
+            return Err(LiveLinkError::InvalidPhysics(
+                "CAD source URI already occupied".into(),
+            ));
         }
         let mp = profile.mass_properties(&material);
-        if ![mp.volume_m3, mp.mass_kg, mp.inertia_diag[0], mp.inertia_diag[1], mp.inertia_diag[2]]
-            .iter()
-            .all(|v| v.is_finite() && *v > 0.0)
+        if ![
+            mp.volume_m3,
+            mp.mass_kg,
+            mp.inertia_diag[0],
+            mp.inertia_diag[1],
+            mp.inertia_diag[2],
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
         {
-            return Err(LiveLinkError::InvalidPhysics("invalid profile mass or inertia".into()));
+            return Err(LiveLinkError::InvalidPhysics(
+                "invalid profile mass or inertia".into(),
+            ));
         }
         let (mesh_vertices, mesh_triangles) = profile.mesh_counts();
         let dimensions_m = profile.bounds_m();

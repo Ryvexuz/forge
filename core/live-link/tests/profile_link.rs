@@ -85,7 +85,10 @@ fn section_properties_match_independent_formulas() {
     assert!(rel(s.i_y_m4, iy_corner - area * zc * zc) < 1e-10);
     assert!(rel(s.i_yz_m4, pyz_corner - area * yc * zc) < 1e-10);
     // Both legs run away from the heel, so the legs sit in opposite centroidal quadrants.
-    assert!(s.i_yz_m4 < 0.0, "an angle section has a negative product of area");
+    assert!(
+        s.i_yz_m4 < 0.0,
+        "an angle section has a negative product of area"
+    );
     assert!(rel(s.centroid_m[0], yc - h / 2.) < 1e-12);
     assert!(rel(s.centroid_m[1], zc - d / 2.) < 1e-12);
 }
