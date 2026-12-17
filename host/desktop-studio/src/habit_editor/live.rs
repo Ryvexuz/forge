@@ -1,8 +1,8 @@
 //! The interactive host supplies wall time. The editor records only the
 //! resulting 60 Hz inputs, so replay never depends on presentation rate.
 use super::{DesktopStudioApp, Editor, HostEvent, export};
+use crate::studio_audio::StudioAudioOut;
 use crate::win32_host::Win32Window;
-use live_link::WinmmAudioOut;
 use std::time::{Duration, Instant};
 
 mod controls;
@@ -185,7 +185,7 @@ impl DesktopStudioApp {
     pub(crate) fn monitor_trail(
         &mut self,
         window: &Win32Window,
-        stream: &mut Option<WinmmAudioOut>,
+        stream: &mut Option<StudioAudioOut>,
     ) {
         let active = self.showing_habit() && !self.confirming_close();
         let Some(editor) = self.habit.as_mut() else {
@@ -201,7 +201,7 @@ impl DesktopStudioApp {
             .live
             .next_pad_probe
             .is_none_or(|t| Instant::now() >= t);
-        let (focused, pad) = controls::sample(window.hwnd(), probe);
+        let (focused, pad) = controls::sample(window.has_focus(), probe);
         if focused && probe {
             // Looking for an absent controller can block the window thread.
             editor.live.next_pad_probe = pad
@@ -227,9 +227,9 @@ impl DesktopStudioApp {
         }
         live.submit(now, |pcm| {
             if stream.is_none() {
-                *stream = WinmmAudioOut::try_open(44_100, 2)
+                *stream = StudioAudioOut::try_open(44_100, 2)
                     .ok()
-                    .filter(|s| s.is_active());
+                    .filter(StudioAudioOut::is_active);
             }
             if stream.as_mut().is_some_and(|s| s.write_pcm16(pcm)) {
                 true

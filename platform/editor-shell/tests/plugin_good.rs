@@ -1,16 +1,18 @@
 //! Out-of-process `good` plugin end-to-end test, unified registration path, and in-process `catch_unwind` containment (`d22`, `d23`).
 
+#[path = "support/plugin_build.rs"]
+mod plugin_build;
 #[path = "support/test_core.rs"]
 mod test_core;
 
 use editor_shell::atlas;
-use editor_shell::dock::{DockTree, PanelId, Rect, SplitDir, RATIO_SCALE};
-use editor_shell::frame::{run_frame, FakeClock};
+use editor_shell::dock::{DockTree, PanelId, RATIO_SCALE, Rect, SplitDir};
+use editor_shell::frame::{FakeClock, run_frame};
 use editor_shell::layout_file::Layout;
 use editor_shell::mode::{ModeRegistry, Workspace};
 use editor_shell::paint::Framebuffer;
 use editor_shell::panel::{PanelProvider, RegisteredProvider};
-use editor_shell::plugin::{resolve_plugin_dll, PluginHost, PluginOutcome};
+use editor_shell::plugin::{PluginHost, PluginOutcome};
 use editor_shell::protocol::{
     CoreValue, DrawCmd, DrawList, HostCallKind, PanelInputMsg, PanelOutputMsg, ProtocolMsg,
     Registration,
@@ -23,14 +25,18 @@ use test_core::TestCore;
 #[test]
 fn good_plugin_registers_mode_panel_tool() {
     let host_exe = Path::new(env!("CARGO_BIN_EXE_plugin_host"));
-    let dll_path = resolve_plugin_dll("good", Some(host_exe)).expect("good.dll must be prebuilt");
+    let plugin_lib = plugin_build::ensure_example_plugin("good", Some(host_exe));
 
-    let mut host = PluginHost::spawn("good", host_exe, &dll_path, 2_000).expect("spawn plugin_host");
+    let mut host =
+        PluginHost::spawn("good", host_exe, plugin_lib.path(), 2_000).expect("spawn plugin_host");
     assert_eq!(host.outcome, PluginOutcome::Ok);
 
     let mut registry = ModeRegistry::new();
-    host.register_into(&mut registry).expect("register good plugin");
-    let desc = registry.descriptor("test.good.mode").expect("mode registered");
+    host.register_into(&mut registry)
+        .expect("register good plugin");
+    let desc = registry
+        .descriptor("test.good.mode")
+        .expect("mode registered");
     assert_eq!(desc.panel_kinds, vec!["test.good.panel".to_string()]);
     assert_eq!(desc.tool_ids, vec!["test.good.tool".to_string()]);
 
@@ -54,7 +60,10 @@ fn good_plugin_registers_mode_panel_tool() {
             &mut core,
         )
         .expect("draw from good plugin");
-    assert!(!dl.commands.is_empty(), "good plugin returned empty draw list");
+    assert!(
+        !dl.commands.is_empty(),
+        "good plugin returned empty draw list"
+    );
 
     // Trigger its single valid edit through Input -> apply_checked raises revision by exactly 1
     let rev_before = core.revision();
@@ -192,8 +201,9 @@ fn in_process_panic_contained_core_valid() {
 #[test]
 fn builtin_and_plugin_share_registration_path() {
     let host_exe = Path::new(env!("CARGO_BIN_EXE_plugin_host"));
-    let dll_path = resolve_plugin_dll("good", Some(host_exe)).expect("good.dll must be prebuilt");
-    let mut host = PluginHost::spawn("good", host_exe, &dll_path, 2_000).expect("spawn plugin_host");
+    let plugin_lib = plugin_build::ensure_example_plugin("good", Some(host_exe));
+    let mut host =
+        PluginHost::spawn("good", host_exe, plugin_lib.path(), 2_000).expect("spawn plugin_host");
 
     let mut registry = ModeRegistry::new();
     let builtin_msg = ProtocolMsg::Register(Registration {

@@ -37,6 +37,7 @@ harness = false
 [dependencies]
 foundation = { path = "../../core/foundation" }
 window-input = { path = "../../platform/window-input" }
+audio-device = { path = "../../platform/audio-device" }
 editor-shell = { path = "../../platform/editor-shell" }
 text = { path = "../../platform/text" }
 vector2d = { path = "../../platform/vector2d" }

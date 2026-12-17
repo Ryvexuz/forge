@@ -30,6 +30,7 @@ pub const SDL_INIT_VIDEO: u32 = 0x0000_0020;
 /// Window creation and state flags (`SDL_WindowFlags`).
 pub const SDL_WINDOW_HIDDEN: u64 = 0x0000_0000_0000_0008;
 pub const SDL_WINDOW_MINIMIZED: u64 = 0x0000_0000_0000_0040;
+pub const SDL_WINDOW_INPUT_FOCUS: u64 = 0x0000_0000_0000_0200;
 
 /// Surface flags (`SDL_SurfaceFlags`).
 pub const SDL_SURFACE_LOCK_NEEDED: u32 = 0x0000_0002;

@@ -1467,6 +1467,13 @@ impl DevWorkspaceState {
         self.run_cargo_subcommand(repo_root, "clippy")
     }
 
+    pub fn broadsword_harness_path(repo_root: &Path) -> PathBuf {
+        repo_root
+            .join("build")
+            .join("bin")
+            .join(format!("broadsword{}", std::env::consts::EXE_SUFFIX))
+    }
+
     fn run_cargo_subcommand(&mut self, repo_root: &Path, subcommand: &str) -> Result<i32, String> {
         let rel_crate = self
             .crates
@@ -1499,7 +1506,7 @@ impl DevWorkspaceState {
             )
         })?;
 
-        let broadsword_exe = repo_root.join("build").join("bin").join("broadsword.exe");
+        let broadsword_exe = Self::broadsword_harness_path(repo_root);
         let (output, cmd_desc) = if broadsword_exe.is_file() {
             let cmd = format!(
                 "{} run forge -- cargo {subcommand} --offline -p {pkg_name}",
@@ -1518,7 +1525,7 @@ impl DevWorkspaceState {
                 ])
                 .current_dir(repo_root)
                 .output()
-                .map_err(|e| format!("failed to launch broadsword.exe: {e}"))?;
+                .map_err(|e| format!("failed to launch {}: {e}", broadsword_exe.display()))?;
             (out, cmd)
         } else {
             let cmd = format!("cargo {subcommand} --offline -p {pkg_name}");
@@ -2744,4 +2751,96 @@ fn extract_rust_symbol(trimmed: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DevWorkspaceState;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn broadsword_harness_path_uses_platform_exe_suffix() {
+        let root = Path::new("/repo-root");
+        let resolved = DevWorkspaceState::broadsword_harness_path(root);
+        let expected_name = format!("broadsword{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(
+            resolved,
+            root.join("build").join("bin").join(&expected_name)
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                resolved.file_name().and_then(|n| n.to_str()),
+                Some("broadsword")
+            );
+        } else if cfg!(windows) {
+            assert_eq!(
+                resolved.file_name().and_then(|n| n.to_str()),
+                Some("broadsword.exe")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_workspace_runs_linux_broadsword_harness_binary_without_exe_suffix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::scratch::create_dir(
+            foundation::native::resolve_scratch_dir(None),
+            "dev-harness-path",
+        );
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/demo\"]\n",
+        )
+        .unwrap();
+        let crate_dir = dir.join("crates").join("demo");
+        fs::create_dir_all(&crate_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo-pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+
+        let harness = DevWorkspaceState::broadsword_harness_path(&dir);
+        assert_eq!(
+            harness,
+            dir.join("build").join("bin").join("broadsword"),
+            "Linux harness path must resolve build/bin/broadsword"
+        );
+        fs::create_dir_all(harness.parent().unwrap()).unwrap();
+        fs::write(&harness, "#!/bin/sh\necho \"HARNESS_OK:$*\"\n").unwrap();
+        fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut dev = DevWorkspaceState {
+            crates: vec!["crates/demo".to_string()],
+            selected_crate_idx: 0,
+            ..Default::default()
+        };
+
+        let code = dev
+            .run_check_selected(&dir)
+            .expect("run_check_selected should launch build/bin/broadsword");
+        assert_eq!(code, 0);
+        assert!(
+            dev.last_command.starts_with(&harness.display().to_string()),
+            "expected harness invocation, got: {}",
+            dev.last_command
+        );
+        assert!(
+            !dev.last_command.contains("broadsword.exe"),
+            "Linux harness command must not reference broadsword.exe: {}",
+            dev.last_command
+        );
+        assert!(
+            dev.last_output_lines
+                .iter()
+                .any(|line| line == "HARNESS_OK:run forge -- cargo check --offline -p demo-pkg"),
+            "unexpected harness output: {:?}",
+            dev.last_output_lines
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
