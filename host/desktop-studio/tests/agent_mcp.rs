@@ -114,7 +114,7 @@ fn session(args: &[&str], lines: &[String]) -> BTreeMap<i64, JsonValue> {
     replies
 }
 
-fn structured<'a>(replies: &'a BTreeMap<i64, JsonValue>, id: i64) -> &'a JsonValue {
+fn structured(replies: &BTreeMap<i64, JsonValue>, id: i64) -> &JsonValue {
     let result = replies[&id]
         .get("result")
         .unwrap_or_else(|| panic!("{id}: {:?}", replies[&id]));

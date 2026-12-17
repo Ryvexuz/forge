@@ -44,7 +44,7 @@ fn warm_gradient(x: u32, y: u32) -> [u8; 4] {
 }
 
 fn cool_checker(x: u32, y: u32) -> [u8; 4] {
-    if ((x / 128) + (y / 128)) % 2 == 0 {
+    if ((x / 128) + (y / 128)).is_multiple_of(2) {
         [20, 70, 230, 255]
     } else {
         [30, 210, 90, 255]
