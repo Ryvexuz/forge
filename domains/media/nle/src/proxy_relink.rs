@@ -135,6 +135,39 @@ fn other(tier: ResolutionTier) -> ResolutionTier {
     }
 }
 
+/// [`ProxyAssetRegistry::declare_asset`] against an asset map.
+fn declare_into(
+    assets: &mut BTreeMap<u32, Binding>,
+    asset_id: u32,
+    frame_count: u64,
+) -> Result<(), RelinkError> {
+    if frame_count == 0 {
+        return Err(RelinkError::FrameCountMismatch {
+            asset_id,
+            expected: 1,
+            found: 0,
+        });
+    }
+    match assets.get(&asset_id) {
+        Some(b) if b.frame_count != frame_count => Err(RelinkError::FrameCountMismatch {
+            asset_id,
+            expected: b.frame_count,
+            found: frame_count,
+        }),
+        Some(_) => Ok(()),
+        None => {
+            assets.insert(
+                asset_id,
+                Binding {
+                    frame_count,
+                    ..Binding::default()
+                },
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Count the cached pictures of `asset_id`, drop them, and return the count.
 fn invalidate(cache: &mut FrameCache, asset_id: u32) -> usize {
     let before = cache.len();
@@ -173,31 +206,7 @@ impl<D: VariantDecoder> ProxyAssetRegistry<D> {
     /// Declare an asset and its exact source frame count. Declaring a known
     /// asset again with the same count is a no-op; a different count is refused.
     pub fn declare_asset(&mut self, asset_id: u32, frame_count: u64) -> Result<(), RelinkError> {
-        if frame_count == 0 {
-            return Err(RelinkError::FrameCountMismatch {
-                asset_id,
-                expected: 1,
-                found: 0,
-            });
-        }
-        match self.assets.get(&asset_id) {
-            Some(b) if b.frame_count != frame_count => Err(RelinkError::FrameCountMismatch {
-                asset_id,
-                expected: b.frame_count,
-                found: frame_count,
-            }),
-            Some(_) => Ok(()),
-            None => {
-                self.assets.insert(
-                    asset_id,
-                    Binding {
-                        frame_count,
-                        ..Binding::default()
-                    },
-                );
-                Ok(())
-            }
-        }
+        declare_into(&mut self.assets, asset_id, frame_count)
     }
 
     /// Declare every asset used on the edit's video tracks, with frame counts
@@ -212,6 +221,9 @@ impl<D: VariantDecoder> ProxyAssetRegistry<D> {
         let step = state
             .frame_ticks()
             .ok_or(RelinkError::InvalidTimeline("invalid frame clock"))?;
+        // Validate every clip against a scratch copy so a failure leaves the
+        // registry unchanged.
+        let mut assets = self.assets.clone();
         for clip in state.clips.values() {
             if state.track_kind(clip.track_id) != Some(TrackKind::Video) {
                 continue;
@@ -221,8 +233,9 @@ impl<D: VariantDecoder> ProxyAssetRegistry<D> {
                     "source length not a whole number of frames",
                 ));
             }
-            self.declare_asset(clip.asset_id, clip.source_total_ticks / step)?;
+            declare_into(&mut assets, clip.asset_id, clip.source_total_ticks / step)?;
         }
+        self.assets = assets;
         Ok(())
     }
 
@@ -275,6 +288,12 @@ impl<D: VariantDecoder> ProxyAssetRegistry<D> {
                 return Err(RelinkError::InvalidDimensions(
                     asset_id,
                     "proxy must be smaller than full media",
+                ));
+            }
+            if u64::from(proxy.0) * u64::from(full.1) != u64::from(proxy.1) * u64::from(full.0) {
+                return Err(RelinkError::InvalidDimensions(
+                    asset_id,
+                    "proxy and full media differ in aspect ratio",
                 ));
             }
         }
@@ -352,6 +371,32 @@ impl<D: VariantDecoder> FrameSource for ProxyAssetRegistry<D> {
             .flatten()
             .find(|v| (v.width, v.height) == (width, height))
             .ok_or_else(|| format!("asset {asset_id} has no media bound at {width}x{height}"))?;
+        if frame >= variant.frame_count {
+            return Err(format!("asset {asset_id} frame {frame} out of range"));
+        }
+        self.decoder.decode_variant(&variant, frame, width, height)
+    }
+
+    /// Serves only the media bound at `tier`, and only at its bound size. An
+    /// unbound tier fails even when the other tier has media of that size.
+    fn decode_tier(
+        &mut self,
+        asset_id: u32,
+        tier: ResolutionTier,
+        frame: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let binding = self
+            .assets
+            .get(&asset_id)
+            .ok_or_else(|| RelinkError::UnknownAsset(asset_id).to_string())?;
+        let variant = *binding
+            .get(tier)
+            .filter(|v| (v.width, v.height) == (width, height))
+            .ok_or_else(|| {
+                format!("asset {asset_id} has no media bound at {width}x{height} for {tier:?}")
+            })?;
         if frame >= variant.frame_count {
             return Err(format!("asset {asset_id} frame {frame} out of range"));
         }

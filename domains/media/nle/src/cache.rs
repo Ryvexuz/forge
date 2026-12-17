@@ -187,6 +187,22 @@ pub trait FrameSource {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, String>;
+
+    /// Decode `frame` for the `tier` picture of a [`StreamingPreview`]. The
+    /// default ignores the tier and calls [`FrameSource::decode`]; sources that
+    /// bind media per tier override it so a request never falls back to media
+    /// of another tier.
+    fn decode_tier(
+        &mut self,
+        asset_id: u32,
+        tier: ResolutionTier,
+        frame: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let _ = tier;
+        self.decode(asset_id, frame, width, height)
+    }
 }
 
 /// One presented frame of a [`StreamingPreview`].
@@ -263,6 +279,12 @@ impl<S: FrameSource> StreamingPreview<S> {
         self.cache.stats()
     }
 
+    /// Frame rate the preview was built for; edits must match it.
+    #[must_use]
+    pub fn fps(&self) -> u32 {
+        self.fps
+    }
+
     #[must_use]
     pub fn size(&self, tier: ResolutionTier) -> (u32, u32) {
         self.sizes[tier_index(tier)]
@@ -305,7 +327,7 @@ impl<S: FrameSource> StreamingPreview<S> {
         };
         let source = &mut self.source;
         self.cache.get_or_load(key, || {
-            let px = source.decode(sample.asset_id, sample.source_frame, w, h)?;
+            let px = source.decode_tier(sample.asset_id, tier, sample.source_frame, w, h)?;
             if px.len() != frame_bytes((w, h)) {
                 return Err("decoded frame has wrong size".into());
             }
@@ -411,8 +433,12 @@ pub fn compose_transition_srgb8(
     width: u32,
     incoming_weight: f32,
 ) -> Result<Vec<u8>, String> {
-    let row = width as usize * 4;
-    if outgoing.len() != incoming.len() || row == 0 || !incoming.len().is_multiple_of(row) {
+    let row = (width as usize).checked_mul(4).unwrap_or(0);
+    if outgoing.len() != incoming.len()
+        || row == 0
+        || incoming.is_empty()
+        || !incoming.len().is_multiple_of(row)
+    {
         return Err("transition pictures differ in size or width".into());
     }
     if incoming_weight.is_nan() {

@@ -1,10 +1,10 @@
 //! Streaming render pipeline, proxy-to-full relinking and dip/wipe transitions.
 
 use nle::{
-    AssetMediaVariant, AudioMixer, Fade, FadeCurve, FrameAudioSink, FrameSource, NleTimeline,
-    ProxyAssetRegistry, RelinkError, RenderedFrame, ResolutionTier, StereoF32, StreamingPreview,
-    StreamingRenderPipeline, TrackKind, TransitionKind, VariantDecoder, compose_transition_srgb8,
-    dissolve_srgb8, wipe_split_column,
+    AssetMediaVariant, AudioMixer, Fade, FadeCurve, FrameAudioSink, FrameCache, FrameSource,
+    NleTimeline, ProxyAssetRegistry, RelinkError, RenderedFrame, ResolutionTier, StereoF32,
+    StreamingPreview, StreamingRenderPipeline, TrackKind, TransitionKind, VariantDecoder,
+    compose_transition_srgb8, dissolve_srgb8, wipe_split_column,
 };
 use std::{collections::BTreeMap, sync::Arc, thread, time::Duration};
 
@@ -639,4 +639,170 @@ fn frames_over_the_deadline_are_counted_as_dropped() {
         .unwrap();
     assert_eq!((cached.cache_hits, cached.cache_misses), (4, 0));
     assert_eq!(cached.dropped_frames, 0);
+}
+
+#[test]
+fn an_unbound_tier_never_borrows_media_from_the_other_tier() {
+    // Full and proxy share a size, so only the tier can tell them apart.
+    const SIZE: (u32, u32) = (64, 32);
+    let mut tl = NleTimeline::new(TPS, FPS, 2, 4);
+    let v = tl.add_track("V1").unwrap();
+    tl.add_clip(v, 7, 0, 2 * STEP, 0, 2 * STEP).unwrap();
+    let mut registry = ProxyAssetRegistry::new(Media::default(), 24).unwrap();
+    registry.declare_from_timeline(&tl).unwrap();
+    let mut preview = StreamingPreview::new(registry, 24, SIZE, SIZE, 64 * 32 * 4 * 8).unwrap();
+    preview
+        .relink_tier(7, ResolutionTier::Proxy720p, variant(70, 2, SIZE))
+        .unwrap();
+    assert_eq!(
+        preview.source_mut().missing(ResolutionTier::Full4K),
+        vec![7]
+    );
+
+    let e = StreamingRenderPipeline::new(ResolutionTier::Full4K)
+        .render(&tl, &mut preview, None, &mut Recorder::default())
+        .unwrap_err();
+    assert!(e.contains("no media bound at 64x32 for Full4K"), "{e}");
+    assert_eq!(preview.cache().len(), 0, "nothing cached under Full4K");
+    assert!(!preview.source_mut().decoder_mut().decodes.contains_key(&70));
+
+    // The bound tier still renders its own media.
+    let mut sink = Recorder::default();
+    StreamingRenderPipeline::new(ResolutionTier::Proxy720p)
+        .render(&tl, &mut preview, None, &mut sink)
+        .unwrap();
+    assert_eq!(sink.first_px, vec![code(70, 0), code(70, 1)]);
+
+    // Reverse: media linked directly as Full4K at the proxy size is not served
+    // for a proxy request.
+    let mut registry = ProxyAssetRegistry::new(Media::default(), 24).unwrap();
+    registry.declare_from_timeline(&tl).unwrap();
+    let mut scratch = FrameCache::new(4, 1 << 20).unwrap();
+    registry
+        .relink_tier(
+            7,
+            ResolutionTier::Full4K,
+            variant(700, 2, (32, 16)),
+            &mut scratch,
+        )
+        .unwrap();
+    let e = registry
+        .decode_tier(7, ResolutionTier::Proxy720p, 0, 32, 16)
+        .unwrap_err();
+    assert!(e.contains("no media bound at 32x16 for Proxy720p"), "{e}");
+    // A bound tier asked for a size other than its own fails too.
+    assert!(
+        registry
+            .decode_tier(7, ResolutionTier::Full4K, 0, 64, 32)
+            .is_err()
+    );
+    assert_eq!(
+        registry.decode_tier(7, ResolutionTier::Full4K, 1, 32, 16),
+        Ok(code(700, 1).repeat(32 * 16))
+    );
+    let mut preview = StreamingPreview::new(registry, 24, (64, 32), (32, 16), 1 << 20).unwrap();
+    let e = StreamingRenderPipeline::new(ResolutionTier::Proxy720p)
+        .render(&tl, &mut preview, None, &mut Recorder::default())
+        .unwrap_err();
+    assert!(e.contains("for Proxy720p"), "{e}");
+    assert!(preview.source_mut().decoder_mut().decodes.is_empty());
+}
+
+#[test]
+fn a_preview_frame_rate_mismatch_fails_before_any_frame_is_delivered() {
+    let mut tl = NleTimeline::new(TPS, FPS, 2, 4);
+    let v = tl.add_track("V1").unwrap();
+    // Two leading gap frames, then one picture.
+    tl.add_clip(v, 1, 2 * STEP, STEP, 0, STEP).unwrap();
+    let frames = BTreeMap::from([(1, 1)]);
+    let plain = || Plain {
+        frames: frames.clone(),
+    };
+    let mut wrong = StreamingPreview::new(plain(), 25, (32, 16), (16, 8), 1 << 16).unwrap();
+    assert_eq!(wrong.fps(), 25);
+    let render = StreamingRenderPipeline::new(ResolutionTier::Full4K);
+    let mut sink = Recorder::default();
+    let e = render.render(&tl, &mut wrong, None, &mut sink).unwrap_err();
+    assert!(e.contains("frame rates differ"), "{e}");
+    assert!(sink.sizes.is_empty(), "no gap frame reached the sink");
+
+    // A gap-only range is refused too, not silently rendered as black.
+    let e = render
+        .clone()
+        .with_range(0..2)
+        .render(&tl, &mut wrong, None, &mut Recorder::default())
+        .unwrap_err();
+    assert!(e.contains("frame rates differ"), "{e}");
+
+    // At the matching rate the gaps are black and the picture follows.
+    let mut right = StreamingPreview::new(plain(), 24, (32, 16), (16, 8), 1 << 16).unwrap();
+    let mut sink = Recorder::default();
+    render.render(&tl, &mut right, None, &mut sink).unwrap();
+    assert_eq!(sink.gaps, vec![true, true, false]);
+    assert_eq!(
+        sink.first_px,
+        vec![[0, 0, 0, 255], [0, 0, 0, 255], code(1, 0)]
+    );
+}
+
+#[test]
+fn declare_from_timeline_is_all_or_nothing() {
+    let mut tl = NleTimeline::new(TPS, FPS, 2, 4);
+    let v = tl.add_track("V1").unwrap();
+    tl.add_clip(v, 4, 0, 2 * STEP, 0, 2 * STEP).unwrap();
+    tl.add_clip(v, 5, 2 * STEP, 2 * STEP, 0, 4 * STEP).unwrap();
+    let mut registry = ProxyAssetRegistry::new(Media::default(), 24).unwrap();
+    registry.declare_asset(5, 3).unwrap();
+    assert_eq!(
+        registry.declare_from_timeline(&tl).unwrap_err(),
+        RelinkError::FrameCountMismatch {
+            asset_id: 5,
+            expected: 3,
+            found: 4
+        }
+    );
+    assert_eq!(registry.frame_count(4), None, "earlier clip not declared");
+    assert_eq!(registry.missing(ResolutionTier::Full4K), vec![5]);
+}
+
+#[test]
+fn standalone_relink_refuses_a_proxy_of_another_aspect() {
+    let mut registry = ProxyAssetRegistry::new(Media::default(), 24).unwrap();
+    registry.declare_asset(1, 2).unwrap();
+    let mut cache = FrameCache::new(4, 1 << 20).unwrap();
+    registry
+        .relink_tier(
+            1,
+            ResolutionTier::Full4K,
+            variant(10, 2, (64, 32)),
+            &mut cache,
+        )
+        .unwrap();
+    assert!(matches!(
+        registry
+            .relink_tier(1, ResolutionTier::Proxy720p, variant(11, 2, (32, 14)), &mut cache)
+            .unwrap_err(),
+        RelinkError::InvalidDimensions(1, m) if m.contains("aspect")
+    ));
+    assert_eq!(registry.variant(1, ResolutionTier::Proxy720p), None);
+    assert_eq!(registry.revision(1), Some(1));
+    registry
+        .relink_tier(
+            1,
+            ResolutionTier::Proxy720p,
+            variant(11, 2, (32, 16)),
+            &mut cache,
+        )
+        .unwrap();
+}
+
+#[test]
+fn compose_rejects_empty_pictures() {
+    for kind in [
+        TransitionKind::CrossDissolve,
+        TransitionKind::DipToBlack,
+        TransitionKind::HorizontalWipe,
+    ] {
+        assert!(compose_transition_srgb8(kind, &[], &[], 4, 0.5).is_err());
+    }
 }

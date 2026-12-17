@@ -144,6 +144,9 @@ impl StreamingRenderPipeline {
         let state = edit.state();
         let step = state.frame_ticks().ok_or("invalid timeline clock")?;
         let fps = u32::try_from(state.fps).map_err(|_| "timeline frame rate overflow")?;
+        if fps != preview.fps() {
+            return Err("timeline and preview frame rates differ".into());
+        }
         let total = Self::edit_frames(edit)?;
         let range = self.range.clone().unwrap_or(0..total);
         if range.start > range.end || range.end > total {
@@ -153,9 +156,8 @@ impl StreamingRenderPipeline {
         let full = preview.size(ResolutionTier::Full4K);
         let proxy = preview.size(ResolutionTier::Proxy720p);
         let dims = |(w, h): (u32, u32)| (w as usize, h as usize);
-        let black: Arc<[u8]> = [0, 0, 0, 255]
-            .repeat(width as usize * height as usize)
-            .into();
+        // Allocated on the first gap frame only.
+        let mut black: Option<Vec<u8>> = None;
         let rate = mixer.map_or(0, AudioMixer::sample_rate);
         let audio_at = |frame: u64| -> Result<u64, String> {
             let n = u128::from(frame) * u128::from(rate) / u128::from(fps);
@@ -200,7 +202,12 @@ impl StreamingRenderPipeline {
                 tick,
                 width,
                 height,
-                rgba: shown.as_ref().map_or(&black[..], |f| &f.rgba[..]),
+                rgba: match &shown {
+                    Some(f) => &f.rgba[..],
+                    None => black.get_or_insert_with(|| {
+                        [0, 0, 0, 255].repeat(width as usize * height as usize)
+                    }),
+                },
                 incoming: shown.as_ref().map(|f| &f.sample),
                 outgoing: shown.as_ref().and_then(|f| f.outgoing.as_ref()),
                 transition,
