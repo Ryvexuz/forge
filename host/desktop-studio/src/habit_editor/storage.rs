@@ -1,11 +1,15 @@
 use super::*;
 
 // Only load projects that can be represented without losing authored data.
-// Rebuild the level and compare all fields including IDs and script ops.
-fn parse_layout(text: &str, hero: AssetId) -> Result<Layout, String> {
+// Rebuild the level and compare all fields including IDs, prefabs, rules, VFX and script ops.
+fn parse_layout_and_ext(text: &str, hero: AssetId) -> Result<(Layout, AuthoringExt), String> {
     let level = HabitProject::from_text(text)?;
+    let ext = AuthoringExt::extract_from_project(&level)?;
     let mut layout = Layout::default();
     for node in level.scene.nodes.values() {
+        if node.prefab_id.is_some() {
+            continue;
+        }
         let kind = match node.props["kind"].as_str() {
             "spawn" => Tool::Spawn,
             "prop" => Tool::Prop,
@@ -17,10 +21,10 @@ fn parse_layout(text: &str, hero: AssetId) -> Result<Layout, String> {
     for stamp in &level.scene.sculpt_stamps {
         layout.drop_at(Tool::Rise, stamp.center[0] as i32, stamp.center[2] as i32)?;
     }
-    if layout.build(hero)?.to_text()? != text {
+    if layout.build_with_ext(hero, &ext)?.to_text()? != text {
         return Err("Level is outside the Studio grid format".into());
     }
-    Ok(layout)
+    Ok((layout, ext))
 }
 
 fn latest(root: &Path) -> Result<u16, String> {
@@ -90,7 +94,9 @@ impl Kit {
             doc,
         })
     }
-    pub(super) fn open(root: &Path) -> Result<(Layout, Self, Option<String>, u16), String> {
+    pub(super) fn open(
+        root: &Path,
+    ) -> Result<(Layout, AuthoringExt, Self, Option<String>, u16), String> {
         let n = latest(root)?;
         if n == 0 {
             return Err("No saved trail".into());
@@ -110,9 +116,11 @@ impl Kit {
             return Err("Trail checksum mismatch".into());
         }
         let mut kit = Self::new(StudioSessionData::from_text(&art)?)?;
-        let layout = parse_layout(&level, kit.hero)?;
+        let (layout, ext) = parse_layout_and_ext(&level, kit.hero)?;
         if let Some(script) = &run {
-            let mut pie = layout.build(kit.hero)?.start_pie(&mut kit.doc)?;
+            let mut pie = layout
+                .build_with_ext(kit.hero, &ext)?
+                .start_pie(&mut kit.doc)?;
             let total = pie.game().crystals.len();
             for input in HabitProject::replay_inputs(script)? {
                 if pie.game().score() == total {
@@ -124,17 +132,18 @@ impl Kit {
                 return Err("Incomplete trail recording".into());
             }
         }
-        Ok((layout, kit, run, n))
+        Ok((layout, ext, kit, run, n))
     }
     pub(super) fn save(
         &self,
         layout: &Layout,
+        ext: &AuthoringExt,
         root: &Path,
         run: Option<&str>,
     ) -> Result<u16, String> {
-        let level = layout.build(self.hero)?.to_text()?;
+        let level = layout.build_with_ext(self.hero, ext)?.to_text()?;
         let art = self.art.to_text();
-        parse_layout(&level, self.hero)?;
+        parse_layout_and_ext(&level, self.hero)?;
         StudioSessionData::from_text(&art)?;
         fs::create_dir_all(root).map_err(err)?;
         let n = latest(root)? + 1;

@@ -8,8 +8,8 @@ pub mod matrix;
 
 pub use config::{ConfigError, MatrixLangConfig};
 pub use document::{NotebookDocument, Plot, TUTORIAL};
-pub use dsp::{conv1d_same, fft_magnitude, fir_lowpass};
-pub use eval::{EvalError, Notebook, render_svg_line_plot};
-pub use matrix::{Matrix, MatrixError};
+pub use dsp::{conv1d_same, fft_magnitude, fft_real, fir_lowpass, ifft_real};
+pub use eval::{BUILTINS, EvalError, Notebook, render_svg_line_plot, statements};
+pub use matrix::{Index, Matrix, MatrixError};
 
 const MAX_ELEMENTS: usize = 131_072;

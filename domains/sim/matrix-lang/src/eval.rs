@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::dsp::{conv1d_same, fft_magnitude, fir_lowpass};
-use crate::matrix::{Matrix, MatrixError};
+use crate::dsp::{conv1d_same, fft_magnitude, fft_real, fir_lowpass, ifft_real};
+use crate::matrix::{Index, Matrix, MatrixError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvalError {
@@ -33,6 +33,60 @@ impl From<MatrixError> for EvalError {
 
 pub(crate) const MAX_BYTES: usize = 65_536;
 pub(crate) const WORK_LIMIT: usize = 64_000_000;
+
+/// Every callable builtin. A builtin name always means the builtin, even when a
+/// variable of the same name exists; any other `name(...)` indexes a variable.
+pub const BUILTINS: [&str; 19] = [
+    "zeros",
+    "eye",
+    "linspace",
+    "sin",
+    "cos",
+    "norm",
+    "mean",
+    "fft_mag",
+    "fir_lowpass",
+    "conv",
+    "solve",
+    "svd_s",
+    "eig_sym",
+    "fft",
+    "ifft_real",
+    "lstsq",
+    "cholesky",
+    "log10",
+    "abs",
+];
+
+/// Split a script into trimmed, non-empty statements. `#` starts a comment
+/// and `;` separates statements, except inside `[...]` where it separates
+/// matrix-literal rows. Literals cannot span lines.
+pub fn statements(script: &str) -> impl Iterator<Item = &str> {
+    script
+        .lines()
+        .flat_map(|line| split_line(line.split('#').next().expect("first segment")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn split_line(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => {
+                out.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&line[start..]);
+    out
+}
 pub(crate) fn identifier(name: &str) -> bool {
     name != "pi"
         && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -73,12 +127,7 @@ impl Notebook {
         }
         let mut last = None;
         let mut used = self.vars.values().map(|v| v.data.len()).sum::<usize>();
-        for stmt in script
-            .lines()
-            .flat_map(|line| line.split('#').next().expect("first segment").split(';'))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        for stmt in statements(script) {
             if let Some((lhs, rhs)) = stmt.split_once('=') {
                 let name = lhs.trim();
                 if !identifier(name) {
@@ -128,16 +177,63 @@ enum Tok {
     LParen,
     RParen,
     Comma,
+    LBracket,
+    RBracket,
+    Semi,
+    Colon,
+    /// Postfix transpose `'` (or `.'`; identical for real matrices).
+    Quote,
+    DotStar,
+    DotSlash,
+    DotCaret,
+}
+
+impl Tok {
+    fn ends_value(&self) -> bool {
+        matches!(
+            self,
+            Self::Num(_) | Self::Ident(_) | Self::RParen | Self::RBracket | Self::Quote
+        )
+    }
+}
+
+fn dot_operator(next: Option<&u8>) -> Option<Tok> {
+    match next {
+        Some(b'*') => Some(Tok::DotStar),
+        Some(b'/') => Some(Tok::DotSlash),
+        Some(b'^') => Some(Tok::DotCaret),
+        Some(b'\'') => Some(Tok::Quote),
+        _ => None,
+    }
 }
 
 fn tokenize(src: &str) -> Result<Vec<Tok>, EvalError> {
     let b = src.as_bytes();
     let mut i = 0;
-    let mut out = Vec::new();
+    let mut out: Vec<Tok> = Vec::new();
+    // Innermost open bracket. Inside `[...]`, whitespace between two values
+    // separates columns (`[1 -2]` is two elements, `[1 - 2]` is one).
+    let mut open: Vec<u8> = Vec::new();
     while i < b.len() {
         let ch = b[i] as char;
         if ch.is_ascii_whitespace() {
-            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if open.last() == Some(&b'[')
+                && out.last().is_some_and(Tok::ends_value)
+                && let Some(&next) = b.get(i)
+            {
+                let after = b.get(i + 1).copied();
+                let starts = next.is_ascii_alphanumeric()
+                    || matches!(next, b'_' | b'(' | b'[')
+                    || (next == b'.' && after.is_some_and(|c| c.is_ascii_digit()));
+                let signed =
+                    matches!(next, b'+' | b'-') && after.is_some_and(|c| !c.is_ascii_whitespace());
+                if starts || signed {
+                    out.push(Tok::Comma);
+                }
+            }
             continue;
         }
         match ch {
@@ -159,11 +255,39 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, EvalError> {
             }
             '(' => {
                 out.push(Tok::LParen);
+                open.push(b'(');
                 i += 1;
             }
             ')' => {
                 out.push(Tok::RParen);
+                open.pop();
                 i += 1;
+            }
+            '[' => {
+                out.push(Tok::LBracket);
+                open.push(b'[');
+                i += 1;
+            }
+            ']' => {
+                out.push(Tok::RBracket);
+                open.pop();
+                i += 1;
+            }
+            ';' => {
+                out.push(Tok::Semi);
+                i += 1;
+            }
+            ':' => {
+                out.push(Tok::Colon);
+                i += 1;
+            }
+            '\'' => {
+                out.push(Tok::Quote);
+                i += 1;
+            }
+            '.' if dot_operator(b.get(i + 1)).is_some() => {
+                out.push(dot_operator(b.get(i + 1)).expect("checked"));
+                i += 2;
             }
             ',' => {
                 out.push(Tok::Comma);
@@ -171,7 +295,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, EvalError> {
             }
             c if c.is_ascii_digit() || c == '.' => {
                 let s = i;
-                while i < b.len() && ((b[i] as char).is_ascii_digit() || b[i] == b'.') {
+                while i < b.len()
+                    && (b[i].is_ascii_digit()
+                        || (b[i] == b'.' && dot_operator(b.get(i + 1)).is_none()))
+                {
                     i += 1;
                 }
                 let n: f64 = src[s..i]
@@ -195,13 +322,13 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, EvalError> {
     let mut depth = 0usize;
     for token in &out {
         match token {
-            Tok::LParen => {
+            Tok::LParen | Tok::LBracket => {
                 depth += 1;
                 if depth > 24 {
                     return Err(EvalError::Syntax("expression nesting exceeds 24".into()));
                 }
             }
-            Tok::RParen => depth = depth.saturating_sub(1),
+            Tok::RParen | Tok::RBracket => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
@@ -273,7 +400,13 @@ impl Parser<'_> {
                     self.charge(lhs.data.len().max(rhs.data.len()))?;
                     lhs = lhs.matmul(&rhs)?;
                 }
-                Tok::Slash => {
+                Tok::DotStar => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    self.charge(lhs.data.len().max(rhs.data.len()))?;
+                    lhs = lhs.elementwise(&rhs, |a, b| Ok(a * b))?;
+                }
+                Tok::Slash | Tok::DotSlash => {
                     self.pos += 1;
                     let rhs = self.parse_unary()?;
                     self.charge(lhs.data.len().max(rhs.data.len()))?;
@@ -291,16 +424,114 @@ impl Parser<'_> {
         Ok(lhs)
     }
 
-    fn parse_unary(&mut self) -> Result<Matrix, EvalError> {
+    /// Leading signs. `.^` binds tighter, so `-2.^2` is `-4` as in MATLAB.
+    fn signs(&mut self) -> bool {
         let mut negative = false;
-        while matches!(self.peek(), Some(Tok::Minus)) {
+        while let Some(t @ (Tok::Minus | Tok::Plus)) = self.peek() {
+            negative ^= *t == Tok::Minus;
             self.pos += 1;
-            negative = !negative;
         }
-        let v = self.parse_primary()?;
+        negative
+    }
+
+    fn parse_unary(&mut self) -> Result<Matrix, EvalError> {
+        let negative = self.signs();
+        let v = self.parse_power()?;
         v.validate()?;
         self.charge(v.data.len())?;
         Ok(if negative { v.map(|x| -x) } else { v })
+    }
+
+    /// Left-associative elementwise power; the exponent may carry its own sign.
+    fn parse_power(&mut self) -> Result<Matrix, EvalError> {
+        let mut base = self.parse_postfix()?;
+        while matches!(self.peek(), Some(Tok::DotCaret)) {
+            self.pos += 1;
+            let negative = self.signs();
+            let mut exp = self.parse_postfix()?;
+            if negative {
+                exp = exp.map(|x| -x);
+            }
+            self.charge(base.data.len().max(exp.data.len()))?;
+            base = base.elementwise(&exp, |a, b| Ok(a.powf(b)))?;
+        }
+        Ok(base)
+    }
+
+    fn parse_postfix(&mut self) -> Result<Matrix, EvalError> {
+        let mut v = self.parse_primary()?;
+        while matches!(self.peek(), Some(Tok::Quote)) {
+            self.pos += 1;
+            self.charge(v.data.len())?;
+            v = v.transpose();
+        }
+        Ok(v)
+    }
+
+    /// Body of `[...]` after the opening bracket.
+    fn parse_literal(&mut self) -> Result<Matrix, EvalError> {
+        let limit = self.limit();
+        let mut rows: Vec<Vec<Matrix>> = vec![Vec::new()];
+        let mut total = 0usize;
+        loop {
+            match self.peek() {
+                Some(Tok::RBracket) => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(Tok::Semi) => {
+                    self.pos += 1;
+                    if rows.last().is_some_and(|r| !r.is_empty()) {
+                        rows.push(Vec::new());
+                    }
+                    continue;
+                }
+                None => return Err(EvalError::Syntax("expected ]".into())),
+                _ => {}
+            }
+            let v = self.parse_add()?;
+            total = total.saturating_add(v.data.len());
+            if total > limit {
+                return Err(MatrixError::ElementLimitExceeded.into());
+            }
+            rows.last_mut().expect("row").push(v);
+            match self.peek() {
+                Some(Tok::Comma) => self.pos += 1,
+                Some(Tok::Semi | Tok::RBracket) => {}
+                _ => {
+                    return Err(EvalError::Syntax(
+                        "expected , ; or ] in matrix literal".into(),
+                    ));
+                }
+            }
+        }
+        rows.retain(|r| !r.is_empty());
+        if rows.is_empty() {
+            return Err(EvalError::Syntax("empty matrix literal".into()));
+        }
+        self.charge(total)?;
+        Ok(Matrix::concat(&rows, limit)?)
+    }
+
+    fn index_var(&mut self, name: &str, args: &[Index]) -> Result<Matrix, EvalError> {
+        let nb = self.nb;
+        let m = nb.vars.get(name).expect("caller checked the variable");
+        let max_e = self.limit();
+        match args {
+            [] => {
+                self.charge(m.data.len())?;
+                Ok(m.clone())
+            }
+            [i] => {
+                self.charge(i.count(m.data.len()))?;
+                Ok(m.index1(i, max_e)?)
+            }
+            [i, j] => {
+                self.charge(i.count(m.rows).saturating_mul(j.count(m.cols)))?;
+                Ok(m.index2(i, j, max_e)?)
+            }
+            _ => Err(EvalError::Syntax("at most two indices".into())),
+        }
     }
 
     fn parse_primary(&mut self) -> Result<Matrix, EvalError> {
@@ -319,6 +550,7 @@ impl Parser<'_> {
                 self.pos += 1;
                 Ok(v)
             }
+            Tok::LBracket => self.parse_literal(),
             Tok::Ident(name) => {
                 if matches!(self.peek(), Some(Tok::LParen)) {
                     self.pos += 1;
@@ -328,7 +560,17 @@ impl Parser<'_> {
                             if args.len() == 3 {
                                 return Err(EvalError::Syntax("too many arguments".into()));
                             }
-                            args.push(self.parse_add()?);
+                            let colon = matches!(self.peek(), Some(Tok::Colon))
+                                && matches!(
+                                    self.toks.get(self.pos + 1),
+                                    Some(Tok::Comma | Tok::RParen)
+                                );
+                            if colon {
+                                self.pos += 1;
+                                args.push(Index::All);
+                            } else {
+                                args.push(Index::At(self.parse_add()?));
+                            }
                             if matches!(self.peek(), Some(Tok::Comma)) {
                                 self.pos += 1;
                             } else {
@@ -340,6 +582,18 @@ impl Parser<'_> {
                         return Err(EvalError::Syntax("expected )".into()));
                     }
                     self.pos += 1;
+                    if !BUILTINS.contains(&name.as_str()) && self.nb.vars.contains_key(&name) {
+                        return self.index_var(&name, &args);
+                    }
+                    let args = args
+                        .into_iter()
+                        .map(|a| match a {
+                            Index::At(m) => Ok(m),
+                            Index::All => {
+                                Err(EvalError::Syntax("':' is only valid as an index".into()))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
                     self.call_builtin(&name, &args)
                 } else {
                     match name.as_str() {
@@ -420,12 +674,78 @@ impl Parser<'_> {
                 self.charge(a.rows.saturating_pow(3))?;
                 Ok(a.solve(b)?)
             }
+            ("abs", [m]) => {
+                self.charge(m.data.len())?;
+                Ok(m.map(f64::abs))
+            }
+            ("log10", [m]) => {
+                self.charge(m.data.len())?;
+                if m.data.iter().any(|&x| x <= 0.0) {
+                    return Err(MatrixError::InvalidValue.into());
+                }
+                Ok(m.map(f64::log10))
+            }
+            // Dense decompositions charge a flop-style estimate before running.
+            ("svd_s", [a]) => {
+                let k = a.rows.min(a.cols);
+                self.charge(dense_cost(a.rows, a.cols, k))?;
+                Ok(a.svd_s()?)
+            }
+            ("eig_sym", [a]) => {
+                let n = a.rows.max(a.cols);
+                self.charge(dense_cost(n, n, n))?;
+                Ok(a.eig_sym()?)
+            }
+            ("lstsq", [a, b]) => {
+                let k = a.rows.min(a.cols);
+                self.charge(dense_cost(a.rows, a.cols, k).saturating_add(a.data.len()))?;
+                Ok(a.lstsq(b)?)
+            }
+            ("cholesky", [a]) => {
+                self.charge(a.rows.max(a.cols).saturating_pow(3))?;
+                Ok(a.cholesky()?)
+            }
+            // `fft(x)` of a length-N vector is the unpadded, unnormalized DFT
+            // packed as a 2 x N matrix: row 1 is the real part, row 2 imaginary.
+            ("fft", [x]) => {
+                vector(x)?;
+                let n = x.data.len();
+                if n.saturating_mul(2) > max_e {
+                    return Err(MatrixError::ElementLimitExceeded.into());
+                }
+                self.charge(fft_cost(n))?;
+                let (mut re, im) = fft_real(&x.data);
+                re.extend(im);
+                Ok(Matrix::from_vec(2, n, re, max_e)?)
+            }
+            // Inverse of `fft`: takes a 2 x N [re; im] matrix and returns the
+            // real part of the 1/N-scaled inverse DFT as a 1 x N row.
+            ("ifft_real", [x]) => {
+                if x.rows != 2 {
+                    return Err(MatrixError::ShapeMismatch.into());
+                }
+                let n = x.cols;
+                self.charge(fft_cost(n))?;
+                let y = ifft_real(&x.data[..n], &x.data[n..]);
+                Ok(Matrix::from_vec(1, n, y, max_e)?)
+            }
             _ => Err(EvalError::UnknownIdentifier(format!(
                 "{name}/{}",
                 args.len()
             ))),
         }
     }
+}
+
+/// Work estimate for an `m x n` dense decomposition with `k = min(m, n)`.
+fn dense_cost(m: usize, n: usize, k: usize) -> usize {
+    m.saturating_mul(n).saturating_mul(k).saturating_mul(4)
+}
+
+/// Work estimate for an arbitrary-length FFT (Bluestein pads to 2N).
+fn fft_cost(n: usize) -> usize {
+    let m = n.saturating_mul(2).max(2).next_power_of_two();
+    m.saturating_mul(m.ilog2() as usize + 1)
 }
 
 #[must_use]
