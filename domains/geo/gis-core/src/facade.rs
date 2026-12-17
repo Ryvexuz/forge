@@ -4,6 +4,8 @@
 //! [`crate::proj_native`]:
 //! - [`GeoRaster`] for GeoTIFF / GDAL raster DEM loading, elevation/slope queries,
 //!   reprojection (`GDALWarp`), export, and [`DemGrid`] interop.
+//! - [`CalibratedGeoRaster`] and [`BandCalibration`] for opt-in GDAL band scale/offset/unit
+//!   calibration without mutating raw [`GeoRaster`] samples.
 //! - [`GeoVector`] for GeoJSON, GeoPackage (`.gpkg`), OpenStreetMap (`.osm`/`.pbf`),
 //!   and other OGR vector formats with structured geometries and tag/property maps.
 //! - [`CrsTransform`] for owned PROJ 9 coordinate and bounding-box transformations.
@@ -370,6 +372,39 @@ impl GeoRaster {
 
     /// Opens a specific 1-based band of a GDAL-supported raster file.
     pub fn open_band(path: &Path, band_index: i32) -> Result<Self, GisError> {
+        let (raster, _) = Self::open_band_inner(path, band_index, false)?;
+        Ok(raster)
+    }
+
+    /// Opens band 1 of a GDAL-supported raster file as an opt-in [`CalibratedGeoRaster`].
+    ///
+    /// Raw samples on [`CalibratedGeoRaster::raw_raster`] remain untouched while calibrated queries
+    /// apply GDAL band `scale` and `offset` once after checking NODATA in raw pixel space.
+    pub fn open_calibrated(path: &Path) -> Result<CalibratedGeoRaster, GisError> {
+        CalibratedGeoRaster::open(path)
+    }
+
+    /// Opens a specific 1-based band as an opt-in [`CalibratedGeoRaster`].
+    pub fn open_band_calibrated(
+        path: &Path,
+        band_index: i32,
+    ) -> Result<CalibratedGeoRaster, GisError> {
+        CalibratedGeoRaster::open_band(path, band_index)
+    }
+
+    /// Wraps this raw [`GeoRaster`] in an opt-in [`CalibratedGeoRaster`] view using `calibration`.
+    pub fn with_calibration(
+        self,
+        calibration: BandCalibration,
+    ) -> Result<CalibratedGeoRaster, GisError> {
+        CalibratedGeoRaster::from_raw(self, calibration)
+    }
+
+    fn open_band_inner(
+        path: &Path,
+        band_index: i32,
+        read_calibration: bool,
+    ) -> Result<(Self, Option<BandCalibration>), GisError> {
         if !path.is_file() {
             return Err(GisError::Io(format!(
                 "raster file does not exist: {}",
@@ -411,17 +446,28 @@ impl GeoRaster {
         let band = ds.band(band_index)?;
         let source_data_type = band.data_type();
         let nodata = band.nodata_value();
+        let calibration = if read_calibration {
+            let scale = band.scale()?;
+            let offset = band.offset()?;
+            let unit_type = band.unit_type()?;
+            Some(BandCalibration::new(scale, offset, unit_type)?)
+        } else {
+            None
+        };
         let values = band.read_f64(0, 0, w_i32, h_i32, w_i32, h_i32)?;
 
-        Ok(Self {
-            width: w_i32 as usize,
-            height: h_i32 as usize,
-            geo_transform,
-            crs,
-            nodata,
-            source_data_type,
-            values,
-        })
+        Ok((
+            Self {
+                width: w_i32 as usize,
+                height: h_i32 as usize,
+                geo_transform,
+                crs,
+                nodata,
+                source_data_type,
+                values,
+            },
+            calibration,
+        ))
     }
 
     /// Constructs a [`GeoRaster`] in memory from an existing [`DemGrid`] and CRS definition.
@@ -680,6 +726,20 @@ impl GeoRaster {
     ///
     /// Returns `None` outside the raster footprint or if any contributing neighbor is NODATA.
     pub fn sample_bilinear(&self, x: f64, y: f64) -> Option<f64> {
+        let (c0, r0, c1, r1, tx, ty) = self.bilinear_stencil(x, y)?;
+
+        let z00 = self.elev_at(c0, r0)?;
+        let z10 = self.elev_at(c1, r0)?;
+        let z01 = self.elev_at(c0, r1)?;
+        let z11 = self.elev_at(c1, r1)?;
+
+        let top = z00 * (1.0 - tx) + z10 * tx;
+        let bot = z01 * (1.0 - tx) + z11 * tx;
+        let z = top * (1.0 - ty) + bot * ty;
+        z.is_finite().then_some(z)
+    }
+
+    fn bilinear_stencil(&self, x: f64, y: f64) -> Option<(usize, usize, usize, usize, f64, f64)> {
         if self.width == 0 || self.height == 0 || !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -732,15 +792,7 @@ impl GeoRaster {
             (r0 + 1).min(self.height - 1)
         };
 
-        let z00 = self.elev_at(c0, r0)?;
-        let z10 = self.elev_at(c1, r0)?;
-        let z01 = self.elev_at(c0, r1)?;
-        let z11 = self.elev_at(c1, r1)?;
-
-        let top = z00 * (1.0 - tx) + z10 * tx;
-        let bot = z01 * (1.0 - tx) + z11 * tx;
-        let z = top * (1.0 - ty) + bot * ty;
-        z.is_finite().then_some(z)
+        Some((c0, r0, c1, r1, tx, ty))
     }
 
     /// Bilinear elevation query at WGS84 `(lon_deg, lat_deg)`, reprojecting via PROJ if needed.
@@ -821,6 +873,345 @@ impl GeoRaster {
         // Account for Float32 rounding when raster bands store f32 nodata values.
         let tol = (nd.abs() * 1e-6).max(1e-9);
         (value - nd).abs() <= tol
+    }
+}
+
+/// Owned GDAL raster band linear calibration metadata (`calibrated = raw * scale + offset`).
+///
+/// Distinguishes absent band metadata (`None`) from explicit values (`Some(...)`), including
+/// explicit identity metadata such as `scale = Some(1.0)` or `offset = Some(0.0)`. Calibrated
+/// values remain in the band's declared [`Self::unit_type`] without automatic unit conversion.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BandCalibration {
+    /// Explicit GDAL band scale factor (`GDALGetRasterScale`), or `None` when absent.
+    pub scale: Option<f64>,
+    /// Explicit GDAL band offset (`GDALGetRasterOffset`), or `None` when absent.
+    pub offset: Option<f64>,
+    /// Explicit GDAL band unit label (`GDALGetRasterUnitType`), or `None` when absent/empty.
+    pub unit_type: Option<String>,
+}
+
+impl BandCalibration {
+    /// Constructs and validates owned band calibration metadata.
+    ///
+    /// Empty `unit_type` strings are normalized to `None`. Rejects non-finite `scale` or
+    /// `offset` with [`GisError::InvalidInput`].
+    pub fn new(
+        scale: Option<f64>,
+        offset: Option<f64>,
+        unit_type: Option<String>,
+    ) -> Result<Self, GisError> {
+        let cal = Self {
+            scale,
+            offset,
+            unit_type: unit_type.filter(|s| !s.is_empty()),
+        };
+        cal.validate()?;
+        Ok(cal)
+    }
+
+    /// Validates that any explicit `scale` or `offset` is finite.
+    pub fn validate(&self) -> Result<(), GisError> {
+        if let Some(scale) = self.scale
+            && !scale.is_finite()
+        {
+            return Err(GisError::InvalidInput(format!(
+                "band calibration scale must be finite, got {scale}"
+            )));
+        }
+        if let Some(offset) = self.offset
+            && !offset.is_finite()
+        {
+            return Err(GisError::InvalidInput(format!(
+                "band calibration offset must be finite, got {offset}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Explicit GDAL band scale factor, or `None` when absent in band metadata.
+    pub fn scale(&self) -> Option<f64> {
+        self.scale
+    }
+
+    /// Explicit GDAL band offset, or `None` when absent in band metadata.
+    pub fn offset(&self) -> Option<f64> {
+        self.offset
+    }
+
+    /// Explicit GDAL band unit label, or `None` when absent or empty.
+    pub fn unit_type(&self) -> Option<&str> {
+        self.unit_type.as_deref().filter(|s| !s.is_empty())
+    }
+
+    /// Effective linear scale factor, defaulting to `1.0` when absent.
+    pub fn effective_scale(&self) -> f64 {
+        self.scale.unwrap_or(1.0)
+    }
+
+    /// Effective linear offset, defaulting to `0.0` when absent.
+    pub fn effective_offset(&self) -> f64 {
+        self.offset.unwrap_or(0.0)
+    }
+
+    /// Returns `true` if `scale` was explicitly present in band metadata.
+    pub fn has_explicit_scale(&self) -> bool {
+        self.scale.is_some()
+    }
+
+    /// Returns `true` if `offset` was explicitly present in band metadata.
+    pub fn has_explicit_offset(&self) -> bool {
+        self.offset.is_some()
+    }
+
+    /// Returns `true` if a non-empty `unit_type` was explicitly present in band metadata.
+    pub fn has_explicit_unit_type(&self) -> bool {
+        self.unit_type().is_some()
+    }
+
+    /// Returns `true` if either `scale` or `offset` was explicitly present in band metadata,
+    /// even when equal to `1.0` or `0.0`.
+    pub fn has_explicit_calibration(&self) -> bool {
+        self.scale.is_some() || self.offset.is_some()
+    }
+
+    /// Returns `true` if any of `scale`, `offset`, or `unit_type` was explicitly present.
+    pub fn has_explicit_metadata(&self) -> bool {
+        self.has_explicit_calibration() || self.has_explicit_unit_type()
+    }
+
+    /// Returns `true` when the effective linear calibration differs from the identity transform
+    /// (`effective_scale() != 1.0 || effective_offset() != 0.0`).
+    pub fn is_calibrated(&self) -> bool {
+        self.effective_scale() != 1.0 || self.effective_offset() != 0.0
+    }
+
+    /// Applies `raw_value * effective_scale() + effective_offset()` once, returning `None` if
+    /// inputs, parameters, or the resulting calibrated value are non-finite.
+    pub fn apply(&self, raw_value: f64) -> Option<f64> {
+        if !raw_value.is_finite() {
+            return None;
+        }
+        let scale = self.effective_scale();
+        let offset = self.effective_offset();
+        if !scale.is_finite() || !offset.is_finite() {
+            return None;
+        }
+        let calibrated = raw_value * scale + offset;
+        calibrated.is_finite().then_some(calibrated)
+    }
+
+    /// Checked variant of [`Self::apply`] that returns [`GisError::InvalidInput`] on non-finite
+    /// parameters, raw inputs, or overflowed calibrated outputs.
+    pub fn try_apply(&self, raw_value: f64) -> Result<f64, GisError> {
+        self.validate()?;
+        if !raw_value.is_finite() {
+            return Err(GisError::InvalidInput(format!(
+                "raw raster sample must be finite, got {raw_value}"
+            )));
+        }
+        let scale = self.effective_scale();
+        let offset = self.effective_offset();
+        let calibrated = raw_value * scale + offset;
+        if !calibrated.is_finite() {
+            return Err(GisError::InvalidInput(format!(
+                "calibrated raster sample is non-finite ({calibrated}) for raw={raw_value}, scale={scale}, offset={offset}"
+            )));
+        }
+        Ok(calibrated)
+    }
+}
+
+/// Opt-in calibrated view over a [`GeoRaster`] applying GDAL band scale and offset metadata.
+///
+/// The underlying [`GeoRaster`] keeps untouched raw pixel values so samples are never
+/// double-scaled and remain directly inspectable via [`Self::raw_raster`]. NODATA is always
+/// evaluated in raw pixel space before applying `raw * scale + offset` once. All calibrated
+/// values are returned in the band's declared [`Self::unit_type`] without unit conversion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibratedGeoRaster {
+    raw: GeoRaster,
+    calibration: BandCalibration,
+}
+
+impl CalibratedGeoRaster {
+    /// Opens band 1 of a GDAL-supported raster file together with its band calibration metadata.
+    pub fn open(path: &Path) -> Result<Self, GisError> {
+        Self::open_band(path, 1)
+    }
+
+    /// Opens a specific 1-based band of a GDAL-supported raster file together with its band
+    /// calibration metadata.
+    ///
+    /// Rejects non-finite band `scale` or `offset` metadata with [`GisError::InvalidInput`].
+    pub fn open_band(path: &Path, band_index: i32) -> Result<Self, GisError> {
+        let (raw, calibration) = GeoRaster::open_band_inner(path, band_index, true)?;
+        let calibration = calibration.unwrap_or_default();
+        Ok(Self { raw, calibration })
+    }
+
+    /// Constructs a calibrated view from an existing raw [`GeoRaster`] and [`BandCalibration`].
+    ///
+    /// Rejects non-finite `scale` or `offset` with [`GisError::InvalidInput`].
+    pub fn from_raw(raw: GeoRaster, calibration: BandCalibration) -> Result<Self, GisError> {
+        let calibration =
+            BandCalibration::new(calibration.scale, calibration.offset, calibration.unit_type)?;
+        Ok(Self { raw, calibration })
+    }
+
+    /// Returns the untouched underlying raw [`GeoRaster`].
+    pub fn raw_raster(&self) -> &GeoRaster {
+        &self.raw
+    }
+
+    /// Consumes this calibrated view and returns the untouched underlying raw [`GeoRaster`].
+    pub fn into_raw_raster(self) -> GeoRaster {
+        self.raw
+    }
+
+    /// Returns the owned band calibration metadata (scale, offset, unit type).
+    pub fn calibration(&self) -> &BandCalibration {
+        &self.calibration
+    }
+
+    /// Returns the band's declared unit label (`GDALGetRasterUnitType`), if present.
+    pub fn unit_type(&self) -> Option<&str> {
+        self.calibration.unit_type()
+    }
+
+    pub fn width(&self) -> usize {
+        self.raw.width()
+    }
+
+    pub fn height(&self) -> usize {
+        self.raw.height()
+    }
+
+    /// Returns `(width, height)` in pixels.
+    pub fn dims(&self) -> (usize, usize) {
+        self.raw.dims()
+    }
+
+    pub fn geo_transform(&self) -> [f64; 6] {
+        self.raw.geo_transform()
+    }
+
+    /// Returns `(pixel_width, pixel_height_abs)` in CRS units.
+    pub fn pixel_size(&self) -> (f64, f64) {
+        self.raw.pixel_size()
+    }
+
+    pub fn crs(&self) -> &CrsInfo {
+        self.raw.crs()
+    }
+
+    pub fn crs_wkt(&self) -> &str {
+        self.raw.crs_wkt()
+    }
+
+    pub fn crs_code(&self) -> Option<&str> {
+        self.raw.crs_code()
+    }
+
+    pub fn crs_definition(&self) -> &str {
+        self.raw.crs_definition()
+    }
+
+    /// Returns the band's raw NODATA sentinel (evaluated in raw pixel space before calibration).
+    pub fn raw_nodata(&self) -> Option<f64> {
+        self.raw.nodata()
+    }
+
+    pub fn source_data_type(&self) -> GdalDataType {
+        self.raw.source_data_type()
+    }
+
+    /// Maps pixel-edge coordinates `(px_col, px_row)` to raster CRS coordinates `(x, y)`.
+    pub fn pixel_to_crs(&self, px_col: f64, px_row: f64) -> (f64, f64) {
+        self.raw.pixel_to_crs(px_col, px_row)
+    }
+
+    /// Returns the CRS coordinates `(x, y)` of cell `(col, row)` center.
+    pub fn cell_center(&self, col: usize, row: usize) -> (f64, f64) {
+        self.raw.cell_center(col, row)
+    }
+
+    /// Returns the axis-aligned bounding box of the raster in its native CRS.
+    pub fn bounds(&self) -> GeoBounds {
+        self.raw.bounds()
+    }
+
+    /// Returns the raster bounding box transformed to WGS84 (`EPSG:4326`) via PROJ.
+    pub fn bounds_wgs84(&self) -> Result<GeoBounds, GisError> {
+        self.raw.bounds_wgs84()
+    }
+
+    /// Returns the calibrated valid value at `(col, row)` in the band's declared units.
+    ///
+    /// Checks bounds, finiteness, and NODATA in raw pixel space before applying
+    /// `raw * scale + offset` once. Returns `None` if out of bounds, raw NODATA, or if the
+    /// raw or calibrated value is non-finite.
+    pub fn value_at(&self, col: usize, row: usize) -> Option<f64> {
+        let raw = self.raw.elev_at(col, row)?;
+        self.calibration.apply(raw)
+    }
+
+    /// Alias for [`Self::value_at`].
+    pub fn elev_at(&self, col: usize, row: usize) -> Option<f64> {
+        self.value_at(col, row)
+    }
+
+    /// Returns `(min_value, max_value)` in calibrated band units (`min <= max`, including for
+    /// negative scales) over all cells that are valid in raw space and finite after calibration.
+    pub fn min_max_value(&self) -> Option<(f64, f64)> {
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        let mut any = false;
+        for &raw in &self.raw.values {
+            if !raw.is_finite() || self.raw.is_nodata(raw) {
+                continue;
+            }
+            let Some(v) = self.calibration.apply(raw) else {
+                continue;
+            };
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            any = true;
+        }
+        any.then_some((min_v, max_v))
+    }
+
+    /// Alias for [`Self::min_max_value`].
+    pub fn min_max_elevation(&self) -> Option<(f64, f64)> {
+        self.min_max_value()
+    }
+
+    /// Bilinear calibrated query at `(x, y)` in the raster's native CRS.
+    ///
+    /// Interpolates calibrated valid cells and returns `None` outside the raster footprint or if
+    /// any contributing neighbor is raw NODATA or produces a non-finite calibrated value.
+    pub fn sample_bilinear(&self, x: f64, y: f64) -> Option<f64> {
+        let (c0, r0, c1, r1, tx, ty) = self.raw.bilinear_stencil(x, y)?;
+
+        let z00 = self.value_at(c0, r0)?;
+        let z10 = self.value_at(c1, r0)?;
+        let z01 = self.value_at(c0, r1)?;
+        let z11 = self.value_at(c1, r1)?;
+
+        let top = z00 * (1.0 - tx) + z10 * tx;
+        let bot = z01 * (1.0 - tx) + z11 * tx;
+        let z = top * (1.0 - ty) + bot * ty;
+        z.is_finite().then_some(z)
+    }
+
+    /// Bilinear calibrated query at WGS84 `(lon_deg, lat_deg)`, reprojecting via PROJ if needed.
+    pub fn sample_wgs84(&self, lon_deg: f64, lat_deg: f64) -> Result<Option<f64>, GisError> {
+        if self.raw.crs.epsg() == Some(4326) {
+            return Ok(self.sample_bilinear(lon_deg, lat_deg));
+        }
+        let xf = CrsTransform::new("EPSG:4326", self.raw.crs.definition())?;
+        let (x, y) = xf.forward(lon_deg, lat_deg)?;
+        Ok(self.sample_bilinear(x, y))
     }
 }
 
