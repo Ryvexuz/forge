@@ -15,6 +15,10 @@ use live_link::generate_synthetic_dem_ascii;
 use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
 
 use crate::audio_fx::{GameAudioEngine, GameAudioKind};
+use crate::physics::{
+    BodyDrive, BodyId, KinematicFallback, PhysicsSettings, PhysicsWorld, RapierPhysicsWorld,
+    TerrainField, sample_terrain_height,
+};
 use crate::GameRuntime;
 use crate::NavGrid;
 use crate::win32_game::{InputState, Placement, Win32GameWindow};
@@ -40,6 +44,20 @@ const PLAYER_SPRINT_SPEED: f32 = 19.0;
 const PLAYER_JUMP_VEL: f32 = 9.8;
 const PLAYER_RADIUS: f32 = 0.55;
 const PLAYER_HEIGHT: f32 = 1.8;
+const PLAYER_MASS_KG: f32 = 75.0;
+/// Cylinder half-height of the runner's capsule: `PLAYER_HEIGHT` tall with `PLAYER_RADIUS` caps.
+const PLAYER_CAPSULE_HALF_HEIGHT: f32 = PLAYER_HEIGHT * 0.5 - PLAYER_RADIUS;
+
+/// Session options for [`PlayableGame`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayConfig {
+    /// Route the runner's vertical integration and grounding through
+    /// [`RapierPhysicsWorld`] (a `rapier3d` heightfield plus an upright 75 kg capsule) instead
+    /// of the default [`KinematicFallback`]. The default keeps the original kinematic runner
+    /// bit-for-bit. Horizontal steering, slope sliding and prop pushes stay in gameplay code
+    /// for both backends.
+    pub use_rapier_physics: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BiomeTheme {
@@ -287,6 +305,9 @@ pub struct PlayableGame {
     hot_reload_toast_timer: f32,
     sim_tick: u64,
     depth_buf: Vec<f32>,
+    config: PlayConfig,
+    physics: Box<dyn PhysicsWorld>,
+    player_body: BodyId,
 }
 
 impl Default for PlayableGame {
@@ -305,7 +326,66 @@ impl PlayableGame {
     }
 
     pub fn from_level(level: Option<&PlayableLevel>, corrupt_mode: bool) -> Self {
-        Self::build(level, corrupt_mode, false)
+        Self::build(level, corrupt_mode, false, PlayConfig::default())
+    }
+
+    /// The default demo session with explicit [`PlayConfig`] options.
+    pub fn with_config(config: PlayConfig) -> Self {
+        Self::from_level_with_config(None, false, config)
+    }
+
+    pub fn from_level_with_config(
+        level: Option<&PlayableLevel>,
+        corrupt_mode: bool,
+        config: PlayConfig,
+    ) -> Self {
+        Self::build(level, corrupt_mode, false, config)
+    }
+
+    pub fn play_config(&self) -> PlayConfig {
+        self.config
+    }
+
+    /// The physics world driving the runner. Rebuilt by every [`PlayableGame::reset`].
+    pub fn physics(&self) -> &dyn PhysicsWorld {
+        self.physics.as_ref()
+    }
+
+    /// The runner's body inside [`PlayableGame::physics`].
+    pub fn player_body(&self) -> BodyId {
+        self.player_body
+    }
+
+    /// A copy of the current level's ground heightfield.
+    pub fn terrain_field(&self) -> TerrainField {
+        TerrainField::new(
+            TERRAIN_GRID_N,
+            TERRAIN_WORLD_SIZE,
+            self.terrain_heights.clone(),
+        )
+        .expect("level terrain is a finite 64x64 grid")
+    }
+
+    /// Runner physics: `PLAYER_GRAVITY`, the 2 m world-edge margin, 0.45 m step-down snap and
+    /// 0.18 m unground gap.
+    pub fn physics_settings() -> PhysicsSettings {
+        PhysicsSettings {
+            gravity_y: PLAYER_GRAVITY,
+            edge_margin_m: 2.0,
+            snap_down_m: 0.45,
+            unground_gap_m: 0.18,
+        }
+    }
+
+    fn new_physics(&self) -> Box<dyn PhysicsWorld> {
+        let settings = Self::physics_settings();
+        let mut physics: Box<dyn PhysicsWorld> = if self.config.use_rapier_physics {
+            Box::new(RapierPhysicsWorld::new(settings))
+        } else {
+            Box::new(KinematicFallback::new(settings))
+        };
+        physics.add_heightfield(&self.terrain_field());
+        physics
     }
 
     /// Check the standalone ground placements understood by Habit.
@@ -357,7 +437,7 @@ impl PlayableGame {
     /// objects. A missing or inaccessible objective never launches the demo.
     pub fn from_habit(level: &PlayableLevel) -> Result<Self, String> {
         Self::validate_habit(level)?;
-        let game = Self::build(Some(level), false, true);
+        let game = Self::build(Some(level), false, true, PlayConfig::default());
         let start = world_to_cell(game.player_pos[0], game.player_pos[2]);
         for e in level.entities.iter().filter(|e| e.kind == LevelEntityKind::Crystal) {
             if game.world.nav.astar_path(start, world_to_cell(e.pos[0], e.pos[2])).is_none() {
@@ -367,7 +447,12 @@ impl PlayableGame {
         Ok(game)
     }
 
-    fn build(level: Option<&PlayableLevel>, corrupt_mode: bool, habit: bool) -> Self {
+    fn build(
+        level: Option<&PlayableLevel>,
+        corrupt_mode: bool,
+        habit: bool,
+        config: PlayConfig,
+    ) -> Self {
         let biome_theme = match level {
             Some(level) if habit => BiomeTheme::from_biome(level.biome),
             Some(level) => BiomeTheme::from_level(level),
@@ -451,6 +536,10 @@ impl PlayableGame {
             hot_reload_toast_timer: 0.0,
             sim_tick: 0,
             depth_buf: vec![0.0; GAME_WIDTH * GAME_HEIGHT],
+            config,
+            // Placeholder until `reset` builds the world for the level terrain.
+            physics: Box::new(KinematicFallback::new(Self::physics_settings())),
+            player_body: BodyId::default(),
         };
         game.reset();
         game
@@ -638,6 +727,13 @@ impl PlayableGame {
         let start_y = self.terrain_height_at(spawn_xz[0], spawn_xz[1]);
         self.player_pos = [spawn_xz[0], start_y, spawn_xz[1]];
         self.player_vel = [0.0, 0.0, 0.0];
+        self.physics = self.new_physics();
+        self.player_body = self.physics.spawn_dynamic_capsule(
+            self.player_pos,
+            PLAYER_CAPSULE_HALF_HEIGHT,
+            PLAYER_RADIUS,
+            PLAYER_MASS_KG,
+        );
         let initial_yaw = crystal_xz.first().map_or(0.0, |c| {
             (c[0] - spawn_xz[0]).atan2(spawn_xz[1] - c[1])
         });
@@ -767,31 +863,7 @@ impl PlayableGame {
 
     /// Exact barycentric heightfield lookup matching `SourceMesh::terrain_grid(64, 64, 96.0, 10.0)`.
     pub fn terrain_height_at(&self, x: f32, z: f32) -> f32 {
-        let vx = TERRAIN_GRID_N + 1;
-        let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
-        let fx = ((x + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
-        let fz = ((z + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
-        let ix = (fx.floor() as usize).min(TERRAIN_GRID_N - 1);
-        let iz = (fz.floor() as usize).min(TERRAIN_GRID_N - 1);
-        let tx = fx - ix as f32;
-        let tz = fz - iz as f32;
-
-        let i00 = iz * vx + ix;
-        let i10 = i00 + 1;
-        let i01 = (iz + 1) * vx + ix;
-        let i11 = i01 + 1;
-
-        let h00 = self.terrain_heights[i00];
-        let h10 = self.terrain_heights[i10];
-        let h01 = self.terrain_heights[i01];
-        let h11 = self.terrain_heights[i11];
-
-        // `terrain_grid` splits quad into [i00, i01, i10] (tx + tz <= 1) and [i10, i01, i11].
-        if tx + tz <= 1.0 {
-            h00 + tx * (h10 - h00) + tz * (h01 - h00)
-        } else {
-            h11 + (1.0 - tx) * (h01 - h11) + (1.0 - tz) * (h10 - h11)
-        }
+        sample_heights_at(&self.terrain_heights, x, z)
     }
 
     pub fn terrain_normal_at(&self, x: f32, z: f32) -> [f32; 3] {
@@ -983,26 +1055,22 @@ impl PlayableGame {
         let prev_x = self.player_pos[0];
         let prev_z = self.player_pos[2];
 
-        self.player_vel[1] += PLAYER_GRAVITY * dt;
-        self.player_pos[0] = (self.player_pos[0] + self.player_vel[0] * dt)
-            .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-        self.player_pos[1] += self.player_vel[1] * dt;
-        self.player_pos[2] = (self.player_pos[2] + self.player_vel[2] * dt)
-            .clamp(-WORLD_HALF + 2.0, WORLD_HALF - 2.0);
-
-        let ground_y = self.terrain_height_at(self.player_pos[0], self.player_pos[2]);
-        if self.player_pos[1] <= ground_y {
-            self.player_pos[1] = ground_y;
-            if self.player_vel[1] < 0.0 {
-                self.player_vel[1] = 0.0;
-            }
-            self.grounded = true;
-        } else if was_grounded && !jumped && self.player_pos[1] - ground_y <= 0.45 {
-            self.player_pos[1] = ground_y;
-            self.player_vel[1] = 0.0;
-            self.grounded = true;
-        } else if self.player_pos[1] - ground_y > 0.18 {
-            self.grounded = false;
+        // Gravity, world-edge clamp and terrain grounding run in the physics backend. A jump
+        // already cleared `grounded`, so it carries `was_grounded && !jumped` for snapping.
+        debug_assert_eq!(self.grounded, was_grounded && !jumped);
+        self.physics.drive_body(
+            self.player_body,
+            BodyDrive {
+                base: self.player_pos,
+                linvel: self.player_vel,
+                grounded: self.grounded,
+            },
+        );
+        self.physics.step(dt);
+        if let Some(body) = self.physics.body_state(self.player_body) {
+            self.player_pos = body.base;
+            self.player_vel = body.linvel;
+            self.grounded = body.grounded;
         }
 
         // Circle-vs-cylinder horizontal collision resolution against solid PropObstacles.
@@ -2219,27 +2287,7 @@ fn prop_dimensions(kind: BiomePropKind) -> (f32, f32) {
 }
 
 fn sample_heights_at(heights: &[f32], x: f32, z: f32) -> f32 {
-    let vx = TERRAIN_GRID_N + 1;
-    let cell = TERRAIN_WORLD_SIZE / TERRAIN_GRID_N as f32;
-    let fx = ((x + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
-    let fz = ((z + WORLD_HALF) / cell).clamp(0.0, (TERRAIN_GRID_N as f32) - 1e-4);
-    let ix = (fx.floor() as usize).min(TERRAIN_GRID_N - 1);
-    let iz = (fz.floor() as usize).min(TERRAIN_GRID_N - 1);
-    let tx = fx - ix as f32;
-    let tz = fz - iz as f32;
-    let i00 = iz * vx + ix;
-    let i10 = i00 + 1;
-    let i01 = (iz + 1) * vx + ix;
-    let i11 = i01 + 1;
-    let h00 = heights[i00];
-    let h10 = heights[i10];
-    let h01 = heights[i01];
-    let h11 = heights[i11];
-    if tx + tz <= 1.0 {
-        h00 + tx * (h10 - h00) + tz * (h01 - h00)
-    } else {
-        h11 + (1.0 - tx) * (h01 - h11) + (1.0 - tz) * (h10 - h11)
-    }
+    sample_terrain_height(heights, TERRAIN_GRID_N, TERRAIN_WORLD_SIZE, x, z)
 }
 
 fn build_level_scene(

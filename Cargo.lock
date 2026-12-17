@@ -894,6 +894,7 @@ dependencies = [
  "audio-device",
  "live-link",
  "mediaio",
+ "rapier3d",
  "window-input",
 ]
 
