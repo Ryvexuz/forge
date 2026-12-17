@@ -12,6 +12,7 @@ use desktop_studio::{
         GeneratedReel, GeneratedSource, MediaWorkspace, MediaWorkspaceConfig, srgb_display,
     },
     studio_shell::StudioId,
+    viewport::VIEWPORT_RECT,
 };
 use motion_graphics::{
     LayerContent, MotionComp, MotionLayer, ShapedTextStyle, Transform2D, alpha_over_rgba8,
@@ -287,7 +288,7 @@ fn background_export_does_not_block_studio_ticks() {
     let start_playhead = app.workspace.interactive.media.playhead_sec;
     let mut ticks = 0u32;
     let mut mid_progress = false;
-    let report = loop {
+    let (info, report) = loop {
         let before = app.bg_pool.job_info(job).expect("job registered");
         app.step_and_render().unwrap();
         ticks += 1;
@@ -299,7 +300,7 @@ fn background_export_does_not_block_studio_ticks() {
         {
             // One more tick collects the outcome through the normal poll path.
             app.step_and_render().unwrap();
-            break app.poll_media_workspace_export();
+            break (info, app.poll_media_workspace_export());
         }
         assert!(ticks < 1_000_000);
     };
@@ -318,8 +319,10 @@ fn background_export_does_not_block_studio_ticks() {
         "never observed export progress from the UI thread"
     );
     assert!(app.workspace.interactive.media.playhead_sec != start_playhead);
-    let info = app.bg_pool.job_info(job).unwrap();
     assert!(info.succeeded, "{}", info.summary);
+    // Collecting the outcome reaps and joins the finished worker.
+    assert!(app.bg_pool.job_info(job).is_none(), "export job not reaped");
+    assert_eq!(app.bg_pool.total_count(), 0);
 
     // Published output: every frame, the mix and a manifest; no staging residue.
     let pngs = fs::read_dir(&dest)
@@ -382,6 +385,26 @@ fn cancelled_export_leaves_no_output() {
     let root = scratch_dir();
     let dest = root.join("cancelled");
     let job = app.start_media_workspace_export(&dest).unwrap();
+    // Cancel only once staging has real files in it, so cleanup is exercised.
+    let staged = |root: &Path| {
+        fs::read_dir(root)
+            .unwrap()
+            .filter_map(|e| fs::read_dir(e.unwrap().path()).ok())
+            .map(Iterator::count)
+            .sum::<usize>()
+    };
+    let started = std::time::Instant::now();
+    while staged(&root) == 0 || app.bg_pool.job_info(job).unwrap().progress <= 0.0 {
+        assert!(
+            !app.bg_pool.job_info(job).unwrap().completed,
+            "finished before cancel"
+        );
+        assert!(
+            started.elapsed().as_secs() < 120,
+            "export never staged a frame"
+        );
+        std::thread::yield_now();
+    }
     let handle = app.bg_pool.take_job(job).expect("pool owns the export");
     handle.request_cancel();
     let info = handle.wait();
@@ -395,4 +418,87 @@ fn cancelled_export_leaves_no_output() {
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "staging removed");
     fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_export_destinations_are_refused_without_writing() {
+    use std::os::unix::fs::symlink;
+    let mut app = media_app();
+    let root = scratch_dir();
+    let victim = root.join("victim");
+    fs::create_dir(&victim).unwrap();
+    let live = root.join("live-link");
+    symlink(&victim, &live).unwrap();
+    let dangling = root.join("dangling-link");
+    symlink(root.join("missing"), &dangling).unwrap();
+    for dest in [&live, &dangling] {
+        let e = app.start_media_workspace_export(dest).unwrap_err();
+        assert!(e.contains("new export directory"), "{e}");
+    }
+    assert_eq!(app.bg_pool.total_count(), 0, "no job spawned");
+    assert!(fs::read_dir(&victim).unwrap().next().is_none());
+    assert!(!root.join("missing").exists());
+    let mut left: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["dangling-link", "live-link", "victim"]);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn editing_the_workspace_while_paused_refreshes_the_preview() {
+    let mut app = media_app();
+    app.workspace.interactive.media.scrub_to(2.0);
+    let before = app.media_workspace_frame().unwrap().clone();
+    let ws = app.media_workspace_mut().unwrap();
+    ws.set_grade(ColorWheelsGrade::default()).unwrap();
+    let expected = ws.render_frame(before.index).unwrap();
+    let after = app.media_workspace_frame().unwrap().clone();
+    assert_eq!(after.index, before.index);
+    assert_ne!(after.hash, before.hash, "stale pre-edit frame served");
+    assert_eq!(after, expected);
+}
+
+#[test]
+fn zero_fps_workspace_is_refused() {
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::Media);
+    let config = MediaWorkspaceConfig { fps: 0, ..CONFIG };
+    assert!(app.open_media_workspace_with(config).is_err());
+}
+
+#[test]
+fn oversized_workspace_preview_stays_inside_the_viewport() {
+    let render = |config: MediaWorkspaceConfig| {
+        let mut app = App::new_cpu_preview();
+        app.select_studio(StudioId::Media);
+        app.open_media_workspace_with(config).unwrap();
+        app.step_and_render().unwrap();
+        let fb = app.framebuffer();
+        (fb.width(), fb.pixels().to_vec())
+    };
+    let (vx, vy, vw, vh) = VIEWPORT_RECT;
+    let (w, fits) = render(CONFIG);
+    let big = MediaWorkspaceConfig {
+        width: 1600,
+        height: 1000,
+        ..CONFIG
+    };
+    let (_, oversized) = render(big);
+    let inside = |i: usize| {
+        let (x, y) = ((i % w) as i32, (i / w) as i32);
+        (vx..vx + vw).contains(&x) && (vy..vy + vh).contains(&y)
+    };
+    let mut viewport_differs = false;
+    for (i, (a, b)) in fits.iter().zip(&oversized).enumerate() {
+        if inside(i) {
+            viewport_differs |= a != b;
+        } else {
+            assert_eq!(a, b, "chrome pixel {i} overwritten");
+        }
+    }
+    assert!(viewport_differs, "oversized preview not drawn");
 }

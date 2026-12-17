@@ -125,7 +125,7 @@ impl FrameCache {
         }
         self.remove(&key);
         while self.entries.len() >= self.max_entries
-            || self.stats.resident_bytes + pixels.len() > self.max_bytes
+            || self.stats.resident_bytes > self.max_bytes - pixels.len()
         {
             let (_, oldest) = self.order.pop_first().expect("non-empty while over budget");
             let (_, evicted) = self.entries.remove(&oldest).expect("ordered entry");
@@ -368,9 +368,7 @@ impl<S: FrameSource> StreamingPreview<S> {
 #[must_use]
 pub fn dissolve_srgb8(outgoing: &[u8], incoming: &[u8], incoming_weight: f32) -> Vec<u8> {
     let w = incoming_weight.clamp(0.0, 1.0);
-    let lut: Vec<f32> = (0..=255u8)
-        .map(|v| srgb_to_linear_f32(f32::from(v) / 255.))
-        .collect();
+    let lut: [f32; 256] = std::array::from_fn(|v| srgb_to_linear_f32(v as f32 / 255.));
     let mut out = incoming.to_vec();
     for (dst, src) in out
         .as_chunks_mut::<4>()

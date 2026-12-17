@@ -24,7 +24,8 @@ use color::{
     ocio::{OcioViewConfig, ViewTransform, WorkingSpace},
 };
 use compositor::{ColorWheelsGrade, CompGraph, CompOp, ImageRgba, NodeId};
-use mediaio::{encode_pcm16_stereo_wav_bytes, export_rgba_png_bytes};
+use foundation::hash::fnv1a64;
+use mediaio::export_rgba_png_bytes;
 use motion_graphics::{MotionComp, alpha_over_rgba8};
 use nle::{
     AudioMixer, ClipId, Fade, FadeCurve, FrameSource, MixStats, NleTimeline, ResolutionTier,
@@ -34,6 +35,7 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     fs,
+    io::{BufWriter, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -137,15 +139,6 @@ pub struct MediaFrame {
     pub height: u32,
     pub rgba: Vec<[u8; 4]>,
     pub hash: u64,
-}
-
-fn fnv1a(pixels: &[[u8; 4]]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in pixels.iter().flatten() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 /// Pure-Rust sRGB display view. Works without the native OCIO bridge.
@@ -399,7 +392,7 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             index,
             width: self.config.width,
             height: self.config.height,
-            hash: fnv1a(&rgba),
+            hash: fnv1a64(rgba.as_flattened()),
             rgba,
         })
     }
@@ -434,31 +427,22 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         if frames == 0 {
             return Err("nothing to export".into());
         }
+        self.audio_frames(frames)
+            .and_then(wav_data_len)
+            .ok_or("export audio exceeds the 4 GiB WAV limit")?;
         let mixer = self.mixer()?;
         let mut worker = self.snapshot()?;
         let slot: ExportSlot = Arc::default();
         let out = Arc::clone(&slot);
         let target = dest.clone();
         let job_id = pool.spawn_job(format!("media export {}", dest.display()), move |ctx| {
-            let staging = staging_dir(&target)?;
-            let result = worker.export_into(&staging, frames, &mixer, |done, msg| {
+            let result = worker.export_to(&target, frames, &mixer, |done, msg| {
                 if ctx.is_cancelled() {
                     return Err("export cancelled".to_string());
                 }
                 ctx.set_progress(done, msg);
                 Ok(())
             });
-            let result = result.and_then(|mut report| {
-                if target.try_exists().map_err(err)? {
-                    return Err("export destination appeared during export".into());
-                }
-                fs::rename(&staging, &target).map_err(err)?;
-                report.dir = target.clone();
-                Ok(report)
-            });
-            if result.is_err() {
-                let _ = fs::remove_dir_all(&staging);
-            }
             let summary = match &result {
                 Ok(r) => Ok(format!(
                     "exported {} frames to {}",
@@ -478,6 +462,36 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
         })
     }
 
+    fn audio_frames(&self, frames: u64) -> Option<u64> {
+        frames.checked_mul(u64::from(self.config.sample_rate / self.config.fps))
+    }
+
+    /// Stage the export next to `target`, then publish it by rename. `progress`
+    /// is consulted between every unit of work and once more right before the
+    /// rename, so a cancel at any point leaves neither `target` nor staging.
+    fn export_to(
+        &mut self,
+        target: &Path,
+        frames: u64,
+        mixer: &AudioMixer,
+        mut progress: impl FnMut(f32, String) -> Result<(), String>,
+    ) -> Result<MediaExportReport, String> {
+        let staging = staging_dir(target)?;
+        let result = self
+            .export_into(&staging, frames, mixer, &mut progress)
+            .and_then(|mut report| {
+                progress(1.0, "publishing".into())?;
+                ensure_absent(target, "export destination appeared during export")?;
+                fs::rename(&staging, target).map_err(err)?;
+                report.dir = target.to_path_buf();
+                Ok(report)
+            });
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        result
+    }
+
     fn export_into(
         &mut self,
         dir: &Path,
@@ -495,28 +509,19 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             let frame = self.render_frame(i)?;
             let png = export_rgba_png_bytes(frame.width, frame.height, frame.rgba.as_flattened())?;
             let name = format!("frame_{i:05}.png");
-            fs::write(dir.join(&name), png).map_err(err)?;
+            write_new(&dir.join(&name), &png)?;
             let _ = writeln!(manifest, "{name} {:016x}", frame.hash);
             hashes.push(frame.hash);
         }
-        progress(0.95, "mixing audio".into())?;
-        let per_frame = u64::from(self.config.sample_rate / self.config.fps);
-        let audio_frames = frames * per_frame;
-        let mut stats = MixStats::default();
-        let mut pcm = Vec::with_capacity(audio_frames as usize * 2);
-        let mut start = 0;
-        while start < audio_frames {
-            let n = (audio_frames - start).min(8192) as usize;
-            let (block, s) = mixer.mix_pcm16(start, n);
-            stats.merge(s);
-            pcm.extend(block.into_iter().flatten());
-            start += n as u64;
-        }
-        if stats.non_finite > 0 {
-            return Err("audio mix produced non-finite samples".into());
-        }
-        let wav = encode_pcm16_stereo_wav_bytes(self.config.sample_rate, &pcm);
-        fs::write(dir.join("mix.wav"), &wav).map_err(err)?;
+        let audio_frames = self.audio_frames(frames).ok_or("audio length overflow")?;
+        let (wav_bytes, stats) = write_wav_stream(
+            &dir.join("mix.wav"),
+            self.config.sample_rate,
+            audio_frames,
+            mixer,
+            |done| progress(0.95 + 0.04 * done, "mixing audio".into()),
+        )?;
+        progress(0.99, "writing manifest".into())?;
         let header = format!(
             "broadsword media export v1\nsize {}x{}\nfps {}\nframes {frames}\nsample_rate {}\naudio_frames {audio_frames}\naudio_peak {:.6}\naudio_clipped {}\n",
             self.config.width,
@@ -526,14 +531,14 @@ impl<S: FrameSource + Clone + Send + 'static> MediaWorkspace<S> {
             stats.peak,
             stats.clipped,
         );
-        fs::write(dir.join("manifest.txt"), header + &manifest).map_err(err)?;
+        write_new(&dir.join("manifest.txt"), (header + &manifest).as_bytes())?;
         Ok(MediaExportReport {
             dir: dir.to_path_buf(),
             frames,
             frame_hashes: hashes,
             audio_frames,
             audio: stats,
-            wav_bytes: wav.len(),
+            wav_bytes,
         })
     }
 }
@@ -553,10 +558,96 @@ fn export_destination(path: &Path) -> Result<PathBuf, String> {
         .map_err(err)?;
     local(&parent)?;
     let path = parent.join(name);
-    if path.try_exists().map_err(err)? {
-        return Err("Choose a new export directory".into());
-    }
+    ensure_absent(&path, "Choose a new export directory")?;
     Ok(path)
+}
+
+/// Fails unless nothing at all, not even a dangling symlink, exists at `path`.
+fn ensure_absent(path: &Path, taken: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(taken.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Create `path` exclusively (never through an existing file or symlink) and write `bytes`.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::File::create_new(path).map_err(err)?;
+    file.write_all(bytes).map_err(err)
+}
+
+/// Bytes of PCM16 stereo payload for `audio_frames`, if a RIFF/WAVE file can hold it.
+fn wav_data_len(audio_frames: u64) -> Option<u32> {
+    let len = u32::try_from(audio_frames.checked_mul(4)?).ok()?;
+    len.checked_add(36)?;
+    Some(len)
+}
+
+/// Canonical 44-byte PCM16 stereo RIFF/WAVE header for `data_len` payload bytes.
+fn wav_header(sample_rate: u32, byte_rate: u32, data_len: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    let fields: [&[u8]; 12] = [
+        b"RIFF",
+        &(data_len + 36).to_le_bytes(),
+        b"WAVEfmt ",
+        &16u32.to_le_bytes(),
+        &1u16.to_le_bytes(),
+        &2u16.to_le_bytes(),
+        &sample_rate.to_le_bytes(),
+        &byte_rate.to_le_bytes(),
+        &4u16.to_le_bytes(),
+        &16u16.to_le_bytes(),
+        b"data",
+        &data_len.to_le_bytes(),
+    ];
+    let mut at = 0;
+    for f in fields {
+        h[at..at + f.len()].copy_from_slice(f);
+        at += f.len();
+    }
+    debug_assert_eq!(at, h.len());
+    h
+}
+
+/// Stream the mix of `0..audio_frames` into a new PCM16 stereo WAV at `path`
+/// in 8192-frame blocks, so export memory does not grow with timeline length.
+/// `progress` receives the mixed fraction before each block and may abort.
+fn write_wav_stream(
+    path: &Path,
+    sample_rate: u32,
+    audio_frames: u64,
+    mixer: &AudioMixer,
+    mut progress: impl FnMut(f32) -> Result<(), String>,
+) -> Result<(usize, MixStats), String> {
+    let data_len = wav_data_len(audio_frames).ok_or("audio exceeds the 4 GiB WAV limit")?;
+    let byte_rate = sample_rate
+        .checked_mul(4)
+        .ok_or("sample rate too high for WAV")?;
+    let mut out = BufWriter::new(fs::File::create_new(path).map_err(err)?);
+    out.write_all(&wav_header(sample_rate, byte_rate, data_len))
+        .map_err(err)?;
+    let mut stats = MixStats::default();
+    let mut bytes = Vec::with_capacity(8192 * 4);
+    let mut start = 0;
+    while start < audio_frames {
+        progress(start as f32 / audio_frames as f32)?;
+        let n = (audio_frames - start).min(8192) as usize;
+        let (block, s) = mixer.mix_pcm16(start, n);
+        if s.non_finite > 0 {
+            return Err("audio mix produced non-finite samples".into());
+        }
+        stats.merge(s);
+        bytes.clear();
+        bytes.extend(block.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        out.write_all(&bytes).map_err(err)?;
+        start += n as u64;
+    }
+    out.into_inner()
+        .map_err(|e| e.error().to_string())?
+        .sync_all()
+        .map_err(err)?;
+    Ok((44 + data_len as usize, stats))
 }
 
 fn staging_dir(dest: &Path) -> Result<PathBuf, String> {
@@ -629,6 +720,7 @@ pub fn workspace_from_studio(
     media: &MediaStudioState,
     config: MediaWorkspaceConfig,
 ) -> Result<MediaWorkspace, String> {
+    config.validate()?;
     let fps = config.fps;
     let step = config.ticks_per_sec() / u64::from(fps);
     let mut edit = NleTimeline::new(config.ticks_per_sec(), u64::from(fps), 16, 64);
@@ -769,8 +861,12 @@ impl DesktopStudioApp {
     }
 
     /// Mutable access to the live workspace (grade, display transform, title, audio).
+    /// The cached preview frame is dropped, since any edit may change the picture.
     pub fn media_workspace_mut(&mut self) -> Option<&mut MediaWorkspace> {
-        self.media_workspace.as_mut().map(|l| &mut l.ws)
+        self.media_workspace.as_mut().map(|l| {
+            l.shown = None;
+            &mut l.ws
+        })
     }
 
     /// Composite the frame at the Media playhead, rebuilding the sequence if
@@ -822,8 +918,14 @@ impl DesktopStudioApp {
     /// Collect a finished export, if any. Called every Studio tick.
     pub fn poll_media_workspace_export(&mut self) -> Option<Result<MediaExportReport, String>> {
         let live = self.media_workspace.as_mut()?;
-        let outcome = live.export.as_ref()?.try_take()?;
+        let job = live.export.as_ref()?;
+        let outcome = job.try_take()?;
+        let job_id = job.job_id;
         live.export = None;
+        // The worker has published, so joining its thread returns promptly.
+        if let Some(handle) = self.bg_pool.take_job(job_id) {
+            handle.wait();
+        }
         self.mode_status = match &outcome {
             Ok(r) => format!("Exported {} frames to {}", r.frames, r.dir.display()),
             Err(e) => format!("Media export failed: {e}"),
@@ -850,17 +952,21 @@ impl DesktopStudioApp {
                 let (w, h) = (w as i32, h as i32);
                 let ox = vx + (vw - w) / 2;
                 let oy = vy + (vh - h) / 2;
-                let (fw, fh) = (fb.width(), fb.height());
+                // Clip to the viewport and the framebuffer so an oversized
+                // workspace never paints over the Studio chrome.
+                let (fw, fh) = (fb.width() as i32, fb.height() as i32);
+                let xs = vx.max(0)..(vx + vw).min(fw);
+                let ys = vy.max(0)..(vy + vh).min(fh);
                 let pixels = fb.pixels_mut();
                 for (y, row) in rgba.chunks(w as usize).enumerate() {
                     let py = oy + y as i32;
-                    if py < 0 || py as usize >= fh {
+                    if !ys.contains(&py) {
                         continue;
                     }
-                    let base = py as usize * fw;
+                    let base = py as usize * fw as usize;
                     for (x, p) in row.iter().enumerate() {
                         let px = ox + x as i32;
-                        if (0..fw as i32).contains(&px) {
+                        if xs.contains(&px) {
                             pixels[base + px as usize] = rgb(p[0], p[1], p[2]);
                         }
                     }
@@ -877,5 +983,142 @@ impl DesktopStudioApp {
         if let Some(text) = progress {
             fb.draw_text(vx + 16, vy + vh - 20, 1, &text, rgb(235, 240, 247));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: MediaWorkspaceConfig = MediaWorkspaceConfig {
+        width: 64,
+        height: 36,
+        fps: 24,
+        sample_rate: 48_000,
+        cache_bytes: 1 << 20,
+    };
+
+    fn small() -> MediaWorkspace {
+        workspace_from_studio(&MediaStudioState::default(), SMALL).unwrap()
+    }
+
+    fn scratch(prefix: &str) -> PathBuf {
+        crate::scratch::create_dir(foundation::native::resolve_scratch_dir(None), prefix)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn streamed_wav_matches_the_whole_buffer_encoder_bit_for_bit() {
+        let ws = small();
+        let mixer = ws.mixer().unwrap();
+        // Not a multiple of the 8192-frame block, so the tail block is short.
+        let audio_frames = 3 * 8192 + 1234;
+        let dir = scratch("media-ws-wav");
+        let path = dir.join("mix.wav");
+        let mut calls = 0;
+        let (len, stats) = write_wav_stream(&path, 48_000, audio_frames, &mixer, |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        let (pcm, whole) = mixer.mix_pcm16(0, audio_frames as usize);
+        let flat: Vec<i16> = pcm.into_iter().flatten().collect();
+        let expected = mediaio::encode_pcm16_stereo_wav_bytes(48_000, &flat);
+        let written = fs::read(&path).unwrap();
+        assert_eq!(len, written.len());
+        assert_eq!(written, expected);
+        assert_eq!(stats.frames, whole.frames);
+        assert_eq!(stats.clipped, whole.clipped);
+        assert!(stats.peak > 0.0 && stats.peak == whole.peak);
+        // Exclusive create: an existing file is never overwritten.
+        assert!(write_wav_stream(&path, 48_000, 16, &mixer, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wav_longer_than_riff_limit_is_refused_before_any_write() {
+        let max = (u64::from(u32::MAX) - 36) / 4;
+        assert_eq!(wav_data_len(max), Some(u32::try_from(max * 4).unwrap()));
+        assert_eq!(wav_data_len(max + 1), None);
+        assert_eq!(wav_data_len(u64::MAX), None);
+        let ws = small();
+        let mixer = ws.mixer().unwrap();
+        let dir = scratch("media-ws-wav-limit");
+        let path = dir.join("mix.wav");
+        let e = write_wav_stream(&path, 48_000, max + 1, &mixer, |_| Ok(())).unwrap_err();
+        assert!(e.contains("4 GiB"), "{e}");
+        assert!(!path.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Cancel at each late stage: after the last frame (during the audio mix),
+    /// before the manifest, and right before the publishing rename.
+    #[test]
+    fn late_cancel_never_publishes_and_removes_staging() {
+        for stage in ["mixing audio", "writing manifest", "publishing"] {
+            let mut ws = small();
+            let frames = ws.frame_count();
+            let mixer = ws.mixer().unwrap();
+            let dir = scratch("media-ws-late-cancel");
+            let target = dir.join("out");
+            let mut reached = false;
+            let e = ws
+                .export_to(&target, frames, &mixer, |_, msg| {
+                    if msg == stage {
+                        reached = true;
+                        // Staged work exists at this point and must be cleaned up.
+                        let staged = names(&dir);
+                        assert_eq!(staged.len(), 1, "{staged:?}");
+                        assert!(staged[0].starts_with(".out.partial-"));
+                        return Err("export cancelled".into());
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert!(reached, "{stage}");
+            assert_eq!(e, "export cancelled");
+            assert!(!target.exists(), "{stage}");
+            assert!(names(&dir).is_empty(), "{stage}: staging left behind");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_files_are_never_written_through_planted_symlinks() {
+        use std::os::unix::fs::symlink;
+        let mut ws = small();
+        let mixer = ws.mixer().unwrap();
+        let dir = scratch("media-ws-symlink");
+        let staging = dir.join("staging");
+        fs::create_dir(&staging).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"keep").unwrap();
+        for name in ["frame_00000.png", "mix.wav", "manifest.txt"] {
+            fs::remove_file(staging.join("frame_00000.png")).ok();
+            fs::remove_file(staging.join("mix.wav")).ok();
+            fs::remove_file(staging.join("manifest.txt")).ok();
+            symlink(&victim, staging.join(name)).unwrap();
+            let e = ws.export_into(&staging, 1, &mixer, |_, _| Ok(()));
+            assert!(e.is_err(), "{name} was written through a symlink");
+            assert_eq!(fs::read(&victim).unwrap(), b"keep", "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zero_fps_is_rejected_before_any_division() {
+        let config = MediaWorkspaceConfig { fps: 0, ..SMALL };
+        assert!(workspace_from_studio(&MediaStudioState::default(), config).is_err());
     }
 }

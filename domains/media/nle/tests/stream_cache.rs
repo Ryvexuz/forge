@@ -72,6 +72,18 @@ fn frame_cache_is_true_lru_and_bounded_by_bytes_and_entries() {
     assert!(FrameCache::new(0, 1).is_err() && FrameCache::new(1, 0).is_err());
 }
 
+#[test]
+fn unbounded_byte_budget_does_not_overflow_on_insert() {
+    let mut cache = FrameCache::new(2, usize::MAX).unwrap();
+    cache.insert(key(0), Arc::from(vec![1u8; 64])).unwrap();
+    cache.insert(key(1), Arc::from(vec![2u8; 64])).unwrap();
+    // Entry limit still evicts the least recently used frame.
+    cache.insert(key(2), Arc::from(vec![3u8; 64])).unwrap();
+    assert!(!cache.contains(&key(0)) && cache.contains(&key(1)) && cache.contains(&key(2)));
+    assert_eq!(cache.stats().resident_bytes, 128);
+    assert_eq!(cache.stats().evictions, 1);
+}
+
 fn long_edit(minutes: u64, assets: &[(u32, u64)]) -> NleTimeline {
     let mut edit = NleTimeline::new(TPS, FPS, 4, 64);
     let v1 = edit.add_track("V1").unwrap();

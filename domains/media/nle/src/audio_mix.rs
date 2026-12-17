@@ -211,7 +211,12 @@ impl AudioMixer {
         {
             return Err("clip outside source media".into());
         }
-        if clip.fade_in.frames + clip.fade_out.frames > clip.frames {
+        if clip
+            .fade_in
+            .frames
+            .checked_add(clip.fade_out.frames)
+            .is_none_or(|n| n > clip.frames)
+        {
             return Err("fades longer than clip".into());
         }
         if clip.source[clip.source_in as usize..end as usize]
@@ -235,7 +240,7 @@ impl AudioMixer {
     pub fn mix_into(&self, start: u64, out: &mut [StereoF32]) -> MixStats {
         out.fill([0.0; 2]);
         let master = db_to_gain(self.master_gain_db);
-        let block_end = start + out.len() as u64;
+        let block_end = start.saturating_add(out.len() as u64);
         for clip in &self.clips {
             let track = self.tracks[clip.track];
             if track.mute || clip.end() <= start || clip.start >= block_end {

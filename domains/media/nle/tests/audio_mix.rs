@@ -184,6 +184,38 @@ fn invalid_clips_and_gains_are_rejected() {
 }
 
 #[test]
+fn overflowing_fade_lengths_are_rejected_not_wrapped() {
+    let mut mixer = AudioMixer::new(SR).unwrap();
+    let t = mixer.add_track(MixTrack::default()).unwrap();
+    let s = constant(0.1, 100);
+    // u64::MAX + 1 wraps to 0 and would slip past an unchecked sum.
+    let mut c = clip(t, 0, 100, &s);
+    c.fade_in = Fade::new(u64::MAX, FadeCurve::Linear);
+    c.fade_out = Fade::new(1, FadeCurve::Linear);
+    assert_eq!(
+        mixer.add_clip(c.clone()).unwrap_err(),
+        "fades longer than clip"
+    );
+    c.fade_in = Fade::new(1, FadeCurve::Linear);
+    c.fade_out = Fade::new(u64::MAX, FadeCurve::Linear);
+    assert_eq!(mixer.add_clip(c), Err("fades longer than clip".to_string()));
+    assert_eq!(mixer.duration_frames(), 0);
+}
+
+#[test]
+fn mixing_a_block_at_the_end_of_the_clock_does_not_overflow() {
+    let mut mixer = AudioMixer::new(SR).unwrap();
+    let t = mixer.add_track(MixTrack::default()).unwrap();
+    let s = constant(0.5, 10);
+    mixer.add_clip(clip(t, 0, 10, &s)).unwrap();
+    let mut out = vec![[1.0; 2]; 16];
+    let stats = mixer.mix_into(u64::MAX - 4, &mut out);
+    assert!(out.iter().flatten().all(|v| *v == 0.0));
+    assert_eq!(stats.frames, 16);
+    assert_eq!(stats.non_finite, 0);
+}
+
+#[test]
 fn five_minute_timeline_mix_in_blocks_has_no_nan_or_clipping() {
     // 48 kHz-aligned timeline clock: 48,000 ticks per second at 24 fps.
     let tps = 48_000u64;
