@@ -2008,6 +2008,7 @@ name = "parametric-cad"
 version = "0.1.0"
 dependencies = [
  "brep-kernel",
+ "constraint-sketch",
 ]
 
 [[package]]

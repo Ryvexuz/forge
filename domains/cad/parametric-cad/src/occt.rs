@@ -9,6 +9,7 @@ use brep_kernel::occt_native::{
 };
 
 use crate::codec::{decode_document, encode_document};
+use crate::constrained_sketch::solve_constrained_sketch_on_frame;
 use crate::features::{SolvedSketch, solve_sketch_on_frame};
 use crate::history::{
     Command, CommandHistory, apply_command_to_document, get_dimension_value,
@@ -846,6 +847,13 @@ fn evaluate_document_occt_inner(
             FeatureKind::Sketch(spec) => {
                 let frame = resolve_plane(&spec.plane, &metas, fid).map_err(|e| (Some(fid), e))?;
                 let solved = solve_sketch_on_frame(spec, frame, config, brep_config)
+                    .map_err(|e| (Some(fid), e))?;
+                solved_sketches.insert(fid, solved.clone());
+                occt_sketches.insert(fid, SolvedOcctSketch::Polygon(solved));
+            }
+            FeatureKind::ConstrainedSketch(spec) => {
+                let frame = resolve_plane(&spec.plane, &metas, fid).map_err(|e| (Some(fid), e))?;
+                let solved = solve_constrained_sketch_on_frame(spec, frame, config, brep_config)
                     .map_err(|e| (Some(fid), e))?;
                 solved_sketches.insert(fid, solved.clone());
                 occt_sketches.insert(fid, SolvedOcctSketch::Polygon(solved));

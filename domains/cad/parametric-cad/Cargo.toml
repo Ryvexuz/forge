@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 brep-kernel = { path = "../brep-kernel" }
+constraint-sketch = { path = "../constraint-sketch" }
 
 [dev-dependencies]
 

@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use crate::model::{
-    FeatureId, FeatureKind, FeatureNode, PartDocument, SketchConstraint, validate_identifier,
+    FeatureId, FeatureKind, FeatureNode, GeometricConstraint, PartDocument, SketchConstraint,
+    validate_identifier,
 };
 use crate::settings::{ParametricConfig, ParametricError};
 
@@ -27,6 +28,11 @@ pub enum Command {
     Group {
         label: String,
         commands: Vec<Command>,
+    },
+    /// Appends one constraint to a `ConstrainedSketch` feature; undo removes it again.
+    AddSketchConstraint {
+        feature_id: FeatureId,
+        constraint: GeometricConstraint,
     },
 }
 
@@ -105,6 +111,18 @@ impl Command {
                     }
                 }
                 Ok(())
+            }
+            Self::AddSketchConstraint {
+                feature_id,
+                constraint,
+            } => {
+                if feature_id.0 == 0 {
+                    return Err(ParametricError::invalid_input(
+                        "command.feature_id",
+                        "feature_id must be >= 1",
+                    ));
+                }
+                constraint.validate_values(config)
             }
             Self::Group { label, commands } => {
                 if depth > 0 {
@@ -381,6 +399,13 @@ fn apply_inner(
             set_feature_param_value(doc, *feature_id, param_name, *old_value_mm, *new_value_mm)?;
             touched.insert(*feature_id);
         }
+        Command::AddSketchConstraint {
+            feature_id,
+            constraint,
+        } => {
+            constrained_sketch_constraints_mut(doc, *feature_id)?.push(constraint.clone());
+            touched.insert(*feature_id);
+        }
         Command::Group { commands, .. } => {
             for sub in commands {
                 apply_inner(doc, sub, config, touched)?;
@@ -461,6 +486,20 @@ fn unapply_inner(
             set_feature_param_value(doc, *feature_id, param_name, *new_value_mm, *old_value_mm)?;
             dirty.insert(*feature_id);
         }
+        Command::AddSketchConstraint {
+            feature_id,
+            constraint,
+        } => {
+            let constraints = constrained_sketch_constraints_mut(doc, *feature_id)?;
+            if constraints.last() != Some(constraint) {
+                return Err(ParametricError::history(format!(
+                    "cannot undo AddSketchConstraint on feature {}: last constraint differs",
+                    feature_id.0
+                )));
+            }
+            constraints.pop();
+            dirty.insert(*feature_id);
+        }
         Command::Group { commands, .. } => {
             for sub in commands.iter().rev() {
                 unapply_inner(doc, sub, dirty, removed)?;
@@ -492,6 +531,9 @@ pub fn get_dimension_value(
                 format!("dim:{dim_name}"),
             ))
         }
+        FeatureKind::ConstrainedSketch(cs) => cs.dimension(dim_name).ok_or_else(|| {
+            ParametricError::missing_reference(feature_id.0, format!("dim:{dim_name}"))
+        }),
         FeatureKind::Extrude(e) => {
             if e.height_dim_name.as_deref() == Some(dim_name) {
                 Ok(e.height_mm)
@@ -609,6 +651,19 @@ fn set_dimension_value(
                 format!("dim:{dim_name}"),
             ))
         }
+        FeatureKind::ConstrainedSketch(cs) => {
+            let slot = cs.dimension_mut(dim_name).ok_or_else(|| {
+                ParametricError::missing_reference(feature_id.0, format!("dim:{dim_name}"))
+            })?;
+            if (*slot - expected_old).abs() > 1e-12 {
+                return Err(ParametricError::history(format!(
+                    "dimension `{dim_name}` expected old value {expected_old}, found {}",
+                    *slot
+                )));
+            }
+            *slot = target_new;
+            Ok(())
+        }
         FeatureKind::Extrude(e) => {
             if e.height_dim_name.as_deref() == Some(dim_name) {
                 if (e.height_mm - expected_old).abs() > 1e-12 {
@@ -700,6 +755,22 @@ fn set_dimension_value(
         _ => Err(ParametricError::missing_reference(
             feature_id.0,
             format!("dim:{dim_name}"),
+        )),
+    }
+}
+
+fn constrained_sketch_constraints_mut(
+    doc: &mut PartDocument,
+    feature_id: FeatureId,
+) -> Result<&mut Vec<GeometricConstraint>, ParametricError> {
+    let node = doc.feature_mut(feature_id).ok_or_else(|| {
+        ParametricError::missing_reference(feature_id.0, format!("feature {}", feature_id.0))
+    })?;
+    match &mut node.kind {
+        FeatureKind::ConstrainedSketch(cs) => Ok(&mut cs.constraints),
+        _ => Err(ParametricError::invalid_input(
+            "command.feature_id",
+            format!("feature {} is not a ConstrainedSketch", feature_id.0),
         )),
     }
 }

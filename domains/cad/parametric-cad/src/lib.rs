@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod constrained_sketch;
 pub mod features;
 pub mod history;
 pub mod model;
