@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use foundation::dynlib::DynLib;
 use foundation::native::{NativeError, NativeLib, NativeLocator};
 
+use crate::audio::{AudioBuffer, AudioSampleFormat};
 use crate::limits::DecodeLimits;
 use crate::video::VideoFrame;
 
@@ -86,7 +87,11 @@ impl fmt::Display for FfmpegError {
         match self {
             Self::Locator(msg) => write!(f, "FFmpeg native locator error: {msg}"),
             Self::MissingDirectory { path, reason } => {
-                write!(f, "FFmpeg native directory missing/invalid at {}: {reason}", path.display())
+                write!(
+                    f,
+                    "FFmpeg native directory missing/invalid at {}: {reason}",
+                    path.display()
+                )
             }
             Self::LibraryLoad {
                 library,
@@ -201,6 +206,28 @@ impl Default for EncodeConfig {
     }
 }
 
+/// Configuration for in-process audio encoding/muxing via LGPL FFmpeg.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioEncodeConfig {
+    pub codec_name: String,
+    pub container_format: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bitrate_kbps: Option<u32>,
+}
+
+impl Default for AudioEncodeConfig {
+    fn default() -> Self {
+        Self {
+            codec_name: "flac".to_string(),
+            container_format: Some("matroska".to_string()),
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_kbps: None,
+        }
+    }
+}
+
 // ============================================================================
 // Shared dynamic loader via `foundation::dynlib::DynLib`
 // ============================================================================
@@ -241,7 +268,7 @@ mod dynload {
 // Verified directly against shared/native/ffmpeg-lgpl-9.1/include/libav*/*.h
 // ============================================================================
 
-mod ffi {
+pub(crate) mod ffi {
     use super::*;
 
     #[cfg(not(target_pointer_width = "64"))]
@@ -258,6 +285,10 @@ mod ffi {
     pub enum AVInputFormat {}
     pub enum AVPacket {}
     pub enum AVStream {}
+    pub enum AVBitStreamFilter {}
+    pub enum AVBSFContext {}
+    pub enum SwsContext {}
+    pub enum SwrContext {}
 
     /// `libavutil/rational.h:58` (`sizeof(AVRational) == 8`)
     #[repr(C)]
@@ -267,10 +298,26 @@ mod ffi {
         pub den: c_int,
     }
 
-    // `libavutil/pixfmt.h:73`
+    /// `libavutil/channel_layout.h` (`sizeof(AVChannelLayout) == 24`, 8-byte aligned)
+    #[repr(C, align(8))]
+    #[derive(Debug, Clone, Copy)]
+    pub struct AVChannelLayout {
+        pub raw: [u8; 24],
+    }
+
+    impl AVChannelLayout {
+        pub const fn zeroed() -> Self {
+            Self { raw: [0; 24] }
+        }
+    }
+
+    // `libavutil/pixfmt.h`
     pub const AV_PIX_FMT_YUV420P: c_int = 0;
+    pub const AV_PIX_FMT_YUVJ420P: c_int = 12;
+    pub const SWS_BILINEAR: c_int = 2;
     // `libavutil/avutil.h:200`
     pub const AVMEDIA_TYPE_VIDEO: c_int = 0;
+    pub const AVMEDIA_TYPE_AUDIO: c_int = 1;
     // `libavformat/avio.h:631`
     pub const AVIO_FLAG_WRITE: c_int = 2;
     // `libavformat/avformat.h:490, 499`
@@ -278,6 +325,10 @@ mod ffi {
     pub const AVFMT_GLOBALHEADER: c_int = 0x0040;
     // `libavcodec/avcodec.h:318`
     pub const AV_CODEC_FLAG_GLOBAL_HEADER: c_int = 1 << 22;
+    pub const AV_CODEC_CONFIG_SAMPLE_FORMAT: c_int = 3;
+    // `libavcodec/packet.h` / `libavcodec/defs.h`
+    pub const AV_PKT_FLAG_KEY: c_int = 1;
+    pub const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
     // `libavutil/avutil.h:247`
     pub const AV_NOPTS_VALUE: i64 = i64::MIN;
     // `libavutil/error.h:57` (-MKTAG('E','O','F',' '))
@@ -288,46 +339,124 @@ mod ffi {
     #[cfg(not(target_os = "macos"))]
     pub const AVERROR_EAGAIN: c_int = -11;
 
+    // `libavutil/samplefmt.h`
+    pub const AV_SAMPLE_FMT_U8: c_int = 0;
+    pub const AV_SAMPLE_FMT_S16: c_int = 1;
+    pub const AV_SAMPLE_FMT_S32: c_int = 2;
+    pub const AV_SAMPLE_FMT_FLT: c_int = 3;
+    pub const AV_SAMPLE_FMT_DBL: c_int = 4;
+    pub const AV_SAMPLE_FMT_U8P: c_int = 5;
+    pub const AV_SAMPLE_FMT_S16P: c_int = 6;
+    pub const AV_SAMPLE_FMT_S32P: c_int = 7;
+    pub const AV_SAMPLE_FMT_FLTP: c_int = 8;
+    pub const AV_SAMPLE_FMT_DBLP: c_int = 9;
+
+    // `libavcodec/codec_id.h`
+    pub const AV_CODEC_ID_MJPEG: c_int = 7;
+    pub const AV_CODEC_ID_H264: c_int = 27;
+    pub const AV_CODEC_ID_FFV1: c_int = 33;
+    pub const AV_CODEC_ID_VP8: c_int = 139;
+    pub const AV_CODEC_ID_VP9: c_int = 166;
+    pub const AV_CODEC_ID_HEVC: c_int = 172;
+    pub const AV_CODEC_ID_AV1: c_int = 222;
+    pub const AV_CODEC_ID_PCM_S16LE: c_int = 65_536;
+    pub const AV_CODEC_ID_PCM_F32LE: c_int = 65_557;
+    pub const AV_CODEC_ID_AAC: c_int = 86_018;
+    pub const AV_CODEC_ID_VORBIS: c_int = 86_021;
+    pub const AV_CODEC_ID_FLAC: c_int = 86_028;
+    pub const AV_CODEC_ID_OPUS: c_int = 86_076;
+
+    // `libavutil/pixfmt.h` colorimetry
+    pub const AVCOL_RANGE_MPEG: c_int = 1;
+    pub const AVCOL_RANGE_JPEG: c_int = 2;
+
     // Verified 64-bit offsets from shared/native/ffmpeg-lgpl-9.1/include/:
+    // libavutil/channel_layout.h (AVChannelLayout)
+    pub const AVCHLAYOUT_NB_CHANNELS_OFFSET: usize = 4;
+
     // libavutil/frame.h:479 (AVFrame)
     pub const AVFRAME_DATA_OFFSET: usize = 0;
     pub const AVFRAME_LINESIZE_OFFSET: usize = 64;
+    pub const AVFRAME_EXTENDED_DATA_OFFSET: usize = 96;
     pub const AVFRAME_WIDTH_OFFSET: usize = 104;
     pub const AVFRAME_HEIGHT_OFFSET: usize = 108;
+    pub const AVFRAME_NB_SAMPLES_OFFSET: usize = 112;
     pub const AVFRAME_FORMAT_OFFSET: usize = 116;
     pub const AVFRAME_PTS_OFFSET: usize = 136;
+    pub const AVFRAME_SAMPLE_RATE_OFFSET: usize = 180;
+    pub const AVFRAME_COLOR_RANGE_OFFSET: usize = 280;
+    pub const AVFRAME_COLOR_PRIMARIES_OFFSET: usize = 284;
+    pub const AVFRAME_COLOR_TRC_OFFSET: usize = 288;
+    pub const AVFRAME_COLORSPACE_OFFSET: usize = 292;
+    pub const AVFRAME_CH_LAYOUT_OFFSET: usize = 384;
 
     // libavcodec/packet.h:587 (AVPacket)
+    pub const AVPACKET_PTS_OFFSET: usize = 8;
+    pub const AVPACKET_DTS_OFFSET: usize = 16;
+    pub const AVPACKET_DATA_OFFSET: usize = 24;
+    pub const AVPACKET_SIZE_OFFSET: usize = 32;
     pub const AVPACKET_STREAM_INDEX_OFFSET: usize = 36;
+    pub const AVPACKET_FLAGS_OFFSET: usize = 40;
+    pub const AVPACKET_DURATION_OFFSET: usize = 64;
 
     // libavcodec/avcodec.h:443 (AVCodecContext)
+    pub const AVCODECCTX_BIT_RATE_OFFSET: usize = 56;
     pub const AVCODECCTX_FLAGS_OFFSET: usize = 64;
+    pub const AVCODECCTX_EXTRADATA_OFFSET: usize = 72;
+    pub const AVCODECCTX_EXTRADATA_SIZE_OFFSET: usize = 80;
     pub const AVCODECCTX_TIME_BASE_OFFSET: usize = 84;
     pub const AVCODECCTX_FRAMERATE_OFFSET: usize = 100;
     pub const AVCODECCTX_WIDTH_OFFSET: usize = 112;
     pub const AVCODECCTX_HEIGHT_OFFSET: usize = 116;
     pub const AVCODECCTX_PIX_FMT_OFFSET: usize = 136;
     pub const AVCODECCTX_GOP_SIZE_OFFSET: usize = 332;
+    pub const AVCODECCTX_SAMPLE_RATE_OFFSET: usize = 344;
+    pub const AVCODECCTX_SAMPLE_FMT_OFFSET: usize = 348;
+    pub const AVCODECCTX_CH_LAYOUT_OFFSET: usize = 352;
+    pub const AVCODECCTX_FRAME_SIZE_OFFSET: usize = 376;
 
     // libavcodec/codec_par.h:49 (AVCodecParameters)
+    pub const AVCODECPAR_CODEC_TYPE_OFFSET: usize = 0;
     pub const AVCODECPAR_CODEC_ID_OFFSET: usize = 4;
+    pub const AVCODECPAR_EXTRADATA_OFFSET: usize = 16;
+    pub const AVCODECPAR_EXTRADATA_SIZE_OFFSET: usize = 24;
+    pub const AVCODECPAR_FORMAT_OFFSET: usize = 44;
+    pub const AVCODECPAR_BIT_RATE_OFFSET: usize = 48;
     pub const AVCODECPAR_WIDTH_OFFSET: usize = 72;
     pub const AVCODECPAR_HEIGHT_OFFSET: usize = 76;
+    pub const AVCODECPAR_COLOR_RANGE_OFFSET: usize = 100;
+    pub const AVCODECPAR_COLOR_PRIMARIES_OFFSET: usize = 104;
+    pub const AVCODECPAR_COLOR_TRC_OFFSET: usize = 108;
+    pub const AVCODECPAR_COLOR_SPACE_OFFSET: usize = 112;
+    pub const AVCODECPAR_CH_LAYOUT_OFFSET: usize = 128;
+    pub const AVCODECPAR_SAMPLE_RATE_OFFSET: usize = 152;
+    pub const AVCODECPAR_FRAME_SIZE_OFFSET: usize = 160;
 
-    // libavformat/avformat.h:528 (AVOutputFormat)
+    // libavcodec/bsf.h (AVBSFContext)
+    pub const AVBSFCTX_PAR_IN_OFFSET: usize = 24;
+    pub const AVBSFCTX_PAR_OUT_OFFSET: usize = 32;
+    pub const AVBSFCTX_TIME_BASE_IN_OFFSET: usize = 40;
+    pub const AVBSFCTX_TIME_BASE_OUT_OFFSET: usize = 48;
+
+    // libavformat/avformat.h (AVInputFormat / AVOutputFormat)
+    pub const AVINPUTFORMAT_NAME_OFFSET: usize = 0;
     pub const AVOUTPUTFORMAT_FLAGS_OFFSET: usize = 44;
 
     // libavformat/avformat.h:770 (AVStream)
     pub const AVSTREAM_INDEX_OFFSET: usize = 8;
     pub const AVSTREAM_CODECPAR_OFFSET: usize = 16;
     pub const AVSTREAM_TIME_BASE_OFFSET: usize = 32;
+    pub const AVSTREAM_DURATION_OFFSET: usize = 48;
+    pub const AVSTREAM_NB_FRAMES_OFFSET: usize = 56;
     pub const AVSTREAM_AVG_FRAME_RATE_OFFSET: usize = 88;
 
     // libavformat/avformat.h:1403 (AVFormatContext)
+    pub const AVFORMATCTX_IFORMAT_OFFSET: usize = 8;
     pub const AVFORMATCTX_OFORMAT_OFFSET: usize = 16;
     pub const AVFORMATCTX_PB_OFFSET: usize = 32;
     pub const AVFORMATCTX_NB_STREAMS_OFFSET: usize = 44;
     pub const AVFORMATCTX_STREAMS_OFFSET: usize = 48;
+    pub const AVFORMATCTX_DURATION_OFFSET: usize = 104;
 
     #[inline]
     pub unsafe fn read_at<T: Copy>(base: *const u8, byte_offset: usize) -> T {
@@ -342,112 +471,185 @@ mod ffi {
     }
 }
 
-struct FfmpegApi {
+pub(crate) struct FfmpegApi {
     // avutil-61
-    avutil_version: unsafe extern "C" fn() -> c_uint,
-    avutil_configuration: unsafe extern "C" fn() -> *const c_char,
-    avutil_license: unsafe extern "C" fn() -> *const c_char,
-    av_strerror: unsafe extern "C" fn(errnum: c_int, errbuf: *mut c_char, errbuf_size: usize) -> c_int,
-    av_opt_set: unsafe extern "C" fn(
+    pub avutil_version: unsafe extern "C" fn() -> c_uint,
+    pub avutil_configuration: unsafe extern "C" fn() -> *const c_char,
+    pub avutil_license: unsafe extern "C" fn() -> *const c_char,
+    pub av_strerror:
+        unsafe extern "C" fn(errnum: c_int, errbuf: *mut c_char, errbuf_size: usize) -> c_int,
+    pub av_opt_set: unsafe extern "C" fn(
         obj: *mut c_void,
         name: *const c_char,
         val: *const c_char,
         search_flags: c_int,
     ) -> c_int,
-    av_frame_alloc: unsafe extern "C" fn() -> *mut ffi::AVFrame,
-    av_frame_get_buffer: unsafe extern "C" fn(frame: *mut ffi::AVFrame, align: c_int) -> c_int,
-    av_frame_make_writable: unsafe extern "C" fn(frame: *mut ffi::AVFrame) -> c_int,
-    av_frame_unref: unsafe extern "C" fn(frame: *mut ffi::AVFrame),
-    av_frame_free: unsafe extern "C" fn(frame: *mut *mut ffi::AVFrame),
+    pub av_mallocz: unsafe extern "C" fn(size: usize) -> *mut c_void,
+    pub av_free: unsafe extern "C" fn(ptr: *mut c_void),
+    pub av_channel_layout_default:
+        unsafe extern "C" fn(ch_layout: *mut ffi::AVChannelLayout, nb_channels: c_int),
+    pub av_channel_layout_copy: unsafe extern "C" fn(
+        dst: *mut ffi::AVChannelLayout,
+        src: *const ffi::AVChannelLayout,
+    ) -> c_int,
+    pub av_channel_layout_uninit: unsafe extern "C" fn(ch_layout: *mut ffi::AVChannelLayout),
+    pub av_frame_alloc: unsafe extern "C" fn() -> *mut ffi::AVFrame,
+    pub av_frame_get_buffer: unsafe extern "C" fn(frame: *mut ffi::AVFrame, align: c_int) -> c_int,
+    pub av_frame_make_writable: unsafe extern "C" fn(frame: *mut ffi::AVFrame) -> c_int,
+    pub av_frame_unref: unsafe extern "C" fn(frame: *mut ffi::AVFrame),
+    pub av_frame_free: unsafe extern "C" fn(frame: *mut *mut ffi::AVFrame),
 
     // swresample-7 / swscale-10
-    swresample_version: unsafe extern "C" fn() -> c_uint,
-    swscale_version: unsafe extern "C" fn() -> c_uint,
+    pub swresample_version: unsafe extern "C" fn() -> c_uint,
+    pub swr_alloc_set_opts2: unsafe extern "C" fn(
+        ps: *mut *mut ffi::SwrContext,
+        out_ch_layout: *const ffi::AVChannelLayout,
+        out_sample_fmt: c_int,
+        out_sample_rate: c_int,
+        in_ch_layout: *const ffi::AVChannelLayout,
+        in_sample_fmt: c_int,
+        in_sample_rate: c_int,
+        log_offset: c_int,
+        log_ctx: *mut c_void,
+    ) -> c_int,
+    pub swr_init: unsafe extern "C" fn(s: *mut ffi::SwrContext) -> c_int,
+    pub swr_convert: unsafe extern "C" fn(
+        s: *mut ffi::SwrContext,
+        out: *const *mut u8,
+        out_count: c_int,
+        in_buf: *const *const u8,
+        in_count: c_int,
+    ) -> c_int,
+    pub swr_get_out_samples:
+        unsafe extern "C" fn(s: *mut ffi::SwrContext, in_samples: c_int) -> c_int,
+    pub swr_free: unsafe extern "C" fn(s: *mut *mut ffi::SwrContext),
+    pub swscale_version: unsafe extern "C" fn() -> c_uint,
+    pub sws_get_context: unsafe extern "C" fn(
+        src_w: c_int,
+        src_h: c_int,
+        src_format: c_int,
+        dst_w: c_int,
+        dst_h: c_int,
+        dst_format: c_int,
+        flags: c_int,
+        src_filter: *mut c_void,
+        dst_filter: *mut c_void,
+        param: *const f64,
+    ) -> *mut ffi::SwsContext,
+    pub sws_scale: unsafe extern "C" fn(
+        c: *mut ffi::SwsContext,
+        src_slice: *const *const u8,
+        src_stride: *const c_int,
+        src_slice_y: c_int,
+        src_slice_h: c_int,
+        dst: *const *mut u8,
+        dst_stride: *const c_int,
+    ) -> c_int,
+    pub sws_free_context: unsafe extern "C" fn(sws_context: *mut ffi::SwsContext),
 
     // avcodec-63
-    avcodec_version: unsafe extern "C" fn() -> c_uint,
-    avcodec_configuration: unsafe extern "C" fn() -> *const c_char,
-    avcodec_find_encoder_by_name: unsafe extern "C" fn(name: *const c_char) -> *const ffi::AVCodec,
-    avcodec_find_decoder: unsafe extern "C" fn(id: c_int) -> *const ffi::AVCodec,
-    avcodec_alloc_context3: unsafe extern "C" fn(codec: *const ffi::AVCodec) -> *mut ffi::AVCodecContext,
-    avcodec_open2: unsafe extern "C" fn(
+    pub avcodec_version: unsafe extern "C" fn() -> c_uint,
+    pub avcodec_configuration: unsafe extern "C" fn() -> *const c_char,
+    pub avcodec_find_encoder_by_name:
+        unsafe extern "C" fn(name: *const c_char) -> *const ffi::AVCodec,
+    pub avcodec_find_decoder: unsafe extern "C" fn(id: c_int) -> *const ffi::AVCodec,
+    pub avcodec_find_decoder_by_name:
+        unsafe extern "C" fn(name: *const c_char) -> *const ffi::AVCodec,
+    pub avcodec_get_supported_config: unsafe extern "C" fn(
+        avctx: *const ffi::AVCodecContext,
+        codec: *const ffi::AVCodec,
+        config: c_int,
+        flags: c_uint,
+        out_configs: *mut *const c_void,
+        out_num_configs: *mut c_int,
+    ) -> c_int,
+    pub avcodec_alloc_context3:
+        unsafe extern "C" fn(codec: *const ffi::AVCodec) -> *mut ffi::AVCodecContext,
+    pub avcodec_open2: unsafe extern "C" fn(
         avctx: *mut ffi::AVCodecContext,
         codec: *const ffi::AVCodec,
         options: *mut *mut ffi::AVDictionary,
     ) -> c_int,
-    avcodec_free_context: unsafe extern "C" fn(avctx: *mut *mut ffi::AVCodecContext),
-    avcodec_parameters_from_context: unsafe extern "C" fn(
+    pub avcodec_free_context: unsafe extern "C" fn(avctx: *mut *mut ffi::AVCodecContext),
+    pub avcodec_parameters_from_context: unsafe extern "C" fn(
         par: *mut ffi::AVCodecParameters,
         codec: *const ffi::AVCodecContext,
     ) -> c_int,
-    avcodec_parameters_to_context: unsafe extern "C" fn(
+    pub avcodec_parameters_to_context: unsafe extern "C" fn(
         codec: *mut ffi::AVCodecContext,
         par: *const ffi::AVCodecParameters,
     ) -> c_int,
-    avcodec_send_frame: unsafe extern "C" fn(
-        avctx: *mut ffi::AVCodecContext,
-        frame: *const ffi::AVFrame,
+    pub avcodec_parameters_copy: unsafe extern "C" fn(
+        dst: *mut ffi::AVCodecParameters,
+        src: *const ffi::AVCodecParameters,
     ) -> c_int,
-    avcodec_receive_packet: unsafe extern "C" fn(
-        avctx: *mut ffi::AVCodecContext,
-        avpkt: *mut ffi::AVPacket,
-    ) -> c_int,
-    avcodec_send_packet: unsafe extern "C" fn(
-        avctx: *mut ffi::AVCodecContext,
-        avpkt: *const ffi::AVPacket,
-    ) -> c_int,
-    avcodec_receive_frame: unsafe extern "C" fn(
-        avctx: *mut ffi::AVCodecContext,
-        frame: *mut ffi::AVFrame,
-    ) -> c_int,
-    av_packet_alloc: unsafe extern "C" fn() -> *mut ffi::AVPacket,
-    av_packet_unref: unsafe extern "C" fn(pkt: *mut ffi::AVPacket),
-    av_packet_free: unsafe extern "C" fn(pkt: *mut *mut ffi::AVPacket),
-    av_packet_rescale_ts: unsafe extern "C" fn(
+    pub avcodec_send_frame:
+        unsafe extern "C" fn(avctx: *mut ffi::AVCodecContext, frame: *const ffi::AVFrame) -> c_int,
+    pub avcodec_receive_packet:
+        unsafe extern "C" fn(avctx: *mut ffi::AVCodecContext, avpkt: *mut ffi::AVPacket) -> c_int,
+    pub avcodec_send_packet:
+        unsafe extern "C" fn(avctx: *mut ffi::AVCodecContext, avpkt: *const ffi::AVPacket) -> c_int,
+    pub avcodec_receive_frame:
+        unsafe extern "C" fn(avctx: *mut ffi::AVCodecContext, frame: *mut ffi::AVFrame) -> c_int,
+    pub av_packet_alloc: unsafe extern "C" fn() -> *mut ffi::AVPacket,
+    pub av_new_packet: unsafe extern "C" fn(pkt: *mut ffi::AVPacket, size: c_int) -> c_int,
+    pub av_packet_unref: unsafe extern "C" fn(pkt: *mut ffi::AVPacket),
+    pub av_packet_free: unsafe extern "C" fn(pkt: *mut *mut ffi::AVPacket),
+    pub av_packet_rescale_ts: unsafe extern "C" fn(
         pkt: *mut ffi::AVPacket,
         tb_src: ffi::AVRational,
         tb_dst: ffi::AVRational,
     ),
+    pub av_bsf_get_by_name:
+        unsafe extern "C" fn(name: *const c_char) -> *const ffi::AVBitStreamFilter,
+    pub av_bsf_alloc: unsafe extern "C" fn(
+        filter: *const ffi::AVBitStreamFilter,
+        ctx: *mut *mut ffi::AVBSFContext,
+    ) -> c_int,
+    pub av_bsf_init: unsafe extern "C" fn(ctx: *mut ffi::AVBSFContext) -> c_int,
+    pub av_bsf_send_packet:
+        unsafe extern "C" fn(ctx: *mut ffi::AVBSFContext, pkt: *mut ffi::AVPacket) -> c_int,
+    pub av_bsf_receive_packet:
+        unsafe extern "C" fn(ctx: *mut ffi::AVBSFContext, pkt: *mut ffi::AVPacket) -> c_int,
+    pub av_bsf_free: unsafe extern "C" fn(ctx: *mut *mut ffi::AVBSFContext),
 
     // avformat-63
-    avformat_version: unsafe extern "C" fn() -> c_uint,
-    avformat_configuration: unsafe extern "C" fn() -> *const c_char,
-    avformat_alloc_output_context2: unsafe extern "C" fn(
+    pub avformat_version: unsafe extern "C" fn() -> c_uint,
+    pub avformat_configuration: unsafe extern "C" fn() -> *const c_char,
+    pub avformat_alloc_output_context2: unsafe extern "C" fn(
         ctx: *mut *mut ffi::AVFormatContext,
         oformat: *const ffi::AVOutputFormat,
         format_name: *const c_char,
         filename: *const c_char,
     ) -> c_int,
-    avformat_new_stream: unsafe extern "C" fn(
+    pub avformat_new_stream: unsafe extern "C" fn(
         s: *mut ffi::AVFormatContext,
         c: *const ffi::AVCodec,
     ) -> *mut ffi::AVStream,
-    avio_open: unsafe extern "C" fn(
+    pub avio_open: unsafe extern "C" fn(
         s: *mut *mut ffi::AVIOContext,
         url: *const c_char,
         flags: c_int,
     ) -> c_int,
-    avio_closep: unsafe extern "C" fn(s: *mut *mut ffi::AVIOContext) -> c_int,
-    avformat_write_header: unsafe extern "C" fn(
+    pub avio_closep: unsafe extern "C" fn(s: *mut *mut ffi::AVIOContext) -> c_int,
+    pub avformat_write_header: unsafe extern "C" fn(
         s: *mut ffi::AVFormatContext,
         options: *mut *mut ffi::AVDictionary,
     ) -> c_int,
-    av_interleaved_write_frame: unsafe extern "C" fn(
-        s: *mut ffi::AVFormatContext,
-        pkt: *mut ffi::AVPacket,
-    ) -> c_int,
-    av_write_trailer: unsafe extern "C" fn(s: *mut ffi::AVFormatContext) -> c_int,
-    avformat_open_input: unsafe extern "C" fn(
+    pub av_interleaved_write_frame:
+        unsafe extern "C" fn(s: *mut ffi::AVFormatContext, pkt: *mut ffi::AVPacket) -> c_int,
+    pub av_write_trailer: unsafe extern "C" fn(s: *mut ffi::AVFormatContext) -> c_int,
+    pub avformat_open_input: unsafe extern "C" fn(
         ps: *mut *mut ffi::AVFormatContext,
         url: *const c_char,
         fmt: *const ffi::AVInputFormat,
         options: *mut *mut ffi::AVDictionary,
     ) -> c_int,
-    avformat_find_stream_info: unsafe extern "C" fn(
+    pub avformat_find_stream_info: unsafe extern "C" fn(
         ic: *mut ffi::AVFormatContext,
         options: *mut *mut ffi::AVDictionary,
     ) -> c_int,
-    av_find_best_stream: unsafe extern "C" fn(
+    pub av_find_best_stream: unsafe extern "C" fn(
         ic: *mut ffi::AVFormatContext,
         media_type: c_int,
         wanted_stream_nb: c_int,
@@ -455,12 +657,10 @@ struct FfmpegApi {
         decoder_ret: *mut *const ffi::AVCodec,
         flags: c_int,
     ) -> c_int,
-    av_read_frame: unsafe extern "C" fn(
-        s: *mut ffi::AVFormatContext,
-        pkt: *mut ffi::AVPacket,
-    ) -> c_int,
-    avformat_close_input: unsafe extern "C" fn(s: *mut *mut ffi::AVFormatContext),
-    avformat_free_context: unsafe extern "C" fn(s: *mut ffi::AVFormatContext),
+    pub av_read_frame:
+        unsafe extern "C" fn(s: *mut ffi::AVFormatContext, pkt: *mut ffi::AVPacket) -> c_int,
+    pub avformat_close_input: unsafe extern "C" fn(s: *mut *mut ffi::AVFormatContext),
+    pub avformat_free_context: unsafe extern "C" fn(s: *mut ffi::AVFormatContext),
 }
 
 /// Dynamically loaded handle to the staged LGPL FFmpeg 9.1 shared libraries.
@@ -567,49 +767,276 @@ fn resolve_lib_dir(root_dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), FfmpegErr
 
 const REQUIRED_FFMPEG_HEADERS: &[&str] = &[
     "libavutil/frame.h",
+    "libavutil/channel_layout.h",
     "libavcodec/packet.h",
     "libavcodec/avcodec.h",
+    "libavcodec/codec_id.h",
     "libavcodec/codec_par.h",
+    "libavcodec/bsf.h",
     "libavformat/avformat.h",
+    "libswscale/swscale.h",
 ];
 
-fn expected_struct_layout_entries() -> [(&'static str, i64); 35] {
-    [
-        ("sizeof(AVRational)", std::mem::size_of::<ffi::AVRational>() as i64),
+fn expected_struct_layout_entries() -> Vec<(&'static str, i64)> {
+    vec![
+        (
+            "sizeof(AVRational)",
+            std::mem::size_of::<ffi::AVRational>() as i64,
+        ),
+        (
+            "sizeof(AVChannelLayout)",
+            std::mem::size_of::<ffi::AVChannelLayout>() as i64,
+        ),
         ("AV_PIX_FMT_YUV420P", i64::from(ffi::AV_PIX_FMT_YUV420P)),
+        ("AV_PIX_FMT_YUVJ420P", i64::from(ffi::AV_PIX_FMT_YUVJ420P)),
+        ("SWS_BILINEAR", i64::from(ffi::SWS_BILINEAR)),
         ("AVMEDIA_TYPE_VIDEO", i64::from(ffi::AVMEDIA_TYPE_VIDEO)),
+        ("AVMEDIA_TYPE_AUDIO", i64::from(ffi::AVMEDIA_TYPE_AUDIO)),
         ("AVIO_FLAG_WRITE", i64::from(ffi::AVIO_FLAG_WRITE)),
         ("AVFMT_NOFILE", i64::from(ffi::AVFMT_NOFILE)),
         ("AVFMT_GLOBALHEADER", i64::from(ffi::AVFMT_GLOBALHEADER)),
-        ("AV_CODEC_FLAG_GLOBAL_HEADER", i64::from(ffi::AV_CODEC_FLAG_GLOBAL_HEADER)),
+        (
+            "AV_CODEC_FLAG_GLOBAL_HEADER",
+            i64::from(ffi::AV_CODEC_FLAG_GLOBAL_HEADER),
+        ),
+        (
+            "AV_CODEC_CONFIG_SAMPLE_FORMAT",
+            i64::from(ffi::AV_CODEC_CONFIG_SAMPLE_FORMAT),
+        ),
+        ("AV_PKT_FLAG_KEY", i64::from(ffi::AV_PKT_FLAG_KEY)),
+        (
+            "AV_INPUT_BUFFER_PADDING_SIZE",
+            ffi::AV_INPUT_BUFFER_PADDING_SIZE as i64,
+        ),
+        ("AV_NOPTS_VALUE", ffi::AV_NOPTS_VALUE),
         ("AVERROR_EOF", i64::from(ffi::AVERROR_EOF)),
         ("AVERROR_EAGAIN", i64::from(ffi::AVERROR_EAGAIN)),
+        ("AV_SAMPLE_FMT_U8", i64::from(ffi::AV_SAMPLE_FMT_U8)),
+        ("AV_SAMPLE_FMT_S16", i64::from(ffi::AV_SAMPLE_FMT_S16)),
+        ("AV_SAMPLE_FMT_S32", i64::from(ffi::AV_SAMPLE_FMT_S32)),
+        ("AV_SAMPLE_FMT_FLT", i64::from(ffi::AV_SAMPLE_FMT_FLT)),
+        ("AV_SAMPLE_FMT_DBL", i64::from(ffi::AV_SAMPLE_FMT_DBL)),
+        ("AV_SAMPLE_FMT_U8P", i64::from(ffi::AV_SAMPLE_FMT_U8P)),
+        ("AV_SAMPLE_FMT_S16P", i64::from(ffi::AV_SAMPLE_FMT_S16P)),
+        ("AV_SAMPLE_FMT_S32P", i64::from(ffi::AV_SAMPLE_FMT_S32P)),
+        ("AV_SAMPLE_FMT_FLTP", i64::from(ffi::AV_SAMPLE_FMT_FLTP)),
+        ("AV_SAMPLE_FMT_DBLP", i64::from(ffi::AV_SAMPLE_FMT_DBLP)),
+        ("AV_CODEC_ID_MJPEG", i64::from(ffi::AV_CODEC_ID_MJPEG)),
+        ("AV_CODEC_ID_H264", i64::from(ffi::AV_CODEC_ID_H264)),
+        ("AV_CODEC_ID_FFV1", i64::from(ffi::AV_CODEC_ID_FFV1)),
+        ("AV_CODEC_ID_VP8", i64::from(ffi::AV_CODEC_ID_VP8)),
+        ("AV_CODEC_ID_VP9", i64::from(ffi::AV_CODEC_ID_VP9)),
+        ("AV_CODEC_ID_HEVC", i64::from(ffi::AV_CODEC_ID_HEVC)),
+        ("AV_CODEC_ID_AV1", i64::from(ffi::AV_CODEC_ID_AV1)),
+        (
+            "AV_CODEC_ID_PCM_S16LE",
+            i64::from(ffi::AV_CODEC_ID_PCM_S16LE),
+        ),
+        (
+            "AV_CODEC_ID_PCM_F32LE",
+            i64::from(ffi::AV_CODEC_ID_PCM_F32LE),
+        ),
+        ("AV_CODEC_ID_AAC", i64::from(ffi::AV_CODEC_ID_AAC)),
+        ("AV_CODEC_ID_VORBIS", i64::from(ffi::AV_CODEC_ID_VORBIS)),
+        ("AV_CODEC_ID_FLAC", i64::from(ffi::AV_CODEC_ID_FLAC)),
+        ("AV_CODEC_ID_OPUS", i64::from(ffi::AV_CODEC_ID_OPUS)),
+        ("AVCOL_RANGE_MPEG", i64::from(ffi::AVCOL_RANGE_MPEG)),
+        ("AVCOL_RANGE_JPEG", i64::from(ffi::AVCOL_RANGE_JPEG)),
+        (
+            "AVChannelLayout.nb_channels",
+            ffi::AVCHLAYOUT_NB_CHANNELS_OFFSET as i64,
+        ),
         ("AVFrame.data", ffi::AVFRAME_DATA_OFFSET as i64),
         ("AVFrame.linesize", ffi::AVFRAME_LINESIZE_OFFSET as i64),
+        (
+            "AVFrame.extended_data",
+            ffi::AVFRAME_EXTENDED_DATA_OFFSET as i64,
+        ),
         ("AVFrame.width", ffi::AVFRAME_WIDTH_OFFSET as i64),
         ("AVFrame.height", ffi::AVFRAME_HEIGHT_OFFSET as i64),
+        ("AVFrame.nb_samples", ffi::AVFRAME_NB_SAMPLES_OFFSET as i64),
         ("AVFrame.format", ffi::AVFRAME_FORMAT_OFFSET as i64),
         ("AVFrame.pts", ffi::AVFRAME_PTS_OFFSET as i64),
-        ("AVPacket.stream_index", ffi::AVPACKET_STREAM_INDEX_OFFSET as i64),
+        (
+            "AVFrame.sample_rate",
+            ffi::AVFRAME_SAMPLE_RATE_OFFSET as i64,
+        ),
+        (
+            "AVFrame.color_range",
+            ffi::AVFRAME_COLOR_RANGE_OFFSET as i64,
+        ),
+        (
+            "AVFrame.color_primaries",
+            ffi::AVFRAME_COLOR_PRIMARIES_OFFSET as i64,
+        ),
+        ("AVFrame.color_trc", ffi::AVFRAME_COLOR_TRC_OFFSET as i64),
+        ("AVFrame.colorspace", ffi::AVFRAME_COLORSPACE_OFFSET as i64),
+        ("AVFrame.ch_layout", ffi::AVFRAME_CH_LAYOUT_OFFSET as i64),
+        ("AVPacket.pts", ffi::AVPACKET_PTS_OFFSET as i64),
+        ("AVPacket.dts", ffi::AVPACKET_DTS_OFFSET as i64),
+        ("AVPacket.data", ffi::AVPACKET_DATA_OFFSET as i64),
+        ("AVPacket.size", ffi::AVPACKET_SIZE_OFFSET as i64),
+        (
+            "AVPacket.stream_index",
+            ffi::AVPACKET_STREAM_INDEX_OFFSET as i64,
+        ),
+        ("AVPacket.flags", ffi::AVPACKET_FLAGS_OFFSET as i64),
+        ("AVPacket.duration", ffi::AVPACKET_DURATION_OFFSET as i64),
+        (
+            "AVCodecContext.bit_rate",
+            ffi::AVCODECCTX_BIT_RATE_OFFSET as i64,
+        ),
         ("AVCodecContext.flags", ffi::AVCODECCTX_FLAGS_OFFSET as i64),
-        ("AVCodecContext.time_base", ffi::AVCODECCTX_TIME_BASE_OFFSET as i64),
-        ("AVCodecContext.framerate", ffi::AVCODECCTX_FRAMERATE_OFFSET as i64),
+        (
+            "AVCodecContext.extradata",
+            ffi::AVCODECCTX_EXTRADATA_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.extradata_size",
+            ffi::AVCODECCTX_EXTRADATA_SIZE_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.time_base",
+            ffi::AVCODECCTX_TIME_BASE_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.framerate",
+            ffi::AVCODECCTX_FRAMERATE_OFFSET as i64,
+        ),
         ("AVCodecContext.width", ffi::AVCODECCTX_WIDTH_OFFSET as i64),
-        ("AVCodecContext.height", ffi::AVCODECCTX_HEIGHT_OFFSET as i64),
-        ("AVCodecContext.pix_fmt", ffi::AVCODECCTX_PIX_FMT_OFFSET as i64),
-        ("AVCodecContext.gop_size", ffi::AVCODECCTX_GOP_SIZE_OFFSET as i64),
-        ("AVCodecParameters.codec_id", ffi::AVCODECPAR_CODEC_ID_OFFSET as i64),
-        ("AVCodecParameters.width", ffi::AVCODECPAR_WIDTH_OFFSET as i64),
-        ("AVCodecParameters.height", ffi::AVCODECPAR_HEIGHT_OFFSET as i64),
-        ("AVOutputFormat.flags", ffi::AVOUTPUTFORMAT_FLAGS_OFFSET as i64),
+        (
+            "AVCodecContext.height",
+            ffi::AVCODECCTX_HEIGHT_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.pix_fmt",
+            ffi::AVCODECCTX_PIX_FMT_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.gop_size",
+            ffi::AVCODECCTX_GOP_SIZE_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.sample_rate",
+            ffi::AVCODECCTX_SAMPLE_RATE_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.sample_fmt",
+            ffi::AVCODECCTX_SAMPLE_FMT_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.ch_layout",
+            ffi::AVCODECCTX_CH_LAYOUT_OFFSET as i64,
+        ),
+        (
+            "AVCodecContext.frame_size",
+            ffi::AVCODECCTX_FRAME_SIZE_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.codec_type",
+            ffi::AVCODECPAR_CODEC_TYPE_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.codec_id",
+            ffi::AVCODECPAR_CODEC_ID_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.extradata",
+            ffi::AVCODECPAR_EXTRADATA_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.extradata_size",
+            ffi::AVCODECPAR_EXTRADATA_SIZE_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.format",
+            ffi::AVCODECPAR_FORMAT_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.bit_rate",
+            ffi::AVCODECPAR_BIT_RATE_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.width",
+            ffi::AVCODECPAR_WIDTH_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.height",
+            ffi::AVCODECPAR_HEIGHT_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.color_range",
+            ffi::AVCODECPAR_COLOR_RANGE_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.color_primaries",
+            ffi::AVCODECPAR_COLOR_PRIMARIES_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.color_trc",
+            ffi::AVCODECPAR_COLOR_TRC_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.color_space",
+            ffi::AVCODECPAR_COLOR_SPACE_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.ch_layout",
+            ffi::AVCODECPAR_CH_LAYOUT_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.sample_rate",
+            ffi::AVCODECPAR_SAMPLE_RATE_OFFSET as i64,
+        ),
+        (
+            "AVCodecParameters.frame_size",
+            ffi::AVCODECPAR_FRAME_SIZE_OFFSET as i64,
+        ),
+        ("AVBSFContext.par_in", ffi::AVBSFCTX_PAR_IN_OFFSET as i64),
+        ("AVBSFContext.par_out", ffi::AVBSFCTX_PAR_OUT_OFFSET as i64),
+        (
+            "AVBSFContext.time_base_in",
+            ffi::AVBSFCTX_TIME_BASE_IN_OFFSET as i64,
+        ),
+        (
+            "AVBSFContext.time_base_out",
+            ffi::AVBSFCTX_TIME_BASE_OUT_OFFSET as i64,
+        ),
+        ("AVInputFormat.name", ffi::AVINPUTFORMAT_NAME_OFFSET as i64),
+        (
+            "AVOutputFormat.flags",
+            ffi::AVOUTPUTFORMAT_FLAGS_OFFSET as i64,
+        ),
         ("AVStream.index", ffi::AVSTREAM_INDEX_OFFSET as i64),
         ("AVStream.codecpar", ffi::AVSTREAM_CODECPAR_OFFSET as i64),
         ("AVStream.time_base", ffi::AVSTREAM_TIME_BASE_OFFSET as i64),
-        ("AVStream.avg_frame_rate", ffi::AVSTREAM_AVG_FRAME_RATE_OFFSET as i64),
-        ("AVFormatContext.oformat", ffi::AVFORMATCTX_OFORMAT_OFFSET as i64),
+        ("AVStream.duration", ffi::AVSTREAM_DURATION_OFFSET as i64),
+        ("AVStream.nb_frames", ffi::AVSTREAM_NB_FRAMES_OFFSET as i64),
+        (
+            "AVStream.avg_frame_rate",
+            ffi::AVSTREAM_AVG_FRAME_RATE_OFFSET as i64,
+        ),
+        (
+            "AVFormatContext.iformat",
+            ffi::AVFORMATCTX_IFORMAT_OFFSET as i64,
+        ),
+        (
+            "AVFormatContext.oformat",
+            ffi::AVFORMATCTX_OFORMAT_OFFSET as i64,
+        ),
         ("AVFormatContext.pb", ffi::AVFORMATCTX_PB_OFFSET as i64),
-        ("AVFormatContext.nb_streams", ffi::AVFORMATCTX_NB_STREAMS_OFFSET as i64),
-        ("AVFormatContext.streams", ffi::AVFORMATCTX_STREAMS_OFFSET as i64),
+        (
+            "AVFormatContext.nb_streams",
+            ffi::AVFORMATCTX_NB_STREAMS_OFFSET as i64,
+        ),
+        (
+            "AVFormatContext.streams",
+            ffi::AVFORMATCTX_STREAMS_OFFSET as i64,
+        ),
+        (
+            "AVFormatContext.duration",
+            ffi::AVFORMATCTX_DURATION_OFFSET as i64,
+        ),
     ]
 }
 
@@ -618,57 +1045,139 @@ const C_OFFSETOF_PROBE_SOURCE: &str = r#"
 #include <stddef.h>
 #include <stdio.h>
 #include <libavutil/frame.h>
+#include <libavutil/channel_layout.h>
 #include <libavcodec/packet.h>
 #include <libavcodec/avcodec.h>
+#include <libavcodec/codec_id.h>
 #include <libavcodec/codec_par.h>
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
 
 #define EMIT_OFF(s, f) printf("%s.%s=%zu\n", #s, #f, offsetof(s, f))
 #define EMIT_INT(name, val) printf("%s=%lld\n", name, (long long)(val))
 
 int main(void) {
     EMIT_INT("sizeof(AVRational)", sizeof(AVRational));
+    EMIT_INT("sizeof(AVChannelLayout)", sizeof(AVChannelLayout));
     EMIT_INT("AV_PIX_FMT_YUV420P", AV_PIX_FMT_YUV420P);
+    EMIT_INT("AV_PIX_FMT_YUVJ420P", AV_PIX_FMT_YUVJ420P);
+    EMIT_INT("SWS_BILINEAR", SWS_BILINEAR);
     EMIT_INT("AVMEDIA_TYPE_VIDEO", AVMEDIA_TYPE_VIDEO);
+    EMIT_INT("AVMEDIA_TYPE_AUDIO", AVMEDIA_TYPE_AUDIO);
     EMIT_INT("AVIO_FLAG_WRITE", AVIO_FLAG_WRITE);
     EMIT_INT("AVFMT_NOFILE", AVFMT_NOFILE);
     EMIT_INT("AVFMT_GLOBALHEADER", AVFMT_GLOBALHEADER);
     EMIT_INT("AV_CODEC_FLAG_GLOBAL_HEADER", AV_CODEC_FLAG_GLOBAL_HEADER);
+    EMIT_INT("AV_CODEC_CONFIG_SAMPLE_FORMAT", AV_CODEC_CONFIG_SAMPLE_FORMAT);
+    EMIT_INT("AV_PKT_FLAG_KEY", AV_PKT_FLAG_KEY);
+    EMIT_INT("AV_INPUT_BUFFER_PADDING_SIZE", AV_INPUT_BUFFER_PADDING_SIZE);
+    EMIT_INT("AV_NOPTS_VALUE", AV_NOPTS_VALUE);
     EMIT_INT("AVERROR_EOF", AVERROR_EOF);
     EMIT_INT("AVERROR_EAGAIN", AVERROR(EAGAIN));
+    EMIT_INT("AV_SAMPLE_FMT_U8", AV_SAMPLE_FMT_U8);
+    EMIT_INT("AV_SAMPLE_FMT_S16", AV_SAMPLE_FMT_S16);
+    EMIT_INT("AV_SAMPLE_FMT_S32", AV_SAMPLE_FMT_S32);
+    EMIT_INT("AV_SAMPLE_FMT_FLT", AV_SAMPLE_FMT_FLT);
+    EMIT_INT("AV_SAMPLE_FMT_DBL", AV_SAMPLE_FMT_DBL);
+    EMIT_INT("AV_SAMPLE_FMT_U8P", AV_SAMPLE_FMT_U8P);
+    EMIT_INT("AV_SAMPLE_FMT_S16P", AV_SAMPLE_FMT_S16P);
+    EMIT_INT("AV_SAMPLE_FMT_S32P", AV_SAMPLE_FMT_S32P);
+    EMIT_INT("AV_SAMPLE_FMT_FLTP", AV_SAMPLE_FMT_FLTP);
+    EMIT_INT("AV_SAMPLE_FMT_DBLP", AV_SAMPLE_FMT_DBLP);
+    EMIT_INT("AV_CODEC_ID_MJPEG", AV_CODEC_ID_MJPEG);
+    EMIT_INT("AV_CODEC_ID_H264", AV_CODEC_ID_H264);
+    EMIT_INT("AV_CODEC_ID_FFV1", AV_CODEC_ID_FFV1);
+    EMIT_INT("AV_CODEC_ID_VP8", AV_CODEC_ID_VP8);
+    EMIT_INT("AV_CODEC_ID_VP9", AV_CODEC_ID_VP9);
+    EMIT_INT("AV_CODEC_ID_HEVC", AV_CODEC_ID_HEVC);
+    EMIT_INT("AV_CODEC_ID_AV1", AV_CODEC_ID_AV1);
+    EMIT_INT("AV_CODEC_ID_PCM_S16LE", AV_CODEC_ID_PCM_S16LE);
+    EMIT_INT("AV_CODEC_ID_PCM_F32LE", AV_CODEC_ID_PCM_F32LE);
+    EMIT_INT("AV_CODEC_ID_AAC", AV_CODEC_ID_AAC);
+    EMIT_INT("AV_CODEC_ID_VORBIS", AV_CODEC_ID_VORBIS);
+    EMIT_INT("AV_CODEC_ID_FLAC", AV_CODEC_ID_FLAC);
+    EMIT_INT("AV_CODEC_ID_OPUS", AV_CODEC_ID_OPUS);
+    EMIT_INT("AVCOL_RANGE_MPEG", AVCOL_RANGE_MPEG);
+    EMIT_INT("AVCOL_RANGE_JPEG", AVCOL_RANGE_JPEG);
+
+    EMIT_OFF(AVChannelLayout, nb_channels);
 
     EMIT_OFF(AVFrame, data);
     EMIT_OFF(AVFrame, linesize);
+    EMIT_OFF(AVFrame, extended_data);
     EMIT_OFF(AVFrame, width);
     EMIT_OFF(AVFrame, height);
+    EMIT_OFF(AVFrame, nb_samples);
     EMIT_OFF(AVFrame, format);
     EMIT_OFF(AVFrame, pts);
+    EMIT_OFF(AVFrame, sample_rate);
+    EMIT_OFF(AVFrame, color_range);
+    EMIT_OFF(AVFrame, color_primaries);
+    EMIT_OFF(AVFrame, color_trc);
+    EMIT_OFF(AVFrame, colorspace);
+    EMIT_OFF(AVFrame, ch_layout);
 
+    EMIT_OFF(AVPacket, pts);
+    EMIT_OFF(AVPacket, dts);
+    EMIT_OFF(AVPacket, data);
+    EMIT_OFF(AVPacket, size);
     EMIT_OFF(AVPacket, stream_index);
+    EMIT_OFF(AVPacket, flags);
+    EMIT_OFF(AVPacket, duration);
 
+    EMIT_OFF(AVCodecContext, bit_rate);
     EMIT_OFF(AVCodecContext, flags);
+    EMIT_OFF(AVCodecContext, extradata);
+    EMIT_OFF(AVCodecContext, extradata_size);
     EMIT_OFF(AVCodecContext, time_base);
     EMIT_OFF(AVCodecContext, framerate);
     EMIT_OFF(AVCodecContext, width);
     EMIT_OFF(AVCodecContext, height);
     EMIT_OFF(AVCodecContext, pix_fmt);
     EMIT_OFF(AVCodecContext, gop_size);
+    EMIT_OFF(AVCodecContext, sample_rate);
+    EMIT_OFF(AVCodecContext, sample_fmt);
+    EMIT_OFF(AVCodecContext, ch_layout);
+    EMIT_OFF(AVCodecContext, frame_size);
 
+    EMIT_OFF(AVCodecParameters, codec_type);
     EMIT_OFF(AVCodecParameters, codec_id);
+    EMIT_OFF(AVCodecParameters, extradata);
+    EMIT_OFF(AVCodecParameters, extradata_size);
+    EMIT_OFF(AVCodecParameters, format);
+    EMIT_OFF(AVCodecParameters, bit_rate);
     EMIT_OFF(AVCodecParameters, width);
     EMIT_OFF(AVCodecParameters, height);
+    EMIT_OFF(AVCodecParameters, color_range);
+    EMIT_OFF(AVCodecParameters, color_primaries);
+    EMIT_OFF(AVCodecParameters, color_trc);
+    EMIT_OFF(AVCodecParameters, color_space);
+    EMIT_OFF(AVCodecParameters, ch_layout);
+    EMIT_OFF(AVCodecParameters, sample_rate);
+    EMIT_OFF(AVCodecParameters, frame_size);
 
+    EMIT_OFF(AVBSFContext, par_in);
+    EMIT_OFF(AVBSFContext, par_out);
+    EMIT_OFF(AVBSFContext, time_base_in);
+    EMIT_OFF(AVBSFContext, time_base_out);
+
+    EMIT_OFF(AVInputFormat, name);
     EMIT_OFF(AVOutputFormat, flags);
 
     EMIT_OFF(AVStream, index);
     EMIT_OFF(AVStream, codecpar);
     EMIT_OFF(AVStream, time_base);
+    EMIT_OFF(AVStream, duration);
+    EMIT_OFF(AVStream, nb_frames);
     EMIT_OFF(AVStream, avg_frame_rate);
 
+    EMIT_OFF(AVFormatContext, iformat);
     EMIT_OFF(AVFormatContext, oformat);
     EMIT_OFF(AVFormatContext, pb);
     EMIT_OFF(AVFormatContext, nb_streams);
     EMIT_OFF(AVFormatContext, streams);
+    EMIT_OFF(AVFormatContext, duration);
     return 0;
 }
 "#;
@@ -826,7 +1335,9 @@ pub fn verify_struct_layout_in_include_dir(include_dir: &Path) -> Result<(), Ffm
     if !include_dir.is_dir() {
         return Err(FfmpegError::StructLayoutCheckFailed {
             include_dir: include_dir.to_path_buf(),
-            reason: "FFmpeg headers directory `include/` is absent; cannot verify C-ABI struct layout".to_string(),
+            reason:
+                "FFmpeg headers directory `include/` is absent; cannot verify C-ABI struct layout"
+                    .to_string(),
         });
     }
     for rel in REQUIRED_FFMPEG_HEADERS {
@@ -834,7 +1345,10 @@ pub fn verify_struct_layout_in_include_dir(include_dir: &Path) -> Result<(), Ffm
         if !hdr.is_file() {
             return Err(FfmpegError::StructLayoutCheckFailed {
                 include_dir: include_dir.to_path_buf(),
-                reason: format!("required FFmpeg header `{rel}` is absent at {}", hdr.display()),
+                reason: format!(
+                    "required FFmpeg header `{rel}` is absent at {}",
+                    hdr.display()
+                ),
             });
         }
     }
@@ -883,12 +1397,12 @@ pub fn verify_struct_layout_in_include_dir(include_dir: &Path) -> Result<(), Ffm
         });
     }
 
-    let run = std::process::Command::new(&bin_path).output().map_err(|e| {
-        FfmpegError::StructLayoutCheckFailed {
+    let run = std::process::Command::new(&bin_path)
+        .output()
+        .map_err(|e| FfmpegError::StructLayoutCheckFailed {
             include_dir: include_dir.to_path_buf(),
             reason: format!("failed to execute compiled offsetof probe: {e}"),
-        }
-    })?;
+        })?;
 
     if !run.status.success() {
         let stderr = String::from_utf8_lossy(&run.stderr);
@@ -915,10 +1429,12 @@ pub fn verify_struct_layout_in_include_dir(include_dir: &Path) -> Result<(), Ffm
                 reason: format!("malformed offsetof probe output line: `{trimmed}`"),
             });
         };
-        let parsed = v.parse::<i64>().map_err(|e| FfmpegError::StructLayoutCheckFailed {
-            include_dir: include_dir.to_path_buf(),
-            reason: format!("invalid integer value `{v}` for `{k}`: {e}"),
-        })?;
+        let parsed = v
+            .parse::<i64>()
+            .map_err(|e| FfmpegError::StructLayoutCheckFailed {
+                include_dir: include_dir.to_path_buf(),
+                reason: format!("invalid integer value `{v}` for `{k}`: {e}"),
+            })?;
         observed.insert(k.to_string(), parsed);
     }
 
@@ -1053,6 +1569,11 @@ impl FfmpegNative {
                 avutil_license: avutil.symbol("avutil_license")?,
                 av_strerror: avutil.symbol("av_strerror")?,
                 av_opt_set: avutil.symbol("av_opt_set")?,
+                av_mallocz: avutil.symbol("av_mallocz")?,
+                av_free: avutil.symbol("av_free")?,
+                av_channel_layout_default: avutil.symbol("av_channel_layout_default")?,
+                av_channel_layout_copy: avutil.symbol("av_channel_layout_copy")?,
+                av_channel_layout_uninit: avutil.symbol("av_channel_layout_uninit")?,
                 av_frame_alloc: avutil.symbol("av_frame_alloc")?,
                 av_frame_get_buffer: avutil.symbol("av_frame_get_buffer")?,
                 av_frame_make_writable: avutil.symbol("av_frame_make_writable")?,
@@ -1060,29 +1581,49 @@ impl FfmpegNative {
                 av_frame_free: avutil.symbol("av_frame_free")?,
 
                 swresample_version: swresample.symbol("swresample_version")?,
+                swr_alloc_set_opts2: swresample.symbol("swr_alloc_set_opts2")?,
+                swr_init: swresample.symbol("swr_init")?,
+                swr_convert: swresample.symbol("swr_convert")?,
+                swr_get_out_samples: swresample.symbol("swr_get_out_samples")?,
+                swr_free: swresample.symbol("swr_free")?,
                 swscale_version: swscale.symbol("swscale_version")?,
+                sws_get_context: swscale.symbol("sws_getContext")?,
+                sws_scale: swscale.symbol("sws_scale")?,
+                sws_free_context: swscale.symbol("sws_freeContext")?,
 
                 avcodec_version: avcodec.symbol("avcodec_version")?,
                 avcodec_configuration: avcodec.symbol("avcodec_configuration")?,
                 avcodec_find_encoder_by_name: avcodec.symbol("avcodec_find_encoder_by_name")?,
                 avcodec_find_decoder: avcodec.symbol("avcodec_find_decoder")?,
+                avcodec_find_decoder_by_name: avcodec.symbol("avcodec_find_decoder_by_name")?,
+                avcodec_get_supported_config: avcodec.symbol("avcodec_get_supported_config")?,
                 avcodec_alloc_context3: avcodec.symbol("avcodec_alloc_context3")?,
                 avcodec_open2: avcodec.symbol("avcodec_open2")?,
                 avcodec_free_context: avcodec.symbol("avcodec_free_context")?,
-                avcodec_parameters_from_context: avcodec.symbol("avcodec_parameters_from_context")?,
+                avcodec_parameters_from_context: avcodec
+                    .symbol("avcodec_parameters_from_context")?,
                 avcodec_parameters_to_context: avcodec.symbol("avcodec_parameters_to_context")?,
+                avcodec_parameters_copy: avcodec.symbol("avcodec_parameters_copy")?,
                 avcodec_send_frame: avcodec.symbol("avcodec_send_frame")?,
                 avcodec_receive_packet: avcodec.symbol("avcodec_receive_packet")?,
                 avcodec_send_packet: avcodec.symbol("avcodec_send_packet")?,
                 avcodec_receive_frame: avcodec.symbol("avcodec_receive_frame")?,
                 av_packet_alloc: avcodec.symbol("av_packet_alloc")?,
+                av_new_packet: avcodec.symbol("av_new_packet")?,
                 av_packet_unref: avcodec.symbol("av_packet_unref")?,
                 av_packet_free: avcodec.symbol("av_packet_free")?,
                 av_packet_rescale_ts: avcodec.symbol("av_packet_rescale_ts")?,
+                av_bsf_get_by_name: avcodec.symbol("av_bsf_get_by_name")?,
+                av_bsf_alloc: avcodec.symbol("av_bsf_alloc")?,
+                av_bsf_init: avcodec.symbol("av_bsf_init")?,
+                av_bsf_send_packet: avcodec.symbol("av_bsf_send_packet")?,
+                av_bsf_receive_packet: avcodec.symbol("av_bsf_receive_packet")?,
+                av_bsf_free: avcodec.symbol("av_bsf_free")?,
 
                 avformat_version: avformat.symbol("avformat_version")?,
                 avformat_configuration: avformat.symbol("avformat_configuration")?,
-                avformat_alloc_output_context2: avformat.symbol("avformat_alloc_output_context2")?,
+                avformat_alloc_output_context2: avformat
+                    .symbol("avformat_alloc_output_context2")?,
                 avformat_new_stream: avformat.symbol("avformat_new_stream")?,
                 avio_open: avformat.symbol("avio_open")?,
                 avio_closep: avformat.symbol("avio_closep")?,
@@ -1099,7 +1640,17 @@ impl FfmpegNative {
         };
 
         // SAFETY: All version/configuration/license functions take zero arguments and return constants/static strings.
-        let (avutil_ver, avcodec_ver, avformat_ver, swscale_ver, swresample_ver, avutil_cfg, avcodec_cfg, avformat_cfg, license) = unsafe {
+        let (
+            avutil_ver,
+            avcodec_ver,
+            avformat_ver,
+            swscale_ver,
+            swresample_ver,
+            avutil_cfg,
+            avcodec_cfg,
+            avformat_cfg,
+            license,
+        ) = unsafe {
             (
                 FfmpegVersion::from_av_version_int((api.avutil_version)()),
                 FfmpegVersion::from_av_version_int((api.avcodec_version)()),
@@ -1153,9 +1704,17 @@ impl FfmpegNative {
         &self.info
     }
 
+    #[inline]
+    pub(crate) fn api(&self) -> &FfmpegApi {
+        &self.api
+    }
+
     /// Queries whether an LGPL-allowed encoder exists in the loaded `avcodec` library.
     pub fn has_encoder(&self, name: &str) -> Result<bool, FfmpegError> {
-        if GPL_FORBIDDEN_ENCODERS.iter().any(|&g| g.eq_ignore_ascii_case(name)) {
+        if GPL_FORBIDDEN_ENCODERS
+            .iter()
+            .any(|&g| g.eq_ignore_ascii_case(name))
+        {
             return Ok(false);
         }
         let c_name = CString::new(name)
@@ -1165,12 +1724,29 @@ impl FfmpegNative {
         Ok(!enc.is_null())
     }
 
-    fn strerror(&self, code: c_int) -> String {
+    /// Queries whether a named decoder exists in the loaded `avcodec` library.
+    pub fn has_decoder(&self, name: &str) -> Result<bool, FfmpegError> {
+        let c_name = CString::new(name)
+            .map_err(|_| FfmpegError::InvalidInput("decoder name contains interior NUL".into()))?;
+        // SAFETY: `c_name` is NUL-terminated; `avcodec_find_decoder_by_name` returns static pointer or null.
+        let dec = unsafe { (self.api.avcodec_find_decoder_by_name)(c_name.as_ptr()) };
+        Ok(!dec.is_null())
+    }
+
+    /// Queries whether a named bitstream filter exists in the loaded `avcodec` library.
+    pub fn has_bsf(&self, name: &str) -> Result<bool, FfmpegError> {
+        let c_name = CString::new(name)
+            .map_err(|_| FfmpegError::InvalidInput("bsf name contains interior NUL".into()))?;
+        // SAFETY: `c_name` is NUL-terminated; `av_bsf_get_by_name` returns static pointer or null.
+        let bsf = unsafe { (self.api.av_bsf_get_by_name)(c_name.as_ptr()) };
+        Ok(!bsf.is_null())
+    }
+
+    pub(crate) fn strerror(&self, code: c_int) -> String {
         let mut buf = [0_u8; 128];
         // SAFETY: `buf` is 128 writable bytes and `av_strerror` always NUL-terminates when size > 0.
-        let rc = unsafe {
-            (self.api.av_strerror)(code, buf.as_mut_ptr().cast::<c_char>(), buf.len())
-        };
+        let rc =
+            unsafe { (self.api.av_strerror)(code, buf.as_mut_ptr().cast::<c_char>(), buf.len()) };
         if rc < 0 {
             return format!("AVERROR({code})");
         }
@@ -1178,7 +1754,7 @@ impl FfmpegNative {
         String::from_utf8_lossy(&buf[..end]).into_owned()
     }
 
-    fn check_rc(&self, op: &'static str, rc: c_int) -> Result<(), FfmpegError> {
+    pub(crate) fn check_rc(&self, op: &'static str, rc: c_int) -> Result<(), FfmpegError> {
         if rc < 0 {
             return Err(FfmpegError::FfmpegCall {
                 op,
@@ -1197,7 +1773,9 @@ impl FfmpegNative {
         config: &EncodeConfig,
     ) -> Result<(), FfmpegError> {
         if frames.is_empty() {
-            return Err(FfmpegError::InvalidInput("frames slice must not be empty".into()));
+            return Err(FfmpegError::InvalidInput(
+                "frames slice must not be empty".into(),
+            ));
         }
         if config.fps == 0 {
             return Err(FfmpegError::InvalidInput("fps must be > 0".into()));
@@ -1246,13 +1824,13 @@ impl FfmpegNative {
         let c_out_path = path_to_cstring(out_path)?;
         let c_codec = CString::new(config.codec_name.as_str())
             .map_err(|_| FfmpegError::InvalidInput("codec_name contains NUL".into()))?;
-        let c_fmt = match &config.container_format {
-            Some(fmt_name) => Some(
-                CString::new(fmt_name.as_str())
-                    .map_err(|_| FfmpegError::InvalidInput("container_format contains NUL".into()))?,
-            ),
-            None => None,
-        };
+        let c_fmt =
+            match &config.container_format {
+                Some(fmt_name) => Some(CString::new(fmt_name.as_str()).map_err(|_| {
+                    FfmpegError::InvalidInput("container_format contains NUL".into())
+                })?),
+                None => None,
+            };
 
         // SAFETY: Output context allocated by FFmpeg and freed by `OutputCtxGuard` on drop.
         let mut out_guard = OutputCtxGuard::new(&self.api, c_fmt.as_deref(), &c_out_path)?;
@@ -1281,7 +1859,11 @@ impl FfmpegNative {
             let base = enc_guard.ptr.cast::<u8>();
             ffi::write_at::<c_int>(base, ffi::AVCODECCTX_WIDTH_OFFSET, width_i32);
             ffi::write_at::<c_int>(base, ffi::AVCODECCTX_HEIGHT_OFFSET, height_i32);
-            ffi::write_at::<c_int>(base, ffi::AVCODECCTX_PIX_FMT_OFFSET, ffi::AV_PIX_FMT_YUV420P);
+            ffi::write_at::<c_int>(
+                base,
+                ffi::AVCODECCTX_PIX_FMT_OFFSET,
+                ffi::AV_PIX_FMT_YUV420P,
+            );
             ffi::write_at::<ffi::AVRational>(base, ffi::AVCODECCTX_TIME_BASE_OFFSET, enc_time_base);
             ffi::write_at::<ffi::AVRational>(base, ffi::AVCODECCTX_FRAMERATE_OFFSET, enc_framerate);
             ffi::write_at::<c_int>(base, ffi::AVCODECCTX_GOP_SIZE_OFFSET, gop_i32);
@@ -1351,9 +1933,8 @@ impl FfmpegNative {
         }
 
         // SAFETY: Copies opened encoder parameters to muxer stream parameters.
-        let par_rc = unsafe {
-            (self.api.avcodec_parameters_from_context)(stream_codecpar, enc_guard.ptr)
-        };
+        let par_rc =
+            unsafe { (self.api.avcodec_parameters_from_context)(stream_codecpar, enc_guard.ptr) };
         self.check_rc("avcodec_parameters_from_context", par_rc)?;
 
         // Open AVIO file handle when the output format does not set AVFMT_NOFILE.
@@ -1544,7 +2125,9 @@ impl FfmpegNative {
             let fbase = in_guard.ptr.cast::<u8>();
             let nb_streams: c_uint = ffi::read_at(fbase, ffi::AVFORMATCTX_NB_STREAMS_OFFSET);
             if (stream_idx as u32) >= nb_streams {
-                return Err(FfmpegError::InvalidInput("stream index out of range".into()));
+                return Err(FfmpegError::InvalidInput(
+                    "stream index out of range".into(),
+                ));
             }
             let streams_ptr: *const *mut ffi::AVStream =
                 ffi::read_at(fbase, ffi::AVFORMATCTX_STREAMS_OFFSET);
@@ -1555,7 +2138,9 @@ impl FfmpegNative {
             let cp: *mut ffi::AVCodecParameters =
                 ffi::read_at(stream.cast::<u8>(), ffi::AVSTREAM_CODECPAR_OFFSET);
             if cp.is_null() {
-                return Err(FfmpegError::InvalidInput("null AVCodecParameters pointer".into()));
+                return Err(FfmpegError::InvalidInput(
+                    "null AVCodecParameters pointer".into(),
+                ));
             }
             let cp_base = cp.cast::<u8>();
             let cid: c_int = ffi::read_at(cp_base, ffi::AVCODECPAR_CODEC_ID_OFFSET);
@@ -1583,7 +2168,8 @@ impl FfmpegNative {
 
         let dec_guard = CodecCtxGuard::alloc(&self.api, decoder)?;
         // SAFETY: Copies demuxer stream parameters into decoder context.
-        let to_ctx_rc = unsafe { (self.api.avcodec_parameters_to_context)(dec_guard.ptr, codecpar) };
+        let to_ctx_rc =
+            unsafe { (self.api.avcodec_parameters_to_context)(dec_guard.ptr, codecpar) };
         self.check_rc("avcodec_parameters_to_context", to_ctx_rc)?;
 
         // SAFETY: Opens decoder context.
@@ -1604,7 +2190,10 @@ impl FfmpegNative {
 
             // SAFETY: Reads `pkt->stream_index` and unrefs `pkt` at end of iteration.
             let pkt_stream: c_int = unsafe {
-                ffi::read_at(pkt_guard.ptr.cast::<u8>(), ffi::AVPACKET_STREAM_INDEX_OFFSET)
+                ffi::read_at(
+                    pkt_guard.ptr.cast::<u8>(),
+                    ffi::AVPACKET_STREAM_INDEX_OFFSET,
+                )
             };
             if pkt_stream == stream_idx {
                 // SAFETY: Sends packet to opened decoder.
@@ -1613,12 +2202,7 @@ impl FfmpegNative {
                 // SAFETY: Always unref packet after `avcodec_send_packet`.
                 unsafe { (self.api.av_packet_unref)(pkt_guard.ptr) };
                 self.check_rc("avcodec_send_packet", send_rc)?;
-                self.drain_decoded_frames(
-                    dec_guard.ptr,
-                    frame_guard.ptr,
-                    limits,
-                    &mut out_frames,
-                )?;
+                self.drain_decoded_frames(dec_guard.ptr, frame_guard.ptr, limits, &mut out_frames)?;
             } else {
                 // SAFETY: Unref packets belonging to non-selected streams.
                 unsafe { (self.api.av_packet_unref)(pkt_guard.ptr) };
@@ -1692,6 +2276,278 @@ pub fn demux_decode_yuv420_from_file(
     limits: &DecodeLimits,
 ) -> Result<Vec<VideoFrame>, FfmpegError> {
     FfmpegNative::global()?.demux_decode_yuv420_from_file(in_path, limits)
+}
+
+fn parse_royalty_free_video_codec(name: &str) -> Result<crate::codec::VideoCodec, FfmpegError> {
+    match name.to_ascii_lowercase().as_str() {
+        "ffv1" => Ok(crate::codec::VideoCodec::Ffv1),
+        "mjpeg" => Ok(crate::codec::VideoCodec::Mjpeg),
+        "vp9" | "libvpx-vp9" | "libvpx_vp9" => Ok(crate::codec::VideoCodec::Vp9),
+        "vp8" | "libvpx" => Ok(crate::codec::VideoCodec::Vp8),
+        "av1" | "libsvtav1" => Ok(crate::codec::VideoCodec::Av1),
+        other => Err(FfmpegError::InvalidInput(format!(
+            "unsupported royalty-free video encoder `{other}`"
+        ))),
+    }
+}
+
+fn parse_royalty_free_audio_codec(name: &str) -> Result<crate::codec::AudioCodec, FfmpegError> {
+    match name.to_ascii_lowercase().as_str() {
+        "flac" => Ok(crate::codec::AudioCodec::Flac),
+        "pcm_s16le" => Ok(crate::codec::AudioCodec::PcmS16Le),
+        "pcm_f32le" => Ok(crate::codec::AudioCodec::PcmF32Le),
+        "opus" | "libopus" => Ok(crate::codec::AudioCodec::Opus),
+        "vorbis" | "libvorbis" => Ok(crate::codec::AudioCodec::Vorbis),
+        other => Err(FfmpegError::InvalidInput(format!(
+            "unsupported royalty-free audio encoder `{other}`"
+        ))),
+    }
+}
+
+fn map_codec_err(err: crate::codec::CodecError) -> FfmpegError {
+    match err {
+        crate::codec::CodecError::LimitsExceeded(msg) => FfmpegError::LimitsExceeded(msg),
+        other => FfmpegError::InvalidInput(other.to_string()),
+    }
+}
+
+fn map_container_err(err: crate::container::ContainerError) -> FfmpegError {
+    match err {
+        crate::container::ContainerError::LimitsExceeded(msg) => FfmpegError::LimitsExceeded(msg),
+        other => FfmpegError::InvalidInput(other.to_string()),
+    }
+}
+
+/// Encodes and muxes an interleaved [`AudioBuffer`] to `out_path` in-process using staged LGPL FFmpeg.
+pub fn encode_mux_audio_to_file(
+    audio: &AudioBuffer,
+    out_path: &Path,
+    config: &AudioEncodeConfig,
+) -> Result<(), FfmpegError> {
+    if audio.data.is_empty() {
+        return Err(FfmpegError::InvalidInput(
+            "audio buffer must not be empty".into(),
+        ));
+    }
+    let codec = parse_royalty_free_audio_codec(&config.codec_name)?;
+    let mut stream_cfg = crate::codec::AudioStreamConfig::encode(
+        codec,
+        config.sample_rate,
+        config.channels,
+        audio.format,
+    );
+    stream_cfg.bitrate_kbps = config.bitrate_kbps;
+
+    let reg = crate::codec::CodecRegistry::probe_with(crate::codec::CodecPolicy {
+        force_software_ffmpeg: true,
+        allow_cisco_openh264: false,
+    });
+    let mut encoder = reg.open_audio_encoder(&stream_cfg).map_err(map_codec_err)?;
+    let mut muxer = crate::container::Muxer::create(out_path, config.container_format.as_deref())
+        .map_err(map_container_err)?;
+    let stream_idx = muxer
+        .add_audio_stream(&stream_cfg, encoder.extradata())
+        .map_err(map_container_err)?;
+    muxer.start().map_err(map_container_err)?;
+
+    let src_tb = crate::codec::Rational::new(1, config.sample_rate.max(1) as i32);
+    encoder.push_audio(audio).map_err(map_codec_err)?;
+    encoder.finish().map_err(map_codec_err)?;
+
+    let mut pkt_buf = Vec::new();
+    while let Some(meta) = encoder.pull_packet(&mut pkt_buf).map_err(map_codec_err)? {
+        let pkt = crate::codec::EncodedPacket {
+            data: &pkt_buf,
+            pts: meta.pts,
+            dts: meta.dts,
+            duration: meta.duration,
+            is_keyframe: meta.is_keyframe,
+        };
+        muxer
+            .write_packet(stream_idx, &pkt, src_tb)
+            .map_err(map_container_err)?;
+    }
+    muxer.finish().map_err(map_container_err)?;
+    Ok(())
+}
+
+/// Demuxes and decodes the first audio track from `in_path` in-process while enforcing `limits`.
+pub fn demux_decode_audio_from_file(
+    in_path: &Path,
+    limits: &DecodeLimits,
+) -> Result<AudioBuffer, FfmpegError> {
+    let mut demux = crate::container::Demuxer::open(in_path, limits).map_err(map_container_err)?;
+    let audio_track = demux
+        .info()
+        .first_audio()
+        .ok_or_else(|| FfmpegError::InvalidInput("container has no audio stream".into()))?;
+    let stream_idx = audio_track.stream_index;
+    let cfg = demux
+        .audio_stream_config(stream_idx, *limits)
+        .map_err(map_container_err)?;
+
+    let mut decoder = crate::codec::CodecRegistry::global()
+        .open_audio_decoder(&cfg)
+        .map_err(map_codec_err)?;
+    let mut chunk = AudioBuffer {
+        sample_rate: cfg.sample_rate,
+        channels: cfg.channels,
+        format: cfg.sample_format,
+        data: Vec::new(),
+    };
+    let mut combined: Option<AudioBuffer> = None;
+
+    while let Some(pkt) = demux.next_packet().map_err(map_container_err)? {
+        if pkt.stream_index != stream_idx {
+            continue;
+        }
+        decoder
+            .push_packet(&pkt.as_encoded())
+            .map_err(map_codec_err)?;
+        while decoder.pull_audio(&mut chunk).map_err(map_codec_err)? {
+            match &mut combined {
+                Some(acc) => acc.data.extend_from_slice(&chunk.data),
+                None => combined = Some(chunk.clone()),
+            }
+        }
+    }
+    decoder.flush().map_err(map_codec_err)?;
+    while decoder.pull_audio(&mut chunk).map_err(map_codec_err)? {
+        match &mut combined {
+            Some(acc) => acc.data.extend_from_slice(&chunk.data),
+            None => combined = Some(chunk.clone()),
+        }
+    }
+
+    combined
+        .ok_or_else(|| FfmpegError::InvalidInput("demux/decode produced 0 audio samples".into()))
+}
+
+/// Encodes and muxes synchronized video frames and interleaved audio into a single container
+/// (`out_path`) in-process using staged LGPL FFmpeg (`CodecRegistry` + `container::Muxer`).
+pub fn encode_mux_av_to_file(
+    frames: &[VideoFrame],
+    audio: &AudioBuffer,
+    out_path: &Path,
+    video_config: &EncodeConfig,
+    audio_config: &AudioEncodeConfig,
+) -> Result<(), FfmpegError> {
+    if frames.is_empty() {
+        return Err(FfmpegError::InvalidInput(
+            "frames slice must not be empty".into(),
+        ));
+    }
+    if audio.data.is_empty() {
+        return Err(FfmpegError::InvalidInput(
+            "audio buffer must not be empty".into(),
+        ));
+    }
+    if video_config.fps == 0 {
+        return Err(FfmpegError::InvalidInput("fps must be > 0".into()));
+    }
+    if GPL_FORBIDDEN_ENCODERS
+        .iter()
+        .any(|&g| g.eq_ignore_ascii_case(&video_config.codec_name))
+    {
+        let info = library_info()?;
+        return Err(FfmpegError::GplBuildRejected {
+            configuration: format!("requested GPL encoder `{}`", video_config.codec_name),
+            license: info.license,
+        });
+    }
+
+    let vcodec = parse_royalty_free_video_codec(&video_config.codec_name)?;
+    let acodec = parse_royalty_free_audio_codec(&audio_config.codec_name)?;
+
+    let mut vcfg = crate::codec::VideoStreamConfig::encode(
+        vcodec,
+        frames[0].width,
+        frames[0].height,
+        video_config.fps,
+    );
+    vcfg.gop_size = Some(video_config.gop_size);
+
+    let mut acfg = crate::codec::AudioStreamConfig::encode(
+        acodec,
+        audio_config.sample_rate,
+        audio_config.channels,
+        audio.format,
+    );
+    acfg.bitrate_kbps = audio_config.bitrate_kbps;
+
+    let reg = crate::codec::CodecRegistry::probe_with(crate::codec::CodecPolicy {
+        force_software_ffmpeg: true,
+        allow_cisco_openh264: false,
+    });
+    let mut venc = reg.open_video_encoder(&vcfg).map_err(map_codec_err)?;
+    let mut aenc = reg.open_audio_encoder(&acfg).map_err(map_codec_err)?;
+
+    let fmt_name = video_config
+        .container_format
+        .as_deref()
+        .or(audio_config.container_format.as_deref());
+    let mut muxer =
+        crate::container::Muxer::create(out_path, fmt_name).map_err(map_container_err)?;
+    let v_idx = muxer
+        .add_video_stream(&vcfg, venc.extradata())
+        .map_err(map_container_err)?;
+    let a_idx = muxer
+        .add_audio_stream(&acfg, aenc.extradata())
+        .map_err(map_container_err)?;
+    muxer.start().map_err(map_container_err)?;
+
+    let v_tb = vcfg.time_base;
+    let a_tb = crate::codec::Rational::new(1, audio_config.sample_rate.max(1) as i32);
+    let mut pkt_buf = Vec::new();
+
+    for (idx, vf) in frames.iter().enumerate() {
+        let mut frame = vf.clone();
+        frame.pts = idx as i64;
+        venc.push_frame(&frame).map_err(map_codec_err)?;
+        while let Some(meta) = venc.pull_packet(&mut pkt_buf).map_err(map_codec_err)? {
+            let pkt = crate::codec::EncodedPacket {
+                data: &pkt_buf,
+                pts: meta.pts,
+                dts: meta.dts,
+                duration: meta.duration,
+                is_keyframe: meta.is_keyframe,
+            };
+            muxer
+                .write_packet(v_idx, &pkt, v_tb)
+                .map_err(map_container_err)?;
+        }
+    }
+    venc.finish().map_err(map_codec_err)?;
+    while let Some(meta) = venc.pull_packet(&mut pkt_buf).map_err(map_codec_err)? {
+        let pkt = crate::codec::EncodedPacket {
+            data: &pkt_buf,
+            pts: meta.pts,
+            dts: meta.dts,
+            duration: meta.duration,
+            is_keyframe: meta.is_keyframe,
+        };
+        muxer
+            .write_packet(v_idx, &pkt, v_tb)
+            .map_err(map_container_err)?;
+    }
+
+    aenc.push_audio(audio).map_err(map_codec_err)?;
+    aenc.finish().map_err(map_codec_err)?;
+    while let Some(meta) = aenc.pull_packet(&mut pkt_buf).map_err(map_codec_err)? {
+        let pkt = crate::codec::EncodedPacket {
+            data: &pkt_buf,
+            pts: meta.pts,
+            dts: meta.dts,
+            duration: meta.duration,
+            is_keyframe: meta.is_keyframe,
+        };
+        muxer
+            .write_packet(a_idx, &pkt, a_tb)
+            .map_err(map_container_err)?;
+    }
+
+    muxer.finish().map_err(map_container_err)?;
+    Ok(())
 }
 
 fn path_to_cstring(path: &Path) -> Result<CString, FfmpegError> {
@@ -1816,7 +2672,9 @@ unsafe fn copy_plane_from(
     rows: usize,
 ) -> Result<Vec<u8>, FfmpegError> {
     if src_ptr.is_null() {
-        return Err(FfmpegError::InvalidInput("decoded AVFrame plane pointer is null".into()));
+        return Err(FfmpegError::InvalidInput(
+            "decoded AVFrame plane pointer is null".into(),
+        ));
     }
     let mut out = vec![0_u8; row_width * rows];
     if src_stride >= 0 {
@@ -2072,13 +2930,63 @@ impl Drop for InputCtxGuard<'_> {
 mod tests {
     use super::*;
 
-    fn write_synthetic_ffmpeg_headers(include_dir: &Path, extra_frame_pts_pad: usize, extra_ctx_width_pad: usize) {
+    fn write_synthetic_ffmpeg_headers(
+        include_dir: &Path,
+        extra_frame_pts_pad: usize,
+        extra_ctx_width_pad: usize,
+    ) {
         let avutil = include_dir.join("libavutil");
         let avcodec = include_dir.join("libavcodec");
         let avformat = include_dir.join("libavformat");
+        let swscale = include_dir.join("libswscale");
         std::fs::create_dir_all(&avutil).unwrap();
         std::fs::create_dir_all(&avcodec).unwrap();
         std::fs::create_dir_all(&avformat).unwrap();
+        std::fs::create_dir_all(&swscale).unwrap();
+
+        std::fs::write(
+            swscale.join("swscale.h"),
+            r#"
+#pragma once
+#define SWS_BILINEAR 2
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            avcodec.join("codec_id.h"),
+            r#"
+#pragma once
+#define AV_CODEC_ID_MJPEG 7
+#define AV_CODEC_ID_H264 27
+#define AV_CODEC_ID_FFV1 33
+#define AV_CODEC_ID_VP8 139
+#define AV_CODEC_ID_VP9 166
+#define AV_CODEC_ID_HEVC 172
+#define AV_CODEC_ID_AV1 222
+#define AV_CODEC_ID_PCM_S16LE 65536
+#define AV_CODEC_ID_PCM_F32LE 65557
+#define AV_CODEC_ID_AAC 86018
+#define AV_CODEC_ID_VORBIS 86021
+#define AV_CODEC_ID_FLAC 86028
+#define AV_CODEC_ID_OPUS 86076
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            avutil.join("channel_layout.h"),
+            r#"
+#pragma once
+#include <stdint.h>
+typedef struct AVChannelLayout {
+    int order;
+    int nb_channels;
+    uint8_t _pad[16];
+} AVChannelLayout;
+"#,
+        )
+        .unwrap();
 
         let frame_pts_pad = 16 + extra_frame_pts_pad;
         std::fs::write(
@@ -2087,21 +2995,46 @@ mod tests {
                 r#"
 #pragma once
 #include <stdint.h>
+#include <libavutil/channel_layout.h>
 typedef struct AVRational {{ int num; int den; }} AVRational;
 #define AV_PIX_FMT_YUV420P 0
+#define AV_PIX_FMT_YUVJ420P 12
+#define AVCOL_RANGE_MPEG 1
+#define AVCOL_RANGE_JPEG 2
 #define AVMEDIA_TYPE_VIDEO 0
+#define AVMEDIA_TYPE_AUDIO 1
+#define AV_NOPTS_VALUE ((int64_t)UINT64_C(0x8000000000000000))
+#define AV_SAMPLE_FMT_U8 0
+#define AV_SAMPLE_FMT_S16 1
+#define AV_SAMPLE_FMT_S32 2
+#define AV_SAMPLE_FMT_FLT 3
+#define AV_SAMPLE_FMT_DBL 4
+#define AV_SAMPLE_FMT_U8P 5
+#define AV_SAMPLE_FMT_S16P 6
+#define AV_SAMPLE_FMT_S32P 7
+#define AV_SAMPLE_FMT_FLTP 8
+#define AV_SAMPLE_FMT_DBLP 9
 #define AVERROR(e) (-(e))
 #define AVERROR_EOF (-541478725)
 typedef struct AVFrame {{
     uint8_t *data[8];
     int linesize[8];
-    uint8_t _pad0[8];
+    uint8_t **extended_data;
     int width;
     int height;
-    int _pad1;
+    int nb_samples;
     int format;
     uint8_t _pad2[{frame_pts_pad}];
     int64_t pts;
+    uint8_t _pad3[36];
+    int sample_rate;
+    uint8_t _pad4[96];
+    int color_range;
+    int color_primaries;
+    int color_trc;
+    int colorspace;
+    uint8_t _pad5[88];
+    AVChannelLayout ch_layout;
 }} AVFrame;
 "#
             ),
@@ -2113,9 +3046,17 @@ typedef struct AVFrame {{
             r#"
 #pragma once
 #include <stdint.h>
+#define AV_PKT_FLAG_KEY 1
 typedef struct AVPacket {
-    uint8_t _pad0[36];
+    uint8_t _pad0[8];
+    int64_t pts;
+    int64_t dts;
+    uint8_t *data;
+    int size;
     int stream_index;
+    int flags;
+    uint8_t _pad1[20];
+    int64_t duration;
 } AVPacket;
 "#,
         )
@@ -2130,10 +3071,15 @@ typedef struct AVPacket {
 #include <stdint.h>
 #include <libavutil/frame.h>
 #define AV_CODEC_FLAG_GLOBAL_HEADER (1 << 22)
+#define AV_CODEC_CONFIG_SAMPLE_FORMAT 3
+#define AV_INPUT_BUFFER_PADDING_SIZE 64
 typedef struct AVCodecContext {{
-    uint8_t _pad0[64];
+    uint8_t _pad0[56];
+    int64_t bit_rate;
     int flags;
-    uint8_t _pad1[16];
+    uint8_t _pad_ext[4];
+    uint8_t *extradata;
+    int extradata_size;
     AVRational time_base;
     uint8_t _pad2[8];
     AVRational framerate;
@@ -2144,6 +3090,11 @@ typedef struct AVCodecContext {{
     int pix_fmt;
     uint8_t _pad5[192];
     int gop_size;
+    uint8_t _pad6[8];
+    int sample_rate;
+    int sample_fmt;
+    AVChannelLayout ch_layout;
+    int frame_size;
 }} AVCodecContext;
 "#
             ),
@@ -2155,13 +3106,48 @@ typedef struct AVCodecContext {{
             r#"
 #pragma once
 #include <stdint.h>
+#include <libavutil/channel_layout.h>
 typedef struct AVCodecParameters {
     int codec_type;
     int codec_id;
-    uint8_t _pad0[64];
+    uint8_t _pad0[8];
+    uint8_t *extradata;
+    int extradata_size;
+    uint8_t _pad1[16];
+    int format;
+    int64_t bit_rate;
+    uint8_t _pad2[16];
     int width;
     int height;
+    uint8_t _pad3[20];
+    int color_range;
+    int color_primaries;
+    int color_trc;
+    int color_space;
+    uint8_t _pad4[12];
+    AVChannelLayout ch_layout;
+    int sample_rate;
+    uint8_t _pad5[4];
+    int frame_size;
 } AVCodecParameters;
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            avcodec.join("bsf.h"),
+            r#"
+#pragma once
+#include <stdint.h>
+#include <libavutil/frame.h>
+#include <libavcodec/codec_par.h>
+typedef struct AVBSFContext {
+    uint8_t _pad0[24];
+    AVCodecParameters *par_in;
+    AVCodecParameters *par_out;
+    AVRational time_base_in;
+    AVRational time_base_out;
+} AVBSFContext;
 "#,
         )
         .unwrap();
@@ -2177,6 +3163,9 @@ typedef struct AVCodecParameters {
 #define AVFMT_NOFILE 0x0001
 #define AVFMT_GLOBALHEADER 0x0040
 typedef struct AVIOContext AVIOContext;
+typedef struct AVInputFormat {
+    const char *name;
+} AVInputFormat;
 typedef struct AVOutputFormat {
     uint8_t _pad0[44];
     int flags;
@@ -2188,17 +3177,23 @@ typedef struct AVStream {
     AVCodecParameters *codecpar;
     uint8_t _pad2[8];
     AVRational time_base;
-    uint8_t _pad3[48];
+    uint8_t _pad2b[8];
+    int64_t duration;
+    int64_t nb_frames;
+    uint8_t _pad3[24];
     AVRational avg_frame_rate;
 } AVStream;
 typedef struct AVFormatContext {
-    uint8_t _pad0[16];
+    uint8_t _pad0[8];
+    const AVInputFormat *iformat;
     const AVOutputFormat *oformat;
     uint8_t _pad1[8];
     AVIOContext *pb;
     uint8_t _pad2[4];
     unsigned int nb_streams;
     AVStream **streams;
+    uint8_t _pad3[48];
+    int64_t duration;
 } AVFormatContext;
 "#,
         )
@@ -2230,7 +3225,9 @@ typedef struct AVFormatContext {
         assert_eq!(found_bin, root_bin.join("bin"));
 
         // Corrupt .so files in lib/ must proceed to dlopen and fail with LibraryLoad (not MissingDirectory).
-        let err = FfmpegNative::load_from_dir(&root_lib).err().expect("corrupt lib must fail");
+        let err = FfmpegNative::load_from_dir(&root_lib)
+            .err()
+            .expect("corrupt lib must fail");
         assert!(
             matches!(err, FfmpegError::LibraryLoad { ref path, .. } if path.starts_with(root_lib.join("lib"))),
             "expected LibraryLoad under lib/, got {err:?}"
@@ -2413,8 +3410,15 @@ typedef struct AVFormatContext {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::symlink_metadata(&tmp.0).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "probe temp dir must be created with mode 0o700");
+            let mode = std::fs::symlink_metadata(&tmp.0)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o700,
+                "probe temp dir must be created with mode 0o700"
+            );
         }
         // Negative control: creating at a pre-existing path must fail atomically (never reuse).
         let err = TempProbeDir::create_at(tmp.0.clone(), Path::new("probe_dir_security"))
