@@ -57,7 +57,21 @@ impl Mul for Complex {
     }
 }
 
+mod prepared;
+pub use prepared::PreparedFft;
+
+fn check_len(expected: usize, got: usize) -> Result<(), NumericsError> {
+    if expected != got {
+        return Err(NumericsError::DimensionMismatch {
+            expected: expected.to_string(),
+            got: got.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Reusable `f64` FFT plan powered by `rustfft` (supports arbitrary non-zero sizes).
+/// Use [`PreparedFft::rustfft`] to reuse the conversion buffer as well as scratch.
 pub struct FftPlan {
     len: usize,
     fwd: Arc<dyn Fft<f64>>,
@@ -127,26 +141,7 @@ impl FftPlan {
         buf: &mut [Complex],
         scratch: &mut [RustFftComplex<f64>],
     ) -> Result<(), NumericsError> {
-        if buf.len() != self.len {
-            return Err(NumericsError::DimensionMismatch {
-                expected: format!("{}", self.len),
-                got: format!("{}", buf.len()),
-            });
-        }
-        if scratch.len() < self.scratch_len {
-            return Err(NumericsError::InvalidInput("FFT scratch buffer too small"));
-        }
-        let mut work: Vec<RustFftComplex<f64>> = buf
-            .iter()
-            .map(|c| RustFftComplex::new(c.re, c.im))
-            .collect();
-        self.fwd
-            .process_with_scratch(&mut work, &mut scratch[..self.scratch_len]);
-        for (dst, src) in buf.iter_mut().zip(work.iter()) {
-            dst.re = src.re;
-            dst.im = src.im;
-        }
-        Ok(())
+        self.process_with_buffers(buf, scratch, &mut Vec::new(), false)
     }
 
     pub fn inverse_in_place_with_scratch(
@@ -154,25 +149,33 @@ impl FftPlan {
         buf: &mut [Complex],
         scratch: &mut [RustFftComplex<f64>],
     ) -> Result<(), NumericsError> {
-        if buf.len() != self.len {
-            return Err(NumericsError::DimensionMismatch {
-                expected: format!("{}", self.len),
-                got: format!("{}", buf.len()),
-            });
-        }
+        self.process_with_buffers(buf, scratch, &mut Vec::new(), true)
+    }
+
+    fn process_with_buffers(
+        &self,
+        buf: &mut [Complex],
+        scratch: &mut [RustFftComplex<f64>],
+        work: &mut Vec<RustFftComplex<f64>>,
+        inverse: bool,
+    ) -> Result<(), NumericsError> {
+        check_len(self.len, buf.len())?;
         if scratch.len() < self.scratch_len {
             return Err(NumericsError::InvalidInput("FFT scratch buffer too small"));
         }
-        let mut work: Vec<RustFftComplex<f64>> = buf
-            .iter()
-            .map(|c| RustFftComplex::new(c.re, c.im))
-            .collect();
-        self.inv
-            .process_with_scratch(&mut work, &mut scratch[..self.scratch_len]);
-        let scale = 1.0 / (self.len as f64);
-        for (dst, src) in buf.iter_mut().zip(work.iter()) {
-            dst.re = src.re * scale;
-            dst.im = src.im * scale;
+        work.clear();
+        work.extend(buf.iter().map(|c| RustFftComplex::new(c.re, c.im)));
+        let fft = if inverse { &self.inv } else { &self.fwd };
+        fft.process_with_scratch(work, &mut scratch[..self.scratch_len]);
+        if inverse {
+            let scale = 1.0 / self.len as f64;
+            for (dst, src) in buf.iter_mut().zip(work.iter()) {
+                *dst = Complex::new(src.re * scale, src.im * scale);
+            }
+        } else {
+            for (dst, src) in buf.iter_mut().zip(work.iter()) {
+                *dst = Complex::new(src.re, src.im);
+            }
         }
         Ok(())
     }
@@ -291,23 +294,30 @@ pub fn fft_std(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
 
 /// Reference `std`-only radix-2 Cooley-Tukey inverse FFT (requires power-of-two length).
 pub fn ifft_std(input: &[Complex]) -> Result<Vec<Complex>, NumericsError> {
-    let mut out = fft_impl(input, true)?;
-    let scale = 1.0 / (out.len() as f64);
-    for c in &mut out {
-        c.re *= scale;
-        c.im *= scale;
-    }
-    Ok(out)
+    fft_impl(input, true)
 }
 
 fn fft_impl(input: &[Complex], inverse: bool) -> Result<Vec<Complex>, NumericsError> {
-    let n = input.len();
-    if n == 0 || !n.is_power_of_two() {
+    check_radix2_len(input.len())?;
+    let mut out = input.to_vec();
+    radix2_in_place(&mut out, inverse);
+    Ok(out)
+}
+
+fn check_radix2_len(n: usize) -> Result<(), NumericsError> {
+    if !n.is_power_of_two() {
         return Err(NumericsError::InvalidInput(
             "FFT length must be a non-zero power of two",
         ));
     }
-    let mut a = input.to_vec();
+    Ok(())
+}
+
+fn radix2_in_place(a: &mut [Complex], inverse: bool) {
+    let n = a.len();
+    if n == 1 {
+        return;
+    }
     let bits = n.trailing_zeros();
     for i in 0..n {
         let j = i.reverse_bits() >> (usize::BITS - bits);
@@ -333,7 +343,13 @@ fn fft_impl(input: &[Complex], inverse: bool) -> Result<Vec<Complex>, NumericsEr
         }
         len *= 2;
     }
-    Ok(a)
+    if inverse {
+        let scale = 1.0 / n as f64;
+        for c in a {
+            c.re *= scale;
+            c.im *= scale;
+        }
+    }
 }
 
 #[cfg(test)]
