@@ -68,6 +68,7 @@ pub(crate) fn hit(editor: &Editor, x: i32, y: i32) -> Option<Action> {
             A::Play | A::Preview => true,
             _ => !playing,
         })
+        .or_else(|| authoring_ext::hit_ext(playing, x, y))
 }
 
 impl Editor {
@@ -262,6 +263,7 @@ impl Editor {
             fb.draw_text(666, 646, 1, "PROP", WHITE);
             fb.draw_text(802, 646, 1, "TERRAIN", rgb(112, 179, 139));
         }
+        authoring_ext::draw_ext_controls(fb, &self.ext, &self.vfx_preview, self.playing.as_deref());
         fb.fill_rounded_rect(20, 671, 1228, 34, 6, PANEL);
         fb.draw_text(
             42,

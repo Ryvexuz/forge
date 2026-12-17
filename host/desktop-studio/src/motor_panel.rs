@@ -3,7 +3,7 @@
 
 use crate::modes_ui::{UiRect, draw_button, resolve_scratch_file};
 use crate::viewport::{ClipRect, StudioFramebuffer, rgb};
-use block_sim::motor::{MAX_BYTES, MotorDiagram, Scope, Trace};
+use block_sim::motor::{MAX_BYTES, MotorDiagram, Sample, Scope, Trace};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -20,8 +20,34 @@ pub enum MotorAction {
     Run,
     Save,
     Open,
+    /// Toggle the multi-channel scope overlay (speed, error and voltage).
+    Overlay,
+    /// Write the shown scope channels to scratch / motor-scope.csv.
+    ExportCsv,
 }
 use MotorAction as A;
+
+/// Overlay channels: signal, CSV column name, plot colour.
+pub const OVERLAY_CHANNELS: [(Scope, &str, u32); 3] = [
+    (Scope::Speed, "speed_rad_s", LINE),
+    (Scope::Error, "error_rad_s", rgb(255, 92, 160)),
+    (Scope::Voltage, "voltage_v", rgb(191, 141, 255)),
+];
+
+fn channel_name(scope: Scope) -> &'static str {
+    OVERLAY_CHANNELS
+        .iter()
+        .find(|c| c.0 == scope)
+        .map_or("scope", |c| c.1)
+}
+
+fn channel_value(s: &Sample, scope: Scope) -> f64 {
+    match scope {
+        Scope::Speed => s.speed_rad_s,
+        Scope::Error => s.error_rad_s,
+        Scope::Voltage => s.voltage_v,
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct MotorPanel {
@@ -29,6 +55,7 @@ pub struct MotorPanel {
     diagram: Option<MotorDiagram>,
     trace: Option<Arc<Trace>>,
     saved: Option<(PathBuf, String)>,
+    overlay: bool,
 }
 
 fn read(path: &Path) -> std::io::Result<String> {
@@ -54,6 +81,61 @@ impl MotorPanel {
     }
     pub fn trace(&self) -> Option<&Trace> {
         self.trace.as_deref()
+    }
+    /// Whether the scope shows every overlay channel instead of the wired one.
+    pub fn overlay(&self) -> bool {
+        self.overlay
+    }
+    pub fn set_overlay(&mut self, on: bool) {
+        self.overlay = on;
+    }
+
+    /// Channels the scope shows: all overlay channels, or the wired one.
+    pub fn shown_channels(&self) -> Vec<Scope> {
+        match (&self.diagram, self.overlay) {
+            (_, true) => OVERLAY_CHANNELS.iter().map(|c| c.0).collect(),
+            (Some(d), false) => vec![d.scope()],
+            (None, false) => Vec::new(),
+        }
+    }
+
+    /// CSV of the passing trace: header `t_s,<channel>...`, one row per sample.
+    pub fn scope_csv(&self) -> Result<String, String> {
+        let trace = self.trace().ok_or("no passing run to export")?;
+        let channels = self.shown_channels();
+        let times: Vec<_> = trace.samples.iter().map(|s| s.t_s).collect();
+        let columns: Vec<Vec<f64>> = channels
+            .iter()
+            .map(|&c| trace.samples.iter().map(|s| channel_value(s, c)).collect())
+            .collect();
+        let named: Vec<_> = channels
+            .iter()
+            .zip(&columns)
+            .map(|(&c, v)| (channel_name(c), v.as_slice()))
+            .collect();
+        Ok(block_sim::graph_bridge::csv(&times, &named))
+    }
+
+    /// Write [`Self::scope_csv`] to `path` through a temporary file.
+    pub fn export_csv(&self, path: &Path) -> Result<(), String> {
+        let text = self.scope_csv()?;
+        let write = || -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_file_name(format!(".motor-csv-{}.tmp", std::process::id()));
+            let mut file = File::create(&tmp)?;
+            let result = file
+                .write_all(text.as_bytes())
+                .and_then(|()| file.sync_all());
+            drop(file);
+            result
+                .and_then(|()| fs::rename(&tmp, path))
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&tmp);
+                })
+        };
+        write().map_err(|e| format!("export scope csv: {e}"))
     }
 
     pub fn open(&mut self, path: &Path) -> Result<(), String> {
@@ -120,6 +202,22 @@ impl MotorPanel {
         }
         if !self.shown {
             return Err("switch to Motor first".into());
+        }
+        match action {
+            A::Overlay => {
+                self.overlay = !self.overlay;
+                return Ok(if self.overlay {
+                    "Scope overlay: speed, error, voltage"
+                } else {
+                    "Scope shows the wired signal"
+                }
+                .into());
+            }
+            A::ExportCsv => {
+                self.export_csv(&resolve_scratch_file("motor-scope.csv"))?;
+                return Ok("Exported motor-scope.csv".into());
+            }
+            _ => {}
         }
         let diagram = self.diagram.as_mut().ok_or("no motor diagram")?;
         match action {
@@ -314,6 +412,9 @@ pub(crate) fn inspector(fb: &mut StudioFramebuffer, p: &MotorPanel, status: &str
 
 pub(crate) fn plot(fb: &mut StudioFramebuffer, p: &MotorPanel, rect: UiRect, accent: u32) {
     let Some(d) = p.diagram() else { return };
+    if p.overlay() {
+        return plot_overlay(fb, p, rect, accent);
+    }
     let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
     let units = if d.scope() == Scope::Voltage {
         "V"
@@ -399,6 +500,88 @@ pub(crate) fn plot(fb: &mut StudioFramebuffer, p: &MotorPanel, rect: UiRect, acc
             last.scope,
             d.tuning().target_rad_s,
             last.error_rad_s
+        ),
+        LINE,
+    );
+}
+
+/// Every overlay channel on one shared axis, each in its own colour.
+fn plot_overlay(fb: &mut StudioFramebuffer, p: &MotorPanel, rect: UiRect, accent: u32) {
+    let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+    fb.draw_text(
+        x + 18,
+        y + 17,
+        1,
+        "SCOPE OVERLAY   /   rad/s and V      0 - 4 s      1 kHz",
+        INK,
+    );
+    let Some(r) = p.trace() else {
+        fb.draw_text(
+            x + 18,
+            y + 62,
+            1,
+            "No current samples. Press RUN to simulate.",
+            accent,
+        );
+        return;
+    };
+    for (i, (_, name, colour)) in OVERLAY_CHANNELS.iter().enumerate() {
+        let lx = x + w - 380 + 124 * i as i32;
+        fb.fill_rect(lx, y + 20, 26, 2, *colour);
+        fb.draw_text(lx + 32, y + 17, 1, name, INK);
+    }
+    let values = |c: Scope| r.samples.iter().map(move |s| channel_value(s, c));
+    let low = OVERLAY_CHANNELS
+        .iter()
+        .flat_map(|c| values(c.0))
+        .fold(0., f64::min);
+    let high = OVERLAY_CHANNELS
+        .iter()
+        .flat_map(|c| values(c.0))
+        .fold(0., f64::max);
+    let span = (high - low).max(1.);
+    let low = low - 0.04 * span;
+    let span = 1.08 * span;
+    let clip = ClipRect {
+        x0: x + 66,
+        x1: x + w - 26,
+        y0: y + 68,
+        y1: y + h - 62,
+    };
+    let px = |t: f64| clip.x0 + ((clip.x1 - clip.x0 - 1) as f64 * t / 4.).round() as i32;
+    let py =
+        |v: f64| clip.y1 - 1 - ((clip.y1 - clip.y0 - 1) as f64 * (v - low) / span).round() as i32;
+    for k in 0..=4 {
+        let u = px(k as f64);
+        let level = low + span * k as f64 / 4.;
+        fb.fill_rect(u, clip.y0, 1, clip.y1 - clip.y0, rgb(47, 61, 80));
+        fb.fill_rect(clip.x0, py(level), clip.x1 - clip.x0, 1, rgb(47, 61, 80));
+        fb.draw_text(u - 4, clip.y1 + 11, 1, &format!("{k}s"), INK);
+        fb.draw_text(x + 12, py(level) - 3, 1, &format!("{level:.1}"), INK);
+    }
+    fb.fill_rect(clip.x0, py(0.), clip.x1 - clip.x0, 1, accent);
+    for &(scope, _, colour) in &OVERLAY_CHANNELS {
+        let mut points: Vec<_> = r
+            .samples
+            .iter()
+            .map(|s| {
+                (
+                    px(s.t_s) as f32 + 0.5,
+                    py(channel_value(s, scope)) as f32 + 0.5,
+                )
+            })
+            .collect();
+        points.dedup();
+        fb.stroke_polygon_clipped(&points, false, 2.5, colour, clip);
+    }
+    let last = r.samples.last().unwrap();
+    fb.draw_text(
+        x + 18,
+        y + h - 24,
+        1,
+        &format!(
+            "Final speed {:.4} rad/s   /   error {:.4} rad/s   /   drive {:.4} V",
+            last.speed_rad_s, last.error_rad_s, last.voltage_v
         ),
         LINE,
     );

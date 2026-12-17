@@ -1485,3 +1485,9 @@ pub fn export_parametric_gcode(
     out.push_str("G0 Z15.000\nM5\nM30\n");
     Ok(out)
 }
+
+/// Multi-profile parts (`Box`, `LBracket`, `HollowTube`) for the engineering live link.
+pub use crate::profile::{
+    BeamStudy, PROFILE_FEM_ELEMENTS, PartProfile, ProfileMassProperties, SectionProperties,
+    cantilever_beam_fem,
+};
