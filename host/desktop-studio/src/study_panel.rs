@@ -2,7 +2,9 @@
 //! the live Studio document or repurposes the legacy CAD preset.
 use crate::{
     DesktopStudioApp,
-    engineering_project::{EngineeringProject, StudySpec, Support},
+    engineering_project::{
+        EngineeringLinkFile, EngineeringProject, ProfileProject, StudySpec, Support,
+    },
     modes_ui::{UiRect, draw_button, resolve_scratch_file},
     studio_shell::{StudioId, StudioMode},
     viewport::{StudioFramebuffer, VIEWPORT_RECT, rgb},
@@ -55,6 +57,26 @@ pub struct StudyPanel {
     playing: bool,
     dirty: bool,
     pixels: Vec<u8>,
+    link: Option<LinkState>,
+}
+
+/// File-backed multi-profile live link opened with `study_link PATH`.
+struct LinkState {
+    path: PathBuf,
+    project: ProfileProject,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    /// Last rejected file edit; the previous generation keeps running.
+    rejected: Option<String>,
+}
+
+fn link_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn read_link(path: &std::path::Path) -> Result<EngineeringLinkFile, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    EngineeringLinkFile::parse(&text)
 }
 
 fn sample_rail() -> Result<EngineeringProject, String> {
@@ -162,6 +184,10 @@ impl DesktopStudioApp {
     pub fn study_project(&self) -> Option<&EngineeringProject> {
         self.study.project.as_ref()
     }
+    /// The multi-profile CAD -> FEM -> level live link, if one is open.
+    pub fn study_link(&self) -> Option<&ProfileProject> {
+        self.study.link.as_ref().map(|l| &l.project)
+    }
     pub(crate) fn showing_study(&self) -> bool {
         self.active_studio == StudioId::Cad
             && self.workspace.active_mode == StudioMode::Cad
@@ -202,6 +228,9 @@ impl StudyPanel {
             }
             .into());
         }
+        if let Some(reply) = self.link_command(name, arg, &words)? {
+            return Ok(reply);
+        }
         if name == "study_open" || line == "study_new" {
             if self.dirty {
                 return Err("Save this study before replacing it".into());
@@ -214,6 +243,7 @@ impl StudyPanel {
                 (sample_rail()?, "New rail sample".into())
             };
             self.cam = None;
+            self.link = None;
             self.project = Some(project);
             self.dirty = name == "study_new";
             self.playing = false;
@@ -324,6 +354,9 @@ impl StudyPanel {
     pub(crate) fn render(&mut self, advance: bool) -> Result<(), String> {
         if self.cam.is_some() {
             return Ok(());
+        }
+        if self.project.is_none() && self.link.is_some() {
+            return self.render_link(advance);
         }
         if let Some(p) = self.project.as_mut() {
             if advance && self.playing {
@@ -453,6 +486,31 @@ impl StudyPanel {
             "RAIL STUDY   /   PLAYABLE LEVEL   /   CPU",
             text,
         );
+        if self.project.is_none()
+            && let Some(link) = &self.link
+        {
+            self.blit(fb, left, top);
+            let s = link.project.current();
+            fb.draw_text(
+                left,
+                top + H as i32 + 12,
+                1,
+                &format!(
+                    "Live link {}  r{}  {}  load {} kN  safety {:.2}",
+                    link.project.file().part,
+                    link.project.generation(),
+                    s.profile.kind_name(),
+                    s.load_kn,
+                    s.study.payload.safety_factor.unwrap_or(0.)
+                ),
+                text,
+            );
+            if let Some(e) = &link.rejected {
+                let msg: String = format!("Rejected edit: {e}").chars().take(110).collect();
+                fb.draw_text(left, top + H as i32 + 28, 1, &msg, rgb(248, 187, 113));
+            }
+            return;
+        }
         let Some(p) = &self.project else {
             fb.draw_text(
                 left + 42,
@@ -470,17 +528,7 @@ impl StudyPanel {
             );
             return;
         };
-        let stride = fb.width();
-        let dst = fb.pixels_mut();
-        for (row, src) in self.pixels.as_chunks::<{ W * 4 }>().0.iter().enumerate() {
-            let offset = (top as usize + row) * stride + left as usize;
-            for (out, pixel) in dst[offset..offset + W]
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
-            {
-                *out = u32::from_le_bytes(*pixel);
-            }
-        }
+        self.blit(fb, left, top);
         let level = p.level();
         let [x, y, z] = level.entity().pos;
         fb.draw_text(
@@ -494,5 +542,137 @@ impl StudyPanel {
             ),
             text,
         );
+    }
+}
+
+impl StudyPanel {
+    fn blit(&self, fb: &mut StudioFramebuffer, left: i32, top: i32) {
+        let stride = fb.width();
+        let dst = fb.pixels_mut();
+        for (row, src) in self.pixels.as_chunks::<{ W * 4 }>().0.iter().enumerate() {
+            let offset = (top as usize + row) * stride + left as usize;
+            for (out, pixel) in dst[offset..offset + W]
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                *out = u32::from_le_bytes(*pixel);
+            }
+        }
+    }
+
+    /// `study_link PATH`, `study_link_reload`, `study_link_query` and
+    /// `study_link_close`, plus stepping while a link is shown.
+    fn link_command(
+        &mut self,
+        name: &str,
+        arg: &str,
+        words: &[&str],
+    ) -> Result<Option<String>, String> {
+        match name {
+            "study_link" => {
+                if self.dirty {
+                    return Err("Save this study before replacing it".into());
+                }
+                if arg.is_empty() {
+                    return Err("Expected study_link PATH".into());
+                }
+                let path = PathBuf::from(arg);
+                let stamp = link_stamp(&path);
+                let project = ProfileProject::build(read_link(&path)?)?;
+                let reply = format!("Linked {}", project.report()?);
+                self.cam = None;
+                self.project = None;
+                self.link = Some(LinkState {
+                    path,
+                    project,
+                    stamp,
+                    rejected: None,
+                });
+                self.playing = false;
+                self.visible = true;
+                self.pixels.clear();
+                Ok(Some(reply))
+            }
+            "study_link_reload" => {
+                let link = self.link.as_mut().ok_or("Open a study_link first")?;
+                let stamp = link_stamp(&link.path);
+                // A rejected revision keeps the previous CAD, FEM and level.
+                let changed = read_link(&link.path)
+                    .and_then(|f| link.project.reload(f))
+                    .inspect_err(|e| link.rejected = Some(e.clone()))?;
+                link.stamp = stamp;
+                link.rejected = None;
+                self.pixels.clear();
+                Ok(Some(format!(
+                    "{} {}",
+                    if changed { "Reloaded" } else { "Unchanged" },
+                    link.project.report()?
+                )))
+            }
+            "study_link_query" => {
+                let link = self.link.as_ref().ok_or("Open a study_link first")?;
+                Ok(Some(link.project.report()?.to_string()))
+            }
+            "study_link_close" => {
+                self.link = None;
+                self.pixels.clear();
+                Ok(Some("Live link closed".into()))
+            }
+            "study_play" if self.project.is_none() && self.link.is_some() => {
+                self.playing = !self.playing;
+                Ok(Some(
+                    if self.playing {
+                        "Running at one tick per frame"
+                    } else {
+                        "Paused"
+                    }
+                    .into(),
+                ))
+            }
+            "study_step" if self.project.is_none() && self.link.is_some() => {
+                let link = self.link.as_mut().expect("checked");
+                let count: usize = match words {
+                    [_, n] => number(n)?,
+                    _ => return Err("Expected study_step N".into()),
+                };
+                if !(1..=600).contains(&count) {
+                    return Err("Expected 1 to 600 ticks".into());
+                }
+                for _ in 0..count {
+                    link.project.step(&InputState::default())?;
+                }
+                self.pixels.clear();
+                Ok(Some(format!(
+                    "Live link tick {}",
+                    link.project.level().game().world.tick
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // Poll the linked file once per frame and reload edits in place.
+    fn render_link(&mut self, advance: bool) -> Result<(), String> {
+        let link = self.link.as_mut().expect("checked by caller");
+        let stamp = link_stamp(&link.path);
+        if stamp.is_some() && stamp != link.stamp {
+            link.stamp = stamp;
+            // Invalid edits are reported and the last good generation keeps running.
+            match read_link(&link.path).and_then(|f| link.project.reload(f)) {
+                Ok(_) => link.rejected = None,
+                Err(e) => link.rejected = Some(e),
+            }
+            self.pixels.clear();
+        }
+        if advance && self.playing {
+            link.project.step(&InputState::default())?;
+            self.pixels.clear();
+        }
+        if self.pixels.is_empty() {
+            let mut pixels = vec![0; W * H * 4];
+            link.project.render(&mut pixels, W, H)?;
+            self.pixels = pixels;
+        }
+        Ok(())
     }
 }

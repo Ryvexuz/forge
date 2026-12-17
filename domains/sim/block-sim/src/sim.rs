@@ -8,6 +8,27 @@ pub enum SimError {
     InvalidConnection,
     AlgebraicLoop,
     InvalidTimeStep,
+    /// A graph node whose kind is not a `block.*` simulation kind.
+    UnknownNodeKind {
+        node: u64,
+        type_name: String,
+    },
+    /// A block input port with no incoming signal.
+    UnconnectedInput {
+        node: u64,
+        port: String,
+    },
+    /// A missing, mistyped, non-finite or physically invalid block parameter.
+    InvalidParameter {
+        node: u64,
+        name: String,
+    },
+    /// A `block.from` tag with no matching `block.goto`.
+    UnresolvedFeedbackTag(i64),
+    /// Two `block.goto` nodes publish the same tag.
+    DuplicateFeedbackTag(i64),
+    /// Graph text or structure that cannot be compiled into a block diagram.
+    InvalidGraph(String),
 }
 
 impl fmt::Display for SimError {
@@ -17,6 +38,20 @@ impl fmt::Display for SimError {
             Self::InvalidConnection => write!(f, "invalid signal block id"),
             Self::AlgebraicLoop => write!(f, "algebraic loop detected in direct feedthrough path"),
             Self::InvalidTimeStep => write!(f, "dt and duration must be positive finite"),
+            Self::UnknownNodeKind { node, type_name } => {
+                write!(f, "node {node} has unsupported block kind {type_name}")
+            }
+            Self::UnconnectedInput { node, port } => {
+                write!(f, "node {node} input {port} is not connected")
+            }
+            Self::InvalidParameter { node, name } => {
+                write!(f, "node {node} parameter {name} is invalid")
+            }
+            Self::UnresolvedFeedbackTag(tag) => write!(f, "no block.goto publishes tag {tag}"),
+            Self::DuplicateFeedbackTag(tag) => {
+                write!(f, "more than one block.goto publishes tag {tag}")
+            }
+            Self::InvalidGraph(why) => write!(f, "invalid block graph: {why}"),
         }
     }
 }
@@ -26,12 +61,35 @@ impl std::error::Error for SimError {}
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BlockKind {
     Constant(f64),
-    Step { t_step: f64, low: f64, high: f64 },
-    Gain { input: usize, k: f64 },
-    SumDiff { pos: usize, neg: usize },
-    Saturation { input: usize, lo: f64, hi: f64 },
+    Step {
+        t_step: f64,
+        low: f64,
+        high: f64,
+    },
+    Gain {
+        input: usize,
+        k: f64,
+    },
+    SumDiff {
+        pos: usize,
+        neg: usize,
+    },
+    Saturation {
+        input: usize,
+        lo: f64,
+        hi: f64,
+    },
     /// Integrator: output is state `y`, state derivative is `input`. Breaks algebraic loops.
-    Integrator { input: usize, init: f64 },
+    Integrator {
+        input: usize,
+        init: f64,
+    },
+    /// First-order lag `tau * y' = input - y`: output is state `y` (starts at `init`). Breaks algebraic loops.
+    FirstOrderLag {
+        input: usize,
+        tau: f64,
+        init: f64,
+    },
     /// 2nd-order / electromechanical DC motor: state = [omega, current]. Output = omega.
     DcMotor {
         voltage_in: usize,
@@ -50,7 +108,9 @@ pub enum BlockKind {
         kd: f64,
         max_out: f64,
     },
-    Scope { input: usize },
+    Scope {
+        input: usize,
+    },
 }
 
 pub struct BlockDiagram {
@@ -67,7 +127,10 @@ pub struct SimTrace {
 impl BlockDiagram {
     #[must_use]
     pub fn new(max_blocks: usize) -> Self {
-        Self { max_blocks, blocks: Vec::new() }
+        Self {
+            max_blocks,
+            blocks: Vec::new(),
+        }
     }
 
     pub fn add_block(&mut self, b: BlockKind) -> Result<usize, SimError> {
@@ -87,6 +150,7 @@ impl BlockDiagram {
                 BlockKind::Constant(_)
                 | BlockKind::Step { .. }
                 | BlockKind::Integrator { .. }
+                | BlockKind::FirstOrderLag { .. }
                 | BlockKind::DcMotor { .. } => Vec::new(),
                 BlockKind::Gain { input, .. }
                 | BlockKind::Saturation { input, .. }
@@ -102,6 +166,7 @@ impl BlockDiagram {
                 BlockKind::Gain { input, .. }
                 | BlockKind::Saturation { input, .. }
                 | BlockKind::Integrator { input, .. }
+                | BlockKind::FirstOrderLag { input, .. }
                 | BlockKind::Scope { input } => vec![input],
                 BlockKind::SumDiff { pos, neg } => vec![pos, neg],
                 BlockKind::DcMotor { voltage_in, .. } => vec![voltage_in],
@@ -142,6 +207,11 @@ impl BlockDiagram {
         Ok(order)
     }
 
+    /// Validate signal ids and reject direct-feedthrough cycles without simulating.
+    pub fn check_algebraic_loops(&self) -> Result<(), SimError> {
+        self.topo_direct_order().map(|_| ())
+    }
+
     pub fn simulate_rk4(&self, dt: f64, steps: usize) -> Result<SimTrace, SimError> {
         if !dt.is_finite() || dt <= 0.0 || steps == 0 {
             return Err(SimError::InvalidTimeStep);
@@ -152,7 +222,7 @@ impl BlockDiagram {
         // Continuous state vector: 2 slots per block [s0, s1]
         let mut states = vec![[0.0_f64; 2]; n];
         for (i, b) in self.blocks.iter().enumerate() {
-            if let BlockKind::Integrator { init, .. } = *b {
+            if let BlockKind::Integrator { init, .. } | BlockKind::FirstOrderLag { init, .. } = *b {
                 states[i][0] = init;
             }
         }
@@ -164,55 +234,84 @@ impl BlockDiagram {
             }
         }
 
-        let eval_outputs_and_derivs = |t: f64, st: &[[f64; 2]], prev_err: &[f64]| -> (Vec<f64>, Vec<[f64; 2]>) {
-            let mut out = vec![0.0_f64; n];
-            let mut deriv = vec![[0.0_f64; 2]; n];
-            for &i in &order {
-                out[i] = match self.blocks[i] {
-                    BlockKind::Constant(v) => v,
-                    BlockKind::Step { t_step, low, high } => {
-                        if t >= t_step { high } else { low }
-                    }
-                    BlockKind::Gain { input, k } => out[input] * k,
-                    BlockKind::SumDiff { pos, neg } => out[pos] - out[neg],
-                    BlockKind::Saturation { input, lo, hi } => out[input].clamp(lo, hi),
-                    BlockKind::Integrator { .. } => st[i][0],
-                    BlockKind::DcMotor { .. } => st[i][0], // omega
-                    BlockKind::Pid { err_in, kp, ki, kd, max_out } => {
-                        let e = out[err_in];
-                        let d_term = kd * (e - prev_err[i]) / dt;
-                        (kp * e + ki * st[i][0] + d_term).clamp(-max_out, max_out)
-                    }
-                    BlockKind::Scope { input } => out[input],
-                };
-            }
-            for i in 0..n {
-                match self.blocks[i] {
-                    BlockKind::Integrator { input, .. } => {
-                        deriv[i][0] = out[input];
-                    }
-                    BlockKind::DcMotor { voltage_in, r, l, kt, ke, j, b } => {
-                        let v = out[voltage_in];
-                        let omega = st[i][0];
-                        let cur = st[i][1];
-                        deriv[i][0] = (kt * cur - b * omega) / j;
-                        deriv[i][1] = (v - r * cur - ke * omega) / l;
-                    }
-                    BlockKind::Pid { err_in, kp, ki, kd, max_out } => {
-                        let e = out[err_in];
-                        let unsat = kp * e + ki * st[i][0] + kd * (e - prev_err[i]) / dt;
-                        // Anti-windup clamping prevents integral windup when actuator voltage saturates
-                        deriv[i][0] = if unsat.abs() >= max_out && e.signum() == unsat.signum() {
-                            0.0
-                        } else {
-                            e
-                        };
-                    }
-                    _ => {}
+        let eval_outputs_and_derivs =
+            |t: f64, st: &[[f64; 2]], prev_err: &[f64]| -> (Vec<f64>, Vec<[f64; 2]>) {
+                let mut out = vec![0.0_f64; n];
+                let mut deriv = vec![[0.0_f64; 2]; n];
+                for &i in &order {
+                    out[i] = match self.blocks[i] {
+                        BlockKind::Constant(v) => v,
+                        BlockKind::Step { t_step, low, high } => {
+                            if t >= t_step {
+                                high
+                            } else {
+                                low
+                            }
+                        }
+                        BlockKind::Gain { input, k } => out[input] * k,
+                        BlockKind::SumDiff { pos, neg } => out[pos] - out[neg],
+                        BlockKind::Saturation { input, lo, hi } => out[input].clamp(lo, hi),
+                        BlockKind::Integrator { .. } | BlockKind::FirstOrderLag { .. } => st[i][0],
+                        BlockKind::DcMotor { .. } => st[i][0], // omega
+                        BlockKind::Pid {
+                            err_in,
+                            kp,
+                            ki,
+                            kd,
+                            max_out,
+                        } => {
+                            let e = out[err_in];
+                            let d_term = kd * (e - prev_err[i]) / dt;
+                            (kp * e + ki * st[i][0] + d_term).clamp(-max_out, max_out)
+                        }
+                        BlockKind::Scope { input } => out[input],
+                    };
                 }
-            }
-            (out, deriv)
-        };
+                for i in 0..n {
+                    match self.blocks[i] {
+                        BlockKind::Integrator { input, .. } => {
+                            deriv[i][0] = out[input];
+                        }
+                        BlockKind::FirstOrderLag { input, tau, .. } => {
+                            deriv[i][0] = (out[input] - st[i][0]) / tau;
+                        }
+                        BlockKind::DcMotor {
+                            voltage_in,
+                            r,
+                            l,
+                            kt,
+                            ke,
+                            j,
+                            b,
+                        } => {
+                            let v = out[voltage_in];
+                            let omega = st[i][0];
+                            let cur = st[i][1];
+                            deriv[i][0] = (kt * cur - b * omega) / j;
+                            deriv[i][1] = (v - r * cur - ke * omega) / l;
+                        }
+                        BlockKind::Pid {
+                            err_in,
+                            kp,
+                            ki,
+                            kd,
+                            max_out,
+                        } => {
+                            let e = out[err_in];
+                            let unsat = kp * e + ki * st[i][0] + kd * (e - prev_err[i]) / dt;
+                            // Anti-windup clamping prevents integral windup when actuator voltage saturates
+                            deriv[i][0] = if unsat.abs() >= max_out && e.signum() == unsat.signum()
+                            {
+                                0.0
+                            } else {
+                                e
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                (out, deriv)
+            };
 
         let mut times = Vec::with_capacity(steps + 1);
         let mut scope_samples = vec![Vec::with_capacity(steps + 1); scope_ids.len()];
@@ -254,12 +353,17 @@ impl BlockDiagram {
                 if let BlockKind::Pid { err_in, .. } = *b {
                     prev_err[i] = out0[err_in];
                 }
-                states[i][0] += (dt / 6.0) * (k1[i][0] + 2.0 * k2[i][0] + 2.0 * k3[i][0] + k4[i][0]);
-                states[i][1] += (dt / 6.0) * (k1[i][1] + 2.0 * k2[i][1] + 2.0 * k3[i][1] + k4[i][1]);
+                states[i][0] +=
+                    (dt / 6.0) * (k1[i][0] + 2.0 * k2[i][0] + 2.0 * k3[i][0] + k4[i][0]);
+                states[i][1] +=
+                    (dt / 6.0) * (k1[i][1] + 2.0 * k2[i][1] + 2.0 * k3[i][1] + k4[i][1]);
             }
         }
 
-        Ok(SimTrace { times, scope_samples })
+        Ok(SimTrace {
+            times,
+            scope_samples,
+        })
     }
 }
 
@@ -279,17 +383,29 @@ pub struct MotorSupervisor {
 impl MotorSupervisor {
     #[must_use]
     pub const fn new() -> Self {
-        Self { mode: MotorMode::Idle }
+        Self {
+            mode: MotorMode::Idle,
+        }
     }
 
-    pub fn step(&mut self, enable: bool, omega: f64, target: f64, fault_overcurrent: bool) -> MotorMode {
+    pub fn step(
+        &mut self,
+        enable: bool,
+        omega: f64,
+        target: f64,
+        fault_overcurrent: bool,
+    ) -> MotorMode {
         if fault_overcurrent {
             self.mode = MotorMode::Fault;
             return self.mode;
         }
         self.mode = match self.mode {
             MotorMode::Idle => {
-                if enable { MotorMode::RampUp } else { MotorMode::Idle }
+                if enable {
+                    MotorMode::RampUp
+                } else {
+                    MotorMode::Idle
+                }
             }
             MotorMode::RampUp => {
                 if !enable {

@@ -31,6 +31,32 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|arg| arg == "--engineering") {
+        let path = match args.as_slice() {
+            [flag, path, headless] | [headless, flag, path]
+                if flag == "--engineering"
+                    && headless == "--headless"
+                    && !path.starts_with("--") =>
+            {
+                path
+            }
+            _ => {
+                eprintln!(
+                    "Usage: broadsword-studio --engineering <project.bseng|project.bs> --headless\n\
+                     Interactive live link: CAD Study `study_link <path>` then `study_link_reload`."
+                );
+                std::process::exit(1);
+            }
+        };
+        match desktop_studio::engineering_project::run_engineering_headless(path.as_ref()) {
+            Ok(report) => println!("{report}"),
+            Err(err) => {
+                eprintln!("broadsword_studio: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--cut") {
         if args.len() != 2 || args[1].starts_with("--") {
             eprintln!("Usage: broadsword-studio --cut <trusted-local-directory>");
