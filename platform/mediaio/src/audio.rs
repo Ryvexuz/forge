@@ -48,6 +48,13 @@ impl AudioBuffer {
 /// Bytes in one interleaved PCM16 stereo frame.
 const PCM16_STEREO_FRAME: usize = 4;
 
+/// Largest frame count whose packed PCM16 stereo byte count fits `i32`.
+///
+/// `libswresample` sizes packed copies (such as its equal-rate path) in signed `int` bytes, so a
+/// longer chunk overflows there and silently converts to garbage. [`Pcm16StereoResampler`]
+/// rejects any input chunk or native output bound above this before allocating or converting.
+pub const PCM16_STEREO_MAX_CHUNK_FRAMES: usize = i32::MAX as usize / PCM16_STEREO_FRAME;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamState {
     Open,
@@ -125,14 +132,30 @@ impl<'a> Pcm16StereoResampler<'a> {
 
     /// Native upper bound on the frames the next [`push`](Self::push) of `input_frames` frames
     /// can return (`0` bounds [`finish`](Self::finish)). Depends on the buffered history.
+    ///
+    /// Fails when `input_frames` or the bound exceeds [`PCM16_STEREO_MAX_CHUNK_FRAMES`].
     pub fn output_bound(
         &self,
         input_frames: usize,
     ) -> Result<usize, crate::ffmpeg_native::FfmpegError> {
         self.ensure_open()?;
         let n = i32::try_from(input_frames)
-            .map_err(|_| invalid(format!("{input_frames} input frames exceed i32::MAX")))?;
-        self.ctx.output_bound(n)
+            .ok()
+            .filter(|_| input_frames <= PCM16_STEREO_MAX_CHUNK_FRAMES)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{input_frames} input frames exceed the packed byte limit of \
+                     {PCM16_STEREO_MAX_CHUNK_FRAMES} frames; split the chunk"
+                ))
+            })?;
+        let bound = self.ctx.output_bound(n)?;
+        if bound > PCM16_STEREO_MAX_CHUNK_FRAMES {
+            return Err(invalid(format!(
+                "up to {bound} output frames exceed the packed byte limit of \
+                 {PCM16_STEREO_MAX_CHUNK_FRAMES} frames; split the chunk"
+            )));
+        }
+        Ok(bound)
     }
 
     /// Converts one chunk and returns every output frame available so far.

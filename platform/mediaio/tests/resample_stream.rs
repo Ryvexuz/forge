@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mediaio::audio::{AudioBuffer, AudioSampleFormat, Pcm16StereoResampler};
+use mediaio::audio::{
+    AudioBuffer, AudioSampleFormat, PCM16_STEREO_MAX_CHUNK_FRAMES, Pcm16StereoResampler,
+};
 use mediaio::codec::{
     AudioCodec, AudioStreamConfig, CodecBackendId, CodecDirection, CodecId, CodecRegistry,
 };
@@ -110,8 +112,10 @@ fn source(rate: u32) -> AudioBuffer {
 
 fn slice(src: &AudioBuffer, start: usize, frames: usize) -> AudioBuffer {
     AudioBuffer {
+        sample_rate: src.sample_rate,
+        channels: src.channels,
+        format: src.format,
         data: src.data[start * 4..(start + frames) * 4].to_vec(),
-        ..src.clone()
     }
 }
 
@@ -465,6 +469,66 @@ fn traced_rejects_bad_configuration_and_chunks() {
         "empty push after finish"
     );
     assert!(rs.output_bound(0).is_err(), "bound after finish");
+}
+
+fn byte_limit_error(err: &FfmpegError) -> bool {
+    matches!(err, FfmpegError::InvalidInput(m) if m.contains("packed byte limit"))
+}
+
+/// AR-G606: `libswresample` sizes packed copies in signed `int` bytes, so at 48 -> 48 kHz a
+/// 2 GiB chunk (536,870,912 frames) used to "succeed" with zeroed samples. Chunks and bounds
+/// above `i32::MAX` bytes are now refused before any allocation or conversion. The large
+/// buffers are zero-initialized (`calloc`) and never touched, so the test stays fast.
+#[test]
+fn rejects_chunks_past_the_signed_packed_byte_limit() {
+    assert_eq!(PCM16_STEREO_MAX_CHUNK_FRAMES, 536_870_911);
+    assert!(PCM16_STEREO_MAX_CHUNK_FRAMES * 4 <= i32::MAX as usize);
+    assert!((PCM16_STEREO_MAX_CHUNK_FRAMES + 1) * 4 > i32::MAX as usize);
+
+    let mut rs = Pcm16StereoResampler::new(native(), 48_000, 48_000).expect("open");
+    let limit = PCM16_STEREO_MAX_CHUNK_FRAMES;
+    let bound = rs.output_bound(limit).expect("bound at the limit");
+    assert!(bound <= limit, "equal-rate bound {bound} past the limit");
+    for frames in [limit + 1, 1 << 29, i32::MAX as usize] {
+        let err = rs.output_bound(frames).expect_err("bound past the limit");
+        assert!(byte_limit_error(&err), "{frames}: {err}");
+    }
+
+    // The reviewer's 2 GiB chunk is refused, with any budget, before conversion.
+    let mut over = empty(48_000);
+    over.data = vec![0; (limit + 1) * 4];
+    let err = rs.push(&over, usize::MAX).expect_err("2 GiB chunk");
+    assert!(byte_limit_error(&err), "{err}");
+    // One frame less passes the byte limit and reaches the budget check instead.
+    over.data.truncate(limit * 4);
+    let err = rs.push(&over, 0).expect_err("zero budget");
+    assert!(
+        matches!(&err, FfmpegError::InvalidInput(m) if m.contains("budget")),
+        "{err}"
+    );
+    drop(over);
+
+    // Upsampling: an input under the limit whose output bound is past it is refused too.
+    let mut up = Pcm16StereoResampler::new(native(), 48_000, 96_000).expect("open up");
+    let err = up
+        .output_bound(limit / 2 + 1_024)
+        .expect_err("doubled bound");
+    assert!(byte_limit_error(&err), "{err}");
+    let ok = up
+        .output_bound(limit / 4)
+        .expect("bound well under the limit");
+    assert!(ok <= limit);
+
+    // Refusals leave both streams usable and exact.
+    let src = source(48_000);
+    let reference = whole(&slice(&src, 0, 4_800), 48_000);
+    let mut out = rs.push(&slice(&src, 0, 4_800), 1 << 20).expect("push").data;
+    out.extend(rs.finish(1 << 20).expect("finish").data);
+    assert_eq!(out, reference);
+    let reference = whole(&slice(&src, 0, 4_800), 96_000);
+    let mut out = up.push(&slice(&src, 0, 4_800), 1 << 20).expect("push").data;
+    out.extend(up.finish(1 << 20).expect("finish").data);
+    assert_eq!(out, reference);
 }
 
 /// Number of `traced_` tests the strace run must execute.

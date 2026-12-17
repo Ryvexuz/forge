@@ -335,22 +335,24 @@ impl Pcm16StereoContext<'_> {
     }
 
     /// Converts whole packed frames, or drains delayed samples when `input` is `None`, into
-    /// `out`, which must hold a whole number of frames that fits `c_int`. Returns frames written.
+    /// `out`. Both buffers must hold whole frames whose packed byte counts fit `c_int`, because
+    /// `libswresample` computes packed copy sizes in signed `int` bytes. Returns frames written.
     pub(crate) fn convert(
         &mut self,
         input: Option<&[u8]>,
         out: &mut [u8],
     ) -> Result<usize, FfmpegError> {
-        let out_frames = c_int::try_from(out.len() / PCM16_STEREO_FRAME)
-            .map_err(|_| FfmpegError::InvalidInput("output frame count exceeds i32".into()))?;
+        let frames = |bytes: usize, what: &str| {
+            c_int::try_from(bytes)
+                .map(|b| b / PCM16_STEREO_FRAME as c_int)
+                .map_err(|_| {
+                    FfmpegError::InvalidInput(format!("{what} of {bytes} bytes exceeds i32"))
+                })
+        };
+        let out_frames = frames(out.len(), "output")?;
         let dst = out.as_mut_ptr();
         let (src, in_frames) = match input {
-            Some(data) => (
-                data.as_ptr(),
-                c_int::try_from(data.len() / PCM16_STEREO_FRAME).map_err(|_| {
-                    FfmpegError::InvalidInput("input frame count exceeds i32".into())
-                })?,
-            ),
+            Some(data) => (data.as_ptr(), frames(data.len(), "input")?),
             None => (null(), 0),
         };
         let src_planes = if input.is_some() {
