@@ -595,6 +595,7 @@ impl MediaStreamWriter {
                 "MediaStreamWriter needs a video or an audio stream".into(),
             ));
         }
+        reject_link(path)?;
         let mut muxer = Muxer::create(path, format_name)?;
         let video = match video {
             Some(cfg) => {
@@ -760,6 +761,33 @@ impl MediaStreamWriter {
         muxer.finish()?;
         Ok(())
     }
+}
+
+/// Refuses an output `path` that is a symbolic link (existing or dangling) or, on Windows, a
+/// reparse point, so FFmpeg's `avio_open` never writes through a link to another file.
+/// Mirrors `color::boundary::check_no_links`.
+fn reject_link(path: &Path) -> Result<(), CodecError> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    let refused = || {
+        CodecError::Container(format!(
+            "refusing to write through a link: {}",
+            path.display()
+        ))
+    };
+    if meta.file_type().is_symlink() {
+        return Err(refused());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(refused());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

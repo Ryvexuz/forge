@@ -357,8 +357,10 @@ fn write_c_string(s: &str, out_buf: *mut u8, out_cap: usize, out_len: *mut usize
     if out_cap < needed {
         return MEDIAIO_ERR_BUFFER_TOO_SMALL;
     }
-    // SAFETY: `out_buf` has `out_cap >= s.len() + 1` writable bytes per the C ABI contract.
-    let dst = unsafe { slice::from_raw_parts_mut(out_buf, out_cap) };
+    // SAFETY: `out_buf` has `out_cap >= needed` writable bytes per the C ABI contract. Only the
+    // `needed` bytes actually written are borrowed, so an oversized `out_cap` (e.g. `SIZE_MAX`,
+    // beyond `isize::MAX`) never forms an invalid slice.
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, needed) };
     dst[..s.len()].copy_from_slice(s.as_bytes());
     dst[s.len()] = 0;
     MEDIAIO_OK
@@ -373,6 +375,7 @@ fn write_c_string(s: &str, out_buf: *mut u8, out_cap: usize, out_len: *mut usize
 ///
 /// # Safety
 /// `out_buf` must point to `out_cap` writable bytes and `out_len` to a writable `size_t`.
+/// Only the first `*out_len + 1` bytes of `out_buf` are ever touched.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mediaio_codec_backend_info(
     codec_id: u32,
@@ -405,6 +408,7 @@ pub unsafe extern "C" fn mediaio_codec_backend_info(
 ///
 /// # Safety
 /// `out_buf` must point to `out_cap` writable bytes and `out_len` to a writable `size_t`.
+/// Only the first `*out_len + 1` bytes of `out_buf` are ever touched.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mediaio_ffmpeg_version(
     out_buf: *mut u8,

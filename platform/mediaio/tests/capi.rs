@@ -460,4 +460,42 @@ mod codec_abi {
         assert_eq!(got, len);
         assert_eq!(tiny, [0x55; 4]);
     }
+
+    /// `out_cap` larger than `isize::MAX` (a C caller passing `SIZE_MAX` for "big enough") must
+    /// not form an oversized slice: only `len + 1` bytes are touched and the call succeeds.
+    #[test]
+    fn oversized_out_cap_writes_only_the_needed_bytes() {
+        let (rc, full, full_len) = backend_info(MEDIAIO_CODEC_FFV1, MEDIAIO_CODEC_DECODE);
+        assert_eq!(rc, MEDIAIO_OK);
+        let mut buf = vec![0xCC_u8; full_len + 8];
+        let mut got = 0_usize;
+        // SAFETY: `buf` has `full_len + 8` writable bytes; the documented contract guarantees only
+        // the first `*out_len + 1 = full_len + 1` are written regardless of `out_cap`.
+        let rc = unsafe {
+            mediaio_codec_backend_info(
+                MEDIAIO_CODEC_FFV1,
+                MEDIAIO_CODEC_DECODE,
+                buf.as_mut_ptr(),
+                usize::MAX,
+                &mut got,
+            )
+        };
+        assert_eq!(rc, MEDIAIO_OK);
+        assert_eq!(got, full_len);
+        assert_eq!(&buf[..got], &full[..full_len]);
+        assert_eq!(buf[got], 0);
+        assert!(buf[got + 1..].iter().all(|&b| b == 0xCC), "wrote past NUL");
+
+        let mut vbuf = vec![0xCC_u8; 512];
+        let mut vlen = 0_usize;
+        // SAFETY: as above; the FFmpeg version string is well under 511 bytes.
+        let rc = unsafe { mediaio_ffmpeg_version(vbuf.as_mut_ptr(), usize::MAX, &mut vlen) };
+        assert_eq!(rc, MEDIAIO_OK);
+        assert!(vlen < 511);
+        assert_eq!(vbuf[vlen], 0);
+        assert!(
+            vbuf[vlen + 1..].iter().all(|&b| b == 0xCC),
+            "wrote past NUL"
+        );
+    }
 }

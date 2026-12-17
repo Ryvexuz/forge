@@ -275,13 +275,17 @@ pub fn encode_ffv1_mkv(
     }
     let (stored_width, stored_height) = planar_rgb_dimensions(width, height)
         .ok_or_else(|| format!("frame size {width}x{height} is too large"))?;
-    let need = width as usize * height as usize * 3;
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| format!("frame size {width}x{height} is too large"))?;
     if let Some(i) = frames.iter().position(|f| f.len() != need) {
         return Err(format!("frame {i} must be {need} bytes"));
     }
     let cfg = VideoStreamConfig::encode(VideoCodec::Ffv1, stored_width, stored_height, fps);
-    let path = unique_temp_file("mkv");
-    let result = (|| {
+    let dir = PrivateTempDir::new()?;
+    let path = dir.path().join("replay.mkv");
+    (|| {
         let mut writer = MediaStreamWriter::create(&path, Some("matroska"), Some(&cfg), None)
             .map_err(|e| format!("opening the FFV1 writer: {e}"))?;
         let mut picture = planar_rgb_picture(stored_width, stored_height);
@@ -296,15 +300,13 @@ pub fn encode_ffv1_mkv(
             .finish()
             .map_err(|e| format!("finishing the FFV1 replay: {e}"))?;
         std::fs::read(&path).map_err(|e| format!("reading the mkv: {e}"))
-    })();
-    let _ = std::fs::remove_file(&path);
-    result
+    })()
 }
 
 /// Probe an encoded replay video in-process via `mediaio::container` (no `ffprobe` on `PATH`).
 pub fn probe_video_container(bytes: &[u8]) -> Result<VideoContainerProbe, String> {
-    with_temp_media(bytes, |path| {
-        let limits = DecodeLimits::standard_4k();
+    let limits = DecodeLimits::standard_4k();
+    with_temp_media(bytes, &limits, |path| {
         let mut demuxer =
             Demuxer::open(path, &limits).map_err(|e| format!("opening the container: {e}"))?;
         let info = demuxer.info().clone();
@@ -337,22 +339,51 @@ pub fn probe_video_container(bytes: &[u8]) -> Result<VideoContainerProbe, String
 /// FFV1 pictures with the stacked-plane size [`encode_ffv1_mkv`] writes for `width x height`
 /// decode losslessly from their RGB planes. Pictures of exactly `width x height` (e.g. [`encode_mp4`]
 /// output) are converted from BT.709 limited-range YUV 4:2:0.
+///
+/// Uses [`DecodeLimits::standard_4k`]; see [`decode_video_auto_with_limits`].
 pub fn decode_video_auto(bytes: &[u8], width: u32, height: u32) -> Result<Vec<Vec<u8>>, String> {
+    decode_video_auto_with_limits(bytes, width, height, &DecodeLimits::standard_4k())
+}
+
+/// [`decode_video_auto`] under explicit `limits`. Besides the per-file and per-frame limits the
+/// container and decoders enforce, the total RGB24 output returned is capped at
+/// `limits.max_bytes`, so a small container of many cheap (e.g. skip) frames cannot exhaust memory.
+pub fn decode_video_auto_with_limits(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    limits: &DecodeLimits,
+) -> Result<Vec<Vec<u8>>, String> {
     if width == 0 || height == 0 {
         return Err(format!("invalid target dimensions {width}x{height}"));
     }
-    with_temp_media(bytes, |path| {
-        let mut reader = VideoStreamReader::open(path, &DecodeLimits::standard_4k())
+    let frame_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| format!("frame size {width}x{height} is too large"))?;
+    with_temp_media(bytes, limits, |path| {
+        let mut reader = VideoStreamReader::open(path, limits)
             .map_err(|e| format!("opening the replay video: {e}"))?;
         let planar = planar_rgb_dimensions(width, height);
         let planar_rgb = reader.track().codec == CodecId::Video(VideoCodec::Ffv1)
             && planar == Some((reader.config().width, reader.config().height));
         let mut frame = planar_rgb_picture(0, 0);
         let mut out = Vec::new();
+        let mut total = 0_usize;
         while reader
             .read_frame_into(&mut frame)
             .map_err(|e| format!("decoding frame {}: {e}", out.len()))?
         {
+            total = total
+                .checked_add(frame_bytes)
+                .filter(|&t| t <= limits.max_bytes)
+                .ok_or_else(|| {
+                    format!(
+                        "decoded output exceeds DecodeLimits max_bytes {} at frame {}",
+                        limits.max_bytes,
+                        out.len()
+                    )
+                })?;
             if planar_rgb {
                 if planar != Some((frame.width, frame.height)) {
                     return Err(format!(
@@ -420,33 +451,78 @@ fn unpack_rgb_planes(picture: &VideoFrame, width: u32, height: u32) -> Vec<u8> {
     rgb
 }
 
-/// Writes `bytes` to a unique temp file, runs `f` on its path, and removes the file.
+/// Writes `bytes` (at most `limits.max_bytes`) to a new file in a [`PrivateTempDir`], runs `f`
+/// on its path, and removes the directory.
 fn with_temp_media<T>(
     bytes: &[u8],
+    limits: &DecodeLimits,
     f: impl FnOnce(&std::path::Path) -> Result<T, String>,
 ) -> Result<T, String> {
     if bytes.is_empty() {
         return Err("the video byte stream is empty".into());
     }
-    let path = unique_temp_file("media");
-    let result = std::fs::write(&path, bytes)
-        .map_err(|e| format!("writing the video: {e}"))
-        .and_then(|()| f(&path));
-    let _ = std::fs::remove_file(&path);
-    result
+    if bytes.len() > limits.max_bytes {
+        return Err(format!(
+            "video byte stream of {} bytes exceeds DecodeLimits max_bytes {}",
+            bytes.len(),
+            limits.max_bytes
+        ));
+    }
+    let dir = PrivateTempDir::new()?;
+    let path = dir.path().join("input.media");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("creating the temp video: {e}"))?;
+    std::io::Write::write_all(&mut file, bytes).map_err(|e| format!("writing the video: {e}"))?;
+    drop(file);
+    f(&path)
 }
 
-fn unique_temp_file(ext: &str) -> std::path::PathBuf {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "crash-sim-{}-{seq}-{nanos}.{ext}",
-        std::process::id()
-    ))
+/// A freshly created, owner-only (`0700` on Unix) directory under the system temp dir, removed
+/// on drop. Creation fails rather than reusing anything already at the name (including a
+/// symlink), so files inside cannot be redirected by other local users.
+struct PrivateTempDir(std::path::PathBuf);
+
+impl PrivateTempDir {
+    fn new() -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        #[cfg(unix)]
+        let builder = {
+            let mut b = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b
+        };
+        // Windows: the per-user %TEMP% already carries an owner-only ACL.
+        #[cfg(not(unix))]
+        let builder = std::fs::DirBuilder::new();
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = base.join(format!("crash-sim-{}-{seq}-{nanos}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("creating a private temp dir: {e}")),
+            }
+        }
+        Err("could not create a unique private temp dir".into())
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn rgb_to_yuv420_frame(rgb: &[u8], width: u32, height: u32, pts: i64) -> VideoFrame {
@@ -586,4 +662,57 @@ fn num(tok: Option<&str>, line: usize) -> Result<f64, String> {
         return Err(format!("line {line}: `{tok}` is not finite"));
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod temp_media_tests {
+    use super::{DecodeLimits, PrivateTempDir, with_temp_media};
+
+    #[test]
+    fn private_temp_dir_is_owner_only_fresh_and_removed() {
+        let dir = PrivateTempDir::new().expect("private dir");
+        let path = dir.path().to_path_buf();
+        let meta = std::fs::symlink_metadata(&path).expect("stat");
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+        let other = PrivateTempDir::new().expect("second dir");
+        assert_ne!(other.path(), path);
+        drop(dir);
+        assert!(!path.exists(), "dir not removed on drop");
+    }
+
+    #[test]
+    fn with_temp_media_writes_a_new_private_file_and_cleans_up() {
+        let limits = DecodeLimits::standard_4k();
+        let mut seen = None;
+        let got = with_temp_media(b"payload", &limits, |p| {
+            seen = Some(p.to_path_buf());
+            assert!(
+                !std::fs::symlink_metadata(p)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            std::fs::read(p).map_err(|e| e.to_string())
+        })
+        .expect("temp media");
+        assert_eq!(got, b"payload");
+        let p = seen.unwrap();
+        assert!(
+            !p.exists() && !p.parent().unwrap().exists(),
+            "temp media left behind"
+        );
+
+        let mut tiny = limits;
+        tiny.max_bytes = 3;
+        let err = with_temp_media(b"payload", &tiny, |_| -> Result<(), String> {
+            panic!("must not run for oversized input")
+        })
+        .expect_err("oversized");
+        assert!(err.contains("max_bytes"), "{err}");
+    }
 }

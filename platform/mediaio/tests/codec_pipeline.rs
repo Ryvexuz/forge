@@ -598,3 +598,78 @@ fn media_stream_writer_rejects_missing_streams() {
             .is_err()
     );
 }
+
+/// A symlink at the output path (live or dangling) is refused before FFmpeg opens it, and the
+/// link target is neither modified nor created.
+#[cfg(unix)]
+#[test]
+fn media_stream_writer_refuses_symlinked_output() {
+    let tmp = TempDir::new("symlink");
+    let cfg = VideoStreamConfig::encode(VideoCodec::Ffv1, W, H, 30);
+
+    let target = tmp.path.join("victim.bin");
+    std::fs::write(&target, b"do not overwrite").expect("write victim");
+    let link = tmp.path.join("out.mkv");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    let err = MediaStreamWriter::create(&link, Some("matroska"), Some(&cfg), None)
+        .err()
+        .expect("symlinked output must be refused");
+    assert!(
+        matches!(&err, CodecError::Container(m) if m.contains("link")),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&target).expect("read victim"),
+        b"do not overwrite"
+    );
+
+    let missing = tmp.path.join("created-through-link.bin");
+    let dangling = tmp.path.join("dangling.mkv");
+    std::os::unix::fs::symlink(&missing, &dangling).expect("dangling symlink");
+    assert!(matches!(
+        MediaStreamWriter::create(&dangling, Some("matroska"), Some(&cfg), None),
+        Err(CodecError::Container(_))
+    ));
+    assert!(!missing.exists(), "dangling link target was created");
+
+    // A regular output path in the same directory still works.
+    write_ffv1_mkv(&tmp.path.join("plain.mkv"), 2);
+}
+
+/// Corrupt and truncated containers fail cleanly in both stream readers.
+#[test]
+fn stream_readers_reject_corrupt_and_truncated_containers() {
+    let tmp = TempDir::new("corrupt");
+    let limits = DecodeLimits::standard_4k();
+
+    let garbage = tmp.path.join("garbage.mkv");
+    let noise: Vec<u8> = (0..4096_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    std::fs::write(&garbage, &noise).expect("write garbage");
+    assert!(VideoStreamReader::open(&garbage, &limits).is_err());
+    assert!(AudioStreamReader::open(&garbage, &limits).is_err());
+
+    let empty = tmp.path.join("empty.mkv");
+    std::fs::write(&empty, b"").expect("write empty");
+    assert!(VideoStreamReader::open(&empty, &limits).is_err());
+    assert!(AudioStreamReader::open(&empty, &limits).is_err());
+
+    // A valid FFV1 file cut to its header: opening may succeed, but decoding must not yield the
+    // full stream or panic.
+    let full = tmp.path.join("full.mkv");
+    write_ffv1_mkv(&full, 8);
+    let bytes = std::fs::read(&full).expect("read full");
+    let cut = tmp.path.join("cut.mkv");
+    std::fs::write(&cut, &bytes[..bytes.len() / 3]).expect("write truncated");
+    match VideoStreamReader::open(&cut, &limits) {
+        Err(_) => {}
+        Ok(mut reader) => {
+            let mut decoded = 0;
+            while let Ok(Some(_)) = reader.next_frame() {
+                decoded += 1;
+            }
+            assert!(decoded < 8, "truncated file decoded all {decoded} frames");
+        }
+    }
+}

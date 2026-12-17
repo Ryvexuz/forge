@@ -3,8 +3,10 @@
 
 use crash_sim_core::vec3::Vec3;
 use crash_sim_io::replay::{
-    Camera, VideoContainerProbe, decode_video_auto, encode_ffv1_mkv, probe_video_container,
+    Camera, VideoContainerProbe, decode_video_auto, decode_video_auto_with_limits, encode_ffv1_mkv,
+    probe_video_container,
 };
+use mediaio::limits::DecodeLimits;
 
 /// Deterministic xorshift RGB24 frames that use the full 0..=255 range in every channel.
 fn noisy_frames(width: u32, height: u32, count: usize, seed: u32) -> Vec<Vec<u8>> {
@@ -146,4 +148,39 @@ fn ffv1_replay_needs_no_ffprobe_on_path() {
         stdout.contains("1 passed"),
         "child did not run the round trip:\n{stdout}"
     );
+}
+
+/// Cumulative decoded RGB24 output is capped at `DecodeLimits::max_bytes`.
+#[test]
+fn decode_video_auto_caps_cumulative_output_bytes() {
+    // Flat frames compress far below their decoded size, like a hostile many-cheap-frames file.
+    let (w, h) = (64_u32, 48_u32);
+    let frame_bytes = (w * h * 3) as usize;
+    let frames: Vec<Vec<u8>> = (0..6_u8).map(|i| vec![i * 40; frame_bytes]).collect();
+    let mkv = encode_ffv1_mkv(&frames, w, h, 24).expect("encode");
+
+    let mut limits = DecodeLimits::standard_4k();
+    limits.max_bytes = frame_bytes * 6;
+    assert!(
+        limits.max_bytes >= mkv.len(),
+        "fixture must fit the input cap"
+    );
+    let all = decode_video_auto_with_limits(&mkv, w, h, &limits).expect("exactly at the cap");
+    assert!(all == frames);
+
+    limits.max_bytes = frame_bytes * 6 - 1;
+    assert!(limits.max_bytes >= mkv.len());
+    let err = decode_video_auto_with_limits(&mkv, w, h, &limits).expect_err("over the cap");
+    assert!(err.contains("max_bytes"), "{err}");
+}
+
+/// Input larger than `DecodeLimits::max_bytes` is refused before anything is written to disk.
+#[test]
+fn decode_video_auto_rejects_oversized_input_before_temp_write() {
+    let (w, h) = (32_u32, 16_u32);
+    let mkv = encode_ffv1_mkv(&noisy_frames(w, h, 2, 5), w, h, 24).expect("encode");
+    let mut limits = DecodeLimits::standard_4k();
+    limits.max_bytes = mkv.len() - 1;
+    let err = decode_video_auto_with_limits(&mkv, w, h, &limits).expect_err("oversized input");
+    assert!(err.contains("video byte stream"), "{err}");
 }

@@ -206,9 +206,11 @@ fn decode_input(args: &[String]) -> ExitCode {
                     .map_err(|_| "bad buffer-frames".to_string())
             }),
             "--p99-max-ms" => value("--p99-max-ms").and_then(|v| {
-                v.parse()
+                v.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
                     .map(|n| p99_max_ms = n)
-                    .map_err(|_| "bad p99-max-ms".to_string())
+                    .ok_or_else(|| "bad p99-max-ms (finite, >= 0)".to_string())
             }),
             "--backend" => value("--backend")
                 .and_then(|v| parse_backend(&v))
@@ -329,7 +331,13 @@ fn decode_input(args: &[String]) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("codec-info") => return codec_info(),
+        Some("codec-info") => {
+            if let Some(extra) = args.get(1) {
+                eprintln!("codec-info: unexpected argument: {extra}");
+                return ExitCode::from(2);
+            }
+            return codec_info();
+        }
         Some("decode-input") => return decode_input(&args[1..]),
         _ => {}
     }
