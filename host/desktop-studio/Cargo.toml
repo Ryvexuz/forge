@@ -54,6 +54,9 @@ numerics = { path = "../../core/numerics", features = ["nedo"] }
 scene = { path = "../../core/scene" }
 procedural-geometry = { path = "../../domains/model/procedural-geometry" }
 sculpt-model = { package = "sculpt", path = "../../domains/model/sculpting" }
+animation-core = { path = "../../domains/model/animation-core" }
+rigging-tools = { path = "../../domains/model/rigging-tools" }
+character-assets = { path = "../../domains/model/character-assets" }
 mediaio = { path = "../../platform/mediaio" }
 compositor = { path = "../../domains/media/compositor" }
 raster = { path = "../../domains/image/raster" }
@@ -85,6 +88,7 @@ daw = { path = "../../domains/audio/daw" }
 rigid-body = { path = "../../domains/physics/rigid-body" }
 soft-body = { path = "../../domains/physics/soft-body" }
 path-tracer = { path = "../../domains/render/path-tracer" }
+studio-render = { path = "../../domains/render/studio-render" }
 motion-graphics = { path = "../../domains/media/motion-graphics" }
 nle = { path = "../../domains/media/nle" }
 
