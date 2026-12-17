@@ -24,8 +24,9 @@ const SDL3_SDK_SUBDIRS: &[&str] = &["sdl3-3.4.22-linux-x86_64", "sdl3-3.4.22"];
 /// Minimum required SDL3 runtime version: 3.2.0 (`major * 1_000_000 + minor * 1_000 + micro`).
 pub const MIN_SDL_VERSION: i32 = 3_002_000;
 
-/// Subsystem initialization flag (`SDL_INIT_VIDEO`).
+/// Subsystem initialization flags (`SDL_InitFlags`).
 pub const SDL_INIT_VIDEO: u32 = 0x0000_0020;
+pub const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
 
 /// Window creation and state flags (`SDL_WindowFlags`).
 pub const SDL_WINDOW_HIDDEN: u64 = 0x0000_0000_0000_0008;
@@ -43,6 +44,7 @@ pub const SDL_EVENT_WINDOW_RESIZED: u32 = 0x0206;
 pub const SDL_EVENT_WINDOW_FOCUS_GAINED: u32 = 0x020E;
 pub const SDL_EVENT_WINDOW_FOCUS_LOST: u32 = 0x020F;
 pub const SDL_EVENT_WINDOW_CLOSE_REQUESTED: u32 = 0x0210;
+pub const SDL_EVENT_WINDOW_DESTROYED: u32 = 0x0219;
 pub const SDL_EVENT_KEY_DOWN: u32 = 0x0300;
 pub const SDL_EVENT_KEY_UP: u32 = 0x0301;
 pub const SDL_EVENT_TEXT_EDITING: u32 = 0x0302;
@@ -51,6 +53,11 @@ pub const SDL_EVENT_MOUSE_MOTION: u32 = 0x0400;
 pub const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x0401;
 pub const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x0402;
 pub const SDL_EVENT_MOUSE_WHEEL: u32 = 0x0403;
+pub const SDL_EVENT_GAMEPAD_AXIS_MOTION: u32 = 0x0650;
+pub const SDL_EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x0651;
+pub const SDL_EVENT_GAMEPAD_BUTTON_UP: u32 = 0x0652;
+pub const SDL_EVENT_GAMEPAD_ADDED: u32 = 0x0653;
+pub const SDL_EVENT_GAMEPAD_REMOVED: u32 = 0x0654;
 pub const SDL_EVENT_PEN_PROXIMITY_IN: u32 = 0x1300;
 pub const SDL_EVENT_PEN_PROXIMITY_OUT: u32 = 0x1301;
 pub const SDL_EVENT_PEN_DOWN: u32 = 0x1302;
@@ -59,6 +66,8 @@ pub const SDL_EVENT_PEN_BUTTON_DOWN: u32 = 0x1304;
 pub const SDL_EVENT_PEN_BUTTON_UP: u32 = 0x1305;
 pub const SDL_EVENT_PEN_MOTION: u32 = 0x1306;
 pub const SDL_EVENT_PEN_AXIS: u32 = 0x1307;
+pub const SDL_EVENT_USER: u32 = 0x8000;
+pub const SDL_EVENT_LAST: u32 = 0xFFFF;
 
 /// SDL3 keyboard modifier flags (`SDL_Keymod`).
 pub const SDL_KMOD_LSHIFT: u16 = 0x0001;
@@ -87,6 +96,32 @@ pub const SDL_PEN_INPUT_DOWN: u32 = 1 << 0;
 pub const SDL_PEN_AXIS_PRESSURE: u32 = 0;
 pub const SDL_PEN_AXIS_XTILT: u32 = 1;
 pub const SDL_PEN_AXIS_YTILT: u32 = 2;
+pub const SDL_PEN_AXIS_ROTATION: u32 = 4;
+
+/// SDL3 gamepad axes (`SDL_GamepadAxis`).
+pub const SDL_GAMEPAD_AXIS_LEFTX: u8 = 0;
+pub const SDL_GAMEPAD_AXIS_LEFTY: u8 = 1;
+pub const SDL_GAMEPAD_AXIS_RIGHTX: u8 = 2;
+pub const SDL_GAMEPAD_AXIS_RIGHTY: u8 = 3;
+pub const SDL_GAMEPAD_AXIS_LEFT_TRIGGER: u8 = 4;
+pub const SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: u8 = 5;
+
+/// SDL3 gamepad buttons (`SDL_GamepadButton`).
+pub const SDL_GAMEPAD_BUTTON_SOUTH: u8 = 0;
+pub const SDL_GAMEPAD_BUTTON_EAST: u8 = 1;
+pub const SDL_GAMEPAD_BUTTON_WEST: u8 = 2;
+pub const SDL_GAMEPAD_BUTTON_NORTH: u8 = 3;
+pub const SDL_GAMEPAD_BUTTON_BACK: u8 = 4;
+pub const SDL_GAMEPAD_BUTTON_GUIDE: u8 = 5;
+pub const SDL_GAMEPAD_BUTTON_START: u8 = 6;
+pub const SDL_GAMEPAD_BUTTON_LEFT_STICK: u8 = 7;
+pub const SDL_GAMEPAD_BUTTON_RIGHT_STICK: u8 = 8;
+pub const SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: u8 = 9;
+pub const SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: u8 = 10;
+pub const SDL_GAMEPAD_BUTTON_DPAD_UP: u8 = 11;
+pub const SDL_GAMEPAD_BUTTON_DPAD_DOWN: u8 = 12;
+pub const SDL_GAMEPAD_BUTTON_DPAD_LEFT: u8 = 13;
+pub const SDL_GAMEPAD_BUTTON_DPAD_RIGHT: u8 = 14;
 
 /// SDL3 pixel formats (`SDL_PixelFormat`).
 pub const SDL_PIXELFORMAT_UNKNOWN: u32 = 0;
@@ -116,6 +151,12 @@ pub const SDL_HINT_VIDEO_DRIVER: &CStr = c"SDL_VIDEO_DRIVER";
 /// Opaque SDL3 window handle.
 #[repr(C)]
 pub struct SdlWindow {
+    _private: [u8; 0],
+}
+
+/// Opaque SDL3 gamepad handle.
+#[repr(C)]
+pub struct SdlGamepad {
     _private: [u8; 0],
 }
 
@@ -283,6 +324,55 @@ pub struct SdlPenAxisEvent {
     pub device_type: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdlGamepadAxisEvent {
+    pub r#type: u32,
+    pub reserved: u32,
+    pub timestamp: u64,
+    pub which: u32,
+    pub axis: u8,
+    pub padding1: u8,
+    pub padding2: u8,
+    pub padding3: u8,
+    pub value: i16,
+    pub padding4: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdlGamepadButtonEvent {
+    pub r#type: u32,
+    pub reserved: u32,
+    pub timestamp: u64,
+    pub which: u32,
+    pub button: u8,
+    pub down: bool,
+    pub padding1: u8,
+    pub padding2: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdlGamepadDeviceEvent {
+    pub r#type: u32,
+    pub reserved: u32,
+    pub timestamp: u64,
+    pub which: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SdlUserEvent {
+    pub r#type: u32,
+    pub reserved: u32,
+    pub timestamp: u64,
+    pub window_id: u32,
+    pub code: i32,
+    pub data1: *mut c_void,
+    pub data2: *mut c_void,
+}
+
 /// 128-byte SDL3 event union (`SDL_Event`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -295,10 +385,14 @@ pub union SdlEvent {
     pub motion: SdlMouseMotionEvent,
     pub button: SdlMouseButtonEvent,
     pub wheel: SdlMouseWheelEvent,
+    pub gdevice: SdlGamepadDeviceEvent,
+    pub gaxis: SdlGamepadAxisEvent,
+    pub gbutton: SdlGamepadButtonEvent,
     pub pproximity: SdlPenProximityEvent,
     pub ptouch: SdlPenTouchEvent,
     pub pmotion: SdlPenMotionEvent,
     pub paxis: SdlPenAxisEvent,
+    pub user: SdlUserEvent,
     pub padding: [u8; 128],
 }
 
@@ -400,6 +494,41 @@ const _: () = {
     assert!(offset_of!(SdlPenAxisEvent, axis) == 36);
     assert!(offset_of!(SdlPenAxisEvent, value) == 40);
 
+    assert!(size_of::<SdlGamepadAxisEvent>() == 32);
+    assert!(align_of::<SdlGamepadAxisEvent>() == 8);
+    assert!(offset_of!(SdlGamepadAxisEvent, r#type) == 0);
+    assert!(offset_of!(SdlGamepadAxisEvent, reserved) == 4);
+    assert!(offset_of!(SdlGamepadAxisEvent, timestamp) == 8);
+    assert!(offset_of!(SdlGamepadAxisEvent, which) == 16);
+    assert!(offset_of!(SdlGamepadAxisEvent, axis) == 20);
+    assert!(offset_of!(SdlGamepadAxisEvent, value) == 24);
+
+    assert!(size_of::<SdlGamepadButtonEvent>() == 24);
+    assert!(align_of::<SdlGamepadButtonEvent>() == 8);
+    assert!(offset_of!(SdlGamepadButtonEvent, r#type) == 0);
+    assert!(offset_of!(SdlGamepadButtonEvent, reserved) == 4);
+    assert!(offset_of!(SdlGamepadButtonEvent, timestamp) == 8);
+    assert!(offset_of!(SdlGamepadButtonEvent, which) == 16);
+    assert!(offset_of!(SdlGamepadButtonEvent, button) == 20);
+    assert!(offset_of!(SdlGamepadButtonEvent, down) == 21);
+
+    assert!(size_of::<SdlGamepadDeviceEvent>() == 24);
+    assert!(align_of::<SdlGamepadDeviceEvent>() == 8);
+    assert!(offset_of!(SdlGamepadDeviceEvent, r#type) == 0);
+    assert!(offset_of!(SdlGamepadDeviceEvent, reserved) == 4);
+    assert!(offset_of!(SdlGamepadDeviceEvent, timestamp) == 8);
+    assert!(offset_of!(SdlGamepadDeviceEvent, which) == 16);
+
+    assert!(offset_of!(SdlUserEvent, window_id) == 16);
+    assert!(offset_of!(SdlUserEvent, code) == 20);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(size_of::<SdlUserEvent>() == 40);
+        assert!(align_of::<SdlUserEvent>() == 8);
+        assert!(offset_of!(SdlUserEvent, data1) == 24);
+        assert!(offset_of!(SdlUserEvent, data2) == 32);
+    }
+
     #[cfg(target_pointer_width = "64")]
     {
         assert!(size_of::<SdlSurface>() == 48);
@@ -418,6 +547,7 @@ const _: () = {
 pub struct Sdl3Api {
     lib: DynLib,
     pub init: unsafe extern "C" fn(flags: u32) -> bool,
+    pub init_sub_system: unsafe extern "C" fn(flags: u32) -> bool,
     pub quit_sub_system: unsafe extern "C" fn(flags: u32),
     pub get_version: unsafe extern "C" fn() -> c_int,
     pub get_error: unsafe extern "C" fn() -> *const c_char,
@@ -431,6 +561,7 @@ pub struct Sdl3Api {
     pub destroy_window: unsafe extern "C" fn(window: *mut SdlWindow),
     pub show_window: unsafe extern "C" fn(window: *mut SdlWindow) -> bool,
     pub get_window_id: unsafe extern "C" fn(window: *mut SdlWindow) -> u32,
+    pub get_window_from_id: unsafe extern "C" fn(id: u32) -> *mut SdlWindow,
     pub get_window_properties: unsafe extern "C" fn(window: *mut SdlWindow) -> u32,
     pub get_pointer_property: unsafe extern "C" fn(
         props: u32,
@@ -442,6 +573,11 @@ pub struct Sdl3Api {
     pub get_current_video_driver: unsafe extern "C" fn() -> *const c_char,
     pub poll_event: unsafe extern "C" fn(event: *mut SdlEvent) -> bool,
     pub push_event: unsafe extern "C" fn(event: *mut SdlEvent) -> bool,
+    pub register_events: unsafe extern "C" fn(numevents: c_int) -> u32,
+    pub open_gamepad: unsafe extern "C" fn(instance_id: u32) -> *mut SdlGamepad,
+    pub close_gamepad: unsafe extern "C" fn(gamepad: *mut SdlGamepad),
+    pub get_gamepads: unsafe extern "C" fn(count: *mut c_int) -> *mut u32,
+    pub free: unsafe extern "C" fn(mem: *mut c_void),
     pub start_text_input: unsafe extern "C" fn(window: *mut SdlWindow) -> bool,
     pub stop_text_input: unsafe extern "C" fn(window: *mut SdlWindow) -> bool,
     pub get_mod_state: unsafe extern "C" fn() -> u16,
@@ -634,6 +770,7 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
 
     Ok(Sdl3Api {
         init: resolve!(c"SDL_Init"),
+        init_sub_system: resolve!(c"SDL_InitSubSystem"),
         quit_sub_system: resolve!(c"SDL_QuitSubSystem"),
         get_version: resolve!(c"SDL_GetVersion"),
         get_error: resolve!(c"SDL_GetError"),
@@ -642,12 +779,18 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         destroy_window: resolve!(c"SDL_DestroyWindow"),
         show_window: resolve!(c"SDL_ShowWindow"),
         get_window_id: resolve!(c"SDL_GetWindowID"),
+        get_window_from_id: resolve!(c"SDL_GetWindowFromID"),
         get_window_properties: resolve!(c"SDL_GetWindowProperties"),
         get_pointer_property: resolve!(c"SDL_GetPointerProperty"),
         get_number_property: resolve!(c"SDL_GetNumberProperty"),
         get_current_video_driver: resolve!(c"SDL_GetCurrentVideoDriver"),
         poll_event: resolve!(c"SDL_PollEvent"),
         push_event: resolve!(c"SDL_PushEvent"),
+        register_events: resolve!(c"SDL_RegisterEvents"),
+        open_gamepad: resolve!(c"SDL_OpenGamepad"),
+        close_gamepad: resolve!(c"SDL_CloseGamepad"),
+        get_gamepads: resolve!(c"SDL_GetGamepads"),
+        free: resolve!(c"SDL_free"),
         start_text_input: resolve!(c"SDL_StartTextInput"),
         stop_text_input: resolve!(c"SDL_StopTextInput"),
         get_mod_state: resolve!(c"SDL_GetModState"),
@@ -773,6 +916,15 @@ pub(crate) fn acquire_video_runtime_with_hint(
         // SAFETY: Both pointers are valid NUL-terminated static C strings.
         unsafe {
             (api.set_hint)(SDL_HINT_VIDEO_DRIVER.as_ptr(), driver.as_ptr());
+        }
+    } else if std::env::var_os("SDL_VIDEO_DRIVER").is_none_or(|v| v.is_empty())
+        && let Ok(legacy) = std::env::var("SDL_VIDEODRIVER")
+        && !legacy.is_empty()
+        && let Ok(c_driver) = std::ffi::CString::new(legacy)
+    {
+        // SAFETY: Both pointers are valid NUL-terminated C strings.
+        unsafe {
+            (api.set_hint)(SDL_HINT_VIDEO_DRIVER.as_ptr(), c_driver.as_ptr());
         }
     }
 
@@ -1108,12 +1260,22 @@ mod tests {
         layout!(SdlPenAxisEvent, 48, 8;
             r#type = 0, reserved = 4, timestamp = 8, window_id = 16, which = 20, pen_state = 24,
             x = 28, y = 32, axis = 36, value = 40, device_type = 44);
+        layout!(SdlGamepadAxisEvent, 32, 8;
+            r#type = 0, reserved = 4, timestamp = 8, which = 16, axis = 20, value = 24);
+        layout!(SdlGamepadButtonEvent, 24, 8;
+            r#type = 0, reserved = 4, timestamp = 8, which = 16, button = 20, down = 21);
+        layout!(SdlGamepadDeviceEvent, 24, 8;
+            r#type = 0, reserved = 4, timestamp = 8, which = 16);
+        layout!(SdlUserEvent, 40, 8;
+            r#type = 0, reserved = 4, timestamp = 8, window_id = 16, code = 20, data1 = 24,
+            data2 = 32);
         layout!(SdlSurface, 48, 8;
             flags = 0, format = 4, w = 8, h = 12, pitch = 16, pixels = 24, refcount = 32,
             reserved = 40);
         layout!(SdlEvent, 128, 8;
             r#type = 0, common = 0, window = 0, key = 0, text = 0, motion = 0, button = 0,
-            wheel = 0, pproximity = 0, ptouch = 0, pmotion = 0, paxis = 0, padding = 0);
+            wheel = 0, gdevice = 0, gaxis = 0, gbutton = 0, pproximity = 0, ptouch = 0,
+            pmotion = 0, paxis = 0, user = 0, padding = 0);
     }
 
     #[test]
@@ -1407,6 +1569,113 @@ mod tests {
                 assert!(desc.contains("axis=PRESSURE"), "{desc}");
                 assert!(desc.contains("value=0.625"), "{desc}");
             }
+
+            // 12. Pen rotation axis event
+            let expected = SdlPenAxisEvent {
+                r#type: SDL_EVENT_PEN_AXIS,
+                reserved: 0,
+                timestamp: 888_999_444,
+                window_id: 51,
+                which: 102,
+                pen_state: SDL_PEN_INPUT_DOWN,
+                x: 99.5,
+                y: 111.25,
+                axis: SDL_PEN_AXIS_ROTATION,
+                value: -90.0,
+                device_type: 0,
+            };
+            let mut ev = SdlEvent::zeroed();
+            ev.paxis = expected;
+            let out = push_and_poll_matching(api, ev);
+            // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_PEN_AXIS`.
+            assert_eq!(unsafe { out.paxis }, expected);
+            {
+                let desc = describe_event(api, &out);
+                assert!(desc.contains("SDL_EVENT_PEN_AXIS"), "{desc}");
+                assert!(desc.contains("axis=ROTATION"), "{desc}");
+            }
+
+            // 13. Gamepad axis event
+            let expected = SdlGamepadAxisEvent {
+                r#type: SDL_EVENT_GAMEPAD_AXIS_MOTION,
+                reserved: 0,
+                timestamp: 999_000_111,
+                which: 12,
+                axis: SDL_GAMEPAD_AXIS_LEFTX,
+                padding1: 0,
+                padding2: 0,
+                padding3: 0,
+                value: -16384,
+                padding4: 0,
+            };
+            let mut ev = SdlEvent::zeroed();
+            ev.gaxis = expected;
+            let out = push_and_poll_matching(api, ev);
+            // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_GAMEPAD_AXIS_MOTION`.
+            assert_eq!(unsafe { out.gaxis }, expected);
+            {
+                let desc = describe_event(api, &out);
+                assert!(desc.contains("SDL_EVENT_GAMEPAD_AXIS_MOTION"), "{desc}");
+                assert!(desc.contains("which=12"), "{desc}");
+                assert!(desc.contains("value=-16384"), "{desc}");
+            }
+
+            // 14. Gamepad button event
+            let expected = SdlGamepadButtonEvent {
+                r#type: SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                reserved: 0,
+                timestamp: 999_000_222,
+                which: 12,
+                button: SDL_GAMEPAD_BUTTON_SOUTH,
+                down: true,
+                padding1: 0,
+                padding2: 0,
+            };
+            let mut ev = SdlEvent::zeroed();
+            ev.gbutton = expected;
+            let out = push_and_poll_matching(api, ev);
+            // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_GAMEPAD_BUTTON_DOWN`.
+            assert_eq!(unsafe { out.gbutton }, expected);
+            {
+                let desc = describe_event(api, &out);
+                assert!(desc.contains("SDL_EVENT_GAMEPAD_BUTTON_DOWN"), "{desc}");
+                assert!(desc.contains("which=12"), "{desc}");
+                assert!(desc.contains("state=pressed"), "{desc}");
+            }
+
+            // 15. Gamepad device event
+            let expected = SdlGamepadDeviceEvent {
+                r#type: SDL_EVENT_GAMEPAD_ADDED,
+                reserved: 0,
+                timestamp: 999_000_333,
+                which: 12,
+            };
+            let mut ev = SdlEvent::zeroed();
+            ev.gdevice = expected;
+            let out = push_and_poll_matching(api, ev);
+            // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_GAMEPAD_ADDED`.
+            assert_eq!(unsafe { out.gdevice }, expected);
+            {
+                let desc = describe_event(api, &out);
+                assert!(desc.contains("SDL_EVENT_GAMEPAD_ADDED"), "{desc}");
+                assert!(desc.contains("which=12"), "{desc}");
+            }
+
+            // 16. User event
+            let expected = SdlUserEvent {
+                r#type: SDL_EVENT_USER,
+                reserved: 0,
+                timestamp: 999_000_444,
+                window_id: 52,
+                code: 77,
+                data1: std::ptr::null_mut(),
+                data2: std::ptr::null_mut(),
+            };
+            let mut ev = SdlEvent::zeroed();
+            ev.user = expected;
+            let out = push_and_poll_matching(api, ev);
+            // SAFETY: `push_and_poll_matching` verified `out.r#type == SDL_EVENT_USER`.
+            assert_eq!(unsafe { out.user }, expected);
         });
     }
 }
