@@ -1,10 +1,17 @@
-//! Drawings driven by the cap faces of regenerated rectangular extrusions.
-//! Reject other solids rather than projecting a bounding box in their place.
+//! Regenerated drawings driven by parametric CAD sessions and general B-rep solids.
+//!
+//! - [`ExtrusionPart`] + [`RegeneratedDrawing`] preserve the strict rectangular-cap
+//!   extrusion contract used by legacy cap-mated plate assemblies.
+//! - [`BrepPart`] + [`RegeneratedBrepDrawing`] lift the box-only limit so arbitrary
+//!   regenerated solids (revolved cylinders, filleted brackets, skewed prisms, bosses,
+//!   general [`PartShape::BrepMesh`]) regenerate cleanly into orthographic views with
+//!   exact projected `ARC`/`CIRCLE` entities and `HIDDEN` lines in DXF R12.
 
 use crate::{
-    AsmError, Assembly, DrawingSheet, LocalDatum, Mate, MateId, MateKind, PartId, PartShape,
-    RigidPart, Se3, SolvedAssembly, SolverOptions, ViewKind, export_dxf_r12,
-    generate_orthographic_drawing, solve_assembly,
+    AsmError, Assembly, BrepMeshData, DrawingProjector, DrawingSheet, LocalDatum, Mate, MateId,
+    MateKind, PartId, PartShape, RigidPart, RustHybridHlrProjector, Se3, SolvedAssembly,
+    SolverOptions, ViewKind, export_dxf_r12, generate_orthographic_drawing,
+    generate_orthographic_drawing_with_projector, solve_assembly,
 };
 use brep_kernel::brep::{CurveGeom, SurfaceGeom, TopoRole};
 use parametric_cad::{
@@ -210,6 +217,185 @@ impl RegeneratedDrawing {
         mates: &[CapMate],
     ) -> Result<String, AsmError> {
         if self.source != Source::bind(parts, mates)? {
+            return Err(invalid("stale drawing source, regenerate before export"));
+        }
+        export_dxf_r12(&self.sheet)
+    }
+}
+
+/// Converts any regenerated `PartSession` solid (extrusion, revolve, cylinder, fillet, chamfer,
+/// boss, or general B-rep) into an exact [`PartShape::BrepMesh`] with analytic curves and surfaces.
+pub fn part_shape_from_session(session: &PartSession) -> Result<PartShape, AsmError> {
+    let solid = session
+        .final_solid()
+        .ok_or_else(|| invalid("missing final solid in PartSession"))?;
+    PartShape::from_brep_solid(solid)
+}
+
+/// Geometry source for a general regenerated drawing part.
+pub enum BrepPartSource<'a> {
+    /// Live regenerated parametric `PartSession` (any feature tree: extrude, revolve, fillet, boss, etc.).
+    Session(&'a PartSession),
+    /// Direct `PartShape` (`Box`, `Cylinder`, or `BrepMesh` e.g. from `OcctShape`).
+    Shape(&'a PartShape),
+    /// Direct `BrepMeshData` with analytic curves and surfaces.
+    Mesh(&'a BrepMeshData),
+}
+
+/// A rigid assembly part backed by a general B-rep or parametric session (no box-only limit).
+pub struct BrepPart<'a> {
+    pub id: PartId,
+    pub name: &'a str,
+    pub source: BrepPartSource<'a>,
+    pub grounded: bool,
+    pub initial_pose: Se3,
+}
+
+impl<'a> BrepPart<'a> {
+    pub fn from_session(
+        id: PartId,
+        name: &'a str,
+        session: &'a PartSession,
+        grounded: bool,
+        initial_pose: Se3,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            source: BrepPartSource::Session(session),
+            grounded,
+            initial_pose,
+        }
+    }
+
+    pub fn from_shape(
+        id: PartId,
+        name: &'a str,
+        shape: &'a PartShape,
+        grounded: bool,
+        initial_pose: Se3,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            source: BrepPartSource::Shape(shape),
+            grounded,
+            initial_pose,
+        }
+    }
+
+    fn resolve(&self) -> Result<(RigidPart, Option<PartDocument>), AsmError> {
+        let (shape, doc) = match self.source {
+            BrepPartSource::Session(session) => (
+                part_shape_from_session(session)?,
+                Some(session.document().clone()),
+            ),
+            BrepPartSource::Shape(shape) => {
+                shape.validate()?;
+                (shape.clone(), None)
+            }
+            BrepPartSource::Mesh(mesh) => {
+                mesh.validate()?;
+                (PartShape::BrepMesh(mesh.clone()), None)
+            }
+        };
+        Ok((
+            RigidPart {
+                id: self.id,
+                name: self.name.into(),
+                grounded: self.grounded,
+                initial_pose: self.initial_pose,
+                shape,
+            },
+            doc,
+        ))
+    }
+}
+
+#[derive(PartialEq)]
+struct BrepSourceSnapshot {
+    assembly: Assembly,
+    documents: BTreeMap<PartId, PartDocument>,
+}
+
+impl BrepSourceSnapshot {
+    fn bind(parts: &[BrepPart<'_>], mates: &[Mate]) -> Result<Self, AsmError> {
+        let mut assembly = Assembly::new();
+        let mut documents = BTreeMap::new();
+        for part in parts {
+            let (rigid, doc) = part.resolve()?;
+            assembly.add_part(rigid)?;
+            if let Some(doc) = doc {
+                documents.insert(part.id, doc);
+            }
+        }
+        for mate in mates {
+            assembly.add_mate(mate.clone())?;
+        }
+        Ok(Self {
+            assembly,
+            documents,
+        })
+    }
+}
+
+/// Immutable solved snapshot for general B-rep / parametric regenerated drawings.
+///
+/// Supports arbitrary `PartShape::BrepMesh`, `Cylinder`, `Box`, and regenerated `PartSession`
+/// solids with staleness detection on export.
+pub struct RegeneratedBrepDrawing {
+    source: BrepSourceSnapshot,
+    solved: SolvedAssembly,
+    sheet: DrawingSheet,
+}
+
+impl RegeneratedBrepDrawing {
+    pub fn build(
+        parts: &[BrepPart<'_>],
+        mates: &[Mate],
+        views: &[ViewKind],
+        title: &str,
+    ) -> Result<Self, AsmError> {
+        Self::build_with_projector(
+            parts,
+            mates,
+            views,
+            title,
+            &RustHybridHlrProjector::default(),
+        )
+    }
+
+    pub fn build_with_projector(
+        parts: &[BrepPart<'_>],
+        mates: &[Mate],
+        views: &[ViewKind],
+        title: &str,
+        projector: &dyn DrawingProjector,
+    ) -> Result<Self, AsmError> {
+        let source = BrepSourceSnapshot::bind(parts, mates)?;
+        let solved = solve_assembly(&source.assembly, &SolverOptions::default())?;
+        let sheet = generate_orthographic_drawing_with_projector(&solved, views, title, projector)?;
+        Ok(Self {
+            source,
+            solved,
+            sheet,
+        })
+    }
+
+    pub fn solved(&self) -> &SolvedAssembly {
+        &self.solved
+    }
+
+    pub fn sheet(&self) -> &DrawingSheet {
+        &self.sheet
+    }
+
+    pub fn export_current(
+        &self,
+        parts: &[BrepPart<'_>],
+        mates: &[Mate],
+    ) -> Result<String, AsmError> {
+        if self.source != BrepSourceSnapshot::bind(parts, mates)? {
             return Err(invalid("stale drawing source, regenerate before export"));
         }
         export_dxf_r12(&self.sheet)

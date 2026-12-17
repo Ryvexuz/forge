@@ -81,7 +81,7 @@ impl Command {
                     ));
                 }
                 match param_name.as_str() {
-                    "height_mm" => {
+                    "height_mm" | "depth_mm" => {
                         let _ = config.validate_dim(*old_value_mm, "command.old_value_mm")?;
                         let _ = config.validate_dim(*new_value_mm, "command.new_value_mm")?;
                     }
@@ -94,10 +94,8 @@ impl Command {
                         let _ = config.validate_chamfer(*new_value_mm, "command.new_value_mm")?;
                     }
                     "angle_deg" => {
-                        let _ =
-                            config.validate_angle_deg(*old_value_mm, "command.old_value_mm")?;
-                        let _ =
-                            config.validate_angle_deg(*new_value_mm, "command.new_value_mm")?;
+                        let _ = config.validate_angle_deg(*old_value_mm, "command.old_value_mm")?;
+                        let _ = config.validate_angle_deg(*new_value_mm, "command.new_value_mm")?;
                     }
                     other => {
                         return Err(ParametricError::invalid_input(
@@ -380,13 +378,7 @@ fn apply_inner(
             old_value_mm,
             new_value_mm,
         } => {
-            set_feature_param_value(
-                doc,
-                *feature_id,
-                param_name,
-                *old_value_mm,
-                *new_value_mm,
-            )?;
+            set_feature_param_value(doc, *feature_id, param_name, *old_value_mm, *new_value_mm)?;
             touched.insert(*feature_id);
         }
         Command::Group { commands, .. } => {
@@ -466,13 +458,7 @@ fn unapply_inner(
             old_value_mm,
             new_value_mm,
         } => {
-            set_feature_param_value(
-                doc,
-                *feature_id,
-                param_name,
-                *new_value_mm,
-                *old_value_mm,
-            )?;
+            set_feature_param_value(doc, *feature_id, param_name, *new_value_mm, *old_value_mm)?;
             dirty.insert(*feature_id);
         }
         Command::Group { commands, .. } => {
@@ -516,6 +502,48 @@ pub fn get_dimension_value(
                 ))
             }
         }
+        FeatureKind::CircleSketch(cs) => {
+            if cs.radius_dim_name.as_deref() == Some(dim_name) {
+                Ok(cs.radius_mm)
+            } else {
+                Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ))
+            }
+        }
+        FeatureKind::ExtrudeCut(ec) => {
+            if ec.depth_dim_name.as_deref() == Some(dim_name) {
+                Ok(ec.depth_mm)
+            } else {
+                Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ))
+            }
+        }
+        FeatureKind::Hole(h) => {
+            if h.radius_dim_name.as_deref() == Some(dim_name) {
+                Ok(h.radius_mm)
+            } else if h.depth_dim_name.as_deref() == Some(dim_name) {
+                Ok(h.depth_mm)
+            } else {
+                Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ))
+            }
+        }
+        FeatureKind::FilletSet(fs) => {
+            if fs.radius_dim_name.as_deref() == Some(dim_name) {
+                Ok(fs.radius_mm)
+            } else {
+                Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ))
+            }
+        }
         _ => Err(ParametricError::missing_reference(
             feature_id.0,
             format!("dim:{dim_name}"),
@@ -536,6 +564,11 @@ pub fn get_feature_param_value(
         (FeatureKind::Fillet(f), "radius_mm") => Ok(f.radius_mm),
         (FeatureKind::Chamfer(c), "distance_mm") => Ok(c.distance_mm),
         (FeatureKind::Revolve(r), "angle_deg") => Ok(r.angle_deg),
+        (FeatureKind::CircleSketch(cs), "radius_mm") => Ok(cs.radius_mm),
+        (FeatureKind::ExtrudeCut(ec), "depth_mm") => Ok(ec.depth_mm),
+        (FeatureKind::Hole(h), "radius_mm") => Ok(h.radius_mm),
+        (FeatureKind::Hole(h), "depth_mm") => Ok(h.depth_mm),
+        (FeatureKind::FilletSet(fs), "radius_mm") => Ok(fs.radius_mm),
         _ => Err(ParametricError::invalid_input(
             "feature_param",
             format!(
@@ -593,6 +626,77 @@ fn set_dimension_value(
                 ))
             }
         }
+        FeatureKind::CircleSketch(cs) => {
+            if cs.radius_dim_name.as_deref() == Some(dim_name) {
+                if (cs.radius_mm - expected_old).abs() > 1e-12 {
+                    return Err(ParametricError::history(format!(
+                        "dimension `{dim_name}` expected old value {expected_old}, found {}",
+                        cs.radius_mm
+                    )));
+                }
+                cs.radius_mm = target_new;
+                Ok(())
+            } else {
+                Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ))
+            }
+        }
+        FeatureKind::ExtrudeCut(ec) => {
+            if ec.depth_dim_name.as_deref() == Some(dim_name) {
+                if (ec.depth_mm - expected_old).abs() > 1e-12 {
+                    return Err(ParametricError::history(format!(
+                        "dimension `{dim_name}` expected old value {expected_old}, found {}",
+                        ec.depth_mm
+                    )));
+                }
+                ec.depth_mm = target_new;
+                Ok(())
+            } else {
+                Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ))
+            }
+        }
+        FeatureKind::Hole(h) => {
+            let slot = if h.radius_dim_name.as_deref() == Some(dim_name) {
+                &mut h.radius_mm
+            } else if h.depth_dim_name.as_deref() == Some(dim_name) {
+                &mut h.depth_mm
+            } else {
+                return Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ));
+            };
+            if (*slot - expected_old).abs() > 1e-12 {
+                return Err(ParametricError::history(format!(
+                    "dimension `{dim_name}` expected old value {expected_old}, found {}",
+                    *slot
+                )));
+            }
+            *slot = target_new;
+            Ok(())
+        }
+        FeatureKind::FilletSet(fs) => {
+            if fs.radius_dim_name.as_deref() == Some(dim_name) {
+                if (fs.radius_mm - expected_old).abs() > 1e-12 {
+                    return Err(ParametricError::history(format!(
+                        "dimension `{dim_name}` expected old value {expected_old}, found {}",
+                        fs.radius_mm
+                    )));
+                }
+                fs.radius_mm = target_new;
+                Ok(())
+            } else {
+                Err(ParametricError::missing_reference(
+                    feature_id.0,
+                    format!("dim:{dim_name}"),
+                ))
+            }
+        }
         _ => Err(ParametricError::missing_reference(
             feature_id.0,
             format!("dim:{dim_name}"),
@@ -615,6 +719,11 @@ fn set_feature_param_value(
         (FeatureKind::Fillet(f), "radius_mm") => &mut f.radius_mm,
         (FeatureKind::Chamfer(c), "distance_mm") => &mut c.distance_mm,
         (FeatureKind::Revolve(r), "angle_deg") => &mut r.angle_deg,
+        (FeatureKind::CircleSketch(cs), "radius_mm") => &mut cs.radius_mm,
+        (FeatureKind::ExtrudeCut(ec), "depth_mm") => &mut ec.depth_mm,
+        (FeatureKind::Hole(h), "radius_mm") => &mut h.radius_mm,
+        (FeatureKind::Hole(h), "depth_mm") => &mut h.depth_mm,
+        (FeatureKind::FilletSet(fs), "radius_mm") => &mut fs.radius_mm,
         _ => {
             return Err(ParametricError::invalid_input(
                 "feature_param",
@@ -654,19 +763,51 @@ mod tests {
             kind: FeatureKind::Sketch(SketchSpec {
                 plane: SketchPlane::XY,
                 points: vec![
-                    SketchPoint { id: 0, x: 0.0, y: 0.0 },
-                    SketchPoint { id: 1, x: w, y: 0.0 },
+                    SketchPoint {
+                        id: 0,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    SketchPoint {
+                        id: 1,
+                        x: w,
+                        y: 0.0,
+                    },
                     SketchPoint { id: 2, x: w, y: d },
-                    SketchPoint { id: 3, x: 0.0, y: d },
+                    SketchPoint {
+                        id: 3,
+                        x: 0.0,
+                        y: d,
+                    },
                 ],
                 segments: vec![
-                    SketchSegment { id: 0, start: 0, end: 1 },
-                    SketchSegment { id: 1, start: 1, end: 2 },
-                    SketchSegment { id: 2, start: 2, end: 3 },
-                    SketchSegment { id: 3, start: 3, end: 0 },
+                    SketchSegment {
+                        id: 0,
+                        start: 0,
+                        end: 1,
+                    },
+                    SketchSegment {
+                        id: 1,
+                        start: 1,
+                        end: 2,
+                    },
+                    SketchSegment {
+                        id: 2,
+                        start: 2,
+                        end: 3,
+                    },
+                    SketchSegment {
+                        id: 3,
+                        start: 3,
+                        end: 0,
+                    },
                 ],
                 constraints: vec![
-                    SketchConstraint::FixedPoint { point: 0, x: 0.0, y: 0.0 },
+                    SketchConstraint::FixedPoint {
+                        point: 0,
+                        x: 0.0,
+                        y: 0.0,
+                    },
                     SketchConstraint::Horizontal { p1: 0, p2: 1 },
                     SketchConstraint::NamedDimension {
                         name: "w".into(),
@@ -698,8 +839,12 @@ mod tests {
         let mut doc = PartDocument::new();
         let mut hist = CommandHistory::new();
 
-        hist.apply_and_record(&mut doc, Command::AddFeature(rect_sketch(1, 10.0, 20.0)), &cfg)
-            .unwrap();
+        hist.apply_and_record(
+            &mut doc,
+            Command::AddFeature(rect_sketch(1, 10.0, 20.0)),
+            &cfg,
+        )
+        .unwrap();
         hist.apply_and_record(
             &mut doc,
             Command::EditDimension {
@@ -725,18 +870,12 @@ mod tests {
 
         assert_eq!(hist.entries().len(), 3);
         assert_eq!(hist.cursor(), 3);
-        assert_eq!(
-            get_dimension_value(&doc, FeatureId(1), "w").unwrap(),
-            25.0
-        );
+        assert_eq!(get_dimension_value(&doc, FeatureId(1), "w").unwrap(), 25.0);
 
         // Undo once -> w = 15.0, cursor = 2
         hist.undo_document(&mut doc, &cfg).unwrap();
         assert_eq!(hist.cursor(), 2);
-        assert_eq!(
-            get_dimension_value(&doc, FeatureId(1), "w").unwrap(),
-            15.0
-        );
+        assert_eq!(get_dimension_value(&doc, FeatureId(1), "w").unwrap(), 15.0);
 
         // New edit after undo invalidates redo entry (w -> 25.0)
         hist.apply_and_record(

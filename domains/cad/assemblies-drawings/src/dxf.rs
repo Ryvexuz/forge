@@ -978,8 +978,10 @@ fn parse_dxf(input: &str, require_mm: bool) -> Result<DxfDocument, AsmError> {
                 let mut measurement = None;
                 let mut seen = BTreeSet::new();
                 for gp in slice {
-                    if matches!(gp.code, 1 | 8 | 10 | 11 | 13 | 14 | 20 | 21 | 23 | 24 | 30 | 31 | 33 | 34 | 42 | 70)
-                        && !seen.insert(gp.code)
+                    if matches!(
+                        gp.code,
+                        1 | 8 | 10 | 11 | 13 | 14 | 20 | 21 | 23 | 24 | 30 | 31 | 33 | 34 | 42 | 70
+                    ) && !seen.insert(gp.code)
                     {
                         return Err(AsmError::DxfFormat {
                             line: gp.line,
@@ -999,7 +1001,9 @@ fn parse_dxf(input: &str, require_mm: bool) -> Result<DxfDocument, AsmError> {
                         30 | 31 | 33 | 34 => {
                             let _ = parse_dxf_f64(gp.val, gp.line, "DIMENSION.z")?;
                         }
-                        70 => dim_type = Some(parse_dxf_i32(gp.val, gp.line, "DIMENSION.dim_type")?),
+                        70 => {
+                            dim_type = Some(parse_dxf_i32(gp.val, gp.line, "DIMENSION.dim_type")?)
+                        }
                         1 => text_override = Some(gp.val.to_string()),
                         42 => {
                             measurement =
@@ -1116,16 +1120,38 @@ pub fn verify_dxf_round_trip(
         }
         if diff > tol {
             return Err(AsmError::RoundTripMismatch {
-                detail: format!("{ctx}: expected {a}, parsed {b} (diff={diff:.3e} > tol={tol:.3e})"),
+                detail: format!(
+                    "{ctx}: expected {a}, parsed {b} (diff={diff:.3e} > tol={tol:.3e})"
+                ),
             });
         }
         Ok(())
     };
 
-    check_close(sheet.sheet_min[0], doc.ext_min[0], "ext_min.x", &mut max_err)?;
-    check_close(sheet.sheet_min[1], doc.ext_min[1], "ext_min.y", &mut max_err)?;
-    check_close(sheet.sheet_max[0], doc.ext_max[0], "ext_max.x", &mut max_err)?;
-    check_close(sheet.sheet_max[1], doc.ext_max[1], "ext_max.y", &mut max_err)?;
+    check_close(
+        sheet.sheet_min[0],
+        doc.ext_min[0],
+        "ext_min.x",
+        &mut max_err,
+    )?;
+    check_close(
+        sheet.sheet_min[1],
+        doc.ext_min[1],
+        "ext_min.y",
+        &mut max_err,
+    )?;
+    check_close(
+        sheet.sheet_max[0],
+        doc.ext_max[0],
+        "ext_max.x",
+        &mut max_err,
+    )?;
+    check_close(
+        sheet.sheet_max[1],
+        doc.ext_max[1],
+        "ext_max.y",
+        &mut max_err,
+    )?;
 
     if expected.len() != doc.entities.len() {
         return Err(AsmError::RoundTripMismatch {

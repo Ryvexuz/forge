@@ -44,22 +44,63 @@ const REQUIRED_CRATE_KEYS: &[&str] = &[
 
 #[derive(Debug)]
 pub enum ParametricError {
-    InvalidSettings { detail: String },
-    UnsupportedFormat { detail: String },
-    InvalidInput { context: String, detail: String },
-    OutOfBand { field: String, detail: String },
-    NonFinite { context: String },
-    ResourceLimit { context: String },
-    UnsafePath { path: String, reason: String },
-    CycleDetected { feature_id: u64 },
-    DanglingDependency { feature_id: u64, missing_parent: u64 },
-    DuplicateId { kind: String, id: String },
-    SketchSolveFailed { detail: String },
-    MissingReference { feature_id: u64, target: String },
-    AmbiguousReference { feature_id: u64, target: String, matches: usize },
-    GeometryError { detail: String },
-    HistoryError { detail: String },
-    Io { path: String, source: std::io::Error },
+    InvalidSettings {
+        detail: String,
+    },
+    UnsupportedFormat {
+        detail: String,
+    },
+    InvalidInput {
+        context: String,
+        detail: String,
+    },
+    OutOfBand {
+        field: String,
+        detail: String,
+    },
+    NonFinite {
+        context: String,
+    },
+    ResourceLimit {
+        context: String,
+    },
+    UnsafePath {
+        path: String,
+        reason: String,
+    },
+    CycleDetected {
+        feature_id: u64,
+    },
+    DanglingDependency {
+        feature_id: u64,
+        missing_parent: u64,
+    },
+    DuplicateId {
+        kind: String,
+        id: String,
+    },
+    SketchSolveFailed {
+        detail: String,
+    },
+    MissingReference {
+        feature_id: u64,
+        target: String,
+    },
+    AmbiguousReference {
+        feature_id: u64,
+        target: String,
+        matches: usize,
+    },
+    GeometryError {
+        detail: String,
+    },
+    HistoryError {
+        detail: String,
+    },
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
 }
 
 impl ParametricError {
@@ -128,11 +169,7 @@ impl ParametricError {
         }
     }
 
-    pub fn ambiguous_reference(
-        feature_id: u64,
-        target: impl Into<String>,
-        matches: usize,
-    ) -> Self {
+    pub fn ambiguous_reference(feature_id: u64, target: impl Into<String>, matches: usize) -> Self {
         Self::AmbiguousReference {
             feature_id,
             target: target.into(),
@@ -311,7 +348,13 @@ impl ParametricConfig {
         }
 
         validate_pos_finite("coord_abs_max_mm", self.coord_abs_max_mm)?;
-        validate_band("dim_min_mm", self.dim_min_mm, "dim_max_mm", self.dim_max_mm, self.coord_abs_max_mm)?;
+        validate_band(
+            "dim_min_mm",
+            self.dim_min_mm,
+            "dim_max_mm",
+            self.dim_max_mm,
+            self.coord_abs_max_mm,
+        )?;
         validate_band(
             "radius_min_mm",
             self.radius_min_mm,
@@ -361,14 +404,8 @@ impl ParametricConfig {
             max_nurbs_degree: 12,
             max_nurbs_poles: 256,
             coord_abs_max_mm: self.coord_abs_max_mm,
-            length_min_mm: self
-                .dim_min_mm
-                .min(self.chamfer_min_mm)
-                .min(1e-4),
-            length_max_mm: self
-                .dim_max_mm
-                .max(self.chamfer_max_mm)
-                .max(40.0),
+            length_min_mm: self.dim_min_mm.min(self.chamfer_min_mm).min(1e-4),
+            length_max_mm: self.dim_max_mm.max(self.chamfer_max_mm).max(40.0),
             radius_min_mm: self.radius_min_mm.min(2.0),
             radius_max_mm: self.radius_max_mm.max(2.0),
             weight_min: 1e-6,
@@ -390,6 +427,11 @@ impl ParametricConfig {
         check_no_reparse_point(crate_dir, &meta)?;
         let path = crate_dir.join("broadsword.toml");
         Self::load_from_path(&path)
+    }
+
+    /// Loads the crate's embedded canonical `broadsword.toml` configuration.
+    pub fn default_config() -> Result<Self, ParametricError> {
+        Self::parse_strict_toml(include_str!("../broadsword.toml"))
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ParametricError> {
@@ -496,13 +538,13 @@ impl ParametricConfig {
         let fixture_dir = parse_quoted_str(kv.get("fixture_dir").unwrap(), "fixture_dir")?;
         let artifact_subdir =
             parse_quoted_str(kv.get("artifact_subdir").unwrap(), "artifact_subdir")?;
-        let doc_format_version_u64 =
-            parse_positive_u64(get_unquoted(&kv, "doc_format_version")?, "doc_format_version")?;
-        let doc_format_version = u32::try_from(doc_format_version_u64).map_err(|_| {
-            ParametricError::unsupported_format("doc_format_version exceeds u32")
-        })?;
-        let canonical_unit =
-            parse_quoted_str(kv.get("canonical_unit").unwrap(), "canonical_unit")?;
+        let doc_format_version_u64 = parse_positive_u64(
+            get_unquoted(&kv, "doc_format_version")?,
+            "doc_format_version",
+        )?;
+        let doc_format_version = u32::try_from(doc_format_version_u64)
+            .map_err(|_| ParametricError::unsupported_format("doc_format_version exceeds u32"))?;
+        let canonical_unit = parse_quoted_str(kv.get("canonical_unit").unwrap(), "canonical_unit")?;
 
         let coord_abs_max_mm = parse_quoted_pos_f64(&kv, "coord_abs_max_mm")?;
         let dim_min_mm = parse_quoted_pos_f64(&kv, "dim_min_mm")?;
@@ -673,7 +715,8 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> Result<String, Param
     let meta = fs::symlink_metadata(path)
         .map_err(|err| ParametricError::io(path.display().to_string(), err))?;
     check_no_reparse_point(path, &meta)?;
-    let file = File::open(path).map_err(|err| ParametricError::io(path.display().to_string(), err))?;
+    let file =
+        File::open(path).map_err(|err| ParametricError::io(path.display().to_string(), err))?;
     let limit = (max_bytes as u64).saturating_add(1);
     let mut bytes = Vec::new();
     file.take(limit)
@@ -832,10 +875,7 @@ fn parse_quoted_str(raw: &str, field: &str) -> Result<String, ParametricError> {
     Ok(out)
 }
 
-fn parse_quoted_pos_f64(
-    kv: &BTreeMap<String, String>,
-    key: &str,
-) -> Result<f64, ParametricError> {
+fn parse_quoted_pos_f64(kv: &BTreeMap<String, String>, key: &str) -> Result<f64, ParametricError> {
     let s = parse_quoted_str(kv.get(key).unwrap(), key)?;
     let v = parse_strict_f64(&s, key)?;
     if v <= 0.0 {
@@ -870,7 +910,9 @@ mod tests {
         assert_eq!(cfg.canonical_unit, "mm");
         assert_eq!(cfg.doc_format_version, 1);
         assert_eq!(cfg.max_history_entries, 128);
-        let brep = cfg.to_brep_config().expect("BrepConfig bridge must succeed");
+        let brep = cfg
+            .to_brep_config()
+            .expect("BrepConfig bridge must succeed");
         assert_eq!(brep.canonical_unit, "mm");
         assert_eq!(brep.length_tol_mm, cfg.length_tol_mm);
     }

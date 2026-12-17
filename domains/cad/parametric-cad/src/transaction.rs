@@ -119,6 +119,11 @@ impl PartSession {
         self.final_solid.as_ref()
     }
 
+    /// Evaluates this session's current `PartDocument` into a live OCCT B-rep.
+    pub fn evaluate_occt(&self) -> Result<crate::occt::OcctPartEval, ParametricError> {
+        crate::occt::evaluate_document_occt(&self.document, &self.config)
+    }
+
     pub fn history(&self) -> &CommandHistory {
         &self.history
     }
@@ -160,17 +165,17 @@ impl PartSession {
         let mut cand_doc = self.document.clone();
         let mut cand_hist = self.history.clone();
 
-        let touched = match apply_command_to_document(&mut cand_doc, &cmd, &self.config)
-            .and_then(|t| {
+        let touched =
+            match apply_command_to_document(&mut cand_doc, &cmd, &self.config).and_then(|t| {
                 cand_hist.push_committed(cmd, &self.config)?;
                 Ok(t)
             }) {
-            Ok(t) => t,
-            Err(err) => {
-                self.record_failure(cand_rev, None, &err);
-                return Err(err);
-            }
-        };
+                Ok(t) => t,
+                Err(err) => {
+                    self.record_failure(cand_rev, None, &err);
+                    return Err(err);
+                }
+            };
 
         self.stage_and_commit(cand_doc, cand_hist, cand_rev, &touched, &[])
     }
@@ -449,9 +454,8 @@ fn find_final_solid(
 mod tests {
     use super::*;
     use crate::model::{
-        ChamferSpec, DimensionAxis, ExtrudeSpec, FeatureKind, FeatureNode, FilletSpec,
-        RevolveSpec, SemanticRef, SketchConstraint, SketchPlane, SketchPoint, SketchSegment,
-        SketchSpec,
+        ChamferSpec, DimensionAxis, ExtrudeSpec, FeatureKind, FeatureNode, FilletSpec, RevolveSpec,
+        SemanticRef, SketchConstraint, SketchPlane, SketchPoint, SketchSegment, SketchSpec,
     };
     use brep_kernel::brep::TopoRole;
     use std::f64::consts::PI;
@@ -472,23 +476,75 @@ mod tests {
             kind: FeatureKind::Sketch(SketchSpec {
                 plane: SketchPlane::XY,
                 points: vec![
-                    SketchPoint { id: 0, x: 0.0, y: 0.0 },
-                    SketchPoint { id: 1, x: r1, y: 0.0 },
-                    SketchPoint { id: 2, x: r1, y: h1 },
-                    SketchPoint { id: 3, x: r2, y: h1 },
-                    SketchPoint { id: 4, x: r2, y: h1 + h2 },
-                    SketchPoint { id: 5, x: 0.0, y: h1 + h2 },
+                    SketchPoint {
+                        id: 0,
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                    SketchPoint {
+                        id: 1,
+                        x: r1,
+                        y: 0.0,
+                    },
+                    SketchPoint {
+                        id: 2,
+                        x: r1,
+                        y: h1,
+                    },
+                    SketchPoint {
+                        id: 3,
+                        x: r2,
+                        y: h1,
+                    },
+                    SketchPoint {
+                        id: 4,
+                        x: r2,
+                        y: h1 + h2,
+                    },
+                    SketchPoint {
+                        id: 5,
+                        x: 0.0,
+                        y: h1 + h2,
+                    },
                 ],
                 segments: vec![
-                    SketchSegment { id: 0, start: 0, end: 1 },
-                    SketchSegment { id: 1, start: 1, end: 2 },
-                    SketchSegment { id: 2, start: 2, end: 3 },
-                    SketchSegment { id: 3, start: 3, end: 4 },
-                    SketchSegment { id: 4, start: 4, end: 5 },
-                    SketchSegment { id: 5, start: 5, end: 0 },
+                    SketchSegment {
+                        id: 0,
+                        start: 0,
+                        end: 1,
+                    },
+                    SketchSegment {
+                        id: 1,
+                        start: 1,
+                        end: 2,
+                    },
+                    SketchSegment {
+                        id: 2,
+                        start: 2,
+                        end: 3,
+                    },
+                    SketchSegment {
+                        id: 3,
+                        start: 3,
+                        end: 4,
+                    },
+                    SketchSegment {
+                        id: 4,
+                        start: 4,
+                        end: 5,
+                    },
+                    SketchSegment {
+                        id: 5,
+                        start: 5,
+                        end: 0,
+                    },
                 ],
                 constraints: vec![
-                    SketchConstraint::FixedPoint { point: 0, x: 0.0, y: 0.0 },
+                    SketchConstraint::FixedPoint {
+                        point: 0,
+                        x: 0.0,
+                        y: 0.0,
+                    },
                     SketchConstraint::Horizontal { p1: 0, p2: 1 },
                     SketchConstraint::NamedDimension {
                         name: "R1".into(),
@@ -549,19 +605,55 @@ mod tests {
                     },
                 },
                 points: vec![
-                    SketchPoint { id: 0, x: -7.0, y: -6.0 },
-                    SketchPoint { id: 1, x: 7.0, y: -6.0 },
-                    SketchPoint { id: 2, x: 7.0, y: 6.0 },
-                    SketchPoint { id: 3, x: -7.0, y: 6.0 },
+                    SketchPoint {
+                        id: 0,
+                        x: -7.0,
+                        y: -6.0,
+                    },
+                    SketchPoint {
+                        id: 1,
+                        x: 7.0,
+                        y: -6.0,
+                    },
+                    SketchPoint {
+                        id: 2,
+                        x: 7.0,
+                        y: 6.0,
+                    },
+                    SketchPoint {
+                        id: 3,
+                        x: -7.0,
+                        y: 6.0,
+                    },
                 ],
                 segments: vec![
-                    SketchSegment { id: 0, start: 0, end: 1 },
-                    SketchSegment { id: 1, start: 1, end: 2 },
-                    SketchSegment { id: 2, start: 2, end: 3 },
-                    SketchSegment { id: 3, start: 3, end: 0 },
+                    SketchSegment {
+                        id: 0,
+                        start: 0,
+                        end: 1,
+                    },
+                    SketchSegment {
+                        id: 1,
+                        start: 1,
+                        end: 2,
+                    },
+                    SketchSegment {
+                        id: 2,
+                        start: 2,
+                        end: 3,
+                    },
+                    SketchSegment {
+                        id: 3,
+                        start: 3,
+                        end: 0,
+                    },
                 ],
                 constraints: vec![
-                    SketchConstraint::FixedPoint { point: 0, x: -7.0, y: -6.0 },
+                    SketchConstraint::FixedPoint {
+                        point: 0,
+                        x: -7.0,
+                        y: -6.0,
+                    },
                     SketchConstraint::Horizontal { p1: 0, p2: 1 },
                     SketchConstraint::NamedDimension {
                         name: "boss_w".into(),
@@ -656,9 +748,7 @@ mod tests {
         let (r1, h1, h2) = (30.0, 10.0, 12.0);
         let (w, d, h) = (14.0, 12.0, 10.0);
         let (r, c) = (2.0, 1.5);
-        let vol = PI * r1 * r1 * h1
-            + PI * r2 * r2 * h2
-            + w * d * h
+        let vol = PI * r1 * r1 * h1 + PI * r2 * r2 * h2 + w * d * h
             - (1.0 - PI / 4.0) * r * r * h
             - 0.5 * c * c * h;
         let area = 2.0 * PI * r1 * r1
@@ -684,9 +774,7 @@ mod tests {
         assert!((mp20.surface_area_mm2 - exp_a20).abs() < 1e-7);
 
         // Edit R2 = 20.0 -> 24.0
-        session
-            .edit_dimension(FeatureId(1), "R2", 24.0)
-            .unwrap();
+        session.edit_dimension(FeatureId(1), "R2", 24.0).unwrap();
         let edit_rev = session.revision();
         for fid in 1..=6 {
             assert_eq!(session.feature_revisions()[&FeatureId(fid)], edit_rev);
@@ -698,7 +786,10 @@ mod tests {
 
         // Save and reopen preserves exact document and geometry
         let reopened = session.save_and_reopen().unwrap();
-        assert_eq!(reopened.save_to_string().unwrap(), session.save_to_string().unwrap());
+        assert_eq!(
+            reopened.save_to_string().unwrap(),
+            session.save_to_string().unwrap()
+        );
         let mp_re = reopened.final_solid().unwrap().mass_properties().unwrap();
         assert!((mp_re.volume_mm3 - exp_v24).abs() < 1e-7);
 
@@ -715,12 +806,20 @@ mod tests {
         let pre_fail_vol = mp24.volume_mm3;
 
         let err = session.edit_dimension(FeatureId(1), "R2", 5.0).unwrap_err();
-        assert!(matches!(err, ParametricError::InvalidInput { .. } | ParametricError::GeometryError { .. }));
+        assert!(matches!(
+            err,
+            ParametricError::InvalidInput { .. } | ParametricError::GeometryError { .. }
+        ));
         assert_eq!(session.save_to_string().unwrap(), pre_fail_bytes);
         assert_eq!(session.feature_revisions(), &pre_fail_revs);
         assert_eq!(session.history().cursor(), pre_fail_cursor);
         assert_eq!(
-            session.final_solid().unwrap().mass_properties().unwrap().volume_mm3,
+            session
+                .final_solid()
+                .unwrap()
+                .mass_properties()
+                .unwrap()
+                .volume_mm3,
             pre_fail_vol
         );
         let prop = session.last_failed_proposal().unwrap();
@@ -731,14 +830,24 @@ mod tests {
         assert_eq!(session.save_to_string().unwrap(), pre_fail_bytes);
 
         // Impossible fillet failure
-        assert!(session.edit_feature_param(FeatureId(5), "radius_mm", 50.0).is_err());
+        assert!(
+            session
+                .edit_feature_param(FeatureId(5), "radius_mm", 50.0)
+                .is_err()
+        );
         assert_eq!(session.save_to_string().unwrap(), pre_fail_bytes);
 
         // Undo R2=24 -> R2=20 returns to exact baseline geometry & bytes (except revision counter)
         session.undo().unwrap();
         let mp_undo = session.final_solid().unwrap().mass_properties().unwrap();
         assert!((mp_undo.volume_mm3 - exp_v20).abs() < 1e-7);
-        assert_eq!(session.document().features, PartSession::load_from_str(&baseline_bytes, cfg.clone()).unwrap().document().features);
+        assert_eq!(
+            session.document().features,
+            PartSession::load_from_str(&baseline_bytes, cfg.clone())
+                .unwrap()
+                .document()
+                .features
+        );
 
         // Undo all 6 construction commands back to empty start
         for _ in 0..6 {
