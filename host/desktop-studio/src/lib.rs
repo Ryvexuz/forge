@@ -3140,6 +3140,10 @@ impl DesktopStudioApp {
         }
     }
 
+    /// Syncs the active DCC stage's deterministic `dcc_stage=v1;...` descriptor into both
+    /// the paint canvas metadata and `AssetDb` (`MESH`). Upserting on each scrub, IK toggle,
+    /// USD inspection, or asset/state reload is intentional so downstream AssetDb revision
+    /// observers (e.g. Game Preview) stay synchronized with the current pose and bounds.
     fn sync_dcc_stage_mesh_descriptor(&mut self) {
         let bytes = self
             .workspace
@@ -3237,12 +3241,6 @@ impl DesktopStudioApp {
         } else {
             let forge_root = resolve_forge_and_repo_roots()
                 .map(|(forge, _)| forge)
-                .or_else(|| {
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .parent()
-                        .and_then(Path::parent)
-                        .map(Path::to_path_buf)
-                })
                 .ok_or_else(|| "unable to locate forge root for USD fixture".to_owned())?;
             let primary = forge_root.join("core/scene/tests/fixtures/usd/transforms.usda");
             if primary.is_file() {
@@ -3338,6 +3336,10 @@ impl DesktopStudioApp {
     }
 
     /// Renders a headless preview lookdev PNG to `scratch/dcc_stage_lookdev.png`.
+    ///
+    /// Runs synchronously with [`dcc_lookdev::LookdevTurnaroundConfig::preview_from_camera_state`]
+    /// (capped at `128x128`, `1 spp`) so UI clicks stay responsive; higher-resolution lookdev
+    /// exports should be passed an explicit config or dispatched off the UI thread.
     pub fn dcc_stage_render_lookdev_to_scratch(
         &mut self,
     ) -> Result<dcc_lookdev::LookdevFrameResult, String> {

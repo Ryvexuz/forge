@@ -13,7 +13,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use animation_core::gltf_import::{ImportedCharacter, import_rigged_gltf};
 use animation_core::ik::{
@@ -42,7 +44,203 @@ pub use scene::usd_backend::{UsdBackendCapabilities, UsdBackendKind, UsdSelectio
 /// Schema version for persisted [`DccStageState`] JSON documents.
 pub const DCC_STAGE_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum lookdev render width or height (in pixels) accepted from stage state or configs.
+pub const MAX_LOOKDEV_DIMENSION: u32 = 4096;
+/// Maximum lookdev samples-per-pixel accepted from stage state or configs.
+pub const MAX_LOOKDEV_SPP: u32 = 1024;
+/// Maximum turnaround frame count accepted from stage state or configs.
+pub const MAX_LOOKDEV_TURNTABLE_FRAMES: u32 = 64;
+
 const MAX_RIG_VERTICES: usize = 250_000;
+const MAX_STAGE_STATE_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RIG_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GLTF_JSON_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_GLTF_BIN_BYTES: u64 = 128 * 1024 * 1024;
+
+static SAFE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Ensures `dir` exists as a real directory without following symlinks in any path component.
+///
+/// Refuses if `dir` or any existing ancestor component is a symlink or a non-directory.
+pub(crate) fn ensure_safe_dir(dir: &Path, label: &str) -> Result<(), String> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => continue,
+            Component::ParentDir | Component::Normal(_) => {}
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing symlinked {label} directory {}",
+                    cur.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!("{label} path {} is not a directory", cur.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(create_err) = fs::create_dir(&cur) {
+                    if create_err.kind() == std::io::ErrorKind::AlreadyExists {
+                        let meta = fs::symlink_metadata(&cur).map_err(|me| {
+                            format!("failed to inspect {label} dir {}: {me}", cur.display())
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(format!(
+                                "refusing unsafe {label} directory {}",
+                                cur.display()
+                            ));
+                        }
+                    } else {
+                        return Err(format!(
+                            "failed to create {label} dir {}: {create_err}",
+                            cur.display()
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect {label} dir {}: {e}",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `path` is a safe regular-file write target:
+/// - `path` must have a file name,
+/// - every parent directory component must be a real directory (creating missing ones safely),
+/// - if `path` already exists, it must be a regular file and not a symlink.
+pub(crate) fn validate_safe_write_target(path: &Path, label: &str) -> Result<(), String> {
+    if path.file_name().is_none() {
+        return Err(format!("invalid {label} output path: {}", path.display()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_safe_dir(parent, label)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to write {label} through symlink {}",
+            path.display()
+        )),
+        Ok(meta) if !meta.is_file() => Err(format!(
+            "refusing to write {label} to non-regular path {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed to inspect {label} target {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Allocates a unique sibling staging path in `path`'s validated parent directory.
+pub(crate) fn next_staging_sibling_path(path: &Path, suffix: &str) -> PathBuf {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("output");
+    let seq = SAFE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{stem}.tmp.{}.{seq}{suffix}", std::process::id()))
+}
+
+/// Atomically writes `bytes` to `path` after verifying neither `path` nor any parent
+/// directory is a symlink or non-regular file.
+pub(crate) fn write_safe_file(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    validate_safe_write_target(path, label)?;
+    let tmp = next_staging_sibling_path(path, ".tmp");
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create_new(&tmp).map_err(|e| {
+            format!(
+                "failed to create {label} staging file {}: {e}",
+                tmp.display()
+            )
+        })?;
+        f.write_all(bytes).and_then(|_| f.sync_all()).map_err(|e| {
+            format!(
+                "failed to write {label} staging file {}: {e}",
+                tmp.display()
+            )
+        })?;
+        validate_safe_write_target(path, label)?;
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("failed to publish {label} to {}: {e}", path.display()))
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Reads a regular, non-symlink file up to `max_bytes`.
+pub(crate) fn read_regular_file_capped(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to inspect {label} `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to read symlinked {label} `{}`",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "expected regular {label} file `{}`",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} `{}` exceeds max size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .map_err(|e| format!("failed to open {label} `{}`: {e}", path.display()))?
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {label} `{}`: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} `{}` exceeds max size (> {max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads a regular, non-symlink UTF-8 text file up to `max_bytes`.
+pub(crate) fn read_regular_string_capped(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
+    let bytes = read_regular_file_capped(path, max_bytes, label)?;
+    String::from_utf8(bytes)
+        .map_err(|e| format!("{label} `{}` is not valid UTF-8: {e}", path.display()))
+}
 
 /// Named error type for all DCC stage operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -721,21 +919,20 @@ pub fn default_biped_rig_project(
 }
 
 /// Saves a [`RigProject`] to disk using its canonical deterministic format (`RIGPROJ_V1`).
-pub fn save_rig_project_file(project: &RigProject, path: &Path) -> Result<(), DccStageError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| DccStageError::Persistence(format!("create dir failed: {e}")))?;
-    }
-    fs::write(path, project.to_canonical_string())
-        .map_err(|e| DccStageError::Persistence(format!("write `{}` failed: {e}", path.display())))
+#[cfg(test)]
+fn save_rig_project_file(project: &RigProject, path: &Path) -> Result<(), DccStageError> {
+    write_safe_file(
+        path,
+        project.to_canonical_string().as_bytes(),
+        "rig project",
+    )
+    .map_err(DccStageError::Persistence)
 }
 
 /// Loads a [`RigProject`] from disk and rebuilds a compatible bind-pose [`RigRestMesh`].
 pub fn load_rig_project_file(path: &Path) -> Result<(RigProject, RigRestMesh), DccStageError> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| DccStageError::Rig(format!("failed to read `{}`: {e}", path.display())))?;
+    let raw = read_regular_string_capped(path, MAX_RIG_PROJECT_BYTES, "rig project")
+        .map_err(DccStageError::Rig)?;
     let project = RigProject::from_canonical_string(&raw)
         .map_err(|e| DccStageError::Rig(format!("failed to parse `{}`: {e}", path.display())))?;
     let (mut rest_mesh, _) = build_skeleton_capsule_mesh(&project.skeleton)?;
@@ -750,15 +947,29 @@ pub fn load_rig_project_file(path: &Path) -> Result<(RigProject, RigRestMesh), D
 
 /// Loads a rigged glTF 2.0 character file (e.g. `rigged_biped.gltf`) via `animation_core::gltf_import`.
 pub fn load_rigged_gltf(path: &Path) -> Result<DccGltfRigAsset, DccStageError> {
-    let text = fs::read_to_string(path).map_err(|e| {
-        DccStageError::Animation(format!("failed to read `{}`: {e}", path.display()))
-    })?;
-    let external_bin = path
-        .with_extension("bin")
-        .is_file()
-        .then(|| fs::read(path.with_extension("bin")).ok())
-        .flatten()
-        .unwrap_or_default();
+    let text = read_regular_string_capped(path, MAX_GLTF_JSON_BYTES, "glTF")
+        .map_err(DccStageError::Animation)?;
+    let bin_path = path.with_extension("bin");
+    let external_bin = match fs::symlink_metadata(&bin_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(DccStageError::Animation(format!(
+                "refusing symlinked glTF .bin sidecar `{}`",
+                bin_path.display()
+            )));
+        }
+        Ok(meta) if meta.is_file() => {
+            read_regular_file_capped(&bin_path, MAX_GLTF_BIN_BYTES, "glTF .bin sidecar")
+                .map_err(DccStageError::Animation)?
+        }
+        Ok(_) => Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(DccStageError::Animation(format!(
+                "failed to inspect `{}`: {e}",
+                bin_path.display()
+            )));
+        }
+    };
     parse_rigged_gltf(&text, &external_bin, Some(path.to_path_buf()))
 }
 
@@ -1999,26 +2210,42 @@ impl DccStageState {
         }
         let res_w = res_arr[0]
             .as_u32()
-            .filter(|&v| v > 0)
             .ok_or_else(|| DccStageError::Persistence("invalid lookdev width".into()))?;
+        if res_w == 0 || res_w > MAX_LOOKDEV_DIMENSION {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.resolution width {res_w} out of bounds (1..={MAX_LOOKDEV_DIMENSION})"
+            )));
+        }
         let res_h = res_arr[1]
             .as_u32()
-            .filter(|&v| v > 0)
             .ok_or_else(|| DccStageError::Persistence("invalid lookdev height".into()))?;
+        if res_h == 0 || res_h > MAX_LOOKDEV_DIMENSION {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.resolution height {res_h} out of bounds (1..={MAX_LOOKDEV_DIMENSION})"
+            )));
+        }
+        let spp = lookdev_obj
+            .get("spp")
+            .and_then(JsonValue::as_u32)
+            .ok_or_else(|| DccStageError::Persistence("invalid lookdev.spp".into()))?;
+        if spp == 0 || spp > MAX_LOOKDEV_SPP {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.spp {spp} out of bounds (1..={MAX_LOOKDEV_SPP})"
+            )));
+        }
+        let turntable_frames = lookdev_obj
+            .get("turntable_frames")
+            .and_then(JsonValue::as_u32)
+            .ok_or_else(|| DccStageError::Persistence("invalid lookdev.turntable_frames".into()))?;
+        if turntable_frames == 0 || turntable_frames > MAX_LOOKDEV_TURNTABLE_FRAMES {
+            return Err(DccStageError::Persistence(format!(
+                "lookdev.turntable_frames {turntable_frames} out of bounds (1..={MAX_LOOKDEV_TURNTABLE_FRAMES})"
+            )));
+        }
         let lookdev = DccLookdevCameraState {
             resolution: [res_w, res_h],
-            spp: lookdev_obj
-                .get("spp")
-                .and_then(JsonValue::as_u32)
-                .filter(|&v| v > 0)
-                .ok_or_else(|| DccStageError::Persistence("invalid lookdev.spp".into()))?,
-            turntable_frames: lookdev_obj
-                .get("turntable_frames")
-                .and_then(JsonValue::as_u32)
-                .filter(|&v| v > 0)
-                .ok_or_else(|| {
-                    DccStageError::Persistence("invalid lookdev.turntable_frames".into())
-                })?,
+            spp,
+            turntable_frames,
             turntable_yaw_deg: req_f64(lookdev_obj, "turntable_yaw_deg")?,
             elevation_deg: req_f64(lookdev_obj, "elevation_deg")?,
             distance_scale: req_f64(lookdev_obj, "distance_scale")?,
@@ -2055,25 +2282,16 @@ impl DccStageState {
         Self::from_json_value(&val)
     }
 
-    /// Writes this stage state as pretty JSON to `path`.
+    /// Writes this stage state as pretty JSON to `path`, refusing symlinked targets or parents.
     pub fn save_to_file(&self, path: &Path) -> Result<(), DccStageError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .map_err(|e| DccStageError::Persistence(format!("create dir failed: {e}")))?;
-        }
         let text = self.to_json_string()?;
-        fs::write(path, text).map_err(|e| {
-            DccStageError::Persistence(format!("write `{}` failed: {e}", path.display()))
-        })
+        write_safe_file(path, text.as_bytes(), "stage state").map_err(DccStageError::Persistence)
     }
 
-    /// Reads and parses a [`DccStageState`] from `path`.
+    /// Reads and parses a [`DccStageState`] from `path` (regular non-symlink file, size-capped).
     pub fn load_from_file(path: &Path) -> Result<Self, DccStageError> {
-        let raw = fs::read_to_string(path).map_err(|e| {
-            DccStageError::Persistence(format!("read `{}` failed: {e}", path.display()))
-        })?;
+        let raw = read_regular_string_capped(path, MAX_STAGE_STATE_JSON_BYTES, "stage state")
+            .map_err(DccStageError::Persistence)?;
         Self::from_json_string(&raw)
     }
 }
@@ -2139,19 +2357,6 @@ impl DccStageSession {
             self.state.clip_duration_sec = first_clip.duration.max(1e-6);
         }
         self.gltf_rig = Some(asset);
-        let t = self.state.scrub_time_sec;
-        self.scrub_pose(t)
-    }
-
-    /// Loads a canonical `.rigproj` file and makes it the active rig.
-    pub fn load_rig_project(&mut self, path: &Path) -> Result<&SkinnedPoseSample, DccStageError> {
-        let (project, rest_mesh) = load_rig_project_file(path)?;
-        self.state.rig_asset_path = Some(path.to_string_lossy().into_owned());
-        self.state.active_clip_name = "biped_walk".to_owned();
-        self.state.clip_duration_sec = project.clip.period;
-        self.rig_project = project;
-        self.rig_rest_mesh = rest_mesh;
-        self.gltf_rig = None;
         let t = self.state.scrub_time_sec;
         self.scrub_pose(t)
     }
@@ -2880,5 +3085,186 @@ mod tests {
                 assert!(!insp.fallback_used);
             }
         }
+    }
+
+    #[test]
+    fn stage_state_rejects_out_of_bounds_lookdev_parameters() {
+        let dir = temp_test_path("bounds_dir");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create bounds test dir");
+
+        let base_json = DccStageState::default()
+            .to_json_string()
+            .expect("serialize default stage state");
+
+        let bad_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "huge_width.json",
+                "\"resolution\": [\n      512,\n      512\n    ]",
+                "\"resolution\": [8192, 512]",
+                "out of bounds",
+            ),
+            (
+                "huge_height.json",
+                "\"resolution\": [\n      512,\n      512\n    ]",
+                "\"resolution\": [512, 100000]",
+                "out of bounds",
+            ),
+            (
+                "zero_width.json",
+                "\"resolution\": [\n      512,\n      512\n    ]",
+                "\"resolution\": [0, 512]",
+                "out of bounds",
+            ),
+            (
+                "huge_spp.json",
+                "\"spp\": 8",
+                "\"spp\": 50000",
+                "out of bounds",
+            ),
+            (
+                "huge_frames.json",
+                "\"turntable_frames\": 4",
+                "\"turntable_frames\": 512",
+                "out of bounds",
+            ),
+        ];
+
+        for &(name, needle, replacement, expected_err) in bad_cases {
+            assert!(
+                base_json.contains(needle),
+                "test fixture pattern `{needle}` not found in serialized state"
+            );
+            let bad_json = base_json.replacen(needle, replacement, 1);
+            let path = dir.join(name);
+            fs::write(&path, &bad_json).expect("write crafted stage JSON");
+            let err = DccStageState::load_from_file(&path)
+                .expect_err(&format!("expected {name} to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_err),
+                "{name}: expected error containing `{expected_err}`, got `{msg}`"
+            );
+            let sess_err = DccStageSession::load_state(&path)
+                .expect_err(&format!("expected session load of {name} to be rejected"));
+            assert!(
+                sess_err.to_string().contains(expected_err),
+                "{name} session load error: {sess_err}"
+            );
+        }
+
+        // Exact upper bounds remain accepted.
+        let mut max_state = DccStageState::default();
+        max_state.lookdev.resolution = [MAX_LOOKDEV_DIMENSION, MAX_LOOKDEV_DIMENSION];
+        max_state.lookdev.spp = MAX_LOOKDEV_SPP;
+        max_state.lookdev.turntable_frames = MAX_LOOKDEV_TURNTABLE_FRAMES;
+        let max_path = dir.join("max_valid.json");
+        max_state
+            .save_to_file(&max_path)
+            .expect("save max valid state");
+        let loaded = DccStageState::load_from_file(&max_path).expect("load max valid state");
+        assert_eq!(loaded, max_state);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_and_rig_writes_refuse_non_regular_and_symlink_targets() {
+        let dir = temp_test_path("symlink_guard_dir");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create symlink guard test dir");
+
+        let state = DccStageState::default();
+        let (project, _) = default_biped_rig_project(1.0).expect("default rig");
+
+        // Cross-platform: refuse writing to an existing directory path.
+        let existing_dir = dir.join("not_a_file");
+        fs::create_dir_all(&existing_dir).expect("create existing dir");
+        let dir_err = state
+            .save_to_file(&existing_dir)
+            .expect_err("saving stage state over directory must fail");
+        assert!(
+            dir_err.to_string().contains("non-regular"),
+            "unexpected error: {dir_err}"
+        );
+        let rig_dir_err = save_rig_project_file(&project, &existing_dir)
+            .expect_err("saving rig project over directory must fail");
+        assert!(
+            rig_dir_err.to_string().contains("non-regular"),
+            "unexpected error: {rig_dir_err}"
+        );
+
+        // Cross-platform: refuse oversized stage state JSON reads.
+        let huge_path = dir.join("oversized.json");
+        fs::write(
+            &huge_path,
+            vec![b' '; (MAX_STAGE_STATE_JSON_BYTES as usize) + 16],
+        )
+        .expect("write oversized file");
+        let size_err = DccStageState::load_from_file(&huge_path)
+            .expect_err("loading oversized stage JSON must fail");
+        assert!(
+            size_err.to_string().contains("exceeds max size"),
+            "unexpected error: {size_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.join("outside");
+            fs::create_dir_all(&outside).expect("create outside dir");
+            let sentinel = outside.join("sentinel.txt");
+            fs::write(&sentinel, "DO_NOT_OVERWRITE").expect("write sentinel");
+
+            // 1. Live symlink file target for DccStageState::save_to_file.
+            let state_link = dir.join("state_link.json");
+            symlink(&sentinel, &state_link).expect("symlink state target");
+            let err = state
+                .save_to_file(&state_link)
+                .expect_err("must refuse symlink state target");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert_eq!(
+                fs::read_to_string(&sentinel).expect("read sentinel"),
+                "DO_NOT_OVERWRITE"
+            );
+
+            // 2. Dangling symlink file target.
+            let dangling_target = outside.join("must_not_be_created.json");
+            let dangling_link = dir.join("dangling.json");
+            symlink(&dangling_target, &dangling_link).expect("symlink dangling target");
+            let err = state
+                .save_to_file(&dangling_link)
+                .expect_err("must refuse dangling symlink target");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert!(!dangling_target.exists());
+
+            // 3. Symlinked parent directory (including nested missing child dir).
+            let linked_parent = dir.join("linked_parent");
+            symlink(&outside, &linked_parent).expect("symlink parent dir");
+            let err = state
+                .save_to_file(&linked_parent.join("nested").join("state.json"))
+                .expect_err("must refuse symlinked parent directory");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert!(!outside.join("nested").exists());
+
+            // 4. Symlinked target for save_rig_project_file.
+            let rig_link = dir.join("rig_link.rigproj");
+            symlink(&sentinel, &rig_link).expect("symlink rig target");
+            let err = save_rig_project_file(&project, &rig_link)
+                .expect_err("must refuse symlink rig project target");
+            assert!(err.to_string().contains("symlink"), "{err}");
+            assert_eq!(
+                fs::read_to_string(&sentinel).expect("read sentinel"),
+                "DO_NOT_OVERWRITE"
+            );
+
+            // 5. Symlinked state file read is also refused.
+            let err = DccStageState::load_from_file(&state_link)
+                .expect_err("must refuse symlinked state read");
+            assert!(err.to_string().contains("symlink"), "{err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

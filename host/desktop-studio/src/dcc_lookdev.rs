@@ -14,8 +14,9 @@ use std::time::Instant;
 use character_assets::OpenMaterialRole;
 use foundation::sha256::sha256_hex;
 use gpu::compute_rt::RayTracingBackend;
+use mediaio::image::{ColorTag, Image, SampleFormat};
 use mediaio::limits::DecodeLimits;
-use mediaio::png::decode_png;
+use mediaio::png::{decode_png, encode_png};
 use path_tracer::color_pipeline::ColorPipeline;
 use path_tracer::embree_rt::CpuRtBackend;
 use path_tracer::studio::ToneMapOp;
@@ -32,8 +33,17 @@ use studio_render::{
 
 use crate::dcc_stage::{
     Aabb3, DccLookdevCameraState, DccStageGeometry, DccStageMesh, DccStageSession,
-    compute_vertex_normals,
+    MAX_LOOKDEV_DIMENSION, MAX_LOOKDEV_SPP, MAX_LOOKDEV_TURNTABLE_FRAMES, compute_vertex_normals,
+    ensure_safe_dir, next_staging_sibling_path, read_regular_file_capped,
+    validate_safe_write_target, write_safe_file,
 };
+
+/// Maximum stitched turnaround sheet width in pixels (aligned with `DecodeLimits::standard_4k()`).
+pub const MAX_LOOKDEV_SHEET_WIDTH: u32 = 8192;
+/// Maximum stitched turnaround sheet pixel count (aligned with `DecodeLimits::standard_4k()`).
+pub const MAX_LOOKDEV_SHEET_PIXELS: u64 = 33_177_600;
+
+const MAX_LOOKDEV_PNG_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Material appearance parameters for a DCC lookdev mesh or submesh.
 #[derive(Clone, Debug, PartialEq)]
@@ -426,10 +436,11 @@ impl LookdevTurnaroundConfig {
         self
     }
 
-    /// Builds a [`LookdevTurnaroundConfig`] from persisted [`DccLookdevCameraState`].
+    /// Builds a [`LookdevTurnaroundConfig`] from persisted [`DccLookdevCameraState`],
+    /// clamping numeric parameters into validated bounds.
     #[must_use]
     pub fn from_camera_state(cam: &DccLookdevCameraState) -> Self {
-        let n = cam.turntable_frames.max(1) as usize;
+        let n = cam.turntable_frames.clamp(1, MAX_LOOKDEV_TURNTABLE_FRAMES) as usize;
         let base_yaw = if cam.turntable_yaw_deg.is_finite() {
             cam.turntable_yaw_deg
         } else {
@@ -456,9 +467,9 @@ impl LookdevTurnaroundConfig {
             8.0
         };
         Self {
-            width: cam.resolution[0].max(16),
-            height: cam.resolution[1].max(16),
-            spp: cam.spp.max(1),
+            width: cam.resolution[0].clamp(16, MAX_LOOKDEV_DIMENSION),
+            height: cam.resolution[1].clamp(16, MAX_LOOKDEV_DIMENSION),
+            spp: cam.spp.clamp(1, MAX_LOOKDEV_SPP),
             turntable_angles_deg: angles,
             camera_elevation_deg: elev,
             fov_y_deg,
@@ -466,6 +477,22 @@ impl LookdevTurnaroundConfig {
             lighting_preset: LookdevLightingPreset::parse(&cam.lighting_preset).unwrap_or_default(),
             ..Self::default()
         }
+    }
+
+    /// Builds a fast single-frame interactive preview configuration (capped at `128x128`, `1 spp`)
+    /// sharing camera framing, yaw, elevation, focal length, and lighting preset with
+    /// [`Self::from_camera_state`].
+    #[must_use]
+    pub fn preview_from_camera_state(cam: &DccLookdevCameraState) -> Self {
+        let mut cfg = Self::from_camera_state(cam);
+        cfg.width = cfg.width.min(128);
+        cfg.height = cfg.height.min(128);
+        cfg.spp = 1;
+        cfg.max_depth = 3;
+        cfg.denoise = false;
+        cfg.turntable_angles_deg.truncate(1);
+        cfg.emit_stitched_sheet = false;
+        cfg
     }
 
     fn effective_angles(&self) -> Vec<f64> {
@@ -479,12 +506,31 @@ impl LookdevTurnaroundConfig {
         }
     }
 
-    fn validate(&self) -> Result<(), String> {
-        if self.width == 0 || self.height == 0 {
-            return Err("lookdev render width and height must be > 0".to_owned());
+    /// Validates dimensions, sample count, turntable frame count, and camera parameters.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width == 0 || self.width > MAX_LOOKDEV_DIMENSION {
+            return Err(format!(
+                "lookdev render width {} out of bounds (1..={MAX_LOOKDEV_DIMENSION})",
+                self.width
+            ));
         }
-        if self.spp == 0 {
-            return Err("lookdev spp must be > 0".to_owned());
+        if self.height == 0 || self.height > MAX_LOOKDEV_DIMENSION {
+            return Err(format!(
+                "lookdev render height {} out of bounds (1..={MAX_LOOKDEV_DIMENSION})",
+                self.height
+            ));
+        }
+        if self.spp == 0 || self.spp > MAX_LOOKDEV_SPP {
+            return Err(format!(
+                "lookdev spp {} out of bounds (1..={MAX_LOOKDEV_SPP})",
+                self.spp
+            ));
+        }
+        if self.turntable_angles_deg.len() > MAX_LOOKDEV_TURNTABLE_FRAMES as usize {
+            return Err(format!(
+                "lookdev turntable frame count {} exceeds limit ({MAX_LOOKDEV_TURNTABLE_FRAMES})",
+                self.turntable_angles_deg.len()
+            ));
         }
         if !self.fov_y_deg.is_finite() || self.fov_y_deg <= 1.0 || self.fov_y_deg >= 175.0 {
             return Err(format!("invalid lookdev fov_y_deg: {}", self.fov_y_deg));
@@ -1244,14 +1290,78 @@ fn make_studio_render_config(
     }
 }
 
-fn ensure_parent_dir(path: &Path, label: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {label} dir {}: {e}", parent.display()))?;
+fn validate_sheet_dimensions(
+    panel_width: u32,
+    panel_height: u32,
+    panel_count: u32,
+) -> Result<u32, String> {
+    if panel_count == 0 || panel_count > MAX_LOOKDEV_TURNTABLE_FRAMES {
+        return Err(format!(
+            "turnaround sheet panel count {panel_count} out of bounds (1..={MAX_LOOKDEV_TURNTABLE_FRAMES})"
+        ));
     }
-    Ok(())
+    let total_width = panel_width
+        .checked_mul(panel_count)
+        .ok_or_else(|| "turnaround sheet width overflow".to_owned())?;
+    if total_width == 0 || total_width > MAX_LOOKDEV_SHEET_WIDTH {
+        return Err(format!(
+            "turnaround sheet width {total_width} exceeds limit ({MAX_LOOKDEV_SHEET_WIDTH})"
+        ));
+    }
+    let total_pixels = u64::from(total_width)
+        .checked_mul(u64::from(panel_height))
+        .ok_or_else(|| "turnaround sheet pixel count overflow".to_owned())?;
+    if total_pixels > MAX_LOOKDEV_SHEET_PIXELS {
+        return Err(format!(
+            "turnaround sheet pixel count {total_pixels} exceeds limit ({MAX_LOOKDEV_SHEET_PIXELS})"
+        ));
+    }
+    Ok(total_width)
+}
+
+fn with_safe_staged_png_output<T>(
+    out_png: &Path,
+    label: &str,
+    render_fn: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    validate_safe_write_target(out_png, label)?;
+    let tmp = next_staging_sibling_path(out_png, ".png");
+    if fs::symlink_metadata(&tmp).is_ok() {
+        return Err(format!(
+            "staging {label} output path already exists: {}",
+            tmp.display()
+        ));
+    }
+    match render_fn(&tmp) {
+        Ok(val) => {
+            let publish = (|| -> Result<(), String> {
+                validate_safe_write_target(out_png, label)?;
+                let tmp_meta = fs::symlink_metadata(&tmp)
+                    .map_err(|e| format!("missing staged {label} output {}: {e}", tmp.display()))?;
+                if tmp_meta.file_type().is_symlink() || !tmp_meta.is_file() {
+                    return Err(format!(
+                        "staged {label} output {} is not a regular file",
+                        tmp.display()
+                    ));
+                }
+                fs::rename(&tmp, out_png).map_err(|e| {
+                    format!(
+                        "failed to publish {label} PNG to {}: {e}",
+                        out_png.display()
+                    )
+                })
+            })();
+            if let Err(err) = publish {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
 }
 
 fn render_bundle_panel_to_png(
@@ -1261,8 +1371,18 @@ fn render_bundle_panel_to_png(
     config: &LookdevTurnaroundConfig,
     out_png: &Path,
 ) -> Result<(String, Option<String>), String> {
-    ensure_parent_dir(out_png, "lookdev output")?;
+    with_safe_staged_png_output(out_png, "lookdev output", |staged_png| {
+        render_bundle_panel_to_staged_png(bundle, panel_index, panel_count, config, staged_png)
+    })
+}
 
+fn render_bundle_panel_to_staged_png(
+    bundle: &CharacterBundle,
+    panel_index: u32,
+    panel_count: u32,
+    config: &LookdevTurnaroundConfig,
+    out_png: &Path,
+) -> Result<(String, Option<String>), String> {
     match config.backend {
         LookdevBackendPreference::Auto | LookdevBackendPreference::StudioTiledCpu => {
             let full_w = config
@@ -1346,7 +1466,7 @@ fn render_bundle_panel_to_png(
                         Err(cpu_err) => {
                             let mut tiled_fallback = config.clone();
                             tiled_fallback.backend = LookdevBackendPreference::StudioTiledCpu;
-                            let (backend_label, _) = render_bundle_panel_to_png(
+                            let (backend_label, _) = render_bundle_panel_to_staged_png(
                                 bundle,
                                 panel_index,
                                 panel_count,
@@ -1374,6 +1494,8 @@ pub fn render_lookdev_png(
     out_png: &Path,
 ) -> Result<LookdevFrameResult, String> {
     let t0 = Instant::now();
+    config.validate()?;
+    validate_safe_write_target(out_png, "lookdev output")?;
     let angles = config.effective_angles();
     let angle = angles[0];
     let built = build_lookdev_bundle(mesh, config, &[angle])?;
@@ -1398,53 +1520,40 @@ pub fn render_lookdev_png(
     })
 }
 
-/// Renders a stitched multi-panel turnaround PNG sheet (`panel_count * width` by `height`).
-pub fn render_lookdev_turnaround_sheet(
-    mesh: &LookdevMeshInput,
+fn render_turnaround_sheet_to_staged_png(
+    bundle: &CharacterBundle,
     config: &LookdevTurnaroundConfig,
-    out_png: &Path,
-) -> Result<LookdevTurnaroundSheetResult, String> {
-    let t0 = Instant::now();
-    let angles = config.effective_angles();
-    let panel_count = angles.len() as u32;
-    let total_width = config
-        .width
-        .checked_mul(panel_count)
-        .ok_or_else(|| "turnaround sheet width overflow".to_owned())?;
-    let built = build_lookdev_bundle(mesh, config, &angles)?;
-    let bundle = &built.bundle;
-    let triangle_count = built.triangle_count;
-
-    ensure_parent_dir(out_png, "turnaround sheet")?;
-
-    let (active_backend, fallback_reason) = match config.backend {
+    total_width: u32,
+    staged_png: &Path,
+) -> Result<(String, Option<String>), String> {
+    match config.backend {
         LookdevBackendPreference::Auto | LookdevBackendPreference::StudioTiledCpu => {
             let studio_cfg = make_studio_render_config(config, total_width, Vec::new(), None);
-            render_turnaround_to_png(bundle, out_png, &studio_cfg)
+            render_turnaround_to_png(bundle, staged_png, &studio_cfg)
                 .map_err(|e| format!("studio-render turnaround sheet failed: {e}"))?;
-            ("studio-render/tiled-cpu".to_owned(), None)
+            Ok(("studio-render/tiled-cpu".to_owned(), None))
         }
         LookdevBackendPreference::RtCpu => {
             let rt_cfg =
                 make_dcc_rt_config(config, total_width, config.height, 0, RenderBackend::Cpu, 0);
-            let summary = render_bundle_turnaround_rt(bundle, out_png, &rt_cfg)
+            let summary = render_bundle_turnaround_rt(bundle, staged_png, &rt_cfg)
                 .map_err(|e| format!("studio-render RT CPU turnaround failed: {e}"))?;
             let adapter = summary
                 .panel_outputs
                 .first()
                 .map_or("cpu", |o| o.adapter_name.as_str());
-            (format!("studio-render/rt-cpu ({adapter})"), None)
+            Ok((format!("studio-render/rt-cpu ({adapter})"), None))
         }
         LookdevBackendPreference::RtGpuWithFallback => {
             let gpu_cfg =
                 make_dcc_rt_config(config, total_width, config.height, 0, RenderBackend::Gpu, 0);
-            match render_bundle_turnaround_rt(bundle, out_png, &gpu_cfg) {
+            match render_bundle_turnaround_rt(bundle, staged_png, &gpu_cfg) {
                 Ok(summary) => {
                     let adapter = summary
                         .panel_outputs
                         .first()
                         .map_or("gpu", |o| o.adapter_name.as_str());
-                    (format!("studio-render/rt-gpu ({adapter})"), None)
+                    Ok((format!("studio-render/rt-gpu ({adapter})"), None))
                 }
                 Err(gpu_err) => {
                     let cpu_cfg = make_dcc_rt_config(
@@ -1455,8 +1564,8 @@ pub fn render_lookdev_turnaround_sheet(
                         RenderBackend::Cpu,
                         0,
                     );
-                    let summary =
-                        render_bundle_turnaround_rt(bundle, out_png, &cpu_cfg).map_err(|e| {
+                    let summary = render_bundle_turnaround_rt(bundle, staged_png, &cpu_cfg)
+                        .map_err(|e| {
                             format!(
                                 "studio-render RT GPU ({gpu_err}) and CPU fallback ({e}) failed"
                             )
@@ -1465,14 +1574,36 @@ pub fn render_lookdev_turnaround_sheet(
                         .panel_outputs
                         .first()
                         .map_or("cpu", |o| o.adapter_name.as_str());
-                    (
+                    Ok((
                         format!("studio-render/rt-cpu ({adapter})"),
                         Some(format!("GPU unavailable ({gpu_err}); fell back to RT CPU")),
-                    )
+                    ))
                 }
             }
         }
-    };
+    }
+}
+
+/// Renders a stitched multi-panel turnaround PNG sheet (`panel_count * width` by `height`).
+pub fn render_lookdev_turnaround_sheet(
+    mesh: &LookdevMeshInput,
+    config: &LookdevTurnaroundConfig,
+    out_png: &Path,
+) -> Result<LookdevTurnaroundSheetResult, String> {
+    let t0 = Instant::now();
+    config.validate()?;
+    let angles = config.effective_angles();
+    let panel_count = angles.len() as u32;
+    let total_width = validate_sheet_dimensions(config.width, config.height, panel_count)?;
+    validate_safe_write_target(out_png, "turnaround sheet")?;
+    let built = build_lookdev_bundle(mesh, config, &angles)?;
+    let bundle = &built.bundle;
+    let triangle_count = built.triangle_count;
+
+    let (active_backend, fallback_reason) =
+        with_safe_staged_png_output(out_png, "turnaround sheet", |staged_png| {
+            render_turnaround_sheet_to_staged_png(bundle, config, total_width, staged_png)
+        })?;
 
     let verification = verify_rendered_png(out_png)?;
     if verification.width != total_width || verification.height != config.height {
@@ -1495,19 +1626,121 @@ pub fn render_lookdev_turnaround_sheet(
     })
 }
 
+fn stitch_rendered_frames_to_sheet(
+    frames: &[LookdevFrameResult],
+    config: &LookdevTurnaroundConfig,
+    sheet_path: &Path,
+    active_backend: &str,
+    fallback_reason: Option<String>,
+    triangle_count: usize,
+) -> Result<LookdevTurnaroundSheetResult, String> {
+    let t0 = Instant::now();
+    let panel_count =
+        u32::try_from(frames.len()).map_err(|_| "turnaround panel count overflow".to_owned())?;
+    let total_width = validate_sheet_dimensions(config.width, config.height, panel_count)?;
+    let panel_w = config.width as usize;
+    let panel_h = config.height as usize;
+    let total_w = total_width as usize;
+    let out_ch = 4_usize;
+    let mut sheet_rgba = vec![0_u8; total_w * panel_h * out_ch];
+    let mut panel_angles_deg = Vec::with_capacity(frames.len());
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let raw =
+            read_regular_file_capped(&frame.path, MAX_LOOKDEV_PNG_BYTES, "turnaround frame PNG")?;
+        let img = decode_png(&raw, &DecodeLimits::standard_4k()).map_err(|e| {
+            format!(
+                "failed to decode rendered frame {} for sheet stitching: {e}",
+                frame.path.display()
+            )
+        })?;
+        if img.width != config.width || img.height != config.height || img.channels < 3 {
+            return Err(format!(
+                "frame {idx} has incompatible layout {}x{} ch={} for {}x{} sheet",
+                img.width, img.height, img.channels, config.width, config.height
+            ));
+        }
+        let src_ch = img.channels as usize;
+        let dst_x_off = idx * panel_w;
+        for y in 0..panel_h {
+            for x in 0..panel_w {
+                let src = (y * panel_w + x) * src_ch;
+                let dst = (y * total_w + dst_x_off + x) * out_ch;
+                sheet_rgba[dst] = img.data[src];
+                sheet_rgba[dst + 1] = img.data[src + 1];
+                sheet_rgba[dst + 2] = img.data[src + 2];
+                sheet_rgba[dst + 3] = if src_ch >= 4 { img.data[src + 3] } else { 255 };
+            }
+        }
+        panel_angles_deg.push(frame.azimuth_deg);
+    }
+
+    let sheet_img = Image::new(
+        total_width,
+        config.height,
+        4,
+        SampleFormat::U8,
+        ColorTag::Srgb,
+        sheet_rgba,
+    )
+    .map_err(|e| format!("failed to construct stitched turnaround image: {e}"))?;
+    let encoded = encode_png(&sheet_img)
+        .map_err(|e| format!("failed to encode stitched turnaround sheet PNG: {e}"))?;
+    write_safe_file(sheet_path, &encoded, "turnaround sheet")?;
+    let verification = verify_rendered_png(sheet_path)?;
+    if verification.width != total_width || verification.height != config.height {
+        return Err(format!(
+            "turnaround sheet dimensions {}x{} do not match expected {}x{}",
+            verification.width, verification.height, total_width, config.height
+        ));
+    }
+
+    Ok(LookdevTurnaroundSheetResult {
+        path: sheet_path.to_path_buf(),
+        panel_angles_deg,
+        panel_width: config.width,
+        panel_height: config.height,
+        verification,
+        active_backend: active_backend.to_owned(),
+        fallback_reason,
+        triangle_count,
+        wall_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
 /// Renders a multi-angle turnaround PNG sequence (`frame_000.png`, `frame_001.png`, ...)
-/// into `out_dir`, plus an optional stitched `turnaround_sheet.png`.
+/// into `out_dir`, plus an optional stitched `turnaround_sheet.png` assembled from the
+/// already-rendered frames without re-rendering.
 pub fn render_lookdev_turnaround(
     mesh: &LookdevMeshInput,
     config: &LookdevTurnaroundConfig,
     out_dir: &Path,
 ) -> Result<LookdevTurnaroundResult, String> {
     let t_total = Instant::now();
-    fs::create_dir_all(out_dir)
-        .map_err(|e| format!("failed to create turnaround dir {}: {e}", out_dir.display()))?;
-
+    config.validate()?;
     let angles = config.effective_angles();
     let panel_count = angles.len() as u32;
+    let sheet_path = if config.emit_stitched_sheet {
+        let _ = validate_sheet_dimensions(config.width, config.height, panel_count)?;
+        Some(
+            config
+                .output_png
+                .clone()
+                .unwrap_or_else(|| out_dir.join("turnaround_sheet.png")),
+        )
+    } else {
+        None
+    };
+
+    ensure_safe_dir(out_dir, "turnaround")?;
+    for idx in 0..angles.len() {
+        let frame_path = out_dir.join(format!("frame_{idx:03}.png"));
+        validate_safe_write_target(&frame_path, "turnaround frame")?;
+    }
+    if let Some(sheet) = &sheet_path {
+        validate_safe_write_target(sheet, "turnaround sheet")?;
+    }
+
     let built = build_lookdev_bundle(mesh, config, &angles)?;
 
     let mut frames = Vec::with_capacity(angles.len());
@@ -1547,12 +1780,15 @@ pub fn render_lookdev_turnaround(
         });
     }
 
-    let stitched_sheet = if config.emit_stitched_sheet {
-        let sheet_path = config
-            .output_png
-            .clone()
-            .unwrap_or_else(|| out_dir.join("turnaround_sheet.png"));
-        Some(render_lookdev_turnaround_sheet(mesh, config, &sheet_path)?)
+    let stitched_sheet = if let Some(sheet) = &sheet_path {
+        Some(stitch_rendered_frames_to_sheet(
+            &frames,
+            config,
+            sheet,
+            &last_backend,
+            last_fallback.clone(),
+            built.triangle_count,
+        )?)
     } else {
         None
     };
@@ -1602,11 +1838,10 @@ pub fn render_stage_session_lookdev_png(
     render_stage_geometry_png(&geom, &cfg, out_png)
 }
 
-/// Decodes a rendered PNG from disk and computes real non-blank geometry verification stats
-/// and SHA-256 digests.
+/// Decodes a rendered PNG from disk (regular non-symlink file, size-capped) and computes
+/// real non-blank geometry verification stats and SHA-256 digests.
 pub fn verify_rendered_png(path: &Path) -> Result<LookdevImageVerification, String> {
-    let raw = fs::read(path)
-        .map_err(|e| format!("failed to read rendered PNG {}: {e}", path.display()))?;
+    let raw = read_regular_file_capped(path, MAX_LOOKDEV_PNG_BYTES, "rendered PNG")?;
     if raw.len() < 8 {
         return Err(format!(
             "rendered PNG {} is truncated ({} bytes)",
@@ -1764,10 +1999,8 @@ pub fn verify_rendered_png(path: &Path) -> Result<LookdevImageVerification, Stri
 
 /// Compares two rendered lookdev PNGs to quantify pose or turntable angle differences.
 pub fn compare_rendered_pngs(path_a: &Path, path_b: &Path) -> Result<LookdevFrameDiff, String> {
-    let raw_a =
-        fs::read(path_a).map_err(|e| format!("failed to read PNG {}: {e}", path_a.display()))?;
-    let raw_b =
-        fs::read(path_b).map_err(|e| format!("failed to read PNG {}: {e}", path_b.display()))?;
+    let raw_a = read_regular_file_capped(path_a, MAX_LOOKDEV_PNG_BYTES, "PNG")?;
+    let raw_b = read_regular_file_capped(path_b, MAX_LOOKDEV_PNG_BYTES, "PNG")?;
     let img_a = decode_png(&raw_a, &DecodeLimits::standard_4k())
         .map_err(|e| format!("failed to decode PNG {}: {e}", path_a.display()))?;
     let img_b = decode_png(&raw_b, &DecodeLimits::standard_4k())
@@ -1820,9 +2053,6 @@ pub fn compare_rendered_pngs(path_a: &Path, path_b: &Path) -> Result<LookdevFram
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    use mediaio::image::{ColorTag, Image, SampleFormat};
-    use mediaio::png::encode_png;
 
     use super::*;
     use crate::dcc_stage::{Aabb3, DccGeometrySourceKind, DccLookdevMaterial};
@@ -2196,5 +2426,172 @@ mod tests {
             !diff.pixel_sha256_equal && diff.changed_pixel_count > 16,
             "expected distinct walk poses in rendered lookdev PNGs: {diff:?}"
         );
+    }
+
+    #[test]
+    fn lookdev_config_bounds_validation_and_camera_state_clamping() {
+        let dir = TestDir::new("bounds_validation");
+        let mesh = make_posed_biped_mesh(0.0, 0.0);
+
+        let mut bad_w = LookdevTurnaroundConfig::fast_preview(64, 64, 1);
+        bad_w.width = MAX_LOOKDEV_DIMENSION + 1;
+        assert!(bad_w.validate().unwrap_err().contains("out of bounds"));
+        let png_bad = dir.path().join("should_not_exist.png");
+        assert!(
+            render_lookdev_png(&mesh, &bad_w, &png_bad)
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(!png_bad.exists());
+
+        let mut bad_spp = LookdevTurnaroundConfig::fast_preview(64, 64, 1);
+        bad_spp.spp = MAX_LOOKDEV_SPP + 1;
+        assert!(bad_spp.validate().unwrap_err().contains("out of bounds"));
+
+        let mut bad_frames = LookdevTurnaroundConfig::fast_preview(64, 64, 1);
+        bad_frames.turntable_angles_deg = vec![0.0; (MAX_LOOKDEV_TURNTABLE_FRAMES as usize) + 1];
+        assert!(bad_frames.validate().unwrap_err().contains("exceeds limit"));
+
+        // Stitched sheet width > MAX_LOOKDEV_SHEET_WIDTH must fail before rendering or creating files.
+        let mut oversized_sheet = LookdevTurnaroundConfig::fast_preview(2048, 64, 8);
+        oversized_sheet.emit_stitched_sheet = true;
+        let sheet_dir = dir.path().join("oversized_sheet");
+        let err = render_lookdev_turnaround(&mesh, &oversized_sheet, &sheet_dir)
+            .expect_err("oversized turnaround sheet must be rejected");
+        assert!(err.contains("exceeds limit"), "{err}");
+        assert!(!sheet_dir.exists());
+
+        // from_camera_state clamps extreme camera state values; preview_from_camera_state caps to 128/1spp.
+        let extreme_cam = DccLookdevCameraState {
+            resolution: [99_999, 99_999],
+            spp: 99_999,
+            turntable_frames: 999,
+            turntable_yaw_deg: 35.0,
+            elevation_deg: 15.0,
+            distance_scale: 1.0,
+            focal_length_mm: 50.0,
+            lighting_preset: "warm_key_cool_fill".to_owned(),
+        };
+        let clamped = LookdevTurnaroundConfig::from_camera_state(&extreme_cam);
+        assert_eq!(
+            (clamped.width, clamped.height),
+            (MAX_LOOKDEV_DIMENSION, MAX_LOOKDEV_DIMENSION)
+        );
+        assert_eq!(clamped.spp, MAX_LOOKDEV_SPP);
+        assert_eq!(
+            clamped.turntable_angles_deg.len(),
+            MAX_LOOKDEV_TURNTABLE_FRAMES as usize
+        );
+        clamped.validate().expect("clamped config must validate");
+
+        let preview = LookdevTurnaroundConfig::preview_from_camera_state(&extreme_cam);
+        assert_eq!((preview.width, preview.height, preview.spp), (128, 128, 1));
+        assert_eq!(preview.turntable_angles_deg, vec![35.0]);
+        assert_eq!(
+            preview.lighting_preset,
+            LookdevLightingPreset::WarmKeyCoolFill
+        );
+    }
+
+    #[test]
+    fn lookdev_writes_refuse_symlinks_and_non_regular_targets() {
+        let dir = TestDir::new("symlink_guard");
+        let mesh = make_posed_biped_mesh(0.0, 0.0);
+        let cfg = LookdevTurnaroundConfig::single_angle(48, 48, 0.0);
+
+        // Cross-platform: refuse rendering a PNG over an existing directory.
+        let dir_target = dir.path().join("existing_dir");
+        fs::create_dir_all(&dir_target).expect("create existing dir");
+        let err = render_lookdev_png(&mesh, &cfg, &dir_target)
+            .expect_err("rendering PNG over directory must fail");
+        assert!(err.contains("non-regular"), "{err}");
+
+        // Cross-platform: refuse turnaround into a regular file path.
+        let file_as_dir = dir.path().join("regular_file.txt");
+        fs::write(&file_as_dir, "keep").expect("write regular file");
+        let err = render_lookdev_turnaround(&mesh, &cfg, &file_as_dir)
+            .expect_err("turnaround into regular file must fail");
+        assert!(err.contains("not a directory"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).expect("create outside dir");
+            let sentinel = outside.join("sentinel.png");
+            fs::write(&sentinel, b"KEEP_ME_INTACT").expect("write sentinel");
+
+            // 1. Single PNG symlink target.
+            let png_link = dir.path().join("dcc_stage_lookdev.png");
+            symlink(&sentinel, &png_link).expect("symlink png target");
+            let err = render_lookdev_png(&mesh, &cfg, &png_link)
+                .expect_err("must refuse symlink lookdev PNG target");
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"KEEP_ME_INTACT"
+            );
+
+            // 2. Single PNG inside symlinked parent directory (e.g. symlinked scratch/).
+            let linked_scratch = dir.path().join("scratch_link");
+            symlink(&outside, &linked_scratch).expect("symlink scratch dir");
+            let err =
+                render_lookdev_png(&mesh, &cfg, &linked_scratch.join("dcc_stage_lookdev.png"))
+                    .expect_err("must refuse symlinked parent directory");
+            assert!(err.contains("symlink"), "{err}");
+            assert!(!outside.join("dcc_stage_lookdev.png").exists());
+
+            // 3. Turnaround into symlinked output directory.
+            let linked_turn_dir = dir.path().join("turn_dir_link");
+            symlink(&outside, &linked_turn_dir).expect("symlink turnaround dir");
+            let err = render_lookdev_turnaround(&mesh, &cfg, &linked_turn_dir)
+                .expect_err("must refuse symlinked turnaround dir");
+            assert!(err.contains("symlink"), "{err}");
+            assert!(!outside.join("frame_000.png").exists());
+
+            // 4. Turnaround with symlinked frame_000.png inside real output dir.
+            let real_turn_dir = dir.path().join("turn_real_frame_link");
+            fs::create_dir_all(&real_turn_dir).expect("create real turn dir");
+            symlink(&sentinel, real_turn_dir.join("frame_000.png")).expect("symlink frame_000");
+            let err = render_lookdev_turnaround(&mesh, &cfg, &real_turn_dir)
+                .expect_err("must refuse symlinked frame_000.png");
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"KEEP_ME_INTACT"
+            );
+
+            // 5. Turnaround with emit_stitched_sheet=true and symlinked turnaround_sheet.png
+            // must fail BEFORE rendering frame_000.png.
+            let mut sheet_cfg = LookdevTurnaroundConfig::fast_preview(48, 48, 2);
+            sheet_cfg.emit_stitched_sheet = true;
+            let real_sheet_dir = dir.path().join("turn_real_sheet_link");
+            fs::create_dir_all(&real_sheet_dir).expect("create real sheet dir");
+            symlink(&sentinel, real_sheet_dir.join("turnaround_sheet.png"))
+                .expect("symlink turnaround_sheet");
+            let err = render_lookdev_turnaround(&mesh, &sheet_cfg, &real_sheet_dir)
+                .expect_err("must refuse symlinked turnaround_sheet.png");
+            assert!(err.contains("symlink"), "{err}");
+            assert!(
+                !real_sheet_dir.join("frame_000.png").exists(),
+                "must reject symlinked sheet before rendering frame_000.png"
+            );
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"KEEP_ME_INTACT"
+            );
+
+            // 6. Direct render_lookdev_turnaround_sheet symlink target.
+            let direct_sheet_link = dir.path().join("direct_sheet.png");
+            symlink(&sentinel, &direct_sheet_link).expect("symlink direct sheet");
+            let err = render_lookdev_turnaround_sheet(&mesh, &sheet_cfg, &direct_sheet_link)
+                .expect_err("must refuse symlinked direct sheet target");
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"KEEP_ME_INTACT"
+            );
+        }
     }
 }

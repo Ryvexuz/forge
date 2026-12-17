@@ -960,3 +960,91 @@ fn e2e_studio_app_dcc_preset_and_ui_wiring() {
         .clone();
     assert_eq!(loaded_state, expected_state);
 }
+
+/// 7. E2E regression test for OP-G204 blocking fixes:
+///    - Rejects out-of-bounds `resolution`, `spp`, and `turntable_frames` when loading state JSON.
+///    - Refuses symlinked targets and symlinked parent directories on state and lookdev writes.
+#[test]
+fn e2e_stage_state_bounds_and_symlink_write_guards() {
+    let dir = TestTempDir::new("bounds_and_symlinks");
+    let mut app = DesktopStudioApp::new();
+    app.paused = true;
+    app.use_gpu_two_pass = false;
+
+    let valid_path = dir.path().join("valid_state.json");
+    app.dcc_stage_save_state(&valid_path)
+        .expect("save valid initial stage state");
+    let valid_json = fs::read_to_string(&valid_path).expect("read valid stage JSON");
+
+    for (label, needle, replacement) in [
+        (
+            "bad_res.json",
+            "\"resolution\": [\n      512,\n      512\n    ]",
+            "\"resolution\": [16384, 512]",
+        ),
+        ("bad_spp.json", "\"spp\": 8", "\"spp\": 9999"),
+        (
+            "bad_frames.json",
+            "\"turntable_frames\": 4",
+            "\"turntable_frames\": 128",
+        ),
+    ] {
+        assert!(
+            valid_json.contains(needle),
+            "expected `{needle}` in saved stage JSON"
+        );
+        let bad_path = dir.path().join(label);
+        fs::write(&bad_path, valid_json.replacen(needle, replacement, 1))
+            .expect("write crafted stage JSON");
+        let err = app
+            .dcc_stage_load_state(&bad_path)
+            .expect_err(&format!("expected {label} to be rejected"));
+        assert!(
+            err.contains("out of bounds"),
+            "{label}: expected out of bounds error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        let sentinel = outside.join("protected.txt");
+        fs::write(&sentinel, b"PROTECTED_BYTES").expect("write sentinel");
+
+        let state_link = dir.path().join("state_link.json");
+        symlink(&sentinel, &state_link).expect("symlink state file");
+        let err = app
+            .dcc_stage_save_state(&state_link)
+            .expect_err("app.dcc_stage_save_state must refuse symlink target");
+        assert!(err.contains("symlink"), "{err}");
+
+        let png_link = dir.path().join("lookdev_link.png");
+        symlink(&sentinel, &png_link).expect("symlink lookdev png");
+        let cfg = LookdevTurnaroundConfig::single_angle(48, 48, 0.0);
+        let err = app
+            .dcc_stage_render_lookdev_png(&png_link, Some(&cfg))
+            .expect_err("app.dcc_stage_render_lookdev_png must refuse symlink target");
+        assert!(err.contains("symlink"), "{err}");
+
+        let linked_dir = dir.path().join("linked_out");
+        symlink(&outside, &linked_dir).expect("symlink output dir");
+        let err = app
+            .dcc_stage_render_lookdev_png(&linked_dir.join("dcc_stage_lookdev.png"), Some(&cfg))
+            .expect_err("app.dcc_stage_render_lookdev_png must refuse symlinked parent dir");
+        assert!(err.contains("symlink"), "{err}");
+        let err = app
+            .dcc_stage_render_turnaround(&linked_dir, Some(&cfg))
+            .expect_err("app.dcc_stage_render_turnaround must refuse symlinked dir");
+        assert!(err.contains("symlink"), "{err}");
+
+        assert_eq!(
+            fs::read(&sentinel).expect("read sentinel"),
+            b"PROTECTED_BYTES"
+        );
+        assert!(!outside.join("dcc_stage_lookdev.png").exists());
+        assert!(!outside.join("frame_000.png").exists());
+    }
+}
