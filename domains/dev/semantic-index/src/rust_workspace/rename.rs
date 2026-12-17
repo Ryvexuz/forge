@@ -10,13 +10,12 @@ use std::{
 };
 
 use code_editor::sha256_hex;
-use tree_sitter::Node;
 
 use super::{
     Result, Role, RustWorkspaceIndex, WorkspaceItemKind, WorkspaceLocation, error_count,
-    for_each_node, is_ident_kind, manifest::to_path, parse_rust, text,
+    for_each_node, is_ident_kind, manifest::to_path, text,
 };
-use crate::{SymbolKind, lexer::is_rust_keyword};
+use crate::{SymbolKind, lexer::is_rust_keyword, syntax::SyntaxNode};
 
 /// A checked rename plan. Nothing is written until [`WorkspaceRename::apply`].
 #[derive(Debug, Clone)]
@@ -155,7 +154,7 @@ impl RustWorkspaceIndex {
                     return;
                 }
                 let t = text(node, &sf.text);
-                let at = || format!("{rel}:{}", node.start_position().row + 1);
+                let at = || format!("{rel}:{}", node.start_row() + 1);
                 if t == new_name || t == raw_new {
                     if !node
                         .parent()
@@ -198,7 +197,7 @@ impl RustWorkspaceIndex {
             let src = &self.files[rel].text;
             let updated = splice(src, spans, new_name);
             let before = error_count(&self.files[rel].tree);
-            let after = error_count(&parse_rust(&updated)?);
+            let after = error_count(&self.parse_rust(&updated)?);
             if after > before {
                 return Err(format!("rename would introduce parse errors in {rel}"));
             }
@@ -224,7 +223,7 @@ impl RustWorkspaceIndex {
         target: usize,
         file: &str,
         src: &str,
-        node: Node<'_>,
+        node: SyntaxNode<'_>,
     ) -> Result<bool> {
         let role = self.classify(file, src, node);
         match (mode, role) {
