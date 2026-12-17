@@ -5,11 +5,9 @@ use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
 use crate::cad_workspace::{
-    CadBackend, CadStepArtifact, CadWorkspace, CamPlanMode, StlExportOptions,
+    CadStepArtifact, CadWorkspace, CamPlanMode, OcctBrepPreset, StlExportOptions,
 };
-use crate::studio_shell::{
-    AudioMasterFx, AudioPatternState, CadStudioState, EdaStudioState, GeoStudioState,
-};
+use adaptive_geom::{ParametricSolidKind, SourceMesh};
 use assemblies_drawings::{OcctProjectionOptions, ViewKind};
 use asset_db::{AssetDb, AssetKind};
 use audio_dsp::block::Block;
@@ -22,14 +20,21 @@ use brep_kernel::brep::{Axis, EdgePredicate, Solid};
 use brep_kernel::config::{BrepConfig, BrepLimits};
 use brep_kernel::fillet::fillet_edge;
 use brep_kernel::step::export_step_solid;
-use cam::BackplotReport;
+use cam::{
+    BackplotConfig, BackplotReport, ContourSide, CuttingParams, Operation, PocketStrategy,
+    Polygon2D, StockSpec, ToolSpec, export_gcode_rs274, generate_toolpath,
+    simulate_and_verify_gcode,
+};
 use eda_pcb::{
     DesignRules, FootprintPlacement, Layer, Netlist, PadDef, PadLayers, PadShape, PcbBoard,
     PinDirection, PinRef, Schematic, SchematicComponent, SchematicNet, SchematicPin,
     compile_netlist, export_fab_files, run_drc,
 };
 use gis_core::{Crs, DemGrid, LonLat, UtmCoord, reproject_point, wgs84_to_utm};
-use live_link::{LengthUnit, LiveDocument, MaterialSpec, PartGeometry, PlayableLevel};
+use live_link::{
+    LengthUnit, LiveDocument, MaterialSpec, PartGeometry, PlayableLevel, SpatialFrame, export_binary_stl_bytes,
+};
+use crate::studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, EdaStudioState, GeoStudioState};
 
 pub fn default_brep_config() -> Result<BrepConfig, String> {
     BrepConfig::from_limits(BrepLimits {
@@ -70,41 +75,15 @@ pub struct CadPipelineResult {
     pub mass_kg: f64,
 }
 
-/// Builds the active CAD Studio solid via the single-truth `CadWorkspace` (using OCCT when
-/// available, or pure-Rust `brep-kernel` when OCCT cannot load), exports STEP AP214, and
-/// publishes into `LiveDocument`.
+/// Builds a real `brep-kernel` manifold solid in `mm`/Z-up, converts physical bounds via
+/// `SpatialFrame::cad_brep()` -> `SpatialFrame::rigid_body()` (`m`/Y-up), exports STEP AP214,
+/// and publishes into `LiveDocument`.
 pub fn execute_real_cad_solid(
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
     material: MaterialSpec,
 ) -> Result<CadPipelineResult, String> {
-    let workspace = CadWorkspace::from_cad_studio_state(cad)?;
-    let step = workspace.export_step_ap214()?;
-    let (mesh_vert_count, mesh_tri_count) = match workspace.backend() {
-        CadBackend::Occt => {
-            let tess = workspace.tessellate()?;
-            (tess.vertices.len(), tess.triangles.len())
-        }
-        CadBackend::PureRust => (
-            step.counts.vertices as usize,
-            step.counts.faces as usize * 2,
-        ),
-    };
-    let result = publish_workspace_cad_solid(
-        doc,
-        workspace.backend(),
-        material,
-        &step,
-        mesh_vert_count,
-        mesh_tri_count,
-    )?;
-    cad.apply_real_brep_metrics(
-        result.face_count,
-        mesh_vert_count,
-        mesh_tri_count,
-        result.step_text.len(),
-    );
-    Ok(result)
+    execute_real_cad_solid_for_part(cad, doc, None, material)
 }
 
 pub(crate) fn execute_real_cad_solid_for_part(
@@ -113,10 +92,15 @@ pub(crate) fn execute_real_cad_solid_for_part(
     explicit_part: Option<(&str, [f64; 3])>,
     material: MaterialSpec,
 ) -> Result<CadPipelineResult, String> {
-    let Some((id, dims_mm)) = explicit_part else {
-        return execute_real_cad_solid(cad, doc, material);
+    let (part_id, dims_mm) = match explicit_part {
+        Some((id, dims_mm)) => (id.to_string(), dims_mm),
+        None => {
+            let dims_mm = SpatialFrame::rigid_body()
+                .convert_dimensions(SpatialFrame::cad_brep(), cad.dims_m.map(f64::from))
+                .map_err(|e| e.to_string())?;
+            (cad.solid_name().to_string(), dims_mm)
+        }
     };
-    let part_id = id.to_string();
     let fillet_r_mm = LengthUnit::Millimeters.from_meters(f64::from(cad.fillet_r_m));
     let cfg = default_brep_config()?;
 
@@ -125,20 +109,17 @@ pub(crate) fn execute_real_cad_solid_for_part(
     let (solid, geometry) = if fillet_r_mm == 0.0 {
         (base_solid, PartGeometry::RectangularBox)
     } else {
-        if !fillet_r_mm.is_finite()
-            || fillet_r_mm <= 0.01
+        if !fillet_r_mm.is_finite() || fillet_r_mm <= 0.01
             || fillet_r_mm >= 0.45 * dims_mm[0].min(dims_mm[1])
         {
             return Err("unsupported fillet radius".into());
         }
-        let edge = base_solid
-            .select_edge(&EdgePredicate::AxisAlignedThrough {
-                axis: Axis::Z,
-                coord_a: dims_mm[0],
-                coord_b: dims_mm[1],
-                tol: cfg.length_tol_mm,
-            })
-            .map_err(|e| e.to_string())?;
+        let edge = base_solid.select_edge(&EdgePredicate::AxisAlignedThrough {
+            axis: Axis::Z,
+            coord_a: dims_mm[0],
+            coord_b: dims_mm[1],
+            tol: cfg.length_tol_mm,
+        }).map_err(|e| e.to_string())?;
         let fillet = fillet_edge(&base_solid, edge, fillet_r_mm, &cfg)
             .map_err(|e| format!("brep-kernel fillet: {e}"))?;
         (fillet, PartGeometry::UnsupportedBrep)
@@ -148,87 +129,9 @@ pub(crate) fn execute_real_cad_solid_for_part(
         export_step_solid(&solid, &cfg).map_err(|e| format!("brep-kernel STEP export: {e}"))?;
     let result = publish_cad_solid(doc, part_id, dims_mm, material, geometry, &solid, step_text)?;
     cad.apply_real_brep_metrics(
-        result.face_count,
-        result.vertex_count,
-        result.face_count * 2,
-        result.step_text.len(),
+        result.face_count, result.vertex_count, result.face_count * 2, result.step_text.len(),
     );
     Ok(result)
-}
-
-fn publish_workspace_cad_solid(
-    doc: &mut LiveDocument,
-    backend: CadBackend,
-    material: MaterialSpec,
-    step: &CadStepArtifact,
-    mesh_vert_count: usize,
-    mesh_tri_count: usize,
-) -> Result<CadPipelineResult, String> {
-    let part_id = step.part_id.clone();
-    let dims_mm = [
-        (step.mass_props.bbox_max[0] - step.mass_props.bbox_min[0]).max(1e-3),
-        (step.mass_props.bbox_max[1] - step.mass_props.bbox_min[1]).max(1e-3),
-        (step.mass_props.bbox_max[2] - step.mass_props.bbox_min[2]).max(1e-3),
-    ];
-    let face_count = step.counts.faces as usize;
-    let edge_count = step.counts.edges as usize;
-    let vertex_count = step.counts.vertices as usize;
-    let geometry = if face_count == 6 && edge_count == 12 && vertex_count == 8 {
-        PartGeometry::RectangularBox
-    } else {
-        PartGeometry::UnsupportedBrep
-    };
-    let vol_m3 =
-        LengthUnit::Millimeters.convert_volume(LengthUnit::Meters, step.mass_props.volume_mm3);
-
-    let uri = format!("cad://exports/{part_id}.step");
-    if let Some(previous) = doc.db.get_by_uri(&uri)
-        && (previous.metadata.get("part") != Some(&part_id)
-            || !doc
-                .get_part(&part_id)
-                .is_some_and(|p| doc.db.dependencies(previous.id) == [p.asset_id]))
-    {
-        return Err("STEP export URI already belongs to another source".into());
-    }
-    let rec = doc
-        .publish_brep(
-            &part_id,
-            dims_mm,
-            material,
-            (mesh_vert_count, mesh_tri_count),
-            geometry,
-            &step.step_bytes,
-        )
-        .map_err(|e| e.to_string())?;
-    let mut meta = rec.source_metadata();
-    meta.insert("origin".into(), "CornerMin".into());
-    meta.insert("format".into(), "STEP-AP214".into());
-    meta.insert("engine".into(), backend.step_engine_tag().into());
-    meta.insert("part".into(), part_id.clone());
-    meta.insert("unit".into(), "mm".into());
-    meta.insert("up_axis".into(), "Z".into());
-    meta.insert("step_faces".into(), face_count.to_string());
-    meta.insert("edges".into(), edge_count.to_string());
-    meta.insert("verts".into(), vertex_count.to_string());
-    meta.insert("tris".into(), mesh_tri_count.to_string());
-    meta.insert("volume_m3".into(), format!("{vol_m3:.9}"));
-
-    let step_id = doc
-        .db
-        .upsert(&uri, AssetKind::Generic, step.step_bytes.clone(), meta);
-    doc.db
-        .add_dependency(step_id, rec.asset_id)
-        .map_err(|e| e.to_string())?;
-
-    Ok(CadPipelineResult {
-        part_id,
-        step_text: step.step_text.clone(),
-        face_count,
-        edge_count,
-        vertex_count,
-        volume_m3: vol_m3,
-        mass_kg: vol_m3 * rec.phys.material.density_kg_m3,
-    })
 }
 
 pub(crate) fn publish_cad_solid(
@@ -252,20 +155,13 @@ pub(crate) fn publish_cad_solid(
     let uri = format!("cad://exports/{part_id}.step");
     if let Some(previous) = doc.db.get_by_uri(&uri)
         && (previous.metadata.get("part") != Some(&part_id)
-            || !doc
-                .get_part(&part_id)
-                .is_some_and(|p| doc.db.dependencies(previous.id) == [p.asset_id]))
+            || !doc.get_part(&part_id).is_some_and(|p| doc.db.dependencies(previous.id) == [p.asset_id]))
     {
         return Err("STEP export URI already belongs to another source".into());
     }
     let rec = doc
         .publish_brep(
-            &part_id,
-            dims_mm,
-            material,
-            (vertex_count, tri_count),
-            geometry,
-            step_text.as_bytes(),
+            &part_id, dims_mm, material, (vertex_count, tri_count), geometry, step_text.as_bytes(),
         )
         .map_err(|e| e.to_string())?;
     let mut meta = rec.source_metadata();
@@ -283,9 +179,7 @@ pub(crate) fn publish_cad_solid(
 
     let step_bytes = step_text.as_bytes().to_vec();
     let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
-    doc.db
-        .add_dependency(step_id, rec.asset_id)
-        .map_err(|e| e.to_string())?;
+    doc.db.add_dependency(step_id, rec.asset_id).map_err(|e| e.to_string())?;
 
     Ok(CadPipelineResult {
         part_id,
@@ -306,23 +200,265 @@ pub struct CadCamDeliverableResult {
     pub backplot: BackplotReport,
 }
 
-/// Generates and backplot-verifies real 2.5D RS-274 CNC G-code from the single-truth
-/// `CadWorkspace` (defaults to the pre-GAP-09 fixed contour+pocket plan for legacy presets, and
-/// B-rep-derived CAM for new B-rep presets when OCCT is available).
+/// Generates and backplot-verifies real 2.5D RS-274 CNC G-code using `domains/cad/cam`
+/// from `CadStudioState` dimensions (`SpatialFrame::rigid_body()` -> `SpatialFrame::cad_brep()` mm).
 pub fn execute_real_cad_gcode(
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
 ) -> Result<(String, String, BackplotReport), String> {
-    execute_real_cad_gcode_with_mode(cad, doc, CamPlanMode::Auto)
+    let part_id = cad.solid_name();
+    let dims_m = [
+        f64::from(cad.dims_m[0]),
+        f64::from(cad.dims_m[1]),
+        f64::from(cad.dims_m[2]),
+    ];
+    let dims_mm = SpatialFrame::rigid_body()
+        .convert_dimensions(SpatialFrame::cad_brep(), dims_m)
+        .map_err(|e| e.to_string())?;
+
+    let dx_mm = dims_mm[0].max(20.0);
+    let dy_mm = dims_mm[1].max(20.0);
+    let dz_mm = dims_mm[2].max(10.0);
+    let tool_diam_mm = 6.0_f64.min(dx_mm.min(dy_mm) * 0.25).max(1.0);
+    let margin = (tool_diam_mm * 2.0).max(12.0);
+    let stock_w = dx_mm + 2.0 * margin;
+    let stock_h = dy_mm + 2.0 * margin;
+    let cut_depth = (dz_mm * 0.2).clamp(2.0, 5.0);
+
+    let stock = StockSpec::new(0.0, stock_w, 0.0, stock_h, 0.0, -dz_mm)
+        .map_err(|e| format!("cam StockSpec: {e}"))?;
+    let tool = ToolSpec::new(1, tool_diam_mm, (dz_mm + 5.0).max(20.0))
+        .map_err(|e| format!("cam ToolSpec: {e}"))?;
+    let params = CuttingParams {
+        stepover_mm: (tool_diam_mm * 0.4).max(0.5),
+        stepdown_mm: (cut_depth * 0.5).max(1.0),
+        safe_z_mm: 5.0,
+        feed_xy_mm_min: 600.0,
+        feed_z_mm_min: 200.0,
+        spindle_rpm: 12_000,
+        lead_in_radius_mm: (tool_diam_mm * 0.15).max(0.25),
+    };
+
+    let outer_poly = Polygon2D::rect(margin, margin, margin + dx_mm, margin + dy_mm)
+        .map_err(|e| format!("cam outer Polygon2D: {e}"))?;
+    let mut ops = vec![Operation::Contour2D {
+        profile: outer_poly,
+        side: ContourSide::Outer,
+        z_top: 0.0,
+        z_bottom: -cut_depth,
+    }];
+
+    if dx_mm >= 6.0 * tool_diam_mm && dy_mm >= 6.0 * tool_diam_mm {
+        let wall = (dx_mm.min(dy_mm) * 0.22).max(tool_diam_mm * 1.5);
+        let pocket_poly = Polygon2D::rect(
+            margin + wall,
+            margin + wall,
+            margin + dx_mm - wall,
+            margin + dy_mm - wall,
+        )
+        .map_err(|e| format!("cam pocket Polygon2D: {e}"))?;
+        let pocket_depth = (cut_depth * 0.75).max(1.0);
+        ops.push(Operation::Pocket2D {
+            boundary: pocket_poly,
+            islands: Vec::new(),
+            strategy: PocketStrategy::OffsetContour,
+            z_top: 0.0,
+            z_bottom: -pocket_depth,
+        });
+    }
+
+    let toolpath = generate_toolpath(&stock, &tool, &params, &ops)
+        .map_err(|e| format!("cam generate_toolpath: {e}"))?;
+    let gcode =
+        export_gcode_rs274(&toolpath).map_err(|e| format!("cam export_gcode_rs274: {e}"))?;
+
+    let cell_mm = ((stock_w * stock_h) / 160_000.0).sqrt().max(0.5);
+    let backplot = simulate_and_verify_gcode(
+        &gcode,
+        &stock,
+        &tool,
+        &ops,
+        &BackplotConfig {
+            cell_mm,
+            gouge_tol_mm: 0.05,
+        },
+    )
+    .map_err(|e| format!("cam simulate_and_verify_gcode: {e}"))?;
+    if backplot.gouge_count > 0 || backplot.rapid_crash_count > 0 {
+        return Err(format!(
+            "CAM backplot failed verification: gouges={}, rapid_crashes={}",
+            backplot.gouge_count, backplot.rapid_crash_count
+        ));
+    }
+    if backplot.removed_volume_mm3 <= 0.0 {
+        return Err("CAM backplot removed zero material".to_string());
+    }
+
+    let bytes = gcode.as_bytes().to_vec();
+    cad.last_gcode_bytes = bytes.len();
+    let uri = format!("cad://cam/{part_id}.nc");
+    let mut meta = BTreeMap::new();
+    meta.insert("format".into(), "RS274-GCODE".into());
+    meta.insert("engine".into(), "cam::generate_toolpath+backplot".into());
+    meta.insert("part".into(), part_id.to_string());
+    meta.insert("unit".into(), "mm".into());
+    meta.insert("cut_moves".into(), backplot.cut_move_count.to_string());
+    meta.insert("rapid_moves".into(), backplot.rapid_move_count.to_string());
+    meta.insert("gouge_count".into(), backplot.gouge_count.to_string());
+    meta.insert(
+        "rapid_crash_count".into(),
+        backplot.rapid_crash_count.to_string(),
+    );
+    meta.insert(
+        "removed_volume_mm3".into(),
+        format!("{:.3}", backplot.removed_volume_mm3),
+    );
+    doc.db.upsert(&uri, AssetKind::Generic, bytes, meta);
+
+    Ok((uri, gcode, backplot))
 }
 
-/// Generates and backplot-verifies RS-274 CNC G-code with an explicit [`CamPlanMode`].
-pub fn execute_real_cad_gcode_with_mode(
+/// Executes full real CAD/CAM deliverables: `brep-kernel` B-Rep STEP AP214, binary STL,
+/// and `domains/cad/cam` toolpath + RS-274 G-code + backplot verification.
+pub fn execute_real_cad_cam_bundle(
+    cad: &mut CadStudioState,
+    doc: &mut LiveDocument,
+    material: MaterialSpec,
+) -> Result<CadCamDeliverableResult, String> {
+    let cad_res = execute_real_cad_solid(cad, doc, material)?;
+
+    let kind = match cad.solid_kind_idx % 3 {
+        0 => ParametricSolidKind::FilletedBracket,
+        1 => ParametricSolidKind::FlangedPlate,
+        _ => ParametricSolidKind::ChamferedBlock,
+    };
+    let mesh = SourceMesh::parametric_solid(kind, cad.dims_m, cad.fillet_r_m, 6)?;
+    let stl_bytes = export_binary_stl_bytes(&cad_res.part_id, &mesh.positions, &mesh.indices)?;
+    cad.last_stl_bytes = stl_bytes.len();
+    cad.last_tri_count = mesh.indices.len();
+    let stl_uri = format!("cad://mfg/{}.stl", cad_res.part_id);
+    let mut stl_meta = BTreeMap::new();
+    stl_meta.insert("format".into(), "binary_stl".into());
+    stl_meta.insert("tris".into(), mesh.indices.len().to_string());
+    doc.db
+        .upsert(&stl_uri, AssetKind::Generic, stl_bytes.clone(), stl_meta);
+
+    let (_nc_uri, gcode_text, backplot) = execute_real_cad_gcode(cad, doc)?;
+
+    Ok(CadCamDeliverableResult {
+        cad: cad_res,
+        stl_bytes,
+        gcode_text,
+        backplot,
+    })
+}
+
+fn publish_occt_cad_solid(
+    doc: &mut LiveDocument,
+    material: MaterialSpec,
+    step: &CadStepArtifact,
+    mesh_vert_count: usize,
+    mesh_tri_count: usize,
+) -> Result<CadPipelineResult, String> {
+    let dims_mm = [
+        (step.mass_props.bbox_max[0] - step.mass_props.bbox_min[0]).max(1e-3),
+        (step.mass_props.bbox_max[1] - step.mass_props.bbox_min[1]).max(1e-3),
+        (step.mass_props.bbox_max[2] - step.mass_props.bbox_min[2]).max(1e-3),
+    ];
+    let geometry = if step.counts.faces == 6 && step.counts.edges == 12 && step.counts.vertices == 8
+    {
+        PartGeometry::RectangularBox
+    } else {
+        PartGeometry::UnsupportedBrep
+    };
+    let vol_m3 =
+        LengthUnit::Millimeters.convert_volume(LengthUnit::Meters, step.mass_props.volume_mm3);
+
+    let uri = format!("cad://exports/{}.step", step.part_id);
+    if let Some(previous) = doc.db.get_by_uri(&uri)
+        && (previous.metadata.get("part") != Some(&step.part_id)
+            || !doc
+                .get_part(&step.part_id)
+                .is_some_and(|p| doc.db.dependencies(previous.id) == [p.asset_id]))
+    {
+        return Err("STEP export URI already belongs to another source".into());
+    }
+    let rec = doc
+        .publish_brep(
+            &step.part_id,
+            dims_mm,
+            material,
+            (mesh_vert_count, mesh_tri_count),
+            geometry,
+            &step.step_bytes,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut meta = rec.source_metadata();
+    meta.insert("origin".into(), "CornerMin".into());
+    meta.insert("format".into(), "STEP-AP214".into());
+    meta.insert("engine".into(), "brep-kernel::occt_native".into());
+    meta.insert("part".into(), step.part_id.clone());
+    meta.insert("unit".into(), "mm".into());
+    meta.insert("up_axis".into(), "Z".into());
+    meta.insert("step_faces".into(), step.counts.faces.to_string());
+    meta.insert("edges".into(), step.counts.edges.to_string());
+    meta.insert("brep_verts".into(), step.counts.vertices.to_string());
+    meta.insert("verts".into(), mesh_vert_count.to_string());
+    meta.insert("tris".into(), mesh_tri_count.to_string());
+    meta.insert("volume_m3".into(), format!("{vol_m3:.9}"));
+
+    let step_id = doc
+        .db
+        .upsert(&uri, AssetKind::Generic, step.step_bytes.clone(), meta);
+    doc.db
+        .add_dependency(step_id, rec.asset_id)
+        .map_err(|e| e.to_string())?;
+
+    Ok(CadPipelineResult {
+        part_id: step.part_id.clone(),
+        step_text: step.step_text.clone(),
+        face_count: step.counts.faces as usize,
+        edge_count: step.counts.edges as usize,
+        vertex_count: step.counts.vertices as usize,
+        volume_m3: vol_m3,
+        mass_kg: vol_m3 * rec.phys.material.density_kg_m3,
+    })
+}
+
+/// Additive OCCT B-rep single-truth STEP export for an explicit [`OcctBrepPreset`].
+///
+/// Fails closed with a clear error when OCCT is absent, tags `MANIFOLD_SOLID_BREP` with the
+/// preset name, and publishes real tessellated mesh vertex/triangle counts.
+pub fn execute_occt_brep_cad_solid(
+    preset: OcctBrepPreset,
+    cad: &mut CadStudioState,
+    doc: &mut LiveDocument,
+    material: MaterialSpec,
+) -> Result<CadPipelineResult, String> {
+    let workspace = CadWorkspace::from_occt_brep_preset(preset, cad)?;
+    let step = workspace.export_step_ap214()?;
+    let tess = workspace.tessellate()?;
+    let mesh_vert_count = tess.vertices.len();
+    let mesh_tri_count = tess.triangles.len();
+    let result = publish_occt_cad_solid(doc, material, &step, mesh_vert_count, mesh_tri_count)?;
+    cad.apply_real_brep_metrics(
+        result.face_count,
+        mesh_vert_count,
+        mesh_tri_count,
+        result.step_text.len(),
+    );
+    Ok(result)
+}
+
+/// Additive OCCT B-rep single-truth CAM G-code generation + backplot verification for an
+/// explicit [`OcctBrepPreset`]. Fails closed with a clear error when OCCT is absent.
+pub fn execute_occt_brep_cad_gcode(
+    preset: OcctBrepPreset,
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
     mode: CamPlanMode,
 ) -> Result<(String, String, BackplotReport), String> {
-    let workspace = CadWorkspace::from_cad_studio_state(cad)?;
+    let workspace = CadWorkspace::from_occt_brep_preset(preset, cad)?;
     let cam_opts = workspace.recommended_cam_options()?;
     let cam_art = workspace.export_cam_gcode_with_mode(&cam_opts, mode)?;
     let part_id = workspace.part_id();
@@ -353,33 +489,19 @@ pub fn execute_real_cad_gcode_with_mode(
     Ok((uri, gcode, backplot))
 }
 
-/// Executes full real single-truth CAD/CAM deliverables from ONE `CadWorkspace` (OCCT when
-/// available, pure-Rust fallback otherwise), preserving pre-GAP-09 defaults (`MetersYUp` STL and
-/// `CamPlanMode::Auto`).
-pub fn execute_real_cad_cam_bundle(
-    cad: &mut CadStudioState,
-    doc: &mut LiveDocument,
-    material: MaterialSpec,
-) -> Result<CadCamDeliverableResult, String> {
-    execute_real_cad_cam_bundle_with_options(
-        cad,
-        doc,
-        material,
-        StlExportOptions::default(),
-        CamPlanMode::Auto,
-    )
-}
-
-/// Executes full real single-truth CAD/CAM deliverables with explicit [`StlExportOptions`] and
-/// [`CamPlanMode`].
-pub fn execute_real_cad_cam_bundle_with_options(
+/// Additive OCCT B-rep single-truth full CAD/CAM deliverables (VisBuffer, STL, STEP AP214,
+/// DXF R12, and CAM G-code + backplot) from ONE `CadWorkspace`.
+///
+/// Fails closed with a clear error when OCCT is absent.
+pub fn execute_occt_brep_cad_cam_bundle(
+    preset: OcctBrepPreset,
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
     material: MaterialSpec,
     stl_opts: StlExportOptions,
     cam_mode: CamPlanMode,
 ) -> Result<CadCamDeliverableResult, String> {
-    let workspace = CadWorkspace::from_cad_studio_state(cad)?;
+    let workspace = CadWorkspace::from_occt_brep_preset(preset, cad)?;
     let cam_opts = workspace.recommended_cam_options()?;
     let deliverables = workspace.generate_all_deliverables_with_options(
         &[ViewKind::Top, ViewKind::Front, ViewKind::Right],
@@ -480,18 +602,8 @@ pub(crate) fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, Stri
         .map_err(|e| e.to_string())?;
 
     let netlist: Netlist = compile_netlist(&schematic).map_err(|e| e.to_string())?;
-    let vcc_net = netlist
-        .nets
-        .iter()
-        .find(|n| n.name == "VCC")
-        .ok_or("missing VCC net")?
-        .id;
-    let gnd_net = netlist
-        .nets
-        .iter()
-        .find(|n| n.name == "GND")
-        .ok_or("missing GND net")?
-        .id;
+    let vcc_net = netlist.nets.iter().find(|n| n.name == "VCC").ok_or("missing VCC net")?.id;
+    let gnd_net = netlist.nets.iter().find(|n| n.name == "GND").ok_or("missing GND net")?.id;
 
     let mut board = PcbBoard::new(board_w, board_h, netlist).map_err(|e| e.to_string())?;
 
@@ -568,7 +680,11 @@ pub(crate) fn build_eda_pcb_board(eda: &EdaStudioState) -> Result<PcbBoard, Stri
                     (None, true) => run_start = Some(gx),
                     (Some(x0), false) => {
                         let x1 = gx - 1;
-                        let net_id = if gy >= 5 { gnd_net } else { vcc_net };
+                        let net_id = if gy >= 5 {
+                            gnd_net
+                        } else {
+                            vcc_net
+                        };
                         let seg_start_x = if x0 == 3 && (gy == 2 || gy == 7) {
                             2
                         } else {
@@ -608,16 +724,12 @@ pub fn execute_real_eda_drc(eda: &mut EdaStudioState) -> Result<usize, String> {
     let report = run_drc(&board, &DesignRules::default()).map_err(|e| e.to_string())?;
     // The continuity fixture supports only direct lanes between the headers.
     // Kernel DRC counts disconnected pads, but ignores orphan segments.
-    let extra = board
-        .traces
-        .iter()
-        .filter(|trace| {
-            let row = (trace.start[1] - 0.5) / 2.54;
-            ![2., 7.].iter().any(|r| (row - r).abs() < 1e-8)
-                || (trace.start[0] - (2. * 2.54 + 0.5)).abs() > 1e-8
-                || (trace.end[0] - (13. * 2.54 + 0.5)).abs() > 1e-8
-        })
-        .count();
+    let extra = board.traces.iter().filter(|trace| {
+        let row = (trace.start[1] - 0.5) / 2.54;
+        ![2., 7.].iter().any(|r| (row - r).abs() < 1e-8)
+            || (trace.start[0] - (2. * 2.54 + 0.5)).abs() > 1e-8
+            || (trace.end[0] - (13. * 2.54 + 0.5)).abs() > 1e-8
+    }).count();
     let count = report.violations.len() + extra;
     eda.apply_real_drc_report(count, "eda-pcb::drc");
     Ok(count)
@@ -634,10 +746,7 @@ pub fn execute_real_eda_gerber(
     let board = build_eda_pcb_board(eda)?;
     let fab = export_fab_files(&board).map_err(|e| e.to_string())?;
     eda_pcb::verify_fab_round_trip(&board, &fab, 1e-6).map_err(|e| e.to_string())?;
-    for (layer, bytes) in [
-        ("top", &fab.top_copper_gbr),
-        ("bottom", &fab.bottom_copper_gbr),
-    ] {
+    for (layer, bytes) in [("top", &fab.top_copper_gbr), ("bottom", &fab.bottom_copper_gbr)] {
         let uri = format!("eda://boards/main_{layer}.gbr");
         let mut meta = BTreeMap::new();
         meta.insert("format".into(), "rs274x".into());
@@ -645,16 +754,12 @@ pub fn execute_real_eda_gerber(
         meta.insert("layer".into(), layer.to_string());
         meta.insert("drc_engine".into(), eda.drc_engine.clone());
         meta.insert("drc_violations".into(), eda.drc_violations.to_string());
-        doc.db
-            .upsert(&uri, AssetKind::Generic, bytes.as_bytes().to_vec(), meta);
+        doc.db.upsert(&uri, AssetKind::Generic, bytes.as_bytes().to_vec(), meta);
     }
     let (uri, gbr) = if eda.active_layer == 0 {
         ("eda://boards/main_top.gbr".to_string(), fab.top_copper_gbr)
     } else {
-        (
-            "eda://boards/main_bottom.gbr".to_string(),
-            fab.bottom_copper_gbr,
-        )
+        ("eda://boards/main_bottom.gbr".to_string(), fab.bottom_copper_gbr)
     };
     let drl = fab.drill_excellon;
     eda.last_gerber_bytes = gbr.len() + drl.len();
@@ -814,8 +919,8 @@ fn build_real_geo_dem_grid(
     let xllcorner = origin_utm.easting_m - half_span;
     let yllcorner = origin_utm.northing_m - half_span;
 
-    let phase_a =
-        ((geo.seed.wrapping_mul(6364136223846793005).wrapping_add(1)) % 1000) as f64 * 0.00628;
+    let phase_a = ((geo.seed.wrapping_mul(6364136223846793005).wrapping_add(1)) % 1000) as f64
+        * 0.00628;
     let phase_b = (((geo.seed >> 12)
         .wrapping_mul(1442695040888963407)
         .wrapping_add(7))
@@ -830,7 +935,8 @@ fn build_real_geo_dem_grid(
             let nx = (c as f64 / denom) * 2.0 - 1.0;
             let elev = match preset {
                 "alpine_ridge" => {
-                    let ridge = (1.0 - (ny - 0.22 * (nx * 3.1 + phase_a).sin()).abs()).max(0.0);
+                    let ridge =
+                        (1.0 - (ny - 0.22 * (nx * 3.1 + phase_a).sin()).abs()).max(0.0);
                     let detail = 0.25 * (nx * 5.0 + phase_a).sin() * (ny * 4.5 + phase_b).cos()
                         + 0.12 * ((nx + ny) * 9.0 + phase_b).sin();
                     400.0 + 950.0 * ridge.powf(1.35) + 180.0 * detail
@@ -840,12 +946,13 @@ fn build_real_geo_dem_grid(
                     let cone = (1.0 - dist * 0.88).max(0.0) * 1200.0;
                     let crater = (-((dist - 0.05) / 0.24).powi(2)).exp() * 520.0;
                     let rim = (-((dist - 0.30) / 0.11).powi(2)).exp() * 260.0;
-                    let flutes = 65.0 * (nx.atan2(ny) * 7.0 + phase_a).sin() * dist.min(1.0);
+                    let flutes =
+                        65.0 * (nx.atan2(ny) * 7.0 + phase_a).sin() * dist.min(1.0);
                     320.0 + cone + rim - crater + flutes
                 }
                 _ => {
-                    let meander =
-                        0.26 * (ny * 2.8 + phase_a).sin() + 0.09 * (ny * 6.0 + phase_b).cos();
+                    let meander = 0.26 * (ny * 2.8 + phase_a).sin()
+                        + 0.09 * (ny * 6.0 + phase_b).cos();
                     let dist_river = (nx - meander).abs();
                     let canyon_cut = (-((dist_river) / 0.20).powi(2)).exp() * 580.0;
                     let terrace = 110.0 * (dist_river * 10.0).sin().abs();
@@ -1113,12 +1220,8 @@ pub fn execute_real_geo_deliverable(
     smeta.insert("grid".into(), format!("{}x{}", dem.ncols, dem.nrows));
     smeta.insert("utm_zone".into(), origin_utm.zone.to_string());
     smeta.insert("mean_slope_deg".into(), format!("{mean_slope_deg:.3}"));
-    doc.db.upsert(
-        &svg_uri,
-        AssetKind::Generic,
-        svg_text.as_bytes().to_vec(),
-        smeta,
-    );
+    doc.db
+        .upsert(&svg_uri, AssetKind::Generic, svg_text.as_bytes().to_vec(), smeta);
 
     Ok(GeoPipelineResult {
         level,
@@ -1248,7 +1351,8 @@ pub fn execute_real_audio_dsp_wav(
                 }
                 _ => {
                     let env = (-t * 11.0).exp();
-                    let tone = (TAU * freq_hz * t).sin() + 0.25 * (TAU * freq_hz * 2.0 * t).sin();
+                    let tone =
+                        (TAU * freq_hz * t).sin() + 0.25 * (TAU * freq_hz * 2.0 * t).sin();
                     (tone * env * 0.28) as f32
                 }
             };
@@ -1258,51 +1362,27 @@ pub fn execute_real_audio_dsp_wav(
     }
 
     let mut graph = MixerGraph::new();
-    let n_kck = graph
-        .add_node("kick", NodeKind::Track(0))
-        .map_err(|e| e.to_string())?;
-    let n_snr = graph
-        .add_node("snare", NodeKind::Track(1))
-        .map_err(|e| e.to_string())?;
-    let n_bas = graph
-        .add_node("bass", NodeKind::Track(2))
-        .map_err(|e| e.to_string())?;
-    let n_led = graph
-        .add_node("lead", NodeKind::Track(3))
-        .map_err(|e| e.to_string())?;
-    let n_drums = graph
-        .add_node("drums_bus", NodeKind::Bus(0))
-        .map_err(|e| e.to_string())?;
-    let n_synth = graph
-        .add_node("synth_bus", NodeKind::Bus(1))
-        .map_err(|e| e.to_string())?;
-    let n_echo = graph
-        .add_node("lead_echo", NodeKind::Bus(2))
-        .map_err(|e| e.to_string())?;
+    let n_kck = graph.add_node("kick", NodeKind::Track(0)).map_err(|e| e.to_string())?;
+    let n_snr = graph.add_node("snare", NodeKind::Track(1)).map_err(|e| e.to_string())?;
+    let n_bas = graph.add_node("bass", NodeKind::Track(2)).map_err(|e| e.to_string())?;
+    let n_led = graph.add_node("lead", NodeKind::Track(3)).map_err(|e| e.to_string())?;
+    let n_drums = graph.add_node("drums_bus", NodeKind::Bus(0)).map_err(|e| e.to_string())?;
+    let n_synth = graph.add_node("synth_bus", NodeKind::Bus(1)).map_err(|e| e.to_string())?;
+    let n_echo = graph.add_node("lead_echo", NodeKind::Bus(2)).map_err(|e| e.to_string())?;
     let n_echo_gain = graph
         .add_node("lead_echo_trim", NodeKind::Bus(3))
         .map_err(|e| e.to_string())?;
-    let n_master = graph
-        .add_node("master", NodeKind::Master)
-        .map_err(|e| e.to_string())?;
+    let n_master = graph.add_node("master", NodeKind::Master).map_err(|e| e.to_string())?;
 
     graph.add_edge(n_kck, n_drums).map_err(|e| e.to_string())?;
     graph.add_edge(n_snr, n_drums).map_err(|e| e.to_string())?;
     graph.add_edge(n_bas, n_synth).map_err(|e| e.to_string())?;
     graph.add_edge(n_led, n_synth).map_err(|e| e.to_string())?;
     graph.add_edge(n_led, n_echo).map_err(|e| e.to_string())?;
-    graph
-        .add_edge(n_echo, n_echo_gain)
-        .map_err(|e| e.to_string())?;
-    graph
-        .add_edge(n_drums, n_master)
-        .map_err(|e| e.to_string())?;
-    graph
-        .add_edge(n_synth, n_master)
-        .map_err(|e| e.to_string())?;
-    graph
-        .add_edge(n_echo_gain, n_master)
-        .map_err(|e| e.to_string())?;
+    graph.add_edge(n_echo, n_echo_gain).map_err(|e| e.to_string())?;
+    graph.add_edge(n_drums, n_master).map_err(|e| e.to_string())?;
+    graph.add_edge(n_synth, n_master).map_err(|e| e.to_string())?;
+    graph.add_edge(n_echo_gain, n_master).map_err(|e| e.to_string())?;
 
     let mut processors: Vec<Option<Box<dyn Processor>>> =
         (0..graph.node_count()).map(|_| None).collect();
@@ -1313,52 +1393,40 @@ pub fn execute_real_audio_dsp_wav(
             audio.track_gain[idx].clamp(0.0, 1.5)
         };
         let mut fx = GainEffect::new(gain).map_err(|e| e.to_string())?;
-        fx.prepare(sample_rate, total_frames)
-            .map_err(|e| e.to_string())?;
+        fx.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
         processors[nid] = Some(Box::new(fx));
     }
 
     let mut drums_eq = BiquadEffect::new(5200.0, 0.707).map_err(|e| e.to_string())?;
-    drums_eq
-        .prepare(sample_rate, total_frames)
-        .map_err(|e| e.to_string())?;
+    drums_eq.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
     processors[n_drums] = Some(Box::new(drums_eq));
 
     let mut synth_eq = BiquadEffect::new(4400.0, 0.85).map_err(|e| e.to_string())?;
-    synth_eq
-        .prepare(sample_rate, total_frames)
-        .map_err(|e| e.to_string())?;
+    synth_eq.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
     processors[n_synth] = Some(Box::new(synth_eq));
 
     let mut echo_delay = DelayEffect::with_channels((sample_rate as usize / 18).max(64), channels);
-    echo_delay
-        .prepare(sample_rate, total_frames)
-        .map_err(|e| e.to_string())?;
+    echo_delay.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
     processors[n_echo] = Some(Box::new(echo_delay));
 
     let mut echo_trim = GainEffect::new(0.22).map_err(|e| e.to_string())?;
-    echo_trim
-        .prepare(sample_rate, total_frames)
-        .map_err(|e| e.to_string())?;
+    echo_trim.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
     processors[n_echo_gain] = Some(Box::new(echo_trim));
 
     match audio.master_fx {
         AudioMasterFx::Clean => {
             let mut g = GainEffect::new(0.95).map_err(|e| e.to_string())?;
-            g.prepare(sample_rate, total_frames)
-                .map_err(|e| e.to_string())?;
+            g.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
             processors[n_master] = Some(Box::new(g));
         }
         AudioMasterFx::WarmDrive => {
             let mut g = GainEffect::new(1.15).map_err(|e| e.to_string())?;
-            g.prepare(sample_rate, total_frames)
-                .map_err(|e| e.to_string())?;
+            g.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
             processors[n_master] = Some(Box::new(g));
         }
         AudioMasterFx::LowPass => {
             let mut lpf = BiquadEffect::new(900.0, 0.707).map_err(|e| e.to_string())?;
-            lpf.prepare(sample_rate, total_frames)
-                .map_err(|e| e.to_string())?;
+            lpf.prepare(sample_rate, total_frames).map_err(|e| e.to_string())?;
             processors[n_master] = Some(Box::new(lpf));
         }
     }

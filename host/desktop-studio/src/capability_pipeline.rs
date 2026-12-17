@@ -41,7 +41,8 @@ pub use providers::simulation::{
 };
 pub use providers::studio_workflows::{
     AudioDspResult, CadCamDeliverableResult, CadPipelineResult, GeoPipelineResult,
-    build_real_geo_level, default_brep_config, execute_real_audio_dsp_wav,
+    build_real_geo_level, default_brep_config, execute_occt_brep_cad_cam_bundle,
+    execute_occt_brep_cad_gcode, execute_occt_brep_cad_solid, execute_real_audio_dsp_wav,
     execute_real_cad_cam_bundle, execute_real_cad_gcode, execute_real_cad_solid,
     execute_real_eda_board_fab_package, execute_real_eda_drc, execute_real_eda_gerber,
     execute_real_geo_deliverable,

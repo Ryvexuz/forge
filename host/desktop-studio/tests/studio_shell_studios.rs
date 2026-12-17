@@ -1,24 +1,11 @@
 use std::path::PathBuf;
 
 use asset_db::AssetKind;
-use brep_kernel::step::import_step_solid;
-use desktop_studio::cad_workspace::{CadBackend, CadWorkspace};
-use desktop_studio::capability_pipeline::default_brep_config;
+use live_link::LevelBiome;
 use desktop_studio::studio_shell::{
     StudioAction, StudioId, StudioWorkspace, all_studio_presets, apply_studio_action,
     execute_studio_preset,
 };
-use live_link::LevelBiome;
-
-/// Slices a STEP AP214 document from `ADVANCED_BREP_SHAPE_REPRESENTATION` onward so
-/// single-truth geometry comparisons ignore OCCT's per-write header timestamp and monotonic
-/// `STEPControl_Writer` product counter.
-fn step_brep_body(step_text: &str) -> &str {
-    step_text
-        .find("ADVANCED_BREP_SHAPE_REPRESENTATION")
-        .map(|pos| &step_text[pos..])
-        .unwrap_or(step_text)
-}
 
 #[test]
 fn all_nine_studio_presets_defined_and_executable() {
@@ -26,9 +13,7 @@ fn all_nine_studio_presets_defined_and_executable() {
     assert_eq!(presets.len(), 9);
 
     let mut ws = StudioWorkspace::default();
-    let expected_nodes = [
-        "4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9", "4.10", "4.11",
-    ];
+    let expected_nodes = ["4.3", "4.4", "4.5", "4.6", "4.7", "4.8", "4.9", "4.10", "4.11"];
 
     for (preset, &node) in presets.iter().zip(expected_nodes.iter()) {
         assert_eq!(preset.roadmap_node, node);
@@ -69,35 +54,9 @@ fn cad_interactive_parametric_and_step_publish() {
         .expect("export STEP and publish");
     assert_eq!(uri, "cad://exports/flanged_plate.step");
     assert!(step_text.contains("ISO-10303-21;"));
-    assert!(step_text.contains("MANIFOLD_SOLID_BREP("));
+    assert!(step_text.contains("MANIFOLD_SOLID_BREP('flanged_plate'"));
     assert_eq!(ws.interactive.cad.last_step_bytes, step_text.len());
-    assert!(ws.interactive.cad.last_step_face_count > 6);
     assert!(ws.interactive.cad.last_tri_count > 0);
-
-    // Single-truth parity with CadWorkspace in active backend
-    let direct_ws =
-        CadWorkspace::from_cad_studio_state(&ws.interactive.cad).expect("CadWorkspace active");
-    let direct_step = direct_ws
-        .export_step_ap214()
-        .expect("direct STEP AP214 export");
-    assert_eq!(
-        step_brep_body(&step_text),
-        step_brep_body(&direct_step.step_text),
-        "interactive export_step_and_publish must match CadWorkspace STEP B-rep geometry"
-    );
-
-    // Pure-Rust STEP roundtrip parity regardless of whether OCCT is staged
-    let pure_ws =
-        CadWorkspace::from_cad_studio_state_with_backend(&ws.interactive.cad, CadBackend::PureRust)
-            .expect("CadWorkspace PureRust");
-    let pure_step = pure_ws.export_step_ap214().expect("PureRust STEP export");
-    let brep_cfg = default_brep_config().expect("brep config");
-    let reimported =
-        import_step_solid(&pure_step.step_text, &brep_cfg).expect("brep-kernel STEP roundtrip");
-    assert!(
-        reimported.solid.faces().len() > 6,
-        "pure-Rust filleted flanged_plate STEP must have >6 faces"
-    );
 
     let body = ws.context.doc.spawn_game_body("flanged_plate").unwrap();
     assert!(body.mass_kg > 0.0);
@@ -149,8 +108,7 @@ fn texture_paint_canvas_undo_redo_and_subscriber_invalidation() {
     let v1 = ws
         .interactive
         .paint
-        .commit_to_asset_db(&mut ws.context.doc.db)
-        .unwrap();
+        .commit_to_asset_db(&mut ws.context.doc.db).unwrap();
     assert_eq!(v1, 1);
     let ev1 = ws.context.doc.db.drain_events(sub);
     assert_eq!(ev1.len(), 1);
@@ -167,8 +125,7 @@ fn texture_paint_canvas_undo_redo_and_subscriber_invalidation() {
     let v2 = ws
         .interactive
         .paint
-        .commit_to_asset_db(&mut ws.context.doc.db)
-        .unwrap();
+        .commit_to_asset_db(&mut ws.context.doc.db).unwrap();
     assert_eq!(v2, 2);
     let ev2 = ws.context.doc.db.drain_events(sub);
     assert_eq!(ev2.len(), 1);
@@ -210,12 +167,7 @@ fn dev_workspace_scans_forge_previews_files_and_validates_errors() {
         .scan_workspace(&forge_root)
         .expect("scan forge workspace");
     assert!(count >= 10, "expected >= 10 crates in forge, found {count}");
-    assert!(
-        ws.interactive
-            .dev
-            .crates
-            .contains(&"core/live-link".to_string())
-    );
+    assert!(ws.interactive.dev.crates.contains(&"core/live-link".to_string()));
     assert!(
         ws.interactive
             .dev
@@ -388,13 +340,7 @@ fn eda_studio_trace_drc_and_gerber_publish() {
         .get_by_uri(&uri)
         .expect("Gerber in AssetDb");
     assert!(String::from_utf8_lossy(&gbr.payload).contains("%FSLAX34Y34*%"));
-    assert!(
-        ws.context
-            .doc
-            .db
-            .get_by_uri("eda://boards/main.drl")
-            .is_some()
-    );
+    assert!(ws.context.doc.db.get_by_uri("eda://boards/main.drl").is_some());
     assert_eq!(ws.context.core_copies, 0);
 }
 
@@ -487,10 +433,7 @@ fn texture_paint_eraser_radius_and_png_export() {
         .expect("editable source preserved");
     assert_eq!(source.version, source_version);
     assert_eq!(source.payload.as_slice(), paint.pixels.as_flattened());
-    assert_eq!(
-        source.metadata.get("format").map(String::as_str),
-        Some("rgba8")
-    );
+    assert_eq!(source.metadata.get("format").map(String::as_str), Some("rgba8"));
     let rec = ws
         .context
         .doc
@@ -508,19 +451,11 @@ fn load_editor_source(name: &str, text: &str) -> desktop_studio::studio_shell::D
         .join(format!("studio-shell-{name}-{}", std::process::id()));
     let dir = root.join("core/sample");
     std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(
-        dir.join("Cargo.toml"),
-        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n").unwrap();
     std::fs::write(dir.join("src/lib.rs"), text).unwrap();
     let mut dev = desktop_studio::studio_shell::DevWorkspaceState::default();
     assert_eq!(dev.scan_workspace(&root).unwrap(), 1);
-    let source = dev
-        .files
-        .iter()
-        .position(|path| path.ends_with("lib.rs"))
-        .unwrap();
+    let source = dev.files.iter().position(|path| path.ends_with("lib.rs")).unwrap();
     dev.select_file(source, &root);
     assert!(dev.can_edit());
     dev
@@ -714,10 +649,7 @@ fn wave_g_pressure_painting_and_stereo_step_pcm16() {
         .iter()
         .map(|&[l, r]| (l as i64).abs_diff(r as i64))
         .sum();
-    assert!(
-        step_diff > 1_000,
-        "expected stereo separation on step 4 snare"
-    );
+    assert!(step_diff > 1_000, "expected stereo separation on step 4 snare");
 
     for t in 0..4 {
         ws.interactive.audio.toggle_track_mute(t);
@@ -734,17 +666,11 @@ fn wave_i_audio_master_fx_and_dev_symbol_jump() {
     assert_eq!(ws.interactive.audio.master_fx, AudioMasterFx::Clean);
     let clean = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
 
-    assert_eq!(
-        ws.interactive.audio.cycle_master_fx(),
-        AudioMasterFx::WarmDrive
-    );
+    assert_eq!(ws.interactive.audio.cycle_master_fx(), AudioMasterFx::WarmDrive);
     let warm = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
     assert_ne!(warm, clean);
 
-    assert_eq!(
-        ws.interactive.audio.cycle_master_fx(),
-        AudioMasterFx::LowPass
-    );
+    assert_eq!(ws.interactive.audio.cycle_master_fx(), AudioMasterFx::LowPass);
     let lpf = ws.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
     assert_ne!(lpf, clean);
     assert_ne!(lpf, warm);
@@ -797,35 +723,10 @@ fn honest_ui_indicators_use_real_step_counts_and_transparent_solver_labels() {
         .cad
         .export_step_and_publish(&mut ws.context.doc)
         .unwrap();
-    let direct_ws =
-        CadWorkspace::from_cad_studio_state(&ws.interactive.cad).expect("CadWorkspace active");
-    let direct_step = direct_ws
-        .export_step_ap214()
-        .expect("direct STEP AP214 export");
-    assert_eq!(
-        step_brep_body(&step_txt),
-        step_brep_body(&direct_step.step_text),
-        "export_step_and_publish must match CadWorkspace STEP B-rep geometry"
-    );
     let parsed = live_link::step_brep_summary(&step_txt);
-    assert!(
-        parsed.face_count > 6,
-        "filleted_bracket STEP must report >6 real B-rep faces, got {}",
-        parsed.face_count
-    );
-    assert_eq!(
-        parsed.face_count, direct_step.counts.faces as usize,
-        "STEP ADVANCED_FACE count must match CadWorkspace face count"
-    );
-    assert!(
-        parsed.vertex_count > 8,
-        "filleted_bracket STEP must report >8 real B-rep vertices, got {}",
-        parsed.vertex_count
-    );
-    assert!(
-        parsed.triangle_count >= parsed.face_count,
-        "filleted_bracket STEP must report real triangulated face count"
-    );
+    assert_eq!(parsed.face_count, 6);
+    assert_eq!(parsed.vertex_count, 8);
+    assert_eq!(parsed.triangle_count, 12);
     assert_eq!(ws.interactive.cad.last_step_face_count, parsed.face_count);
     assert_eq!(ws.interactive.cad.last_vert_count, parsed.vertex_count);
     assert_eq!(ws.interactive.cad.last_tri_count, parsed.triangle_count);

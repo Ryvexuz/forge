@@ -10,18 +10,13 @@ use asset_db::{AssetDb, AssetId, AssetKind, AssetRevision, SubscriberId};
 use crate::session::SOURCE;
 use live_link::{
     EdlClipSpec, LevelBiome, LiveDocument, MaterialSpec, PlayableLevel, export_dem_contour_svg,
-    export_edl_text, export_pcb_excellon_drl, export_pcb_gerber_rs274x,
-    generate_synthetic_dem_ascii, step_brep_summary,
+    export_edl_text, export_parametric_gcode, export_parametric_step_ap214,
+    export_pcb_excellon_drl, export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
+    step_brep_summary,
 };
 use mediaio::{encode_pcm16_stereo_wav_bytes, encode_pcm16_wav_bytes, export_rgba_png_bytes};
 
-pub const CAD_SOLID_NAMES: [&str; 5] = [
-    "filleted_bracket",
-    "flanged_plate",
-    "chamfered_block",
-    "flanged_bracket_brep",
-    "boss_flanged_plate",
-];
+const CAD_SOLID_NAMES: [&str; 3] = ["filleted_bracket", "flanged_plate", "chamfered_block"];
 const GEO_PRESETS: [(&str, LevelBiome); 3] = [
     ("alpine_ridge", LevelBiome::Alpine),
     ("volcanic_caldera", LevelBiome::Volcanic),
@@ -74,23 +69,6 @@ impl CadStudioState {
         self.solid_kind_idx = (self.solid_kind_idx + 1) % CAD_SOLID_NAMES.len();
     }
 
-    /// Selects a CAD preset by exact name (including both legacy and additive B-rep presets).
-    pub fn select_solid_by_name(&mut self, name: &str) -> Result<(), String> {
-        let Some(idx) = CAD_SOLID_NAMES.iter().position(|&preset| preset == name) else {
-            return Err(format!(
-                "unknown CAD solid preset `{name}` (expected one of: {})",
-                CAD_SOLID_NAMES.join(", ")
-            ));
-        };
-        self.solid_kind_idx = idx;
-        Ok(())
-    }
-
-    /// Returns `true` when the active preset is one of the additive multi-feature B-rep presets.
-    pub fn is_brep_feature_preset(&self) -> bool {
-        matches!(self.solid_kind_idx % CAD_SOLID_NAMES.len(), 3 | 4)
-    }
-
     pub fn adjust_fillet(&mut self, delta: f32) {
         if !delta.is_finite() {
             return;
@@ -117,28 +95,14 @@ impl CadStudioState {
         &mut self,
         doc: &mut LiveDocument,
     ) -> Result<(String, String), String> {
-        let ws = crate::cad_workspace::CadWorkspace::from_cad_studio_state(self)?;
-        let step = ws.export_step_ap214()?;
-        let part_name = ws.part_id();
-        let step_text = step.step_text;
+        let part_name = self.solid_name();
+        let step_text = export_parametric_step_ap214(part_name, self.dims_m, self.fillet_r_m)?;
 
-        // Derive vertex, face, and triangle counts directly from the single-truth STEP B-rep.
+        // Derive vertex, face, and fan-triangulated triangle counts directly from the exported STEP B-rep.
         let summary = step_brep_summary(&step_text);
-        let step_face_count = if summary.face_count > 0 {
-            summary.face_count
-        } else {
-            step.counts.faces as usize
-        };
-        let vert_count = if summary.vertex_count > 0 {
-            summary.vertex_count
-        } else {
-            (step.counts.vertices as usize).max(1)
-        };
-        let tri_count = if summary.triangle_count > 0 {
-            summary.triangle_count
-        } else {
-            (step_face_count * 2).max(1)
-        };
+        let step_face_count = summary.face_count;
+        let vert_count = summary.vertex_count.max(1);
+        let tri_count = summary.triangle_count.max(1);
 
         let rec = doc
             .publish_cad_part(
@@ -157,14 +121,13 @@ impl CadStudioState {
         let uri = format!("cad://exports/{part_name}.step");
         let mut meta = BTreeMap::new();
         meta.insert("format".into(), "STEP-AP214".into());
-        meta.insert("engine".into(), ws.backend().step_engine_tag().into());
         meta.insert("part".into(), part_name.into());
         meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
         meta.insert("step_faces".into(), step_face_count.to_string());
         meta.insert("verts".into(), vert_count.to_string());
         meta.insert("tris".into(), tri_count.to_string());
 
-        let step_bytes = step.step_bytes;
+        let step_bytes = step_text.as_bytes().to_vec();
         self.last_step_bytes = step_bytes.len();
         self.last_tri_count = tri_count;
         self.last_vert_count = vert_count;
@@ -194,10 +157,88 @@ impl CadStudioState {
         &mut self,
         doc: &mut LiveDocument,
     ) -> Result<(String, String), String> {
-        let ws = crate::cad_workspace::CadWorkspace::from_cad_studio_state(self)?;
+        let part_name = self.solid_name();
+        let gcode = export_parametric_gcode(part_name, self.dims_m, self.fillet_r_m)?;
+        let bytes = gcode.as_bytes().to_vec();
+        self.last_gcode_bytes = bytes.len();
+        let uri = format!("cad://cam/{part_name}.nc");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "RS274-GCODE".into());
+        meta.insert("part".into(), part_name.into());
+        meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        doc.db.upsert(&uri, AssetKind::Generic, bytes, meta);
+        Ok((uri, gcode))
+    }
+
+    /// Exports STEP AP214 for an explicit additive OCCT B-rep preset via the single-truth
+    /// `CadWorkspace` and publishes into `LiveDocument`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent. Publishes real tessellated mesh
+    /// vertex and triangle counts (never `faces * 2` or B-rep vertex counts as mesh counts).
+    pub fn export_occt_brep_step_and_publish(
+        &mut self,
+        preset: crate::cad_workspace::OcctBrepPreset,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
+        let ws = crate::cad_workspace::CadWorkspace::from_occt_brep_preset(preset, self)?;
+        let step = ws.export_step_ap214()?;
+        let tess = ws.tessellate()?;
+        let part_name = ws.part_id();
+        let step_face_count = step.counts.faces as usize;
+        let vert_count = tess.vertices.len();
+        let tri_count = tess.triangles.len();
+
+        let rec = doc
+            .publish_cad_part(
+                part_name,
+                [
+                    f64::from(self.dims_m[0]),
+                    f64::from(self.dims_m[1]),
+                    f64::from(self.dims_m[2]),
+                ],
+                MaterialSpec::aluminum_6061(),
+                vert_count,
+                tri_count,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let uri = format!("cad://exports/{part_name}.step");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "STEP-AP214".into());
+        meta.insert("engine".into(), "brep-kernel::occt_native".into());
+        meta.insert("part".into(), part_name.into());
+        meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        meta.insert("step_faces".into(), step_face_count.to_string());
+        meta.insert("edges".into(), step.counts.edges.to_string());
+        meta.insert("brep_verts".into(), step.counts.vertices.to_string());
+        meta.insert("verts".into(), vert_count.to_string());
+        meta.insert("tris".into(), tri_count.to_string());
+
+        let step_bytes = step.step_bytes;
+        self.last_step_bytes = step_bytes.len();
+        self.last_tri_count = tri_count;
+        self.last_vert_count = vert_count;
+        self.last_step_face_count = step_face_count;
+
+        let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
+        let _ = doc.db.add_dependency(step_id, rec.asset_id);
+
+        Ok((uri, step.step_text))
+    }
+
+    /// Exports backplot-verified RS-274 CNC G-code for an explicit additive OCCT B-rep preset
+    /// via the single-truth `CadWorkspace` and publishes into `LiveDocument`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn export_occt_brep_gcode_and_publish(
+        &mut self,
+        preset: crate::cad_workspace::OcctBrepPreset,
+        doc: &mut LiveDocument,
+        mode: crate::cad_workspace::CamPlanMode,
+    ) -> Result<(String, String), String> {
+        let ws = crate::cad_workspace::CadWorkspace::from_occt_brep_preset(preset, self)?;
         let cam_opts = ws.recommended_cam_options()?;
-        let cam_art =
-            ws.export_cam_gcode_with_mode(&cam_opts, crate::cad_workspace::CamPlanMode::Auto)?;
+        let cam_art = ws.export_cam_gcode_with_mode(&cam_opts, mode)?;
         let part_name = ws.part_id();
         let gcode = cam_art.plan.gcode;
         let bytes = gcode.as_bytes().to_vec();

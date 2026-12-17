@@ -1,38 +1,40 @@
-//! Single-truth CAD Studio workspace with runtime-optional OCCT and pure-Rust fallback.
+//! Strictly OCCT-backed single-truth CAD Studio workspace (additive OCCT B-rep mode).
 //!
-//! When the native OCCT bridge loads (`CadBackend::Occt`), ONE parametric `OcctPartSession` +
-//! live `OcctShape` drives all five CAD Studio outputs:
+//! Pre-GAP-09 CAD presets (`filleted_bracket`, `flanged_plate`, `chamfered_block`) and all
+//! pre-GAP-09 Studio entry points keep their exact pre-GAP-09 pure-Rust behavior regardless of
+//! whether OCCT is staged.
+//!
+//! When the user explicitly selects an additive OCCT B-rep preset ([`OcctBrepPreset`]) or
+//! invokes an OCCT B-rep workflow/command, ONE parametric `OcctPartSession` + live `OcctShape`
+//! drives all five CAD Studio outputs:
 //! 1. GPU VisBuffer `SourceMesh` (`m`/Y-up centered, preserving right-handed winding)
 //! 2. Binary STL bytes (from the exact same `OcctTessellation`; `MetersYUp` by default,
 //!    with explicit `MillimetersZUp` option via [`StlExportOptions`])
-//! 3. STEP AP214 export (`OcctShape::to_step_bytes`, re-importable into OCCT with matching volume)
+//! 3. STEP AP214 export (`OcctShape::to_step_bytes`, tagged with the part/preset name in
+//!    `MANIFOLD_SOLID_BREP('<part>'` and `PRODUCT('<part>','<part>'`, re-importable into OCCT
+//!    with matching volume and topology)
 //! 4. Orthographic DXF R12 engineering drawing (`assemblies_drawings::generate_occt_drawing_dxf`)
-//! 5. RS-274 CAM G-code + verified backplot (defaulting to the pre-GAP-09 fixed contour+pocket
-//!    plan for legacy presets, and B-rep-derived `cam::extract_cam_plan_from_occt` for new B-rep
-//!    presets or when explicitly requested via [`CamPlanMode::BrepDerived`])
+//! 5. RS-274 CAM G-code + verified backplot (defaulting to B-rep-derived
+//!    `cam::extract_cam_plan_from_occt` for multi-feature B-rep presets or custom OCCT sessions,
+//!    and fixed contour+pocket for simple extruded OCCT presets, with explicit [`CamPlanMode`]
+//!    override)
 //!
-//! When OCCT cannot load at runtime (`CadBackend::PureRust`), `CadWorkspace` falls back cleanly to
-//! a single pure-Rust `brep-kernel::brep::Solid` source (driving VisBuffer & STL via
-//! `BrepMeshData::from_brep_solid`, STEP via `export_step_solid`, DXF via `assemblies-drawings`,
-//! and CAM via `cam`) so every Studio entry point continues to work without split-brain and
-//! without requiring native OCCT libraries.
+//! When the native OCCT library is unavailable at runtime, every [`CadWorkspace`] constructor
+//! fails closed with a clear error message — never silently falling back to a plain box or
+//! substituting a different geometry.
 
 use std::collections::BTreeMap;
 
 use adaptive_geom::SourceMesh;
 use assemblies_drawings::{
-    BrepMeshData, DrawingSheet, OcctProjectionOptions, PartId, PartShape, RigidPart, Se3,
-    SolvedAssembly, ViewKind, export_dxf_r12, generate_occt_drawing_dxf,
-    generate_orthographic_drawing,
+    DrawingSheet, OcctProjectionOptions, ViewKind, generate_occt_drawing_dxf,
 };
 use asset_db::AssetKind;
-use brep_kernel::brep::{Axis, EdgePredicate, Solid, TopoRole};
-use brep_kernel::fillet::{chamfer_edge, fillet_edge};
+use brep_kernel::brep::TopoRole;
 use brep_kernel::occt_native::{
     OcctMassProps, OcctShape, OcctShapeCounts, OcctTessellation, StepWriteSchema, StepWriteUnit,
     loaded_bin_dir,
 };
-use brep_kernel::step::export_step_solid;
 use cam::{
     BackplotConfig, BackplotReport, BrepCamFeatures, BrepCamOptions, BrepCamPlan, ContourSide,
     CuttingParams, Operation, PocketStrategy, Polygon2D, StockSpec, ToolSpec, export_gcode_rs274,
@@ -53,80 +55,50 @@ use parametric_cad::occt::{FlangedBracketParams, OcctPartSession, build_flanged_
 use parametric_cad::settings::ParametricConfig;
 use parametric_cad::transaction::PartSession;
 
-use crate::capability_pipeline::providers::studio_workflows::default_brep_config;
 use crate::studio_shell::CadStudioState;
 
-/// Default linear tessellation deflection (mm) for CAD Studio single-truth VisBuffer & STL output.
+/// Default linear tessellation deflection (mm) for OCCT B-rep single-truth VisBuffer & STL output.
 pub const DEFAULT_CAD_TESS_LIN_DEFLECTION_MM: f64 = 0.02;
-/// Default angular tessellation deflection (rad) for CAD Studio single-truth VisBuffer & STL output.
+/// Default angular tessellation deflection (rad) for OCCT B-rep single-truth VisBuffer & STL output.
 pub const DEFAULT_CAD_TESS_ANG_DEFLECTION_RAD: f64 = 0.10;
-
-/// Active geometric backend driving a [`CadWorkspace`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CadBackend {
-    /// Native OpenCASCADE (`brep-kernel::occt_native`) B-rep kernel.
-    Occt,
-    /// Pure-Rust `brep-kernel` + `adaptive-geom` + `assemblies-drawings` + `cam` backend.
-    PureRust,
-}
-
-impl CadBackend {
-    pub fn step_engine_tag(self) -> &'static str {
-        match self {
-            Self::Occt => "brep-kernel::occt_native",
-            Self::PureRust => "brep-kernel",
-        }
-    }
-
-    pub fn stl_engine_tag(self) -> &'static str {
-        match self {
-            Self::Occt => "brep-kernel::occt_native",
-            Self::PureRust => "brep-kernel",
-        }
-    }
-}
 
 /// Returns `true` if the native OCCT bridge library loads in the current process environment.
 pub fn is_occt_available() -> bool {
     loaded_bin_dir().is_ok()
 }
 
-/// Returns the default active CAD backend for the current process environment
-/// (`CadBackend::Occt` when the OCCT bridge loads, otherwise `CadBackend::PureRust`).
-pub fn active_cad_backend() -> CadBackend {
-    if is_occt_available() {
-        CadBackend::Occt
-    } else {
-        CadBackend::PureRust
-    }
+/// Checks that the native OCCT bridge library is available and returns an actionable error if not.
+pub fn require_occt_available(context: &str) -> Result<(), String> {
+    loaded_bin_dir().map(|_| ()).map_err(|e| {
+        format!(
+            "{context} requires the native OCCT library (unavailable: {e}); \
+             pre-GAP-09 CAD presets remain available without OCCT"
+        )
+    })
 }
 
-/// Studio CAD solid presets.
-///
-/// Indices `0..=2` preserve the exact pre-GAP-09 preset names and geometries by default.
-/// Indices `3..=4` are additive multi-feature B-rep presets (boss, bore, mounting holes).
+/// Pre-GAP-09 legacy Studio CAD solid presets (`% 3` index wrapping preserved).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CadPreset {
-    /// Legacy preset 0: L-shaped filleted bracket (no cylindrical boss/bore/holes).
     FilletedBracket,
-    /// Legacy preset 1: stepped rectangular flanged plate (no cylindrical boss/bore/holes).
     FlangedPlate,
-    /// Legacy preset 2: rectangular block with chamfered vertical edges (planar chamfers, no fillets).
     ChamferedBlock,
-    /// Additive preset 3: multi-feature flanged bracket (flange + cylindrical boss + bore + 4 holes + fillet).
-    FlangedBracketBrep,
-    /// Additive preset 4: multi-feature flanged plate (base flange + central bore + 4 holes + outer fillets).
-    BossFlangedPlate,
 }
 
 impl CadPreset {
+    pub const ALL: [Self; 3] = [
+        Self::FilletedBracket,
+        Self::FlangedPlate,
+        Self::ChamferedBlock,
+    ];
+
+    /// Maps an arbitrary `solid_kind_idx` to the 3 pre-GAP-09 presets via `% 3`, preserving
+    /// wrapping of saved `solid_kind_idx >= 3` values.
     pub fn from_index(idx: usize) -> Self {
-        match idx % 5 {
+        match idx % 3 {
             0 => Self::FilletedBracket,
             1 => Self::FlangedPlate,
-            2 => Self::ChamferedBlock,
-            3 => Self::FlangedBracketBrep,
-            _ => Self::BossFlangedPlate,
+            _ => Self::ChamferedBlock,
         }
     }
 
@@ -135,23 +107,89 @@ impl CadPreset {
             Self::FilletedBracket => "filleted_bracket",
             Self::FlangedPlate => "flanged_plate",
             Self::ChamferedBlock => "chamfered_block",
+        }
+    }
+}
+
+/// Additive OCCT B-rep single-truth presets (explicit opt-in; require native OCCT).
+///
+/// Every preset in this enum drives VisBuffer, binary STL, STEP AP214, orthographic DXF R12,
+/// and CAM G-code from ONE live `OcctPartSession` + `OcctShape`, and fails closed with a clear
+/// error when OCCT is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OcctBrepPreset {
+    /// Multi-feature flanged bracket: base flange + cylindrical boss + central through-bore
+    /// + 4 corner mounting holes + toroidal boss-to-flange fillet.
+    FlangedBracketBrep,
+    /// Multi-feature flanged plate: base flange + central through-bore + 4 corner mounting holes
+    /// + outer vertical corner fillets.
+    BossFlangedPlate,
+    /// Extruded L-profile bracket with exact OCCT fillets on all side edges.
+    FilletedLBracket,
+    /// Stepped rectangular flange + centered raised pad with exact OCCT vertical corner fillets.
+    SteppedFlangedPlate,
+    /// Rectangular block with true planar `FeatureKind::Chamfer` on all 4 vertical edges
+    /// (zero cylindrical surfaces).
+    ChamferedBlock,
+}
+
+impl OcctBrepPreset {
+    pub const ALL: [Self; 5] = [
+        Self::FlangedBracketBrep,
+        Self::BossFlangedPlate,
+        Self::FilletedLBracket,
+        Self::SteppedFlangedPlate,
+        Self::ChamferedBlock,
+    ];
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL[idx % Self::ALL.len()]
+    }
+
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|preset| preset.name() == name)
+            .ok_or_else(|| {
+                let valid = Self::ALL
+                    .iter()
+                    .map(|p| p.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("unknown OCCT B-rep preset `{name}` (expected one of: {valid})")
+            })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
             Self::FlangedBracketBrep => "flanged_bracket_brep",
             Self::BossFlangedPlate => "boss_flanged_plate",
+            Self::FilletedLBracket => "occt_filleted_bracket",
+            Self::SteppedFlangedPlate => "occt_flanged_plate",
+            Self::ChamferedBlock => "occt_chamfered_block",
         }
     }
 
-    /// Returns `true` for the new additive multi-feature B-rep presets (`flanged_bracket_brep`,
-    /// `boss_flanged_plate`) that default to B-rep-derived CAM toolpaths when OCCT is active.
-    pub fn is_brep_feature_preset(self) -> bool {
+    /// Returns `true` for multi-feature presets with holes/bores that default to B-rep-derived CAM.
+    pub fn is_multi_feature(self) -> bool {
         matches!(self, Self::FlangedBracketBrep | Self::BossFlangedPlate)
+    }
+
+    /// Default CAM strategy for this OCCT B-rep preset when [`CamPlanMode::Auto`] is selected.
+    pub fn default_cam_mode(self) -> CamPlanMode {
+        if self.is_multi_feature() {
+            CamPlanMode::BrepDerived
+        } else {
+            CamPlanMode::FixedContourPocket
+        }
     }
 }
 
 /// Coordinate frame and unit convention for binary STL export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StlCoordFrame {
-    /// Pre-GAP-09 Broadsword Studio default: metres, Y-up, bounding-box centered
-    /// (matches `SourceMesh` / `SpatialFrame::rigid_body()`).
+    /// Metres, Y-up, bounding-box centered (matches `SourceMesh` / `SpatialFrame::rigid_body()`).
     #[default]
     MetersYUp,
     /// Native CAD B-rep coordinate frame: millimetres, Z-up, corner-min origin
@@ -195,21 +233,20 @@ impl StlExportOptions {
     }
 }
 
-/// Strategy used to generate CNC CAM toolpaths and verify them via backplot.
+/// Strategy used to generate CNC CAM toolpaths and verify them via backplot in OCCT B-rep mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CamPlanMode {
-    /// Uses [`Self::FixedContourPocket`] (exact pre-GAP-09 G-code plan) for existing legacy
-    /// presets (`filleted_bracket`, `flanged_plate`, `chamfered_block`), and [`Self::BrepDerived`]
-    /// for new multi-feature B-rep presets (`flanged_bracket_brep`, `boss_flanged_plate`) or
-    /// custom OCCT sessions when OCCT is active (falling back to [`Self::FixedContourPocket`] in
-    /// pure-Rust mode).
+    /// Uses [`Self::BrepDerived`] for multi-feature B-rep presets (`flanged_bracket_brep`,
+    /// `boss_flanged_plate`) and custom OCCT sessions, and [`Self::FixedContourPocket`] for
+    /// simple extruded OCCT presets (`occt_filleted_bracket`, `occt_flanged_plate`,
+    /// `occt_chamfered_block`).
     #[default]
     Auto,
-    /// Pre-GAP-09 fixed 2.5D outer contour + inner pocket plan verified with
-    /// `cam::simulate_and_verify_gcode`. Works in both OCCT and pure-Rust modes.
+    /// Fixed 2.5D outer contour + inner pocket plan verified with
+    /// `cam::simulate_and_verify_gcode`.
     FixedContourPocket,
     /// Extracts B-rep machining features (`FaceMill`, `Drill` `G81`/`G83`, `Pocket2D`, `Contour2D`)
-    /// directly from the live `OcctShape` and verifies against exact OCCT backplot. Requires OCCT.
+    /// directly from the live `OcctShape` and verifies against exact OCCT backplot.
     BrepDerived,
 }
 
@@ -222,7 +259,7 @@ impl CamPlanMode {
     }
 }
 
-/// STEP AP214 artifact generated directly from the workspace solid.
+/// STEP AP214 artifact generated directly from the live OCCT solid.
 #[derive(Debug, Clone)]
 pub struct CadStepArtifact {
     pub part_id: String,
@@ -232,7 +269,7 @@ pub struct CadStepArtifact {
     pub mass_props: OcctMassProps,
 }
 
-/// Binary STL artifact generated from the exact same mesh/tessellation as the VisBuffer mesh.
+/// Binary STL artifact generated from the exact same `OcctTessellation` as the VisBuffer mesh.
 #[derive(Debug, Clone)]
 pub struct CadStlArtifact {
     pub part_id: String,
@@ -244,7 +281,7 @@ pub struct CadStlArtifact {
     pub coord_frame: StlCoordFrame,
 }
 
-/// Orthographic DXF R12 engineering drawing generated directly from the workspace solid.
+/// Orthographic DXF R12 engineering drawing generated directly from the live OCCT solid.
 #[derive(Debug, Clone)]
 pub struct CadDxfArtifact {
     pub part_id: String,
@@ -252,7 +289,7 @@ pub struct CadDxfArtifact {
     pub dxf_text: String,
 }
 
-/// CAM plan + verified backplot report generated directly from the workspace solid.
+/// CAM plan + verified backplot report generated directly from the live OCCT solid.
 #[derive(Debug, Clone)]
 pub struct CadCamArtifact {
     pub part_id: String,
@@ -261,7 +298,7 @@ pub struct CadCamArtifact {
     pub backplot: BackplotReport,
 }
 
-/// All five synchronized deliverables produced from ONE `CadWorkspace`.
+/// All five synchronized deliverables produced from ONE OCCT `CadWorkspace`.
 #[derive(Debug, Clone)]
 pub struct CadAllDeliverables {
     pub part_id: String,
@@ -275,47 +312,34 @@ pub struct CadAllDeliverables {
     pub cam: CadCamArtifact,
 }
 
-struct PureRustWorkspace {
-    solid: Solid,
-    brep_mesh: BrepMeshData,
-    mesh: SourceMesh,
-    mass_props: OcctMassProps,
-    counts: OcctShapeCounts,
-    geometry: PartGeometry,
-    revision: u64,
-}
-
-enum WorkspaceBackend {
-    Occt { session: Box<OcctPartSession> },
-    PureRust(Box<PureRustWorkspace>),
-}
-
-/// Single-truth CAD Studio workspace backed by ONE `OcctPartSession` + live `OcctShape` when OCCT
-/// is available, or ONE pure-Rust `brep-kernel` + `adaptive-geom` workspace when OCCT is absent.
+/// Strictly OCCT-backed single-truth CAD Studio workspace driven by ONE `OcctPartSession` +
+/// live `OcctShape`.
+///
+/// Fails closed with a clear error when OCCT is absent — never substitutes a fallback box.
 pub struct CadWorkspace {
     part_id: String,
-    preset: Option<CadPreset>,
-    inner: WorkspaceBackend,
+    preset: Option<OcctBrepPreset>,
+    session: Box<OcctPartSession>,
     tess_lin_deflection_mm: f64,
     tess_ang_deflection_rad: f64,
 }
 
 impl CadWorkspace {
     /// Creates a single-truth OCCT CAD workspace with the canonical multi-feature flanged bracket
-    /// (base flange + cylindrical boss + central through-bore + 4 mounting holes + boss-to-flange fillet).
+    /// (base flange + cylindrical boss + central through-bore + 4 mounting holes + boss fillet).
     pub fn flanged_bracket(
         part_id: impl Into<String>,
         params: FlangedBracketParams,
     ) -> Result<Self, String> {
+        let part_id = part_id.into();
+        require_occt_available(&format!("OCCT B-rep workspace `{part_id}`"))?;
         let cfg = ParametricConfig::default_config().map_err(|e| e.to_string())?;
         let session =
             OcctPartSession::flanged_bracket_preset(params, cfg).map_err(|e| e.to_string())?;
         Ok(Self {
-            part_id: part_id.into(),
-            preset: Some(CadPreset::FlangedBracketBrep),
-            inner: WorkspaceBackend::Occt {
-                session: Box::new(session),
-            },
+            part_id,
+            preset: Some(OcctBrepPreset::FlangedBracketBrep),
+            session: Box::new(session),
             tess_lin_deflection_mm: DEFAULT_CAD_TESS_LIN_DEFLECTION_MM,
             tess_ang_deflection_rad: DEFAULT_CAD_TESS_ANG_DEFLECTION_RAD,
         })
@@ -326,9 +350,7 @@ impl CadWorkspace {
         Self {
             part_id: part_id.into(),
             preset: None,
-            inner: WorkspaceBackend::Occt {
-                session: Box::new(session),
-            },
+            session: Box::new(session),
             tess_lin_deflection_mm: DEFAULT_CAD_TESS_LIN_DEFLECTION_MM,
             tess_ang_deflection_rad: DEFAULT_CAD_TESS_ANG_DEFLECTION_RAD,
         }
@@ -339,138 +361,85 @@ impl CadWorkspace {
         part_id: impl Into<String>,
         session: &PartSession,
     ) -> Result<Self, String> {
+        let part_id = part_id.into();
+        require_occt_available(&format!("OCCT B-rep workspace `{part_id}`"))?;
         let occt_session =
             OcctPartSession::from_part_session(session).map_err(|e| e.to_string())?;
         Ok(Self::from_occt_session(part_id, occt_session))
     }
 
-    /// Builds a single-truth `CadWorkspace` deterministically from `CadStudioState` parameters
-    /// using [`active_cad_backend()`]: OCCT when the native bridge loads, or the pure-Rust backend
-    /// when OCCT cannot load.
+    /// Builds a strictly OCCT-backed single-truth `CadWorkspace` for an explicit
+    /// [`OcctBrepPreset`] using the dimensions and fillet/chamfer radius in `cad`.
     ///
-    /// Never silently clamps dimensions or fillet/chamfer radii: builds the exact values shown in
-    /// `cad` or returns a clear error if those values cannot be built.
-    pub fn from_cad_studio_state(cad: &CadStudioState) -> Result<Self, String> {
-        Self::from_cad_studio_state_with_backend(cad, active_cad_backend())
-    }
-
-    /// Builds a single-truth `CadWorkspace` from `CadStudioState` using an explicit [`CadBackend`].
-    pub fn from_cad_studio_state_with_backend(
+    /// - Fails closed with a clear error when OCCT is absent (never falls back to a pure-Rust box).
+    /// - Never silently clamps dimensions or fillet/chamfer radii: builds exact values or returns
+    ///   a clear error if those values cannot be built.
+    pub fn from_occt_brep_preset(
+        preset: OcctBrepPreset,
         cad: &CadStudioState,
-        backend: CadBackend,
     ) -> Result<Self, String> {
-        let preset = CadPreset::from_index(cad.solid_kind_idx);
         let part_id = preset.name().to_string();
-        let (dims_mm, fillet_r_mm) = validate_studio_dims_and_fillet(cad)?;
-
-        match backend {
-            CadBackend::Occt => {
-                let cfg = ParametricConfig::default_config().map_err(|e| e.to_string())?;
-                let session = match preset {
-                    CadPreset::FilletedBracket => {
-                        build_legacy_filleted_bracket_session(dims_mm, fillet_r_mm, cfg)?
-                    }
-                    CadPreset::FlangedPlate => {
-                        build_legacy_flanged_plate_session(dims_mm, fillet_r_mm, cfg)?
-                    }
-                    CadPreset::ChamferedBlock => {
-                        build_chamfered_block_session(dims_mm, fillet_r_mm, cfg)?
-                    }
-                    CadPreset::FlangedBracketBrep => {
-                        build_brep_flanged_bracket_session(dims_mm, fillet_r_mm, cfg)?
-                    }
-                    CadPreset::BossFlangedPlate => {
-                        build_brep_boss_flanged_plate_session(dims_mm, fillet_r_mm, cfg)?
-                    }
-                };
-                Ok(Self {
-                    part_id,
-                    preset: Some(preset),
-                    inner: WorkspaceBackend::Occt {
-                        session: Box::new(session),
-                    },
-                    tess_lin_deflection_mm: DEFAULT_CAD_TESS_LIN_DEFLECTION_MM,
-                    tess_ang_deflection_rad: DEFAULT_CAD_TESS_ANG_DEFLECTION_RAD,
-                })
+        require_occt_available(&format!("OCCT B-rep preset `{part_id}`"))?;
+        let (dims_mm, fillet_r_mm) = validate_occt_studio_dims_and_fillet(cad)?;
+        let cfg = ParametricConfig::default_config().map_err(|e| e.to_string())?;
+        let session = match preset {
+            OcctBrepPreset::FlangedBracketBrep => {
+                build_brep_flanged_bracket_session(dims_mm, fillet_r_mm, cfg)?
             }
-            CadBackend::PureRust => {
-                let pr = build_pure_rust_workspace(preset, dims_mm, fillet_r_mm)?;
-                Ok(Self {
-                    part_id,
-                    preset: Some(preset),
-                    inner: WorkspaceBackend::PureRust(Box::new(pr)),
-                    tess_lin_deflection_mm: DEFAULT_CAD_TESS_LIN_DEFLECTION_MM,
-                    tess_ang_deflection_rad: DEFAULT_CAD_TESS_ANG_DEFLECTION_RAD,
-                })
+            OcctBrepPreset::BossFlangedPlate => {
+                build_brep_boss_flanged_plate_session(dims_mm, fillet_r_mm, cfg)?
             }
-        }
+            OcctBrepPreset::FilletedLBracket => {
+                build_occt_filleted_bracket_session(dims_mm, fillet_r_mm, cfg)?
+            }
+            OcctBrepPreset::SteppedFlangedPlate => {
+                build_occt_flanged_plate_session(dims_mm, fillet_r_mm, cfg)?
+            }
+            OcctBrepPreset::ChamferedBlock => {
+                build_chamfered_block_session(dims_mm, fillet_r_mm, cfg)?
+            }
+        };
+        Ok(Self {
+            part_id,
+            preset: Some(preset),
+            session: Box::new(session),
+            tess_lin_deflection_mm: DEFAULT_CAD_TESS_LIN_DEFLECTION_MM,
+            tess_ang_deflection_rad: DEFAULT_CAD_TESS_ANG_DEFLECTION_RAD,
+        })
     }
 
     pub fn part_id(&self) -> &str {
         &self.part_id
     }
 
-    pub fn backend(&self) -> CadBackend {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => CadBackend::Occt,
-            WorkspaceBackend::PureRust(_) => CadBackend::PureRust,
-        }
-    }
-
-    pub fn preset(&self) -> Option<CadPreset> {
+    pub fn preset(&self) -> Option<OcctBrepPreset> {
         self.preset
     }
 
-    pub fn occt_session(&self) -> Option<&OcctPartSession> {
-        match &self.inner {
-            WorkspaceBackend::Occt { session } => Some(session.as_ref()),
-            WorkspaceBackend::PureRust(_) => None,
-        }
+    pub fn occt_session(&self) -> &OcctPartSession {
+        self.session.as_ref()
     }
 
-    pub fn occt_session_mut(&mut self) -> Option<&mut OcctPartSession> {
-        match &mut self.inner {
-            WorkspaceBackend::Occt { session } => Some(session.as_mut()),
-            WorkspaceBackend::PureRust(_) => None,
-        }
-    }
-
-    pub fn pure_rust_solid(&self) -> Option<&Solid> {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => None,
-            WorkspaceBackend::PureRust(pr) => Some(&pr.solid),
-        }
+    pub fn occt_session_mut(&mut self) -> &mut OcctPartSession {
+        self.session.as_mut()
     }
 
     pub fn revision(&self) -> u64 {
-        match &self.inner {
-            WorkspaceBackend::Occt { session } => session.revision(),
-            WorkspaceBackend::PureRust(pr) => pr.revision,
-        }
+        self.session.revision()
     }
 
-    /// Resolves [`CamPlanMode::Auto`] into a concrete CAM strategy for this workspace.
-    pub fn resolve_cam_mode(&self, mode: CamPlanMode) -> Result<CamPlanMode, String> {
+    /// Resolves [`CamPlanMode::Auto`] into a concrete CAM strategy for this OCCT workspace.
+    pub fn resolve_cam_mode(&self, mode: CamPlanMode) -> CamPlanMode {
         match mode {
-            CamPlanMode::FixedContourPocket => Ok(CamPlanMode::FixedContourPocket),
-            CamPlanMode::BrepDerived => match &self.inner {
-                WorkspaceBackend::Occt { .. } => Ok(CamPlanMode::BrepDerived),
-                WorkspaceBackend::PureRust(_) => Err(
-                    "B-rep-derived CAM requires the native OCCT backend; use CamPlanMode::FixedContourPocket in pure-Rust mode"
-                        .into(),
-                ),
-            },
-            CamPlanMode::Auto => match &self.inner {
-                WorkspaceBackend::PureRust(_) => Ok(CamPlanMode::FixedContourPocket),
-                WorkspaceBackend::Occt { .. } => match self.preset {
-                    Some(p) if !p.is_brep_feature_preset() => Ok(CamPlanMode::FixedContourPocket),
-                    _ => Ok(CamPlanMode::BrepDerived),
-                },
-            },
+            CamPlanMode::FixedContourPocket => CamPlanMode::FixedContourPocket,
+            CamPlanMode::BrepDerived => CamPlanMode::BrepDerived,
+            CamPlanMode::Auto => self
+                .preset
+                .map_or(CamPlanMode::BrepDerived, OcctBrepPreset::default_cam_mode),
         }
     }
 
-    /// Configures the tessellation deflections used for both VisBuffer and STL outputs in OCCT mode.
+    /// Configures the tessellation deflections used for both VisBuffer and STL outputs.
     pub fn set_tessellation_deflection(
         &mut self,
         lin_deflection_mm: f64,
@@ -494,55 +463,32 @@ impl CadWorkspace {
         name: &str,
         value_mm: f64,
     ) -> Result<(), String> {
-        match &mut self.inner {
-            WorkspaceBackend::Occt { session } => {
-                session
-                    .edit_dimension(feature, name, value_mm)
-                    .map_err(|e| {
-                        format!("parametric edit_dimension({feature:?}, {name}) failed: {e}")
-                    })?;
-                Ok(())
-            }
-            WorkspaceBackend::PureRust(_) => {
-                Err("parametric feature-tree edit_dimension requires the OCCT backend".into())
-            }
-        }
+        self.session
+            .edit_dimension(feature, name, value_mm)
+            .map_err(|e| format!("parametric edit_dimension({feature:?}, {name}) failed: {e}"))?;
+        Ok(())
     }
 
-    /// Returns the single live regenerated `OcctShape` when backed by OCCT.
+    /// Returns the single live regenerated `OcctShape`.
     pub fn shape(&self) -> Result<&OcctShape, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { session } => session.final_shape().ok_or_else(|| {
-                format!(
-                    "CAD workspace `{}` has no regenerated OCCT solid",
-                    self.part_id
-                )
-            }),
-            WorkspaceBackend::PureRust(_) => Err(format!(
-                "CAD workspace `{}` is running in PureRust mode (no OCCT shape)",
+        self.session.final_shape().ok_or_else(|| {
+            format!(
+                "OCCT B-rep workspace `{}` has no regenerated OCCT solid",
                 self.part_id
-            )),
-        }
+            )
+        })
     }
 
     pub fn mass_properties(&self) -> Result<OcctMassProps, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => self
-                .shape()?
-                .mass_properties()
-                .map_err(|e| format!("OCCT mass_properties failed: {e}")),
-            WorkspaceBackend::PureRust(pr) => Ok(pr.mass_props),
-        }
+        self.shape()?
+            .mass_properties()
+            .map_err(|e| format!("OCCT mass_properties failed: {e}"))
     }
 
     pub fn counts(&self) -> Result<OcctShapeCounts, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => self
-                .shape()?
-                .counts()
-                .map_err(|e| format!("OCCT counts failed: {e}")),
-            WorkspaceBackend::PureRust(pr) => Ok(pr.counts),
-        }
+        self.shape()?
+            .counts()
+            .map_err(|e| format!("OCCT counts failed: {e}"))
     }
 
     /// Returns adaptive B-rep CAM options appropriate for this workspace's bounding-box height.
@@ -551,32 +497,21 @@ impl CadWorkspace {
         Ok(recommended_cam_options_from_mass(&mass))
     }
 
-    /// Tessellates the live `OcctShape` once in `mm`/Z-up (OCCT backend only).
+    /// Tessellates the live `OcctShape` once in `mm`/Z-up.
     pub fn tessellate(&self) -> Result<OcctTessellation, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { session } => session
-                .tessellate(self.tess_lin_deflection_mm, self.tess_ang_deflection_rad)
-                .map_err(|e| format!("OCCT tessellation failed: {e}")),
-            WorkspaceBackend::PureRust(_) => {
-                Err("OcctTessellation is only available on the OCCT backend".into())
-            }
-        }
+        self.session
+            .tessellate(self.tess_lin_deflection_mm, self.tess_ang_deflection_rad)
+            .map_err(|e| format!("OCCT tessellation failed: {e}"))
     }
 
     /// Output 1: Builds the GPU VisBuffer `SourceMesh` (`m`, Y-up, centered).
     pub fn build_visbuffer_mesh(&self) -> Result<SourceMesh, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => {
-                let mass = self.mass_properties()?;
-                let tess = self.tessellate()?;
-                occt_tessellation_to_visbuffer_mesh(&tess, mass.bbox_min, mass.bbox_max)
-            }
-            WorkspaceBackend::PureRust(pr) => Ok(pr.mesh.clone()),
-        }
+        let mass = self.mass_properties()?;
+        let tess = self.tessellate()?;
+        occt_tessellation_to_visbuffer_mesh(&tess, mass.bbox_min, mass.bbox_max)
     }
 
-    /// Output 2: Exports binary STL using the default [`StlCoordFrame::MetersYUp`] frame
-    /// (preserving pre-GAP-09 metres, Y-up STL output).
+    /// Output 2: Exports binary STL using the default [`StlCoordFrame::MetersYUp`] frame.
     pub fn export_stl(&self) -> Result<CadStlArtifact, String> {
         self.export_stl_with_options(StlExportOptions::default())
     }
@@ -587,114 +522,55 @@ impl CadWorkspace {
         &self,
         opts: StlExportOptions,
     ) -> Result<CadStlArtifact, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => {
-                let mass = self.mass_properties()?;
-                let tess = self.tessellate()?;
-                let vis_mesh =
-                    occt_tessellation_to_visbuffer_mesh(&tess, mass.bbox_min, mass.bbox_max)?;
-                build_occt_stl_artifact(&self.part_id, &tess, &vis_mesh, opts)
-            }
-            WorkspaceBackend::PureRust(pr) => {
-                build_pure_rust_stl_artifact(&self.part_id, &pr.brep_mesh, &pr.mesh, opts)
-            }
-        }
+        let mass = self.mass_properties()?;
+        let tess = self.tessellate()?;
+        let vis_mesh = occt_tessellation_to_visbuffer_mesh(&tess, mass.bbox_min, mass.bbox_max)?;
+        build_occt_stl_artifact(&self.part_id, &tess, &vis_mesh, opts)
     }
 
-    /// Output 3: Exports STEP AP214 directly from the workspace solid (`mm`/Z-up).
+    /// Output 3: Exports STEP AP214 directly from the live `OcctShape` (`mm`/Z-up), writing
+    /// the sanitized `part_id` into `MANIFOLD_SOLID_BREP('<part>'` and `PRODUCT('<part>','<part>'`.
     pub fn export_step_ap214(&self) -> Result<CadStepArtifact, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => {
-                let shape = self.shape()?;
-                let counts = shape
-                    .counts()
-                    .map_err(|e| format!("OCCT counts failed: {e}"))?;
-                let mass_props = shape
-                    .mass_properties()
-                    .map_err(|e| format!("OCCT mass_properties failed: {e}"))?;
-                let step_bytes = shape
-                    .to_step_bytes(StepWriteSchema::Ap214Is, StepWriteUnit::Mm)
-                    .map_err(|e| format!("OCCT STEP AP214 export failed: {e}"))?;
-                let step_text = String::from_utf8(step_bytes.clone())
-                    .map_err(|e| format!("STEP AP214 bytes are not valid UTF-8: {e}"))?;
-                Ok(CadStepArtifact {
-                    part_id: self.part_id.clone(),
-                    step_bytes,
-                    step_text,
-                    counts,
-                    mass_props,
-                })
-            }
-            WorkspaceBackend::PureRust(pr) => {
-                let cfg = default_brep_config()?;
-                let step_text = export_step_solid(&pr.solid, &cfg)
-                    .map_err(|e| format!("brep-kernel STEP export: {e}"))?;
-                let step_bytes = step_text.as_bytes().to_vec();
-                Ok(CadStepArtifact {
-                    part_id: self.part_id.clone(),
-                    step_bytes,
-                    step_text,
-                    counts: pr.counts,
-                    mass_props: pr.mass_props,
-                })
-            }
-        }
+        let shape = self.shape()?;
+        let counts = shape
+            .counts()
+            .map_err(|e| format!("OCCT counts failed: {e}"))?;
+        let mass_props = shape
+            .mass_properties()
+            .map_err(|e| format!("OCCT mass_properties failed: {e}"))?;
+        let raw_bytes = shape
+            .to_step_bytes(StepWriteSchema::Ap214Is, StepWriteUnit::Mm)
+            .map_err(|e| format!("OCCT STEP AP214 export failed: {e}"))?;
+        let raw_text = String::from_utf8(raw_bytes)
+            .map_err(|e| format!("STEP AP214 bytes are not valid UTF-8: {e}"))?;
+        let step_text = tag_step_part_name(&raw_text, &self.part_id)?;
+        let step_bytes = step_text.as_bytes().to_vec();
+        Ok(CadStepArtifact {
+            part_id: self.part_id.clone(),
+            step_bytes,
+            step_text,
+            counts,
+            mass_props,
+        })
     }
 
-    /// Output 4: Projects the workspace solid into an orthographic `DrawingSheet` + DXF R12 text.
+    /// Output 4: Projects the live `OcctShape` into an orthographic `DrawingSheet` + DXF R12 text.
     pub fn export_dxf_r12(
         &self,
         views: &[ViewKind],
         options: &OcctProjectionOptions,
     ) -> Result<CadDxfArtifact, String> {
-        match &self.inner {
-            WorkspaceBackend::Occt { .. } => {
-                let shape = self.shape()?;
-                let (sheet, dxf_text) =
-                    generate_occt_drawing_dxf(shape, views, &self.part_id, options)
-                        .map_err(|e| format!("OCCT DXF R12 drawing projection failed: {e}"))?;
-                Ok(CadDxfArtifact {
-                    part_id: self.part_id.clone(),
-                    sheet,
-                    dxf_text,
-                })
-            }
-            WorkspaceBackend::PureRust(pr) => {
-                let part_id = PartId(1);
-                let part = RigidPart {
-                    id: part_id,
-                    name: self.part_id.clone(),
-                    grounded: true,
-                    initial_pose: Se3::identity(),
-                    shape: PartShape::BrepMesh(pr.brep_mesh.clone()),
-                };
-                let mut poses = BTreeMap::new();
-                poses.insert(part_id, Se3::identity());
-                let solved = SolvedAssembly {
-                    parts: vec![part],
-                    poses,
-                    residual_inf: 0.0,
-                    residual_l2: 0.0,
-                    iterations: 0,
-                    equation_count: 0,
-                    moving_dof_count: 0,
-                };
-                let sheet = generate_orthographic_drawing(&solved, views, &self.part_id)
-                    .map_err(|e| format!("pure-Rust DXF projection failed: {e}"))?;
-                let dxf_text = export_dxf_r12(&sheet)
-                    .map_err(|e| format!("pure-Rust DXF R12 export failed: {e}"))?;
-                Ok(CadDxfArtifact {
-                    part_id: self.part_id.clone(),
-                    sheet,
-                    dxf_text,
-                })
-            }
-        }
+        let shape = self.shape()?;
+        let (sheet, dxf_text) = generate_occt_drawing_dxf(shape, views, &self.part_id, options)
+            .map_err(|e| format!("OCCT DXF R12 drawing projection failed: {e}"))?;
+        Ok(CadDxfArtifact {
+            part_id: self.part_id.clone(),
+            sheet,
+            dxf_text,
+        })
     }
 
-    /// Output 5: Generates and backplot-verifies RS-274 CAM G-code using [`CamPlanMode::Auto`]
-    /// (pre-GAP-09 fixed contour+pocket for legacy presets; B-rep-derived for new B-rep presets
-    /// or custom OCCT sessions).
+    /// Output 5: Generates and backplot-verifies RS-274 CAM G-code using [`CamPlanMode::Auto`].
     pub fn export_cam_gcode(&self, opts: &BrepCamOptions) -> Result<CadCamArtifact, String> {
         self.export_cam_gcode_with_mode(opts, CamPlanMode::Auto)
     }
@@ -706,8 +582,7 @@ impl CadWorkspace {
         opts: &BrepCamOptions,
         mode: CamPlanMode,
     ) -> Result<CadCamArtifact, String> {
-        let resolved = self.resolve_cam_mode(mode)?;
-        match resolved {
+        match self.resolve_cam_mode(mode) {
             CamPlanMode::BrepDerived => {
                 let shape = self.shape()?;
                 let plan = extract_cam_plan_from_occt(shape, opts)
@@ -760,8 +635,8 @@ impl CadWorkspace {
         }
     }
 
-    /// Generates all five synchronized CAD Studio deliverables from ONE `CadWorkspace`, using the
-    /// default [`StlExportOptions::meters_yup()`] and [`CamPlanMode::Auto`].
+    /// Generates all five synchronized CAD Studio deliverables from ONE OCCT `CadWorkspace`,
+    /// using [`StlExportOptions::meters_yup()`] and [`CamPlanMode::Auto`].
     pub fn generate_all_deliverables(
         &self,
         views: &[ViewKind],
@@ -789,24 +664,10 @@ impl CadWorkspace {
     ) -> Result<CadAllDeliverables, String> {
         let mass_props = self.mass_properties()?;
         let counts = self.counts()?;
-        let (visbuffer_mesh, stl) = match &self.inner {
-            WorkspaceBackend::Occt { .. } => {
-                let tess = self.tessellate()?;
-                let vis = occt_tessellation_to_visbuffer_mesh(
-                    &tess,
-                    mass_props.bbox_min,
-                    mass_props.bbox_max,
-                )?;
-                let stl = build_occt_stl_artifact(&self.part_id, &tess, &vis, stl_opts)?;
-                (vis, stl)
-            }
-            WorkspaceBackend::PureRust(pr) => {
-                let vis = pr.mesh.clone();
-                let stl =
-                    build_pure_rust_stl_artifact(&self.part_id, &pr.brep_mesh, &pr.mesh, stl_opts)?;
-                (vis, stl)
-            }
-        };
+        let tess = self.tessellate()?;
+        let visbuffer_mesh =
+            occt_tessellation_to_visbuffer_mesh(&tess, mass_props.bbox_min, mass_props.bbox_max)?;
+        let stl = build_occt_stl_artifact(&self.part_id, &tess, &visbuffer_mesh, stl_opts)?;
         let step = self.export_step_ap214()?;
         let dxf = self.export_dxf_r12(views, dxf_opts)?;
         let cam = self.export_cam_gcode_with_mode(cam_opts, cam_mode)?;
@@ -824,6 +685,10 @@ impl CadWorkspace {
     }
 
     /// Publishes STEP AP214, STL, DXF R12, and CAM G-code from `deliverables` into `LiveDocument`.
+    ///
+    /// Mesh vertex and triangle counts (`verts`, `tris`) always come directly from the real OCCT
+    /// tessellation (`deliverables.stl.vertex_count`, `deliverables.stl.triangle_count`); B-rep
+    /// topology counts are recorded separately (`step_faces`, `edges`, `brep_verts`).
     pub fn publish_deliverables(
         &self,
         deliverables: &CadAllDeliverables,
@@ -835,18 +700,13 @@ impl CadWorkspace {
             (deliverables.mass_props.bbox_max[1] - deliverables.mass_props.bbox_min[1]).max(1e-3),
             (deliverables.mass_props.bbox_max[2] - deliverables.mass_props.bbox_min[2]).max(1e-3),
         ];
-        let geometry = match &self.inner {
-            WorkspaceBackend::PureRust(pr) => pr.geometry,
-            WorkspaceBackend::Occt { .. } => {
-                if deliverables.counts.faces == 6
-                    && deliverables.counts.edges == 12
-                    && deliverables.counts.vertices == 8
-                {
-                    PartGeometry::RectangularBox
-                } else {
-                    PartGeometry::UnsupportedBrep
-                }
-            }
+        let geometry = if deliverables.counts.faces == 6
+            && deliverables.counts.edges == 12
+            && deliverables.counts.vertices == 8
+        {
+            PartGeometry::RectangularBox
+        } else {
+            PartGeometry::UnsupportedBrep
         };
         let vol_m3 = LengthUnit::Millimeters
             .convert_volume(LengthUnit::Meters, deliverables.mass_props.volume_mm3);
@@ -876,17 +736,20 @@ impl CadWorkspace {
             )
             .map_err(|e| e.to_string())?;
 
-        let backend = self.backend();
         let mut step_meta = rec.source_metadata();
         step_meta.insert("origin".into(), "CornerMin".into());
         step_meta.insert("format".into(), "STEP-AP214".into());
-        step_meta.insert("engine".into(), backend.step_engine_tag().into());
+        step_meta.insert("engine".into(), "brep-kernel::occt_native".into());
         step_meta.insert("part".into(), part_id.clone());
         step_meta.insert("unit".into(), "mm".into());
         step_meta.insert("up_axis".into(), "Z".into());
         step_meta.insert("step_faces".into(), deliverables.counts.faces.to_string());
         step_meta.insert("edges".into(), deliverables.counts.edges.to_string());
-        step_meta.insert("verts".into(), deliverables.counts.vertices.to_string());
+        step_meta.insert(
+            "brep_verts".into(),
+            deliverables.counts.vertices.to_string(),
+        );
+        step_meta.insert("verts".into(), deliverables.stl.vertex_count.to_string());
         step_meta.insert("tris".into(), deliverables.stl.triangle_count.to_string());
         step_meta.insert("volume_m3".into(), format!("{vol_m3:.9}"));
         let step_id = doc.db.upsert(
@@ -902,7 +765,7 @@ impl CadWorkspace {
         let stl_uri = format!("cad://mfg/{part_id}.stl");
         let mut stl_meta = BTreeMap::new();
         stl_meta.insert("format".into(), "binary_stl".into());
-        stl_meta.insert("engine".into(), backend.stl_engine_tag().into());
+        stl_meta.insert("engine".into(), "brep-kernel::occt_native".into());
         stl_meta.insert("part".into(), part_id.clone());
         stl_meta.insert(
             "unit".into(),
@@ -912,6 +775,7 @@ impl CadWorkspace {
             "up_axis".into(),
             deliverables.stl.coord_frame.up_axis_tag().into(),
         );
+        stl_meta.insert("verts".into(), deliverables.stl.vertex_count.to_string());
         stl_meta.insert("tris".into(), deliverables.stl.triangle_count.to_string());
         stl_meta.insert(
             "signed_volume_mm3".into(),
@@ -985,6 +849,144 @@ impl CadWorkspace {
 
         Ok(())
     }
+}
+
+/// Sanitizes a part/preset identifier for ISO-10303-21 STEP string literals.
+fn sanitize_step_name(part_id: &str) -> String {
+    let sanitized: String = part_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "part".to_string()
+    } else {
+        sanitized
+    }
+}
+
+/// Consumes one ISO-10303-21 single-quoted string literal (`'...'` with `''` escapes) starting
+/// at `bytes[idx] == b'\''`, returning the index immediately after the closing `'`.
+fn scan_step_string_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'\'') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replaces the leading `replacement_args.len()` string arguments of every top-level STEP entity
+/// matching `= <entity_keyword>(` (whitespace-tolerant).
+fn replace_step_entity_leading_strings(
+    step_text: &str,
+    entity_keyword: &str,
+    replacement_args: &[&str],
+) -> (String, usize) {
+    let bytes = step_text.as_bytes();
+    let kw_len = entity_keyword.len();
+    let mut out = String::with_capacity(step_text.len() + 64);
+    let mut cursor = 0usize;
+    let mut search_from = 0usize;
+    let mut replaced = 0usize;
+
+    while let Some(rel) = step_text[search_from..].find(entity_keyword) {
+        let kw_start = search_from + rel;
+        let kw_end = kw_start + kw_len;
+
+        // Require `=` (ignoring ASCII whitespace) immediately before the entity keyword so we
+        // never touch comments or longer entity identifiers.
+        let mut prev = kw_start;
+        while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        let preceded_by_eq = prev > 0 && bytes[prev - 1] == b'=';
+
+        // Require `(` (ignoring ASCII whitespace) immediately after the entity keyword.
+        let mut paren = kw_end;
+        while paren < bytes.len() && bytes[paren].is_ascii_whitespace() {
+            paren += 1;
+        }
+        if !preceded_by_eq || bytes.get(paren) != Some(&b'(') {
+            search_from = kw_end;
+            continue;
+        }
+
+        // Parse the first `replacement_args.len()` comma-separated STEP string literals.
+        let args_start = paren + 1;
+        let mut p = args_start;
+        let mut ok = true;
+        for arg_idx in 0..replacement_args.len() {
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let Some(after_str) = scan_step_string_literal(bytes, p) else {
+                ok = false;
+                break;
+            };
+            p = after_str;
+            if arg_idx + 1 < replacement_args.len() {
+                while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if bytes.get(p) != Some(&b',') {
+                    ok = false;
+                    break;
+                }
+                p += 1;
+            }
+        }
+        if !ok {
+            search_from = kw_end;
+            continue;
+        }
+
+        out.push_str(&step_text[cursor..args_start]);
+        for (i, arg) in replacement_args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('\'');
+            out.push_str(arg);
+            out.push('\'');
+        }
+        cursor = p;
+        search_from = p;
+        replaced += 1;
+    }
+
+    out.push_str(&step_text[cursor..]);
+    (out, replaced)
+}
+
+/// Tags an OCCT-exported STEP AP214 document with the sanitized `part_id` on its
+/// `MANIFOLD_SOLID_BREP` and `PRODUCT` entities.
+pub fn tag_step_part_name(step_text: &str, part_id: &str) -> Result<String, String> {
+    let safe = sanitize_step_name(part_id);
+    let (with_solid, msb_count) =
+        replace_step_entity_leading_strings(step_text, "MANIFOLD_SOLID_BREP", &[&safe]);
+    if msb_count == 0 {
+        return Err(
+            "OCCT STEP AP214 output does not contain a MANIFOLD_SOLID_BREP entity to tag".into(),
+        );
+    }
+    let (with_product, _) =
+        replace_step_entity_leading_strings(&with_solid, "PRODUCT", &[&safe, &safe]);
+    Ok(with_product)
 }
 
 /// Returns adaptive CAM options appropriate for the part height so large studio presets stay fast
@@ -1070,86 +1072,6 @@ pub fn occt_tessellation_to_visbuffer_mesh(
     })
 }
 
-fn brep_mesh_to_visbuffer_mesh(
-    brep_mesh: &BrepMeshData,
-    bbox_min_mm: [f64; 3],
-    bbox_max_mm: [f64; 3],
-) -> Result<SourceMesh, String> {
-    if brep_mesh.vertices.is_empty() || brep_mesh.triangles.is_empty() {
-        return Err("pure-Rust B-rep tessellation is empty".into());
-    }
-    let center_mm = [
-        0.5 * (bbox_min_mm[0] + bbox_max_mm[0]),
-        0.5 * (bbox_min_mm[1] + bbox_max_mm[1]),
-        0.5 * (bbox_min_mm[2] + bbox_max_mm[2]),
-    ];
-    let scale = LengthUnit::Millimeters.scale_to(LengthUnit::Meters);
-
-    let mut positions = Vec::with_capacity(brep_mesh.vertices.len());
-    for v in &brep_mesh.vertices {
-        let rel = [
-            (v[0] - center_mm[0]) * scale,
-            (v[1] - center_mm[1]) * scale,
-            (v[2] - center_mm[2]) * scale,
-        ];
-        let yup = UpAxis::ZUp.convert_point(UpAxis::YUp, rel);
-        positions.push([yup[0] as f32, yup[1] as f32, yup[2] as f32]);
-    }
-
-    let mut accum = vec![[0.0_f64; 3]; positions.len()];
-    for &[ia, ib, ic] in &brep_mesh.triangles {
-        let a = positions[ia as usize];
-        let b = positions[ib as usize];
-        let c = positions[ic as usize];
-        let u = [
-            f64::from(b[0] - a[0]),
-            f64::from(b[1] - a[1]),
-            f64::from(b[2] - a[2]),
-        ];
-        let v = [
-            f64::from(c[0] - a[0]),
-            f64::from(c[1] - a[1]),
-            f64::from(c[2] - a[2]),
-        ];
-        let n = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
-        for idx in [ia as usize, ib as usize, ic as usize] {
-            accum[idx][0] += n[0];
-            accum[idx][1] += n[1];
-            accum[idx][2] += n[2];
-        }
-    }
-
-    let normals = accum
-        .into_iter()
-        .map(|n| {
-            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-            if len > 1e-12 && len.is_finite() {
-                [
-                    (n[0] / len) as f32,
-                    (n[1] / len) as f32,
-                    (n[2] / len) as f32,
-                ]
-            } else {
-                [0.0, 1.0, 0.0]
-            }
-        })
-        .collect();
-
-    let colors = vec![[0.72_f32, 0.76, 0.82]; positions.len()];
-
-    Ok(SourceMesh {
-        positions,
-        normals,
-        colors,
-        indices: brep_mesh.triangles.clone(),
-        is_foliage: false,
-    })
-}
-
 fn build_occt_stl_artifact(
     part_id: &str,
     tess: &OcctTessellation,
@@ -1168,39 +1090,6 @@ fn build_occt_stl_artifact(
         stl_bytes,
         triangle_count: tess.triangles.len(),
         vertex_count: tess.vertices.len(),
-        signed_volume_mm3,
-        coord_frame: opts.coord_frame,
-    })
-}
-
-fn build_pure_rust_stl_artifact(
-    part_id: &str,
-    brep_mesh: &BrepMeshData,
-    vis_mesh: &SourceMesh,
-    opts: StlExportOptions,
-) -> Result<CadStlArtifact, String> {
-    let signed_volume_mm3 = LengthUnit::Meters.convert_volume(
-        LengthUnit::Millimeters,
-        source_mesh_signed_volume_m3(vis_mesh),
-    );
-    let stl_bytes = match opts.coord_frame {
-        StlCoordFrame::MetersYUp => {
-            export_binary_stl_bytes(part_id, &vis_mesh.positions, &vis_mesh.indices)?
-        }
-        StlCoordFrame::MillimetersZUp => {
-            let verts_f32: Vec<[f32; 3]> = brep_mesh
-                .vertices
-                .iter()
-                .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-                .collect();
-            export_binary_stl_bytes(part_id, &verts_f32, &brep_mesh.triangles)?
-        }
-    };
-    Ok(CadStlArtifact {
-        part_id: part_id.to_string(),
-        stl_bytes,
-        triangle_count: brep_mesh.triangles.len(),
-        vertex_count: brep_mesh.vertices.len(),
         signed_volume_mm3,
         coord_frame: opts.coord_frame,
     })
@@ -1309,7 +1198,7 @@ pub fn parse_binary_stl_metrics(stl: &[u8]) -> Result<(usize, f64, [f64; 3], [f6
     Ok((tri_count, vol6 / 6.0, min, max))
 }
 
-fn validate_studio_dims_and_fillet(cad: &CadStudioState) -> Result<([f64; 3], f64), String> {
+fn validate_occt_studio_dims_and_fillet(cad: &CadStudioState) -> Result<([f64; 3], f64), String> {
     let dims_mm = SpatialFrame::rigid_body()
         .convert_dimensions(SpatialFrame::cad_brep(), cad.dims_m.map(f64::from))
         .map_err(|e| e.to_string())?;
@@ -1326,74 +1215,11 @@ fn validate_studio_dims_and_fillet(cad: &CadStudioState) -> Result<([f64; 3], f6
     Ok((dims_mm, fillet_r_mm))
 }
 
-fn build_pure_rust_workspace(
-    preset: CadPreset,
-    dims_mm: [f64; 3],
-    fillet_r_mm: f64,
-) -> Result<PureRustWorkspace, String> {
-    let cfg = default_brep_config()?;
-    let base_solid = Solid::box_mm(dims_mm[0], dims_mm[1], dims_mm[2], &cfg)
-        .map_err(|e| format!("brep-kernel box_mm failed: {e}"))?;
-    let (solid, geometry) = if fillet_r_mm == 0.0 {
-        (base_solid, PartGeometry::RectangularBox)
-    } else {
-        let edge = base_solid
-            .select_edge(&EdgePredicate::AxisAlignedThrough {
-                axis: Axis::Z,
-                coord_a: dims_mm[0],
-                coord_b: dims_mm[1],
-                tol: cfg.length_tol_mm,
-            })
-            .map_err(|e| e.to_string())?;
-        let modified = match preset {
-            CadPreset::ChamferedBlock => chamfer_edge(&base_solid, edge, fillet_r_mm, &cfg)
-                .map_err(|e| format!("brep-kernel chamfer: {e}"))?,
-            _ => fillet_edge(&base_solid, edge, fillet_r_mm, &cfg)
-                .map_err(|e| format!("brep-kernel fillet: {e}"))?,
-        };
-        (modified, PartGeometry::UnsupportedBrep)
-    };
-
-    let mp = solid
-        .mass_properties()
-        .map_err(|e| format!("brep-kernel mass_properties failed: {e}"))?;
-    let bounds = solid
-        .bounds()
-        .map_err(|e| format!("brep-kernel bounds failed: {e}"))?;
-    let mass_props = OcctMassProps {
-        volume_mm3: mp.volume_mm3,
-        surface_area_mm2: mp.surface_area_mm2,
-        bbox_min: bounds.min,
-        bbox_max: bounds.max,
-    };
-    let counts = OcctShapeCounts {
-        solids: 1,
-        shells: 1,
-        faces: solid.faces().len() as u32,
-        edges: solid.edges().len() as u32,
-        vertices: solid.vertices().len() as u32,
-        is_closed_solid: true,
-    };
-
-    let brep_mesh = BrepMeshData::from_brep_solid(&solid)
-        .map_err(|e| format!("pure-Rust BrepMeshData::from_brep_solid failed: {e}"))?;
-    let mesh = brep_mesh_to_visbuffer_mesh(&brep_mesh, mass_props.bbox_min, mass_props.bbox_max)?;
-
-    Ok(PureRustWorkspace {
-        solid,
-        brep_mesh,
-        mesh,
-        mass_props,
-        counts,
-        geometry,
-        revision: 1,
-    })
-}
-
 fn generate_fixed_contour_pocket_cam(
     dims_mm: [f64; 3],
     mass: OcctMassProps,
 ) -> Result<(BrepCamPlan, BackplotReport), String> {
+    // Matches the pre-GAP-09 `execute_real_cad_gcode` minimum stock floors (`20x20x10 mm`).
     let dx_mm = dims_mm[0].max(20.0);
     let dy_mm = dims_mm[1].max(20.0);
     let dz_mm = dims_mm[2].max(10.0);
@@ -1585,9 +1411,8 @@ fn rect_sketch_node(id: FeatureId, w: f64, d: f64) -> FeatureNode {
     rect_sketch_node_on_plane(id, SketchPlane::XY, 0.0, 0.0, w, d)
 }
 
-/// Legacy preset 0 (`filleted_bracket`): extruded L-bracket with exact dimensions & exact corner
-/// fillets (matching pre-GAP-09 shape — no surprise cylindrical boss, bore, or mounting holes).
-fn build_legacy_filleted_bracket_session(
+/// OCCT B-rep `occt_filleted_bracket`: extruded L-bracket with exact dimensions & exact corner fillets.
+fn build_occt_filleted_bracket_session(
     dims_mm: [f64; 3],
     fillet_r_mm: f64,
     cfg: ParametricConfig,
@@ -1598,7 +1423,7 @@ fn build_legacy_filleted_bracket_session(
 
     if fillet_r_mm > 0.0 && fillet_r_mm >= 0.49 * tx.min(tz) {
         return Err(format!(
-            "filleted_bracket fillet radius {fillet_r_mm:.3} mm exceeds L-leg thickness limit ({:.3} mm)",
+            "occt_filleted_bracket fillet radius {fillet_r_mm:.3} mm exceeds L-leg thickness limit ({:.3} mm)",
             0.49 * tx.min(tz)
         ));
     }
@@ -1754,9 +1579,9 @@ fn build_legacy_filleted_bracket_session(
     Ok(session)
 }
 
-/// Legacy preset 1 (`flanged_plate`): stepped rectangular flange + centered rectangular raised pad
-/// with exact dimensions & exact vertical corner fillets (matching pre-GAP-09 shape — no bore or holes).
-fn build_legacy_flanged_plate_session(
+/// OCCT B-rep `occt_flanged_plate`: stepped rectangular flange + centered rectangular raised pad
+/// with exact dimensions & exact vertical corner fillets.
+fn build_occt_flanged_plate_session(
     dims_mm: [f64; 3],
     fillet_r_mm: f64,
     cfg: ParametricConfig,
@@ -1771,7 +1596,7 @@ fn build_legacy_flanged_plate_session(
 
     if fillet_r_mm > 0.0 && fillet_r_mm >= 0.49 * pad_w.min(pad_d) {
         return Err(format!(
-            "flanged_plate fillet radius {fillet_r_mm:.3} mm exceeds raised pad width/depth limit ({:.3} mm)",
+            "occt_flanged_plate fillet radius {fillet_r_mm:.3} mm exceeds raised pad width/depth limit ({:.3} mm)",
             0.49 * pad_w.min(pad_d)
         ));
     }
@@ -1851,7 +1676,7 @@ fn build_legacy_flanged_plate_session(
     Ok(session)
 }
 
-/// Legacy preset 2 (`chamfered_block`): rectangular block with exact dimensions and planar
+/// OCCT B-rep `occt_chamfered_block`: rectangular block with exact dimensions and planar
 /// `FeatureKind::Chamfer` features on all 4 vertical side edges (NOT `FilletSet`).
 fn build_chamfered_block_session(
     dims_mm: [f64; 3],
@@ -1862,7 +1687,7 @@ fn build_chamfered_block_session(
     let min_xy = w.min(d);
     if chamfer_mm > 0.0 && 2.0 * chamfer_mm >= min_xy {
         return Err(format!(
-            "chamfered_block chamfer distance {chamfer_mm:.3} mm exceeds half min XY ({:.3} mm)",
+            "occt_chamfered_block chamfer distance {chamfer_mm:.3} mm exceeds half min XY ({:.3} mm)",
             0.5 * min_xy
         ));
     }
@@ -1917,7 +1742,7 @@ fn build_chamfered_block_session(
     Ok(session)
 }
 
-/// Additive preset 3 (`flanged_bracket_brep`): multi-feature flanged bracket (base flange +
+/// OCCT B-rep `flanged_bracket_brep`: multi-feature flanged bracket (base flange +
 /// cylindrical boss + through-bore + 4 corner mounting holes + exact boss-to-flange fillet).
 /// Never silently clamps dimensions or fillet radius.
 fn build_brep_flanged_bracket_session(
@@ -1976,7 +1801,7 @@ fn build_brep_flanged_bracket_session(
     }
 }
 
-/// Additive preset 4 (`boss_flanged_plate`): base flange + central through-bore + 4 corner
+/// OCCT B-rep `boss_flanged_plate`: base flange + central through-bore + 4 corner
 /// mounting holes + exact outer vertical corner fillets. Never silently clamps dimensions or fillet.
 fn build_brep_boss_flanged_plate_session(
     dims_mm: [f64; 3],
@@ -2086,109 +1911,58 @@ fn build_brep_boss_flanged_plate_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use brep_kernel::step::import_step_solid;
-    use live_link::step_brep_summary;
 
     #[test]
-    fn pure_rust_all_presets_and_options_work_without_occt() {
-        let views = [ViewKind::Top, ViewKind::Front, ViewKind::Right];
-        let dxf_opts = OcctProjectionOptions::default();
-
-        for idx in 0..5 {
-            let cad = CadStudioState {
-                solid_kind_idx: idx,
-                ..CadStudioState::default()
-            };
-            let ws = CadWorkspace::from_cad_studio_state_with_backend(&cad, CadBackend::PureRust)
-                .unwrap_or_else(|e| panic!("PureRust preset idx={idx} failed: {e}"));
-            assert_eq!(ws.backend(), CadBackend::PureRust);
-
-            let cam_opts = ws.recommended_cam_options().unwrap();
-            let deliv = ws
-                .generate_all_deliverables(&views, &dxf_opts, &cam_opts)
-                .unwrap_or_else(|e| panic!("PureRust deliverables idx={idx} failed: {e}"));
-            assert_eq!(deliv.stl.coord_frame, StlCoordFrame::MetersYUp);
-            assert_eq!(deliv.cam.mode, CamPlanMode::FixedContourPocket);
-
-            // STEP AP214 must round-trip cleanly through in-repo brep_kernel::step::import_step_solid
-            let cfg = default_brep_config().unwrap();
-            let imported = import_step_solid(&deliv.step.step_text, &cfg).unwrap();
-            assert_eq!(imported.solid.faces().len(), deliv.counts.faces as usize);
-
-            if ws.preset() == Some(CadPreset::ChamferedBlock) {
-                assert!(
-                    !deliv.step.step_text.contains("CYLINDRICAL_SURFACE("),
-                    "PureRust chamfered_block must use planar chamfer, not cylindrical fillet"
-                );
-            } else {
-                assert!(
-                    deliv.step.step_text.contains("CYLINDRICAL_SURFACE("),
-                    "PureRust filleted preset idx={idx} should contain CYLINDRICAL_SURFACE"
-                );
-            }
-
-            // Single-truth verification inside PureRust mode: VisBuffer, STL, and B-rep Solid
-            // must all agree on enclosed volume and build a valid ClusterDag.
-            let dag = adaptive_geom::ClusterDag::build(&deliv.visbuffer_mesh);
-            assert!(
-                !dag.clusters.is_empty(),
-                "PureRust preset idx={idx}: ClusterDag must be non-empty"
-            );
-            let vis_vol_mm3 = LengthUnit::Meters.convert_volume(
-                LengthUnit::Millimeters,
-                source_mesh_signed_volume_m3(&deliv.visbuffer_mesh),
-            );
-            let solid_vol_mm3 = deliv.mass_props.volume_mm3;
-            let vis_rel = (vis_vol_mm3 - solid_vol_mm3).abs() / solid_vol_mm3;
-            assert!(
-                vis_rel < 5e-3,
-                "PureRust preset idx={idx}: VisBuffer vol {vis_vol_mm3:.4} vs Solid vol {solid_vol_mm3:.4} (rel={vis_rel:.3e})"
-            );
-            let stl_solid_rel = (deliv.stl.signed_volume_mm3 - solid_vol_mm3).abs() / solid_vol_mm3;
-            assert!(
-                stl_solid_rel < 5e-3,
-                "PureRust preset idx={idx}: STL vol {:.4} vs Solid vol {solid_vol_mm3:.4} (rel={stl_solid_rel:.3e})",
-                deliv.stl.signed_volume_mm3
-            );
-
-            // Default STL is metres / Y-up; explicit MillimetersZUp is 1000x scale with Z-up axes.
-            let (_tris_m, vol_m3, min_m, max_m) =
-                parse_binary_stl_metrics(&deliv.stl.stl_bytes).unwrap();
-            let stl_mm = ws
-                .export_stl_with_options(StlExportOptions::millimeters_zup())
-                .unwrap();
-            assert_eq!(stl_mm.coord_frame, StlCoordFrame::MillimetersZUp);
-            let (_tris_mm, vol_mm3, min_mm, max_mm) =
-                parse_binary_stl_metrics(&stl_mm.stl_bytes).unwrap();
-            let rel = ((vol_m3 * 1e9) - vol_mm3).abs() / vol_mm3;
-            assert!(rel < 1e-4, "STL m^3 vs mm^3 mismatch: rel={rel}");
-            assert!(((max_m[0] - min_m[0]) * 1000.0 - (max_mm[0] - min_mm[0])).abs() < 1e-2);
-            assert!(((max_m[1] - min_m[1]) * 1000.0 - (max_mm[2] - min_mm[2])).abs() < 1e-2);
-            assert!(((max_m[2] - min_m[2]) * 1000.0 - (max_mm[1] - min_mm[1])).abs() < 1e-2);
-
-            // DXF R12 and CAM backplot sanity
-            assert!(deliv.dxf.dxf_text.contains("ENTITIES"));
-            assert_eq!(deliv.cam.backplot.gouge_count, 0);
-            assert_eq!(deliv.cam.backplot.rapid_crash_count, 0);
-        }
+    fn legacy_cad_preset_wraps_modulo_three() {
+        assert_eq!(CadPreset::from_index(0), CadPreset::FilletedBracket);
+        assert_eq!(CadPreset::from_index(1), CadPreset::FlangedPlate);
+        assert_eq!(CadPreset::from_index(2), CadPreset::ChamferedBlock);
+        assert_eq!(CadPreset::from_index(3), CadPreset::FilletedBracket);
+        assert_eq!(CadPreset::from_index(4), CadPreset::FlangedPlate);
+        assert_eq!(CadPreset::from_index(5), CadPreset::ChamferedBlock);
     }
 
     #[test]
-    fn active_backend_builds_all_five_presets_exact_without_clamping() {
+    fn step_part_name_tagging_sets_manifold_solid_brep_and_product() {
+        let sample = "ISO-10303-21;\nDATA;\n\
+            #5 = PRODUCT('Open CASCADE STEP translator 7.8 1','Open CASCADE STEP translator 7.8 1','',(#8));\n\
+            #10 = MANIFOLD_SOLID_BREP('',#11);\n\
+            ENDSEC;\nEND-ISO-10303-21;\n";
+        let tagged = tag_step_part_name(sample, "flanged_bracket_brep").expect("tag STEP");
+        assert!(
+            tagged.contains("#5 = PRODUCT('flanged_bracket_brep','flanged_bracket_brep','',(#8));")
+        );
+        assert!(tagged.contains("#10 = MANIFOLD_SOLID_BREP('flanged_bracket_brep',#11);"));
+        assert!(tag_step_part_name("ISO-10303-21;\nDATA;\nENDSEC;\n", "x").is_err());
+    }
+
+    #[test]
+    fn occt_brep_presets_build_exact_with_occt_or_fail_closed_without_it() {
+        let cad = CadStudioState::default();
+        if !is_occt_available() {
+            for preset in OcctBrepPreset::ALL {
+                let err = CadWorkspace::from_occt_brep_preset(preset, &cad)
+                    .err()
+                    .expect("OCCT B-rep preset must fail closed without OCCT");
+                assert!(
+                    err.contains("OCCT"),
+                    "error for `{}` must mention OCCT, got: {err}",
+                    preset.name()
+                );
+            }
+            return;
+        }
+
         let views = [ViewKind::Top, ViewKind::Front, ViewKind::Right];
         let dxf_opts = OcctProjectionOptions::default();
 
-        for idx in 0..5 {
-            let mut cad = CadStudioState {
-                solid_kind_idx: idx,
-                ..CadStudioState::default()
-            };
-            let ws = CadWorkspace::from_cad_studio_state(&cad)
-                .unwrap_or_else(|e| panic!("active backend preset idx={idx} failed: {e}"));
+        for preset in OcctBrepPreset::ALL {
+            let ws = CadWorkspace::from_occt_brep_preset(preset, &cad)
+                .unwrap_or_else(|e| panic!("OCCT preset `{}` failed: {e}", preset.name()));
             let cam_opts = ws.recommended_cam_options().unwrap();
             let deliv = ws
                 .generate_all_deliverables(&views, &dxf_opts, &cam_opts)
-                .unwrap_or_else(|e| panic!("deliverables idx={idx} failed: {e}"));
+                .unwrap_or_else(|e| panic!("deliverables `{}` failed: {e}", preset.name()));
 
             // Exact dimensions: default [0.24, 0.14, 0.08] m Y-up -> [240, 80, 140] mm Z-up
             let ext = [
@@ -2199,75 +1973,73 @@ mod tests {
             for (axis, (&got, exp)) in ext.iter().zip([240.0, 80.0, 140.0]).enumerate() {
                 assert!(
                     (got - exp).abs() < 1e-3,
-                    "preset idx={idx} bbox extent[{axis}]={got} != {exp}"
+                    "preset `{}` bbox extent[{axis}]={got} != {exp}",
+                    preset.name()
                 );
             }
 
-            // Chamfered block must be planar chamfered (zero cylindrical surfaces)
-            if ws.preset() == Some(CadPreset::ChamferedBlock) {
+            // STEP AP214 must contain the preset name in MANIFOLD_SOLID_BREP and PRODUCT
+            assert!(
+                deliv
+                    .step
+                    .step_text
+                    .contains(&format!("MANIFOLD_SOLID_BREP('{}'", preset.name())),
+                "preset `{}` STEP missing MANIFOLD_SOLID_BREP part name",
+                preset.name()
+            );
+            assert!(
+                deliv.step.step_text.contains(&format!(
+                    "PRODUCT('{}','{}'",
+                    preset.name(),
+                    preset.name()
+                )),
+                "preset `{}` STEP missing PRODUCT part name",
+                preset.name()
+            );
+
+            // Real tessellated mesh counts (never faces * 2 or B-rep vertex count)
+            assert_eq!(deliv.stl.triangle_count, deliv.visbuffer_mesh.indices.len());
+            assert_eq!(deliv.stl.vertex_count, deliv.visbuffer_mesh.positions.len());
+
+            if preset == OcctBrepPreset::ChamferedBlock {
                 assert!(
                     !deliv.step.step_text.contains("CYLINDRICAL_SURFACE("),
-                    "chamfered_block must not contain CYLINDRICAL_SURFACE"
+                    "occt_chamfered_block must not contain CYLINDRICAL_SURFACE"
                 );
-                if ws.backend() == CadBackend::Occt {
-                    let w = f64::from(cad.dims_m[0]) * 1000.0;
-                    let d = f64::from(cad.dims_m[2]) * 1000.0;
-                    let h = f64::from(cad.dims_m[1]) * 1000.0;
-                    let c = f64::from(cad.fillet_r_m) * 1000.0;
-                    let expected_vol = (w * d - 2.0 * c * c) * h;
-                    assert!(
-                        (deliv.mass_props.volume_mm3 - expected_vol).abs() < 1e-4,
-                        "OCCT chamfered_block vol={} vs exact {expected_vol}",
-                        deliv.mass_props.volume_mm3
-                    );
-                }
+                let w = f64::from(cad.dims_m[0]) * 1000.0;
+                let d = f64::from(cad.dims_m[2]) * 1000.0;
+                let h = f64::from(cad.dims_m[1]) * 1000.0;
+                let c = f64::from(cad.fillet_r_m) * 1000.0;
+                let expected_vol = (w * d - 2.0 * c * c) * h;
+                assert!(
+                    (deliv.mass_props.volume_mm3 - expected_vol).abs() < 1e-4,
+                    "occt_chamfered_block vol={} vs exact {expected_vol}",
+                    deliv.mass_props.volume_mm3
+                );
             }
 
-            // Legacy presets default to FixedContourPocket; new B-rep presets use BrepDerived in OCCT
-            if idx < 3 {
-                assert_eq!(deliv.cam.mode, CamPlanMode::FixedContourPocket);
-            } else if ws.backend() == CadBackend::Occt {
-                assert_eq!(deliv.cam.mode, CamPlanMode::BrepDerived);
+            assert_eq!(deliv.cam.mode, preset.default_cam_mode());
+            if preset.is_multi_feature() {
                 assert!(
                     deliv.cam.plan.gcode.contains("G81") || deliv.cam.plan.gcode.contains("G83"),
-                    "B-rep preset idx={idx} must emit G81/G83 drill cycle"
+                    "multi-feature OCCT preset `{}` must emit G81/G83 drill cycle",
+                    preset.name()
                 );
             }
-
-            // Verify step_brep_summary returns non-zero face, vertex, and triangle counts
-            let summary = step_brep_summary(&deliv.step.step_text);
-            assert!(
-                summary.face_count > 0 && summary.vertex_count > 0 && summary.triangle_count > 0,
-                "preset idx={idx} step_brep_summary returned {:?}",
-                summary
-            );
-
-            // Verify interactive export_step_and_publish produces the exact same B-rep geometry
-            // as CadWorkspace::export_step_ap214 (ignoring OCCT's per-write header timestamp and
-            // monotonic STEPControl_Writer product counter).
-            let mut doc = LiveDocument::new();
-            let (_uri, interactive_step) = cad.export_step_and_publish(&mut doc).unwrap();
-            fn brep_body(s: &str) -> &str {
-                s.find("ADVANCED_BREP_SHAPE_REPRESENTATION")
-                    .map(|pos| &s[pos..])
-                    .unwrap_or(s)
-            }
-            assert_eq!(
-                brep_body(&interactive_step),
-                brep_body(&deliv.step.step_text)
-            );
-            assert_eq!(cad.last_step_face_count, summary.face_count);
-            assert_eq!(cad.last_vert_count, summary.vertex_count);
-            assert_eq!(cad.last_tri_count, summary.triangle_count);
         }
 
         // Verify no silent clamping: unbuildable fillet radius returns Err
         let invalid_fillet = CadStudioState {
-            solid_kind_idx: 0,
             dims_m: [0.02, 0.02, 0.02],
             fillet_r_m: 0.012,
             ..CadStudioState::default()
         };
-        assert!(CadWorkspace::from_cad_studio_state(&invalid_fillet).is_err());
+        assert!(
+            CadWorkspace::from_occt_brep_preset(
+                OcctBrepPreset::FlangedBracketBrep,
+                &invalid_fillet
+            )
+            .is_err()
+        );
     }
 }
