@@ -18,7 +18,7 @@ use crate::gcode::{export_gcode_rs274, parse_gcode_rs274};
 use crate::geometry::{Polygon2D, Vec2, conservative_outer_polygon_from_points};
 use crate::toolpath::{
     ContourSide, CuttingParams, DrillCycle, DrillHole, Operation, PocketStrategy, StockSpec,
-    ToolMove, ToolSpec, Toolpath, generate_toolpath,
+    ToolMove, ToolProfile, ToolSpec, Toolpath, generate_toolpath,
 };
 
 const MAX_OCCT_BACKPLOT_GRID_CELLS: usize = 1_048_576;
@@ -387,6 +387,13 @@ pub fn simulate_and_verify_gcode_against_occt(
         return Err(CamError::invalid_input(
             "ToolSpec",
             "invalid tool specification",
+        ));
+    }
+    if tool.profile != ToolProfile::FlatEndMill {
+        return Err(CamError::invalid_input(
+            "ToolSpec::profile",
+            "the OCCT heightmap backplot models a flat end mill only; verify ball-nose \
+             toolpaths with simulate_and_verify_surface_gcode",
         ));
     }
 

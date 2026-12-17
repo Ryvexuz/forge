@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod gcode;
 pub mod geometry;
+pub mod surfacing;
 pub mod toolpath;
 
 pub use backplot::{BackplotConfig, BackplotReport, simulate_and_verify_gcode};
@@ -18,7 +19,11 @@ pub use config::{
 pub use error::CamError;
 pub use gcode::{ParsedGcodeProgram, export_gcode_rs274, parse_gcode_rs274};
 pub use geometry::{Polygon2D, Vec2};
+pub use surfacing::{
+    SurfaceBackplotConfig, SurfaceBackplotReport, SurfaceIndex, SurfaceMesh, SurfaceStrategy,
+    analyze_surface_gcode, ball_nose_stepover_for_scallop, simulate_and_verify_surface_gcode,
+};
 pub use toolpath::{
     ContourSide, CuttingParams, DrillCycle, DrillHole, DrillRetractMode, Operation, PocketStrategy,
-    StockSpec, ToolMove, ToolSpec, Toolpath, generate_toolpath,
+    StockSpec, ToolMove, ToolProfile, ToolSpec, Toolpath, generate_toolpath,
 };

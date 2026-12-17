@@ -2,7 +2,9 @@ use std::f64::consts::TAU;
 
 use crate::error::CamError;
 use crate::gcode::parse_gcode_rs274;
-use crate::toolpath::{ContourSide, DrillRetractMode, Operation, StockSpec, ToolMove, ToolSpec};
+use crate::toolpath::{
+    ContourSide, DrillRetractMode, Operation, StockSpec, ToolMove, ToolProfile, ToolSpec,
+};
 
 const MAX_GRID_CELLS: usize = 1_048_576;
 
@@ -67,6 +69,13 @@ pub fn simulate_and_verify_gcode(
             "invalid tool specification",
         ));
     }
+    if tool.profile != ToolProfile::FlatEndMill {
+        return Err(CamError::invalid_input(
+            "ToolSpec::profile",
+            "the 2.5D heightmap backplot models a flat end mill only; verify ball-nose \
+             toolpaths with simulate_and_verify_surface_gcode",
+        ));
+    }
     if operations.is_empty() {
         return Err(CamError::invalid_input(
             "operations",
@@ -104,6 +113,13 @@ pub fn simulate_and_verify_gcode(
                     ));
                 }
                 (*z_top, *z_bottom)
+            }
+            Operation::Surface3Axis { .. } => {
+                return Err(CamError::invalid_input(
+                    "Operation::Surface3Axis",
+                    "3-axis surfacing must be verified against its target surface mesh with \
+                     simulate_and_verify_surface_gcode",
+                ));
             }
         };
         if !zt.is_finite() || !zb.is_finite() {
@@ -194,6 +210,8 @@ pub fn simulate_and_verify_gcode(
                             }
                         }
                     }
+                    // Rejected during operation validation above.
+                    Operation::Surface3Axis { .. } => {}
                 }
             }
             keepout_z[iy * nx + ix] = kz;
@@ -302,6 +320,8 @@ pub fn simulate_and_verify_gcode(
                 }
                 exp_min_z = exp_min_z.min(*z_bottom);
             }
+            // Rejected during operation validation above.
+            Operation::Surface3Axis { .. } => {}
         }
     }
 

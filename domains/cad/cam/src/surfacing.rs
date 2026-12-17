@@ -1,0 +1,1722 @@
+//! 3-axis surface finishing over a triangle mesh (for example a tessellated B-rep).
+//!
+//! # Toolpath generation ([`crate::Operation::Surface3Axis`])
+//!
+//! * **Drop-cutter.** For a tool axis position `(x, y)` the tool is lowered until it
+//!   touches the mesh. For a ball nose of radius `R` the ball centre height is the
+//!   maximum over every nearby triangle of the vertex, edge and facet contact heights;
+//!   the programmed tool tip is `centre_z - R`. For a flat end mill (used only by the
+//!   verifier) the tip height is the maximum surface height under the tool disc.
+//! * **Parallel raster.** Zig-zag passes along X. The nominal Y stepover is the
+//!   smaller of `CuttingParams::stepover_mm` and the ball-nose scallop stepover
+//!   `s = 2 * sqrt(h * (2R - h))` evaluated for the scallop budget `h - tolerance`
+//!   (the chordal tolerance is reserved out of the scallop budget). Each pair of
+//!   adjacent passes is then checked on slopes and in concave regions: the cusp of
+//!   the two ball cross-sections is computed and its distance to the mesh measured.
+//!   A pass is inserted half-way while the cusp exceeds the budget. Refinement stops
+//!   at a Y spacing of `max(tolerance, 1 µm)`. Below that spacing the residual is rest
+//!   material that the ball cannot reach (concave radius smaller than `R` or
+//!   near-vertical walls), and waterline finishing should be used there.
+//!   Along each pass, drop-cutter samples are spaced at most `sqrt(8 R tol)` (in 3D).
+//!   They are bisected until the linear chord is within `tolerance` of the drop-cutter
+//!   surface. The convex parts of a ball offset surface have a radius of at least `R`,
+//!   so this bounds the chordal gouge to `tolerance`.
+//! * **Waterline.** Constant-Z contours of the drop-cutter tip height field. A
+//!   drop-cutter grid with spacing `sqrt(8 R tol)` is contoured with marching squares.
+//!   Saddles are resolved by an extra drop-cutter sample at the cell centre, and every
+//!   crossing is located by bisection on the air side (`tip(x, y) < level`). Levels go
+//!   top-down with `dz = min(stepdown, s)`. This bounds the scallop on steep walls;
+//!   shallow regions belong to the raster strategy.
+//!
+//! # Verification ([`simulate_and_verify_surface_gcode`])
+//!
+//! The RS-274 program is parsed back and every `G00`/`G01` segment is sampled. A
+//! ball-nose sample gouges when the ball centre is closer than `R - gouge_tol` to the
+//! mesh (true 3D distance). A flat-end sample gouges when its tip is more than
+//! `gouge_tol` below the flat drop-cutter height. A rapid crashes when it penetrates
+//! the mesh or cuts into the stock material that is left. The material is tracked as a
+//! tool-envelope heightmap that `G01` moves remove. Surface error is the largest
+//! `|distance - R|` along `G01` segments whose two endpoints touch the surface.
+
+use std::collections::BTreeMap;
+
+use crate::error::CamError;
+use crate::gcode::parse_gcode_rs274;
+use crate::toolpath::{CuttingParams, StockSpec, ToolMove, ToolProfile, ToolSpec};
+
+/// Maximum vertex count accepted for a [`SurfaceMesh`].
+pub const MAX_SURFACE_VERTICES: usize = 1_048_576;
+/// Maximum triangle count accepted for a [`SurfaceMesh`].
+pub const MAX_SURFACE_TRIANGLES: usize = 2_097_152;
+const MAX_ABS_COORD_MM: f64 = 1.0e6;
+const MAX_INDEX_CELLS_PER_AXIS: usize = 1024;
+/// Same limit as the RS-274 exporter (`MAX_GCODE_MOVES`).
+const MAX_SURFACE_MOVES: usize = 262_144;
+const MAX_RASTER_PASSES: usize = 16_384;
+const MAX_RASTER_PROFILE_SAMPLES: usize = 65_536;
+const MAX_WATERLINE_GRID_NODES: usize = 4_194_304;
+const MAX_WATERLINE_LEVELS: usize = 4096;
+const MAX_REFINE_DEPTH: u32 = 32;
+const MAX_BACKPLOT_SAMPLES: usize = 33_554_432;
+const MAX_BACKPLOT_CELLS: usize = 4_194_304;
+const MIN_TOLERANCE_MM: f64 = 1e-4;
+const CONTOUR_BISECTION_STEPS: usize = 18;
+/// Facets steeper than this (unit-normal Z) are handled by their edges and vertices.
+const FACET_NZ_MIN: f64 = 1e-6;
+/// Distance band above the ball surface in which the verifier measures exact gaps.
+const GAP_QUERY_BAND_MM: f64 = 1.0;
+
+/// Indexed triangle mesh describing the target surface (Z up, millimetres).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SurfaceMesh {
+    pub vertices: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl SurfaceMesh {
+    /// Builds a mesh and runs [`SurfaceMesh::validate`] on it.
+    pub fn new(vertices: Vec<[f64; 3]>, triangles: Vec<[u32; 3]>) -> Result<Self, CamError> {
+        let mesh = Self {
+            vertices,
+            triangles,
+        };
+        mesh.validate()?;
+        Ok(mesh)
+    }
+
+    /// Converts an OCCT B-rep tessellation (for example `OcctShape::tessellate`) into a
+    /// surface mesh, then validates it. Every face is kept: downward-facing and vertical
+    /// facets never raise the drop-cutter height but do take part in gouge checks.
+    pub fn from_occt_tessellation(
+        tess: &brep_kernel::occt_native::OcctTessellation,
+    ) -> Result<Self, CamError> {
+        if tess.vertices.len() > MAX_SURFACE_VERTICES {
+            return Err(CamError::resource_limit(format!(
+                "OCCT tessellation vertex count {} exceeds {MAX_SURFACE_VERTICES}",
+                tess.vertices.len()
+            )));
+        }
+        let vertices = tess.vertices.iter().map(|v| [v.x, v.y, v.z]).collect();
+        let mut triangles = Vec::with_capacity(tess.triangles.len());
+        for t in &tess.triangles {
+            let mut idx = [0_u32; 3];
+            for (dst, &src) in idx.iter_mut().zip(t) {
+                *dst = u32::try_from(src).map_err(|_| {
+                    CamError::invalid_input("SurfaceMesh", "OCCT triangle index exceeds u32")
+                })?;
+            }
+            triangles.push(idx);
+        }
+        Self::new(vertices, triangles)
+    }
+
+    /// Checks that the mesh is non-empty and within the count limits. It also checks
+    /// that every coordinate is finite and bounded, every index is in range, no triangle
+    /// repeats a vertex, and at least one triangle has a non-zero XY projected area.
+    pub fn validate(&self) -> Result<(), CamError> {
+        if self.vertices.is_empty() || self.triangles.is_empty() {
+            return Err(CamError::invalid_input(
+                "SurfaceMesh",
+                "mesh needs at least one vertex and one triangle",
+            ));
+        }
+        if self.vertices.len() > MAX_SURFACE_VERTICES {
+            return Err(CamError::resource_limit(format!(
+                "SurfaceMesh vertex count {} exceeds {MAX_SURFACE_VERTICES}",
+                self.vertices.len()
+            )));
+        }
+        if self.triangles.len() > MAX_SURFACE_TRIANGLES {
+            return Err(CamError::resource_limit(format!(
+                "SurfaceMesh triangle count {} exceeds {MAX_SURFACE_TRIANGLES}",
+                self.triangles.len()
+            )));
+        }
+        for (i, v) in self.vertices.iter().enumerate() {
+            if v.iter().any(|c| !c.is_finite()) {
+                return Err(CamError::non_finite(format!("SurfaceMesh vertex {i}")));
+            }
+            if v.iter().any(|c| c.abs() > MAX_ABS_COORD_MM) {
+                return Err(CamError::invalid_input(
+                    "SurfaceMesh",
+                    format!("vertex {i} coordinate magnitude exceeds {MAX_ABS_COORD_MM} mm"),
+                ));
+            }
+        }
+        let n = self.vertices.len();
+        let mut any_area = false;
+        for (t, tri) in self.triangles.iter().enumerate() {
+            if tri.iter().any(|&i| i as usize >= n) {
+                return Err(CamError::invalid_input(
+                    "SurfaceMesh",
+                    format!("triangle {t} references a vertex index >= {n}"),
+                ));
+            }
+            if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                return Err(CamError::invalid_input(
+                    "SurfaceMesh",
+                    format!("triangle {t} repeats a vertex index"),
+                ));
+            }
+            let a = self.vertices[tri[0] as usize];
+            let b = self.vertices[tri[1] as usize];
+            let c = self.vertices[tri[2] as usize];
+            let area2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if area2.abs() > 1e-12 {
+                any_area = true;
+            }
+        }
+        if !any_area {
+            return Err(CamError::invalid_input(
+                "SurfaceMesh",
+                "mesh has no triangle with non-zero XY projected area",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Axis-aligned bounds `(min, max)` of the vertices. Returns infinities for an
+    /// empty mesh.
+    pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for v in &self.vertices {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+        (lo, hi)
+    }
+}
+
+/// Toolpath strategy for [`crate::Operation::Surface3Axis`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceStrategy {
+    /// Zig-zag passes along X with a scallop-bounded Y stepover.
+    ParallelRaster,
+    /// Constant-Z contour loops from the top down (steep-wall finishing).
+    Waterline,
+}
+
+/// Ball-nose stepover that leaves a flat-surface scallop of exactly `scallop_height_mm`:
+/// `s = 2 * sqrt(h * (2R - h))`. Requires `0 < h < R`.
+pub fn ball_nose_stepover_for_scallop(
+    tool_radius_mm: f64,
+    scallop_height_mm: f64,
+) -> Result<f64, CamError> {
+    if !tool_radius_mm.is_finite() || !scallop_height_mm.is_finite() {
+        return Err(CamError::non_finite("ball_nose_stepover_for_scallop"));
+    }
+    if tool_radius_mm <= 0.0 || scallop_height_mm <= 0.0 || scallop_height_mm >= tool_radius_mm {
+        return Err(CamError::invalid_input(
+            "ball_nose_stepover_for_scallop",
+            format!(
+                "scallop height {scallop_height_mm} must be in (0, tool radius {tool_radius_mm})"
+            ),
+        ));
+    }
+    let h = scallop_height_mm;
+    Ok(2.0 * (h * (2.0 * tool_radius_mm - h)).sqrt())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Tri {
+    p: [[f64; 3]; 3],
+    min: [f64; 3],
+    max: [f64; 3],
+    /// Unit normal oriented with `n.z >= 0`; zero for degenerate triangles.
+    n: [f64; 3],
+    /// Plane offset `n · p0`.
+    d: f64,
+    degenerate: bool,
+}
+
+/// Spatial index over a [`SurfaceMesh`] for drop-cutter and distance queries.
+///
+/// Each triangle is binned into the uniform XY grid cell that contains its centroid,
+/// and each query widens its window by the largest triangle reach, so no triangle is
+/// visited twice.
+#[derive(Debug, Clone)]
+pub struct SurfaceIndex {
+    tris: Vec<Tri>,
+    min: [f64; 3],
+    max: [f64; 3],
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    cell_start: Vec<u32>,
+    cell_items: Vec<u32>,
+    reach: [f64; 2],
+}
+
+impl SurfaceIndex {
+    /// Validates `mesh` and builds the index.
+    pub fn new(mesh: &SurfaceMesh) -> Result<Self, CamError> {
+        mesh.validate()?;
+        let (min, max) = mesh.bounds();
+        let mut tris = Vec::with_capacity(mesh.triangles.len());
+        for t in &mesh.triangles {
+            let p = [
+                mesh.vertices[t[0] as usize],
+                mesh.vertices[t[1] as usize],
+                mesh.vertices[t[2] as usize],
+            ];
+            let mut lo = p[0];
+            let mut hi = p[0];
+            for v in &p[1..] {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+            let nrm = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let len = norm(nrm);
+            let scale = norm(sub(p[1], p[0])).max(norm(sub(p[2], p[0]))).max(1e-300);
+            let degenerate = len <= 1e-12 * scale * scale;
+            let mut n = if degenerate {
+                [0.0; 3]
+            } else {
+                [nrm[0] / len, nrm[1] / len, nrm[2] / len]
+            };
+            if n[2] < 0.0 {
+                n = [-n[0], -n[1], -n[2]];
+            }
+            tris.push(Tri {
+                p,
+                min: lo,
+                max: hi,
+                n,
+                d: dot(n, p[0]),
+                degenerate,
+            });
+        }
+
+        let ext_x = (max[0] - min[0]).max(1e-9);
+        let ext_y = (max[1] - min[1]).max(1e-9);
+        let per_axis = MAX_INDEX_CELLS_PER_AXIS as f64;
+        let cell = ((ext_x * ext_y / tris.len() as f64).sqrt() * 1.5)
+            .max(ext_x.max(ext_y) / per_axis)
+            .max(1e-6);
+        let nx = ((ext_x / cell).ceil() as usize).clamp(1, MAX_INDEX_CELLS_PER_AXIS);
+        let ny = ((ext_y / cell).ceil() as usize).clamp(1, MAX_INDEX_CELLS_PER_AXIS);
+
+        let mut index = Self {
+            tris,
+            min,
+            max,
+            cell,
+            nx,
+            ny,
+            cell_start: Vec::new(),
+            cell_items: Vec::new(),
+            reach: [0.0; 2],
+        };
+        let mut cell_of_tri = Vec::with_capacity(index.tris.len());
+        let mut counts = vec![0u32; nx * ny + 1];
+        let mut reach = [0.0_f64; 2];
+        for t in &index.tris {
+            let cx = (t.p[0][0] + t.p[1][0] + t.p[2][0]) / 3.0;
+            let cy = (t.p[0][1] + t.p[1][1] + t.p[2][1]) / 3.0;
+            reach[0] = reach[0].max(cx - t.min[0]).max(t.max[0] - cx);
+            reach[1] = reach[1].max(cy - t.min[1]).max(t.max[1] - cy);
+            let c = index.cell_iy(cy) * nx + index.cell_ix(cx);
+            cell_of_tri.push(c);
+            counts[c + 1] += 1;
+        }
+        for i in 1..counts.len() {
+            counts[i] += counts[i - 1];
+        }
+        let mut fill = counts.clone();
+        let mut items = vec![0u32; index.tris.len()];
+        for (ti, &c) in cell_of_tri.iter().enumerate() {
+            items[fill[c] as usize] = ti as u32;
+            fill[c] += 1;
+        }
+        index.cell_start = counts;
+        index.cell_items = items;
+        index.reach = [reach[0] + 1e-9, reach[1] + 1e-9];
+        Ok(index)
+    }
+
+    /// Axis-aligned bounds `(min, max)` of the indexed mesh.
+    pub fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        (self.min, self.max)
+    }
+
+    /// Drop-cutter: the lowest tool-tip Z at axis position `(x, y)` where `tool` touches
+    /// but does not penetrate the mesh. Returns `None` when no triangle lies under the
+    /// tool footprint.
+    pub fn drop_cutter_tip_z(&self, tool: &ToolSpec, x: f64, y: f64) -> Option<f64> {
+        let r = tool.radius_mm();
+        match tool.profile {
+            ToolProfile::BallNose => self.ball_center_z(r, x, y).map(|c| c - r),
+            ToolProfile::FlatEndMill => self.flat_tip_z(r, x, y),
+        }
+    }
+
+    /// Shortest Euclidean distance from `p` to the mesh, if it is `<= max_dist`.
+    pub fn distance_to_point(&self, p: [f64; 3], max_dist: f64) -> Option<f64> {
+        let mut best2 = max_dist * max_dist;
+        let mut found = false;
+        let mut visit = |t: &Tri| {
+            if bbox_dist2(p, t.min, t.max) > best2 {
+                return;
+            }
+            let q = closest_point_on_triangle(p, t);
+            let d2 = norm2(sub(p, q));
+            if d2 <= best2 {
+                best2 = d2;
+                found = true;
+            }
+        };
+        // Seed with the triangles under the point so the wide pass prunes early.
+        self.for_each_candidate(p[0], p[0], p[1], p[1], &mut visit);
+        self.for_each_candidate(
+            p[0] - max_dist,
+            p[0] + max_dist,
+            p[1] - max_dist,
+            p[1] + max_dist,
+            &mut visit,
+        );
+        found.then(|| best2.sqrt())
+    }
+
+    fn cell_ix(&self, x: f64) -> usize {
+        let f = ((x - self.min[0]) / self.cell).floor();
+        if f <= 0.0 {
+            0
+        } else {
+            (f as usize).min(self.nx - 1)
+        }
+    }
+
+    fn cell_iy(&self, y: f64) -> usize {
+        let f = ((y - self.min[1]) / self.cell).floor();
+        if f <= 0.0 {
+            0
+        } else {
+            (f as usize).min(self.ny - 1)
+        }
+    }
+
+    /// Calls `f` for every triangle whose XY bounding box overlaps the query window.
+    fn for_each_candidate(
+        &self,
+        xmin: f64,
+        xmax: f64,
+        ymin: f64,
+        ymax: f64,
+        mut f: impl FnMut(&Tri),
+    ) {
+        if xmax < self.min[0] - self.reach[0]
+            || xmin > self.max[0] + self.reach[0]
+            || ymax < self.min[1] - self.reach[1]
+            || ymin > self.max[1] + self.reach[1]
+        {
+            return;
+        }
+        let ix0 = self.cell_ix(xmin - self.reach[0]);
+        let ix1 = self.cell_ix(xmax + self.reach[0]);
+        let iy0 = self.cell_iy(ymin - self.reach[1]);
+        let iy1 = self.cell_iy(ymax + self.reach[1]);
+        for iy in iy0..=iy1 {
+            let row = iy * self.nx;
+            for ix in ix0..=ix1 {
+                let c = row + ix;
+                let (s, e) = (self.cell_start[c] as usize, self.cell_start[c + 1] as usize);
+                for &ti in &self.cell_items[s..e] {
+                    let t = &self.tris[ti as usize];
+                    if t.max[0] < xmin || t.min[0] > xmax || t.max[1] < ymin || t.min[1] > ymax {
+                        continue;
+                    }
+                    f(t);
+                }
+            }
+        }
+    }
+
+    /// Ball-nose drop-cutter: lowest ball-centre Z at `(x, y)` with no penetration.
+    fn ball_center_z(&self, r: f64, x: f64, y: f64) -> Option<f64> {
+        let r2 = r * r;
+        let mut best = f64::NEG_INFINITY;
+        let mut visit = |t: &Tri| {
+            // Upper bound on any contact: highest triangle point at the nearest XY
+            // distance of its bounding box.
+            let dx = (t.min[0] - x).max(0.0).max(x - t.max[0]);
+            let dy = (t.min[1] - y).max(0.0).max(y - t.max[1]);
+            let dmin2 = dx * dx + dy * dy;
+            if dmin2 > r2 || t.max[2] + (r2 - dmin2).sqrt() <= best {
+                return;
+            }
+            for v in &t.p {
+                let dx = x - v[0];
+                let dy = y - v[1];
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r2 {
+                    best = best.max(v[2] + (r2 - d2).sqrt());
+                }
+            }
+            if !t.degenerate && t.n[2] > FACET_NZ_MIN {
+                let cz = (t.d + r - t.n[0] * x - t.n[1] * y) / t.n[2];
+                let contact = [x - r * t.n[0], y - r * t.n[1], cz - r * t.n[2]];
+                if point_in_triangle_3d(contact, t) {
+                    best = best.max(cz);
+                }
+            }
+            for k in 0..3 {
+                if let Some(cz) = ball_edge_center_z(r, x, y, t.p[k], t.p[(k + 1) % 3]) {
+                    best = best.max(cz);
+                }
+            }
+        };
+        // Seed with the triangles under the axis so the wide pass prunes early.
+        self.for_each_candidate(x, x, y, y, &mut visit);
+        self.for_each_candidate(x - r, x + r, y - r, y + r, &mut visit);
+        best.is_finite().then_some(best)
+    }
+
+    /// Flat-end drop-cutter: highest surface point under the tool disc.
+    fn flat_tip_z(&self, r: f64, x: f64, y: f64) -> Option<f64> {
+        let r2 = r * r;
+        let mut best = f64::NEG_INFINITY;
+        self.for_each_candidate(x - r, x + r, y - r, y + r, |t| {
+            let dx = (t.min[0] - x).max(0.0).max(x - t.max[0]);
+            let dy = (t.min[1] - y).max(0.0).max(y - t.max[1]);
+            if t.max[2] <= best || dx * dx + dy * dy > r2 {
+                return;
+            }
+            for v in &t.p {
+                let dx = x - v[0];
+                let dy = y - v[1];
+                if dx * dx + dy * dy <= r2 {
+                    best = best.max(v[2]);
+                }
+            }
+            for k in 0..3 {
+                let a = t.p[k];
+                let b = t.p[(k + 1) % 3];
+                let ux = b[0] - a[0];
+                let uy = b[1] - a[1];
+                let qa = ux * ux + uy * uy;
+                if qa < 1e-24 {
+                    continue;
+                }
+                let wx = a[0] - x;
+                let wy = a[1] - y;
+                let qb = 2.0 * (wx * ux + wy * uy);
+                let qc = wx * wx + wy * wy - r2;
+                let disc = qb * qb - 4.0 * qa * qc;
+                if disc < 0.0 {
+                    continue;
+                }
+                let sq = disc.sqrt();
+                let t0 = ((-qb - sq) / (2.0 * qa)).max(0.0);
+                let t1 = ((-qb + sq) / (2.0 * qa)).min(1.0);
+                if t0 > t1 {
+                    continue;
+                }
+                let uz = b[2] - a[2];
+                best = best.max(a[2] + t0 * uz).max(a[2] + t1 * uz);
+            }
+            if !t.degenerate && t.n[2] > FACET_NZ_MIN {
+                let gx = -t.n[0] / t.n[2];
+                let gy = -t.n[1] / t.n[2];
+                let gl = gx.hypot(gy);
+                let (qx, qy) = if gl < 1e-12 {
+                    (x, y)
+                } else {
+                    (x + r * gx / gl, y + r * gy / gl)
+                };
+                if point_in_triangle_xy(qx, qy, t) {
+                    best = best.max((t.d - t.n[0] * qx - t.n[1] * qy) / t.n[2]);
+                }
+            }
+        });
+        best.is_finite().then_some(best)
+    }
+}
+
+/// Edge contact for a ball of radius `r` whose axis is at `(x, y)`: the centre height
+/// at which the ball touches segment `a-b`, if the contact lies within the segment.
+fn ball_edge_center_z(r: f64, x: f64, y: f64, a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let ux = b[0] - a[0];
+    let uy = b[1] - a[1];
+    let uz = b[2] - a[2];
+    let l = ux.hypot(uy);
+    if l < 1e-12 {
+        // Vertical edge: its upper vertex is the binding contact.
+        return None;
+    }
+    let (dx, dy) = (ux / l, uy / l);
+    let px = x - a[0];
+    let py = y - a[1];
+    let s = px * dx + py * dy;
+    let perp = px * dy - py * dx;
+    let rr = r * r - perp * perp;
+    if rr < 0.0 {
+        return None;
+    }
+    // In the vertical plane through the edge the ball section is a circle of radius rp.
+    let rp = rr.sqrt();
+    let m = uz / l;
+    let k = (1.0 + m * m).sqrt();
+    let t = (s + rp * m / k) / l;
+    if !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    Some(a[2] + m * s + rp * k)
+}
+
+fn point_in_triangle_3d(p: [f64; 3], t: &Tri) -> bool {
+    let v0 = sub(t.p[1], t.p[0]);
+    let v1 = sub(t.p[2], t.p[0]);
+    let v2 = sub(p, t.p[0]);
+    let d00 = dot(v0, v0);
+    let d01 = dot(v0, v1);
+    let d11 = dot(v1, v1);
+    let d20 = dot(v2, v0);
+    let d21 = dot(v2, v1);
+    let denom = d00 * d11 - d01 * d01;
+    if denom <= 1e-300 {
+        return false;
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    let eps = 1e-12;
+    v >= -eps && w >= -eps && v + w <= 1.0 + eps
+}
+
+fn point_in_triangle_xy(x: f64, y: f64, t: &Tri) -> bool {
+    let c = |a: [f64; 3], b: [f64; 3]| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+    let d0 = c(t.p[0], t.p[1]);
+    let d1 = c(t.p[1], t.p[2]);
+    let d2 = c(t.p[2], t.p[0]);
+    let eps = 1e-12;
+    (d0 >= -eps && d1 >= -eps && d2 >= -eps) || (d0 <= eps && d1 <= eps && d2 <= eps)
+}
+
+fn closest_point_on_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let ab = sub(b, a);
+    let l2 = dot(ab, ab);
+    if l2 <= 1e-300 {
+        return a;
+    }
+    let t = (dot(sub(p, a), ab) / l2).clamp(0.0, 1.0);
+    add(a, scale(ab, t))
+}
+
+/// Closest point on a triangle (Ericson, Real-Time Collision Detection, 5.1.5).
+fn closest_point_on_triangle(p: [f64; 3], t: &Tri) -> [f64; 3] {
+    let [a, b, c] = t.p;
+    if t.degenerate {
+        let mut best = closest_point_on_segment(p, a, b);
+        for q in [
+            closest_point_on_segment(p, b, c),
+            closest_point_on_segment(p, c, a),
+        ] {
+            if norm2(sub(p, q)) < norm2(sub(p, best)) {
+                best = q;
+            }
+        }
+        return best;
+    }
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return add(a, scale(ab, d1 / (d1 - d3)));
+    }
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return add(a, scale(ac, d2 / (d2 - d6)));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return add(b, scale(sub(c, b), w));
+    }
+    let inv = 1.0 / (va + vb + vc);
+    add(add(a, scale(ab, vb * inv)), scale(ac, vc * inv))
+}
+
+fn bbox_dist2(p: [f64; 3], lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let mut d2 = 0.0;
+    for k in 0..3 {
+        let d = (lo[k] - p[k]).max(0.0).max(p[k] - hi[k]);
+        d2 += d * d;
+    }
+    d2
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm2(a: [f64; 3]) -> f64 {
+    dot(a, a)
+}
+
+fn norm(a: [f64; 3]) -> f64 {
+    norm2(a).sqrt()
+}
+
+// ---------------------------------------------------------------------------
+// Toolpath generation
+// ---------------------------------------------------------------------------
+
+struct SurfacePlan<'a> {
+    index: &'a SurfaceIndex,
+    r: f64,
+    tol: f64,
+    /// Maximum 3D chord length between drop-cutter samples.
+    l_max: f64,
+    /// Smallest XY step that refinement may create.
+    min_step: f64,
+    /// Largest cusp-to-surface distance accepted between adjacent raster passes.
+    cusp_target: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    x: f64,
+    y: f64,
+    /// Tool-tip Z, or `None` where no mesh lies under the tool.
+    z: Option<f64>,
+}
+
+impl SurfacePlan<'_> {
+    fn center_z(&self, x: f64, y: f64) -> Option<f64> {
+        self.index.ball_center_z(self.r, x, y)
+    }
+
+    fn sample(&self, x: f64, y: f64) -> Sample {
+        Sample {
+            x,
+            y,
+            z: self.center_z(x, y).map(|c| c - self.r),
+        }
+    }
+
+    /// Drop-cutter samples along the XY segment `a -> b`, both ends included.
+    fn polyline(&self, a: [f64; 2], b: [f64; 2]) -> Vec<Sample> {
+        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let n = (len / self.l_max).ceil().max(1.0) as usize;
+        let mut out = Vec::with_capacity(n + 1);
+        let mut prev = self.sample(a[0], a[1]);
+        out.push(prev);
+        for i in 1..=n {
+            let t = i as f64 / n as f64;
+            let q = if i == n {
+                self.sample(b[0], b[1])
+            } else {
+                self.sample(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+            };
+            self.refine(prev, q, 0, &mut out);
+            out.push(q);
+            prev = q;
+        }
+        out
+    }
+
+    /// Pushes the refinement samples strictly between `p` and `q`, in order.
+    fn refine(&self, p: Sample, q: Sample, depth: u32, out: &mut Vec<Sample>) {
+        let lxy = (q.x - p.x).hypot(q.y - p.y);
+        if depth >= MAX_REFINE_DEPTH || lxy <= self.min_step {
+            return;
+        }
+        let m = self.sample(0.5 * (p.x + q.x), 0.5 * (p.y + q.y));
+        let split = match (p.z, q.z, m.z) {
+            (Some(pz), Some(qz), Some(mz)) => {
+                (mz - 0.5 * (pz + qz)).abs() > self.tol || lxy.hypot(qz - pz) > self.l_max
+            }
+            (None, None, None) => false,
+            // Locate the edge of a gap in mesh coverage.
+            _ => true,
+        };
+        if split {
+            self.refine(p, m, depth + 1, out);
+            out.push(m);
+            self.refine(m, q, depth + 1, out);
+        }
+    }
+
+    /// Distance from the lower cusp of two ball cross-sections (in the plane `X = x`) to
+    /// the mesh: the scallop left between passes at `ya` and `yb`.
+    fn cusp_height(&self, x: f64, ya: f64, za: f64, yb: f64, zb: f64) -> f64 {
+        let dy = yb - ya;
+        let dz = zb - za;
+        let d = dy.hypot(dz);
+        if d >= 2.0 * self.r {
+            return f64::INFINITY;
+        }
+        if d <= 1e-12 {
+            return 0.0;
+        }
+        let half = (self.r * self.r - 0.25 * d * d).sqrt();
+        let qy = 0.5 * (ya + yb) + half * dz / d;
+        let qz = 0.5 * (za + zb) - half * dy / d;
+        self.index
+            .distance_to_point([x, qy, qz], 2.0 * self.r)
+            .unwrap_or(0.0)
+    }
+
+    /// Cusp height per profile position between passes `a` and `b` (0 where either
+    /// pass has no surface under the tool).
+    fn cusps(
+        &self,
+        xs: &[f64],
+        a: &(f64, Vec<Option<f64>>),
+        b: &(f64, Vec<Option<f64>>),
+    ) -> Vec<f64> {
+        xs.iter()
+            .enumerate()
+            .map(|(j, &x)| match (a.1[j], b.1[j]) {
+                (Some(za), Some(zb)) => self.cusp_height(x, a.0, za, b.0, zb),
+                _ => 0.0,
+            })
+            .collect()
+    }
+}
+
+type Region = [f64; 4];
+
+fn raster_runs(
+    plan: &SurfacePlan<'_>,
+    region: Region,
+    stepover: f64,
+) -> Result<Vec<Vec<[f64; 3]>>, CamError> {
+    let [x0, x1, y0, y1] = region;
+    let span = y1 - y0;
+    let n0 = (span / stepover).ceil().max(1.0);
+    if n0 + 1.0 > MAX_RASTER_PASSES as f64 {
+        return Err(CamError::resource_limit(format!(
+            "surface raster needs {n0} passes (limit {MAX_RASTER_PASSES})"
+        )));
+    }
+    let n0 = n0 as usize;
+    let nxs = ((x1 - x0) / (0.5 * stepover)).ceil().max(1.0);
+    if nxs + 1.0 > MAX_RASTER_PROFILE_SAMPLES as f64 {
+        return Err(CamError::resource_limit(format!(
+            "surface raster scallop profile needs {nxs} samples (limit {MAX_RASTER_PROFILE_SAMPLES})"
+        )));
+    }
+    let nxs = nxs as usize;
+    let xs: Vec<f64> = (0..=nxs)
+        .map(|i| x0 + (x1 - x0) * i as f64 / nxs as f64)
+        .collect();
+    let profile =
+        |y: f64| -> Vec<Option<f64>> { xs.iter().map(|&x| plan.center_z(x, y)).collect() };
+
+    let passes: Vec<Pass> = (0..=n0)
+        .map(|k| {
+            let y = if k == n0 {
+                y1
+            } else {
+                y0 + span * k as f64 / n0 as f64
+            };
+            (y, profile(y))
+        })
+        .collect();
+
+    // Scallop-driven refinement for slopes and concave regions.
+    let mut refined: Vec<(f64, Vec<Option<f64>>)> = Vec::with_capacity(passes.len());
+    let ignore = vec![false; xs.len()];
+    let mut budget = MAX_RASTER_PASSES - passes.len();
+    for k in 0..passes.len() {
+        if k > 0 {
+            refine_pair(
+                plan,
+                &xs,
+                &profile,
+                &passes[k - 1],
+                &passes[k],
+                &ignore,
+                &mut budget,
+                &mut refined,
+            )?;
+        }
+        refined.push(passes[k].clone());
+    }
+    let passes = refined;
+
+    let mut seq: Vec<Sample> = Vec::new();
+    for k in 0..passes.len() {
+        let y = passes[k].0;
+        let (xa, xb) = if k % 2 == 0 { (x0, x1) } else { (x1, x0) };
+        if k > 0 {
+            // Surface-following stepover link along Y at the pass end.
+            let link = plan.polyline([xa, passes[k - 1].0], [xa, y]);
+            seq.extend_from_slice(&link[1..link.len() - 1]);
+        }
+        seq.extend(plan.polyline([xa, y], [xb, y]));
+        if seq.len() > MAX_SURFACE_MOVES {
+            return Err(CamError::resource_limit(format!(
+                "surface raster exceeds {MAX_SURFACE_MOVES} points"
+            )));
+        }
+    }
+    Ok(split_runs(&seq))
+}
+
+type Pass = (f64, Vec<Option<f64>>);
+
+/// Inserts passes strictly between `a` and `b` (in Y order into `out`) until every
+/// scallop cusp is within `plan.cusp_target`. A profile position where halving the
+/// spacing does not reduce the cusp by at least 10% is rest material that the ball
+/// cannot reach (a concave radius smaller than the ball, or a near-vertical wall).
+/// Refinement stops at such positions instead of spending passes on them.
+#[allow(clippy::too_many_arguments)]
+fn refine_pair(
+    plan: &SurfacePlan<'_>,
+    xs: &[f64],
+    profile: &dyn Fn(f64) -> Vec<Option<f64>>,
+    a: &Pass,
+    b: &Pass,
+    ignore: &[bool],
+    budget: &mut usize,
+    out: &mut Vec<Pass>,
+) -> Result<(), CamError> {
+    let min_dy = plan.tol.max(1e-3);
+    if b.0 - a.0 <= min_dy {
+        return Ok(());
+    }
+    let c_ab = plan.cusps(xs, a, b);
+    let failing: Vec<usize> = (0..xs.len())
+        .filter(|&j| !ignore[j] && c_ab[j] > plan.cusp_target)
+        .collect();
+    if failing.is_empty() {
+        return Ok(());
+    }
+    let ym = 0.5 * (a.0 + b.0);
+    let m: Pass = (ym, profile(ym));
+    let c_am = plan.cusps(xs, a, &m);
+    let c_mb = plan.cusps(xs, &m, b);
+    let mut child_ignore = ignore.to_vec();
+    let mut reducible = false;
+    for j in failing {
+        let after = c_am[j].max(c_mb[j]);
+        if c_ab[j].is_infinite() || after <= 0.9 * c_ab[j] {
+            reducible = true;
+        } else {
+            child_ignore[j] = true;
+        }
+    }
+    if !reducible {
+        return Ok(());
+    }
+    if *budget == 0 {
+        return Err(CamError::resource_limit(format!(
+            "surface raster scallop refinement exceeds {MAX_RASTER_PASSES} passes"
+        )));
+    }
+    *budget -= 1;
+    refine_pair(plan, xs, profile, a, &m, &child_ignore, budget, out)?;
+    out.push(m.clone());
+    refine_pair(plan, xs, profile, &m, b, &child_ignore, budget, out)
+}
+
+fn split_runs(seq: &[Sample]) -> Vec<Vec<[f64; 3]>> {
+    let mut runs = Vec::new();
+    let mut cur: Vec<[f64; 3]> = Vec::new();
+    for s in seq {
+        match s.z {
+            Some(z) => {
+                let p = [s.x, s.y, z];
+                if cur.last().is_none_or(|l| norm2(sub(*l, p)) > 1e-18) {
+                    cur.push(p);
+                }
+            }
+            None => {
+                if !cur.is_empty() {
+                    runs.push(std::mem::take(&mut cur));
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        runs.push(cur);
+    }
+    runs
+}
+
+fn waterline_runs(
+    plan: &SurfacePlan<'_>,
+    region: Region,
+    dz: f64,
+) -> Result<Vec<Vec<[f64; 3]>>, CamError> {
+    let [x0, x1, y0, y1] = region;
+    let nxf = ((x1 - x0) / plan.l_max).ceil().max(1.0) + 1.0;
+    let nyf = ((y1 - y0) / plan.l_max).ceil().max(1.0) + 1.0;
+    if nxf * nyf > MAX_WATERLINE_GRID_NODES as f64 {
+        return Err(CamError::resource_limit(format!(
+            "waterline drop-cutter grid {nxf}x{nyf} exceeds {MAX_WATERLINE_GRID_NODES} nodes"
+        )));
+    }
+    let (nx, ny) = (nxf as usize, nyf as usize);
+    let gx = (x1 - x0) / (nx - 1) as f64;
+    let gy = (y1 - y0) / (ny - 1) as f64;
+    let node = |i: usize, j: usize| [x0 + gx * i as f64, y0 + gy * j as f64];
+    let mut grid = Vec::with_capacity(nx * ny);
+    let mut zmin = f64::INFINITY;
+    let mut zmax = f64::NEG_INFINITY;
+    for j in 0..ny {
+        for i in 0..nx {
+            let [x, y] = node(i, j);
+            let z = plan.sample(x, y).z;
+            if let Some(z) = z {
+                zmin = zmin.min(z);
+                zmax = zmax.max(z);
+            }
+            grid.push(z);
+        }
+    }
+    if !zmax.is_finite() {
+        return Ok(Vec::new());
+    }
+
+    let mut runs = Vec::new();
+    let mut total = 0usize;
+    for k in 1.. {
+        let level = zmax - dz * k as f64;
+        if level <= zmin + plan.tol {
+            break;
+        }
+        if k > MAX_WATERLINE_LEVELS {
+            return Err(CamError::resource_limit(format!(
+                "waterline needs more than {MAX_WATERLINE_LEVELS} Z levels"
+            )));
+        }
+        for chain in contour_level(plan, &grid, nx, ny, &node, level) {
+            if chain.len() < 2 {
+                continue;
+            }
+            let chain = refine_contour(plan, level, &chain);
+            total += chain.len() + 2;
+            if total > MAX_SURFACE_MOVES {
+                return Err(CamError::resource_limit(format!(
+                    "waterline exceeds {MAX_SURFACE_MOVES} points"
+                )));
+            }
+            runs.push(chain.into_iter().map(|[x, y]| [x, y, level]).collect());
+        }
+    }
+    Ok(runs)
+}
+
+/// Inserts true contour points wherever a chord midpoint lies more than `plan.tol`
+/// (horizontally) from the `tip == level` contour. This catches the kinks that mesh
+/// creases put into the level set between grid crossings.
+fn refine_contour(plan: &SurfacePlan<'_>, level: f64, chain: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut out = Vec::with_capacity(chain.len());
+    out.push(chain[0]);
+    for w in chain.windows(2) {
+        refine_contour_segment(plan, level, w[0], w[1], 0, &mut out);
+        out.push(w[1]);
+    }
+    out
+}
+
+fn refine_contour_segment(
+    plan: &SurfacePlan<'_>,
+    level: f64,
+    p: [f64; 2],
+    q: [f64; 2],
+    depth: u32,
+    out: &mut Vec<[f64; 2]>,
+) {
+    let d = [q[0] - p[0], q[1] - p[1]];
+    let len = d[0].hypot(d[1]);
+    if depth >= MAX_REFINE_DEPTH || len <= plan.min_step {
+        return;
+    }
+    let inside = |pt: [f64; 2]| plan.sample(pt[0], pt[1]).z.is_some_and(|z| z >= level);
+    let m = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
+    let n = [-d[1] / len, d[0] / len];
+    let m_in = inside(m);
+    let mut other = None;
+    'search: for k in [0.125, 0.25, 0.5, 1.0] {
+        for sgn in [1.0, -1.0] {
+            let t = sgn * k * len;
+            let pt = [m[0] + t * n[0], m[1] + t * n[1]];
+            if inside(pt) != m_in {
+                other = Some(pt);
+                break 'search;
+            }
+        }
+    }
+    let Some(o) = other else {
+        return;
+    };
+    let (mut lo, mut hi) = if m_in { (m, o) } else { (o, m) };
+    for _ in 0..CONTOUR_BISECTION_STEPS {
+        let mid = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
+        if inside(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    // Air-side contour point.
+    let c = hi;
+    if (c[0] - m[0]).hypot(c[1] - m[1]) <= plan.tol {
+        return;
+    }
+    refine_contour_segment(plan, level, p, c, depth + 1, out);
+    out.push(c);
+    refine_contour_segment(plan, level, c, q, depth + 1, out);
+}
+
+/// Marching-squares contour of `tip >= level` on the drop-cutter grid. Returns XY
+/// polylines; closed loops repeat their first point at the end.
+fn contour_level(
+    plan: &SurfacePlan<'_>,
+    grid: &[Option<f64>],
+    nx: usize,
+    ny: usize,
+    node: &dyn Fn(usize, usize) -> [f64; 2],
+    level: f64,
+) -> Vec<Vec<[f64; 2]>> {
+    let inside_at = |x: f64, y: f64| plan.sample(x, y).z.is_some_and(|z| z >= level);
+    let inside = |i: usize, j: usize| grid[j * nx + i].is_some_and(|z| z >= level);
+    // Edge keys: horizontal (i,j)-(i+1,j) -> 2*(j*nx+i); vertical (i,j)-(i,j+1) -> +1.
+    let hkey = |i: usize, j: usize| 2 * (j * nx + i) as u64;
+    let vkey = |i: usize, j: usize| 2 * (j * nx + i) as u64 + 1;
+
+    let mut points: BTreeMap<u64, [f64; 2]> = BTreeMap::new();
+    let mut segs: Vec<(u64, u64)> = Vec::new();
+    let mut crossing = |key: u64, a: [f64; 2], a_in: bool, b: [f64; 2]| {
+        points.entry(key).or_insert_with(|| {
+            // Bisection; keep the air-side end so the tool at `level` stays clear.
+            let (mut lo, mut hi) = if a_in { (a, b) } else { (b, a) };
+            for _ in 0..CONTOUR_BISECTION_STEPS {
+                let m = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
+                if inside_at(m[0], m[1]) {
+                    lo = m;
+                } else {
+                    hi = m;
+                }
+            }
+            hi
+        });
+    };
+
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+            let c = corners.map(|(a, b)| inside(a, b));
+            if c.iter().all(|&v| v == c[0]) {
+                continue;
+            }
+            let keys = [hkey(i, j), vkey(i + 1, j), hkey(i, j + 1), vkey(i, j)];
+            for e in 0..4 {
+                let (ca, cb) = (corners[e], corners[(e + 1) % 4]);
+                if c[e] != c[(e + 1) % 4] {
+                    crossing(keys[e], node(ca.0, ca.1), c[e], node(cb.0, cb.1));
+                }
+            }
+            let crossing_edges: Vec<usize> = (0..4).filter(|&e| c[e] != c[(e + 1) % 4]).collect();
+            if crossing_edges.len() == 2 {
+                segs.push((keys[crossing_edges[0]], keys[crossing_edges[1]]));
+            } else {
+                // Saddle: resolve with a drop-cutter sample at the cell centre.
+                let [ax, ay] = node(i, j);
+                let [bx, by] = node(i + 1, j + 1);
+                let centre_in = inside_at(0.5 * (ax + bx), 0.5 * (ay + by));
+                for k in 0..4 {
+                    if c[k] != centre_in {
+                        segs.push((keys[(k + 3) % 4], keys[k]));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut adj: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (s, &(a, b)) in segs.iter().enumerate() {
+        adj.entry(a).or_default().push(s);
+        adj.entry(b).or_default().push(s);
+    }
+    let mut used = vec![false; segs.len()];
+    let walk = |start: u64, used: &mut Vec<bool>| -> Vec<[f64; 2]> {
+        let mut pts = vec![points[&start]];
+        let mut cur = start;
+        while let Some(&s) = adj[&cur].iter().find(|&&s| !used[s]) {
+            used[s] = true;
+            cur = if segs[s].0 == cur {
+                segs[s].1
+            } else {
+                segs[s].0
+            };
+            pts.push(points[&cur]);
+        }
+        pts
+    };
+    let mut chains = Vec::new();
+    let open_starts: Vec<u64> = adj
+        .iter()
+        .filter(|(_, l)| l.len() == 1)
+        .map(|(&k, _)| k)
+        .collect();
+    for k in open_starts {
+        if !used[adj[&k][0]] {
+            chains.push(walk(k, &mut used));
+        }
+    }
+    for s in 0..segs.len() {
+        if !used[s] {
+            chains.push(walk(segs[s].0, &mut used));
+        }
+    }
+    chains
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_surface_operation(
+    moves: &mut Vec<ToolMove>,
+    stock: &StockSpec,
+    tool: &ToolSpec,
+    params: &CuttingParams,
+    mesh: &SurfaceMesh,
+    strategy: SurfaceStrategy,
+    scallop_height_mm: f64,
+    tolerance_mm: f64,
+) -> Result<(), CamError> {
+    const CTX: &str = "Operation::Surface3Axis";
+    if tool.profile != ToolProfile::BallNose {
+        return Err(CamError::invalid_input(
+            CTX,
+            "requires a ToolProfile::BallNose tool (the scallop bound and radius offset are \
+             defined for ball-nose cutters)",
+        ));
+    }
+    if !scallop_height_mm.is_finite() || !tolerance_mm.is_finite() {
+        return Err(CamError::non_finite(CTX));
+    }
+    let r = tool.radius_mm();
+    if scallop_height_mm <= 0.0 || scallop_height_mm >= r {
+        return Err(CamError::invalid_input(
+            CTX,
+            format!("scallop_height_mm={scallop_height_mm} must be in (0, tool radius {r})"),
+        ));
+    }
+    if tolerance_mm < MIN_TOLERANCE_MM || tolerance_mm >= scallop_height_mm {
+        return Err(CamError::invalid_input(
+            CTX,
+            format!(
+                "tolerance_mm={tolerance_mm} must be in [{MIN_TOLERANCE_MM}, scallop_height_mm={scallop_height_mm})"
+            ),
+        ));
+    }
+    let index = SurfaceIndex::new(mesh)?;
+    let (mmin, mmax) = index.bounds();
+    if mmin[2] < stock.bottom_z || mmax[2] > stock.top_z {
+        return Err(CamError::invalid_input(
+            CTX,
+            format!(
+                "mesh Z [{}, {}] outside stock Z [{}, {}]",
+                mmin[2], mmax[2], stock.bottom_z, stock.top_z
+            ),
+        ));
+    }
+    let region = [
+        mmin[0].max(stock.min_x),
+        mmax[0].min(stock.max_x),
+        mmin[1].max(stock.min_y),
+        mmax[1].min(stock.max_y),
+    ];
+    if region[1] - region[0] <= 1e-9 || region[3] - region[2] <= 1e-9 {
+        return Err(CamError::invalid_input(
+            CTX,
+            "mesh XY bounds do not overlap the stock XY bounds",
+        ));
+    }
+    let s_scallop = ball_nose_stepover_for_scallop(r, scallop_height_mm - tolerance_mm)?;
+    let plan = SurfacePlan {
+        index: &index,
+        r,
+        tol: tolerance_mm,
+        l_max: (8.0 * r * tolerance_mm).sqrt(),
+        min_step: 0.25 * tolerance_mm,
+        cusp_target: scallop_height_mm - tolerance_mm,
+    };
+    let runs = match strategy {
+        SurfaceStrategy::ParallelRaster => {
+            raster_runs(&plan, region, params.stepover_mm.min(s_scallop))?
+        }
+        SurfaceStrategy::Waterline => {
+            waterline_runs(&plan, region, params.stepdown_mm.min(s_scallop))?
+        }
+    };
+    if runs.is_empty() {
+        return Err(CamError::impossible_tool(
+            "surface operation produced no toolpath inside the stock",
+        ));
+    }
+
+    let min_tip = runs
+        .iter()
+        .flatten()
+        .map(|p| p[2])
+        .fold(f64::INFINITY, f64::min);
+    if min_tip < stock.bottom_z {
+        return Err(CamError::impossible_tool(format!(
+            "surface toolpath tip Z {min_tip} is below stock bottom {}",
+            stock.bottom_z
+        )));
+    }
+    if stock.top_z - min_tip > tool.flute_length_mm {
+        return Err(CamError::invalid_input(
+            CTX,
+            format!(
+                "cut depth {} exceeds tool flute_length_mm {}",
+                stock.top_z - min_tip,
+                tool.flute_length_mm
+            ),
+        ));
+    }
+    let needed: usize = runs.iter().map(|r| r.len() + 2).sum();
+    if moves.len() + needed + 2 > MAX_SURFACE_MOVES {
+        return Err(CamError::resource_limit(format!(
+            "surface toolpath needs {} moves (limit {MAX_SURFACE_MOVES})",
+            moves.len() + needed + 2
+        )));
+    }
+
+    for run in &runs {
+        let [sx, sy, sz] = run[0];
+        moves.push(ToolMove::Rapid {
+            x: sx,
+            y: sy,
+            z: params.safe_z_mm,
+        });
+        moves.push(ToolMove::Linear {
+            x: sx,
+            y: sy,
+            z: sz,
+            feed: params.feed_z_mm_min,
+        });
+        for p in &run[1..] {
+            moves.push(ToolMove::Linear {
+                x: p[0],
+                y: p[1],
+                z: p[2],
+                feed: params.feed_xy_mm_min,
+            });
+        }
+        let [ex, ey, _] = run[run.len() - 1];
+        moves.push(ToolMove::Rapid {
+            x: ex,
+            y: ey,
+            z: params.safe_z_mm,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+/// Settings for [`simulate_and_verify_surface_gcode`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceBackplotConfig {
+    /// Cell size of the stock-material heightmap used for rapid-crash checks.
+    pub cell_mm: f64,
+    /// Maximum spacing of the samples along every move.
+    pub sample_step_mm: f64,
+    /// Penetration of the target surface allowed before a gouge is reported.
+    pub gouge_tol_mm: f64,
+    /// Largest accepted surface error along contact moves.
+    pub max_surface_error_mm: f64,
+}
+
+impl Default for SurfaceBackplotConfig {
+    fn default() -> Self {
+        Self {
+            cell_mm: 0.25,
+            sample_step_mm: 0.05,
+            gouge_tol_mm: 0.01,
+            max_surface_error_mm: 0.02,
+        }
+    }
+}
+
+/// Measurements from [`analyze_surface_gcode`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurfaceBackplotReport {
+    pub rapid_move_count: usize,
+    pub cut_move_count: usize,
+    /// `G01` moves that start and end in surface contact (`|gap| <= max_surface_error`).
+    pub contact_move_count: usize,
+    pub samples_checked: usize,
+    /// `G01` moves that penetrate the surface by more than `gouge_tol_mm`.
+    pub gouge_count: usize,
+    /// `G00` moves that penetrate the surface or cut remaining stock material.
+    pub rapid_crash_count: usize,
+    /// Deepest penetration of the target surface over all samples (0 if none).
+    pub max_gouge_mm: f64,
+    /// Largest `|gap|` along contact moves (ball: `|dist(centre, mesh) - R|`; flat end:
+    /// `|tip_z - drop_cutter_z|`).
+    pub max_surface_error_mm: f64,
+    /// Sample at which `max_surface_error_mm` was measured.
+    pub max_surface_error_at: Option<[f64; 3]>,
+    pub min_tip_z_mm: f64,
+    pub first_gouge: Option<[f64; 3]>,
+    pub first_rapid_crash: Option<[f64; 3]>,
+}
+
+/// Samples every move of an RS-274 program against the target surface mesh and the
+/// stock, and reports gouges, rapid crashes and surface error without failing on them.
+/// Use [`simulate_and_verify_surface_gcode`] to fail closed.
+pub fn analyze_surface_gcode(
+    gcode_text: &str,
+    stock: &StockSpec,
+    tool: &ToolSpec,
+    mesh: &SurfaceMesh,
+    cfg: &SurfaceBackplotConfig,
+) -> Result<SurfaceBackplotReport, CamError> {
+    const CTX: &str = "analyze_surface_gcode";
+    if !cfg.cell_mm.is_finite()
+        || !cfg.sample_step_mm.is_finite()
+        || !cfg.gouge_tol_mm.is_finite()
+        || !cfg.max_surface_error_mm.is_finite()
+    {
+        return Err(CamError::non_finite("SurfaceBackplotConfig"));
+    }
+    if cfg.cell_mm <= 0.0
+        || cfg.sample_step_mm <= 0.0
+        || cfg.gouge_tol_mm <= 0.0
+        || cfg.max_surface_error_mm <= 0.0
+    {
+        return Err(CamError::invalid_input(
+            "SurfaceBackplotConfig",
+            "cell_mm, sample_step_mm, gouge_tol_mm and max_surface_error_mm must be > 0",
+        ));
+    }
+    if !stock.min_x.is_finite()
+        || !stock.max_x.is_finite()
+        || !stock.min_y.is_finite()
+        || !stock.max_y.is_finite()
+        || !stock.top_z.is_finite()
+        || !stock.bottom_z.is_finite()
+        || stock.max_x <= stock.min_x
+        || stock.max_y <= stock.min_y
+        || stock.top_z <= stock.bottom_z
+    {
+        return Err(CamError::invalid_input("StockSpec", "invalid stock bounds"));
+    }
+    if tool.tool_number == 0 || !tool.diameter_mm.is_finite() || tool.diameter_mm <= 0.0 {
+        return Err(CamError::invalid_input(
+            "ToolSpec",
+            "invalid tool specification",
+        ));
+    }
+    let index = SurfaceIndex::new(mesh)?;
+    let program = parse_gcode_rs274(gcode_text)?;
+
+    let width = stock.max_x - stock.min_x;
+    let height = stock.max_y - stock.min_y;
+    let nxf = (width / cfg.cell_mm).ceil().max(1.0);
+    let nyf = (height / cfg.cell_mm).ceil().max(1.0);
+    if nxf * nyf > MAX_BACKPLOT_CELLS as f64 {
+        return Err(CamError::resource_limit(format!(
+            "surface backplot grid {nxf}x{nyf} exceeds {MAX_BACKPLOT_CELLS} cells"
+        )));
+    }
+    let (nx, ny) = (nxf as usize, nyf as usize);
+    let mut material = MaterialMap {
+        grid: MaterialGrid {
+            min_x: stock.min_x,
+            min_y: stock.min_y,
+            dx: width / nx as f64,
+            dy: height / ny as f64,
+            nx,
+            ny,
+        },
+        top_z: stock.top_z,
+        h: vec![stock.top_z; nx * ny],
+    };
+
+    let r = tool.radius_mm();
+    let band = GAP_QUERY_BAND_MM.max(4.0 * cfg.max_surface_error_mm);
+    let signed_gap = |p: [f64; 3]| -> f64 {
+        match tool.profile {
+            ToolProfile::BallNose => index
+                .distance_to_point([p[0], p[1], p[2] + r], r + band)
+                .map_or(f64::INFINITY, |d| d - r),
+            ToolProfile::FlatEndMill => index
+                .flat_tip_z(r, p[0], p[1])
+                .map_or(f64::INFINITY, |z| p[2] - z),
+        }
+    };
+
+    let mut rep = SurfaceBackplotReport {
+        rapid_move_count: 0,
+        cut_move_count: 0,
+        contact_move_count: 0,
+        samples_checked: 0,
+        gouge_count: 0,
+        rapid_crash_count: 0,
+        max_gouge_mm: 0.0,
+        max_surface_error_mm: 0.0,
+        max_surface_error_at: None,
+        min_tip_z_mm: f64::INFINITY,
+        first_gouge: None,
+        first_rapid_crash: None,
+    };
+    let mut cur: Option<([f64; 3], f64)> = None;
+    for (idx, mv) in program.moves.iter().enumerate() {
+        let (target, rapid) = match *mv {
+            ToolMove::Rapid { x, y, z } => ([x, y, z], true),
+            ToolMove::Linear { x, y, z, .. } => ([x, y, z], false),
+            ToolMove::SpindleOn { .. }
+            | ToolMove::SpindleOff
+            | ToolMove::ProgramEnd
+            | ToolMove::CycleCancel => continue,
+            ToolMove::ArcCw { .. }
+            | ToolMove::ArcCcw { .. }
+            | ToolMove::DrillStandard { .. }
+            | ToolMove::DrillPeck { .. } => {
+                return Err(CamError::invalid_input(
+                    CTX,
+                    format!(
+                        "move {idx}: arcs and canned cycles are not supported by 3-axis surface verification"
+                    ),
+                ));
+            }
+        };
+        if rapid {
+            rep.rapid_move_count += 1;
+        } else {
+            rep.cut_move_count += 1;
+        }
+        let (start, start_gap) = cur.unwrap_or((target, f64::INFINITY));
+        let len = norm(sub(target, start));
+        let n = (len / cfg.sample_step_mm).ceil().max(1.0);
+        if rep.samples_checked as f64 + n > MAX_BACKPLOT_SAMPLES as f64 {
+            return Err(CamError::resource_limit(format!(
+                "surface backplot exceeds {MAX_BACKPLOT_SAMPLES} samples"
+            )));
+        }
+        let n = n as usize;
+        rep.samples_checked += n;
+        let mut seg_err = start_gap.abs();
+        let mut seg_err_at = start;
+        let mut end_gap = f64::INFINITY;
+        let mut flagged = false;
+        for i in 1..=n {
+            let t = i as f64 / n as f64;
+            let p = add(start, scale(sub(target, start), t));
+            rep.min_tip_z_mm = rep.min_tip_z_mm.min(p[2]);
+            let gap = signed_gap(p);
+            end_gap = gap;
+            if gap.abs() > seg_err {
+                seg_err = gap.abs();
+                seg_err_at = p;
+            }
+            let penetration = -gap;
+            if penetration > rep.max_gouge_mm {
+                rep.max_gouge_mm = penetration;
+            }
+            if rapid {
+                let crash = penetration > cfg.gouge_tol_mm
+                    || material.rapid_hits(p, r, tool.profile, cfg.gouge_tol_mm);
+                if crash && !flagged {
+                    flagged = true;
+                    rep.rapid_crash_count += 1;
+                    rep.first_rapid_crash.get_or_insert(p);
+                }
+            } else {
+                if penetration > cfg.gouge_tol_mm && !flagged {
+                    flagged = true;
+                    rep.gouge_count += 1;
+                    rep.first_gouge.get_or_insert(p);
+                }
+                material.cut(p, r, tool.profile);
+            }
+        }
+        let contact = |g: f64| g.abs() <= cfg.max_surface_error_mm;
+        if !rapid && cur.is_some() && contact(start_gap) && contact(end_gap) {
+            rep.contact_move_count += 1;
+            if seg_err > rep.max_surface_error_mm {
+                rep.max_surface_error_mm = seg_err;
+                rep.max_surface_error_at = Some(seg_err_at);
+            }
+        }
+        cur = Some((target, end_gap));
+    }
+    if rep.cut_move_count == 0 {
+        return Err(CamError::VerificationFailed {
+            detail: "program contains no cutting moves".to_string(),
+        });
+    }
+    Ok(rep)
+}
+
+/// Fail-closed 3-axis verification: runs [`analyze_surface_gcode`] and returns an error
+/// on any gouge, rapid crash, missing surface contact or surface error above
+/// `cfg.max_surface_error_mm`.
+pub fn simulate_and_verify_surface_gcode(
+    gcode_text: &str,
+    stock: &StockSpec,
+    tool: &ToolSpec,
+    mesh: &SurfaceMesh,
+    cfg: &SurfaceBackplotConfig,
+) -> Result<SurfaceBackplotReport, CamError> {
+    let rep = analyze_surface_gcode(gcode_text, stock, tool, mesh, cfg)?;
+    if rep.gouge_count > 0 {
+        let [x, y, z] = rep.first_gouge.unwrap_or_default();
+        return Err(CamError::GougeDetected {
+            x,
+            y,
+            z,
+            excess_mm: rep.max_gouge_mm,
+            detail: format!(
+                "{} cutting move(s) penetrate the target surface by more than {} mm",
+                rep.gouge_count, cfg.gouge_tol_mm
+            ),
+        });
+    }
+    if rep.rapid_crash_count > 0 {
+        let [x, y, z] = rep.first_rapid_crash.unwrap_or_default();
+        return Err(CamError::RapidCrashDetected {
+            x,
+            y,
+            z,
+            detail: format!(
+                "{} rapid move(s) hit the surface or remaining stock",
+                rep.rapid_crash_count
+            ),
+        });
+    }
+    if rep.contact_move_count == 0 {
+        return Err(CamError::VerificationFailed {
+            detail: "no cutting move follows the target surface".to_string(),
+        });
+    }
+    if rep.max_surface_error_mm > cfg.max_surface_error_mm {
+        return Err(CamError::VerificationFailed {
+            detail: format!(
+                "surface error {:.5} mm exceeds {:.5} mm",
+                rep.max_surface_error_mm, cfg.max_surface_error_mm
+            ),
+        });
+    }
+    Ok(rep)
+}
+
+/// Cell layout of the stock-material heightmap.
+struct MaterialGrid {
+    min_x: f64,
+    min_y: f64,
+    dx: f64,
+    dy: f64,
+    nx: usize,
+    ny: usize,
+}
+
+impl MaterialGrid {
+    /// Visits every cell centre under the tool footprint with the envelope bottom Z.
+    fn footprint(&self, p: [f64; 3], r: f64, profile: ToolProfile, mut f: impl FnMut(usize, f64)) {
+        let span = |v: f64, lo: f64, d: f64, n: usize| -> Option<(usize, usize)> {
+            let a = ((v - r - lo) / d - 0.5).ceil().max(0.0);
+            let b = ((v + r - lo) / d - 0.5).floor();
+            (b >= 0.0 && a <= b && a < n as f64).then(|| (a as usize, (b as usize).min(n - 1)))
+        };
+        let (Some((ix0, ix1)), Some((iy0, iy1))) = (
+            span(p[0], self.min_x, self.dx, self.nx),
+            span(p[1], self.min_y, self.dy, self.ny),
+        ) else {
+            return;
+        };
+        let r2 = r * r;
+        for iy in iy0..=iy1 {
+            let cy = self.min_y + (iy as f64 + 0.5) * self.dy - p[1];
+            for ix in ix0..=ix1 {
+                let cx = self.min_x + (ix as f64 + 0.5) * self.dx - p[0];
+                let rho2 = cx * cx + cy * cy;
+                if rho2 > r2 {
+                    continue;
+                }
+                let env = match profile {
+                    ToolProfile::BallNose => p[2] + r - (r2 - rho2).sqrt(),
+                    ToolProfile::FlatEndMill => p[2],
+                };
+                f(iy * self.nx + ix, env);
+            }
+        }
+    }
+}
+
+/// Remaining stock top surface as a heightmap of tool-envelope cuts.
+struct MaterialMap {
+    grid: MaterialGrid,
+    top_z: f64,
+    h: Vec<f64>,
+}
+
+impl MaterialMap {
+    fn cut(&mut self, p: [f64; 3], r: f64, profile: ToolProfile) {
+        if p[2] >= self.top_z {
+            return;
+        }
+        let h = &mut self.h;
+        self.grid.footprint(p, r, profile, |c, env| {
+            if env < h[c] {
+                h[c] = env;
+            }
+        });
+    }
+
+    fn rapid_hits(&self, p: [f64; 3], r: f64, profile: ToolProfile, tol: f64) -> bool {
+        if p[2] >= self.top_z {
+            return false;
+        }
+        let mut hit = false;
+        self.grid.footprint(p, r, profile, |c, env| {
+            if env < self.h[c] - tol {
+                hit = true;
+            }
+        });
+        hit
+    }
+}
