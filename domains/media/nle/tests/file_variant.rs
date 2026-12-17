@@ -15,8 +15,8 @@ use mediaio::{
 };
 use nle::{
     AssetMediaVariant, FileVariantDecoder, FileVariantError, FileVariantSpec, FrameAudioSink,
-    FrameSource, NleTimeline, ProxyAssetRegistry, RelinkError, RenderedFrame, ResolutionTier,
-    StreamingPreview, StreamingRenderPipeline,
+    FrameCache, FrameSource, NleTimeline, ProxyAssetRegistry, RelinkError, RenderedFrame,
+    ResolutionTier, StreamingPreview, StreamingRenderPipeline,
 };
 use std::{
     path::{Path, PathBuf},
@@ -632,4 +632,309 @@ fn bad_files_and_frames_fail_without_replacing_a_good_binding() {
     let out = render(&mut preview, &tl, ResolutionTier::Proxy720p);
     check_render(&out, PROXY, &good, "after refusals");
     assert_eq!(preview.source_mut().revision(ASSET), Some(1));
+}
+
+/// Decodes `frames` of `variant` in order (every jump is a seek that reopens
+/// the container) and checks each against `file`.
+fn assert_decodes(
+    decoder: &mut FileVariantDecoder,
+    variant: &AssetMediaVariant,
+    file: &Written,
+    frames: &[u64],
+    what: &str,
+) {
+    for &frame in frames {
+        let rgba = decoder
+            .decode_frame(variant, frame, PROXY.0, PROXY.1)
+            .unwrap_or_else(|e| panic!("{what}: frame {frame}: {e}"));
+        assert_picture(&rgba, PROXY, file, frame, &format!("{what} frame {frame}"));
+    }
+}
+
+#[test]
+fn path_indirection_is_refused_and_a_bound_file_survives_path_replacement() {
+    let dir = TempDir::new("pin");
+    let good = write_mkv(&dir.file("proxy.mkv"), PROXY, PROXY_BASE, FRAMES);
+    let other = write_mkv(&dir.file("other.mkv"), PROXY, 300, FRAMES);
+    let untrusted = |e: &FileVariantError| matches!(e, FileVariantError::UntrustedPath(_));
+
+    let tl = edit();
+    let mut preview = preview(&tl);
+    preview
+        .relink_file(ASSET, ResolutionTier::Proxy720p, &good.path)
+        .unwrap();
+
+    // `..` and a directory are refused before anything is opened.
+    std::fs::create_dir_all(dir.file("sub")).unwrap();
+    let dotdot = dir.path.join("sub").join("..").join("other.mkv");
+    refuse(&mut preview, &good, &dotdot, "`..` component", untrusted);
+    refuse(
+        &mut preview,
+        &good,
+        &dir.file("sub"),
+        "directory",
+        untrusted,
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // A symbolic link to a valid file, and a valid file reached through a
+        // symbolically linked directory.
+        let link = dir.file("link.mkv");
+        symlink(&other.path, &link).unwrap();
+        refuse(&mut preview, &good, &link, "file symlink", untrusted);
+        std::fs::create_dir_all(dir.file("real")).unwrap();
+        std::fs::copy(&other.path, dir.path.join("real").join("clip.mkv")).unwrap();
+        // The same file through the real directory is accepted.
+        let mut decoder = FileVariantDecoder::new(DecodeLimits::standard_4k());
+        let direct = decoder
+            .open(&dir.path.join("real").join("clip.mkv"), spec(PROXY))
+            .expect("real directory");
+        assert_decodes(&mut decoder, &direct, &other, &[0, 5], "real directory");
+        symlink(dir.file("real"), dir.file("alias")).unwrap();
+        let via_alias = dir.path.join("alias").join("clip.mkv");
+        refuse(
+            &mut preview,
+            &good,
+            &via_alias,
+            "directory symlink",
+            untrusted,
+        );
+        assert!(matches!(
+            decoder.open(&via_alias, spec(PROXY)),
+            Err(FileVariantError::UntrustedPath(why)) if why.contains("alias")
+        ));
+        assert_eq!(decoder.len(), 1, "nothing bound through a symlink");
+    }
+
+    // Bind a copy of `good`, then replace that path on disk. Later seeks must
+    // still read the validated file. (The unit test
+    // `rewind_after_path_replacement_reopens_the_pinned_file` covers the
+    // reopen that follows validation.)
+    let bound_path = dir.file("bound.mkv");
+    std::fs::copy(&good.path, &bound_path).unwrap();
+    let mut decoder = FileVariantDecoder::new(DecodeLimits::standard_4k());
+    let bound = decoder.open(&bound_path, spec(PROXY)).unwrap();
+    assert_decodes(&mut decoder, &bound, &good, &[0, 1], "before replacement");
+
+    let replaced = std::fs::rename(&other.path, &bound_path);
+    #[cfg(windows)]
+    assert!(replaced.is_err(), "a bound file cannot be replaced");
+    #[cfg(unix)]
+    {
+        replaced.expect("rename over the bound path");
+        assert_decodes(
+            &mut decoder,
+            &bound,
+            &good,
+            &[6, 2, 7, 0, 3],
+            "after rename over the path",
+        );
+        // Now make the path a symbolic link to yet another file.
+        let third = write_mkv(&dir.file("third.mkv"), PROXY, 400, FRAMES);
+        std::fs::remove_file(&bound_path).unwrap();
+        std::os::unix::fs::symlink(&third.path, &bound_path).unwrap();
+        assert_decodes(
+            &mut decoder,
+            &bound,
+            &good,
+            &[5, 1, 4],
+            "after the path became a symlink",
+        );
+        assert_eq!(decoder.path(bound.media_id), Some(bound_path.as_path()));
+        // A fresh open of the replaced path is refused.
+        assert!(matches!(
+            decoder.open(&bound_path, spec(PROXY)),
+            Err(FileVariantError::UntrustedPath(_))
+        ));
+    }
+}
+
+#[test]
+fn every_frame_interval_must_be_a_rounded_frame_period() {
+    let dir = TempDir::new("interval");
+    let good = write_mkv(&dir.file("proxy.mkv"), PROXY, PROXY_BASE, FRAMES);
+    let tl = edit();
+    let mut preview = preview(&tl);
+    preview
+        .relink_file(ASSET, ResolutionTier::Proxy720p, &good.path)
+        .unwrap();
+    let ms = |name: &str, pts: &[i64]| {
+        write_mkv_with(&dir.file(name), PROXY, 200, 1000, pts, bt709_limited())
+    };
+
+    // Every timestamp is within one millisecond of i * 33.3 ms, but frame 2
+    // comes only 32 ms after frame 1.
+    let jitter = ms("jitter.mkv", &[0, 34, 66, 100, 133, 167, 200, 233]);
+    refuse(
+        &mut preview,
+        &good,
+        &jitter.path,
+        "32 ms interval",
+        |e| matches!(e, FileVariantError::Cadence(why) if why.contains("frame 2 is 32 ticks after frame 1")),
+    );
+    // Every interval is a valid 34 ms, but the clock drifts by frame 2.
+    let drift = ms("drift.mkv", &[0, 34, 68, 102, 136, 170, 204, 238]);
+    refuse(
+        &mut preview,
+        &good,
+        &drift.path,
+        "drift",
+        |e| matches!(e, FileVariantError::Cadence(why) if why.contains("frame 2 at pts 68")),
+    );
+
+    // Rounding every timestamp down is as valid as rounding to nearest.
+    let floor = [0, 33, 66, 100, 133, 166, 200, 233];
+    let floored = ms("floor.mkv", &floor);
+    preview
+        .relink_file(ASSET, ResolutionTier::Proxy720p, &floored.path)
+        .expect("floor-rounded timestamps");
+    let variant = preview
+        .source_mut()
+        .variant(ASSET, ResolutionTier::Proxy720p)
+        .unwrap();
+    let decoder = preview.source_mut().decoder_mut();
+    assert_eq!(decoder.frame_pts(variant.media_id).unwrap(), floor);
+    assert_decodes(decoder, &variant, &floored, &[0, 7, 2, 3], "floor-rounded");
+}
+
+#[test]
+fn relinking_keeps_a_published_file_that_another_asset_still_shares() {
+    const SHARER: u32 = 8;
+    let dir = TempDir::new("shared");
+    let proxy = write_mkv(&dir.file("proxy.mkv"), PROXY, PROXY_BASE, FRAMES);
+    let regenerated = write_mkv(&dir.file("proxy_v2.mkv"), PROXY, RELINK_BASE, FRAMES);
+    let other = write_mkv(&dir.file("other.mkv"), PROXY, 300, FRAMES);
+    let tier = ResolutionTier::Proxy720p;
+    let tl = edit();
+    let mut preview = preview(&tl);
+    preview
+        .source_mut()
+        .declare_asset(SHARER, u64::from(FRAMES))
+        .unwrap();
+
+    preview.relink_file(ASSET, tier, &proxy.path).unwrap();
+    let shared = preview.source_mut().variant(ASSET, tier).unwrap();
+    preview.relink_tier(SHARER, tier, shared).unwrap();
+    assert!(preview.source_mut().binds_media(shared.media_id));
+
+    // Relink the first asset: the shared file stays open for the second.
+    let report = preview.relink_file(ASSET, tier, &regenerated.path).unwrap();
+    assert_eq!(report.previous, Some(shared));
+    let fresh = preview.source_mut().variant(ASSET, tier).unwrap();
+    let registry = preview.source_mut();
+    assert_eq!(registry.variant(SHARER, tier), Some(shared));
+    assert_eq!(
+        registry.decoder_mut().path(shared.media_id),
+        Some(proxy.path.as_path()),
+        "a file still bound elsewhere stays open"
+    );
+    assert_eq!(registry.decoder_mut().len(), 2);
+    for frame in [5, 0, 7] {
+        let rgba = registry
+            .decode_tier(SHARER, tier, frame, PROXY.0, PROXY.1)
+            .unwrap_or_else(|e| panic!("shared binding broken: {e}"));
+        assert_picture(&rgba, PROXY, &proxy, frame, "sharer");
+        let rgba = registry
+            .decode_tier(ASSET, tier, frame, PROXY.0, PROXY.1)
+            .unwrap();
+        assert_picture(&rgba, PROXY, &regenerated, frame, "relinked asset");
+    }
+
+    // Relinking its last holder closes it.
+    preview.relink_file(SHARER, tier, &other.path).unwrap();
+    let theirs = preview.source_mut().variant(SHARER, tier).unwrap();
+    let registry = preview.source_mut();
+    assert!(!registry.binds_media(shared.media_id));
+    assert_eq!(registry.decoder_mut().path(shared.media_id), None);
+    assert_eq!(registry.decoder_mut().len(), 2);
+
+    // A published file whose last binding is replaced through relink_tier is
+    // closed by the next relink_file, while the file now shared stays open.
+    preview.relink_tier(SHARER, tier, fresh).unwrap();
+    assert_eq!(preview.source_mut().decoder_mut().len(), 2);
+    preview.relink_file(ASSET, tier, &other.path).unwrap();
+    let registry = preview.source_mut();
+    assert_eq!(registry.decoder_mut().path(theirs.media_id), None);
+    assert_eq!(
+        registry.decoder_mut().path(fresh.media_id),
+        Some(regenerated.path.as_path())
+    );
+    assert_eq!(registry.decoder_mut().len(), 2);
+    let rgba = registry
+        .decode_tier(SHARER, tier, 3, PROXY.0, PROXY.1)
+        .unwrap();
+    assert_picture(&rgba, PROXY, &regenerated, 3, "sharer after relink_tier");
+    let rgba = registry
+        .decode_tier(ASSET, tier, 3, PROXY.0, PROXY.1)
+        .unwrap();
+    assert_picture(&rgba, PROXY, &other, 3, "asset after final relink");
+}
+
+#[test]
+fn a_validated_file_refused_at_publication_is_closed() {
+    const OTHER_ASSET: u32 = 8;
+    let dir = TempDir::new("publish");
+    let file = write_mkv(&dir.file("proxy.mkv"), PROXY, PROXY_BASE, FRAMES);
+    let tl = edit();
+    let mut preview = preview(&tl);
+    let registry = preview.source_mut();
+    registry
+        .declare_asset(OTHER_ASSET, u64::from(FRAMES))
+        .unwrap();
+    // Full media of a 4:3 aspect ratio, bound without any file behind it, so
+    // a 16:9 proxy passes file validation and is then refused by relink_tier.
+    let four_three = AssetMediaVariant {
+        media_id: 9_999,
+        frame_count: u64::from(FRAMES),
+        fps: FPS,
+        width: 480,
+        height: 360,
+    };
+    let mut scratch = FrameCache::new(4, BUDGET).unwrap();
+    registry
+        .relink_tier(
+            OTHER_ASSET,
+            ResolutionTier::Full4K,
+            four_three,
+            &mut scratch,
+        )
+        .unwrap();
+    let revision = registry.revision(OTHER_ASSET);
+    assert!(registry.decoder_mut().is_empty());
+
+    let err = preview
+        .relink_file(OTHER_ASSET, ResolutionTier::Proxy720p, &file.path)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FileVariantError::Relink(RelinkError::InvalidDimensions(
+            OTHER_ASSET,
+            "proxy and full media differ in aspect ratio"
+        ))
+    );
+    let registry = preview.source_mut();
+    assert!(
+        registry.decoder_mut().is_empty(),
+        "the validated file is closed after the refusal"
+    );
+    assert_eq!(
+        registry.variant(OTHER_ASSET, ResolutionTier::Proxy720p),
+        None
+    );
+    assert_eq!(registry.revision(OTHER_ASSET), revision);
+
+    // The same file then publishes for an asset without conflicting media and
+    // gets ID 2, so the refused attempt did open the file and take ID 1.
+    let report = preview
+        .relink_file(ASSET, ResolutionTier::Proxy720p, &file.path)
+        .unwrap();
+    assert_eq!(report.revision, 1);
+    let variant = preview
+        .source_mut()
+        .variant(ASSET, ResolutionTier::Proxy720p)
+        .unwrap();
+    assert_eq!(variant.media_id, 2);
+    assert_eq!(preview.source_mut().decoder_mut().len(), 1);
 }

@@ -336,6 +336,17 @@ impl<D: VariantDecoder> ProxyAssetRegistry<D> {
         self.assets.get(&asset_id)?.get(tier).copied()
     }
 
+    /// Whether any asset tier is bound to `media_id`.
+    #[must_use]
+    pub fn binds_media(&self, media_id: u64) -> bool {
+        self.assets.values().any(|b| {
+            [b.full, b.proxy]
+                .iter()
+                .flatten()
+                .any(|v| v.media_id == media_id)
+        })
+    }
+
     /// Declared assets that lack media at `tier`, in id order. Empty means a
     /// render at that tier will not fail for want of media.
     #[must_use]
