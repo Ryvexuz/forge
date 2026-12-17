@@ -1517,6 +1517,48 @@ fn truncate(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Renders a composited multi-layer [`crate::studio_shell::ImageDocument`] preview
+/// into `rect` on `fb`, downsampling cleanly when the document exceeds `rect`.
+pub fn render_image_doc_preview(
+    fb: &mut StudioFramebuffer,
+    rect: UiRect,
+    doc: &crate::studio_shell::ImageDocument,
+    accent: u32,
+) -> Result<(), crate::studio_shell::ImageDocError> {
+    if rect.w <= 0 || rect.h <= 0 {
+        return Ok(());
+    }
+    let pixels = doc.composite_rgba8_pixels()?;
+    let src_w = doc.width() as usize;
+    let src_h = doc.height() as usize;
+    let fb_w = fb.width();
+    let fb_h = fb.height();
+    let dst_w = rect.w as usize;
+    let dst_h = rect.h as usize;
+    let fb_pixels = fb.pixels_mut();
+
+    for dy in 0..dst_h {
+        let py = rect.y + dy as i32;
+        if py < 0 || py as usize >= fb_h {
+            continue;
+        }
+        let sy = (dy * src_h) / dst_h;
+        let src_row = sy * src_w;
+        let dst_row = py as usize * fb_w;
+        for dx in 0..dst_w {
+            let px = rect.x + dx as i32;
+            if px < 0 || px as usize >= fb_w {
+                continue;
+            }
+            let sx = (dx * src_w) / dst_w;
+            let [r, g, b, _] = pixels[src_row + sx];
+            fb_pixels[dst_row + px as usize] = rgb(r, g, b);
+        }
+    }
+    fb.stroke_rounded_rect(rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2, 2, accent);
+    Ok(())
+}
+
 /// Resolves a scratch output path via `foundation::native::resolve_scratch_dir`.
 pub fn resolve_scratch_file(filename: &str) -> PathBuf {
     foundation::native::resolve_scratch_dir(None).join(filename)

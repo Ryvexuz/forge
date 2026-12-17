@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::board::{check_finite, check_pos_finite, Layer, PadLayers, PadShape, PcbBoard};
-use crate::drc::{enforce_drc, DesignRules};
+use crate::board::{
+    FootprintPlacement, Geom2D, Layer, PadLayers, PadShape, PcbBoard, ResolvedPad, check_finite,
+    check_pos_finite, dist_point_point, geom_distance,
+};
+use crate::drc::{DesignRules, enforce_drc};
 use crate::error::EdaError;
+use crate::schematic::{NetId, Schematic};
 
 const GERBER_SCALE: f64 = 1_000_000.0; // FSLAX36Y36 in mm => 1e-6 mm per unit
 
@@ -25,6 +29,13 @@ pub struct ParsedGerber {
     pub unit_mm: bool,
     pub primitives: Vec<GerberPrimitive>,
     pub aperture_count: usize,
+    pub file_attributes: BTreeMap<String, String>,
+}
+
+impl ParsedGerber {
+    pub fn file_function(&self) -> Option<&str> {
+        self.file_attributes.get("FileFunction").map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +142,13 @@ struct LayerExportInput<'a> {
 }
 
 fn export_single_gerber(input: &LayerExportInput<'_>) -> Result<String, EdaError> {
+    export_single_gerber_with_x2(input, None)
+}
+
+fn export_single_gerber_with_x2(
+    input: &LayerExportInput<'_>,
+    file_function: Option<&str>,
+) -> Result<String, EdaError> {
     let mut apertures: BTreeMap<ApertureKey, u32> = BTreeMap::new();
     let mut keys = BTreeSet::new();
 
@@ -148,6 +166,12 @@ fn export_single_gerber(input: &LayerExportInput<'_>) -> Result<String, EdaError
     }
 
     let mut out = String::new();
+    if let Some(func) = file_function {
+        out.push_str("%TF.GenerationSoftware,Broadsword,eda-pcb,0.1.0*%\n");
+        let _ = writeln!(out, "%TF.FileFunction,{func}*%");
+        out.push_str("%TF.Part,Single*%\n");
+        out.push_str("%TF.SameCoordinates,Original*%\n");
+    }
     out.push_str("%FSLAX36Y36*%\n");
     out.push_str("%MOMM*%\n");
     out.push_str("%LPD*%\n");
@@ -196,7 +220,10 @@ pub fn export_outline(board: &PcbBoard) -> Result<String, EdaError> {
     check_pos_finite(w, "board width")?;
     check_pos_finite(h, "board height")?;
     if encode_gerber_coord(w)? == 0 || encode_gerber_coord(h)? == 0 {
-        return Err(EdaError::invalid_input("outline", "edge below coordinate resolution"));
+        return Err(EdaError::invalid_input(
+            "outline",
+            "edge below coordinate resolution",
+        ));
     }
     let points = [[0., 0.], [w, 0.], [w, h], [0., h], [0., 0.]];
     export_single_gerber(&LayerExportInput {
@@ -302,6 +329,13 @@ pub fn export_fab_files_with_rules(
 }
 
 fn export_excellon(hits: &[DrillHit]) -> Result<String, EdaError> {
+    export_excellon_tagged(hits, None)
+}
+
+fn export_excellon_tagged(
+    hits: &[DrillHit],
+    plating_type: Option<&str>,
+) -> Result<String, EdaError> {
     let mut by_tool: BTreeMap<u64, Vec<&DrillHit>> = BTreeMap::new();
     for hit in hits {
         check_finite(hit.x_mm, "drill.x_mm")?;
@@ -314,6 +348,9 @@ fn export_excellon(hits: &[DrillHit]) -> Result<String, EdaError> {
     let mut out = String::new();
     out.push_str("M48\n");
     out.push_str("METRIC,TZ\n");
+    if let Some(tag) = plating_type {
+        let _ = writeln!(out, ";TYPE={tag}");
+    }
 
     let mut tool_ids: BTreeMap<u64, u32> = BTreeMap::new();
     for (idx, &qd) in by_tool.keys().enumerate() {
@@ -358,6 +395,7 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
     let mut cur_x: f64 = 0.0;
     let mut cur_y: f64 = 0.0;
     let mut primitives = Vec::new();
+    let mut file_attributes: BTreeMap<String, String> = BTreeMap::new();
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_num = idx + 1;
@@ -396,6 +434,18 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
                 });
             } else if inner == "LPD" {
                 seen_lpd = true;
+            } else if let Some(tf_body) = inner.strip_prefix("TF.") {
+                let (attr_name, attr_val) = match tf_body.split_once(',') {
+                    Some((name, val)) => (name, val),
+                    None => (tf_body, ""),
+                };
+                if attr_name.trim().is_empty() {
+                    return Err(EdaError::GerberFormat {
+                        line: line_num,
+                        detail: format!("empty Gerber X2 TF attribute name in `%{inner}*%`"),
+                    });
+                }
+                file_attributes.insert(attr_name.to_string(), attr_val.to_string());
             } else if let Some(add_body) = inner.strip_prefix("ADD") {
                 let (d_code, shape) = parse_gerber_add(add_body, line_num)?;
                 if apertures.insert(d_code, shape).is_some() {
@@ -450,8 +500,7 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
         }
 
         if stmt.starts_with('X') || stmt.starts_with('Y') {
-            let (nx, ny, d_op) =
-                parse_gerber_coord_op(stmt, cur_x, cur_y, x_dec, y_dec, line_num)?;
+            let (nx, ny, d_op) = parse_gerber_coord_op(stmt, cur_x, cur_y, x_dec, y_dec, line_num)?;
             let d_code = active_aperture.ok_or_else(|| EdaError::GerberFormat {
                 line: line_num,
                 detail: "coordinate operation before selecting an aperture".to_string(),
@@ -513,6 +562,7 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
         unit_mm,
         primitives,
         aperture_count: apertures.len(),
+        file_attributes,
     })
 }
 
@@ -1174,13 +1224,1812 @@ fn verify_drills(
         };
         if best_err > tol_mm {
             return Err(EdaError::RoundTripMismatch {
-                detail: format!(
-                    "drill hit mismatch error {best_err:.6} mm > tol {tol_mm:.6} mm"
-                ),
+                detail: format!("drill hit mismatch error {best_err:.6} mm > tol {tol_mm:.6} mm"),
             });
         }
         used[idx] = true;
         max_err = max_err.max(best_err);
     }
     Ok(max_err)
+}
+
+// --- Fab-Ready Gerber X2 / Mask / Silk / Paste / Drills / BOM / Centroid Package ---
+
+const FILE_FN_TOP_COPPER: &str = "Copper,L1,Top";
+const FILE_FN_BOTTOM_COPPER: &str = "Copper,L2,Bot";
+const FILE_FN_TOP_MASK: &str = "Soldermask,Top";
+const FILE_FN_BOTTOM_MASK: &str = "Soldermask,Bot";
+const FILE_FN_TOP_SILK: &str = "Legend,Top";
+const FILE_FN_BOTTOM_SILK: &str = "Legend,Bot";
+const FILE_FN_TOP_PASTE: &str = "Paste,Top";
+const FILE_FN_BOTTOM_PASTE: &str = "Paste,Bot";
+const FILE_FN_OUTLINE: &str = "Profile,NP";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FabPackageOptions {
+    pub solder_mask_expansion_mm: f64,
+    pub min_solder_mask_bridge_mm: f64,
+    pub enforce_mask_bridge: bool,
+    pub tent_vias: bool,
+    pub solder_paste_margin_mm: f64,
+    pub silk_stroke_width_mm: f64,
+    pub silk_text_height_mm: f64,
+    pub silk_to_mask_clearance_mm: f64,
+    pub outline_width_mm: f64,
+}
+
+impl Default for FabPackageOptions {
+    fn default() -> Self {
+        Self {
+            solder_mask_expansion_mm: 0.05,
+            min_solder_mask_bridge_mm: 0.10,
+            enforce_mask_bridge: true,
+            tent_vias: true,
+            solder_paste_margin_mm: 0.0,
+            silk_stroke_width_mm: 0.15,
+            silk_text_height_mm: 1.0,
+            silk_to_mask_clearance_mm: 0.15,
+            outline_width_mm: 0.10,
+        }
+    }
+}
+
+impl FabPackageOptions {
+    fn validate(&self) -> Result<(), EdaError> {
+        check_nonneg_finite_fab(
+            self.solder_mask_expansion_mm,
+            "options.solder_mask_expansion_mm",
+        )?;
+        check_nonneg_finite_fab(
+            self.min_solder_mask_bridge_mm,
+            "options.min_solder_mask_bridge_mm",
+        )?;
+        check_finite(
+            self.solder_paste_margin_mm,
+            "options.solder_paste_margin_mm",
+        )?;
+        check_pos_finite(self.silk_stroke_width_mm, "options.silk_stroke_width_mm")?;
+        check_pos_finite(self.silk_text_height_mm, "options.silk_text_height_mm")?;
+        check_nonneg_finite_fab(
+            self.silk_to_mask_clearance_mm,
+            "options.silk_to_mask_clearance_mm",
+        )?;
+        check_pos_finite(self.outline_width_mm, "options.outline_width_mm")?;
+        Ok(())
+    }
+}
+
+fn check_nonneg_finite_fab(v: f64, context: &str) -> Result<(), EdaError> {
+    check_finite(v, context)?;
+    if v < 0.0 {
+        return Err(EdaError::invalid_input(
+            context,
+            format!("{context} must be >= 0, got {v}"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskBridgeViolation {
+    pub layer: Layer,
+    pub opening_a: String,
+    pub opening_b: String,
+    pub location_mm: [f64; 2],
+    pub bridge_mm: f64,
+    pub required_mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FabPackage {
+    pub top_copper_gtl: String,
+    pub bottom_copper_gbl: String,
+    pub top_solder_mask_gts: String,
+    pub bottom_solder_mask_gbs: String,
+    pub top_silkscreen_gto: String,
+    pub bottom_silkscreen_gbo: String,
+    pub top_solder_paste_gtp: String,
+    pub bottom_solder_paste_gbp: String,
+    pub board_outline_gko: String,
+    pub pth_drill_excellon: String,
+    pub npth_drill_excellon: String,
+    pub bom_csv: String,
+    pub centroid_csv: String,
+}
+
+impl FabPackage {
+    /// Returns all package artifacts as `(filename, content)` pairs in deterministic order.
+    pub fn named_files(&self) -> Vec<(&'static str, &str)> {
+        vec![
+            ("top_copper.gtl", self.top_copper_gtl.as_str()),
+            ("bottom_copper.gbl", self.bottom_copper_gbl.as_str()),
+            ("top_mask.gts", self.top_solder_mask_gts.as_str()),
+            ("bottom_mask.gbs", self.bottom_solder_mask_gbs.as_str()),
+            ("top_silk.gto", self.top_silkscreen_gto.as_str()),
+            ("bottom_silk.gbo", self.bottom_silkscreen_gbo.as_str()),
+            ("top_paste.gtp", self.top_solder_paste_gtp.as_str()),
+            ("bottom_paste.gbp", self.bottom_solder_paste_gbp.as_str()),
+            ("board_outline.gko", self.board_outline_gko.as_str()),
+            ("drills_pth.drl", self.pth_drill_excellon.as_str()),
+            ("drills_npth.drl", self.npth_drill_excellon.as_str()),
+            ("bom.csv", self.bom_csv.as_str()),
+            ("centroid.csv", self.centroid_csv.as_str()),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FabPackageVerificationReport {
+    pub copper_top_draws: usize,
+    pub copper_top_flashes: usize,
+    pub copper_bottom_draws: usize,
+    pub copper_bottom_flashes: usize,
+    pub top_mask_openings: usize,
+    pub bottom_mask_openings: usize,
+    pub top_silk_primitives: usize,
+    pub bottom_silk_primitives: usize,
+    pub top_paste_flashes: usize,
+    pub bottom_paste_flashes: usize,
+    pub outline_draws: usize,
+    pub pth_drill_hits: usize,
+    pub npth_drill_hits: usize,
+    pub bom_rows: usize,
+    pub centroid_rows: usize,
+    pub silk_over_pad_violations: usize,
+    pub mask_bridge_violations: usize,
+    pub max_coord_error_mm: f64,
+}
+
+struct MaskOpeningSpec {
+    label: String,
+    net_id: Option<NetId>,
+    is_via: bool,
+    center: [f64; 2],
+    shape: PadShape,
+    geom: Geom2D,
+}
+
+fn mask_pair_requires_bridge(
+    a_via: bool,
+    a_net: Option<NetId>,
+    b_via: bool,
+    b_net: Option<NetId>,
+) -> bool {
+    // Two distinct component pads always require a solder mask bridge.
+    // An untented via adjacent to a pad/via on the *same* net is electrically
+    // common copper (via-in-pad / fanout), not a solder-bridge short hazard.
+    !((a_via || b_via) && a_net.is_some() && a_net == b_net)
+}
+
+fn expand_pad_shape(
+    shape: PadShape,
+    delta_per_side_mm: f64,
+    context: &str,
+) -> Result<PadShape, EdaError> {
+    let d2 = 2.0 * delta_per_side_mm;
+    let expanded = match shape {
+        PadShape::Circle { diameter_mm } => PadShape::Circle {
+            diameter_mm: diameter_mm + d2,
+        },
+        PadShape::Rect {
+            width_mm,
+            height_mm,
+        } => PadShape::Rect {
+            width_mm: width_mm + d2,
+            height_mm: height_mm + d2,
+        },
+        PadShape::Oblong {
+            width_mm,
+            height_mm,
+        } => PadShape::Oblong {
+            width_mm: width_mm + d2,
+            height_mm: height_mm + d2,
+        },
+    };
+    expanded.validate(context)?;
+    Ok(expanded)
+}
+
+fn collect_mask_openings(
+    board: &PcbBoard,
+    pads: &[ResolvedPad],
+    layer: Layer,
+    options: &FabPackageOptions,
+) -> Result<Vec<MaskOpeningSpec>, EdaError> {
+    let mut openings = Vec::new();
+    for pad in pads {
+        if !pad.layers.includes(layer) {
+            continue;
+        }
+        let shape = expand_pad_shape(
+            pad.shape,
+            options.solder_mask_expansion_mm,
+            "solder mask pad opening",
+        )?;
+        let center = [pad.x_mm, pad.y_mm];
+        openings.push(MaskOpeningSpec {
+            label: format!("pad {}.{}", pad.pin_ref.refdes, pad.pin_ref.pin),
+            net_id: pad.net_id,
+            is_via: false,
+            center,
+            shape,
+            geom: Geom2D::from_pad_shape(center, shape),
+        });
+    }
+    if !options.tent_vias {
+        for (idx, via) in board.vias.iter().enumerate() {
+            let base = PadShape::Circle {
+                diameter_mm: via.pad_diameter_mm,
+            };
+            let shape = expand_pad_shape(
+                base,
+                options.solder_mask_expansion_mm,
+                "solder mask via opening",
+            )?;
+            let center = [via.x_mm, via.y_mm];
+            openings.push(MaskOpeningSpec {
+                label: format!("via #{idx}"),
+                net_id: Some(via.net_id),
+                is_via: true,
+                center,
+                shape,
+                geom: Geom2D::from_pad_shape(center, shape),
+            });
+        }
+    }
+    Ok(openings)
+}
+
+/// Checks every pair of solder mask openings on both top and bottom layers for
+/// bridges narrower than `options.min_solder_mask_bridge_mm`.
+pub fn check_solder_mask_bridges(
+    board: &PcbBoard,
+    options: &FabPackageOptions,
+) -> Result<Vec<MaskBridgeViolation>, EdaError> {
+    options.validate()?;
+    let pads = board.resolved_pads()?;
+    let mut violations = Vec::new();
+    const BRIDGE_EPS: f64 = 1e-6;
+
+    for layer in [Layer::TopCopper, Layer::BottomCopper] {
+        let openings = collect_mask_openings(board, &pads, layer, options)?;
+        for i in 0..openings.len() {
+            for j in (i + 1)..openings.len() {
+                let a = &openings[i];
+                let b = &openings[j];
+                if !mask_pair_requires_bridge(a.is_via, a.net_id, b.is_via, b.net_id) {
+                    continue;
+                }
+                let bridge = geom_distance(a.geom, b.geom);
+                if bridge < options.min_solder_mask_bridge_mm - BRIDGE_EPS {
+                    violations.push(MaskBridgeViolation {
+                        layer,
+                        opening_a: a.label.clone(),
+                        opening_b: b.label.clone(),
+                        location_mm: [
+                            (a.center[0] + b.center[0]) * 0.5,
+                            (a.center[1] + b.center[1]) * 0.5,
+                        ],
+                        bridge_mm: bridge,
+                        required_mm: options.min_solder_mask_bridge_mm,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(violations)
+}
+
+/// Exports a full manufacturing-ready Gerber X2 + PTH/NPTH Excellon + BOM + Centroid package.
+///
+/// Always enforces DRC with orphan-trace detection enabled, and enforces solder mask
+/// bridge rules when `options.enforce_mask_bridge` is true.
+pub fn export_fab_package(
+    board: &PcbBoard,
+    schematic: Option<&Schematic>,
+    rules: &DesignRules,
+    options: &FabPackageOptions,
+) -> Result<FabPackage, EdaError> {
+    options.validate()?;
+    let strict_rules = rules.clone().with_orphan_trace_check(true);
+    enforce_drc(board, &strict_rules)?;
+
+    if options.enforce_mask_bridge {
+        let bridge_violations = check_solder_mask_bridges(board, options)?;
+        if !bridge_violations.is_empty() {
+            let preview: Vec<String> = bridge_violations
+                .iter()
+                .take(5)
+                .map(|v| {
+                    format!(
+                        "{:?} mask bridge {:.4} mm < {:.4} mm between {} and {}",
+                        v.layer, v.bridge_mm, v.required_mm, v.opening_a, v.opening_b
+                    )
+                })
+                .collect();
+            return Err(EdaError::DrcViolation {
+                violation_count: bridge_violations.len(),
+                detail: preview.join("; "),
+            });
+        }
+    }
+
+    let pads = board.resolved_pads()?;
+
+    // 1. Top & Bottom Copper (GTL / GBL) + PTH/NPTH Drills + Paste (GTP / GBP)
+    let mut top_copper = LayerExportInput {
+        traces: Vec::new(),
+        flashes: Vec::new(),
+    };
+    let mut bot_copper = LayerExportInput {
+        traces: Vec::new(),
+        flashes: Vec::new(),
+    };
+    let mut top_paste_flashes: Vec<([f64; 2], PadShape)> = Vec::new();
+    let mut bot_paste_flashes: Vec<([f64; 2], PadShape)> = Vec::new();
+    let mut pth_drills: Vec<DrillHit> = Vec::new();
+    let mut npth_drills: Vec<DrillHit> = Vec::new();
+
+    for trace in &board.traces {
+        match trace.layer {
+            Layer::TopCopper => top_copper
+                .traces
+                .push((&trace.start, &trace.end, trace.width_mm)),
+            Layer::BottomCopper => {
+                bot_copper
+                    .traces
+                    .push((&trace.start, &trace.end, trace.width_mm))
+            }
+        }
+    }
+
+    for pad in &pads {
+        check_finite(pad.x_mm, "pad.x_mm")?;
+        check_finite(pad.y_mm, "pad.y_mm")?;
+        let pos = [pad.x_mm, pad.y_mm];
+        match pad.layers {
+            PadLayers::TopOnly => {
+                top_copper.flashes.push((pos, pad.shape));
+                if pad.drill_mm.is_none() {
+                    let paste_shape = expand_pad_shape(
+                        pad.shape,
+                        options.solder_paste_margin_mm,
+                        "top solder paste opening",
+                    )?;
+                    top_paste_flashes.push((pos, paste_shape));
+                }
+            }
+            PadLayers::BottomOnly => {
+                bot_copper.flashes.push((pos, pad.shape));
+                if pad.drill_mm.is_none() {
+                    let paste_shape = expand_pad_shape(
+                        pad.shape,
+                        options.solder_paste_margin_mm,
+                        "bottom solder paste opening",
+                    )?;
+                    bot_paste_flashes.push((pos, paste_shape));
+                }
+            }
+            PadLayers::ThroughHole => {
+                top_copper.flashes.push((pos, pad.shape));
+                bot_copper.flashes.push((pos, pad.shape));
+                let Some(d) = pad.drill_mm else {
+                    return Err(EdaError::invalid_input(
+                        "export_fab_package",
+                        format!(
+                            "ThroughHole pad `{}.{}` is missing drill_mm",
+                            pad.pin_ref.refdes, pad.pin_ref.pin
+                        ),
+                    ));
+                };
+                check_pos_finite(d, "pad.drill_mm")?;
+                pth_drills.push(DrillHit {
+                    x_mm: pad.x_mm,
+                    y_mm: pad.y_mm,
+                    diameter_mm: d,
+                });
+            }
+        }
+        if pad.layers != PadLayers::ThroughHole
+            && let Some(d) = pad.drill_mm
+        {
+            check_pos_finite(d, "pad.drill_mm")?;
+            pth_drills.push(DrillHit {
+                x_mm: pad.x_mm,
+                y_mm: pad.y_mm,
+                diameter_mm: d,
+            });
+        }
+    }
+
+    for via in &board.vias {
+        let pos = [via.x_mm, via.y_mm];
+        let shape = PadShape::Circle {
+            diameter_mm: via.pad_diameter_mm,
+        };
+        top_copper.flashes.push((pos, shape));
+        bot_copper.flashes.push((pos, shape));
+        pth_drills.push(DrillHit {
+            x_mm: via.x_mm,
+            y_mm: via.y_mm,
+            diameter_mm: via.drill_mm,
+        });
+    }
+
+    for hole in &board.mounting_holes {
+        check_finite(hole.x_mm, "mounting_hole.x_mm")?;
+        check_finite(hole.y_mm, "mounting_hole.y_mm")?;
+        check_pos_finite(hole.drill_mm, "mounting_hole.drill_mm")?;
+        npth_drills.push(DrillHit {
+            x_mm: hole.x_mm,
+            y_mm: hole.y_mm,
+            diameter_mm: hole.drill_mm,
+        });
+    }
+
+    let top_copper_gtl = export_single_gerber_with_x2(&top_copper, Some(FILE_FN_TOP_COPPER))?;
+    let bottom_copper_gbl = export_single_gerber_with_x2(&bot_copper, Some(FILE_FN_BOTTOM_COPPER))?;
+
+    // 2. Top & Bottom Solder Mask (GTS / GBS)
+    let top_mask_openings = collect_mask_openings(board, &pads, Layer::TopCopper, options)?;
+    let bot_mask_openings = collect_mask_openings(board, &pads, Layer::BottomCopper, options)?;
+    let top_solder_mask_gts = export_single_gerber_with_x2(
+        &LayerExportInput {
+            traces: Vec::new(),
+            flashes: top_mask_openings
+                .iter()
+                .map(|o| (o.center, o.shape))
+                .collect(),
+        },
+        Some(FILE_FN_TOP_MASK),
+    )?;
+    let bottom_solder_mask_gbs = export_single_gerber_with_x2(
+        &LayerExportInput {
+            traces: Vec::new(),
+            flashes: bot_mask_openings
+                .iter()
+                .map(|o| (o.center, o.shape))
+                .collect(),
+        },
+        Some(FILE_FN_BOTTOM_MASK),
+    )?;
+
+    // 3. Top & Bottom Silkscreen (GTO / GBO) with 0 silk-over-pad / mask opening
+    let top_silk_segs =
+        generate_silkscreen_segments(board, &pads, &top_mask_openings, Layer::TopCopper, options);
+    let bot_silk_segs = generate_silkscreen_segments(
+        board,
+        &pads,
+        &bot_mask_openings,
+        Layer::BottomCopper,
+        options,
+    );
+    let top_silkscreen_gto = export_single_gerber_with_x2(
+        &LayerExportInput {
+            traces: top_silk_segs
+                .iter()
+                .map(|(a, b)| (a, b, options.silk_stroke_width_mm))
+                .collect(),
+            flashes: Vec::new(),
+        },
+        Some(FILE_FN_TOP_SILK),
+    )?;
+    let bottom_silkscreen_gbo = export_single_gerber_with_x2(
+        &LayerExportInput {
+            traces: bot_silk_segs
+                .iter()
+                .map(|(a, b)| (a, b, options.silk_stroke_width_mm))
+                .collect(),
+            flashes: Vec::new(),
+        },
+        Some(FILE_FN_BOTTOM_SILK),
+    )?;
+
+    // 4. Top & Bottom Solder Paste (GTP / GBP)
+    let top_solder_paste_gtp = export_single_gerber_with_x2(
+        &LayerExportInput {
+            traces: Vec::new(),
+            flashes: top_paste_flashes,
+        },
+        Some(FILE_FN_TOP_PASTE),
+    )?;
+    let bottom_solder_paste_gbp = export_single_gerber_with_x2(
+        &LayerExportInput {
+            traces: Vec::new(),
+            flashes: bot_paste_flashes,
+        },
+        Some(FILE_FN_BOTTOM_PASTE),
+    )?;
+
+    // 5. Board Outline (GKO)
+    let (w, h) = (board.width_mm, board.height_mm);
+    check_pos_finite(w, "board width")?;
+    check_pos_finite(h, "board height")?;
+    let outline_pts = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h], [0.0, 0.0]];
+    let board_outline_gko = export_single_gerber_with_x2(
+        &LayerExportInput {
+            traces: outline_pts
+                .windows(2)
+                .map(|p| (&p[0], &p[1], options.outline_width_mm))
+                .collect(),
+            flashes: Vec::new(),
+        },
+        Some(FILE_FN_OUTLINE),
+    )?;
+
+    // 6. PTH & NPTH Excellon Drills
+    let pth_drill_excellon = export_excellon_tagged(&pth_drills, Some("PLATED"))?;
+    let npth_drill_excellon = export_excellon_tagged(&npth_drills, Some("NON_PLATED"))?;
+
+    // 7. BOM & Centroid CSV
+    let bom_csv = generate_bom_csv(board, schematic);
+    let centroid_csv = generate_centroid_csv(board, &pads, schematic);
+
+    Ok(FabPackage {
+        top_copper_gtl,
+        bottom_copper_gbl,
+        top_solder_mask_gts,
+        bottom_solder_mask_gbs,
+        top_silkscreen_gto,
+        bottom_silkscreen_gbo,
+        top_solder_paste_gtp,
+        bottom_solder_paste_gbp,
+        board_outline_gko,
+        pth_drill_excellon,
+        npth_drill_excellon,
+        bom_csv,
+        centroid_csv,
+    })
+}
+
+/// Independently parses and verifies every Gerber X2 file, both PTH/NPTH Excellon files,
+/// solder mask expansion & bridges, 0 silk-over-pad/mask clearance, paste SMD filtering,
+/// outline geometry, and BOM/Centroid CSVs in a `FabPackage`.
+pub fn verify_fab_package(
+    board: &PcbBoard,
+    package: &FabPackage,
+    options: &FabPackageOptions,
+    tol_mm: f64,
+) -> Result<FabPackageVerificationReport, EdaError> {
+    options.validate()?;
+    check_pos_finite(tol_mm, "verify_fab_package tol_mm")?;
+
+    let parse_checked =
+        |name: &str, text: &str, expected_fn: &str| -> Result<ParsedGerber, EdaError> {
+            let parsed = parse_gerber_rs274x(text)?;
+            if !parsed.unit_mm {
+                return Err(EdaError::RoundTripMismatch {
+                    detail: format!("{name} must use millimeter units"),
+                });
+            }
+            if parsed.file_function() != Some(expected_fn) {
+                return Err(EdaError::RoundTripMismatch {
+                    detail: format!(
+                        "{name} %TF.FileFunction*% mismatch: expected `{expected_fn}`, got `{:?}`",
+                        parsed.file_function()
+                    ),
+                });
+            }
+            Ok(parsed)
+        };
+
+    let gtl = parse_checked(
+        "top_copper.gtl",
+        &package.top_copper_gtl,
+        FILE_FN_TOP_COPPER,
+    )?;
+    let gbl = parse_checked(
+        "bottom_copper.gbl",
+        &package.bottom_copper_gbl,
+        FILE_FN_BOTTOM_COPPER,
+    )?;
+    let gts = parse_checked(
+        "top_mask.gts",
+        &package.top_solder_mask_gts,
+        FILE_FN_TOP_MASK,
+    )?;
+    let gbs = parse_checked(
+        "bottom_mask.gbs",
+        &package.bottom_solder_mask_gbs,
+        FILE_FN_BOTTOM_MASK,
+    )?;
+    let gto = parse_checked(
+        "top_silk.gto",
+        &package.top_silkscreen_gto,
+        FILE_FN_TOP_SILK,
+    )?;
+    let gbo = parse_checked(
+        "bottom_silk.gbo",
+        &package.bottom_silkscreen_gbo,
+        FILE_FN_BOTTOM_SILK,
+    )?;
+    let gtp = parse_checked(
+        "top_paste.gtp",
+        &package.top_solder_paste_gtp,
+        FILE_FN_TOP_PASTE,
+    )?;
+    let gbp = parse_checked(
+        "bottom_paste.gbp",
+        &package.bottom_solder_paste_gbp,
+        FILE_FN_BOTTOM_PASTE,
+    )?;
+    let gko = parse_checked(
+        "board_outline.gko",
+        &package.board_outline_gko,
+        FILE_FN_OUTLINE,
+    )?;
+
+    let pth = parse_excellon(&package.pth_drill_excellon)?;
+    let npth = parse_excellon(&package.npth_drill_excellon)?;
+    if !pth.unit_mm || !npth.unit_mm {
+        return Err(EdaError::RoundTripMismatch {
+            detail: "Excellon drill files must use millimeter units".to_string(),
+        });
+    }
+
+    let pads = board.resolved_pads()?;
+
+    let mut exp_top_draws = Vec::new();
+    let mut exp_bot_draws = Vec::new();
+    let mut exp_top_flashes = Vec::new();
+    let mut exp_bot_flashes = Vec::new();
+    let mut exp_top_paste = Vec::new();
+    let mut exp_bot_paste = Vec::new();
+    let mut exp_pth_drills = Vec::new();
+    let mut exp_npth_drills = Vec::new();
+
+    for t in &board.traces {
+        for x in t.start.into_iter().chain(t.end) {
+            check_finite(x, "trace coordinate")?;
+        }
+        check_pos_finite(t.width_mm, "trace.width_mm")?;
+        match t.layer {
+            Layer::TopCopper => exp_top_draws.push((t.start, t.end, t.width_mm)),
+            Layer::BottomCopper => exp_bot_draws.push((t.start, t.end, t.width_mm)),
+        }
+    }
+
+    for pad in &pads {
+        let pos = [pad.x_mm, pad.y_mm];
+        match pad.layers {
+            PadLayers::TopOnly => {
+                exp_top_flashes.push((pos, pad.shape));
+                if pad.drill_mm.is_none() {
+                    let ps = expand_pad_shape(
+                        pad.shape,
+                        options.solder_paste_margin_mm,
+                        "expected top paste",
+                    )?;
+                    exp_top_paste.push((pos, ps));
+                }
+            }
+            PadLayers::BottomOnly => {
+                exp_bot_flashes.push((pos, pad.shape));
+                if pad.drill_mm.is_none() {
+                    let ps = expand_pad_shape(
+                        pad.shape,
+                        options.solder_paste_margin_mm,
+                        "expected bottom paste",
+                    )?;
+                    exp_bot_paste.push((pos, ps));
+                }
+            }
+            PadLayers::ThroughHole => {
+                exp_top_flashes.push((pos, pad.shape));
+                exp_bot_flashes.push((pos, pad.shape));
+            }
+        }
+        if let Some(d) = pad.drill_mm {
+            exp_pth_drills.push(DrillHit {
+                x_mm: pad.x_mm,
+                y_mm: pad.y_mm,
+                diameter_mm: d,
+            });
+        }
+    }
+
+    for via in &board.vias {
+        let pos = [via.x_mm, via.y_mm];
+        let shape = PadShape::Circle {
+            diameter_mm: via.pad_diameter_mm,
+        };
+        exp_top_flashes.push((pos, shape));
+        exp_bot_flashes.push((pos, shape));
+        exp_pth_drills.push(DrillHit {
+            x_mm: via.x_mm,
+            y_mm: via.y_mm,
+            diameter_mm: via.drill_mm,
+        });
+    }
+
+    for hole in &board.mounting_holes {
+        exp_npth_drills.push(DrillHit {
+            x_mm: hole.x_mm,
+            y_mm: hole.y_mm,
+            diameter_mm: hole.drill_mm,
+        });
+    }
+
+    let mut max_err = 0.0f64;
+
+    // Verify copper
+    let (e1, e2) = verify_gerber_layer(
+        "top copper",
+        &exp_top_draws,
+        &exp_top_flashes,
+        &gtl.primitives,
+        tol_mm,
+    )?;
+    let (e3, e4) = verify_gerber_layer(
+        "bottom copper",
+        &exp_bot_draws,
+        &exp_bot_flashes,
+        &gbl.primitives,
+        tol_mm,
+    )?;
+    max_err = max_err.max(e1).max(e2).max(e3).max(e4);
+
+    // Verify solder mask openings = pad + 2*exp
+    let exp_top_mask_specs = collect_mask_openings(board, &pads, Layer::TopCopper, options)?;
+    let exp_bot_mask_specs = collect_mask_openings(board, &pads, Layer::BottomCopper, options)?;
+    let exp_top_mask: Vec<([f64; 2], PadShape)> = exp_top_mask_specs
+        .iter()
+        .map(|o| (o.center, o.shape))
+        .collect();
+    let exp_bot_mask: Vec<([f64; 2], PadShape)> = exp_bot_mask_specs
+        .iter()
+        .map(|o| (o.center, o.shape))
+        .collect();
+    let (em1, em2) = verify_gerber_layer("top mask", &[], &exp_top_mask, &gts.primitives, tol_mm)?;
+    let (em3, em4) =
+        verify_gerber_layer("bottom mask", &[], &exp_bot_mask, &gbs.primitives, tol_mm)?;
+    max_err = max_err.max(em1).max(em2).max(em3).max(em4);
+
+    // Independent parsed solder mask bridge check
+    let mut mask_bridge_violations = 0usize;
+    for (parsed_mask, specs) in [(&gts, &exp_top_mask_specs), (&gbs, &exp_bot_mask_specs)] {
+        let mut used_spec = vec![false; specs.len()];
+        let mask_items: Vec<(Geom2D, bool, Option<NetId>)> = parsed_mask
+            .primitives
+            .iter()
+            .filter_map(|p| match *p {
+                GerberPrimitive::Flash { center, shape } => {
+                    let mut best = None;
+                    let mut best_err = f64::INFINITY;
+                    for (si, spec) in specs.iter().enumerate() {
+                        if used_spec[si] {
+                            continue;
+                        }
+                        if let Some(se) = pad_shape_err(spec.shape, shape) {
+                            let err = (spec.center[0] - center[0])
+                                .abs()
+                                .max((spec.center[1] - center[1]).abs())
+                                .max(se);
+                            if err < best_err {
+                                best_err = err;
+                                best = Some(si);
+                            }
+                        }
+                    }
+                    let (is_via, net_id) = if let Some(si) = best {
+                        used_spec[si] = true;
+                        (specs[si].is_via, specs[si].net_id)
+                    } else {
+                        (false, None)
+                    };
+                    Some((Geom2D::from_pad_shape(center, shape), is_via, net_id))
+                }
+                GerberPrimitive::Draw { .. } => None,
+            })
+            .collect();
+        for i in 0..mask_items.len() {
+            for j in (i + 1)..mask_items.len() {
+                if !mask_pair_requires_bridge(
+                    mask_items[i].1,
+                    mask_items[i].2,
+                    mask_items[j].1,
+                    mask_items[j].2,
+                ) {
+                    continue;
+                }
+                let d = geom_distance(mask_items[i].0, mask_items[j].0);
+                if d < options.min_solder_mask_bridge_mm - 1e-6 - tol_mm {
+                    mask_bridge_violations += 1;
+                }
+            }
+        }
+    }
+    if options.enforce_mask_bridge && mask_bridge_violations > 0 {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!(
+                "parsed solder mask has {mask_bridge_violations} bridge violation(s) < {:.4} mm",
+                options.min_solder_mask_bridge_mm
+            ),
+        });
+    }
+
+    // Independent parsed silk-over-pad & silk-over-mask-opening check
+    let mut silk_over_pad_violations = 0usize;
+    for (layer, parsed_silk, parsed_mask) in [
+        (Layer::TopCopper, &gto, &gts),
+        (Layer::BottomCopper, &gbo, &gbs),
+    ] {
+        let mut forbidden: Vec<Geom2D> = Vec::new();
+        for pad in &pads {
+            if pad.layers.includes(layer) {
+                forbidden.push(Geom2D::from_pad(pad));
+            }
+        }
+        for prim in &parsed_mask.primitives {
+            if let GerberPrimitive::Flash { center, shape } = *prim {
+                forbidden.push(Geom2D::from_pad_shape(center, shape));
+            }
+        }
+        for hole in &board.mounting_holes {
+            forbidden.push(Geom2D::Disk {
+                center: [hole.x_mm, hole.y_mm],
+                radius: hole.drill_mm * 0.5,
+            });
+        }
+        for prim in &parsed_silk.primitives {
+            let silk_geom = match *prim {
+                GerberPrimitive::Draw {
+                    start,
+                    end,
+                    width_mm,
+                } => Geom2D::Capsule {
+                    a: start,
+                    b: end,
+                    radius: width_mm * 0.5,
+                },
+                GerberPrimitive::Flash { center, shape } => Geom2D::from_pad_shape(center, shape),
+            };
+            if forbidden
+                .iter()
+                .any(|&f| geom_distance(silk_geom, f) <= 0.0)
+            {
+                silk_over_pad_violations += 1;
+            }
+        }
+    }
+    if silk_over_pad_violations > 0 {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!(
+                "silkscreen has {silk_over_pad_violations} silk-over-pad / mask overlap violation(s)"
+            ),
+        });
+    }
+
+    // Verify paste layers (SMD only)
+    let (ep1, ep2) =
+        verify_gerber_layer("top paste", &[], &exp_top_paste, &gtp.primitives, tol_mm)?;
+    let (ep3, ep4) =
+        verify_gerber_layer("bottom paste", &[], &exp_bot_paste, &gbp.primitives, tol_mm)?;
+    max_err = max_err.max(ep1).max(ep2).max(ep3).max(ep4);
+
+    // Verify outline
+    let (w, h) = (board.width_mm, board.height_mm);
+    let exp_outline_draws = vec![
+        ([0.0, 0.0], [w, 0.0], options.outline_width_mm),
+        ([w, 0.0], [w, h], options.outline_width_mm),
+        ([w, h], [0.0, h], options.outline_width_mm),
+        ([0.0, h], [0.0, 0.0], options.outline_width_mm),
+    ];
+    let (eo1, eo2) =
+        verify_gerber_layer("outline", &exp_outline_draws, &[], &gko.primitives, tol_mm)?;
+    max_err = max_err.max(eo1).max(eo2);
+
+    // Verify PTH & NPTH drills separately
+    let e_pth = verify_drills(&exp_pth_drills, &pth.hits, tol_mm)?;
+    let e_npth = verify_drills(&exp_npth_drills, &npth.hits, tol_mm)?;
+    max_err = max_err.max(e_pth).max(e_npth);
+
+    // Verify BOM & Centroid CSV structure and completeness
+    let (bom_rows, centroid_rows) =
+        verify_bom_and_centroid(board, &package.bom_csv, &package.centroid_csv)?;
+
+    Ok(FabPackageVerificationReport {
+        copper_top_draws: exp_top_draws.len(),
+        copper_top_flashes: exp_top_flashes.len(),
+        copper_bottom_draws: exp_bot_draws.len(),
+        copper_bottom_flashes: exp_bot_flashes.len(),
+        top_mask_openings: exp_top_mask.len(),
+        bottom_mask_openings: exp_bot_mask.len(),
+        top_silk_primitives: gto.primitives.len(),
+        bottom_silk_primitives: gbo.primitives.len(),
+        top_paste_flashes: exp_top_paste.len(),
+        bottom_paste_flashes: exp_bot_paste.len(),
+        outline_draws: exp_outline_draws.len(),
+        pth_drill_hits: exp_pth_drills.len(),
+        npth_drill_hits: exp_npth_drills.len(),
+        bom_rows,
+        centroid_rows,
+        silk_over_pad_violations,
+        mask_bridge_violations,
+        max_coord_error_mm: max_err,
+    })
+}
+
+// --- Silkscreen generation (clipped body outlines + vector stroke font refdes) ---
+
+fn generate_silkscreen_segments(
+    board: &PcbBoard,
+    pads: &[ResolvedPad],
+    mask_openings: &[MaskOpeningSpec],
+    side: Layer,
+    options: &FabPackageOptions,
+) -> Vec<([f64; 2], [f64; 2])> {
+    let mut obstacles: Vec<Geom2D> = Vec::new();
+    for pad in pads {
+        if pad.layers.includes(side) {
+            obstacles.push(Geom2D::from_pad(pad));
+        }
+    }
+    for m in mask_openings {
+        obstacles.push(m.geom);
+    }
+    for via in &board.vias {
+        obstacles.push(Geom2D::Disk {
+            center: [via.x_mm, via.y_mm],
+            radius: via.drill_mm * 0.5,
+        });
+    }
+    for hole in &board.mounting_holes {
+        obstacles.push(Geom2D::Disk {
+            center: [hole.x_mm, hole.y_mm],
+            radius: hole.drill_mm * 0.5,
+        });
+    }
+
+    let half_stroke = options.silk_stroke_width_mm * 0.5;
+    let clip_clearance = half_stroke + options.silk_to_mask_clearance_mm + 1e-4;
+    let edge_margin = half_stroke + 0.15;
+    let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut placed_text_boxes: Vec<([f64; 2], [f64; 2])> = Vec::new();
+
+    let mut side_placements: Vec<&FootprintPlacement> =
+        board.placements.iter().filter(|p| p.side == side).collect();
+    side_placements.sort_by(|a, b| a.refdes.cmp(&b.refdes));
+
+    for placement in side_placements {
+        let comp_pads: Vec<&ResolvedPad> = pads
+            .iter()
+            .filter(|p| p.pin_ref.refdes == placement.refdes)
+            .collect();
+
+        let (pad_min, pad_max) = component_pad_aabb(placement, &comp_pads);
+        let body_expand = options.solder_mask_expansion_mm
+            + options.silk_to_mask_clearance_mm
+            + half_stroke
+            + 0.20;
+        let bx0 = (pad_min[0] - body_expand).clamp(edge_margin, board.width_mm - edge_margin);
+        let by0 = (pad_min[1] - body_expand).clamp(edge_margin, board.height_mm - edge_margin);
+        let bx1 = (pad_max[0] + body_expand).clamp(edge_margin, board.width_mm - edge_margin);
+        let by1 = (pad_max[1] + body_expand).clamp(edge_margin, board.height_mm - edge_margin);
+
+        if bx1 - bx0 >= 0.25 && by1 - by0 >= 0.25 {
+            let rect_edges = [
+                ([bx0, by0], [bx1, by0]),
+                ([bx1, by0], [bx1, by1]),
+                ([bx1, by1], [bx0, by1]),
+                ([bx0, by1], [bx0, by0]),
+            ];
+            for (a, b) in rect_edges {
+                for (sa, sb) in clip_segment_against_obstacles(a, b, &obstacles, clip_clearance) {
+                    if segment_clears_obstacles(
+                        sa,
+                        sb,
+                        half_stroke,
+                        options.silk_to_mask_clearance_mm,
+                        &obstacles,
+                    ) {
+                        segments.push((sa, sb));
+                    }
+                }
+            }
+        }
+
+        // Place component refdes vector text with 0 silk-over-pad / mask overlap
+        if let Some((text_segs, text_box)) = place_refdes_text(
+            &placement.refdes,
+            [bx0, by0],
+            [bx1, by1],
+            board.width_mm,
+            board.height_mm,
+            edge_margin,
+            options,
+            &obstacles,
+            &placed_text_boxes,
+        ) {
+            segments.extend(text_segs);
+            placed_text_boxes.push(text_box);
+        }
+    }
+
+    segments
+}
+
+fn component_pad_aabb(
+    placement: &FootprintPlacement,
+    comp_pads: &[&ResolvedPad],
+) -> ([f64; 2], [f64; 2]) {
+    if comp_pads.is_empty() {
+        return (
+            [placement.x_mm - 0.8, placement.y_mm - 0.8],
+            [placement.x_mm + 0.8, placement.y_mm + 0.8],
+        );
+    }
+    let mut min = [f64::INFINITY, f64::INFINITY];
+    let mut max = [f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for pad in comp_pads {
+        let (pmin, pmax) = Geom2D::from_pad(pad).aabb();
+        min[0] = min[0].min(pmin[0]);
+        min[1] = min[1].min(pmin[1]);
+        max[0] = max[0].max(pmax[0]);
+        max[1] = max[1].max(pmax[1]);
+    }
+    (min, max)
+}
+
+fn segment_clears_obstacles(
+    a: [f64; 2],
+    b: [f64; 2],
+    half_stroke: f64,
+    min_clearance: f64,
+    obstacles: &[Geom2D],
+) -> bool {
+    let cap = Geom2D::Capsule {
+        a,
+        b,
+        radius: half_stroke,
+    };
+    let req = min_clearance.max(1e-5);
+    obstacles.iter().all(|&obs| geom_distance(cap, obs) >= req)
+}
+
+fn clip_segment_against_obstacles(
+    a: [f64; 2],
+    b: [f64; 2],
+    obstacles: &[Geom2D],
+    clearance: f64,
+) -> Vec<([f64; 2], [f64; 2])> {
+    let seg_len = dist_point_point(a, b);
+    if seg_len < 0.15 {
+        return Vec::new();
+    }
+
+    let mut intervals: Vec<(f64, f64)> = vec![(0.0, 1.0)];
+    let seg_zero = Geom2D::Capsule { a, b, radius: 0.0 };
+
+    for &obs in obstacles {
+        if geom_distance(seg_zero, obs) >= clearance {
+            continue;
+        }
+        let Some((forbid_lo, forbid_hi)) = forbidden_t_interval(a, b, obs, clearance) else {
+            continue;
+        };
+        let mut next = Vec::with_capacity(intervals.len() + 1);
+        for (s, e) in intervals {
+            if forbid_hi <= s || forbid_lo >= e {
+                next.push((s, e));
+            } else {
+                if forbid_lo > s {
+                    next.push((s, forbid_lo));
+                }
+                if forbid_hi < e {
+                    next.push((forbid_hi, e));
+                }
+            }
+        }
+        intervals = next;
+        if intervals.is_empty() {
+            break;
+        }
+    }
+
+    let lerp = |t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    let mut out = Vec::new();
+    for (s, e) in intervals {
+        let p0 = lerp(s);
+        let p1 = lerp(e);
+        if dist_point_point(p0, p1) >= 0.15 {
+            out.push((p0, p1));
+        }
+    }
+    out
+}
+
+fn forbidden_t_interval(
+    a: [f64; 2],
+    b: [f64; 2],
+    obs: Geom2D,
+    clearance: f64,
+) -> Option<(f64, f64)> {
+    let eval = |t: f64| -> f64 {
+        let pt = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+        geom_distance(
+            Geom2D::Disk {
+                center: pt,
+                radius: 0.0,
+            },
+            obs,
+        )
+    };
+
+    // Golden-section minimization of convex function eval(t) on [0, 1].
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let mut x1 = hi - INV_PHI * (hi - lo);
+    let mut x2 = lo + INV_PHI * (hi - lo);
+    let mut f1 = eval(x1);
+    let mut f2 = eval(x2);
+    for _ in 0..36 {
+        if f1 < f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - INV_PHI * (hi - lo);
+            f1 = eval(x1);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + INV_PHI * (hi - lo);
+            f2 = eval(x2);
+        }
+    }
+    let t_min = (lo + hi) * 0.5;
+    if eval(t_min) >= clearance {
+        return None;
+    }
+
+    let t_lo = if eval(0.0) < clearance {
+        0.0
+    } else {
+        let mut l = 0.0;
+        let mut r = t_min;
+        for _ in 0..32 {
+            let m = (l + r) * 0.5;
+            if eval(m) < clearance {
+                r = m;
+            } else {
+                l = m;
+            }
+        }
+        l
+    };
+
+    let t_hi = if eval(1.0) < clearance {
+        1.0
+    } else {
+        let mut l = t_min;
+        let mut r = 1.0;
+        for _ in 0..32 {
+            let m = (l + r) * 0.5;
+            if eval(m) < clearance {
+                l = m;
+            } else {
+                r = m;
+            }
+        }
+        r
+    };
+
+    Some((t_lo, t_hi))
+}
+
+type SilkSegment = ([f64; 2], [f64; 2]);
+type Aabb2D = ([f64; 2], [f64; 2]);
+
+#[allow(clippy::too_many_arguments)]
+fn place_refdes_text(
+    refdes: &str,
+    body_min: [f64; 2],
+    body_max: [f64; 2],
+    board_w: f64,
+    board_h: f64,
+    edge_margin: f64,
+    options: &FabPackageOptions,
+    obstacles: &[Geom2D],
+    placed_text_boxes: &[Aabb2D],
+) -> Option<(Vec<SilkSegment>, Aabb2D)> {
+    let half_stroke = options.silk_stroke_width_mm * 0.5;
+    let gap = options.silk_stroke_width_mm + 0.30;
+    let cx = (body_min[0] + body_max[0]) * 0.5;
+    let cy = (body_min[1] + body_max[1]) * 0.5;
+
+    for avoid_text_overlap in [true, false] {
+        for scale in [1.0, 0.80, 0.65] {
+            let char_h = options.silk_text_height_mm * scale;
+            let (text_w, text_h) = measure_vector_text(refdes, char_h);
+            if text_w <= 0.0 || text_h <= 0.0 {
+                continue;
+            }
+
+            let mut candidates = vec![
+                // Above body outline
+                [cx - text_w * 0.5, body_max[1] + gap],
+                // Below body outline
+                [cx - text_w * 0.5, body_min[1] - gap - text_h],
+                // Right of body outline
+                [body_max[0] + gap, cy - text_h * 0.5],
+                // Left of body outline
+                [body_min[0] - gap - text_w, cy - text_h * 0.5],
+                // Centered inside body outline (e.g. DIP/SOIC interior)
+                [cx - text_w * 0.5, cy - text_h * 0.5],
+            ];
+            for ring in [1.0, 2.0, 3.0, 4.5] {
+                candidates.push([cx - text_w * 0.5, body_max[1] + gap + ring]);
+                candidates.push([cx - text_w * 0.5, body_min[1] - gap - text_h - ring]);
+                candidates.push([body_max[0] + gap + ring, cy - text_h * 0.5]);
+                candidates.push([body_min[0] - gap - text_w - ring, cy - text_h * 0.5]);
+            }
+
+            for origin in candidates {
+                let tmin = [origin[0] - half_stroke, origin[1] - half_stroke];
+                let tmax = [
+                    origin[0] + text_w + half_stroke,
+                    origin[1] + text_h + half_stroke,
+                ];
+                if tmin[0] < edge_margin
+                    || tmin[1] < edge_margin
+                    || tmax[0] > board_w - edge_margin
+                    || tmax[1] > board_h - edge_margin
+                {
+                    continue;
+                }
+                if avoid_text_overlap
+                    && placed_text_boxes.iter().any(|&(bmin, bmax)| {
+                        !(tmax[0] + 0.15 < bmin[0]
+                            || tmin[0] - 0.15 > bmax[0]
+                            || tmax[1] + 0.15 < bmin[1]
+                            || tmin[1] - 0.15 > bmax[1])
+                    })
+                {
+                    continue;
+                }
+
+                let segs = render_vector_text(refdes, origin, char_h);
+                if segs.is_empty() {
+                    continue;
+                }
+                let ok = segs.iter().all(|&(a, b)| {
+                    segment_clears_obstacles(
+                        a,
+                        b,
+                        half_stroke,
+                        options.silk_to_mask_clearance_mm + 1e-4,
+                        obstacles,
+                    )
+                });
+                if ok {
+                    return Some((segs, (tmin, tmax)));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn measure_vector_text(text: &str, char_h: f64) -> (f64, f64) {
+    let count = text.chars().count();
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    let char_w = char_h * 0.60;
+    let step = char_h * 0.85;
+    let total_w = (count - 1) as f64 * step + char_w;
+    (total_w, char_h)
+}
+
+fn render_vector_text(text: &str, origin: [f64; 2], char_h: f64) -> Vec<([f64; 2], [f64; 2])> {
+    let char_w = char_h * 0.60;
+    let step = char_h * 0.85;
+    let mut out = Vec::new();
+    for (idx, ch) in text.chars().enumerate() {
+        let ox = origin[0] + idx as f64 * step;
+        let oy = origin[1];
+        for &(x0, y0, x1, y1) in glyph_strokes(ch.to_ascii_uppercase()) {
+            out.push((
+                [ox + x0 * char_w, oy + y0 * char_h],
+                [ox + x1 * char_w, oy + y1 * char_h],
+            ));
+        }
+    }
+    out
+}
+
+/// Minimal single-stroke vector font in normalized `[0, 1] x [0, 1]` glyph coordinates.
+fn glyph_strokes(ch: char) -> &'static [(f64, f64, f64, f64)] {
+    match ch {
+        'A' => &[
+            (0.0, 0.0, 0.5, 1.0),
+            (0.5, 1.0, 1.0, 0.0),
+            (0.2, 0.4, 0.8, 0.4),
+        ],
+        'B' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.75, 1.0),
+            (0.75, 1.0, 1.0, 0.75),
+            (1.0, 0.75, 0.75, 0.5),
+            (0.0, 0.5, 0.75, 0.5),
+            (0.75, 0.5, 1.0, 0.25),
+            (1.0, 0.25, 0.75, 0.0),
+            (0.75, 0.0, 0.0, 0.0),
+        ],
+        'C' => &[
+            (1.0, 0.85, 0.7, 1.0),
+            (0.7, 1.0, 0.25, 1.0),
+            (0.25, 1.0, 0.0, 0.75),
+            (0.0, 0.75, 0.0, 0.25),
+            (0.0, 0.25, 0.25, 0.0),
+            (0.25, 0.0, 0.7, 0.0),
+            (0.7, 0.0, 1.0, 0.15),
+        ],
+        'D' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.65, 1.0),
+            (0.65, 1.0, 1.0, 0.7),
+            (1.0, 0.7, 1.0, 0.3),
+            (1.0, 0.3, 0.65, 0.0),
+            (0.65, 0.0, 0.0, 0.0),
+        ],
+        'E' => &[
+            (1.0, 1.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.5, 0.75, 0.5),
+        ],
+        'F' => &[
+            (1.0, 1.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.5, 0.75, 0.5),
+        ],
+        'G' => &[
+            (1.0, 0.85, 0.7, 1.0),
+            (0.7, 1.0, 0.25, 1.0),
+            (0.25, 1.0, 0.0, 0.75),
+            (0.0, 0.75, 0.0, 0.25),
+            (0.0, 0.25, 0.25, 0.0),
+            (0.25, 0.0, 0.8, 0.0),
+            (0.8, 0.0, 1.0, 0.25),
+            (1.0, 0.25, 1.0, 0.45),
+            (1.0, 0.45, 0.55, 0.45),
+        ],
+        'H' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (1.0, 0.0, 1.0, 1.0),
+            (0.0, 0.5, 1.0, 0.5),
+        ],
+        'I' => &[
+            (0.2, 1.0, 0.8, 1.0),
+            (0.5, 1.0, 0.5, 0.0),
+            (0.2, 0.0, 0.8, 0.0),
+        ],
+        'J' => &[
+            (0.2, 1.0, 1.0, 1.0),
+            (0.75, 1.0, 0.75, 0.25),
+            (0.75, 0.25, 0.5, 0.0),
+            (0.5, 0.0, 0.2, 0.0),
+            (0.2, 0.0, 0.0, 0.25),
+        ],
+        'K' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (1.0, 1.0, 0.0, 0.45),
+            (0.25, 0.58, 1.0, 0.0),
+        ],
+        'L' => &[(0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0)],
+        'M' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.5, 0.45),
+            (0.5, 0.45, 1.0, 1.0),
+            (1.0, 1.0, 1.0, 0.0),
+        ],
+        'N' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 1.0, 0.0),
+            (1.0, 0.0, 1.0, 1.0),
+        ],
+        'O' | '0' => &[
+            (0.25, 1.0, 0.75, 1.0),
+            (0.75, 1.0, 1.0, 0.75),
+            (1.0, 0.75, 1.0, 0.25),
+            (1.0, 0.25, 0.75, 0.0),
+            (0.75, 0.0, 0.25, 0.0),
+            (0.25, 0.0, 0.0, 0.25),
+            (0.0, 0.25, 0.0, 0.75),
+            (0.0, 0.75, 0.25, 1.0),
+        ],
+        'P' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.75, 1.0),
+            (0.75, 1.0, 1.0, 0.75),
+            (1.0, 0.75, 0.75, 0.5),
+            (0.75, 0.5, 0.0, 0.5),
+        ],
+        'Q' => &[
+            (0.25, 1.0, 0.75, 1.0),
+            (0.75, 1.0, 1.0, 0.75),
+            (1.0, 0.75, 1.0, 0.25),
+            (1.0, 0.25, 0.75, 0.0),
+            (0.75, 0.0, 0.25, 0.0),
+            (0.25, 0.0, 0.0, 0.25),
+            (0.0, 0.25, 0.0, 0.75),
+            (0.0, 0.75, 0.25, 1.0),
+            (0.6, 0.3, 1.0, 0.0),
+        ],
+        'R' => &[
+            (0.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.75, 1.0),
+            (0.75, 1.0, 1.0, 0.75),
+            (1.0, 0.75, 0.75, 0.5),
+            (0.75, 0.5, 0.0, 0.5),
+            (0.55, 0.5, 1.0, 0.0),
+        ],
+        'S' | '5' => &[
+            (1.0, 0.85, 0.75, 1.0),
+            (0.75, 1.0, 0.25, 1.0),
+            (0.25, 1.0, 0.0, 0.75),
+            (0.0, 0.75, 0.25, 0.55),
+            (0.25, 0.55, 0.75, 0.45),
+            (0.75, 0.45, 1.0, 0.25),
+            (1.0, 0.25, 0.75, 0.0),
+            (0.75, 0.0, 0.25, 0.0),
+            (0.25, 0.0, 0.0, 0.15),
+        ],
+        'T' => &[(0.0, 1.0, 1.0, 1.0), (0.5, 1.0, 0.5, 0.0)],
+        'U' => &[
+            (0.0, 1.0, 0.0, 0.25),
+            (0.0, 0.25, 0.25, 0.0),
+            (0.25, 0.0, 0.75, 0.0),
+            (0.75, 0.0, 1.0, 0.25),
+            (1.0, 0.25, 1.0, 1.0),
+        ],
+        'V' => &[(0.0, 1.0, 0.5, 0.0), (0.5, 0.0, 1.0, 1.0)],
+        'W' => &[
+            (0.0, 1.0, 0.2, 0.0),
+            (0.2, 0.0, 0.5, 0.55),
+            (0.5, 0.55, 0.8, 0.0),
+            (0.8, 0.0, 1.0, 1.0),
+        ],
+        'X' => &[(0.0, 1.0, 1.0, 0.0), (0.0, 0.0, 1.0, 1.0)],
+        'Y' => &[
+            (0.0, 1.0, 0.5, 0.5),
+            (1.0, 1.0, 0.5, 0.5),
+            (0.5, 0.5, 0.5, 0.0),
+        ],
+        'Z' => &[
+            (0.0, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+        ],
+        '1' => &[
+            (0.25, 0.8, 0.55, 1.0),
+            (0.55, 1.0, 0.55, 0.0),
+            (0.2, 0.0, 0.9, 0.0),
+        ],
+        '2' => &[
+            (0.0, 0.75, 0.25, 1.0),
+            (0.25, 1.0, 0.75, 1.0),
+            (0.75, 1.0, 1.0, 0.75),
+            (1.0, 0.75, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+        ],
+        '3' => &[
+            (0.0, 0.85, 0.25, 1.0),
+            (0.25, 1.0, 0.75, 1.0),
+            (0.75, 1.0, 1.0, 0.75),
+            (1.0, 0.75, 0.75, 0.5),
+            (0.35, 0.5, 0.75, 0.5),
+            (0.75, 0.5, 1.0, 0.25),
+            (1.0, 0.25, 0.75, 0.0),
+            (0.75, 0.0, 0.25, 0.0),
+            (0.25, 0.0, 0.0, 0.15),
+        ],
+        '4' => &[
+            (0.75, 0.0, 0.75, 1.0),
+            (0.75, 1.0, 0.0, 0.35),
+            (0.0, 0.35, 1.0, 0.35),
+        ],
+        '6' => &[
+            (0.85, 1.0, 0.3, 1.0),
+            (0.3, 1.0, 0.0, 0.65),
+            (0.0, 0.65, 0.0, 0.25),
+            (0.0, 0.25, 0.25, 0.0),
+            (0.25, 0.0, 0.75, 0.0),
+            (0.75, 0.0, 1.0, 0.25),
+            (1.0, 0.25, 0.75, 0.5),
+            (0.75, 0.5, 0.0, 0.5),
+        ],
+        '7' => &[(0.0, 1.0, 1.0, 1.0), (1.0, 1.0, 0.35, 0.0)],
+        '8' => &[
+            (0.25, 0.5, 0.75, 0.5),
+            (0.75, 0.5, 1.0, 0.75),
+            (1.0, 0.75, 0.75, 1.0),
+            (0.75, 1.0, 0.25, 1.0),
+            (0.25, 1.0, 0.0, 0.75),
+            (0.0, 0.75, 0.25, 0.5),
+            (0.25, 0.5, 0.0, 0.25),
+            (0.0, 0.25, 0.25, 0.0),
+            (0.25, 0.0, 0.75, 0.0),
+            (0.75, 0.0, 1.0, 0.25),
+            (1.0, 0.25, 0.75, 0.5),
+        ],
+        '9' => &[
+            (0.15, 0.0, 0.7, 0.0),
+            (0.7, 0.0, 1.0, 0.35),
+            (1.0, 0.35, 1.0, 0.75),
+            (1.0, 0.75, 0.75, 1.0),
+            (0.75, 1.0, 0.25, 1.0),
+            (0.25, 1.0, 0.0, 0.75),
+            (0.0, 0.75, 0.25, 0.5),
+            (0.25, 0.5, 1.0, 0.5),
+        ],
+        '-' => &[(0.15, 0.5, 0.85, 0.5)],
+        '_' => &[(0.0, 0.0, 1.0, 0.0)],
+        '.' => &[(0.4, 0.0, 0.6, 0.0)],
+        '+' => &[(0.15, 0.5, 0.85, 0.5), (0.5, 0.15, 0.5, 0.85)],
+        '/' => &[(0.1, 0.0, 0.9, 1.0)],
+        ' ' => &[],
+        _ => &[
+            (0.1, 0.1, 0.9, 0.1),
+            (0.9, 0.1, 0.9, 0.9),
+            (0.9, 0.9, 0.1, 0.9),
+            (0.1, 0.9, 0.1, 0.1),
+        ],
+    }
+}
+
+// --- BOM & Centroid CSV generation and verification ---
+
+fn resolve_component_meta(
+    board: &PcbBoard,
+    schematic: Option<&Schematic>,
+    placement: &FootprintPlacement,
+) -> (String, String) {
+    if let Some(sch) = schematic
+        && let Some(comp) = sch.components.iter().find(|c| c.refdes == placement.refdes)
+    {
+        return (comp.footprint.clone(), comp.value.clone());
+    }
+    if let Some(meta) = board.component_metadata.get(&placement.refdes) {
+        return (meta.footprint.clone(), meta.value.clone());
+    }
+    (format!("FP_{}P", placement.pads.len()), String::new())
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn layer_side_label(layer: Layer) -> &'static str {
+    match layer {
+        Layer::TopCopper => "Top",
+        Layer::BottomCopper => "Bottom",
+    }
+}
+
+fn generate_bom_csv(board: &PcbBoard, schematic: Option<&Schematic>) -> String {
+    // Group by (footprint, value, side) in deterministic order
+    let mut groups: BTreeMap<(String, String, &'static str), Vec<String>> = BTreeMap::new();
+    for placement in &board.placements {
+        let (footprint, value) = resolve_component_meta(board, schematic, placement);
+        let side = layer_side_label(placement.side);
+        groups
+            .entry((footprint, value, side))
+            .or_default()
+            .push(placement.refdes.clone());
+    }
+
+    let mut out = String::from("Designators,Quantity,Footprint,Value,Layer\n");
+    for ((footprint, value, side), mut refdes_list) in groups {
+        refdes_list.sort();
+        let designators = refdes_list.join(" ");
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{}",
+            csv_escape(&designators),
+            refdes_list.len(),
+            csv_escape(&footprint),
+            csv_escape(&value),
+            side
+        );
+    }
+    out
+}
+
+fn generate_centroid_csv(
+    board: &PcbBoard,
+    pads: &[ResolvedPad],
+    schematic: Option<&Schematic>,
+) -> String {
+    let mut placements: Vec<&FootprintPlacement> = board.placements.iter().collect();
+    placements.sort_by(|a, b| a.refdes.cmp(&b.refdes));
+
+    let mut out =
+        String::from("Designator,Footprint,Value,Mid X (mm),Mid Y (mm),Rotation (deg),Layer\n");
+    for placement in placements {
+        let (footprint, value) = resolve_component_meta(board, schematic, placement);
+        let comp_pads: Vec<&ResolvedPad> = pads
+            .iter()
+            .filter(|p| p.pin_ref.refdes == placement.refdes)
+            .collect();
+        let (mid_x, mid_y) = if comp_pads.is_empty() {
+            (placement.x_mm, placement.y_mm)
+        } else {
+            let (pmin, pmax) = component_pad_aabb(placement, &comp_pads);
+            ((pmin[0] + pmax[0]) * 0.5, (pmin[1] + pmax[1]) * 0.5)
+        };
+        let _ = writeln!(
+            out,
+            "{},{},{},{:.4},{:.4},{:.1},{}",
+            csv_escape(&placement.refdes),
+            csv_escape(&footprint),
+            csv_escape(&value),
+            mid_x,
+            mid_y,
+            placement.rotation_deg,
+            layer_side_label(placement.side),
+        );
+    }
+    out
+}
+
+fn parse_csv_line(line: &str) -> Result<Vec<String>, EdaError> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    if in_quotes {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!("unterminated CSV quote in `{line}`"),
+        });
+    }
+    fields.push(cur);
+    Ok(fields)
+}
+
+fn verify_bom_and_centroid(
+    board: &PcbBoard,
+    bom_csv: &str,
+    centroid_csv: &str,
+) -> Result<(usize, usize), EdaError> {
+    let expected_refdes: BTreeSet<&str> =
+        board.placements.iter().map(|p| p.refdes.as_str()).collect();
+
+    let mut bom_lines = bom_csv.lines();
+    let bom_hdr = bom_lines
+        .next()
+        .ok_or_else(|| EdaError::RoundTripMismatch {
+            detail: "bom.csv is empty".to_string(),
+        })?;
+    if bom_hdr != "Designators,Quantity,Footprint,Value,Layer" {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!("unexpected bom.csv header `{bom_hdr}`"),
+        });
+    }
+    let mut bom_rows = 0usize;
+    let mut bom_seen = BTreeSet::new();
+    for line in bom_lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_csv_line(line)?;
+        if cols.len() != 5 {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!("bom.csv row has {} columns, expected 5", cols.len()),
+            });
+        }
+        let qty: usize = cols[1].parse().map_err(|_| EdaError::RoundTripMismatch {
+            detail: format!("invalid bom.csv quantity `{}`", cols[1]),
+        })?;
+        let names: Vec<&str> = cols[0].split_whitespace().collect();
+        if names.len() != qty {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!(
+                    "bom.csv quantity {qty} does not match designator count {}",
+                    names.len()
+                ),
+            });
+        }
+        for name in names {
+            if !bom_seen.insert(name.to_string()) {
+                return Err(EdaError::RoundTripMismatch {
+                    detail: format!("duplicate designator `{name}` in bom.csv"),
+                });
+            }
+        }
+        bom_rows += 1;
+    }
+    let bom_seen_refs: BTreeSet<&str> = bom_seen.iter().map(String::as_str).collect();
+    if bom_seen_refs != expected_refdes {
+        return Err(EdaError::RoundTripMismatch {
+            detail: "bom.csv designators do not match board placements".to_string(),
+        });
+    }
+
+    let mut cen_lines = centroid_csv.lines();
+    let cen_hdr = cen_lines
+        .next()
+        .ok_or_else(|| EdaError::RoundTripMismatch {
+            detail: "centroid.csv is empty".to_string(),
+        })?;
+    if cen_hdr != "Designator,Footprint,Value,Mid X (mm),Mid Y (mm),Rotation (deg),Layer" {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!("unexpected centroid.csv header `{cen_hdr}`"),
+        });
+    }
+    let mut centroid_rows = 0usize;
+    let mut cen_seen = BTreeSet::new();
+    for line in cen_lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols = parse_csv_line(line)?;
+        if cols.len() != 7 {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!("centroid.csv row has {} columns, expected 7", cols.len()),
+            });
+        }
+        let mx: f64 = cols[3].parse().map_err(|_| EdaError::RoundTripMismatch {
+            detail: format!("invalid centroid Mid X `{}`", cols[3]),
+        })?;
+        let my: f64 = cols[4].parse().map_err(|_| EdaError::RoundTripMismatch {
+            detail: format!("invalid centroid Mid Y `{}`", cols[4]),
+        })?;
+        let rot: f64 = cols[5].parse().map_err(|_| EdaError::RoundTripMismatch {
+            detail: format!("invalid centroid Rotation `{}`", cols[5]),
+        })?;
+        if !mx.is_finite() || !my.is_finite() || !rot.is_finite() {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!("non-finite numeric field in centroid.csv row `{line}`"),
+            });
+        }
+        if cols[6] != "Top" && cols[6] != "Bottom" {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!("invalid centroid Layer `{}`", cols[6]),
+            });
+        }
+        if !cen_seen.insert(cols[0].clone()) {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!("duplicate designator `{}` in centroid.csv", cols[0]),
+            });
+        }
+        centroid_rows += 1;
+    }
+    let cen_seen_refs: BTreeSet<&str> = cen_seen.iter().map(String::as_str).collect();
+    if cen_seen_refs != expected_refdes {
+        return Err(EdaError::RoundTripMismatch {
+            detail: "centroid.csv designators do not match board placements".to_string(),
+        });
+    }
+
+    Ok((bom_rows, centroid_rows))
 }

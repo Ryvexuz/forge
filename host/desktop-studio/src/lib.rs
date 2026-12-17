@@ -13,6 +13,7 @@ pub mod dev_jobs;
 mod dev_session;
 mod audio_mix;
 mod eda_project;
+pub mod eda_board_doc;
 pub mod engineering_project;
 pub mod game_preview;
 pub mod habit_editor;
@@ -203,6 +204,7 @@ pub struct DesktopStudioApp {
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
     saved_copper: Option<String>,
+    eda_board_doc: Option<eda_board_doc::EdaBoardDocument>,
     mix: Option<audio_mix::AudioMix>,
     last_mix: Option<PathBuf>,
     cut_editor: Option<media_cut::CutEditor>,
@@ -392,6 +394,7 @@ impl DesktopStudioApp {
             drag_sculpt_undo_pushed: false,
             playtest: None,
             saved_copper: None,
+            eda_board_doc: None,
             mix: None,
             last_mix: None,
             cut_editor: None,
@@ -1586,10 +1589,18 @@ impl DesktopStudioApp {
             if self.showing_study() && !matches!(tokens[0], "query" | "switch_mode") {
                 return Err(format!("script line {line_no}: use study_hide to return to CAD first"));
             }
-            if tokens[0].starts_with("eda_") || tokens == ["query", "eda"] {
+            if tokens[0].starts_with("eda_")
+                || tokens == ["query", "eda"]
+                || tokens == ["query", "eda_doc"]
+            {
                 let reply = self.eda_command(line).map_err(|e| format!("script line {line_no}: {e}"))?;
                 if tokens[0] == "query" {
-                    out.queries.push(("eda".into(), reply));
+                    let key = if tokens.get(1) == Some(&"eda_doc") {
+                        "eda_doc"
+                    } else {
+                        "eda"
+                    };
+                    out.queries.push((key.into(), reply));
                 }
                 out.executed_commands += 1;
                 continue;
