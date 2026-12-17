@@ -588,6 +588,9 @@ fn verify_mp4_decode_and_pattern_indices(
             matches!(err, CodecError::Unavailable { ref guidance, .. } if !guidance.is_empty()),
             "{filename}: expected CodecError::Unavailable with guidance, got {err:?}"
         );
+        eprintln!(
+            "DECODER_ABSENT: {filename} ({expected_codec}) has no available decoder on this host; verified CodecError::Unavailable"
+        );
         return;
     };
 

@@ -1916,9 +1916,20 @@ mod linux_video {
         let _ = writeln!(md, "# Codec Test Fixtures Provenance\n");
         let _ = writeln!(
             md,
-            "All fixtures in this directory are synthetic Broadsword-authored media generated locally\n\
-             from `mediaio::pattern::generate_yuv420_frame(256, 256, i)` (zero third-party media,\n\
-             zero GPL/source-built OpenH264/bundled-FFmpeg video encoders).\n"
+            "All fixtures in this directory are first-party, synthetic, Broadsword-authored media\n\
+             generated locally from `mediaio::pattern::generate_yuv420_frame(256, 256, i)`\n\
+             (zero third-party media).\n"
+        );
+        let _ = writeln!(md, "## License & Patent Status\n");
+        let _ = writeln!(
+            md,
+            "The fixture content is first-party, synthetic, and Broadsword-authored; the outbound\n\
+             license for the fixtures is not yet chosen (Lazlo's decision, pending). The `.h264`,\n\
+             `.h265`, `.mp4`, and `_hevc.mp4` files are H.264 and HEVC bitstreams — patent-encumbered\n\
+             formats covered by patent pools (e.g. Via LA / Access Advance) — encoded locally by\n\
+             NVIDIA NVENC from the installed driver. These fixtures are kept for decode testing only.\n\
+             Bundled LGPL FFmpeg was only used to repackage the bitstreams (`-c:v copy`), never to\n\
+             encode, and no GPL code is involved.\n"
         );
 
         let _ = writeln!(md, "## WP-F1 Video Fixtures (Linux NVENC)\n");

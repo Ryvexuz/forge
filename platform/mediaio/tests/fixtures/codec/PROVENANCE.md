@@ -1,8 +1,18 @@
 # Codec Test Fixtures Provenance
 
-All fixtures in this directory are synthetic Broadsword-authored media generated locally
-from `mediaio::pattern::generate_yuv420_frame(256, 256, i)` (zero third-party media,
-zero GPL/source-built OpenH264/bundled-FFmpeg video encoders).
+All fixtures in this directory are first-party, synthetic, Broadsword-authored media
+generated locally from `mediaio::pattern::generate_yuv420_frame(256, 256, i)`
+(zero third-party media).
+
+## License & Patent Status
+
+The fixture content is first-party, synthetic, and Broadsword-authored; the outbound
+license for the fixtures is not yet chosen (Lazlo's decision, pending). The `.h264`,
+`.h265`, `.mp4`, and `_hevc.mp4` files are H.264 and HEVC bitstreams — patent-encumbered
+formats covered by patent pools (e.g. Via LA / Access Advance) — encoded locally by
+NVIDIA NVENC from the installed driver. These fixtures are kept for decode testing only.
+Bundled LGPL FFmpeg was only used to repackage the bitstreams (`-c:v copy`), never to
+encode, and no GPL code is involved.
 
 ## WP-F1 Video Fixtures (Linux NVENC)
 
