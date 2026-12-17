@@ -17,6 +17,8 @@ pub(crate) mod ffmpeg;
 pub(crate) mod ffmpeg_legacy;
 #[path = "nvdec.rs"]
 pub(crate) mod nvdec;
+#[path = "vaapi.rs"]
+pub(crate) mod vaapi;
 
 pub(crate) type ProbeVideoFn = fn(VideoCodec, CodecDirection, CodecPolicy) -> BackendProbe;
 pub(crate) type ProbeAudioFn = fn(AudioCodec, CodecDirection, CodecPolicy) -> BackendProbe;
@@ -44,6 +46,7 @@ static REGISTERED_BACKENDS: &[BackendEntry] = &[
     ffmpeg::BACKEND_ENTRY,
     ffmpeg_legacy::BACKEND_ENTRY,
     nvdec::BACKEND_ENTRY,
+    vaapi::BACKEND_ENTRY,
 ];
 
 /// Returns all codec backends compiled and registered in this build.
