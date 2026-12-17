@@ -4,14 +4,27 @@ use crate::geometry::{
     polygon_min_edge_distance, polygons_intersect_or_overlap, scanline_x_intervals,
     segment_inside_domain, subtract_intervals,
 };
+use crate::surfacing::{SurfaceMesh, SurfaceStrategy, emit_surface_operation};
 
 const MAX_OFFSET_RINGS: usize = 4096;
+
+/// Cutter end geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    /// Flat-bottomed end mill. Default for every existing constructor.
+    #[default]
+    FlatEndMill,
+    /// Ball-nose end mill: hemispherical tip of radius `diameter_mm / 2`.
+    /// The programmed point is the lowest point of the ball (tool tip).
+    BallNose,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
     pub tool_number: u16,
     pub diameter_mm: f64,
     pub flute_length_mm: f64,
+    pub profile: ToolProfile,
 }
 
 impl ToolSpec {
@@ -35,7 +48,24 @@ impl ToolSpec {
             tool_number,
             diameter_mm,
             flute_length_mm,
+            profile: ToolProfile::FlatEndMill,
         })
+    }
+
+    /// Ball-nose cutter with the same validation as [`ToolSpec::new`].
+    pub fn ball_nose(
+        tool_number: u16,
+        diameter_mm: f64,
+        flute_length_mm: f64,
+    ) -> Result<Self, CamError> {
+        Ok(Self::new(tool_number, diameter_mm, flute_length_mm)?
+            .with_profile(ToolProfile::BallNose))
+    }
+
+    /// Returns this tool with its end geometry replaced by `profile`.
+    pub fn with_profile(mut self, profile: ToolProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     pub fn radius_mm(&self) -> f64 {
@@ -259,6 +289,20 @@ pub enum Operation {
         z_bottom: f64,
         retract_z: f64,
     },
+    /// 3-axis ball-nose surface finishing over a triangle mesh (for example a
+    /// tessellated B-rep). See [`crate::surfacing`] for the algorithms. The
+    /// tool must be [`ToolProfile::BallNose`]. Tool tip Z follows the
+    /// drop-cutter contact height, so the cut depth comes from the mesh, not
+    /// from `CuttingParams::stepdown_mm` (which only caps the waterline Z step).
+    Surface3Axis {
+        mesh: SurfaceMesh,
+        strategy: SurfaceStrategy,
+        /// Maximum scallop (cusp) height left between adjacent passes, mm.
+        scallop_height_mm: f64,
+        /// Chordal tolerance of the linearised path against the ideal
+        /// drop-cutter surface, mm. Must be smaller than `scallop_height_mm`.
+        tolerance_mm: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -444,6 +488,23 @@ pub fn generate_toolpath(
                 validate_op_z(stock, tool, *z_top, *z_bottom)?;
                 validate_drill_op(holes, *cycle, *z_top, *retract_z, tool, params)?;
                 emit_drill_cycle(&mut moves, holes, *cycle, *z_bottom, *retract_z, params);
+            }
+            Operation::Surface3Axis {
+                mesh,
+                strategy,
+                scallop_height_mm,
+                tolerance_mm,
+            } => {
+                emit_surface_operation(
+                    &mut moves,
+                    stock,
+                    tool,
+                    params,
+                    mesh,
+                    *strategy,
+                    *scallop_height_mm,
+                    *tolerance_mm,
+                )?;
             }
         }
     }

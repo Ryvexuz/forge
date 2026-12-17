@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 use brep_kernel::brep::TopoRole;
 
+use crate::constrained_sketch::validate_constrained_sketch_spec;
+pub use crate::constrained_sketch::{ConstrainedSketchSpec, GeometricConstraint};
 use crate::settings::{ParametricConfig, ParametricError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -335,6 +337,8 @@ pub enum FeatureKind {
     Boolean(BooleanSpec),
     Hole(HoleSpec),
     FilletSet(FilletSetSpec),
+    /// Geometric-constraint sketch solved by `constraint-sketch` (see [`crate::constrained_sketch`]).
+    ConstrainedSketch(ConstrainedSketchSpec),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -347,7 +351,10 @@ impl FeatureNode {
     pub fn is_sketch(&self) -> bool {
         matches!(
             self.kind,
-            FeatureKind::Sketch(_) | FeatureKind::CircleSketch(_) | FeatureKind::ProfileSketch(_)
+            FeatureKind::Sketch(_)
+                | FeatureKind::CircleSketch(_)
+                | FeatureKind::ProfileSketch(_)
+                | FeatureKind::ConstrainedSketch(_)
         )
     }
 
@@ -360,6 +367,7 @@ impl FeatureNode {
             FeatureKind::Sketch(s) => plane_dependencies(&s.plane),
             FeatureKind::CircleSketch(s) => plane_dependencies(&s.plane),
             FeatureKind::ProfileSketch(s) => plane_dependencies(&s.plane),
+            FeatureKind::ConstrainedSketch(s) => plane_dependencies(&s.plane),
             FeatureKind::Extrude(e) => match e.base_solid {
                 Some(b) if b != e.sketch => vec![e.sketch, b],
                 _ => vec![e.sketch],
@@ -420,6 +428,10 @@ impl FeatureNode {
 
         match &self.kind {
             FeatureKind::Sketch(s) => validate_sketch_spec(s, config),
+            FeatureKind::ConstrainedSketch(s) => {
+                validate_sketch_plane(&s.plane)?;
+                validate_constrained_sketch_spec(s, config)
+            }
             FeatureKind::Extrude(e) => {
                 if e.sketch.0 == 0 {
                     return Err(ParametricError::invalid_input(
@@ -1051,6 +1063,9 @@ impl PartDocument {
                 }
                 FeatureKind::ProfileSketch(ps) => {
                     validate_plane_parent(self, f.id, &ps.plane)?;
+                }
+                FeatureKind::ConstrainedSketch(cs) => {
+                    validate_plane_parent(self, f.id, &cs.plane)?;
                 }
                 FeatureKind::Extrude(e) => {
                     let sk = self.feature(e.sketch).unwrap();

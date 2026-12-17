@@ -1,27 +1,36 @@
-//! `VaApi` hardware H.264 video decode backend (CODEC-design.md §3.3, WP-4).
+//! `VaApi` hardware H.264 and HEVC video decode backend (CODEC-design.md §2.4, §3.3, WP-4 + GAP4-01).
 //!
 //! Linux-only: loads the OS-provided MIT `libva.so.2` and `libva-drm.so.2` exclusively through
 //! [`foundation::dynlib::DynLib::open_system_library`] (both already in WP-2's
 //! `ALLOWED_UNIX_SYSTEM_LIBS`), with minimal hand-written `#[repr(C)]` declarations of the
-//! `va/va.h` and `va/va_drm.h` ABI (zero new Cargo deps, zero GPL distro `libavcodec.so`).
+//! `va/va.h`, `va/va_dec_hevc.h`, and `va/va_drm.h` ABI (zero new Cargo deps, zero GPL distro
+//! `libavcodec.so`).
 //!
 //! - **Probe (never `dlopen`-only):** scans `/dev/dri/renderD128..=135` (cleanly skipping
 //!   non-VA nodes such as NVIDIA `renderD129`), opens `vaGetDisplayDRM` → `vaInitialize` →
 //!   `vaQueryConfigEntrypoints` (`VAEntrypointVLD`) + `vaQuerySurfaceAttributes` min/max caps.
-//!   Reports `Available { hw: true }` for `VideoCodec::H264` when an H.264 VLD device is found,
-//!   and `BackendStatus::UnsupportedProfile` for `Hevc`, `Av1`, and `Vp9` until follow-on
-//!   bitstream parsers land (CODEC-design.md §2.4, §3.3).
-//! - **Pipeline:** bounded pure-Rust H.264 Annex B / `avcC` + SPS/PPS/slice-header/DPB parser
-//!   (`codec/bitstream.rs`) → `VAPictureParameterBufferH264` / `VAIQMatrixBufferH264` /
-//!   `VASliceParameterBufferH264` / `VASliceDataBufferType` → `vaBeginPicture` /
-//!   `vaRenderPicture` / `vaEndPicture` → `vaSyncSurface` → `vaDeriveImage` / `vaGetImage`
-//!   (NV12/I420/YV12 → planar YUV420p into the caller's reusable [`VideoFrame`]).
+//!   Reports `Available { hw: true }` for `VideoCodec::H264` and `VideoCodec::Hevc` when VLD
+//!   profiles are exposed on an AMD/Intel VA-API device, and `BackendStatus::UnsupportedProfile`
+//!   for `Av1` and `Vp9` until follow-on bitstream parsers land (CODEC-design.md §2.4, §3.3).
+//! - **Pipelines:**
+//!   - H.264: bounded pure-Rust Annex B / `avcC` + SPS/PPS/slice/DPB parser (`codec/bitstream.rs`)
+//!     → `VAPictureParameterBufferH264` / `VAIQMatrixBufferH264` / `VASliceParameterBufferH264` /
+//!     `VASliceDataBufferType` → `vaBeginPicture`/`vaRenderPicture`/`vaEndPicture` →
+//!     `vaSyncSurface` → `vaDeriveImage`/`vaGetImage` (NV12/I420/YV12 → planar YUV420p).
+//!   - HEVC: bounded pure-Rust Annex B / `hvcC` + VPS/SPS/PPS/slice/RPS/DPB parser
+//!     (`codec/hevc_bitstream.rs`) → `VAPictureParameterBufferHEVC` / `VAIQMatrixBufferHEVC` /
+//!     `VASliceParameterBufferHEVC` / `VASliceDataBufferType` → shared `VaDecodeSession` and
+//!     NV12/I420/YV12 readback into the caller's reusable [`VideoFrame`].
 //!
 //! On non-Linux targets the backend is registered cleanly and reports `MissingLibrary`.
 
 #[cfg(any(target_os = "linux", test))]
 #[path = "bitstream.rs"]
 pub(crate) mod bitstream;
+
+#[cfg(any(target_os = "linux", test))]
+#[path = "hevc_bitstream.rs"]
+pub(crate) mod hevc_bitstream;
 
 use crate::codec::backends::BackendEntry;
 use crate::codec::types::{
@@ -60,9 +69,12 @@ fn probe_video(codec: VideoCodec, direction: CodecDirection, _policy: CodecPolic
     }
     match codec {
         VideoCodec::H264 => platform::probe_h264(),
-        VideoCodec::Hevc | VideoCodec::Av1 | VideoCodec::Vp9 => BackendProbe::unavailable(
+        VideoCodec::Hevc => platform::probe_hevc(),
+        VideoCodec::Av1 | VideoCodec::Vp9 => BackendProbe::unavailable(
             BackendStatus::UnsupportedProfile,
-            format!("VA-API WP-4 implements H.264 decode; `{codec}` VA-API parser is follow-on"),
+            format!(
+                "VA-API implements H.264 and HEVC decode; `{codec}` VA-API parser is follow-on"
+            ),
         ),
         VideoCodec::Ffv1 | VideoCodec::Vp8 | VideoCodec::Mjpeg => BackendProbe::unavailable(
             BackendStatus::UnsupportedProfile,
@@ -75,19 +87,22 @@ fn create_video_decoder(
     config: &VideoStreamConfig,
     _policy: CodecPolicy,
 ) -> Result<Box<dyn VideoDecoder>, CodecError> {
-    if config.codec != VideoCodec::H264 {
-        return Err(CodecError::UnsupportedProfile(format!(
-            "VA-API backend implements H.264 decode only; `{}` is unsupported",
-            config.codec
-        )));
-    }
+    let create_fn = match config.codec {
+        VideoCodec::H264 => platform::create_h264,
+        VideoCodec::Hevc => platform::create_hevc,
+        other => {
+            return Err(CodecError::UnsupportedProfile(format!(
+                "VA-API backend implements H.264 and HEVC decode only; `{other}` is unsupported"
+            )));
+        }
+    };
     if config.width > 0 && config.height > 0 {
         config
             .limits
             .check_dimensions(config.width, config.height, 4)
             .map_err(CodecError::LimitsExceeded)?;
     }
-    platform::create_h264(config)
+    create_fn(config)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -102,7 +117,20 @@ mod platform {
         BackendProbe::unavailable(BackendStatus::MissingLibrary, DETAIL)
     }
 
+    pub(super) fn probe_hevc() -> BackendProbe {
+        BackendProbe::unavailable(BackendStatus::MissingLibrary, DETAIL)
+    }
+
     pub(super) fn create_h264(
+        _config: &VideoStreamConfig,
+    ) -> Result<Box<dyn VideoDecoder>, CodecError> {
+        Err(CodecError::BackendFailed {
+            backend: CodecBackendId::VaApi,
+            detail: DETAIL.into(),
+        })
+    }
+
+    pub(super) fn create_hevc(
         _config: &VideoStreamConfig,
     ) -> Result<Box<dyn VideoDecoder>, CodecError> {
         Err(CodecError::BackendFailed {
@@ -127,6 +155,12 @@ mod platform {
     use super::bitstream::{
         DpbPic, H264Dpb, H264Extradata, MAX_DPB_FRAMES, MAX_REF_LIST_LEN, Pps, SLICE_TYPE_B,
         ScalingMatrices, SliceHeader, Sps,
+    };
+    use super::hevc_bitstream::{
+        HEVC_SLICE_B, HEVC_SLICE_I, HevcDpb, HevcDpbPic, HevcExtradata, HevcNalHeader, HevcPps,
+        HevcRefState, HevcRpsRole, HevcScalingLists, HevcSliceHeader, HevcSps, HevcVps,
+        MAX_HEVC_REF_FRAMES, MAX_TILE_COLUMNS, MAX_TILE_ROWS, NAL_EOB_NUT, NAL_EOS_NUT, NAL_PPS,
+        NAL_SPS, NAL_VPS,
     };
     use crate::codec::types::{
         BackendProbe, BackendStatus, CodecBackendId, CodecError, EncodedPacket, VideoDecoder,
@@ -156,6 +190,7 @@ mod platform {
     const VA_PROFILE_H264_MAIN: c_int = 6;
     const VA_PROFILE_H264_HIGH: c_int = 7;
     const VA_PROFILE_H264_CONSTRAINED_BASELINE: c_int = 13;
+    const VA_PROFILE_HEVC_MAIN: c_int = 17;
 
     const VA_ENTRYPOINT_VLD: c_int = 1;
 
@@ -179,6 +214,12 @@ mod platform {
     const VA_PICTURE_H264_INVALID: u32 = 0x0000_0001;
     const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x0000_0008;
     const VA_PICTURE_H264_LONG_TERM_REFERENCE: u32 = 0x0000_0010;
+
+    const VA_PICTURE_HEVC_INVALID: u32 = 0x0000_0001;
+    const VA_PICTURE_HEVC_LONG_TERM_REFERENCE: u32 = 0x0000_0008;
+    const VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 0x0000_0010;
+    const VA_PICTURE_HEVC_RPS_ST_CURR_AFTER: u32 = 0x0000_0020;
+    const VA_PICTURE_HEVC_RPS_LT_CURR: u32 = 0x0000_0040;
 
     const VA_FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
     const VA_FOURCC_I420: u32 = u32::from_le_bytes(*b"I420");
@@ -318,6 +359,116 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct VaPictureHevc {
+        picture_id: VaSurfaceId,
+        pic_order_cnt: i32,
+        flags: u32,
+        va_reserved: [u32; 4],
+    }
+
+    impl VaPictureHevc {
+        const fn invalid() -> Self {
+            Self {
+                picture_id: VA_INVALID_SURFACE,
+                pic_order_cnt: 0,
+                flags: VA_PICTURE_HEVC_INVALID,
+                va_reserved: [0; 4],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VaPictureParameterBufferHevc {
+        curr_pic: VaPictureHevc,
+        reference_frames: [VaPictureHevc; MAX_HEVC_REF_FRAMES],
+        pic_width_in_luma_samples: u16,
+        pic_height_in_luma_samples: u16,
+        pic_fields: u32,
+        sps_max_dec_pic_buffering_minus1: u8,
+        bit_depth_luma_minus8: u8,
+        bit_depth_chroma_minus8: u8,
+        pcm_sample_bit_depth_luma_minus1: u8,
+        pcm_sample_bit_depth_chroma_minus1: u8,
+        log2_min_luma_coding_block_size_minus3: u8,
+        log2_diff_max_min_luma_coding_block_size: u8,
+        log2_min_transform_block_size_minus2: u8,
+        log2_diff_max_min_transform_block_size: u8,
+        log2_min_pcm_luma_coding_block_size_minus3: u8,
+        log2_diff_max_min_pcm_luma_coding_block_size: u8,
+        max_transform_hierarchy_depth_intra: u8,
+        max_transform_hierarchy_depth_inter: u8,
+        init_qp_minus26: i8,
+        diff_cu_qp_delta_depth: u8,
+        pps_cb_qp_offset: i8,
+        pps_cr_qp_offset: i8,
+        log2_parallel_merge_level_minus2: u8,
+        num_tile_columns_minus1: u8,
+        num_tile_rows_minus1: u8,
+        column_width_minus1: [u16; MAX_TILE_COLUMNS],
+        row_height_minus1: [u16; MAX_TILE_ROWS],
+        slice_parsing_fields: u32,
+        log2_max_pic_order_cnt_lsb_minus4: u8,
+        num_short_term_ref_pic_sets: u8,
+        num_long_term_ref_pic_sps: u8,
+        num_ref_idx_l0_default_active_minus1: u8,
+        num_ref_idx_l1_default_active_minus1: u8,
+        pps_beta_offset_div2: i8,
+        pps_tc_offset_div2: i8,
+        num_extra_slice_header_bits: u8,
+        st_rps_bits: u32,
+        va_reserved: [u32; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VaIqMatrixBufferHevc {
+        scaling_list_4x4: [[u8; 16]; 6],
+        scaling_list_8x8: [[u8; 64]; 6],
+        scaling_list_16x16: [[u8; 64]; 6],
+        scaling_list_32x32: [[u8; 64]; 2],
+        scaling_list_dc_16x16: [u8; 6],
+        scaling_list_dc_32x32: [u8; 2],
+        va_reserved: [u32; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct VaSliceParameterBufferHevc {
+        slice_data_size: u32,
+        slice_data_offset: u32,
+        slice_data_flag: u32,
+        slice_data_byte_offset: u32,
+        slice_segment_address: u32,
+        ref_pic_list: [[u8; MAX_HEVC_REF_FRAMES]; 2],
+        long_slice_flags: u32,
+        collocated_ref_idx: u8,
+        num_ref_idx_l0_active_minus1: u8,
+        num_ref_idx_l1_active_minus1: u8,
+        slice_qp_delta: i8,
+        slice_cb_qp_offset: i8,
+        slice_cr_qp_offset: i8,
+        slice_beta_offset_div2: i8,
+        slice_tc_offset_div2: i8,
+        luma_log2_weight_denom: u8,
+        delta_chroma_log2_weight_denom: i8,
+        delta_luma_weight_l0: [i8; MAX_HEVC_REF_FRAMES],
+        luma_offset_l0: [i8; MAX_HEVC_REF_FRAMES],
+        delta_chroma_weight_l0: [[i8; 2]; MAX_HEVC_REF_FRAMES],
+        chroma_offset_l0: [[i8; 2]; MAX_HEVC_REF_FRAMES],
+        delta_luma_weight_l1: [i8; MAX_HEVC_REF_FRAMES],
+        luma_offset_l1: [i8; MAX_HEVC_REF_FRAMES],
+        delta_chroma_weight_l1: [[i8; 2]; MAX_HEVC_REF_FRAMES],
+        chroma_offset_l1: [[i8; 2]; MAX_HEVC_REF_FRAMES],
+        five_minus_max_num_merge_cand: u8,
+        num_entry_point_offsets: u16,
+        entry_offset_to_subset_array: u16,
+        slice_data_num_emu_prevn_bytes: u16,
+        va_reserved: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct VaImageFormat {
         fourcc: u32,
         byte_order: u32,
@@ -411,6 +562,55 @@ mod platform {
         assert!(offset_of!(VaImage, pitches) == 68);
         assert!(offset_of!(VaImage, offsets) == 80);
         assert!(offset_of!(VaImage, va_reserved) == 104);
+
+        // Layouts verified against libva 2.23.0 (`va/va.h`, `va/va_dec_hevc.h`) on LP64 Linux.
+        assert!(size_of::<VaPictureHevc>() == 28);
+        assert!(offset_of!(VaPictureHevc, pic_order_cnt) == 4);
+        assert!(offset_of!(VaPictureHevc, flags) == 8);
+        assert!(offset_of!(VaPictureHevc, va_reserved) == 12);
+
+        assert!(size_of::<VaPictureParameterBufferHevc>() == 604);
+        assert!(offset_of!(VaPictureParameterBufferHevc, reference_frames) == 28);
+        assert!(offset_of!(VaPictureParameterBufferHevc, pic_width_in_luma_samples) == 448);
+        assert!(offset_of!(VaPictureParameterBufferHevc, pic_fields) == 452);
+        assert!(
+            offset_of!(
+                VaPictureParameterBufferHevc,
+                sps_max_dec_pic_buffering_minus1
+            ) == 456
+        );
+        assert!(offset_of!(VaPictureParameterBufferHevc, column_width_minus1) == 476);
+        assert!(offset_of!(VaPictureParameterBufferHevc, row_height_minus1) == 514);
+        assert!(offset_of!(VaPictureParameterBufferHevc, slice_parsing_fields) == 556);
+        assert!(
+            offset_of!(
+                VaPictureParameterBufferHevc,
+                log2_max_pic_order_cnt_lsb_minus4
+            ) == 560
+        );
+        assert!(offset_of!(VaPictureParameterBufferHevc, st_rps_bits) == 568);
+        assert!(offset_of!(VaPictureParameterBufferHevc, va_reserved) == 572);
+
+        assert!(size_of::<VaIqMatrixBufferHevc>() == 1016);
+        assert!(offset_of!(VaIqMatrixBufferHevc, scaling_list_8x8) == 96);
+        assert!(offset_of!(VaIqMatrixBufferHevc, scaling_list_16x16) == 480);
+        assert!(offset_of!(VaIqMatrixBufferHevc, scaling_list_32x32) == 864);
+        assert!(offset_of!(VaIqMatrixBufferHevc, scaling_list_dc_16x16) == 992);
+        assert!(offset_of!(VaIqMatrixBufferHevc, scaling_list_dc_32x32) == 998);
+        assert!(offset_of!(VaIqMatrixBufferHevc, va_reserved) == 1000);
+
+        assert!(size_of::<VaSliceParameterBufferHevc>() == 264);
+        assert!(offset_of!(VaSliceParameterBufferHevc, ref_pic_list) == 20);
+        assert!(offset_of!(VaSliceParameterBufferHevc, long_slice_flags) == 52);
+        assert!(offset_of!(VaSliceParameterBufferHevc, collocated_ref_idx) == 56);
+        assert!(offset_of!(VaSliceParameterBufferHevc, luma_log2_weight_denom) == 64);
+        assert!(offset_of!(VaSliceParameterBufferHevc, delta_luma_weight_l0) == 66);
+        assert!(offset_of!(VaSliceParameterBufferHevc, chroma_offset_l0) == 126);
+        assert!(offset_of!(VaSliceParameterBufferHevc, delta_luma_weight_l1) == 156);
+        assert!(offset_of!(VaSliceParameterBufferHevc, five_minus_max_num_merge_cand) == 246);
+        assert!(offset_of!(VaSliceParameterBufferHevc, num_entry_point_offsets) == 248);
+        assert!(offset_of!(VaSliceParameterBufferHevc, slice_data_num_emu_prevn_bytes) == 252);
+        assert!(offset_of!(VaSliceParameterBufferHevc, va_reserved) == 256);
     };
 
     // ---------------------------------------------------------------------------------------
@@ -703,11 +903,48 @@ mod platform {
         }
     }
 
+    #[derive(Debug, Clone)]
+    struct HevcCaps {
+        render_node: String,
+        vendor: String,
+        va_major: i32,
+        va_minor: i32,
+        min_width: u32,
+        max_width: u32,
+        min_height: u32,
+        max_height: u32,
+        caps_from_driver: bool,
+    }
+
+    impl HevcCaps {
+        fn check_dimensions(&self, w: u32, h: u32) -> Result<(), CodecError> {
+            if w < self.min_width
+                || h < self.min_height
+                || w > self.max_width
+                || h > self.max_height
+            {
+                return Err(CodecError::UnsupportedProfile(format!(
+                    "HEVC {w}x{h} outside vaQuerySurfaceAttributes caps ({}x{}..={}x{}) on {}",
+                    self.min_width,
+                    self.min_height,
+                    self.max_width,
+                    self.max_height,
+                    self.render_node
+                )));
+            }
+            Ok(())
+        }
+    }
+
     enum VaRuntime {
         MissingLibrary(String),
         NoHardware(String),
         UnsupportedProfile(String),
-        Ready { fns: Box<VaApiFns>, h264: H264Caps },
+        Ready {
+            fns: Box<VaApiFns>,
+            h264: Option<H264Caps>,
+            hevc: Option<HevcCaps>,
+        },
     }
 
     static VA_RUNTIME: OnceLock<VaRuntime> = OnceLock::new();
@@ -860,6 +1097,21 @@ mod platform {
         Some((min_w, max_w, min_h, max_h, queried))
     }
 
+    fn has_vld_entrypoint(fns: &VaApiFns, dpy: VaDisplay, profile: c_int) -> bool {
+        let mut entrypoints = [0_i32; 32];
+        let mut num_ep: c_int = 0;
+        // SAFETY: `entrypoints` holds up to 32 `VAEntrypoint` entries.
+        let rc = unsafe {
+            (fns.query_config_entrypoints)(dpy, profile, entrypoints.as_mut_ptr(), &mut num_ep)
+        };
+        if rc == VA_STATUS_SUCCESS && num_ep > 0 {
+            let count = (num_ep as usize).min(entrypoints.len());
+            entrypoints[..count].contains(&VA_ENTRYPOINT_VLD)
+        } else {
+            false
+        }
+    }
+
     fn runtime() -> &'static VaRuntime {
         VA_RUNTIME.get_or_init(|| {
             let fns = match VaApiFns::load() {
@@ -870,13 +1122,26 @@ mod platform {
             let mut any_render_node = false;
             let mut any_va_display = false;
             let mut last_err = String::new();
+            let mut h264_caps: Option<H264Caps> = None;
+            let mut hevc_caps: Option<HevcCaps> = None;
 
             for idx in 128..=135 {
-                let dev_path = format!("/dev/dri/renderD{idx}");
+                let node_name = format!("renderD{idx}");
+                let dev_path = format!("/dev/dri/{node_name}");
                 if !std::path::Path::new(&dev_path).exists() {
                     continue;
                 }
                 any_render_node = true;
+                // Skip NVIDIA render nodes (`0x10de`) explicitly: NVIDIA GPUs are served by the
+                // dedicated NVDEC backend, and probing them through VA-API must not initialize
+                // `nvidia-vaapi-driver` or poke a GPU that may be unavailable.
+                let vendor_path = format!("/sys/class/drm/{node_name}/device/vendor");
+                if let Ok(pci_vendor) = std::fs::read_to_string(&vendor_path)
+                    && pci_vendor.trim().eq_ignore_ascii_case("0x10de")
+                {
+                    last_err = format!("skipped NVIDIA render node {dev_path} (vendor 0x10de)");
+                    continue;
+                }
                 let (display, va_major, va_minor) = match OwnedDisplay::open(&fns, &dev_path) {
                     Ok(ok) => ok,
                     Err(e) => {
@@ -898,55 +1163,67 @@ mod platform {
                         .to_string()
                 };
 
-                let mut supported_profiles = Vec::new();
-                for profile in [
-                    VA_PROFILE_H264_HIGH,
-                    VA_PROFILE_H264_MAIN,
-                    VA_PROFILE_H264_CONSTRAINED_BASELINE,
-                    VA_PROFILE_H264_BASELINE,
-                ] {
-                    let mut entrypoints = [0_i32; 32];
-                    let mut num_ep: c_int = 0;
-                    // SAFETY: `entrypoints` holds up to 32 `VAEntrypoint` entries.
-                    let rc = unsafe {
-                        (fns.query_config_entrypoints)(
-                            display.dpy,
-                            profile,
-                            entrypoints.as_mut_ptr(),
-                            &mut num_ep,
-                        )
-                    };
-                    if rc == VA_STATUS_SUCCESS && num_ep > 0 {
-                        let count = (num_ep as usize).min(entrypoints.len());
-                        if entrypoints[..count].contains(&VA_ENTRYPOINT_VLD) {
+                if h264_caps.is_none() {
+                    let mut supported_profiles = Vec::new();
+                    for profile in [
+                        VA_PROFILE_H264_HIGH,
+                        VA_PROFILE_H264_MAIN,
+                        VA_PROFILE_H264_CONSTRAINED_BASELINE,
+                        VA_PROFILE_H264_BASELINE,
+                    ] {
+                        if has_vld_entrypoint(&fns, display.dpy, profile) {
                             supported_profiles.push(profile);
                         }
                     }
+                    if !supported_profiles.is_empty() {
+                        let (min_width, max_width, min_height, max_height, caps_from_driver) =
+                            query_surface_caps(&fns, display.dpy, supported_profiles[0])
+                                .unwrap_or((16, 4096, 16, 4096, false));
+                        h264_caps = Some(H264Caps {
+                            render_node: dev_path.clone(),
+                            vendor: vendor.clone(),
+                            va_major,
+                            va_minor,
+                            supported_profiles,
+                            min_width,
+                            max_width,
+                            min_height,
+                            max_height,
+                            caps_from_driver,
+                        });
+                    }
                 }
 
-                if supported_profiles.is_empty() {
-                    continue;
-                }
-
-                let (min_width, max_width, min_height, max_height, caps_from_driver) =
-                    query_surface_caps(&fns, display.dpy, supported_profiles[0])
-                        .unwrap_or((16, 4096, 16, 4096, false));
-
-                drop(display);
-                return VaRuntime::Ready {
-                    fns: Box::new(fns),
-                    h264: H264Caps {
+                if hevc_caps.is_none()
+                    && has_vld_entrypoint(&fns, display.dpy, VA_PROFILE_HEVC_MAIN)
+                {
+                    let (min_width, max_width, min_height, max_height, caps_from_driver) =
+                        query_surface_caps(&fns, display.dpy, VA_PROFILE_HEVC_MAIN)
+                            .unwrap_or((64, 4096, 64, 4096, false));
+                    hevc_caps = Some(HevcCaps {
                         render_node: dev_path,
                         vendor,
                         va_major,
                         va_minor,
-                        supported_profiles,
                         min_width,
                         max_width,
                         min_height,
                         max_height,
                         caps_from_driver,
-                    },
+                    });
+                }
+
+                drop(display);
+                if h264_caps.is_some() && hevc_caps.is_some() {
+                    break;
+                }
+            }
+
+            if h264_caps.is_some() || hevc_caps.is_some() {
+                return VaRuntime::Ready {
+                    fns: Box::new(fns),
+                    h264: h264_caps,
+                    hevc: hevc_caps,
                 };
             }
 
@@ -958,7 +1235,8 @@ mod platform {
                 ))
             } else {
                 VaRuntime::UnsupportedProfile(
-                    "VA-API device initialized but does not expose H.264 VAEntrypointVLD".into(),
+                    "VA-API device initialized but does not expose H.264 or HEVC VAEntrypointVLD"
+                        .into(),
                 )
             }
         })
@@ -966,7 +1244,9 @@ mod platform {
 
     pub(super) fn probe_h264() -> BackendProbe {
         match runtime() {
-            VaRuntime::Ready { h264, .. } => {
+            VaRuntime::Ready {
+                h264: Some(h264), ..
+            } => {
                 let caps_suffix = if h264.caps_from_driver {
                     ""
                 } else {
@@ -986,6 +1266,50 @@ mod platform {
                     ),
                 )
             }
+            VaRuntime::Ready { h264: None, .. } => BackendProbe::unavailable(
+                BackendStatus::UnsupportedProfile,
+                "VA-API device does not expose H.264 VAEntrypointVLD",
+            ),
+            VaRuntime::MissingLibrary(detail) => {
+                BackendProbe::unavailable(BackendStatus::MissingLibrary, detail)
+            }
+            VaRuntime::NoHardware(detail) => {
+                BackendProbe::unavailable(BackendStatus::NoHardware, detail)
+            }
+            VaRuntime::UnsupportedProfile(detail) => {
+                BackendProbe::unavailable(BackendStatus::UnsupportedProfile, detail)
+            }
+        }
+    }
+
+    pub(super) fn probe_hevc() -> BackendProbe {
+        match runtime() {
+            VaRuntime::Ready {
+                hevc: Some(hevc), ..
+            } => {
+                let caps_suffix = if hevc.caps_from_driver {
+                    ""
+                } else {
+                    " [default caps]"
+                };
+                BackendProbe::available(
+                    true,
+                    format!("vaapi {}.{}", hevc.va_major, hevc.va_minor),
+                    format!(
+                        "{} ({}; HEVC Main VLD {}x{}..{}x{}{caps_suffix})",
+                        hevc.render_node,
+                        hevc.vendor,
+                        hevc.min_width,
+                        hevc.min_height,
+                        hevc.max_width,
+                        hevc.max_height
+                    ),
+                )
+            }
+            VaRuntime::Ready { hevc: None, .. } => BackendProbe::unavailable(
+                BackendStatus::UnsupportedProfile,
+                "VA-API device does not expose HEVC Main VAEntrypointVLD",
+            ),
             VaRuntime::MissingLibrary(detail) => {
                 BackendProbe::unavailable(BackendStatus::MissingLibrary, detail)
             }
@@ -1002,7 +1326,16 @@ mod platform {
         config: &VideoStreamConfig,
     ) -> Result<Box<dyn VideoDecoder>, CodecError> {
         let (fns, caps) = match runtime() {
-            VaRuntime::Ready { fns, h264 } => (fns.as_ref(), h264),
+            VaRuntime::Ready {
+                fns,
+                h264: Some(h264),
+                ..
+            } => (fns.as_ref(), h264),
+            VaRuntime::Ready { h264: None, .. } => {
+                return Err(CodecError::UnsupportedProfile(
+                    "VA-API device does not expose H.264 VAEntrypointVLD".into(),
+                ));
+            }
             VaRuntime::MissingLibrary(detail)
             | VaRuntime::NoHardware(detail)
             | VaRuntime::UnsupportedProfile(detail) => {
@@ -1050,13 +1383,116 @@ mod platform {
         Ok(Box::new(decoder))
     }
 
+    pub(super) fn create_hevc(
+        config: &VideoStreamConfig,
+    ) -> Result<Box<dyn VideoDecoder>, CodecError> {
+        let (fns, caps) = match runtime() {
+            VaRuntime::Ready {
+                fns,
+                hevc: Some(hevc),
+                ..
+            } => (fns.as_ref(), hevc),
+            VaRuntime::Ready { hevc: None, .. } => {
+                return Err(CodecError::UnsupportedProfile(
+                    "VA-API device does not expose HEVC Main VAEntrypointVLD".into(),
+                ));
+            }
+            VaRuntime::MissingLibrary(detail)
+            | VaRuntime::NoHardware(detail)
+            | VaRuntime::UnsupportedProfile(detail) => {
+                return Err(CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: detail.clone(),
+                });
+            }
+        };
+
+        if config.width > 0 && config.height > 0 {
+            caps.check_dimensions(config.width, config.height)?;
+        }
+
+        let extradata = HevcExtradata::parse(&config.extradata)?;
+        let (display, _, _) = OwnedDisplay::open(fns, &caps.render_node).map_err(|detail| {
+            CodecError::BackendFailed {
+                backend: CodecBackendId::VaApi,
+                detail,
+            }
+        })?;
+
+        let mut decoder = VaApiHevcDecoder {
+            fns,
+            caps,
+            display,
+            limits: config.limits,
+            extradata,
+            vps_table: std::array::from_fn(|_| None),
+            sps_table: std::array::from_fn(|_| None),
+            pps_table: std::array::from_fn(|_| None),
+            dpb: HevcDpb::default(),
+            session: None,
+            ready_frames: VecDeque::new(),
+            frame_pool: Vec::new(),
+            frames_produced: 0,
+            pending_pic: None,
+        };
+
+        // Pre-populate VPS/SPS/PPS from out-of-band extradata (if any).
+        let param_nals = decoder.extradata.param_nals.clone();
+        for nal in &param_nals {
+            decoder.ingest_param_nal(nal)?;
+        }
+
+        Ok(Box::new(decoder))
+    }
+
     // ---------------------------------------------------------------------------------------
     // VA decode session (config + context + surface pool + optional readback VAImage)
     // ---------------------------------------------------------------------------------------
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FrameGeometry {
+        coded_width: u32,
+        coded_height: u32,
+        display_width: u32,
+        display_height: u32,
+        crop_left: u32,
+        crop_top: u32,
+    }
+
+    impl FrameGeometry {
+        const fn from_h264_sps(sps: &Sps) -> Self {
+            Self {
+                coded_width: sps.coded_width,
+                coded_height: sps.coded_height,
+                display_width: sps.display_width,
+                display_height: sps.display_height,
+                crop_left: sps.crop_left,
+                crop_top: sps.crop_top,
+            }
+        }
+
+        const fn from_hevc_sps(sps: &HevcSps) -> Self {
+            Self {
+                coded_width: sps.coded_width(),
+                coded_height: sps.coded_height(),
+                display_width: sps.display_width,
+                display_height: sps.display_height,
+                crop_left: sps.crop_left,
+                crop_top: sps.crop_top,
+            }
+        }
+
+        const fn crop_changed(self, other: Self) -> bool {
+            self.display_width != other.display_width
+                || self.display_height != other.display_height
+                || self.crop_left != other.crop_left
+                || self.crop_top != other.crop_top
+        }
+    }
+
     struct VaDecodeSession {
         profile: c_int,
-        sps: Sps,
+        geom: FrameGeometry,
         config_id: VaConfigId,
         context_id: VaContextId,
         surfaces: Vec<VaSurfaceId>,
@@ -1068,10 +1504,10 @@ mod platform {
             fns: &VaApiFns,
             dpy: VaDisplay,
             profile: c_int,
-            sps: &Sps,
+            geom: FrameGeometry,
         ) -> Result<Self, CodecError> {
-            let coded_width = sps.coded_width;
-            let coded_height = sps.coded_height;
+            let coded_width = geom.coded_width;
+            let coded_height = geom.coded_height;
             let mut rt_attr = VaConfigAttrib {
                 attrib_type: VA_CONFIG_ATTRIB_RT_FORMAT,
                 value: VA_RT_FORMAT_YUV420,
@@ -1140,12 +1576,132 @@ mod platform {
 
             Ok(Self {
                 profile,
-                sps: sps.clone(),
+                geom,
                 config_id,
                 context_id,
                 surfaces,
                 readback_image: None,
             })
+        }
+
+        fn copy_surface_to_frame(
+            &mut self,
+            fns: &VaApiFns,
+            dpy: VaDisplay,
+            surface_id: VaSurfaceId,
+            geom: FrameGeometry,
+            pts: i64,
+            out: &mut VideoFrame,
+        ) -> Result<(), CodecError> {
+            // Fast path: try `vaDeriveImage` if it returns a directly copyable YUV 4:2:0 format.
+            let mut derived = VaImage::zeroed();
+            // SAFETY: `dpy` and `surface_id` are valid; `derived` is writable.
+            let rc = unsafe { (fns.derive_image)(dpy, surface_id, &mut derived) };
+            if rc == VA_STATUS_SUCCESS {
+                let supported_fourcc = matches!(
+                    derived.format.fourcc,
+                    VA_FOURCC_NV12 | VA_FOURCC_I420 | VA_FOURCC_YV12
+                );
+                let copy_res = if supported_fourcc {
+                    map_and_copy_va_image(fns, dpy, &derived, geom, pts, out)
+                } else {
+                    Err(CodecError::UnsupportedProfile(
+                        "unsupported derived fourcc".into(),
+                    ))
+                };
+                // SAFETY: Always destroy the derived image handle.
+                unsafe {
+                    let _ = (fns.destroy_image)(dpy, derived.image_id);
+                }
+                if copy_res.is_ok() {
+                    return Ok(());
+                }
+            }
+
+            // General path (handles tiled AMD/Intel GPU surfaces): `vaGetImage` into a cached VAImage.
+            let image =
+                self.ensure_readback_image(fns, dpy, geom.coded_width, geom.coded_height)?;
+            // SAFETY: Copies decoded surface pixels into the linear staging `VAImage`.
+            let rc = unsafe {
+                (fns.get_image)(
+                    dpy,
+                    surface_id,
+                    0,
+                    0,
+                    geom.coded_width,
+                    geom.coded_height,
+                    image.image_id,
+                )
+            };
+            if rc != VA_STATUS_SUCCESS {
+                return Err(va_err(fns, "vaGetImage", rc));
+            }
+            map_and_copy_va_image(fns, dpy, &image, geom, pts, out)
+        }
+
+        fn ensure_readback_image(
+            &mut self,
+            fns: &VaApiFns,
+            dpy: VaDisplay,
+            coded_w: u32,
+            coded_h: u32,
+        ) -> Result<VaImage, CodecError> {
+            if let Some(img) = self.readback_image
+                && u32::from(img.width) == coded_w
+                && u32::from(img.height) == coded_h
+            {
+                return Ok(img);
+            }
+
+            // SAFETY: Queries max number of supported VAImage formats on `dpy`.
+            let max_fmts = unsafe { (fns.max_num_image_formats)(dpy) };
+            if max_fmts <= 0 || max_fmts > 512 {
+                return Err(CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: format!("vaMaxNumImageFormats returned invalid count {max_fmts}"),
+                });
+            }
+            let mut fmts = vec![VaImageFormat::zeroed(); max_fmts as usize];
+            let mut num_fmts: c_int = 0;
+            // SAFETY: `fmts` has length `max_fmts`.
+            let rc = unsafe { (fns.query_image_formats)(dpy, fmts.as_mut_ptr(), &mut num_fmts) };
+            if rc != VA_STATUS_SUCCESS || num_fmts <= 0 {
+                return Err(va_err(fns, "vaQueryImageFormats", rc));
+            }
+            let valid_fmts = &fmts[..(num_fmts as usize).min(fmts.len())];
+            let mut chosen = [VA_FOURCC_NV12, VA_FOURCC_I420, VA_FOURCC_YV12]
+                .into_iter()
+                .find_map(|fcc| valid_fmts.iter().copied().find(|f| f.fourcc == fcc))
+                .ok_or_else(|| {
+                    CodecError::UnsupportedProfile(
+                        "VA-API driver exposes no NV12/I420/YV12 VAImageFormat".into(),
+                    )
+                })?;
+
+            let mut image = VaImage::zeroed();
+            // SAFETY: Allocates linear staging `VAImage` on `dpy`.
+            let rc = unsafe {
+                (fns.create_image)(
+                    dpy,
+                    &mut chosen,
+                    coded_w as c_int,
+                    coded_h as c_int,
+                    &mut image,
+                )
+            };
+            if rc != VA_STATUS_SUCCESS {
+                return Err(va_err(fns, "vaCreateImage", rc));
+            }
+
+            if let Some(old) = self.readback_image.replace(image)
+                && old.image_id != VA_INVALID_ID
+            {
+                // SAFETY: Destroy replaced staging image.
+                unsafe {
+                    let _ = (fns.destroy_image)(dpy, old.image_id);
+                }
+            }
+            Ok(image)
         }
 
         fn destroy(&mut self, fns: &VaApiFns, dpy: VaDisplay) {
@@ -1271,50 +1827,46 @@ mod platform {
                 .check_dimensions(sps.coded_width, sps.coded_height)?;
 
             let profile = self.caps.choose_profile(sps)?;
+            let geom = FrameGeometry::from_h264_sps(sps);
             let needs_recreate = match &self.session {
                 Some(s) => {
                     s.profile != profile
-                        || s.sps.coded_width != sps.coded_width
-                        || s.sps.coded_height != sps.coded_height
+                        || s.geom.coded_width != geom.coded_width
+                        || s.geom.coded_height != geom.coded_height
                 }
                 None => true,
             };
             if needs_recreate {
-                if let Some(prev_sps) = self.session.as_ref().map(|s| s.sps.clone()) {
-                    // Drain pending output pictures using the SPS the old session was built from
-                    // (`prev_sps`), NOT `sps_table[id]`, which `push_packet` may already have
-                    // overwritten when a mid-stream resolution change reuses the same `sps_id`.
+                if let Some(prev_geom) = self.session.as_ref().map(|s| s.geom) {
+                    // Drain pending output pictures using the geometry the old session was built
+                    // from (`prev_geom`), NOT `sps_table[id]`, which `push_packet` may already
+                    // have overwritten when a mid-stream resolution change reuses the same `sps_id`.
                     // Note: if `readback_and_enqueue` hits `LimitsExceeded` part-way through
                     // draining once `max_frames` is reached, returning early leaves the old
                     // session alive until `Drop` (or a later recreate).
                     let remaining = self.dpb.drain_all_output();
                     for pic in remaining {
-                        self.readback_and_enqueue(&prev_sps, pic)?;
+                        self.readback_and_enqueue(prev_geom, pic)?;
                     }
                     if let Some(mut old) = self.session.take() {
                         old.destroy(self.fns, self.display.dpy);
                     }
                 }
                 self.dpb.reset();
-                let sess = VaDecodeSession::create(self.fns, self.display.dpy, profile, sps)?;
+                let sess = VaDecodeSession::create(self.fns, self.display.dpy, profile, geom)?;
                 self.session = Some(sess);
-            } else if let Some(prev_sps) = self
+            } else if let Some(prev_geom) = self
                 .session
                 .as_ref()
-                .filter(|s| {
-                    s.sps.display_width != sps.display_width
-                        || s.sps.display_height != sps.display_height
-                        || s.sps.crop_left != sps.crop_left
-                        || s.sps.crop_top != sps.crop_top
-                })
-                .map(|s| s.sps.clone())
+                .filter(|s| s.geom.crop_changed(geom))
+                .map(|s| s.geom)
             {
                 let remaining = self.dpb.drain_all_output();
                 for pic in remaining {
-                    self.readback_and_enqueue(&prev_sps, pic)?;
+                    self.readback_and_enqueue(prev_geom, pic)?;
                 }
                 if let Some(sess) = self.session.as_mut() {
-                    sess.sps = sps.clone();
+                    sess.geom = geom;
                 }
             }
             Ok(())
@@ -1488,13 +2040,18 @@ mod platform {
             };
 
             let ready_pics = self.dpb.commit_picture(&sps, first_sh, dpb_pic);
+            let geom = FrameGeometry::from_h264_sps(&sps);
             for out_pic in ready_pics {
-                self.readback_and_enqueue(&sps, out_pic)?;
+                self.readback_and_enqueue(geom, out_pic)?;
             }
             Ok(())
         }
 
-        fn readback_and_enqueue(&mut self, sps: &Sps, pic: DpbPic) -> Result<(), CodecError> {
+        fn readback_and_enqueue(
+            &mut self,
+            geom: FrameGeometry,
+            pic: DpbPic,
+        ) -> Result<(), CodecError> {
             if self.frames_produced >= self.limits.max_frames {
                 return Err(CodecError::LimitsExceeded(format!(
                     "decoded frame count exceeds DecodeLimits::max_frames ({})",
@@ -1502,16 +2059,14 @@ mod platform {
                 )));
             }
 
-            let surface_id = {
-                let sess = self
-                    .session
-                    .as_ref()
-                    .ok_or_else(|| CodecError::BackendFailed {
-                        backend: CodecBackendId::VaApi,
-                        detail: "VA-API session missing during surface readback".into(),
-                    })?;
-                sess.surfaces[pic.surface_slot]
-            };
+            let sess = self
+                .session
+                .as_mut()
+                .ok_or_else(|| CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: "VA-API session missing during surface readback".into(),
+                })?;
+            let surface_id = sess.surfaces[pic.surface_slot];
 
             // SAFETY: `self.display.dpy` and `surface_id` are valid.
             let rc = unsafe { (self.fns.sync_surface)(self.display.dpy, surface_id) };
@@ -1527,146 +2082,17 @@ mod platform {
                 v: Vec::new(),
                 pts: 0,
             });
-            self.copy_surface_to_frame(surface_id, sps, pic.pts, &mut frame)?;
+            sess.copy_surface_to_frame(
+                self.fns,
+                self.display.dpy,
+                surface_id,
+                geom,
+                pic.pts,
+                &mut frame,
+            )?;
             self.ready_frames.push_back(frame);
             self.frames_produced += 1;
             Ok(())
-        }
-
-        fn copy_surface_to_frame(
-            &mut self,
-            surface_id: VaSurfaceId,
-            sps: &Sps,
-            pts: i64,
-            out: &mut VideoFrame,
-        ) -> Result<(), CodecError> {
-            // Fast path: try `vaDeriveImage` if it returns a directly copyable YUV 4:2:0 format.
-            let mut derived = VaImage::zeroed();
-            // SAFETY: `self.display.dpy` and `surface_id` are valid; `derived` is writable.
-            let rc = unsafe { (self.fns.derive_image)(self.display.dpy, surface_id, &mut derived) };
-            if rc == VA_STATUS_SUCCESS {
-                let supported_fourcc = matches!(
-                    derived.format.fourcc,
-                    VA_FOURCC_NV12 | VA_FOURCC_I420 | VA_FOURCC_YV12
-                );
-                let copy_res = if supported_fourcc {
-                    map_and_copy_va_image(self.fns, self.display.dpy, &derived, sps, pts, out)
-                } else {
-                    Err(CodecError::UnsupportedProfile(
-                        "unsupported derived fourcc".into(),
-                    ))
-                };
-                // SAFETY: Always destroy the derived image handle.
-                unsafe {
-                    let _ = (self.fns.destroy_image)(self.display.dpy, derived.image_id);
-                }
-                if copy_res.is_ok() {
-                    return Ok(());
-                }
-            }
-
-            // General path (handles tiled AMD/Intel GPU surfaces): `vaGetImage` into a cached VAImage.
-            let image = self.ensure_readback_image(sps.coded_width, sps.coded_height)?;
-            // SAFETY: Copies decoded surface pixels into the linear staging `VAImage`.
-            let rc = unsafe {
-                (self.fns.get_image)(
-                    self.display.dpy,
-                    surface_id,
-                    0,
-                    0,
-                    sps.coded_width,
-                    sps.coded_height,
-                    image.image_id,
-                )
-            };
-            if rc != VA_STATUS_SUCCESS {
-                return Err(va_err(self.fns, "vaGetImage", rc));
-            }
-            map_and_copy_va_image(self.fns, self.display.dpy, &image, sps, pts, out)
-        }
-
-        fn ensure_readback_image(
-            &mut self,
-            coded_w: u32,
-            coded_h: u32,
-        ) -> Result<VaImage, CodecError> {
-            let sess = self
-                .session
-                .as_ref()
-                .ok_or_else(|| CodecError::BackendFailed {
-                    backend: CodecBackendId::VaApi,
-                    detail: "VA-API session not initialized before readback image allocation"
-                        .into(),
-                })?;
-            if let Some(img) = sess.readback_image
-                && u32::from(img.width) == coded_w
-                && u32::from(img.height) == coded_h
-            {
-                return Ok(img);
-            }
-
-            let dpy = self.display.dpy;
-            // SAFETY: Queries max number of supported VAImage formats on `dpy`.
-            let max_fmts = unsafe { (self.fns.max_num_image_formats)(dpy) };
-            if max_fmts <= 0 || max_fmts > 512 {
-                return Err(CodecError::BackendFailed {
-                    backend: CodecBackendId::VaApi,
-                    detail: format!("vaMaxNumImageFormats returned invalid count {max_fmts}"),
-                });
-            }
-            let mut fmts = vec![VaImageFormat::zeroed(); max_fmts as usize];
-            let mut num_fmts: c_int = 0;
-            // SAFETY: `fmts` has length `max_fmts`.
-            let rc =
-                unsafe { (self.fns.query_image_formats)(dpy, fmts.as_mut_ptr(), &mut num_fmts) };
-            if rc != VA_STATUS_SUCCESS || num_fmts <= 0 {
-                return Err(va_err(self.fns, "vaQueryImageFormats", rc));
-            }
-            let valid_fmts = &fmts[..(num_fmts as usize).min(fmts.len())];
-            let mut chosen = [VA_FOURCC_NV12, VA_FOURCC_I420, VA_FOURCC_YV12]
-                .into_iter()
-                .find_map(|fcc| valid_fmts.iter().copied().find(|f| f.fourcc == fcc))
-                .ok_or_else(|| {
-                    CodecError::UnsupportedProfile(
-                        "VA-API driver exposes no NV12/I420/YV12 VAImageFormat".into(),
-                    )
-                })?;
-
-            let mut image = VaImage::zeroed();
-            // SAFETY: Allocates linear staging `VAImage` on `dpy`.
-            let rc = unsafe {
-                (self.fns.create_image)(
-                    dpy,
-                    &mut chosen,
-                    coded_w as c_int,
-                    coded_h as c_int,
-                    &mut image,
-                )
-            };
-            if rc != VA_STATUS_SUCCESS {
-                return Err(va_err(self.fns, "vaCreateImage", rc));
-            }
-
-            if let Some(sess) = &mut self.session {
-                if let Some(old) = sess.readback_image.replace(image)
-                    && old.image_id != VA_INVALID_ID
-                {
-                    // SAFETY: Destroy replaced staging image.
-                    unsafe {
-                        let _ = (self.fns.destroy_image)(dpy, old.image_id);
-                    }
-                }
-                Ok(image)
-            } else {
-                // SAFETY: Never leak newly created `VAImage` if session disappeared.
-                unsafe {
-                    let _ = (self.fns.destroy_image)(dpy, image.image_id);
-                }
-                Err(CodecError::BackendFailed {
-                    backend: CodecBackendId::VaApi,
-                    detail: "VA-API session missing when caching readback image".into(),
-                })
-            }
         }
     }
 
@@ -1771,10 +2197,499 @@ mod platform {
             let remaining = self.dpb.drain_all_output();
             if res.is_ok()
                 && !remaining.is_empty()
-                && let Some(sps) = self.session.as_ref().map(|s| s.sps.clone())
+                && let Some(geom) = self.session.as_ref().map(|s| s.geom)
             {
                 for pic in remaining {
-                    if let Err(err) = self.readback_and_enqueue(&sps, pic) {
+                    if let Err(err) = self.readback_and_enqueue(geom, pic) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+            }
+            self.dpb.reset();
+            res
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // VA-API HEVC Main 8-bit 4:2:0 decoder
+    // ---------------------------------------------------------------------------------------
+
+    struct PendingHevcPicture {
+        pts: i64,
+        slices: Vec<(HevcSliceHeader, Vec<u8>)>,
+    }
+
+    struct VaApiHevcDecoder {
+        fns: &'static VaApiFns,
+        caps: &'static HevcCaps,
+        display: OwnedDisplay<'static>,
+        limits: DecodeLimits,
+        extradata: HevcExtradata,
+        vps_table: [Option<HevcVps>; 16],
+        sps_table: [Option<HevcSps>; 16],
+        pps_table: [Option<HevcPps>; 64],
+        dpb: HevcDpb,
+        session: Option<VaDecodeSession>,
+        ready_frames: VecDeque<VideoFrame>,
+        frame_pool: Vec<VideoFrame>,
+        frames_produced: u64,
+        pending_pic: Option<PendingHevcPicture>,
+    }
+
+    // SAFETY: `VaApiHevcDecoder` owns its private DRM fd, `VADisplay`, VA context, surfaces,
+    // and buffers exclusively; `&mut self` enforces single-thread access at a time.
+    unsafe impl Send for VaApiHevcDecoder {}
+
+    impl Drop for VaApiHevcDecoder {
+        fn drop(&mut self) {
+            if let Some(mut sess) = self.session.take() {
+                sess.destroy(self.fns, self.display.dpy);
+            }
+        }
+    }
+
+    impl VaApiHevcDecoder {
+        fn ingest_param_nal(&mut self, nal: &[u8]) -> Result<(), CodecError> {
+            let hdr = HevcNalHeader::parse(nal)?;
+            match hdr.nal_unit_type {
+                NAL_VPS => {
+                    let vps = HevcVps::parse(nal)?;
+                    let id = usize::from(vps.vps_id);
+                    self.vps_table[id] = Some(vps);
+                }
+                NAL_SPS => {
+                    let sps = HevcSps::parse(nal)?;
+                    sps.check_vaapi_main_8bit()?;
+                    let id = usize::from(sps.sps_id);
+                    self.sps_table[id] = Some(sps);
+                }
+                NAL_PPS => {
+                    let pps = HevcPps::parse(nal)?;
+                    pps.check_vaapi_main_8bit()?;
+                    let id = usize::from(pps.pps_id);
+                    self.pps_table[id] = Some(pps);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn ensure_session(&mut self, sps: &HevcSps) -> Result<(), CodecError> {
+            sps.check_vaapi_main_8bit()?;
+
+            self.limits
+                .check_dimensions(sps.display_width, sps.display_height, 4)
+                .map_err(CodecError::LimitsExceeded)?;
+            self.limits
+                .check_dimensions(sps.coded_width(), sps.coded_height(), 4)
+                .map_err(CodecError::LimitsExceeded)?;
+            self.caps
+                .check_dimensions(sps.coded_width(), sps.coded_height())?;
+
+            let geom = FrameGeometry::from_hevc_sps(sps);
+            let needs_recreate = match &self.session {
+                Some(s) => {
+                    s.profile != VA_PROFILE_HEVC_MAIN
+                        || s.geom.coded_width != geom.coded_width
+                        || s.geom.coded_height != geom.coded_height
+                }
+                None => true,
+            };
+            if needs_recreate {
+                if let Some(prev_geom) = self.session.as_ref().map(|s| s.geom) {
+                    // Drain pending output pictures using the geometry the old session was built
+                    // from (`prev_geom`), NOT `sps_table[id]`, which `push_packet` may already
+                    // have overwritten when a mid-stream resolution change reuses the same `sps_id`.
+                    // Note: if `readback_and_enqueue` hits `LimitsExceeded` part-way through
+                    // draining once `max_frames` is reached, returning early leaves the old
+                    // session alive until `Drop` (or a later recreate).
+                    let remaining = self.dpb.drain_all_output();
+                    for pic in remaining {
+                        self.readback_and_enqueue(prev_geom, pic)?;
+                    }
+                    if let Some(mut old) = self.session.take() {
+                        old.destroy(self.fns, self.display.dpy);
+                    }
+                }
+                self.dpb.reset();
+                let sess = VaDecodeSession::create(
+                    self.fns,
+                    self.display.dpy,
+                    VA_PROFILE_HEVC_MAIN,
+                    geom,
+                )?;
+                self.session = Some(sess);
+            } else if let Some(prev_geom) = self
+                .session
+                .as_ref()
+                .filter(|s| s.geom.crop_changed(geom))
+                .map(|s| s.geom)
+            {
+                let remaining = self.dpb.drain_all_output();
+                for pic in remaining {
+                    self.readback_and_enqueue(prev_geom, pic)?;
+                }
+                if let Some(sess) = self.session.as_mut() {
+                    sess.geom = geom;
+                }
+            }
+            Ok(())
+        }
+
+        fn allocate_surface_slot(&self) -> Result<usize, CodecError> {
+            let sess = self
+                .session
+                .as_ref()
+                .ok_or_else(|| CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: "VA-API HEVC session not initialized".into(),
+                })?;
+            (0..sess.surfaces.len())
+                .find(|&slot| !self.dpb.is_slot_in_use(slot))
+                .ok_or_else(|| CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: "VA-API HEVC surface pool exhausted".into(),
+                })
+        }
+
+        fn decode_pending_picture(&mut self) -> Result<(), CodecError> {
+            let Some(pic) = self.pending_pic.take() else {
+                return Ok(());
+            };
+            if pic.slices.is_empty() {
+                return Ok(());
+            }
+
+            let first_sh = &pic.slices[0].0;
+            let pps = self.pps_table[usize::from(first_sh.pps_id)]
+                .clone()
+                .ok_or_else(|| {
+                    CodecError::InvalidBitstream(format!("missing HEVC PPS {}", first_sh.pps_id))
+                })?;
+            let sps = self.sps_table[usize::from(pps.sps_id)]
+                .clone()
+                .ok_or_else(|| {
+                    CodecError::InvalidBitstream(format!("missing HEVC SPS {}", pps.sps_id))
+                })?;
+            pps.check_vaapi_main_8bit()?;
+
+            // ITU-T H.265 8.1.3: Skip RASL pictures associated with an IRAP picture that has
+            // `NoRaslOutputFlag == 1` (first picture, after EOS/EOB, after flush/seek, or BLA)
+            // so we never decode or output frames with missing pre-IRAP references.
+            if self.dpb.should_skip_picture(first_sh) {
+                return Ok(());
+            }
+
+            self.ensure_session(&sps)?;
+            let geom = FrameGeometry::from_hevc_sps(&sps);
+            let poc = self.dpb.compute_poc(&sps, first_sh);
+            let (drained_prior, ref_state) = self.dpb.prepare_picture(&sps, first_sh, poc);
+            for old_pic in drained_prior {
+                self.readback_and_enqueue(geom, old_pic)?;
+            }
+
+            let slot = self.allocate_surface_slot()?;
+            let (target_surface, ctx_id, surfaces_snapshot) = {
+                let sess = self.session.as_ref().expect("session initialized");
+                (sess.surfaces[slot], sess.context_id, sess.surfaces.clone())
+            };
+
+            let all_intra = pic.slices.iter().all(|(s, _)| s.slice_type == HEVC_SLICE_I);
+            let no_bipred = pic.slices.iter().all(|(s, _)| s.slice_type != HEVC_SLICE_B);
+            let pic_param = build_hevc_pic_param(
+                &sps,
+                &pps,
+                first_sh,
+                &ref_state,
+                &surfaces_snapshot,
+                target_surface,
+                poc,
+                all_intra,
+                no_bipred,
+            )?;
+
+            let iq_matrix = sps
+                .scaling_list_enabled_flag
+                .then(|| build_hevc_iq_matrix(pps.effective_scaling_lists(&sps)));
+
+            let mut bufs: Vec<VaBufferId> = Vec::with_capacity(2 + pic.slices.len() * 2);
+            let create_buf = |buf_type: c_int,
+                              size: usize,
+                              data: *const c_void|
+             -> Result<VaBufferId, CodecError> {
+                let mut id: VaBufferId = VA_INVALID_ID;
+                let size_u32 = u32::try_from(size).map_err(|_| {
+                    CodecError::InvalidBitstream("VA buffer size overflows u32".into())
+                })?;
+                // SAFETY: `self.display.dpy` and `ctx_id` are valid; `data` points to `size` readable bytes.
+                let rc = unsafe {
+                    (self.fns.create_buffer)(
+                        self.display.dpy,
+                        ctx_id,
+                        buf_type,
+                        size_u32,
+                        1,
+                        data.cast_mut(),
+                        &mut id,
+                    )
+                };
+                if rc != VA_STATUS_SUCCESS {
+                    return Err(va_err(self.fns, "vaCreateBuffer", rc));
+                }
+                Ok(id)
+            };
+
+            let submit_result: Result<(), CodecError> = (|| {
+                bufs.push(create_buf(
+                    VA_BUFFER_TYPE_PICTURE_PARAM,
+                    size_of::<VaPictureParameterBufferHevc>(),
+                    (&raw const pic_param).cast(),
+                )?);
+                if let Some(iq) = &iq_matrix {
+                    bufs.push(create_buf(
+                        VA_BUFFER_TYPE_IQ_MATRIX,
+                        size_of::<VaIqMatrixBufferHevc>(),
+                        (&raw const *iq).cast(),
+                    )?);
+                }
+
+                let last_idx = pic.slices.len() - 1;
+                for (slice_idx, (sh, raw_nal)) in pic.slices.iter().enumerate() {
+                    let ref_pic_list = ref_state.build_ref_lists(sh);
+                    let slice_param = build_hevc_slice_param(
+                        sh,
+                        raw_nal.len(),
+                        ref_pic_list,
+                        slice_idx == last_idx,
+                    )?;
+                    bufs.push(create_buf(
+                        VA_BUFFER_TYPE_SLICE_PARAM,
+                        size_of::<VaSliceParameterBufferHevc>(),
+                        (&raw const slice_param).cast(),
+                    )?);
+                    bufs.push(create_buf(
+                        VA_BUFFER_TYPE_SLICE_DATA,
+                        raw_nal.len(),
+                        raw_nal.as_ptr().cast(),
+                    )?);
+                }
+
+                // SAFETY: Valid initialized display, context, and target surface.
+                let rc =
+                    unsafe { (self.fns.begin_picture)(self.display.dpy, ctx_id, target_surface) };
+                if rc != VA_STATUS_SUCCESS {
+                    return Err(va_err(self.fns, "vaBeginPicture", rc));
+                }
+                // SAFETY: `bufs` contains valid VA buffer IDs created for `ctx_id`.
+                let render_rc = unsafe {
+                    (self.fns.render_picture)(
+                        self.display.dpy,
+                        ctx_id,
+                        bufs.as_mut_ptr(),
+                        bufs.len() as c_int,
+                    )
+                };
+                // Always close the picture bracket with `vaEndPicture`.
+                // SAFETY: Matches `vaBeginPicture` above.
+                let end_rc = unsafe { (self.fns.end_picture)(self.display.dpy, ctx_id) };
+                if render_rc != VA_STATUS_SUCCESS {
+                    return Err(va_err(self.fns, "vaRenderPicture", render_rc));
+                }
+                if end_rc != VA_STATUS_SUCCESS {
+                    return Err(va_err(self.fns, "vaEndPicture", end_rc));
+                }
+                Ok(())
+            })();
+
+            for id in bufs {
+                if id != VA_INVALID_ID {
+                    // SAFETY: Destroy buffers created in this submission after `vaEndPicture`.
+                    unsafe {
+                        let _ = (self.fns.destroy_buffer)(self.display.dpy, id);
+                    }
+                }
+            }
+            submit_result?;
+
+            let dpb_pic = HevcDpbPic {
+                surface_slot: slot,
+                poc,
+                pts: pic.pts,
+                is_reference: true,
+                is_long_term: false,
+                needs_output: first_sh.pic_output_flag,
+                rps_role: HevcRpsRole::Unused,
+            };
+
+            let ready_pics = self.dpb.commit_picture(&sps, dpb_pic);
+            for out_pic in ready_pics {
+                self.readback_and_enqueue(geom, out_pic)?;
+            }
+            Ok(())
+        }
+
+        fn readback_and_enqueue(
+            &mut self,
+            geom: FrameGeometry,
+            pic: HevcDpbPic,
+        ) -> Result<(), CodecError> {
+            if self.frames_produced >= self.limits.max_frames {
+                return Err(CodecError::LimitsExceeded(format!(
+                    "decoded frame count exceeds DecodeLimits::max_frames ({})",
+                    self.limits.max_frames
+                )));
+            }
+
+            let sess = self
+                .session
+                .as_mut()
+                .ok_or_else(|| CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: "VA-API HEVC session missing during surface readback".into(),
+                })?;
+            let surface_id = sess.surfaces[pic.surface_slot];
+
+            // SAFETY: `self.display.dpy` and `surface_id` are valid.
+            let rc = unsafe { (self.fns.sync_surface)(self.display.dpy, surface_id) };
+            if rc != VA_STATUS_SUCCESS {
+                return Err(va_err(self.fns, "vaSyncSurface", rc));
+            }
+
+            let mut frame = self.frame_pool.pop().unwrap_or(VideoFrame {
+                width: 0,
+                height: 0,
+                y: Vec::new(),
+                u: Vec::new(),
+                v: Vec::new(),
+                pts: 0,
+            });
+            sess.copy_surface_to_frame(
+                self.fns,
+                self.display.dpy,
+                surface_id,
+                geom,
+                pic.pts,
+                &mut frame,
+            )?;
+            self.ready_frames.push_back(frame);
+            self.frames_produced += 1;
+            Ok(())
+        }
+    }
+
+    impl VideoDecoder for VaApiHevcDecoder {
+        fn backend(&self) -> CodecBackendId {
+            CodecBackendId::VaApi
+        }
+
+        fn push_packet(&mut self, pkt: &EncodedPacket<'_>) -> Result<(), CodecError> {
+            if pkt.data.is_empty() {
+                return Ok(());
+            }
+            let nals = self.extradata.split_packet(pkt.data)?;
+            for nal in nals {
+                if nal.is_empty() {
+                    continue;
+                }
+                let hdr = HevcNalHeader::parse(nal)?;
+                match hdr.nal_unit_type {
+                    NAL_VPS => {
+                        if self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
+                        let vps = HevcVps::parse(nal)?;
+                        let id = usize::from(vps.vps_id);
+                        self.vps_table[id] = Some(vps);
+                    }
+                    NAL_SPS => {
+                        if self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
+                        let sps = HevcSps::parse(nal)?;
+                        sps.check_vaapi_main_8bit()?;
+                        self.limits
+                            .check_dimensions(sps.display_width, sps.display_height, 4)
+                            .map_err(CodecError::LimitsExceeded)?;
+                        self.limits
+                            .check_dimensions(sps.coded_width(), sps.coded_height(), 4)
+                            .map_err(CodecError::LimitsExceeded)?;
+                        let id = usize::from(sps.sps_id);
+                        self.sps_table[id] = Some(sps);
+                    }
+                    NAL_PPS => {
+                        if self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
+                        let pps = HevcPps::parse(nal)?;
+                        pps.check_vaapi_main_8bit()?;
+                        let id = usize::from(pps.pps_id);
+                        self.pps_table[id] = Some(pps);
+                    }
+                    NAL_EOS_NUT | NAL_EOB_NUT => {
+                        if self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
+                        self.dpb.mark_eos();
+                    }
+                    0..=31 => {
+                        let prev_independent = self.pending_pic.as_ref().and_then(|p| {
+                            p.slices
+                                .iter()
+                                .rev()
+                                .map(|(s, _)| s)
+                                .find(|s| !s.dependent_slice_segment_flag)
+                        });
+                        let sh = HevcSliceHeader::parse(
+                            nal,
+                            &self.sps_table,
+                            &self.pps_table,
+                            prev_independent,
+                        )?;
+                        if sh.first_slice_segment_in_pic_flag && self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
+                        let pending = self.pending_pic.get_or_insert_with(|| PendingHevcPicture {
+                            pts: pkt.pts,
+                            slices: Vec::new(),
+                        });
+                        pending.slices.push((sh, nal.to_vec()));
+                    }
+                    // AUD, SEI, EOS, EOB, filler, etc.
+                    _ => {}
+                }
+            }
+
+            self.decode_pending_picture()?;
+            Ok(())
+        }
+
+        fn pull_frame_into(&mut self, out: &mut VideoFrame) -> Result<bool, CodecError> {
+            let Some(frame) = self.ready_frames.pop_front() else {
+                return Ok(false);
+            };
+            out.width = frame.width;
+            out.height = frame.height;
+            out.pts = frame.pts;
+            out.y.clear();
+            out.y.extend_from_slice(&frame.y);
+            out.u.clear();
+            out.u.extend_from_slice(&frame.u);
+            out.v.clear();
+            out.v.extend_from_slice(&frame.v);
+            self.frame_pool.push(frame);
+            Ok(true)
+        }
+
+        fn flush(&mut self) -> Result<(), CodecError> {
+            let mut res = self.decode_pending_picture();
+            let remaining = self.dpb.drain_all_output();
+            if res.is_ok()
+                && !remaining.is_empty()
+                && let Some(geom) = self.session.as_ref().map(|s| s.geom)
+            {
+                for pic in remaining {
+                    if let Err(err) = self.readback_and_enqueue(geom, pic) {
                         res = Err(err);
                         break;
                     }
@@ -1952,11 +2867,217 @@ mod platform {
         })
     }
 
+    fn hevc_dpb_pic_to_va(pic: &HevcDpbPic, surfaces: &[VaSurfaceId]) -> VaPictureHevc {
+        let mut flags = 0_u32;
+        if pic.is_long_term {
+            flags |= VA_PICTURE_HEVC_LONG_TERM_REFERENCE;
+        }
+        match pic.rps_role {
+            HevcRpsRole::StCurrBefore => flags |= VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
+            HevcRpsRole::StCurrAfter => flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER,
+            HevcRpsRole::LtCurr => flags |= VA_PICTURE_HEVC_RPS_LT_CURR,
+            HevcRpsRole::Unused => {}
+        }
+        VaPictureHevc {
+            picture_id: surfaces
+                .get(pic.surface_slot)
+                .copied()
+                .unwrap_or(VA_INVALID_SURFACE),
+            pic_order_cnt: pic.poc,
+            flags,
+            va_reserved: [0; 4],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hevc_pic_param(
+        sps: &HevcSps,
+        pps: &HevcPps,
+        sh: &HevcSliceHeader,
+        ref_state: &HevcRefState,
+        surfaces: &[VaSurfaceId],
+        curr_surface: VaSurfaceId,
+        curr_poc: i32,
+        all_intra: bool,
+        no_bipred: bool,
+    ) -> Result<VaPictureParameterBufferHevc, CodecError> {
+        let mut reference_frames = [VaPictureHevc::invalid(); MAX_HEVC_REF_FRAMES];
+        for (dst, src) in reference_frames.iter_mut().zip(ref_state.ref_frames.iter()) {
+            *dst = hevc_dpb_pic_to_va(src, surfaces);
+        }
+
+        let (column_width_minus1, row_height_minus1) = pps.resolved_tile_dims(sps)?;
+
+        // Pack `pic_fields` matching `va/va_dec_hevc.h` little-endian C bitfield layout.
+        let pic_fields: u32 = (u32::from(sps.chroma_format_idc) & 0x03)
+            | (u32::from(sps.separate_colour_plane_flag) << 2)
+            | (u32::from(sps.pcm_enabled_flag) << 3)
+            | (u32::from(sps.scaling_list_enabled_flag) << 4)
+            | (u32::from(pps.transform_skip_enabled_flag) << 5)
+            | (u32::from(sps.amp_enabled_flag) << 6)
+            | (u32::from(sps.strong_intra_smoothing_enabled_flag) << 7)
+            | (u32::from(pps.sign_data_hiding_enabled_flag) << 8)
+            | (u32::from(pps.constrained_intra_pred_flag) << 9)
+            | (u32::from(pps.cu_qp_delta_enabled_flag) << 10)
+            | (u32::from(pps.weighted_pred_flag) << 11)
+            | (u32::from(pps.weighted_bipred_flag) << 12)
+            | (u32::from(pps.transquant_bypass_enabled_flag) << 13)
+            | (u32::from(pps.tiles_enabled_flag) << 14)
+            | (u32::from(pps.entropy_coding_sync_enabled_flag) << 15)
+            | (u32::from(pps.pps_loop_filter_across_slices_enabled_flag) << 16)
+            | (u32::from(pps.loop_filter_across_tiles_enabled_flag) << 17)
+            | (u32::from(sps.pcm_loop_filter_disabled_flag) << 18)
+            | (u32::from(sps.reorder_depth() == 0) << 19)
+            | (u32::from(no_bipred) << 20);
+
+        // Pack `slice_parsing_fields` matching `va/va_dec_hevc.h` little-endian C bitfield layout.
+        let slice_parsing_fields: u32 = u32::from(pps.lists_modification_present_flag)
+            | (u32::from(sps.long_term_ref_pics_present_flag) << 1)
+            | (u32::from(sps.sps_temporal_mvp_enabled_flag) << 2)
+            | (u32::from(pps.cabac_init_present_flag) << 3)
+            | (u32::from(pps.output_flag_present_flag) << 4)
+            | (u32::from(pps.dependent_slice_segments_enabled_flag) << 5)
+            | (u32::from(pps.pps_slice_chroma_qp_offsets_present_flag) << 6)
+            | (u32::from(sps.sample_adaptive_offset_enabled_flag) << 7)
+            | (u32::from(pps.deblocking_filter_override_enabled_flag) << 8)
+            | (u32::from(pps.pps_deblocking_filter_disabled_flag) << 9)
+            | (u32::from(pps.slice_segment_header_extension_present_flag) << 10)
+            | (u32::from(sh.nal_header.is_irap()) << 11)
+            | (u32::from(sh.nal_header.is_idr()) << 12)
+            | (u32::from(all_intra) << 13);
+
+        let sub_layer = usize::from(sps.max_sub_layers_minus1);
+        Ok(VaPictureParameterBufferHevc {
+            curr_pic: VaPictureHevc {
+                picture_id: curr_surface,
+                pic_order_cnt: curr_poc,
+                flags: 0,
+                va_reserved: [0; 4],
+            },
+            reference_frames,
+            pic_width_in_luma_samples: sps.pic_width_in_luma_samples,
+            pic_height_in_luma_samples: sps.pic_height_in_luma_samples,
+            pic_fields,
+            sps_max_dec_pic_buffering_minus1: sps.max_dec_pic_buffering_minus1[sub_layer],
+            bit_depth_luma_minus8: sps.bit_depth_luma_minus8,
+            bit_depth_chroma_minus8: sps.bit_depth_chroma_minus8,
+            pcm_sample_bit_depth_luma_minus1: sps.pcm_sample_bit_depth_luma_minus1,
+            pcm_sample_bit_depth_chroma_minus1: sps.pcm_sample_bit_depth_chroma_minus1,
+            log2_min_luma_coding_block_size_minus3: sps.log2_min_luma_coding_block_size_minus3,
+            log2_diff_max_min_luma_coding_block_size: sps.log2_diff_max_min_luma_coding_block_size,
+            log2_min_transform_block_size_minus2: sps.log2_min_luma_transform_block_size_minus2,
+            log2_diff_max_min_transform_block_size: sps.log2_diff_max_min_luma_transform_block_size,
+            log2_min_pcm_luma_coding_block_size_minus3: sps
+                .log2_min_pcm_luma_coding_block_size_minus3,
+            log2_diff_max_min_pcm_luma_coding_block_size: sps
+                .log2_diff_max_min_pcm_luma_coding_block_size,
+            max_transform_hierarchy_depth_intra: sps.max_transform_hierarchy_depth_intra,
+            max_transform_hierarchy_depth_inter: sps.max_transform_hierarchy_depth_inter,
+            init_qp_minus26: pps.init_qp_minus26,
+            diff_cu_qp_delta_depth: pps.diff_cu_qp_delta_depth,
+            pps_cb_qp_offset: pps.pps_cb_qp_offset,
+            pps_cr_qp_offset: pps.pps_cr_qp_offset,
+            log2_parallel_merge_level_minus2: pps.log2_parallel_merge_level_minus2,
+            num_tile_columns_minus1: pps.num_tile_columns_minus1,
+            num_tile_rows_minus1: pps.num_tile_rows_minus1,
+            column_width_minus1,
+            row_height_minus1,
+            slice_parsing_fields,
+            log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
+            num_short_term_ref_pic_sets: sps.st_rps.len() as u8,
+            num_long_term_ref_pic_sps: sps.lt_ref_pic_poc_lsb_sps.len() as u8,
+            num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
+            num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
+            pps_beta_offset_div2: pps.pps_beta_offset_div2,
+            pps_tc_offset_div2: pps.pps_tc_offset_div2,
+            num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
+            st_rps_bits: sh.st_rps_bits,
+            va_reserved: [0; 8],
+        })
+    }
+
+    fn build_hevc_iq_matrix(m: &HevcScalingLists) -> VaIqMatrixBufferHevc {
+        VaIqMatrixBufferHevc {
+            scaling_list_4x4: m.list_4x4,
+            scaling_list_8x8: m.list_8x8,
+            scaling_list_16x16: m.list_16x16,
+            scaling_list_32x32: m.list_32x32,
+            scaling_list_dc_16x16: m.dc_16x16,
+            scaling_list_dc_32x32: m.dc_32x32,
+            va_reserved: [0; 4],
+        }
+    }
+
+    fn build_hevc_slice_param(
+        sh: &HevcSliceHeader,
+        nal_len: usize,
+        ref_pic_list: [[u8; MAX_HEVC_REF_FRAMES]; 2],
+        last_slice_of_pic: bool,
+    ) -> Result<VaSliceParameterBufferHevc, CodecError> {
+        let slice_data_size = u32::try_from(nal_len).map_err(|_| {
+            CodecError::InvalidBitstream("HEVC slice NAL exceeds u32 length".into())
+        })?;
+
+        // Pack `LongSliceFlags` matching `va/va_dec_hevc.h` little-endian C bitfield layout.
+        let long_slice_flags: u32 = u32::from(last_slice_of_pic)
+            | (u32::from(sh.dependent_slice_segment_flag) << 1)
+            | ((u32::from(sh.slice_type) & 0x03) << 2)
+            | ((u32::from(sh.colour_plane_id) & 0x03) << 4)
+            | (u32::from(sh.slice_sao_luma_flag) << 6)
+            | (u32::from(sh.slice_sao_chroma_flag) << 7)
+            | (u32::from(sh.mvd_l1_zero_flag) << 8)
+            | (u32::from(sh.cabac_init_flag) << 9)
+            | (u32::from(sh.slice_temporal_mvp_enabled_flag) << 10)
+            | (u32::from(sh.slice_deblocking_filter_disabled_flag) << 11)
+            | (u32::from(sh.collocated_from_l0_flag) << 12)
+            | (u32::from(sh.slice_loop_filter_across_slices_enabled_flag) << 13);
+
+        let pw = &sh.pred_weight;
+        // Per `va/va_dec_hevc.h` (and FFmpeg's VA-API HEVC convention), the slice data buffer
+        // contains the whole NAL unit (`slice_data_offset = 0`, `slice_data_size = nal_len`).
+        // `slice_data_byte_offset` counts RBSP bytes from the start of the NAL (including the
+        // 2-byte NAL header) after `0x00 0x00 0x03` emulation-prevention bytes are removed, with
+        // the removed emulation-prevention byte count reported separately in
+        // `slice_data_num_emu_prevn_bytes`.
+        Ok(VaSliceParameterBufferHevc {
+            slice_data_size,
+            slice_data_offset: 0,
+            slice_data_flag: VA_SLICE_DATA_FLAG_ALL,
+            slice_data_byte_offset: sh.slice_data_byte_offset,
+            slice_segment_address: sh.slice_segment_address,
+            ref_pic_list,
+            long_slice_flags,
+            collocated_ref_idx: sh.collocated_ref_idx,
+            num_ref_idx_l0_active_minus1: sh.num_ref_idx_l0_active_minus1,
+            num_ref_idx_l1_active_minus1: sh.num_ref_idx_l1_active_minus1,
+            slice_qp_delta: sh.slice_qp_delta,
+            slice_cb_qp_offset: sh.slice_cb_qp_offset,
+            slice_cr_qp_offset: sh.slice_cr_qp_offset,
+            slice_beta_offset_div2: sh.slice_beta_offset_div2,
+            slice_tc_offset_div2: sh.slice_tc_offset_div2,
+            luma_log2_weight_denom: pw.luma_log2_weight_denom,
+            delta_chroma_log2_weight_denom: pw.delta_chroma_log2_weight_denom,
+            delta_luma_weight_l0: pw.delta_luma_weight_l0,
+            luma_offset_l0: pw.luma_offset_l0,
+            delta_chroma_weight_l0: pw.delta_chroma_weight_l0,
+            chroma_offset_l0: pw.chroma_offset_l0,
+            delta_luma_weight_l1: pw.delta_luma_weight_l1,
+            luma_offset_l1: pw.luma_offset_l1,
+            delta_chroma_weight_l1: pw.delta_chroma_weight_l1,
+            chroma_offset_l1: pw.chroma_offset_l1,
+            five_minus_max_num_merge_cand: sh.five_minus_max_num_merge_cand,
+            num_entry_point_offsets: sh.num_entry_point_offsets,
+            entry_offset_to_subset_array: sh.entry_offset_to_subset_array,
+            slice_data_num_emu_prevn_bytes: sh.slice_data_num_emu_prevn_bytes,
+            va_reserved: [0; 2],
+        })
+    }
+
     fn map_and_copy_va_image(
         fns: &VaApiFns,
         dpy: VaDisplay,
         image: &VaImage,
-        sps: &Sps,
+        geom: FrameGeometry,
         pts: i64,
         out: &mut VideoFrame,
     ) -> Result<(), CodecError> {
@@ -1981,7 +3102,7 @@ mod platform {
             let total_size = image.data_size as usize;
             // SAFETY: `vaMapBuffer` mapped `image.data_size` readable bytes at `ptr`.
             let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), total_size) };
-            copy_va_image_bytes(bytes, image, sps, pts, out)
+            copy_va_image_bytes(bytes, image, geom, pts, out)
         };
 
         // SAFETY: Matches `vaMapBuffer` above.
@@ -1996,22 +3117,23 @@ mod platform {
     fn copy_va_image_bytes(
         src: &[u8],
         image: &VaImage,
-        sps: &Sps,
+        geom: FrameGeometry,
         pts: i64,
         out: &mut VideoFrame,
     ) -> Result<(), CodecError> {
-        let w = sps.display_width as usize;
-        let h = sps.display_height as usize;
-        let crop_x = sps.crop_left as usize;
-        let crop_y = sps.crop_top as usize;
-        let (cw_u32, ch_u32) = VideoFrame::chroma_dimensions(sps.display_width, sps.display_height);
+        let w = geom.display_width as usize;
+        let h = geom.display_height as usize;
+        let crop_x = geom.crop_left as usize;
+        let crop_y = geom.crop_top as usize;
+        let (cw_u32, ch_u32) =
+            VideoFrame::chroma_dimensions(geom.display_width, geom.display_height);
         let cw = cw_u32 as usize;
         let ch = ch_u32 as usize;
         let crop_cx = crop_x / 2;
         let crop_cy = crop_y / 2;
 
-        out.width = sps.display_width;
-        out.height = sps.display_height;
+        out.width = geom.display_width;
+        out.height = geom.display_height;
         out.pts = pts;
         out.y.clear();
         out.y.reserve(w * h);

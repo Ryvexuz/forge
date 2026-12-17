@@ -4,11 +4,11 @@ use brep_kernel::brep::TopoRole;
 
 use crate::history::{Command, CommandHistory};
 use crate::model::{
-    BooleanOpKind, BooleanSpec, ChamferSpec, CircleSketchSpec, CylinderEnd, DimensionAxis,
-    EdgeSelector, ExtrudeCutSpec, ExtrudeSpec, FeatureId, FeatureKind, FeatureNode, FilletSetSpec,
-    FilletSpec, HoleSpec, PartDocument, ProfileSegment2D, ProfileSketchSpec, RevolveSpec,
-    SemanticRef, SketchConstraint, SketchPlane, SketchPoint, SketchSegment, SketchSpec,
-    validate_identifier,
+    BooleanOpKind, BooleanSpec, ChamferSpec, CircleSketchSpec, ConstrainedSketchSpec, CylinderEnd,
+    DimensionAxis, EdgeSelector, ExtrudeCutSpec, ExtrudeSpec, FeatureId, FeatureKind, FeatureNode,
+    FilletSetSpec, FilletSpec, GeometricConstraint, HoleSpec, PartDocument, ProfileSegment2D,
+    ProfileSketchSpec, RevolveSpec, SemanticRef, SketchConstraint, SketchPlane, SketchPoint,
+    SketchSegment, SketchSpec, validate_identifier,
 };
 use crate::schedule::validate_dag;
 use crate::settings::{
@@ -433,6 +433,39 @@ fn encode_feature_node(
                 }
             }
         }
+        FeatureKind::ConstrainedSketch(cs) => {
+            lines.push(format!(
+                "{indent}FEATURE id={} kind=CONSTRAINED_SKETCH {} points={} segs={} constraints={}",
+                node.id.0,
+                encode_plane_hdr(&cs.plane),
+                cs.points.len(),
+                cs.segments.len(),
+                cs.constraints.len()
+            ));
+            if let SketchPlane::OnParentFace { face, .. } = &cs.plane {
+                lines.push(format!(
+                    "{sub_indent}SEMREF target=PLANE ref={}",
+                    encode_semref(face)
+                ));
+            }
+            for pt in &cs.points {
+                lines.push(format!(
+                    "{sub_indent}POINT id={} x={} y={}",
+                    pt.id,
+                    fmt_f64(pt.x),
+                    fmt_f64(pt.y)
+                ));
+            }
+            for seg in &cs.segments {
+                lines.push(format!(
+                    "{sub_indent}SEG id={} start={} end={}",
+                    seg.id, seg.start, seg.end
+                ));
+            }
+            for c in &cs.constraints {
+                lines.push(encode_gcon(&sub_indent, c));
+            }
+        }
         FeatureKind::Extrude(e) => {
             let base = match e.base_solid {
                 Some(b) => b.0.to_string(),
@@ -630,6 +663,127 @@ fn encode_feature_node(
     Ok(())
 }
 
+fn encode_gcon(indent: &str, c: &GeometricConstraint) -> String {
+    match c {
+        GeometricConstraint::Fix { point, x, y } => format!(
+            "{indent}GCON kind=FIX point={point} x={} y={}",
+            fmt_f64(*x),
+            fmt_f64(*y)
+        ),
+        GeometricConstraint::Coincident { p1, p2 } => {
+            format!("{indent}GCON kind=COINCIDENT p1={p1} p2={p2}")
+        }
+        GeometricConstraint::Horizontal { segment } => {
+            format!("{indent}GCON kind=HORIZONTAL seg={segment}")
+        }
+        GeometricConstraint::Vertical { segment } => {
+            format!("{indent}GCON kind=VERTICAL seg={segment}")
+        }
+        GeometricConstraint::Parallel {
+            segment_a,
+            segment_b,
+        } => format!("{indent}GCON kind=PARALLEL seg_a={segment_a} seg_b={segment_b}"),
+        GeometricConstraint::Perpendicular {
+            segment_a,
+            segment_b,
+        } => format!("{indent}GCON kind=PERPENDICULAR seg_a={segment_a} seg_b={segment_b}"),
+        GeometricConstraint::Distance {
+            p1,
+            p2,
+            value_mm,
+            dim_name,
+        } => format!(
+            "{indent}GCON kind=DIST p1={p1} p2={p2} value_mm={} dim={}",
+            fmt_f64(*value_mm),
+            encode_opt_ident(dim_name)
+        ),
+    }
+}
+
+fn parse_gcon_record(
+    lines: &[&str],
+    pos: &mut usize,
+) -> Result<GeometricConstraint, ParametricError> {
+    let idx = *pos;
+    if idx >= lines.len() {
+        return Err(ParametricError::invalid_input(
+            "PCAD_V1",
+            "unexpected EOF expecting GCON",
+        ));
+    }
+    let line_num = idx + 1;
+    let kv = parse_record_kv(lines[idx], "GCON", line_num)?;
+    *pos += 1;
+    let u32_field =
+        |key: &str| parse_strict_u32(req_field(&kv, key, line_num)?, &format!("GCON.{key}"));
+    let f64_field =
+        |key: &str| parse_strict_f64(req_field(&kv, key, line_num)?, &format!("GCON.{key}"));
+    let (constraint, allowed): (GeometricConstraint, &[&str]) =
+        match req_field(&kv, "kind", line_num)? {
+            "FIX" => (
+                GeometricConstraint::Fix {
+                    point: u32_field("point")?,
+                    x: f64_field("x")?,
+                    y: f64_field("y")?,
+                },
+                &["kind", "point", "x", "y"],
+            ),
+            "COINCIDENT" => (
+                GeometricConstraint::Coincident {
+                    p1: u32_field("p1")?,
+                    p2: u32_field("p2")?,
+                },
+                &["kind", "p1", "p2"],
+            ),
+            "HORIZONTAL" => (
+                GeometricConstraint::Horizontal {
+                    segment: u32_field("seg")?,
+                },
+                &["kind", "seg"],
+            ),
+            "VERTICAL" => (
+                GeometricConstraint::Vertical {
+                    segment: u32_field("seg")?,
+                },
+                &["kind", "seg"],
+            ),
+            "PARALLEL" => (
+                GeometricConstraint::Parallel {
+                    segment_a: u32_field("seg_a")?,
+                    segment_b: u32_field("seg_b")?,
+                },
+                &["kind", "seg_a", "seg_b"],
+            ),
+            "PERPENDICULAR" => (
+                GeometricConstraint::Perpendicular {
+                    segment_a: u32_field("seg_a")?,
+                    segment_b: u32_field("seg_b")?,
+                },
+                &["kind", "seg_a", "seg_b"],
+            ),
+            "DIST" => (
+                GeometricConstraint::Distance {
+                    p1: u32_field("p1")?,
+                    p2: u32_field("p2")?,
+                    value_mm: f64_field("value_mm")?,
+                    dim_name: parse_opt_ident(
+                        req_field(&kv, "dim", line_num)?,
+                        "GCON.dim",
+                        line_num,
+                    )?,
+                },
+                &["kind", "p1", "p2", "value_mm", "dim"],
+            ),
+            other => {
+                return Err(ParametricError::unsupported_format(format!(
+                    "line {line_num}: unknown GCON kind `{other}`"
+                )));
+            }
+        };
+    ensure_no_extra_fields(&kv, allowed, "GCON", line_num)?;
+    Ok(constraint)
+}
+
 fn encode_plane_hdr(plane: &SketchPlane) -> String {
     match plane {
         SketchPlane::XY => "plane=XY".to_string(),
@@ -720,6 +874,16 @@ fn encode_history_entry(
                 fmt_f64(*new_value_mm)
             ));
         }
+        Command::AddSketchConstraint {
+            feature_id,
+            constraint,
+        } => {
+            lines.push(format!(
+                "HISTORY_ENTRY idx={idx} op=ADD_SKETCH_CONSTRAINT feature_id={}",
+                feature_id.0
+            ));
+            lines.push(encode_gcon("  ", constraint));
+        }
         Command::Group { label, commands } => {
             lines.push(format!(
                 "HISTORY_ENTRY idx={idx} op=GROUP label=\"{label}\" count={}",
@@ -766,6 +930,16 @@ fn encode_history_entry(
                             fmt_f64(*old_value_mm),
                             fmt_f64(*new_value_mm)
                         ));
+                    }
+                    Command::AddSketchConstraint {
+                        feature_id,
+                        constraint,
+                    } => {
+                        lines.push(format!(
+                            "  GROUP_SUB idx={sub_idx} op=ADD_SKETCH_CONSTRAINT feature_id={}",
+                            feature_id.0
+                        ));
+                        lines.push(encode_gcon("    ", constraint));
                     }
                     Command::Group { .. } => {
                         return Err(ParametricError::history(
@@ -889,6 +1063,46 @@ fn parse_feature_node(
             }
 
             FeatureKind::Sketch(SketchSpec {
+                plane,
+                points,
+                segments,
+                constraints,
+            })
+        }
+        "CONSTRAINED_SKETCH" => {
+            let n_pts = parse_strict_usize(req_field(&kv, "points", line_num)?, "FEATURE.points")?;
+            let n_segs = parse_strict_usize(req_field(&kv, "segs", line_num)?, "FEATURE.segs")?;
+            let n_cons = parse_strict_usize(
+                req_field(&kv, "constraints", line_num)?,
+                "FEATURE.constraints",
+            )?;
+            let total_entities = n_pts.saturating_add(n_segs).saturating_add(n_cons);
+            if total_entities > config.max_sketch_entities {
+                return Err(ParametricError::resource_limit(format!(
+                    "constrained sketch entity count {total_entities} exceeds max_sketch_entities={}",
+                    config.max_sketch_entities
+                )));
+            }
+            let plane = parse_plane_fields(
+                &kv,
+                lines,
+                pos,
+                line_num,
+                &["id", "kind", "plane", "points", "segs", "constraints"],
+            )?;
+            let mut points = Vec::with_capacity(n_pts);
+            for _ in 0..n_pts {
+                points.push(parse_point_record(lines, pos)?);
+            }
+            let mut segments = Vec::with_capacity(n_segs);
+            for _ in 0..n_segs {
+                segments.push(parse_seg_record(lines, pos)?);
+            }
+            let mut constraints = Vec::with_capacity(n_cons);
+            for _ in 0..n_cons {
+                constraints.push(parse_gcon_record(lines, pos)?);
+            }
+            FeatureKind::ConstrainedSketch(ConstrainedSketchSpec {
                 plane,
                 points,
                 segments,
@@ -1878,6 +2092,18 @@ fn parse_history_entry(
                 new_value_mm,
             })
         }
+        "ADD_SKETCH_CONSTRAINT" => {
+            ensure_no_extra_fields(&kv, &["idx", "op", "feature_id"], "HISTORY_ENTRY", line_num)?;
+            let feature_id = FeatureId(parse_strict_u64(
+                req_field(&kv, "feature_id", line_num)?,
+                "ADD_SKETCH_CONSTRAINT.feature_id",
+            )?);
+            let constraint = parse_gcon_record(lines, pos)?;
+            Ok(Command::AddSketchConstraint {
+                feature_id,
+                constraint,
+            })
+        }
         "GROUP" => {
             let label = unquote_field(req_field(&kv, "label", line_num)?, "GROUP.label", line_num)?;
             let count = parse_strict_usize(req_field(&kv, "count", line_num)?, "GROUP.count")?;
@@ -2023,6 +2249,18 @@ fn parse_group_sub(
                 param_name,
                 old_value_mm,
                 new_value_mm,
+            })
+        }
+        "ADD_SKETCH_CONSTRAINT" => {
+            ensure_no_extra_fields(&kv, &["idx", "op", "feature_id"], "GROUP_SUB", line_num)?;
+            let feature_id = FeatureId(parse_strict_u64(
+                req_field(&kv, "feature_id", line_num)?,
+                "GROUP_SUB.feature_id",
+            )?);
+            let constraint = parse_gcon_record(lines, pos)?;
+            Ok(Command::AddSketchConstraint {
+                feature_id,
+                constraint,
             })
         }
         other => Err(ParametricError::unsupported_format(format!(

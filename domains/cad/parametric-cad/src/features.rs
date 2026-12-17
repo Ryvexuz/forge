@@ -4,6 +4,7 @@ use brep_kernel::brep::{Edge, EdgeHandle, Face, FaceHandle, SketchPlaneFrame, So
 use brep_kernel::config::BrepConfig;
 use brep_kernel::fillet::{chamfer_edge, fillet_edge};
 
+use crate::constrained_sketch::{ConstrainedSketchSpec, solve_constrained_sketch_on_frame};
 use crate::model::{
     DimensionAxis, FeatureId, FeatureKind, FeatureNode, SemanticRef, SketchConstraint, SketchPlane,
     SketchSpec,
@@ -50,6 +51,35 @@ pub fn solve_sketch(
     };
 
     solve_sketch_on_frame(spec, plane_frame, config, brep_config)
+}
+
+/// Solves a [`ConstrainedSketchSpec`] on its (possibly face-attached) plane for the native
+/// B-rep evaluation path.
+pub fn solve_constrained_sketch(
+    spec: &ConstrainedSketchSpec,
+    parent_solids: &BTreeMap<FeatureId, Solid>,
+    requester_id: FeatureId,
+    config: &ParametricConfig,
+    brep_config: &BrepConfig,
+) -> Result<SolvedSketch, ParametricError> {
+    let plane_frame = match &spec.plane {
+        SketchPlane::XY => SketchPlaneFrame::xy(),
+        SketchPlane::XZ => SketchPlaneFrame::xz(),
+        SketchPlane::YZ => SketchPlaneFrame::yz(),
+        SketchPlane::OnParentFace { parent, face } => {
+            let parent_solid =
+                parent_solids
+                    .get(parent)
+                    .ok_or(ParametricError::DanglingDependency {
+                        feature_id: requester_id.0,
+                        missing_parent: parent.0,
+                    })?;
+            let fh = resolve_semantic_face(parent_solid, face, requester_id)?;
+            let f = parent_solid.face(fh)?;
+            SketchPlaneFrame::from_plane_face(f)?
+        }
+    };
+    solve_constrained_sketch_on_frame(spec, plane_frame, config, brep_config)
 }
 
 pub(crate) fn solve_sketch_on_frame(
@@ -431,7 +461,7 @@ fn dot_vec(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
-fn validate_solved_ccw_polygon(
+pub(crate) fn validate_solved_ccw_polygon(
     pts: &[[f64; 2]],
     config: &ParametricConfig,
     brep_config: &BrepConfig,
@@ -662,6 +692,11 @@ pub fn execute_feature(
     match &node.kind {
         FeatureKind::Sketch(spec) => {
             let solved = solve_sketch(spec, parent_solids, node.id, config, brep_config)?;
+            Ok(FeatureOutput::Sketch(solved))
+        }
+        FeatureKind::ConstrainedSketch(spec) => {
+            let solved =
+                solve_constrained_sketch(spec, parent_solids, node.id, config, brep_config)?;
             Ok(FeatureOutput::Sketch(solved))
         }
         FeatureKind::Extrude(spec) => {
