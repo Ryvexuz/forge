@@ -22,6 +22,8 @@ use std::{
 pub const BREAK_RUN: UiRect = UiRect::new(40, 164, 134, 32);
 pub const STEP: UiRect = UiRect::new(184, 164, 108, 32);
 pub const CONTINUE: UiRect = UiRect::new(302, 164, 108, 32);
+pub const STEP_IN: UiRect = UiRect::new(752, 164, 92, 32);
+pub const STEP_OUT: UiRect = UiRect::new(852, 164, 92, 32);
 pub const STOP: UiRect = UiRect::new(420, 164, 92, 32);
 pub const LEAVE: UiRect = UiRect::new(1100, 110, 134, 32);
 const UP: UiRect = UiRect::new(546, 164, 68, 32);
@@ -331,14 +333,34 @@ impl DebugPanel {
             self.cancel_launch.store(false, Ordering::Release);
             let cancel = self.cancel_launch.clone();
             self.start(move || files.launch(line, &cancel));
-        } else if (STEP.contains(x, y) || CONTINUE.contains(x, y))
+        } else if (STEP.contains(x, y)
+            || CONTINUE.contains(x, y)
+            || STEP_IN.contains(x, y)
+            || STEP_OUT.contains(x, y))
             && let Some(mut live) = self.session.take()
         {
-            let step = STEP.contains(x, y);
-            self.view.status = if step { "Stepping" } else { "Continuing" }.into();
+            let (step, step_in, step_out) = (
+                STEP.contains(x, y),
+                STEP_IN.contains(x, y),
+                STEP_OUT.contains(x, y),
+            );
+            self.view.status = if step {
+                "Stepping"
+            } else if step_in {
+                "Stepping in"
+            } else if step_out {
+                "Stepping out"
+            } else {
+                "Continuing"
+            }
+            .into();
             self.start(move || {
                 if step {
                     live.step_over()
+                } else if step_in {
+                    live.step_in()
+                } else if step_out {
+                    live.step_out()
                 } else {
                     live.resume()
                 }
@@ -508,26 +530,31 @@ impl DebugPanel {
                 !v.busy && self.session.is_some(),
             ),
             (STOP, "STOP", amber, self.session.is_some() || v.busy),
+            (STEP_IN, "STEP IN", blue, !v.busy && self.session.is_some()),
+            (
+                STEP_OUT,
+                "STEP OUT",
+                blue,
+                !v.busy && self.session.is_some(),
+            ),
             (UP, "UP", blue, false),
             (DOWN, "DOWN", blue, false),
             (LEAVE, "LEAVE DEBUG", subdued, false),
         ] {
             draw_button(fb, rect, title, color, on);
         }
-        fb.draw_text(
-            752,
-            172,
-            1,
-            "Run only a trusted local build with no child processes.",
-            amber,
-        );
-        fb.draw_text(
-            752,
-            187,
-            1,
-            "Runs with your account privileges. Output is discarded.",
-            subdued,
-        );
+        // Two short lines each beside STEP IN / STEP OUT (GAP-11).
+        for (i, (text, color)) in [
+            ("Trusted local build only,", amber),
+            ("no child processes.", amber),
+            ("Runs with your privileges.", subdued),
+            ("Output is discarded.", subdued),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            label(fb, 954, 160 + 10 * i as i32, 286, text, color);
+        }
         fb.fill_rounded_rect(32, 211, 704, 407, 8, card);
         fb.fill_rounded_rect(750, 211, 490, 205, 8, card);
         fb.fill_rounded_rect(750, 427, 490, 191, 8, card);

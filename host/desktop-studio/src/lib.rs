@@ -8,9 +8,12 @@ pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
 pub mod debug_panel;
+pub mod dev_editor;
+pub mod dev_jobs;
 mod dev_session;
 mod audio_mix;
 mod eda_project;
+pub mod eda_board_doc;
 pub mod engineering_project;
 pub mod game_preview;
 pub mod habit_editor;
@@ -201,6 +204,7 @@ pub struct DesktopStudioApp {
     drag_sculpt_undo_pushed: bool,
     pub playtest: Option<PlaytestState>,
     saved_copper: Option<String>,
+    eda_board_doc: Option<eda_board_doc::EdaBoardDocument>,
     mix: Option<audio_mix::AudioMix>,
     last_mix: Option<PathBuf>,
     cut_editor: Option<media_cut::CutEditor>,
@@ -260,6 +264,8 @@ pub struct DesktopStudioApp {
     pub live_viewport: Option<LiveViewportEngine>,
     pub asset_sync: Option<StudioAssetSync>,
     pub bg_pool: BackgroundComputePool,
+    /// Pending Dev workspace Cargo run on `bg_pool` (GAP-11).
+    dev_cargo: Option<dev_jobs::DevCargoJob>,
     pub camera_pan_offset: [f32; 3],
     last_watched_poll_frame: u64,
     sculpt_positions: Vec<[f32; 3]>,
@@ -388,6 +394,7 @@ impl DesktopStudioApp {
             drag_sculpt_undo_pushed: false,
             playtest: None,
             saved_copper: None,
+            eda_board_doc: None,
             mix: None,
             last_mix: None,
             cut_editor: None,
@@ -452,6 +459,7 @@ impl DesktopStudioApp {
             live_viewport: None,
             asset_sync: None,
             bg_pool: BackgroundComputePool::new(),
+            dev_cargo: None,
             camera_pan_offset: [0.0, 0.0, 0.0],
             last_watched_poll_frame: 0,
             sculpt_positions,
@@ -1581,10 +1589,18 @@ impl DesktopStudioApp {
             if self.showing_study() && !matches!(tokens[0], "query" | "switch_mode") {
                 return Err(format!("script line {line_no}: use study_hide to return to CAD first"));
             }
-            if tokens[0].starts_with("eda_") || tokens == ["query", "eda"] {
+            if tokens[0].starts_with("eda_")
+                || tokens == ["query", "eda"]
+                || tokens == ["query", "eda_doc"]
+            {
                 let reply = self.eda_command(line).map_err(|e| format!("script line {line_no}: {e}"))?;
                 if tokens[0] == "query" {
-                    out.queries.push(("eda".into(), reply));
+                    let key = if tokens.get(1) == Some(&"eda_doc") {
+                        "eda_doc"
+                    } else {
+                        "eda"
+                    };
+                    out.queries.push((key.into(), reply));
                 }
                 out.executed_commands += 1;
                 continue;
@@ -2314,7 +2330,8 @@ impl DesktopStudioApp {
                 let _ = self.scan_dev_workspace()?;
             }
             ModeUiAction::DevBuildDebug | ModeUiAction::DevDiff
-            | ModeUiAction::DevBookmark | ModeUiAction::DevReopen => self.dev_session_action(action)?,
+            | ModeUiAction::DevBookmark | ModeUiAction::DevReopen
+            | ModeUiAction::DevGoToDefinition | ModeUiAction::DevSafeRename => self.dev_session_action(action)?,
             ModeUiAction::DevPrevCrate => {
                 if let Some((forge_root, _)) = resolve_forge_and_repo_roots() {
                     let dev = &mut self.workspace.interactive.dev;
@@ -2386,12 +2403,7 @@ impl DesktopStudioApp {
                 if self.workspace.interactive.dev.crates.is_empty() {
                     let _ = self.scan_dev_workspace()?;
                 }
-                let code = self
-                    .workspace
-                    .interactive
-                    .dev
-                    .run_check_selected(&repo_root)?;
-                self.mode_status = format!("check exit {code}");
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Check)?;
             }
             ModeUiAction::DevRunTest => {
                 let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
@@ -2400,12 +2412,7 @@ impl DesktopStudioApp {
                 if self.workspace.interactive.dev.crates.is_empty() {
                     let _ = self.scan_dev_workspace()?;
                 }
-                let code = self
-                    .workspace
-                    .interactive
-                    .dev
-                    .run_test_selected(&repo_root)?;
-                self.mode_status = format!("test exit {code}");
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Test)?;
             }
             ModeUiAction::DevRunClippy => {
                 let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
@@ -2414,12 +2421,7 @@ impl DesktopStudioApp {
                 if self.workspace.interactive.dev.crates.is_empty() {
                     let _ = self.scan_dev_workspace()?;
                 }
-                let code = self
-                    .workspace
-                    .interactive
-                    .dev
-                    .run_clippy_selected(&repo_root)?;
-                self.mode_status = format!("clippy exit {code}");
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Clippy)?;
             }
             ModeUiAction::DevToggleEdit => {
                 self.workspace.interactive.dev.toggle_editing();
@@ -4037,6 +4039,7 @@ impl DesktopStudioApp {
             return Ok(self.draw_close_prompt());
         }
         self.poll_debug_panel();
+        self.poll_dev_cargo();
         if self.showing_eda() || self.showing_mix() || self.showing_cut() || self.showing_habit() || self.showing_material() {
             self.verify_invariants()?;
             self.frame_index += 1;

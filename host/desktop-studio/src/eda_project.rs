@@ -3,8 +3,10 @@
 use crate::{
     DesktopStudioApp,
     capability_pipeline::providers::studio_workflows::{
-        build_eda_pcb_board, execute_real_eda_drc, execute_real_eda_gerber,
+        build_eda_pcb_board, execute_real_eda_board_fab_package, execute_real_eda_drc,
+        execute_real_eda_gerber,
     },
+    eda_board_doc::{EdaBoardDocument, verify_fab_bundle},
     modes_ui::{ModeUiAction, resolve_scratch_file},
     studio_shell::{EdaStudioState, StudioId, StudioMode},
     viewport::{StudioFramebuffer, VIEWPORT_RECT, rgb},
@@ -205,14 +207,161 @@ fn revision(eda: &EdaStudioState) -> String {
 }
 
 impl DesktopStudioApp {
+    pub fn eda_board_doc(&self) -> Option<&EdaBoardDocument> {
+        self.eda_board_doc.as_ref()
+    }
+
+    pub fn eda_board_doc_mut(&mut self) -> Option<&mut EdaBoardDocument> {
+        self.eda_board_doc.as_mut()
+    }
+
+    pub fn set_eda_board_doc(&mut self, doc: Option<EdaBoardDocument>) {
+        self.eda_board_doc = doc;
+    }
+
     pub(crate) fn showing_eda(&self) -> bool {
         self.active_studio == StudioId::Eda
             && self.workspace.active_mode == StudioMode::Eda
             && self.playtest.is_none()
     }
+
+    fn eda_doc_command(&mut self, line: &str) -> Result<String, String> {
+        let (cmd, arg) = line
+            .split_once(char::is_whitespace)
+            .map_or((line, ""), |(a, b)| (a, b.trim()));
+        let words: Vec<_> = line.split_whitespace().collect();
+        let answer = match words.as_slice() {
+            ["query", "eda_doc"] => match &self.eda_board_doc {
+                Some(doc) => doc.summary_line(),
+                None => "BSPCB2 none".to_string(),
+            },
+            ["eda_doc_new_reference"] => {
+                let doc = EdaBoardDocument::reference_regulator_sensor_board()?;
+                let summary = doc.summary_line();
+                self.eda_board_doc = Some(doc);
+                summary
+            }
+            ["eda_doc_erc"] => {
+                let doc = self
+                    .eda_board_doc
+                    .as_mut()
+                    .ok_or("No active .bspcb2 board document")?;
+                doc.run_erc()?;
+                format!("ERC OK ({})", doc.name)
+            }
+            ["eda_doc_route"] => {
+                let doc = self
+                    .eda_board_doc
+                    .as_mut()
+                    .ok_or("No active .bspcb2 board document")?;
+                let summary = doc.route()?;
+                format!(
+                    "Routed {}/{} nets ({} traces, {} vias, {:.2} mm)",
+                    summary.routed_nets,
+                    summary.total_nets,
+                    summary.trace_segment_count,
+                    summary.via_count,
+                    summary.total_wirelength_mm
+                )
+            }
+            ["eda_doc_drc"] => {
+                let doc = self
+                    .eda_board_doc
+                    .as_mut()
+                    .ok_or("No active .bspcb2 board document")?;
+                let report = doc.run_drc()?;
+                format!(
+                    "DRC {} ({} violations, {}/{} nets)",
+                    if report.passed { "PASS" } else { "FAIL" },
+                    report.violations.len(),
+                    report.routed_nets,
+                    report.total_nets
+                )
+            }
+            ["eda_doc_clear"] => {
+                let doc = self
+                    .eda_board_doc
+                    .as_mut()
+                    .ok_or("No active .bspcb2 board document")?;
+                doc.clear_routing();
+                format!("Cleared routing ({})", doc.name)
+            }
+            ["eda_doc_save", ..] => {
+                if arg.is_empty() {
+                    return Err("Expected eda_doc_save PATH".into());
+                }
+                let doc = self
+                    .eda_board_doc
+                    .as_ref()
+                    .ok_or("No active .bspcb2 board document")?;
+                let path = PathBuf::from(arg);
+                doc.save_new(&path)?;
+                format!("Saved {}", path.display())
+            }
+            ["eda_doc_open", ..] => {
+                if arg.is_empty() {
+                    return Err("Expected eda_doc_open PATH".into());
+                }
+                let path = PathBuf::from(arg);
+                let doc = EdaBoardDocument::open(&path)?;
+                let name = doc.name.clone();
+                self.eda_board_doc = Some(doc);
+                format!("Opened {name} from {}", path.display())
+            }
+            ["eda_doc_export", ..] => {
+                if arg.is_empty() {
+                    return Err("Expected eda_doc_export DIR".into());
+                }
+                let dir = PathBuf::from(arg);
+                let mut doc = self
+                    .eda_board_doc
+                    .take()
+                    .ok_or("No active .bspcb2 board document")?;
+                let result = (|| {
+                    let bundle_res = doc.export_fab_bundle(&dir)?;
+                    let (uri, _, _) = execute_real_eda_board_fab_package(
+                        &mut doc,
+                        &mut self.workspace.context.doc,
+                    )?;
+                    self.workspace.context.selected_uri = Some(uri);
+                    Ok::<_, String>(format!(
+                        "Fab bundle {} ({} files, manifest={})",
+                        dir.display(),
+                        bundle_res.bundle_files.len(),
+                        &bundle_res.manifest_sha256[..12]
+                    ))
+                })();
+                self.eda_board_doc = Some(doc);
+                result?
+            }
+            ["eda_doc_verify", ..] => {
+                if arg.is_empty() {
+                    return Err("Expected eda_doc_verify DIR".into());
+                }
+                let dir = PathBuf::from(arg);
+                let res = verify_fab_bundle(&dir)?;
+                format!(
+                    "Verified fab bundle {} ({} files, drc={}, silk_over_pad={}, mask_bridge={})",
+                    dir.display(),
+                    res.verified_files,
+                    res.drc_violations,
+                    res.fab_report.silk_over_pad_violations,
+                    res.fab_report.mask_bridge_violations
+                )
+            }
+            _ => return Err(format!("Unknown EDA board document command `{cmd}`")),
+        };
+        self.mode_status = answer.clone();
+        Ok(answer)
+    }
+
     pub(crate) fn eda_command(&mut self, line: &str) -> Result<String, String> {
         if !self.showing_eda() {
             return Err("Switch to EDA before editing the board".into());
+        }
+        let first_word = line.split_whitespace().next().unwrap_or("");
+        if first_word.starts_with("eda_doc_") || line.trim() == "query eda_doc" {
+            return self.eda_doc_command(line);
         }
         let eda = &mut self.workspace.interactive.eda;
         validate(eda)?;

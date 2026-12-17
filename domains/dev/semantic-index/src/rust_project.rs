@@ -138,8 +138,15 @@ impl Stage {
     }
 
     fn command(&self, program: &str) -> Command {
-        let mut cmd = Command::new("rustup");
-        cmd.args(["run", &self.toolchain, program]);
+        // Without rustup the toolchain cannot be selected; fall back to the
+        // PATH program (RUSTUP_TOOLCHAIN below is then inert).
+        let mut cmd = if crate::rust_toolchain::rustup_available() {
+            let mut cmd = Command::new("rustup");
+            cmd.args(["run", &self.toolchain, program]);
+            cmd
+        } else {
+            crate::rust_toolchain::rust_tool_command(program, None)
+        };
         cmd.env_clear().current_dir(&self.dir);
         for name in [
             "PATH",

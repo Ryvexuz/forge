@@ -789,6 +789,8 @@ pub struct DevWorkspaceState {
     drafts: std::collections::BTreeMap<PathBuf, DevDraft>,
     edit_undo_stack: Vec<DevEdit>,
     edit_redo_stack: Vec<DevEdit>,
+    /// `code-editor` Document + Highlighter mirror of the edit buffer (GAP-11).
+    pub code: crate::dev_editor::DevCodeBuffer,
 }
 
 #[derive(Clone, Debug)]
@@ -1385,7 +1387,7 @@ impl DevWorkspaceState {
         None
     }
 
-    fn edit_text(&self) -> Option<String> {
+    pub(crate) fn edit_text(&self) -> Option<String> {
         if self.edit_lines.len() != self.endings.len() + 1 {
             return None;
         }
@@ -1601,8 +1603,14 @@ fn collect_crate_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     for entry in entries.flatten() {
         let p: PathBuf = entry.path();
         if p.is_dir() {
+            // Below the crate root, descend into every folder so `src/bin/*.rs`
+            // and nested modules are listed (GAP-11 fix: they were skipped).
             if let Some(name) = p.file_name().and_then(|s| s.to_str())
-                && matches!(name, "src" | "tests" | "examples")
+                && if dir == root {
+                    matches!(name, "src" | "tests" | "examples")
+                } else {
+                    !name.starts_with('.') && !entry.file_type().is_ok_and(|t| t.is_symlink())
+                }
             {
                 collect_crate_files(root, &p, out);
             }

@@ -2,6 +2,8 @@
 //!
 //! This skeleton declares documentation-only modules; pixel APIs come in later briefs.
 
+pub use brush_engine;
+
 pub mod adjust;
 pub mod blend;
 pub mod gpu_compose;
