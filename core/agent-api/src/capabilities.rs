@@ -1288,6 +1288,118 @@ impl CapabilityRegistry {
             },
         });
 
+        // Studio UI pipelines (`studio_shell/schema.rs`). Parameter names match the
+        // inspector fields exactly so one schema drives both the panel and agents.
+        let studio_budget = CapabilityBudget {
+            max_resolution: [512, 512],
+            max_samples_per_pixel: 1024,
+            max_memory_mb: 1024,
+            max_timeout_ms: 120_000,
+            max_batch_items: 1,
+        };
+        let studio_permission = |scope: PermissionScope| PermissionBoundary {
+            scope,
+            requires_explicit_approval: false,
+            allow_generative_hallucination: false,
+            allowed_modes: vec_str(&["deterministic", "headless"]),
+            denied_operations: vec_str(&["host_fs_access", "network_access"]),
+        };
+
+        reg.register(CapabilityDescriptor {
+            id: "cad.brep_solid_and_export".into(),
+            domain: CapabilityDomain::Geometry,
+            summary: "Build a CAD Studio B-rep solid preset, publish the part and export STEP AP214.".into(),
+            supported_formats: vec_str(&["step"]),
+            supported_features: vec_str(&["brep_solid_preset", "step_ap214_export", "part_publish"]),
+            parameters: vec![
+                param("solid_kind", "string", true, "B-Rep solid preset", &["filleted_bracket", "flanged_plate", "chamfered_block"], None, None),
+                param("length_mm", "number", true, "Box length along CAD X (mm)", &[], Some(1.0), Some(10_000.0)),
+                param("fillet_r_mm", "number", false, "Edge fillet radius (mm)", &[], Some(0.0), Some(500.0)),
+            ],
+            backends: vec![backend(
+                "brep_kernel",
+                "Broadsword brep-kernel",
+                "FirstParty",
+                "domains/cad/brep-kernel",
+                BackendMaturity::Integrated,
+                "Studio CAD preset solid with STEP AP214 export and LiveDocument part publication",
+                true,
+            )],
+            resource_budget: studio_budget.clone(),
+            permission: studio_permission(PermissionScope::SceneMutate),
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "dcc.physics_pathtrace_export".into(),
+            domain: CapabilityDomain::Physics,
+            summary: "Drop a published CAD box with rigid-body physics, path trace the rest pose and export an ACES display PNG.".into(),
+            supported_formats: vec_str(&["png"]),
+            supported_features: vec_str(&["rigid_body_drop", "path_traced_still", "joint_atrous_denoise", "aces_display_png"]),
+            parameters: vec![
+                param("samples_per_pixel", "integer", true, "Path tracer samples per pixel", &[], Some(1.0), Some(1024.0)),
+                param("denoise", "boolean", false, "Joint A-Trous denoise", &[], None, None),
+            ],
+            backends: vec![backend(
+                "path_tracer_cpu",
+                "Broadsword path-tracer + rigid-body",
+                "FirstParty",
+                "host/desktop-studio::capability_pipeline",
+                BackendMaturity::Integrated,
+                "CAD part -> rigid-body drop -> CPU path tracer -> optional denoise -> ACES PNG",
+                true,
+            )],
+            resource_budget: studio_budget.clone(),
+            permission: studio_permission(PermissionScope::SceneMutate),
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "eda.pcb_drc_and_fab".into(),
+            domain: CapabilityDomain::Geometry,
+            summary: "Run kernel DRC on the EDA Studio board with the requested clearances and publish RS-274X copper and Excellon drill files.".into(),
+            supported_formats: vec_str(&["gerber", "excellon"]),
+            supported_features: vec_str(&["kernel_drc", "fab_round_trip_verify", "gerber_publish"]),
+            parameters: vec![
+                param("min_clearance_mm", "number", true, "Minimum copper clearance (mm)", &[], Some(0.05), Some(5.0)),
+                param("min_edge_clearance_mm", "number", true, "Board edge clearance (mm)", &[], Some(0.05), Some(5.0)),
+                param("active_layer", "string", true, "Copper layer reported as the output", &["top", "bottom"], None, None),
+            ],
+            backends: vec![backend(
+                "eda_pcb",
+                "Broadsword eda-pcb",
+                "FirstParty",
+                "domains/eda/eda-pcb",
+                BackendMaturity::Integrated,
+                "eda-pcb run_drc + export_fab_files with verified fab round trip",
+                true,
+            )],
+            resource_budget: studio_budget.clone(),
+            permission: studio_permission(PermissionScope::Compute),
+        });
+
+        reg.register(CapabilityDescriptor {
+            id: "sim.fem_elasticity_solve".into(),
+            domain: CapabilityDomain::Simulation,
+            summary: "Solve the Sim Studio linear-elastic tetrahedral beam study and publish the result asset.".into(),
+            supported_formats: vec_str(&["fem_study"]),
+            supported_features: vec_str(&["linear_elasticity", "tet_mesh", "von_mises_recovery", "beam_reference"]),
+            parameters: vec![
+                param("load_kn", "number", true, "Tip / end load (kN)", &[], Some(0.1), Some(500.0)),
+                param("stiffness_gpa", "number", true, "Young's modulus (GPa)", &[], Some(1.0), Some(1000.0)),
+                param("length_m", "number", true, "Span length (m)", &[], Some(0.05), Some(20.0)),
+            ],
+            backends: vec![backend(
+                "fem_tet_linear",
+                "Broadsword fem",
+                "FirstParty",
+                "domains/sim/fem",
+                BackendMaturity::Integrated,
+                "Sim Studio preset tetrahedral linear-elastic solve with Euler-Bernoulli reference",
+                true,
+            )],
+            resource_budget: studio_budget,
+            permission: studio_permission(PermissionScope::Compute),
+        });
+
         reg
     }
 
