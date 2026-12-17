@@ -5,6 +5,7 @@ use crate::board::{
     FootprintPlacement, Geom2D, Layer, PadLayers, PadShape, PcbBoard, ResolvedPad, check_finite,
     check_pos_finite, dist_point_point, geom_distance,
 };
+use crate::copper_zone::compute_board_zone_fills;
 use crate::drc::{DesignRules, enforce_drc};
 use crate::error::EdaError;
 use crate::schematic::{NetId, Schematic};
@@ -37,6 +38,8 @@ pub struct ParsedGerber {
     pub aperture_attributes: BTreeMap<u32, BTreeMap<String, String>>,
     /// D-code that created each entry of `primitives` (parallel vector).
     pub primitive_apertures: Vec<u32>,
+    /// Closed polygon contours parsed from `G36*`..`G37*` region statements (copper zone pours).
+    pub regions: Vec<Vec<[f64; 2]>>,
 }
 
 impl ParsedGerber {
@@ -236,6 +239,8 @@ fn encode_gerber_coord(v_mm: f64) -> Result<i64, EdaError> {
 struct LayerExportInput<'a> {
     traces: Vec<(&'a [f64; 2], &'a [f64; 2], f64)>,
     flashes: Vec<([f64; 2], PadShape)>,
+    /// Closed polygon contours emitted as `G36*`..`G37*` region statements when non-empty.
+    regions: Vec<Vec<[f64; 2]>>,
     /// `.AperFunction` of every trace aperture. Only emitted on the X2 path.
     trace_function: AperFunction,
     /// `.AperFunction` of each flash, parallel to `flashes`. Only emitted on the X2
@@ -248,6 +253,7 @@ impl LayerExportInput<'_> {
         Self {
             traces: Vec::new(),
             flashes: Vec::new(),
+            regions: Vec::new(),
             trace_function,
             flash_functions: Vec::new(),
         }
@@ -358,6 +364,26 @@ fn export_single_gerber_with_x2(
         let _ = writeln!(out, "X{cx}Y{cy}D03*");
     }
 
+    for contour in &input.regions {
+        if contour.len() < 3 {
+            return Err(EdaError::invalid_input(
+                "export_single_gerber",
+                "Gerber G36 region contour requires at least 3 vertices",
+            ));
+        }
+        out.push_str("G36*\n");
+        let x0 = encode_gerber_coord(contour[0][0])?;
+        let y0 = encode_gerber_coord(contour[0][1])?;
+        let _ = writeln!(out, "X{x0}Y{y0}D02*");
+        for pt in &contour[1..] {
+            let xi = encode_gerber_coord(pt[0])?;
+            let yi = encode_gerber_coord(pt[1])?;
+            let _ = writeln!(out, "X{xi}Y{yi}D01*");
+        }
+        let _ = writeln!(out, "X{x0}Y{y0}D01*");
+        out.push_str("G37*\n");
+    }
+
     out.push_str("M02*\n");
     Ok(out)
 }
@@ -460,6 +486,17 @@ pub fn export_fab_files_with_rules(
         });
     }
 
+    if !board.copper_zones.is_empty() {
+        let filled_zones = compute_board_zone_fills(board, true)?;
+        for (zone, filled) in board.copper_zones.iter().zip(filled_zones) {
+            let polys = filled.gerber_polygons();
+            match zone.layer {
+                Layer::TopCopper => top.regions.extend(polys),
+                Layer::BottomCopper => bottom.regions.extend(polys),
+            }
+        }
+    }
+
     let top_copper_gbr = export_single_gerber(&top)?;
     let bottom_copper_gbr = export_single_gerber(&bottom)?;
     let drill_excellon = export_excellon(&drill_hits)?;
@@ -542,6 +579,9 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
     let mut aperture_dictionary: BTreeMap<String, String> = BTreeMap::new();
     let mut aperture_attributes: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
     let mut primitive_apertures: Vec<u32> = Vec::new();
+    let mut regions: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut in_region = false;
+    let mut current_contour: Vec<[f64; 2]> = Vec::new();
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_num = idx + 1;
@@ -640,7 +680,35 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
         if stmt == "G01" {
             continue;
         }
+        if stmt == "G36" {
+            if in_region {
+                return Err(EdaError::GerberFormat {
+                    line: line_num,
+                    detail: "nested G36* region start before closing G37*".to_string(),
+                });
+            }
+            in_region = true;
+            current_contour.clear();
+            continue;
+        }
+        if stmt == "G37" {
+            if !in_region {
+                return Err(EdaError::GerberFormat {
+                    line: line_num,
+                    detail: "G37* region end without matching G36*".to_string(),
+                });
+            }
+            finalize_gerber_contour(&mut current_contour, &mut regions, line_num)?;
+            in_region = false;
+            continue;
+        }
         if stmt == "M02" {
+            if in_region {
+                return Err(EdaError::GerberFormat {
+                    line: line_num,
+                    detail: "unclosed G36* region before M02*".to_string(),
+                });
+            }
             seen_eof = true;
             continue;
         }
@@ -665,6 +733,38 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
 
         if stmt.starts_with('X') || stmt.starts_with('Y') {
             let (nx, ny, d_op) = parse_gerber_coord_op(stmt, cur_x, cur_y, x_dec, y_dec, line_num)?;
+            if in_region {
+                match d_op {
+                    1 => {
+                        if current_contour.is_empty() {
+                            current_contour.push([cur_x, cur_y]);
+                        }
+                        current_contour.push([nx, ny]);
+                    }
+                    2 => {
+                        if !current_contour.is_empty() {
+                            finalize_gerber_contour(&mut current_contour, &mut regions, line_num)?;
+                        }
+                        current_contour.push([nx, ny]);
+                    }
+                    3 => {
+                        return Err(EdaError::GerberFormat {
+                            line: line_num,
+                            detail: "D03 flash is not allowed inside a G36*/G37* region"
+                                .to_string(),
+                        });
+                    }
+                    other => {
+                        return Err(EdaError::GerberFormat {
+                            line: line_num,
+                            detail: format!("unsupported D{other:02} operation inside region"),
+                        });
+                    }
+                }
+                cur_x = nx;
+                cur_y = ny;
+                continue;
+            }
             let d_code = active_aperture.ok_or_else(|| EdaError::GerberFormat {
                 line: line_num,
                 detail: "coordinate operation before selecting an aperture".to_string(),
@@ -731,7 +831,44 @@ pub fn parse_gerber_rs274x(input: &str) -> Result<ParsedGerber, EdaError> {
         file_attributes,
         aperture_attributes,
         primitive_apertures,
+        regions,
     })
+}
+
+fn finalize_gerber_contour(
+    contour: &mut Vec<[f64; 2]>,
+    regions: &mut Vec<Vec<[f64; 2]>>,
+    line_num: usize,
+) -> Result<(), EdaError> {
+    if contour.is_empty() {
+        return Ok(());
+    }
+    if contour.len() < 4 {
+        return Err(EdaError::GerberFormat {
+            line: line_num,
+            detail: format!(
+                "Gerber region contour has too few points ({}) to form a closed polygon",
+                contour.len()
+            ),
+        });
+    }
+    let first = contour[0];
+    let last = *contour.last().unwrap();
+    if (first[0] - last[0]).abs() > 1e-5 || (first[1] - last[1]).abs() > 1e-5 {
+        return Err(EdaError::GerberFormat {
+            line: line_num,
+            detail: "Gerber region contour is not closed back to its starting vertex".to_string(),
+        });
+    }
+    contour.pop();
+    if contour.len() < 3 {
+        return Err(EdaError::GerberFormat {
+            line: line_num,
+            detail: "Gerber region contour must have at least 3 distinct vertices".to_string(),
+        });
+    }
+    regions.push(std::mem::take(contour));
+    Ok(())
 }
 
 fn parse_gerber_fs(body: &str, line_num: usize) -> Result<(u32, u32), EdaError> {
@@ -1185,6 +1322,9 @@ pub fn verify_fab_round_trip(
         &bottom.primitives,
         tol_mm,
     )?;
+    let (exp_top_regions, exp_bot_regions) = expected_board_zone_regions(board)?;
+    let top_r_err = verify_gerber_regions("top", &exp_top_regions, &top.regions, tol_mm)?;
+    let bot_r_err = verify_gerber_regions("bottom", &exp_bot_regions, &bottom.regions, tol_mm)?;
     let drill_err = verify_drills(&exp_drills, &drill.hits, tol_mm)?;
 
     max_err = max_err
@@ -1192,6 +1332,8 @@ pub fn verify_fab_round_trip(
         .max(top_f_err)
         .max(bot_d_err)
         .max(bot_f_err)
+        .max(top_r_err)
+        .max(bot_r_err)
         .max(drill_err);
 
     Ok(FabVerificationReport {
@@ -1322,6 +1464,66 @@ fn verify_gerber_layer(
     }
 
     Ok((max_draw_err, max_flash_err))
+}
+
+type LayerRegionContours = (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>);
+
+fn expected_board_zone_regions(board: &PcbBoard) -> Result<LayerRegionContours, EdaError> {
+    if board.copper_zones.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let filled_zones = compute_board_zone_fills(board, true)?;
+    let mut top = Vec::new();
+    let mut bot = Vec::new();
+    for (zone, filled) in board.copper_zones.iter().zip(filled_zones) {
+        let polys = filled.gerber_polygons();
+        match zone.layer {
+            Layer::TopCopper => top.extend(polys),
+            Layer::BottomCopper => bot.extend(polys),
+        }
+    }
+    Ok((top, bot))
+}
+
+fn verify_gerber_regions(
+    layer_name: &str,
+    exp_regions: &[Vec<[f64; 2]>],
+    got_regions: &[Vec<[f64; 2]>],
+    tol_mm: f64,
+) -> Result<f64, EdaError> {
+    if exp_regions.len() != got_regions.len() {
+        return Err(EdaError::RoundTripMismatch {
+            detail: format!(
+                "{layer_name} region count mismatch: expected {}, got {}",
+                exp_regions.len(),
+                got_regions.len()
+            ),
+        });
+    }
+    let mut max_err = 0.0f64;
+    for (idx, (exp, got)) in exp_regions.iter().zip(got_regions.iter()).enumerate() {
+        if exp.len() != got.len() {
+            return Err(EdaError::RoundTripMismatch {
+                detail: format!(
+                    "{layer_name} region #{idx} vertex count mismatch: expected {}, got {}",
+                    exp.len(),
+                    got.len()
+                ),
+            });
+        }
+        for (vi, (ep, gp)) in exp.iter().zip(got.iter()).enumerate() {
+            let err = (ep[0] - gp[0]).abs().max((ep[1] - gp[1]).abs());
+            if err > tol_mm {
+                return Err(EdaError::RoundTripMismatch {
+                    detail: format!(
+                        "{layer_name} region #{idx} vertex #{vi} error {err:.6} mm > tol {tol_mm:.6} mm"
+                    ),
+                });
+            }
+            max_err = max_err.max(err);
+        }
+    }
+    Ok(max_err)
 }
 
 fn pad_shape_err(a: PadShape, b: PadShape) -> Option<f64> {
@@ -1857,6 +2059,17 @@ pub fn export_fab_package(
         });
     }
 
+    if !board.copper_zones.is_empty() {
+        let filled_zones = compute_board_zone_fills(board, true)?;
+        for (zone, filled) in board.copper_zones.iter().zip(filled_zones) {
+            let polys = filled.gerber_polygons();
+            match zone.layer {
+                Layer::TopCopper => top_copper.regions.extend(polys),
+                Layer::BottomCopper => bot_copper.regions.extend(polys),
+            }
+        }
+    }
+
     let top_copper_gtl = export_single_gerber_with_x2(&top_copper, Some(X2_TOP_COPPER))?;
     let bottom_copper_gbl = export_single_gerber_with_x2(&bot_copper, Some(X2_BOTTOM_COPPER))?;
 
@@ -2312,7 +2525,10 @@ pub fn verify_fab_package(
         &gbl.primitives,
         tol_mm,
     )?;
-    max_err = max_err.max(e1).max(e2).max(e3).max(e4);
+    let (exp_top_regions, exp_bot_regions) = expected_board_zone_regions(board)?;
+    let er1 = verify_gerber_regions("top copper", &exp_top_regions, &gtl.regions, tol_mm)?;
+    let er2 = verify_gerber_regions("bottom copper", &exp_bot_regions, &gbl.regions, tol_mm)?;
+    max_err = max_err.max(e1).max(e2).max(e3).max(e4).max(er1).max(er2);
 
     // Verify solder mask openings = pad + 2*exp
     let exp_top_mask_specs = collect_mask_openings(board, &pads, Layer::TopCopper, options)?;
