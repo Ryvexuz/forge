@@ -585,7 +585,7 @@ fn bad_files_and_frames_fail_without_replacing_a_good_binding() {
         |e| matches!(e, FileVariantError::Unsupported(why) if why.contains("matrix")),
     );
 
-    // A file the registry refuses after validation (unknown asset) is closed.
+    // An unknown asset is refused before the file is opened, so nothing stays open.
     let other = write_mkv(&dir.file("other.mkv"), PROXY, 300, FRAMES);
     let open = preview.source_mut().decoder_mut().len();
     let err = preview
@@ -634,8 +634,8 @@ fn bad_files_and_frames_fail_without_replacing_a_good_binding() {
     assert_eq!(preview.source_mut().revision(ASSET), Some(1));
 }
 
-/// Decodes `frames` of `variant` in order (every jump is a seek that reopens
-/// the container) and checks each against `file`.
+/// Decodes `frames` of `variant` in order (every jump is an exact seek) and
+/// checks each against `file`.
 fn assert_decodes(
     decoder: &mut FileVariantDecoder,
     variant: &AssetMediaVariant,

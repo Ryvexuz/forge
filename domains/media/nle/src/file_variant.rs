@@ -25,10 +25,11 @@
 //!
 //! Paths must name a regular file reached without symbolic links, junctions or
 //! `..` components. The validated file is pinned by an open handle for as long
-//! as it is bound, and every later reopen (seek, rewind) goes through that
-//! handle (`/proc/self/fd` on Linux) or, on Windows, through a path whose file
-//! the handle keeps from being renamed, replaced or written. Replacing the path
-//! on disk after validation therefore never changes the bound media.
+//! as it is bound, and every later reopen (rewind, or a seek that falls back
+//! to the start) goes through that handle (`/proc/self/fd` on Linux) or, on
+//! Windows, through a path whose file the handle keeps from being renamed,
+//! replaced or written. Replacing the path on disk after validation therefore
+//! never changes the bound media.
 //!
 //! [`StreamingPreview::relink_file`] validates a replacement file completely
 //! before publishing a fresh media ID through
@@ -196,10 +197,11 @@ impl PinnedFile {
     /// any level and anything but a regular file, then opens the file and
     /// checks the handle refers to the file that was checked.
     fn open(path: &Path) -> Result<Self, FileVariantError> {
-        let abs = std::path::absolute(path).map_err(decode_err)?;
-        if abs.components().any(|c| c == Component::ParentDir) {
+        // Checked on the caller's path: on Windows `absolute` drops `..`.
+        if path.components().any(|c| c == Component::ParentDir) {
             return Err(untrusted(path, "contains a `..` component"));
         }
+        let abs = std::path::absolute(path).map_err(decode_err)?;
         let mut checked = None;
         for dir in abs.ancestors() {
             if dir.parent().is_none() {
