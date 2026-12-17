@@ -308,3 +308,69 @@ fn s05_hero_png_live_sync_reaches_dcc_and_game_preview() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Every path under `root` (sorted), to prove a refused attach wrote nothing.
+#[cfg(unix)]
+fn tree(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                stack.push(path.clone());
+            }
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(unix)]
+#[test]
+fn s05_symlinked_assets_and_cache_dirs_are_refused_without_writes() {
+    use desktop_studio::asset_live_sync::AUTO_ASSETS_DIR;
+    use std::os::unix::fs::symlink;
+
+    let base = temp_dir("symlink");
+    // The symlink target sits outside every watched folder and must stay untouched.
+    let outside = base.join("outside");
+    write_png(&outside.join("painted_albedo.png"), warm_gradient);
+    let untouched = tree(&outside);
+    let mut app = App::new();
+
+    // 1. Auto-detected `./.broadsword-assets` that is a symlink.
+    let cwd = base.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    symlink(&outside, cwd.join(AUTO_ASSETS_DIR)).unwrap();
+    let err = app.attach_assets_dir_in(None, &cwd).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+
+    // 2. Explicit `--assets` that is a symlink.
+    let explicit = base.join("explicit-link");
+    symlink(&outside, &explicit).unwrap();
+    let err = app.attach_assets_dir_in(Some(&explicit), &base).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+
+    // 3. A real assets folder whose existing `.cache` is a symlink.
+    let real = base.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    symlink(&outside, real.join(CACHE_DIR)).unwrap();
+    let err = app.attach_assets_dir_in(Some(&real), &base).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    let err = app
+        .enable_unified_asset_sync(&real, &real.join(CACHE_DIR))
+        .unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+
+    assert_eq!(tree(&outside), untouched, "a refused attach wrote through a symlink");
+    assert!(app.watched_png_status().is_none());
+    assert!(app.workspace.context.doc.db.get_by_uri(WATCHED).is_none());
+
+    // The same real folder attaches once its `.cache` is a real directory.
+    std::fs::remove_file(real.join(CACHE_DIR)).unwrap();
+    assert_eq!(app.attach_assets_dir_in(Some(&real), &base).unwrap(), Some(real.clone()));
+    assert!(std::fs::symlink_metadata(real.join(CACHE_DIR)).unwrap().is_dir());
+    let _ = std::fs::remove_dir_all(&base);
+}

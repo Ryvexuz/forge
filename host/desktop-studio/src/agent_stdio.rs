@@ -226,6 +226,27 @@ pub struct AgentStdioServer {
     session: AgentSession,
 }
 
+/// Skips input up to and including the next `\n` (or EOF) without buffering it: memory
+/// stays bounded by the reader's own buffer however long the line is.
+fn discard_line<R: BufRead>(input: &mut R) -> std::io::Result<()> {
+    loop {
+        let buf = match input.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(end) = buf.iter().position(|&b| b == b'\n') {
+            input.consume(end + 1);
+            return Ok(());
+        }
+        let len = buf.len();
+        input.consume(len);
+    }
+}
+
 impl AgentStdioServer {
     pub fn new(grant: AgentGrant, mcp: bool) -> Self {
         let session = AgentSession::new(grant.budget.clone());
@@ -259,8 +280,7 @@ impl AgentStdioServer {
             }
             let reply = if raw.len() > MAX_LINE_BYTES && !raw.ends_with(b"\n") {
                 // Discard the rest of the oversized line before answering.
-                let mut rest = Vec::new();
-                input.read_until(b'\n', &mut rest)?;
+                discard_line(&mut input)?;
                 Some(rpc_error(
                     JsonValue::Null,
                     INVALID_REQUEST,
@@ -517,7 +537,7 @@ impl AgentStdioServer {
                 let level =
                     brief::build_from_brief(brief_text, PermissionScope::SceneMutate, &budget)
                         .map_err(|e| {
-                            if e.contains("command budget") {
+                            if e.contains("command budget") || e.contains("entity budget") {
                                 Refusal::Rpc(BUDGET_EXCEEDED, e, "budget_exceeded")
                             } else if e.contains("denied by policy") {
                                 denied(e)
@@ -886,5 +906,67 @@ mod tests {
         }
         assert!(level_path(&out, "../escape").is_none());
         assert!(level_path(&out, "Upper").is_none());
+    }
+
+    /// Yields `len` bytes of `x` without allocating them, so the test line is far larger
+    /// than anything the server may buffer.
+    struct Filler {
+        left: u64,
+    }
+
+    impl std::io::Read for Filler {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
+            buf[..n].fill(b'x');
+            self.left -= n as u64;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn oversized_line_is_discarded_and_the_next_request_is_served() {
+        let tail = "\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n";
+        let huge = Filler {
+            left: 64 * MAX_LINE_BYTES as u64,
+        };
+        let input = std::io::BufReader::with_capacity(8192, huge.chain(tail.as_bytes()));
+        let mut out = Vec::new();
+        let mut s = AgentStdioServer::new(AgentGrant::default(), false);
+        s.serve(input, &mut out).unwrap();
+        let replies: Vec<JsonValue> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|l| parse_json(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert_eq!(error_code(&replies[0]), Some(INVALID_REQUEST));
+        assert_eq!(replies[1].get("id").and_then(JsonValue::as_i64), Some(7));
+        assert!(replies[1].get("result").is_some(), "{:?}", replies[1]);
+
+        // An over-limit line cut off by EOF is answered once and ends the session.
+        let mut out = Vec::new();
+        let cut = Filler {
+            left: MAX_LINE_BYTES as u64 + 10,
+        };
+        s.serve(std::io::BufReader::new(cut), &mut out).unwrap();
+        assert_eq!(std::str::from_utf8(&out).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn entity_budget_exhaustion_is_budget_exceeded_with_no_writes() {
+        let out = std::env::temp_dir().join(format!("bs-agent-entities-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let mut grant = AgentGrant {
+            out_dir: Some(out.clone()),
+            ..AgentGrant::default()
+        };
+        grant.scopes.insert(PermissionScope::SceneMutate);
+        grant.budget.max_entities = 1;
+        let mut s = AgentStdioServer::new(grant, false);
+        let build = r#"{"jsonrpc":"2.0","id":1,"method":"habit.build_level","params":{"name":"a","brief":"Create A\nStart at 0 10\nPlace crystal C at 0 4\nPlace crystal D at 0 -4\nPlace prop T at 4 4\nPlay forward for 200 ticks"}}"#;
+        let reply = line(&mut s, build);
+        assert_eq!(error_code(&reply), Some(BUDGET_EXCEEDED), "{reply:?}");
+        assert_eq!(s.commands_used(), 0);
+        assert!(!out.exists(), "a refused call created the output directory");
     }
 }

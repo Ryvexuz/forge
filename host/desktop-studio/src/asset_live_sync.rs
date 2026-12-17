@@ -102,13 +102,43 @@ pub fn is_hero_png(uri: &str) -> bool {
 }
 
 /// Resolves the folder to watch: an explicit `--assets` path, else `<cwd>/.broadsword-assets`
-/// when that directory exists. Returns `None` when neither applies.
+/// when that directory exists. Returns `None` when neither applies. A symlinked auto folder
+/// is still returned (not followed) so [`DesktopStudioApp::attach_assets_dir_in`] refuses it
+/// loudly instead of silently skipping it.
 pub fn resolve_assets_dir(explicit: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
     }
     let auto = cwd.join(AUTO_ASSETS_DIR);
-    auto.is_dir().then_some(auto)
+    std::fs::symlink_metadata(&auto)
+        .is_ok_and(|m| m.is_dir() || m.file_type().is_symlink())
+        .then_some(auto)
+}
+
+/// Refuses a watch or cache root that is, or holds, a symlink where Studio would write or
+/// walk. Matches `AssetWatcher`'s no-symlink walk: nothing outside the real folder is read
+/// or written. Paths that do not exist yet are allowed (they are created as real folders).
+pub fn reject_symlinked_roots(watch_root: &Path, cache_root: &Path) -> Result<(), String> {
+    let paths = [
+        watch_root.to_path_buf(),
+        cache_root.to_path_buf(),
+        cache_root.join("asset_db"),
+        cache_root.join("derived_cache"),
+    ];
+    for path in &paths {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("refusing symlinked asset folder {}", path.display()));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!("{} is not a directory", path.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(())
 }
 
 /// Box-filters (in linear light, via [`ImageDocument`]) an RGBA8 image to the 64×64 hero canvas.
@@ -133,6 +163,7 @@ impl DesktopStudioApp {
         watch_root: &Path,
         cache_root: &Path,
     ) -> Result<usize, String> {
+        reject_symlinked_roots(watch_root, cache_root)?;
         let mut sync = StudioAssetSync::open(watch_root, cache_root)?;
         sync.unified = true;
         self.asset_sync = Some(sync);
@@ -145,10 +176,25 @@ impl DesktopStudioApp {
         explicit: Option<&Path>,
     ) -> Result<Option<PathBuf>, String> {
         let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let Some(dir) = resolve_assets_dir(explicit, &cwd) else {
+        self.attach_assets_dir_in(explicit, &cwd)
+    }
+
+    /// [`Self::attach_assets_dir`] with an explicit working directory. A symlinked assets
+    /// folder (explicit or auto) or `.cache` is refused before anything is created or written.
+    pub fn attach_assets_dir_in(
+        &mut self,
+        explicit: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(dir) = resolve_assets_dir(explicit, cwd) else {
             return Ok(None);
         };
-        if !dir.is_dir() {
+        let meta = std::fs::symlink_metadata(&dir)
+            .map_err(|e| format!("--assets {}: {e}", dir.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("--assets {} is a symlink; refusing to follow it", dir.display()));
+        }
+        if !meta.is_dir() {
             return Err(format!("--assets {} is not a directory", dir.display()));
         }
         let applied = self.enable_unified_asset_sync(&dir, &dir.join(CACHE_DIR))?;
@@ -296,6 +342,20 @@ mod tests {
             resolve_assets_dir(Some(&explicit), &base),
             Some(explicit.clone())
         );
+        #[cfg(unix)]
+        {
+            let linked = base.join("linked");
+            std::fs::create_dir_all(linked.join("target")).unwrap();
+            std::os::unix::fs::symlink(linked.join("target"), linked.join(AUTO_ASSETS_DIR))
+                .unwrap();
+            // Returned unfollowed so the caller can refuse it.
+            assert_eq!(
+                resolve_assets_dir(None, &linked),
+                Some(linked.join(AUTO_ASSETS_DIR))
+            );
+            let err = reject_symlinked_roots(&linked.join(AUTO_ASSETS_DIR), &base).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }
