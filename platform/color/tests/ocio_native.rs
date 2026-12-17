@@ -252,14 +252,8 @@ fn parse_ctf_matrices(ctf_xml: &str) -> Vec<[[f64; 3]; 3]> {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn linux_maps_the_selected_ocio_runtime_and_bridge() {
-    use std::collections::BTreeSet;
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    let lib_dir = color::ocio_native::loaded_bin_dir().unwrap();
-    let bridge_dir = std::env::var("FORGE_OCIO_BRIDGE_DIR")
+fn expected_linux_bridge(lib_dir: &Path) -> PathBuf {
+    std::env::var("FORGE_OCIO_BRIDGE_DIR")
         .ok()
         .filter(|dir| !dir.is_empty())
         .map(|dir| {
@@ -269,13 +263,24 @@ fn linux_maps_the_selected_ocio_runtime_and_bridge() {
             foundation::native::resolve_under_root(locator.root(), "FORGE_OCIO_BRIDGE_DIR", &dir)
                 .unwrap()
         })
-        .unwrap_or_else(|| lib_dir.to_owned());
+        .unwrap_or_else(|| lib_dir.ancestors().nth(2).unwrap().join("bridges/opencolorio"))
+        .join("libocio_c_bridge.so")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_maps_the_selected_ocio_runtime_and_bridge() {
+    use std::collections::BTreeSet;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let lib_dir = color::ocio_native::loaded_bin_dir().unwrap();
     let runtime = lib_dir
         .join("libOpenColorIO.so.2.6")
         .canonicalize()
         .or_else(|_| lib_dir.join("libOpenColorIO.so").canonicalize())
         .unwrap();
-    let bridge = bridge_dir.join("libocio_c_bridge.so").canonicalize().unwrap();
+    let bridge = expected_linux_bridge(lib_dir).canonicalize().unwrap();
     let maps = fs::read("/proc/self/maps").unwrap();
     // Each library has several mapped segments. Keep full paths, including spaces.
     let paths: BTreeSet<_> = maps
@@ -286,6 +291,8 @@ fn linux_maps_the_selected_ocio_runtime_and_bridge() {
         })
         .collect();
     assert!(paths.contains(bridge.as_path()), "missing mapping for {}", bridge.display());
+    // The relocation test requires this pass signal because --exact can succeed with zero tests.
+    println!("Mapped {}", bridge.display());
     let runtimes: Vec<_> = paths
         .into_iter()
         .filter(|path| {
@@ -293,6 +300,46 @@ fn linux_maps_the_selected_ocio_runtime_and_bridge() {
         })
         .collect();
     assert_eq!(runtimes, [runtime.as_path()], "expected only the selected OCIO runtime");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_default_bridge_follows_relocated_native_root() {
+    let tmp = TempTestDir::new("relocated");
+    let native = tmp.path.join("shared/native");
+    let sdk = native.join("opencolorio-2.6.0/lib");
+    let bridges = native.join("bridges/opencolorio");
+    fs::create_dir_all(&sdk).unwrap();
+    fs::create_dir_all(&bridges).unwrap();
+    let source = resolve_ocio_bin_dir().unwrap();
+    let soname = "libOpenColorIO.so.2.6";
+    let runtime = source.join(soname);
+    let runtime = if runtime.is_file() {
+        runtime
+    } else {
+        source.join("libOpenColorIO.so")
+    };
+    fs::copy(runtime, sdk.join(soname)).unwrap();
+    fs::copy(expected_linux_bridge(&source), bridges.join("libocio_c_bridge.so")).unwrap();
+
+    // Each process gets a fresh loader cache and an independent environment.
+    for root in [&native, &tmp.path] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "linux_maps_the_selected_ocio_runtime_and_bridge", "--nocapture"])
+            .env_remove("FORGE_OCIO_DIR")
+            .env_remove("BROADSWORD_OCIO_DIR")
+            .env_remove("FORGE_OCIO_BRIDGE_DIR")
+            .env("FORGE_NATIVE_ROOT", root)
+            .output()
+            .unwrap();
+        let expected = bridges.join("libocio_c_bridge.so").canonicalize().unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(&format!("Mapped {}", expected.display())),
+            "failed to load OCIO under {}: {output:?}",
+            root.display()
+        );
+    }
 }
 
 #[test]

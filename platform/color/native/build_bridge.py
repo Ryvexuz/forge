@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reproducible builder for Broadsword's OpenColorIO C-ABI bridge (`ocio_c_bridge.dll` / `.so`).
 
-Linux uses forge.toml and Foundation's OCIO directory precedence. Set FORGE_OCIO_BRIDGE_DIR
-to a Forge-relative output directory to build separately from a read-only SDK.
+Linux uses Foundation's OCIO directory precedence and builds in bridges/opencolorio
+beside the SDK. FORGE_OCIO_BRIDGE_DIR overrides that with a Forge-relative path.
 Other platforms use broadsword.toml and the Windows build uses the MSYS2 clang64 ABI.
 """
 
@@ -164,11 +164,18 @@ def build_unix(ocio_dir: Path, src_cpp: Path, check_only: bool, output_dir: Path
 
     include_dir = ocio_dir / "include"
     lib_dir = ocio_dir / "lib"
+    if sys.platform == "linux":
+        if output_dir is None:
+            output_dir = resolve_under_root(ocio_dir.parent, "bridge output", "bridges/opencolorio")
+        if output_dir.resolve().is_relative_to(ocio_dir.resolve()):
+            raise RuntimeError(f"bridge output must be outside the OCIO SDK: {output_dir}")
     ext = ".dylib" if sys.platform == "darwin" else ".so"
     out_lib = (output_dir or lib_dir) / f"libocio_c_bridge{ext}"
     rpath_flag = "-Wl,-rpath,@loader_path" if sys.platform == "darwin" else "-Wl,-rpath,$ORIGIN"
     link_flags = [f"-L{lib_dir}", "-lOpenColorIO"]
     if sys.platform == "linux":
+        if out_lib.is_symlink() or (out_lib.exists() and out_lib.stat().st_nlink > 1):
+            raise RuntimeError(f"refusing to overwrite linked bridge: {out_lib}")
         runtime = lib_dir / "libOpenColorIO.so.2.6"
         if not os.path.lexists(runtime):
             runtime = lib_dir / "libOpenColorIO.so"
@@ -214,7 +221,7 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="Print resolved paths and command without compiling.")
     if sys.platform == "linux":
         parser.add_argument("--output-dir", default=os.environ.get("FORGE_OCIO_BRIDGE_DIR"),
-                            help="Forge-relative bridge directory (defaults to FORGE_OCIO_BRIDGE_DIR or SDK lib/).")
+                            help="Forge-relative output (default: FORGE_OCIO_BRIDGE_DIR or bridges/opencolorio beside the SDK).")
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
