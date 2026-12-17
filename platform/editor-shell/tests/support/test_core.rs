@@ -1,7 +1,9 @@
 //! Counting test implementation of [`CoreAccess`] for integration tests (`d15`, `d23`, `d25`).
 
 use editor_shell::protocol::{CoreEdit, CoreValue};
-use editor_shell::services::{CoreAccess, CoreEditError, PropertyDescriptor, PropertyType, WireframeEdge};
+use editor_shell::services::{
+    CoreAccess, CoreEditError, PropertyDescriptor, PropertyType, WireframeEdge,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,7 +38,11 @@ impl TestCore {
                 for p in 0..200 {
                     let key = format!("prop_{p}");
                     let val = match p % 4 {
-                        0 => (PropertyType::Float, CoreValue::Float((p as f64) * 0.5), true),
+                        0 => (
+                            PropertyType::Float,
+                            CoreValue::Float((p as f64) * 0.5),
+                            true,
+                        ),
                         1 => (PropertyType::Int, CoreValue::Int(p as i64), true),
                         2 => (PropertyType::Bool, CoreValue::Bool(p % 2 == 0), true),
                         _ => (
@@ -112,16 +118,21 @@ impl TestCore {
                 key,
                 value,
             } => {
-                let obj = self.objects.get(object_id).ok_or(CoreEditError::UnknownObject {
-                    index,
-                    id: *object_id,
-                })?;
-                let (expected_ty, _, editable) =
-                    obj.props.get(key).ok_or_else(|| CoreEditError::UnknownProperty {
+                let obj = self
+                    .objects
+                    .get(object_id)
+                    .ok_or(CoreEditError::UnknownObject {
                         index,
                         id: *object_id,
-                        key: key.clone(),
                     })?;
+                let (expected_ty, _, editable) =
+                    obj.props
+                        .get(key)
+                        .ok_or_else(|| CoreEditError::UnknownProperty {
+                            index,
+                            id: *object_id,
+                            key: key.clone(),
+                        })?;
                 if !*editable {
                     return Err(CoreEditError::ReadOnly {
                         index,
@@ -275,9 +286,10 @@ impl CoreAccess for TestCore {
                     value,
                 } => {
                     if let Some(obj) = self.objects.get_mut(object_id)
-                        && let Some((_, slot_val, _)) = obj.props.get_mut(key) {
-                            *slot_val = value.clone();
-                        }
+                        && let Some((_, slot_val, _)) = obj.props.get_mut(key)
+                    {
+                        *slot_val = value.clone();
+                    }
                 }
             }
         }
@@ -287,9 +299,10 @@ impl CoreAccess for TestCore {
 
     fn validate(&self) -> Result<(), String> {
         if let Some(sel) = self.selected
-            && !self.objects.contains_key(&sel) {
-                return Err(format!("dangling selected id {sel}"));
-            }
+            && !self.objects.contains_key(&sel)
+        {
+            return Err(format!("dangling selected id {sel}"));
+        }
         if self.revision == 0 {
             return Err("revision must be >= 1".to_string());
         }

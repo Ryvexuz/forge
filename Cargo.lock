@@ -525,6 +525,7 @@ dependencies = [
  "adaptive-geom",
  "agent-api",
  "asset-db",
+ "audio-device",
  "audio-dsp",
  "block-sim",
  "brep-kernel",

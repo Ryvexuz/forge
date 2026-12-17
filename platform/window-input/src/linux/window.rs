@@ -7,19 +7,19 @@ use super::sdl3::{
     SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_PEN_AXIS,
     SDL_EVENT_PEN_DOWN, SDL_EVENT_PEN_MOTION, SDL_EVENT_PEN_PROXIMITY_IN,
     SDL_EVENT_PEN_PROXIMITY_OUT, SDL_EVENT_PEN_UP, SDL_EVENT_QUIT, SDL_EVENT_TEXT_INPUT,
-    SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_FOCUS_LOST, SDL_KMOD_ALT, SDL_KMOD_CTRL,
-    SDL_KMOD_SHIFT, SDL_MOUSEWHEEL_FLIPPED, SDL_PEN_AXIS_PRESSURE, SDL_PEN_AXIS_XTILT,
-    SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN, SDL_PEN_MOUSEID, SDL_PIXELFORMAT_ABGR8888,
-    SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA8888, SDL_PIXELFORMAT_BGRX32,
-    SDL_PIXELFORMAT_BGRX8888, SDL_PIXELFORMAT_RGBA8888, SDL_PIXELFORMAT_RGBX8888,
-    SDL_PIXELFORMAT_UNKNOWN, SDL_PIXELFORMAT_XBGR8888, SDL_PIXELFORMAT_XRGB8888,
-    SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER,
-    SDL_PROP_WINDOW_X11_DISPLAY_POINTER, SDL_PROP_WINDOW_X11_SCREEN_NUMBER,
-    SDL_PROP_WINDOW_X11_WINDOW_NUMBER, SDL_SURFACE_LOCK_NEEDED, SDL_WINDOW_HIDDEN,
-    SDL_WINDOW_MINIMIZED, Sdl3Api, SdlEvent, SdlKeyboardEvent, SdlMouseButtonEvent,
-    SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent, SdlPenMotionEvent,
-    SdlPenProximityEvent, SdlPenTouchEvent, SdlSurface, SdlVideoRuntime, SdlWindow,
-    acquire_video_runtime,
+    SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_FOCUS_GAINED, SDL_EVENT_WINDOW_FOCUS_LOST,
+    SDL_KMOD_ALT, SDL_KMOD_CTRL, SDL_KMOD_SHIFT, SDL_MOUSEWHEEL_FLIPPED, SDL_PEN_AXIS_PRESSURE,
+    SDL_PEN_AXIS_XTILT, SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN, SDL_PEN_MOUSEID,
+    SDL_PIXELFORMAT_ABGR8888, SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA8888,
+    SDL_PIXELFORMAT_BGRX32, SDL_PIXELFORMAT_BGRX8888, SDL_PIXELFORMAT_RGBA8888,
+    SDL_PIXELFORMAT_RGBX8888, SDL_PIXELFORMAT_UNKNOWN, SDL_PIXELFORMAT_XBGR8888,
+    SDL_PIXELFORMAT_XRGB8888, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
+    SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, SDL_PROP_WINDOW_X11_DISPLAY_POINTER,
+    SDL_PROP_WINDOW_X11_SCREEN_NUMBER, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, SDL_SURFACE_LOCK_NEEDED,
+    SDL_WINDOW_HIDDEN, SDL_WINDOW_INPUT_FOCUS, SDL_WINDOW_MINIMIZED, Sdl3Api, SdlEvent,
+    SdlKeyboardEvent, SdlMouseButtonEvent, SdlMouseMotionEvent, SdlMouseWheelEvent,
+    SdlPenAxisEvent, SdlPenMotionEvent, SdlPenProximityEvent, SdlPenTouchEvent, SdlSurface,
+    SdlVideoRuntime, SdlWindow, acquire_video_runtime,
 };
 use crate::desktop::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
 use crate::events::MouseButton;
@@ -59,6 +59,7 @@ thread_local! {
 
 enum PendingEvent {
     Close,
+    FocusGained,
     KillFocus,
     Key(SdlKeyboardEvent),
     Char(char),
@@ -88,6 +89,7 @@ fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) 
                     continue;
                 }
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED => (ev.window.window_id, Close),
+                SDL_EVENT_WINDOW_FOCUS_GAINED => (ev.window.window_id, FocusGained),
                 SDL_EVENT_WINDOW_FOCUS_LOST => (ev.window.window_id, KillFocus),
                 SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => (ev.key.window_id, Key(ev.key)),
                 SDL_EVENT_TEXT_INPUT => {
@@ -135,6 +137,7 @@ pub struct LinuxDesktopWindow {
     clock: QpcClock,
     sdl_origin_ns: u64,
     close_requested: bool,
+    focused: bool,
     direct_pen: Cell<bool>,
     text_input_active: Cell<bool>,
     gpu_surface_created: Cell<bool>,
@@ -234,6 +237,10 @@ impl LinuxDesktopWindow {
         // SAFETY: `SDL_GetTicksNS` has no pointer preconditions.
         let sdl_origin_ns = unsafe { (api.get_ticks_ns)() };
 
+        // SAFETY: `window` is a valid live SDL_Window owned by this thread.
+        let focused =
+            (unsafe { (api.get_window_flags)(window.as_ptr()) } & SDL_WINDOW_INPUT_FOCUS) != 0;
+
         QUEUES.with_borrow_mut(|queues| queues.insert(window_id, Vec::new()));
         Ok(Self {
             api,
@@ -244,6 +251,7 @@ impl LinuxDesktopWindow {
             clock,
             sdl_origin_ns,
             close_requested: false,
+            focused,
             direct_pen: Cell::new(false),
             text_input_active: Cell::new(false),
             gpu_surface_created: Cell::new(false),
@@ -388,6 +396,15 @@ impl LinuxDesktopWindow {
         self.close_requested = false;
     }
 
+    /// True while this window currently holds desktop input focus.
+    pub fn has_focus(&self) -> bool {
+        // SAFETY: `self.window` is a valid live SDL_Window owned by this thread.
+        let sdl_focused = (unsafe { (self.api.get_window_flags)(self.window.as_ptr()) }
+            & SDL_WINDOW_INPUT_FOCUS)
+            != 0;
+        self.focused && sdl_focused
+    }
+
     /// True while this window has keyboard focus and the specified Win32 VK is held down.
     pub fn is_foreground_key_down(&self, vk: i32) -> bool {
         let api = self.api;
@@ -474,7 +491,11 @@ impl LinuxDesktopWindow {
                 self.close_requested = true;
                 out.push(DesktopEvent::Close);
             }
-            KillFocus => out.push(DesktopEvent::KillFocus),
+            FocusGained => self.focused = true,
+            KillFocus => {
+                self.focused = false;
+                out.push(DesktopEvent::KillFocus);
+            }
             Char(ch) => out.push(DesktopEvent::Char(ch)),
             Key(k) => {
                 let Some(vk) = sdl_key_to_vk(k.scancode, k.key) else {
@@ -1476,6 +1497,126 @@ mod tests {
             assert!(sdl_active());
             assert!(win.text_input_active.get());
             drop(win);
+        });
+    }
+
+    #[test]
+    fn focus_tracks_sdl_flags_and_focus_events_consistently_with_kill_focus() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+
+            // 1. Public DesktopWindow API: Normal dummy window gains input focus on open/show.
+            let mut win1 = crate::desktop::DesktopWindow::open(
+                "FocusPrimary",
+                64,
+                48,
+                DesktopPlacement::Normal,
+                DesktopWindowOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(win1.backend_name(), "dummy");
+            assert!(
+                win1.has_focus(),
+                "Normal dummy window should have SDL_WINDOW_INPUT_FOCUS after show"
+            );
+            assert!(
+                win1.pump_events().is_empty(),
+                "initial SDL_EVENT_WINDOW_FOCUS_GAINED should not emit a spurious DesktopEvent"
+            );
+            assert!(win1.has_focus());
+
+            // 2. Minimised (SDL_WINDOW_HIDDEN) window does not have focus.
+            let mut hidden = crate::desktop::DesktopWindow::open(
+                "FocusHidden",
+                64,
+                48,
+                DesktopPlacement::Minimised,
+                DesktopWindowOptions::default(),
+            )
+            .unwrap();
+            assert!(!hidden.has_focus());
+            assert!(hidden.pump_events().is_empty());
+            assert!(!hidden.has_focus());
+            // Opening a hidden sibling must not steal focus from the visible window.
+            assert!(win1.has_focus());
+            drop(hidden);
+
+            // 3. Synthetic FOCUS_LOST emits DesktopEvent::KillFocus and clears has_focus(),
+            //    even when SDL_PushEvent does not mutate SDL's internal window flags.
+            let wid1 = win1.window_id();
+            // SAFETY: `SDL_GetTicksNS` has no pointer preconditions.
+            let ts = unsafe { (api.get_ticks_ns)() };
+            let mut ev = SdlEvent::zeroed();
+            ev.window = SdlWindowEvent {
+                r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
+                reserved: 0,
+                timestamp: ts,
+                window_id: wid1,
+                data1: 0,
+                data2: 0,
+            };
+            push_event(api, ev);
+            assert_eq!(win1.pump_events(), [DesktopEvent::KillFocus]);
+            assert!(
+                !win1.has_focus(),
+                "has_focus() must be false after DesktopEvent::KillFocus"
+            );
+
+            // 4. Subsequent FOCUS_GAINED restores has_focus() without emitting an event.
+            let mut ev = SdlEvent::zeroed();
+            ev.window = SdlWindowEvent {
+                r#type: SDL_EVENT_WINDOW_FOCUS_GAINED,
+                reserved: 0,
+                timestamp: ts,
+                window_id: wid1,
+                data1: 0,
+                data2: 0,
+            };
+            push_event(api, ev);
+            assert!(win1.pump_events().is_empty());
+            assert!(
+                win1.has_focus(),
+                "has_focus() must return true after SDL_EVENT_WINDOW_FOCUS_GAINED"
+            );
+
+            // 5. Real SDL focus transfer: opening a second Normal window moves SDL_WINDOW_INPUT_FOCUS
+            //    from win1 to win2 and queues KillFocus for win1.
+            let mut win2 = crate::desktop::DesktopWindow::open(
+                "FocusSecondary",
+                64,
+                48,
+                DesktopPlacement::Normal,
+                DesktopWindowOptions::default(),
+            )
+            .unwrap();
+            assert!(
+                !win1.has_focus(),
+                "win1 must report unfocused immediately once SDL transfers SDL_WINDOW_INPUT_FOCUS"
+            );
+            assert!(win2.has_focus());
+            assert_eq!(win1.pump_events(), [DesktopEvent::KillFocus]);
+            assert!(!win1.has_focus());
+            assert!(win2.pump_events().is_empty());
+            assert!(win2.has_focus());
+
+            // Event for another window must not alter win2's focus.
+            let mut ev = SdlEvent::zeroed();
+            ev.window = SdlWindowEvent {
+                r#type: SDL_EVENT_WINDOW_FOCUS_LOST,
+                reserved: 0,
+                timestamp: ts,
+                window_id: wid1,
+                data1: 0,
+                data2: 0,
+            };
+            push_event(api, ev);
+            assert!(win2.pump_events().is_empty());
+            assert!(win2.has_focus());
+            assert_eq!(win1.pump_events(), [DesktopEvent::KillFocus]);
+            assert!(!win1.has_focus());
+
+            drop(win2);
+            drop(win1);
         });
     }
 }
