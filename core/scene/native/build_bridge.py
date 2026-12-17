@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-Opt-in builder for Broadsword's Pixar OpenUSD C++ C-ABI bridge (`bsw_usd_bridge.dll`).
+Opt-in builder for Broadsword's Pixar OpenUSD C++ C-ABI bridge (`bsw_usd_bridge.dll` / `libpxr_usd_c_bridge.so`).
 
-Fetches the pinned, SHA256-verified, zero-GPL headless C++ OpenUSD 26.08 SDK subset
+Linux uses Foundation's OpenUSD directory precedence (`FORGE_OPENUSD_DIR`, `FORGE_NATIVE_ROOT`,
+`forge.toml`, or read-only `BROADSWORD_SDK_PREFIX` fallback) and builds `libpxr_usd_c_bridge.so`
+in `bridges/openusd-native` outside the SDK so hardlinked SDKs are never mutated.
+`FORGE_OPENUSD_BRIDGE_DIR` or `--output-dir` overrides that with a Forge-relative path.
+
+Windows fetches the pinned, SHA256-verified, zero-GPL headless C++ OpenUSD 26.08 SDK subset
 from conda-forge/win-64 (`openusd`, `tbb`, `tbb-devel`, `libmaterialx`, `libopensubdiv`),
 bundles the local Python 3.13 runtime (`python313.dll`, headers, import lib), and compiles
 `pxr_usd_c_bridge.cpp` with MSVC (`cl.exe`) against `bsw_usd_c_abi.h`.
@@ -74,6 +79,24 @@ LINK_LIBS = [
     "python313.lib",
 ]
 
+LINUX_LINK_LIBS = (
+    "libusd_usd.so",
+    "libusd_usdGeom.so",
+    "libusd_usdLux.so",
+    "libusd_usdShade.so",
+    "libusd_usdSkel.so",
+    "libusd_sdf.so",
+    "libusd_tf.so",
+    "libusd_vt.so",
+    "libusd_gf.so",
+    "libusd_plug.so",
+    "libusd_ar.so",
+)
+
+LINUX_BRIDGE_SUBDIR = "bridges/openusd-native"
+LINUX_SDK_PACKAGE_DIR = "openusd-26.08"
+LINUX_SDK_PREFIX_DIR = "openusd-native-26.08-linux-x86_64"
+
 
 def _strip_comment(line: str) -> str:
     in_quote = False
@@ -110,6 +133,220 @@ def _validate_relative(raw: str, source: str) -> pathlib.Path:
     if ".." in parts or not parts:
         raise RuntimeError(f"traversal forbidden in {raw!r} from {source}")
     return pathlib.Path(*parts)
+
+
+def _validate_absolute_prefix(source: str, raw: str) -> pathlib.Path:
+    trimmed = raw.strip()
+    if not trimmed:
+        raise RuntimeError(f"empty absolute prefix from {source}")
+    if "\0" in trimmed:
+        raise RuntimeError(f"NUL byte forbidden in {raw!r} from {source}")
+    path = pathlib.Path(trimmed)
+    if not path.is_absolute():
+        raise RuntimeError(f"{source} must be an absolute directory path: {raw!r}")
+    if ".." in path.parts or ".." in trimmed.replace("\\", "/").split("/"):
+        raise RuntimeError(f"traversal forbidden in {raw!r} from {source}")
+    return path
+
+
+def find_config(start: pathlib.Path, name: str) -> pathlib.Path:
+    for ancestor in (start, *start.parents):
+        cand = ancestor / name
+        if not cand.is_file():
+            continue
+        if any(
+            _strip_comment(line).strip() == "[crate]"
+            for line in cand.read_text(encoding="utf-8").splitlines()
+        ):
+            continue
+        return cand
+    raise RuntimeError(f"could not locate {name} walking up from {start}")
+
+
+def resolve_under_root(root: pathlib.Path, source: str, raw: str) -> pathlib.Path:
+    rel = _validate_relative(raw, source)
+    resolved = (root / rel).resolve()
+    root_resolved = root.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise RuntimeError(f"resolved path {resolved} escapes root {root_resolved}")
+    return resolved
+
+
+def linux_openusd_dir(config: pathlib.Path) -> tuple[pathlib.Path, bool]:
+    """Resolve the Linux OpenUSD SDK root and whether default output sits beside it."""
+    for name in ("FORGE_OPENUSD_DIR", "BROADSWORD_OPENUSD_DIR"):
+        if override := os.environ.get(name):
+            return resolve_under_root(config.parent, name, override), True
+
+    if native_root := os.environ.get("FORGE_NATIVE_ROOT"):
+        if not native_root.strip():
+            raise RuntimeError("empty FORGE_NATIVE_ROOT")
+        root = pathlib.Path(native_root.strip()).absolute()
+        for candidate in (
+            LINUX_SDK_PACKAGE_DIR,
+            f"shared/native/{LINUX_SDK_PACKAGE_DIR}",
+            LINUX_SDK_PREFIX_DIR,
+        ):
+            if (root / candidate).is_dir():
+                return resolve_under_root(root, "FORGE_NATIVE_ROOT", candidate), True
+        package = (
+            f"shared/native/{LINUX_SDK_PACKAGE_DIR}"
+            if (root / "shared/native").is_dir()
+            else LINUX_SDK_PACKAGE_DIR
+        )
+        return resolve_under_root(root, "FORGE_NATIVE_ROOT", package), True
+
+    entries = _parse_flat_toml(config)
+    raw = entries.get("native_openusd_dir")
+    if not raw:
+        raise RuntimeError(f"missing `native_openusd_dir` in {config}")
+    configured = resolve_under_root(config.parent, "native_openusd_dir", raw)
+    if configured.is_dir():
+        return configured, True
+
+    sdk_prefix_env = os.environ.get("BROADSWORD_SDK_PREFIX", "").strip()
+    sdk_prefix_root = (
+        _validate_absolute_prefix("BROADSWORD_SDK_PREFIX", sdk_prefix_env)
+        if sdk_prefix_env
+        else (pathlib.Path.home() / ".local" / "share" / "broadsword-sdk").absolute()
+    )
+    if (sdk_prefix_root / LINUX_SDK_PREFIX_DIR).is_dir():
+        return (
+            resolve_under_root(sdk_prefix_root, "BROADSWORD_SDK_PREFIX", LINUX_SDK_PREFIX_DIR),
+            False,
+        )
+
+    return configured, True
+
+
+def find_tbb_include_dir(openusd_dir: pathlib.Path) -> pathlib.Path:
+    """Locate bundled oneTBB headers needed by OpenUSD public headers (`tf/diagnosticMgr.h`).
+
+    Always returns the resolved directory containing `tbb/enumerable_thread_specific.h`
+    or raises `RuntimeError` so compilation never silently falls back to `/usr/include/tbb`.
+    """
+    marker = pathlib.Path("tbb/enumerable_thread_specific.h")
+    sdk_include = openusd_dir / "include"
+    if (sdk_include / marker).is_file():
+        return sdk_include.resolve()
+
+    candidates = [openusd_dir.parent / "tools" / "include"]
+    sdk_prefix_env = os.environ.get("BROADSWORD_SDK_PREFIX", "").strip()
+    if sdk_prefix_env:
+        prefix = _validate_absolute_prefix("BROADSWORD_SDK_PREFIX", sdk_prefix_env)
+        candidates.append(prefix / "tools" / "include")
+    else:
+        candidates.append(
+            (pathlib.Path.home() / ".local" / "share" / "broadsword-sdk" / "tools" / "include").absolute()
+        )
+    for cand in candidates:
+        if (cand / marker).is_file():
+            return cand.resolve()
+    searched = ", ".join(str(c) for c in (sdk_include, *candidates))
+    raise RuntimeError(
+        f"bundled oneTBB headers ({marker}) not found (searched: {searched}); "
+        "refusing to fall back to system /usr/include/tbb"
+    )
+
+
+def build_unix(
+    openusd_dir: pathlib.Path,
+    src_cpp: pathlib.Path,
+    check_only: bool,
+    output_dir: pathlib.Path | None = None,
+    *,
+    default_output_root: pathlib.Path | None = None,
+) -> pathlib.Path:
+    cxx = os.environ.get("CXX") or shutil.which("c++")
+    if not cxx:
+        raise RuntimeError("C++ compiler (`c++`) not found on PATH")
+
+    include_dir = openusd_dir / "include"
+    lib_dir = openusd_dir / "lib"
+    native_dir = src_cpp.parent
+    header = native_dir / "bsw_usd_c_abi.h"
+    if not header.is_file():
+        raise RuntimeError(f"missing bridge header {header}")
+
+    if sys.platform == "linux":
+        if output_dir is None:
+            base = default_output_root if default_output_root is not None else openusd_dir.parent
+            output_dir = resolve_under_root(base, "bridge output", LINUX_BRIDGE_SUBDIR)
+        if output_dir.resolve().is_relative_to(openusd_dir.resolve()):
+            raise RuntimeError(f"bridge output must be outside the OpenUSD SDK: {output_dir}")
+        out_lib = output_dir / "libpxr_usd_c_bridge.so"
+        if out_lib.is_symlink() or (out_lib.exists() and out_lib.stat().st_nlink > 1):
+            raise RuntimeError(f"refusing to overwrite linked bridge: {out_lib}")
+        required_artifacts = [
+            include_dir / "pxr/usd/usd/stage.h",
+            lib_dir / "usd/plugInfo.json",
+            *(lib_dir / lib for lib in LINUX_LINK_LIBS),
+        ]
+        for artifact in required_artifacts:
+            if not artifact.is_file():
+                raise RuntimeError(f"required OpenUSD artifact missing: {artifact}")
+        link_flags = [*(str(lib_dir / lib) for lib in LINUX_LINK_LIBS)]
+        tbb_lib = next(
+            (lib_dir / name for name in ("libtbb.so.12", "libtbb.so") if (lib_dir / name).is_file()),
+            None,
+        )
+        if tbb_lib is None:
+            raise RuntimeError(f"required bundled TBB shared library missing under {lib_dir}")
+        link_flags.append(str(tbb_lib))
+        link_flags.extend(
+            [
+                "-ldl",
+                f"-Wl,-rpath-link,{lib_dir}",
+                "-Wl,-z,defs",
+            ]
+        )
+        rpath_flag = "-Wl,-rpath,$ORIGIN"
+    else:
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        out_lib = (output_dir or lib_dir) / f"libbsw_usd_bridge{ext}"
+        rpath_flag = "-Wl,-rpath,@loader_path" if sys.platform == "darwin" else "-Wl,-rpath,$ORIGIN"
+        link_flags = [f"-L{lib_dir}", *(f"-l{lib[3:-3]}" for lib in LINUX_LINK_LIBS)]
+
+    extra_includes: list[str] = []
+    if sys.platform == "linux":
+        tbb_include = find_tbb_include_dir(openusd_dir)
+        if tbb_include != include_dir.resolve():
+            extra_includes.extend(["-isystem", str(tbb_include)])
+
+    cmd = [
+        cxx,
+        "-std=c++17",
+        "-O2",
+        "-shared",
+        "-fPIC",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-deprecated",
+        "-fvisibility=hidden",
+        "-isystem",
+        str(include_dir),
+        *extra_includes,
+        f"-I{native_dir}",
+        str(src_cpp),
+        *link_flags,
+        rpath_flag,
+        "-o",
+        str(out_lib),
+    ]
+    print("build_bridge:", " ".join(cmd))
+    if check_only:
+        return out_lib
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"c++ failed with exit code {proc.returncode}")
+    if not out_lib.is_file() or out_lib.stat().st_size == 0:
+        raise RuntimeError(f"bridge shared library was not produced at {out_lib}")
+    print(f"built {out_lib} ({out_lib.stat().st_size} bytes)")
+    return out_lib
 
 
 def discover_openusd_root(start_dir: pathlib.Path) -> pathlib.Path:
@@ -274,6 +511,51 @@ def build_bridge(sdk_dir: pathlib.Path, out_dir: pathlib.Path) -> pathlib.Path:
 
 
 def main() -> int:
+    script_dir = pathlib.Path(__file__).resolve().parent
+    src_cpp = script_dir / "pxr_usd_c_bridge.cpp"
+    if not src_cpp.is_file():
+        raise RuntimeError(f"missing bridge source {src_cpp}")
+
+    if sys.platform == "linux":
+        parser = argparse.ArgumentParser(
+            description="Build Broadsword OpenUSD C-ABI bridge shared library."
+        )
+        parser.add_argument(
+            "--check",
+            action="store_true",
+            help="Print resolved paths and command without compiling.",
+        )
+        parser.add_argument(
+            "--output-dir",
+            default=os.environ.get("FORGE_OPENUSD_BRIDGE_DIR"),
+            help=(
+                "Forge-relative output directory (default: FORGE_OPENUSD_BRIDGE_DIR or "
+                f"{LINUX_BRIDGE_SUBDIR} beside the SDK)."
+            ),
+        )
+        args = parser.parse_args()
+
+        config = find_config(script_dir, "forge.toml")
+        output_dir = (
+            resolve_under_root(config.parent, "bridge output", args.output_dir)
+            if args.output_dir
+            else None
+        )
+        openusd_dir, beside_sdk = linux_openusd_dir(config)
+        default_output_root = None
+        if not beside_sdk and output_dir is None:
+            entries = _parse_flat_toml(config)
+            native_dir = entries.get("native_dir", "shared/native")
+            default_output_root = resolve_under_root(config.parent, "native_dir", native_dir)
+        build_unix(
+            openusd_dir,
+            src_cpp,
+            args.check,
+            output_dir,
+            default_output_root=default_output_root,
+        )
+        return 0
+
     parser = argparse.ArgumentParser(description="Build Broadsword OpenUSD C-ABI bridge DLL")
     parser.add_argument(
         "--sdk-dir",
@@ -292,7 +574,7 @@ def main() -> int:
         sdk_dir = args.sdk_dir.resolve()
         provision_sdk(sdk_dir)
     else:
-        sdk_dir = discover_openusd_root(pathlib.Path(__file__).resolve().parent)
+        sdk_dir = discover_openusd_root(script_dir)
         marker = sdk_dir / "Library" / "include" / "pxr" / "usd" / "usd" / "stage.h"
         if not marker.is_file():
             raise RuntimeError(
