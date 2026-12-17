@@ -767,6 +767,418 @@ mod linux {
             assert!(matches!(err, CodecError::InvalidBitstream(_)), "{err:?}");
         }
     }
+
+    /// Minimal MSB-first H.264 RBSP writer for synthetic Annex B Main-profile I_PCM bitstreams.
+    struct AnnexBWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+
+    impl AnnexBWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                used: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            self.cur = (self.cur << 1) | (bit & 1);
+            self.used += 1;
+            if self.used == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.used = 0;
+            }
+        }
+
+        fn push_bits(&mut self, val: u32, count: u8) {
+            for shift in (0..count).rev() {
+                self.push_bit(((val >> shift) & 1) as u8);
+            }
+        }
+
+        fn push_ue(&mut self, val: u32) {
+            let code_num = u64::from(val) + 1;
+            let bits = (64 - code_num.leading_zeros()) as u8;
+            for _ in 0..(bits - 1) {
+                self.push_bit(0);
+            }
+            for shift in (0..bits).rev() {
+                self.push_bit(((code_num >> shift) & 1) as u8);
+            }
+        }
+
+        fn push_se(&mut self, val: i32) {
+            let code_num = if val <= 0 {
+                (-2_i64 * i64::from(val)) as u32
+            } else {
+                (2_i64 * i64::from(val) - 1) as u32
+            };
+            self.push_ue(code_num);
+        }
+
+        fn align_zero(&mut self) {
+            while self.used != 0 {
+                self.push_bit(0);
+            }
+        }
+
+        fn push_aligned_bytes(&mut self, data: &[u8]) {
+            debug_assert_eq!(self.used, 0);
+            self.bytes.extend_from_slice(data);
+        }
+
+        fn into_nal(mut self, nal_header: u8) -> Vec<u8> {
+            // `rbsp_trailing_bits()`: stop bit `1` then zero-pad to byte boundary.
+            self.push_bit(1);
+            self.align_zero();
+            // Insert H.264 emulation-prevention bytes (0x00 0x00 0x00..=0x03 -> 0x00 0x00 0x03 ..).
+            let mut nal = Vec::with_capacity(self.bytes.len() + 8);
+            nal.push(nal_header);
+            let mut zeros = 0_u8;
+            for b in self.bytes {
+                if zeros == 2 && b <= 3 {
+                    nal.push(3);
+                    zeros = 0;
+                }
+                nal.push(b);
+                if b == 0 {
+                    zeros = zeros.saturating_add(1);
+                } else {
+                    zeros = 0;
+                }
+            }
+            nal
+        }
+    }
+
+    /// Main-profile SPS (`profile_idc=77`, `constraint_set_flags=0`, `max_num_ref_frames=2`,
+    /// `vui_parameters_present_flag=0`) always reusing `sps_id = 0` so `reorder_depth() == 2`.
+    fn build_main_sps_nal(
+        coded_w: u32,
+        coded_h: u32,
+        crop_right: u32,
+        crop_bottom: u32,
+    ) -> Vec<u8> {
+        assert_eq!(coded_w % 16, 0);
+        assert_eq!(coded_h % 16, 0);
+        let mut w = AnnexBWriter::new();
+        w.push_bits(77, 8); // profile_idc = Main
+        w.push_bits(0x00, 8); // constraint_set_flags = 0 (reorder_depth uses max_num_ref_frames)
+        w.push_bits(31, 8); // level_idc = 3.1
+        w.push_ue(0); // seq_parameter_set_id = 0 (reused across resolution changes)
+        w.push_ue(0); // log2_max_frame_num_minus4 = 0 (4-bit frame_num)
+        w.push_ue(0); // pic_order_cnt_type = 0
+        w.push_ue(0); // log2_max_pic_order_cnt_lsb_minus4 = 0 (4-bit pic_order_cnt_lsb)
+        w.push_ue(2); // max_num_ref_frames = 2 => reorder_depth = 2
+        w.push_bit(0); // gaps_in_frame_num_value_allowed_flag
+        w.push_ue(coded_w / 16 - 1);
+        w.push_ue(coded_h / 16 - 1);
+        w.push_bit(1); // frame_mbs_only_flag = 1
+        w.push_bit(1); // direct_8x8_inference_flag = 1
+        if crop_right > 0 || crop_bottom > 0 {
+            w.push_bit(1); // frame_cropping_flag = 1
+            w.push_ue(0); // frame_crop_left_offset
+            w.push_ue(crop_right);
+            w.push_ue(0); // frame_crop_top_offset
+            w.push_ue(crop_bottom);
+        } else {
+            w.push_bit(0); // frame_cropping_flag = 0
+        }
+        w.push_bit(0); // vui_parameters_present_flag = 0
+        w.into_nal(0x67)
+    }
+
+    /// CAVLC PPS referencing `pps_id = 0` and `sps_id = 0`, with deblocking control enabled.
+    fn build_main_pps_nal() -> Vec<u8> {
+        let mut w = AnnexBWriter::new();
+        w.push_ue(0); // pic_parameter_set_id = 0
+        w.push_ue(0); // seq_parameter_set_id = 0
+        w.push_bit(0); // entropy_coding_mode_flag = 0 (CAVLC)
+        w.push_bit(0); // bottom_field_pic_order_in_frame_present_flag
+        w.push_ue(0); // num_slice_groups_minus1
+        w.push_ue(0); // num_ref_idx_l0_default_active_minus1
+        w.push_ue(0); // num_ref_idx_l1_default_active_minus1
+        w.push_bit(0); // weighted_pred_flag
+        w.push_bits(0, 2); // weighted_bipred_idc
+        w.push_se(0); // pic_init_qp_minus26
+        w.push_se(0); // pic_init_qs_minus26
+        w.push_se(0); // chroma_qp_index_offset
+        w.push_bit(1); // deblocking_filter_control_present_flag = 1
+        w.push_bit(0); // constrained_intra_pred_flag
+        w.push_bit(0); // redundant_pic_cnt_present_flag
+        w.into_nal(0x68)
+    }
+
+    /// Lossless I_PCM CAVLC I-slice whose macroblock `(mx, my)` carries `(y, u, v)` returned by `color`.
+    fn build_ipcm_slice_nal(
+        coded_w: u32,
+        coded_h: u32,
+        is_idr: bool,
+        frame_num: u32,
+        poc_lsb: u32,
+        color: impl Fn(u32, u32) -> (u8, u8, u8),
+    ) -> Vec<u8> {
+        let mb_w = coded_w / 16;
+        let mb_h = coded_h / 16;
+        let mut w = AnnexBWriter::new();
+        w.push_ue(0); // first_mb_in_slice
+        w.push_ue(2); // slice_type = I (2)
+        w.push_ue(0); // pic_parameter_set_id = 0
+        w.push_bits(frame_num, 4);
+        if is_idr {
+            w.push_ue(0); // idr_pic_id
+        }
+        w.push_bits(poc_lsb, 4);
+        if is_idr {
+            w.push_bit(0); // no_output_of_prior_pics_flag
+            w.push_bit(0); // long_term_reference_flag
+        } else {
+            w.push_bit(0); // adaptive_ref_pic_marking_mode_flag
+        }
+        w.push_se(0); // slice_qp_delta
+        w.push_ue(1); // disable_deblocking_filter_idc = 1 (preserve exact I_PCM samples)
+
+        for my in 0..mb_h {
+            for mx in 0..mb_w {
+                let (y, u, v) = color(mx, my);
+                w.push_ue(25); // mb_type = I_PCM (25) in I-slice
+                w.align_zero(); // pcm_alignment_zero_bit
+                w.push_aligned_bytes(&[y; 256]);
+                w.push_aligned_bytes(&[u; 64]);
+                w.push_aligned_bytes(&[v; 64]);
+            }
+        }
+        w.into_nal(if is_idr { 0x65 } else { 0x41 })
+    }
+
+    fn annexb_au(nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    fn mb_pattern(base_y: u8, u: u8, v: u8) -> impl Fn(u32, u32) -> (u8, u8, u8) {
+        move |mx, my| {
+            // Spatially distinct luma per macroblock (kept in [24, 224]) so any mis-crop or
+            // stride error immediately mismatches at the bottom-right corner.
+            let y = base_y.wrapping_add(((mx * 7 + my * 13) & 0x3F) as u8);
+            (y, u, v)
+        }
+    }
+
+    fn assert_ipcm_frame(
+        frame: &VideoFrame,
+        expected_size: (u32, u32),
+        expected_pts: i64,
+        expected_yuv: (u8, u8, u8),
+        label: &str,
+    ) {
+        let (expected_w, expected_h) = expected_size;
+        let (base_y, expected_u, expected_v) = expected_yuv;
+        assert_eq!(
+            (frame.width, frame.height),
+            (expected_w, expected_h),
+            "{label}: decoded frame dimensions"
+        );
+        assert_eq!(frame.pts, expected_pts, "{label}: PTS");
+        assert!(frame.is_valid_layout(), "{label}: plane layout");
+        let pat = mb_pattern(base_y, expected_u, expected_v);
+        // Check top-left, center, and bottom-right pixels (including outside smaller resolutions).
+        let probes = [
+            (0_u32, 0_u32),
+            (expected_w / 2, expected_h / 2),
+            (expected_w - 1, expected_h - 1),
+        ];
+        for (px, py) in probes {
+            let (exp_y, exp_u, exp_v) = pat(px / 16, py / 16);
+            let got_y = frame.y[(py * expected_w + px) as usize];
+            let cw = expected_w / 2;
+            let got_u = frame.u[((py / 2) * cw + (px / 2)) as usize];
+            let got_v = frame.v[((py / 2) * cw + (px / 2)) as usize];
+            assert_eq!(
+                (got_y, got_u, got_v),
+                (exp_y, exp_u, exp_v),
+                "{label}: pixel ({px},{py}) mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn vaapi_midstream_resolution_change_reusing_sps_id_drains_old_size() {
+        if hardware_or_verify_absent(
+            "vaapi_midstream_resolution_change_reusing_sps_id_drains_old_size",
+        )
+        .is_none()
+        {
+            return;
+        }
+
+        let cfg = VideoStreamConfig::decode(VideoCodec::H264, 0, 0, DecodeLimits::standard_4k());
+        let mut dec = open_vaapi(&cfg);
+        let mut out = blank_frame();
+        let pps = build_main_pps_nal();
+
+        let drain_ready = |dec: &mut dyn VideoDecoder, out: &mut VideoFrame| -> Vec<VideoFrame> {
+            let mut frames = Vec::new();
+            while dec
+                .pull_frame_into(out)
+                .expect("pull_frame_into must succeed")
+            {
+                frames.push(out.clone());
+            }
+            frames
+        };
+
+        // Stage 1 (initial): 128x96 using sps_id=0 (reorder_depth=2 -> both frames stay pending).
+        let sps_small = build_main_sps_nal(128, 96, 0, 0);
+        let au0 = annexb_au(&[
+            &sps_small,
+            &pps,
+            &build_ipcm_slice_nal(128, 96, true, 0, 0, mb_pattern(40, 100, 200)),
+        ]);
+        let au1 = annexb_au(&[&build_ipcm_slice_nal(
+            128,
+            96,
+            false,
+            1,
+            2,
+            mb_pattern(72, 104, 196),
+        )]);
+        push(dec.as_mut(), &au0, 1000).expect("push 128x96 frame 0");
+        push(dec.as_mut(), &au1, 2000).expect("push 128x96 frame 1");
+        assert!(
+            drain_ready(dec.as_mut(), &mut out).is_empty(),
+            "both 128x96 frames must still be pending in DPB before resolution switch"
+        );
+
+        // Stage 2 (GROW): 256x192 reusing sps_id=0. Pushing the new SPS overwrites sps_table[0]
+        // before session recreate; draining the old 128x96 frames must use the old session SPS
+        // (not the new 256x192 SPS, which would fail vaGetImage / bounds checks).
+        let sps_big = build_main_sps_nal(256, 192, 0, 0);
+        let au2 = annexb_au(&[
+            &sps_big,
+            &pps,
+            &build_ipcm_slice_nal(256, 192, true, 0, 0, mb_pattern(100, 140, 90)),
+        ]);
+        let au3 = annexb_au(&[&build_ipcm_slice_nal(
+            256,
+            192,
+            false,
+            1,
+            2,
+            mb_pattern(132, 144, 86),
+        )]);
+        push(dec.as_mut(), &au2, 3000)
+            .expect("mid-stream GROW 128x96 -> 256x192 reusing sps_id=0 must succeed");
+        let drained_small = drain_ready(dec.as_mut(), &mut out);
+        assert_eq!(
+            drained_small.len(),
+            2,
+            "GROW session recreate must drain both pending 128x96 frames"
+        );
+        assert_ipcm_frame(
+            &drained_small[0],
+            (128, 96),
+            1000,
+            (40, 100, 200),
+            "grow drain #0",
+        );
+        assert_ipcm_frame(
+            &drained_small[1],
+            (128, 96),
+            2000,
+            (72, 104, 196),
+            "grow drain #1",
+        );
+
+        push(dec.as_mut(), &au3, 4000).expect("push 256x192 frame 3");
+        assert!(
+            drain_ready(dec.as_mut(), &mut out).is_empty(),
+            "both 256x192 frames must still be pending in DPB before shrink switch"
+        );
+
+        // Stage 3 (SHRINK with crop): 156x108 (coded 160x112, crop_right=2, crop_bottom=2) reusing
+        // sps_id=0. Draining the pending 256x192 frames must preserve full 256x192 geometry and
+        // bottom-right pixels (not silently mis-crop to 156x108).
+        let sps_shrunk = build_main_sps_nal(160, 112, 2, 2);
+        let au4 = annexb_au(&[
+            &sps_shrunk,
+            &pps,
+            &build_ipcm_slice_nal(160, 112, true, 0, 0, mb_pattern(60, 180, 120)),
+        ]);
+        let au5 = annexb_au(&[&build_ipcm_slice_nal(
+            160,
+            112,
+            false,
+            1,
+            2,
+            mb_pattern(92, 184, 116),
+        )]);
+        push(dec.as_mut(), &au4, 5000)
+            .expect("mid-stream SHRINK 256x192 -> 156x108 reusing sps_id=0 must succeed");
+        let drained_big = drain_ready(dec.as_mut(), &mut out);
+        assert_eq!(
+            drained_big.len(),
+            2,
+            "SHRINK session recreate must drain both pending 256x192 frames"
+        );
+        assert_ipcm_frame(
+            &drained_big[0],
+            (256, 192),
+            3000,
+            (100, 140, 90),
+            "shrink drain #0",
+        );
+        assert_ipcm_frame(
+            &drained_big[1],
+            (256, 192),
+            4000,
+            (132, 144, 86),
+            "shrink drain #1",
+        );
+
+        push(dec.as_mut(), &au5, 6000).expect("push 156x108 frame 5");
+        assert!(
+            drain_ready(dec.as_mut(), &mut out).is_empty(),
+            "both 156x108 frames must still be pending in DPB before flush"
+        );
+
+        // Also push a trailing SPS-only packet reusing sps_id=0 with a different size right before
+        // `flush()` to prove `flush()` also reads back using the session SPS rather than `sps_table`.
+        let sps_trailing = build_main_sps_nal(320, 240, 0, 0);
+        push(dec.as_mut(), &annexb_au(&[&sps_trailing]), 7000)
+            .expect("trailing SPS-only packet must succeed");
+        dec.flush()
+            .expect("flush must drain pending 156x108 frames using session SPS");
+        let drained_shrunk = drain_ready(dec.as_mut(), &mut out);
+        assert_eq!(
+            drained_shrunk.len(),
+            2,
+            "flush must drain both pending 156x108 frames"
+        );
+        assert_ipcm_frame(
+            &drained_shrunk[0],
+            (156, 108),
+            5000,
+            (60, 180, 120),
+            "flush drain #0",
+        );
+        assert_ipcm_frame(
+            &drained_shrunk[1],
+            (156, 108),
+            6000,
+            (92, 184, 116),
+            "flush drain #1",
+        );
+        assert!(!dec.pull_frame_into(&mut out).unwrap());
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

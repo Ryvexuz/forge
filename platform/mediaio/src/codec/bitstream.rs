@@ -1388,9 +1388,9 @@ impl SliceHeader {
                             }
                             2 => {
                                 let lt_num = br.read_ue()?;
-                                if lt_num > max_ref_frames {
+                                if lt_num >= max_ref_frames {
                                     return Err(invalid(format!(
-                                        "MMCO2 long_term_pic_num {lt_num} exceeds max_num_ref_frames ({max_ref_frames})"
+                                        "MMCO2 long_term_pic_num {lt_num} out of range 0..{max_ref_frames}"
                                     )));
                                 }
                                 MmcoOp::UnmarkLongTerm(lt_num)
@@ -1403,9 +1403,9 @@ impl SliceHeader {
                                     )));
                                 }
                                 let long_term_frame_idx = br.read_ue()?;
-                                if long_term_frame_idx > max_ref_frames {
+                                if long_term_frame_idx >= max_ref_frames {
                                     return Err(invalid(format!(
-                                        "MMCO3 long_term_frame_idx {long_term_frame_idx} exceeds max_num_ref_frames ({max_ref_frames})"
+                                        "MMCO3 long_term_frame_idx {long_term_frame_idx} out of range 0..{max_ref_frames}"
                                     )));
                                 }
                                 MmcoOp::ShortToLong {
@@ -1425,9 +1425,9 @@ impl SliceHeader {
                             5 => MmcoOp::ResetAll,
                             6 => {
                                 let long_term_frame_idx = br.read_ue()?;
-                                if long_term_frame_idx > max_ref_frames {
+                                if long_term_frame_idx >= max_ref_frames {
                                     return Err(invalid(format!(
-                                        "MMCO6 long_term_frame_idx {long_term_frame_idx} exceeds max_num_ref_frames ({max_ref_frames})"
+                                        "MMCO6 long_term_frame_idx {long_term_frame_idx} out of range 0..{max_ref_frames}"
                                     )));
                                 }
                                 MmcoOp::CurrentAsLongTerm(long_term_frame_idx)
@@ -1593,9 +1593,9 @@ fn parse_rplm(
             }
             2 => {
                 let lt_num = br.read_ue()?;
-                if lt_num > max_ref_frames {
+                if lt_num >= max_ref_frames {
                     return Err(invalid(format!(
-                        "long_term_pic_num {lt_num} exceeds max_num_ref_frames ({max_ref_frames})"
+                        "long_term_pic_num {lt_num} out of range 0..{max_ref_frames}"
                     )));
                 }
                 out.push(RefPicListMod::LongTerm(lt_num));
@@ -2178,13 +2178,15 @@ impl H264Dpb {
                         e.is_long_term = false;
                     }
                     self.max_long_term_frame_idx = None;
-                    self.prev_poc_msb = 0;
-                    self.prev_poc_lsb = 0;
-                    self.prev_frame_num = 0;
-                    self.prev_frame_num_offset = 0;
                     let min_poc = current.top_poc.min(current.bottom_poc);
                     current.top_poc = current.top_poc.wrapping_sub(min_poc);
                     current.bottom_poc = current.bottom_poc.wrapping_sub(min_poc);
+                    // Per ITU-T H.264 8.2.1.1, after MMCO5 on a frame, `prevPicOrderCntMsb = 0`
+                    // and `prevPicOrderCntLsb` equals the adjusted top POC (`top - min(top, bottom)`).
+                    self.prev_poc_msb = 0;
+                    self.prev_poc_lsb = current.top_poc;
+                    self.prev_frame_num = 0;
+                    self.prev_frame_num_offset = 0;
                 }
                 MmcoOp::CurrentAsLongTerm(lt_idx) => {
                     for e in &mut self.entries {
@@ -2774,13 +2776,13 @@ mod tests {
 
         // Control: identical P-slice with in-range RPLM & MMCO parses cleanly.
         let valid_nal = build_p_slice_nal(
-            &[(0, 0), (1, 15), (2, 2)],
-            &[(1, &[0]), (3, &[15, 2]), (4, &[2]), (6, &[2])],
+            &[(0, 0), (1, 15), (2, 1)],
+            &[(1, &[0]), (2, &[1]), (3, &[15, 1]), (4, &[2]), (6, &[1])],
         );
         let parsed = SliceHeader::parse(&valid_nal, &sps_table, &pps_table)
             .expect("valid boundary RPLM/MMCO slice must parse");
         assert_eq!(parsed.ref_pic_list_mod_l0.len(), 3);
-        assert_eq!(parsed.mmco_ops.len(), 4);
+        assert_eq!(parsed.mmco_ops.len(), 5);
 
         // Out-of-spec RPLM values (including 0x7FFF_FFFF that previously overflowed `diff as i32 + 1`).
         let bad_rplm_cases: &[(&str, &[(u32, u32)])] = &[
@@ -2788,7 +2790,7 @@ mod tests {
             ("RPLM idc=0 diff=MaxPicNum", &[(0, 16)]),
             ("RPLM idc=1 diff=0x7FFF_FFFF", &[(1, 0x7FFF_FFFF)]),
             ("RPLM idc=1 diff=MaxPicNum", &[(1, 16)]),
-            ("RPLM idc=2 lt>max_num_ref_frames", &[(2, 3)]),
+            ("RPLM idc=2 lt==max_num_ref_frames", &[(2, 2)]),
         ];
         for &(label, rplm) in bad_rplm_cases {
             let nal = build_p_slice_nal(rplm, &[]);
@@ -2804,11 +2806,11 @@ mod tests {
         let bad_mmco_cases: &[(&str, &[MmcoSpec<'_>])] = &[
             ("MMCO1 diff=0x7FFF_FFFF", &[(1, &[0x7FFF_FFFF])]),
             ("MMCO1 diff=MaxPicNum", &[(1, &[16])]),
-            ("MMCO2 lt>max_num_ref_frames", &[(2, &[3])]),
+            ("MMCO2 lt==max_num_ref_frames", &[(2, &[2])]),
             ("MMCO3 diff=0x7FFF_FFFF", &[(3, &[0x7FFF_FFFF, 0])]),
-            ("MMCO3 lt>max_num_ref_frames", &[(3, &[0, 3])]),
+            ("MMCO3 lt==max_num_ref_frames", &[(3, &[0, 2])]),
             ("MMCO4 max_lt_plus1>max_num_ref_frames", &[(4, &[3])]),
-            ("MMCO6 lt>max_num_ref_frames", &[(6, &[3])]),
+            ("MMCO6 lt==max_num_ref_frames", &[(6, &[2])]),
         ];
         for &(label, mmco) in bad_mmco_cases {
             let nal = build_p_slice_nal(&[], mmco);
@@ -2855,5 +2857,32 @@ mod tests {
             needs_output: true,
         };
         let _ = dpb.commit_picture(sps, &synthetic, pic);
+
+        // MMCO5 (ResetAll) with bottom_poc < top_poc must adjust current POC by min(top, bottom)
+        // and set `prev_poc_lsb` to the adjusted `top_poc` (ITU-T H.264 8.2.1.1).
+        let mut mmco5_dpb = H264Dpb::default();
+        let mut mmco5_sh = build_p_slice_nal(&[], &[(5, &[])]);
+        let mmco5_parsed =
+            SliceHeader::parse(&mmco5_sh, &sps_table, &pps_table).expect("MMCO5 slice must parse");
+        mmco5_sh.clear();
+        let mmco5_pic = DpbPic {
+            surface_slot: 0,
+            frame_num: mmco5_parsed.frame_num,
+            pic_num: i32::from(mmco5_parsed.frame_num),
+            long_term_frame_idx: None,
+            top_poc: 10,
+            bottom_poc: 6,
+            pts: 0,
+            is_reference: true,
+            is_long_term: false,
+            needs_output: true,
+        };
+        let _ = mmco5_dpb.commit_picture(sps, &mmco5_parsed, mmco5_pic);
+        assert_eq!(mmco5_dpb.prev_poc_msb, 0);
+        assert_eq!(mmco5_dpb.prev_poc_lsb, 4);
+        assert_eq!(
+            mmco5_dpb.entries.last().map(|p| (p.top_poc, p.bottom_poc)),
+            Some((4, 0))
+        );
     }
 }

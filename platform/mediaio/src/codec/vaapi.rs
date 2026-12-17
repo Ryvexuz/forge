@@ -1038,7 +1038,6 @@ mod platform {
             ready_frames: VecDeque::new(),
             frame_pool: Vec::new(),
             frames_produced: 0,
-            last_active_sps_id: None,
             pending_pic: None,
         };
 
@@ -1057,8 +1056,7 @@ mod platform {
 
     struct VaDecodeSession {
         profile: c_int,
-        coded_width: u32,
-        coded_height: u32,
+        sps: Sps,
         config_id: VaConfigId,
         context_id: VaContextId,
         surfaces: Vec<VaSurfaceId>,
@@ -1070,9 +1068,10 @@ mod platform {
             fns: &VaApiFns,
             dpy: VaDisplay,
             profile: c_int,
-            coded_width: u32,
-            coded_height: u32,
+            sps: &Sps,
         ) -> Result<Self, CodecError> {
+            let coded_width = sps.coded_width;
+            let coded_height = sps.coded_height;
             let mut rt_attr = VaConfigAttrib {
                 attrib_type: VA_CONFIG_ATTRIB_RT_FORMAT,
                 value: VA_RT_FORMAT_YUV420,
@@ -1141,8 +1140,7 @@ mod platform {
 
             Ok(Self {
                 profile,
-                coded_width,
-                coded_height,
+                sps: sps.clone(),
                 config_id,
                 context_id,
                 surfaces,
@@ -1205,7 +1203,6 @@ mod platform {
         ready_frames: VecDeque<VideoFrame>,
         frame_pool: Vec<VideoFrame>,
         frames_produced: u64,
-        last_active_sps_id: Option<u8>,
         pending_pic: Option<PendingPicture>,
     }
 
@@ -1277,34 +1274,48 @@ mod platform {
             let needs_recreate = match &self.session {
                 Some(s) => {
                     s.profile != profile
-                        || s.coded_width != sps.coded_width
-                        || s.coded_height != sps.coded_height
+                        || s.sps.coded_width != sps.coded_width
+                        || s.sps.coded_height != sps.coded_height
                 }
                 None => true,
             };
             if needs_recreate {
-                if self.session.is_some() {
+                if let Some(prev_sps) = self.session.as_ref().map(|s| s.sps.clone()) {
+                    // Drain pending output pictures using the SPS the old session was built from
+                    // (`prev_sps`), NOT `sps_table[id]`, which `push_packet` may already have
+                    // overwritten when a mid-stream resolution change reuses the same `sps_id`.
+                    // Note: if `readback_and_enqueue` hits `LimitsExceeded` part-way through
+                    // draining once `max_frames` is reached, returning early leaves the old
+                    // session alive until `Drop` (or a later recreate).
                     let remaining = self.dpb.drain_all_output();
-                    if !remaining.is_empty()
-                        && let Some(prev_sps) = self.active_sps()
-                    {
-                        for pic in remaining {
-                            self.readback_and_enqueue(&prev_sps, pic)?;
-                        }
+                    for pic in remaining {
+                        self.readback_and_enqueue(&prev_sps, pic)?;
                     }
                     if let Some(mut old) = self.session.take() {
                         old.destroy(self.fns, self.display.dpy);
                     }
                 }
                 self.dpb.reset();
-                let sess = VaDecodeSession::create(
-                    self.fns,
-                    self.display.dpy,
-                    profile,
-                    sps.coded_width,
-                    sps.coded_height,
-                )?;
+                let sess = VaDecodeSession::create(self.fns, self.display.dpy, profile, sps)?;
                 self.session = Some(sess);
+            } else if let Some(prev_sps) = self
+                .session
+                .as_ref()
+                .filter(|s| {
+                    s.sps.display_width != sps.display_width
+                        || s.sps.display_height != sps.display_height
+                        || s.sps.crop_left != sps.crop_left
+                        || s.sps.crop_top != sps.crop_top
+                })
+                .map(|s| s.sps.clone())
+            {
+                let remaining = self.dpb.drain_all_output();
+                for pic in remaining {
+                    self.readback_and_enqueue(&prev_sps, pic)?;
+                }
+                if let Some(sess) = self.session.as_mut() {
+                    sess.sps = sps.clone();
+                }
             }
             Ok(())
         }
@@ -1346,7 +1357,6 @@ mod platform {
                 })?;
 
             self.ensure_session(&sps)?;
-            self.last_active_sps_id = Some(sps.sps_id);
             let slot = self.allocate_surface_slot()?;
             let (top_poc, bottom_poc) = self.dpb.compute_poc(&sps, first_sh);
             self.dpb.update_pic_nums(&sps, first_sh);
@@ -1658,12 +1668,6 @@ mod platform {
                 })
             }
         }
-
-        fn active_sps(&self) -> Option<Sps> {
-            self.last_active_sps_id
-                .and_then(|id| self.sps_table[usize::from(id)].clone())
-                .or_else(|| self.sps_table.iter().flatten().next().cloned())
-        }
     }
 
     impl VideoDecoder for VaApiH264Decoder {
@@ -1693,6 +1697,9 @@ mod platform {
                 let nal_type = nal[0] & 0x1F;
                 match nal_type {
                     7 => {
+                        if self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
                         let sps = Sps::parse(nal)?;
                         self.limits
                             .check_dimensions(sps.display_width, sps.display_height, 4)
@@ -1704,6 +1711,9 @@ mod platform {
                         self.sps_table[id] = Some(sps);
                     }
                     8 => {
+                        if self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
                         let pps = Pps::parse(nal, &self.sps_table)?;
                         let id = usize::from(pps.pps_id);
                         self.pps_table[id] = Some(pps);
@@ -1761,7 +1771,7 @@ mod platform {
             let remaining = self.dpb.drain_all_output();
             if res.is_ok()
                 && !remaining.is_empty()
-                && let Some(sps) = self.active_sps()
+                && let Some(sps) = self.session.as_ref().map(|s| s.sps.clone())
             {
                 for pic in remaining {
                     if let Err(err) = self.readback_and_enqueue(&sps, pic) {
