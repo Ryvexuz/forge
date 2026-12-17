@@ -757,7 +757,10 @@ fn import_errors_are_transactional_preserving_saved_archive_and_bounce() {
     assert_eq!(err, MediaTakeError::UnsupportedCodec(AudioCodec::PcmS16Le));
     assert_unchanged(&project, &before_doc, &before_bounce, "non-FLAC codec");
 
-    // (k) DecodeLimits exceeded: max_frames < source_range.end, max_channels < 2, max_bytes small.
+    // (k) DecodeLimits exceeded:
+    //     - preflight: max_frames < source_range.end, max_channels < 2, max_bytes small.
+    //     - post-preflight decode: source_range.end fits max_frames, but the final decoded FLAC
+    //       block exceeds max_frames.
     let err = project
         .import_flac_take(FlacTakeRequest {
             path: &movie_path,
@@ -781,6 +784,64 @@ fn import_errors_are_transactional_preserving_saved_archive_and_bounce() {
         &before_bounce,
         "DecodeLimits max_frames",
     );
+
+    let mut block_probe = Project::new(t(5_000)).expect("new project for FLAC block probe");
+    let probe_report = block_probe
+        .import_flac_take(FlacTakeRequest {
+            path: &movie_path,
+            stream_index: 1,
+            source_range: SampleRange::new(RANGE_START, RANGE_END),
+            destination: t(0),
+            track_name: "BlockProbe",
+            limits,
+        })
+        .expect("control import for FLAC block size");
+    assert!(
+        probe_report.scanned_frames > RANGE_END,
+        "final decoded FLAC block must extend past RANGE_END ({RANGE_END}), scanned {}",
+        probe_report.scanned_frames
+    );
+    let err = project
+        .import_flac_take(FlacTakeRequest {
+            path: &movie_path,
+            stream_index: 1,
+            source_range: SampleRange::new(RANGE_START, RANGE_END),
+            destination: t(0),
+            track_name: "LimitFinalFlacBlock",
+            limits: DecodeLimits {
+                max_frames: RANGE_END,
+                ..limits
+            },
+        })
+        .expect_err("final decoded FLAC block exceeding max_frames must fail");
+    let expected_block_msg = format!(
+        "frame count {} exceeds max_frames {RANGE_END}",
+        probe_report.scanned_frames
+    );
+    assert!(
+        matches!(&err, MediaTakeError::LimitsExceeded(msg) if msg.contains(&expected_block_msg)),
+        "expected LimitsExceeded containing {expected_block_msg:?}, got {err:?}"
+    );
+    assert_unchanged(
+        &project,
+        &before_doc,
+        &before_bounce,
+        "DecodeLimits final FLAC block max_frames",
+    );
+    let mut exact_limit_proj = Project::new(t(5_000)).expect("new project for exact block limit");
+    exact_limit_proj
+        .import_flac_take(FlacTakeRequest {
+            path: &movie_path,
+            stream_index: 1,
+            source_range: SampleRange::new(RANGE_START, RANGE_END),
+            destination: t(0),
+            track_name: "ExactBlockLimit",
+            limits: DecodeLimits {
+                max_frames: probe_report.scanned_frames,
+                ..limits
+            },
+        })
+        .expect("max_frames equal to final decoded FLAC block end must succeed");
 
     let err = project
         .import_flac_take(FlacTakeRequest {
@@ -906,4 +967,180 @@ fn import_errors_are_transactional_preserving_saved_archive_and_bounce() {
     assert!(exact_stem[..10].iter().all(|&f| f == [0, 0]));
     assert_eq!(&exact_stem[10..110], expected_exact.as_slice());
     assert!(exact_stem[110..].iter().all(|&f| f == [0, 0]));
+
+    // (o) Untrusted paths (`..` on original components, empty path, directory, nonexistent file,
+    //     and on Unix: file symlink, dangling symlink, symlinked ancestor directory) must all be
+    //     rejected transactionally without mutating the project.
+    let sub_dir = tmp.path.join("sub");
+    std::fs::create_dir_all(&sub_dir).expect("create sub dir");
+
+    let dotdot_path = sub_dir.join("..").join("movie.mkv");
+    let err = project
+        .import_flac_take(FlacTakeRequest {
+            path: &dotdot_path,
+            stream_index: 1,
+            source_range: SampleRange::new(0, 64),
+            destination: t(0),
+            track_name: "DotDot",
+            limits,
+        })
+        .expect_err("`..` path component must be rejected before normalization");
+    assert!(
+        matches!(&err, MediaTakeError::UntrustedPath(why) if why.contains("..")),
+        "expected UntrustedPath for `..`, got {err:?}"
+    );
+    assert_unchanged(&project, &before_doc, &before_bounce, "`..` component");
+
+    let err = project
+        .import_flac_take(FlacTakeRequest {
+            path: Path::new(""),
+            stream_index: 1,
+            source_range: SampleRange::new(0, 64),
+            destination: t(0),
+            track_name: "EmptyPath",
+            limits,
+        })
+        .expect_err("empty path must be rejected");
+    assert!(
+        matches!(err, MediaTakeError::UntrustedPath(_)),
+        "expected UntrustedPath for empty path, got {err:?}"
+    );
+    assert_unchanged(&project, &before_doc, &before_bounce, "empty path");
+
+    let err = project
+        .import_flac_take(FlacTakeRequest {
+            path: &sub_dir,
+            stream_index: 1,
+            source_range: SampleRange::new(0, 64),
+            destination: t(0),
+            track_name: "DirectoryPath",
+            limits,
+        })
+        .expect_err("directory path must be rejected");
+    assert!(
+        matches!(err, MediaTakeError::UntrustedPath(_)),
+        "expected UntrustedPath for directory, got {err:?}"
+    );
+    assert_unchanged(&project, &before_doc, &before_bounce, "directory path");
+
+    let err = project
+        .import_flac_take(FlacTakeRequest {
+            path: &nonexistent,
+            stream_index: 1,
+            source_range: SampleRange::new(0, 64),
+            destination: t(0),
+            track_name: "MissingFile",
+            limits,
+        })
+        .expect_err("nonexistent regular path must fail");
+    assert!(
+        matches!(err, MediaTakeError::Media(CodecError::Container(_))),
+        "expected container error for missing file, got {err:?}"
+    );
+    assert_unchanged(&project, &before_doc, &before_bounce, "nonexistent file");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // Direct file symlink to a valid movie.
+        let file_link = tmp.path.join("movie_link.mkv");
+        symlink(&movie_path, &file_link).expect("create file symlink");
+        let err = project
+            .import_flac_take(FlacTakeRequest {
+                path: &file_link,
+                stream_index: 1,
+                source_range: SampleRange::new(0, 64),
+                destination: t(0),
+                track_name: "FileSymlink",
+                limits,
+            })
+            .expect_err("file symlink must be rejected");
+        assert!(
+            matches!(err, MediaTakeError::UntrustedPath(_)),
+            "expected UntrustedPath for file symlink, got {err:?}"
+        );
+        assert_unchanged(&project, &before_doc, &before_bounce, "file symlink");
+
+        // Dangling symlink.
+        let dangling_link = tmp.path.join("dangling.mkv");
+        symlink(&nonexistent, &dangling_link).expect("create dangling symlink");
+        let err = project
+            .import_flac_take(FlacTakeRequest {
+                path: &dangling_link,
+                stream_index: 1,
+                source_range: SampleRange::new(0, 64),
+                destination: t(0),
+                track_name: "DanglingSymlink",
+                limits,
+            })
+            .expect_err("dangling symlink must be rejected");
+        assert!(
+            matches!(err, MediaTakeError::UntrustedPath(_)),
+            "expected UntrustedPath for dangling symlink, got {err:?}"
+        );
+        assert_unchanged(&project, &before_doc, &before_bounce, "dangling symlink");
+
+        // Valid movie reached through a symlinked ancestor directory.
+        let real_dir = tmp.path.join("real_dir");
+        std::fs::create_dir_all(&real_dir).expect("create real dir");
+        let real_movie = real_dir.join("clip.mkv");
+        std::fs::copy(&movie_path, &real_movie).expect("copy movie into real dir");
+
+        let alias_dir = tmp.path.join("alias_dir");
+        symlink(&real_dir, &alias_dir).expect("create ancestor symlink");
+        let via_alias = alias_dir.join("clip.mkv");
+        let err = project
+            .import_flac_take(FlacTakeRequest {
+                path: &via_alias,
+                stream_index: 1,
+                source_range: SampleRange::new(0, 64),
+                destination: t(0),
+                track_name: "LinkedAncestor",
+                limits,
+            })
+            .expect_err("symlinked ancestor directory must be rejected");
+        assert!(
+            matches!(&err, MediaTakeError::UntrustedPath(why) if why.contains("alias_dir")),
+            "expected UntrustedPath naming alias_dir, got {err:?}"
+        );
+        assert_unchanged(&project, &before_doc, &before_bounce, "linked ancestor");
+
+        // Nonexistent leaf under a symlinked ancestor is still rejected as UntrustedPath.
+        let missing_via_alias = alias_dir.join("missing.mkv");
+        let err = project
+            .import_flac_take(FlacTakeRequest {
+                path: &missing_via_alias,
+                stream_index: 1,
+                source_range: SampleRange::new(0, 64),
+                destination: t(0),
+                track_name: "MissingUnderLinkedAncestor",
+                limits,
+            })
+            .expect_err("missing leaf under symlinked ancestor must be rejected as untrusted");
+        assert!(
+            matches!(&err, MediaTakeError::UntrustedPath(why) if why.contains("alias_dir")),
+            "expected UntrustedPath naming alias_dir, got {err:?}"
+        );
+        assert_unchanged(
+            &project,
+            &before_doc,
+            &before_bounce,
+            "missing leaf under linked ancestor",
+        );
+
+        // Positive control: the exact same file through the real directory imports cleanly.
+        let mut real_dir_proj = Project::new(t(512)).expect("new project for real dir control");
+        let report = real_dir_proj
+            .import_flac_take(FlacTakeRequest {
+                path: &real_movie,
+                stream_index: 1,
+                source_range: SampleRange::new(0, 64),
+                destination: t(0),
+                track_name: "RealDirTake",
+                limits,
+            })
+            .expect("valid file through non-linked real directory must succeed");
+        assert_eq!(report.copied_frames, 64);
+    }
 }

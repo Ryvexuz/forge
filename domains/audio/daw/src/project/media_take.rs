@@ -2,7 +2,8 @@
 //! royalty-free software codec registry.
 
 use std::fmt;
-use std::path::Path;
+use std::fs::File;
+use std::path::{Component, Path, PathBuf};
 
 use mediaio::audio::{AudioBuffer, AudioSampleFormat};
 use mediaio::codec::{
@@ -90,6 +91,9 @@ pub enum MediaTakeError {
     Project(String),
     /// Caller-supplied [`DecodeLimits`] were exceeded before or during scanning.
     LimitsExceeded(String),
+    /// The path contains `..`, traverses a symbolic link or Windows reparse point,
+    /// does not name a regular file, or changed while it was being opened.
+    UntrustedPath(String),
     /// Opening, demuxing, or decoding the selected stream failed (including non-audio stream index).
     Media(CodecError),
     /// The selected audio stream is not FLAC.
@@ -128,6 +132,7 @@ impl fmt::Display for MediaTakeError {
             }
             Self::Project(msg) => write!(f, "project validation failed: {msg}"),
             Self::LimitsExceeded(msg) => write!(f, "decode limits exceeded: {msg}"),
+            Self::UntrustedPath(msg) => write!(f, "untrusted path: {msg}"),
             Self::Media(err) => write!(f, "media decode failed: {err}"),
             Self::UnsupportedCodec(codec) => {
                 write!(f, "expected FLAC audio stream, got {codec}")
@@ -171,6 +176,150 @@ fn map_codec_error(err: CodecError) -> MediaTakeError {
         CodecError::LimitsExceeded(msg) => MediaTakeError::LimitsExceeded(msg),
         other => MediaTakeError::Media(other),
     }
+}
+
+fn container_err(msg: String) -> MediaTakeError {
+    MediaTakeError::Media(CodecError::Container(msg))
+}
+
+fn untrusted(path: &Path, why: impl fmt::Display) -> MediaTakeError {
+    MediaTakeError::UntrustedPath(format!("{}: {why}", path.display()))
+}
+
+#[cfg(windows)]
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// An open handle on a validated regular file and the path through which
+/// FFmpeg opens that exact file without following path indirection.
+struct PinnedFile {
+    _file: File,
+    open_path: PathBuf,
+}
+
+impl PinnedFile {
+    /// Refuses empty paths, `..` components (checked before normalization),
+    /// symbolic links or Windows reparse points at any path level, and anything
+    /// other than a regular file, then opens the file and verifies that the
+    /// open handle refers to the validated file.
+    fn open(path: &Path) -> std::result::Result<Self, MediaTakeError> {
+        if path.as_os_str().is_empty() {
+            return Err(untrusted(path, "empty path"));
+        }
+        // Checked on the caller's path: on Windows `std::path::absolute` drops `..`.
+        if path
+            .components()
+            .any(|c| c == Component::ParentDir || matches!(c, Component::Normal(s) if s == ".."))
+        {
+            return Err(untrusted(path, "contains a `..` component"));
+        }
+        let abs = std::path::absolute(path)
+            .map_err(|e| container_err(format!("{}: {e}", path.display())))?;
+        let chain: Vec<&Path> = abs
+            .ancestors()
+            .take_while(|dir| dir.parent().is_some())
+            .collect();
+        let mut checked = None;
+        for &dir in chain.iter().rev() {
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|e| container_err(format!("{}: {e}", dir.display())))?;
+            if is_symlink_or_reparse(&meta) {
+                return Err(untrusted(
+                    path,
+                    format_args!("{} is a symbolic link or reparse point", dir.display()),
+                ));
+            }
+            checked = Some(meta);
+        }
+        let Some(meta) = checked.filter(std::fs::Metadata::is_file) else {
+            return Err(untrusted(path, "not a regular file"));
+        };
+        let file = Self::open_handle(&abs)?;
+        let held = file
+            .metadata()
+            .map_err(|e| container_err(format!("{}: {e}", abs.display())))?;
+        if !held.is_file() || is_symlink_or_reparse(&held) || !same_file(&meta, &held) {
+            return Err(untrusted(path, "changed while it was being opened"));
+        }
+        let open_path = Self::reopen_path(&file, abs)?;
+        Ok(Self {
+            _file: file,
+            open_path,
+        })
+    }
+
+    #[cfg(unix)]
+    fn open_handle(abs: &Path) -> std::result::Result<File, MediaTakeError> {
+        File::open(abs).map_err(|e| container_err(format!("{}: {e}", abs.display())))
+    }
+
+    /// Opens the reparse point itself rather than its target, and shares only
+    /// reading, so the file cannot be written, renamed or deleted while pinned.
+    #[cfg(windows)]
+    fn open_handle(abs: &Path) -> std::result::Result<File, MediaTakeError> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(abs)
+            .map_err(|e| container_err(format!("{}: {e}", abs.display())))
+    }
+
+    /// The kernel's link to the open file description: opening it yields the
+    /// pinned inode even if the original path is replaced on disk.
+    #[cfg(unix)]
+    fn reopen_path(file: &File, _abs: PathBuf) -> std::result::Result<PathBuf, MediaTakeError> {
+        use std::os::fd::AsRawFd;
+        let dir = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let link = PathBuf::from(format!("{dir}/{}", file.as_raw_fd()));
+        let via = std::fs::metadata(&link)
+            .map_err(|e| container_err(format!("{}: {e}", link.display())))?;
+        let held = file
+            .metadata()
+            .map_err(|e| container_err(format!("{}: {e}", link.display())))?;
+        if !same_file(&via, &held) {
+            return Err(container_err(format!(
+                "{} does not reopen the pinned file",
+                link.display()
+            )));
+        }
+        Ok(link)
+    }
+
+    /// The share mode of the held handle keeps this path bound to the file.
+    #[cfg(windows)]
+    fn reopen_path(_file: &File, abs: PathBuf) -> std::result::Result<PathBuf, MediaTakeError> {
+        Ok(abs)
+    }
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Stable Rust exposes no file ID on Windows; the reparse-point open and the
+/// share mode guarantee the identity instead. Size and write time still catch
+/// a swap between the check and the open.
+#[cfg(windows)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len() && a.modified().ok() == b.modified().ok()
 }
 
 fn sample_to_exact_pcm16(
@@ -255,11 +404,13 @@ impl Project {
     /// into a new stereo 48 kHz PCM16 take.
     ///
     /// Placement, track naming, and project capacity are validated through `Project::added`
-    /// before opening the media file or collecting audio. The container is opened once
-    /// through the isolated [`CodecRegistry::royalty_free_only`] software registry (never
-    /// probing GPU/OS decoders), decoded sequentially from frame 0 while bounded by
-    /// `request.limits`, and published to the project only after the full requested range
-    /// decodes losslessly. Any error leaves the project unchanged.
+    /// before opening the media file or collecting audio. The path must name a regular file
+    /// with no `..` components, symbolic links, or Windows reparse points at any level, and
+    /// is pinned by an open file handle so FFmpeg opens the validated file directly. The
+    /// container is opened once through the isolated [`CodecRegistry::royalty_free_only`]
+    /// software registry (never probing GPU/OS decoders), decoded sequentially from frame 0
+    /// while bounded by `request.limits`, and published to the project only after the full
+    /// requested range decodes losslessly. Any error leaves the project unchanged.
     pub fn import_flac_take(
         &mut self,
         request: FlacTakeRequest<'_>,
@@ -283,6 +434,9 @@ impl Project {
             .check_audio(STEREO_CHANNELS, RATE, range.end, PCM16_BYTES_PER_FRAME)
             .map_err(MediaTakeError::LimitsExceeded)?;
 
+        // Pin the validated regular file so FFmpeg opens the verified identity directly.
+        let pin = PinnedFile::open(request.path)?;
+
         let registry = CodecRegistry::royalty_free_only();
         let options = StreamReaderOptions {
             stream_index: Some(request.stream_index),
@@ -291,7 +445,7 @@ impl Project {
         };
         let mut reader = AudioStreamReader::open_with_registry(
             &registry,
-            request.path,
+            &pin.open_path,
             &request.limits,
             options,
         )
@@ -489,5 +643,130 @@ mod tests {
                 format: AudioSampleFormat::F32,
             })
         );
+    }
+
+    #[test]
+    fn pinned_file_preserves_identity_through_ffmpeg_open_after_path_replacement() {
+        use mediaio::codec::AudioStreamConfig;
+        use mediaio::pipeline::MediaStreamWriter;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "broadsword_daw_media_take_pin_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let registry = CodecRegistry::royalty_free_only();
+        let write_flac = |path: &Path, sample: [i16; 2]| {
+            let mut bytes = Vec::with_capacity(64 * 4);
+            for _ in 0..64 {
+                bytes.extend_from_slice(&sample[0].to_le_bytes());
+                bytes.extend_from_slice(&sample[1].to_le_bytes());
+            }
+            let cfg = AudioStreamConfig::encode(
+                AudioCodec::Flac,
+                RATE,
+                STEREO_CHANNELS,
+                AudioSampleFormat::I16,
+            );
+            let mut writer = MediaStreamWriter::create_with_registry(
+                &registry,
+                path,
+                Some("matroska"),
+                None,
+                Some(&cfg),
+            )
+            .expect("create FLAC writer");
+            writer
+                .write_audio(&AudioBuffer {
+                    sample_rate: RATE,
+                    channels: STEREO_CHANNELS,
+                    format: AudioSampleFormat::I16,
+                    data: bytes,
+                })
+                .expect("write FLAC audio");
+            writer.finish().expect("finish FLAC file");
+        };
+
+        let first = dir.join("first.mkv");
+        let second = dir.join("second.mkv");
+        write_flac(&first, [1_234, -1_234]);
+        write_flac(&second, [5_678, -5_678]);
+
+        let pin = PinnedFile::open(&first).expect("pin validated regular file");
+
+        let replaced = std::fs::rename(&second, &first);
+        #[cfg(windows)]
+        assert!(replaced.is_err(), "pinned file must not be replaceable");
+        #[cfg(unix)]
+        replaced.expect("rename over pinned path");
+
+        let limits = DecodeLimits::standard_4k();
+        let read_first_frame = |open_path: &Path| -> [i16; 2] {
+            let mut reader = AudioStreamReader::open_with_registry(
+                &registry,
+                open_path,
+                &limits,
+                StreamReaderOptions {
+                    stream_index: Some(0),
+                    policy: None,
+                    backend: None,
+                },
+            )
+            .expect("open pinned path via FFmpeg");
+            let mut buf = AudioBuffer {
+                sample_rate: RATE,
+                channels: STEREO_CHANNELS,
+                format: AudioSampleFormat::I16,
+                data: Vec::new(),
+            };
+            assert!(
+                reader
+                    .read_audio_into(&mut buf)
+                    .expect("decode pinned FLAC")
+            );
+            let bps = buf.format.bytes_per_sample();
+            let bpf = usize::from(STEREO_CHANNELS) * bps;
+            assert!(buf.data.len() >= bpf);
+            [
+                sample_to_exact_pcm16(buf.format, &buf.data[..bps], 0, 0).expect("left"),
+                sample_to_exact_pcm16(buf.format, &buf.data[bps..bpf], 0, 1).expect("right"),
+            ]
+        };
+
+        assert_eq!(
+            read_first_frame(&pin.open_path),
+            [1_234, -1_234],
+            "FFmpeg must decode the pinned file even after the original path was replaced"
+        );
+
+        #[cfg(unix)]
+        {
+            let third = dir.join("third.mkv");
+            write_flac(&third, [9_012, -9_012]);
+            std::fs::remove_file(&first).expect("remove replaced path");
+            std::os::unix::fs::symlink(&third, &first).expect("symlink replaced path");
+            assert_eq!(
+                read_first_frame(&pin.open_path),
+                [1_234, -1_234],
+                "FFmpeg must still decode the pinned inode after the path became a symlink"
+            );
+            assert!(matches!(
+                PinnedFile::open(&first),
+                Err(MediaTakeError::UntrustedPath(_))
+            ));
+        }
     }
 }
