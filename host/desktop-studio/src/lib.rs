@@ -10,6 +10,7 @@ pub mod compositing;
 pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
+pub mod daw_workspace;
 pub mod dcc_lookdev;
 pub mod dcc_stage;
 pub mod debug_panel;
@@ -222,6 +223,7 @@ pub struct DesktopStudioApp {
     eda_board_doc: Option<eda_board_doc::EdaBoardDocument>,
     mix: Option<audio_mix::AudioMix>,
     last_mix: Option<PathBuf>,
+    daw_ws: Option<Box<daw_workspace::DawWorkspace>>,
     cut_editor: Option<media_cut::CutEditor>,
     last_cut_dir: Option<PathBuf>,
     notebook: Option<sim_notebook::Editor>,
@@ -415,6 +417,7 @@ impl DesktopStudioApp {
             eda_board_doc: None,
             mix: None,
             last_mix: None,
+            daw_ws: None,
             cut_editor: None,
             last_cut_dir: None,
             close_prompt: Default::default(),
@@ -1639,6 +1642,16 @@ impl DesktopStudioApp {
                 out.executed_commands += 1;
                 continue;
             }
+            if tokens[0].starts_with("daw_") || tokens == ["query", "daw"] {
+                let reply = self
+                    .daw_command(line)
+                    .map_err(|e| format!("script line {line_no}: {e}"))?;
+                if tokens[0] == "query" {
+                    out.queries.push(("daw".into(), reply));
+                }
+                out.executed_commands += 1;
+                continue;
+            }
             if tokens[0].starts_with("graph_") || tokens == ["query", "graph"] {
                 if let Some(result) = self.graph_script(&tokens)
                     .map_err(|e| format!("script line {line_no}: {e}"))?
@@ -2434,6 +2447,9 @@ impl DesktopStudioApp {
         if self.showing_mix() {
             return self.mix_action(action);
         }
+        if self.showing_daw_workspace() && !matches!(action, ModeUiAction::AudioDaw(_)) {
+            return Err("Close DAW v2 Workspace or switch Studio first".into());
+        }
         if self.mix.is_some() && matches!(action,
             ModeUiAction::AudioToggleMute(_) | ModeUiAction::AudioAdjustSelectedGain(_)
             | ModeUiAction::AudioSelectNextTrack | ModeUiAction::AudioAdjustBpm(_)
@@ -2953,6 +2969,7 @@ impl DesktopStudioApp {
             }
             ModeUiAction::AudioOpenMix | ModeUiAction::AudioRenderMix
             | ModeUiAction::AudioCloseMix => return self.mix_action(action),
+            ModeUiAction::AudioDaw(sub) => return self.daw_action(sub),
             ModeUiAction::AudioTogglePlay => {
                 self.workspace.interactive.audio.toggle_play();
                 self.mode_status = if self.workspace.interactive.audio.playing {
@@ -3263,6 +3280,10 @@ impl DesktopStudioApp {
                 self.mode_status = format!("Mix error: {message}");
                 Ok(())
             }
+            Err(message) if matches!(action, ModeUiAction::AudioDaw(_)) => {
+                self.mode_status = format!("DAW error: {message}");
+                Ok(())
+            }
             Err(message) if self.showing_eda() => {
                 self.mode_status = format!("Board error: {message}");
                 Ok(())
@@ -3376,6 +3397,8 @@ impl DesktopStudioApp {
             media_cut::hit(x, y)
         } else if self.showing_mix() {
             audio_mix::AudioMix::hit(x, y)
+        } else if self.showing_daw_workspace() {
+            daw_workspace::hit(x, y).map(ModeUiAction::AudioDaw)
         } else if self.showing_study() {
             study_panel::StudyPanel::hit(x, y).map(ModeUiAction::StudyCommand)
         } else if self.showing_sim_suite() {
@@ -4187,6 +4210,9 @@ impl DesktopStudioApp {
         if self.showing_mix() {
             return Err("Return to the pattern before running a preset".into());
         }
+        if self.showing_daw_workspace() {
+            return Err("Return to the pattern before running a preset".into());
+        }
         if self.showing_study() {
             return Err("Return to CAD before running a preset".into());
         }
@@ -4332,7 +4358,8 @@ impl DesktopStudioApp {
             || self.showing_notebook()
             || self.showing_habit()
             || self.showing_material()
-            || self.showing_sim_suite())
+            || self.showing_sim_suite()
+            || self.showing_daw_workspace())
             && y >= 52
         {
             return None; // These panels cover the bottom view shortcuts.
@@ -4357,7 +4384,7 @@ impl DesktopStudioApp {
         if self.showing_notebook() && self.notebook_event(ev)? {
             return Ok(true);
         }
-        if self.showing_cut() || self.showing_mix() {
+        if self.showing_cut() || self.showing_mix() || self.showing_daw_workspace() {
             match ev {
                 HostEvent::SelectStudio(_) | HostEvent::FunctionKey(_) | HostEvent::Click { .. }
                 | HostEvent::Close => {}
@@ -4875,7 +4902,13 @@ impl DesktopStudioApp {
         }
         self.poll_debug_panel();
         self.poll_dev_cargo();
-        if self.showing_eda() || self.showing_mix() || self.showing_cut() || self.showing_habit() || self.showing_material() {
+        if self.showing_eda()
+            || self.showing_mix()
+            || self.showing_daw_workspace()
+            || self.showing_cut()
+            || self.showing_habit()
+            || self.showing_material()
+        {
             self.verify_invariants()?;
             self.frame_index += 1;
             return self.render_current_frame();
@@ -4990,6 +5023,13 @@ impl DesktopStudioApp {
             self.compose_current_frame(&camera_view);
             if let Some(mix) = &self.mix {
                 mix.present(&mut self.framebuffer, &self.mode_status);
+            }
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
+        if self.showing_daw_workspace() {
+            self.compose_current_frame(&camera_view);
+            if let Some(daw) = &self.daw_ws {
+                daw.present(&mut self.framebuffer, &self.mode_status);
             }
             return Ok(self.framebuffer.fnv1a_hash());
         }

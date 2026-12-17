@@ -2,6 +2,7 @@
 
 pub mod audio_out;
 pub mod level;
+pub mod profile;
 pub mod studio_bridges;
 pub mod units;
 
@@ -18,6 +19,9 @@ pub use studio_bridges::{
     export_glb_textured_bytes, export_parametric_gcode, export_parametric_step_ap214,
     export_pcb_excellon_drl, export_pcb_gerber_rs274x, generate_synthetic_dem_ascii,
     import_glb_mesh_bytes, step_brep_summary,
+};
+pub use profile::{
+    BeamStudy, PartProfile, ProfileMassProperties, SectionProperties, cantilever_beam_fem,
 };
 
 use std::collections::BTreeMap;
@@ -142,6 +146,10 @@ pub enum PartGeometry {
     BoundsProxy,
     /// Keep the CAD export, but never substitute its bounds for its shape.
     UnsupportedBrep,
+    /// A validated `profile::PartProfile` extrusion (L bracket, hollow tube).
+    /// Mass properties come from the section; the rigid-body collider is the
+    /// axis-aligned bounds. Boxes keep `RectangularBox`.
+    ExtrudedProfile,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +344,7 @@ impl LiveDocument {
         step: &[u8],
     ) -> Result<PhysicalAssetRecord, LiveLinkError> {
         if step.is_empty() || geometry == PartGeometry::BoundsProxy
+            || geometry == PartGeometry::ExtrudedProfile
             || (geometry == PartGeometry::RectangularBox && mesh != (8, 12))
         {
             return Err(LiveLinkError::InvalidPhysics("invalid B-rep descriptor".into()));
@@ -394,6 +403,7 @@ impl LiveDocument {
             PartGeometry::RectangularBox => "rectangular_box",
             PartGeometry::BoundsProxy => "bounds_proxy",
             PartGeometry::UnsupportedBrep => "unsupported_brep",
+            PartGeometry::ExtrudedProfile => "extruded_profile",
         };
         meta.insert("geometry".into(), model.into());
         meta.insert("physics_model".into(), if geometry == PartGeometry::RectangularBox {
@@ -612,7 +622,7 @@ impl LiveDocument {
     pub fn spawn_bound_game_body(&self, part_id: &str) -> Result<BoundGameBody, LiveLinkError> {
         let desc = self.spawn_game_body(part_id)?;
         let part = &self.parts[part_id];
-        if part.geometry != PartGeometry::RectangularBox {
+        if !matches!(part.geometry, PartGeometry::RectangularBox | PartGeometry::ExtrudedProfile) {
             return Err(LiveLinkError::InvalidPhysics("body requires a rectangular solid".into()));
         }
         Ok(BoundGameBody { part: part.clone(), frame: SpatialFrame::rigid_body(), desc })
@@ -631,5 +641,205 @@ impl LiveDocument {
 
     pub fn part_count(&self) -> usize {
         self.parts.len()
+    }
+}
+
+/// One committed multi-profile revision: the CAD source, its FEM study and the
+/// versions a later sync must name to supersede it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileSync {
+    pub part: PhysicalAssetRecord,
+    pub profile: PartProfile,
+    pub load_kn: f64,
+    pub study: BeamStudy,
+    /// `AssetDb` version of `live://cad/<part>` after this sync.
+    pub source_version: u64,
+    /// SHA-256 of the CAD payload, also recorded as `source_sha256` on the FEM asset.
+    pub source_sha256: String,
+    /// `AssetDb` version of `live://fem/<part>` after this sync.
+    pub fem_version: u64,
+}
+
+impl LiveDocument {
+    /// Publish a profile revision and its cantilever study as one atomic update.
+    ///
+    /// `expected_source_version` is the CAD source version the caller last saw:
+    /// `None` creates a new part, `Some(v)` supersedes exactly version `v`. Any
+    /// rejection (stale version, invalid profile, material, `load_kn` or NaN)
+    /// leaves the document, its assets and the previous revision unchanged.
+    ///
+    /// `PartProfile::Box` publishes through the v1 `publish_cad_part` path, so
+    /// its record, payload and rigid body are those of a v1 box.
+    pub fn sync_part_profile(
+        &mut self,
+        part_id: &str,
+        expected_source_version: Option<u64>,
+        profile: &PartProfile,
+        material: MaterialSpec,
+        load_kn: f64,
+    ) -> Result<ProfileSync, LiveLinkError> {
+        if self.in_transaction() {
+            return Err(LiveLinkError::InvalidPhysics(
+                "commit open transactions before a profile sync".into(),
+            ));
+        }
+        // Solve first: a rejected study never reaches the staged document.
+        let study = profile::cantilever_beam_fem(profile, &material, load_kn)?;
+        let current = self.get_part(part_id).map(|p| p.source.version);
+        if current != expected_source_version {
+            return Err(LiveLinkError::InvalidPhysics(format!(
+                "stale profile revision: expected source version {expected_source_version:?}, found {current:?}"
+            )));
+        }
+        let profile = *profile;
+        self.stage_update(|doc| {
+            let part = if let PartProfile::Box { dims_m } = profile {
+                let (v, t) = profile.mesh_counts();
+                doc.publish_cad_part(part_id, dims_m, material, v, t)?
+            } else {
+                doc.publish_profile_part(part_id, &profile, material)?
+            };
+            let part = doc.attach_verified(
+                part,
+                study.payload.clone(),
+                profile::PROFILE_LOAD_CASE,
+                profile::PROFILE_MODAL_MODEL,
+            )?;
+            let fem = part
+                .fem_asset
+                .as_ref()
+                .ok_or_else(|| LiveLinkError::InvalidPhysics("missing FEM asset".into()))?;
+            Ok(ProfileSync {
+                source_version: part.source.version,
+                source_sha256: part.source.payload_sha256.clone(),
+                fem_version: fem.version,
+                part,
+                profile,
+                load_kn,
+                study,
+            })
+        })
+    }
+
+    fn publish_profile_part(
+        &mut self,
+        pid: &str,
+        profile: &PartProfile,
+        material: MaterialSpec,
+    ) -> Result<PhysicalAssetRecord, LiveLinkError> {
+        if pid.trim().is_empty() {
+            return Err(LiveLinkError::EmptyPartId);
+        }
+        profile.validate()?;
+        material.validate()?;
+        if material.name.trim().is_empty() || material.name.contains([';', '\n', '\r', '\0']) {
+            return Err(LiveLinkError::InvalidPhysics(
+                "missing physical description".into(),
+            ));
+        }
+        let uri = format!("live://cad/{pid}");
+        if let Some(old) = self.parts.get(pid) {
+            self.verified_part(pid)?;
+            if old.simulation_owned {
+                return Err(LiveLinkError::InvalidPhysics(
+                    "CAD and simulation ownership conflict".into(),
+                ));
+            }
+        } else if self.db.get_by_uri(&uri).is_some() {
+            return Err(LiveLinkError::InvalidPhysics(
+                "CAD source URI already occupied".into(),
+            ));
+        }
+        let mp = profile.mass_properties(&material);
+        if ![
+            mp.volume_m3,
+            mp.mass_kg,
+            mp.inertia_diag[0],
+            mp.inertia_diag[1],
+            mp.inertia_diag[2],
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Err(LiveLinkError::InvalidPhysics(
+                "invalid profile mass or inertia".into(),
+            ));
+        }
+        let (mesh_vertices, mesh_triangles) = profile.mesh_counts();
+        let dimensions_m = profile.bounds_m();
+        let rev = self.parts.get(pid).map_or(1, |r| r.revision + 1);
+        let frame = SpatialFrame::rigid_body();
+        let mut meta = BTreeMap::new();
+        for (k, v) in [
+            ("geometry", "extruded_profile".to_string()),
+            ("physics_model", "extruded_section".into()),
+            ("profile", profile.kind_name().into()),
+            ("profile_schema", "1".into()),
+            ("simulation_owned", "false".into()),
+            ("mesh_vertices", mesh_vertices.to_string()),
+            ("mesh_triangles", mesh_triangles.to_string()),
+            ("origin", "Centered".into()),
+            ("source_origin", format!("{:?}", frame.origin)),
+            ("friction_coeff", material.friction_coeff.to_string()),
+            ("restitution_coeff", material.restitution_coeff.to_string()),
+            ("material", material.name.clone()),
+            ("mass_kg", mp.mass_kg.to_string()),
+            ("geometry_revision", rev.to_string()),
+            ("youngs_modulus_pa", material.youngs_modulus_pa.to_string()),
+            ("density_kg_m3", material.density_kg_m3.to_string()),
+            ("poisson_ratio", material.poisson_ratio.to_string()),
+            ("yield_strength_pa", material.yield_strength_pa.to_string()),
+            ("unit", LengthUnit::Meters.as_str().into()),
+            ("up_axis", UpAxis::YUp.as_str().into()),
+            ("source_unit", frame.unit.as_str().into()),
+            ("source_up_axis", frame.up_axis.as_str().into()),
+        ] {
+            meta.insert(k.to_string(), v);
+        }
+        let [lx, ly, lz] = dimensions_m;
+        let payload = format!(
+            "part={pid};{};dims_m={lx},{ly},{lz};mass={};mat={};unit=m;up=Y;E_pa={};nu={};rho={};yield_pa={};friction={};restitution={};geometry=extruded_profile;revision={rev}",
+            profile.canonical_text(),
+            mp.mass_kg,
+            material.name,
+            material.youngs_modulus_pa,
+            material.poisson_ratio,
+            material.density_kg_m3,
+            material.yield_strength_pa,
+            material.friction_coeff,
+            material.restitution_coeff
+        )
+        .into_bytes();
+        let asset_id = self.db.upsert(uri, AssetKind::BrepPart, payload, meta);
+        let rec = PhysicalAssetRecord {
+            part_id: pid.into(),
+            revision: rev,
+            geometry_revision: rev,
+            simulation_owned: false,
+            source: self
+                .db
+                .source_revision(asset_id)
+                .map_err(|e| LiveLinkError::InvalidPhysics(e.to_string()))?,
+            geometry: PartGeometry::ExtrudedProfile,
+            fem_asset: None,
+            asset_id,
+            mesh_vertices,
+            mesh_triangles,
+            source_frame: frame,
+            dimensions_m,
+            phys: PhysicalProperties {
+                unit: LengthUnit::Meters,
+                up_axis: UpAxis::YUp,
+                mass_kg: mp.mass_kg,
+                center_of_mass: mp.center_of_mass,
+                inertia_diag: mp.inertia_diag,
+                inertia_off_diag: mp.inertia_off_diag,
+                volume_m3: mp.volume_m3,
+                material,
+            },
+            fem: None,
+        };
+        self.parts.insert(pid.into(), rec.clone());
+        Ok(rec)
     }
 }

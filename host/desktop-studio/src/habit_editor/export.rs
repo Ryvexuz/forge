@@ -82,9 +82,10 @@ impl DesktopStudioApp {
             .saved_run
             .as_deref()
             .ok_or("Finish the trail, stop play and Save Copy first")?;
-        let (layout, kit, recording, n) = Kit::open(root)?;
+        let (layout, ext, kit, recording, n) = Kit::open(root)?;
         if e.slot != n
             || e.current() != &layout
+            || e.ext != ext
             || e.kit.as_ref().map(|k| k.art.to_text()) != Some(kit.art.to_text())
             || recording.as_deref() != Some(run)
         {
@@ -92,7 +93,7 @@ impl DesktopStudioApp {
         }
         let music = soundtrack(root)?;
         layout
-            .build(kit.hero)?
+            .build_with_ext(kit.hero, &ext)?
             .write_portable_source(&kit.doc, &music, run, dest)
     }
 
