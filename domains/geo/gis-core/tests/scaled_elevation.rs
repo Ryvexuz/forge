@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use foundation::json::{JsonValue, parse_json};
 use gis_core::gdal_native::{GdalDataType, GdalRuntime, RasterSpec};
 use gis_core::{BandCalibration, CalibratedGeoRaster, CrsTransform, GeoRaster, GisError};
 
@@ -37,272 +37,6 @@ fn test_data_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_data")
 }
 
-/// Minimal std-only JSON AST for exact cross-checking of staged `gdalinfo -json` output.
-#[derive(Debug, Clone, PartialEq)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(BTreeMap<String, JsonValue>),
-}
-
-impl JsonValue {
-    fn parse(input: &str) -> Result<Self, String> {
-        let mut p = JsonParser {
-            bytes: input.as_bytes(),
-            pos: 0,
-        };
-        let val = p.parse_value()?;
-        p.skip_ws();
-        if p.pos != p.bytes.len() {
-            return Err(format!("trailing JSON bytes at offset {}", p.pos));
-        }
-        Ok(val)
-    }
-
-    fn get(&self, key: &str) -> Option<&JsonValue> {
-        match self {
-            Self::Object(map) => map.get(key),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            Self::Array(items) => Some(items),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Number(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b't') => {
-                self.expect_literal(b"true")?;
-                Ok(JsonValue::Bool(true))
-            }
-            Some(b'f') => {
-                self.expect_literal(b"false")?;
-                Ok(JsonValue::Bool(false))
-            }
-            Some(b'n') => {
-                self.expect_literal(b"null")?;
-                Ok(JsonValue::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => self.parse_number().map(JsonValue::Number),
-            other => Err(format!(
-                "unexpected JSON byte {:?} at offset {}",
-                other.map(char::from),
-                self.pos
-            )),
-        }
-    }
-
-    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("expected literal at offset {}", self.pos))
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(format!("expected ':' at offset {}", self.pos));
-            }
-            self.pos += 1;
-            let val = self.parse_value()?;
-            map.insert(key, val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
-            }
-        }
-        Ok(JsonValue::Object(map))
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
-            }
-        }
-        Ok(JsonValue::Array(items))
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        if self.peek() != Some(b'"') {
-            return Err(format!("expected '\"' at offset {}", self.pos));
-        }
-        self.pos += 1;
-        let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    if self.pos >= self.bytes.len() {
-                        return Err("unterminated escape sequence".into());
-                    }
-                    let esc = self.bytes[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if self.bytes[self.pos..].starts_with(b"\\u") {
-                                    self.pos += 2;
-                                    let low = self.parse_hex4()?;
-                                    let combined = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                    let ch = char::from_u32(combined)
-                                        .ok_or_else(|| "invalid unicode surrogate".to_string())?;
-                                    out.push(ch);
-                                } else {
-                                    return Err("unpaired high unicode surrogate".into());
-                                }
-                            } else {
-                                let ch = char::from_u32(code as u32)
-                                    .ok_or_else(|| "invalid unicode scalar".to_string())?;
-                                out.push(ch);
-                            }
-                        }
-                        other => return Err(format!("invalid escape \\{}", other as char)),
-                    }
-                }
-                _ => {
-                    let start = self.pos - 1;
-                    let s = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
-                    let ch = s
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unexpected EOF".to_string())?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
-            }
-        }
-        Err("unterminated JSON string".into())
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
-            return Err("truncated \\uXXXX escape".into());
-        }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|e| format!("invalid hex escape: {e}"))?;
-        self.pos += 4;
-        u16::from_str_radix(hex, 16).map_err(|e| format!("invalid hex digits {hex}: {e}"))
-    }
-
-    fn parse_number(&mut self) -> Result<f64, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|e| format!("invalid UTF-8 in number: {e}"))?;
-        slice
-            .parse::<f64>()
-            .map_err(|e| format!("invalid JSON number {slice:?}: {e}"))
-    }
-}
-
 fn run_staged_gdalinfo_json(rt: GdalRuntime, path: &Path) -> JsonValue {
     let gdalinfo = rt
         .find_staged_tool("gdalinfo")
@@ -333,7 +67,7 @@ fn run_staged_gdalinfo_json(rt: GdalRuntime, path: &Path) -> JsonValue {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).expect("gdalinfo -json stdout UTF-8");
-    JsonValue::parse(&stdout)
+    parse_json(&stdout)
         .unwrap_or_else(|e| panic!("failed to parse gdalinfo -json output ({e}): {stdout}"))
 }
 
@@ -1116,4 +850,485 @@ fn existing_rainier_synthetic_fixture_regression_matches_raw_georaster() {
         calibrated.sample_wgs84(lon, lat).expect("calibrated wgs84"),
         raw.sample_wgs84(lon, lat).expect("raw wgs84")
     );
+}
+
+struct TypedFixtureSpec<'a> {
+    width: i32,
+    height: i32,
+    data_type: GdalDataType,
+    geo_transform: [f64; 6],
+    epsg: i32,
+    nodata: Option<f64>,
+    scale: Option<f64>,
+    offset: Option<f64>,
+    unit_type: Option<&'a str>,
+    pixels_f64: &'a [f64],
+}
+
+fn write_projected_typed_geotiff(rt: GdalRuntime, path: &Path, spec: TypedFixtureSpec<'_>) {
+    let mut ds = rt
+        .create_raster(
+            "GTiff",
+            path,
+            RasterSpec {
+                width: spec.width,
+                height: spec.height,
+                bands: 1,
+                data_type: spec.data_type,
+            },
+            &["COMPRESS=NONE"],
+        )
+        .expect("create typed GeoTIFF");
+    let srs = rt.srs_from_epsg(spec.epsg).expect("create projected SRS");
+    ds.set_spatial_ref(&srs).expect("set spatial ref");
+    ds.set_geo_transform(&spec.geo_transform)
+        .expect("set geotransform");
+    {
+        let mut band = ds.band(1).expect("band 1");
+        if let Some(nd) = spec.nodata {
+            band.set_nodata_value(nd).expect("set nodata");
+        }
+        if let Some(s) = spec.scale {
+            band.set_scale(s).expect("set band scale");
+        }
+        if let Some(o) = spec.offset {
+            band.set_offset(o).expect("set band offset");
+        }
+        if let Some(u) = spec.unit_type {
+            band.set_unit_type(u).expect("set band unit type");
+        }
+        band.write_f64(0, 0, spec.width, spec.height, spec.pixels_f64)
+            .expect("write pixels");
+    }
+    ds.flush_cache().expect("flush typed GeoTIFF");
+    ds.close().expect("close typed GeoTIFF");
+}
+
+#[test]
+fn calibrated_int32_and_uint32_adjacent_to_nodata_are_preserved_and_raw_stays_untouched() {
+    let rt = GdalRuntime::global().expect("init staged GDAL runtime");
+    let tmp = TempDir::new("int32_nodata_adj");
+    let gt = [500_000.0, 10.0, 0.0, 5_000_000.0, 0.0, -10.0];
+
+    // 1. Int32 GeoTIFF with nodata = i32::MAX (2147483647) and valid adjacent cells
+    //    2147483644 and 2147483646. With raw tolerance (2147483647 * 1e-6 ~= 2147.48),
+    //    raw GeoRaster::is_nodata discards 2147483646, whereas CalibratedGeoRaster uses
+    //    exact integer nodata equality.
+    let i32_tif = tmp.path().join("int32_adjacent_nodata.tif");
+    let scale = 0.5;
+    let offset = -1_073_741_820.0;
+    write_projected_typed_geotiff(
+        rt,
+        &i32_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Int32,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(i32::MAX as f64),
+            scale: Some(scale),
+            offset: Some(offset),
+            unit_type: Some("metre"),
+            pixels_f64: &[
+                (i32::MAX - 3) as f64, // 2147483644 -> 2.0
+                (i32::MAX - 1) as f64, // 2147483646 -> 3.0
+                (i32::MAX - 1) as f64, // 2147483646 -> 3.0
+                i32::MAX as f64,       // 2147483647 -> None (exact nodata)
+            ],
+        },
+    );
+
+    let info = run_staged_gdalinfo_json(rt, &i32_tif);
+    let band1 = gdalinfo_band(&info, 0);
+    assert_eq!(band1.get("type").and_then(JsonValue::as_str), Some("Int32"));
+    assert_eq!(
+        band1.get("noDataValue").and_then(JsonValue::as_f64),
+        Some(2_147_483_647.0)
+    );
+
+    let calibrated = CalibratedGeoRaster::open(&i32_tif).expect("open Int32 calibrated raster");
+    assert_eq!(calibrated.source_data_type(), GdalDataType::Int32);
+    assert_eq!(calibrated.raw_nodata(), Some(2_147_483_647.0));
+
+    // Exact calibrated values preserved for adjacent valid Int32 cells; exact nodata rejected.
+    assert_eq!(calibrated.value_at(0, 0), Some(2.0));
+    assert_eq!(calibrated.value_at(1, 0), Some(3.0));
+    assert_eq!(calibrated.value_at(0, 1), Some(3.0));
+    assert_eq!(calibrated.value_at(1, 1), None);
+    assert_eq!(calibrated.min_max_value(), Some((2.0, 3.0)));
+
+    // Bilinear interpolation along valid row 0 (between 2147483644 -> 2.0 and 2147483646 -> 3.0).
+    let (c00_x, c00_y) = calibrated.cell_center(0, 0);
+    let (c10_x, c10_y) = calibrated.cell_center(1, 0);
+    let mid = calibrated
+        .sample_bilinear(0.5 * (c00_x + c10_x), 0.5 * (c00_y + c10_y))
+        .expect("calibrated bilinear midpoint between adjacent Int32 cells");
+    assert!((mid - 2.5).abs() < 1e-12, "expected 2.5, got {mid}");
+
+    // Touching the exact nodata cell (1, 1) still poisons bilinear interpolation.
+    let (nd_x, nd_y) = calibrated.cell_center(1, 1);
+    assert_eq!(calibrated.sample_bilinear(nd_x, nd_y), None);
+    assert_eq!(
+        calibrated.sample_bilinear(0.5 * (c00_x + nd_x), 0.5 * (c00_y + nd_y)),
+        None
+    );
+
+    // Existing raw GeoRaster behavior remains completely untouched.
+    let raw_direct = GeoRaster::open(&i32_tif).expect("open Int32 raw raster");
+    assert_eq!(calibrated.raw_raster(), &raw_direct);
+    assert_eq!(raw_direct.elev_at(1, 0), None);
+    assert_eq!(raw_direct.min_max_elevation(), None);
+
+    // 2. UInt32 GeoTIFF with nodata = u32::MAX (4294967295) and valid adjacent 4294967294.
+    let u32_tif = tmp.path().join("uint32_adjacent_nodata.tif");
+    write_projected_typed_geotiff(
+        rt,
+        &u32_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::UInt32,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(u32::MAX as f64),
+            scale: Some(1.0),
+            offset: Some(-4_294_967_290.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[
+                (u32::MAX - 3) as f64, // -> 2.0
+                (u32::MAX - 1) as f64, // -> 4.0
+                (u32::MAX - 2) as f64, // -> 3.0
+                u32::MAX as f64,       // -> None
+            ],
+        },
+    );
+    let cal_u32 = CalibratedGeoRaster::open(&u32_tif).expect("open UInt32 calibrated raster");
+    assert_eq!(cal_u32.source_data_type(), GdalDataType::UInt32);
+    assert_eq!(cal_u32.value_at(0, 0), Some(2.0));
+    assert_eq!(cal_u32.value_at(1, 0), Some(4.0));
+    assert_eq!(cal_u32.value_at(0, 1), Some(3.0));
+    assert_eq!(cal_u32.value_at(1, 1), None);
+    assert_eq!(cal_u32.min_max_value(), Some((2.0, 4.0)));
+}
+
+#[test]
+fn calibrated_infinite_and_nan_nodata_preserve_all_finite_cells() {
+    let rt = GdalRuntime::global().expect("init staged GDAL runtime");
+    let tmp = TempDir::new("inf_nodata");
+    let gt = [500_000.0, 10.0, 0.0, 5_000_000.0, 0.0, -10.0];
+
+    // 1. Float64 GeoTIFF with +inf nodata: finite cells must be preserved (previously rejected
+    //    because tol = inf made (value - inf).abs() <= inf true for every finite value).
+    let pos_inf_tif = tmp.path().join("f64_pos_inf_nodata.tif");
+    write_projected_typed_geotiff(
+        rt,
+        &pos_inf_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float64,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(f64::INFINITY),
+            scale: Some(0.5),
+            offset: Some(10.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[10.0, 20.0, 30.0, f64::INFINITY],
+        },
+    );
+
+    let cal_pos = CalibratedGeoRaster::open(&pos_inf_tif).expect("open +inf nodata Float64 raster");
+    assert_eq!(cal_pos.raw_nodata(), Some(f64::INFINITY));
+    assert_eq!(cal_pos.value_at(0, 0), Some(15.0));
+    assert_eq!(cal_pos.value_at(1, 0), Some(20.0));
+    assert_eq!(cal_pos.value_at(0, 1), Some(25.0));
+    assert_eq!(cal_pos.value_at(1, 1), None);
+    assert_eq!(cal_pos.min_max_value(), Some((15.0, 25.0)));
+
+    let (c00_x, c00_y) = cal_pos.cell_center(0, 0);
+    let (c10_x, c10_y) = cal_pos.cell_center(1, 0);
+    let mid = cal_pos
+        .sample_bilinear(0.5 * (c00_x + c10_x), 0.5 * (c00_y + c10_y))
+        .expect("bilinear midpoint on finite cells with +inf nodata");
+    assert!((mid - 17.5).abs() < 1e-12, "expected 17.5, got {mid}");
+    let (nd_x, nd_y) = cal_pos.cell_center(1, 1);
+    assert_eq!(cal_pos.sample_bilinear(nd_x, nd_y), None);
+
+    // Existing raw GeoRaster behavior remains untouched.
+    let raw_pos = GeoRaster::open(&pos_inf_tif).expect("open +inf nodata raw raster");
+    assert_eq!(cal_pos.raw_raster(), &raw_pos);
+    assert_eq!(raw_pos.elev_at(0, 0), None);
+    assert_eq!(raw_pos.min_max_elevation(), None);
+
+    // 2. Float32 GeoTIFF with -inf nodata: finite cells preserved, -inf rejected.
+    let neg_inf_tif = tmp.path().join("f32_neg_inf_nodata.tif");
+    write_projected_typed_geotiff(
+        rt,
+        &neg_inf_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float32,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(f64::NEG_INFINITY),
+            scale: Some(2.0),
+            offset: Some(-5.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[10.0, 20.0, 30.0, f64::NEG_INFINITY],
+        },
+    );
+    let cal_neg = CalibratedGeoRaster::open(&neg_inf_tif).expect("open -inf nodata Float32 raster");
+    assert_eq!(cal_neg.source_data_type(), GdalDataType::Float32);
+    assert_eq!(cal_neg.raw_nodata(), Some(f64::NEG_INFINITY));
+    assert_eq!(cal_neg.value_at(0, 0), Some(15.0));
+    assert_eq!(cal_neg.value_at(1, 0), Some(35.0));
+    assert_eq!(cal_neg.value_at(0, 1), Some(55.0));
+    assert_eq!(cal_neg.value_at(1, 1), None);
+    assert_eq!(cal_neg.min_max_value(), Some((15.0, 55.0)));
+
+    // 3. Float64 GeoTIFF with NaN nodata: finite cells preserved, NaN cell returns None.
+    let nan_tif = tmp.path().join("f64_nan_nodata.tif");
+    write_projected_typed_geotiff(
+        rt,
+        &nan_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float64,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(f64::NAN),
+            scale: Some(1.0),
+            offset: Some(5.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[1.0, 3.0, 5.0, f64::NAN],
+        },
+    );
+    let cal_nan = CalibratedGeoRaster::open(&nan_tif).expect("open NaN nodata Float64 raster");
+    assert!(cal_nan.raw_nodata().is_some_and(f64::is_nan));
+    assert_eq!(cal_nan.value_at(0, 0), Some(6.0));
+    assert_eq!(cal_nan.value_at(1, 0), Some(8.0));
+    assert_eq!(cal_nan.value_at(0, 1), Some(10.0));
+    assert_eq!(cal_nan.value_at(1, 1), None);
+    assert_eq!(cal_nan.min_max_value(), Some((6.0, 10.0)));
+}
+
+#[test]
+fn calibrated_float64_and_float32_near_nodata_use_source_type_precision() {
+    let rt = GdalRuntime::global().expect("init staged GDAL runtime");
+    let tmp = TempDir::new("float_near_nodata");
+    let gt = [500_000.0, 10.0, 0.0, 5_000_000.0, 0.0, -10.0];
+
+    // 1. Float64 valid cells within raw's 1e-6 relative tolerance of nodata (-9999.0):
+    //    |-9999.005 - (-9999.0)| = 0.005 <= 9999.0 * 1e-6 = 0.009999.
+    let f64_rel_tif = tmp.path().join("f64_near_nodata_rel.tif");
+    write_projected_typed_geotiff(
+        rt,
+        &f64_rel_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float64,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(-9999.0),
+            scale: Some(2.0),
+            offset: Some(20_000.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[-9999.005, -9998.995, -9998.5, -9999.0],
+        },
+    );
+    let cal_f64_rel =
+        CalibratedGeoRaster::open(&f64_rel_tif).expect("open Float64 relative near-nodata raster");
+    let expected_c00 = -9999.005_f64 * 2.0 + 20_000.0;
+    let expected_c10 = -9998.995_f64 * 2.0 + 20_000.0;
+    let expected_c01 = -9998.5_f64 * 2.0 + 20_000.0;
+    assert_eq!(cal_f64_rel.value_at(0, 0), Some(expected_c00));
+    assert_eq!(cal_f64_rel.value_at(1, 0), Some(expected_c10));
+    assert_eq!(cal_f64_rel.value_at(0, 1), Some(expected_c01));
+    assert_eq!(cal_f64_rel.value_at(1, 1), None);
+    assert_eq!(
+        cal_f64_rel.min_max_value(),
+        Some((expected_c00, expected_c01))
+    );
+
+    let (c00_x, c00_y) = cal_f64_rel.cell_center(0, 0);
+    let (c10_x, c10_y) = cal_f64_rel.cell_center(1, 0);
+    let mid_rel = cal_f64_rel
+        .sample_bilinear(0.5 * (c00_x + c10_x), 0.5 * (c00_y + c10_y))
+        .expect("Float64 near-nodata bilinear midpoint");
+    assert!(
+        (mid_rel - 0.5 * (expected_c00 + expected_c10)).abs() < 1e-12,
+        "expected {}, got {mid_rel}",
+        0.5 * (expected_c00 + expected_c10)
+    );
+
+    // 2. Float64 valid cell within raw's 1e-9 absolute floor of zero nodata (1e-10 vs 0.0).
+    let f64_zero_tif = tmp.path().join("f64_zero_nodata.tif");
+    write_projected_typed_geotiff(
+        rt,
+        &f64_zero_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float64,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(0.0),
+            scale: Some(1.0e10),
+            offset: Some(0.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[1.0e-10, 3.0e-10, 2.0e-10, 0.0],
+        },
+    );
+    let cal_f64_zero =
+        CalibratedGeoRaster::open(&f64_zero_tif).expect("open Float64 zero-nodata raster");
+    assert!((cal_f64_zero.value_at(0, 0).expect("valid 1e-10") - 1.0).abs() < 1e-12);
+    assert!((cal_f64_zero.value_at(1, 0).expect("valid 3e-10") - 3.0).abs() < 1e-12);
+    assert!((cal_f64_zero.value_at(0, 1).expect("valid 2e-10") - 2.0).abs() < 1e-12);
+    assert_eq!(cal_f64_zero.value_at(1, 1), None);
+    let (zmin, zmax) = cal_f64_zero.min_max_value().expect("zero-nodata extrema");
+    assert!((zmin - 1.0).abs() < 1e-12 && (zmax - 3.0).abs() < 1e-12);
+
+    // 3. Float32 1-ULP adjacent-to-nodata cell (-9999.0009765625 vs -9999.0) and near-zero
+    //    cell (1e-10_f32 vs 0.0) are preserved instead of discarded by the 1e-6/1e-9 raw tol.
+    let f32_adj = f32::from_bits((-9999.0_f32).to_bits() + 1);
+    let f32_tif = tmp.path().join("f32_1ulp_near_nodata.tif");
+    write_projected_typed_geotiff(
+        rt,
+        &f32_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float32,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(-9999.0),
+            scale: Some(1.0),
+            offset: Some(10_000.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[f64::from(f32_adj), 1.0, 2.0, -9999.0],
+        },
+    );
+    let cal_f32 = CalibratedGeoRaster::open(&f32_tif).expect("open Float32 1-ULP raster");
+    assert_eq!(cal_f32.source_data_type(), GdalDataType::Float32);
+    let expected_adj = f64::from(f32_adj) + 10_000.0;
+    assert_eq!(cal_f32.value_at(0, 0), Some(expected_adj));
+    assert_eq!(cal_f32.value_at(1, 0), Some(10_001.0));
+    assert_eq!(cal_f32.value_at(0, 1), Some(10_002.0));
+    assert_eq!(cal_f32.value_at(1, 1), None);
+    assert_eq!(cal_f32.min_max_value(), Some((expected_adj, 10_002.0)));
+
+    let f32_zero_tif = tmp.path().join("f32_zero_nodata.tif");
+    let f32_tiny: f32 = 1.0e-10;
+    write_projected_typed_geotiff(
+        rt,
+        &f32_zero_tif,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float32,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: Some(0.0),
+            scale: Some(1.0e10),
+            offset: Some(0.0),
+            unit_type: Some("metre"),
+            pixels_f64: &[f64::from(f32_tiny), 1.0, 2.0, 0.0],
+        },
+    );
+    let cal_f32_zero =
+        CalibratedGeoRaster::open(&f32_zero_tif).expect("open Float32 zero-nodata raster");
+    assert_eq!(
+        cal_f32_zero.value_at(0, 0),
+        Some(f64::from(f32_tiny) * 1.0e10)
+    );
+    assert_eq!(cal_f32_zero.value_at(1, 1), None);
+    assert_eq!(
+        cal_f32_zero.min_max_value(),
+        Some((f64::from(f32_tiny) * 1.0e10, 2.0e10))
+    );
+
+    // 4. Float32 VRT with non-binary-exact decimal nodata (-9999.1) still masks -9999.1_f32
+    //    while preserving its 1-ULP neighbor, and out-of-range / underflowing finite f64
+    //    nodata sentinels (1e100, 1e-50) never discard finite Float32 cells (including 0.0).
+    let f32_src = tmp.path().join("f32_vrt_source.tif");
+    let f32_dec_nd: f32 = -9999.1;
+    let f32_dec_adj = f32::from_bits(f32_dec_nd.to_bits() + 1);
+    write_projected_typed_geotiff(
+        rt,
+        &f32_src,
+        TypedFixtureSpec {
+            width: 2,
+            height: 2,
+            data_type: GdalDataType::Float32,
+            geo_transform: gt,
+            epsg: 32610,
+            nodata: None,
+            scale: None,
+            offset: None,
+            unit_type: None,
+            pixels_f64: &[f64::from(f32_dec_nd), f64::from(f32_dec_adj), 0.0, 20.0],
+        },
+    );
+    let src_name = f32_src
+        .file_name()
+        .expect("f32_src filename")
+        .to_string_lossy();
+
+    let dec_vrt = tmp.path().join("f32_decimal_nodata.vrt");
+    fs::write(
+        &dec_vrt,
+        format!(
+            r#"<VRTDataset rasterXSize="2" rasterYSize="2">
+  <SRS dataAxisToSRSAxisMapping="1,2">EPSG:32610</SRS>
+  <GeoTransform>500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0</GeoTransform>
+  <VRTRasterBand dataType="Float32" band="1">
+    <NoDataValue>-9999.1</NoDataValue>
+    <Scale>1.0</Scale>
+    <Offset>0.0</Offset>
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">{src_name}</SourceFilename>
+      <SourceBand>1</SourceBand>
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>
+"#
+        ),
+    )
+    .expect("write Float32 decimal-nodata VRT");
+    let cal_dec = CalibratedGeoRaster::open(&dec_vrt).expect("open Float32 decimal-nodata VRT");
+    assert_eq!(cal_dec.value_at(0, 0), None);
+    assert_eq!(cal_dec.value_at(1, 0), Some(f64::from(f32_dec_adj)));
+    assert_eq!(cal_dec.value_at(0, 1), Some(0.0));
+    assert_eq!(cal_dec.value_at(1, 1), Some(20.0));
+
+    for (tag, nd_xml) in [("overflow_f32_nd", "1e100"), ("underflow_f32_nd", "1e-50")] {
+        let edge_vrt = tmp.path().join(format!("{tag}.vrt"));
+        fs::write(
+            &edge_vrt,
+            format!(
+                r#"<VRTDataset rasterXSize="2" rasterYSize="2">
+  <SRS dataAxisToSRSAxisMapping="1,2">EPSG:32610</SRS>
+  <GeoTransform>500000.0, 10.0, 0.0, 5000000.0, 0.0, -10.0</GeoTransform>
+  <VRTRasterBand dataType="Float32" band="1">
+    <NoDataValue>{nd_xml}</NoDataValue>
+    <SimpleSource>
+      <SourceFilename relativeToVRT="1">{src_name}</SourceFilename>
+      <SourceBand>1</SourceBand>
+    </SimpleSource>
+  </VRTRasterBand>
+</VRTDataset>
+"#
+            ),
+        )
+        .expect("write Float32 edge-nodata VRT");
+        let cal_edge = CalibratedGeoRaster::open(&edge_vrt).expect("open Float32 edge-nodata VRT");
+        assert_eq!(cal_edge.value_at(0, 0), Some(f64::from(f32_dec_nd)));
+        assert_eq!(cal_edge.value_at(1, 0), Some(f64::from(f32_dec_adj)));
+        assert_eq!(cal_edge.value_at(0, 1), Some(0.0));
+        assert_eq!(cal_edge.value_at(1, 1), Some(20.0));
+    }
 }

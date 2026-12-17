@@ -1148,11 +1148,11 @@ impl CalibratedGeoRaster {
 
     /// Returns the calibrated valid value at `(col, row)` in the band's declared units.
     ///
-    /// Checks bounds, finiteness, and NODATA in raw pixel space before applying
-    /// `raw * scale + offset` once. Returns `None` if out of bounds, raw NODATA, or if the
-    /// raw or calibrated value is non-finite.
+    /// Checks bounds, finiteness, and source-data-type-aware NODATA in raw pixel space before
+    /// applying `raw * scale + offset` once. Returns `None` if out of bounds, raw NODATA, or if
+    /// the raw or calibrated value is non-finite.
     pub fn value_at(&self, col: usize, row: usize) -> Option<f64> {
-        let raw = self.raw.elev_at(col, row)?;
+        let raw = self.raw_valid_at(col, row)?;
         self.calibration.apply(raw)
     }
 
@@ -1168,7 +1168,7 @@ impl CalibratedGeoRaster {
         let mut max_v = f64::NEG_INFINITY;
         let mut any = false;
         for &raw in &self.raw.values {
-            if !raw.is_finite() || self.raw.is_nodata(raw) {
+            if !raw.is_finite() || self.is_raw_nodata(raw) {
                 continue;
             }
             let Some(v) = self.calibration.apply(raw) else {
@@ -1212,6 +1212,53 @@ impl CalibratedGeoRaster {
         let xf = CrsTransform::new("EPSG:4326", self.raw.crs.definition())?;
         let (x, y) = xf.forward(lon_deg, lat_deg)?;
         Ok(self.sample_bilinear(x, y))
+    }
+
+    fn raw_valid_at(&self, col: usize, row: usize) -> Option<f64> {
+        if col >= self.raw.width || row >= self.raw.height {
+            return None;
+        }
+        let v = *self
+            .raw
+            .values
+            .get(row.checked_mul(self.raw.width)?.checked_add(col)?)?;
+        if !v.is_finite() || self.is_raw_nodata(v) {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    fn is_raw_nodata(&self, value: f64) -> bool {
+        let Some(nd) = self.raw.nodata else {
+            return false;
+        };
+        if nd.is_nan() {
+            return value.is_nan();
+        }
+        if !nd.is_finite() {
+            return value == nd;
+        }
+        match self.raw.source_data_type {
+            GdalDataType::UInt8
+            | GdalDataType::Int8
+            | GdalDataType::UInt16
+            | GdalDataType::Int16
+            | GdalDataType::UInt32
+            | GdalDataType::Int32
+            | GdalDataType::Float64
+            | GdalDataType::Unknown => value == nd,
+            GdalDataType::Float32 => {
+                if value == nd {
+                    return true;
+                }
+                let nd_f32 = nd as f32;
+                if !nd_f32.is_finite() || (nd != 0.0 && nd_f32 == 0.0) {
+                    return false;
+                }
+                value == f64::from(nd_f32)
+            }
+        }
     }
 }
 
