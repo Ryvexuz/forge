@@ -1,3 +1,4 @@
+use eda_pcb::{AssemblyVerificationReport, verify_assembly_csvs};
 use eda_pcb::{
     DesignRules, DrcViolationKind, EdaError, FabPackageOptions, FootprintPlacement,
     GerberPrimitive, KeepoutZone, Layer, MountingHole, PadDef, PadLayers, PadShape, PcbBoard,
@@ -915,6 +916,299 @@ fn bom_and_centroid_csv_content_grouping_and_metadata_fallback() {
         verify_fab_package(&board, &bad_drill, &opts, 1e-3),
         Err(EdaError::RoundTripMismatch { .. })
     ));
+}
+
+fn export_assembly_from_disk(board: &PcbBoard, schematic: Option<&Schematic>) -> (String, String) {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let package = export_fab_package(
+        board,
+        schematic,
+        &DesignRules::fab_ready(),
+        &FabPackageOptions::default(),
+    )
+    .unwrap();
+
+    static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "assembly-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&dir).unwrap();
+    struct AssemblyDir<'a>(&'a std::path::Path);
+    impl Drop for AssemblyDir<'_> {
+        fn drop(&mut self) {
+            let result = fs::remove_dir_all(self.0);
+            if !std::thread::panicking() {
+                result.unwrap();
+            }
+        }
+    }
+    let _cleanup = AssemblyDir(&dir);
+    for (name, contents) in package.named_files() {
+        fs::write(dir.join(name), contents).unwrap();
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 13);
+    let bom = fs::read_to_string(dir.join("bom.csv")).unwrap();
+    let centroid = fs::read_to_string(dir.join("centroid.csv")).unwrap();
+    (bom, centroid)
+}
+
+fn assert_assembly_mismatch(
+    result: Result<AssemblyVerificationReport, EdaError>,
+    designator: &str,
+    field: &str,
+) {
+    let EdaError::RoundTripMismatch { detail } = result.unwrap_err() else {
+        panic!("expected a CSV round-trip mismatch for {designator} {field}");
+    };
+    assert!(
+        detail.contains(designator) && detail.contains(field),
+        "{detail}"
+    );
+}
+
+#[test]
+fn assembly_verifies_grouped_and_quoted_rows_in_any_order() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    assert!(bom.lines().any(|line| line == "R1 R2,2,R_0805,10k,Top"));
+    assert!(
+        bom.lines()
+            .any(|line| line == "C1,1,C_0805,\"100nF, 25V\",Top")
+    );
+    assert!(centroid.contains("C1,C_0805,\"100nF, 25V\","));
+    assert!(
+        centroid
+            .lines()
+            .any(|line| line == "C2,C_0805,1uF,24.0000,10.0000,90.0,Bottom")
+    );
+    let report = verify_assembly_csvs(&board, Some(&sch), &bom, &centroid).unwrap();
+    assert_eq!(report.bom_rows, 5);
+    assert_eq!(report.centroid_rows, 6);
+
+    fn reverse_rows(csv: &str) -> String {
+        let mut rows: Vec<_> = csv.lines().collect();
+        rows[1..].reverse();
+        rows.join("\r\n")
+    }
+    let reordered = reverse_rows(&bom).replace("R1 R2", "\"R2 R1\"");
+    let reversed = reverse_rows(&centroid);
+    assert_eq!(
+        verify_assembly_csvs(&board, Some(&sch), &reordered, &reversed).unwrap(),
+        report
+    );
+    // Quoted final fields may end at CRLF or directly at EOF.
+    let quoted = reversed
+        .replace(",Top", ",\"Top\"")
+        .replace(",Bottom", ",\"Bottom\"");
+    assert_eq!(
+        verify_assembly_csvs(&board, Some(&sch), &bom, &quoted).unwrap(),
+        report
+    );
+}
+
+#[test]
+fn assembly_rejects_malformed_bom_quotes() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    verify_assembly_csvs(&board, Some(&sch), &bom, &centroid).unwrap();
+
+    // Stripping the misplaced quotes would leave the expected part data.
+    for (from, to, reason) in [
+        ("10k", "1\"0\"k", "unquoted field"),
+        ("10k", "10\"\"k", "unquoted field"),
+        ("10k", "\"10k\" ", "after closing quote"),
+        ("R1 R2", "\"R1\" R2", "after closing quote"),
+        ("\"100nF, 25V\"", "\"100nF, \"25V", "after closing quote"),
+        ("10k", "\"10k", "unterminated"),
+    ] {
+        let edited = bom.replace(from, to);
+        assert_assembly_mismatch(
+            verify_assembly_csvs(&board, Some(&sch), &edited, &centroid),
+            "bom.csv",
+            reason,
+        );
+    }
+}
+
+#[test]
+fn assembly_rejects_malformed_centroid_quotes() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    verify_assembly_csvs(&board, Some(&sch), &bom, &centroid).unwrap();
+    for (from, to, reason) in [
+        ("24.0000", "\"24\".0000", "after closing quote"),
+        ("10.0000", "1\"0\".0000", "unquoted field"),
+        ("90.0", "\"90.\"0", "after closing quote"),
+        ("Bottom", "Bot\"\"tom", "unquoted field"),
+        ("Bottom", "\"Bottom", "unterminated"),
+    ] {
+        let edited = centroid.replace(from, to);
+        assert_assembly_mismatch(
+            verify_assembly_csvs(&board, Some(&sch), &bom, &edited),
+            "centroid.csv",
+            reason,
+        );
+    }
+}
+
+#[test]
+fn assembly_requires_headers_and_exact_column_counts() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    let check = |bom: &str, centroid: &str| verify_assembly_csvs(&board, Some(&sch), bom, centroid);
+    check(&bom, &centroid).unwrap();
+    for header in ["", "Wrong"] {
+        let edited = bom.replacen(bom.lines().next().unwrap(), header, 1);
+        assert_assembly_mismatch(check(&edited, &centroid), "bom.csv", "header");
+        let edited = centroid.replacen(centroid.lines().next().unwrap(), header, 1);
+        assert_assembly_mismatch(check(&bom, &edited), "centroid.csv", "header");
+    }
+    assert_assembly_mismatch(check("", &centroid), "bom.csv", "header");
+    assert_assembly_mismatch(check(&bom, ""), "centroid.csv", "header");
+    for (suffix, columns) in [("", "4 columns"), (",Bottom,", "6 columns")] {
+        let edited = bom.replace(",Bottom\n", &format!("{suffix}\n"));
+        assert_assembly_mismatch(check(&edited, &centroid), "bom.csv", columns);
+    }
+    for (suffix, columns) in [("", "6 columns"), (",Bottom,", "8 columns")] {
+        let edited = centroid.replace(",Bottom\n", &format!("{suffix}\n"));
+        assert_assembly_mismatch(check(&bom, &edited), "centroid.csv", columns);
+    }
+}
+
+#[test]
+fn assembly_rejects_wrong_placement_and_parts_even_when_both_files_agree() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    let check = |bom: &str, centroid: &str| verify_assembly_csvs(&board, Some(&sch), bom, centroid);
+    check(&bom, &centroid).unwrap();
+
+    let c2 = "C2,C_0805,1uF,24.0000,10.0000,90.0,Bottom";
+    for (from, to, field) in [
+        ("24.0000", "25.0000", "Mid X"),
+        ("10.0000", "NaN", "Mid Y"),
+        ("90.0", "180.0", "rotation"),
+        ("90.0", "90.1", "rotation"),
+        ("Bottom", "Top", "side"),
+        ("C_0805", "C_0603", "footprint"),
+    ] {
+        let edited = centroid.replace(c2, &c2.replace(from, to));
+        assert_assembly_mismatch(check(&bom, &edited), "C2", field);
+    }
+    for (from, to, field) in [
+        ("C2,1,C_0805", "C2,1,C_0603", "footprint"),
+        ("1uF,Bottom", "1uF,Top", "side"),
+    ] {
+        assert_assembly_mismatch(check(&bom.replace(from, to), &centroid), "C2", field);
+    }
+    let wrong_bom = bom.replace("10k", "47k");
+    let wrong_centroid = centroid.replace("10k", "47k");
+    assert!(wrong_bom.contains("R1 R2,2,R_0805,47k,Top"));
+    for name in ["R1", "R2"] {
+        assert!(wrong_centroid.contains(&format!("{name},R_0805,47k,")));
+    }
+    assert_assembly_mismatch(check(&wrong_bom, &centroid), "R1 R2", "value");
+    assert_assembly_mismatch(
+        check(&bom, &centroid.replace("R2,R_0805,10k", "R2,R_0805,47k")),
+        "R2",
+        "value",
+    );
+    assert_assembly_mismatch(check(&wrong_bom, &wrong_centroid), "R1 R2", "value");
+    assert_assembly_mismatch(
+        verify_assembly_csvs(&board, None, &wrong_bom, &wrong_centroid),
+        "R1 R2",
+        "value",
+    );
+}
+
+#[test]
+fn assembly_requires_each_designator_once_and_correct_group_quantities() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    let check = |bom: &str, centroid: &str| verify_assembly_csvs(&board, Some(&sch), bom, centroid);
+    for (replacement, name, field) in [
+        ("R1 R2,1", "R1 R2", "quantity"),
+        ("R1 R2,+2", "R1 R2", "quantity"),
+        ("R1 R1,2", "R1", "duplicate"),
+        ("R1,1", "R2", "missing"),
+        ("R1 R2 R3,3", "R3", "unexpected"),
+    ] {
+        let edited = bom.replace("R1 R2,2", replacement);
+        assert_assembly_mismatch(check(&edited, &centroid), name, field);
+    }
+    let c2 = centroid.lines().find(|row| row.starts_with("C2,")).unwrap();
+    assert_assembly_mismatch(check(&bom, &format!("{centroid}{c2}\n")), "C2", "duplicate");
+    assert_assembly_mismatch(check(&bom, &centroid.replace(c2, "")), "C2", "missing");
+    let extra = c2.replacen("C2", "C3", 1);
+    assert_assembly_mismatch(
+        check(&bom, &format!("{centroid}{extra}\n")),
+        "C3",
+        "unexpected",
+    );
+}
+
+#[test]
+fn assembly_uses_rotated_pad_extents_and_rounds_the_midpoint_to_four_decimals() {
+    let (sch, mut board) = build_mixed_six_component_board();
+    let c2 = board
+        .placements
+        .iter_mut()
+        .find(|p| p.refdes == "C2")
+        .unwrap();
+    // At 90 degrees pad 2's width extends along Y. Bounds are 8 - 0.7
+    // and 12 + 0.94692, so the midpoint is 10.12346 despite the origin
+    // and the mean of the pad centers both remaining at Y = 10.
+    c2.pads[1].shape = PadShape::Oblong {
+        width_mm: 1.89384,
+        height_mm: 1.0,
+    };
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    assert!(centroid.contains("C2,C_0805,1uF,24.0000,10.1235,90.0,Bottom"));
+    verify_assembly_csvs(&board, Some(&sch), &bom, &centroid).unwrap();
+    for wrong_y in ["10.0000", "10.1234"] {
+        let edited = centroid.replace("10.1235", wrong_y);
+        assert_assembly_mismatch(
+            verify_assembly_csvs(&board, Some(&sch), &bom, &edited),
+            "C2",
+            "Mid Y",
+        );
+    }
+}
+
+#[test]
+fn assembly_resolves_schematic_then_board_then_pad_count() {
+    let (mut sch, mut board) = build_mixed_six_component_board();
+    route_board(&mut board, &RouterOptions::default()).unwrap();
+    board.set_component_metadata("C1", "C_0603", "marked \"A\",\n25V");
+    board.component_metadata.remove("C2");
+    let (bom, centroid) = export_assembly_from_disk(&board, None);
+    assert!(bom.contains("C1,1,C_0603,\"marked \"\"A\"\",\n25V\",Top"));
+    assert!(bom.contains("C2,1,FP_2P,,Bottom"));
+    verify_assembly_csvs(&board, None, &bom, &centroid).unwrap();
+    assert_assembly_mismatch(
+        verify_assembly_csvs(&board, Some(&sch), &bom, &centroid),
+        "C1",
+        "footprint",
+    );
+
+    // A partial schematic overrides the stale C1 metadata, leaving the other
+    // parts to exercise both fallbacks in the same export.
+    sch.components.retain(|part| part.refdes == "C1");
+    let (bom, centroid) = export_assembly_from_disk(&board, Some(&sch));
+    assert!(bom.contains("C1,1,C_0805,\"100nF, 25V\",Top"));
+    assert!(bom.contains("R1 R2,2,R_0805,10k,Top"));
+    assert!(bom.contains("C2,1,FP_2P,,Bottom"));
+    verify_assembly_csvs(&board, Some(&sch), &bom, &centroid).unwrap();
 }
 
 #[test]

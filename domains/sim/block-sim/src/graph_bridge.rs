@@ -32,6 +32,7 @@
 //! | `block.from` | | `tag` (Int) |
 
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 use nodegraph::{
     document::GraphDocument,
@@ -41,7 +42,7 @@ use nodegraph::{
     value::{Value, ValueType},
 };
 
-use crate::sim::{BlockDiagram, BlockKind, SimError};
+use crate::sim::{BlockDiagram, BlockKind, ScopeRow, SimError, StreamEnd};
 
 pub const CONSTANT: &str = "block.constant";
 pub const STEP: &str = "block.step";
@@ -225,24 +226,43 @@ impl CompiledGraph {
     }
 
     pub fn simulate_rk4(&self, dt: f64, steps: usize) -> Result<GraphTrace, SimError> {
-        let trace = self.diagram.simulate_rk4(dt, steps)?;
+        let mut times = Vec::new();
+        let mut values: Vec<Vec<f64>> = Vec::new();
+        self.stream_rk4(dt, steps, |row| {
+            if row.step == 0 {
+                times.reserve_exact(steps + 1);
+                values = vec![Vec::with_capacity(steps + 1); row.values.len()];
+            }
+            times.push(row.t);
+            for (column, &v) in values.iter_mut().zip(row.values) {
+                column.push(v);
+            }
+            ControlFlow::Continue(())
+        })?;
         let channels = self
             .channels
             .iter()
-            .zip(trace.scope_samples)
-            .map(|(c, samples)| {
-                debug_assert!(samples.iter().all(|&(b, _)| b == c.block));
-                ChannelTrace {
-                    node: c.node,
-                    label: c.label.clone(),
-                    values: samples.into_iter().map(|(_, v)| v).collect(),
-                }
+            .zip(values)
+            .map(|(c, values)| ChannelTrace {
+                node: c.node,
+                label: c.label.clone(),
+                values,
             })
             .collect();
-        Ok(GraphTrace {
-            times: trace.times,
-            channels,
-        })
+        Ok(GraphTrace { times, channels })
+    }
+
+    /// Stream scope rows as [`BlockDiagram::stream_rk4`] does, with one value
+    /// per channel in [`Self::channels`] order. No trace is retained; the
+    /// rows equal [`Self::simulate_rk4`] bitwise.
+    pub fn stream_rk4<F>(&self, dt: f64, steps: usize, visit: F) -> Result<StreamEnd, SimError>
+    where
+        F: FnMut(ScopeRow<'_>) -> ControlFlow<()>,
+    {
+        // Channels are listed in node id order and blocks are numbered in node
+        // id order, so channel order is the diagram's scope block order.
+        debug_assert!(self.channels.windows(2).all(|w| w[0].block < w[1].block));
+        self.diagram.stream_rk4(dt, steps, visit)
     }
 }
 
