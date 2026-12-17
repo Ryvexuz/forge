@@ -56,9 +56,11 @@ impl GridRegistration {
         cell_size: f64,
         world_size: f32,
     ) -> Result<Self, LevelError> {
-        if source_ncols < 2 || source_nrows < 2 {
+        if !(2..=MAX_DEM_DIMENSION).contains(&source_ncols)
+            || !(2..=MAX_DEM_DIMENSION).contains(&source_nrows)
+        {
             return Err(LevelError::OutOfRange(format!(
-                "grid registration dimensions {source_ncols}x{source_nrows} must be at least 2x2"
+                "grid registration dimensions {source_ncols}x{source_nrows} must be within 2..={MAX_DEM_DIMENSION}"
             )));
         }
         if !xll_center.is_finite() {
@@ -84,21 +86,8 @@ impl GridRegistration {
             ));
         }
 
-        let span_x = (source_ncols - 1) as f64 * cell_size;
-        let span_y = (source_nrows - 1) as f64 * cell_size;
-        if !span_x.is_finite() || !span_y.is_finite() {
-            return Err(LevelError::NonFinite("grid sample-center span".into()));
-        }
-        let max_x = xll_center + span_x;
-        let max_y = yll_center + span_y;
-        if !max_x.is_finite() || !max_y.is_finite() {
-            return Err(LevelError::NonFinite("grid sample-center extent".into()));
-        }
-        if max_x <= xll_center || max_y <= yll_center {
-            return Err(LevelError::OutOfRange(
-                "grid sample-center extent must be strictly larger than origin".into(),
-            ));
-        }
+        validate_axis_centers(xll_center, source_ncols, cell_size, "x")?;
+        validate_axis_centers(yll_center, source_nrows, cell_size, "y")?;
 
         Ok(Self {
             source_ncols,
@@ -134,11 +123,24 @@ impl GridRegistration {
             ));
         }
         let half_cell = 0.5 * cell_size;
+        let xll_center = xll_corner + half_cell;
+        let yll_center = yll_corner + half_cell;
+        if !xll_center.is_finite() {
+            return Err(LevelError::NonFinite("xllcenter".into()));
+        }
+        if !yll_center.is_finite() {
+            return Err(LevelError::NonFinite("yllcenter".into()));
+        }
+        if xll_center <= xll_corner || yll_center <= yll_corner {
+            return Err(LevelError::OutOfRange(format!(
+                "cellsize {cell_size} is too small to distinguish lower-left center from corner"
+            )));
+        }
         Self::new(
             source_ncols,
             source_nrows,
-            xll_corner + half_cell,
-            yll_corner + half_cell,
+            xll_center,
+            yll_center,
             cell_size,
             world_size,
         )
@@ -210,8 +212,22 @@ impl GridRegistration {
                 "source point ({x}, {y}) outside sampled center extent [{min_x}, {max_x}] x [{min_y}, {max_y}]"
             )));
         }
-        let norm_x = ((x - min_x) / self.span_x()).clamp(0.0, 1.0);
-        let norm_z = ((max_y - y) / self.span_y()).clamp(0.0, 1.0);
+        let denom_x = max_x - min_x;
+        let denom_y = max_y - min_y;
+        let norm_x = if x == min_x {
+            0.0
+        } else if x == max_x {
+            1.0
+        } else {
+            ((x - min_x) / denom_x).clamp(0.0, 1.0)
+        };
+        let norm_z = if y == max_y {
+            0.0
+        } else if y == min_y {
+            1.0
+        } else {
+            ((max_y - y) / denom_y).clamp(0.0, 1.0)
+        };
         Ok([norm_x, norm_z])
     }
 
@@ -219,20 +235,29 @@ impl GridRegistration {
     /// level `[x, z]` coordinates in `[-world_size / 2, +world_size / 2]`.
     pub fn source_to_level_xz(&self, source_xy: [f64; 2]) -> Result<[f64; 2], LevelError> {
         let [norm_x, norm_z] = self.source_to_normalized(source_xy)?;
-        let world = f64::from(self.world_size);
-        let half = world * 0.5;
-        Ok([-half + norm_x * world, -half + norm_z * world])
+        Ok(normalized_to_level_xz(norm_x, norm_z, self.world_size))
     }
 
     /// Inverse mapping from portable level `[x, z]` in `[-world_size / 2, +world_size / 2]`
     /// back to source `[x, y]` coordinates.
     pub fn level_xz_to_source(&self, level_xz: [f64; 2]) -> Result<[f64; 2], LevelError> {
         let [norm_x, norm_z] = self.level_xz_to_normalized(level_xz)?;
-        let ([min_x, _], [_, max_y]) = self.source_center_bounds();
-        Ok([
-            min_x + norm_x * self.span_x(),
-            max_y - norm_z * self.span_y(),
-        ])
+        let ([min_x, min_y], [max_x, max_y]) = self.source_center_bounds();
+        let x = if norm_x == 0.0 {
+            min_x
+        } else if norm_x == 1.0 {
+            max_x
+        } else {
+            (min_x + norm_x * (max_x - min_x)).clamp(min_x, max_x)
+        };
+        let y = if norm_z == 0.0 {
+            max_y
+        } else if norm_z == 1.0 {
+            min_y
+        } else {
+            (min_y + (1.0 - norm_z) * (max_y - min_y)).clamp(min_y, max_y)
+        };
+        Ok([x, y])
     }
 
     /// Samples a portable [`TerrainHeightfield`] at a source `[x, y]` point.
@@ -272,7 +297,9 @@ impl GridRegistration {
         level_xz: [f64; 2],
     ) -> Result<f32, LevelError> {
         let hf = self.checked_level_heightfield(level)?;
-        self.sample_heightfield_at_level_xz(hf, level_xz)
+        let [norm_x, norm_z] =
+            level_xz_to_normalized_for_world_size(level_xz, level.terrain_world_size)?;
+        sample_validated_heightfield(hf, norm_x, norm_z)
     }
 
     /// Maps a source `[x, y]` landmark into level `[x, z]` and samples the portable heightfield
@@ -285,10 +312,8 @@ impl GridRegistration {
         let hf = self.checked_level_heightfield(level)?;
         let [norm_x, norm_z] = self.source_to_normalized(source_xy)?;
         let height = sample_validated_heightfield(hf, norm_x, norm_z)?;
-        let world = f64::from(self.world_size);
-        let half = world * 0.5;
         Ok(MappedLevelPoint {
-            level_xz: [-half + norm_x * world, -half + norm_z * world],
+            level_xz: normalized_to_level_xz(norm_x, norm_z, level.terrain_world_size),
             height,
         })
     }
@@ -302,38 +327,25 @@ impl GridRegistration {
     }
 
     fn level_xz_to_normalized(&self, level_xz: [f64; 2]) -> Result<[f64; 2], LevelError> {
-        let [lx, lz] = level_xz;
-        if !lx.is_finite() || !lz.is_finite() {
-            return Err(LevelError::NonFinite("level_xz".into()));
-        }
-        let world = f64::from(self.world_size);
-        let half = world * 0.5;
-        if lx < -half || lx > half || lz < -half || lz > half {
-            return Err(LevelError::OutOfRange(format!(
-                "level point ({lx}, {lz}) outside terrain extent [{}, {}]",
-                -half, half
-            )));
-        }
-        let norm_x = ((lx + half) / world).clamp(0.0, 1.0);
-        let norm_z = ((lz + half) / world).clamp(0.0, 1.0);
-        Ok([norm_x, norm_z])
+        level_xz_to_normalized_for_world_size(level_xz, self.world_size)
     }
 
     fn checked_level_heightfield<'a>(
         &self,
         level: &'a PlayableLevel,
     ) -> Result<&'a TerrainHeightfield, LevelError> {
-        if !level.terrain_world_size.is_finite() || level.terrain_world_size <= 0.0 {
+        if !level.terrain_world_size.is_finite() {
+            return Err(LevelError::NonFinite("level terrain_world_size".into()));
+        }
+        if level.terrain_world_size <= 0.0 {
             return Err(LevelError::OutOfRange(
                 "level terrain_world_size must be finite and > 0".into(),
             ));
         }
-        let expected = f64::from(self.world_size);
-        let actual = f64::from(level.terrain_world_size);
-        let tol = 1e-5 * expected.max(1.0);
-        if (actual - expected).abs() > tol {
+        if level.terrain_world_size != self.world_size {
             return Err(LevelError::OutOfRange(format!(
-                "level terrain_world_size {actual} does not match registration world_size {expected}"
+                "level terrain_world_size {} does not match registration world_size {}",
+                level.terrain_world_size, self.world_size
             )));
         }
         level
@@ -341,6 +353,103 @@ impl GridRegistration {
             .as_ref()
             .ok_or_else(|| LevelError::Malformed("level has no heightfield".into()))
     }
+}
+
+fn validate_axis_centers(
+    origin: f64,
+    count: usize,
+    cell_size: f64,
+    axis: &str,
+) -> Result<(), LevelError> {
+    let span = (count - 1) as f64 * cell_size;
+    if !span.is_finite() {
+        return Err(LevelError::NonFinite(format!(
+            "grid {axis} sample-center span"
+        )));
+    }
+    let max = origin + span;
+    if !max.is_finite() {
+        return Err(LevelError::NonFinite(format!(
+            "grid {axis} sample-center extent"
+        )));
+    }
+    let mut prev = origin;
+    for i in 1..count {
+        let curr = origin + i as f64 * cell_size;
+        if !curr.is_finite() {
+            return Err(LevelError::NonFinite(format!("grid {axis} sample-center")));
+        }
+        if curr <= prev {
+            return Err(LevelError::OutOfRange(format!(
+                "grid {axis} spacing {cell_size} collapses adjacent sample centers at index {i}"
+            )));
+        }
+        prev = curr;
+    }
+    if !(max - origin).is_finite() {
+        return Err(LevelError::NonFinite(format!(
+            "grid {axis} sample-center extent width"
+        )));
+    }
+    if max <= origin {
+        return Err(LevelError::OutOfRange(format!(
+            "grid {axis} sample-center extent must be strictly larger than origin"
+        )));
+    }
+    Ok(())
+}
+
+fn normalized_to_level_xz(norm_x: f64, norm_z: f64, world_size: f32) -> [f64; 2] {
+    let world = f64::from(world_size);
+    let half = world * 0.5;
+    let lx = if norm_x == 0.0 {
+        -half
+    } else if norm_x == 1.0 {
+        half
+    } else {
+        (-half + norm_x * world).clamp(-half, half)
+    };
+    let lz = if norm_z == 0.0 {
+        -half
+    } else if norm_z == 1.0 {
+        half
+    } else {
+        (-half + norm_z * world).clamp(-half, half)
+    };
+    [lx, lz]
+}
+
+fn level_xz_to_normalized_for_world_size(
+    level_xz: [f64; 2],
+    world_size: f32,
+) -> Result<[f64; 2], LevelError> {
+    let [lx, lz] = level_xz;
+    if !lx.is_finite() || !lz.is_finite() {
+        return Err(LevelError::NonFinite("level_xz".into()));
+    }
+    let world = f64::from(world_size);
+    let half = world * 0.5;
+    if lx < -half || lx > half || lz < -half || lz > half {
+        return Err(LevelError::OutOfRange(format!(
+            "level point ({lx}, {lz}) outside terrain extent [{}, {}]",
+            -half, half
+        )));
+    }
+    let norm_x = if lx == -half {
+        0.0
+    } else if lx == half {
+        1.0
+    } else {
+        ((lx + half) / world).clamp(0.0, 1.0)
+    };
+    let norm_z = if lz == -half {
+        0.0
+    } else if lz == half {
+        1.0
+    } else {
+        ((lz + half) / world).clamp(0.0, 1.0)
+    };
+    Ok([norm_x, norm_z])
 }
 
 fn sample_validated_heightfield(
@@ -381,7 +490,8 @@ impl PlayableLevel {
     /// - finite, paired origin headers (`xllcorner`+`yllcorner` or `xllcenter`+`yllcenter`, never mixed),
     /// - finite, strictly positive `cellsize`,
     /// - no duplicate or trailing-token header lines and no headers interleaved after grid rows,
-    /// - exact row widths matching `ncols` and exact row count matching `nrows`.
+    /// - exact row widths matching `ncols` and exact row count matching `nrows`,
+    /// - finite elevation cells (while preserving finite `NODATA_value` mean replacement).
     ///
     /// Normalized heights, nodata replacement, downsampling to at most 129 samples per axis,
     /// and `BSLEVEL 1` serialization remain identical to [`PlayableLevel::from_esri_ascii_dem`].
@@ -560,15 +670,16 @@ impl PlayableLevel {
                 )));
             }
 
-            let v0: f64 = first.parse().map_err(|_| {
-                LevelError::Malformed(format!("DEM line {line_no}: bad token '{first}'"))
-            })?;
+            let v0 = parse_finite_cell_f64(first, line_no, 0)?;
             let mut row_len = 1usize;
             raw_values.push(v0);
             for tok in parts {
-                let v: f64 = tok.parse().map_err(|_| {
-                    LevelError::Malformed(format!("DEM line {line_no}: bad cell '{tok}'"))
-                })?;
+                if row_len >= expected_cols {
+                    return Err(LevelError::Malformed(format!(
+                        "DEM line {line_no}: row {row_count} exceeds expected {expected_cols} cells"
+                    )));
+                }
+                let v = parse_finite_cell_f64(tok, line_no, row_len)?;
                 raw_values.push(v);
                 row_len += 1;
             }
@@ -612,6 +723,20 @@ fn parse_finite_header_f64(raw: &str, key: &str, line_no: usize) -> Result<f64, 
         .map_err(|_| LevelError::Malformed(format!("DEM line {line_no}: bad {key} '{raw}'")))?;
     if !val.is_finite() {
         return Err(LevelError::NonFinite(format!("DEM line {line_no}: {key}")));
+    }
+    Ok(val)
+}
+
+fn parse_finite_cell_f64(raw: &str, line_no: usize, col_idx: usize) -> Result<f64, LevelError> {
+    let val: f64 = raw.parse().map_err(|_| {
+        LevelError::Malformed(format!(
+            "DEM line {line_no}: bad cell '{raw}' at column {col_idx}"
+        ))
+    })?;
+    if !val.is_finite() {
+        return Err(LevelError::NonFinite(format!(
+            "DEM line {line_no}: cell column {col_idx}"
+        )));
     }
     Ok(val)
 }

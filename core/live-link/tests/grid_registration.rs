@@ -315,7 +315,11 @@ NODATA_value -9999
     let sample = reg
         .sample_level_height_at_source(&registered, [137.5, 237.5])
         .unwrap();
-    assert!(sample.is_finite());
+    let expected_nodata_height = 61.0_f32 / 11.0_f32;
+    assert!(
+        (sample - expected_nodata_height).abs() < 1e-5,
+        "expected nodata replacement height {expected_nodata_height}, got {sample}"
+    );
 }
 
 #[test]
@@ -560,5 +564,307 @@ cellsize 25
     assert!(matches!(
         reg.sample_heightfield_at_source(&bad_hf, [137.5, 237.5]),
         Err(LevelError::NonFinite(_))
+    ));
+}
+
+#[test]
+fn decimal_spacing_inverse_preserves_exact_endpoints_and_roundtrips() {
+    // Reproduces AR-G605 blocking #1: 2x3 grid, corner (0, 0), spacing 0.2.
+    // Previously SW inverse returned y = 0.09999999999999998 < min_y (0.1).
+    let dem_2x3 = "\
+ncols 2
+nrows 3
+xllcorner 0
+yllcorner 0
+cellsize 0.2
+10 20
+30 40
+50 60
+";
+    let (level, reg) =
+        PlayableLevel::from_esri_ascii_dem_with_registration("decimal_2x3", dem_2x3, 96.0, 10.0)
+            .expect("import 2x3 decimal-spacing DEM");
+    let ([min_x, min_y], [max_x, max_y]) = reg.source_center_bounds();
+    assert_eq!(min_x, 0.1);
+    assert_eq!(min_y, 0.1);
+    assert_eq!(max_y, 0.5);
+
+    let corners = [
+        ([-48.0, -48.0], [min_x, max_y], 0.0_f32, "NW"),
+        ([48.0, -48.0], [max_x, max_y], 2.0_f32, "NE"),
+        ([-48.0, 48.0], [min_x, min_y], 8.0_f32, "SW"),
+        ([48.0, 48.0], [max_x, min_y], 10.0_f32, "SE"),
+    ];
+    for (lvl_xz, expected_src, expected_h, label) in corners {
+        let inv = reg
+            .level_xz_to_source(lvl_xz)
+            .expect("inverse corner succeeds");
+        assert_eq!(
+            inv, expected_src,
+            "{label} inverse must preserve exact endpoint"
+        );
+        let fwd = reg
+            .source_to_level_xz(inv)
+            .expect("forward accepts inverse endpoint");
+        assert_eq!(
+            fwd, lvl_xz,
+            "{label} forward round-trip must preserve exact level corner"
+        );
+        let mapped = reg
+            .locate_source_on_level(&level, inv)
+            .expect("locate_source_on_level accepts inverse endpoint");
+        assert_eq!(mapped.level_xz, lvl_xz);
+        assert!(
+            (mapped.height - expected_h).abs() < 1e-5,
+            "{label} expected height {expected_h}, got {}",
+            mapped.height
+        );
+    }
+
+    // Offset non-dyadic decimal spacing (100.0 + 3 * 0.1 = 100.3 where max - min < span by 1 ULP)
+    // must also preserve exact endpoints and accept all boundary-adjacent inverse points.
+    let offset_reg = GridRegistration::new(4, 4, 100.0, 200.0, 0.1, 96.0)
+        .expect("offset decimal spacing registration");
+    let ([o_min_x, o_min_y], [o_max_x, o_max_y]) = offset_reg.source_center_bounds();
+    assert_eq!(
+        offset_reg.source_to_level_xz([o_min_x, o_max_y]).unwrap(),
+        [-48.0, -48.0]
+    );
+    assert_eq!(
+        offset_reg.source_to_level_xz([o_max_x, o_min_y]).unwrap(),
+        [48.0, 48.0]
+    );
+    assert_eq!(
+        offset_reg.level_xz_to_source([-48.0, 48.0]).unwrap(),
+        [o_min_x, o_min_y]
+    );
+    assert_eq!(
+        offset_reg.level_xz_to_source([48.0, -48.0]).unwrap(),
+        [o_max_x, o_max_y]
+    );
+
+    let near_bounds = [
+        -48.0_f64,
+        (-48.0_f64).next_up(),
+        -12.345,
+        0.0,
+        12.345,
+        48.0_f64.next_down(),
+        48.0_f64,
+    ];
+    for &lx in &near_bounds {
+        for &lz in &near_bounds {
+            let src = offset_reg.level_xz_to_source([lx, lz]).unwrap();
+            let round = offset_reg
+                .source_to_level_xz(src)
+                .expect("forward must accept every inverse point");
+            assert_pair_close(round, [lx, lz], 1e-10, "decimal near-bound round-trip");
+        }
+    }
+}
+
+#[test]
+fn opt_in_importer_rejects_nonfinite_cells_while_preserving_legacy_and_finite_nodata() {
+    for bad_cell in ["NaN", "inf", "-inf", "1e999", "-1e999"] {
+        // Non-finite cell in an interior column.
+        let dem_mid = FOUR_BY_THREE_CORNER_ASC.replace("150", bad_cell);
+        assert!(
+            matches!(
+                PlayableLevel::from_esri_ascii_dem_with_registration("bad", &dem_mid, 96.0, 11.0),
+                Err(LevelError::NonFinite(_))
+            ),
+            "opt-in importer must reject non-finite cell '{bad_cell}'"
+        );
+        // Legacy importer behavior remains unchanged (replaces non-finite cell with mean).
+        assert!(
+            PlayableLevel::from_esri_ascii_dem("legacy_ok", &dem_mid, 96.0, 11.0).is_ok(),
+            "legacy importer must keep accepting '{bad_cell}'"
+        );
+
+        // Non-finite cell in column 0.
+        let dem_col0 = FOUR_BY_THREE_CORNER_ASC.replace("140", bad_cell);
+        assert!(
+            matches!(
+                PlayableLevel::from_esri_ascii_dem_with_registration("bad", &dem_col0, 96.0, 11.0),
+                Err(LevelError::NonFinite(_))
+            ),
+            "opt-in importer must reject non-finite first-column cell '{bad_cell}'"
+        );
+    }
+
+    // Finite NODATA_value substitution continues to work and match legacy.
+    let finite_nodata = FOUR_BY_THREE_CORNER_ASC.replace("150", "-9999");
+    let legacy =
+        PlayableLevel::from_esri_ascii_dem("nodata_ok", &finite_nodata, 96.0, 11.0).unwrap();
+    let (registered, reg) = PlayableLevel::from_esri_ascii_dem_with_registration(
+        "nodata_ok",
+        &finite_nodata,
+        96.0,
+        11.0,
+    )
+    .unwrap();
+    assert_eq!(registered.to_text().unwrap(), legacy.to_text().unwrap());
+    let h = reg
+        .sample_level_height_at_source(&registered, [137.5, 237.5])
+        .unwrap();
+    assert!((h - (61.0_f32 / 11.0_f32)).abs() < 1e-5);
+}
+
+#[test]
+fn constructors_reject_oversized_dimensions_and_collapsing_cell_centers() {
+    // Dimension upper bound (2..=2048) enforced in public constructors.
+    for (ncols, nrows) in [
+        (usize::MAX, 3),
+        (4, usize::MAX),
+        (usize::MAX, usize::MAX),
+        (2049, 3),
+        (4, 2049),
+    ] {
+        assert!(
+            matches!(
+                GridRegistration::new(ncols, nrows, 0.0, 0.0, 1.0, 96.0),
+                Err(LevelError::OutOfRange(_))
+            ),
+            "GridRegistration::new must reject {ncols}x{nrows}"
+        );
+        assert!(
+            matches!(
+                GridRegistration::from_lower_left_corner(ncols, nrows, 0.0, 0.0, 1.0, 96.0),
+                Err(LevelError::OutOfRange(_))
+            ),
+            "GridRegistration::from_lower_left_corner must reject {ncols}x{nrows}"
+        );
+    }
+    // Maximum allowed DEM dimension succeeds.
+    let max_reg = GridRegistration::new(2048, 2048, 0.0, 0.0, 1.0, 96.0)
+        .expect("2048x2048 registration succeeds");
+    assert_eq!(max_reg.source_ncols(), 2048);
+    assert_eq!(max_reg.source_nrows(), 2048);
+
+    // Reproduces AR-G605 blocking #3: X origin 1e16 with spacing 1 collapses adjacent centers.
+    assert!(matches!(
+        GridRegistration::new(4, 3, 1e16, 0.0, 1.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+    assert!(matches!(
+        GridRegistration::new(2, 3, 1e16, 0.0, 1.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+    assert!(matches!(
+        GridRegistration::from_lower_left_corner(4, 3, 1e16, 0.0, 1.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+    // Collapse on Y axis as well.
+    assert!(matches!(
+        GridRegistration::new(3, 4, 0.0, 1e16, 1.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+    // Negative origin where |x| is largest at index 0.
+    assert!(matches!(
+        GridRegistration::new(4, 3, -1e16, 0.0, 1.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+    // Collapse occurring past index 1 (crosses 2^53 where ULP jumps from 1.0 to 2.0).
+    let near_two_pow_53 = 9_007_199_254_740_990.0_f64;
+    assert!(matches!(
+        GridRegistration::new(5, 3, near_two_pow_53, 0.0, 1.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+    // Corner-to-center half-cell shift collapses at 1e16 with spacing 2.0 (half_cell = 1.0 < ULP 2.0).
+    assert!(matches!(
+        GridRegistration::from_lower_left_corner(4, 3, 1e16, 0.0, 2.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+
+    // Representable spacing at 1e16 (spacing 4.0 > ULP 2.0) succeeds with strictly increasing centers.
+    let ok_large = GridRegistration::new(4, 3, 1e16, 1e16, 4.0, 96.0)
+        .expect("representable large-origin grid succeeds");
+    for col in 0..3 {
+        let a = ok_large.cell_center_source_xy(col, 0).unwrap();
+        let b = ok_large.cell_center_source_xy(col + 1, 0).unwrap();
+        assert!(b[0] > a[0]);
+    }
+}
+
+#[test]
+fn level_sampling_validates_against_actual_terrain_extent_without_loose_tolerance() {
+    let (level, reg) = PlayableLevel::from_esri_ascii_dem_with_registration(
+        "extent_check",
+        FOUR_BY_THREE_CORNER_ASC,
+        96.0,
+        11.0,
+    )
+    .unwrap();
+
+    // Exact match succeeds at the boundary X = 48.0 and rejects beyond it.
+    assert!(
+        reg.sample_level_height_at_level_xz(&level, [48.0, 0.0])
+            .is_ok()
+    );
+    assert!(matches!(
+        reg.sample_level_height_at_level_xz(&level, [48.0001, 0.0]),
+        Err(LevelError::OutOfRange(_))
+    ));
+
+    // Reproduces AR-G605 blocking #4: registration world_size 96 vs level terrain_world_size 95.9995.
+    let mut shrunk = level.clone();
+    shrunk.terrain_world_size = 95.9995;
+    assert!(matches!(
+        reg.sample_level_height_at_level_xz(&shrunk, [48.0, 0.0]),
+        Err(LevelError::OutOfRange(_))
+    ));
+    assert!(matches!(
+        reg.sample_level_height_at_level_xz(&shrunk, [0.0, 0.0]),
+        Err(LevelError::OutOfRange(_))
+    ));
+    assert!(matches!(
+        reg.sample_level_height_at_source(&shrunk, [187.5, 212.5]),
+        Err(LevelError::OutOfRange(_))
+    ));
+    assert!(matches!(
+        reg.locate_source_on_level(&shrunk, [187.5, 212.5]),
+        Err(LevelError::OutOfRange(_))
+    ));
+
+    // Slightly larger level world size is also rejected.
+    let mut grown = level.clone();
+    grown.terrain_world_size = 96.0005;
+    assert!(matches!(
+        reg.sample_level_height_at_level_xz(&grown, [0.0, 0.0]),
+        Err(LevelError::OutOfRange(_))
+    ));
+}
+
+#[test]
+fn opt_in_importer_rejects_excess_columns_immediately() {
+    // Row 0 has 4 valid cells followed by a non-finite token as an excess 5th column;
+    // immediate column-bound check must fail with Malformed before parsing excess columns.
+    let excess_with_nan = "\
+ncols 4
+nrows 2
+xllcorner 100
+yllcorner 200
+cellsize 25
+100 110 120 130 NaN
+140 150 160 170
+";
+    assert!(matches!(
+        PlayableLevel::from_esri_ascii_dem_with_registration("excess", excess_with_nan, 96.0, 11.0),
+        Err(LevelError::Malformed(_))
+    ));
+
+    // Very wide malformed row must be rejected immediately without allocating for all tokens.
+    let mut wide_row =
+        String::from("ncols 4\nnrows 2\nxllcorner 100\nyllcorner 200\ncellsize 25\n");
+    for i in 0..10_000 {
+        if i > 0 {
+            wide_row.push(' ');
+        }
+        wide_row.push_str("100");
+    }
+    wide_row.push_str("\n140 150 160 170\n");
+    assert!(matches!(
+        PlayableLevel::from_esri_ascii_dem_with_registration("wide", &wide_row, 96.0, 11.0),
+        Err(LevelError::Malformed(_))
     ));
 }
