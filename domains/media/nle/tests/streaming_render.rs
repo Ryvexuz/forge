@@ -705,7 +705,11 @@ fn an_unbound_tier_never_borrows_media_from_the_other_tier() {
         .render(&tl, &mut preview, None, &mut Recorder::default())
         .unwrap_err();
     assert!(e.contains("for Proxy720p"), "{e}");
-    assert!(preview.source_mut().decoder_mut().decodes.is_empty());
+    // Only the direct Full4K decode above touched the media.
+    assert_eq!(
+        preview.source_mut().decoder_mut().decodes,
+        BTreeMap::from([(700, 1)])
+    );
 }
 
 #[test]
@@ -718,7 +722,7 @@ fn a_preview_frame_rate_mismatch_fails_before_any_frame_is_delivered() {
     let plain = || Plain {
         frames: frames.clone(),
     };
-    let mut wrong = StreamingPreview::new(plain(), 25, (32, 16), (16, 8), 1 << 16).unwrap();
+    let mut wrong = StreamingPreview::new(plain(), 25, (64, 32), (32, 16), 1 << 16).unwrap();
     assert_eq!(wrong.fps(), 25);
     let render = StreamingRenderPipeline::new(ResolutionTier::Full4K);
     let mut sink = Recorder::default();
@@ -735,7 +739,7 @@ fn a_preview_frame_rate_mismatch_fails_before_any_frame_is_delivered() {
     assert!(e.contains("frame rates differ"), "{e}");
 
     // At the matching rate the gaps are black and the picture follows.
-    let mut right = StreamingPreview::new(plain(), 24, (32, 16), (16, 8), 1 << 16).unwrap();
+    let mut right = StreamingPreview::new(plain(), 24, (64, 32), (32, 16), 1 << 16).unwrap();
     let mut sink = Recorder::default();
     render.render(&tl, &mut right, None, &mut sink).unwrap();
     assert_eq!(sink.gaps, vec![true, true, false]);
@@ -774,13 +778,13 @@ fn standalone_relink_refuses_a_proxy_of_another_aspect() {
         .relink_tier(
             1,
             ResolutionTier::Full4K,
-            variant(10, 2, (64, 32)),
+            variant(10, 2, (128, 64)),
             &mut cache,
         )
         .unwrap();
     assert!(matches!(
         registry
-            .relink_tier(1, ResolutionTier::Proxy720p, variant(11, 2, (32, 14)), &mut cache)
+            .relink_tier(1, ResolutionTier::Proxy720p, variant(11, 2, (64, 30)), &mut cache)
             .unwrap_err(),
         RelinkError::InvalidDimensions(1, m) if m.contains("aspect")
     ));
@@ -790,7 +794,7 @@ fn standalone_relink_refuses_a_proxy_of_another_aspect() {
         .relink_tier(
             1,
             ResolutionTier::Proxy720p,
-            variant(11, 2, (32, 16)),
+            variant(11, 2, (64, 32)),
             &mut cache,
         )
         .unwrap();

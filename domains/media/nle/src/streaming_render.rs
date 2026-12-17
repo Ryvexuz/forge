@@ -19,7 +19,6 @@ use crate::{
 };
 use std::{
     ops::Range,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
