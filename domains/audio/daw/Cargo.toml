@@ -13,6 +13,9 @@ mediaio = { path = "../../../platform/mediaio" }
 reflect = { path = "../../../core/reflect" }
 timeline = { path = "../../../platform/timeline" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+audio-device = { path = "../../../platform/audio-device" }
+
 [dev-dependencies]
 
 [lints]

@@ -207,6 +207,236 @@ fn run_negative_controls() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+mod probe {
+    //! Live default-route probes. These open ordinary SDL3 streams only and
+    //! never the calibrated measurement endpoints.
+    use audio_device::backend::{
+        AudioDeviceBackend, DeviceDirection, DeviceInfo, Sdl3Backend, enumerate_devices,
+    };
+    use audio_device::config::AudioDeviceConfig;
+    use audio_device::latency::{
+        ProbeSample, estimate_correlation_delay, frames_ns_floor, summarize_probes,
+    };
+    use std::time::{Duration, Instant};
+
+    fn row(kind: &str, d: &DeviceInfo) {
+        println!(
+            "inspect {kind} id={} physical={} rate={} channels={} buffer_frames={} name={:?}",
+            d.id, d.physical, d.sample_rate, d.channels, d.buffer_frames, d.name
+        );
+    }
+
+    /// Lists every endpoint of the active SDL3 driver. Headless drivers are
+    /// reported as such and never presented as hardware.
+    pub fn inspect() -> Result<(), String> {
+        let inv = enumerate_devices()?;
+        println!(
+            "inspect backend={} driver={} compiled_drivers={}",
+            inv.backend,
+            inv.driver,
+            inv.compiled_drivers.join(",")
+        );
+        for d in &inv.defaults {
+            let kind = match d.direction {
+                DeviceDirection::Playback => "default-playback",
+                DeviceDirection::Recording => "default-recording",
+            };
+            row(kind, d);
+        }
+        for d in &inv.devices {
+            let kind = match d.direction {
+                DeviceDirection::Playback => "playback",
+                DeviceDirection::Recording => "recording",
+            };
+            row(kind, d);
+        }
+        let playback = inv.devices(DeviceDirection::Playback).count();
+        let recording = inv.devices(DeviceDirection::Recording).count();
+        // Headless drivers expose stand-in endpoints, never hardware.
+        let hardware = if inv.is_headless_driver() {
+            0
+        } else {
+            inv.devices.iter().filter(|d| d.physical).count()
+        };
+        if playback == 0 {
+            return Err(format!("driver {} lists no playback device", inv.driver));
+        }
+        println!(
+            "inspect: PASS driver={} headless={} playback={playback} recording={recording} hardware={hardware} calibrated=false",
+            inv.driver,
+            inv.is_headless_driver()
+        );
+        Ok(())
+    }
+
+    const PROBE_FRAMES: usize = 64;
+    const SLOTS: usize = 16;
+
+    /// Plays 16 seeded bipolar bursts on the default output while capturing
+    /// the default input, then correlates each slot. Without a loopback path
+    /// (cable, monitor source or acoustic) no slot is detected and the
+    /// physical round trip stays unmeasured.
+    pub fn latency(cfg: &AudioDeviceConfig) -> Result<(), String> {
+        let rate = cfg.sample_rate as usize;
+        let channels = usize::from(cfg.channels);
+        let slot = rate / 10;
+        let total = SLOTS * slot;
+        let tail = rate / 5;
+        // Trailing silence keeps playback fed until the capture window closes.
+        let mut render = vec![0.0_f32; (total + tail + slot) * channels];
+        let mut reference = Vec::with_capacity(PROBE_FRAMES);
+        let mut seq = cfg.probe_seed;
+        for _ in 0..PROBE_FRAMES {
+            seq = seq.wrapping_mul(6364136223846793005).wrapping_add(1);
+            reference.push(if seq >> 63 == 0 {
+                cfg.probe_level
+            } else {
+                -cfg.probe_level
+            });
+        }
+        for s in render[..total * channels].chunks_exact_mut(slot * channels) {
+            for (frame, &v) in s.chunks_exact_mut(channels).zip(&reference) {
+                frame.fill(v as f32);
+            }
+        }
+        let timeout = Duration::from_secs(cfg.latency_timeout_seconds);
+        let backend = Sdl3Backend;
+        let mut capture = backend.open_capture(cfg)?;
+        let mut playback = backend.open_playback(cfg)?;
+        let mut captured = vec![0.0_f32; (total + tail) * channels];
+        capture.start()?;
+        let prime = (playback.writable_frames() * channels).min(render.len());
+        playback.write_paused(&render[..prime])?;
+        // Discard input captured before playback resumes. The remaining start
+        // skew is bounded by one device buffer in each direction.
+        let mut sink = vec![0.0_f32; 1024 * channels];
+        loop {
+            let n = (capture.available_frames() * channels).min(sink.len());
+            if n == 0 {
+                break;
+            }
+            capture.read(&mut sink[..n])?;
+        }
+        playback.start()?;
+        let mut filled = 0;
+        let mut sent = prime;
+        let wait = Instant::now();
+        while filled < captured.len() {
+            if sent < render.len() {
+                let n = (playback.writable_frames() * channels).min(render.len() - sent);
+                if n > 0 {
+                    playback.write(&render[sent..sent + n])?;
+                    sent += n;
+                }
+            }
+            let ready = capture.available_frames() * channels;
+            if ready > 0 {
+                let n = ready.min(captured.len() - filled);
+                filled += capture.read(&mut captured[filled..filled + n])? * channels;
+            } else if wait.elapsed() >= timeout {
+                return Err("default route stopped streaming".into());
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Pause input first so draining the output cannot overflow its ring.
+        let inp = capture.finish()?;
+        let out = playback.finish(timeout)?;
+        let mono: Vec<f64> = captured
+            .chunks_exact(channels)
+            .map(|f| f.iter().map(|&v| f64::from(v)).sum::<f64>() / channels as f64)
+            .collect();
+        let align = u64::from(out.device_buffer_frames) + u64::from(inp.device_buffer_frames);
+        let mut probes = Vec::new();
+        for k in 0..SLOTS {
+            // One slot only: the next slot repeats the same burst, so a wider
+            // window would always hold two equal peaks. Delays must stay
+            // below one slot (100 ms).
+            let window = &mono[k * slot..(k + 1) * slot];
+            if let Ok(lag) = estimate_correlation_delay(&reference, window, cfg.corr_min_ratio) {
+                probes.push(ProbeSample {
+                    slot: k as u32,
+                    delay_samples: lag,
+                    align_unc_samples: align,
+                    clock_unc_ns: 1_000_000,
+                });
+            }
+        }
+        let buffers_ns = frames_ns_floor(align, cfg.sample_rate).map_err(|e| e.to_string())?;
+        let play = out.transport_continuity();
+        let rec = inp.transport_continuity();
+        println!(
+            "latency_probe playback driver={} device={:?} rate={} buffer_frames={} written={}/{} callbacks={} transport={:?}",
+            out.driver,
+            out.device,
+            out.device_rate,
+            out.device_buffer_frames,
+            out.frames_written,
+            out.frames_submitted,
+            out.callbacks,
+            play.faults
+        );
+        println!(
+            "latency_probe capture driver={} device={:?} rate={} buffer_frames={} captured={} dropped={} read={} callbacks={} transport={:?}",
+            inp.driver,
+            inp.device,
+            inp.device_rate,
+            inp.device_buffer_frames,
+            inp.frames_captured,
+            inp.frames_dropped,
+            inp.frames_read,
+            inp.callbacks,
+            rec.faults
+        );
+        println!("latency_probe device_buffers_ns_floor={buffers_ns} align_unc_frames={align}");
+        let detected = probes.len();
+        if detected > 0 {
+            let summary = summarize_probes(&probes, cfg.sample_rate, cfg.round_trip_limit_ns)
+                .map_err(|e| e.to_string())?;
+            println!(
+                "latency_probe detected={detected}/{SLOTS} min_ns={} median_ns={} max_ns={} max_upper_bound_ns={} within_limit={}",
+                summary.min_delay_ns,
+                summary.median_delay_ns,
+                summary.max_delay_ns,
+                summary.max_upper_bound_ns,
+                summary.all_within_limit
+            );
+        } else {
+            println!(
+                "latency_probe detected=0/{SLOTS} physical_round_trip=unmeasured (no loopback path)"
+            );
+        }
+        if out.frames_written != out.frames_submitted || !rec.is_clean() {
+            return Err("default route transport fault".into());
+        }
+        println!(
+            "latency_probe: ok driver={} detected={detected}/{SLOTS} calibrated=false",
+            out.driver
+        );
+        Ok(())
+    }
+}
+
+/// Qualification gate for live cases without recorded physical evidence.
+fn fail_closed(live: &str) -> ExitCode {
+    let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("broadsword.toml");
+    match load_from_path(&cfg_path) {
+        Ok(cfg) => {
+            eprintln!(
+                "configured={} rate={} channels={} format={} buffer_frames={} physical_io=false",
+                cfg.backend, cfg.sample_rate, cfg.channels, cfg.sample_format, cfg.buffer_frames
+            );
+            match verify_loopback_endpoints(&cfg) {
+                Err(err) => eprintln!("{live}: FAIL {err}"),
+                Ok(()) => eprintln!("{live}: FAIL no physical capture recorded"),
+            }
+        }
+        Err(e) => eprintln!("{live}: FAIL {e}"),
+    }
+    ExitCode::from(1)
+}
+
 fn main() -> ExitCode {
     let mut it = std::env::args().skip(1);
     let mut case = None;
@@ -240,27 +470,40 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Some(live @ ("latency" | "soak" | "inspect")) => {
+        #[cfg(target_os = "linux")]
+        Some("inspect") => match probe::inspect() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("inspect: FAIL {error}");
+                ExitCode::FAILURE
+            }
+        },
+        #[cfg(target_os = "linux")]
+        Some("latency") => {
             let cfg_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("broadsword.toml");
-            match load_from_path(&cfg_path) {
-                Ok(cfg) => {
-                    eprintln!(
-                        "configured={} rate={} channels={} format={} buffer_frames={} physical_io=false",
-                        cfg.backend,
-                        cfg.sample_rate,
-                        cfg.channels,
-                        cfg.sample_format,
-                        cfg.buffer_frames
-                    );
-                    match verify_loopback_endpoints(&cfg) {
-                        Err(err) => eprintln!("{live}: FAIL {err}"),
-                        Ok(()) => eprintln!("{live}: FAIL no physical capture recorded"),
-                    }
+            let cfg = match load_from_path(&cfg_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    eprintln!("latency: FAIL {e}");
+                    return ExitCode::FAILURE;
                 }
-                Err(e) => eprintln!("{live}: FAIL {e}"),
+            };
+            if let Err(error) = probe::latency(&cfg) {
+                eprintln!("latency_probe: FAIL {error}");
+                return ExitCode::FAILURE;
+            }
+            // The probe measures the default route. Qualification still needs
+            // the calibrated loopback endpoints and a recorded soak.
+            match verify_loopback_endpoints(&cfg) {
+                Err(err) => eprintln!("latency: FAIL {err}"),
+                Ok(()) => eprintln!("latency: FAIL no physical capture recorded"),
             }
             ExitCode::from(1)
         }
+        #[cfg(target_os = "linux")]
+        Some(live @ "soak") => fail_closed(live),
+        #[cfg(not(target_os = "linux"))]
+        Some(live @ ("latency" | "soak" | "inspect")) => fail_closed(live),
         _ => {
             eprintln!(
                 "usage: devicecheck --case <synthetic|negative-controls|latency|soak|inspect>"
