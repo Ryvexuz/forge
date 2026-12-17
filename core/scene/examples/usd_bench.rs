@@ -65,7 +65,33 @@ mod app {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", test))]
+    fn parse_proc_status_vm_hwm_mb(status: &str) -> Option<f64> {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let mut parts = rest.split_whitespace();
+                let kb: u64 = parts.next()?.parse().ok()?;
+                if let Some(unit) = parts.next()
+                    && !unit.eq_ignore_ascii_case("kB")
+                {
+                    return None;
+                }
+                return Some(kb as f64 / 1024.0);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn peak_rss_mb() -> f64 {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .as_deref()
+            .and_then(parse_proc_status_vm_hwm_mb)
+            .unwrap_or(0.0)
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     fn peak_rss_mb() -> f64 {
         0.0
     }
@@ -446,6 +472,42 @@ def Xform "StressWorld"
         println!("FINAL_PEAK_RSS_MB={:.2}", peak_rss_mb());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_proc_status_vm_hwm_mb_handles_valid_and_malformed_inputs() {
+            let sample = "\
+Name:\tusd_bench
+State:\tR (running)
+VmPeak:\t  524288 kB
+VmSize:\t  400000 kB
+VmHWM:\t  131072 kB
+VmRSS:\t   98304 kB
+";
+            let mb = parse_proc_status_vm_hwm_mb(sample).expect("parse VmHWM");
+            assert!((mb - 128.0).abs() < 1e-9, "got {mb}");
+
+            assert_eq!(parse_proc_status_vm_hwm_mb("VmHWM:   2048  \n"), Some(2.0));
+            assert_eq!(parse_proc_status_vm_hwm_mb("VmHWM:\t0 kB\n"), Some(0.0));
+            assert_eq!(parse_proc_status_vm_hwm_mb("VmRSS:\t4096 kB\n"), None);
+            assert_eq!(parse_proc_status_vm_hwm_mb("VmHWM:\tinvalid kB\n"), None);
+            assert_eq!(parse_proc_status_vm_hwm_mb("VmHWM:\t1024 MB\n"), None);
+            assert_eq!(parse_proc_status_vm_hwm_mb(""), None);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_peak_rss_mb_reads_live_proc_self_status() {
+            let mb = peak_rss_mb();
+            assert!(
+                mb.is_finite() && mb > 0.0,
+                "expected positive finite Linux peak_rss_mb from /proc/self/status VmHWM, got {mb}"
+            );
+        }
     }
 }
 

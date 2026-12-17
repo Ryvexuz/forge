@@ -300,6 +300,101 @@ fn sharing_violation_at_manifest_commit_keeps_old_revision() {
     assert_eq!(AssetDb::load_revision(dir.path(), &new).unwrap().get(id).unwrap().version, 2);
 }
 
+#[cfg(unix)]
+#[test]
+fn read_only_store_dir_at_manifest_commit_keeps_old_revision() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct UnixModeGuard {
+        path: PathBuf,
+        original_mode: u32,
+    }
+
+    impl UnixModeGuard {
+        fn set(path: &Path, mode: u32) -> Self {
+            let original_mode = fs::metadata(path).expect("stat path").permissions().mode();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .expect("set unix permissions");
+            Self {
+                path: path.to_path_buf(),
+                original_mode,
+            }
+        }
+    }
+
+    impl Drop for UnixModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.original_mode));
+        }
+    }
+
+    let assert_no_stray_temps = |root: &Path| {
+        for d in [root.to_path_buf(), root.join("blobs")] {
+            for entry in fs::read_dir(&d).expect("read dir") {
+                let name = entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned();
+                assert!(
+                    !name.starts_with(".tmp."),
+                    "stray temp file {name} in {}",
+                    d.display()
+                );
+            }
+        }
+    };
+
+    let dir = TempDir::new("unix_ro");
+    let mut db = AssetDb::new();
+    let id = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
+    let old = db.save_revision(dir.path(), id).unwrap();
+    let manifest_path = dir.path().join("manifest.txt");
+    let committed_manifest = fs::read(&manifest_path).unwrap();
+    let blobs_dir = dir.path().join("blobs");
+
+    db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
+
+    // 1. Read-only blobs/ directory blocks blob staging while keeping the committed revision intact.
+    {
+        let _blobs_ro = UnixModeGuard::set(&blobs_dir, 0o555);
+        let err = db.save_revision(dir.path(), id).unwrap_err();
+        assert!(
+            matches!(err, AssetDbError::Io { ref path, .. } if path.starts_with(&blobs_dir)),
+            "expected Io error under blobs/, got {err:?}"
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), committed_manifest);
+        assert!(!dir.path().join("store.lock").exists());
+        assert_no_stray_temps(dir.path());
+        let active = AssetDb::load_revision(dir.path(), &old).unwrap();
+        assert_eq!(active.get(id).unwrap().version, 1);
+        assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
+    }
+
+    // 2. Read-only store root directory blocks commit while readers still load the old revision.
+    {
+        let _dir_ro = UnixModeGuard::set(dir.path(), 0o555);
+        let err = db.save_revision(dir.path(), id).unwrap_err();
+        assert!(
+            matches!(err, AssetDbError::Io { ref path, .. } if path.starts_with(dir.path())),
+            "expected Io error under store dir, got {err:?}"
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), committed_manifest);
+        assert!(!dir.path().join("store.lock").exists());
+        assert_no_stray_temps(dir.path());
+        let active = AssetDb::load_revision(dir.path(), &old).unwrap();
+        assert_eq!(active.get(id).unwrap().version, 1);
+        assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
+    }
+
+    // 3. After permissions are restored, committing version 2 succeeds cleanly.
+    let new = db.save_revision(dir.path(), id).unwrap();
+    assert_no_stray_temps(dir.path());
+    let loaded = AssetDb::load_revision(dir.path(), &new).unwrap();
+    assert_eq!(loaded.get(id).unwrap().version, 2);
+    assert_eq!(loaded.get(id).unwrap().payload.as_slice(), [2]);
+}
+
 #[test]
 fn persistent_store_roundtrip_dedup_and_deterministic_manifest() {
     let dir_a = TempDir::new("roundtrip_a");
