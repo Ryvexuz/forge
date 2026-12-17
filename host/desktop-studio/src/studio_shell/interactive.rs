@@ -565,6 +565,15 @@ impl TexturePaintCanvas {
         self.eraser = !self.eraser;
     }
 
+    /// Syncs composited multi-layer [`crate::studio_shell::ImageDocument`] edits into this
+    /// 64×64 Habit texture-paint canvas (1:1 when matching size, linear box-filtered otherwise).
+    pub fn sync_from_image_doc(
+        &mut self,
+        doc: &crate::studio_shell::ImageDocument,
+    ) -> Result<(), String> {
+        doc.sync_to_habit_canvas(self).map_err(|e| e.to_string())
+    }
+
     pub fn sample_rgb_f32(&self, u: f32, v: f32) -> [f32; 3] {
         Self::sample_pixels(&self.pixels, self.width, self.height, u, v)
     }
@@ -2709,17 +2718,205 @@ impl SimStudioState {
     }
 }
 
+/// Default pixel dimension used when toggling interactive multi-layer Image Studio mode on.
+pub const DEFAULT_IMAGE_DOC_DIM: u32 = 256;
+
 #[derive(Debug, Clone, Default)]
 pub struct StudioInteractiveState {
     pub cad: CadStudioState,
     pub geo: GeoStudioState,
     pub paint: TexturePaintCanvas,
+    pub image_doc: Option<crate::studio_shell::ImageDocument>,
+    pub image_active_layer: usize,
+    pub image_preview_channel: crate::studio_shell::ImagePreviewChannel,
+    pub image_preview_cache: crate::studio_shell::ImagePreviewCache,
+    pub image_stabilize: bool,
     pub dev: DevWorkspaceState,
     pub audio: AudioPatternState,
     pub media: MediaStudioState,
     pub eda: EdaStudioState,
     pub sim: SimStudioState,
     pub motor: crate::motor_panel::MotorPanel,
+}
+
+impl StudioInteractiveState {
+    /// Ensures a multi-layer [`crate::studio_shell::ImageDocument`] of `(width, height)` is active
+    /// for Image Studio mode while leaving the 64×64 Habit `paint` canvas intact.
+    ///
+    /// When `(width, height)` matches `self.paint`, initializes layer 0 from `self.paint` 1:1;
+    /// otherwise initializes with the warm neutral studio background.
+    pub fn ensure_image_doc(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<&mut crate::studio_shell::ImageDocument, String> {
+        if self
+            .image_doc
+            .as_ref()
+            .is_none_or(|d| d.width() != width || d.height() != height)
+        {
+            self.image_doc = Some(
+                if (width, height) == (self.paint.width as u32, self.paint.height as u32) {
+                    crate::studio_shell::ImageDocument::from_habit_canvas(&self.paint)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    crate::studio_shell::ImageDocument::with_background_srgb(
+                        width,
+                        height,
+                        [216, 198, 174, 255],
+                    )
+                    .map_err(|e| e.to_string())?
+                },
+            );
+            self.image_active_layer = 0;
+            self.image_preview_cache.invalidate();
+        }
+        Ok(self.image_doc.as_mut().expect("initialized"))
+    }
+
+    /// Returns `true` when multi-layer [`crate::studio_shell::ImageDocument`] mode is active.
+    #[must_use]
+    pub fn image_doc_active(&self) -> bool {
+        self.image_doc.is_some()
+    }
+
+    /// Exits multi-layer mode after syncing the composited result back to the 64×64 Habit `paint`
+    /// canvas so Habit Studio stays up to date.
+    pub fn disable_image_doc(&mut self) -> Result<(), String> {
+        if let Some(mut doc) = self.image_doc.take() {
+            if doc.has_active_stroke() {
+                let _ = doc.finish_interactive_stroke();
+            }
+            self.paint.sync_from_image_doc(&doc)?;
+        }
+        self.image_active_layer = 0;
+        self.image_preview_cache.invalidate();
+        Ok(())
+    }
+
+    /// Returns the clamped active layer index within `image_doc` (or `0` when inactive).
+    #[must_use]
+    pub fn active_image_layer_index(&self) -> usize {
+        match &self.image_doc {
+            Some(doc) => self
+                .image_active_layer
+                .min(doc.layer_count().saturating_sub(1)),
+            None => 0,
+        }
+    }
+
+    /// Selects `index` as the active paint layer on `image_doc`, finishing any open stroke first.
+    pub fn select_image_layer(&mut self, index: usize) -> Result<usize, String> {
+        let Some(doc) = self.image_doc.as_mut() else {
+            return Err("multi-layer ImageDocument is not active".into());
+        };
+        if index >= doc.layer_count() {
+            return Err(format!(
+                "layer index {index} out of bounds (layer_count={})",
+                doc.layer_count()
+            ));
+        }
+        if doc.has_active_stroke() {
+            let _ = doc.finish_interactive_stroke();
+        }
+        self.image_active_layer = index;
+        Ok(index)
+    }
+
+    /// Cycles the active layer by `delta` (`+1` next, `-1` prev) modulo `layer_count`.
+    pub fn cycle_image_layer(&mut self, delta: isize) -> Result<usize, String> {
+        let Some(doc) = self.image_doc.as_mut() else {
+            return Err("multi-layer ImageDocument is not active".into());
+        };
+        let count = doc.layer_count().max(1);
+        if doc.has_active_stroke() {
+            let _ = doc.finish_interactive_stroke();
+        }
+        let cur = self.image_active_layer.min(count - 1) as isize;
+        let next = (cur + delta).rem_euclid(count as isize) as usize;
+        self.image_active_layer = next;
+        Ok(next)
+    }
+
+    /// Adds a new layer to `image_doc` (initializing a default 256×256 document if inactive) and
+    /// selects the newly created layer as active.
+    pub fn add_image_layer(
+        &mut self,
+        name: Option<String>,
+        blend_mode: raster::layer::BlendMode,
+        opacity: f32,
+    ) -> Result<usize, String> {
+        if self.image_doc.is_none() {
+            let _ = self.ensure_image_doc(DEFAULT_IMAGE_DOC_DIM, DEFAULT_IMAGE_DOC_DIM)?;
+        }
+        let doc = self.image_doc.as_mut().expect("initialized");
+        if doc.has_active_stroke() {
+            let _ = doc.finish_interactive_stroke();
+        }
+        let label = name.unwrap_or_else(|| format!("Layer {}", doc.layer_count()));
+        let idx = doc
+            .add_layer(label, blend_mode, opacity)
+            .map_err(|e| e.to_string())?;
+        self.image_active_layer = idx;
+        Ok(idx)
+    }
+
+    /// Toggles visibility of the active layer on `image_doc` and returns its new visibility state.
+    pub fn toggle_active_image_layer_visibility(&mut self) -> Result<bool, String> {
+        let idx = self.active_image_layer_index();
+        let Some(doc) = self.image_doc.as_mut() else {
+            return Err("multi-layer ImageDocument is not active".into());
+        };
+        if doc.has_active_stroke() {
+            let _ = doc.finish_interactive_stroke();
+        }
+        let next_visible = !doc
+            .layer(idx)
+            .ok_or_else(|| format!("missing layer {idx}"))?
+            .visible;
+        doc.set_layer_visible(idx, next_visible)
+            .map_err(|e| e.to_string())?;
+        Ok(next_visible)
+    }
+
+    /// Sets the live PBR/layer preview channel for Image Studio.
+    pub fn set_image_preview_channel(&mut self, channel: crate::studio_shell::ImagePreviewChannel) {
+        self.image_preview_channel = channel;
+    }
+
+    /// Cycles the live PBR/layer preview channel (`Composite -> ActiveLayer -> Orm -> Normal`).
+    pub fn cycle_image_preview_channel(&mut self) -> crate::studio_shell::ImagePreviewChannel {
+        self.image_preview_channel = self.image_preview_channel.next();
+        self.image_preview_channel
+    }
+
+    /// Incrementally updates `image_preview_cache` from `image_doc`'s dirty tiles.
+    ///
+    /// Returns `Ok(false)` on idle frames when nothing changed (zero recompositing).
+    pub fn sync_image_doc_preview(&mut self) -> Result<bool, String> {
+        let Some(doc) = self.image_doc.as_mut() else {
+            return Ok(false);
+        };
+        let active_layer = self
+            .image_active_layer
+            .min(doc.layer_count().saturating_sub(1));
+        self.image_active_layer = active_layer;
+        self.image_preview_cache
+            .sync(doc, self.image_preview_channel, active_layer)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Syncs the active multi-layer `image_doc` composite into the 64×64 Habit `paint` canvas
+    /// without leaving multi-layer mode.
+    pub fn sync_image_doc_to_habit_canvas(&mut self) -> Result<(), String> {
+        let Some(doc) = self.image_doc.as_mut() else {
+            return Err("multi-layer ImageDocument is not active".into());
+        };
+        if doc.has_active_stroke() {
+            let _ = doc.finish_interactive_stroke();
+        }
+        self.paint.sync_from_image_doc(doc)
+    }
 }
 
 fn extract_rust_symbol(trimmed: &str) -> Option<String> {

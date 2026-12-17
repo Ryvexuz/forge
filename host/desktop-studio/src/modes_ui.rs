@@ -62,6 +62,15 @@ pub enum ModeUiAction {
     ImageCycleProcSolid,
     ImageProcUndo,
     ImageProcRedo,
+    ImageToggleLayerMode,
+    ImageLayerAdd,
+    ImageLayerPrev,
+    ImageLayerNext,
+    ImageLayerSelect(usize),
+    ImageLayerToggleVisible,
+    ImageCyclePbrChannel,
+    ImageSetPbrChannel(crate::studio_shell::ImagePreviewChannel),
+    ImageSyncToHabit,
     // Dev
     DevScanWorkspace,
     DevPrevCrate,
@@ -210,6 +219,13 @@ pub const IMG_GAME_PREVIEW_BTN: UiRect = UiRect::new(212, 275, 98, 17);
 pub const IMG_NODE_SOLID_BTN: UiRect = UiRect::new(32, 294, 78, 18);
 pub const IMG_NODE_UNDO_BTN: UiRect = UiRect::new(114, 294, 46, 18);
 pub const IMG_NODE_REDO_BTN: UiRect = UiRect::new(164, 294, 46, 18);
+pub const IMG_LAYER_MODE_BTN: UiRect = UiRect::new(272, 198, 38, 20);
+pub const IMG_LAYER_ADD_BTN: UiRect = UiRect::new(32, 448, 56, 20);
+pub const IMG_LAYER_PREV_BTN: UiRect = UiRect::new(92, 448, 28, 20);
+pub const IMG_LAYER_NEXT_BTN: UiRect = UiRect::new(124, 448, 28, 20);
+pub const IMG_LAYER_VIS_BTN: UiRect = UiRect::new(156, 448, 52, 20);
+pub const IMG_PBR_CHANNEL_BTN: UiRect = UiRect::new(212, 448, 98, 20);
+pub const IMG_SYNC_HABIT_BTN: UiRect = UiRect::new(32, 474, 134, 20);
 
 // Dev rects
 const DEV_BUILD_DEBUG: UiRect = UiRect::new(32, 358, 170, 22);
@@ -407,6 +423,20 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::ImageProcUndo)
             } else if IMG_NODE_REDO_BTN.contains(x, y) {
                 Some(ModeUiAction::ImageProcRedo)
+            } else if IMG_LAYER_MODE_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageToggleLayerMode)
+            } else if IMG_LAYER_ADD_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageLayerAdd)
+            } else if IMG_LAYER_PREV_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageLayerPrev)
+            } else if IMG_LAYER_NEXT_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageLayerNext)
+            } else if IMG_LAYER_VIS_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageLayerToggleVisible)
+            } else if IMG_PBR_CHANNEL_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageCyclePbrChannel)
+            } else if IMG_SYNC_HABIT_BTN.contains(x, y) {
+                Some(ModeUiAction::ImageSyncToHabit)
             } else {
                 None
             }
@@ -586,6 +616,9 @@ pub fn render_mode_panel(
         StudioId::Dcc => "MODEL / GENERATOR AND SCULPT",
         StudioId::Cad => "CAD PARAMETRIC + STEP AP214",
         StudioId::Geo => "GEO DEM + BSLEVEL BRIDGE",
+        StudioId::ImageTexture if view.interactive.image_doc.is_some() => {
+            "IMAGE MULTI-LAYER PBR STUDIO"
+        }
         StudioId::ImageTexture => "IMAGE 64x64 PAINT CANVAS",
         StudioId::DevSelfHost => "DEV SELF-HOST IDE (IN-PLACE EDIT)",
         StudioId::Audio => "AUDIO 16x4 STEP SEQUENCER",
@@ -776,25 +809,56 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
 
 fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let paint = &view.interactive.paint;
-    // Draw 64x64 texture at 2x2 scale inside IMG_CANVAS_RECT (128x128).
-    let w = paint.width.min(64);
-    let h = paint.height.min(64);
-    fb.blit_rgba_2x(IMG_CANVAS_RECT.x, IMG_CANVAS_RECT.y, w, h, &paint.pixels);
-    fb.stroke_rounded_rect(
-        IMG_CANVAS_RECT.x - 1,
-        IMG_CANVAS_RECT.y - 1,
-        IMG_CANVAS_RECT.w + 2,
-        IMG_CANVAS_RECT.h + 2,
-        2,
-        accent,
-    );
+    let doc_opt = view.interactive.image_doc.as_ref();
+    if let Some(doc) = doc_opt {
+        let active_layer = view.interactive.active_image_layer_index();
+        let channel = view.interactive.image_preview_channel;
+        if view
+            .interactive
+            .image_preview_cache
+            .is_valid_for(doc, channel, active_layer)
+        {
+            render_image_doc_cached_preview(
+                fb,
+                IMG_CANVAS_RECT,
+                &view.interactive.image_preview_cache,
+                accent,
+            );
+        } else {
+            let _ = render_image_doc_channel_preview(
+                fb,
+                IMG_CANVAS_RECT,
+                doc,
+                channel,
+                active_layer,
+                accent,
+            );
+        }
+    } else {
+        // Draw 64x64 texture at 2x2 scale inside IMG_CANVAS_RECT (128x128).
+        let w = paint.width.min(64);
+        let h = paint.height.min(64);
+        fb.blit_rgba_2x(IMG_CANVAS_RECT.x, IMG_CANVAS_RECT.y, w, h, &paint.pixels);
+        fb.stroke_rounded_rect(
+            IMG_CANVAS_RECT.x - 1,
+            IMG_CANVAS_RECT.y - 1,
+            IMG_CANVAS_RECT.w + 2,
+            IMG_CANVAS_RECT.h + 2,
+            2,
+            accent,
+        );
+    }
 
     let [sr, sg, sb, _] = paint.brush_color;
+    let can_undo = doc_opt.map_or(!paint.undo_stack.is_empty(), |d| d.undo_len() > 0);
+    let can_redo = doc_opt.map_or(!paint.redo_stack.is_empty(), |d| d.redo_len() > 0);
+    let stroke_count = doc_opt.map_or(paint.stroke_count, |d| d.stroke_count());
+
     fb.fill_rounded_rect(170, 144, 28, 22, 4, rgb(sr, sg, sb));
     fb.stroke_rounded_rect(170, 144, 28, 22, 4, rgb(235, 240, 248));
     draw_button(fb, IMG_COLOR_BTN, "COLOR", accent, !paint.eraser);
-    draw_button(fb, IMG_UNDO_BTN, "UND", accent, !paint.undo_stack.is_empty());
-    draw_button(fb, IMG_REDO_BTN, "RED", accent, !paint.redo_stack.is_empty());
+    draw_button(fb, IMG_UNDO_BTN, "UND", accent, can_undo);
+    draw_button(fb, IMG_REDO_BTN, "RED", accent, can_redo);
     draw_button(fb, IMG_ERASER_BTN, "ERS", rgb(245, 168, 86), paint.eraser);
     draw_button(fb, IMG_RAD_DEC_BTN, "-", accent, false);
     draw_button(fb, IMG_RAD_INC_BTN, "+", accent, false);
@@ -805,6 +869,7 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
         &format!("R:{:.0}", paint.brush_radius),
         rgb(208, 222, 244),
     );
+    draw_button(fb, IMG_LAYER_MODE_BTN, "LYR", accent, doc_opt.is_some());
     draw_button(fb, IMG_COMMIT_BTN, "DB", accent, false);
     draw_button(fb, IMG_EXPORT_PNG_BTN, "PNG", rgb(98, 218, 164), true);
     draw_button(fb, IMG_VIEW_HERO_BTN, "3D HERO", accent, true);
@@ -818,7 +883,7 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
             145,
             278,
             1,
-            &truncate(&format!("{} STR", paint.stroke_count), 9),
+            &truncate(&format!("{stroke_count} STR"), 9),
             rgb(220, 228, 244),
         );
     }
@@ -1529,8 +1594,73 @@ pub fn render_image_doc_preview(
         return Ok(());
     }
     let pixels = doc.composite_rgba8_pixels()?;
-    let src_w = doc.width() as usize;
-    let src_h = doc.height() as usize;
+    blit_rgba_scaled_preview(
+        fb,
+        rect,
+        doc.width() as usize,
+        doc.height() as usize,
+        &pixels,
+        accent,
+    );
+    Ok(())
+}
+
+/// Renders a specific [`crate::studio_shell::ImagePreviewChannel`] of `doc` into `rect` on `fb`.
+pub fn render_image_doc_channel_preview(
+    fb: &mut StudioFramebuffer,
+    rect: UiRect,
+    doc: &crate::studio_shell::ImageDocument,
+    channel: crate::studio_shell::ImagePreviewChannel,
+    active_layer: usize,
+    accent: u32,
+) -> Result<(), crate::studio_shell::ImageDocError> {
+    if rect.w <= 0 || rect.h <= 0 {
+        return Ok(());
+    }
+    let pixels = doc.preview_rgba8_pixels(channel, active_layer)?;
+    blit_rgba_scaled_preview(
+        fb,
+        rect,
+        doc.width() as usize,
+        doc.height() as usize,
+        &pixels,
+        accent,
+    );
+    Ok(())
+}
+
+/// Blits an already-synced [`crate::studio_shell::ImagePreviewCache`] into `rect` on `fb`
+/// with zero recompositing work on idle frames.
+pub fn render_image_doc_cached_preview(
+    fb: &mut StudioFramebuffer,
+    rect: UiRect,
+    cache: &crate::studio_shell::ImagePreviewCache,
+    accent: u32,
+) {
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    blit_rgba_scaled_preview(
+        fb,
+        rect,
+        cache.width as usize,
+        cache.height as usize,
+        cache.pixels(),
+        accent,
+    );
+}
+
+fn blit_rgba_scaled_preview(
+    fb: &mut StudioFramebuffer,
+    rect: UiRect,
+    src_w: usize,
+    src_h: usize,
+    pixels: &[[u8; 4]],
+    accent: u32,
+) {
+    if rect.w <= 0 || rect.h <= 0 || src_w == 0 || src_h == 0 || pixels.len() < src_w * src_h {
+        return;
+    }
     let fb_w = fb.width();
     let fb_h = fb.height();
     let dst_w = rect.w as usize;
@@ -1556,7 +1686,128 @@ pub fn render_image_doc_preview(
         }
     }
     fb.stroke_rounded_rect(rect.x - 1, rect.y - 1, rect.w + 2, rect.h + 2, 2, accent);
-    Ok(())
+}
+
+/// Renders the Multi-Layer PBR Studio inspector card (layer stack, visibility, PBR channel,
+/// dirty-tile cache telemetry, and Habit sync) in the left inspector when `image_doc` is active.
+pub fn render_image_layer_pbr_card(
+    fb: &mut StudioFramebuffer,
+    interactive: &StudioInteractiveState,
+    accent: u32,
+) {
+    let Some(doc) = interactive.image_doc.as_ref() else {
+        return;
+    };
+    let active_idx = interactive.active_image_layer_index();
+    let active_visible = doc.layer(active_idx).is_some_and(|l| l.visible);
+    let channel = interactive.image_preview_channel;
+
+    fb.draw_text(26, 426, 1, "MULTI-LAYER PBR STUDIO", accent);
+    fb.fill_rounded_rect(24, 439, 294, 192, 6, rgb(26, 32, 44));
+    fb.stroke_rounded_rect(24, 439, 294, 192, 6, rgb(48, 58, 78));
+
+    draw_button(fb, IMG_LAYER_ADD_BTN, "+LYR", accent, true);
+    draw_button(fb, IMG_LAYER_PREV_BTN, "<", accent, false);
+    draw_button(fb, IMG_LAYER_NEXT_BTN, ">", accent, false);
+    draw_button(
+        fb,
+        IMG_LAYER_VIS_BTN,
+        if active_visible { "VIS" } else { "HID" },
+        rgb(112, 212, 162),
+        active_visible,
+    );
+    draw_button(
+        fb,
+        IMG_PBR_CHANNEL_BTN,
+        &format!("CH:{}", channel.label()),
+        rgb(245, 190, 92),
+        channel != crate::studio_shell::ImagePreviewChannel::Composite,
+    );
+    draw_button(
+        fb,
+        IMG_SYNC_HABIT_BTN,
+        "SYNC -> 64x64",
+        rgb(118, 210, 245),
+        false,
+    );
+    fb.draw_text(
+        172,
+        480,
+        1,
+        &format!(
+            "{}x{} L:{}/{}",
+            doc.width(),
+            doc.height(),
+            active_idx + 1,
+            doc.layer_count()
+        ),
+        rgb(210, 224, 245),
+    );
+
+    // Layer stack list (top-most layer first, up to 6 visible rows)
+    fb.fill_rounded_rect(32, 500, 278, 96, 4, rgb(18, 22, 30));
+    fb.stroke_rounded_rect(32, 500, 278, 96, 4, rgb(42, 52, 70));
+    let total = doc.layer_count();
+    let max_rows = 6usize;
+    let start_rev = if total > max_rows {
+        let pos_from_top = total - 1 - active_idx;
+        pos_from_top
+            .saturating_sub(max_rows / 2)
+            .min(total - max_rows)
+    } else {
+        0
+    };
+    for row in 0..max_rows.min(total) {
+        let idx = total - 1 - (start_rev + row);
+        let Some(layer) = doc.layer(idx) else {
+            continue;
+        };
+        let ry = 505 + row as i32 * 15;
+        let is_active = idx == active_idx;
+        if is_active {
+            fb.fill_rect(35, ry - 1, 272, 13, rgb(38, 48, 68));
+        }
+        let vis_tag = if layer.visible { "V" } else { "-" };
+        let marker = if is_active { ">" } else { " " };
+        let line = format!(
+            "{marker}[{vis_tag}] #{idx} {} ({:.0}%)",
+            truncate(&layer.name, 14),
+            layer.opacity * 100.0
+        );
+        let col = if !layer.visible {
+            rgb(122, 132, 152)
+        } else if is_active {
+            rgb(245, 248, 255)
+        } else {
+            rgb(192, 206, 228)
+        };
+        fb.draw_text(38, ry + 2, 1, &line, col);
+    }
+
+    fb.draw_text(
+        32,
+        604,
+        1,
+        &format!(
+            "CACHE UPD:{} DIRTY:{} STR:{}",
+            interactive.image_preview_cache.update_count,
+            interactive.image_preview_cache.last_dirty_tiles,
+            doc.stroke_count()
+        ),
+        rgb(154, 196, 214),
+    );
+    fb.draw_text(
+        32,
+        618,
+        1,
+        &format!(
+            "UNDO:{} REDO:{} CH:{}",
+            doc.undo_len(),
+            doc.redo_len(),
+            channel.label()
+        ),
+        rgb(168, 222, 192),
+    );
 }
 
 /// Resolves a scratch output path via `foundation::native::resolve_scratch_dir`.

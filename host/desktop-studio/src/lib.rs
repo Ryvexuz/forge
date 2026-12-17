@@ -2154,9 +2154,16 @@ impl DesktopStudioApp {
         if self.showing_study() && !matches!(action, ModeUiAction::StudyCommand(_)) {
             return Err("Leave Study first".into());
         }
-        if self.proc_graph.authored && matches!(action, ModeUiAction::ImagePaintStart { .. }
-            | ModeUiAction::ImagePaintDrag { .. } | ModeUiAction::ImageUndo | ModeUiAction::ImageRedo
-            | ModeUiAction::ImageCommitAssetDb)
+        if self.proc_graph.authored
+            && !self.workspace.interactive.image_doc_active()
+            && matches!(
+                action,
+                ModeUiAction::ImagePaintStart { .. }
+                    | ModeUiAction::ImagePaintDrag { .. }
+                    | ModeUiAction::ImageUndo
+                    | ModeUiAction::ImageRedo
+                    | ModeUiAction::ImageCommitAssetDb
+            )
         {
             self.workspace.interactive.paint.check_source(&self.workspace.context.doc.db)?;
         }
@@ -2218,41 +2225,62 @@ impl DesktopStudioApp {
             }
             ModeUiAction::ImagePaintStart { u, v } => {
                 self.activate_paint_tools();
-                self.workspace.interactive.paint.begin_stroke();
-                self.workspace
-                    .interactive
-                    .paint
-                    .paint_dab_with_pressure(u, v, self.pen_pressure);
-                let ver = self
-                    .workspace
-                    .interactive
-                    .paint
-                    .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
-                self.workspace.context.selected_uri =
-                    Some("textures://hero/painted_albedo.png".to_string());
-                self.refresh_active_hero();
-                self.mode_status = format!("paint stroke -> v{ver}");
+                if self.workspace.interactive.image_doc_active() {
+                    self.paint_image_doc_dab(u, v, true)?;
+                } else {
+                    self.workspace.interactive.paint.begin_stroke();
+                    self.workspace.interactive.paint.paint_dab_with_pressure(
+                        u,
+                        v,
+                        self.pen_pressure,
+                    );
+                    let ver = self
+                        .workspace
+                        .interactive
+                        .paint
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.workspace.context.selected_uri =
+                        Some("textures://hero/painted_albedo.png".to_string());
+                    self.refresh_active_hero();
+                    self.mode_status = format!("paint stroke -> v{ver}");
+                }
             }
             ModeUiAction::ImagePaintDrag { u, v } => {
                 self.activate_paint_tools();
-                self.workspace
-                    .interactive
-                    .paint
-                    .paint_dab_with_pressure(u, v, self.pen_pressure);
-                let ver = self
-                    .workspace
-                    .interactive
-                    .paint
-                    .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
-                self.refresh_active_hero();
-                self.mode_status = format!("paint dab -> v{ver}");
+                if self.workspace.interactive.image_doc_active() {
+                    self.paint_image_doc_dab(u, v, false)?;
+                } else {
+                    self.workspace.interactive.paint.paint_dab_with_pressure(
+                        u,
+                        v,
+                        self.pen_pressure,
+                    );
+                    let ver = self
+                        .workspace
+                        .interactive
+                        .paint
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.refresh_active_hero();
+                    self.mode_status = format!("paint dab -> v{ver}");
+                }
             }
             ModeUiAction::ImageCycleColor => {
                 self.workspace.interactive.paint.cycle_color();
                 self.mode_status = "cycled paint color".to_string();
             }
             ModeUiAction::ImageUndo => {
-                if self.workspace.interactive.paint.undo() {
+                if let Some(doc) = self.workspace.interactive.image_doc.as_mut() {
+                    if doc.has_active_stroke() {
+                        let _ = doc.finish_interactive_stroke();
+                    }
+                    if doc.undo().is_some() {
+                        self.mode_status = format!(
+                            "image layer undo (undo={} redo={})",
+                            doc.undo_len(),
+                            doc.redo_len()
+                        );
+                    }
+                } else if self.workspace.interactive.paint.undo() {
                     let ver = self
                         .workspace
                         .interactive
@@ -2263,7 +2291,18 @@ impl DesktopStudioApp {
                 }
             }
             ModeUiAction::ImageRedo => {
-                if self.workspace.interactive.paint.redo() {
+                if let Some(doc) = self.workspace.interactive.image_doc.as_mut() {
+                    if doc.has_active_stroke() {
+                        let _ = doc.finish_interactive_stroke();
+                    }
+                    if doc.redo().is_some() {
+                        self.mode_status = format!(
+                            "image layer redo (undo={} redo={})",
+                            doc.undo_len(),
+                            doc.redo_len()
+                        );
+                    }
+                } else if self.workspace.interactive.paint.redo() {
                     let ver = self
                         .workspace
                         .interactive
@@ -2289,6 +2328,11 @@ impl DesktopStudioApp {
                 };
             }
             ModeUiAction::ImageCommitAssetDb => {
+                if self.workspace.interactive.image_doc_active() {
+                    self.workspace
+                        .interactive
+                        .sync_image_doc_to_habit_canvas()?;
+                }
                 let ver = self
                     .workspace
                     .interactive
@@ -2299,6 +2343,11 @@ impl DesktopStudioApp {
                 self.mode_status = format!("committed AssetDb v{ver}");
             }
             ModeUiAction::ImageExportPng => {
+                if self.workspace.interactive.image_doc_active() {
+                    self.workspace
+                        .interactive
+                        .sync_image_doc_to_habit_canvas()?;
+                }
                 let _ = self.export_image_png_to_scratch()?;
             }
             ModeUiAction::ImageToggleGamePreview => {
@@ -2311,6 +2360,16 @@ impl DesktopStudioApp {
                 }.into();
             }
             ModeUiAction::ImageApplyToHero3d => {
+                if self.workspace.interactive.image_doc_active() {
+                    self.workspace
+                        .interactive
+                        .sync_image_doc_to_habit_canvas()?;
+                    let _ = self
+                        .workspace
+                        .interactive
+                        .paint
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                }
                 self.select_view(StudioMode::Paint);
                 let _ = self.load_hero_mesh_to_visbuffer()?;
             }
@@ -2325,6 +2384,86 @@ impl DesktopStudioApp {
             }
             ModeUiAction::ImageProcRedo => {
                 let _ = self.redo_procedural_nodegraph()?;
+            }
+            ModeUiAction::ImageToggleLayerMode => {
+                if self.workspace.interactive.image_doc_active() {
+                    self.workspace.interactive.disable_image_doc()?;
+                    self.mode_status = "64x64 Habit canvas mode".to_string();
+                } else {
+                    let dim = studio_shell::DEFAULT_IMAGE_DOC_DIM;
+                    self.workspace.interactive.ensure_image_doc(dim, dim)?;
+                    self.workspace.interactive.sync_image_doc_preview()?;
+                    self.mode_status = format!("multi-layer {dim}x{dim} active");
+                }
+            }
+            ModeUiAction::ImageLayerAdd => {
+                let idx = self.workspace.interactive.add_image_layer(
+                    None,
+                    raster::layer::BlendMode::Normal,
+                    1.0,
+                )?;
+                let name = self
+                    .workspace
+                    .interactive
+                    .image_doc
+                    .as_ref()
+                    .and_then(|d| d.layer(idx))
+                    .map_or("Layer", |l| l.name.as_str())
+                    .to_string();
+                self.mode_status = format!("added layer #{idx} ({name})");
+            }
+            ModeUiAction::ImageLayerPrev => {
+                if self.workspace.interactive.image_doc_active() {
+                    let idx = self.workspace.interactive.cycle_image_layer(-1)?;
+                    self.mode_status = format!("active layer #{idx}");
+                }
+            }
+            ModeUiAction::ImageLayerNext => {
+                if self.workspace.interactive.image_doc_active() {
+                    let idx = self.workspace.interactive.cycle_image_layer(1)?;
+                    self.mode_status = format!("active layer #{idx}");
+                }
+            }
+            ModeUiAction::ImageLayerSelect(index) => {
+                let idx = self.workspace.interactive.select_image_layer(index)?;
+                self.mode_status = format!("active layer #{idx}");
+            }
+            ModeUiAction::ImageLayerToggleVisible => {
+                if self.workspace.interactive.image_doc_active() {
+                    let visible = self
+                        .workspace
+                        .interactive
+                        .toggle_active_image_layer_visibility()?;
+                    let idx = self.workspace.interactive.active_image_layer_index();
+                    self.mode_status = format!(
+                        "layer #{idx} {}",
+                        if visible { "visible" } else { "hidden" }
+                    );
+                }
+            }
+            ModeUiAction::ImageCyclePbrChannel => {
+                let ch = self.workspace.interactive.cycle_image_preview_channel();
+                self.mode_status = format!("preview channel: {}", ch.label());
+            }
+            ModeUiAction::ImageSetPbrChannel(channel) => {
+                self.workspace
+                    .interactive
+                    .set_image_preview_channel(channel);
+                self.mode_status = format!("preview channel: {}", channel.label());
+            }
+            ModeUiAction::ImageSyncToHabit => {
+                if self.workspace.interactive.image_doc_active() {
+                    self.workspace
+                        .interactive
+                        .sync_image_doc_to_habit_canvas()?;
+                    let ver = self
+                        .workspace
+                        .interactive
+                        .paint
+                        .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                    self.refresh_active_hero();
+                    self.mode_status = format!("synced multi-layer -> Habit v{ver}");
+                }
             }
             ModeUiAction::DevScanWorkspace => {
                 let _ = self.scan_dev_workspace()?;
@@ -2779,6 +2918,68 @@ impl DesktopStudioApp {
         }
     }
 
+    fn paint_image_doc_dab(&mut self, u: f32, v: f32, start_stroke: bool) -> Result<(), String> {
+        let active_pen = self.pointer.active_pen();
+        let brush_color = if self.workspace.interactive.paint.eraser {
+            [216, 198, 174, 255]
+        } else {
+            self.workspace.interactive.paint.brush_color
+        };
+        let brush_radius = self.workspace.interactive.paint.brush_radius;
+        let stabilize = self.workspace.interactive.image_stabilize;
+        let layer_idx = self.workspace.interactive.active_image_layer_index();
+        let Some(doc) = self.workspace.interactive.image_doc.as_mut() else {
+            return Ok(());
+        };
+        let doc_w = doc.width();
+        let doc_h = doc.height();
+        let dab = active_pen
+            .and_then(|pen| {
+                pen_input::pen_sample_to_stylus_dab_auto(
+                    pen,
+                    modes_ui::IMG_CANVAS_RECT,
+                    doc_w,
+                    doc_h,
+                )
+            })
+            .unwrap_or_else(|| {
+                let cx = f64::from(u.clamp(0.0, 1.0)) * f64::from(doc_w.saturating_sub(1));
+                let cy = f64::from(v.clamp(0.0, 1.0)) * f64::from(doc_h.saturating_sub(1));
+                let pressure = if self.pen_pressure.is_finite() {
+                    self.pen_pressure.clamp(0.05, 1.0)
+                } else {
+                    1.0
+                };
+                raster::paint::StylusDab::new([cx, cy], pressure, 0.0, 0.0, 0.0)
+            });
+        let min_dim = f64::from(doc_w.min(doc_h));
+        let size_scale =
+            (f64::from(brush_radius.max(0.5)) / 4.0) * (min_dim / 256.0).clamp(0.15, 2.0) * 0.45;
+        let options = raster::paint::BrushOptions {
+            size_scale,
+            hardness: 0.75,
+            opacity_scale: 0.95,
+            stabilize,
+        };
+        if start_stroke {
+            if doc.has_active_stroke() {
+                let _ = doc.finish_interactive_stroke();
+            }
+            doc.begin_interactive_stroke(layer_idx, brush_color, options)
+                .map_err(|e| e.to_string())?;
+        } else if !doc.has_active_stroke() {
+            doc.begin_interactive_stroke(layer_idx, brush_color, options)
+                .map_err(|e| e.to_string())?;
+        }
+        let change = doc.push_interactive_dab(dab).map_err(|e| e.to_string())?;
+        self.mode_status = format!(
+            "layer #{layer_idx} {} ({} tiles)",
+            if start_stroke { "stroke" } else { "dab" },
+            change.tiles.len()
+        );
+        Ok(())
+    }
+
     pub fn click_mode_ui(&mut self, x: i32, y: i32) -> Result<bool, String> {
         if self.material_click(x, y) {
             return Ok(true);
@@ -2802,7 +3003,18 @@ impl DesktopStudioApp {
         } else if self.showing_motor() {
             motor_panel::hit(x, y).map(ModeUiAction::Motor)
         } else {
-            hit_test_mode_ui(self.active_studio, x, y, false)
+            hit_test_mode_ui(self.active_studio, x, y, false).filter(|act| {
+                !((self.showing_game() || !self.workspace.interactive.image_doc_active())
+                    && matches!(
+                        act,
+                        ModeUiAction::ImageLayerAdd
+                            | ModeUiAction::ImageLayerPrev
+                            | ModeUiAction::ImageLayerNext
+                            | ModeUiAction::ImageLayerToggleVisible
+                            | ModeUiAction::ImageCyclePbrChannel
+                            | ModeUiAction::ImageSyncToHabit
+                    ))
+            })
         };
         if let Some(action) = action {
             self.dispatch_ui_action(action)?;
@@ -4104,6 +4316,11 @@ impl DesktopStudioApp {
                 vis.upload_scene(&dag, Some(&self.gi_grid));
             }
             self.imported_dag = Some(dag);
+        }
+        if self.active_studio == StudioId::ImageTexture
+            && self.workspace.interactive.image_doc_active()
+        {
+            let _ = self.workspace.interactive.sync_image_doc_preview()?;
         }
         self.frame_index += 1;
         self.render_current_frame()
