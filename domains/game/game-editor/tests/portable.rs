@@ -119,6 +119,21 @@ fn packaged_game_matches_the_editor_through_completion() {
     assert!(report.contains("score=2/2 pickups=[38, 87]"));
     let out = dir.join("capture");
     let player = pkg.join(Path::new(PLAYER).file_name().unwrap());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&player).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o100,
+            0o100,
+            "packaged player must be owner-executable: {mode:o}"
+        );
+        assert_eq!(
+            mode & 0o022,
+            0,
+            "packaged player must not be group/world-writable: {mode:o}"
+        );
+    }
     assert_eq!(
         invoke(&player, &[Path::new("--replay"), &out], true),
         report

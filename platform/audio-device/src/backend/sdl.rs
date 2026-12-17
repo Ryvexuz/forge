@@ -6,8 +6,8 @@ use crate::evidence::PlaybackEvidence;
 use crate::ring::{SpscConsumer, SpscProducer, SpscRing, StreamLifecycle};
 use foundation::dynlib::DynLib;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use window_input::{SDL_INIT_LOCK, load_sdl3};
 
@@ -31,8 +31,9 @@ type Stream = *mut c_void;
 type Feed = unsafe extern "C" fn(*mut c_void, Stream, c_int, c_int);
 type Put = unsafe extern "C" fn(Stream, *const c_void, c_int) -> bool;
 
-struct Audio {
+struct SdlAudioApi {
     _lib: DynLib,
+    init: unsafe extern "C" fn(u32) -> bool,
     quit: unsafe extern "C" fn(u32),
     error: unsafe extern "C" fn() -> *const c_char,
     driver: unsafe extern "C" fn() -> *const c_char,
@@ -47,22 +48,24 @@ struct Audio {
     destroy: unsafe extern "C" fn(Stream),
 }
 
-impl Audio {
-    fn init() -> Result<Self, String> {
-        let _guard = SDL_INIT_LOCK
-            .lock()
-            .map_err(|_| "SDL initialization lock poisoned")?;
+// Hold the confined SDL3 library handle process-wide (like window-input's
+// video runtime) so audio-only Playback teardown calls SDL_QuitSubSystem
+// without dlclose-ing SDL3 without SDL_Quit. Failed loads are never cached.
+static SDL_AUDIO_API: OnceLock<SdlAudioApi> = OnceLock::new();
+
+impl SdlAudioApi {
+    fn load() -> Result<Self, String> {
         let lib = load_sdl3()?;
         macro_rules! symbol {
             ($name:literal) => {{
                 // SAFETY: Types below follow SDL3's SDL_init.h, SDL_error.h and
-                // SDL_audio.h. Audio holds the library through the final quit.
+                // SDL_audio.h. SDL_AUDIO_API keeps the library alive for the process.
                 unsafe { lib.symbol($name) }.map_err(|e| e.to_string())?
             }};
         }
-        let init: unsafe extern "C" fn(u32) -> bool = symbol!(c"SDL_InitSubSystem");
-        let error: unsafe extern "C" fn() -> *const c_char = symbol!(c"SDL_GetError");
-        // Resolve everything before acquiring the SDL subsystem reference.
+        let init = symbol!(c"SDL_InitSubSystem");
+        let error = symbol!(c"SDL_GetError");
+        // Resolve everything before storing the library handle or acquiring audio.
         let quit = symbol!(c"SDL_QuitSubSystem");
         let driver = symbol!(c"SDL_GetCurrentAudioDriver");
         let open = symbol!(c"SDL_OpenAudioDeviceStream");
@@ -74,12 +77,9 @@ impl Audio {
         let flush = symbol!(c"SDL_FlushAudioStream");
         let queued = symbol!(c"SDL_GetAudioStreamQueued");
         let destroy = symbol!(c"SDL_DestroyAudioStream");
-        // SAFETY: Serialized with video initialization. No global SDL_Quit.
-        if !unsafe { init(INIT_AUDIO) } {
-            return Err(last_error(error, "SDL_InitSubSystem(audio)"));
-        }
         Ok(Self {
             _lib: lib,
+            init,
             quit,
             error,
             driver,
@@ -94,9 +94,36 @@ impl Audio {
             destroy,
         })
     }
+}
+
+struct Audio {
+    api: &'static SdlAudioApi,
+}
+
+impl Audio {
+    fn init() -> Result<Self, String> {
+        let _guard = SDL_INIT_LOCK
+            .lock()
+            .map_err(|_| "SDL initialization lock poisoned")?;
+        let api = match SDL_AUDIO_API.get() {
+            Some(api) => api,
+            None => {
+                let loaded = SdlAudioApi::load()?;
+                let _ = SDL_AUDIO_API.set(loaded);
+                SDL_AUDIO_API
+                    .get()
+                    .ok_or("SDL3 audio library failed to store in OnceLock")?
+            }
+        };
+        // SAFETY: Serialized with video initialization. No global SDL_Quit.
+        if !unsafe { (api.init)(INIT_AUDIO) } {
+            return Err(last_error(api.error, "SDL_InitSubSystem(audio)"));
+        }
+        Ok(Self { api })
+    }
 
     fn failure(&self, operation: &str) -> String {
-        last_error(self.error, operation)
+        last_error(self.api.error, operation)
     }
 }
 
@@ -110,7 +137,7 @@ impl Drop for Audio {
     fn drop(&mut self) {
         let _guard = SDL_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: Exactly one successful initialization, all streams destroyed.
-        unsafe { (self.quit)(INIT_AUDIO) };
+        unsafe { (self.api.quit)(INIT_AUDIO) };
     }
 }
 
@@ -228,13 +255,13 @@ impl Playback {
             input,
             channels,
             counters: counters.clone(),
-            put: audio.put,
+            put: audio.api.put,
             origin,
             scratch: vec![0.0; backend.buffer_frames as usize * channels],
         }));
         // SAFETY: SDL copies spec, starts paused and retains the stable callback
         // pointer only for the lifetime of the returned stream.
-        let stream = unsafe { (audio.open)(DEFAULT_PLAYBACK, &spec, feed, callback.cast()) };
+        let stream = unsafe { (audio.api.open)(DEFAULT_PLAYBACK, &spec, feed, callback.cast()) };
         if stream.is_null() {
             // SAFETY: No stream was created so SDL cannot call feed.
             unsafe { drop(Box::from_raw(callback)) };
@@ -278,7 +305,7 @@ impl Playback {
         if self.started.is_none() {
             self.started = Some(Instant::now());
             // SAFETY: The initialized stream is paused and has queued input.
-            if !unsafe { (self.audio.resume)(self.stream) } {
+            if !unsafe { (self.audio.api.resume)(self.stream) } {
                 self.counters.lifecycle.signal_device_loss();
                 return Err(self.audio.failure("SDL_ResumeAudioStreamDevice"));
             }
@@ -313,7 +340,7 @@ impl Playback {
             let callbacks = counts.callbacks.load(Ordering::Acquire);
             if let Some(at) = flushed_at {
                 // SAFETY: The live stream stays bound until drop.
-                let queued = unsafe { (self.audio.queued)(self.stream) };
+                let queued = unsafe { (self.audio.api.queued)(self.stream) };
                 if queued < 0 {
                     return Err(self.audio.failure("SDL_GetAudioStreamQueued"));
                 }
@@ -322,7 +349,7 @@ impl Playback {
                 }
             } else if counts.written.load(Ordering::Acquire) == self.submitted {
                 // SAFETY: The final block was copied to this live stream.
-                if !unsafe { (self.audio.flush)(self.stream) } {
+                if !unsafe { (self.audio.api.flush)(self.stream) } {
                     return Err(self.audio.failure("SDL_FlushAudioStream"));
                 }
                 flushed_at = Some(counts.callbacks.load(Ordering::Acquire));
@@ -345,16 +372,16 @@ impl Playback {
         // SAFETY: Stream is live and the output pointers have SDL_AudioSpec
         // and int layout. Copy SDL-owned names before teardown.
         let (driver, device) = unsafe {
-            let id = (self.audio.device)(self.stream);
-            if id == 0 || !(self.audio.format)(id, &mut spec, &mut frames) {
+            let id = (self.audio.api.device)(self.stream);
+            if id == 0 || !(self.audio.api.format)(id, &mut spec, &mut frames) {
                 return Err(self.audio.failure("SDL_GetAudioDeviceFormat"));
             }
-            let name = (self.audio.name)(id);
+            let name = (self.audio.api.name)(id);
             if name.is_null() {
                 return Err(self.audio.failure("SDL_GetAudioDeviceName"));
             }
             let device = CStr::from_ptr(name).to_string_lossy().into_owned();
-            let driver = (self.audio.driver)();
+            let driver = (self.audio.api.driver)();
             if driver.is_null() {
                 return Err(self.audio.failure("SDL_GetCurrentAudioDriver"));
             }
@@ -389,7 +416,7 @@ impl Drop for Playback {
         // SAFETY: Destroy synchronizes with the device and unbinds the stream
         // even on a grace timeout. Only then reclaim the unique callback box.
         unsafe {
-            (self.audio.destroy)(self.stream);
+            (self.audio.api.destroy)(self.stream);
             drop(Box::from_raw(self.callback));
         }
     }
