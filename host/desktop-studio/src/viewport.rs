@@ -828,6 +828,13 @@ fn render_left_inspector(fb: &mut StudioFramebuffer, state: &ViewportRenderState
         return;
     }
 
+    if state.active_studio == StudioId::ImageTexture && state.interactive.image_doc.is_some() {
+        crate::modes_ui::render_image_layer_pbr_card(fb, state.interactive, accent);
+        let done_line1 = truncate_str(state.preset.done_when, 44);
+        fb.draw_text(px + 16, py + ph - 18, 1, &done_line1, rgb(138, 152, 178));
+        return;
+    }
+
     // Adaptive Geometry & GPU VisBuffer telemetry card
     fb.draw_text(px + 14, cy, 1, "ADAPTIVE GEOMETRY + GPU VISBUFFER", accent);
     cy += 13;

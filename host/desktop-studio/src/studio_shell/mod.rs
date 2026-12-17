@@ -9,14 +9,14 @@ pub mod shell;
 pub mod studios;
 
 pub use image_doc::{
-    DEFAULT_VIEWPORT_PBR_TARGETS, ImageDocError, ImageDocument, ImageLayer,
-    LiveViewportSyncResult, PbrAuthoringConfig, PbrChannelStats, PbrChannelSummary, PbrExport,
-    default_studio_bake_meshes,
+    DEFAULT_VIEWPORT_PBR_TARGETS, ImageDocError, ImageDocument, ImageLayer, ImagePreviewCache,
+    ImagePreviewChannel, LiveViewportSyncResult, PbrAuthoringConfig, PbrChannelStats,
+    PbrChannelSummary, PbrExport, default_studio_bake_meshes,
 };
 pub use interactive::{
-    AudioMasterFx, AudioPatternState, CadStudioState, DevWorkspaceState, EdaPad, EdaStudioState,
-    GeoStudioState, MediaClip, MediaStudioState, SimStudioState, StudioInteractiveState,
-    TexturePaintCanvas,
+    AudioMasterFx, AudioPatternState, CadStudioState, DEFAULT_IMAGE_DOC_DIM, DevWorkspaceState,
+    EdaPad, EdaStudioState, GeoStudioState, MediaClip, MediaStudioState, SimStudioState,
+    StudioInteractiveState, TexturePaintCanvas,
 };
 pub use schema::{StudioSchema, UiParamSchema, UiParamWidget, studio_parameter_schemas};
 pub use script::{ScriptError, ScriptOutput, exec_script};
