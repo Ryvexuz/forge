@@ -46,6 +46,7 @@ pub enum ModeUiAction {
     GeoExportSvg,
     GeoCycleBiome,
     GeoPackageGame,
+    GeoImportRealDem,
     // Image
     ImagePaintStart { u: f32, v: f32 },
     ImagePaintDrag { u: f32, v: f32 },
@@ -127,6 +128,7 @@ pub enum ModeUiAction {
     Notebook(crate::sim_notebook::Action),
     Habit(crate::habit_editor::Action),
     Motor(crate::motor_panel::MotorAction),
+    SimSuite(crate::sim_suite_panel::SimSuiteAction),
     SimCyclePreset,
     SimToggleFootprint,
     SimCheckMesh,
@@ -193,6 +195,7 @@ pub const GEO_APPLY_TERRAIN_BTN: UiRect = UiRect::new(32, 202, 278, 24);
 pub const GEO_EXPORT_SVG_BTN: UiRect = UiRect::new(32, 230, 278, 22);
 pub const GEO_BIOME_BTN: UiRect = UiRect::new(32, 256, 174, 22);
 pub const GEO_PKG_GAME_BTN: UiRect = UiRect::new(210, 256, 100, 22);
+pub const GEO_IMPORT_REAL_BTN: UiRect = UiRect::new(204, 316, 106, 22);
 
 // Image rects
 pub const IMG_CANVAS_RECT: UiRect = UiRect::new(32, 144, 128, 128);
@@ -357,6 +360,8 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::GeoCycleBiome)
             } else if GEO_PKG_GAME_BTN.contains(x, y) {
                 Some(ModeUiAction::GeoPackageGame)
+            } else if GEO_IMPORT_REAL_BTN.contains(x, y) {
+                Some(ModeUiAction::GeoImportRealDem)
             } else {
                 None
             }
@@ -512,6 +517,10 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::Notebook(crate::sim_notebook::Action::Reopen))
             } else if crate::motor_panel::TOGGLE.contains(x, y) {
                 Some(ModeUiAction::Motor(crate::motor_panel::MotorAction::Toggle))
+            } else if crate::sim_suite_panel::TOGGLE_BTN.contains(x, y) {
+                Some(ModeUiAction::SimSuite(
+                    crate::sim_suite_panel::SimSuiteAction::Toggle,
+                ))
             } else if SIM_PRESET_BTN.contains(x, y) {
                 Some(ModeUiAction::SimCyclePreset)
             } else if SIM_FOOTPRINT_BTN.contains(x, y) {
@@ -769,8 +778,15 @@ fn render_geo_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         318,
         1,
-        &truncate(view.mode_status, 44),
+        &truncate(view.mode_status, 26),
         rgb(142, 222, 168),
+    );
+    draw_button(
+        fb,
+        GEO_IMPORT_REAL_BTN,
+        "REAL GEOTIFF",
+        rgb(118, 204, 244),
+        true,
     );
 }
 
@@ -1477,8 +1493,15 @@ fn render_sim_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent
         32,
         326,
         1,
-        &truncate(view.mode_status, 44),
+        &truncate(view.mode_status, 28),
         rgb(174, 196, 224),
+    );
+    draw_button(
+        fb,
+        crate::sim_suite_panel::TOGGLE_BTN,
+        "RUN SUITE",
+        accent,
+        false,
     );
 }
 
