@@ -31,13 +31,15 @@
 //! # Verification ([`simulate_and_verify_surface_gcode`])
 //!
 //! The RS-274 program is parsed back and every `G00`/`G01` segment is sampled. A
-//! ball-nose sample gouges when the ball centre is closer than `R - gouge_tol` to the
-//! mesh (true 3D distance). A flat-end sample gouges when its tip is more than
+//! ball-nose sample gouges when the tool axis above the tip (the ball centre and the
+//! vertical shank of a 3-axis cutter) is closer than `R - gouge_tol` to the mesh (true
+//! 3D distance). A flat-end sample gouges when its tip is more than
 //! `gouge_tol` below the flat drop-cutter height. A rapid crashes when it penetrates
 //! the mesh or cuts into the stock material that is left. The material is tracked as a
 //! tool-envelope heightmap that `G01` moves remove. Surface error is the largest
 //! `|distance - R|` along `G01` segments whose two endpoints touch the surface.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use crate::error::CamError;
@@ -94,6 +96,12 @@ impl SurfaceMesh {
             return Err(CamError::resource_limit(format!(
                 "OCCT tessellation vertex count {} exceeds {MAX_SURFACE_VERTICES}",
                 tess.vertices.len()
+            )));
+        }
+        if tess.triangles.len() > MAX_SURFACE_TRIANGLES {
+            return Err(CamError::resource_limit(format!(
+                "OCCT tessellation triangle count {} exceeds {MAX_SURFACE_TRIANGLES}",
+                tess.triangles.len()
             )));
         }
         let vertices = tess.vertices.iter().map(|v| [v.x, v.y, v.z]).collect();
@@ -382,6 +390,39 @@ impl SurfaceIndex {
         found.then(|| best2.sqrt())
     }
 
+    /// Shortest distance from the mesh to the upward vertical ray that starts at `c` (the
+    /// axis of a 3-axis cutter above its ball centre), if it is `<= max_dist`. A ball
+    /// nose with its shank penetrates the mesh exactly when this is below the radius.
+    fn distance_to_tool_axis(&self, c: [f64; 3], max_dist: f64) -> Option<f64> {
+        let mut best = max_dist;
+        let mut found = false;
+        self.for_each_candidate(
+            c[0] - max_dist,
+            c[0] + max_dist,
+            c[1] - max_dist,
+            c[1] + max_dist,
+            |t| {
+                // Ray points above the triangle's top are farther from it than the point
+                // at that height, so the ray can be cut there.
+                let top = [c[0], c[1], c[2].max(t.max[2])];
+                let lo = [t.min[0], t.min[1], t.min[2]];
+                let hi = [t.max[0], t.max[1], t.max[2]];
+                let dxy = (lo[0] - c[0]).max(0.0).max(c[0] - hi[0]);
+                let dyy = (lo[1] - c[1]).max(0.0).max(c[1] - hi[1]);
+                let dz = (lo[2] - top[2]).max(0.0).max(c[2] - hi[2]);
+                if dxy * dxy + dyy * dyy + dz * dz > best * best {
+                    return;
+                }
+                let d = vertical_segment_triangle_distance(c, top[2], t);
+                if d <= best {
+                    best = d;
+                    found = true;
+                }
+            },
+        );
+        found.then_some(best)
+    }
+
     fn cell_ix(&self, x: f64) -> usize {
         let f = ((x - self.min[0]) / self.cell).floor();
         if f <= 0.0 {
@@ -529,7 +570,8 @@ impl SurfaceIndex {
                     (x + r * gx / gl, y + r * gy / gl)
                 };
                 if point_in_triangle_xy(qx, qy, t) {
-                    best = best.max((t.d - t.n[0] * qx - t.n[1] * qy) / t.n[2]);
+                    let z = (t.d - t.n[0] * qx - t.n[1] * qy) / t.n[2];
+                    best = best.max(z.min(t.max[2]));
                 }
             }
         });
@@ -592,8 +634,68 @@ fn point_in_triangle_xy(x: f64, y: f64, t: &Tri) -> bool {
     let d0 = c(t.p[0], t.p[1]);
     let d1 = c(t.p[1], t.p[2]);
     let d2 = c(t.p[2], t.p[0]);
-    let eps = 1e-12;
+    // Relative to the triangle's XY extent (the cross products scale with length²).
+    let ext = (t.max[0] - t.min[0]).max(t.max[1] - t.min[1]);
+    let eps = 1e-12 * ext * ext;
     (d0 >= -eps && d1 >= -eps && d2 >= -eps) || (d0 <= eps && d1 <= eps && d2 <= eps)
+}
+
+/// Distance from triangle `t` to the vertical segment from `c` up to height `top`. The
+/// minimum is at a crossing, at a segment end, or between the segment and an edge.
+fn vertical_segment_triangle_distance(c: [f64; 3], top: f64, t: &Tri) -> f64 {
+    if !t.degenerate && t.n[2] > FACET_NZ_MIN && point_in_triangle_xy(c[0], c[1], t) {
+        let z = (t.d - t.n[0] * c[0] - t.n[1] * c[1]) / t.n[2];
+        if (c[2]..=top).contains(&z) {
+            return 0.0;
+        }
+    }
+    let e = [c[0], c[1], top];
+    let mut best2 = norm2(sub(c, closest_point_on_triangle(c, t)))
+        .min(norm2(sub(e, closest_point_on_triangle(e, t))));
+    for k in 0..3 {
+        best2 = best2.min(segment_segment_dist2(c, e, t.p[k], t.p[(k + 1) % 3]));
+    }
+    best2.sqrt()
+}
+
+/// Squared distance between segments `p1-q1` and `p2-q2` (Ericson, Real-Time Collision
+/// Detection, 5.1.9).
+fn segment_segment_dist2(p1: [f64; 3], q1: [f64; 3], p2: [f64; 3], q2: [f64; 3]) -> f64 {
+    let d1 = sub(q1, p1);
+    let d2 = sub(q2, p2);
+    let r = sub(p1, p2);
+    let a = dot(d1, d1);
+    let e = dot(d2, d2);
+    let f = dot(d2, r);
+    let eps = 1e-300;
+    let (s, t) = if a <= eps && e <= eps {
+        (0.0, 0.0)
+    } else if a <= eps {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot(d1, r);
+        if e <= eps {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > 0.0 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    norm2(sub(add(p1, scale(d1, s)), add(p2, scale(d2, t))))
 }
 
 fn closest_point_on_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -713,6 +815,12 @@ struct SurfacePlan<'a> {
     min_step: f64,
     /// Largest cusp-to-surface distance accepted between adjacent raster passes.
     cusp_target: f64,
+    /// Toolpath points that generation may still create. Every point pushed by
+    /// `polyline`/`refine`/`refine_contour` is charged before it is stored, and contour
+    /// extraction checks its segment count against it, so the whole operation stores at
+    /// most this many points and every refinement recursion makes at most
+    /// `2 * budget + 1` calls.
+    budget: Cell<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -724,6 +832,18 @@ struct Sample {
 }
 
 impl SurfacePlan<'_> {
+    /// Takes `n` points from the budget or fails closed.
+    fn charge(&self, n: usize) -> Result<(), CamError> {
+        let left = self.budget.get();
+        if n > left {
+            return Err(CamError::resource_limit(format!(
+                "surface toolpath exceeds {MAX_SURFACE_MOVES} points"
+            )));
+        }
+        self.budget.set(left - n);
+        Ok(())
+    }
+
     fn center_z(&self, x: f64, y: f64) -> Option<f64> {
         self.index.ball_center_z(self.r, x, y)
     }
@@ -737,11 +857,18 @@ impl SurfacePlan<'_> {
     }
 
     /// Drop-cutter samples along the XY segment `a -> b`, both ends included.
-    fn polyline(&self, a: [f64; 2], b: [f64; 2]) -> Vec<Sample> {
+    fn polyline(&self, a: [f64; 2], b: [f64; 2]) -> Result<Vec<Sample>, CamError> {
         let len = (b[0] - a[0]).hypot(b[1] - a[1]);
-        let n = (len / self.l_max).ceil().max(1.0) as usize;
+        let nf = (len / self.l_max).ceil().max(1.0);
+        if nf + 1.0 > self.budget.get() as f64 {
+            return Err(CamError::resource_limit(format!(
+                "surface toolpath exceeds {MAX_SURFACE_MOVES} points"
+            )));
+        }
+        let n = nf as usize;
         let mut out = Vec::with_capacity(n + 1);
         let mut prev = self.sample(a[0], a[1]);
+        self.charge(1)?;
         out.push(prev);
         for i in 1..=n {
             let t = i as f64 / n as f64;
@@ -750,18 +877,25 @@ impl SurfacePlan<'_> {
             } else {
                 self.sample(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
             };
-            self.refine(prev, q, 0, &mut out);
+            self.refine(prev, q, 0, &mut out)?;
+            self.charge(1)?;
             out.push(q);
             prev = q;
         }
-        out
+        Ok(out)
     }
 
     /// Pushes the refinement samples strictly between `p` and `q`, in order.
-    fn refine(&self, p: Sample, q: Sample, depth: u32, out: &mut Vec<Sample>) {
+    fn refine(
+        &self,
+        p: Sample,
+        q: Sample,
+        depth: u32,
+        out: &mut Vec<Sample>,
+    ) -> Result<(), CamError> {
         let lxy = (q.x - p.x).hypot(q.y - p.y);
         if depth >= MAX_REFINE_DEPTH || lxy <= self.min_step {
-            return;
+            return Ok(());
         }
         let m = self.sample(0.5 * (p.x + q.x), 0.5 * (p.y + q.y));
         let split = match (p.z, q.z, m.z) {
@@ -773,10 +907,12 @@ impl SurfacePlan<'_> {
             _ => true,
         };
         if split {
-            self.refine(p, m, depth + 1, out);
+            self.refine(p, m, depth + 1, out)?;
+            self.charge(1)?;
             out.push(m);
-            self.refine(m, q, depth + 1, out);
+            self.refine(m, q, depth + 1, out)?;
         }
+        Ok(())
     }
 
     /// Distance from the lower cusp of two ball cross-sections (in the plane `X = x`) to
@@ -884,15 +1020,10 @@ fn raster_runs(
         let (xa, xb) = if k % 2 == 0 { (x0, x1) } else { (x1, x0) };
         if k > 0 {
             // Surface-following stepover link along Y at the pass end.
-            let link = plan.polyline([xa, passes[k - 1].0], [xa, y]);
+            let link = plan.polyline([xa, passes[k - 1].0], [xa, y])?;
             seq.extend_from_slice(&link[1..link.len() - 1]);
         }
-        seq.extend(plan.polyline([xa, y], [xb, y]));
-        if seq.len() > MAX_SURFACE_MOVES {
-            return Err(CamError::resource_limit(format!(
-                "surface raster exceeds {MAX_SURFACE_MOVES} points"
-            )));
-        }
+        seq.extend(plan.polyline([xa, y], [xb, y])?);
     }
     Ok(split_runs(&seq))
 }
@@ -1014,7 +1145,6 @@ fn waterline_runs(
     }
 
     let mut runs = Vec::new();
-    let mut total = 0usize;
     for k in 1.. {
         let level = zmax - dz * k as f64;
         if level <= zmin + plan.tol {
@@ -1025,17 +1155,13 @@ fn waterline_runs(
                 "waterline needs more than {MAX_WATERLINE_LEVELS} Z levels"
             )));
         }
-        for chain in contour_level(plan, &grid, nx, ny, &node, level) {
+        for chain in contour_level(plan, &grid, nx, ny, &node, level)? {
             if chain.len() < 2 {
                 continue;
             }
-            let chain = refine_contour(plan, level, &chain);
-            total += chain.len() + 2;
-            if total > MAX_SURFACE_MOVES {
-                return Err(CamError::resource_limit(format!(
-                    "waterline exceeds {MAX_SURFACE_MOVES} points"
-                )));
-            }
+            // Rapid and plunge moves around the run.
+            plan.charge(2)?;
+            let chain = refine_contour(plan, level, &chain)?;
             runs.push(chain.into_iter().map(|[x, y]| [x, y, level]).collect());
         }
     }
@@ -1045,15 +1171,25 @@ fn waterline_runs(
 /// Inserts true contour points wherever a chord midpoint lies more than `plan.tol`
 /// (horizontally) from the `tip == level` contour. This catches the kinks that mesh
 /// creases put into the level set between grid crossings.
-fn refine_contour(plan: &SurfacePlan<'_>, level: f64, chain: &[[f64; 2]]) -> Vec<[f64; 2]> {
+fn refine_contour(
+    plan: &SurfacePlan<'_>,
+    level: f64,
+    chain: &[[f64; 2]],
+) -> Result<Vec<[f64; 2]>, CamError> {
     let mut out = Vec::with_capacity(chain.len());
+    plan.charge(1)?;
     out.push(chain[0]);
     for w in chain.windows(2) {
-        refine_contour_segment(plan, level, w[0], w[1], 0, &mut out);
+        refine_contour_segment(plan, level, w[0], w[1], 0, &mut out)?;
+        plan.charge(1)?;
         out.push(w[1]);
     }
-    out
+    Ok(out)
 }
+
+/// Children must be shorter than this fraction of their parent, so the segment length
+/// shrinks geometrically and the recursion depth stays logarithmic.
+const CONTOUR_SPLIT_CONTRACTION: f64 = 0.9;
 
 fn refine_contour_segment(
     plan: &SurfacePlan<'_>,
@@ -1062,11 +1198,11 @@ fn refine_contour_segment(
     q: [f64; 2],
     depth: u32,
     out: &mut Vec<[f64; 2]>,
-) {
+) -> Result<(), CamError> {
     let d = [q[0] - p[0], q[1] - p[1]];
     let len = d[0].hypot(d[1]);
     if depth >= MAX_REFINE_DEPTH || len <= plan.min_step {
-        return;
+        return Ok(());
     }
     let inside = |pt: [f64; 2]| plan.sample(pt[0], pt[1]).z.is_some_and(|z| z >= level);
     let m = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1])];
@@ -1084,7 +1220,7 @@ fn refine_contour_segment(
         }
     }
     let Some(o) = other else {
-        return;
+        return Ok(());
     };
     let (mut lo, mut hi) = if m_in { (m, o) } else { (o, m) };
     for _ in 0..CONTOUR_BISECTION_STEPS {
@@ -1098,11 +1234,20 @@ fn refine_contour_segment(
     // Air-side contour point.
     let c = hi;
     if (c[0] - m[0]).hypot(c[1] - m[1]) <= plan.tol {
-        return;
+        return Ok(());
     }
-    refine_contour_segment(plan, level, p, c, depth + 1, out);
+    let child = (c[0] - p[0])
+        .hypot(c[1] - p[1])
+        .max((c[0] - q[0]).hypot(c[1] - q[1]));
+    if child >= CONTOUR_SPLIT_CONTRACTION * len {
+        // A far-off contour point (a parallel contour or a tight feature) would not
+        // shorten the chord; leave the chord to the gouge verifier rather than recurse.
+        return Ok(());
+    }
+    refine_contour_segment(plan, level, p, c, depth + 1, out)?;
+    plan.charge(1)?;
     out.push(c);
-    refine_contour_segment(plan, level, c, q, depth + 1, out);
+    refine_contour_segment(plan, level, c, q, depth + 1, out)
 }
 
 /// Marching-squares contour of `tip >= level` on the drop-cutter grid. Returns XY
@@ -1114,7 +1259,7 @@ fn contour_level(
     ny: usize,
     node: &dyn Fn(usize, usize) -> [f64; 2],
     level: f64,
-) -> Vec<Vec<[f64; 2]>> {
+) -> Result<Vec<Vec<[f64; 2]>>, CamError> {
     let inside_at = |x: f64, y: f64| plan.sample(x, y).z.is_some_and(|z| z >= level);
     let inside = |i: usize, j: usize| grid[j * nx + i].is_some_and(|z| z >= level);
     // Edge keys: horizontal (i,j)-(i+1,j) -> 2*(j*nx+i); vertical (i,j)-(i,j+1) -> +1.
@@ -1152,6 +1297,13 @@ fn contour_level(
                 if c[e] != c[(e + 1) % 4] {
                     crossing(keys[e], node(ca.0, ca.1), c[e], node(cb.0, cb.1));
                 }
+            }
+            // Each segment becomes a chain point and every crossing point ends at least
+            // one segment, so this bounds both stores by the remaining point budget.
+            if segs.len() + 4 > plan.budget.get() {
+                return Err(CamError::resource_limit(format!(
+                    "waterline contour exceeds {MAX_SURFACE_MOVES} points"
+                )));
             }
             let crossing_edges: Vec<usize> = (0..4).filter(|&e| c[e] != c[(e + 1) % 4]).collect();
             if crossing_edges.len() == 2 {
@@ -1206,7 +1358,7 @@ fn contour_level(
             chains.push(walk(segs[s].0, &mut used));
         }
     }
-    chains
+    Ok(chains)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1277,6 +1429,7 @@ pub(crate) fn emit_surface_operation(
         l_max: (8.0 * r * tolerance_mm).sqrt(),
         min_step: 0.25 * tolerance_mm,
         cusp_target: scallop_height_mm - tolerance_mm,
+        budget: Cell::new(MAX_SURFACE_MOVES.saturating_sub(moves.len() + 2)),
     };
     let runs = match strategy {
         SurfaceStrategy::ParallelRaster => {
@@ -1394,7 +1547,7 @@ pub struct SurfaceBackplotReport {
     pub rapid_crash_count: usize,
     /// Deepest penetration of the target surface over all samples (0 if none).
     pub max_gouge_mm: f64,
-    /// Largest `|gap|` along contact moves (ball: `|dist(centre, mesh) - R|`; flat end:
+    /// Largest `|gap|` along contact moves (ball: `|dist(axis above centre, mesh) - R|`; flat end:
     /// `|tip_z - drop_cutter_z|`).
     pub max_surface_error_mm: f64,
     /// Sample at which `max_surface_error_mm` was measured.
@@ -1444,10 +1597,28 @@ pub fn analyze_surface_gcode(
     {
         return Err(CamError::invalid_input("StockSpec", "invalid stock bounds"));
     }
-    if tool.tool_number == 0 || !tool.diameter_mm.is_finite() || tool.diameter_mm <= 0.0 {
+    if tool.tool_number == 0
+        || !tool.diameter_mm.is_finite()
+        || tool.diameter_mm <= 0.0
+        || !tool.flute_length_mm.is_finite()
+        || tool.flute_length_mm <= 0.0
+    {
         return Err(CamError::invalid_input(
             "ToolSpec",
             "invalid tool specification",
+        ));
+    }
+    // Every tool footprint must cover a heightmap cell centre, or rapids into uncut
+    // stock could slip between centres.
+    if cfg.cell_mm > std::f64::consts::SQRT_2 * tool.radius_mm() {
+        return Err(CamError::invalid_input(
+            "SurfaceBackplotConfig",
+            format!(
+                "cell_mm={} must be <= sqrt(2) * tool radius {} so every tool footprint \
+                 covers a material cell centre",
+                cfg.cell_mm,
+                tool.radius_mm()
+            ),
         ));
     }
     let index = SurfaceIndex::new(mesh)?;
@@ -1480,8 +1651,9 @@ pub fn analyze_surface_gcode(
     let band = GAP_QUERY_BAND_MM.max(4.0 * cfg.max_surface_error_mm);
     let signed_gap = |p: [f64; 3]| -> f64 {
         match tool.profile {
+            // Ball plus the vertical shank above its centre (a 3-axis cutter).
             ToolProfile::BallNose => index
-                .distance_to_point([p[0], p[1], p[2] + r], r + band)
+                .distance_to_tool_axis([p[0], p[1], p[2] + r], r + band)
                 .map_or(f64::INFINITY, |d| d - r),
             ToolProfile::FlatEndMill => index
                 .flat_tip_z(r, p[0], p[1])
@@ -1718,5 +1890,155 @@ impl MaterialMap {
             }
         });
         hit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mesh extruded from a 1D height profile `(u, z)`: `u` runs along X (or along Y
+    /// when `along_y`), and the other axis spans `[w0, w1]`.
+    fn extruded(profile: &[(f64, f64)], w0: f64, w1: f64, along_y: bool) -> SurfaceMesh {
+        let mut vertices = Vec::new();
+        for &(u, z) in profile {
+            for w in [w0, w1] {
+                vertices.push(if along_y { [w, u, z] } else { [u, w, z] });
+            }
+        }
+        let triangles = (0..profile.len() as u32 - 1)
+            .flat_map(|i| {
+                let (a, b, c, d) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
+                [[a, c, d], [a, d, b]]
+            })
+            .collect();
+        SurfaceMesh::new(vertices, triangles).unwrap()
+    }
+
+    /// Hostile comb: `walls` 5 mm tall, 0.1 mm thick walls every 7 mm along X.
+    fn comb(walls: usize) -> SurfaceMesh {
+        let mut p = vec![(0.0, 0.0)];
+        for i in 0..walls {
+            let x = 3.5 + 7.0 * i as f64;
+            p.extend([
+                (x - 0.1, 0.0),
+                (x - 0.05, 5.0),
+                (x + 0.05, 5.0),
+                (x + 0.1, 0.0),
+            ]);
+        }
+        p.push((7.0 * walls as f64, 0.0));
+        extruded(&p, -5.0, 5.0, false)
+    }
+
+    fn plan(index: &SurfaceIndex, r: f64, tol: f64, budget: usize) -> SurfacePlan<'_> {
+        SurfacePlan {
+            index,
+            r,
+            tol,
+            l_max: (8.0 * r * tol).sqrt(),
+            min_step: 0.25 * tol,
+            cusp_target: tol,
+            budget: Cell::new(budget),
+        }
+    }
+
+    #[test]
+    fn raster_refinement_fails_closed_inside_the_point_budget() {
+        let idx = SurfaceIndex::new(&comb(10)).unwrap();
+        // The 70 mm pass needs 22 base samples, so the up-front check passes; each wall
+        // edge is a drop-cutter jump that refinement bisects down to `min_step`.
+        let open = plan(&idx, 3.0, 0.5, MAX_SURFACE_MOVES);
+        let full = open.polyline([0.0, 0.0], [70.0, 0.0]).unwrap();
+        assert!(full.len() > 64, "comb needs {} points", full.len());
+        assert_eq!(MAX_SURFACE_MOVES - open.budget.get(), full.len());
+
+        let tight = plan(&idx, 3.0, 0.5, 64);
+        assert!(matches!(
+            tight.polyline([0.0, 0.0], [70.0, 0.0]),
+            Err(CamError::ResourceLimit { .. })
+        ));
+        assert_eq!(
+            tight.budget.get(),
+            0,
+            "fails at the first point over budget"
+        );
+        // The up-front check refuses a pass whose base samples alone exceed the budget,
+        // before any allocation or drop-cutter query.
+        let small = plan(&idx, 3.0, 0.5, 8);
+        assert!(matches!(
+            small.polyline([0.0, 0.0], [70.0, 0.0]),
+            Err(CamError::ResourceLimit { .. })
+        ));
+        assert_eq!(small.budget.get(), 8);
+    }
+
+    #[test]
+    fn waterline_contours_fail_closed_inside_the_point_budget() {
+        let idx = SurfaceIndex::new(&comb(10)).unwrap();
+        let region = [0.0, 70.0, -5.0, 5.0];
+        let open = plan(&idx, 3.0, 0.5, MAX_SURFACE_MOVES);
+        let runs = waterline_runs(&open, region, 1.0).unwrap();
+        let charged: usize = runs.iter().map(|r| r.len() + 2).sum();
+        assert_eq!(MAX_SURFACE_MOVES - open.budget.get(), charged);
+        assert!(charged > 40, "comb waterline needs {charged} points");
+        // A budget below one level's marching-squares segment count stops extraction.
+        let tight = plan(&idx, 3.0, 0.5, 6);
+        assert!(matches!(
+            waterline_runs(&tight, region, 1.0),
+            Err(CamError::ResourceLimit { .. })
+        ));
+        // Contour refinement also stops at the budget.
+        let mid = plan(&idx, 3.0, 0.5, charged - 1);
+        assert!(matches!(
+            waterline_runs(&mid, region, 1.0),
+            Err(CamError::ResourceLimit { .. })
+        ));
+    }
+
+    /// Floor at z = 0 with a 5 mm ridge (2 mm wide, running along X) centred at `yc`.
+    fn ridge(yc: f64) -> SurfaceMesh {
+        extruded(
+            &[
+                (-20.0, 0.0),
+                (yc - 1.01, 0.0),
+                (yc - 1.0, 5.0),
+                (yc + 1.0, 5.0),
+                (yc + 1.01, 0.0),
+                (30.0, 0.0),
+            ],
+            -20.0,
+            30.0,
+            true,
+        )
+    }
+
+    #[test]
+    fn contour_refinement_only_recurses_on_contracting_splits() {
+        // Chord (0,0)-(10,0) at level 2 with r = 0.5: the tip >= level region is the
+        // ridge widened by the ball radius.
+        let (p, q, level) = ([0.0, 0.0], [10.0, 0.0], 2.0);
+        // Far ridge: the nearest contour point found off the midpoint is ~8.5 mm away,
+        // so a split would make children ~9.9 mm long (>= 0.9 * 10). No recursion.
+        let idx = SurfaceIndex::new(&ridge(10.0)).unwrap();
+        let pl = plan(&idx, 0.5, 0.01, 1000);
+        let mut out = Vec::new();
+        refine_contour_segment(&pl, level, p, q, 0, &mut out).unwrap();
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(pl.budget.get(), 1000);
+
+        // Near ridge: the contour point ~3.5 mm off the midpoint gives children of
+        // ~6.1 mm, so refinement inserts it (and recurses on shorter chords).
+        let idx = SurfaceIndex::new(&ridge(5.0)).unwrap();
+        let pl = plan(&idx, 0.5, 0.01, 1000);
+        let mut out = Vec::new();
+        refine_contour_segment(&pl, level, p, q, 0, &mut out).unwrap();
+        assert!(!out.is_empty());
+        assert_eq!(1000 - pl.budget.get(), out.len());
+        let mut prev = p;
+        for &c in out.iter().chain([&q]) {
+            assert!((c[0] - prev[0]).hypot(c[1] - prev[1]) < 10.0);
+            prev = c;
+        }
     }
 }

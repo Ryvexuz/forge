@@ -1119,3 +1119,84 @@ fn occt_filleted_brep_tessellation_raster_and_waterline_verify_clean() {
         "expected GougeDetected, got {err}"
     );
 }
+
+/// GAP3-05b: a 3-axis ball nose is a ball plus a vertical shank. A `G01` that runs more
+/// than `R` underneath an open mesh keeps the ball centre farther than `R` from every
+/// triangle, but the shank above it cuts straight through the surface.
+#[test]
+fn shank_cutting_under_an_open_mesh_fails_closed() {
+    // Plate at z = 5 over [-10, 10]^2, open everywhere else.
+    let plate = SurfaceMesh::new(
+        vec![
+            [-10.0, -10.0, 5.0],
+            [10.0, -10.0, 5.0],
+            [10.0, 10.0, 5.0],
+            [-10.0, 10.0, 5.0],
+        ],
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let tool = ball();
+    let cfg = SurfaceBackplotConfig::default();
+    // Contact pass: enter beside the plate at tip z = 5 and ride across its top.
+    let ride = [
+        [13.0, 0.0, 5.0],
+        [10.0, 0.0, 5.0],
+        [5.0, 0.0, 5.0],
+        [0.0, 0.0, 5.0],
+        [-5.0, 0.0, 5.0],
+    ];
+    let nc = export_gcode_rs274(&handmade_toolpath(&tool, &ride)).unwrap();
+    let rep = simulate_and_verify_surface_gcode(&nc, &stock(), &tool, &plate, &cfg)
+        .expect("plate contact pass verifies clean");
+    assert!(rep.contact_move_count >= 3);
+
+    // Plunge beside the plate to tip z = -2 (ball centre 4 mm below the plate), cut
+    // under it, climb back up beside it and finish with the same contact pass.
+    let mut pts = vec![[-13.0, 0.0, -2.0], [13.0, 0.0, -2.0]];
+    pts.extend_from_slice(&ride);
+    // The ball alone never comes within R of the plate on the undercut.
+    let idx = SurfaceIndex::new(&plate).unwrap();
+    for i in 0..=26 {
+        let x = -13.0 + i as f64;
+        let d = idx.distance_to_point([x, 0.0, 1.0], 10.0).unwrap();
+        assert!(d >= 4.0 - 1e-9, "x={x} d={d}");
+    }
+    let nc = export_gcode_rs274(&handmade_toolpath(&tool, &pts)).unwrap();
+    let rep = analyze_surface_gcode(&nc, &stock(), &tool, &plate, &cfg).unwrap();
+    assert_eq!(rep.gouge_count, 1, "{rep:?}");
+    let g = rep.first_gouge.unwrap();
+    assert!(g[0].abs() <= 10.0 + 3.0 && g[2] < 0.0, "{g:?}");
+    assert!(
+        (rep.max_gouge_mm - 3.0).abs() < 1e-9,
+        "{}",
+        rep.max_gouge_mm
+    );
+    assert!(matches!(
+        simulate_and_verify_surface_gcode(&nc, &stock(), &tool, &plate, &cfg),
+        Err(CamError::GougeDetected { .. })
+    ));
+}
+
+#[test]
+fn surface_verifier_rejects_bad_flute_length_and_coarse_cells() {
+    let (_, nc) = dome_raster();
+    let mesh = dome_mesh();
+    let mut tool = ball();
+    for flute in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        tool.flute_length_mm = flute;
+        assert!(matches!(
+            analyze_surface_gcode(nc, &stock(), &tool, mesh, &Default::default()),
+            Err(CamError::InvalidInput { .. })
+        ));
+    }
+    // A 3 mm radius footprint can sit between the centres of 4.5 mm material cells.
+    let coarse = SurfaceBackplotConfig {
+        cell_mm: 4.5,
+        ..Default::default()
+    };
+    assert!(matches!(
+        analyze_surface_gcode(nc, &stock(), &ball(), mesh, &coarse),
+        Err(CamError::InvalidInput { .. })
+    ));
+}
