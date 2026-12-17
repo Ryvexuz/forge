@@ -19,6 +19,7 @@ use foundation::native::{
 };
 
 use crate::dap::{JsonValue, JsonValueDapExt, encode_dap_frame, parse_json, read_dap_frame};
+use crate::dap_path::dap_path;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -494,7 +495,7 @@ impl LldbDapClient {
         let mut source_obj = BTreeMap::new();
         source_obj.insert(
             "path".to_string(),
-            JsonValue::String(source_path.to_string_lossy().into_owned()),
+            JsonValue::String(dap_path(&source_path.to_string_lossy()).to_owned()),
         );
 
         let bp_items: Vec<JsonValue> = lines
@@ -533,7 +534,7 @@ impl LldbDapClient {
                     .get("source")
                     .and_then(|s| s.get("path"))
                     .and_then(JsonValue::as_str)
-                    .map(str::to_string),
+                    .map(|path| dap_path(path).to_owned()),
                 message: item
                     .get("message")
                     .and_then(JsonValue::as_str)
@@ -651,7 +652,10 @@ impl LldbDapClient {
             let column = item.get("column").and_then(JsonValue::as_u64).unwrap_or(0);
             let source = item.get("source").map(|s| DapSource {
                 name: s.get("name").and_then(JsonValue::as_str).map(str::to_string),
-                path: s.get("path").and_then(JsonValue::as_str).map(str::to_string),
+                path: s
+                    .get("path")
+                    .and_then(JsonValue::as_str)
+                    .map(|path| dap_path(path).to_owned()),
             });
             out.push(DapStackFrame {
                 id,

@@ -610,7 +610,7 @@ struct DiscoveredWorkspace {
     paths: BTreeMap<String, PathBuf>,
 }
 
-fn discover_workspace(root: &Path) -> Result<DiscoveredWorkspace> {
+fn discover_workspace(root: &Path, include_custom_targets: bool) -> Result<DiscoveredWorkspace> {
     let root_manifest_path = root.join("Cargo.toml");
     let root_text = fs::read_to_string(&root_manifest_path)
         .map_err(|e| format!("cannot read {}: {e}", root_manifest_path.display()))?;
@@ -631,7 +631,10 @@ fn discover_workspace(root: &Path) -> Result<DiscoveredWorkspace> {
                 let is_excluded = excluded
                     .iter()
                     .any(|e| dir == *e || dir.starts_with(&format!("{e}/")));
-                if !is_excluded && !package_dirs.contains(&dir) {
+                if !is_excluded
+                    && !package_dirs.contains(&dir)
+                    && (!include_custom_targets || manifest::is_source_dir(root, &dir))
+                {
                     package_dirs.push(dir);
                 }
             }
@@ -654,7 +657,8 @@ fn discover_workspace(root: &Path) -> Result<DiscoveredWorkspace> {
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?,
             )
         };
-        let (krate, lib_name) = discover_package(root, dir, &manifest, &mut paths)?;
+        let (krate, lib_name) =
+            discover_package(root, dir, &manifest, include_custom_targets, &mut paths)?;
         if let Some(lib) = lib_name {
             lib_names.insert(lib);
         }
@@ -681,6 +685,7 @@ fn owning_crate_index(crates: &[WorkspaceCrate], rel: &str) -> usize {
 pub struct RustWorkspaceIndex {
     root: PathBuf,
     backend: Arc<dyn SyntaxBackend>,
+    include_custom_targets: bool,
     crates: Vec<WorkspaceCrate>,
     /// Library crate names (`-` mapped to `_`) usable as path roots.
     lib_names: BTreeSet<String>,
@@ -716,11 +721,27 @@ impl RustWorkspaceIndex {
     /// Same as [`Self::load`], using a caller-supplied [`SyntaxBackend`] for
     /// all CST parsing and incremental refreshes.
     pub fn load_with_backend(root: &Path, backend: Arc<dyn SyntaxBackend>) -> Result<Self> {
+        Self::load_impl(root, backend, false)
+    }
+
+    /// Like [`Self::load`], also indexing explicit package-relative `.rs` paths
+    /// in `[[example]]` and `[[bench]]` on load and [`Self::refresh_changed`].
+    /// Only the declared entry files are added. This mode checks every source
+    /// directory component for symlinks, hidden directories and `target/`.
+    pub fn load_with_custom_targets(root: &Path) -> Result<Self> {
+        Self::load_impl(root, Arc::new(TreeSitterBackend::new()), true)
+    }
+
+    fn load_impl(
+        root: &Path,
+        backend: Arc<dyn SyntaxBackend>,
+        include_custom_targets: bool,
+    ) -> Result<Self> {
         let DiscoveredWorkspace {
             crates,
             lib_names,
             paths,
-        } = discover_workspace(root)?;
+        } = discover_workspace(root, include_custom_targets)?;
         let mut files = BTreeMap::new();
         for (rel, path) in &paths {
             let text = fs::read_to_string(path).map_err(|e| format!("cannot read {rel}: {e}"))?;
@@ -737,6 +758,7 @@ impl RustWorkspaceIndex {
         Ok(Self {
             root: root.to_path_buf(),
             backend,
+            include_custom_targets,
             crates,
             lib_names,
             module_names,
@@ -756,7 +778,7 @@ impl RustWorkspaceIndex {
             crates,
             lib_names,
             paths,
-        } = discover_workspace(&self.root)?;
+        } = discover_workspace(&self.root, self.include_custom_targets)?;
         let mut stats = RefreshStats::default();
         let mut reused: Vec<(String, usize)> = Vec::new();
         let mut parsed: Vec<(String, SourceFile)> = Vec::new();
@@ -1087,6 +1109,7 @@ fn discover_package(
     root: &Path,
     dir: &str,
     manifest: &Manifest,
+    include_custom_targets: bool,
     paths: &mut BTreeMap<String, PathBuf>,
 ) -> Result<(WorkspaceCrate, Option<String>)> {
     let name = manifest
@@ -1099,6 +1122,12 @@ fn discover_package(
     let add_explicit = |rel: &str, paths: &mut BTreeMap<String, PathBuf>| -> Result<()> {
         let parts = safe_relative(rel)?;
         let full = join_rel(dir, &parts.join("/"));
+        if include_custom_targets
+            && let Some((parent, _)) = full.rsplit_once('/')
+            && !manifest::is_source_dir(root, parent)
+        {
+            return Ok(());
+        }
         let path = to_path(root, &full);
         if let Ok(meta) = fs::symlink_metadata(&path)
             && meta.is_file()
@@ -1109,7 +1138,15 @@ fn discover_package(
         Ok(())
     };
     for sub in ["src", "tests", "examples", "benches"] {
-        collect_rs(root, &join_rel(dir, sub), paths)?;
+        let sub = join_rel(dir, sub);
+        if !include_custom_targets || manifest::is_source_dir(root, &sub) {
+            collect_rs(root, &sub, paths)?;
+        }
+    }
+    if include_custom_targets {
+        for path in &manifest.example_and_bench_paths {
+            add_explicit(path, paths)?;
+        }
     }
 
     let lib_rel = manifest
