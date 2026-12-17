@@ -245,6 +245,71 @@ fn float_exr_roundtrip_preserves_hdr_and_sub_unit_precision() {
     assert_eq!(f16_img.get(1, 0), [0.5, 0.25, 0.0, 1.0]);
 }
 
+fn f16_rgb_exr(r: Vec<u16>, g: Vec<u16>, b: Vec<u16>) -> Vec<u8> {
+    let width = r.len() as u32;
+    let exr = ExrImage {
+        display_window: ExrBounds {
+            min_x: 0,
+            min_y: 0,
+            width,
+            height: 1,
+        },
+        layers: vec![ExrLayer {
+            name: None,
+            data_position: (0, 0),
+            width,
+            height: 1,
+            compression: ExrCompression::None,
+            layout: ExrLayout::Scanlines,
+            channels: vec![
+                ExrChannel {
+                    name: "R".to_string(),
+                    samples: ExrSamples::F16Bits(r),
+                },
+                ExrChannel {
+                    name: "G".to_string(),
+                    samples: ExrSamples::F16Bits(g),
+                },
+                ExrChannel {
+                    name: "B".to_string(),
+                    samples: ExrSamples::F16Bits(b),
+                },
+            ],
+        }],
+    };
+    mediaio::exr::encode_exr(&exr).unwrap()
+}
+
+#[test]
+fn f16_exr_decode_edge_cases_subnormal_signed_zero_and_non_finite() {
+    // Smallest f16 subnormal (2^-24), largest subnormal, smallest normal (2^-14), max finite, -0.0.
+    let img = decode_exr(&f16_rgb_exr(
+        vec![0x0001, 0x8000],
+        vec![0x03ff, 0x7bff],
+        vec![0x0400, 0x3c00],
+    ))
+    .unwrap();
+    let p0 = img.get(0, 0);
+    let p1 = img.get(1, 0);
+    assert_eq!(p0[0].to_bits(), 2.0_f32.powi(-24).to_bits());
+    assert_eq!(p0[1].to_bits(), (1023.0_f32 * 2.0_f32.powi(-24)).to_bits());
+    assert_eq!(p0[2].to_bits(), 2.0_f32.powi(-14).to_bits());
+    assert_eq!(p1[0].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(p1[1], 65504.0);
+    assert_eq!(p1[2], 1.0);
+
+    // Infinity, quiet NaN and signalling NaN half samples are all rejected as non-finite.
+    for bad in [0x7c00_u16, 0xfc00, 0x7e00, 0x7c01, 0xfdff] {
+        assert!(
+            matches!(
+                decode_exr(&f16_rgb_exr(vec![bad], vec![0x3c00], vec![0x3c00])),
+                Err(ImageError::InvalidValue)
+            ),
+            "f16 bits {bad:#06x} must be rejected"
+        );
+    }
+}
+
 #[test]
 fn comp_op_merge_modes_linear_hdr_and_mix() {
     let bg = ImageRgba::filled(4, 4, 64, [0.4, 0.6, 0.2, 1.0]).unwrap();
