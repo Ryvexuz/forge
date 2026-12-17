@@ -70,3 +70,38 @@ pub fn conv1d_same(signal: &[f64], kernel: &[f64]) -> Vec<f64> {
     }
     out
 }
+
+/// Unnormalized `N`-point DFT of a real signal (no padding, any `N >= 1`):
+/// `X[k] = sum_n x[n] e^{-2 pi i k n / N}`. Returns `(re, im)`, each length `N`.
+#[must_use]
+pub fn fft_real(signal: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    if signal.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut bins: Vec<Complex> = signal.iter().map(|&re| Complex::new(re, 0.0)).collect();
+    FftPlan::new(bins.len())
+        .expect("transform length is positive")
+        .forward_in_place(&mut bins)
+        .expect("buffer matches plan length");
+    bins.iter().map(|b| (b.re, b.im)).unzip()
+}
+
+/// Real part of the `1/N`-scaled inverse DFT of the spectrum `re + i im`.
+/// For a Hermitian spectrum (the DFT of a real signal) this is the exact inverse.
+/// Returns an empty vector when `re` and `im` differ in length.
+#[must_use]
+pub fn ifft_real(re: &[f64], im: &[f64]) -> Vec<f64> {
+    if re.len() != im.len() || re.is_empty() {
+        return Vec::new();
+    }
+    let mut bins: Vec<Complex> = re
+        .iter()
+        .zip(im)
+        .map(|(&r, &i)| Complex::new(r, i))
+        .collect();
+    FftPlan::new(bins.len())
+        .expect("transform length is positive")
+        .inverse_in_place(&mut bins)
+        .expect("buffer matches plan length");
+    bins.iter().map(|b| b.re).collect()
+}

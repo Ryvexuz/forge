@@ -1,6 +1,7 @@
 //! Node 3.22: Block-diagram RK4 simulator, PID motor control, Scope, and FSM.
 
 pub mod config;
+pub mod graph_bridge;
 pub mod motor;
 pub mod sim;
 

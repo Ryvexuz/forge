@@ -20,6 +20,17 @@ pub enum MatrixError {
     ElementLimitExceeded,
     SingularMatrix,
     InvalidValue,
+    /// A 1-based index fell outside `1..=extent` for the indexed dimension.
+    IndexOutOfBounds {
+        index: i64,
+        extent: usize,
+    },
+    /// `cholesky` requires a symmetric positive definite matrix.
+    NotPositiveDefinite,
+    /// The input must be square and symmetric (e.g. `eig_sym`).
+    NotSymmetric,
+    /// An iterative decomposition (SVD / eigen) failed to converge.
+    NoConvergence,
 }
 
 impl fmt::Display for MatrixError {
@@ -29,6 +40,15 @@ impl fmt::Display for MatrixError {
             Self::ElementLimitExceeded => write!(f, "matrix size exceeds max_elements"),
             Self::SingularMatrix => write!(f, "matrix is singular"),
             Self::InvalidValue => write!(f, "non-finite or invalid matrix value"),
+            Self::IndexOutOfBounds { index, extent } => {
+                write!(
+                    f,
+                    "index {index} out of bounds for extent {extent} (1-based)"
+                )
+            }
+            Self::NotPositiveDefinite => write!(f, "matrix is not symmetric positive definite"),
+            Self::NotSymmetric => write!(f, "matrix is not square and symmetric"),
+            Self::NoConvergence => write!(f, "decomposition did not converge"),
         }
     }
 }
@@ -234,6 +254,216 @@ impl Matrix {
                 _ => MatrixError::InvalidValue,
             })?;
         Self::from_vec(self.rows, 1, solution.data, self.rows)
+    }
+}
+
+/// One index argument of `A(...)`: `:` selects the whole extent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Index {
+    All,
+    At(Matrix),
+}
+
+impl Index {
+    /// Resolve 1-based indices against `extent` into 0-based positions.
+    fn resolve(&self, extent: usize) -> Result<Vec<usize>, MatrixError> {
+        match self {
+            Self::All => Ok((0..extent).collect()),
+            Self::At(m) => {
+                m.validate()?;
+                m.data
+                    .iter()
+                    .map(|&v| {
+                        if v.fract() != 0.0 {
+                            return Err(MatrixError::InvalidValue);
+                        }
+                        if v < 1.0 || v > extent as f64 {
+                            return Err(MatrixError::IndexOutOfBounds {
+                                index: v as i64,
+                                extent,
+                            });
+                        }
+                        Ok(v as usize - 1)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Number of positions this index selects in a dimension of `extent`.
+    #[must_use]
+    pub fn count(&self, extent: usize) -> usize {
+        match self {
+            Self::All => extent,
+            Self::At(m) => m.data.len(),
+        }
+    }
+}
+
+impl Matrix {
+    #[must_use]
+    pub fn transpose(&self) -> Self {
+        let mut data = Vec::with_capacity(self.data.len());
+        for c in 0..self.cols {
+            for r in 0..self.rows {
+                data.push(self.data[r * self.cols + c]);
+            }
+        }
+        Self {
+            rows: self.cols,
+            cols: self.rows,
+            data,
+        }
+    }
+
+    /// MATLAB-style `A(I, J)` with 1-based row and column indices.
+    pub fn index2(
+        &self,
+        rows: &Index,
+        cols: &Index,
+        max_elements: usize,
+    ) -> Result<Self, MatrixError> {
+        let len = rows
+            .count(self.rows)
+            .checked_mul(cols.count(self.cols))
+            .ok_or(MatrixError::ElementLimitExceeded)?;
+        if len > max_elements {
+            return Err(MatrixError::ElementLimitExceeded);
+        }
+        let r = rows.resolve(self.rows)?;
+        let c = cols.resolve(self.cols)?;
+        let mut data = Vec::with_capacity(len);
+        for &i in &r {
+            for &j in &c {
+                data.push(self.data[i * self.cols + j]);
+            }
+        }
+        Self::from_vec(r.len(), c.len(), data, max_elements)
+    }
+
+    /// MATLAB-style linear `A(I)`. Linear positions are column-major as in
+    /// MATLAB (`A(2)` of `[1 2; 3 4]` is `3`). `A(:)` is a column of every
+    /// element; a vector `A` keeps its orientation; otherwise the result takes
+    /// the shape of `I`.
+    pub fn index1(&self, idx: &Index, max_elements: usize) -> Result<Self, MatrixError> {
+        let n = self.data.len();
+        let picks = idx.resolve(n)?;
+        let mut data = Vec::with_capacity(picks.len());
+        for &k in &picks {
+            let (r, c) = (k % self.rows, k / self.rows);
+            data.push(self.data[r * self.cols + c]);
+        }
+        let len = data.len();
+        let (rows, cols) = match idx {
+            Index::All => (len, 1),
+            Index::At(_) if self.rows == 1 => (1, len),
+            Index::At(_) if self.cols == 1 => (len, 1),
+            Index::At(m) => (m.rows, m.cols),
+        };
+        Self::from_vec(rows, cols, data, max_elements)
+    }
+
+    /// Concatenate a literal `[a b; c d]`: blocks in a row share their row
+    /// count, and every assembled row shares its column count.
+    pub fn concat(blocks: &[Vec<Self>], max_elements: usize) -> Result<Self, MatrixError> {
+        let mut total = 0usize;
+        for b in blocks.iter().flatten() {
+            b.validate()?;
+            total = total
+                .checked_add(b.data.len())
+                .ok_or(MatrixError::ElementLimitExceeded)?;
+        }
+        if total > max_elements {
+            return Err(MatrixError::ElementLimitExceeded);
+        }
+        let mut data = Vec::with_capacity(total);
+        let mut rows = 0usize;
+        let mut cols = None;
+        for row in blocks {
+            let height = row.first().ok_or(MatrixError::ShapeMismatch)?.rows;
+            if row.iter().any(|b| b.rows != height) {
+                return Err(MatrixError::ShapeMismatch);
+            }
+            let width: usize = row.iter().map(|b| b.cols).sum();
+            if *cols.get_or_insert(width) != width {
+                return Err(MatrixError::ShapeMismatch);
+            }
+            for r in 0..height {
+                for b in row {
+                    data.extend_from_slice(&b.data[r * b.cols..(r + 1) * b.cols]);
+                }
+            }
+            rows += height;
+        }
+        Self::from_vec(
+            rows,
+            cols.ok_or(MatrixError::ShapeMismatch)?,
+            data,
+            max_elements,
+        )
+    }
+
+    /// Singular values in descending order as a `min(m, n) x 1` column.
+    pub fn svd_s(&self) -> Result<Self, MatrixError> {
+        let (_, sigma, _) = self.dense()?.svd().map_err(numerics_err)?;
+        let k = sigma.data.len();
+        Self::from_vec(k, 1, sigma.data, k)
+    }
+
+    /// Eigenvalues of a real symmetric matrix, ascending, as an `n x 1` column.
+    /// Mirrored entries must agree to `1e-12` relative to the largest entry.
+    pub fn eig_sym(&self) -> Result<Self, MatrixError> {
+        self.validate()?;
+        if self.rows != self.cols {
+            return Err(MatrixError::NotSymmetric);
+        }
+        let n = self.rows;
+        let scale = self.data.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+        for i in 0..n {
+            for j in 0..i {
+                let (a, b) = (self.data[i * n + j], self.data[j * n + i]);
+                if (a - b).abs() > 1e-12 * scale {
+                    return Err(MatrixError::NotSymmetric);
+                }
+            }
+        }
+        let (vals, _) = self.dense()?.symmetric_eigen_faer().map_err(numerics_err)?;
+        Self::from_vec(n, 1, vals.data, n)
+    }
+
+    /// Minimum-norm least-squares solution of `A x = b` (`b` is an `m x 1`
+    /// column) through the thin SVD with the default `max(m,n)*eps` cutoff.
+    pub fn lstsq(&self, rhs: &Self) -> Result<Self, MatrixError> {
+        if rhs.rows != self.rows || rhs.cols != 1 {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        rhs.validate()?;
+        let x = self
+            .dense()?
+            .lstsq(&DVector::from_vec(rhs.data.clone()), -1.0)
+            .map_err(numerics_err)?;
+        Self::from_vec(self.cols, 1, x.data, self.cols)
+    }
+
+    /// Lower-triangular Cholesky factor `L` with `A = L * L'`.
+    pub fn cholesky(&self) -> Result<Self, MatrixError> {
+        if self.rows != self.cols {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        let l = self.dense()?.cholesky().map_err(numerics_err)?;
+        Self::from_vec(l.rows, l.cols, l.data, self.data.len())
+    }
+}
+
+fn numerics_err(err: NumericsError) -> MatrixError {
+    match err {
+        NumericsError::SingularMatrix => MatrixError::SingularMatrix,
+        NumericsError::NotPositiveDefinite => MatrixError::NotPositiveDefinite,
+        NumericsError::NotSquare | NumericsError::DimensionMismatch { .. } => {
+            MatrixError::ShapeMismatch
+        }
+        NumericsError::DidNotConverge { .. } => MatrixError::NoConvergence,
+        _ => MatrixError::InvalidValue,
     }
 }
 

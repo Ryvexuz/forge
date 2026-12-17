@@ -3084,6 +3084,7 @@ pub struct StudioInteractiveState {
     pub image_stabilize: bool,
     pub dev: DevWorkspaceState,
     pub audio: AudioPatternState,
+    pub daw_ui: crate::daw_workspace::DawUiSummary,
     pub media: MediaStudioState,
     pub eda: EdaStudioState,
     pub sim: SimStudioState,
