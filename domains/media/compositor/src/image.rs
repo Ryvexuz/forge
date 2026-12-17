@@ -95,6 +95,10 @@ pub(crate) fn over(bg: [f32; 4], fg: [f32; 4]) -> [f32; 4] {
     [channel(0), channel(1), channel(2), alpha]
 }
 
+fn valid_pixel(p: &[f32; 4]) -> bool {
+    p.iter().all(|c| c.is_finite()) && (0.0..=1.0).contains(&p[3])
+}
+
 impl ImageRgba {
     pub(crate) fn validate(&self) -> Result<(), ImageError> {
         if self.width == 0
@@ -103,11 +107,7 @@ impl ImageRgba {
         {
             return Err(ImageError::InvalidDimensions);
         }
-        if self
-            .pixels
-            .iter()
-            .any(|p| !p.iter().all(|c| c.is_finite()) || !(0.0..=1.0).contains(&p[3]))
-        {
+        if !self.pixels.iter().all(valid_pixel) {
             return Err(ImageError::InvalidValue);
         }
         Ok(())
@@ -530,13 +530,98 @@ pub fn decode_exr_with_limits(
         .layers
         .first()
         .ok_or_else(|| ImageError::CorruptExr("EXR contains no layers".to_string()))?;
+    let img = ImageRgba {
+        width: layer.width as usize,
+        height: layer.height as usize,
+        pixels: exr_layer_pixels(layer)?.collect(),
+    };
+    img.validate()?;
+    Ok(img)
+}
+
+/// Places one exactly named, straight-alpha EXR layer on its transparent display window.
+///
+/// The caller must supply unassociated RGB. No alpha association is inferred or converted.
+/// RGB and optional A accept half or full floats. Missing alpha is opaque within the data
+/// window. Limits apply to both windows, and clipped samples must still be valid.
+pub fn place_straight_exr_layer(
+    exr: &ExrImage,
+    name: &str,
+    limits: &DecodeLimits,
+) -> Result<ImageRgba, ImageError> {
+    let mut matches = exr
+        .layers
+        .iter()
+        .filter(|l| l.name.as_deref() == Some(name));
+    let layer = matches
+        .next()
+        .ok_or_else(|| ImageError::CorruptExr(format!("missing EXR layer '{name}'")))?;
+    if matches.next().is_some() {
+        return Err(ImageError::CorruptExr(format!(
+            "ambiguous EXR layer '{name}'"
+        )));
+    }
+
+    let display = exr.display_window;
+    for (w, h) in [(layer.width, layer.height), (display.width, display.height)] {
+        limits
+            .check_dimensions(w, h, size_of::<[f32; 4]>())
+            .map_err(ImageError::CorruptExr)?;
+    }
+    let pixels = exr_layer_pixels(layer)?;
+    let offset = |data: i32, origin: i32| {
+        i64::from(data)
+            .checked_sub(i64::from(origin))
+            .ok_or(ImageError::InvalidDimensions)
+    };
+    let dx = offset(layer.data_position.0, display.min_x)?;
+    let dy = offset(layer.data_position.1, display.min_y)?;
+    let width = display.width as usize;
+    let height = display.height as usize;
+    let max_dim = limits.max_width.max(limits.max_height) as usize;
+    let mut canvas = ImageRgba::filled(width, height, max_dim, [0.0; 4])?;
+    let coordinates = (0..layer.height).flat_map(|y| (0..layer.width).map(move |x| (x, y)));
+    for ((x, y), pixel) in coordinates.zip(pixels) {
+        if !valid_pixel(&pixel) {
+            return Err(ImageError::InvalidValue);
+        }
+        let x = dx
+            .checked_add(i64::from(x))
+            .ok_or(ImageError::InvalidDimensions)?;
+        let y = dy
+            .checked_add(i64::from(y))
+            .ok_or(ImageError::InvalidDimensions)?;
+        if (0..i64::from(display.width)).contains(&x) && (0..i64::from(display.height)).contains(&y)
+        {
+            canvas.pixels[y as usize * width + x as usize] = pixel;
+        }
+    }
+    Ok(canvas)
+}
+
+// Borrow the planes so all selected channel lengths are checked before allocating pixels.
+enum FloatChannel<'a> {
+    Half(&'a [u16]),
+    Full(&'a [u32]),
+}
+
+impl FloatChannel<'_> {
+    fn sample(&self, index: usize) -> f32 {
+        match self {
+            Self::Half(bits) => f16_to_f32(bits[index]),
+            Self::Full(bits) => f32::from_bits(bits[index]),
+        }
+    }
+}
+
+fn exr_layer_pixels(layer: &ExrLayer) -> Result<impl Iterator<Item = [f32; 4]> + '_, ImageError> {
     let width = layer.width as usize;
     let height = layer.height as usize;
     let count = width
         .checked_mul(height)
         .ok_or(ImageError::InvalidDimensions)?;
 
-    let extract = |names: &[&str]| -> Result<Option<Vec<f32>>, ImageError> {
+    let extract = |names: &[&str]| -> Result<Option<FloatChannel<'_>>, ImageError> {
         let Some(ch) = layer
             .channels
             .iter()
@@ -544,9 +629,9 @@ pub fn decode_exr_with_limits(
         else {
             return Ok(None);
         };
-        let vals: Vec<f32> = match &ch.samples {
-            ExrSamples::F32Bits(bits) => bits.iter().copied().map(f32::from_bits).collect(),
-            ExrSamples::F16Bits(bits) => bits.iter().copied().map(f16_to_f32).collect(),
+        let (len, channel) = match &ch.samples {
+            ExrSamples::F32Bits(bits) => (bits.len(), FloatChannel::Full(bits)),
+            ExrSamples::F16Bits(bits) => (bits.len(), FloatChannel::Half(bits)),
             ExrSamples::U32(_) => {
                 return Err(ImageError::CorruptExr(format!(
                     "unsupported u32 sample format in channel '{}'",
@@ -554,10 +639,10 @@ pub fn decode_exr_with_limits(
                 )));
             }
         };
-        if vals.len() != count {
+        if len != count {
             return Err(ImageError::BufferMismatch);
         }
-        Ok(Some(vals))
+        Ok(Some(channel))
     };
 
     let r = extract(&["R", "r"])?
@@ -568,17 +653,8 @@ pub fn decode_exr_with_limits(
         .ok_or_else(|| ImageError::CorruptExr("EXR layer missing B channel".to_string()))?;
     let a = extract(&["A", "a"])?;
 
-    let mut pixels = Vec::with_capacity(count);
-    for i in 0..count {
-        let alpha = a.as_ref().map_or(1.0_f32, |v| v[i]);
-        pixels.push([r[i], g[i], b[i], alpha]);
-    }
-
-    let img = ImageRgba {
-        width,
-        height,
-        pixels,
-    };
-    img.validate()?;
-    Ok(img)
+    Ok((0..count).map(move |i| {
+        let alpha = a.as_ref().map_or(1.0, |v| v.sample(i));
+        [r.sample(i), g.sample(i), b.sample(i), alpha]
+    }))
 }
