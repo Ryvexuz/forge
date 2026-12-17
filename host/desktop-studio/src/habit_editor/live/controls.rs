@@ -91,7 +91,7 @@ impl Controls {
 }
 
 #[cfg(windows)]
-pub(super) fn sample(hwnd: isize, probe: bool) -> (bool, Option<u16>) {
+pub(super) fn sample(focused: bool, probe: bool) -> (bool, Option<u16>) {
     #[repr(C)]
     #[derive(Default)]
     struct State {
@@ -102,17 +102,11 @@ pub(super) fn sample(hwnd: isize, probe: bool) -> (bool, Option<u16>) {
         left_y: i16,
         right: [i16; 2],
     }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetFocus() -> isize;
-        fn GetForegroundWindow() -> isize;
-    }
     #[link(name = "xinput9_1_0")]
     unsafe extern "system" {
         fn XInputGetState(index: u32, state: *mut State) -> u32;
     }
-    // SAFETY: Both queries take no arguments and return opaque HWNDs.
-    if unsafe { GetFocus() != hwnd || GetForegroundWindow() != hwnd } {
+    if !focused {
         return (false, None);
     }
     if !probe {
@@ -137,6 +131,6 @@ pub(super) fn sample(hwnd: isize, probe: bool) -> (bool, Option<u16>) {
 }
 
 #[cfg(not(windows))]
-pub(super) fn sample(_: isize, _: bool) -> (bool, Option<u16>) {
-    (false, None)
+pub(super) fn sample(focused: bool, _probe: bool) -> (bool, Option<u16>) {
+    (focused, None)
 }

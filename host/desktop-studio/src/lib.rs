@@ -32,6 +32,7 @@ pub mod pen_input;
 pub mod sculpt;
 pub mod session;
 mod shell_context;
+pub mod studio_audio;
 pub mod studio_shell;
 pub mod ui_compositor;
 pub mod viewport;
@@ -66,7 +67,7 @@ use live_viewport::{LiveViewportEngine, StudioAssetSync, decode_ppm_rgba8};
 use foundation::trace;
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use window_input::latency::{Clock, LatencyRecorder, QpcClock};
-use live_link::WinmmAudioOut;
+use crate::studio_audio::StudioAudioOut;
 use live_link::{export_binary_stl_bytes, export_glb_textured_bytes, import_glb_mesh_bytes};
 use mediaio::export_rgba_png_bytes;
 use live_link::level::{
@@ -5067,7 +5068,11 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
     let mut latency_logger = latency_csv_path
         .map(LatencyCsvLogger::create_trace)
         .transpose()?;
-    let mut audio_out = if offline.is_none() { WinmmAudioOut::try_open(22_050, 2).ok() } else { None };
+    let mut audio_out = if offline.is_none() {
+        StudioAudioOut::try_open(22_050, 2).ok()
+    } else {
+        None
+    };
     let mut trail_stream = None;
     let mut last_audio_step: Option<usize> = None;
     let mut presented_frames: u64 = 0;

@@ -401,6 +401,10 @@ impl Win32Window {
         self.inner.as_ref().map_or(0, DesktopWindow::hwnd)
     }
 
+    pub fn has_focus(&self) -> bool {
+        self.inner.as_ref().is_some_and(DesktopWindow::has_focus)
+    }
+
     pub fn backend_name(&self) -> &'static str {
         self.inner
             .as_ref()
