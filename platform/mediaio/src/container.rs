@@ -132,22 +132,13 @@ impl OwnedPacket {
 }
 
 /// Options controlling automatic bitstream filtering during demuxing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DemuxerOptions {
     /// Automatically apply `h264_mp4toannexb` / `hevc_mp4toannexb` when MP4/MOV length-prefixed
     /// H.264/HEVC tracks are demuxed (producing Annex B elementary packets for HW/elementary decoders).
     pub annexb_h264_hevc: bool,
     /// Automatically apply `aac_adtstoasc` when raw ADTS AAC streams have no extradata.
     pub aac_adts_to_asc: bool,
-}
-
-impl Default for DemuxerOptions {
-    fn default() -> Self {
-        Self {
-            annexb_h264_hevc: false,
-            aac_adts_to_asc: false,
-        }
-    }
 }
 
 impl DemuxerOptions {
@@ -362,9 +353,11 @@ impl BitstreamFilter {
             return Err(ContainerError::Ffmpeg("av_bsf_alloc returned null".into()));
         }
 
-        let in_pkt = unsafe { (ff.api().av_packet_alloc)() };
-        let out_pkt = unsafe { (ff.api().av_packet_alloc)() };
+        // SAFETY: Allocates input and output `AVPacket` handles for BSF filtering.
+        let (in_pkt, out_pkt) =
+            unsafe { ((ff.api().av_packet_alloc)(), (ff.api().av_packet_alloc)()) };
         if in_pkt.is_null() || out_pkt.is_null() {
+            // SAFETY: Releases whichever non-null objects were allocated above before returning error.
             unsafe {
                 if !in_pkt.is_null() {
                     let mut p = in_pkt;
@@ -431,6 +424,7 @@ impl BitstreamFilter {
     ) -> Result<Self, ContainerError> {
         let c_name = CString::new(name)
             .map_err(|_| ContainerError::InvalidInput("BSF name contains NUL".into()))?;
+        // SAFETY: `c_name` is NUL-terminated; returns static `AVBitStreamFilter` pointer or null.
         let bsf = unsafe { (ff.api().av_bsf_get_by_name)(c_name.as_ptr()) };
         if bsf.is_null() {
             return Err(ContainerError::InvalidInput(format!(
@@ -438,11 +432,16 @@ impl BitstreamFilter {
             )));
         }
         let mut ctx: *mut ffi::AVBSFContext = null_mut();
-        let alloc_rc = unsafe { (ff.api().av_bsf_alloc)(bsf, &mut ctx) };
+        // SAFETY: Allocates `AVBSFContext` and input/output packets for `bsf`.
+        let (alloc_rc, in_pkt, out_pkt) = unsafe {
+            let rc = (ff.api().av_bsf_alloc)(bsf, &mut ctx);
+            let p_in = (ff.api().av_packet_alloc)();
+            let p_out = (ff.api().av_packet_alloc)();
+            (rc, p_in, p_out)
+        };
         ff.check_rc("av_bsf_alloc", alloc_rc)?;
-        let in_pkt = unsafe { (ff.api().av_packet_alloc)() };
-        let out_pkt = unsafe { (ff.api().av_packet_alloc)() };
         if ctx.is_null() || in_pkt.is_null() || out_pkt.is_null() {
+            // SAFETY: Releases whichever non-null objects were allocated above before returning error.
             unsafe {
                 if !in_pkt.is_null() {
                     let mut p = in_pkt;
@@ -466,6 +465,7 @@ impl BitstreamFilter {
             in_pkt,
             out_pkt,
         };
+        // SAFETY: Copies stream `codecpar` into `guard.ctx->par_in`, sets timebase, and initializes BSF.
         unsafe {
             let par_in: *mut ffi::AVCodecParameters =
                 ffi::read_at(guard.ctx.cast::<u8>(), ffi::AVBSFCTX_PAR_IN_OFFSET);
@@ -591,6 +591,7 @@ impl BitstreamFilter {
             self.ff.check_rc("av_bsf_receive_packet", rc)?;
             // SAFETY: `self.out_pkt` is valid until `av_packet_unref`.
             let pkt_res = unsafe { read_owned_packet(self.out_pkt, stream_index, max_bytes) };
+            // SAFETY: Releases packet buffer reference after copying out bytes.
             unsafe { (self.ff.api().av_packet_unref)(self.out_pkt) };
             out.push(pkt_res?);
         }
@@ -679,8 +680,10 @@ impl Demuxer {
             )));
         }
 
+        // SAFETY: Allocates reusable `AVPacket` for demuxing.
         let pkt = unsafe { (ff.api().av_packet_alloc)() };
         if pkt.is_null() {
+            // SAFETY: Closes opened `AVFormatContext` on packet allocation failure.
             unsafe { (ff.api().avformat_close_input)(&mut fmt_ctx) };
             return Err(ContainerError::Ffmpeg(
                 "av_packet_alloc returned null".into(),
@@ -985,18 +988,25 @@ impl Demuxer {
                 ffi::read_at::<c_int>(self.pkt.cast::<u8>(), ffi::AVPACKET_STREAM_INDEX_OFFSET)
             };
             let Ok(sidx) = usize::try_from(stream_idx) else {
+                // SAFETY: Unrefs packet with negative/invalid stream index.
                 unsafe { (self.ff.api().av_packet_unref)(self.pkt) };
                 continue;
             };
             if let Some(Some(bsf)) = self.bsfs.get_mut(sidx) {
-                // SAFETY: Passes `self.pkt` to BSF; `av_packet_unref` ensures cleanup even on error.
-                let filtered =
-                    unsafe { bsf.push_raw_avpacket(self.pkt, sidx, self.limits.max_bytes) };
-                unsafe { (self.ff.api().av_packet_unref)(self.pkt) };
+                // SAFETY: Passes `self.pkt` to BSF and always unrefs `self.pkt` afterward.
+                let filtered = unsafe {
+                    let res = bsf.push_raw_avpacket(self.pkt, sidx, self.limits.max_bytes);
+                    (self.ff.api().av_packet_unref)(self.pkt);
+                    res
+                };
                 self.pending.extend(filtered?);
             } else {
-                let owned = unsafe { read_owned_packet(self.pkt, sidx, self.limits.max_bytes) };
-                unsafe { (self.ff.api().av_packet_unref)(self.pkt) };
+                // SAFETY: Copies packet bytes out of `self.pkt` and immediately unrefs it.
+                let owned = unsafe {
+                    let res = read_owned_packet(self.pkt, sidx, self.limits.max_bytes);
+                    (self.ff.api().av_packet_unref)(self.pkt);
+                    res
+                };
                 return Ok(Some(owned?));
             }
         }
@@ -1076,8 +1086,10 @@ impl Muxer {
             )));
         }
 
+        // SAFETY: Allocates reusable `AVPacket` for muxing.
         let pkt = unsafe { (ff.api().av_packet_alloc)() };
         if pkt.is_null() {
+            // SAFETY: Frees `AVFormatContext` allocated above before returning error.
             unsafe { (ff.api().avformat_free_context)(fmt_ctx) };
             return Err(ContainerError::Ffmpeg(
                 "av_packet_alloc returned null".into(),
@@ -1367,11 +1379,12 @@ impl Muxer {
         };
         if needs_avio {
             let mut pb: *mut ffi::AVIOContext = null_mut();
-            // SAFETY: Opens output file for writing.
+            // SAFETY: Opens output file for writing and stores `pb` in `self.fmt_ctx->pb`.
             let io_rc = unsafe {
                 (self.ff.api().avio_open)(&mut pb, self.out_path.as_ptr(), ffi::AVIO_FLAG_WRITE)
             };
             self.ff.check_rc("avio_open", io_rc)?;
+            // SAFETY: `self.fmt_ctx` is a valid allocated output `AVFormatContext`.
             unsafe {
                 ffi::write_at::<*mut ffi::AVIOContext>(
                     self.fmt_ctx.cast::<u8>(),

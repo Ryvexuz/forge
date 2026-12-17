@@ -310,10 +310,15 @@ impl FfmpegVideoDecoder {
             });
         }
         // SAFETY: Allocates decoder context, packet, and frame.
-        let ctx = unsafe { (ff.api().avcodec_alloc_context3)(codec) };
-        let pkt = unsafe { (ff.api().av_packet_alloc)() };
-        let frame = unsafe { (ff.api().av_frame_alloc)() };
+        let (ctx, pkt, frame) = unsafe {
+            (
+                (ff.api().avcodec_alloc_context3)(codec),
+                (ff.api().av_packet_alloc)(),
+                (ff.api().av_frame_alloc)(),
+            )
+        };
         if ctx.is_null() || pkt.is_null() || frame.is_null() {
+            // SAFETY: Releases whichever non-null objects were allocated above before returning error.
             unsafe {
                 if !frame.is_null() {
                     let mut f = frame;
@@ -743,10 +748,16 @@ impl FfmpegVideoEncoder {
             });
         }
 
-        let ctx = unsafe { (ff.api().avcodec_alloc_context3)(codec) };
-        let frame = unsafe { (ff.api().av_frame_alloc)() };
-        let pkt = unsafe { (ff.api().av_packet_alloc)() };
+        // SAFETY: Allocates encoder context, frame, and packet.
+        let (ctx, frame, pkt) = unsafe {
+            (
+                (ff.api().avcodec_alloc_context3)(codec),
+                (ff.api().av_frame_alloc)(),
+                (ff.api().av_packet_alloc)(),
+            )
+        };
         if ctx.is_null() || frame.is_null() || pkt.is_null() {
+            // SAFETY: Releases whichever non-null objects were allocated above before returning error.
             unsafe {
                 if !pkt.is_null() {
                     let mut p = pkt;
@@ -1089,10 +1100,16 @@ impl FfmpegAudioDecoder {
             });
         }
 
-        let ctx = unsafe { (ff.api().avcodec_alloc_context3)(codec) };
-        let pkt = unsafe { (ff.api().av_packet_alloc)() };
-        let frame = unsafe { (ff.api().av_frame_alloc)() };
+        // SAFETY: Allocates audio decoder context, packet, and frame.
+        let (ctx, pkt, frame) = unsafe {
+            (
+                (ff.api().avcodec_alloc_context3)(codec),
+                (ff.api().av_packet_alloc)(),
+                (ff.api().av_frame_alloc)(),
+            )
+        };
         if ctx.is_null() || pkt.is_null() || frame.is_null() {
+            // SAFETY: Releases whichever non-null objects were allocated above before returning error.
             unsafe {
                 if !frame.is_null() {
                     let mut f = frame;
@@ -1347,8 +1364,8 @@ impl FfmpegAudioDecoder {
                 ffi::AV_SAMPLE_FMT_DBL => {
                     let src = plane_ptr(0)?;
                     let raw = std::slice::from_raw_parts(src, nb_samples * ch_count * 8);
-                    for chunk in raw.chunks_exact(8) {
-                        let v = f64::from_ne_bytes(chunk.try_into().unwrap()) as f32;
+                    for &chunk in raw.as_chunks::<8>().0 {
+                        let v = f64::from_ne_bytes(chunk) as f32;
                         out.data.extend_from_slice(&v.to_le_bytes());
                     }
                 }
@@ -1539,10 +1556,16 @@ impl FfmpegAudioEncoder {
             });
         }
 
-        let ctx = unsafe { (ff.api().avcodec_alloc_context3)(codec) };
-        let frame = unsafe { (ff.api().av_frame_alloc)() };
-        let pkt = unsafe { (ff.api().av_packet_alloc)() };
+        // SAFETY: Allocates audio encoder context, frame, and packet.
+        let (ctx, frame, pkt) = unsafe {
+            (
+                (ff.api().avcodec_alloc_context3)(codec),
+                (ff.api().av_frame_alloc)(),
+                (ff.api().av_packet_alloc)(),
+            )
+        };
         if ctx.is_null() || frame.is_null() || pkt.is_null() {
+            // SAFETY: Releases whichever non-null objects were allocated above before returning error.
             unsafe {
                 if !pkt.is_null() {
                     let mut p = pkt;
@@ -1709,11 +1732,11 @@ impl FfmpegAudioEncoder {
                 };
                 std::ptr::copy_nonoverlapping(chunk.as_ptr(), dst, byte_len);
             } else {
-                for ch in 0..ch_count {
+                for (ch, &plane_slot) in data.iter().enumerate().take(ch_count) {
                     let dst = if !ext_data.is_null() {
                         *ext_data.add(ch)
                     } else {
-                        data[ch]
+                        plane_slot
                     };
                     let plane = std::slice::from_raw_parts_mut(dst, nb_samples * bps);
                     for s in 0..nb_samples {
