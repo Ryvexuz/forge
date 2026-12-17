@@ -87,23 +87,22 @@ fn create_video_decoder(
     config: &VideoStreamConfig,
     _policy: CodecPolicy,
 ) -> Result<Box<dyn VideoDecoder>, CodecError> {
-    if !matches!(config.codec, VideoCodec::H264 | VideoCodec::Hevc) {
-        return Err(CodecError::UnsupportedProfile(format!(
-            "VA-API backend implements H.264 and HEVC decode only; `{}` is unsupported",
-            config.codec
-        )));
-    }
+    let create_fn = match config.codec {
+        VideoCodec::H264 => platform::create_h264,
+        VideoCodec::Hevc => platform::create_hevc,
+        other => {
+            return Err(CodecError::UnsupportedProfile(format!(
+                "VA-API backend implements H.264 and HEVC decode only; `{other}` is unsupported"
+            )));
+        }
+    };
     if config.width > 0 && config.height > 0 {
         config
             .limits
             .check_dimensions(config.width, config.height, 4)
             .map_err(CodecError::LimitsExceeded)?;
     }
-    match config.codec {
-        VideoCodec::H264 => platform::create_h264(config),
-        VideoCodec::Hevc => platform::create_hevc(config),
-        _ => unreachable!(),
-    }
+    create_fn(config)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -160,7 +159,8 @@ mod platform {
     use super::hevc_bitstream::{
         HEVC_SLICE_B, HEVC_SLICE_I, HevcDpb, HevcDpbPic, HevcExtradata, HevcNalHeader, HevcPps,
         HevcRefState, HevcRpsRole, HevcScalingLists, HevcSliceHeader, HevcSps, HevcVps,
-        MAX_HEVC_REF_FRAMES, MAX_TILE_COLUMNS, MAX_TILE_ROWS, NAL_PPS, NAL_SPS, NAL_VPS,
+        MAX_HEVC_REF_FRAMES, MAX_TILE_COLUMNS, MAX_TILE_ROWS, NAL_EOB_NUT, NAL_EOS_NUT, NAL_PPS,
+        NAL_SPS, NAL_VPS,
     };
     use crate::codec::types::{
         BackendProbe, BackendStatus, CodecBackendId, CodecError, EncodedPacket, VideoDecoder,
@@ -1126,11 +1126,22 @@ mod platform {
             let mut hevc_caps: Option<HevcCaps> = None;
 
             for idx in 128..=135 {
-                let dev_path = format!("/dev/dri/renderD{idx}");
+                let node_name = format!("renderD{idx}");
+                let dev_path = format!("/dev/dri/{node_name}");
                 if !std::path::Path::new(&dev_path).exists() {
                     continue;
                 }
                 any_render_node = true;
+                // Skip NVIDIA render nodes (`0x10de`) explicitly: NVIDIA GPUs are served by the
+                // dedicated NVDEC backend, and probing them through VA-API must not initialize
+                // `nvidia-vaapi-driver` or poke a GPU that may be unavailable.
+                let vendor_path = format!("/sys/class/drm/{node_name}/device/vendor");
+                if let Ok(pci_vendor) = std::fs::read_to_string(&vendor_path)
+                    && pci_vendor.trim().eq_ignore_ascii_case("0x10de")
+                {
+                    last_err = format!("skipped NVIDIA render node {dev_path} (vendor 0x10de)");
+                    continue;
+                }
                 let (display, va_major, va_minor) = match OwnedDisplay::open(&fns, &dev_path) {
                     Ok(ok) => ok,
                     Err(e) => {
@@ -1830,6 +1841,9 @@ mod platform {
                     // Drain pending output pictures using the geometry the old session was built
                     // from (`prev_geom`), NOT `sps_table[id]`, which `push_packet` may already
                     // have overwritten when a mid-stream resolution change reuses the same `sps_id`.
+                    // Note: if `readback_and_enqueue` hits `LimitsExceeded` part-way through
+                    // draining once `max_frames` is reached, returning early leaves the old
+                    // session alive until `Drop` (or a later recreate).
                     let remaining = self.dpb.drain_all_output();
                     for pic in remaining {
                         self.readback_and_enqueue(prev_geom, pic)?;
@@ -2252,6 +2266,7 @@ mod platform {
                 }
                 NAL_PPS => {
                     let pps = HevcPps::parse(nal)?;
+                    pps.check_vaapi_main_8bit()?;
                     let id = usize::from(pps.pps_id);
                     self.pps_table[id] = Some(pps);
                 }
@@ -2283,6 +2298,12 @@ mod platform {
             };
             if needs_recreate {
                 if let Some(prev_geom) = self.session.as_ref().map(|s| s.geom) {
+                    // Drain pending output pictures using the geometry the old session was built
+                    // from (`prev_geom`), NOT `sps_table[id]`, which `push_packet` may already
+                    // have overwritten when a mid-stream resolution change reuses the same `sps_id`.
+                    // Note: if `readback_and_enqueue` hits `LimitsExceeded` part-way through
+                    // draining once `max_frames` is reached, returning early leaves the old
+                    // session alive until `Drop` (or a later recreate).
                     let remaining = self.dpb.drain_all_output();
                     for pic in remaining {
                         self.readback_and_enqueue(prev_geom, pic)?;
@@ -2351,6 +2372,14 @@ mod platform {
                 .ok_or_else(|| {
                     CodecError::InvalidBitstream(format!("missing HEVC SPS {}", pps.sps_id))
                 })?;
+            pps.check_vaapi_main_8bit()?;
+
+            // ITU-T H.265 8.1.3: Skip RASL pictures associated with an IRAP picture that has
+            // `NoRaslOutputFlag == 1` (first picture, after EOS/EOB, after flush/seek, or BLA)
+            // so we never decode or output frames with missing pre-IRAP references.
+            if self.dpb.should_skip_picture(first_sh) {
+                return Ok(());
+            }
 
             self.ensure_session(&sps)?;
             let geom = FrameGeometry::from_hevc_sps(&sps);
@@ -2593,8 +2622,15 @@ mod platform {
                             self.decode_pending_picture()?;
                         }
                         let pps = HevcPps::parse(nal)?;
+                        pps.check_vaapi_main_8bit()?;
                         let id = usize::from(pps.pps_id);
                         self.pps_table[id] = Some(pps);
+                    }
+                    NAL_EOS_NUT | NAL_EOB_NUT => {
+                        if self.pending_pic.is_some() {
+                            self.decode_pending_picture()?;
+                        }
+                        self.dpb.mark_eos();
                     }
                     0..=31 => {
                         let prev_independent = self.pending_pic.as_ref().and_then(|p| {
@@ -2997,6 +3033,12 @@ mod platform {
             | (u32::from(sh.slice_loop_filter_across_slices_enabled_flag) << 13);
 
         let pw = &sh.pred_weight;
+        // Per `va/va_dec_hevc.h` (and FFmpeg's VA-API HEVC convention), the slice data buffer
+        // contains the whole NAL unit (`slice_data_offset = 0`, `slice_data_size = nal_len`).
+        // `slice_data_byte_offset` counts RBSP bytes from the start of the NAL (including the
+        // 2-byte NAL header) after `0x00 0x00 0x03` emulation-prevention bytes are removed, with
+        // the removed emulation-prevention byte count reported separately in
+        // `slice_data_num_emu_prevn_bytes`.
         Ok(VaSliceParameterBufferHevc {
             slice_data_size,
             slice_data_offset: 0,

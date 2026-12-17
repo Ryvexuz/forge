@@ -61,6 +61,8 @@ pub(crate) const NAL_RADL_R: u8 = 7;
 pub(crate) const NAL_RASL_N: u8 = 8;
 pub(crate) const NAL_RASL_R: u8 = 9;
 pub(crate) const NAL_BLA_W_LP: u8 = 16;
+#[cfg(test)]
+pub(crate) const NAL_BLA_W_RADL: u8 = 17;
 pub(crate) const NAL_BLA_N_LP: u8 = 18;
 pub(crate) const NAL_IDR_W_RADL: u8 = 19;
 pub(crate) const NAL_IDR_N_LP: u8 = 20;
@@ -68,6 +70,8 @@ pub(crate) const NAL_CRA_NUT: u8 = 21;
 pub(crate) const NAL_VPS: u8 = 32;
 pub(crate) const NAL_SPS: u8 = 33;
 pub(crate) const NAL_PPS: u8 = 34;
+pub(crate) const NAL_EOS_NUT: u8 = 36;
+pub(crate) const NAL_EOB_NUT: u8 = 37;
 
 // HEVC slice_type values (ITU-T H.265 Table 7-7).
 pub(crate) const HEVC_SLICE_B: u8 = 0;
@@ -214,6 +218,7 @@ impl HevcNalHeader {
         self.nal_unit_type >= NAL_BLA_W_LP && self.nal_unit_type <= NAL_BLA_N_LP
     }
 
+    #[cfg(test)]
     pub(crate) const fn is_cra(self) -> bool {
         self.nal_unit_type == NAL_CRA_NUT
     }
@@ -228,6 +233,11 @@ impl HevcNalHeader {
 
     pub(crate) const fn is_rasl(self) -> bool {
         matches!(self.nal_unit_type, NAL_RASL_N | NAL_RASL_R)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_eos_or_eob(self) -> bool {
+        matches!(self.nal_unit_type, NAL_EOS_NUT | NAL_EOB_NUT)
     }
 
     pub(crate) const fn is_sublayer_non_ref(self) -> bool {
@@ -867,6 +877,10 @@ pub(crate) struct HevcSps {
     pub used_by_curr_pic_lt_sps_flag: Vec<bool>,
     pub sps_temporal_mvp_enabled_flag: bool,
     pub strong_intra_smoothing_enabled_flag: bool,
+    pub sps_range_extension_flag: bool,
+    pub sps_multilayer_extension_flag: bool,
+    pub sps_3d_extension_flag: bool,
+    pub sps_scc_extension_flag: bool,
 }
 
 impl HevcSps {
@@ -1116,6 +1130,24 @@ impl HevcSps {
         let sps_temporal_mvp_enabled_flag = br.read_flag()?;
         let strong_intra_smoothing_enabled_flag = br.read_flag()?;
 
+        let vui_parameters_present_flag = br.read_flag()?;
+        if vui_parameters_present_flag {
+            skip_vui_parameters(&mut br, max_sub_layers_minus1)?;
+        }
+
+        let sps_extension_present_flag = br.read_flag()?;
+        let mut sps_range_extension_flag = false;
+        let mut sps_multilayer_extension_flag = false;
+        let mut sps_3d_extension_flag = false;
+        let mut sps_scc_extension_flag = false;
+        if sps_extension_present_flag {
+            sps_range_extension_flag = br.read_flag()?;
+            sps_multilayer_extension_flag = br.read_flag()?;
+            sps_3d_extension_flag = br.read_flag()?;
+            sps_scc_extension_flag = br.read_flag()?;
+            let _sps_extension_4bits = br.read_bits(4)?;
+        }
+
         Ok(Self {
             vps_id,
             max_sub_layers_minus1,
@@ -1157,11 +1189,42 @@ impl HevcSps {
             used_by_curr_pic_lt_sps_flag,
             sps_temporal_mvp_enabled_flag,
             strong_intra_smoothing_enabled_flag,
+            sps_range_extension_flag,
+            sps_multilayer_extension_flag,
+            sps_3d_extension_flag,
+            sps_scc_extension_flag,
         })
     }
 
     /// Validates that this SPS fits 8-bit 4:2:0 HEVC Main (`VAProfileHEVCMain`).
     pub(crate) fn check_vaapi_main_8bit(&self) -> Result<(), CodecError> {
+        // ITU-T H.265 Annex A: Main profile (`general_profile_idc == 1`), Main Still Picture (`3`),
+        // or Main-compatible (`general_profile_compatibility_flag[1]`, bit 30 of the MSB-first
+        // 32-bit compatibility mask) with `general_profile_space == 0`.
+        let main_compat = (self.ptl.general_profile_compatibility_flags & (1_u32 << 30)) != 0;
+        let is_main_profile = self.ptl.general_profile_space == 0
+            && (matches!(self.ptl.general_profile_idc, 1 | 3) || main_compat);
+        if !is_main_profile {
+            return Err(unsupported(format!(
+                "VA-API HEVC Main requires Main profile (idc=1/3 or Main compatibility flag), got space={} idc={} compat=0x{:08x}",
+                self.ptl.general_profile_space,
+                self.ptl.general_profile_idc,
+                self.ptl.general_profile_compatibility_flags
+            )));
+        }
+        if self.sps_range_extension_flag
+            || self.sps_multilayer_extension_flag
+            || self.sps_3d_extension_flag
+            || self.sps_scc_extension_flag
+        {
+            return Err(unsupported(format!(
+                "VA-API HEVC Main does not support SPS extensions (range={}, multilayer={}, 3d={}, scc={})",
+                self.sps_range_extension_flag,
+                self.sps_multilayer_extension_flag,
+                self.sps_3d_extension_flag,
+                self.sps_scc_extension_flag
+            )));
+        }
         if self.chroma_format_idc != 1 || self.separate_colour_plane_flag {
             return Err(unsupported(format!(
                 "VA-API HEVC Main requires 4:2:0 chroma (chroma_format_idc=1), got chroma_format_idc={} separate_colour_plane={}",
@@ -1229,6 +1292,156 @@ impl HevcSps {
     }
 }
 
+/// Skips `sub_layer_hrd_parameters()` per ITU-T H.265 E.2.3.
+fn skip_sub_layer_hrd_parameters(
+    br: &mut RbspReader<'_>,
+    cpb_cnt_minus1: usize,
+    sub_pic_hrd_params_present_flag: bool,
+) -> Result<(), CodecError> {
+    for _ in 0..=cpb_cnt_minus1 {
+        let _bit_rate_value_minus1 = br.read_ue()?;
+        let _cpb_size_value_minus1 = br.read_ue()?;
+        if sub_pic_hrd_params_present_flag {
+            let _cpb_size_du_value_minus1 = br.read_ue()?;
+            let _bit_rate_du_value_minus1 = br.read_ue()?;
+        }
+        let _cbr_flag = br.read_flag()?;
+    }
+    Ok(())
+}
+
+/// Skips `hrd_parameters()` per ITU-T H.265 E.2.2.
+fn skip_hrd_parameters(
+    br: &mut RbspReader<'_>,
+    common_inf_present_flag: bool,
+    max_num_sub_layers_minus1: u8,
+) -> Result<(), CodecError> {
+    let mut nal_hrd_present = false;
+    let mut vcl_hrd_present = false;
+    let mut sub_pic_hrd_present = false;
+    if common_inf_present_flag {
+        nal_hrd_present = br.read_flag()?;
+        vcl_hrd_present = br.read_flag()?;
+        if nal_hrd_present || vcl_hrd_present {
+            sub_pic_hrd_present = br.read_flag()?;
+            if sub_pic_hrd_present {
+                let _tick_divisor_minus2 = br.read_bits(8)?;
+                let _du_cpb_removal_delay_inc_len_m1 = br.read_bits(5)?;
+                let _sub_pic_cpb_params_in_pic_timing_sei = br.read_flag()?;
+                let _dpb_output_delay_du_len_m1 = br.read_bits(5)?;
+            }
+            let _bit_rate_scale = br.read_bits(4)?;
+            let _cpb_size_scale = br.read_bits(4)?;
+            if sub_pic_hrd_present {
+                let _cpb_size_du_scale = br.read_bits(4)?;
+            }
+            let _initial_cpb_removal_delay_len_m1 = br.read_bits(5)?;
+            let _au_cpb_removal_delay_len_m1 = br.read_bits(5)?;
+            let _dpb_output_delay_len_m1 = br.read_bits(5)?;
+        }
+    }
+    for _ in 0..=usize::from(max_num_sub_layers_minus1) {
+        let fixed_pic_rate_general = br.read_flag()?;
+        let fixed_pic_rate_within_cvs = if !fixed_pic_rate_general {
+            br.read_flag()?
+        } else {
+            true
+        };
+        let low_delay_hrd = if fixed_pic_rate_within_cvs {
+            let _elemental_duration_in_tc_minus1 = br.read_ue()?;
+            false
+        } else {
+            br.read_flag()?
+        };
+        let cpb_cnt_minus1 = if !low_delay_hrd {
+            let c = br.read_ue()? as usize;
+            if c > 31 {
+                return Err(invalid("HEVC HRD cpb_cnt_minus1 exceeds 31"));
+            }
+            c
+        } else {
+            0
+        };
+        if nal_hrd_present {
+            skip_sub_layer_hrd_parameters(br, cpb_cnt_minus1, sub_pic_hrd_present)?;
+        }
+        if vcl_hrd_present {
+            skip_sub_layer_hrd_parameters(br, cpb_cnt_minus1, sub_pic_hrd_present)?;
+        }
+    }
+    Ok(())
+}
+
+/// Skips `vui_parameters()` per ITU-T H.265 E.2.1 so SPS extension flags can be read cleanly.
+fn skip_vui_parameters(
+    br: &mut RbspReader<'_>,
+    max_num_sub_layers_minus1: u8,
+) -> Result<(), CodecError> {
+    if br.read_flag()? {
+        // aspect_ratio_info_present_flag
+        let aspect_ratio_idc = br.read_bits(8)?;
+        if aspect_ratio_idc == 255 {
+            let _sar_width = br.read_bits(16)?;
+            let _sar_height = br.read_bits(16)?;
+        }
+    }
+    if br.read_flag()? {
+        // overscan_info_present_flag
+        let _overscan_appropriate = br.read_flag()?;
+    }
+    if br.read_flag()? {
+        // video_signal_type_present_flag
+        let _video_format = br.read_bits(3)?;
+        let _video_full_range = br.read_flag()?;
+        if br.read_flag()? {
+            // colour_description_present_flag
+            let _colour_primaries = br.read_bits(8)?;
+            let _transfer_characteristics = br.read_bits(8)?;
+            let _matrix_coeffs = br.read_bits(8)?;
+        }
+    }
+    if br.read_flag()? {
+        // chroma_loc_info_present_flag
+        let _top = br.read_ue()?;
+        let _bottom = br.read_ue()?;
+    }
+    let _neutral_chroma_indication = br.read_flag()?;
+    let _field_seq = br.read_flag()?;
+    let _frame_field_info_present = br.read_flag()?;
+    if br.read_flag()? {
+        // default_display_window_flag
+        let _left = br.read_ue()?;
+        let _right = br.read_ue()?;
+        let _top = br.read_ue()?;
+        let _bottom = br.read_ue()?;
+    }
+    if br.read_flag()? {
+        // vui_timing_info_present_flag
+        let _num_units_in_tick = br.read_bits(32)?;
+        let _time_scale = br.read_bits(32)?;
+        if br.read_flag()? {
+            // vui_poc_proportional_to_timing_flag
+            let _num_ticks_poc_diff_one_minus1 = br.read_ue()?;
+        }
+        if br.read_flag()? {
+            // vui_hrd_parameters_present_flag
+            skip_hrd_parameters(br, true, max_num_sub_layers_minus1)?;
+        }
+    }
+    if br.read_flag()? {
+        // bitstream_restriction_flag
+        let _tiles_fixed_structure = br.read_flag()?;
+        let _motion_vectors_over_pic_boundaries = br.read_flag()?;
+        let _restricted_ref_pic_lists = br.read_flag()?;
+        let _min_spatial_segmentation_idc = br.read_ue()?;
+        let _max_bytes_per_pic_denom = br.read_ue()?;
+        let _max_bits_per_min_cu_denom = br.read_ue()?;
+        let _log2_max_mv_length_horizontal = br.read_ue()?;
+        let _log2_max_mv_length_vertical = br.read_ue()?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // PPS (NAL unit type 34, ITU-T H.265 7.3.2.3.1)
 // ---------------------------------------------------------------------------------------------
@@ -1272,6 +1485,10 @@ pub(crate) struct HevcPps {
     pub lists_modification_present_flag: bool,
     pub log2_parallel_merge_level_minus2: u8,
     pub slice_segment_header_extension_present_flag: bool,
+    pub pps_range_extension_flag: bool,
+    pub pps_multilayer_extension_flag: bool,
+    pub pps_3d_extension_flag: bool,
+    pub pps_scc_extension_flag: bool,
 }
 
 impl HevcPps {
@@ -1407,6 +1624,19 @@ impl HevcPps {
         }
         let slice_segment_header_extension_present_flag = br.read_flag()?;
 
+        let pps_extension_present_flag = br.read_flag()?;
+        let mut pps_range_extension_flag = false;
+        let mut pps_multilayer_extension_flag = false;
+        let mut pps_3d_extension_flag = false;
+        let mut pps_scc_extension_flag = false;
+        if pps_extension_present_flag {
+            pps_range_extension_flag = br.read_flag()?;
+            pps_multilayer_extension_flag = br.read_flag()?;
+            pps_3d_extension_flag = br.read_flag()?;
+            pps_scc_extension_flag = br.read_flag()?;
+            let _pps_extension_4bits = br.read_bits(4)?;
+        }
+
         Ok(Self {
             pps_id: pps_id_u32 as u8,
             sps_id: sps_id_u32 as u8,
@@ -1445,7 +1675,29 @@ impl HevcPps {
             lists_modification_present_flag,
             log2_parallel_merge_level_minus2: log2_par_merge as u8,
             slice_segment_header_extension_present_flag,
+            pps_range_extension_flag,
+            pps_multilayer_extension_flag,
+            pps_3d_extension_flag,
+            pps_scc_extension_flag,
         })
+    }
+
+    /// Validates that this PPS uses only HEVC Main tools (`VAProfileHEVCMain`).
+    pub(crate) fn check_vaapi_main_8bit(&self) -> Result<(), CodecError> {
+        if self.pps_range_extension_flag
+            || self.pps_multilayer_extension_flag
+            || self.pps_3d_extension_flag
+            || self.pps_scc_extension_flag
+        {
+            return Err(unsupported(format!(
+                "VA-API HEVC Main does not support PPS extensions (range={}, multilayer={}, 3d={}, scc={})",
+                self.pps_range_extension_flag,
+                self.pps_multilayer_extension_flag,
+                self.pps_3d_extension_flag,
+                self.pps_scc_extension_flag
+            )));
+        }
+        Ok(())
     }
 
     /// Resolves VA-API `column_width_minus1[19]` and `row_height_minus1[21]`, filling uniform
@@ -1771,21 +2023,23 @@ impl HevcSliceHeader {
                             (poc_lsb, used)
                         };
                         let delta_poc_msb_present = br.read_flag()?;
-                        let delta_poc_msb_cycle_lt = if delta_poc_msb_present {
-                            let cycle = br.read_ue()?;
-                            let resolved = if i == 0 || i == num_lt_sps {
-                                cycle
-                            } else {
-                                prev_delta_msb_cycle
-                                    .checked_add(cycle)
-                                    .ok_or_else(|| invalid("delta_poc_msb_cycle_lt overflow"))?
-                            };
-                            prev_delta_msb_cycle = resolved;
-                            resolved
+                        // ITU-T H.265 Equation (7-52): when `delta_poc_msb_present_flag[i] == 0`,
+                        // `delta_poc_msb_cycle_lt[i]` is inferred as 0, and `DeltaPocMsbCycleLt[i]`
+                        // accumulates from `DeltaPocMsbCycleLt[i - 1]` except at `i == 0` and
+                        // `i == num_long_term_sps`.
+                        let cycle = if delta_poc_msb_present {
+                            br.read_ue()?
                         } else {
-                            prev_delta_msb_cycle = 0;
                             0
                         };
+                        let delta_poc_msb_cycle_lt = if i == 0 || i == num_lt_sps {
+                            cycle
+                        } else {
+                            prev_delta_msb_cycle
+                                .checked_add(cycle)
+                                .ok_or_else(|| invalid("delta_poc_msb_cycle_lt overflow"))?
+                        };
+                        prev_delta_msb_cycle = delta_poc_msb_cycle_lt;
                         long_term_entries.push(HevcLongTermEntry {
                             poc_lsb_lt,
                             used_by_curr_pic_lt,
@@ -2295,12 +2549,34 @@ impl HevcRefState {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct HevcDpb {
     pics: Vec<HevcDpbPic>,
     prev_tid0_poc_msb: i32,
     prev_tid0_poc_lsb: i32,
     has_prev_tid0: bool,
+    /// True before the first decoded picture, after `reset()` / `flush()`, or after an EOS (NAL
+    /// 36) / EOB (NAL 37) boundary. Per ITU-T H.265 8.1.3, a CRA picture decoded in this state
+    /// receives `NoRaslOutputFlag = 1`; mid-stream CRAs receive `NoRaslOutputFlag = 0`.
+    first_pic_after_eos_or_reset: bool,
+    /// `NoRaslOutputFlag` of the most recently decoded (associated) IRAP picture (ITU-T H.265
+    /// 8.1.3). When `true`, associated RASL pictures are skipped rather than decoded with missing
+    /// references, and an IRAP picture in that state resets `PicOrderCntMsb = 0` and clears the
+    /// DPB reference set.
+    associated_irap_no_rasl_output: bool,
+}
+
+impl Default for HevcDpb {
+    fn default() -> Self {
+        Self {
+            pics: Vec::new(),
+            prev_tid0_poc_msb: 0,
+            prev_tid0_poc_lsb: 0,
+            has_prev_tid0: false,
+            first_pic_after_eos_or_reset: true,
+            associated_irap_no_rasl_output: true,
+        }
+    }
 }
 
 impl HevcDpb {
@@ -2309,26 +2585,54 @@ impl HevcDpb {
         self.prev_tid0_poc_msb = 0;
         self.prev_tid0_poc_lsb = 0;
         self.has_prev_tid0 = false;
+        self.first_pic_after_eos_or_reset = true;
+        self.associated_irap_no_rasl_output = true;
+    }
+
+    /// Records an End-of-Sequence (NAL 36) or End-of-Bitstream (NAL 37) boundary so the next IRAP
+    /// picture receives `NoRaslOutputFlag = 1` per ITU-T H.265 8.1.3.
+    pub(crate) fn mark_eos(&mut self) {
+        self.first_pic_after_eos_or_reset = true;
+    }
+
+    /// Returns `true` when this picture must be skipped (not decoded or output): specifically, a
+    /// RASL picture whose associated IRAP picture had `NoRaslOutputFlag == 1` (ITU-T H.265 8.1.3).
+    pub(crate) fn should_skip_picture(&self, sh: &HevcSliceHeader) -> bool {
+        sh.nal_header.is_rasl() && self.associated_irap_no_rasl_output
     }
 
     pub(crate) fn is_slot_in_use(&self, slot: usize) -> bool {
         self.pics.iter().any(|p| p.surface_slot == slot)
     }
 
-    /// Computes Picture Order Count (`PicOrderCntVal`) per ITU-T H.265 8.3.1.
+    /// Computes Picture Order Count (`PicOrderCntVal`) per ITU-T H.265 8.1.3 and 8.3.1.
     pub(crate) fn compute_poc(&mut self, sps: &HevcSps, sh: &HevcSliceHeader) -> i32 {
         let hdr = sh.nal_header;
-        if hdr.is_idr() || hdr.is_bla() {
-            self.prev_tid0_poc_msb = 0;
-            self.prev_tid0_poc_lsb = 0;
-            self.has_prev_tid0 = true;
-            return 0;
-        }
+        // ITU-T H.265 8.1.3: IDR and BLA always have `NoRaslOutputFlag = 1`; CRA has
+        // `NoRaslOutputFlag = 1` only as the first picture, after EOS/EOB, or after flush/reset.
+        let no_rasl_output = if hdr.is_irap() {
+            let flag = hdr.is_idr() || hdr.is_bla() || self.first_pic_after_eos_or_reset;
+            self.associated_irap_no_rasl_output = flag;
+            flag
+        } else {
+            false
+        };
+        self.first_pic_after_eos_or_reset = false;
+
         let max_poc_lsb = sps.max_poc_lsb();
         let half_poc_lsb = max_poc_lsb / 2;
-        let poc_lsb = sh.slice_pic_order_cnt_lsb as i32;
+        // For IDR, `slice_pic_order_cnt_lsb` is not coded and inferred as 0.
+        // For BLA and CRA, `slice_pic_order_cnt_lsb` IS coded and preserved in `PicOrderCntVal`.
+        let poc_lsb = if hdr.is_idr() {
+            0
+        } else {
+            sh.slice_pic_order_cnt_lsb as i32
+        };
 
-        let poc_msb = if !self.has_prev_tid0 || hdr.is_cra() {
+        // ITU-T H.265 8.3.1: `PicOrderCntMsb = 0` only for IRAP pictures with
+        // `NoRaslOutputFlag == 1` (or when no prior `prevTid0Pic` exists). Mid-stream CRAs
+        // (`NoRaslOutputFlag == 0`) use normal MSB derivation so POC continues past `MaxPicOrderCntLsb`.
+        let poc_msb = if (hdr.is_irap() && no_rasl_output) || !self.has_prev_tid0 {
             0
         } else if poc_lsb < self.prev_tid0_poc_lsb
             && (self.prev_tid0_poc_lsb - poc_lsb) >= half_poc_lsb
@@ -2344,7 +2648,11 @@ impl HevcDpb {
 
         let poc = poc_msb.wrapping_add(poc_lsb);
 
-        if hdr.temporal_id() == 0 && !hdr.is_rasl() && !hdr.is_radl() && !hdr.is_sublayer_non_ref()
+        if (hdr.is_irap() && no_rasl_output)
+            || (hdr.temporal_id() == 0
+                && !hdr.is_rasl()
+                && !hdr.is_radl()
+                && !hdr.is_sublayer_non_ref())
         {
             self.prev_tid0_poc_msb = poc_msb;
             self.prev_tid0_poc_lsb = poc_lsb;
@@ -2354,8 +2662,8 @@ impl HevcDpb {
     }
 
     /// Applies the current picture's RPS (ITU-T H.265 8.3.2), updating DPB reference markings,
-    /// draining any prior output pictures if an IRAP resets the CVS, and returning
-    /// `(drained_prior_output, ref_state)` ready for VA-API buffer construction.
+    /// draining any prior output pictures if an IRAP with `NoRaslOutputFlag == 1` resets the CVS,
+    /// and returning `(drained_prior_output, ref_state)` ready for VA-API buffer construction.
     pub(crate) fn prepare_picture(
         &mut self,
         sps: &HevcSps,
@@ -2363,7 +2671,16 @@ impl HevcDpb {
         curr_poc: i32,
     ) -> (Vec<HevcDpbPic>, HevcRefState) {
         let mut drained = Vec::new();
-        if sh.nal_header.is_idr() || sh.nal_header.is_bla() {
+        // ITU-T H.265 8.3.2 / C.5.2.2: Any IRAP picture with `NoRaslOutputFlag == 1` (IDR, BLA,
+        // or CRA as first picture / after EOS / after flush) empties the reference set and resets
+        // the DPB (draining prior output pictures unless `no_output_of_prior_pics_flag` is set).
+        // A mid-stream CRA (`NoRaslOutputFlag == 0`) keeps prior DPB pictures for output and RASL
+        // references via its signalled RPS.
+        if sh.nal_header.is_irap()
+            && (sh.nal_header.is_idr()
+                || sh.nal_header.is_bla()
+                || self.associated_irap_no_rasl_output)
+        {
             if !sh.no_output_of_prior_pics_flag {
                 drained = self.drain_all_output();
             }
@@ -2415,7 +2732,7 @@ impl HevcDpb {
         let mut lt_foll_targets: Vec<(i32, bool)> = Vec::new();
         for lt in &sh.long_term_entries {
             let poc_lt = if lt.delta_poc_msb_present {
-                let msb_base = curr_poc - (curr_poc.rem_euclid(max_poc_lsb));
+                let msb_base = curr_poc.wrapping_sub(curr_poc.rem_euclid(max_poc_lsb));
                 let target = msb_base
                     .wrapping_sub((lt.delta_poc_msb_cycle_lt as i32).wrapping_mul(max_poc_lsb))
                     .wrapping_add(lt.poc_lsb_lt as i32);
@@ -2453,9 +2770,51 @@ impl HevcDpb {
             Some(idx)
         };
 
+        let matches_lt = |pic: &HevcDpbPic, target: i32, full_poc: bool| -> bool {
+            if full_poc {
+                pic.poc == target
+            } else {
+                pic.poc.rem_euclid(max_poc_lsb) == target
+            }
+        };
+
+        // ITU-T H.265 8.3.2: Derive long-term RPS sets first, then short-term sets from remaining
+        // unclaimed DPB pictures so a picture is never claimed by both LT and ST sets.
+        let mut lt_curr = Vec::new();
+        for &(target, full) in &lt_curr_targets {
+            if let Some(pic) = self
+                .pics
+                .iter_mut()
+                .find(|p| !p.is_reference && matches_lt(p, target, full))
+            {
+                pic.is_reference = true;
+                pic.is_long_term = true;
+                pic.rps_role = HevcRpsRole::LtCurr;
+                if let Some(idx) = push_ref(pic) {
+                    lt_curr.push(idx);
+                }
+            }
+        }
+
+        for &(target, full) in &lt_foll_targets {
+            if let Some(pic) = self
+                .pics
+                .iter_mut()
+                .find(|p| !p.is_reference && matches_lt(p, target, full))
+            {
+                pic.is_reference = true;
+                pic.is_long_term = true;
+                let _ = push_ref(pic);
+            }
+        }
+
         let mut st_curr_before = Vec::new();
         for &target in &poc_st_curr_before {
-            if let Some(pic) = self.pics.iter_mut().find(|p| p.poc == target) {
+            if let Some(pic) = self
+                .pics
+                .iter_mut()
+                .find(|p| !p.is_reference && p.poc == target)
+            {
                 pic.is_reference = true;
                 pic.is_long_term = false;
                 pic.rps_role = HevcRpsRole::StCurrBefore;
@@ -2467,7 +2826,11 @@ impl HevcDpb {
 
         let mut st_curr_after = Vec::new();
         for &target in &poc_st_curr_after {
-            if let Some(pic) = self.pics.iter_mut().find(|p| p.poc == target) {
+            if let Some(pic) = self
+                .pics
+                .iter_mut()
+                .find(|p| !p.is_reference && p.poc == target)
+            {
                 pic.is_reference = true;
                 pic.is_long_term = false;
                 pic.rps_role = HevcRpsRole::StCurrAfter;
@@ -2478,37 +2841,13 @@ impl HevcDpb {
         }
 
         for &target in &poc_st_foll {
-            if let Some(pic) = self.pics.iter_mut().find(|p| p.poc == target) {
+            if let Some(pic) = self
+                .pics
+                .iter_mut()
+                .find(|p| !p.is_reference && p.poc == target)
+            {
                 pic.is_reference = true;
                 pic.is_long_term = false;
-                let _ = push_ref(pic);
-            }
-        }
-
-        let matches_lt = |pic: &HevcDpbPic, target: i32, full_poc: bool| -> bool {
-            if full_poc {
-                pic.poc == target
-            } else {
-                pic.poc.rem_euclid(max_poc_lsb) == target
-            }
-        };
-
-        let mut lt_curr = Vec::new();
-        for &(target, full) in &lt_curr_targets {
-            if let Some(pic) = self.pics.iter_mut().find(|p| matches_lt(p, target, full)) {
-                pic.is_reference = true;
-                pic.is_long_term = true;
-                pic.rps_role = HevcRpsRole::LtCurr;
-                if let Some(idx) = push_ref(pic) {
-                    lt_curr.push(idx);
-                }
-            }
-        }
-
-        for &(target, full) in &lt_foll_targets {
-            if let Some(pic) = self.pics.iter_mut().find(|p| matches_lt(p, target, full)) {
-                pic.is_reference = true;
-                pic.is_long_term = true;
                 let _ = push_ref(pic);
             }
         }
@@ -2630,6 +2969,14 @@ mod tests {
             for shift in (0..bits).rev() {
                 self.push_bit(((code_num >> shift) & 1) as u8);
             }
+        }
+        fn push_se(&mut self, val: i32) {
+            let code_num = if val <= 0 {
+                (-2_i64 * i64::from(val)) as u32
+            } else {
+                (2_i64 * i64::from(val) - 1) as u32
+            };
+            self.push_ue(code_num);
         }
         fn into_nal(mut self, nal_type: u8) -> Vec<u8> {
             self.push_bit(1);
@@ -3144,5 +3491,827 @@ mod tests {
         let (cols, rows) = pps.resolved_tile_dims(&sps).expect("uniform 2x2 tiles");
         assert_eq!(cols[0], 1); // 2 CTBs -> minus1 = 1
         assert_eq!(rows[0], 1); // 2 CTBs -> minus1 = 1
+    }
+
+    fn build_synthetic_sps_with_profile(
+        profile_idc: u32,
+        compat_flags: u32,
+        chroma_format_idc: u32,
+        bit_depth_minus8: u32,
+        lt_sps_pocs: Option<&[(u32, bool)]>,
+        sps_range_ext: bool,
+        sps_scc_ext: bool,
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.push_bits(0, 4); // vps_id
+        w.push_bits(0, 3); // max_sub_layers_minus1
+        w.push_bit(1); // temporal_id_nesting_flag
+        w.push_bits(0, 2); // general_profile_space
+        w.push_bit(0); // general_tier_flag
+        w.push_bits(profile_idc, 5);
+        w.push_bits(compat_flags, 32);
+        w.push_bits(0, 24); // constraint hi
+        w.push_bits(0, 24); // constraint lo
+        w.push_bits(93, 8); // level 3.1
+        w.push_ue(0); // sps_id
+        w.push_ue(chroma_format_idc);
+        if chroma_format_idc == 3 {
+            w.push_bit(0); // separate_colour_plane_flag
+        }
+        w.push_ue(256); // pic_width_in_luma_samples
+        w.push_ue(256); // pic_height_in_luma_samples
+        w.push_bit(0); // conformance_window_flag
+        w.push_ue(bit_depth_minus8);
+        w.push_ue(bit_depth_minus8);
+        w.push_ue(4); // log2_max_pic_order_cnt_lsb_minus4 = 4 (8-bit POC, MaxPicOrderCntLsb = 256)
+        w.push_bit(0); // sub_layer_ordering_info_present_flag
+        w.push_ue(5); // max_dec_pic_buffering_minus1 = 5 (6 DPB frames)
+        w.push_ue(3); // max_num_reorder_pics = 3
+        w.push_ue(0); // max_latency_increase_plus1
+        w.push_ue(0); // log2_min_luma_coding_block_size_minus3 (8)
+        w.push_ue(3); // log2_diff_max_min_luma_coding_block_size (64)
+        w.push_ue(0); // log2_min_luma_transform_block_size_minus2 (4)
+        w.push_ue(3); // log2_diff_max_min_luma_transform_block_size (32)
+        w.push_ue(0); // max_transform_hierarchy_depth_inter
+        w.push_ue(0); // max_transform_hierarchy_depth_intra
+        w.push_bit(0); // scaling_list_enabled_flag
+        w.push_bit(0); // amp_enabled_flag
+        w.push_bit(0); // sao_enabled_flag
+        w.push_bit(0); // pcm_enabled_flag
+        w.push_ue(0); // num_short_term_ref_pic_sets
+        if let Some(lt_entries) = lt_sps_pocs {
+            w.push_bit(1); // long_term_ref_pics_present_flag
+            w.push_ue(lt_entries.len() as u32);
+            for &(poc_lsb, used) in lt_entries {
+                w.push_bits(poc_lsb, 8);
+                w.push_bit(u8::from(used));
+            }
+        } else {
+            w.push_bit(0); // long_term_ref_pics_present_flag
+        }
+        w.push_bit(0); // sps_temporal_mvp_enabled_flag
+        w.push_bit(1); // strong_intra_smoothing_enabled_flag
+        w.push_bit(0); // vui_parameters_present_flag
+        if sps_range_ext || sps_scc_ext {
+            w.push_bit(1); // sps_extension_present_flag
+            w.push_bit(u8::from(sps_range_ext));
+            w.push_bit(0); // multilayer
+            w.push_bit(0); // 3d
+            w.push_bit(u8::from(sps_scc_ext));
+            w.push_bits(0, 4);
+        } else {
+            w.push_bit(0); // sps_extension_present_flag
+        }
+        w.into_nal(NAL_SPS)
+    }
+
+    fn build_synthetic_pps(pps_range_ext: bool, pps_scc_ext: bool) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.push_ue(0); // pps_id
+        w.push_ue(0); // sps_id
+        w.push_bit(0); // dependent_slice_segments_enabled_flag
+        w.push_bit(0); // output_flag_present_flag
+        w.push_bits(0, 3); // num_extra_slice_header_bits
+        w.push_bit(0); // sign_data_hiding_enabled_flag
+        w.push_bit(0); // cabac_init_present_flag
+        w.push_ue(0); // num_ref_idx_l0_default_active_minus1
+        w.push_ue(0); // num_ref_idx_l1_default_active_minus1
+        w.push_se(0); // init_qp_minus26
+        w.push_bit(0); // constrained_intra_pred_flag
+        w.push_bit(0); // transform_skip_enabled_flag
+        w.push_bit(0); // cu_qp_delta_enabled_flag
+        w.push_se(0); // pps_cb_qp_offset
+        w.push_se(0); // pps_cr_qp_offset
+        w.push_bit(0); // pps_slice_chroma_qp_offsets_present_flag
+        w.push_bit(0); // weighted_pred_flag
+        w.push_bit(0); // weighted_bipred_flag
+        w.push_bit(0); // transquant_bypass_enabled_flag
+        w.push_bit(0); // tiles_enabled_flag
+        w.push_bit(0); // entropy_coding_sync_enabled_flag
+        w.push_bit(1); // pps_loop_filter_across_slices_enabled_flag
+        w.push_bit(0); // deblocking_filter_control_present_flag
+        w.push_bit(0); // pps_scaling_list_data_present_flag
+        w.push_bit(0); // lists_modification_present_flag
+        w.push_ue(0); // log2_parallel_merge_level_minus2
+        w.push_bit(0); // slice_segment_header_extension_present_flag
+        if pps_range_ext || pps_scc_ext {
+            w.push_bit(1); // pps_extension_present_flag
+            w.push_bit(u8::from(pps_range_ext));
+            w.push_bit(0); // multilayer
+            w.push_bit(0); // 3d
+            w.push_bit(u8::from(pps_scc_ext));
+            w.push_bits(0, 4);
+        } else {
+            w.push_bit(0); // pps_extension_present_flag
+        }
+        w.into_nal(NAL_PPS)
+    }
+
+    /// Builds a real HEVC slice NAL (parsed via `HevcSliceHeader::parse`) with an inline ST-RPS
+    /// and optional long-term RPS entries (`sps` has 8-bit `slice_pic_order_cnt_lsb`).
+    #[allow(clippy::too_many_arguments)]
+    fn build_synthetic_slice_nal(
+        nal_type: u8,
+        slice_type: u8,
+        no_output_of_prior_pics: bool,
+        poc_lsb: u32,
+        neg_deltas: &[(u32, bool)],
+        pos_deltas: &[(u32, bool)],
+        lt_sps_entries: Option<&[(u32, Option<u32>)]>,
+        lt_pic_entries: Option<&[(u32, bool, Option<u32>)]>,
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.push_bit(1); // first_slice_segment_in_pic_flag
+        let is_irap = (NAL_BLA_W_LP..=NAL_CRA_NUT).contains(&nal_type);
+        let is_idr = matches!(nal_type, NAL_IDR_W_RADL | NAL_IDR_N_LP);
+        if is_irap {
+            w.push_bit(u8::from(no_output_of_prior_pics));
+        }
+        w.push_ue(0); // slice_pic_parameter_set_id
+        w.push_ue(u32::from(slice_type));
+        if !is_idr {
+            w.push_bits(poc_lsb, 8);
+            w.push_bit(0); // short_term_ref_pic_set_sps_flag = 0 (inline)
+            w.push_ue(neg_deltas.len() as u32);
+            w.push_ue(pos_deltas.len() as u32);
+            for &(d_minus1, used) in neg_deltas {
+                w.push_ue(d_minus1);
+                w.push_bit(u8::from(used));
+            }
+            for &(d_minus1, used) in pos_deltas {
+                w.push_ue(d_minus1);
+                w.push_bit(u8::from(used));
+            }
+            if lt_sps_entries.is_some() || lt_pic_entries.is_some() {
+                let sps_lt = lt_sps_entries.unwrap_or(&[]);
+                let pic_lt = lt_pic_entries.unwrap_or(&[]);
+                if lt_sps_entries.is_some() {
+                    w.push_ue(sps_lt.len() as u32);
+                }
+                w.push_ue(pic_lt.len() as u32);
+                for &(lt_idx, msb_cycle) in sps_lt {
+                    // Caller defines 2 SPS LT entries -> 1 bit for lt_idx_sps.
+                    w.push_bits(lt_idx, 1);
+                    if let Some(cycle) = msb_cycle {
+                        w.push_bit(1);
+                        w.push_ue(cycle);
+                    } else {
+                        w.push_bit(0);
+                    }
+                }
+                for &(lt_poc_lsb, used, msb_cycle) in pic_lt {
+                    w.push_bits(lt_poc_lsb, 8);
+                    w.push_bit(u8::from(used));
+                    if let Some(cycle) = msb_cycle {
+                        w.push_bit(1);
+                        w.push_ue(cycle);
+                    } else {
+                        w.push_bit(0);
+                    }
+                }
+            }
+        }
+        if slice_type == HEVC_SLICE_P || slice_type == HEVC_SLICE_B {
+            w.push_bit(0); // num_ref_idx_active_override_flag
+            if slice_type == HEVC_SLICE_B {
+                w.push_bit(0); // mvd_l1_zero_flag
+            }
+            w.push_ue(0); // five_minus_max_num_merge_cand
+        }
+        w.push_se(0); // slice_qp_delta
+        w.push_bit(1); // slice_loop_filter_across_slices_enabled_flag
+        // `byte_alignment()` + 1 dummy slice-data byte.
+        w.push_bit(1);
+        while w.used != 0 {
+            w.push_bit(0);
+        }
+        w.push_bits(0xAA, 8);
+        w.into_nal(nal_type)
+    }
+
+    #[test]
+    fn midstream_cra_poc_past_256_and_rasl_references() {
+        // Real bitstream-parsed SPS (8-bit POC, MaxPicOrderCntLsb = 256) + PPS.
+        let sps_nal = build_synthetic_sps_with_profile(1, 0, 1, 0, None, false, false);
+        let pps_nal = build_synthetic_pps(false, false);
+        let sps = HevcSps::parse(&sps_nal).expect("parse SPS");
+        let pps = HevcPps::parse(&pps_nal).expect("parse PPS");
+        sps.check_vaapi_main_8bit().expect("Main profile ok");
+        pps.check_vaapi_main_8bit().expect("Main PPS ok");
+
+        let mut sps_table: [Option<HevcSps>; 16] = std::array::from_fn(|_| None);
+        let mut pps_table: [Option<HevcPps>; 64] = std::array::from_fn(|_| None);
+        sps_table[0] = Some(sps.clone());
+        pps_table[0] = Some(pps);
+
+        let mut dpb = HevcDpb::default();
+        let mut emitted = Vec::new();
+        let mut slot_seq = 0_usize;
+
+        let mut decode_nal =
+            |nal: &[u8], pts: i64| -> (bool, Option<(i32, HevcRefState, HevcSliceHeader)>) {
+                let sh = HevcSliceHeader::parse(nal, &sps_table, &pps_table, None)
+                    .expect("parse slice header");
+                if dpb.should_skip_picture(&sh) {
+                    return (true, None);
+                }
+                let poc = dpb.compute_poc(&sps, &sh);
+                let (drained, ref_state) = dpb.prepare_picture(&sps, &sh, poc);
+                emitted.extend(drained);
+                let slot = slot_seq % MAX_HEVC_DPB_FRAMES;
+                slot_seq += 1;
+                emitted.extend(dpb.commit_picture(
+                    &sps,
+                    HevcDpbPic {
+                        surface_slot: slot,
+                        poc,
+                        pts,
+                        is_reference: true,
+                        is_long_term: false,
+                        needs_output: sh.pic_output_flag,
+                        rps_role: HevcRpsRole::Unused,
+                    },
+                ));
+                (false, Some((poc, ref_state, sh)))
+            };
+
+        // 1. Initial IDR at POC 0.
+        let idr =
+            build_synthetic_slice_nal(NAL_IDR_W_RADL, HEVC_SLICE_I, false, 0, &[], &[], None, None);
+        let (skipped, res) = decode_nal(&idr, 0);
+        assert!(!skipped);
+        assert_eq!(res.unwrap().0, 0);
+
+        // 2. Advance with TRAIL_R frames in steps of 64 past the 8-bit wrap (64..=448), then 496.
+        for step_poc in [64_i32, 128, 192, 256, 320, 384, 448, 496] {
+            let delta = if step_poc == 496 { 48_u32 } else { 64_u32 };
+            let nal = build_synthetic_slice_nal(
+                NAL_TRAIL_R,
+                HEVC_SLICE_P,
+                false,
+                (step_poc % 256) as u32,
+                &[(delta - 1, true)],
+                &[],
+                None,
+                None,
+            );
+            let (skipped, res) = decode_nal(&nal, i64::from(step_poc) * 1000);
+            assert!(!skipped);
+            let (poc, ref_state, sh) = res.unwrap();
+            assert_eq!(poc, step_poc);
+            let lists = ref_state.build_ref_lists(&sh);
+            assert_eq!(
+                ref_state.ref_frames[usize::from(lists[0][0])].poc,
+                step_poc - delta as i32
+            );
+        }
+
+        // 3. Mid-stream open-GOP CRA at POC 500 (8-bit lsb = 244), carrying POC 496 in StFoll
+        //    (delta = -4, used = false) for its following RASL pictures.
+        let cra_500 = build_synthetic_slice_nal(
+            NAL_CRA_NUT,
+            HEVC_SLICE_I,
+            false,
+            500 % 256,
+            &[(3, false)],
+            &[],
+            None,
+            None,
+        );
+        let (skipped, res) = decode_nal(&cra_500, 500_000);
+        assert!(!skipped);
+        let (cra_poc, cra_refs, cra_sh) = res.unwrap();
+        assert!(cra_sh.nal_header.is_cra());
+        assert_eq!(
+            cra_poc, 500,
+            "mid-stream CRA must preserve PicOrderCntMsb=256 (POC 500, not 244)"
+        );
+        assert!(
+            cra_refs.ref_frames.iter().any(|p| p.poc == 496),
+            "mid-stream CRA must keep pre-CRA reference POC 496 in DPB for RASL pictures"
+        );
+
+        // 4. RASL_R at POC 498 (lsb = 242) referencing POC 496 (-2) and CRA POC 500 (+2).
+        let rasl_498 = build_synthetic_slice_nal(
+            NAL_RASL_R,
+            HEVC_SLICE_B,
+            false,
+            498 % 256,
+            &[(1, true)],
+            &[(1, true)],
+            None,
+            None,
+        );
+        let (skipped, res) = decode_nal(&rasl_498, 498_000);
+        assert!(
+            !skipped,
+            "RASL associated with mid-stream CRA (NoRaslOutputFlag=0) must NOT be skipped"
+        );
+        let (rasl_poc, rasl_refs, rasl_sh) = res.unwrap();
+        assert_eq!(rasl_poc, 498);
+        let lists = rasl_refs.build_ref_lists(&rasl_sh);
+        assert_eq!(rasl_refs.ref_frames[usize::from(lists[0][0])].poc, 496);
+        assert_eq!(rasl_refs.ref_frames[usize::from(lists[1][0])].poc, 500);
+
+        // 5. RASL_N at POC 499 (lsb = 243) referencing POC 498 (-1) and CRA POC 500 (+1).
+        let rasl_499 = build_synthetic_slice_nal(
+            NAL_RASL_N,
+            HEVC_SLICE_B,
+            false,
+            499 % 256,
+            &[(0, true)],
+            &[(0, true)],
+            None,
+            None,
+        );
+        let (skipped, res) = decode_nal(&rasl_499, 499_000);
+        assert!(!skipped);
+        let (rasl_poc, rasl_refs, rasl_sh) = res.unwrap();
+        assert_eq!(rasl_poc, 499);
+        let lists = rasl_refs.build_ref_lists(&rasl_sh);
+        assert_eq!(rasl_refs.ref_frames[usize::from(lists[0][0])].poc, 498);
+        assert_eq!(rasl_refs.ref_frames[usize::from(lists[1][0])].poc, 500);
+
+        // 6. TRAIL_R at POC 501 (lsb = 245) referencing CRA POC 500 (-1).
+        let trail_501 = build_synthetic_slice_nal(
+            NAL_TRAIL_R,
+            HEVC_SLICE_P,
+            false,
+            501 % 256,
+            &[(0, true)],
+            &[],
+            None,
+            None,
+        );
+        let (skipped, res) = decode_nal(&trail_501, 501_000);
+        assert!(!skipped);
+        let (trail_poc, trail_refs, trail_sh) = res.unwrap();
+        assert_eq!(trail_poc, 501);
+        let lists = trail_refs.build_ref_lists(&trail_sh);
+        assert_eq!(trail_refs.ref_frames[usize::from(lists[0][0])].poc, 500);
+
+        emitted.extend(dpb.drain_all_output());
+        let tail_pocs: Vec<i32> = emitted.iter().rev().take(5).rev().map(|p| p.poc).collect();
+        assert_eq!(
+            tail_pocs,
+            [496, 498, 499, 500, 501],
+            "display order across mid-stream CRA must remain strictly monotonic"
+        );
+    }
+
+    #[test]
+    fn no_rasl_output_flag_at_first_pic_eos_flush_and_bla_with_leading_pics() {
+        let sps_nal = build_synthetic_sps_with_profile(1, 0, 1, 0, None, false, false);
+        let pps_nal = build_synthetic_pps(false, false);
+        let sps = HevcSps::parse(&sps_nal).unwrap();
+        let pps = HevcPps::parse(&pps_nal).unwrap();
+        let mut sps_table: [Option<HevcSps>; 16] = std::array::from_fn(|_| None);
+        let mut pps_table: [Option<HevcPps>; 64] = std::array::from_fn(|_| None);
+        sps_table[0] = Some(sps.clone());
+        pps_table[0] = Some(pps);
+
+        let parse_sh = |nal: &[u8]| {
+            HevcSliceHeader::parse(nal, &sps_table, &pps_table, None).expect("parse slice")
+        };
+
+        // --- Case 1: First picture in bitstream is a CRA (NoRaslOutputFlag = 1) ---
+        let mut dpb = HevcDpb::default();
+        let cra_first = parse_sh(&build_synthetic_slice_nal(
+            NAL_CRA_NUT,
+            HEVC_SLICE_I,
+            false,
+            40,
+            &[],
+            &[],
+            None,
+            None,
+        ));
+        assert!(!dpb.should_skip_picture(&cra_first));
+        let poc = dpb.compute_poc(&sps, &cra_first);
+        assert_eq!(poc, 40, "first-picture CRA gets MSB=0 + signalled lsb=40");
+        let (drained, refs) = dpb.prepare_picture(&sps, &cra_first, poc);
+        assert!(drained.is_empty());
+        assert!(refs.ref_frames.is_empty());
+        let _ = dpb.commit_picture(
+            &sps,
+            HevcDpbPic {
+                surface_slot: 0,
+                poc,
+                pts: 40_000,
+                is_reference: true,
+                is_long_term: false,
+                needs_output: true,
+                rps_role: HevcRpsRole::Unused,
+            },
+        );
+
+        // RASL following first-picture CRA MUST be skipped.
+        let rasl_after_first = parse_sh(&build_synthetic_slice_nal(
+            NAL_RASL_R,
+            HEVC_SLICE_B,
+            false,
+            38,
+            &[(1, true)],
+            &[(1, true)],
+            None,
+            None,
+        ));
+        assert!(
+            dpb.should_skip_picture(&rasl_after_first),
+            "RASL after first-picture CRA (NoRaslOutputFlag=1) must be skipped"
+        );
+
+        // RADL following first-picture CRA MUST be decoded and find the CRA at POC 40.
+        let radl_after_first = parse_sh(&build_synthetic_slice_nal(
+            NAL_RADL_R,
+            HEVC_SLICE_P,
+            false,
+            39,
+            &[],
+            &[(0, true)],
+            None,
+            None,
+        ));
+        assert!(!dpb.should_skip_picture(&radl_after_first));
+        let radl_poc = dpb.compute_poc(&sps, &radl_after_first);
+        assert_eq!(radl_poc, 39);
+        let (_, radl_refs) = dpb.prepare_picture(&sps, &radl_after_first, radl_poc);
+        let lists = radl_refs.build_ref_lists(&radl_after_first);
+        assert_eq!(radl_refs.ref_frames[usize::from(lists[0][0])].poc, 40);
+
+        // --- Case 2: Mid-stream EOS (NAL 36/37) followed by CRA (NoRaslOutputFlag = 1) ---
+        // Advance past 256 so MSB is non-zero before EOS.
+        for &(p_lsb, d_m1, slot) in &[
+            (104_u32, 63_u32, 1_usize),
+            (168, 63, 2),
+            (232, 63, 3),
+            (40, 63, 4), // POC 296 (msb=256, lsb=40)
+        ] {
+            let sh = parse_sh(&build_synthetic_slice_nal(
+                NAL_TRAIL_R,
+                HEVC_SLICE_P,
+                false,
+                p_lsb,
+                &[(d_m1, true)],
+                &[],
+                None,
+                None,
+            ));
+            let p = dpb.compute_poc(&sps, &sh);
+            let _ = dpb.prepare_picture(&sps, &sh, p);
+            let _ = dpb.commit_picture(
+                &sps,
+                HevcDpbPic {
+                    surface_slot: slot,
+                    poc: p,
+                    pts: i64::from(p) * 1000,
+                    is_reference: true,
+                    is_long_term: false,
+                    needs_output: true,
+                    rps_role: HevcRpsRole::Unused,
+                },
+            );
+        }
+
+        let eos_hdr = HevcNalHeader::parse(&[NAL_EOS_NUT << 1, 0x01]).expect("EOS header");
+        let eob_hdr = HevcNalHeader::parse(&[NAL_EOB_NUT << 1, 0x01]).expect("EOB header");
+        assert!(eos_hdr.is_eos_or_eob() && eob_hdr.is_eos_or_eob());
+        dpb.mark_eos();
+        let cra_after_eos = parse_sh(&build_synthetic_slice_nal(
+            NAL_CRA_NUT,
+            HEVC_SLICE_I,
+            false,
+            12,
+            &[(3, false)],
+            &[],
+            None,
+            None,
+        ));
+        let poc = dpb.compute_poc(&sps, &cra_after_eos);
+        assert_eq!(poc, 12, "CRA after EOS must reset PicOrderCntMsb to 0");
+        let (drained, refs) = dpb.prepare_picture(&sps, &cra_after_eos, poc);
+        assert!(
+            !drained.is_empty(),
+            "CRA after EOS with no_output_of_prior_pics_flag=0 must drain prior CVS output"
+        );
+        assert!(
+            refs.ref_frames.is_empty(),
+            "CRA after EOS (NoRaslOutputFlag=1) must empty reference set"
+        );
+        let _ = dpb.commit_picture(
+            &sps,
+            HevcDpbPic {
+                surface_slot: 5,
+                poc,
+                pts: 12_000,
+                is_reference: true,
+                is_long_term: false,
+                needs_output: true,
+                rps_role: HevcRpsRole::Unused,
+            },
+        );
+        let rasl_after_eos = parse_sh(&build_synthetic_slice_nal(
+            NAL_RASL_N,
+            HEVC_SLICE_B,
+            false,
+            10,
+            &[(1, true)],
+            &[(1, true)],
+            None,
+            None,
+        ));
+        assert!(
+            dpb.should_skip_picture(&rasl_after_eos),
+            "RASL after EOS+CRA must be skipped"
+        );
+
+        // --- Case 3: Mid-stream BLA with non-zero lsb, RASL (skipped), and RADL (decoded) ---
+        let bla = parse_sh(&build_synthetic_slice_nal(
+            NAL_BLA_W_LP,
+            HEVC_SLICE_I,
+            false,
+            20,
+            &[],
+            &[],
+            None,
+            None,
+        ));
+        let bla_poc = dpb.compute_poc(&sps, &bla);
+        assert_eq!(
+            bla_poc, 20,
+            "BLA must receive MSB=0 + signalled lsb (20), NOT 0"
+        );
+        let (drained, refs) = dpb.prepare_picture(&sps, &bla, bla_poc);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].poc, 12);
+        assert!(refs.ref_frames.is_empty());
+        let _ = dpb.commit_picture(
+            &sps,
+            HevcDpbPic {
+                surface_slot: 6,
+                poc: bla_poc,
+                pts: 20_000,
+                is_reference: true,
+                is_long_term: false,
+                needs_output: true,
+                rps_role: HevcRpsRole::Unused,
+            },
+        );
+
+        let rasl_after_bla = parse_sh(&build_synthetic_slice_nal(
+            NAL_RASL_R,
+            HEVC_SLICE_B,
+            false,
+            18,
+            &[(1, true)],
+            &[(1, true)],
+            None,
+            None,
+        ));
+        assert!(
+            dpb.should_skip_picture(&rasl_after_bla),
+            "RASL after BLA must be skipped"
+        );
+
+        let radl_after_bla = parse_sh(&build_synthetic_slice_nal(
+            NAL_RADL_R,
+            HEVC_SLICE_P,
+            false,
+            19,
+            &[],
+            &[(0, true)],
+            None,
+            None,
+        ));
+        assert!(!dpb.should_skip_picture(&radl_after_bla));
+        let radl_poc = dpb.compute_poc(&sps, &radl_after_bla);
+        assert_eq!(radl_poc, 19);
+        let (_, radl_refs) = dpb.prepare_picture(&sps, &radl_after_bla, radl_poc);
+        let lists = radl_refs.build_ref_lists(&radl_after_bla);
+        assert_eq!(
+            radl_refs.ref_frames[usize::from(lists[0][0])].poc,
+            20,
+            "RADL after BLA must find BLA at POC 20"
+        );
+
+        // BLA at lsb=1 followed by wrapped RADL at lsb=255 -> RADL POC = -1 referencing BLA POC 1.
+        let bla_wrap = parse_sh(&build_synthetic_slice_nal(
+            NAL_BLA_W_RADL,
+            HEVC_SLICE_I,
+            true,
+            1,
+            &[],
+            &[],
+            None,
+            None,
+        ));
+        let bla_wrap_poc = dpb.compute_poc(&sps, &bla_wrap);
+        assert_eq!(bla_wrap_poc, 1);
+        let (drained, _) = dpb.prepare_picture(&sps, &bla_wrap, bla_wrap_poc);
+        assert!(
+            drained.is_empty(),
+            "no_output_of_prior_pics_flag=1 must discard prior output"
+        );
+        let _ = dpb.commit_picture(
+            &sps,
+            HevcDpbPic {
+                surface_slot: 7,
+                poc: bla_wrap_poc,
+                pts: 1_000,
+                is_reference: true,
+                is_long_term: false,
+                needs_output: true,
+                rps_role: HevcRpsRole::Unused,
+            },
+        );
+        let radl_wrap = parse_sh(&build_synthetic_slice_nal(
+            NAL_RADL_N,
+            HEVC_SLICE_P,
+            false,
+            255,
+            &[],
+            &[(1, true)], // delta = +2 -> -1 + 2 = 1
+            None,
+            None,
+        ));
+        let radl_wrap_poc = dpb.compute_poc(&sps, &radl_wrap);
+        assert_eq!(radl_wrap_poc, -1);
+        let (_, radl_wrap_refs) = dpb.prepare_picture(&sps, &radl_wrap, radl_wrap_poc);
+        let lists = radl_wrap_refs.build_ref_lists(&radl_wrap);
+        assert_eq!(radl_wrap_refs.ref_frames[usize::from(lists[0][0])].poc, 1);
+
+        // --- Case 4: After flush (`dpb.reset()`) landing on open-GOP CRA ---
+        dpb.reset();
+        let cra_after_flush = parse_sh(&build_synthetic_slice_nal(
+            NAL_CRA_NUT,
+            HEVC_SLICE_I,
+            false,
+            244,
+            &[(3, false)],
+            &[],
+            None,
+            None,
+        ));
+        let flush_cra_poc = dpb.compute_poc(&sps, &cra_after_flush);
+        assert_eq!(flush_cra_poc, 244);
+        let (_, refs) = dpb.prepare_picture(&sps, &cra_after_flush, flush_cra_poc);
+        assert!(refs.ref_frames.is_empty());
+        let rasl_after_flush = parse_sh(&build_synthetic_slice_nal(
+            NAL_RASL_R,
+            HEVC_SLICE_B,
+            false,
+            242,
+            &[(1, true)],
+            &[(1, true)],
+            None,
+            None,
+        ));
+        assert!(
+            dpb.should_skip_picture(&rasl_after_flush),
+            "RASL after flush/seek CRA must be skipped"
+        );
+    }
+
+    #[test]
+    fn long_term_msb_accumulation_wrapping_and_lt_before_st_priority() {
+        // SPS with 2 long-term SPS entries (indices 0, 1) and 8-bit POC.
+        let sps_nal = build_synthetic_sps_with_profile(
+            1,
+            0,
+            1,
+            0,
+            Some(&[(10, true), (20, true)]),
+            false,
+            false,
+        );
+        let pps_nal = build_synthetic_pps(false, false);
+        let sps = HevcSps::parse(&sps_nal).unwrap();
+        let pps = HevcPps::parse(&pps_nal).unwrap();
+        let mut sps_table: [Option<HevcSps>; 16] = std::array::from_fn(|_| None);
+        let mut pps_table: [Option<HevcPps>; 64] = std::array::from_fn(|_| None);
+        sps_table[0] = Some(sps.clone());
+        pps_table[0] = Some(pps);
+
+        // NIT #2: ITU-T H.265 Eq. (7-52) accumulation across delta_poc_msb_present_flag == 0:
+        // SPS LT entries: [0: cycle=2, 1: present=false (keeps 2)];
+        // Slice LT entries (reset at i == num_lt_sps): [2: cycle=1, 3: present=false (keeps 1), 4: cycle=3 -> 1+3=4].
+        let slice_nal = build_synthetic_slice_nal(
+            NAL_TRAIL_R,
+            HEVC_SLICE_P,
+            false,
+            50,
+            &[],
+            &[],
+            Some(&[(0, Some(2)), (1, None)]),
+            Some(&[(30, true, Some(1)), (40, false, None), (45, true, Some(3))]),
+        );
+        let sh = HevcSliceHeader::parse(&slice_nal, &sps_table, &pps_table, None)
+            .expect("parse LT slice");
+        let cycles: Vec<u32> = sh
+            .long_term_entries
+            .iter()
+            .map(|e| e.delta_poc_msb_cycle_lt)
+            .collect();
+        assert_eq!(cycles, [2, 2, 1, 1, 4]);
+
+        // NIT #1: `curr_poc = i32::MIN` with `delta_poc_msb_present = true` must not panic in debug mode.
+        let mut dpb = HevcDpb::default();
+        let (_, _) = dpb.prepare_picture(&sps, &sh, i32::MIN);
+
+        // NIT #3: Long-term lookup runs before short-term and excludes already-claimed pictures.
+        let mut dpb = HevcDpb::default();
+        let _ = dpb.commit_picture(
+            &sps,
+            HevcDpbPic {
+                surface_slot: 0,
+                poc: 45,
+                pts: 45_000,
+                is_reference: true,
+                is_long_term: false,
+                needs_output: true,
+                rps_role: HevcRpsRole::Unused,
+            },
+        );
+        // Slice references POC 45 in BOTH LT (`poc_lsb=45, present=false`) and ST (`delta=-5`).
+        let both_nal = build_synthetic_slice_nal(
+            NAL_TRAIL_R,
+            HEVC_SLICE_P,
+            false,
+            50,
+            &[(4, true)], // 50 - 5 = 45
+            &[],
+            Some(&[]),
+            Some(&[(45, true, None)]),
+        );
+        let both_sh = HevcSliceHeader::parse(&both_nal, &sps_table, &pps_table, None).unwrap();
+        let (_, ref_state) = dpb.prepare_picture(&sps, &both_sh, 50);
+        assert_eq!(ref_state.ref_frames.len(), 1);
+        assert!(ref_state.ref_frames[0].is_long_term);
+        assert_eq!(ref_state.ref_frames[0].rps_role, HevcRpsRole::LtCurr);
+        assert_eq!(ref_state.lt_curr, [0]);
+        assert!(
+            ref_state.st_curr_before.is_empty(),
+            "ST lookup must not re-claim a DPB picture already claimed as long-term"
+        );
+    }
+
+    #[test]
+    fn rejects_rext_scc_profiles_and_sps_pps_extensions_cleanly() {
+        // 8-bit 4:2:0 RExt (profile_idc=4, compat=0) -> UnsupportedProfile.
+        let rext_sps = HevcSps::parse(&build_synthetic_sps_with_profile(
+            4, 0, 1, 0, None, false, false,
+        ))
+        .expect("parse RExt SPS");
+        assert!(matches!(
+            rext_sps.check_vaapi_main_8bit(),
+            Err(CodecError::UnsupportedProfile(_))
+        ));
+
+        // 8-bit 4:2:0 SCC (profile_idc=9, compat=0) -> UnsupportedProfile.
+        let scc_sps = HevcSps::parse(&build_synthetic_sps_with_profile(
+            9, 0, 1, 0, None, false, false,
+        ))
+        .expect("parse SCC SPS");
+        assert!(matches!(
+            scc_sps.check_vaapi_main_8bit(),
+            Err(CodecError::UnsupportedProfile(_))
+        ));
+
+        // Main profile_idc=1 with SPS range or SCC extension enabled -> UnsupportedProfile.
+        for (range_ext, scc_ext) in [(true, false), (false, true)] {
+            let ext_sps = HevcSps::parse(&build_synthetic_sps_with_profile(
+                1, 0, 1, 0, None, range_ext, scc_ext,
+            ))
+            .expect("parse ext SPS");
+            assert!(matches!(
+                ext_sps.check_vaapi_main_8bit(),
+                Err(CodecError::UnsupportedProfile(_))
+            ));
+        }
+
+        // 8-bit 4:2:0 Main10-labelled stream with general_profile_compatibility_flag[1] set -> OK.
+        let compat_sps = HevcSps::parse(&build_synthetic_sps_with_profile(
+            2,
+            1_u32 << 30,
+            1,
+            0,
+            None,
+            false,
+            false,
+        ))
+        .expect("parse Main-compatible SPS");
+        compat_sps
+            .check_vaapi_main_8bit()
+            .expect("Main-compatible 8-bit 4:2:0 stream must be accepted");
+
+        // PPS with range or SCC extension enabled -> UnsupportedProfile.
+        for (range_ext, scc_ext) in [(true, false), (false, true)] {
+            let ext_pps =
+                HevcPps::parse(&build_synthetic_pps(range_ext, scc_ext)).expect("parse ext PPS");
+            assert!(matches!(
+                ext_pps.check_vaapi_main_8bit(),
+                Err(CodecError::UnsupportedProfile(_))
+            ));
+        }
     }
 }
