@@ -564,6 +564,14 @@ impl BitstreamFilter {
         self.drain_packets(stream_index, max_bytes)
     }
 
+    /// Discards all buffered state inside the filter (`av_bsf_flush`) so it can accept packets
+    /// from a new position in the stream, e.g. after [`Demuxer::seek_to_pts`]. Pending output
+    /// packets are dropped; the filter's configuration and extradata are preserved.
+    pub fn reset(&mut self) {
+        // SAFETY: `self.ctx` is a valid initialized `AVBSFContext` owned by `self`.
+        unsafe { (self.ff.api().av_bsf_flush)(self.ctx) };
+    }
+
     unsafe fn push_raw_avpacket(
         &mut self,
         raw_pkt: *mut ffi::AVPacket,
@@ -957,6 +965,51 @@ impl Demuxer {
             extradata: track.extradata.clone(),
             limits,
         })
+    }
+
+    /// Seeks the container so that the next packets returned by [`Demuxer::next_packet`] start at
+    /// the nearest keyframe at or before `pts` on `stream_index` (`AVSEEK_FLAG_BACKWARD`).
+    ///
+    /// `pts` is expressed in that track's [`TrackInfo::time_base`]. Any buffered packets and
+    /// attached bitstream-filter state are discarded and the EOF flag is cleared, so sequential
+    /// reading resumes from the new position. Exact (non-keyframe) positioning is the caller's
+    /// job: decode forward from the keyframe and drop frames before the target, as
+    /// [`crate::pipeline::VideoStreamReader::seek_to_pts`] does.
+    pub fn seek_to_pts(&mut self, stream_index: usize, pts: i64) -> Result<(), ContainerError> {
+        if stream_index >= self.bsfs.len() {
+            return Err(ContainerError::InvalidInput(format!(
+                "seek stream_index={stream_index} out of range (container has {} streams)",
+                self.bsfs.len()
+            )));
+        }
+        let sidx = c_int::try_from(stream_index)
+            .map_err(|_| ContainerError::InvalidInput("stream_index exceeds i32::MAX".into()))?;
+        self.seek_raw(sidx, pts)
+    }
+
+    /// Seeks every stream to the nearest keyframe at or before `us` microseconds from the start
+    /// of the container (FFmpeg's default stream, `AV_TIME_BASE` units).
+    pub fn seek_to_timestamp_us(&mut self, us: i64) -> Result<(), ContainerError> {
+        if us < 0 {
+            return Err(ContainerError::InvalidInput(format!(
+                "seek timestamp {us} us must be >= 0"
+            )));
+        }
+        self.seek_raw(-1, us)
+    }
+
+    fn seek_raw(&mut self, stream_index: c_int, ts: i64) -> Result<(), ContainerError> {
+        // SAFETY: `self.fmt_ctx` is a valid opened input `AVFormatContext`.
+        let rc = unsafe {
+            (self.ff.api().av_seek_frame)(self.fmt_ctx, stream_index, ts, ffi::AVSEEK_FLAG_BACKWARD)
+        };
+        self.ff.check_rc("av_seek_frame", rc)?;
+        self.pending.clear();
+        self.eof = false;
+        for bsf in self.bsfs.iter_mut().flatten() {
+            bsf.reset();
+        }
+        Ok(())
     }
 
     /// Reads the next elementary packet from the container (applying any attached BSF).
