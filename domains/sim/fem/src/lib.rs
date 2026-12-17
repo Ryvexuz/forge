@@ -4,18 +4,22 @@ pub mod config;
 pub mod elasticity;
 pub mod mesh;
 pub mod modal;
+pub mod msh_import;
 pub mod nonlinear;
 pub mod quadratic;
+pub mod solid_modal;
 pub mod solver;
 pub mod thermal;
 
 pub use config::{ConfigError, FemConfig};
 pub use elasticity::{solve_cantilever_beam, solve_tet3d_elasticity};
-pub use mesh::{tet_det6, TetMesh, Vec3};
+pub use mesh::{tet_det6, MeshError, TetMesh, Vec3};
 pub use modal::cantilever_fundamental_omega1;
+pub use msh_import::{read_msh_file, read_msh_str, read_msh_str_with, MshError, MshImportOptions};
 pub use nonlinear::{
     solve_tet3d_nonlinear_nedo, HyperelasticModel, NonlinearFemConfig, NonlinearFemResult,
 };
 pub use quadratic::{Tet10Mesh, Tet10Solution};
+pub use solid_modal::{modal_3d_lowest_modes, SolidMaterial, SolidMode};
 pub use solver::{solve_dense, CsrBuilder, CsrMatrix, DirectFactor, SolverError};
 pub use thermal::solve_tet3d_thermal;
