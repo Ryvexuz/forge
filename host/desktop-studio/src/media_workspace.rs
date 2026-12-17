@@ -915,6 +915,15 @@ impl DesktopStudioApp {
         Ok(id)
     }
 
+    /// Background-pool id of the export still owned by the workspace, if any.
+    /// Becomes `None` once the outcome has been collected and the job reaped.
+    pub fn media_workspace_export_job(&self) -> Option<u64> {
+        self.media_workspace
+            .as_ref()
+            .and_then(|l| l.export.as_ref())
+            .map(|job| job.job_id)
+    }
+
     /// Collect a finished export, if any. Called every Studio tick.
     pub fn poll_media_workspace_export(&mut self) -> Option<Result<MediaExportReport, String>> {
         let live = self.media_workspace.as_mut()?;

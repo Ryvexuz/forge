@@ -288,24 +288,29 @@ fn background_export_does_not_block_studio_ticks() {
     let start_playhead = app.workspace.interactive.media.playhead_sec;
     let mut ticks = 0u32;
     let mut mid_progress = false;
-    let (info, report) = loop {
-        let before = app.bg_pool.job_info(job).expect("job registered");
+    // Completion is observed through the workspace's own state: the export stays
+    // owned (and its pool job registered) until a tick's poll collects the outcome
+    // and reaps the job, so the pool is only queried while the job is still live.
+    let mut last_seen = None;
+    loop {
+        assert_eq!(app.media_workspace_export_job(), Some(job));
+        let before = app
+            .bg_pool
+            .job_info(job)
+            .expect("job registered until reaped");
         app.step_and_render().unwrap();
         ticks += 1;
         if !before.completed && before.progress > 0.0 && before.progress < 0.95 {
             mid_progress = true;
         }
-        if let Some(info) = app.bg_pool.job_info(job)
-            && info.completed
-        {
-            // One more tick collects the outcome through the normal poll path.
-            app.step_and_render().unwrap();
-            break (info, app.poll_media_workspace_export());
+        last_seen = Some(before);
+        if app.media_workspace_export_job().is_none() {
+            break;
         }
         assert!(ticks < 1_000_000);
-    };
+    }
     assert!(
-        report.is_none(),
+        app.poll_media_workspace_export().is_none(),
         "step_and_render already collected the export"
     );
     assert!(
@@ -313,13 +318,16 @@ fn background_export_does_not_block_studio_ticks() {
         "{}",
         app.mode_status
     );
+    // If the pool flagged completion before the poll reaped the job, it was a success.
+    if let Some(info) = last_seen.filter(|i| i.completed) {
+        assert!(info.succeeded, "{}", info.summary);
+    }
     assert!(ticks >= 3, "only {ticks} Studio ticks ran during export");
     assert!(
         mid_progress,
         "never observed export progress from the UI thread"
     );
     assert!(app.workspace.interactive.media.playhead_sec != start_playhead);
-    assert!(info.succeeded, "{}", info.summary);
     // Collecting the outcome reaps and joins the finished worker.
     assert!(app.bg_pool.job_info(job).is_none(), "export job not reaped");
     assert_eq!(app.bg_pool.total_count(), 0);
