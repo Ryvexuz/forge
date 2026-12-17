@@ -1,11 +1,19 @@
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use window_input::events::{decode_log, encode_log, EventKind, EventLogError, InputEvent, MouseButton, WindowId};
+use window_input::events::{
+    EventKind, EventLogError, GamepadAxis, GamepadButton, InputEvent, MouseButton, WindowId,
+    decode_log, encode_log, normalize_gamepad_axis, normalize_gamepad_stick,
+    normalize_gamepad_trigger,
+};
 use window_input::latency::{Clock, FakeClock, LatencyRecorder, QpcClock};
-use window_input::pen::{decode_pen_pressure, decode_pen_rotation, decode_pen_tilt, PenError};
-#[cfg(not(windows))]
+use window_input::pen::{
+    PenError, PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_rotation,
+    decode_pen_tilt, normalize_pen_rotation_degrees,
+};
+#[cfg(not(any(windows, target_os = "linux")))]
 use window_input::win32::WindowError;
+#[cfg(not(target_os = "linux"))]
 use window_input::win32::WindowHost;
 
 #[test]
@@ -25,7 +33,10 @@ fn latency_log_round_trip() {
             window: WindowId(1),
             t0_us: 100,
             t1_us: 125,
-            kind: EventKind::Key { code: 65, down: true },
+            kind: EventKind::Key {
+                code: 65,
+                down: true,
+            },
         },
         InputEvent {
             window: WindowId(1),
@@ -61,7 +72,10 @@ fn latency_log_round_trip() {
             window: WindowId(1),
             t0_us: 500,
             t1_us: 510,
-            kind: EventKind::Resize { width: 1280, height: 720 },
+            kind: EventKind::Resize {
+                width: 1280,
+                height: 720,
+            },
         },
         InputEvent {
             window: WindowId(1),
@@ -145,12 +159,24 @@ fn decode_pen_tilt_and_rotation_full_range() {
 
 #[test]
 fn decode_pen_rejects_out_of_range() {
-    assert_eq!(decode_pen_pressure(-1), Err(PenError::PressureOutOfRange(-1)));
-    assert_eq!(decode_pen_pressure(1025), Err(PenError::PressureOutOfRange(1025)));
+    assert_eq!(
+        decode_pen_pressure(-1),
+        Err(PenError::PressureOutOfRange(-1))
+    );
+    assert_eq!(
+        decode_pen_pressure(1025),
+        Err(PenError::PressureOutOfRange(1025))
+    );
     assert_eq!(decode_pen_tilt(-91), Err(PenError::TiltOutOfRange(-91)));
     assert_eq!(decode_pen_tilt(91), Err(PenError::TiltOutOfRange(91)));
-    assert_eq!(decode_pen_rotation(-1), Err(PenError::RotationOutOfRange(-1)));
-    assert_eq!(decode_pen_rotation(360), Err(PenError::RotationOutOfRange(360)));
+    assert_eq!(
+        decode_pen_rotation(-1),
+        Err(PenError::RotationOutOfRange(-1))
+    );
+    assert_eq!(
+        decode_pen_rotation(360),
+        Err(PenError::RotationOutOfRange(360))
+    );
 }
 
 #[cfg(windows)]
@@ -161,7 +187,10 @@ fn two_windows_run_at_once() {
     let wb = host.create_window("Broadsword B", 320, 240).unwrap();
 
     assert_ne!(wa, wb);
-    assert_ne!(host.native_handle(wa).unwrap(), host.native_handle(wb).unwrap());
+    assert_ne!(
+        host.native_handle(wa).unwrap(),
+        host.native_handle(wb).unwrap()
+    );
     assert!(host.is_alive(wa).unwrap());
     assert!(host.is_alive(wb).unwrap());
 
@@ -184,7 +213,172 @@ fn two_windows_run_at_once() {
     assert!(host.is_alive(wb).unwrap());
 }
 
-#[cfg(not(windows))]
+#[test]
+fn normalize_pen_rotation_degrees_wraps_and_rejects_non_finite() {
+    assert_eq!(normalize_pen_rotation_degrees(0.0), Some(0));
+    assert_eq!(normalize_pen_rotation_degrees(-0.0), Some(0));
+    assert_eq!(normalize_pen_rotation_degrees(90.0), Some(90));
+    assert_eq!(normalize_pen_rotation_degrees(179.9), Some(180));
+    assert_eq!(normalize_pen_rotation_degrees(-180.0), Some(180));
+    assert_eq!(normalize_pen_rotation_degrees(-90.0), Some(270));
+    assert_eq!(normalize_pen_rotation_degrees(-1.0), Some(359));
+    assert_eq!(normalize_pen_rotation_degrees(-0.1), Some(0));
+    assert_eq!(normalize_pen_rotation_degrees(359.6), Some(0));
+    assert_eq!(normalize_pen_rotation_degrees(360.0), Some(0));
+    assert_eq!(normalize_pen_rotation_degrees(725.0), Some(5));
+    assert_eq!(normalize_pen_rotation_degrees(-365.0), Some(355));
+    assert_eq!(normalize_pen_rotation_degrees(f32::NAN), None);
+    assert_eq!(normalize_pen_rotation_degrees(f32::INFINITY), None);
+    assert_eq!(normalize_pen_rotation_degrees(f32::NEG_INFINITY), None);
+
+    let valid = PenSample {
+        id: 1,
+        phase: PenPhase::Down,
+        x: 10,
+        y: 20,
+        pressure: 0.5,
+        tilt_x: 0,
+        tilt_y: 0,
+        rotation: 359,
+        t0_us: 100,
+        source: PenTimeSource::LinuxMonotonic,
+    };
+    assert!(valid.valid());
+    assert!(
+        !PenSample {
+            rotation: 360,
+            ..valid
+        }
+        .valid()
+    );
+}
+
+#[test]
+fn gamepad_axis_normalization_handles_full_i16_range_and_triggers() {
+    assert_eq!(normalize_gamepad_stick(i16::MIN), -1.0);
+    assert_eq!(normalize_gamepad_stick(-16384), -0.5);
+    assert_eq!(normalize_gamepad_stick(0), 0.0);
+    assert_eq!(normalize_gamepad_stick(i16::MAX), 1.0);
+
+    let mut prev = f32::NEG_INFINITY;
+    for raw in i16::MIN..=i16::MAX {
+        let v = normalize_gamepad_stick(raw);
+        assert!(v.is_finite() && (-1.0..=1.0).contains(&v));
+        assert!(
+            v >= prev,
+            "stick normalization regressed at {raw}: {v} < {prev}"
+        );
+        prev = v;
+    }
+
+    assert_eq!(normalize_gamepad_trigger(i16::MIN), 0.0);
+    assert_eq!(normalize_gamepad_trigger(-1), 0.0);
+    assert_eq!(normalize_gamepad_trigger(0), 0.0);
+    assert_eq!(normalize_gamepad_trigger(i16::MAX), 1.0);
+
+    let mut prev_t = -1.0_f32;
+    for raw in 0..=i16::MAX {
+        let v = normalize_gamepad_trigger(raw);
+        assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+        assert!(
+            v >= prev_t,
+            "trigger normalization regressed at {raw}: {v} < {prev_t}"
+        );
+        prev_t = v;
+    }
+
+    assert!(!GamepadAxis::LeftX.is_trigger());
+    assert!(!GamepadAxis::RightY.is_trigger());
+    assert!(GamepadAxis::LeftTrigger.is_trigger());
+    assert!(GamepadAxis::RightTrigger.is_trigger());
+    assert_eq!(normalize_gamepad_axis(GamepadAxis::LeftX, i16::MIN), -1.0);
+    assert_eq!(GamepadAxis::LeftTrigger.normalize(-500), 0.0);
+    assert_eq!(GamepadAxis::RightTrigger.normalize(i16::MAX), 1.0);
+}
+
+#[test]
+fn gamepad_events_round_trip_and_reject_malformed_rows() {
+    let mut events = Vec::new();
+    for (idx, (axis, value)) in [
+        (GamepadAxis::LeftX, i16::MIN),
+        (GamepadAxis::LeftY, -12345),
+        (GamepadAxis::RightX, 0),
+        (GamepadAxis::RightY, i16::MAX),
+        (GamepadAxis::LeftTrigger, 0),
+        (GamepadAxis::RightTrigger, 20000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t0 = 1000 + idx as u64 * 10;
+        events.push(InputEvent {
+            window: WindowId(3),
+            t0_us: t0,
+            t1_us: t0 + 5,
+            kind: EventKind::GamepadAxis {
+                gamepad: 7,
+                axis,
+                value,
+            },
+        });
+    }
+    for (idx, button) in [
+        GamepadButton::South,
+        GamepadButton::East,
+        GamepadButton::West,
+        GamepadButton::North,
+        GamepadButton::Back,
+        GamepadButton::Guide,
+        GamepadButton::Start,
+        GamepadButton::LeftStick,
+        GamepadButton::RightStick,
+        GamepadButton::LeftShoulder,
+        GamepadButton::RightShoulder,
+        GamepadButton::DPadUp,
+        GamepadButton::DPadDown,
+        GamepadButton::DPadLeft,
+        GamepadButton::DPadRight,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t0 = 2000 + idx as u64 * 10;
+        events.push(InputEvent {
+            window: WindowId(3),
+            t0_us: t0,
+            t1_us: t0 + 4,
+            kind: EventKind::GamepadButton {
+                gamepad: 7,
+                button,
+                down: idx % 2 == 0,
+            },
+        });
+    }
+
+    let text = encode_log(&events);
+    let decoded = decode_log(&text).unwrap();
+    assert_eq!(decoded, events);
+    assert_eq!(encode_log(&decoded), text);
+
+    for bad_row in [
+        "wininput 1\nlog,1,10,20,gaxis,7,bogus,100\n",
+        "wininput 1\nlog,1,10,20,gaxis,7,lx,40000\n",
+        "wininput 1\nlog,1,10,20,gaxis,7,lx\n",
+        "wininput 1\nlog,1,10,20,gbtn,7,bogus,1\n",
+        "wininput 1\nlog,1,10,20,gbtn,7,south,2\n",
+        "wininput 1\nlog,1,10,20,gbtn,7,south\n",
+    ] {
+        assert!(
+            matches!(
+                decode_log(bad_row),
+                Err(EventLogError::MalformedLine { line: 2, .. })
+            ),
+            "expected malformed line error for: {bad_row:?}"
+        );
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 #[test]
 fn window_host_reports_unsupported_on_non_windows() {
     assert!(matches!(WindowHost::new(), Err(WindowError::Unsupported)));

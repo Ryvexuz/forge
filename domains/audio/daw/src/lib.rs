@@ -5,6 +5,7 @@ pub mod config;
 pub mod midi;
 pub mod project;
 pub mod session;
+pub mod transport;
 
 pub use automation::{AutoError, AutoPoint, AutomationLane};
 pub use config::{ConfigError, DawConfig};

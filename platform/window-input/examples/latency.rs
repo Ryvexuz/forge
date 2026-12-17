@@ -1,7 +1,7 @@
 use std::process::ExitCode;
-use window_input::events::encode_log;
+use window_input::events::{decode_log, encode_log};
+use window_input::host::WindowHost;
 use window_input::latency::LatencyRecorder;
-use window_input::win32::WindowHost;
 
 fn parse_arg(args: &[String], flag: &str) -> Option<u64> {
     args.windows(2)
@@ -21,7 +21,9 @@ fn main() -> ExitCode {
     };
 
     let mut host = WindowHost::new().expect("WindowHost::new failed");
-    let win = host.create_window("Latency Probe", 320, 240).expect("create_window failed");
+    let win = host
+        .create_window("Latency Probe", 320, 240)
+        .expect("create_window failed");
 
     let mut rec = LatencyRecorder::new();
     let mut all_events = Vec::with_capacity(events);
@@ -46,6 +48,27 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
     if log_rows != events {
+        println!(
+            "latency: FAIL rows events={events} received={received} p99_us=0 budget_us={p99_max_us}"
+        );
+        return ExitCode::from(1);
+    }
+    let decoded = match decode_log(&log_text) {
+        Ok(rows) if rows.len() == events => rows,
+        _ => {
+            println!(
+                "latency: FAIL rows events={events} received={received} p99_us=0 budget_us={p99_max_us}"
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let monotonic = decoded.windows(2).all(|w| {
+        w[0].t0_us <= w[0].t1_us
+            && w[1].t0_us <= w[1].t1_us
+            && w[0].t0_us <= w[1].t0_us
+            && w[0].t1_us <= w[1].t1_us
+    });
+    if !monotonic {
         println!(
             "latency: FAIL rows events={events} received={received} p99_us=0 budget_us={p99_max_us}"
         );

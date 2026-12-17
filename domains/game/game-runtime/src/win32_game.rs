@@ -1,7 +1,11 @@
 //! Desktop window for `broadsword-game`, backed by `window_input::desktop::DesktopWindow`.
 
 use window_input::desktop::{DesktopEvent, DesktopPlacement, DesktopWindow, DesktopWindowOptions};
-use window_input::events::MouseButton;
+use window_input::events::{
+    GamepadAxis, GamepadButton, MouseButton,
+    normalize_gamepad_stick as raw_normalize_gamepad_stick,
+    normalize_gamepad_trigger as raw_normalize_gamepad_trigger,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
@@ -49,6 +53,112 @@ pub struct InputState {
     pub mouse_dy: f32,
 }
 
+/// Default deadzone applied to normalized gamepad thumbstick axes (`[-1.0, 1.0]`).
+pub const GAMEPAD_STICK_DEADZONE: f32 = 0.20;
+/// Default deadzone applied to normalized gamepad trigger axes (`[0.0, 1.0]`).
+pub const GAMEPAD_TRIGGER_DEADZONE: f32 = 0.15;
+/// Camera look delta (radians per `pump()`) at full right-stick deflection.
+pub const GAMEPAD_LOOK_SENSITIVITY: f32 = 0.06;
+
+/// Applies a symmetric axial deadzone to a normalized stick axis in `[-1.0, 1.0]`,
+/// rescaling values above `deadzone` smoothly onto `[-1.0, 1.0]`.
+#[must_use]
+pub fn apply_stick_deadzone(value: f32, deadzone: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let clamped = value.clamp(-1.0, 1.0);
+    let dz = if deadzone.is_finite() {
+        deadzone.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if dz >= 1.0 {
+        return 0.0;
+    }
+    let mag = clamped.abs();
+    if mag <= dz {
+        return 0.0;
+    }
+    let rescaled = ((mag - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+    rescaled.copysign(clamped)
+}
+
+/// Applies a radial deadzone to a 2D normalized stick vector `(x, y)`,
+/// clamping the resulting vector magnitude to `1.0` and rescaling smoothly past `deadzone`.
+#[must_use]
+pub fn apply_radial_stick_deadzone(x: f32, y: f32, deadzone: f32) -> (f32, f32) {
+    let sx = if x.is_finite() {
+        x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let sy = if y.is_finite() {
+        y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let dz = if deadzone.is_finite() {
+        deadzone.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if dz >= 1.0 {
+        return (0.0, 0.0);
+    }
+    let mag = sx.hypot(sy);
+    if mag <= dz || mag == 0.0 {
+        return (0.0, 0.0);
+    }
+    let clamped_mag = mag.min(1.0);
+    let rescaled = ((clamped_mag - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+    let scale = rescaled / mag;
+    ((sx * scale).clamp(-1.0, 1.0), (sy * scale).clamp(-1.0, 1.0))
+}
+
+/// Applies a deadzone to a normalized trigger axis in `[0.0, 1.0]`,
+/// rescaling values above `deadzone` smoothly onto `[0.0, 1.0]`.
+#[must_use]
+pub fn apply_trigger_deadzone(value: f32, deadzone: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let clamped = value.clamp(0.0, 1.0);
+    let dz = if deadzone.is_finite() {
+        deadzone.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if dz >= 1.0 || clamped <= dz {
+        return 0.0;
+    }
+    ((clamped - dz) / (1.0 - dz)).clamp(0.0, 1.0)
+}
+
+/// Normalizes a raw `i16` thumbstick axis (`i16::MIN..=i16::MAX`) to `[-1.0, 1.0]`
+/// with rescaled deadzone suppression.
+#[must_use]
+pub fn normalize_gamepad_stick(raw: i16, deadzone: f32) -> f32 {
+    apply_stick_deadzone(raw_normalize_gamepad_stick(raw), deadzone)
+}
+
+/// Normalizes a raw `i16` trigger axis (`0..=i16::MAX`, clamping negative values to `0.0`)
+/// to `[0.0, 1.0]` with rescaled deadzone suppression.
+#[must_use]
+pub fn normalize_gamepad_trigger(raw: i16, deadzone: f32) -> f32 {
+    apply_trigger_deadzone(raw_normalize_gamepad_trigger(raw), deadzone)
+}
+
+/// Normalizes a raw `i16` gamepad axis using the default stick or trigger deadzone.
+#[must_use]
+pub fn normalize_gamepad_axis(axis: GamepadAxis, raw: i16) -> f32 {
+    if axis.is_trigger() {
+        normalize_gamepad_trigger(raw, GAMEPAD_TRIGGER_DEADZONE)
+    } else {
+        normalize_gamepad_stick(raw, GAMEPAD_STICK_DEADZONE)
+    }
+}
+
 const VK_SHIFT: usize = 0x10;
 const VK_ESCAPE: usize = 0x1B;
 const VK_SPACE: usize = 0x20;
@@ -80,6 +190,31 @@ struct HeldKeys {
     mouse_dy: f32,
 }
 
+#[derive(Default)]
+struct GamepadState {
+    left_x: f32,
+    left_y: f32,
+    right_x: f32,
+    right_y: f32,
+    left_trigger: f32,
+    right_trigger: f32,
+    dpad_up: bool,
+    dpad_down: bool,
+    dpad_left: bool,
+    dpad_right: bool,
+    south: bool,
+    east: bool,
+    west: bool,
+    north: bool,
+    back: bool,
+    guide: bool,
+    start: bool,
+    left_stick: bool,
+    right_stick: bool,
+    left_shoulder: bool,
+    right_shoulder: bool,
+}
+
 fn set_key(keys: &mut HeldKeys, vk: usize, down: bool, is_repeat: bool) {
     match vk {
         0x57 => keys.w = down,
@@ -101,11 +236,91 @@ fn set_key(keys: &mut HeldKeys, vk: usize, down: bool, is_repeat: bool) {
     }
 }
 
+fn set_gamepad_axis(gamepad: &mut GamepadState, axis: GamepadAxis, raw_value: i16) {
+    match axis {
+        GamepadAxis::LeftX => {
+            gamepad.left_x = normalize_gamepad_stick(raw_value, GAMEPAD_STICK_DEADZONE);
+        }
+        GamepadAxis::LeftY => {
+            gamepad.left_y = normalize_gamepad_stick(raw_value, GAMEPAD_STICK_DEADZONE);
+        }
+        GamepadAxis::RightX => {
+            gamepad.right_x = raw_normalize_gamepad_stick(raw_value);
+        }
+        GamepadAxis::RightY => {
+            gamepad.right_y = raw_normalize_gamepad_stick(raw_value);
+        }
+        GamepadAxis::LeftTrigger => {
+            gamepad.left_trigger = normalize_gamepad_trigger(raw_value, GAMEPAD_TRIGGER_DEADZONE);
+        }
+        GamepadAxis::RightTrigger => {
+            gamepad.right_trigger = normalize_gamepad_trigger(raw_value, GAMEPAD_TRIGGER_DEADZONE);
+        }
+    }
+}
+
+fn update_button_edge(slot: &mut bool, down: bool) -> bool {
+    let was_down = *slot;
+    *slot = down;
+    down && !was_down
+}
+
+fn set_gamepad_button(
+    gamepad: &mut GamepadState,
+    keys: &mut HeldKeys,
+    closed: &mut bool,
+    button: GamepadButton,
+    down: bool,
+) {
+    match button {
+        GamepadButton::DPadUp => gamepad.dpad_up = down,
+        GamepadButton::DPadDown => gamepad.dpad_down = down,
+        GamepadButton::DPadLeft => gamepad.dpad_left = down,
+        GamepadButton::DPadRight => gamepad.dpad_right = down,
+        GamepadButton::South => gamepad.south = down,
+        GamepadButton::West => gamepad.west = down,
+        GamepadButton::LeftStick => gamepad.left_stick = down,
+        GamepadButton::LeftShoulder => gamepad.left_shoulder = down,
+        GamepadButton::RightShoulder => gamepad.right_shoulder = down,
+        GamepadButton::North => {
+            if update_button_edge(&mut gamepad.north, down) {
+                keys.reset_edge = true;
+            }
+        }
+        GamepadButton::East => {
+            if update_button_edge(&mut gamepad.east, down) {
+                keys.next_edge = true;
+            }
+        }
+        GamepadButton::Back => {
+            if update_button_edge(&mut gamepad.back, down) {
+                keys.mute_edge = true;
+            }
+        }
+        GamepadButton::RightStick => {
+            if update_button_edge(&mut gamepad.right_stick, down) {
+                keys.mute_edge = true;
+            }
+        }
+        GamepadButton::Start => {
+            if update_button_edge(&mut gamepad.start, down) {
+                *closed = true;
+            }
+        }
+        GamepadButton::Guide => {
+            if update_button_edge(&mut gamepad.guide, down) {
+                *closed = true;
+            }
+        }
+    }
+}
+
 pub struct Win32GameWindow {
     inner: Option<DesktopWindow>,
     width: usize,
     height: usize,
     keys: HeldKeys,
+    gamepad: GamepadState,
     closed: bool,
 }
 
@@ -139,6 +354,7 @@ impl Win32GameWindow {
             width,
             height,
             keys: HeldKeys::default(),
+            gamepad: GamepadState::default(),
             closed: false,
         })
     }
@@ -161,67 +377,108 @@ impl Win32GameWindow {
                 .is_some_and(DesktopWindow::close_requested))
     }
 
-    pub fn pump(&mut self) -> InputState {
-        let events = match self.inner.as_mut() {
-            Some(inner) => inner.pump_events(),
-            None => Vec::new(),
-        };
-        for ev in events {
-            match ev {
-                DesktopEvent::Close => self.closed = true,
-                DesktopEvent::KillFocus => self.keys = HeldKeys::default(),
-                DesktopEvent::KeyDown { vk, is_repeat, .. } => {
-                    if vk == VK_ESCAPE {
-                        self.closed = true;
-                    } else {
-                        set_key(&mut self.keys, vk, true, is_repeat);
-                    }
-                }
-                DesktopEvent::KeyUp { vk } => {
-                    set_key(&mut self.keys, vk, false, false);
-                }
-                DesktopEvent::MouseButton {
-                    button: MouseButton::Left,
-                    down,
-                    x,
-                    y,
-                    ..
-                } => {
-                    self.keys.dragging = down;
-                    if down {
-                        self.keys.last_mouse = (x, y);
-                    }
-                }
-                DesktopEvent::MouseMove { x, y, lbutton, .. } => {
-                    if self.keys.dragging && lbutton {
-                        let dx = x - self.keys.last_mouse.0;
-                        let dy = y - self.keys.last_mouse.1;
-                        self.keys.last_mouse = (x, y);
-                        self.keys.mouse_dx += dx as f32 * 0.006;
-                        self.keys.mouse_dy += dy as f32 * 0.006;
-                    } else if !lbutton {
-                        self.keys.dragging = false;
-                    }
-                }
-                _ => {}
+    /// Applies a single [`DesktopEvent`] to the window's input state without draining the OS queue.
+    pub fn handle_event(&mut self, ev: DesktopEvent) {
+        match ev {
+            DesktopEvent::Close => self.closed = true,
+            DesktopEvent::KillFocus => {
+                self.keys = HeldKeys::default();
+                self.gamepad = GamepadState::default();
             }
+            DesktopEvent::KeyDown { vk, is_repeat, .. } => {
+                if vk == VK_ESCAPE {
+                    self.closed = true;
+                } else {
+                    set_key(&mut self.keys, vk, true, is_repeat);
+                }
+            }
+            DesktopEvent::KeyUp { vk } => {
+                set_key(&mut self.keys, vk, false, false);
+            }
+            DesktopEvent::MouseButton {
+                button: MouseButton::Left,
+                down,
+                x,
+                y,
+                ..
+            } => {
+                self.keys.dragging = down;
+                if down {
+                    self.keys.last_mouse = (x, y);
+                }
+            }
+            DesktopEvent::MouseMove { x, y, lbutton, .. } => {
+                if self.keys.dragging && lbutton {
+                    let dx = x - self.keys.last_mouse.0;
+                    let dy = y - self.keys.last_mouse.1;
+                    self.keys.last_mouse = (x, y);
+                    self.keys.mouse_dx += dx as f32 * 0.006;
+                    self.keys.mouse_dy += dy as f32 * 0.006;
+                } else if !lbutton {
+                    self.keys.dragging = false;
+                }
+            }
+            DesktopEvent::GamepadAxis { axis, value, .. } => {
+                set_gamepad_axis(&mut self.gamepad, axis, value);
+            }
+            DesktopEvent::GamepadButton { button, down, .. } => {
+                set_gamepad_button(
+                    &mut self.gamepad,
+                    &mut self.keys,
+                    &mut self.closed,
+                    button,
+                    down,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Processes a batch of [`DesktopEvent`]s and returns the resulting frame [`InputState`].
+    pub fn pump_with_events<I>(&mut self, events: I) -> InputState
+    where
+        I: IntoIterator<Item = DesktopEvent>,
+    {
+        for ev in events {
+            self.handle_event(ev);
         }
 
+        let (look_x, look_y) = apply_radial_stick_deadzone(
+            self.gamepad.right_x,
+            self.gamepad.right_y,
+            GAMEPAD_STICK_DEADZONE,
+        );
         let input = InputState {
-            forward: self.keys.w || self.keys.up,
-            backward: self.keys.s || self.keys.down,
-            left: self.keys.a || self.keys.left,
-            right: self.keys.d || self.keys.right,
-            sprint: self.keys.shift,
-            jump: self.keys.space,
-            cam_left: self.keys.q,
-            cam_right: self.keys.e,
+            forward: self.keys.w
+                || self.keys.up
+                || self.gamepad.dpad_up
+                || self.gamepad.left_y < 0.0,
+            backward: self.keys.s
+                || self.keys.down
+                || self.gamepad.dpad_down
+                || self.gamepad.left_y > 0.0,
+            left: self.keys.a
+                || self.keys.left
+                || self.gamepad.dpad_left
+                || self.gamepad.left_x < 0.0,
+            right: self.keys.d
+                || self.keys.right
+                || self.gamepad.dpad_right
+                || self.gamepad.left_x > 0.0,
+            sprint: self.keys.shift
+                || self.gamepad.west
+                || self.gamepad.left_stick
+                || self.gamepad.left_trigger > 0.0
+                || self.gamepad.right_trigger > 0.0,
+            jump: self.keys.space || self.gamepad.south,
+            cam_left: self.keys.q || self.gamepad.left_shoulder,
+            cam_right: self.keys.e || self.gamepad.right_shoulder,
             reset_pressed: self.keys.reset_edge,
             next_level_pressed: self.keys.next_edge,
             mute_toggled: self.keys.mute_edge,
             close_requested: !self.is_open(),
-            mouse_dx: self.keys.mouse_dx,
-            mouse_dy: self.keys.mouse_dy,
+            mouse_dx: self.keys.mouse_dx + look_x * GAMEPAD_LOOK_SENSITIVITY,
+            mouse_dy: self.keys.mouse_dy + look_y * GAMEPAD_LOOK_SENSITIVITY,
         };
         self.keys.reset_edge = false;
         self.keys.next_edge = false;
@@ -229,6 +486,14 @@ impl Win32GameWindow {
         self.keys.mouse_dx = 0.0;
         self.keys.mouse_dy = 0.0;
         input
+    }
+
+    pub fn pump(&mut self) -> InputState {
+        let events = match self.inner.as_mut() {
+            Some(inner) => inner.pump_events(),
+            None => Vec::new(),
+        };
+        self.pump_with_events(events)
     }
 
     pub fn present_bgra(&mut self, buf: &[u8], width: usize, height: usize) -> Result<(), String> {

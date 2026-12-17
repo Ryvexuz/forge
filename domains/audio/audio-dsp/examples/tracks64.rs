@@ -120,11 +120,26 @@ impl TrackChain {
     }
 }
 
-fn run(cfg: Config) -> Result<i32, DspError> {
-    if cfg.device.is_some() {
-        println!("tracks64: FAIL no device sink");
-        return Ok(1);
+#[cfg(target_os = "linux")]
+type Device = audio_dsp::sink::DeviceSink;
+#[cfg(not(target_os = "linux"))]
+type Device = NullSink;
+
+/// The live sink plays through the Linux default output only.
+#[cfg(target_os = "linux")]
+fn open_device(name: &str, rate: u32, channels: usize, block: usize) -> Result<Device, String> {
+    if name != "default" {
+        return Err(format!("unsupported device `{name}` (only `default`)"));
     }
+    Device::open_default(rate, channels, block).map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_device(_: &str, _: u32, _: usize, _: usize) -> Result<Device, String> {
+    Err("no device sink".into())
+}
+
+fn run(cfg: Config) -> Result<i32, DspError> {
     if cfg.tracks == 0
         || cfg.seconds == 0
         || !cfg.budget_ratio.is_finite()
@@ -186,6 +201,20 @@ fn run(cfg: Config) -> Result<i32, DspError> {
     let mut runner = GraphRunner::compile(&graph, BLOCK_FRAMES, CHANNELS, SAMPLE_RATE)?;
     let mut master_out = Block::new(BLOCK_FRAMES, CHANNELS, SAMPLE_RATE)?;
     let mut sink = NullSink::with_capacity(SAMPLE_RATE, BLOCK_FRAMES, total_blocks)?;
+    // The live sink paces rendering to the device. Render time is measured
+    // before the hand-off, so waiting for ring space is not render cost.
+    let mut device = match cfg
+        .device
+        .as_deref()
+        .map(|name| open_device(name, SAMPLE_RATE, CHANNELS, BLOCK_FRAMES))
+    {
+        None => None,
+        Some(Ok(device)) => Some(device),
+        Some(Err(e)) => {
+            println!("tracks64: FAIL {e}");
+            return Ok(1);
+        }
+    };
 
     // Pre-generate one deterministic stereo seed block per track outside the timed loop.
     let mut rng = XorShift64::new(0x5A17_2026_0207_0064);
@@ -236,6 +265,9 @@ fn run(cfg: Config) -> Result<i32, DspError> {
         sink.write_block(&master_out)?;
         let elapsed = start.elapsed();
         sink.record_render_time(elapsed);
+        if let Some(device) = &mut device {
+            device.write_block(&master_out)?;
+        }
         allocations += ALLOCATIONS.load(Ordering::Relaxed) - before;
         let ns = elapsed.as_nanos();
         worst_ns = worst_ns.max(ns);
@@ -259,14 +291,26 @@ fn run(cfg: Config) -> Result<i32, DspError> {
     }
 
     let p99 = sink.render_ratio_p99();
-    let xruns = sink.xruns();
+    let mode = if device.is_some() { "live" } else { "offline" };
+    let mut xruns = sink.xruns();
+    let mut device_ok = true;
+    if let Some(device) = device {
+        let live = live_report(device)?;
+        xruns += live.0;
+        device_ok = live.1;
+    }
     let effects = cfg.tracks * 3;
     println!(
-        "offline blocks={} rendered_frames={} requested_frames={total_samples} worst_ns={worst_ns} over_budget={over_budget} deadline_misses={deadline_misses} allocations={allocations}",
+        "{mode} blocks={} rendered_frames={} requested_frames={total_samples} worst_ns={worst_ns} over_budget={over_budget} deadline_misses={deadline_misses} allocations={allocations}",
         sink.blocks_written(),
         sink.frames_written()
     );
-    if p99 <= cfg.budget_ratio && xruns == 0 && deadline_misses == 0 && allocations == 0 {
+    if p99 <= cfg.budget_ratio
+        && xruns == 0
+        && deadline_misses == 0
+        && allocations == 0
+        && device_ok
+    {
         println!(
             "tracks64: ok tracks={} effects={} seconds={} render_ratio_p99={p99:.6} xruns={xruns}",
             cfg.tracks, effects, cfg.seconds
@@ -279,6 +323,38 @@ fn run(cfg: Config) -> Result<i32, DspError> {
         );
         Ok(1)
     }
+}
+
+/// Drains the device and prints its evidence. Returns the device xruns
+/// (callbacks that found the ring short) and whether every frame reached SDL.
+#[cfg(target_os = "linux")]
+fn live_report(device: Device) -> Result<(u64, bool), DspError> {
+    let blocks = device.blocks_written();
+    let prefill = device.prefill_frames();
+    let ev = device.finish()?;
+    let transport = ev.transport_continuity();
+    println!(
+        "device driver={} name={:?} device_rate={} device_buffer_frames={} prefill_frames={prefill} blocks={blocks} submitted={} written={} callbacks={} underflows={} overflows={} transport={:?}",
+        ev.driver,
+        ev.device,
+        ev.device_rate,
+        ev.device_buffer_frames,
+        ev.frames_submitted,
+        ev.frames_written,
+        ev.callbacks,
+        ev.ring_underflows,
+        ev.ring_overflows,
+        transport.faults
+    );
+    Ok((
+        ev.ring_underflows,
+        transport.is_clean() && ev.frames_written == ev.frames_submitted,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn live_report(_: Device) -> Result<(u64, bool), DspError> {
+    Ok((0, false))
 }
 
 fn main() {

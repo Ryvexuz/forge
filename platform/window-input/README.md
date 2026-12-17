@@ -21,8 +21,12 @@ There is no automatic fallback.
 Open, pump, and drop every window on the process main thread. SDL video belongs
 to the first initializing thread for the rest of the process. Pump each window
 to consume its own events. A process Quit is delivered to all open windows.
-Direct pen filtering is per window. SDL timestamps currently use the legacy
-`PointerQpc` label and cannot establish Linux pen latency.
+Direct pen filtering is per window. Pen pressure, tilt, and barrel rotation
+(`SDL_PEN_AXIS_ROTATION`, normalized to `0..=359` degrees) are decoded on the
+window's monotonic Linux clock (`LinuxMonotonic` for valid SDL event timestamps
+and `DispatchMonotonic` when a timestamp is absent or out of bounds). Gamepad
+hotplug, axis motion, and button events are decoded through SDL3's gamepad
+subsystem when available.
 
 Software presentation requires an exact pixel-size match. A compositor that
 overrides the requested size causes `present_bgra` to return an error with both

@@ -2,7 +2,7 @@
 //! shared by `render`, `game-runtime`, and `desktop-studio`.
 //! Uses Win32 on Windows and dynamically loaded SDL3 on Linux.
 
-use crate::events::MouseButton;
+use crate::events::{GamepadAxis, GamepadButton, MouseButton};
 use core::ffi::c_void;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +94,19 @@ pub enum DesktopEvent {
     MouseWheel {
         delta: i16,
     },
+    GamepadAxis {
+        gamepad: u32,
+        axis: GamepadAxis,
+        value: i16,
+        normalized: f32,
+        t0_us: u64,
+    },
+    GamepadButton {
+        gamepad: u32,
+        button: GamepadButton,
+        down: bool,
+        t0_us: u64,
+    },
 }
 
 #[cfg(windows)]
@@ -102,7 +115,8 @@ mod imp {
     use crate::events::MouseButton;
     use crate::latency::{Clock, QpcClock};
     use crate::pen::{
-        PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_tilt, is_promoted_pen,
+        PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_rotation,
+        decode_pen_tilt, is_promoted_pen,
     };
     use std::cell::RefCell;
     use std::ffi::c_void;
@@ -314,6 +328,7 @@ mod imp {
     const POINTER_FLAG_INCONTACT: u32 = 0x0004;
     const PT_PEN: u32 = 3;
     const PEN_MASK_PRESSURE: u32 = 0x0001;
+    const PEN_MASK_ROTATION: u32 = 0x0002;
     const PEN_MASK_TILT_X: u32 = 0x0004;
     const PEN_MASK_TILT_Y: u32 = 0x0008;
 
@@ -399,6 +414,9 @@ mod imp {
         } else {
             1.0
         };
+        if info.pen_mask & PEN_MASK_ROTATION != 0 {
+            sample.rotation = decode_pen_rotation(info.rotation as i32).ok()?;
+        }
         if info.pen_mask & PEN_MASK_TILT_X != 0 {
             sample.tilt_x = decode_pen_tilt(info.tilt_x).ok()?;
         }
@@ -485,6 +503,7 @@ mod imp {
                             pressure: 0.0,
                             tilt_x: 0,
                             tilt_y: 0,
+                            rotation: 0,
                             t0_us: dispatch,
                             source: PenTimeSource::DispatchQpc,
                         };
@@ -932,6 +951,7 @@ mod imp {
                 pressure: 0.0,
                 tilt_x: 0,
                 tilt_y: 0,
+                rotation: 0,
                 t0_us: 320,
                 source: PenTimeSource::DispatchQpc,
             };
@@ -946,8 +966,12 @@ mod imp {
                         pointer_flags: flags,
                         ..Default::default()
                     },
-                    pen_mask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
+                    pen_mask: PEN_MASK_PRESSURE
+                        | PEN_MASK_ROTATION
+                        | PEN_MASK_TILT_X
+                        | PEN_MASK_TILT_Y,
                     pressure: 16,
+                    rotation: 270,
                     tilt_x: -45,
                     tilt_y: 60,
                     ..Default::default()
@@ -960,8 +984,13 @@ mod imp {
                 (33, 145, PenPhase::Down)
             );
             assert_eq!(
-                (contact.pressure, contact.tilt_x, contact.tilt_y),
-                (0.015625, -45, 60)
+                (
+                    contact.pressure,
+                    contact.tilt_x,
+                    contact.tilt_y,
+                    contact.rotation,
+                ),
+                (0.015625, -45, 60, 270)
             );
             assert_eq!(
                 (contact.t0_us, contact.source),

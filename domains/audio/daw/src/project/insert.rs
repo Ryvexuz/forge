@@ -1,4 +1,4 @@
-use super::{Event, Insert, MAX_EVENTS, Project, RATE, Result, Take, sample};
+use super::{Event, Format, Insert, MAX_EVENTS, Project, RATE, Result, sample};
 use audio_dsp::{
     block::Block,
     plugin::{CLAP_PARAM_IS_AUTOMATABLE, ClapEvent, ClapPluginInstance},
@@ -6,7 +6,8 @@ use audio_dsp::{
 
 const BLOCK: usize = 256;
 impl Insert {
-    pub(super) fn validate(&self, t: &Take) -> Result<()> {
+    /// Events must lie inside the host track's visible `[start, start + length)`.
+    pub(super) fn validate(&self, start: i64, length: i64) -> Result<()> {
         if self.id.is_empty()
             || self.id.len() > 256
             || self.version.len() > 128
@@ -18,8 +19,8 @@ impl Insert {
         let mut prev = None;
         for e in &self.events {
             let loc = (sample(e.tick)?, e.param);
-            if e.tick < t.start
-                || e.tick >= t.start + t.length
+            if e.tick < start
+                || e.tick >= start + length
                 || e.param >= u64::from(u32::MAX)
                 || !e.value.is_finite()
                 || prev.is_some_and(|p| p >= loc)
@@ -113,30 +114,79 @@ impl Project {
     pub fn attach(
         &mut self,
         name: &str,
-        mut plugin: ClapPluginInstance,
+        plugin: ClapPluginInstance,
         events: Vec<Event>,
     ) -> Result<()> {
-        if self.data.insert.is_some() {
+        if self.has_insert() {
             return Err("insert occupied".into());
         }
         let (mut data, _) = self.edited(name)?;
-        plugin.flush_params().map_err(|e| e.to_string())?;
-        let state = plugin.save_state().map_err(|e| e.to_string())?;
-        let fx = Insert {
-            track: name.into(),
-            id: plugin.identity().id.clone(),
-            version: plugin.identity().version.clone(),
-            events,
-            state_bytes: state.len() as u64,
-        };
-        fx.check(&plugin)?;
-        data.insert = Some(fx);
+        let (fx, state) = snapshot(name, plugin, events)?;
+        data.inserts.push(fx);
         self.update(data)?;
         self.state = state;
         Ok(())
     }
+
+    /// Appends a trusted plugin to the end of a take's or MIDI track's insert
+    /// chain (v2 only). The chain processes in the order inserts were pushed.
+    /// Bounce needs one fresh matching instance per insert, in
+    /// [`Project::inserts`] order.
+    pub fn push_insert(
+        &mut self,
+        name: &str,
+        plugin: ClapPluginInstance,
+        events: Vec<Event>,
+    ) -> Result<()> {
+        if self.format != Format::V2 {
+            return Err("insert chains need a v2 project".into());
+        }
+        let mut data = self.data.clone();
+        data.range(name)?;
+        let (fx, state) = snapshot(name, plugin, events)?;
+        data.inserts.push(fx);
+        self.update(data)?;
+        self.state.extend(state);
+        Ok(())
+    }
+
+    /// Removes every insert and its state.
     pub fn detach(&mut self) {
-        self.data.insert = None;
+        self.data.inserts.clear();
         self.state.clear();
+    }
+}
+
+fn snapshot(
+    name: &str,
+    mut plugin: ClapPluginInstance,
+    events: Vec<Event>,
+) -> Result<(Insert, Vec<u8>)> {
+    plugin.flush_params().map_err(|e| e.to_string())?;
+    let state = plugin.save_state().map_err(|e| e.to_string())?;
+    let fx = Insert {
+        track: name.into(),
+        id: plugin.identity().id.clone(),
+        version: plugin.identity().version.clone(),
+        events,
+        state_bytes: state.len() as u64,
+    };
+    fx.check(&plugin)?;
+    Ok((fx, state))
+}
+
+impl Project {
+    /// Byte range of each insert's saved state inside `self.state`.
+    pub(super) fn state_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        let mut at = 0;
+        self.data
+            .inserts
+            .iter()
+            .map(|fx| {
+                let r = at..at + fx.state_bytes as usize;
+                at = r.end;
+                r
+            })
+            .collect()
     }
 }

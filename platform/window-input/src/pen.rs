@@ -48,6 +48,18 @@ pub fn decode_pen_rotation(raw: i32) -> Result<u16, PenError> {
     Ok(raw as u16)
 }
 
+/// Normalize a finite rotation angle in degrees (such as SDL3's `-180.0..180.0` barrel rotation)
+/// into `0..=359`. Returns `None` for NaN or infinite values.
+#[inline]
+pub fn normalize_pen_rotation_degrees(degrees: f32) -> Option<u16> {
+    if !degrees.is_finite() {
+        return None;
+    }
+    let wrapped = degrees.rem_euclid(360.0);
+    let rounded = wrapped.round() as u32;
+    Some((rounded % 360) as u16)
+}
+
 /// A single contact in client coordinates. Hover never starts a stroke.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PenPhase {
@@ -63,6 +75,8 @@ pub enum PenTimeSource {
     Synthetic,
     PointerQpc,
     DispatchQpc,
+    LinuxMonotonic,
+    DispatchMonotonic,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +88,7 @@ pub struct PenSample {
     pub pressure: f32,
     pub tilt_x: i16,
     pub tilt_y: i16,
+    pub rotation: u16,
     pub t0_us: u64,
     pub source: PenTimeSource,
 }
@@ -83,6 +98,7 @@ impl PenSample {
         (0.0..=1.0).contains(&self.pressure)
             && (-90..=90).contains(&self.tilt_x)
             && (-90..=90).contains(&self.tilt_y)
+            && self.rotation <= 359
     }
 }
 

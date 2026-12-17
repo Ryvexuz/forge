@@ -6,7 +6,7 @@
 #[cfg(target_os = "linux")]
 mod sdl;
 #[cfg(target_os = "linux")]
-pub use sdl::Playback;
+pub use sdl::{Capture, Playback, Sdl3Backend};
 
 use std::fmt;
 
@@ -26,6 +26,7 @@ pub enum BackendError {
     UnsupportedBackend(String),
     InvalidSyntheticProfile,
     InvalidPlaybackProfile,
+    InvalidCaptureProfile,
 }
 
 impl fmt::Display for BackendError {
@@ -39,6 +40,7 @@ impl fmt::Display for BackendError {
                 write!(f, "audio backend `{b}` requires hardware qualification")
             }
             Self::InvalidPlaybackProfile => write!(f, "invalid SDL3 f32 playback profile"),
+            Self::InvalidCaptureProfile => write!(f, "invalid SDL3 f32 capture profile"),
             Self::InvalidSyntheticProfile => {
                 write!(f, "unsupported synthetic f32 transport profile")
             }
@@ -55,6 +57,10 @@ pub enum Request {
     /// Ordinary output only. Never opens the configured measurement endpoints.
     #[cfg(target_os = "linux")]
     Playback,
+    /// Ordinary default input only. Never opens the configured measurement
+    /// endpoints and cannot qualify a loopback.
+    #[cfg(target_os = "linux")]
+    Capture,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +122,21 @@ pub fn select(cfg: &AudioDeviceConfig, request: Request) -> Result<Backend, Back
             }
             return Ok(route("sdl3-playback", "none", "default"));
         }
+        #[cfg(target_os = "linux")]
+        Request::Capture => {
+            // Same SDL3 channel, rate and byte-count limits as playback.
+            let bytes = cfg
+                .ring_capacity_frames
+                .checked_mul(usize::from(cfg.channels) * size_of::<f32>());
+            if !valid_f32
+                || cfg.channels > 8
+                || cfg.sample_rate > i32::MAX as u32
+                || bytes.is_none_or(|n| n > PLAYBACK_RING_MAX_BYTES)
+            {
+                return Err(BackendError::InvalidCaptureProfile);
+            }
+            return Ok(route("sdl3-capture", "default", "none"));
+        }
         Request::Configured => {}
     }
 
@@ -138,4 +159,85 @@ pub fn select(cfg: &AudioDeviceConfig, request: Request) -> Result<Backend, Back
 /// Checks the requested physical route without opening any devices.
 pub fn verify_loopback_endpoints(cfg: &AudioDeviceConfig) -> Result<(), BackendError> {
     select(cfg, Request::Configured).map(|_| ())
+}
+
+/// Stream direction of an enumerated endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceDirection {
+    Playback,
+    Recording,
+}
+
+/// One endpoint as reported by the host audio driver. Formats are the
+/// driver's preferred device format, not a negotiated stream format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Driver-assigned instance ID. Valid only while the driver stays loaded.
+    pub id: u32,
+    pub name: String,
+    pub direction: DeviceDirection,
+    /// SDL's physical-device flag: false for the logical default entries.
+    /// Headless drivers report their stand-in endpoints as physical too, so
+    /// check [`Inventory::is_headless_driver`] before treating one as hardware.
+    pub physical: bool,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub buffer_frames: u32,
+}
+
+/// Snapshot of the active driver and its endpoints. `defaults` holds the
+/// logical default playback and recording entries when the driver exposes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inventory {
+    pub backend: &'static str,
+    pub driver: String,
+    pub compiled_drivers: Vec<String>,
+    pub devices: Vec<DeviceInfo>,
+    pub defaults: Vec<DeviceInfo>,
+}
+
+impl Inventory {
+    /// Endpoints in one direction, in driver order.
+    pub fn devices(&self, direction: DeviceDirection) -> impl Iterator<Item = &DeviceInfo> {
+        self.devices
+            .iter()
+            .filter(move |d| d.direction == direction)
+    }
+
+    /// True only for the SDL headless drivers. Their endpoints are not hardware.
+    #[must_use]
+    pub fn is_headless_driver(&self) -> bool {
+        matches!(self.driver.as_str(), "dummy" | "disk")
+    }
+}
+
+/// A host audio API that can list endpoints and open ordinary default
+/// playback and capture streams. Implementations never open the calibrated
+/// loopback measurement endpoints. Those stay behind [`verify_loopback_endpoints`].
+pub trait AudioDeviceBackend {
+    type Playback;
+    type Capture;
+
+    /// Stable backend identifier, such as `sdl3`.
+    fn name(&self) -> &'static str;
+    /// Lists endpoints without opening any stream.
+    fn enumerate(&self) -> Result<Inventory, String>;
+    /// Opens the default output paused. See [`Request::Playback`].
+    fn open_playback(&self, cfg: &AudioDeviceConfig) -> Result<Self::Playback, String>;
+    /// Opens the default input paused. See [`Request::Capture`].
+    fn open_capture(&self, cfg: &AudioDeviceConfig) -> Result<Self::Capture, String>;
+}
+
+/// Lists endpoints through the platform backend. On Linux this is SDL3
+/// (PipeWire, PulseAudio, ALSA, or a headless `dummy`/`disk` driver selected via
+/// `SDL_AUDIO_DRIVER`). Other platforms report an unsupported backend.
+pub fn enumerate_devices() -> Result<Inventory, String> {
+    #[cfg(target_os = "linux")]
+    {
+        Sdl3Backend.enumerate()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(BackendError::UnsupportedBackend("sdl3".into()).to_string())
+    }
 }
