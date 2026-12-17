@@ -425,6 +425,9 @@ mod linux {
             hw.render_node,
             va_h264.detail
         );
+        // Note: on hosts without `nvidia-vaapi-driver`, NVIDIA render nodes fail `vaInitialize`
+        // and are skipped. If `nvidia-vaapi-driver` were installed and an NVIDIA node preceded
+        // AMD/Intel in `renderD128..=135`, VA-API probe could select that NVIDIA node instead.
         for nv_node in &hw.nvidia_render_nodes {
             assert!(
                 !va_h264.detail.contains(nv_node),

@@ -1331,10 +1331,10 @@ impl SliceHeader {
         let mut ref_pic_list_mod_l0 = Vec::new();
         let mut ref_pic_list_mod_l1 = Vec::new();
         if !matches!(slice_type, SLICE_TYPE_I | SLICE_TYPE_SI) && br.read_flag()? {
-            parse_rplm(&mut br, &mut ref_pic_list_mod_l0)?;
+            parse_rplm(&mut br, sps, &mut ref_pic_list_mod_l0)?;
         }
         if slice_type == SLICE_TYPE_B && br.read_flag()? {
-            parse_rplm(&mut br, &mut ref_pic_list_mod_l1)?;
+            parse_rplm(&mut br, sps, &mut ref_pic_list_mod_l1)?;
         }
 
         // pred_weight_table() (ITU-T H.264 7.3.3.2)
@@ -1365,6 +1365,9 @@ impl SliceHeader {
             } else {
                 adaptive_ref_pic_marking_mode_flag = br.read_flag()?;
                 if adaptive_ref_pic_marking_mode_flag {
+                    // WP-4 rejects field pictures (`field_pic_flag=1`), so MaxPicNum == MaxFrameNum.
+                    let max_pic_num = sps.max_frame_num();
+                    let max_ref_frames = u32::from(sps.max_num_ref_frames);
                     loop {
                         let op = br.read_ue()?;
                         if op == 0 {
@@ -1374,15 +1377,61 @@ impl SliceHeader {
                             return Err(invalid("MMCO list exceeds safety limit"));
                         }
                         let parsed = match op {
-                            1 => MmcoOp::UnmarkShortTerm(br.read_ue()?),
-                            2 => MmcoOp::UnmarkLongTerm(br.read_ue()?),
-                            3 => MmcoOp::ShortToLong {
-                                diff_pic_num_minus1: br.read_ue()?,
-                                long_term_frame_idx: br.read_ue()?,
-                            },
-                            4 => MmcoOp::SetMaxLongTermIdx(br.read_ue()?),
+                            1 => {
+                                let diff = br.read_ue()?;
+                                if diff >= max_pic_num {
+                                    return Err(invalid(format!(
+                                        "MMCO1 difference_of_pic_nums_minus1 {diff} out of range 0..{max_pic_num}"
+                                    )));
+                                }
+                                MmcoOp::UnmarkShortTerm(diff)
+                            }
+                            2 => {
+                                let lt_num = br.read_ue()?;
+                                if lt_num > max_ref_frames {
+                                    return Err(invalid(format!(
+                                        "MMCO2 long_term_pic_num {lt_num} exceeds max_num_ref_frames ({max_ref_frames})"
+                                    )));
+                                }
+                                MmcoOp::UnmarkLongTerm(lt_num)
+                            }
+                            3 => {
+                                let diff_pic_num_minus1 = br.read_ue()?;
+                                if diff_pic_num_minus1 >= max_pic_num {
+                                    return Err(invalid(format!(
+                                        "MMCO3 difference_of_pic_nums_minus1 {diff_pic_num_minus1} out of range 0..{max_pic_num}"
+                                    )));
+                                }
+                                let long_term_frame_idx = br.read_ue()?;
+                                if long_term_frame_idx > max_ref_frames {
+                                    return Err(invalid(format!(
+                                        "MMCO3 long_term_frame_idx {long_term_frame_idx} exceeds max_num_ref_frames ({max_ref_frames})"
+                                    )));
+                                }
+                                MmcoOp::ShortToLong {
+                                    diff_pic_num_minus1,
+                                    long_term_frame_idx,
+                                }
+                            }
+                            4 => {
+                                let max_lt_plus1 = br.read_ue()?;
+                                if max_lt_plus1 > max_ref_frames {
+                                    return Err(invalid(format!(
+                                        "MMCO4 max_long_term_frame_idx_plus1 {max_lt_plus1} exceeds max_num_ref_frames ({max_ref_frames})"
+                                    )));
+                                }
+                                MmcoOp::SetMaxLongTermIdx(max_lt_plus1)
+                            }
                             5 => MmcoOp::ResetAll,
-                            6 => MmcoOp::CurrentAsLongTerm(br.read_ue()?),
+                            6 => {
+                                let long_term_frame_idx = br.read_ue()?;
+                                if long_term_frame_idx > max_ref_frames {
+                                    return Err(invalid(format!(
+                                        "MMCO6 long_term_frame_idx {long_term_frame_idx} exceeds max_num_ref_frames ({max_ref_frames})"
+                                    )));
+                                }
+                                MmcoOp::CurrentAsLongTerm(long_term_frame_idx)
+                            }
                             _ => {
                                 return Err(invalid(format!(
                                     "invalid memory_management_control_operation {op}"
@@ -1507,7 +1556,14 @@ impl SliceHeader {
     }
 }
 
-fn parse_rplm(br: &mut RbspReader<'_>, out: &mut Vec<RefPicListMod>) -> Result<(), CodecError> {
+fn parse_rplm(
+    br: &mut RbspReader<'_>,
+    sps: &Sps,
+    out: &mut Vec<RefPicListMod>,
+) -> Result<(), CodecError> {
+    // WP-4 rejects field pictures (`field_pic_flag=1`), so MaxPicNum == MaxFrameNum.
+    let max_pic_num = sps.max_frame_num();
+    let max_ref_frames = u32::from(sps.max_num_ref_frames);
     loop {
         let idc = br.read_ue()?;
         if idc == 3 {
@@ -1517,9 +1573,33 @@ fn parse_rplm(br: &mut RbspReader<'_>, out: &mut Vec<RefPicListMod>) -> Result<(
             return Err(invalid("ref_pic_list_modification exceeds 32 entries"));
         }
         match idc {
-            0 => out.push(RefPicListMod::ShortTermSub(br.read_ue()?)),
-            1 => out.push(RefPicListMod::ShortTermAdd(br.read_ue()?)),
-            2 => out.push(RefPicListMod::LongTerm(br.read_ue()?)),
+            0 => {
+                let diff = br.read_ue()?;
+                if diff >= max_pic_num {
+                    return Err(invalid(format!(
+                        "abs_diff_pic_num_minus1 {diff} out of range 0..{max_pic_num}"
+                    )));
+                }
+                out.push(RefPicListMod::ShortTermSub(diff));
+            }
+            1 => {
+                let diff = br.read_ue()?;
+                if diff >= max_pic_num {
+                    return Err(invalid(format!(
+                        "abs_diff_pic_num_minus1 {diff} out of range 0..{max_pic_num}"
+                    )));
+                }
+                out.push(RefPicListMod::ShortTermAdd(diff));
+            }
+            2 => {
+                let lt_num = br.read_ue()?;
+                if lt_num > max_ref_frames {
+                    return Err(invalid(format!(
+                        "long_term_pic_num {lt_num} exceeds max_num_ref_frames ({max_ref_frames})"
+                    )));
+                }
+                out.push(RefPicListMod::LongTerm(lt_num));
+            }
             _ => {
                 return Err(invalid(format!(
                     "invalid modification_of_pic_nums_idc {idc}"
@@ -2018,7 +2098,13 @@ impl H264Dpb {
         for &op in &sh.mmco_ops {
             match op {
                 MmcoOp::UnmarkShortTerm(diff) => {
-                    let target = curr_pic_num.wrapping_sub(diff as i32 + 1);
+                    let Some(delta) = i32::try_from(diff).ok().and_then(|d| d.checked_add(1))
+                    else {
+                        continue;
+                    };
+                    let Some(target) = curr_pic_num.checked_sub(delta) else {
+                        continue;
+                    };
                     for e in &mut self.entries {
                         if e.is_reference && !e.is_long_term && e.pic_num == target {
                             e.is_reference = false;
@@ -2038,7 +2124,15 @@ impl H264Dpb {
                     diff_pic_num_minus1,
                     long_term_frame_idx,
                 } => {
-                    let target = curr_pic_num.wrapping_sub(diff_pic_num_minus1 as i32 + 1);
+                    let Some(delta) = i32::try_from(diff_pic_num_minus1)
+                        .ok()
+                        .and_then(|d| d.checked_add(1))
+                    else {
+                        continue;
+                    };
+                    let Some(target) = curr_pic_num.checked_sub(delta) else {
+                        continue;
+                    };
                     for e in &mut self.entries {
                         if e.is_reference
                             && e.is_long_term
@@ -2088,8 +2182,9 @@ impl H264Dpb {
                     self.prev_poc_lsb = 0;
                     self.prev_frame_num = 0;
                     self.prev_frame_num_offset = 0;
-                    current.top_poc = 0;
-                    current.bottom_poc = 0;
+                    let min_poc = current.top_poc.min(current.bottom_poc);
+                    current.top_poc = current.top_poc.wrapping_sub(min_poc);
+                    current.bottom_poc = current.bottom_poc.wrapping_sub(min_poc);
                 }
                 MmcoOp::CurrentAsLongTerm(lt_idx) => {
                     for e in &mut self.entries {
@@ -2129,13 +2224,24 @@ fn apply_rplm(
         }
         let target = match m {
             RefPicListMod::ShortTermSub(diff) => {
-                let mut no_wrap = pic_num_pred.wrapping_sub(diff as i32 + 1);
+                let Some(delta) = i32::try_from(diff).ok().and_then(|d| d.checked_add(1)) else {
+                    continue;
+                };
+                let Some(mut no_wrap) = pic_num_pred.checked_sub(delta) else {
+                    continue;
+                };
                 if no_wrap < 0 {
-                    no_wrap = no_wrap.wrapping_add(max_pic_num);
+                    let Some(wrapped) = no_wrap.checked_add(max_pic_num) else {
+                        continue;
+                    };
+                    no_wrap = wrapped;
                 }
                 pic_num_pred = no_wrap;
                 let pic_num = if no_wrap > curr_pic_num {
-                    no_wrap - max_pic_num
+                    let Some(sub) = no_wrap.checked_sub(max_pic_num) else {
+                        continue;
+                    };
+                    sub
                 } else {
                     no_wrap
                 };
@@ -2144,13 +2250,24 @@ fn apply_rplm(
                     .find(|e| e.is_reference && !e.is_long_term && e.pic_num == pic_num)
             }
             RefPicListMod::ShortTermAdd(diff) => {
-                let mut no_wrap = pic_num_pred.wrapping_add(diff as i32 + 1);
+                let Some(delta) = i32::try_from(diff).ok().and_then(|d| d.checked_add(1)) else {
+                    continue;
+                };
+                let Some(mut no_wrap) = pic_num_pred.checked_add(delta) else {
+                    continue;
+                };
                 if no_wrap >= max_pic_num {
-                    no_wrap = no_wrap.wrapping_sub(max_pic_num);
+                    let Some(wrapped) = no_wrap.checked_sub(max_pic_num) else {
+                        continue;
+                    };
+                    no_wrap = wrapped;
                 }
                 pic_num_pred = no_wrap;
                 let pic_num = if no_wrap > curr_pic_num {
-                    no_wrap - max_pic_num
+                    let Some(sub) = no_wrap.checked_sub(max_pic_num) else {
+                        continue;
+                    };
+                    sub
                 } else {
                     no_wrap
                 };
@@ -2486,5 +2603,257 @@ mod tests {
             let _ = split_annexb_nals(&buf);
             let _ = H264Extradata::parse(&buf);
         }
+    }
+
+    struct RbspWriter {
+        bytes: Vec<u8>,
+        cur: u8,
+        bits_in_cur: u8,
+    }
+
+    impl RbspWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                bits_in_cur: 0,
+            }
+        }
+
+        fn push_bit(&mut self, bit: u8) {
+            self.cur = (self.cur << 1) | (bit & 1);
+            self.bits_in_cur += 1;
+            if self.bits_in_cur == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits_in_cur = 0;
+            }
+        }
+
+        fn push_bits(&mut self, val: u32, count: u32) {
+            for shift in (0..count).rev() {
+                self.push_bit(((val >> shift) & 1) as u8);
+            }
+        }
+
+        fn push_ue(&mut self, val: u32) {
+            let code_num = u64::from(val) + 1;
+            let bit_len = 64 - code_num.leading_zeros();
+            let leading_zeros = bit_len - 1;
+            for _ in 0..leading_zeros {
+                self.push_bit(0);
+            }
+            for shift in (0..bit_len).rev() {
+                self.push_bit(((code_num >> shift) & 1) as u8);
+            }
+        }
+
+        fn push_se(&mut self, val: i32) {
+            let ue = if val <= 0 {
+                ((-i64::from(val)) * 2) as u32
+            } else {
+                (i64::from(val) * 2 - 1) as u32
+            };
+            self.push_ue(ue);
+        }
+
+        /// Appends RBSP trailing bits and wraps with NAL header + emulation prevention bytes.
+        fn into_nal(mut self, nal_header: u8) -> Vec<u8> {
+            self.push_bit(1);
+            while self.bits_in_cur != 0 {
+                self.push_bit(0);
+            }
+            let mut nal = Vec::with_capacity(1 + self.bytes.len() + 8);
+            nal.push(nal_header);
+            let mut zeros = 0_usize;
+            for b in self.bytes {
+                if zeros >= 2 && b <= 3 {
+                    nal.push(0x03);
+                    zeros = 0;
+                }
+                nal.push(b);
+                if b == 0 {
+                    zeros += 1;
+                } else {
+                    zeros = 0;
+                }
+            }
+            nal
+        }
+    }
+
+    fn build_valid_sps_pps() -> ([Option<Sps>; 32], [Option<Pps>; 256]) {
+        // Minimal valid Baseline SPS: log2_max_frame_num_minus4=0 (MaxPicNum=16), max_num_ref_frames=2.
+        let mut sps_w = RbspWriter::new();
+        sps_w.push_bits(66, 8); // profile_idc = Baseline
+        sps_w.push_bits(0xC0, 8); // constraint_set0_flag | constraint_set1_flag
+        sps_w.push_bits(30, 8); // level_idc = 3.0
+        sps_w.push_ue(0); // seq_parameter_set_id
+        sps_w.push_ue(0); // log2_max_frame_num_minus4 => MaxFrameNum = 16
+        sps_w.push_ue(0); // pic_order_cnt_type = 0
+        sps_w.push_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        sps_w.push_ue(2); // max_num_ref_frames = 2
+        sps_w.push_bit(0); // gaps_in_frame_num_value_allowed_flag
+        sps_w.push_ue(0); // pic_width_in_mbs_minus1 (16px)
+        sps_w.push_ue(0); // pic_height_in_map_units_minus1 (16px)
+        sps_w.push_bit(1); // frame_mbs_only_flag
+        sps_w.push_bit(1); // direct_8x8_inference_flag
+        sps_w.push_bit(0); // frame_cropping_flag
+        sps_w.push_bit(0); // vui_parameters_present_flag
+        let sps_nal = sps_w.into_nal(0x67);
+        let sps = Sps::parse(&sps_nal).expect("synthetic SPS must parse");
+        assert_eq!(sps.max_frame_num(), 16);
+        assert_eq!(sps.max_num_ref_frames, 2);
+
+        let mut sps_table: [Option<Sps>; 32] = std::array::from_fn(|_| None);
+        sps_table[0] = Some(sps);
+
+        // Minimal valid PPS referencing sps_id=0.
+        let mut pps_w = RbspWriter::new();
+        pps_w.push_ue(0); // pic_parameter_set_id
+        pps_w.push_ue(0); // seq_parameter_set_id
+        pps_w.push_bit(0); // entropy_coding_mode_flag (CAVLC)
+        pps_w.push_bit(0); // bottom_field_pic_order_in_frame_present_flag
+        pps_w.push_ue(0); // num_slice_groups_minus1
+        pps_w.push_ue(0); // num_ref_idx_l0_default_active_minus1
+        pps_w.push_ue(0); // num_ref_idx_l1_default_active_minus1
+        pps_w.push_bit(0); // weighted_pred_flag
+        pps_w.push_bits(0, 2); // weighted_bipred_idc
+        pps_w.push_se(0); // pic_init_qp_minus26
+        pps_w.push_se(0); // pic_init_qs_minus26
+        pps_w.push_se(0); // chroma_qp_index_offset
+        pps_w.push_bit(0); // deblocking_filter_control_present_flag
+        pps_w.push_bit(0); // constrained_intra_pred_flag
+        pps_w.push_bit(0); // redundant_pic_cnt_present_flag
+        let pps_nal = pps_w.into_nal(0x68);
+        let pps = Pps::parse(&pps_nal, &sps_table).expect("synthetic PPS must parse");
+
+        let mut pps_table: [Option<Pps>; 256] = std::array::from_fn(|_| None);
+        pps_table[0] = Some(pps);
+        (sps_table, pps_table)
+    }
+
+    fn build_p_slice_nal(rplm: &[(u32, u32)], mmco: &[(u32, &[u32])]) -> Vec<u8> {
+        let mut w = RbspWriter::new();
+        w.push_ue(0); // first_mb_in_slice
+        w.push_ue(0); // slice_type = P (0)
+        w.push_ue(0); // pic_parameter_set_id
+        w.push_bits(1, 4); // frame_num = 1 (4 bits for log2_max_frame_num_minus4=0)
+        w.push_bits(2, 4); // pic_order_cnt_lsb = 2
+        w.push_bit(0); // num_ref_idx_active_override_flag
+        if rplm.is_empty() {
+            w.push_bit(0); // ref_pic_list_modification_flag_l0 = 0
+        } else {
+            w.push_bit(1); // ref_pic_list_modification_flag_l0 = 1
+            for &(idc, arg) in rplm {
+                w.push_ue(idc);
+                w.push_ue(arg);
+            }
+            w.push_ue(3); // end RPLM
+        }
+        if mmco.is_empty() {
+            w.push_bit(0); // adaptive_ref_pic_marking_mode_flag = 0
+        } else {
+            w.push_bit(1); // adaptive_ref_pic_marking_mode_flag = 1
+            for &(op, args) in mmco {
+                w.push_ue(op);
+                for &a in args {
+                    w.push_ue(a);
+                }
+            }
+            w.push_ue(0); // end MMCO
+        }
+        w.push_se(0); // slice_qp_delta
+        w.into_nal(0x41) // nal_ref_idc=2, nal_unit_type=1 (non-IDR coded slice)
+    }
+
+    #[test]
+    fn rejects_oversized_rplm_and_mmco_values_without_panic() {
+        let (sps_table, pps_table) = build_valid_sps_pps();
+        let sps = sps_table[0].as_ref().unwrap();
+
+        // Control: identical P-slice with in-range RPLM & MMCO parses cleanly.
+        let valid_nal = build_p_slice_nal(
+            &[(0, 0), (1, 15), (2, 2)],
+            &[(1, &[0]), (3, &[15, 2]), (4, &[2]), (6, &[2])],
+        );
+        let parsed = SliceHeader::parse(&valid_nal, &sps_table, &pps_table)
+            .expect("valid boundary RPLM/MMCO slice must parse");
+        assert_eq!(parsed.ref_pic_list_mod_l0.len(), 3);
+        assert_eq!(parsed.mmco_ops.len(), 4);
+
+        // Out-of-spec RPLM values (including 0x7FFF_FFFF that previously overflowed `diff as i32 + 1`).
+        let bad_rplm_cases: &[(&str, &[(u32, u32)])] = &[
+            ("RPLM idc=0 diff=0x7FFF_FFFF", &[(0, 0x7FFF_FFFF)]),
+            ("RPLM idc=0 diff=MaxPicNum", &[(0, 16)]),
+            ("RPLM idc=1 diff=0x7FFF_FFFF", &[(1, 0x7FFF_FFFF)]),
+            ("RPLM idc=1 diff=MaxPicNum", &[(1, 16)]),
+            ("RPLM idc=2 lt>max_num_ref_frames", &[(2, 3)]),
+        ];
+        for &(label, rplm) in bad_rplm_cases {
+            let nal = build_p_slice_nal(rplm, &[]);
+            let err = SliceHeader::parse(&nal, &sps_table, &pps_table);
+            assert!(
+                matches!(err, Err(CodecError::InvalidBitstream(_))),
+                "{label}: expected InvalidBitstream, got {err:?}"
+            );
+        }
+
+        // Out-of-spec MMCO values (including 0x7FFF_FFFF).
+        type MmcoSpec<'a> = (u32, &'a [u32]);
+        let bad_mmco_cases: &[(&str, &[MmcoSpec<'_>])] = &[
+            ("MMCO1 diff=0x7FFF_FFFF", &[(1, &[0x7FFF_FFFF])]),
+            ("MMCO1 diff=MaxPicNum", &[(1, &[16])]),
+            ("MMCO2 lt>max_num_ref_frames", &[(2, &[3])]),
+            ("MMCO3 diff=0x7FFF_FFFF", &[(3, &[0x7FFF_FFFF, 0])]),
+            ("MMCO3 lt>max_num_ref_frames", &[(3, &[0, 3])]),
+            ("MMCO4 max_lt_plus1>max_num_ref_frames", &[(4, &[3])]),
+            ("MMCO6 lt>max_num_ref_frames", &[(6, &[3])]),
+        ];
+        for &(label, mmco) in bad_mmco_cases {
+            let nal = build_p_slice_nal(&[], mmco);
+            let err = SliceHeader::parse(&nal, &sps_table, &pps_table);
+            assert!(
+                matches!(err, Err(CodecError::InvalidBitstream(_))),
+                "{label}: expected InvalidBitstream, got {err:?}"
+            );
+        }
+
+        // Defense-in-depth: checked arithmetic at the four DPB call sites must never panic even if
+        // called directly with synthetic out-of-range SliceHeader values.
+        let mut synthetic = parsed;
+        synthetic.ref_pic_list_mod_l0 = vec![
+            RefPicListMod::ShortTermSub(0x7FFF_FFFF),
+            RefPicListMod::ShortTermAdd(0x7FFF_FFFF),
+            RefPicListMod::ShortTermSub(u32::MAX),
+            RefPicListMod::ShortTermAdd(u32::MAX),
+        ];
+        synthetic.mmco_ops = vec![
+            MmcoOp::UnmarkShortTerm(0x7FFF_FFFF),
+            MmcoOp::UnmarkShortTerm(u32::MAX),
+            MmcoOp::ShortToLong {
+                diff_pic_num_minus1: 0x7FFF_FFFF,
+                long_term_frame_idx: 0,
+            },
+            MmcoOp::ShortToLong {
+                diff_pic_num_minus1: u32::MAX,
+                long_term_frame_idx: 0,
+            },
+        ];
+        let mut dpb = H264Dpb::default();
+        let _ = dpb.build_ref_lists(sps, &synthetic, 2);
+        let pic = DpbPic {
+            surface_slot: 0,
+            frame_num: synthetic.frame_num,
+            pic_num: i32::from(synthetic.frame_num),
+            long_term_frame_idx: None,
+            top_poc: 2,
+            bottom_poc: 2,
+            pts: 0,
+            is_reference: true,
+            is_long_term: false,
+            needs_output: true,
+        };
+        let _ = dpb.commit_picture(sps, &synthetic, pic);
     }
 }

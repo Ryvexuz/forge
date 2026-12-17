@@ -119,7 +119,7 @@ mod platform {
     use std::fs::{File, OpenOptions};
     use std::mem::{offset_of, size_of};
     use std::os::fd::AsRawFd;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::sync::OnceLock;
 
     use foundation::dynlib::DynLib;
@@ -428,14 +428,14 @@ mod platform {
                 VaDisplay,
                 Option<VaMessageCallback>,
                 *mut c_void,
-            ) -> VaMessageCallback,
+            ) -> Option<VaMessageCallback>,
         >,
         set_error_callback: Option<
             unsafe extern "C" fn(
                 VaDisplay,
                 Option<VaMessageCallback>,
                 *mut c_void,
-            ) -> VaMessageCallback,
+            ) -> Option<VaMessageCallback>,
         >,
         error_str: Option<unsafe extern "C" fn(VaStatus) -> *const c_char>,
         query_vendor_string: unsafe extern "C" fn(VaDisplay) -> *const c_char,
@@ -645,6 +645,7 @@ mod platform {
         max_width: u32,
         min_height: u32,
         max_height: u32,
+        caps_from_driver: bool,
     }
 
     impl H264Caps {
@@ -786,7 +787,7 @@ mod platform {
         fns: &VaApiFns,
         dpy: VaDisplay,
         profile: c_int,
-    ) -> Option<(u32, u32, u32, u32)> {
+    ) -> Option<(u32, u32, u32, u32, bool)> {
         let mut rt_attr = VaConfigAttrib {
             attrib_type: VA_CONFIG_ATTRIB_RT_FORMAT,
             value: VA_RT_FORMAT_YUV420,
@@ -813,6 +814,7 @@ mod platform {
         let mut max_w = 4096_u32;
         let mut min_h = 16_u32;
         let mut max_h = 4096_u32;
+        let mut queried = false;
         if num_attrs > 0 && num_attrs <= 512 {
             let mut attrs = vec![VaSurfaceAttrib::zeroed(); num_attrs as usize];
             // SAFETY: `attrs` has length `num_attrs`.
@@ -830,10 +832,22 @@ mod platform {
                         continue;
                     }
                     match a.attrib_type {
-                        VA_SURFACE_ATTRIB_MIN_WIDTH => min_w = v as u32,
-                        VA_SURFACE_ATTRIB_MAX_WIDTH => max_w = v as u32,
-                        VA_SURFACE_ATTRIB_MIN_HEIGHT => min_h = v as u32,
-                        VA_SURFACE_ATTRIB_MAX_HEIGHT => max_h = v as u32,
+                        VA_SURFACE_ATTRIB_MIN_WIDTH => {
+                            min_w = v as u32;
+                            queried = true;
+                        }
+                        VA_SURFACE_ATTRIB_MAX_WIDTH => {
+                            max_w = v as u32;
+                            queried = true;
+                        }
+                        VA_SURFACE_ATTRIB_MIN_HEIGHT => {
+                            min_h = v as u32;
+                            queried = true;
+                        }
+                        VA_SURFACE_ATTRIB_MAX_HEIGHT => {
+                            max_h = v as u32;
+                            queried = true;
+                        }
                         _ => {}
                     }
                 }
@@ -843,7 +857,7 @@ mod platform {
         unsafe {
             let _ = (fns.destroy_config)(dpy, cfg_id);
         }
-        Some((min_w, max_w, min_h, max_h))
+        Some((min_w, max_w, min_h, max_h, queried))
     }
 
     fn runtime() -> &'static VaRuntime {
@@ -914,9 +928,9 @@ mod platform {
                     continue;
                 }
 
-                let (min_width, max_width, min_height, max_height) =
+                let (min_width, max_width, min_height, max_height, caps_from_driver) =
                     query_surface_caps(&fns, display.dpy, supported_profiles[0])
-                        .unwrap_or((16, 4096, 16, 4096));
+                        .unwrap_or((16, 4096, 16, 4096, false));
 
                 drop(display);
                 return VaRuntime::Ready {
@@ -931,6 +945,7 @@ mod platform {
                         max_width,
                         min_height,
                         max_height,
+                        caps_from_driver,
                     },
                 };
             }
@@ -951,19 +966,26 @@ mod platform {
 
     pub(super) fn probe_h264() -> BackendProbe {
         match runtime() {
-            VaRuntime::Ready { h264, .. } => BackendProbe::available(
-                true,
-                format!("vaapi {}.{}", h264.va_major, h264.va_minor),
-                format!(
-                    "{} ({}; H.264 VLD {}x{}..{}x{})",
-                    h264.render_node,
-                    h264.vendor,
-                    h264.min_width,
-                    h264.min_height,
-                    h264.max_width,
-                    h264.max_height
-                ),
-            ),
+            VaRuntime::Ready { h264, .. } => {
+                let caps_suffix = if h264.caps_from_driver {
+                    ""
+                } else {
+                    " [default caps]"
+                };
+                BackendProbe::available(
+                    true,
+                    format!("vaapi {}.{}", h264.va_major, h264.va_minor),
+                    format!(
+                        "{} ({}; H.264 VLD {}x{}..{}x{}{caps_suffix})",
+                        h264.render_node,
+                        h264.vendor,
+                        h264.min_width,
+                        h264.min_height,
+                        h264.max_width,
+                        h264.max_height
+                    ),
+                )
+            }
             VaRuntime::MissingLibrary(detail) => {
                 BackendProbe::unavailable(BackendStatus::MissingLibrary, detail)
             }
@@ -1261,8 +1283,18 @@ mod platform {
                 None => true,
             };
             if needs_recreate {
-                if let Some(mut old) = self.session.take() {
-                    old.destroy(self.fns, self.display.dpy);
+                if self.session.is_some() {
+                    let remaining = self.dpb.drain_all_output();
+                    if !remaining.is_empty()
+                        && let Some(prev_sps) = self.active_sps()
+                    {
+                        for pic in remaining {
+                            self.readback_and_enqueue(&prev_sps, pic)?;
+                        }
+                    }
+                    if let Some(mut old) = self.session.take() {
+                        old.destroy(self.fns, self.display.dpy);
+                    }
                 }
                 self.dpb.reset();
                 let sess = VaDecodeSession::create(
@@ -1548,8 +1580,15 @@ mod platform {
             coded_w: u32,
             coded_h: u32,
         ) -> Result<VaImage, CodecError> {
-            if let Some(sess) = &self.session
-                && let Some(img) = sess.readback_image
+            let sess = self
+                .session
+                .as_ref()
+                .ok_or_else(|| CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: "VA-API session not initialized before readback image allocation"
+                        .into(),
+                })?;
+            if let Some(img) = sess.readback_image
                 && u32::from(img.width) == coded_w
                 && u32::from(img.height) == coded_h
             {
@@ -1598,16 +1637,26 @@ mod platform {
                 return Err(va_err(self.fns, "vaCreateImage", rc));
             }
 
-            if let Some(sess) = &mut self.session
-                && let Some(old) = sess.readback_image.replace(image)
-                && old.image_id != VA_INVALID_ID
-            {
-                // SAFETY: Destroy replaced staging image.
-                unsafe {
-                    let _ = (self.fns.destroy_image)(dpy, old.image_id);
+            if let Some(sess) = &mut self.session {
+                if let Some(old) = sess.readback_image.replace(image)
+                    && old.image_id != VA_INVALID_ID
+                {
+                    // SAFETY: Destroy replaced staging image.
+                    unsafe {
+                        let _ = (self.fns.destroy_image)(dpy, old.image_id);
+                    }
                 }
+                Ok(image)
+            } else {
+                // SAFETY: Never leak newly created `VAImage` if session disappeared.
+                unsafe {
+                    let _ = (self.fns.destroy_image)(dpy, image.image_id);
+                }
+                Err(CodecError::BackendFailed {
+                    backend: CodecBackendId::VaApi,
+                    detail: "VA-API session missing when caching readback image".into(),
+                })
             }
-            Ok(image)
         }
 
         fn active_sps(&self) -> Option<Sps> {
@@ -1622,6 +1671,11 @@ mod platform {
             CodecBackendId::VaApi
         }
 
+        /// Decodes one access unit per packet (matching the [`EncodedPacket`] / demuxer contract).
+        ///
+        /// Multiple pictures concatenated in a single packet are split at primary-picture
+        /// boundaries; partial-AU Annex B chunks split across packets are not buffered across
+        /// calls because `decode_pending_picture()` submits at packet end.
         fn push_packet(&mut self, pkt: &EncodedPacket<'_>) -> Result<(), CodecError> {
             if pkt.data.is_empty() {
                 return Ok(());
@@ -2050,7 +2104,4 @@ mod platform {
             detail: "VAImage plane extends past mapped buffer data_size".into(),
         }
     }
-
-    // Ensure `null` import is not flagged unused if refactored.
-    const _: *const c_void = null();
 }
