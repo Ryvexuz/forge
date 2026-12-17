@@ -64,7 +64,7 @@ fn ensure_broadsword_game_exe() {
 }
 
 #[test]
-fn smoke_session_covers_all_9_studios_zero_copy_win32() {
+fn smoke_session_covers_all_9_studios_zero_copy() {
     let report = run_smoke_session(18, false).expect("smoke session succeeds");
     assert_eq!(report.frames, 18);
     assert_eq!(report.studios_visited, 9);
@@ -2094,6 +2094,8 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
     assert_eq!(headless.hwnd(), 0);
     assert!(headless.is_open());
     assert!(headless.pump().is_empty());
+    // Headless has no SDL window (`inner` is None); real SDL3 text-input state
+    // transitions are verified under `window-input` with SDL's dummy driver.
     headless.set_text_capture(true);
     headless.set_text_capture(false);
 

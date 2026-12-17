@@ -465,6 +465,8 @@ pub struct Sdl3Api {
         dst_pitch: c_int,
     ) -> bool,
     #[cfg(test)]
+    pub text_input_active: unsafe extern "C" fn(window: *mut SdlWindow) -> bool,
+    #[cfg(test)]
     pub get_event_description:
         unsafe extern "C" fn(event: *const SdlEvent, buf: *mut c_char, buflen: c_int) -> c_int,
 }
@@ -577,6 +579,8 @@ fn load_api_from_soname(soname: &str) -> Result<Sdl3Api, String> {
         lock_surface: resolve!(c"SDL_LockSurface"),
         unlock_surface: resolve!(c"SDL_UnlockSurface"),
         convert_pixels: resolve!(c"SDL_ConvertPixels"),
+        #[cfg(test)]
+        text_input_active: resolve!(c"SDL_TextInputActive"),
         #[cfg(test)]
         get_event_description: resolve!(c"SDL_GetEventDescription"),
         lib,
