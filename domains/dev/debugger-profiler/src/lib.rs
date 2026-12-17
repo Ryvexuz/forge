@@ -1,6 +1,7 @@
 //! Broadsword Debugger & Profiler (`groups/dev/debugger-profiler`, Node 3.25).
 
 pub mod dap;
+mod dap_path;
 pub mod lldb_dap;
 pub mod profiler;
 mod rust_debug;

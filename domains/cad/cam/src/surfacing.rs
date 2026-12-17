@@ -56,6 +56,19 @@ const MAX_INDEX_CELLS_PER_AXIS: usize = 1024;
 const MAX_SURFACE_MOVES: usize = 262_144;
 const MAX_RASTER_PASSES: usize = 16_384;
 const MAX_RASTER_PROFILE_SAMPLES: usize = 65_536;
+/// Cap on stored scallop-profile cells (passes x profile samples, one `Option<f64>`
+/// each) for one raster region. Each count above is capped on its own, but their
+/// product was not: 16_384 x 65_537 cells x 16 bytes is about 17.2 GB.
+///
+/// 2^26 cells x 16 bytes = 1 GiB of stored profiles. The base passes stay alive while
+/// the refined copy is built, so the peak is about 2 GiB plus the per-level profiles
+/// on the refinement stack (one per level, at most ~32 levels). Headroom: the largest
+/// existing fixture is 161 passes x 102 samples (~16k cells, the refined dome raster),
+/// and a 1 m x 1 m region at 0.25 mm stepover needs 4_001 x 8_001 = 32M base cells.
+/// Up to 4_096 samples (a region up to 2_048 stepovers wide) the full
+/// `MAX_RASTER_PASSES` stays available; wider regions get
+/// `MAX_RASTER_PROFILE_CELLS / samples` passes, refinement included.
+const MAX_RASTER_PROFILE_CELLS: usize = 1 << 26;
 const MAX_WATERLINE_GRID_NODES: usize = 4_194_304;
 const MAX_WATERLINE_LEVELS: usize = 4096;
 const MAX_REFINE_DEPTH: u32 = 32;
@@ -960,6 +973,16 @@ fn raster_runs(
     region: Region,
     stepover: f64,
 ) -> Result<Vec<Vec<[f64; 3]>>, CamError> {
+    raster_runs_capped(plan, region, stepover, MAX_RASTER_PROFILE_CELLS)
+}
+
+/// [`raster_runs`] with the stored scallop-profile cells capped at `cell_cap`.
+fn raster_runs_capped(
+    plan: &SurfacePlan<'_>,
+    region: Region,
+    stepover: f64,
+    cell_cap: usize,
+) -> Result<Vec<Vec<[f64; 3]>>, CamError> {
     let [x0, x1, y0, y1] = region;
     let span = y1 - y0;
     let n0 = (span / stepover).ceil().max(1.0);
@@ -976,6 +999,39 @@ fn raster_runs(
         )));
     }
     let nxs = nxs as usize;
+    let pass_limit = raster_pass_limit(n0 + 1, nxs + 1, cell_cap)?;
+    raster_runs_within(plan, region, n0, nxs, pass_limit)
+}
+
+/// Passes allowed (base plus refinement) when every pass stores `samples` profile
+/// values and the region may store at most `cell_cap` of them. Fails closed, before
+/// any profile is sampled or allocated, when the `base_passes` alone exceed it.
+fn raster_pass_limit(
+    base_passes: usize,
+    samples: usize,
+    cell_cap: usize,
+) -> Result<usize, CamError> {
+    let pass_limit = MAX_RASTER_PASSES.min(cell_cap / samples.max(1));
+    if base_passes > pass_limit {
+        return Err(CamError::resource_limit(format!(
+            "surface raster scallop profiles need {base_passes} passes x {samples} samples = {} cells (limit {cell_cap})",
+            base_passes.saturating_mul(samples)
+        )));
+    }
+    Ok(pass_limit)
+}
+
+/// Raster passes for `region` with `n0` base intervals, `nxs` profile intervals and at
+/// most `pass_limit` stored passes (checked by [`raster_pass_limit`]).
+fn raster_runs_within(
+    plan: &SurfacePlan<'_>,
+    region: Region,
+    n0: usize,
+    nxs: usize,
+    pass_limit: usize,
+) -> Result<Vec<Vec<[f64; 3]>>, CamError> {
+    let [x0, x1, y0, y1] = region;
+    let span = y1 - y0;
     let xs: Vec<f64> = (0..=nxs)
         .map(|i| x0 + (x1 - x0) * i as f64 / nxs as f64)
         .collect();
@@ -996,7 +1052,7 @@ fn raster_runs(
     // Scallop-driven refinement for slopes and concave regions.
     let mut refined: Vec<(f64, Vec<Option<f64>>)> = Vec::with_capacity(passes.len());
     let ignore = vec![false; xs.len()];
-    let mut budget = MAX_RASTER_PASSES - passes.len();
+    let mut budget = pass_limit - passes.len();
     for k in 0..passes.len() {
         if k > 0 {
             refine_pair(
@@ -1006,6 +1062,7 @@ fn raster_runs(
                 &passes[k - 1],
                 &passes[k],
                 &ignore,
+                pass_limit,
                 &mut budget,
                 &mut refined,
             )?;
@@ -1043,6 +1100,7 @@ fn refine_pair(
     a: &Pass,
     b: &Pass,
     ignore: &[bool],
+    pass_limit: usize,
     budget: &mut usize,
     out: &mut Vec<Pass>,
 ) -> Result<(), CamError> {
@@ -1076,13 +1134,33 @@ fn refine_pair(
     }
     if *budget == 0 {
         return Err(CamError::resource_limit(format!(
-            "surface raster scallop refinement exceeds {MAX_RASTER_PASSES} passes"
+            "surface raster scallop refinement exceeds {pass_limit} passes"
         )));
     }
     *budget -= 1;
-    refine_pair(plan, xs, profile, a, &m, &child_ignore, budget, out)?;
+    refine_pair(
+        plan,
+        xs,
+        profile,
+        a,
+        &m,
+        &child_ignore,
+        pass_limit,
+        budget,
+        out,
+    )?;
     out.push(m.clone());
-    refine_pair(plan, xs, profile, &m, b, &child_ignore, budget, out)
+    refine_pair(
+        plan,
+        xs,
+        profile,
+        &m,
+        b,
+        &child_ignore,
+        pass_limit,
+        budget,
+        out,
+    )
 }
 
 fn split_runs(seq: &[Sample]) -> Vec<Vec<[f64; 3]>> {
@@ -2040,5 +2118,155 @@ mod tests {
             assert!((c[0] - prev[0]).hypot(c[1] - prev[1]) < 10.0);
             prev = c;
         }
+    }
+
+    // Counts the bytes each thread allocates, so a test can check that a call fails
+    // closed before it allocates anything sized by its input.
+    struct CountingAlloc;
+
+    thread_local! {
+        static THREAD_ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn count_allocation(bytes: usize) {
+        let _ = THREAD_ALLOCATED.try_with(|c| c.set(c.get().saturating_add(bytes)));
+    }
+
+    // SAFETY: every call is forwarded unchanged to the system allocator; only a
+    // thread-local counter is added.
+    unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count_allocation(layout.size());
+            // SAFETY: the caller upholds the `GlobalAlloc::alloc` contract on `layout`.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count_allocation(layout.size());
+            // SAFETY: the caller upholds the `GlobalAlloc::alloc_zeroed` contract.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: the caller upholds the `GlobalAlloc::dealloc` contract.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            count_allocation(new_size);
+            // SAFETY: the caller upholds the `GlobalAlloc::realloc` contract.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    fn thread_allocated() -> usize {
+        THREAD_ALLOCATED.with(Cell::get)
+    }
+
+    #[test]
+    fn raster_profile_cell_cap_arithmetic() {
+        // 2^26 cells of `Option<f64>` is 1 GiB of stored profiles.
+        assert_eq!(std::mem::size_of::<Option<f64>>(), 16);
+        assert_eq!(
+            MAX_RASTER_PROFILE_CELLS * std::mem::size_of::<Option<f64>>(),
+            1 << 30
+        );
+        let cap = MAX_RASTER_PROFILE_CELLS;
+        // Up to 4_096 samples the per-count pass limit still governs.
+        assert_eq!(raster_pass_limit(1, 4096, cap).unwrap(), MAX_RASTER_PASSES);
+        assert_eq!(
+            raster_pass_limit(MAX_RASTER_PASSES, 4096, cap).unwrap(),
+            MAX_RASTER_PASSES
+        );
+        // 8_191 x 8_193 = 67_108_863 cells is one under the cap; 8_192 passes is over.
+        assert_eq!(8191 * 8193, cap - 1);
+        assert_eq!(raster_pass_limit(8191, 8193, cap).unwrap(), 8191);
+        assert!(matches!(
+            raster_pass_limit(8192, 8193, cap),
+            Err(CamError::ResourceLimit { .. })
+        ));
+        // The old worst case (both counts at their limits) is rejected; the widest
+        // profile still gets floor(2^26 / 65_537) = 1_023 passes.
+        assert!(matches!(
+            raster_pass_limit(MAX_RASTER_PASSES, MAX_RASTER_PROFILE_SAMPLES + 1, cap),
+            Err(CamError::ResourceLimit { .. })
+        ));
+        assert_eq!(
+            raster_pass_limit(1, MAX_RASTER_PROFILE_SAMPLES + 1, cap).unwrap(),
+            1023
+        );
+    }
+
+    #[test]
+    fn raster_over_the_cell_cap_fails_before_allocating_profiles() {
+        let idx = SurfaceIndex::new(&comb(1)).unwrap();
+        let pl = plan(&idx, 3.0, 0.5, MAX_SURFACE_MOVES);
+        // Stepover 1 mm: 8_191 intervals (8_192 passes) along Y and 8_192 intervals
+        // (8_193 samples) along X. Each count is under its own limit; the product
+        // (67_117_056 cells, ~1 GiB) is over the cap.
+        let region = [0.0, 4096.0, 0.0, 8191.0];
+        let before = thread_allocated();
+        let err = raster_runs(&pl, region, 1.0).unwrap_err();
+        let allocated = thread_allocated() - before;
+        assert!(
+            matches!(&err, CamError::ResourceLimit { context }
+                if context.contains("8192 passes x 8193 samples = 67117056 cells")),
+            "{err}"
+        );
+        // Only the error message: one profile (8_193 x 16 bytes) or the sample X
+        // positions (8_193 x 8 bytes) would be far larger.
+        assert!(
+            allocated < 1024,
+            "allocated {allocated} bytes before failing"
+        );
+        assert_eq!(pl.budget.get(), MAX_SURFACE_MOVES);
+    }
+
+    #[test]
+    fn raster_cell_cap_bounds_base_and_refined_passes() {
+        // A ridge along Y, so the scallop refinement inserts passes on its flanks.
+        let mesh = extruded(&[(0.0, 0.0), (10.0, 4.0), (20.0, 0.0)], 0.0, 10.0, true);
+        let idx = SurfaceIndex::new(&mesh).unwrap();
+        let region = [0.0, 10.0, 0.0, 20.0];
+        let stepover = 3.0;
+        // ceil(20 / 3) = 7 intervals (8 base passes); ceil(10 / 1.5) = 7 intervals
+        // (8 samples per profile).
+        let (base, samples) = (8, 8);
+        let run = |cap: usize| {
+            let pl = plan(&idx, 3.0, 0.05, MAX_SURFACE_MOVES);
+            raster_runs_capped(&pl, region, stepover, cap)
+        };
+        let uncapped = run(MAX_RASTER_PROFILE_CELLS).unwrap();
+        assert_eq!(
+            raster_runs(&plan(&idx, 3.0, 0.05, MAX_SURFACE_MOVES), region, stepover).unwrap(),
+            uncapped
+        );
+
+        // Just under the base passes: rejected up front.
+        let err = run(base * samples - 1).unwrap_err();
+        assert!(
+            matches!(&err, CamError::ResourceLimit { context }
+                if context.contains("8 passes x 8 samples = 64 cells (limit 63)")),
+            "{err}"
+        );
+
+        // The smallest cap that fits the refined passes reproduces the uncapped
+        // toolpath exactly; one cell less makes refinement fail closed.
+        let refined = (base..=MAX_RASTER_PASSES)
+            .find(|&p| run(p * samples).is_ok())
+            .unwrap();
+        assert!(refined > base, "the ridge needs scallop refinement");
+        assert_eq!(run(refined * samples).unwrap(), uncapped);
+        let err = run(refined * samples - 1).unwrap_err();
+        assert!(
+            matches!(&err, CamError::ResourceLimit { context }
+                if context.contains(&format!("refinement exceeds {} passes", refined - 1))),
+            "{err}"
+        );
     }
 }
