@@ -1,13 +1,20 @@
-"""Reproducible build script for Broadsword's OCCT 8.0.2 C-ABI bridge (`broadsword_occt`).
+#!/usr/bin/env python3
+"""Reproducible build script for Broadsword's OCCT 8.0.2 C-ABI bridge (`broadsword_occt` / `libocct_c_bridge.so`).
 
 Zero hardcoded compiler, SDK, or absolute repository paths.
-Links ONLY against the minimal 18-library OCCT modeling + mesh + STEP subset.
+Links ONLY dynamically against the minimal 18-library unmodified LGPL-2.1 OCCT modeling + mesh + STEP subset.
+Linux uses `forge.toml` / `FORGE_OCCT_DIR` / `FORGE_NATIVE_ROOT` precedence and builds `libocct_c_bridge.so`
+in `bridges/occt` beside the SDK (never inside the SDK). `FORGE_OCCT_BRIDGE_DIR` or `--output-dir` overrides
+that with a Forge-relative path.
 """
+
+from __future__ import annotations
 
 import sys
 
 sys.dont_write_bytecode = True
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -73,6 +80,54 @@ def _validate_relative(raw: str, source: str) -> Path:
     if ".." in parts or not parts:
         raise RuntimeError(f"traversal forbidden in {raw!r} from {source}")
     return Path(*parts)
+
+
+def find_config(start: Path, name: str) -> Path:
+    for anc in (start, *start.parents):
+        cand = anc / name
+        if not cand.is_file():
+            continue
+        if any(
+            _strip_comment(line).strip() == "[crate]"
+            for line in cand.read_text(encoding="utf-8").splitlines()
+        ):
+            continue
+        return cand
+    raise RuntimeError(f"could not locate {name} walking up from {start}")
+
+
+def resolve_under_root(root: Path, source: str, raw: str) -> Path:
+    rel = _validate_relative(raw, source)
+    root_resolved = root.resolve()
+    resolved = (root_resolved / rel).resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise RuntimeError(f"resolved path {resolved} escapes root {root_resolved}")
+    return resolved
+
+
+def linux_occt_dir(config: Path) -> Path:
+    for name in ("FORGE_OCCT_DIR", "BROADSWORD_OCCT_DIR"):
+        if override := os.environ.get(name):
+            return resolve_under_root(config.parent, name, override)
+    if native_root := os.environ.get("FORGE_NATIVE_ROOT"):
+        if not native_root.strip():
+            raise RuntimeError("empty FORGE_NATIVE_ROOT")
+        root = Path(native_root.strip()).absolute()
+        candidates = (
+            "occt-8.0.2",
+            "occt-8.0.2-linux-x86_64",
+            "shared/native/occt-8.0.2",
+            "shared/native/occt-8.0.2-linux-x86_64",
+        )
+        package = next((cand for cand in candidates if (root / cand).is_dir()), None)
+        if package is None:
+            package = "shared/native/occt-8.0.2" if (root / "shared/native").is_dir() else "occt-8.0.2"
+        return resolve_under_root(root, "FORGE_NATIVE_ROOT", package)
+    entries = _parse_flat_toml(config)
+    raw = entries.get("native_occt_dir")
+    if not raw:
+        raise RuntimeError(f"missing `native_occt_dir` in {config}")
+    return resolve_under_root(config.parent, "native_occt_dir", raw)
 
 
 def discover_occt_root(start_dir: Path) -> tuple[Path, Path]:
@@ -189,7 +244,7 @@ def _discover_msvc_env() -> dict[str, str]:
     return env
 
 
-def _build_windows(src: Path, include_dir: Path, lib_dir: Path, bin_dir: Path) -> Path:
+def _build_windows(src: Path, include_dir: Path, lib_dir: Path, bin_dir: Path, check_only: bool = False) -> Path:
     env = _discover_msvc_env()
     cl_exe = shutil.which("cl.exe", path=env.get("PATH"))
     if not cl_exe:
@@ -221,45 +276,14 @@ def _build_windows(src: Path, include_dir: Path, lib_dir: Path, bin_dir: Path) -
             f"/LIBPATH:{lib_dir}",
             *libs,
         ]
-        print(f"Building {out_dll} with {cl_exe} ...")
+        print("build_bridge:", " ".join(cmd))
+        if check_only:
+            return out_dll
         subprocess.run(cmd, env=env, check=True)
     return out_dll
 
 
-def _build_unix(src: Path, include_dir: Path, lib_dir: Path, bin_dir: Path) -> Path:
-    cxx = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
-    if not cxx:
-        raise RuntimeError("no C++ compiler found (checked $CXX, c++, g++, clang++)")
-
-    ext = "dylib" if platform.system() == "Darwin" else "so"
-    out_lib = bin_dir / f"libbroadsword_occt.{ext}"
-    rpath_flag = "-Wl,-rpath,@loader_path" if platform.system() == "Darwin" else "-Wl,-rpath,$ORIGIN"
-    cmd = [
-        cxx,
-        "-std=c++17",
-        "-O2",
-        "-fPIC",
-        "-shared",
-        f"-I{include_dir}",
-        str(src),
-        f"-L{lib_dir}",
-        rpath_flag,
-        *[f"-l{name}" for name in OCCT_LIBS],
-        "-o",
-        str(out_lib),
-    ]
-    print(f"Building {out_lib} with {cxx} ...")
-    subprocess.run(cmd, check=True)
-    return out_lib
-
-
-def main() -> int:
-    native_dir = Path(__file__).resolve().parent
-    src = native_dir / "occt_c_bridge.cpp"
-    if not src.is_file():
-        raise RuntimeError(f"missing C++ bridge source: {src}")
-
-    _repo_root, occt_root = discover_occt_root(native_dir)
+def _resolve_occt_layout(occt_root: Path) -> tuple[Path, Path, Path]:
     if (occt_root / "Library").is_dir():
         prefix = occt_root / "Library"
         include_dir = prefix / "include" / "opencascade"
@@ -273,15 +297,135 @@ def main() -> int:
     for label, p in (("include_dir", include_dir), ("lib_dir", lib_dir), ("bin_dir", bin_dir)):
         if not p.is_dir():
             raise RuntimeError(f"OCCT {label} does not exist: {p}")
+    return include_dir, lib_dir, bin_dir
+
+
+def _build_unix(
+    occt_root: Path,
+    src: Path,
+    check_only: bool = False,
+    output_dir: Path | None = None,
+) -> Path:
+    if sys.platform == "linux":
+        cxx = os.environ.get("CXX") or shutil.which("c++")
+        if not cxx:
+            raise RuntimeError("C++ compiler (`c++`) not found on PATH")
+        if output_dir is None:
+            output_dir = resolve_under_root(occt_root.parent, "bridge output", "bridges/occt")
+        if output_dir.resolve().is_relative_to(occt_root.resolve()):
+            raise RuntimeError(f"bridge output must be outside the OCCT SDK: {output_dir}")
+        out_lib = output_dir / "libocct_c_bridge.so"
+        if out_lib.is_symlink() or (out_lib.exists() and out_lib.stat().st_nlink > 1):
+            raise RuntimeError(f"refusing to overwrite linked bridge: {out_lib}")
+
+        include_dir, lib_dir, _bin_dir = _resolve_occt_layout(occt_root)
+
+        for header in ("BRepPrimAPI_MakeBox.hxx", "STEPControl_Reader.hxx"):
+            hdr_path = include_dir / header
+            if not hdr_path.is_file():
+                raise RuntimeError(f"required OCCT header missing: {hdr_path}")
+
+        # LGPL-2.1 compliance: link ONLY unmodified OCCT shared libraries dynamically (never static).
+        runtime_libs: list[str] = []
+        for name in OCCT_LIBS:
+            runtime = lib_dir / f"lib{name}.so.8.0"
+            if not os.path.lexists(runtime):
+                runtime = lib_dir / f"lib{name}.so"
+            if not runtime.is_file():
+                raise RuntimeError(f"required OCCT shared library missing: {runtime}")
+            runtime_libs.append(str(runtime))
+
+        cmd = [
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-shared",
+            "-fPIC",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fvisibility=hidden",
+            f"-isystem{include_dir}",
+            str(src),
+            *runtime_libs,
+            f"-Wl,-rpath-link,{lib_dir}",
+            "-Wl,-z,defs",
+            "-Wl,-rpath,$ORIGIN",
+            "-o",
+            str(out_lib),
+        ]
+    else:
+        include_dir, lib_dir, bin_dir = _resolve_occt_layout(occt_root)
+        cxx = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+        if not cxx:
+            raise RuntimeError("no C++ compiler found (checked $CXX, c++, g++, clang++)")
+        ext = "dylib" if platform.system() == "Darwin" else "so"
+        out_lib = (output_dir or bin_dir) / f"libbroadsword_occt.{ext}"
+        rpath_flag = "-Wl,-rpath,@loader_path" if platform.system() == "Darwin" else "-Wl,-rpath,$ORIGIN"
+        cmd = [
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            f"-I{include_dir}",
+            str(src),
+            f"-L{lib_dir}",
+            rpath_flag,
+            *[f"-l{name}" for name in OCCT_LIBS],
+            "-o",
+            str(out_lib),
+        ]
+
+    print("build_bridge:", " ".join(cmd))
+    if check_only:
+        return out_lib
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"c++ failed with exit code {proc.returncode}")
+    if not out_lib.is_file() or out_lib.stat().st_size == 0:
+        raise RuntimeError(f"bridge shared library was not produced at {out_lib}")
+    print(f"built {out_lib} ({out_lib.stat().st_size} bytes)")
+    return out_lib
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build OpenCASCADE (OCCT) C-ABI bridge shared library.")
+    parser.add_argument("--check", action="store_true", help="Print resolved paths and command without compiling.")
+    if sys.platform == "linux":
+        parser.add_argument(
+            "--output-dir",
+            default=os.environ.get("FORGE_OCCT_BRIDGE_DIR"),
+            help="Forge-relative output (default: FORGE_OCCT_BRIDGE_DIR or bridges/occt beside the SDK).",
+        )
+    args = parser.parse_args()
+
+    native_dir = Path(__file__).resolve().parent
+    src = native_dir / "occt_c_bridge.cpp"
+    if not src.is_file():
+        raise RuntimeError(f"missing C++ bridge source: {src}")
+
+    if sys.platform == "linux":
+        config = find_config(native_dir, "forge.toml")
+        output_dir = resolve_under_root(config.parent, "bridge output", args.output_dir) if args.output_dir else None
+        _build_unix(linux_occt_dir(config), src, args.check, output_dir)
+        return 0
+
+    _repo_root, occt_root = discover_occt_root(native_dir)
+    include_dir, lib_dir, bin_dir = _resolve_occt_layout(occt_root)
 
     if os.name == "nt":
-        out = _build_windows(src, include_dir, lib_dir, bin_dir)
+        out = _build_windows(src, include_dir, lib_dir, bin_dir, args.check)
     else:
-        out = _build_unix(src, include_dir, lib_dir, bin_dir)
+        out = _build_unix(occt_root, src, args.check)
 
-    if not out.is_file():
+    if not args.check and not out.is_file():
         raise RuntimeError(f"expected output missing after build: {out}")
-    print(f"ok: built {out} ({out.stat().st_size} bytes)")
+    if not args.check:
+        print(f"ok: built {out} ({out.stat().st_size} bytes)")
     return 0
 
 
