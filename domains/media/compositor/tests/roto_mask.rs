@@ -1,11 +1,12 @@
 use std::f64::consts::PI;
+use std::time::Instant;
 
 use color::ColorPipelineSpec;
 use color::ocio::WorkingSpace;
 use compositor::{
     BezierVertex, ChromaKeyParams, ColorWheelsGrade, CompGraph, CompOp, Homography, ImageError,
-    ImageRgba, MaskMode, MergeMode, PlanarQuad, PlanarTrackParams, RotoContour, RotoMask,
-    apply_mask, rasterize_roto_mask, track_planar_homography,
+    ImageRgba, MAX_MASK_DIM, MaskMode, MergeMode, PlanarQuad, PlanarTrackParams, RotoContour,
+    RotoMask, apply_mask, rasterize_roto_mask, track_planar_homography,
 };
 
 fn polygon_shoelace_area(pts: &[[f64; 2]]) -> f64 {
@@ -433,4 +434,237 @@ fn homography_tracked_mask_follows_moving_greenscreen_patch_through_key_ocio_mer
     assert!(graph.eval_count() > evals_before);
     // Now the distractor rig IS inside the inverted mask, so it shows red instead of blue background!
     assert!(inverted_comp.get(18, 18)[0] > 0.6);
+}
+
+fn brute_force_reference_matte(
+    poly: &[[f64; 2]],
+    width: usize,
+    height: usize,
+    feather: f32,
+    invert: bool,
+    opacity: f32,
+) -> Vec<f32> {
+    let hw = (0.5 * f64::from(feather)).max(0.5);
+    let inv_2hw = 1.0 / (2.0 * hw);
+    let mut out = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let py = y as f64;
+        for x in 0..width {
+            let px = x as f64;
+            let mut min_d2 = f64::INFINITY;
+            let mut winding = 0_i32;
+            for i in 0..poly.len() {
+                let a = poly[i];
+                let b = poly[(i + 1) % poly.len()];
+                let ex = b[0] - a[0];
+                let ey = b[1] - a[1];
+                let len_sq = ex * ex + ey * ey;
+                if len_sq <= 1e-24 {
+                    continue;
+                }
+                let rx = px - a[0];
+                let ry = py - a[1];
+                let t = ((rx * ex + ry * ey) / len_sq).clamp(0.0, 1.0);
+                let dx = rx - t * ex;
+                let dy = ry - t * ey;
+                min_d2 = min_d2.min(dx * dx + dy * dy);
+                if a[1] <= py {
+                    if b[1] > py && (ex * ry - rx * ey) > 0.0 {
+                        winding += 1;
+                    }
+                } else if b[1] <= py && (ex * ry - rx * ey) < 0.0 {
+                    winding -= 1;
+                }
+            }
+            let dist = min_d2.sqrt();
+            let sd = if winding != 0 { -dist } else { dist };
+            let u = ((hw - sd) * inv_2hw).clamp(0.0, 1.0);
+            let cov = (u * u * (3.0 - 2.0 * u)) as f32;
+            let matte = if invert { 1.0 - cov } else { cov };
+            out.push((matte * opacity).clamp(0.0, 1.0));
+        }
+    }
+    out
+}
+
+#[test]
+fn scanline_rasterizer_matches_brute_force_sdf_and_enclosing_viewport() {
+    let (w, h) = (64, 48);
+
+    // 1. Concave feathered polygon with non-integer coordinates.
+    let concave = RotoContour::polygon(vec![
+        [7.3, 6.2],
+        [54.8, 9.1],
+        [49.2, 24.4],
+        [28.5, 21.0],
+        [31.7, 40.6],
+        [9.4, 37.8],
+    ]);
+    let mask_poly = RotoMask::new(concave.clone())
+        .with_feather(7.0)
+        .with_opacity(0.85);
+    let actual = mask_poly.rasterize_matte(w, h).unwrap();
+    let expected =
+        brute_force_reference_matte(&concave.flatten(0.025).unwrap(), w, h, 7.0, false, 0.85);
+    for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (a - e).abs() < 1e-6,
+            "concave polygon mismatch at pixel {i}: scanline={a} vs ref={e}"
+        );
+    }
+
+    // 2. Inverted warped cubic-Bezier contour extending partially outside the viewport.
+    let circle = RotoContour::circle_bezier(48.0, 32.0, 26.0);
+    let warp = Homography::from_quad_correspondences(
+        [[10.0, 10.0], [50.0, 10.0], [50.0, 40.0], [10.0, 40.0]],
+        [[14.0, 8.0], [58.0, 12.0], [52.0, 44.0], [12.0, 38.0]],
+    )
+    .unwrap();
+    let mask_bez = RotoMask::new(circle.clone())
+        .with_feather(5.0)
+        .with_invert(true)
+        .with_homography(warp);
+    let actual_bez = mask_bez.rasterize_matte(w, h).unwrap();
+    let warped_poly: Vec<[f64; 2]> = circle
+        .flatten(0.025)
+        .unwrap()
+        .into_iter()
+        .map(|p| warp.transform_point(p[0], p[1]).unwrap())
+        .collect();
+    let expected_bez = brute_force_reference_matte(&warped_poly, w, h, 5.0, true, 1.0);
+    for (i, (&a, &e)) in actual_bez.iter().zip(expected_bez.iter()).enumerate() {
+        assert!(
+            (a - e).abs() < 1e-6,
+            "warped bezier mismatch at pixel {i}: scanline={a} vs ref={e}"
+        );
+    }
+
+    // 3. Polygon completely enclosing the entire viewport must yield solid 1.0 everywhere.
+    let enclosing =
+        RotoMask::new(RotoContour::rectangle(-50.0, -50.0, 200.0, 200.0)).with_feather(6.0);
+    let enclosing_matte = enclosing.rasterize_matte(w, h).unwrap();
+    assert!(
+        enclosing_matte.iter().all(|&v| v == 1.0),
+        "viewport-enclosing mask must be solid 1.0 everywhere"
+    );
+}
+
+#[test]
+fn hostile_contours_work_budget_dims_and_degenerate_homography_rejected_quickly() {
+    // 1. Hostile 2-vertex cubic Bezier with 1e6 px handle forcing max subdivision depth -> fail closed!
+    let t0 = Instant::now();
+    let huge_handle = RotoContour::cubic_bezier(vec![
+        BezierVertex::smooth([10.0, 10.0], [10.0, 10.0], [1.0e6, 1.0e6]),
+        BezierVertex::smooth([50.0, 50.0], [-1.0e6, 1.0e6], [50.0, 50.0]),
+    ]);
+    assert_eq!(huge_handle.flatten(0.025), Err(ImageError::InvalidValue));
+    assert_eq!(
+        RotoMask::new(huge_handle).rasterize_matte(64, 64),
+        Err(ImageError::InvalidValue)
+    );
+    assert!(
+        t0.elapsed().as_millis() < 500,
+        "huge-handle Bezier must fail closed quickly, took {:?}",
+        t0.elapsed()
+    );
+
+    // 2. Hostile multi-vertex cubic Bezier exceeding MAX_FLATTENED_POINTS -> fail closed!
+    let t1 = Instant::now();
+    let mut many_verts = Vec::with_capacity(64);
+    for i in 0..64 {
+        let x = 10.0 + (i as f64) * 2.0;
+        let y = if i % 2 == 0 { 10.0 } else { 50.0 };
+        many_verts.push(BezierVertex::smooth(
+            [x, y],
+            [x - 50_000.0, y + 50_000.0],
+            [x + 50_000.0, y - 50_000.0],
+        ));
+    }
+    let flatten_bomb = RotoContour::cubic_bezier(many_verts);
+    assert_eq!(flatten_bomb.flatten(0.025), Err(ImageError::InvalidValue));
+    assert_eq!(
+        RotoMask::new(flatten_bomb).rasterize_matte(64, 64),
+        Err(ImageError::InvalidValue)
+    );
+    assert!(
+        t1.elapsed().as_millis() < 500,
+        "flattening cap bomb must fail closed quickly, took {:?}",
+        t1.elapsed()
+    );
+
+    // 3. Hostile overflow-inducing finite handles (1e200) -> fail closed without NaN/inf!
+    let overflow_bezier = RotoContour::cubic_bezier(vec![
+        BezierVertex::smooth([0.0, 0.0], [0.0, 0.0], [1.0e200, 1.0e200]),
+        BezierVertex::smooth([10.0, 10.0], [1.0e200, -1.0e200], [10.0, 10.0]),
+    ]);
+    assert_eq!(
+        overflow_bezier.flatten(0.025),
+        Err(ImageError::InvalidValue)
+    );
+
+    // 4. Hostile rasterization work-budget bomb: 8,000 full-height zigzag edges with max feather on 4K canvas.
+    let t2 = Instant::now();
+    let mut zigzag = Vec::with_capacity(8_000);
+    for i in 0..4_000 {
+        let x0 = (i as f64) * 1.0;
+        let x1 = x0 + 0.5;
+        zigzag.push([x0, 0.0]);
+        zigzag.push([x1, 4_095.0]);
+    }
+    let work_bomb = RotoMask::new(RotoContour::polygon(zigzag)).with_feather(512.0);
+    assert_eq!(
+        work_bomb.rasterize_matte(4_096, 4_096),
+        Err(ImageError::InvalidValue)
+    );
+    assert!(
+        t2.elapsed().as_millis() < 500,
+        "rasterization work-budget bomb must fail closed quickly, took {:?}",
+        t2.elapsed()
+    );
+
+    // 5. Per-image dimension cap aligned with compositor max_dim (4096).
+    let t3 = Instant::now();
+    let simple = RotoMask::new(RotoContour::rectangle(10.0, 10.0, 20.0, 20.0));
+    assert_eq!(
+        simple.rasterize_matte(MAX_MASK_DIM + 1, 16),
+        Err(ImageError::InvalidDimensions)
+    );
+    assert_eq!(
+        simple.rasterize_matte(16_384, 16_384),
+        Err(ImageError::InvalidDimensions)
+    );
+    assert!(t3.elapsed().as_millis() < 100);
+
+    // 6. Invertible projective homography mapping a finite contour vertex onto the vanishing line (w == 0)
+    //    or to overflowed coordinates (> 1e12) must return InvalidValue, never a NaN matte.
+    let vanishing_h = Homography {
+        m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.05, 0.0, 1.0]],
+    };
+    assert!(vanishing_h.inverse().is_some());
+    let vanishing_mask =
+        RotoMask::new(RotoContour::rectangle(10.0, 10.0, 10.0, 10.0)).with_homography(vanishing_h);
+    assert_eq!(
+        vanishing_mask.rasterize_matte(64, 64),
+        Err(ImageError::InvalidValue)
+    );
+    assert_eq!(
+        vanishing_mask.rasterize_rgba(64, 64),
+        Err(ImageError::InvalidValue)
+    );
+
+    // Near-vanishing w = 1e-11 with huge scale -> finite transformed point ~1e15 > MAX_ABS_COORD.
+    let overflow_h = Homography {
+        m: [
+            [1.0e5, 0.0, 0.0],
+            [0.0, 1.0e5, 0.0],
+            [-0.05, 0.0, 1.0 + 1.0e-11],
+        ],
+    };
+    assert!(overflow_h.inverse().is_some());
+    let overflow_mask =
+        RotoMask::new(RotoContour::rectangle(10.0, 10.0, 10.0, 10.0)).with_homography(overflow_h);
+    assert_eq!(
+        overflow_mask.rasterize_matte(64, 64),
+        Err(ImageError::InvalidValue)
+    );
 }

@@ -32,7 +32,7 @@ use crate::image::{ImageError, ImageRgba, MergeMode, apply_gaussian_blur};
 use crate::keyer::{ChromaKeyParams, apply_chroma_key};
 use crate::mask::{
     BezierVertex, MAX_CONTOUR_VERTICES, MAX_MASK_DIM, MaskMode, RotoContour, RotoMask, apply_mask,
-    rasterize_roto_mask, validate_mask_dims,
+    validate_mask_dims,
 };
 use crate::tracker::{Homography, apply_planar_warp};
 
@@ -51,6 +51,9 @@ pub const COMP_APPLY_MASK: &str = "comp.apply_mask";
 const MAX_CODEC_STR_LEN: usize = 65_536;
 const MAX_CUBE_LUT_SIZE: usize = 65;
 const MAX_BAKED_LUT_SIZE: usize = 129;
+/// Maximum cumulative pixels across all `comp.source` and `comp.roto_mask` nodes in a graph
+/// (`33_554_432` = two 4096x4096 frames or four UHD 4K frames, capping total RGBA32F at 512 MiB).
+pub const MAX_BRIDGE_GRAPH_PIXELS: usize = 33_554_432;
 
 /// Optional external frame library for `"ref"`-encoded `comp.source` nodes.
 pub type SourceLibrary = Arc<BTreeMap<String, ImageRgba>>;
@@ -503,6 +506,7 @@ impl NodeKind for CompNodeKind {
             CompKindTag::RotoMask => {
                 let w = param_usize(params, 0, "width")?;
                 let h = param_usize(params, 1, "height")?;
+                validate_mask_dims(w, h).map_err(|e| NodeError::Evaluation(e.to_string()))?;
                 let contour = decode_roto_contour(param_str(params, 2, "contour")?)
                     .map_err(NodeError::Evaluation)?;
                 let feather = param_f64(params, 3, "feather")? as f32;
@@ -517,11 +521,26 @@ impl NodeKind for CompNodeKind {
                     opacity,
                     homography,
                 };
-                let img = rasterize_roto_mask(w, h, &mask)
+                let matte = mask
+                    .rasterize_matte(w, h)
                     .map_err(|e| NodeError::Evaluation(e.to_string()))?;
-                let area: f64 = img.pixels.iter().map(|p| f64::from(p[3])).sum();
-                let buf =
-                    image_rgba_to_buf(&img).map_err(|e| NodeError::Evaluation(e.to_string()))?;
+                let width_u32 = u32::try_from(w).map_err(|_| {
+                    NodeError::Evaluation(ImageError::InvalidDimensions.to_string())
+                })?;
+                let height_u32 = u32::try_from(h).map_err(|_| {
+                    NodeError::Evaluation(ImageError::InvalidDimensions.to_string())
+                })?;
+                let mut area = 0.0_f64;
+                let mut pixels = Vec::with_capacity(matte.len().saturating_mul(4));
+                for m in matte {
+                    area += f64::from(m);
+                    pixels.extend_from_slice(&[m, m, m, m]);
+                }
+                let buf = ImageBuf {
+                    width: width_u32,
+                    height: height_u32,
+                    pixels,
+                };
                 Ok(vec![Value::Image(buf), Value::F64(area)])
             }
             CompKindTag::ApplyMask => {
@@ -628,10 +647,13 @@ pub fn comp_graph_to_nodegraph(graph: &CompGraph) -> Result<NgGraph, BridgeError
             }
             CompOp::OcioTransform { input, spec } => {
                 edges.push((*input, id, "in"));
-                (
-                    COMP_OCIO_TRANSFORM,
-                    vec![Value::Text(encode_color_pipeline_spec(spec))],
-                )
+                let encoded =
+                    encode_color_pipeline_spec(spec).map_err(|detail| BridgeError::BadParam {
+                        node: id,
+                        param: "spec".into(),
+                        detail,
+                    })?;
+                (COMP_OCIO_TRANSFORM, vec![Value::Text(encoded)])
             }
             CompOp::Lut3D {
                 input,
@@ -639,11 +661,16 @@ pub fn comp_graph_to_nodegraph(graph: &CompGraph) -> Result<NgGraph, BridgeError
                 interpolation,
             } => {
                 edges.push((*input, id, "in"));
+                let encoded = encode_lut3d_source(lut).map_err(|detail| BridgeError::BadParam {
+                    node: id,
+                    param: "lut".into(),
+                    detail,
+                })?;
                 (
                     COMP_LUT3D,
                     vec![
                         Value::Text(lut_interp_to_str(*interpolation).into()),
-                        Value::Text(encode_lut3d_source(lut)),
+                        Value::Text(encoded),
                     ],
                 )
             }
@@ -681,10 +708,16 @@ pub fn comp_graph_to_nodegraph(graph: &CompGraph) -> Result<NgGraph, BridgeError
                 height,
                 mask,
             } => {
+                let encoded_contour =
+                    encode_roto_contour(&mask.contour).map_err(|detail| BridgeError::BadParam {
+                        node: id,
+                        param: "contour".into(),
+                        detail,
+                    })?;
                 let mut ps = vec![
                     Value::Int(*width as i64),
                     Value::Int(*height as i64),
-                    Value::Text(encode_roto_contour(&mask.contour)),
+                    Value::Text(encoded_contour),
                     Value::F64(f64::from(mask.feather)),
                     Value::Bool(mask.invert),
                     Value::F64(f64::from(mask.opacity)),
@@ -736,11 +769,9 @@ pub fn comp_graph_to_document(graph: &CompGraph) -> Result<GraphDocument, Bridge
 
 /// Opens canonical schema-1 `.bsg` compositor graph text into a [`GraphDocument`].
 pub fn open_compositor_document(text: &str) -> Result<GraphDocument, BridgeError> {
-    Ok(GraphDocument::open(
-        text,
-        &NoAssets,
-        &register_compositor_kinds,
-    )?)
+    let doc = GraphDocument::open(text, &NoAssets, &register_compositor_kinds)?;
+    validate_graph_pixel_budget(doc.graph())?;
+    Ok(doc)
 }
 
 /// Opens canonical schema-1 `.bsg` compositor graph text with an external [`SourceLibrary`].
@@ -751,7 +782,9 @@ pub fn open_compositor_document_with_sources(
     let base = move |reg: &mut KindRegistry| {
         register_compositor_kinds_with_sources(reg, Arc::clone(&sources))
     };
-    Ok(GraphDocument::open(text, &NoAssets, &base)?)
+    let doc = GraphDocument::open(text, &NoAssets, &base)?;
+    validate_graph_pixel_budget(doc.graph())?;
+    Ok(doc)
 }
 
 /// Reconstructs a [`CompGraph`] from a [`nodegraph::document::GraphDocument`], preserving exact
@@ -781,6 +814,7 @@ pub fn nodegraph_to_comp_graph_with_sources(
     if graph.node_count() > max_nodes {
         return Err(BridgeError::NodeLimitExceeded);
     }
+    validate_graph_pixel_budget(graph)?;
 
     let mut comp = CompGraph::new(max_nodes);
     for (ng_id, node) in graph.nodes() {
@@ -799,6 +833,7 @@ pub fn eval_document_image(
     doc: &mut GraphDocument,
     node: NodeId,
 ) -> Result<ImageRgba, BridgeError> {
+    validate_graph_pixel_budget(doc.graph())?;
     let val = doc.evaluate(NgNodeId(node), "out")?;
     match val {
         Value::Image(buf) => image_buf_to_rgba(&buf).map_err(|e| BridgeError::CompGraph(e.into())),
@@ -808,6 +843,53 @@ pub fn eval_document_image(
             detail: format!("expected Image output, got {:?}", other.type_of()),
         }),
     }
+}
+
+fn validate_graph_pixel_budget(graph: &NgGraph) -> Result<(), BridgeError> {
+    let mut total_pixels: usize = 0;
+    for (ng_id, node) in graph.nodes() {
+        if node.type_name != COMP_SOURCE && node.type_name != COMP_ROTO_MASK {
+            continue;
+        }
+        let params: Vec<Value> = node.params.iter().map(|(_, v)| v.clone()).collect();
+        let w = param_usize(&params, 0, "width").map_err(|e| BridgeError::BadParam {
+            node: ng_id.0,
+            param: "width".into(),
+            detail: e.to_string(),
+        })?;
+        let h = param_usize(&params, 1, "height").map_err(|e| BridgeError::BadParam {
+            node: ng_id.0,
+            param: "height".into(),
+            detail: e.to_string(),
+        })?;
+        validate_mask_dims(w, h).map_err(|e| BridgeError::BadParam {
+            node: ng_id.0,
+            param: "dimensions".into(),
+            detail: format!("{w}x{h} exceeds per-image limit ({MAX_MASK_DIM}x{MAX_MASK_DIM}): {e}"),
+        })?;
+        let count = w.checked_mul(h).ok_or_else(|| BridgeError::BadParam {
+            node: ng_id.0,
+            param: "dimensions".into(),
+            detail: "pixel count overflow".into(),
+        })?;
+        total_pixels = total_pixels
+            .checked_add(count)
+            .ok_or_else(|| BridgeError::BadParam {
+                node: ng_id.0,
+                param: "dimensions".into(),
+                detail: format!("total graph pixel budget {MAX_BRIDGE_GRAPH_PIXELS} exceeded"),
+            })?;
+        if total_pixels > MAX_BRIDGE_GRAPH_PIXELS {
+            return Err(BridgeError::BadParam {
+                node: ng_id.0,
+                param: "dimensions".into(),
+                detail: format!(
+                    "total graph pixels {total_pixels} exceeds budget {MAX_BRIDGE_GRAPH_PIXELS}"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn node_to_comp_op(
@@ -937,6 +1019,9 @@ fn node_to_comp_op(
                 param_str(&params, 0, "mode").map_err(|e| bad_p("mode", e.to_string()))?;
             let mode = parse_merge_mode(mode_str).map_err(|e| bad_p("mode", e))?;
             let mix = param_f64(&params, 1, "mix").map_err(|e| bad_p("mix", e.to_string()))? as f32;
+            if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
+                return Err(bad_p("mix", format!("mix {mix} out of [0.0, 1.0]")));
+            }
             Ok(CompOp::Merge { bg, fg, mode, mix })
         }
         COMP_GAUSSIAN_BLUR => {
@@ -1006,6 +1091,9 @@ fn node_to_comp_op(
             let invert =
                 param_bool(&params, 1, "invert").map_err(|e| bad_p("invert", e.to_string()))?;
             let mix = param_f64(&params, 2, "mix").map_err(|e| bad_p("mix", e.to_string()))? as f32;
+            if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
+                return Err(bad_p("mix", format!("mix {mix} out of [0.0, 1.0]")));
+            }
             Ok(CompOp::ApplyMask {
                 input,
                 mask,
@@ -1340,9 +1428,14 @@ impl BinWriter {
     fn f64(&mut self, v: f64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
-    fn string(&mut self, s: &str) {
-        self.u32(s.len() as u32);
+    fn string(&mut self, s: &str) -> Result<(), String> {
+        if s.len() > MAX_CODEC_STR_LEN {
+            return Err("string exceeds codec length limit".into());
+        }
+        let len = u32::try_from(s.len()).map_err(|_| "string length exceeds u32".to_string())?;
+        self.u32(len);
         self.buf.extend_from_slice(s.as_bytes());
+        Ok(())
     }
     fn finish_b64u(self) -> String {
         b64u_encode(&self.buf)
@@ -1357,6 +1450,18 @@ struct BinReader<'a> {
 impl<'a> BinReader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+    fn ensure_remaining(&self, count: usize, stride: usize) -> Result<(), String> {
+        let needed = count
+            .checked_mul(stride)
+            .ok_or_else(|| "binary payload size overflow".to_string())?;
+        if self.remaining() < needed {
+            return Err("truncated binary payload".into());
+        }
+        Ok(())
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
@@ -1498,20 +1603,24 @@ fn decode_source_image(
     }
 }
 
-fn encode_roto_contour(contour: &RotoContour) -> String {
+fn encode_roto_contour(contour: &RotoContour) -> Result<String, String> {
     let mut w = BinWriter::new();
     match contour {
         RotoContour::Polygon(pts) => {
+            let n =
+                u32::try_from(pts.len()).map_err(|_| "contour length exceeds u32".to_string())?;
             w.u8(0);
-            w.u32(pts.len() as u32);
+            w.u32(n);
             for &[x, y] in pts {
                 w.f64(x);
                 w.f64(y);
             }
         }
         RotoContour::CubicBezier(verts) => {
+            let n =
+                u32::try_from(verts.len()).map_err(|_| "contour length exceeds u32".to_string())?;
             w.u8(1);
-            w.u32(verts.len() as u32);
+            w.u32(n);
             for v in verts {
                 w.f64(v.point[0]);
                 w.f64(v.point[1]);
@@ -1522,7 +1631,7 @@ fn encode_roto_contour(contour: &RotoContour) -> String {
             }
         }
     }
-    w.finish_b64u()
+    Ok(w.finish_b64u())
 }
 
 fn decode_roto_contour(text: &str) -> Result<RotoContour, String> {
@@ -1538,6 +1647,7 @@ fn decode_roto_contour(text: &str) -> Result<RotoContour, String> {
             if n < 3 {
                 return Err("polygon requires at least 3 vertices".into());
             }
+            r.ensure_remaining(n, 16)?;
             let mut pts = Vec::with_capacity(n);
             for _ in 0..n {
                 pts.push([r.f64()?, r.f64()?]);
@@ -1548,6 +1658,7 @@ fn decode_roto_contour(text: &str) -> Result<RotoContour, String> {
             if n < 2 {
                 return Err("cubic Bezier contour requires at least 2 vertices".into());
             }
+            r.ensure_remaining(n, 48)?;
             let mut verts = Vec::with_capacity(n);
             for _ in 0..n {
                 verts.push(BezierVertex {
@@ -1565,8 +1676,9 @@ fn decode_roto_contour(text: &str) -> Result<RotoContour, String> {
     Ok(contour)
 }
 
-fn write_cube_lut(w: &mut BinWriter, lut: &ColorLut3D) {
-    w.u32(lut.size as u32);
+fn write_cube_lut(w: &mut BinWriter, lut: &ColorLut3D) -> Result<(), String> {
+    let size = u32::try_from(lut.size).map_err(|_| "cube LUT size exceeds u32".to_string())?;
+    w.u32(size);
     for c in lut.domain_min {
         w.f64(c);
     }
@@ -1578,6 +1690,7 @@ fn write_cube_lut(w: &mut BinWriter, lut: &ColorLut3D) {
             w.f64(c);
         }
     }
+    Ok(())
 }
 
 fn read_cube_lut(r: &mut BinReader<'_>) -> Result<ColorLut3D, String> {
@@ -1588,6 +1701,7 @@ fn read_cube_lut(r: &mut BinReader<'_>) -> Result<ColorLut3D, String> {
     let domain_min = [r.f64()?, r.f64()?, r.f64()?];
     let domain_max = [r.f64()?, r.f64()?, r.f64()?];
     let count = size * size * size;
+    r.ensure_remaining(count, 24)?;
     let mut data = Vec::with_capacity(count);
     for _ in 0..count {
         data.push([r.f64()?, r.f64()?, r.f64()?]);
@@ -1650,6 +1764,7 @@ fn read_baked_lut(r: &mut BinReader<'_>) -> Result<BakedLut3D, String> {
         other => return Err(format!("unknown LUT domain tag {other}")),
     };
     let count = s * s * s;
+    r.ensure_remaining(count, 16)?;
     let mut data = Vec::with_capacity(count);
     for _ in 0..count {
         data.push([r.f32()?, r.f32()?, r.f32()?, r.f32()?]);
@@ -1661,19 +1776,19 @@ fn read_baked_lut(r: &mut BinReader<'_>) -> Result<BakedLut3D, String> {
     Ok(lut)
 }
 
-fn encode_lut3d_source(lut: &Lut3DSource) -> String {
+fn encode_lut3d_source(lut: &Lut3DSource) -> Result<String, String> {
     let mut w = BinWriter::new();
     match lut {
         Lut3DSource::Cube(c) => {
             w.u8(0);
-            write_cube_lut(&mut w, c);
+            write_cube_lut(&mut w, c)?;
         }
         Lut3DSource::Baked(b) => {
             w.u8(1);
             write_baked_lut(&mut w, b);
         }
     }
-    w.finish_b64u()
+    Ok(w.finish_b64u())
 }
 
 fn decode_lut3d_source(text: &str) -> Result<Lut3DSource, String> {
@@ -1688,12 +1803,12 @@ fn decode_lut3d_source(text: &str) -> Result<Lut3DSource, String> {
     Ok(src)
 }
 
-fn encode_color_pipeline_spec(spec: &ColorPipelineSpec) -> String {
+fn encode_color_pipeline_spec(spec: &ColorPipelineSpec) -> Result<String, String> {
     let mut w = BinWriter::new();
     match spec {
         ColorPipelineSpec::RustView(cfg) => {
             w.u8(0);
-            w.string(&cfg.config_id);
+            w.string(&cfg.config_id)?;
             w.u8(match cfg.working_space {
                 WorkingSpace::LinearSrgb => 0,
                 WorkingSpace::AcesCg => 1,
@@ -1706,7 +1821,7 @@ fn encode_color_pipeline_spec(spec: &ColorPipelineSpec) -> String {
             w.f64(cfg.exposure_stops);
             if let Some(lut) = &cfg.look_lut {
                 w.u8(1);
-                write_cube_lut(&mut w, lut);
+                write_cube_lut(&mut w, lut)?;
             } else {
                 w.u8(0);
             }
@@ -1719,10 +1834,10 @@ fn encode_color_pipeline_spec(spec: &ColorPipelineSpec) -> String {
             direction,
         } => {
             w.u8(1);
-            w.string(config_uri);
-            w.string(src_colorspace);
-            w.string(display);
-            w.string(view);
+            w.string(config_uri)?;
+            w.string(src_colorspace)?;
+            w.string(display)?;
+            w.string(view)?;
             w.u8(match direction {
                 TransformDirection::Forward => 0,
                 TransformDirection::Inverse => 1,
@@ -1734,9 +1849,9 @@ fn encode_color_pipeline_spec(spec: &ColorPipelineSpec) -> String {
             dst_colorspace,
         } => {
             w.u8(2);
-            w.string(config_uri);
-            w.string(src_colorspace);
-            w.string(dst_colorspace);
+            w.string(config_uri)?;
+            w.string(src_colorspace)?;
+            w.string(dst_colorspace)?;
         }
         ColorPipelineSpec::BakedLut3D { lut, tetrahedral } => {
             w.u8(3);
@@ -1745,10 +1860,10 @@ fn encode_color_pipeline_spec(spec: &ColorPipelineSpec) -> String {
         }
         ColorPipelineSpec::CubeLut3D(lut) => {
             w.u8(4);
-            write_cube_lut(&mut w, lut);
+            write_cube_lut(&mut w, lut)?;
         }
     }
-    w.finish_b64u()
+    Ok(w.finish_b64u())
 }
 
 fn decode_color_pipeline_spec(text: &str) -> Result<ColorPipelineSpec, String> {
