@@ -102,7 +102,6 @@ fn codec_registry_capabilities_policy_and_legacy_registration() {
         (CodecId::Video(VideoCodec::Ffv1), CodecDirection::Encode),
         (CodecId::Video(VideoCodec::Mjpeg), CodecDirection::Decode),
         (CodecId::Video(VideoCodec::Mjpeg), CodecDirection::Encode),
-        (CodecId::Video(VideoCodec::Vp9), CodecDirection::Decode),
         (CodecId::Video(VideoCodec::Vp8), CodecDirection::Decode),
         (CodecId::Audio(AudioCodec::Flac), CodecDirection::Decode),
         (CodecId::Audio(AudioCodec::Flac), CodecDirection::Encode),
@@ -163,6 +162,37 @@ fn codec_registry_capabilities_policy_and_legacy_registration() {
         vp9_default.attempts.last().unwrap().backend,
         CodecBackendId::FfmpegRoyaltyFree
     );
+    // Default VP9 decode is hardware-first (CODEC-design.md §2.4): NVDEC (WP-3) is selected when
+    // its live `cuvidGetDecoderCaps` probe reports VP9 support; otherwise FfmpegRoyaltyFree. The
+    // software VP9 decoder must stay available as the royalty-free fallback either way.
+    let vp9_rf_attempt = vp9_default
+        .attempts
+        .iter()
+        .find(|a| a.backend == CodecBackendId::FfmpegRoyaltyFree)
+        .expect("FfmpegRoyaltyFree VP9 attempt must be recorded");
+    assert_eq!(
+        vp9_rf_attempt.status,
+        BackendStatus::Available { hw: false }
+    );
+    let vp9_hw_available = vp9_default
+        .attempts
+        .iter()
+        .find(|a| matches!(a.status, BackendStatus::Available { hw: true }))
+        .map(|a| a.backend);
+    match vp9_hw_available {
+        Some(hw) => {
+            assert_eq!(
+                hw,
+                CodecBackendId::Nvdec,
+                "only NVDEC provides Linux VP9 HW decode today"
+            );
+            assert_eq!(vp9_default.selected, Some(CodecBackendId::Nvdec));
+        }
+        None => assert_eq!(
+            vp9_default.selected,
+            Some(CodecBackendId::FfmpegRoyaltyFree)
+        ),
+    }
     assert_eq!(vp9_sw.attempts.len(), 1);
     assert_eq!(
         vp9_sw.attempts[0].backend,

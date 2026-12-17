@@ -1,5 +1,9 @@
-//! Win32 viewer window backed by `window_input::desktop::DesktopWindow`.
-//! On non-Windows targets, exposes an explicit unsupported-platform error via `DesktopWindow`.
+//! Viewer window backed by `window_input::desktop::DesktopWindow`: Win32 on Windows, SDL3
+//! (Wayland/X11, or the `dummy` driver for headless tests) on Linux.
+//!
+//! Linux notes: SDL3 video is owned by the first thread that opens a window, so every `Window`
+//! of a process must be opened, pumped and dropped on that thread. [`Placement::OffScreen`] is
+//! refused (decision D3(a)); use [`Placement::Minimised`], which opens the window hidden.
 
 use crate::camera::FlyInput;
 use crate::framebuffer::Framebuffer;
@@ -18,8 +22,9 @@ pub enum Placement {
     /// Shown normally (takes focus, as any app window does).
     Normal,
     /// Shown far off every monitor and without activation: never steals focus and cannot be seen. For tests.
+    /// Windows only; Linux refuses it (use `Minimised`).
     OffScreen,
-    /// Shown minimised without activation: never steals focus.
+    /// Shown minimised without activation: never steals focus. On Linux the window is created hidden.
     Minimised,
 }
 
@@ -33,7 +38,7 @@ impl From<Placement> for DesktopPlacement {
     }
 }
 
-/// A Win32 viewer window backed by `window_input::desktop::DesktopWindow`.
+/// A desktop viewer window backed by `window_input::desktop::DesktopWindow`.
 pub struct Window {
     inner: DesktopWindow,
     closed: bool,
