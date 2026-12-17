@@ -2,6 +2,7 @@ use crate::board::{
     Geom2D, Layer, PadLayers, PadShape, PcbBoard, ResolvedPad, check_finite, check_pos_finite,
     dist_point_point, geom_distance,
 };
+use crate::copper_zone::compute_board_zone_fills;
 use crate::error::EdaError;
 use crate::schematic::NetId;
 
@@ -429,6 +430,71 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             radius: hole.drill_mm * 0.5,
             label,
         });
+    }
+
+    // Copper zones (poured regions + thermal-relief spokes)
+    if !board.copper_zones.is_empty() {
+        let filled_zones = compute_board_zone_fills(board, true)?;
+        for (z_idx, (zone, filled)) in board.copper_zones.iter().zip(filled_zones).enumerate() {
+            let layers = match zone.layer {
+                Layer::TopCopper => PadLayers::TopOnly,
+                Layer::BottomCopper => PadLayers::BottomOnly,
+            };
+            for (r_idx, rect) in filled.regions.iter().enumerate() {
+                let geom = rect.to_geom();
+                let edge_clear = geom.min_edge_clearance(board.width_mm, board.height_mm);
+                if edge_clear < rules.min_edge_clearance_mm - DRC_EPS {
+                    violations.push(DrcViolation {
+                        kind: DrcViolationKind::BoardEdgeClearance,
+                        layer: Some(zone.layer),
+                        location_mm: geom.center(),
+                        measured_mm: edge_clear,
+                        required_mm: rules.min_edge_clearance_mm,
+                        detail: format!(
+                            "copper zone #{z_idx} region #{r_idx} (net {}) edge clearance {edge_clear:.4} mm < {:.4} mm",
+                            zone.net_id.0, rules.min_edge_clearance_mm
+                        ),
+                    });
+                }
+                copper.push(CopperFeature {
+                    net_id: Some(zone.net_id),
+                    layers,
+                    geom,
+                    label: format!(
+                        "copper zone #{z_idx} region #{r_idx} (net {})",
+                        zone.net_id.0
+                    ),
+                    is_pad_idx: None,
+                });
+            }
+            for (s_idx, spoke) in filled.thermal_spokes.iter().enumerate() {
+                let geom = spoke.to_geom();
+                let edge_clear = geom.min_edge_clearance(board.width_mm, board.height_mm);
+                if edge_clear < rules.min_edge_clearance_mm - DRC_EPS {
+                    violations.push(DrcViolation {
+                        kind: DrcViolationKind::BoardEdgeClearance,
+                        layer: Some(zone.layer),
+                        location_mm: geom.center(),
+                        measured_mm: edge_clear,
+                        required_mm: rules.min_edge_clearance_mm,
+                        detail: format!(
+                            "copper zone #{z_idx} thermal spoke #{s_idx} (net {}) edge clearance {edge_clear:.4} mm < {:.4} mm",
+                            zone.net_id.0, rules.min_edge_clearance_mm
+                        ),
+                    });
+                }
+                copper.push(CopperFeature {
+                    net_id: Some(zone.net_id),
+                    layers,
+                    geom,
+                    label: format!(
+                        "copper zone #{z_idx} thermal spoke #{s_idx} (net {})",
+                        zone.net_id.0
+                    ),
+                    is_pad_idx: None,
+                });
+            }
+        }
     }
 
     // Keepout checks
