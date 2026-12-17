@@ -1,6 +1,6 @@
 use agent_api::{
     PermissionScope, PolicyBudget,
-    level_brief::{Edit, MAX_BYTES, Object, plan},
+    level_brief::{Edit, MAX_BYTES, Object, plan, plan_with_cost},
 };
 
 const COURSE: &str = "Create Alder Path
@@ -95,4 +95,44 @@ fn unknown_or_ambiguous_requests_are_refused_in_full() {
         assert!(parse(&text).is_err(), "accepted {text:?}");
     }
     assert!(parse(&"a".repeat(MAX_BYTES + 1)).is_err());
+}
+
+#[test]
+fn plan_cost_counts_expanded_rows_and_matches_the_minimum_budget() {
+    // Create, Start, 4 crystals, Move, Paint, Sprint, 2 x Play = 11 commands.
+    let (p, cost) = plan_with_cost(
+        COURSE,
+        PermissionScope::SceneMutate,
+        &PolicyBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(cost, 11);
+    assert_eq!(
+        p,
+        plan(
+            COURSE,
+            PermissionScope::SceneMutate,
+            &PolicyBudget::default()
+        )
+        .unwrap()
+    );
+    let exact = PolicyBudget {
+        max_commands: cost,
+        ..PolicyBudget::default()
+    };
+    assert_eq!(
+        plan_with_cost(COURSE, PermissionScope::SceneMutate, &exact)
+            .unwrap()
+            .1,
+        cost
+    );
+    let short = PolicyBudget {
+        max_commands: cost - 1,
+        ..PolicyBudget::default()
+    };
+    assert!(
+        plan_with_cost(COURSE, PermissionScope::SceneMutate, &short)
+            .unwrap_err()
+            .contains("command budget")
+    );
 }

@@ -4,7 +4,7 @@ Broadsword's renderer, Stage 4 of the development plan. The Lambert path uses on
 
 All drawing happens in software, into an in-memory framebuffer. Because of that:
 - **tests can see the output:** they compare rendered frames byte for byte against golden images;
-- **a window is only a viewer:** a small Win32 window displays the framebuffer.
+- **a window is only a viewer:** a small Win32 window (an SDL3 window on Linux) displays the framebuffer.
 
 Build and test it only through Broadsword: `broadsword test render`.
 
