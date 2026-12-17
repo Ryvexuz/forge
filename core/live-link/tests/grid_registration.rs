@@ -776,9 +776,15 @@ fn constructors_reject_oversized_dimensions_and_collapsing_cell_centers() {
         Err(LevelError::OutOfRange(_))
     ));
 
-    // Representable spacing at 1e16 (spacing 4.0 > ULP 2.0) succeeds with strictly increasing centers.
-    let ok_large = GridRegistration::new(4, 3, 1e16, 1e16, 4.0, 96.0)
-        .expect("representable large-origin grid succeeds");
+    // Spacing 4.0 at 1e16 has distinct cell centers but ULP 2.0 (50% cell distortion), so it is rejected.
+    assert!(matches!(
+        GridRegistration::new(4, 3, 1e16, 1e16, 4.0, 96.0),
+        Err(LevelError::OutOfRange(_))
+    ));
+
+    // Undistorted large-origin grids (ULP / cell_size <= 1e-6) succeed with strictly increasing centers.
+    let ok_large = GridRegistration::new(4, 3, 1e16, 1e16, 1e7, 96.0)
+        .expect("undistorted large-origin grid succeeds");
     for col in 0..3 {
         let a = ok_large.cell_center_source_xy(col, 0).unwrap();
         let b = ok_large.cell_center_source_xy(col + 1, 0).unwrap();
@@ -866,5 +872,284 @@ cellsize 25
     assert!(matches!(
         PlayableLevel::from_esri_ascii_dem_with_registration("wide", &wide_row, 96.0, 11.0),
         Err(LevelError::Malformed(_))
+    ));
+}
+
+#[test]
+fn rejects_distorted_large_origin_spacing_and_preserves_accurate_large_origin_ramps() {
+    // Reproduces AR-G605b blocking #1: 4x2 ramp [0, 1, 2, 3], X origin 1e16, spacing 3,
+    // world size 96, height scale 3. At 1e16, f64 ULP is 2.0 so centers round to
+    // 1e16 + {0, 4, 6, 8}, previously mapping col 1 to level X = 0 (height 1.5) instead of -16 (height 1).
+    let distorted_center_dem = "\
+ncols 4
+nrows 2
+xllcenter 1e16
+yllcenter 0
+cellsize 3
+0 1 2 3
+0 1 2 3
+";
+    assert!(matches!(
+        PlayableLevel::from_esri_ascii_dem_with_registration(
+            "distorted_center",
+            distorted_center_dem,
+            96.0,
+            3.0,
+        ),
+        Err(LevelError::OutOfRange(_))
+    ));
+
+    let distorted_corner_dem = "\
+ncols 4
+nrows 2
+xllcorner 1e16
+yllcorner 0
+cellsize 3
+0 1 2 3
+0 1 2 3
+";
+    assert!(matches!(
+        PlayableLevel::from_esri_ascii_dem_with_registration(
+            "distorted_corner",
+            distorted_corner_dem,
+            96.0,
+            3.0,
+        ),
+        Err(LevelError::OutOfRange(_))
+    ));
+
+    // Direct constructors reject distorted spacing on X, Y, and negative large origins,
+    // including cases where centers are distinct but sub-cell spacing is quantized.
+    for (x, y, spacing) in [
+        (1e16, 0.0, 3.0),
+        (1e16, 0.0, 4.0),
+        (1e16, 0.0, 100.0),
+        (0.0, 1e16, 3.0),
+        (-1e16, 0.0, 3.0),
+    ] {
+        assert!(
+            matches!(
+                GridRegistration::new(4, 2, x, y, spacing, 96.0),
+                Err(LevelError::OutOfRange(_))
+            ),
+            "expected distorted spacing rejection for origin=({x}, {y}), cellsize={spacing}"
+        );
+    }
+
+    // Realistic UTM-scale coordinates (10,000 km northing, 3 m spacing) map every column
+    // and interior point to exact level X and ramp heights.
+    let utm_dem = "\
+ncols 4
+nrows 2
+xllcenter 500000
+yllcenter 10000000
+cellsize 3
+0 1 2 3
+0 1 2 3
+";
+    let (utm_level, utm_reg) =
+        PlayableLevel::from_esri_ascii_dem_with_registration("utm_ramp", utm_dem, 96.0, 3.0)
+            .expect("UTM-scale ramp succeeds");
+    let col1_src = utm_reg.cell_center_source_xy(1, 0).unwrap();
+    let col1 = utm_reg
+        .locate_source_on_level(&utm_level, col1_src)
+        .unwrap();
+    assert_pair_close(col1.level_xz, [-16.0, -48.0], 1e-9, "UTM col 1");
+    assert!(
+        (col1.height - 1.0).abs() < 1e-5,
+        "UTM col 1 expected height 1.0, got {}",
+        col1.height
+    );
+    assert_pair_close(
+        utm_reg.level_xz_to_source(col1.level_xz).unwrap(),
+        col1_src,
+        1e-7,
+        "UTM col 1 inverse",
+    );
+
+    // Huge origin with proportional spacing (ULP / cell_size = 2e-7 <= 1e-6) remains accurate.
+    let large_proportional_dem = "\
+ncols 4
+nrows 2
+xllcenter 1e16
+yllcenter 1e16
+cellsize 1e7
+0 1 2 3
+0 1 2 3
+";
+    let (large_level, large_reg) = PlayableLevel::from_esri_ascii_dem_with_registration(
+        "large_proportional",
+        large_proportional_dem,
+        96.0,
+        3.0,
+    )
+    .expect("large-origin proportional-spacing ramp succeeds");
+    let large_col1_src = large_reg.cell_center_source_xy(1, 0).unwrap();
+    let large_col1 = large_reg
+        .locate_source_on_level(&large_level, large_col1_src)
+        .unwrap();
+    assert_pair_close(large_col1.level_xz, [-16.0, -48.0], 1e-9, "large col 1");
+    assert!(
+        (large_col1.height - 1.0).abs() < 1e-5,
+        "large col 1 expected height 1.0, got {}",
+        large_col1.height
+    );
+    let large_mid = large_reg
+        .locate_source_on_level(&large_level, [1e16 + 1.5e7, 1e16 + 0.5e7])
+        .unwrap();
+    assert_pair_close(large_mid.level_xz, [0.0, 0.0], 1e-9, "large midpoint");
+    assert!((large_mid.height - 1.5).abs() < 1e-5);
+}
+
+#[test]
+fn retained_registration_survives_bslevel_world_size_rounding_while_enforcing_actual_bounds() {
+    // Reproduces AR-G605b blocking #2: 4.0000005_f32 serializes in BSLEVEL 1 as 4.000000,
+    // reopening with terrain_world_size == 4.0_f32.
+    let world_size = 4.0000005_f32;
+    let (level, reg) = PlayableLevel::from_esri_ascii_dem_with_registration(
+        "reopen_round",
+        FOUR_BY_THREE_CORNER_ASC,
+        world_size,
+        11.0,
+    )
+    .expect("import with 4.0000005_f32 world size");
+    assert_eq!(level.terrain_world_size, world_size);
+    assert_eq!(reg.world_size(), world_size);
+
+    let encoded = level.to_text().expect("serialize BSLEVEL 1");
+    assert!(
+        encoded.contains("world,reopen_round,4.000000,"),
+        "expected BSLEVEL 1 to round world_size to 4.000000, got:\n{encoded}"
+    );
+
+    let scratch = foundation::native::resolve_scratch_dir(None);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let level_path = scratch.join(format!(
+        "grid-reg-round-{}-{nonce}.bslevel",
+        std::process::id()
+    ));
+    level.save_to_path(&level_path).expect("save BSLEVEL 1");
+    let reopened = PlayableLevel::load_from_path(&level_path).expect("reopen BSLEVEL 1");
+    std::fs::remove_file(&level_path).unwrap();
+    assert_eq!(reopened.terrain_world_size, 4.0_f32);
+    assert_ne!(reopened.terrain_world_size, reg.world_size());
+
+    // Retained registration succeeds for center, interior, and reopened-boundary sampling.
+    let center_h = reg
+        .sample_level_height_at_level_xz(&reopened, [0.0, 0.0])
+        .expect("center sampling succeeds on reopened level");
+    assert!(
+        (center_h - 5.5).abs() < 1e-5,
+        "expected center height 5.5, got {center_h}"
+    );
+
+    let nw_h = reg
+        .sample_level_height_at_level_xz(&reopened, [-2.0, -2.0])
+        .expect("NW reopened boundary succeeds");
+    let se_h = reg
+        .sample_level_height_at_level_xz(&reopened, [2.0, 2.0])
+        .expect("SE reopened boundary succeeds");
+    assert!((nw_h - 0.0).abs() < 1e-5);
+    assert!((se_h - 11.0).abs() < 1e-5);
+
+    // Actual reopened terrain bounds [-2.0, +2.0] are strictly enforced: the unserialized
+    // half-extent from reg.world_size() (4.0000005 / 2 > 2.0) is rejected on every side.
+    let unserialized_half = f64::from(reg.world_size()) * 0.5;
+    assert!(unserialized_half > 2.0);
+    for oob in [
+        [unserialized_half, 0.0],
+        [-unserialized_half, 0.0],
+        [0.0, unserialized_half],
+        [0.0, -unserialized_half],
+    ] {
+        assert!(
+            matches!(
+                reg.sample_level_height_at_level_xz(&reopened, oob),
+                Err(LevelError::OutOfRange(_))
+            ),
+            "reopened level must reject OOB point {oob:?} outside [-2.0, 2.0]"
+        );
+    }
+
+    // locate_source_on_level and sample_level_height_at_source map onto reopened's actual extent.
+    let nw = reg
+        .locate_source_on_level(&reopened, [112.5, 262.5])
+        .expect("locate NW on reopened level");
+    let se = reg
+        .locate_source_on_level(&reopened, [187.5, 212.5])
+        .expect("locate SE on reopened level");
+    let mid = reg
+        .locate_source_on_level(&reopened, [137.5, 237.5])
+        .expect("locate interior on reopened level");
+    assert_eq!(nw.level_xz, [-2.0, -2.0]);
+    assert_eq!(se.level_xz, [2.0, 2.0]);
+    assert_pair_close(mid.level_xz, [-2.0 / 3.0, 0.0], 1e-12, "reopened mid xz");
+    assert!((nw.height - 0.0).abs() < 1e-5);
+    assert!((se.height - 11.0).abs() < 1e-5);
+    assert!((mid.height - 5.0).abs() < 1e-5);
+    assert!(
+        reg.sample_level_height_at_level_xz(&reopened, se.level_xz)
+            .is_ok()
+    );
+    assert!(
+        (reg.sample_level_height_at_source(&reopened, [137.5, 237.5])
+            .unwrap()
+            - 5.0)
+            .abs()
+            < 1e-5
+    );
+
+    // Round-up serialization case (1.0000006_f32 -> "1.000001" -> 1.000001_f32 > original).
+    let round_up_ws = 1.0000006_f32;
+    let (up_level, up_reg) = PlayableLevel::from_esri_ascii_dem_with_registration(
+        "reopen_round_up",
+        FOUR_BY_THREE_CORNER_ASC,
+        round_up_ws,
+        11.0,
+    )
+    .unwrap();
+    let up_reopened = PlayableLevel::from_text(&up_level.to_text().unwrap()).unwrap();
+    assert!(up_reopened.terrain_world_size > up_reg.world_size());
+    let up_half = f64::from(up_reopened.terrain_world_size) * 0.5;
+    assert!(
+        up_reg
+            .sample_level_height_at_level_xz(&up_reopened, [0.0, 0.0])
+            .is_ok()
+    );
+    assert!(
+        up_reg
+            .sample_level_height_at_level_xz(&up_reopened, [up_half, 0.0])
+            .is_ok()
+    );
+    assert!(matches!(
+        up_reg.sample_level_height_at_level_xz(&up_reopened, [up_half.next_up(), 0.0]),
+        Err(LevelError::OutOfRange(_))
+    ));
+    let up_se = up_reg
+        .locate_source_on_level(&up_reopened, [187.5, 212.5])
+        .unwrap();
+    assert_eq!(up_se.level_xz, [up_half, up_half]);
+
+    // Non-matching world sizes remain strictly rejected.
+    for bad_ws in [3.999999_f32, 4.000001_f32, 3.9995_f32] {
+        let mut wrong = reopened.clone();
+        wrong.terrain_world_size = bad_ws;
+        assert!(
+            matches!(
+                reg.sample_level_height_at_level_xz(&wrong, [0.0, 0.0]),
+                Err(LevelError::OutOfRange(_))
+            ),
+            "expected mismatch rejection for level terrain_world_size={bad_ws}"
+        );
+    }
+    let exact_four_reg = GridRegistration::from_lower_left_corner(4, 3, 100.0, 200.0, 25.0, 4.0)
+        .expect("exact 4.0 registration");
+    assert!(matches!(
+        exact_four_reg.sample_level_height_at_level_xz(&level, [0.0, 0.0]),
+        Err(LevelError::OutOfRange(_))
     ));
 }

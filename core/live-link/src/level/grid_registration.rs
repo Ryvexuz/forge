@@ -12,6 +12,10 @@ use super::{
 };
 
 const MAX_DEM_DIMENSION: usize = 2048;
+/// Maximum allowed ratio of `f64` ULP at the axis coordinate magnitude to `cell_size`.
+/// Keeps every represented cell center, adjacent step, and sub-cell interpolation faithful
+/// to at least 1e-6 of a cell while allowing real-world projected coordinates (e.g. UTM).
+const MAX_AXIS_ULP_TO_CELL_RATIO: f64 = 1e-6;
 
 /// A source landmark mapped into portable level coordinates with its sampled heightfield elevation.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -342,7 +346,7 @@ impl GridRegistration {
                 "level terrain_world_size must be finite and > 0".into(),
             ));
         }
-        if level.terrain_world_size != self.world_size {
+        if !world_size_matches_level(self.world_size, level.terrain_world_size) {
             return Err(LevelError::OutOfRange(format!(
                 "level terrain_world_size {} does not match registration world_size {}",
                 level.terrain_world_size, self.world_size
@@ -353,6 +357,21 @@ impl GridRegistration {
             .as_ref()
             .ok_or_else(|| LevelError::Malformed("level has no heightfield".into()))
     }
+}
+
+fn world_size_matches_level(expected: f32, actual: f32) -> bool {
+    if actual == expected {
+        return true;
+    }
+    // BSLEVEL 1 formats terrain_world_size with `{:.6}`, which can round values < 16.0
+    // (e.g. `4.0000005_f32` -> `"4.000000"` -> `4.0_f32`). Accept the exact serialized
+    // round-trip value while sampling methods still enforce `level.terrain_world_size`.
+    bslevel_serialized_f32(expected).is_some_and(|rounded| actual == rounded)
+}
+
+fn bslevel_serialized_f32(value: f32) -> Option<f32> {
+    let parsed: f32 = format!("{value:.6}").parse().ok()?;
+    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
 }
 
 fn validate_axis_centers(
@@ -371,6 +390,14 @@ fn validate_axis_centers(
     if !max.is_finite() {
         return Err(LevelError::NonFinite(format!(
             "grid {axis} sample-center extent"
+        )));
+    }
+    let max_abs = origin.abs().max(max.abs());
+    let ulp = max_abs.next_up() - max_abs;
+    let ulp_ratio = ulp / cell_size;
+    if !ulp_ratio.is_finite() || ulp_ratio > MAX_AXIS_ULP_TO_CELL_RATIO {
+        return Err(LevelError::OutOfRange(format!(
+            "grid {axis} spacing {cell_size} loses precision relative to origin {origin} (ulp {ulp})"
         )));
     }
     let mut prev = origin;
