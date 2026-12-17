@@ -2,6 +2,7 @@
 
 pub mod audio_fx;
 pub mod manifest;
+pub mod physics;
 pub mod play;
 pub mod win32_game;
 

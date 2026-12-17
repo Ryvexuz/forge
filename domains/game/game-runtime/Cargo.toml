@@ -13,6 +13,7 @@ live-link = { path = "../../../core/live-link" }
 agent-api = { path = "../../../core/agent-api" }
 mediaio = { path = "../../../platform/mediaio" }
 window-input = { path = "../../../platform/window-input" }
+rapier3d = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 audio-device = { path = "../../../platform/audio-device" }

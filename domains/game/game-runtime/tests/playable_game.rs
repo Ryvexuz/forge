@@ -80,8 +80,13 @@ fn game_runtime_respects_adr0004_and_zero_external_deps() {
 
     assert!(!deps.is_empty(), "expected core/* dependencies in Cargo.toml");
     for (name, rhs) in &deps {
+        // GAP2-11 (4.1): the replaceable `physics::RapierPhysicsWorld` uses the workspace-pinned
+        // Apache-2.0 `rapier3d` directly. That exact line is the only registry dependency allowed.
+        let approved_registry = name == "rapier3d" && rhs == "{ workspace = true }";
         assert!(
-            rhs.contains("path = \"../../../core/") || rhs.contains("path = \"../../../platform/"),
+            approved_registry
+                || rhs.contains("path = \"../../../core/")
+                || rhs.contains("path = \"../../../platform/"),
             "ADR 0005 & zero-registry violation for dependency `{name}` = `{rhs}`"
         );
         assert!(
