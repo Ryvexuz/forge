@@ -191,6 +191,14 @@ pub struct DapVariable {
     pub evaluate_name: Option<String>,
 }
 
+/// Result of a DAP `evaluate` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DapEvaluateResult {
+    pub result: String,
+    pub var_type: Option<String>,
+    pub variables_reference: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DapStoppedBody {
     pub reason: String,
@@ -757,6 +765,73 @@ impl LldbDapClient {
         args.insert("threadId".to_string(), JsonValue::Int(thread_id as i64));
         let seq = self.send_request("next", Some(JsonValue::Object(args)))?;
         let resp = self.wait_for_response(seq, "next", self.timeout)?;
+        ensure_success(&resp)
+    }
+
+    /// Requests one source-level step into the call on the current line (DAP `stepIn`).
+    pub fn step_in(&mut self, thread_id: u64) -> Result<(), LldbDapError> {
+        self.thread_request("stepIn", thread_id)
+    }
+
+    /// Requests a step out of the current function to its caller (DAP `stepOut`).
+    pub fn step_out(&mut self, thread_id: u64) -> Result<(), LldbDapError> {
+        self.thread_request("stepOut", thread_id)
+    }
+
+    /// Asks the adapter to suspend the running target (DAP `pause`). The stop arrives
+    /// later as a `stopped` event, normally with reason `pause`.
+    pub fn pause(&mut self, thread_id: u64) -> Result<(), LldbDapError> {
+        self.thread_request("pause", thread_id)
+    }
+
+    /// Evaluates `expression` in `context` (`watch`, `repl`, `hover`, ...), optionally
+    /// in the scope of `frame_id` (DAP `evaluate`).
+    pub fn evaluate(
+        &mut self,
+        expression: &str,
+        frame_id: Option<u64>,
+        context: &str,
+    ) -> Result<DapEvaluateResult, LldbDapError> {
+        let mut args = BTreeMap::new();
+        args.insert(
+            "expression".to_string(),
+            JsonValue::String(expression.to_string()),
+        );
+        args.insert("context".to_string(), JsonValue::String(context.to_string()));
+        if let Some(frame_id) = frame_id {
+            args.insert("frameId".to_string(), JsonValue::Int(frame_id as i64));
+        }
+        let seq = self.send_request("evaluate", Some(JsonValue::Object(args)))?;
+        let resp = self.wait_for_response(seq, "evaluate", self.timeout)?;
+        ensure_success(&resp)?;
+        let result = resp
+            .body
+            .get("result")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| LldbDapError::Protocol("evaluate response missing result".into()))?
+            .to_string();
+        let var_type = resp
+            .body
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let variables_reference = resp
+            .body
+            .get("variablesReference")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        Ok(DapEvaluateResult {
+            result,
+            var_type,
+            variables_reference,
+        })
+    }
+
+    fn thread_request(&mut self, command: &str, thread_id: u64) -> Result<(), LldbDapError> {
+        let mut args = BTreeMap::new();
+        args.insert("threadId".to_string(), JsonValue::Int(thread_id as i64));
+        let seq = self.send_request(command, Some(JsonValue::Object(args)))?;
+        let resp = self.wait_for_response(seq, command, self.timeout)?;
         ensure_success(&resp)
     }
 

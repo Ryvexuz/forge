@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::EdaError;
-use crate::schematic::{NetId, Netlist, PinRef};
+use crate::schematic::{NetId, Netlist, PinRef, Schematic};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
@@ -160,6 +160,19 @@ pub struct Via {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MountingHole {
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub drill_mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentMetadata {
+    pub footprint: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PcbBoard {
     pub width_mm: f64,
     pub height_mm: f64,
@@ -168,6 +181,8 @@ pub struct PcbBoard {
     pub keepouts: Vec<KeepoutZone>,
     pub traces: Vec<TraceSegment>,
     pub vias: Vec<Via>,
+    pub mounting_holes: Vec<MountingHole>,
+    pub component_metadata: BTreeMap<String, ComponentMetadata>,
 }
 
 impl PcbBoard {
@@ -182,6 +197,8 @@ impl PcbBoard {
             keepouts: Vec::new(),
             traces: Vec::new(),
             vias: Vec::new(),
+            mounting_holes: Vec::new(),
+            component_metadata: BTreeMap::new(),
         })
     }
 
@@ -192,11 +209,7 @@ impl PcbBoard {
                 "placement refdes cannot be empty",
             ));
         }
-        if self
-            .placements
-            .iter()
-            .any(|p| p.refdes == placement.refdes)
-        {
+        if self.placements.iter().any(|p| p.refdes == placement.refdes) {
             return Err(EdaError::invalid_input(
                 "PcbBoard::add_placement",
                 format!("duplicate placement refdes `{}`", placement.refdes),
@@ -211,7 +224,10 @@ impl PcbBoard {
             if pad.pin.trim().is_empty() {
                 return Err(EdaError::invalid_input(
                     "PcbBoard::add_placement",
-                    format!("placement `{}` has pad with empty pin name", placement.refdes),
+                    format!(
+                        "placement `{}` has pad with empty pin name",
+                        placement.refdes
+                    ),
                 ));
             }
             if !seen_pins.insert(pad.pin.as_str()) {
@@ -254,12 +270,46 @@ impl PcbBoard {
         Ok(())
     }
 
+    pub fn add_mounting_hole(&mut self, hole: MountingHole) -> Result<(), EdaError> {
+        check_finite(hole.x_mm, "mounting_hole.x_mm")?;
+        check_finite(hole.y_mm, "mounting_hole.y_mm")?;
+        check_pos_finite(hole.drill_mm, "mounting_hole.drill_mm")?;
+        self.mounting_holes.push(hole);
+        Ok(())
+    }
+
+    pub fn set_component_metadata(
+        &mut self,
+        refdes: impl Into<String>,
+        footprint: impl Into<String>,
+        value: impl Into<String>,
+    ) {
+        self.component_metadata.insert(
+            refdes.into(),
+            ComponentMetadata {
+                footprint: footprint.into(),
+                value: value.into(),
+            },
+        );
+    }
+
+    pub fn attach_schematic_metadata(&mut self, schematic: &Schematic) {
+        for comp in &schematic.components {
+            self.set_component_metadata(
+                comp.refdes.clone(),
+                comp.footprint.clone(),
+                comp.value.clone(),
+            );
+        }
+    }
+
     pub fn resolved_pads(&self) -> Result<Vec<ResolvedPad>, EdaError> {
         self.validate_net_ownership()?;
         let mut out = Vec::new();
         let mut seen_refdes = BTreeSet::new();
         for placement in &self.placements {
-            if placement.refdes.trim().is_empty() || !seen_refdes.insert(placement.refdes.as_str()) {
+            if placement.refdes.trim().is_empty() || !seen_refdes.insert(placement.refdes.as_str())
+            {
                 return Err(EdaError::invalid_input(
                     "PcbBoard::resolved_pads",
                     format!("empty or duplicate placement refdes `{}`", placement.refdes),
@@ -311,21 +361,31 @@ impl PcbBoard {
         let mut names = BTreeSet::new();
         let mut pins = BTreeSet::new();
         for net in &self.netlist.nets {
-            if !ids.insert(net.id) || net.name.trim().is_empty() || !names.insert(&net.name)
+            if !ids.insert(net.id)
+                || net.name.trim().is_empty()
+                || !names.insert(&net.name)
                 || net.pins.len() < 2
             {
                 return Err(invalid(format!("invalid or duplicate net `{}`", net.name)));
             }
             for pin in &net.pins {
                 if !pins.insert(pin) || self.netlist.pin_to_net.get(pin) != Some(&net.id) {
-                    return Err(invalid(format!("inconsistent owner for {}.{}", pin.refdes, pin.pin)));
+                    return Err(invalid(format!(
+                        "inconsistent owner for {}.{}",
+                        pin.refdes, pin.pin
+                    )));
                 }
             }
         }
         if pins.len() != self.netlist.pin_to_net.len() {
             return Err(invalid("pin index contains undeclared pins".to_string()));
         }
-        for id in self.traces.iter().map(|t| t.net_id).chain(self.vias.iter().map(|v| v.net_id)) {
+        for id in self
+            .traces
+            .iter()
+            .map(|t| t.net_id)
+            .chain(self.vias.iter().map(|v| v.net_id))
+        {
             if !ids.contains(&id) {
                 return Err(invalid(format!("copper references unknown net {}", id.0)));
             }
@@ -401,8 +461,11 @@ pub(crate) enum Geom2D {
 
 impl Geom2D {
     pub(crate) fn from_pad(pad: &ResolvedPad) -> Self {
-        let c = [pad.x_mm, pad.y_mm];
-        match pad.shape {
+        Self::from_pad_shape([pad.x_mm, pad.y_mm], pad.shape)
+    }
+
+    pub(crate) fn from_pad_shape(c: [f64; 2], shape: PadShape) -> Self {
+        match shape {
             PadShape::Circle { diameter_mm } => Self::Disk {
                 center: c,
                 radius: diameter_mm * 0.5,
@@ -535,12 +598,7 @@ pub(crate) fn segments_intersect(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [
     false
 }
 
-pub(crate) fn dist_segment_segment(
-    a1: [f64; 2],
-    a2: [f64; 2],
-    b1: [f64; 2],
-    b2: [f64; 2],
-) -> f64 {
+pub(crate) fn dist_segment_segment(a1: [f64; 2], a2: [f64; 2], b1: [f64; 2], b2: [f64; 2]) -> f64 {
     if segments_intersect(a1, a2, b1, b2) {
         return 0.0;
     }
@@ -656,31 +714,19 @@ pub(crate) fn geom_distance(g1: Geom2D, g2: Geom2D) -> f64 {
                 center: c,
                 radius: r1,
             },
-            Geom2D::Capsule {
-                a,
-                b,
-                radius: r2,
-            },
+            Geom2D::Capsule { a, b, radius: r2 },
         )
         | (
-            Geom2D::Capsule {
-                a,
-                b,
-                radius: r2,
-            },
+            Geom2D::Capsule { a, b, radius: r2 },
             Geom2D::Disk {
                 center: c,
                 radius: r1,
             },
         ) => dist_point_segment(c, a, b) - r1 - r2,
-        (
-            Geom2D::Disk { center, radius },
-            Geom2D::Rect { min, max },
-        )
-        | (
-            Geom2D::Rect { min, max },
-            Geom2D::Disk { center, radius },
-        ) => dist_point_aabb(center, min, max) - radius,
+        (Geom2D::Disk { center, radius }, Geom2D::Rect { min, max })
+        | (Geom2D::Rect { min, max }, Geom2D::Disk { center, radius }) => {
+            dist_point_aabb(center, min, max) - radius
+        }
         (
             Geom2D::Capsule {
                 a: a1,
@@ -693,14 +739,10 @@ pub(crate) fn geom_distance(g1: Geom2D, g2: Geom2D) -> f64 {
                 radius: r2,
             },
         ) => dist_segment_segment(a1, b1, a2, b2) - r1 - r2,
-        (
-            Geom2D::Capsule { a, b, radius },
-            Geom2D::Rect { min, max },
-        )
-        | (
-            Geom2D::Rect { min, max },
-            Geom2D::Capsule { a, b, radius },
-        ) => dist_segment_aabb(a, b, min, max) - radius,
+        (Geom2D::Capsule { a, b, radius }, Geom2D::Rect { min, max })
+        | (Geom2D::Rect { min, max }, Geom2D::Capsule { a, b, radius }) => {
+            dist_segment_aabb(a, b, min, max) - radius
+        }
         (
             Geom2D::Rect {
                 min: min1,
@@ -718,7 +760,7 @@ pub(crate) fn geom_distance(g1: Geom2D, g2: Geom2D) -> f64 {
 mod tests {
     use super::*;
     use crate::schematic::{
-        compile_netlist, PinDirection, Schematic, SchematicComponent, SchematicNet, SchematicPin,
+        PinDirection, Schematic, SchematicComponent, SchematicNet, SchematicPin, compile_netlist,
     };
 
     #[test]
@@ -765,16 +807,18 @@ mod tests {
 
         let mut board = PcbBoard::new(40.0, 30.0, netlist).unwrap();
         // Placement near edge and invalid rotation test
-        assert!(board
-            .add_placement(FootprintPlacement {
-                refdes: "BAD".to_string(),
-                x_mm: 5.0,
-                y_mm: 5.0,
-                rotation_deg: 45.0,
-                side: Layer::TopCopper,
-                pads: vec![],
-            })
-            .is_err());
+        assert!(
+            board
+                .add_placement(FootprintPlacement {
+                    refdes: "BAD".to_string(),
+                    x_mm: 5.0,
+                    y_mm: 5.0,
+                    rotation_deg: 45.0,
+                    side: Layer::TopCopper,
+                    pads: vec![],
+                })
+                .is_err()
+        );
 
         board
             .add_placement(FootprintPlacement {
