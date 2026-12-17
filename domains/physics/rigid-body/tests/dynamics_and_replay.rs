@@ -230,21 +230,138 @@ fn replay_same_inputs_identical() {
     }
     #[cfg(unix)]
     {
+        struct GrandchildCleanupGuard {
+            pid_file: PathBuf,
+            pid: Option<u32>,
+        }
+        impl Drop for GrandchildCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.pid {
+                    let pid_str = pid.to_string();
+                    let _ = Command::new("/bin/sh")
+                        .args([
+                            "-c",
+                            "kill -KILL \"$1\" 2>/dev/null || true",
+                            "sh",
+                            &pid_str,
+                        ])
+                        .status();
+                }
+                let _ = fs::remove_file(&self.pid_file);
+            }
+        }
+
+        let unique_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid_file = std::env::temp_dir().join(format!(
+            "rigid_body_grandchild_pipe_{}_{}.pid",
+            std::process::id(),
+            unique_ns
+        ));
+        let mut cleanup_guard = GrandchildCleanupGuard {
+            pid_file: pid_file.clone(),
+            pid: None,
+        };
+        let pid_file_str = pid_file
+            .to_str()
+            .expect("temp pid file path is valid UTF-8");
         let sh_exe = std::path::Path::new("/bin/sh");
-        let args_hang = ["-c", "sleep 3 & exit 0"];
+        let args_hang = [
+            "-c",
+            "sleep 30 & printf '%d\\n' \"$!\" > \"$1\"; exit 0",
+            "sh",
+            pid_file_str,
+        ];
         let args_ok = ["-c", "exit 0"];
         let hang_t0 = Instant::now();
         let hang_res =
             compare_probe_streams(sh_exe, &args_hang, &args_ok, &crate_root, 1, 2, &settings);
         let hang_elapsed = hang_t0.elapsed();
-        assert!(
-            matches!(hang_res, Err(PhysicsError::ProcessFailure { .. })),
-            "grandchild pipe retention must return ProcessFailure, got {hang_res:?}"
-        );
+
+        let parsed_pid = fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&p| p > 0);
+        let pid_alive = parsed_pid.is_some_and(|pid| {
+            let pid_str = pid.to_string();
+            Command::new("/bin/sh")
+                .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", &pid_str])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        if pid_alive {
+            cleanup_guard.pid = parsed_pid;
+        }
+
+        match &hang_res {
+            Err(PhysicsError::ProcessFailure { detail }) => {
+                assert!(
+                    detail.contains(
+                        "child exited while pipe remained open (grandchild pipe retention)"
+                    ),
+                    "grandchild pipe retention must report pipe-retention detail, got {detail:?}"
+                );
+                assert!(
+                    detail.contains("stderr_a=''"),
+                    "grandchild pipe retention probe must not fail via stderr, got {detail:?}"
+                );
+            }
+            other => {
+                panic!("grandchild pipe retention must return ProcessFailure, got {other:?}")
+            }
+        }
         assert!(
             hang_elapsed < std::time::Duration::from_secs(5),
             "grandchild pipe retention recovery must not hang (took {hang_elapsed:?})"
         );
+
+        let grandchild_pid = parsed_pid.expect("grandchild pid file must contain a valid PID");
+        assert!(
+            pid_alive,
+            "grandchild pid {grandchild_pid} should still be holding pipe open after early recovery"
+        );
+
+        // `compare_probe_streams` is `#![forbid(unsafe_code)]` and recovers via
+        // `pipe_drain_grace` without OS process-group FFI; terminate the test's
+        // grandchild and confirm it exits within 5 s so nothing survives the test.
+        let grandchild_pid_str = grandchild_pid.to_string();
+        let _ = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "kill -TERM \"$1\" 2>/dev/null || true",
+                "sh",
+                &grandchild_pid_str,
+            ])
+            .status();
+
+        let reap_deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut cleaned_up = false;
+        while Instant::now() < reap_deadline {
+            let alive = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "kill -0 \"$1\" 2>/dev/null",
+                    "sh",
+                    &grandchild_pid_str,
+                ])
+                .status()
+                .expect("invoke /bin/sh kill -0")
+                .success();
+            if !alive {
+                cleaned_up = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            cleaned_up,
+            "grandchild pid {grandchild_pid} was not cleaned up within 5s"
+        );
+        cleanup_guard.pid = None;
+        drop(cleanup_guard);
     }
 
     let elapsed = t0.elapsed().as_secs_f64();
