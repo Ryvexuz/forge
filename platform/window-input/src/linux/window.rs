@@ -1431,4 +1431,51 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn text_input_toggles_sdl_state_and_is_idempotent() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            let win = open_dummy_window(rt, DesktopPlacement::Normal);
+            assert_eq!(win.backend_name(), "dummy");
+
+            let sdl_active = || {
+                // SAFETY: `win.window` is a live `SDL_Window` owned by this thread.
+                unsafe { (api.text_input_active)(win.window.as_ptr()) }
+            };
+
+            // SDL3 starts windows with text input disabled.
+            assert!(!sdl_active());
+            assert!(!win.text_input_active.get());
+
+            // Idempotent off -> off.
+            win.set_text_input(false);
+            assert!(!sdl_active());
+            assert!(!win.text_input_active.get());
+
+            // Transition off -> on, then idempotent on -> on.
+            win.set_text_input(true);
+            assert!(sdl_active());
+            assert!(win.text_input_active.get());
+
+            win.set_text_input(true);
+            assert!(sdl_active());
+            assert!(win.text_input_active.get());
+
+            // Transition on -> off, then idempotent off -> off.
+            win.set_text_input(false);
+            assert!(!sdl_active());
+            assert!(!win.text_input_active.get());
+
+            win.set_text_input(false);
+            assert!(!sdl_active());
+            assert!(!win.text_input_active.get());
+
+            // Re-enable before Drop to exercise the active-teardown stop path.
+            win.set_text_input(true);
+            assert!(sdl_active());
+            assert!(win.text_input_active.get());
+            drop(win);
+        });
+    }
 }

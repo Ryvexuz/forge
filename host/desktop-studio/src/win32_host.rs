@@ -3,8 +3,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpu::SurfacePresenter;
+#[cfg(not(windows))]
+use gpu::NativeSurfaceTarget;
+use gpu::{OffscreenPresenter, SurfacePresenter};
 use crate::studio_shell::StudioId;
+#[cfg(not(windows))]
+use window_input::desktop::NativeWindowHandle;
 use window_input::desktop::{DesktopEvent, DesktopPlacement, DesktopWindow, DesktopWindowOptions};
 use window_input::events::{EventKind, InputEvent, MouseButton, WindowId};
 use window_input::latency::{Clock, LatencyRecorder, LatencySummary, QpcClock};
@@ -59,6 +63,40 @@ fn to_desktop_placement(placement: Placement) -> Option<DesktopPlacement> {
                 Some(DesktopPlacement::OffScreen)
             }
         }
+    }
+}
+
+#[cfg(not(windows))]
+fn native_surface_target(handle: NativeWindowHandle) -> NativeSurfaceTarget {
+    match handle {
+        NativeWindowHandle::Win32 { hwnd, hinstance } => {
+            NativeSurfaceTarget::Win32 { hwnd, hinstance }
+        }
+        NativeWindowHandle::Wayland { display, surface } => {
+            NativeSurfaceTarget::Wayland { display, surface }
+        }
+        NativeWindowHandle::Xlib {
+            display,
+            window,
+            screen,
+        } => NativeSurfaceTarget::Xlib {
+            display,
+            window,
+            screen,
+        },
+    }
+}
+
+fn pack_rgba8_from_argb32(pixels: &[u32], out: &mut Vec<u8>) {
+    let needed = pixels.len() * 4;
+    if out.len() != needed {
+        out.resize(needed, 255);
+    }
+    for (dst, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels.iter()) {
+        dst[0] = ((px >> 16) & 0xFF) as u8;
+        dst[1] = ((px >> 8) & 0xFF) as u8;
+        dst[2] = (px & 0xFF) as u8;
+        dst[3] = ((px >> 24) & 0xFF) as u8;
     }
 }
 
@@ -165,6 +203,7 @@ pub struct Win32Window {
     height: usize,
     clock: QpcClock,
     surface_presenter: Option<SurfacePresenter>,
+    offscreen_presenter: Option<OffscreenPresenter>,
     presenter_mode: PresenterMode,
     rgba_scratch: Vec<u8>,
     bgra_scratch: Vec<u8>,
@@ -193,13 +232,22 @@ impl Win32Window {
         }
 
         let Some(desktop_placement) = to_desktop_placement(placement) else {
+            let offscreen_presenter = gpu::shared_context()
+                .and_then(|ctx| OffscreenPresenter::new(ctx, width as u32, height as u32))
+                .ok();
+            let presenter_mode = if offscreen_presenter.is_some() {
+                PresenterMode::HeadlessGpu
+            } else {
+                PresenterMode::HeadlessCpu
+            };
             return Ok(Self {
                 inner: None,
                 width,
                 height,
                 clock: QpcClock::new(),
                 surface_presenter: None,
-                presenter_mode: PresenterMode::HeadlessCpu,
+                offscreen_presenter,
+                presenter_mode,
                 rgba_scratch: Vec::new(),
                 bgra_scratch: Vec::new(),
                 latency_recorder: LatencyRecorder::new(),
@@ -235,23 +283,61 @@ impl Win32Window {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let surface_presenter = if placement == Placement::Minimised || force_gdi {
             None
-        } else if let Ok(ctx) = gpu::shared_context() {
-            SurfacePresenter::from_win32_hwnd_with_context(
-                ctx,
-                inner.hwnd(),
-                inner.hinstance(),
-                width as u32,
-                height as u32,
-            )
-            .ok()
         } else {
-            SurfacePresenter::from_win32_hwnd(
-                inner.hwnd(),
-                inner.hinstance(),
-                width as u32,
-                height as u32,
-            )
-            .ok()
+            #[cfg(windows)]
+            {
+                if let Ok(ctx) = gpu::shared_context() {
+                    SurfacePresenter::from_win32_hwnd_with_context(
+                        ctx,
+                        inner.hwnd(),
+                        inner.hinstance(),
+                        width as u32,
+                        height as u32,
+                    )
+                    .ok()
+                } else {
+                    SurfacePresenter::from_win32_hwnd(
+                        inner.hwnd(),
+                        inner.hinstance(),
+                        width as u32,
+                        height as u32,
+                    )
+                    .ok()
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let target = native_surface_target(inner.native_handle());
+                // SAFETY: `inner` owns the native Wayland/Xlib window and is dropped
+                // strictly after `surface_presenter` in `Drop for Win32Window`.
+                let created = unsafe {
+                    if let Ok(ctx) = gpu::shared_context() {
+                        SurfacePresenter::from_native_with_context(
+                            ctx,
+                            target,
+                            width as u32,
+                            height as u32,
+                        )
+                        .or_else(|_| {
+                            SurfacePresenter::from_native(target, width as u32, height as u32)
+                        })
+                    } else {
+                        SurfacePresenter::from_native(target, width as u32, height as u32)
+                    }
+                };
+                match created {
+                    Ok(presenter) => {
+                        inner.mark_gpu_surface_created();
+                        Some(presenter)
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "broadsword_studio: Vulkan surface presenter unavailable ({err}); falling back to sdl-software"
+                        );
+                        None
+                    }
+                }
+            }
         };
         let fallback_mode = if cfg!(target_os = "linux") {
             PresenterMode::SdlSoftware
@@ -270,6 +356,7 @@ impl Win32Window {
             height,
             clock: QpcClock::new(),
             surface_presenter,
+            offscreen_presenter: None,
             presenter_mode,
             rgba_scratch: vec![255_u8; width * height * 4],
             bgra_scratch: vec![0_u8; width * height * 4],
@@ -327,7 +414,51 @@ impl Win32Window {
     pub fn presenter_adapter_name(&self) -> Option<&str> {
         self.surface_presenter
             .as_ref()
-            .map(|p| p.adapter_name())
+            .map(SurfacePresenter::adapter_name)
+            .or_else(|| {
+                self.offscreen_presenter
+                    .as_ref()
+                    .map(OffscreenPresenter::adapter_name)
+            })
+    }
+
+    pub fn presenter_present_mode(&self) -> Option<gpu::wgpu::PresentMode> {
+        self.surface_presenter
+            .as_ref()
+            .map(SurfacePresenter::present_mode)
+    }
+
+    pub fn presenter_present_mode_name(&self) -> Option<&'static str> {
+        self.presenter_present_mode().map(|m| match m {
+            gpu::wgpu::PresentMode::AutoVsync => "auto-vsync",
+            gpu::wgpu::PresentMode::AutoNoVsync => "auto-no-vsync",
+            gpu::wgpu::PresentMode::Fifo => "fifo",
+            gpu::wgpu::PresentMode::FifoRelaxed => "fifo-relaxed",
+            gpu::wgpu::PresentMode::Immediate => "immediate",
+            gpu::wgpu::PresentMode::Mailbox => "mailbox",
+        })
+    }
+
+    pub fn presenter_skipped_frames(&self) -> u64 {
+        self.surface_presenter
+            .as_ref()
+            .map_or(0, SurfacePresenter::skipped_frames)
+    }
+
+    /// Reads back the last GPU-presented RGBA8 frame (headless GPU or Linux swapchain
+    /// capture when `FORGE_SURFACE_READBACK=1` is enabled and supported).
+    pub fn read_back_presented_rgba8(&mut self) -> Result<Vec<u8>, String> {
+        if let Some(ref mut presenter) = self.surface_presenter {
+            return presenter
+                .read_back_rgba8()
+                .map_err(|e| format!("surface readback failed: {e}"));
+        }
+        if let Some(ref mut offscreen) = self.offscreen_presenter {
+            return offscreen
+                .read_back_rgba8()
+                .map_err(|e| format!("offscreen readback failed: {e}"));
+        }
+        Err("no GPU presenter active for readback".to_string())
     }
 
     pub fn latency_summary(&self) -> Option<LatencySummary> {
@@ -790,30 +921,24 @@ impl Win32Window {
             };
             let mut presented_wgpu = false;
             if let Some(ref mut presenter) = self.surface_presenter {
-                let needed = w * h * 4;
-                if self.rgba_scratch.len() != needed {
-                    self.rgba_scratch.resize(needed, 255);
-                }
-                for (dst, &px) in self
-                    .rgba_scratch
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(fb.pixels().iter())
-                {
-                    dst[0] = ((px >> 16) & 0xFF) as u8;
-                    dst[1] = ((px >> 8) & 0xFF) as u8;
-                    dst[2] = (px & 0xFF) as u8;
-                    dst[3] = ((px >> 24) & 0xFF) as u8;
-                }
-                if presenter
-                    .present_rgba8(&self.rgba_scratch, w as u32, h as u32)
-                    .is_ok()
-                {
-                    presented_wgpu = true;
-                } else {
-                    self.surface_presenter = None;
-                    self.presenter_mode = fallback_mode;
+                pack_rgba8_from_argb32(fb.pixels(), &mut self.rgba_scratch);
+                match presenter.present_rgba8(&self.rgba_scratch, w as u32, h as u32) {
+                    Ok(()) => {
+                        presented_wgpu = true;
+                    }
+                    Err(err) => {
+                        self.surface_presenter = None;
+                        // Risk R9: once a Vulkan wgpu::Surface is attached to an SDL Linux
+                        // window, switching to SDL_GetWindowSurface would attach competing
+                        // buffers to the same wl_surface/X window; fail explicitly instead.
+                        #[cfg(target_os = "linux")]
+                        return Err(format!("wgpu surface present failed: {err}"));
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let _ = err;
+                            self.presenter_mode = fallback_mode;
+                        }
+                    }
                 }
             }
 
@@ -836,6 +961,11 @@ impl Win32Window {
                     inner.present_bgra(&self.bgra_scratch, w, h)?;
                 }
             }
+        } else if let Some(ref mut offscreen) = self.offscreen_presenter {
+            pack_rgba8_from_argb32(fb.pixels(), &mut self.rgba_scratch);
+            offscreen
+                .present_rgba8(&self.rgba_scratch, w as u32, h as u32)
+                .map_err(|e| format!("offscreen present failed: {e}"))?;
         }
 
         if self.awaiting_dialog_frame {
@@ -867,7 +997,8 @@ impl Win32Window {
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
-        // Drop wgpu::Surface before DesktopWindow destroys the native Win32 HWND.
+        // Drop wgpu::Surface / OffscreenPresenter before DesktopWindow destroys the native window.
         self.surface_presenter = None;
+        self.offscreen_presenter = None;
     }
 }

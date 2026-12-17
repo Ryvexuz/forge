@@ -5024,9 +5024,13 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         Placement::Normal,
     )?;
     eprintln!(
-        "broadsword_studio: window={} presenter_mode={} size={}x{}",
+        "broadsword_studio: window={} presenter_mode={} adapter=\"{}\" present_mode={} size={}x{}",
         window.backend_name(),
         window.presenter_mode().as_str(),
+        window
+            .presenter_adapter_name()
+            .unwrap_or(window.presenter_mode().as_str()),
+        window.presenter_present_mode_name().unwrap_or("none"),
         VIEWPORT_WIDTH,
         VIEWPORT_HEIGHT
     );
@@ -5066,6 +5070,8 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
     let mut audio_out = if offline.is_none() { WinmmAudioOut::try_open(22_050, 2).ok() } else { None };
     let mut trail_stream = None;
     let mut last_audio_step: Option<usize> = None;
+    let mut presented_frames: u64 = 0;
+    let mut handled_inputs: u64 = 0;
 
     // Always dispatch close requests, including those arriving during present.
     loop {
@@ -5074,6 +5080,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         let mut painted = Vec::new();
         let events = app.trail_events(&mut window);
         let input = !events.is_empty();
+        handled_inputs += events.len() as u64;
         for ev in events {
             let (keep_running, dab) = app.handle_timed_event(ev, window.clock())?;
             if ev == HostEvent::Close && keep_running {
@@ -5090,6 +5097,17 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
                         r.finish(&app)?;
                     }
                 }
+                eprintln!(
+                    "broadsword_studio: closed window={} presenter_mode={} adapter=\"{}\" frames={} skipped_frames={} input_events={}",
+                    window.backend_name(),
+                    window.presenter_mode().as_str(),
+                    window
+                        .presenter_adapter_name()
+                        .unwrap_or(window.presenter_mode().as_str()),
+                    presented_frames,
+                    window.presenter_skipped_frames(),
+                    handled_inputs,
+                );
                 return Ok(());
             }
         }
@@ -5123,6 +5141,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
             last_audio_step = None;
         }
         window.present(app.framebuffer())?;
+        presented_frames += 1;
         let present_us = window.clock().now_us();
         for dab in painted {
             app.record_input_latency_ms((present_us - dab.sample.t0_us) as f32 / 1000.0);

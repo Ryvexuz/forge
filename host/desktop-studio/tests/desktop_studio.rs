@@ -64,7 +64,7 @@ fn ensure_broadsword_game_exe() {
 }
 
 #[test]
-fn smoke_session_covers_all_9_studios_zero_copy_win32() {
+fn smoke_session_covers_all_9_studios_zero_copy() {
     let report = run_smoke_session(18, false).expect("smoke session succeeds");
     assert_eq!(report.frames, 18);
     assert_eq!(report.studios_visited, 9);
@@ -87,7 +87,17 @@ fn smoke_session_covers_all_9_studios_zero_copy_win32() {
     #[cfg(target_os = "linux")]
     {
         assert_eq!(report.window_backend, "headless");
-        assert_eq!(report.presenter_mode, "headless-cpu");
+        if gpu::shared_context().is_ok() {
+            assert_eq!(report.presenter_mode, "headless-gpu");
+            assert!(
+                !report.presenter_adapter.is_empty()
+                    && report.presenter_adapter != "headless-gpu",
+                "expected concrete adapter name in headless-gpu mode, got {:?}",
+                report.presenter_adapter
+            );
+        } else {
+            assert_eq!(report.presenter_mode, "headless-cpu");
+        }
     }
     #[cfg(windows)]
     assert_eq!(report.window_backend, "win32");
@@ -2079,7 +2089,14 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
         "unexpected Linux DesktopWindow OffScreen error: {desktop_err}"
     );
 
-    // Explicit Headless placement records headless presenter mode and presents cleanly.
+    // Explicit Headless placement records headless-gpu when a Vulkan adapter is available
+    // (or headless-cpu otherwise) and presents cleanly.
+    let gpu_available = gpu::shared_context().is_ok();
+    let expected_mode = if gpu_available {
+        PresenterMode::HeadlessGpu
+    } else {
+        PresenterMode::HeadlessCpu
+    };
     let mut headless = Win32Window::open(
         "Broadsword Studio Test Headless",
         VIEWPORT_WIDTH,
@@ -2088,12 +2105,21 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
     )
     .expect("headless Win32Window opens on Linux");
     assert_eq!(headless.backend_name(), "headless");
-    assert_eq!(headless.presenter_mode(), PresenterMode::HeadlessCpu);
-    assert_eq!(headless.presenter_mode().as_str(), "headless-cpu");
-    assert_eq!(headless.presenter_adapter_name(), None);
+    assert_eq!(headless.presenter_mode(), expected_mode);
+    assert_eq!(headless.presenter_mode().as_str(), expected_mode.as_str());
+    if gpu_available {
+        let adapter = headless
+            .presenter_adapter_name()
+            .expect("headless-gpu must report adapter name");
+        assert!(!adapter.is_empty(), "adapter name must be non-empty");
+    } else {
+        assert_eq!(headless.presenter_adapter_name(), None);
+    }
     assert_eq!(headless.hwnd(), 0);
     assert!(headless.is_open());
     assert!(headless.pump().is_empty());
+    // Headless has no SDL window (`inner` is None); real SDL3 text-input state
+    // transitions are verified under `window-input` with SDL's dummy driver.
     headless.set_text_capture(true);
     headless.set_text_capture(false);
 
@@ -2102,7 +2128,32 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
     headless
         .present(app.framebuffer())
         .expect("headless present succeeds");
-    assert_eq!(headless.presenter_mode(), PresenterMode::HeadlessCpu);
+    assert_eq!(headless.presenter_mode(), expected_mode);
+    if gpu_available {
+        let readback = headless
+            .read_back_presented_rgba8()
+            .expect("headless-gpu readback succeeds");
+        let pixels = app.framebuffer().pixels();
+        assert_eq!(readback.len(), pixels.len() * 4);
+        for (i, (got, &px)) in readback
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels.iter())
+            .enumerate()
+        {
+            let expected = [
+                ((px >> 16) & 0xFF) as u8,
+                ((px >> 8) & 0xFF) as u8,
+                (px & 0xFF) as u8,
+                255_u8,
+            ];
+            assert_eq!(
+                *got, expected,
+                "headless-gpu pixel mismatch at pixel {i}: got {got:?}, expected {expected:?}"
+            );
+        }
+    }
 
     // Negative controls: mismatched framebuffer size and zero window size fail closed.
     let wrong_fb = StudioFramebuffer::new(320, 120);
@@ -2120,8 +2171,8 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
     )
     .expect("OffScreen maps to Headless in Win32Window on Linux");
     assert_eq!(offscreen.backend_name(), "headless");
-    assert_eq!(offscreen.presenter_mode(), PresenterMode::HeadlessCpu);
-    assert_eq!(offscreen.presenter_mode().as_str(), "headless-cpu");
+    assert_eq!(offscreen.presenter_mode(), expected_mode);
+    assert_eq!(offscreen.presenter_mode().as_str(), expected_mode.as_str());
     offscreen
         .present(app.framebuffer())
         .expect("mapped headless present succeeds");

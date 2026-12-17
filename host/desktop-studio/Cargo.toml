@@ -30,6 +30,10 @@ path = "src/bin/sprint.rs"
 name = "crash-race-cli"
 path = "src/bin/crash_race_cli.rs"
 
+[[test]]
+name = "linux_studio_window"
+harness = false
+
 [dependencies]
 foundation = { path = "../../core/foundation" }
 window-input = { path = "../../platform/window-input" }
