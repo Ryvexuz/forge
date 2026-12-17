@@ -462,7 +462,7 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), AssetDb
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, path)?;
+        rename_for_commit(&tmp_path, path)?;
         Ok(())
     })();
 
@@ -471,6 +471,16 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), AssetDb
         return Err(io_err(path, err));
     }
     Ok(())
+}
+
+#[cfg(not(test))]
+fn rename_for_commit(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp_path, path)
+}
+
+#[cfg(test)]
+fn rename_for_commit(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+    tests::rename_or_inject(tmp_path, path)
 }
 
 pub(crate) fn ensure_not_symlink(path: &Path) -> Result<(), AssetDbError> {
@@ -550,5 +560,191 @@ fn hex_nibble(b: u8) -> Result<u8, AssetDbError> {
         _ => Err(AssetDbError::CorruptStore(format!(
             "invalid hex escape byte '{b}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type RenameHook = Box<dyn FnMut(&Path, &Path) -> std::io::Result<()>>;
+
+    thread_local! {
+        static RENAME_HOOK: RefCell<Option<RenameHook>> = RefCell::new(None);
+    }
+
+    pub(super) fn rename_or_inject(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+        RENAME_HOOK.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some(hook) = guard.as_mut() {
+                hook(tmp_path, path)
+            } else {
+                fs::rename(tmp_path, path)
+            }
+        })
+    }
+
+    struct RenameHookGuard;
+
+    impl RenameHookGuard {
+        fn install(hook: impl FnMut(&Path, &Path) -> std::io::Result<()> + 'static) -> Self {
+            RENAME_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(hook));
+            });
+            Self
+        }
+    }
+
+    impl Drop for RenameHookGuard {
+        fn drop(&mut self) {
+            RENAME_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    struct TempStoreDir(PathBuf);
+
+    impl TempStoreDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "asset_db_store_unit_{prefix}_{}_{seq}",
+                std::process::id(),
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create unit temp dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempStoreDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sorted_entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn manifest_commit_rename_failure_cleans_temp_and_preserves_old_revision() {
+        let dir = TempStoreDir::new("manifest_commit_fail");
+        let mut db = AssetDb::new();
+        let id = db.upsert("src", AssetKind::Texture, vec![1], BTreeMap::new());
+        let old = db.save_revision(dir.path(), id).unwrap();
+
+        let manifest_path = dir.path().join(MANIFEST_FILE);
+        let blobs_dir = dir.path().join(BLOBS_DIR);
+        let committed_manifest = fs::read(&manifest_path).unwrap();
+        let v1_sha = sha256_hex(&[1]);
+        let v2_sha = sha256_hex(&[2]);
+
+        db.upsert("src", AssetKind::Texture, vec![2], BTreeMap::new());
+
+        let observed_tmp: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+        {
+            let target_manifest = manifest_path.clone();
+            let lock_path = dir.path().join(STORE_LOCK_FILE);
+            let committed_copy = committed_manifest.clone();
+            let observed = Rc::clone(&observed_tmp);
+            let _hook = RenameHookGuard::install(move |tmp_path, target| {
+                if target == target_manifest {
+                    assert!(
+                        tmp_path.is_file(),
+                        "manifest temp file must exist on disk before rename"
+                    );
+                    let tmp_name = tmp_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .expect("utf-8 temp filename");
+                    assert!(
+                        tmp_name.starts_with(".tmp.manifest.txt."),
+                        "unexpected temp filename {tmp_name}"
+                    );
+                    let staged_manifest = fs::read_to_string(tmp_path).expect("read staged temp");
+                    assert!(staged_manifest.contains("version=2 "));
+                    assert!(staged_manifest.contains("manifest_sha256="));
+                    assert_eq!(
+                        fs::read(&target_manifest).unwrap(),
+                        committed_copy,
+                        "old committed manifest must remain intact prior to rename"
+                    );
+                    assert!(
+                        lock_path.is_file(),
+                        "store.lock must be held at the manifest rename commit point"
+                    );
+                    *observed.borrow_mut() = Some(tmp_path.to_path_buf());
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "injected manifest rename failure",
+                    ))
+                } else {
+                    fs::rename(tmp_path, target)
+                }
+            });
+
+            let err = db.save_revision(dir.path(), id).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    AssetDbError::Io { ref path, ref message }
+                        if path == &manifest_path && message.contains("injected manifest rename failure")
+                ),
+                "expected Io error on manifest.txt from injected rename failure, got {err:?}"
+            );
+        }
+
+        let created_tmp = observed_tmp
+            .borrow()
+            .clone()
+            .expect("rename hook must have intercepted the manifest commit");
+        assert!(
+            !created_tmp.exists(),
+            "atomic_write_file must clean up {} after rename failure",
+            created_tmp.display()
+        );
+        assert_eq!(fs::read(&manifest_path).unwrap(), committed_manifest);
+        assert_eq!(fs::read(blobs_dir.join(&v2_sha)).unwrap(), [2]);
+        assert_eq!(
+            sorted_entry_names(dir.path()),
+            vec!["blobs", "manifest.txt", "store.lock.guard"]
+        );
+        let mut expected_blobs = vec![v1_sha, v2_sha];
+        expected_blobs.sort();
+        assert_eq!(sorted_entry_names(&blobs_dir), expected_blobs);
+
+        let active = AssetDb::load_revision(dir.path(), &old).unwrap();
+        assert_eq!(active.get(id).unwrap().version, 1);
+        assert_eq!(active.get(id).unwrap().payload.as_slice(), [1]);
+
+        // Retrying without the injected failure commits version 2 cleanly.
+        let new = db.save_revision(dir.path(), id).unwrap();
+        assert_eq!(
+            sorted_entry_names(dir.path()),
+            vec!["blobs", "manifest.txt", "store.lock.guard"]
+        );
+        assert_eq!(sorted_entry_names(&blobs_dir), expected_blobs);
+        let loaded = AssetDb::load_revision(dir.path(), &new).unwrap();
+        assert_eq!(loaded.get(id).unwrap().version, 2);
+        assert_eq!(loaded.get(id).unwrap().payload.as_slice(), [2]);
     }
 }

@@ -29,6 +29,7 @@ mod material_graph;
 mod material_panel;
 mod media_export;
 mod media_cut;
+pub mod media_workspace;
 pub mod orchard;
 pub mod model_agent;
 mod model_editor;
@@ -226,6 +227,7 @@ pub struct DesktopStudioApp {
     daw_ws: Option<Box<daw_workspace::DawWorkspace>>,
     cut_editor: Option<media_cut::CutEditor>,
     last_cut_dir: Option<PathBuf>,
+    media_workspace: Option<Box<media_workspace::LiveMedia>>,
     notebook: Option<sim_notebook::Editor>,
     last_notebook: Option<PathBuf>,
     study: study_panel::StudyPanel,
@@ -419,6 +421,7 @@ impl DesktopStudioApp {
             last_mix: None,
             daw_ws: None,
             cut_editor: None,
+            media_workspace: None,
             last_cut_dir: None,
             close_prompt: Default::default(),
             notebook: None,
@@ -4902,6 +4905,7 @@ impl DesktopStudioApp {
         }
         self.poll_debug_panel();
         self.poll_dev_cargo();
+        self.poll_media_workspace_export();
         if self.showing_eda()
             || self.showing_mix()
             || self.showing_daw_workspace()
@@ -5017,6 +5021,11 @@ impl DesktopStudioApp {
             if let Some(cut) = &self.cut_editor {
                 cut.present(&mut self.framebuffer, &self.mode_status);
             }
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
+        if self.showing_media_workspace() {
+            self.compose_current_frame(&camera_view);
+            self.present_media_workspace();
             return Ok(self.framebuffer.fnv1a_hash());
         }
         if self.showing_mix() {

@@ -5,11 +5,21 @@
 //! before (30 s, 16 tracks, one CLAP insert, `BSDAW1LE`). `Format::V2`
 //! projects (`new_v2` or `upgrade`) add MIDI tracks, per-track CLAP insert
 //! chains and a 10-minute duration, and save as `BSDAW2LE`.
+//!
+//! V2 projects may also hold named aux return buses (an optional delay with
+//! feedback, gain and mute) fed by automated pre- or post-fader track sends.
+//! They are saved in an optional trailing section, so documents without
+//! buses keep their exact `BSDAW2LE` bytes. Bus returns render as extra
+//! stems after the track stems. MIDI tracks import from and export to
+//! Standard MIDI Files (`.mid`).
 mod insert;
 mod render;
 mod storage;
 
-use crate::{AutomationLane, DawSession, decode_pcm16_wav};
+pub use render::StemRender;
+
+use crate::smf::{Smf, SmfFormat, SmfTrack, TempoChange};
+use crate::{AutomationLane, DawSession, MidiClip, MidiNote, decode_pcm16_wav};
 use timeline::time::Time;
 
 const RATE: u32 = 48000;
@@ -21,6 +31,14 @@ const MAX_EVENTS: usize = 256;
 const MAX_FRAMES_ANY: usize = 600 * RATE as usize;
 /// Inserts in one track's chain (v2).
 const MAX_CHAIN: usize = 8;
+/// Aux return buses in one project (v2).
+const MAX_AUX_BUSES: usize = 16;
+/// Track-to-bus sends in one project (v2).
+const MAX_SENDS: usize = 256;
+/// `.mid` export: 24000 ticks per quarter at 120 BPM is one tick per 48 kHz
+/// sample, so exported note edges are sample-exact.
+const SMF_EXPORT_DIVISION: u16 = 24_000;
+const SMF_EXPORT_TEMPO: u32 = 500_000;
 type Result<T> = std::result::Result<T, String>;
 type Frame = [i16; 2];
 
@@ -119,6 +137,56 @@ reflect::reflect! {
     }
 }
 
+// An aux return bus (v2). Its input is the sum of the sends that target it.
+// With `delay_samples` > 0 the return is that input delayed, plus `feedback`
+// times the return `delay_samples` earlier (a feedback echo with no dry
+// path); with 0 it is the input itself and `feedback` must be 0. The return
+// is scaled by `gain` (0..=4) and silenced by `mute`, then summed into the
+// master. Names are unique across buses and tracks.
+reflect::reflect! {
+    #[reflect(version=1)]
+    pub struct Bus { pub name:String, pub gain:f64, pub mute:bool, pub delay_samples:u64, pub feedback:f64 }
+}
+impl Bus {
+    /// An unmuted unity-gain bus without delay.
+    #[must_use]
+    pub fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            gain: 1.,
+            mute: false,
+            delay_samples: 0,
+            feedback: 0.,
+        }
+    }
+}
+// A send from a take or MIDI track to an aux bus (v2). `level` (0..=4) is
+// the send amount; non-empty `automation` (absolute timeline points, values
+// 0..=4) replaces it with a sample-accurate lane. A pre-fader send taps the
+// track after its insert chain and before its gain lane and pan; a
+// post-fader send taps after them. A muted track sends nothing.
+reflect::reflect! {
+    #[reflect(version=1)]
+    pub struct TrackSend { pub track:String, pub bus:String, pub level:f64, pub automation:Vec<Point>, pub pre_fader:bool }
+}
+impl TrackSend {
+    /// A post-fader send at a constant level.
+    #[must_use]
+    pub fn new(track: &str, bus: &str, level: f64) -> Self {
+        Self {
+            track: track.into(),
+            bus: bus.into(),
+            level,
+            automation: vec![],
+            pre_fader: false,
+        }
+    }
+}
+reflect::reflect! {
+    #[reflect(version=1)]
+    struct Routing { buses:Vec<Bus>, sends:Vec<TrackSend> }
+}
+
 /// An embedded 48 kHz PCM16 project. Loading never opens a plugin or a source file.
 pub struct Project {
     data: Song,
@@ -126,10 +194,12 @@ pub struct Project {
     audio: Vec<Vec<Frame>>,
     /// Opaque insert states, concatenated in insert order.
     state: Vec<u8>,
+    /// Aux buses and sends (v2); empty for every pre-existing document.
+    routing: Routing,
 }
 
 /// Stereo PCM16 WAVs. Stems follow insertion order (audio takes, then MIDI
-/// tracks) and precede the master controls.
+/// tracks, then aux bus returns) and precede the master controls.
 pub struct Bounce {
     pub master: Vec<u8>,
     pub stems: Vec<(String, Vec<u8>)>,
@@ -200,6 +270,65 @@ impl MidiTrack {
         self.strip.validate(n)
     }
 }
+impl Routing {
+    fn empty() -> Self {
+        Self {
+            buses: vec![],
+            sends: vec![],
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.buses.is_empty() && self.sends.is_empty()
+    }
+    fn bus(&self, name: &str) -> Option<usize> {
+        self.buses.iter().position(|b| b.name == name)
+    }
+    fn validate(&self, song: &Song, format: Format) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if format != Format::V2 {
+            return Err("aux buses need a v2 project".into());
+        }
+        let n = sample(song.duration)?;
+        if self.buses.len() > MAX_AUX_BUSES
+            || self.sends.len() > MAX_SENDS
+            || n * (song.tracks() + self.buses.len()) > format.caps().total
+        {
+            return Err("too many aux buses or sends".into());
+        }
+        for (i, b) in self.buses.iter().enumerate() {
+            if !valid_name(&b.name) || self.bus(&b.name) != Some(i) || song.range(&b.name).is_ok() {
+                return Err("invalid or duplicate aux bus name".into());
+            }
+            if !(0.0..=4.0).contains(&b.gain)
+                || !(0.0..=0.85).contains(&b.feedback)
+                || b.delay_samples >= n as u64
+                || (b.delay_samples == 0 && b.feedback != 0.)
+            {
+                return Err("invalid aux bus gain, delay or feedback".into());
+            }
+        }
+        for (i, s) in self.sends.iter().enumerate() {
+            song.range(&s.track)?;
+            if self.bus(&s.bus).is_none() {
+                return Err("send to an unknown aux bus".into());
+            }
+            if self.sends[..i]
+                .iter()
+                .any(|o| o.track == s.track && o.bus == s.bus)
+            {
+                return Err("duplicate send".into());
+            }
+            if !(0.0..=4.0).contains(&s.level) {
+                return Err("invalid send level".into());
+            }
+            lane(&s.automation, n, s.level)?;
+        }
+        Ok(())
+    }
+}
+
 impl Song {
     fn from_v1(a: Arrangement) -> Self {
         Self {
@@ -363,6 +492,7 @@ impl Project {
             format,
             audio: vec![],
             state: vec![],
+            routing: Routing::empty(),
         })
     }
 
@@ -382,8 +512,13 @@ impl Project {
     fn edited(&self, name: &str) -> Result<(Song, usize)> {
         Ok((self.data.clone(), self.data.index(name)?))
     }
-    fn update(&mut self, data: Song) -> Result<()> {
+    /// Validates a candidate song together with the current routing.
+    fn check(&self, data: &Song) -> Result<()> {
         data.validate(self.format)?;
+        self.routing.validate(data, self.format)
+    }
+    fn update(&mut self, data: Song) -> Result<()> {
+        self.check(&data)?;
         self.data = data;
         Ok(())
     }
@@ -400,7 +535,7 @@ impl Project {
             frames: frames as u64,
             strip: Strip::default(),
         });
-        data.validate(self.format)?;
+        self.check(&data)?;
         Ok(data)
     }
     /// Record caller-supplied input frames through an armed DAW track.
@@ -499,6 +634,162 @@ impl Project {
             .midi
             .iter()
             .map(|m| (m.name.as_str(), m.notes.as_slice()))
+    }
+
+    /// Adds an aux return bus (v2).
+    pub fn add_aux_bus(&mut self, bus: Bus) -> Result<()> {
+        let mut routing = self.routing.clone();
+        routing.buses.push(bus);
+        self.set_routing(routing)
+    }
+
+    /// Replaces an aux bus's settings. A new name also retargets its sends.
+    pub fn set_aux_bus(&mut self, name: &str, bus: Bus) -> Result<()> {
+        let mut routing = self.routing.clone();
+        let i = routing.bus(name).ok_or("unknown aux bus")?;
+        for s in routing.sends.iter_mut().filter(|s| s.bus == name) {
+            s.bus.clone_from(&bus.name);
+        }
+        routing.buses[i] = bus;
+        self.set_routing(routing)
+    }
+
+    /// Adds a send from a take or MIDI track to an aux bus (v2). One send
+    /// per track and bus.
+    pub fn add_track_send(&mut self, send: TrackSend) -> Result<()> {
+        let mut routing = self.routing.clone();
+        routing.sends.push(send);
+        self.set_routing(routing)
+    }
+
+    /// Removes the send from `track` to `bus`.
+    pub fn remove_track_send(&mut self, track: &str, bus: &str) -> Result<()> {
+        let mut routing = self.routing.clone();
+        let i = routing
+            .sends
+            .iter()
+            .position(|s| s.track == track && s.bus == bus)
+            .ok_or("unknown send")?;
+        routing.sends.remove(i);
+        self.set_routing(routing)
+    }
+
+    /// Aux buses in stem order.
+    pub fn aux_buses(&self) -> &[Bus] {
+        &self.routing.buses
+    }
+
+    /// Track sends in the order they were added.
+    pub fn track_sends(&self) -> &[TrackSend] {
+        &self.routing.sends
+    }
+
+    fn set_routing(&mut self, routing: Routing) -> Result<()> {
+        if self.format != Format::V2 {
+            return Err("aux buses need a v2 project".into());
+        }
+        routing.validate(&self.data, self.format)?;
+        self.routing = routing;
+        Ok(())
+    }
+
+    /// Adds one MIDI track per track of a Standard MIDI File (v2). Track `i`
+    /// (from 1) is named `"{prefix} {i}"`, followed by the SMF track name if
+    /// it has one, cut to 64 bytes. Note times go through the file's tempo
+    /// map to the nearest sample; a note shorter than half a sample keeps one
+    /// sample. All tracks are added or none. Returns the new track names.
+    pub fn import_mid(&mut self, prefix: &str, bytes: &[u8]) -> Result<Vec<String>> {
+        if self.format != Format::V2 {
+            return Err("MIDI tracks need a v2 project".into());
+        }
+        let smf = Smf::read(bytes).map_err(|e| e.to_string())?;
+        let mut data = self.data.clone();
+        let mut names = vec![];
+        for (i, track) in smf.tracks.iter().enumerate() {
+            let mut name = format!("{prefix} {}", i + 1);
+            if let Some(extra) = track
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                name = format!("{name} {extra}")
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+            }
+            while name.len() > 64 {
+                name.pop();
+            }
+            if data.range(&name).is_ok() || self.routing.bus(&name).is_some() {
+                return Err("duplicate track name".into());
+            }
+            let mut notes = Vec::with_capacity(track.clip.notes.len());
+            for n in &track.clip.notes {
+                let start = smf.tick_to_sample(n.start_tick, RATE);
+                let end = smf.tick_to_sample(n.start_tick + n.duration_ticks, RATE);
+                let len = end.saturating_sub(start).max(1);
+                if start.saturating_add(len) > MAX_FRAMES_ANY as u64 {
+                    return Err("MIDI note beyond 10 minutes".into());
+                }
+                notes.push(Note {
+                    tick: Time::from_samples(start as i64, RATE.into())
+                        .map_err(|_| "invalid MIDI time")?
+                        .0,
+                    length: Time::from_samples(len as i64, RATE.into())
+                        .map_err(|_| "invalid MIDI time")?
+                        .0,
+                    pitch: u64::from(n.pitch),
+                    velocity: u64::from(n.velocity),
+                });
+            }
+            data.midi.push(MidiTrack {
+                name: name.clone(),
+                strip: Strip::default(),
+                notes,
+            });
+            names.push(name);
+        }
+        self.update(data)?;
+        Ok(names)
+    }
+
+    /// Writes every MIDI track as a Type 1 Standard MIDI File, one `MTrk`
+    /// per track named after it, on channel `index % 16`, at 120 BPM and
+    /// 24000 ticks per quarter (one tick per sample), so
+    /// [`Project::import_mid`] restores the notes exactly. Notes are written
+    /// in start order.
+    pub fn export_mid(&self) -> Result<Vec<u8>> {
+        let mut tracks = vec![];
+        for (i, m) in self.data.midi.iter().enumerate() {
+            let mut clip = MidiClip::new(u32::from(SMF_EXPORT_DIVISION));
+            for n in &m.notes {
+                clip.add_note(MidiNote {
+                    pitch: n.pitch as u8,
+                    velocity: n.velocity as u8,
+                    start_tick: sample(n.tick)? as u64,
+                    duration_ticks: sample(n.length)? as u64,
+                })
+                .map_err(|e| e.to_string())?;
+            }
+            clip.notes.sort_by_key(|n| n.start_tick);
+            tracks.push(SmfTrack {
+                name: Some(m.name.clone()),
+                channel: (i % 16) as u8,
+                clip,
+            });
+        }
+        Smf {
+            format: SmfFormat::MultiTrack,
+            ticks_per_quarter: SMF_EXPORT_DIVISION,
+            tempo: vec![TempoChange {
+                tick: 0,
+                micros_per_quarter: SMF_EXPORT_TEMPO,
+            }],
+            tracks,
+        }
+        .write()
+        .map_err(|e| e.to_string())
     }
 
     /// `(track, plugin id)` of every insert in processing order.

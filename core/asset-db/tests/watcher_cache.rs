@@ -678,6 +678,87 @@ fn unreadable_second_file_cannot_publish_a_partial_watcher_batch() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_second_file_cannot_publish_a_partial_watcher_batch_unix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct UnixModeGuard {
+        path: PathBuf,
+        original_mode: u32,
+    }
+
+    impl UnixModeGuard {
+        fn set(path: &Path, mode: u32) -> Self {
+            let original_mode = fs::metadata(path).expect("stat file").permissions().mode();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .expect("set unix file permissions");
+            Self {
+                path: path.to_path_buf(),
+                original_mode,
+            }
+        }
+    }
+
+    impl Drop for UnixModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.original_mode));
+        }
+    }
+
+    // Running as root (or with CAP_DAC_OVERRIDE) bypasses Unix mode bits.
+    {
+        let probe_dir = TempDir::new("atomic_watch_unix_probe");
+        let probe_file = probe_dir.path().join("probe");
+        fs::write(&probe_file, b"probe").expect("write perm probe");
+        let _guard = UnixModeGuard::set(&probe_file, 0o000);
+        if fs::read(&probe_file).is_ok() {
+            eprintln!(
+                "skipping unreadable_second_file_cannot_publish_a_partial_watcher_batch_unix: process bypasses Unix permission bits (e.g. root)"
+            );
+            return;
+        }
+    }
+
+    let dir = TempDir::new("atomic_watch_unix");
+    let mut db = AssetDb::new();
+    let mut watcher = AssetWatcher::new(dir.path());
+    let [first, last] = ["a.png", "z.png"].map(|p| dir.path().join(p));
+    fs::write(&first, b"old").unwrap();
+    fs::write(&last, b"old").unwrap();
+    watcher.poll(&mut db).unwrap();
+    let sid = db.subscribe("updates", None);
+    fs::write(&first, b"new first").unwrap();
+    fs::write(&last, b"new last").unwrap();
+
+    {
+        let _unreadable = UnixModeGuard::set(&last, 0o000);
+        assert!(
+            matches!(watcher.poll(&mut db), Err(AssetDbError::Io { path, .. }) if path == last)
+        );
+        assert_eq!(db.get_by_uri("a.png").unwrap().payload.as_slice(), b"old");
+        assert_eq!(db.get_by_uri("z.png").unwrap().payload.as_slice(), b"old");
+        assert!(db.drain_events(sid).is_empty());
+    }
+
+    assert_eq!(watcher.poll(&mut db).unwrap().modified().count(), 2);
+    assert_eq!(
+        db.drain_events(sid)
+            .into_iter()
+            .map(|e| (e.uri, e.version))
+            .collect::<Vec<_>>(),
+        [("a.png".to_string(), 2), ("z.png".to_string(), 2)]
+    );
+    assert_eq!(
+        db.get_by_uri("a.png").unwrap().payload.as_slice(),
+        b"new first"
+    );
+    assert_eq!(
+        db.get_by_uri("z.png").unwrap().payload.as_slice(),
+        b"new last"
+    );
+}
+
 #[test]
 fn invalidation_leaves_unrelated_files_and_failed_compute_cleans_its_ticket() {
     let dir = TempDir::new("marker_names");
@@ -770,4 +851,294 @@ fn interrupted_stream_never_replaces_the_last_verified_blob() {
     );
     assert!(!dir.path().join("journal.wal").exists());
     assert_eq!(fs::read_dir(dir.path().join("blobs")).unwrap().count(), 1);
+}
+
+#[test]
+fn concurrent_derived_cache_contention_never_publishes_partial_or_stale_entries() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Barrier, Condvar, Mutex, mpsc};
+
+    const WRITERS: usize = 6;
+    const READERS: usize = 3;
+    const PAYLOAD_LEN: usize = 16 * 1024;
+    const RACE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct DoneOnDrop(Arc<AtomicBool>);
+    impl Drop for DoneOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl ReleaseOnDrop {
+        fn release_now(&self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release_now();
+        }
+    }
+
+    let assert_clean_cache_dir = |root: &Path| {
+        assert!(!root.join("journal.wal").exists(), "stray journal.wal");
+        for entry in fs::read_dir(root).expect("read cache root") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(!name.starts_with(".tmp."), "stray root temp {name}");
+            assert!(
+                !name.starts_with(".pending."),
+                "stray pending ticket {name}"
+            );
+        }
+        let blobs = root.join("blobs");
+        if blobs.is_dir() {
+            for entry in fs::read_dir(&blobs).expect("read blobs dir") {
+                let name = entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned();
+                assert!(!name.starts_with(".tmp."), "stray blob temp {name}");
+            }
+        }
+    };
+
+    // Part A: Competing `get_or_compute` writers + concurrent readers on the same key.
+    // Exactly one writer wins (`MissComputed`), all other writers observe `Hit` with the
+    // exact winning bytes, and readers never observe partial/mixed/corrupt data.
+    let dir = TempDir::new("derived_contention");
+    let cache_root = Arc::new(dir.path().join("cache"));
+    let _seed = DerivedCache::open(&*cache_root).expect("init cache");
+    drop(_seed);
+
+    let shared_src = sha256_hex(b"contended_mesh_source");
+    let shared_key = DerivedKey::from_params(&shared_src, "bvh_build", b"bins=16").unwrap();
+    let start_barrier = Arc::new(Barrier::new(WRITERS + READERS));
+    let done = Arc::new(AtomicBool::new(false));
+    let done_guard = DoneOnDrop(Arc::clone(&done));
+
+    let mut reader_handles = Vec::with_capacity(READERS);
+    for _ in 0..READERS {
+        let root = Arc::clone(&cache_root);
+        let key = shared_key.clone();
+        let barrier = Arc::clone(&start_barrier);
+        let stop = Arc::clone(&done);
+        reader_handles.push(thread::spawn(move || {
+            let mut cache = DerivedCache::open(&*root).expect("reader open");
+            let mut observations = 0usize;
+            barrier.wait();
+            while !stop.load(Ordering::Acquire) || observations == 0 {
+                if let Some(bytes) = cache.get_bytes(&key).expect("reader get_bytes") {
+                    assert_eq!(
+                        bytes.len(),
+                        PAYLOAD_LEN,
+                        "partial payload observed via get_bytes"
+                    );
+                    let tag = bytes[0];
+                    assert!(
+                        (1..=WRITERS as u8).contains(&tag),
+                        "unexpected payload tag {tag}"
+                    );
+                    assert!(
+                        bytes.iter().all(|&b| b == tag),
+                        "torn payload observed via get_bytes"
+                    );
+                    observations += 1;
+                }
+                if let Some(mut reader) = cache
+                    .open_verified_reader(&key)
+                    .expect("reader open_verified_reader")
+                {
+                    let mut streamed = Vec::with_capacity(PAYLOAD_LEN);
+                    reader.read_to_end(&mut streamed).expect("stream read");
+                    assert_eq!(
+                        streamed.len(),
+                        PAYLOAD_LEN,
+                        "partial payload observed via stream"
+                    );
+                    let tag = streamed[0];
+                    assert!(
+                        (1..=WRITERS as u8).contains(&tag),
+                        "unexpected stream tag {tag}"
+                    );
+                    assert!(
+                        streamed.iter().all(|&b| b == tag),
+                        "torn payload observed via stream"
+                    );
+                    observations += 1;
+                }
+                if stop.load(Ordering::Acquire) && observations > 0 {
+                    break;
+                }
+                // Brief sleep avoids starving writers that poll the cache lock every 10 ms.
+                thread::sleep(Duration::from_millis(1));
+            }
+            observations
+        }));
+    }
+
+    let mut writer_handles = Vec::with_capacity(WRITERS);
+    for tid in 0..WRITERS {
+        let root = Arc::clone(&cache_root);
+        let key = shared_key.clone();
+        let src = shared_src.clone();
+        let barrier = Arc::clone(&start_barrier);
+        writer_handles.push(thread::spawn(move || {
+            let mut cache = DerivedCache::open(&*root).expect("writer open");
+            let prov = ProvenanceRecord::new(
+                format!("worker-{tid}"),
+                "1.0",
+                "bvh_build",
+                vec![src],
+                BTreeMap::new(),
+            );
+            let tag = (tid as u8) + 1;
+            barrier.wait();
+            cache
+                .get_or_compute(key, prov, || {
+                    thread::sleep(Duration::from_millis((tid % 3) as u64 * 2));
+                    Ok(vec![tag; PAYLOAD_LEN])
+                })
+                .expect("writer get_or_compute")
+        }));
+    }
+
+    let mut writer_results = Vec::with_capacity(WRITERS);
+    for h in writer_handles {
+        writer_results.push(h.join().expect("writer thread join"));
+    }
+    drop(done_guard);
+    for h in reader_handles {
+        let obs = h.join().expect("reader thread join");
+        assert!(obs > 0, "reader must observe published entry at least once");
+    }
+
+    let miss_count = writer_results
+        .iter()
+        .filter(|(_, status)| *status == CacheHitStatus::MissComputed)
+        .count();
+    let hit_count = writer_results
+        .iter()
+        .filter(|(_, status)| *status == CacheHitStatus::Hit)
+        .count();
+    assert_eq!(
+        miss_count, 1,
+        "expected exactly 1 winning publisher, got {miss_count}"
+    );
+    assert_eq!(hit_count, WRITERS - 1);
+
+    let winning_bytes = &writer_results[0].0;
+    assert_eq!(winning_bytes.len(), PAYLOAD_LEN);
+    let winning_tag = winning_bytes[0];
+    assert!((1..=WRITERS as u8).contains(&winning_tag));
+    assert!(winning_bytes.iter().all(|&b| b == winning_tag));
+    for (bytes, _) in &writer_results {
+        assert_eq!(
+            bytes, winning_bytes,
+            "all contenders must observe identical winning bytes"
+        );
+    }
+
+    let mut reopened = DerivedCache::open(&*cache_root).expect("reopen after Part A");
+    assert_eq!(
+        reopened.get_bytes(&shared_key).unwrap().as_deref(),
+        Some(winning_bytes.as_slice())
+    );
+    assert_clean_cache_dir(&cache_root);
+
+    // Part B: Concurrent `get_or_compute` vs `invalidate_source` race.
+    // Every in-flight computation for the invalidated source must fail closed with
+    // `InvalidKey` and never publish a stale entry, while an unrelated source commits cleanly.
+    const STALE_WORKERS: usize = 4;
+    let stale_src = sha256_hex(b"invalidated_texture_source");
+    let stale_key = DerivedKey::from_params(&stale_src, "mipmap_chain", b"levels=4").unwrap();
+    let healthy_src = sha256_hex(b"unrelated_healthy_source");
+    let healthy_key = DerivedKey::from_params(&healthy_src, "mipmap_chain", b"levels=4").unwrap();
+    let healthy_payload = vec![0x5A; 4096];
+
+    let (entered_tx, entered_rx) = mpsc::channel::<usize>();
+    let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_guard = ReleaseOnDrop(Arc::clone(&release_gate));
+
+    let mut stale_handles = Vec::with_capacity(STALE_WORKERS);
+    for wid in 0..STALE_WORKERS {
+        let root = Arc::clone(&cache_root);
+        let key = stale_key.clone();
+        let src = stale_src.clone();
+        let tx = entered_tx.clone();
+        let gate = Arc::clone(&release_gate);
+        stale_handles.push(thread::spawn(move || {
+            let mut cache = DerivedCache::open(&*root).expect("stale worker open");
+            let prov = ProvenanceRecord::new(
+                format!("stale-{wid}"),
+                "1.0",
+                "mipmap_chain",
+                vec![src],
+                BTreeMap::new(),
+            );
+            cache.get_or_compute(key, prov, || {
+                let _ = tx.send(wid);
+                let (lock, cvar) = &*gate;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (released, timeout) = cvar
+                    .wait_timeout_while(guard, RACE_TIMEOUT, |go| !*go)
+                    .unwrap_or_else(|e| e.into_inner());
+                assert!(
+                    *released && !timeout.timed_out(),
+                    "stale worker {wid} timed out waiting for release signal"
+                );
+                Ok(vec![0xEE; 8192])
+            })
+        }));
+    }
+    drop(entered_tx);
+
+    // Wait with a bounded timeout so an unexpected worker exit/panic fails instead of hanging.
+    for i in 0..STALE_WORKERS {
+        entered_rx.recv_timeout(RACE_TIMEOUT).unwrap_or_else(|err| {
+            panic!("stale worker {i}/{STALE_WORKERS} did not enter compute closure: {err}")
+        });
+    }
+    assert_eq!(reopened.invalidate_source(&stale_src).unwrap(), 0);
+    reopened
+        .put(
+            healthy_key.clone(),
+            &healthy_payload,
+            ProvenanceRecord::new(
+                "healthy",
+                "1.0",
+                "mipmap_chain",
+                vec![healthy_src],
+                BTreeMap::new(),
+            ),
+        )
+        .expect("unrelated put during invalidation");
+    release_guard.release_now();
+
+    for h in stale_handles {
+        let res = h.join().expect("stale worker join");
+        assert!(
+            matches!(res, Err(AssetDbError::InvalidKey(_))),
+            "stale computation must be rejected after invalidation, got {res:?}"
+        );
+    }
+
+    let mut final_cache = DerivedCache::open(&*cache_root).expect("final reopen");
+    assert!(
+        final_cache.get_bytes(&stale_key).unwrap().is_none(),
+        "stale entry must never be published"
+    );
+    assert_eq!(
+        final_cache.get_bytes(&healthy_key).unwrap().as_deref(),
+        Some(healthy_payload.as_slice())
+    );
+    assert_clean_cache_dir(&cache_root);
 }

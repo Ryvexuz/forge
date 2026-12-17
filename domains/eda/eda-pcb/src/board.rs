@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::copper_zone::{CopperZone, ZonePourSummary, pour_board_zones};
 use crate::error::EdaError;
 use crate::schematic::{NetId, Netlist, PinRef, Schematic};
 
@@ -183,6 +184,7 @@ pub struct PcbBoard {
     pub vias: Vec<Via>,
     pub mounting_holes: Vec<MountingHole>,
     pub component_metadata: BTreeMap<String, ComponentMetadata>,
+    pub copper_zones: Vec<CopperZone>,
 }
 
 impl PcbBoard {
@@ -199,6 +201,7 @@ impl PcbBoard {
             vias: Vec::new(),
             mounting_holes: Vec::new(),
             component_metadata: BTreeMap::new(),
+            copper_zones: Vec::new(),
         })
     }
 
@@ -276,6 +279,22 @@ impl PcbBoard {
         check_pos_finite(hole.drill_mm, "mounting_hole.drill_mm")?;
         self.mounting_holes.push(hole);
         Ok(())
+    }
+
+    pub fn add_copper_zone(&mut self, zone: CopperZone) -> Result<(), EdaError> {
+        zone.validate()?;
+        if !self.netlist.nets.iter().any(|n| n.id == zone.net_id) {
+            return Err(EdaError::invalid_input(
+                "PcbBoard::add_copper_zone",
+                format!("copper zone references unknown net {}", zone.net_id.0),
+            ));
+        }
+        self.copper_zones.push(zone);
+        Ok(())
+    }
+
+    pub fn pour_copper_zones(&mut self) -> Result<ZonePourSummary, EdaError> {
+        pour_board_zones(self)
     }
 
     pub fn set_component_metadata(
@@ -385,6 +404,7 @@ impl PcbBoard {
             .iter()
             .map(|t| t.net_id)
             .chain(self.vias.iter().map(|v| v.net_id))
+            .chain(self.copper_zones.iter().map(|z| z.net_id))
         {
             if !ids.contains(&id) {
                 return Err(invalid(format!("copper references unknown net {}", id.0)));

@@ -811,3 +811,271 @@ fn linux_openusd_preload_fails_closed_when_sdk_or_lib_missing() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_proc_self_status_vm_hwm_and_usd_bench_report_positive_peak_rss() {
+    use std::process::Command;
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Note: `examples/usd_bench.rs` directly unit-tests its shipped `parse_proc_status_vm_hwm_mb`
+    // and `peak_rss_mb()` under `app::tests`; this integration test verifies live `/proc/self/status`
+    // `VmHWM:` telemetry and executes the built `examples/usd_bench` binary when present.
+    fn parse_vm_hwm_mb(status: &str) -> Option<f64> {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                let mut parts = rest.split_whitespace();
+                let kb: u64 = parts.next()?.parse().ok()?;
+                // Linux `/proc/<pid>/status` reports `VmHWM` in kB; treat a unitless value as kB.
+                if let Some(unit) = parts.next()
+                    && !unit.eq_ignore_ascii_case("kB")
+                {
+                    return None;
+                }
+                return Some(kb as f64 / 1024.0);
+            }
+        }
+        None
+    }
+
+    // Live /proc/self/status VmHWM read must report positive finite MiB on Linux.
+    let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    let live_mb = parse_vm_hwm_mb(&status).expect("parse live VmHWM from /proc/self/status");
+    assert!(
+        live_mb.is_finite() && live_mb > 0.0,
+        "expected positive finite live VmHWM MiB, got {live_mb}"
+    );
+
+    // Locate `target/<profile>/examples/usd_bench` from either `target/<profile>/deps/<bin>`
+    // or `target/<profile>/build/<pkg>/<hash>/out/<bin>` (if neither layout applies, an outer
+    // ancestor named `build` may match harmlessly and fall through to the "not found" note).
+    let exe = std::env::current_exe().expect("current_exe");
+    let usd_bench = exe
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == "deps" || n == "build"))
+        .and_then(Path::parent)
+        .map(|profile_dir| profile_dir.join("examples").join("usd_bench"));
+    if let Some(bin) = usd_bench.as_deref().filter(|p| p.is_file()) {
+        let tmp = CleanupDir(temp_test_dir("usd_bench_rss"));
+        let stage = tmp.0.join("tiny.usda");
+        fs::write(
+            &stage,
+            r#"#usda 1.0
+(
+    defaultPrim = "Root"
+)
+
+def Xform "Root"
+{
+    def Mesh "Tri"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    }
+}
+"#,
+        )
+        .expect("write tiny.usda");
+        let output = Command::new(bin)
+            .args(["--mode", "single", "--path"])
+            .arg(&stage)
+            .args(["--runs", "1"])
+            .output()
+            .expect("run usd_bench example");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "usd_bench failed: status={:?} stdout={stdout} stderr={stderr}",
+            output.status
+        );
+        let rss_token = stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("peak_rss_mb="))
+            .unwrap_or_else(|| panic!("missing peak_rss_mb= token in usd_bench stdout: {stdout}"));
+        let bench_rss_mb: f64 = rss_token
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid peak_rss_mb={rss_token}: {e}"));
+        assert!(
+            bench_rss_mb.is_finite() && bench_rss_mb > 0.0,
+            "expected usd_bench peak_rss_mb > 0.0 on Linux, got {bench_rss_mb} (stdout={stdout})"
+        );
+    } else {
+        eprintln!(
+            "note: examples/usd_bench binary not found at {}; build with `cargo build -p scene --example usd_bench` to also run the live subprocess check",
+            usd_bench
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string())
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_kitchen_set_openusd_native_export_reimport_roundtrip_parity() {
+    use scene::openusd_bridge::export_scene;
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let native = PixarNativeUsdBackend::new(true);
+    let caps = native.capabilities();
+    if !caps.available && std::env::var_os("CI").is_some() {
+        eprintln!(
+            "skipping linux_kitchen_set_openusd_native_export_reimport_roundtrip_parity: openusd-native is not staged in CI"
+        );
+        return;
+    }
+    assert!(
+        caps.available,
+        "PixarNativeUsdBackend must be provisioned locally on Linux; got: {}",
+        caps.backend_version
+    );
+
+    let fixtures_dir =
+        resolve_from_manifest_or_cwd(NativeLib::UsdFixtures, Some(env!("CARGO_MANIFEST_DIR")))
+            .expect("resolve openusd-fixtures");
+    let kitchen_path = fixtures_dir.join("Kitchen_set.usd");
+
+    let opts = UsdLoadOptions::default();
+    let nat_orig = native
+        .load_render_scene(&kitchen_path, &opts)
+        .expect("PixarNative load Kitchen_set.usd");
+    assert_eq!(nat_orig.backend, UsdBackendKind::PixarNative);
+    assert_eq!(nat_orig.prims.len(), 2742);
+    assert_eq!(nat_orig.meshes.len(), 1788);
+    assert_eq!(nat_orig.total_triangle_count(), 536_949);
+    assert!(
+        nat_orig.metrics.composition_errors.is_empty(),
+        "nat_orig composition_errors: {:?}",
+        nat_orig.metrics.composition_errors
+    );
+
+    let core_scene = nat_orig
+        .to_scene()
+        .expect("convert native Kitchen_set to Scene");
+    assert_eq!(core_scene.hierarchy.nodes.len(), nat_orig.prims.len());
+    assert_eq!(core_scene.meshes.len(), nat_orig.meshes.len());
+
+    let tmp = CleanupDir(temp_test_dir("kitchen_native_roundtrip"));
+    let pure_rust = PureRustUsdBackend::new(true);
+
+    for ext in ["usda", "usdc"] {
+        let exported_path = tmp.0.join(format!("kitchen_roundtrip.{ext}"));
+        export_scene(&core_scene, &exported_path)
+            .unwrap_or_else(|e| panic!("export Kitchen_set to .{ext}: {e}"));
+        let meta = fs::metadata(&exported_path).expect("stat exported stage");
+        assert!(meta.len() > 0, "exported .{ext} stage must be non-empty");
+
+        let nat_re = native
+            .load_render_scene(&exported_path, &opts)
+            .unwrap_or_else(|e| panic!("PixarNative re-import .{ext}: {e}"));
+        let rust_re = pure_rust
+            .load_render_scene(&exported_path, &opts)
+            .unwrap_or_else(|e| panic!("PureRust re-import .{ext}: {e}"));
+
+        assert_eq!(nat_re.backend, UsdBackendKind::PixarNative);
+        assert_eq!(rust_re.backend, UsdBackendKind::PureRust);
+        assert!(
+            nat_re.metrics.composition_errors.is_empty(),
+            ".{ext} native re-import composition_errors: {:?}",
+            nat_re.metrics.composition_errors
+        );
+        assert!(
+            rust_re.metrics.composition_errors.is_empty(),
+            ".{ext} pure-rust re-import composition_errors: {:?}",
+            rust_re.metrics.composition_errors
+        );
+
+        // Structural counts preserved through export -> native & pure-rust re-import.
+        assert_eq!(
+            nat_re.prims.len(),
+            nat_orig.prims.len(),
+            ".{ext} prim count"
+        );
+        assert_eq!(
+            nat_re.meshes.len(),
+            nat_orig.meshes.len(),
+            ".{ext} mesh count"
+        );
+        assert_eq!(
+            nat_re.total_triangle_count(),
+            nat_orig.total_triangle_count(),
+            ".{ext} triangle count"
+        );
+        assert_eq!(
+            nat_re.total_vertex_count(),
+            nat_orig.total_vertex_count(),
+            ".{ext} vertex count"
+        );
+        assert_eq!(
+            rust_re.prims.len(),
+            nat_re.prims.len(),
+            ".{ext} rust vs native prims"
+        );
+        assert_eq!(
+            rust_re.meshes.len(),
+            nat_re.meshes.len(),
+            ".{ext} rust vs native meshes"
+        );
+        assert_eq!(
+            rust_re.total_triangle_count(),
+            nat_re.total_triangle_count(),
+            ".{ext} rust vs native tris"
+        );
+        assert_eq!(
+            rust_re.total_vertex_count(),
+            nat_re.total_vertex_count(),
+            ".{ext} rust vs native verts"
+        );
+
+        // Prim-by-prim world transform parity between PixarNative and PureRust on the re-imported stage.
+        let mut max_xform_diff = 0.0_f64;
+        for (rp, np) in rust_re.prims.iter().zip(nat_re.prims.iter()) {
+            assert_eq!(rp.path, np.path, ".{ext} prim path order mismatch");
+            for r in 0..4 {
+                for c in 0..4 {
+                    max_xform_diff = max_xform_diff
+                        .max((rp.world_transform_f64[r][c] - np.world_transform_f64[r][c]).abs());
+                }
+            }
+        }
+        assert!(
+            max_xform_diff <= 1e-4,
+            ".{ext} re-import world_transform_f64 parity diff {max_xform_diff:e} > 1e-4"
+        );
+
+        // Mesh topology and vertex coordinate parity across all 1788 re-imported meshes.
+        let mut max_pos_diff = 0.0_f32;
+        for (rm, nm) in rust_re.meshes.iter().zip(nat_re.meshes.iter()) {
+            assert_eq!(rm.path, nm.path, ".{ext} mesh path mismatch");
+            assert_eq!(rm.points.len(), nm.points.len(), ".{ext} mesh points len");
+            assert_eq!(
+                rm.triangle_indices, nm.triangle_indices,
+                ".{ext} mesh triangle indices mismatch at {}",
+                rm.path
+            );
+            for (rp, np) in rm.points.iter().zip(nm.points.iter()) {
+                for axis in 0..3 {
+                    max_pos_diff = max_pos_diff.max((rp[axis] - np[axis]).abs());
+                }
+            }
+        }
+        assert!(
+            max_pos_diff <= 1e-5,
+            ".{ext} re-import mesh vertex parity diff {max_pos_diff:e} > 1e-5"
+        );
+    }
+}
