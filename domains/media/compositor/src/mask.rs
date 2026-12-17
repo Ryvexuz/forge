@@ -12,7 +12,7 @@ pub const MAX_FLATTENED_POINTS: usize = 65_536;
 /// Maximum rasterization distance work budget at a full `MAX_MASK_DIM x MAX_MASK_DIM` (8K)
 /// canvas (`48 * MAX_MASK_PIXELS = 3_221_225_472`), scaling linearly with clamped-bbox pixels
 /// so any valid contour at `MAX_FEATHER_PX` renders across a full 8K frame.
-pub const MAX_RASTER_WORK_OPS: usize = MAX_MASK_PIXELS * DIST_OPS_PER_PIXEL_BUDGET;
+pub const MAX_RASTER_WORK_OPS: u64 = (MAX_MASK_PIXELS as u64) * (DIST_OPS_PER_PIXEL_BUDGET as u64);
 /// Maximum feather width in destination pixels.
 pub const MAX_FEATHER_PX: f32 = 512.0;
 /// Maximum mask raster dimension per axis (aligned with `CompositorConfig`'s `max_dim <= 8192`).
@@ -459,7 +459,7 @@ impl RotoMask {
         let max_work_ops = (bw as u64)
             .saturating_mul(bh as u64)
             .saturating_mul(DIST_OPS_PER_PIXEL_BUDGET as u64)
-            .clamp(MIN_DIST_WORK_BUDGET as u64, MAX_RASTER_WORK_OPS as u64);
+            .clamp(MIN_DIST_WORK_BUDGET as u64, MAX_RASTER_WORK_OPS);
         let mut work_ops = est_winding_ops as u64;
 
         // Winding work has already been checked above before allocating `out`. Note that `out`

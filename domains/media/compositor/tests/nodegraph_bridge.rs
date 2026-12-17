@@ -633,9 +633,11 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
         }
     };
 
-    // 1. Hostile `encoding=solid` with 22-char payload declaring 16384x16384 (4 GiB) -> rejected!
+    // 1. Hostile `encoding=solid` with 22-char payload declaring > MAX_SOURCE_DIM (16385x16385)
+    //    is rejected per-axis on open, convert, and raw/bridged eval; 3 x 16384x16384 (12 GiB >
+    //    8 GiB graph budget) is rejected by MAX_BRIDGE_GRAPH_PIXELS before any allocation.
     let giant_solid_bsg = format!(
-        "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=16384;height=16384;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\nedges\n"
+        "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=16385;height=16385;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\nedges\n"
     );
     assert!(matches!(
         open_compositor_document(&giant_solid_bsg),
@@ -650,6 +652,32 @@ fn rejects_hostile_bsg_dimensions_budgets_contours_and_truncated_luts_quickly() 
     ));
     assert!(eval_document_image(&mut raw_solid_doc, 1).is_err());
     assert!(raw_solid_doc.evaluate(NgNodeId(1), "out").is_err());
+
+    let three_16k_solid_bsg = format!(
+        "schema=1\nkind=graph\nnodes\n\
+         1,{COMP_SOURCE},0,0,width=16384;height=16384;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
+         2,{COMP_SOURCE},0,140,width=16384;height=16384;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
+         3,{COMP_SOURCE},0,280,width=16384;height=16384;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n\
+         edges\n"
+    );
+    assert!(matches!(
+        open_compositor_document(&three_16k_solid_bsg),
+        Err(BridgeError::BadParam { node: 3, ref param, .. }) if param == "dimensions"
+    ));
+    let mut raw_three_16k = GraphDocument::open(
+        &three_16k_solid_bsg,
+        &TestNoAssets,
+        &register_compositor_kinds,
+    )
+    .unwrap();
+    assert!(matches!(
+        document_to_comp_graph(&raw_three_16k, 16),
+        Err(BridgeError::BadParam { node: 3, ref param, .. }) if param == "dimensions"
+    ));
+    assert!(matches!(
+        eval_document_image(&mut raw_three_16k, 1),
+        Err(BridgeError::BadParam { node: 3, ref param, .. }) if param == "dimensions"
+    ));
 
     // 2. Hostile `comp.roto_mask` declaring 16384x16384 -> rejected at open, convert, and eval!
     let giant_roto_bsg = format!(
@@ -985,6 +1013,8 @@ fn eight_k_comp_graph_and_bsg_roundtrip_respects_config_ceiling() {
         "8K Source + RotoMask + ApplyMask must open cleanly"
     );
 
+    // Checks the MAX_BRIDGE_GRAPH_PIXELS budget boundary on open only (not evaluated in unit
+    // tests to avoid allocating 8 GiB of cached RGBA32F frames).
     let mut eight_node_8k_bsg = format!(
         "schema=1\nkind=graph\nnodes\n\
          1,{COMP_SOURCE},0,0,width=8192;height=8192;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\n"
@@ -1149,7 +1179,7 @@ fn pre_existing_large_graphs_and_panoramas_encode_decode_and_evaluate() {
         assert_eq!(rt.node_count(), 13);
     }
 
-    // 4. Panorama Source wider than 8192 (12000x2000 = 24M px <= MAX_SOURCE_PIXELS, 12000 <= MAX_SOURCE_DIM)
+    // 4. Panorama Source wider than 8192 (12000x2000 = 24M px, 12000 <= MAX_SOURCE_DIM)
     //    encodes, reopens, converts, and evaluates cleanly.
     {
         assert_eq!(MAX_SOURCE_DIM, 16_384);
@@ -1209,5 +1239,59 @@ fn pre_existing_large_graphs_and_panoramas_encode_decode_and_evaluate() {
         let doc_img = eval_document_image(&mut doc, g).unwrap();
         assert_images_bit_exact(&orig_img, &rt_img, "12000x32 gradient panorama rt");
         assert_images_bit_exact(&orig_img, &doc_img, "12000x32 gradient panorama doc");
+    }
+
+    // 6. Full 16384x8192 equirectangular (360°) solid panorama (134.2M px = 2 GiB, above 8192^2)
+    //    encodes, opens, converts, and evaluates cleanly; drops buffers between phases so peak
+    //    RAM stays bounded in unit tests.
+    {
+        let (w, h) = (16_384, 8_192);
+        let px = [0.25_f32, 0.5, 0.75, 1.0];
+        let bsg = {
+            let pano = ImageRgba::filled(w, h, MAX_SOURCE_DIM, px).unwrap();
+            let mut comp = CompGraph::new(4);
+            let src_id = comp.add_node(CompOp::Source(pano)).unwrap();
+            assert_eq!(src_id, 1);
+            comp_graph_to_text(&comp).expect("16384x8192 panorama CompGraph must encode")
+        };
+
+        let mut doc = open_compositor_document(&bsg).expect("16384x8192 panorama .bsg must open");
+
+        {
+            let mut rt =
+                document_to_comp_graph(&doc, 4).expect("16384x8192 panorama must convert back");
+            assert_eq!(rt.node_count(), 1);
+            let rt_img = rt
+                .eval(1)
+                .expect("16384x8192 panorama CompGraph must evaluate");
+            assert_eq!((rt_img.width, rt_img.height), (w, h));
+            for &(x, y) in &[(0, 0), (w / 2, h / 2), (w - 1, h - 1)] {
+                for (actual, expected) in rt_img.get(x, y).iter().zip(&px) {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+        }
+
+        {
+            let doc_img = eval_document_image(&mut doc, 1)
+                .expect("16384x8192 panorama GraphDocument must evaluate");
+            assert_eq!((doc_img.width, doc_img.height), (w, h));
+            for &(x, y) in &[(0, 0), (w / 2, h / 2), (w - 1, h - 1)] {
+                for (actual, expected) in doc_img.get(x, y).iter().zip(&px) {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                }
+            }
+        }
+        drop(doc);
+
+        // Single 16384x16384 solid source (268.4M px = 4 GiB <= MAX_BRIDGE_GRAPH_PIXELS) also
+        // opens cleanly (budget-boundary check only, not evaluated to avoid a 4+ GiB allocation).
+        let single_16k_bsg = format!(
+            "schema=1\nkind=graph\nnodes\n1,{COMP_SOURCE},0,0,width=16384;height=16384;encoding=solid;data=AAAAAAAAAAAAAAAAAAAAAA\nedges\n"
+        );
+        assert!(
+            open_compositor_document(&single_16k_bsg).is_ok(),
+            "single 16384x16384 source must open within MAX_SOURCE_DIM and MAX_BRIDGE_GRAPH_PIXELS"
+        );
     }
 }
