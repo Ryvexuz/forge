@@ -1,15 +1,18 @@
 //! Incremental concrete syntax tree (CST) parsing, error recovery, structural
-//! highlighting, and fold-range extraction backed by `tree-sitter` (`MIT`).
+//! highlighting, and fold-range extraction behind [`EditorSyntaxBackend`].
 
+use std::borrow::Cow;
 use std::ops::Range;
-
-use tree_sitter::{InputEdit, Language, Node, Parser, Point, Tree};
 
 use crate::buffer::TextBuffer;
 use crate::error::EditorError;
 use crate::highlight::{CaptureKind, HighlightSpan};
+use crate::syntax::{
+    EditorSyntaxBackend, EditorSyntaxNode, EditorSyntaxPoint, EditorSyntaxTree,
+    TreeSitterEditorBackend,
+};
 
-/// Languages supported by the incremental `tree-sitter` CST engine.
+/// Languages supported by the incremental CST engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyntaxLanguage {
     Rust,
@@ -39,31 +42,12 @@ impl SyntaxLanguage {
             Self::Json => "json",
         }
     }
-
-    /// Returns the compiled `tree-sitter` language grammar (`MIT`).
-    pub fn tree_sitter_language(self) -> Language {
-        match self {
-            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::Json => tree_sitter_json::LANGUAGE.into(),
-        }
-    }
 }
 
-/// Zero-based `(row, byte_column)` position matching `tree-sitter::Point`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CstPoint {
-    pub row: usize,
-    pub column: usize,
-}
+/// Zero-based `(row, byte_column)` position in a CST document.
+pub type CstPoint = EditorSyntaxPoint;
 
-impl CstPoint {
-    fn to_ts(self) -> Point {
-        Point::new(self.row, self.column)
-    }
-}
-
-/// Precomputed byte & point edit descriptor for incremental `Tree::edit`.
+/// Precomputed byte & point edit descriptor for incremental [`EditorSyntaxTree::edit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CstEdit {
     pub start_byte: usize,
@@ -113,17 +97,6 @@ impl CstEdit {
             new_end_point,
         })
     }
-
-    fn to_ts(self) -> InputEdit {
-        InputEdit {
-            start_byte: self.start_byte,
-            old_end_byte: self.old_end_byte,
-            new_end_byte: self.new_end_byte,
-            start_position: self.start_point.to_ts(),
-            old_end_position: self.old_end_point.to_ts(),
-            new_end_position: self.new_end_point.to_ts(),
-        }
-    }
 }
 
 /// Recovered syntax error or missing token span reported by the CST.
@@ -160,17 +133,23 @@ pub struct FoldRange {
     pub kind: FoldKind,
 }
 
-/// Incremental `tree-sitter` document holding the compiled parser and latest CST.
+/// Incremental CST document holding an [`EditorSyntaxBackend`] and latest syntax tree.
 pub struct CstDocument {
     language: SyntaxLanguage,
-    parser: Parser,
-    tree: Option<Tree>,
+    backend: Box<dyn EditorSyntaxBackend>,
+    tree: Option<Box<dyn EditorSyntaxTree>>,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CstDocument>();
+};
 
 impl std::fmt::Debug for CstDocument {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CstDocument")
             .field("language", &self.language)
+            .field("backend", &self.backend.name())
             .field("has_tree", &self.tree.is_some())
             .finish()
     }
@@ -178,26 +157,38 @@ impl std::fmt::Debug for CstDocument {
 
 impl Clone for CstDocument {
     fn clone(&self) -> Self {
-        let mut parser = Parser::new();
-        let _ = parser.set_language(&self.language.tree_sitter_language());
         Self {
             language: self.language,
-            parser,
-            tree: self.tree.clone(),
+            backend: self.backend.clone_backend(),
+            tree: self.tree.as_ref().map(|t| t.clone_tree()),
         }
     }
 }
 
 impl CstDocument {
-    /// Creates an incremental CST document configured for `language`.
+    /// Creates an incremental CST document configured for `language` using the
+    /// default [`TreeSitterEditorBackend`].
     pub fn new(language: SyntaxLanguage) -> Result<Self, EditorError> {
-        let mut parser = Parser::new();
-        parser
-            .set_language(&language.tree_sitter_language())
-            .map_err(|err| EditorError::HighlightError(format!("tree-sitter language error: {err}")))?;
+        let backend = TreeSitterEditorBackend::for_language(language)?;
+        Self::with_backend(language, Box::new(backend))
+    }
+
+    /// Creates an incremental CST document configured for `language` using a
+    /// caller-supplied [`EditorSyntaxBackend`].
+    pub fn with_backend(
+        language: SyntaxLanguage,
+        backend: Box<dyn EditorSyntaxBackend>,
+    ) -> Result<Self, EditorError> {
+        if !backend.supports_language(language) {
+            return Err(EditorError::HighlightError(format!(
+                "syntax backend `{}` does not support language `{}`",
+                backend.name(),
+                language.as_str()
+            )));
+        }
         Ok(Self {
             language,
-            parser,
+            backend,
             tree: None,
         })
     }
@@ -206,13 +197,24 @@ impl CstDocument {
         self.language
     }
 
-    pub fn tree(&self) -> Option<&Tree> {
-        self.tree.as_ref()
+    /// Name of the active [`EditorSyntaxBackend`].
+    pub fn backend_name(&self) -> &str {
+        self.backend.name()
     }
 
-    /// Performs a full CST parse directly over `TextBuffer` rope leaves.
+    /// Active [`EditorSyntaxBackend`] reference.
+    pub fn backend(&self) -> &dyn EditorSyntaxBackend {
+        self.backend.as_ref()
+    }
+
+    /// Backend-agnostic latest parsed syntax tree, if any.
+    pub fn syntax_tree(&self) -> Option<&dyn EditorSyntaxTree> {
+        self.tree.as_deref()
+    }
+
+    /// Performs a full CST parse directly over `TextBuffer`.
     pub fn parse_full(&mut self, buf: &TextBuffer) -> Result<(), EditorError> {
-        let tree = parse_with_buffer(&mut self.parser, buf, None)?;
+        let tree = self.backend.parse(self.language, buf, None)?;
         self.tree = Some(tree);
         Ok(())
     }
@@ -221,8 +223,10 @@ impl CstDocument {
     /// Falls back to a full parse if no prior tree exists.
     pub fn apply_edit(&mut self, post_buf: &TextBuffer, edit: CstEdit) -> Result<(), EditorError> {
         if let Some(prev) = self.tree.as_mut() {
-            prev.edit(&edit.to_ts());
-            let updated = parse_with_buffer(&mut self.parser, post_buf, Some(prev))?;
+            prev.edit(edit);
+            let updated = self
+                .backend
+                .parse(self.language, post_buf, Some(prev.as_ref()))?;
             self.tree = Some(updated);
             Ok(())
         } else {
@@ -244,7 +248,9 @@ impl CstDocument {
 
     /// Returns `true` if the CST contains any `ERROR` or `MISSING` nodes.
     pub fn has_errors(&self) -> bool {
-        self.tree.as_ref().is_some_and(|t| t.root_node().has_error())
+        self.tree
+            .as_ref()
+            .is_some_and(|t| t.root_node().has_error())
     }
 
     /// Collects up to `limit` syntax error or missing-token spans, pruning error-free subtrees.
@@ -252,13 +258,12 @@ impl CstDocument {
         let Some(tree) = self.tree.as_ref() else {
             return Vec::new();
         };
-        let root = tree.root_node();
-        if !root.has_error() || limit == 0 {
+        if !tree.root_node().has_error() || limit == 0 {
             return Vec::new();
         }
 
         let mut out = Vec::new();
-        let mut cursor = root.walk();
+        let mut cursor = tree.walk();
         let mut descending = true;
 
         loop {
@@ -303,9 +308,8 @@ impl CstDocument {
         let Some(tree) = self.tree.as_ref() else {
             return Vec::new();
         };
-        let root = tree.root_node();
         let mut out = Vec::new();
-        let mut cursor = root.walk();
+        let mut cursor = tree.walk();
         let mut descending = true;
 
         loop {
@@ -314,15 +318,16 @@ impl CstDocument {
                 let start_line = node.start_position().row;
                 let end_line = node.end_position().row;
                 if end_line > start_line
-                    && let Some(kind) = classify_fold_kind(self.language, node.kind()) {
-                        out.push(FoldRange {
-                            start_line,
-                            end_line,
-                            start_byte: node.start_byte(),
-                            end_byte: node.end_byte(),
-                            kind,
-                        });
-                    }
+                    && let Some(kind) = classify_fold_kind(self.language, node.kind())
+                {
+                    out.push(FoldRange {
+                        start_line,
+                        end_line,
+                        start_byte: node.start_byte(),
+                        end_byte: node.end_byte(),
+                        kind,
+                    });
+                }
                 if end_line > start_line && cursor.goto_first_child() {
                     continue;
                 }
@@ -368,7 +373,8 @@ impl CstDocument {
         };
 
         let mut spans = Vec::new();
-        let mut cursor = tree.root_node().walk();
+        let mut cursor = tree.walk();
+        let mut ancestors: Vec<Cow<'_, str>> = Vec::new();
         let mut descending = true;
 
         loop {
@@ -377,23 +383,38 @@ impl CstDocument {
             let n_end = node.end_byte();
 
             if descending {
+                let parent_kind = ancestors.last().map(Cow::as_ref);
+                let grand_kind = ancestors
+                    .len()
+                    .checked_sub(2)
+                    .map(|idx| ancestors[idx].as_ref());
+
                 if n_end <= start_byte || n_start >= end_byte {
                     // Subtree does not intersect requested viewport byte range.
-                } else if let Some(kind) = classify_whole_node_highlight(self.language, &node) {
+                } else if let Some(kind) =
+                    classify_whole_node_highlight(self.language, &node, parent_kind)
+                {
                     push_clipped_span(&mut spans, n_start, n_end, start_byte, end_byte, kind);
                 } else if node.child_count() == 0 {
                     if n_end > n_start
-                        && let Some(kind) = classify_leaf_highlight(self.language, &node) {
-                            push_clipped_span(&mut spans, n_start, n_end, start_byte, end_byte, kind);
-                        }
-                } else if cursor.goto_first_child() {
-                    continue;
+                        && let Some(kind) =
+                            classify_leaf_highlight(self.language, &node, parent_kind, grand_kind)
+                    {
+                        push_clipped_span(&mut spans, n_start, n_end, start_byte, end_byte, kind);
+                    }
+                } else {
+                    let current_kind = node.kind_cow();
+                    if cursor.goto_first_child() {
+                        ancestors.push(current_kind);
+                        continue;
+                    }
                 }
             }
 
             if cursor.goto_next_sibling() {
                 descending = true;
             } else if cursor.goto_parent() {
+                ancestors.pop();
                 descending = false;
             } else {
                 break;
@@ -402,17 +423,6 @@ impl CstDocument {
 
         Ok(spans)
     }
-}
-
-fn parse_with_buffer(
-    parser: &mut Parser,
-    buf: &TextBuffer,
-    old_tree: Option<&Tree>,
-) -> Result<Tree, EditorError> {
-    let mut callback = |byte_offset: usize, _point: Point| -> &[u8] { buf.leaf_bytes_at(byte_offset) };
-    parser
-        .parse_with_options(&mut callback, old_tree, None)
-        .ok_or_else(|| EditorError::HighlightError("tree-sitter parser returned no tree".into()))
 }
 
 fn push_clipped_span(
@@ -460,7 +470,16 @@ fn classify_fold_kind(lang: SyntaxLanguage, kind: &str) -> Option<FoldKind> {
     }
 }
 
-fn classify_whole_node_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Option<CaptureKind> {
+// Note: Checking `node.field_name()` against the cursor's ancestor stack is
+// equivalent to `parent.child_by_field_name(f)` for every field inspected by
+// `classify_whole_node_highlight` and `classify_leaf_highlight` (`key`, `name`,
+// `function`, `field`, `macro`, `attribute`), because none of them repeats
+// among siblings.
+fn classify_whole_node_highlight(
+    lang: SyntaxLanguage,
+    node: &EditorSyntaxNode<'_>,
+    parent_kind: Option<&str>,
+) -> Option<CaptureKind> {
     let kind = node.kind();
     match lang {
         SyntaxLanguage::Rust => match kind {
@@ -489,14 +508,9 @@ fn classify_whole_node_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Optio
         SyntaxLanguage::Json => match kind {
             "comment" => Some(CaptureKind::Comment),
             "string" => {
-                if let Some(parent) = node.parent()
-                    && parent.kind() == "pair"
-                        && parent
-                            .child_by_field_name("key")
-                            .is_some_and(|k| k.id() == node.id())
-                    {
-                        return Some(CaptureKind::Attribute);
-                    }
+                if parent_kind == Some("pair") && node.field_name() == Some("key") {
+                    return Some(CaptureKind::Attribute);
+                }
                 Some(CaptureKind::String)
             }
             "number" => Some(CaptureKind::Number),
@@ -506,7 +520,12 @@ fn classify_whole_node_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Optio
     }
 }
 
-fn classify_leaf_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Option<CaptureKind> {
+fn classify_leaf_highlight(
+    lang: SyntaxLanguage,
+    node: &EditorSyntaxNode<'_>,
+    parent_kind: Option<&str>,
+    grand_kind: Option<&str>,
+) -> Option<CaptureKind> {
     let kind = node.kind();
     if kind == "ERROR" {
         return None;
@@ -517,51 +536,28 @@ fn classify_leaf_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Option<Capt
             "self" => Some(CaptureKind::Keyword),
             "metavariable" => Some(CaptureKind::Macro),
             "identifier" | "field_identifier" => {
-                if let Some(parent) = node.parent() {
-                    match parent.kind() {
-                        "function_item" | "function_signature_item"
-                            if parent
-                                .child_by_field_name("name")
-                                .is_some_and(|n| n.id() == node.id()) =>
-                        {
-                            return Some(CaptureKind::Function);
-                        }
-                        "call_expression"
-                            if parent
-                                .child_by_field_name("function")
-                                .is_some_and(|n| n.id() == node.id()) =>
-                        {
-                            return Some(CaptureKind::Function);
-                        }
-                        "field_expression" => {
-                            if let Some(grand) = parent.parent()
-                                && grand.kind() == "call_expression"
-                                    && parent
-                                        .child_by_field_name("field")
-                                        .is_some_and(|n| n.id() == node.id())
-                                {
-                                    return Some(CaptureKind::Function);
-                                }
-                        }
-                        "macro_invocation"
-                            if parent
-                                .child_by_field_name("macro")
-                                .is_some_and(|n| n.id() == node.id()) =>
-                        {
-                            return Some(CaptureKind::Macro);
-                        }
-                        "scoped_identifier" => {
-                            if let Some(grand) = parent.parent()
-                                && grand.kind() == "call_expression"
-                                    && parent
-                                        .child_by_field_name("name")
-                                        .is_some_and(|n| n.id() == node.id())
-                                {
-                                    return Some(CaptureKind::Function);
-                                }
-                        }
-                        _ => {}
+                let field = node.field_name();
+                match parent_kind {
+                    Some("function_item" | "function_signature_item") if field == Some("name") => {
+                        return Some(CaptureKind::Function);
                     }
+                    Some("call_expression") if field == Some("function") => {
+                        return Some(CaptureKind::Function);
+                    }
+                    Some("field_expression")
+                        if grand_kind == Some("call_expression") && field == Some("field") =>
+                    {
+                        return Some(CaptureKind::Function);
+                    }
+                    Some("macro_invocation") if field == Some("macro") => {
+                        return Some(CaptureKind::Macro);
+                    }
+                    Some("scoped_identifier")
+                        if grand_kind == Some("call_expression") && field == Some("name") =>
+                    {
+                        return Some(CaptureKind::Function);
+                    }
+                    _ => {}
                 }
                 Some(CaptureKind::Identifier)
             }
@@ -570,41 +566,23 @@ fn classify_leaf_highlight(lang: SyntaxLanguage, node: &Node<'_>) -> Option<Capt
         },
         SyntaxLanguage::Python => match kind {
             "identifier" => {
-                if let Some(parent) = node.parent() {
-                    match parent.kind() {
-                        "function_definition"
-                            if parent
-                                .child_by_field_name("name")
-                                .is_some_and(|n| n.id() == node.id()) =>
-                        {
-                            return Some(CaptureKind::Function);
-                        }
-                        "class_definition"
-                            if parent
-                                .child_by_field_name("name")
-                                .is_some_and(|n| n.id() == node.id()) =>
-                        {
-                            return Some(CaptureKind::Type);
-                        }
-                        "call"
-                            if parent
-                                .child_by_field_name("function")
-                                .is_some_and(|n| n.id() == node.id()) =>
-                        {
-                            return Some(CaptureKind::Function);
-                        }
-                        "attribute" => {
-                            if let Some(grand) = parent.parent()
-                                && grand.kind() == "call"
-                                    && parent
-                                        .child_by_field_name("attribute")
-                                        .is_some_and(|n| n.id() == node.id())
-                                {
-                                    return Some(CaptureKind::Function);
-                                }
-                        }
-                        _ => {}
+                let field = node.field_name();
+                match parent_kind {
+                    Some("function_definition") if field == Some("name") => {
+                        return Some(CaptureKind::Function);
                     }
+                    Some("class_definition") if field == Some("name") => {
+                        return Some(CaptureKind::Type);
+                    }
+                    Some("call") if field == Some("function") => {
+                        return Some(CaptureKind::Function);
+                    }
+                    Some("attribute")
+                        if grand_kind == Some("call") && field == Some("attribute") =>
+                    {
+                        return Some(CaptureKind::Function);
+                    }
+                    _ => {}
                 }
                 Some(CaptureKind::Identifier)
             }
@@ -710,7 +688,8 @@ fn classify_rust_unnamed_leaf(kind: &str) -> Option<CaptureKind> {
 fn classify_python_unnamed_leaf(kind: &str) -> Option<CaptureKind> {
     if matches!(
         kind,
-        "and" | "as"
+        "and"
+            | "as"
             | "assert"
             | "async"
             | "await"
