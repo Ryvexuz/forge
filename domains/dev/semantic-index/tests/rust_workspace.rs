@@ -5,10 +5,17 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use semantic_index::{RustWorkspaceIndex, SymbolKind, WorkspaceItemKind};
+use semantic_index::{
+    Lang, RefreshStats, RustWorkspaceIndex, SymbolKind, SyntaxBackend, SyntaxNode, SyntaxTree,
+    TreeSitterBackend, WorkspaceItemKind,
+};
 
 const ROOT_MANIFEST: &str = "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n";
 
@@ -170,13 +177,10 @@ fn create_workspace(root: &Path) {
 
 /// Every comment and string/char literal token, in order, per file.
 fn trivia(idx: &RustWorkspaceIndex) -> BTreeMap<String, Vec<String>> {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .unwrap();
+    let backend = TreeSitterBackend::new();
     idx.files()
         .map(|(file, src)| {
-            let tree = parser.parse(src, None).unwrap();
+            let tree = backend.parse(Lang::Rust, src).unwrap();
             let mut out = Vec::new();
             collect_kinds(
                 tree.root_node(),
@@ -197,13 +201,10 @@ fn trivia(idx: &RustWorkspaceIndex) -> BTreeMap<String, Vec<String>> {
 
 /// Identifier-like token texts per file.
 fn identifiers(idx: &RustWorkspaceIndex) -> Vec<String> {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .unwrap();
+    let backend = TreeSitterBackend::new();
     let mut out = Vec::new();
     for (_, src) in idx.files() {
-        let tree = parser.parse(src, None).unwrap();
+        let tree = backend.parse(Lang::Rust, src).unwrap();
         collect_kinds(
             tree.root_node(),
             src,
@@ -214,13 +215,12 @@ fn identifiers(idx: &RustWorkspaceIndex) -> Vec<String> {
     out
 }
 
-fn collect_kinds(node: tree_sitter::Node<'_>, src: &str, kinds: &[&str], out: &mut Vec<String>) {
+fn collect_kinds(node: SyntaxNode<'_>, src: &str, kinds: &[&str], out: &mut Vec<String>) {
     if kinds.contains(&node.kind()) {
-        out.push(src[node.start_byte()..node.end_byte()].to_string());
+        out.push(node.text(src).to_string());
         return;
     }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         collect_kinds(child, src, kinds, out);
     }
 }
@@ -519,5 +519,278 @@ fn load_reports_root_package_and_rejects_missing_manifest() {
         .unwrap_err();
     assert!(err.contains("trait"), "{err}");
     assert!(RustWorkspaceIndex::load(&root.join("src")).is_err());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+struct CountingBackend {
+    inner: TreeSitterBackend,
+    parse_calls: AtomicUsize,
+}
+
+impl CountingBackend {
+    fn new() -> Self {
+        Self {
+            inner: TreeSitterBackend::new(),
+            parse_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn take_calls(&self) -> usize {
+        self.parse_calls.swap(0, Ordering::SeqCst)
+    }
+}
+
+impl SyntaxBackend for CountingBackend {
+    fn name(&self) -> &'static str {
+        "counting-tree-sitter"
+    }
+
+    fn supports_lang(&self, lang: Lang) -> bool {
+        self.inner.supports_lang(lang)
+    }
+
+    fn parse(&self, lang: Lang, src: &str) -> Result<SyntaxTree, String> {
+        self.parse_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.parse(lang, src)
+    }
+}
+
+#[test]
+fn refresh_changed_reparses_only_modified_file_and_updates_navigation_and_rename() {
+    let root = scratch_root().with_extension("incremental");
+    create_workspace(&root);
+    let lib = "crates/core_lib/src/lib.rs";
+    let main = "crates/app/src/main.rs";
+
+    let counter = Arc::new(CountingBackend::new());
+    let mut idx = RustWorkspaceIndex::load_with_backend(
+        &root,
+        Arc::clone(&counter) as Arc<dyn SyntaxBackend>,
+    )
+    .unwrap();
+    assert_eq!(idx.backend_name(), "counting-tree-sitter");
+    assert_eq!(
+        counter.take_calls(),
+        4,
+        "initial load parses all 4 files once"
+    );
+
+    // No-op refresh parses zero files and keeps all 4 cached.
+    let noop = idx.refresh_changed().unwrap();
+    assert_eq!(
+        noop,
+        RefreshStats {
+            reparsed_files: 0,
+            cached_files: 4,
+            added_files: 0,
+            removed_files: 0,
+        }
+    );
+    assert_eq!(counter.take_calls(), 0, "no-op refresh must not call parse");
+
+    // Edit ONLY `crates/core_lib/src/lib.rs`, adding a new cross-crate helper function.
+    let edited_lib = format!(
+        "{CORE_LIB}\npub fn default_square(side: u32) -> Widget {{\n    build_widget(side)\n}}\n"
+    );
+    write(&root, lib, &edited_lib);
+
+    let stats = idx.refresh_changed().unwrap();
+    assert_eq!(stats.reparsed_files, 1);
+    assert!(
+        stats.cached_files >= 3,
+        "expected >= 3 cached files, got {}",
+        stats.cached_files
+    );
+    assert_eq!(stats.cached_files, 3);
+    assert_eq!(stats.added_files, 0);
+    assert_eq!(stats.removed_files, 0);
+    assert_eq!(
+        counter.take_calls(),
+        1,
+        "incremental refresh must re-parse only the 1 changed file"
+    );
+
+    // Go-to-definition resolves both the newly added function and existing cross-crate items.
+    let new_fn_def = idx
+        .definition_at(lib, offset_of(&idx, lib, "pub fn default_square", 7))
+        .unwrap();
+    assert_eq!(new_fn_def.name, "default_square");
+    assert_eq!(new_fn_def.item, WorkspaceItemKind::Function);
+    assert!(
+        !idx.semantic_index()
+            .definitions_named("default_square")
+            .is_empty()
+    );
+    let widget_from_main = idx
+        .definition_at(main, offset_of(&idx, main, "w: Widget", 4))
+        .unwrap();
+    assert_eq!(
+        (
+            widget_from_main.file.as_str(),
+            widget_from_main.name.as_str()
+        ),
+        (lib, "Widget")
+    );
+
+    // Edit `crates/app/src/main.rs` to call `default_square`, refresh incrementally again,
+    // then run a cross-crate safe rename on `default_square` -> `unit_square`.
+    let edited_main = APP_MAIN.replace(
+        "let w: Widget = build_widget(4);",
+        "let w: Widget = core_lib::default_square(4);",
+    );
+    write(&root, main, &edited_main);
+    let stats2 = idx.refresh_changed().unwrap();
+    assert_eq!(stats2.reparsed_files, 1);
+    assert_eq!(stats2.cached_files, 3);
+    assert_eq!(counter.take_calls(), 1);
+
+    let cross_def = idx
+        .definition_at(
+            main,
+            offset_of(&idx, main, "core_lib::default_square(4)", 12),
+        )
+        .unwrap();
+    assert_eq!(
+        (cross_def.file.as_str(), cross_def.name.as_str()),
+        (lib, "default_square")
+    );
+
+    let plan = idx
+        .plan_rename(
+            main,
+            offset_of(&idx, main, "core_lib::default_square(4)", 12),
+            "unit_square",
+        )
+        .unwrap();
+    let changed = plan.apply(&root).unwrap();
+    assert_eq!(changed, vec![main.to_string(), lib.to_string()]);
+    assert!(
+        fs::read_to_string(root.join(lib))
+            .unwrap()
+            .contains("pub fn unit_square(")
+    );
+    assert!(
+        fs::read_to_string(root.join(main))
+            .unwrap()
+            .contains("core_lib::unit_square(4)")
+    );
+
+    // Refresh after rename sees only the 2 modified files reparsed and 2 cached.
+    let _ = counter.take_calls();
+    let stats3 = idx.refresh_changed().unwrap();
+    assert_eq!(stats3.reparsed_files, 2);
+    assert_eq!(stats3.cached_files, 2);
+    assert_eq!(counter.take_calls(), 2);
+
+    // Adding and removing a file updates `added_files` / `removed_files` cleanly.
+    let extra_mod = "crates/core_lib/src/extra_helper.rs";
+    write(&root, extra_mod, "pub fn extra_val() -> u32 { 42 }\n");
+    let stats_add = idx.refresh_changed().unwrap();
+    assert_eq!(stats_add.added_files, 1);
+    assert_eq!(stats_add.reparsed_files, 1);
+    assert_eq!(stats_add.cached_files, 4);
+    assert!(idx.source(extra_mod).is_some());
+
+    fs::remove_file(root.join(extra_mod)).unwrap();
+    let stats_rm = idx.refresh_changed().unwrap();
+    assert_eq!(stats_rm.removed_files, 1);
+    assert_eq!(stats_rm.reparsed_files, 0);
+    assert_eq!(stats_rm.cached_files, 4);
+    assert!(idx.source(extra_mod).is_none());
+
+    RustWorkspaceIndex::cargo_check(&root, &root.join("target"), None)
+        .expect("workspace builds cleanly after incremental refresh and rename");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn workspace_dead_code_reports_only_seeded_dead_private_fn() {
+    let root = scratch_root().with_extension("deadcode");
+    write(&root, "Cargo.toml", ROOT_MANIFEST);
+    write(&root, "crates/core_lib/Cargo.toml", CORE_MANIFEST);
+    write(&root, "crates/app/Cargo.toml", APP_MANIFEST);
+    write(
+        &root,
+        "crates/core_lib/src/lib.rs",
+        r#"pub fn cross_crate_api(v: u32) -> u32 {
+    live_private_helper(v)
+}
+
+fn live_private_helper(v: u32) -> u32 {
+    v + 1
+}
+
+fn test_only_helper() -> u32 {
+    7
+}
+
+fn seeded_dead_private(v: u32) -> u32 {
+    v * 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exercises_helpers() {
+        assert_eq!(cross_crate_api(test_only_helper()), 8);
+    }
+}
+"#,
+    );
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        r#"fn main() {
+    let v = app_live_helper(core_lib::cross_crate_api(41));
+    println!("{v}");
+}
+
+fn app_live_helper(v: u32) -> u32 {
+    v * 2
+}
+"#,
+    );
+
+    let idx = RustWorkspaceIndex::load(&root).unwrap();
+    let target_dir = root.join("target");
+    let dead = idx.workspace_dead_code(&target_dir).unwrap();
+
+    assert_eq!(
+        dead.len(),
+        1,
+        "expected ONLY seeded_dead_private to be reported, got: {dead:#?}"
+    );
+    assert_eq!(dead[0].name, "seeded_dead_private");
+    assert_eq!(dead[0].file, "crates/core_lib/src/lib.rs");
+    assert_eq!(dead[0].crate_name, "core_lib");
+    assert_eq!(dead[0].item, Some(WorkspaceItemKind::Function));
+    assert!(dead[0].message.contains("seeded_dead_private"));
+
+    // Verify warm target_dir produces identical results on a second inspection.
+    let dead_second = idx.workspace_dead_code(&target_dir).unwrap();
+    assert_eq!(dead_second, dead);
+
+    // Verify `--force-warn=dead_code` still catches a dead function marked `#[allow(dead_code)]`.
+    let with_allow = idx.source("crates/core_lib/src/lib.rs").unwrap().replace(
+        "fn seeded_dead_private",
+        "#[allow(dead_code)]\nfn seeded_dead_private",
+    );
+    write(&root, "crates/core_lib/src/lib.rs", &with_allow);
+    let mut idx = idx;
+    idx.refresh_changed().unwrap();
+    let dead_allowed = idx.workspace_dead_code(&target_dir).unwrap();
+    assert_eq!(dead_allowed.len(), 1, "{dead_allowed:#?}");
+    assert_eq!(dead_allowed[0].name, "seeded_dead_private");
+
+    // Fail-closed: broken workspace must return Err, never empty Ok.
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() { let _: u32 = \"broken\"; }\n",
+    );
+    assert!(idx.workspace_dead_code(&target_dir).is_err());
+
     fs::remove_dir_all(&root).unwrap();
 }

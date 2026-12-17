@@ -1,35 +1,70 @@
-//! `tree-sitter` CST-backed symbol, call-site, and reference extractor for
-//! Rust, Python, and JSON source files.
+//! CST-backed symbol, call-site, and reference extractor for Rust, Python, and
+//! JSON source files, driven through [`crate::syntax::SyntaxBackend`].
 
 use std::collections::BTreeSet;
 
-use tree_sitter::{Node, Parser};
-
-use crate::index::{RefSite, SemanticIndex, SymbolDef, SymbolKind};
+use crate::index::{RefSite, SemanticIndex, SymbolDef, SymbolKind, module_name_from_path};
 use crate::lexer::{Lang, is_rust_keyword};
+use crate::syntax::{SyntaxBackend, SyntaxNode, SyntaxTree, TreeSitterBackend};
 
-pub(crate) fn index_cst_file(
+/// CST-backed indexer parameterized over a replaceable [`SyntaxBackend`].
+#[derive(Debug, Clone, Default)]
+pub struct CstIndex<B: SyntaxBackend = TreeSitterBackend> {
+    backend: B,
+}
+
+impl<B: SyntaxBackend> CstIndex<B> {
+    /// Creates a CST indexer driven by `backend`.
+    #[must_use]
+    pub const fn new(backend: B) -> Self {
+        Self { backend }
+    }
+
+    /// Returns a reference to the underlying [`SyntaxBackend`].
+    #[must_use]
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Indexes all supplied files into a [`SemanticIndex`] using this
+    /// indexer's [`SyntaxBackend`].
+    #[must_use]
+    pub fn build(&self, files: &[(&str, &str, Lang)]) -> SemanticIndex {
+        SemanticIndex::build_with_backend(files, &self.backend)
+    }
+
+    /// Indexes a single source file into `idx` using this indexer's [`SyntaxBackend`].
+    pub fn index_file(&self, idx: &mut SemanticIndex, path: &str, src: &str, lang: Lang) {
+        let module_scope = module_name_from_path(path);
+        index_cst_file_with_backend(idx, path, src, lang, &module_scope, &self.backend);
+    }
+}
+
+pub(crate) fn index_cst_file_with_backend(
     idx: &mut SemanticIndex,
     path: &str,
     src: &str,
     lang: Lang,
     module_scope: &str,
+    backend: &dyn SyntaxBackend,
 ) {
-    let ts_lang = match lang {
-        Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-        Lang::Python => tree_sitter_python::LANGUAGE.into(),
-        Lang::Json => tree_sitter_json::LANGUAGE.into(),
-        Lang::Ll => return,
-    };
-
-    let mut parser = Parser::new();
-    if parser.set_language(&ts_lang).is_err() {
+    if !backend.supports_lang(lang) {
         return;
     }
-    let Some(tree) = parser.parse(src, None) else {
+    let Ok(tree) = backend.parse(lang, src) else {
         return;
     };
+    index_syntax_tree(idx, path, src, lang, module_scope, &tree);
+}
 
+pub(crate) fn index_syntax_tree(
+    idx: &mut SemanticIndex,
+    path: &str,
+    src: &str,
+    lang: Lang,
+    module_scope: &str,
+    tree: &SyntaxTree,
+) {
     let root = tree.root_node();
     let mut def_spans = BTreeSet::new();
 
@@ -93,11 +128,17 @@ impl<'a> WalkCtx<'a> {
         }
     }
 
-    fn record_def(&mut self, node: Node<'_>, kind: SymbolKind, is_entry: bool, scope: String) -> String {
-        let name = node_text(node, self.src).to_string();
+    fn record_def(
+        &mut self,
+        node: SyntaxNode<'_>,
+        kind: SymbolKind,
+        is_entry: bool,
+        scope: String,
+    ) -> String {
+        let name = node.text(self.src).to_string();
         let start = node.start_byte();
         let end = node.end_byte();
-        let line = node.start_position().row + 1;
+        let line = node.start_row() + 1;
         let id = self.idx.definitions.len();
         self.idx.definitions.push(SymbolDef {
             id,
@@ -114,14 +155,14 @@ impl<'a> WalkCtx<'a> {
         name
     }
 
-    fn record_ref(&mut self, node: Node<'_>, scope_override: Option<String>) {
-        let name = node_text(node, self.src);
+    fn record_ref(&mut self, node: SyntaxNode<'_>, scope_override: Option<String>) {
+        let name = node.text(self.src);
         if name.is_empty() || (self.lang == Lang::Rust && is_rust_keyword(name)) {
             return;
         }
         let start = node.start_byte();
         let end = node.end_byte();
-        let line = node.start_position().row + 1;
+        let line = node.start_row() + 1;
         let is_definition = self.def_spans.contains(&start);
         let scope = scope_override.unwrap_or_else(|| self.current_scope());
         self.idx.references.push(RefSite {
@@ -136,26 +177,16 @@ impl<'a> WalkCtx<'a> {
     }
 }
 
-fn node_text<'a>(node: Node<'_>, src: &'a str) -> &'a str {
-    &src[node.start_byte()..node.end_byte()]
+fn has_rust_visibility(node: SyntaxNode<'_>) -> bool {
+    node.children()
+        .any(|child| child.kind() == "visibility_modifier")
 }
 
-fn has_rust_visibility(node: Node<'_>) -> bool {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "visibility_modifier" {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_preceding_test_attr(node: Node<'_>, src: &str) -> bool {
+fn has_preceding_test_attr(node: SyntaxNode<'_>, src: &str) -> bool {
     let mut prev = node.prev_sibling();
     while let Some(p) = prev {
         if p.kind() == "attribute_item" {
-            let text = node_text(p, src);
-            if text.contains("test") {
+            if p.text(src).contains("test") {
                 return true;
             }
             prev = p.prev_sibling();
@@ -166,29 +197,29 @@ fn has_preceding_test_attr(node: Node<'_>, src: &str) -> bool {
     false
 }
 
-fn extract_rust_impl_type(node: Node<'_>, src: &str) -> Option<String> {
+fn extract_rust_impl_type(node: SyntaxNode<'_>, src: &str) -> Option<String> {
     let ty = node.child_by_field_name("type")?;
     match ty.kind() {
-        "type_identifier" => Some(node_text(ty, src).to_string()),
+        "type_identifier" => Some(ty.text(src).to_string()),
         "generic_type" => ty
             .child_by_field_name("type")
-            .map(|inner| node_text(inner, src).to_string()),
+            .map(|inner| inner.text(src).to_string()),
         "scoped_type_identifier" => ty
             .child_by_field_name("name")
-            .map(|inner| node_text(inner, src).to_string()),
+            .map(|inner| inner.text(src).to_string()),
         _ => None,
     }
 }
 
-fn extract_rust_callee(node: Node<'_>, src: &str) -> Option<String> {
+fn extract_rust_callee(node: SyntaxNode<'_>, src: &str) -> Option<String> {
     match node.kind() {
-        "identifier" => Some(node_text(node, src).to_string()),
+        "identifier" => Some(node.text(src).to_string()),
         "scoped_identifier" => node
             .child_by_field_name("name")
-            .map(|n| node_text(n, src).to_string()),
+            .map(|n| n.text(src).to_string()),
         "field_expression" => node
             .child_by_field_name("field")
-            .map(|n| node_text(n, src).to_string()),
+            .map(|n| n.text(src).to_string()),
         "generic_function" => node
             .child_by_field_name("function")
             .and_then(|f| extract_rust_callee(f, src)),
@@ -196,12 +227,11 @@ fn extract_rust_callee(node: Node<'_>, src: &str) -> Option<String> {
     }
 }
 
-fn collect_rust_pattern_idents<'a>(pat: Node<'a>, out: &mut Vec<Node<'a>>) {
+fn collect_rust_pattern_idents<'a>(pat: SyntaxNode<'a>, out: &mut Vec<SyntaxNode<'a>>) {
     match pat.kind() {
         "identifier" => out.push(pat),
         _ => {
-            let mut cursor = pat.walk();
-            for child in pat.children(&mut cursor) {
+            for child in pat.children() {
                 if !matches!(child.kind(), "scoped_identifier" | "type_identifier") {
                     collect_rust_pattern_idents(child, out);
                 }
@@ -210,7 +240,7 @@ fn collect_rust_pattern_idents<'a>(pat: Node<'a>, out: &mut Vec<Node<'a>>) {
     }
 }
 
-fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
+fn visit_rust_node(node: SyntaxNode<'_>, ctx: &mut WalkCtx<'_>) {
     match node.kind() {
         "line_comment"
         | "block_comment"
@@ -232,12 +262,14 @@ fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
             if let Some(prev) = &prev_fn {
                 def_scope = format!("{}::{prev}", ctx.module_scope);
             }
-            let fn_name = if let Some(name_node) = node.child_by_field_name("name") {
-                let raw_name = node_text(name_node, ctx.src);
+            let name_node = node.child_by_field_name("name");
+            let fn_name = if let Some(name_node) = name_node {
+                let raw_name = name_node.text(ctx.src);
                 let is_entry = has_rust_visibility(node)
                     || has_preceding_test_attr(node, ctx.src)
                     || raw_name == "main";
-                let recorded = ctx.record_def(name_node, SymbolKind::Function, is_entry, def_scope.clone());
+                let recorded =
+                    ctx.record_def(name_node, SymbolKind::Function, is_entry, def_scope.clone());
                 ctx.idx.call_edges.entry(recorded.clone()).or_default();
                 Some(recorded)
             } else {
@@ -246,9 +278,8 @@ fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
             if let Some(name) = fn_name {
                 ctx.enclosing_fn = Some(name);
             }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if node.child_by_field_name("name").is_some_and(|n| n.id() == child.id()) {
+            for child in node.children() {
+                if name_node.is_some_and(|n| n.id() == child.id()) {
                     ctx.record_ref(child, Some(def_scope.clone()));
                 } else {
                     visit_rust_node(child, ctx);
@@ -263,8 +294,7 @@ fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
             if let Some(ty_name) = extract_rust_impl_type(node, ctx.src) {
                 ctx.type_scope = Some(ty_name);
             }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
+            for child in node.children() {
                 visit_rust_node(child, ctx);
             }
             ctx.type_scope = prev_type;
@@ -294,7 +324,7 @@ fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
                 let mut idents = Vec::new();
                 collect_rust_pattern_idents(pat, &mut idents);
                 for id_node in idents {
-                    if node_text(id_node, ctx.src) != "_" {
+                    if id_node.text(ctx.src) != "_" {
                         ctx.record_def(id_node, SymbolKind::Local, false, scope.clone());
                     }
                 }
@@ -304,13 +334,14 @@ fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
         "call_expression" => {
             if let Some(caller) = &ctx.enclosing_fn
                 && let Some(func_node) = node.child_by_field_name("function")
-                    && let Some(callee) = extract_rust_callee(func_node, ctx.src) {
-                        ctx.idx
-                            .call_edges
-                            .entry(caller.clone())
-                            .or_default()
-                            .insert(callee);
-                    }
+                && let Some(callee) = extract_rust_callee(func_node, ctx.src)
+            {
+                ctx.idx
+                    .call_edges
+                    .entry(caller.clone())
+                    .or_default()
+                    .insert(callee);
+            }
         }
 
         "identifier" | "type_identifier" | "field_identifier" => {
@@ -321,29 +352,27 @@ fn visit_rust_node(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
         _ => {}
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         visit_rust_node(child, ctx);
     }
 }
 
-fn extract_python_callee(node: Node<'_>, src: &str) -> Option<String> {
+fn extract_python_callee(node: SyntaxNode<'_>, src: &str) -> Option<String> {
     match node.kind() {
-        "identifier" => Some(node_text(node, src).to_string()),
+        "identifier" => Some(node.text(src).to_string()),
         "attribute" => node
             .child_by_field_name("attribute")
-            .map(|n| node_text(n, src).to_string()),
+            .map(|n| n.text(src).to_string()),
         _ => None,
     }
 }
 
-fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
+fn visit_python_node(node: SyntaxNode<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
     match node.kind() {
         "comment" | "string" => return,
 
         "decorated_definition" => {
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
+            for child in node.children() {
                 let is_def = matches!(child.kind(), "function_definition" | "class_definition");
                 visit_python_node(child, ctx, is_def);
             }
@@ -356,10 +385,12 @@ fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
                 Some(t) => format!("{}::{t}", ctx.module_scope),
                 None => ctx.module_scope.to_string(),
             };
-            let fn_name = if let Some(name_node) = node.child_by_field_name("name") {
-                let raw = node_text(name_node, ctx.src);
+            let name_node = node.child_by_field_name("name");
+            let fn_name = if let Some(name_node) = name_node {
+                let raw = name_node.text(ctx.src);
                 let is_entry = decorated || raw == "main" || raw.starts_with("test_");
-                let recorded = ctx.record_def(name_node, SymbolKind::Function, is_entry, def_scope.clone());
+                let recorded =
+                    ctx.record_def(name_node, SymbolKind::Function, is_entry, def_scope.clone());
                 ctx.idx.call_edges.entry(recorded.clone()).or_default();
                 Some(recorded)
             } else {
@@ -368,9 +399,8 @@ fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
             if let Some(name) = fn_name {
                 ctx.enclosing_fn = Some(name);
             }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                if node.child_by_field_name("name").is_some_and(|n| n.id() == child.id()) {
+            for child in node.children() {
+                if name_node.is_some_and(|n| n.id() == child.id()) {
                     ctx.record_ref(child, Some(def_scope.clone()));
                 } else {
                     visit_python_node(child, ctx, false);
@@ -383,14 +413,13 @@ fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
         "class_definition" => {
             let prev_type = ctx.type_scope.clone();
             let scope = ctx.current_scope();
-            let cls_name = node.child_by_field_name("name").map(|name_node| {
-                ctx.record_def(name_node, SymbolKind::Class, true, scope)
-            });
+            let cls_name = node
+                .child_by_field_name("name")
+                .map(|name_node| ctx.record_def(name_node, SymbolKind::Class, true, scope));
             if let Some(c) = cls_name {
                 ctx.type_scope = Some(c);
             }
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
+            for child in node.children() {
                 visit_python_node(child, ctx, false);
             }
             ctx.type_scope = prev_type;
@@ -399,27 +428,29 @@ fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
 
         "assignment" => {
             if let Some(left) = node.child_by_field_name("left")
-                && left.kind() == "identifier" {
-                    let kind = if ctx.enclosing_fn.is_some() {
-                        SymbolKind::Local
-                    } else {
-                        SymbolKind::Constant
-                    };
-                    let scope = ctx.current_scope();
-                    ctx.record_def(left, kind, false, scope);
-                }
+                && left.kind() == "identifier"
+            {
+                let kind = if ctx.enclosing_fn.is_some() {
+                    SymbolKind::Local
+                } else {
+                    SymbolKind::Constant
+                };
+                let scope = ctx.current_scope();
+                ctx.record_def(left, kind, false, scope);
+            }
         }
 
         "call" => {
             if let Some(caller) = &ctx.enclosing_fn
                 && let Some(func_node) = node.child_by_field_name("function")
-                    && let Some(callee) = extract_python_callee(func_node, ctx.src) {
-                        ctx.idx
-                            .call_edges
-                            .entry(caller.clone())
-                            .or_default()
-                            .insert(callee);
-                    }
+                && let Some(callee) = extract_python_callee(func_node, ctx.src)
+            {
+                ctx.idx
+                    .call_edges
+                    .entry(caller.clone())
+                    .or_default()
+                    .insert(callee);
+            }
         }
 
         "identifier" => {
@@ -430,8 +461,7 @@ fn visit_python_node(node: Node<'_>, ctx: &mut WalkCtx<'_>, decorated: bool) {
         _ => {}
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         visit_python_node(child, ctx, false);
     }
 }
@@ -443,56 +473,52 @@ struct JsonCtx<'a> {
     scope_stack: Vec<String>,
 }
 
-fn visit_json_node(node: Node<'_>, ctx: &mut JsonCtx<'_>) {
+fn visit_json_node(node: SyntaxNode<'_>, ctx: &mut JsonCtx<'_>) {
     if node.kind() == "pair"
-        && let Some(key_node) = node.child_by_field_name("key") {
-            let inner = find_json_string_content(key_node).unwrap_or(key_node);
-            let name = node_text(inner, ctx.src).to_string();
-            let start = inner.start_byte();
-            let end = inner.end_byte();
-            let line = inner.start_position().row + 1;
-            let scope = ctx.scope_stack.join(".");
-            let id = ctx.idx.definitions.len();
-            ctx.idx.definitions.push(SymbolDef {
-                id,
-                file: ctx.path.to_string(),
-                lang: Lang::Json,
-                name: name.clone(),
-                kind: SymbolKind::Key,
-                is_entry: true,
-                scope: scope.clone(),
-                span: (start, end),
-                line,
-            });
-            ctx.idx.references.push(RefSite {
-                file: ctx.path.to_string(),
-                name: name.clone(),
-                span: (start, end),
-                line,
-                scope,
-                enclosing_fn: None,
-                is_definition: true,
-            });
-            if let Some(val_node) = node.child_by_field_name("value") {
-                ctx.scope_stack.push(name);
-                visit_json_node(val_node, ctx);
-                ctx.scope_stack.pop();
-            }
-            return;
+        && let Some(key_node) = node.child_by_field_name("key")
+    {
+        let inner = find_json_string_content(key_node).unwrap_or(key_node);
+        let name = inner.text(ctx.src).to_string();
+        let start = inner.start_byte();
+        let end = inner.end_byte();
+        let line = inner.start_row() + 1;
+        let scope = ctx.scope_stack.join(".");
+        let id = ctx.idx.definitions.len();
+        ctx.idx.definitions.push(SymbolDef {
+            id,
+            file: ctx.path.to_string(),
+            lang: Lang::Json,
+            name: name.clone(),
+            kind: SymbolKind::Key,
+            is_entry: true,
+            scope: scope.clone(),
+            span: (start, end),
+            line,
+        });
+        ctx.idx.references.push(RefSite {
+            file: ctx.path.to_string(),
+            name: name.clone(),
+            span: (start, end),
+            line,
+            scope,
+            enclosing_fn: None,
+            is_definition: true,
+        });
+        if let Some(val_node) = node.child_by_field_name("value") {
+            ctx.scope_stack.push(name);
+            visit_json_node(val_node, ctx);
+            ctx.scope_stack.pop();
         }
+        return;
+    }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
+    for child in node.children() {
         visit_json_node(child, ctx);
     }
 }
 
-fn find_json_string_content(string_node: Node<'_>) -> Option<Node<'_>> {
-    let mut cursor = string_node.walk();
-    for child in string_node.children(&mut cursor) {
-        if child.kind() == "string_content" {
-            return Some(child);
-        }
-    }
-    None
+fn find_json_string_content(string_node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    string_node
+        .children()
+        .find(|child| child.kind() == "string_content")
 }

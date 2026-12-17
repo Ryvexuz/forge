@@ -7,12 +7,19 @@ pub mod refactor;
 pub mod rust_project;
 pub mod rust_toolchain;
 pub mod rust_workspace;
+pub mod syntax;
 
+pub use cst_index::CstIndex;
 pub use index::{RefSite, SemanticIndex, SymbolDef, SymbolKind};
 pub use lexer::{Lang, TokKind, Token, tokenize};
 pub use refactor::{RenameError, safe_rename};
 pub use rust_project::{RustDocuments, RustLibrary, RustRename, RustSite, RustSymbol};
 pub use rust_toolchain::{is_valid_toolchain_name, rust_tool_command};
 pub use rust_workspace::{
-    RustWorkspaceIndex, WorkspaceCrate, WorkspaceItemKind, WorkspaceLocation, WorkspaceRename,
+    RefreshStats, RustWorkspaceIndex, WorkspaceCrate, WorkspaceDeadItem, WorkspaceItemKind,
+    WorkspaceLocation, WorkspaceRename,
+};
+pub use syntax::{
+    SyntaxBackend, SyntaxNode, SyntaxNodeSpec, SyntaxSpan, SyntaxTree, SyntaxTreeBuilder,
+    TreeSitterBackend,
 };
