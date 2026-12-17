@@ -2,6 +2,7 @@
 
 pub mod background_jobs;
 mod background_render;
+pub mod cad_workspace;
 pub mod capability_pipeline;
 pub mod compositing;
 pub mod crash_agent;
@@ -68,7 +69,7 @@ use foundation::trace;
 use gpu::visbuffer::{GpuDagCutStats, GpuVisBufferRenderer, VisDebugMode};
 use window_input::latency::{Clock, LatencyRecorder, QpcClock};
 use crate::studio_audio::StudioAudioOut;
-use live_link::{export_binary_stl_bytes, export_glb_textured_bytes, import_glb_mesh_bytes};
+use live_link::{export_glb_textured_bytes, import_glb_mesh_bytes};
 use mediaio::export_rgba_png_bytes;
 use live_link::level::{
     LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp, TerrainHeightfield,
@@ -1838,21 +1839,19 @@ impl DesktopStudioApp {
         Ok(tri_count)
     }
 
-    /// Tessellates the active CAD parametric solid and uploads its `ClusterDag` into the GPU VisBuffer.
+    /// Tessellates the active CAD parametric solid from the single-truth `CadWorkspace`
+    /// (`OcctPartSession` + `OcctShape`) and uploads its `ClusterDag` into the GPU VisBuffer.
     pub fn load_parametric_cad_to_visbuffer(&mut self) -> Result<(), String> {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
         let cad = &mut self.workspace.interactive.cad;
-        let kind = match cad.solid_kind_idx % 3 {
-            0 => ParametricSolidKind::FilletedBracket,
-            1 => ParametricSolidKind::FlangedPlate,
-            _ => ParametricSolidKind::ChamferedBlock,
-        };
-        let mesh = SourceMesh::parametric_solid(kind, cad.dims_m, cad.fillet_r_m, 6)?;
+        let cad_ws = cad_workspace::CadWorkspace::from_cad_studio_state(cad)?;
+        let mesh = cad_ws.build_visbuffer_mesh()?;
         let tri_count = mesh.indices.len();
         cad.last_tri_count = tri_count;
-        let solid_name = cad.solid_name().to_string();
+        cad.last_vert_count = mesh.positions.len();
+        let solid_name = cad_ws.part_id().to_string();
 
         let dag = ClusterDag::build(&mesh);
         self.activate_imported_dag(
@@ -1939,29 +1938,33 @@ impl DesktopStudioApp {
         Ok((out_path, res.step_text))
     }
 
-    /// Exports the active CAD parametric solid to a binary `.stl` file inside scratch and `AssetDb`.
+    /// Exports the active CAD parametric solid from the single-truth `CadWorkspace` (`OcctShape`)
+    /// to a binary `.stl` file inside scratch and `AssetDb`.
     pub fn export_cad_stl_to_scratch(&mut self) -> Result<(PathBuf, usize), String> {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
         let cad = &mut self.workspace.interactive.cad;
-        let kind = match cad.solid_kind_idx % 3 {
-            0 => ParametricSolidKind::FilletedBracket,
-            1 => ParametricSolidKind::FlangedPlate,
-            _ => ParametricSolidKind::ChamferedBlock,
-        };
-        let mesh = SourceMesh::parametric_solid(kind, cad.dims_m, cad.fillet_r_m, 6)?;
-        let tri_count = mesh.indices.len();
-        let solid_name = cad.solid_name();
-        let stl = export_binary_stl_bytes(solid_name, &mesh.positions, &mesh.indices)?;
+        let cad_ws = cad_workspace::CadWorkspace::from_cad_studio_state(cad)?;
+        let stl_art = cad_ws.export_stl()?;
+        let tri_count = stl_art.triangle_count;
+        let solid_name = stl_art.part_id;
+        let stl = stl_art.stl_bytes;
         let byte_len = stl.len();
         cad.last_stl_bytes = byte_len;
         cad.last_tri_count = tri_count;
+        cad.last_vert_count = stl_art.vertex_count;
 
         let uri = format!("cad://mfg/{solid_name}.stl");
         let mut meta = std::collections::BTreeMap::new();
         meta.insert("format".into(), "binary_stl".into());
+        meta.insert("engine".into(), "brep-kernel::occt_native".into());
+        meta.insert("unit".into(), "mm".into());
         meta.insert("tris".into(), tri_count.to_string());
+        meta.insert(
+            "signed_volume_mm3".into(),
+            format!("{:.6}", stl_art.signed_volume_mm3),
+        );
         self.workspace.context.doc.db.upsert(
             &uri,
             asset_db::AssetKind::Generic,
@@ -1972,6 +1975,41 @@ impl DesktopStudioApp {
         let out_path = write_scratch_bytes(&format!("{solid_name}.stl"), &stl)?;
         self.mode_status = format!("STL {} ({byte_len}B)", uri);
         Ok((out_path, byte_len))
+    }
+
+    /// Exports the active CAD parametric solid from the single-truth `CadWorkspace` (`OcctShape`)
+    /// as an orthographic DXF R12 engineering drawing into scratch and `AssetDb`.
+    pub fn export_cad_dxf_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let cad_ws =
+            cad_workspace::CadWorkspace::from_cad_studio_state(&self.workspace.interactive.cad)?;
+        let dxf_art = cad_ws.export_dxf_r12(
+            &[
+                assemblies_drawings::ViewKind::Top,
+                assemblies_drawings::ViewKind::Front,
+                assemblies_drawings::ViewKind::Right,
+            ],
+            &assemblies_drawings::OcctProjectionOptions::default(),
+        )?;
+        let solid_name = dxf_art.part_id;
+        let uri = format!("cad://drawings/{solid_name}.dxf");
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("format".into(), "DXF-R12".into());
+        meta.insert("engine".into(), "assemblies-drawings".into());
+        meta.insert("unit".into(), "mm".into());
+        meta.insert("views".into(), dxf_art.sheet.views.len().to_string());
+        self.workspace.context.doc.db.upsert(
+            &uri,
+            asset_db::AssetKind::Generic,
+            dxf_art.dxf_text.as_bytes().to_vec(),
+            meta,
+        );
+        self.workspace.context.selected_uri = Some(uri.clone());
+        let out_path = write_scratch_text(&format!("{solid_name}.dxf"), &dxf_art.dxf_text)?;
+        self.mode_status = format!("DXF {} ({}B)", uri, dxf_art.dxf_text.len());
+        Ok((out_path, dxf_art.dxf_text))
     }
 
     /// Exports the active CAD parametric solid as backplot-verified 2.5D RS-274 CNC G-code

@@ -103,6 +103,58 @@ impl Polygon2D {
         ])
     }
 
+    /// Regular CCW `segments`-gon inscribed inside the circle `(center, radius)`.
+    /// Every point on or inside the polygon lies strictly within `radius` of `center`.
+    pub fn circle_inscribed(center: Vec2, radius: f64, segments: usize) -> Result<Self, CamError> {
+        if !center[0].is_finite() || !center[1].is_finite() || !radius.is_finite() {
+            return Err(CamError::non_finite("Polygon2D::circle_inscribed"));
+        }
+        if radius <= EPS_LEN || segments < 3 {
+            return Err(CamError::invalid_input(
+                "Polygon2D::circle_inscribed",
+                "requires radius > 0 and segments >= 3",
+            ));
+        }
+        let mut verts = Vec::with_capacity(segments);
+        for k in 0..segments {
+            let ang = std::f64::consts::TAU * (k as f64) / (segments as f64);
+            verts.push([
+                center[0] + radius * ang.cos(),
+                center[1] + radius * ang.sin(),
+            ]);
+        }
+        Self::new(verts)
+    }
+
+    /// Regular CCW `segments`-gon circumscribed outside the circle `(center, radius)`.
+    /// Every edge is tangent to the circle, so every point outside the polygon is at distance `>= radius`.
+    pub fn circle_circumscribed(
+        center: Vec2,
+        radius: f64,
+        segments: usize,
+    ) -> Result<Self, CamError> {
+        if !center[0].is_finite() || !center[1].is_finite() || !radius.is_finite() {
+            return Err(CamError::non_finite("Polygon2D::circle_circumscribed"));
+        }
+        if radius <= EPS_LEN || segments < 3 {
+            return Err(CamError::invalid_input(
+                "Polygon2D::circle_circumscribed",
+                "requires radius > 0 and segments >= 3",
+            ));
+        }
+        let half = std::f64::consts::PI / (segments as f64);
+        let r_vert = radius / half.cos();
+        let mut verts = Vec::with_capacity(segments);
+        for k in 0..segments {
+            let ang = std::f64::consts::TAU * (k as f64) / (segments as f64);
+            verts.push([
+                center[0] + r_vert * ang.cos(),
+                center[1] + r_vert * ang.sin(),
+            ]);
+        }
+        Self::new(verts)
+    }
+
     pub fn signed_area(&self) -> f64 {
         signed_area_pts(&self.vertices)
     }
@@ -429,10 +481,7 @@ pub(crate) fn scanline_x_intervals(y: f64, polys: &[Polygon2D]) -> Vec<(f64, f64
     merge_intervals(intervals)
 }
 
-pub(crate) fn subtract_intervals(
-    base: &[(f64, f64)],
-    holes: &[(f64, f64)],
-) -> Vec<(f64, f64)> {
+pub(crate) fn subtract_intervals(base: &[(f64, f64)], holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut current = base.to_vec();
     for &(hx0, hx1) in holes {
         let mut next = Vec::new();
@@ -528,7 +577,10 @@ fn build_raw_offset_polyline(verts: &[Vec2], delta: f64) -> Vec<Vec2> {
             }
             // Bevel-clip acute outer miter exceeding 2.5 * |delta_mm|.
             let sign = delta.signum();
-            let bis_raw = [sign * (n_prev[0] + n_curr[0]), sign * (n_prev[1] + n_curr[1])];
+            let bis_raw = [
+                sign * (n_prev[0] + n_curr[0]),
+                sign * (n_prev[1] + n_curr[1]),
+            ];
             let u_out = normalize2(bis_raw).unwrap_or_else(|| {
                 normalize2([d_prev[0] - d_curr[0], d_prev[1] - d_curr[1]]).unwrap_or(n_prev)
             });
@@ -671,8 +723,7 @@ fn winding_number(poly: &[Vec2], p: Vec2) -> i32 {
         let a = poly[i];
         let b = poly[(i + 1) % n];
         if a[1] <= p[1] {
-            if b[1] > p[1] && cross2([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]) > 0.0
-            {
+            if b[1] > p[1] && cross2([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]) > 0.0 {
                 wn += 1;
             }
         } else if b[1] <= p[1]
@@ -708,10 +759,7 @@ fn strictly_interior_point(poly: &[Vec2]) -> Option<Vec2> {
             }
         }
         if !contains_other {
-            return Some([
-                (a[0] + b[0] + c[0]) / 3.0,
-                (a[1] + b[1] + c[1]) / 3.0,
-            ]);
+            return Some([(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0]);
         }
     }
     None
@@ -998,6 +1046,170 @@ fn simplify_collinear_closed(pts: &[Vec2]) -> Vec<Vec2> {
     cur
 }
 
+/// Andrew's monotone chain 2D CCW convex hull.
+pub(crate) fn convex_hull_2d(points: &[Vec2]) -> Vec<Vec2> {
+    let mut pts: Vec<Vec2> = points
+        .iter()
+        .copied()
+        .filter(|p| p[0].is_finite() && p[1].is_finite())
+        .collect();
+    if pts.len() < 3 {
+        return pts;
+    }
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    pts.dedup_by(|a, b| dist2(*a, *b) <= 1e-8);
+    if pts.len() < 3 {
+        return pts;
+    }
+
+    let mut lower: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2 {
+            let a = lower[lower.len() - 2];
+            let b = lower[lower.len() - 1];
+            if cross2([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]) <= 1e-11 {
+                lower.pop();
+            } else {
+                break;
+            }
+        }
+        lower.push(p);
+    }
+
+    let mut upper: Vec<Vec2> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2 {
+            let a = upper[upper.len() - 2];
+            let b = upper[upper.len() - 1];
+            if cross2([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]) <= 1e-11 {
+                upper.pop();
+            } else {
+                break;
+            }
+        }
+        upper.push(p);
+    }
+
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Builds a clean CCW outer bounding polygon that strictly encloses the convex hull of `points`
+/// (with optional `outward_pad_mm >= 0`), preserving long straight edges exactly while sampling
+/// curved corners by supporting tangent half-planes so no chord ever cuts inward.
+pub(crate) fn conservative_outer_polygon_from_points(
+    points: &[Vec2],
+    outward_pad_mm: f64,
+    min_long_edge_mm: f64,
+    curve_angle_step_rad: f64,
+) -> Result<Polygon2D, CamError> {
+    let hull = convex_hull_2d(points);
+    if hull.len() < 3 {
+        return Err(CamError::invalid_input(
+            "conservative_outer_polygon_from_points",
+            "fewer than 3 non-collinear points for outer silhouette",
+        ));
+    }
+
+    let pad = outward_pad_mm.max(0.0);
+    let n = hull.len();
+    let mut edges: Vec<(Vec2, Vec2, f64, f64)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = hull[i];
+        let b = hull[(i + 1) % n];
+        let len = dist2(a, b);
+        if let Some(dir) = normalize2([b[0] - a[0], b[1] - a[1]]) {
+            let nrm = [dir[1], -dir[0]]; // Outward normal for CCW polygon.
+            let p_shifted = [a[0] + pad * nrm[0], a[1] + pad * nrm[1]];
+            let ang = dir[1].atan2(dir[0]);
+            edges.push((p_shifted, dir, len, ang));
+        }
+    }
+    if edges.len() < 3 {
+        return Err(CamError::invalid_input(
+            "conservative_outer_polygon_from_points",
+            "degenerate convex hull edges",
+        ));
+    }
+
+    // Keep every straight edge >= min_long_edge_mm, plus one supporting edge per
+    // curve_angle_step_rad turn along curved runs (keeping turn < 60 deg between adjacent lines).
+    let step_rad = curve_angle_step_rad.clamp(0.08, 0.6);
+    let mut kept: Vec<(Vec2, Vec2)> = Vec::new();
+    let mut last_dir: Option<Vec2> = None;
+
+    for &(pt, dir, len, _) in &edges {
+        let keep_edge = if len >= min_long_edge_mm {
+            true
+        } else if let Some(prev_d) = last_dir {
+            let turn = cross2(prev_d, dir).atan2(dot2(prev_d, dir)).abs();
+            turn >= step_rad
+        } else {
+            true
+        };
+        if keep_edge {
+            // Avoid keeping nearly-parallel duplicate tangent lines.
+            if let Some(prev_d) = last_dir
+                && cross2(prev_d, dir).abs() <= 1e-4
+                && dot2(prev_d, dir) > 0.0
+            {
+                continue;
+            }
+            kept.push((pt, dir));
+            last_dir = Some(dir);
+        }
+    }
+
+    // Ensure wrap-around doesn't duplicate the first direction.
+    while kept.len() > 3 {
+        let first_d = kept[0].1;
+        let last_d = kept[kept.len() - 1].1;
+        if cross2(last_d, first_d).abs() <= 1e-4 && dot2(last_d, first_d) > 0.0 {
+            kept.pop();
+        } else {
+            break;
+        }
+    }
+
+    // Verify no adjacent kept edges have an obtuse turn >= 120 deg (which would make half-plane
+    // intersection shoot far away); if so, fall back to all non-parallel hull edges.
+    let mut turn_ok = kept.len() >= 3;
+    if turn_ok {
+        for i in 0..kept.len() {
+            let d0 = kept[i].1;
+            let d1 = kept[(i + 1) % kept.len()].1;
+            let turn = cross2(d0, d1).atan2(dot2(d0, d1));
+            if turn <= 1e-5 || turn > 2.2 {
+                turn_ok = false;
+                break;
+            }
+        }
+    }
+    if !turn_ok {
+        kept = edges.iter().map(|&(p, d, _, _)| (p, d)).collect();
+    }
+
+    let m = kept.len();
+    let mut verts: Vec<Vec2> = Vec::with_capacity(m);
+    for i in 0..m {
+        let (p0, d0) = kept[i];
+        let (p1, d1) = kept[(i + 1) % m];
+        if let Some(inter) = line_intersection(p0, d0, p1, d1)
+            && verts.last().is_none_or(|last| dist2(*last, inter) > 1e-6)
+        {
+            verts.push(inter);
+        }
+    }
+    if verts.len() >= 2 && dist2(*verts.first().unwrap(), *verts.last().unwrap()) <= 1e-6 {
+        verts.pop();
+    }
+
+    let simplified = simplify_collinear_closed(&verts);
+    Polygon2D::new(simplified)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,5 +1261,33 @@ mod tests {
         assert_eq!(out.len(), 1);
         let (_, max_b) = out[0].bounds();
         assert!(max_b[0] < 25.0);
+    }
+
+    #[test]
+    fn conservative_outer_polygon_encloses_circle_and_preserves_box() {
+        // Pure rectangle -> exact 4 vertices
+        let rect_pts = vec![
+            [0.0, 0.0],
+            [80.0, 0.0],
+            [80.0, 60.0],
+            [0.0, 60.0],
+            [40.0, 30.0],
+        ];
+        let poly_rect = conservative_outer_polygon_from_points(&rect_pts, 0.0, 1.0, 0.2).unwrap();
+        assert_eq!(poly_rect.vertices.len(), 4);
+        assert!((poly_rect.signed_area() - 4800.0).abs() < 1e-6);
+
+        // Dense circle of radius 18 -> clean polygon strictly enclosing every circle point
+        let mut circle_pts = Vec::new();
+        for k in 0..180 {
+            let a = std::f64::consts::TAU * (k as f64) / 180.0;
+            circle_pts.push([40.0 + 18.0 * a.cos(), 30.0 + 18.0 * a.sin()]);
+        }
+        let poly_circ =
+            conservative_outer_polygon_from_points(&circle_pts, 0.02, 1.0, 0.25).unwrap();
+        assert!(poly_circ.vertices.len() <= 40);
+        for &pt in &circle_pts {
+            assert!(poly_circ.contains_point(pt), "missing point {pt:?}");
+        }
     }
 }

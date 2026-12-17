@@ -67,12 +67,11 @@ impl fmt::Display for AsmError {
             Self::UnderConstrainedComponent {
                 component_index,
                 detail,
-            } => write!(
-                f,
-                "under-constrained component {component_index}: {detail}"
-            ),
+            } => write!(f, "under-constrained component {component_index}: {detail}"),
             Self::DegenerateGeometry { detail } => write!(f, "degenerate geometry: {detail}"),
-            Self::DxfFormat { line, detail } => write!(f, "DXF format error at line {line}: {detail}"),
+            Self::DxfFormat { line, detail } => {
+                write!(f, "DXF format error at line {line}: {detail}")
+            }
             Self::RoundTripMismatch { detail } => write!(f, "DXF round-trip mismatch: {detail}"),
             Self::ResourceLimit { context } => write!(f, "resource limit exceeded: {context}"),
             Self::UnsafePath { path, reason } => write!(f, "unsafe path `{path}`: {reason}"),

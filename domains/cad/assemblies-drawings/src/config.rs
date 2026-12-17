@@ -118,7 +118,9 @@ impl AsmConfig {
             }
             if val.starts_with('[') || val.starts_with('{') || val.starts_with('\'') {
                 return Err(AsmError::InvalidSettings {
-                    detail: format!("line {line_num}: unsupported TOML value construct for `{key}`"),
+                    detail: format!(
+                        "line {line_num}: unsupported TOML value construct for `{key}`"
+                    ),
                 });
             }
             kv.insert(key.to_string(), val.to_string());
@@ -161,8 +163,7 @@ impl AsmConfig {
 
         let artifact_subdir =
             parse_quoted_str(kv.get("artifact_subdir").unwrap(), "artifact_subdir")?;
-        let canonical_unit =
-            parse_quoted_str(kv.get("canonical_unit").unwrap(), "canonical_unit")?;
+        let canonical_unit = parse_quoted_str(kv.get("canonical_unit").unwrap(), "canonical_unit")?;
         let seed = parse_positive_u64(get_unquoted(&kv, "seed")?, "seed")?;
 
         let residual_tol = parse_quoted_tol(&kv, "residual_tol")?;
@@ -229,8 +230,8 @@ pub fn discover_broadsword_scratch_dir(
     crate_dir: &Path,
     max_levels: usize,
 ) -> Result<PathBuf, AsmError> {
-    if let Some(env_val) = std::env::var_os("FORGE_SCRATCH_DIR")
-        .or_else(|| std::env::var_os("BROADSWORD_SCRATCH_DIR"))
+    if let Some(env_val) =
+        std::env::var_os("FORGE_SCRATCH_DIR").or_else(|| std::env::var_os("BROADSWORD_SCRATCH_DIR"))
     {
         if env_val.is_empty() {
             return Err(AsmError::InvalidSettings {
@@ -293,10 +294,11 @@ pub fn discover_broadsword_scratch_dir(
                                 source,
                             })?;
                         check_no_reparse_point(&root_dir, &root_meta)?;
-                        let canon_root = fs::canonicalize(&root_dir).map_err(|source| AsmError::Io {
-                            path: root_dir.display().to_string(),
-                            source,
-                        })?;
+                        let canon_root =
+                            fs::canonicalize(&root_dir).map_err(|source| AsmError::Io {
+                                path: root_dir.display().to_string(),
+                                source,
+                            })?;
                         if !canon_crate.starts_with(&canon_root) {
                             return Err(AsmError::UnsafePath {
                                 path: crate_dir.display().to_string(),
@@ -759,9 +761,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, AsmError> 
     })
 }
 
-fn parse_orchestration_root_toml(
-    input: &str,
-) -> Result<Option<OrchestrationRootConfig>, AsmError> {
+fn parse_orchestration_root_toml(input: &str) -> Result<Option<OrchestrationRootConfig>, AsmError> {
     if input.is_empty() {
         return Err(AsmError::InvalidSettings {
             detail: "empty broadsword.toml".to_string(),
@@ -778,7 +778,10 @@ fn parse_orchestration_root_toml(
     for (byte_idx, ch) in input.char_indices() {
         if matches!(ch, '\x0b' | '\x0c' | '\u{0085}' | '\u{2028}' | '\u{2029}') {
             return Err(AsmError::InvalidSettings {
-                detail: format!("disallowed line separator U+{:04X} at byte {byte_idx}", ch as u32),
+                detail: format!(
+                    "disallowed line separator U+{:04X} at byte {byte_idx}",
+                    ch as u32
+                ),
             });
         }
     }
@@ -807,20 +810,26 @@ fn parse_orchestration_root_toml(
         }
         let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
             return Err(AsmError::InvalidSettings {
-                detail: format!("orchestration broadsword.toml line {line_num}: expected `key = value`"),
+                detail: format!(
+                    "orchestration broadsword.toml line {line_num}: expected `key = value`"
+                ),
             });
         };
         let key = trim_ascii_ws(raw_key);
         validate_toml_key(key, line_num)?;
         if !seen_keys.insert(key.to_string()) {
             return Err(AsmError::InvalidSettings {
-                detail: format!("orchestration broadsword.toml line {line_num}: duplicate key `{key}`"),
+                detail: format!(
+                    "orchestration broadsword.toml line {line_num}: duplicate key `{key}`"
+                ),
             });
         }
         let val = trim_ascii_ws(raw_val);
         if val.is_empty() {
             return Err(AsmError::InvalidSettings {
-                detail: format!("orchestration broadsword.toml line {line_num}: empty value for `{key}`"),
+                detail: format!(
+                    "orchestration broadsword.toml line {line_num}: empty value for `{key}`"
+                ),
             });
         }
         match key {
@@ -944,9 +953,11 @@ fn parse_positive_usize(raw: &str, field: &str) -> Result<usize, AsmError> {
             detail: format!("invalid unsigned integer `{raw}` for `{field}`"),
         });
     }
-    let v = raw.parse::<usize>().map_err(|_| AsmError::InvalidSettings {
-        detail: format!("integer `{raw}` out of range for `{field}`"),
-    })?;
+    let v = raw
+        .parse::<usize>()
+        .map_err(|_| AsmError::InvalidSettings {
+            detail: format!("integer `{raw}` out of range for `{field}`"),
+        })?;
     if v == 0 {
         return Err(AsmError::InvalidSettings {
             detail: format!("{field} must be > 0"),
@@ -1132,8 +1143,7 @@ mod tests {
     #[test]
     fn crate_broadsword_toml_loads_cleanly() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let cfg =
-            AsmConfig::load_from_crate_dir(&crate_dir).expect("broadsword.toml should load");
+        let cfg = AsmConfig::load_from_crate_dir(&crate_dir).expect("broadsword.toml should load");
         assert_eq!(cfg.canonical_unit, "mm");
         assert_eq!(cfg.artifact_subdir, "node312-assemblies");
         assert_eq!(cfg.residual_tol, 1e-6);

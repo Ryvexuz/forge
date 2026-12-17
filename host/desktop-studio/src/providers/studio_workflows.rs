@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
-use adaptive_geom::{ParametricSolidKind, SourceMesh};
+use assemblies_drawings::{OcctProjectionOptions, ViewKind};
 use asset_db::{AssetDb, AssetKind};
 use audio_dsp::block::Block;
 use audio_dsp::effect::{BiquadEffect, DelayEffect, GainEffect};
@@ -16,20 +16,15 @@ use brep_kernel::brep::{Axis, EdgePredicate, Solid};
 use brep_kernel::config::{BrepConfig, BrepLimits};
 use brep_kernel::fillet::fillet_edge;
 use brep_kernel::step::export_step_solid;
-use cam::{
-    BackplotConfig, BackplotReport, ContourSide, CuttingParams, Operation, PocketStrategy,
-    Polygon2D, StockSpec, ToolSpec, export_gcode_rs274, generate_toolpath,
-    simulate_and_verify_gcode,
-};
+use cam::BackplotReport;
 use eda_pcb::{
     DesignRules, FootprintPlacement, Layer, Netlist, PadDef, PadLayers, PadShape, PcbBoard,
     PinDirection, PinRef, Schematic, SchematicComponent, SchematicNet, SchematicPin,
     compile_netlist, export_fab_files, run_drc,
 };
 use gis_core::{Crs, DemGrid, LonLat, UtmCoord, reproject_point, wgs84_to_utm};
-use live_link::{
-    LengthUnit, LiveDocument, MaterialSpec, PartGeometry, PlayableLevel, SpatialFrame, export_binary_stl_bytes,
-};
+use live_link::{LengthUnit, LiveDocument, MaterialSpec, PartGeometry, PlayableLevel};
+use crate::cad_workspace::{CadWorkspace, recommended_cam_options_for_shape};
 use crate::studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, EdaStudioState, GeoStudioState};
 
 pub fn default_brep_config() -> Result<BrepConfig, String> {
@@ -71,15 +66,33 @@ pub struct CadPipelineResult {
     pub mass_kg: f64,
 }
 
-/// Builds a real `brep-kernel` manifold solid in `mm`/Z-up, converts physical bounds via
-/// `SpatialFrame::cad_brep()` -> `SpatialFrame::rigid_body()` (`m`/Y-up), exports STEP AP214,
-/// and publishes into `LiveDocument`.
+/// Builds the active CAD Studio solid via the single-truth `CadWorkspace` (`OcctPartSession` +
+/// live `OcctShape`), exports STEP AP214, and publishes into `LiveDocument`.
 pub fn execute_real_cad_solid(
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
     material: MaterialSpec,
 ) -> Result<CadPipelineResult, String> {
-    execute_real_cad_solid_for_part(cad, doc, None, material)
+    let workspace = CadWorkspace::from_cad_studio_state(cad)?;
+    let step = workspace.export_step_ap214()?;
+    let tess = workspace.tessellate()?;
+    let result = publish_occt_cad_solid(
+        doc,
+        step.part_id.clone(),
+        material,
+        &step.counts,
+        &step.mass_props,
+        tess.vertices.len(),
+        tess.triangles.len(),
+        step.step_text,
+    )?;
+    cad.apply_real_brep_metrics(
+        result.face_count,
+        tess.vertices.len(),
+        tess.triangles.len(),
+        result.step_text.len(),
+    );
+    Ok(result)
 }
 
 pub(crate) fn execute_real_cad_solid_for_part(
@@ -88,15 +101,10 @@ pub(crate) fn execute_real_cad_solid_for_part(
     explicit_part: Option<(&str, [f64; 3])>,
     material: MaterialSpec,
 ) -> Result<CadPipelineResult, String> {
-    let (part_id, dims_mm) = match explicit_part {
-        Some((id, dims_mm)) => (id.to_string(), dims_mm),
-        None => {
-            let dims_mm = SpatialFrame::rigid_body()
-                .convert_dimensions(SpatialFrame::cad_brep(), cad.dims_m.map(f64::from))
-                .map_err(|e| e.to_string())?;
-            (cad.solid_name().to_string(), dims_mm)
-        }
+    let Some((id, dims_mm)) = explicit_part else {
+        return execute_real_cad_solid(cad, doc, material);
     };
+    let part_id = id.to_string();
     let fillet_r_mm = LengthUnit::Millimeters.from_meters(f64::from(cad.fillet_r_m));
     let cfg = default_brep_config()?;
 
@@ -105,17 +113,20 @@ pub(crate) fn execute_real_cad_solid_for_part(
     let (solid, geometry) = if fillet_r_mm == 0.0 {
         (base_solid, PartGeometry::RectangularBox)
     } else {
-        if !fillet_r_mm.is_finite() || fillet_r_mm <= 0.01
+        if !fillet_r_mm.is_finite()
+            || fillet_r_mm <= 0.01
             || fillet_r_mm >= 0.45 * dims_mm[0].min(dims_mm[1])
         {
             return Err("unsupported fillet radius".into());
         }
-        let edge = base_solid.select_edge(&EdgePredicate::AxisAlignedThrough {
-            axis: Axis::Z,
-            coord_a: dims_mm[0],
-            coord_b: dims_mm[1],
-            tol: cfg.length_tol_mm,
-        }).map_err(|e| e.to_string())?;
+        let edge = base_solid
+            .select_edge(&EdgePredicate::AxisAlignedThrough {
+                axis: Axis::Z,
+                coord_a: dims_mm[0],
+                coord_b: dims_mm[1],
+                tol: cfg.length_tol_mm,
+            })
+            .map_err(|e| e.to_string())?;
         let fillet = fillet_edge(&base_solid, edge, fillet_r_mm, &cfg)
             .map_err(|e| format!("brep-kernel fillet: {e}"))?;
         (fillet, PartGeometry::UnsupportedBrep)
@@ -125,9 +136,87 @@ pub(crate) fn execute_real_cad_solid_for_part(
         export_step_solid(&solid, &cfg).map_err(|e| format!("brep-kernel STEP export: {e}"))?;
     let result = publish_cad_solid(doc, part_id, dims_mm, material, geometry, &solid, step_text)?;
     cad.apply_real_brep_metrics(
-        result.face_count, result.vertex_count, result.face_count * 2, result.step_text.len(),
+        result.face_count,
+        result.vertex_count,
+        result.face_count * 2,
+        result.step_text.len(),
     );
     Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_occt_cad_solid(
+    doc: &mut LiveDocument,
+    part_id: String,
+    material: MaterialSpec,
+    counts: &brep_kernel::occt_native::OcctShapeCounts,
+    mass_props: &brep_kernel::occt_native::OcctMassProps,
+    mesh_vert_count: usize,
+    mesh_tri_count: usize,
+    step_text: String,
+) -> Result<CadPipelineResult, String> {
+    let dims_mm = [
+        (mass_props.bbox_max[0] - mass_props.bbox_min[0]).max(1e-3),
+        (mass_props.bbox_max[1] - mass_props.bbox_min[1]).max(1e-3),
+        (mass_props.bbox_max[2] - mass_props.bbox_min[2]).max(1e-3),
+    ];
+    let face_count = counts.faces as usize;
+    let edge_count = counts.edges as usize;
+    let vertex_count = counts.vertices as usize;
+    let geometry = if face_count == 6 && edge_count == 12 && vertex_count == 8 {
+        PartGeometry::RectangularBox
+    } else {
+        PartGeometry::UnsupportedBrep
+    };
+    let vol_m3 = LengthUnit::Millimeters.convert_volume(LengthUnit::Meters, mass_props.volume_mm3);
+
+    let uri = format!("cad://exports/{part_id}.step");
+    if let Some(previous) = doc.db.get_by_uri(&uri)
+        && (previous.metadata.get("part") != Some(&part_id)
+            || !doc
+                .get_part(&part_id)
+                .is_some_and(|p| doc.db.dependencies(previous.id) == [p.asset_id]))
+    {
+        return Err("STEP export URI already belongs to another source".into());
+    }
+    let rec = doc
+        .publish_brep(
+            &part_id,
+            dims_mm,
+            material,
+            (mesh_vert_count, mesh_tri_count),
+            geometry,
+            step_text.as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut meta = rec.source_metadata();
+    meta.insert("origin".into(), "CornerMin".into());
+    meta.insert("format".into(), "STEP-AP214".into());
+    meta.insert("engine".into(), "brep-kernel::occt_native".into());
+    meta.insert("part".into(), part_id.clone());
+    meta.insert("unit".into(), "mm".into());
+    meta.insert("up_axis".into(), "Z".into());
+    meta.insert("step_faces".into(), face_count.to_string());
+    meta.insert("edges".into(), edge_count.to_string());
+    meta.insert("verts".into(), vertex_count.to_string());
+    meta.insert("tris".into(), mesh_tri_count.to_string());
+    meta.insert("volume_m3".into(), format!("{vol_m3:.9}"));
+
+    let step_bytes = step_text.as_bytes().to_vec();
+    let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
+    doc.db
+        .add_dependency(step_id, rec.asset_id)
+        .map_err(|e| e.to_string())?;
+
+    Ok(CadPipelineResult {
+        part_id,
+        step_text,
+        face_count,
+        edge_count,
+        vertex_count,
+        volume_m3: vol_m3,
+        mass_kg: vol_m3 * rec.phys.material.density_kg_m3,
+    })
 }
 
 pub(crate) fn publish_cad_solid(
@@ -196,106 +285,25 @@ pub struct CadCamDeliverableResult {
     pub backplot: BackplotReport,
 }
 
-/// Generates and backplot-verifies real 2.5D RS-274 CNC G-code using `domains/cad/cam`
-/// from `CadStudioState` dimensions (`SpatialFrame::rigid_body()` -> `SpatialFrame::cad_brep()` mm).
+/// Generates and backplot-verifies real B-rep-driven 2.5D RS-274 CNC G-code using `domains/cad/cam`
+/// directly from the single-truth `CadWorkspace` (`OcctPartSession` + `OcctShape`).
 pub fn execute_real_cad_gcode(
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
 ) -> Result<(String, String, BackplotReport), String> {
-    let part_id = cad.solid_name();
-    let dims_m = [
-        f64::from(cad.dims_m[0]),
-        f64::from(cad.dims_m[1]),
-        f64::from(cad.dims_m[2]),
-    ];
-    let dims_mm = SpatialFrame::rigid_body()
-        .convert_dimensions(SpatialFrame::cad_brep(), dims_m)
-        .map_err(|e| e.to_string())?;
-
-    let dx_mm = dims_mm[0].max(20.0);
-    let dy_mm = dims_mm[1].max(20.0);
-    let dz_mm = dims_mm[2].max(10.0);
-    let tool_diam_mm = 6.0_f64.min(dx_mm.min(dy_mm) * 0.25).max(1.0);
-    let margin = (tool_diam_mm * 2.0).max(12.0);
-    let stock_w = dx_mm + 2.0 * margin;
-    let stock_h = dy_mm + 2.0 * margin;
-    let cut_depth = (dz_mm * 0.2).clamp(2.0, 5.0);
-
-    let stock = StockSpec::new(0.0, stock_w, 0.0, stock_h, 0.0, -dz_mm)
-        .map_err(|e| format!("cam StockSpec: {e}"))?;
-    let tool = ToolSpec::new(1, tool_diam_mm, (dz_mm + 5.0).max(20.0))
-        .map_err(|e| format!("cam ToolSpec: {e}"))?;
-    let params = CuttingParams {
-        stepover_mm: (tool_diam_mm * 0.4).max(0.5),
-        stepdown_mm: (cut_depth * 0.5).max(1.0),
-        safe_z_mm: 5.0,
-        feed_xy_mm_min: 600.0,
-        feed_z_mm_min: 200.0,
-        spindle_rpm: 12_000,
-        lead_in_radius_mm: (tool_diam_mm * 0.15).max(0.25),
-    };
-
-    let outer_poly = Polygon2D::rect(margin, margin, margin + dx_mm, margin + dy_mm)
-        .map_err(|e| format!("cam outer Polygon2D: {e}"))?;
-    let mut ops = vec![Operation::Contour2D {
-        profile: outer_poly,
-        side: ContourSide::Outer,
-        z_top: 0.0,
-        z_bottom: -cut_depth,
-    }];
-
-    if dx_mm >= 6.0 * tool_diam_mm && dy_mm >= 6.0 * tool_diam_mm {
-        let wall = (dx_mm.min(dy_mm) * 0.22).max(tool_diam_mm * 1.5);
-        let pocket_poly = Polygon2D::rect(
-            margin + wall,
-            margin + wall,
-            margin + dx_mm - wall,
-            margin + dy_mm - wall,
-        )
-        .map_err(|e| format!("cam pocket Polygon2D: {e}"))?;
-        let pocket_depth = (cut_depth * 0.75).max(1.0);
-        ops.push(Operation::Pocket2D {
-            boundary: pocket_poly,
-            islands: Vec::new(),
-            strategy: PocketStrategy::OffsetContour,
-            z_top: 0.0,
-            z_bottom: -pocket_depth,
-        });
-    }
-
-    let toolpath = generate_toolpath(&stock, &tool, &params, &ops)
-        .map_err(|e| format!("cam generate_toolpath: {e}"))?;
-    let gcode =
-        export_gcode_rs274(&toolpath).map_err(|e| format!("cam export_gcode_rs274: {e}"))?;
-
-    let cell_mm = ((stock_w * stock_h) / 160_000.0).sqrt().max(0.5);
-    let backplot = simulate_and_verify_gcode(
-        &gcode,
-        &stock,
-        &tool,
-        &ops,
-        &BackplotConfig {
-            cell_mm,
-            gouge_tol_mm: 0.05,
-        },
-    )
-    .map_err(|e| format!("cam simulate_and_verify_gcode: {e}"))?;
-    if backplot.gouge_count > 0 || backplot.rapid_crash_count > 0 {
-        return Err(format!(
-            "CAM backplot failed verification: gouges={}, rapid_crashes={}",
-            backplot.gouge_count, backplot.rapid_crash_count
-        ));
-    }
-    if backplot.removed_volume_mm3 <= 0.0 {
-        return Err("CAM backplot removed zero material".to_string());
-    }
+    let workspace = CadWorkspace::from_cad_studio_state(cad)?;
+    let cam_opts = recommended_cam_options_for_shape(workspace.shape()?)?;
+    let cam_art = workspace.export_cam_gcode(&cam_opts)?;
+    let part_id = workspace.part_id();
+    let gcode = cam_art.plan.gcode;
+    let backplot = cam_art.backplot;
 
     let bytes = gcode.as_bytes().to_vec();
     cad.last_gcode_bytes = bytes.len();
     let uri = format!("cad://cam/{part_id}.nc");
     let mut meta = BTreeMap::new();
     meta.insert("format".into(), "RS274-GCODE".into());
-    meta.insert("engine".into(), "cam::generate_toolpath+backplot".into());
+    meta.insert("engine".into(), "cam::brep_cam+occt_backplot".into());
     meta.insert("part".into(), part_id.to_string());
     meta.insert("unit".into(), "mm".into());
     meta.insert("cut_moves".into(), backplot.cut_move_count.to_string());
@@ -314,38 +322,49 @@ pub fn execute_real_cad_gcode(
     Ok((uri, gcode, backplot))
 }
 
-/// Executes full real CAD/CAM deliverables: `brep-kernel` B-Rep STEP AP214, binary STL,
-/// and `domains/cad/cam` toolpath + RS-274 G-code + backplot verification.
+/// Executes full real single-truth CAD/CAM deliverables from ONE `CadWorkspace` (`OcctPartSession`
+/// and `OcctShape`): OCCT STEP AP214, binary STL, orthographic DXF R12, and B-rep-driven RS-274
+/// G-code with exact OCCT B-rep backplot verification.
 pub fn execute_real_cad_cam_bundle(
     cad: &mut CadStudioState,
     doc: &mut LiveDocument,
     material: MaterialSpec,
 ) -> Result<CadCamDeliverableResult, String> {
-    let cad_res = execute_real_cad_solid(cad, doc, material)?;
+    let workspace = CadWorkspace::from_cad_studio_state(cad)?;
+    let cam_opts = recommended_cam_options_for_shape(workspace.shape()?)?;
+    let deliverables = workspace.generate_all_deliverables(
+        &[ViewKind::Top, ViewKind::Front, ViewKind::Right],
+        &OcctProjectionOptions::default(),
+        &cam_opts,
+    )?;
+    workspace.publish_deliverables(&deliverables, doc, material.clone())?;
 
-    let kind = match cad.solid_kind_idx % 3 {
-        0 => ParametricSolidKind::FilletedBracket,
-        1 => ParametricSolidKind::FlangedPlate,
-        _ => ParametricSolidKind::ChamferedBlock,
+    let vol_m3 = LengthUnit::Millimeters
+        .convert_volume(LengthUnit::Meters, deliverables.mass_props.volume_mm3);
+    cad.apply_real_brep_metrics(
+        deliverables.counts.faces as usize,
+        deliverables.stl.vertex_count,
+        deliverables.stl.triangle_count,
+        deliverables.step.step_text.len(),
+    );
+    cad.last_stl_bytes = deliverables.stl.stl_bytes.len();
+    cad.last_gcode_bytes = deliverables.cam.plan.gcode.len();
+
+    let cad_res = CadPipelineResult {
+        part_id: deliverables.part_id,
+        step_text: deliverables.step.step_text,
+        face_count: deliverables.counts.faces as usize,
+        edge_count: deliverables.counts.edges as usize,
+        vertex_count: deliverables.counts.vertices as usize,
+        volume_m3: vol_m3,
+        mass_kg: vol_m3 * material.density_kg_m3,
     };
-    let mesh = SourceMesh::parametric_solid(kind, cad.dims_m, cad.fillet_r_m, 6)?;
-    let stl_bytes = export_binary_stl_bytes(&cad_res.part_id, &mesh.positions, &mesh.indices)?;
-    cad.last_stl_bytes = stl_bytes.len();
-    cad.last_tri_count = mesh.indices.len();
-    let stl_uri = format!("cad://mfg/{}.stl", cad_res.part_id);
-    let mut stl_meta = BTreeMap::new();
-    stl_meta.insert("format".into(), "binary_stl".into());
-    stl_meta.insert("tris".into(), mesh.indices.len().to_string());
-    doc.db
-        .upsert(&stl_uri, AssetKind::Generic, stl_bytes.clone(), stl_meta);
-
-    let (_nc_uri, gcode_text, backplot) = execute_real_cad_gcode(cad, doc)?;
 
     Ok(CadCamDeliverableResult {
         cad: cad_res,
-        stl_bytes,
-        gcode_text,
-        backplot,
+        stl_bytes: deliverables.stl.stl_bytes,
+        gcode_text: deliverables.cam.plan.gcode,
+        backplot: deliverables.cam.backplot,
     })
 }
 

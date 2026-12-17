@@ -2957,11 +2957,10 @@ fn layer3_capability_pipeline_executes_real_domain_workflows_and_agent_ops() {
 
 #[test]
 fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engines() {
-    use brep_kernel::step::import_step_solid;
+    use brep_kernel::occt_native::OcctShape;
     use cam::parse_gcode_rs274;
     use desktop_studio::capability_pipeline::{
-        default_brep_config, execute_real_audio_dsp_wav, execute_real_cad_cam_bundle,
-        execute_real_geo_deliverable,
+        execute_real_audio_dsp_wav, execute_real_cad_cam_bundle, execute_real_geo_deliverable,
     };
     use desktop_studio::export_deliverables_bundle;
     use desktop_studio::modes_ui::resolve_scratch_file;
@@ -2987,9 +2986,16 @@ fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engin
         step_txt.contains("CYLINDRICAL_SURFACE("),
         "expected brep-kernel fillet cylindrical surface in STEP"
     );
-    let brep_cfg = default_brep_config().unwrap();
-    let imported = import_step_solid(&step_txt, &brep_cfg).expect("brep-kernel STEP roundtrip");
-    assert!(imported.solid.faces().len() > 6, "filleted solid must have >6 faces");
+    let reimported = OcctShape::from_step_bytes(step_txt.as_bytes(), true)
+        .expect("OCCT STEP AP214 roundtrip");
+    assert!(reimported.shape.is_valid().expect("reimported is_valid"));
+    let re_counts = reimported.shape.counts().expect("reimported counts");
+    assert!(re_counts.faces > 6, "filleted solid must have >6 faces");
+    let re_mass = reimported
+        .shape
+        .mass_properties()
+        .expect("reimported mass_properties");
+    assert!(re_mass.volume_mm3 > 0.0, "reimported STEP volume must be > 0");
 
     let stl_bytes = std::fs::read(out_dir.join("4.5-cad/filleted_bracket.stl")).expect("read STL");
     assert!(stl_bytes.len() > 84);

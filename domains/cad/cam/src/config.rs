@@ -145,8 +145,7 @@ impl CamConfig {
 
         let artifact_subdir =
             parse_quoted_str(kv.get("artifact_subdir").unwrap(), "artifact_subdir")?;
-        let canonical_unit =
-            parse_quoted_str(kv.get("canonical_unit").unwrap(), "canonical_unit")?;
+        let canonical_unit = parse_quoted_str(kv.get("canonical_unit").unwrap(), "canonical_unit")?;
         let seed = parse_positive_u64(get_unquoted(&kv, "seed")?, "seed")?;
 
         let backplot_cell_mm = parse_quoted_pos_f64(&kv, "backplot_cell_mm")?;
@@ -229,8 +228,7 @@ pub fn discover_broadsword_scratch_dir(
     let canon_crate = fs::canonicalize(crate_dir)
         .map_err(|err| CamError::io(crate_dir.display().to_string(), err))?;
 
-    let allow_harness =
-        std::env::var("FORGE_ALLOW_HARNESS_CONFIG").as_deref() == Ok("1");
+    let allow_harness = std::env::var("FORGE_ALLOW_HARNESS_CONFIG").as_deref() == Ok("1");
     let candidates = if allow_harness {
         &["forge.toml", "broadsword.toml"][..]
     } else {
@@ -366,16 +364,15 @@ pub fn write_scratch_artifact(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&cur)
-                    .map_err(|err| CamError::io(cur.display().to_string(), err))?;
+                fs::create_dir(&cur).map_err(|err| CamError::io(cur.display().to_string(), err))?;
                 let meta = fs::symlink_metadata(&cur)
                     .map_err(|err| CamError::io(cur.display().to_string(), err))?;
                 check_no_reparse_point(&cur, &meta)?;
             }
             Err(e) => return Err(CamError::io(cur.display().to_string(), e)),
         }
-        let canon_cur = fs::canonicalize(&cur)
-            .map_err(|err| CamError::io(cur.display().to_string(), err))?;
+        let canon_cur =
+            fs::canonicalize(&cur).map_err(|err| CamError::io(cur.display().to_string(), err))?;
         if !canon_cur.starts_with(&canon_scratch) {
             return Err(CamError::unsafe_path(
                 cur.display().to_string(),
@@ -410,8 +407,8 @@ pub fn write_scratch_artifact(
     file.flush()
         .map_err(|err| CamError::io(target.display().to_string(), err))?;
 
-    let canon_target = fs::canonicalize(&target)
-        .map_err(|err| CamError::io(target.display().to_string(), err))?;
+    let canon_target =
+        fs::canonicalize(&target).map_err(|err| CamError::io(target.display().to_string(), err))?;
     if !canon_target.starts_with(&canon_scratch) {
         return Err(CamError::unsafe_path(
             target.display().to_string(),
@@ -445,8 +442,8 @@ pub fn read_scratch_artifact(
         check_no_reparse_point(&cur, &meta)?;
     }
 
-    let canon_target = fs::canonicalize(&cur)
-        .map_err(|err| CamError::io(cur.display().to_string(), err))?;
+    let canon_target =
+        fs::canonicalize(&cur).map_err(|err| CamError::io(cur.display().to_string(), err))?;
     if !canon_target.starts_with(&canon_scratch) {
         return Err(CamError::unsafe_path(
             cur.display().to_string(),
@@ -587,8 +584,8 @@ impl CadErrorLike {
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, CamError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| CamError::io(path.display().to_string(), err))?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|err| CamError::io(path.display().to_string(), err))?;
     check_no_reparse_point(path, &meta)?;
     let file = File::open(path).map_err(|err| CamError::io(path.display().to_string(), err))?;
     let limit = (max_bytes as u64).saturating_add(1);
@@ -606,9 +603,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, CamError> 
         .map_err(|_| CamError::invalid_settings(format!("`{}` is not valid UTF-8", path.display())))
 }
 
-fn parse_orchestration_root_toml(
-    input: &str,
-) -> Result<Option<OrchestrationRootConfig>, CamError> {
+fn parse_orchestration_root_toml(input: &str) -> Result<Option<OrchestrationRootConfig>, CamError> {
     if input.is_empty() {
         return Err(CamError::invalid_settings("empty broadsword.toml"));
     }
@@ -850,9 +845,7 @@ fn parse_quoted_pos_f64(kv: &BTreeMap<String, String>, key: &str) -> Result<f64,
     let s = parse_quoted_str(kv.get(key).unwrap(), key)?;
     let v = parse_strict_f64(&s, key)?;
     if v <= 0.0 {
-        return Err(CamError::invalid_settings(format!(
-            "{key}={v} must be > 0"
-        )));
+        return Err(CamError::invalid_settings(format!("{key}={v} must be > 0")));
     }
     Ok(v)
 }
@@ -880,9 +873,9 @@ fn parse_strict_f64(s: &str, field: &str) -> Result<f64, CamError> {
         )));
     }
     validate_decimal_grammar(s, field)?;
-    let v: f64 = s.parse().map_err(|_| {
-        CamError::invalid_settings(format!("invalid float `{s}` for `{field}`"))
-    })?;
+    let v: f64 = s
+        .parse()
+        .map_err(|_| CamError::invalid_settings(format!("invalid float `{s}` for `{field}`")))?;
     if !v.is_finite() {
         return Err(CamError::non_finite(format!(
             "overflowing float `{s}` for `{field}`"
