@@ -2,9 +2,9 @@
 //!
 //! Only the keys needed to enumerate packages and their targets are read:
 //! `[workspace] members/exclude`, `[package] name/autobins`, `[lib] name/path`,
-//! `[[bin]] name/path` and `[[test]] name/path`. Strings, arrays of strings
-//! (including multi-line arrays) and booleans are understood; everything else
-//! is ignored.
+//! `[[bin]] name/path`, `[[test]] name/path`, `[[example]] path` and `[[bench]] path`.
+//! Strings, arrays of strings (including multi-line arrays) and booleans are
+//! understood; everything else is ignored.
 
 use std::{
     collections::BTreeMap,
@@ -38,6 +38,7 @@ pub(crate) struct Manifest {
     pub lib_path: Option<String>,
     pub bins: Vec<Target>,
     pub tests: Vec<Target>,
+    pub example_and_bench_paths: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -133,6 +134,7 @@ pub(crate) fn parse_manifest(text: &str) -> Manifest {
         ..Manifest::default()
     };
     let mut section = String::new();
+    let mut array_table = false;
     let mut pending = String::new();
     let mut depth = 0;
     for line in text.lines() {
@@ -149,7 +151,8 @@ pub(crate) fn parse_manifest(text: &str) -> Manifest {
             if trimmed.starts_with('[') && !trimmed.contains('=') {
                 let header = trimmed.trim_start_matches('[').trim_end_matches(']').trim();
                 section = header.to_string();
-                if trimmed.starts_with("[[") {
+                array_table = trimmed.starts_with("[[");
+                if array_table {
                     match header {
                         "bin" => m.bins.push(Target::default()),
                         "test" => m.tests.push(Target::default()),
@@ -184,6 +187,9 @@ pub(crate) fn parse_manifest(text: &str) -> Manifest {
             ("package", "autobins", Value::Bool(v)) => m.autobins = v,
             ("lib", "name", Value::Str(v)) => m.lib_name = Some(v),
             ("lib", "path", Value::Str(v)) => m.lib_path = Some(v),
+            ("example" | "bench", "path", Value::Str(v)) if array_table => {
+                m.example_and_bench_paths.push(v);
+            }
             ("bin", "name", Value::Str(v)) => {
                 if let Some(t) = m.bins.last_mut() {
                     t.name = Some(v);
@@ -237,6 +243,16 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
 
 fn is_skipped_dir_name(name: &str) -> bool {
     name.starts_with('.') || name == "target"
+}
+
+/// Check each directory before descending. A leaf metadata check alone
+/// follows symlinks in the parent path.
+pub(crate) fn is_source_dir(root: &Path, rel: &str) -> bool {
+    let mut path = root.to_path_buf();
+    rel.split('/').all(|part| {
+        path.push(part);
+        !is_skipped_dir_name(part) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+    })
 }
 
 /// Expands a workspace member pattern (`crates/*`, `tools/app-?`, `cli`) into
