@@ -82,6 +82,10 @@ pub enum ModeUiAction {
     DevDiff,
     DevBookmark,
     DevReopen,
+    /// Jump to the definition of the identifier under the cursor (`semantic-index`).
+    DevGoToDefinition,
+    /// Rename the struct/method/fn under the cursor to the FIND text, workspace-wide.
+    DevSafeRename,
     // Audio
     AudioOpenMix,
     AudioRenderMix,
@@ -212,6 +216,8 @@ const DEV_BUILD_DEBUG: UiRect = UiRect::new(32, 358, 170, 22);
 const DEV_DIFF: UiRect = UiRect::new(206, 358, 104, 22);
 const DEV_BOOKMARK: UiRect = UiRect::new(32, 385, 136, 22);
 const DEV_REOPEN: UiRect = UiRect::new(172, 385, 138, 22);
+pub const DEV_GOTO_DEF: UiRect = UiRect::new(32, 336, 136, 20);
+pub const DEV_RENAME: UiRect = UiRect::new(172, 336, 138, 20);
 pub const DEV_CRATE_PREV_BTN: UiRect = UiRect::new(204, 142, 26, 20);
 pub const DEV_CRATE_NEXT_BTN: UiRect = UiRect::new(234, 142, 26, 20);
 pub const DEV_SCAN_BTN: UiRect = UiRect::new(264, 142, 46, 20);
@@ -444,6 +450,10 @@ pub fn hit_test_mode_ui(
                 Some(ModeUiAction::DevBookmark)
             } else if DEV_REOPEN.contains(x, y) {
                 Some(ModeUiAction::DevReopen)
+            } else if DEV_GOTO_DEF.contains(x, y) {
+                Some(ModeUiAction::DevGoToDefinition)
+            } else if DEV_RENAME.contains(x, y) {
+                Some(ModeUiAction::DevSafeRename)
             } else {
                 None
             }
@@ -862,10 +872,12 @@ fn render_image_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
 
 fn render_dev_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, accent: u32) {
     let dev = &view.interactive.dev;
-    draw_button(fb, DEV_BUILD_DEBUG, "BUILD LIB TEST + DEBUG", accent, false);
+    draw_button(fb, DEV_BUILD_DEBUG, "BUILD + DEBUG", accent, false);
     draw_button(fb, DEV_DIFF, "GIT DIFF", accent, false);
     draw_button(fb, DEV_BOOKMARK, "BOOKMARK", accent, false);
     draw_button(fb, DEV_REOPEN, "REOPEN", accent, false);
+    draw_button(fb, DEV_GOTO_DEF, "GO TO DEF", accent, false);
+    draw_button(fb, DEV_RENAME, "RENAME TO FIND", accent, false);
     let crate_name = dev
         .crates
         .get(dev.selected_crate_idx)

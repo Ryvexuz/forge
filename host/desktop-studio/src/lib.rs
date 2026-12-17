@@ -8,6 +8,8 @@ pub mod crash_agent;
 pub mod crash_cad;
 pub mod crash_race_host;
 pub mod debug_panel;
+pub mod dev_editor;
+pub mod dev_jobs;
 mod dev_session;
 mod audio_mix;
 mod eda_project;
@@ -260,6 +262,8 @@ pub struct DesktopStudioApp {
     pub live_viewport: Option<LiveViewportEngine>,
     pub asset_sync: Option<StudioAssetSync>,
     pub bg_pool: BackgroundComputePool,
+    /// Pending Dev workspace Cargo run on `bg_pool` (GAP-11).
+    dev_cargo: Option<dev_jobs::DevCargoJob>,
     pub camera_pan_offset: [f32; 3],
     last_watched_poll_frame: u64,
     sculpt_positions: Vec<[f32; 3]>,
@@ -452,6 +456,7 @@ impl DesktopStudioApp {
             live_viewport: None,
             asset_sync: None,
             bg_pool: BackgroundComputePool::new(),
+            dev_cargo: None,
             camera_pan_offset: [0.0, 0.0, 0.0],
             last_watched_poll_frame: 0,
             sculpt_positions,
@@ -2314,7 +2319,8 @@ impl DesktopStudioApp {
                 let _ = self.scan_dev_workspace()?;
             }
             ModeUiAction::DevBuildDebug | ModeUiAction::DevDiff
-            | ModeUiAction::DevBookmark | ModeUiAction::DevReopen => self.dev_session_action(action)?,
+            | ModeUiAction::DevBookmark | ModeUiAction::DevReopen
+            | ModeUiAction::DevGoToDefinition | ModeUiAction::DevSafeRename => self.dev_session_action(action)?,
             ModeUiAction::DevPrevCrate => {
                 if let Some((forge_root, _)) = resolve_forge_and_repo_roots() {
                     let dev = &mut self.workspace.interactive.dev;
@@ -2386,12 +2392,7 @@ impl DesktopStudioApp {
                 if self.workspace.interactive.dev.crates.is_empty() {
                     let _ = self.scan_dev_workspace()?;
                 }
-                let code = self
-                    .workspace
-                    .interactive
-                    .dev
-                    .run_check_selected(&repo_root)?;
-                self.mode_status = format!("check exit {code}");
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Check)?;
             }
             ModeUiAction::DevRunTest => {
                 let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
@@ -2400,12 +2401,7 @@ impl DesktopStudioApp {
                 if self.workspace.interactive.dev.crates.is_empty() {
                     let _ = self.scan_dev_workspace()?;
                 }
-                let code = self
-                    .workspace
-                    .interactive
-                    .dev
-                    .run_test_selected(&repo_root)?;
-                self.mode_status = format!("test exit {code}");
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Test)?;
             }
             ModeUiAction::DevRunClippy => {
                 let Some((_, repo_root)) = resolve_forge_and_repo_roots() else {
@@ -2414,12 +2410,7 @@ impl DesktopStudioApp {
                 if self.workspace.interactive.dev.crates.is_empty() {
                     let _ = self.scan_dev_workspace()?;
                 }
-                let code = self
-                    .workspace
-                    .interactive
-                    .dev
-                    .run_clippy_selected(&repo_root)?;
-                self.mode_status = format!("clippy exit {code}");
+                self.start_dev_cargo(repo_root, dev_jobs::DevCargoKind::Clippy)?;
             }
             ModeUiAction::DevToggleEdit => {
                 self.workspace.interactive.dev.toggle_editing();
@@ -4037,6 +4028,7 @@ impl DesktopStudioApp {
             return Ok(self.draw_close_prompt());
         }
         self.poll_debug_panel();
+        self.poll_dev_cargo();
         if self.showing_eda() || self.showing_mix() || self.showing_cut() || self.showing_habit() || self.showing_material() {
             self.verify_invariants()?;
             self.frame_index += 1;

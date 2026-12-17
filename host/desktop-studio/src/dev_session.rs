@@ -229,7 +229,296 @@ fn artifact(stdout: &str, manifest: &Path, package: &str, build: &Path) -> Resul
     found.ok_or_else(|| "No lib test executable".into())
 }
 
+/// A Cargo target the Dev workspace can build for debugging (GAP-11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DevDebugTarget {
+    /// `cargo test --lib --no-run` (the original path, kept unchanged).
+    LibTest,
+    /// `cargo build --bin <name>` for `src/main.rs` or `src/bin/<name>.rs`.
+    Bin(String),
+    /// `cargo test --test <name> --no-run` for `tests/<name>.rs`.
+    IntegrationTest(String),
+}
+
+/// Maps a source path (relative to its crate) to the Cargo target owning it.
+/// `src/main.rs` maps to the package-named binary, as Cargo does by default.
+pub fn dev_debug_target(package: &str, file: &str) -> Result<DevDebugTarget, String> {
+    let file = file.replace('\\', "/");
+    let stem = |s: &str| s.strip_suffix(".rs").map(str::to_owned);
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    };
+    let target = if file == "src/main.rs" {
+        DevDebugTarget::Bin(package.to_owned())
+    } else if let Some(rest) = file.strip_prefix("src/bin/") {
+        let name = match rest.split_once('/') {
+            None => stem(rest),
+            Some((dir, "main.rs")) => Some(dir.to_owned()),
+            Some(_) => None,
+        }
+        .ok_or("Select a binary root under src/bin")?;
+        DevDebugTarget::Bin(name)
+    } else if let Some(rest) = file.strip_prefix("tests/") {
+        let name = match rest.split_once('/') {
+            None => stem(rest),
+            Some((dir, "main.rs")) => Some(dir.to_owned()),
+            Some(_) => None,
+        }
+        .ok_or("Select an integration test root under tests")?;
+        DevDebugTarget::IntegrationTest(name)
+    } else if file.starts_with("src/") && file.ends_with(".rs") {
+        DevDebugTarget::LibTest
+    } else {
+        return Err("Select a Rust library source under src".into());
+    };
+    match &target {
+        DevDebugTarget::Bin(n) | DevDebugTarget::IntegrationTest(n) if !valid(n) => {
+            Err("Expected a conventional Cargo target name".into())
+        }
+        _ => Ok(target),
+    }
+}
+
+fn target_artifact(
+    stdout: &str,
+    manifest: &Path,
+    src: &Path,
+    name: &str,
+    test: bool,
+    build: &Path,
+) -> Result<PathBuf, String> {
+    let manifest = manifest.canonicalize().map_err(err)?;
+    let src = src.canonicalize().map_err(err)?;
+    let build = build.canonicalize().map_err(err)?;
+    let (mut found, mut done) = (None, false);
+    for line in stdout.lines() {
+        if done {
+            return Err("Trailing Cargo output".into());
+        }
+        let j = parse_json(line).map_err(err)?;
+        let reason = j.get("reason").and_then(JsonValue::as_str);
+        if reason == Some("build-finished") {
+            done = j.get("success").and_then(JsonValue::as_bool) == Some(true);
+            continue;
+        }
+        if reason != Some("compiler-artifact") {
+            continue;
+        }
+        let Some(exe) = j.get("executable").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let target = j.get("target").ok_or("Missing target")?;
+        if target.get("name").and_then(JsonValue::as_str) != Some(name)
+            || j.get("profile")
+                .and_then(|p| p.get("test"))
+                .and_then(JsonValue::as_bool)
+                != Some(test)
+        {
+            continue;
+        }
+        let path = |v: &JsonValue, key: &str| {
+            Path::new(
+                v.get(key)
+                    .and_then(JsonValue::as_str)
+                    .ok_or("Missing artifact path")?,
+            )
+            .canonicalize()
+            .map_err(err)
+        };
+        let exe_path = Path::new(exe).canonicalize().map_err(err)?;
+        let stem_ok = exe_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == name || s.starts_with(&format!("{}-", name.replace('-', "_"))));
+        if found.is_some()
+            || path(&j, "manifest_path")? != manifest
+            || path(target, "src_path")? != src
+            || !stem_ok
+            || !exe_path.starts_with(&build)
+            || !exe_path.is_file()
+        {
+            return Err("Unexpected Cargo executable".into());
+        }
+        found = Some(exe_path);
+    }
+    if !done {
+        return Err("Cargo build incomplete".into());
+    }
+    found.ok_or_else(|| format!("No executable for target {name}"))
+}
+
+/// The selected source's bin or integration-test target. `None` keeps the
+/// original library-test path (and its error messages) for everything else.
+fn selected_debug_target(dev: &DevWorkspaceState, root: &Path) -> Option<DevDebugTarget> {
+    let package = read_cargo_package_name(&root.join(dev.crates.get(dev.selected_crate_idx)?))?;
+    match dev_debug_target(&package, dev.files.get(dev.selected_file_idx)?) {
+        Ok(DevDebugTarget::LibTest) | Err(_) => None,
+        Ok(target) => Some(target),
+    }
+}
+
 impl DesktopStudioApp {
+    /// Builds the selected `--bin` or `--test` target with full debug info and
+    /// prepares the debug panel on the selected source.
+    fn build_debug_target(&mut self, root: &Path, repo: &Path) -> Result<String, String> {
+        let dev = &mut self.workspace.interactive.dev;
+        let target = selected_debug_target(dev, root).ok_or("Select a bin or test target")?;
+        let (source, _) = dev.saved_source(root)?;
+        let source = source.to_owned();
+        let directory = root.join(&dev.crates[dev.selected_crate_idx]);
+        let package = read_cargo_package_name(&directory).ok_or("Missing package name")?;
+        if !package
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        {
+            return Err("Expected a conventional Cargo package name".into());
+        }
+        let manifest = directory.join("Cargo.toml");
+        let build = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| repo.join("build"));
+        if !build.is_absolute() || !build.is_dir() {
+            return Err("Select an existing absolute shared Cargo target directory".into());
+        }
+        let mut command = Command::new("cargo");
+        command.current_dir(root);
+        let (name, test, label) = match &target {
+            DevDebugTarget::Bin(name) => {
+                command.args(["build", "--offline", "-j1", "--bin", name]);
+                command
+                    .arg("--config")
+                    .arg(format!("profile.dev.package.{package}.debug=2"));
+                (
+                    name.clone(),
+                    false,
+                    format!("cargo build --offline --bin {name}"),
+                )
+            }
+            DevDebugTarget::IntegrationTest(name) => {
+                command.args(["test", "--offline", "-j1", "--no-run", "--test", name]);
+                command
+                    .arg("--config")
+                    .arg(format!("profile.test.package.{package}.debug=2"));
+                (
+                    name.clone(),
+                    true,
+                    format!("cargo test --offline --no-run --test {name}"),
+                )
+            }
+            DevDebugTarget::LibTest => unreachable!("library tests use the original path"),
+        };
+        let output = command
+            .args([
+                "--message-format=json-render-diagnostics",
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&build)
+            .output()
+            .map_err(err)?;
+        dev.last_command = format!("{label} ({package})");
+        dev.last_exit_code = output.status.code();
+        dev.last_output_lines = String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        dev.output_scroll = dev.last_output_lines.len().saturating_sub(8);
+        if !output.status.success() {
+            dev.show_output = true;
+            return Err("Build failed. Inspect log or jump to error".into());
+        }
+        let exe = target_artifact(
+            std::str::from_utf8(&output.stdout).map_err(err)?,
+            &manifest,
+            &source,
+            &name,
+            test,
+            &build,
+        )?;
+        let row = dev.cursor_line;
+        dev.last_output_lines
+            .push(format!("Debug image {}", exe.display()));
+        self.prepare_rust_debug(&exe, &source)?;
+        self.workspace.interactive.dev.move_cursor(row as isize);
+        Ok(match target {
+            DevDebugTarget::Bin(n) => format!("Built {package} bin {n}"),
+            _ => format!("Built {package} test {name}"),
+        })
+    }
+
+    /// Starts `cargo check|test|clippy` for the selected crate on the background pool.
+    pub(crate) fn start_dev_cargo(
+        &mut self,
+        repo_root: PathBuf,
+        kind: crate::dev_jobs::DevCargoKind,
+    ) -> Result<(), String> {
+        if self.dev_cargo.is_some() {
+            return Err("A Dev Cargo job is already running".into());
+        }
+        let job = crate::dev_jobs::DevCargoJob::spawn(
+            &mut self.bg_pool,
+            &self.workspace.interactive.dev,
+            repo_root,
+            kind,
+        )?;
+        self.mode_status = format!("{} running in background", kind.label());
+        self.dev_cargo = Some(job);
+        Ok(())
+    }
+
+    /// True while a Dev Cargo job is pending.
+    #[must_use]
+    pub fn dev_cargo_running(&self) -> bool {
+        self.dev_cargo.is_some()
+    }
+
+    /// Applies a finished Dev Cargo job and keeps the code-editor mirror current.
+    pub(crate) fn poll_dev_cargo(&mut self) {
+        if self.active_studio == StudioId::DevSelfHost && self.debug.is_none() {
+            let _ = self.workspace.interactive.dev.sync_code_buffer();
+        }
+        let Some(job) = self.dev_cargo.as_ref() else {
+            return;
+        };
+        let Some(result) = job.try_take() else {
+            return;
+        };
+        let kind = job.kind;
+        if let Some(handle) = self.bg_pool.take_job(job.job_id) {
+            handle.wait();
+        }
+        self.dev_cargo = None;
+        match result {
+            Ok(outcome) => {
+                let code = outcome.exit_code;
+                crate::dev_jobs::apply_outcome(&mut self.workspace.interactive.dev, outcome);
+                self.mode_status = format!("{} exit {code}", kind.label());
+            }
+            Err(e) => self.mode_status = e,
+        }
+    }
+
+    /// Renames the symbol under the Dev cursor to `new_name` across the workspace.
+    pub fn dev_safe_rename(&mut self, new_name: &str) -> Result<String, String> {
+        if self.active_studio != StudioId::DevSelfHost || self.debug.is_some() {
+            return Err("Open the Dev workspace first".into());
+        }
+        if self.dev_cargo.is_some() {
+            return Err("Wait for the Dev Cargo job before renaming".into());
+        }
+        let (root, _) = resolve_forge_and_repo_roots().ok_or("No Forge workspace")?;
+        let status = self
+            .workspace
+            .interactive
+            .dev
+            .safe_rename(&root, new_name)?;
+        self.mode_status = status.clone();
+        Ok(status)
+    }
+
     pub(super) fn dev_session_action(&mut self, action: ModeUiAction) -> Result<(), String> {
         if self.active_studio != StudioId::DevSelfHost || self.debug.is_some() {
             return Err("Open the Dev workspace first".into());
@@ -244,6 +533,17 @@ impl DesktopStudioApp {
                 "Reopened saved source".into()
             }
             ModeUiAction::DevDiff => diff(dev, &root)?,
+            ModeUiAction::DevGoToDefinition => dev.go_to_definition(&root)?,
+            ModeUiAction::DevSafeRename => {
+                let name = dev.search_query.trim().to_owned();
+                if name.is_empty() {
+                    return Err("Type the new name in FIND, then RENAME".into());
+                }
+                return self.dev_safe_rename(&name).map(|_| ());
+            }
+            ModeUiAction::DevBuildDebug if selected_debug_target(dev, &root).is_some() => {
+                self.build_debug_target(&root, &repo)?
+            }
             ModeUiAction::DevBuildDebug => {
                 let (source, _) = dev.saved_source(&root)?;
                 let directory = root.join(&dev.crates[dev.selected_crate_idx]);
@@ -350,6 +650,7 @@ pub(super) fn present(fb: &mut StudioFramebuffer, dev: &DevWorkspaceState, statu
     } else {
         (&dev.edit_lines, dev.cursor_line.saturating_sub(14))
     };
+    let synced = !dev.show_output && dev.edit_text().is_some_and(|t| t == dev.code.text());
     for (i, s) in lines.iter().enumerate().skip(start).take(31) {
         let y = top + 46 + ((i - start) * 16) as i32;
         let mut value = s.clone();
@@ -368,6 +669,33 @@ pub(super) fn present(fb: &mut StudioFramebuffer, dev: &DevWorkspaceState, statu
             }
             rgb(253, 214, 125)
         } else {
+            // Colour tokens from the code-editor Highlighter mirror when it matches.
+            let spans = dev.code.line_spans(i);
+            if synced && !spans.is_empty() {
+                let gutter = format!("{:>5}   ", i + 1);
+                fb.draw_text(left + 16, y, 1, &gutter, text);
+                let shown = clip(&value);
+                let mut x = left + 16 + fb.measure_text_w(&gutter, 1);
+                let mut at = 0;
+                for (start, end, kind) in spans {
+                    let (start, end) = (start.min(shown.len()), end.min(shown.len()));
+                    if start > at && shown.is_char_boundary(start) {
+                        fb.draw_text(x, y, 1, &shown[at..start], text);
+                        x += fb.measure_text_w(&shown[at..start], 1);
+                        at = start;
+                    }
+                    if end > at && shown.is_char_boundary(end) && shown.is_char_boundary(at) {
+                        let piece = &shown[at..end];
+                        fb.draw_text(x, y, 1, piece, crate::dev_editor::capture_color(kind));
+                        x += fb.measure_text_w(piece, 1);
+                        at = end;
+                    }
+                }
+                if at < shown.len() && shown.is_char_boundary(at) {
+                    fb.draw_text(x, y, 1, &shown[at..], text);
+                }
+                continue;
+            }
             text
         };
         fb.draw_text(
