@@ -104,6 +104,7 @@ pub enum ModeUiAction {
     AudioOpenMix,
     AudioRenderMix,
     AudioCloseMix,
+    AudioDaw(crate::daw_workspace::DawAction),
     AudioTogglePlay,
     AudioAdjustBpm(f32),
     AudioToggleMute(usize),
@@ -265,6 +266,7 @@ pub const DEV_LINE_DOWN_BTN: UiRect = UiRect::new(287, 190, 23, 20);
 
 // Audio rects
 const AUDIO_OPEN_MIX: UiRect = UiRect::new(217, 312, 93, 20);
+pub const AUDIO_DAW_V2_BTN: UiRect = UiRect::new(156, 312, 57, 20);
 pub const AUDIO_PLAY_BTN: UiRect = UiRect::new(32, 142, 62, 20);
 pub const AUDIO_BPM_DEC_BTN: UiRect = UiRect::new(154, 142, 24, 20);
 pub const AUDIO_BPM_INC_BTN: UiRect = UiRect::new(182, 142, 24, 20);
@@ -597,6 +599,8 @@ pub fn hit_test_mode_ui(
         StudioId::Audio if !is_drag => {
             if AUDIO_OPEN_MIX.contains(x, y) {
                 Some(ModeUiAction::AudioOpenMix)
+            } else if AUDIO_DAW_V2_BTN.contains(x, y) {
+                Some(ModeUiAction::AudioDaw(crate::daw_workspace::DawAction::Open))
             } else if AUDIO_PLAY_BTN.contains(x, y) {
                 Some(ModeUiAction::AudioTogglePlay)
             } else if AUDIO_BPM_DEC_BTN.contains(x, y) {
@@ -1292,6 +1296,13 @@ fn render_audio_panel(fb: &mut StudioFramebuffer, view: &ModePanelView<'_>, acce
             audio.last_wav_bytes, audio.last_peak, audio.playhead_step
         ),
         rgb(168, 218, 198),
+    );
+    draw_button(
+        fb,
+        AUDIO_DAW_V2_BTN,
+        "DAW V2",
+        rgb(110, 212, 245),
+        view.interactive.daw_ui.active,
     );
     draw_button(fb, AUDIO_OPEN_MIX, "REOPEN MIX", accent, false);
 }

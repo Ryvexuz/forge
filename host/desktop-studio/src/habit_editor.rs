@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod authoring_ext;
 pub mod brief;
 mod export;
 pub(crate) mod live;
@@ -24,6 +25,9 @@ pub(crate) mod live;
 mod live_tests;
 mod panel;
 mod storage;
+pub use authoring_ext::{
+    AuthoringAction, AuthoringExt, HabitPieAuthoringSnapshot, PrefabPlacement,
+};
 pub(super) use panel::{ENTRY, hit};
 use storage::Kit;
 const MAX_ITEMS: usize = 64;
@@ -51,6 +55,7 @@ pub enum Action {
     StepForward,
     Move(i8, i8),
     Reset,
+    Authoring(AuthoringAction),
 }
 use Action as A;
 #[derive(Clone, Default, PartialEq)]
@@ -121,9 +126,12 @@ pub(super) struct Editor {
     history: Vec<Layout>,
     cursor: usize,
     saved: Layout,
+    ext: AuthoringExt,
+    saved_ext: AuthoringExt,
+    vfx_preview: authoring_ext::VfxPreviewState,
     slot: u16,
     saved_run: Option<String>,
-    completed: Option<(Layout, String)>,
+    completed: Option<(Layout, AuthoringExt, String)>,
     recording: Recording,
     live: live::Playback,
     kit: Option<Kit>,
@@ -140,6 +148,9 @@ impl Editor {
             history: vec![Layout::default()],
             cursor: 0,
             saved: Layout::default(),
+            ext: AuthoringExt::default(),
+            saved_ext: AuthoringExt::default(),
+            vfx_preview: authoring_ext::VfxPreviewState::default(),
             slot: 0,
             saved_run: None,
             completed: None,
@@ -159,15 +170,18 @@ impl Editor {
         &self.history[self.cursor]
     }
     pub(super) fn dirty(&self) -> bool {
-        self.current() != &self.saved || self.run() != self.saved_run.as_deref()
+        self.current() != &self.saved
+            || self.ext != self.saved_ext
+            || self.run() != self.saved_run.as_deref()
     }
     fn run(&self) -> Option<&str> {
-        if let Some((layout, script)) = &self.completed
+        if let Some((layout, ext, script)) = &self.completed
             && layout == self.current()
+            && ext == &self.ext
         {
             return Some(script);
         }
-        if self.current() == &self.saved {
+        if self.current() == &self.saved && self.ext == self.saved_ext {
             return self.saved_run.as_deref();
         }
         None
@@ -192,6 +206,7 @@ impl Editor {
             if pie.game().score() == total && self.recording.ticks <= MAX_TICKS {
                 self.completed = Some((
                     self.history[self.cursor].clone(),
+                    self.ext.clone(),
                     self.recording.script.clone(),
                 ));
             }
@@ -349,14 +364,20 @@ impl DesktopStudioApp {
                 **e = Editor::blank(e.folder.take());
                 "Blank field".into()
             }
+            A::Authoring(sub) => authoring_ext::apply_authoring_action(e, sub)?,
             A::Open => {
                 if e.dirty() {
                     return Err("Save your changes first".into());
                 }
-                let (layout, kit, saved_run, n) = Kit::open(&e.root())?;
+                let (layout, ext, kit, saved_run, n) = Kit::open(&e.root())?;
+                let mut vfx_preview = authoring_ext::VfxPreviewState::default();
+                vfx_preview.sync_from_specs(&ext.vfx_emitters);
                 **e = Editor {
                     history: vec![layout.clone()],
                     saved: layout,
+                    saved_ext: ext.clone(),
+                    ext,
+                    vfx_preview,
                     slot: n,
                     saved_run,
                     kit: Some(kit),
@@ -388,8 +409,9 @@ impl DesktopStudioApp {
                 let result = if a == A::Save {
                     let run = e.run().map(str::to_owned);
                     let kit = new.as_ref().or(e.kit.as_ref()).ok_or("Missing artwork")?;
-                    let n = kit.save(&layout, &root, run.as_deref())?;
+                    let n = kit.save(&layout, &e.ext, &root, run.as_deref())?;
                     e.saved = layout;
+                    e.saved_ext = e.ext.clone();
                     e.slot = n;
                     e.saved_run = run;
                     e.completed = None;
@@ -403,7 +425,11 @@ impl DesktopStudioApp {
                     )
                 } else {
                     let kit = new.as_mut().or(e.kit.as_mut()).ok_or("Missing artwork")?;
-                    e.playing = Some(Box::new(layout.build(kit.hero)?.start_pie(&mut kit.doc)?));
+                    e.playing = Some(Box::new(
+                        layout
+                            .build_with_ext(kit.hero, &e.ext)?
+                            .start_pie(&mut kit.doc)?,
+                    ));
                     e.recording = Recording::default();
                     // Key presses may share the pump that delivered Play.
                     let controls = std::mem::take(&mut e.live.controls);

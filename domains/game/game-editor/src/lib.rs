@@ -40,6 +40,8 @@ pub struct SceneEditor {
     pub brush_strength: f32,
     pub sculpt_stamps: Vec<SculptStamp>,
     pub biome: LevelBiome,
+    pub script_rules: Vec<ScriptRule>,
+    pub vfx_emitters: Vec<VfxEmitterSpec>,
     next_id: u64,
     undo_stack: Vec<BTreeMap<u64, SceneNode>>,
     redo_stack: Vec<BTreeMap<u64, SceneNode>>,
@@ -62,11 +64,75 @@ impl SceneEditor {
             brush_strength: 1.8,
             sculpt_stamps: Vec::new(),
             biome: LevelBiome::Alpine,
+            script_rules: Vec::new(),
+            vfx_emitters: Vec::new(),
             next_id: 1,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             sculpt_undo_stack: Vec::new(),
             sculpt_redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn set_biome(&mut self, biome: LevelBiome) {
+        self.biome = biome;
+    }
+
+    pub fn cycle_biome(&mut self) -> LevelBiome {
+        self.biome = match self.biome {
+            LevelBiome::Alpine => LevelBiome::Forest,
+            LevelBiome::Forest => LevelBiome::Volcanic,
+            LevelBiome::Volcanic => LevelBiome::Alpine,
+        };
+        self.biome
+    }
+
+    pub fn add_script_rule(&mut self, rule: ScriptRule) -> Result<usize, String> {
+        if !is_safe_token(&rule.name) {
+            return Err("invalid script rule name".into());
+        }
+        if self.script_rules.len() >= 32 {
+            return Err("scene exceeds 32 script rules".into());
+        }
+        if self.script_rules.iter().any(|r| r.name == rule.name) {
+            return Err(format!("duplicate script rule '{}'", rule.name));
+        }
+        if rule.graph.ops.is_empty() || rule.output >= rule.graph.ops.len() {
+            return Err(format!("script rule '{}' has invalid output node", rule.name));
+        }
+        let idx = self.script_rules.len();
+        self.script_rules.push(rule);
+        Ok(idx)
+    }
+
+    pub fn remove_script_rule(&mut self, name: &str) -> bool {
+        if let Some(pos) = self.script_rules.iter().position(|r| r.name == name) {
+            self.script_rules.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_vfx_emitter(&mut self, spec: VfxEmitterSpec) -> Result<usize, String> {
+        spec.validate()?;
+        if self.vfx_emitters.len() >= 32 {
+            return Err("scene exceeds 32 VFX emitters".into());
+        }
+        if self.vfx_emitters.iter().any(|e| e.name == spec.name) {
+            return Err(format!("duplicate VFX emitter '{}'", spec.name));
+        }
+        let idx = self.vfx_emitters.len();
+        self.vfx_emitters.push(spec);
+        Ok(idx)
+    }
+
+    pub fn remove_vfx_emitter(&mut self, name: &str) -> bool {
+        if let Some(pos) = self.vfx_emitters.iter().position(|e| e.name == name) {
+            self.vfx_emitters.remove(pos);
+            true
+        } else {
+            false
         }
     }
 
@@ -260,6 +326,28 @@ impl SceneEditor {
         Ok(())
     }
 
+    pub fn clear_instance_override(&mut self, id: u64, key: &str) -> Result<(), String> {
+        let prefab_id = self
+            .nodes
+            .get(&id)
+            .ok_or_else(|| format!("node {id} not found"))?
+            .prefab_id
+            .clone();
+        self.push_undo();
+        let tpl_val = prefab_id
+            .as_deref()
+            .and_then(|pid| self.prefabs.get(pid))
+            .and_then(|tpl| tpl.props.get(key))
+            .cloned();
+        if let Some(n) = self.nodes.get_mut(&id) {
+            n.overridden_keys.remove(key);
+            if let Some(val) = tpl_val {
+                n.props.insert(key.to_string(), val);
+            }
+        }
+        Ok(())
+    }
+
     pub fn update_prefab_prop(&mut self, prefab_id: &str, key: &str, val: &str) -> Result<usize, String> {
         let tpl = self
             .prefabs
@@ -437,9 +525,76 @@ pub enum ScriptOp {
     Clamp { src: usize, min: f64, max: f64 },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScriptGraph {
     pub ops: Vec<ScriptOp>,
+}
+
+/// Named visual scripting rule evaluated during PIE.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptRule {
+    pub name: String,
+    pub graph: ScriptGraph,
+    pub output: usize,
+}
+
+/// Serializable specification for a deterministic [`VfxEmitter`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct VfxEmitterSpec {
+    pub name: String,
+    pub origin: [f64; 3],
+    pub emit_rate_hz: f64,
+    pub particle_life_s: f64,
+    pub initial_vel: [f64; 3],
+}
+
+impl VfxEmitterSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_safe_token(&self.name) {
+            return Err("invalid VFX emitter name".into());
+        }
+        if !self.origin.iter().all(|v| v.is_finite())
+            || self.origin[0].abs() > 46.0
+            || self.origin[2].abs() > 46.0
+            || !(-20.0..=40.0).contains(&self.origin[1])
+        {
+            return Err(format!("invalid VFX origin on emitter '{}'", self.name));
+        }
+        if !self.initial_vel.iter().all(|v| v.is_finite() && v.abs() <= 50.0) {
+            return Err(format!(
+                "invalid VFX initial velocity on emitter '{}'",
+                self.name
+            ));
+        }
+        if !self.emit_rate_hz.is_finite() || !(0.0..=200.0).contains(&self.emit_rate_hz) {
+            return Err(format!("invalid VFX emit rate on emitter '{}'", self.name));
+        }
+        if !self.particle_life_s.is_finite() || !(0.05..=30.0).contains(&self.particle_life_s) {
+            return Err(format!(
+                "invalid VFX particle lifetime on emitter '{}'",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn to_emitter(&self) -> VfxEmitter {
+        VfxEmitter::new(
+            self.origin,
+            self.emit_rate_hz,
+            self.particle_life_s,
+            self.initial_vel,
+        )
+    }
+}
+
+pub(crate) fn is_safe_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && !raw
+            .chars()
+            .any(|c| c == ',' || c == '\r' || c == '\n' || c.is_control())
 }
 
 impl ScriptGraph {

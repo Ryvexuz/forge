@@ -1,7 +1,9 @@
 //! Text snapshot for editable Habit levels. BSLEVEL alone cannot carry script
 //! connections, overrides or the hero binding, and rounds scene positions.
 use super::HabitProject;
-use crate::{SceneEditor, SceneNode, ScriptGraph, ScriptOp};
+use crate::{
+    PrefabTemplate, SceneEditor, SceneNode, ScriptGraph, ScriptOp, ScriptRule, VfxEmitterSpec,
+};
 use asset_db::AssetId;
 use live_link::level::{LevelBiome, SculptStamp};
 use std::{
@@ -15,14 +17,18 @@ use std::{
 
 const MAX_BYTES: usize = 1024 * 1024;
 const HEADER: &str = "HABIT 1";
+const HEADER_V2: &str = "HABIT 2";
 
 impl HabitProject {
     pub fn to_text(&self) -> Result<String, String> {
         let (level, _) = self.level()?;
         self.permissions(&level)?;
+        self.validate_rules(&level)?;
         let s = &self.scene;
+        let is_v2 = self.has_v2_features();
+        let header = if is_v2 { HEADER_V2 } else { HEADER };
         let mut out = format!(
-            "{HEADER}\nscene,{},{},{},{},{},{}\n",
+            "{header}\nscene,{},{},{},{},{},{}\n",
             self.name,
             s.biome.as_str(),
             s.brush_radius,
@@ -70,6 +76,62 @@ impl HabitProject {
             }
             .unwrap();
         }
+        if is_v2 {
+            for (pid, tpl) in &s.prefabs {
+                writeln!(out, "prefab,{pid},{}", tpl.default_mass_kg).unwrap();
+                for (k, v) in &tpl.props {
+                    writeln!(out, "prefab_prop,{pid},{k},{v}").unwrap();
+                }
+            }
+            for node in s.nodes.values() {
+                if let Some(pid) = &node.prefab_id {
+                    writeln!(out, "node_prefab,{},{pid}", node.id).unwrap();
+                    for (k, v) in &node.props {
+                        if k == "kind" {
+                            continue;
+                        }
+                        writeln!(
+                            out,
+                            "node_prop,{},{k},{v},{}",
+                            node.id,
+                            node.overridden_keys.contains(k)
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            for (idx, rule) in s.script_rules.iter().enumerate() {
+                writeln!(out, "rule,{idx},{},{}", rule.name, rule.output).unwrap();
+                for op in &rule.graph.ops {
+                    match op {
+                        Const(x) => writeln!(out, "rule_op,{idx},const,{x}"),
+                        Param(name) => writeln!(out, "rule_op,{idx},param,{name}"),
+                        Add(a, b) => writeln!(out, "rule_op,{idx},add,{a},{b}"),
+                        Mul(a, b) => writeln!(out, "rule_op,{idx},mul,{a},{b}"),
+                        Clamp { src, min, max } => {
+                            writeln!(out, "rule_op,{idx},clamp,{src},{min},{max}")
+                        }
+                    }
+                    .unwrap();
+                }
+            }
+            for em in &s.vfx_emitters {
+                writeln!(
+                    out,
+                    "vfx,{},{},{},{},{},{},{},{},{}",
+                    em.name,
+                    em.origin[0],
+                    em.origin[1],
+                    em.origin[2],
+                    em.emit_rate_hz,
+                    em.particle_life_s,
+                    em.initial_vel[0],
+                    em.initial_vel[1],
+                    em.initial_vel[2]
+                )
+                .unwrap();
+            }
+        }
         if out.len() > MAX_BYTES {
             return Err("Habit project exceeds 1 MiB".into());
         }
@@ -81,9 +143,11 @@ impl HabitProject {
             return Err("Habit project exceeds 1 MiB".into());
         }
         let mut lines = text.lines();
-        if lines.next() != Some(HEADER) {
-            return Err("expected HABIT 1 header".into());
-        }
+        let is_v2 = match lines.next() {
+            Some(HEADER) => false,
+            Some(HEADER_V2) => true,
+            _ => return Err("expected HABIT 1 or HABIT 2 header".into()),
+        };
         let fields: Vec<_> = lines
             .next()
             .ok_or("missing Habit scene")?
@@ -170,6 +234,131 @@ impl HabitProject {
                     min: number(min, line)?,
                     max: number(max, line)?,
                 },
+                ["prefab", pid, mass] if is_v2 => {
+                    if scene.prefabs.len() >= 64 {
+                        return Err("Habit exceeds 64 prefab templates".into());
+                    }
+                    let tpl = PrefabTemplate {
+                        id: (*pid).to_string(),
+                        default_mass_kg: number(mass, line)?,
+                        props: BTreeMap::new(),
+                    };
+                    if scene.prefabs.insert((*pid).to_string(), tpl).is_some() {
+                        return Err(format!("duplicate Habit prefab '{pid}' on line {line}"));
+                    }
+                    continue;
+                }
+                ["prefab_prop", pid, key, val] if is_v2 => {
+                    let tpl = scene
+                        .prefabs
+                        .get_mut(*pid)
+                        .ok_or_else(|| format!("unknown Habit prefab '{pid}' on line {line}"))?;
+                    if tpl.props.len() >= 32 {
+                        return Err(format!("Habit prefab '{pid}' exceeds 32 properties"));
+                    }
+                    if tpl
+                        .props
+                        .insert((*key).to_string(), (*val).to_string())
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "duplicate prefab_prop '{key}' on '{pid}' at line {line}"
+                        ));
+                    }
+                    continue;
+                }
+                ["node_prefab", id, pid] if is_v2 => {
+                    let id = number::<u64>(id, line)?;
+                    let node = scene
+                        .nodes
+                        .get_mut(&id)
+                        .ok_or_else(|| format!("unknown Habit node {id} on line {line}"))?;
+                    if node.prefab_id.is_some() {
+                        return Err(format!(
+                            "duplicate node_prefab for node {id} on line {line}"
+                        ));
+                    }
+                    node.prefab_id = Some((*pid).to_string());
+                    continue;
+                }
+                ["node_prop", id, key, val, overridden] if is_v2 => {
+                    if *key == "kind" {
+                        return Err(format!("node_prop cannot redefine 'kind' on line {line}"));
+                    }
+                    let id = number::<u64>(id, line)?;
+                    let is_overridden = number::<bool>(overridden, line)?;
+                    let node = scene
+                        .nodes
+                        .get_mut(&id)
+                        .ok_or_else(|| format!("unknown Habit node {id} on line {line}"))?;
+                    if node.props.len() >= 32 {
+                        return Err(format!("Habit node {id} exceeds 32 properties"));
+                    }
+                    if node
+                        .props
+                        .insert((*key).to_string(), (*val).to_string())
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "duplicate node_prop '{key}' on node {id} at line {line}"
+                        ));
+                    }
+                    if is_overridden {
+                        node.overridden_keys.insert((*key).to_string());
+                    }
+                    continue;
+                }
+                ["rule", idx, rule_name, rule_output] if is_v2 => {
+                    let idx = number::<usize>(idx, line)?;
+                    if idx != scene.script_rules.len() || scene.script_rules.len() >= 32 {
+                        return Err(format!("invalid Habit rule index {idx} on line {line}"));
+                    }
+                    scene.script_rules.push(ScriptRule {
+                        name: (*rule_name).to_string(),
+                        graph: ScriptGraph::default(),
+                        output: number(rule_output, line)?,
+                    });
+                    continue;
+                }
+                ["rule_op", idx, op_kind, rest @ ..] if is_v2 => {
+                    let idx = number::<usize>(idx, line)?;
+                    let rule = scene
+                        .script_rules
+                        .get_mut(idx)
+                        .ok_or_else(|| format!("unknown Habit rule {idx} on line {line}"))?;
+                    let rule_op = match (*op_kind, rest) {
+                        ("const", [x]) => Const(number(x, line)?),
+                        ("param", [k]) => Param((*k).to_string()),
+                        ("add", [a, b]) => Add(number(a, line)?, number(b, line)?),
+                        ("mul", [a, b]) => Mul(number(a, line)?, number(b, line)?),
+                        ("clamp", [src, min, max]) => Clamp {
+                            src: number(src, line)?,
+                            min: number(min, line)?,
+                            max: number(max, line)?,
+                        },
+                        _ => {
+                            return Err(format!("invalid Habit rule_op record on line {line}"));
+                        }
+                    };
+                    if rule.graph.ops.len() >= ScriptGraph::MAX_NODES {
+                        return Err("Habit rule exceeds 1024 nodes".into());
+                    }
+                    rule.graph.add_node(rule_op);
+                    continue;
+                }
+                ["vfx", vfx_name, ox, oy, oz, rate, life, vx, vy, vz] if is_v2 => {
+                    if scene.vfx_emitters.len() >= 32 {
+                        return Err("Habit exceeds 32 VFX emitters".into());
+                    }
+                    scene.vfx_emitters.push(VfxEmitterSpec {
+                        name: (*vfx_name).to_string(),
+                        origin: [number(ox, line)?, number(oy, line)?, number(oz, line)?],
+                        emit_rate_hz: number(rate, line)?,
+                        particle_life_s: number(life, line)?,
+                        initial_vel: [number(vx, line)?, number(vy, line)?, number(vz, line)?],
+                    });
+                    continue;
+                }
                 _ => return Err(format!("invalid Habit record on line {line}")),
             };
             if sprint.ops.len() >= ScriptGraph::MAX_NODES {
@@ -185,10 +374,19 @@ impl HabitProject {
         };
         let (level, _) = project.level()?;
         project.permissions(&level)?;
+        project.validate_rules(&level)?;
         Ok(project)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "refusing symlinked Habit target {}",
+                path.display()
+            ));
+        }
         let text = self.to_text()?;
         let name = path.file_name().ok_or("missing Habit file name")?;
         let tmp = path.with_file_name(format!(
