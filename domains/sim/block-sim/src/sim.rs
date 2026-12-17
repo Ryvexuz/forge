@@ -1,6 +1,7 @@
 //! Block-diagram DAG, RK4 ODE solver, DC motor + PID controller, Scope, and guarded FSM.
 
 use std::fmt;
+use std::ops::ControlFlow;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimError {
@@ -124,6 +125,25 @@ pub struct SimTrace {
     pub scope_samples: Vec<Vec<(usize, f64)>>,
 }
 
+/// One streamed scope row: the time of `step` and one value per scope.
+///
+/// `values` is borrowed from the solver and only valid during the callback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeRow<'a> {
+    pub step: usize,
+    pub t: f64,
+    pub values: &'a [f64],
+}
+
+/// How a streamed run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// Every row from step 0 to `steps` was delivered (`rows == steps + 1`).
+    Completed { rows: usize },
+    /// The visitor broke at `step`; no further step was integrated.
+    Stopped { step: usize, rows: usize },
+}
+
 impl BlockDiagram {
     #[must_use]
     pub fn new(max_blocks: usize) -> Self {
@@ -213,6 +233,50 @@ impl BlockDiagram {
     }
 
     pub fn simulate_rk4(&self, dt: f64, steps: usize) -> Result<SimTrace, SimError> {
+        let mut times = Vec::new();
+        let mut scope_samples: Vec<Vec<(usize, f64)>> = Vec::new();
+        self.stream_rk4_with(dt, steps, |row, scope_ids| {
+            if row.step == 0 {
+                // Validation has passed: size the trace once, as before.
+                times.reserve_exact(steps + 1);
+                scope_samples = vec![Vec::with_capacity(steps + 1); scope_ids.len()];
+            }
+            times.push(row.t);
+            for ((samples, &bid), &v) in scope_samples.iter_mut().zip(scope_ids).zip(row.values) {
+                samples.push((bid, v));
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(SimTrace {
+            times,
+            scope_samples,
+        })
+    }
+
+    /// Integrate like [`Self::simulate_rk4`] but hand each scope row to
+    /// `visit` as soon as it exists instead of retaining a trace.
+    ///
+    /// `visit` sees step zero and then every completed step, with one value
+    /// per scope block in ascending block index order (the
+    /// [`SimTrace::scope_samples`] order). Returning [`ControlFlow::Break`]
+    /// stops before another step is integrated. The solver's working storage
+    /// depends only on the diagram size, never on `steps`.
+    ///
+    /// The times, values and errors are bitwise identical to
+    /// [`Self::simulate_rk4`]; invalid `dt`/`steps` and algebraic loops are
+    /// reported before the first callback.
+    pub fn stream_rk4<F>(&self, dt: f64, steps: usize, mut visit: F) -> Result<StreamEnd, SimError>
+    where
+        F: FnMut(ScopeRow<'_>) -> ControlFlow<()>,
+    {
+        self.stream_rk4_with(dt, steps, |row, _| visit(row))
+    }
+
+    /// Shared RK4 loop; `visit` also receives the scope block ids.
+    fn stream_rk4_with<F>(&self, dt: f64, steps: usize, mut visit: F) -> Result<StreamEnd, SimError>
+    where
+        F: FnMut(ScopeRow<'_>, &[usize]) -> ControlFlow<()>,
+    {
         if !dt.is_finite() || dt <= 0.0 || steps == 0 {
             return Err(SimError::InvalidTimeStep);
         }
@@ -234,10 +298,19 @@ impl BlockDiagram {
             }
         }
 
+        // Fixed working storage, reused by every step.
+        let mut out0 = vec![0.0_f64; n];
+        let mut out = vec![0.0_f64; n];
+        let mut k1 = vec![[0.0_f64; 2]; n];
+        let mut k2 = vec![[0.0_f64; 2]; n];
+        let mut k3 = vec![[0.0_f64; 2]; n];
+        let mut k4 = vec![[0.0_f64; 2]; n];
+        let mut stage = vec![[0.0_f64; 2]; n];
+        let mut row = vec![0.0_f64; scope_ids.len()];
+        let mut prev_err = vec![0.0_f64; n];
+
         let eval_outputs_and_derivs =
-            |t: f64, st: &[[f64; 2]], prev_err: &[f64]| -> (Vec<f64>, Vec<[f64; 2]>) {
-                let mut out = vec![0.0_f64; n];
-                let mut deriv = vec![[0.0_f64; 2]; n];
+            |t: f64, st: &[[f64; 2]], prev_err: &[f64], out: &mut [f64], deriv: &mut [[f64; 2]]| {
                 for &i in &order {
                     out[i] = match self.blocks[i] {
                         BlockKind::Constant(v) => v,
@@ -268,6 +341,7 @@ impl BlockDiagram {
                     };
                 }
                 for i in 0..n {
+                    deriv[i] = [0.0; 2];
                     match self.blocks[i] {
                         BlockKind::Integrator { input, .. } => {
                             deriv[i][0] = out[input];
@@ -310,44 +384,52 @@ impl BlockDiagram {
                         _ => {}
                     }
                 }
-                (out, deriv)
             };
-
-        let mut times = Vec::with_capacity(steps + 1);
-        let mut scope_samples = vec![Vec::with_capacity(steps + 1); scope_ids.len()];
-        let mut prev_err = vec![0.0_f64; n];
 
         for step in 0..=steps {
             let t = step as f64 * dt;
-            let (out0, k1) = eval_outputs_and_derivs(t, &states, &prev_err);
-            times.push(t);
-            for (si, &bid) in scope_ids.iter().enumerate() {
-                scope_samples[si].push((bid, out0[bid]));
+            eval_outputs_and_derivs(t, &states, &prev_err, &mut out0, &mut k1);
+            for (v, &bid) in row.iter_mut().zip(&scope_ids) {
+                *v = out0[bid];
+            }
+            let flow = visit(
+                ScopeRow {
+                    step,
+                    t,
+                    values: &row,
+                },
+                &scope_ids,
+            );
+            if flow.is_break() {
+                return Ok(StreamEnd::Stopped {
+                    step,
+                    rows: step + 1,
+                });
             }
             if step == steps {
                 break;
             }
 
-            let mut s2 = states.clone();
-            for i in 0..n {
-                s2[i][0] += 0.5 * dt * k1[i][0];
-                s2[i][1] += 0.5 * dt * k1[i][1];
+            stage.copy_from_slice(&states);
+            for (s, k) in stage.iter_mut().zip(&k1) {
+                s[0] += 0.5 * dt * k[0];
+                s[1] += 0.5 * dt * k[1];
             }
-            let (_, k2) = eval_outputs_and_derivs(t + 0.5 * dt, &s2, &prev_err);
+            eval_outputs_and_derivs(t + 0.5 * dt, &stage, &prev_err, &mut out, &mut k2);
 
-            let mut s3 = states.clone();
-            for i in 0..n {
-                s3[i][0] += 0.5 * dt * k2[i][0];
-                s3[i][1] += 0.5 * dt * k2[i][1];
+            stage.copy_from_slice(&states);
+            for (s, k) in stage.iter_mut().zip(&k2) {
+                s[0] += 0.5 * dt * k[0];
+                s[1] += 0.5 * dt * k[1];
             }
-            let (_, k3) = eval_outputs_and_derivs(t + 0.5 * dt, &s3, &prev_err);
+            eval_outputs_and_derivs(t + 0.5 * dt, &stage, &prev_err, &mut out, &mut k3);
 
-            let mut s4 = states.clone();
-            for i in 0..n {
-                s4[i][0] += dt * k3[i][0];
-                s4[i][1] += dt * k3[i][1];
+            stage.copy_from_slice(&states);
+            for (s, k) in stage.iter_mut().zip(&k3) {
+                s[0] += dt * k[0];
+                s[1] += dt * k[1];
             }
-            let (_, k4) = eval_outputs_and_derivs(t + dt, &s4, &prev_err);
+            eval_outputs_and_derivs(t + dt, &stage, &prev_err, &mut out, &mut k4);
 
             for (i, b) in self.blocks.iter().enumerate() {
                 if let BlockKind::Pid { err_in, .. } = *b {
@@ -360,10 +442,7 @@ impl BlockDiagram {
             }
         }
 
-        Ok(SimTrace {
-            times,
-            scope_samples,
-        })
+        Ok(StreamEnd::Completed { rows: steps + 1 })
     }
 }
 
