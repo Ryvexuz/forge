@@ -11,6 +11,21 @@ pub enum DabError {
     InvalidBuffer,
 }
 
+impl std::fmt::Display for DabError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidDiameter => "dab diameter must be finite and positive",
+            Self::InvalidPressure => "dab pressure must be finite and in 0..=1",
+            Self::InvalidHardness => "dab hardness must be finite and in 0..=1",
+            Self::InvalidOpacity => "dab opacity must be finite and in 0..=1",
+            Self::InvalidCenter => "dab center must be finite and within bounds",
+            Self::InvalidBuffer => "pixel buffer length does not match width * height * 4",
+        })
+    }
+}
+
+impl std::error::Error for DabError {}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RoundDab {
     diameter: f64,
@@ -46,6 +61,26 @@ impl RoundDab {
             hardness,
             opacity,
         })
+    }
+
+    pub fn diameter(&self) -> f64 {
+        self.diameter
+    }
+
+    pub fn pressure(&self) -> f64 {
+        self.pressure
+    }
+
+    pub fn hardness(&self) -> f64 {
+        self.hardness
+    }
+
+    pub fn opacity(&self) -> f64 {
+        self.opacity
+    }
+
+    pub fn radius(&self) -> f64 {
+        (self.diameter * self.pressure) * 0.5
     }
 
     /// Source alpha at a pixel's displacement from the centre, before any
