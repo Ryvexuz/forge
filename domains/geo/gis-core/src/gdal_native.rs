@@ -158,7 +158,11 @@ impl fmt::Display for GdalNativeError {
         match self {
             Self::Locator(msg) => write!(f, "GDAL native locator error: {msg}"),
             Self::LibraryLoad { path, detail } => {
-                write!(f, "failed to load GDAL library {}: {detail}", path.display())
+                write!(
+                    f,
+                    "failed to load GDAL library {}: {detail}",
+                    path.display()
+                )
             }
             Self::MissingSymbol { symbol, detail } => {
                 write!(f, "missing GDAL C-ABI symbol `{symbol}`: {detail}")
@@ -306,9 +310,13 @@ struct GdalApi {
     osr_set_from_user_input: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     osr_export_to_wkt: unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int,
     osr_set_axis_mapping_strategy: unsafe extern "C" fn(*mut c_void, c_int),
+    osr_get_authority_name: unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char,
     osr_get_authority_code: unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char,
+    osr_is_geographic: unsafe extern "C" fn(*mut c_void) -> c_int,
+    osr_is_projected: unsafe extern "C" fn(*mut c_void) -> c_int,
     osr_is_same: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
-    oct_new_coordinate_transformation: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+    oct_new_coordinate_transformation:
+        unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
     oct_destroy_coordinate_transformation: unsafe extern "C" fn(*mut c_void),
 
     // OGR dataset layers, fields, features, geometries
@@ -335,12 +343,15 @@ struct GdalApi {
 
     ogr_fld_create: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void,
     ogr_fld_destroy: unsafe extern "C" fn(*mut c_void),
+    ogr_fld_get_name_ref: unsafe extern "C" fn(*mut c_void) -> *const c_char,
 
     ogr_f_create: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     ogr_f_destroy: unsafe extern "C" fn(*mut c_void),
     ogr_f_get_fid: unsafe extern "C" fn(*mut c_void) -> i64,
     ogr_f_set_geometry: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
     ogr_f_get_geometry_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+    ogr_f_get_field_count: unsafe extern "C" fn(*mut c_void) -> c_int,
+    ogr_f_get_field_defn_ref: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
     ogr_f_get_field_index: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     ogr_f_is_field_set_and_not_null: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
     ogr_f_get_field_as_integer: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
@@ -414,21 +425,19 @@ impl GdalRuntime {
 
     /// Returns the resolved staged PROJ/GDAL share paths used during init.
     pub fn proj_and_gdal_paths(&self) -> (&Path, &Path) {
-        (&self.api.layout.proj_data_dir, &self.api.layout.gdal_data_dir)
+        (
+            &self.api.layout.proj_data_dir,
+            &self.api.layout.gdal_data_dir,
+        )
     }
 
     /// Opens an existing raster or vector dataset via `GDALOpenEx`.
-    pub fn open(
-        &self,
-        path: &Path,
-        flags: GdalOpenFlags,
-    ) -> Result<GdalDataset, GdalNativeError> {
+    pub fn open(&self, path: &Path, flags: GdalOpenFlags) -> Result<GdalDataset, GdalNativeError> {
         let path_c = path_to_cstring(path).map_err(GdalNativeError::InvalidInput)?;
         clear_cpl_errors(self.api);
         // SAFETY: `path_c` is NUL-terminated; optional arrays are null.
-        let ptr = unsafe {
-            (self.api.gdal_open_ex)(path_c.as_ptr(), flags.0, null(), null(), null())
-        };
+        let ptr =
+            unsafe { (self.api.gdal_open_ex)(path_c.as_ptr(), flags.0, null(), null(), null()) };
         let raw = NonNull::new(ptr).ok_or_else(|| {
             take_cpl_error(
                 self.api,
@@ -703,7 +712,10 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
             osr_set_from_user_input: lib.symbol(c"OSRSetFromUserInput")?,
             osr_export_to_wkt: lib.symbol(c"OSRExportToWkt")?,
             osr_set_axis_mapping_strategy: lib.symbol(c"OSRSetAxisMappingStrategy")?,
+            osr_get_authority_name: lib.symbol(c"OSRGetAuthorityName")?,
             osr_get_authority_code: lib.symbol(c"OSRGetAuthorityCode")?,
+            osr_is_geographic: lib.symbol(c"OSRIsGeographic")?,
+            osr_is_projected: lib.symbol(c"OSRIsProjected")?,
             osr_is_same: lib.symbol(c"OSRIsSame")?,
             oct_new_coordinate_transformation: lib.symbol(c"OCTNewCoordinateTransformation")?,
             oct_destroy_coordinate_transformation: lib
@@ -726,12 +738,15 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
 
             ogr_fld_create: lib.symbol(c"OGR_Fld_Create")?,
             ogr_fld_destroy: lib.symbol(c"OGR_Fld_Destroy")?,
+            ogr_fld_get_name_ref: lib.symbol(c"OGR_Fld_GetNameRef")?,
 
             ogr_f_create: lib.symbol(c"OGR_F_Create")?,
             ogr_f_destroy: lib.symbol(c"OGR_F_Destroy")?,
             ogr_f_get_fid: lib.symbol(c"OGR_F_GetFID")?,
             ogr_f_set_geometry: lib.symbol(c"OGR_F_SetGeometry")?,
             ogr_f_get_geometry_ref: lib.symbol(c"OGR_F_GetGeometryRef")?,
+            ogr_f_get_field_count: lib.symbol(c"OGR_F_GetFieldCount")?,
+            ogr_f_get_field_defn_ref: lib.symbol(c"OGR_F_GetFieldDefnRef")?,
             ogr_f_get_field_index: lib.symbol(c"OGR_F_GetFieldIndex")?,
             ogr_f_is_field_set_and_not_null: lib.symbol(c"OGR_F_IsFieldSetAndNotNull")?,
             ogr_f_get_field_as_integer: lib.symbol(c"OGR_F_GetFieldAsInteger")?,
@@ -923,7 +938,8 @@ impl GdalDataset {
 
         clear_cpl_errors(self.api);
         // SAFETY: `argv` is a valid NULL-terminated array of NUL-terminated C strings.
-        let opts_ptr = unsafe { (self.api.gdal_warp_app_options_new)(argv.as_mut_ptr(), null_mut()) };
+        let opts_ptr =
+            unsafe { (self.api.gdal_warp_app_options_new)(argv.as_mut_ptr(), null_mut()) };
         let opts_raw = NonNull::new(opts_ptr).ok_or_else(|| {
             take_cpl_error(
                 self.api,
@@ -1030,8 +1046,9 @@ impl GdalDataset {
         let name_c = to_cstring("layer_name", name)?;
         clear_cpl_errors(self.api);
         // SAFETY: `self.raw` and `name_c` are valid.
-        let ptr =
-            unsafe { (self.api.gdal_dataset_get_layer_by_name)(self.raw.as_ptr(), name_c.as_ptr()) };
+        let ptr = unsafe {
+            (self.api.gdal_dataset_get_layer_by_name)(self.raw.as_ptr(), name_c.as_ptr())
+        };
         let raw = NonNull::new(ptr).ok_or_else(|| {
             take_cpl_error(
                 self.api,
@@ -1148,7 +1165,8 @@ impl<'ds> GdalRasterBand<'ds> {
     pub fn nodata_value(&self) -> Option<f64> {
         let mut has_nodata: c_int = 0;
         // SAFETY: `has_nodata` is a valid out-parameter.
-        let v = unsafe { (self.api.gdal_get_raster_nodata_value)(self.raw.as_ptr(), &mut has_nodata) };
+        let v =
+            unsafe { (self.api.gdal_get_raster_nodata_value)(self.raw.as_ptr(), &mut has_nodata) };
         if has_nodata != 0 { Some(v) } else { None }
     }
 
@@ -1448,6 +1466,19 @@ impl GdalSpatialRef {
         Ok(s)
     }
 
+    /// Returns the authority name (e.g. `"EPSG"`) for `target_key` (or root if `None`).
+    pub fn authority_name(&self, target_key: Option<&str>) -> Option<String> {
+        let key_c = target_key.and_then(|k| CString::new(k).ok());
+        let key_ptr = key_c.as_ref().map_or(null(), |c| c.as_ptr());
+        // SAFETY: `self.raw` is valid; returned string is owned by the SRS handle.
+        let ptr = unsafe { (self.api.osr_get_authority_name)(self.raw.as_ptr(), key_ptr) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(cstr_lossy(ptr))
+        }
+    }
+
     /// Returns the authority code (e.g. `"4326"`, `"32618"`) for `target_key` (or root if `None`).
     pub fn authority_code(&self, target_key: Option<&str>) -> Option<String> {
         let key_c = target_key.and_then(|k| CString::new(k).ok());
@@ -1459,6 +1490,36 @@ impl GdalSpatialRef {
         } else {
             Some(cstr_lossy(ptr))
         }
+    }
+
+    /// Resolves `(authority_name, authority_code)` (e.g. `("EPSG", "32610")`) from root, `PROJCS`, or `GEOGCS`.
+    pub fn authority_pair(&self) -> Option<(String, String)> {
+        let keys: [Option<&str>; 3] = if self.is_projected() {
+            [None, Some("PROJCS"), Some("GEOGCS")]
+        } else {
+            [None, Some("GEOGCS"), Some("PROJCS")]
+        };
+        for key in keys {
+            if let (Some(auth), Some(code)) = (self.authority_name(key), self.authority_code(key))
+                && !auth.is_empty()
+                && !code.is_empty()
+            {
+                return Some((auth, code));
+            }
+        }
+        None
+    }
+
+    /// Returns true if this CRS is geographic (`OSRIsGeographic`).
+    pub fn is_geographic(&self) -> bool {
+        // SAFETY: `self.raw` is a valid `OGRSpatialReferenceH`.
+        unsafe { (self.api.osr_is_geographic)(self.raw.as_ptr()) != 0 }
+    }
+
+    /// Returns true if this CRS is projected (`OSRIsProjected`).
+    pub fn is_projected(&self) -> bool {
+        // SAFETY: `self.raw` is a valid `OGRSpatialReferenceH`.
+        unsafe { (self.api.osr_is_projected)(self.raw.as_ptr()) != 0 }
     }
 
     /// Checks whether two spatial references represent the same CRS (`OSRIsSame`).
@@ -1716,7 +1777,8 @@ impl<'ds> GdalLayer<'ds> {
     pub fn create_feature(&mut self, feature: &GdalFeature<'ds>) -> Result<(), GdalNativeError> {
         clear_cpl_errors(self.api);
         // SAFETY: Both `self.raw` and `feature.raw` are valid.
-        let rc = unsafe { (self.api.ogr_l_create_feature)(self.raw.as_ptr(), feature.raw.as_ptr()) };
+        let rc =
+            unsafe { (self.api.ogr_l_create_feature)(self.raw.as_ptr(), feature.raw.as_ptr()) };
         if rc != OGRERR_NONE {
             return Err(take_cpl_error(
                 self.api,
@@ -1872,6 +1934,47 @@ impl<'ds> GdalFeature<'ds> {
         Ok(Some(cstr_lossy(ptr)))
     }
 
+    /// Reads all set, non-null attribute fields on this feature as `(name, string_value)` pairs.
+    pub fn all_fields_as_strings(&self) -> Vec<(String, String)> {
+        // SAFETY: `self.raw` is a valid `OGRFeatureH`.
+        let count = unsafe { (self.api.ogr_f_get_field_count)(self.raw.as_ptr()) };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            if !self.is_field_set(idx) {
+                continue;
+            }
+            // SAFETY: `self.raw` is valid and `0 <= idx < count`.
+            let defn = unsafe { (self.api.ogr_f_get_field_defn_ref)(self.raw.as_ptr(), idx) };
+            if defn.is_null() {
+                continue;
+            }
+            // SAFETY: `defn` is a valid borrowed `OGRFieldDefnH`.
+            let name_ptr = unsafe { (self.api.ogr_fld_get_name_ref)(defn) };
+            let name = cstr_lossy(name_ptr);
+            if name.is_empty() {
+                continue;
+            }
+            // SAFETY: `self.raw` is valid and `idx` is set and non-null.
+            let val_ptr = unsafe { (self.api.ogr_f_get_field_as_string)(self.raw.as_ptr(), idx) };
+            out.push((name, cstr_lossy(val_ptr)));
+        }
+        out
+    }
+
+    /// Extracts structured 2D geometry preserving rings and multi-part boundaries.
+    pub fn structured_geometry_2d(&self) -> Option<OgrGeometry2D> {
+        // SAFETY: `OGR_F_GetGeometryRef` returns a borrowed geometry owned by `self`.
+        let g = unsafe { (self.api.ogr_f_get_geometry_ref)(self.raw.as_ptr()) };
+        if g.is_null() {
+            return None;
+        }
+        // SAFETY: `g` is non-null and valid while `self` is borrowed.
+        unsafe { read_structured_geom_2d(self.api, g) }
+    }
+
     fn field_index(&self, name: &str) -> Result<c_int, GdalNativeError> {
         let name_c = to_cstring("field_name", name)?;
         // SAFETY: `self.raw` is valid and `name_c` is NUL-terminated.
@@ -1955,6 +2058,162 @@ unsafe fn read_geom_points_3d(api: &GdalApi, geom: *mut c_void) -> Vec<DVec3> {
         }
     }
     all
+}
+
+/// A 2D coordinate ring (`(x, y)` vertices).
+pub type OgrRing2D = Vec<(f64, f64)>;
+
+/// Exterior ring plus optional interior hole rings of a 2D polygon.
+pub type OgrPolygonRings2D = (OgrRing2D, Vec<OgrRing2D>);
+
+/// Structured 2D OGR geometry extracted from a `GdalFeature`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OgrGeometry2D {
+    Point((f64, f64)),
+    LineString(OgrRing2D),
+    Polygon {
+        exterior: OgrRing2D,
+        interiors: Vec<OgrRing2D>,
+    },
+    MultiPoint(OgrRing2D),
+    MultiLineString(Vec<OgrRing2D>),
+    MultiPolygon(Vec<OgrPolygonRings2D>),
+}
+
+unsafe fn read_ring_points_2d(api: &GdalApi, geom: *mut c_void) -> OgrRing2D {
+    // SAFETY: Caller guarantees `geom` is a valid non-null `OGRGeometryH`.
+    let n_pts = unsafe { (api.ogr_g_get_point_count)(geom) };
+    if n_pts <= 0 {
+        return Vec::new();
+    }
+    let mut pts = Vec::with_capacity(n_pts as usize);
+    for i in 0..n_pts {
+        // SAFETY: `geom` is valid and `0 <= i < n_pts`.
+        let x = unsafe { (api.ogr_g_get_x)(geom, i) };
+        // SAFETY: `geom` is valid and `0 <= i < n_pts`.
+        let y = unsafe { (api.ogr_g_get_y)(geom, i) };
+        pts.push((x, y));
+    }
+    pts
+}
+
+unsafe fn read_polygon_rings_2d(api: &GdalApi, geom: *mut c_void) -> Option<OgrPolygonRings2D> {
+    // SAFETY: Caller guarantees `geom` is a valid non-null polygon `OGRGeometryH`.
+    let n_rings = unsafe { (api.ogr_g_get_geometry_count)(geom) };
+    if n_rings <= 0 {
+        return None;
+    }
+    let mut exterior = Vec::new();
+    let mut interiors = Vec::new();
+    for i in 0..n_rings {
+        // SAFETY: `0 <= i < n_rings`.
+        let ring = unsafe { (api.ogr_g_get_geometry_ref)(geom, i) };
+        if ring.is_null() {
+            continue;
+        }
+        // SAFETY: `ring` is a valid non-null borrowed child geometry.
+        let pts = unsafe { read_ring_points_2d(api, ring) };
+        if i == 0 {
+            exterior = pts;
+        } else if !pts.is_empty() {
+            interiors.push(pts);
+        }
+    }
+    if exterior.is_empty() {
+        None
+    } else {
+        Some((exterior, interiors))
+    }
+}
+
+unsafe fn read_structured_geom_2d(api: &GdalApi, geom: *mut c_void) -> Option<OgrGeometry2D> {
+    // SAFETY: Caller guarantees `geom` is a valid non-null `OGRGeometryH`.
+    let raw_type = unsafe { (api.ogr_g_get_geometry_type)(geom) } as u32;
+    let flat_type = (raw_type & !0x8000_0000_u32) % 1000;
+    match flat_type {
+        1 => {
+            // Point
+            // SAFETY: `geom` is a valid Point geometry.
+            let pts = unsafe { read_ring_points_2d(api, geom) };
+            pts.into_iter().next().map(OgrGeometry2D::Point)
+        }
+        2 | 101 => {
+            // LineString / LinearRing
+            // SAFETY: `geom` is a valid LineString/LinearRing geometry.
+            let pts = unsafe { read_ring_points_2d(api, geom) };
+            (!pts.is_empty()).then_some(OgrGeometry2D::LineString(pts))
+        }
+        3 => {
+            // Polygon
+            // SAFETY: `geom` is a valid Polygon geometry.
+            unsafe { read_polygon_rings_2d(api, geom) }.map(|(exterior, interiors)| {
+                OgrGeometry2D::Polygon {
+                    exterior,
+                    interiors,
+                }
+            })
+        }
+        4 => {
+            // MultiPoint
+            // SAFETY: `geom` is a valid MultiPoint geometry.
+            let n = unsafe { (api.ogr_g_get_geometry_count)(geom) };
+            let mut pts = Vec::new();
+            for i in 0..n {
+                // SAFETY: `0 <= i < n`.
+                let sub = unsafe { (api.ogr_g_get_geometry_ref)(geom, i) };
+                if !sub.is_null() {
+                    // SAFETY: `sub` is valid.
+                    pts.extend(unsafe { read_ring_points_2d(api, sub) });
+                }
+            }
+            (!pts.is_empty()).then_some(OgrGeometry2D::MultiPoint(pts))
+        }
+        5 => {
+            // MultiLineString
+            // SAFETY: `geom` is a valid MultiLineString geometry.
+            let n = unsafe { (api.ogr_g_get_geometry_count)(geom) };
+            let mut lines = Vec::new();
+            for i in 0..n {
+                // SAFETY: `0 <= i < n`.
+                let sub = unsafe { (api.ogr_g_get_geometry_ref)(geom, i) };
+                if !sub.is_null() {
+                    // SAFETY: `sub` is valid.
+                    let pts = unsafe { read_ring_points_2d(api, sub) };
+                    if !pts.is_empty() {
+                        lines.push(pts);
+                    }
+                }
+            }
+            (!lines.is_empty()).then_some(OgrGeometry2D::MultiLineString(lines))
+        }
+        6 => {
+            // MultiPolygon
+            // SAFETY: `geom` is a valid MultiPolygon geometry.
+            let n = unsafe { (api.ogr_g_get_geometry_count)(geom) };
+            let mut polys = Vec::new();
+            for i in 0..n {
+                // SAFETY: `0 <= i < n`.
+                let sub = unsafe { (api.ogr_g_get_geometry_ref)(geom, i) };
+                if !sub.is_null() {
+                    // SAFETY: `sub` is valid.
+                    if let Some(poly) = unsafe { read_polygon_rings_2d(api, sub) } {
+                        polys.push(poly);
+                    }
+                }
+            }
+            (!polys.is_empty()).then_some(OgrGeometry2D::MultiPolygon(polys))
+        }
+        _ => {
+            // GeometryCollection or curve fallback: flatten points if non-empty
+            // SAFETY: `geom` is valid.
+            let pts = unsafe { read_geom_points_2d(api, geom) };
+            match pts.len() {
+                0 => None,
+                1 => Some(OgrGeometry2D::Point(pts[0])),
+                _ => Some(OgrGeometry2D::LineString(pts)),
+            }
+        }
+    }
 }
 
 fn new_srs(api: &'static GdalApi) -> Result<GdalSpatialRef, GdalNativeError> {
@@ -2061,8 +2320,9 @@ impl CStringList {
         let mut owned = Vec::with_capacity(items.len());
         let mut ptrs = Vec::with_capacity(items.len() + 1);
         for &s in items {
-            let c = CString::new(s)
-                .map_err(|_| GdalNativeError::InvalidInput("string list item contains NUL".into()))?;
+            let c = CString::new(s).map_err(|_| {
+                GdalNativeError::InvalidInput("string list item contains NUL".into())
+            })?;
             ptrs.push(c.as_ptr().cast_mut());
             owned.push(c);
         }
@@ -2092,9 +2352,8 @@ fn to_cstring(label: &str, value: &str) -> Result<CString, GdalNativeError> {
             "{label} must not be empty"
         )));
     }
-    CString::new(value).map_err(|_| {
-        GdalNativeError::InvalidInput(format!("{label} contains interior NUL byte"))
-    })
+    CString::new(value)
+        .map_err(|_| GdalNativeError::InvalidInput(format!("{label} contains interior NUL byte")))
 }
 
 fn cstr_lossy(ptr: *const c_char) -> String {

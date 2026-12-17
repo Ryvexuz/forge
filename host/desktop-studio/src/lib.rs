@@ -18,6 +18,7 @@ mod eda_project;
 pub mod eda_board_doc;
 pub mod engineering_project;
 pub mod game_preview;
+pub mod geo_real_import;
 pub mod habit_editor;
 pub mod live_viewport;
 mod material_graph;
@@ -30,6 +31,7 @@ mod model_editor;
 pub mod modes_ui;
 pub mod motor_panel;
 pub mod sim_notebook;
+pub mod sim_suite_panel;
 pub mod study_panel;
 mod study_cam;
 mod exit_prompt;
@@ -2034,6 +2036,36 @@ impl DesktopStudioApp {
         Ok((out_path, geo_res.svg_text))
     }
 
+    /// Imports a real GeoTIFF DEM + OSM/GeoJSON vector dataset via `gis_core::facade`,
+    /// renders print-ready SVG + PNG cartography via `vector2d`, hands off the real DEM
+    /// heightfield into `game-runtime` and the studio terrain, and publishes `AssetDb` records.
+    pub fn import_real_geo_and_export_map(
+        &mut self,
+        config: &geo_real_import::GeoImportConfig,
+    ) -> Result<geo_real_import::GeoRealImportSummary, String> {
+        let (_dataset, map, handoff, summary) = geo_real_import::run_geo_real_pipeline(
+            config,
+            &geo_real_import::PrintMapOptions::default(),
+            &mut self.workspace.context.doc,
+        )?;
+        self.apply_playable_level(&handoff.level)?;
+        self.workspace.interactive.geo.loaded_dem_name = summary.name.clone();
+        self.workspace.interactive.geo.last_dem_dims = summary.dims;
+        self.workspace.interactive.geo.last_svg_bytes = summary.svg_bytes;
+        self.workspace.context.selected_uri = Some(summary.svg_uri.clone());
+        let _ = write_scratch_text(&format!("{}_print.svg", summary.name), &map.svg_text);
+        let _ = write_scratch_bytes(&format!("{}_print.png", summary.name), &map.png_bytes);
+        self.mode_status = format!(
+            "REAL GEO {} ({}x{}, {} ovl, err {:.3}m)",
+            summary.name,
+            summary.dims.0,
+            summary.dims.1,
+            summary.overlay_features,
+            summary.max_terrain_err_m
+        );
+        Ok(summary)
+    }
+
     /// Exports the active ImageTexture paint canvas as a standalone PNG inside scratch and `AssetDb`.
     pub fn export_image_png_to_scratch(&mut self) -> Result<(PathBuf, usize), String> {
         self.activate_paint_tools();
@@ -2217,6 +2249,12 @@ impl DesktopStudioApp {
             ModeUiAction::GeoPackageGame => {
                 let summary = self.export_portable_game_package(&resolve_scratch_file("studio_game_pkg"), None)?;
                 self.mode_status = summary;
+            }
+            ModeUiAction::GeoImportRealDem => {
+                let cfg = geo_real_import::default_fixture_config_auto().ok_or_else(|| {
+                    "no real GeoTIFF fixture found in domains/geo/gis-core/test_data".to_string()
+                })?;
+                let _ = self.import_real_geo_and_export_map(&cfg)?;
             }
             ModeUiAction::ImagePaintStart { u, v } => {
                 self.activate_paint_tools();
@@ -2677,6 +2715,21 @@ impl DesktopStudioApp {
                 }
                 self.mode_status = self.workspace.interactive.motor.apply(command)?;
             }
+            ModeUiAction::SimSuite(action) => {
+                if self.active_studio != StudioId::SimAnalysis || self.playtest.is_some() {
+                    return Err("switch to Sim to use the Simulation Suite".into());
+                }
+                let status = self
+                    .workspace
+                    .interactive
+                    .sim_suite
+                    .apply(action, &mut self.workspace.context.doc)?;
+                if matches!(action, sim_suite_panel::SimSuiteAction::RunSuite) {
+                    self.workspace.context.selected_uri =
+                        Some(sim_suite_panel::SIM_SUITE_REPORT_URI.to_string());
+                }
+                self.mode_status = status;
+            }
             ModeUiAction::SimCyclePreset => {
                 self.edit_simulation(|sim| sim.cycle_preset())?;
                 self.mode_status = format!("sim: {}", self.workspace.interactive.sim.preset_name());
@@ -2801,6 +2854,8 @@ impl DesktopStudioApp {
             audio_mix::AudioMix::hit(x, y)
         } else if self.showing_study() {
             study_panel::StudyPanel::hit(x, y).map(ModeUiAction::StudyCommand)
+        } else if self.showing_sim_suite() {
+            sim_suite_panel::hit(x, y).map(ModeUiAction::SimSuite)
         } else if self.showing_motor() {
             motor_panel::hit(x, y).map(ModeUiAction::Motor)
         } else {
@@ -3354,6 +3409,10 @@ impl DesktopStudioApp {
         self.showing_fem() && self.workspace.interactive.motor.visible()
     }
 
+    pub fn showing_sim_suite(&self) -> bool {
+        self.showing_fem() && self.workspace.interactive.sim_suite.visible()
+    }
+
     pub fn select_studio(&mut self, studio: StudioId) {
         self.select_view(self.provider_mode(studio));
     }
@@ -3512,7 +3571,13 @@ impl DesktopStudioApp {
     }
 
     pub fn handle_click(&mut self, x: i32, y: i32) -> Option<StudioId> {
-        if (self.showing_cut() || self.showing_notebook() || self.showing_habit() || self.showing_material()) && y >= 52 {
+        if (self.showing_cut()
+            || self.showing_notebook()
+            || self.showing_habit()
+            || self.showing_material()
+            || self.showing_sim_suite())
+            && y >= 52
+        {
             return None; // These panels cover the bottom view shortcuts.
         }
         if let Some(&(mode, ..)) = shell_context::VIEWS.iter().find(|(_, _, _, rect)| rect.contains(x, y)) {
@@ -4141,6 +4206,15 @@ impl DesktopStudioApp {
             if let Some(editor) = &self.notebook {
                 editor.present(&mut self.framebuffer, &self.mode_status);
             }
+            return Ok(self.framebuffer.fnv1a_hash());
+        }
+        if self.showing_sim_suite() {
+            self.compose_current_frame(&camera_view);
+            sim_suite_panel::present(
+                &mut self.framebuffer,
+                &self.workspace.interactive.sim_suite,
+                &self.mode_status,
+            );
             return Ok(self.framebuffer.fnv1a_hash());
         }
         if self.showing_cut() {

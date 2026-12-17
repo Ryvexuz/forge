@@ -277,12 +277,15 @@ pub enum StudioAction {
     GeoCyclePreset,
     GeoBuildLevel,
     GeoExportContourSvg,
+    GeoImportRealPrintMap,
     PaintDabAndCommit { u: f32, v: f32 },
     AudioToggleStep { track: usize, step: usize },
     AudioSynthesizeWav,
     MediaExportEdl,
     EdaExportGerber,
     SimRunSolve,
+    SimRunSuite,
+    SimRunSuiteFault(sim_studio::FaultTarget),
 }
 
 pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Result<String, String> {
@@ -318,6 +321,22 @@ pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Re
                 .export_contour_svg_and_publish(&mut ws.context.doc)?;
             ws.context.selected_uri = Some(uri.clone());
             Ok(uri)
+        }
+        StudioAction::GeoImportRealPrintMap => {
+            ws.switch_mode(StudioMode::Geo);
+            let cfg = crate::geo_real_import::default_fixture_config_auto().ok_or_else(|| {
+                "no real GeoTIFF fixture found in domains/geo/gis-core/test_data".to_string()
+            })?;
+            let (_dataset, _map, _handoff, summary) = crate::geo_real_import::run_geo_real_pipeline(
+                &cfg,
+                &crate::geo_real_import::PrintMapOptions::default(),
+                &mut ws.context.doc,
+            )?;
+            ws.interactive.geo.loaded_dem_name = summary.name;
+            ws.interactive.geo.last_dem_dims = summary.dims;
+            ws.interactive.geo.last_svg_bytes = summary.svg_bytes;
+            ws.context.selected_uri = Some(summary.svg_uri.clone());
+            Ok(summary.svg_uri)
         }
         StudioAction::PaintDabAndCommit { u, v } => {
             ws.switch_mode(StudioMode::Paint);
@@ -369,6 +388,23 @@ pub fn apply_studio_action(ws: &mut StudioWorkspace, action: StudioAction) -> Re
                 .publish_fem_to_live_doc(&mut ws.context.doc)?;
             ws.context.selected_uri = Some(uri.clone());
             Ok(uri)
+        }
+        StudioAction::SimRunSuite => {
+            ws.switch_mode(StudioMode::Sim);
+            let receipt = ws
+                .interactive
+                .sim_suite
+                .run_suite(&mut ws.context.doc, None)?;
+            ws.context.selected_uri = Some(receipt.report_uri.clone());
+            Ok(receipt.report_uri)
+        }
+        StudioAction::SimRunSuiteFault(target) => {
+            ws.switch_mode(StudioMode::Sim);
+            let _ = ws
+                .interactive
+                .sim_suite
+                .run_suite(&mut ws.context.doc, Some(target))?;
+            Err(format!("injected fault for {target} unexpectedly succeeded"))
         }
     }
 }
