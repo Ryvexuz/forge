@@ -21,6 +21,7 @@ pub use graph::{CompGraph, CompOp, GraphError, NodeId};
 pub use image::{
     ImageError, ImageRgba, MergeMode, apply_gaussian_blur, decode_exr, decode_exr_with_limits,
     decode_png, encode_exr, encode_exr_with_compression, encode_png, fnv1a64, merge_pixel,
+    place_straight_exr_layer,
 };
 pub use keyer::{ChromaKeyParams, apply_chroma_key, chroma_key_pixel};
 pub use mask::{
