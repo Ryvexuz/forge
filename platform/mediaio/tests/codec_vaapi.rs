@@ -1,4 +1,5 @@
-//! WP-4 VA-API H.264 backend tests (CODEC-design.md §2.5, §3.3).
+//! VA-API H.264 (WP-4) and HEVC (GAP4-01) hardware decode backend tests
+//! (CODEC-design.md §2.4, §2.5, §3.3).
 //!
 //! Hardware presence is decided independently of `VaApiBackend`: an AMD (`0x1002`) or Intel
 //! (`0x8086`) DRM render node under `/sys/class/drm/renderD*/device/vendor`, PLUS `libva.so.2`
@@ -233,22 +234,45 @@ mod linux {
         aus
     }
 
+    fn split_hevc_access_units(data: &[u8]) -> Vec<Vec<u8>> {
+        let starts = nal_starts(data);
+        let mut aus: Vec<Vec<u8>> = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        let mut current_has_vcl = false;
+        for (idx, &(sc, payload)) in starts.iter().enumerate() {
+            let end = starts.get(idx + 1).map_or(data.len(), |&(next, _)| next);
+            let nal = &data[payload..end];
+            let t = (nal[0] >> 1) & 0x3F;
+            let is_vcl = t <= 31;
+            let first_slice = is_vcl && nal.len() > 2 && nal[2] & 0x80 != 0;
+            if current_has_vcl && (!is_vcl || first_slice) {
+                aus.push(std::mem::take(&mut current));
+                current_has_vcl = false;
+            }
+            current.extend_from_slice(&data[sc..end]);
+            current_has_vcl |= is_vcl;
+        }
+        if !current.is_empty() {
+            aus.push(current);
+        }
+        aus
+    }
+
     struct Stream {
         label: &'static str,
         config: VideoStreamConfig,
         packets: Vec<(Vec<u8>, i64)>,
     }
 
-    fn mp4_h264_stream(label: &'static str, annexb: bool) -> Stream {
+    fn mp4_stream(label: &'static str, file: &str, annexb: bool) -> Stream {
         let limits = DecodeLimits::standard_4k();
         let options = if annexb {
             DemuxerOptions::annexb()
         } else {
             DemuxerOptions::default()
         };
-        let mut demux =
-            Demuxer::open_with_options(&fixture("pattern_256x256_4f.mp4"), &limits, options)
-                .unwrap_or_else(|e| panic!("{label}: open demuxer: {e}"));
+        let mut demux = Demuxer::open_with_options(&fixture(file), &limits, options)
+            .unwrap_or_else(|e| panic!("{label}: open demuxer: {e}"));
         let track = demux.info().first_video().expect("video track").clone();
         let config = demux
             .video_stream_config(track.stream_index, limits)
@@ -266,12 +290,37 @@ mod linux {
         }
     }
 
+    fn mp4_h264_stream(label: &'static str, annexb: bool) -> Stream {
+        mp4_stream(label, "pattern_256x256_4f.mp4", annexb)
+    }
+
+    fn mp4_hevc_stream(label: &'static str, annexb: bool) -> Stream {
+        mp4_stream(label, "pattern_256x256_4f_hevc.mp4", annexb)
+    }
+
     fn annexb_h264_stream(label: &'static str) -> Stream {
         let data = std::fs::read(fixture("pattern_256x256_4f.h264")).expect("read H.264 fixture");
         let aus = split_h264_access_units(&data);
         assert_eq!(aus.len(), FRAMES, "{label}: access unit split");
         // Unknown dimensions (0x0): VA-API learns geometry from the in-band SPS.
         let config = VideoStreamConfig::decode(VideoCodec::H264, 0, 0, DecodeLimits::standard_4k());
+        Stream {
+            label,
+            config,
+            packets: aus
+                .into_iter()
+                .zip(0_i64..)
+                .map(|(au, i)| (au, i * 3000))
+                .collect(),
+        }
+    }
+
+    fn annexb_hevc_stream(label: &'static str) -> Stream {
+        let data = std::fs::read(fixture("pattern_256x256_4f.h265")).expect("read H.265 fixture");
+        let aus = split_hevc_access_units(&data);
+        assert_eq!(aus.len(), FRAMES, "{label}: access unit split");
+        // Unknown dimensions (0x0): VA-API learns geometry from the in-band SPS.
+        let config = VideoStreamConfig::decode(VideoCodec::Hevc, 0, 0, DecodeLimits::standard_4k());
         Stream {
             label,
             config,
@@ -436,8 +485,46 @@ mod linux {
             );
         }
 
-        // HEVC, AV1, and VP9 must report UnsupportedProfile in WP-4 (CODEC-design.md §2.4, §3.3).
-        for codec in [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::Vp9] {
+        // HEVC decode must also be Available { hw: true } on AMD/Intel VA-API hardware.
+        let hevc_cap = reg
+            .capability(CodecId::Video(VideoCodec::Hevc), CodecDirection::Decode)
+            .expect("HEVC decode capability");
+        let va_hevc = hevc_cap
+            .attempts
+            .iter()
+            .find(|a| a.backend == CodecBackendId::VaApi)
+            .expect("VA-API attempt must be recorded for HEVC decode");
+        assert_eq!(
+            va_hevc.status,
+            BackendStatus::Available { hw: true },
+            "VA-API HEVC probe must succeed on {} (vendor {}): {va_hevc:?}",
+            hw.render_node,
+            hw.vendor
+        );
+        let hevc_version = va_hevc
+            .version
+            .as_deref()
+            .expect("VA-API HEVC version string");
+        assert!(
+            hevc_version.starts_with("vaapi "),
+            "unexpected VA-API HEVC version string: {hevc_version}"
+        );
+        assert!(
+            va_hevc.detail.contains(&hw.render_node),
+            "expected VA-API HEVC to pick {} (got detail: {})",
+            hw.render_node,
+            va_hevc.detail
+        );
+        for nv_node in &hw.nvidia_render_nodes {
+            assert!(
+                !va_hevc.detail.contains(nv_node),
+                "VA-API HEVC must skip NVIDIA node {nv_node}, got detail: {}",
+                va_hevc.detail
+            );
+        }
+
+        // AV1 and VP9 remain UnsupportedProfile in VA-API (CODEC-design.md §2.4, §3.3).
+        for codec in [VideoCodec::Av1, VideoCodec::Vp9] {
             let cap = reg
                 .capability(CodecId::Video(codec), CodecDirection::Decode)
                 .expect("decode capability");
@@ -449,7 +536,7 @@ mod linux {
             assert_eq!(
                 va.status,
                 BackendStatus::UnsupportedProfile,
-                "{codec}: VA-API WP-4 must report UnsupportedProfile, got {va:?}"
+                "{codec}: VA-API must report UnsupportedProfile, got {va:?}"
             );
             assert_ne!(cap.selected, Some(CodecBackendId::VaApi), "{codec}");
             let err = reg
@@ -458,7 +545,7 @@ mod linux {
                     &VideoStreamConfig::decode(codec, W, H, DecodeLimits::standard_4k()),
                 )
                 .err()
-                .unwrap_or_else(|| panic!("VA-API must reject {codec} in WP-4"));
+                .unwrap_or_else(|| panic!("VA-API must reject {codec}"));
             assert!(
                 matches!(err, CodecError::Unavailable { .. }),
                 "{codec}: expected Unavailable, got {err:?}"
@@ -1179,6 +1266,334 @@ mod linux {
         );
         assert!(!dec.pull_frame_into(&mut out).unwrap());
     }
+
+    // -------------------------------------------------------------------------------------
+    // GAP4-01: VA-API HEVC Main 8-bit 4:2:0 hardware decode tests
+    // -------------------------------------------------------------------------------------
+
+    fn build_hevc_sps_nal(
+        width: u32,
+        height: u32,
+        chroma_idc: u32,
+        bit_depth_minus8: u32,
+    ) -> Vec<u8> {
+        let mut w = AnnexBWriter::new();
+        w.push_bits(0, 4); // vps_id
+        w.push_bits(0, 3); // max_sub_layers_minus1
+        w.push_bit(1); // temporal_id_nesting_flag
+        w.push_bits(0, 2); // general_profile_space
+        w.push_bit(0); // general_tier_flag
+        w.push_bits(if bit_depth_minus8 > 0 { 2 } else { 1 }, 5);
+        w.push_bits(0, 32); // compatibility flags
+        w.push_bits(0, 24); // constraint hi
+        w.push_bits(0, 24); // constraint lo
+        w.push_bits(93, 8); // level 3.1
+        w.push_ue(0); // sps_id
+        w.push_ue(chroma_idc);
+        if chroma_idc == 3 {
+            w.push_bit(0);
+        }
+        w.push_ue(width);
+        w.push_ue(height);
+        w.push_bit(0); // conformance_window_flag
+        w.push_ue(bit_depth_minus8);
+        w.push_ue(bit_depth_minus8);
+        w.push_ue(4); // log2_max_pic_order_cnt_lsb_minus4
+        w.push_bit(0); // sub_layer_ordering_info_present_flag
+        w.push_ue(2); // max_dec_pic_buffering_minus1
+        w.push_ue(0); // max_num_reorder_pics
+        w.push_ue(0); // max_latency_increase_plus1
+        w.push_ue(0); // log2_min_luma_coding_block_size_minus3
+        w.push_ue(3); // log2_diff_max_min_luma_coding_block_size
+        w.push_ue(0); // log2_min_luma_transform_block_size_minus2
+        w.push_ue(3); // log2_diff_max_min_luma_transform_block_size
+        w.push_ue(0); // max_transform_hierarchy_depth_inter
+        w.push_ue(0); // max_transform_hierarchy_depth_intra
+        w.push_bit(0); // scaling_list_enabled_flag
+        w.push_bit(0); // amp_enabled_flag
+        w.push_bit(1); // sao_enabled_flag
+        w.push_bit(0); // pcm_enabled_flag
+        w.push_ue(0); // num_short_term_ref_pic_sets
+        w.push_bit(0); // long_term_ref_pics_present_flag
+        w.push_bit(1); // sps_temporal_mvp_enabled_flag
+        w.push_bit(1); // strong_intra_smoothing_enabled_flag
+        w.push_bit(0); // vui_parameters_present_flag
+        w.push_bit(0); // sps_extension_present_flag
+        // Build 2-byte HEVC NAL header (type 33 = SPS, layer 0, tid+1 = 1) + EPB-escaped RBSP.
+        w.push_bit(1);
+        w.align_zero();
+        let mut nal = Vec::with_capacity(w.bytes.len() + 8);
+        nal.push(33 << 1);
+        nal.push(0x01);
+        let mut zeros = 0_u8;
+        for b in w.bytes {
+            if zeros == 2 && b <= 3 {
+                nal.push(3);
+                zeros = 0;
+            }
+            nal.push(b);
+            zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+        }
+        nal
+    }
+
+    #[test]
+    fn vaapi_decodes_wp_f1_hevc_mp4_and_annexb_fixtures() {
+        if hardware_or_verify_absent("vaapi_decodes_wp_f1_hevc_mp4_and_annexb_fixtures").is_none() {
+            return;
+        }
+
+        // 1. WP-F1 HEVC MP4 converted to Annex B (`DemuxerOptions::annexb()`).
+        let mp4_annexb = mp4_hevc_stream("pattern_256x256_4f_hevc.mp4 (annexb)", true);
+        let mut dec = open_vaapi(&mp4_annexb.config);
+        let frames = decode_all(dec.as_mut(), &mp4_annexb);
+        verify_frames(&mp4_annexb, &frames);
+
+        // 2. WP-F1 HEVC MP4 with raw length-prefixed packets + `hvcC` extradata.
+        let mp4_hvcc = mp4_hevc_stream("pattern_256x256_4f_hevc.mp4 (hvcC)", false);
+        assert_eq!(
+            mp4_hvcc.config.extradata.first(),
+            Some(&1),
+            "raw HEVC MP4 demux must expose hvcC extradata"
+        );
+        assert!(
+            mp4_hvcc.config.extradata.len() >= 23,
+            "hvcC extradata must be at least 23 bytes"
+        );
+        let mut dec = open_vaapi(&mp4_hvcc.config);
+        let frames = decode_all(dec.as_mut(), &mp4_hvcc);
+        verify_frames(&mp4_hvcc, &frames);
+
+        // 3. WP-F1 raw `.h265` Annex B elementary stream (0x0 declared dimensions).
+        let raw_h265 = annexb_hevc_stream("pattern_256x256_4f.h265");
+        let mut dec = open_vaapi(&raw_h265.config);
+        let frames = decode_all(dec.as_mut(), &raw_h265);
+        verify_frames(&raw_h265, &frames);
+    }
+
+    #[test]
+    fn vaapi_hevc_flush_reuse_send_and_limits_and_caps() {
+        if hardware_or_verify_absent("vaapi_hevc_flush_reuse_send_and_limits_and_caps").is_none() {
+            return;
+        }
+
+        // Flush + reuse across threads (`Send`) + mid-stream Drop.
+        let stream = mp4_hevc_stream("pattern_256x256_4f_hevc.mp4 (reuse)", true);
+        let mut dec = open_vaapi(&stream.config);
+        let first = decode_all(dec.as_mut(), &stream);
+        verify_frames(&stream, &first);
+
+        let handle = std::thread::spawn(move || {
+            let second = decode_all(dec.as_mut(), &stream);
+            verify_frames(&stream, &second);
+            assert!(!dec.pull_frame_into(&mut blank_frame()).unwrap());
+        });
+        handle.join().expect("VA-API HEVC decode thread");
+
+        let stream2 = annexb_hevc_stream("pattern_256x256_4f.h265 (drop)");
+        let mut dec = open_vaapi(&stream2.config);
+        for (data, pts) in stream2.packets.iter().take(2) {
+            push(dec.as_mut(), data, *pts).expect("push HEVC");
+        }
+        drop(dec);
+
+        let reg = default_registry();
+        let narrow = DecodeLimits {
+            max_width: 128,
+            ..DecodeLimits::standard_4k()
+        };
+
+        // 1. Declared HEVC dimensions beyond DecodeLimits are rejected at open.
+        let err = reg
+            .open_video_decoder_with_backend(
+                CodecBackendId::VaApi,
+                &VideoStreamConfig::decode(VideoCodec::Hevc, W, H, narrow),
+            )
+            .err()
+            .expect("HEVC 256x256 exceeds max_width=128");
+        assert!(matches!(err, CodecError::LimitsExceeded(_)), "{err:?}");
+
+        // 2. In-band HEVC SPS dimensions beyond DecodeLimits are rejected before GPU allocation.
+        let raw = annexb_hevc_stream("hevc-limits-inband");
+        let mut dec = open_vaapi(&VideoStreamConfig::decode(VideoCodec::Hevc, 0, 0, narrow));
+        let mut saw_limits = false;
+        for (data, pts) in &raw.packets {
+            if matches!(
+                push(dec.as_mut(), data, *pts),
+                Err(CodecError::LimitsExceeded(_))
+            ) {
+                saw_limits = true;
+                break;
+            }
+        }
+        assert!(
+            saw_limits,
+            "in-band 256x256 HEVC SPS must violate max_width=128"
+        );
+        assert!(!dec.pull_frame_into(&mut blank_frame()).unwrap());
+
+        // 3. `max_frames = 2` caps produced HEVC frames.
+        let two = DecodeLimits {
+            max_frames: 2,
+            ..DecodeLimits::standard_4k()
+        };
+        let mut dec = open_vaapi(&VideoStreamConfig::decode(VideoCodec::Hevc, 0, 0, two));
+        let mut produced = 0_usize;
+        let mut saw_frame_limit = false;
+        let mut out = blank_frame();
+        for (data, pts) in &raw.packets {
+            match push(dec.as_mut(), data, *pts) {
+                Err(CodecError::LimitsExceeded(_)) => saw_frame_limit = true,
+                Err(e) => panic!("unexpected HEVC error: {e}"),
+                Ok(()) => {}
+            }
+            while dec.pull_frame_into(&mut out).unwrap() {
+                produced += 1;
+            }
+        }
+        if let Err(e) = dec.flush() {
+            assert!(matches!(e, CodecError::LimitsExceeded(_)), "{e:?}");
+            saw_frame_limit = true;
+        }
+        while dec.pull_frame_into(&mut out).unwrap() {
+            produced += 1;
+        }
+        assert!(
+            saw_frame_limit,
+            "HEVC max_frames=2 must trigger LimitsExceeded"
+        );
+        assert_eq!(produced, 2, "HEVC must emit at most max_frames=2 frames");
+
+        // 4. `vaQuerySurfaceAttributes` HEVC min/max dimensions enforced at open.
+        let huge = DecodeLimits {
+            max_width: 16384,
+            max_height: 16384,
+            max_pixels: 1 << 30,
+            max_bytes: 1 << 33,
+            ..DecodeLimits::standard_4k()
+        };
+        for (w, h) in [(32_u32, 32_u32), (16384_u32, 16384_u32)] {
+            let err = reg
+                .open_video_decoder_with_backend(
+                    CodecBackendId::VaApi,
+                    &VideoStreamConfig::decode(VideoCodec::Hevc, w, h, huge),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("HEVC {w}x{h} should be outside VA-API surface caps"));
+            assert!(
+                matches!(err, CodecError::UnsupportedProfile(ref m) if m.contains("vaQuerySurfaceAttributes")),
+                "HEVC {w}x{h}: unexpected error {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vaapi_hevc_survives_corrupt_truncated_oversized_and_fuzz_bitstreams() {
+        if hardware_or_verify_absent(
+            "vaapi_hevc_survives_corrupt_truncated_oversized_and_fuzz_bitstreams",
+        )
+        .is_none()
+        {
+            return;
+        }
+
+        let mut rng = Rng(0x2650_CAFE_BABE_1337);
+        let clean = annexb_hevc_stream("hevc-corrupt-clean");
+        let cfg = VideoStreamConfig::decode(VideoCodec::Hevc, 0, 0, DecodeLimits::standard_4k());
+
+        // 1. Random packets with injected Annex B start codes + clean recovery after flush.
+        let mut dec = open_vaapi(&cfg);
+        let random: Vec<(Vec<u8>, i64)> = (0..64)
+            .map(|i| {
+                let len = 1 + rng.below(2048);
+                let mut data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                if len > 8 && i % 2 == 0 {
+                    let at = rng.below(len - 4);
+                    data[at..at + 4].copy_from_slice(&[0, 0, 0, 1]);
+                }
+                (data, i)
+            })
+            .collect();
+        feed_tolerant(dec.as_mut(), &random);
+        let recovered = decode_all(dec.as_mut(), &clean);
+        verify_frames(&clean, &recovered);
+
+        // 2. Truncated access units (cut in half).
+        let truncated: Vec<(Vec<u8>, i64)> = clean
+            .packets
+            .iter()
+            .map(|(d, p)| (d[..d.len() / 2].to_vec(), *p))
+            .collect();
+        let frames = feed_tolerant(open_vaapi(&cfg).as_mut(), &truncated);
+        assert!(frames.len() <= FRAMES);
+
+        // 3. Bit-flipped slice payloads (keeping headers intact).
+        let mut flipped = clean.packets.clone();
+        for (data, _) in &mut flipped {
+            let last_start = nal_starts(data).last().map_or(0, |&(_, p)| p);
+            let body = last_start + 12;
+            for _ in 0..16 {
+                if body < data.len() {
+                    let at = body + rng.below(data.len() - body);
+                    data[at] ^= 1 << rng.below(8);
+                }
+            }
+        }
+        let frames = feed_tolerant(open_vaapi(&cfg).as_mut(), &flipped);
+        assert!(frames.len() <= FRAMES);
+
+        // 4. Whole stream cut mid-NAL in a single packet + empty packets.
+        let whole: Vec<u8> = clean.packets.iter().flat_map(|(d, _)| d.clone()).collect();
+        let cut = whole[..whole.len() * 3 / 5].to_vec();
+        let frames = feed_tolerant(
+            open_vaapi(&cfg).as_mut(),
+            &[(Vec::new(), 0), (cut, 0), (Vec::new(), 1)],
+        );
+        assert!(frames.len() <= FRAMES);
+
+        // 5. Mismatched codec: H.264 `.h264` bytes fed to HEVC VA-API decoder.
+        let h264_bytes =
+            std::fs::read(fixture("pattern_256x256_4f.h264")).expect("read H.264 fixture");
+        feed_tolerant(open_vaapi(&cfg).as_mut(), &[(h264_bytes, 0)]);
+
+        // 6. Malformed `hvcC` extradata records rejected cleanly at open.
+        for bad in [vec![1_u8, 0x01, 0x60], vec![2_u8; 23], {
+            let mut v = vec![0_u8; 23];
+            v[0] = 1;
+            v[21] = 0xFF;
+            v[22] = 1;
+            v.extend_from_slice(&[0xA0, 0, 1, 0x01, 0x00, 0x40, 0x01]);
+            v
+        }] {
+            let mut bad_cfg =
+                VideoStreamConfig::decode(VideoCodec::Hevc, W, H, DecodeLimits::standard_4k());
+            bad_cfg.extradata = bad;
+            let err = default_registry()
+                .open_video_decoder_with_backend(CodecBackendId::VaApi, &bad_cfg)
+                .err()
+                .expect("malformed hvcC must fail at open");
+            assert!(matches!(err, CodecError::InvalidBitstream(_)), "{err:?}");
+        }
+
+        // 7. Unsupported 10-bit and 4:4:4 HEVC SPS rejected cleanly with UnsupportedProfile.
+        for (chroma_idc, bd_minus8) in [(1_u32, 2_u32), (3_u32, 0_u32)] {
+            let sps = build_hevc_sps_nal(256, 256, chroma_idc, bd_minus8);
+            let mut dec = open_vaapi(&cfg);
+            let err = push(dec.as_mut(), &annexb_au(&[&sps]), 0)
+                .expect_err("10-bit or 4:4:4 HEVC SPS must fail");
+            assert!(
+                matches!(err, CodecError::UnsupportedProfile(_)),
+                "chroma={chroma_idc} bd_m8={bd_minus8}: expected UnsupportedProfile, got {err:?}"
+            );
+        }
+
+        // 8. Oversized HEVC SPS rejected cleanly with LimitsExceeded (0 panics).
+        let oversized_sps = build_hevc_sps_nal(16384, 16384, 1, 0);
+        let mut dec = open_vaapi(&cfg);
+        let err = push(dec.as_mut(), &annexb_au(&[&oversized_sps]), 0)
+            .expect_err("16384x16384 HEVC SPS must violate standard_4k limits");
+        assert!(matches!(err, CodecError::LimitsExceeded(_)), "{err:?}");
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1201,8 +1616,10 @@ mod non_linux {
             );
             for a in &cap.attempts {
                 if a.backend == CodecBackendId::VaApi {
-                    if cap.codec == CodecId::Video(VideoCodec::H264)
-                        && cap.direction == CodecDirection::Decode
+                    if matches!(
+                        cap.codec,
+                        CodecId::Video(VideoCodec::H264 | VideoCodec::Hevc)
+                    ) && cap.direction == CodecDirection::Decode
                     {
                         assert_eq!(a.status, BackendStatus::MissingLibrary);
                     } else {
