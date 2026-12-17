@@ -36,9 +36,7 @@ pub fn dot3(a: Vec3, b: Vec3) -> f64 {
 
 #[inline]
 pub fn cross3(a: Vec3, b: Vec3) -> Vec3 {
-    DVec3::from_array(a)
-        .cross(DVec3::from_array(b))
-        .to_array()
+    DVec3::from_array(a).cross(DVec3::from_array(b)).to_array()
 }
 
 #[inline]

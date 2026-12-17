@@ -60,6 +60,7 @@ raster = { path = "../../domains/image/raster" }
 texture-author = { path = "../../domains/image/texture-author" }
 brep-kernel = { path = "../../domains/cad/brep-kernel" }
 parametric-cad = { path = "../../domains/cad/parametric-cad" }
+assemblies-drawings = { path = "../../domains/cad/assemblies-drawings" }
 cam = { path = "../../domains/cad/cam" }
 constraint-sketch = { path = "../../domains/cad/constraint-sketch" }
 crash-sim-core = { path = "../../domains/physics/crash-sim-core" }

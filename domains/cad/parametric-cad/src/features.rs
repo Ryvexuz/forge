@@ -5,8 +5,8 @@ use brep_kernel::config::BrepConfig;
 use brep_kernel::fillet::{chamfer_edge, fillet_edge};
 
 use crate::model::{
-    DimensionAxis, FeatureId, FeatureKind, FeatureNode, SemanticRef, SketchConstraint,
-    SketchPlane, SketchSpec,
+    DimensionAxis, FeatureId, FeatureKind, FeatureNode, SemanticRef, SketchConstraint, SketchPlane,
+    SketchSpec,
 };
 use crate::settings::{ParametricConfig, ParametricError};
 
@@ -36,18 +36,28 @@ pub fn solve_sketch(
         SketchPlane::XZ => SketchPlaneFrame::xz(),
         SketchPlane::YZ => SketchPlaneFrame::yz(),
         SketchPlane::OnParentFace { parent, face } => {
-            let parent_solid = parent_solids.get(parent).ok_or(
-                ParametricError::DanglingDependency {
-                    feature_id: requester_id.0,
-                    missing_parent: parent.0,
-                },
-            )?;
+            let parent_solid =
+                parent_solids
+                    .get(parent)
+                    .ok_or(ParametricError::DanglingDependency {
+                        feature_id: requester_id.0,
+                        missing_parent: parent.0,
+                    })?;
             let fh = resolve_semantic_face(parent_solid, face, requester_id)?;
             let f = parent_solid.face(fh)?;
             SketchPlaneFrame::from_plane_face(f)?
         }
     };
 
+    solve_sketch_on_frame(spec, plane_frame, config, brep_config)
+}
+
+pub(crate) fn solve_sketch_on_frame(
+    spec: &SketchSpec,
+    plane_frame: SketchPlaneFrame,
+    config: &ParametricConfig,
+    brep_config: &BrepConfig,
+) -> Result<SolvedSketch, ParametricError> {
     let n_pts = spec.points.len();
     let n_vars = n_pts * 2;
     let mut pt_index: BTreeMap<u32, usize> = BTreeMap::new();
@@ -197,7 +207,11 @@ fn evaluate_constraints(
 
     for c in &spec.constraints {
         match c {
-            SketchConstraint::FixedPoint { point, x: tx, y: ty } => {
+            SketchConstraint::FixedPoint {
+                point,
+                x: tx,
+                y: ty,
+            } => {
                 let idx = get_idx(*point)?;
                 r[row] = x[2 * idx] - *tx;
                 j[row * n_vars + 2 * idx] = 1.0;
@@ -253,7 +267,9 @@ fn evaluate_constraints(
                 row += 1;
             }
             SketchConstraint::Distance { p1, p2, value_mm } => {
-                eval_euclid_row(*p1, *p2, *value_mm, &get_idx, x, &mut r, &mut j, row, n_vars)?;
+                eval_euclid_row(
+                    *p1, *p2, *value_mm, &get_idx, x, &mut r, &mut j, row, n_vars,
+                )?;
                 row += 1;
             }
             SketchConstraint::NamedDimension {
@@ -649,12 +665,13 @@ pub fn execute_feature(
             Ok(FeatureOutput::Sketch(solved))
         }
         FeatureKind::Extrude(spec) => {
-            let solved = solved_sketches.get(&spec.sketch).ok_or(
-                ParametricError::DanglingDependency {
-                    feature_id: node.id.0,
-                    missing_parent: spec.sketch.0,
-                },
-            )?;
+            let solved =
+                solved_sketches
+                    .get(&spec.sketch)
+                    .ok_or(ParametricError::DanglingDependency {
+                        feature_id: node.id.0,
+                        missing_parent: spec.sketch.0,
+                    })?;
             let solid = match (&spec.base_solid, &spec.attach_face) {
                 (None, None) => Solid::extrude_profile_on_plane(
                     solved.plane_frame,
@@ -665,12 +682,13 @@ pub fn execute_feature(
                     brep_config,
                 )?,
                 (Some(base_id), Some(face_ref)) => {
-                    let parent = parent_solids.get(base_id).ok_or(
-                        ParametricError::DanglingDependency {
-                            feature_id: node.id.0,
-                            missing_parent: base_id.0,
-                        },
-                    )?;
+                    let parent =
+                        parent_solids
+                            .get(base_id)
+                            .ok_or(ParametricError::DanglingDependency {
+                                feature_id: node.id.0,
+                                missing_parent: base_id.0,
+                            })?;
                     let fh = resolve_semantic_face(parent, face_ref, node.id)?;
                     Solid::attach_extrude_boss(
                         parent,
@@ -692,12 +710,13 @@ pub fn execute_feature(
             Ok(FeatureOutput::Solid(solid))
         }
         FeatureKind::Revolve(spec) => {
-            let solved = solved_sketches.get(&spec.sketch).ok_or(
-                ParametricError::DanglingDependency {
-                    feature_id: node.id.0,
-                    missing_parent: spec.sketch.0,
-                },
-            )?;
+            let solved =
+                solved_sketches
+                    .get(&spec.sketch)
+                    .ok_or(ParametricError::DanglingDependency {
+                        feature_id: node.id.0,
+                        missing_parent: spec.sketch.0,
+                    })?;
             let solid = Solid::revolve_profile_rz(
                 &solved.profile_ccw,
                 spec.axis_origin,
@@ -735,6 +754,15 @@ pub fn execute_feature(
             validate_solid_output(&solid, config, brep_config)?;
             Ok(FeatureOutput::Solid(solid))
         }
+        FeatureKind::CircleSketch(_)
+        | FeatureKind::ProfileSketch(_)
+        | FeatureKind::ExtrudeCut(_)
+        | FeatureKind::Boolean(_)
+        | FeatureKind::Hole(_)
+        | FeatureKind::FilletSet(_) => Err(ParametricError::geometry(format!(
+            "feature {} requires OCCT evaluation (`evaluate_document_occt` / `OcctPartSession`)",
+            node.id.0
+        ))),
     }
 }
 
@@ -824,17 +852,45 @@ mod tests {
         let valid_tri = SketchSpec {
             plane: SketchPlane::XY,
             points: vec![
-                SketchPoint { id: 0, x: 0.2, y: -0.1 },
-                SketchPoint { id: 1, x: 2.5, y: 0.3 },
-                SketchPoint { id: 2, x: 0.4, y: 3.1 },
+                SketchPoint {
+                    id: 0,
+                    x: 0.2,
+                    y: -0.1,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 2.5,
+                    y: 0.3,
+                },
+                SketchPoint {
+                    id: 2,
+                    x: 0.4,
+                    y: 3.1,
+                },
             ],
             segments: vec![
-                SketchSegment { id: 0, start: 0, end: 1 },
-                SketchSegment { id: 1, start: 1, end: 2 },
-                SketchSegment { id: 2, start: 2, end: 0 },
+                SketchSegment {
+                    id: 0,
+                    start: 0,
+                    end: 1,
+                },
+                SketchSegment {
+                    id: 1,
+                    start: 1,
+                    end: 2,
+                },
+                SketchSegment {
+                    id: 2,
+                    start: 2,
+                    end: 0,
+                },
             ],
             constraints: vec![
-                SketchConstraint::FixedPoint { point: 0, x: 0.0, y: 0.0 },
+                SketchConstraint::FixedPoint {
+                    point: 0,
+                    x: 0.0,
+                    y: 0.0,
+                },
                 SketchConstraint::Horizontal { p1: 0, p2: 1 },
                 SketchConstraint::NamedDimension {
                     name: "base".into(),
@@ -859,9 +915,21 @@ mod tests {
 
         // Under-constrained (missing hyp) must fail even if initial coordinates happen to match
         let mut under = valid_tri.clone();
-        under.points[0] = SketchPoint { id: 0, x: 0.0, y: 0.0 };
-        under.points[1] = SketchPoint { id: 1, x: 3.0, y: 0.0 };
-        under.points[2] = SketchPoint { id: 2, x: 0.0, y: 4.0 };
+        under.points[0] = SketchPoint {
+            id: 0,
+            x: 0.0,
+            y: 0.0,
+        };
+        under.points[1] = SketchPoint {
+            id: 1,
+            x: 3.0,
+            y: 0.0,
+        };
+        under.points[2] = SketchPoint {
+            id: 2,
+            x: 0.0,
+            y: 4.0,
+        };
         under.constraints.pop();
         assert!(matches!(
             solve_sketch(&under, &empty_solids, FeatureId(1), &pc, &bc),

@@ -12,8 +12,8 @@ use parametric_cad::model::{
     SketchSegment, SketchSpec,
 };
 use parametric_cad::settings::{
-    ParametricConfig, ParametricError, parse_strict_f64, parse_strict_u64, read_bounded_utf8_under_root,
-    reject_non_lf_line_breaks,
+    ParametricConfig, ParametricError, parse_strict_f64, parse_strict_u64,
+    read_bounded_utf8_under_root, reject_non_lf_line_breaks,
 };
 use parametric_cad::transaction::PartSession;
 
@@ -57,7 +57,10 @@ pub fn load_case_fixture(
             continue;
         }
         let (k, v) = trimmed.split_once('=').ok_or_else(|| {
-            ParametricError::invalid_input(filename, format!("line {}: expected key = value", idx + 1))
+            ParametricError::invalid_input(
+                filename,
+                format!("line {}: expected key = value", idx + 1),
+            )
         })?;
         kv.insert(k.trim().to_string(), unquote(v.trim()));
     }
@@ -117,19 +120,51 @@ pub fn rect_sketch_node(id: u64, w: f64, d: f64) -> FeatureNode {
         kind: FeatureKind::Sketch(SketchSpec {
             plane: SketchPlane::XY,
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0 },
-                SketchPoint { id: 1, x: w, y: 0.0 },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: w,
+                    y: 0.0,
+                },
                 SketchPoint { id: 2, x: w, y: d },
-                SketchPoint { id: 3, x: 0.0, y: d },
+                SketchPoint {
+                    id: 3,
+                    x: 0.0,
+                    y: d,
+                },
             ],
             segments: vec![
-                SketchSegment { id: 0, start: 0, end: 1 },
-                SketchSegment { id: 1, start: 1, end: 2 },
-                SketchSegment { id: 2, start: 2, end: 3 },
-                SketchSegment { id: 3, start: 3, end: 0 },
+                SketchSegment {
+                    id: 0,
+                    start: 0,
+                    end: 1,
+                },
+                SketchSegment {
+                    id: 1,
+                    start: 1,
+                    end: 2,
+                },
+                SketchSegment {
+                    id: 2,
+                    start: 2,
+                    end: 3,
+                },
+                SketchSegment {
+                    id: 3,
+                    start: 3,
+                    end: 0,
+                },
             ],
             constraints: vec![
-                SketchConstraint::FixedPoint { point: 0, x: 0.0, y: 0.0 },
+                SketchConstraint::FixedPoint {
+                    point: 0,
+                    x: 0.0,
+                    y: 0.0,
+                },
                 SketchConstraint::Horizontal { p1: 0, p2: 1 },
                 SketchConstraint::NamedDimension {
                     name: "w".into(),
@@ -164,23 +199,75 @@ pub fn build_mixed_commands(r2: f64) -> Vec<Command> {
         kind: FeatureKind::Sketch(SketchSpec {
             plane: SketchPlane::XY,
             points: vec![
-                SketchPoint { id: 0, x: 0.0, y: 0.0 },
-                SketchPoint { id: 1, x: r1, y: 0.0 },
-                SketchPoint { id: 2, x: r1, y: h1 },
-                SketchPoint { id: 3, x: r2, y: h1 },
-                SketchPoint { id: 4, x: r2, y: h1 + h2 },
-                SketchPoint { id: 5, x: 0.0, y: h1 + h2 },
+                SketchPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: r1,
+                    y: 0.0,
+                },
+                SketchPoint {
+                    id: 2,
+                    x: r1,
+                    y: h1,
+                },
+                SketchPoint {
+                    id: 3,
+                    x: r2,
+                    y: h1,
+                },
+                SketchPoint {
+                    id: 4,
+                    x: r2,
+                    y: h1 + h2,
+                },
+                SketchPoint {
+                    id: 5,
+                    x: 0.0,
+                    y: h1 + h2,
+                },
             ],
             segments: vec![
-                SketchSegment { id: 0, start: 0, end: 1 },
-                SketchSegment { id: 1, start: 1, end: 2 },
-                SketchSegment { id: 2, start: 2, end: 3 },
-                SketchSegment { id: 3, start: 3, end: 4 },
-                SketchSegment { id: 4, start: 4, end: 5 },
-                SketchSegment { id: 5, start: 5, end: 0 },
+                SketchSegment {
+                    id: 0,
+                    start: 0,
+                    end: 1,
+                },
+                SketchSegment {
+                    id: 1,
+                    start: 1,
+                    end: 2,
+                },
+                SketchSegment {
+                    id: 2,
+                    start: 2,
+                    end: 3,
+                },
+                SketchSegment {
+                    id: 3,
+                    start: 3,
+                    end: 4,
+                },
+                SketchSegment {
+                    id: 4,
+                    start: 4,
+                    end: 5,
+                },
+                SketchSegment {
+                    id: 5,
+                    start: 5,
+                    end: 0,
+                },
             ],
             constraints: vec![
-                SketchConstraint::FixedPoint { point: 0, x: 0.0, y: 0.0 },
+                SketchConstraint::FixedPoint {
+                    point: 0,
+                    x: 0.0,
+                    y: 0.0,
+                },
                 SketchConstraint::Horizontal { p1: 0, p2: 1 },
                 SketchConstraint::NamedDimension {
                     name: "R1".into(),
@@ -241,19 +328,55 @@ pub fn build_mixed_commands(r2: f64) -> Vec<Command> {
                 },
             },
             points: vec![
-                SketchPoint { id: 0, x: -7.0, y: -6.0 },
-                SketchPoint { id: 1, x: 7.0, y: -6.0 },
-                SketchPoint { id: 2, x: 7.0, y: 6.0 },
-                SketchPoint { id: 3, x: -7.0, y: 6.0 },
+                SketchPoint {
+                    id: 0,
+                    x: -7.0,
+                    y: -6.0,
+                },
+                SketchPoint {
+                    id: 1,
+                    x: 7.0,
+                    y: -6.0,
+                },
+                SketchPoint {
+                    id: 2,
+                    x: 7.0,
+                    y: 6.0,
+                },
+                SketchPoint {
+                    id: 3,
+                    x: -7.0,
+                    y: 6.0,
+                },
             ],
             segments: vec![
-                SketchSegment { id: 0, start: 0, end: 1 },
-                SketchSegment { id: 1, start: 1, end: 2 },
-                SketchSegment { id: 2, start: 2, end: 3 },
-                SketchSegment { id: 3, start: 3, end: 0 },
+                SketchSegment {
+                    id: 0,
+                    start: 0,
+                    end: 1,
+                },
+                SketchSegment {
+                    id: 1,
+                    start: 1,
+                    end: 2,
+                },
+                SketchSegment {
+                    id: 2,
+                    start: 2,
+                    end: 3,
+                },
+                SketchSegment {
+                    id: 3,
+                    start: 3,
+                    end: 0,
+                },
             ],
             constraints: vec![
-                SketchConstraint::FixedPoint { point: 0, x: -7.0, y: -6.0 },
+                SketchConstraint::FixedPoint {
+                    point: 0,
+                    x: -7.0,
+                    y: -6.0,
+                },
                 SketchConstraint::Horizontal { p1: 0, p2: 1 },
                 SketchConstraint::NamedDimension {
                     name: "boss_w".into(),

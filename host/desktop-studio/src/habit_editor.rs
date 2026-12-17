@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod brief;
 mod export;
 pub(crate) mod live;
 #[cfg(test)]

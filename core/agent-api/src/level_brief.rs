@@ -53,13 +53,24 @@ pub fn plan(
     scope: PermissionScope,
     budget: &PolicyBudget,
 ) -> Result<LevelPlan, String> {
+    plan_with_cost(brief, scope, budget).map(|(plan, _)| plan)
+}
+
+/// Like [`plan`], also returning the number of commands the plan consumed so a host
+/// can charge a session-wide budget. The cost never exceeds `budget.max_commands`.
+pub fn plan_with_cost(
+    brief: &str,
+    scope: PermissionScope,
+    budget: &PolicyBudget,
+) -> Result<(LevelPlan, usize), String> {
     if scope != PermissionScope::SceneMutate {
         return Err("level authoring needs scene_mutate".into());
     }
     if brief.len() > MAX_BYTES || !brief.is_ascii() {
         return Err("expected at most 16 KiB of ASCII level instructions".into());
     }
-    let mut remaining = budget.max_commands.min(128);
+    let limit = budget.max_commands.min(128);
+    let mut remaining = limit;
     let mut names = BTreeSet::new();
     let mut spawn = false;
     let mut crystals = 0;
@@ -205,11 +216,14 @@ pub fn plan(
     if sprint_after > crystals {
         return Err("sprint threshold exceeds the number of crystals".into());
     }
-    Ok(LevelPlan {
-        title: title.ok_or("missing level title")?,
-        edits,
-        hero: hero.unwrap_or([48, 170, 187]),
-        sprint_after,
-        controls,
-    })
+    Ok((
+        LevelPlan {
+            title: title.ok_or("missing level title")?,
+            edits,
+            hero: hero.unwrap_or([48, 170, 187]),
+            sprint_after,
+            controls,
+        },
+        limit - remaining,
+    ))
 }

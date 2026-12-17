@@ -169,6 +169,89 @@ impl CadStudioState {
         doc.db.upsert(&uri, AssetKind::Generic, bytes, meta);
         Ok((uri, gcode))
     }
+
+    /// Exports STEP AP214 for an explicit additive OCCT B-rep preset via the single-truth
+    /// `CadWorkspace` and publishes into `LiveDocument`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent. Publishes real tessellated mesh
+    /// vertex and triangle counts (never `faces * 2` or B-rep vertex counts as mesh counts).
+    pub fn export_occt_brep_step_and_publish(
+        &mut self,
+        preset: crate::cad_workspace::OcctBrepPreset,
+        doc: &mut LiveDocument,
+    ) -> Result<(String, String), String> {
+        let ws = crate::cad_workspace::CadWorkspace::from_occt_brep_preset(preset, self)?;
+        let step = ws.export_step_ap214()?;
+        let tess = ws.tessellate()?;
+        let part_name = ws.part_id();
+        let step_face_count = step.counts.faces as usize;
+        let vert_count = tess.vertices.len();
+        let tri_count = tess.triangles.len();
+
+        let rec = doc
+            .publish_cad_part(
+                part_name,
+                [
+                    f64::from(self.dims_m[0]),
+                    f64::from(self.dims_m[1]),
+                    f64::from(self.dims_m[2]),
+                ],
+                MaterialSpec::aluminum_6061(),
+                vert_count,
+                tri_count,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let uri = format!("cad://exports/{part_name}.step");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "STEP-AP214".into());
+        meta.insert("engine".into(), "brep-kernel::occt_native".into());
+        meta.insert("part".into(), part_name.into());
+        meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        meta.insert("step_faces".into(), step_face_count.to_string());
+        meta.insert("edges".into(), step.counts.edges.to_string());
+        meta.insert("brep_verts".into(), step.counts.vertices.to_string());
+        meta.insert("verts".into(), vert_count.to_string());
+        meta.insert("tris".into(), tri_count.to_string());
+
+        let step_bytes = step.step_bytes;
+        self.last_step_bytes = step_bytes.len();
+        self.last_tri_count = tri_count;
+        self.last_vert_count = vert_count;
+        self.last_step_face_count = step_face_count;
+
+        let step_id = doc.db.upsert(&uri, AssetKind::Generic, step_bytes, meta);
+        let _ = doc.db.add_dependency(step_id, rec.asset_id);
+
+        Ok((uri, step.step_text))
+    }
+
+    /// Exports backplot-verified RS-274 CNC G-code for an explicit additive OCCT B-rep preset
+    /// via the single-truth `CadWorkspace` and publishes into `LiveDocument`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn export_occt_brep_gcode_and_publish(
+        &mut self,
+        preset: crate::cad_workspace::OcctBrepPreset,
+        doc: &mut LiveDocument,
+        mode: crate::cad_workspace::CamPlanMode,
+    ) -> Result<(String, String), String> {
+        let ws = crate::cad_workspace::CadWorkspace::from_occt_brep_preset(preset, self)?;
+        let cam_opts = ws.recommended_cam_options()?;
+        let cam_art = ws.export_cam_gcode_with_mode(&cam_opts, mode)?;
+        let part_name = ws.part_id();
+        let gcode = cam_art.plan.gcode;
+        let bytes = gcode.as_bytes().to_vec();
+        self.last_gcode_bytes = bytes.len();
+        let uri = format!("cad://cam/{part_name}.nc");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".into(), "RS274-GCODE".into());
+        meta.insert("engine".into(), cam_art.mode.engine_tag().into());
+        meta.insert("part".into(), part_name.into());
+        meta.insert("fillet_r_m".into(), format!("{:.4}", self.fillet_r_m));
+        doc.db.upsert(&uri, AssetKind::Generic, bytes, meta);
+        Ok((uri, gcode))
+    }
 }
 
 #[derive(Debug, Clone)]

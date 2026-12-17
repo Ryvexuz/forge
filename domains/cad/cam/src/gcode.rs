@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::error::CamError;
-use crate::toolpath::{ToolMove, Toolpath};
+use crate::toolpath::{DrillRetractMode, ToolMove, Toolpath};
 
 const MAX_GCODE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_GCODE_MOVES: usize = 262_144;
@@ -23,6 +23,25 @@ enum MotionMode {
     Linear,
     ArcCw,
     ArcCcw,
+    DrillStandard,
+    DrillPeck,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ExportCycleState {
+    Standard {
+        z: f64,
+        retract_z: f64,
+        feed: f64,
+        retract_mode: DrillRetractMode,
+    },
+    Peck {
+        z: f64,
+        retract_z: f64,
+        peck_q: f64,
+        feed: f64,
+        retract_mode: DrillRetractMode,
+    },
 }
 
 fn cz(v: f64) -> f64 {
@@ -69,12 +88,16 @@ pub fn export_gcode_rs274(toolpath: &Toolpath) -> Result<String, CamError> {
     let mut has_spindle_on = false;
     let mut has_spindle_off = false;
     let mut has_program_end = false;
+    let mut active_cycle: Option<ExportCycleState> = None;
     let mut cur_x = 0.0_f64;
     let mut cur_y = 0.0_f64;
 
     for (idx, mv) in toolpath.moves.iter().enumerate() {
         match *mv {
             ToolMove::SpindleOn { rpm } => {
+                if active_cycle.take().is_some() {
+                    out.push_str("G80\n");
+                }
                 if rpm == 0 {
                     return Err(CamError::invalid_input(
                         "export_gcode_rs274",
@@ -85,20 +108,20 @@ pub fn export_gcode_rs274(toolpath: &Toolpath) -> Result<String, CamError> {
                 let _ = writeln!(out, "M03 S{rpm}");
             }
             ToolMove::Rapid { x, y, z } => {
+                if active_cycle.take().is_some() {
+                    out.push_str("G80\n");
+                }
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                     return Err(CamError::non_finite(format!("move {idx} Rapid")));
                 }
-                let _ = writeln!(
-                    out,
-                    "G00 X{:.5} Y{:.5} Z{:.5}",
-                    cz(x),
-                    cz(y),
-                    cz(z)
-                );
+                let _ = writeln!(out, "G00 X{:.5} Y{:.5} Z{:.5}", cz(x), cz(y), cz(z));
                 cur_x = x;
                 cur_y = y;
             }
             ToolMove::Linear { x, y, z, feed } => {
+                if active_cycle.take().is_some() {
+                    out.push_str("G80\n");
+                }
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() || !feed.is_finite() {
                     return Err(CamError::non_finite(format!("move {idx} Linear")));
                 }
@@ -127,6 +150,9 @@ pub fn export_gcode_rs274(toolpath: &Toolpath) -> Result<String, CamError> {
                 j,
                 feed,
             } => {
+                if active_cycle.take().is_some() {
+                    out.push_str("G80\n");
+                }
                 validate_arc_move(idx, cur_x, cur_y, x, y, z, i, j, feed)?;
                 let _ = writeln!(
                     out,
@@ -149,6 +175,9 @@ pub fn export_gcode_rs274(toolpath: &Toolpath) -> Result<String, CamError> {
                 j,
                 feed,
             } => {
+                if active_cycle.take().is_some() {
+                    out.push_str("G80\n");
+                }
                 validate_arc_move(idx, cur_x, cur_y, x, y, z, i, j, feed)?;
                 let _ = writeln!(
                     out,
@@ -163,11 +192,141 @@ pub fn export_gcode_rs274(toolpath: &Toolpath) -> Result<String, CamError> {
                 cur_x = x;
                 cur_y = y;
             }
+            ToolMove::DrillStandard {
+                x,
+                y,
+                z,
+                retract_z,
+                retract_mode,
+                feed,
+            } => {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !z.is_finite()
+                    || !retract_z.is_finite()
+                    || !feed.is_finite()
+                {
+                    return Err(CamError::non_finite(format!("move {idx} DrillStandard")));
+                }
+                if feed <= 0.0 {
+                    return Err(CamError::invalid_input(
+                        "export_gcode_rs274",
+                        format!("move {idx} DrillStandard feed must be > 0"),
+                    ));
+                }
+                if retract_z <= z {
+                    return Err(CamError::invalid_input(
+                        "export_gcode_rs274",
+                        format!("move {idx} DrillStandard retract_z={retract_z} must be > z={z}"),
+                    ));
+                }
+                let want = ExportCycleState::Standard {
+                    z,
+                    retract_z,
+                    feed,
+                    retract_mode,
+                };
+                if active_cycle == Some(want) {
+                    let _ = writeln!(out, "X{:.5} Y{:.5}", cz(x), cz(y));
+                } else {
+                    let g_ret = match retract_mode {
+                        DrillRetractMode::InitialLevel => "G98",
+                        DrillRetractMode::RPlane => "G99",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{g_ret} G81 X{:.5} Y{:.5} Z{:.5} R{:.5} F{:.3}",
+                        cz(x),
+                        cz(y),
+                        cz(z),
+                        cz(retract_z),
+                        feed
+                    );
+                    active_cycle = Some(want);
+                }
+                cur_x = x;
+                cur_y = y;
+            }
+            ToolMove::DrillPeck {
+                x,
+                y,
+                z,
+                retract_z,
+                peck_q,
+                retract_mode,
+                feed,
+            } => {
+                if !x.is_finite()
+                    || !y.is_finite()
+                    || !z.is_finite()
+                    || !retract_z.is_finite()
+                    || !peck_q.is_finite()
+                    || !feed.is_finite()
+                {
+                    return Err(CamError::non_finite(format!("move {idx} DrillPeck")));
+                }
+                if feed <= 0.0 {
+                    return Err(CamError::invalid_input(
+                        "export_gcode_rs274",
+                        format!("move {idx} DrillPeck feed must be > 0"),
+                    ));
+                }
+                if peck_q <= 0.0 {
+                    return Err(CamError::invalid_input(
+                        "export_gcode_rs274",
+                        format!("move {idx} DrillPeck peck_q must be > 0"),
+                    ));
+                }
+                if retract_z <= z {
+                    return Err(CamError::invalid_input(
+                        "export_gcode_rs274",
+                        format!("move {idx} DrillPeck retract_z={retract_z} must be > z={z}"),
+                    ));
+                }
+                let want = ExportCycleState::Peck {
+                    z,
+                    retract_z,
+                    peck_q,
+                    feed,
+                    retract_mode,
+                };
+                if active_cycle == Some(want) {
+                    let _ = writeln!(out, "X{:.5} Y{:.5}", cz(x), cz(y));
+                } else {
+                    let g_ret = match retract_mode {
+                        DrillRetractMode::InitialLevel => "G98",
+                        DrillRetractMode::RPlane => "G99",
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{g_ret} G83 X{:.5} Y{:.5} Z{:.5} R{:.5} Q{:.5} F{:.3}",
+                        cz(x),
+                        cz(y),
+                        cz(z),
+                        cz(retract_z),
+                        cz(peck_q),
+                        feed
+                    );
+                    active_cycle = Some(want);
+                }
+                cur_x = x;
+                cur_y = y;
+            }
+            ToolMove::CycleCancel => {
+                active_cycle = None;
+                out.push_str("G80\n");
+            }
             ToolMove::SpindleOff => {
+                if active_cycle.take().is_some() {
+                    out.push_str("G80\n");
+                }
                 has_spindle_off = true;
                 out.push_str("M05\n");
             }
             ToolMove::ProgramEnd => {
+                if active_cycle.take().is_some() {
+                    out.push_str("G80\n");
+                }
                 has_program_end = true;
                 out.push_str("M30\n");
             }
@@ -257,6 +416,11 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
     let mut spindle_rpm: Option<u32> = None;
     let mut modal_motion: Option<MotionMode> = None;
     let mut modal_feed: Option<f64> = None;
+    let mut modal_retract_mode = DrillRetractMode::InitialLevel;
+    let mut cycle_initial_z: Option<f64> = None;
+    let mut cycle_z: Option<f64> = None;
+    let mut cycle_r: Option<f64> = None;
+    let mut cycle_q: Option<f64> = None;
     let mut cur_x = 0.0_f64;
     let mut cur_y = 0.0_f64;
     let mut cur_z = 0.0_f64;
@@ -284,11 +448,14 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
         }
 
         let mut line_motion: Option<MotionMode> = None;
+        let mut line_cycle_cancel = false;
         let mut x_word: Option<f64> = None;
         let mut y_word: Option<f64> = None;
         let mut z_word: Option<f64> = None;
         let mut i_word: Option<f64> = None;
         let mut j_word: Option<f64> = None;
+        let mut r_word: Option<f64> = None;
+        let mut q_word: Option<f64> = None;
         let mut s_word: Option<u32> = None;
         let mut m_cmds: Vec<u32> = Vec::new();
 
@@ -308,17 +475,35 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
                         20 => {
                             return Err(CamError::GcodeFormat {
                                 line: line_num,
-                                detail: "G20 inch mode is unsupported; G21 metric required".to_string(),
+                                detail: "G20 inch mode is unsupported; G21 metric required"
+                                    .to_string(),
                             });
                         }
                         21 => metric_mm = true,
+                        80 => {
+                            if line_cycle_cancel {
+                                return Err(CamError::GcodeFormat {
+                                    line: line_num,
+                                    detail: "duplicate G80 on line".to_string(),
+                                });
+                            }
+                            line_cycle_cancel = true;
+                        }
+                        81 => {
+                            set_line_motion(&mut line_motion, MotionMode::DrillStandard, line_num)?
+                        }
+                        83 => set_line_motion(&mut line_motion, MotionMode::DrillPeck, line_num)?,
                         90 => absolute_mode = true,
                         91 => {
                             return Err(CamError::GcodeFormat {
                                 line: line_num,
-                                detail: "G91 incremental mode is unsupported; G90 absolute required".to_string(),
+                                detail:
+                                    "G91 incremental mode is unsupported; G90 absolute required"
+                                        .to_string(),
                             });
                         }
+                        98 => modal_retract_mode = DrillRetractMode::InitialLevel,
+                        99 => modal_retract_mode = DrillRetractMode::RPlane,
                         other => {
                             return Err(CamError::GcodeFormat {
                                 line: line_num,
@@ -379,6 +564,8 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
                 'Z' => set_unique_coord(&mut z_word, num_str, 'Z', line_num)?,
                 'I' => set_unique_coord(&mut i_word, num_str, 'I', line_num)?,
                 'J' => set_unique_coord(&mut j_word, num_str, 'J', line_num)?,
+                'R' => set_unique_coord(&mut r_word, num_str, 'R', line_num)?,
+                'Q' => set_unique_coord(&mut q_word, num_str, 'Q', line_num)?,
                 other => {
                     return Err(CamError::GcodeFormat {
                         line: line_num,
@@ -391,10 +578,12 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
         for m in m_cmds {
             match m {
                 3 => {
-                    let rpm = s_word.or(spindle_rpm).ok_or_else(|| CamError::GcodeFormat {
-                        line: line_num,
-                        detail: "M03 requires positive spindle speed S".to_string(),
-                    })?;
+                    let rpm = s_word
+                        .or(spindle_rpm)
+                        .ok_or_else(|| CamError::GcodeFormat {
+                            line: line_num,
+                            detail: "M03 requires positive spindle speed S".to_string(),
+                        })?;
                     if rpm == 0 {
                         return Err(CamError::GcodeFormat {
                             line: line_num,
@@ -423,15 +612,57 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
             }
         }
 
-        if let Some(m) = line_motion {
-            modal_motion = Some(m);
-        }
-
         let has_axis = x_word.is_some()
             || y_word.is_some()
             || z_word.is_some()
             || i_word.is_some()
-            || j_word.is_some();
+            || j_word.is_some()
+            || r_word.is_some()
+            || q_word.is_some();
+
+        if line_cycle_cancel {
+            if line_motion.is_some() || has_axis {
+                return Err(CamError::GcodeFormat {
+                    line: line_num,
+                    detail: "G80 cycle cancel cannot be combined with motion or axis words"
+                        .to_string(),
+                });
+            }
+            modal_motion = None;
+            cycle_initial_z = None;
+            cycle_z = None;
+            cycle_r = None;
+            cycle_q = None;
+            moves.push(ToolMove::CycleCancel);
+            if moves.len() > MAX_GCODE_MOVES {
+                return Err(CamError::resource_limit(format!(
+                    "parsed G-code exceeds {MAX_GCODE_MOVES} moves"
+                )));
+            }
+            continue;
+        }
+
+        if let Some(m) = line_motion {
+            let was_drill = matches!(
+                modal_motion,
+                Some(MotionMode::DrillStandard | MotionMode::DrillPeck)
+            );
+            let is_drill = matches!(m, MotionMode::DrillStandard | MotionMode::DrillPeck);
+            if is_drill && !was_drill {
+                cycle_initial_z = Some(cur_z);
+                cycle_z = None;
+                cycle_r = None;
+                cycle_q = None;
+            } else if !is_drill {
+                cycle_initial_z = None;
+                cycle_z = None;
+                cycle_r = None;
+                cycle_q = None;
+            } else if modal_motion != Some(m) {
+                cycle_q = None;
+            }
+            modal_motion = Some(m);
+        }
 
         if line_motion.is_some() || has_axis {
             if !metric_mm || !absolute_mode {
@@ -450,10 +681,11 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
 
             match mode {
                 MotionMode::Rapid => {
-                    if i_word.is_some() || j_word.is_some() {
+                    if i_word.is_some() || j_word.is_some() || r_word.is_some() || q_word.is_some()
+                    {
                         return Err(CamError::GcodeFormat {
                             line: line_num,
-                            detail: "I/J offsets invalid on G00 rapid move".to_string(),
+                            detail: "I/J/R/Q words invalid on G00 rapid move".to_string(),
                         });
                     }
                     moves.push(ToolMove::Rapid {
@@ -461,12 +693,16 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
                         y: ty,
                         z: tz,
                     });
+                    cur_x = tx;
+                    cur_y = ty;
+                    cur_z = tz;
                 }
                 MotionMode::Linear => {
-                    if i_word.is_some() || j_word.is_some() {
+                    if i_word.is_some() || j_word.is_some() || r_word.is_some() || q_word.is_some()
+                    {
                         return Err(CamError::GcodeFormat {
                             line: line_num,
-                            detail: "I/J offsets invalid on G01 linear move".to_string(),
+                            detail: "I/J/R/Q words invalid on G01 linear move".to_string(),
                         });
                     }
                     require_cutting_state(spindle_on, spindle_rpm, modal_feed, line_num)?;
@@ -476,8 +712,18 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
                         z: tz,
                         feed: modal_feed.unwrap(),
                     });
+                    cur_x = tx;
+                    cur_y = ty;
+                    cur_z = tz;
                 }
                 MotionMode::ArcCw | MotionMode::ArcCcw => {
+                    if r_word.is_some() || q_word.is_some() {
+                        return Err(CamError::GcodeFormat {
+                            line: line_num,
+                            detail: "R/Q words unsupported on G02/G03 arc move; use I/J"
+                                .to_string(),
+                        });
+                    }
                     require_cutting_state(spindle_on, spindle_rpm, modal_feed, line_num)?;
                     if i_word.is_none() && j_word.is_none() {
                         return Err(CamError::GcodeFormat {
@@ -519,12 +765,90 @@ pub fn parse_gcode_rs274(input: &str) -> Result<ParsedGcodeProgram, CamError> {
                             feed,
                         });
                     }
+                    cur_x = tx;
+                    cur_y = ty;
+                    cur_z = tz;
+                }
+                MotionMode::DrillStandard | MotionMode::DrillPeck => {
+                    if i_word.is_some() || j_word.is_some() {
+                        return Err(CamError::GcodeFormat {
+                            line: line_num,
+                            detail: "I/J offsets invalid on G81/G83 canned drill cycle".to_string(),
+                        });
+                    }
+                    require_cutting_state(spindle_on, spindle_rpm, modal_feed, line_num)?;
+                    if let Some(zv) = z_word {
+                        cycle_z = Some(zv);
+                    }
+                    if let Some(rv) = r_word {
+                        cycle_r = Some(rv);
+                    }
+                    if let Some(qv) = q_word {
+                        cycle_q = Some(qv);
+                    }
+                    let z_val = cycle_z.ok_or_else(|| CamError::GcodeFormat {
+                        line: line_num,
+                        detail: "G81/G83 drill cycle requires Z bottom depth".to_string(),
+                    })?;
+                    let r_val = cycle_r.ok_or_else(|| CamError::GcodeFormat {
+                        line: line_num,
+                        detail: "G81/G83 drill cycle requires R retract plane".to_string(),
+                    })?;
+                    if r_val <= z_val {
+                        return Err(CamError::GcodeFormat {
+                            line: line_num,
+                            detail: format!("G81/G83 retract plane R={r_val} must be > Z={z_val}"),
+                        });
+                    }
+                    let init_z = cycle_initial_z.unwrap_or(cur_z);
+                    let feed = modal_feed.unwrap();
+                    if mode == MotionMode::DrillStandard {
+                        if q_word.is_some() {
+                            return Err(CamError::GcodeFormat {
+                                line: line_num,
+                                detail: "Q peck word invalid on G81 standard drill cycle"
+                                    .to_string(),
+                            });
+                        }
+                        moves.push(ToolMove::DrillStandard {
+                            x: tx,
+                            y: ty,
+                            z: z_val,
+                            retract_z: r_val,
+                            retract_mode: modal_retract_mode,
+                            feed,
+                        });
+                    } else {
+                        let q_val = cycle_q.ok_or_else(|| CamError::GcodeFormat {
+                            line: line_num,
+                            detail: "G83 peck drill cycle requires positive Q peck depth"
+                                .to_string(),
+                        })?;
+                        if q_val <= 0.0 {
+                            return Err(CamError::GcodeFormat {
+                                line: line_num,
+                                detail: format!("G83 peck depth Q={q_val} must be > 0"),
+                            });
+                        }
+                        moves.push(ToolMove::DrillPeck {
+                            x: tx,
+                            y: ty,
+                            z: z_val,
+                            retract_z: r_val,
+                            peck_q: q_val,
+                            retract_mode: modal_retract_mode,
+                            feed,
+                        });
+                    }
+                    cur_x = tx;
+                    cur_y = ty;
+                    cur_z = match modal_retract_mode {
+                        DrillRetractMode::InitialLevel => init_z,
+                        DrillRetractMode::RPlane => r_val,
+                    };
                 }
             }
 
-            cur_x = tx;
-            cur_y = ty;
-            cur_z = tz;
             if moves.len() > MAX_GCODE_MOVES {
                 return Err(CamError::resource_limit(format!(
                     "parsed G-code exceeds {MAX_GCODE_MOVES} moves"
@@ -728,14 +1052,24 @@ mod tests {
 
     #[test]
     fn parser_rejects_bad_arcs_missing_m30_and_g20() {
-        let bad_arc = "G21\nG90\nM03 S1000\nG00 X0 Y0 Z5\nG01 Z-1 F200\nG02 X10 Y0 Z-1 I2 J0 F300\nM30\n";
-        assert!(matches!(parse_gcode_rs274(bad_arc), Err(CamError::GcodeFormat { .. })));
+        let bad_arc =
+            "G21\nG90\nM03 S1000\nG00 X0 Y0 Z5\nG01 Z-1 F200\nG02 X10 Y0 Z-1 I2 J0 F300\nM30\n";
+        assert!(matches!(
+            parse_gcode_rs274(bad_arc),
+            Err(CamError::GcodeFormat { .. })
+        ));
 
         let no_m30 = "G21\nG90\nM03 S1000\nG00 Z5\n";
-        assert!(matches!(parse_gcode_rs274(no_m30), Err(CamError::GcodeFormat { .. })));
+        assert!(matches!(
+            parse_gcode_rs274(no_m30),
+            Err(CamError::GcodeFormat { .. })
+        ));
 
         let g20 = "G20\nG90\nM03 S1000\nG00 Z5\nM30\n";
-        assert!(matches!(parse_gcode_rs274(g20), Err(CamError::GcodeFormat { .. })));
+        assert!(matches!(
+            parse_gcode_rs274(g20),
+            Err(CamError::GcodeFormat { .. })
+        ));
 
         let no_spindle = "G21\nG90\nG00 Z5\nG01 X10 Y10 Z-1 F200\nM30\n";
         assert!(matches!(

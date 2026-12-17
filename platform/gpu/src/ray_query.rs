@@ -155,6 +155,86 @@ struct ServiceState {
     accel: AccelState,
 }
 
+/// Builds (or rebuilds after an instance edit) the ray-query TLAS from `instances`.
+///
+/// Vulkan SYNC-HAZARD-READ-AFTER-WRITE on wgpu-core 24.0.5's instances_buffer: the safe
+/// `build_acceleration_structures` records vkCmdCopyBuffer into it and
+/// vkCmdBuildAccelerationStructuresKHR reading it in one command buffer, and wgpu-hal 24.0.4's
+/// barrier misses SHADER_READ at ACCELERATION_STRUCTURE_BUILD. As in `compute_rt::build_tlas`,
+/// serialize the instance records through the Vulkan HAL into a separate `TLAS_INPUT` buffer,
+/// wait for that upload, then build from it. Other backends keep the safe path. Remove after the
+/// wgpu upgrade fixes the barrier.
+fn build_rq_tlas(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    pkg: &wgpu::TlasPackage,
+    blases: &[wgpu::Blas],
+    instances: &[RayQueryInstance],
+) -> Result<(), GpuError> {
+    if instances.is_empty() || instances.len() > pkg.get().len() || instances.len() > 1 << 24 {
+        return Err(GpuError::InvalidInput("invalid TLAS instance count".into()));
+    }
+    if instances
+        .iter()
+        .any(|inst| inst.mesh_id as usize >= blases.len())
+    {
+        return Err(GpuError::InvalidInput("invalid TLAS mesh_id".into()));
+    }
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
+    {
+        use wgpu::hal::Device as _;
+        // SAFETY: the callback only serializes descriptors, never retaining or destroying the device.
+        let records = unsafe {
+            device.as_hal::<wgpu::hal::api::Vulkan, _, _>(|vk| {
+                let Some(vk) = vk else { return Ok(None) };
+                let mut bytes = Vec::with_capacity(64 * instances.len());
+                for inst in instances {
+                    let blas_address = blases[inst.mesh_id as usize].handle().ok_or_else(|| {
+                        GpuError::InvalidInput("missing Vulkan BLAS address".into())
+                    })?;
+                    bytes.extend(vk.tlas_instance_to_bytes(wgpu::hal::TlasInstance {
+                        transform: inst.transform,
+                        custom_index: inst.custom_index & 0x00FF_FFFF,
+                        mask: inst.mask,
+                        blas_address,
+                    }));
+                }
+                Ok::<_, GpuError>(Some(bytes))
+            })
+        }?;
+        if let Some(bytes) = records {
+            let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("rq-tlas-input"),
+                contents: &bytes,
+                usage: wgpu::BufferUsages::TLAS_INPUT,
+            });
+            queue.submit([]);
+            device.poll(wgpu::Maintain::Wait);
+            let entry = wgpu::TlasBuildEntry {
+                tlas: pkg.tlas(),
+                instance_buffer: &input,
+                instance_count: instances.len() as u32,
+            };
+            // SAFETY: the Vulkan HAL encoded exactly one valid record per instance, each naming
+            // a BLAS that both callers built and waited for. `AccelState::Hardware` keeps those
+            // BLASes alive and unchanged for as long as the TLAS exists, including updates.
+            unsafe {
+                encoder.build_acceleration_structures_unsafe_tlas([], [&entry]);
+            }
+            queue.submit([encoder.finish()]);
+            device.poll(wgpu::Maintain::Wait);
+            return Ok(());
+        }
+    }
+    encoder.build_acceleration_structures(std::iter::empty(), std::iter::once(pkg));
+    queue.submit(Some(encoder.finish()));
+    device.poll(wgpu::Maintain::Wait);
+    Ok(())
+}
+
 pub(crate) fn create_mapped_blas_buffers(
     device: &wgpu::Device,
     tris: &[GpuRtTriangle],
@@ -578,17 +658,16 @@ impl RayQueryService {
                     inst.mask,
                 ));
             }
-            let mut enc_tlas = state
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rq-tlas-build"),
-                });
-            // TODO(R04): Cover both this build and rq-tlas-update with the Vulkan
-            // instances_buffer ordering fix in compute_rt::build_tlas. Validate picking
-            // and transform updates with synchronization validation enabled.
-            enc_tlas.build_acceleration_structures(std::iter::empty(), std::iter::once(&tlas_pkg));
-            state.queue.submit(Some(enc_tlas.finish()));
-            state.device.poll(wgpu::Maintain::Wait);
+            // R04: Vulkan instances_buffer ordering (see `build_rq_tlas`), covered by
+            // tests/ray_query_sync.rs under Khronos synchronization validation.
+            build_rq_tlas(
+                &state.device,
+                &state.queue,
+                "rq-tlas-build",
+                &tlas_pkg,
+                &blases,
+                instances,
+            )?;
             let tlas_build_ms = t_tlas0.elapsed().as_secs_f64() * 1e3;
 
             state.accel = AccelState::Hardware {
@@ -703,6 +782,18 @@ impl RayQueryService {
                         "update_tlas_instances exceeded initial max_instances".to_owned(),
                     ));
                 }
+                // Validate before touching `tlas_pkg`/`instance_count` so a rejected update
+                // leaves the previous TLAS state intact.
+                if instances.is_empty() {
+                    return Err(GpuError::InvalidInput(
+                        "update_tlas_instances needs at least one instance".to_owned(),
+                    ));
+                }
+                if instances.iter().any(|inst| inst.mesh_id as usize >= blases.len()) {
+                    return Err(GpuError::InvalidInput(
+                        "update_tlas_instances mesh_id out of range".to_owned(),
+                    ));
+                }
                 for (i, slot) in tlas_pkg.get_mut_slice(0..tlas_pkg.get().len()).unwrap().iter_mut().enumerate() {
                     if let Some(inst) = instances.get(i) {
                         *slot = Some(wgpu::TlasInstance::new(
@@ -716,14 +807,14 @@ impl RayQueryService {
                     }
                 }
                 *instance_count = instances.len() as u32;
-                let mut enc = state
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("rq-tlas-update"),
-                    });
-                enc.build_acceleration_structures(std::iter::empty(), std::iter::once(&*tlas_pkg));
-                state.queue.submit(Some(enc.finish()));
-                state.device.poll(wgpu::Maintain::Wait);
+                build_rq_tlas(
+                    &state.device,
+                    &state.queue,
+                    "rq-tlas-update",
+                    tlas_pkg,
+                    blases,
+                    instances,
+                )?;
             }
             AccelState::Compute {
                 mesh_metas,

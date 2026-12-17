@@ -1,7 +1,10 @@
 //! Broadsword Studio desktop application host (`groups/shell/desktop-studio`).
 
+pub mod agent_stdio;
+pub mod asset_live_sync;
 pub mod background_jobs;
 mod background_render;
+pub mod cad_workspace;
 pub mod capability_pipeline;
 pub mod compositing;
 pub mod crash_agent;
@@ -167,6 +170,14 @@ pub struct PlaytestState {
     pub distance_moved: f32,
 }
 
+type OcctCadVisCacheKey = (cad_workspace::OcctBrepPreset, [u32; 3], u32);
+
+struct CachedOcctCadVisMesh {
+    key: OcctCadVisCacheKey,
+    name: String,
+    mesh: SourceMesh,
+}
+
 pub struct DesktopStudioApp {
     close_prompt: exit_prompt::Prompt,
     debug: Option<Box<debug_panel::DebugPanel>>,
@@ -268,6 +279,9 @@ pub struct DesktopStudioApp {
     pub bg_pool: BackgroundComputePool,
     /// Pending Dev workspace Cargo run on `bg_pool` (GAP-11).
     dev_cargo: Option<dev_jobs::DevCargoJob>,
+    /// Cached VisBuffer mesh for the additive OCCT B-rep CAD mode so repeated refreshes avoid
+    /// redundant OCCT regeneration and tessellation.
+    cached_occt_cad_vis_mesh: Option<CachedOcctCadVisMesh>,
     pub camera_pan_offset: [f32; 3],
     last_watched_poll_frame: u64,
     sculpt_positions: Vec<[f32; 3]>,
@@ -462,6 +476,7 @@ impl DesktopStudioApp {
             asset_sync: None,
             bg_pool: BackgroundComputePool::new(),
             dev_cargo: None,
+            cached_occt_cad_vis_mesh: None,
             camera_pan_offset: [0.0, 0.0, 0.0],
             last_watched_poll_frame: 0,
             sculpt_positions,
@@ -2015,6 +2030,257 @@ impl DesktopStudioApp {
         Ok((out_path, gcode))
     }
 
+    /// Additive OCCT B-rep mode: tessellates an explicit [`cad_workspace::OcctBrepPreset`]
+    /// from ONE live OCCT `CadWorkspace` and uploads its `ClusterDag` into the GPU VisBuffer.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn load_occt_brep_cad_to_visbuffer(
+        &mut self,
+        preset: cad_workspace::OcctBrepPreset,
+    ) -> Result<(), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let cad = &mut self.workspace.interactive.cad;
+        let cache_key = (preset, cad.dims_m.map(f32::to_bits), cad.fillet_r_m.to_bits());
+        let (solid_name, mesh) = match &self.cached_occt_cad_vis_mesh {
+            Some(cached) if cached.key == cache_key => (cached.name.clone(), cached.mesh.clone()),
+            _ => {
+                let cad_ws = cad_workspace::CadWorkspace::from_occt_brep_preset(preset, cad)?;
+                let built = cad_ws.build_visbuffer_mesh()?;
+                let name = cad_ws.part_id().to_string();
+                self.cached_occt_cad_vis_mesh = Some(CachedOcctCadVisMesh {
+                    key: cache_key,
+                    name: name.clone(),
+                    mesh: built.clone(),
+                });
+                (name, built)
+            }
+        };
+        let tri_count = mesh.indices.len();
+        cad.last_tri_count = tri_count;
+        cad.last_vert_count = mesh.positions.len();
+
+        let dag = ClusterDag::build(&mesh);
+        self.activate_imported_dag(
+            dag,
+            false,
+            format!("occt-brep {solid_name} -> GPU ({tri_count} tris)"),
+        );
+        Ok(())
+    }
+
+    /// Additive OCCT B-rep mode: exports STEP AP214 for an explicit
+    /// [`cad_workspace::OcctBrepPreset`] into scratch and `LiveDocument`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn export_occt_brep_step_to_scratch(
+        &mut self,
+        preset: cad_workspace::OcctBrepPreset,
+    ) -> Result<(PathBuf, String), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let res = capability_pipeline::execute_occt_brep_cad_solid(
+            preset,
+            &mut self.workspace.interactive.cad,
+            &mut self.workspace.context.doc,
+            live_link::MaterialSpec::aluminum_6061(),
+        )?;
+        self.workspace.switch_mode(StudioMode::Cad);
+        let uri = format!("cad://exports/{}.step", res.part_id);
+        self.workspace.context.selected_uri = Some(uri.clone());
+        let out_path = write_scratch_text(&format!("{}.step", res.part_id), &res.step_text)?;
+        self.last_step_export_path = Some(out_path.clone());
+        self.mode_status = format!(
+            "OCCT STEP {} ({}B, {} faces)",
+            uri,
+            res.step_text.len(),
+            res.face_count
+        );
+        Ok((out_path, res.step_text))
+    }
+
+    /// Additive OCCT B-rep mode: exports binary STL for an explicit
+    /// [`cad_workspace::OcctBrepPreset`] with explicit [`cad_workspace::StlExportOptions`]
+    /// into scratch and `AssetDb`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn export_occt_brep_stl_to_scratch(
+        &mut self,
+        preset: cad_workspace::OcctBrepPreset,
+        opts: cad_workspace::StlExportOptions,
+    ) -> Result<(PathBuf, usize), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let cad = &mut self.workspace.interactive.cad;
+        let cad_ws = cad_workspace::CadWorkspace::from_occt_brep_preset(preset, cad)?;
+        let stl_art = cad_ws.export_stl_with_options(opts)?;
+        let tri_count = stl_art.triangle_count;
+        let solid_name = stl_art.part_id;
+        let stl = stl_art.stl_bytes;
+        let byte_len = stl.len();
+        cad.last_stl_bytes = byte_len;
+        cad.last_tri_count = tri_count;
+        cad.last_vert_count = stl_art.vertex_count;
+
+        let uri = format!("cad://mfg/{solid_name}.stl");
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("format".into(), "binary_stl".into());
+        meta.insert("engine".into(), "brep-kernel::occt_native".into());
+        meta.insert("unit".into(), stl_art.coord_frame.unit_tag().into());
+        meta.insert("up_axis".into(), stl_art.coord_frame.up_axis_tag().into());
+        meta.insert("verts".into(), stl_art.vertex_count.to_string());
+        meta.insert("tris".into(), tri_count.to_string());
+        meta.insert(
+            "signed_volume_mm3".into(),
+            format!("{:.6}", stl_art.signed_volume_mm3),
+        );
+        self.workspace.context.doc.db.upsert(
+            &uri,
+            asset_db::AssetKind::Generic,
+            stl.clone(),
+            meta,
+        );
+        self.workspace.context.selected_uri = Some(uri.clone());
+        let out_path = write_scratch_bytes(&format!("{solid_name}.stl"), &stl)?;
+        self.mode_status = format!("OCCT STL {} ({byte_len}B)", uri);
+        Ok((out_path, byte_len))
+    }
+
+    /// Additive OCCT B-rep mode: exports an orthographic DXF R12 engineering drawing for an
+    /// explicit [`cad_workspace::OcctBrepPreset`] into scratch and `AssetDb`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn export_occt_brep_dxf_to_scratch(
+        &mut self,
+        preset: cad_workspace::OcctBrepPreset,
+    ) -> Result<(PathBuf, String), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let cad_ws = cad_workspace::CadWorkspace::from_occt_brep_preset(
+            preset,
+            &self.workspace.interactive.cad,
+        )?;
+        let dxf_art = cad_ws.export_dxf_r12(
+            &[
+                assemblies_drawings::ViewKind::Top,
+                assemblies_drawings::ViewKind::Front,
+                assemblies_drawings::ViewKind::Right,
+            ],
+            &assemblies_drawings::OcctProjectionOptions::default(),
+        )?;
+        let solid_name = dxf_art.part_id;
+        let uri = format!("cad://drawings/{solid_name}.dxf");
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("format".into(), "DXF-R12".into());
+        meta.insert("engine".into(), "assemblies-drawings".into());
+        meta.insert("unit".into(), "mm".into());
+        meta.insert("views".into(), dxf_art.sheet.views.len().to_string());
+        self.workspace.context.doc.db.upsert(
+            &uri,
+            asset_db::AssetKind::Generic,
+            dxf_art.dxf_text.as_bytes().to_vec(),
+            meta,
+        );
+        self.workspace.context.selected_uri = Some(uri.clone());
+        let out_path = write_scratch_text(&format!("{solid_name}.dxf"), &dxf_art.dxf_text)?;
+        self.mode_status = format!("OCCT DXF {} ({}B)", uri, dxf_art.dxf_text.len());
+        Ok((out_path, dxf_art.dxf_text))
+    }
+
+    /// Additive OCCT B-rep mode: exports backplot-verified RS-274 CNC G-code for an explicit
+    /// [`cad_workspace::OcctBrepPreset`] into scratch and `AssetDb`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn export_occt_brep_gcode_to_scratch(
+        &mut self,
+        preset: cad_workspace::OcctBrepPreset,
+        cam_mode: cad_workspace::CamPlanMode,
+    ) -> Result<(PathBuf, String), String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let (uri, gcode, backplot) = capability_pipeline::execute_occt_brep_cad_gcode(
+            preset,
+            &mut self.workspace.interactive.cad,
+            &mut self.workspace.context.doc,
+            cam_mode,
+        )?;
+        let part_name = preset.name();
+        let out_path = write_scratch_text(&format!("{part_name}.nc"), &gcode)?;
+        self.workspace.context.selected_uri = Some(uri.clone());
+        self.mode_status = format!(
+            "OCCT GCODE {} ({}B, {} cuts, gouges={})",
+            uri,
+            gcode.len(),
+            backplot.cut_move_count,
+            backplot.gouge_count
+        );
+        Ok((out_path, gcode))
+    }
+
+    /// Additive OCCT B-rep mode: generates and publishes all five single-truth deliverables
+    /// (VisBuffer, STL, STEP AP214, DXF R12, CAM G-code + backplot) from ONE `CadWorkspace`.
+    ///
+    /// Fails closed with a clear error when OCCT is absent.
+    pub fn export_occt_brep_bundle_to_scratch(
+        &mut self,
+        preset: cad_workspace::OcctBrepPreset,
+        stl_opts: cad_workspace::StlExportOptions,
+        cam_mode: cad_workspace::CamPlanMode,
+    ) -> Result<cad_workspace::CadAllDeliverables, String> {
+        if self.showing_study() {
+            return Err("Use Study CAM for this project or return to the CAD preset".into());
+        }
+        let cad = &mut self.workspace.interactive.cad;
+        let cad_ws = cad_workspace::CadWorkspace::from_occt_brep_preset(preset, cad)?;
+        let cam_opts = cad_ws.recommended_cam_options()?;
+        let deliverables = cad_ws.generate_all_deliverables_with_options(
+            &[
+                assemblies_drawings::ViewKind::Top,
+                assemblies_drawings::ViewKind::Front,
+                assemblies_drawings::ViewKind::Right,
+            ],
+            &assemblies_drawings::OcctProjectionOptions::default(),
+            &cam_opts,
+            stl_opts,
+            cam_mode,
+        )?;
+        cad_ws.publish_deliverables(
+            &deliverables,
+            &mut self.workspace.context.doc,
+            live_link::MaterialSpec::aluminum_6061(),
+        )?;
+        cad.apply_real_brep_metrics(
+            deliverables.counts.faces as usize,
+            deliverables.stl.vertex_count,
+            deliverables.stl.triangle_count,
+            deliverables.step.step_text.len(),
+        );
+        cad.last_stl_bytes = deliverables.stl.stl_bytes.len();
+        cad.last_gcode_bytes = deliverables.cam.plan.gcode.len();
+        self.workspace.switch_mode(StudioMode::Cad);
+
+        let part_id = &deliverables.part_id;
+        let step_path = write_scratch_text(&format!("{part_id}.step"), &deliverables.step.step_text)?;
+        let _ = write_scratch_bytes(&format!("{part_id}.stl"), &deliverables.stl.stl_bytes)?;
+        let _ = write_scratch_text(&format!("{part_id}.dxf"), &deliverables.dxf.dxf_text)?;
+        let _ = write_scratch_text(&format!("{part_id}.nc"), &deliverables.cam.plan.gcode)?;
+        self.last_step_export_path = Some(step_path);
+        let uri = format!("cad://exports/{part_id}.step");
+        self.workspace.context.selected_uri = Some(uri.clone());
+        self.mode_status = format!(
+            "OCCT BUNDLE {part_id} ({} faces, {} tris, gouges={})",
+            deliverables.counts.faces,
+            deliverables.stl.triangle_count,
+            deliverables.cam.backplot.gouge_count
+        );
+        Ok(deliverables)
+    }
+
     /// Exports the active Geo DEM preset via `domains/geo/gis-core` as a print-ready contour `.svg`
     /// sheet into scratch and `AssetDb`.
     pub fn export_geo_svg_to_scratch(&mut self) -> Result<(PathBuf, String), String> {
@@ -3486,13 +3752,20 @@ impl DesktopStudioApp {
         Ok(())
     }
 
-    /// Polls `AssetWatcher`, reloads modified `.ppm`/material files seamlessly into the GPU
+    /// Polls `AssetWatcher`, reloads modified `.ppm`/`.png`/material files seamlessly into the GPU
     /// viewport, invalidates `DerivedCache`, and persists `AssetDb` to disk.
     pub fn poll_asset_watcher(&mut self) -> Result<usize, String> {
         let Some(ref mut sync) = self.asset_sync else {
             return Ok(0);
         };
-        let changes = sync.poll_changes(&mut self.viewport_inspector)?;
+        let changes = if sync.unified {
+            sync.poll_changes_into(
+                Some(&mut self.workspace.context.doc.db),
+                &mut self.viewport_inspector,
+            )?
+        } else {
+            sync.poll_changes(&mut self.viewport_inspector)?
+        };
         if changes.is_empty() {
             return Ok(0);
         }
@@ -3515,6 +3788,10 @@ impl DesktopStudioApp {
                 self.viewport_inspector.reset_accumulation();
                 self.mode_status = format!("reloaded tex {uri}");
                 applied += 1;
+            } else if ext == "png" {
+                if self.apply_watched_png(uri, path)? {
+                    applied += 1;
+                }
             } else if ext == "mat" || ext == "txt" {
                 if let Ok(text) = std::fs::read_to_string(path) {
                     self.apply_watched_material_override(&text)?;
@@ -5263,6 +5540,29 @@ pub fn run_interactive_with_cli(
     })
 }
 
+/// Like [`run_interactive_with_cli`], and additionally live-syncs `assets_dir` (S05). With
+/// `None`, `./.broadsword-assets` is watched when it exists.
+pub fn run_interactive_with_assets(
+    level_path: Option<&Path>,
+    obj_path: Option<&Path>,
+    glb_path: Option<&Path>,
+    session_path: Option<&Path>,
+    latency_csv_path: Option<&Path>,
+    start_playtest: bool,
+    assets_dir: Option<&Path>,
+) -> Result<(), String> {
+    run_window(WindowOptions {
+        level_path,
+        obj_path,
+        glb_path,
+        session_path,
+        latency_csv_path,
+        start_playtest,
+        assets_dir,
+        ..Default::default()
+    })
+}
+
 /// Opens the selected files for review. Execution requires an explicit panel click.
 pub fn run_rust_debug(program: &Path, source: &Path) -> Result<(), String> {
     run_window(WindowOptions {
@@ -5315,6 +5615,7 @@ struct WindowOptions<'a> {
     start_playtest: bool,
     debug: Option<(&'a Path, &'a Path)>,
     offline: Option<Offline<'a>>,
+    assets_dir: Option<&'a Path>,
 }
 
 fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
@@ -5327,6 +5628,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         start_playtest,
         debug,
         offline,
+        assets_dir,
     } = options;
     let mut app = if let Some(file) = offline {
         let mut app = DesktopStudioApp::new_cpu_preview();
@@ -5387,6 +5689,9 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         app.prepare_rust_debug(program, source)?;
     } else if offline.is_none() {
         app.run_startup_preset()?;
+        if let Some(dir) = app.attach_assets_dir(assets_dir)? {
+            eprintln!("broadsword_studio: watching assets {}", dir.display());
+        }
     }
     if let Some(path) = session_path {
         app.material_panel.beside(path);

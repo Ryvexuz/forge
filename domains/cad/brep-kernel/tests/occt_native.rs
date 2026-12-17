@@ -7,8 +7,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use brep_kernel::config::{BrepConfig, discover_broadsword_root};
 use brep_kernel::occt_native::{
-    OcctShape, StepWriteSchema, StepWriteUnit, occt_clear_diagnostics, occt_last_diagnostics,
-    occt_version,
+    OcctEdgeCurve, OcctPlane, OcctPointState, OcctProfile2D, OcctProfileLoop2D,
+    OcctProfileSegment2D, OcctShape, OcctSurfaceKind, StepWriteSchema, StepWriteUnit,
+    occt_clear_diagnostics, occt_last_diagnostics, occt_version,
 };
 #[cfg(target_os = "linux")]
 use brep_kernel::occt_native::{loaded_bin_dir, resolve_occt_bin_dir};
@@ -654,4 +655,603 @@ fn linux_default_bridge_follows_relocated_native_root() {
             root.display()
         );
     }
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn binary_stl_signed_volume(stl: &[u8]) -> f64 {
+    assert!(stl.len() >= 84, "binary STL too short");
+    let tri_count = u32::from_le_bytes([stl[80], stl[81], stl[82], stl[83]]) as usize;
+    assert_eq!(stl.len(), 84 + tri_count * 50, "binary STL size mismatch");
+    let read_f32 = |off: usize| -> f64 {
+        f32::from_le_bytes([stl[off], stl[off + 1], stl[off + 2], stl[off + 3]]) as f64
+    };
+    let mut sum6 = 0.0_f64;
+    for t in 0..tri_count {
+        let base = 84 + t * 50 + 12; // skip 12-byte normal
+        let a = [read_f32(base), read_f32(base + 4), read_f32(base + 8)];
+        let b = [
+            read_f32(base + 12),
+            read_f32(base + 16),
+            read_f32(base + 20),
+        ];
+        let c = [
+            read_f32(base + 24),
+            read_f32(base + 28),
+            read_f32(base + 32),
+        ];
+        let bc = cross3(b, c);
+        sum6 += a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
+    }
+    sum6 / 6.0
+}
+
+#[test]
+fn occt_prism_polygon_circle_arcs_and_holes() {
+    // 1. Non-convex L-shaped polygon extruded in +Z and -Z
+    let l_pts = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 12.0],
+        [12.0, 12.0],
+        [12.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let l_area = 40.0 * 12.0 + 12.0 * 18.0; // 696 mm^2
+    let l_plus = OcctShape::prism_polygon(&OcctPlane::xy(), &l_pts, 15.0).expect("L prism +Z");
+    assert!(l_plus.is_valid().unwrap());
+    assert!(l_plus.counts().unwrap().is_closed_solid);
+    let mp_plus = l_plus.mass_properties().unwrap();
+    assert_close(
+        "L prism +Z volume",
+        mp_plus.volume_mm3,
+        l_area * 15.0,
+        1e-4,
+        1e-6,
+    );
+    assert_close("L prism +Z zmin", mp_plus.bbox_min[2], 0.0, 1e-5, 1e-6);
+    assert_close("L prism +Z zmax", mp_plus.bbox_max[2], 15.0, 1e-5, 1e-6);
+
+    // Negative direction extrusion must still yield positive volume and valid closed solid
+    let l_minus =
+        OcctShape::prism_polygon(&OcctPlane::xy_at_z(10.0), &l_pts, -10.0).expect("L prism -Z");
+    assert!(l_minus.is_valid().unwrap());
+    assert!(l_minus.counts().unwrap().is_closed_solid);
+    let mp_minus = l_minus.mass_properties().unwrap();
+    assert_close(
+        "L prism -Z volume",
+        mp_minus.volume_mm3,
+        l_area * 10.0,
+        1e-4,
+        1e-6,
+    );
+    assert_close("L prism -Z zmin", mp_minus.bbox_min[2], 0.0, 1e-5, 1e-6);
+    assert_close("L prism -Z zmax", mp_minus.bbox_max[2], 10.0, 1e-5, 1e-6);
+
+    // 2. Circular profile extruded along Y on XZ plane
+    let circ_profile = OcctProfile2D::new(
+        OcctPlane::xz(),
+        OcctProfileLoop2D::circle([10.0, 5.0], 7.5).unwrap(),
+    );
+    let cyl_prism =
+        OcctShape::prism_profile(&circ_profile, [0.0, 20.0, 0.0]).expect("circle prism");
+    assert!(cyl_prism.is_valid().unwrap());
+    assert!(cyl_prism.counts().unwrap().is_closed_solid);
+    let mp_cyl = cyl_prism.mass_properties().unwrap();
+    assert_close(
+        "circle prism volume",
+        mp_cyl.volume_mm3,
+        PI * 7.5 * 7.5 * 20.0,
+        1e-4,
+        1e-6,
+    );
+
+    // 3. Arc-segmented stadium/slot profile (2 lines + 2 semicircles)
+    let r = 8.0;
+    let half_l = 15.0;
+    let slot_loop = OcctProfileLoop2D::from_segments(vec![
+        OcctProfileSegment2D::Line {
+            start: [-half_l, -r],
+            end: [half_l, -r],
+        },
+        OcctProfileSegment2D::arc_center([half_l, 0.0], r, -PI * 0.5, PI).unwrap(),
+        OcctProfileSegment2D::Line {
+            start: [half_l, r],
+            end: [-half_l, r],
+        },
+        OcctProfileSegment2D::arc_center([-half_l, 0.0], r, PI * 0.5, PI).unwrap(),
+    ])
+    .unwrap();
+    let slot = OcctShape::prism_profile(
+        &OcctProfile2D::new(OcctPlane::xy(), slot_loop),
+        [0.0, 0.0, 6.0],
+    )
+    .expect("slot prism");
+    assert!(slot.is_valid().unwrap());
+    let slot_area = (2.0 * half_l) * (2.0 * r) + PI * r * r;
+    assert_close(
+        "slot prism volume",
+        slot.mass_properties().unwrap().volume_mm3,
+        slot_area * 6.0,
+        1e-4,
+        1e-6,
+    );
+
+    // 4. Rectangular flange with 3 inner circular hole loops extruded in one prism
+    let outer = OcctProfileLoop2D::rectangle([0.0, 0.0], [100.0, 60.0]).unwrap();
+    let holes = vec![
+        OcctProfileLoop2D::circle([50.0, 30.0], 10.0).unwrap(),
+        OcctProfileLoop2D::circle([15.0, 30.0], 4.0).unwrap(),
+        OcctProfileLoop2D::circle([85.0, 30.0], 4.0).unwrap(),
+    ];
+    let plate = OcctShape::prism_profile(
+        &OcctProfile2D::with_holes(OcctPlane::xy(), outer, holes),
+        [0.0, 0.0, 8.0],
+    )
+    .expect("holed plate prism");
+    assert!(plate.is_valid().unwrap());
+    assert!(plate.counts().unwrap().is_closed_solid);
+    let exp_plate_vol = (100.0 * 60.0 - PI * (10.0 * 10.0 + 2.0 * 4.0 * 4.0)) * 8.0;
+    assert_close(
+        "holed plate volume",
+        plate.mass_properties().unwrap().volume_mm3,
+        exp_plate_vol,
+        1e-4,
+        1e-6,
+    );
+
+    // 5. Fail-closed checks: open wire & in-plane extrusion vector must fail
+    let open_loop = OcctProfileLoop2D::from_segments(vec![
+        OcctProfileSegment2D::Line {
+            start: [0.0, 0.0],
+            end: [10.0, 0.0],
+        },
+        OcctProfileSegment2D::Line {
+            start: [10.0, 0.0],
+            end: [10.0, 10.0],
+        },
+    ])
+    .unwrap();
+    assert!(
+        OcctShape::prism_profile(
+            &OcctProfile2D::new(OcctPlane::xy(), open_loop),
+            [0.0, 0.0, 5.0]
+        )
+        .is_err()
+    );
+    let rect = OcctProfileLoop2D::rectangle([0.0, 0.0], [10.0, 10.0]).unwrap();
+    assert!(
+        OcctShape::prism_profile(&OcctProfile2D::new(OcctPlane::xy(), rect), [10.0, 0.0, 0.0])
+            .is_err()
+    );
+}
+
+#[test]
+fn occt_revol_full_360_and_partial_angles() {
+    // 1. Full 360 deg washer: rectangle r in [10, 25], z in [0, 12] on XZ plane revolved around Z
+    let xz_plane = OcctPlane::new([0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+    let washer_rect = OcctProfileLoop2D::rectangle([10.0, 0.0], [25.0, 12.0]).unwrap();
+    let washer_profile = OcctProfile2D::new(xz_plane, washer_rect);
+
+    let full_washer =
+        OcctShape::revol_profile(&washer_profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0 * PI)
+            .expect("full 360 revol washer");
+    assert!(full_washer.is_valid().unwrap());
+    assert!(full_washer.counts().unwrap().is_closed_solid);
+    let exp_washer_vol = PI * (25.0 * 25.0 - 10.0 * 10.0) * 12.0;
+    assert_close(
+        "full 360 washer volume",
+        full_washer.mass_properties().unwrap().volume_mm3,
+        exp_washer_vol,
+        1e-3,
+        1e-6,
+    );
+
+    // 2. Partial 90 deg revolve of the same profile -> 1/4 volume
+    let quarter_washer =
+        OcctShape::revol_profile(&washer_profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5 * PI)
+            .expect("partial 90 deg revol");
+    assert!(quarter_washer.is_valid().unwrap());
+    assert!(quarter_washer.counts().unwrap().is_closed_solid);
+    assert_close(
+        "90 deg revol volume",
+        quarter_washer.mass_properties().unwrap().volume_mm3,
+        0.25 * exp_washer_vol,
+        1e-3,
+        1e-6,
+    );
+
+    // 3. Full 360 deg circular profile -> torus with Pappus volume 2 * PI^2 * R * r^2
+    let major_r = 20.0;
+    let minor_r = 5.0;
+    let torus_profile = OcctProfile2D::new(
+        xz_plane,
+        OcctProfileLoop2D::circle([major_r, 0.0], minor_r).unwrap(),
+    );
+    let torus =
+        OcctShape::revol_profile(&torus_profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0 * PI)
+            .expect("full 360 torus revol");
+    assert!(torus.is_valid().unwrap());
+    assert!(torus.counts().unwrap().is_closed_solid);
+    let exp_torus_vol = 2.0 * PI * PI * major_r * minor_r * minor_r;
+    assert_close(
+        "torus revol volume",
+        torus.mass_properties().unwrap().volume_mm3,
+        exp_torus_vol,
+        1e-3,
+        1e-6,
+    );
+
+    // 4. Invalid angles fail closed
+    assert!(
+        OcctShape::revol_profile(&washer_profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.0).is_err()
+    );
+    assert!(
+        OcctShape::revol_profile(&washer_profile, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 3.0 * PI)
+            .is_err()
+    );
+}
+
+#[test]
+fn occt_flanged_bracket_boss_bore_fillet_queries_and_stl_step_roundtrip() {
+    // Build a realistic multi-feature flanged bracket:
+    // - Base flange 100 x 60 x 10 mm (prism)
+    // - Circular boss R=22, H=18 on top face at (50, 30, 10) (prism + fuse)
+    // - Central through-bore R=10 at (50, 30) (cut)
+    // - Four mounting holes R=4 at corners (15, 15), (85, 15), (15, 45), (85, 45) (cut)
+    // - Circular boss-to-flange fillet R=3 selected deterministically via inspect_edges + fillet_edges_by_indices
+    let flange = OcctShape::prism_profile(
+        &OcctProfile2D::new(
+            OcctPlane::xy(),
+            OcctProfileLoop2D::rectangle([0.0, 0.0], [100.0, 60.0]).unwrap(),
+        ),
+        [0.0, 0.0, 10.0],
+    )
+    .expect("base flange prism");
+    let boss = OcctShape::prism_profile(
+        &OcctProfile2D::new(
+            OcctPlane::xy_at_z(10.0),
+            OcctProfileLoop2D::circle([50.0, 30.0], 22.0).unwrap(),
+        ),
+        [0.0, 0.0, 18.0],
+    )
+    .expect("boss prism");
+    let mut part = flange.fuse(&boss, true).expect("fuse flange and boss");
+
+    let bore = OcctShape::cylinder_mm([50.0, 30.0, -2.0], [0.0, 0.0, 1.0], 10.0, 34.0).unwrap();
+    part = part.cut(&bore, true).expect("cut central bore");
+
+    for [hx, hy] in [[15.0, 15.0], [85.0, 15.0], [15.0, 45.0], [85.0, 45.0]] {
+        let hole = OcctShape::cylinder_mm([hx, hy, -2.0], [0.0, 0.0, 1.0], 4.0, 16.0).unwrap();
+        part = part.cut(&hole, true).expect("cut mounting hole");
+    }
+
+    // Find the circular boss-to-flange intersection edge (center=(50,30,10), radius=22) deterministically
+    let pre_edges = part.inspect_edges(0.05).expect("inspect pre-fillet edges");
+    let boss_base_edges: Vec<u32> = pre_edges
+        .iter()
+        .filter_map(|e| match e.curve {
+            OcctEdgeCurve::Circle {
+                center,
+                radius,
+                is_full,
+                ..
+            } if is_full
+                && (center[0] - 50.0).abs() < 1e-4
+                && (center[1] - 30.0).abs() < 1e-4
+                && (center[2] - 10.0).abs() < 1e-4
+                && (radius - 22.0).abs() < 1e-4 =>
+            {
+                Some(e.edge_id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        boss_base_edges.len(),
+        1,
+        "expected exactly one circular boss-to-flange base edge"
+    );
+
+    let filleted = part
+        .fillet_edges_by_indices(&boss_base_edges, 3.0)
+        .expect("fillet circular boss-to-flange edge by index");
+    assert!(filleted.is_valid().unwrap());
+    assert!(filleted.counts().unwrap().is_closed_solid);
+    let fil_mp = filleted.mass_properties().unwrap();
+    let pre_mp = part.mass_properties().unwrap();
+    // Concave boss-to-flange fillet ADDS material volume!
+    assert!(
+        fil_mp.volume_mm3 > pre_mp.volume_mm3,
+        "concave boss-to-flange fillet must add volume ({} > {})",
+        fil_mp.volume_mm3,
+        pre_mp.volume_mm3
+    );
+
+    // Verify inspect_faces: internal holes, outer boss, planar top/bottom, toroidal fillet
+    let faces = filleted.inspect_faces().expect("inspect_faces");
+    assert_eq!(faces.len() as u32, filleted.counts().unwrap().faces);
+
+    let internal_holes: Vec<_> = faces
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.surface,
+                OcctSurfaceKind::Cylinder {
+                    is_internal: true,
+                    ..
+                }
+            ) && f.is_full_cylinder_revolution()
+        })
+        .collect();
+    assert_eq!(
+        internal_holes.len(),
+        5,
+        "expected 5 full internal cylindrical holes (1 bore + 4 mounting holes), found {}",
+        internal_holes.len()
+    );
+    let bore_faces = internal_holes
+        .iter()
+        .filter(|f| matches!(f.surface, OcctSurfaceKind::Cylinder { radius, .. } if (radius - 10.0).abs() < 1e-6))
+        .count();
+    let mount_faces = internal_holes
+        .iter()
+        .filter(|f| matches!(f.surface, OcctSurfaceKind::Cylinder { radius, .. } if (radius - 4.0).abs() < 1e-6))
+        .count();
+    assert_eq!(bore_faces, 1);
+    assert_eq!(mount_faces, 4);
+
+    let outer_boss_faces = faces
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.surface,
+                OcctSurfaceKind::Cylinder {
+                    radius,
+                    is_internal: false,
+                    ..
+                } if (radius - 22.0).abs() < 1e-6
+            )
+        })
+        .count();
+    assert_eq!(outer_boss_faces, 1);
+
+    let has_torus_fillet = faces.iter().any(|f| {
+        matches!(
+            f.surface,
+            OcctSurfaceKind::Torus {
+                minor_radius,
+                is_internal: true,
+                ..
+            } if (minor_radius - 3.0).abs() < 1e-5
+        )
+    });
+    assert!(
+        has_torus_fillet,
+        "expected internal toroidal fillet face R=3"
+    );
+
+    let has_top_boss_plane = faces.iter().any(|f| {
+        matches!(
+            f.surface,
+            OcctSurfaceKind::Plane { origin, normal }
+                if (normal[2] - 1.0).abs() < 1e-6 && (origin[2] - 28.0).abs() < 1e-5
+        )
+    });
+    let has_bottom_plane = faces.iter().any(|f| {
+        matches!(
+            f.surface,
+            OcctSurfaceKind::Plane { origin, normal }
+                if (normal[2] + 1.0).abs() < 1e-6 && origin[2].abs() < 1e-5
+        )
+    });
+    assert!(has_top_boss_plane && has_bottom_plane);
+
+    // Verify inspect_edges analytic circle parameterization accuracy (<1e-12 mm)
+    let edges = filleted.inspect_edges(0.05).expect("inspect_edges");
+    let circle_edges: Vec<_> = edges
+        .iter()
+        .filter(|e| matches!(e.curve, OcctEdgeCurve::Circle { .. }))
+        .collect();
+    assert!(
+        circle_edges.len() >= 12,
+        "expected >= 12 analytic circle edges on bracket, found {}",
+        circle_edges.len()
+    );
+    for e in &edges {
+        for &fid in &e.adjacent_face_ids {
+            assert!((fid as usize) < faces.len());
+        }
+        if let OcctEdgeCurve::Circle {
+            center,
+            normal,
+            x_axis,
+            radius,
+            start_angle,
+            end_angle,
+            ..
+        } = e.curve
+        {
+            assert!(end_angle > start_angle);
+            let y_axis = cross3(normal, x_axis);
+            let t_mid = 0.5 * (start_angle + end_angle);
+            let eval_mid = [
+                center[0] + radius * (t_mid.cos() * x_axis[0] + t_mid.sin() * y_axis[0]),
+                center[1] + radius * (t_mid.cos() * x_axis[1] + t_mid.sin() * y_axis[1]),
+                center[2] + radius * (t_mid.cos() * x_axis[2] + t_mid.sin() * y_axis[2]),
+            ];
+            let err = ((eval_mid[0] - e.midpoint[0]).powi(2)
+                + (eval_mid[1] - e.midpoint[1]).powi(2)
+                + (eval_mid[2] - e.midpoint[2]).powi(2))
+            .sqrt();
+            assert!(
+                err < 1e-10,
+                "analytic circle midpoint mismatch: err={err:.3e}"
+            );
+        }
+    }
+
+    // Verify exact point classification (CAM gouge checking foundation)
+    let states = filleted
+        .classify_points(
+            &[
+                [5.0, 5.0, 5.0],    // inside flange
+                [50.0, 45.0, 20.0], // inside boss ring (r=15 between 10 and 22)
+                [50.0, 30.0, 14.0], // outside: inside central bore!
+                [15.0, 15.0, 5.0],  // outside: inside mounting hole!
+                [50.0, 30.0, 40.0], // outside: above part
+                [5.0, 5.0, 0.0],    // on bottom boundary
+            ],
+            1e-6,
+        )
+        .expect("classify_points");
+    assert_eq!(
+        states,
+        vec![
+            OcctPointState::Inside,
+            OcctPointState::Inside,
+            OcctPointState::Outside,
+            OcctPointState::Outside,
+            OcctPointState::Outside,
+            OcctPointState::OnBoundary,
+        ]
+    );
+    assert_eq!(
+        filleted.classify_point([50.0, 30.0, 14.0], 1e-6).unwrap(),
+        OcctPointState::Outside
+    );
+
+    // Verify translate & rotate preserve volume and move bbox accurately
+    let moved = filleted.translate([10.0, -5.0, 2.0]).expect("translate");
+    let moved_mp = moved.mass_properties().unwrap();
+    assert_close(
+        "translated volume",
+        moved_mp.volume_mm3,
+        fil_mp.volume_mm3,
+        1e-4,
+        1e-6,
+    );
+    assert_close(
+        "translated bbox_min[0]",
+        moved_mp.bbox_min[0],
+        10.0,
+        1e-5,
+        1e-6,
+    );
+    assert_close(
+        "translated bbox_min[1]",
+        moved_mp.bbox_min[1],
+        -5.0,
+        1e-5,
+        1e-6,
+    );
+    assert_close(
+        "translated bbox_min[2]",
+        moved_mp.bbox_min[2],
+        2.0,
+        1e-5,
+        1e-6,
+    );
+
+    let rotated = filleted
+        .rotate([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.5 * PI)
+        .expect("rotate");
+    let rot_mp = rotated.mass_properties().unwrap();
+    assert_close(
+        "rotated volume",
+        rot_mp.volume_mm3,
+        fil_mp.volume_mm3,
+        1e-4,
+        1e-6,
+    );
+    assert_close("rotated bbox_min[0]", rot_mp.bbox_min[0], -60.0, 1e-5, 1e-6);
+    assert_close("rotated bbox_max[1]", rot_mp.bbox_max[1], 100.0, 1e-5, 1e-6);
+
+    // Verify tessellation signed volume, binary STL volume, and STEP AP214 round-trip all agree!
+    let tess = filleted
+        .tessellate(0.02, 0.15, true, 1e-7)
+        .expect("tessellate");
+    let tess_vol = tess.signed_volume_mm3();
+    let stl_bytes = tess.to_binary_stl();
+    let stl_vol = binary_stl_signed_volume(&stl_bytes);
+    assert_close(
+        "tess vs B-rep volume",
+        tess_vol,
+        fil_mp.volume_mm3,
+        1.0,
+        5e-3,
+    );
+    assert_close("STL vs tess volume", stl_vol, tess_vol, 1e-2, 1e-4);
+
+    let step_bytes = filleted
+        .to_step_bytes(StepWriteSchema::Ap214Is, StepWriteUnit::Mm)
+        .expect("export STEP AP214");
+    let reimported = OcctShape::from_step_bytes(&step_bytes, true).expect("reimport STEP AP214");
+    assert_close(
+        "STEP roundtrip volume",
+        reimported.shape.mass_properties().unwrap().volume_mm3,
+        fil_mp.volume_mm3,
+        1e-3,
+        1e-6,
+    );
+}
+
+#[test]
+fn occt_multi_edge_fillet_and_chamfer_by_midpoints_and_indices() {
+    let box_shape = OcctShape::box_mm(30.0, 40.0, 20.0).unwrap();
+    let edges = box_shape.inspect_edges(0.05).unwrap();
+    assert_eq!(edges.len(), 12);
+
+    // Multi-edge fillet by midpoints (two vertical corners at x=30)
+    let fil_mid = box_shape
+        .fillet_edges_by_midpoints(&[[30.0, 0.0, 10.0], [30.0, 40.0, 10.0]], 1e-4, 2.5)
+        .expect("fillet 2 edges by midpoints");
+    assert!(fil_mid.is_valid().unwrap());
+    let exp_fil_vol = 30.0 * 40.0 * 20.0 - 2.0 * (1.0 - PI / 4.0) * 2.5 * 2.5 * 20.0;
+    assert_close(
+        "multi-edge midpoint fillet volume",
+        fil_mid.mass_properties().unwrap().volume_mm3,
+        exp_fil_vol,
+        1e-4,
+        1e-6,
+    );
+
+    // Multi-edge chamfer by midpoints (two vertical corners at x=0)
+    let ch_mid = box_shape
+        .chamfer_edges_by_midpoints(&[[0.0, 0.0, 10.0], [0.0, 40.0, 10.0]], 1e-4, 2.0)
+        .expect("chamfer 2 edges by midpoints");
+    assert!(ch_mid.is_valid().unwrap());
+    let exp_ch_vol = 30.0 * 40.0 * 20.0 - 2.0 * 0.5 * 2.0 * 2.0 * 20.0;
+    assert_close(
+        "multi-edge midpoint chamfer volume",
+        ch_mid.mass_properties().unwrap().volume_mm3,
+        exp_ch_vol,
+        1e-4,
+        1e-6,
+    );
+
+    // Multi-edge chamfer by indices (same two vertical corners at x=0)
+    let x0_vert_ids: Vec<u32> = edges
+        .iter()
+        .filter(|e| e.midpoint[0].abs() < 1e-5 && (e.midpoint[2] - 10.0).abs() < 1e-5)
+        .map(|e| e.edge_id)
+        .collect();
+    assert_eq!(x0_vert_ids.len(), 2);
+    let ch_idx = box_shape
+        .chamfer_edges_by_indices(&x0_vert_ids, 2.0)
+        .expect("chamfer 2 edges by indices");
+    assert!(ch_idx.is_valid().unwrap());
+    assert_close(
+        "multi-edge index chamfer volume",
+        ch_idx.mass_properties().unwrap().volume_mm3,
+        exp_ch_vol,
+        1e-4,
+        1e-6,
+    );
 }
