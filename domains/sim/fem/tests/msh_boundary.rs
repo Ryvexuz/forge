@@ -509,3 +509,179 @@ fn invalid_surface_triangles_are_rejected_but_still_skipped_by_mesh_readers() {
         Err(MshError::BoundaryRequiresV41("2.2".into()))
     );
 }
+
+/// 1-based number of the first line of `src` that equals `line`.
+fn line_no(src: &str, line: &str) -> usize {
+    src.lines().position(|l| l == line).unwrap() + 1
+}
+
+fn syntax(line: usize, message: &'static str) -> MshError {
+    MshError::Syntax { line, message }
+}
+
+#[test]
+fn repeated_sections_are_rejected_instead_of_dropping_their_elements() {
+    let opts = MshImportOptions::default();
+    let src = box_msh(&[]);
+    let baseline = read_msh_str_with(&src, opts).unwrap();
+    let [d, e, f] = TOP[1].map(|c| TAGS[c]);
+    let moved_line = format!("21 {d} {e} {f}");
+
+    // Triangle 21 moved out of the first section into a second $Elements section. The
+    // file still describes all four tagged triangles, so reading only the first section
+    // would silently return three.
+    let header = "$Elements\n5 12 1 99\n";
+    assert!(src.contains(header));
+    let mut moved = src
+        .replacen(header, "$Elements\n5 11 1 99\n", 1)
+        .replacen("2 5 2 2\n", "2 5 2 1\n", 1)
+        .replacen(&format!("{moved_line}\n"), "", 1);
+    moved.push_str(&format!(
+        "$Elements\n1 1 21 21\n2 5 2 1\n{moved_line}\n$EndElements\n"
+    ));
+    let second = moved.rfind("$Elements").unwrap();
+    let second_line = moved[..second].lines().count() + 1;
+    assert_eq!(
+        read_msh_str_with_boundary(&moved, opts),
+        Err(syntax(
+            second_line,
+            "repeated $Elements section (boundary import reads one)"
+        ))
+    );
+    // The mesh-only readers keep reading the first section; the tets are all there.
+    assert_eq!(read_msh_str_with(&moved, opts).as_ref(), Ok(&baseline));
+    // Without the second section the same first section imports one top triangle short,
+    // which is what the boundary reader must not return.
+    let first_only = &moved[..second];
+    let short = read_msh_str_with_boundary(first_only, opts).unwrap();
+    assert_eq!(short.surface(5).unwrap().triangles.len(), 1);
+
+    // A reversed duplicate of triangle 20 placed in a second section is not skipped either.
+    let [a, b, c] = TOP[0].map(|c| TAGS[c]);
+    let dup = format!("{src}$Elements\n1 1 50 50\n2 9 2 1\n50 {c} {b} {a}\n$EndElements\n");
+    assert_eq!(
+        read_msh_str_with_boundary(&dup, opts),
+        Err(syntax(
+            src.lines().count() + 1,
+            "repeated $Elements section (boundary import reads one)"
+        ))
+    );
+    assert_eq!(read_msh_str_with(&dup, opts).as_ref(), Ok(&baseline));
+
+    // A second $Nodes section (here moving nothing) is rejected the same way.
+    let nodes = format!("{src}$Nodes\n0 0 0 0\n$EndNodes\n");
+    assert_eq!(
+        read_msh_str_with_boundary(&nodes, opts),
+        Err(syntax(
+            src.lines().count() + 1,
+            "repeated $Nodes section (boundary import reads one)"
+        ))
+    );
+}
+
+#[test]
+fn block_dimension_must_match_element_type_in_boundary_mode() {
+    let opts = MshImportOptions::default();
+    let src = box_msh(&[]);
+    let baseline = read_msh_str_with(&src, opts).unwrap();
+    let mismatch = "element block dimension does not match its element type";
+    for (name, block, relabelled) in [
+        // Without the check this block of two top triangles was skipped as a "line" block.
+        ("triangles labelled 1D", "2 5 2 2", "1 5 2 2"),
+        ("triangles labelled 0D", "2 5 2 2", "0 5 2 2"),
+        ("tets labelled 2D", "3 1 4 6", "2 1 4 6"),
+        ("point labelled 1D", "0 3 15 1", "1 3 15 1"),
+        ("line labelled 2D", "1 2 1 1", "2 2 1 1"),
+        ("triangles labelled 4D", "2 5 2 2", "4 5 2 2"),
+    ] {
+        let bad = src.replacen(&format!("{block}\n"), &format!("{relabelled}\n"), 1);
+        assert_ne!(bad, src, "{name}");
+        assert_eq!(
+            read_msh_str_with_boundary(&bad, opts),
+            Err(syntax(line_no(&bad, relabelled), mismatch)),
+            "{name}"
+        );
+        // Mesh-only behavior is unchanged.
+        assert_eq!(
+            read_msh_str_with(&bad, opts).as_ref(),
+            Ok(&baseline),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn surface_entity_tags_must_be_positive_in_boundary_mode() {
+    let opts = MshImportOptions::default();
+    let src = box_msh(&[]);
+    let baseline = read_msh_str_with(&src, opts).unwrap();
+    for relabelled in ["2 0 2 2", "2 -5 2 2"] {
+        let bad = src.replacen("2 5 2 2\n", &format!("{relabelled}\n"), 1);
+        assert_eq!(
+            read_msh_str_with_boundary(&bad, opts),
+            Err(syntax(
+                line_no(&bad, relabelled),
+                "surface entity tag must be positive"
+            )),
+            "{relabelled}"
+        );
+        assert_eq!(read_msh_str_with(&bad, opts).as_ref(), Ok(&baseline));
+    }
+}
+
+#[test]
+fn huge_counts_fail_as_syntax_errors_without_large_allocations() {
+    let opts = MshImportOptions::default();
+    let src = box_msh(&[]);
+    let huge = u64::MAX.to_string();
+    let end_elements = line_no(&src, "$EndElements");
+    let end_nodes = line_no(&src, "$EndNodes");
+    let cases = [
+        (
+            "element block count",
+            "5 12 1 99".to_owned(),
+            format!("{huge} 12 1 99"),
+            syntax(end_elements - 1, "invalid element entity dimension"),
+        ),
+        (
+            "element total",
+            "5 12 1 99".to_owned(),
+            format!("5 {huge} 1 99"),
+            syntax(end_elements - 1, "element count does not match header"),
+        ),
+        (
+            "triangle block size",
+            "2 5 2 2".to_owned(),
+            format!("2 5 2 {huge}"),
+            syntax(end_elements - 1, "invalid element node tag"),
+        ),
+        (
+            "element block size beyond u64",
+            "2 5 2 2".to_owned(),
+            format!("2 5 2 {huge}0"),
+            syntax(line_no(&src, "2 5 2 2"), "invalid element block size"),
+        ),
+        (
+            "node total",
+            "1 9 13 999".to_owned(),
+            format!("1 {huge} 13 999"),
+            syntax(end_nodes - 1, "node count does not match header"),
+        ),
+        (
+            "node block size",
+            "3 1 0 9".to_owned(),
+            format!("3 1 0 {huge}"),
+            syntax(line_no(&src, "3 1 0 9") + 10, "invalid node tag"),
+        ),
+    ];
+    for (name, line, replacement, err) in cases {
+        let bad = src.replacen(&format!("\n{line}\n"), &format!("\n{replacement}\n"), 1);
+        assert_ne!(bad, src, "{name}");
+        assert_eq!(
+            read_msh_str_with_boundary(&bad, opts),
+            Err(err.clone()),
+            "{name}"
+        );
+        assert_eq!(read_msh_str_with(&bad, opts), Err(err), "{name}");
+    }
+}

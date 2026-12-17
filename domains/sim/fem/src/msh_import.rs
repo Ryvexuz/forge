@@ -189,7 +189,9 @@ pub fn read_msh_file_with_boundary(
 ///
 /// The mesh is built exactly as by [`read_msh_str_with`]. Each triangle must reference
 /// known node tags, be a face of exactly one tet, and not repeat another triangle's node
-/// set; other surface element types are rejected. Points and lines are skipped.
+/// set; other surface element types are rejected. Points and lines are skipped. The file
+/// must have one `$Nodes` and one `$Elements` section, every element block's dimension
+/// must match its element type, and triangle entity tags must be positive.
 pub fn read_msh_str_with_boundary(
     src: &str,
     options: MshImportOptions,
@@ -271,6 +273,9 @@ fn import(src: &str, options: MshImportOptions, boundary: bool) -> Result<Import
     if boundary && !v4 {
         return Err(MshError::BoundaryRequiresV41(version.to_owned()));
     }
+    if boundary {
+        reject_repeated_sections(&sections)?;
+    }
     let mut nodes = Tokens::new(find("Nodes")?);
     let mut elements = Tokens::new(find("Elements")?);
     let mut tag_tris = Vec::new();
@@ -345,6 +350,35 @@ fn import(src: &str, options: MshImportOptions, boundary: bool) -> Result<Import
         mesh: TetMesh::from_validated(mesh_nodes, tets)?,
         triangles,
     })
+}
+
+/// The boundary reader takes one `$MeshFormat`, `$Nodes` and `$Elements` section. Gmsh
+/// allows repeated sections, but the mesh-only readers use the first one, so merging the
+/// rest here could return triangles (or tets) outside the mesh the other readers build.
+/// Repeated sections are rejected instead of silently ignoring their elements.
+fn reject_repeated_sections(sections: &[Section<'_>]) -> Result<(), MshError> {
+    for (name, message) in [
+        (
+            "MeshFormat",
+            "repeated $MeshFormat section (boundary import reads one)",
+        ),
+        (
+            "Nodes",
+            "repeated $Nodes section (boundary import reads one)",
+        ),
+        (
+            "Elements",
+            "repeated $Elements section (boundary import reads one)",
+        ),
+    ] {
+        if let Some(second) = sections.iter().filter(|s| s.name == name).nth(1) {
+            return Err(MshError::Syntax {
+                line: second.first_line - 1,
+                message,
+            });
+        }
+    }
+    Ok(())
 }
 
 struct Section<'a> {
@@ -523,8 +557,10 @@ fn parse_nodes_v4(t: &mut Tokens<'_>) -> Result<Vec<(u64, Vec3)>, MshError> {
     Ok(out)
 }
 
-/// Parses 4.1 elements. With `triangles`, 3-node triangles are collected and other
-/// surface element types are rejected; without it, all lower-dimensional elements are skipped.
+/// Parses 4.1 elements. With `triangles` (boundary mode), every block's entity dimension
+/// must match its element type, 3-node triangles must sit on a positive surface entity tag
+/// and are collected, and other surface element types are rejected. Without it, all
+/// lower-dimensional elements are skipped as before.
 fn parse_elements_v4(
     t: &mut Tokens<'_>,
     mut triangles: Option<&mut Vec<TagTri>>,
@@ -541,15 +577,25 @@ fn parse_elements_v4(
         let ty = u32::try_from(t.uint("invalid element type")?)
             .map_err(|_| t.err("invalid element type"))?;
         let n = t.count("invalid element block size")?;
-        let per = if ty == GMSH_TET4 {
-            4
+        let (type_dim, per) = if ty == GMSH_TET4 {
+            (3, 4)
         } else if dim == 3 || OTHER_VOLUME_TYPES.contains(&ty) {
             return Err(MshError::UnsupportedVolumeElement { element_type: ty });
         } else {
-            nodes_per_lower_dim_element(ty).ok_or_else(|| t.err("unsupported element type"))?
+            lower_dim_element(ty).ok_or_else(|| t.err("unsupported element type"))?
         };
+        if triangles.is_some() && dim != type_dim {
+            // A triangle block labelled 1D (or a tet block labelled 2D) would otherwise be
+            // skipped or misfiled silently.
+            return Err(t.err("element block dimension does not match its element type"));
+        }
         let collect_tris = match triangles {
-            Some(_) if dim == 2 && ty == GMSH_TRI3 => true,
+            Some(_) if dim == 2 && ty == GMSH_TRI3 => {
+                if entity <= 0 {
+                    return Err(t.err("surface entity tag must be positive"));
+                }
+                true
+            }
             Some(_) if dim == 2 => {
                 return Err(MshError::UnsupportedBoundaryElement { element_type: ty });
             }
@@ -613,8 +659,8 @@ fn parse_elements_v2(t: &mut Tokens<'_>) -> Result<Vec<TagTet>, MshError> {
         } else if OTHER_VOLUME_TYPES.contains(&ty) {
             return Err(MshError::UnsupportedVolumeElement { element_type: ty });
         } else {
-            let per =
-                nodes_per_lower_dim_element(ty).ok_or_else(|| t.err("unsupported element type"))?;
+            let (_, per) =
+                lower_dim_element(ty).ok_or_else(|| t.err("unsupported element type"))?;
             for _ in 0..per {
                 t.uint("invalid element node tag")?;
             }
@@ -623,20 +669,20 @@ fn parse_elements_v2(t: &mut Tokens<'_>) -> Result<Vec<TagTet>, MshError> {
     Ok(tets)
 }
 
-/// Node counts of the 0D/1D/2D Gmsh element types that are skipped.
-fn nodes_per_lower_dim_element(ty: u32) -> Option<usize> {
+/// `(dimension, node count)` of the 0D/1D/2D Gmsh element types that are skipped.
+fn lower_dim_element(ty: u32) -> Option<(u64, usize)> {
     Some(match ty {
-        15 => 1, // point
-        1 => 2,  // 2-node line
-        8 => 3,  // 3-node line
-        26 => 4, // 4-node line
-        2 => 3,  // 3-node triangle
-        9 => 6,  // 6-node triangle
-        20 => 9, // 9-node incomplete triangle
-        21 => 10,
-        3 => 4,  // 4-node quadrangle
-        16 => 8, // 8-node quadrangle
-        10 => 9, // 9-node quadrangle
+        15 => (0, 1), // point
+        1 => (1, 2),  // 2-node line
+        8 => (1, 3),  // 3-node line
+        26 => (1, 4), // 4-node line
+        2 => (2, 3),  // 3-node triangle
+        9 => (2, 6),  // 6-node triangle
+        20 => (2, 9), // 9-node incomplete triangle
+        21 => (2, 10),
+        3 => (2, 4),  // 4-node quadrangle
+        16 => (2, 8), // 8-node quadrangle
+        10 => (2, 9), // 9-node quadrangle
         _ => return None,
     })
 }
