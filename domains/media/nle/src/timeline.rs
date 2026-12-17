@@ -12,7 +12,7 @@ pub enum TrackKind {
 pub type TrackId = u64;
 pub type ClipId = u64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResolutionTier {
     Full4K,
     Proxy720p,

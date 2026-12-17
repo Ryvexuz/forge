@@ -2,6 +2,9 @@ use crate::board::{
     Geom2D, Layer, PadLayers, PadShape, PcbBoard, ResolvedPad, check_finite, check_pos_finite,
     dist_point_point, geom_distance,
 };
+use crate::copper_zone::{
+    aabbs_electrically_connected, compute_board_zone_fills, spoke_connects_rect,
+};
 use crate::error::EdaError;
 use crate::schematic::NetId;
 
@@ -106,6 +109,13 @@ pub struct DrcReport {
     pub total_nets: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopperFeatureKind {
+    Standard,
+    ZoneRegion,
+    ZoneSpoke,
+}
+
 #[derive(Debug, Clone)]
 struct CopperFeature {
     net_id: Option<NetId>,
@@ -113,6 +123,7 @@ struct CopperFeature {
     geom: Geom2D,
     label: String,
     is_pad_idx: Option<usize>,
+    kind: CopperFeatureKind,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +263,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             geom,
             label,
             is_pad_idx: Some(pad_idx),
+            kind: CopperFeatureKind::Standard,
         });
     }
 
@@ -310,6 +322,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             geom,
             label: format!("trace #{idx} (net {})", trace.net_id.0),
             is_pad_idx: None,
+            kind: CopperFeatureKind::Standard,
         });
     }
 
@@ -381,6 +394,7 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             geom,
             label,
             is_pad_idx: None,
+            kind: CopperFeatureKind::Standard,
         });
     }
 
@@ -429,6 +443,73 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
             radius: hole.drill_mm * 0.5,
             label,
         });
+    }
+
+    // Copper zones (poured regions + thermal-relief spokes)
+    if !board.copper_zones.is_empty() {
+        let filled_zones = compute_board_zone_fills(board, true)?;
+        for (z_idx, (zone, filled)) in board.copper_zones.iter().zip(filled_zones).enumerate() {
+            let layers = match zone.layer {
+                Layer::TopCopper => PadLayers::TopOnly,
+                Layer::BottomCopper => PadLayers::BottomOnly,
+            };
+            for (r_idx, rect) in filled.regions.iter().enumerate() {
+                let geom = rect.to_geom();
+                let edge_clear = geom.min_edge_clearance(board.width_mm, board.height_mm);
+                if edge_clear < rules.min_edge_clearance_mm - DRC_EPS {
+                    violations.push(DrcViolation {
+                        kind: DrcViolationKind::BoardEdgeClearance,
+                        layer: Some(zone.layer),
+                        location_mm: geom.center(),
+                        measured_mm: edge_clear,
+                        required_mm: rules.min_edge_clearance_mm,
+                        detail: format!(
+                            "copper zone #{z_idx} region #{r_idx} (net {}) edge clearance {edge_clear:.4} mm < {:.4} mm",
+                            zone.net_id.0, rules.min_edge_clearance_mm
+                        ),
+                    });
+                }
+                copper.push(CopperFeature {
+                    net_id: Some(zone.net_id),
+                    layers,
+                    geom,
+                    label: format!(
+                        "copper zone #{z_idx} region #{r_idx} (net {})",
+                        zone.net_id.0
+                    ),
+                    is_pad_idx: None,
+                    kind: CopperFeatureKind::ZoneRegion,
+                });
+            }
+            for (s_idx, spoke) in filled.thermal_spokes.iter().enumerate() {
+                let geom = spoke.to_geom();
+                let edge_clear = geom.min_edge_clearance(board.width_mm, board.height_mm);
+                if edge_clear < rules.min_edge_clearance_mm - DRC_EPS {
+                    violations.push(DrcViolation {
+                        kind: DrcViolationKind::BoardEdgeClearance,
+                        layer: Some(zone.layer),
+                        location_mm: geom.center(),
+                        measured_mm: edge_clear,
+                        required_mm: rules.min_edge_clearance_mm,
+                        detail: format!(
+                            "copper zone #{z_idx} thermal spoke #{s_idx} (net {}) edge clearance {edge_clear:.4} mm < {:.4} mm",
+                            zone.net_id.0, rules.min_edge_clearance_mm
+                        ),
+                    });
+                }
+                copper.push(CopperFeature {
+                    net_id: Some(zone.net_id),
+                    layers,
+                    geom,
+                    label: format!(
+                        "copper zone #{z_idx} thermal spoke #{s_idx} (net {})",
+                        zone.net_id.0
+                    ),
+                    is_pad_idx: None,
+                    kind: CopperFeatureKind::ZoneSpoke,
+                });
+            }
+        }
     }
 
     // Keepout checks
@@ -626,7 +707,46 @@ pub fn run_drc(board: &PcbBoard, rules: &DesignRules) -> Result<DrcReport, EdaEr
                 if !share_layer {
                     continue;
                 }
-                if geom_distance(a.geom, b.geom) <= CONNECT_TOL_MM {
+                let connected = match (a.kind, b.kind, a.geom, b.geom) {
+                    (
+                        CopperFeatureKind::ZoneRegion,
+                        CopperFeatureKind::ZoneRegion,
+                        Geom2D::Rect {
+                            min: a_min,
+                            max: a_max,
+                        },
+                        Geom2D::Rect {
+                            min: b_min,
+                            max: b_max,
+                        },
+                    ) => aabbs_electrically_connected(a_min, a_max, b_min, b_max),
+                    (
+                        CopperFeatureKind::ZoneSpoke,
+                        CopperFeatureKind::ZoneRegion,
+                        Geom2D::Rect {
+                            min: s_min,
+                            max: s_max,
+                        },
+                        Geom2D::Rect {
+                            min: r_min,
+                            max: r_max,
+                        },
+                    )
+                    | (
+                        CopperFeatureKind::ZoneRegion,
+                        CopperFeatureKind::ZoneSpoke,
+                        Geom2D::Rect {
+                            min: r_min,
+                            max: r_max,
+                        },
+                        Geom2D::Rect {
+                            min: s_min,
+                            max: s_max,
+                        },
+                    ) => spoke_connects_rect(s_min, s_max, r_min, r_max),
+                    _ => geom_distance(a.geom, b.geom) <= CONNECT_TOL_MM,
+                };
+                if connected {
                     uf.union(i, j);
                 }
             }
