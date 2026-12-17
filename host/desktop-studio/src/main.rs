@@ -9,6 +9,17 @@ use desktop_studio::{
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--agent") {
+        if args.get(1).is_some_and(|arg| arg == "--help" || arg == "-h") {
+            println!("{}", desktop_studio::agent_stdio::USAGE);
+            return;
+        }
+        if let Err(err) = desktop_studio::agent_stdio::run_agent_stdio(&args[1..]) {
+            eprintln!("broadsword_studio: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|arg| arg == "--trails") {
         if args.len() != 2 || args[1].starts_with("--") {
             eprintln!("Usage: broadsword-studio --trails <trusted-local-directory>");
@@ -194,6 +205,7 @@ fn main() {
                 println!("broadsword-studio --cut <trusted-local-directory>\nEdit a Glass Orchard cut and export a new MOV.");
                 println!("broadsword-studio --mix <local-project.daw>\nOpen a four-strip recording for offline editing and export.");
                 println!("broadsword-studio --debug-rust <trusted-program> <source.rs>\nOpens a read-only preview. Select a line and click Break + Run to execute.");
+                println!("broadsword-studio --agent [--mcp] [--grant <scope>,...] [--out <dir>] [--max-commands <n>] [--deny <tool>]\nServe local JSON-RPC (MCP with --mcp) on stdin/stdout. Read-only unless granted. See --agent --help.");
                 println!(
                     "Usage: broadsword-studio [--level <path.bslevel>] [--obj <path.obj>] [--glb <path.glb>] [--session <path.bssession>] [--log-latency <path.csv>] [--analyze-latency <path.csv>] [--script <path.bs>] [--play] [--export-deliverables <dir>] [--package-game <dir>] [--smoke-frames <n>] [--corrupt-studio] [--assets <dir>]\nInteractive --session keeps a numbered recovery copy beside the project during edits. After interruption open that copy with --session."
                 );
