@@ -1,10 +1,16 @@
 //! Node 3.21: Weak-form PDE solver and coupled thermo-elasticity.
 
 pub mod config;
+mod coupled;
 pub mod solver;
 mod thermal_box;
 
 pub use thermal_box::{AxialRestraint, ThermalBox, ThermalStudy};
+
+pub use coupled::{
+    BoundaryFace, ConvectiveFace, CoupledThermalProblem, EnergyBalance, ThermalGeometry,
+    ThermalMaterial, ThermalSolution, WallCoupling, WallHeatFlux,
+};
 
 pub use config::{ConfigError, MultiPhysicsConfig};
 pub use solver::{
