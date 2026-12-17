@@ -250,3 +250,86 @@ fn tutorial_edit_invalidation_history_and_fresh_process() {
         );
     }
 }
+
+#[test]
+fn matrix_literals_run_in_sim_and_publish_csv_svg_to_asset_db() {
+    let mut app = App::new_cpu_preview();
+    app.select_studio(StudioId::SimAnalysis);
+    let mut db = asset_db::AssetDb::new();
+    assert!(app.publish_notebook_output(&mut db).is_err());
+    assert_eq!(db.asset_count(), 0);
+
+    let dir = scratch::create_dir(foundation::native::resolve_scratch_dir(None), "simdb");
+    let path = dir.join("spectra.book");
+    // `;` inside a literal is a row separator, not a second Sim statement.
+    fs::write(
+        &path,
+        "schema=matrix-notebook-v1\n\
+         %% data plot=y\n\
+         A = [1 2; 3 4]; x = A(:, 2)'\n\
+         y = [x 5 6] .^ 2\n\
+         %% spectrum plot=m\n\
+         s = fft(y)\n\
+         m = abs(s(1, :))\n",
+    )
+    .unwrap();
+    app.open_notebook(&path).unwrap();
+    let doc = app.notebook_output().expect("notebook ran");
+    assert_eq!(doc.value("y").unwrap().data, [4., 16., 25., 36.]);
+    // DFT of [4 16 25 36]: X0 = 81, X2 = 4 - 16 + 25 - 36 = -23.
+    assert!((doc.value("m").unwrap().data[0] - 81.).abs() < 1e-10);
+    assert!((doc.value("m").unwrap().data[2] - 23.).abs() < 1e-10);
+
+    let published = app.publish_notebook_output(&mut db).unwrap();
+    assert_eq!(published.csv_uri, "notebook://spectra/values.csv");
+    assert_eq!(
+        published.svg_uris,
+        [
+            "notebook://spectra/data.svg",
+            "notebook://spectra/spectrum.svg"
+        ]
+    );
+    // Persist and reload the store, then read everything back from disk.
+    let store = dir.join("assets");
+    db.save_to_dir(&store).unwrap();
+    let loaded = asset_db::AssetDb::load_from_dir(&store).unwrap();
+    assert_eq!(loaded.asset_count(), 3);
+
+    let csv_rec = loaded.get_by_uri(&published.csv_uri).unwrap();
+    assert_eq!(csv_rec.kind, asset_db::AssetKind::Generic);
+    assert_eq!(csv_rec.metadata["format"], "csv");
+    assert_eq!(csv_rec.metadata["variables"], "5");
+    let csv = std::str::from_utf8(&csv_rec.payload).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some("variable,row,col,value"));
+    let mut rows = 0;
+    for line in lines {
+        let f: Vec<&str> = line.split(',').collect();
+        let value = doc.value(f[0]).unwrap();
+        let (r, c): (usize, usize) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+        let v: f64 = f[3].parse().unwrap();
+        assert_eq!(v, value.data[(r - 1) * value.cols + c - 1], "{line}");
+        rows += 1;
+    }
+    assert_eq!(rows, 4 + 2 + 4 + 8 + 4);
+    assert!(csv.contains("\nA,2,1,3\n") && csv.contains("\ny,1,4,36\n"));
+
+    for (uri, cell) in published.svg_uris.iter().zip(["data", "spectrum"]) {
+        let rec = loaded.get_by_uri(uri).unwrap();
+        assert_eq!(rec.metadata["format"], "svg");
+        assert_eq!(rec.metadata["cell"], cell);
+        let svg = std::str::from_utf8(&rec.payload).unwrap();
+        assert_eq!(svg, doc.plot(cell).unwrap().svg);
+        assert!(svg.starts_with("<svg") && svg.contains("<polyline"));
+    }
+
+    // Republishing identical outputs does not bump versions.
+    let before = db.get_by_uri(&published.csv_uri).unwrap().version;
+    app.publish_notebook_output(&mut db).unwrap();
+    assert_eq!(db.get_by_uri(&published.csv_uri).unwrap().version, before);
+    // An edit invalidates the outputs, so nothing new can be published.
+    click(&mut app, 888, 690);
+    app.handle_event(E::TextChar('x')).unwrap();
+    assert!(app.notebook_output().is_none());
+    assert!(app.publish_notebook_output(&mut db).is_err());
+}

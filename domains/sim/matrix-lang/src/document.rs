@@ -227,4 +227,36 @@ impl NotebookDocument {
     pub fn plot(&self, cell: &str) -> Option<&Plot> {
         self.outputs.plots.get(cell)
     }
+
+    /// Final variable bindings of the last successful run, sorted by name.
+    pub fn values(&self) -> impl Iterator<Item = (&str, &Matrix)> {
+        self.outputs.values.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Plots of the last successful run, keyed by cell name in sorted order.
+    pub fn plots(&self) -> impl Iterator<Item = (&str, &Plot)> {
+        self.outputs.plots.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Long-format CSV of every output value: header `variable,row,col,value`,
+    /// then one line per element with 1-based `row`/`col`, variables sorted by
+    /// name and elements in row-major order. Values use Rust's shortest
+    /// round-trip `f64` formatting. `None` until a run has succeeded.
+    #[must_use]
+    pub fn outputs_csv(&self) -> Option<String> {
+        if self.outputs.values.is_empty() {
+            return None;
+        }
+        let mut csv = String::from("variable,row,col,value\n");
+        for (name, m) in &self.outputs.values {
+            for (k, v) in m.data.iter().enumerate() {
+                csv.push_str(&format!(
+                    "{name},{},{},{v}\n",
+                    k / m.cols + 1,
+                    k % m.cols + 1
+                ));
+            }
+        }
+        Some(csv)
+    }
 }

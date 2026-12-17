@@ -4,9 +4,10 @@ use crate::{
     DesktopStudioApp, audio_mix::local, modes_ui::ModeUiAction, studio_shell::StudioMode,
     win32_host::HostEvent as Event,
 };
+use asset_db::{AssetDb, AssetKind};
 use matrix_lang::NotebookDocument;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -266,12 +267,70 @@ impl Editor {
     }
 }
 
+// Matrix Lang's own splitter, so `[1 2; 3 4]` rows are not statements.
 fn statements(lines: &[String]) -> impl Iterator<Item = &str> {
-    lines
-        .iter()
-        .flat_map(|line| line.split('#').next().expect("first segment").split(';'))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    lines.iter().flat_map(|line| matrix_lang::statements(line))
+}
+
+/// AssetDb URIs written by [`publish_notebook`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotebookPublication {
+    /// `notebook://<name>/values.csv`, see [`NotebookDocument::outputs_csv`].
+    pub csv_uri: String,
+    /// `notebook://<name>/<cell>.svg` for every plotted cell, in cell-name order.
+    pub svg_uris: Vec<String>,
+}
+
+/// Publish the outputs of a successfully run notebook into `db`: one long-format
+/// CSV of every variable and one SVG per plot, all as `AssetKind::Generic` with a
+/// declared `format`. `name` is reduced to `[A-Za-z0-9_-]`. Republishing the same
+/// outputs leaves record versions unchanged.
+pub fn publish_notebook(
+    doc: &NotebookDocument,
+    name: &str,
+    db: &mut AssetDb,
+) -> Result<NotebookPublication, String> {
+    let csv = doc.outputs_csv().ok_or("Run All first")?;
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.is_empty() {
+        return Err("Notebook name is empty".into());
+    }
+    let meta = |format: &str| {
+        BTreeMap::from([
+            ("engine".to_owned(), "matrix-lang".to_owned()),
+            ("format".to_owned(), format.to_owned()),
+            ("notebook".to_owned(), name.clone()),
+        ])
+    };
+    let mut csv_meta = meta("csv");
+    csv_meta.insert("variables".into(), doc.values().count().to_string());
+    let csv_uri = format!("notebook://{name}/values.csv");
+    db.upsert(&csv_uri, AssetKind::Generic, csv.into_bytes(), csv_meta);
+    let mut svg_uris = Vec::new();
+    for (cell, plot) in doc.plots() {
+        let mut svg_meta = meta("svg");
+        svg_meta.insert("cell".into(), cell.to_owned());
+        svg_meta.insert("width".into(), plot.width.to_string());
+        svg_meta.insert("height".into(), plot.height.to_string());
+        let uri = format!("notebook://{name}/{cell}.svg");
+        db.upsert(
+            &uri,
+            AssetKind::Generic,
+            plot.svg.as_bytes().to_vec(),
+            svg_meta,
+        );
+        svg_uris.push(uri);
+    }
+    Ok(NotebookPublication { csv_uri, svg_uris })
 }
 
 impl DesktopStudioApp {
@@ -308,6 +367,20 @@ impl DesktopStudioApp {
     pub fn notebook_output(&self) -> Option<&NotebookDocument> {
         self.require_sim().ok()?;
         self.notebook.as_ref()?.output.as_ref()
+    }
+
+    /// Optional: publish the current notebook's outputs (CSV values and SVG
+    /// plots) into `db`, named after the notebook file stem. Nothing is
+    /// published unless the current revision ran successfully.
+    pub fn publish_notebook_output(&self, db: &mut AssetDb) -> Result<NotebookPublication, String> {
+        let doc = self.notebook_output().ok_or("Run All first")?;
+        let ed = self.notebook.as_ref().ok_or("No notebook open")?;
+        let stem = ed
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        publish_notebook(doc, &stem, db)
     }
 
     pub(super) fn notebook_action(&mut self, action: A) -> Result<(), String> {
