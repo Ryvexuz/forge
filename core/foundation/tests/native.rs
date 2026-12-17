@@ -1,7 +1,9 @@
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use foundation::native::BROADSWORD_SDK_PREFIX_ENV;
 use foundation::native::{
-    BRIDGES_SUBDIR, BROADSWORD_SDK_PREFIX_ENV, CONFIG_FILE, FORGE_ALLOW_HARNESS_CONFIG_ENV,
-    FORGE_NATIVE_ROOT_ENV, FORGE_SCRATCH_DIR_ENV, HARNESS_CONFIG_FILE, NativeError, NativeLib,
-    NativeLocator, find_config, find_config_with_env, parse_flat_toml, resolve_bridge_dir_with_env,
+    BRIDGES_SUBDIR, CONFIG_FILE, FORGE_ALLOW_HARNESS_CONFIG_ENV, FORGE_NATIVE_ROOT_ENV,
+    FORGE_SCRATCH_DIR_ENV, HARNESS_CONFIG_FILE, NativeError, NativeLib, NativeLocator, find_config,
+    find_config_with_env, parse_flat_toml, resolve_bridge_dir_with_env,
     resolve_from_manifest_or_cwd, resolve_scratch_dir_with_env, resolve_under_root,
     resolve_with_env, validate_relative_path,
 };
