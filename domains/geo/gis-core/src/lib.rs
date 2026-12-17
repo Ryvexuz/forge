@@ -1,11 +1,17 @@
 //! Broadsword GIS core (`groups/geo/gis-core`, Node 3.24).
 
+pub mod facade;
 pub mod gdal_native;
 pub mod osm;
 pub mod proj;
 pub mod proj_native;
 pub mod raster;
 pub mod spatial;
+
+pub use facade::{
+    CrsInfo, CrsTransform, GeoBounds, GeoFeature, GeoGeometry, GeoLayer, GeoRaster, GeoVector,
+    GisError,
+};
 
 pub use osm::{OsmDataset, OsmNode, OsmWay};
 pub use proj::{

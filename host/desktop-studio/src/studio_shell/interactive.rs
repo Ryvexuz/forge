@@ -2719,6 +2719,7 @@ pub struct StudioInteractiveState {
     pub media: MediaStudioState,
     pub eda: EdaStudioState,
     pub sim: SimStudioState,
+    pub sim_suite: crate::sim_suite_panel::SimSuitePanel,
     pub motor: crate::motor_panel::MotorPanel,
 }
 

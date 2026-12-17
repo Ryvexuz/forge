@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="broadsword-gis-core-fixture-gen">
+  <node id="1001" version="1" lat="46.7799847" lon="-121.7456103"/>
+  <node id="1002" version="1" lat="46.7804718" lon="-121.7420227"/>
+  <node id="1003" version="1" lat="46.7811286" lon="-121.7379201"/>
+  <node id="1004" version="1" lat="46.7807326" lon="-121.7338421"/>
+  <node id="1005" version="1" lat="46.7798101" lon="-121.7297766"/>
+  <node id="1006" version="1" lat="46.7790572" lon="-121.7251963"/>
+  <node id="1007" version="1" lat="46.7811286" lon="-121.7379201"/>
+  <node id="1008" version="1" lat="46.7833980" lon="-121.7368452"/>
+  <node id="1009" version="1" lat="46.7854807" lon="-121.7347527"/>
+  <node id="1010" version="1" lat="46.7879623" lon="-121.7369939"/>
+  <node id="1011" version="1" lat="46.7904071" lon="-121.7359147"/>
+  <node id="1012" version="1" lat="46.7910722" lon="-121.7325776"/>
+  <node id="1013" version="1" lat="46.7833980" lon="-121.7368452"/>
+  <node id="1014" version="1" lat="46.7848325" lon="-121.7396219"/>
+  <node id="1015" version="1" lat="46.7869631" lon="-121.7418715"/>
+  <node id="1016" version="1" lat="46.7890852" lon="-121.7433550"/>
+  <node id="1017" version="1" lat="46.7920766" lon="-121.7282104"/>
+  <node id="1018" version="1" lat="46.7889301" lon="-121.7293065"/>
+  <node id="1019" version="1" lat="46.7856109" lon="-121.7306620"/>
+  <node id="1020" version="1" lat="46.7822719" lon="-121.7302296"/>
+  <node id="1021" version="1" lat="46.7787489" lon="-121.7290352"/>
+  <node id="1022" version="1" lat="46.7769860" lon="-121.7283104"/>
+  <node id="1023" version="1" lat="46.7782191" lon="-121.7446296"/>
+  <node id="1024" version="1" lat="46.7785054" lon="-121.7387478"/>
+  <node id="1025" version="1" lat="46.7786160" lon="-121.7328700"/>
+  <node id="1026" version="1" lat="46.7787489" lon="-121.7290352"/>
+  <node id="1027" version="1" lat="46.7776480" lon="-121.7247187"/>
+  <node id="1028" version="1" lat="46.7809616" lon="-121.7386904"/>
+  <node id="1029" version="1" lat="46.7809447" lon="-121.7371581"/>
+  <node id="1030" version="1" lat="46.7818219" lon="-121.7371375"/>
+  <node id="1031" version="1" lat="46.7818388" lon="-121.7386699"/>
+  <node id="1032" version="1" lat="46.7824129" lon="-121.7429993"/>
+  <node id="1033" version="1" lat="46.7827244" lon="-121.7394156"/>
+  <node id="1034" version="1" lat="46.7844732" lon="-121.7388638"/>
+  <node id="1035" version="1" lat="46.7843371" lon="-121.7424436"/>
+  <node id="1036" version="1" lat="46.7904071" lon="-121.7359147">
+    <tag k="name" v="Panorama Point"/>
+    <tag k="natural" v="peak"/>
+    <tag k="ele" v="2091.5"/>
+  </node>
+  <node id="1037" version="1" lat="46.7822719" lon="-121.7302296">
+    <tag k="name" v="Myrtle Falls"/>
+    <tag k="waterway" v="waterfall"/>
+    <tag k="tourism" v="viewpoint"/>
+  </node>
+  <way id="2001" version="1">
+    <nd ref="1001"/>
+    <nd ref="1002"/>
+    <nd ref="1003"/>
+    <nd ref="1004"/>
+    <nd ref="1005"/>
+    <nd ref="1006"/>
+    <tag k="name" v="Paradise Valley Rd"/>
+    <tag k="highway" v="secondary"/>
+    <tag k="surface" v="asphalt"/>
+  </way>
+  <way id="2002" version="1">
+    <nd ref="1007"/>
+    <nd ref="1008"/>
+    <nd ref="1009"/>
+    <nd ref="1010"/>
+    <nd ref="1011"/>
+    <nd ref="1012"/>
+    <tag k="name" v="Skyline Trail"/>
+    <tag k="highway" v="path"/>
+    <tag k="sac_scale" v="mountain_hiking"/>
+  </way>
+  <way id="2003" version="1">
+    <nd ref="1013"/>
+    <nd ref="1014"/>
+    <nd ref="1015"/>
+    <nd ref="1016"/>
+    <tag k="name" v="Glacier Vista Spur"/>
+    <tag k="highway" v="track"/>
+  </way>
+  <way id="2004" version="1">
+    <nd ref="1017"/>
+    <nd ref="1018"/>
+    <nd ref="1019"/>
+    <nd ref="1020"/>
+    <nd ref="1021"/>
+    <nd ref="1022"/>
+    <tag k="name" v="Edith Creek"/>
+    <tag k="waterway" v="stream"/>
+  </way>
+  <way id="2005" version="1">
+    <nd ref="1023"/>
+    <nd ref="1024"/>
+    <nd ref="1025"/>
+    <nd ref="1026"/>
+    <nd ref="1027"/>
+    <tag k="name" v="Paradise River"/>
+    <tag k="waterway" v="river"/>
+  </way>
+  <way id="2006" version="1">
+    <nd ref="1028"/>
+    <nd ref="1029"/>
+    <nd ref="1030"/>
+    <nd ref="1031"/>
+    <nd ref="1028"/>
+    <tag k="name" v="Paradise Inn"/>
+    <tag k="building" v="hotel"/>
+    <tag k="tourism" v="alpine_hut"/>
+  </way>
+  <way id="2007" version="1">
+    <nd ref="1032"/>
+    <nd ref="1033"/>
+    <nd ref="1034"/>
+    <nd ref="1035"/>
+    <nd ref="1032"/>
+    <tag k="name" v="Paradise Alpine Meadow"/>
+    <tag k="natural" v="meadow"/>
+  </way>
+</osm>
