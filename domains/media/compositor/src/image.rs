@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use foundation::f16::f16_to_f32;
 use mediaio::exr::{
     ExrBounds, ExrChannel, ExrCompression, ExrImage, ExrLayer, ExrLayout, ExrSamples,
 };
@@ -543,7 +544,7 @@ pub fn decode_exr_with_limits(
         };
         let vals: Vec<f32> = match &ch.samples {
             ExrSamples::F32Bits(bits) => bits.iter().copied().map(f32::from_bits).collect(),
-            ExrSamples::F16Bits(bits) => bits.iter().copied().map(f16_bits_to_f32).collect(),
+            ExrSamples::F16Bits(bits) => bits.iter().copied().map(f16_to_f32).collect(),
             ExrSamples::U32(_) => {
                 return Err(ImageError::CorruptExr(format!(
                     "unsupported u32 sample format in channel '{}'",
@@ -578,30 +579,4 @@ pub fn decode_exr_with_limits(
     };
     img.validate()?;
     Ok(img)
-}
-
-#[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = (bits >> 10) & 0x1f;
-    let frac = u32::from(bits & 0x03ff);
-    if exp == 0 {
-        if frac == 0 {
-            f32::from_bits(sign)
-        } else {
-            let mut e = 127_i32 - 14;
-            let mut m = frac;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
-        }
-    } else if exp == 31 {
-        f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
-    } else {
-        let e = u32::from(exp) + (127 - 15);
-        f32::from_bits(sign | (e << 23) | (frac << 13))
-    }
 }
