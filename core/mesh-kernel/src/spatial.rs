@@ -519,3 +519,187 @@ pub fn gjk_epa_contact_convex_hulls(
         }),
     }
 }
+
+/// Selects which implementation answers [`MeshSpatialBackend`] queries.
+///
+/// `Parry` is the default and is exactly the pre-existing [`SpatialMeshQuery`]
+/// (`parry3d::shape::TriMesh`) path. `FoundationBvh` is the Broadsword-owned
+/// [`crate::spatial_bvh::FoundationBvhSpatialBackend`] built on
+/// `foundation::bvh::DBvh`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SpatialBackendKind {
+    #[default]
+    Parry,
+    FoundationBvh,
+}
+
+impl SpatialBackendKind {
+    /// Builds a backend of this kind from a half-edge mesh.
+    pub fn build_from_mesh(
+        self,
+        mesh: &Mesh,
+        oriented: bool,
+    ) -> Result<Box<dyn MeshSpatialBackend>, SpatialQueryError> {
+        Ok(match self {
+            Self::Parry => Box::new(SpatialMeshQuery::from_mesh_with_oriented(mesh, oriented)?),
+            Self::FoundationBvh => Box::new(
+                crate::spatial_bvh::FoundationBvhSpatialBackend::from_mesh_with_oriented(
+                    mesh, oriented,
+                )?,
+            ),
+        })
+    }
+
+    /// Builds a backend of this kind from `f64` vertices and triangle indices.
+    pub fn build_from_triangles_f64(
+        self,
+        vertices: &[Vec3],
+        triangles: &[[usize; 3]],
+        oriented: bool,
+    ) -> Result<Box<dyn MeshSpatialBackend>, SpatialQueryError> {
+        Ok(match self {
+            Self::Parry => Box::new(SpatialMeshQuery::from_triangles_f64(
+                vertices, triangles, oriented,
+            )?),
+            Self::FoundationBvh => Box::new(
+                crate::spatial_bvh::FoundationBvhSpatialBackend::from_triangles_f64(
+                    vertices, triangles, oriented,
+                )?,
+            ),
+        })
+    }
+
+    /// Builds a backend of this kind from `f32` positions and `u32` triangle indices.
+    pub fn build_from_triangles_f32(
+        self,
+        vertices: &[[f32; 3]],
+        triangles: &[[u32; 3]],
+        oriented: bool,
+    ) -> Result<Box<dyn MeshSpatialBackend>, SpatialQueryError> {
+        Ok(match self {
+            Self::Parry => Box::new(SpatialMeshQuery::from_triangles_f32(
+                vertices, triangles, oriented,
+            )?),
+            Self::FoundationBvh => Box::new(
+                crate::spatial_bvh::FoundationBvhSpatialBackend::from_triangles_f32(
+                    vertices, triangles, oriented,
+                )?,
+            ),
+        })
+    }
+}
+
+/// Broadsword-owned triangle-mesh spatial query interface.
+///
+/// Callers that only need closest-point, containment, raycast and AABB-overlap
+/// queries should depend on this trait rather than on a concrete backend, so the
+/// third-party `parry3d` implementation can be swapped for
+/// [`crate::spatial_bvh::FoundationBvhSpatialBackend`] without touching them.
+///
+/// Semantics shared by every backend:
+/// * `solid` is accepted for API compatibility; triangle meshes have no solid
+///   interior in 3D, so it does not change the projected point.
+/// * For meshes built `oriented`, `is_inside` / `contains_point` use outward
+///   angle-weighted pseudo-normals (face, edge and vertex). Otherwise a point is
+///   "inside" only when it lies on the surface.
+/// * `project_point_with_max_dist` returns `None` for negative or non-finite
+///   `max_dist` and for hits whose distance is not strictly below it.
+/// * `cast_ray` returns `None` for non-finite input, negative `max_toi`, or a
+///   (near-)zero direction; a non-finite `max_toi` means unbounded. Hits must be
+///   strictly closer than `max_toi`. The normal faces the ray origin's side.
+pub trait MeshSpatialBackend: Send + Sync {
+    /// Which implementation this is.
+    fn kind(&self) -> SpatialBackendKind;
+
+    /// Number of triangles in the mesh.
+    fn triangle_count(&self) -> usize;
+
+    /// Closest point on the mesh to `point`.
+    fn project_point(&self, point: Vec3, solid: bool) -> PointProjectionHit;
+
+    /// Closest point on the mesh to `point` if it is strictly within `max_dist`.
+    fn project_point_with_max_dist(
+        &self,
+        point: Vec3,
+        solid: bool,
+        max_dist: f64,
+    ) -> Option<PointProjectionHit>;
+
+    /// Signed (oriented mesh, `!solid`) or unsigned distance from `point` to the mesh.
+    fn distance_to_point(&self, point: Vec3, solid: bool) -> f64 {
+        let hit = self.project_point(point, solid);
+        if solid || !hit.is_inside {
+            hit.distance
+        } else {
+            -hit.distance
+        }
+    }
+
+    /// Solid containment for oriented meshes, on-surface test otherwise.
+    fn contains_point(&self, point: Vec3) -> bool;
+
+    /// Closest ray hit with the given face culling.
+    fn cast_ray(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_toi: f64,
+        solid: bool,
+        culling: RayCulling,
+    ) -> Option<RayIntersectionHit>;
+
+    /// Sorted, deduplicated IDs of triangles whose AABBs overlap `[min, max]` (inclusive).
+    fn query_aabb(&self, min: Vec3, max: Vec3) -> Vec<u32>;
+}
+
+/// The `parry3d`-backed [`MeshSpatialBackend`] (the default, [`SpatialBackendKind::Parry`]).
+pub type ParrySpatialBackend = SpatialMeshQuery;
+
+impl MeshSpatialBackend for SpatialMeshQuery {
+    fn kind(&self) -> SpatialBackendKind {
+        SpatialBackendKind::Parry
+    }
+
+    fn triangle_count(&self) -> usize {
+        SpatialMeshQuery::triangle_count(self)
+    }
+
+    fn project_point(&self, point: Vec3, solid: bool) -> PointProjectionHit {
+        SpatialMeshQuery::project_point(self, point, solid)
+    }
+
+    fn project_point_with_max_dist(
+        &self,
+        point: Vec3,
+        solid: bool,
+        max_dist: f64,
+    ) -> Option<PointProjectionHit> {
+        SpatialMeshQuery::project_point_with_max_dist(self, point, solid, max_dist)
+    }
+
+    fn distance_to_point(&self, point: Vec3, solid: bool) -> f64 {
+        SpatialMeshQuery::distance_to_point(self, point, solid)
+    }
+
+    fn contains_point(&self, point: Vec3) -> bool {
+        SpatialMeshQuery::contains_point(self, point)
+    }
+
+    fn cast_ray(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_toi: f64,
+        solid: bool,
+        culling: RayCulling,
+    ) -> Option<RayIntersectionHit> {
+        SpatialMeshQuery::cast_ray(self, origin, dir, max_toi, solid, culling)
+    }
+
+    fn query_aabb(&self, min: Vec3, max: Vec3) -> Vec<u32> {
+        let mut ids = self.intersect_aabb(min, max);
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
