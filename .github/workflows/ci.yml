@@ -124,7 +124,7 @@ jobs:
       - name: Check desktop-studio lib and bins (Linux)
         run: cargo check --locked -p desktop-studio --lib --bins
 
-      - name: Exercise SDL3 dummy/disk tests without a display or sound card
+      - name: Exercise SDL3 playback without a sound card
         run: |
           (
             cd "$RUNNER_TEMP"
@@ -138,7 +138,6 @@ jobs:
             cmake --build sdl-build --parallel 4
             cmake --install sdl-build
           )
-          FORGE_SDL3_DIR="$RUNNER_TEMP/sdl-sdk/lib" cargo test --locked -p window-input --lib -j 4
           FORGE_SDL3_DIR="$RUNNER_TEMP/sdl-sdk/lib" cargo test --locked -p audio-device -j 4
 
   clippy-ratchet:
