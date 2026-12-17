@@ -228,6 +228,24 @@ fn replay_same_inputs_identical() {
             "grandchild pipe retention must return ProcessFailure, got {hang_res:?}"
         );
     }
+    #[cfg(unix)]
+    {
+        let sh_exe = std::path::Path::new("/bin/sh");
+        let args_hang = ["-c", "sleep 3 & exit 0"];
+        let args_ok = ["-c", "exit 0"];
+        let hang_t0 = Instant::now();
+        let hang_res =
+            compare_probe_streams(sh_exe, &args_hang, &args_ok, &crate_root, 1, 2, &settings);
+        let hang_elapsed = hang_t0.elapsed();
+        assert!(
+            matches!(hang_res, Err(PhysicsError::ProcessFailure { .. })),
+            "grandchild pipe retention must return ProcessFailure, got {hang_res:?}"
+        );
+        assert!(
+            hang_elapsed < std::time::Duration::from_secs(5),
+            "grandchild pipe retention recovery must not hang (took {hang_elapsed:?})"
+        );
+    }
 
     let elapsed = t0.elapsed().as_secs_f64();
     println!(
