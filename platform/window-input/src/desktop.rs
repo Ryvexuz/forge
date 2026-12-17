@@ -101,7 +101,9 @@ mod imp {
     use super::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
     use crate::events::MouseButton;
     use crate::latency::{Clock, QpcClock};
-    use crate::pen::{PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_tilt, is_promoted_pen};
+    use crate::pen::{
+        PenPhase, PenSample, PenTimeSource, decode_pen_pressure, decode_pen_tilt, is_promoted_pen,
+    };
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::marker::PhantomData;
@@ -242,6 +244,7 @@ mod imp {
         fn IsIconic(hwnd: Hwnd) -> i32;
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetAsyncKeyState(vk: i32) -> i16;
+        fn GetFocus() -> Hwnd;
         fn GetForegroundWindow() -> Hwnd;
         fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
         fn GetMessageExtraInfo() -> isize;
@@ -384,7 +387,11 @@ mod imp {
         if unsafe { ScreenToClient(hwnd, &mut point) } == 0 {
             return None;
         }
-        sample.phase = if msg == WM_POINTERDOWN { PenPhase::Down } else { PenPhase::Move };
+        sample.phase = if msg == WM_POINTERDOWN {
+            PenPhase::Down
+        } else {
+            PenPhase::Move
+        };
         sample.x = point.x;
         sample.y = point.y;
         sample.pressure = if info.pen_mask & PEN_MASK_PRESSURE != 0 {
@@ -471,8 +478,15 @@ mod imp {
                     let known = unsafe { GetPointerType(id, &mut ptype) } != 0;
                     if msg == WM_POINTERCAPTURECHANGED || !known || ptype == PT_PEN {
                         let mut sample = PenSample {
-                            id, phase: PenPhase::Cancel, x: 0, y: 0, pressure: 0.0,
-                            tilt_x: 0, tilt_y: 0, t0_us: dispatch, source: PenTimeSource::DispatchQpc,
+                            id,
+                            phase: PenPhase::Cancel,
+                            x: 0,
+                            y: 0,
+                            pressure: 0.0,
+                            tilt_x: 0,
+                            tilt_y: 0,
+                            t0_us: dispatch,
+                            source: PenTimeSource::DispatchQpc,
                         };
                         if known && ptype == PT_PEN {
                             if msg == WM_POINTERUP {
@@ -780,6 +794,11 @@ mod imp {
             self.state.close_requested.store(false, Ordering::SeqCst);
         }
 
+        pub fn has_focus(&self) -> bool {
+            // SAFETY: `GetFocus` and `GetForegroundWindow` have no pointer preconditions.
+            unsafe { GetFocus() == self.hwnd && GetForegroundWindow() == self.hwnd }
+        }
+
         pub fn is_foreground_key_down(&self, vk: i32) -> bool {
             // SAFETY: `GetForegroundWindow` and `GetAsyncKeyState` have no pointer preconditions.
             unsafe {
@@ -788,7 +807,11 @@ mod imp {
         }
 
         pub fn pump_events(&mut self) -> Vec<DesktopEvent> {
-            let filter_hwnd = if self.global_message_pump { 0 } else { self.hwnd };
+            let filter_hwnd = if self.global_message_pump {
+                0
+            } else {
+                self.hwnd
+            };
             // SAFETY: `msg` is initialized and `self.hwnd` is a live window owned by this thread.
             unsafe {
                 let mut msg = Msg::default();
@@ -894,11 +917,23 @@ mod imp {
                 fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
             }
             let window = DesktopWindow::open(
-                "Pen input test", 320, 280, DesktopPlacement::OffScreen, DesktopWindowOptions::default(),
-            ).unwrap();
+                "Pen input test",
+                320,
+                280,
+                DesktopPlacement::OffScreen,
+                DesktopWindowOptions::default(),
+            )
+            .unwrap();
             let sample = PenSample {
-                id: 7, phase: PenPhase::Cancel, x: 0, y: 0, pressure: 0.0,
-                tilt_x: 0, tilt_y: 0, t0_us: 320, source: PenTimeSource::DispatchQpc,
+                id: 7,
+                phase: PenPhase::Cancel,
+                x: 0,
+                y: 0,
+                pressure: 0.0,
+                tilt_x: 0,
+                tilt_y: 0,
+                t0_us: 320,
+                source: PenTimeSource::DispatchQpc,
             };
             let decode = |flags| {
                 let mut point = Point { x: 33, y: 145 };
@@ -906,16 +941,32 @@ mod imp {
                 assert_ne!(unsafe { ClientToScreen(window.hwnd(), &mut point) }, 0);
                 assert_ne!((point.x, point.y), (33, 145));
                 let info = PointerPenInfo {
-                    pointer_info: PointerInfo { pt_pixel: point, pointer_flags: flags, ..Default::default() },
+                    pointer_info: PointerInfo {
+                        pt_pixel: point,
+                        pointer_flags: flags,
+                        ..Default::default()
+                    },
                     pen_mask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
-                    pressure: 16, tilt_x: -45, tilt_y: 60, ..Default::default()
+                    pressure: 16,
+                    tilt_x: -45,
+                    tilt_y: 60,
+                    ..Default::default()
                 };
                 decode_contact(window.hwnd(), window.clock(), WM_POINTERDOWN, sample, info)
             };
             let contact = decode(POINTER_FLAG_INCONTACT).unwrap();
-            assert_eq!((contact.x, contact.y, contact.phase), (33, 145, PenPhase::Down));
-            assert_eq!((contact.pressure, contact.tilt_x, contact.tilt_y), (0.015625, -45, 60));
-            assert_eq!((contact.t0_us, contact.source), (320, PenTimeSource::DispatchQpc));
+            assert_eq!(
+                (contact.x, contact.y, contact.phase),
+                (33, 145, PenPhase::Down)
+            );
+            assert_eq!(
+                (contact.pressure, contact.tilt_x, contact.tilt_y),
+                (0.015625, -45, 60)
+            );
+            assert_eq!(
+                (contact.t0_us, contact.source),
+                (320, PenTimeSource::DispatchQpc)
+            );
             assert_eq!(decode(0), None, "hover cannot paint");
             assert_eq!(decode(POINTER_FLAG_INCONTACT | POINTER_FLAG_CANCELED), None);
         }
@@ -993,6 +1044,10 @@ mod imp {
         }
 
         pub fn cancel_close(&mut self) {}
+
+        pub fn has_focus(&self) -> bool {
+            false
+        }
 
         pub fn is_foreground_key_down(&self, _vk: i32) -> bool {
             false
