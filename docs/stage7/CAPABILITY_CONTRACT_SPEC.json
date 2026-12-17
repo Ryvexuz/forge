@@ -3885,6 +3885,11 @@
                 "description": "SHA-256 of BSHDRF32 payload",
                 "field_type": "string",
                 "name": "sha256"
+              },
+              {
+                "description": "Denoiser applied to the beauty (none, atrous, oidn_cpu, oidn_cuda)",
+                "field_type": "string",
+                "name": "denoiser"
               }
             ],
             "metrics": [
@@ -4010,6 +4015,47 @@
                 "min_value": null,
                 "name": "output_uri",
                 "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "none",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [
+                  "none",
+                  "atrous",
+                  "oidn_cpu",
+                  "auto"
+                ],
+                "description": "Post-trace HDR denoiser: none (raw beauty), atrous (built-in joint a-trous), oidn_cpu (Intel OIDN 2.5.1 CPU, fails if unavailable), auto (workload-aware selector)",
+                "max_value": null,
+                "min_value": null,
+                "name": "denoise_mode",
+                "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": false,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Light the scene with the default sky gradient and sun (off keeps the unlit legacy scene)",
+                "max_value": null,
+                "min_value": null,
+                "name": "sky_lighting",
+                "param_type": "boolean",
                 "required": false
               }
             }
@@ -4078,6 +4124,11 @@
                 "description": "SHA-256 of BSHDRF32 payload",
                 "field_type": "string",
                 "name": "sha256"
+              },
+              {
+                "description": "Denoiser applied to the beauty (none, atrous, oidn_cpu, oidn_cuda)",
+                "field_type": "string",
+                "name": "denoiser"
               }
             ],
             "metrics": [
@@ -4203,6 +4254,47 @@
                 "min_value": null,
                 "name": "output_uri",
                 "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "none",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [
+                  "none",
+                  "atrous",
+                  "oidn_cpu",
+                  "auto"
+                ],
+                "description": "Post-trace HDR denoiser: none (raw beauty), atrous (built-in joint a-trous), oidn_cpu (Intel OIDN 2.5.1 CPU, fails if unavailable), auto (workload-aware selector)",
+                "max_value": null,
+                "min_value": null,
+                "name": "denoise_mode",
+                "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": false,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Light the scene with the default sky gradient and sun (off keeps the unlit legacy scene)",
+                "max_value": null,
+                "min_value": null,
+                "name": "sky_lighting",
+                "param_type": "boolean",
                 "required": false
               }
             }

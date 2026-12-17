@@ -12,6 +12,10 @@ use gpu::compute_rt::{
     GpuRtMaterial, GpuRtTriangle, INVALID_ID, MAT_DIFFUSE, RtCamera, RtEnvironment,
     RtRenderOptions, RtRenderParams, RtScene,
 };
+use mediaio::denoise::{
+    AovBuffer, DenoiseInput, DenoiserBackendKind, DenoiserSelector, DenoiserWorkload,
+    ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser, OidnDevicePreference,
+};
 use path_tracer::bvh::{Bvh, Triangle};
 use path_tracer::cpu_rt::cpu_trace_with_accel;
 use path_tracer::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
@@ -65,6 +69,107 @@ fn render_params() -> Vec<ContractParameter> {
     ]
 }
 
+/// Allowed `denoise_mode` values for the CPU RT providers (`none` keeps the raw beauty).
+pub const DENOISE_MODES: &[&str] = &["none", "atrous", "oidn_cpu", "auto"];
+
+fn cpu_rt_params() -> Vec<ContractParameter> {
+    let mut params = render_params();
+    params.push(ContractParameter::string_enum(
+        "denoise_mode",
+        "Post-trace HDR denoiser: none (raw beauty), atrous (built-in joint a-trous), \
+         oidn_cpu (Intel OIDN 2.5.1 CPU, fails if unavailable), auto (workload-aware selector)",
+        "none",
+        DENOISE_MODES,
+    ));
+    params.push(ContractParameter::bool_opt(
+        "sky_lighting",
+        "Light the scene with the default sky gradient and sun (off keeps the unlit legacy scene)",
+        false,
+    ));
+    params
+}
+
+/// Denoises the traced beauty with albedo/normal AOV guidance, returning the denoiser label.
+///
+/// `none` returns `None` and leaves the beauty untouched. `oidn_cpu` fails closed when OIDN
+/// cannot be loaded; `auto` uses [`DenoiserSelector`] and may fall back to a-trous.
+fn denoise_beauty(
+    mode: &str,
+    width: u32,
+    height: u32,
+    beauty: &[f32],
+    albedo: &[f32],
+    normal: &[f32],
+) -> Result<Option<(&'static str, Vec<f32>)>, AgentError> {
+    let (label, denoiser): (&'static str, Box<dyn ImageDenoiser>) = match mode {
+        "none" => return Ok(None),
+        "atrous" => ("atrous", Box::new(JointATrousDenoiser::default())),
+        "oidn_cpu" => {
+            let oidn = OidnDenoiser::discover(OidnConfig {
+                device: OidnDevicePreference::Cpu,
+                clean_aux: false,
+                ..OidnConfig::default()
+            })
+            .map_err(|e| {
+                AgentError::UnsupportedCapability(format!("denoise_mode=oidn_cpu: {e}"))
+            })?;
+            ("oidn_cpu", Box::new(oidn))
+        }
+        "auto" => {
+            let workload = DenoiserWorkload {
+                width,
+                height,
+                frame_count: 1,
+                has_albedo: !albedo.is_empty(),
+                has_normal: !normal.is_empty(),
+                has_temporal_history: false,
+                prefer_quality: true,
+            };
+            let oidn_config = OidnConfig {
+                clean_aux: false,
+                ..OidnConfig::default()
+            };
+            let (decision, denoiser) =
+                DenoiserSelector::probe_runtime().select_and_build(workload, oidn_config);
+            let label = match decision.backend {
+                DenoiserBackendKind::JointATrous => "atrous",
+                DenoiserBackendKind::OidnCpu => "oidn_cpu",
+                DenoiserBackendKind::OidnCuda => "oidn_cuda",
+            };
+            (label, denoiser)
+        }
+        other => {
+            return Err(AgentError::ValidationFailed(format!(
+                "unknown denoise_mode `{other}` (expected one of {DENOISE_MODES:?})"
+            )));
+        }
+    };
+    let out = denoiser
+        .denoise(&DenoiseInput {
+            width,
+            height,
+            beauty_rgba32f: beauty,
+            albedo: rgba_aov(albedo),
+            normal: rgba_aov(normal),
+            temporal_variance: None,
+            prev_denoised_rgba32f: None,
+        })
+        .map_err(|e| AgentError::ValidationFailed(format!("denoise_mode={mode}: {e}")))?;
+    Ok(Some((label, out.rgba32f)))
+}
+
+fn rgba_aov(data: &[f32]) -> Option<AovBuffer<'_>> {
+    (!data.is_empty()).then_some(AovBuffer::rgba32f(data))
+}
+
+fn flatten_rgba(pixels: Option<&[[f32; 4]]>) -> Vec<f32> {
+    pixels
+        .unwrap_or(&[])
+        .iter()
+        .flat_map(|px| px.iter().copied())
+        .collect()
+}
+
 pub struct CpuRtProvider {
     backend_id: &'static str,
     contract: CapabilityContract,
@@ -76,7 +181,7 @@ impl CpuRtProvider {
             "rendering.invoke_headless",
             backend_id,
             &["trace_rt_scene"],
-            render_params(),
+            cpu_rt_params(),
             OutputShapeSpec::backend_report(
                 vec![
                     OutputFieldSpec::new("width", "f64", "Rendered image width"),
@@ -89,6 +194,11 @@ impl CpuRtProvider {
                 vec![
                     OutputFieldSpec::new("active_backend", "string", "Resolved CPU RT backend label"),
                     OutputFieldSpec::new("sha256", "string", "SHA-256 of BSHDRF32 payload"),
+                    OutputFieldSpec::new(
+                        "denoiser",
+                        "string",
+                        "Denoiser applied to the beauty (none, atrous, oidn_cpu, oidn_cuda)",
+                    ),
                 ],
                 true,
             ),
@@ -130,13 +240,18 @@ impl CapabilityProvider for CpuRtProvider {
         let spp = params.req_usize("samples_per_pixel")? as u32;
         let seed = params.req_u64("seed")? as u32;
         let out_uri = params.req_str("output_uri")?;
+        let denoise_mode = params.req_str("denoise_mode")?.to_ascii_lowercase();
 
         let requested = if self.backend_id == "embree4" {
             CpuRtBackend::Embree4
         } else {
             CpuRtBackend::BuiltinBvh
         };
-        let (rt_scene, cam, env) = build_agent_rt_scene(session);
+        let (rt_scene, cam, mut env) = build_agent_rt_scene(session);
+        if params.req_bool("sky_lighting")? {
+            env.enabled = true;
+            env.sun_enabled = true;
+        }
         let accel = build_cpu_rt_accel(&rt_scene, requested)
             .map_err(|e| AgentError::UnsupportedCapability(e.to_string()))?;
         let opts = RtRenderOptions {
@@ -156,13 +271,18 @@ impl CapabilityProvider for CpuRtProvider {
         let rt_out =
             cpu_trace_with_accel(&rt_scene, accel.as_ref(), &cam, &env, None, None, &opts)
                 .map_err(AgentError::ValidationFailed)?;
-        let hdr_flat: Vec<f32> = rt_out
-            .hdr_rgba32f
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .flat_map(|px| px.iter().copied())
-            .collect();
+        let mut hdr_flat = flatten_rgba(rt_out.hdr_rgba32f.as_deref());
+        let mut denoiser_label = "none";
+        if denoise_mode != "none" {
+            let albedo = flatten_rgba(rt_out.albedo_aov.as_deref());
+            let normal = flatten_rgba(rt_out.normal_aov.as_deref());
+            if let Some((label, denoised)) =
+                denoise_beauty(&denoise_mode, width, height, &hdr_flat, &albedo, &normal)?
+            {
+                denoiser_label = label;
+                hdr_flat = denoised;
+            }
+        }
         let encoded = encode_hdr_frame(width, height, &hdr_flat);
         let sha = sha256_hex(&encoded);
         if !dry_run {
@@ -188,6 +308,8 @@ impl CapabilityProvider for CpuRtProvider {
         out.details
             .insert("active_backend".into(), accel.backend_label().to_string());
         out.details.insert("sha256".into(), sha);
+        out.details
+            .insert("denoiser".into(), denoiser_label.to_string());
         out.is_software_fallback = false;
         out.backend_label = format!("cpu:{}", accel.backend_label());
         Ok(out)
@@ -619,4 +741,106 @@ pub(crate) fn decode_hdr_frame(payload: &[u8]) -> Result<(u32, u32, Vec<f32>), A
         out.push(f32::from_le_bytes(chunk));
     }
     Ok((width, height, out))
+}
+
+#[cfg(test)]
+mod denoise_mode_tests {
+    use super::*;
+    use agent_api::{JsonValue, ParamValue};
+
+    fn params(provider: &CpuRtProvider, denoise_mode: Option<&str>) -> ValidatedParams {
+        let mut raw = BTreeMap::new();
+        raw.insert("width".to_string(), JsonValue::Int(20));
+        raw.insert("height".to_string(), JsonValue::Int(12));
+        raw.insert("samples_per_pixel".to_string(), JsonValue::Int(2));
+        if let Some(mode) = denoise_mode {
+            raw.insert(
+                "denoise_mode".to_string(),
+                JsonValue::String(mode.to_string()),
+            );
+        }
+        provider.contract().validate(&raw).expect("valid params")
+    }
+
+    /// The pre-`denoise_mode` provider body, reproduced verbatim: trace and encode the raw beauty.
+    fn legacy_encoded_frame(
+        session: &AgentSession,
+        width: u32,
+        height: u32,
+        spp: u32,
+        seed: u32,
+    ) -> Vec<u8> {
+        let (rt_scene, cam, env) = build_agent_rt_scene(session);
+        let accel = build_cpu_rt_accel(&rt_scene, CpuRtBackend::BuiltinBvh).expect("StudioBvh");
+        let opts = RtRenderOptions {
+            params: RtRenderParams {
+                width,
+                height,
+                samples_per_dispatch: spp,
+                max_bounces: 4,
+                base_seed: seed,
+                readback_hdr: true,
+                ..RtRenderParams::default()
+            },
+            output_aovs: true,
+            readback_display: true,
+            ..RtRenderOptions::default()
+        };
+        let rt_out =
+            cpu_trace_with_accel(&rt_scene, accel.as_ref(), &cam, &env, None, None, &opts).unwrap();
+        let hdr_flat: Vec<f32> = rt_out
+            .hdr_rgba32f
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .flat_map(|px| px.iter().copied())
+            .collect();
+        encode_hdr_frame(width, height, &hdr_flat)
+    }
+
+    #[test]
+    fn default_denoise_mode_is_none_and_byte_identical_to_legacy_trace() {
+        let provider = CpuRtProvider::new("studio_bvh");
+        let defaulted = params(&provider, None);
+        assert_eq!(
+            defaulted.get("denoise_mode"),
+            Some(&ParamValue::String("none".into()))
+        );
+        assert_eq!(defaulted.get("sky_lighting"), Some(&ParamValue::Bool(false)));
+
+        let session = AgentSession::new(PolicyBudget::default());
+        let expected = legacy_encoded_frame(&session, 20, 12, 2, 42);
+        for p in [
+            defaulted,
+            params(&provider, Some("none")),
+            params(&provider, Some("NONE")),
+        ] {
+            let mut s = AgentSession::new(PolicyBudget::default());
+            let out = provider
+                .execute_in_session(&mut s, false, &p)
+                .expect("render");
+            assert_eq!(out.details["denoiser"], "none");
+            assert_eq!(out.details["sha256"], sha256_hex(&expected));
+            let stored = s
+                .doc
+                .db
+                .get_by_uri("renders/stage6_cpu_rt.hdr")
+                .expect("stored frame");
+            assert_eq!(
+                *stored.payload, expected,
+                "denoise_mode=none must keep the raw frame bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn denoise_mode_rejects_unknown_values_at_validation() {
+        let provider = CpuRtProvider::new("studio_bvh");
+        let mut raw = BTreeMap::new();
+        raw.insert(
+            "denoise_mode".to_string(),
+            JsonValue::String("bilateral".into()),
+        );
+        assert!(provider.contract().validate(&raw).is_err());
+    }
 }
