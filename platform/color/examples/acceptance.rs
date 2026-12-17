@@ -12,11 +12,16 @@ use color::acceptance::{
 use color::hash::sha256_hex;
 use color::icc::{builtin_display_p3_icc, builtin_srgb_icc, encode_icc_profile};
 use color::ocio::{OcioViewConfig, ViewTransform, WorkingSpace};
-use color::service::{decode_response_v1, encode_response_v1, process_color_request};
+use color::reference::{PATCHES, VIEW as ACES_VIEW};
+use color::service::{
+    ColorPipeline, decode_response_v1, encode_response_v1, process_color_request,
+    process_color_request_with_pipeline,
+};
 
 const TEST_WIDTH: u32 = 64;
 const TEST_HEIGHT: u32 = 16;
 const CASE_ID: &str = "sdr_neutral_p3_1024";
+const OCIO_NATIVE_CASE_ID: &str = "aces2_ocio_native_patches";
 const VIEW_ID: &str = "KhronosPbrNeutral";
 
 struct ConsumerSpec {
@@ -119,11 +124,7 @@ fn indep_rgb_to_xyz_d50(primaries: [(f64, f64); 3], white_d65_xy: (f64, f64)) ->
     let b = xy_to_xyz_y1(primaries[2]);
     let w_d65 = xy_to_xyz_y1(white_d65_xy);
 
-    let m_prim = [
-        [r[0], g[0], b[0]],
-        [r[1], g[1], b[1]],
-        [r[2], g[2], b[2]],
-    ];
+    let m_prim = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
     let s = indep_mul3(indep_inv3x3(m_prim), w_d65);
     let m_d65 = [
         [r[0] * s[0], g[0] * s[1], b[0] * s[2]],
@@ -186,9 +187,9 @@ fn build_standardized_test_pixels() -> Vec<[f32; 4]> {
 
     // Row 0: IEC 61966-2-1 sRGB breakpoints & fine low-end ramp
     let breakpoints = [
-        0.0_f64, 0.001, 0.0031308, 0.01, 0.02, 0.039, 0.04044, 0.04045, 0.04046, 0.041,
-        0.05, 0.08, 0.1, 0.15, 0.2, 0.214041, 0.3, 0.4, 0.5, 0.6, 0.7, 0.735357, 0.76,
-        0.8, 0.85, 0.9, 0.95, 1.0,
+        0.0_f64, 0.001, 0.0031308, 0.01, 0.02, 0.039, 0.04044, 0.04045, 0.04046, 0.041, 0.05, 0.08,
+        0.1, 0.15, 0.2, 0.214041, 0.3, 0.4, 0.5, 0.6, 0.7, 0.735357, 0.76, 0.8, 0.85, 0.9, 0.95,
+        1.0,
     ];
     for x in 0..TEST_WIDTH as usize {
         let v = if x < breakpoints.len() {
@@ -332,7 +333,11 @@ fn indep_parse_icc_primaries(icc_bytes: &[u8]) -> Result<([[f64; 3]; 3], [f64; 3
             continue;
         }
         if &icc_bytes[off..off + 4] == b"XYZ " {
-            let xyz = [read_s15f16(off + 8)?, read_s15f16(off + 12)?, read_s15f16(off + 16)?];
+            let xyz = [
+                read_s15f16(off + 8)?,
+                read_s15f16(off + 12)?,
+                read_s15f16(off + 16)?,
+            ];
             match sig {
                 b"rXYZ" => r_xyz = Some(xyz),
                 b"gXYZ" => g_xyz = Some(xyz),
@@ -346,11 +351,10 @@ fn indep_parse_icc_primaries(icc_bytes: &[u8]) -> Result<([[f64; 3]; 3], [f64; 3
     let g = g_xyz.ok_or("missing gXYZ")?;
     let b = b_xyz.ok_or("missing bXYZ")?;
     let w = wtpt.ok_or("missing wtpt")?;
-    Ok(([
-        [r[0], g[0], b[0]],
-        [r[1], g[1], b[1]],
-        [r[2], g[2], b[2]],
-    ], w))
+    Ok((
+        [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]],
+        w,
+    ))
 }
 
 type ReferenceBuffers = (Vec<[f32; 3]>, Vec<[u8; 3]>);
@@ -378,7 +382,9 @@ fn compute_independent_reference(
                 return Err("sRGB ICC matrix diverged from Bradford D65->D50 derivation".into());
             }
             if (m_p3_d50[row][col] - bradford_p3[row][col]).abs() > 1e-4 {
-                return Err("Display P3 ICC matrix diverged from Bradford D65->D50 derivation".into());
+                return Err(
+                    "Display P3 ICC matrix diverged from Bradford D65->D50 derivation".into(),
+                );
             }
         }
     }
@@ -448,14 +454,29 @@ fn find_broadsword_root() -> Result<PathBuf, String> {
 }
 
 fn find_compiled_artifact(root: &Path, lib_ident: &str) -> Option<PathBuf> {
-    let search_dirs = [
+    let mut search_dirs = Vec::new();
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR")
+        && !target_dir.is_empty()
+    {
+        let td = PathBuf::from(target_dir);
+        search_dirs.push(td.join("release"));
+        search_dirs.push(td.join("release").join("deps"));
+        search_dirs.push(td.join("debug"));
+        search_dirs.push(td.join("debug").join("deps"));
+    }
+    search_dirs.extend([
+        root.join("target").join("release"),
+        root.join("target").join("release").join("deps"),
+        root.join("target").join("debug"),
+        root.join("target").join("debug").join("deps"),
         root.join("build").join("release"),
         root.join("build").join("release").join("deps"),
         root.join("build").join("debug"),
         root.join("build").join("debug").join("deps"),
-    ];
+    ]);
     let exact_names = [
         format!("lib{lib_ident}.rlib"),
+        format!("lib{lib_ident}.so"),
         format!("{lib_ident}.dll"),
         format!("{lib_ident}.exe"),
     ];
@@ -495,8 +516,20 @@ fn find_compiled_artifact(root: &Path, lib_ident: &str) -> Option<PathBuf> {
     None
 }
 
+fn resolve_consumer_crate_dir(root: &Path, crate_rel: &str) -> PathBuf {
+    let direct = root.join(crate_rel);
+    if direct.join("Cargo.toml").is_file() {
+        return direct;
+    }
+    let nested = root.join("projects").join("forge").join(crate_rel);
+    if nested.join("Cargo.toml").is_file() {
+        return nested;
+    }
+    direct
+}
+
 fn hash_consumer_provenance(root: &Path, spec: &ConsumerSpec) -> Result<(String, String), String> {
-    let crate_dir = root.join("projects").join("forge").join(spec.crate_rel);
+    let crate_dir = resolve_consumer_crate_dir(root, spec.crate_rel);
     let manifest_path = crate_dir.join("Cargo.toml");
     let lib_path = crate_dir.join("src").join("lib.rs");
 
@@ -572,6 +605,27 @@ fn run_self_check() -> Result<(), String> {
         view_cfg.clone(),
     )
     .map_err(|e| e.to_string())?;
+    let rust_pipeline = ColorPipeline::rust_view(view_cfg.clone()).map_err(|e| e.to_string())?;
+    let pipe_resp = process_color_request_with_pipeline(
+        4,
+        1,
+        &pixels,
+        &srgb,
+        &p3,
+        "relative_colorimetric",
+        &rust_pipeline,
+    )
+    .map_err(|e| e.to_string())?;
+    for (a, b) in resp.float_rgb.iter().zip(pipe_resp.float_rgb.iter()) {
+        for ch in 0..3 {
+            if (a[ch] - b[ch]).abs() > REFERENCE_ABS_TOL {
+                return Err(format!(
+                    "ColorPipeline::rust_view diverged from process_color_request: got={} exp={}",
+                    b[ch], a[ch]
+                ));
+            }
+        }
+    }
     let wire = encode_response_v1(&resp);
     let back = decode_response_v1(&wire).map_err(|e| e.to_string())?;
     if back != resp {
@@ -637,7 +691,13 @@ fn run_self_check() -> Result<(), String> {
     let mut corrupted = captures;
     corrupted[0].float_rgb[0][0] += 0.01;
     if !matches!(
-        judge_all_apps(&roster, &[ref_case], &corrupted, REFERENCE_ABS_TOL, DISPLAY_CODE_TOL),
+        judge_all_apps(
+            &roster,
+            &[ref_case],
+            &corrupted,
+            REFERENCE_ABS_TOL,
+            DISPLAY_CODE_TOL
+        ),
         Err(AcceptanceError::ToleranceExceeded { .. })
     ) {
         return Err("negative control failed to reject corrupted sample".into());
@@ -647,9 +707,101 @@ fn run_self_check() -> Result<(), String> {
     Ok(())
 }
 
-fn run_all_apps(corrupt_app: Option<&str>) -> Result<(), String> {
+fn resolve_capture_dir(override_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(scratch) = std::env::var_os("FORGE_SCRATCH_DIR")
+        && !scratch.is_empty()
+    {
+        return PathBuf::from(scratch).join("color-1.11");
+    }
+    std::env::temp_dir()
+        .join("broadsword-scratch")
+        .join("color-1.11")
+}
+
+fn build_ocio_native_reference_case(pipeline: &ColorPipeline) -> ReferenceCase {
+    let float_rgb: Vec<[f32; 3]> = PATCHES.iter().map(|p| p.display_rgb).collect();
+    let code_rgb: Vec<[u8; 3]> = PATCHES.iter().map(|p| p.display_codes()).collect();
+    ReferenceCase {
+        case_id: OCIO_NATIVE_CASE_ID.into(),
+        width: PATCHES.len() as u32,
+        height: 1,
+        config_hash: pipeline.config_hash().to_string(),
+        view_id: ACES_VIEW.into(),
+        float_rgb,
+        code_rgb,
+    }
+}
+
+fn run_ocio_native() -> Result<(), String> {
+    let pipeline = ColorPipeline::ocio_aces_srgb_display(WorkingSpace::LinearSrgb)
+        .map_err(|e| format!("failed to initialize native OCIO pipeline: {e}"))?;
+    if !pipeline.is_ocio_native() {
+        return Err("expected ocio_native backend for ACES 2.0 display pipeline".into());
+    }
+    let inputs: Vec<[f32; 4]> = PATCHES.iter().map(|p| p.input()).collect();
+    let resp = pipeline
+        .process_linear_rgba(PATCHES.len() as u32, 1, &inputs)
+        .map_err(|e| format!("ocio_native transform failed: {e}"))?;
+
+    let ref_case = build_ocio_native_reference_case(&pipeline);
+    let mut roster = BTreeMap::new();
+    roster.insert("ocio_native".into(), "native-ocio-2.6".into());
+    let cap = AppCapture {
+        app_id: "ocio_native".into(),
+        case_id: OCIO_NATIVE_CASE_ID.into(),
+        executable_hash: "native-ocio-2.6".into(),
+        config_hash: pipeline.config_hash().to_string(),
+        view_id: ACES_VIEW.into(),
+        width: resp.width,
+        height: resp.height,
+        float_rgb: resp.float_rgb.clone(),
+        code_rgb: resp.code_rgb.clone(),
+    };
+    let judged = judge_all_apps(
+        &roster,
+        std::slice::from_ref(&ref_case),
+        std::slice::from_ref(&cap),
+        REFERENCE_ABS_TOL,
+        DISPLAY_CODE_TOL,
+    )
+    .map_err(|e| e.to_string())?;
+    for j in &judged {
+        println!(
+            "app={} case={} samples={} max_abs={:.6} max_code={} over_limit={}",
+            j.app_id, j.case_id, j.samples, j.max_abs, j.max_code, j.over_limit
+        );
+    }
+
+    // Negative control: 1-channel perturbation must be rejected.
+    let mut corrupted = cap;
+    corrupted.float_rgb[3][0] += 0.01;
+    corrupted.code_rgb[3][0] = corrupted.code_rgb[3][0].saturating_add(3);
+    if !matches!(
+        judge_all_apps(
+            &roster,
+            &[ref_case],
+            &[corrupted],
+            REFERENCE_ABS_TOL,
+            DISPLAY_CODE_TOL,
+        ),
+        Err(AcceptanceError::ToleranceExceeded { .. })
+    ) {
+        return Err("ocio_native negative control failed to reject corrupted channel".into());
+    }
+    println!("ocio_native_sha256={}", digest_float_rgb(&resp.float_rgb));
+    println!("color_acceptance: PASS suite=ocio-native");
+    Ok(())
+}
+
+fn run_all_apps(
+    corrupt_app: Option<&str>,
+    capture_dir_override: Option<&Path>,
+) -> Result<(), String> {
     let root = find_broadsword_root()?;
-    let capture_dir = root.join("scratch").join("color-1.11");
+    let capture_dir = resolve_capture_dir(capture_dir_override);
     fs::create_dir_all(&capture_dir)
         .map_err(|e| format!("failed creating {}: {e}", capture_dir.display()))?;
 
@@ -692,7 +844,12 @@ fn run_all_apps(corrupt_app: Option<&str>) -> Result<(), String> {
         code_rgb: ref_code,
     };
 
-    let mut captures = Vec::with_capacity(ROSTER_SPECS.len());
+    let ocio_pipeline = ColorPipeline::ocio_aces_srgb_display(WorkingSpace::LinearSrgb)
+        .map_err(|e| format!("failed to initialize native OCIO pipeline: {e}"))?;
+    let ocio_ref_case = build_ocio_native_reference_case(&ocio_pipeline);
+    let ocio_inputs: Vec<[f32; 4]> = PATCHES.iter().map(|p| p.input()).collect();
+
+    let mut captures = Vec::with_capacity(ROSTER_SPECS.len() * 2);
     for spec in &ROSTER_SPECS {
         let resp = process_color_request(
             TEST_WIDTH,
@@ -715,7 +872,10 @@ fn run_all_apps(corrupt_app: Option<&str>) -> Result<(), String> {
         let decoded = decode_response_v1(&reloaded)
             .map_err(|e| format!("failed decoding {}: {e}", capture_path.display()))?;
         if decoded != resp {
-            return Err(format!("BWCOL_v1 round-trip mismatch for `{}`", spec.app_id));
+            return Err(format!(
+                "BWCOL_v1 round-trip mismatch for `{}`",
+                spec.app_id
+            ));
         }
 
         let mut float_rgb = decoded.float_rgb;
@@ -731,7 +891,7 @@ fn run_all_apps(corrupt_app: Option<&str>) -> Result<(), String> {
         captures.push(AppCapture {
             app_id: spec.app_id.to_string(),
             case_id: CASE_ID.into(),
-            executable_hash: exe_hash,
+            executable_hash: exe_hash.clone(),
             config_hash: cfg_hash.clone(),
             view_id: VIEW_ID.into(),
             width: decoded.width,
@@ -739,11 +899,42 @@ fn run_all_apps(corrupt_app: Option<&str>) -> Result<(), String> {
             float_rgb,
             code_rgb: decoded.code_rgb,
         });
+
+        // Also validate the native OCIO 2.6.0 ACES 2.0 pipeline path and BWCOL_v1 wire round-trip.
+        let ocio_resp = ocio_pipeline
+            .process_linear_rgba(PATCHES.len() as u32, 1, &ocio_inputs)
+            .map_err(|e| format!("ocio_native failed for `{}`: {e}", spec.app_id))?;
+        let ocio_wire = encode_response_v1(&ocio_resp);
+        let ocio_capture_path = capture_dir.join(format!("{}_ocio_native.bwcol", spec.app_id));
+        fs::write(&ocio_capture_path, &ocio_wire)
+            .map_err(|e| format!("failed writing {}: {e}", ocio_capture_path.display()))?;
+        let ocio_reloaded = fs::read(&ocio_capture_path)
+            .map_err(|e| format!("failed reading {}: {e}", ocio_capture_path.display()))?;
+        let ocio_decoded = decode_response_v1(&ocio_reloaded)
+            .map_err(|e| format!("failed decoding {}: {e}", ocio_capture_path.display()))?;
+        if ocio_decoded != ocio_resp {
+            return Err(format!(
+                "BWCOL_v1 ocio_native round-trip mismatch for `{}`",
+                spec.app_id
+            ));
+        }
+
+        captures.push(AppCapture {
+            app_id: spec.app_id.to_string(),
+            case_id: OCIO_NATIVE_CASE_ID.into(),
+            executable_hash: exe_hash,
+            config_hash: ocio_pipeline.config_hash().to_string(),
+            view_id: ACES_VIEW.into(),
+            width: ocio_decoded.width,
+            height: ocio_decoded.height,
+            float_rgb: ocio_decoded.float_rgb,
+            code_rgb: ocio_decoded.code_rgb,
+        });
     }
 
     let judged = judge_all_apps(
         &roster,
-        &[ref_case],
+        &[ref_case, ocio_ref_case],
         &captures,
         REFERENCE_ABS_TOL,
         DISPLAY_CODE_TOL,
@@ -797,6 +988,7 @@ fn main() -> ExitCode {
     let mut it = std::env::args().skip(1);
     let mut suite: Option<String> = None;
     let mut corrupt_app: Option<String> = None;
+    let mut capture_dir: Option<PathBuf> = None;
     while let Some(arg) = it.next() {
         if arg == "--suite" {
             let Some(val) = it.next() else {
@@ -810,6 +1002,12 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             corrupt_app = Some(val);
+        } else if arg == "--capture-dir" {
+            let Some(val) = it.next() else {
+                eprintln!("acceptance: --capture-dir requires a path");
+                return ExitCode::from(2);
+            };
+            capture_dir = Some(PathBuf::from(val));
         } else {
             eprintln!("acceptance: unknown flag `{arg}`");
             return ExitCode::from(2);
@@ -833,7 +1031,20 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some("all-apps") => match run_all_apps(corrupt_app.as_deref()) {
+        Some("ocio-native") => {
+            if corrupt_app.is_some() {
+                eprintln!("acceptance: --corrupt-app is only supported with --suite all-apps");
+                return ExitCode::from(2);
+            }
+            match run_ocio_native() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("color_acceptance: FAIL {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("all-apps") => match run_all_apps(corrupt_app.as_deref(), capture_dir.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("color_acceptance: FAIL {e}");
@@ -841,7 +1052,9 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: acceptance --suite <self-check|all-apps> [--corrupt-app <app_id>]");
+            eprintln!(
+                "usage: acceptance --suite <self-check|ocio-native|all-apps> [--corrupt-app <app_id>] [--capture-dir <path>]"
+            );
             ExitCode::from(2)
         }
     }
