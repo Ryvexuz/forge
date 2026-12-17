@@ -311,3 +311,172 @@ fn forced_fallback_preserves_instanced_grid_hits_and_materials() {
     assert!(!accel.occluded([-1.0, 0.0, 1.0], dir, 0.001, 10.0));
     println!("backend={} triangles={} grid_build={elapsed:?}", accel.backend_label(), accel.triangle_count());
 }
+/// Resolves the staged Embree SDK root, failing closed when the environment or the staged
+/// `shared/native/embree-4.5.0` tree says Embree should be present. Returns `None` only when no
+/// Embree SDK is configured or staged on this machine.
+#[cfg(target_os = "linux")]
+fn staged_linux_embree_root() -> Option<PathBuf> {
+    use foundation::native::{NativeLib, resolve_from_manifest_or_cwd};
+    match resolve_from_manifest_or_cwd(NativeLib::Embree, Some(env!("CARGO_MANIFEST_DIR"))) {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            for name in [
+                "FORGE_NATIVE_ROOT",
+                "FORGE_EMBREE_DIR",
+                "BROADSWORD_EMBREE_DIR",
+            ] {
+                assert!(
+                    std::env::var_os(name).is_none(),
+                    "{name} set but Embree unresolved: {e}"
+                );
+            }
+            eprintln!("SKIP: no Embree 4 SDK staged (run scripts/stage_linux_native.py): {e}");
+            None
+        }
+    }
+}
+
+/// Builds a library directory exposing exactly one Embree name (`keep`) next to the real
+/// versioned object and its TBB runtime, so the loader must pick that specific file name.
+#[cfg(target_os = "linux")]
+fn linux_embree_dir_with_only(sdk_lib: &std::path::Path, keep: &str, tag: &str) -> PathBuf {
+    use std::os::unix::fs::symlink;
+    let dir = temp_test_dir(tag);
+    let real = fs::canonicalize(sdk_lib.join("libembree4.so.4")).expect("staged libembree4.so.4");
+    let real_name = real
+        .file_name()
+        .expect("versioned embree file name")
+        .to_owned();
+    symlink(&real, dir.join(&real_name)).expect("link real embree object");
+    for entry in fs::read_dir(sdk_lib).expect("read staged embree lib dir") {
+        let path = entry.expect("dir entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("libtbb") {
+            symlink(fs::canonicalize(&path).unwrap(), dir.join(&name)).expect("link tbb runtime");
+        }
+    }
+    symlink(&real_name, dir.join(keep)).expect("link embree name");
+    for name in path_tracer::embree_rt::EMBREE_LIB_CANDIDATES {
+        assert_eq!(
+            dir.join(name).exists(),
+            *name == keep,
+            "only `{keep}` may be present"
+        );
+    }
+    dir
+}
+
+#[cfg(target_os = "linux")]
+fn grid_rt_scene() -> RtScene {
+    let mut scene = instanced_rt_scene();
+    scene.materials.push(GpuRtMaterial {
+        base_color: [0.9, 0.9, 0.1],
+        material_type: MAT_DIFFUSE,
+        ..GpuRtMaterial::default()
+    });
+    // A 6x6 floor of flat triangles at z = -6 behind the instanced triangle (material 1).
+    for iy in 0..6 {
+        for ix in 0..6 {
+            let x0 = -3.0 + ix as f32;
+            let y0 = -3.0 + iy as f32;
+            scene.triangles.push(make_tri(
+                [x0, y0, -6.0],
+                [x0 + 1.0, y0, -6.0],
+                [x0, y0 + 1.0, -6.0],
+                1,
+            ));
+            scene.triangles.push(make_tri(
+                [x0 + 1.0, y0, -6.0],
+                [x0 + 1.0, y0 + 1.0, -6.0],
+                [x0, y0 + 1.0, -6.0],
+                1,
+            ));
+        }
+    }
+    scene
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn linux_soname_fallback_loads_embree4_and_matches_studio_bvh() {
+    use path_tracer::embree_rt::{EMBREE_LIB_CANDIDATES, embree_library_in_dir};
+    assert_eq!(EMBREE_LIB_CANDIDATES, ["libembree4.so.4", "libembree4.so"]);
+
+    let Some(root) = staged_linux_embree_root() else {
+        return;
+    };
+    let sdk_lib = root.join("lib");
+    // Fail closed: a resolved SDK root must contain the versioned soname.
+    assert!(
+        sdk_lib.join("libembree4.so.4").is_file(),
+        "Embree SDK resolved at {} but lib/libembree4.so.4 is missing",
+        root.display()
+    );
+
+    // The real staged SDK root loads (soname preferred when both names exist).
+    assert_eq!(
+        embree_library_in_dir(&root),
+        Some(sdk_lib.join("libembree4.so.4"))
+    );
+    EmbreeApi::load_from_dir(&root).expect("load staged Embree 4 SDK root");
+
+    let scene = grid_rt_scene();
+    let bvh = StudioBvhAccel::from_rt_scene(&scene).expect("StudioBvhAccel");
+    for name in EMBREE_LIB_CANDIDATES {
+        let tag = format!("soname-{}", name.replace('.', "_"));
+        let dir = linux_embree_dir_with_only(&sdk_lib, name, &tag);
+        // `name` is the only Embree file name in `dir`, so a successful load went through it.
+        assert_eq!(embree_library_in_dir(&dir), Some(dir.join(name)));
+        let api =
+            EmbreeApi::load_from_dir(&dir).unwrap_or_else(|e| panic!("load `{name}` only: {e}"));
+        let device = EmbreeDevice::new(api).expect("rtcNewDevice");
+        assert!(
+            device.version() >= 40500,
+            "unexpected Embree version {}",
+            device.version()
+        );
+
+        // Embree4 vs StudioBvh hit parity over a 41x41 ray grid (hits on the instance, the
+        // floor, and misses outside it).
+        let embree = Embree4Accel::from_rt_scene(&scene, Some(&dir)).expect("Embree4Accel");
+        assert_eq!(embree.backend(), CpuRtBackend::Embree4);
+        let (mut hits, mut misses) = (0usize, 0usize);
+        for iy in 0..41 {
+            for ix in 0..41 {
+                let ro = [
+                    -4.0 + 0.2 * ix as f32 + 0.013,
+                    -4.0 + 0.2 * iy as f32 + 0.007,
+                    2.0,
+                ];
+                let rd = [0.0, 0.0, -1.0];
+                let e = embree.intersect_closest(ro, rd, 1e-4, 100.0);
+                let b = bvh.intersect_closest(ro, rd, 1e-4, 100.0);
+                match (e, b) {
+                    (Some(eh), Some(bh)) => {
+                        hits += 1;
+                        assert!(
+                            (eh.t - bh.t).abs() < 1e-4,
+                            "t mismatch at {ro:?}: {} vs {}",
+                            eh.t,
+                            bh.t
+                        );
+                        let (etri, _) = resolve_hit_triangle(&scene, &embree, eh);
+                        let (btri, _) = resolve_hit_triangle(&scene, &bvh, bh);
+                        assert_eq!(
+                            etri.material_id, btri.material_id,
+                            "material mismatch at {ro:?}"
+                        );
+                    }
+                    (None, None) => misses += 1,
+                    (e, b) => panic!("hit/miss mismatch at {ro:?}: embree={e:?} bvh={b:?}"),
+                }
+            }
+        }
+        assert!(
+            hits > 400 && misses > 100,
+            "degenerate parity grid: {hits} hits, {misses} misses"
+        );
+        drop(embree);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

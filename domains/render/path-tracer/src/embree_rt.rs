@@ -111,12 +111,45 @@ impl From<NativeError> for EmbreeError {
 
 // ---------- Exact Embree v4.5.0 C-ABI constants & structs (`embree4/rtcore*.h`) ----------
 
+/// Embree 4 shared-library names tried in order inside each search directory.
+///
+/// Linux SDK installs ship the versioned soname (`libembree4.so.4`) and only sometimes the
+/// unversioned development symlink, so the soname is preferred (matching the
+/// `libOpenImageDenoise.so.2` / `.so` order in `mediaio::denoise`).
 #[cfg(windows)]
-const EMBREE_LIB_NAME: &str = "embree4.dll";
+pub const EMBREE_LIB_CANDIDATES: &[&str] = &["embree4.dll"];
+/// Embree 4 shared-library names tried in order inside each search directory.
 #[cfg(target_os = "linux")]
-const EMBREE_LIB_NAME: &str = "libembree4.so";
+pub const EMBREE_LIB_CANDIDATES: &[&str] = &["libembree4.so.4", "libembree4.so"];
+/// Embree 4 shared-library names tried in order inside each search directory.
 #[cfg(target_os = "macos")]
-const EMBREE_LIB_NAME: &str = "libembree4.dylib";
+pub const EMBREE_LIB_CANDIDATES: &[&str] = &["libembree4.4.dylib", "libembree4.dylib"];
+
+/// Directories (relative to the SDK root) searched for [`EMBREE_LIB_CANDIDATES`], in order.
+const EMBREE_SUBDIR_CANDIDATES: &[&str] = &["", "bin", "lib"];
+
+/// Returns the Embree library file [`EmbreeApi::load_from_dir`] opens for `dir`: the first
+/// [`EMBREE_LIB_CANDIDATES`] name present in `dir`, `dir/bin`, then `dir/lib`.
+#[must_use]
+pub fn embree_library_in_dir(dir: &Path) -> Option<PathBuf> {
+    resolve_embree_lib_in_dir(dir).map(|(lib_dir, name)| lib_dir.join(name))
+}
+
+fn resolve_embree_lib_in_dir(dir: &Path) -> Option<(PathBuf, &'static str)> {
+    for sub in EMBREE_SUBDIR_CANDIDATES {
+        let candidate_dir = if sub.is_empty() {
+            dir.to_path_buf()
+        } else {
+            dir.join(sub)
+        };
+        for &name in EMBREE_LIB_CANDIDATES {
+            if candidate_dir.join(name).is_file() {
+                return Some((candidate_dir, name));
+            }
+        }
+    }
+    None
+}
 
 const RTC_INVALID_GEOMETRY_ID: u32 = u32::MAX;
 const RTC_GEOMETRY_TYPE_TRIANGLE: u32 = 0;
@@ -278,7 +311,7 @@ impl EmbreeApi {
         Ok(api)
     }
 
-    /// Loads `embree4.dll` / `libembree4` dynamically from `dir` (or `dir/bin`, `dir/lib`).
+    /// Loads the first [`EMBREE_LIB_CANDIDATES`] library found in `dir` (or `dir/bin`, `dir/lib`).
     pub fn load_from_dir(dir: &Path) -> Result<Arc<Self>, EmbreeError> {
         if dir.as_os_str().is_empty() || !dir.is_dir() {
             return Err(EmbreeError::MissingDirectory {
@@ -286,20 +319,16 @@ impl EmbreeApi {
                 reason: "directory does not exist".into(),
             });
         }
-        let bin_dir = if dir.join(EMBREE_LIB_NAME).is_file() {
-            dir.to_path_buf()
-        } else if dir.join("bin").join(EMBREE_LIB_NAME).is_file() {
-            dir.join("bin")
-        } else if dir.join("lib").join(EMBREE_LIB_NAME).is_file() {
-            dir.join("lib")
-        } else {
+        let Some((bin_dir, lib_name)) = resolve_embree_lib_in_dir(dir) else {
             return Err(EmbreeError::MissingDirectory {
                 path: dir.to_path_buf(),
-                reason: format!("missing `{EMBREE_LIB_NAME}` in directory, `bin/`, or `lib/`"),
+                reason: format!(
+                    "missing any of {EMBREE_LIB_CANDIDATES:?} in directory, `bin/`, or `lib/`"
+                ),
             });
         };
 
-        let lib = DynLib::open_in_dir(&bin_dir, EMBREE_LIB_NAME)?;
+        let lib = DynLib::open_in_dir(&bin_dir, lib_name)?;
         // SAFETY: Symbol names and C-ABI function pointer types match `embree4/rtcore*.h` v4.5.0.
         unsafe {
             Ok(Arc::new(Self {
