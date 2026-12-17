@@ -3345,6 +3345,9 @@ fn glyph_strokes(ch: char) -> &'static [(f64, f64, f64, f64)] {
 
 // --- BOM & Centroid CSV generation and verification ---
 
+mod assembly_check;
+pub use assembly_check::{AssemblyVerificationReport, verify_assembly_csvs};
+
 fn resolve_component_meta(
     board: &PcbBoard,
     schematic: Option<&Schematic>,
