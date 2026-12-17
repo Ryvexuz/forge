@@ -433,6 +433,7 @@ pub fn simulate_and_verify_gcode_against_occt(
         dy_cell,
         &keepout_z,
         &mut heightmap,
+        true,
     )?;
 
     // Second independent check: classify swept tool interior samples directly against the exact

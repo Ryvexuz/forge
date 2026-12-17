@@ -166,6 +166,14 @@ pub struct PlaytestState {
     pub distance_moved: f32,
 }
 
+type CadVisCacheKey = (usize, [u32; 3], u32, cad_workspace::CadBackend);
+
+struct CachedCadVisMesh {
+    key: CadVisCacheKey,
+    name: String,
+    mesh: SourceMesh,
+}
+
 pub struct DesktopStudioApp {
     close_prompt: exit_prompt::Prompt,
     debug: Option<Box<debug_panel::DebugPanel>>,
@@ -267,6 +275,9 @@ pub struct DesktopStudioApp {
     pub bg_pool: BackgroundComputePool,
     /// Pending Dev workspace Cargo run on `bg_pool` (GAP-11).
     dev_cargo: Option<dev_jobs::DevCargoJob>,
+    /// Cached VisBuffer mesh for the active CAD Studio state so repeated UI refreshes avoid
+    /// redundant OCCT regeneration and 0.02 mm tessellation (OP-G09 NIT #4).
+    cached_cad_vis_mesh: Option<CachedCadVisMesh>,
     pub camera_pan_offset: [f32; 3],
     last_watched_poll_frame: u64,
     sculpt_positions: Vec<[f32; 3]>,
@@ -461,6 +472,7 @@ impl DesktopStudioApp {
             asset_sync: None,
             bg_pool: BackgroundComputePool::new(),
             dev_cargo: None,
+            cached_cad_vis_mesh: None,
             camera_pan_offset: [0.0, 0.0, 0.0],
             last_watched_poll_frame: 0,
             sculpt_positions,
@@ -1856,18 +1868,36 @@ impl DesktopStudioApp {
     }
 
     /// Tessellates the active CAD parametric solid from the single-truth `CadWorkspace`
-    /// (`OcctPartSession` + `OcctShape`) and uploads its `ClusterDag` into the GPU VisBuffer.
+    /// (OCCT when available, pure-Rust fallback otherwise) and uploads its `ClusterDag` into the
+    /// GPU VisBuffer. Caches the tessellated mesh by CAD state key to avoid redundant regeneration.
     pub fn load_parametric_cad_to_visbuffer(&mut self) -> Result<(), String> {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
         let cad = &mut self.workspace.interactive.cad;
-        let cad_ws = cad_workspace::CadWorkspace::from_cad_studio_state(cad)?;
-        let mesh = cad_ws.build_visbuffer_mesh()?;
+        let cache_key = (
+            cad.solid_kind_idx,
+            cad.dims_m.map(f32::to_bits),
+            cad.fillet_r_m.to_bits(),
+            cad_workspace::active_cad_backend(),
+        );
+        let (solid_name, mesh) = match &self.cached_cad_vis_mesh {
+            Some(cached) if cached.key == cache_key => (cached.name.clone(), cached.mesh.clone()),
+            _ => {
+                let cad_ws = cad_workspace::CadWorkspace::from_cad_studio_state(cad)?;
+                let built = cad_ws.build_visbuffer_mesh()?;
+                let name = cad_ws.part_id().to_string();
+                self.cached_cad_vis_mesh = Some(CachedCadVisMesh {
+                    key: cache_key,
+                    name: name.clone(),
+                    mesh: built.clone(),
+                });
+                (name, built)
+            }
+        };
         let tri_count = mesh.indices.len();
         cad.last_tri_count = tri_count;
         cad.last_vert_count = mesh.positions.len();
-        let solid_name = cad_ws.part_id().to_string();
 
         let dag = ClusterDag::build(&mesh);
         self.activate_imported_dag(
@@ -1954,15 +1984,24 @@ impl DesktopStudioApp {
         Ok((out_path, res.step_text))
     }
 
-    /// Exports the active CAD parametric solid from the single-truth `CadWorkspace` (`OcctShape`)
-    /// to a binary `.stl` file inside scratch and `AssetDb`.
+    /// Exports the active CAD parametric solid from the single-truth `CadWorkspace`
+    /// to a binary `.stl` file inside scratch and `AssetDb`, defaulting to pre-GAP-09 metres / Y-up.
     pub fn export_cad_stl_to_scratch(&mut self) -> Result<(PathBuf, usize), String> {
+        self.export_cad_stl_to_scratch_with_options(cad_workspace::StlExportOptions::default())
+    }
+
+    /// Exports the active CAD parametric solid from the single-truth `CadWorkspace` to a binary
+    /// `.stl` file inside scratch and `AssetDb` with explicit coordinate frame and units.
+    pub fn export_cad_stl_to_scratch_with_options(
+        &mut self,
+        opts: cad_workspace::StlExportOptions,
+    ) -> Result<(PathBuf, usize), String> {
         if self.showing_study() {
             return Err("Use Study CAM for this project or return to the CAD preset".into());
         }
         let cad = &mut self.workspace.interactive.cad;
         let cad_ws = cad_workspace::CadWorkspace::from_cad_studio_state(cad)?;
-        let stl_art = cad_ws.export_stl()?;
+        let stl_art = cad_ws.export_stl_with_options(opts)?;
         let tri_count = stl_art.triangle_count;
         let solid_name = stl_art.part_id;
         let stl = stl_art.stl_bytes;
@@ -1974,8 +2013,9 @@ impl DesktopStudioApp {
         let uri = format!("cad://mfg/{solid_name}.stl");
         let mut meta = std::collections::BTreeMap::new();
         meta.insert("format".into(), "binary_stl".into());
-        meta.insert("engine".into(), "brep-kernel::occt_native".into());
-        meta.insert("unit".into(), "mm".into());
+        meta.insert("engine".into(), cad_ws.backend().stl_engine_tag().into());
+        meta.insert("unit".into(), stl_art.coord_frame.unit_tag().into());
+        meta.insert("up_axis".into(), stl_art.coord_frame.up_axis_tag().into());
         meta.insert("tris".into(), tri_count.to_string());
         meta.insert(
             "signed_volume_mm3".into(),

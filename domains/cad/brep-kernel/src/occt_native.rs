@@ -1126,6 +1126,62 @@ mod ffi {
         "TKDESTEP",
     ];
 
+    type MakePrismFn = unsafe extern "C" fn(
+        *const f64,
+        *const BswOcctSeg2D,
+        *const u32,
+        u32,
+        f64,
+        f64,
+        f64,
+    ) -> *mut BswOcctShape;
+    type MakeRevolFn = unsafe extern "C" fn(
+        *const f64,
+        *const BswOcctSeg2D,
+        *const u32,
+        u32,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    ) -> *mut BswOcctShape;
+    type TransformTranslateFn =
+        unsafe extern "C" fn(*const BswOcctShape, f64, f64, f64) -> *mut BswOcctShape;
+    type TransformRotateFn = unsafe extern "C" fn(
+        *const BswOcctShape,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    ) -> *mut BswOcctShape;
+    type FilletMidpointsFn =
+        unsafe extern "C" fn(*const BswOcctShape, *const f64, usize, f64, f64) -> *mut BswOcctShape;
+    type FilletIndicesFn =
+        unsafe extern "C" fn(*const BswOcctShape, *const u32, usize, f64) -> *mut BswOcctShape;
+    type InspectEdgesFn = unsafe extern "C" fn(*const BswOcctShape, f64) -> *mut BswOcctEdgeList;
+    type EdgeListCountsFn =
+        unsafe extern "C" fn(*const BswOcctEdgeList, *mut u32, *mut u32, *mut u32) -> i32;
+    type EdgeListCopyFn = unsafe extern "C" fn(
+        *const BswOcctEdgeList,
+        *mut BswOcctEdgeRecord,
+        *mut f64,
+        *mut u32,
+    ) -> i32;
+    type EdgeListFreeFn = unsafe extern "C" fn(*mut BswOcctEdgeList);
+    type InspectFacesFn = unsafe extern "C" fn(*const BswOcctShape) -> *mut BswOcctFaceList;
+    type FaceListCountFn = unsafe extern "C" fn(*const BswOcctFaceList, *mut u32) -> i32;
+    type FaceListCopyFn =
+        unsafe extern "C" fn(*const BswOcctFaceList, *mut BswOcctFaceRecord) -> i32;
+    type FaceListFreeFn = unsafe extern "C" fn(*mut BswOcctFaceList);
+    type ClassifyPointsFn =
+        unsafe extern "C" fn(*const BswOcctShape, *const f64, usize, f64, *mut i32) -> i32;
+
     struct OcctApi {
         bin_dir: PathBuf,
         _libs: Vec<DynLib>,
@@ -1207,74 +1263,31 @@ mod ffi {
         ) -> i32,
         bytes_data: unsafe extern "C" fn(*const BswOcctByteBuf, *mut usize) -> *const u8,
         bytes_free: unsafe extern "C" fn(*mut BswOcctByteBuf),
-        make_prism: unsafe extern "C" fn(
-            *const f64,
-            *const BswOcctSeg2D,
-            *const u32,
-            u32,
-            f64,
-            f64,
-            f64,
-        ) -> *mut BswOcctShape,
-        make_revol: unsafe extern "C" fn(
-            *const f64,
-            *const BswOcctSeg2D,
-            *const u32,
-            u32,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-        ) -> *mut BswOcctShape,
-        transform_translate:
-            unsafe extern "C" fn(*const BswOcctShape, f64, f64, f64) -> *mut BswOcctShape,
-        transform_rotate: unsafe extern "C" fn(
-            *const BswOcctShape,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-            f64,
-        ) -> *mut BswOcctShape,
-        fillet_edges_by_midpoints: unsafe extern "C" fn(
-            *const BswOcctShape,
-            *const f64,
-            usize,
-            f64,
-            f64,
-        ) -> *mut BswOcctShape,
-        chamfer_edges_by_midpoints: unsafe extern "C" fn(
-            *const BswOcctShape,
-            *const f64,
-            usize,
-            f64,
-            f64,
-        ) -> *mut BswOcctShape,
-        fillet_edges_by_indices:
-            unsafe extern "C" fn(*const BswOcctShape, *const u32, usize, f64) -> *mut BswOcctShape,
-        chamfer_edges_by_indices:
-            unsafe extern "C" fn(*const BswOcctShape, *const u32, usize, f64) -> *mut BswOcctShape,
-        inspect_edges: unsafe extern "C" fn(*const BswOcctShape, f64) -> *mut BswOcctEdgeList,
-        edge_list_counts:
-            unsafe extern "C" fn(*const BswOcctEdgeList, *mut u32, *mut u32, *mut u32) -> i32,
-        edge_list_copy: unsafe extern "C" fn(
-            *const BswOcctEdgeList,
-            *mut BswOcctEdgeRecord,
-            *mut f64,
-            *mut u32,
-        ) -> i32,
-        edge_list_free: unsafe extern "C" fn(*mut BswOcctEdgeList),
-        inspect_faces: unsafe extern "C" fn(*const BswOcctShape) -> *mut BswOcctFaceList,
-        face_list_count: unsafe extern "C" fn(*const BswOcctFaceList, *mut u32) -> i32,
-        face_list_copy: unsafe extern "C" fn(*const BswOcctFaceList, *mut BswOcctFaceRecord) -> i32,
-        face_list_free: unsafe extern "C" fn(*mut BswOcctFaceList),
-        classify_points:
-            unsafe extern "C" fn(*const BswOcctShape, *const f64, usize, f64, *mut i32) -> i32,
+        make_prism: Option<MakePrismFn>,
+        make_revol: Option<MakeRevolFn>,
+        transform_translate: Option<TransformTranslateFn>,
+        transform_rotate: Option<TransformRotateFn>,
+        fillet_edges_by_midpoints: Option<FilletMidpointsFn>,
+        chamfer_edges_by_midpoints: Option<FilletMidpointsFn>,
+        fillet_edges_by_indices: Option<FilletIndicesFn>,
+        chamfer_edges_by_indices: Option<FilletIndicesFn>,
+        inspect_edges: Option<InspectEdgesFn>,
+        edge_list_counts: Option<EdgeListCountsFn>,
+        edge_list_copy: Option<EdgeListCopyFn>,
+        edge_list_free: Option<EdgeListFreeFn>,
+        inspect_faces: Option<InspectFacesFn>,
+        face_list_count: Option<FaceListCountFn>,
+        face_list_copy: Option<FaceListCopyFn>,
+        face_list_free: Option<FaceListFreeFn>,
+        classify_points: Option<ClassifyPointsFn>,
+    }
+
+    fn require_symbol<T: Copy>(sym: Option<T>, name: &str) -> Result<T, CadError> {
+        sym.ok_or_else(|| {
+            CadError::invalid_settings(format!(
+                "MissingSymbol `{name}` in `{BRIDGE_LIB_NAME}` (older bridge staged; rebuild with `python3 -I -B domains/cad/brep-kernel/native/build_bridge.py`)"
+            ))
+        })
     }
 
     static OCCT_API: OnceLock<Result<OcctApi, String>> = OnceLock::new();
@@ -1404,53 +1417,27 @@ mod ffi {
                         .map_err(|e| e.to_string())?,
                     bytes_data: lib.symbol(c"bsw_occt_bytes_data").map_err(|e| e.to_string())?,
                     bytes_free: lib.symbol(c"bsw_occt_bytes_free").map_err(|e| e.to_string())?,
-                    make_prism: lib.symbol(c"bsw_occt_make_prism").map_err(|e| e.to_string())?,
-                    make_revol: lib.symbol(c"bsw_occt_make_revol").map_err(|e| e.to_string())?,
-                    transform_translate: lib
-                        .symbol(c"bsw_occt_transform_translate")
-                        .map_err(|e| e.to_string())?,
-                    transform_rotate: lib
-                        .symbol(c"bsw_occt_transform_rotate")
-                        .map_err(|e| e.to_string())?,
+                    make_prism: lib.symbol(c"bsw_occt_make_prism").ok(),
+                    make_revol: lib.symbol(c"bsw_occt_make_revol").ok(),
+                    transform_translate: lib.symbol(c"bsw_occt_transform_translate").ok(),
+                    transform_rotate: lib.symbol(c"bsw_occt_transform_rotate").ok(),
                     fillet_edges_by_midpoints: lib
                         .symbol(c"bsw_occt_fillet_edges_by_midpoints")
-                        .map_err(|e| e.to_string())?,
+                        .ok(),
                     chamfer_edges_by_midpoints: lib
                         .symbol(c"bsw_occt_chamfer_edges_by_midpoints")
-                        .map_err(|e| e.to_string())?,
-                    fillet_edges_by_indices: lib
-                        .symbol(c"bsw_occt_fillet_edges_by_indices")
-                        .map_err(|e| e.to_string())?,
-                    chamfer_edges_by_indices: lib
-                        .symbol(c"bsw_occt_chamfer_edges_by_indices")
-                        .map_err(|e| e.to_string())?,
-                    inspect_edges: lib
-                        .symbol(c"bsw_occt_inspect_edges")
-                        .map_err(|e| e.to_string())?,
-                    edge_list_counts: lib
-                        .symbol(c"bsw_occt_edge_list_counts")
-                        .map_err(|e| e.to_string())?,
-                    edge_list_copy: lib
-                        .symbol(c"bsw_occt_edge_list_copy")
-                        .map_err(|e| e.to_string())?,
-                    edge_list_free: lib
-                        .symbol(c"bsw_occt_edge_list_free")
-                        .map_err(|e| e.to_string())?,
-                    inspect_faces: lib
-                        .symbol(c"bsw_occt_inspect_faces")
-                        .map_err(|e| e.to_string())?,
-                    face_list_count: lib
-                        .symbol(c"bsw_occt_face_list_count")
-                        .map_err(|e| e.to_string())?,
-                    face_list_copy: lib
-                        .symbol(c"bsw_occt_face_list_copy")
-                        .map_err(|e| e.to_string())?,
-                    face_list_free: lib
-                        .symbol(c"bsw_occt_face_list_free")
-                        .map_err(|e| e.to_string())?,
-                    classify_points: lib
-                        .symbol(c"bsw_occt_classify_points")
-                        .map_err(|e| e.to_string())?,
+                        .ok(),
+                    fillet_edges_by_indices: lib.symbol(c"bsw_occt_fillet_edges_by_indices").ok(),
+                    chamfer_edges_by_indices: lib.symbol(c"bsw_occt_chamfer_edges_by_indices").ok(),
+                    inspect_edges: lib.symbol(c"bsw_occt_inspect_edges").ok(),
+                    edge_list_counts: lib.symbol(c"bsw_occt_edge_list_counts").ok(),
+                    edge_list_copy: lib.symbol(c"bsw_occt_edge_list_copy").ok(),
+                    edge_list_free: lib.symbol(c"bsw_occt_edge_list_free").ok(),
+                    inspect_faces: lib.symbol(c"bsw_occt_inspect_faces").ok(),
+                    face_list_count: lib.symbol(c"bsw_occt_face_list_count").ok(),
+                    face_list_copy: lib.symbol(c"bsw_occt_face_list_copy").ok(),
+                    face_list_free: lib.symbol(c"bsw_occt_face_list_free").ok(),
+                    classify_points: lib.symbol(c"bsw_occt_classify_points").ok(),
                     _libs: libs,
                 }
             };
@@ -1556,28 +1543,28 @@ mod ffi {
 
     struct EdgeListPtr {
         raw: NonNull<BswOcctEdgeList>,
-        api: &'static OcctApi,
+        free_fn: unsafe extern "C" fn(*mut BswOcctEdgeList),
     }
 
     impl Drop for EdgeListPtr {
         fn drop(&mut self) {
             // SAFETY: `self.raw` was allocated by `bsw_occt_inspect_edges` and is owned uniquely here.
             unsafe {
-                (self.api.edge_list_free)(self.raw.as_ptr());
+                (self.free_fn)(self.raw.as_ptr());
             }
         }
     }
 
     struct FaceListPtr {
         raw: NonNull<BswOcctFaceList>,
-        api: &'static OcctApi,
+        free_fn: unsafe extern "C" fn(*mut BswOcctFaceList),
     }
 
     impl Drop for FaceListPtr {
         fn drop(&mut self) {
             // SAFETY: `self.raw` was allocated by `bsw_occt_inspect_faces` and is owned uniquely here.
             unsafe {
-                (self.api.face_list_free)(self.raw.as_ptr());
+                (self.free_fn)(self.raw.as_ptr());
             }
         }
     }
@@ -2174,12 +2161,13 @@ mod ffi {
         vector: [f64; 3],
     ) -> Result<ShapePtr, CadError> {
         let api = load_api()?;
+        let sym = require_symbol(api.make_prism, "bsw_occt_make_prism")?;
         let enc = encode_profile(profile)?;
         let loop_count = u32::try_from(enc.counts.len())
             .map_err(|_| CadError::resource_limit("profile loop count overflow"))?;
         // SAFETY: `enc` buffers remain valid for the duration of the FFI call.
         let ptr = unsafe {
-            (api.make_prism)(
+            sym(
                 enc.plane_9.as_ptr(),
                 enc.segs.as_ptr(),
                 enc.counts.as_ptr(),
@@ -2199,12 +2187,13 @@ mod ffi {
         angle_rad: f64,
     ) -> Result<ShapePtr, CadError> {
         let api = load_api()?;
+        let sym = require_symbol(api.make_revol, "bsw_occt_make_revol")?;
         let enc = encode_profile(profile)?;
         let loop_count = u32::try_from(enc.counts.len())
             .map_err(|_| CadError::resource_limit("profile loop count overflow"))?;
         // SAFETY: `enc` buffers remain valid for the duration of the FFI call.
         let ptr = unsafe {
-            (api.make_revol)(
+            sym(
                 enc.plane_9.as_ptr(),
                 enc.segs.as_ptr(),
                 enc.counts.as_ptr(),
@@ -2225,10 +2214,12 @@ mod ffi {
         shape: &ShapePtr,
         delta: [f64; 3],
     ) -> Result<ShapePtr, CadError> {
+        let sym = require_symbol(
+            shape.api.transform_translate,
+            "bsw_occt_transform_translate",
+        )?;
         // SAFETY: `shape.raw` is a valid non-null `BswOcctShape*`.
-        let ptr = unsafe {
-            (shape.api.transform_translate)(shape.raw.as_ptr(), delta[0], delta[1], delta[2])
-        };
+        let ptr = unsafe { sym(shape.raw.as_ptr(), delta[0], delta[1], delta[2]) };
         ShapePtr::from_raw(
             shape.api,
             ptr,
@@ -2243,9 +2234,10 @@ mod ffi {
         axis_dir: [f64; 3],
         angle_rad: f64,
     ) -> Result<ShapePtr, CadError> {
+        let sym = require_symbol(shape.api.transform_rotate, "bsw_occt_transform_rotate")?;
         // SAFETY: `shape.raw` is a valid non-null `BswOcctShape*`.
         let ptr = unsafe {
-            (shape.api.transform_rotate)(
+            sym(
                 shape.raw.as_ptr(),
                 axis_origin[0],
                 axis_origin[1],
@@ -2270,13 +2262,17 @@ mod ffi {
         tol: f64,
         radius: f64,
     ) -> Result<ShapePtr, CadError> {
+        let sym = require_symbol(
+            shape.api.fillet_edges_by_midpoints,
+            "bsw_occt_fillet_edges_by_midpoints",
+        )?;
         let mut flat = Vec::with_capacity(midpoints.len() * 3);
         for &m in midpoints {
             flat.extend_from_slice(&m);
         }
         // SAFETY: `shape.raw` is valid and `flat` contains `3 * midpoints.len()` finite doubles.
         let ptr = unsafe {
-            (shape.api.fillet_edges_by_midpoints)(
+            sym(
                 shape.raw.as_ptr(),
                 flat.as_ptr(),
                 midpoints.len(),
@@ -2298,13 +2294,17 @@ mod ffi {
         tol: f64,
         distance: f64,
     ) -> Result<ShapePtr, CadError> {
+        let sym = require_symbol(
+            shape.api.chamfer_edges_by_midpoints,
+            "bsw_occt_chamfer_edges_by_midpoints",
+        )?;
         let mut flat = Vec::with_capacity(midpoints.len() * 3);
         for &m in midpoints {
             flat.extend_from_slice(&m);
         }
         // SAFETY: `shape.raw` is valid and `flat` contains `3 * midpoints.len()` finite doubles.
         let ptr = unsafe {
-            (shape.api.chamfer_edges_by_midpoints)(
+            sym(
                 shape.raw.as_ptr(),
                 flat.as_ptr(),
                 midpoints.len(),
@@ -2325,9 +2325,13 @@ mod ffi {
         edge_indices: &[u32],
         radius: f64,
     ) -> Result<ShapePtr, CadError> {
+        let sym = require_symbol(
+            shape.api.fillet_edges_by_indices,
+            "bsw_occt_fillet_edges_by_indices",
+        )?;
         // SAFETY: `shape.raw` is valid and `edge_indices` is a valid slice of `u32`.
         let ptr = unsafe {
-            (shape.api.fillet_edges_by_indices)(
+            sym(
                 shape.raw.as_ptr(),
                 edge_indices.as_ptr(),
                 edge_indices.len(),
@@ -2347,9 +2351,13 @@ mod ffi {
         edge_indices: &[u32],
         distance: f64,
     ) -> Result<ShapePtr, CadError> {
+        let sym = require_symbol(
+            shape.api.chamfer_edges_by_indices,
+            "bsw_occt_chamfer_edges_by_indices",
+        )?;
         // SAFETY: `shape.raw` is valid and `edge_indices` is a valid slice of `u32`.
         let ptr = unsafe {
-            (shape.api.chamfer_edges_by_indices)(
+            sym(
                 shape.raw.as_ptr(),
                 edge_indices.as_ptr(),
                 edge_indices.len(),
@@ -2368,19 +2376,24 @@ mod ffi {
         shape: &ShapePtr,
         deflection: f64,
     ) -> Result<Vec<OcctEdgeInfo>, CadError> {
+        let inspect_fn = require_symbol(shape.api.inspect_edges, "bsw_occt_inspect_edges")?;
+        let counts_fn = require_symbol(shape.api.edge_list_counts, "bsw_occt_edge_list_counts")?;
+        let copy_fn = require_symbol(shape.api.edge_list_copy, "bsw_occt_edge_list_copy")?;
+        let free_fn = require_symbol(shape.api.edge_list_free, "bsw_occt_edge_list_free")?;
+
         // SAFETY: `shape.raw` is valid.
-        let raw_list = unsafe { (shape.api.inspect_edges)(shape.raw.as_ptr(), deflection) };
+        let raw_list = unsafe { inspect_fn(shape.raw.as_ptr(), deflection) };
         let list = EdgeListPtr {
             raw: NonNull::new(raw_list).ok_or_else(|| {
                 CadError::topology(read_last_error(shape.api, "bsw_occt_inspect_edges failed"))
             })?,
-            api: shape.api,
+            free_fn,
         };
 
         let (mut n_edges, mut n_poly_pts, mut n_adj_faces) = (0_u32, 0_u32, 0_u32);
         // SAFETY: `list.raw` is valid and output pointers are stack locals.
         let rc = unsafe {
-            (list.api.edge_list_counts)(
+            counts_fn(
                 list.raw.as_ptr(),
                 &mut n_edges,
                 &mut n_poly_pts,
@@ -2389,7 +2402,7 @@ mod ffi {
         };
         if rc != 0 {
             return Err(CadError::topology(read_last_error(
-                list.api,
+                shape.api,
                 "bsw_occt_edge_list_counts failed",
             )));
         }
@@ -2408,7 +2421,7 @@ mod ffi {
 
         // SAFETY: Output buffers match exact counts from `bsw_occt_edge_list_counts`.
         let copy_rc = unsafe {
-            (list.api.edge_list_copy)(
+            copy_fn(
                 list.raw.as_ptr(),
                 raw_edges.as_mut_ptr(),
                 raw_poly.as_mut_ptr(),
@@ -2417,7 +2430,7 @@ mod ffi {
         };
         if copy_rc != 0 {
             return Err(CadError::topology(read_last_error(
-                list.api,
+                shape.api,
                 "bsw_occt_edge_list_copy failed",
             )));
         }
@@ -2466,21 +2479,26 @@ mod ffi {
     }
 
     pub(super) fn inspect_faces(shape: &ShapePtr) -> Result<Vec<OcctFaceInfo>, CadError> {
+        let inspect_fn = require_symbol(shape.api.inspect_faces, "bsw_occt_inspect_faces")?;
+        let count_fn = require_symbol(shape.api.face_list_count, "bsw_occt_face_list_count")?;
+        let copy_fn = require_symbol(shape.api.face_list_copy, "bsw_occt_face_list_copy")?;
+        let free_fn = require_symbol(shape.api.face_list_free, "bsw_occt_face_list_free")?;
+
         // SAFETY: `shape.raw` is valid.
-        let raw_list = unsafe { (shape.api.inspect_faces)(shape.raw.as_ptr()) };
+        let raw_list = unsafe { inspect_fn(shape.raw.as_ptr()) };
         let list = FaceListPtr {
             raw: NonNull::new(raw_list).ok_or_else(|| {
                 CadError::topology(read_last_error(shape.api, "bsw_occt_inspect_faces failed"))
             })?,
-            api: shape.api,
+            free_fn,
         };
 
         let mut n_faces = 0_u32;
         // SAFETY: `list.raw` is valid and `n_faces` is a stack local.
-        let rc = unsafe { (list.api.face_list_count)(list.raw.as_ptr(), &mut n_faces) };
+        let rc = unsafe { count_fn(list.raw.as_ptr(), &mut n_faces) };
         if rc != 0 {
             return Err(CadError::topology(read_last_error(
-                list.api,
+                shape.api,
                 "bsw_occt_face_list_count failed",
             )));
         }
@@ -2488,11 +2506,10 @@ mod ffi {
         let nf = n_faces as usize;
         let mut raw_faces = vec![BswOcctFaceRecord::default(); nf];
         // SAFETY: `raw_faces` has exact length `n_faces`.
-        let copy_rc =
-            unsafe { (list.api.face_list_copy)(list.raw.as_ptr(), raw_faces.as_mut_ptr()) };
+        let copy_rc = unsafe { copy_fn(list.raw.as_ptr(), raw_faces.as_mut_ptr()) };
         if copy_rc != 0 {
             return Err(CadError::topology(read_last_error(
-                list.api,
+                shape.api,
                 "bsw_occt_face_list_copy failed",
             )));
         }
@@ -2550,6 +2567,7 @@ mod ffi {
         points: &[[f64; 3]],
         tol: f64,
     ) -> Result<Vec<OcctPointState>, CadError> {
+        let sym = require_symbol(shape.api.classify_points, "bsw_occt_classify_points")?;
         let mut flat = Vec::with_capacity(points.len() * 3);
         for &p in points {
             flat.extend_from_slice(&p);
@@ -2557,7 +2575,7 @@ mod ffi {
         let mut raw_states = vec![0_i32; points.len()];
         // SAFETY: `shape.raw` is valid; `flat` has `3 * points.len()` elements; `raw_states` has `points.len()`.
         let rc = unsafe {
-            (shape.api.classify_points)(
+            sym(
                 shape.raw.as_ptr(),
                 flat.as_ptr(),
                 points.len(),
@@ -2579,5 +2597,24 @@ mod ffi {
                 _ => OcctPointState::Outside,
             })
             .collect())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn optional_bridge_symbol_returns_missing_symbol_error_when_absent() {
+            let err = require_symbol::<fn()>(None, "bsw_occt_make_prism").unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("MissingSymbol") && msg.contains("bsw_occt_make_prism"),
+                "unexpected missing-symbol error: {msg}"
+            );
+
+            fn dummy() {}
+            let resolved = require_symbol(Some(dummy as fn()), "bsw_occt_make_prism").unwrap();
+            resolved();
+        }
     }
 }

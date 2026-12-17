@@ -1,7 +1,7 @@
+use desktop_studio::studio_shell::{StudioMode, all_studio_presets};
 use desktop_studio::viewport::{STUDIO_ORDER, tab_rect};
 use desktop_studio::win32_host::HostEvent;
 use desktop_studio::{AdaptiveVizMode, DesktopStudioApp, run_smoke_session};
-use desktop_studio::studio_shell::{StudioMode, all_studio_presets};
 
 fn ensure_broadsword_game_exe() {
     static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -20,7 +20,10 @@ fn ensure_broadsword_game_exe() {
                 let profile_name = if is_release { "release" } else { "debug" };
                 cur_exe
                     .ancestors()
-                    .find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(profile_name)))
+                    .find(|p| {
+                        p.file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(profile_name))
+                    })
                     .and_then(|p| p.parent())
                     .map(std::path::Path::to_path_buf)
             });
@@ -90,8 +93,7 @@ fn smoke_session_covers_all_9_studios_zero_copy() {
         if gpu::shared_context().is_ok() {
             assert_eq!(report.presenter_mode, "headless-gpu");
             assert!(
-                !report.presenter_adapter.is_empty()
-                    && report.presenter_adapter != "headless-gpu",
+                !report.presenter_adapter.is_empty() && report.presenter_adapter != "headless-gpu",
                 "expected concrete adapter name in headless-gpu mode, got {:?}",
                 report.presenter_adapter
             );
@@ -162,10 +164,7 @@ fn adr_0004_manifest_has_no_cross_group_or_external_deps() {
         );
         let path_start = line.find("path =").expect("path attr") + "path =".len();
         let rest = line[path_start..].trim();
-        let quoted = rest
-            .split('"')
-            .nth(1)
-            .expect("quoted dependency path");
+        let quoted = rest.split('"').nth(1).expect("quoted dependency path");
         let is_same_host = quoted.starts_with("../") && !quoted.starts_with("../../");
         let is_allowed_layer = quoted.starts_with("../../core/")
             || quoted.starts_with("../../platform/")
@@ -176,7 +175,10 @@ fn adr_0004_manifest_has_no_cross_group_or_external_deps() {
         );
     }
 
-    assert!(dep_count >= 3, "expected workspace dependencies in Cargo.toml");
+    assert!(
+        dep_count >= 3,
+        "expected workspace dependencies in Cargo.toml"
+    );
 }
 
 #[test]
@@ -236,11 +238,15 @@ fn adaptive_zoom_transitions_dag_cut_and_viz_modes_produce_distinct_hashes() {
     // Cycle visualization modes at far zoom via HostEvent and verify distinct hashes.
     assert!(app.handle_event(HostEvent::CycleAdaptiveViz).unwrap());
     assert_eq!(app.adaptive_viz, AdaptiveVizMode::ClusterIds);
-    let far_clusters_hash = app.step_and_render().expect("far ClusterIds render succeeds");
+    let far_clusters_hash = app
+        .step_and_render()
+        .expect("far ClusterIds render succeeds");
 
     assert!(app.handle_event(HostEvent::CycleAdaptiveViz).unwrap());
     assert_eq!(app.adaptive_viz, AdaptiveVizMode::VoxelFarField);
-    let far_voxels_hash = app.step_and_render().expect("far VoxelFarField render succeeds");
+    let far_voxels_hash = app
+        .step_and_render()
+        .expect("far VoxelFarField render succeeds");
 
     assert_ne!(far_lit_hash, far_clusters_hash);
     assert_ne!(far_lit_hash, far_voxels_hash);
@@ -249,7 +255,9 @@ fn adaptive_zoom_transitions_dag_cut_and_viz_modes_produce_distinct_hashes() {
     // Toggle adaptive off and back on via G event.
     assert!(app.handle_event(HostEvent::ToggleAdaptive).unwrap());
     assert!(!app.adaptive_enabled);
-    let classic_hash = app.step_and_render().expect("classic diorama render succeeds");
+    let classic_hash = app
+        .step_and_render()
+        .expect("classic diorama render succeeds");
     assert_ne!(classic_hash, far_voxels_hash);
     assert!(app.handle_event(HostEvent::ToggleAdaptive).unwrap());
     assert!(app.adaptive_enabled);
@@ -300,7 +308,9 @@ fn gpu_visbuffer_toggle_and_live_sculpt_refit_updates_pixels() {
     assert_eq!(app.sculpt_refit_count, 2);
     assert!(app.last_refit_us > 0.0);
 
-    let gpu_after = app.step_and_render().expect("GPU render after sculpt succeeds");
+    let gpu_after = app
+        .step_and_render()
+        .expect("GPU render after sculpt succeeds");
     assert_ne!(gpu_before, gpu_after);
     let after_vp: Vec<u32> = {
         let fb = app.framebuffer();
@@ -345,15 +355,23 @@ fn studio_sculpt_and_entity_placement_exports_valid_bslevel() {
     assert!(app.handle_event(HostEvent::CyclePlacementTool).unwrap());
     assert_eq!(app.placement_tool, PlacementTool::PlaceCrystal);
     assert!(!app.sculpt_mode);
-    assert!(app.place_entity_at_norm(0.45, 0.52, LevelEntityKind::Crystal).is_some());
+    assert!(
+        app.place_entity_at_norm(0.45, 0.52, LevelEntityKind::Crystal)
+            .is_some()
+    );
 
     assert!(app.handle_event(HostEvent::CyclePlacementTool).unwrap());
     assert_eq!(app.placement_tool, PlacementTool::PlaceDrone);
-    assert!(app.place_entity_at_norm(0.56, 0.50, LevelEntityKind::PatrolDrone).is_some());
+    assert!(
+        app.place_entity_at_norm(0.56, 0.50, LevelEntityKind::PatrolDrone)
+            .is_some()
+    );
 
     let out_dir = std::env::temp_dir().join(format!("bs-studio-lvl-{}", std::process::id()));
     let out_path = out_dir.join("test_scene.bslevel");
-    let exported = app.export_level_to_path(&out_path).expect("export .bslevel");
+    let exported = app
+        .export_level_to_path(&out_path)
+        .expect("export .bslevel");
     assert_eq!(exported.sculpt_stamps.len(), 1);
     assert_eq!(exported.entities.len(), 2);
 
@@ -394,7 +412,11 @@ fn studio_entity_undo_redo_delete_and_level_reload_round_trip() {
     // Switch back to Orbit mode and click near the first crystal to select & delete it.
     app.placement_tool = PlacementTool::Orbit;
     let picked = app.select_entity_at_norm(0.45, 0.52);
-    assert_eq!(picked, Some(id1), "expected screen-space pick on crystal #1");
+    assert_eq!(
+        picked,
+        Some(id1),
+        "expected screen-space pick on crystal #1"
+    );
     assert!(app.handle_event(HostEvent::DeleteSelected).unwrap());
     assert_eq!(app.placed_entities.len(), 1);
     assert_eq!(app.placed_entities[0].id, id2);
@@ -403,7 +425,8 @@ fn studio_entity_undo_redo_delete_and_level_reload_round_trip() {
     let out_dir = std::env::temp_dir().join(format!("bs-studio-reload-{}", std::process::id()));
     let out_path = out_dir.join("authored_world.bslevel");
     let expected_stamp_pos = app.sculpt_stamps[0].center;
-    app.export_level_to_path(&out_path).expect("export .bslevel");
+    app.export_level_to_path(&out_path)
+        .expect("export .bslevel");
 
     let mut reloaded_app = DesktopStudioApp::new();
     reloaded_app.paused = true;
@@ -416,7 +439,9 @@ fn studio_entity_undo_redo_delete_and_level_reload_round_trip() {
     assert_eq!(reloaded_app.placed_entities[0].id, id2);
     assert_eq!(reloaded_app.sculpt_stamps.len(), 1);
     assert!((reloaded_app.sculpt_stamps[0].center[0] - expected_stamp_pos[0]).abs() < 1e-4);
-    let reloaded_hash = reloaded_app.step_and_render().expect("render reloaded studio");
+    let reloaded_hash = reloaded_app
+        .step_and_render()
+        .expect("render reloaded studio");
     assert_ne!(reloaded_hash, 0);
 
     let _ = std::fs::remove_dir_all(&out_dir);
@@ -537,7 +562,9 @@ NODATA_value -9999
     assert!((app.placed_entities[0].pos[0] - moved_pos[0]).abs() < 1e-4);
 
     // Re-export and verify both the DEM heightfield and moved entity persist.
-    let reexported = app.export_level_to_path(&reexport_path).expect("re-export level");
+    let reexported = app
+        .export_level_to_path(&reexport_path)
+        .expect("re-export level");
     assert!(reexported.heightfield.is_some());
     assert_eq!(reexported.entities.len(), 1);
     assert!((reexported.entities[0].pos[0] - moved_pos[0]).abs() < 1e-4);
@@ -564,13 +591,16 @@ fn sculpt_brush_controls_coalesced_undo_redo_and_gpu_two_pass_refit() {
     // Brush size/strength controls via HostEvent clamp cleanly.
     for _ in 0..40 {
         app.handle_event(HostEvent::AdjustBrushRadius(1.0)).unwrap();
-        app.handle_event(HostEvent::AdjustBrushStrength(0.5)).unwrap();
+        app.handle_event(HostEvent::AdjustBrushStrength(0.5))
+            .unwrap();
     }
     assert!((app.brush.radius - BRUSH_RADIUS_MAX).abs() < 1e-5);
     assert!((app.brush.strength - BRUSH_STRENGTH_MAX).abs() < 1e-5);
     for _ in 0..40 {
-        app.handle_event(HostEvent::AdjustBrushRadius(-1.0)).unwrap();
-        app.handle_event(HostEvent::AdjustBrushStrength(-0.5)).unwrap();
+        app.handle_event(HostEvent::AdjustBrushRadius(-1.0))
+            .unwrap();
+        app.handle_event(HostEvent::AdjustBrushStrength(-0.5))
+            .unwrap();
     }
     assert!((app.brush.radius - BRUSH_RADIUS_MIN).abs() < 1e-5);
     assert!((app.brush.strength - BRUSH_STRENGTH_MIN).abs() < 1e-5);
@@ -654,7 +684,9 @@ fn sculpt_brush_controls_coalesced_undo_redo_and_gpu_two_pass_refit() {
 
     app.handle_event(HostEvent::Undo).unwrap();
     assert_eq!(app.sculpt_stamps.len(), 0);
-    let _ = app.step_and_render().expect("undone sculpt two-pass render");
+    let _ = app
+        .step_and_render()
+        .expect("undone sculpt two-pass render");
     let undone_vp = extract_3d_vp(&app);
     assert_eq!(
         undone_vp, baseline_vp,
@@ -663,7 +695,9 @@ fn sculpt_brush_controls_coalesced_undo_redo_and_gpu_two_pass_refit() {
 
     app.handle_event(HostEvent::Redo).unwrap();
     assert_eq!(app.sculpt_stamps.len(), 3);
-    let _ = app.step_and_render().expect("redone sculpt two-pass render");
+    let _ = app
+        .step_and_render()
+        .expect("redone sculpt two-pass render");
     let redone_vp = extract_3d_vp(&app);
     assert_eq!(redone_vp, sculpted_vp);
 
@@ -702,7 +736,8 @@ f 4 1 5 8
 ";
     std::fs::write(&obj_path, obj_text).expect("write temp obj");
 
-    app.load_obj_from_path(&obj_path).expect("load OBJ into GPU VisBuffer");
+    app.load_obj_from_path(&obj_path)
+        .expect("load OBJ into GPU VisBuffer");
     assert_eq!(app.vis_scene_source, VisBufferSceneSource::ImportedMesh);
     assert!(!app.sculpt_mode);
     // Sculpt safety guard: must refuse to mutate or upload dirty terrain chunks over OBJ buffer.
@@ -774,14 +809,13 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
         EDA_CLEAR_BTN, EDA_DRC_BTN, EDA_GERBER_BTN, EDA_GRID_RECT, EDA_LAYER_BTN,
         GEO_APPLY_TERRAIN_BTN, GEO_CYCLE_BTN, GEO_ELEV_INC_BTN, GEO_EXPORT_SVG_BTN,
         IMG_CANVAS_RECT, IMG_COLOR_BTN, IMG_ERASER_BTN, IMG_EXPORT_PNG_BTN, IMG_RAD_INC_BTN,
-        IMG_REDO_BTN, IMG_UNDO_BTN, MEDIA_EDL_BTN,
-        MEDIA_GAIN_INC_BTN, MEDIA_PLAY_BTN, MEDIA_SPLIT_BTN, MEDIA_TIMELINE_RECT,
-        MEDIA_TRIM_INC_BTN, SIM_CHECK_MESH_BTN, SIM_FOOTPRINT_BTN, SIM_LOAD_INC_BTN, SIM_PRESET_BTN,
-        SIM_SOLVE_BTN, SIM_STIFF_INC_BTN,
+        IMG_REDO_BTN, IMG_UNDO_BTN, MEDIA_EDL_BTN, MEDIA_GAIN_INC_BTN, MEDIA_PLAY_BTN,
+        MEDIA_SPLIT_BTN, MEDIA_TIMELINE_RECT, MEDIA_TRIM_INC_BTN, SIM_CHECK_MESH_BTN,
+        SIM_FOOTPRINT_BTN, SIM_LOAD_INC_BTN, SIM_PRESET_BTN, SIM_SOLVE_BTN, SIM_STIFF_INC_BTN,
         UiRect, has_interactive_panel, resolve_scratch_file,
     };
-    use live_link::LevelBiome;
     use desktop_studio::studio_shell::StudioId;
+    use live_link::LevelBiome;
 
     let click_rect = |app: &mut DesktopStudioApp, r: UiRect| {
         let x = r.x + r.w / 2;
@@ -820,8 +854,15 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
 
     click_rect(&mut app, CAD_EXPORT_STL_BTN);
     assert!(app.workspace.interactive.cad.last_stl_bytes > 84);
-    let stl_path = resolve_scratch_file(&format!("{}.stl", app.workspace.interactive.cad.solid_name()));
-    assert!(stl_path.is_file(), "expected binary STL at {}", stl_path.display());
+    let stl_path = resolve_scratch_file(&format!(
+        "{}.stl",
+        app.workspace.interactive.cad.solid_name()
+    ));
+    assert!(
+        stl_path.is_file(),
+        "expected binary STL at {}",
+        stl_path.display()
+    );
     let _ = std::fs::remove_file(&stl_path);
 
     click_rect(&mut app, CAD_IMPORT_VIS_BTN);
@@ -842,7 +883,11 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     click_rect(&mut app, GEO_EXPORT_SVG_BTN);
     assert!(app.workspace.interactive.geo.last_svg_bytes > 500);
     let svg_path = resolve_scratch_file("volcanic_caldera_map.svg");
-    assert!(svg_path.is_file(), "expected Geo SVG map at {}", svg_path.display());
+    assert!(
+        svg_path.is_file(),
+        "expected Geo SVG map at {}",
+        svg_path.display()
+    );
     let _ = std::fs::remove_file(&svg_path);
     assert_ne!(app.step_and_render().unwrap(), 0);
 
@@ -971,12 +1016,18 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     click_rect(&mut app, MEDIA_GAIN_INC_BTN);
     let clips_before = app.workspace.interactive.media.clips.len();
     click_rect(&mut app, MEDIA_SPLIT_BTN);
-    assert_eq!(app.workspace.interactive.media.clips.len(), clips_before + 1);
+    assert_eq!(
+        app.workspace.interactive.media.clips.len(),
+        clips_before + 1
+    );
     click_rect(&mut app, MEDIA_TIMELINE_RECT);
     let playhead_before = app.workspace.interactive.media.playhead_sec;
     click_rect(&mut app, MEDIA_PLAY_BTN);
     let _ = app.step_and_render().unwrap();
-    assert_ne!(app.workspace.interactive.media.playhead_sec, playhead_before);
+    assert_ne!(
+        app.workspace.interactive.media.playhead_sec,
+        playhead_before
+    );
     click_rect(&mut app, MEDIA_EDL_BTN);
     assert!(
         app.workspace
@@ -987,7 +1038,11 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
             .is_some()
     );
     let edl_path = resolve_scratch_file("media-master.edl");
-    assert!(edl_path.is_file(), "expected scratch EDL at {}", edl_path.display());
+    assert!(
+        edl_path.is_file(),
+        "expected scratch EDL at {}",
+        edl_path.display()
+    );
     let _ = std::fs::remove_file(&edl_path);
 
     // 7. EDA interactive UI: layer toggle, trace route, DRC edge check, and Gerber/Excellon export.
@@ -1011,7 +1066,8 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     assert_eq!(app.workspace.interactive.eda.drc_violations, 2);
     click_rect(&mut app, EDA_GERBER_BTN);
     assert!(app.mode_status.contains("DRC failed"));
-    app.run_script_text("eda_route vcc top\neda_route gnd bottom").unwrap();
+    app.run_script_text("eda_route vcc top\neda_route gnd bottom")
+        .unwrap();
     assert_eq!(app.workspace.interactive.eda.drc_violations, 0);
     click_rect(&mut app, EDA_GERBER_BTN);
     assert!(
@@ -1037,7 +1093,10 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
     click_rect(&mut app, SIM_STIFF_INC_BTN);
     assert!(app.workspace.interactive.sim.max_deflection_mm < def1);
     click_rect(&mut app, SIM_PRESET_BTN);
-    assert_eq!(app.workspace.interactive.sim.preset_name(), "SIMPLY_SUPPORTED");
+    assert_eq!(
+        app.workspace.interactive.sim.preset_name(),
+        "SIMPLY_SUPPORTED"
+    );
     click_rect(&mut app, SIM_SOLVE_BTN);
     assert!(
         app.workspace
@@ -1050,12 +1109,18 @@ fn interactive_mode_uis_cad_geo_image_dev_audio_zero_copy() {
 
     let line_peak = app.workspace.interactive.sim.max_stress_mpa;
     click_rect(&mut app, SIM_FOOTPRINT_BTN);
-    assert_eq!(app.workspace.interactive.sim.preset_name(), "SUPPORTED_STRIP");
+    assert_eq!(
+        app.workspace.interactive.sim.preset_name(),
+        "SUPPORTED_STRIP"
+    );
     assert!(app.workspace.interactive.sim.max_stress_mpa < line_peak);
     click_rect(&mut app, SIM_CHECK_MESH_BTN);
     assert_eq!(app.mode_status, "2X MESH PEAK -0.1% RMS +0.1%");
     click_rect(&mut app, SIM_FOOTPRINT_BTN);
-    assert_eq!(app.workspace.interactive.sim.preset_name(), "SIMPLY_SUPPORTED");
+    assert_eq!(
+        app.workspace.interactive.sim.preset_name(),
+        "SIMPLY_SUPPORTED"
+    );
 
     // 9. Dev text edit buffer & cursor navigation without mutating real repo files.
     app.select_studio(StudioId::DevSelfHost);
@@ -1098,8 +1163,14 @@ fn dcc_glb_export_and_pie_audio_trigger_work_cleanly() {
     assert_eq!(&glb_bytes[0..4], b"glTF");
     let _ = std::fs::remove_dir_all(&out_dir);
 
-    assert!(app.place_entity_at_norm(0.50, 0.50, LevelEntityKind::PlayerSpawn).is_some());
-    assert!(app.place_entity_at_norm(0.50, 0.50, LevelEntityKind::Crystal).is_some());
+    assert!(
+        app.place_entity_at_norm(0.50, 0.50, LevelEntityKind::PlayerSpawn)
+            .is_some()
+    );
+    assert!(
+        app.place_entity_at_norm(0.50, 0.50, LevelEntityKind::Crystal)
+            .is_some()
+    );
     assert!(app.toggle_playtest());
     assert!(app.step_playtest(0.0, 0.0, 0.02));
     assert_eq!(app.pie_audio_trigger, Some(2));
@@ -1134,8 +1205,8 @@ fn hero_glb_textured_roundtrip_live_paint_3d_anim_and_dev_error_jump() {
     use desktop_studio::modes_ui::{
         DEV_JMP_ERR_BTN, IMG_CANVAS_RECT, IMG_VIEW_HERO_BTN, hit_test_mode_ui,
     };
-    use live_link::import_glb_mesh_bytes;
     use desktop_studio::studio_shell::StudioId;
+    use live_link::import_glb_mesh_bytes;
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1163,12 +1234,17 @@ fn hero_glb_textured_roundtrip_live_paint_3d_anim_and_dev_error_jump() {
     .expect("hit IMG_CANVAS_RECT");
     app.execute_mode_ui_action(act_paint).unwrap();
     let h_post_paint = app.step_and_render().unwrap();
-    assert_ne!(h_pre_paint, h_post_paint, "live paint stroke must update 3D hero");
+    assert_ne!(
+        h_pre_paint, h_post_paint,
+        "live paint stroke must update 3D hero"
+    );
 
     // 2. Export textured hero GLB, decode via pure-std importer, and reload via --glb path
     let out_dir = std::env::temp_dir().join(format!("bs-glb-rt-{}", std::process::id()));
     let glb_path = out_dir.join("hero_painted.glb");
-    let _ = app.export_dcc_hero_glb(&glb_path).expect("export textured hero GLB");
+    let _ = app
+        .export_dcc_hero_glb(&glb_path)
+        .expect("export textured hero GLB");
     let glb_bytes = std::fs::read(&glb_path).unwrap();
     let glb_str = String::from_utf8_lossy(&glb_bytes);
     assert!(glb_str.contains("\"baseColorTexture\""));
@@ -1187,7 +1263,9 @@ fn hero_glb_textured_roundtrip_live_paint_3d_anim_and_dev_error_jump() {
     assert!(app.hero_anim_phase > 0.2);
     assert_ne!(h_anim0, h_anim1);
 
-    let tris = app.load_glb_from_path(&glb_path).expect("load_glb_from_path");
+    let tris = app
+        .load_glb_from_path(&glb_path)
+        .expect("load_glb_from_path");
     assert_eq!(tris, decoded.indices.len());
     let _ = std::fs::remove_dir_all(&out_dir);
 
@@ -1257,7 +1335,10 @@ fn gpu_albedo_texture_sun_gi_cad_gcode_and_audio_mute_work_cleanly() {
     app.handle_event(HostEvent::CycleSunAngle).unwrap();
     assert_eq!(app.sun_angle_idx, 1);
     let h_sun = app.step_and_render().unwrap();
-    assert_ne!(h_albedo, h_sun, "sun angle + GI update must change rendered frame");
+    assert_ne!(
+        h_albedo, h_sun,
+        "sun angle + GI update must change rendered frame"
+    );
 
     // 3. CAD G-code export button writes RS-274 .nc to scratch + AssetDb
     app.select_studio(StudioId::Cad);
@@ -1280,8 +1361,8 @@ fn gpu_albedo_texture_sun_gi_cad_gcode_and_audio_mute_work_cleanly() {
     app.select_studio(StudioId::Audio);
     for track in 0..4 {
         let r = audio_track_mute_rect(track);
-        let act = hit_test_mode_ui(StudioId::Audio, r.x + 4, r.y + 4, false)
-            .expect("hit mute track");
+        let act =
+            hit_test_mode_ui(StudioId::Audio, r.x + 4, r.y + 4, false).expect("hit mute track");
         app.execute_mode_ui_action(act).unwrap();
     }
     assert_eq!(app.workspace.interactive.audio.track_muted, [true; 4]);
@@ -1293,11 +1374,11 @@ fn gpu_albedo_texture_sun_gi_cad_gcode_and_audio_mute_work_cleanly() {
 #[test]
 fn wave_f_live_timeline_biome_switcher_and_stereo_audio_end_to_end() {
     use desktop_studio::modes_ui::{
-        AUDIO_GAIN_DEC_BTN, AUDIO_SEL_TRACK_BTN, AUDIO_WAV_BTN, GEO_BIOME_BTN,
-        MEDIA_TIMELINE_RECT, ModeUiAction, hit_test_mode_ui, resolve_scratch_file,
+        AUDIO_GAIN_DEC_BTN, AUDIO_SEL_TRACK_BTN, AUDIO_WAV_BTN, GEO_BIOME_BTN, MEDIA_TIMELINE_RECT,
+        ModeUiAction, hit_test_mode_ui, resolve_scratch_file,
     };
-    use live_link::level::{LevelBiome, PlayableLevel};
     use desktop_studio::studio_shell::StudioId;
+    use live_link::level::{LevelBiome, PlayableLevel};
     use timeline::edit::Edit;
     use timeline::time::{TICKS_PER_SECOND, Time};
 
@@ -1315,8 +1396,16 @@ fn wave_f_live_timeline_biome_switcher_and_stereo_audio_end_to_end() {
     app.execute_mode_ui_action(ModeUiAction::MediaScrub(0.65))
         .unwrap();
     let sample = app.timeline_sample;
-    assert!(sample.anim_value > 1.0, "expected anim curve > 1.0, got {}", sample.anim_value);
-    assert!(sample.video_frame > 100, "expected 30fps video frame > 100, got {}", sample.video_frame);
+    assert!(
+        sample.anim_value > 1.0,
+        "expected anim curve > 1.0, got {}",
+        sample.anim_value
+    );
+    assert!(
+        sample.video_frame > 100,
+        "expected 30fps video frame > 100, got {}",
+        sample.video_frame
+    );
     assert!(
         (app.hero_anim_phase - sample.anim_value as f32).abs() < 1e-4,
         "Media studio playhead must drive hero_anim_phase"
@@ -1364,7 +1453,10 @@ fn wave_f_live_timeline_biome_switcher_and_stereo_audio_end_to_end() {
     app.handle_event(HostEvent::CycleBiome).unwrap();
     assert_eq!(app.active_biome, LevelBiome::Forest);
     let h_forest = app.step_and_render().unwrap();
-    assert_ne!(h_alpine, h_forest, "biome switch must visibly update viewport");
+    assert_ne!(
+        h_alpine, h_forest,
+        "biome switch must visibly update viewport"
+    );
 
     let act_biome = hit_test_mode_ui(
         StudioId::Geo,
@@ -1423,16 +1515,21 @@ fn wave_f_live_timeline_biome_switcher_and_stereo_audio_end_to_end() {
         .db
         .get_by_uri("audio://masters/track_01_master.wav")
         .expect("WAV asset in AssetDb");
-    assert_eq!(u16::from_le_bytes(wav_rec.payload[22..24].try_into().unwrap()), 2);
+    assert_eq!(
+        u16::from_le_bytes(wav_rec.payload[22..24].try_into().unwrap()),
+        2
+    );
     assert_eq!(app.workspace.context.core_copies, 0);
 }
 
 #[test]
 fn wave_g_pen_pressure_latency_stereo_audio_dev_clippy_and_biome_handoff() {
-    use desktop_studio::modes_ui::{DEV_RUN_CLIPPY_BTN, ModeUiAction, hit_test_mode_ui, resolve_scratch_file};
+    use desktop_studio::modes_ui::{
+        DEV_RUN_CLIPPY_BTN, ModeUiAction, hit_test_mode_ui, resolve_scratch_file,
+    };
+    use desktop_studio::studio_shell::StudioId;
     use desktop_studio::synthesize_pie_chime_stereo_pcm16;
     use live_link::level::{LevelBiome, PlayableLevel};
-    use desktop_studio::studio_shell::StudioId;
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1547,12 +1644,10 @@ fn wave_g_pen_pressure_latency_stereo_audio_dev_clippy_and_biome_handoff() {
 
 #[test]
 fn wave_h_live_nodegraph_session_roundtrip_script_and_latency_csv() {
-    use desktop_studio::modes_ui::{
-        IMG_PROC_GRAPH_BTN, hit_test_mode_ui, resolve_scratch_file,
-    };
+    use desktop_studio::modes_ui::{IMG_PROC_GRAPH_BTN, hit_test_mode_ui, resolve_scratch_file};
+    use desktop_studio::studio_shell::StudioId;
     use desktop_studio::{LatencyCsvLogger, StudioSessionData, run_studio_script_file};
     use live_link::level::LevelBiome;
-    use desktop_studio::studio_shell::StudioId;
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1606,9 +1701,7 @@ fn wave_h_live_nodegraph_session_roundtrip_script_and_latency_csv() {
     assert!((restored.workspace.interactive.audio.bpm - 138.0).abs() < 1e-2);
     assert!(restored.workspace.interactive.audio.track_muted[2]);
     assert!((restored.workspace.interactive.media.playhead_sec - 7.25).abs() < 1e-2);
-    assert!(
-        (restored.proc_graph.blend_factor() - app.proc_graph.blend_factor()).abs() < 1e-4
-    );
+    assert!((restored.proc_graph.blend_factor() - app.proc_graph.blend_factor()).abs() < 1e-4);
     assert!(StudioSessionData::from_text("BAD HEADER\nstudio=0").is_err());
 
     // 3. Studio CLI batch script execution
@@ -1640,14 +1733,14 @@ fn wave_h_live_nodegraph_session_roundtrip_script_and_latency_csv() {
 #[test]
 fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package() {
     use desktop_studio::modes_ui::{
-        AUDIO_FX_BTN, DEV_SYM_NEXT_BTN, IMG_NODE_REDO_BTN, IMG_NODE_SOLID_BTN,
-        IMG_NODE_UNDO_BTN, IMG_PROC_GRAPH_BTN, hit_test_mode_ui, resolve_scratch_file,
+        AUDIO_FX_BTN, DEV_SYM_NEXT_BTN, IMG_NODE_REDO_BTN, IMG_NODE_SOLID_BTN, IMG_NODE_UNDO_BTN,
+        IMG_PROC_GRAPH_BTN, hit_test_mode_ui, resolve_scratch_file,
     };
+    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
     use desktop_studio::{
         StudioSessionData, export_portable_game_package, run_smoke_session_with_options,
         verify_portable_game_package,
     };
-    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1725,15 +1818,27 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
     .expect("hit DEV_SYM_NEXT_BTN");
     app.execute_mode_ui_action(act_sym).unwrap();
     let l1 = app.workspace.interactive.dev.cursor_line;
-    assert!(app.workspace.interactive.dev.edit_lines[l1].trim_start().starts_with("pub struct"));
+    assert!(
+        app.workspace.interactive.dev.edit_lines[l1]
+            .trim_start()
+            .starts_with("pub struct")
+    );
     app.execute_mode_ui_action(act_sym).unwrap();
     let l2 = app.workspace.interactive.dev.cursor_line;
     assert_ne!(l2, l1);
-    assert!(app.workspace.interactive.dev.edit_lines[l2].trim_start().starts_with("impl "));
+    assert!(
+        app.workspace.interactive.dev.edit_lines[l2]
+            .trim_start()
+            .starts_with("impl ")
+    );
 
     // 3. Audio master FX cycling (Clean -> WarmDrive -> LowPass) + BSSESSION 1 round-trip & backwards compatibility
     app.select_studio(StudioId::Audio);
-    let pcm_clean = app.workspace.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    let pcm_clean = app
+        .workspace
+        .interactive
+        .audio
+        .synthesize_step_stereo_pcm16(4, 22_050);
     let act_fx = hit_test_mode_ui(
         StudioId::Audio,
         AUDIO_FX_BTN.x + 8,
@@ -1742,13 +1847,27 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
     )
     .expect("hit AUDIO_FX_BTN");
     app.execute_mode_ui_action(act_fx).unwrap();
-    assert_eq!(app.workspace.interactive.audio.master_fx, AudioMasterFx::WarmDrive);
-    let pcm_warm = app.workspace.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert_eq!(
+        app.workspace.interactive.audio.master_fx,
+        AudioMasterFx::WarmDrive
+    );
+    let pcm_warm = app
+        .workspace
+        .interactive
+        .audio
+        .synthesize_step_stereo_pcm16(4, 22_050);
     assert_ne!(pcm_warm, pcm_clean);
 
     app.execute_mode_ui_action(act_fx).unwrap();
-    assert_eq!(app.workspace.interactive.audio.master_fx, AudioMasterFx::LowPass);
-    let pcm_lpf = app.workspace.interactive.audio.synthesize_step_stereo_pcm16(4, 22_050);
+    assert_eq!(
+        app.workspace.interactive.audio.master_fx,
+        AudioMasterFx::LowPass
+    );
+    let pcm_lpf = app
+        .workspace
+        .interactive
+        .audio
+        .synthesize_step_stereo_pcm16(4, 22_050);
     assert_ne!(pcm_lpf, pcm_clean);
     assert_ne!(pcm_lpf, pcm_warm);
 
@@ -1759,11 +1878,15 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
 
     let mut restored = DesktopStudioApp::new();
     restored.apply_session(&parsed_sess).unwrap();
-    assert_eq!(restored.workspace.interactive.audio.master_fx, AudioMasterFx::LowPass);
+    assert_eq!(
+        restored.workspace.interactive.audio.master_fx,
+        AudioMasterFx::LowPass
+    );
     assert!((restored.proc_graph.solid_luma() - s1).abs() < 1e-4);
 
     // Backwards-compatibility: Wave H session without audio_fx / nodegraph_solid parses with defaults.
-    let legacy_sess = StudioSessionData::from_text("BSSESSION 1\nstudio=0\nbiome=forest\n").unwrap();
+    let legacy_sess =
+        StudioSessionData::from_text("BSSESSION 1\nstudio=0\nbiome=forest\n").unwrap();
     assert_eq!(legacy_sess.audio_fx, AudioMasterFx::Clean);
     assert!((legacy_sess.nodegraph_solid - 0.72).abs() < 1e-6);
 
@@ -1774,7 +1897,10 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
     let pkg_summary = export_portable_game_package(&pkg_dir, None).unwrap();
     assert!(pkg_summary.contains("game_pkg_ok"));
     let file_count = verify_portable_game_package(&pkg_dir).unwrap();
-    assert!(file_count >= 6, "expected >= 6 packaged files, got {file_count}");
+    assert!(
+        file_count >= 6,
+        "expected >= 6 packaged files, got {file_count}"
+    );
 
     let level_path = pkg_dir.join("assets").join("level.bslevel");
     let manifest_path = pkg_dir.join("PACKAGE_MANIFEST.txt");
@@ -1789,7 +1915,11 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
     std::fs::write(&level_path, &orig_level).unwrap();
 
     // Path traversal inside manifest -> verification must fail closed.
-    std::fs::write(&manifest_path, b"BSGAMEPKG 1\n../escape.txt|1|0000000000000000\n").unwrap();
+    std::fs::write(
+        &manifest_path,
+        b"BSGAMEPKG 1\n../escape.txt|1|0000000000000000\n",
+    )
+    .unwrap();
     assert!(verify_portable_game_package(&pkg_dir).is_err());
     std::fs::write(&manifest_path, &orig_manifest).unwrap();
 
@@ -1812,14 +1942,16 @@ fn wave_i_nodegraph_controls_dev_symbol_jump_audio_fx_and_portable_game_package(
 
 #[test]
 fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer() {
-    use desktop_studio::modes_ui::{GEO_PKG_GAME_BTN, ModeUiAction, hit_test_mode_ui, resolve_scratch_file};
+    use desktop_studio::modes_ui::{
+        GEO_PKG_GAME_BTN, ModeUiAction, hit_test_mode_ui, resolve_scratch_file,
+    };
+    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
     use desktop_studio::{
         LatencyCsvLogger, analyze_latency_csv_path, analyze_latency_csv_text,
         run_studio_script_file, verify_portable_game_package,
     };
     use live_link::level::{LevelBiome, LevelEntityKind, PlayableLevel};
     use std::collections::BTreeMap;
-    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 
     let mut app = DesktopStudioApp::new();
     app.paused = true;
@@ -1880,7 +2012,8 @@ fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer()
     assert!((loaded_sess.nodegraph_solid - 0.40).abs() < 1e-4);
 
     assert!(verify_portable_game_package(&pkg_dir).unwrap() >= 6);
-    let pkg_level = PlayableLevel::load_from_path(&pkg_dir.join("assets").join("level.bslevel")).unwrap();
+    let pkg_level =
+        PlayableLevel::load_from_path(&pkg_dir.join("assets").join("level.bslevel")).unwrap();
     assert_eq!(pkg_level.entities.len(), 8);
     assert_eq!(
         pkg_level
@@ -1910,7 +2043,10 @@ fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer()
     assert_ne!(app.active_biome, LevelBiome::Volcanic);
     assert!(app.handle_event(HostEvent::QuickLoadSession).unwrap());
     assert_eq!(app.active_biome, LevelBiome::Volcanic);
-    assert_eq!(app.workspace.interactive.audio.master_fx, AudioMasterFx::WarmDrive);
+    assert_eq!(
+        app.workspace.interactive.audio.master_fx,
+        AudioMasterFx::WarmDrive
+    );
     let _ = std::fs::remove_file(&quicksave_path);
 
     let pkg_act = hit_test_mode_ui(
@@ -1941,7 +2077,9 @@ fn wave_j_script_parity_quicksave_hotkeys_authored_course_and_latency_analyzer()
         .into_iter()
         .enumerate()
         {
-            logger.log_sample((idx + 1) as u64, ms, pres, active).unwrap();
+            logger
+                .log_sample((idx + 1) as u64, ms, pres, active)
+                .unwrap();
         }
     }
     let report = analyze_latency_csv_path(&lat_csv).unwrap();
@@ -1985,7 +2123,10 @@ fn editor_shell_dock_layout_has_zero_overlap_and_exact_bounds() {
     assert_eq!(layout.top_bar.w, VIEWPORT_WIDTH as i32);
     assert_eq!(layout.inspector.x, 0);
     assert_eq!(layout.viewport.x, layout.inspector.x + layout.inspector.w);
-    assert_eq!(layout.viewport.w + layout.inspector.w, VIEWPORT_WIDTH as i32);
+    assert_eq!(
+        layout.viewport.w + layout.inspector.w,
+        VIEWPORT_WIDTH as i32
+    );
     assert_eq!(
         layout.top_bar.h + layout.viewport.h + layout.bottom_legend.h,
         VIEWPORT_HEIGHT as i32
@@ -2003,16 +2144,17 @@ fn text_and_vector2d_ui_compositor_renders_deterministic_chrome_and_telemetry() 
 
     let mut app_b = DesktopStudioApp::new();
     let hash_b = app_b.step_and_render().expect("second render succeeds");
-    assert_eq!(hash_a, hash_b, "UI + viewport composition must be deterministic");
+    assert_eq!(
+        hash_a, hash_b,
+        "UI + viewport composition must be deterministic"
+    );
 
     // Verify top bar & legend chrome regions contain rendered non-background glyph/vector pixels.
     let fb = app_a.framebuffer();
     assert_eq!(fb.width(), VIEWPORT_WIDTH);
     assert_eq!(fb.height(), VIEWPORT_HEIGHT);
-    let top_distinct: std::collections::BTreeSet<u32> = fb.pixels()[..VIEWPORT_WIDTH * 48]
-        .iter()
-        .copied()
-        .collect();
+    let top_distinct: std::collections::BTreeSet<u32> =
+        fb.pixels()[..VIEWPORT_WIDTH * 48].iter().copied().collect();
     assert!(
         top_distinct.len() >= 12,
         "expected rich text + vector2d chrome colors in top bar, got {}",
@@ -2024,7 +2166,12 @@ fn text_and_vector2d_ui_compositor_renders_deterministic_chrome_and_telemetry() 
     direct_fb.stroke_rounded_rect(8, 8, 120, 32, 6, 0xFF38BDF8);
     direct_fb.draw_text(18, 16, 1, "STUDIO", 0xFFF8FAFC);
     assert!(direct_fb.measure_text_w("STUDIO", 1) >= 24);
-    assert!(direct_fb.pixels().iter().any(|&p| p == 0xFFF8FAFC || p != 0));
+    assert!(
+        direct_fb
+            .pixels()
+            .iter()
+            .any(|&p| p == 0xFFF8FAFC || p != 0)
+    );
 }
 
 #[cfg(windows)]
@@ -2158,9 +2305,7 @@ fn linux_window_records_explicit_headless_presenter_mode_and_rejects_desktop_off
     // Negative controls: mismatched framebuffer size and zero window size fail closed.
     let wrong_fb = StudioFramebuffer::new(320, 120);
     assert!(headless.present(&wrong_fb).is_err());
-    assert!(
-        Win32Window::open("Invalid Size", 0, VIEWPORT_HEIGHT, Placement::Headless).is_err()
-    );
+    assert!(Win32Window::open("Invalid Size", 0, VIEWPORT_HEIGHT, Placement::Headless).is_err());
 
     // PLAN.md D3(a): Studio's Placement::OffScreen maps to Headless on Linux.
     let mut offscreen = Win32Window::open(
@@ -2277,9 +2422,7 @@ fn desktop_studio_smoke_reports_metrics_and_rss() {
         ..Default::default()
     };
     // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `counters` is initialized with `cb`.
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
-    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     assert_ne!(ok, 0, "K32GetProcessMemoryInfo succeeds");
     let rss_mib = counters.working_set_size as f64 / (1024.0 * 1024.0);
     let peak_rss_mib = counters.peak_working_set_size as f64 / (1024.0 * 1024.0);
@@ -2300,6 +2443,7 @@ fn desktop_studio_smoke_reports_metrics_and_rss() {
 #[test]
 fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     use desktop_studio::modes_ui::resolve_scratch_file;
+    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
     use desktop_studio::{
         DesktopStudioApp, GAME_EXE_PACKAGE_NAME, JsonValue, LAUNCHER_SCRIPT_NAME, STUDIO_EXE_NAME,
         StudioSessionData, parse_json, run_smoke_session_with_options,
@@ -2307,7 +2451,6 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     };
     use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, SculptStamp};
     use live_link::{export_glb_bytes, import_glb_mesh_bytes};
-    use desktop_studio::studio_shell::{AudioMasterFx, StudioId};
 
     ensure_broadsword_game_exe();
 
@@ -2358,22 +2501,49 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
 
     let active_pkg_dir = resolve_scratch_file("authored_active_pkg");
     let _ = std::fs::remove_dir_all(&active_pkg_dir);
-    let summary = app.export_portable_game_package(&active_pkg_dir, None).unwrap();
+    let summary = app
+        .export_portable_game_package(&active_pkg_dir, None)
+        .unwrap();
     assert!(summary.contains("authored=true"), "summary={summary}");
     assert!(verify_portable_game_package(&active_pkg_dir).unwrap() >= 5);
 
     // Verify export_manifest.json flags and exact 3 authored entities (NOT the 8-entity demo)
-    let manifest_json = parse_json(
-        &std::fs::read_to_string(active_pkg_dir.join("export_manifest.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(manifest_json.get("schema_version").and_then(JsonValue::as_u64), Some(1));
-    assert_eq!(manifest_json.get("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(manifest_json.get("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
+    let manifest_json =
+        parse_json(&std::fs::read_to_string(active_pkg_dir.join("export_manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        manifest_json
+            .get("schema_version")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        manifest_json
+            .get("is_authored_scene")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        manifest_json
+            .get("is_demo_fallback")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
     let scene_obj = manifest_json.get("scene").unwrap();
-    assert_eq!(scene_obj.get("entity_count").and_then(JsonValue::as_u64), Some(3));
-    assert_eq!(scene_obj.get("sculpt_stamp_count").and_then(JsonValue::as_u64), Some(1));
-    assert_eq!(scene_obj.get("biome").and_then(JsonValue::as_str), Some("volcanic"));
+    assert_eq!(
+        scene_obj.get("entity_count").and_then(JsonValue::as_u64),
+        Some(3)
+    );
+    assert_eq!(
+        scene_obj
+            .get("sculpt_stamp_count")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        scene_obj.get("biome").and_then(JsonValue::as_str),
+        Some("volcanic")
+    );
 
     // Reload packaged files into an independent DesktopStudioApp and assert exact parity
     let mut reloaded = DesktopStudioApp::new();
@@ -2475,16 +2645,31 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     );
 
     let verified_files = verify_portable_game_package(&cli_pkg_dir).unwrap();
-    assert!(verified_files >= 7, "expected >=7 files incl. exe, got {verified_files}");
+    assert!(
+        verified_files >= 7,
+        "expected >=7 files incl. exe, got {verified_files}"
+    );
 
-    let cli_manifest = parse_json(
-        &std::fs::read_to_string(cli_pkg_dir.join("export_manifest.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(cli_manifest.get("is_authored_scene").and_then(JsonValue::as_bool), Some(true));
-    assert_eq!(cli_manifest.get("is_demo_fallback").and_then(JsonValue::as_bool), Some(false));
+    let cli_manifest =
+        parse_json(&std::fs::read_to_string(cli_pkg_dir.join("export_manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        cli_manifest
+            .get("is_authored_scene")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        cli_manifest
+            .get("is_demo_fallback")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
     let exe_obj = cli_manifest.get("executable").unwrap();
-    assert_eq!(exe_obj.get("present").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        exe_obj.get("present").and_then(JsonValue::as_bool),
+        Some(true)
+    );
     assert_eq!(
         exe_obj.get("package_path").and_then(JsonValue::as_str),
         Some(GAME_EXE_PACKAGE_NAME)
@@ -2497,7 +2682,10 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let exe_mode = std::fs::metadata(&packaged_exe).unwrap().permissions().mode();
+        let exe_mode = std::fs::metadata(&packaged_exe)
+            .unwrap()
+            .permissions()
+            .mode();
         assert_ne!(
             exe_mode & 0o111,
             0,
@@ -2522,20 +2710,23 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
         assert!(verify_portable_game_package(&cli_pkg_dir).is_ok());
     }
 
-    let pkg_glb_bytes = std::fs::read(cli_pkg_dir.join("assets").join("hero_character.glb")).unwrap();
+    let pkg_glb_bytes =
+        std::fs::read(cli_pkg_dir.join("assets").join("hero_character.glb")).unwrap();
     assert_eq!(pkg_glb_bytes, custom_glb_bytes);
     let expected_glb_sha = asset_db::sha256_hex(&custom_glb_bytes);
     let decoded_glb = import_glb_mesh_bytes(&pkg_glb_bytes).unwrap();
     assert_eq!(decoded_glb.name, "authored_pyramid_prop");
     assert_eq!(decoded_glb.indices.len(), 4);
 
-    let pkg_lvl = PlayableLevel::load_from_path(&cli_pkg_dir.join("assets").join("level.bslevel")).unwrap();
+    let pkg_lvl =
+        PlayableLevel::load_from_path(&cli_pkg_dir.join("assets").join("level.bslevel")).unwrap();
     assert_eq!(pkg_lvl.name, "cliffside_custom_level");
     assert_eq!(pkg_lvl.entities.len(), 2);
     assert_eq!(pkg_lvl.entities[1].name, "cli_drone");
 
     // 3. Genuine standalone execution in an isolated temp dir where broadsword-studio does NOT exist.
-    let isolated_dir = std::env::temp_dir().join(format!("bs-isolated-game-{}", std::process::id()));
+    let isolated_dir =
+        std::env::temp_dir().join(format!("bs-isolated-game-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&isolated_dir);
     std::fs::create_dir_all(isolated_dir.join("assets")).unwrap();
     for rel in [
@@ -2556,7 +2747,10 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&isolated_exe).unwrap().permissions().mode();
+        let mode = std::fs::metadata(&isolated_exe)
+            .unwrap()
+            .permissions()
+            .mode();
         assert_ne!(
             mode & 0o111,
             0,
@@ -2585,16 +2779,31 @@ fn package_game_exports_authored_scene_and_cli_inputs_without_demo_fallback() {
         game_out.status.success(),
         "standalone {GAME_EXE_PACKAGE_NAME} failed: stdout={game_stdout} stderr={game_stderr}"
     );
-    assert!(game_stdout.contains("manifest_verified=true"), "stdout={game_stdout}");
-    assert!(game_stdout.contains("level=cliffside_custom_level"), "stdout={game_stdout}");
+    assert!(
+        game_stdout.contains("manifest_verified=true"),
+        "stdout={game_stdout}"
+    );
+    assert!(
+        game_stdout.contains("level=cliffside_custom_level"),
+        "stdout={game_stdout}"
+    );
     assert!(game_stdout.contains("entities=2"), "stdout={game_stdout}");
-    assert!(game_stdout.contains("entity_names=[cli_spawn,cli_drone]"), "stdout={game_stdout}");
-    assert!(game_stdout.contains("glb_name=authored_pyramid_prop"), "stdout={game_stdout}");
+    assert!(
+        game_stdout.contains("entity_names=[cli_spawn,cli_drone]"),
+        "stdout={game_stdout}"
+    );
+    assert!(
+        game_stdout.contains("glb_name=authored_pyramid_prop"),
+        "stdout={game_stdout}"
+    );
     assert!(
         game_stdout.contains(&format!("glb_sha256={expected_glb_sha}")),
         "stdout={game_stdout}"
     );
-    assert!(!game_stdout.contains("dist_moved=0.00"), "expected nonzero motion: {game_stdout}");
+    assert!(
+        !game_stdout.contains("dist_moved=0.00"),
+        "expected nonzero motion: {game_stdout}"
+    );
 
     // Negative control: tamper 1 byte of hero_character.glb -> standalone game MUST fail closed!
     let iso_glb_path = isolated_dir.join("assets").join("hero_character.glb");
@@ -2681,7 +2890,10 @@ fn typed_units_negative_control_100mm_cad_to_fem_cantilever_and_rigid_body() {
     let expected_vol_m3 = LengthUnit::Millimeters.convert_volume(LengthUnit::Meters, mp.volume_mm3);
     let expected_mass_kg = expected_vol_m3 * mat.density_kg_m3;
     let rel_mass_err = (rec.phys.mass_kg - expected_mass_kg).abs() / expected_mass_kg;
-    assert!(rel_mass_err < 1e-3, "rigid mass error {rel_mass_err} >= 0.1%");
+    assert!(
+        rel_mass_err < 1e-3,
+        "rigid mass error {rel_mass_err} >= 0.1%"
+    );
 
     let body = doc.spawn_game_body("cantilever_100mm").unwrap();
     assert_eq!(body.unit, LengthUnit::Meters);
@@ -2709,7 +2921,12 @@ fn typed_units_negative_control_100mm_cad_to_fem_cantilever_and_rigid_body() {
         .unwrap();
     assert_eq!(rep_a.part_id, "cantilever_100mm");
     assert!((rep_a.mass_kg - expected_mass_kg).abs() / expected_mass_kg < 1e-3);
-    assert!(doc_a.get_part("cantilever_100mm").and_then(|p| p.fem.as_ref()).is_some());
+    assert!(
+        doc_a
+            .get_part("cantilever_100mm")
+            .and_then(|p| p.fem.as_ref())
+            .is_some()
+    );
     assert!(doc_a.get_part("sim_cantilever").is_none());
 
     let l_m = 0.100_f64;
@@ -2717,7 +2934,8 @@ fn typed_units_negative_control_100mm_cad_to_fem_cantilever_and_rigid_body() {
     let b_m = 0.020_f64;
     let inertia_z = (b_m * h_m * h_m * h_m) / 12.0;
     let tip_force_n = f64::from(0.05_f32) * 1000.0;
-    let analytical_tip_def = (tip_force_n * l_m.powi(3)) / (3.0 * mat.youngs_modulus_pa * inertia_z);
+    let analytical_tip_def =
+        (tip_force_n * l_m.powi(3)) / (3.0 * mat.youngs_modulus_pa * inertia_z);
     let rel_def_err = (rep_a.beam_tip_deflection_m - analytical_tip_def).abs() / analytical_tip_def;
     assert!(
         rel_def_err < 0.005,
@@ -2794,8 +3012,15 @@ fn layer3_capability_pipeline_executes_real_domain_workflows_and_agent_ops() {
     let inertia_z = (0.140_f64 * 0.080_f64.powi(3)) / 12.0;
     let analytical = (8000.0_f64 * 0.240_f64.powi(3)) / (3.0 * al.youngs_modulus_pa * inertia_z);
     let rel_err = (cad_fem.beam_tip_deflection_m - analytical).abs() / analytical;
-    assert!(rel_err < 0.005, "Al-6061 bracket beam deflection rel_err={rel_err:.5}");
-    assert!(doc.get_part("bracket_mm").and_then(|p| p.fem.as_ref()).is_some());
+    assert!(
+        rel_err < 0.005,
+        "Al-6061 bracket beam deflection rel_err={rel_err:.5}"
+    );
+    assert!(
+        doc.get_part("bracket_mm")
+            .and_then(|p| p.fem.as_ref())
+            .is_some()
+    );
     assert!(cad_fem_dir.join("bracket_mm.step").is_file());
     assert!(cad_fem_dir.join("fem_solution.json").is_file());
     let _ = std::fs::remove_dir_all(&cad_fem_dir);
@@ -2958,15 +3183,22 @@ fn layer3_capability_pipeline_executes_real_domain_workflows_and_agent_ops() {
 #[test]
 fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engines() {
     use brep_kernel::occt_native::OcctShape;
+    use brep_kernel::step::import_step_solid;
     use cam::parse_gcode_rs274;
+    use desktop_studio::cad_workspace::{
+        CadBackend, CadWorkspace, active_cad_backend, parse_binary_stl_metrics,
+    };
     use desktop_studio::capability_pipeline::{
-        execute_real_audio_dsp_wav, execute_real_cad_cam_bundle, execute_real_geo_deliverable,
+        default_brep_config, execute_real_audio_dsp_wav, execute_real_cad_cam_bundle,
+        execute_real_geo_deliverable,
     };
     use desktop_studio::export_deliverables_bundle;
     use desktop_studio::modes_ui::resolve_scratch_file;
+    use desktop_studio::studio_shell::{
+        AudioMasterFx, AudioPatternState, CadStudioState, GeoStudioState,
+    };
     use live_link::LiveDocument;
     use live_link::level::PlayableLevel;
-    use desktop_studio::studio_shell::{AudioMasterFx, AudioPatternState, CadStudioState, GeoStudioState};
 
     let out_dir = resolve_scratch_file("test_wave5c_deliverables");
     let _ = std::fs::remove_dir_all(&out_dir);
@@ -2978,27 +3210,71 @@ fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engin
     assert!(summary.contains("core_copies=0"), "summary={summary}");
 
     // 1. Verify brep-kernel STEP AP214 + binary STL + cam RS-274 G-code
-    let step_txt = std::fs::read_to_string(out_dir.join("4.5-cad/filleted_bracket.step"))
-        .expect("read STEP");
+    let step_txt =
+        std::fs::read_to_string(out_dir.join("4.5-cad/filleted_bracket.step")).expect("read STEP");
     assert!(step_txt.contains("ISO-10303-21;"));
     assert!(step_txt.contains("ADVANCED_FACE("));
     assert!(
         step_txt.contains("CYLINDRICAL_SURFACE("),
         "expected brep-kernel fillet cylindrical surface in STEP"
     );
-    let reimported = OcctShape::from_step_bytes(step_txt.as_bytes(), true)
-        .expect("OCCT STEP AP214 roundtrip");
-    assert!(reimported.shape.is_valid().expect("reimported is_valid"));
-    let re_counts = reimported.shape.counts().expect("reimported counts");
-    assert!(re_counts.faces > 6, "filleted solid must have >6 faces");
-    let re_mass = reimported
-        .shape
-        .mass_properties()
-        .expect("reimported mass_properties");
-    assert!(re_mass.volume_mm3 > 0.0, "reimported STEP volume must be > 0");
+    let brep_cfg = default_brep_config().unwrap();
+    match active_cad_backend() {
+        CadBackend::Occt => {
+            let reimported = OcctShape::from_step_bytes(step_txt.as_bytes(), true)
+                .expect("OCCT STEP AP214 roundtrip");
+            assert!(reimported.shape.is_valid().expect("reimported is_valid"));
+            let re_counts = reimported.shape.counts().expect("reimported counts");
+            assert!(re_counts.faces > 6, "filleted solid must have >6 faces");
+            let re_mass = reimported
+                .shape
+                .mass_properties()
+                .expect("reimported mass_properties");
+            assert!(
+                re_mass.volume_mm3 > 0.0,
+                "reimported STEP volume must be > 0"
+            );
+        }
+        CadBackend::PureRust => {
+            let imported =
+                import_step_solid(&step_txt, &brep_cfg).expect("brep-kernel STEP roundtrip");
+            assert!(
+                imported.solid.faces().len() > 6,
+                "filleted solid must have >6 faces"
+            );
+        }
+    }
+    // Unconditionally verify the pure-Rust STEP roundtrip path regardless of OCCT staging
+    let pure_ws = CadWorkspace::from_cad_studio_state_with_backend(
+        &CadStudioState::default(),
+        CadBackend::PureRust,
+    )
+    .expect("pure-Rust CadWorkspace");
+    let pure_step = pure_ws
+        .export_step_ap214()
+        .expect("pure-Rust STEP AP214 export");
+    let pure_imported =
+        import_step_solid(&pure_step.step_text, &brep_cfg).expect("pure-Rust STEP roundtrip");
+    assert!(
+        pure_imported.solid.faces().len() > 6,
+        "pure-Rust filleted solid must have >6 faces"
+    );
 
     let stl_bytes = std::fs::read(out_dir.join("4.5-cad/filleted_bracket.stl")).expect("read STL");
     assert!(stl_bytes.len() > 84);
+    let (_stl_tris, stl_vol_m3, stl_min, stl_max) =
+        parse_binary_stl_metrics(&stl_bytes).expect("parse default MetersYUp STL");
+    assert!(
+        stl_vol_m3 > 0.0 && stl_vol_m3 < 1.0,
+        "expected STL volume in m^3, got {stl_vol_m3}"
+    );
+    for (axis, expected_m) in [0.24_f64, 0.14, 0.08].into_iter().enumerate() {
+        let extent = stl_max[axis] - stl_min[axis];
+        assert!(
+            (extent - expected_m).abs() < 5e-3,
+            "default STL extent[{axis}]={extent:.4} m vs expected {expected_m:.4} m (MetersYUp)"
+        );
+    }
 
     let nc_txt =
         std::fs::read_to_string(out_dir.join("4.5-cad/filleted_bracket.nc")).expect("read G-code");
@@ -3024,15 +3300,17 @@ fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engin
     assert!(svg_txt.contains("ENGINE: gis-core"));
     assert!(svg_txt.contains("UTM: Z10N"));
     assert!(svg_txt.contains("WGS84:"));
-    assert!(svg_txt.contains("<line "), "expected marching-squares contour lines");
+    assert!(
+        svg_txt.contains("<line "),
+        "expected marching-squares contour lines"
+    );
     let reloaded_lvl = PlayableLevel::load_from_path(&out_dir.join("4.11-geo/geo_terrain.bslevel"))
         .expect("reload .bslevel");
     let hf = reloaded_lvl.heightfield.expect("heightfield");
     assert_eq!((hf.ncols, hf.nrows), (33, 33));
 
     // 4. Verify audio-dsp multi-node MixerGraph WAV output (valid RIFF PCM16 stereo, non-silence)
-    let wav_bytes =
-        std::fs::read(out_dir.join("4.7-audio/track_01_master.wav")).expect("read WAV");
+    let wav_bytes = std::fs::read(out_dir.join("4.7-audio/track_01_master.wav")).expect("read WAV");
     assert!(wav_bytes.len() > 44);
     assert_eq!(&wav_bytes[0..4], b"RIFF");
     assert_eq!(&wav_bytes[8..12], b"WAVE");
@@ -3058,12 +3336,9 @@ fn export_deliverables_bundle_exercises_real_cad_cam_eda_gis_and_audio_dsp_engin
     // 5. Direct pipeline negative controls & provenance checks
     let mut doc = LiveDocument::new();
     let mut cad = CadStudioState::default();
-    let cc = execute_real_cad_cam_bundle(
-        &mut cad,
-        &mut doc,
-        live_link::MaterialSpec::aluminum_6061(),
-    )
-    .expect("execute_real_cad_cam_bundle");
+    let cc =
+        execute_real_cad_cam_bundle(&mut cad, &mut doc, live_link::MaterialSpec::aluminum_6061())
+            .expect("execute_real_cad_cam_bundle");
     assert_eq!(cc.backplot.gouge_count, 0);
     assert_eq!(cc.backplot.rapid_crash_count, 0);
     assert!(cc.backplot.removed_volume_mm3 > 1000.0);
@@ -3104,17 +3379,19 @@ fn export_media_mp4_uses_manifest_lgpl_ffmpeg_without_path_or_libx264() {
 
     let exe = desktop_studio::resolve_studio_ffmpeg()
         .expect("resolve staged LGPL ffmpeg via NativeLocator");
-    assert!(exe.is_file(), "resolved ffmpeg binary does not exist: {}", exe.display());
+    assert!(
+        exe.is_file(),
+        "resolved ffmpeg binary does not exist: {}",
+        exe.display()
+    );
     assert!(
         exe.is_absolute(),
         "resolved ffmpeg path must be canonical absolute: {}",
         exe.display()
     );
 
-    let missing_root = std::env::temp_dir().join(format!(
-        "forge_missing_ffmpeg_root_{}",
-        std::process::id()
-    ));
+    let missing_root =
+        std::env::temp_dir().join(format!("forge_missing_ffmpeg_root_{}", std::process::id()));
     let err = mediaio::h264::resolve_ffmpeg_in_root(&missing_root)
         .expect_err("missing FORGE_FFMPEG_DIR root must fail closed");
     assert!(

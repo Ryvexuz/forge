@@ -211,6 +211,7 @@ pub fn simulate_and_verify_gcode(
         dy_cell,
         &keepout_z,
         &mut heightmap,
+        false,
     )?;
 
     let mut cut_min = [f64::INFINITY; 3];
@@ -264,20 +265,20 @@ pub fn simulate_and_verify_gcode(
                     ContourSide::Outer => tool.diameter_mm,
                     ContourSide::Inner => 0.0,
                 };
-                exp_min_x = exp_min_x.min((bmin[0] - expand).max(stock.min_x));
-                exp_min_y = exp_min_y.min((bmin[1] - expand).max(stock.min_y));
-                exp_max_x = exp_max_x.max((bmax[0] + expand).min(stock.max_x));
-                exp_max_y = exp_max_y.max((bmax[1] + expand).min(stock.max_y));
+                exp_min_x = exp_min_x.min(bmin[0] - expand);
+                exp_min_y = exp_min_y.min(bmin[1] - expand);
+                exp_max_x = exp_max_x.max(bmax[0] + expand);
+                exp_max_y = exp_max_y.max(bmax[1] + expand);
                 exp_min_z = exp_min_z.min(*z_bottom);
             }
             Operation::Pocket2D {
                 boundary, z_bottom, ..
             } => {
                 let (bmin, bmax) = boundary.bounds();
-                exp_min_x = exp_min_x.min(bmin[0].max(stock.min_x));
-                exp_min_y = exp_min_y.min(bmin[1].max(stock.min_y));
-                exp_max_x = exp_max_x.max(bmax[0].min(stock.max_x));
-                exp_max_y = exp_max_y.max(bmax[1].min(stock.max_y));
+                exp_min_x = exp_min_x.min(bmin[0]);
+                exp_min_y = exp_min_y.min(bmin[1]);
+                exp_max_x = exp_max_x.max(bmax[0]);
+                exp_max_y = exp_max_y.max(bmax[1]);
                 exp_min_z = exp_min_z.min(*z_bottom);
             }
             Operation::FaceMill {
@@ -350,6 +351,7 @@ pub(crate) fn simulate_moves_on_grid(
     dy_cell: f64,
     keepout_z: &[f64],
     heightmap: &mut [f64],
+    strict_descending_rapid: bool,
 ) -> Result<(usize, usize), CamError> {
     let program = parse_gcode_rs274(gcode_text)?;
     let r = tool.radius_mm();
@@ -384,7 +386,14 @@ pub(crate) fn simulate_moves_on_grid(
             ToolMove::Rapid { x, y, z } => {
                 canned_initial_z = None;
                 rapid_move_count += 1;
-                check_rapid_move(&grid, heightmap, cur, [x, y, z], step_max)?;
+                check_rapid_move(
+                    &grid,
+                    heightmap,
+                    cur,
+                    [x, y, z],
+                    step_max,
+                    strict_descending_rapid,
+                )?;
                 cur = [x, y, z];
             }
             ToolMove::Linear { x, y, z, .. } => {
@@ -455,6 +464,7 @@ pub(crate) fn simulate_moves_on_grid(
                     retract_z,
                     None,
                     step_max,
+                    strict_descending_rapid,
                 )?;
                 rapid_move_count += dr;
                 cut_move_count += dc;
@@ -487,6 +497,7 @@ pub(crate) fn simulate_moves_on_grid(
                     retract_z,
                     Some(peck_q),
                     step_max,
+                    strict_descending_rapid,
                 )?;
                 rapid_move_count += dr;
                 cut_move_count += dc;
@@ -511,6 +522,7 @@ fn check_rapid_move(
     cur: [f64; 3],
     target: [f64; 3],
     step_max: f64,
+    strict_descending_rapid: bool,
 ) -> Result<(), CamError> {
     let dx = target[0] - cur[0];
     let dy = target[1] - cur[1];
@@ -531,19 +543,25 @@ fn check_rapid_move(
                     ),
                 });
             }
-        } else if dz < -1e-9
-            && let Some(lmax) = local_max_heightmap(grid, heightmap, target[0], target[1])
-            && target[2] < lmax - 1e-6
-        {
-            return Err(CamError::RapidCrashDetected {
-                x: target[0],
-                y: target[1],
-                z: target[2],
-                detail: format!(
-                    "descending rapid plunge crashed into material (z={:.4} < {lmax:.4})",
-                    target[2]
-                ),
-            });
+        } else if dz < -1e-9 {
+            let local_z = if strict_descending_rapid {
+                local_max_heightmap(grid, heightmap, target[0], target[1])
+            } else {
+                local_min_heightmap(grid, heightmap, target[0], target[1])
+            };
+            if let Some(lz) = local_z
+                && target[2] < lz - 1e-6
+            {
+                return Err(CamError::RapidCrashDetected {
+                    x: target[0],
+                    y: target[1],
+                    z: target[2],
+                    detail: format!(
+                        "descending rapid plunge crashed into material (z={:.4} < {lz:.4})",
+                        target[2]
+                    ),
+                });
+            }
         }
     } else {
         let dist = dx.hypot(dy).hypot(dz);
@@ -596,6 +614,7 @@ fn simulate_drill_cycle_move(
     retract_z: f64,
     peck_q: Option<f64>,
     step_max: f64,
+    strict_descending_rapid: bool,
 ) -> Result<(usize, usize), CamError> {
     let mut rapids = 0usize;
     let mut cuts = 0usize;
@@ -604,13 +623,27 @@ fn simulate_drill_cycle_move(
     // 1. Lateral rapid positioning at current clearance Z if needed.
     if (x - cur[0]).hypot(y - cur[1]) > 1e-9 {
         rapids += 1;
-        check_rapid_move(grid, heightmap, cur, [x, y, cur[2]], step_max)?;
+        check_rapid_move(
+            grid,
+            heightmap,
+            cur,
+            [x, y, cur[2]],
+            step_max,
+            strict_descending_rapid,
+        )?;
     }
 
     // 2. Vertical rapid descent from cur[2] to R plane (must not crash into uncut material).
     if (retract_z - cur[2]).abs() > 1e-9 {
         rapids += 1;
-        check_rapid_move(grid, heightmap, [x, y, cur[2]], [x, y, retract_z], step_max)?;
+        check_rapid_move(
+            grid,
+            heightmap,
+            [x, y, cur[2]],
+            [x, y, retract_z],
+            step_max,
+            strict_descending_rapid,
+        )?;
     }
 
     // 3. Feed plunge (G81 single stroke or G83 peck increments).
@@ -655,6 +688,7 @@ fn simulate_drill_cycle_move(
                         [x, y, retract_z],
                         [x, y, reenter_z],
                         step_max,
+                        strict_descending_rapid,
                     )?;
                 }
                 cur_depth = next_depth;
@@ -826,4 +860,109 @@ fn sweep_arc(
         apply_cut_sample(grid, keepout_z, heightmap, sx, sy, sz)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::Polygon2D;
+    use crate::toolpath::PocketStrategy;
+
+    #[test]
+    fn descending_rapid_uses_local_min_for_legacy_and_local_max_for_strict_mode() {
+        let stock = StockSpec::new(0.0, 20.0, 0.0, 20.0, 0.0, -10.0).unwrap();
+        let tool = ToolSpec::new(1, 6.0, 25.0).unwrap();
+        let cfg = BackplotConfig {
+            cell_mm: 0.5,
+            gouge_tol_mm: 0.05,
+        };
+        let nx = 40usize;
+        let ny = 40usize;
+        let dx_cell = 20.0 / nx as f64;
+        let dy_cell = 20.0 / ny as f64;
+        let r = tool.radius_mm();
+        let grid = GridMeta {
+            stock: &stock,
+            nx,
+            ny,
+            dx_cell,
+            dy_cell,
+            r,
+            eff_r: (r - cfg.gouge_tol_mm.min(1e-3)).max(0.0),
+            gouge_tol: cfg.gouge_tol_mm,
+        };
+
+        // Left half of tool footprint at (10, 10) is already cut to z=-4.0; right half is uncut at z=0.0.
+        let mut heightmap = vec![0.0_f64; nx * ny];
+        for iy in 0..ny {
+            for ix in 0..(nx / 2) {
+                heightmap[iy * nx + ix] = -4.0;
+            }
+        }
+
+        // Descending vertical rapid to z=-2.0 sits between local_min (-4.0) and local_max (0.0).
+        check_rapid_move(
+            &grid,
+            &heightmap,
+            [10.0, 10.0, 5.0],
+            [10.0, 10.0, -2.0],
+            0.2,
+            false,
+        )
+        .expect("legacy simulate_and_verify_gcode preserves local_min descending rapid check");
+
+        let err = check_rapid_move(
+            &grid,
+            &heightmap,
+            [10.0, 10.0, 5.0],
+            [10.0, 10.0, -2.0],
+            0.2,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CamError::RapidCrashDetected { .. }),
+            "strict B-rep mode must reject descending rapid below local_max: {err:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_backplot_does_not_clamp_pocket_expected_bounds_to_stock() {
+        let stock = StockSpec::new(0.0, 40.0, 0.0, 40.0, 0.0, -10.0).unwrap();
+        let tool = ToolSpec::new(1, 6.0, 25.0).unwrap();
+        let cfg = BackplotConfig {
+            cell_mm: 0.5,
+            gouge_tol_mm: 0.05,
+        };
+        // Pocket extends past stock.max_x (45.0 > 40.0), while G-code only cuts inside stock [0..40].
+        let ops = vec![Operation::Pocket2D {
+            boundary: Polygon2D::rect(10.0, 10.0, 45.0, 30.0).unwrap(),
+            islands: vec![],
+            strategy: PocketStrategy::ZigZag,
+            z_top: 0.0,
+            z_bottom: -2.0,
+        }];
+        let gcode = "\
+%
+G21
+G90
+M03 S12000
+G00 Z5.0
+G00 X13.0 Y13.0 Z5.0
+G01 Z-2.0 F200.0
+G01 X37.0 Y13.0 Z-2.0 F600.0
+G01 X37.0 Y27.0 Z-2.0 F600.0
+G01 X13.0 Y27.0 Z-2.0 F600.0
+G01 X13.0 Y13.0 Z-2.0 F600.0
+G00 Z5.0
+M05
+M30
+%
+";
+        let err = simulate_and_verify_gcode(gcode, &stock, &tool, &ops, &cfg).unwrap_err();
+        assert!(
+            matches!(err, CamError::VerificationFailed { .. }),
+            "unclamped expected bounds must flag mismatch against 45.0: {err:?}"
+        );
+    }
 }
