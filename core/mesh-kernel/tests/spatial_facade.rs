@@ -758,3 +758,219 @@ fn identical_fail_closed_validation() {
             .is_oriented()
     );
 }
+
+// ---------------------------------------------------------------------------
+// GAP4-05b hostile inputs.
+// ---------------------------------------------------------------------------
+
+/// Runs `f` on a worker thread and fails (instead of hanging the suite) if it does not
+/// finish within `secs`.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs))
+        .expect("query did not terminate")
+}
+
+#[test]
+fn far_origin_ray_terminates_when_step_rounds_away() {
+    // Unit icosphere(6): 81,920 triangles, BVH cell ~0.16. At x = 4e15 one ulp is 0.5,
+    // so `s + cell` rounds back to `s`: the march must still make progress.
+    let f = fixture("icosphere6", r#gen::icosphere(6).unwrap());
+    let bvh =
+        FoundationBvhSpatialBackend::from_triangles_f64(&f.vertices, &f.triangles, false).unwrap();
+    let (miss, hit) = within(60, move || {
+        let dir = Vec3::new(-1.0, 0.0, 0.0);
+        let miss = bvh.cast_ray(
+            Vec3::new(4e15, 0.99, 0.99),
+            dir,
+            f64::INFINITY,
+            false,
+            RayCulling::TwoSided,
+        );
+        let hit = bvh.cast_ray(
+            Vec3::new(4e15, 0.0, 0.0),
+            dir,
+            f64::INFINITY,
+            false,
+            RayCulling::IgnoreBackfaces,
+        );
+        (miss, hit)
+    });
+    // (0.99, 0.99) is inside the bounds but sqrt(2) * 0.99 > 1 off the sphere's axis.
+    assert!(miss.is_none(), "{miss:?}");
+    let hit = hit.expect("axis ray hits the sphere");
+    // The sphere surface on +X is at x = 1 (up to tessellation); at this origin one ulp
+    // of the time of impact is 0.5.
+    assert!((hit.time_of_impact - (4e15 - 1.0)).abs() <= 1.0, "{hit:?}");
+}
+
+#[test]
+fn non_finite_query_points_are_never_inside_or_projected() {
+    let mut bad = Vec::new();
+    for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        bad.extend([
+            Vec3::new(v, 0.0, 0.0),
+            Vec3::new(0.0, v, 0.0),
+            Vec3::new(0.0, 0.0, v),
+        ]);
+    }
+    for f in fixtures() {
+        for oriented in [true, false] {
+            let (parry, bvh) = backends(&f, oriented);
+            for &p in &bad {
+                let ctx = format!("{} oriented={oriented} p={p:?}", f.name);
+                assert!(!bvh.contains_point(p), "{ctx}");
+                assert_eq!(parry.contains_point(p), bvh.contains_point(p), "{ctx}");
+                let hit = bvh.project_point(p, false);
+                assert!(hit.distance.is_nan(), "{ctx}: {hit:?}");
+                assert!(!hit.is_inside, "{ctx}");
+                assert_eq!(
+                    [hit.point.x, hit.point.y, hit.point.z].map(f64::to_bits),
+                    [p.x, p.y, p.z].map(f64::to_bits),
+                    "{ctx}"
+                );
+                assert!(bvh.distance_to_point(p, false).is_nan(), "{ctx}");
+                assert!(bvh.distance_to_point(p, true).is_nan(), "{ctx}");
+                for max_dist in [0.5, 1e300] {
+                    assert!(
+                        bvh.project_point_with_max_dist(p, false, max_dist)
+                            .is_none(),
+                        "{ctx}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sliver_triangle_projects_on_its_longest_edge() {
+    // |(b - a) x (c - a)|^2 = 1e-26: below foundation's face-projection threshold.
+    let vertices = vec![
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.5, 1e-13, 0.0),
+    ];
+    let triangles = vec![[0, 1, 2]];
+    let oracle = BruteForceWindingBackend {
+        vertices: vertices.clone(),
+        triangles: triangles.clone(),
+    };
+    let bvh =
+        FoundationBvhSpatialBackend::from_triangles_f64(&vertices, &triangles, false).unwrap();
+    for p in [
+        // Projects inside the sliver's face strip, where foundation collapses to vertex `a`.
+        Vec3::new(0.5, 5e-14, 1.0),
+        Vec3::new(0.3, 2e-14, -0.4),
+        Vec3::new(0.5, 0.0, 1.0),
+        Vec3::new(0.25, -0.3, 0.2),
+        Vec3::new(0.9, 0.4, -0.1),
+        Vec3::new(-0.5, 0.0, 0.0),
+        Vec3::new(1.5, 0.2, 0.0),
+    ] {
+        let hit = bvh.project_point(p, false);
+        let exact = oracle.distance_to_triangle(p, 0);
+        assert!(
+            (hit.distance - exact).abs() < 1e-9,
+            "p={p:?}: {hit:?} vs {exact}"
+        );
+    }
+}
+
+#[test]
+fn tiny_well_shaped_triangle_projects_on_its_face() {
+    // |(b - a) x (c - a)|^2 = 1e-28 is under foundation's absolute face threshold, but the
+    // triangle is a perfectly good right triangle: no jump to vertex `a`.
+    for offset in [Vec3::default(), Vec3::new(0.25, -0.5, 0.125)] {
+        let vertices = vec![
+            offset,
+            offset + Vec3::new(1e-7, 0.0, 0.0),
+            offset + Vec3::new(0.0, 1e-7, 0.0),
+        ];
+        let triangles = vec![[0, 1, 2]];
+        let oracle = BruteForceWindingBackend {
+            vertices: vertices.clone(),
+            triangles: triangles.clone(),
+        };
+        let bvh =
+            FoundationBvhSpatialBackend::from_triangles_f64(&vertices, &triangles, false).unwrap();
+        for p in [
+            Vec3::new(3e-8, 3e-8, 1e-8),
+            Vec3::new(1e-8, 2e-8, -4e-8),
+            Vec3::new(2e-7, 2e-7, 0.0),
+            Vec3::new(-1e-7, 5e-8, 3e-8),
+        ] {
+            let p = offset + p;
+            let hit = bvh.project_point(p, false);
+            let exact = oracle.distance_to_triangle(p, 0);
+            assert!(
+                (hit.distance - exact).abs() <= 1e-6 * exact,
+                "offset={offset:?} p={p:?}: {hit:?} vs {exact}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deep_bvh_queries_match_brute_force() {
+    // Centroids at x = 2^k: every midpoint split peels off only the farthest triangle,
+    // so the foundation tree is ~96 levels deep, past `DBvh`'s 64-entry ray stack.
+    const N: i32 = 100;
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for k in 0..N {
+        let x = 2.0_f64.powi(k);
+        let base = vertices.len();
+        vertices.extend([
+            Vec3::new(x, 0.0, 0.0),
+            Vec3::new(x, 1.0, 0.0),
+            Vec3::new(x, 0.0, 1.0),
+        ]);
+        triangles.push([base, base + 1, base + 2]);
+    }
+    let oracle = BruteForceWindingBackend {
+        vertices: vertices.clone(),
+        triangles: triangles.clone(),
+    };
+    let bvh =
+        FoundationBvhSpatialBackend::from_triangles_f64(&vertices, &triangles, false).unwrap();
+    for k in 0..N {
+        let x = 2.0_f64.powi(k);
+        let p = Vec3::new(x, 0.6, 0.6);
+        let hit = bvh.project_point(p, false);
+        assert_eq!(hit.triangle_id, k as u32, "k={k}");
+        assert!((hit.distance - 0.2 / 2.0_f64.sqrt()).abs() < 1e-12, "k={k}");
+        assert!(!bvh.contains_point(p));
+        assert_eq!(
+            bvh.query_aabb(p - Vec3::new(0.5, 1.0, 1.0), p),
+            vec![k as u32]
+        );
+    }
+    let probes = [
+        (Vec3::new(-1.0, 0.2, 0.2), Vec3::new(1.0, 0.0, 0.0)),
+        (
+            Vec3::new(2.0_f64.powi(N - 1) + 1.0, 0.2, 0.2),
+            Vec3::new(-1.0, 0.0, 0.0),
+        ),
+        (Vec3::new(3.0, 0.2, 0.2), Vec3::new(1.0, 0.0, 0.0)),
+        (Vec3::new(3.0, 0.2, 0.2), Vec3::new(-1.0, 0.0, 0.0)),
+    ];
+    for (origin, dir) in probes {
+        for culling in CULLINGS {
+            let b = bvh.cast_ray(origin, dir, f64::INFINITY, false, culling);
+            let c = oracle.cast_ray(origin, dir, f64::INFINITY, false, culling);
+            assert_eq!(
+                b.map(|h| h.triangle_id),
+                c.map(|h| h.triangle_id),
+                "{origin:?} {dir:?} {culling:?}"
+            );
+            if let (Some(b), Some(c)) = (b, c) {
+                let scale = c.time_of_impact.abs().max(1.0);
+                assert!((b.time_of_impact - c.time_of_impact).abs() <= 1e-12 * scale);
+            }
+        }
+    }
+}

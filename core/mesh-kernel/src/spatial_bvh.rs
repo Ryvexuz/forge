@@ -199,6 +199,10 @@ impl FoundationBvhSpatialBackend {
     }
 
     /// The underlying `foundation` BVH.
+    ///
+    /// Every query of this backend traverses it through `DBvh::query_aabb`, whose stack
+    /// grows. `DBvh::closest_hit` / `DBvh::any_hit` use a fixed 64-entry stack: avoid
+    /// calling them directly on degenerate (very deep, > 64 level) trees.
     #[inline]
     pub fn bvh(&self) -> &DBvh {
         &self.bvh
@@ -240,8 +244,31 @@ impl FoundationBvhSpatialBackend {
 
     fn project_on_triangle(&self, tri: u32, p: Vec3) -> (Vec3, Feature) {
         let [a, b, c] = self.corners(tri);
-        if (b - a).cross(c - a) == Vec3::default() {
-            // Degenerate (collinear) triangle: it has no face, project on its longest edge.
+        let cross = (b - a).cross(c - a);
+        // `dclosest_point_triangle_with_feature` collapses the face projection to vertex
+        // `a` when `|ab x ac|^2 <= 1e-24`, an absolute threshold. Below it, rescale tiny
+        // but well-shaped triangles by an exact power of two; only triangles degenerate
+        // relative to their own size (collinear or slivers) fall back to an edge.
+        if cross.dot(cross) <= 1e-24 {
+            let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+            if longest > 0.0 {
+                let scale = (-longest.log2().floor()).exp2();
+                let (sb, sc, sp) = ((b - a) * scale, (c - a) * scale, (p - a) * scale);
+                let sx = sb.cross(sc);
+                if sx.dot(sx) > 1e-24 && sp.x.is_finite() && sp.y.is_finite() && sp.z.is_finite() {
+                    let (q, _, feature) = dclosest_point_triangle_with_feature(
+                        sp.to_dvec3(),
+                        DVec3::ZERO,
+                        sb.to_dvec3(),
+                        sc.to_dvec3(),
+                    );
+                    return (
+                        a + Vec3::from_dvec3(q) * (1.0 / scale),
+                        map_feature(feature),
+                    );
+                }
+            }
+            // Degenerate (collinear or sliver) triangle: project on its longest edge.
             let edges = [(a, b, 0, 0, 1), (b, c, 1, 1, 2), (c, a, 2, 2, 0)];
             let (s, e, eid, va, vb) = edges
                 .into_iter()
@@ -267,19 +294,14 @@ impl FoundationBvhSpatialBackend {
             b.to_dvec3(),
             c.to_dvec3(),
         );
-        // `foundation` and `parry3d` both number edges ab = 0, bc = 1, ca = 2.
-        let feature = match feature {
-            TriFeature::Vertex(i) => Feature::Vertex(i),
-            TriFeature::Edge(i) => Feature::Edge(i),
-            TriFeature::Face => Feature::Face,
-        };
-        (Vec3::from_dvec3(q), feature)
+        (Vec3::from_dvec3(q), map_feature(feature))
     }
 
     /// Exact nearest triangle to `p` strictly closer than `max_dist`.
+    /// `None` for an empty mesh or a non-finite query point (no finite distance exists).
     fn nearest(&self, p: Vec3, max_dist: f64) -> Option<Nearest> {
         if self.indices.is_empty() || !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-            return self.nearest_brute_force(p, max_dist);
+            return None;
         }
         let to_bounds =
             Vec3::from_dvec3(p.to_dvec3() - closest_on_box(p.to_dvec3(), self.bounds)).length();
@@ -329,7 +351,8 @@ impl FoundationBvhSpatialBackend {
         for tri in 0..self.indices.len() as u32 {
             let (point, feature) = self.project_on_triangle(tri, p);
             let distance = (p - point).length();
-            if best.is_none_or(|b| distance < b.distance) {
+            // An overflowing (non-finite) distance is never a valid nearest triangle.
+            if distance.is_finite() && best.is_none_or(|b| distance < b.distance) {
                 best = Some(Nearest {
                     triangle: tri,
                     point,
@@ -338,7 +361,7 @@ impl FoundationBvhSpatialBackend {
                 });
             }
         }
-        best.filter(|b| b.distance < max_dist || max_dist == f64::INFINITY)
+        best.filter(|b| b.distance < max_dist)
     }
 
     fn classify(&self, p: Vec3, nearest: &Nearest) -> bool {
@@ -429,8 +452,11 @@ impl FoundationBvhSpatialBackend {
         let mut out = Vec::new();
         let mut s = t0;
         loop {
-            let e = if step.is_finite() && s + step < t1 {
-                s + step
+            // Strict forward progress: far from the origin `s + step` can round back to `s`
+            // (step below half an ulp of `s`); then cover the rest of the ray in one segment.
+            let next = s + step;
+            let e = if step.is_finite() && next > s && next < t1 {
+                next
             } else {
                 t1
             };
@@ -458,6 +484,15 @@ impl FoundationBvhSpatialBackend {
             }
             s = e;
         }
+    }
+}
+
+/// `foundation` and `parry3d` both number edges ab = 0, bc = 1, ca = 2.
+fn map_feature(feature: TriFeature) -> Feature {
+    match feature {
+        TriFeature::Vertex(i) => Feature::Vertex(i),
+        TriFeature::Edge(i) => Feature::Edge(i),
+        TriFeature::Face => Feature::Face,
     }
 }
 
@@ -519,7 +554,7 @@ impl MeshSpatialBackend for FoundationBvhSpatialBackend {
     fn project_point(&self, point: Vec3, _solid: bool) -> PointProjectionHit {
         match self.nearest(point, f64::INFINITY) {
             Some(n) => self.to_hit(point, n),
-            // Only reachable for non-finite query points (no finite distance exists).
+            // Non-finite query point (no finite distance exists) or empty mesh.
             None => PointProjectionHit {
                 point,
                 distance: f64::NAN,
