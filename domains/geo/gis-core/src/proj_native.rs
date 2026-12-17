@@ -411,14 +411,21 @@ impl ProjContext {
         }
     }
 
-    /// Builds a GIS `lon/lat` normalized transformation between `source_crs` and `target_crs`.
-    ///
-    /// Accepts EPSG codes (e.g. `"EPSG:4326"`, `"EPSG:32618"`), WKT, PROJ strings, or CRS names.
-    pub fn create_transform(
+    /// Builds an owned, GIS `lon/lat` normalized transformation consuming this `ProjContext`.
+    pub fn into_transform(
+        self,
+        source_crs: &str,
+        target_crs: &str,
+    ) -> Result<OwnedProjTransform, ProjNativeError> {
+        let raw = self.create_raw_normalized_transform(source_crs, target_crs)?;
+        Ok(OwnedProjTransform { raw, ctx: self })
+    }
+
+    fn create_raw_normalized_transform(
         &self,
         source_crs: &str,
         target_crs: &str,
-    ) -> Result<ProjTransform<'_>, ProjNativeError> {
+    ) -> Result<NonNull<Pj>, ProjNativeError> {
         let src_c = to_cstring("source_crs", source_crs)?;
         let dst_c = to_cstring("target_crs", target_crs)?;
 
@@ -449,15 +456,25 @@ impl ProjContext {
             p
         };
 
-        let raw = NonNull::new(norm_pj).ok_or_else(|| {
+        NonNull::new(norm_pj).ok_or_else(|| {
             let errno = self.last_errno();
             ProjNativeError::ProjCall {
                 op: "proj_normalize_for_visualization",
                 errno,
                 detail: format!("{source_crs} -> {target_crs}: {}", self.errno_string(errno)),
             }
-        })?;
+        })
+    }
 
+    /// Builds a GIS `lon/lat` normalized transformation between `source_crs` and `target_crs`.
+    ///
+    /// Accepts EPSG codes (e.g. `"EPSG:4326"`, `"EPSG:32618"`), WKT, PROJ strings, or CRS names.
+    pub fn create_transform(
+        &self,
+        source_crs: &str,
+        target_crs: &str,
+    ) -> Result<ProjTransform<'_>, ProjNativeError> {
+        let raw = self.create_raw_normalized_transform(source_crs, target_crs)?;
         Ok(ProjTransform { raw, ctx: self })
     }
 
@@ -712,6 +729,101 @@ impl<'ctx> ProjTransform<'ctx> {
 impl Drop for ProjTransform<'_> {
     fn drop(&mut self) {
         // SAFETY: `self.raw` was allocated by `proj_normalize_for_visualization` and not yet freed.
+        unsafe {
+            let _ = (self.ctx.api.proj_destroy)(self.raw.as_ptr());
+        }
+    }
+}
+
+/// Owned RAII wrapper pairing a `ProjContext` with a normalized `PJ*` transform (`!Send + !Sync`).
+pub struct OwnedProjTransform {
+    raw: NonNull<Pj>,
+    ctx: ProjContext,
+}
+
+impl OwnedProjTransform {
+    /// Creates an owned transform from `source_crs` to `target_crs` using `ProjLibrary::global()`.
+    pub fn new(source_crs: &str, target_crs: &str) -> Result<Self, ProjNativeError> {
+        ProjContext::new()?.into_transform(source_crs, target_crs)
+    }
+
+    #[inline]
+    fn as_borrowed(&self) -> core::mem::ManuallyDrop<ProjTransform<'_>> {
+        core::mem::ManuallyDrop::new(ProjTransform {
+            raw: self.raw,
+            ctx: &self.ctx,
+        })
+    }
+
+    /// Transforms a single 2D coordinate `(x, y)` in forward or inverse direction.
+    pub fn transform_2d(
+        &self,
+        x: f64,
+        y: f64,
+        direction: ProjDirection,
+    ) -> Result<(f64, f64), ProjNativeError> {
+        self.as_borrowed().transform_2d(x, y, direction)
+    }
+
+    /// Forward-transforms a WGS84/geographic `LonLat` point `(lon_deg, lat_deg)`.
+    pub fn forward_lonlat(&self, p: LonLat) -> Result<(f64, f64), ProjNativeError> {
+        self.as_borrowed().forward_lonlat(p)
+    }
+
+    /// Inverse-transforms `(x, y)` back into geographic `(lon_deg, lat_deg)`.
+    pub fn inverse_to_lonlat(&self, x: f64, y: f64) -> Result<LonLat, ProjNativeError> {
+        self.as_borrowed().inverse_to_lonlat(x, y)
+    }
+
+    /// Transforms a 3D `foundation::vec::DVec3` coordinate (`x, y, z`).
+    pub fn transform_3d(
+        &self,
+        p: DVec3,
+        direction: ProjDirection,
+    ) -> Result<DVec3, ProjNativeError> {
+        self.as_borrowed().transform_3d(p, direction)
+    }
+
+    /// Transforms a single 4D `PjCoord` via `proj_trans`.
+    pub fn transform_coord(
+        &self,
+        coord: PjCoord,
+        direction: ProjDirection,
+    ) -> Result<PjCoord, ProjNativeError> {
+        self.as_borrowed().transform_coord(coord, direction)
+    }
+
+    /// Transforms a slice of `PjCoord` in place via `proj_trans_array`.
+    pub fn transform_coords(
+        &self,
+        coords: &mut [PjCoord],
+        direction: ProjDirection,
+    ) -> Result<(), ProjNativeError> {
+        self.as_borrowed().transform_coords(coords, direction)
+    }
+
+    /// Transforms a slice of `DVec2` in place with zero copy via `proj_trans_generic`.
+    pub fn transform_dvec2_batch(
+        &self,
+        points: &mut [DVec2],
+        direction: ProjDirection,
+    ) -> Result<(), ProjNativeError> {
+        self.as_borrowed().transform_dvec2_batch(points, direction)
+    }
+
+    /// Transforms a slice of `(x, y)` pairs in batch via `proj_trans_array`.
+    pub fn transform_batch(
+        &self,
+        points: &[(f64, f64)],
+        direction: ProjDirection,
+    ) -> Result<Vec<(f64, f64)>, ProjNativeError> {
+        self.as_borrowed().transform_batch(points, direction)
+    }
+}
+
+impl Drop for OwnedProjTransform {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` belongs to `self.ctx` and is destroyed before `self.ctx` drops.
         unsafe {
             let _ = (self.ctx.api.proj_destroy)(self.raw.as_ptr());
         }

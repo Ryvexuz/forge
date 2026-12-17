@@ -73,8 +73,11 @@ code-editor = { path = "../../domains/dev/code-editor" }
 debugger-profiler = { path = "../../domains/dev/debugger-profiler" }
 semantic-index = { path = "../../domains/dev/semantic-index" }
 fem = { path = "../../domains/sim/fem" }
+cfd = { path = "../../domains/sim/cfd" }
+multiphysics = { path = "../../domains/sim/multiphysics" }
 block-sim = { path = "../../domains/sim/block-sim" }
 matrix-lang = { path = "../../domains/sim/matrix-lang" }
+sim-studio = { path = "../../domains/sim/sim-studio" }
 eda-pcb = { path = "../../domains/eda/eda-pcb" }
 gis-core = { path = "../../domains/geo/gis-core" }
 audio-dsp = { path = "../../domains/audio/audio-dsp" }

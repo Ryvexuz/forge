@@ -3,28 +3,38 @@
 use super::keymap::{VK_CONTROL, VK_MENU, VK_SHIFT, sdl_key_to_vk, vk_to_scancodes};
 use super::sdl3::{
     SDL_BUTTON_LEFT, SDL_BUTTON_LMASK, SDL_BUTTON_MIDDLE, SDL_BUTTON_MMASK, SDL_BUTTON_RIGHT,
-    SDL_BUTTON_RMASK, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_MOUSE_BUTTON_DOWN,
-    SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_PEN_AXIS,
-    SDL_EVENT_PEN_DOWN, SDL_EVENT_PEN_MOTION, SDL_EVENT_PEN_PROXIMITY_IN,
-    SDL_EVENT_PEN_PROXIMITY_OUT, SDL_EVENT_PEN_UP, SDL_EVENT_QUIT, SDL_EVENT_TEXT_INPUT,
-    SDL_EVENT_WINDOW_CLOSE_REQUESTED, SDL_EVENT_WINDOW_FOCUS_GAINED, SDL_EVENT_WINDOW_FOCUS_LOST,
+    SDL_BUTTON_RMASK, SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_AXIS_MOTION,
+    SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP, SDL_EVENT_GAMEPAD_REMOVED,
+    SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP,
+    SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_PEN_AXIS, SDL_EVENT_PEN_DOWN,
+    SDL_EVENT_PEN_MOTION, SDL_EVENT_PEN_PROXIMITY_IN, SDL_EVENT_PEN_PROXIMITY_OUT,
+    SDL_EVENT_PEN_UP, SDL_EVENT_QUIT, SDL_EVENT_TEXT_INPUT, SDL_EVENT_WINDOW_CLOSE_REQUESTED,
+    SDL_EVENT_WINDOW_FOCUS_GAINED, SDL_EVENT_WINDOW_FOCUS_LOST, SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
+    SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
+    SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_BUTTON_BACK,
+    SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
+    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_GUIDE,
+    SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_NORTH,
+    SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_STICK, SDL_GAMEPAD_BUTTON_SOUTH,
+    SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_WEST, SDL_INIT_GAMEPAD, SDL_INIT_LOCK,
     SDL_KMOD_ALT, SDL_KMOD_CTRL, SDL_KMOD_SHIFT, SDL_MOUSEWHEEL_FLIPPED, SDL_PEN_AXIS_PRESSURE,
-    SDL_PEN_AXIS_XTILT, SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN, SDL_PEN_MOUSEID,
-    SDL_PIXELFORMAT_ABGR8888, SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA8888,
+    SDL_PEN_AXIS_ROTATION, SDL_PEN_AXIS_XTILT, SDL_PEN_AXIS_YTILT, SDL_PEN_INPUT_DOWN,
+    SDL_PEN_MOUSEID, SDL_PIXELFORMAT_ABGR8888, SDL_PIXELFORMAT_ARGB8888, SDL_PIXELFORMAT_BGRA8888,
     SDL_PIXELFORMAT_BGRX32, SDL_PIXELFORMAT_BGRX8888, SDL_PIXELFORMAT_RGBA8888,
     SDL_PIXELFORMAT_RGBX8888, SDL_PIXELFORMAT_UNKNOWN, SDL_PIXELFORMAT_XBGR8888,
     SDL_PIXELFORMAT_XRGB8888, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER,
     SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, SDL_PROP_WINDOW_X11_DISPLAY_POINTER,
     SDL_PROP_WINDOW_X11_SCREEN_NUMBER, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, SDL_SURFACE_LOCK_NEEDED,
-    SDL_WINDOW_HIDDEN, SDL_WINDOW_INPUT_FOCUS, SDL_WINDOW_MINIMIZED, Sdl3Api, SdlEvent,
-    SdlKeyboardEvent, SdlMouseButtonEvent, SdlMouseMotionEvent, SdlMouseWheelEvent,
-    SdlPenAxisEvent, SdlPenMotionEvent, SdlPenProximityEvent, SdlPenTouchEvent, SdlSurface,
-    SdlVideoRuntime, SdlWindow, acquire_video_runtime,
+    SDL_WINDOW_HIDDEN, SDL_WINDOW_INPUT_FOCUS, SDL_WINDOW_MINIMIZED, Sdl3Api, SdlEvent, SdlGamepad,
+    SdlGamepadAxisEvent, SdlGamepadButtonEvent, SdlKeyboardEvent, SdlMouseButtonEvent,
+    SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent, SdlPenMotionEvent,
+    SdlPenProximityEvent, SdlPenTouchEvent, SdlSurface, SdlVideoRuntime, SdlWindow,
+    acquire_video_runtime,
 };
 use crate::desktop::{DesktopEvent, DesktopPlacement, DesktopWindowOptions, NativeWindowHandle};
-use crate::events::MouseButton;
+use crate::events::{GamepadAxis, GamepadButton, MouseButton};
 use crate::latency::{Clock, QpcClock};
-use crate::pen::{PenPhase, PenSample, PenTimeSource};
+use crate::pen::{PenPhase, PenSample, PenTimeSource, normalize_pen_rotation_degrees};
 use core::ffi::{CStr, c_int};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -38,6 +48,7 @@ struct PenTrackState {
     pressure: f32,
     tilt_x: i16,
     tilt_y: i16,
+    rotation: u16,
 }
 
 impl Default for PenTrackState {
@@ -47,7 +58,41 @@ impl Default for PenTrackState {
             pressure: 1.0,
             tilt_x: 0,
             tilt_y: 0,
+            rotation: 0,
         }
+    }
+}
+
+fn sdl_gamepad_axis(axis: u8) -> Option<GamepadAxis> {
+    match axis {
+        SDL_GAMEPAD_AXIS_LEFTX => Some(GamepadAxis::LeftX),
+        SDL_GAMEPAD_AXIS_LEFTY => Some(GamepadAxis::LeftY),
+        SDL_GAMEPAD_AXIS_RIGHTX => Some(GamepadAxis::RightX),
+        SDL_GAMEPAD_AXIS_RIGHTY => Some(GamepadAxis::RightY),
+        SDL_GAMEPAD_AXIS_LEFT_TRIGGER => Some(GamepadAxis::LeftTrigger),
+        SDL_GAMEPAD_AXIS_RIGHT_TRIGGER => Some(GamepadAxis::RightTrigger),
+        _ => None,
+    }
+}
+
+fn sdl_gamepad_button(button: u8) -> Option<GamepadButton> {
+    match button {
+        SDL_GAMEPAD_BUTTON_SOUTH => Some(GamepadButton::South),
+        SDL_GAMEPAD_BUTTON_EAST => Some(GamepadButton::East),
+        SDL_GAMEPAD_BUTTON_WEST => Some(GamepadButton::West),
+        SDL_GAMEPAD_BUTTON_NORTH => Some(GamepadButton::North),
+        SDL_GAMEPAD_BUTTON_BACK => Some(GamepadButton::Back),
+        SDL_GAMEPAD_BUTTON_GUIDE => Some(GamepadButton::Guide),
+        SDL_GAMEPAD_BUTTON_START => Some(GamepadButton::Start),
+        SDL_GAMEPAD_BUTTON_LEFT_STICK => Some(GamepadButton::LeftStick),
+        SDL_GAMEPAD_BUTTON_RIGHT_STICK => Some(GamepadButton::RightStick),
+        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER => Some(GamepadButton::LeftShoulder),
+        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER => Some(GamepadButton::RightShoulder),
+        SDL_GAMEPAD_BUTTON_DPAD_UP => Some(GamepadButton::DPadUp),
+        SDL_GAMEPAD_BUTTON_DPAD_DOWN => Some(GamepadButton::DPadDown),
+        SDL_GAMEPAD_BUTTON_DPAD_LEFT => Some(GamepadButton::DPadLeft),
+        SDL_GAMEPAD_BUTTON_DPAD_RIGHT => Some(GamepadButton::DPadRight),
+        _ => None,
     }
 }
 
@@ -55,6 +100,46 @@ impl Default for PenTrackState {
 // registry lives on that thread. Never retain an SDL-owned text pointer.
 thread_local! {
     static QUEUES: RefCell<HashMap<u32, Vec<PendingEvent>>> = RefCell::default();
+    static GAMEPADS: RefCell<HashMap<u32, NonNull<SdlGamepad>>> = RefCell::default();
+}
+
+fn open_connected_gamepads(api: &Sdl3Api) {
+    let mut count: c_int = 0;
+    // SAFETY: `count` is a valid writable out-pointer on the SDL owning thread.
+    let ids = unsafe { (api.get_gamepads)(&mut count) };
+    if ids.is_null() {
+        return;
+    }
+    if count > 0 {
+        // SAFETY: SDL returned `count` contiguous `SDL_JoystickID` (`u32`) values.
+        let slice = unsafe { core::slice::from_raw_parts(ids, count as usize) };
+        GAMEPADS.with_borrow_mut(|gamepads| {
+            for &which in slice {
+                if gamepads.contains_key(&which) {
+                    continue;
+                }
+                // SAFETY: `which` is an SDL joystick instance ID on the owning thread.
+                if let Some(gp) = NonNull::new(unsafe { (api.open_gamepad)(which) }) {
+                    gamepads.insert(which, gp);
+                }
+            }
+        });
+    }
+    // SAFETY: `ids` was allocated by `SDL_GetGamepads` and must be released with `SDL_free`.
+    unsafe {
+        (api.free)(ids.cast());
+    }
+}
+
+fn close_all_gamepads(api: &Sdl3Api) {
+    GAMEPADS.with_borrow_mut(|gamepads| {
+        for (_, gp) in gamepads.drain() {
+            // SAFETY: `gp` was opened by `SDL_OpenGamepad` on this thread and is closed once.
+            unsafe {
+                (api.close_gamepad)(gp.as_ptr());
+            }
+        }
+    });
 }
 
 enum PendingEvent {
@@ -70,6 +155,8 @@ enum PendingEvent {
     Axis(SdlPenAxisEvent),
     Touch(SdlPenTouchEvent),
     PenMotion(SdlPenMotionEvent),
+    GamepadAxis(SdlGamepadAxisEvent),
+    GamepadButton(SdlGamepadButtonEvent),
 }
 
 fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) {
@@ -114,6 +201,40 @@ fn dispatch_events(api: &Sdl3Api, queues: &mut HashMap<u32, Vec<PendingEvent>>) 
                 SDL_EVENT_PEN_AXIS => (ev.paxis.window_id, Axis(ev.paxis)),
                 SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => (ev.ptouch.window_id, Touch(ev.ptouch)),
                 SDL_EVENT_PEN_MOTION => (ev.pmotion.window_id, PenMotion(ev.pmotion)),
+                SDL_EVENT_GAMEPAD_ADDED => {
+                    let which = ev.gdevice.which;
+                    GAMEPADS.with_borrow_mut(|gamepads| {
+                        if !gamepads.contains_key(&which)
+                            && let Some(gp) = NonNull::new((api.open_gamepad)(which))
+                        {
+                            gamepads.insert(which, gp);
+                        }
+                    });
+                    continue;
+                }
+                SDL_EVENT_GAMEPAD_REMOVED => {
+                    let which = ev.gdevice.which;
+                    GAMEPADS.with_borrow_mut(|gamepads| {
+                        if let Some(gp) = gamepads.remove(&which) {
+                            (api.close_gamepad)(gp.as_ptr());
+                        }
+                    });
+                    continue;
+                }
+                SDL_EVENT_GAMEPAD_AXIS_MOTION => {
+                    let gaxis = ev.gaxis;
+                    for queue in queues.values_mut() {
+                        queue.push(GamepadAxis(gaxis));
+                    }
+                    continue;
+                }
+                SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => {
+                    let gbutton = ev.gbutton;
+                    for queue in queues.values_mut() {
+                        queue.push(GamepadButton(gbutton));
+                    }
+                    continue;
+                }
                 _ => continue,
             }
         };
@@ -136,6 +257,8 @@ pub struct LinuxDesktopWindow {
     height: usize,
     clock: QpcClock,
     sdl_origin_ns: u64,
+    last_pen_t0_us: u64,
+    gamepad_init: bool,
     close_requested: bool,
     focused: bool,
     direct_pen: Cell<bool>,
@@ -237,6 +360,15 @@ impl LinuxDesktopWindow {
         // SAFETY: `SDL_GetTicksNS` has no pointer preconditions.
         let sdl_origin_ns = unsafe { (api.get_ticks_ns)() };
 
+        // Best-effort gamepad subsystem initialization; never fail window creation if unavailable.
+        let gamepad_init = SDL_INIT_LOCK.lock().ok().is_some_and(|_guard| {
+            // SAFETY: Protected by `SDL_INIT_LOCK` on the SDL owning thread.
+            unsafe { (api.init_sub_system)(SDL_INIT_GAMEPAD) }
+        });
+        if gamepad_init {
+            open_connected_gamepads(api);
+        }
+
         // SAFETY: `window` is a valid live SDL_Window owned by this thread.
         let focused =
             (unsafe { (api.get_window_flags)(window.as_ptr()) } & SDL_WINDOW_INPUT_FOCUS) != 0;
@@ -250,6 +382,8 @@ impl LinuxDesktopWindow {
             height,
             clock,
             sdl_origin_ns,
+            last_pen_t0_us: 0,
+            gamepad_init,
             close_requested: false,
             focused,
             direct_pen: Cell::new(false),
@@ -450,7 +584,7 @@ impl LinuxDesktopWindow {
         }
     }
 
-    /// Map an SDL nanosecond timestamp onto this window's `QpcClock` microsecond origin.
+    /// Map an SDL nanosecond monotonic timestamp onto this window's monotonic microsecond origin.
     fn map_event_timestamp_us(&self, event_ns: u64, dispatch_us: u64) -> Option<u64> {
         if event_ns == 0 {
             return None;
@@ -460,11 +594,28 @@ impl LinuxDesktopWindow {
         (us <= dispatch_us).then_some(us)
     }
 
-    fn event_or_dispatch_us(&self, event_ns: u64) -> (u64, PenTimeSource) {
+    fn event_timestamp_us(&self, event_ns: u64) -> u64 {
         let dispatch_us = self.clock.now_us();
+        self.map_event_timestamp_us(event_ns, dispatch_us)
+            .unwrap_or(dispatch_us)
+    }
+
+    /// Resolve a monotonically non-decreasing Linux pen timestamp on this window's monotonic clock.
+    /// Falls back to dispatch monotonic time when the SDL timestamp is missing, out of bounds,
+    /// or regresses behind a previously emitted pen sample on this window.
+    fn pen_timestamp_us(&mut self, event_ns: u64) -> (u64, PenTimeSource) {
+        let dispatch_us = self.clock.now_us();
+        let floor_us = self.last_pen_t0_us;
         match self.map_event_timestamp_us(event_ns, dispatch_us) {
-            Some(us) => (us, PenTimeSource::PointerQpc),
-            None => (dispatch_us, PenTimeSource::DispatchQpc),
+            Some(us) if us >= floor_us => {
+                self.last_pen_t0_us = us;
+                (us, PenTimeSource::LinuxMonotonic)
+            }
+            _ => {
+                let fallback_us = dispatch_us.max(floor_us);
+                self.last_pen_t0_us = fallback_us;
+                (fallback_us, PenTimeSource::DispatchMonotonic)
+            }
         }
     }
 
@@ -507,7 +658,7 @@ impl LinuxDesktopWindow {
                         is_repeat: k.repeat,
                         ctrl: (k.r#mod & SDL_KMOD_CTRL) != 0,
                         shift: (k.r#mod & SDL_KMOD_SHIFT) != 0,
-                        t0_us: self.event_or_dispatch_us(k.timestamp).0,
+                        t0_us: self.event_timestamp_us(k.timestamp),
                     });
                 } else {
                     out.push(DesktopEvent::KeyUp { vk });
@@ -524,7 +675,7 @@ impl LinuxDesktopWindow {
                     rbutton: (m.state & SDL_BUTTON_RMASK) != 0,
                     mbutton: (m.state & SDL_BUTTON_MMASK) != 0,
                     shift,
-                    t0_us: self.event_or_dispatch_us(m.timestamp).0,
+                    t0_us: self.event_timestamp_us(m.timestamp),
                 });
             }
             Button(b, shift) => {
@@ -543,7 +694,7 @@ impl LinuxDesktopWindow {
                     x: b.x.round() as i32,
                     y: b.y.round() as i32,
                     shift,
-                    t0_us: self.event_or_dispatch_us(b.timestamp).0,
+                    t0_us: self.event_timestamp_us(b.timestamp),
                 });
             }
             Wheel(w) => {
@@ -564,7 +715,7 @@ impl LinuxDesktopWindow {
                 if p.r#type == SDL_EVENT_PEN_PROXIMITY_IN {
                     self.pens.entry(p.which).or_default();
                 } else if self.pens.remove(&p.which).is_some_and(|prev| prev.down) {
-                    let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
+                    let (t0_us, source) = self.pen_timestamp_us(p.timestamp);
                     out.push(DesktopEvent::Pen(PenSample {
                         id: p.which,
                         phase: PenPhase::Cancel,
@@ -573,6 +724,7 @@ impl LinuxDesktopWindow {
                         pressure: 0.0,
                         tilt_x: 0,
                         tilt_y: 0,
+                        rotation: 0,
                         t0_us,
                         source,
                     }));
@@ -590,11 +742,16 @@ impl LinuxDesktopWindow {
                     SDL_PEN_AXIS_YTILT if a.value.is_finite() => {
                         state.tilt_y = a.value.round().clamp(-90.0, 90.0) as i16;
                     }
+                    SDL_PEN_AXIS_ROTATION => {
+                        if let Some(rot) = normalize_pen_rotation_degrees(a.value) {
+                            state.rotation = rot;
+                        }
+                    }
                     _ => {}
                 }
                 if state.down && (a.pen_state & SDL_PEN_INPUT_DOWN) != 0 {
                     let sample_state = *state;
-                    let (t0_us, source) = self.event_or_dispatch_us(a.timestamp);
+                    let (t0_us, source) = self.pen_timestamp_us(a.timestamp);
                     out.push(DesktopEvent::Pen(PenSample {
                         id: a.which,
                         phase: PenPhase::Move,
@@ -603,6 +760,7 @@ impl LinuxDesktopWindow {
                         pressure: sample_state.pressure,
                         tilt_x: sample_state.tilt_x,
                         tilt_y: sample_state.tilt_y,
+                        rotation: sample_state.rotation,
                         t0_us,
                         source,
                     }));
@@ -622,7 +780,7 @@ impl LinuxDesktopWindow {
                 }
                 state.down = down;
                 let state = *state;
-                let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
+                let (t0_us, source) = self.pen_timestamp_us(p.timestamp);
                 out.push(DesktopEvent::Pen(PenSample {
                     id: p.which,
                     phase: if down { PenPhase::Down } else { PenPhase::Up },
@@ -631,18 +789,19 @@ impl LinuxDesktopWindow {
                     pressure: if down { state.pressure } else { 0.0 },
                     tilt_x: state.tilt_x,
                     tilt_y: state.tilt_y,
+                    rotation: state.rotation,
                     t0_us,
                     source,
                 }));
             }
             PenMotion(p) => {
-                let Some(state) = self.pens.get(&p.which) else {
+                let Some(state) = self.pens.get(&p.which).copied() else {
                     return;
                 };
                 if !state.down || (p.pen_state & SDL_PEN_INPUT_DOWN) == 0 {
                     return;
                 }
-                let (t0_us, source) = self.event_or_dispatch_us(p.timestamp);
+                let (t0_us, source) = self.pen_timestamp_us(p.timestamp);
                 out.push(DesktopEvent::Pen(PenSample {
                     id: p.which,
                     phase: PenPhase::Move,
@@ -651,9 +810,33 @@ impl LinuxDesktopWindow {
                     pressure: state.pressure,
                     tilt_x: state.tilt_x,
                     tilt_y: state.tilt_y,
+                    rotation: state.rotation,
                     t0_us,
                     source,
                 }));
+            }
+            GamepadAxis(a) => {
+                let Some(axis) = sdl_gamepad_axis(a.axis) else {
+                    return;
+                };
+                out.push(DesktopEvent::GamepadAxis {
+                    gamepad: a.which,
+                    axis,
+                    value: a.value,
+                    normalized: axis.normalize(a.value),
+                    t0_us: self.event_timestamp_us(a.timestamp),
+                });
+            }
+            GamepadButton(b) => {
+                let Some(button) = sdl_gamepad_button(b.button) else {
+                    return;
+                };
+                out.push(DesktopEvent::GamepadButton {
+                    gamepad: b.which,
+                    button,
+                    down: b.r#type == SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                    t0_us: self.event_timestamp_us(b.timestamp),
+                });
             }
         }
     }
@@ -837,7 +1020,21 @@ unsafe fn write_pixels(
 impl Drop for LinuxDesktopWindow {
     fn drop(&mut self) {
         let api = self.api;
-        QUEUES.with_borrow_mut(|queues| queues.remove(&self.window_id));
+        let last_window = QUEUES.with_borrow_mut(|queues| {
+            queues.remove(&self.window_id);
+            queues.is_empty()
+        });
+        if last_window {
+            close_all_gamepads(api);
+        }
+        if self.gamepad_init
+            && let Ok(_guard) = SDL_INIT_LOCK.lock()
+        {
+            // SAFETY: Protected by `SDL_INIT_LOCK`; balances `SDL_InitSubSystem(SDL_INIT_GAMEPAD)`.
+            unsafe {
+                (api.quit_sub_system)(SDL_INIT_GAMEPAD);
+            }
+        }
         if self.text_input_active.get() {
             // SAFETY: `self.window` is still live on this thread.
             unsafe {
@@ -858,10 +1055,11 @@ mod tests {
         SDL_SCANCODE_A, SDL_SCANCODE_F1, SDL_SCANCODE_LEFTBRACKET, VK_OEM_4,
     };
     use crate::linux::sdl3::{
-        SDL_KMOD_LCTRL, SDL_KMOD_LSHIFT, SDL_MOUSEWHEEL_NORMAL, SdlKeyboardEvent,
-        SdlMouseButtonEvent, SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent,
-        SdlPenMotionEvent, SdlPenProximityEvent, SdlPenTouchEvent, SdlTextInputEvent,
-        SdlWindowEvent, test_support::on_dummy_sdl_thread,
+        SDL_KMOD_LCTRL, SDL_KMOD_LSHIFT, SDL_MOUSEWHEEL_NORMAL, SdlGamepadAxisEvent,
+        SdlGamepadButtonEvent, SdlGamepadDeviceEvent, SdlKeyboardEvent, SdlMouseButtonEvent,
+        SdlMouseMotionEvent, SdlMouseWheelEvent, SdlPenAxisEvent, SdlPenMotionEvent,
+        SdlPenProximityEvent, SdlPenTouchEvent, SdlTextInputEvent, SdlWindowEvent,
+        test_support::on_dummy_sdl_thread,
     };
 
     fn push_event(api: &Sdl3Api, mut ev: SdlEvent) {
@@ -1236,7 +1434,7 @@ mod tests {
                     assert_eq!(sample.pressure, 1.0);
                     assert_eq!(sample.tilt_x, -90);
                     assert_eq!(sample.tilt_y, 90);
-                    assert_eq!(sample.source, PenTimeSource::PointerQpc);
+                    assert_eq!(sample.source, PenTimeSource::LinuxMonotonic);
                 }
                 other => panic!("expected Pen(Down), got {other:?}"),
             }
@@ -1617,6 +1815,353 @@ mod tests {
 
             drop(win2);
             drop(win1);
+        });
+    }
+
+    #[test]
+    fn pen_rotation_and_monotonic_linux_clock_timestamps() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            let mut win = open_dummy_window(rt, DesktopPlacement::Normal);
+            win.enable_direct_pen();
+            let wid = win.window_id();
+
+            // SAFETY: `SDL_GetTicksNS` has no pointer preconditions.
+            let ts1 = unsafe { (api.get_ticks_ns)() };
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            // SAFETY: `SDL_GetTicksNS` has no pointer preconditions.
+            let ts2 = unsafe { (api.get_ticks_ns)() };
+            assert!(ts2 > ts1);
+
+            let push_axis = |timestamp: u64, pen_state: u32, axis: u32, value: f32| {
+                let mut ev = SdlEvent::zeroed();
+                ev.paxis = SdlPenAxisEvent {
+                    r#type: SDL_EVENT_PEN_AXIS,
+                    reserved: 0,
+                    timestamp,
+                    window_id: wid,
+                    which: 17,
+                    pen_state,
+                    x: 12.0,
+                    y: 34.0,
+                    axis,
+                    value,
+                    device_type: 0,
+                };
+                push_event(api, ev);
+            };
+
+            let mut ev = SdlEvent::zeroed();
+            ev.pproximity = SdlPenProximityEvent {
+                r#type: SDL_EVENT_PEN_PROXIMITY_IN,
+                reserved: 0,
+                timestamp: ts1,
+                window_id: wid,
+                which: 17,
+                pen_state: 0,
+                device_type: 0,
+            };
+            push_event(api, ev);
+
+            // Set initial pressure/tilt/rotation (-90 deg -> 270 deg) before PenDown.
+            push_axis(ts1, 0, SDL_PEN_AXIS_PRESSURE, 0.5);
+            push_axis(ts1, 0, SDL_PEN_AXIS_XTILT, -30.0);
+            push_axis(ts1, 0, SDL_PEN_AXIS_YTILT, 45.0);
+            push_axis(ts1, 0, SDL_PEN_AXIS_ROTATION, -90.0);
+
+            let mut ev = SdlEvent::zeroed();
+            ev.ptouch = SdlPenTouchEvent {
+                r#type: SDL_EVENT_PEN_DOWN,
+                reserved: 0,
+                timestamp: ts1,
+                window_id: wid,
+                which: 17,
+                pen_state: SDL_PEN_INPUT_DOWN,
+                x: 12.0,
+                y: 34.0,
+                eraser: false,
+                down: true,
+                device_type: 0,
+            };
+            push_event(api, ev);
+
+            // Valid monotonic later timestamp with wrapped rotation (-0.1 -> 0).
+            push_axis(ts2, SDL_PEN_INPUT_DOWN, SDL_PEN_AXIS_ROTATION, -0.1);
+            // Non-finite rotation must be ignored (keeps previous rotation 0).
+            push_axis(ts2, SDL_PEN_INPUT_DOWN, SDL_PEN_AXIS_ROTATION, f32::NAN);
+            push_axis(
+                ts2,
+                SDL_PEN_INPUT_DOWN,
+                SDL_PEN_AXIS_ROTATION,
+                f32::INFINITY,
+            );
+            // Pre-window timestamp (1 ns < sdl_origin_ns) -> DispatchMonotonic fallback, rotation -1.0 -> 359.
+            push_axis(1, SDL_PEN_INPUT_DOWN, SDL_PEN_AXIS_ROTATION, -1.0);
+            // Regressed timestamp (ts1 after dispatch fallback) -> DispatchMonotonic, never decreases.
+            push_axis(ts1, SDL_PEN_INPUT_DOWN, SDL_PEN_AXIS_ROTATION, 180.0);
+            // Future / out-of-bounds timestamp -> DispatchMonotonic, rotation 359.6 -> 0.
+            push_axis(u64::MAX, SDL_PEN_INPUT_DOWN, SDL_PEN_AXIS_ROTATION, 359.6);
+            // Another pre-window timestamp with -180.0 -> 180.
+            push_axis(2, SDL_PEN_INPUT_DOWN, SDL_PEN_AXIS_ROTATION, -180.0);
+
+            let samples: Vec<PenSample> = win
+                .pump_events()
+                .into_iter()
+                .map(|e| match e {
+                    DesktopEvent::Pen(s) => s,
+                    other => panic!("expected Pen sample, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(samples.len(), 8, "unexpected pen samples: {samples:?}");
+            for s in &samples {
+                assert!(s.valid(), "invalid sample: {s:?}");
+            }
+
+            // Monotonically non-decreasing timestamps across all samples.
+            for pair in samples.windows(2) {
+                assert!(
+                    pair[1].t0_us >= pair[0].t0_us,
+                    "pen timestamp regressed: {} < {}",
+                    pair[1].t0_us,
+                    pair[0].t0_us
+                );
+            }
+            assert!(
+                samples[1].t0_us > samples[0].t0_us,
+                "later monotonic SDL timestamp should advance: {} vs {}",
+                samples[0].t0_us,
+                samples[1].t0_us
+            );
+
+            assert_eq!(
+                (
+                    samples[0].phase,
+                    samples[0].pressure,
+                    samples[0].tilt_x,
+                    samples[0].tilt_y,
+                    samples[0].rotation,
+                    samples[0].source,
+                ),
+                (
+                    PenPhase::Down,
+                    0.5,
+                    -30,
+                    45,
+                    270,
+                    PenTimeSource::LinuxMonotonic
+                )
+            );
+            assert_eq!(
+                (samples[1].rotation, samples[1].source),
+                (0, PenTimeSource::LinuxMonotonic)
+            );
+            // NaN and INFINITY preserved previous rotation (0).
+            assert_eq!(
+                (samples[2].rotation, samples[2].source),
+                (0, PenTimeSource::LinuxMonotonic)
+            );
+            assert_eq!(
+                (samples[3].rotation, samples[3].source),
+                (0, PenTimeSource::LinuxMonotonic)
+            );
+            // Dispatch fallback cases: pre-origin, regressed, future, pre-origin.
+            assert_eq!(
+                (samples[4].rotation, samples[4].source),
+                (359, PenTimeSource::DispatchMonotonic)
+            );
+            assert_eq!(
+                (samples[5].rotation, samples[5].source),
+                (180, PenTimeSource::DispatchMonotonic)
+            );
+            assert_eq!(
+                (samples[6].rotation, samples[6].source),
+                (0, PenTimeSource::DispatchMonotonic)
+            );
+            assert_eq!(
+                (samples[7].rotation, samples[7].source),
+                (180, PenTimeSource::DispatchMonotonic)
+            );
+
+            // Missing timestamp (0 ns; note SDL_PushEvent auto-stamps 0 with SDL_GetTicksNS)
+            // falls back to DispatchMonotonic without regressing.
+            let (zero_us, zero_source) = win.pen_timestamp_us(0);
+            assert_eq!(zero_source, PenTimeSource::DispatchMonotonic);
+            assert!(zero_us >= samples[7].t0_us);
+        });
+    }
+
+    #[test]
+    fn gamepad_events_translate_axes_buttons_and_hotplug_on_dummy_driver() {
+        on_dummy_sdl_thread(|rt| {
+            let api = rt.api().unwrap();
+            let mut win = open_dummy_window(rt, DesktopPlacement::Normal);
+            // Open and drop a sibling window to verify ref-counted gamepad teardown stays clean.
+            let sibling = open_dummy_window(rt, DesktopPlacement::Minimised);
+            drop(sibling);
+
+            // SAFETY: `SDL_GetTicksNS` has no pointer preconditions.
+            let ts = unsafe { (api.get_ticks_ns)() };
+
+            // Synthetic hotplug events for an absent joystick ID must not crash or emit DesktopEvents.
+            for r#type in [SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED] {
+                let mut ev = SdlEvent::zeroed();
+                ev.gdevice = SdlGamepadDeviceEvent {
+                    r#type,
+                    reserved: 0,
+                    timestamp: ts,
+                    which: 99_999,
+                };
+                push_event(api, ev);
+            }
+
+            // Axis events (including i16::MIN, 0, i16::MAX, negative trigger clamp, and unknown axis).
+            for &(axis, value) in &[
+                (SDL_GAMEPAD_AXIS_LEFTX, i16::MIN),
+                (SDL_GAMEPAD_AXIS_LEFTY, 0),
+                (SDL_GAMEPAD_AXIS_RIGHTX, i16::MAX),
+                (SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -500),
+                (SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, i16::MAX),
+                (99, 1234),
+            ] {
+                let mut ev = SdlEvent::zeroed();
+                ev.gaxis = SdlGamepadAxisEvent {
+                    r#type: SDL_EVENT_GAMEPAD_AXIS_MOTION,
+                    reserved: 0,
+                    timestamp: ts,
+                    which: 5,
+                    axis,
+                    padding1: 0,
+                    padding2: 0,
+                    padding3: 0,
+                    value,
+                    padding4: 0,
+                };
+                push_event(api, ev);
+            }
+
+            // Button events (down/up + unknown button ignored).
+            for &(r#type, button, down) in &[
+                (
+                    SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                    SDL_GAMEPAD_BUTTON_SOUTH,
+                    true,
+                ),
+                (SDL_EVENT_GAMEPAD_BUTTON_UP, SDL_GAMEPAD_BUTTON_SOUTH, false),
+                (
+                    SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                    SDL_GAMEPAD_BUTTON_DPAD_UP,
+                    true,
+                ),
+                (
+                    SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+                    SDL_GAMEPAD_BUTTON_START,
+                    true,
+                ),
+                (SDL_EVENT_GAMEPAD_BUTTON_DOWN, 255, true),
+            ] {
+                let mut ev = SdlEvent::zeroed();
+                ev.gbutton = SdlGamepadButtonEvent {
+                    r#type,
+                    reserved: 0,
+                    timestamp: ts,
+                    which: 5,
+                    button,
+                    down,
+                    padding1: 0,
+                    padding2: 0,
+                };
+                push_event(api, ev);
+            }
+
+            let events = win.pump_events();
+            assert_eq!(events.len(), 9, "unexpected gamepad events: {events:?}");
+
+            assert!(matches!(
+                events[0],
+                DesktopEvent::GamepadAxis {
+                    gamepad: 5,
+                    axis: GamepadAxis::LeftX,
+                    value: i16::MIN,
+                    normalized,
+                    ..
+                } if normalized == -1.0
+            ));
+            assert!(matches!(
+                events[1],
+                DesktopEvent::GamepadAxis {
+                    gamepad: 5,
+                    axis: GamepadAxis::LeftY,
+                    value: 0,
+                    normalized,
+                    ..
+                } if normalized == 0.0
+            ));
+            assert!(matches!(
+                events[2],
+                DesktopEvent::GamepadAxis {
+                    gamepad: 5,
+                    axis: GamepadAxis::RightX,
+                    value: i16::MAX,
+                    normalized,
+                    ..
+                } if normalized == 1.0
+            ));
+            assert!(matches!(
+                events[3],
+                DesktopEvent::GamepadAxis {
+                    gamepad: 5,
+                    axis: GamepadAxis::LeftTrigger,
+                    value: -500,
+                    normalized,
+                    ..
+                } if normalized == 0.0
+            ));
+            assert!(matches!(
+                events[4],
+                DesktopEvent::GamepadAxis {
+                    gamepad: 5,
+                    axis: GamepadAxis::RightTrigger,
+                    value: i16::MAX,
+                    normalized,
+                    ..
+                } if normalized == 1.0
+            ));
+            assert!(matches!(
+                events[5],
+                DesktopEvent::GamepadButton {
+                    gamepad: 5,
+                    button: GamepadButton::South,
+                    down: true,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[6],
+                DesktopEvent::GamepadButton {
+                    gamepad: 5,
+                    button: GamepadButton::South,
+                    down: false,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[7],
+                DesktopEvent::GamepadButton {
+                    gamepad: 5,
+                    button: GamepadButton::DPadUp,
+                    down: true,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[8],
+                DesktopEvent::GamepadButton {
+                    gamepad: 5,
+                    button: GamepadButton::Start,
+                    down: true,
+                    ..
+                }
+            ));
         });
     }
 }

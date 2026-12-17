@@ -3,10 +3,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::studio_shell::StudioId;
 #[cfg(not(windows))]
 use gpu::NativeSurfaceTarget;
 use gpu::{OffscreenPresenter, SurfacePresenter};
-use crate::studio_shell::StudioId;
 #[cfg(not(windows))]
 use window_input::desktop::NativeWindowHandle;
 use window_input::desktop::{DesktopEvent, DesktopPlacement, DesktopWindow, DesktopWindowOptions};
@@ -104,8 +104,14 @@ fn pack_rgba8_from_argb32(pixels: &[u32], out: &mut Vec<u8>) {
 pub enum HostEvent {
     SelectStudio(StudioId),
     FunctionKey(u8),
-    OrbitDelta { dyaw: f32, dpitch: f32 },
-    PanDelta { dx: f32, dy: f32 },
+    OrbitDelta {
+        dyaw: f32,
+        dpitch: f32,
+    },
+    PanDelta {
+        dx: f32,
+        dy: f32,
+    },
     ZoomFactor(f32),
     ResetViewportCamera,
     TogglePathTraced,
@@ -113,7 +119,11 @@ pub enum HostEvent {
     CycleGizmoMode,
     AdjustExposureEv(f32),
     AdjustLightingIntensity(f32),
-    TransformSelected { dpos: [f32; 3], drot: [f32; 3], dscale: [f32; 3] },
+    TransformSelected {
+        dpos: [f32; 3],
+        drot: [f32; 3],
+        dscale: [f32; 3],
+    },
     ToggleAdaptive,
     CycleAdaptiveViz,
     ToggleSculptMode,
@@ -124,7 +134,10 @@ pub enum HostEvent {
     SaveLevel,
     LoadLevel,
     TogglePlaytest,
-    PlaytestMove { forward: f32, right: f32 },
+    PlaytestMove {
+        forward: f32,
+        right: f32,
+    },
     ExportAndPlayLevel,
     ToggleGpuVisBuffer,
     AdjustBrushRadius(f32),
@@ -157,7 +170,10 @@ pub enum HostEvent {
         tilt_y: i32,
         is_pen: bool,
     },
-    Click { x: i32, y: i32 },
+    Click {
+        x: i32,
+        y: i32,
+    },
     ViewportPointerDown {
         x: i32,
         y: i32,
@@ -375,7 +391,9 @@ impl Win32Window {
     }
 
     pub fn clock(&self) -> &QpcClock {
-        self.inner.as_ref().map_or(&self.clock, DesktopWindow::clock)
+        self.inner
+            .as_ref()
+            .map_or(&self.clock, DesktopWindow::clock)
     }
 
     fn mark_input(&mut self, t0_us: u64) {
@@ -484,7 +502,10 @@ impl Win32Window {
         self.pump_input(false, None)
     }
 
-    pub(crate) fn pump_trail(&mut self, live: &mut crate::habit_editor::live::Playback) -> Vec<HostEvent> {
+    pub(crate) fn pump_trail(
+        &mut self,
+        live: &mut crate::habit_editor::live::Playback,
+    ) -> Vec<HostEvent> {
         self.pump_input(false, Some(live))
     }
 
@@ -493,7 +514,11 @@ impl Win32Window {
         self.pump_input(true, None)
     }
 
-    fn pump_input(&mut self, dialog: bool, mut live: Option<&mut crate::habit_editor::live::Playback>) -> Vec<HostEvent> {
+    fn pump_input(
+        &mut self,
+        dialog: bool,
+        mut live: Option<&mut crate::habit_editor::live::Playback>,
+    ) -> Vec<HostEvent> {
         let events = match self.inner.as_mut() {
             Some(inner) => inner.pump_events(),
             None => Vec::new(),
@@ -505,7 +530,13 @@ impl Win32Window {
             {
                 if let DesktopEvent::KeyDown { vk, t0_us, .. } = ev {
                     self.mark_input(t0_us);
-                    self.push_input_event(t0_us, EventKind::Key { code: vk as u32, down: true });
+                    self.push_input_event(
+                        t0_us,
+                        EventKind::Key {
+                            code: vk as u32,
+                            down: true,
+                        },
+                    );
                 }
                 continue;
             }
@@ -672,10 +703,17 @@ impl Win32Window {
                 DesktopEvent::Pen(sample) => {
                     use window_input::pen::PenPhase;
                     if matches!(sample.phase, PenPhase::Down | PenPhase::Move) {
-                        self.push_input_event(sample.t0_us, EventKind::Pen {
-                            x: sample.x, y: sample.y, pressure: sample.pressure,
-                            tilt_x: sample.tilt_x, tilt_y: sample.tilt_y, rotation: 0,
-                        });
+                        self.push_input_event(
+                            sample.t0_us,
+                            EventKind::Pen {
+                                x: sample.x,
+                                y: sample.y,
+                                pressure: sample.pressure,
+                                tilt_x: sample.tilt_x,
+                                tilt_y: sample.tilt_y,
+                                rotation: sample.rotation,
+                            },
+                        );
                     }
                     out.push(HostEvent::Pen(sample));
                 }
@@ -881,6 +919,37 @@ impl Win32Window {
                     out.push(HostEvent::PointerCancel);
                 }
                 DesktopEvent::KeyUp { .. } => {}
+                DesktopEvent::GamepadAxis {
+                    gamepad,
+                    axis,
+                    value,
+                    t0_us,
+                    ..
+                } => {
+                    self.push_input_event(
+                        t0_us,
+                        EventKind::GamepadAxis {
+                            gamepad,
+                            axis,
+                            value,
+                        },
+                    );
+                }
+                DesktopEvent::GamepadButton {
+                    gamepad,
+                    button,
+                    down,
+                    t0_us,
+                } => {
+                    self.push_input_event(
+                        t0_us,
+                        EventKind::GamepadButton {
+                            gamepad,
+                            button,
+                            down,
+                        },
+                    );
+                }
             }
         }
         if !self.is_open() && !out.iter().any(|e| matches!(e, HostEvent::Close)) {
@@ -899,7 +968,11 @@ impl Win32Window {
     }
 
     pub fn is_open(&self) -> bool {
-        !(self.closed || self.inner.as_ref().is_some_and(DesktopWindow::close_requested))
+        !(self.closed
+            || self
+                .inner
+                .as_ref()
+                .is_some_and(DesktopWindow::close_requested))
     }
 
     pub fn present(&mut self, fb: &StudioFramebuffer) -> Result<(), String> {
@@ -988,8 +1061,7 @@ impl Win32Window {
         if let Some(t0_us) = self.last_input_us.take() {
             let t1_us = self.clock().now_us();
             self.latency_recorder.record(t0_us, t1_us);
-            self.last_present_latency_ms =
-                Some((t1_us.saturating_sub(t0_us)) as f32 / 1000.0);
+            self.last_present_latency_ms = Some((t1_us.saturating_sub(t0_us)) as f32 / 1000.0);
         }
         Ok(())
     }

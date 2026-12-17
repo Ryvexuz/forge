@@ -216,6 +216,7 @@ fn multilayer_512_normal_multiply_mask_dirty_tiles_and_lag() {
         pressure: 0.75,
         tilt_x: 60,
         tilt_y: -30,
+        rotation: 0,
         t0_us: 1_000,
         source: PenTimeSource::Synthetic,
     };

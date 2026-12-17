@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use window_input::win32::WindowHost;
+use window_input::host::WindowHost;
 
 fn main() -> ExitCode {
     let mut host = WindowHost::new().expect("WindowHost::new failed");

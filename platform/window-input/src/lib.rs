@@ -3,6 +3,7 @@
 
 pub mod desktop;
 pub mod events;
+pub mod host;
 pub mod latency;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
