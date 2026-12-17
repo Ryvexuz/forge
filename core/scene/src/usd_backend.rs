@@ -11,14 +11,16 @@
 use crate::hierarchy::Node;
 use crate::math::Mat4;
 use crate::openusd_bridge::{
-    load_render_bundle, OpenUsdError, UsdCameraProjectionData, UsdChannel, UsdLightKindData,
-    UsdLoadOptions, UsdMesh, UsdPreviewSurfaceData, UsdPrimInfo, UsdSkeletonData,
-    UsdSkinnedMeshBinding, UsdTextureRef,
+    OpenUsdError, UsdCameraProjectionData, UsdChannel, UsdLightKindData, UsdLoadOptions, UsdMesh,
+    UsdPreviewSurfaceData, UsdPrimInfo, UsdSkeletonData, UsdSkinnedMeshBinding, UsdTextureRef,
+    load_render_bundle,
 };
 use crate::scene::{Mesh, Scene};
-use core::ffi::{c_char, c_void, CStr};
+use core::ffi::{CStr, c_char, c_void};
 use foundation::dynlib::{DynLib, DynLibError};
-use foundation::native::{resolve_current_dir, resolve_from_manifest_or_cwd, NativeLib};
+#[cfg(target_os = "linux")]
+use foundation::native::resolve_bridge_dir;
+use foundation::native::{NativeLib, resolve_current_dir, resolve_from_manifest_or_cwd};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
@@ -29,6 +31,30 @@ use std::sync::{Mutex, OnceLock};
 /// Environment variable pointing to an opt-in compiled `bsw_usd_bridge.dll` / `.so` / `.dylib`.
 pub const ENV_USD_BRIDGE_DLL: &str = "FORGE_USD_BRIDGE_DLL";
 const COMPAT_ENV_USD_BRIDGE_DLL: &str = "BROADSWORD_USD_BRIDGE_DLL";
+
+/// Environment variable pointing to a Forge-relative directory containing the Linux sidecar
+/// OpenUSD C-ABI bridge (`libpxr_usd_c_bridge.so`).
+pub const ENV_OPENUSD_BRIDGE_DIR: &str = "FORGE_OPENUSD_BRIDGE_DIR";
+
+#[cfg(target_os = "linux")]
+const OPENUSD_BRIDGE_ID: &str = "openusd-native";
+#[cfg(target_os = "linux")]
+const LINUX_BRIDGE_LIB_NAME: &str = "libpxr_usd_c_bridge.so";
+#[cfg(target_os = "linux")]
+const LINUX_PRELOAD_LIBS: &[&str] = &[
+    "libtbb.so.12",
+    "libusd_tf.so",
+    "libusd_gf.so",
+    "libusd_vt.so",
+    "libusd_plug.so",
+    "libusd_ar.so",
+    "libusd_sdf.so",
+    "libusd_usd.so",
+    "libusd_usdGeom.so",
+    "libusd_usdLux.so",
+    "libusd_usdShade.so",
+    "libusd_usdSkel.so",
+];
 
 /// Version of `core/scene/native/bsw_usd_c_abi.h` expected by [`PixarNativeUsdBackend`].
 pub const BSW_USD_C_ABI_VERSION: u32 = 1;
@@ -346,7 +372,10 @@ impl UsdRenderScene {
     /// Total triangulated triangle count across all extracted meshes.
     #[must_use]
     pub fn total_triangle_count(&self) -> usize {
-        self.meshes.iter().map(|m| m.triangle_indices.len() / 3).sum()
+        self.meshes
+            .iter()
+            .map(|m| m.triangle_indices.len() / 3)
+            .sum()
     }
 
     /// Convert extracted hierarchy and triangulated meshes into Broadsword's [`Scene`].
@@ -526,15 +555,20 @@ impl UsdBackend for PureRustUsdBackend {
             .materials
             .into_iter()
             .map(|m| {
-                let mtlx = bundle.materialx_by_path.remove(&m.path).map(|mx| UsdMaterialXMetadata {
-                    render_context: mx.render_context,
-                    shader_path: mx.shader_path,
-                    shader_id: mx.shader_id,
-                    node_def: mx.node_def,
-                    inputs: mx.inputs,
-                    textures: mx.textures,
-                });
-                let texture_bindings = collect_texture_bindings(m.preview_surface.as_ref(), mtlx.as_ref());
+                let mtlx =
+                    bundle
+                        .materialx_by_path
+                        .remove(&m.path)
+                        .map(|mx| UsdMaterialXMetadata {
+                            render_context: mx.render_context,
+                            shader_path: mx.shader_path,
+                            shader_id: mx.shader_id,
+                            node_def: mx.node_def,
+                            inputs: mx.inputs,
+                            textures: mx.textures,
+                        });
+                let texture_bindings =
+                    collect_texture_bindings(m.preview_surface.as_ref(), mtlx.as_ref());
                 UsdMaterialSpec {
                     path: m.path,
                     preview_surface: m.preview_surface,
@@ -639,12 +673,46 @@ impl PixarNativeUsdBackend {
                 }
             }
         }
-        if let Ok(openusd_dir) = resolve_from_manifest_or_cwd(
-            NativeLib::OpenUsd,
-            option_env!("CARGO_MANIFEST_DIR"),
-        )
-        .or_else(|_| resolve_current_dir(NativeLib::OpenUsd))
+        #[cfg(target_os = "linux")]
         {
+            let explicit_bridge_override = std::env::var(ENV_OPENUSD_BRIDGE_DIR)
+                .ok()
+                .is_some_and(|v| !v.is_empty());
+            if let Some(openusd_dir) = locate_openusd_root() {
+                let bridge_dir = resolve_bridge_dir(
+                    &openusd_dir,
+                    OPENUSD_BRIDGE_ID,
+                    Some(ENV_OPENUSD_BRIDGE_DIR),
+                    option_env!("CARGO_MANIFEST_DIR"),
+                )
+                .map_err(|err| {
+                    UsdBackendError::NotProvisioned(format!(
+                        "invalid OpenUSD bridge directory: {err}"
+                    ))
+                })?;
+                let sidecar = bridge_dir.join(LINUX_BRIDGE_LIB_NAME);
+                if sidecar.is_file() {
+                    return Ok(sidecar);
+                }
+                if explicit_bridge_override {
+                    return Err(UsdBackendError::NotProvisioned(format!(
+                        "{ENV_OPENUSD_BRIDGE_DIR} points to missing bridge {}",
+                        sidecar.display()
+                    )));
+                }
+                for cand in native_bridge_candidates(&openusd_dir) {
+                    if cand.is_file() {
+                        return Ok(cand);
+                    }
+                }
+            } else if explicit_bridge_override {
+                return Err(UsdBackendError::NotProvisioned(format!(
+                    "{ENV_OPENUSD_BRIDGE_DIR} is set, but OpenUSD SDK could not be resolved"
+                )));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(openusd_dir) = locate_openusd_root() {
             for cand in native_bridge_candidates(&openusd_dir) {
                 if cand.is_file() {
                     return Ok(cand);
@@ -667,7 +735,14 @@ impl PixarNativeUsdBackend {
                 return Ok(fns);
             }
         }
-        let lib = match (dll_path.parent(), dll_path.file_name().and_then(|s| s.to_str())) {
+        #[cfg(target_os = "linux")]
+        let preloaded = preload_linux_openusd_libs()?;
+        #[cfg(not(target_os = "linux"))]
+        let preloaded: Vec<DynLib> = Vec::new();
+        let lib = match (
+            dll_path.parent(),
+            dll_path.file_name().and_then(|s| s.to_str()),
+        ) {
             (Some(dir), Some(name)) if !dir.as_os_str().is_empty() => {
                 DynLib::open_in_dir(dir, name)?
             }
@@ -701,9 +776,10 @@ impl PixarNativeUsdBackend {
         let free_string: unsafe extern "C" fn(*mut c_char) =
             unsafe { lib.symbol_str("bsw_usd_free_string") }?;
 
-        // Leak the OS module handle for process lifetime so Pixar OpenUSD C++ static
+        // Leak the OS module handles for process lifetime so Pixar OpenUSD C++ static
         // singletons (PlugRegistry, TfType, TBB) are never torn down and reloaded.
         let fns: &'static NativeBridgeFns = Box::leak(Box::new(NativeBridgeFns {
+            _preloaded: preloaded.into_iter().map(DynLib::leak).collect(),
             _lib: lib.leak(),
             backend_info,
             load_render_scene,
@@ -727,7 +803,8 @@ impl UsdBackend for PixarNativeUsdBackend {
                 // SAFETY: `bsw_usd_backend_info` returns static POD pointers valid for library lifetime.
                 let info = unsafe { (fns.backend_info)() };
                 // SAFETY: `info.sdk_name` is a static NUL-terminated string or null.
-                let sdk_name = unsafe { cstr_opt(info.sdk_name) }.unwrap_or_else(|| "PixarNative".into());
+                let sdk_name =
+                    unsafe { cstr_opt(info.sdk_name) }.unwrap_or_else(|| "PixarNative".into());
                 // SAFETY: `info.sdk_version` is a static NUL-terminated string or null.
                 let sdk_ver = unsafe { cstr_opt(info.sdk_version) }.unwrap_or_default();
                 UsdBackendCapabilities {
@@ -813,7 +890,9 @@ impl UsdBackend for PixarNativeUsdBackend {
         };
         if !raw_err.is_null() {
             // SAFETY: `raw_err` is a NUL-terminated error string allocated by `bsw_usd_load_render_scene`.
-            let msg = unsafe { CStr::from_ptr(raw_err) }.to_string_lossy().into_owned();
+            let msg = unsafe { CStr::from_ptr(raw_err) }
+                .to_string_lossy()
+                .into_owned();
             // SAFETY: `raw_err` must be freed via `fns.free_string`.
             unsafe { (fns.free_string)(raw_err) };
             // SAFETY: `raw_scene` is freed via `fns.free_render_scene` after partial/failed load.
@@ -871,19 +950,58 @@ pub fn load_render_scene_with(
     }
 }
 
-fn native_bridge_candidates(openusd_dir: &Path) -> [PathBuf; 3] {
-    #[cfg(windows)]
-    let lib_name = "bsw_usd_bridge.dll";
-    #[cfg(target_os = "macos")]
-    let lib_name = "libbsw_usd_bridge.dylib";
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let lib_name = "libbsw_usd_bridge.so";
+fn locate_openusd_root() -> Option<PathBuf> {
+    resolve_from_manifest_or_cwd(NativeLib::OpenUsd, option_env!("CARGO_MANIFEST_DIR"))
+        .or_else(|_| resolve_current_dir(NativeLib::OpenUsd))
+        .ok()
+}
 
-    [
-        openusd_dir.join("Library").join("bin").join(lib_name),
-        openusd_dir.join("bin").join(lib_name),
-        openusd_dir.join("lib").join(lib_name),
-    ]
+#[cfg(target_os = "linux")]
+fn preload_linux_openusd_libs() -> Result<Vec<DynLib>, UsdBackendError> {
+    let openusd_dir = locate_openusd_root().ok_or_else(|| {
+        UsdBackendError::NotProvisioned(
+            "OpenUSD SDK root could not be resolved for Linux runtime preload".to_owned(),
+        )
+    })?;
+    let lib_dir = openusd_dir.join("lib");
+    if !lib_dir.is_dir() {
+        return Err(UsdBackendError::NotProvisioned(format!(
+            "OpenUSD SDK lib directory not found at {}",
+            lib_dir.display()
+        )));
+    }
+    let mut libs = Vec::with_capacity(LINUX_PRELOAD_LIBS.len());
+    for name in LINUX_PRELOAD_LIBS {
+        let lib = DynLib::open_in_dir(&lib_dir, name).map_err(|err| match err {
+            DynLibError::MissingFile { path } => UsdBackendError::NotProvisioned(format!(
+                "OpenUSD runtime preload library `{name}` not found at {}",
+                path.display()
+            )),
+            other => UsdBackendError::DynLib(format!(
+                "failed to preload OpenUSD runtime `{name}` from {}: {other}",
+                lib_dir.display()
+            )),
+        })?;
+        libs.push(lib);
+    }
+    Ok(libs)
+}
+
+fn native_bridge_candidates(openusd_dir: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let names: &[&str] = &["bsw_usd_bridge.dll"];
+    #[cfg(target_os = "macos")]
+    let names: &[&str] = &["libbsw_usd_bridge.dylib"];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let names: &[&str] = &["libpxr_usd_c_bridge.so", "libbsw_usd_bridge.so"];
+
+    let mut out = Vec::with_capacity(names.len() * 3);
+    for lib_name in names {
+        out.push(openusd_dir.join("Library").join("bin").join(lib_name));
+        out.push(openusd_dir.join("bin").join(lib_name));
+        out.push(openusd_dir.join("lib").join(lib_name));
+    }
+    out
 }
 
 /// Default stage file size threshold (32 MiB) above which [`UsdSelectionPolicy`] prefers
@@ -1057,18 +1175,21 @@ impl UsdBackendSelector {
         if let (Some(est), Some(thresh)) = (
             hints.estimated_prim_count,
             self.policy.native_prim_count_threshold,
-        )
-            && est >= thresh {
-                triggers.push(format!("estimated prim count {est} >= threshold {thresh}"));
-            }
+        ) && est >= thresh
+        {
+            triggers.push(format!("estimated prim count {est} >= threshold {thresh}"));
+        }
         if let Some(byte_thresh) = self.policy.native_file_bytes_threshold {
-            let file_bytes = hints.stage_file_bytes.or_else(|| {
-                path.and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
-            });
+            let file_bytes = hints
+                .stage_file_bytes
+                .or_else(|| path.and_then(|p| fs::metadata(p).ok().map(|m| m.len())));
             if let Some(bytes) = file_bytes
-                && bytes >= byte_thresh {
-                    triggers.push(format!("stage size {bytes} bytes >= threshold {byte_thresh}"));
-                }
+                && bytes >= byte_thresh
+            {
+                triggers.push(format!(
+                    "stage size {bytes} bytes >= threshold {byte_thresh}"
+                ));
+            }
         }
 
         if triggers.is_empty() {
@@ -1121,9 +1242,7 @@ impl UsdBackendSelector {
                 PureRustUsdBackend::new(self.policy.extract_skel_time_samples)
                     .load_render_scene(path, options)?
             }
-            UsdBackendKind::PixarNative => {
-                self.native_backend.load_render_scene(path, options)?
-            }
+            UsdBackendKind::PixarNative => self.native_backend.load_render_scene(path, options)?,
         };
         Ok((scene, decision))
     }
@@ -1211,8 +1330,8 @@ fn kelvin_to_linear_rgb(kelvin: f32) -> [f32; 3] {
     [r.powf(2.2), g.powf(2.2), b.powf(2.2)]
 }
 
-
 struct NativeBridgeFns {
+    _preloaded: Vec<&'static DynLib>,
     _lib: &'static DynLib,
     backend_info: unsafe extern "C" fn() -> BswUsdBackendInfoC,
     load_render_scene: unsafe extern "C" fn(
@@ -1512,7 +1631,11 @@ unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
         None
     } else {
         // SAFETY: Caller guarantees non-null `ptr` points to a valid NUL-terminated C string.
-        Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+        Some(
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 }
 
@@ -1609,7 +1732,9 @@ unsafe fn convert_f32_ch(ch: &BswUsdChannelF32C) -> UsdChannel<f32> {
     }
 }
 
-unsafe fn convert_native_scene(raw: &BswUsdRenderSceneC) -> Result<UsdRenderScene, UsdBackendError> {
+unsafe fn convert_native_scene(
+    raw: &BswUsdRenderSceneC,
+) -> Result<UsdRenderScene, UsdBackendError> {
     if raw.abi_version != BSW_USD_C_ABI_VERSION {
         return Err(UsdBackendError::AbiMismatch {
             expected: BSW_USD_C_ABI_VERSION,
@@ -1633,7 +1758,8 @@ unsafe fn convert_native_scene(raw: &BswUsdRenderSceneC) -> Result<UsdRenderScen
             up_axis: cstr_opt(raw.metrics.up_axis),
             meters_per_unit: (raw.metrics.has_meters_per_unit != 0)
                 .then_some(raw.metrics.meters_per_unit),
-            start_time_code: (raw.metrics.has_time_range != 0).then_some(raw.metrics.start_time_code),
+            start_time_code: (raw.metrics.has_time_range != 0)
+                .then_some(raw.metrics.start_time_code),
             end_time_code: (raw.metrics.has_time_range != 0).then_some(raw.metrics.end_time_code),
             time_codes_per_second: (raw.metrics.has_time_range != 0)
                 .then_some(raw.metrics.time_codes_per_second),
@@ -1842,11 +1968,10 @@ unsafe fn convert_native_scene(raw: &BswUsdRenderSceneC) -> Result<UsdRenderScen
                 ),
             });
             if s.time_sample_count > 0 {
-                let blend_order: Vec<String> =
-                    slice_from(s.blend_shape_order, s.blend_shape_count)
-                        .iter()
-                        .map(|&p| cstr_req(p))
-                        .collect();
+                let blend_order: Vec<String> = slice_from(s.blend_shape_order, s.blend_shape_count)
+                    .iter()
+                    .map(|&p| cstr_req(p))
+                    .collect();
                 let time_samples = slice_from(s.time_samples, s.time_sample_count)
                     .iter()
                     .map(|ts| UsdSkelTimeSample {

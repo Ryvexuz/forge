@@ -44,7 +44,9 @@ impl PjCoord {
 
     #[inline]
     pub const fn xy(x: f64, y: f64) -> Self {
-        Self { v: [x, y, 0.0, 0.0] }
+        Self {
+            v: [x, y, 0.0, 0.0],
+        }
     }
 }
 
@@ -94,7 +96,11 @@ impl fmt::Display for ProjNativeError {
         match self {
             Self::Locator(msg) => write!(f, "PROJ native locator error: {msg}"),
             Self::LibraryLoad { path, detail } => {
-                write!(f, "failed to load PROJ library {}: {detail}", path.display())
+                write!(
+                    f,
+                    "failed to load PROJ library {}: {detail}",
+                    path.display()
+                )
             }
             Self::MissingSymbol { symbol, detail } => {
                 write!(f, "missing PROJ C-ABI symbol `{symbol}`: {detail}")
@@ -158,7 +164,8 @@ struct ProjApi {
     proj_info: unsafe extern "C" fn() -> PjInfoRaw,
     proj_context_create: unsafe extern "C" fn() -> *mut PjContext,
     proj_context_destroy: unsafe extern "C" fn(*mut PjContext) -> *mut PjContext,
-    proj_context_set_search_paths: unsafe extern "C" fn(*mut PjContext, c_int, *const *const c_char),
+    proj_context_set_search_paths:
+        unsafe extern "C" fn(*mut PjContext, c_int, *const *const c_char),
     proj_context_set_database_path: unsafe extern "C" fn(
         *mut PjContext,
         *const c_char,
@@ -334,8 +341,8 @@ impl ProjContext {
             (ctx.api.proj_log_level)(ctx.raw.as_ptr(), PJ_LOG_NONE);
         }
 
-        let search_dir_c = path_to_cstring(&ctx.api.layout.proj_data_dir)
-            .map_err(ProjNativeError::ContextInit)?;
+        let search_dir_c =
+            path_to_cstring(&ctx.api.layout.proj_data_dir).map_err(ProjNativeError::ContextInit)?;
         let search_ptrs = [search_dir_c.as_ptr()];
         // SAFETY: `ctx.raw` is valid and `search_ptrs` points to 1 valid NUL-terminated path.
         unsafe {
@@ -429,10 +436,7 @@ impl ProjContext {
             return Err(ProjNativeError::ProjCall {
                 op: "proj_create_crs_to_crs",
                 errno,
-                detail: format!(
-                    "{source_crs} -> {target_crs}: {}",
-                    self.errno_string(errno)
-                ),
+                detail: format!("{source_crs} -> {target_crs}: {}", self.errno_string(errno)),
             });
         }
 
@@ -450,10 +454,7 @@ impl ProjContext {
             ProjNativeError::ProjCall {
                 op: "proj_normalize_for_visualization",
                 errno,
-                detail: format!(
-                    "{source_crs} -> {target_crs}: {}",
-                    self.errno_string(errno)
-                ),
+                detail: format!("{source_crs} -> {target_crs}: {}", self.errno_string(errno)),
             }
         })?;
 
@@ -575,7 +576,8 @@ impl<'ctx> ProjTransform<'ctx> {
             let _ = (self.ctx.api.proj_errno_reset)(self.raw.as_ptr());
         }
         // SAFETY: `self.raw` is a valid `PJ*` bound to `&'ctx ProjContext`.
-        let out = unsafe { (self.ctx.api.proj_trans)(self.raw.as_ptr(), direction as c_int, coord) };
+        let out =
+            unsafe { (self.ctx.api.proj_trans)(self.raw.as_ptr(), direction as c_int, coord) };
         // SAFETY: Reads error status on `self.raw` immediately after `proj_trans`.
         let errno = unsafe { (self.ctx.api.proj_errno)(self.raw.as_ptr()) };
         if errno != 0 {
@@ -722,9 +724,8 @@ fn to_cstring(label: &str, value: &str) -> Result<CString, ProjNativeError> {
             "{label} must not be empty"
         )));
     }
-    CString::new(value).map_err(|_| {
-        ProjNativeError::InvalidInput(format!("{label} contains interior NUL byte"))
-    })
+    CString::new(value)
+        .map_err(|_| ProjNativeError::InvalidInput(format!("{label} contains interior NUL byte")))
 }
 
 fn cstr_lossy(ptr: *const c_char) -> String {
@@ -781,10 +782,32 @@ pub(crate) fn resolve_layout(root_dir: &Path) -> Result<ProjGdalLayout, String> 
         ));
     }
 
+    let canon_root = std::fs::canonicalize(root_dir).map_err(|e| {
+        format!(
+            "failed to canonicalize PROJ/GDAL root {}: {e}",
+            root_dir.display()
+        )
+    })?;
     let (lib_dir, proj_lib_name, gdal_lib_name) = find_lib_dir(root_dir)?;
+    let canon_lib_dir = ensure_confined(&canon_root, &lib_dir, "PROJ/GDAL library directory")?;
+    ensure_confined(
+        &canon_lib_dir,
+        &lib_dir.join(proj_lib_name),
+        "PROJ shared library",
+    )?;
+    ensure_confined(
+        &canon_lib_dir,
+        &lib_dir.join(gdal_lib_name),
+        "GDAL shared library",
+    )?;
+
     let proj_data_dir = find_proj_data_dir(root_dir)?;
     let proj_db_path = proj_data_dir.join("proj.db");
+    ensure_confined(&canon_root, &proj_data_dir, "PROJ data directory")?;
+    ensure_confined(&canon_root, &proj_db_path, "PROJ database")?;
+
     let gdal_data_dir = find_gdal_data_dir(root_dir)?;
+    ensure_confined(&canon_root, &gdal_data_dir, "GDAL data directory")?;
 
     Ok(ProjGdalLayout {
         lib_dir,
@@ -794,6 +817,23 @@ pub(crate) fn resolve_layout(root_dir: &Path) -> Result<ProjGdalLayout, String> 
         proj_db_path,
         gdal_data_dir,
     })
+}
+
+fn ensure_confined(canon_root: &Path, candidate: &Path, label: &str) -> Result<PathBuf, String> {
+    let canon = std::fs::canonicalize(candidate).map_err(|e| {
+        format!(
+            "failed to canonicalize {label} {}: {e}",
+            candidate.display()
+        )
+    })?;
+    if !canon.starts_with(canon_root) {
+        return Err(format!(
+            "{label} {} resolves outside PROJ/GDAL root {}",
+            candidate.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(canon)
 }
 
 fn find_lib_dir(root_dir: &Path) -> Result<(PathBuf, &'static str, &'static str), String> {
@@ -902,6 +942,40 @@ mod tests {
         std::fs::remove_file(root.join("lib/libgdal.so.39")).unwrap();
         std::fs::write(root.join("lib/libgdal.so.37"), b"old-gdal").unwrap();
         let err = resolve_layout(root).expect_err("unsupported libgdal.so.37 must fail");
-        assert!(err.contains("libgdal.so.39"), "error should list libgdal.so.39: {err}");
+        assert!(
+            err.contains("libgdal.so.39"),
+            "error should list libgdal.so.39: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_layout_allows_in_dir_soname_symlinks_and_rejects_escape() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("soname_confinement");
+        let root = tmp.0.join("proj-gdal-9.9.0-3.13.3-linux-x86_64");
+        let outside = tmp.0.join("outside");
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        std::fs::create_dir_all(root.join("share/proj")).unwrap();
+        std::fs::create_dir_all(root.join("share/gdal")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(root.join("lib/libproj.so.25.9.9.0"), b"proj").unwrap();
+        std::fs::write(root.join("lib/libgdal.so.39.3.13.3"), b"gdal").unwrap();
+        symlink("libproj.so.25.9.9.0", root.join("lib/libproj.so.25")).unwrap();
+        symlink("libgdal.so.39.3.13.3", root.join("lib/libgdal.so.39")).unwrap();
+        std::fs::write(root.join("share/proj/proj.db"), b"db").unwrap();
+
+        let layout = resolve_layout(&root).expect("in-dir SONAME symlinks must resolve");
+        assert_eq!(layout.proj_lib_name, "libproj.so.25");
+        assert_eq!(layout.gdal_lib_name, "libgdal.so.39");
+
+        // Replace libgdal.so.39 with a symlink escaping root_dir -> must fail closed.
+        let evil = outside.join("evil.so");
+        std::fs::write(&evil, b"evil").unwrap();
+        std::fs::remove_file(root.join("lib/libgdal.so.39")).unwrap();
+        symlink(&evil, root.join("lib/libgdal.so.39")).unwrap();
+        let err = resolve_layout(&root).expect_err("escaping GDAL symlink must be rejected");
+        assert!(err.contains("resolves outside"), "unexpected error: {err}");
     }
 }

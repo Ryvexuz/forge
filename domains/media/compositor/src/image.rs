@@ -1,6 +1,11 @@
-//! Linear straight f32 RGBA buffer, bilinear sampling, Over blend, and PNG codec backed by `mediaio::png`.
+//! Linear straight f32 RGBA buffer, bilinear sampling, linear float merge/blur, and PNG/EXR codecs backed by `mediaio`.
 
 use std::fmt;
+
+use mediaio::exr::{
+    ExrBounds, ExrChannel, ExrCompression, ExrImage, ExrLayer, ExrLayout, ExrSamples,
+};
+use mediaio::limits::DecodeLimits;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageRgba {
@@ -15,6 +20,8 @@ pub enum ImageError {
     BufferMismatch,
     InvalidValue,
     CorruptPng(&'static str),
+    CorruptExr(String),
+    Color(String),
 }
 
 impl fmt::Display for ImageError {
@@ -24,8 +31,22 @@ impl fmt::Display for ImageError {
             Self::BufferMismatch => write!(f, "pixel buffer size mismatch"),
             Self::InvalidValue => write!(f, "invalid compositor pixel or parameter"),
             Self::CorruptPng(m) => write!(f, "corrupt PNG: {m}"),
+            Self::CorruptExr(m) => write!(f, "corrupt EXR: {m}"),
+            Self::Color(m) => write!(f, "color pipeline error: {m}"),
         }
     }
+}
+
+/// Linear-light floating-point compositing merge modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeMode {
+    Over,
+    Add,
+    Multiply,
+    Screen,
+    Subtract,
+    Max,
+    Min,
 }
 
 impl std::error::Error for ImageError {}
@@ -73,21 +94,34 @@ pub(crate) fn over(bg: [f32; 4], fg: [f32; 4]) -> [f32; 4] {
 
 impl ImageRgba {
     pub(crate) fn validate(&self) -> Result<(), ImageError> {
-        if self.width == 0 || self.height == 0 ||
-            self.width.checked_mul(self.height) != Some(self.pixels.len()) {
+        if self.width == 0
+            || self.height == 0
+            || self.width.checked_mul(self.height) != Some(self.pixels.len())
+        {
             return Err(ImageError::InvalidDimensions);
         }
-        if self.pixels.iter().any(|p| !p.iter().all(|c| c.is_finite()) || !(0.0..=1.0).contains(&p[3])) {
+        if self
+            .pixels
+            .iter()
+            .any(|p| !p.iter().all(|c| c.is_finite()) || !(0.0..=1.0).contains(&p[3]))
+        {
             return Err(ImageError::InvalidValue);
         }
         Ok(())
     }
 
-    pub fn filled(width: usize, height: usize, max_dim: usize, rgba: [f32; 4]) -> Result<Self, ImageError> {
+    pub fn filled(
+        width: usize,
+        height: usize,
+        max_dim: usize,
+        rgba: [f32; 4],
+    ) -> Result<Self, ImageError> {
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(ImageError::InvalidDimensions);
         }
-        let count = width.checked_mul(height).ok_or(ImageError::InvalidDimensions)?;
+        let count = width
+            .checked_mul(height)
+            .ok_or(ImageError::InvalidDimensions)?;
         if count > isize::MAX as usize / size_of::<[f32; 4]>() {
             return Err(ImageError::InvalidDimensions);
         }
@@ -101,14 +135,23 @@ impl ImageRgba {
         })
     }
 
-    pub fn from_pixels(width: usize, height: usize, max_dim: usize, pixels: Vec<[f32; 4]>) -> Result<Self, ImageError> {
+    pub fn from_pixels(
+        width: usize,
+        height: usize,
+        max_dim: usize,
+        pixels: Vec<[f32; 4]>,
+    ) -> Result<Self, ImageError> {
         if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return Err(ImageError::InvalidDimensions);
         }
         if width.checked_mul(height) != Some(pixels.len()) {
             return Err(ImageError::BufferMismatch);
         }
-        let image = Self { width, height, pixels };
+        let image = Self {
+            width,
+            height,
+            pixels,
+        };
         image.validate()?;
         Ok(image)
     }
@@ -182,6 +225,200 @@ impl ImageRgba {
             })
             .collect()
     }
+
+    /// Merges `fg` over `self` (`bg`) in linear floating point without clamping HDR RGB values.
+    pub fn merge_with(&self, fg: &Self, mode: MergeMode, mix: f32) -> Result<Self, ImageError> {
+        self.validate()?;
+        fg.validate()?;
+        if !mix.is_finite() || !(0.0..=1.0).contains(&mix) {
+            return Err(ImageError::InvalidValue);
+        }
+        if self.width != fg.width || self.height != fg.height {
+            return Err(ImageError::InvalidDimensions);
+        }
+        let pixels = self
+            .pixels
+            .iter()
+            .zip(fg.pixels.iter())
+            .map(|(&b, &f)| merge_pixel(b, f, mode, mix))
+            .collect();
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            pixels,
+        })
+    }
+}
+
+/// Blends a single straight linear-float RGBA foreground pixel over a background pixel.
+///
+/// Preserves HDR (`> 1.0`) linear values while keeping alpha clamped in `[0.0, 1.0]`.
+#[inline]
+#[must_use]
+pub fn merge_pixel(bg: [f32; 4], fg: [f32; 4], mode: MergeMode, mix: f32) -> [f32; 4] {
+    let m = mix.clamp(0.0, 1.0);
+    let af = fg[3].clamp(0.0, 1.0) * m;
+    let ab = bg[3].clamp(0.0, 1.0);
+    if mode == MergeMode::Add {
+        let a_out = (ab + af).clamp(0.0, 1.0);
+        if a_out == 0.0 {
+            return [0.0; 4];
+        }
+        let inv_a = 1.0 / a_out;
+        return [
+            (bg[0] * ab + fg[0] * af) * inv_a,
+            (bg[1] * ab + fg[1] * af) * inv_a,
+            (bg[2] * ab + fg[2] * af) * inv_a,
+            a_out,
+        ];
+    }
+
+    let a_out = (af + ab * (1.0 - af)).clamp(0.0, 1.0);
+    if a_out == 0.0 {
+        return [0.0; 4];
+    }
+    let inv_a = 1.0 / a_out;
+    let w_fg_only = af * (1.0 - ab);
+    let w_bg_only = ab * (1.0 - af);
+    let w_both = af * ab;
+
+    let mut out = [0.0_f32; 4];
+    for c in 0..3 {
+        let b = bg[c];
+        let f = fg[c];
+        let blended = match mode {
+            MergeMode::Over => f,
+            MergeMode::Add => unreachable!(),
+            MergeMode::Multiply => b * f,
+            MergeMode::Screen => {
+                if b <= 1.0 && f <= 1.0 {
+                    b + f - b * f
+                } else {
+                    b.max(f)
+                }
+            }
+            MergeMode::Subtract => (b - f).max(0.0),
+            MergeMode::Max => b.max(f),
+            MergeMode::Min => b.min(f),
+        };
+        out[c] = (w_fg_only * f + w_bg_only * b + w_both * blended) * inv_a;
+    }
+    out[3] = a_out;
+    out
+}
+
+/// Applies a real separable 2-pass Gaussian blur in associated (premultiplied) linear float,
+/// preserving HDR RGB values and avoiding edge color bleeding from transparent pixels.
+pub fn apply_gaussian_blur(
+    img: &ImageRgba,
+    sigma_x: f32,
+    sigma_y: f32,
+) -> Result<ImageRgba, ImageError> {
+    img.validate()?;
+    if !sigma_x.is_finite()
+        || !sigma_y.is_finite()
+        || !(0.0..=256.0).contains(&sigma_x)
+        || !(0.0..=256.0).contains(&sigma_y)
+    {
+        return Err(ImageError::InvalidValue);
+    }
+    if sigma_x == 0.0 && sigma_y == 0.0 {
+        return Ok(img.clone());
+    }
+
+    let w = img.width;
+    let h = img.height;
+
+    // Premultiply RGB by alpha so transparent pixels do not tint opaque edges.
+    let mut premul: Vec<[f32; 4]> = img
+        .pixels
+        .iter()
+        .map(|&p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
+        .collect();
+
+    // Horizontal pass
+    let mut horiz = vec![[0.0_f32; 4]; w * h];
+    if sigma_x > 0.0 {
+        let kernel = gaussian_kernel_1d(sigma_x);
+        let radius = (kernel.len() / 2) as isize;
+        let max_x = (w - 1) as isize;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = [0.0_f32; 4];
+                for (ki, &weight) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - radius).clamp(0, max_x) as usize;
+                    let p = premul[row + sx];
+                    acc[0] += p[0] * weight;
+                    acc[1] += p[1] * weight;
+                    acc[2] += p[2] * weight;
+                    acc[3] += p[3] * weight;
+                }
+                horiz[row + x] = acc;
+            }
+        }
+    } else {
+        horiz.copy_from_slice(&premul);
+    }
+
+    // Vertical pass
+    if sigma_y > 0.0 {
+        let kernel = gaussian_kernel_1d(sigma_y);
+        let radius = (kernel.len() / 2) as isize;
+        let max_y = (h - 1) as isize;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = [0.0_f32; 4];
+                for (ki, &weight) in kernel.iter().enumerate() {
+                    let sy = (y as isize + ki as isize - radius).clamp(0, max_y) as usize;
+                    let p = horiz[sy * w + x];
+                    acc[0] += p[0] * weight;
+                    acc[1] += p[1] * weight;
+                    acc[2] += p[2] * weight;
+                    acc[3] += p[3] * weight;
+                }
+                premul[row + x] = acc;
+            }
+        }
+    } else {
+        premul.copy_from_slice(&horiz);
+    }
+
+    // Unpremultiply back to straight linear RGBA.
+    for p in &mut premul {
+        let alpha = p[3].clamp(0.0, 1.0);
+        if alpha > 0.0 {
+            let inv = 1.0 / alpha;
+            p[0] *= inv;
+            p[1] *= inv;
+            p[2] *= inv;
+            p[3] = alpha;
+        } else {
+            *p = [0.0; 4];
+        }
+    }
+
+    Ok(ImageRgba {
+        width: w,
+        height: h,
+        pixels: premul,
+    })
+}
+
+fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
+    let radius = (3.0 * f64::from(sigma)).ceil().max(1.0) as usize;
+    let len = radius * 2 + 1;
+    let inv_two_sigma2 = 1.0 / (2.0 * f64::from(sigma) * f64::from(sigma));
+    let mut weights = Vec::with_capacity(len);
+    let mut sum = 0.0_f64;
+    for i in 0..len {
+        let d = (i as isize - radius as isize) as f64;
+        let w = (-d * d * inv_two_sigma2).exp();
+        weights.push(w);
+        sum += w;
+    }
+    weights.into_iter().map(|w| (w / sum) as f32).collect()
 }
 
 pub use foundation::hash::fnv1a64;
@@ -197,15 +434,174 @@ pub fn encode_png(img: &ImageRgba) -> Vec<u8> {
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<(usize, usize, Vec<[u8; 4]>), ImageError> {
-    let img = mediaio::png::decode_png(bytes, &mediaio::limits::DecodeLimits::standard_4k())
+    let img = mediaio::png::decode_png(bytes, &DecodeLimits::standard_4k())
         .map_err(|_| ImageError::CorruptPng("mediaio PNG decode failed"))?;
     if img.channels != 4 || img.sample != mediaio::image::SampleFormat::U8 {
         return Err(ImageError::CorruptPng("unsupported PNG format"));
     }
-    let px = img
-        .data
-        .as_chunks::<4>()
-        .0
-        .to_vec();
+    let px = img.data.as_chunks::<4>().0.to_vec();
     Ok((img.width as usize, img.height as usize, px))
+}
+
+/// Encodes an [`ImageRgba`] into lossless 32-bit float (`f32`) OpenEXR bytes (`ZIP16` compression).
+///
+/// Preserves full HDR (`> 1.0`) and sub-unit floating-point precision bit-for-bit.
+pub fn encode_exr(img: &ImageRgba) -> Result<Vec<u8>, ImageError> {
+    encode_exr_with_compression(img, ExrCompression::Zip16)
+}
+
+/// Encodes an [`ImageRgba`] into 32-bit float (`f32`) OpenEXR bytes using the requested lossless compression.
+pub fn encode_exr_with_compression(
+    img: &ImageRgba,
+    compression: ExrCompression,
+) -> Result<Vec<u8>, ImageError> {
+    img.validate()?;
+    let w = u32::try_from(img.width).map_err(|_| ImageError::InvalidDimensions)?;
+    let h = u32::try_from(img.height).map_err(|_| ImageError::InvalidDimensions)?;
+    let n = img.pixels.len();
+
+    let mut r = Vec::with_capacity(n);
+    let mut g = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    let mut a = Vec::with_capacity(n);
+    for p in &img.pixels {
+        r.push(p[0].to_bits());
+        g.push(p[1].to_bits());
+        b.push(p[2].to_bits());
+        a.push(p[3].to_bits());
+    }
+
+    let exr = ExrImage {
+        display_window: ExrBounds {
+            min_x: 0,
+            min_y: 0,
+            width: w,
+            height: h,
+        },
+        layers: vec![ExrLayer {
+            name: None,
+            data_position: (0, 0),
+            width: w,
+            height: h,
+            compression,
+            layout: ExrLayout::Scanlines,
+            channels: vec![
+                ExrChannel {
+                    name: "R".to_string(),
+                    samples: ExrSamples::F32Bits(r),
+                },
+                ExrChannel {
+                    name: "G".to_string(),
+                    samples: ExrSamples::F32Bits(g),
+                },
+                ExrChannel {
+                    name: "B".to_string(),
+                    samples: ExrSamples::F32Bits(b),
+                },
+                ExrChannel {
+                    name: "A".to_string(),
+                    samples: ExrSamples::F32Bits(a),
+                },
+            ],
+        }],
+    };
+
+    mediaio::exr::encode_exr(&exr).map_err(|e| ImageError::CorruptExr(e.to_string()))
+}
+
+/// Decodes OpenEXR bytes (`f32` or `f16` R/G/B[/A] channels) into a linear float [`ImageRgba`]
+/// using `DecodeLimits::standard_4k()`.
+pub fn decode_exr(bytes: &[u8]) -> Result<ImageRgba, ImageError> {
+    decode_exr_with_limits(bytes, &DecodeLimits::standard_4k())
+}
+
+/// Decodes OpenEXR bytes (`f32` or `f16` R/G/B[/A] channels) into a linear float [`ImageRgba`]
+/// enforcing explicit `mediaio` decode limits.
+pub fn decode_exr_with_limits(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+) -> Result<ImageRgba, ImageError> {
+    let exr = mediaio::exr::decode_exr(bytes, limits)
+        .map_err(|e| ImageError::CorruptExr(e.to_string()))?;
+    let layer = exr
+        .layers
+        .first()
+        .ok_or_else(|| ImageError::CorruptExr("EXR contains no layers".to_string()))?;
+    let width = layer.width as usize;
+    let height = layer.height as usize;
+    let count = width
+        .checked_mul(height)
+        .ok_or(ImageError::InvalidDimensions)?;
+
+    let extract = |names: &[&str]| -> Result<Option<Vec<f32>>, ImageError> {
+        let Some(ch) = layer
+            .channels
+            .iter()
+            .find(|c| names.iter().any(|n| c.name == *n))
+        else {
+            return Ok(None);
+        };
+        let vals: Vec<f32> = match &ch.samples {
+            ExrSamples::F32Bits(bits) => bits.iter().copied().map(f32::from_bits).collect(),
+            ExrSamples::F16Bits(bits) => bits.iter().copied().map(f16_bits_to_f32).collect(),
+            ExrSamples::U32(_) => {
+                return Err(ImageError::CorruptExr(format!(
+                    "unsupported u32 sample format in channel '{}'",
+                    ch.name
+                )));
+            }
+        };
+        if vals.len() != count {
+            return Err(ImageError::BufferMismatch);
+        }
+        Ok(Some(vals))
+    };
+
+    let r = extract(&["R", "r"])?
+        .ok_or_else(|| ImageError::CorruptExr("EXR layer missing R channel".to_string()))?;
+    let g = extract(&["G", "g"])?
+        .ok_or_else(|| ImageError::CorruptExr("EXR layer missing G channel".to_string()))?;
+    let b = extract(&["B", "b"])?
+        .ok_or_else(|| ImageError::CorruptExr("EXR layer missing B channel".to_string()))?;
+    let a = extract(&["A", "a"])?;
+
+    let mut pixels = Vec::with_capacity(count);
+    for i in 0..count {
+        let alpha = a.as_ref().map_or(1.0_f32, |v| v[i]);
+        pixels.push([r[i], g[i], b[i], alpha]);
+    }
+
+    let img = ImageRgba {
+        width,
+        height,
+        pixels,
+    };
+    img.validate()?;
+    Ok(img)
+}
+
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1f;
+    let frac = u32::from(bits & 0x03ff);
+    if exp == 0 {
+        if frac == 0 {
+            f32::from_bits(sign)
+        } else {
+            let mut e = 127_i32 - 14;
+            let mut m = frac;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            f32::from_bits(sign | ((e as u32) << 23) | (m << 13))
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
+    } else {
+        let e = u32::from(exp) + (127 - 15);
+        f32::from_bits(sign | (e << 23) | (frac << 13))
+    }
 }
