@@ -320,6 +320,259 @@
         }
       }
     },
+    "cad.brep_solid_and_export": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/cad/brep-kernel",
+            "id": "brep_kernel",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword brep-kernel",
+            "summary": "Studio CAD preset solid with STEP AP214 export and LiveDocument part publication"
+          }
+        ],
+        "domain": "geometry",
+        "id": "cad.brep_solid_and_export",
+        "parameters": [
+          {
+            "allowed_values": [
+              "filleted_bracket",
+              "flanged_plate",
+              "chamfered_block"
+            ],
+            "description": "B-Rep solid preset",
+            "max_value": null,
+            "min_value": null,
+            "name": "solid_kind",
+            "param_type": "string",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Box length along CAD X (mm)",
+            "max_value": 10000.0,
+            "min_value": 1.0,
+            "name": "length_mm",
+            "param_type": "number",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Edge fillet radius (mm)",
+            "max_value": 500.0,
+            "min_value": 0.0,
+            "name": "fillet_r_mm",
+            "param_type": "number",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [
+            "host_fs_access",
+            "network_access"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "scene_mutate"
+        },
+        "resource_budget": {
+          "max_batch_items": 1,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            512,
+            512
+          ],
+          "max_samples_per_pixel": 1024,
+          "max_timeout_ms": 120000
+        },
+        "summary": "Build a CAD Studio B-rep solid preset, publish the part and export STEP AP214.",
+        "supported_features": [
+          "brep_solid_preset",
+          "step_ap214_export",
+          "part_publish"
+        ],
+        "supported_formats": [
+          "step"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "brep_kernel": {
+          "actions": [
+            "build_and_export_step"
+          ],
+          "backend": {
+            "crate_path": "domains/cad/brep-kernel",
+            "id": "brep_kernel",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword brep-kernel",
+            "summary": "Studio CAD preset solid with STEP AP214 export and LiveDocument part publication"
+          },
+          "backend_id": "brep_kernel",
+          "capability_id": "cad.brep_solid_and_export",
+          "domain": "geometry",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "SHA-256 of the published STEP file",
+                "field_type": "string",
+                "name": "sha256"
+              },
+              {
+                "description": "Published LiveDocument part",
+                "field_type": "string",
+                "name": "part_id"
+              },
+              {
+                "description": "STEP AP214",
+                "field_type": "string",
+                "name": "format"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "B-rep face count",
+                "field_type": "f64",
+                "name": "face_count"
+              },
+              {
+                "description": "B-rep edge count",
+                "field_type": "f64",
+                "name": "edge_count"
+              },
+              {
+                "description": "B-rep vertex count",
+                "field_type": "f64",
+                "name": "vertex_count"
+              },
+              {
+                "description": "Solid volume (m^3)",
+                "field_type": "f64",
+                "name": "volume_m3"
+              },
+              {
+                "description": "Solid mass (kg)",
+                "field_type": "f64",
+                "name": "mass_kg"
+              },
+              {
+                "description": "STEP AP214 byte count",
+                "field_type": "f64",
+                "name": "step_bytes"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "filleted_bracket",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [
+                  "filleted_bracket",
+                  "flanged_plate",
+                  "chamfered_block"
+                ],
+                "description": "B-Rep solid preset",
+                "max_value": null,
+                "min_value": null,
+                "name": "solid_kind",
+                "param_type": "string",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 240.0,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Box length along CAD X (mm)",
+                "max_value": 10000.0,
+                "min_value": 1.0,
+                "name": "length_mm",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 12.0,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Edge fillet radius (mm)",
+                "max_value": 500.0,
+                "min_value": 0.0,
+                "name": "fillet_r_mm",
+                "param_type": "number",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [
+              "host_fs_access",
+              "network_access"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "scene_mutate"
+          },
+          "resource_budget": {
+            "max_batch_items": 1,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              512,
+              512
+            ],
+            "max_samples_per_pixel": 1024,
+            "max_timeout_ms": 120000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_out_of_range",
+            "dry_run_uses_scratch_document"
+          ]
+        }
+      }
+    },
     "code_intel.analyze": {
       "descriptor": {
         "backends": [
@@ -667,6 +920,215 @@
         }
       }
     },
+    "dcc.physics_pathtrace_export": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "host/desktop-studio::capability_pipeline",
+            "id": "path_tracer_cpu",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword path-tracer + rigid-body",
+            "summary": "CAD part -> rigid-body drop -> CPU path tracer -> optional denoise -> ACES PNG"
+          }
+        ],
+        "domain": "physics",
+        "id": "dcc.physics_pathtrace_export",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Path tracer samples per pixel",
+            "max_value": 1024.0,
+            "min_value": 1.0,
+            "name": "samples_per_pixel",
+            "param_type": "integer",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Joint A-Trous denoise",
+            "max_value": null,
+            "min_value": null,
+            "name": "denoise",
+            "param_type": "boolean",
+            "required": false
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [
+            "host_fs_access",
+            "network_access"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "scene_mutate"
+        },
+        "resource_budget": {
+          "max_batch_items": 1,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            512,
+            512
+          ],
+          "max_samples_per_pixel": 1024,
+          "max_timeout_ms": 120000
+        },
+        "summary": "Drop a published CAD box with rigid-body physics, path trace the rest pose and export an ACES display PNG.",
+        "supported_features": [
+          "rigid_body_drop",
+          "path_traced_still",
+          "joint_atrous_denoise",
+          "aces_display_png"
+        ],
+        "supported_formats": [
+          "png"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "path_tracer_cpu": {
+          "actions": [
+            "drop_render_png"
+          ],
+          "backend": {
+            "crate_path": "host/desktop-studio::capability_pipeline",
+            "id": "path_tracer_cpu",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword path-tracer + rigid-body",
+            "summary": "CAD part -> rigid-body drop -> CPU path tracer -> optional denoise -> ACES PNG"
+          },
+          "backend_id": "path_tracer_cpu",
+          "capability_id": "dcc.physics_pathtrace_export",
+          "domain": "physics",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "SHA-256 of the published PNG",
+                "field_type": "string",
+                "name": "sha256"
+              },
+              {
+                "description": "Whether the denoiser ran",
+                "field_type": "string",
+                "name": "denoise"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Rest height of the dropped box (m)",
+                "field_type": "f64",
+                "name": "final_y_m"
+              },
+              {
+                "description": "Executed physics steps",
+                "field_type": "f64",
+                "name": "steps"
+              },
+              {
+                "description": "Published PNG byte count",
+                "field_type": "f64",
+                "name": "png_bytes"
+              },
+              {
+                "description": "Render width (px)",
+                "field_type": "f64",
+                "name": "width"
+              },
+              {
+                "description": "Render height (px)",
+                "field_type": "f64",
+                "name": "height"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 8,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Path tracer samples per pixel",
+                "max_value": 1024.0,
+                "min_value": 1.0,
+                "name": "samples_per_pixel",
+                "param_type": "integer",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "unbounded",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": true,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [],
+                "description": "Joint A-Trous denoise",
+                "max_value": null,
+                "min_value": null,
+                "name": "denoise",
+                "param_type": "boolean",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [
+              "host_fs_access",
+              "network_access"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "scene_mutate"
+          },
+          "resource_budget": {
+            "max_batch_items": 1,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              512,
+              512
+            ],
+            "max_samples_per_pixel": 1024,
+            "max_timeout_ms": 120000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_out_of_range",
+            "dry_run_uses_scratch_document"
+          ]
+        }
+      }
+    },
     "denoising.denoise_aovs": {
       "descriptor": {
         "backends": [
@@ -742,6 +1204,238 @@
       },
       "dispatch_mode": "layer0_or_typed_agent_operation",
       "provider_contracts": {}
+    },
+    "eda.pcb_drc_and_fab": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/eda/eda-pcb",
+            "id": "eda_pcb",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword eda-pcb",
+            "summary": "eda-pcb run_drc + export_fab_files with verified fab round trip"
+          }
+        ],
+        "domain": "geometry",
+        "id": "eda.pcb_drc_and_fab",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Minimum copper clearance (mm)",
+            "max_value": 5.0,
+            "min_value": 0.05,
+            "name": "min_clearance_mm",
+            "param_type": "number",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Board edge clearance (mm)",
+            "max_value": 5.0,
+            "min_value": 0.05,
+            "name": "min_edge_clearance_mm",
+            "param_type": "number",
+            "required": true
+          },
+          {
+            "allowed_values": [
+              "top",
+              "bottom"
+            ],
+            "description": "Copper layer reported as the output",
+            "max_value": null,
+            "min_value": null,
+            "name": "active_layer",
+            "param_type": "string",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [
+            "host_fs_access",
+            "network_access"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 1,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            512,
+            512
+          ],
+          "max_samples_per_pixel": 1024,
+          "max_timeout_ms": 120000
+        },
+        "summary": "Run kernel DRC on the EDA Studio board with the requested clearances and publish RS-274X copper and Excellon drill files.",
+        "supported_features": [
+          "kernel_drc",
+          "fab_round_trip_verify",
+          "gerber_publish"
+        ],
+        "supported_formats": [
+          "gerber",
+          "excellon"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "eda_pcb": {
+          "actions": [
+            "drc_and_gerber"
+          ],
+          "backend": {
+            "crate_path": "domains/eda/eda-pcb",
+            "id": "eda_pcb",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword eda-pcb",
+            "summary": "eda-pcb run_drc + export_fab_files with verified fab round trip"
+          },
+          "backend_id": "eda_pcb",
+          "capability_id": "eda.pcb_drc_and_fab",
+          "domain": "geometry",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "SHA-256 of the active layer Gerber",
+                "field_type": "string",
+                "name": "sha256"
+              },
+              {
+                "description": "Active copper layer",
+                "field_type": "string",
+                "name": "layer"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Kernel DRC violations",
+                "field_type": "f64",
+                "name": "drc_violations"
+              },
+              {
+                "description": "Active layer RS-274X byte count",
+                "field_type": "f64",
+                "name": "gerber_bytes"
+              },
+              {
+                "description": "Excellon drill byte count",
+                "field_type": "f64",
+                "name": "drill_bytes"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 0.2,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Minimum copper clearance (mm)",
+                "max_value": 5.0,
+                "min_value": 0.05,
+                "name": "min_clearance_mm",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 0.3,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Board edge clearance (mm)",
+                "max_value": 5.0,
+                "min_value": 0.05,
+                "name": "min_edge_clearance_mm",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": "top",
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": false,
+              "spec": {
+                "allowed_values": [
+                  "top",
+                  "bottom"
+                ],
+                "description": "Copper layer reported as the output",
+                "max_value": null,
+                "min_value": null,
+                "name": "active_layer",
+                "param_type": "string",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [
+              "host_fs_access",
+              "network_access"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 1,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              512,
+              512
+            ],
+            "max_samples_per_pixel": 1024,
+            "max_timeout_ms": 120000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_out_of_range",
+            "dry_run_uses_scratch_document"
+          ]
+        }
+      }
     },
     "enhancement.upscale_or_enhance": {
       "descriptor": {
@@ -3637,6 +4331,237 @@
       "dispatch_mode": "layer0_or_typed_agent_operation",
       "provider_contracts": {}
     },
+    "sim.fem_elasticity_solve": {
+      "descriptor": {
+        "backends": [
+          {
+            "crate_path": "domains/sim/fem",
+            "id": "fem_tet_linear",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword fem",
+            "summary": "Sim Studio preset tetrahedral linear-elastic solve with Euler-Bernoulli reference"
+          }
+        ],
+        "domain": "simulation",
+        "id": "sim.fem_elasticity_solve",
+        "parameters": [
+          {
+            "allowed_values": [],
+            "description": "Tip / end load (kN)",
+            "max_value": 500.0,
+            "min_value": 0.1,
+            "name": "load_kn",
+            "param_type": "number",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Young's modulus (GPa)",
+            "max_value": 1000.0,
+            "min_value": 1.0,
+            "name": "stiffness_gpa",
+            "param_type": "number",
+            "required": true
+          },
+          {
+            "allowed_values": [],
+            "description": "Span length (m)",
+            "max_value": 20.0,
+            "min_value": 0.05,
+            "name": "length_m",
+            "param_type": "number",
+            "required": true
+          }
+        ],
+        "permission": {
+          "allow_generative_hallucination": false,
+          "allowed_modes": [
+            "deterministic",
+            "headless"
+          ],
+          "denied_operations": [
+            "host_fs_access",
+            "network_access"
+          ],
+          "requires_explicit_approval": false,
+          "scope": "compute"
+        },
+        "resource_budget": {
+          "max_batch_items": 1,
+          "max_memory_mb": 1024,
+          "max_resolution": [
+            512,
+            512
+          ],
+          "max_samples_per_pixel": 1024,
+          "max_timeout_ms": 120000
+        },
+        "summary": "Solve the Sim Studio linear-elastic tetrahedral beam study and publish the result asset.",
+        "supported_features": [
+          "linear_elasticity",
+          "tet_mesh",
+          "von_mises_recovery",
+          "beam_reference"
+        ],
+        "supported_formats": [
+          "fem_study"
+        ]
+      },
+      "dispatch_mode": "provider_registry_and_typed_operation",
+      "provider_contracts": {
+        "fem_tet_linear": {
+          "actions": [
+            "solve_static"
+          ],
+          "backend": {
+            "crate_path": "domains/sim/fem",
+            "id": "fem_tet_linear",
+            "is_default": true,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword fem",
+            "summary": "Sim Studio preset tetrahedral linear-elastic solve with Euler-Bernoulli reference"
+          },
+          "backend_id": "fem_tet_linear",
+          "capability_id": "sim.fem_elasticity_solve",
+          "domain": "simulation",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "SHA-256 of the published study",
+                "field_type": "string",
+                "name": "sha256"
+              },
+              {
+                "description": "Studio FEM pipeline",
+                "field_type": "string",
+                "name": "solver"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Peak vertical displacement (m)",
+                "field_type": "f64",
+                "name": "max_deflection_m"
+              },
+              {
+                "description": "Peak recovered von Mises stress (Pa)",
+                "field_type": "f64",
+                "name": "max_von_mises_pa"
+              },
+              {
+                "description": "Tetrahedra in the solved mesh",
+                "field_type": "f64",
+                "name": "tet_count"
+              },
+              {
+                "description": "Solved degrees of freedom",
+                "field_type": "f64",
+                "name": "dof_count"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": true
+          },
+          "parameters": [
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 12.0,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Tip / end load (kN)",
+                "max_value": 500.0,
+                "min_value": 0.1,
+                "name": "load_kn",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 200.0,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Young's modulus (GPa)",
+                "max_value": 1000.0,
+                "min_value": 1.0,
+                "name": "stiffness_gpa",
+                "param_type": "number",
+                "required": false
+              }
+            },
+            {
+              "bounds_policy": "strict_reject",
+              "clamp_max": null,
+              "clamp_min": null,
+              "default": 2.0,
+              "exclusive_min": null,
+              "max_decoded_bytes": null,
+              "require_finite": true,
+              "spec": {
+                "allowed_values": [],
+                "description": "Span length (m)",
+                "max_value": 20.0,
+                "min_value": 0.05,
+                "name": "length_m",
+                "param_type": "number",
+                "required": false
+              }
+            }
+          ],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [
+              "host_fs_access",
+              "network_access"
+            ],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 1,
+            "max_memory_mb": 1024,
+            "max_resolution": [
+              512,
+              512
+            ],
+            "max_samples_per_pixel": 1024,
+            "max_timeout_ms": 120000
+          },
+          "security_policies": [
+            "reject_unknown_keys",
+            "reject_wrong_types",
+            "reject_out_of_range",
+            "dry_run_uses_scratch_document"
+          ]
+        }
+      }
+    },
     "simulation.fem": {
       "descriptor": {
         "backends": [
@@ -4001,7 +4926,7 @@
       "provider_contracts": {}
     }
   },
-  "capability_count": 15,
+  "capability_count": 19,
   "error_codes": {
     "budget_exceeded": {
       "description": "Request exceeds command, entity, resolution, SPP, or scale budget.",
@@ -4039,7 +4964,7 @@
       "variant": "AgentError::ValidationFailed"
     }
   },
-  "provider_count": 20,
+  "provider_count": 24,
   "registry_id": "broadsword.agent_api.v1",
   "schema_version": "v1",
   "selection_policy": {

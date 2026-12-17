@@ -630,9 +630,10 @@ fn provider_registry_deterministic_selection_and_honest_maturity() {
     let reg = pipe.capabilities();
     let preg = pipe.provider_registry();
 
-    assert_eq!(reg.capabilities.len(), 15);
-    assert_eq!(preg.capability_count(), 9);
-    assert_eq!(preg.len(), 20);
+    // GAP-08 registered the four Studio UI pipelines (one provider each).
+    assert_eq!(reg.capabilities.len(), 19);
+    assert_eq!(preg.capability_count(), 13);
+    assert_eq!(preg.len(), 24);
 
     for prov in preg.providers() {
         assert_ne!(
@@ -647,13 +648,17 @@ fn provider_registry_deterministic_selection_and_honest_maturity() {
     // Deterministic default selection: highest maturity, tie-broken lexicographically by backend_id.
     let expected_defaults = [
         ("asset_db.query", "bsdb_v1"),
+        ("cad.brep_solid_and_export", "brep_kernel"),
         ("code_intel.analyze", "tree_sitter_cst"),
+        ("dcc.physics_pathtrace_export", "path_tracer_cpu"),
+        ("eda.pcb_drc_and_fab", "eda_pcb"),
         ("geometry.mesh_ops", "meshopt"),
         ("nodegraph.execute_wasm", "wasmi_sandbox"),
         ("numerics.compute", "faer"),
         ("physics.rigid_body", "builtin_pgs"),
         ("physics.soft_body", "pure_xpbd"),
         ("rendering.invoke_headless", "bvh_reference"),
+        ("sim.fem_elasticity_solve", "fem_tet_linear"),
         ("simulation.fem", "fem_direct_factor"),
     ];
 
