@@ -18,6 +18,9 @@ pub use elasticity::{
 };
 pub use mesh::{tet_det6, MeshError, TetMesh, Vec3};
 pub use modal::cantilever_fundamental_omega1;
+pub use msh_import::{
+    MshBoundaryImport, MshSurfaceGroup, read_msh_file_with_boundary, read_msh_str_with_boundary,
+};
 pub use msh_import::{read_msh_file, read_msh_str, read_msh_str_with, MshError, MshImportOptions};
 pub use nonlinear::{
     solve_tet3d_nonlinear_nedo, HyperelasticModel, NonlinearFemConfig, NonlinearFemResult,

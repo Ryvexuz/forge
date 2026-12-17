@@ -13,7 +13,6 @@ use window_input::pen::{
 };
 #[cfg(not(any(windows, target_os = "linux")))]
 use window_input::win32::WindowError;
-#[cfg(not(target_os = "linux"))]
 use window_input::win32::WindowHost;
 
 #[test]
@@ -179,9 +178,40 @@ fn decode_pen_rejects_out_of_range() {
     );
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+fn ensure_linux_headless_video_driver() -> Option<foundation::dynlib::DynLib> {
+    let has_env = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if has_env("DISPLAY")
+        || has_env("WAYLAND_DISPLAY")
+        || has_env("SDL_VIDEO_DRIVER")
+        || has_env("SDL_VIDEODRIVER")
+    {
+        return None;
+    }
+
+    // Keep the loaded SDL3 handle alive across `WindowHost::new()` so the hint persists
+    // without mutating process environment variables from a multi-threaded test runner.
+    let _guard = window_input::SDL_INIT_LOCK.lock().unwrap();
+    let lib = window_input::load_sdl3().ok()?;
+    // SAFETY: `SDL_SetHint` matches SDL3's stable C ABI, is safe to call before `SDL_Init`,
+    // and receives static NUL-terminated C strings.
+    unsafe {
+        if let Ok(set_hint) = lib.symbol::<unsafe extern "C" fn(
+            *const core::ffi::c_char,
+            *const core::ffi::c_char,
+        ) -> bool>(c"SDL_SetHint")
+        {
+            let _ = set_hint(c"SDL_VIDEO_DRIVER".as_ptr(), c"dummy".as_ptr());
+        }
+    }
+    Some(lib)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn two_windows_run_at_once() {
+    #[cfg(target_os = "linux")]
+    let _headless_sdl = ensure_linux_headless_video_driver();
     let mut host = WindowHost::new().unwrap();
     let wa = host.create_window("Broadsword A", 320, 240).unwrap();
     let wb = host.create_window("Broadsword B", 320, 240).unwrap();
