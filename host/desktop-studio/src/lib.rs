@@ -1,5 +1,7 @@
 //! Broadsword Studio desktop application host (`groups/shell/desktop-studio`).
 
+pub mod agent_stdio;
+pub mod asset_live_sync;
 pub mod background_jobs;
 mod background_render;
 pub mod cad_workspace;
@@ -3750,13 +3752,20 @@ impl DesktopStudioApp {
         Ok(())
     }
 
-    /// Polls `AssetWatcher`, reloads modified `.ppm`/material files seamlessly into the GPU
+    /// Polls `AssetWatcher`, reloads modified `.ppm`/`.png`/material files seamlessly into the GPU
     /// viewport, invalidates `DerivedCache`, and persists `AssetDb` to disk.
     pub fn poll_asset_watcher(&mut self) -> Result<usize, String> {
         let Some(ref mut sync) = self.asset_sync else {
             return Ok(0);
         };
-        let changes = sync.poll_changes(&mut self.viewport_inspector)?;
+        let changes = if sync.unified {
+            sync.poll_changes_into(
+                Some(&mut self.workspace.context.doc.db),
+                &mut self.viewport_inspector,
+            )?
+        } else {
+            sync.poll_changes(&mut self.viewport_inspector)?
+        };
         if changes.is_empty() {
             return Ok(0);
         }
@@ -3779,6 +3788,10 @@ impl DesktopStudioApp {
                 self.viewport_inspector.reset_accumulation();
                 self.mode_status = format!("reloaded tex {uri}");
                 applied += 1;
+            } else if ext == "png" {
+                if self.apply_watched_png(uri, path)? {
+                    applied += 1;
+                }
             } else if ext == "mat" || ext == "txt" {
                 if let Ok(text) = std::fs::read_to_string(path) {
                     self.apply_watched_material_override(&text)?;
@@ -5527,6 +5540,29 @@ pub fn run_interactive_with_cli(
     })
 }
 
+/// Like [`run_interactive_with_cli`], and additionally live-syncs `assets_dir` (S05). With
+/// `None`, `./.broadsword-assets` is watched when it exists.
+pub fn run_interactive_with_assets(
+    level_path: Option<&Path>,
+    obj_path: Option<&Path>,
+    glb_path: Option<&Path>,
+    session_path: Option<&Path>,
+    latency_csv_path: Option<&Path>,
+    start_playtest: bool,
+    assets_dir: Option<&Path>,
+) -> Result<(), String> {
+    run_window(WindowOptions {
+        level_path,
+        obj_path,
+        glb_path,
+        session_path,
+        latency_csv_path,
+        start_playtest,
+        assets_dir,
+        ..Default::default()
+    })
+}
+
 /// Opens the selected files for review. Execution requires an explicit panel click.
 pub fn run_rust_debug(program: &Path, source: &Path) -> Result<(), String> {
     run_window(WindowOptions {
@@ -5579,6 +5615,7 @@ struct WindowOptions<'a> {
     start_playtest: bool,
     debug: Option<(&'a Path, &'a Path)>,
     offline: Option<Offline<'a>>,
+    assets_dir: Option<&'a Path>,
 }
 
 fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
@@ -5591,6 +5628,7 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         start_playtest,
         debug,
         offline,
+        assets_dir,
     } = options;
     let mut app = if let Some(file) = offline {
         let mut app = DesktopStudioApp::new_cpu_preview();
@@ -5651,6 +5689,9 @@ fn run_window(options: WindowOptions<'_>) -> Result<(), String> {
         app.prepare_rust_debug(program, source)?;
     } else if offline.is_none() {
         app.run_startup_preset()?;
+        if let Some(dir) = app.attach_assets_dir(assets_dir)? {
+            eprintln!("broadsword_studio: watching assets {}", dir.display());
+        }
     }
     if let Some(path) = session_path {
         app.material_panel.beside(path);

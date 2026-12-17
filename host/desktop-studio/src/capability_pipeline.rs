@@ -15,7 +15,7 @@ use agent_api::{
     BackendExecutionReport, CandidateComparisonMetrics, CapabilityRegistry, ComparisonReport,
     EnhancementMetrics, FidelityMode, JsonValue, ProviderRegistry, RenderMetrics, ResponsePayload,
 };
-use asset_db::{AssetKind, sha256_hex};
+use asset_db::{AssetId, AssetKind, sha256_hex};
 use live_link::{LiveDocument, MaterialSpec, SpatialFrame};
 use mediaio::denoise::{AovBuffer, DenoiseInput, ImageDenoiser, JointATrousDenoiser};
 use mediaio::export_rgba_png_bytes;
@@ -91,6 +91,32 @@ pub struct ScenePhysicsRenderReport {
     pub png_bytes: Vec<u8>,
     pub png_sha256: String,
     pub render_uri: String,
+}
+
+fn publish_physics_frame(
+    doc: &mut LiveDocument,
+    spec: &ScenePhysicsRenderSpec,
+    physics: RigidBodySimOutcome,
+    png_bytes: Vec<u8>,
+    part: AssetId,
+) -> ScenePhysicsRenderReport {
+    let png_sha256 = sha256_hex(&png_bytes);
+    let render_uri = format!("renders/{}/physics_frame.png", spec.part_id);
+    let mut meta = BTreeMap::new();
+    meta.insert("engine".into(), "path-tracer+rigid-body".into());
+    meta.insert("display".into(), color::reference::DISPLAY.into());
+    meta.insert("view".into(), color::reference::VIEW.into());
+    meta.insert("final_y_m".into(), format!("{:.6}", physics.final_y_m));
+    let rid = doc
+        .db
+        .upsert(&render_uri, AssetKind::Texture, png_bytes.clone(), meta);
+    let _ = doc.db.add_dependency(rid, part);
+    ScenePhysicsRenderReport {
+        physics,
+        png_bytes,
+        png_sha256,
+        render_uri,
+    }
 }
 
 fn local_part_name(id: &str) -> bool {
@@ -461,6 +487,28 @@ impl CapabilityPipeline {
         spec: &ScenePhysicsRenderSpec,
         out_dir: &Path,
     ) -> Result<ScenePhysicsRenderReport, String> {
+        let (physics, png_bytes, part) = self.physics_frame_png(doc, spec)?;
+        std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        std::fs::write(out_dir.join("render.png"), &png_bytes).map_err(|e| e.to_string())?;
+        Ok(publish_physics_frame(doc, spec, physics, png_bytes, part))
+    }
+
+    /// Same pipeline as [`Self::run_scene_physics_pathtrace_export`], publishing the PNG into
+    /// `doc` only (no file output). Used by the `dcc.physics_pathtrace_export` provider.
+    pub fn render_scene_physics_png(
+        &self,
+        doc: &mut LiveDocument,
+        spec: &ScenePhysicsRenderSpec,
+    ) -> Result<ScenePhysicsRenderReport, String> {
+        let (physics, png_bytes, part) = self.physics_frame_png(doc, spec)?;
+        Ok(publish_physics_frame(doc, spec, physics, png_bytes, part))
+    }
+
+    fn physics_frame_png(
+        &self,
+        doc: &mut LiveDocument,
+        spec: &ScenePhysicsRenderSpec,
+    ) -> Result<(RigidBodySimOutcome, Vec<u8>, AssetId), String> {
         let rec = doc
             .publish_cad_part_in_frame(
                 &spec.part_id,
@@ -517,27 +565,7 @@ impl CapabilityPipeline {
             rgba32f = denoised.rgba32f;
         }
         let png_bytes = Self::export_aces_png(spec.width, spec.height, &rgba32f)?;
-        let png_sha256 = sha256_hex(&png_bytes);
-
-        std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-        std::fs::write(out_dir.join("render.png"), &png_bytes).map_err(|e| e.to_string())?;
-        let render_uri = format!("renders/{}/physics_frame.png", spec.part_id);
-        let mut meta = BTreeMap::new();
-        meta.insert("engine".into(), "path-tracer+rigid-body".into());
-        meta.insert("display".into(), color::reference::DISPLAY.into());
-        meta.insert("view".into(), color::reference::VIEW.into());
-        meta.insert("final_y_m".into(), format!("{:.6}", physics.final_y_m));
-        let rid = doc
-            .db
-            .upsert(&render_uri, AssetKind::Texture, png_bytes.clone(), meta);
-        let _ = doc.db.add_dependency(rid, rec.asset_id);
-
-        Ok(ScenePhysicsRenderReport {
-            physics,
-            png_bytes,
-            png_sha256,
-            render_uri,
-        })
+        Ok((physics, png_bytes, rec.asset_id))
     }
 
     /// Executes any `v1` `AgentRequest`, delegating protocol/L0 operations to `AgentSession` and
