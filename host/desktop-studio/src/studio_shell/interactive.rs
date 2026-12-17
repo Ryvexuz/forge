@@ -424,8 +424,10 @@ impl TexturePaintCanvas {
     }
 
     pub(crate) fn mark_override(&mut self, index: usize) {
-        if let Some(layer) = &mut self.layer {
-            layer.mask[index] = true;
+        if let Some(layer) = &mut self.layer
+            && let Some(slot) = layer.mask.get_mut(index)
+        {
+            *slot = true;
         }
     }
 
@@ -2743,8 +2745,8 @@ impl StudioInteractiveState {
     /// Ensures a multi-layer [`crate::studio_shell::ImageDocument`] of `(width, height)` is active
     /// for Image Studio mode while leaving the 64×64 Habit `paint` canvas intact.
     ///
-    /// When `(width, height)` matches `self.paint`, initializes layer 0 from `self.paint` 1:1;
-    /// otherwise initializes with the warm neutral studio background.
+    /// Seeds layer 0 from `self.paint` (1:1 when sizes match, exact block-upsampled otherwise)
+    /// so existing Habit artwork is preserved across multi-layer editing.
     pub fn ensure_image_doc(
         &mut self,
         width: u32,
@@ -2756,17 +2758,12 @@ impl StudioInteractiveState {
             .is_none_or(|d| d.width() != width || d.height() != height)
         {
             self.image_doc = Some(
-                if (width, height) == (self.paint.width as u32, self.paint.height as u32) {
-                    crate::studio_shell::ImageDocument::from_habit_canvas(&self.paint)
-                        .map_err(|e| e.to_string())?
-                } else {
-                    crate::studio_shell::ImageDocument::with_background_srgb(
-                        width,
-                        height,
-                        [216, 198, 174, 255],
-                    )
-                    .map_err(|e| e.to_string())?
-                },
+                crate::studio_shell::ImageDocument::from_habit_canvas_scaled(
+                    &self.paint,
+                    width,
+                    height,
+                )
+                .map_err(|e| e.to_string())?,
             );
             self.image_active_layer = 0;
             self.image_preview_cache.invalidate();
@@ -2780,18 +2777,36 @@ impl StudioInteractiveState {
         self.image_doc.is_some()
     }
 
+    /// Returns `true` when multi-layer mode is active and has strokes that would sync back to
+    /// `self.paint` on exit.
+    pub(crate) fn image_doc_has_pending_sync(&self) -> bool {
+        self.image_doc
+            .as_ref()
+            .is_some_and(crate::studio_shell::ImageDocument::has_strokes)
+    }
+
     /// Exits multi-layer mode after syncing the composited result back to the 64×64 Habit `paint`
-    /// canvas so Habit Studio stays up to date.
+    /// canvas when strokes were drawn on the document, leaving `paint` untouched otherwise.
     pub fn disable_image_doc(&mut self) -> Result<(), String> {
+        let _ = self.disable_image_doc_returning_synced()?;
+        Ok(())
+    }
+
+    pub(crate) fn disable_image_doc_returning_synced(&mut self) -> Result<bool, String> {
+        let mut synced = false;
         if let Some(mut doc) = self.image_doc.take() {
             if doc.has_active_stroke() {
                 let _ = doc.finish_interactive_stroke();
             }
-            self.paint.sync_from_image_doc(&doc)?;
+            if doc.undo_len() > 0 {
+                synced = doc
+                    .sync_to_habit_canvas_returning_changed(&mut self.paint)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         self.image_active_layer = 0;
         self.image_preview_cache.invalidate();
-        Ok(())
+        Ok(synced)
     }
 
     /// Returns the clamped active layer index within `image_doc` (or `0` when inactive).
@@ -2909,13 +2924,21 @@ impl StudioInteractiveState {
     /// Syncs the active multi-layer `image_doc` composite into the 64×64 Habit `paint` canvas
     /// without leaving multi-layer mode.
     pub fn sync_image_doc_to_habit_canvas(&mut self) -> Result<(), String> {
+        let _ = self.sync_image_doc_to_habit_canvas_returning_changed()?;
+        Ok(())
+    }
+
+    pub(crate) fn sync_image_doc_to_habit_canvas_returning_changed(
+        &mut self,
+    ) -> Result<bool, String> {
         let Some(doc) = self.image_doc.as_mut() else {
             return Err("multi-layer ImageDocument is not active".into());
         };
         if doc.has_active_stroke() {
             let _ = doc.finish_interactive_stroke();
         }
-        self.paint.sync_from_image_doc(doc)
+        doc.sync_to_habit_canvas_returning_changed(&mut self.paint)
+            .map_err(|e| e.to_string())
     }
 }
 

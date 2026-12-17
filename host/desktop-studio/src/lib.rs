@@ -2154,18 +2154,27 @@ impl DesktopStudioApp {
         if self.showing_study() && !matches!(action, ModeUiAction::StudyCommand(_)) {
             return Err("Leave Study first".into());
         }
-        if self.proc_graph.authored
-            && !self.workspace.interactive.image_doc_active()
-            && matches!(
-                action,
+        if self.proc_graph.authored {
+            let needs_source_guard = match action {
+                ModeUiAction::ImageCommitAssetDb
+                | ModeUiAction::ImageSyncToHabit
+                | ModeUiAction::ImageApplyToHero3d
+                | ModeUiAction::ImageExportPng => true,
+                ModeUiAction::ImageToggleLayerMode => {
+                    self.workspace.interactive.image_doc_has_pending_sync()
+                }
                 ModeUiAction::ImagePaintStart { .. }
-                    | ModeUiAction::ImagePaintDrag { .. }
-                    | ModeUiAction::ImageUndo
-                    | ModeUiAction::ImageRedo
-                    | ModeUiAction::ImageCommitAssetDb
-            )
-        {
-            self.workspace.interactive.paint.check_source(&self.workspace.context.doc.db)?;
+                | ModeUiAction::ImagePaintDrag { .. }
+                | ModeUiAction::ImageUndo
+                | ModeUiAction::ImageRedo => !self.workspace.interactive.image_doc_active(),
+                _ => false,
+            };
+            if needs_source_guard {
+                self.workspace
+                    .interactive
+                    .paint
+                    .check_source(&self.workspace.context.doc.db)?;
+            }
         }
         match action {
             ModeUiAction::Habit(action) => self.habit_action(action)?,
@@ -2346,7 +2355,20 @@ impl DesktopStudioApp {
                 if self.workspace.interactive.image_doc_active() {
                     self.workspace
                         .interactive
-                        .sync_image_doc_to_habit_canvas()?;
+                        .paint
+                        .check_source(&self.workspace.context.doc.db)?;
+                    let synced = self
+                        .workspace
+                        .interactive
+                        .sync_image_doc_to_habit_canvas_returning_changed()?;
+                    if synced {
+                        let _ = self
+                            .workspace
+                            .interactive
+                            .paint
+                            .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                        self.refresh_active_hero();
+                    }
                 }
                 let _ = self.export_image_png_to_scratch()?;
             }
@@ -2387,8 +2409,23 @@ impl DesktopStudioApp {
             }
             ModeUiAction::ImageToggleLayerMode => {
                 if self.workspace.interactive.image_doc_active() {
-                    self.workspace.interactive.disable_image_doc()?;
-                    self.mode_status = "64x64 Habit canvas mode".to_string();
+                    let synced = self
+                        .workspace
+                        .interactive
+                        .disable_image_doc_returning_synced()?;
+                    if synced {
+                        let ver = self
+                            .workspace
+                            .interactive
+                            .paint
+                            .commit_to_asset_db(&mut self.workspace.context.doc.db)?;
+                        self.workspace.context.selected_uri =
+                            Some("textures://hero/painted_albedo.png".to_string());
+                        self.refresh_active_hero();
+                        self.mode_status = format!("64x64 Habit canvas mode (synced v{ver})");
+                    } else {
+                        self.mode_status = "64x64 Habit canvas mode".to_string();
+                    }
                 } else {
                     let dim = studio_shell::DEFAULT_IMAGE_DOC_DIM;
                     self.workspace.interactive.ensure_image_doc(dim, dim)?;

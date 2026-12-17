@@ -976,3 +976,628 @@ fn pen_cancel_and_control_clicks_do_not_leak_strokes_into_image_doc() {
         );
     }
 }
+
+fn setup_authored_proc_graph_image_app() -> DesktopStudioApp {
+    let mut app = image_studio_app();
+    let script = "graph_new
+graph_add image.gradient 0 0
+graph_add image.solid 0 80 0.25
+graph_add image.blend 150 40 0.5
+graph_connect 0 2 a
+graph_connect 1 2 b
+graph_assign 2 1";
+    app.run_script_text(script)
+        .expect("author and assign procedural material graph");
+    app.select_studio(StudioId::ImageTexture);
+    assert!(
+        app.workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("textures://hero/painted_albedo.png")
+            .is_some(),
+        "assigned procedural graph must publish hero source to AssetDb"
+    );
+    app
+}
+
+fn draw_pen_stroke(
+    app: &mut DesktopStudioApp,
+    id: u32,
+    p0: (i32, i32),
+    p1: (i32, i32),
+    t0_us: u64,
+) {
+    let mid = ((p0.0 + p1.0) / 2, (p0.1 + p1.1) / 2);
+    for sample in [
+        pen_sample(id, PenPhase::Down, p0, 1.0, (20, -10), 15, t0_us),
+        pen_sample(id, PenPhase::Move, mid, 1.0, (25, -15), 30, t0_us + 200),
+        pen_sample(id, PenPhase::Move, p1, 1.0, (30, -20), 45, t0_us + 400),
+        pen_sample(id, PenPhase::Up, p1, 0.0, (0, 0), 45, t0_us + 600),
+    ] {
+        app.handle_event(HostEvent::Pen(sample)).unwrap();
+    }
+}
+
+#[test]
+fn habit_64x64_pixels_survive_multilayer_toggle_on_off_and_sync_is_undoable() {
+    let mut app = image_studio_app();
+    assert!(!app.workspace.interactive.image_doc_active());
+
+    // Paint two distinct texels in 64x64 Habit mode with different colors.
+    app.workspace.interactive.paint.brush_radius = 0.5;
+    let color0 = app.workspace.interactive.paint.brush_color;
+    app.handle_event(HostEvent::ViewportPointerDown {
+        x: IMG_CANVAS_RECT.x + 1,
+        y: IMG_CANVAS_RECT.y + 1,
+        right_button: false,
+        shift: false,
+    })
+    .unwrap();
+    app.handle_event(HostEvent::ViewportPointerUp).unwrap();
+    assert_eq!(app.workspace.interactive.paint.pixels[0], color0);
+
+    click_rect(&mut app, IMG_COLOR_BTN);
+    let color1 = app.workspace.interactive.paint.brush_color;
+    assert_ne!(color1, color0);
+    let second_tx = 10usize;
+    let second_ty = 8usize;
+    let second_idx = second_ty * 64 + second_tx;
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart {
+        u: second_tx as f32 / 63.0,
+        v: second_ty as f32 / 63.0,
+    })
+    .unwrap();
+    assert_eq!(app.workspace.interactive.paint.pixels[second_idx], color1);
+
+    let habit_painted = app.workspace.interactive.paint.pixels.clone();
+    let undo_depth_before = app.workspace.interactive.paint.undo_stack.len();
+
+    // Toggle multi-layer mode ON and verify layer 0 was seeded by upsampling the 64x64 Habit pixels.
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    assert!(app.workspace.interactive.image_doc_active());
+    {
+        let doc = app
+            .workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .expect("multi-layer doc active");
+        assert_eq!(
+            (doc.width(), doc.height()),
+            (DEFAULT_IMAGE_DOC_DIM, DEFAULT_IMAGE_DOC_DIM)
+        );
+        let doc_pixels = doc.composite_rgba8_pixels().unwrap();
+        let dim = DEFAULT_IMAGE_DOC_DIM as usize;
+        assert_eq!(doc_pixels.len(), dim * dim);
+        for dy in 0..dim {
+            let sy = (dy * 64) / dim;
+            for dx in 0..dim {
+                let sx = (dx * 64) / dim;
+                assert_eq!(
+                    doc_pixels[dy * dim + dx],
+                    habit_painted[sy * 64 + sx],
+                    "layer 0 upsample mismatch at doc ({dx}, {dy}) <- habit ({sx}, {sy})"
+                );
+            }
+        }
+        // Spot-check the exact 4x4 upsampled blocks for both painted Habit texels.
+        for dy in 0..4 {
+            for dx in 0..4 {
+                assert_eq!(doc_pixels[dy * dim + dx], color0);
+                assert_eq!(
+                    doc_pixels[(second_ty * 4 + dy) * dim + (second_tx * 4 + dx)],
+                    color1
+                );
+            }
+        }
+    }
+
+    // Toggle multi-layer mode OFF without drawing any strokes: exact Habit pixels must survive
+    // bit-for-bit and no redundant undo snapshot should be pushed.
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    assert!(!app.workspace.interactive.image_doc_active());
+    assert_eq!(
+        app.workspace.interactive.paint.pixels, habit_painted,
+        "toggling multi-layer mode on and off without strokes must preserve every 64x64 Habit texel"
+    );
+    assert_eq!(app.workspace.interactive.paint.pixels[0], color0);
+    assert_eq!(app.workspace.interactive.paint.pixels[second_idx], color1);
+    assert_eq!(
+        app.workspace.interactive.paint.undo_stack.len(),
+        undo_depth_before,
+        "no-stroke exit must not push a spurious paint snapshot"
+    );
+
+    // Toggle ON, paint a stroke in the center away from the two Habit texels, then toggle OFF:
+    // the exit sync must update the center, preserve the prior painted Habit texels, and be undoable.
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    app.workspace.interactive.paint.brush_radius = 4.0;
+    click_rect(&mut app, IMG_COLOR_BTN);
+    draw_pen_stroke(
+        &mut app,
+        101,
+        canvas_point(60, 60),
+        canvas_point(72, 72),
+        1_000,
+    );
+    let _ = app.step_and_render().unwrap();
+
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    assert!(!app.workspace.interactive.image_doc_active());
+    let habit_after_exit_sync = app.workspace.interactive.paint.pixels.clone();
+    assert_ne!(
+        habit_after_exit_sync, habit_painted,
+        "toggling off after a multi-layer stroke must sync edits to the 64x64 Habit canvas"
+    );
+    assert_eq!(
+        habit_after_exit_sync[0], color0,
+        "earlier Habit texel (0, 0) must survive multi-layer stroke + exit sync"
+    );
+    assert_eq!(
+        habit_after_exit_sync[second_idx], color1,
+        "earlier Habit texel (10, 8) must survive multi-layer stroke + exit sync"
+    );
+    assert_eq!(
+        app.workspace.interactive.paint.undo_stack.len(),
+        undo_depth_before + 1,
+        "exit sync must snapshot prior 64x64 Habit pixels before overwriting"
+    );
+
+    // Undo in 64x64 mode restores the exact pre-sync Habit canvas; Redo restores the synced result.
+    app.handle_event(HostEvent::Undo).unwrap();
+    assert_eq!(
+        app.workspace.interactive.paint.pixels, habit_painted,
+        "undoing multi-layer exit sync must restore exact prior 64x64 Habit pixels"
+    );
+    app.handle_event(HostEvent::Redo).unwrap();
+    assert_eq!(
+        app.workspace.interactive.paint.pixels, habit_after_exit_sync,
+        "redoing multi-layer exit sync must restore exact synced 64x64 Habit pixels"
+    );
+
+    // Explicit sync (SYNC -> 64x64) is also undoable once back in 64x64 mode.
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    click_rect(&mut app, IMG_COLOR_BTN);
+    draw_pen_stroke(
+        &mut app,
+        102,
+        canvas_point(96, 96),
+        canvas_point(108, 108),
+        3_000,
+    );
+    click_rect(&mut app, IMG_SYNC_HABIT_BTN);
+    let habit_after_explicit_sync = app.workspace.interactive.paint.pixels.clone();
+    assert_ne!(habit_after_explicit_sync, habit_after_exit_sync);
+    assert_eq!(habit_after_explicit_sync[0], color0);
+    assert_eq!(habit_after_explicit_sync[second_idx], color1);
+
+    // Toggle off (doc matches already-synced canvas, so no duplicate snapshot) and undo the sync.
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    assert!(!app.workspace.interactive.image_doc_active());
+    app.execute_mode_ui_action(ModeUiAction::ImageUndo).unwrap();
+    assert_eq!(
+        app.workspace.interactive.paint.pixels, habit_after_exit_sync,
+        "undoing explicit SYNC -> 64x64 must restore the exact pre-sync 64x64 Habit pixels"
+    );
+}
+
+#[test]
+fn proc_graph_multilayer_compat_and_override_bookkeeping_stay_consistent() {
+    let mut app = setup_authored_proc_graph_image_app();
+    let graph_base_pixels = app.workspace.interactive.paint.pixels.clone();
+
+    // Toggling multi-layer mode on then off with no strokes must leave default 64x64 paint working.
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    assert!(app.workspace.interactive.image_doc_active());
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    assert!(!app.workspace.interactive.image_doc_active());
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.05, v: 0.05 })
+        .expect("default 64x64 ImagePaintStart must succeed after no-stroke multi-layer toggle");
+    app.execute_mode_ui_action(ModeUiAction::ImageUndo).unwrap();
+    assert_eq!(app.workspace.interactive.paint.pixels, graph_base_pixels);
+
+    // Exercise multi-layer mode across sync, commit, apply-to-hero-3D, and toggle-off.
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    app.workspace.interactive.paint.brush_radius = 4.0;
+    click_rect(&mut app, IMG_COLOR_BTN);
+    draw_pen_stroke(
+        &mut app,
+        201,
+        canvas_point(58, 58),
+        canvas_point(70, 70),
+        1_000,
+    );
+    app.execute_mode_ui_action(ModeUiAction::ImageSyncToHabit)
+        .expect("ImageSyncToHabit must succeed with authored proc graph");
+
+    let synced_changed_indices: Vec<usize> = app
+        .workspace
+        .interactive
+        .paint
+        .pixels
+        .iter()
+        .zip(&graph_base_pixels)
+        .enumerate()
+        .filter_map(|(i, (after, before))| (after != before).then_some(i))
+        .collect();
+    assert!(
+        !synced_changed_indices.is_empty(),
+        "multi-layer sync must modify at least some 64x64 Habit texels"
+    );
+
+    click_rect(&mut app, IMG_COLOR_BTN);
+    draw_pen_stroke(
+        &mut app,
+        202,
+        canvas_point(80, 58),
+        canvas_point(90, 68),
+        2_000,
+    );
+    app.execute_mode_ui_action(ModeUiAction::ImageCommitAssetDb)
+        .expect("ImageCommitAssetDb must succeed in doc mode with authored proc graph");
+
+    draw_pen_stroke(
+        &mut app,
+        203,
+        canvas_point(58, 82),
+        canvas_point(68, 92),
+        3_000,
+    );
+    app.execute_mode_ui_action(ModeUiAction::ImageApplyToHero3d)
+        .expect("ImageApplyToHero3d must succeed in doc mode with authored proc graph");
+
+    draw_pen_stroke(
+        &mut app,
+        204,
+        canvas_point(82, 82),
+        canvas_point(92, 92),
+        4_000,
+    );
+    app.execute_mode_ui_action(ModeUiAction::ImageToggleLayerMode)
+        .expect("toggling multi-layer mode off with pending strokes must commit cleanly");
+    assert!(!app.workspace.interactive.image_doc_active());
+
+    let pixels_after_multilayer = app.workspace.interactive.paint.pixels.clone();
+    let all_ml_overridden: Vec<usize> = pixels_after_multilayer
+        .iter()
+        .zip(&graph_base_pixels)
+        .enumerate()
+        .filter_map(|(i, (after, before))| (after != before).then_some(i))
+        .collect();
+    assert!(all_ml_overridden.len() > synced_changed_indices.len());
+
+    // Subsequent default 64x64 ImagePaintStart must succeed with NO false source-guard error.
+    app.workspace.interactive.paint.brush_radius = 1.0;
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.05, v: 0.05 })
+        .expect(
+            "default 64x64 ImagePaintStart must succeed after multi-layer exit/sync/commit/apply",
+        );
+
+    let pixels_before_graph_edit = app.workspace.interactive.paint.pixels.clone();
+    // Pick an untouched corner texel far from all strokes (bottom-right (63, 63)).
+    let untouched_idx = 63 * 64 + 63;
+    assert_eq!(
+        pixels_before_graph_edit[untouched_idx], graph_base_pixels[untouched_idx],
+        "corner texel (63, 63) should remain untouched by strokes"
+    );
+
+    // Mutate the procedural graph and verify mark_override bookkeeping:
+    // - synced multi-layer stroke pixels stay preserved as overrides,
+    // - untouched background pixels re-evaluate to the updated procedural graph output.
+    app.run_script_text("graph_set 1 value 0.92")
+        .expect("proc-graph parameter edit must succeed after multi-layer workflow");
+
+    let pixels_after_graph_edit = &app.workspace.interactive.paint.pixels;
+    for &idx in &all_ml_overridden {
+        assert_eq!(
+            pixels_after_graph_edit[idx], pixels_before_graph_edit[idx],
+            "multi-layer synced pixel at idx {idx} must remain overridden across graph rebase"
+        );
+    }
+    assert_ne!(
+        pixels_after_graph_edit[untouched_idx], pixels_before_graph_edit[untouched_idx],
+        "untouched texel (63, 63) must update when proc graph changes (not falsely marked override)"
+    );
+
+    // One more default 64x64 stroke after graph rebase must also succeed cleanly.
+    app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.12, v: 0.05 })
+        .expect("default 64x64 ImagePaintStart must still succeed after graph rebase");
+}
+
+#[test]
+fn proc_graph_source_guard_rejects_tampered_hero_source_on_guarded_actions() {
+    let mut app = setup_authored_proc_graph_image_app();
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+    assert!(app.workspace.interactive.image_doc_active());
+
+    // Paint a stroke in doc mode so doc has pending sync changes.
+    click_rect(&mut app, IMG_COLOR_BTN);
+    draw_pen_stroke(
+        &mut app,
+        301,
+        canvas_point(56, 56),
+        canvas_point(72, 72),
+        1_000,
+    );
+
+    // Externally tamper with the committed hero source in AssetDb.
+    let source_uri = "textures://hero/painted_albedo.png";
+    {
+        let db = &mut app.workspace.context.doc.db;
+        let source = db
+            .get_by_uri(source_uri)
+            .expect("authored proc graph commits hero source")
+            .clone();
+        let mut tampered_payload = source.payload.to_vec();
+        tampered_payload[0] ^= 0x01;
+        db.upsert(
+            source_uri,
+            source.kind,
+            tampered_payload,
+            source.metadata.clone(),
+        );
+    }
+    let tampered_record = app
+        .workspace
+        .context
+        .doc
+        .db
+        .get_by_uri(source_uri)
+        .unwrap()
+        .clone();
+    let paint_before = app.workspace.interactive.paint.pixels.clone();
+
+    // Every guarded action must reject the externally modified source without mutating DB or paint.
+    for (label, action) in [
+        ("ImageCommitAssetDb", ModeUiAction::ImageCommitAssetDb),
+        ("ImageSyncToHabit", ModeUiAction::ImageSyncToHabit),
+        ("ImageApplyToHero3d", ModeUiAction::ImageApplyToHero3d),
+        ("ImageExportPng", ModeUiAction::ImageExportPng),
+        (
+            "ImageToggleLayerMode (pending sync)",
+            ModeUiAction::ImageToggleLayerMode,
+        ),
+    ] {
+        let Err(err) = app.execute_mode_ui_action(action) else {
+            panic!("{label} must reject tampered hero source");
+        };
+        assert!(
+            err.contains("hero source changed outside the graph"),
+            "{label} returned unexpected error: {err}"
+        );
+        assert!(
+            app.workspace.interactive.image_doc_active(),
+            "{label} rejection must keep multi-layer doc active without discarding edits"
+        );
+        assert_eq!(
+            app.workspace.context.doc.db.get_by_uri(source_uri),
+            Some(&tampered_record),
+            "{label} must not overwrite tampered AssetDb record"
+        );
+        assert_eq!(
+            app.workspace.interactive.paint.pixels, paint_before,
+            "{label} must not mutate 64x64 Habit canvas after guard rejection"
+        );
+    }
+}
+
+#[test]
+fn image_export_png_in_doc_mode_succeeds_when_hero_source_already_exists() {
+    // Scenario A: Habit 64x64 hero source already committed in AssetDb (no proc graph).
+    {
+        let mut app = image_studio_app();
+        app.workspace.interactive.paint.brush_radius = 1.0;
+        app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.1, v: 0.1 })
+            .unwrap();
+        assert!(
+            app.workspace
+                .context
+                .doc
+                .db
+                .get_by_uri("textures://hero/painted_albedo.png")
+                .is_some(),
+            "Habit paint must commit hero source before entering doc mode"
+        );
+        let habit_before_ml = app.workspace.interactive.paint.pixels.clone();
+
+        click_rect(&mut app, IMG_LAYER_MODE_BTN);
+        app.workspace.interactive.paint.brush_radius = 4.0;
+        click_rect(&mut app, IMG_COLOR_BTN);
+        draw_pen_stroke(
+            &mut app,
+            401,
+            canvas_point(56, 56),
+            canvas_point(72, 72),
+            1_000,
+        );
+
+        app.execute_mode_ui_action(ModeUiAction::ImageExportPng)
+            .expect(
+                "ImageExportPng in doc mode must succeed when Habit hero source already exists",
+            );
+
+        let exported = app
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("exports://hero/painted_albedo.png")
+            .expect("exported PNG published to AssetDb");
+        let decoded = mediaio::png::decode_png_raw(
+            &exported.payload,
+            &mediaio::limits::DecodeLimits::standard_4k(),
+        )
+        .expect("decode exported PNG");
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        assert_eq!(
+            decoded.data.as_slice(),
+            app.workspace.interactive.paint.pixels.as_flattened(),
+            "exported PNG pixels must match synced 64x64 Habit canvas bit-for-bit"
+        );
+        assert_ne!(
+            app.workspace.interactive.paint.pixels, habit_before_ml,
+            "exported PNG must reflect the new multi-layer stroke"
+        );
+    }
+
+    // Scenario B: Authored proc-graph hero source already committed in AssetDb.
+    {
+        let mut app = setup_authored_proc_graph_image_app();
+        let before_ml = app.workspace.interactive.paint.pixels.clone();
+
+        click_rect(&mut app, IMG_LAYER_MODE_BTN);
+        app.workspace.interactive.paint.brush_radius = 4.0;
+        click_rect(&mut app, IMG_COLOR_BTN);
+        draw_pen_stroke(
+            &mut app,
+            402,
+            canvas_point(56, 56),
+            canvas_point(74, 70),
+            2_000,
+        );
+
+        app.execute_mode_ui_action(ModeUiAction::ImageExportPng)
+            .expect("ImageExportPng in doc mode must succeed with authored proc-graph hero source");
+
+        let exported = app
+            .workspace
+            .context
+            .doc
+            .db
+            .get_by_uri("exports://hero/painted_albedo.png")
+            .expect("exported PNG published to AssetDb");
+        let decoded = mediaio::png::decode_png_raw(
+            &exported.payload,
+            &mediaio::limits::DecodeLimits::standard_4k(),
+        )
+        .expect("decode exported PNG");
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        assert_eq!(
+            decoded.data.as_slice(),
+            app.workspace.interactive.paint.pixels.as_flattened(),
+            "exported PNG pixels must match synced proc-graph Habit canvas bit-for-bit"
+        );
+        assert_ne!(app.workspace.interactive.paint.pixels, before_ml);
+
+        // Exiting doc mode and resuming default 64x64 paint must succeed without source-guard errors.
+        click_rect(&mut app, IMG_LAYER_MODE_BTN);
+        assert!(!app.workspace.interactive.image_doc_active());
+        app.execute_mode_ui_action(ModeUiAction::ImagePaintStart { u: 0.2, v: 0.2 })
+            .expect("default 64x64 ImagePaintStart must succeed after doc-mode ImageExportPng");
+    }
+}
+
+#[test]
+fn orm_preview_cache_refreshes_without_stale_tiles_after_adding_layer() {
+    let mut app = image_studio_app();
+    click_rect(&mut app, IMG_LAYER_MODE_BTN);
+
+    // Give layer 0 PBR parameters far from the new-layer default (0.55 / 0.05) so adding an empty
+    // layer materially shifts effective_layer_pbr_defaults() across the entire ORM canvas.
+    {
+        let doc = app.workspace.interactive.image_doc.as_mut().unwrap();
+        doc.set_layer_pbr_params(0, 0.90, 0.02).unwrap();
+    }
+    draw_pen_stroke(
+        &mut app,
+        501,
+        canvas_point(24, 24),
+        canvas_point(44, 40),
+        1_000,
+    );
+
+    // Cycle preview channel to ORM via live CH button (Composite -> ActiveLayer -> Orm).
+    click_rect(&mut app, IMG_PBR_CHANNEL_BTN);
+    click_rect(&mut app, IMG_PBR_CHANNEL_BTN);
+    assert_eq!(
+        app.workspace.interactive.image_preview_channel,
+        ImagePreviewChannel::Orm
+    );
+    let _ = app.step_and_render().unwrap();
+    let orm_before_add = app
+        .workspace
+        .interactive
+        .image_preview_cache
+        .pixels()
+        .to_vec();
+    let fb_before_add = canvas_fb_snapshot(app.framebuffer());
+    {
+        let doc = app.workspace.interactive.image_doc.as_ref().unwrap();
+        let active = app.workspace.interactive.active_image_layer_index();
+        assert_eq!(
+            orm_before_add,
+            doc.preview_rgba8_pixels(ImagePreviewChannel::Orm, active)
+                .unwrap()
+        );
+    }
+
+    // Add a new layer (+LYR) while ORM channel is displayed and refresh.
+    click_rect(&mut app, IMG_LAYER_ADD_BTN);
+    assert_eq!(
+        app.workspace
+            .interactive
+            .image_doc
+            .as_ref()
+            .unwrap()
+            .layer_count(),
+        2
+    );
+    assert_eq!(app.workspace.interactive.active_image_layer_index(), 1);
+    let _ = app.step_and_render().unwrap();
+
+    let orm_after_add = app
+        .workspace
+        .interactive
+        .image_preview_cache
+        .pixels()
+        .to_vec();
+    let fb_after_add = canvas_fb_snapshot(app.framebuffer());
+    let expected_orm_after_add = {
+        let doc = app.workspace.interactive.image_doc.as_ref().unwrap();
+        let active = app.workspace.interactive.active_image_layer_index();
+        doc.preview_rgba8_pixels(ImagePreviewChannel::Orm, active)
+            .unwrap()
+    };
+    assert_ne!(
+        orm_after_add, orm_before_add,
+        "adding a layer with different default PBR roughness/metallic must shift ORM preview"
+    );
+    assert_ne!(
+        fb_after_add, fb_before_add,
+        "ORM framebuffer must visibly update immediately after +LYR"
+    );
+    assert_eq!(
+        orm_after_add, expected_orm_after_add,
+        "ORM preview cache after +LYR must match preview_rgba8_pixels(Orm, ..) bit-for-bit"
+    );
+
+    // Paint a localized stroke in the bottom-right corner on layer 1: incremental tile updates
+    // must leave zero stale-tile seams against untouched tiles.
+    click_rect(&mut app, IMG_COLOR_BTN);
+    draw_pen_stroke(
+        &mut app,
+        502,
+        canvas_point(96, 96),
+        canvas_point(112, 112),
+        2_000,
+    );
+    let _ = app.step_and_render().unwrap();
+
+    let orm_after_stroke = app
+        .workspace
+        .interactive
+        .image_preview_cache
+        .pixels()
+        .to_vec();
+    let expected_orm_after_stroke = {
+        let doc = app.workspace.interactive.image_doc.as_ref().unwrap();
+        let active = app.workspace.interactive.active_image_layer_index();
+        doc.preview_rgba8_pixels(ImagePreviewChannel::Orm, active)
+            .unwrap()
+    };
+    assert_eq!(
+        orm_after_stroke, expected_orm_after_stroke,
+        "ORM preview cache after localized stroke on new layer must match full ORM preview bit-for-bit"
+    );
+}

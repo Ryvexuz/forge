@@ -372,6 +372,17 @@ impl ImageDocument {
         self.active_stroke.is_some()
     }
 
+    /// Returns `true` if any completed stroke is on the undo stack or an active stroke
+    /// has already modified at least one tile.
+    #[must_use]
+    pub fn has_strokes(&self) -> bool {
+        !self.undo_stack.is_empty()
+            || self
+                .active_stroke
+                .as_ref()
+                .is_some_and(|active| !active.before_tiles.is_empty())
+    }
+
     /// Number of undo revisions currently available on the undo stack.
     #[must_use]
     pub fn undo_len(&self) -> usize {
@@ -393,6 +404,7 @@ impl ImageDocument {
     ) -> Result<usize, ImageDocError> {
         let layer = ImageLayer::new(name, blend_mode, opacity)?;
         self.layers.push(layer);
+        self.mark_all_dirty()?;
         Ok(self.layers.len() - 1)
     }
 
@@ -1195,15 +1207,41 @@ impl ImageDocument {
     pub fn from_habit_canvas(canvas: &TexturePaintCanvas) -> Result<Self, ImageDocError> {
         let width = u32::try_from(canvas.width).unwrap_or(0);
         let height = u32::try_from(canvas.height).unwrap_or(0);
+        Self::from_habit_canvas_scaled(canvas, width, height)
+    }
+
+    /// Imports an existing Habit [`TexturePaintCanvas`] into a single-layer [`ImageDocument`]
+    /// of `(width, height)`, copying 1:1 when sizes match or upsampling via exact block mapping
+    /// so untouched Habit texels round-trip bit-exact through [`Self::sync_to_habit_canvas`].
+    pub fn from_habit_canvas_scaled(
+        canvas: &TexturePaintCanvas,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, ImageDocError> {
         let mut doc = Self::new(width, height)?;
         let expected = canvas.width.saturating_mul(canvas.height);
-        if canvas.pixels.len() != expected {
+        if canvas.width == 0 || canvas.height == 0 || canvas.pixels.len() != expected {
             return Err(ImageDocError::ZeroDimensions {
                 width: 0,
                 height: 0,
             });
         }
-        doc.layers[0].tiles = rgba8_pixels_to_tile_store(width, height, &canvas.pixels)?;
+        let dst_w = width as usize;
+        let dst_h = height as usize;
+        if canvas.width == dst_w && canvas.height == dst_h {
+            doc.layers[0].tiles = rgba8_pixels_to_tile_store(width, height, &canvas.pixels)?;
+        } else {
+            let mut scaled = Vec::with_capacity(dst_w.saturating_mul(dst_h));
+            for dy in 0..dst_h {
+                let sy = (dy * canvas.height) / dst_h;
+                let src_row = sy * canvas.width;
+                for dx in 0..dst_w {
+                    let sx = (dx * canvas.width) / dst_w;
+                    scaled.push(canvas.pixels[src_row + sx]);
+                }
+            }
+            doc.layers[0].tiles = rgba8_pixels_to_tile_store(width, height, &scaled)?;
+        }
         doc.stroke_count = canvas.stroke_count;
         doc.mark_all_dirty()?;
         Ok(doc)
@@ -1214,35 +1252,58 @@ impl ImageDocument {
     /// - When dimensions match (e.g. 64×64 → 64×64), pixels transfer 1:1.
     /// - When dimensions differ (e.g. 512×512 → 64×64), pixels are box-filtered in
     ///   linear light so high-res multi-layer work previews accurately in Habit Studio.
+    /// - Takes an undoable `canvas.snapshot()` and records `mark_override` on modified texels
+    ///   whenever any pixel changes.
     pub fn sync_to_habit_canvas(
         &self,
         canvas: &mut TexturePaintCanvas,
     ) -> Result<(), ImageDocError> {
+        let _ = self.sync_to_habit_canvas_returning_changed(canvas)?;
+        Ok(())
+    }
+
+    pub(crate) fn sync_to_habit_canvas_returning_changed(
+        &self,
+        canvas: &mut TexturePaintCanvas,
+    ) -> Result<bool, ImageDocError> {
         if canvas.width == 0 || canvas.height == 0 {
             return Err(ImageDocError::ZeroDimensions {
                 width: canvas.width as u32,
                 height: canvas.height as u32,
             });
         }
-        if canvas.width == self.width as usize && canvas.height == self.height as usize {
-            canvas.pixels = self.composite_rgba8_pixels()?;
-        } else {
-            let linear = self.composite_linear_straight()?;
-            canvas.pixels = resample_linear_to_rgba8_srgb(
-                &linear,
-                self.width as usize,
-                self.height as usize,
-                canvas.width,
-                canvas.height,
-            );
+        let next_pixels =
+            if canvas.width == self.width as usize && canvas.height == self.height as usize {
+                self.composite_rgba8_pixels()?
+            } else {
+                let linear = self.composite_linear_straight()?;
+                resample_linear_to_rgba8_srgb(
+                    &linear,
+                    self.width as usize,
+                    self.height as usize,
+                    canvas.width,
+                    canvas.height,
+                )
+            };
+        if next_pixels == canvas.pixels {
+            return Ok(false);
         }
-        Ok(())
+        canvas.snapshot();
+        for (i, pixel) in next_pixels.iter().enumerate() {
+            if canvas.pixels.get(i) != Some(pixel) {
+                canvas.mark_override(i);
+            }
+        }
+        canvas.pixels = next_pixels;
+        Ok(true)
     }
 
     /// Creates a standard 64×64 Habit [`TexturePaintCanvas`] from this document.
     pub fn to_habit_canvas(&self) -> Result<TexturePaintCanvas, ImageDocError> {
         let mut canvas = TexturePaintCanvas::default();
         self.sync_to_habit_canvas(&mut canvas)?;
+        canvas.undo_stack.clear();
+        canvas.redo_stack.clear();
         canvas.stroke_count = self.stroke_count;
         Ok(canvas)
     }
