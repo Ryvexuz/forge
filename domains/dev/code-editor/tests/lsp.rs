@@ -3,7 +3,7 @@ use code_editor::{
     PositionEncoding, TextBuffer, buffer_pos_to_lsp, encode_lsp_message, lsp_pos_to_buffer,
 };
 use std::collections::BTreeMap;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use {
     code_editor::ChildSupervisor,
     std::process::Command,
@@ -232,6 +232,24 @@ fn lsp_hostile_streams_and_versions() {
             "Job Object must kill grandchild pipe holder rapidly without waiting 30s (took {elapsed:?})"
         );
     }
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let start_t = Instant::now();
+        let mut sup = ChildSupervisor::spawn(cmd, &cfg).unwrap();
+        let res = sup.recv_message(Duration::from_millis(150));
+        assert!(
+            matches!(res, Err(EditorError::Timeout(_))),
+            "expected Timeout, got {res:?}"
+        );
+        drop(sup);
+        let elapsed = start_t.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "ProcessContainment must kill grandchild pipe holder rapidly without waiting 30s (took {elapsed:?})"
+        );
+    }
 
     // 5. Real spawned child process performing valid framed initialize + shutdown over OS pipes
     #[cfg(windows)]
@@ -262,6 +280,53 @@ fn lsp_hostile_streams_and_versions() {
         sup.shutdown_and_wait(&mut live_sess, Duration::from_secs(10))
             .unwrap();
     }
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            concat!(
+                "set -eu\n",
+                "cr=$(printf '\\r')\n",
+                "read_frame() {\n",
+                "  len=\n",
+                "  while IFS= read -r line; do\n",
+                "    line=${line%\"$cr\"}\n",
+                "    [ -z \"$line\" ] && break\n",
+                "    case \"$line\" in\n",
+                "      Content-Length:*) len=${line#Content-Length:}; len=${len#\"${len%%[! \t]*}\"} ;;\n",
+                "    esac\n",
+                "  done\n",
+                "  [ -n \"$len\" ] || exit 11\n",
+                "  body=$(dd bs=1 count=\"$len\" 2>/dev/null)\n",
+                "  [ \"${#body}\" -eq \"$len\" ] || exit 12\n",
+                "}\n",
+                "send_frame() {\n",
+                "  printf 'Content-Length: %d\\r\\n\\r\\n%s' \"${#1}\" \"$1\"\n",
+                "}\n",
+                "read_frame\n",
+                "case \"$body\" in *'\"method\":\"initialize\"'*) ;; *) exit 21 ;; esac\n",
+                "case \"$body\" in *'\"id\":1'*) ;; *) exit 22 ;; esac\n",
+                "send_frame '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\"}}}'\n",
+                "read_frame\n",
+                "case \"$body\" in *'\"method\":\"shutdown\"'*) ;; *) exit 23 ;; esac\n",
+                "case \"$body\" in *'\"id\":2'*) ;; *) exit 24 ;; esac\n",
+                "send_frame '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}'\n",
+                "read_frame\n",
+                "case \"$body\" in *'\"method\":\"exit\"'*) ;; *) exit 25 ;; esac\n",
+            ),
+        ]);
+        let mut sup = ChildSupervisor::spawn(cmd, &cfg).unwrap();
+        let mut live_sess = LspSession::new();
+        let (init_id, init_req) = live_sess.begin_initialize(None);
+        sup.send_message(&init_req).unwrap();
+        let _ = sup
+            .recv_response(&mut live_sess, init_id, Duration::from_secs(15))
+            .unwrap();
+        assert_eq!(live_sess.encoding(), PositionEncoding::Utf8);
+        sup.shutdown_and_wait(&mut live_sess, Duration::from_secs(10))
+            .unwrap();
+    }
 
     // 6. Real spawned child exceeding stderr_bytes cap fails closed
     #[cfg(windows)]
@@ -279,6 +344,33 @@ fn lsp_hostile_streams_and_versions() {
         assert!(
             matches!(res, Err(EditorError::ProcessError(_))),
             "expected stderr cap ProcessError, got {res:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let mut small_err_cfg = cfg;
+        small_err_cfg.stderr_bytes = 64;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            concat!(
+                "s='XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX'\n",
+                "printf '%s%s%s%s%s%s%s%s\\n' \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" >&2\n",
+                "sleep 20 & wait\n",
+            ),
+        ]);
+        let start_t = Instant::now();
+        let mut sup = ChildSupervisor::spawn(cmd, &small_err_cfg).unwrap();
+        let res = sup.recv_message(Duration::from_secs(15));
+        assert!(
+            matches!(res, Err(EditorError::ProcessError(_))),
+            "expected stderr cap ProcessError, got {res:?}"
+        );
+        drop(sup);
+        let elapsed = start_t.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stderr cap failure must terminate child and grandchild rapidly (took {elapsed:?})"
         );
     }
 }
