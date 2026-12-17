@@ -3,9 +3,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::grade::{apply_color_grade, ColorWheelsGrade};
-use crate::image::{ImageError, ImageRgba, bilinear, over};
-use crate::keyer::{apply_chroma_key, ChromaKeyParams};
+use color::{ColorPipeline, ColorPipelineSpec};
+
+use crate::grade::{
+    ColorWheelsGrade, Lut3DInterpolation, Lut3DSource, apply_color_grade, apply_color_pipeline,
+    apply_lut3d, apply_ocio_transform,
+};
+use crate::image::{ImageError, ImageRgba, MergeMode, apply_gaussian_blur, bilinear, over};
+use crate::keyer::{ChromaKeyParams, apply_chroma_key};
+use crate::tracker::{Homography, apply_planar_warp};
 
 pub type NodeId = u64;
 
@@ -26,6 +32,30 @@ pub enum CompOp {
         dx: f64,
         dy: f64,
     },
+    OcioTransform {
+        input: NodeId,
+        spec: ColorPipelineSpec,
+    },
+    Lut3D {
+        input: NodeId,
+        lut: Lut3DSource,
+        interpolation: Lut3DInterpolation,
+    },
+    Merge {
+        bg: NodeId,
+        fg: NodeId,
+        mode: MergeMode,
+        mix: f32,
+    },
+    GaussianBlur {
+        input: NodeId,
+        sigma_x: f32,
+        sigma_y: f32,
+    },
+    PlanarWarp {
+        input: NodeId,
+        homography: Homography,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +64,7 @@ pub enum GraphError {
     CycleDetected,
     NodeLimitExceeded,
     Image(ImageError),
+    Color(String),
 }
 
 impl fmt::Display for GraphError {
@@ -43,6 +74,7 @@ impl fmt::Display for GraphError {
             Self::CycleDetected => write!(f, "cycle detected in compositor graph"),
             Self::NodeLimitExceeded => write!(f, "node limit exceeded"),
             Self::Image(e) => write!(f, "{e}"),
+            Self::Color(m) => write!(f, "color pipeline error: {m}"),
         }
     }
 }
@@ -75,6 +107,26 @@ impl CompOp {
                     && g.exposure_stops.is_finite()
                     && g.exposure_stops.exp2().is_finite()
             }
+            Self::OcioTransform { spec, .. } => {
+                return spec
+                    .validate()
+                    .map_err(|e| GraphError::Color(e.to_string()));
+            }
+            Self::Lut3D { lut, .. } => {
+                return lut.validate().map_err(GraphError::Image);
+            }
+            Self::Merge { mix, .. } => mix.is_finite() && (0.0..=1.0).contains(mix),
+            Self::GaussianBlur {
+                sigma_x, sigma_y, ..
+            } => {
+                sigma_x.is_finite()
+                    && sigma_y.is_finite()
+                    && (0.0..=256.0).contains(sigma_x)
+                    && (0.0..=256.0).contains(sigma_y)
+            }
+            Self::PlanarWarp { homography, .. } => {
+                homography.is_finite() && homography.inverse().is_some()
+            }
         };
         if !valid {
             return Err(ImageError::InvalidValue.into());
@@ -88,6 +140,7 @@ pub struct CompGraph {
     next_id: NodeId,
     nodes: BTreeMap<NodeId, CompOp>,
     cache: BTreeMap<NodeId, ImageRgba>,
+    pipeline_cache: BTreeMap<NodeId, ColorPipeline>,
     eval_count: usize,
 }
 
@@ -99,6 +152,7 @@ impl CompGraph {
             next_id: 1,
             nodes: BTreeMap::new(),
             cache: BTreeMap::new(),
+            pipeline_cache: BTreeMap::new(),
             eval_count: 0,
         }
     }
@@ -124,6 +178,7 @@ impl CompGraph {
         let mut vis = BTreeMap::new();
         check_cycle(id, &temp, &mut vis)?;
         self.nodes.insert(id, op);
+        self.pipeline_cache.remove(&id);
         self.invalidate_dependents(id);
         Ok(())
     }
@@ -138,10 +193,13 @@ impl CompGraph {
                 }
                 let dirty_dep = match op {
                     CompOp::Source(_) => false,
-                    CompOp::ChromaKey { input, .. } | CompOp::ColorGrade { input, .. } => {
-                        !self.cache.contains_key(input)
-                    }
-                    CompOp::TransformOver { bg, fg, .. } => {
+                    CompOp::ChromaKey { input, .. }
+                    | CompOp::ColorGrade { input, .. }
+                    | CompOp::OcioTransform { input, .. }
+                    | CompOp::Lut3D { input, .. }
+                    | CompOp::GaussianBlur { input, .. }
+                    | CompOp::PlanarWarp { input, .. } => !self.cache.contains_key(input),
+                    CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
                         !self.cache.contains_key(bg) || !self.cache.contains_key(fg)
                     }
                 };
@@ -162,11 +220,42 @@ impl CompGraph {
         self.eval_inner(root)
     }
 
+    /// Evaluates `root` and applies `pipeline` to the resulting linear [`ImageRgba`].
+    pub fn eval_with_color_pipeline(
+        &mut self,
+        root: NodeId,
+        pipeline: &ColorPipeline,
+    ) -> Result<ImageRgba, GraphError> {
+        let linear = self.eval(root)?;
+        apply_color_pipeline(&linear, pipeline).map_err(GraphError::Image)
+    }
+
+    /// Evaluates `root` and transforms the resulting linear frame through `pipeline` to display `RGBA8`.
+    pub fn eval_to_display_rgba8(
+        &mut self,
+        root: NodeId,
+        pipeline: &ColorPipeline,
+    ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
+        let linear = self.eval(root)?;
+        let w = u32::try_from(linear.width)
+            .map_err(|_| GraphError::Image(ImageError::InvalidDimensions))?;
+        let h = u32::try_from(linear.height)
+            .map_err(|_| GraphError::Image(ImageError::InvalidDimensions))?;
+        let rgba8 = pipeline
+            .transform_to_rgba8(w, h, &linear.pixels)
+            .map_err(|e| GraphError::Color(e.to_string()))?;
+        Ok((linear.width, linear.height, rgba8))
+    }
+
     fn eval_inner(&mut self, id: NodeId) -> Result<ImageRgba, GraphError> {
         if let Some(cached) = self.cache.get(&id) {
             return Ok(cached.clone());
         }
-        let op = self.nodes.get(&id).ok_or(GraphError::MissingNode(id))?.clone();
+        let op = self
+            .nodes
+            .get(&id)
+            .ok_or(GraphError::MissingNode(id))?
+            .clone();
         let img = match op {
             CompOp::Source(img) => img,
             CompOp::ChromaKey { input, params } => {
@@ -182,6 +271,44 @@ impl CompGraph {
                 let f = self.eval_inner(fg)?;
                 b.composite_over(&f, dx, dy)?
             }
+            CompOp::OcioTransform { input, spec } => {
+                let src = self.eval_inner(input)?;
+                let pipeline = match self.pipeline_cache.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let compiled = spec
+                            .build()
+                            .map_err(|err| GraphError::Color(err.to_string()))?;
+                        e.insert(compiled)
+                    }
+                };
+                apply_color_pipeline(&src, pipeline)?
+            }
+            CompOp::Lut3D {
+                input,
+                lut,
+                interpolation,
+            } => {
+                let src = self.eval_inner(input)?;
+                apply_lut3d(&src, &lut, interpolation)?
+            }
+            CompOp::Merge { bg, fg, mode, mix } => {
+                let b = self.eval_inner(bg)?;
+                let f = self.eval_inner(fg)?;
+                b.merge_with(&f, mode, mix)?
+            }
+            CompOp::GaussianBlur {
+                input,
+                sigma_x,
+                sigma_y,
+            } => {
+                let src = self.eval_inner(input)?;
+                apply_gaussian_blur(&src, sigma_x, sigma_y)?
+            }
+            CompOp::PlanarWarp { input, homography } => {
+                let src = self.eval_inner(input)?;
+                apply_planar_warp(&src, &homography)?
+            }
         };
         self.eval_count += 1;
         self.cache.insert(id, img.clone());
@@ -194,7 +321,7 @@ impl CompGraph {
     /// while preserving bit-exact `f32` parity with [`CompGraph::eval`].
     pub fn eval_fused(&self, root: NodeId) -> Result<ImageRgba, GraphError> {
         let plan = FusedPlan::compile(&self.nodes, root)?;
-        if plan.path_ops > 256 || plan.max_transform_depth > 8 {
+        if plan.has_unfused_op || plan.path_ops > 256 || plan.max_transform_depth > 8 {
             return self.eval_unfused_readonly(root);
         }
         let w = plan.width;
@@ -213,8 +340,7 @@ impl CompGraph {
                 for ly in 0..th {
                     let dst_row = (ty + ly) * w + tx;
                     let src_row = ly * tw;
-                    pixels[dst_row..dst_row + tw]
-                        .copy_from_slice(&out_tile[src_row..src_row + tw]);
+                    pixels[dst_row..dst_row + tw].copy_from_slice(&out_tile[src_row..src_row + tw]);
                 }
                 tx += tile_dim;
             }
@@ -232,9 +358,12 @@ impl CompGraph {
     /// Evaluates RGBA32F operations in L1 stack tiles and quantizes straight into a `32x32`
     /// RGBA8 stack tile (`4 KB`) before writing the final `Vec<[u8; 4]>`, avoiding both
     /// intermediate node buffers and a full-frame `f32` output allocation.
-    pub fn eval_fused_rgba8(&self, root: NodeId) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
+    pub fn eval_fused_rgba8(
+        &self,
+        root: NodeId,
+    ) -> Result<(usize, usize, Vec<[u8; 4]>), GraphError> {
         let plan = FusedPlan::compile(&self.nodes, root)?;
-        if plan.path_ops > 256 || plan.max_transform_depth > 8 {
+        if plan.has_unfused_op || plan.path_ops > 256 || plan.max_transform_depth > 8 {
             let img = self.eval_unfused_readonly(root)?;
             return Ok((img.width, img.height, img.to_rgba8()));
         }
@@ -331,6 +460,35 @@ fn eval_readonly_rec(
             let f = eval_readonly_rec(*fg, nodes, memo)?;
             b.composite_over(&f, *dx, *dy)?
         }
+        CompOp::OcioTransform { input, spec } => {
+            let src = eval_readonly_rec(*input, nodes, memo)?;
+            apply_ocio_transform(&src, spec)?
+        }
+        CompOp::Lut3D {
+            input,
+            lut,
+            interpolation,
+        } => {
+            let src = eval_readonly_rec(*input, nodes, memo)?;
+            apply_lut3d(&src, lut, *interpolation)?
+        }
+        CompOp::Merge { bg, fg, mode, mix } => {
+            let b = eval_readonly_rec(*bg, nodes, memo)?;
+            let f = eval_readonly_rec(*fg, nodes, memo)?;
+            b.merge_with(&f, *mode, *mix)?
+        }
+        CompOp::GaussianBlur {
+            input,
+            sigma_x,
+            sigma_y,
+        } => {
+            let src = eval_readonly_rec(*input, nodes, memo)?;
+            apply_gaussian_blur(&src, *sigma_x, *sigma_y)?
+        }
+        CompOp::PlanarWarp { input, homography } => {
+            let src = eval_readonly_rec(*input, nodes, memo)?;
+            apply_planar_warp(&src, homography)?
+        }
     };
     memo.insert(id, img.clone());
     Ok(img)
@@ -375,6 +533,7 @@ struct FusedPlan<'a> {
     height: usize,
     path_ops: usize,
     max_transform_depth: usize,
+    has_unfused_op: bool,
 }
 
 impl<'a> FusedPlan<'a> {
@@ -382,6 +541,7 @@ impl<'a> FusedPlan<'a> {
         let mut state: BTreeMap<NodeId, u8> = BTreeMap::new();
         let mut stack = vec![(root, false)];
         let mut order = Vec::new();
+        let mut has_unfused_op = false;
         while let Some((id, expanded)) = stack.pop() {
             if expanded {
                 order.push(id);
@@ -402,7 +562,25 @@ impl<'a> FusedPlan<'a> {
                         }
                         stack.push((*input, false));
                     }
+                    CompOp::OcioTransform { input, .. }
+                    | CompOp::Lut3D { input, .. }
+                    | CompOp::GaussianBlur { input, .. }
+                    | CompOp::PlanarWarp { input, .. } => {
+                        has_unfused_op = true;
+                        if state.get(input).copied() == Some(1) {
+                            return Err(GraphError::CycleDetected);
+                        }
+                        stack.push((*input, false));
+                    }
                     CompOp::TransformOver { bg, fg, .. } => {
+                        if state.get(fg).copied() == Some(1) || state.get(bg).copied() == Some(1) {
+                            return Err(GraphError::CycleDetected);
+                        }
+                        stack.push((*fg, false));
+                        stack.push((*bg, false));
+                    }
+                    CompOp::Merge { bg, fg, .. } => {
+                        has_unfused_op = true;
                         if state.get(fg).copied() == Some(1) || state.get(bg).copied() == Some(1) {
                             return Err(GraphError::CycleDetected);
                         }
@@ -414,6 +592,19 @@ impl<'a> FusedPlan<'a> {
             if expanded {
                 state.insert(id, 2);
             }
+        }
+
+        if has_unfused_op {
+            return Ok(Self {
+                insts: Vec::new(),
+                point_ops: Vec::new(),
+                root_idx: 0,
+                width: 0,
+                height: 0,
+                path_ops: 0,
+                max_transform_depth: 0,
+                has_unfused_op: true,
+            });
         }
 
         let mut id_to_idx: BTreeMap<NodeId, usize> = BTreeMap::new();
@@ -531,6 +722,13 @@ impl<'a> FusedPlan<'a> {
                         d,
                     )
                 }
+                CompOp::OcioTransform { .. }
+                | CompOp::Lut3D { .. }
+                | CompOp::Merge { .. }
+                | CompOp::GaussianBlur { .. }
+                | CompOp::PlanarWarp { .. } => {
+                    unreachable!("handled by has_unfused_op early return")
+                }
             };
             let idx = insts.len();
             id_to_idx.insert(id, idx);
@@ -549,6 +747,7 @@ impl<'a> FusedPlan<'a> {
             height,
             path_ops: ops_cost[root_idx],
             max_transform_depth: t_depth[root_idx],
+            has_unfused_op: false,
         })
     }
 
@@ -750,9 +949,21 @@ fn apply_point_op_tile(op: &PointOp, out: &mut [[f32; 4]]) {
                 let b0 = ((p[0] * em * g0) + l0).clamp(0.0, 100.0);
                 let b1 = ((p[1] * em * g1) + l1).clamp(0.0, 100.0);
                 let b2 = ((p[2] * em * g2) + l2).clamp(0.0, 100.0);
-                let c0 = if ig0 == 1.0 { b0.clamp(0.0, 1.0) } else { b0.powf(ig0).clamp(0.0, 1.0) };
-                let c1 = if ig1 == 1.0 { b1.clamp(0.0, 1.0) } else { b1.powf(ig1).clamp(0.0, 1.0) };
-                let c2 = if ig2 == 1.0 { b2.clamp(0.0, 1.0) } else { b2.powf(ig2).clamp(0.0, 1.0) };
+                let c0 = if ig0 == 1.0 {
+                    b0.clamp(0.0, 1.0)
+                } else {
+                    b0.powf(ig0).clamp(0.0, 1.0)
+                };
+                let c1 = if ig1 == 1.0 {
+                    b1.clamp(0.0, 1.0)
+                } else {
+                    b1.powf(ig1).clamp(0.0, 1.0)
+                };
+                let c2 = if ig2 == 1.0 {
+                    b2.clamp(0.0, 1.0)
+                } else {
+                    b2.powf(ig2).clamp(0.0, 1.0)
+                };
                 let luma = 0.2126 * c0 + 0.7152 * c1 + 0.0722 * c2;
                 p[0] = (luma + (c0 - luma) * sat).clamp(0.0, 1.0);
                 p[1] = (luma + (c1 - luma) * sat).clamp(0.0, 1.0);
@@ -776,10 +987,15 @@ fn check_cycle(
     state.insert(id, 1);
     match op {
         CompOp::Source(_) => {}
-        CompOp::ChromaKey { input, .. } | CompOp::ColorGrade { input, .. } => {
+        CompOp::ChromaKey { input, .. }
+        | CompOp::ColorGrade { input, .. }
+        | CompOp::OcioTransform { input, .. }
+        | CompOp::Lut3D { input, .. }
+        | CompOp::GaussianBlur { input, .. }
+        | CompOp::PlanarWarp { input, .. } => {
             check_cycle(*input, nodes, state)?;
         }
-        CompOp::TransformOver { bg, fg, .. } => {
+        CompOp::TransformOver { bg, fg, .. } | CompOp::Merge { bg, fg, .. } => {
             check_cycle(*bg, nodes, state)?;
             check_cycle(*fg, nodes, state)?;
         }
