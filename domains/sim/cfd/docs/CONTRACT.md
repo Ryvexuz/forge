@@ -19,3 +19,13 @@ The sample set comes from the existing 13 u and 10 v points attributed to Ghia, 
 `cargo run --offline --locked --release -p cfd --example cfd_check` from Forge prints all predicted samples. Successful checks write `node320-cfd/cavity_report.txt` under the configured scratch directory. Use the current exit code and output to distinguish a successful run from a prior report on disk. Simulation Studio exercises the 32 × 32 case and its fault injection uses the wrong lid speed.
 
 The channel test checks a parabolic reference at discrete nodes. The k-epsilon test checks positivity and the algebraic eddy-viscosity relation. These two tests do not qualify turbulent cavity flow.
+
+## Coupled eddy-viscosity solver (GAP2-08)
+
+`turbulent::TurbulentFlow` is a separate solver, and `MacCavity`, `solve_poiseuille_channel` and `KEpsilonState` are unchanged. It uses the same staggered layout and advection flux as `MacCavity`.
+
+* Momentum uses the divergence of 2(ν + ν_t)S, so a spatially varying viscosity enters in conservative form. `TurbulenceModel::KEpsilon` transports k and ε with upwind advection, explicit diffusion (σ_k = 1.0, σ_ε = 1.3), production ν_t S² and implicit sinks. The defaults are C_mu = 0.09, C1 = 1.44 and C2 = 1.92. Near walls ε takes the equilibrium value C_mu^¾ k^1.5 / (κ y_p), with no log-law velocity wall function. `max_viscosity_ratio` (default 1e5) caps ν_t / ν. `TurbulenceModel::Laminar` gives ν_t = 0.
+* Boundaries are a lid-driven cavity, a periodic channel with a body force, and inflow/outflow. A boolean cell mask defines obstacles: faces touching solid cells are held at zero velocity.
+* The pressure Poisson equation is assembled over fluid cells as a symmetric `CsrMatrix` and factored once with `SparseCholeskyFactor`. Each connected fluid region gets one reference cell, or a zero-pressure outflow face. Projection therefore reaches round-off divergence.
+* `step` enforces an advection CFL ≤ 0.8 and an advection-plus-diffusion number ≤ 1, using 4·ν_eff,max to cover the grad-div part of the stress term. A rejected step leaves the state unchanged.
+* Evidence (`tests/turbulent.rs`): the laminar limit (ν_t → 0) reproduces the Poiseuille parabola within 1%. The laminar Re = 100 cavity matches `MacCavity` to 1e-8 and the Ghia samples within 0.03 RMS. With k-ε on, ν_t is positive and finite in every fluid cell. Obstacle flow keeps the maximum cell divergence below 1e-6 (measured about 2e-12). These are verification checks; they do not calibrate the model against turbulent experiments.

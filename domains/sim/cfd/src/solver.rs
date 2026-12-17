@@ -42,7 +42,7 @@ pub struct MacCavity {
 
 // Interpolate the advecting velocity once at the shared control-volume
 // face. Blend central transport with 20% donor-cell dissipation.
-fn flux(speed: f64, low: f64, high: f64) -> f64 {
+pub(crate) fn flux(speed: f64, low: f64, high: f64) -> f64 {
     0.5 * (speed * (low + high) + 0.20 * speed.abs() * (low - high))
 }
 
