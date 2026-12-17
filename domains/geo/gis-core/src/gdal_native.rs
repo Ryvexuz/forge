@@ -203,6 +203,12 @@ const OGRERR_NONE: c_int = 0;
 const OAMS_TRADITIONAL_GIS_ORDER: c_int = 0;
 
 type CplErrorHandler = unsafe extern "C" fn(c_int, c_int, *const c_char);
+type GdalGetRasterScaleFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> f64;
+type GdalSetRasterScaleFn = unsafe extern "C" fn(*mut c_void, f64) -> c_int;
+type GdalGetRasterOffsetFn = unsafe extern "C" fn(*mut c_void, *mut c_int) -> f64;
+type GdalSetRasterOffsetFn = unsafe extern "C" fn(*mut c_void, f64) -> c_int;
+type GdalGetRasterUnitTypeFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type GdalSetRasterUnitTypeFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 
 thread_local! {
     static CAPTURED_CPL_ERROR: RefCell<Option<(c_int, c_int, String)>> = const { RefCell::new(None) };
@@ -220,7 +226,8 @@ unsafe extern "C" fn non_aborting_error_handler(
 }
 
 struct GdalApi {
-    _lib: &'static DynLib,
+    lib: &'static DynLib,
+    root_dir: PathBuf,
     layout: ProjGdalLayout,
 
     // CPL config, memory, and error handling
@@ -377,6 +384,69 @@ struct GdalApi {
     ogr_g_get_geometry_type: unsafe extern "C" fn(*mut c_void) -> c_int,
     ogr_g_export_to_wkt: unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int,
     ogr_g_transform: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+
+    // Lazily resolved opt-in raster band calibration metadata symbols
+    gdal_get_raster_scale: OnceLock<GdalGetRasterScaleFn>,
+    gdal_set_raster_scale: OnceLock<GdalSetRasterScaleFn>,
+    gdal_get_raster_offset: OnceLock<GdalGetRasterOffsetFn>,
+    gdal_set_raster_offset: OnceLock<GdalSetRasterOffsetFn>,
+    gdal_get_raster_unit_type: OnceLock<GdalGetRasterUnitTypeFn>,
+    gdal_set_raster_unit_type: OnceLock<GdalSetRasterUnitTypeFn>,
+}
+
+impl GdalApi {
+    /// Resolves and caches an opt-in GDAL C-ABI symbol lazily on first use.
+    ///
+    /// # Safety
+    /// `name` must match the exported GDAL C-ABI symbol whose signature and calling convention
+    /// match `T`.
+    unsafe fn resolve_lazy_symbol<T: Copy>(
+        &self,
+        slot: &OnceLock<T>,
+        name: &CStr,
+    ) -> Result<T, GdalNativeError> {
+        if let Some(&sym) = slot.get() {
+            return Ok(sym);
+        }
+        // SAFETY: Precondition upheld by caller for the exact symbol `name` and type `T`.
+        let sym = unsafe { self.lib.symbol::<T>(name)? };
+        let _ = slot.set(sym);
+        Ok(sym)
+    }
+
+    fn get_raster_scale_fn(&self) -> Result<GdalGetRasterScaleFn, GdalNativeError> {
+        // SAFETY: Matches `double CPL_DLL CPL_STDCALL GDALGetRasterScale(GDALRasterBandH, int *pbSuccess)` in `gdal.h`.
+        unsafe { self.resolve_lazy_symbol(&self.gdal_get_raster_scale, c"GDALGetRasterScale") }
+    }
+
+    fn set_raster_scale_fn(&self) -> Result<GdalSetRasterScaleFn, GdalNativeError> {
+        // SAFETY: Matches `CPLErr CPL_DLL CPL_STDCALL GDALSetRasterScale(GDALRasterBandH, double)` in `gdal.h`.
+        unsafe { self.resolve_lazy_symbol(&self.gdal_set_raster_scale, c"GDALSetRasterScale") }
+    }
+
+    fn get_raster_offset_fn(&self) -> Result<GdalGetRasterOffsetFn, GdalNativeError> {
+        // SAFETY: Matches `double CPL_DLL CPL_STDCALL GDALGetRasterOffset(GDALRasterBandH, int *pbSuccess)` in `gdal.h`.
+        unsafe { self.resolve_lazy_symbol(&self.gdal_get_raster_offset, c"GDALGetRasterOffset") }
+    }
+
+    fn set_raster_offset_fn(&self) -> Result<GdalSetRasterOffsetFn, GdalNativeError> {
+        // SAFETY: Matches `CPLErr CPL_DLL CPL_STDCALL GDALSetRasterOffset(GDALRasterBandH, double)` in `gdal.h`.
+        unsafe { self.resolve_lazy_symbol(&self.gdal_set_raster_offset, c"GDALSetRasterOffset") }
+    }
+
+    fn get_raster_unit_type_fn(&self) -> Result<GdalGetRasterUnitTypeFn, GdalNativeError> {
+        // SAFETY: Matches `const char CPL_DLL *CPL_STDCALL GDALGetRasterUnitType(GDALRasterBandH)` in `gdal.h`.
+        unsafe {
+            self.resolve_lazy_symbol(&self.gdal_get_raster_unit_type, c"GDALGetRasterUnitType")
+        }
+    }
+
+    fn set_raster_unit_type_fn(&self) -> Result<GdalSetRasterUnitTypeFn, GdalNativeError> {
+        // SAFETY: Matches `CPLErr CPL_DLL CPL_STDCALL GDALSetRasterUnitType(GDALRasterBandH, const char *)` in `gdal.h`.
+        unsafe {
+            self.resolve_lazy_symbol(&self.gdal_set_raster_unit_type, c"GDALSetRasterUnitType")
+        }
+    }
 }
 
 static INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -429,6 +499,55 @@ impl GdalRuntime {
             &self.api.layout.proj_data_dir,
             &self.api.layout.gdal_data_dir,
         )
+    }
+
+    /// Returns the resolved staged PROJ/GDAL package root directory used during init.
+    pub fn native_root_dir(&self) -> &Path {
+        &self.api.root_dir
+    }
+
+    /// Returns the resolved staged PROJ/GDAL library directory used during init.
+    pub fn lib_dir(&self) -> &Path {
+        &self.api.layout.lib_dir
+    }
+
+    /// Locates a staged GDAL/PROJ CLI executable (e.g. `"gdalinfo"`) inside the active native root.
+    ///
+    /// Searches `bin` and `Library/bin` under [`Self::native_root_dir`] (appending `.exe` on
+    /// Windows when omitted) and verifies the resolved file stays confined within the staged root.
+    pub fn find_staged_tool(&self, tool_name: &str) -> Option<PathBuf> {
+        if tool_name.is_empty()
+            || tool_name.contains('/')
+            || tool_name.contains('\\')
+            || tool_name.contains('\0')
+            || tool_name == "."
+            || tool_name == ".."
+        {
+            return None;
+        }
+        let canon_root = std::fs::canonicalize(&self.api.root_dir).ok()?;
+        #[cfg(windows)]
+        let file_name = if Path::new(tool_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            tool_name.to_string()
+        } else {
+            format!("{tool_name}.exe")
+        };
+        #[cfg(not(windows))]
+        let file_name = tool_name.to_string();
+
+        for sub in ["bin", "Library/bin"] {
+            let candidate = self.api.root_dir.join(sub).join(&file_name);
+            if candidate.is_file()
+                && let Ok(canon) = std::fs::canonicalize(&candidate)
+                && canon.starts_with(&canon_root)
+            {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Opens an existing raster or vector dataset via `GDALOpenEx`.
@@ -662,7 +781,8 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
     // `Library/include/{cpl_conv,cpl_error,cpl_vsi,gdal,gdal_utils,ogr_api,ogr_srs_api}.h`.
     let api = unsafe {
         GdalApi {
-            _lib: lib,
+            lib,
+            root_dir: root,
             layout,
             cpl_set_config_option: lib.symbol(c"CPLSetConfigOption")?,
             cpl_get_config_option: lib.symbol(c"CPLGetConfigOption")?,
@@ -772,6 +892,13 @@ fn init_gdal_api() -> Result<GdalApi, GdalNativeError> {
             ogr_g_get_geometry_type: lib.symbol(c"OGR_G_GetGeometryType")?,
             ogr_g_export_to_wkt: lib.symbol(c"OGR_G_ExportToWkt")?,
             ogr_g_transform: lib.symbol(c"OGR_G_Transform")?,
+
+            gdal_get_raster_scale: OnceLock::new(),
+            gdal_set_raster_scale: OnceLock::new(),
+            gdal_get_raster_offset: OnceLock::new(),
+            gdal_set_raster_offset: OnceLock::new(),
+            gdal_get_raster_unit_type: OnceLock::new(),
+            gdal_set_raster_unit_type: OnceLock::new(),
         }
     };
 
@@ -1182,6 +1309,153 @@ impl<'ds> GdalRasterBand<'ds> {
             ));
         }
         Ok(())
+    }
+
+    /// Reads the band's explicit raster value scale (`GDALGetRasterScale`), resolving the symbol lazily.
+    ///
+    /// Returns `Ok(None)` when the band has no explicit scale (`pbSuccess == 0`), or `Ok(Some(v))`
+    /// when a scale value is stored (`pbSuccess != 0`).
+    pub fn scale(&self) -> Result<Option<f64>, GdalNativeError> {
+        let get_scale = self.api.get_raster_scale_fn()?;
+        let mut has_scale: c_int = 0;
+        // SAFETY: `self.raw` is a valid `GDALRasterBandH` and `has_scale` is a valid out-parameter.
+        let v = unsafe { get_scale(self.raw.as_ptr(), &mut has_scale) };
+        Ok((has_scale != 0).then_some(v))
+    }
+
+    /// Sets the band's raster value scale (`GDALSetRasterScale`), resolving the symbol lazily.
+    pub fn set_scale(&mut self, scale: f64) -> Result<(), GdalNativeError> {
+        let set_scale = self.api.set_raster_scale_fn()?;
+        clear_cpl_errors(self.api);
+        // SAFETY: `self.raw` is a valid `GDALRasterBandH`.
+        let rc = unsafe { set_scale(self.raw.as_ptr(), scale) };
+        if rc != CE_NONE {
+            return Err(take_cpl_error(
+                self.api,
+                "GDALSetRasterScale",
+                format!("failed to set scale {scale}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the band's explicit raster value offset (`GDALGetRasterOffset`), resolving the symbol lazily.
+    ///
+    /// Returns `Ok(None)` when the band has no explicit offset (`pbSuccess == 0`), or `Ok(Some(v))`
+    /// when an offset value is stored (`pbSuccess != 0`).
+    pub fn offset(&self) -> Result<Option<f64>, GdalNativeError> {
+        let get_offset = self.api.get_raster_offset_fn()?;
+        let mut has_offset: c_int = 0;
+        // SAFETY: `self.raw` is a valid `GDALRasterBandH` and `has_offset` is a valid out-parameter.
+        let v = unsafe { get_offset(self.raw.as_ptr(), &mut has_offset) };
+        Ok((has_offset != 0).then_some(v))
+    }
+
+    /// Sets the band's raster value offset (`GDALSetRasterOffset`), resolving the symbol lazily.
+    pub fn set_offset(&mut self, offset: f64) -> Result<(), GdalNativeError> {
+        let set_offset = self.api.set_raster_offset_fn()?;
+        clear_cpl_errors(self.api);
+        // SAFETY: `self.raw` is a valid `GDALRasterBandH`.
+        let rc = unsafe { set_offset(self.raw.as_ptr(), offset) };
+        if rc != CE_NONE {
+            return Err(take_cpl_error(
+                self.api,
+                "GDALSetRasterOffset",
+                format!("failed to set offset {offset}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads the band's declared unit type (`GDALGetRasterUnitType`), resolving the symbol lazily.
+    ///
+    /// Returns `Ok(None)` when GDAL returns a null pointer or empty string `""`, or `Ok(Some(s))`
+    /// for a non-empty unit string. The C string is owned by GDAL and is never freed.
+    pub fn unit_type(&self) -> Result<Option<String>, GdalNativeError> {
+        let get_unit_type = self.api.get_raster_unit_type_fn()?;
+        // SAFETY: `self.raw` is a valid `GDALRasterBandH`; returned `const char*` is owned by GDAL.
+        let ptr = unsafe { get_unit_type(self.raw.as_ptr()) };
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let unit = cstr_lossy(ptr);
+        Ok((!unit.is_empty()).then_some(unit))
+    }
+
+    /// Sets the band's declared unit type (`GDALSetRasterUnitType`), resolving the symbol lazily.
+    ///
+    /// An empty string `""` is permitted to clear the unit type per GDAL's C API contract.
+    pub fn set_unit_type(&mut self, unit_type: &str) -> Result<(), GdalNativeError> {
+        let set_unit_type = self.api.set_raster_unit_type_fn()?;
+        let unit_c = CString::new(unit_type).map_err(|_| {
+            GdalNativeError::InvalidInput("unit_type contains interior NUL byte".into())
+        })?;
+        clear_cpl_errors(self.api);
+        // SAFETY: `self.raw` is a valid `GDALRasterBandH` and `unit_c` is NUL-terminated.
+        let rc = unsafe { set_unit_type(self.raw.as_ptr(), unit_c.as_ptr()) };
+        if rc != CE_NONE {
+            return Err(take_cpl_error(
+                self.api,
+                "GDALSetRasterUnitType",
+                format!("failed to set unit type `{unit_type}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reads a window into an `i16` buffer via `GDALRasterIO` (`CPL_STDCALL`).
+    pub fn read_i16(
+        &self,
+        x_off: i32,
+        y_off: i32,
+        x_size: i32,
+        y_size: i32,
+        buf_x: i32,
+        buf_y: i32,
+    ) -> Result<Vec<i16>, GdalNativeError> {
+        let len = self.validate_window(x_off, y_off, x_size, y_size, buf_x, buf_y)?;
+        let mut buf = vec![0_i16; len];
+        self.raster_io_raw(
+            GF_READ,
+            x_off,
+            y_off,
+            x_size,
+            y_size,
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf_x,
+            buf_y,
+            GdalDataType::Int16,
+        )?;
+        Ok(buf)
+    }
+
+    /// Writes an `i16` buffer to a raster window via `GDALRasterIO` (`CPL_STDCALL`).
+    pub fn write_i16(
+        &mut self,
+        x_off: i32,
+        y_off: i32,
+        x_size: i32,
+        y_size: i32,
+        data: &[i16],
+    ) -> Result<(), GdalNativeError> {
+        let len = self.validate_window(x_off, y_off, x_size, y_size, x_size, y_size)?;
+        if data.len() != len {
+            return Err(GdalNativeError::InvalidInput(format!(
+                "write_i16 buffer length {} != expected {len}",
+                data.len()
+            )));
+        }
+        self.raster_io_raw(
+            GF_WRITE,
+            x_off,
+            y_off,
+            x_size,
+            y_size,
+            data.as_ptr().cast::<c_void>().cast_mut(),
+            x_size,
+            y_size,
+            GdalDataType::Int16,
+        )
     }
 
     /// Reads a window into an `f32` buffer via `GDALRasterIO` (`CPL_STDCALL`).
